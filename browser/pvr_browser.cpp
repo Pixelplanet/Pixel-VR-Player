@@ -378,11 +378,19 @@ pid_t launchChromium(ChromiumKind kind, const std::string& profile, int width, i
     args.insert(args.end(), flags.begin(), flags.end() - 1);
     // Pages are rasterised in software. GPU compositing (ANGLE on Vulkan /
     // Mesa Turnip) breaks translucent layers: Plex Web rendered white panels
-    // with unreadable text. PVR_BROWSER_GPU=1 brings the GPU path back.
-    // Video decoding is on the CPU either way (no Chromium hardware decoder here).
-    if (const char* gpu = std::getenv("PVR_BROWSER_GPU"); gpu && gpu[0] == '1') {
+    // with unreadable text. PVR_BROWSER_GPU=1 brings the GPU path back, on ANGLE's
+    // GLES / EGL backend: headless on ANGLE Vulkan the GPU process segfaulted three
+    // times at every start (exit 139, SteamOS 0.5.10, Chromium 157); gles-egl did not.
+    // PVR_BROWSER_GPU=vulkan keeps the old Vulkan flags for experiments.
+    // Video decoding is on the CPU either way: the Flathub Chromium has only the VA-API
+    // decoder, and there is no VA-API driver for the Steam Frame (probed 2026-11-20).
+    if (const char* gpu = std::getenv("PVR_BROWSER_GPU"); gpu && std::strcmp(gpu, "vulkan") == 0) {
         for (const char* f : {"--enable-gpu", "--ignore-gpu-blocklist", "--use-angle=vulkan",
                               "--enable-features=Vulkan,DefaultANGLEVulkan,VulkanFromANGLE"}) {
+            args.push_back(f);
+        }
+    } else if (gpu && gpu[0] == '1') {
+        for (const char* f : {"--enable-gpu", "--ignore-gpu-blocklist", "--use-angle=gles-egl"}) {
             args.push_back(f);
         }
     } else {
