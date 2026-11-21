@@ -70,6 +70,23 @@ extern "C" {
 
 namespace pixelvr {
 
+const AVCodec* softwareDecoderFor(AVCodecID id) {
+    if (id == AV_CODEC_ID_AV1) return avcodec_find_decoder_by_name("libdav1d");
+    void* it = nullptr;
+    while (const AVCodec* c = av_codec_iterate(&it)) {
+        if (c->id != id || !av_codec_is_decoder(c)) continue;
+        if ((c->capabilities & (AV_CODEC_CAP_HARDWARE | AV_CODEC_CAP_EXPERIMENTAL)) != 0) continue;
+        if (c->wrapper_name != nullptr && std::strcmp(c->wrapper_name, "v4l2m2m") == 0) continue;
+        return c;
+    }
+    return nullptr;
+}
+
+bool decoderHasDrmPrime(const AVCodec* dec) {
+    const AVClass* cls = dec != nullptr ? dec->priv_class : nullptr;
+    return cls != nullptr && av_opt_find(&cls, "drm_prime", nullptr, 0, AV_OPT_SEARCH_FAKE_OBJ) != nullptr;
+}
+
 namespace {
 
 // Other processes with the hardware decoder node open, as "comm (pid), ...".
@@ -230,7 +247,17 @@ void install() {
 // 3840x2160 with 32. With drm_prime the dmabuf patch adds the driver's own minimum (4 or 5 now, 7 on
 // the old driver) to the number asked for; without drm_prime the number is the whole count (FFmpeg's
 // default 20 is then too many for 8K). `reduced`: the retry after a session that would not start.
-int captureBufferRequest(int width, int height, bool highBitDepth, bool drm, bool reduced) {
+//
+// AV1 (av1_v4l2m2m, only ever with drm_prime: see the decoder choice in open()): the driver runs every
+// capture format in split mode, so the references are not our capture buffers but 11 frames of its
+// own (UBWC, QC10C-sized for 10-bit) next to them, and its minimum for AV1 is 4 or less. That memory
+// is gone before our buffers are counted, so AV1 asks for fewer than HEVC at 8K, and 10-bit (larger
+// references) for fewest. These are starting values, not measured yet: the capture-buffer sweep
+// (PIXELVR_CAPTURE_BUFFERS=n with --probe) replaces them.
+//
+// PIXELVR_CAPTURE_BUFFERS=n (debug, the sweep): ask for n (2..64) with drm_prime instead; the retry
+// after a refused session still asks for the reduced number, so the fallback order can be tested.
+int captureBufferRequest(int width, int height, bool highBitDepth, bool drm, bool reduced, AVCodecID codec) {
     const int64_t px = static_cast<int64_t>(width) * height;
     // The size the decoder lays a frame out in (NV12, 128 x 32 aligned) sets the class.
     const int64_t aligned = ((static_cast<int64_t>(width) + 127) / 128 * 128) *
@@ -252,7 +279,23 @@ int captureBufferRequest(int width, int height, bool highBitDepth, bool drm, boo
     // (2026-11-20): start there, plus the minimum of 4-5. The retry goes to 6.
     if (huge) n = std::min(n, highBitDepth ? 6 : 8);
     else if (big) n = std::min(n, highBitDepth ? 8 : 10);
-    if (reduced) n = std::min(n, 6);
+    if (codec == AV_CODEC_ID_AV1) {  // (see above: 11 references of the driver's own)
+        if (huge) n = std::min(n, highBitDepth ? 4 : 6);
+        else if (big) n = std::min(n, highBitDepth ? 6 : 8);
+    }
+    if (reduced) n = std::min(n, codec == AV_CODEC_ID_AV1 ? 4 : 6);
+    if (!reduced) {
+        if (const char* e = std::getenv("PIXELVR_CAPTURE_BUFFERS")) {
+            const int want = std::atoi(e);
+            if (want > 0) {
+                n = std::clamp(want, 2, 64);
+                static std::atomic<bool> told{false};
+                if (!told.exchange(true)) {
+                    PIXELVR_LOG_INFO("MediaEngine: PIXELVR_CAPTURE_BUFFERS: asking for %d capture buffers", n);
+                }
+            }
+        }
+    }
     return n;
 }
 
@@ -261,6 +304,23 @@ int captureBufferRequest(int width, int height, bool highBitDepth, bool drm, boo
 int softwareDecodeThreads() {
     const unsigned cores = std::thread::hardware_concurrency();
     return cores == 0 ? 0 : static_cast<int>(std::max(1u, cores > 2 ? cores - 2 : 1u));
+}
+
+// Whether software keeps up when a hardware session stops while playing (decode, conversion to NV12
+// and upload on the decode thread). FFmpeg's H.264 / HEVC / VP9: up to 4K at 60 fps, as before. dav1d
+// (6 threads, decoding to null on the headset): 4K60 at 2.3x, 8K30 at 1.8x and 8K30 10-bit at 1.5x
+// real time; its throughput grows with the frame size, so the capacity is interpolated between the
+// two sizes, with a margin for the conversion, the upload and other screens. 10-bit AV1 stays at 4K60
+// for now: its conversion to NV12 is one single-threaded swscale pass, which would not hold 8K30.
+bool softwareKeepsUp(AVCodecID id, int width, int height, double fps, bool highBitDepth) {
+    const double px = static_cast<double>(width) * height;
+    const double rate = px * (fps > 0.0 ? fps : 30.0);
+    constexpr double k4k60 = 3840.0 * 2160.0 * 60.0;
+    if (id != AV_CODEC_ID_AV1 || highBitDepth) return rate <= k4k60;
+    const double t = std::clamp((px - 3840.0 * 2160.0) / (8192.0 * 4096.0 - 3840.0 * 2160.0), 0.0, 1.0);
+    const double capacity = 1.14e9 + t * (1.80e9 - 1.14e9);  // px/s: 4K60 x2.3 .. 8K30 x1.8
+    constexpr double kMargin = 1.4;
+    return rate * kMargin <= capacity;
 }
 
 // FFmpeg opens the V4L2 decoder without O_CLOEXEC, so every program the player starts (smbclient for
@@ -1135,7 +1195,7 @@ struct MediaEngine::Impl {
     // frame queue that leaves the decoder enough of them: the queue's dma-bufs are capture buffers.
     void chooseCaptureBuffers(const AVCodecParameters* par) {
         const bool hw = videoDecoder != nullptr && std::strstr(videoDecoder->name, "v4l2m2m") != nullptr;
-        captureBuffers = hw ? captureBufferRequest(par->width, par->height, highBitDepth, decoderDrm, reducedBuffers) : 0;
+        captureBuffers = hw ? captureBufferRequest(par->width, par->height, highBitDepth, decoderDrm, reducedBuffers, par->codec_id) : 0;
         // A deeper queue absorbs bursty decode output (B-frame reorder, SMB jitter) so low-framerate
         // playback doesn't underrun and judder; 5 stay with the decoder beyond its own minimum.
         std::lock_guard<std::mutex> lock(mutex);  // (pushDrm reads it)
@@ -2270,7 +2330,8 @@ void MediaEngine::Impl::decodeLoop() {
         AVStream* vs = format->streams[videoStream];
         const double at = resumePoint();
         if (hw && !reducedBuffers && captureBuffers > 0 &&
-            captureBuffers > captureBufferRequest(vs->codecpar->width, vs->codecpar->height, highBitDepth, decoderDrm, true)) {
+            captureBuffers > captureBufferRequest(vs->codecpar->width, vs->codecpar->height, highBitDepth, decoderDrm, true,
+                                                  vs->codecpar->codec_id)) {
             reducedBuffers = true;
             chooseCaptureBuffers(vs->codecpar);
             PIXELVR_LOG_INFO("MediaEngine: trying the hardware decoder again with %d capture buffers", captureBuffers);
@@ -2282,7 +2343,7 @@ void MediaEngine::Impl::decodeLoop() {
         if (hw && swFallbackAllowed && !usingDrm.load()) {
             // (Only before any dma-buf frame was shown: the screen then takes the copied frames as
             // for any software file.)
-            if (const AVCodec* sw = avcodec_find_decoder(vs->codecpar->codec_id)) {
+            if (const AVCodec* sw = softwareDecoderFor(vs->codecpar->codec_id)) {
                 videoDecoder = sw;
                 decoderDrm = false;
                 chooseCaptureBuffers(vs->codecpar);
@@ -3166,34 +3227,61 @@ bool MediaEngine::open(const std::string& path) {
         }
         const AVCodecID codecId = stream->codecpar->codec_id;
 
-        // The Iris V4L2-M2M hardware path (H.264/HEVC/VP9) handles 8-bit here; route
-        // 10-bit+ to software (swscale downconverts to NV12) until dmabuf/P010 import
-        // lands. Prefer the hardware decoder by name; fall back to software so the
-        // same build also runs on a desktop for development.
+        // The Iris V4L2-M2M hardware decoder takes H.264, HEVC, VP9 and AV1 in 4:2:0, 96..8192 pixels
+        // each way. 8-bit goes to it for every codec; 10-bit (HEVC Main10, AV1 Main) only through the
+        // zero-copy path (drm_prime: the dmabuf patch exports Q10C as P010 + UBWC, which the CPU copy
+        // path cannot read). AV1 takes the hardware only through the bundled, patched FFmpeg with
+        // drm_prime (its av1_v4l2m2m gives the driver's empty buffers for frames not shown back; a stock
+        // build would show them) and not for frame-sequential 3D (paired on the CPU): dav1d otherwise.
+        // The dmabuf patch picks the capture format from the stream's pixel format, so an unknown one,
+        // 4:4:4 / 4:2:2, 12-bit and H.264 High 10 never try the hardware (they would only be refused).
+        // Everything else is decoded in software, so the same build also runs on a desktop.
+        // PIXELVR_FORCE_SW=1: software for everything; PIXELVR_AV1_SW=1: AV1 in dav1d;
+        // PIXELVR_AV1_10BIT_SW=1: 10-bit AV1 in dav1d (8-bit AV1 stays on the hardware).
+        const AVCodecParameters* par = stream->codecpar;
         const bool forceSoftware = std::getenv("PIXELVR_FORCE_SW") != nullptr;
         const bool drmPrime = std::getenv("PIXELVR_DRM_PRIME") != nullptr;
-        const AVPixFmtDescriptor* srcDesc =
-            av_pix_fmt_desc_get(static_cast<AVPixelFormat>(stream->codecpar->format));
-        const bool highBitDepth = srcDesc != nullptr && srcDesc->comp[0].depth > 8;
-        // Hardware handles 8-bit for all codecs; 10-bit only for HEVC and only via the
-        // dmabuf/P010 path (drm_prime). Otherwise route high-bit-depth to software.
-        const bool hwEligible =
-            !highBitDepth || (drmPrime && codecId == AV_CODEC_ID_HEVC);
-        const char* hwName = !hwEligible ? nullptr
-                             : (codecId == AV_CODEC_ID_H264) ? "h264_v4l2m2m"
-                             : (codecId == AV_CODEC_ID_HEVC) ? "hevc_v4l2m2m"
-                             : (codecId == AV_CODEC_ID_VP9)  ? "vp9_v4l2m2m"
-                                                             : nullptr;
-        const AVCodec* decoder = (hwName != nullptr && !forceSoftware)
-                                     ? avcodec_find_decoder_by_name(hwName)
-                                     : nullptr;
-        bool hardware = decoder != nullptr;
-        if (decoder == nullptr) {
-            // FFmpeg's own "av1" decoder needs a hardware accelerator, which this
-            // device lacks: AV1 plays only through dav1d (software).
-            decoder = (codecId == AV_CODEC_ID_AV1) ? avcodec_find_decoder_by_name("libdav1d")
-                                                   : avcodec_find_decoder(codecId);
+        const AVPixFmtDescriptor* srcDesc = av_pix_fmt_desc_get(static_cast<AVPixelFormat>(par->format));
+        const int depth = srcDesc != nullptr ? srcDesc->comp[0].depth : 8;
+        const bool highBitDepth = depth > 8;
+        const bool yuv420 = srcDesc != nullptr && srcDesc->nb_components == 3 && srcDesc->log2_chroma_w == 1 &&
+                            srcDesc->log2_chroma_h == 1 && (srcDesc->flags & AV_PIX_FMT_FLAG_RGB) == 0;
+        // (VP9 profile 2, 10-bit, stays in software until it was tried on the hardware.)
+        const bool profileOk =
+            codecId == AV_CODEC_ID_AV1 ? (par->profile == AV_PROFILE_UNKNOWN || par->profile == AV_PROFILE_AV1_MAIN)
+            : codecId == AV_CODEC_ID_VP9 ? (par->profile == AV_PROFILE_UNKNOWN || par->profile == AV_PROFILE_VP9_0)
+                                         : true;
+        const bool sizeOk = par->width >= 96 && par->width <= 8192 && par->height >= 96 && par->height <= 8192;
+        const char* hwName = codecId == AV_CODEC_ID_H264   ? "h264_v4l2m2m"
+                             : codecId == AV_CODEC_ID_HEVC ? "hevc_v4l2m2m"
+                             : codecId == AV_CODEC_ID_VP9  ? "vp9_v4l2m2m"
+                             : codecId == AV_CODEC_ID_AV1  ? "av1_v4l2m2m"
+                                                           : nullptr;
+        const bool av1Software = codecId == AV_CODEC_ID_AV1 && std::getenv("PIXELVR_AV1_SW") != nullptr;
+        const AVCodec* hwDec =
+            (hwName != nullptr && !forceSoftware && !av1Software) ? avcodec_find_decoder_by_name(hwName) : nullptr;
+        const bool hwZeroCopy = drmPrime && !impl_->frameSeq && decoderHasDrmPrime(hwDec);
+        const bool tenBitHw = codecId == AV_CODEC_ID_HEVC ||
+                              (codecId == AV_CODEC_ID_AV1 && std::getenv("PIXELVR_AV1_10BIT_SW") == nullptr);
+        const char* notHw = hwDec == nullptr                                  ? nullptr
+                            : !yuv420                                         ? "not 4:2:0"
+                            : !profileOk                                      ? "profile"
+                            : depth > 10                                      ? "more than 10 bits"
+                            : !sizeOk                                         ? "size"
+                            : codecId == AV_CODEC_ID_AV1 && !hwZeroCopy       ? "AV1 only with zero-copy output"
+                            : highBitDepth && !hwZeroCopy                     ? "10-bit only with zero-copy output"
+                            : highBitDepth && !tenBitHw                       ? "10-bit not for this codec"
+                                                                              : nullptr;
+        const bool hwEligible = hwDec != nullptr && notHw == nullptr;
+        if (hwDec != nullptr && !hwEligible) {
+            PIXELVR_LOG_INFO("MediaEngine: %s %d-bit %dx%d: software decoder (hardware: %s)", avcodec_get_name(codecId),
+                             depth, par->width, par->height, notHw);
+        } else if (av1Software && !forceSoftware) {
+            PIXELVR_LOG_INFO("MediaEngine: AV1 in software (PIXELVR_AV1_SW)");
         }
+        const AVCodec* decoder = hwEligible ? hwDec : nullptr;
+        bool hardware = decoder != nullptr;
+        if (decoder == nullptr) decoder = softwareDecoderFor(codecId);
         if (decoder == nullptr) {
             impl_->setLastError(std::string("no decoder for ") + avcodec_get_name(codecId) + " video");
             PIXELVR_LOG_ERROR("MediaEngine: no decoder for %s", shown);
@@ -3269,7 +3357,7 @@ bool MediaEngine::open(const std::string& path) {
                                  holders.empty() ? "" : " (decoder also open in: ",
                                  holders.empty() ? "" : (holders + ")").c_str());
                 hardware = false;
-                decoder = avcodec_find_decoder(codecId);
+                decoder = softwareDecoderFor(codecId);
                 if (decoder == nullptr || !open_with(decoder)) {
                     impl_->setLastError(std::string("cannot decode ") + avcodec_get_name(codecId) + " video");
                     PIXELVR_LOG_ERROR("MediaEngine: failed to open decoder for %s",
@@ -3316,10 +3404,11 @@ bool MediaEngine::open(const std::string& path) {
             impl_->codecName = std::string(decoder->name) + (hardware ? " (hw)" : " (sw)");
         }
         // A hardware session that stops while playing may hand over to software where software keeps
-        // up (up to 4K at 60 fps); above that it would only stutter and take every core.
-        const double pxRate = static_cast<double>(stream->codecpar->width) * stream->codecpar->height *
-                              (impl_->frameRate > 0.0 ? impl_->frameRate : 30.0);
-        impl_->swFallbackAllowed = hardware && pxRate <= 3840.0 * 2160.0 * 60.0 && avcodec_find_decoder(codecId) != nullptr;
+        // up (up to 4K at 60 fps; 8-bit AV1 through dav1d up to about 8K30: softwareKeepsUp); above that
+        // it would only stutter and take every core.
+        impl_->swFallbackAllowed = hardware && softwareDecoderFor(codecId) != nullptr &&
+                                   softwareKeepsUp(codecId, stream->codecpar->width, stream->codecpar->height,
+                                                   impl_->frameRate, highBitDepth);
         impl_->decodedCount.store(0);
     }
 

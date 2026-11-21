@@ -1,0 +1,223 @@
+--- a/configure
++++ b/configure
+@@ -3406,6 +3406,9 @@
+ av1_qsv_decoder_select="qsvdec"
+ av1_qsv_encoder_deps="libvpl"
+ av1_qsv_encoder_select="qsvenc"
++# No header check: build headers older than Linux 7.0 (Debian trixie: 6.12) lack
++# V4L2_PIX_FMT_AV1, which v4l2_fmt.c defines itself; the driver is asked at run time.
++av1_v4l2m2m_decoder_deps="v4l2_m2m"
+ av1_vaapi_encoder_deps="VAEncPictureParameterBufferAV1"
+ av1_vaapi_encoder_select="cbs_av1 vaapi_encode"
+ av1_vulkan_encoder_deps="vulkan_1_4"
+--- a/libavcodec/Makefile
++++ b/libavcodec/Makefile
+@@ -273,6 +273,7 @@
+ OBJS-$(CONFIG_AV1_MEDIACODEC_ENCODER)  += mediacodecenc.o
+ OBJS-$(CONFIG_AV1_NVENC_ENCODER)       += nvenc_av1.o nvenc.o
+ OBJS-$(CONFIG_AV1_QSV_ENCODER)         += qsvenc_av1.o
++OBJS-$(CONFIG_AV1_V4L2M2M_DECODER)     += v4l2_m2m_dec.o
+ OBJS-$(CONFIG_AV1_VAAPI_ENCODER)       += vaapi_encode_av1.o av1_levels.o
+ OBJS-$(CONFIG_AV1_VULKAN_ENCODER)      += vulkan_encode.o vulkan_encode_av1.o \
+                                           hw_base_encode.o av1_levels.o
+--- a/libavcodec/allcodecs.c
++++ b/libavcodec/allcodecs.c
+@@ -849,6 +849,7 @@
+ extern const FFCodec ff_av1_mediacodec_encoder;
+ extern const FFCodec ff_av1_nvenc_encoder;
+ extern const FFCodec ff_av1_qsv_decoder;
++extern const FFCodec ff_av1_v4l2m2m_decoder;
+ extern const FFCodec ff_av1_qsv_encoder;
+ extern const FFCodec ff_av1_amf_encoder;
+ extern const FFCodec ff_av1_amf_decoder;
+--- a/libavcodec/v4l2_context.c
++++ b/libavcodec/v4l2_context.c
+@@ -428,6 +428,35 @@
+             ctx_to_m2mctx(ctx)->reinit = 1;
+             return NULL;
+         }
++        if (!V4L2_TYPE_IS_OUTPUT(ctx->type) &&
++            ctx_to_m2mctx(ctx)->output.av_codec_id == AV_CODEC_ID_AV1 &&
++            !(buf.flags & V4L2_BUF_FLAG_LAST) &&
++            !(V4L2_TYPE_IS_MULTIPLANAR(buf.type) ? buf.m.planes[0].bytesused : buf.bytesused) &&
++            (!ctx_to_m2mctx(ctx)->draining || (buf.flags & V4L2_BUF_FLAG_ERROR)) &&
++            buf.index < ctx->num_buffers) {
++            /* No picture in it: Iris hands back a capture buffer empty (and
++             * flagged ERROR) for every decoded frame that is not shown, e.g.
++             * AV1 show_frame = 0, several per temporal unit with SVT-AV1.
++             * Give it straight back instead of passing on its old pixels.
++             * (While draining, an empty buffer without ERROR is still the
++             * legacy end of stream.) AV1 only: Iris also empties the buffer of
++             * a corrupt or overflowed frame, which H.264 / HEVC / VP9 keep
++             * passing on as before. */
++            if (!((V4L2m2mPriv *)ctx_to_m2mctx(ctx)->priv)->av1_empty_skipped++)
++                av_log(logger(ctx), AV_LOG_INFO, "%s: empty buffers (frames not shown) given back to the driver\n",
++                       ctx->name);
++            avbuf = &ctx->buffers[buf.index];
++            avbuf->buf = buf;
++            if (V4L2_TYPE_IS_MULTIPLANAR(ctx->type)) {
++                memcpy(avbuf->planes, planes, sizeof(planes));
++                avbuf->buf.m.planes = avbuf->planes;
++            }
++            if (ff_v4l2_buffer_enqueue(avbuf) < 0) {
++                av_log(logger(ctx), AV_LOG_WARNING, "%s: requeue of an empty buffer failed\n", ctx->name);
++                avbuf->status = V4L2BUF_AVAILABLE;
++            }
++            goto start;
++        }
+         if (ctx_to_m2mctx(ctx)->draining && !V4L2_TYPE_IS_OUTPUT(ctx->type)) {
+             int bytesused = V4L2_TYPE_IS_MULTIPLANAR(buf.type) ?
+                             buf.m.planes[0].bytesused : buf.bytesused;
+@@ -816,6 +845,19 @@
+         return AVERROR(errno);
+     }
+ 
++    if (!V4L2_TYPE_IS_OUTPUT(ctx->type)) {
++        /* INFO, so the player's log (INFO and above at debug) shows it. Without
++         * drm_prime the driver minimum was not asked at REQBUFS: read the
++         * control instead (0 when the driver has none). */
++        unsigned driver_min = min_count;
++        if (!driver_min) {
++            struct v4l2_control ctrl = { .id = V4L2_CID_MIN_BUFFERS_FOR_CAPTURE };
++            if (!ioctl(s->fd, VIDIOC_G_CTRL, &ctrl) && ctrl.value > 0)
++                driver_min = ctrl.value;
++        }
++        av_log(logger(ctx), AV_LOG_INFO, "%s: %u buffers (driver minimum %u)\n",
++               ctx->name, req.count, driver_min);
++    }
+     if (req.count < required)
+         return AVERROR(ENOMEM);
+     ctx->num_buffers = req.count;
+--- a/libavcodec/v4l2_fmt.c
++++ b/libavcodec/v4l2_fmt.c
+@@ -23,6 +23,10 @@
+ 
+ #include <linux/videodev2.h>
+ #include <search.h>
++#ifndef V4L2_PIX_FMT_AV1
++/* Linux 7.0 uapi (stateful AV1, "AV1 OBU Stream"); older build headers lack it. */
++#define V4L2_PIX_FMT_AV1 v4l2_fourcc('A', 'V', '0', '1')
++#endif
+ #include "v4l2_fmt.h"
+ 
+ #define V4L2_FMT(x) V4L2_PIX_FMT_##x
+@@ -104,6 +108,7 @@
+ #ifdef V4L2_PIX_FMT_HEVC
+     { AV_FMT(NONE),        AV_CODEC(HEVC),        V4L2_FMT(HEVC) },
+ #endif
++    { AV_FMT(NONE),        AV_CODEC(AV1),         V4L2_FMT(AV1) },
+ #ifdef V4L2_PIX_FMT_VC1_ANNEX_G
+     { AV_FMT(NONE),        AV_CODEC(VC1),         V4L2_FMT(VC1_ANNEX_G) },
+ #endif
+--- a/libavcodec/v4l2_m2m.h
++++ b/libavcodec/v4l2_m2m.h
+@@ -81,6 +81,8 @@
+     struct v4l2_rect drm_crop, next_crop;
+     struct v4l2_format next_format;
+     uint32_t drm_format;
++    int av1_seq_hdr_checked;
++    unsigned av1_empty_skipped;
+ } V4L2m2mPriv;
+ 
+ /**
+--- a/libavcodec/v4l2_m2m_dec.c
++++ b/libavcodec/v4l2_m2m_dec.c
+@@ -139,6 +139,75 @@
+     return 0;
+ }
+ 
++/* Whether an AV1 low-overhead OBU stream (as in MP4 / MKV / IVF packets)
++ * contains a sequence header OBU. */
++static int v4l2_av1_has_seq_hdr(const uint8_t *p, int size)
++{
++    while (size > 0) {
++        int type = (p[0] >> 3) & 15, hdr = 1 + !!(p[0] & 4), i;
++        uint64_t len = 0;
++
++        if (type == 1)
++            return 1;
++        if (!(p[0] & 2))    /* no obu_size: the OBU runs to the end */
++            return 0;
++        for (i = 0; i < 8; i++) {
++            if (hdr + i >= size)
++                return 0;
++            len |= (uint64_t)(p[hdr + i] & 0x7f) << (7 * i);
++            if (!(p[hdr + i] & 0x80))
++                break;
++        }
++        if (i == 8)
++            return 0;
++        hdr += i + 1;
++        if (len > (uint64_t)(size - hdr))
++            return 0;
++        p    += hdr + len;
++        size -= hdr + len;
++    }
++    return 0;
++}
++
++/* The stateful AV1 decoder ("one temporal unit per buffer in OBU stream
++ * format") needs the sequence header in-band before the first frame. MP4/MKV
++ * keep it in av1C (extradata: 4 bytes, then configOBUs) and usually repeat it
++ * in every key frame; when the first packet has none, send configOBUs in
++ * front of it. A seek reopens the decoder or starts at a key frame. */
++static int v4l2_av1_first_packet(AVCodecContext *avctx, AVPacket *pkt)
++{
++    const uint8_t *obus = avctx->extradata;
++    int size = avctx->extradata_size, ret;
++    AVPacket *tmp;
++
++    if (v4l2_av1_has_seq_hdr(pkt->data, pkt->size))
++        return 0;
++    if (size > 4 && (obus[0] & 0x80)) {  /* av1C marker bit; an OBU header has it 0 */
++        obus += 4;
++        size -= 4;
++    }
++    if (size <= 0 || !v4l2_av1_has_seq_hdr(obus, size))
++        return 0;
++
++    tmp = av_packet_alloc();
++    if (!tmp)
++        return AVERROR(ENOMEM);
++    ret = av_new_packet(tmp, size + pkt->size);
++    if (ret >= 0)
++        ret = av_packet_copy_props(tmp, pkt);
++    if (ret < 0) {
++        av_packet_free(&tmp);
++        return ret;
++    }
++    memcpy(tmp->data, obus, size);
++    memcpy(tmp->data + size, pkt->data, pkt->size);
++    av_packet_unref(pkt);
++    av_packet_move_ref(pkt, tmp);
++    av_packet_free(&tmp);
++    av_log(avctx, AV_LOG_VERBOSE, "AV1: sequence header from extradata sent in-band\n");
++    return 0;
++}
++
+ static int v4l2_receive_frame(AVCodecContext *avctx, AVFrame *frame)
+ {
+     V4L2m2mContext *s = ((V4L2m2mPriv*)avctx->priv_data)->context;
+@@ -169,6 +238,14 @@
+                 return ff_v4l2_context_dequeue_frame(capture, frame, 0);
+             else if (ret != AVERROR_EOF)
+                 return ret;
++        } else if (avctx->codec_id == AV_CODEC_ID_AV1 &&
++                   !((V4L2m2mPriv *)avctx->priv_data)->av1_seq_hdr_checked) {
++            ((V4L2m2mPriv *)avctx->priv_data)->av1_seq_hdr_checked = 1;
++            ret = v4l2_av1_first_packet(avctx, &s->buf_pkt);
++            if (ret < 0) {
++                av_packet_unref(&s->buf_pkt);
++                return ret;
++            }
+         }
+     }
+ 
+@@ -283,6 +360,7 @@
+         .p.wrapper_name = "v4l2m2m", \
+     }
+ 
++M2MDEC(av1,   "AV1",   AV_CODEC_ID_AV1,        NULL);
+ M2MDEC(h264,  "H.264", AV_CODEC_ID_H264,       "h264_mp4toannexb");
+ M2MDEC(hevc,  "HEVC",  AV_CODEC_ID_HEVC,       "hevc_mp4toannexb");
+ M2MDEC(mpeg1, "MPEG1", AV_CODEC_ID_MPEG1VIDEO, NULL);

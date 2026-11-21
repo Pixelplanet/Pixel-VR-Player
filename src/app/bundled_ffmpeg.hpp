@@ -1,6 +1,7 @@
 #pragma once
 // Release builds carry the patched FFmpeg libraries (zero-copy dma-buf decode,
-// AV1 via dav1d; see third_party/ffmpeg) inside the executable, so every
+// AV1 in hardware through av1_v4l2m2m with dav1d as the software fallback; see
+// third_party/ffmpeg) inside the executable, so every
 // installer and updater delivers them. At start they are unpacked to
 // ~/.cache/pixelvr/ffmpeg/<id>/ and the program restarts itself with them on
 // LD_LIBRARY_PATH — only while the system FFmpeg is the release they were

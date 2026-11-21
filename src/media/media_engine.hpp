@@ -9,12 +9,29 @@
 #include <string>
 #include <vector>
 
+#ifdef PIXELVR_HAVE_MEDIA
+extern "C" {
+#include <libavcodec/codec_id.h>
+}
+struct AVCodec;
+#endif
+
 namespace pixelvr {
 
 class RemoteFile;
 // Opens a file on a network share (smb://, sftp://, dav(s)://) for reading: its own connection, as
 // playback uses. Null on failure (`err` says why).
 std::unique_ptr<RemoteFile> openRemoteMedia(const std::string& path, std::string& err);
+
+#ifdef PIXELVR_HAVE_MEDIA
+// The software decoder for `id`: never a hardware wrapper (v4l2m2m and the like), and dav1d for AV1
+// (FFmpeg's own "av1" decoder only drives hardware accelerators). Independent of the order FFmpeg
+// registers its decoders in, which the bundled av1_v4l2m2m could change. Null when there is none.
+// Scrub preview, letterbox detection and thumbnails use it so they never take a hardware session.
+const AVCodec* softwareDecoderFor(AVCodecID id);
+// The decoder has the dmabuf patch's drm_prime option (zero-copy dma-buf output, the bundled FFmpeg).
+bool decoderHasDrmPrime(const AVCodec* dec);
+#endif
 
 // A decoded video frame in NV12 (8-bit luma plane + interleaved CbCr). YUV->RGB
 // conversion happens on the GPU. `serial` increases monotonically so consumers

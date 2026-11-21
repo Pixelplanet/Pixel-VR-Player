@@ -23,6 +23,7 @@ extern "C" {
 #include <libswscale/swscale.h>
 }
 #include "media/cover_art.hpp"
+#include "media/media_engine.hpp"
 #include "media/stereo_detect.hpp"
 #endif
 
@@ -288,17 +289,9 @@ bool ThumbnailCache::extractThumbnailAndMeta(const std::string& videoPath,
     }
     outMeta.ready = true;
 
-    // Find standard software decoder for thumbnail extraction so we never touch V4L2/DRM hardware slots
-    // AV1: only dav1d works here (FFmpeg's own decoder needs hardware support).
-    const AVCodec* dec = (st->codecpar->codec_id == AV_CODEC_ID_AV1) ? avcodec_find_decoder_by_name("libdav1d")
-                                                                     : avcodec_find_decoder(st->codecpar->codec_id);
-    if (dec && dec->name && std::strstr(dec->name, "v4l2") != nullptr) {
-        if (st->codecpar->codec_id == AV_CODEC_ID_HEVC) {
-            if (const AVCodec* sw = avcodec_find_decoder_by_name("hevc")) dec = sw;
-        } else if (st->codecpar->codec_id == AV_CODEC_ID_H264) {
-            if (const AVCodec* sw = avcodec_find_decoder_by_name("h264")) dec = sw;
-        }
-    }
+    // A software decoder for thumbnail extraction, so we never touch the V4L2 / DRM hardware slots
+    // (AV1: dav1d; FFmpeg's own AV1 decoder needs hardware support).
+    const AVCodec* dec = softwareDecoderFor(st->codecpar->codec_id);
     if (!dec) {
         avformat_close_input(&fmt);
         return false;

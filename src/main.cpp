@@ -13,6 +13,7 @@
 #ifdef PIXELVR_HAVE_MEDIA
 #include "media/media_engine.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -79,9 +80,31 @@ bool dumpSubtitlePicture(const pixelvr::MediaEngine::SubtitlePicture& pic, const
     return ok;
 }
 
+// A DRM fourcc as text ("NV12", "P010"), for the log.
+std::string fourccText(std::uint32_t fourcc) {
+    std::string s(4, '?');
+    for (int i = 0; i < 4; ++i) {
+        const char c = static_cast<char>((fourcc >> (8 * i)) & 0xFF);
+        if (c >= 0x20 && c < 0x7F) s[static_cast<std::size_t>(i)] = c;
+    }
+    return s;
+}
+
+// Gives back a zero-copy frame the probe has looked at, the way the renderer does once it is done
+// with one: the dma-buf fd is ours to close, and dropping keepAlive lets the decoder reuse the capture
+// buffer (fd -1 too: latestDrmFrame closes a handle it finds still set).
+void releaseDrmFrame(pixelvr::DrmVideoFrame& drm) {
+    if (drm.fd >= 0) ::close(drm.fd);
+    drm.fd = -1;
+    drm.keepAlive.reset();
+}
+
 // Headless decode probe: opens the media (including smb:// streams) and samples
-// a few decoded frames, reporting chroma statistics. Runs without OpenXR so the
-// decode/streaming path can be verified on-device without the headset.
+// a few decoded frames, reporting chroma statistics (copy path) or the dma-buf's
+// format (zero-copy path). Runs without OpenXR so the decode/streaming path can
+// be verified on-device without the headset.
+// PIXELVR_PROBE_SECONDS=<n>: then plays n seconds and compares the frames
+// delivered against the file's frame rate (hardware vs software throughput).
 int run_probe(const std::string& path) {
     pixelvr::MediaEngine media;
     if (!media.open(path)) {
@@ -90,12 +113,28 @@ int run_probe(const std::string& path) {
     }
     PIXELVR_LOG_INFO("probe: opened %s  %dx%d  %.1fs", path.c_str(), media.width(),
                      media.height(), media.duration());
+    PIXELVR_LOG_INFO("probe: codec %s, file %.3f fps", media.codecName().c_str(), media.frameRate());
     // PIXELVR_PROBE_SEEK=<seconds>: jump there first (as a resumed film does).
     if (const char* seekEnv = std::getenv("PIXELVR_PROBE_SEEK")) media.seek(std::atof(seekEnv));
     pixelvr::VideoFrame frame;
+    pixelvr::DrmVideoFrame drmFrame;
     int got = 0;
     for (int i = 0; i < 600 && got < 5; ++i) {
-        if (media.latestFrame(frame) && !frame.uv.empty()) {
+        // (The engine asks before a seek or a decoder change; the probe holds no frame by then.)
+        if (media.needsFrameRelease()) media.confirmFrameRelease();
+        if (media.drmActive()) {
+            if (media.latestDrmFrame(drmFrame) && drmFrame.fd >= 0) {
+                ++got;
+                PIXELVR_LOG_INFO(
+                    "probe: frame %d  dma-buf %s mod=0x%llx  %dx%d pitch=%d/%d offset=%d/%d crop=%d,%d,%d,%d "
+                    "%lld bytes  cs=%d range=%d",
+                    got, fourccText(drmFrame.fourcc).c_str(), static_cast<unsigned long long>(drmFrame.modifier),
+                    drmFrame.width, drmFrame.height, drmFrame.pitch[0], drmFrame.pitch[1], drmFrame.offset[0],
+                    drmFrame.offset[1], drmFrame.crop[0], drmFrame.crop[1], drmFrame.crop[2], drmFrame.crop[3],
+                    static_cast<long long>(drmFrame.size), drmFrame.colorspace, static_cast<int>(drmFrame.fullRange));
+            }
+            releaseDrmFrame(drmFrame);
+        } else if (media.latestFrame(frame) && !frame.uv.empty()) {
             unsigned long sum = 0;
             unsigned mn = 255, mx = 0;
             std::size_t near0 = 0;
@@ -115,6 +154,54 @@ int run_probe(const std::string& path) {
                 static_cast<double>(near0) / frame.uv.size());
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    }
+    // Throughput: frames taken as the screen would take them (polled far more often than a frame lasts),
+    // the decoder's own count, and how far the picture moved on, against the time that passed.
+    if (const char* secEnv = std::getenv("PIXELVR_PROBE_SECONDS"); secEnv != nullptr && std::atof(secEnv) > 0.0) {
+        const double want = std::atof(secEnv);
+        const std::uint64_t decoded0 = media.decodedFrames();
+        const std::uint64_t late0 = media.lateFrames();
+        const std::uint64_t waits0 = media.clockWaits();
+        std::uint64_t shown = 0;
+        double firstPts = -1.0, lastPts = -1.0;
+        const auto t0 = std::chrono::steady_clock::now();
+        double elapsed = 0.0;
+        while (elapsed < want && !media.eof() && !media.decoderFailed()) {
+            if (media.needsFrameRelease()) media.confirmFrameRelease();
+            bool fresh = false;
+            double pts = 0.0;
+            if (media.drmActive()) {
+                if (media.latestDrmFrame(drmFrame) && drmFrame.fd >= 0) {
+                    fresh = true;
+                    pts = drmFrame.pts;
+                }
+                releaseDrmFrame(drmFrame);
+            } else if (media.latestFrame(frame)) {
+                fresh = true;
+                pts = frame.pts;
+            }
+            if (fresh) {
+                ++shown;
+                if (firstPts < 0.0) firstPts = pts;
+                lastPts = pts;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        }
+        const double secs = std::max(elapsed, 1e-3);
+        const std::uint64_t decoded = media.decodedFrames() - decoded0;
+        const double fileFps = media.frameRate();
+        const double shownFps = static_cast<double>(shown) / secs;
+        PIXELVR_LOG_INFO("probe: %.1f s with %s: %llu frames shown = %.2f fps (file %.3f fps: %.0f %%), "
+                         "%llu decoded = %.2f fps, %llu late, %llu clock waits, picture moved %.2f s%s",
+                         elapsed, media.codecName().c_str(), static_cast<unsigned long long>(shown), shownFps, fileFps,
+                         fileFps > 0.0 ? 100.0 * shownFps / fileFps : 0.0, static_cast<unsigned long long>(decoded),
+                         static_cast<double>(decoded) / secs,
+                         static_cast<unsigned long long>(media.lateFrames() - late0),
+                         static_cast<unsigned long long>(media.clockWaits() - waits0),
+                         lastPts >= firstPts && firstPts >= 0.0 ? lastPts - firstPts : 0.0,
+                         media.eof() ? " (end of file)" : media.decoderFailed() ? " (decoder gave up)" : "");
+        if (media.decoderFailed()) PIXELVR_LOG_WARN("probe: %s", media.lastError().c_str());
     }
     // Subtitle files outside the file (next to a video on a network share): read here at once, the way
     // the player's worker does after the start. PIXELVR_PROBE_SUB_URL=<http address>: one more, fetched
@@ -236,6 +323,12 @@ int main(int argc, char** argv) {
                     avcodec_version() >> 16, (avcodec_version() >> 8) & 0xFF, avcodec_version() & 0xFF,
                     pixelvr::usingBundledFfmpeg() ? " (bundled)" : "", zeroCopy ? "yes" : "no",
                     avcodec_find_decoder_by_name("libdav1d") ? "yes" : "no");
+        // AV1 plays on the hardware only through a wrapper with drm_prime (the bundled FFmpeg).
+        for (const char* name : {"av1_v4l2m2m", "vp9_v4l2m2m"}) {
+            const AVCodec* dec = avcodec_find_decoder_by_name(name);
+            std::printf("%s hardware (%s): %s (drm_prime %s)\n", name[0] == 'a' ? "AV1" : "VP9", name,
+                        dec ? "yes" : "no", pixelvr::decoderHasDrmPrime(dec) ? "yes" : "no");
+        }
         return 0;
     }
 #endif

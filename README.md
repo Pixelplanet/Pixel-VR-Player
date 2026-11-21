@@ -457,9 +457,13 @@ also after renaming it.
 
 Requirements and tips:
 
-- **8-bit H.264, HEVC or VP9** play on the hardware decoder (4:2:0). 10-bit / Main10
-  and **AV1** are decoded on the CPU (AV1 4K at 25-30 fps runs smoothly).
+- **H.264, HEVC, VP9 and AV1** play on the hardware decoder (4:2:0, 8-bit). 10-bit
+  HEVC Main10 and AV1 Main go through the zero-copy path (P010 + UBWC). 4:4:4, 4:2:2,
+  12-bit, H.264 High 10 and 10-bit VP9 are decoded on the CPU. If the hardware decoder
+  does not start, AV1 plays in software (dav1d) up to about 8K30 (10-bit: 4K60), the other
+  codecs up to 4K60.
 - `PIXELVR_FORCE_SW=1` forces software decode (useful for debugging).
+  `PIXELVR_AV1_SW=1` decodes only AV1 in software, `PIXELVR_AV1_10BIT_SW=1` only 10-bit AV1.
 - `PIXELVR_LOG=debug` raises log verbosity.
 
 ## License & Acknowledgements

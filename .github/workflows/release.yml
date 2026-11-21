@@ -46,9 +46,9 @@ jobs:
           bash -n tools/package-release.sh
           bash -n tools/build.sh
 
-      # The player's own FFmpeg 8.0 (zero-copy dma-buf decode, AV1 via dav1d),
-      # built against here and embedded into the player, which unpacks it at
-      # start (src/app/bundled_ffmpeg.cpp).
+      # The player's own FFmpeg 8.0 (zero-copy dma-buf decode; AV1 in hardware
+      # (av1_v4l2m2m), dav1d as fallback), built against here and embedded into
+      # the player, which unpacks it at start (src/app/bundled_ffmpeg.cpp).
       - name: Build patched FFmpeg
         run: JOBS="$(nproc)" bash third_party/ffmpeg/build.sh "$PWD/ffbuild"
 
@@ -110,6 +110,9 @@ jobs:
           # The patched FFmpeg is embedded, and its sources ship (LGPL).
           nm build/bin/pixelvr | grep -q pvr_ffmpeg_avcodec_start
           tar -tzf pixelvr-linux-arm64.tar.gz | grep -q '/ffmpeg-source/dmabuf.patch$'
+          tar -tzf pixelvr-linux-arm64.tar.gz | grep -q '/ffmpeg-source/av1-8.0.patch$'
+          # The hardware AV1 decoder made it into the embedded libavcodec.
+          strings ffbuild/prefix/lib/libavcodec.so.62 | grep -qx av1_v4l2m2m
           tar -tzf pixelvr-linux-arm64.tar.gz | grep -q '^PixelVRPlayer/run.sh$'
           tar -tzf pixelvr-linux-arm64.tar.gz | grep -q '^PixelVRPlayer/install.sh$'
           tar -tzf pixelvr-linux-arm64.tar.gz | grep -q '^PixelVRPlayer/uninstall.sh$'

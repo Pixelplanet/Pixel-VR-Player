@@ -3,7 +3,7 @@
 # V4L2-M2M decoder patched to export capture buffers as AV_PIX_FMT_DRM_PRIME
 # (dmabuf) so decoded frames are imported straight into Vulkan (zero-copy) and
 # sampled through a VkSamplerYcbcrConversion. Handles NV12 (8-bit) and P010
-# (10-bit HEVC, Qualcomm UBWC) up to 8K.
+# (10-bit HEVC and AV1, Qualcomm UBWC) up to 8K.
 #
 # The whole set (libavcodec, libavformat, libavutil, libswscale, libswresample)
 # is built and installed into $work/prefix. Release builds embed it into the
@@ -12,14 +12,17 @@
 # to 8 once broke every installed copy). On the device itself the dev wrapper
 # may just put $work/prefix/lib first on LD_LIBRARY_PATH.
 #
+# AV1 goes to the hardware too (av1_v4l2m2m, av1-8.0.patch): SteamOS 0.5.10's
+# in-tree qcom_iris driver decodes AV1 ('AV01', one temporal unit per buffer).
+#
 # Runtime dependencies outside FFmpeg: libgnutls (https for streams), libdav1d
-# (AV1 in software: the Iris hardware decoder has no AV1), zlib. All ship with
-# SteamOS.
+# (AV1 in software: older SteamOS, and what the hardware does not take), zlib.
+# All ship with SteamOS.
 #
 # Run:  bash build.sh [workdir]   (default ~/ffbuild8)
 #
-# LGPL: the patch modifies FFmpeg (LGPL v2.1+). The resulting libraries are
-# LGPL; keep this directory (patch) plus the FFmpeg 8.0 source available. See
+# LGPL: the patches modify FFmpeg (LGPL v2.1+). The resulting libraries are
+# LGPL; keep this directory (patches) plus the FFmpeg 8.0 source available. See
 # README.txt.
 set -euo pipefail
 
@@ -45,6 +48,7 @@ rm -rf "ffmpeg-${version}"
 tar xf "$tarball"
 cd "ffmpeg-${version}"
 patch -p1 < "$here/dmabuf-8.0.patch"   # V4L2 dmabuf (AV_PIX_FMT_DRM_PRIME) export
+patch -p1 < "$here/av1-8.0.patch"      # av1_v4l2m2m (stateful AV1 on Iris)
 
 cd "$work"
 rm -rf build prefix && mkdir build && cd build
@@ -54,6 +58,12 @@ rm -rf build prefix && mkdir build && cd build
     --disable-avdevice --disable-avfilter --disable-encoders --disable-muxers \
     --enable-v4l2-m2m --enable-shared --disable-static \
     --enable-libdav1d --enable-zlib --enable-gnutls
+# configure drops a V4L2-M2M decoder silently when a check or dependency fails
+# (the release container has Linux 6.12 headers): fail the build instead.
+for d in H264 HEVC VP9 AV1; do
+    grep -q "^#define CONFIG_${d}_V4L2M2M_DECODER 1" config_components.h ||
+        { echo "build.sh: ${d} V4L2-M2M decoder not enabled" >&2; exit 1; }
+done
 make -j"$jobs"
 make install
 

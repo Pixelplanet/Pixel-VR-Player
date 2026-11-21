@@ -166,12 +166,7 @@ float LetterboxDetector::measure(const std::string& path, int* framesJudged) {
         if (vs < 0 || (fmt->streams[vs]->disposition & AV_DISPOSITION_ATTACHED_PIC)) break;
         AVStream* st = fmt->streams[vs];
         // Software decoders only (the hardware one belongs to playback); AV1 via dav1d.
-        const AVCodec* dec = st->codecpar->codec_id == AV_CODEC_ID_AV1 ? avcodec_find_decoder_by_name("libdav1d")
-                                                                        : avcodec_find_decoder(st->codecpar->codec_id);
-        if (dec && std::strstr(dec->name, "v4l2")) {
-            if (st->codecpar->codec_id == AV_CODEC_ID_HEVC) dec = avcodec_find_decoder_by_name("hevc");
-            else if (st->codecpar->codec_id == AV_CODEC_ID_H264) dec = avcodec_find_decoder_by_name("h264");
-        }
+        const AVCodec* dec = softwareDecoderFor(st->codecpar->codec_id);
         if (!dec) break;
         AVCodecContext* cc = avcodec_alloc_context3(dec);
         avcodec_parameters_to_context(cc, st->codecpar);

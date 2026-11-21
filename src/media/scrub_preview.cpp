@@ -1,5 +1,6 @@
 #include "media/scrub_preview.hpp"
 
+#include "media/media_engine.hpp"
 #include "media/vault_avio.hpp"
 #include "util/logging.hpp"
 
@@ -50,12 +51,8 @@ struct Decoder {
         stream = av_find_best_stream(fmt, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
         if (stream < 0) return false;
         const AVCodecParameters* par = fmt->streams[stream]->codecpar;
-        // Software decoders only: the V4L2 hardware slots belong to playback.
-        const AVCodec* dec = avcodec_find_decoder(par->codec_id);
-        if (dec && dec->name && std::strstr(dec->name, "v4l2") != nullptr) {
-            if (par->codec_id == AV_CODEC_ID_HEVC) dec = avcodec_find_decoder_by_name("hevc");
-            else if (par->codec_id == AV_CODEC_ID_H264) dec = avcodec_find_decoder_by_name("h264");
-        }
+        // Software decoders only (AV1: dav1d): the V4L2 hardware slots belong to playback.
+        const AVCodec* dec = softwareDecoderFor(par->codec_id);
         if (!dec) return false;
         ctx = avcodec_alloc_context3(dec);
         if (!ctx) return false;

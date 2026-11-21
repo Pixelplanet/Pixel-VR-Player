@@ -244,9 +244,17 @@ Projection and stereo layout are auto-detected from the **filename**:
 Example: `nature_360_tb.mp4` → 360° top/bottom stereo.
 
 Requirements:
-- **8-bit H.264 or HEVC**, even width/height (4:2:0). 10-bit/Main10 is not
-  supported by the hardware decoder path.
-- `PIXELVR_FORCE_SW=1` forces software decode (debugging).
+- **H.264, HEVC, VP9 or AV1**, even width/height (4:2:0), on the hardware decoder.
+  AV1 (8- and 10-bit) and 10-bit HEVC Main10 need the bundled FFmpeg (zero-copy,
+  10-bit as P010 + UBWC); without it AV1 is decoded by dav1d. 4:4:4, 4:2:2, 12-bit,
+  H.264 High 10 and 10-bit VP9 are decoded on the CPU. If the hardware session does
+  not start, AV1 falls back to dav1d (software) up to about 8K30 (10-bit: 4K60).
+- `PIXELVR_FORCE_SW=1` forces software decode (debugging); `PIXELVR_AV1_SW=1` only
+  for AV1, `PIXELVR_AV1_10BIT_SW=1` only for 10-bit AV1.
+- `pixelvr --ffmpeg-info` shows whether this FFmpeg has AV1 / VP9 hardware decode and
+  zero-copy (drm_prime). `PIXELVR_PROBE_SECONDS=30 pixelvr --probe <clip>` decodes a
+  clip headless and compares the frames delivered with the file's frame rate;
+  `PIXELVR_CAPTURE_BUFFERS=n` overrides the capture buffers asked for (testing only).
 - `PIXELVR_LOG=debug` raises log verbosity.
 
 ---
@@ -282,7 +290,7 @@ The script connects over SSH, triggers SteamVR's compositor screenshot API, fetc
 | `libavcodec.so.60: cannot open shared object file` | FFmpeg SONAME mismatch — do the [sysroot build](#the-library-compatibility-gotcha-important). |
 | XR init fails / `RUNTIME_UNAVAILABLE` over SSH | Launch from the Steam library once so SteamVR is running. |
 | `failed to open shader` | Ensure `shaders/` sits next to the binary, or set `PIXELVR_SHADER_DIR`. |
-| Black view, no video | Clip must be 8-bit H.264/HEVC, even dimensions; check `PIXELVR_LOG=debug`. |
+| Black view, no video | Clip must be H.264/HEVC/VP9/AV1 4:2:0, even dimensions; check `PIXELVR_LOG=debug`. |
 | No audio | Expected on the quick multiarch build; use the sysroot build. |
 
 ---
