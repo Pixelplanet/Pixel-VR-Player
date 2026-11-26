@@ -26,6 +26,7 @@
 #include "media/letterbox.hpp"
 #include "net/smb_credentials.hpp"
 #include "util/one_euro.hpp"
+#include "util/power_monitor.hpp"
 #include "xr/vr_app_manifest.hpp"
 
 #include <atomic>
@@ -823,6 +824,15 @@ private:
     std::atomic<bool> pauseLivestreams_{false};
     std::chrono::steady_clock::time_point lastGripFullRelease_{};
     void watchdogLoop();
+
+    // Power log (Settings > Power Log) and the stats overlay's watts: the monitor samples once a
+    // second on its own thread; the frame loop hands it the app's state once a second.
+    PowerMonitor power_;
+    std::chrono::steady_clock::time_point powerStateLast_{};
+    int powerFrames_ = 0;
+    bool powerLogFailed_ = false;  // the CSV could not be opened: no retry until the setting is toggled
+    void updatePowerLog(std::chrono::steady_clock::time_point now);
+    std::string powerStateRow(double renderFps);
 };
 
 } // namespace pixelvr

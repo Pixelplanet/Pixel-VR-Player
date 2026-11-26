@@ -127,6 +127,7 @@ pixelvr_compile_shaders(pixelvr_shaders
 # ---------------------------------------------------------------------------
 add_library(pixelvr_core STATIC
     src/util/logging.cpp
+    src/util/power_monitor.cpp
     src/xr/xr_result.cpp
     src/xr/xr_context.cpp
     src/xr/render_model.cpp
@@ -369,6 +370,8 @@ if(PIXELVR_BUILD_TOOLS)
     target_link_libraries(subtitle_sources_test PRIVATE pixelvr_core)
     add_executable(smb_login_test tools/smb_login_test.cpp)
     target_link_libraries(smb_login_test PRIVATE pixelvr_core)
+    add_executable(power_monitor_test tools/power_monitor_test.cpp)
+    target_link_libraries(power_monitor_test PRIVATE pixelvr_core)
 endif()
 
 # First-party plugins (docs/concepts/PLUGIN_SYSTEM_SPEC.md). Each lands in

@@ -257,6 +257,12 @@ public:
     };
     ViewFallbackStats viewFallbackStats() const { return viewFallbackStats_; }
     bool userPresent() const;
+    // Display rate: the native one (the shortest period of the last 10-20 s) and the one the
+    // runtime gives this frame (lower when it throttles the app). 0 before the first frame.
+    double nativeRefreshHz() const;
+    double frameRefreshHz() const {
+        return lastPeriod_ > 0 ? 1e9 / static_cast<double>(lastPeriod_) : 0.0;
+    }
 
 private:
     bool loadVulkanEnable2Functions();
@@ -314,6 +320,7 @@ private:
     XrDuration periodMinCur_ = 0;    // shortest display period this 10 s window
     XrDuration periodMinPrev_ = 0;   // ... and the last one (the native rate, not a throttled one)
     double periodWindowStart_ = -1.0;
+    XrDuration lastPeriod_ = 0;      // this frame's predictedDisplayPeriod
     bool renderScaleLogPending_ = false;
     double renderScaleLastLog_ = -1e9;
 

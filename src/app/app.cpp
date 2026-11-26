@@ -1310,6 +1310,25 @@ void App::updateStats() {
         std::snprintf(buf, sizeof(buf), "GPU n/a");
     }
     statsLines_.emplace_back(buf);
+    // Watts (the power monitor runs while this overlay or the power log is on).
+    if (power_.running()) {
+        const PowerMonitor::Sample ps = power_.latest();
+        if (ps.valid && ps.rails) {
+            std::snprintf(buf, sizeof(buf), "Power %.2f W  (CPU %.2f  GPU %.2f  other %.2f)", ps.vph, ps.cpu,
+                          ps.gpu, ps.other + ps.misc + ps.bob + ps.nsp);
+            statsLines_.emplace_back(buf);
+        }
+        if (ps.valid && ps.battery) {
+            if (ps.discharging) {
+                std::snprintf(buf, sizeof(buf), "Battery %.2f W  %d %%  %.0f C%s", ps.batteryW, ps.batteryPct,
+                              ps.batteryC, power_.logging() ? "  (logging)" : "");
+            } else {
+                std::snprintf(buf, sizeof(buf), "Battery charging  %d %%%s", ps.batteryPct,
+                              power_.logging() ? "  (logging)" : "");
+            }
+            statsLines_.emplace_back(buf);
+        }
+    }
     // GPU time per frame (timestamp queries, ~0.5 s average) and the eye
     // pass's MSAA / visibility-mask state.
     {
@@ -1354,6 +1373,172 @@ void App::updateStats() {
     }
 }
 #endif
+
+namespace {
+// Columns of the power log's state part (App::powerStateRow builds them in this order).
+constexpr const char* kPowerStateHeader =
+    "render_fps,refresh_Hz,frame_Hz,eye,msaa,gpu_ms,gpu_eye_ms,gpu_ui_ms,gpu_video_ms,session,menus,dock,glow,"
+    "screens,screen1,screen2,screen3";
+
+std::string powerLogDir() {
+    char exe[4096];
+    const ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+    std::string dir = n > 0 ? std::string(exe, static_cast<size_t>(n)) : std::string();
+    dir = dir.empty() ? std::string(std::getenv("HOME") ? std::getenv("HOME") : ".") + "/PixelVRPlayer"
+                      : dir.substr(0, dir.find_last_of('/'));
+    return dir + "/logs";
+}
+
+// A CSV field: no commas or line breaks (codec names never have them; this is a guard).
+std::string csvSafe(std::string s) {
+    for (char& c : s) {
+        if (c == ',' || c == '\n' || c == '\r' || c == '"') c = ' ';
+    }
+    return s;
+}
+}  // namespace
+
+// Once a second: start / stop the monitor to match the settings and hand it what the app is
+// doing. The state names no file, title or URL (codecs, sizes and flags only).
+void App::updatePowerLog(std::chrono::steady_clock::time_point now) {
+    if (xr_.sessionRunning()) ++powerFrames_;  // frames rendered (the idle branch passes too)
+    const bool wantLog = settings_.powerLog();
+    const bool want = wantLog || settings_.showStats();
+    if (!wantLog) powerLogFailed_ = false;  // switching it off and on again retries
+    if (!want) {
+        if (power_.running()) {
+            power_.stop();
+            PIXELVR_LOG_INFO("Power log: off");
+        }
+        powerStateLast_ = {};
+        return;
+    }
+    const bool firstState = powerStateLast_.time_since_epoch().count() == 0;
+    const double since = firstState ? 0.0 : std::chrono::duration<double>(now - powerStateLast_).count();
+    if (!firstState && since < 1.0) return;
+    const std::string row = powerStateRow(since > 0.0 ? powerFrames_ / since : 0.0);
+    power_.setState(row);  // before start(), so the first CSV line already has it
+    powerFrames_ = 0;
+    powerStateLast_ = now;
+
+    if (wantLog && !power_.logging() && !powerLogFailed_) {
+        const std::string dir = powerLogDir();
+        std::error_code ec;
+        std::filesystem::create_directories(dir, ec);
+        PowerMonitor::pruneOld(dir, "power-", ".csv", 19);  // with the new one: the last 20 sessions
+        char name[64] = "power.csv";
+        const std::time_t wall = std::time(nullptr);
+        std::tm lt{};
+        if (localtime_r(&wall, &lt)) std::strftime(name, sizeof(name), "power-%Y%m%d-%H%M%S.csv", &lt);
+        power_.start(dir + "/" + name, kPowerStateHeader);
+        if (power_.logging()) {
+            PIXELVR_LOG_INFO("Power log: writing logs/%s", name);
+        } else {
+            powerLogFailed_ = true;  // PowerMonitor said why; the overlay keeps sampling below
+            if (!power_.running()) power_.start(std::string(), kPowerStateHeader);
+        }
+    } else if (!wantLog && power_.logging()) {
+        power_.start(std::string(), kPowerStateHeader);  // keeps sampling for the overlay
+        PIXELVR_LOG_INFO("Power log: stopped (the stats overlay keeps the readings)");
+    } else if (!power_.running()) {
+        power_.start(std::string(), kPowerStateHeader);
+    }
+}
+
+std::string App::powerStateRow(double renderFps) {
+    char buf[256];
+    std::string r;
+    const bool running = xr_.sessionRunning();
+    int ew = 0, eh = 0;
+    if (!xr_.swapchains().empty()) {
+        const ViewSwapchain& esc = xr_.swapchains()[0];
+        ew = esc.renderWidth > 0 ? esc.renderWidth : esc.width;
+        eh = esc.renderHeight > 0 ? esc.renderHeight : esc.height;
+    }
+    const VulkanRenderer::GpuTimes& gt = renderer_.gpuTimesRecent();
+    // The renderer's GPU averages keep their last value while nothing renders: only report them for
+    // a second in which frames were rendered.
+    const bool gpuOk = running && renderFps >= 1.0 && gt.frames > 0;
+    std::snprintf(buf, sizeof(buf), "%.1f,%.1f,%.1f,%dx%d,%d,", running ? renderFps : 0.0, xr_.nativeRefreshHz(),
+                  xr_.frameRefreshHz(), ew, eh, renderer_.eyeMsaaSamples());
+    r += buf;
+    if (gpuOk) {
+        std::snprintf(buf, sizeof(buf), "%.2f,%.2f,%.2f,%.2f,", gt.total, gt.eye, gt.ui, gt.video);
+        r += buf;
+    } else {
+        r += ",,,,";
+    }
+    r += !running ? "stopped" : xr_.sessionFocused() ? "focused" : xr_.userPresent() ? "visible" : "idle";
+    r += ",";
+    std::string menus;
+    auto addMenu = [&](bool on, const char* name) {
+        if (!on) return;
+        if (!menus.empty()) menus += '+';
+        menus += name;
+    };
+    addMenu(settings_.isOpen(), "settings");
+#ifdef PIXELVR_HAVE_FREETYPE
+    addMenu(browser_.isOpen(), "library");
+#endif
+    addMenu(downloadsWindow_, "downloads");
+    addMenu(actionMenu_.visible, "menu");
+    addMenu(smbModal_.active || shareLogin_.active, "dialog");
+    addMenu(textEntry_.active, "keyboard");
+    r += menus.empty() ? "none" : menus;
+    std::snprintf(buf, sizeof(buf), ",%d,%d,", renderer_.controlBarVisible() ? 1 : 0, settings_.ambilightIdx());
+    r += buf;
+    int count = 0;
+    std::string scr;
+    for (int slot = 0; slot < VulkanRenderer::kMaxVideoSlots; ++slot) {
+        std::string s = "-";
+#ifdef PIXELVR_HAVE_MEDIA
+        const ScreenState& sc = screens_[slot];
+        if (sc.web) {
+            // A browser screen (Chromium decodes its video on the CPU). While a native Plex /
+            // Jellyfin video plays on it (webSuspended), that video is described after "+".
+            ++count;
+            const BrowserHost& bh = webHosts_[slot];
+            if (sc.webSuspended) {
+                s = "web suspended +";
+            } else {
+                std::snprintf(buf, sizeof(buf), "web %dx%d", bh.frameWidth(), bh.frameHeight());
+                s = buf;
+                const BrowserHost::VideoInfo& vi = bh.videoInfo();
+                if (vi.width > 0) {
+                    const std::string codec = vi.codecs.substr(0, vi.codecs.find(" ("));
+                    std::snprintf(buf, sizeof(buf), " video %dx%d %s %s", vi.width, vi.height,
+                                  codec.empty() ? "?" : codec.c_str(), bh.media().paused ? "pause" : "play");
+                    s += buf;
+                }
+            }
+        }
+        if (sc.opening && !sc.web) {
+            ++count;
+            s = "opening";
+        } else if (sc.open && (!sc.web || sc.webSuspended)) {
+            if (!sc.web) ++count;
+            const char* proj = sc.projection == 1 ? "360" : sc.projection == 2 ? "180" : "flat";
+            const char* st = sc.stereo == 1 ? "sbs" : sc.stereo == 2 ? "tb" : "mono";
+            const char* state = sc.stalled         ? "stalled"
+                                : sc.engine.eof()    ? "end"
+                                : sc.engine.paused() ? "pause"
+                                                     : "play";
+            std::string codec = sc.engine.codecName();
+            if (sc.engine.audioOnly()) {
+                std::snprintf(buf, sizeof(buf), "audio %s %s", codec.c_str(), state);
+            } else {
+                std::snprintf(buf, sizeof(buf), "%s %dx%d@%.2f %s %s%s %s", codec.c_str(), sc.engine.width(),
+                              sc.engine.height(), sc.engine.frameRate(), proj, st,
+                              sc.engine.drmActive() ? " zerocopy" : "", state);
+            }
+            s = (sc.web ? s + " " : std::string()) + buf;
+        }
+#endif
+        scr += "," + csvSafe(s);
+    }
+    r += std::to_string(count) + scr;
+    return r;
+}
 
 // Focus (grip + stick up / down): the user's own shift of the two eye pictures, only for a
 // stereo 180 / 360 video on the main screen (slot 0 is the only sphere); reset per video.
@@ -9509,8 +9694,10 @@ int App::run() {
                 }
             }
 #endif
+            updatePowerLog(nowT);
             renderer_.setStats(settings_.showStats(), statsLines_);
         } else {
+            updatePowerLog(std::chrono::steady_clock::now());
             // Idle until the runtime tells us to start rendering.
             std::this_thread::sleep_for(50ms);
         }
@@ -9532,6 +9719,7 @@ int App::run() {
     if (watchdogThread_.joinable()) {
         watchdogThread_.join();
     }
+    power_.stop();
     VrKeyboard::instance().shutdown();
     renderModels_.shutdown();  // destroy XR model handles before the session
     PIXELVR_LOG_INFO("Shutting down");

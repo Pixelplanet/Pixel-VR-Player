@@ -423,6 +423,8 @@ void SettingsMenu::refresh() {
         toggle("Multiple Screens", multiScreen_, Action::ToggleMultiScreen);
         toggle("Remove Black Bars", removeBlackBars_, Action::ToggleRemoveBlackBars);
         toggle("Debug Statistics", showStats_, Action::ToggleStats);
+        toggle("Power Log", powerLog_, Action::TogglePowerLog);
+        rows_.back().note = "On: writes the watts and what the player is doing to logs/power-*.csv once a second.";
     } else if (section_ == 1) {
         title_ = "Settings > UI & Appearance";
         choice("Text Size", kUiTextScaleNames[uiTextScaleIdx_ % kUiTextScaleCount],
@@ -1291,6 +1293,11 @@ SettingsMenu::Action SettingsMenu::activate() {
             saveConfig();
             refresh();
             break;
+        case Action::TogglePowerLog:
+            powerLog_ = !powerLog_;
+            saveConfig();
+            refresh();
+            break;
         case Action::CycleDistance: {
             const int idx = static_cast<int>(
                 std::lround((screenDistance_ - kDistanceMin) / kDistanceStep));
@@ -2079,6 +2086,7 @@ void SettingsMenu::loadConfig() {
             else if (key == "draw_models") drawModels_ = (val == "1");
             else if (key == "button_labels") buttonLabels_ = (val == "1");
             else if (key == "show_stats") showStats_ = (val == "1");
+            else if (key == "power_log") powerLog_ = (val == "1");
             else if (key == "distance") screenDistance_ = std::clamp(std::stof(val), kDistanceMin, 10.0f);
             // Old press-to-bind keys: buttons are assigned in SteamVR now, so
             // these are only read to tell the user custom choices were reset.
@@ -2182,6 +2190,7 @@ void SettingsMenu::saveConfig() const {
             file << "draw_models=" << (drawModels_ ? 1 : 0) << "\n";
             file << "button_labels=" << (buttonLabels_ ? 1 : 0) << "\n";
             file << "show_stats=" << (showStats_ ? 1 : 0) << "\n";
+            file << "power_log=" << (powerLog_ ? 1 : 0) << "\n";
             file << "distance=" << screenDistance_ << "\n";
             file << "download_dir=" << downloadDirIdx_ << "\n";
             if (!downloadCustom_.empty()) file << "download_dir_custom=" << downloadCustom_ << "\n";

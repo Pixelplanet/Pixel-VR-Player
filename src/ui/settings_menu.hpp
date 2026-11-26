@@ -37,6 +37,7 @@ public:
         ToggleSwapEyes,
         ToggleModels,
         ToggleStats,
+        TogglePowerLog,       // logs/power-*.csv once a second (watts + what the player does)
         CycleDistance,
         CycleScreenSize,
         RemovePlugin,         // "Delete Plugin" on a plugin's page: the app asks first
@@ -224,6 +225,7 @@ public:
     bool buttonLabels() const { return buttonLabels_; }
     void setButtonLabels(bool on);
     bool showStats() const { return showStats_; }
+    bool powerLog() const { return powerLog_; }
     // Buttons are assigned in SteamVR only. The app hands over each action's
     // label and its live bound buttons; the Buttons pages show them read-only.
     // `notice` (e.g. essential actions unbound) replaces the pages' hint line.
@@ -495,6 +497,7 @@ private:
     bool drawModels_ = true;   // our models (off: SteamVR draws its own controllers); laser stays
     bool buttonLabels_ = true; // floating button labels (on for new installs: shows what the buttons do)
     bool showStats_ = false;
+    bool powerLog_ = false;
     float screenDistance_ = 4.0f;  // room for several screens without crowding
 
     static constexpr int kPluginsSection = 15;  // Controls & Input > Plugins (list)

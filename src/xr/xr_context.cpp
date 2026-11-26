@@ -1277,6 +1277,12 @@ bool XrContext::userPresent() const {
     return true;
 }
 
+double XrContext::nativeRefreshHz() const {
+    XrDuration p = periodMinCur_;
+    if (periodMinPrev_ > 0 && (p == 0 || periodMinPrev_ < p)) p = periodMinPrev_;
+    return p > 0 ? 1e9 / static_cast<double>(p) : 0.0;
+}
+
 bool XrContext::locateViews(XrTime displayTime, std::vector<XrView>& views,
                             bool& shouldRender) {
     XrViewState viewState{XR_TYPE_VIEW_STATE};
@@ -1347,6 +1353,7 @@ bool XrContext::renderFrame(const RenderViewFn& renderView, const RenderLayersFn
     // runtime throttling the app to half rate (which reports the longer
     // period) still counts as late.
     if (frameState.predictedDisplayPeriod > 0) {
+        lastPeriod_ = frameState.predictedDisplayPeriod;
         if (periodWindowStart_ < 0.0 || nowSec - periodWindowStart_ >= 10.0) {
             periodMinPrev_ = periodMinCur_;
             periodMinCur_ = 0;
