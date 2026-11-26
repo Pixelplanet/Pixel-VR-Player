@@ -226,6 +226,14 @@ public:
     void setButtonLabels(bool on);
     bool showStats() const { return showStats_; }
     bool powerLog() const { return powerLog_; }
+    // Benchmark mode (pixelvr --bench): values for this run only. benchNoSave() stops every write
+    // of settings.conf for the rest of the run, so a bench never changes the user's settings.
+    void benchNoSave() { benchNoSave_ = true; }
+    void benchSetAmbilight(int idx) { ambilightIdx_ = std::clamp(idx, 0, 3); }
+    void benchSetMultiScreen(bool on) { multiScreen_ = on; }
+    void benchSetPowerLog(bool on) { powerLog_ = on; }
+    void benchSetShowStats(bool on) { showStats_ = on; }
+    void benchSetPauseOnRemoval(bool on) { pauseOnRemoval_ = on; }
     // Buttons are assigned in SteamVR only. The app hands over each action's
     // label and its live bound buttons; the Buttons pages show them read-only.
     // `notice` (e.g. essential actions unbound) replaces the pages' hint line.
@@ -498,6 +506,7 @@ private:
     bool buttonLabels_ = true; // floating button labels (on for new installs: shows what the buttons do)
     bool showStats_ = false;
     bool powerLog_ = false;
+    bool benchNoSave_ = false;  // see benchNoSave()
     float screenDistance_ = 4.0f;  // room for several screens without crowding
 
     static constexpr int kPluginsSection = 15;  // Controls & Input > Plugins (list)

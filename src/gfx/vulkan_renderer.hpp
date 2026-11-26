@@ -8,7 +8,9 @@
 #include "xr/openxr_headers.hpp"
 #include "xr/xr_context.hpp"
 
+#include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <deque>
@@ -958,6 +960,21 @@ public:
         int eyePasses = 0, msaaPasses = 0, maskPasses = 0;
     };
     bool gpuTimingSupported() const { return tsPool_ != VK_NULL_HANDLE; }
+    // Angle in degrees between the view direction and the direction to a flat screen's centre, as
+    // last drawn (-1: the slot has no flat screen in the scene). The power log uses it to show that
+    // a measured screen was in view.
+    float screenOffAxisDeg(int slot, const float headPos[3], const float headFwd[3]) const {
+        if (slot < 0 || slot >= kMaxVideoSlots || !screenHit_[slot].valid) return -1.0f;
+        const float* c = screenHit_[slot].center;
+        const float d[3] = {c[0] - headPos[0], c[1] - headPos[1], c[2] - headPos[2]};
+        const float dl = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+        const float fl = std::sqrt(headFwd[0] * headFwd[0] + headFwd[1] * headFwd[1] + headFwd[2] * headFwd[2]);
+        if (dl <= 1e-4f || fl <= 1e-4f) return -1.0f;
+        const float cs = (d[0] * headFwd[0] + d[1] * headFwd[1] + d[2] * headFwd[2]) / (dl * fl);
+        return std::acos(std::clamp(cs, -1.0f, 1.0f)) * 57.29578f;
+    }
+    // Samples the last eye pass really used (1 = single-sampled 360/180 or PIXELVR_FLAT_MSAA=0).
+    int lastEyeSamples() const { return lastEyeSingle_ ? 1 : static_cast<int>(sampleCount_); }
     // The PERF window's averages since the last call; resets them.
     GpuTimes takeGpuTimes();
     // Rolling average over about the last half second (the stats overlay).
@@ -1377,6 +1394,9 @@ private:
     VkPipelineLayout pipelineLayout_ = VK_NULL_HANDLE;
     VkPipeline pipeline_ = VK_NULL_HANDLE;
     VkPipeline ambilightPipeline_ = VK_NULL_HANDLE;
+    VkPipeline ambilightPipeline1x_ = VK_NULL_HANDLE;     // 1x variants for PIXELVR_FLAT_MSAA=0 (on first use)
+    VkPipeline ambilightWebPipeline1x_ = VK_NULL_HANDLE;
+    bool ambilight1xTried_ = false, ambilightWeb1xTried_ = false;
     VkPipelineLayout spherePipelineLayout_ = VK_NULL_HANDLE;
     VkPipeline spherePipeline_ = VK_NULL_HANDLE;
     VkPipelineLayout uiPipelineLayout_ = VK_NULL_HANDLE;
@@ -1843,6 +1863,8 @@ private:
         VkPipelineLayout glassLayout = VK_NULL_HANDLE;        // resolve set + GlassPush
         VkPipeline glassPipelineLayer = VK_NULL_HANDLE;       // frosted-glass backdrop
         VkPipeline ycbcrAmbilightPipeline = VK_NULL_HANDLE;
+        VkPipeline ycbcrAmbilightPipeline1x = VK_NULL_HANDLE;  // PIXELVR_FLAT_MSAA=0 (built on first use)
+        bool ycbcrAmbilight1xTried = false;
         VkPipelineLayout ycbcrSphereLayout = VK_NULL_HANDLE;
         VkPipeline ycbcrSpherePipeline = VK_NULL_HANDLE;
         VkFormat ycbcrFormat = VK_FORMAT_UNDEFINED;
@@ -1991,6 +2013,7 @@ private:
     VkPipeline thumbPipeline1x_ = VK_NULL_HANDLE;
     VkPipeline modelPipeline1x_ = VK_NULL_HANDLE;
     bool singleSampleEyeOff_ = false;   // PIXELVR_SPHERE_MSAA=1: keep MSAA in 360/180
+    bool flatSingleSample_ = false;     // PIXELVR_FLAT_MSAA=0: no MSAA in flat mode either
     bool eyeSingleSample_ = false;      // the eye pass being recorded is single-sampled
     bool singleSampleLogged_ = false;
     bool lastEyeSingle_ = false;        // logged on change

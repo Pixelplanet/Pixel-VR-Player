@@ -2174,7 +2174,7 @@ void SettingsMenu::loadConfig() {
 }
 
 void SettingsMenu::saveConfig() const {
-    if (holdSaves_) return;
+    if (holdSaves_ || benchNoSave_) return;
     const std::string path = getConfigPath();
     try {
         std::filesystem::path p(path);

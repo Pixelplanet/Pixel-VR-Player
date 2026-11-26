@@ -288,6 +288,19 @@ std::vector<int64_t> XrContext::enumerateSwapchainFormats() {
     return formats;
 }
 
+namespace {
+// PIXELVR_EYE_PX=<n> (512..4096): eye images of n x n instead of the panel's 2160 floor. A/B switch for
+// the power measurements (pixelvr --bench); 0 = not set.
+int eyePxOverride() {
+    static const int v = [] {
+        const char* e = std::getenv("PIXELVR_EYE_PX");
+        const int n = e ? std::atoi(e) : 0;
+        return n >= 512 && n <= 4096 ? (n + 1) & ~1 : 0;
+    }();
+    return v;
+}
+}  // namespace
+
 bool XrContext::createSwapchains(int64_t colorFormat, float scaleFactor) {
     for (auto& sc : swapchains_) {
         if (sc.handle != XR_NULL_HANDLE) {
@@ -310,8 +323,10 @@ bool XrContext::createSwapchains(int64_t colorFormat, float scaleFactor) {
         const uint32_t maxH = (view.maxImageRectHeight > 0) ? view.maxImageRectHeight : 4096;
         // Anchor baseline resolution to physical panel dimensions (2160x2160 per eye),
         // preventing SteamVR's conservative default (e.g. 1728) from degrading display sharpness.
-        const uint32_t baseW = std::max(view.recommendedImageRectWidth, 2160u);
-        const uint32_t baseH = std::max(view.recommendedImageRectHeight, 2160u);
+        // A/B switch for the power measurements: PIXELVR_EYE_PX=<n> renders n x n per eye instead.
+        const int eyePx = eyePxOverride();
+        const uint32_t baseW = eyePx > 0 ? static_cast<uint32_t>(eyePx) : std::max(view.recommendedImageRectWidth, 2160u);
+        const uint32_t baseH = eyePx > 0 ? static_cast<uint32_t>(eyePx) : std::max(view.recommendedImageRectHeight, 2160u);
         uint32_t targetW = std::clamp(static_cast<uint32_t>(std::round(baseW * scaleFactor)),
                                       256u, maxW);
         uint32_t targetH = std::clamp(static_cast<uint32_t>(std::round(baseH * scaleFactor)),
@@ -376,8 +391,8 @@ bool XrContext::createSwapchains(int64_t colorFormat, float scaleFactor) {
         // only ever trims an above-native setting.
         (void)recW;
         (void)recH;
-        const int minW = 2160;
-        const int minH = 2160;
+        const int minW = eyePxOverride() > 0 ? eyePxOverride() : 2160;
+        const int minH = minW;
         const char* fixedEnv = std::getenv("PIXELVR_FIXED_RES");
         const bool fixed = fixedEnv != nullptr && fixedEnv[0] == '1';
         renderScale_.configure(maxW, maxH, minW, minH, fixed);

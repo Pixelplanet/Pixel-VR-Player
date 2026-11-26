@@ -28,6 +28,7 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <utility>
@@ -584,7 +585,10 @@ void App::loadMedia(const std::string& path, int slot, bool fromQueue) {
     pluginNamePath_[slot].clear();  // re-read the reported name (a vault file may have been renamed)
     const bool privatePath = VaultManager::isPrivatePath(path) || sc.webSuspended;
     if (!sameFile) sc.fingerprint = privatePath ? std::string() : PlaybackMemory::fingerprintOf(path);
-    const PlaybackMemory::Entry* remembered = privatePath ? nullptr : playbackMemory_.find(path, sc.fingerprint);
+    // A bench run (pixelvr --bench) neither reads nor moves playback memory (find() can re-key an
+    // entry by fingerprint, which would hand the user's resume point to a test copy).
+    const PlaybackMemory::Entry* remembered =
+        (privatePath || !benchScriptPath_.empty()) ? nullptr : playbackMemory_.find(path, sc.fingerprint);
     VulkanRenderer::ProjectionMode proj = VulkanRenderer::ProjectionMode::Flat;
     VulkanRenderer::StereoMode stereo = VulkanRenderer::StereoMode::Mono;
     bool stereoFromName = false;
@@ -899,7 +903,10 @@ void App::finishLoadMedia(int slot) {
     sc.skippedTracks = 0;
 
     const bool privatePath = VaultManager::isPrivatePath(path) || sc.webSuspended;
-    const PlaybackMemory::Entry* remembered = privatePath ? nullptr : playbackMemory_.find(path, sc.fingerprint);
+    // A bench run (pixelvr --bench) neither reads nor moves playback memory (find() can re-key an
+    // entry by fingerprint, which would hand the user's resume point to a test copy).
+    const PlaybackMemory::Entry* remembered =
+        (privatePath || !benchScriptPath_.empty()) ? nullptr : playbackMemory_.find(path, sc.fingerprint);
     VulkanRenderer::ProjectionMode proj = VulkanRenderer::ProjectionMode::Flat;
     VulkanRenderer::StereoMode stereo = VulkanRenderer::StereoMode::Mono;
     bool stereoFromName = false;
@@ -1377,7 +1384,7 @@ void App::updateStats() {
 namespace {
 // Columns of the power log's state part (App::powerStateRow builds them in this order).
 constexpr const char* kPowerStateHeader =
-    "render_fps,refresh_Hz,frame_Hz,eye,msaa,gpu_ms,gpu_eye_ms,gpu_ui_ms,gpu_video_ms,session,menus,dock,glow,"
+    "bench,render_fps,refresh_Hz,frame_Hz,eye,msaa,gpu_ms,gpu_eye_ms,gpu_ui_ms,gpu_video_ms,session,menus,dock,glow,"
     "screens,screen1,screen2,screen3";
 
 std::string powerLogDir() {
@@ -1429,7 +1436,10 @@ void App::updatePowerLog(std::chrono::steady_clock::time_point now) {
         char name[64] = "power.csv";
         const std::time_t wall = std::time(nullptr);
         std::tm lt{};
-        if (localtime_r(&wall, &lt)) std::strftime(name, sizeof(name), "power-%Y%m%d-%H%M%S.csv", &lt);
+        if (localtime_r(&wall, &lt)) {
+            std::strftime(name, sizeof(name), benchActive_ ? "power-%Y%m%d-%H%M%S-bench.csv" : "power-%Y%m%d-%H%M%S.csv",
+                          &lt);
+        }
         power_.start(dir + "/" + name, kPowerStateHeader);
         if (power_.logging()) {
             PIXELVR_LOG_INFO("Power log: writing logs/%s", name);
@@ -1447,7 +1457,7 @@ void App::updatePowerLog(std::chrono::steady_clock::time_point now) {
 
 std::string App::powerStateRow(double renderFps) {
     char buf[256];
-    std::string r;
+    std::string r = csvSafe(benchStep_) + ",";  // the benchmark step (empty outside --bench)
     const bool running = xr_.sessionRunning();
     int ew = 0, eh = 0;
     if (!xr_.swapchains().empty()) {
@@ -1460,7 +1470,7 @@ std::string App::powerStateRow(double renderFps) {
     // a second in which frames were rendered.
     const bool gpuOk = running && renderFps >= 1.0 && gt.frames > 0;
     std::snprintf(buf, sizeof(buf), "%.1f,%.1f,%.1f,%dx%d,%d,", running ? renderFps : 0.0, xr_.nativeRefreshHz(),
-                  xr_.frameRefreshHz(), ew, eh, renderer_.eyeMsaaSamples());
+                  xr_.frameRefreshHz(), ew, eh, renderer_.lastEyeSamples());
     r += buf;
     if (gpuOk) {
         std::snprintf(buf, sizeof(buf), "%.2f,%.2f,%.2f,%.2f,", gt.total, gt.eye, gt.ui, gt.video);
@@ -1534,10 +1544,203 @@ std::string App::powerStateRow(double renderFps) {
             s = (sc.web ? s + " " : std::string()) + buf;
         }
 #endif
+#ifdef PIXELVR_HAVE_MEDIA
+        // How far the screen is from the middle of the view (a measured screen must be visible).
+        if (s != "-") {
+            const XrInputState in = xr_.input();
+            const float deg = in.headValid ? renderer_.screenOffAxisDeg(slot, in.headPos, in.headForward) : -1.0f;
+            if (deg >= 0.0f) {
+                std::snprintf(buf, sizeof(buf), " @%.0fdeg", deg);
+                s += buf;
+            }
+        }
+#endif
         scr += "," + csvSafe(s);
     }
     r += std::to_string(count) + scr;
     return r;
+}
+
+// --- Benchmark mode (pixelvr --bench <script>) ---------------------------------------------------
+// One command per line; '#' starts a comment. Commands run one after another, an "open" waits until
+// the file is open (at most 30 s), and "step" holds the current state for its seconds while the
+// power log's "bench" column carries its name:
+//   step <name> <seconds>            measure the state set up so far
+//   open <slot> <proj> <stereo> <path>   proj: auto|flat|360|180, stereo: auto|mono|sbs|tb
+//   web <slot> <url>                 a browser screen
+//   close all | close <slot>
+//   pause <slot> | play <slot>
+//   hub files | hub settings | hub off
+//   glow <0-3>                       Off / Subtle / Medium / Strong
+//   stats on | stats off             Debug Statistics
+//   recenter                         screens in front of the headset (every step does it too)
+//   quit                             (also at the end of the script)
+// A bench run saves no settings and no resume points; pause-on-removal is off; files loop.
+bool App::startBench() {
+    std::ifstream f(benchScriptPath_);
+    if (!f) {
+        PIXELVR_LOG_ERROR("Bench: cannot read %s", benchScriptPath_.c_str());
+        return false;
+    }
+    std::string line;
+    while (std::getline(f, line)) {
+        const size_t h = line.find('#');
+        if (h != std::string::npos) line.erase(h);
+        while (!line.empty() && std::isspace(static_cast<unsigned char>(line.back()))) line.pop_back();
+        const size_t b = line.find_first_not_of(" \t");
+        if (b == std::string::npos) continue;
+        benchLines_.push_back(line.substr(b));
+    }
+    benchActive_ = true;
+    settings_.benchNoSave();
+    settings_.benchSetPowerLog(true);
+    settings_.benchSetPauseOnRemoval(false);
+    settings_.benchSetMultiScreen(true);
+    closeHub();
+    PIXELVR_LOG_INFO("Bench: %zu commands from %s", benchLines_.size(), benchScriptPath_.c_str());
+    return true;
+}
+
+void App::updateBench(std::chrono::steady_clock::time_point now) {
+    if (!benchActive_) return;
+#ifdef PIXELVR_HAVE_MEDIA
+    // Files loop, so a step can outlast its clip.
+    for (int slot = 0; slot < VulkanRenderer::kMaxVideoSlots; ++slot) {
+        ScreenState& sc = screens_[slot];
+        if (sc.open && !sc.web && !sc.opening && sc.engine.eof()) sc.engine.seek(0.0);
+    }
+    if (benchWaitSlot_ >= 0) {
+        ScreenState& sc = screens_[benchWaitSlot_];
+        // loadMedia sets `opening` at once; a failed open clears it and closes the screen.
+        if (sc.opening && now < benchWaitDeadline_) return;
+        if (sc.open && !sc.web) {
+            if (benchWantProj_ >= 0 || benchWantStereo_ >= 0) {
+                selectScreen(benchWaitSlot_);
+                applyFormat(benchWantProj_ >= 0 ? benchWantProj_ : sc.projection,
+                            benchWantStereo_ >= 0 ? benchWantStereo_ : sc.stereo);
+            }
+            PIXELVR_LOG_INFO("Bench: screen %d open: %s %dx%d", benchWaitSlot_ + 1, sc.engine.codecName().c_str(),
+                             sc.engine.width(), sc.engine.height());
+        } else if (!sc.open) {
+            PIXELVR_LOG_WARN("Bench: screen %d did not open", benchWaitSlot_ + 1);
+        }
+        benchWaitSlot_ = -1;
+        benchWantProj_ = benchWantStereo_ = -1;
+    }
+#endif
+    if (now < benchUntil_) return;
+    while (benchPc_ < benchLines_.size()) {
+        const std::string line = benchLines_[benchPc_++];
+        std::istringstream is(line);
+        std::string cmd;
+        is >> cmd;
+        auto slotArg = [&](int& slot) {
+            if (!(is >> slot) || slot < 1 || slot > VulkanRenderer::kMaxVideoSlots) {
+                PIXELVR_LOG_WARN("Bench: bad screen number in \"%s\"", line.c_str());
+                return false;
+            }
+            --slot;
+            return true;
+        };
+        if (cmd == "recenter") {
+            const XrInputState in = xr_.input();
+            if (in.headValid) recenterView(in);
+            continue;
+        }
+        if (cmd == "step") {
+            std::string name;
+            double sec = 0.0;
+            is >> name >> sec;
+            // Every measured state has its screens straight ahead (where the headset looks now).
+            {
+                const XrInputState in = xr_.input();
+                if (in.headValid) recenterView(in);
+            }
+            benchStep_ = name;
+            benchUntil_ = now + std::chrono::milliseconds(static_cast<long long>(std::max(0.0, sec) * 1000.0));
+            PIXELVR_LOG_INFO("Bench: step %s (%.0f s)", name.c_str(), sec);
+            return;
+        }
+        benchStep_.clear();  // set-up time between steps is not part of any step
+        if (cmd == "quit") break;
+#ifdef PIXELVR_HAVE_MEDIA
+        if (cmd == "open") {
+            int slot = 0;
+            std::string proj, stereo, path;
+            if (!slotArg(slot) || !(is >> proj >> stereo)) continue;
+            std::getline(is >> std::ws, path);
+            benchWantProj_ = proj == "flat" ? 0 : proj == "360" ? 1 : proj == "180" ? 2 : -1;
+            benchWantStereo_ = stereo == "mono" ? 0 : stereo == "sbs" ? 1 : stereo == "tb" ? 2 : -1;
+            lastLoadFailed_ = false;
+            loadMedia(path, slot);
+            if (lastLoadFailed_) {
+                PIXELVR_LOG_WARN("Bench: \"%s\" refused", path.c_str());
+                benchWantProj_ = benchWantStereo_ = -1;
+                continue;
+            }
+            // A 360 / 180 file always goes to the main screen (loadMedia moves it): wait there.
+            if (!screens_[slot].opening && !screens_[slot].open && screens_[0].opening) slot = 0;
+            benchWaitSlot_ = slot;
+            benchWaitDeadline_ = now + std::chrono::seconds(30);
+            return;  // wait for it (next frames)
+        }
+        if (cmd == "web") {
+            int slot = 0;
+            std::string url;
+            if (!slotArg(slot)) continue;
+            std::getline(is >> std::ws, url);
+            loadWeb(slot, url, false, true);  // incognito: never the user's browser profile
+            continue;
+        }
+        if (cmd == "close") {
+            std::string what;
+            is >> what;
+            if (what == "all") {
+                for (int i = VulkanRenderer::kMaxVideoSlots - 1; i >= 0; --i) {
+                    if (screens_[i].open || screens_[i].opening) closeMedia(i);
+                }
+            } else {
+                const int slot = std::atoi(what.c_str()) - 1;
+                if (slot >= 0 && slot < VulkanRenderer::kMaxVideoSlots) closeMedia(slot);
+            }
+            continue;
+        }
+        if (cmd == "pause" || cmd == "play") {
+            int slot = 0;
+            if (slotArg(slot) && screens_[slot].open && !screens_[slot].web) {
+                screens_[slot].engine.setPaused(cmd == "pause");
+            }
+            continue;
+        }
+#endif
+        if (cmd == "hub") {
+            std::string what;
+            is >> what;
+            closeHub();
+#ifdef PIXELVR_HAVE_FREETYPE
+            if (what == "files") browser_.open();
+#endif
+            if (what == "settings") settings_.open();
+            continue;
+        }
+        if (cmd == "glow") {
+            int idx = 2;
+            is >> idx;
+            settings_.benchSetAmbilight(idx);
+            continue;
+        }
+        if (cmd == "stats") {
+            std::string on;
+            is >> on;
+            settings_.benchSetShowStats(on == "on");
+            continue;
+        }
+        PIXELVR_LOG_WARN("Bench: unknown command \"%s\"", line.c_str());
+    }
+    PIXELVR_LOG_INFO("Bench: done");
+    benchActive_ = false;
+    benchStep_.clear();
+    requestExit();
 }
 
 // Focus (grip + stick up / down): the user's own shift of the two eye pictures, only for a
@@ -2017,6 +2220,7 @@ void App::rememberPlaybackPosition(int slot) {
     if (!sc.open || sc.web || sc.webSuspended || sc.path.empty() || VaultManager::isPrivatePath(sc.path)) {
         return;
     }
+    if (!benchScriptPath_.empty()) return;  // a benchmark run leaves no resume points behind
     // Songs start from the top; long audio (audiobooks, mixes) resumes.
     if (sc.engine.audioOnly() && sc.engine.duration() < 20.0 * 60.0) return;
     playbackMemory_.setPosition(sc.path, sc.engine.position(), sc.engine.duration(), sc.fingerprint);
@@ -5922,6 +6126,9 @@ int App::run() {
     watchdogRunning_.store(true);
     watchdogThread_ = std::thread(&App::watchdogLoop, this);
     playbackMemory_.load();
+    if (!benchScriptPath_.empty() && !startBench()) {
+        exitRequested_ = true;  // fall through to the normal shutdown below
+    }
 
     while (!exitRequested_) {
         if (pendingAutoLock_.exchange(false, std::memory_order_acquire)) {
@@ -9694,6 +9901,7 @@ int App::run() {
                 }
             }
 #endif
+            updateBench(nowT);
             updatePowerLog(nowT);
             renderer_.setStats(settings_.showStats(), statsLines_);
         } else {

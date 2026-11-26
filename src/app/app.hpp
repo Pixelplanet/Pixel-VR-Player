@@ -49,6 +49,9 @@ public:
     bool init(const std::string& mediaPath = "");
     int run();
     void requestExit() { exitRequested_ = true; }
+    // pixelvr --bench <script>: run a fixed sequence of steps (see App::updateBench) with the Power
+    // Log on, then quit. Set before run().
+    void setBenchScript(const std::string& path) { benchScriptPath_ = path; }
 
 private:
     // Declaration order matters for teardown: the XR session (xr_) must be
@@ -833,6 +836,20 @@ private:
     bool powerLogFailed_ = false;  // the CSV could not be opened: no retry until the setting is toggled
     void updatePowerLog(std::chrono::steady_clock::time_point now);
     std::string powerStateRow(double renderFps);
+
+    // Benchmark mode (pixelvr --bench): the script's lines, the next one to run, the step being
+    // measured (the power log's "bench" column) and what the runner waits for.
+    std::string benchScriptPath_;
+    bool benchActive_ = false;
+    std::vector<std::string> benchLines_;
+    size_t benchPc_ = 0;
+    std::string benchStep_;
+    std::chrono::steady_clock::time_point benchUntil_{};
+    int benchWaitSlot_ = -1;              // an "open" still running on this slot
+    std::chrono::steady_clock::time_point benchWaitDeadline_{};
+    int benchWantProj_ = -1, benchWantStereo_ = -1;  // format to apply once it is open (-1: as detected)
+    bool startBench();
+    void updateBench(std::chrono::steady_clock::time_point now);
 };
 
 } // namespace pixelvr

@@ -333,11 +333,18 @@ int main(int argc, char** argv) {
     }
 #endif
 
-    const std::string mediaPath = first;
+    // --bench <script>: a fixed, repeatable sequence with the Power Log on (App::updateBench).
+    const bool bench = first == "--bench";
+    if (bench && argc < 3) {
+        std::fprintf(stderr, "usage: pixelvr --bench <script>\n");
+        return 2;
+    }
+    const std::string mediaPath = bench ? std::string() : first;
     if (pixelvr::usingBundledFfmpeg()) PIXELVR_LOG_INFO("Using the bundled FFmpeg (zero-copy decode)");
 
     pixelvr::App app;
     g_app = &app;
+    if (bench) app.setBenchScript(argv[2]);
     std::signal(SIGINT, on_signal);
     std::signal(SIGTERM, on_signal);
 

@@ -1129,6 +1129,8 @@ VulkanRenderer::~VulkanRenderer() {
         if (pipeline_ != VK_NULL_HANDLE) vkDestroyPipeline(device_, pipeline_, nullptr);
         if (ambilightPipeline_ != VK_NULL_HANDLE) vkDestroyPipeline(device_, ambilightPipeline_, nullptr);
         if (ambilightWebPipeline_ != VK_NULL_HANDLE) vkDestroyPipeline(device_, ambilightWebPipeline_, nullptr);
+        if (ambilightPipeline1x_ != VK_NULL_HANDLE) vkDestroyPipeline(device_, ambilightPipeline1x_, nullptr);
+        if (ambilightWebPipeline1x_ != VK_NULL_HANDLE) vkDestroyPipeline(device_, ambilightWebPipeline1x_, nullptr);
         if (ambilightWebLayout_ != VK_NULL_HANDLE) vkDestroyPipelineLayout(device_, ambilightWebLayout_, nullptr);
         if (pipelineLayout_ != VK_NULL_HANDLE)
             vkDestroyPipelineLayout(device_, pipelineLayout_, nullptr);
@@ -1893,7 +1895,8 @@ bool VulkanRenderer::singleSamplePipelinesReady() const {
 }
 
 bool VulkanRenderer::wantSingleSampleEye() {
-    if (renderPass1x_ == VK_NULL_HANDLE || singleSampleEyeOff_ || projectionMode_ == ProjectionMode::Flat) {
+    if (renderPass1x_ == VK_NULL_HANDLE || singleSampleEyeOff_ ||
+        (projectionMode_ == ProjectionMode::Flat && !flatSingleSample_)) {
         return false;
     }
     if (!singleSamplePipelinesReady()) return false;
@@ -2393,6 +2396,8 @@ bool VulkanRenderer::createRenderResources(
     // A/B switches for the GPU measurements: PIXELVR_SPHERE_MSAA=1 keeps the
     // MSAA eye pass in 360/180, PIXELVR_VISMASK=0 skips the visibility mask.
     singleSampleEyeOff_ = envOn("PIXELVR_SPHERE_MSAA");
+    // PIXELVR_FLAT_MSAA=0: the flat-mode eye pass without MSAA too (the screens are compositor layers there).
+    flatSingleSample_ = envOff("PIXELVR_FLAT_MSAA");
     maskOff_ = envOff("PIXELVR_VISMASK");
 
     if (!createRenderPass(colorFormat_, sampleCount_, renderPass_) || !createSamplerAndDescriptors() ||
@@ -7173,8 +7178,27 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                                                  : (ycbcr ? v.ycbcrAmbilightPipeline : ambilightPipeline_);
                     const VkPipelineLayout ambLayout = webHere ? ambilightWebLayout_ : layout;
                     const VkDescriptorSet ambSet = webHere ? webTex_[slot].set : videoSet;
+                    // A single-sampled eye pass (PIXELVR_FLAT_MSAA=0) needs the glow's 1x variant:
+                    // built on first use, from the same shaders and layout as the original.
+                    if (eyeSingleSample_ && ambPipe != VK_NULL_HANDLE && ambLayout != VK_NULL_HANDLE) {
+                        VideoSlot& vs = videoSlots_[slot];
+                        VkPipeline* p1 = webHere ? &ambilightWebPipeline1x_
+                                                 : (ycbcr ? &vs.ycbcrAmbilightPipeline1x : &ambilightPipeline1x_);
+                        bool* tried = webHere ? &ambilightWeb1xTried_ : (ycbcr ? &vs.ycbcrAmbilight1xTried : &ambilight1xTried_);
+                        if (*p1 == VK_NULL_HANDLE && !*tried) {
+                            *tried = true;
+                            const char* frag = (webHere || ycbcr) ? "ambilight.frag.spv" : "ambilight_nv12.frag.spv";
+                            if (!buildPipeline("quad.vert.spv", frag, ambLayout, *p1, true, renderPass1x_,
+                                               VK_SAMPLE_COUNT_1_BIT, nullptr, kWriteRgba, false, kMaskTest)) {
+                                *p1 = VK_NULL_HANDLE;
+                                PIXELVR_LOG_WARN("Single-sampled screen glow unavailable");
+                            }
+                        }
+                        ambPipe = *p1;  // VK_NULL_HANDLE: no glow in this pass (never an MSAA pipeline in a 1x pass)
+                    }
                     if (ambPipe != VK_NULL_HANDLE && ambLayout != VK_NULL_HANDLE) {
-                        vkCmdBindPipeline(commandBuffer_, VK_PIPELINE_BIND_POINT_GRAPHICS, eyePipeline(ambPipe));
+                        vkCmdBindPipeline(commandBuffer_, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                          eyeSingleSample_ ? ambPipe : eyePipeline(ambPipe));
                         vkCmdBindDescriptorSets(commandBuffer_, VK_PIPELINE_BIND_POINT_GRAPHICS,
                                                 ambLayout, 0, 1, &ambSet, 0, nullptr);
                         const Vec3 ambCenter = center + fwd * 0.015f;
@@ -13023,6 +13047,11 @@ void VulkanRenderer::destroyYcbcr(VideoSlot& v) {
         vkDestroyPipelineLayout(device_, v.glassLayout, nullptr);
         v.glassLayout = VK_NULL_HANDLE;
     }
+    if (v.ycbcrAmbilightPipeline1x != VK_NULL_HANDLE) {
+        vkDestroyPipeline(device_, v.ycbcrAmbilightPipeline1x, nullptr);
+        v.ycbcrAmbilightPipeline1x = VK_NULL_HANDLE;
+    }
+    v.ycbcrAmbilight1xTried = false;  // the next clip's layout may differ: build again on use
     if (v.ycbcrAmbilightPipeline != VK_NULL_HANDLE) {
         vkDestroyPipeline(device_, v.ycbcrAmbilightPipeline, nullptr);
         v.ycbcrAmbilightPipeline = VK_NULL_HANDLE;
@@ -14534,12 +14563,23 @@ void VulkanRenderer::updateVideoDmabuf(DrmVideoFrame& frame, int slot) {
         // shown at about its own resolution: no mip chain (a third less GPU work
         // per frame, which matters at 8K60).
         const bool wantMips = !(slot == 0 && projectionMode_ != ProjectionMode::Flat);
-        if (v.resolveImage == VK_NULL_HANDLE || v.resolveW != frame.width ||
-            v.resolveH != frame.height || (v.resolveMips > 1) != wantMips) {
+        // A/B switch for the power measurements: PIXELVR_RESOLVE_HALF=1 converts 8K-class frames
+        // (6144 wide and up) at half size: each output pixel is one bilinear fetch in the middle of
+        // a 2x2 block, i.e. their average. A flat screen's layer is far smaller than 4K anyway.
+        static const bool resolveHalf = [] {
+            const char* e = std::getenv("PIXELVR_RESOLVE_HALF");
+            return e != nullptr && e[0] == '1';
+        }();
+        const bool half = resolveHalf && frame.width >= 6144;
+        const int rw = half ? std::max(2, frame.width / 2) : frame.width;
+        const int rh = half ? std::max(2, frame.height / 2) : frame.height;
+        if (v.resolveImage == VK_NULL_HANDLE || v.resolveW != rw ||
+            v.resolveH != rh || (v.resolveMips > 1) != wantMips) {
             // Rare (new video, projection change): frames in flight may still
             // sample the old target and its descriptor.
             vkDeviceWaitIdle(device_);
-            if (!createResolveTarget(v, frame.width, frame.height, wantMips)) {
+            if (half) PIXELVR_LOG_INFO("Video resolve at half size: %dx%d -> %dx%d", frame.width, frame.height, rw, rh);
+            if (!createResolveTarget(v, rw, rh, wantMips)) {
                 vkDestroyImageView(device_, view, nullptr);
                 vkDestroyImage(device_, image, nullptr);
                 vkFreeMemory(device_, memory, nullptr);
