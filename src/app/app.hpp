@@ -848,6 +848,7 @@ private:
     int benchWaitSlot_ = -1;              // an "open" still running on this slot
     std::chrono::steady_clock::time_point benchWaitDeadline_{};
     int benchWantProj_ = -1, benchWantStereo_ = -1;  // format to apply once it is open (-1: as detected)
+    bool benchSizeSet_ = false;  // a "size" command ran: steps keep the scripted screen sizes
     bool startBench();
     void updateBench(std::chrono::steady_clock::time_point now);
 };

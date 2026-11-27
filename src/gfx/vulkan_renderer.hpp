@@ -1215,6 +1215,8 @@ private:
         int drawnBadge = -1;        // screen number drawn into it (0 = none)
         int drawnOverlay = -1;      // on-screen title / episode arrows drawn into it
         bool web = false;
+        int wantW = 0;              // texels wanted across ONE view (angular size), for the resolve size
+        bool halfResolve = false;   // the video is converted at half size for this layer
     };
     ScreenLayer screenLayers_[kMaxVideoSlots];
     bool screenLayerLive_[kMaxVideoSlots] = {};   // eye passes skip these screens
@@ -1896,6 +1898,8 @@ private:
         int resolveW = 0;
         int resolveH = 0;
         uint32_t resolveMips = 1;
+        int importW = 0;   // coded size of the held decoder frame (drmImage), for a re-conversion
+        int importH = 0;
         // The resolve runs asynchronously on its own command buffer: the next
         // one waits for this fence (long done by then), the render thread never.
         VkCommandBuffer resolveCmd = VK_NULL_HANDLE;

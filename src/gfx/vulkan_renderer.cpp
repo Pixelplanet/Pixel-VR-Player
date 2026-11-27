@@ -4742,6 +4742,26 @@ void VulkanRenderer::renderLayersAfter(XrContext& xr, const XrView* views, uint3
         const float angW = 2.0f * std::atan(sh.halfW / dist) * 57.2958f;
         const float viewsAcross = (st == StereoMode::SideBySide) ? 2.0f : 1.0f;
         const int wantW = static_cast<int>(angW * kTexelsPerDegree * viewsAcross);
+        // Per view, so the next content in this slot (another 3D layout) is judged right at once.
+        L.wantW = static_cast<int>(angW * kTexelsPerDegree);
+        // A held (paused) frame converted at half size for a screen that has since grown: convert it
+        // again at full size now, as no new frame would do it. (Growing past 110%, as at import.)
+        if (ycbcr && L.halfResolve && !v.directMode && v.drmImage != VK_NULL_HANDLE && v.importW > 0 &&
+            wantW > v.importW / 2 + v.importW / 20) {
+            VideoSlot& vm = videoSlots_[slot];
+            vkDeviceWaitIdle(device_);
+            if (createResolveTarget(vm, vm.importW, vm.importH, true)) {
+                resolveFrame(vm, vm.drmImage, false, true);
+                L.halfResolve = false;
+                PIXELVR_LOG_INFO("Video resolve slot %d: held frame back to %dx%d (layer wants %d)", slot,
+                                 vm.importW, vm.importH, wantW);
+                srcW = static_cast<int>(std::lround(vm.resolveW * vm.drmUvScaleX));
+                srcH = static_cast<int>(std::lround(vm.resolveH * vm.drmUvScaleY));
+                if (letterboxFor(slot) > 0.0f) {
+                    srcH = std::max(2, static_cast<int>(std::lround(srcH * (1.0f - 2.0f * letterboxFor(slot)))));
+                }
+            }
+        }
         // Snap to a few sizes so the swapchain is not rebuilt as the viewer sways.
         static const int kSteps[] = {1024, 1536, 2048, 3072, 4096, 6144, 8192};
         int tw = srcW;
@@ -14563,14 +14583,24 @@ void VulkanRenderer::updateVideoDmabuf(DrmVideoFrame& frame, int slot) {
         // shown at about its own resolution: no mip chain (a third less GPU work
         // per frame, which matters at 8K60).
         const bool wantMips = !(slot == 0 && projectionMode_ != ProjectionMode::Flat);
-        // A/B switch for the power measurements: PIXELVR_RESOLVE_HALF=1 converts 8K-class frames
-        // (6144 wide and up) at half size: each output pixel is one bilinear fetch in the middle of
-        // a 2x2 block, i.e. their average. A flat screen's layer is far smaller than 4K anyway.
+        // A/B switch for the power measurements: PIXELVR_RESOLVE_HALF=1 converts a frame at half
+        // size when that still covers the screen's layer (the texels its angular size wants): each
+        // output pixel is one bilinear fetch in the middle of a 2x2 block, i.e. their average. A
+        // normal flat screen wants about 1700-2000 texels across, so 4K and up qualify. Hysteresis:
+        // half from 90% of the half width, back to full above 110%, since a switch waits for the GPU.
         static const bool resolveHalf = [] {
             const char* e = std::getenv("PIXELVR_RESOLVE_HALF");
             return e != nullptr && e[0] == '1';
         }();
-        const bool half = resolveHalf && frame.width >= 6144;
+        ScreenLayer& SL = screenLayers_[slot];
+        bool half = false;
+        if (resolveHalf && wantMips && SL.wantW > 0 && frame.width >= 2048) {
+            const StereoMode st = (slot == 0) ? stereoMode_ : screenPlacements_[slot].stereo;
+            const int want = SL.wantW * (st == StereoMode::SideBySide ? 2 : 1);  // the whole frame
+            const int halfW = frame.width / 2;
+            half = SL.halfResolve ? want <= halfW + halfW / 10 : want <= halfW - halfW / 10;
+        }
+        SL.halfResolve = half;
         const int rw = half ? std::max(2, frame.width / 2) : frame.width;
         const int rh = half ? std::max(2, frame.height / 2) : frame.height;
         if (v.resolveImage == VK_NULL_HANDLE || v.resolveW != rw ||
@@ -14578,7 +14608,10 @@ void VulkanRenderer::updateVideoDmabuf(DrmVideoFrame& frame, int slot) {
             // Rare (new video, projection change): frames in flight may still
             // sample the old target and its descriptor.
             vkDeviceWaitIdle(device_);
-            if (half) PIXELVR_LOG_INFO("Video resolve at half size: %dx%d -> %dx%d", frame.width, frame.height, rw, rh);
+            if (resolveHalf) {
+                PIXELVR_LOG_INFO("Video resolve slot %d: %dx%d -> %dx%d (layer wants %d per view)", slot, frame.width,
+                                 frame.height, rw, rh, SL.wantW);
+            }
             if (!createResolveTarget(v, rw, rh, wantMips)) {
                 vkDestroyImageView(device_, view, nullptr);
                 vkDestroyImage(device_, image, nullptr);
@@ -14599,6 +14632,8 @@ void VulkanRenderer::updateVideoDmabuf(DrmVideoFrame& frame, int slot) {
         v.drmImage = image;
         v.drmMemory = memory;
         v.drmView = view;
+        v.importW = frame.width;
+        v.importH = frame.height;
         // Hold the decoder's frame ref for this image's lifetime; this assignment
         // also releases the previous frame, whose image was just retired.
         v.drmKeepAlive = std::move(frame.keepAlive);

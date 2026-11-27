@@ -1653,8 +1653,20 @@ void App::updateBench(std::chrono::steady_clock::time_point now) {
             is >> name >> sec;
             // Every measured state has its screens straight ahead (where the headset looks now).
             {
+                // (recentring re-applies the size preset: keep a size the script set)
+                const float mainScale = renderer_.mainScreenScale();
+                float scales[VulkanRenderer::kMaxVideoSlots];
+                for (int i = 0; i < VulkanRenderer::kMaxVideoSlots; ++i) scales[i] = renderer_.screenPlacement(i).scale;
                 const XrInputState in = xr_.input();
                 if (in.headValid) recenterView(in);
+                if (benchSizeSet_) renderer_.setMainScreenScale(mainScale);
+                for (int i = 0; benchSizeSet_ && i < VulkanRenderer::kMaxVideoSlots; ++i) {
+                    VulkanRenderer::ScreenPlacement p = renderer_.screenPlacement(i);
+                    if (p.active && p.scale != scales[i]) {
+                        p.scale = scales[i];
+                        renderer_.setScreenPlacement(i, p);
+                    }
+                }
             }
             benchStep_ = name;
             benchUntil_ = now + std::chrono::milliseconds(static_cast<long long>(std::max(0.0, sec) * 1000.0));
@@ -1727,6 +1739,20 @@ void App::updateBench(std::chrono::steady_clock::time_point now) {
             int idx = 2;
             is >> idx;
             settings_.benchSetAmbilight(idx);
+            continue;
+        }
+        if (cmd == "size") {  // size <slot> <factor>: scales that screen (bench only, not saved)
+            int slot = 0;
+            float f = 0.0f;
+            if (!slotArg(slot) || !(is >> f) || f <= 0.0f) continue;
+            benchSizeSet_ = true;
+            VulkanRenderer::ScreenPlacement p = renderer_.screenPlacement(slot);
+            if (p.active) {
+                p.scale = std::clamp(p.scale * f, 0.2f, 6.0f);
+                renderer_.setScreenPlacement(slot, p);
+            } else if (slot == 0) {
+                renderer_.setMainScreenScale(renderer_.mainScreenScale() * f);
+            }
             continue;
         }
         if (cmd == "stats") {
