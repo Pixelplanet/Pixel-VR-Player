@@ -38,6 +38,8 @@ public:
         ToggleModels,
         ToggleStats,
         TogglePowerLog,       // logs/power-*.csv once a second (watts + what the player does)
+        CycleRenderMode,      // Quality / Power Saving (flat eye pass without MSAA, video converted at screen size)
+        ToggleRenderSwitch,   // the Render Mode pill on the dock (for comparing)
         CycleDistance,
         CycleScreenSize,
         RemovePlugin,         // "Delete Plugin" on a plugin's page: the app asks first
@@ -226,12 +228,16 @@ public:
     void setButtonLabels(bool on);
     bool showStats() const { return showStats_; }
     bool powerLog() const { return powerLog_; }
+    bool powerSavingRender() const { return renderMode_ == 1; }
+    bool renderSwitchOnDock() const { return renderSwitch_; }
+    void toggleRenderMode();  // the dock pill: flips Render Mode and saves
     // Benchmark mode (pixelvr --bench): values for this run only. benchNoSave() stops every write
     // of settings.conf for the rest of the run, so a bench never changes the user's settings.
     void benchNoSave() { benchNoSave_ = true; }
     void benchSetAmbilight(int idx) { ambilightIdx_ = std::clamp(idx, 0, 3); }
     void benchSetMultiScreen(bool on) { multiScreen_ = on; }
     void benchSetPowerLog(bool on) { powerLog_ = on; }
+    void benchSetRenderMode(int mode) { renderMode_ = mode == 1 ? 1 : 0; }
     void benchSetShowStats(bool on) { showStats_ = on; }
     void benchSetPauseOnRemoval(bool on) { pauseOnRemoval_ = on; }
     // Buttons are assigned in SteamVR only. The app hands over each action's
@@ -506,6 +512,8 @@ private:
     bool buttonLabels_ = true; // floating button labels (on for new installs: shows what the buttons do)
     bool showStats_ = false;
     bool powerLog_ = false;
+    int renderMode_ = 0;             // 0 Quality, 1 Power Saving
+    bool renderSwitch_ = false;      // Render Mode on Dock
     bool benchNoSave_ = false;  // see benchNoSave()
     float screenDistance_ = 4.0f;  // room for several screens without crowding
 

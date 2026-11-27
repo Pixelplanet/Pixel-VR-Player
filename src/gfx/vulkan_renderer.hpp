@@ -228,6 +228,14 @@ public:
     void adjustScreenDistance(float delta);
     // Size of the single (unplaced) main screen: 1 = 3.2 m wide. Distance and size are independent.
     float mainScreenScale() const { return mainScreenScale_; }
+    // Settings > Playback & Tracks > Render Mode, applied live (ignored while an env var forces it).
+    void setPowerSavingRender(bool on) {
+        if (renderModeForced_) return;
+        flatSingleSample_ = on;
+        resolveHalf_ = on;
+    }
+    bool powerSavingRender() const { return flatSingleSample_ && resolveHalf_; }
+    void setDevRenderSwitch(bool on) { devRenderSwitch_ = on; }
     void setMainScreenScale(float s) { mainScreenScale_ = std::clamp(s, 0.35f, 4.0f); }
     // Render-target pixels per radian at the centre of the view (for a screen shown pixel for pixel).
     float eyePixelsPerRadian() const { return eyePxPerRad_; }
@@ -840,6 +848,7 @@ public:
         ScreenLayout,  // multi-screen row: arrange screens with a preset
         ScreenClose,   // multi-screen row: close the selected screen
         Volume,        // left pill: this screen's volume (bar = click / drag / stick, icon = mute)
+        DevRender,     // left pill (dev, Settings > Render Mode on Dock): Quality / Power Saving
         Count
     };
     // Multi-screen row under the dock (shown while Multiple Screens is on and a
@@ -2017,7 +2026,10 @@ private:
     VkPipeline thumbPipeline1x_ = VK_NULL_HANDLE;
     VkPipeline modelPipeline1x_ = VK_NULL_HANDLE;
     bool singleSampleEyeOff_ = false;   // PIXELVR_SPHERE_MSAA=1: keep MSAA in 360/180
-    bool flatSingleSample_ = false;     // PIXELVR_FLAT_MSAA=0: no MSAA in flat mode either
+    bool flatSingleSample_ = false;     // Power Saving / PIXELVR_FLAT_MSAA=0: no MSAA in flat mode either
+    bool resolveHalf_ = false;          // Power Saving / PIXELVR_RESOLVE_HALF=1: video converted at the screen's size
+    bool renderModeForced_ = false;     // one of those env vars is set: it wins over the setting
+    bool devRenderSwitch_ = false;      // the dock shows the Render Mode pill (CtrlButton::DevRender)
     bool eyeSingleSample_ = false;      // the eye pass being recorded is single-sampled
     bool singleSampleLogged_ = false;
     bool lastEyeSingle_ = false;        // logged on change

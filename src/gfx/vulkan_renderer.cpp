@@ -298,6 +298,7 @@ inline CtrlButtonRect get_ctrl_button_rect(int b) {
         // Left flank pills: HUB, RECENTER, VOLUME (rows match the right flank)
         case Btn::Files:        return {-0.62f, kBarY + 0.040f, 0.185f, tok::kCtlM};
         case Btn::Recenter:     return {-0.62f, kBarY - 0.044f, 0.0f, 0.0f};  // removed (X recenters); the place is kept free
+        case Btn::DevRender:    return {-0.62f, kBarY - 0.044f, 0.185f, tok::kCtlM};  // only while devRenderSwitch_
         case Btn::Volume:       return {-0.62f, kBarY - 0.128f, 0.185f, tok::kCtlM};
 
         // Right flank pills: Projection/Format, Audio, Screen
@@ -2398,6 +2399,11 @@ bool VulkanRenderer::createRenderResources(
     singleSampleEyeOff_ = envOn("PIXELVR_SPHERE_MSAA");
     // PIXELVR_FLAT_MSAA=0: the flat-mode eye pass without MSAA too (the screens are compositor layers there).
     flatSingleSample_ = envOff("PIXELVR_FLAT_MSAA");
+    {
+        const char* rh = std::getenv("PIXELVR_RESOLVE_HALF");
+        resolveHalf_ = rh != nullptr && rh[0] == '1';
+        renderModeForced_ = std::getenv("PIXELVR_FLAT_MSAA") != nullptr || rh != nullptr;
+    }
     maskOff_ = envOff("PIXELVR_VISMASK");
 
     if (!createRenderPass(colorFormat_, sampleCount_, renderPass_) || !createSamplerAndDescriptors() ||
@@ -4078,6 +4084,7 @@ void VulkanRenderer::updatePointer() {
                 if (cb == CtrlButton::AudioToggle && !hudAudioEnabled_) continue;
                 if (is_screen_row_button(b) && !screenControlsVisible_) continue;
                 if (cb == CtrlButton::FormatToggle && !hudFormatEnabled_) continue;
+                if (cb == CtrlButton::DevRender && !devRenderSwitch_) continue;
                 const CtrlButtonRect r = get_ctrl_button_rect(b);
                 if (r.hw <= 0.0f) continue;
                 const bool pill = r.hw > r.hh * 1.5f;
@@ -4745,9 +4752,9 @@ void VulkanRenderer::renderLayersAfter(XrContext& xr, const XrView* views, uint3
         // Per view, so the next content in this slot (another 3D layout) is judged right at once.
         L.wantW = static_cast<int>(angW * kTexelsPerDegree);
         // A held (paused) frame converted at half size for a screen that has since grown: convert it
-        // again at full size now, as no new frame would do it. (Growing past 110%, as at import.)
+        // again at full size now, as no new frame would do it. (Growing past 115%, as at import.)
         if (ycbcr && L.halfResolve && !v.directMode && v.drmImage != VK_NULL_HANDLE && v.importW > 0 &&
-            wantW > v.importW / 2 + v.importW / 20) {
+            (!resolveHalf_ || wantW > v.importW / 2 + v.importW * 3 / 40)) {
             VideoSlot& vm = videoSlots_[slot];
             vkDeviceWaitIdle(device_);
             if (createResolveTarget(vm, vm.importW, vm.importH, true)) {
@@ -7646,6 +7653,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
         for (int b = 0; b < kBtnCount; ++b) {
             const auto cb = static_cast<CtrlButton>(b);
             if (is_screen_row_button(b) && !screenControlsVisible_) continue;
+            if (cb == CtrlButton::DevRender && !devRenderSwitch_) continue;
             CtrlButtonRect r = get_ctrl_button_rect(b);
             if (r.hw <= 0.0f) continue;  // a place without a button
             const bool hovered = (pointerButton_ == b);
@@ -7690,6 +7698,12 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                 const auto heroIcon = tok::labelOnAccent(themeAccentCol);  // dark or light: readable on any accent
                 drawUiElement(vpPanel, r.cx, r.cy, r.hw * 0.40f, r.hh * 0.40f,
                               iconShape, heroIcon.data());
+            } else if (cb == CtrlButton::DevRender) {
+                // Power Saving: an accent rim, so the mode in use reads at a glance.
+                if (hovered) drawGlow(vpPanel, r.cx, r.cy, r.hw, r.hh, tok::kGlowSpread, hoverGlow);
+                const bool saving = powerSavingRender();
+                drawBox(vpPanel, r.cx, r.cy, r.hw, r.hh, bg, tok::kRadiusPill, saving ? tok::kBorderStrong : borderM,
+                        saving ? btnBorderHover : border);
             } else if (cb == CtrlButton::FormatToggle || cb == CtrlButton::AudioToggle || cb == CtrlButton::ScreenToggle) {
                 const bool enabled = (cb == CtrlButton::FormatToggle) ? hudFormatEnabled_ :
                                      (cb == CtrlButton::AudioToggle)  ? hudAudioEnabled_ : true;
@@ -8111,6 +8125,11 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
             // (The same name as the Menu button's label.)
             drawFitCentered(rHub.cx + 0.012f, rHub.cy, rHub.hw * 1.6f, pillSc, themeTextCol, "Main Menu");
             // VOLUME: the bar fills the pill right of the speaker; the percentage is its tooltip.
+            if (devRenderSwitch_) {
+                const CtrlButtonRect rR = get_ctrl_button_rect(static_cast<int>(CtrlButton::DevRender));
+                drawFitCentered(rR.cx, rR.cy, rR.hw * 1.88f, pillSc, themeTextCol,
+                                powerSavingRender() ? "Render: Power Saving" : "Render: Quality");
+            }
 
             // Right flank pills: projection / format, audio, screen
             const CtrlButtonRect rF = get_ctrl_button_rect(static_cast<int>(CtrlButton::FormatToggle));
@@ -14586,19 +14605,16 @@ void VulkanRenderer::updateVideoDmabuf(DrmVideoFrame& frame, int slot) {
         // A/B switch for the power measurements: PIXELVR_RESOLVE_HALF=1 converts a frame at half
         // size when that still covers the screen's layer (the texels its angular size wants): each
         // output pixel is one bilinear fetch in the middle of a 2x2 block, i.e. their average. A
-        // normal flat screen wants about 1700-2000 texels across, so 4K and up qualify. Hysteresis:
-        // half from 90% of the half width, back to full above 110%, since a switch waits for the GPU.
-        static const bool resolveHalf = [] {
-            const char* e = std::getenv("PIXELVR_RESOLVE_HALF");
-            return e != nullptr && e[0] == '1';
-        }();
+        // normal flat screen wants about 1700-2000 texels across, so 4K and up qualify (28 texels per
+        // degree is already ~1.3x the display's density). Hysteresis: half up to 100% of the half width,
+        // back to full above 115%, since a switch waits for the GPU.
         ScreenLayer& SL = screenLayers_[slot];
         bool half = false;
-        if (resolveHalf && wantMips && SL.wantW > 0 && frame.width >= 2048) {
+        if (resolveHalf_ && wantMips && SL.wantW > 0 && frame.width >= 2048) {
             const StereoMode st = (slot == 0) ? stereoMode_ : screenPlacements_[slot].stereo;
             const int want = SL.wantW * (st == StereoMode::SideBySide ? 2 : 1);  // the whole frame
             const int halfW = frame.width / 2;
-            half = SL.halfResolve ? want <= halfW + halfW / 10 : want <= halfW - halfW / 10;
+            half = SL.halfResolve ? want <= halfW + halfW * 3 / 20 : want <= halfW;
         }
         SL.halfResolve = half;
         const int rw = half ? std::max(2, frame.width / 2) : frame.width;
@@ -14608,7 +14624,7 @@ void VulkanRenderer::updateVideoDmabuf(DrmVideoFrame& frame, int slot) {
             // Rare (new video, projection change): frames in flight may still
             // sample the old target and its descriptor.
             vkDeviceWaitIdle(device_);
-            if (resolveHalf) {
+            {
                 PIXELVR_LOG_INFO("Video resolve slot %d: %dx%d -> %dx%d (layer wants %d per view)", slot, frame.width,
                                  frame.height, rw, rh, SL.wantW);
             }
@@ -14889,6 +14905,10 @@ std::string VulkanRenderer::dockTooltip(int button) const {
         case CtrlButton::SeekFwd: return "Forward 10 s";
         case CtrlButton::Stop: return "Stop";
         case CtrlButton::HideHud: return "Hide UI";
+        case CtrlButton::DevRender:
+            if (renderModeForced_) return "Set by a PIXELVR_ environment variable";
+            return powerSavingRender() ? "Switch to Quality (edge smoothing, full-size video)"
+                                       : "Switch to Power Saving";
         // (The flank pills say what they do on themselves: no tooltip that only repeats it.)
         case CtrlButton::Volume: {
             if (volumeMuted_) return "Muted: click the speaker to unmute";
