@@ -4492,7 +4492,10 @@ void VulkanRenderer::renderView(uint32_t viewIndex, uint32_t imageIndex,
     eyeSingleSample_ = wantSingleSampleEye();
     if (eyeSingleSample_ != lastEyeSingle_ || !singleSampleLogged_) {
         if (singleSampleLogged_ || eyeSingleSample_) {
-            PIXELVR_LOG_INFO("Eye pass: %s", eyeSingleSample_ ? "single-sampled (360/180)" : "MSAA");
+            PIXELVR_LOG_INFO("Eye pass: %s",
+                             !eyeSingleSample_ ? "MSAA"
+                             : projectionMode_ == ProjectionMode::Flat ? "single-sampled (Power Saving)"
+                                                                       : "single-sampled (360/180)");
         }
         singleSampleLogged_ = true;
         lastEyeSingle_ = eyeSingleSample_;
