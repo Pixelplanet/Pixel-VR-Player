@@ -65,7 +65,9 @@ vec3 toLinear(vec3 c) {
 }
 
 vec3 sampleRgb(vec2 p) {
-    vec3 rgb = textureLod(video, toTexture(p), 0.0).rgb;
+    // Clamped like the flat path (stored to UNORM) and the CPU path: the YCbCr conversion may return
+    // super-whites above 1.0, which would push the averaged taps around a highlight over the top too.
+    vec3 rgb = clamp(textureLod(video, toTexture(p), 0.0).rgb, 0.0, 1.0);
     return (pc.range.z > 0.5) ? toLinear(rgb) : rgb;
 }
 

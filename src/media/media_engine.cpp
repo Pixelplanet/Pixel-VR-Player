@@ -1931,21 +1931,39 @@ void MediaEngine::Impl::decodeLoop() {
         const int h = frame->height;
         const auto srcFmt = static_cast<AVPixelFormat>(frame->format);
 
-        if (resolvedColorspace < 0) {
-            if (frame->colorspace != AVCOL_SPC_UNSPECIFIED && frame->colorspace != AVCOL_SPC_RESERVED) {
-                resolvedColorspace = static_cast<int>(frame->colorspace);
-            } else {
-                resolvedColorspace = (frame->width >= 3840 || frame->height >= 2160)
-                    ? static_cast<int>(AVCOL_SPC_BT2020_NCL)
-                    : static_cast<int>(AVCOL_SPC_BT709);
+        if (resolvedColorspace < 0 || resolvedFullRange < 0) {
+            const bool csTagged = resolvedColorspace >= 0 || (frame->colorspace != AVCOL_SPC_UNSPECIFIED &&
+                                                              frame->colorspace != AVCOL_SPC_RESERVED);
+            const bool rangeTagged = resolvedFullRange >= 0 || frame->color_range != AVCOL_RANGE_UNSPECIFIED;
+            if (resolvedColorspace < 0) {
+                if (frame->colorspace != AVCOL_SPC_UNSPECIFIED && frame->colorspace != AVCOL_SPC_RESERVED) {
+                    resolvedColorspace = static_cast<int>(frame->colorspace);
+                } else {
+                    // Untagged: BT.2020 only for 10-bit UHD (HDR-era masters); 8-bit UHD, e.g. most
+                    // camera / stitcher VR180 output, is BT.709.
+                    const AVPixFmtDescriptor* d = av_pix_fmt_desc_get(
+                        static_cast<AVPixelFormat>(vStream && vStream->codecpar ? vStream->codecpar->format : -1));
+                    const bool tenBit = d != nullptr && d->comp[0].depth > 8;
+                    resolvedColorspace = (tenBit && (frame->width >= 3840 || frame->height >= 2160))
+                        ? static_cast<int>(AVCOL_SPC_BT2020_NCL)
+                        : static_cast<int>(AVCOL_SPC_BT709);
+                }
             }
-        }
-        if (resolvedFullRange < 0) {
-            if (frame->color_range != AVCOL_RANGE_UNSPECIFIED) {
-                resolvedFullRange = (frame->color_range == AVCOL_RANGE_JPEG) ? 1 : 0;
-            } else {
-                resolvedFullRange = 0;
+            if (resolvedFullRange < 0) {
+                if (frame->color_range != AVCOL_RANGE_UNSPECIFIED) {
+                    resolvedFullRange = (frame->color_range == AVCOL_RANGE_JPEG) ? 1 : 0;
+                } else {
+                    resolvedFullRange = 0;
+                }
             }
+            // What the picture is decoded as (no names): for checking a file that looks wrong.
+            const AVCodecParameters* cp = vStream ? vStream->codecpar : nullptr;
+            PIXELVR_LOG_INFO("Video colour: matrix %s (%s), %s range (%s), transfer %s, primaries %s",
+                             av_color_space_name(static_cast<AVColorSpace>(resolvedColorspace)),
+                             csTagged ? "tagged" : "untagged, assumed",
+                             resolvedFullRange == 1 ? "full" : "limited", rangeTagged ? "tagged" : "untagged, assumed",
+                             av_color_transfer_name(cp ? cp->color_trc : frame->color_trc),
+                             av_color_primaries_name(cp ? cp->color_primaries : frame->color_primaries));
         }
 
         const int colorspace = (frame->colorspace != AVCOL_SPC_UNSPECIFIED &&
