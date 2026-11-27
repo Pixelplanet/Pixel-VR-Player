@@ -298,7 +298,6 @@ inline CtrlButtonRect get_ctrl_button_rect(int b) {
         // Left flank pills: HUB, RECENTER, VOLUME (rows match the right flank)
         case Btn::Files:        return {-0.62f, kBarY + 0.040f, 0.185f, tok::kCtlM};
         case Btn::Recenter:     return {-0.62f, kBarY - 0.044f, 0.0f, 0.0f};  // removed (X recenters); the place is kept free
-        case Btn::DevRender:    return {-0.62f, kBarY - 0.044f, 0.185f, tok::kCtlM};  // only while devRenderSwitch_
         case Btn::Volume:       return {-0.62f, kBarY - 0.128f, 0.185f, tok::kCtlM};
 
         // Right flank pills: Projection/Format, Audio, Screen
@@ -1879,7 +1878,17 @@ bool VulkanRenderer::createYcbcrSingleSample(VideoSlot& v) {
                            v.ycbcrSphereDirectPipeline1x, false, renderPass1x_, one, nullptr, kWriteRgba, false,
                            kMaskTest);
     }
-    if (!ok) PIXELVR_LOG_WARN("Single-sampled video pipelines failed; this clip keeps MSAA in 360/180");
+    // The screen glow's variant too (else built in the middle of the first frame that draws it).
+    if (ok && v.ycbcrAmbilightPipeline != VK_NULL_HANDLE && v.ycbcrAmbilightPipeline1x == VK_NULL_HANDLE &&
+        !v.ycbcrAmbilight1xTried) {
+        v.ycbcrAmbilight1xTried = true;
+        if (!buildPipeline("quad.vert.spv", "ambilight.frag.spv", v.ycbcrQuadLayout, v.ycbcrAmbilightPipeline1x, true,
+                           renderPass1x_, one, nullptr, kWriteRgba, false, kMaskTest)) {
+            v.ycbcrAmbilightPipeline1x = VK_NULL_HANDLE;
+            PIXELVR_LOG_WARN("Single-sampled screen glow unavailable");
+        }
+    }
+    if (!ok) PIXELVR_LOG_WARN("Single-sampled video pipelines failed; this clip keeps MSAA");
     return ok;
 }
 
@@ -2397,13 +2406,12 @@ bool VulkanRenderer::createRenderResources(
     // A/B switches for the GPU measurements: PIXELVR_SPHERE_MSAA=1 keeps the
     // MSAA eye pass in 360/180, PIXELVR_VISMASK=0 skips the visibility mask.
     singleSampleEyeOff_ = envOn("PIXELVR_SPHERE_MSAA");
-    // PIXELVR_FLAT_MSAA=0: the flat-mode eye pass without MSAA too (the screens are compositor layers there).
-    flatSingleSample_ = envOff("PIXELVR_FLAT_MSAA");
-    {
-        const char* rh = std::getenv("PIXELVR_RESOLVE_HALF");
-        resolveHalf_ = rh != nullptr && rh[0] == '1';
-        renderModeForced_ = std::getenv("PIXELVR_FLAT_MSAA") != nullptr || rh != nullptr;
-    }
+    // The flat-mode eye pass is single-sampled too (the screens are compositor layers there; in A/B
+    // tests MSAA on the panels and glow made no visible difference). PIXELVR_FLAT_MSAA=1 brings it back.
+    flatSingleSample_ = !envOn("PIXELVR_FLAT_MSAA");
+    // Video converted at the size its screen shows; PIXELVR_RESOLVE_HALF=0 always converts at full size.
+    resolveHalf_ = !envOff("PIXELVR_RESOLVE_HALF");
+    renderModeForced_ = std::getenv("PIXELVR_FLAT_MSAA") != nullptr || std::getenv("PIXELVR_RESOLVE_HALF") != nullptr;
     maskOff_ = envOff("PIXELVR_VISMASK");
 
     if (!createRenderPass(colorFormat_, sampleCount_, renderPass_) || !createSamplerAndDescriptors() ||
@@ -4084,7 +4092,6 @@ void VulkanRenderer::updatePointer() {
                 if (cb == CtrlButton::AudioToggle && !hudAudioEnabled_) continue;
                 if (is_screen_row_button(b) && !screenControlsVisible_) continue;
                 if (cb == CtrlButton::FormatToggle && !hudFormatEnabled_) continue;
-                if (cb == CtrlButton::DevRender && !devRenderSwitch_) continue;
                 const CtrlButtonRect r = get_ctrl_button_rect(b);
                 if (r.hw <= 0.0f) continue;
                 const bool pill = r.hw > r.hh * 1.5f;
@@ -7208,7 +7215,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                                                  : (ycbcr ? v.ycbcrAmbilightPipeline : ambilightPipeline_);
                     const VkPipelineLayout ambLayout = webHere ? ambilightWebLayout_ : layout;
                     const VkDescriptorSet ambSet = webHere ? webTex_[slot].set : videoSet;
-                    // A single-sampled eye pass (PIXELVR_FLAT_MSAA=0) needs the glow's 1x variant:
+                    // A single-sampled eye pass (flat mode by default) needs the glow's 1x variant:
                     // built on first use, from the same shaders and layout as the original.
                     if (eyeSingleSample_ && ambPipe != VK_NULL_HANDLE && ambLayout != VK_NULL_HANDLE) {
                         VideoSlot& vs = videoSlots_[slot];
@@ -7656,7 +7663,6 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
         for (int b = 0; b < kBtnCount; ++b) {
             const auto cb = static_cast<CtrlButton>(b);
             if (is_screen_row_button(b) && !screenControlsVisible_) continue;
-            if (cb == CtrlButton::DevRender && !devRenderSwitch_) continue;
             CtrlButtonRect r = get_ctrl_button_rect(b);
             if (r.hw <= 0.0f) continue;  // a place without a button
             const bool hovered = (pointerButton_ == b);
@@ -7701,12 +7707,6 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                 const auto heroIcon = tok::labelOnAccent(themeAccentCol);  // dark or light: readable on any accent
                 drawUiElement(vpPanel, r.cx, r.cy, r.hw * 0.40f, r.hh * 0.40f,
                               iconShape, heroIcon.data());
-            } else if (cb == CtrlButton::DevRender) {
-                // Power Saving: an accent rim, so the mode in use reads at a glance.
-                if (hovered) drawGlow(vpPanel, r.cx, r.cy, r.hw, r.hh, tok::kGlowSpread, hoverGlow);
-                const bool saving = powerSavingRender();
-                drawBox(vpPanel, r.cx, r.cy, r.hw, r.hh, bg, tok::kRadiusPill, saving ? tok::kBorderStrong : borderM,
-                        saving ? btnBorderHover : border);
             } else if (cb == CtrlButton::FormatToggle || cb == CtrlButton::AudioToggle || cb == CtrlButton::ScreenToggle) {
                 const bool enabled = (cb == CtrlButton::FormatToggle) ? hudFormatEnabled_ :
                                      (cb == CtrlButton::AudioToggle)  ? hudAudioEnabled_ : true;
@@ -8128,11 +8128,6 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
             // (The same name as the Menu button's label.)
             drawFitCentered(rHub.cx + 0.012f, rHub.cy, rHub.hw * 1.6f, pillSc, themeTextCol, "Main Menu");
             // VOLUME: the bar fills the pill right of the speaker; the percentage is its tooltip.
-            if (devRenderSwitch_) {
-                const CtrlButtonRect rR = get_ctrl_button_rect(static_cast<int>(CtrlButton::DevRender));
-                drawFitCentered(rR.cx, rR.cy, rR.hw * 1.88f, pillSc, themeTextCol,
-                                powerSavingRender() ? "Render: Power Saving" : "Render: Quality");
-            }
 
             // Right flank pills: projection / format, audio, screen
             const CtrlButtonRect rF = get_ctrl_button_rect(static_cast<int>(CtrlButton::FormatToggle));
@@ -12995,10 +12990,11 @@ bool VulkanRenderer::createYcbcrPipeline(VideoSlot& v, uint32_t fourcc, int colo
                        kWriteRgba, false, kMaskTest)) {
         return false;
     }
-    // A clip opened in 360/180: its single-sampled eye-pass variants now
-    // (else on the first 360/180 frame, wantSingleSampleEye).
+    // Its single-sampled eye-pass variants now, while the clip opens (else in the middle of its
+    // first frame, wantSingleSampleEye): 360/180, and flat too since that is single-sampled by default.
     v.ycbcr1xTried = false;
-    if (renderPass1x_ != VK_NULL_HANDLE && projectionMode_ != ProjectionMode::Flat && !singleSampleEyeOff_) {
+    if (renderPass1x_ != VK_NULL_HANDLE &&
+        (projectionMode_ != ProjectionMode::Flat ? !singleSampleEyeOff_ : flatSingleSample_)) {
         createYcbcrSingleSample(v);
     }
     // The screen picker previews live video on the panel: needs a variant for
@@ -14605,7 +14601,7 @@ void VulkanRenderer::updateVideoDmabuf(DrmVideoFrame& frame, int slot) {
         // shown at about its own resolution: no mip chain (a third less GPU work
         // per frame, which matters at 8K60).
         const bool wantMips = !(slot == 0 && projectionMode_ != ProjectionMode::Flat);
-        // A/B switch for the power measurements: PIXELVR_RESOLVE_HALF=1 converts a frame at half
+        // A frame is converted at half (PIXELVR_RESOLVE_HALF=0: never)
         // size when that still covers the screen's layer (the texels its angular size wants): each
         // output pixel is one bilinear fetch in the middle of a 2x2 block, i.e. their average. A
         // normal flat screen wants about 1700-2000 texels across, so 4K and up qualify (28 texels per
@@ -14908,10 +14904,6 @@ std::string VulkanRenderer::dockTooltip(int button) const {
         case CtrlButton::SeekFwd: return "Forward 10 s";
         case CtrlButton::Stop: return "Stop";
         case CtrlButton::HideHud: return "Hide UI";
-        case CtrlButton::DevRender:
-            if (renderModeForced_) return "Set by a PIXELVR_ environment variable";
-            return powerSavingRender() ? "Switch to Quality (edge smoothing, full-size video)"
-                                       : "Switch to Power Saving";
         // (The flank pills say what they do on themselves: no tooltip that only repeats it.)
         case CtrlButton::Volume: {
             if (volumeMuted_) return "Muted: click the speaker to unmute";

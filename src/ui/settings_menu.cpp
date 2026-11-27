@@ -525,10 +525,6 @@ void SettingsMenu::refresh() {
         toggle("Pause When Headset Is Removed", pauseOnRemoval_, Action::TogglePauseOnRemoval);
         toggle("Pause Livestreams Too", pauseLivestreams_, Action::TogglePauseLivestreams, pauseOnRemoval_);
         offBecause("Needs Pause When Headset Is Removed");
-        segmented("Render Mode", {"Quality", "Power Saving"}, renderMode_ == 1 ? 1 : 0, Action::CycleRenderMode);
-        rows_.back().note = "Power Saving: flat screens without edge smoothing, large videos converted at the size the screen shows. Changes at once.";
-        toggle("Render Mode on Dock", renderSwitch_, Action::ToggleRenderSwitch);
-        rows_.back().note = "A pill on the control dock switches Render Mode, for comparing the two.";
     } else if (section_ == 3) {
         title_ = "Settings > Controls & Input";
         hint(kButtonsStatus);
@@ -1502,14 +1498,6 @@ SettingsMenu::Action SettingsMenu::activate() {
             saveConfig();
             refresh();
             break;
-        case Action::CycleRenderMode:
-            toggleRenderMode();
-            break;
-        case Action::ToggleRenderSwitch:
-            renderSwitch_ = !renderSwitch_;
-            saveConfig();
-            refresh();
-            break;
         case Action::TogglePauseLivestreams:
             pauseLivestreams_ = !pauseLivestreams_;
             saveConfig();
@@ -1791,12 +1779,6 @@ void SettingsMenu::close() {
     // any route (Main Menu, a rail tab, a web shortcut) cancels it, so later face
     // presses during playback are never saved as a new unlock combo.
     if (VaultManager::instance().isRecordingCombo()) VaultManager::instance().cancelRecordingCombo();
-}
-
-void SettingsMenu::toggleRenderMode() {
-    renderMode_ = renderMode_ == 1 ? 0 : 1;
-    saveConfig();
-    refresh();
 }
 
 void SettingsMenu::setButtonLabels(bool on) {
@@ -2167,8 +2149,6 @@ void SettingsMenu::loadConfig() {
             else if (key == "move_shows_ui") moveShowsUi_ = (val == "1");
             else if (key == "keyboard_layout") keyboardLayout_ = std::clamp(std::stoi(val), 0, 4);
             else if (key == "pause_livestreams") pauseLivestreams_ = (val == "1" || val == "true");
-            else if (key == "render_mode") renderMode_ = (val == "1") ? 1 : 0;
-            else if (key == "render_switch") renderSwitch_ = (val == "1");
             else if (key == "private_browsing") privateBrowsing_ = (val == "1" || val == "true");
             else if (key == "vault_force_incognito") vaultForceIncognito_ = (val == "1" || val == "true");
             else if (key == "screen_numbers") screenNumbers_ = (val == "1");
@@ -2251,8 +2231,6 @@ void SettingsMenu::saveConfig() const {
             file << "move_shows_ui=" << (moveShowsUi_ ? 1 : 0) << "\n";
             file << "keyboard_layout=" << keyboardLayout_ << "\n";
             file << "pause_livestreams=" << (pauseLivestreams_ ? 1 : 0) << "\n";
-            file << "render_mode=" << renderMode_ << "\n";
-            file << "render_switch=" << (renderSwitch_ ? 1 : 0) << "\n";
             file << "private_browsing=" << (privateBrowsing_ ? 1 : 0) << "\n";
             file << "vault_force_incognito=" << (vaultForceIncognito_ ? 1 : 0) << "\n";
             file << "screen_numbers=" << (screenNumbers_ ? 1 : 0) << "\n";

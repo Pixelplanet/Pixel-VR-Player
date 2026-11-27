@@ -228,14 +228,15 @@ public:
     void adjustScreenDistance(float delta);
     // Size of the single (unplaced) main screen: 1 = 3.2 m wide. Distance and size are independent.
     float mainScreenScale() const { return mainScreenScale_; }
-    // Settings > Playback & Tracks > Render Mode, applied live (ignored while an env var forces it).
+    // Power Saving rendering (the default): flat eye pass without MSAA, video converted at the size
+    // its screen shows. Only the bench switches it (`render quality|power`); a PIXELVR_FLAT_MSAA /
+    // PIXELVR_RESOLVE_HALF env var wins.
     void setPowerSavingRender(bool on) {
         if (renderModeForced_) return;
         flatSingleSample_ = on;
         resolveHalf_ = on;
     }
     bool powerSavingRender() const { return flatSingleSample_ && resolveHalf_; }
-    void setDevRenderSwitch(bool on) { devRenderSwitch_ = on; }
     void setMainScreenScale(float s) { mainScreenScale_ = std::clamp(s, 0.35f, 4.0f); }
     // Render-target pixels per radian at the centre of the view (for a screen shown pixel for pixel).
     float eyePixelsPerRadian() const { return eyePxPerRad_; }
@@ -848,7 +849,6 @@ public:
         ScreenLayout,  // multi-screen row: arrange screens with a preset
         ScreenClose,   // multi-screen row: close the selected screen
         Volume,        // left pill: this screen's volume (bar = click / drag / stick, icon = mute)
-        DevRender,     // left pill (dev, Settings > Render Mode on Dock): Quality / Power Saving
         Count
     };
     // Multi-screen row under the dock (shown while Multiple Screens is on and a
@@ -982,7 +982,7 @@ public:
         const float cs = (d[0] * headFwd[0] + d[1] * headFwd[1] + d[2] * headFwd[2]) / (dl * fl);
         return std::acos(std::clamp(cs, -1.0f, 1.0f)) * 57.29578f;
     }
-    // Samples the last eye pass really used (1 = single-sampled 360/180 or PIXELVR_FLAT_MSAA=0).
+    // Samples the last eye pass really used (1 = single-sampled: 360/180, and flat unless PIXELVR_FLAT_MSAA=1).
     int lastEyeSamples() const { return lastEyeSingle_ ? 1 : static_cast<int>(sampleCount_); }
     // The PERF window's averages since the last call; resets them.
     GpuTimes takeGpuTimes();
@@ -1405,7 +1405,7 @@ private:
     VkPipelineLayout pipelineLayout_ = VK_NULL_HANDLE;
     VkPipeline pipeline_ = VK_NULL_HANDLE;
     VkPipeline ambilightPipeline_ = VK_NULL_HANDLE;
-    VkPipeline ambilightPipeline1x_ = VK_NULL_HANDLE;     // 1x variants for PIXELVR_FLAT_MSAA=0 (on first use)
+    VkPipeline ambilightPipeline1x_ = VK_NULL_HANDLE;     // 1x variants for the single-sampled eye pass (on first use)
     VkPipeline ambilightWebPipeline1x_ = VK_NULL_HANDLE;
     bool ambilight1xTried_ = false, ambilightWeb1xTried_ = false;
     VkPipelineLayout spherePipelineLayout_ = VK_NULL_HANDLE;
@@ -1874,7 +1874,7 @@ private:
         VkPipelineLayout glassLayout = VK_NULL_HANDLE;        // resolve set + GlassPush
         VkPipeline glassPipelineLayer = VK_NULL_HANDLE;       // frosted-glass backdrop
         VkPipeline ycbcrAmbilightPipeline = VK_NULL_HANDLE;
-        VkPipeline ycbcrAmbilightPipeline1x = VK_NULL_HANDLE;  // PIXELVR_FLAT_MSAA=0 (built on first use)
+        VkPipeline ycbcrAmbilightPipeline1x = VK_NULL_HANDLE;  // single-sampled eye pass (built on first use)
         bool ycbcrAmbilight1xTried = false;
         VkPipelineLayout ycbcrSphereLayout = VK_NULL_HANDLE;
         VkPipeline ycbcrSpherePipeline = VK_NULL_HANDLE;
@@ -2026,10 +2026,9 @@ private:
     VkPipeline thumbPipeline1x_ = VK_NULL_HANDLE;
     VkPipeline modelPipeline1x_ = VK_NULL_HANDLE;
     bool singleSampleEyeOff_ = false;   // PIXELVR_SPHERE_MSAA=1: keep MSAA in 360/180
-    bool flatSingleSample_ = false;     // Power Saving / PIXELVR_FLAT_MSAA=0: no MSAA in flat mode either
-    bool resolveHalf_ = false;          // Power Saving / PIXELVR_RESOLVE_HALF=1: video converted at the screen's size
-    bool renderModeForced_ = false;     // one of those env vars is set: it wins over the setting
-    bool devRenderSwitch_ = false;      // the dock shows the Render Mode pill (CtrlButton::DevRender)
+    bool flatSingleSample_ = true;      // no MSAA in flat mode either (PIXELVR_FLAT_MSAA=1: MSAA)
+    bool resolveHalf_ = true;           // video converted at the screen's size (PIXELVR_RESOLVE_HALF=0: full)
+    bool renderModeForced_ = false;     // one of those env vars is set: the bench `render` command is ignored
     bool eyeSingleSample_ = false;      // the eye pass being recorded is single-sampled
     bool singleSampleLogged_ = false;
     bool lastEyeSingle_ = false;        // logged on change

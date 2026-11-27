@@ -1594,7 +1594,6 @@ bool App::startBench() {
     benchActive_ = true;
     settings_.benchNoSave();
     settings_.benchSetPowerLog(true);
-    settings_.benchSetRenderMode(0);  // Quality unless a PIXELVR_FLAT_MSAA / RESOLVE_HALF env var forces it
     settings_.benchSetPauseOnRemoval(false);
     settings_.benchSetMultiScreen(true);
     closeHub();
@@ -1742,10 +1741,16 @@ void App::updateBench(std::chrono::steady_clock::time_point now) {
             settings_.benchSetAmbilight(idx);
             continue;
         }
-        if (cmd == "render") {  // render quality|power: Settings > Render Mode for this run
+        if (cmd == "render") {  // render quality|power: MSAA + full-size video, or the default Power Saving
             std::string m;
             is >> m;
-            settings_.benchSetRenderMode(m == "power" ? 1 : 0);
+            if (m != "quality" && m != "power") {
+                PIXELVR_LOG_WARN("Bench: render wants quality or power, not '%s'", m.c_str());
+                continue;
+            }
+            renderer_.setPowerSavingRender(m == "power");
+            PIXELVR_LOG_INFO("Bench: render %s%s", m.c_str(),
+                             renderer_.powerSavingRender() == (m == "power") ? "" : " (ignored: a PIXELVR_ env var sets it)");
             continue;
         }
         if (cmd == "size") {  // size <slot> <factor>: scales that screen (bench only, not saved)
@@ -7073,8 +7078,6 @@ int App::run() {
 
             // Live settings + place the screen in front on first head tracking.
             renderer_.setSwapEyes(settings_.swapEyes());
-            renderer_.setPowerSavingRender(settings_.powerSavingRender());
-            renderer_.setDevRenderSwitch(settings_.renderSwitchOnDock());
             updateStereoShift();
             pollDecoderFree();
             renderer_.setDrawModels(settings_.drawModels());
@@ -9286,8 +9289,6 @@ int App::run() {
                         if (in.headValid) {
                             recenterView(in);
                         }
-                    } else if (cb == VulkanRenderer::CtrlButton::DevRender) {
-                        settings_.toggleRenderMode();
                     } else if (cb == VulkanRenderer::CtrlButton::Files) {
 #ifdef PIXELVR_HAVE_FREETYPE
                         browser_.open();
