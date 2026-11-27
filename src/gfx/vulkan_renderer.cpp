@@ -14661,7 +14661,7 @@ void VulkanRenderer::updateVideoDmabuf(DrmVideoFrame& frame, int slot) {
     v.videoAspect = v.pixelAspect * static_cast<float>(visibleW) / static_cast<float>(visibleH);
     v.drmUvScaleX = static_cast<float>(visibleW) / static_cast<float>(frame.width);
     v.drmUvScaleY = static_cast<float>(visibleH) / static_cast<float>(frame.height);
-    v.range[2] = 1.0f;  // re-encode to sRGB in the shader (matches the CPU path)
+    v.range[2] = rangeFlag();  // re-encode to sRGB in the shader (matches the CPU path)
     v.usingDmabuf = true;
     v.hasVideo = true;
     ++frameSerial_[slot];  // the screen's layer copies the new frame
@@ -14890,7 +14890,7 @@ void VulkanRenderer::updateVideoTexture(int width, int height, const uint8_t* y,
     v.conversion[3] = 2.0f * (1.0f - kb) * cscale;
     v.range[0] = fullRange ? 0.0f : 16.0f / 255.0f;
     v.range[1] = fullRange ? 1.0f : 255.0f / 219.0f;
-    v.range[2] = 1.0f;  // sRGB swapchain: linearize in the shader
+    v.range[2] = rangeFlag();  // sRGB swapchain: linearize in the shader
     v.range[3] = 0.0f;
 
     v.videoLayoutInitialized = true;

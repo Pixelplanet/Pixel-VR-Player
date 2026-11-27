@@ -77,6 +77,7 @@ public:
         ToggleSilentRecenter,  // Recenter keeps hidden controls hidden
         CycleKeyboardLayout,
         TogglePauseLivestreams,
+        ToggleSoftHighlights,  // a shoulder on the brightest values of the video
         TogglePrivateBrowsing,
         ToggleVaultForceIncognito,
         StartVaultMoveLock,
@@ -369,6 +370,7 @@ public:
     int laserSmoothing() const { return laserSmoothing_; }  // 0 Off, 1 Low, 2 Medium, 3 High
     // ...including livestreams on browser screens (off: they keep running).
     bool pauseLivestreams() const { return pauseLivestreams_; }
+    bool softHighlights() const { return softHighlights_; }
     // New browser screens open in a private (incognito) browser context.
     bool privateBrowsing() const { return privateBrowsing_; }
     // Force non-kiosk browser windows to open in incognito while the vault is unlocked.
@@ -570,6 +572,7 @@ private:
     int laserSmoothing_ = 2;
     int roomIdx_ = 0;
     bool pauseLivestreams_ = false;
+    bool softHighlights_ = false;   // Soften Highlights
     bool privateBrowsing_ = false;
     bool vaultForceIncognito_ = true;
     bool screenNumbers_ = false;

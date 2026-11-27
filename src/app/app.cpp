@@ -7078,6 +7078,7 @@ int App::run() {
 
             // Live settings + place the screen in front on first head tracking.
             renderer_.setSwapEyes(settings_.swapEyes());
+            renderer_.setSoftHighlights(settings_.softHighlights());
             updateStereoShift();
             pollDecoderFree();
             renderer_.setDrawModels(settings_.drawModels());

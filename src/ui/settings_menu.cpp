@@ -525,6 +525,8 @@ void SettingsMenu::refresh() {
         toggle("Pause When Headset Is Removed", pauseOnRemoval_, Action::TogglePauseOnRemoval);
         toggle("Pause Livestreams Too", pauseLivestreams_, Action::TogglePauseLivestreams, pauseOnRemoval_);
         offBecause("Needs Pause When Headset Is Removed");
+        toggle("Soften Highlights", softHighlights_, Action::ToggleSoftHighlights);
+        rows_.back().note = "Very bright spots end a little below white with a soft edge. For videos whose highlights are clipped to pure white.";
     } else if (section_ == 3) {
         title_ = "Settings > Controls & Input";
         hint(kButtonsStatus);
@@ -1498,6 +1500,11 @@ SettingsMenu::Action SettingsMenu::activate() {
             saveConfig();
             refresh();
             break;
+        case Action::ToggleSoftHighlights:
+            softHighlights_ = !softHighlights_;
+            saveConfig();
+            refresh();
+            break;
         case Action::TogglePauseLivestreams:
             pauseLivestreams_ = !pauseLivestreams_;
             saveConfig();
@@ -2149,6 +2156,7 @@ void SettingsMenu::loadConfig() {
             else if (key == "move_shows_ui") moveShowsUi_ = (val == "1");
             else if (key == "keyboard_layout") keyboardLayout_ = std::clamp(std::stoi(val), 0, 4);
             else if (key == "pause_livestreams") pauseLivestreams_ = (val == "1" || val == "true");
+            else if (key == "soften_highlights") softHighlights_ = (val == "1");
             else if (key == "private_browsing") privateBrowsing_ = (val == "1" || val == "true");
             else if (key == "vault_force_incognito") vaultForceIncognito_ = (val == "1" || val == "true");
             else if (key == "screen_numbers") screenNumbers_ = (val == "1");
@@ -2231,6 +2239,7 @@ void SettingsMenu::saveConfig() const {
             file << "move_shows_ui=" << (moveShowsUi_ ? 1 : 0) << "\n";
             file << "keyboard_layout=" << keyboardLayout_ << "\n";
             file << "pause_livestreams=" << (pauseLivestreams_ ? 1 : 0) << "\n";
+            file << "soften_highlights=" << (softHighlights_ ? 1 : 0) << "\n";
             file << "private_browsing=" << (privateBrowsing_ ? 1 : 0) << "\n";
             file << "vault_force_incognito=" << (vaultForceIncognito_ ? 1 : 0) << "\n";
             file << "screen_numbers=" << (screenNumbers_ ? 1 : 0) << "\n";

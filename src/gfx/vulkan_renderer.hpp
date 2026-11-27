@@ -237,6 +237,14 @@ public:
         resolveHalf_ = on;
     }
     bool powerSavingRender() const { return flatSingleSample_ && resolveHalf_; }
+    // Settings > Playback & Tracks > Soften Highlights: a shoulder on the brightest values in the
+    // video shaders (range.z = 1 + 2 while on; every other shader only tests range.z > 0.5).
+    void setSoftHighlights(bool on) {
+        if (softHighlights_ == on) return;
+        softHighlights_ = on;
+        for (VideoSlot& v : videoSlots_) v.range[2] = rangeFlag();
+    }
+    float rangeFlag() const { return softHighlights_ ? 3.0f : 1.0f; }
     void setMainScreenScale(float s) { mainScreenScale_ = std::clamp(s, 0.35f, 4.0f); }
     // Render-target pixels per radian at the centre of the view (for a screen shown pixel for pixel).
     float eyePixelsPerRadian() const { return eyePxPerRad_; }
@@ -2028,6 +2036,7 @@ private:
     bool singleSampleEyeOff_ = false;   // PIXELVR_SPHERE_MSAA=1: keep MSAA in 360/180
     bool flatSingleSample_ = true;      // no MSAA in flat mode either (PIXELVR_FLAT_MSAA=1: MSAA)
     bool resolveHalf_ = true;           // video converted at the screen's size (PIXELVR_RESOLVE_HALF=0: full)
+    bool softHighlights_ = false;       // Soften Highlights (see setSoftHighlights)
     bool renderModeForced_ = false;     // one of those env vars is set: the bench `render` command is ignored
     bool eyeSingleSample_ = false;      // the eye pass being recorded is single-sampled
     bool singleSampleLogged_ = false;

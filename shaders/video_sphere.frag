@@ -26,6 +26,19 @@ layout(push_constant) uniform Push {
 layout(location = 0) in vec3 vDir;
 layout(location = 0) out vec4 outColor;
 
+// Soften Highlights (setting): range.z = sRGB encode flag (1) + 2 when on. A shoulder on the
+// brightest ~22% of R'G'B', by the largest channel so hue and saturation stay: clipped highlights
+// (already pure white in the video) end a little below white with a soft edge instead of a hard one.
+bool encodeFlag() { return mod(pc.range.z, 2.0) > 0.5; }
+vec3 soften(vec3 c) {
+    if (pc.range.z < 1.5) return c;
+    const float k = 0.78;
+    float m = max(max(c.r, c.g), c.b);
+    if (m <= k) return c;
+    float s = 1.0 - k;
+    return c * ((k + s * (1.0 - exp(-(m - k) / s))) / m);
+}
+
 const float PI = 3.14159265359;
 const float TWO_PI = 6.28318530718;
 
@@ -68,7 +81,8 @@ vec3 sampleRgb(vec2 p) {
     // Clamped like the flat path (stored to UNORM) and the CPU path: the YCbCr conversion may return
     // super-whites above 1.0, which would push the averaged taps around a highlight over the top too.
     vec3 rgb = clamp(textureLod(video, toTexture(p), 0.0).rgb, 0.0, 1.0);
-    return (pc.range.z > 0.5) ? toLinear(rgb) : rgb;
+    rgb = soften(rgb);
+    return encodeFlag() ? toLinear(rgb) : rgb;
 }
 
 void main() {
