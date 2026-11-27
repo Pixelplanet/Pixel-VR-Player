@@ -1925,13 +1925,15 @@ void MediaEngine::Impl::decodeLoop() {
         }
     }
 
+    bool colourLogged = false;
     auto process_video = [&]() {
         decodedCount.fetch_add(1, std::memory_order_relaxed);
         const int w = frame->width;
         const int h = frame->height;
         const auto srcFmt = static_cast<AVPixelFormat>(frame->format);
 
-        if (resolvedColorspace < 0 || resolvedFullRange < 0) {
+        if (!colourLogged) {
+            colourLogged = true;
             const bool csTagged = resolvedColorspace >= 0 || (frame->colorspace != AVCOL_SPC_UNSPECIFIED &&
                                                               frame->colorspace != AVCOL_SPC_RESERVED);
             const bool rangeTagged = resolvedFullRange >= 0 || frame->color_range != AVCOL_RANGE_UNSPECIFIED;
