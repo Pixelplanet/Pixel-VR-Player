@@ -4,6 +4,7 @@
 
 #include "app/vault_crypto.hpp"
 
+#include <filesystem>
 #include <memory>
 #include <string>
 
@@ -73,8 +74,10 @@ inline bool openVaultFormat(const std::string& path, AVFormatContext*& fmt, std:
     }
     fmt->pb = holder->ctx;
     fmt->flags |= AVFMT_FLAG_CUSTOM_IO;
-    // The original name helps FFmpeg pick the container.
-    if (avformat_open_input(&fmt, holder->reader.name().c_str(), nullptr, nullptr) < 0) {
+    // The original name's extension helps FFmpeg pick the container. Only the extension: FFmpeg
+    // messages print this name, and the real one is a vault file name.
+    const std::string url = "file" + std::filesystem::path(holder->reader.name()).extension().string();
+    if (avformat_open_input(&fmt, url.c_str(), nullptr, nullptr) < 0) {
         fmt = nullptr;  // freed by avformat_open_input on failure
         holder.reset();
         return false;

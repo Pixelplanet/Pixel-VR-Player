@@ -8,7 +8,8 @@ set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 
 export PIXELVR_SHADER_DIR="$here/shaders"
-export PIXELVR_LOG=debug
+# (Debugging: PIXELVR_LOG=debug and / or PIXELVR_LOG_DETAILED=1 in the Steam launch options, before
+# %command%; Settings > Detailed Logs does the latter too.)
 
 # Optional: use a locally built patched FFmpeg for zero-copy dma-buf decode.
 if [ -d "$HOME/ffbuild/build/libavcodec" ]; then
@@ -18,6 +19,12 @@ fi
 
 logdir="$here/logs"
 mkdir -p "$logdir"
+# Logs from before this version could name private things (files, addresses, button presses):
+# start them over once.
+if [ ! -f "$logdir/.logs-v2" ]; then
+    rm -f "$logdir/run.log" "$logdir/run.log.old" 2>/dev/null || true
+    : > "$logdir/.logs-v2" 2>/dev/null || true
+fi
 # Logs used to sit in the home folder (and briefly in ~/.local/state/pixelvr): move them once.
 for old in "$HOME/pixelvr-run.log" "$HOME/.local/state/pixelvr/run.log"; do
     if [ -f "$old" ]; then mv -f "$old" "$logdir/run.log.old" 2>/dev/null || true; fi

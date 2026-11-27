@@ -234,9 +234,9 @@ int runSteamVrUnregister() {
         auto* apps = inited ? reinterpret_cast<vr::IVRApplications*>(get(vr::IVRApplications_Version, &err)) : nullptr;
         if (apps && err == vr::VRInitError_None) {
             const vr::EVRApplicationError ae = apps->RemoveApplicationManifest(path.c_str());
-            std::printf("SteamVR: removed %s (%s)\n", path.c_str(), apps->GetApplicationsErrorNameFromEnum(ae));
+            std::printf("SteamVR: removed %s (%s)\n", log::shown(path).c_str(), apps->GetApplicationsErrorNameFromEnum(ae));
         } else {
-            std::printf("SteamVR is not running: %s is only deleted\n", path.c_str());
+            std::printf("SteamVR is not running: %s is only deleted\n", log::shown(path).c_str());
             rc = 1;
         }
         if (inited) shutdown();

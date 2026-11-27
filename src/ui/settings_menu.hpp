@@ -37,6 +37,7 @@ public:
         ToggleSwapEyes,
         ToggleModels,
         ToggleStats,
+        ToggleDetailedLogs,   // run.log names files, folders, addresses and titles
         TogglePowerLog,       // logs/power-*.csv once a second (watts + what the player does)
         CycleDistance,
         CycleScreenSize,
@@ -57,6 +58,7 @@ public:
         EnterSubLangList,
         PickSubtitleLanguage,
         CycleVaultAutoLockHeadset,
+        CycleVaultComboFeedback,  // how a combo press is felt
         CycleVaultTimeout,
         RecordVaultCombo,
         EnterListColsConfig,
@@ -508,6 +510,7 @@ private:
     bool buttonLabels_ = true; // floating button labels (on for new installs: shows what the buttons do)
     bool showStats_ = false;
     bool powerLog_ = false;
+    bool detailedLogs_ = false;      // Detailed Logs (log::set_detailed)
     bool benchNoSave_ = false;  // see benchNoSave()
     float screenDistance_ = 4.0f;  // room for several screens without crowding
 

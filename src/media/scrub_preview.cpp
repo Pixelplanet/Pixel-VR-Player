@@ -163,7 +163,7 @@ void ScrubPreview::workerLoop() {
             lk.unlock();
             dec.close();
             if (!path.empty() && !dec.open(path)) {
-                PIXELVR_LOG_WARN("Scrub preview: cannot open %s", path.c_str());
+                PIXELVR_LOG_WARN("Scrub preview: cannot open %s", log::shown(path).c_str());
                 dec.close();
             }
             continue;

@@ -391,7 +391,7 @@ void relocateVault(const FileOps::Request& r, FileOps::Result& res, Job& job) {
         if (r.toSdCard) fs::remove(newRoot + "/.pixelvr_vault_id", ec);
         fs::remove(newRoot + "/.relocating", ec);
         if (r.toSdCard && madeRoot) fs::remove(newRoot, ec);  // only if empty now
-        PIXELVR_LOG_WARN("Vault move stopped (%d files copied, %d failed)", job.filesOk, job.filesFailed);
+        if (log::detailed()) PIXELVR_LOG_WARN("Vault move stopped (%d files copied, %d failed)", job.filesOk, job.filesFailed);
         res.message = stopped;
         return;
     }
@@ -664,8 +664,9 @@ void FileOps::run(const Request& r, Result& res) {
         res.message += "; " + std::to_string(job.leftovers) + " item(s) stayed (links or files being written)";
     }
     if (sideFailed > 0) res.message += "; " + std::to_string(sideFailed) + " matching file(s) could not be: " + sideErr;
-    PIXELVR_LOG_INFO("FileOps: %s done (%d files) to %s, %d matching ok, %d failed", verb.c_str(), job.filesOk,
-                     res.intoPrivate ? "the vault" : "a folder", sideOk, sideFailed);
+    // (Into the vault reads the same: the log must not tell them apart.)
+    PIXELVR_LOG_INFO("FileOps: %s done (%d files) to a folder, %d matching ok, %d failed", verb.c_str(), job.filesOk,
+                     sideOk, sideFailed);
 }
 
 }  // namespace pixelvr

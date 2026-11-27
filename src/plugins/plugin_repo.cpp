@@ -4,6 +4,7 @@
 #include "../util/logging.hpp"
 #include "../util/spawn.hpp"
 
+#include <fcntl.h>
 #include <spawn.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -70,6 +71,7 @@ std::string sha256Of(const std::string& file) {
     posix_spawn_file_actions_init(&fa);
     posix_spawn_file_actions_adddup2(&fa, pipeFd[1], 1);
     posix_spawn_file_actions_addclose(&fa, pipeFd[0]);
+    posix_spawn_file_actions_addopen(&fa, 2, "/dev/null", O_WRONLY, 0);  // (it names the file; no output says enough)
     spawnutil::closeFrom(&fa, 3);  // (nothing of ours, e.g. a playing video's decoder, goes along)
     std::string a0 = "sha256sum", a1 = file;
     char* argv[] = {a0.data(), a1.data(), nullptr};
@@ -151,7 +153,7 @@ void PluginRepo::refresh(bool force) {
         std::lock_guard<std::mutex> l(mu_);
         if (!err.empty() || list.empty()) {
             state_ = "Plugin list not available" + (err.empty() ? std::string() : " (" + err + ")");
-            PIXELVR_LOG_WARN("Plugin repo: %s", state_.c_str());
+            PIXELVR_LOG_WARN("Plugin repo: Plugin list not available (%s)", err.empty() ? "no plugins" : log::shown(err).c_str());
             fetchedAt_ = std::chrono::steady_clock::now() - std::chrono::minutes(9);  // retry in a minute
         } else {
             entries_ = std::move(list);
@@ -206,7 +208,7 @@ void PluginRepo::download(const Entry& e) {
         ready_ = true;
         busyId_.clear();
         busy_ = false;
-        PIXELVR_LOG_INFO("Plugin repo: %s %s download %s", e.id.c_str(), e.version.c_str(), err.empty() ? "ok" : err.c_str());
+        PIXELVR_LOG_INFO("Plugin repo: %s %s download %s", e.id.c_str(), e.version.c_str(), err.empty() ? "ok" : log::shown(err).c_str());
     });
 }
 

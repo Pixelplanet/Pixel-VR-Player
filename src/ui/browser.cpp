@@ -588,7 +588,7 @@ void Browser::saveCurrentFolderState() {
 void Browser::beginScan(const std::string& location, bool isSmb,
                         bool restoreView, const std::string& childPath) {
     // (A folder in the vault has a plain name: not logged.)
-    PIXELVR_LOG_INFO("beginScan '%s' smb=%d scanning=%d restore=%d", VaultManager::forLog(location).c_str(),
+    PIXELVR_LOG_INFO("beginScan '%s' smb=%d scanning=%d restore=%d", log::shown(VaultManager::forLog(location)).c_str(),
                      isSmb ? 1 : 0, scanning_.load() ? 1 : 0, restoreView ? 1 : 0);
     updateActiveFilterFor(location, isSmb);
     if (location != location_ && !location_.empty()) {  // where a Cancel in the sign-in dialog goes back to
@@ -1309,8 +1309,8 @@ void Browser::runScan(std::string location, bool isSmb) {
     // (A folder in the vault has a plain name, and the status of a vault share's folder may name the
     // share: neither is logged.)
     const bool privScan = VaultManager::isPrivatePath(location);
-    PIXELVR_LOG_INFO("scan done '%s': %zu entries (status=%s)", privScan ? "(private)" : location.c_str(), r.entries.size(),
-                     privScan ? "(private)" : r.status.c_str());
+    PIXELVR_LOG_INFO("scan done '%s': %zu entries (status=%s)", log::shown(privScan ? "(private)" : location).c_str(), r.entries.size(),
+                     log::shown(privScan ? "(private)" : r.status).c_str());
     {
         std::lock_guard<std::mutex> lk(scanMutex_);
         scanResult_ = std::move(r);
@@ -1458,7 +1458,7 @@ void Browser::startDownload(const std::string& uri, const std::string& nameIn,
         dlJobs_.push_back(j);
         status_ = "Added to download queue: " + name;
         PIXELVR_LOG_INFO("Added to download queue: %s",
-                         intoVault ? "(private)" : VaultManager::forLog(uri, name + " (" + uri + ")").c_str());
+                         log::shown(intoVault ? "(private)" : VaultManager::forLog(uri, name + " (" + uri + ")")).c_str());
         return;
     }
 
@@ -1497,7 +1497,7 @@ void Browser::startDownloadFile(const std::string& uri, const std::string& local
     dlAbort_.store(false);
     dlActive_.store(true);
     status_ = "Downloading " + dlName_ + " ...";
-    PIXELVR_LOG_INFO("Download file: %s", dlQuiet_.load() ? "(private)" : (uri + " -> " + local).c_str());
+    PIXELVR_LOG_INFO("Download file: %s", log::shown(dlQuiet_.load() ? "(private)" : uri + " -> " + local).c_str());
 
     int existingIdx = -1;
     for (std::size_t i = 0; i < dlJobs_.size(); ++i) {
@@ -1566,14 +1566,14 @@ void Browser::startDownloadFile(const std::string& uri, const std::string& local
             }
         }
         if (loginFailed) {
-            PIXELVR_LOG_WARN("Download: %s needs a login", dlPrivate(uri) ? "(private)" : name.c_str());
+            PIXELVR_LOG_WARN("Download: %s needs a login", log::shown(dlPrivate(uri) ? "(private)" : name).c_str());
             dlLoginFailed_.store(true);
             dlDone_.store(true);
             dlActive_.store(false);
             return;
         }
         dlTotal_.store(total);
-        PIXELVR_LOG_INFO("Download: %s size=%lld bytes", dlPrivate(uri) ? "(private)" : name.c_str(), total);
+        PIXELVR_LOG_INFO("Download: %s size=%lld bytes", log::shown(dlPrivate(uri) ? "(private)" : name).c_str(), total);
 
         // Reuse a previous complete download instead of fetching again.
         std::error_code lec;
@@ -1623,7 +1623,7 @@ void Browser::startDownloadFile(const std::string& uri, const std::string& local
                 }
             }
             if (got < 0 || (total > 0 && got != total)) {
-                PIXELVR_LOG_WARN("Download %s: incomplete (%lld of %lld bytes)", dlPrivate(uri) ? "(private)" : name.c_str(),
+                PIXELVR_LOG_WARN("Download %s: incomplete (%lld of %lld bytes)", log::shown(dlPrivate(uri) ? "(private)" : name).c_str(),
                                  got, total);
                 ok = false;
             }
@@ -1645,7 +1645,7 @@ void Browser::startDownloadFile(const std::string& uri, const std::string& local
         dlOk_.store(ok);
         dlDone_.store(true);
         dlActive_.store(false);
-        PIXELVR_LOG_INFO("Download %s: ok=%d (smbclient exit %d)", dlPrivate(uri) ? "(private)" : (name + " -> " + local).c_str(),
+        PIXELVR_LOG_INFO("Download %s: ok=%d (smbclient exit %d)", log::shown(dlPrivate(uri) ? "(private)" : name + " -> " + local).c_str(),
                          ok ? 1 : 0, WIFEXITED(status) ? WEXITSTATUS(status) : -1);
     });
 #else
@@ -1694,8 +1694,9 @@ int Browser::spawnCurl(const std::string& uri, const std::string& local, bool qu
         }
     }
     const std::string authFile = authPipe[0] >= 0 ? "/dev/fd/3" : "";
-    if (quiet || SmbCredentialsManager::isVaultShareUri(uri)) {
-        PIXELVR_LOG_INFO("DL spawn: smbclient (private)");
+    // (The share and the remote file name only in detailed logs; a private one never.)
+    if (quiet || SmbCredentialsManager::isVaultShareUri(uri) || !log::detailed()) {
+        PIXELVR_LOG_INFO("DL spawn: smbclient");
     } else {
         PIXELVR_LOG_INFO("DL spawn: smbclient %s %s -c '%s'", service.c_str(),
                          authFile.empty() ? "-N" : ("-A " + authFile).c_str(), cmd.c_str());
@@ -1761,7 +1762,7 @@ void Browser::startDownloadFolder(const std::string& uri,
     speedTime_ = {};
     dlActive_.store(true);
     status_ = "Downloading folder " + dlName_ + " ...";
-    PIXELVR_LOG_INFO("Download folder: %s", dlQuiet_.load() ? "(private)" : (uri + " -> " + destDir).c_str());
+    PIXELVR_LOG_INFO("Download folder: %s", log::shown(dlQuiet_.load() ? "(private)" : uri + " -> " + destDir).c_str());
     {
         std::error_code xec;
         dlDestExisted_.store(std::filesystem::exists(destDir, xec));
@@ -2004,7 +2005,7 @@ void Browser::startDownloadFolder(const std::string& uri,
             dlOk_.store(false);
             dlDone_.store(true);
             dlActive_.store(false);
-            PIXELVR_LOG_INFO("Download folder stopped: %s", dlPrivate(uri) ? "(private)" : destDir.c_str());
+            PIXELVR_LOG_INFO("Download folder stopped: %s", log::shown(dlPrivate(uri) ? "(private)" : destDir).c_str());
             return;
         }
         dlOk_.store(ok);
@@ -2031,7 +2032,7 @@ bool Browser::copyRemoteFile(const std::string& uri, const std::string& localIn,
         if (dlPrivate(uri)) {
             PIXELVR_LOG_WARN("Download: cannot open (private)");
         } else {
-            PIXELVR_LOG_WARN("Download: cannot open %s: %s", uri.c_str(), err.c_str());
+            PIXELVR_LOG_WARN("Download: cannot open %s: %s", log::shown(uri).c_str(), err.c_str());
         }
         if (isRemoteLoginError(err)) dlLoginFailed_.store(true);
         return false;
@@ -2060,7 +2061,7 @@ bool Browser::copyRemoteFile(const std::string& uri, const std::string& localIn,
     const std::string part = local + ".part";
     FILE* out = std::fopen(part.c_str(), "wb");
     if (out == nullptr) {
-        PIXELVR_LOG_WARN("Download: cannot write %s", dlPrivate(uri) ? "(private)" : VaultManager::forLog(part).c_str());
+        PIXELVR_LOG_WARN("Download: cannot write %s", log::shown(dlPrivate(uri) ? "(private)" : VaultManager::forLog(part)).c_str());
         return false;
     }
     std::vector<uint8_t> buf(1u << 20);
@@ -2075,7 +2076,7 @@ bool Browser::copyRemoteFile(const std::string& uri, const std::string& localIn,
         const int n = src->read(buf.data(), static_cast<int>(buf.size()));
         if (n < 0) {
             PIXELVR_LOG_WARN("Download: read error at %lld of %s", static_cast<long long>(got),
-                             dlPrivate(uri) ? "(private)" : uri.c_str());
+                             log::shown(dlPrivate(uri) ? "(private)" : uri).c_str());
             ok = false;
             break;
         }
@@ -2108,7 +2109,7 @@ void Browser::downloadRemoteFile(const std::string& uri, const std::string& loca
     dlOk_.store(ok);
     dlDone_.store(true);
     dlActive_.store(false);
-    PIXELVR_LOG_INFO("Download %s: ok=%d", dlPrivate(uri) ? "(private)" : (name + " -> " + used).c_str(), ok ? 1 : 0);
+    PIXELVR_LOG_INFO("Download %s: ok=%d", log::shown(dlPrivate(uri) ? "(private)" : name + " -> " + used).c_str(), ok ? 1 : 0);
 }
 
 void Browser::downloadRemoteFolder(const std::string& uri, const std::string& destDir) {
@@ -2135,7 +2136,7 @@ void Browser::downloadRemoteFolder(const std::string& uri, const std::string& de
             if (dlPrivate(uri)) {
                 PIXELVR_LOG_WARN("Download: cannot list (private)");
             } else {
-                PIXELVR_LOG_WARN("Download: cannot list %s: %s", src.c_str(), err.c_str());
+                PIXELVR_LOG_WARN("Download: cannot list %s: %s", log::shown(src).c_str(), err.c_str());
             }
             if (isRemoteLoginError(err)) dlLoginFailed_.store(true);
             ok = false;
@@ -2312,7 +2313,7 @@ void Browser::startNextQueued() {
 
     dlName_ = item.name;
     PIXELVR_LOG_INFO("Starting next queued download: %s",
-                     item.intoVault ? "(private)" : VaultManager::forLog(item.uri, item.name + " (" + item.uri + ")").c_str());
+                     log::shown(item.intoVault ? "(private)" : VaultManager::forLog(item.uri, item.name + " (" + item.uri + ")")).c_str());
     if (item.isDir) {
         startDownloadFolder(item.uri, item.destDir, item.intoVault);
     } else {
@@ -2601,7 +2602,7 @@ Browser::Result Browser::poll(std::string& playPath) {
             dlNextDriveCheck_ = now + std::chrono::milliseconds(500);
             if (!dlCardGone_.load() && !dlLocalPath_.empty() && removableMissing(dlLocalPath_)) {
                 PIXELVR_LOG_WARN("Download: the drive under %s was removed",
-                                 dlQuiet_.load() ? "(private)" : VaultManager::forLog(dlLocalPath_).c_str());
+                                 log::shown(dlQuiet_.load() ? "(private)" : VaultManager::forLog(dlLocalPath_)).c_str());
                 dlCardGone_.store(true);
                 dlAbort_.store(true);
                 const int pid = dlPid_.load();

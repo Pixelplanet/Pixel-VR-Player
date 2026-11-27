@@ -467,7 +467,8 @@ bool SmbCredentialsManager::writeVaultLocked() {
     std::fill(plain.begin(), plain.end(), '\0');
     for (SmbShare& s : list) std::fill(s.password.begin(), s.password.end(), '\0');
     if (!enc) {
-        PIXELVR_LOG_WARN("Vault: the network share list could not be saved (no key)");
+        // (Vault lines only with detailed logs: by default the log must not show there is one.)
+        if (log::detailed()) PIXELVR_LOG_WARN("Vault: the network share list could not be saved (no key)");
         return false;
     }
 #if defined(__linux__) || defined(__APPLE__)
@@ -494,7 +495,7 @@ bool SmbCredentialsManager::writeVaultLocked() {
     }
     if (!ok) {
         fs::remove(tmp, ec);
-        PIXELVR_LOG_WARN("Vault: the network share list could not be saved");
+        if (log::detailed()) PIXELVR_LOG_WARN("Vault: the network share list could not be saved");
     }
     return ok;
 #else
@@ -781,7 +782,7 @@ bool SmbCredentialsManager::openVaultShares(const std::string& file) {
         std::fill(plain.begin(), plain.end(), '\0');
         std::lock_guard<std::mutex> lk(mutex_);
         vaultOpen_ = false;  // never overwritten this session (another key, or damaged)
-        PIXELVR_LOG_WARN("Vault: the network share list could not be read");
+        if (log::detailed()) PIXELVR_LOG_WARN("Vault: the network share list could not be read");
         return false;
     }
     std::vector<SmbShare> list = exists ? parseList(plain.substr(magicLen)) : std::vector<SmbShare>{};
@@ -992,7 +993,7 @@ bool SmbCredentialsManager::addOrUpdateShare(const SmbShare& share) {
         shares_ = std::move(before);
         restorePrivateScopes(std::move(scopesBefore));
         if (leaving) writePublicLocked();
-        PIXELVR_LOG_WARN("SmbCredentialsManager: a share was not saved (the vault's share list could not be written)");
+        if (log::detailed()) PIXELVR_LOG_WARN("SmbCredentialsManager: a share was not saved (the vault's share list could not be written)");
         return false;
     }
     wipe(before);
@@ -1043,10 +1044,10 @@ bool SmbCredentialsManager::deleteShare(const std::string& host, const std::stri
             if (!bothWritten) writePublicLocked();
         }
     }
-    if (removed && removedVault) {
-        PIXELVR_LOG_INFO("SmbCredentialsManager: Deleted a share");  // (a vault share is never named)
-    } else if (removed) {
-        PIXELVR_LOG_INFO("SmbCredentialsManager: Deleted share for host '%s'", host.c_str());
+    if (removed) {
+        // One line for both lists (a vault share is never named; by default neither is the host).
+        PIXELVR_LOG_INFO("SmbCredentialsManager: Deleted share for host '%s'",
+                         removedVault ? "(private)" : log::shown(host).c_str());
     }
     return removed;
 }
@@ -1248,7 +1249,7 @@ bool SmbCredentialsManager::keepSessionLogin(const LoginTarget& t, bool savePass
             shares_.pop_back();
         }
         std::fill(old.password.begin(), old.password.end(), '\0');
-        PIXELVR_LOG_WARN("SmbCredentialsManager: a login was not saved (the vault's share list could not be written)");
+        if (log::detailed()) PIXELVR_LOG_WARN("SmbCredentialsManager: a login was not saved (the vault's share list could not be written)");
         return false;
     }
     std::fill(old.password.begin(), old.password.end(), '\0');

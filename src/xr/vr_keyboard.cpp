@@ -61,8 +61,9 @@ static void clearOrSetShmKeyboardBuffer(const std::string& text) {
                         }
                         msync(ptr, 0x40cc0, MS_SYNC);
                         munmap(ptr, 0x40cc0);
-                        PIXELVR_LOG_INFO("VrKeyboard: Updated shm %s at 0x3fe60 to '%s'",
-                                         entry->d_name, text.c_str());
+                        // (Typed text is never logged, passwords included: only its length.)
+                        PIXELVR_LOG_INFO("VrKeyboard: Updated shm %s at 0x3fe60 (%zu chars)",
+                                         entry->d_name, text.size());
                     }
                 }
             }
@@ -579,9 +580,9 @@ bool VrKeyboard::show(const std::string& description,
 
     isOpen_ = true;
     pollFramesSinceOpen_ = 0;
-    PIXELVR_LOG_INFO("VrKeyboard: Shown virtual keyboard for '%s' (nonce %llu, existing='%s') at stage pos (%.2f, %.2f, %.2f) local pos (%.2f, %.2f, %.2f)",
-                     description.c_str(), static_cast<unsigned long long>(currentNonce_),
-                     existingText.c_str(), kbStageX, kbStageY, kbStageZ, kbLocalX, kbLocalY, kbLocalZ);
+    PIXELVR_LOG_INFO("VrKeyboard: Shown virtual keyboard for '%s' (nonce %llu, existing %zu chars) at stage pos (%.2f, %.2f, %.2f) local pos (%.2f, %.2f, %.2f)",
+                     log::shown(description).c_str(), static_cast<unsigned long long>(currentNonce_),
+                     existingText.size(), kbStageX, kbStageY, kbStageZ, kbLocalX, kbLocalY, kbLocalZ);
     return true;
 }
 
@@ -746,7 +747,7 @@ void VrKeyboard::poll(std::function<void(const std::string&)> onDone,
                 const std::string text = currentText_;
                 doneSubmitted_ = true;
                 resetSession();
-                PIXELVR_LOG_INFO("VrKeyboard: User submitted text via Return key: '%s'", text.c_str());
+                PIXELVR_LOG_INFO("VrKeyboard: User submitted text via Return key (%zu chars)", text.size());
                 if (onDone) {
                     onDone(text);
                 }
@@ -807,13 +808,13 @@ void VrKeyboard::poll(std::function<void(const std::string&)> onDone,
             }
 
             userTyped_ = true;
-            PIXELVR_LOG_INFO("VrKeyboard: CharInput key='%s' api(len=%u)='%s' -> currentText='%s' cursor=%zu",
-                             key.c_str(), apiLen, apiBuf, currentText_.c_str(), cursorPos_);
+            PIXELVR_LOG_INFO("VrKeyboard: CharInput api(len=%u) -> %zu chars, cursor=%zu",
+                             apiLen, currentText_.size(), cursorPos_);
         } else if (event.eventType == vr::VREvent_KeyboardDone) {
             const std::string text = currentText_;
             doneSubmitted_ = true;
             resetSession();
-            PIXELVR_LOG_INFO("VrKeyboard: User submitted text via KeyboardDone: '%s'", text.c_str());
+            PIXELVR_LOG_INFO("VrKeyboard: User submitted text via KeyboardDone (%zu chars)", text.size());
             if (onDone) {
                 onDone(text);
             }

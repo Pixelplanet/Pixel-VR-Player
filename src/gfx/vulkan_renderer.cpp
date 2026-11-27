@@ -2799,7 +2799,7 @@ void VulkanRenderer::updateCardThumbnail(int slot, const std::string& path,
 
     cardThumbs_[slot].ready = true;
     if (slot >= kSubPicThumbSlot) return;  // (a subtitle picture every few seconds: no log line each)
-    PIXELVR_LOG_INFO("VulkanRenderer: uploaded card thumbnail slot %d -> %s", slot, path.c_str());
+    PIXELVR_LOG_INFO("VulkanRenderer: uploaded card thumbnail slot %d -> %s", slot, log::shown(path).c_str());
 }
 
 void VulkanRenderer::releaseWebTexture(int slot) {

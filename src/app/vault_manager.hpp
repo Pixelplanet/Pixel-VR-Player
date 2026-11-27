@@ -30,9 +30,11 @@ public:
     void lock();
     void unlock();
 
+    // The buttons stay the combo's for 2.5 s after ANY combo press, right or wrong: whether they do
+    // must not tell how far an entry got (it did after a right step only: a way to find the combo).
     bool isComboEntryActive(std::chrono::steady_clock::time_point now) const {
         using namespace std::chrono_literals;
-        return comboIndex_ > 0 && (now - lastComboInput_) < 2500ms;
+        return lastComboInput_.time_since_epoch().count() != 0 && (now - lastComboInput_) < 2500ms;
     }
 
     // Process button input during frame loop.
@@ -110,6 +112,14 @@ public:
     int autoLockTimeoutSec() const { return autoLockTimeoutSec_; }
     void setAutoLockTimeoutSec(int sec);
 
+    // How a combo press is felt (Settings > Vault & Privacy > Combo Feedback). EveryPress: the same
+    // tick for every press, right or wrong (the default; tells nothing). CorrectSteps: a tick for a
+    // right step only (lets someone who knows of the vault find the combo one step at a time).
+    // UnlockOnly: only opening / locking rumbles. Off: nothing.
+    enum class ComboFeedback { EveryPress = 0, CorrectSteps = 1, UnlockOnly = 2, Off = 3 };
+    ComboFeedback comboFeedback() const { return comboFeedback_; }
+    void setComboFeedback(ComboFeedback f);
+
     // vault.conf still had the old in-app "File Actions Button" key (no longer
     // written); custom = it was not Y.
     bool legacyMoveButtonSeen() const { return legacyMoveButtonSeen_; }
@@ -161,6 +171,7 @@ private:
     // Settings
     bool autoLockHeadsetOff_ = true;
     int autoLockTimeoutSec_ = 0; // Disabled by default (headset face detection active)
+    ComboFeedback comboFeedback_ = ComboFeedback::EveryPress;
     bool legacyMoveButtonSeen_ = false;
     bool legacyMoveButtonCustom_ = false;
 

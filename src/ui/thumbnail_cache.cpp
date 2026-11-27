@@ -632,9 +632,9 @@ void ThumbnailCache::workerLoop() {
             std::lock_guard<std::mutex> lk(mutex_);
             remember(path, std::move(rgba));
             PIXELVR_LOG_INFO("Thumbnail generated for %s (%dx%d, %.0fs)",
-                             path.c_str(), meta.width, meta.height, meta.durationSec);
+                             log::shown(path).c_str(), meta.width, meta.height, meta.durationSec);
         } else {
-            PIXELVR_LOG_WARN("Thumbnail generation failed for %s", path.c_str());
+            PIXELVR_LOG_WARN("Thumbnail generation failed for %s", log::shown(path).c_str());
             std::lock_guard<std::mutex> lk(mutex_);
             failed_[path] = fileStamp(path);  // e.g. no decoder: asking again every frame floods the log
         }

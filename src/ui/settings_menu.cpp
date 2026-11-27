@@ -422,9 +422,6 @@ void SettingsMenu::refresh() {
         toggle("Swap Left/Right Eye", swapEyes_, Action::ToggleSwapEyes);
         toggle("Multiple Screens", multiScreen_, Action::ToggleMultiScreen);
         toggle("Remove Black Bars", removeBlackBars_, Action::ToggleRemoveBlackBars);
-        toggle("Debug Statistics", showStats_, Action::ToggleStats);
-        toggle("Power Log", powerLog_, Action::TogglePowerLog);
-        rows_.back().note = "On: writes the watts and what the player is doing to logs/power-*.csv once a second.";
     } else if (section_ == 1) {
         title_ = "Settings > UI & Appearance";
         choice("Text Size", kUiTextScaleNames[uiTextScaleIdx_ % kUiTextScaleCount],
@@ -527,6 +524,12 @@ void SettingsMenu::refresh() {
         offBecause("Needs Pause When Headset Is Removed");
         toggle("Soften Highlights", softHighlights_, Action::ToggleSoftHighlights);
         rows_.back().note = "Very bright spots end a little below white with a soft edge. For videos whose highlights are clipped to pure white.";
+        // Diagnostics.
+        toggle("Debug Statistics", showStats_, Action::ToggleStats);
+        toggle("Power Log", powerLog_, Action::TogglePowerLog);
+        rows_.back().note = "On: writes the watts and what the player is doing to logs/power-*.csv once a second.";
+        toggle("Detailed Logs", detailedLogs_, Action::ToggleDetailedLogs);
+        rows_.back().note = "On: logs/run.log also names files, folders, addresses and titles. Turn it off before sharing a log.";
     } else if (section_ == 3) {
         title_ = "Settings > Controls & Input";
         hint(kButtonsStatus);
@@ -920,6 +923,11 @@ void SettingsMenu::refresh() {
             comboLabel = VaultManager::instance().comboString();
         }
         binding("Unlock Combination", comboLabel, Action::RecordVaultCombo);
+        segmented("Combo Feedback", {"Every Press", "Correct Steps", "Unlock Only", "Off"},
+                  static_cast<int>(VaultManager::instance().comboFeedback()) % 4, Action::CycleVaultComboFeedback);
+        rows_.back().note = "How entering the combination feels. Every Press: the same tick for every button, right or "
+                            "wrong. Correct Steps: a tick for right buttons only (easier to enter, but someone could "
+                            "find the combination by trying). Unlock Only: only opening and locking rumble.";
 
         VaultManager& vm = VaultManager::instance();
         {
@@ -1295,6 +1303,12 @@ SettingsMenu::Action SettingsMenu::activate() {
             saveConfig();
             refresh();
             break;
+        case Action::ToggleDetailedLogs:
+            detailedLogs_ = !detailedLogs_;
+            log::set_detailed(detailedLogs_);
+            saveConfig();
+            refresh();
+            break;
         case Action::TogglePowerLog:
             powerLog_ = !powerLog_;
             saveConfig();
@@ -1409,6 +1423,11 @@ SettingsMenu::Action SettingsMenu::activate() {
             saveConfig();
             section_ = 2;
             selected_ = 0;
+            refresh();
+            break;
+        case Action::CycleVaultComboFeedback:
+            VaultManager::instance().setComboFeedback(static_cast<VaultManager::ComboFeedback>(
+                (static_cast<int>(VaultManager::instance().comboFeedback()) + 1) % 4));
             refresh();
             break;
         case Action::CycleVaultAutoLockHeadset:
@@ -2094,6 +2113,7 @@ void SettingsMenu::loadConfig() {
             else if (key == "button_labels") buttonLabels_ = (val == "1");
             else if (key == "show_stats") showStats_ = (val == "1");
             else if (key == "power_log") powerLog_ = (val == "1");
+            else if (key == "detailed_logs") detailedLogs_ = (val == "1");
             else if (key == "distance") screenDistance_ = std::clamp(std::stof(val), kDistanceMin, 10.0f);
             // Old press-to-bind keys: buttons are assigned in SteamVR now, so
             // these are only read to tell the user custom choices were reset.
@@ -2178,6 +2198,7 @@ void SettingsMenu::loadConfig() {
     // A file from before the picker: the saved choice becomes its colour (written as RGB from the next save on).
     if (!textRgbSeen && oldTextColorIdx >= 0) uiTextRgb_ = uicolor::kTextSwatches[oldTextColorIdx].rgb;
     if (!accentRgbSeen && oldAccentColorIdx >= 0) uiAccentRgb_ = uicolor::kAccentSwatches[oldAccentColorIdx].rgb;
+    log::set_detailed(detailedLogs_);
     PIXELVR_LOG_INFO("Loaded settings from %s", path.c_str());
 }
 
@@ -2199,6 +2220,7 @@ void SettingsMenu::saveConfig() const {
             file << "button_labels=" << (buttonLabels_ ? 1 : 0) << "\n";
             file << "show_stats=" << (showStats_ ? 1 : 0) << "\n";
             file << "power_log=" << (powerLog_ ? 1 : 0) << "\n";
+            file << "detailed_logs=" << (detailedLogs_ ? 1 : 0) << "\n";
             file << "distance=" << screenDistance_ << "\n";
             file << "download_dir=" << downloadDirIdx_ << "\n";
             if (!downloadCustom_.empty()) file << "download_dir_custom=" << downloadCustom_ << "\n";

@@ -17,6 +17,13 @@
 #include <sstream>
 #include <openssl/rand.h>
 
+// Nothing about the vault is logged unless Detailed Logs is on (the log net would drop these lines
+// anyway; this keeps it from depending on that).
+#define VAULT_LOG(lv, ...)                                              \
+    do {                                                                \
+        if (::pixelvr::log::detailed()) PIXELVR_LOG_##lv(__VA_ARGS__);  \
+    } while (0)
+
 namespace pixelvr {
 namespace fs = std::filesystem;
 
@@ -218,13 +225,14 @@ void VaultManager::switchLocation(Location loc, const std::string& newDir, const
     registerLogRoots();
     saveConfig();
     writeInternalMarker();
-    PIXELVR_LOG_INFO("Vault location: %s", loc == Location::SdCard ? "SD card" : "internal");
+    VAULT_LOG(INFO, "Vault location: %s", loc == Location::SdCard ? "SD card" : "internal");
 }
 
 void VaultManager::lock() {
     if (!unlocked_) return;
     unlocked_ = false;
     comboIndex_ = 0;
+    lastComboInput_ = {};  // (the buttons are free again at once)
     headsetLostTime_ = {};
     isRecordingCombo_ = false;
     recordingBuffer_.clear();
@@ -235,16 +243,17 @@ void VaultManager::lock() {
     }
     SmbCredentialsManager::instance().closeVaultShares();  // vault shares and their logins: gone
     vaultcrypto::clearKey();  // encrypted files can't be read until the next unlock
-    PIXELVR_LOG_INFO("Vault locked");
+    VAULT_LOG(INFO, "Vault locked");
 }
 
 void VaultManager::unlock() {
     ensureDirectories();  // not for a vault on a card that is not inserted
     unlocked_ = true;
     comboIndex_ = 0;
+    lastComboInput_ = {};
     headsetLostTime_ = {};
     lastActivity_ = std::chrono::steady_clock::now();
-    PIXELVR_LOG_INFO("Vault unlocked (%s)", location() == Location::SdCard ? "SD card" : "internal");
+    VAULT_LOG(INFO, "Vault unlocked (%s)", location() == Location::SdCard ? "SD card" : "internal");
     startEncryption();
 }
 
@@ -319,7 +328,7 @@ void VaultManager::startEncryption() {
         for (auto it = fs::recursive_directory_iterator(vaultDir(), fs::directory_options::skip_permission_denied, ec);
              !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
             if (vaultcrypto::hasExtension(it->path().string())) {
-                PIXELVR_LOG_ERROR("Vault key: %s is missing but the vault holds encrypted files; not creating a new key",
+                VAULT_LOG(ERROR, "Vault key: %s is missing but the vault holds encrypted files; not creating a new key",
                                   keyFile.c_str());
                 return;
             }
@@ -333,7 +342,7 @@ void VaultManager::startEncryption() {
         // be put back together with a vault.key restored from a backup); the new list starts empty.
         const std::string aside = sharesFilePath() + ".unreadable-" + std::to_string(static_cast<long long>(std::time(nullptr)));
         fs::rename(sharesFilePath(), aside, ec);
-        PIXELVR_LOG_WARN("Vault key: vault.key is missing; the vault's network share list was set aside (%s)",
+        VAULT_LOG(WARN, "Vault key: vault.key is missing; the vault's network share list was set aside (%s)",
                          ec ? ec.message().c_str() : "it needs the old key");
         if (ec) return;  // (not creating a new key over it)
     }
@@ -341,7 +350,7 @@ void VaultManager::startEncryption() {
     const bool ok = fs::exists(keyFile, ec) ? vaultcrypto::unlockKeyFile(keyFile, comboString(), err)
                                             : vaultcrypto::createKeyFile(keyFile, comboString(), err);
     if (!ok) {
-        PIXELVR_LOG_ERROR("Vault key: %s", err.c_str());
+        VAULT_LOG(ERROR, "Vault key: %s", err.c_str());
         return;
     }
     writeRecovery();
@@ -402,7 +411,7 @@ void VaultManager::encryptLeftovers() {
                 plain.push_back(it->path());
             }
             migTotal_ += static_cast<int>(plain.size());
-            if (!plain.empty()) PIXELVR_LOG_INFO("Vault: encrypting %zu files", plain.size());
+            if (!plain.empty()) VAULT_LOG(INFO, "Vault: encrypting %zu files", plain.size());
             for (const fs::path& p : plain) {
                 if (stop()) break;  // locked meanwhile: continue next time
                 std::string out, err2;
@@ -418,7 +427,7 @@ void VaultManager::encryptLeftovers() {
                     }
                 } else if (!stop()) {
                     // (Not the error text: it may name the plain file.)
-                    PIXELVR_LOG_WARN("Vault: could not encrypt a file");
+                    VAULT_LOG(WARN, "Vault: could not encrypt a file");
                 }
                 ++migDone_;
             }
@@ -434,7 +443,7 @@ void VaultManager::encryptLeftovers() {
             migrating_ = false;
             break;
         }
-        if (passFiles > 0) PIXELVR_LOG_INFO("Vault: encryption pass finished (%d files)", passFiles);
+        if (passFiles > 0) VAULT_LOG(INFO, "Vault: encryption pass finished (%d files)", passFiles);
     });
 }
 
@@ -459,7 +468,7 @@ int VaultManager::settleOne(const std::string& src, const std::string& root, con
         std::string out, err;
         if (!vaultcrypto::encryptFile(p.string(), dir, out, err, {}, p.filename().string(), stop)) {
             // (Not the error text: it may name the file.)
-            if (!stop()) PIXELVR_LOG_WARN("Vault: a download could not be encrypted");
+            if (!stop()) VAULT_LOG(WARN, "Vault: a download could not be encrypted");
             return false;
         }
         vaultcrypto::Reader r;
@@ -474,7 +483,7 @@ int VaultManager::settleOne(const std::string& src, const std::string& root, con
             return true;
         }
         fs::remove(out, e);
-        PIXELVR_LOG_WARN("Vault: a download's encrypted copy did not read back; the download stays unencrypted");
+        VAULT_LOG(WARN, "Vault: a download's encrypted copy did not read back; the download stays unencrypted");
         return false;
     };
     std::error_code ec;
@@ -520,7 +529,7 @@ int VaultManager::settleOne(const std::string& src, const std::string& root, con
     if (all) {
         fs::remove_all(from, ec);
     } else if (!stop()) {
-        PIXELVR_LOG_WARN("Vault: %d of %zu files of a downloaded folder encrypted (the rest is removed when the vault locks)",
+        VAULT_LOG(WARN, "Vault: %d of %zu files of a downloaded folder encrypted (the rest is removed when the vault locks)",
                          done, files.size());
     }
     return done;
@@ -541,7 +550,7 @@ bool VaultManager::tick(std::chrono::steady_clock::time_point now, bool headsetF
             } else {
                 auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - headsetLostTime_).count();
                 if (elapsedMs >= 3000) {
-                    PIXELVR_LOG_INFO("Auto-locking vault: headset removed or session lost focus for %lld ms",
+                    VAULT_LOG(INFO, "Auto-locking vault: headset removed or session lost focus for %lld ms",
                                      static_cast<long long>(elapsedMs));
                     headsetLostTime_ = {};
                     lock();
@@ -559,7 +568,7 @@ bool VaultManager::tick(std::chrono::steady_clock::time_point now, bool headsetF
     if (autoLockTimeoutSec_ > 0 && lastActivity_.time_since_epoch().count() > 0) {
         auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(now - lastActivity_).count();
         if (elapsed >= autoLockTimeoutSec_) {
-            PIXELVR_LOG_INFO("Auto-locking vault: inactivity timeout (%llds >= %ds)",
+            VAULT_LOG(INFO, "Auto-locking vault: inactivity timeout (%llds >= %ds)",
                              static_cast<long long>(elapsed), autoLockTimeoutSec_);
             lock();
             return true;
@@ -623,6 +632,11 @@ void VaultManager::setAutoLockHeadsetOff(bool enable) {
     saveConfig();
 }
 
+void VaultManager::setComboFeedback(ComboFeedback f) {
+    comboFeedback_ = f;
+    saveConfig();
+}
+
 void VaultManager::setAutoLockTimeoutSec(int sec) {
     autoLockTimeoutSec_ = sec;
     saveConfig();
@@ -667,7 +681,7 @@ bool VaultManager::feedRecordButton(int button) {
         std::error_code kec;
         std::string err;
         if (fs::exists(keyFile, kec) && !vaultcrypto::rewrapKeyFile(keyFile, oldCombo, comboString(), err)) {
-            PIXELVR_LOG_ERROR("Vault key: %s - keeping the old combination", err.c_str());
+            VAULT_LOG(ERROR, "Vault key: %s - keeping the old combination", err.c_str());
             std::lock_guard<std::mutex> cfg(cfgMu_);
             comboSequence_ = oldSeq;
         }
@@ -706,6 +720,8 @@ void VaultManager::loadConfig() {
             autoLockHeadsetOff_ = (val == "1");
         } else if (key == "auto_lock_timeout_sec") {
             try { autoLockTimeoutSec_ = std::stoi(val); } catch (...) {}
+        } else if (key == "combo_feedback") {
+            try { comboFeedback_ = static_cast<ComboFeedback>(std::clamp(std::stoi(val), 0, 3)); } catch (...) {}
         } else if (key == "move_button") {
             // Old in-app "File Actions Button" (Y = 3 was the default). Buttons
             // are assigned in SteamVR now: only note a custom one for the notice.
@@ -758,6 +774,7 @@ void VaultManager::saveConfig() const {
         if (file.is_open()) {
             file << "auto_lock_headset_off=" << (autoLockHeadsetOff_ ? 1 : 0) << "\n";
             file << "auto_lock_timeout_sec=" << autoLockTimeoutSec_ << "\n";
+            file << "combo_feedback=" << static_cast<int>(comboFeedback_) << "\n";
             file << "combo=";
             for (std::size_t i = 0; i < comboSequence_.size(); ++i) {
                 if (i > 0) file << ",";
@@ -773,7 +790,7 @@ void VaultManager::saveConfig() const {
         std::error_code rec;
         fs::rename(tmp, path, rec);
     } catch (const std::exception& e) {
-        PIXELVR_LOG_WARN("Could not save vault settings: %s", e.what());
+        VAULT_LOG(WARN, "Could not save vault settings: %s", e.what());
     }
 }
 

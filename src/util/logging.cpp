@@ -11,6 +11,9 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
 
 namespace pixelvr::log {
 
@@ -54,6 +57,8 @@ Level resolve_initial_level() {
 
 std::once_flag g_env_once;
 std::atomic<Redactor> g_redactor{nullptr};
+std::atomic<bool> g_detailed_env{false};      // PIXELVR_LOG_DETAILED=1
+std::atomic<bool> g_detailed_setting{false};  // Settings > Detailed Logs
 
 // Private local folders (set_private_roots). Copied out under the lock, so the filter never holds
 // it while it works; `g_have_roots` keeps the common case (no vault) to one atomic load.
@@ -167,6 +172,112 @@ void store_roots(std::vector<std::string> list) {
     g_have_roots.store(any, std::memory_order_release);
 }
 
+// Default-mode net (detailed() off). Not the user's folders' names: $HOME, its ~ form and mounted
+// drives; the player's own folder (where the executable lies) stays readable for debugging.
+struct DefaultNet {
+    std::string home;     // "/home/steamos"
+    std::string ownDir;   // "/home/steamos/PixelVRPlayer"
+};
+const DefaultNet& default_net() {
+    static const DefaultNet* net = [] {
+        auto* n = new DefaultNet();
+        if (const char* h = std::getenv("HOME"); h != nullptr && h[0] == '/' && h[1] != '\0') {
+            n->home = normalized_root(h);
+        }
+#if !defined(_WIN32)
+        char buf[4096];
+        const ssize_t len = ::readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+        if (len > 0) {
+            std::string exe(buf, static_cast<std::size_t>(len));
+            const std::size_t slash = exe.rfind('/');
+            if (slash != std::string::npos && slash > 0) n->ownDir = exe.substr(0, slash);
+        }
+#endif
+        return n;
+    }();
+    return *net;
+}
+
+// Replace s[p..] with "<hidden>": to the closing quote when the text is quoted, else to the end.
+std::size_t hide_from(std::string& s, std::size_t p) {
+    const char before = p > 0 ? s[p - 1] : '\0';
+    std::size_t end = s.size();
+    if (before == '"' || before == '\'' || before == '[' || before == '(' || before == '<') {
+        const char close = before == '[' ? ']' : before == '(' ? ')' : before == '<' ? '>' : before;
+        const std::size_t q = s.find(close, p);
+        if (q != std::string::npos) end = q;
+    }
+    s.replace(p, end - p, "<hidden>");
+    return p + 8;
+}
+
+bool word_start(const std::string& s, std::size_t p) {
+    if (p == 0) return true;
+    const char c = s[p - 1];
+    return c == ' ' || c == '"' || c == '\'' || c == '=' || c == ':' || c == '(' || c == '[' || c == '<' || c == ',';
+}
+
+bool ieq_at(const std::string& s, std::size_t p, std::string_view w) {
+    if (p + w.size() > s.size()) return false;
+    for (std::size_t i = 0; i < w.size(); ++i) {
+        char c = s[p + i];
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        if (c != w[i]) return false;
+    }
+    return true;
+}
+
+// False: drop the whole line (it speaks of the hidden vault: a backstop for lines added later).
+bool redact_default(std::string& s) {
+    for (std::size_t p = 0; p + 5 <= s.size(); ++p) {
+        if (ieq_at(s, p, "vault")) return false;
+    }
+    for (std::size_t p = 0; (p = s.find("(private)", p)) != std::string::npos;) s.replace(p, 9, "<hidden>");
+    // URLs: scheme://...
+    for (std::size_t p = 0; (p = s.find("://", p)) != std::string::npos;) {
+        std::size_t b = p;
+        while (b > 0 && ((s[b - 1] >= 'a' && s[b - 1] <= 'z') || (s[b - 1] >= 'A' && s[b - 1] <= 'Z') ||
+                         (s[b - 1] >= '0' && s[b - 1] <= '9') || s[b - 1] == '+' || s[b - 1] == '-' || s[b - 1] == '.')) {
+            --b;
+        }
+        if (b == p) { p += 3; continue; }
+        p = hide_from(s, b);
+    }
+    // //host/share addresses
+    for (std::size_t p = 0; (p = s.find("//", p)) != std::string::npos;) {
+        if (word_start(s, p) && p + 2 < s.size() && name_char(s[p + 2])) {
+            p = hide_from(s, p);
+        } else {
+            p += 2;
+        }
+    }
+    // Paths in the user's folders (not the player's own).
+    const DefaultNet& net = default_net();
+    auto hidePrefix = [&](std::string_view prefix, bool needSlashAfter) {
+        if (prefix.empty()) return;
+        for (std::size_t p = 0; (p = s.find(prefix, p)) != std::string::npos;) {
+            const std::size_t after = p + prefix.size();
+            if (!word_start(s, p) || (needSlashAfter && after < s.size() && s[after] != '/')) {
+                p = after;
+                continue;
+            }
+            if (!net.ownDir.empty() && s.compare(p, net.ownDir.size(), net.ownDir) == 0 &&
+                (p + net.ownDir.size() == s.size() || s[p + net.ownDir.size()] == '/' ||
+                 !name_char(s[p + net.ownDir.size()]))) {
+                p += net.ownDir.size();
+                continue;
+            }
+            p = hide_from(s, p);
+        }
+    };
+    hidePrefix(net.home, true);
+    hidePrefix("~/", false);
+    hidePrefix("/run/media/", false);
+    hidePrefix("/media/", false);
+    hidePrefix("/mnt/", false);
+    return true;
+}
+
 int64_t steady_ns() {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
         .count();
@@ -204,12 +315,25 @@ bool is_private_path(std::string_view path) {
     return false;
 }
 
+bool detailed() {
+    level();  // (reads the environment once)
+    return g_detailed_env.load(std::memory_order_relaxed) || g_detailed_setting.load(std::memory_order_relaxed);
+}
+
+void set_detailed(bool on) { g_detailed_setting.store(on, std::memory_order_relaxed); }
+
+std::string shown(std::string_view s) { return detailed() ? std::string(s) : std::string("<hidden>"); }
+
 void set_level(Level level) {
     g_level.store(level, std::memory_order_relaxed);
 }
 
 Level level() {
-    std::call_once(g_env_once, [] { g_level.store(resolve_initial_level()); });
+    std::call_once(g_env_once, [] {
+        g_level.store(resolve_initial_level());
+        const char* d = std::getenv("PIXELVR_LOG_DETAILED");
+        g_detailed_env.store(d != nullptr && d[0] == '1' && d[1] == '\0');
+    });
     return g_level.load(std::memory_order_relaxed);
 }
 
@@ -233,6 +357,7 @@ void write(Level msg_level, std::string_view message) {
     std::string clean = redact_token(message);
     if (const Redactor r = g_redactor.load(std::memory_order_acquire)) clean = r(clean);
     if (const auto roots = roots_snapshot()) redact_private_paths(clean, *roots);
+    if (!detailed() && !redact_default(clean)) return;
     if (clean.size() > kMaxLineBytes) {
         clean.resize(kMaxLineBytes);
         clean += " [...]";

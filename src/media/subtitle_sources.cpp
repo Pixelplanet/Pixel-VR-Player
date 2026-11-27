@@ -115,7 +115,7 @@ std::vector<SubtitleSource> findNextTo(const std::string& videoPath) {
     std::vector<std::string> names;
     std::string err;
     if (!pluginfiles::listFiles(dir, names, err, vault)) {
-        if (!quiet) PIXELVR_LOG_INFO("Subtitles: the video's folder on the share could not be listed (%s)", err.c_str());
+        if (!quiet) PIXELVR_LOG_INFO("Subtitles: the video's folder on the share could not be listed (%s)", log::shown(err).c_str());
         return found;
     }
     std::sort(names.begin(), names.end());
@@ -133,7 +133,7 @@ std::vector<SubtitleSource> findNextTo(const std::string& videoPath) {
         std::string data;
         if (!pluginfiles::readFile(pluginfiles::join(dir, name), maxBytesFor(extensionOf(name)), data, err, vault) ||
             data.empty()) {
-            if (!quiet) PIXELVR_LOG_INFO("Subtitles: a subtitle file on the share could not be read (%s)", err.c_str());
+            if (!quiet) PIXELVR_LOG_INFO("Subtitles: a subtitle file on the share could not be read (%s)", log::shown(err).c_str());
             continue;
         }
         s.data = std::make_shared<const std::string>(std::move(data));

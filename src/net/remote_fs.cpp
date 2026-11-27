@@ -244,7 +244,7 @@ std::shared_ptr<SshConn> sshConnect(const RemoteUri& u, const SmbShare& cred, st
             return nullptr;
         default:  // first contact: trust and remember
             if (ssh_session_update_known_hosts(s) != SSH_OK) {
-                PIXELVR_LOG_WARN("SFTP: could not store the host key of %s", u.host.c_str());
+                PIXELVR_LOG_WARN("SFTP: could not store the host key of %s", log::shown(u.host).c_str());
             }
             break;
     }

@@ -269,7 +269,7 @@ void PluginHost::deliverFileResults() {
             // (A private screen's error is not logged: on a vault share it may name the server.)
             if (!r.ok) {
                 PIXELVR_LOG_INFO("Plugins: no sidecars for screen %d (%s)", j.screen + 1,
-                                 j.vault ? "the folder could not be listed" : r.err.c_str());
+                                 j.vault ? "the folder could not be listed" : log::shown(r.err).c_str());
             }
             for (Plugin& p : plugins_) sendSidecars(p, j.screen);
             continue;
@@ -568,7 +568,7 @@ void PluginHost::start(Plugin& p) {
         p.status = std::string("Cannot start: ") + std::strerror(rc);
         p.statusLevel = "error";
         p.crashes = kMaxCrashes + 1;  // not a crash loop: a broken install
-        PIXELVR_LOG_WARN("Plugin %s: cannot start %s: %s", p.id.c_str(), prog.c_str(), std::strerror(rc));
+        PIXELVR_LOG_WARN("Plugin %s: cannot start %s: %s", p.id.c_str(), log::shown(prog).c_str(), std::strerror(rc));
         return;
     }
     std::signal(SIGPIPE, SIG_IGN);  // a dead plugin must not kill the player
@@ -729,7 +729,10 @@ void PluginHost::handleLine(Plugin& p, const std::string& line) {
             }
         }
     } else if (type == "log") {
-        PIXELVR_LOG_INFO("Plugin %s: %s", p.id.c_str(), clip(m.getString("text"), 400).c_str());
+        // Plugins see paths and titles: by default only how much they wrote.
+        const std::string text = m.getString("text");
+        PIXELVR_LOG_INFO("Plugin %s: %s", p.id.c_str(),
+                         (log::detailed() ? clip(text, 400) : "(" + std::to_string(text.size()) + " chars)").c_str());
     } else if (type == "notice" && ui) {
         const auto now = Clock::now();
         auto& last = lastNotice_[p.id];
@@ -1093,7 +1096,7 @@ bool PluginHost::installPackage(const std::string& file, std::string& message) {
     auto fail = [&](const std::string& why) {
         fs::remove_all(staging, ec);
         message = "Cannot install the plugin: " + why;
-        PIXELVR_LOG_WARN("Plugin install %s: %s", file.c_str(), why.c_str());
+        PIXELVR_LOG_WARN("Plugin install %s: %s", log::shown(file).c_str(), why.c_str());
         return false;
     };
     // GNU tar refuses absolute and ".." member names; links are rejected below.
@@ -1104,6 +1107,7 @@ bool PluginHost::installPackage(const std::string& file, std::string& message) {
     pid_t pid = -1;
     posix_spawn_file_actions_t fa;
     posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_addopen(&fa, STDERR_FILENO, "/dev/null", O_WRONLY, 0);  // (it names the file; the exit code says enough)
     spawnutil::closeFrom(&fa, 3);  // (nothing of ours, e.g. a playing video's decoder, goes along)
     const int rc = posix_spawnp(&pid, "tar", &fa, nullptr, argv.data(), environ);
     posix_spawn_file_actions_destroy(&fa);
@@ -1173,7 +1177,7 @@ bool PluginHost::installPackage(const std::string& file, std::string& message) {
     for (const Plugin& p : plugins_) enabled = enabled || (p.id == probe.id && p.enabled);
     message = "Installed " + probe.name + " " + probe.version +
               (enabled ? ". It restarts with the new version." : ". Turn it on with its switch.");
-    PIXELVR_LOG_INFO("Plugin %s %s installed from %s", probe.id.c_str(), probe.version.c_str(), file.c_str());
+    PIXELVR_LOG_INFO("Plugin %s %s installed from %s", probe.id.c_str(), probe.version.c_str(), log::shown(file).c_str());
     return true;
 }
 
@@ -1200,6 +1204,7 @@ bool PluginHost::probePackage(const std::string& file, PackageInfo& out) {
         pid_t pid = 0;
         posix_spawn_file_actions_t fa;
         posix_spawn_file_actions_init(&fa);
+        posix_spawn_file_actions_addopen(&fa, STDERR_FILENO, "/dev/null", O_WRONLY, 0);  // (it names the file)
         spawnutil::closeFrom(&fa, 3);  // (nothing of ours goes along)
         const int rc = posix_spawnp(&pid, "tar", &fa, nullptr, argv.data(), environ);
         posix_spawn_file_actions_destroy(&fa);
@@ -1266,7 +1271,7 @@ bool PluginHost::uninstall(int idx, std::string& message) {
         return false;
     }
     message = "Removed " + name + ".";
-    PIXELVR_LOG_INFO("Plugin %s removed (%s)", id.c_str(), dir.c_str());
+    PIXELVR_LOG_INFO("Plugin %s removed (%s)", id.c_str(), log::shown(dir).c_str());
     return true;
 }
 

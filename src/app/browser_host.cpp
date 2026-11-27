@@ -85,6 +85,8 @@ pid_t spawnHelper(const std::vector<std::string>& args, int& toFd, int& fromFd) 
     posix_spawn_file_actions_adddup2(&fa, outPipe[1], STDOUT_FILENO);
     posix_spawn_file_actions_addclose(&fa, inPipe[1]);
     posix_spawn_file_actions_addclose(&fa, outPipe[0]);
+    // Its stderr would go into run.log unfiltered (it names the services used): only with detailed logs.
+    if (!log::detailed()) posix_spawn_file_actions_addopen(&fa, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
     spawnutil::closeFrom(&fa, 3);  // (nothing of ours, e.g. a playing video's decoder, goes along)
     pid_t pid = -1;
     const int rc = posix_spawn(&pid, helper.c_str(), &fa, nullptr, argv.data(), envp.data());
@@ -307,7 +309,7 @@ bool BrowserHost::spawnPage(int port) {
     if (pid_ <= 0) return false;
     send(plexNative_ ? "plexnative 1" : "plexnative 0");
     PIXELVR_LOG_INFO("Browser: page helper pid %d (%dx%d) on %s", static_cast<int>(pid_), width_, height_,
-                     startUrl_.c_str());
+                     log::shown(startUrl_).c_str());
     return true;
 }
 
@@ -505,7 +507,7 @@ void BrowserHost::handleLine(const std::string& line) {
             fieldValueNew_ = true;
         }
     } else if (cmd == "download") {
-        PIXELVR_LOG_INFO("Browser: downloaded %s", rest.c_str());
+        PIXELVR_LOG_INFO("Browser: downloaded %s", log::shown(rest).c_str());
     } else if (cmd == "error") {
         PIXELVR_LOG_WARN("Browser: %s", rest.c_str());
         lastError_ = rest;

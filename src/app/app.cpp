@@ -346,7 +346,7 @@ void App::watchdogLoop() {
                 now - lastPresentTime).count();
             if (!prevAbsent && absentElapsedMs >= 3000) {
                 prevAbsent = true;
-                PIXELVR_LOG_INFO("Watchdog: user absent for %lld ms (vrPresent=%d xrPresent=%d stalled=%d) -> triggering auto-lock & pause",
+                PIXELVR_LOG_INFO("Watchdog: user absent for %lld ms (vrPresent=%d xrPresent=%d stalled=%d) -> pause",
                                  static_cast<long long>(absentElapsedMs), (int)vrPresent, (int)xrPresent, (int)heartbeatStalled);
 
                 // From here, not the frame loop: that may be stalled while the
@@ -838,7 +838,7 @@ void App::finishLoadMedia(int slot) {
         if (fromQueue) {  // the queue moves on to the next track
             // (The reason first: a vault share's address hides the rest of the line; a file in the
             // vault is not named at all.)
-            PIXELVR_LOG_WARN("Failed to open (%s): %s", why.c_str(), VaultManager::forLog(path).c_str());
+            PIXELVR_LOG_WARN("Failed to open (%s): %s", log::shown(why).c_str(), log::shown(VaultManager::forLog(path)).c_str());
             // Said on the music screen once the next track plays (never silently skipped).
             ++sc.skippedTracks;
             sc.skippedNote = sc.skippedTracks == 1
@@ -865,7 +865,7 @@ void App::finishLoadMedia(int slot) {
         // (The title the page sent, before the hand-off is undone.)
         const std::string webTitle = !plexTitles_[slot].empty() ? plexTitles_[slot] : plexPlay.title;
         if (returnFromPlex(slot)) {
-            PIXELVR_LOG_WARN("Failed to open (%s): %s", why.c_str(), VaultManager::forLog(path).c_str());
+            PIXELVR_LOG_WARN("Failed to open (%s): %s", log::shown(why).c_str(), log::shown(VaultManager::forLog(path)).c_str());
             // Back on the page: say why nothing plays.
             if (why != "cancelled") {
                 renderer_.setScreenTitle(slot, "Can't play " + (webTitle.empty() ? std::string("this") : webTitle) +
@@ -875,7 +875,7 @@ void App::finishLoadMedia(int slot) {
             return;
         }
         closeMedia(slot);
-        PIXELVR_LOG_WARN("Failed to open (%s): %s", why.c_str(), VaultManager::forLog(path).c_str());
+        PIXELVR_LOG_WARN("Failed to open (%s): %s", log::shown(why).c_str(), log::shown(VaultManager::forLog(path)).c_str());
 #ifdef PIXELVR_HAVE_FREETYPE
         if (why != "cancelled") {
             // Say so in the file browser instead of silently doing nothing.
@@ -1071,7 +1071,7 @@ void App::finishLoadMedia(int slot) {
     } else if (!sameFile && !fromQueue && remembered != nullptr && remembered->position > 0.0 &&
                (sc.engine.duration() <= 0.0 || remembered->position < sc.engine.duration())) {
         sc.engine.seek(remembered->position);
-        PIXELVR_LOG_INFO("Resuming %s at %.1fs", VaultManager::forLog(path).c_str(), remembered->position);
+        PIXELVR_LOG_INFO("Resuming %s at %.1fs", log::shown(VaultManager::forLog(path)).c_str(), remembered->position);
     }
     // Audio files play through the folder they came from.
     if (sc.engine.audioOnly()) {
@@ -1091,7 +1091,7 @@ void App::finishLoadMedia(int slot) {
     sc.earlyEndShown = false;
     static const char* const kProj[] = {"flat", "360", "180"};
     static const char* const kStereo[] = {"mono", "SBS", "TB"};
-    PIXELVR_LOG_INFO("Loaded %s on screen %d (%dx%d, %s/%s)", VaultManager::forLog(path).c_str(), slot + 1, w, h,
+    PIXELVR_LOG_INFO("Loaded %s on screen %d (%dx%d, %s/%s)", log::shown(VaultManager::forLog(path)).c_str(), slot + 1, w, h,
                      kProj[static_cast<int>(proj)],
                      kStereo[static_cast<int>(stereo)]);
     // Software decoding forced by someone else's decoder session: say so,
@@ -1102,7 +1102,7 @@ void App::finishLoadMedia(int slot) {
         // updateStalls only reports changes after the count taken above.
         bool steamHolds = false;
         for (const MediaEngine::DecoderHolder& hd : MediaEngine::decoderHolderList()) steamHolds |= hd.steamHelper;
-        PIXELVR_LOG_WARN("Playback: screen %d stopped: %s", slot + 1, sc.engine.lastError().c_str());
+        PIXELVR_LOG_WARN("Playback: screen %d stopped: %s", slot + 1, log::shown(sc.engine.lastError()).c_str());
         if (steamHolds && !actionMenu_.visible && !decoderFree_) {
             askFreeDecoder(slot);
         } else {
@@ -1138,7 +1138,7 @@ void App::finishLoadMedia(int slot) {
         renderer_.setScreenTitle(slot, plexPlay.episodeInfo, plexPlay.episodeInfo.empty() ? 0.0f : 5.0f);
         sc.plexReportAt = now + std::chrono::seconds(10);
         webHosts_[slot].plexTimeline("playing", static_cast<int64_t>(plexPlay.offset * 1000.0));
-        PIXELVR_LOG_INFO("Plex: playing \"%s\" on screen %d", plexPlay.title.c_str(), slot + 1);
+        PIXELVR_LOG_INFO("Plex: playing \"%s\" on screen %d", log::shown(plexPlay.title).c_str(), slot + 1);
     }
 }
 
@@ -2159,7 +2159,7 @@ void App::updateStalls(std::chrono::steady_clock::time_point now) {
                 const bool askedJustNow = decoderFreeAskedPath_ == sc.path &&
                                           now - decoderFreeAskedAt_ < std::chrono::seconds(60);
                 if (sc.engine.decoderFailed()) {
-                    PIXELVR_LOG_WARN("Playback: screen %d stopped: %s", slot + 1, sc.engine.lastError().c_str());
+                    PIXELVR_LOG_WARN("Playback: screen %d stopped: %s", slot + 1, log::shown(sc.engine.lastError()).c_str());
                     if (steamHolds && !askedJustNow && !actionMenu_.visible && !decoderFree_) {
                         askFreeDecoder(slot);
                     } else {
@@ -2393,7 +2393,7 @@ void App::beginWebPlay(int slot, const BrowserHost::PlexPlay& play) {
     renderer_.setScreenTitle(slot, play.service == "jellyfin" ? "Waiting for Jellyfin to start the video..."
                                                              : "Waiting for Plex to start the video...",
                              90.0f);
-    PIXELVR_LOG_INFO("Web play: waiting for the server (\"%s\")", play.title.c_str());
+    PIXELVR_LOG_INFO("Web play: waiting for the server (\"%s\")", log::shown(play.title).c_str());
 }
 
 void App::startPlexPlay(int slot, const BrowserHost::PlexPlay& play) {
@@ -2597,7 +2597,7 @@ void App::performVaultLock() {
     }
     settings_.refresh();
 
-    PIXELVR_LOG_INFO("Vault locked and sanitized");
+    if (log::detailed()) PIXELVR_LOG_INFO("Vault locked and sanitized");
 }
 
 // The colour picker page (Settings > UI & Appearance): a click picks a suggested colour, Reset or
@@ -3888,7 +3888,7 @@ int App::freeScreenSlot() const {
 void App::installPlugin(const std::string& file) {
     std::string message;
     const bool ok = plugins_.installPackage(file, message);
-    PIXELVR_LOG_INFO("Plugin install: %s", message.c_str());
+    PIXELVR_LOG_INFO("Plugin install: %s", log::shown(message).c_str());
     // The result on the Plugins page (no floating text): the new plugin is listed there, still off.
     browser_.setOpen(false);
     settings_.openPluginsPage();
@@ -6170,7 +6170,7 @@ int App::run() {
 
     while (!exitRequested_) {
         if (pendingAutoLock_.exchange(false, std::memory_order_acquire)) {
-            PIXELVR_LOG_INFO("App: applying pending auto-lock");
+            if (log::detailed()) PIXELVR_LOG_INFO("App: applying pending auto-lock");
             performVaultLock();
         }
 
@@ -6420,9 +6420,11 @@ int App::run() {
                     lastGripFullRelease_ = nowT;
                 }
                 sPrevGripFullHeld = gripFullHeld;
-                PIXELVR_LOG_INFO("Grip full press state changed: %s (L val: %.2f, R val: %.2f)",
-                                 gripFullHeld ? "HELD" : "RELEASED",
-                                 in.gripValue[0], in.gripValue[1]);
+                // (Detailed logs only: by default nothing marks when a combo may be entered.)
+                if (log::detailed()) {
+                    PIXELVR_LOG_INFO("Grip full press state changed: %s (L val: %.2f, R val: %.2f)",
+                                     gripFullHeld ? "HELD" : "RELEASED", in.gripValue[0], in.gripValue[1]);
+                }
             }
             const bool gripGracePeriod = (lastGripFullRelease_.time_since_epoch().count() > 0) &&
                                          ((nowT - lastGripFullRelease_) < 300ms);
@@ -6752,7 +6754,7 @@ int App::run() {
                         if (st == 1) {
                             startPlexPlay(slot, play);
                         } else {
-                            PIXELVR_LOG_WARN("Web play: the server did not send \"%s\"", play.title.c_str());
+                            PIXELVR_LOG_WARN("Web play: the server did not send \"%s\"", log::shown(play.title).c_str());
                             renderer_.setScreenTitle(slot, "The server did not start the video. Try again.", 6.0f, true);
                             host.plexRelease();
                         }
@@ -6978,18 +6980,18 @@ int App::run() {
             if (comboGate && !recordingCombo) {
                 const int h = in.gripFullPressHeld[1] ? 1 : 0;
                 if (const int b = in.comboEdge; b >= 0) {
-                    PIXELVR_LOG_INFO("Combo input button press: %s (hand %s)",
-                                     (b == XrInputState::ComboPlay) ? "A" :
-                                     (b == XrInputState::ComboBack) ? "B" :
-                                     (b == XrInputState::ComboRecenter) ? "X" : "Y",
-                                     h == 0 ? "left" : "right");
+                    // Never logged (not even with detailed logs): which button, and whether it was right.
                     auto res = VaultManager::instance().feedInput(b, true, nowT);
-                    if (res == VaultManager::ComboResult::StepMatched) {
-                        PIXELVR_LOG_INFO("Vault combo step matched");
+                    using Fb = VaultManager::ComboFeedback;
+                    const Fb fb = VaultManager::instance().comboFeedback();
+                    const bool done = res == VaultManager::ComboResult::Unlocked ||
+                                      res == VaultManager::ComboResult::Locked;
+                    if (!done && (fb == Fb::EveryPress ||
+                                  (fb == Fb::CorrectSteps && res == VaultManager::ComboResult::StepMatched))) {
                         xr_.triggerHaptic(h, 0.015f, 0.0f, 0.4f);
-                    } else if (res == VaultManager::ComboResult::Unlocked) {
-                        PIXELVR_LOG_INFO("Vault combo SUCCESS: UNLOCKED");
-                        xr_.triggerHaptic(h, 0.060f, 0.0f, 0.9f);
+                    }
+                    if (res == VaultManager::ComboResult::Unlocked) {
+                        if (fb != Fb::Off) xr_.triggerHaptic(h, 0.060f, 0.0f, 0.9f);
                         renderer_.setVaultUnlocked(true);
                         if (settings_.isOpen()) {
                             settings_.refresh();
@@ -6999,11 +7001,8 @@ int App::run() {
                             browser_.openVault();
                         }
                     } else if (res == VaultManager::ComboResult::Locked) {
-                        PIXELVR_LOG_INFO("Vault combo: RELOCKED");
-                        xr_.triggerHaptic(h, 0.060f, 0.0f, 0.7f);
+                        if (fb != Fb::Off) xr_.triggerHaptic(h, 0.060f, 0.0f, 0.7f);
                         performVaultLock();
-                    } else {
-                        PIXELVR_LOG_INFO("Vault combo reset / mismatch");
                     }
                 }
                 // Suppress normal button, trigger, and thumbstick functions while combo is active
@@ -7172,7 +7171,7 @@ int App::run() {
                     sc.formatPending = false;
                     if (tm.stereoHint > 0 && sc.stereo == 0 && sc.projection == 0 && !sc.formatByHand) {
                         PIXELVR_LOG_INFO("Format from the picture: stereo %d for %s", tm.stereoHint,
-                                         VaultManager::forLog(sc.path).c_str());
+                                         log::shown(VaultManager::forLog(sc.path)).c_str());
                         sc.stereo = tm.stereoHint;
                         const auto st = static_cast<VulkanRenderer::StereoMode>(tm.stereoHint);
                         if (slot == 0) {
@@ -8165,11 +8164,16 @@ int App::run() {
                     const int scIdx = forceIncog ? (sbHover - 20) : (sbHover - 10);
                     const SettingsMenu::RailShortcut sc = settings_.railShortcuts()[scIdx];
                     if (!sc.url.empty()) {
-                        PIXELVR_LOG_INFO("Shortcut \"%s\": opening %s (forceIncog=%d)", sc.name.c_str(), sc.url.c_str(), forceIncog ? 1 : 0);
+                        if (log::detailed()) {
+                            PIXELVR_LOG_INFO("Shortcut \"%s\": opening %s (forceIncog=%d)", sc.name.c_str(), sc.url.c_str(),
+                                             forceIncog ? 1 : 0);
+                        } else {
+                            PIXELVR_LOG_INFO("Shortcut: opening");
+                        }
                         openWebScreen(sc.url, sc.kiosk, forceIncog);
                     } else {
                         // No address yet (e.g. the user's Jellyfin server): ask for it, save it, open it.
-                        PIXELVR_LOG_INFO("Shortcut \"%s\": no address set, asking", sc.name.c_str());
+                        PIXELVR_LOG_INFO("Shortcut \"%s\": no address set, asking", log::shown(sc.name).c_str());
                         const int idx = sc.index;
                         const bool kiosk = sc.kiosk;
                         openKeyboard(sc.name + " address (e.g. 192.168.1.10:8096)", "", false, in,
@@ -8177,7 +8181,7 @@ int App::run() {
                                          settings_.setShortcutUrl(idx, t);
                                          const auto& list = settings_.shortcuts();
                                          if (idx >= 0 && idx < static_cast<int>(list.size()) && !list[static_cast<size_t>(idx)].url.empty()) {
-                                             PIXELVR_LOG_INFO("Shortcut: opening %s", list[static_cast<size_t>(idx)].url.c_str());
+                                             PIXELVR_LOG_INFO("Shortcut: opening %s", log::shown(list[static_cast<size_t>(idx)].url).c_str());
                                              openWebScreen(list[static_cast<size_t>(idx)].url, kiosk, forceIncog);
                                          }
                                      });

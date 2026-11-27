@@ -180,6 +180,23 @@ void callback(void* avcl, int levelAndTint, const char* fmt, va_list vl) {
     std::size_t n = std::strlen(line);
     while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r' || line[n - 1] == ' ')) line[--n] = '\0';
     if (n == 0) return;
+    // Network and file contexts name hosts and URLs bare, where the log's own net misses them:
+    // keep "[proto @ 0x..]" and the last ": reason" part, hide the rest.
+    if (!log::detailed() && avcl != nullptr) {
+        const AVClass* c = *static_cast<AVClass* const*>(avcl);
+        if (c != nullptr && c->class_name != nullptr &&
+            (std::strcmp(c->class_name, "URLContext") == 0 || std::strcmp(c->class_name, "AVIOContext") == 0)) {
+            // (A continuation line has no prefix: a ']' in it would be part of an address.)
+            const char* close = line[0] == '[' ? std::strchr(line, ']') : nullptr;
+            // The last ": " (not "://" inside a URL), after the prefix.
+            const char* why = nullptr;
+            for (const char* p = close ? close : line; (p = std::strstr(p, ": ")) != nullptr; ++p) why = p;
+            char hidden[sizeof(line)];
+            std::snprintf(hidden, sizeof(hidden), "%.*s <hidden>%s", close ? int(close - line + 1) : 0, line,
+                          why ? why : "");
+            std::memcpy(line, hidden, sizeof(line));
+        }
+    }
     std::string key;
     keyOf(line, key);
 
@@ -1834,7 +1851,7 @@ bool MediaEngine::Impl::readSubtitleFormat(AVFormatContext* fmt, const std::stri
             }
             av_packet_unref(pk);
             if (out.size() > 20000 || words > (96u << 20)) {  // (384 MB of packed pictures: not a subtitle file)
-                PIXELVR_LOG_WARN("MediaEngine: subtitle file cut short (too large): %s", path.c_str());
+                PIXELVR_LOG_WARN("MediaEngine: subtitle file cut short (too large): %s", log::shown(path).c_str());
                 break;
             }
         }
@@ -2871,10 +2888,11 @@ bool MediaEngine::open(const std::string& path) {
     const bool encrypted = vaultcrypto::isEncrypted(path);
     // What the log calls this file: nothing for a file in the vault (encrypted, or a plain download
     // still in its folder) or on a vault share. (The log filter hides those paths as well.)
-    const std::string shownPath =
+    // Any other path only with detailed logs.
+    const std::string shownPath = log::shown(
         (encrypted || log::is_private_path(path) || (isRemotePath(path) && SmbCredentialsManager::isVaultShareUri(path)))
             ? std::string("(private)")
-            : path;
+            : path);
     const char* const shown = shownPath.c_str();
 
     if (encrypted) {
@@ -2890,7 +2908,8 @@ bool MediaEngine::open(const std::string& path) {
         if (!remote) {
             impl_->setLastError(err);
             // (The reason first: for a vault share the rest of the line after the address is hidden.)
-            PIXELVR_LOG_ERROR("MediaEngine: cannot open (%s): %s", err.c_str(), shown);
+            // (The error text can name the server bare, which the log's net does not catch.)
+            PIXELVR_LOG_ERROR("MediaEngine: cannot open (%s): %s", log::shown(err).c_str(), shown);
             return false;
         }
         if (impl_->openAborted.load(std::memory_order_acquire)) {

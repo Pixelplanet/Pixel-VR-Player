@@ -22,6 +22,16 @@ enum class Level : int {
 void set_level(Level level);
 Level level();
 
+// Detailed logs (Settings > Detailed Logs, or PIXELVR_LOG_DETAILED=1, which forces them on): file and
+// folder names, paths, addresses, hosts and titles are written. Off (the default): call sites pass
+// such text through shown(), and every line also passes a net that replaces URLs, //host/share
+// addresses and paths in the user's folders with "<hidden>" (to the closing quote, else to the end of
+// the line). Paths inside the player's own folder stay readable.
+bool detailed();
+void set_detailed(bool on);
+// `s` with detailed logs, else "<hidden>".
+std::string shown(std::string_view s);
+
 // Thread-safe; writes one timestamped line to stderr. Every line passes the filters below first,
 // and the whole log is held to a few hundred lines (64 KiB) a second, so no flood from any source
 // can grow it by megabytes a second (what was held back is counted in one line afterwards).
