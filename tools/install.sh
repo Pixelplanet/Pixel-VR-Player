@@ -74,6 +74,13 @@ die()  { printf '%serror%s %s\n' "$C_ERR" "$C_OFF" "$*" >&2; logline "error $*";
 
 # A terminal to ask in (opening /dev/tty fails without one, e.g. ssh -T).
 has_tty() { ( exec < /dev/tty > /dev/tty ) 2>/dev/null; }
+# Anything about the vault (that there is one, its size, where it went, file names): to the terminal
+# only, never into logs/install.log (everything else this script prints is logged). Without a
+# terminal nothing is said.
+vtty() { if has_tty; then printf "$@" > /dev/tty; fi; }
+vinfo() { vtty '%s==>%s %s\n' "$C_INFO" "$C_OFF" "$*"; }
+vok()   { vtty '%s  ok%s %s\n' "$C_OK" "$C_OFF" "$*"; }
+vwarn() { vtty '%swarn%s %s\n' "$C_WARN" "$C_OFF" "$*"; }
 
 usage() {
     cat <<'USAGE'
@@ -674,12 +681,12 @@ if [ "$UNINSTALL" -eq 1 ]; then
         case "$vfiles" in ''|*[!0-9]*) vfiles=0 ;; esac
         case "$venc" in ''|*[!0-9]*) venc=0 ;; esac
         if [ "$vloc" = "sdcard" ] && [ "$vavail" != "1" ]; then
-            warn "Your vault is on an SD card that is not inserted: it stays encrypted there."
+            vwarn "Your vault is on an SD card that is not inserted: it stays encrypted there."
             VAULT_KEPT=1
             venc=1
         elif [ "$vfiles" -gt 0 ]; then
             vgb=$(awk "BEGIN { printf \"%.1f\", ${vbytes:-0} / 1e9 }")
-            warn "Your vault holds $vfiles file(s), $vgb GB ($venc encrypted)."
+            vwarn "Your vault holds $vfiles file(s), $vgb GB ($venc encrypted)."
             export_dir="$HOME/PixelVR Vault"
             choice=k
             if has_tty; then
@@ -688,15 +695,15 @@ if [ "$UNINSTALL" -eq 1 ]; then
                 printf 'Keep or decrypt? [K/d] ' > /dev/tty
                 read -r choice < /dev/tty || choice=k
             else
-                info "No terminal to ask in: the vault stays as it is."
+                vinfo "No terminal to ask in: the vault stays as it is."
             fi
             case "$choice" in
                 d|D)
-                    info "Decrypting the vault into $export_dir ..."
-                    if "$INSTALL_DIR/pixelvr" --vault-export "$export_dir"; then
-                        ok "vault decrypted into $export_dir"
+                    vinfo "Decrypting the vault into $export_dir ..."
+                    if "$INSTALL_DIR/pixelvr" --vault-export "$export_dir" > /dev/tty 2>&1; then
+                        vok "vault decrypted into $export_dir"
                     else
-                        warn "not everything could be decrypted: the rest stays in the vault"
+                        vwarn "not everything could be decrypted: the rest stays in the vault"
                         VAULT_KEPT=1
                     fi
                     ;;
@@ -739,10 +746,8 @@ if [ "$UNINSTALL" -eq 1 ]; then
         else
             rm -rf "$INSTALL_DIR/logs"
         fi
-        kept=""
-        [ "$keep_scripts" -eq 1 ] && kept="your Funscripts folder"
-        [ "$keep_combo" -eq 1 ] && kept="${kept:+$kept and }logs/session.dat (your vault combination)"
-        ok "removed $INSTALL_DIR (kept $kept)"
+        if [ "$keep_scripts" -eq 1 ]; then ok "removed $INSTALL_DIR (kept your Funscripts folder)"; else ok "removed $INSTALL_DIR"; fi
+        [ "$keep_combo" -eq 1 ] && vok "kept logs/session.dat (your vault combination)"
     else
         rm -rf "$INSTALL_DIR"
         ok "removed $INSTALL_DIR"
@@ -750,14 +755,14 @@ if [ "$UNINSTALL" -eq 1 ]; then
     rm -f "$HOME/Desktop/Update Pixel VR Player.desktop"
     printf '\nSettings (%s/.config/pixelvr) and cached thumbnails were kept.\n' "$HOME"
     if [ "$VAULT_KEPT" -eq 1 ] && [ "${venc:-0}" -gt 0 ]; then
-        printf 'Your vault stays encrypted in %s.\n' "$VAULT_DIR"
-        printf 'Only %s and your unlock combination open it again\n' "$VAULT_KEY"
+        vtty 'Your vault stays encrypted in %s.\n' "$VAULT_DIR"
+        vtty 'Only %s and your unlock combination open it again\n' "$VAULT_KEY"
         if [ "$keep_combo" -eq 1 ]; then
-            printf '(the combination is written down in %s/logs/session.dat).\n' "$INSTALL_DIR"
+            vtty '(the combination is written down in %s/logs/session.dat).\n' "$INSTALL_DIR"
         fi
-        printf 'Keep ~/.config/pixelvr as long as you want the vault. Thumbnails: rm -rf ~/.cache/pixelvr\n'
+        vtty 'Keep ~/.config/pixelvr as long as you want the vault. Thumbnails: rm -rf ~/.cache/pixelvr\n'
     elif [ "$VAULT_KEPT" -eq 1 ]; then
-        printf 'Your vault folder stays in %s (its files are not encrypted).\n' "$VAULT_DIR"
+        vtty 'Your vault folder stays in %s (its files are not encrypted).\n' "$VAULT_DIR"
         printf 'Delete the rest too with: rm -rf ~/.config/pixelvr ~/.cache/pixelvr\n'
     else
         printf 'Delete them too with: rm -rf ~/.config/pixelvr ~/.cache/pixelvr\n'
