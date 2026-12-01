@@ -151,21 +151,46 @@ long long mtime_of(const fs::path& p) {
     return std::chrono::duration_cast<std::chrono::seconds>(t.time_since_epoch()).count();
 }
 
+// `rev` flips the key only: folders with media stay first (else a reversed list starts with the
+// empty ones), and equal or unknown keys stay A-Z (so reversing never scrambles them).
 void sort_and_append(std::vector<Browser::Entry>& out,
                      std::vector<Browser::Entry>& dirs,
-                     std::vector<Browser::Entry>& files, int mode = 0) {
-    auto order = [mode](const Browser::Entry& a, const Browser::Entry& b) {
+                     std::vector<Browser::Entry>& files, int mode = 0, bool rev = false) {
+    auto order = [mode, rev](const Browser::Entry& a, const Browser::Entry& b) {
+        // The network list's "+ Add Network Share" button stays on top in every order.
+        const bool aAdd = a.path == "smb://__add_share__";
+        const bool bAdd = b.path == "smb://__add_share__";
+        if (aAdd != bAdd) return aAdd;
         const bool aHasMedia = a.isVideo || !a.previewPath.empty();
         const bool bHasMedia = b.isVideo || !b.previewPath.empty();
         if (aHasMedia != bHasMedia) return aHasMedia > bHasMedia;
-        if (mode == 1 && a.mtime != b.mtime) return a.mtime > b.mtime;
-        if (mode == 2 && a.size != b.size) return a.size > b.size;
+        if (mode == 1 && a.mtime != b.mtime) return rev ? a.mtime < b.mtime : a.mtime > b.mtime;
+        if (mode == 2 && a.size != b.size) return rev ? a.size < b.size : a.size > b.size;
+        if (mode == 0 && rev) return b.label < a.label;  // (in Name the label is the key)
         return a.label < b.label;
     };
     std::stable_sort(dirs.begin(), dirs.end(), order);
     std::stable_sort(files.begin(), files.end(), order);
     out.insert(out.end(), dirs.begin(), dirs.end());
     out.insert(out.end(), files.begin(), files.end());
+}
+
+// Re-sorts a listing in place: navigation/action rows stay at the top, then
+// folders, then files.
+void resort_entries(std::vector<Browser::Entry>& entries, int mode, bool rev) {
+    std::size_t firstItem = 0;
+    while (firstItem < entries.size() &&
+           (entries[firstItem].isBack || entries[firstItem].isNetwork ||
+            entries[firstItem].path.empty())) {
+        ++firstItem;
+    }
+    std::vector<Browser::Entry> head(entries.begin(), entries.begin() + static_cast<std::ptrdiff_t>(firstItem));
+    std::vector<Browser::Entry> dirs, files;
+    for (std::size_t i = firstItem; i < entries.size(); ++i) {
+        (entries[i].isDir ? dirs : files).push_back(entries[i]);
+    }
+    sort_and_append(head, dirs, files, mode, rev);
+    entries = std::move(head);
 }
 
 } // namespace
@@ -219,24 +244,13 @@ std::string format_size(long long bytes) {
     return buf;
 }
 
-void Browser::setSortMode(int mode) {
+void Browser::setSortMode(int mode, bool reversed) {
     mode = ((mode % 3) + 3) % 3;
-    if (sortMode_.exchange(mode) == mode) return;
-    // Re-sort the current listing in place: navigation/action rows stay at the
-    // top, then folders, then files.
-    std::size_t firstItem = 0;
-    while (firstItem < entries_.size() &&
-           (entries_[firstItem].isBack || entries_[firstItem].isNetwork ||
-            entries_[firstItem].path.empty())) {
-        ++firstItem;
-    }
-    std::vector<Entry> head(entries_.begin(), entries_.begin() + static_cast<std::ptrdiff_t>(firstItem));
-    std::vector<Entry> dirs, files;
-    for (std::size_t i = firstItem; i < entries_.size(); ++i) {
-        (entries_[i].isDir ? dirs : files).push_back(entries_[i]);
-    }
-    sort_and_append(head, dirs, files, mode);
-    entries_ = std::move(head);
+    // (Both exchanged: the scan thread reads them.)
+    const bool sameMode = sortMode_.exchange(mode) == mode;
+    const bool sameRev = sortRev_.exchange(reversed) == reversed;
+    if (sameMode && sameRev) return;
+    resort_entries(entries_, mode, reversed);
     selected_ = 0;
     first_ = 0;
 }
@@ -357,7 +371,7 @@ void Browser::scanLocalInto(const std::string& dir, ScanResult& out) {
                              mtime_of(p)});
         }
     }
-    sort_and_append(out.entries, dirs, files, sortMode_.load());
+    sort_and_append(out.entries, dirs, files, out.sortMode, out.sortRev);
 }
 
 void Browser::scanSmbInto(const std::string& uri, ScanResult& out) {
@@ -392,14 +406,18 @@ void Browser::scanSmbInto(const std::string& uri, ScanResult& out) {
             if (e.name.empty() || e.name[0] == '.') continue;
             const std::string child = base + "/" + e.name;
             if (e.dir) {
-                rdirs.push_back({e.name + "/", child, true, false, false, false});
+                // The folder's date sorts it under Newest / Oldest. Not its size: SFTP gives the
+                // directory node's size (4096) and WebDAV 0, never what is inside.
+                Entry d{e.name + "/", child, true, false, false, false};
+                d.mtime = static_cast<long long>(e.mtime);
+                rdirs.push_back(std::move(d));
             } else {
                 const long long sz = static_cast<long long>(e.size);
                 rfiles.push_back({e.name, child, false, is_video(e.name), false, false, format_size(sz), sz, "",
                                   static_cast<long long>(e.mtime)});
             }
         }
-        sort_and_append(out.entries, rdirs, rfiles, sortMode_.load());
+        sort_and_append(out.entries, rdirs, rfiles, out.sortMode, out.sortRev);
         out.status.clear();  // (the header shows "1-6 of N"; the bottom row the focused name)
         return;
     }
@@ -446,9 +464,19 @@ void Browser::scanSmbInto(const std::string& uri, ScanResult& out) {
                     case SMBC_WORKGROUP:
                     case SMBC_SERVER:
                     case SMBC_FILE_SHARE:
-                    case SMBC_DIR:
+                        // (No meaningful date: these stay in name order.)
                         dirs.push_back({name + "/", child, true, false, false, false});
                         break;
+                    case SMBC_DIR: {
+                        // The folder's date, so Newest / Oldest order a share of one folder per film
+                        // (one round trip each, as files already pay). Its size stays unknown: that
+                        // would mean listing inside every folder under the SMB lock.
+                        Entry d{name + "/", child, true, false, false, false};
+                        struct stat st{};
+                        if (smbc_stat(child.c_str(), &st) == 0) d.mtime = static_cast<long long>(st.st_mtime);
+                        dirs.push_back(std::move(d));
+                        break;
+                    }
                     case SMBC_FILE: {
                         struct stat st{};
                         long long sz = 0;
@@ -546,7 +574,7 @@ void Browser::scanSmbInto(const std::string& uri, ScanResult& out) {
         out.status = "Cannot browse " + uri;
         return;
     }
-    sort_and_append(out.entries, dirs, files, sortMode_.load());
+    sort_and_append(out.entries, dirs, files, out.sortMode, out.sortRev);
     out.status.clear();  // (the header shows "1-6 of N"; the bottom row the focused name)
 #else
     out.status = "SMB support not built";
@@ -1301,10 +1329,12 @@ void Browser::runScan(std::string location, bool isSmb) {
                              "The vault is on the SD card"});
     } else if (location == "bookmarks://") {
         scanBookmarksInto(r);
-    } else if (isSmb) {
-        scanSmbInto(location, r);
     } else {
-        scanLocalInto(location, r);
+        // The order is read once here and kept with the result (see poll()).
+        r.sortMode = sortMode_.load();
+        r.sortRev = sortRev_.load();
+        if (isSmb) scanSmbInto(location, r);
+        else scanLocalInto(location, r);
     }
     // (A folder in the vault has a plain name, and the status of a vault share's folder may name the
     // share: neither is logged.)
@@ -2492,6 +2522,11 @@ Browser::Result Browser::poll(std::string& playPath) {
                          es.end());
             }
             entries_ = std::move(scanResult_.entries);
+            // The order was changed while this scan ran: its list is still in the old one.
+            if (scanResult_.sortMode >= 0 &&
+                (scanResult_.sortMode != sortMode_.load() || scanResult_.sortRev != sortRev_.load())) {
+                resort_entries(entries_, sortMode_.load(), sortRev_.load());
+            }
             title_ = std::move(scanResult_.title);
             status_ = std::move(scanResult_.status);
             location_ = scanResult_.location;

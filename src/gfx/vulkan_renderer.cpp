@@ -8533,7 +8533,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
             } else {
             {
                 // Sort order and view mode: every choice visible, the one in use accent-filled, one click to any.
-                const int sortIdx = browserSortLabel_ == "Newest" ? 1 : (browserSortLabel_ == "Largest" ? 2 : 0);
+                const int sortIdx = browserSortMode_;
                 const int viewIdx = static_cast<int>(browserViewMode_) % 3;
                 for (int outline : {5, 2}) {
                     const UiRect r = hub::headerButton(outline);
@@ -8550,6 +8550,11 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                         drawControl(vpPanel, {r.cx, r.cy, r.hw - 0.003f, r.hh - 0.004f}, st);
                     }
                 }
+                // The direction of the order in use, at its right edge: down = the usual one (A-Z, newest
+                // first, largest first), up = reversed (a negative half-height turns the up arrow over).
+                const UiRect sr = hub::headerButton(hub::kSortSegBase + sortIdx);
+                drawUiElement(vpPanel, sr.cx + sr.hw - 0.014f, sr.cy, 0.0075f, browserSortRev_ ? 0.0075f : -0.0075f,
+                              UiShape::UpArrow, themeTextCol);
             }
             {
                 const UiRect r = headerBtn(3, browserBookmarked_);  // bookmark
@@ -8828,15 +8833,19 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
             } else {
             {
                 // The segment labels: the one in use in the text colour on the accent, the others dimmer.
+                // The one in use names its direction (Oldest, Smallest) and leaves room for its arrow.
                 static const char* const kSortNames[3] = {"Name", "Newest", "Largest"};
+                static const char* const kSortNamesRev[3] = {"Name", "Oldest", "Smallest"};
                 static const char* const kViewNames[3] = {"Large", "Grid", "List"};
-                const int sortIdx = browserSortLabel_ == "Newest" ? 1 : (browserSortLabel_ == "Largest" ? 2 : 0);
+                const int sortIdx = browserSortMode_;
                 const int viewIdx = static_cast<int>(browserViewMode_) % 3;
                 for (int s = 0; s < 3; ++s) {
                     const UiRect sr = hub::headerButton(hub::kSortSegBase + s);
-                    const float segW = sr.hw * 2.0f - 0.008f;
-                    drawFitCentered(sr.cx, sr.cy, segW, fitStep(scSub, segW, kSortNames[s]),
-                                    s == sortIdx ? themeTextCol : slateCol, kSortNames[s]);
+                    const bool active = s == sortIdx;
+                    const char* name = (active && browserSortRev_) ? kSortNamesRev[s] : kSortNames[s];
+                    const float segW = sr.hw * 2.0f - (active ? 0.018f : 0.008f);
+                    drawFitCentered(active ? sr.cx - 0.008f : sr.cx, sr.cy, segW, fitStep(scSub, segW, name),
+                                    active ? themeTextCol : slateCol, name);
                     const UiRect vr = hub::headerButton(hub::kViewSegBase + s);
                     const float viewW = vr.hw * 2.0f - 0.008f;
                     drawFitCentered(vr.cx, vr.cy, viewW, fitStep(scSub, viewW, kViewNames[s]),

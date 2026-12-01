@@ -286,6 +286,10 @@ ScreenExtent screenExtent(float eyeAspect, float scale, float curvature) {
 
 float wrapAngle(float a) { return std::atan2(std::sin(a), std::cos(a)); }
 
+// The file browser's six orders by mode * 2 + reversed (the action menu's "Sort:" row).
+// (maybe_unused: both users are FreeType-only code.)
+[[maybe_unused]] constexpr const char* kBrowserSortNames[6] = {"Name A-Z", "Name Z-A", "Newest", "Oldest", "Largest", "Smallest"};
+
 } // namespace
 
 App::App() = default;
@@ -2030,8 +2034,10 @@ void App::noteFolderVideos(int slot, const std::string& path) {
         std::error_code ec;
 #ifdef PIXELVR_HAVE_FREETYPE
         const int mode = browser_.sortMode();
+        const bool rev = browser_.sortReversed();
 #else
         const int mode = 0;
+        const bool rev = false;
 #endif
         for (const auto& it : std::filesystem::directory_iterator(std::filesystem::path(dir), ec)) {
             const std::string name = it.path().filename().string();
@@ -2050,9 +2056,11 @@ void App::noteFolderVideos(int slot, const std::string& path) {
             files.push_back(std::move(f));
             if (files.size() > 5000) break;
         }
-        std::stable_sort(files.begin(), files.end(), [mode](const File& a, const File& b) {
-            if (mode == 1 && a.mtime != b.mtime) return a.mtime > b.mtime;
-            if (mode == 2 && a.size != b.size) return a.size > b.size;
+        // (As the browser sorts: reversed flips the key, equal keys stay A-Z.)
+        std::stable_sort(files.begin(), files.end(), [mode, rev](const File& a, const File& b) {
+            if (mode == 1 && a.mtime != b.mtime) return rev ? a.mtime < b.mtime : a.mtime > b.mtime;
+            if (mode == 2 && a.size != b.size) return rev ? a.size < b.size : a.size > b.size;
+            if (mode == 0 && rev) return b.name < a.name;
             return a.name < b.name;
         });
         for (File& f : files) sc.folderVideos.push_back(std::move(f.path));
@@ -5469,14 +5477,15 @@ void App::openActionMenu() {
                              (!fe->path.empty() || fe->isNetwork));
     if (!hasFocused) {
         // The folder itself: what the header buttons do, reachable by buttons.
-        static const char* const kSortNames[3] = {"Name", "Newest", "Largest"};
         static const char* const kViewNames[3] = {"Large", "Grid", "List"};
         actionMenu_.title = "Options";
         actionMenu_.subtitle = browser_.currentPath();
         if (browser_.canCreateFolder() && !(FileOps::instance().relocationPending() && browser_.inVault())) {
             actionMenu_.options.push_back("New Folder");
         }
-        actionMenu_.options.push_back(std::string("Sort: ") + kSortNames[settings_.browserSort() % 3]);
+        actionMenu_.options.push_back(std::string("Sort: ") +
+                                      kBrowserSortNames[(settings_.browserSort() % 3) * 2 +
+                                                        (settings_.browserSortReversed() ? 1 : 0)]);
         actionMenu_.options.push_back(std::string("View: ") + kViewNames[settings_.browserViewMode() % 3]);
         actionMenu_.dividerBefore = static_cast<int>(actionMenu_.options.size());
         if (browser_.isCurrentBookmarked()) {
@@ -7246,9 +7255,8 @@ int App::run() {
             }
 #ifdef PIXELVR_HAVE_FREETYPE
             {
-                static const char* kSortLabels[3] = {"Name", "Newest", "Largest"};
-                browser_.setSortMode(settings_.browserSort());  // no-op when unchanged
-                renderer_.setBrowserSortLabel(kSortLabels[settings_.browserSort() % 3]);
+                browser_.setSortMode(settings_.browserSort(), settings_.browserSortReversed());  // no-op when unchanged
+                renderer_.setBrowserSort(settings_.browserSort(), settings_.browserSortReversed());
             }
 #endif
             if (!didInitialRecenter_ && in.headValid) {
@@ -8382,13 +8390,15 @@ int App::run() {
                                         actionMenu_.visible = false;
                                         openNewFolderKeyboard(in);
                                     } else if (opt.rfind("Sort: ", 0) == 0) {
-                                        // Steps through the orders; the menu stays open to show the new one.
-                                        static const char* const kSortNames[3] = {"Name", "Newest", "Largest"};
-                                        settings_.setBrowserSort(settings_.browserSort() + 1);
-                                        browser_.setSortMode(settings_.browserSort());
+                                        // Steps through all six orders (each one and its reverse: buttons alone
+                                        // must reach every one); the menu stays open to show the new one.
+                                        const int s = ((settings_.browserSort() % 3) * 2 +
+                                                       (settings_.browserSortReversed() ? 1 : 0) + 1) % 6;
+                                        settings_.setBrowserSort(s / 2, s % 2 == 1);
+                                        browser_.setSortMode(settings_.browserSort(), settings_.browserSortReversed());
                                         renderer_.setBrowserFirst(0);
                                         actionMenu_.options[static_cast<std::size_t>(chosen)] =
-                                            std::string("Sort: ") + kSortNames[settings_.browserSort() % 3];
+                                            std::string("Sort: ") + kBrowserSortNames[s];
                                         actionMenu_.selectedOption = chosen;
                                         xr_.triggerHaptic(renderer_.pointerHand() == 0 ? 0 : 1, 0.025f, 0.0f, 0.5f);
                                     } else if (opt.rfind("View: ", 0) == 0) {
@@ -8983,13 +8993,15 @@ int App::run() {
                         }
                         xr_.triggerHaptic(1, 0.025f, 0.0f, 0.5f);
                     } else if (pbHover >= kSortSeg && pbHover < kSortSeg + 3) {
-                        // Sort order: Name, Newest, Largest, picked directly.
-                        if (pbHover - kSortSeg != settings_.browserSort()) {
-                            settings_.setBrowserSort(pbHover - kSortSeg);
-                            browser_.setSortMode(settings_.browserSort());
-                            renderer_.setBrowserFirst(0);
-                            renderer_.scrollBrowser(0);
-                        }
+                        // Sort order: Name, Newest, Largest, picked directly. Another one starts in its
+                        // usual direction; the one already picked flips (Z-A, Oldest, Smallest).
+                        // (A on the focused segment comes here too.)
+                        const int seg = pbHover - kSortSeg;
+                        if (seg != settings_.browserSort()) settings_.setBrowserSort(seg, false);
+                        else settings_.setBrowserSort(seg, !settings_.browserSortReversed());
+                        browser_.setSortMode(settings_.browserSort(), settings_.browserSortReversed());
+                        renderer_.setBrowserFirst(0);
+                        renderer_.scrollBrowser(0);
                         xr_.triggerHaptic(1, 0.025f, 0.0f, 0.5f);
                     } else if (pbHover == 6) {
                         openNewFolderKeyboard(in);

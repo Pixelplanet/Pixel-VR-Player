@@ -676,8 +676,11 @@ public:
     // 0 = Solid (opaque), 1 = Frosted (blurred screens behind), 2 = Glass (see-through).
     void setPanelStyle(int s) { panelStyle_ = s < 0 ? 0 : (s > 2 ? 2 : s); }
     void setPanelCurve(float amount) { panelCurve_ = amount < 0.0f ? 0.0f : (amount > 1.0f ? 1.0f : amount); }
-    // Label of the file browser's sort button (e.g. "Name", "Newest").
-    void setBrowserSortLabel(const std::string& label) { browserSortLabel_ = label; }
+    // The file browser's sort order: 0 = Name, 1 = Newest, 2 = Largest; reversed = Z-A / Oldest / Smallest.
+    void setBrowserSort(int mode, bool reversed) {
+        browserSortMode_ = ((mode % 3) + 3) % 3;
+        browserSortRev_ = reversed;
+    }
     int uiFollowMode() const { return uiFollowMode_; }
 
     bool pointerActive() const { return pointerActive_; }
@@ -1691,7 +1694,8 @@ private:
     float panelCurve_ = 0.0f;
     float uiOpacity_ = 1.0f;
     int panelStyle_ = 1;
-    std::string browserSortLabel_ = "Name";
+    int browserSortMode_ = 0;
+    bool browserSortRev_ = false;
     bool listShowFormat_ = true;
     bool listShowRes_ = true;
     bool listShowSize_ = true;

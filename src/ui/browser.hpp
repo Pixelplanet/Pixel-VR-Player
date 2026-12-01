@@ -29,9 +29,11 @@ public:
         long long mtime = 0;      // last-modified time (seconds, for sorting)
     };
     // Listing order within folders and files: 0 = name, 1 = newest first,
-    // 2 = largest first. Folders always stay ahead of files.
-    void setSortMode(int mode);
+    // 2 = largest first; reversed gives Z-A, oldest first, smallest first.
+    // Folders always stay ahead of files, and folders with media ahead of empty ones.
+    void setSortMode(int mode, bool reversed = false);
     int sortMode() const { return sortMode_.load(); }
+    bool sortReversed() const { return sortRev_.load(); }
     // InstallPlugin: a local .pvrplugin file was chosen; `playPath` holds its path.
     enum class Result { None, Navigated, Play, AddSmbShare, InstallPlugin };
 
@@ -266,6 +268,10 @@ private:
         std::string location;
         bool inSmb = false;
         int login = 0;  // the folder needs a login: 1 none given, 2 the one given was refused
+        // The order the scan sorted with (-1: a listing that is not sorted, e.g. bookmarks), so
+        // poll() can re-sort it when the user changed the order while the scan ran.
+        int sortMode = -1;
+        bool sortRev = false;
     };
     LoginNeed loginNeed_;
     unsigned scanSerial_ = 0;
@@ -343,6 +349,7 @@ private:
     bool lastInSmb_ = false;
     std::vector<Entry> entries_;
     std::atomic<int> sortMode_{0};  // read by the background scan thread
+    std::atomic<bool> sortRev_{false};  // (also read by the scan thread)
     int selected_ = 0;
 
     // Async directory scan (SMB discovery / large dirs) off the main thread.
