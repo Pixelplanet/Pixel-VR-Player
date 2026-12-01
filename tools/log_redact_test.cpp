@@ -59,6 +59,9 @@ int main() {
     expect("Card on /run/media/deck/SD/x.mp4", "Card on <hidden>");
     expect("Font atlas from /usr/share/fonts/a.ttf", "Font atlas from /usr/share/fonts/a.ttf");
     expect("Vault combo step matched", "");
+    expect("Opening '" + home + "/Videos/Bob's Film.mp4' for reading", "Opening '<hidden>' for reading");
+    expect("open (" + home + "/Videos/Film (1995).mkv) failed", "open (<hidden>) failed");
+    expect("x	/home/someone/Videos/a.mkv", "x	<hidden>");
     expect("Deleted share for host '(private)'", "Deleted share for host '<hidden>'");
     expect("decode 60.1 fps, 8192x4096 hevc", "decode 60.1 fps, 8192x4096 hevc");
     std::printf("-- Detailed Logs on --\n");

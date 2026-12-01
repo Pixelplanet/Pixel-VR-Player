@@ -143,6 +143,7 @@ public:
     bool isOpen() const { return open_; }
     void setOpen(bool o) { if (o) { open_ = true; refresh(); } else { close(); } }
     void refresh();
+    void selectRowWithAction(Action a);  // (after refresh: lands on that row, wherever it is)
 
     const std::string& title() const { return title_; }
     // The footer line; on a sub-page the default hint says what B does there.

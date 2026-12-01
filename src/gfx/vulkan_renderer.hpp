@@ -242,7 +242,10 @@ public:
     void setSoftHighlights(bool on) {
         if (softHighlights_ == on) return;
         softHighlights_ = on;
-        for (VideoSlot& v : videoSlots_) v.range[2] = rangeFlag();
+        for (int s = 0; s < kMaxVideoSlots; ++s) {
+            videoSlots_[s].range[2] = rangeFlag();
+            ++frameSerial_[s];  // a paused screen's layer is copied again with the new curve
+        }
     }
     float rangeFlag() const { return softHighlights_ ? 3.0f : 1.0f; }
     void setMainScreenScale(float s) { mainScreenScale_ = std::clamp(s, 0.35f, 4.0f); }

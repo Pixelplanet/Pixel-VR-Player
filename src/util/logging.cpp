@@ -203,18 +203,23 @@ std::size_t hide_from(std::string& s, std::size_t p) {
     const char before = p > 0 ? s[p - 1] : '\0';
     std::size_t end = s.size();
     if (before == '"' || before == '\'' || before == '[' || before == '(' || before == '<') {
+        // The closing mark that ends the name: the last one on the line that is followed by a space,
+        // punctuation or the end (a name may hold the same mark: "Film (1995).mkv", "Bob's.mp4").
         const char close = before == '[' ? ']' : before == '(' ? ')' : before == '<' ? '>' : before;
-        const std::size_t q = s.find(close, p);
-        if (q != std::string::npos) end = q;
+        for (std::size_t q = s.find(close, p); q != std::string::npos; q = s.find(close, q + 1)) {
+            if (q + 1 >= s.size() || !name_char(s[q + 1])) end = q;
+        }
+        if (end == s.size()) {
+            const std::size_t q = s.find(close, p);
+            if (q != std::string::npos) end = q;
+        }
     }
     s.replace(p, end - p, "<hidden>");
     return p + 8;
 }
 
 bool word_start(const std::string& s, std::size_t p) {
-    if (p == 0) return true;
-    const char c = s[p - 1];
-    return c == ' ' || c == '"' || c == '\'' || c == '=' || c == ':' || c == '(' || c == '[' || c == '<' || c == ',';
+    return p == 0 || (!name_char(s[p - 1]) && s[p - 1] != '/');
 }
 
 bool ieq_at(const std::string& s, std::size_t p, std::string_view w) {
@@ -271,6 +276,7 @@ bool redact_default(std::string& s) {
         }
     };
     hidePrefix(net.home, true);
+    hidePrefix("/home/", false);  // (any user, also with HOME unset)
     hidePrefix("~/", false);
     hidePrefix("/run/media/", false);
     hidePrefix("/media/", false);

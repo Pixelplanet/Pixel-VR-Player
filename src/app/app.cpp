@@ -6971,6 +6971,7 @@ int App::run() {
             } else if (focusGripHeld_) {
                 if (std::fabs(manualFocusDeg_) < 0.5f) manualFocusDeg_ = 0.0f;  // near 0: exactly 0
                 // (No file: only how the control was used, to see why it may not react.)
+                if (log::detailed())
                 PIXELVR_LOG_INFO("Focus grip released: stick max %.2f, grip %.2f / %.2f, Focus %+.1f -> %+.1f deg",
                                  focusGripMaxStick_, in.gripValue[0], in.gripValue[1], focusGripStartDeg_,
                                  manualFocusDeg_);
@@ -7031,6 +7032,7 @@ int App::run() {
                         if (!renderer_.laserOn(h)) {
                             renderer_.setLaserOn(h, true);
                             xr_.triggerHaptic(h, 0.035f, 0.0f, 0.6f);
+                            if (log::detailed())
                             PIXELVR_LOG_INFO("Laser switched to %s controller",
                                              h == 0 ? "left" : "right");
                         }

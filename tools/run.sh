@@ -19,12 +19,6 @@ fi
 
 logdir="$here/logs"
 mkdir -p "$logdir"
-# Logs from before this version could name private things (files, addresses, button presses):
-# start them over once.
-if [ ! -f "$logdir/.logs-v2" ]; then
-    rm -f "$logdir/run.log" "$logdir/run.log.old" 2>/dev/null || true
-    : > "$logdir/.logs-v2" 2>/dev/null || true
-fi
 # Logs used to sit in the home folder (and briefly in ~/.local/state/pixelvr): move them once.
 for old in "$HOME/pixelvr-run.log" "$HOME/.local/state/pixelvr/run.log"; do
     if [ -f "$old" ]; then mv -f "$old" "$logdir/run.log.old" 2>/dev/null || true; fi
@@ -35,6 +29,12 @@ done
 # (set -eu above: every tidy-up step must be allowed to fail, or the player never starts)
 rm -f "$HOME/pixelvr-run.log.old" "$HOME/.local/state/pixelvr/run.log.old" 2>/dev/null || true
 rmdir "$HOME/.local/state/pixelvr" 2>/dev/null || true
+# Logs from before this version could name private things (files, addresses, button presses):
+# start them over once (after the moves above, so old logs from the home folder go too).
+if [ ! -f "$logdir/.logs-v2" ]; then
+    rm -f "$logdir/run.log" "$logdir/run.log.old" 2>/dev/null || true
+    : > "$logdir/.logs-v2" 2>/dev/null || true
+fi
 # Start a fresh log once it passes 20 MB (the previous one is kept as run.log.old).
 if [ -f "$logdir/run.log" ] && [ "$(stat -c %s "$logdir/run.log" 2>/dev/null || echo 0)" -gt 20000000 ]; then
     mv -f "$logdir/run.log" "$logdir/run.log.old" || true

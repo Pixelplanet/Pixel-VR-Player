@@ -290,7 +290,7 @@ bool SettingsMenu::navigateBack() {
         return true;
     }
     section_ = p;
-    selected_ = from == 17 ? shortcutIdx_ : (from == kVaultMoveSection ? 4 : 0);
+    selected_ = from == 17 ? shortcutIdx_ : 0;
     if (from == kTextColorSection) selected_ = 1;  // back on the row the picker was opened from
     if (from == kAccentColorSection) selected_ = 2;
     if (from == 21) selected_ = 1;  // Files & Web: List View Columns, Shortcuts
@@ -298,7 +298,17 @@ bool SettingsMenu::navigateBack() {
     deleteArmedIdx_ = -1;
     vaultMoveArmed_ = false;
     refresh();
+    if (from == kVaultMoveSection) selectRowWithAction(Action::MoveVault);
     return true;
+}
+
+void SettingsMenu::selectRowWithAction(Action a) {
+    for (std::size_t i = 0; i < rows_.size(); ++i) {
+        if (rows_[i].action == a) {
+            selected_ = static_cast<int>(i);
+            return;
+        }
+    }
 }
 
 const std::string& SettingsMenu::status() const {
@@ -1280,8 +1290,9 @@ SettingsMenu::Action SettingsMenu::activate() {
             break;
         case Action::BackToVault:
             section_ = 4;
-            selected_ = 4;
+            selected_ = 0;
             refresh();
+            selectRowWithAction(Action::MoveVault);
             break;
         case Action::ToggleSwapEyes:
             swapEyes_ = !swapEyes_;

@@ -76,7 +76,13 @@ inline bool openVaultFormat(const std::string& path, AVFormatContext*& fmt, std:
     fmt->flags |= AVFMT_FLAG_CUSTOM_IO;
     // The original name's extension helps FFmpeg pick the container. Only the extension: FFmpeg
     // messages print this name, and the real one is a vault file name.
-    const std::string url = "file" + std::filesystem::path(holder->reader.name()).extension().string();
+    std::string ext = std::filesystem::path(holder->reader.name()).extension().string();
+    bool plain = ext.size() >= 2 && ext.size() <= 6;
+    for (std::size_t i = 1; plain && i < ext.size(); ++i) {
+        const char c = ext[i];
+        plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+    }
+    const std::string url = "file" + (plain ? ext : std::string());
     if (avformat_open_input(&fmt, url.c_str(), nullptr, nullptr) < 0) {
         fmt = nullptr;  // freed by avformat_open_input on failure
         holder.reset();
