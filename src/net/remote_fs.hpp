@@ -6,6 +6,7 @@
 // davs://host[:port]/path (https). Credentials come from SmbCredentialsManager,
 // matched by protocol, host and port.
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -75,5 +76,11 @@ void remoteForgetHostKey(const std::string& host, int port);
 
 bool remoteList(const std::string& uri, std::vector<RemoteEntry>& out, std::string& err);
 std::unique_ptr<RemoteFile> remoteOpen(const std::string& uri, std::string& err);
+// Deletes a file or folder (SFTP: everything in it, deepest first, symlinks removed and never
+// followed; WebDAV: one DELETE, the server removes what is inside). Blocks: run it off the frame
+// thread. `stop` (optional) ends it between items. Something gone meanwhile inside a folder counts
+// as deleted; the item itself gone is an error ("it is no longer there"). `isDir` only shapes the
+// WebDAV address (SFTP asks the server what the item is).
+bool remoteDelete(const std::string& uri, bool isDir, std::string& err, const std::atomic<bool>* stop = nullptr);
 
 }  // namespace pixelvr

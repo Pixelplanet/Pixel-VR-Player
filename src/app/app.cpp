@@ -5542,6 +5542,8 @@ void App::openActionMenu() {
                 actionMenu_.options.push_back("Move to Vault");
             }
             actionMenu_.options.push_back("Delete");
+        } else if (browser_.isRemoteDeleteTarget(*fe)) {
+            actionMenu_.options.push_back("Delete");  // a file / folder inside a network share
         }
         if (!fe->isNetwork) {
             actionMenu_.dividerBefore = static_cast<int>(actionMenu_.options.size());
@@ -5577,6 +5579,35 @@ void App::showNotice(const std::string& text, bool warn, bool priv, double secon
     hubNoticePrivate_ = priv;
     hubNoticeUntil_ = std::chrono::steady_clock::now() +
                    std::chrono::milliseconds(static_cast<long long>(seconds * 1000.0));
+}
+
+void App::deleteNetworkEntry(const std::string& path) {
+#ifdef PIXELVR_HAVE_FREETYPE
+    const Browser::Entry* fe = browser_.focused();
+    if (!fe || fe->path != path || !browser_.isRemoteDeleteTarget(*fe)) {
+        showNotice("The folder changed meanwhile: nothing was deleted", true);
+        return;
+    }
+    // A playing or paused file keeps its stream open on the share: stop it first (as Move asks).
+    for (int i = 0; i < VulkanRenderer::kMaxVideoSlots; ++i) {
+        if ((screens_[i].open || screens_[i].opening) && !screens_[i].path.empty() && pathIsUnder(screens_[i].path, path)) {
+            showNotice(fe->isDir ? "Stop the video first: a file in this folder is playing"
+                                 : "Stop the video first: it is playing",
+                       true);
+            return;
+        }
+    }
+    std::string why;
+    if (!browser_.startRemoteDelete(*fe, why)) {
+        showNotice(why, true);
+        return;
+    }
+    std::string name = fe->label;
+    while (!name.empty() && name.back() == '/') name.pop_back();
+    // Stays until the result replaces it (a big folder over the network can take a while).
+    showNotice("Deleting \"" + name + "\"...", false, VaultManager::isPrivatePath(path), 3600.0);
+    xr_.triggerHaptic(0, 0.050f, 0.0f, 0.7f);
+#endif
 }
 
 std::vector<std::string> App::sidecarPatterns() const {
@@ -7547,6 +7578,13 @@ int App::run() {
                     browser_.setOpen(false);
                 }
             }
+            {
+                // A network delete (Options > Delete on a share) ended: replaces its "Deleting" notice.
+                std::string msg;
+                bool ok = false;
+                bool priv = false;
+                if (browser_.takeRemoteDeleteResult(msg, ok, priv)) showNotice(msg, !ok, priv, ok ? 6.0 : 10.0);
+            }
             pollShareLogin();  // a folder that asks for a login; the result of Sign In
             updatePlugins();
             if (browser_.downloadActive()) {
@@ -8552,6 +8590,23 @@ int App::run() {
                                                     }
                                                 });
                                             textEntry_.enterLabel = "Rename";  // the key says what it does
+                                        }
+                                    } else if (opt == "Delete" && browser_.onNetwork()) {
+                                        // A file / folder on a network share: the same question; the
+                                        // answer deletes it in the background (deleteNetworkEntry).
+                                        if (!fe || fe->path != pendingActionPath_ || !browser_.isRemoteDeleteTarget(*fe)) {
+                                            actionMenu_.visible = false;
+                                            showNotice("The folder changed meanwhile: nothing was deleted", true);
+                                        } else if (browser_.remoteDeleteActive()) {
+                                            actionMenu_.visible = false;  // (asked before the question, not after)
+                                            showNotice("Wait until the other delete has finished", true);
+                                        } else {
+                                            const std::string delPath = fe->path;
+                                            askConfirm(fe->isDir ? "Delete Folder?" : "Delete File?",
+                                                       "\"" + fe->label + "\"" +
+                                                           (fe->isDir ? " and everything in it are deleted permanently."
+                                                                      : " is deleted permanently."),
+                                                       "Yes, Delete", [this, delPath] { deleteNetworkEntry(delPath); });
                                         }
                                     } else if (opt == "Delete") {
                                         pushMenuParent(menupage::Confirm);  // Cancel comes back to this menu

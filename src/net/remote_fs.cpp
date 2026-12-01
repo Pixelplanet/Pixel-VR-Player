@@ -4,6 +4,7 @@
 #include "util/logging.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cstdlib>
 #include <cstring>
@@ -346,6 +347,102 @@ bool sftpList(const RemoteUri& u, std::vector<RemoteEntry>& out, std::string& er
         }
         out = std::move(entries);
         return true;
+    }
+    return false;
+}
+
+// What an SFTP status code means for a delete, in words (never libssh's text: it can name the server).
+std::string sftpDeleteError(const std::shared_ptr<SshConn>& conn) {
+    switch (sftp_get_error(conn->sftp)) {
+        case SSH_FX_PERMISSION_DENIED:
+            return kRemotePermissionError;
+        case SSH_FX_NO_SUCH_FILE:
+        case SSH_FX_NO_SUCH_PATH:
+            return "it is no longer there";
+        case SSH_FX_FAILURE:
+            return "the server refused it (a folder that is not empty, or a read-only file)";
+        default:
+            return ssh_is_connected(conn->session) ? "the server refused it" : "the connection was lost";
+    }
+}
+
+// Deletes `path` (as sftpPath gives it) and, for a folder, everything in it first. Symlinks are
+// removed themselves, never followed: a link to a folder must not empty the folder it points to.
+// The connection's lock is taken per request, not across the tree (listings share the connection).
+// Something already gone inside the folder counts as deleted.
+bool sftpDeleteTree(const std::shared_ptr<SshConn>& conn, const std::string& path, int depth,
+                    const std::atomic<bool>* stop, std::string& err) {
+    if (stop && stop->load()) {
+        err = "stopped";
+        return false;
+    }
+    uint8_t type = 0;
+    {
+        std::lock_guard<std::mutex> lk(conn->mutex);
+        sftp_attributes a = sftp_lstat(conn->sftp, path.c_str());
+        if (!a) {
+            if (depth > 0 && sftp_get_error(conn->sftp) == SSH_FX_NO_SUCH_FILE) return true;
+            err = sftpDeleteError(conn);
+            return false;
+        }
+        type = a->type;
+        sftp_attributes_free(a);
+    }
+    if (type != SSH_FILEXFER_TYPE_DIRECTORY) {
+        std::lock_guard<std::mutex> lk(conn->mutex);
+        if (sftp_unlink(conn->sftp, path.c_str()) == 0) return true;
+        if (depth > 0 && sftp_get_error(conn->sftp) == SSH_FX_NO_SUCH_FILE) return true;
+        err = sftpDeleteError(conn);
+        return false;
+    }
+    if (depth >= kSftpDepth) {
+        err = "the folders are nested too deep";
+        return false;
+    }
+    const std::string base = path.back() == '/' ? path : path + "/";
+    std::vector<std::string> names;
+    {
+        std::lock_guard<std::mutex> lk(conn->mutex);
+        sftp_dir dir = sftp_opendir(conn->sftp, path.c_str());
+        if (!dir) {
+            err = sftpDeleteError(conn);
+            return false;
+        }
+        while (sftp_attributes a = sftp_readdir(conn->sftp, dir)) {
+            const std::string name = a->name ? a->name : "";
+            if (!name.empty() && name != "." && name != "..") names.push_back(name);
+            sftp_attributes_free(a);
+        }
+        const bool ok = sftp_dir_eof(dir) != 0;
+        sftp_closedir(dir);
+        if (!ok) {
+            err = sftpDeleteError(conn);
+            return false;
+        }
+    }
+    for (const std::string& name : names) {
+        if (!sftpDeleteTree(conn, base + name, depth + 1, stop, err)) return false;
+    }
+    std::lock_guard<std::mutex> lk(conn->mutex);
+    if (sftp_rmdir(conn->sftp, path.c_str()) == 0) return true;
+    err = sftpDeleteError(conn);
+    return false;
+}
+
+bool sftpDelete(const RemoteUri& u, const std::atomic<bool>* stop, std::string& err) {
+    const std::string path = sftpPath(u.path);
+    // Never the home folder or the server's root itself (only rows inside a share get here).
+    if (path.empty() || path == "." || path == "/" || path == "~") {
+        err = "not a file or folder";
+        return false;
+    }
+    const SmbShare cred = credentialsFor(u);
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        auto conn = cachedConn(u, cred, attempt > 0, err);
+        if (!conn) return false;
+        if (sftpDeleteTree(conn, path, 0, stop, err)) return true;
+        // A dropped cached connection: once more on a new one (what was deleted stays deleted).
+        if (attempt > 0 || ssh_is_connected(conn->session)) return false;
     }
     return false;
 }
@@ -717,6 +814,60 @@ bool davList(const RemoteUri& u, std::vector<RemoteEntry>& out, std::string& err
     return true;
 }
 
+// A stop request ends a running DELETE (curl calls this about once a second, also while waiting).
+int davStopCheck(void* ud, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
+    const auto* stop = static_cast<const std::atomic<bool>*>(ud);
+    return (stop && stop->load()) ? 1 : 0;
+}
+
+// One DELETE on the item's address: the server removes a folder with everything in it.
+bool davDelete(const RemoteUri& u, bool isDir, const std::atomic<bool>* stop, std::string& err) {
+    curlInitOnce();
+    std::string path = u.path;
+    while (path.size() > 1 && path.back() == '/') path.pop_back();
+    if (path.empty() || path == "/") {
+        err = "not a file or folder";
+        return false;
+    }
+    if (isDir) path += '/';  // a collection's address ends with a slash
+    const SmbShare cred = credentialsFor(u);
+    auto h = davHandle(u, cred);
+    Collected col;
+    col.limit = 64 << 10;  // (only an error page or a 207 report comes back)
+    long code = 0;
+    CURLcode rc;
+    {
+        std::lock_guard<std::mutex> lk(h->mutex);
+        davPrepare(h->curl, u, cred, path, col);
+        curl_easy_setopt(h->curl, CURLOPT_CUSTOMREQUEST, "DELETE");
+        // A big folder can take the server a while before it answers at all: no low-speed abort.
+        curl_easy_setopt(h->curl, CURLOPT_LOW_SPEED_LIMIT, 0L);
+        curl_easy_setopt(h->curl, CURLOPT_LOW_SPEED_TIME, 0L);
+        curl_easy_setopt(h->curl, CURLOPT_TIMEOUT, 600L);
+        if (stop) {
+            curl_easy_setopt(h->curl, CURLOPT_XFERINFOFUNCTION, davStopCheck);
+            curl_easy_setopt(h->curl, CURLOPT_XFERINFODATA, const_cast<std::atomic<bool>*>(stop));
+            curl_easy_setopt(h->curl, CURLOPT_NOPROGRESS, 0L);
+        }
+        rc = curl_easy_perform(h->curl);
+        curl_easy_getinfo(h->curl, CURLINFO_RESPONSE_CODE, &code);
+    }
+    const bool answered = rc == CURLE_OK || rc == CURLE_WRITE_ERROR;
+    if (answered && (code == 200 || code == 202 || code == 204)) return true;
+    if (rc == CURLE_ABORTED_BY_CALLBACK) {
+        err = "stopped";
+        return false;
+    }
+    // (A 403 is not noted as a refused login: listing worked with it, only this item may not go.)
+    if (answered && code == 403) err = kRemotePermissionError;
+    else if (answered && code == 207) err = "some items in it could not be deleted";
+    else if (answered && code == 423) err = "it is locked on the server";
+    else if (answered && code == 405) err = "the server does not allow deleting it";
+    else if (answered && code == 404) err = "it is no longer there";
+    else err = httpError(code, rc, nullptr);
+    return false;
+}
+
 class DavFile : public RemoteFile {
 public:
     bool open(const RemoteUri& u, std::string& err) {
@@ -938,6 +1089,36 @@ std::unique_ptr<RemoteFile> remoteOpen(const std::string& uri, std::string& err)
     std::unique_ptr<RemoteFile> f = openServer(uri, err);
     noteAccess(uri, f != nullptr, err);
     return f;
+}
+
+bool remoteDelete(const std::string& uri, bool isDir, std::string& err, const std::atomic<bool>* stop) {
+    // No try with a login known to be missing or refused there (as remoteList).
+    if (SmbCredentialsManager::instance().loginBlocked(uri)) {
+        err = kRemoteLoginError;
+        return false;
+    }
+    RemoteUri u;
+    if (!parseRemoteUri(uri, u) || !u.url.empty()) {
+        err = "not a network address";
+        return false;
+    }
+    if (u.protocol == "sftp") {
+#ifdef PIXELVR_HAVE_LIBSSH
+        return sftpDelete(u, stop, err);
+#else
+        (void)stop;
+        err = "SFTP support not built";
+        return false;
+#endif
+    }
+#ifdef PIXELVR_HAVE_CURL
+    return davDelete(u, isDir, stop, err);
+#else
+    (void)isDir;
+    (void)stop;
+    err = "WebDAV support not built";
+    return false;
+#endif
 }
 
 namespace {

@@ -27,6 +27,9 @@ public:
         long long size = 0;       // bytes (0 if unknown)
         std::string previewPath;  // video file inside folder or self (for thumbnail)
         long long mtime = 0;      // last-modified time (seconds, for sorting)
+        // A file or folder inside a network share (not a workgroup, server or share itself): the
+        // only network rows Delete may offer.
+        bool inShare = false;
     };
     // Listing order within folders and files: 0 = name, 1 = newest first,
     // 2 = largest first; reversed gives Z-A, oldest first, smallest first.
@@ -96,6 +99,15 @@ public:
     // itself, files still being written).
     bool isFileActionTarget(const Entry& e) const;
     bool deleteFocused(std::string& deletedName);
+    // Network shares (SMB, SFTP, WebDAV): a file or folder inside a share that Delete may act on.
+    bool isRemoteDeleteTarget(const Entry& e) const;
+    // Deletes `e` (folders with everything in them) on a thread of its own: the network can be
+    // slow. False with `why` when it can't start (one at a time; not a download's source).
+    bool startRemoteDelete(const Entry& e, std::string& why);
+    bool remoteDeleteActive() const { return rdActive_.load(); }
+    // A finished network delete, once: what to tell the user, whether it worked, and whether that
+    // text is private (a vault share: the notice goes when the vault locks).
+    bool takeRemoteDeleteResult(std::string& message, bool& ok, bool& priv);
     // After a move: bookmarks follow the file / folder; into the vault they are dropped (a public
     // bookmark must not keep a name that is now private).
     void retargetBookmarks(const std::string& from, const std::string& to);
@@ -396,6 +408,21 @@ private:
     std::thread measureThread_;
     std::atomic<bool> measuring_{false};
     std::atomic<long long> measuredSize_{0};
+    // Network delete (background): one at a time; poll() picks up its end.
+    std::thread rdThread_;
+    std::atomic<bool> rdActive_{false};
+    std::atomic<bool> rdDone_{false};
+    std::atomic<bool> rdAbort_{false};  // the browser is going away: stop between items
+    std::mutex rdMutex_;                // guards rdError_ / rdOk_ (written by the thread)
+    bool rdOk_ = false;
+    std::string rdError_;
+    std::string rdUri_;
+    std::string rdName_;
+    std::string rdParent_;  // the folder it was deleted from (rescanned when still shown)
+    bool rdHasResult_ = false;
+    bool rdResultOk_ = false;
+    bool rdResultPriv_ = false;
+    std::string rdResult_;
     double dlSpeed_ = 0.0;             // EMA bytes/sec for the status readout
     long long speedBytes_ = 0;
     std::chrono::steady_clock::time_point speedTime_{};

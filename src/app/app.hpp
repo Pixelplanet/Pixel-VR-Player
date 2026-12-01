@@ -327,6 +327,9 @@ private:
     bool confirmEditorDelete_ = false;  // the same confirmation, opened from the share editor's Delete
     bool confirmShareDelete_ = false;  // the delete confirmation (page 2) is for a saved network share
     void deleteShareEntry(const std::string& path);  // removes a saved share and its login
+    // Options > Delete on a file / folder inside a network share, after its question: checked again
+    // (still that row, nothing playing from it), then deleted by the browser in the background.
+    void deleteNetworkEntry(const std::string& path);
     std::chrono::steady_clock::time_point smbDeleteArmedUntil_{};  // share editor: Delete asks once more
     bool vaultCardSeen_ = false;     // the SD card with the vault was in while unlocked
 
