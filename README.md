@@ -71,7 +71,7 @@ Prefer not to type anything? Choose one of these:
 > **Right-click in Desktop Mode = press the thumbstick down (click it).**
 >
 > The `PixelVRPlayer` folder on the Desktop is only the installer: the app lives in `~/PixelVRPlayer`, so you can delete the Desktop folder afterwards.
-> The install log is `~/pixelvr-install.log`.
+> The install log is `~/PixelVRPlayer/logs/install.log`.
 
 ### Option B: USB Drive / MicroSD Card (No typing & No Dev Mode needed)
 
@@ -112,7 +112,7 @@ outside the install directory and are kept intact.
 **Offline install:** download `pixelvr-linux-arm64.tar.gz` from the
 [Releases](https://github.com/Pixelplanet/Pixel-VR-Player/releases) page, copy it to the headset, extract it and run
 `./install.sh` from the extracted folder — or use `run.sh` directly. The app logs
-to `~/pixelvr-run.log`.
+to `~/PixelVRPlayer/logs/run.log`.
 
 Requirements: the SteamVR OpenXR runtime (SteamOS), Vulkan, and FFmpeg with the
 V4L2 M2M decoders. For zero-copy dma-buf decoding, build the patched FFmpeg into
@@ -465,6 +465,11 @@ Requirements and tips:
 - `PIXELVR_FORCE_SW=1` forces software decode (useful for debugging).
   `PIXELVR_AV1_SW=1` decodes only AV1 in software, `PIXELVR_AV1_10BIT_SW=1` only 10-bit AV1.
 - `PIXELVR_LOG=debug` raises log verbosity.
+- The log names no files, folders, addresses or titles, and says nothing about the vault. To include
+  names for debugging, turn on Settings > Playback & Tracks > Detailed Logs, or set
+  `PIXELVR_LOG_DETAILED=1`. Turn it off again before sharing a log.
+- `PIXELVR_FLAT_MSAA=1` brings back edge smoothing in flat mode, and `PIXELVR_RESOLVE_HALF=0` always
+  converts videos at full size. Power Saving (both off) is the default.
 
 ## License & Acknowledgements
 
