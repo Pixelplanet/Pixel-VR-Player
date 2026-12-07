@@ -13,6 +13,10 @@ share logins change.
 Exit code: 0 = no check failed; otherwise the number of failed checks (2 = the harness itself could not run).
 `KNOWN` lines (understood, left alone on purpose) and `INFO` lines (documented behaviour) do not count.
 
+The servers listen on loopback addresses only (Samba on `lo`, sshd and Apache on 127.0.0.3-5). The test
+user has a fixed password that is in this repository, so it has no shell (SFTP only, no tunnels) and the
+servers should only run while a test does (`run.sh` stops them; `--keep` leaves them).
+
 Needs Debian / Ubuntu, `sudo` without a password (or root: the servers switch to the test user per login),
 and loopback networking. `setup.sh` installs `samba smbclient openssh-server apache2 apache2-utils ffmpeg`
 (and `tools/pool/setup.sh` does the player's own build dependencies). Nothing under `/etc` is changed; the
@@ -29,16 +33,18 @@ only system change is one unix user, `pvrtester` (removed by `servers.sh clean`)
 | `run.sh` | setup, build, servers, tree, test, stop. |
 | `common.sh` | addresses, ports, user, password (all can be overridden with `NT_*` variables). |
 
-Servers and shares: SMB `guest` (anonymous, public), `secure` (user + password), `locked` (read-only share);
-SFTP and WebDAV (user + password). The password is awkward on purpose: `P@ss w0rd:#%20&"é\'x`.
+Servers and shares: SMB `guest` (anonymous, public), `secure` (user + password), `locked` (read-only share),
+`Filme & Mehr ü` (a share name with spaces, `&` and a non-ASCII letter); SFTP and WebDAV (user + password). The password is awkward on purpose: `P@ss w0rd:#%20&"é\'x`.
 The player side runs with a scratch `HOME` (`$NT_DIR/home-run`): shares, `smb_shares.json` and `known_hosts`
 are written there; a real user's files are never touched. Proxy variables are cleared (all traffic is loopback).
 
 ## The test tree
 
 Same on every server: folders and files with fixed modification dates (`touch -d`) and sizes from 5 bytes
-up; names with a space, `#`, `%` (also a literal `%20`), `'`, `(1995)`, `&`, `é ü 日本`, a leading dot (hidden)
-and a 210-character one; 4 nested levels (`deep/a/b/c/d/`), an empty folder, a folder with a `Subs` folder,
+up; names with a space, `#`, `%` (also a literal `%20`), `'`, `(1995)`, `&`, `é ü 日本`, a decomposed `é`
+(macOS style), `;`, `"`, `*`, `?`, `[ ] { } $ ~ @` and a backtick, a leading dot (hidden) and a 210-character
+one (the names with `" * ? < > | :` are not testable over SMB: Samba, like Windows, shows them as 8.3 names);
+300 files in one folder (listing time); 4 nested levels (`deep/a/b/c/d/`), an empty folder, a folder with a `Subs` folder,
 two folders with the same date (tie order), `Link Holder` with a symlink to a folder and one to a file
 (SMB and SFTP; not on WebDAV), `Locked (root owned)` (the test user may read it, not delete from it), and
 three 3-second 320x240 videos made by ffmpeg: h264 mp4, hevc mkv, and an mp4 with its index at the end.
@@ -63,7 +69,7 @@ Each test derives its expectations by walking the served copy on disk, so adding
   a missing file fails cleanly; no `.part` left over.
 - **robust**: `openRemoteMedia` reads (straight and 46 random seeks) equal the file; unreachable servers and
   missing folders give a message at once and never a sign-in question; play + browse + folder download at
-  the same time (libsmbclient is shared between them).
+  the same time (libsmbclient is shared between them); the folder size shown before a download (SMB).
 - **delete**: a file; odd names (each removes exactly that file); folders with odd names; a nested folder with
   hidden files and folders; no permission (folder and file; the message, nothing blocked, no sign-in asked);
   the read-only share; SFTP symlinks are never followed; refused while a download of it is queued; a
@@ -96,9 +102,10 @@ Each test derives its expectations by walking the served copy on disk, so adding
 
 ## Run times (x86_64 sandbox, 6 cores)
 
-First run on a bare box: apt ~2 min + player build ~1 min. After that `run.sh` takes ~90 s: login 15 s (the
-sign-in checks wait for the servers' logs), listing 2 s, sort < 1 s, play 47 s (3-second videos decode in
-real time, 4 servers x 12 opens), download 3 s, robust 8 s, delete 3 s, logs 6 s.
+First run on a bare box: apt ~2 min + player build ~1 min. After that `run.sh` takes ~2 min (130 s): login 15 s
+(failed sign-ins are slow, and each check waits for the servers' logs), listing 2 s, sort < 1 s, play ~80 s
+(3-second videos decode in real time: 5 shares x 25 opens), download 5 s, robust 8 s, delete 4 s, logs 6 s.
+`--only` / `--targets` run a part in seconds.
 
 ## Debugging a failure
 

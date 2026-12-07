@@ -17,7 +17,7 @@ pid_alive() { [[ -s "$1" ]] && "${NT_SUDO[@]}" kill -0 "$(cat "$1")" 2>/dev/null
 
 make_user() {
   if ! id "$NT_USER" >/dev/null 2>&1; then
-    nt_log "creating unix user $NT_USER (no home, no real shell needed)"
+    nt_log "creating unix user $NT_USER (no home, no shell: it can only do SFTP and SMB)"
     "${NT_SUDO[@]}" useradd --system --no-create-home --home-dir /nonexistent --shell /bin/sh "$NT_USER"
   fi
   # A password for sshd (PAM). --system users have none until this is run.
@@ -95,7 +95,12 @@ UsePAM yes
 AllowUsers $NT_USER
 StrictModes no
 LogLevel VERBOSE
-Subsystem sftp /usr/lib/openssh/sftp-server
+Subsystem sftp internal-sftp
+# The account has a fixed, public password: SFTP only, no shell, no tunnels.
+ForceCommand internal-sftp
+PermitTTY no
+AllowTcpForwarding no
+X11Forwarding no
 CFG
 
   htpasswd -bc "$CONF/htpasswd" "$NT_USER" "$NT_PASS" >/dev/null 2>&1

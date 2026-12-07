@@ -401,17 +401,24 @@ void loginTests(const Target& t) {
     check(rows(b).empty(), tag + "an asking folder lists nothing");
 
     // Cancel in the sign-in dialog: one step back to the folder the browser came from, without a second question.
-    {
+    const Target* comeFrom = nullptr;  // a share that needs no login to come from
+    for (const Target& o : gTargets) {
+        if (!o.needsLogin && !comeFrom) comeFrom = &o;
+    }
+    if (comeFrom == nullptr) {
+        skip(tag + "Cancel in the sign-in goes back one folder", "no share without a login in this run (--targets)");
+    } else {
         Browser c;
-        navigate(c, target("smb-guest").root);
+        navigate(c, comeFrom->root);
         navigate(c, t.root);
         Browser::LoginNeed n2;
         const bool first = c.takeLoginNeed(n2);
         const unsigned serial = c.scanSerial();
         c.leaveLoginFolder();
         pumpUntil(c, [&] { return c.scanSerial() != serial && !c.isScanning(); }, 30);
-        check(first && c.currentLocation() == target("smb-guest").root && !c.takeLoginNeed(n2) && !rows(c).empty(),
-              tag + "Cancel in the sign-in goes back one folder and does not ask again", "first=" + std::to_string(first) + " loc=" + c.currentLocation() + " status=" + c.status() + " rows=" + std::to_string(rows(c).size()));
+        check(first && c.currentLocation() == comeFrom->root && !c.takeLoginNeed(n2) && !rows(c).empty(),
+              tag + "Cancel in the sign-in goes back one folder and does not ask again",
+              "first=" + std::to_string(first) + " loc=" + c.currentLocation() + " status=" + c.status() + " rows=" + std::to_string(rows(c).size()));
     }
 
     // (b) A share saved with a user name and no password (saving off): asks before anything is sent,

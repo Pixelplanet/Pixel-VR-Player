@@ -49,7 +49,8 @@ step "servers and test tree"
 "$HERE/make_tree.sh" || { echo "[nettest] test tree failed" >&2; exit 2; }
 
 step "net_test"
-"$NT_BUILD/bin/net_test" --conf "$NT_DIR/conf/nettest.conf" "${pass[@]}"
+# (A hang anywhere ends the run after NT_TIMEOUT seconds: exit code 124.)
+timeout "${NT_TIMEOUT:-1800}" "$NT_BUILD/bin/net_test" --conf "$NT_DIR/conf/nettest.conf" "${pass[@]}"
 rc=$?
 echo
 echo "[nettest] done in $((SECONDS - start)) s, exit code $rc (player log of the run: $NT_DIR/player-default.log)"

@@ -26,3 +26,7 @@
 Not run (need real files, servers or hardware): `remote_fs_test`, `smb_login_test` (network shares),
 `letterbox_test`, `fs3d_test` (media files), `plugin_host_test`, `plugin_pentest`.
 The test media needs the `ffmpeg` CLI (`sudo apt-get install ffmpeg`), which setup.sh does not install.
+
+## Network tests
+`tools/nettest/run.sh` starts private Samba / SFTP / WebDAV servers in the sandbox and runs the player's network
+code against them (about 570 checks, ~2 min); see tools/nettest/README.md. It needs `sudo` for the servers.
