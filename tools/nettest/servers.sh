@@ -158,9 +158,10 @@ start_all() {
   # The data directories must exist before the servers read their configs.
   for d in smb-guest smb-secure smb-locked sftp dav; do mkdir -p "$DATA/$d"; done
 
+  # (The Samba password is set every time, also when smbd runs already: a changed NT_PASS applies live.)
+  printf '%s\n%s\n' "$NT_PASS" "$NT_PASS" | "${NT_SUDO[@]}" smbpasswd -c "$CONF/smb.conf" -a -s "$NT_USER" >/dev/null
   if ! pid_alive "$NT_DIR/samba/pid/smbd.pid" || ! port_open "$NT_SMB_HOST" "$SMB_PORT"; then
     "${NT_SUDO[@]}" rm -f "$LOGS/smbd.log"
-    printf '%s\n%s\n' "$NT_PASS" "$NT_PASS" | "${NT_SUDO[@]}" smbpasswd -c "$CONF/smb.conf" -a -s "$NT_USER" >/dev/null
     "${NT_SUDO[@]}" smbd -D -s "$CONF/smb.conf"
   fi
   if ! pid_alive "$RUN/sshd.pid" || ! port_open "$NT_SSH_HOST" "$NT_SSH_PORT"; then

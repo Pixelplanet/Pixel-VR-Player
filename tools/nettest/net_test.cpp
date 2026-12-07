@@ -252,7 +252,7 @@ const Target& target(const std::string& id) {
     for (const Target& t : gTargets) {
         if (t.id == id) return t;
     }
-    std::fprintf(stderr, "no target %s\n", id.c_str());
+    std::printf("net_test: no target %s (left out by --targets?)\n", id.c_str());  // (stderr is the player's log)
     std::exit(2);
 }
 void makeTargets() {
@@ -376,6 +376,20 @@ void loginTests(const Target& t) {
     check(asked && !need.refused && contains(b.status(), "needs a user name and password"),
           tag + "no login saved: the folder asks for one", "status: " + b.status());
     check(rows(b).empty(), tag + "an asking folder lists nothing");
+
+    // Cancel in the sign-in dialog: one step back to the folder the browser came from, without a second question.
+    {
+        Browser c;
+        navigate(c, target("smb-guest").root);
+        navigate(c, t.root);
+        Browser::LoginNeed n2;
+        const bool first = c.takeLoginNeed(n2);
+        const unsigned serial = c.scanSerial();
+        c.leaveLoginFolder();
+        pumpUntil(c, [&] { return c.scanSerial() != serial && !c.isScanning(); }, 30);
+        check(first && c.currentLocation() == target("smb-guest").root && !c.takeLoginNeed(n2) && !rows(c).empty(),
+              tag + "Cancel in the sign-in goes back one folder and does not ask again", "first=" + std::to_string(first) + " loc=" + c.currentLocation() + " status=" + c.status() + " rows=" + std::to_string(rows(c).size()));
+    }
 
     // (b) A share saved with a user name and no password (saving off): asks before anything is sent,
     //     except SFTP, which may sign in with a key (the server is tried).
@@ -841,7 +855,7 @@ void downloadTests(const Target& t) {
     for (const Node& n : readLocal(t.dir)) {
         if (n.name.rfind("very long name", 0) == 0) long210 = n.name;
     }
-    for (const std::string& name : {std::string("plain.mp4"), std::string("100% done.mp4"), std::string("日本語.mp4"),
+    for (const std::string& name : {std::string("plain.mp4"), std::string("100% done.mp4"), std::string("percent%20sign.mp4"), std::string("日本語.mp4"),
                                     std::string("Tom & Jerry.mkv"), std::string("pad-30k.bin"), long210}) {
         std::string why;
         const bool ok = download(b, t.base + "/" + name, name, false, why);
@@ -1095,8 +1109,15 @@ void deleteTests(const Target& t) {
         const bool holderGone = !fs::exists(fs::symlink_status(t.dir / "Link Holder"));
         const int left = count();
         std::string left2;
-        for (const Node& n : readLocal(t.dir / "Link Holder")) left2 += (left2.empty() ? "" : ", ") + n.name + (n.link ? " (link)" : "");
-        if (left2.empty()) left2 = "nothing";
+        {
+            std::error_code lec;
+            for (fs::directory_iterator it(t.dir / "Link Holder", lec), end; !lec && it != end; it.increment(lec)) {
+                const bool link = fs::is_symlink(it->symlink_status());
+                left2 += (left2.empty() ? "" : ", ") + it->path().filename().string() + (link ? (fs::exists(it->path()) ? " (link)" : " (link, now dangling)") : "");
+            }
+            if (left2.empty()) left2 = "nothing";
+            left2 += fs::exists(t.dir / "Link Target Dir") ? "; 'Link Target Dir' itself still exists" : "; 'Link Target Dir' itself is gone";
+        }
         if (t.proto == "sftp") {
             check(d.ok && holderGone && left == 3 && fs::exists(t.dir / "notes.txt") && notesBefore,
                   tag + "a symlink to a folder is removed, never followed: the folder it points to is intact", d.msg + "; target files left: " + std::to_string(left) + "/3");
@@ -1351,7 +1372,7 @@ int main(int argc, char** argv) {
 
     const auto t0 = Clock::now();
     std::printf("net_test: SMB %s, SFTP %s:%d, WebDAV %s:%d, tree %s\n", C.smbHost.c_str(), C.sshHost.c_str(), C.sshPort, C.davHost.c_str(), C.davPort,
-                target("sftp").dir.parent_path().string().c_str());
+                (C.dir + "/data").c_str());
 
     auto want = [&](const char* name) { return only.empty() || only.count(name) != 0; };
     auto section = [&](const char* name, const char* title, const std::function<void()>& body) {

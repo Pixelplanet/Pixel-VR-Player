@@ -19,7 +19,9 @@ NT_DAV_PORT="${NT_DAV_PORT:-8080}"
 
 # The test account: a real unix user (sshd and smbd map logins to one), made up for the test.
 NT_USER="${NT_USER:-pvrtester}"
-NT_PASS="${NT_PASS:-Sw0rdfish-Test-42}"
+# (Awkward on purpose: a space, a colon, # % & quotes, a non-ASCII letter. Passwords like that travel
+# through URLs, auth files and HTTP headers in the player.)
+NT_PASS="${NT_PASS:-P@ss w0rd:#%20&\"é\'x}"
 
 NT_BUILD="${NT_BUILD:-$NT_ROOT/build-pool}"
 
