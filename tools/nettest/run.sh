@@ -39,31 +39,31 @@ step() { printf '\n[nettest] == %s ==\n' "$*"; }
 step "setup"
 # The player's own build dependencies first (cmake, ninja, libsmbclient-dev, libssh-dev, FFmpeg dev ...).
 if ! command -v cmake >/dev/null || ! command -v ninja >/dev/null || ! pkg-config --exists smbclient libssh 2>/dev/null; then
-  "$NT_ROOT/tools/pool/setup.sh" || { echo "[nettest] tools/pool/setup.sh failed" >&2; exit 2; }
+  "$NT_ROOT/tools/pool/setup.sh" || { echo "[nettest] tools/pool/setup.sh failed" >&2; exit 100; }
 fi
-"$HERE/setup.sh" || { echo "[nettest] setup failed" >&2; exit 2; }
+"$HERE/setup.sh" || { echo "[nettest] setup failed" >&2; exit 100; }
 
 if ((build)); then
   step "build"
   if [[ -n "$san" ]]; then
     [[ -f "$NT_BUILD/CMakeCache.txt" ]] || cmake -S "$NT_ROOT" -B "$NT_BUILD" -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
       -DPIXELVR_BUILD_TOOLS=ON -DCMAKE_CXX_FLAGS="$sanflags -fno-omit-frame-pointer" -DCMAKE_EXE_LINKER_FLAGS="$sanflags" >/dev/null &&
-      cmake --build "$NT_BUILD" --target net_test || { echo "[nettest] sanitizer build failed" >&2; exit 2; }
+      cmake --build "$NT_BUILD" --target net_test || { echo "[nettest] sanitizer build failed" >&2; exit 100; }
   elif [[ -f "$NT_BUILD/CMakeCache.txt" ]]; then
     cmake -S "$NT_ROOT" -B "$NT_BUILD" -DPIXELVR_BUILD_TOOLS=ON >/dev/null &&
-      cmake --build "$NT_BUILD" --target net_test || { echo "[nettest] build failed" >&2; exit 2; }
+      cmake --build "$NT_BUILD" --target net_test || { echo "[nettest] build failed" >&2; exit 100; }
   else
-    "$NT_ROOT/tools/pool/build.sh" || { echo "[nettest] build failed" >&2; exit 2; }
+    "$NT_ROOT/tools/pool/build.sh" || { echo "[nettest] build failed" >&2; exit 100; }
   fi
 fi
-[[ -x "$NT_BUILD/bin/net_test" ]] || { echo "[nettest] $NT_BUILD/bin/net_test is missing" >&2; exit 2; }
+[[ -x "$NT_BUILD/bin/net_test" ]] || { echo "[nettest] $NT_BUILD/bin/net_test is missing" >&2; exit 100; }
 
 cleanup() { if ((keep)); then nt_log "servers left running (servers.sh stop to end them)"; else "$HERE/servers.sh" stop || true; fi; }
 trap cleanup EXIT
 
 step "servers and test tree"
-"$HERE/servers.sh" start || { echo "[nettest] servers did not start" >&2; exit 2; }
-"$HERE/make_tree.sh" || { echo "[nettest] test tree failed" >&2; exit 2; }
+"$HERE/servers.sh" start || { echo "[nettest] servers did not start" >&2; exit 100; }
+"$HERE/make_tree.sh" || { echo "[nettest] test tree failed" >&2; exit 100; }
 
 step "net_test"
 # (A hang anywhere ends the run after NT_TIMEOUT seconds: exit code 124.)

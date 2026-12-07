@@ -6,7 +6,7 @@
 //   net_test --probe [--conf <file>]    a short sweep only, for the log check with PIXELVR_LOG_DETAILED=1
 //
 // One line per check: PASS / FAIL / SKIP / KNOWN / INFO, then a summary. Exit code = number of FAILs
-// (255 at most). KNOWN is a check that fails because of something that is understood and left alone on
+// (99 at most; 100 = the harness could not run). KNOWN is a check that fails because of something that is understood and left alone on
 // purpose (see tools/nettest/README.md); INFO records behaviour that is documented, not judged.
 //
 // The program calls the classes the way App does: shares are saved like the share editor does, a login
@@ -275,7 +275,7 @@ const Target& target(const std::string& id) {
         if (t.id == id) return t;
     }
     std::printf("net_test: no target %s (left out by --targets?)\n", id.c_str());  // (stderr is the player's log)
-    std::exit(2);
+    std::exit(100);
 }
 void makeTargets() {
     const fs::path data = fs::path(C.dir) / "data";
@@ -616,12 +616,7 @@ void listingTests(const Target& t) {
     verdict("inshare", "rows are marked as inside a share");
     verdict("extra", "nothing extra is listed");
     const bool hiddenOk = !P.by.count("hidden");
-    if (t.proto == "smb") {
-        known(hiddenOk, tag + "files and folders starting with a dot are skipped (as for local, SFTP and WebDAV)",
-              "SMB lists dot files: scanSmbInto has no check for them");
-    } else {
-        check(hiddenOk, tag + "files and folders starting with a dot are skipped", hiddenOk ? scope : join(P.by["hidden"]));
-    }
+    check(hiddenOk, tag + "files and folders starting with a dot are skipped", hiddenOk ? scope : join(P.by["hidden"]));
     // Entering folders the way the UI does (activate on a row, then the up row).
     {
         Browser n;
@@ -958,6 +953,48 @@ void downloadTests(const Target& t) {
         const bool ok = download(b, t.base + "/plain.mp4", "plain.mp4", false, why);
         check(ok && sameFile(out / "plain.mp4", t.dir / "plain.mp4"), tag + "downloading a file that is already there still ends well", why);
     }
+}
+
+// A server that lists a name with ';' and a line break, then "!touch <marker> #": smbclient reads its
+// commands line by line and would run the "!" line as a local shell command. The player must not
+// pass such a name on (make_tree.sh creates the files, the "hostile" share lists them as they are).
+void hostileNameTests() {
+    const std::string tag = "download/hostile: ";
+    const std::string base = "smb://" + C.smbHost + "/hostile";
+    const fs::path marker = fs::current_path() / "nt-pwned-marker";  // (the name's "!touch nt-pwned-marker #")
+    const fs::path out = fs::path(C.dir) / "downloads" / "hostile";
+    std::error_code ec;
+    fs::remove_all(out, ec);
+    fs::create_directories(out, ec);
+    fs::remove(marker, ec);
+    Browser b;
+    b.setDownloadDir(out.string());
+    navigate(b, base);
+    std::string evil;
+    bool fine = false;
+    for (const Browser::Entry& e : rows(b)) {
+        if (e.label.find('\n') != std::string::npos) evil = e.label;
+        if (e.label == "fine.txt") fine = true;
+    }
+    check(fine, tag + "the share lists (fine.txt)", b.status());
+    if (evil.empty()) {
+        skip(tag + "a name with a line break is not downloaded and runs nothing", "this Samba shows no raw name with a line break");
+        return;
+    }
+    std::string why;
+    const bool ok = download(b, base + "/" + evil, evil, false, why);
+    check(!ok && !fs::exists(marker), tag + "a file named \"x;<line break>!command #\": not downloaded, no command runs", why);
+    const bool okDir = download(b, base + "/Folder", "Folder", true, why);
+    (void)okDir;
+    check(!fs::exists(marker), tag + "a folder holding such a file: no command runs");
+    bool leftover = false;
+    for (const auto& de : fs::recursive_directory_iterator(out, ec)) {
+        if (de.path().filename().string().find('\n') != std::string::npos) leftover = true;
+    }
+    check(!leftover, tag + "nothing with that name is left in the download folder");
+    std::string why2;
+    const bool ok2 = download(b, base + "/fine.txt", "fine.txt", false, why2);
+    check(ok2 && fs::exists(out / "fine.txt"), tag + "a normal file in the same share still downloads", why2);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1418,13 +1455,13 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(argv[i], "--probe")) probe = true;
         else {
             std::fprintf(stderr, "usage: net_test [--conf <file>] [--only login,list,sort,play,download,robust,delete,logs] [--probe]\n");
-            return 2;
+            return 100;
         }
     }
     if (confFile.empty()) confFile = std::string(std::getenv("NT_DIR") ? std::getenv("NT_DIR") : "/tmp/pvr-nettest") + "/conf/nettest.conf";
     if (!loadConf(confFile)) {
         std::fprintf(stderr, "net_test: cannot read %s (run tools/nettest/servers.sh start first)\n", confFile.c_str());
-        return 2;
+        return 100;
     }
     makeTargets();
     if (!targets.empty() && !probe) {
@@ -1500,7 +1537,10 @@ int main(int argc, char** argv) {
     });
     section("sort", "sorting", [&] { for (const char* id : four) sortTests(target(id)); });
     section("play", "playback", [&] { for (const char* id : five) playTests(target(id)); });
-    section("download", "downloads", [&] { for (const char* id : five) downloadTests(target(id)); });
+    section("download", "downloads", [&] {
+        for (const char* id : five) downloadTests(target(id));
+        if (have("smb-guest")) hostileNameTests();
+    });
     section("robust", "reading, failures, everything at once", [&] {
         for (const char* id : four) rangeReadTests(target(id));
         if (have("smb-secure") && have("sftp") && have("dav")) failureTests();
@@ -1524,5 +1564,5 @@ int main(int argc, char** argv) {
     });
 
     std::printf("\n== summary: %d passed, %d failed, %d known, %d skipped, %d info (%.0f s) ==\n", gPass, gFail, gKnown, gSkip, gInfo, since(t0));
-    return gFail > 255 ? 255 : gFail;
+    return gFail > 99 ? 99 : gFail;
 }

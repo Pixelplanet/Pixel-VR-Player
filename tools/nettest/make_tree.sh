@@ -167,6 +167,17 @@ publish smb-guest public
 publish smb-secure
 publish smb-locked
 publish smb-odd public   # (served as the share "Filme & Mehr ü")
+# A share with a hostile name: ';' and a line break, then a line that smbclient would run locally ('!').
+# (Not part of the master tree: only the "hostile" share has it. The marker file nt-pwned-marker, in the
+# directory net_test runs in, must never appear.)
+HOSTILE="$DATA/smb-hostile"
+"${NT_SUDO[@]}" rm -rf "$HOSTILE"
+"${NT_SUDO[@]}" mkdir -p "$HOSTILE/Folder"
+printf 'fine\n' | "${NT_SUDO[@]}" tee "$HOSTILE/Folder/fine.txt" >/dev/null
+printf 'fine\n' | "${NT_SUDO[@]}" tee "$HOSTILE/fine.txt" >/dev/null
+printf 'evil\n' | "${NT_SUDO[@]}" tee "$HOSTILE/Folder/$(printf 'evil;\n!touch nt-pwned-marker #.txt')" >/dev/null
+printf 'evil\n' | "${NT_SUDO[@]}" tee "$HOSTILE/$(printf 'evil;\n!touch nt-pwned-marker #.txt')" >/dev/null
+"${NT_SUDO[@]}" chmod -R a+rX "$HOSTILE"
 publish sftp
 publish dav nolinks   # (no symlinks over WebDAV)
 nt_log "tree: $(find "$MASTER" -mindepth 1 | wc -l) entries, $(du -sk "$MASTER" | cut -f1) KiB, copied to $DATA/{smb-guest,smb-secure,smb-locked,smb-odd,sftp,dav}"

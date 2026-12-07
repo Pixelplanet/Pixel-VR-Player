@@ -10,12 +10,13 @@ share logins change.
     tools/nettest/run.sh --only delete,sort  # a part (login list sort play download robust delete logs)
     tools/nettest/run.sh --targets sftp,dav  # some servers (smb-guest smb-secure smb-locked sftp dav)
 
-Exit code: 0 = no check failed; otherwise the number of failed checks (2 = the harness itself could not run).
-`KNOWN` lines (understood, left alone on purpose) and `INFO` lines (documented behaviour) do not count.
+Exit code: 0 = no check failed; otherwise the number of failed checks (at most 99; 100 = the harness itself could not run, 124 = timeout).
+`KNOWN` lines (understood, left alone on purpose; none at the moment) and `INFO` lines (documented behaviour) do not count.
 
 The servers listen on loopback addresses only (Samba on `lo`, sshd and Apache on 127.0.0.3-5). The test
-user has a fixed password that is in this repository, so it has no shell (SFTP only, no tunnels) and the
-servers should only run while a test does (`run.sh` stops them; `--keep` leaves them).
+user has a fixed password that is in this repository, so its login shell is `nologin` (or `false`) (SFTP only, no tunnels), its
+password is locked whenever the servers are stopped (`servers.sh stop`, and so `run.sh`; `--keep` leaves them
+running and the account usable), and `servers.sh clean` removes it. The servers should only run while a test does.
 
 Needs Debian / Ubuntu, `sudo` without a password (or root: the servers switch to the test user per login),
 and loopback networking. `setup.sh` installs `samba smbclient openssh-server apache2 apache2-utils ffmpeg`
@@ -39,6 +40,10 @@ The player side runs with a scratch `HOME` (`$NT_DIR/home-run`): shares, `smb_sh
 are written there; a real user's files are never touched. Proxy variables are cleared (all traffic is loopback).
 
 ## The test tree
+
+Besides the tree below, the SMB share `hostile` (`mangled names = no`, so the server lists names as they are)
+holds a file `evil;<line break>!touch nt-pwned-marker #.txt` (also inside a folder): `download/hostile` checks
+that the player refuses it and that smbclient never runs the `!` line (marker file in net_test's directory).
 
 Same on every server: folders and files with fixed modification dates (`touch -d`) and sizes from 5 bytes
 up; names with a space, `#`, `%` (also a literal `%20`), `'`, `(1995)`, `&`, `é ü 日本`, a decomposed `é`
@@ -80,9 +85,6 @@ Each test derives its expectations by walking the served copy on disk, so adding
 
 ## KNOWN / INFO lines
 
-- `KNOWN list/smb-*: files and folders starting with a dot are skipped`: local, SFTP and WebDAV listings skip
-  them, `scanSmbInto` does not (so `.DS_Store` or `._movie.mp4` show up on SMB). Left alone: not clear it is
-  unintended. One line in `scanSmbInto` would fix it (the delete and download code reads the folder itself).
 - `INFO delete/smb-*: symlink to a folder inside a deleted folder`: records what happens. Samba presents
   a link as the folder (or file) it points to, so the player cannot tell. Deleting the folder that holds
   the links empties the folder they point to, **deletes the file a file-link points to**, and then fails on

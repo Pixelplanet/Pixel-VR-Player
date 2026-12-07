@@ -15,12 +15,22 @@ SMB_PORT=445
 port_open() { (exec 3<>"/dev/tcp/$1/$2") 2>/dev/null; }
 pid_alive() { [[ -s "$1" ]] && "${NT_SUDO[@]}" kill -0 "$(cat "$1")" 2>/dev/null; }
 
+# A shell that refuses a login. (sshd also wants the file to exist: nologin is missing on some images.)
+no_shell() {
+  local f
+  for f in /usr/sbin/nologin /sbin/nologin /bin/false /usr/bin/false; do [[ -x "$f" ]] && { echo "$f"; return; }; done
+  echo /bin/false
+}
+
 make_user() {
   if ! id "$NT_USER" >/dev/null 2>&1; then
     nt_log "creating unix user $NT_USER (no home, no shell: it can only do SFTP and SMB)"
-    "${NT_SUDO[@]}" useradd --system --no-create-home --home-dir /nonexistent --shell /bin/sh "$NT_USER"
+    "${NT_SUDO[@]}" useradd --system --no-create-home --home-dir /nonexistent --shell "$(no_shell)" "$NT_USER"
   fi
-  # A password for sshd (PAM). --system users have none until this is run.
+  # (Also for an account an older version of this script made with a shell.)
+  "${NT_SUDO[@]}" usermod --shell "$(no_shell)" "$NT_USER" 2>/dev/null || true
+  # A password for sshd (PAM). --system users have none until this is run; `stop` locks it again
+  # (the password is public: the account must not be usable while no test runs).
   echo "$NT_USER:$NT_PASS" | "${NT_SUDO[@]}" chpasswd
 }
 
@@ -79,6 +89,13 @@ write_configs() {
    path = $DATA/smb-odd
    guest ok = yes
    read only = no
+
+# Names as they are on disk (no 8.3 short names): a server that lists a name with a line break.
+[hostile]
+   path = $DATA/smb-hostile
+   guest ok = yes
+   read only = yes
+   mangled names = no
 CFG
 
   [[ -f "$NT_DIR/ssh/ssh_host_ed25519_key" ]] || ssh-keygen -q -t ed25519 -N '' -f "$NT_DIR/ssh/ssh_host_ed25519_key"
@@ -166,7 +183,7 @@ start_all() {
   make_user
   write_configs
   # The data directories must exist before the servers read their configs.
-  for d in smb-guest smb-secure smb-locked smb-odd sftp dav; do mkdir -p "$DATA/$d"; done
+  for d in smb-guest smb-secure smb-locked smb-odd smb-hostile sftp dav; do mkdir -p "$DATA/$d"; done
 
   # (The Samba password is set every time, also when smbd runs already: a changed NT_PASS applies live.)
   printf '%s\n%s\n' "$NT_PASS" "$NT_PASS" | "${NT_SUDO[@]}" smbpasswd -c "$CONF/smb.conf" -a -s "$NT_USER" >/dev/null
@@ -217,6 +234,8 @@ stop_all() {
     port_open "$NT_SMB_HOST" "$SMB_PORT" || port_open "$NT_SSH_HOST" "$NT_SSH_PORT" || port_open "$NT_DAV_HOST" "$NT_DAV_PORT" || break
     sleep 0.2
   done
+  # The password is in the repository: lock the account until the next start.
+  if id "$NT_USER" >/dev/null 2>&1; then "${NT_SUDO[@]}" passwd -l "$NT_USER" >/dev/null 2>&1 || true; fi
   nt_log "servers stopped"
 }
 
