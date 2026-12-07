@@ -410,9 +410,12 @@ public:
         if (ctx_ != nullptr) smbc_free_context(ctx_, 1);
     }
     int64_t size() const override { return size_; }
+    int64_t bytesFetched() const override { return fetched_; }
     int read(uint8_t* buf, int n) override {
         std::lock_guard<std::mutex> smb(smbGlobalLock());
-        return static_cast<int>(readFn_(ctx_, file_, buf, static_cast<size_t>(n)));
+        const int got = static_cast<int>(readFn_(ctx_, file_, buf, static_cast<size_t>(n)));
+        if (got > 0) fetched_ += got;
+        return got;
     }
     bool seek(int64_t pos) override {
         std::lock_guard<std::mutex> smb(smbGlobalLock());
@@ -426,6 +429,7 @@ private:
     smbc_lseek_fn lseekFn_ = nullptr;
     smbc_close_fn closeFn_ = nullptr;
     int64_t size_ = -1;
+    int64_t fetched_ = 0;
 };
 #endif
 
@@ -443,9 +447,9 @@ std::string loginErrorText(const std::string& path) {
 const char* const kNoPermissionText = "no permission to open this file on the share";
 }  // namespace
 
-std::unique_ptr<RemoteFile> openRemoteMedia(const std::string& path, std::string& err) {
+std::unique_ptr<RemoteFile> openRemoteMedia(const std::string& path, std::string& err, bool smallReads) {
     if (path.rfind("smb://", 0) != 0) {
-        std::unique_ptr<RemoteFile> f = remoteOpen(path, err);
+        std::unique_ptr<RemoteFile> f = remoteOpen(path, err, smallReads);
         if (!f && isRemoteLoginError(err)) err = loginErrorText(path);
         if (!f && isRemotePermissionError(err)) err = kNoPermissionText;
         return f;
@@ -519,6 +523,7 @@ struct ReadAhead {
     bool pendingSeek = false;
     bool eof = false;
     bool stop = false;
+    bool reported = false;  // counted in netplay (start .. shutdown)
 
     bool start(std::unique_ptr<RemoteFile> src) {
         std::lock_guard<std::mutex> lk(mutex);
@@ -528,6 +533,10 @@ struct ReadAhead {
         consumePos = prefetchPos = 0;
         pendingSeek = eof = stop = false;
         ring.assign(kCapacity, 0);
+        if (!reported) {
+            reported = true;
+            netplay::streamOpened();  // (thumbnails wait while this stream reads)
+        }
         thread = std::thread([this] { run(); });
         return true;
     }
@@ -562,6 +571,7 @@ struct ReadAhead {
                 readErrors = 0;
             }
             if (want == 0) continue;
+            netplay::noteRead();
             const int n = source->read(chunk.data(), static_cast<int>(want));
             std::unique_lock<std::mutex> lk(mutex);
             if (stop || pendingSeek) continue;  // a seek/stop superseded this read
@@ -604,6 +614,7 @@ struct ReadAhead {
         dataCv.wait(lk, [this] { return stop || fill > 0 || eof; });
         if (stop) return AVERROR_EXIT;
         if (fill == 0) return AVERROR_EOF;
+        netplay::noteRead();
         const std::size_t n = std::min(static_cast<std::size_t>(size), fill);
         const std::size_t first = std::min(n, ring.size() - head);
         std::memcpy(buf, ring.data() + head, first);
@@ -665,6 +676,10 @@ struct ReadAhead {
         source.reset();
         ring.clear();
         ring.shrink_to_fit();
+        if (reported) {
+            reported = false;
+            netplay::streamClosed();
+        }
     }
 };
 

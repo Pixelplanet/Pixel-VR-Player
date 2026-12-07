@@ -132,6 +132,8 @@ namespace {
 
 constexpr int kSftpDepth = 24;
 constexpr size_t kSftpMaxRead = 128u << 10;
+constexpr int kSftpSmallDepth = 8;               // small reads (thumbnails): at most 8 x 64 KiB ahead
+constexpr size_t kSftpSmallRead = 64u << 10;
 
 void sshInitOnce() {
     static std::once_flag once;
@@ -455,7 +457,8 @@ public:
         if (file_) sftp_close(file_);
     }
 
-    bool open(const RemoteUri& u, std::string& err) {
+    bool open(const RemoteUri& u, std::string& err, bool smallReads) {
+        small_ = smallReads;
         conn_ = sshConnect(u, credentialsFor(u), err);
         if (!conn_) return false;
         sftp_attributes st = sftp_stat(conn_->sftp, sftpPath(u.path).c_str());
@@ -477,12 +480,17 @@ public:
         } else {
             chunkLen_ = 32768;
         }
+        // Small reads: 64 KiB pieces, one in flight after a jump (more while reading straight on), so
+        // a seek does not leave megabytes of requests to wait for.
+        if (small_) chunkLen_ = std::min<size_t>(chunkLen_, kSftpSmallRead);
+        depth_ = small_ ? 1 : kSftpDepth;
         buf_.resize(chunkLen_);
         scratch_.resize(chunkLen_);
         return true;
     }
 
     int64_t size() const override { return size_; }
+    int64_t bytesFetched() const override { return fetched_; }
 
     int read(uint8_t* out, int n) override {
         if (n <= 0) return 0;
@@ -501,6 +509,7 @@ public:
         have_ = haveOff_ = 0;
         pos_ = reqPos_ = p;
         failed_ = false;
+        if (small_) depth_ = 1;
         return true;
     }
 
@@ -512,12 +521,15 @@ private:
     };
 
     void drain() {
-        for (Req& r : queue_) sftp_aio_wait_read(&r.aio, scratch_.data(), scratch_.size());
+        for (Req& r : queue_) {
+            const ssize_t got = sftp_aio_wait_read(&r.aio, scratch_.data(), scratch_.size());
+            if (got > 0) fetched_ += got;
+        }
         queue_.clear();
     }
 
     bool fillChunk() {
-        while (queue_.size() < static_cast<size_t>(kSftpDepth) && reqPos_ < size_) {
+        while (queue_.size() < static_cast<size_t>(depth_) && reqPos_ < size_) {
             const size_t want = static_cast<size_t>(std::min<int64_t>(static_cast<int64_t>(chunkLen_), size_ - reqPos_));
             sftp_aio aio = nullptr;
             sftp_seek64(file_, static_cast<uint64_t>(reqPos_));
@@ -542,10 +554,12 @@ private:
             return false;
         }
         if (got == 0) return false;
+        fetched_ += got;
         if (static_cast<size_t>(got) < front.len) {  // short read: restart the pipeline after it
             drain();
             reqPos_ = front.off + got;
         }
+        if (small_) depth_ = std::min(depth_ * 2, kSftpSmallDepth);  // reading straight on
         have_ = static_cast<size_t>(got);
         haveOff_ = 0;
         return true;
@@ -563,6 +577,9 @@ private:
     size_t have_ = 0;
     size_t haveOff_ = 0;
     bool failed_ = false;
+    bool small_ = false;
+    int depth_ = kSftpDepth;  // requests in flight at most
+    int64_t fetched_ = 0;
 };
 
 }  // namespace
@@ -574,6 +591,8 @@ namespace {
 
 constexpr int64_t kDavRange = 4 << 20;
 constexpr int64_t kDavRangeMax = 32 << 20;
+constexpr int64_t kDavSmallRange = 256 << 10;
+constexpr int64_t kDavSmallRangeMax = 4 << 20;
 
 void curlInitOnce() {
     static std::once_flag once;
@@ -870,7 +889,9 @@ bool davDelete(const RemoteUri& u, bool isDir, const std::atomic<bool>* stop, st
 
 class DavFile : public RemoteFile {
 public:
-    bool open(const RemoteUri& u, std::string& err) {
+    bool open(const RemoteUri& u, std::string& err, bool smallReads) {
+        small_ = smallReads;
+        rangeLen_ = small_ ? kDavSmallRange : kDavRange;
         curlInitOnce();
         uri_ = u;
         cred_ = credentialsFor(u);
@@ -918,6 +939,7 @@ public:
     }
 
     int64_t size() const override { return size_; }
+    int64_t bytesFetched() const override { return fetched_; }
     std::string fileName() const override { return uri_.url.empty() ? std::string() : dispositionFileName(disposition_); }
 
     int read(uint8_t* out, int n) override {
@@ -927,8 +949,10 @@ public:
             // Reading straight on (a download): double the range up to 32 MB, since every request
             // costs the server a lookup (Jellyfin 4 MB: 46 MB/s, 32 MB: 72 MB/s on the user's LAN).
             // After a jump (seeking in playback) start small again for a quick answer.
+            // Small reads (thumbnails): 256 KiB after a jump, at most 4 MB.
             const bool sequential = !chunk_.empty() && pos_ == chunkOff_ + static_cast<int64_t>(chunk_.size());
-            rangeLen_ = sequential ? std::min<int64_t>(rangeLen_ * 2, kDavRangeMax) : kDavRange;
+            rangeLen_ = sequential ? std::min<int64_t>(rangeLen_ * 2, small_ ? kDavSmallRangeMax : kDavRangeMax)
+                                   : (small_ ? kDavSmallRange : kDavRange);
             const int64_t want = std::min<int64_t>(rangeLen_, size_ - pos_);
             std::string e;
             bool fetched = false;
@@ -969,6 +993,7 @@ private:
             if (err) *err = httpError(code, rc, curl_);
             return false;
         }
+        fetched_ += static_cast<int64_t>(col.body.size());
         if (!col.disposition.empty()) disposition_ = col.disposition;
         if (total) {
             const size_t slash = col.contentRange.find('/');
@@ -987,6 +1012,8 @@ private:
     int64_t chunkOff_ = 0;
     std::string chunk_;
     int64_t rangeLen_ = kDavRange;  // grows while reading sequentially
+    bool small_ = false;
+    int64_t fetched_ = 0;
 };
 
 }  // namespace
@@ -995,7 +1022,7 @@ private:
 // ---------------------------------------------------------------- facade --
 namespace {
 bool listServer(const std::string& uri, std::vector<RemoteEntry>& out, std::string& err);
-std::unique_ptr<RemoteFile> openServer(const std::string& uri, std::string& err);
+std::unique_ptr<RemoteFile> openServer(const std::string& uri, std::string& err, bool smallReads);
 
 // After an access: a success marks the login as working on that server; a refusal is a refused
 // login (remembered, so it is not sent again), unless that login already worked on the server:
@@ -1080,16 +1107,37 @@ bool remoteList(const std::string& uri, std::vector<RemoteEntry>& out, std::stri
     return ok;
 }
 
-std::unique_ptr<RemoteFile> remoteOpen(const std::string& uri, std::string& err) {
+std::unique_ptr<RemoteFile> remoteOpen(const std::string& uri, std::string& err, bool smallReads) {
     SmbCredentialsManager& creds = SmbCredentialsManager::instance();
     if (creds.loginBlocked(uri)) {
         err = kRemoteLoginError;
         return nullptr;
     }
-    std::unique_ptr<RemoteFile> f = openServer(uri, err);
+    std::unique_ptr<RemoteFile> f = openServer(uri, err, smallReads);
     noteAccess(uri, f != nullptr, err);
     return f;
 }
+
+namespace netplay {
+namespace {
+std::atomic<int> gOpenStreams{0};
+std::atomic<int64_t> gLastReadMs{0};
+int64_t nowMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+// A playing video reads at least every few hundred ms (its decoder, or the read-ahead topping up its
+// buffer); paused with a full buffer, nothing reads.
+constexpr int64_t kIdleAfterMs = 3000;
+}  // namespace
+void streamOpened() {
+    gLastReadMs.store(nowMs());
+    gOpenStreams.fetch_add(1);
+}
+void streamClosed() { gOpenStreams.fetch_sub(1); }
+void noteRead() { gLastReadMs.store(nowMs(), std::memory_order_relaxed); }
+bool busy() { return gOpenStreams.load() > 0 && nowMs() - gLastReadMs.load(std::memory_order_relaxed) < kIdleAfterMs; }
+}  // namespace netplay
 
 bool remoteDelete(const std::string& uri, bool isDir, std::string& err, const std::atomic<bool>* stop) {
     // No try with a login known to be missing or refused there (as remoteList).
@@ -1148,7 +1196,7 @@ bool listServer(const std::string& uri, std::vector<RemoteEntry>& out, std::stri
 #endif
 }
 
-std::unique_ptr<RemoteFile> openServer(const std::string& uri, std::string& err) {
+std::unique_ptr<RemoteFile> openServer(const std::string& uri, std::string& err, bool smallReads) {
     RemoteUri u;
     if (!parseRemoteUri(uri, u)) {
         err = "not a network address";
@@ -1157,18 +1205,20 @@ std::unique_ptr<RemoteFile> openServer(const std::string& uri, std::string& err)
     if (u.protocol == "sftp") {
 #ifdef PIXELVR_HAVE_LIBSSH
         auto f = std::make_unique<SftpFile>();
-        if (!f->open(u, err)) return nullptr;
+        if (!f->open(u, err, smallReads)) return nullptr;
         return f;
 #else
+        (void)smallReads;
         err = "SFTP support not built";
         return nullptr;
 #endif
     }
 #ifdef PIXELVR_HAVE_CURL
     auto f = std::make_unique<DavFile>();
-    if (!f->open(u, err)) return nullptr;
+    if (!f->open(u, err, smallReads)) return nullptr;
     return f;
 #else
+    (void)smallReads;
     err = "WebDAV support not built";
     return nullptr;
 #endif

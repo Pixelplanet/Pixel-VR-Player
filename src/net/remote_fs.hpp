@@ -30,6 +30,8 @@ public:
     virtual bool seek(int64_t pos) = 0;
     // File name the server suggests (Content-Disposition; http(s) only), else "".
     virtual std::string fileName() const { return {}; }
+    // Bytes that came over the network so far, read-ahead included (-1: not counted).
+    virtual int64_t bytesFetched() const { return -1; }
 };
 
 inline bool hasPrefix(const std::string& s, const char* p) { return s.rfind(p, 0) == 0; }
@@ -75,12 +77,25 @@ inline bool isRemotePermissionError(const std::string& err) { return err == kRem
 void remoteForgetHostKey(const std::string& host, int port);
 
 bool remoteList(const std::string& uri, std::vector<RemoteEntry>& out, std::string& err);
-std::unique_ptr<RemoteFile> remoteOpen(const std::string& uri, std::string& err);
+// `smallReads`: a reader that takes a few small pieces (thumbnails: a header and one picture) asks the
+// server for small amounts after each jump instead of the big read-ahead playback and downloads want.
+std::unique_ptr<RemoteFile> remoteOpen(const std::string& uri, std::string& err, bool smallReads = false);
 // Deletes a file or folder (SFTP: everything in it, deepest first, symlinks removed and never
 // followed; WebDAV: one DELETE, the server removes what is inside). Blocks: run it off the frame
 // thread. `stop` (optional) ends it between items. Something gone meanwhile inside a folder counts
 // as deleted; the item itself gone is an error ("it is no longer there"). `isDir` only shapes the
 // WebDAV address (SFTP asks the server what the item is).
 bool remoteDelete(const std::string& uri, bool isDir, std::string& err, const std::atomic<bool>* stop = nullptr);
+
+// Network playback activity, so background network work (thumbnails) never takes bandwidth or the SMB
+// lock from a playing video. MediaEngine's read-ahead reports it: a stream opened / closed, and each
+// time it or the player read data. Busy = a network stream is open and read within the last few
+// seconds (playing, or buffering after an open or a seek); a paused video with a full buffer is not.
+namespace netplay {
+void streamOpened();
+void streamClosed();
+void noteRead();
+bool busy();
+}  // namespace netplay
 
 }  // namespace pixelvr

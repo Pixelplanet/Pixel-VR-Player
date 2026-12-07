@@ -20,8 +20,8 @@ namespace pixelvr {
 
 class RemoteFile;
 // Opens a file on a network share (smb://, sftp://, dav(s)://) for reading: its own connection, as
-// playback uses. Null on failure (`err` says why).
-std::unique_ptr<RemoteFile> openRemoteMedia(const std::string& path, std::string& err);
+// playback uses. Null on failure (`err` says why). `smallReads`: see remoteOpen (thumbnails).
+std::unique_ptr<RemoteFile> openRemoteMedia(const std::string& path, std::string& err, bool smallReads = false);
 
 #ifdef PIXELVR_HAVE_MEDIA
 // The software decoder for `id`: never a hardware wrapper (v4l2m2m and the like), and dav1d for AV1
