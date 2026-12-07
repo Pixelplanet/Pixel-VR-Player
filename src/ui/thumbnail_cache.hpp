@@ -45,6 +45,12 @@ public:
     // vault share only while the vault is unlocked (stored encrypted, like vault files). Ask again each
     // frame while the file is listed: a queued file not asked for in a while is dropped (folder left).
     void requestRemote(const std::string& uri, long long size, long long mtime, bool highPriority = false);
+    // A network folder's card (`mtime`: the folder's date from the listing): the picture and info of the
+    // largest video directly in it, found with one listing of the folder (remembered on disk until the
+    // folder's date changes) plus that video's thumbnail. get() / getMeta() with the folder's address.
+    void requestRemoteFolder(const std::string& uri, long long mtime, bool highPriority = false);
+    // The video a network folder's card shows ("" while unknown, or none in it).
+    std::string remoteFolderVideo(const std::string& uri);
 
     // What network thumbnails cost (tests and measurements).
     struct NetItem {
@@ -55,7 +61,7 @@ public:
         int seeks = 0;           // jumps the reader made
     };
     struct NetStats {
-        int made = 0, fromDisk = 0, failed = 0, interrupted = 0, opened = 0;
+        int made = 0, fromDisk = 0, failed = 0, interrupted = 0, opened = 0, listed = 0;
         long long bytes = 0;
     };
     NetStats netStats();
@@ -76,7 +82,10 @@ private:
     struct NetRead;
     void workerLoop();
     void netLoop();
-    void handleRemote(const std::string& uri, long long size, long long mtime);
+    void requestNet(const std::string& uri, long long size, long long mtime, bool highPriority, bool folder);
+    void handleRemote(const std::string& key, long long keySize, long long keyMtime, const std::string& uri,
+                      long long size, long long mtime);
+    void handleRemoteFolder(const std::string& uri, long long mtime);
     void handlePrivate(const std::string& path);  // vault items: encrypted thumbnails, internal folder
     template <class Pred> void forgetIf(Pred pred);
     bool extractThumbnailAndMeta(const std::string& videoPath,
@@ -102,6 +111,7 @@ private:
     struct NetInfo {
         long long size = 0, mtime = 0;
         int64_t askedMs = 0;  // last asked for (a queued job not asked for a while is dropped)
+        bool folder = false;  // a folder's card (requestRemoteFolder)
     };
     struct NetFail {
         long long size = 0, mtime = 0;
@@ -113,6 +123,7 @@ private:
     std::deque<std::string> netQueue_;
     std::unordered_map<std::string, bool> netQueued_;
     std::unordered_map<std::string, NetItem> netItems_;
+    std::unordered_map<std::string, std::string> netFolderVideo_;  // folder -> the video its card shows
     std::string netCurrent_;  // being made now (not queued again meanwhile)
     NetStats netStats_;
     std::condition_variable netCv_;

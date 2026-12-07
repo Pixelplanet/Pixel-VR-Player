@@ -7733,6 +7733,8 @@ int App::run() {
                         } else if (thumbTarget == e.path && isRemotePath(thumbTarget)) {
                             // A video on a share: keyed by the size and date the listing gave.
                             thumbnailCache_.requestRemote(thumbTarget, e.size, e.mtime, /*highPriority=*/true);
+                        } else if (thumbTarget.empty() && e.isDir && e.inShare) {
+                            thumbnailCache_.requestRemoteFolder(e.path, e.mtime, /*highPriority=*/true);
                         }
                     }
                 }
@@ -7768,6 +7770,10 @@ int App::run() {
                     } else if (thumbTarget == e.path && isRemotePath(thumbTarget)) {
                         thumbnailCache_.requestRemote(thumbTarget, e.size, e.mtime);
                         hasMeta = thumbnailCache_.getMeta(thumbTarget, meta);
+                    } else if (thumbTarget.empty() && e.isDir && e.inShare) {
+                        // A folder on a share: its largest video's picture, under the folder's address.
+                        thumbnailCache_.requestRemoteFolder(e.path, e.mtime);
+                        hasMeta = thumbnailCache_.getMeta(e.path, meta);
                     }
 
                     // Same order as opening the file: a format picked by hand, a layout in
@@ -7870,6 +7876,11 @@ int App::run() {
                             } else {
                                 item.detail = innerFmt;
                             }
+                        } else if (e.inShare && hasMeta) {
+                            // A folder on a share, once its card has a picture: judged by that video.
+                            const std::string video = thumbnailCache_.remoteFolderVideo(e.path);
+                            const std::string innerFmt = classifyMediaBadge(video.empty() ? e.path : video, meta.width, meta.height);
+                            item.detail = item.detail.empty() ? innerFmt : innerFmt + " \xB7 " + item.detail;
                         }
                     } else if (e.isVideo) {
                         // An encrypted file is judged by its real name (the label), never the random one.
@@ -7971,9 +7982,10 @@ int App::run() {
                 for (int slot = 0; slot < numSlots; ++slot) {
                     const int idx = curFirst + slot;
                     if (idx >= 0 && idx < totalItems) {
+                        // (A folder on a share: its picture is kept under the folder's own address.)
                         const std::string thumbTarget = !items[idx].previewPath.empty()
                             ? items[idx].previewPath
-                            : (items[idx].isVideo ? items[idx].path : "");
+                            : ((items[idx].isVideo || (items[idx].isDir && isRemotePath(items[idx].path))) ? items[idx].path : "");
                         if (!thumbTarget.empty()) {
                             std::vector<uint8_t> rgba;
                             if (thumbnailCache_.get(thumbTarget, rgba)) {

@@ -22,6 +22,10 @@ class RemoteFile;
 // Opens a file on a network share (smb://, sftp://, dav(s)://) for reading: its own connection, as
 // playback uses. Null on failure (`err` says why). `smallReads`: see remoteOpen (thumbnails).
 std::unique_ptr<RemoteFile> openRemoteMedia(const std::string& path, std::string& err, bool smallReads = false);
+struct RemoteEntry;
+// Lists a network folder (smb:// on its own connection, as above; sftp:// dav(s):// through remoteList),
+// with sizes and dates, under the same login rules. False on failure (`err` says why).
+bool listRemoteFolder(const std::string& uri, std::vector<RemoteEntry>& out, std::string& err);
 
 #ifdef PIXELVR_HAVE_MEDIA
 // The software decoder for `id`: never a hardware wrapper (v4l2m2m and the like), and dav1d for AV1

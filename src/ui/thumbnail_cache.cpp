@@ -5,6 +5,7 @@
 #include "net/remote_fs.hpp"
 #include "net/smb_credentials.hpp"
 #include "util/logging.hpp"
+#include "util/media_files.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -16,6 +17,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <sstream>
 
 #ifdef __linux__
 #include <sched.h>
@@ -97,6 +99,14 @@ static void pruneThumbnails(const std::string& dir) {
     std::vector<fs::path> files;
     for (const auto& e : fs::directory_iterator(dir, ec)) files.push_back(e.path());
     for (const fs::path& p : files) {
+        if (p.extension() == ".dir") {  // which video a network folder's card shows: by age only
+            std::error_code te;
+            if (now - fs::last_write_time(p, te) > kUnusedMaxAge && !te) {
+                fs::remove(p, te);
+                ++removed;
+            }
+            continue;
+        }
         if (p.extension() != ".rgba" && p.extension() != ".meta") continue;
         const fs::path rgba = fs::path(p).replace_extension(".rgba");
         const fs::path meta = fs::path(p).replace_extension(".meta");
@@ -244,6 +254,7 @@ void ThumbnailCache::forgetIf(Pred pred) {
     for (auto it = netFailed_.begin(); it != netFailed_.end();) it = pred(it->first) ? netFailed_.erase(it) : std::next(it);
     for (auto it = netQueued_.begin(); it != netQueued_.end();) it = pred(it->first) ? netQueued_.erase(it) : std::next(it);
     for (auto it = netItems_.begin(); it != netItems_.end();) it = pred(it->first) ? netItems_.erase(it) : std::next(it);
+    for (auto it = netFolderVideo_.begin(); it != netFolderVideo_.end();) it = pred(it->first) ? netFolderVideo_.erase(it) : std::next(it);
     netQueue_.erase(std::remove_if(netQueue_.begin(), netQueue_.end(), pred), netQueue_.end());
 }
 
@@ -534,7 +545,7 @@ void pruneVaultThumbs(const std::string& dir) {
     std::vector<fs::path> files;
     for (const auto& e : fs::directory_iterator(dir, ec)) files.push_back(e.path());
     for (const fs::path& p : files) {
-        if (p.extension() != ".rgba") continue;
+        if (p.extension() != ".rgba" && p.extension() != ".dir") continue;
         std::error_code te;
         if (now - fs::last_write_time(p, te) > 180 * 24h) {
             fs::remove(p, te);
@@ -789,6 +800,23 @@ bool parseMetaBytes(const std::string& data, ThumbnailCache::MediaMeta& meta) {
 }  // namespace
 
 void ThumbnailCache::requestRemote(const std::string& uri, long long size, long long mtime, bool highPriority) {
+    requestNet(uri, size, mtime, highPriority, false);
+}
+
+void ThumbnailCache::requestRemoteFolder(const std::string& uri, long long mtime, bool highPriority) {
+    requestNet(uri, 0, mtime, highPriority, true);
+}
+
+std::string ThumbnailCache::remoteFolderVideo(const std::string& uri) {
+    std::lock_guard<std::mutex> lk(mutex_);
+    const auto it = netFolderVideo_.find(uri);
+    return it == netFolderVideo_.end() ? std::string() : it->second;
+}
+
+void ThumbnailCache::requestNet(const std::string& uri, long long size, long long mtime, bool highPriority, bool folder) {
+#ifndef PIXELVR_HAVE_MEDIA
+    return;  // (no FFmpeg: no network thumbnails; the worker never starts)
+#endif
     if (!isRemotePath(uri)) return;
     const bool vault = SmbCredentialsManager::isVaultShareUri(uri);
     if (vault && !vaultcrypto::hasKey()) return;  // locked: nothing is asked for or kept
@@ -797,21 +825,28 @@ void ThumbnailCache::requestRemote(const std::string& uri, long long size, long 
     if (stop_.load()) return;
     NetInfo& info = netInfo_[uri];
     if (info.askedMs != 0 && (info.size != size || info.mtime != mtime)) {
-        // Changed on the share since it was last listed: the old picture goes (memory and disk).
+        // Changed on the share since it was last listed: the old picture goes (memory and disk; a
+        // folder's: which video it showed, not that video's own thumbnail).
         cacheOrder_.erase(std::remove(cacheOrder_.begin(), cacheOrder_.end(), uri), cacheOrder_.end());
         cache_.erase(uri);
         metaCache_.erase(uri);
         netItems_.erase(uri);
-        const std::string old = remoteBase(cacheDir_, uri, info.size, info.mtime, vault);
+        netFolderVideo_.erase(uri);
+        const std::string old = remoteBase(cacheDir_, info.folder ? "dir:" + uri : uri, info.size, info.mtime, vault);
         if (!old.empty()) {
             std::error_code ec;
-            fs::remove(old + ".rgba", ec);
-            fs::remove(old + ".meta", ec);
+            if (info.folder) {
+                if (info.mtime != 0) fs::remove(old + ".dir", ec);
+            } else {
+                fs::remove(old + ".rgba", ec);
+                fs::remove(old + ".meta", ec);
+            }
         }
     }
     info.size = size;
     info.mtime = mtime;
     info.askedMs = now;
+    info.folder = folder;
     if (cache_.find(uri) != cache_.end() || uri == netCurrent_) return;
     if (const auto f = netFailed_.find(uri); f != netFailed_.end()) {
         NetFail& nf = f->second;
@@ -866,6 +901,7 @@ void ThumbnailCache::netLoop() {
     while (!stop_.load()) {
         std::string uri;
         long long size = 0, mtime = 0;
+        bool folder = false;
         {
             std::unique_lock<std::mutex> lk(mutex_);
             netCv_.wait(lk, [this] { return stop_.load() || !netQueue_.empty(); });
@@ -882,30 +918,37 @@ void ThumbnailCache::netLoop() {
             if (info == netInfo_.end() || steadyMs() - info->second.askedMs > kNetForgetMs) continue;
             size = info->second.size;
             mtime = info->second.mtime;
+            folder = info->second.folder;
             const auto f = netFailed_.find(uri);
             if (cache_.count(uri) || (f != netFailed_.end() && f->second.size == size && f->second.mtime == mtime)) continue;
             netCurrent_ = uri;
         }
-        handleRemote(uri, size, mtime);
+        if (folder) handleRemoteFolder(uri, mtime);
+        else handleRemote(uri, size, mtime, uri, size, mtime);
         std::lock_guard<std::mutex> lk(mutex_);
         netCurrent_.clear();
     }
 }
 
-void ThumbnailCache::handleRemote(const std::string& uri, long long size, long long mtime) {
+// `key` (with the size and date it was asked for) is what the result is kept under: the video itself, or
+// the folder whose card shows it.
+void ThumbnailCache::handleRemote(const std::string& key, long long keySize, long long keyMtime, const std::string& uri,
+                                  long long size, long long mtime) {
+#ifdef PIXELVR_HAVE_MEDIA
     const bool vault = SmbCredentialsManager::isVaultShareUri(uri);
     if (vault && !vaultcrypto::hasKey()) return;
     const bool logIt = !vault;  // (nothing about a vault share in the log)
+    auto stillAsked = [&] {  // (with mutex_ held) not changed since
+        const auto info = netInfo_.find(key);
+        return info != netInfo_.end() && info->second.size == keySize && info->second.mtime == keyMtime;
+    };
     auto fail = [&](int kind, const MediaMeta* meta) {
         std::lock_guard<std::mutex> lk(mutex_);
         if (vault && !vaultcrypto::hasKey()) return;
-        netFailed_[uri] = NetFail{size, mtime, kind, steadyMs()};
+        netFailed_[key] = NetFail{keySize, keyMtime, kind, steadyMs()};
         ++netStats_.failed;
-        netItems_[uri].result = 3;
-        const auto info = netInfo_.find(uri);
-        if (meta && meta->ready && info != netInfo_.end() && info->second.size == size && info->second.mtime == mtime) {
-            metaCache_[uri] = *meta;
-        }
+        netItems_[key].result = 3;
+        if (meta && meta->ready && stillAsked()) metaCache_[key] = *meta;
     };
     // A login known to be missing or refused there: nothing is sent (it would be refused again).
     if (SmbCredentialsManager::instance().loginBlocked(uri)) {
@@ -924,16 +967,15 @@ void ThumbnailCache::handleRemote(const std::string& uri, long long size, long l
         std::lock_guard<std::mutex> lk(mutex_);
         if (vault && !vaultcrypto::hasKey()) return false;  // locked while it was made
         if (item) {
-            netItems_[uri] = *item;
+            netItems_[key] = *item;
             netStats_.bytes += item->bytes;
         }
-        netItems_[uri].result = result;
+        netItems_[key].result = result;
         if (result == 2) ++netStats_.fromDisk;
         else ++netStats_.made;
-        const auto info = netInfo_.find(uri);
-        if (info == netInfo_.end() || info->second.size != size || info->second.mtime != mtime) return false;  // changed
-        remember(uri, std::move(rgba));
-        if (meta.ready) metaCache_[uri] = meta;
+        if (!stillAsked()) return false;  // changed meanwhile
+        remember(key, std::move(rgba));
+        if (meta.ready) metaCache_[key] = meta;
         return true;
     };
     {
@@ -992,7 +1034,7 @@ void ThumbnailCache::handleRemote(const std::string& uri, long long size, long l
         netStats_.bytes += item.bytes;
         if (!(vault && !vaultcrypto::hasKey())) {
             item.result = 4;
-            netItems_[uri] = item;
+            netItems_[key] = item;
         }
         return;
     }
@@ -1030,6 +1072,91 @@ void ThumbnailCache::handleRemote(const std::string& uri, long long size, long l
                          item.seconds);
     }
     store(std::move(rgba), meta, 1, &item);
+#else
+    (void)key, (void)keySize, (void)keyMtime, (void)uri, (void)size, (void)mtime;
+#endif
+}
+
+void ThumbnailCache::handleRemoteFolder(const std::string& uri, long long mtime) {
+#ifdef PIXELVR_HAVE_MEDIA
+    const bool vault = SmbCredentialsManager::isVaultShareUri(uri);
+    if (vault && !vaultcrypto::hasKey()) return;
+    auto noPicture = [&](int kind) {
+        std::lock_guard<std::mutex> lk(mutex_);
+        if (vault && !vaultcrypto::hasKey()) return;
+        netFailed_[uri] = NetFail{0, mtime, kind, steadyMs()};
+        netFolderVideo_[uri].clear();
+    };
+    if (SmbCredentialsManager::instance().loginBlocked(uri)) {
+        noPicture(1);
+        return;
+    }
+    // Which video it shows, from the disk while the folder's date is the same (no listing).
+    const std::string pointer = mtime != 0 ? remoteBase(cacheDir_, "dir:" + uri, 0, mtime, vault) : std::string();
+    if (mtime != 0 && pointer.empty()) return;  // (vault locked meanwhile)
+    std::string video;
+    long long vSize = 0, vMtime = 0;
+    bool known = false;
+    if (!pointer.empty()) {
+        std::string data, plain;
+        if (readBytes(pointer + ".dir", data) && (!vault || vaultcrypto::decryptBlob(data, plain))) {
+            if (!vault) plain.swap(data);
+            std::istringstream in(plain);
+            std::string sz, mt;
+            if (std::getline(in, video) && std::getline(in, sz) && std::getline(in, mt)) {
+                vSize = std::atoll(sz.c_str());
+                vMtime = std::atoll(mt.c_str());
+                known = true;
+                std::error_code ec;
+                fs::last_write_time(pointer + ".dir", fs::file_time_type::clock::now(), ec);  // recently used
+            }
+        }
+    }
+    if (!known) {
+        // One listing of the folder (one level, as cheap as a file's header): its largest video.
+        std::vector<RemoteEntry> list;
+        std::string err;
+        {
+            std::lock_guard<std::mutex> lk(mutex_);
+            ++netStats_.listed;
+        }
+        if (!listRemoteFolder(uri, list, err)) {
+            noPicture(SmbCredentialsManager::instance().loginBlocked(uri) ? 1 : 2);
+            return;
+        }
+        std::string base = uri;
+        while (!base.empty() && base.back() == '/') base.pop_back();
+        long long best = -1;
+        for (const RemoteEntry& e : list) {
+            if (e.dir || e.name.empty() || e.name[0] == '.' || !isPlayableFile(e.name) || isAudioFile(e.name)) continue;
+            if (static_cast<long long>(e.size) > best) {
+                best = static_cast<long long>(e.size);
+                video = base + "/" + e.name;
+                vSize = static_cast<long long>(e.size);
+                vMtime = static_cast<long long>(e.mtime);
+            }
+        }
+        if (!pointer.empty()) {
+            const std::string plain = video.empty() ? std::string("\n0\n0\n")
+                                                    : video + "\n" + std::to_string(vSize) + "\n" + std::to_string(vMtime) + "\n";
+            std::string enc;
+            if (!vault) writeBytes(pointer + ".dir", plain);
+            else if (vaultcrypto::encryptBlob(plain, enc)) writeBytes(pointer + ".dir", enc);
+        }
+    }
+    if (video.empty()) {
+        noPicture(3);  // no video in it: asked again when the folder's date changes
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lk(mutex_);
+        if (vault && !vaultcrypto::hasKey()) return;
+        netFolderVideo_[uri] = video;
+    }
+    handleRemote(uri, 0, mtime, video, vSize, vMtime);
+#else
+    (void)uri, (void)mtime;
+#endif
 }
 
 } // namespace pixelvr

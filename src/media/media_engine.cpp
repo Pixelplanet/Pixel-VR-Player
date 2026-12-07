@@ -497,6 +497,65 @@ std::unique_ptr<RemoteFile> openRemoteMedia(const std::string& path, std::string
 #endif
 }
 
+bool listRemoteFolder(const std::string& uri, std::vector<RemoteEntry>& out, std::string& err) {
+    if (uri.rfind("smb://", 0) != 0) {
+        const bool ok = remoteList(uri, out, err);
+        if (!ok && isRemoteLoginError(err)) err = loginErrorText(uri);
+        if (!ok && isRemotePermissionError(err)) err = kNoPermissionText;
+        return ok;
+    }
+#ifdef PIXELVR_HAVE_SMB
+    SmbCredentialsManager& creds = SmbCredentialsManager::instance();
+    if (creds.loginBlocked(uri)) {
+        err = loginErrorText(uri);
+        return false;
+    }
+    std::lock_guard<std::mutex> smb(smbGlobalLock());
+    SMBCCTX* ctx = smbc_new_context();
+    if (ctx != nullptr) {
+        smbc_setFunctionAuthDataWithContext(ctx, &smb_auth);
+        if (smbc_init_context(ctx) == nullptr) {
+            smbc_free_context(ctx, 1);
+            ctx = nullptr;
+        }
+    }
+    smbc_opendir_fn openFn = ctx != nullptr ? smbc_getFunctionOpendir(ctx) : nullptr;
+    smbc_readdirplus2_fn readFn = ctx != nullptr ? smbc_getFunctionReaddirPlus2(ctx) : nullptr;
+    smbc_closedir_fn closeFn = ctx != nullptr ? smbc_getFunctionClosedir(ctx) : nullptr;
+    errno = 0;
+    SMBCFILE* dir = (openFn != nullptr && readFn != nullptr && closeFn != nullptr) ? openFn(ctx, smbUrl(uri).c_str()) : nullptr;
+    if (dir == nullptr) {
+        const int e = errno;
+        if (ctx != nullptr) smbc_free_context(ctx, 1);
+        if (openFn != nullptr && SmbCredentialsManager::isLoginErrno(e)) {
+            err = creds.noteLoginRefused(uri) ? loginErrorText(uri) : std::string(kNoPermissionText);
+        } else {
+            err = "the folder on the share could not be read";
+        }
+        return false;
+    }
+    creds.noteLoginWorked(uri);
+    // One pass: names with their size, date and kind (no round trip per file).
+    struct stat st{};
+    while (const libsmb_file_info* fi = readFn(ctx, dir, &st)) {
+        if (fi->name == nullptr) continue;
+        RemoteEntry e;
+        e.name = fi->name;
+        if (e.name == "." || e.name == "..") continue;
+        e.dir = S_ISDIR(st.st_mode);
+        e.size = static_cast<uint64_t>(st.st_size);
+        e.mtime = static_cast<int64_t>(st.st_mtime);
+        out.push_back(std::move(e));
+    }
+    closeFn(ctx, dir);
+    smbc_free_context(ctx, 1);
+    return true;
+#else
+    err = "SMB support not built";
+    return false;
+#endif
+}
+
 namespace {
 
 // Streams a network file (SMB, SFTP, WebDAV) behind a FFmpeg AVIOContext. A
