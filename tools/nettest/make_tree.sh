@@ -13,6 +13,8 @@
 #   - "Link Holder": a symlink to a folder and one to a file (SFTP and SMB only, not WebDAV)
 #   - "Locked (root owned)": a folder the test user may read but not delete from
 #   - three videos: h264 mp4, hevc mkv, and an mp4 with its index (moov) at the end
+#   - "Long Clips": longer, bigger videos (720p h264 / hevc, moov first and last, 4K) to measure what
+#     a network thumbnail reads; "Thumb Change": a video the thumbnail test replaces
 set -euo pipefail
 source "$(dirname "$0")/common.sh"
 
@@ -36,6 +38,18 @@ mkvid "$MEDIA/h264.mp4" -c:v libx264 -preset ultrafast -pix_fmt yuv420p -g 25 -c
 mkvid "$MEDIA/hevc.mkv" -c:v libx265 -preset ultrafast -pix_fmt yuv420p -g 25 -x265-params log-level=error -c:a aac -b:a 48k
 # (ffmpeg's default for mp4: the index comes last, so the reader has to jump to the end first)
 mkvid "$MEDIA/moovlast.mp4" -c:v libx264 -preset ultrafast -pix_fmt yuv420p -g 25 -c:a aac -b:a 48k
+# Longer ones with a realistic bit rate (noise keeps the encoder from squeezing the test pattern):
+# thumbnails read a header and one keyframe ~10% in, so these show what that costs.
+mklong() {  # <out> <seconds> <size> <ffmpeg args after the inputs>
+  local out="$1" secs="$2" size="$3"; shift 3
+  [[ -s "$out" ]] && return 0
+  ffmpeg -v error -y -f lavfi -i "testsrc2=duration=$secs:size=$size:rate=25" \
+         -f lavfi -i "sine=frequency=440:duration=$secs" -vf "noise=alls=12:allf=t" -shortest "$@" "$out"
+}
+mklong "$MEDIA/long-h264.mp4" 40 1280x720 -c:v libx264 -preset ultrafast -pix_fmt yuv420p -g 50 -b:v 3M -maxrate 4M -bufsize 6M -c:a aac -b:a 64k -movflags +faststart
+mklong "$MEDIA/long-moovlast.mp4" 40 1280x720 -c:v libx264 -preset ultrafast -pix_fmt yuv420p -g 50 -b:v 3M -maxrate 4M -bufsize 6M -c:a aac -b:a 64k
+mklong "$MEDIA/long-hevc.mkv" 40 1280x720 -c:v libx265 -preset ultrafast -pix_fmt yuv420p -g 50 -b:v 2M -x265-params log-level=error -c:a aac -b:a 64k
+mklong "$MEDIA/long-4k.mp4" 20 3840x2160 -c:v libx264 -preset ultrafast -pix_fmt yuv420p -g 50 -b:v 20M -maxrate 25M -bufsize 40M -c:a aac -b:a 64k -movflags +faststart
 
 # --- the master tree -----------------------------------------------------------------------------
 rm -rf "$MASTER"
@@ -115,6 +129,16 @@ text "Download Me/sub one/a b.txt" "ab"
 head -c 30000 /dev/urandom > "Download Me/sub one/sub two/ünï random.bin"
 text "Download Me/.dotfile" "dot"
 when "Download Me" "2018-06-06 09:00:00"
+
+# Thumbnails of network files: bigger videos (bytes read per thumbnail) and one the test replaces
+mkdir -p "Long Clips" "Thumb Change"
+cp "$MEDIA/long-h264.mp4" "Long Clips/long h264.mp4"
+cp "$MEDIA/long-moovlast.mp4" "Long Clips/long moov at end.mp4"
+cp "$MEDIA/long-hevc.mkv" "Long Clips/long hevc.mkv"
+cp "$MEDIA/long-4k.mp4" "Long Clips/long 4k.mp4"
+when "Long Clips" "2017-01-01 09:00:00"
+cp "$H264" "Thumb Change/change me.mp4"
+when "Thumb Change/change me.mp4" "2020-05-05 10:00:00"; when "Thumb Change" "2017-02-02 09:00:00"
 
 # A big folder (listing speed)
 mkdir -p "Many Files"

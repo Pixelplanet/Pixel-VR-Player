@@ -15,8 +15,11 @@
 // activate(). HOME points at a scratch folder: nothing of a real user's configuration is read or written.
 #include "media/media_engine.hpp"
 #include "net/remote_fs.hpp"
+#include "app/vault_crypto.hpp"
+#include "app/vault_manager.hpp"
 #include "net/smb_credentials.hpp"
 #include "ui/browser.hpp"
+#include "ui/thumbnail_cache.hpp"
 #include "util/logging.hpp"
 
 #include <fcntl.h>
@@ -33,6 +36,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <iomanip>
 #include <map>
 #include <set>
 #include <sstream>
@@ -1349,7 +1353,430 @@ void networkListTests() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// 8. Logs
+// 8. Thumbnails of network files (ThumbnailCache::requestRemote, driven the way App does: every
+//    listed video is asked for each frame, the visible ones with high priority)
+// ---------------------------------------------------------------------------------------------
+fs::path thumbDir() { return fs::path(std::getenv("HOME")) / ".cache/pixelvr/thumbs"; }
+void clearThumbDir() {
+    std::error_code ec;
+    fs::remove_all(thumbDir(), ec);
+    fs::create_directories(thumbDir(), ec);
+}
+// Runs a command without a shell; as root when the harness has sudo (the served copies belong to the
+// test user).
+bool runAsRoot(std::vector<std::string> args) {
+    if (geteuid() != 0) args.insert(args.begin(), {"sudo", "-n"});
+    const pid_t pid = fork();
+    if (pid == 0) {
+        std::vector<char*> argv;
+        for (std::string& a : args) argv.push_back(a.data());
+        argv.push_back(nullptr);
+        const int nul = ::open("/dev/null", O_WRONLY);
+        ::dup2(nul, 1);
+        execvp(argv[0], argv.data());
+        _exit(127);
+    }
+    int status = 0;
+    ::waitpid(pid, &status, 0);
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+struct ThumbGot {
+    bool pic = false, meta = false;
+    ThumbnailCache::MediaMeta m;
+    std::vector<uint8_t> rgba;
+};
+// A real picture: testsrc has colour bars and a moving pattern, never one flat colour.
+bool realPicture(const std::vector<uint8_t>& rgba) {
+    if (rgba.size() != static_cast<std::size_t>(ThumbnailCache::kWidth) * ThumbnailCache::kHeight * 4) return false;
+    int lo = 255, hi = 0;
+    std::set<uint32_t> colours;
+    for (std::size_t i = 0; i < rgba.size(); i += 4 * 97) {
+        const int y = (rgba[i] * 3 + rgba[i + 1] * 6 + rgba[i + 2]) / 10;
+        lo = std::min(lo, y);
+        hi = std::max(hi, y);
+        colours.insert((rgba[i] >> 4) << 8 | (rgba[i + 1] >> 4) << 4 | (rgba[i + 2] >> 4));
+    }
+    return hi - lo > 80 && colours.size() > 6;
+}
+// Asks for every file (like App each frame) until all have a thumbnail and their info, or time is up.
+std::map<std::string, ThumbGot> fetchThumbs(ThumbnailCache& tc, const std::vector<Browser::Entry>& files, double timeoutSec,
+                                            bool high = true, const std::function<void()>& meanwhile = {}) {
+    std::map<std::string, ThumbGot> got;
+    const auto t0 = Clock::now();
+    while (since(t0) < timeoutSec) {
+        bool all = true;
+        for (const Browser::Entry& e : files) {
+            ThumbGot& g = got[e.path];
+            if (g.pic && g.meta) continue;
+            tc.requestRemote(e.path, e.size, e.mtime, high);
+            if (!g.pic) g.pic = tc.get(e.path, g.rgba);
+            if (!g.meta) g.meta = tc.getMeta(e.path, g.m);
+            all = all && g.pic && g.meta;
+        }
+        if (meanwhile) meanwhile();
+        if (all) break;
+        nap(20);
+    }
+    return got;
+}
+// The videos of a folder as listed (names Samba shows as 8.3 stand-ins left out: see smbHidesName).
+std::vector<Browser::Entry> videoRows(Browser& b, const std::string& uri) {
+    std::vector<Browser::Entry> out;
+    if (!navigate(b, uri)) return out;
+    for (const Browser::Entry& e : rows(b)) {
+        if (e.isVideo && !e.isDir && !looksMangled(e.label)) out.push_back(e);
+    }
+    return out;
+}
+std::string metaText(const ThumbGot& g) {
+    std::ostringstream d;
+    d << g.m.width << "x" << g.m.height << ", " << g.m.durationSec << " s, " << g.m.fps << " fps, picture " << (g.pic ? "yes" : "no");
+    return d.str();
+}
+
+// Every video in the share's top folder (h264 mp4, hevc mkv, moov at the end, the odd names) and in
+// "Long Clips": a picture and its duration / resolution; what each costs over the network.
+void thumbTests(const Target& t, std::vector<std::string>& costLines) {
+    const std::string tag = "thumbs/" + t.id + ": ";
+    clearThumbDir();
+    Browser b;
+    const std::vector<Browser::Entry> top = videoRows(b, t.root);
+    if (!check(top.size() >= 10, tag + "the top folder lists its videos", std::to_string(top.size()) + " videos")) return;
+    if (t.proto == "smb") info(tag + "names with \" * ? are not tested over SMB", "Samba shows them as 8.3 stand-ins (as for play)");
+    ThumbnailCache tc;
+    const auto t0 = Clock::now();
+    auto got = fetchThumbs(tc, top, 120);
+    const double took = since(t0);
+    std::vector<std::string> bad;
+    for (const Browser::Entry& e : top) {
+        const ThumbGot& g = got[e.path];
+        if (!(g.pic && g.meta && realPicture(g.rgba) && g.m.width == 320 && g.m.height == 240 && std::abs(g.m.durationSec - 3.0) < 0.3 &&
+              std::abs(g.m.fps - 25.0) < 0.5)) {
+            bad.push_back(e.label + ": " + metaText(g));
+        }
+    }
+    check(bad.empty(), tag + "a thumbnail with a real picture, 320x240, 3 s, 25 fps for each of the " + std::to_string(top.size()) + " videos in the top folder",
+          bad.empty() ? std::to_string(took).substr(0, 4) + " s for all" : join(bad, 4));
+    for (const char* name : {"moov at end.mp4", "Tom & Jerry.mkv"}) {
+        const Browser::Entry* e = findRow(top, name);
+        const bool ok = e && got[e->path].pic && realPicture(got[e->path].rgba);
+        check(ok, tag + name + ": thumbnail made" + (std::string(name) == "moov at end.mp4" ? " (index at the end: one more jump)" : " (hevc mkv)"));
+    }
+    // Cards the browser shows: the same picture for the same address
+    {
+        const Browser::Entry* e = findRow(top, "plain.mp4");
+        std::vector<uint8_t> again;
+        check(e && tc.get(e->path, again) && again == got[e->path].rgba, tag + "get() hands the picture out again (card refresh)");
+    }
+
+    // The bigger files: few reads per thumbnail
+    Browser lb;
+    const std::vector<Browser::Entry> longs = videoRows(lb, t.base + "/Long Clips");
+    if (!check(longs.size() == 4, tag + "Long Clips lists 4 videos", std::to_string(longs.size()))) return;
+    for (const Browser::Entry& e : longs) {
+        // One at a time, so each one's cost is its own.
+        const auto g = fetchThumbs(tc, {e}, 60);
+        const ThumbGot& r = g.at(e.path);
+        ThumbnailCache::NetItem it;
+        const bool have = tc.netItem(e.path, it);
+        const bool is4k = contains(e.label, "4k");
+        const int w = is4k ? 3840 : 1280, h = is4k ? 2160 : 720;
+        const double dur = is4k ? 20.0 : 40.0;
+        std::ostringstream d;
+        d << it.bytes / 1024 << " KiB of " << it.fileSize / 1024 << " KiB (" << std::fixed << std::setprecision(1)
+          << (it.fileSize > 0 ? 100.0 * it.bytes / it.fileSize : 0) << "%), " << std::setprecision(2) << it.seconds << " s, " << it.seeks << " jumps";
+        check(r.pic && r.meta && realPicture(r.rgba) && r.m.width == w && r.m.height == h && std::abs(r.m.durationSec - dur) < 0.5,
+              tag + e.label + ": thumbnail, " + std::to_string(w) + "x" + std::to_string(h) + ", " + std::to_string(static_cast<int>(dur)) + " s", metaText(r));
+        // The header and one keyframe: a small part of the file (the 3 s files above are read whole).
+        check(have && it.result == 1 && it.bytes > 0 && it.bytes < it.fileSize / 5, tag + e.label + ": reads a small part of the file", d.str());
+        costLines.push_back(t.id + " " + e.label + ": " + d.str());
+    }
+    // Made before: from the disk next time (a new cache, as after a restart), nothing over the network.
+    ThumbnailCache again;
+    auto got2 = fetchThumbs(again, top, 30);
+    int same = 0;
+    for (const Browser::Entry& e : top) same += got2[e.path].pic && got2[e.path].rgba == got[e.path].rgba ? 1 : 0;
+    const ThumbnailCache::NetStats st = again.netStats();
+    check(same == static_cast<int>(top.size()) && st.opened == 0 && st.fromDisk == static_cast<int>(top.size()),
+          tag + "after a restart all come from the disk cache, nothing is opened on the share",
+          std::to_string(same) + " same pictures, " + std::to_string(st.opened) + " opened, " + std::to_string(st.fromDisk) + " from disk");
+}
+
+// The file changes on the share (other content, size and date; then only the date): a new thumbnail.
+void thumbChangeTests(const Target& t) {
+    const std::string tag = "thumbs/" + t.id + ": ";
+    const fs::path file = t.dir / "Thumb Change/change me.mp4";
+    ThumbnailCache tc;
+    Browser b;
+    std::vector<Browser::Entry> v = videoRows(b, t.base + "/Thumb Change");
+    if (!check(v.size() == 1, tag + "Thumb Change lists its video")) return;
+    auto g1 = fetchThumbs(tc, v, 30);
+    const ThumbGot first = g1[v[0].path];
+    check(first.pic && first.m.width == 320, tag + "changed file: the first thumbnail (320x240)", metaText(first));
+    const std::size_t filesBefore = std::distance(fs::directory_iterator(thumbDir()), fs::directory_iterator());
+    // Replaced by the 720p clip (as a copy over it on the NAS would): other size, other date.
+    runAsRoot({"cp", (t.dir / "Long Clips/long h264.mp4").string(), file.string()});
+    v = videoRows(b, t.base + "/Thumb Change");
+    if (!check(v.size() == 1 && v[0].size != static_cast<long long>(fs::file_size(t.dir / "Movies A (1995)/Film.mp4")),
+               tag + "changed file: the listing shows the new size")) return;
+    const int madeBefore = tc.netStats().made;
+    auto g2 = fetchThumbs(tc, v, 30);
+    const ThumbGot second = g2[v[0].path];
+    check(second.pic && second.m.width == 1280 && second.m.height == 720 && second.rgba != first.rgba && tc.netStats().made == madeBefore + 1,
+          tag + "changed file (content, size, date): a new thumbnail and resolution", metaText(second));
+    const std::size_t filesAfter = std::distance(fs::directory_iterator(thumbDir()), fs::directory_iterator());
+    check(filesAfter == filesBefore, tag + "changed file: the old thumbnail is removed from the disk cache",
+          std::to_string(filesBefore) + " files before, " + std::to_string(filesAfter) + " after");
+    // Only the date (same bytes): made again too.
+    runAsRoot({"touch", "-d", "2021-03-03 10:00:00 UTC", file.string()});
+    v = videoRows(b, t.base + "/Thumb Change");
+    const int made2 = tc.netStats().made;
+    const int opened2 = tc.netStats().opened;
+    auto g3 = fetchThumbs(tc, v, 30);
+    check(g3[v[0].path].pic && tc.netStats().made == made2 + 1 && tc.netStats().opened == opened2 + 1,
+          tag + "only the date changed: the file is read again for a new thumbnail");
+}
+
+// A refused login is never sent again for thumbnails; a missing one is never tried; after a sign-in
+// they come.
+void thumbLoginTests(const Target& t) {
+    const std::string tag = "thumbs/" + t.id + ": ";
+    SmbCredentialsManager& creds = SmbCredentialsManager::instance();
+    clearThumbDir();
+    Browser b;
+    const std::vector<Browser::Entry> top = videoRows(b, t.root);  // (listed with the right login)
+    std::vector<Browser::Entry> some;
+    for (const char* n : {"plain.mp4", "Tom & Jerry.mkv", "moov at end.mp4", "with space.mp4"}) {
+        if (const Browser::Entry* e = findRow(top, n)) some.push_back(*e);
+    }
+    if (!check(some.size() == 4, tag + "login: four videos listed to ask for")) return;
+    // (a) user name, no password: nothing is opened on the share (SFTP: one try, which may use a key;
+    //     no password is sent, and after it fails nothing more)
+    {
+        ThumbnailCache tc;
+        creds.addOrUpdateShare(shareFor(t, "", false));
+        const int before = failedLogins(t);
+        auto g = fetchThumbs(tc, some, 4);
+        int pics = 0;
+        for (auto& kv : g) pics += kv.second.pic ? 1 : 0;
+        const int maxOpened = t.proto == "sftp" ? 1 : 0;
+        check(pics == 0 && tc.netStats().opened <= maxOpened && failedLogins(t) == before,
+              tag + (t.proto == "sftp" ? "login missing: no thumbnail, one key try at most, no password sent"
+                                       : "login missing: no thumbnail, nothing opened or sent"),
+              std::to_string(tc.netStats().opened) + " opened, " + std::to_string(failedLogins(t) - before) + " failed logins");
+    }
+    // (b) a wrong saved password: tried once at most, then never again
+    {
+        ThumbnailCache tc;
+        creds.addOrUpdateShare(shareFor(t, "definitely-wrong-password", true));
+        const int before = failedLogins(t);
+        auto g = fetchThumbs(tc, some, 3);
+        const int afterFirst = failedLogins(t);
+        g = fetchThumbs(tc, some, 4);  // asked again every frame, as App does
+        const int afterMore = failedLogins(t);
+        int pics = 0;
+        for (auto& kv : g) pics += kv.second.pic ? 1 : 0;
+        ThumbnailCache::NetItem it;
+        check(pics == 0 && afterFirst - before <= 1, tag + "wrong saved password: no thumbnail, at most one try",
+              std::to_string(afterFirst - before) + " failed logins, " + std::to_string(tc.netStats().opened) + " opened");
+        check(afterMore == afterFirst && tc.netStats().opened <= 1, tag + "wrong saved password: never sent again (7 s of asking for 4 files)",
+              std::to_string(afterMore - afterFirst) + " more failed logins");
+        check(tc.netItem(some[0].path, it) ? it.result == 3 : true, tag + "wrong saved password: remembered as failed");
+        // (c) signed in again: they come without anything else being done
+        saveLogin(t);
+        auto ok = fetchThumbs(tc, some, 40);
+        int good = 0;
+        for (auto& kv : ok) good += kv.second.pic && realPicture(kv.second.rgba) ? 1 : 0;
+        check(good == 4, tag + "after the right login is saved, the thumbnails come", std::to_string(good) + " of 4");
+    }
+}
+
+// While a network video plays (or buffers) nothing is fetched; paused (full buffer) or closed they come.
+void thumbPlaybackTests() {
+    const std::string tag = "thumbs/playback: ";
+    const Target& src = target(gTargets.front().id);
+    clearThumbDir();
+    std::vector<Browser::Entry> files;
+    for (const Target& t : gTargets) {
+        if (t.id == "smb-locked") continue;
+        Browser b;
+        for (const Browser::Entry& e : videoRows(b, t.root)) {
+            if (e.label == "plain.mp4" || e.label == "Tom & Jerry.mkv") files.push_back(e);
+        }
+    }
+    check(!netplay::busy(), tag + "netplay::busy() is false with no network video open");
+    MediaEngine e;
+    e.setMuted(true);
+    if (!check(e.open(src.base + "/Long Clips/long h264.mp4"), tag + "a 40 s network video opens (" + src.id + ")", e.lastError())) return;
+    e.setPaused(false);
+    VideoFrame f;
+    auto watch = [&] { e.latestFrame(f); };
+    ThumbnailCache tc;
+    const auto t0 = Clock::now();
+    bool busyAll = true;
+    while (since(t0) < 5) {
+        fetchThumbs(tc, files, 0.2, true, watch);
+        busyAll = busyAll && netplay::busy();
+    }
+    int pics = 0;
+    for (const Browser::Entry& x : files) {
+        std::vector<uint8_t> px;
+        pics += tc.get(x.path, px) ? 1 : 0;
+    }
+    check(busyAll, tag + "netplay::busy() holds while it plays");
+    check(tc.netStats().opened == 0 && pics == 0, tag + "nothing is fetched while a network video plays (5 s, " + std::to_string(files.size()) + " files asked for)",
+          std::to_string(tc.netStats().opened) + " opened, " + std::to_string(pics) + " pictures");
+    // Paused: once its buffer is full and nothing reads for 3 s, the network is free.
+    e.setPaused(true);
+    auto g = fetchThumbs(tc, files, 30, true, watch);
+    int paused = 0;
+    for (auto& kv : g) paused += kv.second.pic ? 1 : 0;
+    check(paused == static_cast<int>(files.size()), tag + "paused (buffer full): the thumbnails come", std::to_string(paused) + " of " + std::to_string(files.size()));
+    // Playing again: new requests wait again.
+    clearThumbDir();
+    ThumbnailCache tc2;
+    e.setPaused(false);
+    const auto t1 = Clock::now();
+    while (since(t1) < 1.0) watch();
+    const auto t2 = Clock::now();
+    while (since(t2) < 4) fetchThumbs(tc2, files, 0.2, true, watch);
+    check(tc2.netStats().opened == 0, tag + "playing again: nothing fetched (4 s)", std::to_string(tc2.netStats().opened) + " opened");
+    e.close();
+    check(!netplay::busy(), tag + "netplay::busy() is false once the video is closed");
+    auto g2 = fetchThumbs(tc2, files, 40);
+    int after = 0;
+    for (auto& kv : g2) after += kv.second.pic ? 1 : 0;
+    check(after == static_cast<int>(files.size()), tag + "closed: the thumbnails come", std::to_string(after) + " of " + std::to_string(files.size()));
+}
+
+// Vault shares (in a child process of its own: a vault share stays private until the program ends).
+// The WebDAV server becomes a vault share; locked, nothing is asked for; unlocked, thumbnails are made
+// and stored encrypted; locked again, nothing is left in memory; nothing about it is logged.
+int davRequests() {
+    std::ifstream in(C.davLog);
+    std::string line;
+    int n = 0;
+    while (std::getline(in, line)) ++n;
+    return n;
+}
+void vaultThumbTests(const std::string& ownLog) {
+    const std::string tag = "thumbs/vault: ";
+    const Target& t = target("dav");
+    SmbCredentialsManager& creds = SmbCredentialsManager::instance();
+    VaultManager& vm = VaultManager::instance();
+    // Unlocking (VaultManager makes or opens vault.key in the scratch HOME and opens the vault's share
+    // list) and locking (it closes the shares and drops the key; App clears the vault's thumbnails).
+    std::error_code mk;
+    fs::create_directories(fs::path(std::getenv("HOME")) / ".config/pixelvr", mk);  // (the player's settings folder)
+    auto unlock = [&] {
+        vm.unlock();
+        return vaultcrypto::hasKey() && creds.vaultSharesOpen();
+    };
+    auto lock = [&](ThumbnailCache& tc) {
+        vm.lock();
+        tc.clearPrivateThumbs();
+    };
+    if (!check(unlock(), tag + "the vault's share list opens")) return;
+    SmbShare s = shareFor(t, C.pass, true);
+    s.vault = true;
+    if (!check(creds.addOrUpdateShare(s) && SmbCredentialsManager::isVaultShareUri(t.root), tag + "the WebDAV server is a vault share")) return;
+    Browser b;
+    const std::vector<Browser::Entry> files = videoRows(b, t.root);
+    if (!check(files.size() >= 10, tag + "the vault share lists its videos", std::to_string(files.size()) + " (" + b.status() + ")")) return;
+    clearThumbDir();
+    const fs::path vdir = vm.thumbsDir();
+    std::error_code ec;
+    fs::remove_all(vdir, ec);
+
+    ThumbnailCache tc;
+    lock(tc);
+    const int reqBefore = davRequests();
+    auto g0 = fetchThumbs(tc, files, 3);
+    nap(300);
+    int pics = 0;
+    for (auto& kv : g0) pics += kv.second.pic || kv.second.meta ? 1 : 0;
+    check(pics == 0 && tc.netStats().opened == 0 && davRequests() == reqBefore, tag + "locked: nothing asked for, nothing sent to the server",
+          std::to_string(tc.netStats().opened) + " opened, " + std::to_string(davRequests() - reqBefore) + " requests");
+
+    if (!check(unlock(), tag + "unlocked again")) return;
+    auto g1 = fetchThumbs(tc, files, 90);
+    int good = 0;
+    for (auto& kv : g1) good += kv.second.pic && kv.second.meta && realPicture(kv.second.rgba) ? 1 : 0;
+    check(good == static_cast<int>(files.size()), tag + "unlocked: thumbnails and info for the vault share", std::to_string(good) + " of " + std::to_string(files.size()));
+    // Stored encrypted, in the vault's folder; nothing in the normal cache.
+    int inCache = 0, inVault = 0, plain = 0;
+    for (const auto& e : fs::directory_iterator(thumbDir(), ec)) {
+        inCache += e.path().extension() == ".rgba" || e.path().extension() == ".meta" ? 1 : 0;
+    }
+    const std::size_t thumbBytes = static_cast<std::size_t>(ThumbnailCache::kWidth) * ThumbnailCache::kHeight * 4;
+    for (const auto& e : fs::directory_iterator(vdir, ec)) {
+        if (e.path().extension() != ".rgba") continue;
+        ++inVault;
+        const std::string data = readFile(e.path());
+        for (auto& kv : g1) {
+            if (data.size() == thumbBytes || contains(data, std::string(kv.second.rgba.begin(), kv.second.rgba.begin() + 4096))) ++plain;
+        }
+    }
+    check(inCache == 0, tag + "nothing in the normal thumbnail cache", std::to_string(inCache) + " files");
+    check(inVault == static_cast<int>(files.size()) && plain == 0, tag + "stored encrypted in the vault's thumbnail folder",
+          std::to_string(inVault) + " pictures, " + std::to_string(plain) + " readable");
+    bool namesHidden = true;
+    for (const auto& e : fs::directory_iterator(vdir, ec)) {
+        for (const Browser::Entry& f : files) {
+            if (contains(e.path().filename().string(), std::to_string(std::hash<std::string>{}(f.path)))) namesHidden = false;
+        }
+    }
+    check(namesHidden, tag + "file names in the vault's folder do not come from the address alone");
+
+    lock(tc);
+    int left = 0;
+    for (const Browser::Entry& f : files) {
+        std::vector<uint8_t> px;
+        ThumbnailCache::MediaMeta m;
+        left += (tc.get(f.path, px) || tc.getMeta(f.path, m)) ? 1 : 0;
+    }
+    ThumbnailCache::NetItem it;
+    check(left == 0 && !tc.netItem(files[0].path, it), tag + "locked again: no picture, info or record left in memory", std::to_string(left));
+    const int opened = tc.netStats().opened;
+    fetchThumbs(tc, files, 2);
+    check(tc.netStats().opened == opened, tag + "locked again: asking does nothing");
+
+    unlock();
+    ThumbnailCache tc2;
+    auto g2 = fetchThumbs(tc2, files, 30);
+    int same = 0;
+    for (const Browser::Entry& f : files) same += g2[f.path].pic && g2[f.path].rgba == g1[f.path].rgba ? 1 : 0;
+    check(same == static_cast<int>(files.size()) && tc2.netStats().opened == 0, tag + "unlocked after a restart: from the encrypted cache, nothing opened",
+          std::to_string(same) + " same, " + std::to_string(tc2.netStats().opened) + " opened");
+    lock(tc2);
+
+    const std::string text = readFile(ownLog);
+    std::vector<std::string> found;
+    for (const std::string& w : {std::string("Thumbnail"), C.davHost, std::string("dav://"), std::string("plain.mp4"), std::string("Tom & Jerry")}) {
+        if (contains(text, w)) found.push_back(w);
+    }
+    check(found.empty(), tag + "the log says nothing about the vault share's thumbnails, names or address",
+          found.empty() ? std::to_string(text.size()) + " bytes of log" : join(found));
+    // (Unlocking wrote the recovery note next to the program, as the player does: not left in the build folder.)
+    std::error_code rec;
+    fs::remove(vm.recoveryFile(), rec);
+    fs::remove(fs::path(vm.recoveryFile()).parent_path(), rec);
+}
+
+pid_t spawnVaultChild(const std::string& self, const std::string& conf, const std::string& logFile) {
+    const pid_t pid = fork();
+    if (pid == 0) {
+        const int fd = ::open(logFile.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0600);
+        ::dup2(fd, 2);
+        execl(self.c_str(), self.c_str(), "--vault-thumbs", "--conf", conf.c_str(), static_cast<char*>(nullptr));
+        _exit(127);
+    }
+    return pid;
+}
+
+// ---------------------------------------------------------------------------------------------
+// 9. Logs
 // ---------------------------------------------------------------------------------------------
 void probeSweep() {
     // A short sweep over every protocol with every kind of call that logs names: list, open, download, delete.
@@ -1386,7 +1813,7 @@ pid_t spawnProbe(const std::string& self, const std::string& conf, const std::st
     return pid;
 }
 
-void logTests(const std::string& defaultLog, const std::string& detailedLog) {
+void logTests(const std::string& defaultLog, const std::string& detailedLog, bool thumbsRan) {
     const std::string text = readFile(defaultLog);
     {
         // (Only something in a build made with sanitizers: tools/nettest/README.md, "Sanitizers".)
@@ -1412,6 +1839,9 @@ void logTests(const std::string& defaultLog, const std::string& detailedLog) {
         if (contains(text, n)) leaked.push_back(n.substr(0, 40));
     }
     check(leaked.empty(), "log/default: none of the " + std::to_string(checked) + " file and folder names appears in the log", join(leaked, 10));
+    if (thumbsRan) {
+        check(contains(text, "Thumbnail generated for"), "log/default: network thumbnails were logged, so the name check above covers them");
+    }
     std::vector<std::string> hosts;
     for (const std::string& h : {C.smbHost, C.sshHost, C.sshHost2, C.davHost}) {
         if (contains(text, h)) hosts.push_back(h);
@@ -1439,6 +1869,7 @@ void logTests(const std::string& defaultLog, const std::string& detailedLog) {
 int main(int argc, char** argv) {
     std::string confFile;
     bool probe = false;
+    bool vaultChild = false;  // --vault-thumbs: the vault-share thumbnail checks (run as a child)
     std::set<std::string> only;  // --only login,list,sort,play,download,robust,delete,logs
     std::set<std::string> targets;  // --targets smb-guest,smb-secure,smb-locked,sftp,dav (default: all)
     for (int i = 1; i < argc; ++i) {
@@ -1453,8 +1884,9 @@ int main(int argc, char** argv) {
             while (std::getline(ss, part, ',')) only.insert(part);
         }
         else if (!std::strcmp(argv[i], "--probe")) probe = true;
+        else if (!std::strcmp(argv[i], "--vault-thumbs")) vaultChild = true;
         else {
-            std::fprintf(stderr, "usage: net_test [--conf <file>] [--only login,list,sort,play,download,robust,delete,logs] [--probe]\n");
+            std::fprintf(stderr, "usage: net_test [--conf <file>] [--only login,list,sort,play,download,robust,thumbs,delete,logs] [--probe]\n");
             return 100;
         }
     }
@@ -1473,7 +1905,7 @@ int main(int argc, char** argv) {
     setenv("NO_PROXY", "*", 1);
     setenv("no_proxy", "*", 1);
     // A scratch HOME (set before the credentials manager or the browser first reads it).
-    const fs::path home = fs::path(C.dir) / (probe ? "home-probe" : "home-run");
+    const fs::path home = fs::path(C.dir) / (probe ? "home-probe" : vaultChild ? "home-vault" : "home-run");
     std::error_code ec;
     fs::remove_all(home, ec);
     fs::create_directories(home, ec);
@@ -1492,6 +1924,12 @@ int main(int argc, char** argv) {
     }
     if (probe) {
         probeSweep();
+        return 0;
+    }
+    if (vaultChild) {
+        // (stderr, the player's log, was pointed at player-vault.log by the parent.)
+        vaultThumbTests((fs::path(C.dir) / "player-vault.log").string());
+        std::ofstream(fs::path(C.dir) / "vault-counts") << gPass << " " << gFail << "\n";
         return 0;
     }
 
@@ -1546,6 +1984,32 @@ int main(int argc, char** argv) {
         if (have("smb-secure") && have("sftp") && have("dav")) failureTests();
         for (const char* id : four) concurrencyTests(target(id));
     });
+    // Before delete (that removes videos from the top folders).
+    section("thumbs", "thumbnails of network files", [&] {
+        std::vector<std::string> cost;
+        for (const char* id : five) thumbTests(target(id), cost);
+        for (const char* id : four) thumbChangeTests(target(id));
+        for (const char* id : {"smb-secure", "sftp", "dav"}) {
+            if (have(id)) thumbLoginTests(target(id));
+        }
+        thumbPlaybackTests();
+        for (const std::string& line : cost) info("thumbs/cost: " + line.substr(0, line.find(':')), line.substr(line.find(':') + 2));
+        if (have("dav")) {
+            char self[4096];
+            const ssize_t n = ::readlink("/proc/self/exe", self, sizeof(self) - 1);
+            self[n > 0 ? n : 0] = '\0';
+            std::error_code ec;
+            fs::remove(fs::path(C.dir) / "vault-counts", ec);
+            const pid_t pid = spawnVaultChild(self, confFile, (fs::path(C.dir) / "player-vault.log").string());
+            int status = 0;
+            ::waitpid(pid, &status, 0);
+            int p = 0, f = -1;
+            std::ifstream(fs::path(C.dir) / "vault-counts") >> p >> f;
+            if (f < 0) check(false, "thumbs/vault: the vault child ran to the end", "exit status " + std::to_string(status));
+            gPass += p;
+            gFail += std::max(0, f);
+        }
+    });
     section("delete", "delete", [&] {
         for (const char* id : five) deleteTests(target(id));
         if (have("smb-locked")) readOnlyShareTests();
@@ -1560,7 +2024,7 @@ int main(int argc, char** argv) {
         const pid_t pid = spawnProbe(self, confFile, detailedLog);
         int status = 0;
         ::waitpid(pid, &status, 0);
-        logTests(defaultLog, detailedLog);
+        logTests(defaultLog, detailedLog, want("thumbs"));
     });
 
     std::printf("\n== summary: %d passed, %d failed, %d known, %d skipped, %d info (%.0f s) ==\n", gPass, gFail, gKnown, gSkip, gInfo, since(t0));
