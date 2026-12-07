@@ -374,6 +374,9 @@ if(PIXELVR_BUILD_TOOLS)
     target_link_libraries(log_redact_test PRIVATE pixelvr_core)
     add_executable(power_monitor_test tools/power_monitor_test.cpp)
     target_link_libraries(power_monitor_test PRIVATE pixelvr_core)
+    # Network test harness: needs the servers of tools/nettest (see tools/nettest/README.md).
+    add_executable(net_test tools/nettest/net_test.cpp)
+    target_link_libraries(net_test PRIVATE pixelvr_core)
 endif()
 
 # First-party plugins (docs/concepts/PLUGIN_SYSTEM_SPEC.md). Each lands in

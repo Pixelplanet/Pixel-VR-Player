@@ -1,0 +1,1417 @@
+// Network test harness: runs the player's own network code (Browser, remote_fs, SmbCredentialsManager,
+// MediaEngine) headlessly against the real Samba / OpenSSH / Apache(mod_dav) servers that
+// tools/nettest/servers.sh starts, filled with the tree tools/nettest/make_tree.sh makes.
+//
+//   net_test [--conf <file>]            all checks (run.sh does this)
+//   net_test --probe [--conf <file>]    a short sweep only, for the log check with PIXELVR_LOG_DETAILED=1
+//
+// One line per check: PASS / FAIL / SKIP / KNOWN / INFO, then a summary. Exit code = number of FAILs
+// (255 at most). KNOWN is a check that fails because of something that is understood and left alone on
+// purpose (see tools/nettest/README.md); INFO records behaviour that is documented, not judged.
+//
+// The program calls the classes the way App does: shares are saved like the share editor does, a login
+// asked for is answered like the sign-in dialog does (setSessionLogin, retryScan, takeLoginNeed,
+// keepSessionLogin / dropSessionLogin), Browser::poll() is driven in a loop, a folder is entered with
+// activate(). HOME points at a scratch folder: nothing of a real user's configuration is read or written.
+#include "media/media_engine.hpp"
+#include "net/remote_fs.hpp"
+#include "net/smb_credentials.hpp"
+#include "ui/browser.hpp"
+#include "util/logging.hpp"
+
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <map>
+#include <set>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace fs = std::filesystem;
+using namespace pixelvr;
+using Clock = std::chrono::steady_clock;
+
+namespace {
+
+// ---------------------------------------------------------------------------------------------
+// Configuration (written by servers.sh) and the report
+// ---------------------------------------------------------------------------------------------
+struct Conf {
+    std::string dir, smbHost, sshHost, sshHost2, davHost, user, pass, smbLog, sshLog, davLog;
+    int sshPort = 2222, davPort = 8080;
+} C;
+
+bool loadConf(const std::string& file) {
+    std::ifstream in(file);
+    if (!in) return false;
+    std::string line;
+    while (std::getline(in, line)) {
+        const auto eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        const std::string k = line.substr(0, eq), v = line.substr(eq + 1);
+        if (k == "dir") C.dir = v;
+        else if (k == "smb_host") C.smbHost = v;
+        else if (k == "ssh_host") C.sshHost = v;
+        else if (k == "ssh_host2") C.sshHost2 = v;
+        else if (k == "ssh_port") C.sshPort = std::atoi(v.c_str());
+        else if (k == "dav_host") C.davHost = v;
+        else if (k == "dav_port") C.davPort = std::atoi(v.c_str());
+        else if (k == "user") C.user = v;
+        else if (k == "pass") C.pass = v;
+        else if (k == "smb_log") C.smbLog = v;
+        else if (k == "ssh_log") C.sshLog = v;
+        else if (k == "dav_log") C.davLog = v;
+    }
+    return !C.dir.empty() && !C.user.empty();
+}
+
+int gPass = 0, gFail = 0, gSkip = 0, gKnown = 0, gInfo = 0;
+
+void report(const char* status, const std::string& name, const std::string& detail) {
+    std::printf("%-5s %s%s%s\n", status, name.c_str(), detail.empty() ? "" : " - ", detail.c_str());
+    std::fflush(stdout);
+}
+bool check(bool ok, const std::string& name, const std::string& detail = "") {
+    if (ok) {
+        ++gPass;
+        report("PASS", name, detail);
+    } else {
+        ++gFail;
+        report("FAIL", name, detail);
+    }
+    return ok;
+}
+void skip(const std::string& name, const std::string& why) {
+    ++gSkip;
+    report("SKIP", name, why);
+}
+// A check that is known to fail for a reason that is understood and left alone (see the README).
+// If it passes, it is a plain PASS (the thing got fixed).
+void known(bool ok, const std::string& name, const std::string& why) {
+    if (ok) {
+        ++gPass;
+        report("PASS", name, "(was KNOWN: " + why + ")");
+    } else {
+        ++gKnown;
+        report("KNOWN", name, why);
+    }
+}
+void info(const std::string& name, const std::string& text) {
+    ++gInfo;
+    report("INFO", name, text);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Small helpers
+// ---------------------------------------------------------------------------------------------
+double since(Clock::time_point t) { return std::chrono::duration<double>(Clock::now() - t).count(); }
+void nap(int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }
+
+std::string readFile(const fs::path& p) {
+    std::ifstream in(p, std::ios::binary);
+    std::stringstream ss;
+    ss << in.rdbuf();
+    return ss.str();
+}
+bool contains(const std::string& hay, const std::string& needle) { return hay.find(needle) != std::string::npos; }
+bool endsWith(const std::string& s, const std::string& suf) {
+    return s.size() >= suf.size() && s.compare(s.size() - suf.size(), suf.size(), suf) == 0;
+}
+std::string join(const std::vector<std::string>& v, std::size_t max = 6) {
+    std::string out;
+    for (std::size_t i = 0; i < v.size() && i < max; ++i) out += (i ? "; " : "") + v[i];
+    if (v.size() > max) out += "; ... (" + std::to_string(v.size()) + " in all)";
+    return out;
+}
+
+// One folder level of the served copy on disk: what the player must see. stat() follows links (that is
+// what a server shows for a link), lstat() says whether it is one.
+struct Node {
+    std::string name;
+    bool dir = false, link = false;
+    long long size = 0, mtime = 0;
+};
+std::vector<Node> readLocal(const fs::path& d) {
+    std::vector<Node> out;
+    std::error_code ec;
+    for (fs::directory_iterator it(d, ec), end; !ec && it != end; it.increment(ec)) {
+        Node n;
+        n.name = it->path().filename().string();
+        struct stat ls{}, st{};
+        if (::lstat(it->path().c_str(), &ls) != 0) continue;
+        n.link = S_ISLNK(ls.st_mode);
+        if (::stat(it->path().c_str(), &st) != 0) continue;  // a broken link: not listed by any server
+        n.dir = S_ISDIR(st.st_mode);
+        n.size = st.st_size;
+        n.mtime = n.link ? ls.st_mtime : st.st_mtime;
+        out.push_back(std::move(n));
+    }
+    return out;
+}
+void collectNames(const fs::path& d, std::set<std::string>& names) {
+    for (const Node& n : readLocal(d)) {
+        names.insert(n.name);
+        if (n.dir && !n.link) collectNames(d / n.name, names);
+    }
+}
+bool sameFile(const fs::path& a, const fs::path& b) {
+    std::error_code ec;
+    return fs::is_regular_file(a, ec) && fs::is_regular_file(b, ec) && fs::file_size(a, ec) == fs::file_size(b, ec) &&
+           readFile(a) == readFile(b);
+}
+// Differences between two folder trees (names, kinds, bytes), empty when they match.
+void diffTrees(const fs::path& a, const fs::path& b, const std::string& rel, std::vector<std::string>& out) {
+    std::map<std::string, Node> ma, mb;
+    for (const Node& n : readLocal(a)) ma[n.name] = n;
+    for (const Node& n : readLocal(b)) mb[n.name] = n;
+    for (const auto& [name, n] : ma) {
+        const auto it = mb.find(name);
+        if (it == mb.end()) {
+            out.push_back("missing: " + rel + name);
+        } else if (n.dir != it->second.dir) {
+            out.push_back("kind differs: " + rel + name);
+        } else if (n.dir) {
+            diffTrees(a / name, b / name, rel + name + "/", out);
+        } else if (!sameFile(a / name, b / name)) {
+            out.push_back("bytes differ: " + rel + name);
+        }
+    }
+    for (const auto& [name, n] : mb) {
+        if (!ma.count(name)) out.push_back("extra: " + rel + name);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Driving the Browser the way App does
+// ---------------------------------------------------------------------------------------------
+// Calls Browser::poll() until `done` holds (App calls it once per frame).
+bool pumpUntil(Browser& b, const std::function<bool()>& done, double timeoutSec) {
+    const auto t0 = Clock::now();
+    while (since(t0) < timeoutSec) {
+        std::string play;
+        b.poll(play);
+        if (done()) return true;
+        nap(4);
+    }
+    return false;
+}
+// Opens `uri` and waits for the listing to land (retryScan is what App calls after a sign-in).
+bool navigate(Browser& b, const std::string& uri, double timeoutSec = 40) {
+    const unsigned serial = b.scanSerial();
+    b.retryScan(uri);
+    return pumpUntil(b, [&] { return b.scanSerial() != serial && !b.isScanning(); }, timeoutSec);
+}
+std::vector<Browser::Entry> rows(const Browser& b) {
+    std::vector<Browser::Entry> out;
+    for (const Browser::Entry& e : b.entries()) {
+        if (!e.isBack && !e.path.empty()) out.push_back(e);
+    }
+    return out;
+}
+const Browser::Entry* findRow(const std::vector<Browser::Entry>& v, const std::string& name) {
+    for (const Browser::Entry& e : v) {
+        std::string label = e.label;
+        if (!label.empty() && label.back() == '/') label.pop_back();
+        if (label == name) return &e;
+    }
+    return nullptr;
+}
+bool isVid(const std::string& name) { return endsWith(name, ".mp4") || endsWith(name, ".mkv"); }
+
+// ---------------------------------------------------------------------------------------------
+// The servers under test
+// ---------------------------------------------------------------------------------------------
+struct Target {
+    std::string id;     // "smb-guest", "smb-secure", "smb-locked", "sftp", "dav"
+    std::string proto;  // smb | sftp | dav
+    std::string root;   // where the browser opens it
+    std::string base;   // the address children are made from (no trailing slash)
+    fs::path dir;       // the served copy on disk
+    bool needsLogin = false;
+    bool hasLinks = false;  // symlinks in the tree
+    std::string host;
+    int port = 0;
+    std::string share;  // smb share name
+};
+std::vector<Target> gTargets;
+
+const Target& target(const std::string& id) {
+    for (const Target& t : gTargets) {
+        if (t.id == id) return t;
+    }
+    std::fprintf(stderr, "no target %s\n", id.c_str());
+    std::exit(2);
+}
+void makeTargets() {
+    const fs::path data = fs::path(C.dir) / "data";
+    auto smb = [&](const std::string& id, const std::string& share, bool login) {
+        Target t;
+        t.id = id;
+        t.proto = "smb";
+        t.host = C.smbHost;
+        t.share = share;
+        t.root = t.base = "smb://" + C.smbHost + "/" + share;
+        t.dir = data / id;
+        t.needsLogin = login;
+        t.hasLinks = true;
+        gTargets.push_back(t);
+    };
+    smb("smb-guest", "guest", false);
+    smb("smb-secure", "secure", true);
+    smb("smb-locked", "locked", false);
+    Target s;
+    s.id = "sftp";
+    s.proto = "sftp";
+    s.host = C.sshHost;
+    s.port = C.sshPort;
+    s.dir = data / "sftp";
+    s.root = s.base = "sftp://" + C.sshHost + ":" + std::to_string(C.sshPort) + s.dir.string();
+    s.needsLogin = true;
+    s.hasLinks = true;
+    gTargets.push_back(s);
+    Target d;
+    d.id = "dav";
+    d.proto = "dav";
+    d.host = C.davHost;
+    d.port = C.davPort;
+    d.dir = data / "dav";
+    d.base = "dav://" + C.davHost + ":" + std::to_string(C.davPort);
+    d.root = d.base + "/";
+    d.needsLogin = true;
+    gTargets.push_back(d);
+}
+
+// A share saved the way the share editor saves it.
+SmbShare shareFor(const Target& t, const std::string& pw, bool savePassword) {
+    SmbShare s;
+    s.protocol = t.proto;
+    s.port = t.port;
+    s.host = t.host;
+    s.share = t.proto == "smb" ? t.share : "";
+    s.username = C.user;
+    s.password = pw;
+    s.workgroup = "WORKGROUP";
+    s.name = s.host + (s.share.empty() ? "" : "/" + s.share);
+    s.id = s.name;
+    s.savePassword = savePassword;
+    return s;
+}
+void saveLogin(const Target& t) { SmbCredentialsManager::instance().addOrUpdateShare(shareFor(t, C.pass, true)); }
+
+// Failed logins the server has seen for the test user, from the server's own log (a moment is
+// given for the server to write its line).
+int failedLogins(const Target& t) {
+    nap(250);
+    int n = 0;
+    std::string line;
+    if (t.proto == "smb") {
+        std::ifstream in(C.smbLog);
+        while (std::getline(in, line)) {
+            if (contains(line, "Auth:") && contains(line, "\\[" + C.user + "]") && !contains(line, "NT_STATUS_OK")) ++n;
+        }
+    } else if (t.proto == "sftp") {
+        std::ifstream in(C.sshLog);
+        while (std::getline(in, line)) {
+            if (contains(line, "Failed password for") && contains(line, " " + C.user + " ")) ++n;
+        }
+    } else {
+        std::ifstream in(C.davLog);
+        while (std::getline(in, line)) {  // "%h %u %>s %m %U"
+            if (contains(line, " " + C.user + " 401 ")) ++n;
+        }
+    }
+    return n;
+}
+
+// ---------------------------------------------------------------------------------------------
+// 1. Logins
+// ---------------------------------------------------------------------------------------------
+struct SignIn {
+    bool asked = false;    // the folder asked for a login again
+    bool refused = false;  // ... and said the one given was not accepted
+    bool opened = false;   // the folder opened with it
+    std::string status;
+};
+// What App::submitShareLogin / pollShareLogin do.
+SignIn signIn(Browser& b, const std::string& uri, const std::string& user, const std::string& pw, bool save) {
+    SmbCredentialsManager& creds = SmbCredentialsManager::instance();
+    SmbCredentialsManager::LoginTarget lt;
+    creds.loginTargetFor(uri, lt);
+    creds.setSessionLogin(lt, user, pw);
+    SignIn r;
+    navigate(b, uri);
+    Browser::LoginNeed need;
+    r.asked = b.takeLoginNeed(need);
+    r.refused = r.asked && need.refused;
+    r.status = b.status();
+    if (!r.asked && b.currentLocation() == uri && b.lastScanOk()) {
+        r.opened = creds.keepSessionLogin(lt, save);
+    } else {
+        creds.dropSessionLogin(lt);
+    }
+    return r;
+}
+
+void loginTests(const Target& t) {
+    const std::string tag = "login/" + t.id + ": ";
+    SmbCredentialsManager& creds = SmbCredentialsManager::instance();
+    Browser b;
+    // (a) Nothing saved: the folder asks for a user name and password.
+    navigate(b, t.root);
+    Browser::LoginNeed need;
+    bool asked = b.takeLoginNeed(need);
+    check(asked && !need.refused && contains(b.status(), "needs a user name and password"),
+          tag + "no login saved: the folder asks for one", "status: " + b.status());
+    check(rows(b).empty(), tag + "an asking folder lists nothing");
+
+    // (b) A share saved with a user name and no password (saving off): asks before anything is sent,
+    //     except SFTP, which may sign in with a key (the server is tried).
+    creds.addOrUpdateShare(shareFor(t, "", false));
+    const int before = failedLogins(t);
+    navigate(b, t.root);
+    asked = b.takeLoginNeed(need);
+    check(asked && !need.refused, tag + "user name but no password: asks for the password", "status: " + b.status());
+    if (t.proto == "sftp") {
+        skip(tag + "no password: nothing sent to the server", "SFTP may sign in with a key, so the server is asked");
+    } else {
+        check(failedLogins(t) == before, tag + "no password: nothing sent to the server",
+              std::to_string(failedLogins(t) - before) + " attempts seen");
+    }
+
+    // (c) A saved password that is wrong (the share editor): "not accepted", then never sent again.
+    creds.addOrUpdateShare(shareFor(t, "definitely-wrong-password", true));
+    const int beforeWrong = failedLogins(t);
+    navigate(b, t.root);
+    asked = b.takeLoginNeed(need);
+    const int afterWrong = failedLogins(t);
+    check(asked && need.refused && contains(b.status(), "was not accepted"), tag + "wrong saved password: \"not accepted\"", "status: " + b.status());
+    check(afterWrong > beforeWrong, tag + "wrong saved password: the server saw the attempt",
+          std::to_string(afterWrong - beforeWrong) + " failed login(s) in its log");
+    // The browser tries again by itself in many places (rescan, going into a folder, a thumbnail ...):
+    // none of it may send the refused login again.
+    for (int i = 0; i < 3; ++i) navigate(b, t.root);
+    navigate(b, t.base + "/Old Stuff");
+    b.rescan();
+    pumpUntil(b, [&] { return !b.isScanning(); }, 10);
+    b.takeLoginNeed(need);
+    const int afterRetries = failedLogins(t);
+    check(afterRetries == afterWrong, tag + "a refused login is never sent again (5 more tries)",
+          std::to_string(afterRetries - afterWrong) + " more failed login(s)");
+    check(creds.loginRefused(t.root), tag + "the refusal is remembered (loginRefused)");
+
+    // (c2) Another wrong password typed in the sign-in dialog: one more try is allowed, then not again.
+    SignIn w = signIn(b, t.root, C.user, "another-wrong-password", true);
+    const int afterTyped = failedLogins(t);
+    check(w.asked && w.refused && !w.opened && contains(w.status, "was not accepted"),
+          tag + "wrong password typed in the sign-in: \"not accepted\"", "status: " + w.status);
+    check(afterTyped > afterRetries, tag + "a typed login gets one more try even where one was refused",
+          std::to_string(afterTyped - afterRetries) + " failed login(s)");
+    for (int i = 0; i < 3; ++i) navigate(b, t.root);
+    b.takeLoginNeed(need);
+    check(failedLogins(t) == afterTyped, tag + "and that one is not sent again either", std::to_string(failedLogins(t) - afterTyped) + " more");
+
+    // (d) The right password: opens, is kept, and works for subfolders.
+    SignIn r = signIn(b, t.root, C.user, C.pass, true);
+    check(r.opened && !r.asked, tag + "right password: the folder opens", "status: " + r.status);
+    check(!rows(b).empty(), tag + "right password: the listing has entries", std::to_string(rows(b).size()) + " rows");
+    check(navigate(b, t.base + "/Old Stuff") && findRow(rows(b), "old notes.txt") != nullptr,
+          tag + "right password: a subfolder lists too");
+    SmbShare saved;
+    check(creds.findShare(t.host, t.proto == "smb" ? t.share : "", saved, t.proto, t.port) && saved.password == C.pass,
+          tag + "the login is saved with the share");
+}
+
+void sftpHostKeyTests() {
+    // The player trusts a host on first use and remembers its key (a temp HOME is used here: the
+    // file is $HOME/.config/pixelvr/known_hosts). A different key later is refused.
+    const std::string home = std::getenv("HOME");
+    const fs::path kh = fs::path(home) / ".config/pixelvr/known_hosts";
+    std::error_code ec;
+    fs::create_directories(kh.parent_path(), ec);
+    {
+        // Another name of the same server, known by a key that is not its own.
+        std::ofstream out(kh, std::ios::app);
+        out << "[" << C.sshHost2 << "]:" << C.sshPort
+            << " ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGKeeqJIZVeD57ETq963FsrKoNR53ZqY0mBRRFxUIa+O wrong\n";
+    }
+    const Target& t = target("sftp");
+    Browser b;
+    const std::string wrongUri = "sftp://" + C.sshHost2 + ":" + std::to_string(C.sshPort) + t.dir.string();
+    navigate(b, wrongUri);
+    Browser::LoginNeed need;
+    const bool asked = b.takeLoginNeed(need);
+    check(!asked && !b.lastScanOk() && contains(b.status(), "host key changed"),
+          "sftp/hostkey: a changed host key is refused (no login asked, nothing listed)", "status: " + b.status());
+    check(rows(b).empty(), "sftp/hostkey: nothing is listed from a server with a changed key");
+    // (Its login is only tried after the key is accepted: so no login of the test user reached it.)
+    const std::string before = fs::exists(kh, ec) ? readFile(kh) : "";
+    check(!contains(before, "[" + C.sshHost + "]"), "sftp/hostkey: the real server is not known yet (first use is still to come)");
+}
+void sftpFirstUseCheck() {
+    const fs::path kh = fs::path(std::getenv("HOME")) / ".config/pixelvr/known_hosts";
+    const std::string text = fs::exists(kh) ? readFile(kh) : "";
+    check(contains(text, "[" + C.sshHost + "]:" + std::to_string(C.sshPort)),
+          "sftp/hostkey: first use is trusted and the key remembered in known_hosts");
+    // The wrong line is untouched (a refused key is never overwritten).
+    check(contains(text, "AAAAC3NzaC1lZDI1NTE5AAAAIGKeeqJIZVeD57ETq963FsrKoNR53ZqY0mBRRFxUIa+O"),
+          "sftp/hostkey: the refused key's line is left as it was");
+}
+
+void savedFileCheck() {
+    const fs::path f = fs::path(std::getenv("HOME")) / ".config/pixelvr/smb_shares.json";
+    const std::string text = fs::exists(f) ? readFile(f) : "";
+    check(!text.empty() && contains(text, C.user), "login/file: the saved shares are in smb_shares.json");
+    check(!contains(text, C.pass), "login/file: no password in plain text in smb_shares.json");
+    struct stat st{};
+    check(::stat(f.c_str(), &st) == 0 && (st.st_mode & 077) == 0, "login/file: smb_shares.json is private (0600)");
+}
+
+// ---------------------------------------------------------------------------------------------
+// 2. Listing
+// ---------------------------------------------------------------------------------------------
+struct Problems {
+    std::map<std::string, std::vector<std::string>> by;
+    int folders = 0, entries = 0;
+    void add(const std::string& kind, const std::string& msg) { by[kind].push_back(msg); }
+};
+
+void compareFolder(Browser& b, const Target& t, const std::string& rel, Problems& P) {
+    const std::string uri = rel.empty() ? t.root : t.base + "/" + rel;
+    if (!navigate(b, uri)) {
+        P.add("scan", "no listing for a folder (timeout): " + rel);
+        return;
+    }
+    ++P.folders;
+    const std::vector<Browser::Entry> got = rows(b);
+    P.entries += static_cast<int>(got.size());
+    if (!b.status().empty() || !b.lastScanOk()) P.add("scan", "folder '" + rel + "' said: " + b.status());
+    const std::vector<Node> want = readLocal(t.dir / rel);
+    for (const Node& n : want) {
+        const bool hidden = !n.name.empty() && n.name[0] == '.';
+        const Browser::Entry* e = findRow(got, n.name);
+        if (hidden) {
+            if (e != nullptr) {
+                P.add("hidden", n.name);
+            }
+            continue;
+        }
+        if (e == nullptr) {
+            P.add("missing", rel + "/" + n.name);
+            continue;
+        }
+        if (e->label != n.name + (n.dir ? "/" : "")) P.add("label", e->label + " for " + n.name);
+        if (e->isDir != n.dir) P.add("kind", n.name + (e->isDir ? " shown as folder" : " shown as file"));
+        const std::string childUri = (uri.back() == '/' ? uri.substr(0, uri.size() - 1) : uri) + "/" + n.name;
+        if (e->path != childUri) P.add("path", e->path + " expected " + childUri);
+        if (!e->inShare) P.add("inshare", n.name + " not marked as inside a share");
+        if (!n.dir) {
+            if (e->size != n.size) P.add("size", n.name + ": " + std::to_string(e->size) + " expected " + std::to_string(n.size));
+            if (e->isVideo != isVid(n.name)) P.add("video", n.name + (e->isVideo ? " flagged as video" : " not flagged as video"));
+        }
+        if (!n.link && e->mtime != n.mtime) {
+            P.add(n.dir ? "dirtime" : "filetime",
+                  n.name + ": " + std::to_string(e->mtime) + " expected " + std::to_string(n.mtime));
+        }
+    }
+    std::set<std::string> wanted;
+    for (const Node& n : want) wanted.insert(n.name + (n.dir ? "/" : ""));
+    for (const Browser::Entry& e : got) {
+        if (!wanted.count(e.label)) P.add("extra", rel + "/" + e.label);
+    }
+    // Down into every real folder (a link to a folder is listed, not walked: its target is walked itself).
+    for (const Node& n : want) {
+        if (n.dir && !n.link && !(n.name[0] == '.')) compareFolder(b, t, rel.empty() ? n.name : rel + "/" + n.name, P);
+    }
+}
+
+void listingTests(const Target& t) {
+    const std::string tag = "list/" + t.id + ": ";
+    Browser b;
+    Problems P;
+    const auto t0 = Clock::now();
+    compareFolder(b, t, "", P);
+    const std::string scope = std::to_string(P.folders) + " folders, " + std::to_string(P.entries) + " rows, " +
+                              std::to_string(since(t0)).substr(0, 4) + " s";
+    auto verdict = [&](const char* kind, const char* what) {
+        const auto it = P.by.find(kind);
+        const bool ok = it == P.by.end();
+        check(ok, tag + what, ok ? scope : join(it->second));
+    };
+    verdict("scan", "every folder lists without an error");
+    verdict("missing", "every name is listed (spaces # % ' & () é ü 日本, 210 characters)");
+    verdict("label", "names and the folder slash are shown as they are");
+    verdict("path", "each row's address is the folder address + the name");
+    verdict("kind", "folders and files are told apart");
+    verdict("size", "file sizes match");
+    verdict("filetime", "file modification times match");
+    verdict("dirtime", "folder modification times are there (1.23)");
+    verdict("video", "videos are recognised, text and data files are not");
+    verdict("inshare", "rows are marked as inside a share");
+    verdict("extra", "nothing extra is listed");
+    const bool hiddenOk = !P.by.count("hidden");
+    if (t.proto == "smb") {
+        known(hiddenOk, tag + "files and folders starting with a dot are skipped (as for local, SFTP and WebDAV)",
+              "SMB lists dot files: scanSmbInto has no check for them");
+    } else {
+        check(hiddenOk, tag + "files and folders starting with a dot are skipped", hiddenOk ? scope : join(P.by["hidden"]));
+    }
+    // Entering folders the way the UI does (activate on a row, then the up row).
+    {
+        Browser n;
+        bool ok = navigate(n, t.root);
+        std::string where = "";
+        for (const char* step : {"deep", "a", "b", "c", "d"}) {
+            const auto r = n.entries();
+            int idx = -1;
+            for (std::size_t i = 0; i < r.size(); ++i) {
+                if (r[i].label == std::string(step) + "/") idx = static_cast<int>(i);
+            }
+            if (idx < 0) { ok = false; break; }
+            n.setSelected(idx);
+            std::string play;
+            const unsigned serial = n.scanSerial();
+            ok = ok && n.activate(play) == Browser::Result::Navigated && pumpUntil(n, [&] { return n.scanSerial() != serial && !n.isScanning(); }, 30);
+            where += std::string(step) + "/";
+        }
+        ok = ok && findRow(rows(n), "leaf.mkv") != nullptr;
+        check(ok, tag + "enter 5 nested folders with activate() and find the file", "at " + where);
+        // Up row back to the top.
+        bool up = true;
+        for (int i = 0; i < 5 && up; ++i) {
+            const auto r = n.entries();
+            int idx = -1;
+            for (std::size_t k = 0; k < r.size(); ++k) {
+                if (r[k].isBack) idx = static_cast<int>(k);
+            }
+            if (idx < 0) { up = false; break; }
+            n.setSelected(idx);
+            std::string play;
+            const unsigned serial = n.scanSerial();
+            up = n.activate(play) == Browser::Result::Navigated && pumpUntil(n, [&] { return n.scanSerial() != serial && !n.isScanning(); }, 30);
+        }
+        check(up && findRow(rows(n), "deep") != nullptr, tag + "the up row climbs back to the top of the share");
+    }
+    // Empty folder: just the up row, no error.
+    {
+        Browser n;
+        navigate(n, t.base + "/Empty Folder");
+        check(rows(n).empty() && n.lastScanOk() && n.status().empty(), tag + "an empty folder lists nothing and is not an error");
+    }
+    // The links folder: a link to a folder is a folder, a link to a file a file.
+    if (t.hasLinks) {
+        Browser n;
+        navigate(n, t.base + "/Link Holder");
+        const auto r = rows(n);
+        const Browser::Entry* lf = findRow(r, "link to folder");
+        const Browser::Entry* lk = findRow(r, "link to file");
+        check(lf && lf->isDir && lk && !lk->isDir && lk->size == 18, tag + "symlinks: a link to a folder lists as a folder, a link to a file as a file",
+              lf && lk ? std::string(lf->isDir ? "dir" : "file") + " / " + (lk->isDir ? "dir" : "file") + " size " + std::to_string(lk->size)
+                       : "a link is not listed");
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 3. Sorting
+// ---------------------------------------------------------------------------------------------
+void sortTests(const Target& t) {
+    const std::string tag = "sort/" + t.id + ": ";
+    Browser b;
+    const std::vector<Node> disk = readLocal(t.dir);
+    std::map<std::string, Node> byName;
+    for (const Node& n : disk) byName[n.name] = n;
+    const char* modeName[] = {"Name", "Newest", "Largest"};
+    for (int mode = 0; mode < 3; ++mode) {
+        for (int rev = 0; rev < 2; ++rev) {
+            b.setSortMode(mode, rev != 0);
+            if (!navigate(b, t.root)) {
+                check(false, tag + modeName[mode] + (rev ? " reversed" : "") + ": listing");
+                continue;
+            }
+            std::vector<std::string> got;
+            std::vector<Browser::Entry> r = rows(b);
+            struct K {
+                std::string label;
+                bool dir, media;
+                long long mtime, size;
+            };
+            std::vector<K> expect;
+            bool dirsFirst = true, seenFile = false;
+            for (const Browser::Entry& e : r) {
+                got.push_back(e.label);
+                if (!e.isDir) seenFile = true;
+                else if (seenFile) dirsFirst = false;
+                std::string name = e.label;
+                if (e.isDir) name.pop_back();
+                const auto it = byName.find(name);
+                if (it == byName.end()) continue;
+                expect.push_back({e.label, e.isDir, !e.isDir && isVid(name), it->second.mtime, e.isDir ? 0 : it->second.size});
+            }
+            // The documented order: folders, then files; files that are videos ahead of other files;
+            // inside that by the key (equal keys stay A-Z, also reversed).
+            std::stable_sort(expect.begin(), expect.end(), [&](const K& a, const K& c) {
+                if (a.dir != c.dir) return a.dir;
+                if (a.media != c.media) return a.media;
+                if (mode == 1 && a.mtime != c.mtime) return rev ? a.mtime < c.mtime : a.mtime > c.mtime;
+                if (mode == 2 && a.size != c.size) return rev ? a.size < c.size : a.size > c.size;
+                if (mode == 0 && rev) return c.label < a.label;
+                return a.label < c.label;
+            });
+            std::vector<std::string> want;
+            for (const K& k : expect) want.push_back(k.label);
+            std::string detail;
+            if (got != want) {
+                for (std::size_t i = 0; i < got.size() && i < want.size(); ++i) {
+                    if (got[i] != want[i]) {
+                        detail = "first difference at row " + std::to_string(i) + ": got '" + got[i] + "', expected '" + want[i] + "'";
+                        break;
+                    }
+                }
+                if (detail.empty()) detail = "different number of rows";
+            }
+            check(got == want && dirsFirst, tag + modeName[mode] + (rev ? ", reversed" : ""),
+                  got == want ? std::to_string(got.size()) + " rows" + (dirsFirst ? "" : ", but a folder came after a file") : detail);
+        }
+    }
+    // A sort chosen while the listing is open applies to the next scan the same way (App: setSortMode + rescan).
+    b.setSortMode(1, false);
+    b.rescan();
+    pumpUntil(b, [&] { return !b.isScanning(); }, 30);
+    const auto r1 = rows(b);
+    b.setSortMode(1, true);
+    b.rescan();
+    pumpUntil(b, [&] { return !b.isScanning(); }, 30);
+    const auto r2 = rows(b);
+    check(!r1.empty() && r1.size() == r2.size() && r1.front().label != r2.front().label,
+          tag + "reversing the active order flips the first folder", r1.empty() ? "" : r1.front().label + " vs " + r2.front().label);
+    b.setSortMode(0, false);
+}
+
+// ---------------------------------------------------------------------------------------------
+// 4. Playback (MediaEngine over the network)
+// ---------------------------------------------------------------------------------------------
+struct PlayOut {
+    bool opened = false;
+    std::string err, codec;
+    int w = 0, h = 0;
+    double duration = 0, seekedTo = -1;
+    int frames = 0;
+    bool varied = false;
+};
+PlayOut playOnce(const std::string& uri) {
+    PlayOut o;
+    MediaEngine e;
+    e.setMuted(true);
+    if (!e.open(uri)) {
+        o.err = e.lastError();
+        return o;
+    }
+    o.opened = true;
+    o.w = e.width();
+    o.h = e.height();
+    o.duration = e.duration();
+    o.codec = e.codecName();
+    e.setPaused(false);
+    VideoFrame f;
+    uint64_t last = 0;
+    const auto t0 = Clock::now();
+    while (since(t0) < 12.0 && o.frames < 10) {
+        if (e.latestFrame(f) && f.serial != last) {
+            last = f.serial;
+            ++o.frames;
+            if (!f.y.empty()) {
+                const auto mm = std::minmax_element(f.y.begin(), f.y.end());
+                if (*mm.second - *mm.first > 60) o.varied = true;
+            }
+        }
+        nap(5);
+    }
+    // Seek to the middle: frame accurate, so the next frame is at (or just after) the target.
+    e.seek(o.duration / 2.0);
+    const auto t1 = Clock::now();
+    while (since(t1) < 12.0) {
+        if (e.latestFrame(f) && f.serial != last) {
+            last = f.serial;
+            if (!e.seekPending() && f.pts >= o.duration / 2.0 - 0.05) {
+                o.seekedTo = f.pts;
+                break;
+            }
+        }
+        nap(5);
+    }
+    return o;
+}
+
+void playTest(const Target& t, const std::string& name, const char* codec) {
+    const std::string tag = "play/" + t.id + ": ";
+    const std::string uri = (t.proto == "dav" ? t.base : t.base) + "/" + name;
+    const PlayOut o = playOnce(uri);
+    if (!check(o.opened, tag + name + " opens", o.opened ? "" : o.err)) return;
+    std::ostringstream d;
+    d << o.w << "x" << o.h << ", " << o.duration << " s, " << o.codec << ", " << o.frames << " frames, seek -> " << o.seekedTo;
+    check(o.w == 320 && o.h == 240 && std::abs(o.duration - 3.0) < 0.25 && contains(o.codec, codec), tag + name + ": size, duration, codec", d.str());
+    check(o.frames >= 10 && o.varied, tag + name + ": decodes frames with a real picture", d.str());
+    check(o.seekedTo >= o.duration / 2.0 - 0.05 && o.seekedTo < o.duration / 2.0 + 0.8, tag + name + ": seek to the middle lands there", d.str());
+}
+
+void playTests(const Target& t) {
+    // Through the browser: the row's Play result carries the address the engine opens.
+    {
+        Browser b;
+        navigate(b, t.root);
+        const auto r = b.entries();
+        int idx = -1;
+        for (std::size_t i = 0; i < r.size(); ++i) {
+            if (r[i].label == "plain.mp4") idx = static_cast<int>(i);
+        }
+        std::string play;
+        if (idx >= 0) b.setSelected(idx);
+        const bool ok = idx >= 0 && b.activate(play) == Browser::Result::Play && play == t.base + "/plain.mp4";
+        check(ok, "play/" + t.id + ": activate() on a video row returns Play with its address", play);
+    }
+    playTest(t, "plain.mp4", "h264");
+    playTest(t, "Tom & Jerry.mkv", "hevc");
+    playTest(t, "moov at end.mp4", "h264");  // the index is at the far end: needs a seek before the first frame
+    // Odd names must survive the address -> request -> file round trip.
+    for (const char* odd : {"hash#tag.mp4", "percent%20sign.mp4", "it's mine.mp4", "日本語.mp4", "Movie (1995).mp4"}) {
+        const PlayOut o = playOnce(t.base + "/" + odd);
+        check(o.opened && o.frames >= 5, "play/" + t.id + ": odd name opens and decodes: " + odd, o.opened ? std::to_string(o.frames) + " frames" : o.err);
+    }
+    {
+        const PlayOut o = playOnce(t.base + "/deep/a/b/c/d/leaf.mkv");
+        check(o.opened && o.frames >= 5, "play/" + t.id + ": a file 5 folders deep plays", o.opened ? "" : o.err);
+    }
+    {
+        PlayOut o = playOnce(t.base + "/notes.txt");  // not a media file
+        check(!o.opened, "play/" + t.id + ": a text file is refused, not played", o.opened ? "opened?!" : o.err);
+        o = playOnce(t.base + "/no such file.mp4");
+        check(!o.opened, "play/" + t.id + ": a file that is not there fails with a message", o.err);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 5. Downloads (the Browser's own download path)
+// ---------------------------------------------------------------------------------------------
+bool download(Browser& b, const std::string& uri, const std::string& name, bool isDir, std::string& why) {
+    b.startDownload(uri, name, isDir);
+    const bool done = pumpUntil(b,
+                                [&] {
+                                    if (b.downloadActive() || b.hasQueuedDownloads()) return false;
+                                    for (const Browser::DownloadJob& j : b.downloadJobs()) {
+                                        if (j.state == 0 || j.state == 4) return false;
+                                    }
+                                    return true;
+                                },
+                                60);
+    if (!done) {
+        why = "timeout";
+        return false;
+    }
+    const auto& jobs = b.downloadJobs();
+    if (jobs.empty()) {
+        why = "no job: " + b.status();
+        return false;
+    }
+    why = "state " + std::to_string(jobs.back().state) + " " + jobs.back().error + " " + b.status();
+    return jobs.back().state == 1;
+}
+
+void downloadTests(const Target& t) {
+    const std::string tag = "download/" + t.id + ": ";
+    const fs::path out = fs::path(C.dir) / "downloads" / t.id;
+    std::error_code ec;
+    fs::remove_all(out, ec);
+    fs::create_directories(out, ec);
+    Browser b;
+    b.setDownloadDir(out.string());
+    navigate(b, t.root);
+    std::string long210;
+    for (const Node& n : readLocal(t.dir)) {
+        if (n.name.rfind("very long name", 0) == 0) long210 = n.name;
+    }
+    for (const std::string& name : {std::string("plain.mp4"), std::string("100% done.mp4"), std::string("日本語.mp4"),
+                                    std::string("Tom & Jerry.mkv"), std::string("pad-30k.bin"), long210}) {
+        std::string why;
+        const bool ok = download(b, t.base + "/" + name, name, false, why);
+        check(ok && sameFile(out / name, t.dir / name) && !fs::exists(out / (name + ".part")), tag + "file " + (name.size() > 40 ? "(210-character name)" : name) + " arrives intact",
+              ok ? "" : why);
+    }
+    // A folder: everything in it, nested, hidden files too, byte for byte.
+    {
+        std::string why;
+        const bool ok = download(b, t.base + "/Download Me", "Download Me", true, why);
+        std::vector<std::string> diffs;
+        if (ok) diffTrees(t.dir / "Download Me", out / "Download Me", "", diffs);
+        check(ok && diffs.empty(), tag + "folder (nested, hidden file, non-ASCII names) arrives intact", ok ? join(diffs) : why);
+        check(ok && fs::exists(out / "Download Me/.dotfile"), tag + "the hidden file inside the folder is downloaded too");
+    }
+    // A file that is not there fails cleanly (no partial file left behind).
+    {
+        std::string why;
+        const bool ok = download(b, t.base + "/no such file.bin", "no such file.bin", false, why);
+        check(!ok && !fs::exists(out / "no such file.bin") && !fs::exists(out / "no such file.bin.part"),
+              tag + "a file that is not there: the download fails and leaves nothing", why);
+    }
+    // The same file again: already complete, so it is kept (not written twice).
+    {
+        std::string why;
+        const bool ok = download(b, t.base + "/plain.mp4", "plain.mp4", false, why);
+        check(ok && sameFile(out / "plain.mp4", t.dir / "plain.mp4"), tag + "downloading a file that is already there still ends well", why);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 5b. Reading files the way playback does, failures, and everything at once
+// ---------------------------------------------------------------------------------------------
+// openRemoteMedia is what MediaEngine reads through (its own connection per file): the bytes must be
+// the file's, in a straight read and after jumps (a seek in a video is a jump).
+void rangeReadTests(const Target& t) {
+    const std::string tag = "read/" + t.id + ": ";
+    const fs::path local = t.dir / "Download Me/random.bin";
+    const std::string want = readFile(local);
+    std::string err;
+    auto f = openRemoteMedia(t.base + "/Download Me/random.bin", err);
+    if (!check(f != nullptr, tag + "open a 70000-byte file for reading", err)) return;
+    check(f->size() == static_cast<int64_t>(want.size()), tag + "its size is known up front", std::to_string(f->size()));
+    std::string got;
+    std::vector<uint8_t> buf(5000);
+    for (;;) {
+        const int n = f->read(buf.data(), static_cast<int>(buf.size()));
+        if (n <= 0) break;
+        got.append(reinterpret_cast<const char*>(buf.data()), static_cast<std::size_t>(n));
+    }
+    check(got == want, tag + "a straight read gives the file's bytes", std::to_string(got.size()) + " bytes");
+    // Jumps: random places, short and long reads, near the end, back to the start.
+    std::uint32_t seed = 12345;
+    auto rnd = [&seed](std::uint32_t mod) { seed = seed * 1664525u + 1013904223u; return (seed >> 8) % mod; };
+    int bad = 0, done = 0;
+    std::vector<int64_t> spots = {0, 1, static_cast<int64_t>(want.size()) - 10, 65535, 65536, 32768};
+    for (int i = 0; i < 40; ++i) spots.push_back(rnd(static_cast<std::uint32_t>(want.size() - 1)));
+    for (const int64_t pos : spots) {
+        const int len = static_cast<int>(1 + rnd(9000));
+        if (!f->seek(pos)) { ++bad; continue; }
+        std::string chunk;
+        while (static_cast<int>(chunk.size()) < len) {
+            std::vector<uint8_t> tmp(static_cast<std::size_t>(len) - chunk.size());
+            const int n = f->read(tmp.data(), static_cast<int>(tmp.size()));
+            if (n <= 0) break;
+            chunk.append(reinterpret_cast<const char*>(tmp.data()), static_cast<std::size_t>(n));
+        }
+        const std::string expect = want.substr(static_cast<std::size_t>(pos), std::min<std::size_t>(len, want.size() - static_cast<std::size_t>(pos)));
+        if (chunk != expect) ++bad;
+        ++done;
+    }
+    check(bad == 0, tag + "46 jumps (start, end, 64 KiB edges, random) read the right bytes", std::to_string(bad) + " wrong of " + std::to_string(done));
+    std::string e2;
+    auto none = openRemoteMedia(t.base + "/Download Me/not here.bin", e2);
+    check(none == nullptr && !e2.empty(), tag + "a file that is not there fails with a reason", e2);
+}
+
+// Nothing answering, or nothing there: a clear message, a prompt end, and never a sign-in question.
+void failureTests() {
+    struct Case {
+        std::string name, uri;
+    };
+    const std::vector<Case> cases = {
+        {"SMB server that does not answer", "smb://127.0.0.9/share"},
+        {"SFTP port with nothing on it", "sftp://" + C.sshHost + ":2299/tmp"},
+        {"WebDAV port with nothing on it", "dav://" + C.davHost + ":8099/"},
+        {"SMB folder that is not there", target("smb-secure").base + "/no such folder"},
+        {"SFTP folder that is not there", target("sftp").base + "/no such folder"},
+        {"WebDAV folder that is not there", target("dav").base + "/no such folder"},
+    };
+    for (const Case& c : cases) {
+        Browser b;
+        const auto t0 = Clock::now();
+        const bool landed = navigate(b, c.uri, 60);
+        Browser::LoginNeed need;
+        const bool asked = b.takeLoginNeed(need);
+        check(landed && !b.lastScanOk() && !asked && !b.status().empty() && rows(b).empty() && since(t0) < 40,
+              "fail: " + c.name + ": a message, no listing, no sign-in question", b.status() + " (" + std::to_string(since(t0)).substr(0, 4) + " s)");
+    }
+}
+
+// Playing, downloading and browsing at the same moment, as in the player (libsmbclient is shared).
+void concurrencyTests(const Target& t) {
+    const std::string tag = "concurrent/" + t.id + ": ";
+    const fs::path out = fs::path(C.dir) / "downloads" / (t.id + "-concurrent");
+    std::error_code ec;
+    fs::remove_all(out, ec);
+    fs::create_directories(out, ec);
+    Browser b;
+    b.setDownloadDir(out.string());
+    navigate(b, t.root);
+    MediaEngine e;
+    e.setMuted(true);
+    const bool opened = e.open(t.base + "/plain.mp4");
+    if (!check(opened, tag + "a video opens while the folder is shown", e.lastError())) return;
+    e.setPaused(false);
+    b.startDownload(t.base + "/Download Me", "Download Me", true);
+    VideoFrame f;
+    uint64_t last = 0;
+    int frames = 0, scans = 0, scanFails = 0;
+    const auto t0 = Clock::now();
+    while (since(t0) < 20 && (frames < 25 || scans < 12 || b.downloadActive() || b.hasQueuedDownloads())) {
+        if (scans < 40) {
+            const char* dirs[] = {"Old Stuff", "deep/a/b", "Movies A (1995)", "Tom & Jerry"};
+            if (navigate(b, t.base + "/" + dirs[scans % 4], 20) && b.lastScanOk()) ++scans; else { ++scans; ++scanFails; }
+        }
+        if (e.latestFrame(f) && f.serial != last) { last = f.serial; ++frames; }
+        std::string play;
+        b.poll(play);
+        nap(3);
+    }
+    pumpUntil(b, [&] { return !b.downloadActive() && !b.hasQueuedDownloads(); }, 30);
+    std::vector<std::string> diffs;
+    diffTrees(t.dir / "Download Me", out / "Download Me", "", diffs);
+    check(frames >= 25 && scanFails == 0 && diffs.empty(),
+          tag + "play + browse + folder download together: all three finish correctly",
+          std::to_string(frames) + " frames, " + std::to_string(scans) + " folder reads (" + std::to_string(scanFails) + " failed), download " +
+              (diffs.empty() ? "intact" : join(diffs)));
+}
+
+// ---------------------------------------------------------------------------------------------
+// 6. Delete
+// ---------------------------------------------------------------------------------------------
+struct DelOut {
+    bool started = false, ok = false;
+    std::string why, msg;
+};
+DelOut deleteRow(Browser& b, const std::string& name) {
+    DelOut o;
+    const auto r = rows(b);
+    const Browser::Entry* e = findRow(r, name);
+    if (e == nullptr) {
+        o.why = "no such row";
+        return o;
+    }
+    const Browser::Entry copy = *e;
+    o.started = b.startRemoteDelete(copy, o.why);
+    if (!o.started) return o;
+    bool priv = false;
+    const bool got = pumpUntil(b, [&] { return b.takeRemoteDeleteResult(o.msg, o.ok, priv); }, 60);
+    if (!got) o.msg = "timeout";
+    // poll() rescans the folder again after a delete: wait for it.
+    pumpUntil(b, [&] { return !b.isScanning(); }, 30);
+    return o;
+}
+
+void deleteTests(const Target& t) {
+    const std::string tag = "delete/" + t.id + ": ";
+    Browser b;
+    navigate(b, t.root);
+    // A row that is not a share item cannot be deleted.
+    {
+        bool upRow = false;
+        for (const Browser::Entry& e : b.entries()) {
+            if (e.isBack) upRow = !b.isRemoteDeleteTarget(e);
+        }
+        check(upRow, tag + "the up row is never a delete target");
+    }
+    // A file.
+    {
+        const DelOut d = deleteRow(b, "Delete Me.txt");
+        check(d.started && d.ok && !fs::exists(t.dir / "Delete Me.txt"), tag + "a file is deleted", d.started ? d.msg : d.why);
+        check(d.msg == "Deleted \"Delete Me.txt\"", tag + "the message says what was deleted", d.msg);
+        check(findRow(rows(b), "Delete Me.txt") == nullptr && findRow(rows(b), "Delete Me Too.mp4") != nullptr,
+              tag + "the folder is read again: the file is gone from the list, its neighbour is not");
+    }
+    // Odd names: exactly that item goes, nothing else (an address that was escaped wrongly would hit another file).
+    {
+        std::vector<std::string> bad;
+        std::string long210;
+        for (const Node& n : readLocal(t.dir)) {
+            if (n.name.rfind("very long name", 0) == 0) long210 = n.name;
+        }
+        for (const std::string& name : {std::string("hash#tag.mp4"), std::string("percent%20sign.mp4"), std::string("it's mine.mp4"),
+                                        std::string("100% done.mp4"), std::string("café.mp4"), std::string("日本語.mp4"), long210}) {
+            std::set<std::string> beforeNames;
+            for (const Node& n : readLocal(t.dir)) beforeNames.insert(n.name);
+            const DelOut d = deleteRow(b, name);
+            std::set<std::string> afterNames;
+            for (const Node& n : readLocal(t.dir)) afterNames.insert(n.name);
+            beforeNames.erase(name);
+            if (!d.ok || afterNames != beforeNames) bad.push_back(name.substr(0, 30) + ": " + (d.started ? d.msg : d.why));
+        }
+        check(bad.empty(), tag + "odd names (# % ' é 日本 210 characters): each delete removes exactly that file", join(bad));
+    }
+    // Folders with odd names, and a nested folder with hidden files.
+    {
+        std::vector<std::string> bad;
+        for (const char* name : {"50% Off", "It's a dir", "Hash # Dir", "Ünïcode Dir 日本", "Tom & Jerry"}) {
+            const DelOut d = deleteRow(b, name);
+            if (!d.ok || fs::exists(t.dir / name)) bad.push_back(std::string(name) + ": " + (d.started ? d.msg : d.why));
+        }
+        check(bad.empty(), tag + "folders with odd names are deleted", join(bad));
+        const DelOut d = deleteRow(b, "Delete Folder");
+        check(d.ok && !fs::exists(t.dir / "Delete Folder"), tag + "a folder with 3 levels and hidden files/folders inside goes completely",
+              d.ok ? "" : d.msg);
+        check(findRow(rows(b), "Delete Folder") == nullptr, tag + "and is gone from the list");
+    }
+    // No permission: the folder is root-owned.
+    {
+        const std::string before = readFile(t.dir / "Locked (root owned)/protected.mp4");
+        const DelOut d = deleteRow(b, "Locked (root owned)");
+        const bool intact = fs::exists(t.dir / "Locked (root owned)/protected.mp4") && readFile(t.dir / "Locked (root owned)/protected.mp4") == before;
+        // WebDAV: one DELETE for the folder; the server answers 207 (some items could not go).
+        const bool wording = t.proto == "dav" ? contains(d.msg, "could not be deleted") : contains(d.msg, "no permission");
+        check(d.started && !d.ok && wording && intact, tag + "no permission on a folder: refused with the right message, files intact", d.msg);
+        Browser::LoginNeed need;
+        check(!b.takeLoginNeed(need) && !SmbCredentialsManager::instance().loginRefused(t.root),
+              tag + "no permission is not mistaken for a bad login (no sign-in asked, nothing blocked)");
+        navigate(b, t.root);
+        check(!rows(b).empty(), tag + "the share still lists after a refused delete");
+        // The file itself, deleted from inside the folder: a plain "no permission" everywhere.
+        Browser inner;
+        navigate(inner, t.base + "/Locked (root owned)");
+        const DelOut f = deleteRow(inner, "protected.mp4");
+        check(f.started && !f.ok && contains(f.msg, "no permission") && fs::exists(t.dir / "Locked (root owned)/protected.mp4"),
+              tag + "no permission on a file: the permission message, file intact", f.msg);
+        Browser::LoginNeed need2;
+        check(!inner.takeLoginNeed(need2) && !SmbCredentialsManager::instance().loginRefused(t.root),
+              tag + "... and still not mistaken for a bad login");
+    }
+    // A symlink to a folder inside a folder that is deleted.
+    if (t.hasLinks) {
+        auto count = [&] {
+            int n = 0;
+            for (const char* f : {"target1.txt", "target2.txt", "inner/inner.txt"}) n += fs::exists(t.dir / "Link Target Dir" / f) ? 1 : 0;
+            return n;
+        };
+        const bool notesBefore = fs::exists(t.dir / "notes.txt");
+        const DelOut d = deleteRow(b, "Link Holder");
+        const bool holderGone = !fs::exists(fs::symlink_status(t.dir / "Link Holder"));
+        const int left = count();
+        std::string left2;
+        for (const Node& n : readLocal(t.dir / "Link Holder")) left2 += (left2.empty() ? "" : ", ") + n.name + (n.link ? " (link)" : "");
+        if (left2.empty()) left2 = "nothing";
+        if (t.proto == "sftp") {
+            check(d.ok && holderGone && left == 3 && fs::exists(t.dir / "notes.txt") && notesBefore,
+                  tag + "a symlink to a folder is removed, never followed: the folder it points to is intact", d.msg + "; target files left: " + std::to_string(left) + "/3");
+        } else {
+            info(tag + "symlink to a folder inside a deleted folder (behaviour, accepted risk)",
+                 std::string("delete ") + (d.ok ? "ok" : "failed: " + d.msg) + "; 'Link Holder' " + (holderGone ? "gone" : "still there") +
+                     "; files left in the link's target folder: " + std::to_string(left) + " of 3; the file the file-link pointed to: " +
+                     (fs::exists(t.dir / "notes.txt") ? "intact" : "DELETED") + "; left in 'Link Holder': " + left2);
+        }
+    }
+    // Refused while a download reads it / refused download while it is being deleted. Both are decided
+    // before any poll(), so the outcome does not depend on timing.
+    {
+        const fs::path out = fs::path(C.dir) / "downloads" / (t.id + "-guard");
+        std::error_code ec;
+        fs::remove_all(out, ec);
+        fs::create_directories(out, ec);
+        Browser g;
+        g.setDownloadDir(out.string());
+        navigate(g, t.root);
+        g.startDownload(t.base + "/pad-30k.bin", "pad-30k.bin", false);
+        g.startDownload(t.base + "/pad-1k.bin", "pad-1k.bin", false);  // the second one waits in the queue
+        const auto r = rows(g);
+        const Browser::Entry* queued = findRow(r, "pad-1k.bin");
+        std::string why;
+        const bool refused = queued && !g.startRemoteDelete(*queued, why);
+        check(refused && contains(why, "being downloaded") && fs::exists(t.dir / "pad-1k.bin"),
+              tag + "delete is refused while a download of it is running or queued", why);
+        // The folder holding it too.
+        const Browser::Entry* top = findRow(r, "Download Me");
+        std::string why2;
+        g.startDownload(t.base + "/Download Me", "Download Me", true);
+        const bool refused2 = top && !g.startRemoteDelete(*top, why2);
+        check(refused2 && contains(why2, "being downloaded"), tag + "delete of a folder is refused while it is queued for download", why2);
+        pumpUntil(g, [&] { return !g.downloadActive() && !g.hasQueuedDownloads(); }, 60);
+        // Now the other way round.
+        const auto rowsNow = rows(g);
+        const Browser::Entry* pad = findRow(rowsNow, "pad-5.bin");
+        std::string why3;
+        const bool started = pad && g.startRemoteDelete(*pad, why3);
+        const unsigned jobsBefore = static_cast<unsigned>(g.downloadJobs().size());
+        g.startDownload(t.base + "/pad-5.bin", "pad-5.bin", false);
+        check(started && g.downloadJobs().size() == jobsBefore && contains(g.status(), "being deleted"),
+              tag + "a download of an item that is being deleted is not started",
+              std::string("pad=") + (pad ? "row" : "none") + " started=" + (started ? "1" : "0") + " why=" + why3 + " jobs " +
+                  std::to_string(jobsBefore) + "->" + std::to_string(g.downloadJobs().size()) + " status=" + g.status() + " onNet=" + (g.onNetwork() ? "1" : "0") + " loc=" + g.currentLocation() + " rows=" + std::to_string(rows(g).size()) + (pad ? std::string(" inShare=") + (pad->inShare ? "1" : "0") : ""));
+        std::string msg;
+        bool ok = false, priv = false;
+        pumpUntil(g, [&] { return g.takeRemoteDeleteResult(msg, ok, priv); }, 30);
+        pumpUntil(g, [&] { return !g.isScanning(); }, 30);
+        // One at a time.
+        const auto rowsAgain = rows(g);
+        const Browser::Entry* a = findRow(rowsAgain, "pad-1k.bin");
+        const Browser::Entry* c = findRow(rowsAgain, "pad-30k.bin");
+        std::string w1, w2;
+        const bool s1 = a && g.startRemoteDelete(*a, w1);
+        const bool s2 = c && !g.startRemoteDelete(*c, w2);
+        check(s1 && s2 && contains(w2, "Wait until"), tag + "only one delete runs at a time",
+              std::string("first=") + (a ? "row" : "none") + "/" + (s1 ? "started " : "refused ") + w1 + "; second=" + (c ? "row" : "none") + " " + w2);
+        pumpUntil(g, [&] { return g.takeRemoteDeleteResult(msg, ok, priv); }, 30);
+        pumpUntil(g, [&] { return !g.isScanning(); }, 30);
+    }
+    skip(tag + "refused while the file is playing", "that check lives in App::deleteNetworkEntry (needs the screens): not reachable headlessly");
+}
+
+// The read-only share: every delete is "no permission".
+void readOnlyShareTests() {
+    const Target& t = target("smb-locked");
+    const std::string tag = "delete/" + t.id + ": ";
+    Browser b;
+    navigate(b, t.root);
+    const DelOut f = deleteRow(b, "notes.txt");
+    check(f.started && !f.ok && contains(f.msg, "no permission") && fs::exists(t.dir / "notes.txt"),
+          tag + "read-only share: deleting a file says no permission", f.msg);
+    const DelOut d = deleteRow(b, "Old Stuff");
+    check(d.started && !d.ok && contains(d.msg, "no permission") && fs::exists(t.dir / "Old Stuff/old notes.txt"),
+          tag + "read-only share: deleting a folder says no permission, nothing is removed", d.msg);
+    check(!rows(b).empty() && b.lastScanOk(), tag + "the share lists fine afterwards");
+}
+
+// ---------------------------------------------------------------------------------------------
+// 7. The network list
+// ---------------------------------------------------------------------------------------------
+void networkListTests() {
+    Browser b;
+    const auto t0 = Clock::now();
+    b.openNetwork();
+    const bool done = pumpUntil(b, [&] { return !b.isScanning() && b.entries().size() > 1; }, 90);
+    const double secs = since(t0);
+    if (!check(done, "network list: opens", std::to_string(secs).substr(0, 4) + " s")) return;
+    int configured = 0;
+    bool addRow = false, deletable = false;
+    for (const Browser::Entry& e : b.entries()) {
+        if (e.path == "smb://__add_share__") addRow = true;
+        if (b.isRemoteDeleteTarget(e)) deletable = true;
+        for (const Target& t : gTargets) {
+            if (t.id == "smb-locked" || t.id == "smb-guest") continue;
+            if (contains(e.label, "(" + t.host + ")") || contains(e.label, "(" + t.host + "/")) ++configured;
+        }
+    }
+    check(addRow, "network list: has the '+ Add Network Share' row");
+    check(configured >= 3, "network list: lists the saved shares (SMB, SFTP, WebDAV)", std::to_string(configured) + " found");
+    check(!deletable, "network list: no row (server, share, add button) is a delete target");
+    // Entering a saved share from the list.
+    int idx = -1;
+    for (std::size_t i = 0; i < b.entries().size(); ++i) {
+        if (contains(b.entries()[i].label, "(" + C.sshHost + ")")) idx = static_cast<int>(i);
+    }
+    bool entered = false;
+    if (idx >= 0) {
+        b.setSelected(idx);
+        std::string play;
+        const unsigned serial = b.scanSerial();
+        entered = b.activate(play) == Browser::Result::Navigated && pumpUntil(b, [&] { return b.scanSerial() != serial && !b.isScanning(); }, 30) && !rows(b).empty();
+    }
+    check(entered, "network list: a saved SFTP share opens from the list");
+}
+
+// ---------------------------------------------------------------------------------------------
+// 8. Logs
+// ---------------------------------------------------------------------------------------------
+void probeSweep() {
+    // A short sweep over every protocol with every kind of call that logs names: list, open, download, delete.
+    for (const Target& t : gTargets) {
+        if (t.id == "smb-locked") continue;
+        saveLogin(t);
+        Browser b;
+        const fs::path out = fs::path(C.dir) / "downloads" / ("probe-" + t.id);
+        std::error_code ec;
+        fs::remove_all(out, ec);
+        fs::create_directories(out, ec);
+        b.setDownloadDir(out.string());
+        navigate(b, t.root);
+        navigate(b, t.base + "/Old Stuff");
+        navigate(b, t.root);
+        playOnce(t.base + "/plain.mp4");
+        std::string why;
+        download(b, t.base + "/plain.mp4", "plain.mp4", false, why);
+        deleteRow(b, "Probe Delete Me.txt");
+    }
+}
+
+pid_t spawnProbe(const std::string& self, const std::string& conf, const std::string& logFile) {
+    const pid_t pid = fork();
+    if (pid == 0) {
+        setenv("PIXELVR_LOG_DETAILED", "1", 1);
+        const int fd = ::open(logFile.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0600);
+        ::dup2(fd, 2);
+        const int nul = ::open("/dev/null", O_WRONLY);
+        ::dup2(nul, 1);
+        execl(self.c_str(), self.c_str(), "--probe", "--conf", conf.c_str(), static_cast<char*>(nullptr));
+        _exit(127);
+    }
+    return pid;
+}
+
+void logTests(const std::string& defaultLog, const std::string& detailedLog) {
+    const std::string text = readFile(defaultLog);
+    check(text.size() > 2000, "log/default: the log of the whole run was captured", std::to_string(text.size()) + " bytes");
+    std::set<std::string> names;
+    collectNames(target("smb-guest").dir, names);
+    for (const char* n : {"Delete Me.txt", "Delete Folder", "Locked (root owned)"}) names.insert(n);  // (some are gone by now)
+    names.insert(std::string("very long name very long name"));
+    // Names long enough to be told from ordinary log words ("deep", "Subs" and one-letter files are not).
+    std::vector<std::string> leaked;
+    int checked = 0;
+    for (const std::string& n : names) {
+        if (n.size() < 7) continue;
+        ++checked;
+        if (contains(text, n)) leaked.push_back(n.substr(0, 40));
+    }
+    check(leaked.empty(), "log/default: none of the " + std::to_string(checked) + " file and folder names appears in the log", join(leaked, 10));
+    std::vector<std::string> hosts;
+    for (const std::string& h : {C.smbHost, C.sshHost, C.sshHost2, C.davHost}) {
+        if (contains(text, h)) hosts.push_back(h);
+    }
+    check(hosts.empty(), "log/default: none of the host addresses appears in the log", join(hosts));
+    check(!contains(text, C.user), "log/default: the user name does not appear in the log");
+    check(!contains(text, C.pass) && !contains(text, "definitely-wrong-password") && !contains(text, "another-wrong-password"), "log/default: no password (right or wrong) appears in the log");
+    check(!contains(text, "/tmp/pvr-nettest/data") && !contains(text, C.dir + "/data"), "log/default: no path of the served folders appears in the log");
+
+    const std::string dtext = readFile(detailedLog);
+    check(dtext.size() > 500, "log/detailed: the log of the PIXELVR_LOG_DETAILED=1 sweep was captured", std::to_string(dtext.size()) + " bytes");
+    std::vector<std::string> missing;
+    for (const std::string& h : {C.smbHost, C.sshHost, C.davHost}) {
+        if (!contains(dtext, h)) missing.push_back("host " + h);
+    }
+    for (const char* n : {"plain.mp4", "Probe Delete Me.txt", "Old Stuff"}) {
+        if (!contains(dtext, n)) missing.push_back(std::string("name ") + n);
+    }
+    check(missing.empty(), "log/detailed: with detailed logs the hosts and names are written", join(missing));
+    check(!contains(dtext, C.pass), "log/detailed: even then, no password appears");
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    std::string confFile;
+    bool probe = false;
+    std::set<std::string> only;  // --only login,list,sort,play,download,robust,delete,logs
+    std::set<std::string> targets;  // --targets smb-guest,smb-secure,smb-locked,sftp,dav (default: all)
+    for (int i = 1; i < argc; ++i) {
+        if (!std::strcmp(argv[i], "--conf") && i + 1 < argc) confFile = argv[++i];
+        else if (!std::strcmp(argv[i], "--targets") && i + 1 < argc) {
+            std::stringstream ss(argv[++i]);
+            std::string part;
+            while (std::getline(ss, part, ',')) targets.insert(part);
+        } else if (!std::strcmp(argv[i], "--only") && i + 1 < argc) {
+            std::stringstream ss(argv[++i]);
+            std::string part;
+            while (std::getline(ss, part, ',')) only.insert(part);
+        }
+        else if (!std::strcmp(argv[i], "--probe")) probe = true;
+        else {
+            std::fprintf(stderr, "usage: net_test [--conf <file>] [--only login,list,sort,play,download,robust,delete,logs] [--probe]\n");
+            return 2;
+        }
+    }
+    if (confFile.empty()) confFile = std::string(std::getenv("NT_DIR") ? std::getenv("NT_DIR") : "/tmp/pvr-nettest") + "/conf/nettest.conf";
+    if (!loadConf(confFile)) {
+        std::fprintf(stderr, "net_test: cannot read %s (run tools/nettest/servers.sh start first)\n", confFile.c_str());
+        return 2;
+    }
+    makeTargets();
+    if (!targets.empty() && !probe) {
+        gTargets.erase(std::remove_if(gTargets.begin(), gTargets.end(), [&](const Target& t) { return !targets.count(t.id); }), gTargets.end());
+    }
+
+    // The network traffic of this test is all on loopback: no proxy of the environment gets in the way.
+    for (const char* v : {"http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"}) unsetenv(v);
+    setenv("NO_PROXY", "*", 1);
+    setenv("no_proxy", "*", 1);
+    // A scratch HOME (set before the credentials manager or the browser first reads it).
+    const fs::path home = fs::path(C.dir) / (probe ? "home-probe" : "home-run");
+    std::error_code ec;
+    fs::remove_all(home, ec);
+    fs::create_directories(home, ec);
+    setenv("HOME", home.c_str(), 1);
+    fs::create_directories(fs::path(C.dir) / "downloads", ec);
+
+    const std::string defaultLog = (fs::path(C.dir) / "player-default.log").string();
+    const std::string detailedLog = (fs::path(C.dir) / "player-detailed.log").string();
+    if (!probe) {
+        // The player's log goes to stderr: keep all of it for the privacy checks at the end.
+        const int fd = ::open(defaultLog.c_str(), O_CREAT | O_TRUNC | O_WRONLY | O_APPEND, 0600);
+        ::dup2(fd, 2);
+    }
+    if (probe) {
+        probeSweep();
+        return 0;
+    }
+
+    const auto t0 = Clock::now();
+    std::printf("net_test: SMB %s, SFTP %s:%d, WebDAV %s:%d, tree %s\n", C.smbHost.c_str(), C.sshHost.c_str(), C.sshPort, C.davHost.c_str(), C.davPort,
+                target("sftp").dir.parent_path().string().c_str());
+
+    auto want = [&](const char* name) { return only.empty() || only.count(name) != 0; };
+    auto section = [&](const char* name, const char* title, const std::function<void()>& body) {
+        if (!want(name)) return;
+        std::printf("\n== %s ==\n", title);
+        const auto s0 = Clock::now();
+        body();
+        std::printf("   (%s: %.1f s)\n", name, since(s0));
+    };
+    // The same four servers for the checks that need a login or a real file system.
+    std::vector<const char*> four;
+    for (const char* id : {"smb-guest", "smb-secure", "sftp", "dav"}) {
+        if (targets.empty() || targets.count(id)) four.push_back(id);
+    }
+    auto have = [&](const char* id) { return targets.empty() || targets.count(id) != 0; };
+
+    // 1. logins (first: they leave the shares saved, as the share editor would)
+    section("login", "logins and host keys", [&] {
+        if (have("sftp")) sftpHostKeyTests();
+        for (const char* id : {"smb-secure", "sftp", "dav"}) {
+            if (have(id)) loginTests(target(id));
+        }
+        if (have("sftp")) sftpFirstUseCheck();
+        savedFileCheck();
+    });
+    if (!want("login")) {
+        for (const char* id : {"smb-secure", "sftp", "dav"}) {
+            if (have(id)) saveLogin(target(id));
+        }
+    }
+    if (have("smb-secure")) saveLogin(target("smb-secure"));  // (a saved share for the rest)
+    section("list", "listing", [&] {
+        for (const Target& t : gTargets) listingTests(t);
+        networkListTests();
+    });
+    section("sort", "sorting", [&] { for (const char* id : four) sortTests(target(id)); });
+    section("play", "playback", [&] { for (const char* id : four) playTests(target(id)); });
+    section("download", "downloads", [&] { for (const char* id : four) downloadTests(target(id)); });
+    section("robust", "reading, failures, everything at once", [&] {
+        for (const char* id : four) rangeReadTests(target(id));
+        if (have("smb-secure") && have("sftp") && have("dav")) failureTests();
+        for (const char* id : four) concurrencyTests(target(id));
+    });
+    section("delete", "delete", [&] {
+        for (const char* id : four) deleteTests(target(id));
+        if (have("smb-locked")) readOnlyShareTests();
+    });
+
+    // The detailed-log sweep runs as a child with PIXELVR_LOG_DETAILED=1, after all the other work (so
+    // the default log is complete and contains nothing of it).
+    section("logs", "logs", [&] {
+        char self[4096];
+        const ssize_t n = ::readlink("/proc/self/exe", self, sizeof(self) - 1);
+        self[n > 0 ? n : 0] = '\0';
+        const pid_t pid = spawnProbe(self, confFile, detailedLog);
+        int status = 0;
+        ::waitpid(pid, &status, 0);
+        logTests(defaultLog, detailedLog);
+    });
+
+    std::printf("\n== summary: %d passed, %d failed, %d known, %d skipped, %d info (%.0f s) ==\n", gPass, gFail, gKnown, gSkip, gInfo, since(t0));
+    return gFail > 255 ? 255 : gFail;
+}

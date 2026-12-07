@@ -132,7 +132,7 @@ while IFS= read -r -d '' p; do
 done < <(find . -mindepth 1 -depth -print0)
 
 # --- a fresh copy for every server ---------------------------------------------------------------
-publish() {  # <name> [nolinks]
+publish() {  # <name> [nolinks|public]
   local dest="$DATA/$1"
   "${NT_SUDO[@]}" rm -rf "$dest"
   "${NT_SUDO[@]}" mkdir -p "$dest"
@@ -141,14 +141,16 @@ publish() {  # <name> [nolinks]
     "${NT_SUDO[@]}" find "$dest" -type l -delete
     "${NT_SUDO[@]}" touch -r "$MASTER/Link Holder" "$dest/Link Holder"  # (deleting changed its date)
   fi
+  # A public share: anyone may write (Samba checks a guest's rights against the file modes).
+  if [[ "${2:-}" == public ]]; then "${NT_SUDO[@]}" chmod -R a+rwX "$dest"; fi
   "${NT_SUDO[@]}" chown -R "$NT_USER:$NT_USER" "$dest"
   # Root-owned and not writable by the test user: a delete in it is "no permission". (chown does
   # not touch modification times.)
   "${NT_SUDO[@]}" chown -R root:root "$dest/Locked (root owned)"
   "${NT_SUDO[@]}" chmod -R go-w "$dest/Locked (root owned)"
-  "${NT_SUDO[@]}" chmod 755 "$dest"
+  if [[ "${2:-}" == public ]]; then "${NT_SUDO[@]}" chmod 777 "$dest"; else "${NT_SUDO[@]}" chmod 755 "$dest"; fi
 }
-publish smb-guest
+publish smb-guest public
 publish smb-secure
 publish smb-locked
 publish sftp
