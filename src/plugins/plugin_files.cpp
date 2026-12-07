@@ -114,7 +114,7 @@ bool listFiles(const std::string& dir, std::vector<std::string>& names, std::str
         if (c.ctx) {
             std::lock_guard<std::mutex> lk(smbGlobalLock());
             errno = 0;
-            d = smbc_getFunctionOpendir(c.ctx)(c.ctx, dir.c_str());
+            d = smbc_getFunctionOpendir(c.ctx)(c.ctx, smbUrl(dir).c_str());
             e = errno;
         }
         if (!d) {
@@ -183,7 +183,7 @@ bool readFile(const std::string& uri, std::size_t maxBytes, std::string& out, st
         if (c.ctx) {
             std::lock_guard<std::mutex> lk(smbGlobalLock());
             errno = 0;
-            fd = smbc_getFunctionOpen(c.ctx)(c.ctx, uri.c_str(), O_RDONLY, 0);
+            fd = smbc_getFunctionOpen(c.ctx)(c.ctx, smbUrl(uri).c_str(), O_RDONLY, 0);
             e = errno;
         }
         if (!fd) {

@@ -469,7 +469,7 @@ std::unique_ptr<RemoteFile> openRemoteMedia(const std::string& path, std::string
     }
     smbc_open_fn openFn = (ctx != nullptr) ? smbc_getFunctionOpen(ctx) : nullptr;
     errno = 0;
-    SMBCFILE* file = (openFn != nullptr) ? openFn(ctx, path.c_str(), O_RDONLY, 0) : nullptr;
+    SMBCFILE* file = (openFn != nullptr) ? openFn(ctx, smbUrl(path).c_str(), O_RDONLY, 0) : nullptr;
     if (file == nullptr) {
         const int e = errno;
         if (ctx != nullptr) smbc_free_context(ctx, 1);

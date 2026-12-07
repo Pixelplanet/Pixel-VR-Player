@@ -107,7 +107,7 @@ bool smb_delete_tree(const std::string& uri, bool isDir, int depth, const std::a
     if (!isDir) {
         std::lock_guard<std::mutex> smb(smbGlobalLock());
         errno = 0;
-        if (smbc_unlink(uri.c_str()) == 0) return true;
+        if (smbc_unlink(smbUrl(uri).c_str()) == 0) return true;
         const int e = errno;
         if (e == ENOENT && depth > 0) return true;
         err = smb_delete_error(e);
@@ -123,7 +123,7 @@ bool smb_delete_tree(const std::string& uri, bool isDir, int depth, const std::a
     {
         std::lock_guard<std::mutex> smb(smbGlobalLock());
         errno = 0;
-        const int dh = smbc_opendir(base.c_str());
+        const int dh = smbc_opendir(smbUrl(base).c_str());
         if (dh < 0) {
             const int e = errno;
             if (e == ENOENT && depth > 0) return true;
@@ -145,7 +145,7 @@ bool smb_delete_tree(const std::string& uri, bool isDir, int depth, const std::a
     }
     std::lock_guard<std::mutex> smb(smbGlobalLock());
     errno = 0;
-    if (smbc_rmdir(base.c_str()) == 0) return true;
+    if (smbc_rmdir(smbUrl(base).c_str()) == 0) return true;
     err = smb_delete_error(errno);
     return false;
 }
@@ -514,7 +514,7 @@ void Browser::scanSmbInto(const std::string& uri, ScanResult& out) {
             return;
         }
         errno = 0;
-        const int dh = smbc_opendir(uri.c_str());
+        const int dh = smbc_opendir(smbUrl(uri).c_str());
         openErr = dh < 0 ? errno : 0;
         if (dh >= 0) {
             browsed = true;
@@ -540,7 +540,7 @@ void Browser::scanSmbInto(const std::string& uri, ScanResult& out) {
                         // would mean listing inside every folder under the SMB lock.
                         Entry d{name + "/", child, true, false, false, false};
                         struct stat st{};
-                        if (smbc_stat(child.c_str(), &st) == 0) d.mtime = static_cast<long long>(st.st_mtime);
+                        if (smbc_stat(smbUrl(child).c_str(), &st) == 0) d.mtime = static_cast<long long>(st.st_mtime);
                         d.inShare = true;
                         dirs.push_back(std::move(d));
                         break;
@@ -549,7 +549,7 @@ void Browser::scanSmbInto(const std::string& uri, ScanResult& out) {
                         struct stat st{};
                         long long sz = 0;
                         long long mt = 0;
-                        if (smbc_stat(child.c_str(), &st) == 0) {
+                        if (smbc_stat(smbUrl(child).c_str(), &st) == 0) {
                             sz = static_cast<long long>(st.st_size);
                             mt = static_cast<long long>(st.st_mtime);
                         }
@@ -1751,7 +1751,7 @@ void Browser::startDownloadFile(const std::string& uri, const std::string& local
         if (!loginFailed) {
             std::lock_guard<std::mutex> smb(smbGlobalLock());
             errno = 0;
-            if (smbc_stat(uri.c_str(), &st) == 0) {
+            if (smbc_stat(smbUrl(uri).c_str(), &st) == 0) {
                 total = static_cast<long long>(st.st_size);
                 creds.noteLoginWorked(uri);
             } else if (SmbCredentialsManager::isLoginErrno(errno)) {
@@ -1812,7 +1812,7 @@ void Browser::startDownloadFile(const std::string& uri, const std::string& local
             if (got >= 0 && total > 0 && got != total) {
                 struct stat again{};
                 std::lock_guard<std::mutex> smb(smbGlobalLock());
-                if (smbc_stat(uri.c_str(), &again) == 0 && static_cast<long long>(again.st_size) == got) {
+                if (smbc_stat(smbUrl(uri).c_str(), &again) == 0 && static_cast<long long>(again.st_size) == got) {
                     total = got;
                     dlTotal_.store(total);
                 }
@@ -2026,7 +2026,7 @@ void Browser::startDownloadFolder(const std::string& uri,
                 {
                     std::lock_guard<std::mutex> smb(smbGlobalLock());
                     errno = 0;
-                    d = smbc_opendir(src.c_str());
+                    d = smbc_opendir(smbUrl(src).c_str());
                     if (d < 0 && src == uri) rootErr = errno ? errno : EIO;
                 }
                 if (d < 0) return;
@@ -2053,7 +2053,7 @@ void Browser::startDownloadFolder(const std::string& uri,
                         bool known = false;
                         {
                             std::lock_guard<std::mutex> smb(smbGlobalLock());
-                            known = smbc_stat(s.c_str(), &st) == 0;
+                            known = smbc_stat(smbUrl(s).c_str(), &st) == 0;
                         }
                         total += static_cast<long long>(st.st_size);
                         if (known) sizes[s] = static_cast<long long>(st.st_size);
@@ -2119,7 +2119,7 @@ void Browser::startDownloadFolder(const std::string& uri,
             if (exited && !whole && have >= 0) {  // asked again once: the file may have grown since the walk
                 struct stat again{};
                 std::lock_guard<std::mutex> smb(smbGlobalLock());
-                whole = smbc_stat(src.c_str(), &again) == 0 && static_cast<long long>(again.st_size) == have;
+                whole = smbc_stat(smbUrl(src).c_str(), &again) == 0 && static_cast<long long>(again.st_size) == have;
             }
             if (!exited || !whole || dlAbort_.load()) {
                 if (exited && !whole) PIXELVR_LOG_WARN("Download folder: a file came out incomplete (%lld bytes)", have);
@@ -2153,7 +2153,7 @@ void Browser::startDownloadFolder(const std::string& uri,
             {
                 std::lock_guard<std::mutex> smb(smbGlobalLock());
                 errno = 0;
-                d = smbc_opendir(src.c_str());
+                d = smbc_opendir(smbUrl(src).c_str());
                 openErr = d < 0 ? errno : 0;
             }
             if (d < 0) {
@@ -2586,7 +2586,7 @@ void Browser::measureFolder(const std::string& uri) {
             {
                 std::lock_guard<std::mutex> smb(smbGlobalLock());
                 errno = 0;
-                d = smbc_opendir(src.c_str());
+                d = smbc_opendir(smbUrl(src).c_str());
                 e = d < 0 ? errno : 0;
             }
             if (d < 0) {
@@ -2616,7 +2616,7 @@ void Browser::measureFolder(const std::string& uri) {
                     struct stat st{};
                     {
                         std::lock_guard<std::mutex> smb(smbGlobalLock());
-                        smbc_stat(s.c_str(), &st);
+                        smbc_stat(smbUrl(s).c_str(), &st);
                     }
                     total += static_cast<long long>(st.st_size);
                     measuredSize_.store(total);  // live-updating estimate
