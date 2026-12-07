@@ -777,11 +777,11 @@ std::string remoteBase(const std::string& cacheDir, const std::string& uri, long
     if (!vaultcrypto::keyedName(key, name)) return {};
     return VaultManager::instance().thumbsDir() + "/n" + name;
 }
-std::string fileNameOf(const std::string& uri) {
+[[maybe_unused]] std::string fileNameOf(const std::string& uri) {
     const auto slash = uri.find_last_of('/');
     return slash == std::string::npos ? uri : uri.substr(slash + 1);
 }
-bool parseMetaBytes(const std::string& data, ThumbnailCache::MediaMeta& meta) {
+[[maybe_unused]] bool parseMetaBytes(const std::string& data, ThumbnailCache::MediaMeta& meta) {
     if (data.size() < sizeof(DiskMetaHeader) + sizeof(DiskMetaHints)) return false;
     DiskMetaHeader hdr{};
     DiskMetaHints hints{};
