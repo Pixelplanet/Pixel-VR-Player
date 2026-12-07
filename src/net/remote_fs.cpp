@@ -909,6 +909,11 @@ public:
         curl_off_t len = -1;
         disposition_ = col.disposition;
         if (rc == CURLE_OK && code / 100 == 2) curl_easy_getinfo(curl_, CURLINFO_CONTENT_LENGTH_DOWNLOAD_T, &len);
+        if (rc == CURLE_OK && code == 401) {
+            // The login was refused: not sent a second time for the one-byte try below.
+            err = httpError(code, rc, curl_);
+            return false;
+        }
         if (len < 0) {  // HEAD refused: ask for one byte
             std::string e;
             int64_t total = -1;
