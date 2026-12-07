@@ -749,7 +749,10 @@ void Browser::leaveLoginFolder() {
     const std::string here = location_;
     quietLogin_ = true;
     if (!backLoc_.empty() && backLoc_ != here) {
-        beginScan(backLoc_, backSmb_, true, here);
+        // (A copy: beginScan overwrites backLoc_ with the folder we are leaving, and would then scan
+        // that one again instead of going back.)
+        const std::string back = backLoc_;
+        beginScan(back, backSmb_, true, here);
     } else {
         beginScan("smb://", true, true, here);
     }
