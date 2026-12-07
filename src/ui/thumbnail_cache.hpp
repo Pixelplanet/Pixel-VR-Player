@@ -38,6 +38,29 @@ public:
     // If highPriority is true, it is inserted at the front of the queue (e.g. visible page cards).
     void request(const std::string& videoPath, bool highPriority = false);
 
+    // The same for a video on a network share (smb:// sftp:// dav(s)://), with the size and modification
+    // time from the listing: they key the thumbnail (a share can't be stat'd cheaply), so a changed file
+    // gets a new one. Network thumbnails are made one at a time on a thread of their own, after local
+    // ones, with small reads, never while a network video plays or buffers (netplay::busy), and for a
+    // vault share only while the vault is unlocked (stored encrypted, like vault files). Ask again each
+    // frame while the file is listed: a queued file not asked for in a while is dropped (folder left).
+    void requestRemote(const std::string& uri, long long size, long long mtime, bool highPriority = false);
+
+    // What network thumbnails cost (tests and measurements).
+    struct NetItem {
+        int result = 0;          // 1 made, 2 from the disk cache, 3 failed, 4 interrupted (made again later)
+        long long bytes = 0;     // over the network, read-ahead included
+        long long fileSize = 0;
+        double seconds = 0.0;    // open to picture
+        int seeks = 0;           // jumps the reader made
+    };
+    struct NetStats {
+        int made = 0, fromDisk = 0, failed = 0, interrupted = 0, opened = 0;
+        long long bytes = 0;
+    };
+    NetStats netStats();
+    bool netItem(const std::string& uri, NetItem& out);
+
     // Returns true and copies out the kWidth x kHeight RGBA pixels if ready.
     bool get(const std::string& videoPath, std::vector<uint8_t>& outRgba);
 
@@ -50,12 +73,16 @@ public:
     void forgetUnder(const std::string& path);
 
 private:
+    struct NetRead;
     void workerLoop();
+    void netLoop();
+    void handleRemote(const std::string& uri, long long size, long long mtime);
     void handlePrivate(const std::string& path);  // vault items: encrypted thumbnails, internal folder
     template <class Pred> void forgetIf(Pred pred);
     bool extractThumbnailAndMeta(const std::string& videoPath,
                                  std::vector<uint8_t>& outRgba,
-                                 MediaMeta& outMeta);
+                                 MediaMeta& outMeta,
+                                 NetRead* net = nullptr);
 
     std::string cacheDir_;
     std::mutex mutex_;
@@ -69,6 +96,26 @@ private:
     std::unordered_map<std::string, long long> failed_;  // path -> size+mtime when it failed
     std::atomic<bool> stop_{false};
     std::thread worker_;
+
+    // Network files (all with mutex_ held). netInfo_: size and mtime last listed (what the thumbnail
+    // in memory, or the one queued, belongs to).
+    struct NetInfo {
+        long long size = 0, mtime = 0;
+        int64_t askedMs = 0;  // last asked for (a queued job not asked for a while is dropped)
+    };
+    struct NetFail {
+        long long size = 0, mtime = 0;
+        int kind = 0;          // 1 login missing / refused, 2 network (timeout, server gone), 3 unreadable
+        int64_t atMs = 0;      // when it failed, or (login) when the login was last looked at
+    };
+    std::unordered_map<std::string, NetInfo> netInfo_;
+    std::unordered_map<std::string, NetFail> netFailed_;
+    std::deque<std::string> netQueue_;
+    std::unordered_map<std::string, bool> netQueued_;
+    std::unordered_map<std::string, NetItem> netItems_;
+    NetStats netStats_;
+    std::condition_variable netCv_;
+    std::thread netWorker_;  // started with the first network request
 };
 
 } // namespace pixelvr

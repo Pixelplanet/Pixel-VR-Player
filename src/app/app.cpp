@@ -7730,6 +7730,9 @@ int App::run() {
                             : (e.isVideo ? e.path : "");
                         if (!thumbTarget.empty() && !isRemotePath(thumbTarget)) {
                             thumbnailCache_.request(thumbTarget, /*highPriority=*/true);
+                        } else if (thumbTarget == e.path && isRemotePath(thumbTarget)) {
+                            // A video on a share: keyed by the size and date the listing gave.
+                            thumbnailCache_.requestRemote(thumbTarget, e.size, e.mtime, /*highPriority=*/true);
                         }
                     }
                 }
@@ -7761,6 +7764,9 @@ int App::run() {
                     bool hasMeta = false;
                     if (!thumbTarget.empty() && !isRemotePath(thumbTarget)) {
                         thumbnailCache_.request(thumbTarget);
+                        hasMeta = thumbnailCache_.getMeta(thumbTarget, meta);
+                    } else if (thumbTarget == e.path && isRemotePath(thumbTarget)) {
+                        thumbnailCache_.requestRemote(thumbTarget, e.size, e.mtime);
                         hasMeta = thumbnailCache_.getMeta(thumbTarget, meta);
                     }
 

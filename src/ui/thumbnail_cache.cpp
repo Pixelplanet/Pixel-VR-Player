@@ -2,6 +2,8 @@
 #include "media/vault_avio.hpp"
 #include "app/vault_crypto.hpp"
 #include "app/vault_manager.hpp"
+#include "net/remote_fs.hpp"
+#include "net/smb_credentials.hpp"
 #include "util/logging.hpp"
 
 #include <algorithm>
@@ -14,6 +16,13 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+
+#ifdef __linux__
+#include <sched.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 
 #ifdef PIXELVR_HAVE_MEDIA
 extern "C" {
@@ -144,11 +153,16 @@ ThumbnailCache::ThumbnailCache() {
 }
 
 ThumbnailCache::~ThumbnailCache() {
-    stop_.store(true);
+    {
+        std::lock_guard<std::mutex> lk(mutex_);  // (so a worker between its check and its wait sees it)
+        stop_.store(true);
+    }
     cv_.notify_all();
+    netCv_.notify_all();
     if (worker_.joinable()) {
         worker_.join();
     }
+    if (netWorker_.joinable()) netWorker_.join();
 }
 
 void ThumbnailCache::request(const std::string& videoPath, bool highPriority) {
@@ -226,6 +240,11 @@ void ThumbnailCache::forgetIf(Pred pred) {
     for (auto it = queuedPaths_.begin(); it != queuedPaths_.end();) it = pred(it->first) ? queuedPaths_.erase(it) : std::next(it);
     for (auto it = failed_.begin(); it != failed_.end();) it = pred(it->first) ? failed_.erase(it) : std::next(it);
     queue_.erase(std::remove_if(queue_.begin(), queue_.end(), pred), queue_.end());
+    for (auto it = netInfo_.begin(); it != netInfo_.end();) it = pred(it->first) ? netInfo_.erase(it) : std::next(it);
+    for (auto it = netFailed_.begin(); it != netFailed_.end();) it = pred(it->first) ? netFailed_.erase(it) : std::next(it);
+    for (auto it = netQueued_.begin(); it != netQueued_.end();) it = pred(it->first) ? netQueued_.erase(it) : std::next(it);
+    for (auto it = netItems_.begin(); it != netItems_.end();) it = pred(it->first) ? netItems_.erase(it) : std::next(it);
+    netQueue_.erase(std::remove_if(netQueue_.begin(), netQueue_.end(), pred), netQueue_.end());
 }
 
 void ThumbnailCache::clearPrivateThumbs() {
@@ -239,15 +258,94 @@ void ThumbnailCache::forgetUnder(const std::string& path) {
     });
 }
 
+// One network thumbnail being made: the file on the share behind an FFmpeg reader, what it cost, and
+// when to give up (stopped, a network video started, the vault locked, too slow).
+struct ThumbnailCache::NetRead {
+    std::string uri;
+    std::string name;  // the file name (the SBS / TB guess looks at it, never at the host or folders)
+    std::unique_ptr<RemoteFile> file;
+    std::string openErr;
+    bool vault = false;
+    const std::atomic<bool>* stop = nullptr;
+    std::chrono::steady_clock::time_point deadline;
+    int64_t pos = 0;
+    int seeks = 0;
+    // Why it ended early: 1 a network video plays, 2 stopped / vault locked, 3 too slow, 4 read error.
+    int why = 0;
+#ifdef PIXELVR_HAVE_MEDIA
+    AVIOContext* ctx = nullptr;
+#endif
+    ~NetRead() {
+#ifdef PIXELVR_HAVE_MEDIA
+        if (ctx) {
+            av_freep(&ctx->buffer);
+            avio_context_free(&ctx);
+        }
+#endif
+    }
+    bool cancelled() {
+        if (why == 0) {
+            if (stop->load() || (vault && !vaultcrypto::hasKey())) why = 2;
+            else if (netplay::busy()) why = 1;
+            else if (std::chrono::steady_clock::now() > deadline) why = 3;
+        }
+        return why != 0;
+    }
+#ifdef PIXELVR_HAVE_MEDIA
+    static int readCb(void* opaque, uint8_t* buf, int size) {
+        auto* n = static_cast<NetRead*>(opaque);
+        if (n->cancelled()) return AVERROR_EXIT;
+        const int got = n->file->read(buf, size);
+        if (got < 0) {
+            n->why = 4;
+            return AVERROR(EIO);
+        }
+        if (got == 0) return AVERROR_EOF;
+        n->pos += got;
+        return got;
+    }
+    static int64_t seekCb(void* opaque, int64_t offset, int whence) {
+        auto* n = static_cast<NetRead*>(opaque);
+        const int64_t size = n->file->size();
+        if ((whence & ~AVSEEK_FORCE) == AVSEEK_SIZE) return size;
+        const int w = whence & ~AVSEEK_FORCE;
+        const int64_t target = w == SEEK_SET ? offset : w == SEEK_CUR ? n->pos + offset
+                                                      : (w == SEEK_END && size >= 0 ? size + offset : -1);
+        if (target < 0 || n->cancelled()) return -1;
+        if (target == n->pos) return target;
+        if (!n->file->seek(target)) return -1;
+        ++n->seeks;
+        n->pos = target;
+        return target;
+    }
+    static int interruptCb(void* opaque) { return static_cast<NetRead*>(opaque)->cancelled() ? 1 : 0; }
+#endif
+};
+
 bool ThumbnailCache::extractThumbnailAndMeta(const std::string& videoPath,
                                              std::vector<uint8_t>& outRgba,
-                                             MediaMeta& outMeta) {
+                                             MediaMeta& outMeta,
+                                             NetRead* net) {
 #ifdef PIXELVR_HAVE_MEDIA
     std::unique_ptr<VaultAvio> vaultIo;  // encrypted vault file: decrypted while reading (outlives fmt)
     AVFormatContext* fmt = nullptr;
-    const bool encrypted = vaultcrypto::isEncrypted(videoPath);
-    if (encrypted ? !openVaultFormat(videoPath, fmt, vaultIo)
-                  : (avformat_open_input(&fmt, videoPath.c_str(), nullptr, nullptr) < 0 || !fmt)) {
+    const bool encrypted = !net && vaultcrypto::isEncrypted(videoPath);
+    if (net) {
+        constexpr int kBuf = 64 << 10;
+        auto* buffer = static_cast<unsigned char*>(av_malloc(kBuf));
+        net->ctx = buffer ? avio_alloc_context(buffer, kBuf, 0, net, &NetRead::readCb, nullptr, &NetRead::seekCb)
+                          : nullptr;
+        if (!net->ctx) av_free(buffer);
+        fmt = net->ctx ? avformat_alloc_context() : nullptr;
+        if (!fmt) return false;
+        fmt->pb = net->ctx;
+        fmt->flags |= AVFMT_FLAG_CUSTOM_IO;
+        fmt->interrupt_callback.callback = &NetRead::interruptCb;
+        fmt->interrupt_callback.opaque = net;
+        // (No address for FFmpeg: its messages must not name the share or the file.)
+        if (avformat_open_input(&fmt, nullptr, nullptr, nullptr) < 0) return false;  // (frees fmt)
+    } else if (encrypted ? !openVaultFormat(videoPath, fmt, vaultIo)
+                         : (avformat_open_input(&fmt, videoPath.c_str(), nullptr, nullptr) < 0 || !fmt)) {
         return false;
     }
     if (avformat_find_stream_info(fmt, nullptr) < 0) {
@@ -364,7 +462,7 @@ bool ThumbnailCache::extractThumbnailAndMeta(const std::string& videoPath,
             const float pa = static_cast<float>(sar.num) / static_cast<float>(sar.den);
             if (pa >= 0.25f && pa <= 4.0f) ar *= pa;
         }
-        std::string lowerPath = encrypted && vaultIo ? vaultIo->reader.name() : videoPath;
+        std::string lowerPath = net ? net->name : encrypted && vaultIo ? vaultIo->reader.name() : videoPath;
         for (char& c : lowerPath) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
         const bool isSbs = (lowerPath.find("sbs") != std::string::npos ||
                             lowerPath.find("vr180") != std::string::npos ||
@@ -403,6 +501,7 @@ bool ThumbnailCache::extractThumbnailAndMeta(const std::string& videoPath,
     (void)videoPath;
     (void)outRgba;
     (void)outMeta;
+    (void)net;
     return false;
 #endif
 }
@@ -639,6 +738,293 @@ void ThumbnailCache::workerLoop() {
             failed_[path] = fileStamp(path);  // e.g. no decoder: asking again every frame floods the log
         }
     }
+}
+
+// ---- Network shares ------------------------------------------------------------------------------
+namespace {
+int64_t steadyMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+// A queued file nobody asked for in this long is no longer listed (the folder was left): dropped.
+constexpr int64_t kNetForgetMs = 10'000;
+// A thumbnail that took longer than this is given up (a stalled or very slow server).
+constexpr int kNetDeadlineSec = 30;
+// A network failure (timeout, server gone) is tried again after this long; an unreadable file only
+// when it changed; a missing / refused login when the login changed (looked at once a second).
+constexpr int64_t kNetRetryMs = 5 * 60'000;
+constexpr int64_t kLoginLookMs = 1'000;
+
+// Where a network thumbnail is kept on disk: by address, size and date (a changed file is another
+// one). Vault shares: in the vault's thumbnail folder, named so that only the key can match it.
+std::string remoteBase(const std::string& cacheDir, const std::string& uri, long long size, long long mtime,
+                       bool vault) {
+    const std::string key = uri + "\n" + std::to_string(size) + "\n" + std::to_string(mtime);
+    if (!vault) return cacheDir + "/" + std::to_string(fnv1a64(key));
+    std::string name;
+    if (!vaultcrypto::keyedName(key, name)) return {};
+    return VaultManager::instance().thumbsDir() + "/n" + name;
+}
+std::string fileNameOf(const std::string& uri) {
+    const auto slash = uri.find_last_of('/');
+    return slash == std::string::npos ? uri : uri.substr(slash + 1);
+}
+bool parseMetaBytes(const std::string& data, ThumbnailCache::MediaMeta& meta) {
+    if (data.size() < sizeof(DiskMetaHeader) + sizeof(DiskMetaHints)) return false;
+    DiskMetaHeader hdr{};
+    DiskMetaHints hints{};
+    std::memcpy(&hdr, data.data(), sizeof(hdr));
+    std::memcpy(&hints, data.data() + sizeof(hdr), sizeof(hints));
+    if (hdr.magic != kMetaMagicV2) return false;
+    meta.width = hdr.width;
+    meta.height = hdr.height;
+    meta.fps = hdr.fps;
+    meta.durationSec = hdr.durationSec;
+    meta.projectionHint = hints.projection;
+    meta.stereoHint = hints.stereo;
+    meta.ready = true;
+    return true;
+}
+}  // namespace
+
+void ThumbnailCache::requestRemote(const std::string& uri, long long size, long long mtime, bool highPriority) {
+    if (!isRemotePath(uri)) return;
+    const bool vault = SmbCredentialsManager::isVaultShareUri(uri);
+    if (vault && !vaultcrypto::hasKey()) return;  // locked: nothing is asked for or kept
+    const int64_t now = steadyMs();
+    std::lock_guard<std::mutex> lk(mutex_);
+    if (stop_.load()) return;
+    NetInfo& info = netInfo_[uri];
+    if (info.askedMs != 0 && (info.size != size || info.mtime != mtime)) {
+        // Changed on the share since it was last listed: the old picture goes (memory and disk).
+        cacheOrder_.erase(std::remove(cacheOrder_.begin(), cacheOrder_.end(), uri), cacheOrder_.end());
+        cache_.erase(uri);
+        metaCache_.erase(uri);
+        netItems_.erase(uri);
+        const std::string old = remoteBase(cacheDir_, uri, info.size, info.mtime, vault);
+        if (!old.empty()) {
+            std::error_code ec;
+            fs::remove(old + ".rgba", ec);
+            fs::remove(old + ".meta", ec);
+        }
+    }
+    info.size = size;
+    info.mtime = mtime;
+    info.askedMs = now;
+    if (cache_.find(uri) != cache_.end()) return;
+    if (const auto f = netFailed_.find(uri); f != netFailed_.end()) {
+        NetFail& nf = f->second;
+        bool again = nf.size != size || nf.mtime != mtime;  // changed: try the new one
+        if (!again && nf.kind == 1 && now - nf.atMs >= kLoginLookMs) {
+            nf.atMs = now;
+            again = !SmbCredentialsManager::instance().loginBlocked(uri);  // signed in since
+        }
+        if (!again && nf.kind == 2) again = now - nf.atMs >= kNetRetryMs;
+        if (!again) return;
+        netFailed_.erase(f);
+    }
+    // As for local files: background requests only fill in what is unknown.
+    if (!highPriority) {
+        if (const auto m = metaCache_.find(uri); m != metaCache_.end() && m->second.ready) return;
+    }
+    if (highPriority) {
+        auto it = std::find(netQueue_.begin(), netQueue_.end(), uri);
+        if (it == netQueue_.begin() && it != netQueue_.end()) return;  // already next
+        if (it != netQueue_.end()) netQueue_.erase(it);
+        netQueue_.push_front(uri);
+    } else {
+        if (netQueued_.find(uri) != netQueued_.end()) return;
+        netQueue_.push_back(uri);
+    }
+    netQueued_[uri] = true;
+    if (!netWorker_.joinable()) netWorker_ = std::thread([this] { netLoop(); });
+    netCv_.notify_one();
+}
+
+ThumbnailCache::NetStats ThumbnailCache::netStats() {
+    std::lock_guard<std::mutex> lk(mutex_);
+    return netStats_;
+}
+
+bool ThumbnailCache::netItem(const std::string& uri, NetItem& out) {
+    std::lock_guard<std::mutex> lk(mutex_);
+    const auto it = netItems_.find(uri);
+    if (it == netItems_.end()) return false;
+    out = it->second;
+    return true;
+}
+
+void ThumbnailCache::netLoop() {
+#ifdef __linux__
+    // Lowest priority: never competes with the headset's own threads or a video's decoding.
+    setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)), 10);
+    sched_param sp{};
+    sp.sched_priority = 0;
+    sched_setscheduler(0, SCHED_BATCH, &sp);
+#endif
+    while (!stop_.load()) {
+        std::string uri;
+        long long size = 0, mtime = 0;
+        {
+            std::unique_lock<std::mutex> lk(mutex_);
+            netCv_.wait(lk, [this] { return stop_.load() || !netQueue_.empty(); });
+            if (stop_.load()) break;
+            // After local work, and never while a network video plays or buffers.
+            if (!queue_.empty() || netplay::busy()) {
+                netCv_.wait_for(lk, std::chrono::milliseconds(250), [this] { return stop_.load(); });
+                continue;
+            }
+            uri = netQueue_.front();
+            netQueue_.pop_front();
+            netQueued_.erase(uri);
+            const auto info = netInfo_.find(uri);
+            if (info == netInfo_.end() || steadyMs() - info->second.askedMs > kNetForgetMs) continue;
+            size = info->second.size;
+            mtime = info->second.mtime;
+        }
+        handleRemote(uri, size, mtime);
+    }
+}
+
+void ThumbnailCache::handleRemote(const std::string& uri, long long size, long long mtime) {
+    const bool vault = SmbCredentialsManager::isVaultShareUri(uri);
+    if (vault && !vaultcrypto::hasKey()) return;
+    const bool logIt = !vault;  // (nothing about a vault share in the log)
+    auto fail = [&](int kind, const MediaMeta* meta) {
+        std::lock_guard<std::mutex> lk(mutex_);
+        if (vault && !vaultcrypto::hasKey()) return;
+        netFailed_[uri] = NetFail{size, mtime, kind, steadyMs()};
+        ++netStats_.failed;
+        netItems_[uri].result = 3;
+        const auto info = netInfo_.find(uri);
+        if (meta && meta->ready && info != netInfo_.end() && info->second.size == size && info->second.mtime == mtime) {
+            metaCache_[uri] = *meta;
+        }
+    };
+    // A login known to be missing or refused there: nothing is sent (it would be refused again).
+    if (SmbCredentialsManager::instance().loginBlocked(uri)) {
+        fail(1, nullptr);
+        return;
+    }
+    const std::string base = remoteBase(cacheDir_, uri, size, mtime, vault);
+    if (base.empty()) return;  // (vault locked meanwhile)
+    if (vault) {
+        std::error_code ec;
+        fs::create_directories(fs::path(base).parent_path(), ec);
+        fs::permissions(fs::path(base).parent_path(), fs::perms::owner_all, fs::perm_options::replace, ec);
+    }
+    // Made before (this file at this size and date): from the disk, nothing over the network.
+    auto store = [&](std::vector<uint8_t>&& rgba, const MediaMeta& meta, int result, const NetItem* item) {
+        std::lock_guard<std::mutex> lk(mutex_);
+        if (vault && !vaultcrypto::hasKey()) return false;  // locked while it was made
+        if (item) {
+            netItems_[uri] = *item;
+            netStats_.bytes += item->bytes;
+        }
+        netItems_[uri].result = result;
+        if (result == 2) ++netStats_.fromDisk;
+        else ++netStats_.made;
+        const auto info = netInfo_.find(uri);
+        if (info == netInfo_.end() || info->second.size != size || info->second.mtime != mtime) return false;  // changed
+        remember(uri, std::move(rgba));
+        if (meta.ready) metaCache_[uri] = meta;
+        return true;
+    };
+    {
+        std::string pixels, metaBytes;
+        MediaMeta meta{};
+        bool ok = readBytes(base + ".rgba", pixels) && readBytes(base + ".meta", metaBytes);
+        if (ok && vault) {
+            std::string plainPixels, plainMeta;
+            ok = vaultcrypto::decryptBlob(pixels, plainPixels) && vaultcrypto::decryptBlob(metaBytes, plainMeta);
+            pixels.swap(plainPixels);
+            metaBytes.swap(plainMeta);
+        }
+        if (ok && pixels.size() == kThumbBytes && parseMetaBytes(metaBytes, meta)) {
+            std::error_code ec;
+            fs::last_write_time(base + ".rgba", fs::file_time_type::clock::now(), ec);  // recently used
+            store(std::vector<uint8_t>(pixels.begin(), pixels.end()), meta, 2, nullptr);
+            return;
+        }
+    }
+
+    NetRead net;
+    net.uri = uri;
+    net.name = fileNameOf(uri);
+    net.vault = vault;
+    net.stop = &stop_;
+    const auto t0 = std::chrono::steady_clock::now();
+    net.deadline = t0 + std::chrono::seconds(kNetDeadlineSec);
+    {
+        std::lock_guard<std::mutex> lk(mutex_);
+        ++netStats_.opened;
+    }
+    std::string err;
+    net.file = openRemoteMedia(uri, err, /*smallReads=*/true);
+    if (!net.file) {
+        // A refused login is remembered by the credentials manager (and never sent again); then this
+        // file waits for a new login. Anything else: the server, the network or the file.
+        const bool login = SmbCredentialsManager::instance().loginBlocked(uri);
+        if (logIt) PIXELVR_LOG_WARN("Thumbnail: cannot open %s (%s)", log::shown(uri).c_str(), log::shown(err).c_str());
+        fail(login ? 1 : 2, nullptr);
+        return;
+    }
+    std::vector<uint8_t> rgba;
+    MediaMeta meta{};
+    const bool ok = extractThumbnailAndMeta(uri, rgba, meta, &net) && rgba.size() == kThumbBytes;
+    NetItem item;
+    item.bytes = std::max<int64_t>(0, net.file->bytesFetched());
+    item.fileSize = net.file->size();
+    item.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    item.seeks = net.seeks;
+    net.file.reset();  // (the connection closes now, before anything is written)
+    if (net.why == 1 || net.why == 2) {
+        // A network video started (or the player stops / the vault locked): not a failure. Asked for
+        // again while it is still listed, and made once the video is paused or closed.
+        std::lock_guard<std::mutex> lk(mutex_);
+        ++netStats_.interrupted;
+        netStats_.bytes += item.bytes;
+        if (!(vault && !vaultcrypto::hasKey())) {
+            item.result = 4;
+            netItems_[uri] = item;
+        }
+        return;
+    }
+    if (!ok) {
+        if (logIt) PIXELVR_LOG_WARN("Thumbnail generation failed for %s", log::shown(uri).c_str());
+        {
+            std::lock_guard<std::mutex> lk(mutex_);
+            netStats_.bytes += item.bytes;
+        }
+        fail(net.why == 3 || net.why == 4 ? 2 : 3, &meta);
+        return;
+    }
+    // On the disk first (vault shares: encrypted), then in memory.
+    const DiskMetaHeader hdr{kMetaMagicV2, meta.width, meta.height, meta.fps, meta.durationSec};
+    const DiskMetaHints hints{meta.projectionHint, meta.stereoHint};
+    if (vault) {
+        std::string plainMeta(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
+        plainMeta.append(reinterpret_cast<const char*>(&hints), sizeof(hints));
+        std::string encPixels, encMeta;
+        if (vaultcrypto::encryptBlob(std::string(rgba.begin(), rgba.end()), encPixels) &&
+            vaultcrypto::encryptBlob(plainMeta, encMeta)) {
+            writeBytes(base + ".rgba", encPixels);
+            writeBytes(base + ".meta", encMeta);
+        }
+    } else {
+        {
+            std::ofstream out(base + ".rgba", std::ios::binary | std::ios::trunc);
+            out.write(reinterpret_cast<const char*>(rgba.data()), kThumbBytes);
+        }
+        writeMeta(base + ".meta", meta, uri);  // (the address: old ones go after kUnusedMaxAge unused)
+    }
+    if (logIt) {
+        PIXELVR_LOG_INFO("Thumbnail generated for %s (%dx%d, %.0fs; %.0f KB over the network in %.2f s)",
+                         log::shown(uri).c_str(), meta.width, meta.height, meta.durationSec, item.bytes / 1024.0,
+                         item.seconds);
+    }
+    store(std::move(rgba), meta, 1, &item);
 }
 
 } // namespace pixelvr
