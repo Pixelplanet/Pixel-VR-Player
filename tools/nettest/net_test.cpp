@@ -618,6 +618,15 @@ void listingTests(const Target& t) {
         }
         check(up && findRow(rows(n), "deep") != nullptr, tag + "the up row climbs back to the top of the share");
     }
+    // A big folder: all of it, and how long it takes (SMB asks the server about each file in turn).
+    {
+        Browser n;
+        const auto m0 = Clock::now();
+        const bool ok = navigate(n, t.base + "/Many Files", 120);
+        const double secs = since(m0);
+        check(ok && rows(n).size() == 300 && n.lastScanOk(), tag + "a folder of 300 files lists completely", std::to_string(rows(n).size()) + " rows, " + std::to_string(secs).substr(0, 4) + " s");
+        info(tag + "listing time of 300 files", std::to_string(secs).substr(0, 5) + " s");
+    }
     // Empty folder: just the up row, no error.
     {
         Browser n;
@@ -870,6 +879,25 @@ void downloadTests(const Target& t) {
         if (ok) diffTrees(t.dir / "Download Me", out / "Download Me", "", diffs);
         check(ok && diffs.empty(), tag + "folder (nested, hidden file, non-ASCII names) arrives intact", ok ? join(diffs) : why);
         check(ok && fs::exists(out / "Download Me/.dotfile"), tag + "the hidden file inside the folder is downloaded too");
+    }
+    // The size shown on the "download this folder?" confirmation. Only SMB folders are measured today.
+    {
+        long long want = 0;
+        std::function<void(const fs::path&)> sum = [&](const fs::path& d) {
+            for (const Node& n : readLocal(d)) {
+                if (n.dir) sum(d / n.name);
+                else want += n.size;
+            }
+        };
+        sum(t.dir / "Download Me");
+        Browser m;
+        m.measureFolder(t.base + "/Download Me");
+        pumpUntil(m, [&] { return !m.measuring(); }, 30);
+        if (t.proto == "smb") {
+            check(m.measuredSize() == want, tag + "the folder size shown before downloading is right", std::to_string(m.measuredSize()) + " of " + std::to_string(want));
+        } else {
+            info(tag + "folder size before downloading", "not measured for SFTP / WebDAV (measureFolder is SMB only): " + std::to_string(m.measuredSize()) + " reported, " + std::to_string(want) + " in the folder");
+        }
     }
     // A file that is not there fails cleanly (no partial file left behind).
     {
@@ -1356,6 +1384,9 @@ int main(int argc, char** argv) {
     fs::remove_all(home, ec);
     fs::create_directories(home, ec);
     setenv("HOME", home.c_str(), 1);
+    setenv("XDG_CONFIG_HOME", (home / ".config").c_str(), 1);
+    setenv("XDG_CACHE_HOME", (home / ".cache").c_str(), 1);
+    setenv("XDG_DATA_HOME", (home / ".local/share").c_str(), 1);
     fs::create_directories(fs::path(C.dir) / "downloads", ec);
 
     const std::string defaultLog = (fs::path(C.dir) / "player-default.log").string();

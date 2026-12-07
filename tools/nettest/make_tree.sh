@@ -8,6 +8,7 @@
 # adding a name here needs no change there):
 #   - folders and files with fixed modification dates (touch -d), sizes from 5 bytes up
 #   - odd names: space # % ' (1995) & é ü 日本, a leading dot (hidden), a 230-character one
+#   - "Many Files": 300 small files (listing speed)
 #   - 4 levels of folders, an empty folder, a folder with a "Subs" subfolder
 #   - "Link Holder": a symlink to a folder and one to a file (SFTP and SMB only, not WebDAV)
 #   - "Locked (root owned)": a folder the test user may read but not delete from
@@ -107,6 +108,11 @@ text "Download Me/sub one/a b.txt" "ab"
 head -c 30000 /dev/urandom > "Download Me/sub one/sub two/ünï random.bin"
 text "Download Me/.dotfile" "dot"
 when "Download Me" "2018-06-06 09:00:00"
+
+# A big folder (listing speed)
+mkdir -p "Many Files"
+for i in $(seq -w 1 300); do printf 'file %s\n' "$i" > "Many Files/file $i.txt"; done
+when "Many Files" "2020-02-02 09:00:00"
 
 # Links
 mkdir -p "Link Target Dir/inner"
