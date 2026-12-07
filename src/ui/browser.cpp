@@ -522,7 +522,7 @@ void Browser::scanSmbInto(const std::string& uri, ScanResult& out) {
             struct smbc_dirent* de = nullptr;
             while ((de = smbc_readdir(dh)) != nullptr) {
                 const std::string name = de->name;
-                if (name.empty() || name == "." || name == "..") continue;
+                if (name.empty() || name[0] == '.') continue;  // ".", ".." and hidden files (as local / SFTP / WebDAV)
                 if (name.back() == '$') continue;  // hidden admin shares
                 std::string child = uri;
                 if (child.empty() || child.back() != '/') child += '/';
@@ -1812,7 +1812,10 @@ void Browser::startDownloadFile(const std::string& uri, const std::string& local
             std::error_code zec;
             const auto sz = std::filesystem::file_size(part, zec);
             got = zec ? -1 : static_cast<long long>(sz);
-            if (got >= 0 && total > 0 && got != total) {
+            // (A name with ';' goes to smbclient on stdin, where a failed transfer still exits 0: its size
+            // must be known and match, also when the first look at the server found none.)
+            const bool strict = uri.find(';') != std::string::npos || part.find(';') != std::string::npos;
+            if (got >= 0 && (total > 0 ? got != total : strict)) {
                 struct stat again{};
                 std::lock_guard<std::mutex> smb(smbGlobalLock());
                 if (smbc_stat(smbUrl(uri).c_str(), &again) == 0 && static_cast<long long>(again.st_size) == got) {
@@ -1820,7 +1823,7 @@ void Browser::startDownloadFile(const std::string& uri, const std::string& local
                     dlTotal_.store(total);
                 }
             }
-            if (got < 0 || (total > 0 && got != total)) {
+            if (got < 0 || (total > 0 && got != total) || (total <= 0 && strict && got > 0)) {
                 PIXELVR_LOG_WARN("Download %s: incomplete (%lld of %lld bytes)", log::shown(dlPrivate(uri) ? "(private)" : name).c_str(),
                                  got, total);
                 ok = false;
@@ -1874,6 +1877,12 @@ int Browser::spawnCurl(const std::string& uri, const std::string& local, bool qu
     cmd += "\" \"";
     cmd += local;
     cmd += "\"";
+    // smbclient reads one command per line (stdin) and runs a line starting with '!' in a local shell:
+    // a name with a line break must never reach it (a hostile server can list any name).
+    if (cmd.find_first_of("\n\r") != std::string::npos || cmd.find('\0') != std::string::npos) {
+        PIXELVR_LOG_WARN("DL: a file name with a line break is not downloaded");
+        return -1;
+    }
 
     // The login goes to smbclient as an auth file read from a pipe (/dev/fd/3 in the child): the
     // password never lands on the disk (a password kept for this session only, too).
@@ -2139,7 +2148,10 @@ void Browser::startDownloadFolder(const std::string& uri,
             const auto partSize = std::filesystem::file_size(part, pec);
             const long long have = pec ? -1 : static_cast<long long>(partSize);
             const auto want = sizes.find(src);
-            bool whole = have >= 0 && (want == sizes.end() || want->second == have);
+            // (A name with ';' goes to smbclient on stdin, where a failed transfer still exits 0: its size
+            // must be known and match.)
+            const bool strict = src.find(';') != std::string::npos || part.find(';') != std::string::npos;
+            bool whole = have >= 0 && (want == sizes.end() ? !strict : want->second == have);
             if (exited && !whole && have >= 0) {  // asked again once: the file may have grown since the walk
                 struct stat again{};
                 std::lock_guard<std::mutex> smb(smbGlobalLock());
