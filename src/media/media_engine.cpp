@@ -858,6 +858,7 @@ struct MediaEngine::Impl {
     AVIOContext* avio = nullptr;
     std::unique_ptr<VaultAvio> vaultIo;  // encrypted vault file (decrypting reader)
     ReadAhead remoteReader;
+    std::atomic<bool> networkSource{false};  // a network file is open (netplay: playing = reading packets)
     int videoStream = -1;
     int width = 0;
     int height = 0;
@@ -1115,6 +1116,7 @@ struct MediaEngine::Impl {
         }
         vaultIo.reset();  // after the format context that read through it
         remoteReader.shutdown();
+        networkSource.store(false);
         clearQueues();
         maxQueue = kMaxQueue;
         usingDrm.store(false);
@@ -2593,6 +2595,8 @@ void MediaEngine::Impl::decodeLoop() {
                 }
             }
         }
+        // Playing a network file: background network work waits (paused or at the end nothing reads).
+        if (networkSource.load(std::memory_order_relaxed)) netplay::noteRead();
         const int readResult = av_read_frame(format, packet);
         // The I/O position at the file's known size is its real end, whatever error came with it.
         const int64_t ioSize = (format->pb != nullptr) ? avio_size(format->pb) : -1;
@@ -2932,6 +2936,7 @@ bool MediaEngine::open(const std::string& path) {
             return false;
         }
         impl_->remoteReader.start(std::move(remote));
+        impl_->networkSource.store(true);
         if (impl_->openAborted.load(std::memory_order_acquire)) {
             impl_->remoteReader.abort();
             close();

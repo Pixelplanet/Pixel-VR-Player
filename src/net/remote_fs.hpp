@@ -88,9 +88,9 @@ std::unique_ptr<RemoteFile> remoteOpen(const std::string& uri, std::string& err,
 bool remoteDelete(const std::string& uri, bool isDir, std::string& err, const std::atomic<bool>* stop = nullptr);
 
 // Network playback activity, so background network work (thumbnails) never takes bandwidth or the SMB
-// lock from a playing video. MediaEngine's read-ahead reports it: a stream opened / closed, and each
-// time it or the player read data. Busy = a network stream is open and read within the last few
-// seconds (playing, or buffering after an open or a seek); a paused video with a full buffer is not.
+// lock from a playing video. MediaEngine reports it: a stream opened / closed, and each read (its
+// decoder reads packets while playing, its read-ahead while buffering). Busy = a network stream is open
+// and read within the last 3 s; a paused video with a full buffer, or one at its end, is not.
 namespace netplay {
 void streamOpened();
 void streamClosed();
