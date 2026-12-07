@@ -1751,6 +1751,47 @@ void thumbPlaybackTests() {
     int after = 0;
     for (auto& kv : g2) after += kv.second.pic ? 1 : 0;
     check(after == static_cast<int>(files.size()), tag + "closed: the thumbnails come", std::to_string(after) + " of " + std::to_string(files.size()));
+    // A network video starting while a thumbnail is being made: it stops at its next read (not counted
+    // as a failure) and is made once the video is gone. (Caught by watching for the worker to open the
+    // file; a thumbnail that finishes before is simply tried again with another cache.)
+    {
+        const Target& big = target(gTargets.front().id);
+        Browser lb;
+        const std::vector<Browser::Entry> longs = videoRows(lb, big.base + "/Long Clips");
+        const Browser::Entry* k4 = findRow(longs, "long 4k.mp4");
+        bool caught = false, cameAfter = false, notFailed = true;
+        for (int attempt = 0; k4 && attempt < 8 && !caught; ++attempt) {
+            clearThumbDir();
+            ThumbnailCache ti;
+            ti.requestRemote(k4->path, k4->size, k4->mtime, true);
+            const auto t0 = Clock::now();
+            while (ti.netStats().opened == 0 && since(t0) < 5) std::this_thread::yield();
+            netplay::streamOpened();  // (what MediaEngine's read-ahead reports when a network video opens)
+            const auto t1 = Clock::now();
+            ThumbnailCache::NetItem it;
+            while (!ti.netItem(k4->path, it) && since(t1) < 10) nap(2);
+            caught = it.result == 4;
+            notFailed = notFailed && ti.netStats().failed == 0;
+            if (caught) {
+                // Still asked for while the video is open: nothing more is read.
+                const int opened = ti.netStats().opened;
+                for (int i = 0; i < 50; ++i) {
+                    ti.requestRemote(k4->path, k4->size, k4->mtime, true);
+                    netplay::noteRead();
+                    nap(20);
+                }
+                caught = ti.netStats().opened == opened;
+            }
+            netplay::streamClosed();
+            if (caught) {
+                auto g = fetchThumbs(ti, {*k4}, 30);
+                cameAfter = g[k4->path].pic;
+            }
+        }
+        if (!k4) skip(tag + "a thumbnail being made stops when a network video starts", "Long Clips not listed");
+        else check(caught && cameAfter && notFailed, tag + "a thumbnail being made stops when a network video starts, and is made after it",
+                   std::string(caught ? "stopped" : "never caught in the middle") + (cameAfter ? ", made afterwards" : "") + (notFailed ? "" : ", counted as failed"));
+    }
 }
 
 // Vault shares (in a child process of its own: a vault share stays private until the program ends).
@@ -1831,6 +1872,30 @@ void vaultThumbTests(const std::string& ownLog) {
         }
     }
     check(namesHidden, tag + "file names in the vault's folder do not come from the address alone");
+
+    // A folder card in the vault share: its pointer to the video is encrypted too.
+    {
+        Browser fb;
+        navigate(fb, t.root);
+        const std::vector<Browser::Entry> top = rows(fb);
+        const Browser::Entry* lc = findRow(top, "Long Clips");
+        ThumbGot fg;
+        const auto f0 = Clock::now();
+        while (lc && !(fg.pic && fg.meta) && since(f0) < 30) {
+            tc.requestRemoteFolder(lc->path, lc->mtime, true);
+            if (!fg.pic) fg.pic = tc.get(lc->path, fg.rgba);
+            if (!fg.meta) fg.meta = tc.getMeta(lc->path, fg.m);
+            nap(20);
+        }
+        int dirs = 0, readable = 0;
+        for (const auto& e : fs::directory_iterator(vdir, ec)) {
+            if (e.path().extension() != ".dir") continue;
+            ++dirs;
+            readable += contains(readFile(e.path()), "dav://") || contains(readFile(e.path()), "long 4k") ? 1 : 0;
+        }
+        check(lc && fg.pic && fg.m.width == 3840 && dirs == 1 && readable == 0, tag + "a folder card in the vault share: shown, its note encrypted",
+              std::string(lc ? "" : "Long Clips not listed; ") + metaText(fg) + "; " + std::to_string(dirs) + " notes, " + std::to_string(readable) + " readable");
+    }
 
     lock(tc);
     int left = 0;
@@ -2020,7 +2085,7 @@ int main(int argc, char** argv) {
 
     const std::string defaultLog = (fs::path(C.dir) / "player-default.log").string();
     const std::string detailedLog = (fs::path(C.dir) / "player-detailed.log").string();
-    if (!probe) {
+    if (!probe && !vaultChild) {
         // The player's log goes to stderr: keep all of it for the privacy checks at the end.
         const int fd = ::open(defaultLog.c_str(), O_CREAT | O_TRUNC | O_WRONLY | O_APPEND, 0600);
         ::dup2(fd, 2);
