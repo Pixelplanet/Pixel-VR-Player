@@ -621,9 +621,15 @@ VaultScope scopeOf(const SmbShare& s) {
 // The scope key (as refused / worked logins are recorded) that covers everything in `v`.
 std::string keyOf(const VaultScope& v) { return scopeKey(v.protocol, v.host, v.share, v.port); }
 
+// (As written or unescaped: a share named "Movies%20HD" is that name in a plain address, and an escaped
+// "Movies HD" in another; for a privacy check either one counts.)
+bool sameName(const std::string& part, const std::string& saved) {
+    return lowered(part) == saved || lowered(pctDecoded(part)) == saved;
+}
+
 bool addressIn(const Address& a, const VaultScope& v) {
-    if (a.protocol != v.protocol || lowered(pctDecoded(a.host)) != v.host) return false;
-    if (v.protocol == "smb") return v.share.empty() || lowered(pctDecoded(a.share)) == v.share;
+    if (a.protocol != v.protocol || !sameName(a.host, v.host)) return false;
+    if (v.protocol == "smb") return v.share.empty() || sameName(a.share, v.share);
     return (a.port ? a.port : defaultPortOf(a.protocol)) == v.port;
 }
 
