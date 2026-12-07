@@ -62,6 +62,13 @@ cp "$H264" "日本語.mp4";             when "日本語.mp4"             "2023-0
 cp "$H264" ".hidden.mp4";            when ".hidden.mp4"            "2023-07-01 10:00:00"
 cp "$MOOV" "moov at end.mp4";        when "moov at end.mp4"        "2023-06-01 10:00:00"
 LONG="$(printf 'very long name %.0s' {1..14})"   # 15*14 = 210 characters
+# Names that trip up shells, wildcards, command lines and URLs (kept in step with kOddNames in net_test.cpp)
+cp "$H264" "semi;colon.mp4";         when "semi;colon.mp4"         "2022-08-01 10:00:00"
+cp "$H264" 'say "hi".mp4';           when 'say "hi".mp4'           "2022-07-01 10:00:00"
+cp "$H264" '[brackets] {braces} $dollar ~tilde @at `tick`.mp4'; when '[brackets] {braces} $dollar ~tilde @at `tick`.mp4' "2022-06-01 10:00:00"
+cp "$H264" "star*question?.mp4";     when "star*question?.mp4"     "2022-05-01 10:00:00"
+cp "$H264" "ampersand&plus+equals=.mp4"; when "ampersand&plus+equals=.mp4" "2022-04-01 10:00:00"
+cp "$H264" "cafe$(printf '\xcc\x81') decomposed.mp4"; when "cafe$(printf '\xcc\x81') decomposed.mp4" "2022-03-01 10:00:00"   # e + combining accent (macOS style)
 cp "$H264" "${LONG}.mp4";            when "${LONG}.mp4"            "2023-05-01 10:00:00"
 text "notes.txt" "a small text file"; when "notes.txt"             "2023-04-01 10:00:00"
 head -c 5 /dev/zero > "pad-5.bin";       when "pad-5.bin"          "2023-03-01 10:00:00"

@@ -231,6 +231,14 @@ const Browser::Entry* findRow(const std::vector<Browser::Entry>& v, const std::s
 }
 bool isVid(const std::string& name) { return endsWith(name, ".mp4") || endsWith(name, ".mkv"); }
 
+// Files with names that trip up URLs, shells, wildcards and command lines (make_tree.sh makes them).
+const std::vector<std::string> kOddNames = {
+    "hash#tag.mp4",       "percent%20sign.mp4", "it's mine.mp4",   "100% done.mp4",       "Movie (1995).mp4",
+    "Tom & Jerry.mkv",    "café.mp4",           "über.mkv",        "日本語.mp4",           "semi;colon.mp4",
+    "say \"hi\".mp4",      "[brackets] {braces} $dollar ~tilde @at `tick`.mp4",   "star*question?.mp4",
+    "ampersand&plus+equals=.mp4",               "cafe\xcc\x81 decomposed.mp4",
+};
+
 // ---------------------------------------------------------------------------------------------
 // The servers under test
 // ---------------------------------------------------------------------------------------------
@@ -247,6 +255,20 @@ struct Target {
     std::string share;  // smb share name
 };
 std::vector<Target> gTargets;
+
+// Windows file names cannot hold " * ? < > | : and Samba, like Windows, hides them behind a short
+// 8.3 name (SAQ03S~T.MP4) instead: a name like that cannot be tested over SMB, whatever the player does.
+bool smbHidesName(const Target& t, const std::string& name) {
+    return t.proto == "smb" && name.find_first_of("\"*?<>|:") != std::string::npos;
+}
+bool looksMangled(const std::string& label) { return label.find('~') != std::string::npos && label.find_first_of("abcdefghijklmnopqrstuvwxyz ") == std::string::npos; }
+std::vector<std::string> oddNamesFor(const Target& t) {
+    std::vector<std::string> out;
+    for (const std::string& n : kOddNames) {
+        if (!smbHidesName(t, n)) out.push_back(n);
+    }
+    return out;
+}
 
 const Target& target(const std::string& id) {
     for (const Target& t : gTargets) {
@@ -513,7 +535,12 @@ void compareFolder(Browser& b, const Target& t, const std::string& rel, Problems
     P.entries += static_cast<int>(got.size());
     if (!b.status().empty() || !b.lastScanOk()) P.add("scan", "folder '" + rel + "' said: " + b.status());
     const std::vector<Node> want = readLocal(t.dir / rel);
+    int mangledNames = 0;
     for (const Node& n : want) {
+        if (smbHidesName(t, n.name)) {
+            ++mangledNames;
+            continue;
+        }
         const bool hidden = !n.name.empty() && n.name[0] == '.';
         const Browser::Entry* e = findRow(got, n.name);
         if (hidden) {
@@ -543,7 +570,12 @@ void compareFolder(Browser& b, const Target& t, const std::string& rel, Problems
     std::set<std::string> wanted;
     for (const Node& n : want) wanted.insert(n.name + (n.dir ? "/" : ""));
     for (const Browser::Entry& e : got) {
-        if (!wanted.count(e.label)) P.add("extra", rel + "/" + e.label);
+        if (wanted.count(e.label)) continue;
+        if (mangledNames > 0 && looksMangled(e.label)) {  // the short name of a name the server cannot show
+            --mangledNames;
+            continue;
+        }
+        P.add("extra", rel + "/" + e.label);
     }
     // Down into every real folder (a link to a folder is listed, not walked: its target is walked itself).
     for (const Node& n : want) {
@@ -679,7 +711,10 @@ void sortTests(const Target& t) {
                 std::string name = e.label;
                 if (e.isDir) name.pop_back();
                 const auto it = byName.find(name);
-                if (it == byName.end()) continue;
+                if (it == byName.end()) {  // (a short name made by the server: the list check judges extras)
+                    got.pop_back();
+                    continue;
+                }
                 expect.push_back({e.label, e.isDir, !e.isDir && isVid(name), it->second.mtime, e.isDir ? 0 : it->second.size});
             }
             // The documented order: folders, then files; files that are videos ahead of other files;
@@ -733,7 +768,7 @@ struct PlayOut {
     int frames = 0;
     bool varied = false;
 };
-PlayOut playOnce(const std::string& uri) {
+PlayOut playOnce(const std::string& uri, bool seekToo = true) {
     PlayOut o;
     MediaEngine e;
     e.setMuted(true);
@@ -761,6 +796,7 @@ PlayOut playOnce(const std::string& uri) {
         }
         nap(5);
     }
+    if (!seekToo) return o;
     // Seek to the middle: frame accurate, so the next frame is at (or just after) the target.
     e.seek(o.duration / 2.0);
     const auto t1 = Clock::now();
@@ -808,8 +844,9 @@ void playTests(const Target& t) {
     playTest(t, "Tom & Jerry.mkv", "hevc");
     playTest(t, "moov at end.mp4", "h264");  // the index is at the far end: needs a seek before the first frame
     // Odd names must survive the address -> request -> file round trip.
-    for (const char* odd : {"hash#tag.mp4", "percent%20sign.mp4", "it's mine.mp4", "日本語.mp4", "Movie (1995).mp4"}) {
-        const PlayOut o = playOnce(t.base + "/" + odd);
+    for (const std::string& odd : oddNamesFor(t)) {
+        if (isVid(odd) && endsWith(odd, ".mkv")) continue;  // (the mkv files are played above)
+        const PlayOut o = playOnce(t.base + "/" + odd, false);
         check(o.opened && o.frames >= 5, "play/" + t.id + ": odd name opens and decodes: " + odd, o.opened ? std::to_string(o.frames) + " frames" : o.err);
     }
     {
@@ -864,8 +901,9 @@ void downloadTests(const Target& t) {
     for (const Node& n : readLocal(t.dir)) {
         if (n.name.rfind("very long name", 0) == 0) long210 = n.name;
     }
-    for (const std::string& name : {std::string("plain.mp4"), std::string("100% done.mp4"), std::string("percent%20sign.mp4"), std::string("日本語.mp4"),
-                                    std::string("Tom & Jerry.mkv"), std::string("pad-30k.bin"), long210}) {
+    std::vector<std::string> names = {"plain.mp4", "pad-30k.bin", long210};
+    for (const std::string& n : oddNamesFor(t)) names.push_back(n);
+    for (const std::string& name : names) {
         std::string why;
         const bool ok = download(b, t.base + "/" + name, name, false, why);
         check(ok && sameFile(out / name, t.dir / name) && !fs::exists(out / (name + ".part")), tag + "file " + (name.size() > 40 ? "(210-character name)" : name) + " arrives intact",
@@ -1077,8 +1115,9 @@ void deleteTests(const Target& t) {
         for (const Node& n : readLocal(t.dir)) {
             if (n.name.rfind("very long name", 0) == 0) long210 = n.name;
         }
-        for (const std::string& name : {std::string("hash#tag.mp4"), std::string("percent%20sign.mp4"), std::string("it's mine.mp4"),
-                                        std::string("100% done.mp4"), std::string("café.mp4"), std::string("日本語.mp4"), long210}) {
+        std::vector<std::string> odd = oddNamesFor(t);
+        odd.push_back(long210);
+        for (const std::string& name : odd) {
             std::set<std::string> beforeNames;
             for (const Node& n : readLocal(t.dir)) beforeNames.insert(n.name);
             const DelOut d = deleteRow(b, name);
