@@ -1,0 +1,156 @@
+#!/usr/bin/env bash
+# Builds the test tree once (master) and puts a fresh copy of it under every server:
+#   $NT_DIR/data/{smb-guest,smb-secure,smb-locked,sftp,dav}
+# The tests mutate their copy (delete, download), so run.sh calls this before every run.
+# Small real videos come from ffmpeg and are cached in $NT_DIR/media between runs.
+#
+# What is in it (the test program derives every expectation by walking the copy it was given, so
+# adding a name here needs no change there):
+#   - folders and files with fixed modification dates (touch -d), sizes from 5 bytes up
+#   - odd names: space # % ' (1995) & é ü 日本, a leading dot (hidden), a 230-character one
+#   - 4 levels of folders, an empty folder, a folder with a "Subs" subfolder
+#   - "Link Holder": a symlink to a folder and one to a file (SFTP and SMB only, not WebDAV)
+#   - "Locked (root owned)": a folder the test user may read but not delete from
+#   - three videos: h264 mp4, hevc mkv, and an mp4 with its index (moov) at the end
+set -euo pipefail
+source "$(dirname "$0")/common.sh"
+
+command -v ffmpeg >/dev/null || nt_die "ffmpeg is needed (tools/nettest/setup.sh)"
+id "$NT_USER" >/dev/null 2>&1 || nt_die "unix user $NT_USER is missing: run servers.sh start first"
+
+MEDIA="$NT_DIR/media"
+MASTER="$NT_DIR/master"
+DATA="$NT_DIR/data"
+mkdir -p "$MEDIA" "$DATA"
+chmod 755 "$NT_DIR" "$DATA" 2>/dev/null || true
+
+# --- the videos (3 s, 320x240, test pattern + a tone) ---------------------------------------------
+mkvid() {  # <out> <ffmpeg args after the inputs>
+  local out="$1"; shift
+  [[ -s "$out" ]] && return 0
+  ffmpeg -v error -y -f lavfi -i "testsrc=duration=3:size=320x240:rate=25" \
+         -f lavfi -i "sine=frequency=440:duration=3" -shortest "$@" "$out"
+}
+mkvid "$MEDIA/h264.mp4" -c:v libx264 -preset ultrafast -pix_fmt yuv420p -g 25 -c:a aac -b:a 48k -movflags +faststart
+mkvid "$MEDIA/hevc.mkv" -c:v libx265 -preset ultrafast -pix_fmt yuv420p -g 25 -x265-params log-level=error -c:a aac -b:a 48k
+# (ffmpeg's default for mp4: the index comes last, so the reader has to jump to the end first)
+mkvid "$MEDIA/moovlast.mp4" -c:v libx264 -preset ultrafast -pix_fmt yuv420p -g 25 -c:a aac -b:a 48k
+
+# --- the master tree -----------------------------------------------------------------------------
+rm -rf "$MASTER"
+mkdir -p "$MASTER"
+cd "$MASTER"
+H264="$MEDIA/h264.mp4"; HEVC="$MEDIA/hevc.mkv"; MOOV="$MEDIA/moovlast.mp4"
+
+declare -A WHEN   # relative path -> "YYYY-MM-DD HH:MM:SS" (UTC); anything not listed gets a default
+when() { WHEN["$1"]="$2"; }
+text() { printf '%s\n' "$2" > "$1"; }
+
+# Files at the top
+cp "$H264" "plain.mp4";              when "plain.mp4"              "2024-06-01 10:00:00"
+cp "$H264" "with space.mp4";         when "with space.mp4"         "2024-05-01 10:00:00"
+cp "$H264" "hash#tag.mp4";           when "hash#tag.mp4"           "2024-04-01 10:00:00"
+cp "$H264" "percent%20sign.mp4";     when "percent%20sign.mp4"     "2024-03-01 10:00:00"
+cp "$H264" "100% done.mp4";          when "100% done.mp4"          "2024-02-01 10:00:00"
+cp "$H264" "it's mine.mp4";          when "it's mine.mp4"          "2024-01-01 10:00:00"
+cp "$H264" "Movie (1995).mp4";       when "Movie (1995).mp4"       "2023-12-01 10:00:00"
+cp "$HEVC" "Tom & Jerry.mkv";        when "Tom & Jerry.mkv"        "2023-11-01 10:00:00"
+cp "$H264" "café.mp4";               when "café.mp4"               "2023-10-01 10:00:00"
+cp "$HEVC" "über.mkv";               when "über.mkv"               "2023-09-01 10:00:00"
+cp "$H264" "日本語.mp4";             when "日本語.mp4"             "2023-08-01 10:00:00"
+cp "$H264" ".hidden.mp4";            when ".hidden.mp4"            "2023-07-01 10:00:00"
+cp "$MOOV" "moov at end.mp4";        when "moov at end.mp4"        "2023-06-01 10:00:00"
+LONG="$(printf 'very long name %.0s' {1..14})"   # 15*14 = 210 characters
+cp "$H264" "${LONG}.mp4";            when "${LONG}.mp4"            "2023-05-01 10:00:00"
+text "notes.txt" "a small text file"; when "notes.txt"             "2023-04-01 10:00:00"
+head -c 5 /dev/zero > "pad-5.bin";       when "pad-5.bin"          "2023-03-01 10:00:00"
+head -c 1000 /dev/zero > "pad-1k.bin";   when "pad-1k.bin"         "2023-02-01 10:00:00"
+head -c 30000 /dev/zero > "pad-30k.bin"; when "pad-30k.bin"        "2023-01-01 10:00:00"
+text "Delete Me.txt" "delete me";        when "Delete Me.txt"      "2022-12-01 10:00:00"
+cp "$H264" "Delete Me Too.mp4";          when "Delete Me Too.mp4"  "2022-11-01 10:00:00"
+text "Probe Delete Me.txt" "probe";      when "Probe Delete Me.txt" "2022-10-01 10:00:00"
+
+# Folders at the top
+mkdir -p "Movies A (1995)/Subs"
+cp "$H264" "Movies A (1995)/Film.mp4"
+text "Movies A (1995)/Subs/Film.srt" "1
+00:00:00,000 --> 00:00:01,000
+hello"
+when "Movies A (1995)" "2024-03-01 09:00:00"
+
+mkdir -p "Old Stuff";            text "Old Stuff/old notes.txt" "old";            when "Old Stuff" "2019-06-15 09:00:00"
+mkdir -p "Newest Dir";           text "Newest Dir/new.txt" "new";                 when "Newest Dir" "2025-11-20 09:00:00"
+mkdir -p "Empty Folder";                                                          when "Empty Folder" "2021-01-01 09:00:00"
+mkdir -p "Tom & Jerry";          cp "$H264" "Tom & Jerry/ep 1.mp4";               when "Tom & Jerry" "2022-02-02 09:00:00"
+mkdir -p "Ünïcode Dir 日本";      text "Ünïcode Dir 日本/ñ.txt" "n";               when "Ünïcode Dir 日本" "2023-05-05 09:00:00"
+mkdir -p "Hash # Dir";           text "Hash # Dir/h.txt" "h";                     when "Hash # Dir" "2021-07-07 09:00:00"
+mkdir -p "It's a dir";           text "It's a dir/i.txt" "i";                     when "It's a dir" "2021-08-08 09:00:00"
+mkdir -p "50% Off";              text "50% Off/p.txt" "p";                        when "50% Off" "2021-09-09 09:00:00"
+mkdir -p "deep/a/b/c/d";         cp "$HEVC" "deep/a/b/c/d/leaf.mkv";              when "deep" "2020-10-10 09:00:00"
+mkdir -p "Same Day A" "Same Day B"
+text "Same Day A/x.txt" "a"; text "Same Day B/x.txt" "b"
+when "Same Day A" "2016-06-06 12:00:00"; when "Same Day B" "2016-06-06 12:00:00"
+
+# Delete targets
+mkdir -p "Delete Folder/sub one/sub two"
+text "Delete Folder/top.txt" "t"; text "Delete Folder/.hidden file" "h"
+text "Delete Folder/sub one/ünï.txt" "u"; text "Delete Folder/sub one/.hidden dir file" "h"
+mkdir -p "Delete Folder/.hidden dir"; text "Delete Folder/.hidden dir/inside.txt" "h"
+text "Delete Folder/sub one/sub two/deepest.txt" "d"
+when "Delete Folder" "2018-05-05 09:00:00"
+
+# Download targets
+mkdir -p "Download Me/sub one/sub two"
+cp "$H264" "Download Me/clip.mp4"
+head -c 70000 /dev/urandom > "Download Me/random.bin"
+text "Download Me/sub one/a b.txt" "ab"
+head -c 30000 /dev/urandom > "Download Me/sub one/sub two/ünï random.bin"
+text "Download Me/.dotfile" "dot"
+when "Download Me" "2018-06-06 09:00:00"
+
+# Links
+mkdir -p "Link Target Dir/inner"
+text "Link Target Dir/target1.txt" "1"; text "Link Target Dir/target2.txt" "2"; text "Link Target Dir/inner/inner.txt" "3"
+when "Link Target Dir" "2018-01-01 09:00:00"
+mkdir -p "Link Holder"
+text "Link Holder/real.txt" "real"
+ln -s "../Link Target Dir" "Link Holder/link to folder"
+ln -s "../notes.txt" "Link Holder/link to file"
+when "Link Holder" "2018-03-03 09:00:00"
+
+# The folder the test user may not delete from (made root-owned when copied to a server)
+mkdir -p "Locked (root owned)"; cp "$H264" "Locked (root owned)/protected.mp4"; text "Locked (root owned)/p.txt" "p"
+when "Locked (root owned)" "2017-07-07 09:00:00"
+
+# --- modification dates: deepest first, so a parent's date is not changed by its children ----------
+while IFS= read -r -d '' p; do
+  rel="${p#./}"
+  if [[ -n "${WHEN[$rel]:-}" ]]; then t="${WHEN[$rel]}"
+  elif [[ -d "$p" && ! -L "$p" ]]; then t="2015-01-01 08:00:00"
+  else t="2023-01-01 08:00:00"; fi
+  touch -h -d "$t UTC" "$p"
+done < <(find . -mindepth 1 -depth -print0)
+
+# --- a fresh copy for every server ---------------------------------------------------------------
+publish() {  # <name> [nolinks]
+  local dest="$DATA/$1"
+  "${NT_SUDO[@]}" rm -rf "$dest"
+  "${NT_SUDO[@]}" mkdir -p "$dest"
+  "${NT_SUDO[@]}" cp -a "$MASTER/." "$dest/"
+  if [[ "${2:-}" == nolinks ]]; then
+    "${NT_SUDO[@]}" find "$dest" -type l -delete
+    "${NT_SUDO[@]}" touch -r "$MASTER/Link Holder" "$dest/Link Holder"  # (deleting changed its date)
+  fi
+  "${NT_SUDO[@]}" chown -R "$NT_USER:$NT_USER" "$dest"
+  # Root-owned and not writable by the test user: a delete in it is "no permission". (chown does
+  # not touch modification times.)
+  "${NT_SUDO[@]}" chown -R root:root "$dest/Locked (root owned)"
+  "${NT_SUDO[@]}" chmod -R go-w "$dest/Locked (root owned)"
+  "${NT_SUDO[@]}" chmod 755 "$dest"
+}
+publish smb-guest
+publish smb-secure
+publish smb-locked
+publish sftp
+publish dav nolinks   # (no symlinks over WebDAV)
+nt_log "tree: $(find "$MASTER" -mindepth 1 | wc -l) entries, $(du -sk "$MASTER" | cut -f1) KiB, copied to $DATA/{smb-guest,smb-secure,smb-locked,sftp,dav}"
