@@ -359,7 +359,21 @@ bool ThumbnailCache::extractThumbnailAndMeta(const std::string& videoPath,
                          : (avformat_open_input(&fmt, videoPath.c_str(), nullptr, nullptr) < 0 || !fmt)) {
         return false;
     }
-    if (avformat_find_stream_info(fmt, nullptr) < 0) {
+    // Over the network: when the container's header already gives the size, frame rate and duration (mp4,
+    // most mkv), FFmpeg's probe is skipped: it decodes the first frames, one more keyframe over the network.
+    bool probe = true;
+    if (net) {
+        const int v = findVideoStream(fmt);
+        if (v >= 0) {
+            const AVStream* s = fmt->streams[v];
+            const bool rate = (s->avg_frame_rate.num > 0 && s->avg_frame_rate.den > 0) ||
+                              (s->r_frame_rate.num > 0 && s->r_frame_rate.den > 0);
+            const bool length = fmt->duration > 0 || (s->duration > 0 && s->time_base.den > 0);
+            probe = !(s->codecpar->codec_id != AV_CODEC_ID_NONE && s->codecpar->width > 0 && s->codecpar->height > 0 &&
+                      rate && length);
+        }
+    }
+    if (probe && avformat_find_stream_info(fmt, nullptr) < 0) {
         avformat_close_input(&fmt);
         return false;
     }
