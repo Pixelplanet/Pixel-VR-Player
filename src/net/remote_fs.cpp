@@ -12,6 +12,7 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <chrono>
 #include <mutex>
@@ -283,6 +284,29 @@ std::shared_ptr<SshConn> sshConnect(const RemoteUri& u, const SmbShare& cred, st
 std::mutex gSshCacheMutex;
 std::map<std::string, std::shared_ptr<SshConn>> gSshCache;
 
+// Idle connections of small readers (thumbnails), one per server and login, each used by one reader at a
+// time (taken out while in use). Older than two minutes: closed instead of used.
+std::mutex gSmallPoolMutex;
+std::map<std::string, std::pair<std::shared_ptr<SshConn>, std::chrono::steady_clock::time_point>> gSmallPool;
+std::shared_ptr<SshConn> takeIdleSmallConn(const std::string& key) {
+    std::shared_ptr<SshConn> conn;
+    {
+        std::lock_guard<std::mutex> lk(gSmallPoolMutex);
+        auto it = gSmallPool.find(key);
+        if (it == gSmallPool.end()) return nullptr;
+        if (std::chrono::steady_clock::now() - it->second.second < std::chrono::minutes(2)) conn = it->second.first;
+        gSmallPool.erase(it);
+    }
+    return conn;  // (an old one is closed here, outside the lock)
+}
+void putIdleSmallConn(const std::string& key, std::shared_ptr<SshConn> conn) {
+    std::shared_ptr<SshConn> old;
+    std::lock_guard<std::mutex> lk(gSmallPoolMutex);
+    auto& slot = gSmallPool[key];
+    old = std::move(slot.first);
+    slot = {std::move(conn), std::chrono::steady_clock::now()};
+}
+
 std::shared_ptr<SshConn> cachedConn(const RemoteUri& u, const SmbShare& cred, bool fresh, std::string& err) {
     const std::string key = serverKey(u, cred);
     {
@@ -455,17 +479,35 @@ public:
         for (Req& r : queue_) sftp_aio_free(r.aio);
         queue_.clear();
         if (file_) sftp_close(file_);
+        if (!poolKey_.empty() && conn_ && ssh_is_connected(conn_->session)) putIdleSmallConn(poolKey_, std::move(conn_));
     }
 
-    bool open(const RemoteUri& u, std::string& err, bool smallReads) {
+    // `reuse` (small reads, not a vault share): the connection the previous small reader of this server
+    // left behind is taken over, and given back at the end (an SSH handshake costs more than a thumbnail).
+    bool open(const RemoteUri& u, std::string& err, bool smallReads, bool reuse) {
         small_ = smallReads;
-        conn_ = sshConnect(u, credentialsFor(u), err);
-        if (!conn_) return false;
-        sftp_attributes st = sftp_stat(conn_->sftp, sftpPath(u.path).c_str());
-        if (!st) {
-            err = std::string("cannot read file: ") + ssh_get_error(conn_->session);
-            return false;
+        const SmbShare cred = credentialsFor(u);
+        if (reuse) {
+            // (Per login, password included: a changed login never rides on a session the old one opened.)
+            poolKey_ = serverKey(u, cred) + "|" + std::to_string(std::hash<std::string>{}(cred.password));
+            conn_ = takeIdleSmallConn(poolKey_);
         }
+        sftp_attributes st = nullptr;
+        for (int attempt = 0; attempt < 2 && !st; ++attempt) {
+            const bool reused = conn_ != nullptr;
+            if (!conn_) conn_ = sshConnect(u, cred, err);
+            if (!conn_) return false;
+            st = sftp_stat(conn_->sftp, sftpPath(u.path).c_str());
+            if (!st && reused && !ssh_is_connected(conn_->session)) {
+                conn_.reset();  // the server dropped the idle connection: a new one
+                continue;
+            }
+            if (!st) {
+                err = std::string("cannot read file: ") + ssh_get_error(conn_->session);
+                return false;
+            }
+        }
+        if (!st) return false;
         size_ = static_cast<int64_t>(st->size);
         sftp_attributes_free(st);
         file_ = sftp_open(conn_->sftp, sftpPath(u.path).c_str(), O_RDONLY, 0);
@@ -578,6 +620,7 @@ private:
     size_t haveOff_ = 0;
     bool failed_ = false;
     bool small_ = false;
+    std::string poolKey_;     // given back to the small readers' pool at the end (when set)
     int depth_ = kSftpDepth;  // requests in flight at most
     int64_t fetched_ = 0;
 };
@@ -1210,7 +1253,8 @@ std::unique_ptr<RemoteFile> openServer(const std::string& uri, std::string& err,
     if (u.protocol == "sftp") {
 #ifdef PIXELVR_HAVE_LIBSSH
         auto f = std::make_unique<SftpFile>();
-        if (!f->open(u, err, smallReads)) return nullptr;
+        // (Never a vault share's connection kept for later: it would outlive locking the vault.)
+        if (!f->open(u, err, smallReads, smallReads && !SmbCredentialsManager::isVaultShareUri(uri))) return nullptr;
         return f;
 #else
         (void)smallReads;
