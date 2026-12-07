@@ -1592,6 +1592,109 @@ void thumbLoginTests(const Target& t) {
     }
 }
 
+// Network folder cards: the picture of the largest video directly in the folder (one listing), none
+// for a folder without one; remembered on disk until the folder's date changes.
+void thumbFolderTests(const Target& t) {
+    const std::string tag = "thumbs/" + t.id + ": folder card: ";
+    clearThumbDir();
+    Browser b;
+    if (!navigate(b, t.root)) return;
+    std::vector<Browser::Entry> folders;
+    for (const Browser::Entry& e : rows(b)) {
+        if (e.isDir && e.inShare) folders.push_back(e);
+    }
+    // What each should show, from the served copy: its largest video one level in ("" = none).
+    std::map<std::string, std::string> expect;
+    for (const Browser::Entry& f : folders) {
+        std::string label = f.label;
+        if (!label.empty() && label.back() == '/') label.pop_back();
+        std::string best;
+        uintmax_t bestSize = 0;
+        std::error_code ec;
+        for (const auto& c : fs::directory_iterator(t.dir / label, ec)) {
+            const std::string n = c.path().filename().string();
+            if (n[0] == '.' || !isVid(n) || !c.is_regular_file()) continue;
+            if (best.empty() || c.file_size() > bestSize) {
+                best = n;
+                bestSize = c.file_size();
+            }
+        }
+        expect[f.path] = best;
+    }
+    auto ask = [&](ThumbnailCache& tc, double secs) {
+        std::map<std::string, ThumbGot> got;
+        const auto t0 = Clock::now();
+        while (since(t0) < secs) {
+            bool all = true;
+            for (const Browser::Entry& f : folders) {
+                ThumbGot& g = got[f.path];
+                tc.requestRemoteFolder(f.path, f.mtime, true);
+                if (!g.pic) g.pic = tc.get(f.path, g.rgba);
+                if (!g.meta) g.meta = tc.getMeta(f.path, g.m);
+                if (!expect[f.path].empty() && !(g.pic && g.meta)) all = false;
+            }
+            if (all && since(t0) > 1.0) break;  // (a moment more: folders without a video must stay without)
+            nap(20);
+        }
+        return got;
+    };
+    ThumbnailCache tc;
+    auto got = ask(tc, 60);
+    std::vector<std::string> bad;
+    int withVideo = 0;
+    for (const Browser::Entry& f : folders) {
+        const std::string& want = expect[f.path];
+        const ThumbGot& g = got[f.path];
+        const std::string shows = tc.remoteFolderVideo(f.path);
+        if (want.empty()) {
+            if (g.pic || !shows.empty()) bad.push_back(f.label + ": a picture, but no video in it");
+            continue;
+        }
+        ++withVideo;
+        if (!(g.pic && g.meta && realPicture(g.rgba) && endsWith(shows, "/" + want))) bad.push_back(f.label + ": " + metaText(g) + ", shows " + shows);
+    }
+    check(bad.empty() && withVideo >= 5, tag + std::to_string(withVideo) + " folders with a video show their largest one, " +
+                                             std::to_string(folders.size() - withVideo) + " without show none", join(bad, 4));
+    const Browser::Entry* lc = findRow(folders, "Long Clips");
+    check(lc && got[lc->path].m.width == 3840 && got[lc->path].m.height == 2160, tag + "Long Clips shows its 4K video's resolution",
+          lc ? metaText(got[lc->path]) : "");
+    const int listed = tc.netStats().listed;
+    ask(tc, 2);
+    check(listed == static_cast<int>(folders.size()) && tc.netStats().listed == listed, tag + "one listing per folder, not repeated (2 s more of asking)",
+          std::to_string(listed) + " listings for " + std::to_string(folders.size()) + " folders, then " + std::to_string(tc.netStats().listed - listed));
+    // The file's own card uses the same thumbnail (the folder listing and the browser's agree on size and date).
+    if (const Browser::Entry* m = findRow(folders, "Movies A (1995)")) {
+        Browser mb;
+        const std::vector<Browser::Entry> v = videoRows(mb, m->path);
+        const int opened = tc.netStats().opened;
+        auto g = fetchThumbs(tc, v, 20);
+        check(v.size() == 1 && g[v[0].path].pic && tc.netStats().opened == opened, tag + "the video's own card then comes from the disk, nothing opened",
+              std::to_string(tc.netStats().opened - opened) + " opened");
+    }
+    // After a restart: no listing and nothing opened (the folders' dates are the same).
+    ThumbnailCache again;
+    auto got2 = ask(again, 30);
+    int same = 0;
+    for (const Browser::Entry& f : folders) same += !expect[f.path].empty() && got2[f.path].pic && got2[f.path].rgba == got[f.path].rgba ? 1 : 0;
+    check(same == withVideo && again.netStats().listed == 0 && again.netStats().opened == 0,
+          tag + "after a restart: from the disk, no listing, nothing opened",
+          std::to_string(same) + " same, " + std::to_string(again.netStats().listed) + " listings, " + std::to_string(again.netStats().opened) + " opened");
+    // A bigger video added to a folder (its date changes): listed again, the new one shown.
+    runAsRoot({"cp", "-p", (t.dir / "Long Clips/long 4k.mp4").string(), (t.dir / "Thumb Change/bigger clip.mp4").string()});
+    runAsRoot({"touch", (t.dir / "Thumb Change").string()});
+    navigate(b, t.root);
+    folders.clear();
+    for (const Browser::Entry& e : rows(b)) {
+        if (e.isDir && e.inShare && e.label.rfind("Thumb Change", 0) == 0) folders.push_back(e);
+    }
+    if (!check(folders.size() == 1, tag + "Thumb Change listed again")) return;
+    expect[folders[0].path] = "bigger clip.mp4";
+    auto got3 = ask(again, 30);
+    const ThumbGot& g3 = got3[folders[0].path];
+    check(g3.pic && g3.m.width == 3840 && endsWith(again.remoteFolderVideo(folders[0].path), "/bigger clip.mp4") && again.netStats().listed == 1,
+          tag + "a bigger video added (the folder's date changed): listed again, the new one shown", metaText(g3));
+}
+
 // While a network video plays (or buffers) nothing is fetched; paused (full buffer) or closed they come.
 void thumbPlaybackTests() {
     const std::string tag = "thumbs/playback: ";
@@ -1989,6 +2092,7 @@ int main(int argc, char** argv) {
         std::vector<std::string> cost;
         for (const char* id : five) thumbTests(target(id), cost);
         for (const char* id : four) thumbChangeTests(target(id));
+        for (const char* id : five) thumbFolderTests(target(id));
         for (const char* id : {"smb-secure", "sftp", "dav"}) {
             if (have(id)) thumbLoginTests(target(id));
         }
