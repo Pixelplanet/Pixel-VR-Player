@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Builds the test tree once (master) and puts a fresh copy of it under every server:
-#   $NT_DIR/data/{smb-guest,smb-secure,smb-locked,sftp,dav}
+#   $NT_DIR/data/{smb-guest,smb-secure,smb-locked,smb-odd,sftp,dav}
 # The tests mutate their copy (delete, download), so run.sh calls this before every run.
 # Small real videos come from ffmpeg and are cached in $NT_DIR/media between runs.
 #
@@ -166,6 +166,7 @@ publish() {  # <name> [nolinks|public]
 publish smb-guest public
 publish smb-secure
 publish smb-locked
+publish smb-odd public   # (served as the share "Filme & Mehr ü")
 publish sftp
 publish dav nolinks   # (no symlinks over WebDAV)
-nt_log "tree: $(find "$MASTER" -mindepth 1 | wc -l) entries, $(du -sk "$MASTER" | cut -f1) KiB, copied to $DATA/{smb-guest,smb-secure,smb-locked,sftp,dav}"
+nt_log "tree: $(find "$MASTER" -mindepth 1 | wc -l) entries, $(du -sk "$MASTER" | cut -f1) KiB, copied to $DATA/{smb-guest,smb-secure,smb-locked,smb-odd,sftp,dav}"

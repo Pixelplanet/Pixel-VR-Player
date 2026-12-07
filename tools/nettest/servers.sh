@@ -74,6 +74,11 @@ write_configs() {
    path = $DATA/smb-locked
    guest ok = yes
    read only = yes
+
+[Filme & Mehr ü]
+   path = $DATA/smb-odd
+   guest ok = yes
+   read only = no
 CFG
 
   [[ -f "$NT_DIR/ssh/ssh_host_ed25519_key" ]] || ssh-keygen -q -t ed25519 -N '' -f "$NT_DIR/ssh/ssh_host_ed25519_key"
@@ -156,7 +161,7 @@ start_all() {
   make_user
   write_configs
   # The data directories must exist before the servers read their configs.
-  for d in smb-guest smb-secure smb-locked sftp dav; do mkdir -p "$DATA/$d"; done
+  for d in smb-guest smb-secure smb-locked smb-odd sftp dav; do mkdir -p "$DATA/$d"; done
 
   # (The Samba password is set every time, also when smbd runs already: a changed NT_PASS applies live.)
   printf '%s\n%s\n' "$NT_PASS" "$NT_PASS" | "${NT_SUDO[@]}" smbpasswd -c "$CONF/smb.conf" -a -s "$NT_USER" >/dev/null

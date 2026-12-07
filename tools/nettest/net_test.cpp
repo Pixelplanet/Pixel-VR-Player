@@ -294,6 +294,7 @@ void makeTargets() {
     smb("smb-guest", "guest", false);
     smb("smb-secure", "secure", true);
     smb("smb-locked", "locked", false);
+    smb("smb-odd", "Filme & Mehr ü", false);  // a share name with spaces, & and a non-ASCII letter
     Target s;
     s.id = "sftp";
     s.proto = "sftp";
@@ -1348,6 +1349,7 @@ void logTests(const std::string& defaultLog, const std::string& detailedLog) {
     collectNames(target("smb-guest").dir, names);
     for (const char* n : {"Delete Me.txt", "Delete Folder", "Locked (root owned)"}) names.insert(n);  // (some are gone by now)
     names.insert(std::string("very long name very long name"));
+    names.insert(std::string("Filme & Mehr"));  // (a share name)
     // Names long enough to be told from ordinary log words ("deep", "Subs" and one-letter files are not).
     std::vector<std::string> leaked;
     int checked = 0;
@@ -1457,6 +1459,8 @@ int main(int argc, char** argv) {
     for (const char* id : {"smb-guest", "smb-secure", "sftp", "dav"}) {
         if (targets.empty() || targets.count(id)) four.push_back(id);
     }
+    std::vector<const char*> five = four;  // plus the share with the odd name (not sorted, not stressed)
+    if (targets.empty() || targets.count("smb-odd")) five.push_back("smb-odd");
     auto have = [&](const char* id) { return targets.empty() || targets.count(id) != 0; };
 
     // 1. logins (first: they leave the shares saved, as the share editor would)
@@ -1479,15 +1483,15 @@ int main(int argc, char** argv) {
         networkListTests();
     });
     section("sort", "sorting", [&] { for (const char* id : four) sortTests(target(id)); });
-    section("play", "playback", [&] { for (const char* id : four) playTests(target(id)); });
-    section("download", "downloads", [&] { for (const char* id : four) downloadTests(target(id)); });
+    section("play", "playback", [&] { for (const char* id : five) playTests(target(id)); });
+    section("download", "downloads", [&] { for (const char* id : five) downloadTests(target(id)); });
     section("robust", "reading, failures, everything at once", [&] {
         for (const char* id : four) rangeReadTests(target(id));
         if (have("smb-secure") && have("sftp") && have("dav")) failureTests();
         for (const char* id : four) concurrencyTests(target(id));
     });
     section("delete", "delete", [&] {
-        for (const char* id : four) deleteTests(target(id));
+        for (const char* id : five) deleteTests(target(id));
         if (have("smb-locked")) readOnlyShareTests();
     });
 
