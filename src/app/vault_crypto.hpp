@@ -49,6 +49,9 @@ bool reencryptFile(const std::string& src, const std::string& dstDir, std::strin
 // Small buffers (thumbnails): nonce + AES-256-CTR. False without the key.
 bool encryptBlob(const std::string& plain, std::string& out);
 bool decryptBlob(const std::string& blob, std::string& out);
+// A file name for `text` (hex) that only the vault key can reproduce: names vault-share thumbnails
+// without anything that could be checked against a guessed address. False without the key.
+bool keyedName(const std::string& text, std::string& outHex);
 // fsync of a folder (makes a rename / new file in it durable).
 void fsyncDir(const std::string& dir);
 

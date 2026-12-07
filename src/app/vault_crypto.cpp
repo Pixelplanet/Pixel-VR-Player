@@ -13,6 +13,7 @@
 #include <vector>
 
 #include <openssl/evp.h>
+#include <openssl/hmac.h>
 #include <openssl/rand.h>
 
 namespace fs = std::filesystem;
@@ -465,6 +466,26 @@ bool decryptBlob(const std::string& blob, std::string& out) {
     const bool ok = ctrXor(key, nonce, 0, reinterpret_cast<uint8_t*>(out.data()), out.size());
     OPENSSL_cleanse(key, 32);
     return ok;
+}
+
+bool keyedName(const std::string& text, std::string& outHex) {
+    uint8_t key[32];
+    if (!currentKey(key)) return false;
+    // A separate purpose label in front, so this never equals another use of the key.
+    const std::string msg = std::string("pvr-keyed-name", 15) + text;
+    unsigned char mac[EVP_MAX_MD_SIZE];
+    unsigned int len = 0;
+    const bool ok = HMAC(EVP_sha256(), key, 32, reinterpret_cast<const unsigned char*>(msg.data()), msg.size(), mac,
+                         &len) != nullptr;
+    OPENSSL_cleanse(key, 32);
+    if (!ok) return false;
+    static const char* const kHex = "0123456789abcdef";
+    outHex.clear();
+    for (unsigned int i = 0; i < len && i < 16; ++i) {  // 128 bits: plenty for a file name
+        outHex += kHex[mac[i] >> 4];
+        outHex += kHex[mac[i] & 15];
+    }
+    return true;
 }
 
 Reader::~Reader() { close(); }
