@@ -88,6 +88,17 @@ Each test derives its expectations by walking the served copy on disk, so adding
   the links empties the folder they point to, **deletes the file a file-link points to**, and then fails on
   the holder ("the folder is not empty"): the links stay, dangling. SFTP removes only the links (checked).
 
+## Sanitizers
+
+    tools/nettest/run.sh --asan      # AddressSanitizer + UBSan, build in build-pool-asan (first build ~3 min)
+    tools/nettest/run.sh --tsan      # ThreadSanitizer, build in build-pool-tsan (~150 s run)
+
+Both run the whole suite; `log/sanitizers` fails if the player's log holds a sanitizer report, and a report
+that stops the program is echoed by `run.sh`. Last runs: ASan+UBSan 564 passed, no report; TSan 564 passed,
+no report. TSan needs `tsan.supp`: FFmpeg's libraries are not built with TSan, so without it it reports
+5 races between `MediaEngine`'s decode thread and `open()` that sit inside libavcodec / libavutil (not
+network code). To see them, set `TSAN_OPTIONS=second_deadlock_stack=1` yourself (run.sh then skips the file).
+
 ## What it cannot cover
 
 - Real NAS quirks (Synology / QNAP / Windows SMB, Nextcloud, Jellyfin's WebDAV, SMB1 servers, DFS, a server
@@ -96,6 +107,8 @@ Each test derives its expectations by walking the served copy on disk, so adding
   (the "refused while the file is playing" guard lives in `App`: reported as SKIP), thumbnails of network
   files (the cache is local-only today).
 - Whether SMB symlinks can be *detected*: Samba hides them from SMB2 clients (see INFO above).
+- Stopping or pausing a transfer in the middle, `davs://` (TLS) and digest authentication, AppleDouble
+  files from macOS servers.
 - The vault (no vault is set up; log checks cover only the default and detailed logging).
 - Samba `guest` shares are written to by anonymous users only when the files are world-writable (as on a
   public NAS share); the harness makes them so.

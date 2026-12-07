@@ -1,0 +1,7 @@
+# ThreadSanitizer: FFmpeg's libraries are not built with it, so it cannot see their own locking and
+# reports races between MediaEngine's decode thread and open() inside them. Not network code.
+called_from_lib:libavcodec*
+called_from_lib:libavformat*
+called_from_lib:libavutil*
+called_from_lib:libswscale*
+called_from_lib:libswresample*

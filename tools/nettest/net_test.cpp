@@ -1351,6 +1351,15 @@ pid_t spawnProbe(const std::string& self, const std::string& conf, const std::st
 
 void logTests(const std::string& defaultLog, const std::string& detailedLog) {
     const std::string text = readFile(defaultLog);
+    {
+        // (Only something in a build made with sanitizers: tools/nettest/README.md, "Sanitizers".)
+        std::string first;
+        for (const char* marker : {"AddressSanitizer", "ThreadSanitizer", "runtime error:", "LeakSanitizer"}) {
+            const auto at = text.find(marker);
+            if (at != std::string::npos) first = text.substr(at, 160);
+        }
+        check(first.empty(), "log/sanitizers: no AddressSanitizer / ThreadSanitizer / UBSan report in the player log", first);
+    }
     check(text.size() > 2000, "log/default: the log of the whole run was captured", std::to_string(text.size()) + " bytes");
     std::set<std::string> names;
     collectNames(target("smb-guest").dir, names);
