@@ -1900,25 +1900,45 @@ int Browser::spawnCurl(const std::string& uri, const std::string& local, bool qu
                          authFile.empty() ? "-N" : ("-A " + authFile).c_str(), cmd.c_str());
     }
 
+    // smbclient -c splits its command at every ';', also inside quotes: a name with a ';' ("a;b.mp4")
+    // was looked for as "a" (not found). Such a command goes in on stdin instead (a pipe, closed after
+    // the write, so smbclient ends when it has run it); every other one stays on the command line.
+    const bool viaStdin = cmd.find(';') != std::string::npos;
+    int inPipe[2] = {-1, -1};
+    if (viaStdin) {
+        const std::string line = cmd + "\n";
+        bool sent = pipe2(inPipe, O_CLOEXEC) == 0;
+        // (A path and a name: far less than the pipe's buffer, so this write never waits for the reader.)
+        if (sent) sent = ::write(inPipe[1], line.data(), line.size()) == static_cast<ssize_t>(line.size());
+        if (inPipe[1] >= 0) ::close(inPipe[1]);
+        if (!sent) {
+            if (inPipe[0] >= 0) ::close(inPipe[0]);
+            if (authPipe[0] >= 0) ::close(authPipe[0]);
+            PIXELVR_LOG_WARN("DL: could not hand the command to smbclient");
+            return -1;
+        }
+    }
+
     char* argv[8] = {nullptr};
     argv[0] = const_cast<char*>("smbclient");
     argv[1] = const_cast<char*>(service.c_str());
+    int na = 2;
     if (!authFile.empty()) {
-        argv[2] = const_cast<char*>("-A");
-        argv[3] = const_cast<char*>(authFile.c_str());
-        argv[4] = const_cast<char*>("-c");
-        argv[5] = const_cast<char*>(cmd.c_str());
-        argv[6] = nullptr;
+        argv[na++] = const_cast<char*>("-A");
+        argv[na++] = const_cast<char*>(authFile.c_str());
     } else {
-        argv[2] = const_cast<char*>("-N");
-        argv[3] = const_cast<char*>("-c");
-        argv[4] = const_cast<char*>(cmd.c_str());
-        argv[5] = nullptr;
+        argv[na++] = const_cast<char*>("-N");
     }
+    if (!viaStdin) {
+        argv[na++] = const_cast<char*>("-c");
+        argv[na++] = const_cast<char*>(cmd.c_str());
+    }
+    argv[na] = nullptr;
     posix_spawn_file_actions_t fa;
     posix_spawn_file_actions_init(&fa);
-    // Take stdin from /dev/null so smbclient can never block on an auth prompt.
-    posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", O_RDONLY, 0);
+    // Take stdin from /dev/null so smbclient can never block on an auth prompt (or from the command pipe).
+    if (viaStdin) posix_spawn_file_actions_adddup2(&fa, inPipe[0], 0);
+    else posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", O_RDONLY, 0);
     // Its own output names the file and the share ("getting file \...") and would go straight into
     // the player's log, past the log filter: never kept (nothing is read from it).
     posix_spawn_file_actions_addopen(&fa, 1, "/dev/null", O_WRONLY, 0);
@@ -1932,6 +1952,7 @@ int Browser::spawnCurl(const std::string& uri, const std::string& local, bool qu
                                environ);
     posix_spawn_file_actions_destroy(&fa);
     if (authPipe[0] >= 0) ::close(authPipe[0]);  // (the child has its own copy)
+    if (inPipe[0] >= 0) ::close(inPipe[0]);
     if (rc != 0) {
         PIXELVR_LOG_WARN("DL: posix_spawn failed rc=%d", rc);
         return -1;
