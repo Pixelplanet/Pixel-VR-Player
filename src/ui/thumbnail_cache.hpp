@@ -113,6 +113,7 @@ private:
     std::deque<std::string> netQueue_;
     std::unordered_map<std::string, bool> netQueued_;
     std::unordered_map<std::string, NetItem> netItems_;
+    std::string netCurrent_;  // being made now (not queued again meanwhile)
     NetStats netStats_;
     std::condition_variable netCv_;
     std::thread netWorker_;  // started with the first network request

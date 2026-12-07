@@ -812,7 +812,7 @@ void ThumbnailCache::requestRemote(const std::string& uri, long long size, long 
     info.size = size;
     info.mtime = mtime;
     info.askedMs = now;
-    if (cache_.find(uri) != cache_.end()) return;
+    if (cache_.find(uri) != cache_.end() || uri == netCurrent_) return;
     if (const auto f = netFailed_.find(uri); f != netFailed_.end()) {
         NetFail& nf = f->second;
         bool again = nf.size != size || nf.mtime != mtime;  // changed: try the new one
@@ -882,8 +882,13 @@ void ThumbnailCache::netLoop() {
             if (info == netInfo_.end() || steadyMs() - info->second.askedMs > kNetForgetMs) continue;
             size = info->second.size;
             mtime = info->second.mtime;
+            const auto f = netFailed_.find(uri);
+            if (cache_.count(uri) || (f != netFailed_.end() && f->second.size == size && f->second.mtime == mtime)) continue;
+            netCurrent_ = uri;
         }
         handleRemote(uri, size, mtime);
+        std::lock_guard<std::mutex> lk(mutex_);
+        netCurrent_.clear();
     }
 }
 
