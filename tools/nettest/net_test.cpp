@@ -1804,6 +1804,101 @@ void thumbPlaybackTests() {
     }
 }
 
+// The worker's queue: a queued file nobody asks for any more (the folder was left) is dropped after 10 s;
+// an unreadable file is not read again until it changes; the SSH connection kept for the next SFTP
+// thumbnail is closed after 20 s without work.
+int sshDisconnects() {
+    nap(250);
+    std::ifstream in(C.sshLog);
+    std::string line;
+    int n = 0;
+    while (std::getline(in, line)) n += contains(line, "Close session: user " + C.user + " ") ? 1 : 0;
+    return n;
+}
+void thumbQueueTests(bool withSftp) {
+    const std::string tag = "thumbs/queue: ";
+    const Target& d = target("dav");
+    {
+        clearThumbDir();
+        Browser b;
+        const std::vector<Browser::Entry> top = videoRows(b, d.root);
+        const Browser::Entry* left = findRow(top, "plain.mp4");
+        const Browser::Entry* still = findRow(top, "with space.mp4");
+        if (check(left && still, tag + "two videos listed")) {
+            ThumbnailCache tc;
+            netplay::streamOpened();  // (the worker waits: a network video "plays")
+            tc.requestRemote(left->path, left->size, left->mtime);
+            const auto t0 = Clock::now();
+            while (since(t0) < 11) {
+                tc.requestRemote(still->path, still->size, still->mtime);  // (still listed: asked every frame)
+                netplay::noteRead();
+                nap(50);
+            }
+            netplay::streamClosed();
+            auto g = fetchThumbs(tc, {*still}, 20, false);
+            nap(500);
+            std::vector<uint8_t> px;
+            check(g[still->path].pic && !tc.get(left->path, px) && tc.netStats().opened == 1,
+                  tag + "a queued file not asked for in 10 s (folder left) is dropped; one still listed is made",
+                  std::to_string(tc.netStats().opened) + " opened");
+        }
+    }
+    {
+        const fs::path junk = fs::path(C.dir) / "not-a-video.bin";
+        std::ofstream(junk) << std::string(200000, 'x');
+        const fs::path file = d.dir / "not a video.mp4";
+        runAsRoot({"cp", junk.string(), file.string()});
+        runAsRoot({"chmod", "644", file.string()});
+        Browser b;
+        std::vector<Browser::Entry> v;
+        auto list = [&] {
+            v.clear();
+            navigate(b, d.root);
+            for (const Browser::Entry& e : rows(b)) {
+                if (e.label == "not a video.mp4") v.push_back(e);
+            }
+        };
+        list();
+        if (check(v.size() == 1, tag + "an unreadable file is listed")) {
+            ThumbnailCache tc;
+            fetchThumbs(tc, v, 3);
+            ThumbnailCache::NetItem it;
+            const bool failed = tc.netItem(v[0].path, it) && it.result == 3 && tc.netStats().failed == 1;
+            fetchThumbs(tc, v, 2);
+            check(failed && tc.netStats().opened == 1, tag + "an unreadable file: tried once, not again while it is the same (5 s of asking)",
+                  std::to_string(tc.netStats().opened) + " opened");
+            runAsRoot({"touch", "-d", "2022-02-02 10:00:00 UTC", file.string()});
+            list();
+            if (v.size() == 1) fetchThumbs(tc, v, 3);
+            check(v.size() == 1 && tc.netStats().opened == 2, tag + "an unreadable file that changed is tried again",
+                  std::to_string(tc.netStats().opened) + " opened");
+        }
+        runAsRoot({"rm", "-f", file.string()});
+        std::error_code ec;
+        fs::remove(junk, ec);
+    }
+    if (withSftp) {
+        const Target& s = target("sftp");
+        saveLogin(s);
+        clearThumbDir();
+        Browser b;
+        std::vector<Browser::Entry> three = videoRows(b, s.root);
+        if (three.size() > 3) three.resize(3);
+        remoteDropIdleConns();  // (one kept by an earlier check)
+        const int before = sshDisconnects();
+        ThumbnailCache tc;
+        auto g = fetchThumbs(tc, three, 30);
+        int pics = 0;
+        for (auto& kv : g) pics += kv.second.pic ? 1 : 0;
+        const int afterWork = sshDisconnects();
+        nap(23000);
+        const int afterIdle = sshDisconnects();
+        check(pics == 3 && afterWork == before && afterIdle == before + 1,
+              tag + "SFTP: the connection kept for the next thumbnail is closed after 20 s without work",
+              std::to_string(afterWork - before) + " closed while working, " + std::to_string(afterIdle - afterWork) + " after 23 s idle");
+    }
+}
+
 // A server on 127.0.0.1 that stops answering: `http` serves `file` over HTTP ranges (HEAD, GET) up to byte
 // `stallAt` (a range reaching past it is answered short), and a request from there on gets no answer until
 // it is stopped; without `http` it takes the
@@ -2509,6 +2604,7 @@ int main(int argc, char** argv) {
         thumbPlaybackTests();
         if (have("dav")) thumbStallTests();
         thumbHungServerTests();
+        if (have("dav")) thumbQueueTests(have("sftp"));
         for (const std::string& line : cost) info("thumbs/cost: " + line.substr(0, line.find(':')), line.substr(line.find(':') + 2));
         if (have("dav")) {
             char self[4096];
