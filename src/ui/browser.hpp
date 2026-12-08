@@ -292,6 +292,7 @@ private:
     bool backSmb_ = false;
     bool quietLogin_ = false;  // the next landed scan does not ask for a login (it left a login folder)
     std::atomic<bool> dlLoginFailed_{false};  // the download stopped: the share wants a login
+    std::atomic<bool> dlBadName_{false};  // refused: a name smbclient cannot be handed safely (spawnCurl -2)
     // The running download (from a vault share) was stopped by locking: once its thread has ended,
     // its file (dlDroppedPath_) and the vault's download folder are removed.
     bool dlPrivateDropped_ = false;
@@ -403,6 +404,7 @@ private:
     std::string pendingRenameLocal_;
     std::string dlCurFile_;
     bool pausedByBrowse_ = false;  // child SIGSTOPped because the panel is open
+    // -1: smbclient could not be started; -2: refused, the name cannot be passed to smbclient safely.
     int spawnCurl(const std::string& uri, const std::string& local, bool quiet);
     // Folder size probe (background).
     std::thread measureThread_;

@@ -44,6 +44,9 @@ namespace fs = std::filesystem;
 
 namespace {
 
+// A download refused because a name (a file in it, for a folder) cannot be handed to smbclient safely.
+const char* const kBadNameText = "a file name holds a character the SMB download cannot pass on safely (\" or !, or it is too long)";
+
 bool is_audio(const std::string& name) { return isAudioFile(name); }
 bool is_video(const std::string& name) { return isPlayableFile(name); }  // anything playable
 
@@ -1684,6 +1687,7 @@ void Browser::startDownloadFile(const std::string& uri, const std::string& local
     dlStopped_.store(false);
     dlCardGone_.store(false);
     dlLoginFailed_.store(false);
+    dlBadName_.store(false);
     dlPid_.store(-1);
     dlBaseBytes_.store(0);
     pausedByBrowse_ = false;
@@ -1793,7 +1797,8 @@ void Browser::startDownloadFile(const std::string& uri, const std::string& local
         const int pid = spawnCurl(uri, part, dlPrivate(uri));
         dlPid_.store(pid);
         if (pid <= 0) {
-            PIXELVR_LOG_WARN("Download: smbclient could not be started");
+            if (pid == -2) dlBadName_.store(true);
+            else PIXELVR_LOG_WARN("Download: smbclient could not be started");
             dlDone_.store(true);
             dlActive_.store(false);
             return;
@@ -1881,7 +1886,14 @@ int Browser::spawnCurl(const std::string& uri, const std::string& local, bool qu
     // a name with a line break must never reach it (a hostile server can list any name).
     if (cmd.find_first_of("\n\r") != std::string::npos || cmd.find('\0') != std::string::npos) {
         PIXELVR_LOG_WARN("DL: a file name with a line break is not downloaded");
-        return -1;
+        return -2;
+    }
+    // smbclient has no escape for a '"' inside a quoted argument: one in the remote name (which the server
+    // chooses) or in the local one ends the argument there and shifts the rest, so the file would be
+    // written to a local name taken from the server's ("x\" \"name" saves x as ./name). Never passed on.
+    if (remote.find('"') != std::string::npos || local.find('"') != std::string::npos) {
+        PIXELVR_LOG_WARN("DL: a file name with a double quote is not downloaded over SMB");
+        return -2;
     }
 
     // The login goes to smbclient as an auth file read from a pipe (/dev/fd/3 in the child): the
@@ -1913,6 +1925,13 @@ int Browser::spawnCurl(const std::string& uri, const std::string& local, bool qu
     // was looked for as "a" (not found). Such a command goes in on stdin instead (a pipe, closed after
     // the write, so smbclient ends when it has run it); every other one stays on the command line.
     const bool viaStdin = cmd.find(';') != std::string::npos;
+    // smbclient reads a non-terminal stdin in pieces of BUFSIZ bytes, so a line of 1024 bytes or more may
+    // be split into two commands (the second one is the tail of a name the server chose); and a '!'
+    // anywhere in a stdin command is refused as well, whatever smbclient makes of it.
+    if (viaStdin && (cmd.size() + 1 >= 1024 || cmd.find('!') != std::string::npos)) {
+        PIXELVR_LOG_WARN("DL: a file name with ';' that is too long or holds '!' is not downloaded over SMB");
+        return -2;
+    }
     int inPipe[2] = {-1, -1};
     if (viaStdin) {
         const std::string line = cmd + "\n";
@@ -1998,6 +2017,7 @@ void Browser::startDownloadFolder(const std::string& uri,
     dlStopped_.store(false);
     dlCardGone_.store(false);
     dlLoginFailed_.store(false);
+    dlBadName_.store(false);
     dlPaused_.store(false);
     dlAbort_.store(false);
     int existingIdx = -1;
@@ -2130,6 +2150,7 @@ void Browser::startDownloadFolder(const std::string& uri,
             // Each file is copied by its own smbclient child (own SMB connection).
             const int pid = spawnCurl(src, part, dlPrivate(uri));
             if (pid <= 0) {
+                if (pid == -2) dlBadName_.store(true);
                 ok = false;
                 return;
             }
@@ -2889,6 +2910,7 @@ Browser::Result Browser::poll(std::string& playPath) {
             if (!gone && !dlOk_.load() && !dlStopped_.load() && dlLoginFailed_.load()) {
                 j.error = "Needs a login: open the share in Files to sign in";
             }
+            if (!gone && !dlOk_.load() && !dlStopped_.load() && dlBadName_.load()) j.error = kBadNameText;
             if (j.state == 1) settleIntoVault(j);  // (only a download started from a vault share)
             std::error_code xec;
             if (!dlVaultSwitched_ || dlPrivateDropped_ || gone) {
@@ -2949,6 +2971,8 @@ Browser::Result Browser::poll(std::string& playPath) {
             status_ = "Downloaded " + dlName_;
         } else if (dlLoginFailed_.load()) {
             status_ = "Download failed: the share needs a login (open it in Files to sign in)";
+        } else if (dlBadName_.load()) {
+            status_ = std::string("Download failed: ") + kBadNameText;
         } else {
             status_ = "Download failed: " + dlName_;
         }
