@@ -18,6 +18,7 @@
 #include "net/smb_credentials.hpp"
 #include "ui/browser.hpp"
 #include "util/logging.hpp"
+#include "util/smb_lock.hpp"
 
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -25,6 +26,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -1296,6 +1298,96 @@ void deleteTests(const Target& t) {
 }
 
 // The read-only share: every delete is "no permission".
+// ---------------------------------------------------------------------------------------------
+// Symlinks over SMB: what smbScanLinks (the detector) can see on each Samba setup. The tree comes from
+// make_tree.sh ("Symlink lab"); the servers from servers.sh (LINK_VARIANTS). See README "Symlinks over SMB".
+// ---------------------------------------------------------------------------------------------
+struct LinkVariant { const char* id; int port; bool followYes; bool wideAllowed; bool smb1; const char* what; };
+
+void linkTests() {
+    // (share "links": follow symlinks = yes; "nofollow": follow symlinks = no; "wide": wide links = yes;
+    //  a wide link is only shown when the server also allows insecure wide links)
+    const LinkVariant variants[] = {
+        {"default", 445, true, false, false, "Samba defaults (Synology / QNAP / TrueNAS / Linux)"},
+        {"unix3", 4451, true, false, false, "smb3 unix extensions = yes"},
+        {"wide", 4452, true, true, false, "allow insecure wide links = yes"},
+        {"unix3wide", 4454, true, true, false, "smb3 unix extensions + insecure wide links"},
+        {"smb1", 4453, true, false, true, "SMB1 only server (unix extensions)"},
+    };
+    const std::atomic<bool> never{false};
+    auto addr = [&](int port, const std::string& share, const char* folder) {
+        return "smb://" + C.smbHost + ":" + std::to_string(port) + "/" + share + "/" + folder;  // (share = "<variant>-links" ...)
+    };
+    auto sum = [](const SmbLinkScan& r) {
+        return std::string(r.ok ? "ok" : "error '" + r.error + "'") + ", " + std::to_string(r.items) + " items, " + std::to_string(r.folders) +
+               " folders, " + std::to_string(r.links) + " links (" + std::to_string(r.linksByInode) + " by id, " + std::to_string(r.linksByAttr) +
+               " by attribute), " + std::to_string(r.maybeLinks) + " maybe";
+    };
+    for (const LinkVariant& v : variants) {
+        for (const char* share : {"links", "nofollow", "wide"}) {
+            const std::string tag = std::string("links/") + v.id + "/" + share + ": ";
+            const bool follow = std::strcmp(share, "nofollow") != 0;
+            const bool wideShown = !std::strcmp(share, "wide") && v.wideAllowed;
+            // the folder without links: nothing found, 3 entries, on every setup
+            {
+                const SmbLinkScan r = smbScanLinks(addr(v.port, std::string(v.id) + "-" + share, "plain"), never);
+                check(r.ok && r.items == 3 && r.folders == 1 && r.links == 0 && r.maybeLinks == 0, tag + "folder without links: none found", sum(r));
+            }
+            const SmbLinkScan r = smbScanLinks(addr(v.port, std::string(v.id) + "-" + share, "withlinks"), never, v.smb1 ? 400 : 0);
+            if (v.smb1) {
+                // No file ids over SMB1 (libsmbclient makes one from the name) and Samba lists every link as
+                // what it points to: a loop is followed until the limit, nothing is flagged.
+                if (follow) check(!r.ok && r.links == 0, tag + "SMB1: links not detectable (the loop only ends at the size limit)", sum(r));
+                else check(r.ok && r.links == 0 && r.items == 6 && r.maybeLinks == 0, tag + "SMB1: links not listed; no ids, so even the hard link pair is not noticed", sum(r));
+                continue;
+            }
+            if (!follow) {
+                // Samba hides the links altogether: 6 entries, only the hard link pair is "maybe"
+                check(r.ok && r.links == 0 && r.items == 6 && r.maybeLinks == 1, tag + "follow symlinks = no: links are not listed, so not detectable", sum(r));
+                continue;
+            }
+            // Visible links: link_dir (or realdir), loop, link_sibling (a folder beside this one), and realdir/sub/up (a link to its own parent)
+            // are found by their folder id; link_far (a folder elsewhere in the share) is not; hidden ones
+            // (dangling, loopA, loopB; link_out_* unless wide links are on) are not listed.
+            const int items = wideShown ? 16 : 13;
+            const int maybe = wideShown ? 3 : 2;  // real.txt = hardlink.txt = link_file (+ secret.txt = link_out_file)
+            check(r.ok && r.links == 4 && r.linksByInode == 4 && r.linksByAttr == 0, tag + "links to folders found by id (4 of 5 visible; link_far is not detectable)", sum(r));
+            check(r.ok && r.items == items && r.maybeLinks == maybe, tag + "items and same-file ids", sum(r));
+        }
+    }
+    // Windows-like: the server marks reparse points (junction, symlink) with attribute 0x400. Samba never does,
+    // so make_tree.sh stores the attribute as a DOS attribute on two plain entries.
+    {
+        const std::string tag = "links/reparse-attribute: ";
+        if (fs::exists(fs::path(C.dir) / "data" / "smb-reparse" / "NO-XATTR")) {
+            skip(tag + "found by attribute", "no user xattrs on this file system");
+        } else {
+            const SmbLinkScan r = smbScanLinks(addr(445, "reparse", "winfolder"), never);
+            check(r.ok && r.links == 2 && r.linksByAttr == 2 && r.items == 5, tag + "entries with the reparse-point attribute are links", sum(r));
+        }
+    }
+    // The ordinary test share: Link Holder has a link to a folder and one to a file, both in the folder above
+    {
+        const std::string tag = "links/default/guest: ";
+        const SmbLinkScan r = smbScanLinks("smb://" + C.smbHost + "/guest/Link Holder", never);
+        check(r.ok && r.links == 1 && r.maybeLinks == 1 && r.items == 3, tag + "Link Holder: both links found through the parent folder's ids", sum(r));
+        const SmbLinkScan top = smbScanLinks("smb://" + C.smbHost + "/guest/Many Files", never);
+        check(top.ok && top.links == 0 && top.items == 300, tag + "300 files, no links", sum(top));
+    }
+    // Cancel, errors, the lock
+    {
+        const std::atomic<bool> stopped{true};
+        const SmbLinkScan r = smbScanLinks(addr(445, "default-links", "withlinks"), stopped);
+        check(!r.ok && r.stopped, "links/cancel: a walk that is stopped ends at once", sum(r));
+        const SmbLinkScan missing = smbScanLinks(addr(445, "default-links", "no such folder"), never);
+        check(!missing.ok && !missing.stopped && !missing.error.empty(), "links/missing folder: an error, not 'no links'", sum(missing));
+        std::mutex& lk = smbGlobalLock();
+        const bool free = lk.try_lock();
+        if (free) lk.unlock();
+        check(free, "links/lock: the SMB lock is not held after a walk");
+    }
+}
+
 void readOnlyShareTests() {
     const Target& t = target("smb-locked");
     const std::string tag = "delete/" + t.id + ": ";
@@ -1482,6 +1574,10 @@ int main(int argc, char** argv) {
     setenv("XDG_CACHE_HOME", (home / ".cache").c_str(), 1);
     setenv("XDG_DATA_HOME", (home / ".local/share").c_str(), 1);
     fs::create_directories(fs::path(C.dir) / "downloads", ec);
+    // libsmbclient reads $HOME/.smb/smb.conf: only this scratch HOME lets it speak SMB1 (to the one server
+    // that offers nothing else, for the "links" checks). The player's own default is SMB2 and newer.
+    fs::create_directories(home / ".smb", ec);
+    { std::ofstream sc(home / ".smb" / "smb.conf"); sc << "[global]\n   client min protocol = NT1\n"; }
 
     const std::string defaultLog = (fs::path(C.dir) / "player-default.log").string();
     const std::string detailedLog = (fs::path(C.dir) / "player-detailed.log").string();
@@ -1546,6 +1642,10 @@ int main(int argc, char** argv) {
         if (have("smb-secure") && have("sftp") && have("dav")) failureTests();
         for (const char* id : four) concurrencyTests(target(id));
     });
+    section("links", "symlinks over SMB (smbScanLinks)", [&] {
+        if (have("smb-links")) linkTests();
+    });
+
     section("delete", "delete", [&] {
         for (const char* id : five) deleteTests(target(id));
         if (have("smb-locked")) readOnlyShareTests();
