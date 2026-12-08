@@ -142,7 +142,7 @@ Each test derives its expectations by walking the served copy on disk, so adding
 
 Both run the whole suite; `log/sanitizers` fails if the player's log holds a sanitizer report, and a report
 that stops the program is echoed by `run.sh`. Last runs: ASan+UBSan 573 passed, no report; TSan 564 passed (older tree),
-no report; `--only thumbs` (network thumbnails): ASan+UBSan 230 passed, TSan 230 passed, no report in the player logs. TSan needs `tsan.supp`: FFmpeg's libraries are not built with TSan, so without it it reports
+no report; `--only download,thumbs`: ASan+UBSan 389 passed, TSan 389 passed, no report in the player logs. TSan needs `tsan.supp`: FFmpeg's libraries are not built with TSan, so without it it reports
 5 races between `MediaEngine`'s decode thread and `open()` that sit inside libavcodec / libavutil (not
 network code). To see them, set `TSAN_OPTIONS=second_deadlock_stack=1` yourself (run.sh then skips the file).
 

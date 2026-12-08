@@ -221,6 +221,7 @@ ThumbnailCache::~ThumbnailCache() {
     }
     cv_.notify_all();
     netCv_.notify_all();
+    slotCv_.notify_all();
     if (worker_.joinable()) {
         worker_.join();
     }
