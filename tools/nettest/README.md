@@ -7,7 +7,7 @@ share logins change.
     tools/nettest/run.sh                     # everything, ~4 min (first run: + ~2 min for apt and the build)
     tools/nettest/run.sh --keep              # leave the servers running afterwards
     tools/nettest/run.sh --no-build          # use the net_test already built
-    tools/nettest/run.sh --only delete,sort  # a part (login list sort play download robust thumbs delete logs)
+    tools/nettest/run.sh --only delete,sort  # a part (login list sort play download robust thumbs links delete logs)
     tools/nettest/run.sh --targets sftp,dav  # some servers (smb-guest smb-secure smb-locked sftp dav)
 
 Exit code: 0 = no check failed; otherwise the number of failed checks (at most 99; 100 = the harness itself could not run, 124 = timeout).
@@ -36,7 +36,8 @@ only system change is one unix user, `pvrtester` (removed by `servers.sh clean`)
 | `common.sh` | addresses, ports, user, password (all can be overridden with `NT_*` variables). |
 
 Servers and shares: SMB `guest` (anonymous, public), `secure` (user + password), `locked` (read-only share),
-`Filme & Mehr ü` (a share name with spaces, `&` and a non-ASCII letter); SFTP and WebDAV (user + password). The password is awkward on purpose: `P@ss w0rd:#%20&"é\'x`.
+`Filme & Mehr ü` (a share name with spaces, `&` and a non-ASCII letter), `dots-hidden` / `dots-shown` (hidden files, below),
+`cancel-lab` (80 folders, reached through a slow relay), the symlink lab shares (see "Symlinks over SMB"); SFTP and WebDAV (user + password). The password is awkward on purpose: `P@ss w0rd:#%20&"é\'x`.
 The player side runs with a scratch `HOME` (`$NT_DIR/home-run`): shares, `smb_shares.json` and `known_hosts`
 are written there; a real user's files are never touched. Proxy variables are cleared (all traffic is loopback).
 
@@ -75,6 +76,11 @@ Each test derives its expectations by walking the served copy on disk, so adding
 - **list**: every folder of the tree, recursively, on all 5 shares: names, folder or file, address, size,
   modification time (files and folders: the 1.23 fix), video flag, nothing missing or extra, hidden files
   skipped, empty folder, entering 5 levels with `activate()` and the up row, symlinks, the network list.
+  Hidden files on SMB are what the **server** marks hidden (FILE_ATTRIBUTE_HIDDEN, from `smbc_readdirplus2` in the
+  same pass as names, sizes and dates): `list/hidden` on `dots-hidden` (`hide dot files = yes`, Samba's default:
+  dot-files not listed) and `dots-shown` (`= no`: `.dotfile.txt` and `.dotdir` listed); on both, a name matched by
+  `hide files` and a file with the hidden attribute stored in `user.DOSATTRIB` (0x22) are not listed. Local, SFTP
+  and WebDAV listings hide names starting with a dot.
 - **sort**: Name / Newest / Largest, normal and reversed, on four servers: folders first, videos before other
   files, ties A-Z (also reversed); expected orders come from the files on disk.
 - **play**: `MediaEngine` opens h264 / hevc / moov-at-end videos and the odd names over each protocol, reports
@@ -127,21 +133,30 @@ Each test derives its expectations by walking the served copy on disk, so adding
   per file, no connection kept); locked again, nothing left in memory (files and the folder card, its
   video included) and asking does nothing; locked while a thumbnail's read is held by the server: it stops
   (not a failure) and nothing of it is kept; the log says nothing about them.
+  `thumbs/hidden`: the network folder card picks the largest video the server does not hide (`.dotbig.mkv` on
+  `dots-shown`, `plain.mp4` on `dots-hidden`; never `attr hidden.mkv`, the largest, hidden by its attribute).
 - **links**: `smbScanLinks` on the Samba variants (see "Symlinks over SMB").
 - **delete**: a file; odd names (each removes exactly that file); folders with odd names; a nested folder with
   hidden files and folders; no permission (folder and file; the message, nothing blocked, no sign-in asked);
   the read-only share; SFTP symlinks are never followed; refused while a download of it is queued; a
   download of something being deleted is not started; one delete at a time.
+  The SMB folder question (`delete/question`, texts word for word: see "The SMB folder delete" below), only for SMB
+  folders; `delete/links/<variant>/<share>`: the check, the question, the result and what survives on every Samba
+  variant (below); `Link Holder` through the check; `delete/cancel`: Cancel while the check walks 80 folders through
+  a relay that delays every request ends the walk at once, nothing more reaches the server, no delete starts.
 - **logs**: the whole run's log (stderr) is captured: none of the tree's names, host addresses, the user
   name, the passwords or the served paths may appear; then a sweep with `PIXELVR_LOG_DETAILED=1` shows that
   hosts and names do appear then (and still no password).
 
 ## KNOWN / INFO lines
 
-- `INFO delete/smb-*: symlink to a folder inside a deleted folder`: records what happens. Samba presents
-  a link as the folder (or file) it points to; `smbScanLinks` can often still tell (see "Symlinks over SMB"). Deleting the folder that holds
-  the links empties the folder they point to, **deletes the file a file-link points to**, and then fails on
-  the holder ("the folder is not empty"): the links stay, dangling. SFTP removes only the links (checked).
+- `INFO delete/smb-*: symlink to a folder / file inside a deleted folder`: records what happens (checked too). The
+  link to a folder (its target is beside `Link Holder`) is found by the check and kept: the folder it points to is
+  intact, the result is "Deleted, except 1 link (kept)". The link to a file has the id, size and date of the file
+  (a "maybe": a hard link looks the same) and is deleted normally, and **Samba deletes the file it points to**
+  (`notes.txt`; the link stays, dangling and hidden). SFTP removes only the links (checked).
+- `INFO delete/links/*wide/wide`, `INFO delete/links/smb1/*`: what the delete did where links cannot be detected
+  (it depends on the listing order, so it is recorded, not compared).
 
 ## Symlinks over SMB (can the player see them?)
 
@@ -187,7 +202,32 @@ attribute; links by a **repeated folder id** (a folder has one name; confirmed b
 can repeat an id); "maybe" = file ids seen twice with the same size and date. The folder itself, its parent and the parent's entries are
 registered first, so a link to the parent or a sibling is found. A link found is not entered (no loops). `run.sh --only links` asserts per
 variant what is found and, for the cases above, that it is **not** (default share: `link_far`; `follow symlinks = no`; SMB1; links outside).
-Not wired into any dialog.
+`progress` (optional) counts the entries for the "checking" display; `linkPaths` / `keepPaths` say what a delete must leave.
+
+### The SMB folder delete (`Browser::startDeleteCheck`, `networkDeleteQuestion`, `App` "Delete")
+
+Delete on an SMB folder starts `smbScanLinks` on a thread of its own (limit 100,000 entries; the SMB lock per call; the
+same guards as the delete: one delete at a time, not while a download reads it, no login known to be missing or
+refused). The question shows "Checking the folder... (N items)" meanwhile; Cancel (or closing it) stops the walk,
+Yes waits. Then, for example:
+
+    "withlinks/" and 13 items in it are deleted permanently.
+    This folder contains 3 links to other folders. They are kept, so what they point to is not deleted.
+    Links on the server can't always be detected: what they point to is deleted too.
+
+The last line is on every SMB folder question (files, SFTP and WebDAV questions are unchanged: SFTP never follows links,
+WebDAV deletes on the server). "(empty) is deleted permanently." for an empty folder; a check that failed says
+"It could not be checked for links (<why>)." and the delete is still offered. The delete skips the detected links
+(never entered, never removed) and a folder inside that one of them shares its id with (which of the two names is the
+link cannot be told), leaves the folders holding them, and says "Deleted, except 3 links (kept)". "Maybe" links (same
+file id, size and date) are deleted normally. What `delete/links` asserts on the lab (`withlinks/` deleted):
+
+| Samba setup | check | result | what the links point to |
+|---|---|---|---|
+| default / smb3 unix extensions (`-links`, and `-wide` without "allow insecure wide links") | 13 items, 3 links kept (`loop`, `link_sibling`, the `link_dir` / `realdir` pair; `realdir/sub/up` is inside the kept pair) | "Deleted, except 3 links (kept)" | sibling `plain/` and `realdir/` intact; outside the share intact (link hidden); **`link_far` (elsewhere in the share): its folder is deleted** |
+| `follow symlinks = no` | 6 items, no links (none listed) | "Could not delete ...: the folder is not empty" (stops at the first folder holding a hidden link) | all intact |
+| insecure wide links (`-wide` with "allow insecure wide links") | 16 items, 3 links kept | "Could not delete ...: a link on the server could not be removed" (Samba refuses to remove a wide link, after its contents went) | kept ones intact; **the undetectable link it stopped at (`link_far` or `link_out_dir`, by listing order) is emptied first** |
+| SMB1 | fails: "the folders are nested too deep" (no ids; the loop is followed) | "Could not delete ...: the folders are nested too deep" | **followed links are emptied (here `plain/` via `link_sibling`)**; outside the share intact |
 
 ## Sanitizers
 
@@ -212,6 +252,7 @@ network code). To see them, set `TSAN_OPTIONS=second_deadlock_stack=1` yourself 
 - Timing of network thumbnails on a real LAN / NAS (here: loopback, so the numbers below are bytes, jumps and
   CPU time, not network latency).
 - Whether symlinks on a *real* Windows / NAS server can be detected: only Samba variants are tested (see "Symlinks over SMB").
+- The delete question itself on screen (`App` and the renderer): its texts come from `networkDeleteQuestion`, which is checked.
 - Stopping or pausing a transfer in the middle, `davs://` (TLS) and digest authentication, AppleDouble
   files from macOS servers.
 - The vault, except vault-share thumbnails (`thumbs/vault`).
