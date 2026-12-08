@@ -57,6 +57,19 @@ if [[ ! -s "$MEDIA/long-nocues.mkv" ]]; then
     mv "$MEDIA/long-nocues.mkv.tmp" "$MEDIA/long-nocues.mkv"
 fi
 
+# An H.264 TS cut out of a broadcast-like stream (not in the tree; the thumbnail tests use it locally and
+# behind a test server): its I pictures are not IDR and carry no recovery point (SEI removed; open GOPs need B-frames, hence not ultrafast), and it
+# starts mid-GOP, so nothing in it counts as a keyframe.
+if [[ ! -s "$MEDIA/noidr.ts" ]]; then
+  ffmpeg -v error -y -f lavfi -i "testsrc2=duration=20:size=1280x720:rate=25" -vf "noise=alls=12:allf=t" \
+         -c:v libx264 -preset veryfast -pix_fmt yuv420p -b:v 3M -maxrate 4M -bufsize 6M \
+         -x264-params open-gop=1:keyint=50:min-keyint=50:scenecut=0:repeat-headers=1 \
+         -bsf:v filter_units=remove_types=6 -f mpegts "$MEDIA/noidr-full.ts.tmp" &&
+    ffmpeg -v fatal -y -ss 1.3 -i "$MEDIA/noidr-full.ts.tmp" -map 0:v -c copy -copyinkf -f mpegts "$MEDIA/noidr.ts.tmp" &&
+    mv "$MEDIA/noidr.ts.tmp" "$MEDIA/noidr.ts"
+  rm -f "$MEDIA/noidr-full.ts.tmp"
+fi
+
 # --- the master tree -----------------------------------------------------------------------------
 rm -rf "$MASTER"
 mkdir -p "$MASTER"

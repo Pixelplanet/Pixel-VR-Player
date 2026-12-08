@@ -100,7 +100,12 @@ Each test derives its expectations by walking the served copy on disk, so adding
   files asked for once (a folder that was left; they are dropped after 10 s), 12 visible local cards go
   first, and a local and a network thumbnail are never decoded at the same time. A server sending 100 kB/s
   (deadline and retry shortened for the test): the thumbnail is given up at the deadline, tried once more,
-  then left until the file changes. A server that stops sending (an
+  then left until the file changes. The decode slot the two workers share: a network thumbnail that waits
+  6 s for a long local decode (a named pipe the local worker reads from) is not past its 2.5 s deadline; a
+  server that stalls while FFmpeg probes a TS (its reads give the slot back) does not keep a visible local
+  card waiting (0.1 s, not the deadline); a TS cut out of a stream, whose I pictures are not IDR and carry
+  no recovery point (nothing in it counts as a keyframe), gets a thumbnail, locally and over WebDAV. A
+  server that stops sending (an
   in-process HTTP server that holds reads after 1.5 MB, played by a real `MediaEngine`): the stalled read and
   then the empty buffer keep `netplay::busy()` true, nothing is fetched. An SMB port that takes the
   connection and never answers: a thumbnail open or folder listing holds the SMB lock (and the player's exit)
@@ -110,7 +115,8 @@ Each test derives its expectations by walking the served copy on disk, so adding
   while a thumbnail's read is stalled (a WebDAV server that stops sending; a TCP relay to sshd that stops
   passing data): under 3 s (WebDAV) and 9 s (SFTP; its small reads time out after 4 s), not curl's 30 s
   low-speed limit or the SSH connection's 15 s. The disk cache (sparse fake entries): network thumbnails
-  not shown for 40 days are removed, local ones of that age stay, and over 1 GB the least recently shown go.
+  not shown for 40 days are removed at start, local ones of that age stay, and over 1 GB the least recently
+  shown go (also at start: during a session the cache may grow past it).
   Folder cards: the largest video
   directly in each folder (none without one), one listing per folder, from the disk after a restart
   (no listing), listed again when the folder's date changes or its note is older than a day. Vault shares (WebDAV, the SMB login share and
@@ -150,7 +156,7 @@ network code). To see them, set `TSAN_OPTIONS=second_deadlock_stack=1` yourself 
 
 - Real NAS quirks (Synology / QNAP / Windows SMB, Nextcloud, Jellyfin's WebDAV, SMB1 servers, DFS). A server
   that stalls instead of refusing is only simulated for thumbnails and `netplay` (`thumbs/stall`,
-  `thumbs/hung server`, `thumbs/quit`, `thumbs/deadline`); the other unreachable checks use closed ports,
+  `thumbs/hung server`, `thumbs/quit`, `thumbs/deadline`, `thumbs/slot`); the other unreachable checks use closed ports,
   which fail at once.
 - The Frame's hardware decoder (V4L2 dma-buf), audio, subtitles from the network (not tested here), the VR UI
   (the "refused while the file is playing" guard lives in `App`: reported as SKIP). Network thumbnails are
@@ -196,6 +202,10 @@ HEVC 8 / 10-bit, VP9, AV1, MPEG-2, TS) with ~40% less CPU (11 files: 0.42-0.50 s
 Matroska reads its cues on the first seek: a seek to before the start loads them (one jump more for the
 hevc mkv, fewer bytes). Without cues FFmpeg would read through to the seek target (~10% of the file, more on
 SFTP); the first keyframe is read twice instead (a byte seek back to it after the cue check).
+H.264 in which nothing counts as a keyframe (I pictures that are not IDR, no recovery point): after 50
+packets without a picture every picture is decoded, and the next I picture comes out (the 7.2 MB test TS over
+WebDAV: 2.8 MB; 9 MB if the whole 300-packet keyframe pass ran first). If such a stream uses more than one
+reference frame, FFmpeg puts out no picture in any mode (no thumbnail, as before the keyframe-only decoder).
 When the container's header gives size, frame rate and duration (mp4, these mkv), FFmpeg's stream probe is
 skipped over the network: it decoded the first frames, one more keyframe (4K: 1176 KiB before that, 486 KiB).
 WebDAV fetches at least 256 KiB per jump, hence its larger numbers (fewer, bigger requests). A 3-second

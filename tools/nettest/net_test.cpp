@@ -2340,6 +2340,158 @@ void thumbDeadlineTests() {
     tc.setNetTimingForTest(30'000, 5 * 60'000);
 }
 
+// The decode slot the two workers share: a network step that waits for a long local decode is not
+// charged for the wait (deadline), a network step never holds the slot while it waits for the server (a
+// visible local card would wait for a stalled one), and a file in which nothing counts as a keyframe
+// still gets its picture. (The long local decode: a named pipe the local worker reads from until the
+// test closes it.)
+void thumbSlotTests() {
+    const std::string tag = "thumbs/slot: ";
+    const Target& src = target(gTargets.front().id);
+    const fs::path noIdr = fs::path(C.dir) / "media" / "noidr.ts";
+    const fs::path k4 = src.dir / "Long Clips" / "long 4k.mp4";
+    std::vector<Browser::Entry> files;
+    {
+        Browser b;
+        for (const Browser::Entry& e : videoRows(b, target("dav").root)) {
+            if (e.label == "plain.mp4") files.push_back(e);
+        }
+    }
+    if (!check(fs::exists(noIdr) && fs::exists(k4) && files.size() == 1, tag + "the no-keyframe TS, the 4K clip and a network video")) return;
+    std::error_code ec;
+
+    // 1. A long local decode while a network thumbnail waits for the slot (deadline 2.5 s, the local
+    // decode 6 s).
+    {
+        const fs::path fifo = fs::path(C.dir) / "slow-local.mp4";
+        fs::remove(fifo, ec);
+        const bool made = ::mkfifo(fifo.c_str(), 0600) == 0;
+        const int holder = made ? ::open(fifo.c_str(), O_RDWR | O_CLOEXEC) : -1;  // (readers block, never see EOF)
+        if (check(holder >= 0, tag + "a named pipe as a slow local file")) {
+            clearThumbDir();
+            ThumbnailCache tc;
+            tc.setNetTimingForTest(2500, 60'000);
+            tc.request(fifo.string());  // (a background file: the network worker starts meanwhile)
+            nap(300);
+            const auto t0 = Clock::now();
+            bool closed = false;
+            double took = -1;
+            while (since(t0) < 20) {
+                if (!closed && since(t0) > 6) {
+                    ::close(holder);
+                    closed = true;
+                }
+                tc.requestRemote(files[0].path, files[0].size, files[0].mtime, true);
+                const ThumbnailCache::NetStats st = tc.netStats();
+                if (st.made + st.failed > 0) {
+                    took = since(t0);
+                    break;
+                }
+                nap(20);
+            }
+            if (!closed) ::close(holder);
+            // (A reader still blocked in open() gets EOF now.)
+            for (int i = 0; i < 5; ++i) {
+                const int w = ::open(fifo.c_str(), O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+                if (w >= 0) ::close(w);
+                nap(20);
+            }
+            const ThumbnailCache::NetStats st = tc.netStats();
+            check(st.made == 1 && st.failed == 0 && took >= 5.5,
+                  tag + "a network thumbnail waiting 6 s for a local decode is not past its 2.5 s deadline",
+                  std::to_string(st.made) + " made, " + std::to_string(st.failed) + " failed after " + std::to_string(took).substr(0, 4) + " s");
+        }
+        fs::remove(fifo, ec);
+    }
+
+    // 2. A server that stalls while FFmpeg probes a TS (no duration in its header: the probe reads on, and
+    // to the end for the duration); meanwhile a visible local card comes.
+    {
+        StallServer srv;
+        srv.http = true;
+        srv.file = noIdr.string();
+        srv.stallAt = 400'000;
+        if (check(srv.start(), tag + "a server that stalls 400 kB into a TS starts")) {
+            const std::string uri = "dav://127.0.0.1:" + std::to_string(srv.port) + "/stall probe.ts";
+            const long long size = static_cast<long long>(fs::file_size(noIdr));
+            const fs::path dir = fs::path(C.dir) / "local-slot";
+            fs::remove_all(dir, ec);
+            fs::create_directories(dir, ec);
+            const std::string local = (dir / "visible.mp4").string();
+            fs::create_symlink(k4, local, ec);
+            clearThumbDir();
+            ThumbnailCache tc;
+            tc.setNetTimingForTest(10'000, 60'000);
+            auto t0 = Clock::now();
+            while (since(t0) < 8 && srv.stalled.load() == 0) {
+                tc.requestRemote(uri, size, 1, true);
+                nap(20);
+            }
+            const bool stalled = srv.stalled.load() > 0;
+            nap(300);
+            t0 = Clock::now();
+            std::vector<uint8_t> px;
+            double took = -1;
+            while (since(t0) < 15) {
+                tc.request(local, true);
+                tc.requestRemote(uri, size, 1, true);
+                if (tc.get(local, px)) {
+                    took = since(t0);
+                    break;
+                }
+                nap(15);
+            }
+            const ThumbnailCache::NetStats st = tc.netStats();
+            check(stalled && took >= 0 && took < 3 && st.made == 0 && st.failed == 0,
+                  tag + "a visible local card does not wait for a server stalled during the stream probe",
+                  std::string(stalled ? "" : "never stalled, ") + std::to_string(took).substr(0, 4) + " s, network: " +
+                      std::to_string(st.made) + " made, " + std::to_string(st.failed) + " failed meanwhile");
+            check(st.maxDecodes == 1, tag + "still one decode at a time", std::to_string(st.maxDecodes) + " at once");
+            srv.end();
+        }
+        fs::remove_all(fs::path(C.dir) / "local-slot", ec);
+    }
+
+    // 3. Nothing in it counts as a keyframe (I pictures that are not IDR, no recovery point): a picture
+    // all the same, local and over the network.
+    {
+        clearThumbDir();
+        ThumbnailCache tc;
+        std::vector<uint8_t> px;
+        const auto t0 = Clock::now();
+        bool got = false;
+        while (since(t0) < 15 && !(got = tc.get(noIdr.string(), px))) {
+            tc.request(noIdr.string(), true);
+            nap(15);
+        }
+        check(got && px.size() == static_cast<size_t>(ThumbnailCache::kWidth) * ThumbnailCache::kHeight * 4,
+              tag + "a local TS without keyframes gets a thumbnail", std::to_string(since(t0)).substr(0, 4) + " s");
+        StallServer srv;
+        srv.http = true;
+        srv.file = noIdr.string();
+        srv.stallAt = 1LL << 40;
+        if (check(srv.start(), tag + "a server for the TS without keyframes starts")) {
+            const std::string uri = "dav://127.0.0.1:" + std::to_string(srv.port) + "/no keyframes.ts";
+            const long long size = static_cast<long long>(fs::file_size(noIdr));
+            const auto t1 = Clock::now();
+            bool netGot = false;
+            while (since(t1) < 30 && !netGot) {
+                tc.requestRemote(uri, size, 1, true);
+                netGot = tc.get(uri, px);
+                if (!netGot && tc.netStats().failed > 0) break;
+                nap(20);
+            }
+            ThumbnailCache::NetItem it;
+            tc.netItem(uri, it);
+            check(netGot, tag + "over the network too",
+                  std::to_string(it.seconds).substr(0, 4) + " s, " + std::to_string(it.bytes / 1024) + " KiB of " +
+                      std::to_string(size / 1024) + ", result " + std::to_string(it.result));
+            srv.end();
+        }
+    }
+    clearThumbDir();
+}
+
 // The disk cache: network thumbnails not shown for 30 days go, and all of them together stay under 1 GB
 // (the least recently shown go first); local ones keep their own rules. (Fake entries: sparse files.)
 void thumbDiskTests() {
@@ -3121,6 +3273,7 @@ int main(int argc, char** argv) {
         if (have("dav")) thumbOpeningTests();
         if (have("dav")) thumbLocalTests();
         if (have("dav")) thumbDeadlineTests();
+        if (have("dav")) thumbSlotTests();
         if (have("dav")) thumbDiskTests();
         if (have("dav")) thumbFolderRelistTests();
         if (have("dav")) thumbQuitTests(have("sftp"));

@@ -98,8 +98,9 @@ static bool sourceDeleted(const std::string& path) {
     return !fs::exists(path, ec);
 }
 
-// Network thumbnails (and folder notes) in the normal cache: at most this much on the disk, the least
-// recently shown go first. (A file changed or renamed on the share leaves its old thumbnail behind.)
+// Network thumbnails (and folder notes) in the normal cache: cut back to this much at each start, the
+// least recently shown first (it may grow past it until the next one). (A file changed or renamed on the
+// share leaves its old thumbnail behind.)
 constexpr std::uintmax_t kNetCacheCap = 1ull << 30;
 
 static void pruneThumbnails(const std::string& dir) {
@@ -341,6 +342,10 @@ struct ThumbnailCache::NetRead {
     int seeks = 0;
     // Why it ended early: 1 a network video plays, 2 stopped / vault locked, 3 too slow, 4 read error.
     int why = 0;
+    // The decode slot (shared with the local worker) is held by this thumbnail now. Never while waiting
+    // for the server: a read or seek gives it back and takes it again afterwards.
+    ThumbnailCache* owner = nullptr;
+    bool slotHeld = false;
 #ifdef PIXELVR_HAVE_MEDIA
     AVIOContext* ctx = nullptr;
 #endif
@@ -352,19 +357,34 @@ struct ThumbnailCache::NetRead {
         }
 #endif
     }
-    bool cancelled() {
+    // (deadline false: everything but the deadline, while waiting for the local worker.)
+    bool cancelled(bool deadlineCounts = true) {
         if (why == 0) {
             if (stop->load() || (vault && !vaultcrypto::hasKey())) why = 2;
             else if (netplay::busy()) why = 1;
-            else if (std::chrono::steady_clock::now() > deadline) why = 3;
+            else if (deadlineCounts && std::chrono::steady_clock::now() > deadline) why = 3;
         }
         return why != 0;
+    }
+    // Around a read or seek inside a decode step (FFmpeg's stream probe reads while it decodes): the
+    // slot is given back first, so a visible local card does not wait for a slow or stalled server.
+    bool ioBegin() {
+        if (!slotHeld) return false;
+        owner->netDecodeEnd();
+        slotHeld = false;
+        return true;
+    }
+    bool ioEnd(bool hadSlot) {
+        if (hadSlot) slotHeld = owner->netDecodeBegin(*this);
+        return !hadSlot || slotHeld;
     }
 #ifdef PIXELVR_HAVE_MEDIA
     static int readCb(void* opaque, uint8_t* buf, int size) {
         auto* n = static_cast<NetRead*>(opaque);
         if (n->cancelled()) return AVERROR_EXIT;
+        const bool hadSlot = n->ioBegin();
         const int got = n->file->read(buf, size);
+        if (!n->ioEnd(hadSlot)) return AVERROR_EXIT;  // (ended while waiting for the slot)
         if (got < 0) {
             // (A read that failed after the player stopped, a video started or the vault locked meanwhile
             // ended for that reason.)
@@ -384,7 +404,9 @@ struct ThumbnailCache::NetRead {
                                                       : (w == SEEK_END && size >= 0 ? size + offset : -1);
         if (target < 0 || n->cancelled()) return -1;
         if (target == n->pos) return target;
-        if (!n->file->seek(target)) return -1;
+        const bool hadSlot = n->ioBegin();
+        const bool moved = n->file->seek(target);
+        if (!n->ioEnd(hadSlot) || !moved) return -1;
         ++n->seeks;
         n->pos = target;
         return target;
@@ -400,6 +422,11 @@ bool ThumbnailCache::extractLocal(const std::string& path, std::vector<uint8_t>&
         // lets a network step that is already waiting go first (else it could wait out a whole folder).
         if (localUrgent_) localBusy_ = true;
         slotCv_.wait(lk, [this] { return stop_.load() || (!netDecoding_ && (localUrgent_ || !netWantsSlot_)); });
+        if (stop_.load()) {  // quitting: not a whole decode first (an 8K one takes seconds)
+            localBusy_ = false;
+            localUrgent_ = false;
+            return false;
+        }
         localBusy_ = true;
         netStats_.maxDecodes = std::max(netStats_.maxDecodes, ++decodesNow_);
     }
@@ -420,9 +447,10 @@ bool ThumbnailCache::netDecodeBegin(NetRead& net) {
     std::unique_lock<std::mutex> lk(mutex_);
     const auto t0 = std::chrono::steady_clock::now();
     netWantsSlot_ = true;
-    while (localBusy_ && !net.cancelled()) slotCv_.wait_for(lk, std::chrono::milliseconds(50));
+    // (Waiting for the local worker is not the server's slowness: the deadline does not count meanwhile,
+    // and moves on by the time waited.)
+    while (localBusy_ && !net.cancelled(false)) slotCv_.wait_for(lk, std::chrono::milliseconds(50));
     netWantsSlot_ = false;
-    // (Waiting for the local worker is not the server's slowness.)
     net.deadline += std::chrono::steady_clock::now() - t0;
     if (net.cancelled()) {
         lk.unlock();
@@ -490,17 +518,17 @@ bool ThumbnailCache::extractThumbnailAndMeta(const std::string& videoPath,
         }
     }
     // (Over the network each decode step takes the decode slot: never at the same time as a local one.)
+    // (Reads and seeks inside a step give it back meanwhile: NetRead::ioBegin.)
     struct Slot {
         ThumbnailCache* self;
         NetRead* net;
-        bool held = false;
         bool take() {
-            if (net) held = self->netDecodeBegin(*net);
-            return !net || held;
+            if (net && !net->slotHeld) net->slotHeld = self->netDecodeBegin(*net);
+            return !net || net->slotHeld;
         }
         void give() {
-            if (held) self->netDecodeEnd();
-            held = false;
+            if (net && net->slotHeld) self->netDecodeEnd();
+            if (net) net->slotHeld = false;
         }
         ~Slot() { give(); }
     } slot{this, net};
@@ -616,11 +644,17 @@ bool ThumbnailCache::extractThumbnailAndMeta(const std::string& videoPath,
     AVFrame* frame = av_frame_alloc();
     bool gotFrame = false;
 
+    // Only keyframes are decoded. H.264 I pictures that are not IDR and carry no recovery point never
+    // count as one (some broadcast TS recordings, files cut out of a stream): after 50 packets without a
+    // picture every picture is decoded (FFmpeg's H.264 decoder puts out none built on missing references;
+    // it takes the next I picture when the stream uses one reference frame, else none comes out, as before
+    // the keyframe-only decoder), and when none came out at all, once more from the start like that.
+    const bool h264 = st->codecpar->codec_id == AV_CODEC_ID_H264;
     auto decodeAttempt = [&]() {
         int packetsRead = 0;
         while (packetsRead < 300 && av_read_frame(fmt, pkt) >= 0) {
             if (pkt->stream_index == vIdx) {
-                ++packetsRead;
+                if (++packetsRead > 50 && h264) ctx->skip_frame = AVDISCARD_DEFAULT;
                 if (!slot.take()) {
                     av_packet_unref(pkt);
                     break;
@@ -650,6 +684,12 @@ bool ThumbnailCache::extractThumbnailAndMeta(const std::string& videoPath,
     decodeAttempt();
     if (!gotFrame && outMeta.durationSec > 6.0 && indexed) {
         // Fallback to start of file if seek landed near EOF
+        av_seek_frame(fmt, -1, 0, AVSEEK_FLAG_BACKWARD);
+        avcodec_flush_buffers(ctx);
+        decodeAttempt();
+    }
+    if (!gotFrame && ctx->skip_frame != AVDISCARD_DEFAULT && (!net || !net->cancelled())) {
+        ctx->skip_frame = AVDISCARD_DEFAULT;
         av_seek_frame(fmt, -1, 0, AVSEEK_FLAG_BACKWARD);
         avcodec_flush_buffers(ctx);
         decodeAttempt();
@@ -808,6 +848,7 @@ void ThumbnailCache::handlePrivate(const std::string& path) {
     }
     std::vector<uint8_t> rgba;
     const bool ok = extractLocal(path, rgba, meta);
+    if (stop_.load()) return;
     if (meta.ready) saveMeta();
     if (ok && rgba.size() == kThumbBytes) {
         std::string enc;
@@ -934,6 +975,7 @@ void ThumbnailCache::workerLoop() {
         std::vector<uint8_t> rgba;
         MediaMeta meta{};
         bool ok = extractLocal(path, rgba, meta);
+        if (stop_.load()) break;  // (quitting: not "failed")
         {
             // Moved into the vault (or deleted) while it was being decoded: nothing public is written.
             std::error_code gec;
@@ -1263,6 +1305,7 @@ void ThumbnailCache::handleRemote(const std::string& key, long long keySize, lon
     net.name = fileNameOf(uri);
     net.vault = vault;
     net.stop = &stop_;
+    net.owner = this;
     const auto t0 = std::chrono::steady_clock::now();
     {
         std::lock_guard<std::mutex> lk(mutex_);
