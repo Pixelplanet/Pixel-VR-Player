@@ -44,6 +44,10 @@ are written there; a real user's files are never touched. Proxy variables are cl
 Besides the tree below, the SMB share `hostile` (`mangled names = no`, so the server lists names as they are)
 holds a file `evil;<line break>!touch nt-pwned-marker #.txt` (also inside a folder): `download/hostile` checks
 that the player refuses it and that smbclient never runs the `!` line (marker file in net_test's directory).
+It also holds `x" "nt-quote-marker` next to a file `x` (smbclient cannot escape a `"`: passed on, it would save
+`x` as `./nt-quote-marker`, a local name the server chose), `semi;bang!.txt` (a `;` name goes to smbclient on
+stdin, where a `!` is refused) and a `;` name under five 200-character folders (a stdin line of 1024 bytes or
+more would be split): all three are refused with a status that says why, and nothing is written.
 
 Same on every server: folders and files with fixed modification dates (`touch -d`) and sizes from 5 bytes
 up; names with a space, `#`, `%` (also a literal `%20`), `'`, `(1995)`, `&`, `é ü 日本`, a decomposed `é`
@@ -55,7 +59,8 @@ two folders with the same date (tie order), `Link Holder` with a symlink to a fo
 three 3-second 320x240 videos made by ffmpeg: h264 mp4, hevc mkv, and an mp4 with its index at the end.
 For network thumbnails: `Long Clips` (40 s 720p h264 mp4 at 3 Mbit/s with the index first and with it last,
 40 s 720p hevc mkv, 20 s 4K h264 at 20 Mbit/s; noise keeps the encoder at a realistic rate, ~90 MB in all,
-cached in `$NT_DIR/media`) and `Thumb Change` (a video the test replaces).
+cached in `$NT_DIR/media`), `No Cues` (the hevc clip remuxed through a pipe: an mkv without cues, as a
+stream recorder writes it) and `Thumb Change` (a video the test replaces).
 Each test derives its expectations by walking the served copy on disk, so adding a name needs no test change.
 
 ## What is checked
@@ -82,20 +87,33 @@ Each test derives its expectations by walking the served copy on disk, so adding
   frame the way `App` does): a picture with a real image, 320x240, 3 s, 25 fps for every video in the top
   folder on 5 shares (h264, hevc mkv, moov at the end, odd names); the long clips: their resolution and
   duration, and what each costs (bytes over the network, time, jumps: `INFO thumbs/cost`, must stay under a
-  fifth of the file); after a restart all come from the disk cache and nothing is opened; a replaced file
+  fifth of the file); the mkv without cues gives its first keyframe (under 7.5% read, not a read-through to
+  ~10%); after a restart all come from the disk cache and nothing is opened; a replaced file
   (other size and date) and a touched one (only the date) get a new thumbnail, the old one leaves the disk;
   a user name without password sends nothing (SFTP: one key try), a wrong saved password is tried once and
   never again (server logs), the right one saved later brings the thumbnails; nothing is fetched while a
-  network video plays (`netplay::busy()`), they come while it is paused (buffer full) or closed, and a
-  thumbnail being made stops when one starts and is made afterwards. A server that stops sending (an
+  network video plays (`netplay::busy()`), the SFTP / WebDAV ones come while it is paused (buffer full) but no
+  SMB one is opened until it is closed (its connect would hold the SMB lock a seek needs), and a
+  thumbnail being made stops when one starts and is made afterwards. A video that takes 2.5 s to open (an
+  in-process server answers late): busy from before the open, nothing fetched meanwhile, one stream counted;
+  a failed open leaves none. Local and network side by side: network cards do not wait behind 400 local
+  files asked for once (a folder that was left; they are dropped after 10 s), 12 visible local cards go
+  first, and a local and a network thumbnail are never decoded at the same time. A server sending 100 kB/s
+  (deadline and retry shortened for the test): the thumbnail is given up at the deadline, tried once more,
+  then left until the file changes. A server that stops sending (an
   in-process HTTP server that holds reads after 1.5 MB, played by a real `MediaEngine`): the stalled read and
   then the empty buffer keep `netplay::busy()` true, nothing is fetched. An SMB port that takes the
   connection and never answers: a thumbnail open or folder listing holds the SMB lock (and the player's exit)
   for ~5 s, not libsmbclient's 20 s, and counts as a network failure (not tried again at once). The queue: a
   file no longer asked for is dropped after 10 s, an unreadable file is tried again only once it changed,
-  the SSH connection kept for the next SFTP thumbnail closes 20 s after the work ends (sshd log). Folder cards: the largest video
+  the SSH connection kept for the next SFTP thumbnail closes 20 s after the work ends (sshd log). Quitting
+  while a thumbnail's read is stalled (a WebDAV server that stops sending; a TCP relay to sshd that stops
+  passing data): under 3 s (WebDAV) and 9 s (SFTP; its small reads time out after 4 s), not curl's 30 s
+  low-speed limit or the SSH connection's 15 s. The disk cache (sparse fake entries): network thumbnails
+  not shown for 40 days are removed, local ones of that age stay, and over 1 GB the least recently shown go.
+  Folder cards: the largest video
   directly in each folder (none without one), one listing per folder, from the disk after a restart
-  (no listing), listed again when the folder's date changes. Vault shares (WebDAV, the SMB login share and
+  (no listing), listed again when the folder's date changes or its note is older than a day. Vault shares (WebDAV, the SMB login share and
   SFTP, in a child process with its own HOME and log `player-vault.log`, real `VaultManager` unlock / lock):
   locked, nothing is asked for (the servers' logs); unlocked, thumbnails stored encrypted under keyed names
   in the vault's thumbnail folder (nothing in the normal cache, folder notes encrypted too; SFTP: one login
@@ -132,7 +150,8 @@ network code). To see them, set `TSAN_OPTIONS=second_deadlock_stack=1` yourself 
 
 - Real NAS quirks (Synology / QNAP / Windows SMB, Nextcloud, Jellyfin's WebDAV, SMB1 servers, DFS). A server
   that stalls instead of refusing is only simulated for thumbnails and `netplay` (`thumbs/stall`,
-  `thumbs/hung server`); the other unreachable checks use closed ports, which fail at once.
+  `thumbs/hung server`, `thumbs/quit`, `thumbs/deadline`); the other unreachable checks use closed ports,
+  which fail at once.
 - The Frame's hardware decoder (V4L2 dma-buf), audio, subtitles from the network (not tested here), the VR UI
   (the "refused while the file is playing" guard lives in `App`: reported as SKIP). Network thumbnails are
   tested through `ThumbnailCache` as `App` calls it; the cards themselves (renderer) are not.
@@ -147,11 +166,11 @@ network code). To see them, set `TSAN_OPTIONS=second_deadlock_stack=1` yourself 
 
 ## Run times (x86_64 sandbox, 6 cores)
 
-First run on a bare box: apt ~2 min + player build ~1 min. After that `run.sh` takes ~6 min (348 s, 804 checks): login 13 s
+First run on a bare box: apt ~2 min + player build ~1 min. After that `run.sh` takes ~6 min (365 s, 851 checks): login 13 s
 (failed sign-ins are slow, and each check waits for the servers' logs), listing 2 s, sort < 1 s, play ~80 s
-(3-second videos decode in real time: 5 shares x 25 opens), download 5 s, robust 8 s, thumbs ~220 s (waits
-for the playback pause, the login checks, the stall / hung-server timeouts, the 10 s queue drop and the
-20 s SFTP idle close; the vault child runs three shares), delete 4 s, logs 7 s.
+(3-second videos decode in real time: 5 shares x 25 opens), download 6 s, robust 7 s, thumbs ~235 s (waits
+for the playback pause, the login checks, the stall / hung-server timeouts, the 10 s queue drops, the
+deadline retries and the 20 s SFTP idle close; the vault child runs three shares), delete 4 s, logs 7 s.
 `--only` / `--targets` run a part in seconds.
 
 ## Network thumbnails: what one costs
@@ -159,17 +178,26 @@ for the playback pause, the login checks, the stall / hung-server timeouts, the 
 `INFO thumbs/cost` lines (loopback, x86_64; per thumbnail: bytes that came over the network, read-ahead
 included, time from open to picture, jumps the reader made). Small reads: SMB 64 KiB requests, SFTP 64 KiB
 with 1..8 in flight, WebDAV ranges of 256 KiB growing to 4 MB; the frame is a keyframe ~10% in (3..30 s),
-as for local files.
+as for local files, or the first keyframe when the file's index does not reach that far (an mkv without cues).
 
 | file (size) | SMB | SFTP | WebDAV | jumps |
 |---|---|---|---|---|
 | 720p h264, index first (15.1 MB) | 192 KiB, 0.02 s | 192 KiB, 0.04 s | 512 KiB, 0.01 s | 1 |
-| 720p h264, index last (15.1 MB) | 218 KiB, 0.02 s | 218 KiB, 0.01 s | 538 KiB, 0.01 s | 2 |
-| 720p hevc mkv (10.2 MB) | 192 KiB, 0.04 s | 192 KiB, 0.02 s | 512 KiB, 0.03 s | 3 |
-| 4K h264 20 Mbit/s (49.2 MB) | 486 KiB, 0.05 s | 512 KiB, 0.03 s | 1024 KiB, 0.02 s | 1 |
+| 720p h264, index last (15.1 MB) | 218 KiB, 0.02 s | 218 KiB, 0.01 s | 538 KiB, 0.02 s | 2 |
+| 720p hevc mkv (10.2 MB) | 128 KiB, 0.02 s | 128 KiB, 0.01 s | 512 KiB, 0.01 s | 4 |
+| 4K h264 20 Mbit/s (49.2 MB) | 358 KiB, 0.03 s | 384 KiB, 0.03 s | 1024 KiB, 0.03 s | 1 |
+| 720p hevc mkv without cues (10.2 MB) | 292 KiB, 0.03 s | 576 KiB, 0.02 s | 256 KiB, 0.02 s | 1 |
 
+The thumbnail decoder takes one keyframe: slice threads only (frame threads read and decoded one more frame
+before the first came out), non-key frames skipped, no reordering delay (a decoder that holds the keyframe
+back is drained). That took the 4K file from 486 to 358 KiB (SMB; SFTP 512 to 384) and the hevc mkv from 192
+to 128 KiB; local thumbnails came out byte for byte the same (15 files: h264 with B-frames and open GOP,
+HEVC 8 / 10-bit, VP9, AV1, MPEG-2, TS) with ~40% less CPU (11 files: 0.42-0.50 s before, 0.26-0.28 s now).
+Matroska reads its cues on the first seek: a seek to before the start loads them (one jump more for the
+hevc mkv, fewer bytes). Without cues FFmpeg would read through to the seek target (~10% of the file, more on
+SFTP); the first keyframe is read twice instead (a byte seek back to it after the cue check).
 When the container's header gives size, frame rate and duration (mp4, these mkv), FFmpeg's stream probe is
-skipped over the network: it decoded the first frames, one more keyframe (4K: 1176 KiB before, 486 KiB now).
+skipped over the network: it decoded the first frames, one more keyframe (4K: 1176 KiB before that, 486 KiB).
 WebDAV fetches at least 256 KiB per jump, hence its larger numbers (fewer, bigger requests). A 3-second
 320x240 file is read whole (~100 KB); 18-20 of them take 0.1-0.3 s per share. The cost grows with the
 keyframe: an 8K file's is several MB. SFTP reuses the previous thumbnail's connection (a handshake each was

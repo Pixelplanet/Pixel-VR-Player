@@ -40,8 +40,9 @@ public:
 
     // The same for a video on a network share (smb:// sftp:// dav(s)://), with the size and modification
     // time from the listing: they key the thumbnail (a share can't be stat'd cheaply), so a changed file
-    // gets a new one. Network thumbnails are made one at a time on a thread of their own, after local
-    // ones, with small reads, never while a network video plays or buffers (netplay::busy), and for a
+    // gets a new one. Network thumbnails are made one at a time on a thread of their own, after visible
+    // local cards (never decoding at the same time as a local one), with small reads, never while a
+    // network video plays or buffers (netplay::busy; SMB ones not while one is open at all), and for a
     // vault share only while the vault is unlocked (stored encrypted, like vault files). Ask again each
     // frame while the file is listed: a queued file not asked for in a while is dropped (folder left).
     void requestRemote(const std::string& uri, long long size, long long mtime, bool highPriority = false);
