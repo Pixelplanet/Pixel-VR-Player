@@ -87,15 +87,31 @@ std::unique_ptr<RemoteFile> remoteOpen(const std::string& uri, std::string& err,
 // WebDAV address (SFTP asks the server what the item is).
 bool remoteDelete(const std::string& uri, bool isDir, std::string& err, const std::atomic<bool>* stop = nullptr);
 
+// Closes the SFTP connections small readers (thumbnails) kept for the next one (remoteOpen smallReads).
+// The thumbnail worker calls it once it has been idle a while, so no SSH session stays open to the server,
+// or on a login that has since been changed or removed.
+void remoteDropIdleConns();
+
 // Network playback activity, so background network work (thumbnails) never takes bandwidth or the SMB
 // lock from a playing video. MediaEngine reports it: a stream opened / closed, and each read (its
 // decoder reads packets while playing, its read-ahead while buffering). Busy = a network stream is open
-// and read within the last 3 s; a paused video with a full buffer, or one at its end, is not.
+// and either a read is in progress (waitBegin .. waitEnd: a network read, or the decoder waiting for data
+// that has not arrived) or one ended within the last 3 s; a paused video with a full buffer, or one at its
+// end, is not.
 namespace netplay {
 void streamOpened();
 void streamClosed();
 void noteRead();
+void waitBegin();
+void waitEnd();
 bool busy();
+// waitBegin .. waitEnd for one scope.
+struct Waiting {
+    Waiting() { waitBegin(); }
+    ~Waiting() { waitEnd(); }
+    Waiting(const Waiting&) = delete;
+    Waiting& operator=(const Waiting&) = delete;
+};
 }  // namespace netplay
 
 }  // namespace pixelvr

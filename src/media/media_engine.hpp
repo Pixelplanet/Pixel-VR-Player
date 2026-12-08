@@ -5,6 +5,7 @@
 #include "util/chapter.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -24,8 +25,12 @@ class RemoteFile;
 std::unique_ptr<RemoteFile> openRemoteMedia(const std::string& path, std::string& err, bool smallReads = false);
 struct RemoteEntry;
 // Lists a network folder (smb:// on its own connection, as above; sftp:// dav(s):// through remoteList),
-// with sizes and dates, under the same login rules. False on failure (`err` says why).
-bool listRemoteFolder(const std::string& uri, std::vector<RemoteEntry>& out, std::string& err);
+// with sizes and dates, under the same login rules. False on failure (`err` says why). For background
+// work: a short SMB timeout, and `cancelled` (optional) is asked before it starts and between entries;
+// then it ends with err == kRemoteListCancelled.
+inline constexpr const char* kRemoteListCancelled = "cancelled";
+bool listRemoteFolder(const std::string& uri, std::vector<RemoteEntry>& out, std::string& err,
+                      const std::function<bool()>& cancelled = {});
 
 #ifdef PIXELVR_HAVE_MEDIA
 // The software decoder for `id`: never a hardware wrapper (v4l2m2m and the like), and dav1d for AV1

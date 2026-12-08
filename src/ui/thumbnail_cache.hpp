@@ -112,6 +112,7 @@ private:
         long long size = 0, mtime = 0;
         int64_t askedMs = 0;  // last asked for (a queued job not asked for a while is dropped)
         bool folder = false;  // a folder's card (requestRemoteFolder)
+        bool vault = false;   // on a vault share (isVaultShareUri when it was first asked for)
     };
     struct NetFail {
         long long size = 0, mtime = 0;

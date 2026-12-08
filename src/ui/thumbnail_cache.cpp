@@ -308,7 +308,9 @@ struct ThumbnailCache::NetRead {
         if (n->cancelled()) return AVERROR_EXIT;
         const int got = n->file->read(buf, size);
         if (got < 0) {
-            n->why = 4;
+            // (A read that failed after the player stopped, a video started or the vault locked meanwhile
+            // ended for that reason.)
+            if (!n->cancelled()) n->why = 4;
             return AVERROR(EIO);
         }
         if (got == 0) return AVERROR_EOF;
@@ -780,6 +782,8 @@ constexpr int kNetDeadlineSec = 30;
 // when it changed; a missing / refused login when the login changed (looked at once a second).
 constexpr int64_t kNetRetryMs = 5 * 60'000;
 constexpr int64_t kLoginLookMs = 1'000;
+// The worker idle this long: the SFTP connection kept for the next thumbnail is closed.
+constexpr int64_t kPoolIdleMs = 20'000;
 
 // Where a network thumbnail is kept on disk: by address, size and date (a changed file is another
 // one). Vault shares: in the vault's thumbnail folder, named so that only the key can match it.
@@ -832,12 +836,22 @@ void ThumbnailCache::requestNet(const std::string& uri, long long size, long lon
     return;  // (no FFmpeg: no network thumbnails; the worker never starts)
 #endif
     if (!isRemotePath(uri)) return;
-    const bool vault = SmbCredentialsManager::isVaultShareUri(uri);
-    if (vault && !vaultcrypto::hasKey()) return;  // locked: nothing is asked for or kept
     const int64_t now = steadyMs();
     std::lock_guard<std::mutex> lk(mutex_);
     if (stop_.load()) return;
-    NetInfo& info = netInfo_[uri];
+    // Called for every listed entry on every frame: an entry already known at this size and date skips
+    // working out whether it is on a vault share (it parses the address). (Locking the vault clears the
+    // known entries of its shares: clearPrivateThumbs.)
+    const auto known = netInfo_.find(uri);
+    const bool same = known != netInfo_.end() && known->second.askedMs != 0 && known->second.size == size &&
+                      known->second.mtime == mtime && known->second.folder == folder;
+    const bool vault = same ? known->second.vault : SmbCredentialsManager::isVaultShareUri(uri);
+    if (vault && !vaultcrypto::hasKey()) return;  // locked: nothing is asked for or kept
+    if (same) {
+        known->second.askedMs = now;
+        if (!highPriority && (cache_.count(uri) != 0 || netQueued_.count(uri) != 0 || uri == netCurrent_)) return;
+    }
+    NetInfo& info = same ? known->second : netInfo_[uri];
     if (info.askedMs != 0 && (info.size != size || info.mtime != mtime)) {
         // Changed on the share since it was last listed: the old picture goes (memory and disk; a
         // folder's: which video it showed, not that video's own thumbnail).
@@ -861,6 +875,7 @@ void ThumbnailCache::requestNet(const std::string& uri, long long size, long lon
     info.mtime = mtime;
     info.askedMs = now;
     info.folder = folder;
+    info.vault = vault;
     if (cache_.find(uri) != cache_.end() || uri == netCurrent_) return;
     if (const auto f = netFailed_.find(uri); f != netFailed_.end()) {
         NetFail& nf = f->second;
@@ -912,13 +927,23 @@ void ThumbnailCache::netLoop() {
     sp.sched_priority = 0;
     sched_setscheduler(0, SCHED_BATCH, &sp);
 #endif
+    bool pooled = false;  // an SFTP connection may be kept for the next thumbnail (remoteOpen smallReads)
     while (!stop_.load()) {
         std::string uri;
         long long size = 0, mtime = 0;
         bool folder = false;
         {
             std::unique_lock<std::mutex> lk(mutex_);
-            netCv_.wait(lk, [this] { return stop_.load() || !netQueue_.empty(); });
+            auto ready = [this] { return stop_.load() || !netQueue_.empty(); };
+            if (pooled && !netCv_.wait_for(lk, std::chrono::milliseconds(kPoolIdleMs), ready)) {
+                // Nothing to do for a while: the kept connection is closed (no idle SSH session on the
+                // server, nor one on a login changed or removed meanwhile).
+                pooled = false;
+                lk.unlock();
+                remoteDropIdleConns();
+                continue;
+            }
+            netCv_.wait(lk, ready);
             if (stop_.load()) break;
             // After local work, and never while a network video plays or buffers.
             if (!queue_.empty() || netplay::busy()) {
@@ -939,6 +964,7 @@ void ThumbnailCache::netLoop() {
         }
         if (folder) handleRemoteFolder(uri, mtime);
         else handleRemote(uri, size, mtime, uri, size, mtime);
+        pooled = true;
         std::lock_guard<std::mutex> lk(mutex_);
         netCurrent_.clear();
     }
@@ -1134,7 +1160,20 @@ void ThumbnailCache::handleRemoteFolder(const std::string& uri, long long mtime)
             std::lock_guard<std::mutex> lk(mutex_);
             ++netStats_.listed;
         }
-        if (!listRemoteFolder(uri, list, err)) {
+        // Ended between entries when the player stops, a network video starts or the vault locks.
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(kNetDeadlineSec);
+        bool interrupted = false;
+        auto cancelled = [&] {
+            if (stop_.load() || (vault && !vaultcrypto::hasKey()) || netplay::busy()) interrupted = true;
+            return interrupted || std::chrono::steady_clock::now() > deadline;
+        };
+        if (!listRemoteFolder(uri, list, err, cancelled)) {
+            if (interrupted) {
+                // Not a failure: asked for again while it is listed, once the video is paused or closed.
+                std::lock_guard<std::mutex> lk(mutex_);
+                ++netStats_.interrupted;
+                return;
+            }
             noPicture(SmbCredentialsManager::instance().loginBlocked(uri) ? 1 : 2);
             return;
         }

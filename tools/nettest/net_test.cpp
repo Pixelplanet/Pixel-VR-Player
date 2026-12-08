@@ -21,13 +21,19 @@
 #include "ui/browser.hpp"
 #include "ui/thumbnail_cache.hpp"
 #include "util/logging.hpp"
+#include "util/smb_lock.hpp"
 
+#include <arpa/inet.h>
 #include <fcntl.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -38,6 +44,7 @@
 #include <functional>
 #include <iomanip>
 #include <map>
+#include <mutex>
 #include <set>
 #include <sstream>
 #include <string>
@@ -1582,7 +1589,10 @@ void thumbLoginTests(const Target& t) {
               std::to_string(afterFirst - before) + " failed logins, " + std::to_string(tc.netStats().opened) + " opened");
         check(afterMore == afterFirst && tc.netStats().opened <= 1, tag + "wrong saved password: never sent again (7 s of asking for 4 files)",
               std::to_string(afterMore - afterFirst) + " more failed logins");
-        check(tc.netItem(some[0].path, it) ? it.result == 3 : true, tag + "wrong saved password: remembered as failed");
+        int remembered = 0;
+        for (const Browser::Entry& e : some) remembered += tc.netItem(e.path, it) && it.result == 3 ? 1 : 0;
+        check(remembered == 4, tag + "wrong saved password: each file remembered as failed",
+              std::to_string(remembered) + " of 4");
         // (c) signed in again: they come without anything else being done
         saveLogin(t);
         auto ok = fetchThumbs(tc, some, 40);
@@ -1794,37 +1804,298 @@ void thumbPlaybackTests() {
     }
 }
 
+// A server on 127.0.0.1 that stops answering: `http` serves `file` over HTTP ranges (HEAD, GET) up to byte
+// `stallAt` (a range reaching past it is answered short), and a request from there on gets no answer until
+// it is stopped; without `http` it takes the
+// connection and never answers at all (an SMB server that hangs). Stopped, every connection closes.
+struct StallServer {
+    bool http = false;
+    std::string file;
+    int64_t stallAt = 0;
+    int port = 0;
+    int lfd = -1;
+    std::atomic<bool> stop{false};
+    std::atomic<int> conns{0};
+    std::atomic<int> stalled{0};  // requests held
+    std::mutex mu;
+    std::vector<int> fds;
+    std::vector<std::thread> threads;
+    std::thread acceptor;
+
+    bool start() {
+        lfd = ::socket(AF_INET, SOCK_STREAM, 0);
+        sockaddr_in a{};
+        a.sin_family = AF_INET;
+        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        socklen_t len = sizeof(a);
+        if (lfd < 0 || ::bind(lfd, reinterpret_cast<sockaddr*>(&a), sizeof(a)) != 0 || ::listen(lfd, 16) != 0 ||
+            ::getsockname(lfd, reinterpret_cast<sockaddr*>(&a), &len) != 0) {
+            return false;
+        }
+        port = ntohs(a.sin_port);
+        acceptor = std::thread([this] {
+            while (!stop.load()) {
+                pollfd p{lfd, POLLIN, 0};
+                if (::poll(&p, 1, 100) <= 0) continue;
+                const int fd = ::accept(lfd, nullptr, nullptr);
+                if (fd < 0) continue;
+                ++conns;
+                std::lock_guard<std::mutex> lk(mu);
+                fds.push_back(fd);
+                threads.emplace_back([this, fd] { serve(fd); });
+            }
+        });
+        return true;
+    }
+    void hang() {
+        ++stalled;
+        while (!stop.load()) nap(20);
+    }
+    bool sendAll(int fd, const char* p, std::size_t n) {
+        while (n > 0) {
+            const ssize_t w = ::send(fd, p, n, MSG_NOSIGNAL);
+            if (w <= 0) return false;
+            p += w;
+            n -= static_cast<std::size_t>(w);
+        }
+        return true;
+    }
+    void serve(int fd) {
+        if (!http) return hang();
+        std::ifstream in(file, std::ios::binary);
+        in.seekg(0, std::ios::end);
+        const int64_t size = static_cast<int64_t>(in.tellg());
+        std::string req;
+        char buf[4096];
+        while (!stop.load()) {
+            const std::size_t end = req.find("\r\n\r\n");
+            if (end == std::string::npos) {
+                pollfd p{fd, POLLIN, 0};
+                if (::poll(&p, 1, 100) <= 0) continue;
+                const ssize_t r = ::recv(fd, buf, sizeof(buf), 0);
+                if (r <= 0) return;
+                req.append(buf, static_cast<std::size_t>(r));
+                continue;
+            }
+            const std::string head = req.substr(0, end);
+            req.erase(0, end + 4);
+            int64_t from = 0, to = size - 1;
+            bool ranged = false;
+            if (const std::size_t r = head.find("Range: bytes="); r != std::string::npos) {
+                ranged = true;
+                from = std::atoll(head.c_str() + r + 13);
+                const std::size_t dash = head.find('-', r + 13);
+                if (dash != std::string::npos && std::isdigit(static_cast<unsigned char>(head[dash + 1]))) {
+                    to = std::min<int64_t>(size - 1, std::atoll(head.c_str() + dash + 1));
+                }
+            }
+            if (from >= stallAt && head.rfind("HEAD", 0) != 0) return hang();
+            // (A range past the stall is answered short, as a server may: the reader asks again from there.)
+            to = std::min(to, stallAt - 1);
+            ranged = ranged || to < size - 1;
+            std::ostringstream h;
+            if (head.rfind("HEAD", 0) == 0) {
+                h << "HTTP/1.1 200 OK\r\nContent-Length: " << size << "\r\nAccept-Ranges: bytes\r\n\r\n";
+                if (!sendAll(fd, h.str().data(), h.str().size())) return;
+                continue;
+            }
+            h << (ranged ? "HTTP/1.1 206 Partial Content\r\n" : "HTTP/1.1 200 OK\r\n") << "Content-Length: " << (to - from + 1)
+              << "\r\nAccept-Ranges: bytes\r\n";
+            if (ranged) h << "Content-Range: bytes " << from << "-" << to << "/" << size << "\r\n";
+            h << "\r\n";
+            if (!sendAll(fd, h.str().data(), h.str().size())) return;
+            in.clear();
+            in.seekg(from);
+            for (int64_t pos = from; pos <= to;) {
+                const int64_t n = std::min<int64_t>(static_cast<int64_t>(sizeof(buf)), to - pos + 1);
+                in.read(buf, n);
+                if (!sendAll(fd, buf, static_cast<std::size_t>(n))) return;
+                pos += n;
+            }
+        }
+    }
+    // Gone: every connection ends and new ones are refused (a reader trying again fails at once).
+    void end() {
+        stop.store(true);
+        if (acceptor.joinable()) acceptor.join();
+        if (lfd >= 0) ::close(lfd);
+        lfd = -1;
+        std::lock_guard<std::mutex> lk(mu);
+        for (int fd : fds) ::shutdown(fd, SHUT_RDWR);
+    }
+    ~StallServer() {
+        end();
+        for (std::thread& t : threads) t.join();
+        for (int fd : fds) ::close(fd);
+    }
+};
+
+// A network video whose server stops sending: while it waits for data (a read that does not come back,
+// then the decoder waiting on an empty buffer) it is still buffering, so no thumbnail starts.
+void thumbStallTests() {
+    const std::string tag = "thumbs/stall: ";
+    const Target& src = target(gTargets.front().id);
+    std::vector<Browser::Entry> files;
+    {
+        Browser b;
+        for (const Browser::Entry& e : videoRows(b, target("dav").root)) {
+            if (e.label == "plain.mp4" || e.label == "Tom & Jerry.mkv") files.push_back(e);
+        }
+    }
+    // The hook itself: a read in progress is busy however long it takes.
+    {
+        netplay::streamOpened();
+        netplay::waitBegin();
+        nap(3300);
+        const bool during = netplay::busy();
+        netplay::waitEnd();
+        const bool justAfter = netplay::busy();
+        netplay::streamClosed();
+        check(during && justAfter && !netplay::busy(), tag + "netplay::busy() holds through a read that takes 3.3 s");
+    }
+    clearThumbDir();
+    StallServer srv;
+    srv.http = true;
+    srv.file = (src.dir / "Long Clips" / "long h264.mp4").string();
+    srv.stallAt = 1'500'000;  // (about 4 s of the video, header included)
+    if (!check(fs::exists(srv.file) && srv.start(), tag + "a server that stops after 1.5 MB starts")) return;
+    MediaEngine e;
+    e.setMuted(true);
+    if (!check(e.open("dav://127.0.0.1:" + std::to_string(srv.port) + "/stall.mp4"), tag + "a network video opens from it", e.lastError())) return;
+    e.setPaused(false);
+    VideoFrame f;
+    auto watch = [&] { e.latestFrame(f); };
+    ThumbnailCache tc;
+    const auto t0 = Clock::now();
+    bool busyAll = true;
+    while (since(t0) < 12) {
+        fetchThumbs(tc, files, 0.2, true, watch);
+        busyAll = busyAll && netplay::busy();
+    }
+    check(busyAll && tc.netStats().opened == 0, tag + "the server stops sending (a stalled read, then an empty buffer): busy, nothing fetched in 12 s",
+          std::string(busyAll ? "busy" : "went idle") + ", " + std::to_string(tc.netStats().opened) + " opened");
+    srv.end();  // (the server goes: the stalled read ends, the video can close)
+    e.close();
+    auto g = fetchThumbs(tc, files, 30);
+    int after = 0;
+    for (auto& kv : g) after += kv.second.pic ? 1 : 0;
+    check(after == static_cast<int>(files.size()), tag + "closed: the thumbnails come", std::to_string(after) + " of " + std::to_string(files.size()));
+}
+
+// An SMB server that takes the connection and never answers: a thumbnail (or folder card) gives up after
+// the short background timeout, so it holds the SMB lock (playback, the browser) and the player's exit for
+// seconds, not libsmbclient's 20 s per wait; it counts as a network failure, not tried again at once.
+void thumbHungServerTests() {
+    const std::string tag = "thumbs/hung server: ";
+    StallServer srv;
+    if (!check(srv.start(), tag + "a server that never answers starts")) return;
+    const std::string share = "smb://127.0.0.1:" + std::to_string(srv.port) + "/hung";
+    {
+        ThumbnailCache tc;
+        const auto t0 = Clock::now();
+        tc.requestRemote(share + "/a.mp4", 1000, 1, true);
+        while (tc.netStats().opened == 0 && since(t0) < 5) nap(5);
+        while (srv.conns.load() == 0 && since(t0) < 5) nap(5);
+        nap(200);
+        const auto t1 = Clock::now();
+        double waited = 0;
+        {
+            std::lock_guard<std::mutex> smb(smbGlobalLock());  // (what playback's open or the browser waits for)
+            waited = since(t1);
+        }
+        ThumbnailCache::NetItem it;
+        while (!tc.netItem(share + "/a.mp4", it) && since(t0) < 30) nap(20);
+        const double total = since(t0);
+        check(srv.conns.load() >= 1 && waited < 8, tag + "a thumbnail open holds the SMB lock for seconds at most",
+              std::to_string(srv.conns.load()) + " connections, the lock waited for " + std::to_string(waited) + " s");
+        check(it.result == 3 && total < 12, tag + "the open gives up within the short timeout, counted as failed",
+              "result " + std::to_string(it.result) + " after " + std::to_string(total) + " s");
+        const int conns = srv.conns.load();
+        for (int i = 0; i < 100; ++i) {
+            tc.requestRemote(share + "/a.mp4", 1000, 1, true);
+            nap(20);
+        }
+        check(srv.conns.load() == conns && tc.netStats().opened == 1, tag + "a network failure is not tried again at once (2 s of asking)",
+              std::to_string(tc.netStats().opened) + " opened");
+        // A folder card: the listing gives up the same way.
+        const auto t2 = Clock::now();
+        tc.requestRemoteFolder(share + "/folder", 1, true);
+        while (tc.netStats().listed == 0 && since(t2) < 5) nap(5);
+        tc.requestRemote(share + "/c.mp4", 1000, 1, false);  // (opened once the folder is done: one at a time)
+        while (tc.netStats().opened < 2 && since(t2) < 30) {
+            tc.requestRemoteFolder(share + "/folder", 1, true);
+            tc.requestRemote(share + "/c.mp4", 1000, 1, false);
+            nap(20);
+        }
+        const double listing = since(t2);
+        check(tc.netStats().listed == 1 && tc.remoteFolderVideo(share + "/folder").empty() && listing < 12,
+              tag + "a folder card's listing gives up within the short timeout", std::to_string(listing) + " s");
+    }
+    // The player quits while a thumbnail waits for the server: it does not wait 20 s per try.
+    {
+        auto tc = std::make_unique<ThumbnailCache>();
+        const int before = srv.conns.load();
+        tc->requestRemote(share + "/b.mp4", 1000, 1, true);
+        const auto t0 = Clock::now();
+        while (srv.conns.load() == before && since(t0) < 5) nap(5);
+        const auto t1 = Clock::now();
+        tc.reset();
+        check(srv.conns.load() > before && since(t1) < 8, tag + "quitting while a thumbnail waits for the server takes seconds at most",
+              std::to_string(since(t1)) + " s");
+    }
+}
+
 // Vault shares (in a child process of its own: a vault share stays private until the program ends).
-// The WebDAV server becomes a vault share; locked, nothing is asked for; unlocked, thumbnails are made
-// and stored encrypted; locked again, nothing is left in memory; nothing about it is logged.
-int davRequests() {
-    std::ifstream in(C.davLog);
+// The WebDAV server, the SMB login share and the SFTP server become vault shares; locked, nothing is asked
+// for; unlocked, thumbnails are made and stored encrypted; locked again, nothing is left in memory;
+// nothing about them is logged.
+// Lines in the server's own log that a connection or request leaves (any try reaching the server).
+int serverHits(const Target& t) {
+    nap(250);  // (a moment for the server to write its line)
+    std::ifstream in(t.proto == "smb" ? C.smbLog : t.proto == "sftp" ? C.sshLog : C.davLog);
     std::string line;
     int n = 0;
-    while (std::getline(in, line)) ++n;
+    while (std::getline(in, line)) {
+        if (t.proto == "dav") ++n;
+        else if (t.proto == "smb") n += contains(line, "Auth:") ? 1 : 0;
+        else n += contains(line, "Connection from") || contains(line, "Accepted") || contains(line, "Failed") ? 1 : 0;
+    }
     return n;
 }
-void vaultThumbTests(const std::string& ownLog) {
-    const std::string tag = "thumbs/vault: ";
-    const Target& t = target("dav");
+// SSH logins the server accepted for the test user.
+int sshLogins() {
+    nap(250);
+    std::ifstream in(C.sshLog);
+    std::string line;
+    int n = 0;
+    while (std::getline(in, line)) n += contains(line, "Accepted password for " + C.user + " ") ? 1 : 0;
+    return n;
+}
+// Unlocking (VaultManager makes or opens vault.key in the scratch HOME and opens the vault's share list)
+// and locking (it closes the shares and drops the key; App clears the vault's thumbnails).
+bool vaultUnlock() {
+    VaultManager::instance().unlock();
+    return vaultcrypto::hasKey() && SmbCredentialsManager::instance().vaultSharesOpen();
+}
+void vaultLock(ThumbnailCache& tc) {
+    VaultManager::instance().lock();
+    tc.clearPrivateThumbs();
+}
+int filesIn(const fs::path& d) {
+    std::error_code ec;
+    int n = 0;
+    for (const auto& e : fs::directory_iterator(d, ec)) n += e.is_regular_file() ? 1 : 0;
+    return n;
+}
+
+void vaultShareTests(const Target& t) {
+    const std::string tag = "thumbs/vault/" + t.id + ": ";
     SmbCredentialsManager& creds = SmbCredentialsManager::instance();
     VaultManager& vm = VaultManager::instance();
-    // Unlocking (VaultManager makes or opens vault.key in the scratch HOME and opens the vault's share
-    // list) and locking (it closes the shares and drops the key; App clears the vault's thumbnails).
-    std::error_code mk;
-    fs::create_directories(fs::path(std::getenv("HOME")) / ".config/pixelvr", mk);  // (the player's settings folder)
-    auto unlock = [&] {
-        vm.unlock();
-        return vaultcrypto::hasKey() && creds.vaultSharesOpen();
-    };
-    auto lock = [&](ThumbnailCache& tc) {
-        vm.lock();
-        tc.clearPrivateThumbs();
-    };
-    if (!check(unlock(), tag + "the vault's share list opens")) return;
+    if (!check(vaultUnlock(), tag + "the vault's share list opens")) return;
     SmbShare s = shareFor(t, C.pass, true);
     s.vault = true;
-    if (!check(creds.addOrUpdateShare(s) && SmbCredentialsManager::isVaultShareUri(t.root), tag + "the WebDAV server is a vault share")) return;
+    if (!check(creds.addOrUpdateShare(s) && SmbCredentialsManager::isVaultShareUri(t.root), tag + "the server is a vault share")) return;
     Browser b;
     const std::vector<Browser::Entry> files = videoRows(b, t.root);
     if (!check(files.size() >= 10, tag + "the vault share lists its videos", std::to_string(files.size()) + " (" + b.status() + ")")) return;
@@ -1834,20 +2105,28 @@ void vaultThumbTests(const std::string& ownLog) {
     fs::remove_all(vdir, ec);
 
     ThumbnailCache tc;
-    lock(tc);
-    const int reqBefore = davRequests();
+    vaultLock(tc);
+    const int hitsBefore = serverHits(t);
     auto g0 = fetchThumbs(tc, files, 3);
     nap(300);
     int pics = 0;
     for (auto& kv : g0) pics += kv.second.pic || kv.second.meta ? 1 : 0;
-    check(pics == 0 && tc.netStats().opened == 0 && davRequests() == reqBefore, tag + "locked: nothing asked for, nothing sent to the server",
-          std::to_string(tc.netStats().opened) + " opened, " + std::to_string(davRequests() - reqBefore) + " requests");
+    check(pics == 0 && tc.netStats().opened == 0 && serverHits(t) == hitsBefore, tag + "locked: nothing asked for, nothing sent to the server",
+          std::to_string(tc.netStats().opened) + " opened, " + std::to_string(serverHits(t) - hitsBefore) + " requests or connections");
 
-    if (!check(unlock(), tag + "unlocked again")) return;
+    if (!check(vaultUnlock(), tag + "unlocked again")) return;
+    const int loginsBefore = sshLogins();
     auto g1 = fetchThumbs(tc, files, 90);
     int good = 0;
     for (auto& kv : g1) good += kv.second.pic && kv.second.meta && realPicture(kv.second.rgba) ? 1 : 0;
     check(good == static_cast<int>(files.size()), tag + "unlocked: thumbnails and info for the vault share", std::to_string(good) + " of " + std::to_string(files.size()));
+    if (t.proto == "sftp") {
+        // (Outside the vault one SSH connection serves one thumbnail after the other.)
+        const int logins = sshLogins() - loginsBefore;
+        check(logins >= tc.netStats().opened && tc.netStats().opened == static_cast<int>(files.size()),
+              tag + "no SSH connection kept for the next thumbnail on a vault share (one login per file)",
+              std::to_string(logins) + " logins for " + std::to_string(tc.netStats().opened) + " files");
+    }
     // Stored encrypted, in the vault's folder; nothing in the normal cache.
     int inCache = 0, inVault = 0, plain = 0;
     for (const auto& e : fs::directory_iterator(thumbDir(), ec)) {
@@ -1874,11 +2153,11 @@ void vaultThumbTests(const std::string& ownLog) {
     check(namesHidden, tag + "file names in the vault's folder do not come from the address alone");
 
     // A folder card in the vault share: its pointer to the video is encrypted too.
+    Browser fb;
+    navigate(fb, t.root);
+    const std::vector<Browser::Entry> top = rows(fb);
+    const Browser::Entry* lc = findRow(top, "Long Clips");
     {
-        Browser fb;
-        navigate(fb, t.root);
-        const std::vector<Browser::Entry> top = rows(fb);
-        const Browser::Entry* lc = findRow(top, "Long Clips");
         ThumbGot fg;
         const auto f0 = Clock::now();
         while (lc && !(fg.pic && fg.meta) && since(f0) < 30) {
@@ -1891,13 +2170,15 @@ void vaultThumbTests(const std::string& ownLog) {
         for (const auto& e : fs::directory_iterator(vdir, ec)) {
             if (e.path().extension() != ".dir") continue;
             ++dirs;
-            readable += contains(readFile(e.path()), "dav://") || contains(readFile(e.path()), "long 4k") ? 1 : 0;
+            const std::string data = readFile(e.path());
+            readable += contains(data, "://") || contains(data, "long 4k") ? 1 : 0;
         }
-        check(lc && fg.pic && fg.m.width == 3840 && dirs == 1 && readable == 0, tag + "a folder card in the vault share: shown, its note encrypted",
+        check(lc && fg.pic && fg.m.width == 3840 && dirs == 1 && readable == 0 && !tc.remoteFolderVideo(lc->path).empty(),
+              tag + "a folder card in the vault share: shown, its note encrypted",
               std::string(lc ? "" : "Long Clips not listed; ") + metaText(fg) + "; " + std::to_string(dirs) + " notes, " + std::to_string(readable) + " readable");
     }
 
-    lock(tc);
+    vaultLock(tc);
     int left = 0;
     for (const Browser::Entry& f : files) {
         std::vector<uint8_t> px;
@@ -1906,30 +2187,94 @@ void vaultThumbTests(const std::string& ownLog) {
     }
     ThumbnailCache::NetItem it;
     check(left == 0 && !tc.netItem(files[0].path, it), tag + "locked again: no picture, info or record left in memory", std::to_string(left));
-    const int opened = tc.netStats().opened;
+    if (lc) {
+        std::vector<uint8_t> px;
+        ThumbnailCache::MediaMeta m;
+        check(!tc.get(lc->path, px) && !tc.getMeta(lc->path, m) && !tc.netItem(lc->path, it) && tc.remoteFolderVideo(lc->path).empty(),
+              tag + "locked again: the folder card's picture, info, record and video are gone from memory");
+    }
+    const int opened = tc.netStats().opened, listed = tc.netStats().listed;
+    const int hitsLocked = serverHits(t);
     fetchThumbs(tc, files, 2);
-    check(tc.netStats().opened == opened, tag + "locked again: asking does nothing");
+    for (int i = 0; lc && i < 20; ++i) {
+        tc.requestRemoteFolder(lc->path, lc->mtime, true);
+        nap(20);
+    }
+    check(tc.netStats().opened == opened && tc.netStats().listed == listed && serverHits(t) == hitsLocked,
+          tag + "locked again: asking (files and the folder card) does nothing");
 
-    unlock();
+    if (!check(vaultUnlock(), tag + "unlocked once more")) return;
     ThumbnailCache tc2;
     auto g2 = fetchThumbs(tc2, files, 30);
     int same = 0;
     for (const Browser::Entry& f : files) same += g2[f.path].pic && g2[f.path].rgba == g1[f.path].rgba ? 1 : 0;
     check(same == static_cast<int>(files.size()) && tc2.netStats().opened == 0, tag + "unlocked after a restart: from the encrypted cache, nothing opened",
           std::to_string(same) + " same, " + std::to_string(tc2.netStats().opened) + " opened");
-    lock(tc2);
+    vaultLock(tc2);
+}
+
+// The vault locked while one of its thumbnails is being made (the server holds the read): nothing of it
+// is kept, in memory or on the disk, and it is not counted as failed.
+void vaultInFlightTest() {
+    const std::string tag = "thumbs/vault: ";
+    if (!check(vaultUnlock(), tag + "unlocked for the in-flight check")) return;
+    StallServer srv;
+    srv.http = true;
+    srv.file = (target("dav").dir / "Long Clips" / "long h264.mp4").string();
+    srv.stallAt = 100'000;  // (the header, then the picture's read waits)
+    if (!check(fs::exists(srv.file) && srv.start(), tag + "a vault WebDAV server that holds reads starts")) return;
+    SmbShare s;
+    s.protocol = "dav";
+    s.host = "127.0.0.1";
+    s.port = srv.port;
+    s.name = s.id = "127.0.0.1 stall";
+    s.vault = true;
+    const std::string uri = "dav://127.0.0.1:" + std::to_string(srv.port) + "/stall.mp4";
+    if (!check(SmbCredentialsManager::instance().addOrUpdateShare(s) && SmbCredentialsManager::isVaultShareUri(uri),
+               tag + "it is a vault share")) {
+        return;
+    }
+    const fs::path vdir = VaultManager::instance().thumbsDir();
+    const int filesBefore = filesIn(vdir);
+    std::error_code ec;
+    ThumbnailCache tc;
+    tc.requestRemote(uri, static_cast<long long>(fs::file_size(srv.file, ec)), 1, true);
+    const auto t0 = Clock::now();
+    while (srv.stalled.load() == 0 && since(t0) < 10) nap(5);
+    const bool held = srv.stalled.load() > 0;
+    vaultLock(tc);
+    srv.end();  // (the held read fails now)
+    while (tc.netStats().interrupted + tc.netStats().failed + tc.netStats().made == 0 && since(t0) < 20) nap(10);
+    nap(200);
+    std::vector<uint8_t> px;
+    ThumbnailCache::MediaMeta m;
+    ThumbnailCache::NetItem it;
+    const ThumbnailCache::NetStats st = tc.netStats();
+    check(held && st.interrupted == 1 && st.failed == 0 && st.made == 0, tag + "locked while a thumbnail is being made: it stops, not counted as failed",
+          std::string(held ? "held" : "never held") + "; " + std::to_string(st.interrupted) + " interrupted, " + std::to_string(st.failed) + " failed");
+    check(!tc.get(uri, px) && !tc.getMeta(uri, m) && !tc.netItem(uri, it) && filesIn(vdir) == filesBefore,
+          tag + "locked while a thumbnail is being made: nothing of it in memory or on the disk",
+          std::to_string(filesIn(vdir) - filesBefore) + " new files");
+}
+
+void vaultThumbTests(const std::string& ownLog) {
+    std::error_code mk;
+    fs::create_directories(fs::path(std::getenv("HOME")) / ".config/pixelvr", mk);  // (the player's settings folder)
+    for (const char* id : {"dav", "smb-secure", "sftp"}) vaultShareTests(target(id));
+    vaultInFlightTest();
 
     const std::string text = readFile(ownLog);
     std::vector<std::string> found;
-    for (const std::string& w : {std::string("Thumbnail"), C.davHost, std::string("dav://"), std::string("plain.mp4"), std::string("Tom & Jerry")}) {
+    for (const std::string& w : {std::string("Thumbnail"), C.davHost, C.smbHost, C.sshHost, std::string("dav://"), std::string("smb://"),
+                                 std::string("sftp://"), std::string("plain.mp4"), std::string("Tom & Jerry"), std::string("stall.mp4")}) {
         if (contains(text, w)) found.push_back(w);
     }
-    check(found.empty(), tag + "the log says nothing about the vault share's thumbnails, names or address",
+    check(found.empty(), "thumbs/vault: the log says nothing about the vault shares' thumbnails, names or addresses",
           found.empty() ? std::to_string(text.size()) + " bytes of log" : join(found));
     // (Unlocking wrote the recovery note next to the program, as the player does: not left in the build folder.)
     std::error_code rec;
-    fs::remove(vm.recoveryFile(), rec);
-    fs::remove(fs::path(vm.recoveryFile()).parent_path(), rec);
+    fs::remove(VaultManager::instance().recoveryFile(), rec);
+    fs::remove(fs::path(VaultManager::instance().recoveryFile()).parent_path(), rec);
 }
 
 pid_t spawnVaultChild(const std::string& self, const std::string& conf, const std::string& logFile) {
@@ -2162,6 +2507,8 @@ int main(int argc, char** argv) {
             if (have(id)) thumbLoginTests(target(id));
         }
         thumbPlaybackTests();
+        if (have("dav")) thumbStallTests();
+        thumbHungServerTests();
         for (const std::string& line : cost) info("thumbs/cost: " + line.substr(0, line.find(':')), line.substr(line.find(':') + 2));
         if (have("dav")) {
             char self[4096];

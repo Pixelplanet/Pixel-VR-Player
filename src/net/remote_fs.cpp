@@ -299,6 +299,14 @@ std::shared_ptr<SshConn> takeIdleSmallConn(const std::string& key) {
     }
     return conn;  // (an old one is closed here, outside the lock)
 }
+// (The pool's connections, closed when the thumbnail worker has had nothing to do for a while.)
+void dropIdleSmallConnsNow() {
+    std::map<std::string, std::pair<std::shared_ptr<SshConn>, std::chrono::steady_clock::time_point>> old;
+    {
+        std::lock_guard<std::mutex> lk(gSmallPoolMutex);
+        old.swap(gSmallPool);
+    }
+}  // (closed here, outside the lock)
 void putIdleSmallConn(const std::string& key, std::shared_ptr<SshConn> conn) {
     std::shared_ptr<SshConn> old;
     std::lock_guard<std::mutex> lk(gSmallPoolMutex);
@@ -952,8 +960,9 @@ public:
         curl_off_t len = -1;
         disposition_ = col.disposition;
         if (rc == CURLE_OK && code / 100 == 2) curl_easy_getinfo(curl_, CURLINFO_CONTENT_LENGTH_DOWNLOAD_T, &len);
-        if (rc == CURLE_OK && code == 401) {
-            // The login was refused: not sent a second time for the one-byte try below.
+        if (small_ && rc == CURLE_OK && code == 401) {
+            // Background (thumbnails): the login was refused, so it is not sent a second time for the
+            // one-byte try below. (Playback still tries: a server may refuse HEAD but serve GET.)
             err = httpError(code, rc, curl_);
             return false;
         }
@@ -1166,9 +1175,16 @@ std::unique_ptr<RemoteFile> remoteOpen(const std::string& uri, std::string& err,
     return f;
 }
 
+void remoteDropIdleConns() {
+#ifdef PIXELVR_HAVE_LIBSSH
+    dropIdleSmallConnsNow();
+#endif
+}
+
 namespace netplay {
 namespace {
 std::atomic<int> gOpenStreams{0};
+std::atomic<int> gWaiting{0};  // reads (or a reader waiting for data) in progress right now
 std::atomic<int64_t> gLastReadMs{0};
 int64_t nowMs() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
@@ -1184,7 +1200,20 @@ void streamOpened() {
 }
 void streamClosed() { gOpenStreams.fetch_sub(1); }
 void noteRead() { gLastReadMs.store(nowMs(), std::memory_order_relaxed); }
-bool busy() { return gOpenStreams.load() > 0 && nowMs() - gLastReadMs.load(std::memory_order_relaxed) < kIdleAfterMs; }
+void waitBegin() {
+    gWaiting.fetch_add(1);
+    noteRead();
+}
+void waitEnd() {
+    noteRead();
+    gWaiting.fetch_sub(1);
+}
+bool busy() {
+    if (gOpenStreams.load() <= 0) return false;
+    // A read that has not come back (a slow or stalled link, a busy server) is buffering, however long ago
+    // it started.
+    return gWaiting.load() > 0 || nowMs() - gLastReadMs.load(std::memory_order_relaxed) < kIdleAfterMs;
+}
 }  // namespace netplay
 
 bool remoteDelete(const std::string& uri, bool isDir, std::string& err, const std::atomic<bool>* stop) {

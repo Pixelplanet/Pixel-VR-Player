@@ -436,6 +436,9 @@ private:
 }  // namespace
 
 namespace {
+// libsmbclient's wait for a connection or an answer, for background work (thumbnail opens and listings)
+// that holds the SMB lock; playback keeps libsmbclient's own 20 s.
+constexpr int kBackgroundSmbTimeoutMs = 5000;
 // What a playback (or letterbox / subtitle open) failure says when the share wants a login: the
 // sign-in dialog is in the file browser, where the share is opened.
 std::string loginErrorText(const std::string& path) {
@@ -466,6 +469,9 @@ std::unique_ptr<RemoteFile> openRemoteMedia(const std::string& path, std::string
     SMBCCTX* ctx = smbc_new_context();
     if (ctx != nullptr) {
         smbc_setFunctionAuthDataWithContext(ctx, &smb_auth);
+        // Background work (thumbnails): a server that stops answering must not hold the SMB lock (and
+        // with it playback and the browser) for libsmbclient's 20 s per wait.
+        if (smallReads) smbc_setTimeout(ctx, kBackgroundSmbTimeoutMs);
         if (smbc_init_context(ctx) == nullptr) {
             smbc_free_context(ctx, 1);
             ctx = nullptr;
@@ -497,7 +503,12 @@ std::unique_ptr<RemoteFile> openRemoteMedia(const std::string& path, std::string
 #endif
 }
 
-bool listRemoteFolder(const std::string& uri, std::vector<RemoteEntry>& out, std::string& err) {
+bool listRemoteFolder(const std::string& uri, std::vector<RemoteEntry>& out, std::string& err,
+                      const std::function<bool()>& cancelled) {
+    if (cancelled && cancelled()) {
+        err = kRemoteListCancelled;
+        return false;
+    }
     if (uri.rfind("smb://", 0) != 0) {
         const bool ok = remoteList(uri, out, err);
         if (!ok && isRemoteLoginError(err)) err = loginErrorText(uri);
@@ -510,34 +521,51 @@ bool listRemoteFolder(const std::string& uri, std::vector<RemoteEntry>& out, std
         err = loginErrorText(uri);
         return false;
     }
-    std::lock_guard<std::mutex> smb(smbGlobalLock());
-    SMBCCTX* ctx = smbc_new_context();
-    if (ctx != nullptr) {
-        smbc_setFunctionAuthDataWithContext(ctx, &smb_auth);
-        if (smbc_init_context(ctx) == nullptr) {
-            smbc_free_context(ctx, 1);
-            ctx = nullptr;
+    // The SMB lock is held per call (as SmbFile::read), not for the whole listing, so playback and the
+    // browser get in between; a server that stops answering gives up after kBackgroundSmbTimeoutMs.
+    SMBCCTX* ctx = nullptr;
+    SMBCFILE* dir = nullptr;
+    smbc_readdirplus2_fn readFn = nullptr;
+    smbc_closedir_fn closeFn = nullptr;
+    {
+        std::lock_guard<std::mutex> smb(smbGlobalLock());
+        ctx = smbc_new_context();
+        if (ctx != nullptr) {
+            smbc_setFunctionAuthDataWithContext(ctx, &smb_auth);
+            smbc_setTimeout(ctx, kBackgroundSmbTimeoutMs);
+            if (smbc_init_context(ctx) == nullptr) {
+                smbc_free_context(ctx, 1);
+                ctx = nullptr;
+            }
         }
-    }
-    smbc_opendir_fn openFn = ctx != nullptr ? smbc_getFunctionOpendir(ctx) : nullptr;
-    smbc_readdirplus2_fn readFn = ctx != nullptr ? smbc_getFunctionReaddirPlus2(ctx) : nullptr;
-    smbc_closedir_fn closeFn = ctx != nullptr ? smbc_getFunctionClosedir(ctx) : nullptr;
-    errno = 0;
-    SMBCFILE* dir = (openFn != nullptr && readFn != nullptr && closeFn != nullptr) ? openFn(ctx, smbUrl(uri).c_str()) : nullptr;
-    if (dir == nullptr) {
-        const int e = errno;
-        if (ctx != nullptr) smbc_free_context(ctx, 1);
-        if (openFn != nullptr && SmbCredentialsManager::isLoginErrno(e)) {
-            err = creds.noteLoginRefused(uri) ? loginErrorText(uri) : std::string(kNoPermissionText);
-        } else {
-            err = "the folder on the share could not be read";
+        smbc_opendir_fn openFn = ctx != nullptr ? smbc_getFunctionOpendir(ctx) : nullptr;
+        readFn = ctx != nullptr ? smbc_getFunctionReaddirPlus2(ctx) : nullptr;
+        closeFn = ctx != nullptr ? smbc_getFunctionClosedir(ctx) : nullptr;
+        errno = 0;
+        dir = (openFn != nullptr && readFn != nullptr && closeFn != nullptr) ? openFn(ctx, smbUrl(uri).c_str()) : nullptr;
+        if (dir == nullptr) {
+            const int e = errno;
+            if (ctx != nullptr) smbc_free_context(ctx, 1);
+            if (openFn != nullptr && SmbCredentialsManager::isLoginErrno(e)) {
+                err = creds.noteLoginRefused(uri) ? loginErrorText(uri) : std::string(kNoPermissionText);
+            } else {
+                err = "the folder on the share could not be read";
+            }
+            return false;
         }
-        return false;
     }
     creds.noteLoginWorked(uri);
     // One pass: names with their size, date and kind (no round trip per file).
-    struct stat st{};
-    while (const libsmb_file_info* fi = readFn(ctx, dir, &st)) {
+    bool stopped = false;
+    for (;;) {
+        if (cancelled && cancelled()) {
+            stopped = true;
+            break;
+        }
+        std::lock_guard<std::mutex> smb(smbGlobalLock());
+        struct stat st{};
+        const libsmb_file_info* fi = readFn(ctx, dir, &st);
+        if (fi == nullptr) break;
         if (fi->name == nullptr) continue;
         RemoteEntry e;
         e.name = fi->name;
@@ -547,8 +575,16 @@ bool listRemoteFolder(const std::string& uri, std::vector<RemoteEntry>& out, std
         e.mtime = static_cast<int64_t>(st.st_mtime);
         out.push_back(std::move(e));
     }
-    closeFn(ctx, dir);
-    smbc_free_context(ctx, 1);
+    {
+        std::lock_guard<std::mutex> smb(smbGlobalLock());
+        closeFn(ctx, dir);
+        smbc_free_context(ctx, 1);
+    }
+    if (stopped) {
+        out.clear();
+        err = kRemoteListCancelled;
+        return false;
+    }
     return true;
 #else
     err = "SMB support not built";
@@ -626,12 +662,16 @@ struct ReadAhead {
                 want = std::min(ring.size() - fill, chunk.size());
             }
             if (doSeek) {
+                netplay::Waiting w;  // (a WebDAV / SFTP seek may go to the server)
                 source->seek(seekPos);
                 readErrors = 0;
             }
             if (want == 0) continue;
-            netplay::noteRead();
-            const int n = source->read(chunk.data(), static_cast<int>(want));
+            int n;
+            {
+                netplay::Waiting w;  // busy until it is back, however long it takes (or waits on the SMB lock)
+                n = source->read(chunk.data(), static_cast<int>(want));
+            }
             std::unique_lock<std::mutex> lk(mutex);
             if (stop || pendingSeek) continue;  // a seek/stop superseded this read
             if (n <= 0) {
@@ -645,6 +685,7 @@ struct ReadAhead {
                                      [this] { return stop || pendingSeek; });
                     if (stop || pendingSeek) continue;
                     lk.unlock();
+                    netplay::Waiting w;
                     source->seek(pos);  // (the failed read left the file's position unknown)
                     continue;
                 }
@@ -670,7 +711,12 @@ struct ReadAhead {
     int read(uint8_t* buf, int size) {
         if (size <= 0) return 0;
         std::unique_lock<std::mutex> lk(mutex);
-        dataCv.wait(lk, [this] { return stop || fill > 0 || eof; });
+        if (!stop && fill == 0 && !eof) {
+            // An underrun: the video waits for the network (between read-ahead reads too, while a failed
+            // read is retried), so it is buffering until data comes.
+            netplay::Waiting w;
+            dataCv.wait(lk, [this] { return stop || fill > 0 || eof; });
+        }
         if (stop) return AVERROR_EXIT;
         if (fill == 0) return AVERROR_EOF;
         netplay::noteRead();
