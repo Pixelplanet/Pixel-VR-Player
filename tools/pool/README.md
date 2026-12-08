@@ -21,7 +21,7 @@
 | `power_monitor_test` | pass |
 | `fileops_test <scratch dir under ~>` | pass (0 failures) |
 | `vault_crypto_test <video> <scratch>` | pass (0 failures), with a 5 s clip made by `ffmpeg -f lavfi -i testsrc` |
-| `subtitle_sources_test <dir with video+.srt> <empty dir>` | **FAIL**: the .srt is found and decrypted (track selected) but no entry is returned by `subtitleAt` scanning 0-3600 s. Not investigated; test not modified. |
+| `subtitle_sources_test <video folder> <empty work folder>` | pass, via `tools/pool/subtitle_check.sh` (see below) |
 
 Not run (need real files, servers or hardware): `remote_fs_test`, `smb_login_test` (network shares),
 `letterbox_test`, `fs3d_test` (media files), `plugin_host_test`, `plugin_pentest`.
@@ -30,3 +30,15 @@ The test media needs the `ffmpeg` CLI (`sudo apt-get install ffmpeg`), which set
 ## Network tests
 `tools/nettest/run.sh` starts private Samba / SFTP / WebDAV servers in the sandbox and runs the player's network
 code against them (about 750 checks, ~3.5 min); see tools/nettest/README.md. It needs `sudo` for the servers.
+
+## subtitle_sources_test: the right invocation
+It takes two **folders**, not a video and a subtitle file: `subtitle_sources_test <folder with ONE video and its sidecars> <empty work folder> [--expect <text>]`.
+The sidecars must be named like the video (`clip.mp4` + `clip.srt` / `clip.de.vtt` / `clip.ass`). It encrypts copies into the work folder
+with a throwaway key and reads the sidecars back through the vault path. `tools/pool/subtitle_check.sh` does all of it (needs the `ffmpeg` CLI):
+generates a 5 s clip and runs LF / CRLF / UTF-8 BOM / BOM+CRLF / non-ASCII `.srt`, `.vtt` (LF, CRLF) and `.ass`; all pass.
+
+The earlier "FAIL, nothing found in 0-3600 s" was a bug in the *tool*, not the player and not x86/FFmpeg 7.1: the distro build has libass, so a
+text track is drawn as a picture by libass's worker thread. `subtitleAt()` then returns no text unless called with `evenIfDrawn=true`, and
+`subtitlePictureAt()` answers asynchronously unless called with `wait=true` (the player asks every frame, so it does not need to wait). The
+tool called both with the defaults and scanned 14400 moments in microseconds. It now asks for the entries with `evenIfDrawn`, waits for the
+picture, and prints both (`first entry at 1.00 s: Hello world; picture 304x66`).
