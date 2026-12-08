@@ -87,13 +87,21 @@ Each test derives its expectations by walking the served copy on disk, so adding
   a user name without password sends nothing (SFTP: one key try), a wrong saved password is tried once and
   never again (server logs), the right one saved later brings the thumbnails; nothing is fetched while a
   network video plays (`netplay::busy()`), they come while it is paused (buffer full) or closed, and a
-  thumbnail being made stops when one starts and is made afterwards. Folder cards: the largest video
+  thumbnail being made stops when one starts and is made afterwards. A server that stops sending (an
+  in-process HTTP server that holds reads after 1.5 MB, played by a real `MediaEngine`): the stalled read and
+  then the empty buffer keep `netplay::busy()` true, nothing is fetched. An SMB port that takes the
+  connection and never answers: a thumbnail open or folder listing holds the SMB lock (and the player's exit)
+  for ~5 s, not libsmbclient's 20 s, and counts as a network failure (not tried again at once). The queue: a
+  file no longer asked for is dropped after 10 s, an unreadable file is tried again only once it changed,
+  the SSH connection kept for the next SFTP thumbnail closes 20 s after the work ends (sshd log). Folder cards: the largest video
   directly in each folder (none without one), one listing per folder, from the disk after a restart
-  (no listing), listed again when the folder's date changes. A vault share (WebDAV, in a child process
-  with its own HOME and log `player-vault.log`, real `VaultManager` unlock / lock): locked, nothing is asked
-  for (Apache's log); unlocked, thumbnails stored encrypted under keyed names in the vault's thumbnail
-  folder (nothing in the normal cache, folder notes encrypted too); locked again, nothing left in memory;
-  the log says nothing about it.
+  (no listing), listed again when the folder's date changes. Vault shares (WebDAV, the SMB login share and
+  SFTP, in a child process with its own HOME and log `player-vault.log`, real `VaultManager` unlock / lock):
+  locked, nothing is asked for (the servers' logs); unlocked, thumbnails stored encrypted under keyed names
+  in the vault's thumbnail folder (nothing in the normal cache, folder notes encrypted too; SFTP: one login
+  per file, no connection kept); locked again, nothing left in memory (files and the folder card, its
+  video included) and asking does nothing; locked while a thumbnail's read is held by the server: it stops
+  (not a failure) and nothing of it is kept; the log says nothing about them.
 - **delete**: a file; odd names (each removes exactly that file); folders with odd names; a nested folder with
   hidden files and folders; no permission (folder and file; the message, nothing blocked, no sign-in asked);
   the read-only share; SFTP symlinks are never followed; refused while a download of it is queued; a
@@ -116,14 +124,15 @@ Each test derives its expectations by walking the served copy on disk, so adding
 
 Both run the whole suite; `log/sanitizers` fails if the player's log holds a sanitizer report, and a report
 that stops the program is echoed by `run.sh`. Last runs: ASan+UBSan 573 passed, no report; TSan 564 passed (older tree),
-no report; `--only thumbs` (network thumbnails): ASan+UBSan 175 passed, TSan 175 passed, no report in the player logs. TSan needs `tsan.supp`: FFmpeg's libraries are not built with TSan, so without it it reports
+no report; `--only thumbs` (network thumbnails): ASan+UBSan 230 passed, TSan 230 passed, no report in the player logs. TSan needs `tsan.supp`: FFmpeg's libraries are not built with TSan, so without it it reports
 5 races between `MediaEngine`'s decode thread and `open()` that sit inside libavcodec / libavutil (not
 network code). To see them, set `TSAN_OPTIONS=second_deadlock_stack=1` yourself (run.sh then skips the file).
 
 ## What it cannot cover
 
-- Real NAS quirks (Synology / QNAP / Windows SMB, Nextcloud, Jellyfin's WebDAV, SMB1 servers, DFS, a server
-  that stalls instead of refusing: the unreachable checks use closed ports, which fail at once).
+- Real NAS quirks (Synology / QNAP / Windows SMB, Nextcloud, Jellyfin's WebDAV, SMB1 servers, DFS). A server
+  that stalls instead of refusing is only simulated for thumbnails and `netplay` (`thumbs/stall`,
+  `thumbs/hung server`); the other unreachable checks use closed ports, which fail at once.
 - The Frame's hardware decoder (V4L2 dma-buf), audio, subtitles from the network (not tested here), the VR UI
   (the "refused while the file is playing" guard lives in `App`: reported as SKIP). Network thumbnails are
   tested through `ThumbnailCache` as `App` calls it; the cards themselves (renderer) are not.
@@ -138,10 +147,11 @@ network code). To see them, set `TSAN_OPTIONS=second_deadlock_stack=1` yourself 
 
 ## Run times (x86_64 sandbox, 6 cores)
 
-First run on a bare box: apt ~2 min + player build ~1 min. After that `run.sh` takes ~3.5 min (213 s, 749 checks): login 12 s
+First run on a bare box: apt ~2 min + player build ~1 min. After that `run.sh` takes ~6 min (348 s, 804 checks): login 13 s
 (failed sign-ins are slow, and each check waits for the servers' logs), listing 2 s, sort < 1 s, play ~80 s
-(3-second videos decode in real time: 5 shares x 25 opens), download 5 s, robust 8 s, thumbs ~90 s (waits
-for the playback pause and the login checks), delete 4 s, logs 6 s.
+(3-second videos decode in real time: 5 shares x 25 opens), download 5 s, robust 8 s, thumbs ~220 s (waits
+for the playback pause, the login checks, the stall / hung-server timeouts, the 10 s queue drop and the
+20 s SFTP idle close; the vault child runs three shares), delete 4 s, logs 7 s.
 `--only` / `--targets` run a part in seconds.
 
 ## Network thumbnails: what one costs
