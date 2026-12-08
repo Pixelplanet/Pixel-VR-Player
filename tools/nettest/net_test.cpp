@@ -1531,7 +1531,7 @@ void logTests(const std::string& defaultLog, const std::string& detailedLog) {
 int main(int argc, char** argv) {
     std::string confFile;
     bool probe = false;
-    std::set<std::string> only;  // --only login,list,sort,play,download,robust,delete,logs
+    std::set<std::string> only;  // --only login,list,sort,play,download,robust,links,delete,logs
     std::set<std::string> targets;  // --targets smb-guest,smb-secure,smb-locked,sftp,dav (default: all)
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--conf") && i + 1 < argc) confFile = argv[++i];
@@ -1546,7 +1546,7 @@ int main(int argc, char** argv) {
         }
         else if (!std::strcmp(argv[i], "--probe")) probe = true;
         else {
-            std::fprintf(stderr, "usage: net_test [--conf <file>] [--only login,list,sort,play,download,robust,delete,logs] [--probe]\n");
+            std::fprintf(stderr, "usage: net_test [--conf <file>] [--only login,list,sort,play,download,robust,links,delete,logs] [--probe]\n");
             return 100;
         }
     }

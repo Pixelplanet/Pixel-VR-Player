@@ -29,6 +29,7 @@ only system change is one unix user, `pvrtester` (removed by `servers.sh clean`)
 | file | what |
 |---|---|
 | `servers.sh start\|stop\|status\|clean` | private Samba (SMB2/3, `127.0.0.1:445`), OpenSSH (`127.0.0.3:2222`, also reachable as `127.0.0.5`), Apache mod_dav with basic auth (`127.0.0.4:8080`). Idempotent. Logs in `$NT_DIR/logs`. |
+| `link_probe.cpp` | prints what libsmbclient shows for each entry of a folder (symlink research). |
 | `make_tree.sh` | the test tree, built once and copied afresh per server (the tests delete and download). |
 | `net_test.cpp` | the test program (`build-pool/bin/net_test`, CMake option `PIXELVR_BUILD_TOOLS`). |
 | `run.sh` | setup, build, servers, tree, test, stop. |
@@ -75,6 +76,7 @@ Each test derives its expectations by walking the served copy on disk, so adding
 - **robust**: `openRemoteMedia` reads (straight and 46 random seeks) equal the file; unreachable servers and
   missing folders give a message at once and never a sign-in question; play + browse + folder download at
   the same time (libsmbclient is shared between them); the folder size shown before a download (SMB).
+- **links**: `smbScanLinks` on the Samba variants (see "Symlinks over SMB").
 - **delete**: a file; odd names (each removes exactly that file); folders with odd names; a nested folder with
   hidden files and folders; no permission (folder and file; the message, nothing blocked, no sign-in asked);
   the read-only share; SFTP symlinks are never followed; refused while a download of it is queued; a
@@ -86,9 +88,55 @@ Each test derives its expectations by walking the served copy on disk, so adding
 ## KNOWN / INFO lines
 
 - `INFO delete/smb-*: symlink to a folder inside a deleted folder`: records what happens. Samba presents
-  a link as the folder (or file) it points to, so the player cannot tell. Deleting the folder that holds
+  a link as the folder (or file) it points to; `smbScanLinks` can often still tell (see "Symlinks over SMB"). Deleting the folder that holds
   the links empties the folder they point to, **deletes the file a file-link points to**, and then fails on
   the holder ("the folder is not empty"): the links stay, dangling. SFTP removes only the links (checked).
+
+## Symlinks over SMB (can the player see them?)
+
+Deleting a folder over SMB also deletes what server-side links inside it point to (Samba follows them and lists
+them as ordinary entries). Investigation with Samba 4.22.11 (Debian 13) and libsmbclient 4.22.11. Tools: `servers.sh`
+starts five Samba instances (`LINK_VARIANTS`, shares `<variant>-links` / `-nofollow` / `-wide` over the tree
+`$NT_DIR/data/smb-links` made by `make_tree.sh`: a real file / folder, a hard link, links to a folder and a file inside,
+to a folder beside it, to a folder elsewhere in the share, to a folder and file *outside* the share, a loop (`.`), a
+loop pair and a dangling link); `link_probe.cpp` prints what libsmbclient shows per entry
+(`g++ -std=c++17 tools/nettest/link_probe.cpp $(pkg-config --cflags --libs smbclient)`); `run.sh --only links` checks the detector.
+libsmbclient reuses a connection by host + share name, **not by port**: two servers on one host need different share names.
+
+What libsmbclient shows (smbc_readdir type, readdirplus2 attrs, smbc_stat, `system.dos_attr.*`, `system.*`):
+
+| setup (Samba) | link in the listing? | what a link looks like | detectable? |
+|---|---|---|---|
+| default (`follow symlinks = yes`, `wide links = no`) | links inside the share: yes, as FILE / DIR; links outside the share, dangling and loop-pairs: **hidden** | type DIR/FILE, attrs 0x10/0x80 (no 0x400), st_mode regular (0100644 / 040755), nlink same as normal (always 1 files, 2 folders: faked), **st_ino = the target's inode**, same size and times as the target; xattrs identical to the target's (`system.dos_attr.mode` is st_mode, `INODE:` same as st_ino); no S_ISLNK, no SMBC_LINK | **partly**: a link to a folder is found by its repeated folder id when the target is in the walked folder, an ancestor (loops), or beside it (parent folder). A file link whose target is visible shows the same id + size + date (but so does a hard link: "maybe"). A link to a folder / file elsewhere in the share: not detectable |
+| `follow symlinks = no` | **links not listed at all** (also not openable) | -- | no; deleting the folder then fails at the end: "the folder is not empty" (links are left, nothing outside is touched) |
+| `smb3 unix extensions = yes` (with or without follow) | same as default | libsmbclient does not negotiate the SMB3 POSIX extensions: no difference | same as default |
+| `wide links = yes` alone | like default (Samba ignores it without the next line) | | same as default |
+| `wide links = yes` + `allow insecure wide links = yes` | also links outside the share (folder + file) | same as default; target folder outside: unique id | links outside: only a file link whose target is also visible; folders outside: **not detectable**; this is the dangerous setup for the delete |
+| SMB1 only (`client min protocol = NT1` in `$HOME/.smb/smb.conf`; unix extensions on) | same entries as default | no file ids (libsmbclient makes an inode from the **name**), no S_ISLNK, no uid/mode from the unix extensions: **identical to a real entry** | **no**; and a loop is walked to the depth limit through every branch (hence `maxItems`) |
+| Windows-style: reparse attribute 0x400 (simulated: Samba never sets it for a link, so `user.DOSATTRIB` 0x410 / 0x420 is stored on plain entries of the share `reparse`) | yes | `readdirplus2` `attrs & 0x400`. Not visible through `smbc_readdir` (type stays DIR / FILE) nor `smbc_stat` / `smbc_getxattr` (they carry the mode, not the DOS attributes) | **yes, reliably** (needs `smbc_readdirplus2`) |
+
+The SMB2 libsmbclient never shows a reparse attribute for Samba links. Common setups:
+
+- **Synology / QNAP / TrueNAS / any Samba with default settings**: the first row. Samba's own defaults are `follow symlinks = yes`,
+  `wide links = no` ([smb.conf follow symlinks / wide links, via Samba list threads](https://lists.samba.org/archive/samba/2018-March/214141.html)).
+  I could not confirm from vendor documentation what Synology, QNAP or TrueNAS change (UIs for "wide links" / "follow symlinks" exist on some); the
+  harness only tests Samba itself. Result: links to a folder in the same folder tree or beside it are detectable, links elsewhere are not.
+- **Windows Server**: not tested (no Windows here). Per MS-FSCC a symlink / junction is a reparse point and a directory listing reports
+  FILE_ATTRIBUTE_REPARSE_POINT (0x400) for the link itself; Windows servers hand a *symlink* to the client as a "Symbolic Link Error Response"
+  when it is opened ([MS-SMB2 2.2.2.2.1](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-smb2/f15ae37d-a787-4bf2-9940-025a8c9c0022)),
+  so a client that does not evaluate it (Samba's libsmbclient does not) does not follow it, and a delete removes only the link.
+  Junctions are resolved by the server inside the share. [Microsoft: symlinks are interpreted by the client](https://www.microsoft.com/en-us/windows-server/blog/2005/10/28/smb2-protocol-what-is-a-symbolic-link).
+  The 0x400 part of this is what the simulated `reparse` share checks (that libsmbclient passes the bit on); the Windows behaviour itself is from the specs, unverified here.
+  `smb_delete_tree` already deletes a `SMBC_LINK` as the link; for Windows nothing follows, so a warning is only needed for Samba.
+
+### The detector (`smbScanLinks`, `src/ui/browser.cpp`)
+
+Walks a folder like `smb_delete_tree` (depth 24, lock per folder, cancellable) with `smbc_readdirplus2` and counts: entries; links by the reparse
+attribute; links by a **repeated folder id** (a folder has one name; confirmed by identical content because btrfs / ZFS volumes under one share
+can repeat an id); "maybe" = file ids seen twice with the same size and date. The folder itself, its parent and the parent's entries are
+registered first, so a link to the parent or a sibling is found. A link found is not entered (no loops). `run.sh --only links` asserts per
+variant what is found and, for the cases above, that it is **not** (default share: `link_far`; `follow symlinks = no`; SMB1; links outside).
+Not wired into any dialog.
 
 ## Sanitizers
 
@@ -108,7 +156,7 @@ network code). To see them, set `TSAN_OPTIONS=second_deadlock_stack=1` yourself 
 - The Frame's hardware decoder (V4L2 dma-buf), audio, subtitles from the network (not tested here), the VR UI
   (the "refused while the file is playing" guard lives in `App`: reported as SKIP), thumbnails of network
   files (the cache is local-only today).
-- Whether SMB symlinks can be *detected*: Samba hides them from SMB2 clients (see INFO above).
+- Whether symlinks on a *real* Windows / NAS server can be detected: only Samba variants are tested (see "Symlinks over SMB").
 - Stopping or pausing a transfer in the middle, `davs://` (TLS) and digest authentication, AppleDouble
   files from macOS servers.
 - The vault (no vault is set up; log checks cover only the default and detailed logging).
