@@ -22,7 +22,8 @@ namespace pixelvr {
 class RemoteFile;
 // Opens a file on a network share (smb://, sftp://, dav(s)://) for reading: its own connection, as
 // playback uses. Null on failure (`err` says why). `smallReads`: see remoteOpen (thumbnails).
-std::unique_ptr<RemoteFile> openRemoteMedia(const std::string& path, std::string& err, bool smallReads = false);
+std::unique_ptr<RemoteFile> openRemoteMedia(const std::string& path, std::string& err, bool smallReads = false,
+                                            std::function<bool()> cancelled = {});
 struct RemoteEntry;
 // Lists a network folder (smb:// on its own connection, as above; sftp:// dav(s):// through remoteList),
 // with sizes and dates, under the same login rules. False on failure (`err` says why). For background

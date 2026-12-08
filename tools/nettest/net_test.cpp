@@ -1006,6 +1006,40 @@ void hostileNameTests() {
     std::string why2;
     const bool ok2 = download(b, base + "/fine.txt", "fine.txt", false, why2);
     check(ok2 && fs::exists(out / "fine.txt"), tag + "a normal file in the same share still downloads", why2);
+
+    // A '"' in the name: smbclient cannot escape it, so 'x" "nt-quote-marker' would save the share's file
+    // "x" as ./nt-quote-marker (in the directory smbclient runs in). Refused, with a status that says why.
+    const fs::path quoteMarker = fs::current_path() / "nt-quote-marker";
+    fs::remove(quoteMarker, ec);
+    const std::string quoted = "x\" \"nt-quote-marker";
+    bool listed = false;
+    for (const Browser::Entry& e : rows(b)) listed = listed || e.label == quoted;
+    if (!listed) {
+        skip(tag + "a name with a double quote is refused", "this Samba does not list the name with '\"' as it is");
+    } else {
+        std::string whyQ;
+        const bool okQ = download(b, base + "/" + quoted, quoted, false, whyQ);
+        check(!okQ && !fs::exists(quoteMarker), tag + "a file named 'x\" \"nt-quote-marker': not downloaded, nothing written outside the download folder",
+              whyQ + (fs::exists(quoteMarker) ? " (nt-quote-marker was written)" : ""));
+        check(whyQ.find("cannot pass on safely") != std::string::npos, tag + "the status says the name cannot be downloaded", whyQ);
+        bool any = false;
+        for (const auto& de : fs::directory_iterator(out, ec)) any = any || de.path().filename().string().find('"') != std::string::npos;
+        check(!any, tag + "nothing with a '\"' in its name is left in the download folder");
+        fs::remove(quoteMarker, ec);
+    }
+    // A ';' name goes to smbclient on stdin: one with a '!' in it is refused, and one whose command line is
+    // 1024 bytes or more (smbclient reads stdin in pieces and would split it into two commands).
+    {
+        std::string whyB;
+        const bool okB = download(b, base + "/semi;bang!.txt", "semi;bang!.txt", false, whyB);
+        check(!okB && whyB.find("cannot pass on safely") != std::string::npos, tag + "a name with ';' and '!' is refused", whyB);
+        const std::string longPath = "/" + std::string(200, 'L') + "/" + std::string(200, 'M') + "/" + std::string(200, 'N') + "/" +
+                                     std::string(200, 'O') + "/" + std::string(200, 'P') + "/long;name.txt";
+        std::string whyL;
+        const bool okL = download(b, base + longPath, "long;name.txt", false, whyL);
+        check(!okL && whyL.find("cannot pass on safely") != std::string::npos,
+              tag + "a ';' name whose smbclient command is over 1024 bytes is refused", whyL);
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1499,6 +1533,26 @@ void thumbTests(const Target& t, std::vector<std::string>& costLines) {
         check(have && it.result == 1 && it.bytes > 0 && it.bytes < it.fileSize / 5, tag + e.label + ": reads a small part of the file", d.str());
         costLines.push_back(t.id + " " + e.label + ": " + d.str());
     }
+    // An mkv without cues (no index): seeking ~10% in would read through a tenth of the file; over the
+    // network the first keyframe is taken instead.
+    {
+        Browser nb;
+        const std::vector<Browser::Entry> nc = videoRows(nb, t.base + "/No Cues");
+        if (check(nc.size() == 1, tag + "No Cues lists its video", std::to_string(nc.size()))) {
+            const auto g = fetchThumbs(tc, nc, 60);
+            const ThumbGot& r = g.at(nc[0].path);
+            ThumbnailCache::NetItem it;
+            const bool have = tc.netItem(nc[0].path, it);
+            std::ostringstream d;
+            d << it.bytes / 1024 << " KiB of " << it.fileSize / 1024 << " KiB (" << std::fixed << std::setprecision(1)
+              << (it.fileSize > 0 ? 100.0 * it.bytes / it.fileSize : 0) << "%), " << std::setprecision(2) << it.seconds << " s, " << it.seeks << " jumps";
+            // (A seek ~10% in reads through 10% of the file and more; the first keyframe is read twice, and
+            // SFTP drains the requests it had in flight when the reader jumps back to it.)
+            check(have && it.result == 1 && r.pic && realPicture(r.rgba) && r.m.width == 1280 && it.bytes * 40 < it.fileSize * 3,
+                  tag + "an mkv without cues: the first keyframe, under 7.5% of the file read", d.str() + "; " + metaText(r));
+            costLines.push_back(t.id + " no cues.mkv: " + d.str());
+        }
+    }
     // Made before: from the disk next time (a new cache, as after a restart), nothing over the network.
     ThumbnailCache again;
     auto got2 = fetchThumbs(again, top, 30);
@@ -1740,12 +1794,35 @@ void thumbPlaybackTests() {
     check(busyAll, tag + "netplay::busy() holds while it plays");
     check(tc.netStats().opened == 0 && pics == 0, tag + "nothing is fetched while a network video plays (5 s, " + std::to_string(files.size()) + " files asked for)",
           std::to_string(tc.netStats().opened) + " opened, " + std::to_string(pics) + " pictures");
-    // Paused: once its buffer is full and nothing reads for 3 s, the network is free.
+    // Paused: once its buffer is full and nothing reads for 3 s, the network is free, except for SMB
+    // thumbnails: their connect would make the paused video's next seek wait for the SMB lock.
     e.setPaused(true);
-    auto g = fetchThumbs(tc, files, 30, true, watch);
+    std::vector<Browser::Entry> nonSmb, smbFiles;
+    for (const Browser::Entry& x : files) (x.path.rfind("smb://", 0) == 0 ? smbFiles : nonSmb).push_back(x);
+    auto g = fetchThumbs(tc, nonSmb, 30, true, [&] {
+        watch();
+        for (const Browser::Entry& x : smbFiles) tc.requestRemote(x.path, x.size, x.mtime, true);
+    });
     int paused = 0;
     for (auto& kv : g) paused += kv.second.pic ? 1 : 0;
-    check(paused == static_cast<int>(files.size()), tag + "paused (buffer full): the thumbnails come", std::to_string(paused) + " of " + std::to_string(files.size()));
+    check(paused == static_cast<int>(nonSmb.size()), tag + "paused (buffer full): the SFTP / WebDAV thumbnails come",
+          std::to_string(paused) + " of " + std::to_string(nonSmb.size()));
+    {
+        const auto tw = Clock::now();
+        while (since(tw) < 2) {
+            for (const Browser::Entry& x : smbFiles) tc.requestRemote(x.path, x.size, x.mtime, true);
+            watch();
+            nap(20);
+        }
+        int smbPics = 0;
+        for (const Browser::Entry& x : smbFiles) {
+            std::vector<uint8_t> px;
+            smbPics += tc.get(x.path, px) ? 1 : 0;
+        }
+        check(!smbFiles.empty() && smbPics == 0 && tc.netStats().opened == static_cast<int>(nonSmb.size()),
+              tag + "paused: no SMB thumbnail is opened while the network video is open",
+              std::to_string(smbPics) + " SMB pictures, " + std::to_string(tc.netStats().opened) + " opened");
+    }
     // Playing again: new requests wait again.
     clearThumbDir();
     ThumbnailCache tc2;
@@ -1907,6 +1984,8 @@ struct StallServer {
     bool http = false;
     std::string file;
     int64_t stallAt = 0;
+    int headDelayMs = 0;  // a HEAD is answered this late (a slow connect / login)
+    int trickleBps = 0;   // bodies are sent at this many bytes a second (a very slow link)
     int port = 0;
     int lfd = -1;
     std::atomic<bool> stop{false};
@@ -1989,6 +2068,10 @@ struct StallServer {
             to = std::min(to, stallAt - 1);
             ranged = ranged || to < size - 1;
             std::ostringstream h;
+            if (head.rfind("HEAD", 0) == 0 && headDelayMs > 0) {
+                const auto t0 = std::chrono::steady_clock::now();
+                while (!stop.load() && std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(headDelayMs)) nap(10);
+            }
             if (head.rfind("HEAD", 0) == 0) {
                 h << "HTTP/1.1 200 OK\r\nContent-Length: " << size << "\r\nAccept-Ranges: bytes\r\n\r\n";
                 if (!sendAll(fd, h.str().data(), h.str().size())) return;
@@ -2002,10 +2085,12 @@ struct StallServer {
             in.clear();
             in.seekg(from);
             for (int64_t pos = from; pos <= to;) {
-                const int64_t n = std::min<int64_t>(static_cast<int64_t>(sizeof(buf)), to - pos + 1);
+                const int64_t piece = trickleBps > 0 ? std::max(1, trickleBps / 10) : static_cast<int64_t>(sizeof(buf));
+                const int64_t n = std::min<int64_t>(std::min<int64_t>(static_cast<int64_t>(sizeof(buf)), piece), to - pos + 1);
                 in.read(buf, n);
-                if (!sendAll(fd, buf, static_cast<std::size_t>(n))) return;
+                if (stop.load() || !sendAll(fd, buf, static_cast<std::size_t>(n))) return;
                 pos += n;
+                if (trickleBps > 0) nap(100);
             }
         }
     }
@@ -2075,6 +2160,436 @@ void thumbStallTests() {
     int after = 0;
     for (auto& kv : g) after += kv.second.pic ? 1 : 0;
     check(after == static_cast<int>(files.size()), tag + "closed: the thumbnails come", std::to_string(after) + " of " + std::to_string(files.size()));
+}
+
+// A network video that takes a while to open (a slow connect / login: the server answers its first
+// request after 2.5 s): it counts as busy from before the open, so no thumbnail starts meanwhile (and one
+// being made gives way); a failed open leaves nothing counted.
+void thumbOpeningTests() {
+    const std::string tag = "thumbs/opening: ";
+    const Target& src = target(gTargets.front().id);
+    std::vector<Browser::Entry> files;
+    {
+        Browser b;
+        for (const Browser::Entry& e : videoRows(b, target("dav").root)) {
+            if (e.label == "plain.mp4" || e.label == "Tom & Jerry.mkv") files.push_back(e);
+        }
+    }
+    clearThumbDir();
+    StallServer srv;
+    srv.http = true;
+    srv.file = (src.dir / "Long Clips" / "long h264.mp4").string();
+    srv.stallAt = 1LL << 40;  // (never stalls)
+    srv.headDelayMs = 2500;
+    if (!check(fs::exists(srv.file) && srv.start(), tag + "a server that answers after 2.5 s starts")) return;
+    ThumbnailCache tc;
+    MediaEngine e;
+    e.setMuted(true);
+    std::atomic<bool> done{false};
+    bool opened = false;
+    std::thread opener([&] {
+        opened = e.open("dav://127.0.0.1:" + std::to_string(srv.port) + "/slow.mp4");
+        done.store(true);
+    });
+    const auto t0 = Clock::now();
+    while (srv.conns.load() == 0 && since(t0) < 5) nap(5);
+    bool busyAll = true;
+    while (!done.load() && since(t0) < 2.2) {
+        fetchThumbs(tc, files, 0.1, true);
+        busyAll = busyAll && netplay::busy();
+    }
+    const int fetched = tc.netStats().opened;
+    opener.join();
+    check(busyAll && fetched == 0, tag + "while a network video opens (2.5 s): busy, nothing fetched",
+          std::string(busyAll ? "busy" : "not busy") + ", " + std::to_string(fetched) + " opened");
+    check(opened && netplay::openStreams() == 1, tag + "it opens and counts as one stream", e.lastError() + ", " + std::to_string(netplay::openStreams()));
+    e.close();
+    check(netplay::openStreams() == 0 && !netplay::busy(), tag + "closed: no stream counted", std::to_string(netplay::openStreams()));
+    // A failed open (nothing listens there): nothing stays counted.
+    {
+        MediaEngine bad;
+        const bool ok = bad.open("dav://127.0.0.1:1/none.mp4");
+        check(!ok && netplay::openStreams() == 0 && !netplay::busy(), tag + "a failed open leaves no stream counted",
+              std::to_string(netplay::openStreams()));
+    }
+    srv.end();
+}
+
+// Local and network thumbnails side by side: network cards do not wait behind local files nobody asks for
+// any more (a local folder that was left), visible local cards still go first, and the two workers never
+// decode at the same time.
+void thumbLocalTests() {
+    const std::string tag = "thumbs/local: ";
+    const Target& src = target(gTargets.front().id);
+    const fs::path k4 = src.dir / "Long Clips" / "long 4k.mp4";
+    const fs::path dir = fs::path(C.dir) / "local-clips";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir, ec);
+    constexpr int kN = 400;  // (~25 s of local decoding here)
+    std::vector<std::string> locals;
+    for (int i = 0; i < kN; ++i) {
+        const fs::path l = dir / ("k" + std::to_string(i) + ".mp4");
+        fs::create_symlink(k4, l, ec);
+        locals.push_back(l.string());
+    }
+    std::vector<Browser::Entry> files;
+    {
+        Browser b;
+        for (const Browser::Entry& e : videoRows(b, target("dav").root)) {
+            if (e.label == "plain.mp4" || e.label == "Tom & Jerry.mkv") files.push_back(e);
+        }
+    }
+    if (!check(fs::exists(k4) && files.size() == 2, tag + "local copies of the 4K clip and two network videos")) return;
+    clearThumbDir();
+    {
+        ThumbnailCache tc;
+        for (const std::string& l : locals) tc.request(l);  // (asked for once: a folder that was left)
+        const auto t0 = Clock::now();
+        auto g = fetchThumbs(tc, files, 40);
+        const double took = since(t0);
+        int pics = 0;
+        for (auto& kv : g) pics += kv.second.pic ? 1 : 0;
+        const int madeThen = tc.netStats().localMade;
+        check(pics == 2 && took < 5, tag + "network cards do not wait behind " + std::to_string(kN) + " local files asked for once",
+              std::to_string(took).substr(0, 4) + " s, " + std::to_string(madeThen) + " local made by then");
+        while (since(t0) < 13 && tc.netStats().localMade + tc.netStats().localDropped < kN) nap(100);
+        const ThumbnailCache::NetStats st = tc.netStats();
+        check(st.localDropped > 0 && st.localMade < kN, tag + "queued local files not asked for in 10 s are dropped",
+              std::to_string(st.localMade) + " made, " + std::to_string(st.localDropped) + " dropped");
+        check(st.maxDecodes == 1, tag + "a local and a network thumbnail are never decoded at the same time", std::to_string(st.maxDecodes) + " at once");
+    }
+    clearThumbDir();
+    {
+        // Visible local cards (asked for each frame with high priority): the network worker waits for them.
+        ThumbnailCache tc;
+        const std::vector<std::string> visible(locals.begin(), locals.begin() + 12);
+        int madeAtFirstOpen = -1;
+        const auto t0 = Clock::now();
+        while (since(t0) < 40) {
+            for (const std::string& l : visible) tc.request(l, true);
+            for (const Browser::Entry& e : files) tc.requestRemote(e.path, e.size, e.mtime, true);
+            const ThumbnailCache::NetStats st = tc.netStats();
+            if (madeAtFirstOpen < 0 && st.opened > 0) madeAtFirstOpen = st.localMade;
+            std::vector<uint8_t> px;
+            if (st.made == 2 && st.localMade == 12) break;
+            nap(15);
+        }
+        const ThumbnailCache::NetStats st = tc.netStats();
+        check(madeAtFirstOpen == 12 && st.made == 2, tag + "12 visible local cards first, then the network ones",
+              std::to_string(madeAtFirstOpen) + " local made when the first network file was opened");
+        check(st.maxDecodes == 1, tag + "never two decodes at once (visible local cards)", std::to_string(st.maxDecodes) + " at once");
+    }
+    // A big local backlog that is still listed (asked for each frame) and network cards: they take turns,
+    // one decode at a time.
+    clearThumbDir();
+    {
+        ThumbnailCache tc;
+        const auto t0 = Clock::now();
+        bool netDone = false;
+        while (since(t0) < 40 && !netDone) {
+            for (const std::string& l : locals) tc.request(l);
+            for (const Browser::Entry& e : files) tc.requestRemote(e.path, e.size, e.mtime);
+            netDone = tc.netStats().made == 2;
+            nap(15);
+        }
+        const ThumbnailCache::NetStats st = tc.netStats();
+        check(netDone && st.localMade < kN && st.maxDecodes == 1, tag + "a listed local backlog: network cards get their turn, one decode at a time",
+              std::to_string(since(t0)).substr(0, 4) + " s, " + std::to_string(st.localMade) + " local made meanwhile, " + std::to_string(st.maxDecodes) + " at once");
+    }
+    fs::remove_all(dir, ec);
+    clearThumbDir();
+}
+
+// A server so slow that a thumbnail runs past its deadline: given up, tried again once after the retry
+// wait, then left alone until the file changes (deadline and retry shortened for the test).
+void thumbDeadlineTests() {
+    const std::string tag = "thumbs/deadline: ";
+    const Target& src = target(gTargets.front().id);
+    StallServer srv;
+    srv.http = true;
+    srv.file = (src.dir / "Long Clips" / "long 4k.mp4").string();
+    srv.stallAt = 1LL << 40;
+    srv.trickleBps = 100'000;
+    if (!check(fs::exists(srv.file) && srv.start(), tag + "a server that sends 100 kB/s starts")) return;
+    const std::string uri = "dav://127.0.0.1:" + std::to_string(srv.port) + "/slow 4k.mp4";
+    const long long size = static_cast<long long>(fs::file_size(srv.file));
+    clearThumbDir();
+    ThumbnailCache tc;
+    tc.setNetTimingForTest(2500, 1500);
+    auto askUntil = [&](long long mtime, double sec, const std::function<bool()>& done) {
+        const auto t0 = Clock::now();
+        while (since(t0) < sec && !done()) {
+            tc.requestRemote(uri, size, mtime, true);
+            nap(20);
+        }
+        return since(t0);
+    };
+    const double first = askUntil(1, 20, [&] { return tc.netStats().failed >= 1; });
+    ThumbnailCache::NetItem it;
+    tc.netItem(uri, it);
+    check(tc.netStats().failed == 1 && it.result == 3 && first < 8, tag + "a thumbnail past its deadline is given up (counted as failed)",
+          std::to_string(first).substr(0, 4) + " s, result " + std::to_string(it.result));
+    const double second = askUntil(1, 20, [&] { return tc.netStats().failed >= 2; });
+    check(tc.netStats().opened == 2 && second >= 1.0, tag + "it is tried again after the retry wait", std::to_string(tc.netStats().opened) + " opened");
+    askUntil(1, 5, [] { return false; });
+    check(tc.netStats().opened == 2, tag + "past the deadline twice at the same size and date: not tried again (5 s of asking)",
+          std::to_string(tc.netStats().opened) + " opened");
+    askUntil(2, 10, [&] { return tc.netStats().opened >= 3; });
+    check(tc.netStats().opened == 3, tag + "changed (other date): tried again", std::to_string(tc.netStats().opened) + " opened");
+    tc.setNetTimingForTest(30'000, 5 * 60'000);
+}
+
+// The disk cache: network thumbnails not shown for 30 days go, and all of them together stay under 1 GB
+// (the least recently shown go first); local ones keep their own rules. (Fake entries: sparse files.)
+void thumbDiskTests() {
+    const std::string tag = "thumbs/disk: ";
+    const Target& d = target("dav");
+    clearThumbDir();
+    std::vector<Browser::Entry> files;
+    {
+        Browser b;
+        for (const Browser::Entry& e : videoRows(b, d.root)) {
+            if (e.label == "plain.mp4") files.push_back(e);
+        }
+    }
+    if (!check(files.size() == 1, tag + "a network video listed")) return;
+    {
+        ThumbnailCache tc;
+        fetchThumbs(tc, files, 30);
+    }
+    std::string metaTemplate;
+    for (const auto& de : fs::directory_iterator(thumbDir())) {
+        if (de.path().extension() == ".meta") metaTemplate = readFile(de.path());
+    }
+    const std::string& uri = files[0].path;
+    if (!check(metaTemplate.size() > uri.size() && endsWith(metaTemplate, uri), tag + "a network thumbnail's record names its address")) return;
+    const std::string header = metaTemplate.substr(0, metaTemplate.size() - uri.size());
+    const fs::path td = thumbDir();
+    const auto now = fs::file_time_type::clock::now();
+    auto fake = [&](const std::string& name, const std::string& source, fs::file_time_type when) {
+        const fs::path rgba = td / (name + ".rgba");
+        std::ofstream(rgba).close();
+        fs::resize_file(rgba, static_cast<std::uintmax_t>(ThumbnailCache::kWidth) * ThumbnailCache::kHeight * 4);
+        std::ofstream(td / (name + ".meta"), std::ios::binary) << header << source;
+        fs::last_write_time(rgba, when);
+        fs::last_write_time(td / (name + ".meta"), when);
+    };
+    using namespace std::chrono_literals;
+    constexpr int kN = 3300;  // x 324 KiB: ~1.02 GiB
+    for (int i = 0; i < kN; ++i) fake("nt-cap-" + std::to_string(i), uri + "/" + std::to_string(i), now - std::chrono::minutes(kN - i));
+    fake("nt-old-net", uri + "/old", now - 40 * 24h);
+    fake("nt-old-local", (target("dav").dir / "plain.mp4").string(), now - 40 * 24h);
+    {
+        ThumbnailCache tc;  // (the worker prunes the cache once at its start)
+        const auto t0 = Clock::now();
+        while (since(t0) < 30 && fs::exists(td / "nt-cap-0.rgba")) nap(50);
+        nap(500);
+    }
+    std::uintmax_t netBytes = 0;
+    int caps = 0;
+    for (const auto& de : fs::directory_iterator(td)) {
+        const std::string n = de.path().filename().string();
+        if (n.rfind("nt-old-local", 0) == 0) continue;
+        if (de.path().extension() == ".rgba" || de.path().extension() == ".meta" || de.path().extension() == ".dir") netBytes += fs::file_size(de.path());
+        if (n.rfind("nt-cap-", 0) == 0 && de.path().extension() == ".rgba") ++caps;
+    }
+    check(!fs::exists(td / "nt-old-net.rgba") && !fs::exists(td / "nt-old-net.meta"), tag + "a network thumbnail not shown for 40 days is removed");
+    check(fs::exists(td / "nt-old-local.rgba"), tag + "a local one of the same age stays (its file is there)");
+    check(netBytes <= (1ull << 30) && !fs::exists(td / "nt-cap-0.rgba") && fs::exists(td / ("nt-cap-" + std::to_string(kN - 1) + ".rgba")) && caps > kN - 200,
+          tag + "network thumbnails over 1 GB: the least recently shown are removed down to 1 GB",
+          std::to_string(netBytes >> 20) + " MB left, " + std::to_string(caps) + " of " + std::to_string(kN) + " kept");
+    clearThumbDir();
+}
+
+// A folder card's note (which video it shows) older than a day is listed again: a folder's date does not
+// change when a file in it is replaced in place.
+void thumbFolderRelistTests() {
+    const std::string tag = "thumbs/folder note: ";
+    const Target& d = target("dav");
+    clearThumbDir();
+    Browser b;
+    navigate(b, d.root);
+    const std::vector<Browser::Entry> top = rows(b);
+    const Browser::Entry* folder = findRow(top, "Long Clips");
+    if (!check(folder != nullptr, tag + "Long Clips is listed")) return;
+    const Browser::Entry f = *folder;
+    auto card = [&](ThumbnailCache& tc) {
+        const auto t0 = Clock::now();
+        std::vector<uint8_t> px;
+        while (since(t0) < 30 && !tc.get(f.path, px)) {
+            tc.requestRemoteFolder(f.path, f.mtime, true);
+            nap(20);
+        }
+        return !px.empty();
+    };
+    {
+        ThumbnailCache tc;
+        check(card(tc) && tc.netStats().listed == 1, tag + "the folder card is made (one listing)");
+    }
+    fs::path note;
+    for (const auto& de : fs::directory_iterator(thumbDir())) {
+        if (de.path().extension() == ".dir") note = de.path();
+    }
+    std::vector<std::string> lines;
+    {
+        std::ifstream in(note);
+        std::string l;
+        while (std::getline(in, l)) lines.push_back(l);
+    }
+    if (!check(lines.size() == 4, tag + "the note holds the video, its size and date, and when it was listed", std::to_string(lines.size()) + " lines")) return;
+    {
+        ThumbnailCache tc;
+        check(card(tc) && tc.netStats().listed == 0, tag + "a note from today: no listing after a restart");
+    }
+    const long long now = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+    lines[3] = std::to_string(now - 2 * 24 * 3600);
+    {
+        std::ofstream out(note, std::ios::trunc);
+        for (const std::string& l : lines) out << l << "\n";
+    }
+    {
+        ThumbnailCache tc;
+        const bool made = card(tc);
+        const int listed = tc.netStats().listed;
+        check(made && listed == 1, tag + "a note listed 2 days ago: the folder is listed again", std::to_string(listed) + " listings");
+    }
+    clearThumbDir();
+}
+
+// Forwards TCP to a server and, once `holdAfter` bytes came back from it, stops passing anything on (a
+// link that stalls in the middle of a transfer).
+struct HoldProxy {
+    std::string toHost;
+    int toPort = 0;
+    int64_t holdAfter = 0;
+    int port = 0;
+    int lfd = -1;
+    std::atomic<bool> stop{false};
+    std::atomic<bool> held{false};
+    std::atomic<int64_t> back{0};
+    std::vector<std::thread> threads;
+    std::mutex mu;
+    std::vector<int> fds;
+    bool start() {
+        lfd = ::socket(AF_INET, SOCK_STREAM, 0);
+        sockaddr_in a{};
+        a.sin_family = AF_INET;
+        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        socklen_t len = sizeof(a);
+        if (lfd < 0 || ::bind(lfd, reinterpret_cast<sockaddr*>(&a), sizeof(a)) != 0 || ::listen(lfd, 8) != 0 ||
+            ::getsockname(lfd, reinterpret_cast<sockaddr*>(&a), &len) != 0) {
+            return false;
+        }
+        port = ntohs(a.sin_port);
+        threads.emplace_back([this] {
+            while (!stop.load()) {
+                pollfd p{lfd, POLLIN, 0};
+                if (::poll(&p, 1, 100) <= 0) continue;
+                const int c = ::accept(lfd, nullptr, nullptr);
+                if (c < 0) continue;
+                const int s = ::socket(AF_INET, SOCK_STREAM, 0);
+                sockaddr_in t{};
+                t.sin_family = AF_INET;
+                t.sin_port = htons(static_cast<uint16_t>(toPort));
+                ::inet_pton(AF_INET, toHost.c_str(), &t.sin_addr);
+                if (::connect(s, reinterpret_cast<sockaddr*>(&t), sizeof(t)) != 0) {
+                    ::close(c);
+                    ::close(s);
+                    continue;
+                }
+                std::lock_guard<std::mutex> lk(mu);
+                fds.push_back(c);
+                fds.push_back(s);
+                threads.emplace_back([this, c, s] { pump(c, s); });
+            }
+        });
+        return true;
+    }
+    void pump(int c, int s) {
+        char buf[16384];
+        while (!stop.load()) {
+            pollfd p[2] = {{c, POLLIN, 0}, {s, held.load() ? static_cast<short>(0) : static_cast<short>(POLLIN), 0}};
+            if (::poll(p, 2, 100) <= 0) continue;
+            if (p[0].revents & (POLLIN | POLLHUP | POLLERR)) {
+                const ssize_t n = ::recv(c, buf, sizeof(buf), 0);
+                if (n <= 0) return;
+                if (!held.load() && ::send(s, buf, static_cast<std::size_t>(n), MSG_NOSIGNAL) != n) return;
+            }
+            if (!held.load() && (p[1].revents & (POLLIN | POLLHUP | POLLERR))) {
+                const ssize_t n = ::recv(s, buf, sizeof(buf), 0);
+                if (n <= 0) return;
+                if (::send(c, buf, static_cast<std::size_t>(n), MSG_NOSIGNAL) != n) return;
+                if ((back += n) >= holdAfter && holdAfter > 0) held.store(true);
+            }
+        }
+    }
+    ~HoldProxy() {
+        stop.store(true);
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            for (int fd : fds) ::shutdown(fd, SHUT_RDWR);
+        }
+        for (std::thread& t : threads) t.join();
+        for (int fd : fds) ::close(fd);
+        if (lfd >= 0) ::close(lfd);
+    }
+};
+
+// The player quits while a thumbnail's read is stalled (the server stops sending): it does not wait for
+// curl's 30 s low-speed limit (WebDAV) or the SSH connection's 15 s per wait (SFTP).
+void thumbQuitTests(bool withSftp) {
+    const std::string tag = "thumbs/quit: ";
+    const Target& src = target(gTargets.front().id);
+    const fs::path k4 = src.dir / "Long Clips" / "long 4k.mp4";
+    clearThumbDir();
+    {
+        StallServer srv;
+        srv.http = true;
+        srv.file = k4.string();
+        srv.stallAt = 300'000;
+        if (check(fs::exists(k4) && srv.start(), tag + "a WebDAV server that stops after 300 kB starts")) {
+            auto tc = std::make_unique<ThumbnailCache>();
+            tc->requestRemote("dav://127.0.0.1:" + std::to_string(srv.port) + "/stall.mp4", static_cast<long long>(fs::file_size(k4)), 1, true);
+            const auto t0 = Clock::now();
+            while (srv.stalled.load() == 0 && since(t0) < 10) nap(10);
+            nap(500);
+            const auto t1 = Clock::now();
+            tc.reset();
+            const double took = since(t1);
+            check(srv.stalled.load() > 0 && took < 3, tag + "WebDAV: quitting while a thumbnail's read is stalled takes a second or two",
+                  std::to_string(took).substr(0, 5) + " s");
+        }
+    }
+    if (withSftp) {
+        const Target& s = target("sftp");
+        HoldProxy px;
+        px.toHost = s.host;
+        px.toPort = s.port;
+        px.holdAfter = 200'000;
+        if (check(px.start(), tag + "a TCP relay to the SFTP server that stalls after 200 kB starts")) {
+            SmbShare login = shareFor(s, C.pass, true);
+            login.host = "127.0.0.1";
+            login.port = px.port;
+            login.name = login.id = "127.0.0.1:" + std::to_string(px.port);
+            SmbCredentialsManager::instance().addOrUpdateShare(login);
+            // The served path: the target's address with the relay's host and port.
+            std::string path = s.base.substr(s.base.find('/', 7));
+            const std::string uri = "sftp://127.0.0.1:" + std::to_string(px.port) + path + "/Long Clips/long 4k.mp4";
+            auto tc = std::make_unique<ThumbnailCache>();
+            tc->requestRemote(uri, static_cast<long long>(fs::file_size(k4)), 1, true);
+            const auto t0 = Clock::now();
+            while (!px.held.load() && since(t0) < 15) nap(10);
+            nap(500);
+            const auto t1 = Clock::now();
+            tc.reset();
+            const double took = since(t1);
+            check(px.held.load() && took < 9, tag + "SFTP: quitting while a thumbnail's read is stalled takes seconds, not the connection's 15 s",
+                  std::to_string(took).substr(0, 5) + " s");
+            SmbCredentialsManager::instance().deleteShare("127.0.0.1", "", "sftp", px.port);
+        }
+    }
+    clearThumbDir();
 }
 
 // An SMB server that takes the connection and never answers: a thumbnail (or folder card) gives up after
@@ -2603,6 +3118,12 @@ int main(int argc, char** argv) {
         }
         thumbPlaybackTests();
         if (have("dav")) thumbStallTests();
+        if (have("dav")) thumbOpeningTests();
+        if (have("dav")) thumbLocalTests();
+        if (have("dav")) thumbDeadlineTests();
+        if (have("dav")) thumbDiskTests();
+        if (have("dav")) thumbFolderRelistTests();
+        if (have("dav")) thumbQuitTests(have("sftp"));
         thumbHungServerTests();
         if (have("dav")) thumbQueueTests(have("sftp"));
         for (const std::string& line : cost) info("thumbs/cost: " + line.substr(0, line.find(':')), line.substr(line.find(':') + 2));

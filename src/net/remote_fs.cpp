@@ -21,6 +21,7 @@
 
 #include <cerrno>
 #include <fcntl.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 #ifdef PIXELVR_HAVE_LIBSSH
@@ -34,6 +35,10 @@
 namespace pixelvr {
 
 const char* const kRemoteLoginError = "authentication failed (check the user name and password)";
+namespace {
+// What a WebDAV open or read ended by its `cancelled` says.
+const char* const kRemoteCancelled = "stopped";
+}  // namespace
 const char* const kRemotePermissionError = "access denied (no permission)";
 
 namespace {
@@ -135,6 +140,7 @@ constexpr int kSftpDepth = 24;
 constexpr size_t kSftpMaxRead = 128u << 10;
 constexpr int kSftpSmallDepth = 8;               // small reads (thumbnails): at most 8 x 64 KiB ahead
 constexpr size_t kSftpSmallRead = 64u << 10;
+constexpr long kSftpSmallReadTimeoutSec = 4;
 
 void sshInitOnce() {
     static std::once_flag once;
@@ -486,6 +492,13 @@ public:
     ~SftpFile() override {
         for (Req& r : queue_) sftp_aio_free(r.aio);
         queue_.clear();
+        // A small read that timed out: the connection's socket is shut first, so closing the file does not
+        // wait for the stalled server again (it is not kept for the next reader either). (Not
+        // ssh_disconnect: that frees the channel sftp_close still uses.)
+        if (broken_ && conn_) {
+            const socket_t fd = ssh_get_fd(conn_->session);
+            if (fd != SSH_INVALID_SOCKET) ::shutdown(fd, SHUT_RDWR);
+        }
         if (file_) sftp_close(file_);
         if (!poolKey_.empty() && conn_ && ssh_is_connected(conn_->session)) putIdleSmallConn(poolKey_, std::move(conn_));
     }
@@ -534,6 +547,12 @@ public:
         // a seek does not leave megabytes of requests to wait for.
         if (small_) chunkLen_ = std::min<size_t>(chunkLen_, kSftpSmallRead);
         depth_ = small_ ? 1 : kSftpDepth;
+        if (small_) {
+            // A small reader (a thumbnail) waits at most this long for a reply: a stalled server then holds
+            // its worker (and the player's exit) for seconds, not the connection's 15 s per wait.
+            const long readTimeout = kSftpSmallReadTimeoutSec;
+            ssh_options_set(conn_->session, SSH_OPTIONS_TIMEOUT, &readTimeout);
+        }
         buf_.resize(chunkLen_);
         scratch_.resize(chunkLen_);
         return true;
@@ -579,6 +598,10 @@ private:
     }
 
     bool fillChunk() {
+        if (broken_) {
+            failed_ = true;
+            return false;
+        }
         while (queue_.size() < static_cast<size_t>(depth_) && reqPos_ < size_) {
             const size_t want = static_cast<size_t>(std::min<int64_t>(static_cast<int64_t>(chunkLen_), size_ - reqPos_));
             sftp_aio aio = nullptr;
@@ -600,7 +623,15 @@ private:
         const ssize_t got = sftp_aio_wait_read(&front.aio, buf_.data(), buf_.size());
         if (got < 0) {
             failed_ = true;
-            drain();
+            // (A reply that timed out may still come: the connection is not kept for the next reader.)
+            poolKey_.clear();
+            if (small_) {
+                broken_ = true;  // (no more requests on it: what is still in flight may never answer)
+                for (Req& r : queue_) sftp_aio_free(r.aio);
+                queue_.clear();
+            } else {
+                drain();
+            }
             return false;
         }
         if (got == 0) return false;
@@ -628,6 +659,7 @@ private:
     size_t haveOff_ = 0;
     bool failed_ = false;
     bool small_ = false;
+    bool broken_ = false;     // a small read timed out: the connection is given up
     std::string poolKey_;     // given back to the small readers' pool at the end (when set)
     int depth_ = kSftpDepth;  // requests in flight at most
     int64_t fetched_ = 0;
@@ -940,8 +972,9 @@ bool davDelete(const RemoteUri& u, bool isDir, const std::atomic<bool>* stop, st
 
 class DavFile : public RemoteFile {
 public:
-    bool open(const RemoteUri& u, std::string& err, bool smallReads) {
+    bool open(const RemoteUri& u, std::string& err, bool smallReads, std::function<bool()> cancelled = {}) {
         small_ = smallReads;
+        cancelled_ = std::move(cancelled);
         rangeLen_ = small_ ? kDavSmallRange : kDavRange;
         curlInitOnce();
         uri_ = u;
@@ -953,8 +986,13 @@ public:
         }
         Collected col;
         davPrepare(curl_, uri_, cred_, uri_.path, col);
+        watchCancel();
         curl_easy_setopt(curl_, CURLOPT_NOBODY, 1L);
         CURLcode rc = curl_easy_perform(curl_);
+        if (rc == CURLE_ABORTED_BY_CALLBACK) {
+            err = kRemoteCancelled;
+            return false;
+        }
         long code = 0;
         curl_easy_getinfo(curl_, CURLINFO_RESPONSE_CODE, &code);
         curl_off_t len = -1;
@@ -970,6 +1008,10 @@ public:
             std::string e;
             int64_t total = -1;
             const bool got = fetch(0, 1, &total, &e);
+            if (!got && e == kRemoteCancelled) {
+                err = e;
+                return false;
+            }
             if (got && total >= 0) len = total;
             chunk_.clear();
             if (len < 0 && got) {
@@ -1015,7 +1057,14 @@ public:
             bool fetched = false;
             // A long transfer sees dropped connections now and then: back off and retry.
             for (int attempt = 0; attempt < 6 && !fetched; ++attempt) {
-                if (attempt > 0) std::this_thread::sleep_for(std::chrono::milliseconds(250 << attempt));
+                if (attempt > 0) {
+                    // (A small reader's caller may have given up meanwhile: no more tries then.)
+                    const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(250 << attempt);
+                    while (std::chrono::steady_clock::now() < until && !(cancelled_ && cancelled_())) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                    }
+                }
+                if (cancelled_ && cancelled_()) break;
                 fetched = fetch(pos_, want, nullptr, &e);
             }
             if (!fetched) return -1;
@@ -1040,9 +1089,14 @@ private:
         Collected col;
         col.limit = len;
         davPrepare(curl_, uri_, cred_, uri_.path, col);
+        watchCancel();
         const std::string range = std::to_string(from) + "-" + std::to_string(from + len - 1);
         curl_easy_setopt(curl_, CURLOPT_RANGE, range.c_str());
         const CURLcode rc = curl_easy_perform(curl_);
+        if (rc == CURLE_ABORTED_BY_CALLBACK) {
+            if (err) *err = kRemoteCancelled;
+            return false;
+        }
         long code = 0;
         curl_easy_getinfo(curl_, CURLINFO_RESPONSE_CODE, &code);
         if (!(rc == CURLE_OK || (rc == CURLE_WRITE_ERROR && col.received >= len)) ||
@@ -1060,6 +1114,20 @@ private:
         return true;
     }
 
+    // A small reader's request ends (about once a second curl asks, also while nothing arrives) once the
+    // caller gives up: the player quits, a video starts, the vault locks.
+    static int cancelCheck(void* ud, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
+        const auto* f = static_cast<const DavFile*>(ud);
+        return f->cancelled_ && f->cancelled_() ? 1 : 0;
+    }
+    void watchCancel() {
+        if (!cancelled_) return;
+        curl_easy_setopt(curl_, CURLOPT_XFERINFOFUNCTION, &DavFile::cancelCheck);
+        curl_easy_setopt(curl_, CURLOPT_XFERINFODATA, this);
+        curl_easy_setopt(curl_, CURLOPT_NOPROGRESS, 0L);
+    }
+
+    std::function<bool()> cancelled_;
     RemoteUri uri_;
     SmbShare cred_;
     std::string disposition_;
@@ -1079,7 +1147,8 @@ private:
 // ---------------------------------------------------------------- facade --
 namespace {
 bool listServer(const std::string& uri, std::vector<RemoteEntry>& out, std::string& err);
-std::unique_ptr<RemoteFile> openServer(const std::string& uri, std::string& err, bool smallReads);
+std::unique_ptr<RemoteFile> openServer(const std::string& uri, std::string& err, bool smallReads,
+                                       std::function<bool()> cancelled);
 
 // After an access: a success marks the login as working on that server; a refusal is a refused
 // login (remembered, so it is not sent again), unless that login already worked on the server:
@@ -1164,13 +1233,15 @@ bool remoteList(const std::string& uri, std::vector<RemoteEntry>& out, std::stri
     return ok;
 }
 
-std::unique_ptr<RemoteFile> remoteOpen(const std::string& uri, std::string& err, bool smallReads) {
+std::unique_ptr<RemoteFile> remoteOpen(const std::string& uri, std::string& err, bool smallReads,
+                                       std::function<bool()> cancelled) {
     SmbCredentialsManager& creds = SmbCredentialsManager::instance();
     if (creds.loginBlocked(uri)) {
         err = kRemoteLoginError;
         return nullptr;
     }
-    std::unique_ptr<RemoteFile> f = openServer(uri, err, smallReads);
+    std::unique_ptr<RemoteFile> f = openServer(uri, err, smallReads, std::move(cancelled));
+    if (!f && err == kRemoteCancelled) return nullptr;  // (stopped by the caller: says nothing about the login)
     noteAccess(uri, f != nullptr, err);
     return f;
 }
@@ -1208,6 +1279,7 @@ void waitEnd() {
     noteRead();
     gWaiting.fetch_sub(1);
 }
+int openStreams() { return std::max(0, gOpenStreams.load()); }
 bool busy() {
     if (gOpenStreams.load() <= 0) return false;
     // A read that has not come back (a slow or stalled link, a busy server) is buffering, however long ago
@@ -1273,7 +1345,8 @@ bool listServer(const std::string& uri, std::vector<RemoteEntry>& out, std::stri
 #endif
 }
 
-std::unique_ptr<RemoteFile> openServer(const std::string& uri, std::string& err, bool smallReads) {
+std::unique_ptr<RemoteFile> openServer(const std::string& uri, std::string& err, bool smallReads,
+                                       std::function<bool()> cancelled) {
     RemoteUri u;
     if (!parseRemoteUri(uri, u)) {
         err = "not a network address";
@@ -1283,6 +1356,7 @@ std::unique_ptr<RemoteFile> openServer(const std::string& uri, std::string& err,
 #ifdef PIXELVR_HAVE_LIBSSH
         auto f = std::make_unique<SftpFile>();
         // (Never a vault share's connection kept for later: it would outlive locking the vault.)
+        (void)cancelled;  // (libssh waits cannot be interrupted: small reads have a short timeout instead)
         if (!f->open(u, err, smallReads, smallReads && !SmbCredentialsManager::isVaultShareUri(uri))) return nullptr;
         return f;
 #else
@@ -1293,10 +1367,11 @@ std::unique_ptr<RemoteFile> openServer(const std::string& uri, std::string& err,
     }
 #ifdef PIXELVR_HAVE_CURL
     auto f = std::make_unique<DavFile>();
-    if (!f->open(u, err, smallReads)) return nullptr;
+    if (!f->open(u, err, smallReads, std::move(cancelled))) return nullptr;
     return f;
 #else
     (void)smallReads;
+    (void)cancelled;
     err = "WebDAV support not built";
     return nullptr;
 #endif

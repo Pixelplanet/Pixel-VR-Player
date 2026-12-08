@@ -50,6 +50,12 @@ mklong "$MEDIA/long-h264.mp4" 40 1280x720 -c:v libx264 -preset ultrafast -pix_fm
 mklong "$MEDIA/long-moovlast.mp4" 40 1280x720 -c:v libx264 -preset ultrafast -pix_fmt yuv420p -g 50 -b:v 3M -maxrate 4M -bufsize 6M -c:a aac -b:a 64k
 mklong "$MEDIA/long-hevc.mkv" 40 1280x720 -c:v libx265 -preset ultrafast -pix_fmt yuv420p -g 50 -b:v 2M -x265-params log-level=error -c:a aac -b:a 64k
 mklong "$MEDIA/long-4k.mp4" 20 3840x2160 -c:v libx264 -preset ultrafast -pix_fmt yuv420p -g 50 -b:v 20M -maxrate 25M -bufsize 40M -c:a aac -b:a 64k -movflags +faststart
+# The hevc clip remuxed through a pipe: an mkv without cues (no index) and without a duration in its
+# header, as a stream recorder writes it. Seeking in it means reading through it.
+if [[ ! -s "$MEDIA/long-nocues.mkv" ]]; then
+  ffmpeg -v error -y -i "$MEDIA/long-hevc.mkv" -map 0 -c copy -f matroska pipe:1 > "$MEDIA/long-nocues.mkv.tmp" &&
+    mv "$MEDIA/long-nocues.mkv.tmp" "$MEDIA/long-nocues.mkv"
+fi
 
 # --- the master tree -----------------------------------------------------------------------------
 rm -rf "$MASTER"
@@ -136,7 +142,10 @@ cp "$MEDIA/long-h264.mp4" "Long Clips/long h264.mp4"
 cp "$MEDIA/long-moovlast.mp4" "Long Clips/long moov at end.mp4"
 cp "$MEDIA/long-hevc.mkv" "Long Clips/long hevc.mkv"
 cp "$MEDIA/long-4k.mp4" "Long Clips/long 4k.mp4"
+mkdir -p "No Cues"
+cp "$MEDIA/long-nocues.mkv" "No Cues/no cues.mkv"
 when "Long Clips" "2017-01-01 09:00:00"
+when "No Cues" "2017-01-02 09:00:00"
 cp "$H264" "Thumb Change/change me.mp4"
 when "Thumb Change/change me.mp4" "2020-05-05 10:00:00"; when "Thumb Change" "2017-02-02 09:00:00"
 
@@ -201,6 +210,15 @@ printf 'fine\n' | "${NT_SUDO[@]}" tee "$HOSTILE/Folder/fine.txt" >/dev/null
 printf 'fine\n' | "${NT_SUDO[@]}" tee "$HOSTILE/fine.txt" >/dev/null
 printf 'evil\n' | "${NT_SUDO[@]}" tee "$HOSTILE/Folder/$(printf 'evil;\n!touch nt-pwned-marker #.txt')" >/dev/null
 printf 'evil\n' | "${NT_SUDO[@]}" tee "$HOSTILE/$(printf 'evil;\n!touch nt-pwned-marker #.txt')" >/dev/null
+# A '"' (smbclient has no escape for it): 'x" "nt-quote-marker' would make smbclient save the file "x"
+# as ./nt-quote-marker (a local name the server chose). A ';' name with a '!' in it, and a ';' name
+# whose path is longer than smbclient's 1024-byte stdin line, are refused too.
+printf 'quote target\n' | "${NT_SUDO[@]}" tee "$HOSTILE/x" >/dev/null
+printf 'quote\n' | "${NT_SUDO[@]}" tee "$HOSTILE/x\" \"nt-quote-marker" >/dev/null
+printf 'bang\n' | "${NT_SUDO[@]}" tee "$HOSTILE/semi;bang!.txt" >/dev/null
+LONGDIR="$HOSTILE/$(printf 'L%.0s' {1..200})/$(printf 'M%.0s' {1..200})/$(printf 'N%.0s' {1..200})/$(printf 'O%.0s' {1..200})/$(printf 'P%.0s' {1..200})"
+"${NT_SUDO[@]}" mkdir -p "$LONGDIR"
+printf 'long\n' | "${NT_SUDO[@]}" tee "$LONGDIR/long;name.txt" >/dev/null
 "${NT_SUDO[@]}" chmod -R a+rX "$HOSTILE"
 publish sftp
 publish dav nolinks   # (no symlinks over WebDAV)
