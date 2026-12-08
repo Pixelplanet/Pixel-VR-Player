@@ -106,6 +106,10 @@ private:
     std::string pendingDlName_;
     // Folder download waiting for its answer in the shared confirm dialog (action menu page 2).
     bool confirmFolderDl_ = false;
+    // The Delete question for an SMB folder: the folder is checked for links first (Browser::
+    // startDeleteCheck); the text follows the check each frame, Yes waits for it, closing cancels it.
+    bool confirmNetDelete_ = false;
+    std::string netDeleteLabel_;
     // The shared two-button dialog with any question: `onYes` runs when the first button is chosen.
     // Asked from another dialog, its Cancel (and B) goes back to that dialog.
     void askConfirm(const std::string& title, const std::string& text, const std::string& yesLabel,

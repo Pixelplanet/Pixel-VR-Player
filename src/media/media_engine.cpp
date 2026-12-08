@@ -512,6 +512,7 @@ bool listRemoteFolder(const std::string& uri, std::vector<RemoteEntry>& out, std
     }
     if (uri.rfind("smb://", 0) != 0) {
         const bool ok = remoteList(uri, out, err);
+        for (RemoteEntry& e : out) e.hidden = !e.name.empty() && e.name[0] == '.';  // (as the browser lists them)
         if (!ok && isRemoteLoginError(err)) err = loginErrorText(uri);
         if (!ok && isRemotePermissionError(err)) err = kNoPermissionText;
         return ok;
@@ -574,6 +575,7 @@ bool listRemoteFolder(const std::string& uri, std::vector<RemoteEntry>& out, std
         e.dir = S_ISDIR(st.st_mode);
         e.size = static_cast<uint64_t>(st.st_size);
         e.mtime = static_cast<int64_t>(st.st_mtime);
+        e.hidden = (fi->attrs & 0x2) != 0;  // FILE_ATTRIBUTE_HIDDEN: the server decides (as the browser)
         out.push_back(std::move(e));
     }
     {

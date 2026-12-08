@@ -10742,30 +10742,41 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
         } else if (actionMenu_.page == menupage::Confirm) {
             {
                 // The question, wrapped at words onto up to three lines (a long name no longer cuts it off).
+                // A text with paragraphs ('\n': the SMB folder delete's link notes) gets up to six lines
+                // in a smaller size, each paragraph starting on a line of its own.
                 const float maxW = (mHalfW - 0.06f) * 2.0f;
+                const std::string& text = actionMenu_.subtitle;
+                const bool paras = text.find('\n') != std::string::npos;
+                const float qsc = paras ? sc * 0.80f : sc;
+                const std::size_t maxLines = paras ? 6 : 3;
                 std::vector<std::string> lines;
                 std::string line, word;
-                const std::string& text = actionMenu_.subtitle;
                 for (std::size_t i = 0; i <= text.size(); ++i) {
-                    if (i < text.size() && text[i] != ' ') {
+                    const bool brk = i < text.size() && text[i] == '\n';
+                    if (i < text.size() && text[i] != ' ' && !brk) {
                         word += text[i];
                         continue;
                     }
-                    if (word.empty()) continue;
-                    const std::string trial = line.empty() ? word : line + " " + word;
-                    if (!line.empty() && measureString(sc, trial) > maxW && lines.size() < 2) {
-                        lines.push_back(line);
-                        line = word;
-                    } else {
-                        line = trial;
+                    if (!word.empty()) {
+                        const std::string trial = line.empty() ? word : line + " " + word;
+                        if (!line.empty() && measureString(qsc, trial) > maxW && lines.size() + 1 < maxLines) {
+                            lines.push_back(line);
+                            line = word;
+                        } else {
+                            line = trial;
+                        }
+                        word.clear();
                     }
-                    word.clear();
+                    if (brk && !line.empty() && lines.size() + 1 < maxLines) {
+                        lines.push_back(line);
+                        line.clear();
+                    }
                 }
                 if (!line.empty()) lines.push_back(line);
-                const float lh = 0.046f;
-                const float top = 0.040f + 0.5f * lh * static_cast<float>(lines.size() - 1);
+                const float lh = paras ? 0.036f : 0.046f;
+                const float top = (paras ? 0.050f : 0.040f) + 0.5f * lh * static_cast<float>(lines.size() - 1);
                 for (std::size_t i = 0; i < lines.size(); ++i) {
-                    drawFitCentered(0.0f, top - lh * static_cast<float>(i), maxW, sc, themeTextCol, lines[i]);
+                    drawFitCentered(0.0f, top - lh * static_cast<float>(i), maxW, qsc, themeTextCol, lines[i]);
                 }
             }
             {

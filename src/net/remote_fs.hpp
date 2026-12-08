@@ -20,6 +20,9 @@ struct RemoteEntry {
     bool dir = false;
     uint64_t size = 0;
     int64_t mtime = 0;
+    // Not to be shown: SMB (listRemoteFolder) when the server marks it hidden; SFTP / WebDAV a name
+    // starting with '.' (set by listRemoteFolder; remoteList leaves it false).
+    bool hidden = false;
 };
 
 // Sequential reader with random access. Calls block; one thread at a time.

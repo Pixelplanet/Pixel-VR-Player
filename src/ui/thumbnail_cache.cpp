@@ -1487,7 +1487,7 @@ void ThumbnailCache::handleRemoteFolder(const std::string& uri, long long mtime)
         while (!base.empty() && base.back() == '/') base.pop_back();
         long long best = -1;
         for (const RemoteEntry& e : list) {
-            if (e.dir || e.name.empty() || e.name[0] == '.' || !isPlayableFile(e.name) || isAudioFile(e.name)) continue;
+            if (e.dir || e.name.empty() || e.hidden || !isPlayableFile(e.name) || isAudioFile(e.name)) continue;
             if (static_cast<long long>(e.size) > best) {
                 best = static_cast<long long>(e.size);
                 video = base + "/" + e.name;

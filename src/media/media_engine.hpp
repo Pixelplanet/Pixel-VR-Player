@@ -29,6 +29,7 @@ struct RemoteEntry;
 // with sizes and dates, under the same login rules. False on failure (`err` says why). For background
 // work: a short SMB timeout, and `cancelled` (optional) is asked before it starts and between entries;
 // then it ends with err == kRemoteListCancelled.
+// Hidden entries are marked (RemoteEntry::hidden: SMB by the server's hidden attribute, else a leading dot), not left out.
 inline constexpr const char* kRemoteListCancelled = "cancelled";
 bool listRemoteFolder(const std::string& uri, std::vector<RemoteEntry>& out, std::string& err,
                       const std::function<bool()>& cancelled = {});

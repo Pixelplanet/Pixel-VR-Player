@@ -27,12 +27,37 @@ struct SmbLinkScan {
     int linksByAttr = 0;    //   (reparse attribute)
     int linksByInode = 0;   //   (same folder id as another folder, same content)
     int maybeLinks = 0;     // files with the same id, size and date as another file: a hard link or a link
+    // Addresses (as the walk built them: folder + "/" + name) of the certain links, and what a delete
+    // must leave in place: those links, plus a folder inside the walked one that a link shares its id
+    // with (which of the two names is the link cannot be told; one of them points at the other).
+    std::vector<std::string> linkPaths;
+    std::vector<std::string> fileLinkPaths;  // of linkPaths: the ones that are files (reparse attribute)
+    std::vector<std::string> keepPaths;
 };
 // Walks `uri` (smb://host/share/folder) the way the delete does (depth limit 24, SMB lock held per
 // folder, never across the walk) and counts links. Blocks; call it from a worker thread. `stop` ends it.
 // `maxItems` > 0 ends the walk with an error after that many entries (a loop the server hides from the
 // ids would otherwise run to the depth limit through every branch).
-SmbLinkScan smbScanLinks(const std::string& uri, const std::atomic<bool>& stop, int maxItems = 0);
+// `progress` (optional) counts the entries seen so far, for a "checking" display.
+SmbLinkScan smbScanLinks(const std::string& uri, const std::atomic<bool>& stop, int maxItems = 0,
+                         std::atomic<int>* progress = nullptr);
+
+// What the confirmation of a network delete says (see Browser::startDeleteCheck). `check` is the
+// finished check of an SMB folder, or null (files, SFTP, WebDAV, no check). Paragraphs are separated
+// by '\n'.
+struct DeleteCheckResult {
+    std::string uri;
+    bool ok = false;          // the walk finished (else `error`; a failed check does not block the delete)
+    std::string error;
+    int items = 0;            // entries inside the folder (all levels)
+    int keptLinks = 0;        // certain links the delete leaves (not counting ones inside another kept one)
+    int keptLinkDirs = 0;     //   of which links to folders
+    int keptTargets = 0;      // folders inside that a kept link points to (kept with it)
+    std::vector<std::string> keepPaths;
+};
+std::string networkDeleteQuestion(const std::string& label, bool isDir, bool isSmb, const DeleteCheckResult* check);
+// The line every SMB folder delete question carries.
+extern const char* const kSmbLinkWarning;
 
 // A navigable file browser over local storage and SMB network shares. Pure model
 // (no rendering): the app drives selection/navigation and the renderer draws the
@@ -128,6 +153,17 @@ public:
     // slow. False with `why` when it can't start (one at a time; not a download's source).
     bool startRemoteDelete(const Entry& e, std::string& why);
     bool remoteDeleteActive() const { return rdActive_.load(); }
+    // An SMB folder: before the question, it is walked for server-side links (smbScanLinks) on a thread
+    // of its own; the delete then leaves the links found (and so their folders). The same guards as
+    // startRemoteDelete. deleteCheckState(): 0 none, 1 checking, 2 done (deleteCheckResult() filled).
+    // cancelDeleteCheck() stops the walk (it ends after the request it is on) and forgets it.
+    static bool needsDeleteCheck(const Entry& e);
+    bool startDeleteCheck(const Entry& e, std::string& why);
+    int deleteCheckState();
+    int deleteCheckProgress() const { return dcProgress_.load(); }
+    bool deleteCheckRunning() const { return dcRunning_.load(); }  // (also a cancelled one, until its walk ends)
+    const DeleteCheckResult& deleteCheckResult() const { return dcResult_; }
+    void cancelDeleteCheck();
     // A finished network delete, once: what to tell the user, whether it worked, and whether that
     // text is private (a vault share: the notice goes when the vault locks).
     bool takeRemoteDeleteResult(std::string& message, bool& ok, bool& priv);
@@ -448,6 +484,20 @@ private:
     bool rdResultOk_ = false;
     bool rdResultPriv_ = false;
     std::string rdResult_;
+    std::vector<std::string> rdKeep_;  // (SMB) left by the delete: links found by the check
+    int rdKeptLinks_ = 0;              //   how many of them (for the result)
+    int rdKeptSeen_ = 0;               // kept entries the delete met (written by the thread before rdDone_)
+    // The check before an SMB folder delete (background).
+    std::thread dcThread_;
+    std::atomic<bool> dcRunning_{false};  // the thread has not ended yet (also after a cancel)
+    std::atomic<bool> dcAbort_{false};
+    std::atomic<int> dcProgress_{0};
+    std::string dcUri_;                   // the folder being checked ("" = none / cancelled)
+    bool dcHave_ = false;                 // dcResult_ is for dcUri_
+    std::mutex dcMutex_;
+    DeleteCheckResult dcPending_;         // written by the thread, taken in deleteCheckState()
+    bool dcPendingSet_ = false;
+    DeleteCheckResult dcResult_;
     double dlSpeed_ = 0.0;             // EMA bytes/sec for the status readout
     long long speedBytes_ = 0;
     std::chrono::steady_clock::time_point speedTime_{};

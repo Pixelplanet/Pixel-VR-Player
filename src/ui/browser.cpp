@@ -96,6 +96,9 @@ std::string smb_delete_error(int err) {
     if (err == ENOTEMPTY || err == EEXIST) return "the folder is not empty";
     if (err == EBUSY || err == ETXTBSY) return "it is in use";
     if (err == ENOENT) return "it is no longer there";
+    // A folder that was listed but is "not a directory" when removed: a link the server follows for
+    // listings but will not remove (Samba with wide links pointing out of the share).
+    if (err == ENOTDIR) return "a link on the server could not be removed";
     return err != 0 ? std::string(std::strerror(err)) : std::string("the server refused it");
 }
 
@@ -103,7 +106,16 @@ std::string smb_delete_error(int err) {
 // not go). The SMB lock is held per directory read and per delete, never across the tree: the media
 // prefetch thread uses libsmbclient too, and a big folder would stall playback. Something already
 // gone inside the folder counts as deleted. The caller has run ensure_smb().
-bool smb_delete_tree(const std::string& uri, bool isDir, int depth, const std::atomic<bool>& stop, std::string& err) {
+// What an SMB folder delete leaves in place (links its check found): addresses as smbScanLinks built them.
+struct SmbDeleteKeep {
+    std::set<std::string> paths;
+    int seen = 0;  // kept entries the delete met
+};
+
+// `keep` (optional): entries never entered or deleted; a folder holding one is left too (`left` set for
+// the caller, no rmdir: it could not go anyway).
+bool smb_delete_tree(const std::string& uri, bool isDir, int depth, const std::atomic<bool>& stop, std::string& err,
+                     SmbDeleteKeep* keep = nullptr, bool* left = nullptr) {
     if (stop.load()) {
         err = "stopped";
         return false;
@@ -144,8 +156,20 @@ bool smb_delete_tree(const std::string& uri, bool isDir, int depth, const std::a
         }
         smbc_closedir(dh);
     }
+    bool kept = false;
     for (const auto& c : children) {
-        if (!smb_delete_tree(c.first, c.second, depth + 1, stop, err)) return false;
+        if (keep != nullptr && keep->paths.count(c.first) != 0) {
+            ++keep->seen;
+            kept = true;
+            continue;
+        }
+        bool childLeft = false;
+        if (!smb_delete_tree(c.first, c.second, depth + 1, stop, err, keep, &childLeft)) return false;
+        kept = kept || childLeft;
+    }
+    if (kept) {
+        if (left != nullptr) *left = true;
+        return true;
     }
     std::lock_guard<std::mutex> smb(smbGlobalLock());
     errno = 0;
@@ -166,6 +190,15 @@ struct PlusEntry {
 };
 
 constexpr uint16_t kAttrReparsePoint = 0x400;  // FILE_ATTRIBUTE_REPARSE_POINT
+constexpr uint16_t kAttrHidden = 0x2;           // FILE_ATTRIBUTE_HIDDEN
+
+// "smb://host/share[/...]": a folder inside a share (not the network, a workgroup or a server).
+bool smb_in_share(std::string uri) {
+    while (!uri.empty() && uri.back() == '/') uri.pop_back();
+    if (uri.rfind("smb://", 0) != 0) return false;
+    const std::size_t slash = uri.find('/', 6);
+    return slash != std::string::npos && slash + 1 < uri.size();
+}
 
 // One folder's entries (no "." / ".."), the SMB lock held for the whole read. False + errno on failure.
 bool smb_list_plus(const std::string& base, std::vector<PlusEntry>& out, int& err) {
@@ -213,6 +246,8 @@ struct LinkWalk {
     SmbLinkScan r;
     const std::atomic<bool>& stop;
     int maxItems = 0;
+    std::atomic<int>* progress = nullptr;
+    std::string root;  // the walked folder (no trailing '/')
     std::map<uint64_t, std::string> dirs;  // folder id -> address (walked folders, ancestors, the parent's folders)
     struct FileId { uint64_t size; int64_t mtime; };
     std::map<uint64_t, FileId> files;      // file id -> what it looked like
@@ -230,10 +265,14 @@ struct LinkWalk {
             if (stop.load()) { r.stopped = true; return fail("stopped"); }
             if (maxItems > 0 && ++r.items > maxItems) return fail("too many entries");
             if (maxItems <= 0) ++r.items;
+            if (progress != nullptr) progress->store(r.items);
             const std::string child = base + "/" + en.name;
             if (en.attrs & kAttrReparsePoint) {  // what a Windows server says about a symlink / junction
                 ++r.links;
                 ++r.linksByAttr;
+                r.linkPaths.push_back(child);
+                if (!en.dir) r.fileLinkPaths.push_back(child);
+                r.keepPaths.push_back(child);
                 continue;
             }
             if (en.dir) {
@@ -244,9 +283,18 @@ struct LinkWalk {
                     // way down is a loop). Confirmed by its content: other file systems under one share
                     // (btrfs / ZFS volumes) can repeat an id.
                     if (seen != dirs.end()) {
+                        if (stop.load()) { r.stopped = true; return fail("stopped"); }
                         if (smb_same_names(seen->second, child)) {
                             ++r.links;
                             ++r.linksByInode;
+                            r.linkPaths.push_back(child);
+                            r.keepPaths.push_back(child);
+                            // The other name inside this folder (not one of the link's own folders above
+                            // it, a loop): either could be the link, so both stay.
+                            const std::string& other = seen->second;
+                            const bool inside = other.size() > root.size() && other.compare(0, root.size() + 1, root + "/") == 0;
+                            const bool above = child.compare(0, other.size() + 1, other + "/") == 0;
+                            if (inside && !above) r.keepPaths.push_back(other);
                             continue;
                         }
                     } else {
@@ -643,15 +691,47 @@ void Browser::scanSmbInto(const std::string& uri, ScanResult& out) {
             return;
         }
         errno = 0;
-        const int dh = smbc_opendir(smbUrl(uri).c_str());
+        int dh = smbc_opendir(smbUrl(uri).c_str());
         openErr = dh < 0 ? errno : 0;
         if (dh >= 0) {
             browsed = true;
             if (uri != "smb://") creds.noteLoginWorked(uri);
+            // Inside a share: names with their size, date and DOS attributes in one pass (no request per
+            // entry). Hidden is what the server says (FILE_ATTRIBUTE_HIDDEN: Samba's "hide dot files",
+            // the default, and "hide files"; Windows' hidden flag); a dot-file the server shows is listed.
+            if (smb_in_share(uri)) {
+                std::string base = uri;
+                while (!base.empty() && base.back() == '/') base.pop_back();
+                for (;;) {
+                    struct stat st;
+                    std::memset(&st, 0, sizeof st);
+                    const struct libsmb_file_info* fi = smbc_readdirplus2(dh, &st);
+                    if (fi == nullptr) break;
+                    if (fi->name == nullptr) continue;
+                    const std::string name = fi->name;
+                    if (name.empty() || name == "." || name == "..") continue;
+                    if (fi->attrs & kAttrHidden) continue;
+                    const std::string child = base + "/" + name;
+                    if ((fi->attrs & 0x10) != 0 || S_ISDIR(st.st_mode)) {
+                        Entry d{name + "/", child, true, false, false, false};
+                        d.mtime = static_cast<long long>(st.st_mtime);
+                        d.inShare = true;
+                        dirs.push_back(std::move(d));
+                    } else {
+                        const long long sz = static_cast<long long>(fi->size);
+                        Entry f{name, child, false, is_video(name), false, false, format_size(sz), sz, "",
+                                static_cast<long long>(st.st_mtime)};
+                        f.inShare = true;
+                        files.push_back(std::move(f));
+                    }
+                }
+                smbc_closedir(dh);
+                dh = -1;
+            }
             struct smbc_dirent* de = nullptr;
-            while ((de = smbc_readdir(dh)) != nullptr) {
+            while (dh >= 0 && (de = smbc_readdir(dh)) != nullptr) {
                 const std::string name = de->name;
-                if (name.empty() || name[0] == '.') continue;  // ".", ".." and hidden files (as local / SFTP / WebDAV)
+                if (name.empty() || name[0] == '.') continue;  // ".", ".." (workgroups, servers, shares)
                 if (name.back() == '$') continue;  // hidden admin shares
                 std::string child = uri;
                 if (child.empty() || child.back() != '/') child += '/';
@@ -691,7 +771,7 @@ void Browser::scanSmbInto(const std::string& uri, ScanResult& out) {
                         break;
                 }
             }
-            smbc_closedir(dh);
+            if (dh >= 0) smbc_closedir(dh);
         }
     }
 
@@ -1381,6 +1461,154 @@ bool Browser::isRemoteDeleteTarget(const Entry& e) const {
     return true;
 }
 
+const char* const kSmbLinkWarning = "Links on the server can't always be detected: what they point to is deleted too.";
+
+namespace {
+std::string with_thousands(long long n) {
+    std::string d = std::to_string(n < 0 ? -n : n);
+    for (int i = static_cast<int>(d.size()) - 3; i > 0; i -= 3) d.insert(static_cast<std::size_t>(i), ",");
+    return n < 0 ? "-" + d : d;
+}
+bool under_any_other(const std::string& p, const std::vector<std::string>& all) {
+    for (const std::string& o : all) {
+        if (o != p && p.size() > o.size() && p.compare(0, o.size() + 1, o + "/") == 0) return true;
+    }
+    return false;
+}
+constexpr int kDeleteCheckMaxItems = 100000;  // (a loop no id gives away, SMB1: ends the walk)
+}  // namespace
+
+std::string networkDeleteQuestion(const std::string& label, bool isDir, bool isSmb, const DeleteCheckResult* check) {
+    const std::string q = "\"" + label + "\"";
+    if (!isDir) return q + " is deleted permanently.";
+    if (!isSmb) return q + " and everything in it are deleted permanently.";
+    std::string t;
+    if (check != nullptr && check->ok) {
+        t = check->items == 0 ? q + " (empty) is deleted permanently."
+                              : q + " and " + with_thousands(check->items) + (check->items == 1 ? " item" : " items") +
+                                    " in it are deleted permanently.";
+    } else {
+        t = q + " and everything in it are deleted permanently.";
+        if (check != nullptr) t += " It could not be checked for links (" + check->error + ").";
+    }
+    if (check != nullptr && check->ok && check->keptLinks > 0) {
+        const int n = check->keptLinks;
+        const bool one = n == 1;
+        const int files = n - check->keptLinkDirs;
+        const std::string what = files == 0 ? (one ? "another folder" : "other folders")
+                                 : check->keptLinkDirs == 0 ? (one ? "another file" : "other files")
+                                                            : "other folders or files";
+        t += "\nThis folder contains " + with_thousands(n) + (one ? " link to " : " links to ") + what + "." +
+             (one ? " It is kept, so what it points to is not deleted." : " They are kept, so what they point to is not deleted.");
+    }
+    t += "\n";
+    t += kSmbLinkWarning;
+    return t;
+}
+
+bool Browser::needsDeleteCheck(const Entry& e) {
+    return e.isDir && !e.path.empty() && e.path.rfind("smb://", 0) == 0;
+}
+
+// The guards every network delete (and its check) passes. False with `why`.
+static bool remote_delete_blocked_by_download(const std::vector<Browser::DownloadJob>& jobs, const Browser::Entry& e) {
+    // A running or queued download reads it (or the folder it is in): it would fail halfway.
+    for (const Browser::DownloadJob& j : jobs) {
+        if ((j.state == 0 || j.state == 4) && !j.uri.empty() &&
+            (pathUnder(j.uri, e.path) || (j.isDir && pathUnder(e.path, j.uri)))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool Browser::startDeleteCheck(const Entry& e, std::string& why) {
+    if (!isRemoteDeleteTarget(e) || !needsDeleteCheck(e)) {
+        why = "This can't be deleted";
+        return false;
+    }
+    if (rdActive_.load()) {
+        why = "Wait until the other delete has finished";
+        return false;
+    }
+    if (remote_delete_blocked_by_download(dlJobs_, e)) {
+        why = "It is being downloaded: stop the download first";
+        return false;
+    }
+    // As the delete: nothing is sent with a login known to be missing or refused there.
+    const SmbCredentialsManager& creds = SmbCredentialsManager::instance();
+    if (creds.loginMissing(e.path) || creds.loginRefused(e.path)) {
+        why = "Sign in to the share first";
+        return false;
+    }
+    if (dcRunning_.load()) {
+        if (dcUri_ == e.path) return true;  // (already checking it)
+        // Another folder's check, or a cancelled one still on its last request.
+        why = dcUri_.empty() ? "Wait a moment: the last check is still stopping" : "Wait until the other folder has been checked";
+        return false;
+    }
+    if (dcThread_.joinable()) dcThread_.join();
+    dcUri_ = e.path;
+    dcHave_ = false;
+    {
+        std::lock_guard<std::mutex> lk(dcMutex_);
+        dcPendingSet_ = false;
+    }
+    dcAbort_.store(false);
+    dcProgress_.store(0);
+    dcRunning_.store(true);
+    PIXELVR_LOG_INFO("Network delete: checking %s for links", log::shown(VaultManager::forLog(e.path)).c_str());
+    const std::string uri = e.path;
+    dcThread_ = std::thread([this, uri] {
+        const SmbLinkScan r = smbScanLinks(uri, dcAbort_, kDeleteCheckMaxItems, &dcProgress_);
+        DeleteCheckResult c;
+        c.uri = uri;
+        c.ok = r.ok;
+        c.error = r.error;
+        c.items = r.items;
+        c.keepPaths = r.keepPaths;
+        for (const std::string& k : r.keepPaths) {
+            if (under_any_other(k, r.keepPaths)) continue;  // (left with the one it is in)
+            if (std::find(r.linkPaths.begin(), r.linkPaths.end(), k) != r.linkPaths.end()) {
+                ++c.keptLinks;
+                if (std::find(r.fileLinkPaths.begin(), r.fileLinkPaths.end(), k) == r.fileLinkPaths.end()) ++c.keptLinkDirs;
+            } else {
+                ++c.keptTargets;
+            }
+        }
+        PIXELVR_LOG_INFO("Network delete check: %s, %d items, %d links (%d maybe)", r.ok ? "done" : (r.stopped ? "stopped" : "failed"),
+                         r.items, r.links, r.maybeLinks);
+        {
+            std::lock_guard<std::mutex> lk(dcMutex_);
+            dcPending_ = std::move(c);
+            dcPendingSet_ = true;
+        }
+        dcRunning_.store(false);
+    });
+    return true;
+}
+
+int Browser::deleteCheckState() {
+    if (dcUri_.empty()) return 0;
+    if (!dcHave_) {
+        std::lock_guard<std::mutex> lk(dcMutex_);
+        if (dcPendingSet_ && dcPending_.uri == dcUri_) {
+            dcResult_ = std::move(dcPending_);
+            dcPendingSet_ = false;
+            dcHave_ = true;
+        }
+    }
+    return dcHave_ ? 2 : 1;
+}
+
+void Browser::cancelDeleteCheck() {
+    if (dcUri_.empty()) return;
+    if (!dcHave_) PIXELVR_LOG_INFO("Network delete check: cancelled");
+    dcAbort_.store(true);  // (joined once it has ended: poll(), the next check, the destructor)
+    dcUri_.clear();
+    dcHave_ = false;
+}
+
 bool Browser::startRemoteDelete(const Entry& e, std::string& why) {
     if (!isRemoteDeleteTarget(e)) {
         why = "This can't be deleted";
@@ -1390,15 +1618,26 @@ bool Browser::startRemoteDelete(const Entry& e, std::string& why) {
         why = "Wait until the other delete has finished";
         return false;
     }
-    // A running or queued download reads it (or the folder it is in): it would fail halfway.
-    for (const DownloadJob& j : dlJobs_) {
-        if ((j.state == 0 || j.state == 4) && !j.uri.empty() &&
-            (pathUnder(j.uri, e.path) || (j.isDir && pathUnder(e.path, j.uri)))) {
-            why = "It is being downloaded: stop the download first";
-            return false;
-        }
+    if (remote_delete_blocked_by_download(dlJobs_, e)) {
+        why = "It is being downloaded: stop the download first";
+        return false;
+    }
+    if (dcRunning_.load() && dcUri_ == e.path) {
+        why = "Wait until the folder has been checked";
+        return false;
     }
     if (rdThread_.joinable()) rdThread_.join();  // (ended: poll() has taken its result)
+    // The check of this folder (SMB): its links stay.
+    rdKeep_.clear();
+    rdKeptLinks_ = 0;
+    if (deleteCheckState() == 2 && dcResult_.uri == e.path && dcResult_.ok) {
+        rdKeep_ = dcResult_.keepPaths;
+        rdKeptLinks_ = dcResult_.keptLinks;
+    }
+    if (dcUri_ == e.path) {
+        dcUri_.clear();
+        dcHave_ = false;
+    }
     rdUri_ = e.path;
     rdName_ = e.label;
     while (!rdName_.empty() && rdName_.back() == '/') rdName_.pop_back();
@@ -1407,6 +1646,7 @@ bool Browser::startRemoteDelete(const Entry& e, std::string& why) {
         std::lock_guard<std::mutex> lk(rdMutex_);
         rdOk_ = false;
         rdError_.clear();
+        rdKeptSeen_ = 0;
     }
     rdHasResult_ = false;
     rdDone_.store(false);
@@ -1415,9 +1655,11 @@ bool Browser::startRemoteDelete(const Entry& e, std::string& why) {
     PIXELVR_LOG_INFO("Network delete: %s (%s)", log::shown(VaultManager::forLog(e.path)).c_str(), e.isDir ? "folder" : "file");
     const std::string uri = e.path;
     const bool isDir = e.isDir;
-    rdThread_ = std::thread([this, uri, isDir] {
+    if (!rdKeep_.empty()) PIXELVR_LOG_INFO("Network delete: %d links are left in place", rdKeptLinks_);
+    rdThread_ = std::thread([this, uri, isDir, keepList = rdKeep_] {
         std::string err;
         bool ok = false;
+        int keptSeen = 0;
         if (isRemoteFsPath(uri)) {
             ok = remoteDelete(uri, isDir, err, &rdAbort_);
         } else {
@@ -1436,8 +1678,14 @@ bool Browser::startRemoteDelete(const Entry& e, std::string& why) {
                 std::lock_guard<std::mutex> smb(smbGlobalLock());
                 ready = ensure_smb();
             }
-            if (ready) ok = smb_delete_tree(uri, isDir, 0, rdAbort_, err);
-            else err = "SMB unavailable";
+            if (ready) {
+                SmbDeleteKeep keep;
+                keep.paths.insert(keepList.begin(), keepList.end());
+                ok = smb_delete_tree(uri, isDir, 0, rdAbort_, err, keep.paths.empty() ? nullptr : &keep);
+                keptSeen = keep.seen;
+            } else {
+                err = "SMB unavailable";
+            }
 #else
             err = "SMB support not built";
 #endif
@@ -1446,6 +1694,7 @@ bool Browser::startRemoteDelete(const Entry& e, std::string& why) {
             std::lock_guard<std::mutex> lk(rdMutex_);
             rdOk_ = ok;
             rdError_ = err;
+            rdKeptSeen_ = keptSeen;
         }
         rdDone_.store(true);
     });
@@ -1738,6 +1987,8 @@ Browser::~Browser() {
     if (measureThread_.joinable()) measureThread_.join();
     rdAbort_.store(true);  // a network delete stops after the item it is on
     if (rdThread_.joinable()) rdThread_.join();
+    dcAbort_.store(true);  // as the check before one
+    if (dcThread_.joinable()) dcThread_.join();
 }
 
 void Browser::startDownload(const std::string& uri, const std::string& nameIn,
@@ -2838,21 +3089,29 @@ void Browser::applyPendingRename() {
 
 Browser::Result Browser::poll(std::string& playPath) {
     applyPendingRename();
+    if (dcThread_.joinable() && !dcRunning_.load()) dcThread_.join();  // (a check that has ended)
     // A network delete ended: its message for the app (takeRemoteDeleteResult), and the folder read
     // again while it is still shown (also after a failure: part of a folder may be gone).
     if (rdDone_.exchange(false)) {
         if (rdThread_.joinable()) rdThread_.join();
         bool ok = false;
         std::string err;
+        int keptSeen = 0;
         {
             std::lock_guard<std::mutex> lk(rdMutex_);
             ok = rdOk_;
             err = rdError_;
+            keptSeen = rdKeptSeen_;
         }
         const bool priv = VaultManager::isPrivatePath(rdUri_);
         PIXELVR_LOG_INFO("Network delete %s: %s%s%s", ok ? "done" : "failed", log::shown(VaultManager::forLog(rdUri_)).c_str(),
                          ok ? "" : ": ", ok ? "" : log::shown(priv ? "(private)" : err).c_str());
         rdResult_ = ok ? "Deleted \"" + rdName_ + "\"" : "Could not delete \"" + rdName_ + "\": " + err;
+        if (ok && keptSeen > 0 && rdKeptLinks_ > 0) {
+            // (The links found by the check are still there, and a folder inside that one of them shares its id with.)
+            rdResult_ = "Deleted, except " + with_thousands(rdKeptLinks_) + (rdKeptLinks_ == 1 ? " link" : " links") + " (kept)";
+            PIXELVR_LOG_INFO("Network delete: %d links kept", rdKeptLinks_);
+        }
         rdResultOk_ = ok;
         rdResultPriv_ = priv;
         // (The vault locked meanwhile: a vault share's name is not shown any more.)
@@ -3141,7 +3400,7 @@ std::string Browser::downloadText() const {
 }
 
 
-SmbLinkScan smbScanLinks(const std::string& uri, const std::atomic<bool>& stop, int maxItems) {
+SmbLinkScan smbScanLinks(const std::string& uri, const std::atomic<bool>& stop, int maxItems, std::atomic<int>* progress) {
 #ifdef PIXELVR_HAVE_SMB
     {
         std::lock_guard<std::mutex> smb(smbGlobalLock());
@@ -3155,6 +3414,8 @@ SmbLinkScan smbScanLinks(const std::string& uri, const std::atomic<bool>& stop, 
     while (!root.empty() && root.back() == '/') root.pop_back();
     LinkWalk w(stop);
     w.maxItems = maxItems;
+    w.progress = progress;
+    w.root = root;
     // The folder itself, its parent and the parent's folders and files: a link inside the folder that
     // points at one of them shows the same id as the entry it points at.
     auto idOf = [](const std::string& u) -> uint64_t {
@@ -3185,6 +3446,7 @@ SmbLinkScan smbScanLinks(const std::string& uri, const std::atomic<bool>& stop, 
     (void)uri;
     (void)stop;
     (void)maxItems;
+    (void)progress;
     SmbLinkScan r;
     r.error = "SMB support not built";
     return r;
