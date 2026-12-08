@@ -3523,7 +3523,8 @@ void hiddenAttrTests() {
         check(names == want, tag + (dotsShown ? "dot-files the server does not mark hidden are listed; " : "dot-files (marked hidden by the server) are not listed; ") +
                                  "'hide files' and the stored hidden attribute hide the others",
               join(std::vector<std::string>(names.begin(), names.end()), 10));
-        if (const Browser::Entry* f = findRow(rows(b), "visible.txt")) {
+        const std::vector<Browser::Entry> listed = rows(b);
+        if (const Browser::Entry* f = findRow(listed, "visible.txt")) {
             check(f->size == 2 && f->mtime > 0 && f->inShare, tag + "size and date come with the listing", std::to_string(f->size) + " bytes, " + std::to_string(f->mtime));
         }
         Browser c;
