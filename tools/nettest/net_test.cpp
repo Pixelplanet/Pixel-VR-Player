@@ -1178,6 +1178,47 @@ DelOut deleteRow(Browser& b, const std::string& name) {
     return o;
 }
 
+// The SMB folder delete as App drives it: the link check, the question, then the delete.
+struct CheckedDel {
+    bool checkStarted = false, checked = false;
+    std::string why, question;
+    DeleteCheckResult c;
+    DelOut d;
+};
+CheckedDel deleteRowChecked(Browser& b, const std::string& name) {
+    CheckedDel o;
+    const auto r = rows(b);
+    const Browser::Entry* e = findRow(r, name);
+    if (e == nullptr) {
+        o.why = "no such row";
+        return o;
+    }
+    const Browser::Entry copy = *e;
+    o.checkStarted = b.startDeleteCheck(copy, o.why);
+    if (!o.checkStarted) return o;
+    o.checked = pumpUntil(b, [&] { return b.deleteCheckState() == 2; }, 180);
+    if (!o.checked) {
+        o.why = "the check did not end";
+        b.cancelDeleteCheck();
+        return o;
+    }
+    o.c = b.deleteCheckResult();
+    o.question = networkDeleteQuestion(copy.label, true, true, &o.c);
+    o.d.started = b.startRemoteDelete(copy, o.d.why);
+    if (!o.d.started) return o;
+    bool priv = false;
+    if (!pumpUntil(b, [&] { return b.takeRemoteDeleteResult(o.d.msg, o.d.ok, priv); }, 120)) o.d.msg = "timeout";
+    pumpUntil(b, [&] { return !b.isScanning(); }, 30);
+    return o;
+}
+std::string checkText(const CheckedDel& cd) {
+    if (!cd.checkStarted) return "not started: " + cd.why;
+    if (!cd.checked) return cd.why;
+    return std::string(cd.c.ok ? "ok" : "error '" + cd.c.error + "'") + ", " + std::to_string(cd.c.items) + " items, kept " +
+           std::to_string(cd.c.keptLinks) + " links (" + std::to_string(cd.c.keptLinkDirs) + " to folders) + " + std::to_string(cd.c.keptTargets) +
+           " targets";
+}
+
 void deleteTests(const Target& t) {
     const std::string tag = "delete/" + t.id + ": ";
     Browser b;
@@ -1262,7 +1303,9 @@ void deleteTests(const Target& t) {
             return n;
         };
         const bool notesBefore = fs::exists(t.dir / "notes.txt");
-        const DelOut d = deleteRow(b, "Link Holder");
+        // SMB: as App does, the folder is checked for links first (then deleted keeping them).
+        const CheckedDel cd = t.proto == "smb" ? deleteRowChecked(b, "Link Holder") : CheckedDel{};
+        const DelOut d = t.proto == "smb" ? cd.d : deleteRow(b, "Link Holder");
         const bool holderGone = !fs::exists(fs::symlink_status(t.dir / "Link Holder"));
         const int left = count();
         std::string left2;
@@ -1279,8 +1322,23 @@ void deleteTests(const Target& t) {
             check(d.ok && holderGone && left == 3 && fs::exists(t.dir / "notes.txt") && notesBefore,
                   tag + "a symlink to a folder is removed, never followed: the folder it points to is intact", d.msg + "; target files left: " + std::to_string(left) + "/3");
         } else {
-            info(tag + "symlink to a folder inside a deleted folder (behaviour, accepted risk)",
-                 std::string("delete ") + (d.ok ? "ok" : "failed: " + d.msg) + "; 'Link Holder' " + (holderGone ? "gone" : "still there") +
+            // "link to folder" points at a folder beside Link Holder: found by its id. "link to file" has the id,
+            // size and date of notes.txt: only a "maybe" (a hard link looks the same), deleted normally.
+            check(cd.checked && cd.c.ok && cd.c.keptLinks == 1 && cd.c.keptLinkDirs == 1 && cd.c.items == 3,
+                  tag + "Link Holder: the check finds the link to a folder (3 items)", checkText(cd));
+            check(contains(cd.question, "\"Link Holder/\" and 3 items in it are deleted permanently.\nThis folder contains 1 link to another folder. It is "
+                                        "kept, so what it points to is not deleted.\n" + std::string(kSmbLinkWarning)),
+                  tag + "Link Holder: the question says so", cd.question);
+            check(d.ok && d.msg == "Deleted, except 1 link (kept)" && left == 3 && fs::exists(t.dir / "Link Target Dir"),
+                  tag + "Link Holder: deleted except the link; the folder it points to is intact", d.msg + "; target files left: " + std::to_string(left) + "/3");
+            check(!fs::exists(t.dir / "Link Holder/real.txt") && !holderGone, tag + "Link Holder: its file is deleted, the folder stays (it holds the link)",
+                  left2);
+            // (Owner decision: maybe-links are deleted normally. Samba then deletes the file the link points to.)
+            check(notesBefore && !fs::exists(t.dir / "notes.txt"),
+                  tag + "Link Holder: the file link (only a 'maybe') is deleted normally, and Samba deletes the file it points to (documented)",
+                  fs::exists(t.dir / "notes.txt") ? "notes.txt intact" : "notes.txt deleted");
+            info(tag + "symlink to a folder / file inside a deleted folder (behaviour)",
+                 std::string("delete ") + (d.ok ? "ok: " + d.msg : "failed: " + d.msg) + "; 'Link Holder' " + (holderGone ? "gone" : "still there") +
                      "; files left in the link's target folder: " + std::to_string(left) + " of 3; the file the file-link pointed to: " +
                      (fs::exists(t.dir / "notes.txt") ? "intact" : "DELETED") + "; left in 'Link Holder': " + left2);
         }
@@ -2710,6 +2768,8 @@ struct HoldProxy {
     std::atomic<bool> stop{false};
     std::atomic<bool> held{false};
     std::atomic<int64_t> back{0};
+    std::atomic<int64_t> fwd{0};  // bytes the client sent (client -> server)
+    int delayMs = 0;              // each client chunk waits this long before it is passed on (a slow link)
     std::vector<std::thread> threads;
     std::mutex mu;
     std::vector<int> fds;
@@ -2756,6 +2816,8 @@ struct HoldProxy {
             if (p[0].revents & (POLLIN | POLLHUP | POLLERR)) {
                 const ssize_t n = ::recv(c, buf, sizeof(buf), 0);
                 if (n <= 0) return;
+                if (delayMs > 0) nap(delayMs);
+                fwd += n;
                 if (!held.load() && ::send(s, buf, static_cast<std::size_t>(n), MSG_NOSIGNAL) != n) return;
             }
             if (!held.load() && (p[1].revents & (POLLIN | POLLHUP | POLLERR))) {
@@ -3231,6 +3293,273 @@ void logTests(const std::string& defaultLog, const std::string& detailedLog, boo
 
 }  // namespace
 
+// ---------------------------------------------------------------------------------------------
+// The SMB folder delete: its question and the link check before it (Browser::startDeleteCheck,
+// networkDeleteQuestion), driven the way App does: check, question, then startRemoteDelete.
+// ---------------------------------------------------------------------------------------------
+// The texts, word for word, and which deletes get the check.
+void deleteQuestionTests() {
+    const std::string tag = "delete/question: ";
+    const std::string w = kSmbLinkWarning;
+    check(w == "Links on the server can't always be detected: what they point to is deleted too.", tag + "the SMB folder line, word for word", w);
+    const std::string file = networkDeleteQuestion("a.mp4", false, true, nullptr);
+    check(file == "\"a.mp4\" is deleted permanently.", tag + "an SMB file: unchanged, no link line", file);
+    const std::string other = networkDeleteQuestion("Folder/", true, false, nullptr);
+    check(other == "\"Folder/\" and everything in it are deleted permanently.", tag + "an SFTP / WebDAV folder: unchanged, no link line", other);
+    DeleteCheckResult c;
+    c.ok = true;
+    c.items = 1234;
+    const std::string plain = networkDeleteQuestion("Folder/", true, true, &c);
+    check(plain == "\"Folder/\" and 1,234 items in it are deleted permanently.\n" + w, tag + "an SMB folder: how many items, and the line", plain);
+    c.keptLinks = c.keptLinkDirs = 2;
+    const std::string two = networkDeleteQuestion("Folder/", true, true, &c);
+    check(two == "\"Folder/\" and 1,234 items in it are deleted permanently.\nThis folder contains 2 links to other folders. They are kept, so what "
+                 "they point to is not deleted.\n" + w,
+          tag + "links found: said, and that they are kept", two);
+    c.keptLinks = c.keptLinkDirs = 1;
+    c.items = 1;
+    const std::string one = networkDeleteQuestion("Folder/", true, true, &c);
+    check(one == "\"Folder/\" and 1 item in it are deleted permanently.\nThis folder contains 1 link to another folder. It is kept, so what it "
+                 "points to is not deleted.\n" + w,
+          tag + "one link, one item", one);
+    DeleteCheckResult e;
+    e.ok = true;
+    const std::string empty = networkDeleteQuestion("Folder/", true, true, &e);
+    check(empty == "\"Folder/\" (empty) is deleted permanently.\n" + w, tag + "an empty folder", empty);
+    DeleteCheckResult f;
+    f.error = "too many entries";
+    const std::string failed = networkDeleteQuestion("Folder/", true, true, &f);
+    check(failed == "\"Folder/\" and everything in it are deleted permanently. It could not be checked for links (too many entries).\n" + w,
+          tag + "a check that failed: said, the delete is still offered", failed);
+    // Which rows get the check: SMB folders only.
+    std::vector<std::string> bad;
+    for (const Target& t : gTargets) {
+        Browser b;
+        if (!navigate(b, t.root)) continue;
+        for (const Browser::Entry& r : rows(b)) {
+            if (!r.inShare) continue;
+            const bool want = t.proto == "smb" && r.isDir;
+            if (Browser::needsDeleteCheck(r) != want) bad.push_back(t.id + ": " + r.label);
+        }
+    }
+    check(bad.empty(), tag + "the check (and the line) is for SMB folders only: not files, not SFTP / WebDAV", join(bad, 4));
+}
+
+// The delete lab (make_tree.sh link_lab, one copy per Samba variant and share kind): withlinks/ is
+// checked and deleted the way App does. See README "Symlinks over SMB" for what each setup shows.
+void linkDeleteTests() {
+    const LinkVariant variants[] = {
+        {"default", 445, true, false, false, "Samba defaults"},
+        {"unix3", 4451, true, false, false, "smb3 unix extensions = yes"},
+        {"wide", 4452, true, true, false, "allow insecure wide links = yes"},
+        {"unix3wide", 4454, true, true, false, "smb3 unix extensions + insecure wide links"},
+        {"smb1", 4453, true, false, true, "SMB1 only server"},
+    };
+    const std::string w = kSmbLinkWarning;
+    const fs::path data = fs::path(C.dir) / "data";
+    for (const LinkVariant& v : variants) {
+        for (const char* kind : {"links", "nofollow", "wide"}) {
+            const std::string tag = std::string("delete/links/") + v.id + "/" + kind + ": ";
+            const fs::path lab = data / "smb-dellab" / (std::string(v.id) + "-" + kind);
+            const fs::path out = data / "smb-dellab-outside" / (std::string(v.id) + "-" + kind);
+            const bool follow = std::strcmp(kind, "nofollow") != 0;
+            const bool wideShown = !std::strcmp(kind, "wide") && v.wideAllowed;
+            Browser b;
+            const std::string root = "smb://" + C.smbHost + ":" + std::to_string(v.port) + "/" + v.id + "-dl-" + kind;
+            if (!check(navigate(b, root) && findRow(rows(b), "withlinks") != nullptr, tag + "the share lists withlinks")) continue;
+            auto has = [&](const fs::path& p) { return fs::exists(p); };
+            auto state = [&] {
+                std::string s;
+                auto add = [&](const char* what, bool there) { s += std::string(s.empty() ? "" : ", ") + what + (there ? " there" : " GONE"); };
+                add("plain/ (sibling)", has(lab / "plain/a.txt") && has(lab / "plain/sub/b.txt"));
+                add("realdir files", has(lab / "withlinks/realdir/in.txt") && has(lab / "withlinks/realdir/sub/deep.txt"));
+                add("far_target/f.txt", has(lab / "other/far_target/f.txt"));
+                add("outside/secret.txt", has(out / "secret.txt"));
+                add("withlinks/", has(lab / "withlinks"));
+                return s;
+            };
+            const CheckedDel cd = deleteRowChecked(b, "withlinks");
+            check(cd.checked && cd.question.size() > w.size() && endsWith(cd.question, "\n" + w), tag + "the question carries the link line",
+                  cd.checked ? cd.question : cd.why);
+            if (v.smb1 && follow) {
+                // No file ids over SMB1: nothing is detected; the loop makes the walk end at the size limit.
+                check(cd.checked && cd.c.keptLinks == 0, tag + "SMB1: no link is detected (no file ids)", checkText(cd));
+                check(cd.d.started && cd.d.msg != "timeout", tag + "SMB1: the delete ends", cd.d.msg);
+                check(has(out / "secret.txt"), tag + "SMB1: the folder outside the share is intact (Samba hides links out of the share)", state());
+                info(tag + "SMB1: what the delete did (links followed, not detectable)", checkText(cd) + "; " + cd.d.msg + "; " + state());
+                continue;
+            }
+            if (!follow) {
+                check(cd.c.ok && cd.c.keptLinks == 0 && cd.c.items == 6, tag + "follow symlinks = no: links not listed, none found, 6 items", checkText(cd));
+                check(contains(cd.question, "and 6 items in it") && !contains(cd.question, "This folder contains"), tag + "the question: 6 items, no link note",
+                      cd.question);
+                // (It stops at the first folder holding a hidden link: realdir/sub, which holds "up".)
+                check(cd.d.started && !cd.d.ok && contains(cd.d.msg, "not empty") && !has(lab / "withlinks/realdir/in.txt") && has(lab / "plain/a.txt") &&
+                          has(lab / "other/far_target/f.txt") && has(out / "secret.txt"),
+                      tag + "the delete stops at the hidden links ('the folder is not empty'); nothing they point to is touched", cd.d.msg + "; " + state());
+                continue;
+            }
+            const int items = wideShown ? 16 : 13;
+            if (wideShown) {
+                // Samba with insecure wide links refuses to remove any link to a folder ("Not a directory") after
+                // its contents went: the delete stops at the first undetectable one it meets (link_far or
+                // link_out_dir: listing order, which depends on the file system), having emptied it.
+                check(cd.c.ok && cd.c.keptLinks == 3 && cd.c.keptTargets == 1 && cd.c.items == items, tag + "the check: 3 links kept, 16 items", checkText(cd));
+                check(contains(cd.question, "This folder contains 3 links to other folders. They are kept, so what they point to is not deleted.\n"),
+                      tag + "the question names the links", cd.question);
+                check(cd.d.started && !cd.d.ok && contains(cd.d.msg, "a link on the server could not be removed"),
+                      tag + "the delete stops at a link Samba will not remove: 'a link on the server could not be removed'", cd.d.msg);
+                check(has(lab / "plain/a.txt") && has(lab / "withlinks/realdir/in.txt") && has(lab / "withlinks/realdir/sub/deep.txt"),
+                      tag + "the links found are kept: what they point to is intact", state());
+                check(!has(lab / "other/far_target/f.txt") || !has(out / "secret.txt"),
+                      tag + "what the undetectable link it stopped at points to IS deleted (link_far or, outside the share, link_out_dir; documented)", state());
+                info(tag + "insecure wide links: what the delete did", cd.d.msg + "; " + state());
+                continue;
+            }
+            if (wideShown) {
+                // Samba with insecure wide links refuses to remove any link to a folder ("Not a directory") after
+                // its contents went: the delete stops at the first undetectable one it meets (link_far or
+                // link_out_dir: listing order, which depends on the file system), having emptied it.
+                check(cd.c.ok && cd.c.keptLinks == 3 && cd.c.keptTargets == 1 && cd.c.items == items, tag + "the check: 3 links kept, 16 items", checkText(cd));
+                check(contains(cd.question, "This folder contains 3 links to other folders. They are kept, so what they point to is not deleted.\n"),
+                      tag + "the question names the links", cd.question);
+                check(cd.d.started && !cd.d.ok && contains(cd.d.msg, "a link on the server could not be removed"),
+                      tag + "the delete stops at a link Samba will not remove: 'a link on the server could not be removed'", cd.d.msg);
+                check(has(lab / "plain/a.txt") && has(lab / "withlinks/realdir/in.txt") && has(lab / "withlinks/realdir/sub/deep.txt"),
+                      tag + "the links found are kept: what they point to is intact", state());
+                check(!has(lab / "other/far_target/f.txt") || !has(out / "secret.txt"),
+                      tag + "what the undetectable link it stopped at points to IS deleted (link_far or, outside the share, link_out_dir; documented)", state());
+                info(tag + "insecure wide links: what the delete did", cd.d.msg + "; " + state());
+                continue;
+            }
+            check(cd.c.ok && cd.c.keptLinks == 3 && cd.c.keptLinkDirs == 3 && cd.c.keptTargets == 1 && cd.c.items == items,
+                  tag + "the check: 3 links kept (loop, link_sibling, link_dir / realdir with its pair), " + std::to_string(items) + " items",
+                  checkText(cd));
+            check(contains(cd.question, "\"withlinks/\" and " + std::to_string(items) + " items in it are deleted permanently.\nThis folder contains 3 links to "
+                                        "other folders. They are kept, so what they point to is not deleted.\n"),
+                  tag + "the question names the items and the links", cd.question);
+            check(cd.d.ok && cd.d.msg == "Deleted, except 3 links (kept)", tag + "the result: 'Deleted, except 3 links (kept)'", cd.d.msg);
+            check(has(lab / "plain/a.txt") && has(lab / "plain/sub/b.txt"), tag + "the sibling folder a link points to is intact", state());
+            check(has(lab / "withlinks/realdir/in.txt") && has(lab / "withlinks/realdir/sub/deep.txt"),
+                  tag + "the folder inside that a link points to stays with it", state());
+            check(!has(lab / "withlinks/real.txt") && !has(lab / "withlinks/hardlink.txt"), tag + "the rest is deleted (a file and its hard link)", state());
+            check(has(lab / "withlinks"), tag + "withlinks/ stays (it holds the kept links)", state());
+            check(!has(lab / "other/far_target/f.txt"),
+                  tag + "link_far (a folder elsewhere in the share: not detectable): what it points to IS deleted (documented)", state());
+            check(has(out / "secret.txt"), tag + "the folder outside the share is intact (Samba hides links out of the share)", state());
+        }
+    }
+}
+
+// Cancel while the check walks a folder (through a relay that delays every request): the walk stops,
+// nothing more goes to the server, no delete starts.
+void deleteCancelTests() {
+    const std::string tag = "delete/cancel: ";
+    HoldProxy px;
+    px.toHost = C.smbHost;
+    px.toPort = 445;
+    px.delayMs = 15;
+    if (!check(px.start(), tag + "a slow TCP relay to Samba starts")) return;
+    const std::string root = "smb://127.0.0.1:" + std::to_string(px.port) + "/cancel-lab";
+    Browser b;
+    if (!check(navigate(b, root, 60) && findRow(rows(b), "Many Folders") != nullptr, tag + "the share lists through the relay")) return;
+    const auto r = rows(b);
+    const Browser::Entry e = *findRow(r, "Many Folders");
+    std::string why;
+    const auto t0 = Clock::now();
+    const bool started = b.startDeleteCheck(e, why);
+    const double startTook = since(t0);
+    check(started && b.deleteCheckState() == 1 && startTook < 0.2, tag + "the check runs in the background (startDeleteCheck returns at once)",
+          why + " " + std::to_string(startTook).substr(0, 5) + " s");
+    // Refused meanwhile: a second check, a delete of the folder being checked.
+    std::string why2, why3;
+    check(b.startDeleteCheck(e, why2) && b.deleteCheckState() == 1, tag + "asking again while it is checked: the same check goes on", why2);
+    check(!b.startRemoteDelete(e, why3) && contains(why3, "checked"), tag + "the delete waits for its check", why3);
+    pumpUntil(b, [&] { return b.deleteCheckProgress() >= 6; }, 20);
+    const int at = b.deleteCheckProgress();
+    b.cancelDeleteCheck();
+    const auto t1 = Clock::now();
+    const bool ended = pumpUntil(b, [&] { return !b.deleteCheckRunning(); }, 10);
+    const double took = since(t1);
+    const int64_t sent = px.fwd.load();
+    pumpUntil(b, [] { return false; }, 1.5);  // (as App: polled every frame meanwhile)
+    const int64_t later = px.fwd.load();
+    check(ended && took < 2 && at < 160, tag + "Cancel ends the walk after the request it is on",
+          std::to_string(at) + " of 160 entries seen, ended " + std::to_string(took).substr(0, 5) + " s after Cancel");
+    check(later == sent, tag + "after Cancel nothing more is sent to the server", std::to_string(later - sent) + " bytes in the 1.5 s after the walk ended");
+    check(b.deleteCheckState() == 0 && !b.remoteDeleteActive(), tag + "no delete starts, no result is left");
+    int dirs = 0;
+    std::error_code ec;
+    for (const auto& d : fs::directory_iterator(fs::path(C.dir) / "data/smb-cancel/Many Folders", ec)) dirs += d.is_directory() && fs::exists(d.path() / "x.txt") ? 1 : 0;
+    check(dirs == 80, tag + "the folder is intact", std::to_string(dirs) + " of 80");
+    // A new check after the cancelled one, to the end: the 160 entries, no links.
+    std::string why4;
+    const bool again = pumpUntil(b, [&] { return b.startDeleteCheck(e, why4); }, 5);
+    const bool done = again && pumpUntil(b, [&] { return b.deleteCheckState() == 2; }, 60);
+    check(done && b.deleteCheckResult().ok && b.deleteCheckResult().items == 160 && b.deleteCheckResult().keptLinks == 0,
+          tag + "checked again afterwards: 160 items, no links", done ? std::to_string(b.deleteCheckResult().items) + " items" : why4);
+    b.cancelDeleteCheck();
+}
+
+// Hidden files on SMB are what the server marks hidden (FILE_ATTRIBUTE_HIDDEN), in the browser and in the
+// network folder card. Shares dots-hidden (hide dot files = yes, Samba's default) and dots-shown (= no);
+// both hide "hidden by name.txt" (hide files) and dosattr.txt / "attr hidden.mkv" (stored attribute).
+void hiddenAttrTests() {
+    const bool xattr = !fs::exists(fs::path(C.dir) / "data/smb-dots/NO-XATTR");
+    for (const char* share : {"dots-hidden", "dots-shown"}) {
+        const bool dotsShown = !std::strcmp(share, "dots-shown");
+        const std::string tag = std::string("list/hidden/") + share + ": ";
+        Browser b;
+        if (!check(navigate(b, "smb://" + C.smbHost + "/" + share), tag + "lists")) continue;
+        std::set<std::string> names;
+        for (const Browser::Entry& e : rows(b)) {
+            std::string n = e.label;
+            if (!n.empty() && n.back() == '/') n.pop_back();
+            names.insert(n);
+        }
+        std::set<std::string> want = {"visible.txt", "Clips"};
+        if (dotsShown) want.insert({".dotfile.txt", ".dotdir"});
+        if (!xattr) want.insert("dosattr.txt");
+        check(names == want, tag + (dotsShown ? "dot-files the server does not mark hidden are listed; " : "dot-files (marked hidden by the server) are not listed; ") +
+                                 "'hide files' and the stored hidden attribute hide the others",
+              join(std::vector<std::string>(names.begin(), names.end()), 10));
+        if (const Browser::Entry* f = findRow(rows(b), "visible.txt")) {
+            check(f->size == 2 && f->mtime > 0 && f->inShare, tag + "size and date come with the listing", std::to_string(f->size) + " bytes, " + std::to_string(f->mtime));
+        }
+        Browser c;
+        navigate(c, "smb://" + C.smbHost + "/" + share + "/Clips");
+        std::set<std::string> clips;
+        for (const Browser::Entry& e : rows(c)) clips.insert(e.label);
+        std::set<std::string> wantClips = {"plain.mp4"};
+        if (dotsShown) wantClips.insert(".dotbig.mkv");
+        if (!xattr) wantClips.insert("attr hidden.mkv");
+        check(clips == wantClips, tag + "Clips: the videos the server shows", join(std::vector<std::string>(clips.begin(), clips.end()), 10));
+    }
+    if (!xattr) skip("list/hidden: the stored hidden attribute", "no user xattrs on this file system");
+}
+
+void thumbHiddenTests() {
+    const bool xattr = !fs::exists(fs::path(C.dir) / "data/smb-dots/NO-XATTR");
+    for (const char* share : {"dots-hidden", "dots-shown"}) {
+        const bool dotsShown = !std::strcmp(share, "dots-shown");
+        const std::string tag = std::string("thumbs/hidden/") + share + ": ";
+        clearThumbDir();
+        ThumbnailCache tc;
+        const std::string folder = "smb://" + C.smbHost + "/" + share + "/Clips";
+        std::string shows;
+        const auto t0 = Clock::now();
+        std::vector<uint8_t> rgba;
+        while (since(t0) < 30) {
+            tc.requestRemoteFolder(folder, 1, true);
+            shows = tc.remoteFolderVideo(folder);
+            if (!shows.empty() && tc.get(folder, rgba)) break;
+            nap(20);
+        }
+        const std::string want = dotsShown ? ".dotbig.mkv" : (xattr ? "plain.mp4" : "attr hidden.mkv");
+        check(endsWith(shows, "/" + want), tag + "the folder card shows the largest video the server does not hide (" + want + ")", shows);
+    }
+}
+
 int main(int argc, char** argv) {
     std::string confFile;
     bool probe = false;
@@ -3341,6 +3670,7 @@ int main(int argc, char** argv) {
     section("list", "listing", [&] {
         for (const Target& t : gTargets) listingTests(t);
         networkListTests();
+        if (have("smb-dots")) hiddenAttrTests();
     });
     section("sort", "sorting", [&] { for (const char* id : four) sortTests(target(id)); });
     section("play", "playback", [&] { for (const char* id : five) playTests(target(id)); });
@@ -3372,6 +3702,7 @@ int main(int argc, char** argv) {
         if (have("dav")) thumbFolderRelistTests();
         if (have("dav")) thumbQuitTests(have("sftp"));
         thumbHungServerTests();
+        if (have("smb-dots")) thumbHiddenTests();
         if (have("dav")) thumbQueueTests(have("sftp"));
         for (const std::string& line : cost) info("thumbs/cost: " + line.substr(0, line.find(':')), line.substr(line.find(':') + 2));
         if (have("dav")) {
@@ -3397,6 +3728,9 @@ int main(int argc, char** argv) {
     section("delete", "delete", [&] {
         for (const char* id : five) deleteTests(target(id));
         if (have("smb-locked")) readOnlyShareTests();
+        deleteQuestionTests();
+        if (have("smb-links")) linkDeleteTests();
+        if (have("smb-cancel")) deleteCancelTests();
     });
 
     // The detailed-log sweep runs as a child with PIXELVR_LOG_DETAILED=1, after all the other work (so

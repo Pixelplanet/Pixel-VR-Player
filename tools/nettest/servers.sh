@@ -71,6 +71,24 @@ write_link_variants() {
    guest ok = yes
    read only = no
    wide links = yes
+
+# The delete lab (make_tree.sh): a fresh copy of the link folder per share, deleted by net_test.
+[$name-dl-links]
+   path = $DATA/smb-dellab/$name-links
+   guest ok = yes
+   read only = no
+
+[$name-dl-nofollow]
+   path = $DATA/smb-dellab/$name-nofollow
+   guest ok = yes
+   read only = no
+   follow symlinks = no
+
+[$name-dl-wide]
+   path = $DATA/smb-dellab/$name-wide
+   guest ok = yes
+   read only = no
+   wide links = yes
 "
     if [[ "$name" == default ]]; then
       LINK_SHARES_MAIN="$share_blocks
@@ -79,6 +97,31 @@ write_link_variants() {
    guest ok = yes
    read only = no
    store dos attributes = yes
+
+# Hidden files decided by the server (make_tree.sh, \"smb-dots\"): the same folder with Samba's
+# default (hide dot files = yes: dot-files get the DOS hidden attribute) and with dot-files shown.
+# Both hide \"hidden by name*\" (hide files) and honour a stored hidden attribute (user.DOSATTRIB).
+[dots-hidden]
+   path = $DATA/smb-dots
+   guest ok = yes
+   read only = yes
+   hide dot files = yes
+   hide files = /hidden by name*/
+   store dos attributes = yes
+
+[dots-shown]
+   path = $DATA/smb-dots
+   guest ok = yes
+   read only = yes
+   hide dot files = no
+   hide files = /hidden by name*/
+   store dos attributes = yes
+
+# Cancel while a delete checks a folder (reached through a slow TCP relay in net_test).
+[cancel-lab]
+   path = $DATA/smb-cancel
+   guest ok = yes
+   read only = no
 "   # (appended to the main smb.conf)
       continue
     fi
@@ -268,7 +311,7 @@ start_all() {
   make_user
   write_configs
   # The data directories must exist before the servers read their configs.
-  for d in smb-guest smb-secure smb-locked smb-odd smb-hostile smb-links smb-reparse sftp dav; do mkdir -p "$DATA/$d"; done
+  for d in smb-guest smb-secure smb-locked smb-odd smb-hostile smb-links smb-reparse smb-dots smb-cancel sftp dav; do mkdir -p "$DATA/$d"; done
 
   # (The Samba password is set every time, also when smbd runs already: a changed NT_PASS applies live.)
   printf '%s\n%s\n' "$NT_PASS" "$NT_PASS" | "${NT_SUDO[@]}" smbpasswd -c "$CONF/smb.conf" -a -s "$NT_USER" >/dev/null

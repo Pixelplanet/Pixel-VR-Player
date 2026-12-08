@@ -235,31 +235,66 @@ printf 'long\n' | "${NT_SUDO[@]}" tee "$LONGDIR/long;name.txt" >/dev/null
 "${NT_SUDO[@]}" chmod -R a+rX "$HOSTILE"
 # The symlink lab (share "links" and its variants, see servers.sh / README "Symlinks over SMB"): a folder
 # with every kind of link, one without, and a hard link pair; "outside" is a folder beside the share.
-LAB="$DATA/smb-links"; OUT="$DATA/smb-links-outside"
-"${NT_SUDO[@]}" rm -rf "$LAB" "$OUT"
-"${NT_SUDO[@]}" mkdir -p "$LAB/plain/sub" "$LAB/withlinks/realdir/sub" "$OUT"
-printf 'outside secret\n' | "${NT_SUDO[@]}" tee "$OUT/secret.txt" >/dev/null
-printf 'a\n' | "${NT_SUDO[@]}" tee "$LAB/plain/a.txt" >/dev/null
-printf 'b\n' | "${NT_SUDO[@]}" tee "$LAB/plain/sub/b.txt" >/dev/null
-printf 'real\n' | "${NT_SUDO[@]}" tee "$LAB/withlinks/real.txt" >/dev/null
-printf 'in\n' | "${NT_SUDO[@]}" tee "$LAB/withlinks/realdir/in.txt" >/dev/null
-printf 'deep\n' | "${NT_SUDO[@]}" tee "$LAB/withlinks/realdir/sub/deep.txt" >/dev/null
-"${NT_SUDO[@]}" ln "$LAB/withlinks/real.txt" "$LAB/withlinks/hardlink.txt"
-"${NT_SUDO[@]}" ln -s realdir "$LAB/withlinks/link_dir"
-"${NT_SUDO[@]}" ln -s real.txt "$LAB/withlinks/link_file"
-"${NT_SUDO[@]}" ln -s "$OUT" "$LAB/withlinks/link_out_dir"
-"${NT_SUDO[@]}" ln -s "$OUT/secret.txt" "$LAB/withlinks/link_out_file"
-"${NT_SUDO[@]}" ln -s . "$LAB/withlinks/loop"
-"${NT_SUDO[@]}" ln -s loopB "$LAB/withlinks/loopA"
-"${NT_SUDO[@]}" ln -s loopA "$LAB/withlinks/loopB"
-"${NT_SUDO[@]}" ln -s nowhere "$LAB/withlinks/dangling"
-"${NT_SUDO[@]}" ln -s .. "$LAB/withlinks/realdir/sub/up"
-"${NT_SUDO[@]}" ln -s ../plain "$LAB/withlinks/link_sibling"   # (a folder beside this one)
-"${NT_SUDO[@]}" mkdir -p "$LAB/other/far_target"
-printf 'far\n' | "${NT_SUDO[@]}" tee "$LAB/other/far_target/f.txt" >/dev/null
-"${NT_SUDO[@]}" ln -s ../other/far_target "$LAB/withlinks/link_far"   # (a folder two steps away: not beside it)
-"${NT_SUDO[@]}" chown -R "$NT_USER:$NT_USER" "$LAB" "$OUT"
-"${NT_SUDO[@]}" chmod -R a+rwX "$LAB" "$OUT"
+# link_lab <root> <outside>: plain/, other/far_target/ and withlinks/ (every kind of link; see below).
+link_lab() {
+  local LAB="$1" OUT="$2"
+  "${NT_SUDO[@]}" rm -rf "$LAB" "$OUT"
+  "${NT_SUDO[@]}" mkdir -p "$LAB/plain/sub" "$LAB/withlinks/realdir/sub" "$OUT"
+  printf 'outside secret\n' | "${NT_SUDO[@]}" tee "$OUT/secret.txt" >/dev/null
+  printf 'a\n' | "${NT_SUDO[@]}" tee "$LAB/plain/a.txt" >/dev/null
+  printf 'b\n' | "${NT_SUDO[@]}" tee "$LAB/plain/sub/b.txt" >/dev/null
+  printf 'real\n' | "${NT_SUDO[@]}" tee "$LAB/withlinks/real.txt" >/dev/null
+  printf 'in\n' | "${NT_SUDO[@]}" tee "$LAB/withlinks/realdir/in.txt" >/dev/null
+  printf 'deep\n' | "${NT_SUDO[@]}" tee "$LAB/withlinks/realdir/sub/deep.txt" >/dev/null
+  "${NT_SUDO[@]}" ln "$LAB/withlinks/real.txt" "$LAB/withlinks/hardlink.txt"
+  "${NT_SUDO[@]}" ln -s realdir "$LAB/withlinks/link_dir"
+  "${NT_SUDO[@]}" ln -s real.txt "$LAB/withlinks/link_file"
+  "${NT_SUDO[@]}" ln -s "$OUT" "$LAB/withlinks/link_out_dir"
+  "${NT_SUDO[@]}" ln -s "$OUT/secret.txt" "$LAB/withlinks/link_out_file"
+  "${NT_SUDO[@]}" ln -s . "$LAB/withlinks/loop"
+  "${NT_SUDO[@]}" ln -s loopB "$LAB/withlinks/loopA"
+  "${NT_SUDO[@]}" ln -s loopA "$LAB/withlinks/loopB"
+  "${NT_SUDO[@]}" ln -s nowhere "$LAB/withlinks/dangling"
+  "${NT_SUDO[@]}" ln -s .. "$LAB/withlinks/realdir/sub/up"
+  "${NT_SUDO[@]}" ln -s ../plain "$LAB/withlinks/link_sibling"   # (a folder beside this one)
+  "${NT_SUDO[@]}" mkdir -p "$LAB/other/far_target"
+  printf 'far\n' | "${NT_SUDO[@]}" tee "$LAB/other/far_target/f.txt" >/dev/null
+  "${NT_SUDO[@]}" ln -s ../other/far_target "$LAB/withlinks/link_far"   # (a folder two steps away: not beside it)
+  "${NT_SUDO[@]}" chown -R "$NT_USER:$NT_USER" "$LAB" "$OUT"
+  "${NT_SUDO[@]}" chmod -R a+rwX "$LAB" "$OUT"
+}
+link_lab "$DATA/smb-links" "$DATA/smb-links-outside"
+# The delete lab: one copy per Samba variant and share kind (servers.sh: <variant>-dl-links / -dl-nofollow /
+# -dl-wide), each with its own "outside" folder; net_test deletes withlinks/ in each.
+"${NT_SUDO[@]}" rm -rf "$DATA/smb-dellab" "$DATA/smb-dellab-outside"
+for v in default unix3 wide unix3wide smb1; do   # (servers.sh LINK_VARIANTS)
+  for k in links nofollow wide; do link_lab "$DATA/smb-dellab/$v-$k" "$DATA/smb-dellab-outside/$v-$k"; done
+done
+# Cancel during the delete check: 80 folders (one listing each) to walk through a slow relay.
+CANCEL="$DATA/smb-cancel"
+"${NT_SUDO[@]}" rm -rf "$CANCEL"
+for i in $(seq -w 1 80); do "${NT_SUDO[@]}" mkdir -p "$CANCEL/Many Folders/f$i"; printf 'x\n' | "${NT_SUDO[@]}" tee "$CANCEL/Many Folders/f$i/x.txt" >/dev/null; done
+"${NT_SUDO[@]}" chown -R "$NT_USER:$NT_USER" "$CANCEL"
+"${NT_SUDO[@]}" chmod -R a+rwX "$CANCEL"
+# Hidden files decided by the server (shares dots-hidden / dots-shown): dot-files, a name matched by
+# "hide files", a file with the hidden attribute stored (user.DOSATTRIB 0x22: archive + hidden), and a
+# folder of videos whose largest ones are hidden (the network folder card must not pick them).
+DOTS="$DATA/smb-dots"
+"${NT_SUDO[@]}" rm -rf "$DOTS"
+"${NT_SUDO[@]}" mkdir -p "$DOTS/.dotdir" "$DOTS/Clips"
+printf 'v\n' | "${NT_SUDO[@]}" tee "$DOTS/visible.txt" "$DOTS/.dotfile.txt" "$DOTS/.dotdir/inner.txt" "$DOTS/hidden by name.txt" "$DOTS/dosattr.txt" >/dev/null
+"${NT_SUDO[@]}" cp "$H264" "$DOTS/Clips/plain.mp4"                    # small: the one a hidden-aware card shows
+"${NT_SUDO[@]}" cp "$MEDIA/long-hevc.mkv" "$DOTS/Clips/.dotbig.mkv"    # larger: shown only where dot-files are
+"${NT_SUDO[@]}" cp "$MEDIA/long-hevc.mkv" "$DOTS/Clips/attr hidden.mkv"
+"${NT_SUDO[@]}" truncate -s +1000000 "$DOTS/Clips/attr hidden.mkv"     # largest, always hidden (attribute)
+"${NT_SUDO[@]}" chown -R "$NT_USER:$NT_USER" "$DOTS"
+"${NT_SUDO[@]}" chmod -R a+rX "$DOTS"
+if "${NT_SUDO[@]}" python3 -I -c '
+import os, sys
+d = sys.argv[1]
+for f in ("dosattr.txt", "Clips/attr hidden.mkv"):
+    os.setxattr(d + "/" + f, "user.DOSATTRIB", b"0x22\0")' "$DOTS" 2>/dev/null; then :
+else nt_log "no user xattrs under $NT_DIR: the stored hidden attribute is not tested"; "${NT_SUDO[@]}" touch "$DOTS/NO-XATTR"; fi
 # What a Windows server lists for a symlink / junction: the reparse-point attribute (0x400) on the entry.
 # Samba never sets it for a link, so it is stored as a DOS attribute (user.DOSATTRIB) on plain entries of
 # the share "reparse": "junction" (a folder, 0x410) and "shortcut.txt" (a file, 0x420). Needs xattrs on $NT_DIR.
