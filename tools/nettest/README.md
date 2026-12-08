@@ -4,7 +4,7 @@ Runs the player's own network code against real servers, headlessly, and says PA
 Use it whenever `src/net/*`, `src/ui/browser.cpp` (network parts), `MediaEngine`'s network opening or the
 share logins change.
 
-    tools/nettest/run.sh                     # everything, ~4 min (first run: + ~2 min for apt and the build)
+    tools/nettest/run.sh                     # everything, ~6.5 min (first run: + ~2 min for apt and the build)
     tools/nettest/run.sh --keep              # leave the servers running afterwards
     tools/nettest/run.sh --no-build          # use the net_test already built
     tools/nettest/run.sh --only delete,sort  # a part (login list sort play download robust thumbs links delete logs)
@@ -236,7 +236,8 @@ file id, size and date) are deleted normally. What `delete/links` asserts on the
 
 Both run the whole suite; `log/sanitizers` fails if the player's log holds a sanitizer report, and a report
 that stops the program is echoed by `run.sh`. Last runs: ASan+UBSan 573 passed, no report; TSan 564 passed (older tree),
-no report; `--only download,thumbs`: ASan+UBSan 398 passed, TSan 398 passed, no report in the player logs. TSan needs `tsan.supp`: FFmpeg's libraries are not built with TSan, so without it it reports
+no report; `--only download,thumbs`: ASan+UBSan 398 passed, TSan 398 passed, no report in the player logs;
+after the SMB delete check / hidden files change: `--asan --only list,links,delete` 396 passed, `--asan --only thumbs` 283 passed, no report. TSan needs `tsan.supp`: FFmpeg's libraries are not built with TSan, so without it it reports
 5 races between `MediaEngine`'s decode thread and `open()` that sit inside libavcodec / libavutil (not
 network code). To see them, set `TSAN_OPTIONS=second_deadlock_stack=1` yourself (run.sh then skips the file).
 
@@ -261,11 +262,12 @@ network code). To see them, set `TSAN_OPTIONS=second_deadlock_stack=1` yourself 
 
 ## Run times (x86_64 sandbox, 6 cores)
 
-First run on a bare box: apt ~2 min + player build ~1 min. After that `run.sh` takes ~6 min (376 s, 860 checks): login 13 s
-(failed sign-ins are slow, and each check waits for the servers' logs), listing 2 s, sort < 1 s, play ~80 s
-(3-second videos decode in real time: 5 shares x 25 opens), download 7 s, robust 7 s, thumbs ~243 s (waits
+First run on a bare box: apt ~2 min + player build ~1 min. After that `run.sh` takes ~6.5 min (388 s, 1063 checks): login 12 s
+(failed sign-ins are slow, and each check waits for the servers' logs), listing 2 s, sort < 1 s, play ~90 s
+(3-second videos decode in real time: 5 shares x 25 opens), download 5 s, robust 7 s, thumbs ~242 s (waits
 for the playback pause, the login checks, the stall / hung-server timeouts, the 10 s queue drops, the
-deadline retries and the 20 s SFTP idle close; the vault child runs three shares), delete 4 s, logs 7 s.
+deadline retries and the 20 s SFTP idle close; the vault child runs three shares), links < 1 s, delete 12 s
+(the delete lab on five Samba setups, the cancel relay), logs 7 s.
 `--only` / `--targets` run a part in seconds.
 
 ## Network thumbnails: what one costs
