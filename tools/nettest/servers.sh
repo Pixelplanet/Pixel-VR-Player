@@ -34,6 +34,88 @@ make_user() {
   echo "$NT_USER:$NT_PASS" | "${NT_SUDO[@]}" chpasswd
 }
 
+# Extra Samba instances for the symlink research (README, "Symlinks over SMB"): the same tree
+# ($DATA/smb-links, made by make_tree.sh) served with different server settings, each by its own smbd
+# on its own port (smb://127.0.0.1:PORT/share). Name:port:global settings. All share names are the same:
+#   <variant>-links (follow symlinks = yes, Samba's default), <variant>-nofollow (follow symlinks = no),
+#   <variant>-wide (wide links = yes; needs "allow insecure wide links" in the global part to work).
+LINK_VARIANTS=(
+  "default:445:"
+  "unix3:4451:smb3 unix extensions = yes"
+  "wide:4452:allow insecure wide links = yes"
+  "unix3wide:4454:smb3 unix extensions = yes; allow insecure wide links = yes"
+  "smb1:4453:server min protocol = NT1; server max protocol = NT1; smb1 unix extensions = yes"
+)
+
+write_link_variants() {
+  local v name port glob d
+  for v in "${LINK_VARIANTS[@]}"; do
+    IFS=: read -r name port glob <<<"$v"
+    d="$NT_DIR/samba-$name"
+    mkdir -p "$d"/{private,lock,state,cache,pid,ncalrpc}
+    local share_blocks
+    share_blocks="
+[$name-links]
+   path = $DATA/smb-links
+   guest ok = yes
+   read only = no
+
+[$name-nofollow]
+   path = $DATA/smb-links
+   guest ok = yes
+   read only = no
+   follow symlinks = no
+
+[$name-wide]
+   path = $DATA/smb-links
+   guest ok = yes
+   read only = no
+   wide links = yes
+"
+    if [[ "$name" == default ]]; then
+      LINK_SHARES_MAIN="$share_blocks
+[reparse]
+   path = $DATA/smb-reparse
+   guest ok = yes
+   read only = no
+   store dos attributes = yes
+"   # (appended to the main smb.conf)
+      continue
+    fi
+    cat > "$CONF/smb-$name.conf" <<CFG
+[global]
+   workgroup = WORKGROUP
+   netbios name = PVRLINK$(echo "$name" | tr a-z A-Z | cut -c1-6)
+   server min protocol = SMB2
+   server max protocol = SMB3
+   interfaces = lo
+   bind interfaces only = yes
+   smb ports = $port
+   disable netbios = yes
+   security = user
+   map to guest = Bad User
+   guest account = $NT_USER
+   passdb backend = tdbsam:$d/private/passdb.tdb
+   private dir = $d/private
+   lock directory = $d/lock
+   state directory = $d/state
+   cache directory = $d/cache
+   pid directory = $d/pid
+   ncalrpc dir = $d/ncalrpc
+   log file = $LOGS/smbd-$name.log
+   max log size = 0
+   log level = 1
+   load printers = no
+   printing = bsd
+   printcap name = /dev/null
+   disable spoolss = yes
+   usershare max shares = 0
+$(IFS=';'; for g in $glob; do printf '   %s\n' "${g# }"; done)
+$share_blocks
+CFG
+  done
+}
+
 write_configs() {
   mkdir -p "$CONF" "$LOGS" "$RUN" "$NT_DIR/ssh" "$NT_DIR/samba/private" "$NT_DIR/samba/lock" \
            "$NT_DIR/samba/state" "$NT_DIR/samba/cache" "$NT_DIR/samba/pid" "$NT_DIR/samba/ncalrpc" "$NT_DIR/apache" "$DATA"
@@ -97,6 +179,9 @@ write_configs() {
    read only = yes
    mangled names = no
 CFG
+
+  write_link_variants
+  printf '%s\n' "$LINK_SHARES_MAIN" >> "$CONF/smb.conf"
 
   [[ -f "$NT_DIR/ssh/ssh_host_ed25519_key" ]] || ssh-keygen -q -t ed25519 -N '' -f "$NT_DIR/ssh/ssh_host_ed25519_key"
   cat > "$CONF/sshd_config" <<CFG
@@ -183,7 +268,7 @@ start_all() {
   make_user
   write_configs
   # The data directories must exist before the servers read their configs.
-  for d in smb-guest smb-secure smb-locked smb-odd smb-hostile sftp dav; do mkdir -p "$DATA/$d"; done
+  for d in smb-guest smb-secure smb-locked smb-odd smb-hostile smb-links smb-reparse sftp dav; do mkdir -p "$DATA/$d"; done
 
   # (The Samba password is set every time, also when smbd runs already: a changed NT_PASS applies live.)
   printf '%s\n%s\n' "$NT_PASS" "$NT_PASS" | "${NT_SUDO[@]}" smbpasswd -c "$CONF/smb.conf" -a -s "$NT_USER" >/dev/null
@@ -191,6 +276,15 @@ start_all() {
     "${NT_SUDO[@]}" rm -f "$LOGS/smbd.log"
     "${NT_SUDO[@]}" smbd -D -s "$CONF/smb.conf"
   fi
+  local v vn vp vg
+  for v in "${LINK_VARIANTS[@]}"; do
+    IFS=: read -r vn vp vg <<<"$v"
+    [[ "$vn" == default ]] && continue
+    if ! pid_alive "$NT_DIR/samba-$vn/pid/smbd.pid" || ! port_open "$NT_SMB_HOST" "$vp"; then
+      "${NT_SUDO[@]}" rm -f "$LOGS/smbd-$vn.log"
+      "${NT_SUDO[@]}" smbd -D -s "$CONF/smb-$vn.conf"
+    fi
+  done
   if ! pid_alive "$RUN/sshd.pid" || ! port_open "$NT_SSH_HOST" "$NT_SSH_PORT"; then
     "${NT_SUDO[@]}" mkdir -p /run/sshd
     "${NT_SUDO[@]}" rm -f "$LOGS/sshd.log"
@@ -225,7 +319,7 @@ status_all() {
 
 stop_all() {
   if [[ -f "$RUN/apache.pid" ]]; then "${NT_SUDO[@]}" apache2 -f "$CONF/apache.conf" -k stop 2>/dev/null || true; fi
-  for pf in "$RUN/sshd.pid" "$NT_DIR/samba/pid/smbd.pid"; do
+  for pf in "$RUN/sshd.pid" "$NT_DIR/samba/pid/smbd.pid" "$NT_DIR"/samba-*/pid/smbd.pid; do
     if pid_alive "$pf"; then "${NT_SUDO[@]}" kill "$(cat "$pf")" 2>/dev/null || true; fi
   done
   # smbd forks a child per connection and ends them with the parent; give it a moment.

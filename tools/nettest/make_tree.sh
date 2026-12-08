@@ -233,6 +233,49 @@ LONGDIR="$HOSTILE/$(printf 'L%.0s' {1..200})/$(printf 'M%.0s' {1..200})/$(printf
 "${NT_SUDO[@]}" mkdir -p "$LONGDIR"
 printf 'long\n' | "${NT_SUDO[@]}" tee "$LONGDIR/long;name.txt" >/dev/null
 "${NT_SUDO[@]}" chmod -R a+rX "$HOSTILE"
+# The symlink lab (share "links" and its variants, see servers.sh / README "Symlinks over SMB"): a folder
+# with every kind of link, one without, and a hard link pair; "outside" is a folder beside the share.
+LAB="$DATA/smb-links"; OUT="$DATA/smb-links-outside"
+"${NT_SUDO[@]}" rm -rf "$LAB" "$OUT"
+"${NT_SUDO[@]}" mkdir -p "$LAB/plain/sub" "$LAB/withlinks/realdir/sub" "$OUT"
+printf 'outside secret\n' | "${NT_SUDO[@]}" tee "$OUT/secret.txt" >/dev/null
+printf 'a\n' | "${NT_SUDO[@]}" tee "$LAB/plain/a.txt" >/dev/null
+printf 'b\n' | "${NT_SUDO[@]}" tee "$LAB/plain/sub/b.txt" >/dev/null
+printf 'real\n' | "${NT_SUDO[@]}" tee "$LAB/withlinks/real.txt" >/dev/null
+printf 'in\n' | "${NT_SUDO[@]}" tee "$LAB/withlinks/realdir/in.txt" >/dev/null
+printf 'deep\n' | "${NT_SUDO[@]}" tee "$LAB/withlinks/realdir/sub/deep.txt" >/dev/null
+"${NT_SUDO[@]}" ln "$LAB/withlinks/real.txt" "$LAB/withlinks/hardlink.txt"
+"${NT_SUDO[@]}" ln -s realdir "$LAB/withlinks/link_dir"
+"${NT_SUDO[@]}" ln -s real.txt "$LAB/withlinks/link_file"
+"${NT_SUDO[@]}" ln -s "$OUT" "$LAB/withlinks/link_out_dir"
+"${NT_SUDO[@]}" ln -s "$OUT/secret.txt" "$LAB/withlinks/link_out_file"
+"${NT_SUDO[@]}" ln -s . "$LAB/withlinks/loop"
+"${NT_SUDO[@]}" ln -s loopB "$LAB/withlinks/loopA"
+"${NT_SUDO[@]}" ln -s loopA "$LAB/withlinks/loopB"
+"${NT_SUDO[@]}" ln -s nowhere "$LAB/withlinks/dangling"
+"${NT_SUDO[@]}" ln -s .. "$LAB/withlinks/realdir/sub/up"
+"${NT_SUDO[@]}" ln -s ../plain "$LAB/withlinks/link_sibling"   # (a folder beside this one)
+"${NT_SUDO[@]}" mkdir -p "$LAB/other/far_target"
+printf 'far\n' | "${NT_SUDO[@]}" tee "$LAB/other/far_target/f.txt" >/dev/null
+"${NT_SUDO[@]}" ln -s ../other/far_target "$LAB/withlinks/link_far"   # (a folder two steps away: not beside it)
+"${NT_SUDO[@]}" chown -R "$NT_USER:$NT_USER" "$LAB" "$OUT"
+"${NT_SUDO[@]}" chmod -R a+rwX "$LAB" "$OUT"
+# What a Windows server lists for a symlink / junction: the reparse-point attribute (0x400) on the entry.
+# Samba never sets it for a link, so it is stored as a DOS attribute (user.DOSATTRIB) on plain entries of
+# the share "reparse": "junction" (a folder, 0x410) and "shortcut.txt" (a file, 0x420). Needs xattrs on $NT_DIR.
+WIN="$DATA/smb-reparse"
+"${NT_SUDO[@]}" rm -rf "$WIN"
+"${NT_SUDO[@]}" mkdir -p "$WIN/winfolder/junction" "$WIN/winfolder/normal dir"
+printf 'x\n' | "${NT_SUDO[@]}" tee "$WIN/winfolder/junction/x.txt" "$WIN/winfolder/normal dir/y.txt" "$WIN/winfolder/doc.txt" "$WIN/winfolder/shortcut.txt" >/dev/null
+"${NT_SUDO[@]}" chown -R "$NT_USER:$NT_USER" "$WIN"
+"${NT_SUDO[@]}" chmod -R a+rwX "$WIN"
+if "${NT_SUDO[@]}" python3 -I -c '
+import os, sys
+w = sys.argv[1]
+os.setxattr(w + "/winfolder/junction", "user.DOSATTRIB", b"0x410\0")
+os.setxattr(w + "/winfolder/shortcut.txt", "user.DOSATTRIB", b"0x420\0")' "$WIN" 2>/dev/null; then :
+else nt_log "no user xattrs under $NT_DIR: the simulated reparse-point share is plain (its checks are skipped)"; "${NT_SUDO[@]}" touch "$WIN/NO-XATTR"; fi
+
 publish sftp
 publish dav nolinks   # (no symlinks over WebDAV)
 nt_log "tree: $(find "$MASTER" -mindepth 1 | wc -l) entries, $(du -sk "$MASTER" | cut -f1) KiB, copied to $DATA/{smb-guest,smb-secure,smb-locked,smb-odd,sftp,dav}"

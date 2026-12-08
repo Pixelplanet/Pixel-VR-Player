@@ -22,6 +22,7 @@
 #include <fstream>
 #include <functional>
 #include <mutex>
+#include <map>
 #include <set>
 
 #ifdef PIXELVR_HAVE_SMB
@@ -151,6 +152,131 @@ bool smb_delete_tree(const std::string& uri, bool isDir, int depth, const std::a
     if (smbc_rmdir(smbUrl(base).c_str()) == 0) return true;
     err = smb_delete_error(errno);
     return false;
+}
+
+// ---- Symlink detection (see smbScanLinks below and tools/nettest/README.md "Symlinks over SMB") ----
+
+struct PlusEntry {
+    std::string name;
+    bool dir = false;
+    uint16_t attrs = 0;   // DOS attributes from the listing itself (0x400 = reparse point)
+    uint64_t ino = 0;     // SMB2 file id as libsmbclient reports it (0 = the server gave none)
+    uint64_t size = 0;
+    int64_t mtime = 0;
+};
+
+constexpr uint16_t kAttrReparsePoint = 0x400;  // FILE_ATTRIBUTE_REPARSE_POINT
+
+// One folder's entries (no "." / ".."), the SMB lock held for the whole read. False + errno on failure.
+bool smb_list_plus(const std::string& base, std::vector<PlusEntry>& out, int& err) {
+    out.clear();
+    std::lock_guard<std::mutex> smb(smbGlobalLock());
+    errno = 0;
+    const int dh = smbc_opendir(smbUrl(base).c_str());
+    if (dh < 0) {
+        err = errno;
+        return false;
+    }
+    for (;;) {
+        struct stat st;
+        std::memset(&st, 0, sizeof st);
+        const struct libsmb_file_info* fi = smbc_readdirplus2(dh, &st);
+        if (fi == nullptr) break;
+        if (fi->name == nullptr) continue;
+        PlusEntry e;
+        e.name = fi->name;
+        if (e.name.empty() || e.name == "." || e.name == "..") continue;
+        e.attrs = fi->attrs;
+        e.dir = (fi->attrs & 0x10) != 0 || S_ISDIR(st.st_mode);
+        e.ino = static_cast<uint64_t>(st.st_ino);
+        e.size = fi->size;
+        e.mtime = static_cast<int64_t>(fi->mtime_ts.tv_sec);
+        out.push_back(std::move(e));
+    }
+    smbc_closedir(dh);
+    return true;
+}
+
+bool smb_same_names(const std::string& a, const std::string& b) {
+    std::vector<PlusEntry> la, lb;
+    int e = 0;
+    if (!smb_list_plus(a, la, e) || !smb_list_plus(b, lb, e) || la.size() != lb.size()) return false;
+    auto byName = [](const PlusEntry& x, const PlusEntry& y) { return x.name < y.name; };
+    std::sort(la.begin(), la.end(), byName);
+    std::sort(lb.begin(), lb.end(), byName);
+    for (std::size_t i = 0; i < la.size(); ++i)
+        if (la[i].name != lb[i].name) return false;
+    return true;
+}
+
+struct LinkWalk {
+    SmbLinkScan r;
+    const std::atomic<bool>& stop;
+    int maxItems = 0;
+    std::map<uint64_t, std::string> dirs;  // folder id -> address (walked folders, ancestors, the parent's folders)
+    struct FileId { uint64_t size; int64_t mtime; };
+    std::map<uint64_t, FileId> files;      // file id -> what it looked like
+    explicit LinkWalk(const std::atomic<bool>& s) : stop(s) {}
+
+    bool fail(const std::string& msg) { r.error = msg; return false; }
+
+    bool walk(const std::string& base, int depth) {
+        if (stop.load()) { r.stopped = true; return fail("stopped"); }
+        if (depth >= 24) return fail("the folders are nested too deep");
+        std::vector<PlusEntry> list;
+        int e = 0;
+        if (!smb_list_plus(base, list, e)) return fail(smb_delete_error(e));
+        for (const PlusEntry& en : list) {
+            if (stop.load()) { r.stopped = true; return fail("stopped"); }
+            if (maxItems > 0 && ++r.items > maxItems) return fail("too many entries");
+            if (maxItems <= 0) ++r.items;
+            const std::string child = base + "/" + en.name;
+            if (en.attrs & kAttrReparsePoint) {  // what a Windows server says about a symlink / junction
+                ++r.links;
+                ++r.linksByAttr;
+                continue;
+            }
+            if (en.dir) {
+                ++r.folders;
+                if (en.ino != 0) {
+                    const auto seen = dirs.find(en.ino);
+                    // A folder has one name: the same id twice is a link to it (a folder seen again on the
+                    // way down is a loop). Confirmed by its content: other file systems under one share
+                    // (btrfs / ZFS volumes) can repeat an id.
+                    if (seen != dirs.end()) {
+                        if (smb_same_names(seen->second, child)) {
+                            ++r.links;
+                            ++r.linksByInode;
+                            continue;
+                        }
+                    } else {
+                        dirs[en.ino] = child;
+                    }
+                }
+                if (!walk(child, depth + 1)) return false;
+            } else if (en.ino != 0) {
+                const auto seen = files.find(en.ino);
+                if (seen != files.end()) {
+                    if (seen->second.size == en.size && seen->second.mtime == en.mtime) ++r.maybeLinks;  // hard link or link
+                } else {
+                    files[en.ino] = {en.size, en.mtime};
+                }
+            }
+        }
+        return true;
+    }
+};
+
+// "smb://host/share/a/b" -> "smb://host/share/a" ("" when `uri` is the share itself or above it).
+std::string smb_parent_inside_share(std::string uri) {
+    while (!uri.empty() && uri.back() == '/') uri.pop_back();
+    const std::size_t scheme = uri.find("://");
+    if (scheme == std::string::npos) return "";
+    const std::size_t hostEnd = uri.find('/', scheme + 3);
+    if (hostEnd == std::string::npos) return "";
+    const std::size_t shareEnd = uri.find('/', hostEnd + 1);  // npos: `uri` is the share
+    if (shareEnd == std::string::npos) return "";
+    return uri.substr(0, uri.find_last_of('/'));
 }
 #endif
 
@@ -3012,6 +3138,57 @@ std::string Browser::downloadText() const {
         s += "  ETA --:--";
     }
     return s;
+}
+
+
+SmbLinkScan smbScanLinks(const std::string& uri, const std::atomic<bool>& stop, int maxItems) {
+#ifdef PIXELVR_HAVE_SMB
+    {
+        std::lock_guard<std::mutex> smb(smbGlobalLock());
+        if (!ensure_smb()) {
+            SmbLinkScan r;
+            r.error = "SMB unavailable";
+            return r;
+        }
+    }
+    std::string root = uri;
+    while (!root.empty() && root.back() == '/') root.pop_back();
+    LinkWalk w(stop);
+    w.maxItems = maxItems;
+    // The folder itself, its parent and the parent's folders and files: a link inside the folder that
+    // points at one of them shows the same id as the entry it points at.
+    auto idOf = [](const std::string& u) -> uint64_t {
+        std::lock_guard<std::mutex> smb(smbGlobalLock());
+        struct stat st;
+        std::memset(&st, 0, sizeof st);
+        return smbc_stat(smbUrl(u).c_str(), &st) == 0 ? static_cast<uint64_t>(st.st_ino) : 0;
+    };
+    if (const uint64_t id = idOf(root)) w.dirs[id] = root;
+    const std::string parent = smb_parent_inside_share(root);
+    if (!parent.empty()) {
+        if (const uint64_t id = idOf(parent)) w.dirs.emplace(id, parent);
+        std::vector<PlusEntry> sib;
+        int e = 0;
+        const std::string self = root.substr(parent.size() + 1);
+        if (smb_list_plus(parent, sib, e)) {
+            for (const PlusEntry& s : sib) {
+                if (s.name == self || s.ino == 0 || (s.attrs & kAttrReparsePoint)) continue;
+                if (s.dir) w.dirs.emplace(s.ino, parent + "/" + s.name);
+                else w.files.emplace(s.ino, LinkWalk::FileId{s.size, s.mtime});
+            }
+        }
+    }
+    w.r.ok = w.walk(root, 0);
+    if (!w.r.ok && w.r.error.empty()) w.r.error = "failed";
+    return w.r;
+#else
+    (void)uri;
+    (void)stop;
+    (void)maxItems;
+    SmbLinkScan r;
+    r.error = "SMB support not built";
+    return r;
+#endif
 }
 
 } // namespace pixelvr

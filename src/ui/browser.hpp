@@ -11,6 +11,29 @@
 
 namespace pixelvr {
 
+// What a walk of an smb:// folder can tell about server-side symlinks (see tools/nettest/README.md,
+// "Symlinks over SMB"). A link is only detectable where the server shows it: a Windows server marks it
+// with the reparse-point attribute; Samba (Synology, QNAP, TrueNAS, Linux) shows a followed link as an
+// ordinary entry, but with the id of what it points to, which gives it away when that is inside the
+// folder or beside it (its parent folder). A link to somewhere else, a link Samba hides
+// (follow symlinks = no, wide links = no) and SMB1 servers stay invisible.
+struct SmbLinkScan {
+    bool ok = false;        // false: the walk did not finish (error says why; stopped = cancelled)
+    bool stopped = false;
+    std::string error;
+    int items = 0;          // entries seen (files and folders, links included, hidden ones too)
+    int folders = 0;        // of which folders
+    int links = 0;          // entries that are certainly links: reparse attribute or a folder seen twice
+    int linksByAttr = 0;    //   (reparse attribute)
+    int linksByInode = 0;   //   (same folder id as another folder, same content)
+    int maybeLinks = 0;     // files with the same id, size and date as another file: a hard link or a link
+};
+// Walks `uri` (smb://host/share/folder) the way the delete does (depth limit 24, SMB lock held per
+// folder, never across the walk) and counts links. Blocks; call it from a worker thread. `stop` ends it.
+// `maxItems` > 0 ends the walk with an error after that many entries (a loop the server hides from the
+// ids would otherwise run to the depth limit through every branch).
+SmbLinkScan smbScanLinks(const std::string& uri, const std::atomic<bool>& stop, int maxItems = 0);
+
 // A navigable file browser over local storage and SMB network shares. Pure model
 // (no rendering): the app drives selection/navigation and the renderer draws the
 // entries() list. SMB files are downloaded to local storage before playback.
