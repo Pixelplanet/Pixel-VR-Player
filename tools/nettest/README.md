@@ -152,9 +152,9 @@ Each test derives its expectations by walking the served copy on disk, so adding
 
 - `INFO delete/smb-*: symlink to a folder / file inside a deleted folder`: records what happens (checked too). The
   link to a folder (its target is beside `Link Holder`) is found by the check and kept: the folder it points to is
-  intact, the result is "Deleted, except 1 link (kept)". The link to a file has the id, size and date of the file
-  (a "maybe": a hard link looks the same) and is deleted normally, and **Samba deletes the file it points to**
-  (`notes.txt`; the link stays, dangling and hidden). SFTP removes only the links (checked).
+  intact. The link to a file has the id, size and date of the file (a "maybe": a hard link looks the same): it is kept
+  too (on Samba deleting a file symlink deletes the file it points to), so the result is "Deleted, except 2 items
+  (kept)" and `notes.txt` is intact. SFTP removes only the links (checked).
 - `INFO delete/links/*wide/wide`, `INFO delete/links/smb1/*`: what the delete did where links cannot be detected
   (it depends on the listing order, so it is recorded, not compared).
 
@@ -220,11 +220,13 @@ WebDAV deletes on the server). "(empty) is deleted permanently." for an empty fo
 "It could not be checked for links (<why>)." and the delete is still offered. The delete skips the detected links
 (never entered, never removed) and a folder inside that one of them shares its id with (which of the two names is the
 link cannot be told), leaves the folders holding them, and says "Deleted, except 3 links (kept)". "Maybe" links (same
-file id, size and date) are deleted normally. What `delete/links` asserts on the lab (`withlinks/` deleted):
+file id, size and date: a hard link or a file symlink, which of the names is the link cannot be told) are kept too, every name
+inside the folder; the question gets "N files appear twice under different names (a link or a second name of the same file).
+They are kept." (1: "... Both names are kept.") before the last line, and the result counts them: "Deleted, except 5 items (kept)". What `delete/links` asserts on the lab (`withlinks/` deleted):
 
 | Samba setup | check | result | what the links point to |
 |---|---|---|---|
-| default / smb3 unix extensions (`-links`, and `-wide` without "allow insecure wide links") | 13 items, 3 links kept (`loop`, `link_sibling`, the `link_dir` / `realdir` pair; `realdir/sub/up` is inside the kept pair) | "Deleted, except 3 links (kept)" | sibling `plain/` and `realdir/` intact; outside the share intact (link hidden); **`link_far` (elsewhere in the share): its folder is deleted** |
+| default / smb3 unix extensions (`-links`, and `-wide` without "allow insecure wide links") | 13 items, 3 links kept (`loop`, `link_sibling`, the `link_dir` / `realdir` pair; `realdir/sub/up` is inside the kept pair) + 3 names of one file (`real.txt`, `hardlink.txt`, `link_file`) | "Deleted, except 6 items (kept)" | sibling `plain/` and `realdir/` intact; outside the share intact (link hidden); **`link_far` (elsewhere in the share): its folder is deleted** |
 | `follow symlinks = no` | 6 items, no links (none listed) | "Could not delete ...: the folder is not empty" (stops at the first folder holding a hidden link) | all intact |
 | insecure wide links (`-wide` with "allow insecure wide links") | 16 items, 3 links kept | "Could not delete ...: a link on the server could not be removed" (Samba refuses to remove a wide link, after its contents went) | kept ones intact; **the undetectable link it stopped at (`link_far` or `link_out_dir`, by listing order) is emptied first** |
 | SMB1 | fails: "the folders are nested too deep" (no ids; the loop is followed) | "Could not delete ...: the folders are nested too deep" | **followed links are emptied (here `plain/` via `link_sibling`)**; outside the share intact |

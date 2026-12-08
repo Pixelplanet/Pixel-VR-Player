@@ -1327,16 +1327,17 @@ void deleteTests(const Target& t) {
             check(cd.checked && cd.c.ok && cd.c.keptLinks == 1 && cd.c.keptLinkDirs == 1 && cd.c.items == 3,
                   tag + "Link Holder: the check finds the link to a folder (3 items)", checkText(cd));
             check(contains(cd.question, "\"Link Holder/\" and 3 items in it are deleted permanently.\nThis folder contains 1 link to another folder. It is "
-                                        "kept, so what it points to is not deleted.\n" + std::string(kSmbLinkWarning)),
+                                        "kept, so what it points to is not deleted.\n1 file appears twice under different names (a link or a second name of the same file). "
+                                        "Both names are kept.\n" + std::string(kSmbLinkWarning)),
                   tag + "Link Holder: the question says so", cd.question);
-            check(d.ok && d.msg == "Deleted, except 1 link (kept)" && left == 3 && fs::exists(t.dir / "Link Target Dir"),
+            check(d.ok && d.msg == "Deleted, except 2 items (kept)" && left == 3 && fs::exists(t.dir / "Link Target Dir"),
                   tag + "Link Holder: deleted except the link; the folder it points to is intact", d.msg + "; target files left: " + std::to_string(left) + "/3");
             check(!fs::exists(t.dir / "Link Holder/real.txt") && !holderGone, tag + "Link Holder: its file is deleted, the folder stays (it holds the link)",
                   left2);
-            // (Owner decision: maybe-links are deleted normally. Samba then deletes the file the link points to.)
-            check(notesBefore && !fs::exists(t.dir / "notes.txt"),
-                  tag + "Link Holder: the file link (only a 'maybe') is deleted normally, and Samba deletes the file it points to (documented)",
-                  fs::exists(t.dir / "notes.txt") ? "notes.txt intact" : "notes.txt deleted");
+            // (Owner decision: a same-file name is kept too: Samba deletes the file a deleted file symlink points to.)
+            check(notesBefore && fs::exists(t.dir / "notes.txt") && left2.find("link to file") != std::string::npos,
+                  tag + "Link Holder: the file link (a 'maybe') survives with the file it points to",
+                  left2 + (fs::exists(t.dir / "notes.txt") ? "; notes.txt intact" : "; notes.txt deleted"));
             info(tag + "symlink to a folder / file inside a deleted folder (behaviour)",
                  std::string("delete ") + (d.ok ? "ok: " + d.msg : "failed: " + d.msg) + "; 'Link Holder' " + (holderGone ? "gone" : "still there") +
                      "; files left in the link's target folder: " + std::to_string(left) + " of 3; the file the file-link pointed to: " +
@@ -1422,7 +1423,8 @@ void linkTests() {
     auto sum = [](const SmbLinkScan& r) {
         return std::string(r.ok ? "ok" : "error '" + r.error + "'") + ", " + std::to_string(r.items) + " items, " + std::to_string(r.folders) +
                " folders, " + std::to_string(r.links) + " links (" + std::to_string(r.linksByInode) + " by id, " + std::to_string(r.linksByAttr) +
-               " by attribute), " + std::to_string(r.maybeLinks) + " maybe";
+               " by attribute), " + std::to_string(r.maybeLinks) + " maybe (" + std::to_string(r.maybeFiles) + " files, " +
+               std::to_string(r.maybePaths.size()) + " names)";
     };
     for (const LinkVariant& v : variants) {
         for (const char* share : {"links", "nofollow", "wide"}) {
@@ -1454,6 +1456,14 @@ void linkTests() {
             const int maybe = wideShown ? 3 : 2;  // real.txt = hardlink.txt = link_file (+ secret.txt = link_out_file)
             check(r.ok && r.links == 4 && r.linksByInode == 4 && r.linksByAttr == 0, tag + "links to folders found by id (4 of 5 visible; link_far is not detectable)", sum(r));
             check(r.ok && r.items == items && r.maybeLinks == maybe, tag + "items and same-file ids", sum(r));
+            // the names of a same-file pair inside the folder are both to be kept (real.txt + hardlink.txt, link_file: three names, one file)
+            {
+                auto has = [&](const std::string& n2) {
+                    for (const std::string& p : r.keepPaths) if (p.size() > n2.size() && p.compare(p.size() - n2.size() - 1, std::string::npos, "/" + n2) == 0) return true;
+                    return false;
+                };
+                check(r.ok && r.maybePaths.size() >= 2 && has("hardlink.txt"), tag + "same-file names are in the keep list", sum(r));
+            }
         }
     }
     // Windows-like: the server marks reparse points (junction, symlink) with attribute 0x400. Samba never does,
@@ -1472,6 +1482,7 @@ void linkTests() {
         const std::string tag = "links/default/guest: ";
         const SmbLinkScan r = smbScanLinks("smb://" + C.smbHost + "/guest/Link Holder", never);
         check(r.ok && r.links == 1 && r.maybeLinks == 1 && r.items == 3, tag + "Link Holder: both links found through the parent folder's ids", sum(r));
+        check(r.ok && r.maybeFiles == 1 && r.maybePaths.size() == 1 && !r.keepPaths.empty(), tag + "Link Holder: the file link (the name beside the folder is not ours) is kept", sum(r));
         const SmbLinkScan top = smbScanLinks("smb://" + C.smbHost + "/guest/Many Files", never);
         check(top.ok && top.links == 0 && top.items == 300, tag + "300 files, no links", sum(top));
     }
@@ -3316,6 +3327,16 @@ void deleteQuestionTests() {
     check(two == "\"Folder/\" and 1,234 items in it are deleted permanently.\nThis folder contains 2 links to other folders. They are kept, so what "
                  "they point to is not deleted.\n" + w,
           tag + "links found: said, and that they are kept", two);
+    c.keptMaybe = 3;
+    const std::string maybe3 = networkDeleteQuestion("Folder/", true, true, &c);
+    check(contains(maybe3, "contains 2 links to other folders. They are kept, so what they point to is not deleted.\n3 files appear twice under different "
+                           "names (a link or a second name of the same file). They are kept.\n" + w) && maybe3.size() > w.size(),
+          tag + "same-file names: said, before the always-line", maybe3);
+    c.keptMaybe = 1;
+    const std::string maybe1 = networkDeleteQuestion("Folder/", true, true, &c);
+    check(contains(maybe1, "\n1 file appears twice under different names (a link or a second name of the same file). Both names are kept.\n" + w),
+          tag + "one file with two names: singular text", maybe1);
+    c.keptMaybe = 0;
     c.keptLinks = c.keptLinkDirs = 1;
     c.items = 1;
     const std::string one = networkDeleteQuestion("Folder/", true, true, &c);
@@ -3405,8 +3426,9 @@ void linkDeleteTests() {
                 // its contents went: the delete stops at the first undetectable one it meets (link_far or
                 // link_out_dir: listing order, which depends on the file system), having emptied it.
                 check(cd.c.ok && cd.c.keptLinks == 3 && cd.c.keptTargets == 1 && cd.c.items == items, tag + "the check: 3 links kept, 16 items", checkText(cd));
-                check(contains(cd.question, "This folder contains 3 links to other folders. They are kept, so what they point to is not deleted.\n"),
-                      tag + "the question names the links", cd.question);
+                check(contains(cd.question, "This folder contains 3 links to other folders. They are kept, so what they point to is not deleted.\n"
+                                            "2 files appear twice under different names (a link or a second name of the same file). They are kept.\n"),
+                      tag + "the question names the links and the same-file names", cd.question);
                 check(cd.d.started && !cd.d.ok && contains(cd.d.msg, "a link on the server could not be removed"),
                       tag + "the delete stops at a link Samba will not remove: 'a link on the server could not be removed'", cd.d.msg);
                 check(has(lab / "plain/a.txt") && has(lab / "withlinks/realdir/in.txt") && has(lab / "withlinks/realdir/sub/deep.txt"),
@@ -3421,8 +3443,9 @@ void linkDeleteTests() {
                 // its contents went: the delete stops at the first undetectable one it meets (link_far or
                 // link_out_dir: listing order, which depends on the file system), having emptied it.
                 check(cd.c.ok && cd.c.keptLinks == 3 && cd.c.keptTargets == 1 && cd.c.items == items, tag + "the check: 3 links kept, 16 items", checkText(cd));
-                check(contains(cd.question, "This folder contains 3 links to other folders. They are kept, so what they point to is not deleted.\n"),
-                      tag + "the question names the links", cd.question);
+                check(contains(cd.question, "This folder contains 3 links to other folders. They are kept, so what they point to is not deleted.\n"
+                                            "2 files appear twice under different names (a link or a second name of the same file). They are kept.\n"),
+                      tag + "the question names the links and the same-file names", cd.question);
                 check(cd.d.started && !cd.d.ok && contains(cd.d.msg, "a link on the server could not be removed"),
                       tag + "the delete stops at a link Samba will not remove: 'a link on the server could not be removed'", cd.d.msg);
                 check(has(lab / "plain/a.txt") && has(lab / "withlinks/realdir/in.txt") && has(lab / "withlinks/realdir/sub/deep.txt"),
@@ -3432,17 +3455,19 @@ void linkDeleteTests() {
                 info(tag + "insecure wide links: what the delete did", cd.d.msg + "; " + state());
                 continue;
             }
-            check(cd.c.ok && cd.c.keptLinks == 3 && cd.c.keptLinkDirs == 3 && cd.c.keptTargets == 1 && cd.c.items == items,
+            check(cd.c.ok && cd.c.keptLinks == 3 && cd.c.keptLinkDirs == 3 && cd.c.keptTargets == 1 && cd.c.keptMaybe == 1 && cd.c.keptMaybeNames == 3 && cd.c.items == items,
                   tag + "the check: 3 links kept (loop, link_sibling, link_dir / realdir with its pair), " + std::to_string(items) + " items",
                   checkText(cd));
             check(contains(cd.question, "\"withlinks/\" and " + std::to_string(items) + " items in it are deleted permanently.\nThis folder contains 3 links to "
-                                        "other folders. They are kept, so what they point to is not deleted.\n"),
+                                        "other folders. They are kept, so what they point to is not deleted.\n1 file appears twice under different names "
+                                        "(a link or a second name of the same file). Both names are kept.\n"),
                   tag + "the question names the items and the links", cd.question);
-            check(cd.d.ok && cd.d.msg == "Deleted, except 3 links (kept)", tag + "the result: 'Deleted, except 3 links (kept)'", cd.d.msg);
+            check(cd.d.ok && cd.d.msg == "Deleted, except 6 items (kept)",
+                  tag + "the result: 'Deleted, except 6 items (kept)' (3 links, 3 names of one file)", cd.d.msg);
             check(has(lab / "plain/a.txt") && has(lab / "plain/sub/b.txt"), tag + "the sibling folder a link points to is intact", state());
             check(has(lab / "withlinks/realdir/in.txt") && has(lab / "withlinks/realdir/sub/deep.txt"),
                   tag + "the folder inside that a link points to stays with it", state());
-            check(!has(lab / "withlinks/real.txt") && !has(lab / "withlinks/hardlink.txt"), tag + "the rest is deleted (a file and its hard link)", state());
+            check(has(lab / "withlinks/real.txt") && has(lab / "withlinks/hardlink.txt"), tag + "a file and its hard link / file link: all names are kept", state());
             check(has(lab / "withlinks"), tag + "withlinks/ stays (it holds the kept links)", state());
             check(!has(lab / "other/far_target/f.txt"),
                   tag + "link_far (a folder elsewhere in the share: not detectable): what it points to IS deleted (documented)", state());
