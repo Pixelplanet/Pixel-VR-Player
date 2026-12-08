@@ -6,7 +6,7 @@
 #     --no-build   do not run cmake (use the net_test that is already built)
 #     --asan       build (build-pool-asan, first time ~3 min) and run with AddressSanitizer + UBSan
 #     --tsan       the same with ThreadSanitizer (build-pool-tsan; 5-10 times slower)
-#   net_test options (see net_test.cpp): --only login,list,sort,play,download,robust,thumbs,delete,logs
+#   net_test options (see net_test.cpp): --only login,list,sort,play,download,robust,thumbs,links,delete,logs
 #                                        --targets smb-guest,smb-secure,smb-locked,sftp,dav
 # Exit code: 0 = no check failed; otherwise the number of failed checks (2 = could not run at all).
 set -uo pipefail

@@ -450,9 +450,10 @@ std::string loginErrorText(const std::string& path) {
 const char* const kNoPermissionText = "no permission to open this file on the share";
 }  // namespace
 
-std::unique_ptr<RemoteFile> openRemoteMedia(const std::string& path, std::string& err, bool smallReads) {
+std::unique_ptr<RemoteFile> openRemoteMedia(const std::string& path, std::string& err, bool smallReads,
+                                            std::function<bool()> cancelled) {
     if (path.rfind("smb://", 0) != 0) {
-        std::unique_ptr<RemoteFile> f = remoteOpen(path, err, smallReads);
+        std::unique_ptr<RemoteFile> f = remoteOpen(path, err, smallReads, std::move(cancelled));
         if (!f && isRemoteLoginError(err)) err = loginErrorText(path);
         if (!f && isRemotePermissionError(err)) err = kNoPermissionText;
         return f;
@@ -511,6 +512,7 @@ bool listRemoteFolder(const std::string& uri, std::vector<RemoteEntry>& out, std
     }
     if (uri.rfind("smb://", 0) != 0) {
         const bool ok = remoteList(uri, out, err);
+        for (RemoteEntry& e : out) e.hidden = !e.name.empty() && e.name[0] == '.';  // (as the browser lists them)
         if (!ok && isRemoteLoginError(err)) err = loginErrorText(uri);
         if (!ok && isRemotePermissionError(err)) err = kNoPermissionText;
         return ok;
@@ -573,6 +575,7 @@ bool listRemoteFolder(const std::string& uri, std::vector<RemoteEntry>& out, std
         e.dir = S_ISDIR(st.st_mode);
         e.size = static_cast<uint64_t>(st.st_size);
         e.mtime = static_cast<int64_t>(st.st_mtime);
+        e.hidden = (fi->attrs & 0x2) != 0;  // FILE_ATTRIBUTE_HIDDEN: the server decides (as the browser)
         out.push_back(std::move(e));
     }
     {
@@ -620,7 +623,9 @@ struct ReadAhead {
     bool stop = false;
     bool reported = false;  // counted in netplay (start .. shutdown)
 
-    bool start(std::unique_ptr<RemoteFile> src) {
+    // `alreadyCounted`: the caller reported the stream to netplay before opening it (it is closed there
+    // by shutdown()).
+    bool start(std::unique_ptr<RemoteFile> src, bool alreadyCounted = false) {
         std::lock_guard<std::mutex> lk(mutex);
         source = std::move(src);
         fileSize = source->size();
@@ -628,9 +633,10 @@ struct ReadAhead {
         consumePos = prefetchPos = 0;
         pendingSeek = eof = stop = false;
         ring.assign(kCapacity, 0);
+        if (reported && alreadyCounted) netplay::streamClosed();  // (never counted twice)
         if (!reported) {
             reported = true;
-            netplay::streamOpened();  // (thumbnails wait while this stream reads)
+            if (!alreadyCounted) netplay::streamOpened();  // (thumbnails wait while this stream reads)
         }
         thread = std::thread([this] { run(); });
         return true;
@@ -3028,8 +3034,17 @@ bool MediaEngine::open(const std::string& path) {
         }
     } else if (isRemotePath(path)) {
         std::string err;
-        std::unique_ptr<RemoteFile> remote = openRemoteMedia(path, err);
+        // The stream counts for netplay from before the open (a connect, a login, the first reads), so a
+        // thumbnail being made gives way at its next read instead of taking turns with this open for the
+        // SMB lock and the link. Handed over to the read-ahead below (counted once), or closed on failure.
+        netplay::streamOpened();
+        std::unique_ptr<RemoteFile> remote;
+        {
+            netplay::Waiting w;
+            remote = openRemoteMedia(path, err);
+        }
         if (!remote) {
+            netplay::streamClosed();
             impl_->setLastError(err);
             // (The reason first: for a vault share the rest of the line after the address is hidden.)
             // (The error text can name the server bare, which the log's net does not catch.)
@@ -3037,10 +3052,11 @@ bool MediaEngine::open(const std::string& path) {
             return false;
         }
         if (impl_->openAborted.load(std::memory_order_acquire)) {
+            netplay::streamClosed();
             impl_->setLastError("cancelled");
             return false;
         }
-        impl_->remoteReader.start(std::move(remote));
+        impl_->remoteReader.start(std::move(remote), /*alreadyCounted=*/true);
         impl_->networkSource.store(true);
         if (impl_->openAborted.load(std::memory_order_acquire)) {
             impl_->remoteReader.abort();

@@ -48,6 +48,16 @@ constexpr int kThumbH = ThumbnailCache::kHeight;
 constexpr std::size_t kMaxCached = 300;
 constexpr std::size_t kThumbBytes = kThumbW * kThumbH * 4;
 
+static int64_t steadyMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+// A queued file (local or network) nobody asked for in this long is no longer listed (the folder was
+// left): dropped. App asks for every listed file each frame.
+constexpr int64_t kNetForgetMs = 10'000;
+// A local file asked for as a visible card within this long is "visible": network thumbnails wait for it.
+constexpr int64_t kLocalVisibleMs = 1'500;
+
 struct DiskMetaHeader {
     uint32_t magic = 0x5056524D; // 'PVRM'
     int32_t width = 0;
@@ -88,22 +98,38 @@ static bool sourceDeleted(const std::string& path) {
     return !fs::exists(path, ec);
 }
 
+// Network thumbnails (and folder notes) in the normal cache: cut back to this much at each start, the
+// least recently shown first (it may grow past it until the next one). (A file changed or renamed on the
+// share leaves its old thumbnail behind.)
+constexpr std::uintmax_t kNetCacheCap = 1ull << 30;
+
 static void pruneThumbnails(const std::string& dir) {
     std::error_code ec;
     if (dir.empty() || !fs::is_directory(dir, ec)) return;
     using namespace std::chrono_literals;
     const auto now = fs::file_time_type::clock::now();
     constexpr auto kUnknownMaxAge = 30 * 24h;   // no recorded source
-    constexpr auto kUnusedMaxAge = 180 * 24h;   // e.g. SMB paths we can't check cheaply
+    constexpr auto kUnusedMaxAge = 180 * 24h;   // local files on a drive that is not mounted
+    constexpr auto kNetMaxAge = 30 * 24h;       // network files (and folder notes) not shown for this long
     int removed = 0;
+    struct NetEntry {
+        fs::file_time_type used;
+        std::uintmax_t bytes = 0;
+        fs::path rgba, meta;  // (a folder note: only `meta`)
+    };
+    std::vector<NetEntry> net;
     std::vector<fs::path> files;
     for (const auto& e : fs::directory_iterator(dir, ec)) files.push_back(e.path());
     for (const fs::path& p : files) {
         if (p.extension() == ".dir") {  // which video a network folder's card shows: by age only
             std::error_code te;
-            if (now - fs::last_write_time(p, te) > kUnusedMaxAge && !te) {
+            const auto used = fs::last_write_time(p, te);
+            if (te) continue;
+            if (now - used > kNetMaxAge) {
                 fs::remove(p, te);
                 ++removed;
+            } else {
+                net.push_back({used, fs::file_size(p, te), {}, p});
             }
             continue;
         }
@@ -123,14 +149,41 @@ static void pruneThumbnails(const std::string& dir) {
             source.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
         }
         bool drop;
+        const bool network = !source.empty() && source[0] != '/';
         if (!source.empty() && source[0] == '/') drop = sourceDeleted(source) || age > kUnusedMaxAge;
-        else if (!source.empty()) drop = age > kUnusedMaxAge;
+        else if (network) drop = age > kNetMaxAge;
         else drop = age > kUnknownMaxAge;
         if (drop) {
             fs::remove(rgba, te);
             fs::remove(meta, te);
             ++removed;
+        } else if (network) {
+            std::error_code se;
+            std::uintmax_t bytes = 0;
+            for (const fs::path& f : {rgba, meta}) {
+                const auto n = fs::file_size(f, se);
+                if (!se) bytes += n;
+            }
+            net.push_back({now - age, bytes, rgba, meta});
         }
+    }
+    // Over the cap: the least recently shown network thumbnails go.
+    std::uintmax_t total = 0;
+    for (const NetEntry& n : net) total += n.bytes;
+    if (total > kNetCacheCap) {
+        std::sort(net.begin(), net.end(), [](const NetEntry& a, const NetEntry& b) { return a.used < b.used; });
+        int capped = 0;
+        for (const NetEntry& n : net) {
+            if (total <= kNetCacheCap) break;
+            std::error_code te;
+            if (!n.rgba.empty()) fs::remove(n.rgba, te);
+            fs::remove(n.meta, te);
+            total -= n.bytes;
+            ++capped;
+        }
+        removed += capped;
+        PIXELVR_LOG_INFO("Thumbnails: network thumbnails over %llu MB, the %d least recently shown removed",
+                         static_cast<unsigned long long>(kNetCacheCap >> 20), capped);
     }
     if (removed > 0) PIXELVR_LOG_INFO("Thumbnails: removed %d unused from %s", removed, dir.c_str());
 }
@@ -169,6 +222,7 @@ ThumbnailCache::~ThumbnailCache() {
     }
     cv_.notify_all();
     netCv_.notify_all();
+    slotCv_.notify_all();
     if (worker_.joinable()) {
         worker_.join();
     }
@@ -191,21 +245,26 @@ void ThumbnailCache::request(const std::string& videoPath, bool highPriority) {
     if (!highPriority) {
         if (const auto m = metaCache_.find(videoPath); m != metaCache_.end() && m->second.ready) return;
     }
+    const int64_t now = steadyMs();
     if (highPriority) {
         // If already queued, move it to the front so visible items decode immediately
-        auto it = std::find(queue_.begin(), queue_.end(), videoPath);
-        if (it != queue_.end()) {
-            queue_.erase(it);
+        LocalAsk& ask = queuedPaths_[videoPath];
+        const bool queued = ask.askedMs != 0;
+        ask.askedMs = ask.highMs = now;
+        if (queued && !queue_.empty() && queue_.front() == videoPath) return;  // already next
+        if (queued) {
+            auto it = std::find(queue_.begin(), queue_.end(), videoPath);
+            if (it != queue_.end()) queue_.erase(it);
         }
-        queuedPaths_[videoPath] = true;
         queue_.push_front(videoPath);
         cv_.notify_one();
         return;
     }
-    if (queuedPaths_.find(videoPath) != queuedPaths_.end()) {
+    if (const auto q = queuedPaths_.find(videoPath); q != queuedPaths_.end()) {
+        q->second.askedMs = now;  // still listed
         return;
     }
-    queuedPaths_[videoPath] = true;
+    queuedPaths_[videoPath].askedMs = now;
     queue_.push_back(videoPath);
     cv_.notify_one();
 }
@@ -283,6 +342,10 @@ struct ThumbnailCache::NetRead {
     int seeks = 0;
     // Why it ended early: 1 a network video plays, 2 stopped / vault locked, 3 too slow, 4 read error.
     int why = 0;
+    // The decode slot (shared with the local worker) is held by this thumbnail now. Never while waiting
+    // for the server: a read or seek gives it back and takes it again afterwards.
+    ThumbnailCache* owner = nullptr;
+    bool slotHeld = false;
 #ifdef PIXELVR_HAVE_MEDIA
     AVIOContext* ctx = nullptr;
 #endif
@@ -294,19 +357,34 @@ struct ThumbnailCache::NetRead {
         }
 #endif
     }
-    bool cancelled() {
+    // (deadline false: everything but the deadline, while waiting for the local worker.)
+    bool cancelled(bool deadlineCounts = true) {
         if (why == 0) {
             if (stop->load() || (vault && !vaultcrypto::hasKey())) why = 2;
             else if (netplay::busy()) why = 1;
-            else if (std::chrono::steady_clock::now() > deadline) why = 3;
+            else if (deadlineCounts && std::chrono::steady_clock::now() > deadline) why = 3;
         }
         return why != 0;
+    }
+    // Around a read or seek inside a decode step (FFmpeg's stream probe reads while it decodes): the
+    // slot is given back first, so a visible local card does not wait for a slow or stalled server.
+    bool ioBegin() {
+        if (!slotHeld) return false;
+        owner->netDecodeEnd();
+        slotHeld = false;
+        return true;
+    }
+    bool ioEnd(bool hadSlot) {
+        if (hadSlot) slotHeld = owner->netDecodeBegin(*this);
+        return !hadSlot || slotHeld;
     }
 #ifdef PIXELVR_HAVE_MEDIA
     static int readCb(void* opaque, uint8_t* buf, int size) {
         auto* n = static_cast<NetRead*>(opaque);
         if (n->cancelled()) return AVERROR_EXIT;
+        const bool hadSlot = n->ioBegin();
         const int got = n->file->read(buf, size);
+        if (!n->ioEnd(hadSlot)) return AVERROR_EXIT;  // (ended while waiting for the slot)
         if (got < 0) {
             // (A read that failed after the player stopped, a video started or the vault locked meanwhile
             // ended for that reason.)
@@ -326,7 +404,9 @@ struct ThumbnailCache::NetRead {
                                                       : (w == SEEK_END && size >= 0 ? size + offset : -1);
         if (target < 0 || n->cancelled()) return -1;
         if (target == n->pos) return target;
-        if (!n->file->seek(target)) return -1;
+        const bool hadSlot = n->ioBegin();
+        const bool moved = n->file->seek(target);
+        if (!n->ioEnd(hadSlot) || !moved) return -1;
         ++n->seeks;
         n->pos = target;
         return target;
@@ -334,6 +414,68 @@ struct ThumbnailCache::NetRead {
     static int interruptCb(void* opaque) { return static_cast<NetRead*>(opaque)->cancelled() ? 1 : 0; }
 #endif
 };
+
+bool ThumbnailCache::extractLocal(const std::string& path, std::vector<uint8_t>& outRgba, MediaMeta& outMeta) {
+    {
+        std::unique_lock<std::mutex> lk(mutex_);
+        // A visible card goes first: the network worker stops at its next decode step. A background file
+        // lets a network step that is already waiting go first (else it could wait out a whole folder).
+        if (localUrgent_) localBusy_ = true;
+        slotCv_.wait(lk, [this] { return stop_.load() || (!netDecoding_ && (localUrgent_ || !netWantsSlot_)); });
+        if (stop_.load()) {  // quitting: not a whole decode first (an 8K one takes seconds)
+            localBusy_ = false;
+            localUrgent_ = false;
+            return false;
+        }
+        localBusy_ = true;
+        netStats_.maxDecodes = std::max(netStats_.maxDecodes, ++decodesNow_);
+    }
+    const bool ok = extractThumbnailAndMeta(path, outRgba, outMeta);
+    {
+        std::lock_guard<std::mutex> lk(mutex_);
+        --decodesNow_;
+        localBusy_ = false;
+        localUrgent_ = false;
+        if (ok && !outRgba.empty()) ++netStats_.localMade;
+    }
+    slotCv_.notify_all();
+    netCv_.notify_all();
+    return ok;
+}
+
+bool ThumbnailCache::netDecodeBegin(NetRead& net) {
+    std::unique_lock<std::mutex> lk(mutex_);
+    const auto t0 = std::chrono::steady_clock::now();
+    netWantsSlot_ = true;
+    // (Waiting for the local worker is not the server's slowness: the deadline does not count meanwhile,
+    // and moves on by the time waited.)
+    while (localBusy_ && !net.cancelled(false)) slotCv_.wait_for(lk, std::chrono::milliseconds(50));
+    netWantsSlot_ = false;
+    net.deadline += std::chrono::steady_clock::now() - t0;
+    if (net.cancelled()) {
+        lk.unlock();
+        slotCv_.notify_all();
+        return false;
+    }
+    netDecoding_ = true;
+    netStats_.maxDecodes = std::max(netStats_.maxDecodes, ++decodesNow_);
+    return true;
+}
+
+void ThumbnailCache::netDecodeEnd() {
+    {
+        std::lock_guard<std::mutex> lk(mutex_);
+        netDecoding_ = false;
+        --decodesNow_;
+    }
+    slotCv_.notify_all();
+}
+
+void ThumbnailCache::setNetTimingForTest(int deadlineMs, int64_t retryMs) {
+    std::lock_guard<std::mutex> lk(mutex_);
+    netDeadlineMs_ = deadlineMs;
+    netRetryMs_ = retryMs;
+}
 
 bool ThumbnailCache::extractThumbnailAndMeta(const std::string& videoPath,
                                              std::vector<uint8_t>& outRgba,
@@ -375,9 +517,28 @@ bool ThumbnailCache::extractThumbnailAndMeta(const std::string& videoPath,
                       rate && length);
         }
     }
-    if (probe && avformat_find_stream_info(fmt, nullptr) < 0) {
-        avformat_close_input(&fmt);
-        return false;
+    // (Over the network each decode step takes the decode slot: never at the same time as a local one.)
+    // (Reads and seeks inside a step give it back meanwhile: NetRead::ioBegin.)
+    struct Slot {
+        ThumbnailCache* self;
+        NetRead* net;
+        bool take() {
+            if (net && !net->slotHeld) net->slotHeld = self->netDecodeBegin(*net);
+            return !net || net->slotHeld;
+        }
+        void give() {
+            if (net && net->slotHeld) self->netDecodeEnd();
+            if (net) net->slotHeld = false;
+        }
+        ~Slot() { give(); }
+    } slot{this, net};
+    if (probe) {
+        const bool found = slot.take() && avformat_find_stream_info(fmt, nullptr) >= 0;
+        slot.give();
+        if (!found) {
+            avformat_close_input(&fmt);
+            return false;
+        }
     }
 
     int vIdx = findVideoStream(fmt);  // cover art is not video
@@ -389,7 +550,8 @@ bool ThumbnailCache::extractThumbnailAndMeta(const std::string& videoPath,
             outMeta.ready = true;
             std::vector<uint8_t> cover;
             int cw = 0, ch = 0;
-            decodeCoverArt(fmt, cover, cw, ch);
+            if (slot.take()) decodeCoverArt(fmt, cover, cw, ch);
+            slot.give();
             composeAudioCard(cover, cw, ch, kThumbW, kThumbH, outRgba);
         }
         avformat_close_input(&fmt);
@@ -428,17 +590,51 @@ bool ThumbnailCache::extractThumbnailAndMeta(const std::string& videoPath,
         return false;
     }
     avcodec_parameters_to_context(ctx, st->codecpar);
+    // One picture, from a keyframe: slice threads only (frame threads read and decode extra frames before
+    // the first comes out), non-key frames skipped, no reordering delay (dav1d: no frame queue), so the
+    // keyframe's packet gives the picture.
     ctx->thread_count = 2;
+    ctx->thread_type = FF_THREAD_SLICE;
+    ctx->skip_frame = AVDISCARD_NONKEY;
+    ctx->flags |= AV_CODEC_FLAG_LOW_DELAY;
     ctx->skip_loop_filter = AVDISCARD_ALL;
-    if (avcodec_open2(ctx, dec, nullptr) < 0) {
+    AVDictionary* decOpts = nullptr;
+    if (std::strcmp(dec->name, "libdav1d") == 0) av_dict_set(&decOpts, "max_frame_delay", "1", 0);
+    const int opened = avcodec_open2(ctx, dec, &decOpts);
+    av_dict_free(&decOpts);
+    if (opened < 0) {
         avcodec_free_context(&ctx);
         avformat_close_input(&fmt);
         return false;
     }
 
-    // Seek ~10% into the clip (clamped between 3s and 30s) to avoid black intros
-    if (outMeta.durationSec > 6.0) {
-        double targetSec = std::clamp(outMeta.durationSec * 0.10, 3.0, 30.0);
+    // Seek ~10% into the clip (clamped between 3s and 30s) to avoid black intros. Over the network only
+    // when the file's index reaches that far: without one (an mkv without cues) FFmpeg reads its way
+    // there, ~10% of the file; the first keyframe is taken instead. (Matroska loads its cues on the first
+    // seek: a seek to the start, cheap either way, tells.)
+    const double seekSec = std::clamp(outMeta.durationSec * 0.10, 3.0, 30.0);
+    auto indexReaches = [&](double sec) {
+        const int n = avformat_index_get_entries_count(st);
+        const AVIndexEntry* last = n > 0 ? avformat_index_get_entry(st, n - 1) : nullptr;
+        return last && last->timestamp != AV_NOPTS_VALUE && st->time_base.den > 0 &&
+               static_cast<double>(last->timestamp) * av_q2d(st->time_base) >= sec - 1.0;
+    };
+    bool indexed = !net || indexReaches(seekSec);
+    if (!indexed && outMeta.durationSec > 6.0) {
+        // (A seek to before the start: with cues they load, and it lands on the first one. Without,
+        // FFmpeg's generic seek reads up to the first keyframe (a seek to 0 would read on to the next
+        // one) and indexes it; the byte seek back to it is the cheap way there (matroska would read on to
+        // the next keyframe again for a time seek past its last index entry).)
+        const int64_t first = st->start_time != AV_NOPTS_VALUE ? st->start_time : 0;
+        av_seek_frame(fmt, vIdx, first - 1, AVSEEK_FLAG_BACKWARD);
+        indexed = indexReaches(seekSec);
+        if (!indexed && avformat_index_get_entries_count(st) > 0) {
+            av_seek_frame(fmt, vIdx, avformat_index_get_entry(st, 0)->pos, AVSEEK_FLAG_BYTE);
+        }
+        avcodec_flush_buffers(ctx);
+    }
+    if (outMeta.durationSec > 6.0 && indexed) {
+        double targetSec = seekSec;
         int64_t ts = static_cast<int64_t>(targetSec * AV_TIME_BASE);
         av_seek_frame(fmt, -1, ts, AVSEEK_FLAG_BACKWARD);
         avcodec_flush_buffers(ctx);
@@ -448,26 +644,52 @@ bool ThumbnailCache::extractThumbnailAndMeta(const std::string& videoPath,
     AVFrame* frame = av_frame_alloc();
     bool gotFrame = false;
 
+    // Only keyframes are decoded. H.264 I pictures that are not IDR and carry no recovery point never
+    // count as one (some broadcast TS recordings, files cut out of a stream): after 50 packets without a
+    // picture every picture is decoded (FFmpeg's H.264 decoder puts out none built on missing references;
+    // it takes the next I picture when the stream uses one reference frame, else none comes out, as before
+    // the keyframe-only decoder), and when none came out at all, once more from the start like that.
+    const bool h264 = st->codecpar->codec_id == AV_CODEC_ID_H264;
     auto decodeAttempt = [&]() {
         int packetsRead = 0;
         while (packetsRead < 300 && av_read_frame(fmt, pkt) >= 0) {
             if (pkt->stream_index == vIdx) {
-                ++packetsRead;
+                if (++packetsRead > 50 && h264) ctx->skip_frame = AVDISCARD_DEFAULT;
+                if (!slot.take()) {
+                    av_packet_unref(pkt);
+                    break;
+                }
                 if (avcodec_send_packet(ctx, pkt) == 0) {
-                    if (avcodec_receive_frame(ctx, frame) == 0) {
+                    int rc = avcodec_receive_frame(ctx, frame);
+                    if (rc == AVERROR(EAGAIN) && (pkt->flags & AV_PKT_FLAG_KEY)) {
+                        // A decoder that holds the keyframe back for reordering (HEVC's output delay):
+                        // drained, so it comes out now instead of after more packets.
+                        avcodec_send_packet(ctx, nullptr);
+                        rc = avcodec_receive_frame(ctx, frame);
+                        if (rc != 0) avcodec_flush_buffers(ctx);  // (and on with the next packets)
+                    }
+                    if (rc == 0) {
                         gotFrame = true;
+                        slot.give();
                         av_packet_unref(pkt);
                         break;
                     }
                 }
+                slot.give();
             }
             av_packet_unref(pkt);
         }
     };
 
     decodeAttempt();
-    if (!gotFrame && outMeta.durationSec > 6.0) {
+    if (!gotFrame && outMeta.durationSec > 6.0 && indexed) {
         // Fallback to start of file if seek landed near EOF
+        av_seek_frame(fmt, -1, 0, AVSEEK_FLAG_BACKWARD);
+        avcodec_flush_buffers(ctx);
+        decodeAttempt();
+    }
+    if (!gotFrame && ctx->skip_frame != AVDISCARD_DEFAULT && (!net || !net->cancelled())) {
+        ctx->skip_frame = AVDISCARD_DEFAULT;
         av_seek_frame(fmt, -1, 0, AVSEEK_FLAG_BACKWARD);
         avcodec_flush_buffers(ctx);
         decodeAttempt();
@@ -613,7 +835,7 @@ void ThumbnailCache::handlePrivate(const std::string& path) {
         if (readBytes(base + ".meta", mb) && vaultcrypto::decryptBlob(mb, mp)) parseMeta(mp);
         if (!meta.ready) {
             std::vector<uint8_t> dummy;
-            extractThumbnailAndMeta(path, dummy, meta);
+            extractLocal(path, dummy, meta);
             if (meta.ready) saveMeta();
         }
         fs::last_write_time(base + ".rgba", fs::file_time_type::clock::now(), ec);
@@ -625,7 +847,8 @@ void ThumbnailCache::handlePrivate(const std::string& path) {
         return;
     }
     std::vector<uint8_t> rgba;
-    const bool ok = extractThumbnailAndMeta(path, rgba, meta);
+    const bool ok = extractLocal(path, rgba, meta);
+    if (stop_.load()) return;
     if (meta.ready) saveMeta();
     if (ok && rgba.size() == kThumbBytes) {
         std::string enc;
@@ -684,7 +907,19 @@ void ThumbnailCache::workerLoop() {
             if (stop_.load()) break;
             path = queue_.front();
             queue_.pop_front();
-            queuedPaths_.erase(path);
+            LocalAsk ask;
+            if (const auto q = queuedPaths_.find(path); q != queuedPaths_.end()) {
+                ask = q->second;
+                queuedPaths_.erase(q);
+            }
+            const int64_t now = steadyMs();
+            if (now - ask.askedMs > kNetForgetMs) {
+                // Not asked for in a while: no longer listed (the folder was left). Made when it is
+                // listed again, instead of keeping network thumbnails waiting behind it.
+                ++netStats_.localDropped;
+                continue;
+            }
+            localUrgent_ = ask.highMs != 0 && now - ask.highMs < kLocalVisibleMs;
         }
 
         if (path.empty() || path[0] != '/') {
@@ -726,7 +961,7 @@ void ThumbnailCache::workerLoop() {
                 if (!meta.ready) {
                     // Quick metadata probe if .meta was not cached yet (or is old)
                     std::vector<uint8_t> dummy;
-                    extractThumbnailAndMeta(path, dummy, meta);
+                    extractLocal(path, dummy, meta);
                     if (meta.ready) writeMeta(metaFile, meta, path);
                 }
                 fs::last_write_time(cacheFile, fs::file_time_type::clock::now(), ec);  // recently used
@@ -739,7 +974,8 @@ void ThumbnailCache::workerLoop() {
 
         std::vector<uint8_t> rgba;
         MediaMeta meta{};
-        bool ok = extractThumbnailAndMeta(path, rgba, meta);
+        bool ok = extractLocal(path, rgba, meta);
+        if (stop_.load()) break;  // (quitting: not "failed")
         {
             // Moved into the vault (or deleted) while it was being decoded: nothing public is written.
             std::error_code gec;
@@ -769,19 +1005,15 @@ void ThumbnailCache::workerLoop() {
 
 // ---- Network shares ------------------------------------------------------------------------------
 namespace {
-int64_t steadyMs() {
-    return std::chrono::duration_cast<std::chrono::milliseconds>(
-               std::chrono::steady_clock::now().time_since_epoch())
-        .count();
-}
-// A queued file nobody asked for in this long is no longer listed (the folder was left): dropped.
-constexpr int64_t kNetForgetMs = 10'000;
-// A thumbnail that took longer than this is given up (a stalled or very slow server).
-constexpr int kNetDeadlineSec = 30;
-// A network failure (timeout, server gone) is tried again after this long; an unreadable file only
-// when it changed; a missing / refused login when the login changed (looked at once a second).
-constexpr int64_t kNetRetryMs = 5 * 60'000;
+// A network failure (server gone, too slow once) is tried again after netRetryMs_; one that ran past the
+// deadline twice at the same size and date, or an unreadable file, only when it changed; a missing /
+// refused login when the login changed (looked at once a second).
 constexpr int64_t kLoginLookMs = 1'000;
+// A folder card's note (which video it shows) is listed again after this long, date unchanged or not.
+constexpr long long kFolderRelistSec = 24 * 3600;
+long long unixNow() {
+    return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+}
 // The worker idle this long: the SFTP connection kept for the next thumbnail is closed.
 constexpr int64_t kPoolIdleMs = 20'000;
 
@@ -871,6 +1103,7 @@ void ThumbnailCache::requestNet(const std::string& uri, long long size, long lon
             }
         }
     }
+    if (info.size != size || info.mtime != mtime) info.slowMisses = 0;
     info.size = size;
     info.mtime = mtime;
     info.askedMs = now;
@@ -884,7 +1117,7 @@ void ThumbnailCache::requestNet(const std::string& uri, long long size, long lon
             nf.atMs = now;
             again = !SmbCredentialsManager::instance().loginBlocked(uri);  // signed in since
         }
-        if (!again && nf.kind == 2) again = now - nf.atMs >= kNetRetryMs;
+        if (!again && nf.kind == 2) again = now - nf.atMs >= netRetryMs_;
         if (!again) return;
         netFailed_.erase(f);
     }
@@ -919,6 +1152,14 @@ bool ThumbnailCache::netItem(const std::string& uri, NetItem& out) {
     return true;
 }
 
+bool ThumbnailCache::localUrgentLocked() const {
+    if (localBusy_ && localUrgent_) return true;
+    if (queue_.empty()) return false;
+    // (Visible cards are moved to the front each frame: if the first is not one, none is queued.)
+    const auto q = queuedPaths_.find(queue_.front());
+    return q != queuedPaths_.end() && q->second.highMs != 0 && steadyMs() - q->second.highMs < kLocalVisibleMs;
+}
+
 void ThumbnailCache::netLoop() {
 #ifdef __linux__
     // Lowest priority: never competes with the headset's own threads or a video's decoding.
@@ -945,16 +1186,39 @@ void ThumbnailCache::netLoop() {
             }
             netCv_.wait(lk, ready);
             if (stop_.load()) break;
-            // After local work, and never while a network video plays or buffers.
-            if (!queue_.empty() || netplay::busy()) {
+            // After visible local cards, and never while a network video plays or buffers.
+            if (localUrgentLocked() || netplay::busy()) {
                 netCv_.wait_for(lk, std::chrono::milliseconds(250), [this] { return stop_.load(); });
                 continue;
             }
-            uri = netQueue_.front();
-            netQueue_.pop_front();
+            // The first queued one that may start now. Not one on SMB while a network video is open
+            // (paused): its connect and close would make that video's next seek wait for the SMB lock.
+            // Ones not asked for in a while are dropped on the way.
+            const bool streamOpen = netplay::openStreams() > 0;
+            const int64_t now = steadyMs();
+            auto pick = netQueue_.end();
+            for (auto it = netQueue_.begin(); it != netQueue_.end();) {
+                const auto info = netInfo_.find(*it);
+                if (info == netInfo_.end() || now - info->second.askedMs > kNetForgetMs) {
+                    netQueued_.erase(*it);
+                    it = netQueue_.erase(it);
+                    continue;
+                }
+                if (streamOpen && hasPrefix(*it, "smb://")) {
+                    ++it;
+                    continue;
+                }
+                pick = it;
+                break;
+            }
+            if (pick == netQueue_.end()) {
+                netCv_.wait_for(lk, std::chrono::milliseconds(250), [this] { return stop_.load(); });
+                continue;
+            }
+            uri = *pick;
+            netQueue_.erase(pick);
             netQueued_.erase(uri);
             const auto info = netInfo_.find(uri);
-            if (info == netInfo_.end() || steadyMs() - info->second.askedMs > kNetForgetMs) continue;
             size = info->second.size;
             mtime = info->second.mtime;
             folder = info->second.folder;
@@ -1041,14 +1305,23 @@ void ThumbnailCache::handleRemote(const std::string& key, long long keySize, lon
     net.name = fileNameOf(uri);
     net.vault = vault;
     net.stop = &stop_;
+    net.owner = this;
     const auto t0 = std::chrono::steady_clock::now();
-    net.deadline = t0 + std::chrono::seconds(kNetDeadlineSec);
     {
         std::lock_guard<std::mutex> lk(mutex_);
         ++netStats_.opened;
+        net.deadline = t0 + std::chrono::milliseconds(netDeadlineMs_);
     }
     std::string err;
-    net.file = openRemoteMedia(uri, err, /*smallReads=*/true);
+    // (A WebDAV request waiting for the server ends once the thumbnail is given up: quitting, a video
+    // starting, the vault locking or the deadline.)
+    net.file = openRemoteMedia(uri, err, /*smallReads=*/true, [&net] { return net.cancelled(); });
+    if (!net.file && (net.why == 1 || net.why == 2)) {
+        std::lock_guard<std::mutex> lk(mutex_);  // (stopped while opening: as below, not a failure)
+        ++netStats_.interrupted;
+        if (!(vault && !vaultcrypto::hasKey())) netItems_[key].result = 4;
+        return;
+    }
     if (!net.file) {
         // A refused login is remembered by the credentials manager (and never sent again); then this
         // file waits for a new login. Anything else: the server, the network or the file.
@@ -1084,7 +1357,17 @@ void ThumbnailCache::handleRemote(const std::string& key, long long keySize, lon
             std::lock_guard<std::mutex> lk(mutex_);
             netStats_.bytes += item.bytes;
         }
-        fail(net.why == 3 || net.why == 4 ? 2 : 3, &meta);
+        int kind = net.why == 4 ? 2 : 3;  // a read error: the network; else the file (unreadable)
+        if (net.why == 3) {
+            // Too slow (a slow link, a huge keyframe, a file FFmpeg reads far into): tried again after a
+            // while once; past the deadline a second time at this size and date, it is left until it
+            // changes (not fetched for 30 s every few minutes forever).
+            std::lock_guard<std::mutex> lk(mutex_);
+            const auto info = netInfo_.find(key);
+            const int misses = info != netInfo_.end() && stillAsked() ? ++info->second.slowMisses : 1;
+            kind = misses >= 2 ? 3 : 2;
+        }
+        fail(kind, &meta);
         return;
     }
     // On the disk first (vault shares: encrypted), then in memory.
@@ -1142,13 +1425,22 @@ void ThumbnailCache::handleRemoteFolder(const std::string& uri, long long mtime)
         if (readBytes(pointer + ".dir", data) && (!vault || vaultcrypto::decryptBlob(data, plain))) {
             if (!vault) plain.swap(data);
             std::istringstream in(plain);
-            std::string sz, mt;
-            if (std::getline(in, video) && std::getline(in, sz) && std::getline(in, mt)) {
+            std::string sz, mt, at;
+            // A folder's date does not change when a file in it is replaced in place (or grows): a note
+            // older than a day is listed again. (Notes without the listing time: listed again once.)
+            const long long listedAt = std::getline(in, video) && std::getline(in, sz) && std::getline(in, mt) &&
+                                               std::getline(in, at)
+                                           ? std::atoll(at.c_str())
+                                           : -1;
+            const long long age = unixNow() - listedAt;
+            if (listedAt > 0 && age >= 0 && age < kFolderRelistSec) {
                 vSize = std::atoll(sz.c_str());
                 vMtime = std::atoll(mt.c_str());
                 known = true;
                 std::error_code ec;
                 fs::last_write_time(pointer + ".dir", fs::file_time_type::clock::now(), ec);  // recently used
+            } else {
+                video.clear();
             }
         }
     }
@@ -1161,11 +1453,17 @@ void ThumbnailCache::handleRemoteFolder(const std::string& uri, long long mtime)
             ++netStats_.listed;
         }
         // Ended between entries when the player stops, a network video starts or the vault locks.
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(kNetDeadlineSec);
-        bool interrupted = false;
+        int deadlineMs = 0;
+        {
+            std::lock_guard<std::mutex> lk(mutex_);
+            deadlineMs = netDeadlineMs_;
+        }
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(deadlineMs);
+        bool interrupted = false, late = false;
         auto cancelled = [&] {
             if (stop_.load() || (vault && !vaultcrypto::hasKey()) || netplay::busy()) interrupted = true;
-            return interrupted || std::chrono::steady_clock::now() > deadline;
+            if (!interrupted && std::chrono::steady_clock::now() > deadline) late = true;
+            return interrupted || late;
         };
         if (!listRemoteFolder(uri, list, err, cancelled)) {
             if (interrupted) {
@@ -1174,14 +1472,22 @@ void ThumbnailCache::handleRemoteFolder(const std::string& uri, long long mtime)
                 ++netStats_.interrupted;
                 return;
             }
-            noPicture(SmbCredentialsManager::instance().loginBlocked(uri) ? 1 : 2);
+            int kind = SmbCredentialsManager::instance().loginBlocked(uri) ? 1 : 2;
+            if (late) {
+                // (As a file's thumbnail: too slow twice at this date, left until the folder changes.)
+                std::lock_guard<std::mutex> lk(mutex_);
+                const auto info = netInfo_.find(uri);
+                const int misses = info != netInfo_.end() && info->second.mtime == mtime ? ++info->second.slowMisses : 1;
+                if (misses >= 2) kind = 3;
+            }
+            noPicture(kind);
             return;
         }
         std::string base = uri;
         while (!base.empty() && base.back() == '/') base.pop_back();
         long long best = -1;
         for (const RemoteEntry& e : list) {
-            if (e.dir || e.name.empty() || e.name[0] == '.' || !isPlayableFile(e.name) || isAudioFile(e.name)) continue;
+            if (e.dir || e.name.empty() || e.hidden || !isPlayableFile(e.name) || isAudioFile(e.name)) continue;
             if (static_cast<long long>(e.size) > best) {
                 best = static_cast<long long>(e.size);
                 video = base + "/" + e.name;
@@ -1190,8 +1496,9 @@ void ThumbnailCache::handleRemoteFolder(const std::string& uri, long long mtime)
             }
         }
         if (!pointer.empty()) {
-            const std::string plain = video.empty() ? std::string("\n0\n0\n")
-                                                    : video + "\n" + std::to_string(vSize) + "\n" + std::to_string(vMtime) + "\n";
+            const std::string plain = (video.empty() ? std::string("\n0\n0\n")
+                                                     : video + "\n" + std::to_string(vSize) + "\n" + std::to_string(vMtime) + "\n") +
+                                      std::to_string(unixNow()) + "\n";
             std::string enc;
             if (!vault) writeBytes(pointer + ".dir", plain);
             else if (vaultcrypto::encryptBlob(plain, enc)) writeBytes(pointer + ".dir", enc);

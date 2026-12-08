@@ -8,6 +8,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -19,6 +20,9 @@ struct RemoteEntry {
     bool dir = false;
     uint64_t size = 0;
     int64_t mtime = 0;
+    // Not to be shown: SMB (listRemoteFolder) when the server marks it hidden; SFTP / WebDAV a name
+    // starting with '.' (set by listRemoteFolder; remoteList leaves it false).
+    bool hidden = false;
 };
 
 // Sequential reader with random access. Calls block; one thread at a time.
@@ -79,7 +83,11 @@ void remoteForgetHostKey(const std::string& host, int port);
 bool remoteList(const std::string& uri, std::vector<RemoteEntry>& out, std::string& err);
 // `smallReads`: a reader that takes a few small pieces (thumbnails: a header and one picture) asks the
 // server for small amounts after each jump instead of the big read-ahead playback and downloads want.
-std::unique_ptr<RemoteFile> remoteOpen(const std::string& uri, std::string& err, bool smallReads = false);
+// `cancelled` (small readers, optional): asked while a WebDAV request waits for the server (about once a
+// second; true ends it, the read or open fails) and before each retry; SFTP small reads give up after a
+// short timeout instead (libssh cannot be interrupted in a wait).
+std::unique_ptr<RemoteFile> remoteOpen(const std::string& uri, std::string& err, bool smallReads = false,
+                                       std::function<bool()> cancelled = {});
 // Deletes a file or folder (SFTP: everything in it, deepest first, symlinks removed and never
 // followed; WebDAV: one DELETE, the server removes what is inside). Blocks: run it off the frame
 // thread. `stop` (optional) ends it between items. Something gone meanwhile inside a folder counts
@@ -105,6 +113,9 @@ void noteRead();
 void waitBegin();
 void waitEnd();
 bool busy();
+// Network streams open now (playing, paused or still opening). A paused one is not busy(), but an SMB
+// connect for a thumbnail would make its next seek wait for the SMB lock: those wait while one is open.
+int openStreams();
 // waitBegin .. waitEnd for one scope.
 struct Waiting {
     Waiting() { waitBegin(); }

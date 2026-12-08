@@ -40,8 +40,9 @@ public:
 
     // The same for a video on a network share (smb:// sftp:// dav(s)://), with the size and modification
     // time from the listing: they key the thumbnail (a share can't be stat'd cheaply), so a changed file
-    // gets a new one. Network thumbnails are made one at a time on a thread of their own, after local
-    // ones, with small reads, never while a network video plays or buffers (netplay::busy), and for a
+    // gets a new one. Network thumbnails are made one at a time on a thread of their own, after visible
+    // local cards (never decoding at the same time as a local one), with small reads, never while a
+    // network video plays or buffers (netplay::busy; SMB ones not while one is open at all), and for a
     // vault share only while the vault is unlocked (stored encrypted, like vault files). Ask again each
     // frame while the file is listed: a queued file not asked for in a while is dropped (folder left).
     void requestRemote(const std::string& uri, long long size, long long mtime, bool highPriority = false);
@@ -63,6 +64,9 @@ public:
     struct NetStats {
         int made = 0, fromDisk = 0, failed = 0, interrupted = 0, opened = 0, listed = 0;
         long long bytes = 0;
+        int localMade = 0;     // local thumbnails decoded (not from the disk cache)
+        int localDropped = 0;  // queued local files dropped: not asked for in a while (folder left)
+        int maxDecodes = 0;    // most thumbnail decodes (local + network) seen running at once
     };
     NetStats netStats();
     bool netItem(const std::string& uri, NetItem& out);
@@ -72,6 +76,10 @@ public:
 
     // Returns true and populates MediaMeta if probed.
     bool getMeta(const std::string& videoPath, MediaMeta& outMeta);
+
+    // Tests only: a network thumbnail's deadline (default 30 s) and the wait before a network failure is
+    // tried again (default 5 min).
+    void setNetTimingForTest(int deadlineMs, int64_t retryMs);
 
     // Forgets (in memory) every vault item: vault paths and any encrypted file. On lock.
     void clearPrivateThumbs();
@@ -92,12 +100,34 @@ private:
                                  std::vector<uint8_t>& outRgba,
                                  MediaMeta& outMeta,
                                  NetRead* net = nullptr);
+    // The local worker's decodes: one at a time with the network worker's (see localBusy_).
+    bool extractLocal(const std::string& path, std::vector<uint8_t>& outRgba, MediaMeta& outMeta);
+    bool netDecodeBegin(NetRead& net);  // false: the thumbnail was cancelled while it waited
+    void netDecodeEnd();
+    bool localUrgentLocked() const;     // (mutex_ held) visible local cards wait for the local worker
 
     std::string cacheDir_;
     std::mutex mutex_;
     std::condition_variable cv_;
     std::deque<std::string> queue_;
-    std::unordered_map<std::string, bool> queuedPaths_;
+    // Queued local files: when they were last asked for (a file not asked for in a while is no longer
+    // listed and is dropped, as network ones), and last asked for as a visible card (high priority).
+    struct LocalAsk {
+        int64_t askedMs = 0;
+        int64_t highMs = 0;
+    };
+    std::unordered_map<std::string, LocalAsk> queuedPaths_;
+    // Decodes never run on both workers at once (the headset renders VR at 72-120 Hz on a phone SoC; two
+    // software 8K decodes at once hurt). The local worker goes first: localBusy_ while it decodes (the
+    // network worker waits at its next decode step); netDecoding_ while the network worker decodes one
+    // step (the local one waits for it to end); netWantsSlot_ lets a waiting network step in between two
+    // background local files. localUrgent_: the local worker is decoding a visible card.
+    bool localBusy_ = false;
+    bool localUrgent_ = false;
+    bool netDecoding_ = false;
+    bool netWantsSlot_ = false;
+    int decodesNow_ = 0;
+    std::condition_variable slotCv_;
     std::unordered_map<std::string, std::vector<uint8_t>> cache_;
     std::deque<std::string> cacheOrder_;  // insertion order: the oldest leave past kMaxCached
     void remember(const std::string& path, std::vector<uint8_t>&& rgba);  // with mutex_ held
@@ -113,10 +143,11 @@ private:
         int64_t askedMs = 0;  // last asked for (a queued job not asked for a while is dropped)
         bool folder = false;  // a folder's card (requestRemoteFolder)
         bool vault = false;   // on a vault share (isVaultShareUri when it was first asked for)
+        int slowMisses = 0;   // times it ran past the deadline at this size and date
     };
     struct NetFail {
         long long size = 0, mtime = 0;
-        int kind = 0;          // 1 login missing / refused, 2 network (timeout, server gone), 3 unreadable
+        int kind = 0;          // 1 login missing / refused, 2 network (server gone, too slow once), 3 unreadable
         int64_t atMs = 0;      // when it failed, or (login) when the login was last looked at
     };
     std::unordered_map<std::string, NetInfo> netInfo_;
@@ -127,6 +158,8 @@ private:
     std::unordered_map<std::string, std::string> netFolderVideo_;  // folder -> the video its card shows
     std::string netCurrent_;  // being made now (not queued again meanwhile)
     NetStats netStats_;
+    int netDeadlineMs_ = 30'000;     // a thumbnail that takes longer is given up (stalled or very slow server)
+    int64_t netRetryMs_ = 5 * 60'000;  // a network failure is tried again after this long
     std::condition_variable netCv_;
     std::thread netWorker_;  // started with the first network request
 };

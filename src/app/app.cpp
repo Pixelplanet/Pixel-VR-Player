@@ -4681,6 +4681,10 @@ void App::askConfirm(const std::string& title, const std::string& text, const st
     else menuStack_.clear();
     confirmYes_ = std::move(onYes);
     confirmFolderDl_ = false;
+#ifdef PIXELVR_HAVE_FREETYPE
+    if (confirmNetDelete_) browser_.cancelDeleteCheck();  // (another question replaces it)
+#endif
+    confirmNetDelete_ = false;
     confirmShareDelete_ = false;
     confirmEditorDelete_ = false;
     actionMenu_.visible = true;
@@ -4773,6 +4777,10 @@ bool App::menuBack() {
 void App::cancelConfirm() {
     confirmYes_ = nullptr;
     confirmFolderDl_ = false;
+#ifdef PIXELVR_HAVE_FREETYPE
+    if (confirmNetDelete_) browser_.cancelDeleteCheck();  // Cancel while checking: the walk stops
+#endif
+    confirmNetDelete_ = false;
     confirmShareDelete_ = false;
     if (confirmEditorDelete_) {
         // Back to the share form as it was.
@@ -7709,6 +7717,22 @@ int App::run() {
             // Folder-download confirmation (the shared confirm dialog): its text shows the size so far.
             if (confirmFolderDl_ && !(actionMenu_.visible && actionMenu_.page == menupage::Confirm)) confirmFolderDl_ = false;
             if (confirmYes_ && !(actionMenu_.visible && actionMenu_.page == menupage::Confirm)) confirmYes_ = nullptr;
+            if (confirmNetDelete_ && !(actionMenu_.visible && actionMenu_.page == menupage::Confirm)) {
+                confirmNetDelete_ = false;  // closed some other way: the check stops (no-op once the delete took it)
+                browser_.cancelDeleteCheck();
+            }
+            if (confirmNetDelete_) {
+                const int st = browser_.deleteCheckState();
+                if (st == 2) {
+                    actionMenu_.subtitle = networkDeleteQuestion(netDeleteLabel_, true, true, &browser_.deleteCheckResult());
+                } else if (st == 1) {
+                    const int n = browser_.deleteCheckProgress();
+                    actionMenu_.subtitle = n > 0 ? "Checking the folder... (" + std::to_string(n) + " items)" : "Checking the folder...";
+                } else {
+                    cancelConfirm();  // (the check went away: nothing to ask)
+                    actionMenu_.visible = false;
+                }
+            }
             if (confirmFolderDl_) {
                 char sz[96];
                 std::snprintf(sz, sizeof(sz), "%.2f GB%s", browser_.measuredSize() / 1073741824.0,
@@ -8618,12 +8642,24 @@ int App::run() {
                                         } else if (browser_.remoteDeleteActive()) {
                                             actionMenu_.visible = false;  // (asked before the question, not after)
                                             showNotice("Wait until the other delete has finished", true);
+                                        } else if (Browser::needsDeleteCheck(*fe)) {
+                                            // An SMB folder: walked for server-side links first (in the
+                                            // background); the question then says what was found.
+                                            std::string why;
+                                            if (!browser_.startDeleteCheck(*fe, why)) {
+                                                actionMenu_.visible = false;
+                                                showNotice(why, true);
+                                            } else {
+                                                const std::string delPath = fe->path;
+                                                askConfirm("Delete Folder?", "Checking the folder...", "Yes, Delete",
+                                                           [this, delPath] { deleteNetworkEntry(delPath); });
+                                                confirmNetDelete_ = true;
+                                                netDeleteLabel_ = fe->label;
+                                            }
                                         } else {
                                             const std::string delPath = fe->path;
                                             askConfirm(fe->isDir ? "Delete Folder?" : "Delete File?",
-                                                       "\"" + fe->label + "\"" +
-                                                           (fe->isDir ? " and everything in it are deleted permanently."
-                                                                      : " is deleted permanently."),
+                                                       networkDeleteQuestion(fe->label, fe->isDir, false, nullptr),
                                                        "Yes, Delete", [this, delPath] { deleteNetworkEntry(delPath); });
                                         }
                                     } else if (opt == "Delete") {
@@ -8830,6 +8866,8 @@ int App::run() {
                                 // Cancel (also B): back to the dialog the question was asked from, if any.
                                 cancelConfirm();
                                 in.select = in.togglePlay = false;  // the page under the dialog must not get this press
+                            } else if (confirmNetDelete_ && browser_.deleteCheckState() != 2) {
+                                in.select = in.togglePlay = false;  // still checking the folder: Yes waits
                             } else if (confirmYes_) {
                                 std::function<void()> yes = std::move(confirmYes_);
                                 confirmYes_ = nullptr;

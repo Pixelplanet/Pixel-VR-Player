@@ -50,6 +50,25 @@ mklong "$MEDIA/long-h264.mp4" 40 1280x720 -c:v libx264 -preset ultrafast -pix_fm
 mklong "$MEDIA/long-moovlast.mp4" 40 1280x720 -c:v libx264 -preset ultrafast -pix_fmt yuv420p -g 50 -b:v 3M -maxrate 4M -bufsize 6M -c:a aac -b:a 64k
 mklong "$MEDIA/long-hevc.mkv" 40 1280x720 -c:v libx265 -preset ultrafast -pix_fmt yuv420p -g 50 -b:v 2M -x265-params log-level=error -c:a aac -b:a 64k
 mklong "$MEDIA/long-4k.mp4" 20 3840x2160 -c:v libx264 -preset ultrafast -pix_fmt yuv420p -g 50 -b:v 20M -maxrate 25M -bufsize 40M -c:a aac -b:a 64k -movflags +faststart
+# The hevc clip remuxed through a pipe: an mkv without cues (no index) and without a duration in its
+# header, as a stream recorder writes it. Seeking in it means reading through it.
+if [[ ! -s "$MEDIA/long-nocues.mkv" ]]; then
+  ffmpeg -v error -y -i "$MEDIA/long-hevc.mkv" -map 0 -c copy -f matroska pipe:1 > "$MEDIA/long-nocues.mkv.tmp" &&
+    mv "$MEDIA/long-nocues.mkv.tmp" "$MEDIA/long-nocues.mkv"
+fi
+
+# An H.264 TS cut out of a broadcast-like stream (not in the tree; the thumbnail tests use it locally and
+# behind a test server): its I pictures are not IDR and carry no recovery point (SEI removed; open GOPs need B-frames, hence not ultrafast), and it
+# starts mid-GOP, so nothing in it counts as a keyframe.
+if [[ ! -s "$MEDIA/noidr.ts" ]]; then
+  ffmpeg -v error -y -f lavfi -i "testsrc2=duration=20:size=1280x720:rate=25" -vf "noise=alls=12:allf=t" \
+         -c:v libx264 -preset veryfast -pix_fmt yuv420p -b:v 3M -maxrate 4M -bufsize 6M \
+         -x264-params open-gop=1:keyint=50:min-keyint=50:scenecut=0:repeat-headers=1 \
+         -bsf:v filter_units=remove_types=6 -f mpegts "$MEDIA/noidr-full.ts.tmp" &&
+    ffmpeg -v fatal -y -ss 1.3 -i "$MEDIA/noidr-full.ts.tmp" -map 0:v -c copy -copyinkf -f mpegts "$MEDIA/noidr.ts.tmp" &&
+    mv "$MEDIA/noidr.ts.tmp" "$MEDIA/noidr.ts"
+  rm -f "$MEDIA/noidr-full.ts.tmp"
+fi
 
 # --- the master tree -----------------------------------------------------------------------------
 rm -rf "$MASTER"
@@ -136,7 +155,10 @@ cp "$MEDIA/long-h264.mp4" "Long Clips/long h264.mp4"
 cp "$MEDIA/long-moovlast.mp4" "Long Clips/long moov at end.mp4"
 cp "$MEDIA/long-hevc.mkv" "Long Clips/long hevc.mkv"
 cp "$MEDIA/long-4k.mp4" "Long Clips/long 4k.mp4"
+mkdir -p "No Cues"
+cp "$MEDIA/long-nocues.mkv" "No Cues/no cues.mkv"
 when "Long Clips" "2017-01-01 09:00:00"
+when "No Cues" "2017-01-02 09:00:00"
 cp "$H264" "Thumb Change/change me.mp4"
 when "Thumb Change/change me.mp4" "2020-05-05 10:00:00"; when "Thumb Change" "2017-02-02 09:00:00"
 
@@ -201,7 +223,94 @@ printf 'fine\n' | "${NT_SUDO[@]}" tee "$HOSTILE/Folder/fine.txt" >/dev/null
 printf 'fine\n' | "${NT_SUDO[@]}" tee "$HOSTILE/fine.txt" >/dev/null
 printf 'evil\n' | "${NT_SUDO[@]}" tee "$HOSTILE/Folder/$(printf 'evil;\n!touch nt-pwned-marker #.txt')" >/dev/null
 printf 'evil\n' | "${NT_SUDO[@]}" tee "$HOSTILE/$(printf 'evil;\n!touch nt-pwned-marker #.txt')" >/dev/null
+# A '"' (smbclient has no escape for it): 'x" "nt-quote-marker' would make smbclient save the file "x"
+# as ./nt-quote-marker (a local name the server chose). A ';' name with a '!' in it, and a ';' name
+# whose path is longer than smbclient's 1024-byte stdin line, are refused too.
+printf 'quote target\n' | "${NT_SUDO[@]}" tee "$HOSTILE/x" >/dev/null
+printf 'quote\n' | "${NT_SUDO[@]}" tee "$HOSTILE/x\" \"nt-quote-marker" >/dev/null
+printf 'bang\n' | "${NT_SUDO[@]}" tee "$HOSTILE/semi;bang!.txt" >/dev/null
+LONGDIR="$HOSTILE/$(printf 'L%.0s' {1..200})/$(printf 'M%.0s' {1..200})/$(printf 'N%.0s' {1..200})/$(printf 'O%.0s' {1..200})/$(printf 'P%.0s' {1..200})"
+"${NT_SUDO[@]}" mkdir -p "$LONGDIR"
+printf 'long\n' | "${NT_SUDO[@]}" tee "$LONGDIR/long;name.txt" >/dev/null
 "${NT_SUDO[@]}" chmod -R a+rX "$HOSTILE"
+# The symlink lab (share "links" and its variants, see servers.sh / README "Symlinks over SMB"): a folder
+# with every kind of link, one without, and a hard link pair; "outside" is a folder beside the share.
+# link_lab <root> <outside>: plain/, other/far_target/ and withlinks/ (every kind of link; see below).
+link_lab() {
+  local LAB="$1" OUT="$2"
+  "${NT_SUDO[@]}" rm -rf "$LAB" "$OUT"
+  "${NT_SUDO[@]}" mkdir -p "$LAB/plain/sub" "$LAB/withlinks/realdir/sub" "$OUT"
+  printf 'outside secret\n' | "${NT_SUDO[@]}" tee "$OUT/secret.txt" >/dev/null
+  printf 'a\n' | "${NT_SUDO[@]}" tee "$LAB/plain/a.txt" >/dev/null
+  printf 'b\n' | "${NT_SUDO[@]}" tee "$LAB/plain/sub/b.txt" >/dev/null
+  printf 'real\n' | "${NT_SUDO[@]}" tee "$LAB/withlinks/real.txt" >/dev/null
+  printf 'in\n' | "${NT_SUDO[@]}" tee "$LAB/withlinks/realdir/in.txt" >/dev/null
+  printf 'deep\n' | "${NT_SUDO[@]}" tee "$LAB/withlinks/realdir/sub/deep.txt" >/dev/null
+  "${NT_SUDO[@]}" ln "$LAB/withlinks/real.txt" "$LAB/withlinks/hardlink.txt"
+  "${NT_SUDO[@]}" ln -s realdir "$LAB/withlinks/link_dir"
+  "${NT_SUDO[@]}" ln -s real.txt "$LAB/withlinks/link_file"
+  "${NT_SUDO[@]}" ln -s "$OUT" "$LAB/withlinks/link_out_dir"
+  "${NT_SUDO[@]}" ln -s "$OUT/secret.txt" "$LAB/withlinks/link_out_file"
+  "${NT_SUDO[@]}" ln -s . "$LAB/withlinks/loop"
+  "${NT_SUDO[@]}" ln -s loopB "$LAB/withlinks/loopA"
+  "${NT_SUDO[@]}" ln -s loopA "$LAB/withlinks/loopB"
+  "${NT_SUDO[@]}" ln -s nowhere "$LAB/withlinks/dangling"
+  "${NT_SUDO[@]}" ln -s .. "$LAB/withlinks/realdir/sub/up"
+  "${NT_SUDO[@]}" ln -s ../plain "$LAB/withlinks/link_sibling"   # (a folder beside this one)
+  "${NT_SUDO[@]}" mkdir -p "$LAB/other/far_target"
+  printf 'far\n' | "${NT_SUDO[@]}" tee "$LAB/other/far_target/f.txt" >/dev/null
+  "${NT_SUDO[@]}" ln -s ../other/far_target "$LAB/withlinks/link_far"   # (a folder two steps away: not beside it)
+  "${NT_SUDO[@]}" chown -R "$NT_USER:$NT_USER" "$LAB" "$OUT"
+  "${NT_SUDO[@]}" chmod -R a+rwX "$LAB" "$OUT"
+}
+link_lab "$DATA/smb-links" "$DATA/smb-links-outside"
+# The delete lab: one copy per Samba variant and share kind (servers.sh: <variant>-dl-links / -dl-nofollow /
+# -dl-wide), each with its own "outside" folder; net_test deletes withlinks/ in each.
+"${NT_SUDO[@]}" rm -rf "$DATA/smb-dellab" "$DATA/smb-dellab-outside"
+for v in default unix3 wide unix3wide smb1; do   # (servers.sh LINK_VARIANTS)
+  for k in links nofollow wide; do link_lab "$DATA/smb-dellab/$v-$k" "$DATA/smb-dellab-outside/$v-$k"; done
+done
+# Cancel during the delete check: 80 folders (one listing each) to walk through a slow relay.
+CANCEL="$DATA/smb-cancel"
+"${NT_SUDO[@]}" rm -rf "$CANCEL"
+for i in $(seq -w 1 80); do "${NT_SUDO[@]}" mkdir -p "$CANCEL/Many Folders/f$i"; printf 'x\n' | "${NT_SUDO[@]}" tee "$CANCEL/Many Folders/f$i/x.txt" >/dev/null; done
+"${NT_SUDO[@]}" chown -R "$NT_USER:$NT_USER" "$CANCEL"
+"${NT_SUDO[@]}" chmod -R a+rwX "$CANCEL"
+# Hidden files decided by the server (shares dots-hidden / dots-shown): dot-files, a name matched by
+# "hide files", a file with the hidden attribute stored (user.DOSATTRIB 0x22: archive + hidden), and a
+# folder of videos whose largest ones are hidden (the network folder card must not pick them).
+DOTS="$DATA/smb-dots"
+"${NT_SUDO[@]}" rm -rf "$DOTS"
+"${NT_SUDO[@]}" mkdir -p "$DOTS/.dotdir" "$DOTS/Clips"
+printf 'v\n' | "${NT_SUDO[@]}" tee "$DOTS/visible.txt" "$DOTS/.dotfile.txt" "$DOTS/.dotdir/inner.txt" "$DOTS/hidden by name.txt" "$DOTS/dosattr.txt" >/dev/null
+"${NT_SUDO[@]}" cp "$H264" "$DOTS/Clips/plain.mp4"                    # small: the one a hidden-aware card shows
+"${NT_SUDO[@]}" cp "$MEDIA/long-hevc.mkv" "$DOTS/Clips/.dotbig.mkv"    # larger: shown only where dot-files are
+"${NT_SUDO[@]}" cp "$MEDIA/long-hevc.mkv" "$DOTS/Clips/attr hidden.mkv"
+"${NT_SUDO[@]}" truncate -s +1000000 "$DOTS/Clips/attr hidden.mkv"     # largest, always hidden (attribute)
+"${NT_SUDO[@]}" chown -R "$NT_USER:$NT_USER" "$DOTS"
+"${NT_SUDO[@]}" chmod -R a+rX "$DOTS"
+if "${NT_SUDO[@]}" python3 -I -c '
+import os, sys
+d = sys.argv[1]
+for f in ("dosattr.txt", "Clips/attr hidden.mkv"):
+    os.setxattr(d + "/" + f, "user.DOSATTRIB", b"0x22\0")' "$DOTS" 2>/dev/null; then :
+else nt_log "no user xattrs under $NT_DIR: the stored hidden attribute is not tested"; "${NT_SUDO[@]}" touch "$DOTS/NO-XATTR"; fi
+# What a Windows server lists for a symlink / junction: the reparse-point attribute (0x400) on the entry.
+# Samba never sets it for a link, so it is stored as a DOS attribute (user.DOSATTRIB) on plain entries of
+# the share "reparse": "junction" (a folder, 0x410) and "shortcut.txt" (a file, 0x420). Needs xattrs on $NT_DIR.
+WIN="$DATA/smb-reparse"
+"${NT_SUDO[@]}" rm -rf "$WIN"
+"${NT_SUDO[@]}" mkdir -p "$WIN/winfolder/junction" "$WIN/winfolder/normal dir"
+printf 'x\n' | "${NT_SUDO[@]}" tee "$WIN/winfolder/junction/x.txt" "$WIN/winfolder/normal dir/y.txt" "$WIN/winfolder/doc.txt" "$WIN/winfolder/shortcut.txt" >/dev/null
+"${NT_SUDO[@]}" chown -R "$NT_USER:$NT_USER" "$WIN"
+"${NT_SUDO[@]}" chmod -R a+rwX "$WIN"
+if "${NT_SUDO[@]}" python3 -I -c '
+import os, sys
+w = sys.argv[1]
+os.setxattr(w + "/winfolder/junction", "user.DOSATTRIB", b"0x410\0")
+os.setxattr(w + "/winfolder/shortcut.txt", "user.DOSATTRIB", b"0x420\0")' "$WIN" 2>/dev/null; then :
+else nt_log "no user xattrs under $NT_DIR: the simulated reparse-point share is plain (its checks are skipped)"; "${NT_SUDO[@]}" touch "$WIN/NO-XATTR"; fi
+
 publish sftp
 publish dav nolinks   # (no symlinks over WebDAV)
 nt_log "tree: $(find "$MASTER" -mindepth 1 | wc -l) entries, $(du -sk "$MASTER" | cut -f1) KiB, copied to $DATA/{smb-guest,smb-secure,smb-locked,smb-odd,sftp,dav}"
