@@ -249,7 +249,7 @@ struct LinkWalk {
     std::atomic<int>* progress = nullptr;
     std::string root;  // the walked folder (no trailing '/')
     std::map<uint64_t, std::string> dirs;  // folder id -> address (walked folders, ancestors, the parent's folders)
-    struct FileId { uint64_t size; int64_t mtime; };
+    struct FileId { uint64_t size; int64_t mtime; std::string path; bool counted = false; };
     std::map<uint64_t, FileId> files;      // file id -> what it looked like
     explicit LinkWalk(const std::atomic<bool>& s) : stop(s) {}
 
@@ -305,9 +305,23 @@ struct LinkWalk {
             } else if (en.ino != 0) {
                 const auto seen = files.find(en.ino);
                 if (seen != files.end()) {
-                    if (seen->second.size == en.size && seen->second.mtime == en.mtime) ++r.maybeLinks;  // hard link or link
+                    if (seen->second.size == en.size && seen->second.mtime == en.mtime) {  // hard link or link
+                        ++r.maybeLinks;
+                        // Which of the names is the link cannot be told (on Samba, deleting a file symlink deletes
+                        // its target): both names stay.
+                        if (!seen->second.counted) {
+                            seen->second.counted = true;
+                            ++r.maybeFiles;
+                            if (seen->second.path.compare(0, root.size() + 1, root + "/") == 0) {  // (not a name beside the folder)
+                                r.maybePaths.push_back(seen->second.path);
+                                r.keepPaths.push_back(seen->second.path);
+                            }
+                        }
+                        r.maybePaths.push_back(child);
+                        r.keepPaths.push_back(child);
+                    }
                 } else {
-                    files[en.ino] = {en.size, en.mtime};
+                    files[en.ino] = {en.size, en.mtime, child, false};
                 }
             }
         }
@@ -1501,6 +1515,11 @@ std::string networkDeleteQuestion(const std::string& label, bool isDir, bool isS
         t += "\nThis folder contains " + with_thousands(n) + (one ? " link to " : " links to ") + what + "." +
              (one ? " It is kept, so what it points to is not deleted." : " They are kept, so what they point to is not deleted.");
     }
+    if (check != nullptr && check->ok && check->keptMaybe > 0) {
+        const int n = check->keptMaybe;
+        t += "\n" + with_thousands(n) + (n == 1 ? " file appears twice under different names (a link or a second name of the same file). Both names are kept."
+                                                 : " files appear twice under different names (a link or a second name of the same file). They are kept.");
+    }
     t += "\n";
     t += kSmbLinkWarning;
     return t;
@@ -1572,10 +1591,13 @@ bool Browser::startDeleteCheck(const Entry& e, std::string& why) {
             if (std::find(r.linkPaths.begin(), r.linkPaths.end(), k) != r.linkPaths.end()) {
                 ++c.keptLinks;
                 if (std::find(r.fileLinkPaths.begin(), r.fileLinkPaths.end(), k) == r.fileLinkPaths.end()) ++c.keptLinkDirs;
+            } else if (std::find(r.maybePaths.begin(), r.maybePaths.end(), k) != r.maybePaths.end()) {
+                ++c.keptMaybeNames;
             } else {
                 ++c.keptTargets;
             }
         }
+        c.keptMaybe = r.maybeFiles;
         PIXELVR_LOG_INFO("Network delete check: %s, %d items, %d links (%d maybe)", r.ok ? "done" : (r.stopped ? "stopped" : "failed"),
                          r.items, r.links, r.maybeLinks);
         {
@@ -1630,9 +1652,11 @@ bool Browser::startRemoteDelete(const Entry& e, std::string& why) {
     // The check of this folder (SMB): its links stay.
     rdKeep_.clear();
     rdKeptLinks_ = 0;
+    rdKeptMaybe_ = 0;
     if (deleteCheckState() == 2 && dcResult_.uri == e.path && dcResult_.ok) {
         rdKeep_ = dcResult_.keepPaths;
         rdKeptLinks_ = dcResult_.keptLinks;
+        rdKeptMaybe_ = dcResult_.keptMaybeNames;
     }
     if (dcUri_ == e.path) {
         dcUri_.clear();
@@ -3107,7 +3131,11 @@ Browser::Result Browser::poll(std::string& playPath) {
         PIXELVR_LOG_INFO("Network delete %s: %s%s%s", ok ? "done" : "failed", log::shown(VaultManager::forLog(rdUri_)).c_str(),
                          ok ? "" : ": ", ok ? "" : log::shown(priv ? "(private)" : err).c_str());
         rdResult_ = ok ? "Deleted \"" + rdName_ + "\"" : "Could not delete \"" + rdName_ + "\": " + err;
-        if (ok && keptSeen > 0 && rdKeptLinks_ > 0) {
+        if (ok && keptSeen > 0 && rdKeptMaybe_ > 0) {
+            const int n = rdKeptLinks_ + rdKeptMaybe_;
+            rdResult_ = "Deleted, except " + with_thousands(n) + (n == 1 ? " item" : " items") + " (kept)";
+            PIXELVR_LOG_INFO("Network delete: %d items kept", n);
+        } else if (ok && keptSeen > 0 && rdKeptLinks_ > 0) {
             // (The links found by the check are still there, and a folder inside that one of them shares its id with.)
             rdResult_ = "Deleted, except " + with_thousands(rdKeptLinks_) + (rdKeptLinks_ == 1 ? " link" : " links") + " (kept)";
             PIXELVR_LOG_INFO("Network delete: %d links kept", rdKeptLinks_);
@@ -3435,7 +3463,7 @@ SmbLinkScan smbScanLinks(const std::string& uri, const std::atomic<bool>& stop, 
             for (const PlusEntry& s : sib) {
                 if (s.name == self || s.ino == 0 || (s.attrs & kAttrReparsePoint)) continue;
                 if (s.dir) w.dirs.emplace(s.ino, parent + "/" + s.name);
-                else w.files.emplace(s.ino, LinkWalk::FileId{s.size, s.mtime});
+                else w.files.emplace(s.ino, LinkWalk::FileId{s.size, s.mtime, parent + "/" + s.name, false});
             }
         }
     }

@@ -27,6 +27,8 @@ struct SmbLinkScan {
     int linksByAttr = 0;    //   (reparse attribute)
     int linksByInode = 0;   //   (same folder id as another folder, same content)
     int maybeLinks = 0;     // files with the same id, size and date as another file: a hard link or a link
+    int maybeFiles = 0;     //   (how many different files that is: a file with three names counts once)
+    std::vector<std::string> maybePaths;  // every name of those files (all kept by a delete; also in keepPaths)
     // Addresses (as the walk built them: folder + "/" + name) of the certain links, and what a delete
     // must leave in place: those links, plus a folder inside the walked one that a link shares its id
     // with (which of the two names is the link cannot be told; one of them points at the other).
@@ -53,6 +55,8 @@ struct DeleteCheckResult {
     int keptLinks = 0;        // certain links the delete leaves (not counting ones inside another kept one)
     int keptLinkDirs = 0;     //   of which links to folders
     int keptTargets = 0;      // folders inside that a kept link points to (kept with it)
+    int keptMaybe = 0;        // files that appear under two or more names inside (kept, every name)
+    int keptMaybeNames = 0;   //   how many names that is (not counting ones inside another kept folder)
     std::vector<std::string> keepPaths;
 };
 std::string networkDeleteQuestion(const std::string& label, bool isDir, bool isSmb, const DeleteCheckResult* check);
@@ -485,6 +489,7 @@ private:
     bool rdResultPriv_ = false;
     std::string rdResult_;
     std::vector<std::string> rdKeep_;  // (SMB) left by the delete: links found by the check
+    int rdKeptMaybe_ = 0;              //   and kept names of files seen twice
     int rdKeptLinks_ = 0;              //   how many of them (for the result)
     int rdKeptSeen_ = 0;               // kept entries the delete met (written by the thread before rdDone_)
     // The check before an SMB folder delete (background).
