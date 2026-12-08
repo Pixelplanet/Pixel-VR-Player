@@ -148,7 +148,7 @@ Each test derives its expectations by walking the served copy on disk, so adding
 
 Both run the whole suite; `log/sanitizers` fails if the player's log holds a sanitizer report, and a report
 that stops the program is echoed by `run.sh`. Last runs: ASan+UBSan 573 passed, no report; TSan 564 passed (older tree),
-no report; `--only download,thumbs`: ASan+UBSan 389 passed, TSan 389 passed, no report in the player logs. TSan needs `tsan.supp`: FFmpeg's libraries are not built with TSan, so without it it reports
+no report; `--only download,thumbs`: ASan+UBSan 398 passed, TSan 398 passed, no report in the player logs. TSan needs `tsan.supp`: FFmpeg's libraries are not built with TSan, so without it it reports
 5 races between `MediaEngine`'s decode thread and `open()` that sit inside libavcodec / libavutil (not
 network code). To see them, set `TSAN_OPTIONS=second_deadlock_stack=1` yourself (run.sh then skips the file).
 
@@ -172,9 +172,9 @@ network code). To see them, set `TSAN_OPTIONS=second_deadlock_stack=1` yourself 
 
 ## Run times (x86_64 sandbox, 6 cores)
 
-First run on a bare box: apt ~2 min + player build ~1 min. After that `run.sh` takes ~6 min (365 s, 851 checks): login 13 s
+First run on a bare box: apt ~2 min + player build ~1 min. After that `run.sh` takes ~6 min (376 s, 860 checks): login 13 s
 (failed sign-ins are slow, and each check waits for the servers' logs), listing 2 s, sort < 1 s, play ~80 s
-(3-second videos decode in real time: 5 shares x 25 opens), download 6 s, robust 7 s, thumbs ~235 s (waits
+(3-second videos decode in real time: 5 shares x 25 opens), download 7 s, robust 7 s, thumbs ~243 s (waits
 for the playback pause, the login checks, the stall / hung-server timeouts, the 10 s queue drops, the
 deadline retries and the 20 s SFTP idle close; the vault child runs three shares), delete 4 s, logs 7 s.
 `--only` / `--targets` run a part in seconds.
