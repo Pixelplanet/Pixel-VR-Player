@@ -21,6 +21,8 @@
 #include "app/browser_host.hpp"
 #include "app/chromium_installer.hpp"
 #include "app/music_queue.hpp"
+#include "app/picture_job.hpp"
+#include "app/slideshow.hpp"
 #include "plugins/plugin_host.hpp"
 #include "plugins/plugin_repo.hpp"
 #include "media/letterbox.hpp"
@@ -601,6 +603,21 @@ private:
         // Music queue: tracks skipped because they can't be played, said once the next one plays.
         int skippedTracks = 0;
         std::string skippedNote;
+        // Picture screen (open = true, web = false, engine closed): see app_picture.cpp.
+        bool picture = false;
+        SlideshowController show;                 // the folder's pictures, the current one, the timing
+        std::shared_ptr<PictureJob> picJob;       // a decode / turn in flight (current picture)
+        std::shared_ptr<PictureJob> picNextJob;   // the next picture, decoded ahead while a slideshow plays
+        std::shared_ptr<DecodedPicture> pic;      // the picture on show (all frames of a GIF)
+        std::shared_ptr<DecodedPicture> picNext;  // its successor, ready to show (still only)
+        std::string picNextPath;
+        bool picLoaded = false;                   // `pic` is on the screen (timers run only then)
+        int picFrameUp = -1;                      // the frame last handed to the renderer
+        std::string picName;                      // shown name (decrypted in the vault)
+        std::string picLoadingName;
+        bool picFirst = true;                     // nothing has been shown on this screen yet
+        std::chrono::steady_clock::time_point picShownAt{};
+        float picAspect = 16.0f / 9.0f;
     };
     ScreenState screens_[VulkanRenderer::kMaxVideoSlots];
     int selectedScreen_ = 0;
@@ -732,6 +749,24 @@ private:
     // The skip pill's text for a screen ("Skip Intro" / "Skip Credits"), or "".
     const char* skipPillLabel(int slot);
     void noteFolderVideos(int slot, const std::string& path);  // fills ScreenState::folderVideos
+
+    // ---- Picture screens (app_picture.cpp) ----
+    // Opens a picture file on a screen (the folder's other pictures become its slideshow). `slot` < 0: the
+    // selected screen (or the main one without multi-screen).
+    void openPicture(const std::string& path, int slot);
+    void closePicture(int slot);                  // frees everything of a picture screen (closeMedia calls it)
+    void updatePictures(float dt);                // every frame: finished decodes, slideshow timing, GIF frames
+    void startPictureLoad(int slot);              // decode the slideshow's current picture
+    void pictureStep(int slot, int dir);          // previous (-1) / next (+1), wrapping
+    void pictureToggleSlideshow(int slot);
+    void pictureTurn(int slot, int quarterTurnsCw);
+    void pictureShowLoaded(int slot);             // hands the decoded picture to the renderer
+    void pictureFailed(int slot, const PictureJob& job);
+    void pictureDock(int slot, bool selected);    // dock texts for the selected picture screen
+    void pictureCycleInterval();
+    void pictureApplySettings(int slot);
+    void pictureForgetPrivate();                  // vault locked: no vault name or turn stays
+    std::unordered_map<std::string, int> pictureTurns_;  // quarter turns by file, this session only
     void updateStalls(std::chrono::steady_clock::time_point now);  // "Buffering..." on a stalled stream
     bool webStickLatched_ = false;
     std::chrono::steady_clock::time_point webStickUntil_{};

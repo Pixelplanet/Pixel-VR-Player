@@ -153,6 +153,8 @@ add_library(pixelvr_core STATIC
     src/app/hub_nav.cpp
     src/app/folder_media.cpp
     src/media/picture_decoder.cpp
+    src/app/picture_job.cpp
+    src/app/app_picture.cpp
     src/app/app.cpp)
 
 target_include_directories(pixelvr_core PUBLIC

@@ -510,6 +510,10 @@ void App::loadMedia(const std::string& path, int slot, bool fromQueue) {
         return;
     }
     if (slot < 0 || !multiScreenEnabled()) slot = multiScreenEnabled() ? selectedScreen_ : 0;
+    if (isPictureFile(formatName(path))) {  // a picture is a screen like any other (app_picture.cpp)
+        openPicture(path, slot);
+        return;
+    }
     {
         // 360/180 is immersive: it always plays on the main screen.
         VulkanRenderer::ProjectionMode p = VulkanRenderer::ProjectionMode::Flat;
@@ -1612,13 +1616,13 @@ void App::updateBench(std::chrono::steady_clock::time_point now) {
     // Files loop, so a step can outlast its clip.
     for (int slot = 0; slot < VulkanRenderer::kMaxVideoSlots; ++slot) {
         ScreenState& sc = screens_[slot];
-        if (sc.open && !sc.web && !sc.opening && sc.engine.eof()) sc.engine.seek(0.0);
+        if (sc.open && !sc.web && !sc.picture && !sc.opening && sc.engine.eof()) sc.engine.seek(0.0);
     }
     if (benchWaitSlot_ >= 0) {
         ScreenState& sc = screens_[benchWaitSlot_];
         // loadMedia sets `opening` at once; a failed open clears it and closes the screen.
         if (sc.opening && now < benchWaitDeadline_) return;
-        if (sc.open && !sc.web) {
+        if (sc.open && !sc.web && !sc.picture) {
             if (benchWantProj_ >= 0 || benchWantStereo_ >= 0) {
                 selectScreen(benchWaitSlot_);
                 applyFormat(benchWantProj_ >= 0 ? benchWantProj_ : sc.projection,
@@ -1724,7 +1728,7 @@ void App::updateBench(std::chrono::steady_clock::time_point now) {
         }
         if (cmd == "pause" || cmd == "play") {
             int slot = 0;
-            if (slotArg(slot) && screens_[slot].open && !screens_[slot].web) {
+            if (slotArg(slot) && screens_[slot].open && !screens_[slot].web && !screens_[slot].picture) {
                 screens_[slot].engine.setPaused(cmd == "pause");
             }
             continue;
@@ -1793,7 +1797,7 @@ void App::updateStereoShift() {
 #ifdef PIXELVR_HAVE_MEDIA
     {
         const ScreenState& sc = screens_[0];
-        const bool open = sc.open && !sc.web && !sc.opening && !sc.openAbandoned && !sc.engine.audioOnly();
+        const bool open = sc.open && !sc.web && !sc.picture && !sc.opening && !sc.openAbandoned && !sc.engine.audioOnly();
         stereo3dSphere = open && (sc.projection == 1 || sc.projection == 2) &&
                          rendererStereo(sc.stereo) != VulkanRenderer::StereoMode::Mono;
     }
@@ -1982,6 +1986,11 @@ bool App::stepVideo(int slot, int dir) {
 #ifdef PIXELVR_HAVE_MEDIA
     if (slot < 0 || slot >= VulkanRenderer::kMaxVideoSlots) return false;
     ScreenState& sc = screens_[slot];
+    if (sc.picture) {  // a picture screen: the bumper taps step through its folder
+        if (!sc.open || sc.show.count() <= 1) return false;
+        pictureStep(slot, dir);
+        return true;
+    }
     if (!sc.open || sc.opening || sc.web || sc.openAbandoned || sc.engine.audioOnly()) return false;
     if (slot == selectedScreen_ ? settings_.projectionMode() != 0 : sc.projection != 0) return false;  // flat only
     const auto now = std::chrono::steady_clock::now();
@@ -2027,6 +2036,7 @@ std::string App::bumperTapText(int dir) {
         if (skip[0] != '\0') return skip;
     }
     const ScreenState& sc = cur();
+    if (sc.picture) return sc.open && sc.show.count() > 1 ? (dir < 0 ? "Previous Picture" : "Next Picture") : std::string();
     if (!sc.open || sc.opening || sc.web || sc.openAbandoned || sc.engine.audioOnly()) return std::string();
     if (settings_.projectionMode() != 0) return std::string();  // 360 / 180: the bumpers pan (stepVideo: flat only)
     if (sc.webSuspended) {
@@ -2050,7 +2060,7 @@ void App::updateStalls(std::chrono::steady_clock::time_point now) {
     for (int slot = 0; slot < VulkanRenderer::kMaxVideoSlots; ++slot) {
         ScreenState& sc = screens_[slot];
         // The decoder changed while playing (MediaEngine's breaker): it gave up, or moved to software.
-        if (sc.open && !sc.web && !sc.opening) {
+        if (sc.open && !sc.web && !sc.picture && !sc.opening) {
             const uint32_t changes = sc.engine.decoderChanges();
             if (changes != sc.seenDecoderChanges) {
                 sc.seenDecoderChanges = changes;
@@ -2086,7 +2096,7 @@ void App::updateStalls(std::chrono::steady_clock::time_point now) {
                 continue;
             }
         }
-        const bool playing = sc.open && !sc.web && !sc.opening && !sc.openAbandoned && !sc.engine.paused() &&
+        const bool playing = sc.open && !sc.web && !sc.picture && !sc.opening && !sc.openAbandoned && !sc.engine.paused() &&
                              !sc.engine.eof() && !sc.plexAwaitingNext;
         const uint64_t frames = playing ? sc.engine.decodedFrames() : 0;
         const double pos = playing ? sc.engine.position() : -1.0;
@@ -2119,7 +2129,7 @@ void App::updateMusicView(int slot) {
 #ifdef PIXELVR_HAVE_MEDIA
     ScreenState& sc = screens_[slot];
     VulkanRenderer::MusicView v;
-    if (!sc.open || sc.web || !sc.engine.audioOnly()) {
+    if (!sc.open || sc.web || sc.picture || !sc.engine.audioOnly()) {
         renderer_.setMusicView(slot, v);
         return;
     }
@@ -2155,7 +2165,7 @@ void App::rememberPlaybackPosition(int slot) {
 #ifdef PIXELVR_HAVE_MEDIA
     if (slot < 0) slot = selectedScreen_;
     ScreenState& sc = screens_[slot];
-    if (!sc.open || sc.web || sc.webSuspended || sc.path.empty() || VaultManager::isPrivatePath(sc.path)) {
+    if (!sc.open || sc.web || sc.picture || sc.webSuspended || sc.path.empty() || VaultManager::isPrivatePath(sc.path)) {
         return;
     }
     if (!benchScriptPath_.empty()) return;  // a benchmark run leaves no resume points behind
@@ -2200,7 +2210,9 @@ void App::closeMedia(int slot) {
         webHosts_[slot].stop();
         renderer_.setDockHint(std::string(), 0.0f);
     }
-    if (sc.web) {
+    if (sc.picture) {
+        closePicture(slot);
+    } else if (sc.web) {
         if (kbWebSlot_ == slot) cancelKeyboard();
         webHosts_[slot].stop();
         renderer_.setWebSlot(slot, false);
@@ -2428,6 +2440,7 @@ bool App::updatePlexPlayback(int slot) {
 
 void App::performVaultLock() {
     VaultManager::instance().lock();
+    pictureForgetPrivate();  // no turned vault picture is remembered
     renderer_.setVaultUnlocked(false);
     actionMenu_.visible = false;
     renderer_.setActionMenu({});
@@ -2953,7 +2966,7 @@ void App::updateButtonLabels(std::chrono::steady_clock::time_point nowT, bool la
     st.mediaOpen = cur().open;
     st.web = cur().open && cur().web;
 #ifdef PIXELVR_HAVE_MEDIA
-    st.music = cur().open && !cur().web && cur().engine.audioOnly();
+    st.music = cur().open && !cur().web && !cur().picture && cur().engine.audioOnly();
 #endif
     st.sphere = settings_.projectionMode() != 0;
     st.panShift = panShiftLatched_;  // 360 / 180: pan and tilt; flat video: size
@@ -3673,6 +3686,7 @@ void App::pressKeyboardKey(int key) {
 // Dock transport (video engine or a browser screen's page video)
 // ---------------------------------------------------------------------------
 bool App::curPaused() {
+    if (cur().picture) return false;  // (the slideshow's own state: cur().show.playing())
     if (cur().web) {
         const BrowserHost::Media& m = webHosts_[selectedScreen_].media();
         return m.present && m.paused;
@@ -3685,6 +3699,7 @@ bool App::curPaused() {
 }
 
 double App::curPosition() {
+    if (cur().picture) return 0.0;
     if (cur().web) return webHosts_[selectedScreen_].media().position;
 #ifdef PIXELVR_HAVE_MEDIA
     return cur().engine.position();
@@ -3694,6 +3709,7 @@ double App::curPosition() {
 }
 
 double App::curDuration() {
+    if (cur().picture) return 0.0;  // no timeline
     if (cur().web) {
         const BrowserHost::Media& m = webHosts_[selectedScreen_].media();
         if (!m.present) return 0.0;
@@ -3724,6 +3740,10 @@ int App::curLive() {
 }
 
 void App::curTogglePause() {
+    if (cur().picture) {  // Play / Pause starts and stops the slideshow
+        pictureToggleSlideshow(selectedScreen_);
+        return;
+    }
     if (cur().web) {
         webHosts_[selectedScreen_].mediaToggle();
         return;
@@ -3745,6 +3765,7 @@ bool App::webSeekBlocked() const {
 
 void App::curSeek(double t) {
     scrubHoldPos_ = -1.0;  // a newer seek replaces any scrub display hold
+    if (cur().picture) return;
     if (cur().web) {
         if (!webSeekBlocked()) webHosts_[selectedScreen_].mediaSeek(t);
         return;
@@ -3756,6 +3777,10 @@ void App::curSeek(double t) {
 
 void App::curSeekRelative(double d) {
     scrubHoldPos_ = -1.0;  // a newer seek replaces any scrub display hold
+    if (cur().picture) {  // skip buttons, D-pad and stick steps: the previous / next picture
+        pictureStep(selectedScreen_, d < 0 ? -1 : 1);
+        return;
+    }
     if (cur().web) {
         if (!webSeekBlocked()) webHosts_[selectedScreen_].mediaSeekRelative(d);
         return;
@@ -3910,7 +3935,7 @@ void App::selectScreen(int slot) {
     settings_.setProjectionMode(sc.projection);
     settings_.setStereoMode(sc.stereo);
 #ifdef PIXELVR_HAVE_MEDIA
-    if (sc.open && !sc.web && !sc.openAbandoned) {
+    if (sc.open && !sc.web && !sc.picture && !sc.openAbandoned) {
         std::vector<std::pair<int, std::string>> vlist, alist;
         for (const auto& st : sc.engine.videoStreams()) vlist.emplace_back(st.index, st.label);
         for (const auto& st : sc.engine.audioStreams()) alist.emplace_back(st.index, st.label);
@@ -3925,7 +3950,7 @@ bool App::applyFormat(int projection, int stereo) {
     ScreenState& sc = cur();
 #ifdef PIXELVR_HAVE_MEDIA
     // Frame-sequential on / off changes how the file is decoded: re-open it where it was.
-    if (sc.open && !sc.web && (stereo == 3) != sc.engine.frameSequential()) {
+    if (sc.open && !sc.web && !sc.picture && (stereo == 3) != sc.engine.frameSequential()) {
         const double pos = sc.engine.position();
         const bool paused = sc.engine.paused();
         sc.projection = projection;
@@ -4175,6 +4200,7 @@ void App::openPlayTargetMenu(const std::string& path) {
 }
 
 bool App::looksImmersive(const std::string& path) {
+    if (isPictureFile(formatName(path))) return false;  // (pictures are shown flat for now; no VR question)
     // What is known before opening: a format picked by hand, the name, then
     // the thumbnail worker's probe (metadata or picture size).
     if (!VaultManager::isPrivatePath(path)) {
@@ -4294,6 +4320,7 @@ float App::screenEyeAspect(int slot) const {
     float aspect = 16.0f / 9.0f;
 #ifdef PIXELVR_HAVE_MEDIA
     const ScreenState& sc = screens_[slot];
+    if (sc.picture) return renderer_.pictureAspect(slot);  // the picture's own shape
     if (sc.open && sc.engine.width() > 0 && sc.engine.height() > 0) {
         aspect = sc.engine.pixelAspect() * static_cast<float>(sc.engine.width()) /
                  static_cast<float>(sc.engine.height());
@@ -4553,7 +4580,7 @@ void App::pollDecoderFree() {
         return;
     }
     ScreenState& sc = screens_[job.slot];
-    if (!sc.open || sc.web || sc.path != job.path) {
+    if (!sc.open || sc.web || sc.picture || sc.path != job.path) {
         showNotice("Video decoder freed");  // that video was closed meanwhile: the next one gets it
         return;
     }
@@ -5054,7 +5081,7 @@ void App::applyScreenSize(bool resetDistance) {
         // One video pixel per display pixel: the screen is as tall as the picture's rows are at this distance.
         const ScreenState& sc = screens_[0];
         const float f = renderer_.eyePixelsPerRadian();
-        if (sc.open && !sc.web && sc.engine.height() > 0 && f > 1.0f) {
+        if (sc.open && !sc.web && !sc.picture && sc.engine.height() > 0 && f > 1.0f) {
             float rows = static_cast<float>(sc.engine.height());
             const float aspect = sc.engine.pixelAspect() * static_cast<float>(sc.engine.width()) / rows;
             if (sc.stereo == 2 && aspect <= 1.2f) rows *= 0.5f;  // full top-bottom: one view's rows
@@ -6136,6 +6163,7 @@ int App::run() {
 
 #ifdef PIXELVR_HAVE_MEDIA
             pollMediaOpens(now);
+            updatePictures(dt);
             pollSubtitleLookups();
             updateStalls(now);
             // Feed every open screen's newest frame into its renderer slot. Held
@@ -6144,7 +6172,7 @@ int App::run() {
             const auto feedT0 = std::chrono::steady_clock::now();
             for (int slot = 0; slot < VulkanRenderer::kMaxVideoSlots; ++slot) {
                 ScreenState& sc = screens_[slot];
-                if (!sc.open || sc.web) continue;
+                if (!sc.open || sc.web || sc.picture) continue;
                 if (sc.engine.needsFrameRelease()) {
                     renderer_.releaseVideoFrame(slot, true);  // seeking: keep the picture up
                     sc.engine.confirmFrameRelease();
@@ -6191,17 +6219,18 @@ int App::run() {
             // Plex / Jellyfin episodes: previous / next arrows on the screen while the laser is on it.
             for (int s = 0; s < VulkanRenderer::kMaxVideoSlots; ++s) {
                 const ScreenState& es = screens_[s];
-                renderer_.setScreenNav(s, es.open && es.webSuspended && es.plexEpisode && !es.plexAwaitingNext);
+                renderer_.setScreenNav(s, (es.open && es.webSuspended && es.plexEpisode && !es.plexAwaitingNext) ||
+                                              (es.open && es.picture && es.show.count() > 1));
                 renderer_.setScreenSkip(s, skipPillLabel(s));
                 // (A flat screen carries its subtitle in its picture; 360 / 180 floats it below the view centre.)
                 std::string subs;
-                if (es.open && !es.web && !es.openAbandoned) {
+                if (es.open && !es.web && !es.picture && !es.openAbandoned) {
                     es.engine.subtitleAt(es.engine.position(), subs);
                 }
                 renderer_.setScreenSubtitle(s, subs);
                 // Picture subtitles (Blu-ray / DVD tracks): the picture that is on right now.
                 std::shared_ptr<const MediaEngine::SubtitlePicture> pic;
-                if (es.open && !es.web && !es.openAbandoned) {
+                if (es.open && !es.web && !es.picture && !es.openAbandoned) {
                     // Text subtitles are laid out inside the visible picture: its shape, 1080 rows high.
                     // (360 / 180: the subtitle floats in view on its own, laid out as for a 16:9 picture.)
                     // (0.72 of a 16:9 frame: as wide as the floating subtitle may be, so libass wraps there.)
@@ -6309,7 +6338,10 @@ int App::run() {
             }
             if (in.select) {
                 int ns = -1, side = -1;
-                if (renderer_.screenNavHit(ns, side) && screens_[ns].webSuspended && screens_[ns].plexEpisode &&
+                if (renderer_.screenNavHit(ns, side) && screens_[ns].picture) {
+                    pictureStep(ns, side == 0 ? -1 : 1);  // the arrow on the picture's edge
+                    in.select = in.togglePlay = false;
+                } else if (renderer_.screenNavHit(ns, side) && screens_[ns].webSuspended && screens_[ns].plexEpisode &&
                     !screens_[ns].plexAwaitingNext) {
                     ScreenState& es = screens_[ns];
                     const int64_t ms = static_cast<int64_t>(es.engine.position() * 1000.0);
@@ -7292,7 +7324,7 @@ int App::run() {
             const bool nextPressed = in.next;
             bool musicActive = false;
 #ifdef PIXELVR_HAVE_MEDIA
-            musicActive = cur().open && !cur().web && cur().engine.audioOnly();
+            musicActive = cur().open && !cur().web && !cur().picture && cur().engine.audioOnly();
 #endif
             const bool quietRecenter = watching && settings_.silentRecenter();
             const bool quietSkip = watching && settings_.silentScrub();
@@ -7343,7 +7375,7 @@ int App::run() {
             pauseOnRemoval_.store(settings_.pauseOnRemoval(), std::memory_order_relaxed);
             for (int slot = 0; slot < VulkanRenderer::kMaxVideoSlots; ++slot) {
                 const ScreenState& sc = screens_[slot];
-                screenKind_[slot].store(!sc.open ? 0 : (sc.web ? 2 : 1), std::memory_order_release);
+                screenKind_[slot].store(!sc.open || sc.picture ? 0 : (sc.web ? 2 : 1), std::memory_order_release);
             }
             VulkanRenderer::setKeyboardLayout(settings_.keyboardLayout());
             pauseLivestreams_.store(settings_.pauseLivestreams(), std::memory_order_relaxed);
@@ -9307,6 +9339,14 @@ int App::run() {
 #ifdef PIXELVR_HAVE_FREETYPE
                         if (openScreenCount() == 0) browser_.open();  // large file selection
 #endif
+                    } else if (cur().picture && cb == VulkanRenderer::CtrlButton::Recenter) {
+                        pictureTurn(selectedScreen_, -1);  // "Rotate Left" (the pill that was Recenter)
+                    } else if (cur().picture && cb == VulkanRenderer::CtrlButton::Volume) {
+                        pictureTurn(selectedScreen_, 1);  // "Rotate Right"
+                    } else if (cur().picture && cb == VulkanRenderer::CtrlButton::AudioToggle) {
+                        pictureCycleInterval();  // "Every 5 s": 3 -> 5 -> 10 -> 20 -> 3
+                    } else if (cur().picture && cb == VulkanRenderer::CtrlButton::FormatToggle) {
+                        // (2D Flat: the immersive 180 / 360 view of a picture is the next step)
                     } else if (cb == VulkanRenderer::CtrlButton::Recenter) {
                         if (in.headValid) {
                             recenterView(in);
@@ -9616,7 +9656,7 @@ int App::run() {
                     }
                 }
                 // Previous / Next: the music view's track buttons (video: nothing yet).
-                if ((in.previous || in.next) && cur().open && !cur().web && cur().engine.audioOnly()) {
+                if ((in.previous || in.next) && cur().open && !cur().web && !cur().picture && cur().engine.audioOnly()) {
                     if (in.previous) musicPrevious(selectedScreen_);
                     else musicNext(selectedScreen_);
                     interacted = true;
@@ -9651,7 +9691,7 @@ int App::run() {
                     cycleAudioTrack();
                     interacted = true;
                 }
-                if (in.format3d && cur().open && !cur().web) {
+                if (in.format3d && cur().open && !cur().web && !cur().picture) {
                     openFormatMenu();
                     interacted = true;
                 }
@@ -9779,7 +9819,7 @@ int App::run() {
                 // Nothing to choose: "Tracks" in the disabled colour.
                 std::string aLabel = "Tracks";
                 bool aEnabled = false;
-                if (cur().open && !cur().web && !cur().openAbandoned) {  // only an engine that is this screen's
+                if (cur().open && !cur().web && !cur().picture && !cur().openAbandoned) {  // only an engine that is this screen's
                     const auto aStreams = cur().engine.audioStreams();
                     const auto sStreams = cur().engine.subtitleStreams();  // also ones that only explain themselves
                     const int curA = cur().engine.currentAudioStream();
@@ -9840,6 +9880,15 @@ int App::run() {
                     sTip = wall ? "Curve on / off" : "More curve (then flat again)";
                 }
 
+                if (cur().picture) {  // picture screens: the slideshow's pace instead of audio and subtitles
+                    char ibuf[24];
+                    std::snprintf(ibuf, sizeof(ibuf), "Every %d s", settings_.slideshowIntervalSec());
+                    fLabel = "2D Flat";
+                    aLabel = ibuf;
+                    aEnabled = true;
+                    fTip = "";
+                    aTip = "Slideshow pace (3, 5, 10, 20 s)";
+                }
                 if (cur().web) {  // browser screens: F11 and the keyboard instead
                     fLabel = "Fullscreen";
                     aLabel = "Keyboard";
@@ -9847,9 +9896,11 @@ int App::run() {
                     fTip = "Page fullscreen (F11)";
                     aTip = "Type into the page";
                 }
-                renderer_.setHudLabels(fLabel, aLabel, sLabel, true, aEnabled);
+                renderer_.setHudLabels(fLabel, aLabel, sLabel, !cur().picture, aEnabled);
                 renderer_.setHudTips(fTip, aTip, sTip);
-                renderer_.setTransport(controlsUp, progress, paused, elapsed, total);
+                renderer_.setTransport(controlsUp, progress, paused || (cur().picture && cur().open && !cur().show.playing()),
+                                       elapsed, total);
+                pictureDock(selectedScreen_, true);
 #else
                 (void)interacted;
 #endif
@@ -9863,7 +9914,7 @@ int App::run() {
             // for the hovered time and upload whatever the worker has finished.
             // Plex / Jellyfin streams (webSuspended, http) get it too: without it scrubbing showed
             // nothing until release (user report). The worker opens its own connection.
-            scrubPreview_.setSource(cur().open && !cur().web && (!cur().webSuspended || isHttpUrl(cur().path)) &&
+            scrubPreview_.setSource(cur().open && !cur().web && !cur().picture && (!cur().webSuspended || isHttpUrl(cur().path)) &&
                                             !isRemotePath(cur().path)
                                         ? cur().path
                                         : std::string(),
