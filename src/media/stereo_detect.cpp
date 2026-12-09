@@ -101,4 +101,16 @@ int stereoFromPicture(const AVFrame* frame, float* scores) {
     return 0;
 }
 
+int stereoFromName(const std::string& n) {
+    auto has = [&n](const char* t) { return n.find(t) != std::string::npos; };
+    // (Bare "tb" / "ou" would match "youtube" or "tour": only with a separator, as the player does.)
+    if (has("_tb") || has("-tb") || has("_ou") || has("overunder") ||
+        has("over-under") || has("htab") || has("h-tab")) {
+        return 2;
+    }
+    if (has("sbs") || has("_lr") || has("sidebyside") || has("side-by-side") || has("3d")) return 1;
+    if (has("vr180") || has("180vr") || has("180x180") || has("fisheye")) return 1;  // VR180 is side-by-side
+    return -1;
+}
+
 }  // namespace pixelvr

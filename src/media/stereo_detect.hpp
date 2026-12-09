@@ -2,6 +2,8 @@
 // Telling 3D / VR layouts apart when the file name doesn't say: from the
 // container's stereo / spherical metadata, or from the picture itself.
 
+#include <string>
+
 struct AVStream;
 struct AVFrame;
 
@@ -21,5 +23,8 @@ FormatHint formatFromMetadata(const AVStream* stream);
 // Returns 0 mono, 1 side-by-side, 2 top-bottom, -1 too little detail to tell.
 // `score` (optional) receives {side-by-side, top-bottom} similarity scores.
 int stereoFromPicture(const AVFrame* frame, float* scores = nullptr);
+// The layout a file name says (lower-case name, no folders): the same rules as the player's own guess
+// when it opens a file. 1 side-by-side (also "3d" and VR180 names), 2 top-bottom, -1 the name says nothing.
+int stereoFromName(const std::string& lowerName);
 
 }  // namespace pixelvr

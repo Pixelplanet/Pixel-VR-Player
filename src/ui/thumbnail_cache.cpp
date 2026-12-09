@@ -695,35 +695,26 @@ bool ThumbnailCache::extractThumbnailAndMeta(const std::string& videoPath,
         decodeAttempt();
     }
 
-    // No stereo metadata: look at the picture (stereo pairs repeat in halves).
-    if (gotFrame && outMeta.stereoHint < 0) outMeta.stereoHint = std::max(0, stereoFromPicture(frame));
+    // The layout decides the crop the way the player decides how to show the video: the file's own
+    // stereo metadata first, then the file name (the player's rules), then the picture (a stereo pair's
+    // halves repeat). Side-by-side (3D movies, VR180) shows the left eye, top-bottom the top one.
+    std::string lowerName = net ? net->name : encrypted && vaultIo ? vaultIo->reader.name() : videoPath;
+    if (const std::size_t slash = lowerName.find_last_of('/'); slash != std::string::npos) {
+        lowerName = lowerName.substr(slash + 1);  // (folders say nothing about this file's layout)
+    }
+    for (char& c : lowerName) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    const int fromMetadata = outMeta.stereoHint;
+    const int fromPicture = (gotFrame && fromMetadata < 0) ? stereoFromPicture(frame) : -1;
+    if (gotFrame && outMeta.stereoHint < 0) outMeta.stereoHint = std::max(0, fromPicture);
+    const int fromName = stereoFromName(lowerName);
+    const int layout = fromMetadata >= 0 ? fromMetadata : fromName >= 0 ? fromName : fromPicture;
     bool ok = false;
     if (gotFrame && frame->width > 0 && frame->height > 0) {
-        // For Side-by-Side (SBS) 3D or VR180 videos (aspect >= 1.95 or width == 2*height),
-        // crop the left eye (left half of frame) so the thumbnail shows a normal single view
-        // instead of a squished double-eye image!
         int srcW = frame->width;
         int srcH = frame->height;
-        // The shape as shown: non-square pixels count (1920x720 flagged 16:9 is not a side-by-side frame).
-        float ar = static_cast<float>(srcW) / static_cast<float>(srcH);
-        const AVRational sar = av_guess_sample_aspect_ratio(fmt, st, frame);
-        if (sar.num > 0 && sar.den > 0) {
-            const float pa = static_cast<float>(sar.num) / static_cast<float>(sar.den);
-            if (pa >= 0.25f && pa <= 4.0f) ar *= pa;
-        }
-        std::string lowerPath = net ? net->name : encrypted && vaultIo ? vaultIo->reader.name() : videoPath;
-        for (char& c : lowerPath) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-        const bool isSbs = (lowerPath.find("sbs") != std::string::npos ||
-                            lowerPath.find("vr180") != std::string::npos ||
-                            lowerPath.find("180") != std::string::npos ||
-                            ar >= 2.6f);
-        const bool isTb = (lowerPath.find("tb") != std::string::npos ||
-                           lowerPath.find("ou") != std::string::npos ||
-                           lowerPath.find("overunder") != std::string::npos ||
-                           lowerPath.find("htab") != std::string::npos);
-        if (isSbs && srcW >= 2 * kThumbW) {
-            srcW = frame->width / 2;
-        } else if (isTb && srcH >= 2 * kThumbH) {
+        if (layout == 1 && srcW >= 2 * 64) {
+            srcW = frame->width / 2;  // half-SBS halves are squeezed: scaling to the card's 16:9 unsqueezes them
+        } else if (layout == 2 && srcH >= 2 * 64) {
             srcH = frame->height / 2;
         }
 
@@ -889,10 +880,31 @@ static void dropWideThumbnailsOnce(const std::string& dir) {
     if (dropped > 0) PIXELVR_LOG_INFO("Thumbnails: %d of very wide videos are made again", dropped);
 }
 
+// Once: thumbnails made before the crop followed the video's layout (3D side-by-side showed both eyes;
+// a name with "ou" or "tb" anywhere showed only the top half). All are made again on the next visit.
+static void dropThumbnailsForLayoutOnce(const std::string& dir) {
+    std::error_code ec;
+    if (dir.empty() || !fs::is_directory(dir, ec)) return;
+    const std::string stamp = dir + "/.layout-redone";
+    if (fs::exists(stamp, ec)) return;
+    std::vector<fs::path> drop;
+    for (const auto& e : fs::directory_iterator(dir, ec)) {
+        const auto ext = e.path().extension();
+        if (ext == ".rgba" || ext == ".meta") drop.push_back(e.path());
+    }
+    for (const fs::path& f : drop) {
+        std::error_code te;
+        fs::remove(f, te);
+    }
+    std::ofstream(stamp) << "1";
+    if (!drop.empty()) PIXELVR_LOG_INFO("Thumbnails: made again once (%zu files: 3D layouts)", drop.size());
+}
+
 void ThumbnailCache::workerLoop() {
     // Once per start, before any thumbnails are made.
     pruneThumbnails(cacheDir_);
     dropWideThumbnailsOnce(cacheDir_);
+    dropThumbnailsForLayoutOnce(cacheDir_);
     pruneVaultThumbs(VaultManager::instance().thumbsDir());
     {
         // Before v1.19 vault thumbnails were plain pictures inside the vault folder: gone for good.
