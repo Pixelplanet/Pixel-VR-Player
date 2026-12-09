@@ -500,6 +500,11 @@ void SettingsMenu::refresh() {
         }
         toggle("Private Browsing", privateBrowsing_, Action::TogglePrivateBrowsing);
         rows_.back().note = "Private Browsing: the full browser opens incognito (page-only shortcuts are not affected).";
+        segmented("Slideshow Interval", {"3 s", "5 s", "10 s", "20 s"}, slideshowIntervalIdx_ % 4,
+                  Action::CycleSlideshowInterval);
+        rows_.back().note = "Time each picture stays on screen while a slideshow is playing.";
+        segmented("GIFs in Slideshow", {"Play Once", "Loop"}, slideshowGifLoop_ ? 1 : 0, Action::CycleSlideshowGif);
+        rows_.back().note = "In a running slideshow: move on after one full play of a GIF, or loop it for the slideshow interval. A paused slideshow always loops.";
     } else if (section_ == 2) {
         title_ = "Settings > Playback & Tracks";
         Row v{"Video Track",
@@ -1429,6 +1434,16 @@ SettingsMenu::Action SettingsMenu::activate() {
             saveConfig();
             refresh();
             break;
+        case Action::CycleSlideshowInterval:
+            slideshowIntervalIdx_ = (slideshowIntervalIdx_ + 1) % 4;
+            saveConfig();
+            refresh();
+            break;
+        case Action::CycleSlideshowGif:
+            slideshowGifLoop_ = !slideshowGifLoop_;
+            saveConfig();
+            refresh();
+            break;
         case Action::PickSubtitleLanguage:
             subLangIdx_ = std::clamp(rows_[selected_].data, 0, kSubtitleLanguageCount - 1);
             saveConfig();
@@ -1700,6 +1715,19 @@ void SettingsMenu::setSelectedAudioStream(int containerIndex) {
         }
     }
     if (open_) refresh();
+}
+
+namespace {
+constexpr int kSlideshowSeconds[4] = {3, 5, 10, 20};
+}
+
+int SettingsMenu::slideshowIntervalSec() const { return kSlideshowSeconds[slideshowIntervalIdx_ % 4]; }
+
+void SettingsMenu::setSlideshowIntervalSec(int sec) {
+    const int idx = sec <= 3 ? 0 : sec <= 5 ? 1 : sec <= 10 ? 2 : 3;
+    if (idx == slideshowIntervalIdx_) return;
+    slideshowIntervalIdx_ = idx;
+    saveConfig();
 }
 
 std::string SettingsMenu::audioLanguage() const {
@@ -2151,6 +2179,10 @@ void SettingsMenu::loadConfig() {
             }
             else if (key == "audio_lang") audioLangIdx_ = std::clamp(std::stoi(val), 0, kLangCount - 1);
             else if (key == "subtitle_mode") subtitleMode_ = std::clamp(std::stoi(val), 0, 2);
+            else if (key == "slideshow_interval") {
+                const int sec = std::stoi(val);
+                slideshowIntervalIdx_ = sec <= 3 ? 0 : sec <= 5 ? 1 : sec <= 10 ? 2 : 3;
+            } else if (key == "slideshow_gif_loop") slideshowGifLoop_ = (val == "1" || val == "true");
             else if (key == "subtitle_lang") {  // the language's code ("audio" = same as the audio track)
                 subLangIdx_ = 0;
                 for (int i = 1; i < kSubtitleLanguageCount; ++i) {
@@ -2243,6 +2275,8 @@ void SettingsMenu::saveConfig() const {
             }
             file << "audio_lang=" << audioLangIdx_ << "\n";
             file << "subtitle_mode=" << subtitleMode_ << "\n";
+            file << "slideshow_interval=" << kSlideshowSeconds[slideshowIntervalIdx_ % 4] << "\n";
+            file << "slideshow_gif_loop=" << (slideshowGifLoop_ ? 1 : 0) << "\n";
             file << "subtitle_lang=" << (subLangIdx_ > 0 ? subtitleLanguage() : std::string("audio")) << "\n";
             file << "curvature=" << curvatureIdx_ << "\n";
             file << "ui_text_scale=" << uiTextScaleIdx_ << "\n";

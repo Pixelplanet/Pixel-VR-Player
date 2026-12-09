@@ -111,6 +111,8 @@ public:
         OpenStorePlugin,    // one repository plugin's details
         BackToFilesWeb,     // from Download Folder / List View Columns / Shortcuts
         ToggleMoveShowsUi,  // moving a controller brings faded player controls back
+        CycleSlideshowInterval,  // Files & Web: how long a picture stays in a slideshow
+        CycleSlideshowGif,       // Files & Web: a GIF in a slideshow plays once / loops
     };
 
     // How a row's value is presented: the renderer draws a stepped slider for
@@ -428,6 +430,11 @@ public:
     // Preferred subtitles for a file nothing was chosen for: 0 = off, 1 = foreign-language parts only
     // (a "forced" track), 2 = always (a full track); and their language (ISO code, "" = same as the audio).
     int subtitleMode() const { return subtitleMode_; }
+    // Picture slideshow: seconds each picture stays (3 / 5 / 10 / 20), and whether a GIF in a running
+    // slideshow loops for that time (true) or plays once and moves on (false).
+    int slideshowIntervalSec() const;
+    void setSlideshowIntervalSec(int sec);
+    bool slideshowGifLoop() const { return slideshowGifLoop_; }
     std::string subtitleLanguage() const;
 
     void loadConfig();
@@ -617,6 +624,8 @@ private:
     int audioSel_ = 0;      // position within audioStreams_
     int audioLangIdx_ = 0;  // index into the preferred-language table
     int subtitleMode_ = 0;  // 0 = Off, 1 = Foreign parts only, 2 = Always
+    int slideshowIntervalIdx_ = 1;  // 3 / 5 / 10 / 20 s
+    bool slideshowGifLoop_ = false;
     int subLangIdx_ = 0;    // index into kSubtitleLanguages (0 = same as audio)
     bool subLangList_ = false;  // the language list page (12) shows the subtitle languages
 };

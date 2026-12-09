@@ -367,6 +367,30 @@ public:
         if (slot >= 0 && slot < kMaxVideoSlots) webSlots_[slot] = web;
     }
     void updateWebFrame(int slot, const uint8_t* rgba, int width, int height);
+    // Picture screens: a slot that shows a still / animated picture instead of video. It rides on the web
+    // screen path (an RGBA texture uploaded when it changes) but is shaped like a video screen (the
+    // picture's own aspect at the usual height), drawn edge to edge without the page card's rounded
+    // corners, and never takes the laser as a web page would. Turning it off frees the texture.
+    void setPictureSlot(int slot, bool on);
+    bool pictureSlot(int slot) const { return slot >= 0 && slot < kMaxVideoSlots && pictureSlots_[slot]; }
+    // width / height of the picture on that slot (16:9 until one has been uploaded).
+    float pictureAspect(int slot) const {
+        if (slot < 0 || slot >= kMaxVideoSlots || !pictureSlots_[slot] || webTex_[slot].width <= 0 ||
+            webTex_[slot].height <= 0) {
+            return 16.0f / 9.0f;
+        }
+        return static_cast<float>(webTex_[slot].width) / static_cast<float>(webTex_[slot].height);
+    }
+    // The dock for a picture screen: no timeline; the file name, "12 / 48" and the picture's details are
+    // shown in its top groove, and the left / right pills carry picture actions (see setHudLabels).
+    struct PictureDock {
+        bool active = false;
+        std::string name;     // file name (elided to fit)
+        std::string counter;  // "12 / 48"
+        std::string info;     // "4032x3024  90 deg" or "Loading..."
+        bool rotateEnabled = true;
+    };
+    void setPictureDock(const PictureDock& d);
     // Laser position on a web screen (u right, v down, 0..1) and which slot;
     // false when the laser is not on one.
     bool webPointer(int& slot, float& u, float& v) const {
@@ -498,7 +522,7 @@ public:
     // the factor its height has over a video screen of the same scale (1 when
     // the slot shows no page yet).
     float webScreenHeightFactor(int slot) const {
-        if (slot < 0 || slot >= kMaxVideoSlots || !webSlots_[slot] || !webTex_[slot].initialized ||
+        if (slot < 0 || slot >= kMaxVideoSlots || !webSlots_[slot] || pictureSlots_[slot] || !webTex_[slot].initialized ||
             webTex_[slot].width <= 0 || webTex_[slot].height <= 0) {
             return 1.0f;
         }
@@ -1637,6 +1661,8 @@ private:
     };
     WebTexture webTex_[kMaxVideoSlots];
     bool webSlots_[kMaxVideoSlots] = {};
+    bool pictureSlots_[kMaxVideoSlots] = {};  // (also set in webSlots_: they share the texture path)
+    PictureDock pictureDock_;
     int webPointerSlot_ = -1;
     float webPointerU_ = 0.0f;
     float webPointerV_ = 0.0f;

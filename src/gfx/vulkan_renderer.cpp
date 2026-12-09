@@ -285,6 +285,9 @@ inline bool is_screen_row_button(int b) {
            cb == Btn::ScreenLayout || cb == Btn::ScreenClose;
 }
 
+// While the dock shows a picture screen's controls the free left pill (where Recenter was) is "Rotate Left".
+static bool g_pictureDockPills = false;
+
 inline CtrlButtonRect get_ctrl_button_rect(int b) {
     using Btn = VulkanRenderer::CtrlButton;
     switch (static_cast<Btn>(b)) {
@@ -297,7 +300,8 @@ inline CtrlButtonRect get_ctrl_button_rect(int b) {
 
         // Left flank pills: HUB, RECENTER, VOLUME (rows match the right flank)
         case Btn::Files:        return {-0.62f, kBarY + 0.040f, 0.185f, tok::kCtlM};
-        case Btn::Recenter:     return {-0.62f, kBarY - 0.044f, 0.0f, 0.0f};  // removed (X recenters); the place is kept free
+        case Btn::Recenter:     // removed (X recenters); the place is kept free (a picture screen's Rotate Left)
+            return {-0.62f, kBarY - 0.044f, g_pictureDockPills ? 0.185f : 0.0f, g_pictureDockPills ? tok::kCtlM : 0.0f};
         case Btn::Volume:       return {-0.62f, kBarY - 0.128f, 0.185f, tok::kCtlM};
 
         // Right flank pills: Projection/Format, Audio, Screen
@@ -2819,6 +2823,23 @@ void VulkanRenderer::releaseWebTexture(int slot) {
     t.initialized = false;
 }
 
+void VulkanRenderer::setPictureDock(const PictureDock& d) {
+    pictureDock_ = d;
+    g_pictureDockPills = d.active;
+}
+
+void VulkanRenderer::setPictureSlot(int slot, bool on) {
+    if (slot < 0 || slot >= kMaxVideoSlots) return;
+    if (pictureSlots_[slot] == on) return;
+    pictureSlots_[slot] = on;
+    webSlots_[slot] = on;  // (the web texture path draws it)
+    if (!on && device_ != VK_NULL_HANDLE) {
+        // A picture can be 4096 px wide: its texture and staging memory go back now (the screen is gone).
+        vkDeviceWaitIdle(device_);
+        releaseWebTexture(slot);
+    }
+}
+
 void VulkanRenderer::updateWebFrame(int slot, const uint8_t* rgba, int width, int height) {
     if (slot < 0 || slot >= kMaxVideoSlots || !rgba || width <= 0 || height <= 0 || device_ == VK_NULL_HANDLE || textPool_ == VK_NULL_HANDLE ||
         textSetLayout_ == VK_NULL_HANDLE) {
@@ -3490,7 +3511,7 @@ void VulkanRenderer::updatePointer() {
     const bool hubOpen = (browserVisible_ || settingsVisible_ || downloadsVisible_) && !actionMenuOpen && !kbOpen;
     const bool controlBar = controlBarVisible_ && !hubOpen && !actionMenuOpen && !kbOpen;
     bool anyWeb = false;
-    for (bool w : webSlots_) anyWeb = anyWeb || w;
+    for (int i = 0; i < kMaxVideoSlots; ++i) anyWeb = anyWeb || (webSlots_[i] && !pictureSlots_[i]);
     for (const MusicView& mv : musicViews_) anyWeb = anyWeb || mv.active;  // laser targets too
     for (const ScreenOverlay& so : screenOverlay_) anyWeb = anyWeb || so.nav;  // episode arrows
     musicHoverSlot_ = -1;
@@ -4009,7 +4030,7 @@ void VulkanRenderer::updatePointer() {
             hitHere(screenHitWorld.x, screenHitWorld.y, screenHitWorld.z);
             pointerOnPanel_ = false;
             pointerScreen_ = screenHitSlot;
-            if (webSlots_[screenHitSlot]) {
+            if (webSlots_[screenHitSlot] && !pictureSlots_[screenHitSlot]) {
                 webPointerSlot_ = screenHitSlot;
                 webPointerU_ = screenHitU;
                 webPointerV_ = screenHitV;
@@ -4059,8 +4080,8 @@ void VulkanRenderer::updatePointer() {
             break;
         }
 
-        // Draggable timeline track (top band of dock)
-        {
+        // Draggable timeline track (top band of dock): a picture screen has none
+        if (!pictureDock_.active) {
             const float trackY = kBarY + 0.150f;
             if (hyy >= trackY - 0.045f && hyy <= trackY + 0.045f &&
                 hx >= -0.58f && hx <= 0.58f) {
@@ -5388,6 +5409,7 @@ void VulkanRenderer::recordScreenCopy(int slot, const ScreenLayer& L, uint32_t i
         tp.rect[3] = 1.8f;
         tp.uv[2] = 1.0f;
         tp.uv[3] = 1.0f;
+        if (pictureSlots_[slot]) tp.bend[2] = 1.0f;  // a plain picture: edge to edge, no card corners or scrims
         vkCmdPushConstants(commandBuffer_, textPipelineLayout_,
                            VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(TextPush), &tp);
         vkCmdDraw(commandBuffer_, 6, 1, 0, 0);
@@ -7172,7 +7194,8 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                     const WebTexture& wt = webTex_[slot];
                     if (wt.width > 0 && wt.height > 0) {
                         eyeAspect = static_cast<float>(wt.width) / static_cast<float>(wt.height);
-                        scale *= (16.0f / 9.0f) / eyeAspect;
+                        // (A picture keeps the video screen's height: its own aspect gives the width.)
+                        if (!pictureSlots_[slot]) scale *= (16.0f / 9.0f) / eyeAspect;
                     }
                 } else if (stereo == StereoMode::SideBySide) {
                     if (v.videoAspect >= 2.6f) eyeAspect = v.videoAspect * 0.5f;
@@ -7313,6 +7336,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                     tp.uv[3] = 1.0f;
                     tp.bend[0] = (curvature > 0.005f) ? 3.2f / (curvature * 1.75f) : 0.0f;
                     tp.bend[1] = static_cast<float>(kThumbBendSegments);
+                    if (pictureSlots_[slot]) tp.bend[2] = 1.0f;  // plain picture
                     vkCmdPushConstants(commandBuffer_, textPipelineLayout_,
                                        VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
                                        sizeof(TextPush), &tp);
@@ -7721,8 +7745,9 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                     drawGlow(vpPanel, r.cx, r.cy, r.hw, r.hh, tok::kGlowSpread, hoverGlow);
                 }
                 drawBox(vpPanel, r.cx, r.cy, r.hw, r.hh, bg, tok::kRadiusPill, borderM, border);
+                const bool picPill = pictureDock_.active && cb != CtrlButton::Files;  // "Rotate ..." (text pass)
                 UiShape iconShape = (cb == CtrlButton::Recenter) ? UiShape::Recenter : UiShape::Files;
-                if (cb == CtrlButton::Volume) {
+                if (cb == CtrlButton::Volume && !picPill) {
                     iconShape = volumeMuted_ ? UiShape::SpeakerMuted : UiShape::Speaker;
                     // Level bar on the right half of the pill.
                     float x0 = 0.0f, x1 = 0.0f;
@@ -7743,8 +7768,10 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                         drawUiElement(vpPanel, xk, r.cy, 0.011f, 0.011f, UiShape::RoundedBox, knob, 1.0f);
                     }
                 }
-                drawUiElement(vpPanel, r.cx - r.hw + 0.034f, r.cy, tok::kIconM, tok::kIconM,
-                              iconShape, accentTextCol);
+                if (!picPill) {
+                    drawUiElement(vpPanel, r.cx - r.hw + 0.034f, r.cy, tok::kIconM, tok::kIconM,
+                                  iconShape, accentTextCol);
+                }
                 if (cb == CtrlButton::Files && activeDownloadCount_ > 0) {
                     drawUiElement(vpPanel, r.cx + r.hw - 0.028f, r.cy, 0.018f, 0.018f,
                                   UiShape::RoundedBox, tok::kBadgeRed.data(), 1.0f);
@@ -7756,8 +7783,8 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                 }
                 drawBox(vpPanel, r.cx, r.cy, r.hw, r.hh, bg, tok::kRadiusPill, borderM, border);
                 UiShape iconShape = UiShape::RoundedBox;
-                if (cb == CtrlButton::SeekBack) iconShape = UiShape::SeekBack;
-                else if (cb == CtrlButton::SeekFwd) iconShape = UiShape::SeekFwd;
+                if (cb == CtrlButton::SeekBack) iconShape = pictureDock_.active ? UiShape::SkipBack : UiShape::SeekBack;
+                else if (cb == CtrlButton::SeekFwd) iconShape = pictureDock_.active ? UiShape::SkipFwd : UiShape::SeekFwd;
                 else if (cb == CtrlButton::Stop) iconShape = UiShape::Stop;
                 else if (cb == CtrlButton::HideHud) iconShape = UiShape::HideDock;  // not Close's X
                 else if (cb == CtrlButton::ScreenAudioFollow) iconShape = UiShape::AudioFollow;
@@ -7769,7 +7796,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                 // One icon size on every round button of both rows (it grows with the button's hover).
                 const float iconK = tok::kIconL / get_ctrl_button_rect(b).hh;
                 // The seek buttons carry their step ("10") under the icon: the icon moves up a little.
-                if (cb == CtrlButton::SeekBack || cb == CtrlButton::SeekFwd) r.cy += 0.009f;
+                if ((cb == CtrlButton::SeekBack || cb == CtrlButton::SeekFwd) && !pictureDock_.active) r.cy += 0.009f;
                 const float* iconCol = (cb == CtrlButton::ScreenAudioFollow && audioFollow_) ? accentTextCol
                                      : (cb == CtrlButton::ScreenAudioFollow) ? textDisabledCol
                                      : (cb == CtrlButton::ScreenLock && screensUnlocked_) ? accentTextCol
@@ -7788,11 +7815,14 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
         const float* trackBg = tok::kTrack.data();
         const float* thumbCol = tok::kKnob.data();
 
-        drawUiElement(vpPanel, 0.0f, trackY, trackHalfW, trackHalfH,
-                      UiShape::RoundedBox, trackBg, 1.0f);
+        const bool picDock = pictureDock_.active;  // a picture has no timeline: the groove carries its details
+        if (!picDock) {
+            drawUiElement(vpPanel, 0.0f, trackY, trackHalfW, trackHalfH,
+                          UiShape::RoundedBox, trackBg, 1.0f);
+        }
 
         const float p = std::clamp(transportProgress_, 0.0f, 1.0f);
-        if (p > 0.002f) {
+        if (p > 0.002f && !picDock) {
             const float fillW = trackHalfW * p;
             const float fillCx = -trackHalfW + fillW;
             const float fillGlow[4] = {
@@ -7826,7 +7856,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
         // Plugin heat (e.g. funscript intensity) as a small graph just above the track: one rounded
         // bar per bin, taller and warmer the more intense (teal -> amber -> red), the part already
         // played dimmed, on a faint baseline.
-        if (!transportHeat_.empty() && transportLive_ == 0) {
+        if (!transportHeat_.empty() && transportLive_ == 0 && !picDock) {
             const int n = static_cast<int>(transportHeat_.size());
             const float binW = 2.0f * trackHalfW / static_cast<float>(n);
             const float baseY = trackY + 0.011f;
@@ -7926,7 +7956,9 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
         const float bubbleY = trackY + 0.034f + bubbleHh;
 
         const float thumbX = -trackHalfW + 2.0f * trackHalfW * p;
-        drawBox(vpPanel, thumbX, trackY, 0.011f, 0.024f, thumbCol, tok::kRadiusPill, tok::kBorderRest, kGlassRim);
+        if (!picDock) {
+            drawBox(vpPanel, thumbX, trackY, 0.011f, 0.024f, thumbCol, tok::kRadiusPill, tok::kBorderRest, kGlassRim);
+        }
 
         // Floating scrub hover tooltip speech bubble
         if (transportLive_ != 0 && transportDuration_ > 0.0) {
@@ -8123,6 +8155,18 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                 drawFitCentered(-gaugeHw + 0.064f, gaugeY, 0.10f, scSecondary, gCol, pluginGaugeLabel_);
             }
 
+            if (picDock) {
+                // The groove: file name (left), "12 / 48" (centre, big), size and turn (right).
+                const float innerL = -(kDockHalfW - 0.045f) + 0.034f, innerR = (kDockHalfW - 0.045f) - 0.034f;
+                const float infoW = std::min(0.40f, measureString(pillSc, pictureDock_.info));
+                drawFit(innerR - infoW, trackY, 0.40f, pillSc, textSecondaryCol, pictureDock_.info);
+                withHeadingFont([&] { drawFitCentered(0.0f, trackY, 0.30f, timeSc, themeTextCol, pictureDock_.counter); });
+                drawFit(innerL, trackY, 0.44f, pillSc, themeTextCol, pictureDock_.name);
+                const CtrlButtonRect rRl = get_ctrl_button_rect(static_cast<int>(CtrlButton::Recenter));
+                const CtrlButtonRect rRr = get_ctrl_button_rect(static_cast<int>(CtrlButton::Volume));
+                drawFitCentered(rRl.cx, rRl.cy, rRl.hw * 1.7f, pillSc, themeTextCol, "Rotate Left");
+                drawFitCentered(rRr.cx, rRr.cy, rRr.hw * 1.7f, pillSc, themeTextCol, "Rotate Right");
+            }
             // Left flank pills: HUB and RECENTER
             const CtrlButtonRect rHub = get_ctrl_button_rect(static_cast<int>(CtrlButton::Files));
             // (The same name as the Menu button's label.)
@@ -8158,7 +8202,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                 drawFitCentered(dockTipX, dockTipY, 2.0f * dockTipHw - 0.012f, scSecondary, themeTextCol, dockTip);
             }
             // The seek buttons' step, under their icon.
-            withHeadingFont([&] {
+            if (!picDock) withHeadingFont([&] {
                 for (const CtrlButton sb : {CtrlButton::SeekBack, CtrlButton::SeekFwd}) {
                     const CtrlButtonRect rk = get_ctrl_button_rect(static_cast<int>(sb));
                     drawFitCentered(rk.cx, rk.cy - 0.026f, 0.05f, scCaption, themeTextCol, "10");
@@ -10068,6 +10112,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                 tp.uv[3] = 1.0f;
                 tp.bend[0] = (curvature > 0.005f) ? 3.2f / (curvature * 1.75f) : 0.0f;
                 tp.bend[1] = static_cast<float>(kThumbBendSegments);
+                if (pictureSlots_[slot]) tp.bend[2] = 1.0f;  // plain picture
                 vkCmdPushConstants(commandBuffer_, textPipelineLayout_,
                                    VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(TextPush),
                                    &tp);
@@ -10134,6 +10179,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                 const VideoSlot& v = videoSlots_[slot];
                 const StereoMode st = (slot == 0) ? stereoMode_ : pl.stereo;
                 float eyeAspect = (v.hasVideo && v.videoAspect > 0.0f) ? v.videoAspect : 16.0f / 9.0f;
+                if (pictureSlots_[slot]) eyeAspect = pictureAspect(slot);
                 if (st == StereoMode::SideBySide && eyeAspect >= 2.6f) eyeAspect *= 0.5f;
                 else if (st == StereoMode::TopBottom && eyeAspect <= 1.2f) eyeAspect *= 2.0f;
                 eyeAspect /= std::max(0.4f, 1.0f - 2.0f * letterboxFor(slot));  // bars left out
@@ -14919,6 +14965,18 @@ void VulkanRenderer::updateVideoTexture(int width, int height, const uint8_t* y,
 }
 
 std::string VulkanRenderer::dockTooltip(int button) const {
+    if (pictureDock_.active) {
+        switch (static_cast<CtrlButton>(button)) {
+            case CtrlButton::SeekBack: return "Previous picture";
+            case CtrlButton::SeekFwd: return "Next picture";
+            case CtrlButton::Stop: return "Close picture";
+            case CtrlButton::HideHud: return "Hide UI";
+            case CtrlButton::PlayPause: return transportPaused_ ? "Start slideshow" : "Pause slideshow";
+            case CtrlButton::Recenter: return "Turn 90 degrees left";
+            case CtrlButton::Volume: return "Turn 90 degrees right";
+            default: return std::string();
+        }
+    }
     switch (static_cast<CtrlButton>(button)) {
         case CtrlButton::SeekBack: return "Back 10 s";
         case CtrlButton::SeekFwd: return "Forward 10 s";
