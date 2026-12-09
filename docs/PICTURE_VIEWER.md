@@ -23,7 +23,7 @@ This document specifies the design of the Picture Viewer for Pixel VR Player (Gi
 Each `ScreenState` (`screens_[0..2]`) can hold one active content source at a time: a video/audio `MediaEngine`, a Chromium `WebClient`, or a **picture session** (`PicturePlayer` / picture fields on `ScreenState`):
 
 - Opening a picture on slot `s` detaches any active video or web client on slot `s`, sets `renderer_.setPictureSlot(s, true)`, populates the folder picture list around the chosen path in the browser's current sort order, and starts an asynchronous decode on that slot's background worker.
-- Opening a video or web page on slot `s`, calling `closeMedia(s)`, or locking the vault when slot `s` holds a vault path cancels any in-flight decode, clears the picture state, releases `webTex_[s]` and any cross-fade texture, and resets `setPictureSlot(s, false)`.
+- Opening a video or web page on slot `s`, calling `closeMedia(s)`, or locking the vault when slot `s` holds a vault path cancels any in-flight decode, clears the picture state, releases `webTex_[s]`, and resets `setPictureSlot(s, false)`.
 - `slotOccupied(s)` is true when `s` has video, web, or an active picture (loaded or loading), so multi-screen placement, `"Play on which screen?"`, `Arrange`, screen lock, and close-all work identically across all three media types.
 
 ### 2.2 Renderer Reuse (`src/gfx/vulkan_renderer.*`)
@@ -39,10 +39,7 @@ Picture screens reuse `webTex_[slot]` via a parallel `pictureSlots_[kMaxVideoSlo
 
 1. **Unmodified image corners & colours**: `shaders/thumb.frag` rounds card corners and adds top/bottom text scrims unless `pc.bend.z > 0.5`. Picture slots pass `tp.bend[2] = 1.0f` in `recordScreenCopy`, `recordView`, and `drawLivePreview` so photos display edge-to-edge with accurate sRGB colours. Any image alpha (e.g. transparent PNG/GIF/WebP) is composited over opaque black `(0, 0, 0, 255)` on the worker thread so compositor layers preserve `alpha = 1.0`.
 2. **Height-constant aspect geometry**: Web screens keep a 3.2 m width and grow taller for their toolbar (`scale *= (16/9) / eyeAspect`), which would make a 9:16 portrait photo 5.7 m tall. Picture screens use the **video screen** sizing rule (`eyeAspect = width / height`, height `1.8 m * scale`, width `1.8 m * eyeAspect * scale`), matching `App::screenEyeAspect(slot)` so multi-screen edge snapping (`computeArrangement`) aligns portrait and landscape photos cleanly without gaps or overlap.
-3. **Smooth 0.22 s cross-fade (`picPrevTex_[slot]`)**: When a flat picture slot receives a new still image (not an animated GIF frame tick and not an in-place 90° rotation), the previous GPU image/view/descriptor (`picPrevTex_[slot]`) is retained for `0.22 s` while its CPU staging buffer is freed immediately.
-   - If the old and new aspect ratios match within 4%, the copy/eye pass draws `picPrevTex_` at `alpha = 1.0` and blends `webTex_` on top with `alpha = smoothstep(0, 1, t / 0.22)` (`dstAlpha = 1.0` keeps compositor alpha opaque).
-   - If the aspect ratio changes (e.g. landscape 3:2 to portrait 9:16), the quad resizes immediately to the new aspect and fades in quickly from opaque black (`alpha = 0.25 + 0.75 * fade`) so the previous photo is never stretched.
-   - As soon as `fade >= 1.0` (or on `closeMedia`), `picPrevTex_[slot]` is destroyed.
+3. **No cross-fade (not built)**: a new picture replaces the old texture at once (the old one is released after `vkDeviceWaitIdle`-safe retirement through the web-texture path). The aspect change is immediate. A 0.22 s fade with a retained previous texture is a possible follow-up.
 
 ---
 
@@ -86,9 +83,9 @@ When the selected screen is a picture screen (`renderer_.setPictureDock(...)`), 
 | Centre far-left | `Stop` | Stop square, tooltip `"Close"` | Close picture screen (and return to file browser if last screen) |
 | Centre far-right | `HideHud` | Chevron down, tooltip `"Hide UI"` | Hide floating dock |
 | Left row 1 | `Files` | `"Main Menu"` | Open/toggle File Browser hub |
-| Left row 2 | `RotateLeft` | `"Rotate Left"` + CCW icon | Rotate current picture 90° counter-clockwise (saved for this file in session; disabled in 180°/360°) |
-| Left row 3 | `RotateRight` | `"Rotate Right"` + CW icon | Rotate current picture 90° clockwise (saved for this file in session; disabled in 180°/360°) |
-| Right row 1 | `FormatToggle` | `"2D Flat"` / `"VR180"` / `"VR360"` | Open projection format selector for this photo |
+| Left row 2 | `RotateLeft` | `"Rotate Left"` + CCW icon | Rotate current picture 90° counter-clockwise (saved for this file for the session) |
+| Left row 3 | `RotateRight` | `"Rotate Right"` + CW icon | Rotate current picture 90° clockwise (saved for this file for the session) |
+| Right row 1 | `FormatToggle` | `"2D Flat"` (disabled) | Not active yet: pictures always show flat (see 8) |
 | Right row 2 | `AudioToggle` | `"Every 3 s"` / `"Every 5 s"` / `"Every 10 s"` / `"Every 20 s"` | Cycle slideshow interval (`3 → 5 → 10 → 20 s`) and persist setting |
 | Right row 3 | `ScreenToggle` | `"Curve: …"` (flat) / `"Reset Horizon"` (180°/360°) | Cycle screen curvature (flat) or reset horizon tilt & yaw (sphere) |
 | Bottom row | `Screen*` | Multi-screen controls | Identical to video/web when 2+ screens are open |
@@ -168,12 +165,12 @@ All decoding runs on a background worker thread (never on the XR frame thread) u
 | JPEG | `.jpg`, `.jpeg` | `jpeg_pipe` / `image2` | `mjpeg` | EXIF APP1 orientation + GPano XMP |
 | PNG | `.png` | `png_pipe` / `image2` | `png` (`zlib`) | PNG `eXIf` + XMP `iTXt` |
 | GIF | `.gif` | `gif` | `gif` | Static or multi-frame animated with pts/duration delays |
-| WebP | `.webp` | `webp_pipe` / `image2` | `webp` (VP8 / VP8L) | Lossy & lossless still WebP + RIFF `EXIF` / `XMP ` chunks *(note: FFmpeg's built-in `webp` codec does not decode multi-frame `ANIM` WebP; animated WebP fails gracefully with a clear unsupported notice)* |
+| WebP | `.webp` | `webp_pipe` / `image2` | `webp` (VP8 / VP8L) | Lossy & lossless still WebP + RIFF `EXIF` / `XMP ` chunks *(FFmpeg 7.1 cannot decode animated `ANIM` WebP: it is reported as unsupported, with the message "This picture format is not supported")* |
 | AVIF | `.avif` | `mov` (ISOBMFF) | `libdav1d` (`AV_CODEC_ID_AV1`) | Single-item and `AVStreamGroupTileGrid` tiled AVIF; `irot`/`imir` + `Exif` |
 | HEIC / HEIF | `.heic`, `.heif` | `mov` (ISOBMFF) | `hevc` | Single-item and multi-tile iPhone grid HEIC (`AVStreamGroupTileGrid`); `irot`/`imir` + `Exif` |
 
 **Tiled HEIC / AVIF (`AVStreamGroupTileGrid`)**:
-Modern phone `.heic` photos are stored as a grid of 512×512 HEVC tiles (`fmt->nb_stream_groups` containing `AV_STREAM_GROUP_PARAMS_TILE_GRID`), where `fmt->streams[0]` is only a single corner tile. `PictureDecoder` inspects `fmt->nb_stream_groups` first: when a tile grid is present, it decodes each referenced tile stream, places/scales it onto the `(grid->width × grid->height)` output canvas (respecting `horizontal_offset`, `vertical_offset`, `width`, `height`, and target downscale factor so a 48 MP tiled HEIC does not allocate a full 48 MP RGBA buffer when downscaling to 4096 px!), and applies orientation afterward.
+Modern phone `.heic` photos are stored as a grid of 512×512 HEVC tiles (`fmt->nb_stream_groups` containing `AV_STREAM_GROUP_PARAMS_TILE_GRID`), where `fmt->streams[0]` is only a single corner tile. the picture decoder (free functions in `picture_decoder.hpp`) inspects `fmt->nb_stream_groups` first: when a tile grid is present, it decodes each referenced tile stream, places/scales it onto the `(grid->width × grid->height)` output canvas (respecting `horizontal_offset`, `vertical_offset`, `width`, `height`, and target downscale factor so a 48 MP tiled HEIC does not allocate a full 48 MP RGBA buffer when downscaling to 4096 px!), and applies orientation afterward.
 
 **Remote & Vault I/O**:
 - **Local files**: read via custom `AVIOContext` over `FILE*` (no raw path passed to FFmpeg logs).
@@ -182,7 +179,7 @@ Modern phone `.heic` photos are stored as a grid of 512×512 HEVC tiles (`fmt->n
 
 ### 6.2 Orientation (`1..8` + User 90° Steps)
 
-`libavcodec` never rotates pixels during decode, and FFmpeg 7.x's `mov` and `webp` demuxers do not export `AV_FRAME_DATA_DISPLAYMATRIX` for HEIC/AVIF `irot`/`imir`/`Exif` or WebP `EXIF`. `PictureDecoder` therefore combines:
+`libavcodec` never rotates pixels during decode, and FFmpeg 7.x's `mov` and `webp` demuxers do not export `AV_FRAME_DATA_DISPLAYMATRIX` for HEIC/AVIF `irot`/`imir`/`Exif` or WebP `EXIF`. the picture decoder (free functions in `picture_decoder.hpp`) therefore combines:
 1. A self-contained, bounds-checked header parser over the file's header bytes (up to 256 KiB, plus ISOBMFF `meta` box scan) supporting:
    - JPEG `APP1` (`Exif\0\0` → TIFF IFD0 tag `0x0112`, both `"II"` little-endian and `"MM"` big-endian),
    - PNG `eXIf` chunk,
@@ -238,17 +235,11 @@ For pictures, auto-detection uses dedicated photo rules (and **always defaults `
    - Note: `IMG_3600.JPG` has token `3600` (not `360`), so it never false-triggers.
 4. **Manual override**: the dock's `Format` button (`2D Flat` / `VR180` / `VR360`, plus manual `3D Side-by-Side` / `3D Top-Bottom` if the user explicitly picks one in the Format menu) works on any picture at any time, and per-file format choices are remembered in `PlaybackStateStore` just like videos.
 
-### 8.2 Sphere Rendering Path
+### 8.2 Sphere Rendering Path (NOT built: next step)
 
-`shaders/video_sphere.frag` already takes a single `combinedImageSampler` at `set = 0, binding = 0` — the exact descriptor layout of `textSetLayout_` (`webTex_[0].set`) — and linearizes sRGB textures when `range = {0.0, 1.0, rangeFlag(), 0.0}` and `conversion = {1.0, 1.0, 0.0, 0.0}`!
+Status: the decoder detects GPano XMP and the file-name rules (`DecodedPicture::projectionHint`), the browser shows `VR360` / `VR180` badges, and a picture that is a 360/180 photo opens **flat** with the title and dock info "360/180 picture, shown flat". Showing it on a sphere was left out because it cannot be tried here (no headset) and touches the video sphere path.
 
-`VulkanRenderer` therefore builds one lightweight pipeline pair (`picSphereLayout_` + `picSpherePipeline_` + `picSpherePipeline1x_` for single-sampled eye passes) from the existing `"sphere.vert.spv"` and `"video_sphere.frag.spv"` shaders using `textSetLayout_`. When `projectionMode_ != ProjectionMode::Flat` and `pictureSlots_[0]` is active, `sphereVideoPath` binds `picSpherePipeline_` and `webTex_[0].set`. That gives 180°/360° photos the exact proven sphere path with zero shader changes:
-- Analytic footprint mipmap filtering (`textureGrad` over `webTex_[0]`'s full mip chain — no horizon aliasing!),
-- Recenter yaw & reclined pitch,
-- Right-stick pan & tilt + `Reset Horizon` dock button, and
-- Grip + stick sphere zoom.
-
-When stepping through a mixed folder containing both flat photos and 360° photos on slot 0 (with no extra screens open), each slide switches cleanly between `Flat` and `Equirect180`/`Equirect360` according to its detected or saved format; if multiple screens are open (`activeScreenCount() > 1`), opening an immersive 180°/360° photo from the browser prompts `"Close other screens for VR photo?"` / opens flat on an extra slot using the same multi-screen rules as VR videos.
+Design for the next step: `shaders/video_sphere.frag` takes one `combinedImageSampler` at `set = 0, binding = 0`, the layout of `textSetLayout_`, so `webTex_[0].set` can be bound to a sphere pipeline built from `sphere.vert.spv` + `video_sphere.frag.spv` with `textSetLayout_` (`range = {0, 1, rangeFlag(), 0}`, `conversion = {1, 1, 0, 0}`). When the projection is not flat and the picture is on slot 0, `sphereVideoPath` would bind that pipeline. Recenter, pitch, stick pan and zoom then work as for video. Open points: what to do with other open screens, the dock's Format pill (enable it for pictures), and 180 photos' half-sphere seam.
 
 ---
 
@@ -258,9 +249,9 @@ When stepping through a mixed folder containing both flat photos and 360° photo
   - Adds `isPictureFile(ext)` (`.jpg`, `.jpeg`, `.png`, `.gif`, `.webp`, `.avif`, `.heic`, `.heif`), `isGifFile(ext)` (`.gif`), and `isVideoFile(ext)` (`isPlayableFile && !isAudioOnlyFile && !isPictureFile`).
   - Includes `isPictureFile(ext)` in `isPlayableFile(ext)` so local, vault, and remote (`smb://`, `sftp://`, `dav://`, `davs://`) directory listings include pictures automatically.
 - **`src/ui/thumbnail_cache.*`**:
-  - Routes `isPictureFile` items in `extractThumbnailAndMeta` through `PictureDecoder::decodeThumbnail` (`384 × 216` card RGBA, center-cropped `cover` fill with EXIF / `irot` / `imir` orientation applied so portrait phone photos are right-side-up on cards!).
+  - Routes `isPictureFile` items in `extractThumbnailAndMeta` through `decodePicture` (`thumbWidth/Height`; for a network file the bytes are read through `readPictureBytes`, capped at 48 MiB) (`384 × 216` card RGBA, center-cropped `cover` fill with EXIF / `irot` / `imir` orientation applied so portrait phone photos are right-side-up on cards!).
   - Sets `MetaInfo`: `width`, `height`, `durationSec = 0.0`, `stereoHint = 0` (never 3D SBS!), and `projectionHint` (`1 = 360°`, `2 = 180°` when GPano XMP / spherical metadata is present).
   - Preserves all existing concurrency, network, and vault invariants: 2 local worker threads, 1 network worker serialized via `netDecodeBegin()` / `netDecodeEnd()`, paused whenever `netplay::busy()` or an SMB media stream is active, encrypted `.pvrt` disk cache for vault thumbnails, and `log::shown(...)` redaction everywhere.
 - **Browser cards & folder subtitles (`src/ui/browser.cpp`, `src/app/app.cpp`)**:
-  - Folder subtitles count photos alongside videos/tracks (e.g. `"24 photos"` or `"10 items"` when mixed).
+  - Folder subtitles are unchanged (not done: counting photos).
   - Picture cards omit the `"--"` video duration pill, display dimensions (`"4032×3024"`) once metadata is cached, and carry clear format badges (`PHOTO`, `GIF`, `VR360`, or `VR180`).
