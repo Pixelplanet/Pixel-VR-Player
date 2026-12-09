@@ -151,6 +151,8 @@ add_library(pixelvr_core STATIC
     src/app/file_ops.cpp
     src/app/chromium_installer.cpp
     src/app/hub_nav.cpp
+    src/app/folder_media.cpp
+    src/media/picture_decoder.cpp
     src/app/app.cpp)
 
 target_include_directories(pixelvr_core PUBLIC

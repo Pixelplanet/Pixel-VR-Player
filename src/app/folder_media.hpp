@@ -27,13 +27,11 @@ std::vector<std::string> collectFolderMedia(const std::string& targetPath,
                                             const std::vector<Browser::Entry>* browserEntries = nullptr,
                                             const std::string& browserLocation = std::string());
 
-#ifdef PIXELVR_HAVE_FREETYPE
 inline std::vector<std::string> collectFolderMedia(const std::string& targetPath,
                                                    FolderMediaKind kind,
                                                    const Browser& browser) {
     return collectFolderMedia(targetPath, kind, browser.sortMode(), browser.sortReversed(),
                               &browser.entries(), browser.currentLocation());
 }
-#endif
 
 }  // namespace pixelvr

@@ -1,21 +1,24 @@
 #pragma once
-// Background picture & animated-GIF decoder (JPEG, PNG, GIF, WebP, AVIF, single
-// and tiled HEIC/HEIF) over local files, encrypted vault (.pvrv), and remote
-// shares (smb://, sftp://, dav://, davs://), with EXIF / HEIF orientation (1..8)
-// and GPano XMP / spherical 180/360 detection.
+// Picture decoding for the picture screens and the file browser's picture thumbnails: JPEG, PNG, GIF
+// (animated), WebP (still), AVIF and HEIC / HEIF (single image, or a grid of tiles), from a local file,
+// an encrypted vault file (.pvrv) or a network share (smb://, sftp://, dav://, davs://).
+//
+// The whole file is read into memory first (a picture is needed whole anyway; a network drop then ends
+// the load cleanly instead of in the middle of FFmpeg's reader), then decoded with FFmpeg's software
+// decoders, scaled with swscale to what a screen can show, and turned upright (EXIF / HEIF orientation,
+// plus the user's own 90-degree steps). All of it is meant for a worker thread, never the frame thread.
 
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <functional>
 #include <string>
 #include <vector>
 
 namespace pixelvr {
 
 struct PictureFrame {
-    std::vector<uint8_t> rgba;  // width * height * 4, composited opaque (A = 255)
-    int durationMs = 100;       // animated GIF frame delay in milliseconds
+    std::vector<uint8_t> rgba;  // width * height * 4, composited on black (alpha 255)
+    int durationMs = 100;       // animated picture: how long this frame shows
 };
 
 enum class PictureProjectionHint {
@@ -26,52 +29,47 @@ enum class PictureProjectionHint {
 
 enum class PictureErrorKind {
     None = 0,
-    Cancelled = 1,
-    Network = 2,
-    LoginRequired = 3,
-    Unsupported = 4,
-    CorruptOrUnreadable = 5,
+    Cancelled,
+    Network,        // the share could not be reached / the connection dropped
+    LoginRequired,  // the share wants a (new) login
+    Unsupported,    // a format we cannot decode (animated WebP, no decoder for it)
+    TooLarge,       // file bigger than kMaxPictureFileBytes
+    Corrupt,        // unreadable or damaged file
 };
 
 struct DecodedPicture {
-    int width = 0;                  // final oriented & downscaled width
-    int height = 0;                 // final oriented & downscaled height
-    int sourceWidth = 0;            // oriented width before downscaling
-    int sourceHeight = 0;           // oriented height before downscaling
-    int exifOrientation = 1;        // 1..8 detected from file metadata
+    int width = 0;                  // upright, scaled size of every frame
+    int height = 0;
+    int sourceWidth = 0;            // upright size of the file's picture (before scaling)
+    int sourceHeight = 0;
+    int exifOrientation = 1;        // what the file asked for (1..8; 1 = none)
     PictureProjectionHint projectionHint = PictureProjectionHint::Flat;
     bool animated = false;          // frames.size() > 1
+    bool framesTruncated = false;   // a long GIF was cut at the frame limit
     std::vector<PictureFrame> frames;
     PictureErrorKind errorKind = PictureErrorKind::None;
-    std::string error;
+    std::string error;              // short text for the user (never a path or host)
 };
 
 struct PictureDecodeOptions {
-    int maxDimension = 4096;                     // fit within maxDimension x maxDimension
-    int maxSphereDimension = 0;                  // > maxDimension: higher horizontal cap for 180/360 stills
-    int maxAnimatedDimension = 2048;             // per-axis cap for multi-frame GIFs
-    std::size_t maxAnimatedBytes = 128ull << 20; // 128 MiB total RGBA cap across GIF frames
-    int maxAnimatedFrames = 240;                 // max frames decoded from a long GIF
-    int extraQuarterTurnsCw = 0;                 // 0..3 user 90-degree CW steps composed with EXIF
-    bool firstFrameOnly = false;                 // true for card thumbnails
-    int thumbWidth = 0;                          // > 0 && thumbHeight > 0: center-crop cover to card size
+    int maxDimension = 4096;          // a still fits within maxDimension x maxDimension (never enlarged)
+    int maxAnimatedDimension = 2048;  // an animated picture's per-side limit (before the memory budget)
+    std::size_t maxAnimatedBytes = 128ull << 20;  // all frames of an animation together
+    int maxAnimatedFrames = 240;
+    int extraQuarterTurnsCw = 0;      // the user's own turns, added to the file's orientation
+    bool firstFrameOnly = false;      // a thumbnail: no animation
+    int thumbWidth = 0;               // > 0 (with thumbHeight): cover-fit centre crop to exactly this size
     int thumbHeight = 0;
     const std::atomic<bool>* cancel = nullptr;
-    std::string displayNameHint;                 // decrypted/basename hint for VR filename rules
+    std::string nameHint;             // the file's own name (VR file name rules); never logged
 };
 
-// Abstract random-access byte stream so ThumbnailCache's NetRead (with its own
-// byte/seek accounting and decode-slot serialization) and PictureDecoder's
-// direct local/vault/remote readers share the exact same decode pipeline.
-class PictureByteSource {
-public:
-    virtual ~PictureByteSource() = default;
-    virtual int64_t size() const = 0;
-    virtual int read(uint8_t* buf, int n) = 0;  // >0 bytes, 0 EOF, <0 error
-    virtual bool seek(int64_t pos) = 0;
-    virtual bool cancelled() const { return false; }
-};
+constexpr std::size_t kMaxPictureFileBytes = 256ull << 20;
 
+// ---- pure helpers (no FFmpeg; unit-tested) ----------------------------------------------------------
+
+// What the header bytes of a file say. `data` = the first bytes of the file (a few hundred KiB are
+// enough), `size` its length.
 struct PictureHeaderInfo {
     int exifOrientation = 1;  // 1..8
     bool hasOrientation = false;
@@ -79,47 +77,45 @@ struct PictureHeaderInfo {
     bool hasProjection = false;
     bool webpAnimated = false;
 };
+PictureHeaderInfo parsePictureHeader(const uint8_t* data, std::size_t size);
 
-// Parses EXIF (1..8), PNG eXIf, WebP EXIF, ISOBMFF/HEIF irot/imir + Exif, and
-// GPano XMP metadata from an in-memory buffer or random-access source.
-PictureHeaderInfo parsePictureHeaderBytes(const uint8_t* data, std::size_t size);
-
-// Composes two EXIF orientations (1..8): applies `first` to the image, then `second`.
+// EXIF orientation 1..8 followed by `quarterTurnsCw` extra clockwise quarter turns (any integer).
+int composeExifWithQuarterTurnsCw(int exifOrientation, int quarterTurnsCw);
+// EXIF `first` applied, then `second`.
 int composeExifOrientation(int first, int second);
 
-// Composes EXIF orientation (1..8) with `quarterTurnsCw` (0..3, or negative for CCW).
-int composeExifWithQuarterTurnsCw(int exifOrientation, int quarterTurnsCw);
-
-// Transforms an RGBA image in place or into a new buffer according to EXIF 1..8.
-void applyExifOrientationRgba(const uint8_t* src, int srcW, int srcH,
-                              int exifOrientation,
+// Turns an RGBA image upright by EXIF orientation 1..8 (dst is resized; dims swap for 5..8).
+void applyExifOrientationRgba(const uint8_t* src, int srcW, int srcH, int exifOrientation,
                               std::vector<uint8_t>& dst, int& dstW, int& dstH);
+// The same for finished frames (a user's 90-degree step on a loaded picture, no re-download).
+void rotateDecodedQuarterTurnsCw(DecodedPicture& pic, int quarterTurnsCw);
 
-// Rotates already-decoded picture frames in memory by `quarterTurnsCw` (90-degree CW steps).
-void rotatePictureFramesQuarterTurnsCw(std::vector<PictureFrame>& frames,
-                                       int& width, int& height,
-                                       int quarterTurnsCw);
+// A 360 / 180 hint from a file name and the (upright) size, with the care a photo needs:
+// "IMG_3600.JPG" and a plain 2:1 panorama are flat. With size 0 only unambiguous words count.
+PictureProjectionHint pictureProjectionFromName(const std::string& fileName, int width = 0, int height = 0);
 
-// Photo-safe 180 / 360 filename detection (avoids false positives on camera
-// names like IMG_3600.JPG or cropped 2:1 flat panoramas without VR tokens).
-// Pass orientedWidth/Height = 0 before decode to match only unambiguous tokens
-// (vr360, 360vr, vr180, 180vr, equirect, photosphere).
-PictureProjectionHint detectPictureProjectionFromName(const std::string& fileName,
-                                                      int orientedWidth = 0,
-                                                      int orientedHeight = 0);
+// Largest scale-down fit: (w, h) -> fits in maxDim x maxDim, never enlarged, both sides >= 1.
+void fitWithin(int w, int h, int maxDim, int& outW, int& outH);
 
-// Decodes from an abstract byte source. Optional `takeSlot`/`giveSlot` callbacks
-// let ThumbnailCache serialize CPU decoding with its local worker slot.
-bool decodePictureFromSource(PictureByteSource& source,
-                             const PictureDecodeOptions& opts,
-                             DecodedPicture& out,
-                             const std::function<bool()>& takeSlot = {},
-                             const std::function<void()>& giveSlot = {});
+// ---- decoding ---------------------------------------------------------------------------------------
 
-// Decodes a picture from a local path, encrypted vault (.pvrv) path, or network
-// share URI (smb://, sftp://, dav://, davs://). Safe to run on any worker thread.
-bool decodePicture(const std::string& path,
-                   const PictureDecodeOptions& opts,
-                   DecodedPicture& out);
+// An abstract way to read a file's bytes (the thumbnail cache has its own for network reads).
+class PictureByteSource {
+public:
+    virtual ~PictureByteSource() = default;
+    virtual int64_t size() const = 0;               // -1 unknown
+    virtual int read(uint8_t* buf, int n) = 0;      // > 0 bytes, 0 end, < 0 error
+    virtual bool cancelled() const { return false; }
+};
+// Reads the whole source (up to maxBytes). false = failed; `kind` says why.
+bool readPictureBytes(PictureByteSource& src, std::vector<uint8_t>& out, PictureErrorKind& kind,
+                      std::size_t maxBytes = kMaxPictureFileBytes);
+
+// Decodes from memory. Returns false (out.errorKind / out.error set) when nothing could be decoded.
+bool decodePictureFromMemory(const uint8_t* data, std::size_t size, const PictureDecodeOptions& opts,
+                             DecodedPicture& out);
+
+// Loads and decodes a local file, vault file (.pvrv) or network path. Blocks: worker thread only.
+bool decodePicture(const std::string& path, const PictureDecodeOptions& opts, DecodedPicture& out);
 
 }  // namespace pixelvr

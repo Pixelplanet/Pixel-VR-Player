@@ -1,5 +1,6 @@
 #include "app/app.hpp"
 #include "app/file_ops.hpp"
+#include "app/folder_media.hpp"
 #include "app/vault_crypto.hpp"
 #include "app/vault_manager.hpp"
 #include "app/subtitle_pick.hpp"
@@ -1884,31 +1885,6 @@ void App::updateLaserFocus(const XrInputState& in) {
 }
 
 namespace {
-// File-name order with numbers compared by value ("2 x" before "10 x").
-bool naturalLess(const std::string& a, const std::string& b) {
-    size_t i = 0, j = 0;
-    while (i < a.size() && j < b.size()) {
-        if (std::isdigit(static_cast<unsigned char>(a[i])) && std::isdigit(static_cast<unsigned char>(b[j]))) {
-            size_t ie = i, je = j;
-            while (ie < a.size() && std::isdigit(static_cast<unsigned char>(a[ie]))) ++ie;
-            while (je < b.size() && std::isdigit(static_cast<unsigned char>(b[je]))) ++je;
-            const std::string na = a.substr(i, ie - i), nb = b.substr(j, je - j);
-            const unsigned long long va = std::strtoull(na.c_str(), nullptr, 10);
-            const unsigned long long vb = std::strtoull(nb.c_str(), nullptr, 10);
-            if (va != vb) return va < vb;
-            i = ie;
-            j = je;
-            continue;
-        }
-        const int ca = std::tolower(static_cast<unsigned char>(a[i]));
-        const int cb = std::tolower(static_cast<unsigned char>(b[j]));
-        if (ca != cb) return ca < cb;
-        ++i;
-        ++j;
-    }
-    return a.size() - i < b.size() - j;
-}
-
 std::string formatClock(double sec) {
     if (sec <= 0.0) return {};
     const int s = static_cast<int>(sec + 0.5);
@@ -1921,30 +1897,9 @@ std::string formatClock(double sec) {
 
 void App::buildMusicQueue(int slot, const std::string& path) {
 #ifdef PIXELVR_HAVE_MEDIA
-    // The audio files next to it: as listed in the file browser when it is
-    // showing that folder (its sort order, SMB too), else from the disk.
-    std::vector<std::string> paths;
-    bool fromBrowser = false;
-    for (const Browser::Entry& e : browser_.entries()) {
-        if (e.path == path) fromBrowser = true;
-    }
-    if (fromBrowser) {
-        for (const Browser::Entry& e : browser_.entries()) {
-            if (!e.isDir && isAudioFile(e.path)) paths.push_back(e.path);
-        }
-    } else if (!path.empty() && path[0] == '/') {
-        std::error_code ec;
-        const std::filesystem::path dir = std::filesystem::path(path).parent_path();
-        for (const auto& it : std::filesystem::directory_iterator(dir, ec)) {
-            const std::string name = it.path().filename().string();
-            if (!name.empty() && name[0] != '.' && it.is_regular_file(ec) && isAudioFile(name)) {
-                paths.push_back(it.path().string());
-            }
-        }
-        std::sort(paths.begin(), paths.end(), [](const std::string& a, const std::string& b) {
-            return naturalLess(std::filesystem::path(a).filename().string(), std::filesystem::path(b).filename().string());
-        });
-    }
+    // The audio files next to it: as listed in the file browser when it is showing that folder (its
+    // sort order, SMB too), else from the disk (collectFolderMedia, shared with the picture screens).
+    std::vector<std::string> paths = collectFolderMedia(path, FolderMediaKind::Audio, browser_);
     if (std::find(paths.begin(), paths.end(), path) == paths.end()) paths = {path};
     const int at = static_cast<int>(std::find(paths.begin(), paths.end(), path) - paths.begin());
     screens_[slot].queue.set(paths, at);
@@ -2000,72 +1955,9 @@ void App::noteFolderVideos(int slot, const std::string& path) {
     if (std::find(sc.folderVideos.begin(), sc.folderVideos.end(), path) != sc.folderVideos.end()) return;
     sc.folderVideos.clear();
     if (path.empty() || isHttpUrl(path) || path == kWebPath || plexLoading_ || sc.webSuspended) return;
-    const auto parentOf = [](const std::string& p) {
-        const std::size_t s = p.find_last_of('/');
-        return s == std::string::npos ? std::string() : p.substr(0, s);
-    };
-    const std::string dir = parentOf(path);
-#ifdef PIXELVR_HAVE_FREETYPE
-    // As the file browser lists the folder (its sort order; network shares and the vault too). Only
-    // rows of the file's own folder count (Bookmarks shows files from everywhere).
-    bool listed = false;
-    for (const Browser::Entry& e : browser_.entries()) listed = listed || e.path == path;
-    // Only while the browser shows that folder itself: a view that gathers files from many folders
-    // (Bookmarks, Videos) holds just part of it, and a local file then gets the whole folder from
-    // the disk below. (A network file has no disk read: the part listed is better than nothing.)
-    std::string loc = browser_.currentLocation();
-    while (loc.size() > 1 && loc.back() == '/') loc.pop_back();
-    if (listed && (loc == dir || path[0] != '/')) {
-        for (const Browser::Entry& e : browser_.entries()) {
-            if (e.isDir || e.isBack || !e.isVideo || e.path.empty() || parentOf(e.path) != dir) continue;
-            if (isAudioFile(e.label) || isAudioFile(e.path)) continue;  // videos only
-            sc.folderVideos.push_back(e.path);
-        }
-    }
-#endif
-    // Not on show in the browser: a local folder is read from the disk, in the browser's sort order
-    // (never the vault: its file names on disk say nothing).
-    if (sc.folderVideos.empty() && path[0] == '/' && !VaultManager::isPrivatePath(path)) {
-        struct File {
-            std::string path, name;
-            long long mtime = 0, size = 0;
-        };
-        std::vector<File> files;
-        std::error_code ec;
-#ifdef PIXELVR_HAVE_FREETYPE
-        const int mode = browser_.sortMode();
-        const bool rev = browser_.sortReversed();
-#else
-        const int mode = 0;
-        const bool rev = false;
-#endif
-        for (const auto& it : std::filesystem::directory_iterator(std::filesystem::path(dir), ec)) {
-            const std::string name = it.path().filename().string();
-            std::error_code fec;
-            if (name.empty() || name[0] == '.' || !it.is_regular_file(fec)) continue;
-            if (!isPlayableFile(name) || isAudioFile(name)) continue;
-            File f{it.path().string(), name};
-            // (This runs on the frame thread: only the one value the sort order needs is read.)
-            if (mode == 2) {
-                const auto sz = it.file_size(fec);
-                if (!fec) f.size = static_cast<long long>(sz);
-            } else if (mode == 1) {
-                const auto wt = it.last_write_time(fec);
-                if (!fec) f.mtime = std::chrono::duration_cast<std::chrono::seconds>(wt.time_since_epoch()).count();
-            }
-            files.push_back(std::move(f));
-            if (files.size() > 5000) break;
-        }
-        // (As the browser sorts: reversed flips the key, equal keys stay A-Z.)
-        std::stable_sort(files.begin(), files.end(), [mode, rev](const File& a, const File& b) {
-            if (mode == 1 && a.mtime != b.mtime) return rev ? a.mtime < b.mtime : a.mtime > b.mtime;
-            if (mode == 2 && a.size != b.size) return rev ? a.size < b.size : a.size > b.size;
-            if (mode == 0 && rev) return b.name < a.name;
-            return a.name < b.name;
-        });
-        for (File& f : files) sc.folderVideos.push_back(std::move(f.path));
-    }
-    if (std::find(sc.folderVideos.begin(), sc.folderVideos.end(), path) == sc.folderVideos.end()) sc.folderVideos.clear();
+    // As the file browser lists the folder (its sort order; network shares and the vault too), else a
+    // local folder from the disk in that same order (never the vault: its file names say nothing).
+    sc.folderVideos = collectFolderMedia(path, FolderMediaKind::Videos, browser_);
 }
 
 const char* App::skipPillLabel(int slot) {
