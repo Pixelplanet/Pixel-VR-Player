@@ -1196,7 +1196,11 @@ void ThumbnailCache::netLoop() {
             // Ones not asked for in a while are dropped on the way.
             const bool streamOpen = netplay::openStreams() > 0;
             const int64_t now = steadyMs();
-            auto pick = netQueue_.end();
+            // (Found or not is a flag: erasing from a deque invalidates every iterator, end() taken
+            // before the loop included, so "pick == end()" afterwards compared a stale iterator and
+            // could read a freed string: the crash after leaving a folder or stopping a network video.)
+            auto pick = netQueue_.begin();
+            bool picked = false;
             for (auto it = netQueue_.begin(); it != netQueue_.end();) {
                 const auto info = netInfo_.find(*it);
                 if (info == netInfo_.end() || now - info->second.askedMs > kNetForgetMs) {
@@ -1209,9 +1213,10 @@ void ThumbnailCache::netLoop() {
                     continue;
                 }
                 pick = it;
+                picked = true;
                 break;
             }
-            if (pick == netQueue_.end()) {
+            if (!picked) {
                 netCv_.wait_for(lk, std::chrono::milliseconds(250), [this] { return stop_.load(); });
                 continue;
             }
@@ -1219,6 +1224,7 @@ void ThumbnailCache::netLoop() {
             netQueue_.erase(pick);
             netQueued_.erase(uri);
             const auto info = netInfo_.find(uri);
+            if (info == netInfo_.end()) continue;  // (checked in the loop above; never read a missing one)
             size = info->second.size;
             mtime = info->second.mtime;
             folder = info->second.folder;
