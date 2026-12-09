@@ -307,6 +307,12 @@ void App::updatePictures(float dt) {
                                          2.0f);
             }
         }
+        // A network video started meanwhile: a remote prefetch gives way to it.
+        if (sc.picNextJob && !sc.picNextJob->finished() && isRemotePath(sc.picNextJob->path) &&
+            netplay::openStreams() != 0) {
+            sc.picNextJob->cancel.store(true);
+            sc.picNextJob.reset();
+        }
         // The picture decoded ahead.
         if (sc.picNextJob && sc.picNextJob->finished()) {
             std::shared_ptr<PictureJob> job = std::move(sc.picNextJob);
@@ -336,7 +342,10 @@ void App::updatePictures(float dt) {
             sc.show.slideElapsedSec() > 0.3 * sc.show.intervalSec()) {
             const int n = sc.show.count();
             const std::string& nextPath = sc.show.items()[static_cast<std::size_t>((sc.show.index() + 1) % n)];
-            if (!isRemotePath(nextPath) || netplay::openStreams() == 0) {
+            // (A .gif is not decoded ahead: an animation is not kept as the next picture, so it would be wasted work.)
+            const bool likelyGif = nextPath.size() >= 4 && (nextPath.compare(nextPath.size() - 4, 4, ".gif") == 0 ||
+                                                            nextPath.compare(nextPath.size() - 4, 4, ".GIF") == 0);
+            if (!likelyGif && (!isRemotePath(nextPath) || netplay::openStreams() == 0)) {
                 const auto it = pictureTurns_.find(nextPath);
                 sc.picNextJob = startPictureDecode(nextPath, decodeOptionsFor(nextPath, it == pictureTurns_.end() ? 0 : it->second));
             }
