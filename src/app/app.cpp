@@ -1187,7 +1187,7 @@ void App::noteAutoSubtitle(int slot, int track) {
 }
 
 void App::switchTracks(bool byLanguage) {
-    if (cur().path.empty() || !cur().open) return;  // not while it is still opening (the open thread reads these)
+    if (cur().path.empty() || !cur().open || cur().picture) return;  // not while it is still opening (the open thread reads these)
     const double pos = cur().engine.position();
     const bool paused = cur().engine.paused();
     if (byLanguage) {
@@ -3887,7 +3887,7 @@ void App::updatePlugins() {
     PluginHost::ControlCommand cmd;
     while (plugins_.takeControl(cmd)) {
 #ifdef PIXELVR_HAVE_MEDIA
-        if (cmd.screen < 0 || cmd.screen >= VulkanRenderer::kMaxVideoSlots || !screens_[cmd.screen].open) continue;
+        if (cmd.screen < 0 || cmd.screen >= VulkanRenderer::kMaxVideoSlots || !screens_[cmd.screen].open || screens_[cmd.screen].picture) continue;
         MediaEngine& e = screens_[cmd.screen].engine;
         if (cmd.action == "play") e.setPaused(false);
         else if (cmd.action == "pause") e.setPaused(true);
@@ -4102,7 +4102,7 @@ bool App::decoderBudgetAllows(const std::string& path) const {
             used += est;
             continue;
         }
-        if (!sc.open) continue;
+        if (!sc.open || sc.picture) continue;
         const double fps = sc.engine.frameRate() > 0.0 ? sc.engine.frameRate() : 30.0;
         used += static_cast<double>(sc.engine.width()) * sc.engine.height() * fps;
     }
@@ -7832,9 +7832,14 @@ int App::run() {
                         }
                     } else if (e.isVideo) {
                         // An encrypted file is judged by its real name (the label), never the random one.
-                        item.tag = classifyMediaBadge(
-                            (e.path.empty() || vaultcrypto::hasExtension(e.path)) ? e.label : e.path,
-                            hasMeta ? meta.width : 0, hasMeta ? meta.height : 0);
+                        const std::string& judged =
+                            (e.path.empty() || vaultcrypto::hasExtension(e.path)) ? e.label : e.path;
+                        item.tag = classifyMediaBadge(judged, hasMeta ? meta.width : 0, hasMeta ? meta.height : 0);
+                        if (isPictureFile(judged)) {
+                            // A picture is never 3D here; only a 360/180 picture keeps its VR badge.
+                            if (item.tag.rfind("VR", 0) != 0) item.tag = isGifFile(judged) ? "GIF" : "PHOTO";
+                            else if (item.tag.size() > 6) item.tag = item.tag.substr(0, 5);
+                        }
                     } else {
                         item.tag = "FILE";
                     }
@@ -7893,7 +7898,8 @@ int App::run() {
                         }
                     }
                     if (e.isVideo) {
-                        if (item.durationTag.empty()) item.durationTag = "--";
+                        const std::string& jn = (e.path.empty() || vaultcrypto::hasExtension(e.path)) ? e.label : e.path;
+                        if (item.durationTag.empty() && !isPictureFile(jn)) item.durationTag = "--";
                         if (item.resolutionTag.empty()) item.resolutionTag = "--";
                     }
                     items.push_back(std::move(item));
@@ -9709,7 +9715,7 @@ int App::run() {
                     }
                     return scrubHoldPos_;
                 };
-                if (cur().open) {
+                if (cur().open && !cur().picture) {
                     // Unified stick mapping across Flat and 360/180 (when Bumper is not held):
                     // Left stick X steps -/+30s; Right stick X scrubs continuously.
                     constexpr double kStep = 30.0;
@@ -9940,7 +9946,7 @@ int App::run() {
             }
             // Always-on periodic perf log so decode-bound vs render-bound stalls
             // show up in the run log even without the on-screen overlay.
-            if (cur().open) {
+            if (cur().open && !cur().picture) {
                 ++perfFrames_;
                 if (perfLastLog_.time_since_epoch().count() == 0) {
                     perfLastLog_ = now;
