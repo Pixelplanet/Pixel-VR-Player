@@ -242,7 +242,7 @@ const Browser::Entry* findRow(const std::vector<Browser::Entry>& v, const std::s
     }
     return nullptr;
 }
-bool isVid(const std::string& name) { return endsWith(name, ".mp4") || endsWith(name, ".mkv"); }
+bool isVid(const std::string& name) { return endsWith(name, ".mp4") || endsWith(name, ".mkv") || isPictureFile(name); }  // (the browser's "playable": pictures open too)
 
 // Files with names that trip up URLs, shells, wildcards and command lines (make_tree.sh makes them).
 const std::vector<std::string> kOddNames = {
