@@ -1,0 +1,121 @@
+#include "app/folder_media.hpp"
+
+#include "app/vault_crypto.hpp"
+#include "app/vault_manager.hpp"
+#include "net/remote_fs.hpp"
+#include "util/media_files.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <filesystem>
+
+namespace pixelvr {
+
+namespace {
+
+std::string parentFolderOf(const std::string& p) {
+    const std::size_t s = p.find_last_of('/');
+    if (s == std::string::npos) return {};
+    return s == 0 ? std::string("/") : p.substr(0, s);
+}
+
+std::string trimTrailingSlash(std::string s) {
+    while (s.size() > 1 && s.back() == '/') s.pop_back();
+    return s;
+}
+
+}  // namespace
+
+bool matchesFolderMediaKind(FolderMediaKind kind, const std::string& name) {
+    switch (kind) {
+        case FolderMediaKind::Pictures: return isPictureFile(name);
+        case FolderMediaKind::Audio: return isAudioFile(name);
+        case FolderMediaKind::Videos: return isVideoFile(name);
+    }
+    return false;
+}
+
+std::vector<std::string> collectFolderMedia(const std::string& targetPath,
+                                            FolderMediaKind kind,
+                                            int sortMode,
+                                            bool sortReversed,
+                                            const std::vector<Browser::Entry>* browserEntries,
+                                            const std::string& browserLocation) {
+    std::vector<std::string> out;
+    if (targetPath.empty() || isHttpUrl(targetPath) || targetPath == "web://browser") return out;
+
+    const std::string dir = parentFolderOf(targetPath);
+    if (dir.empty()) return out;
+
+    // 1. Fast path: use the file browser's already-sorted listing when it is
+    // showing this folder (covers SMB / SFTP / WebDAV shares without an extra
+    // round-trip and carries decrypted labels inside an unlocked vault).
+    if (browserEntries != nullptr) {
+        bool listed = false;
+        for (const Browser::Entry& e : *browserEntries) {
+            if (e.path == targetPath) {
+                listed = true;
+                break;
+            }
+        }
+        const std::string loc = trimTrailingSlash(browserLocation);
+        if (listed && (loc == dir || targetPath[0] != '/')) {
+            for (const Browser::Entry& e : *browserEntries) {
+                if (e.isDir || e.isBack || e.isNetwork || e.path.empty()) continue;
+                if (parentFolderOf(e.path) != dir) continue;
+                const bool matchLabel = !e.label.empty() && matchesFolderMediaKind(kind, e.label);
+                const bool matchPath = !vaultcrypto::hasExtension(e.path) && matchesFolderMediaKind(kind, e.path);
+                if (matchLabel || matchPath) out.push_back(e.path);
+            }
+        }
+    }
+
+    // 2. Local disk fallback: when the folder is not currently displayed in the
+    // browser (e.g. opened from Bookmarks or CLI), read the directory directly
+    // and sort with the exact same comparator as Browser::setSortMode.
+    // Never scan raw vault directories on disk (filenames are encrypted blobs).
+    if (out.empty() && targetPath[0] == '/' && !VaultManager::isPrivatePath(targetPath)) {
+        struct FileItem {
+            std::string path;
+            std::string name;
+            long long mtime = 0;
+            long long size = 0;
+        };
+        std::vector<FileItem> files;
+        const int mode = ((sortMode % 3) + 3) % 3;
+        const bool rev = sortReversed;
+        std::error_code ec;
+        for (const auto& it : std::filesystem::directory_iterator(
+                 std::filesystem::path(dir), std::filesystem::directory_options::skip_permission_denied, ec)) {
+            const std::string name = it.path().filename().string();
+            std::error_code fec;
+            if (name.empty() || name[0] == '.' || !it.is_regular_file(fec)) continue;
+            if (vaultcrypto::hasExtension(name) || !matchesFolderMediaKind(kind, name)) continue;
+            FileItem f{it.path().string(), name};
+            if (mode == 2) {
+                const auto sz = it.file_size(fec);
+                if (!fec) f.size = static_cast<long long>(sz);
+            } else if (mode == 1) {
+                const auto wt = it.last_write_time(fec);
+                if (!fec) {
+                    f.mtime = std::chrono::duration_cast<std::chrono::seconds>(wt.time_since_epoch()).count();
+                }
+            }
+            files.push_back(std::move(f));
+            if (files.size() >= 5000) break;
+        }
+        std::stable_sort(files.begin(), files.end(), [mode, rev](const FileItem& a, const FileItem& b) {
+            if (mode == 1 && a.mtime != b.mtime) return rev ? a.mtime < b.mtime : a.mtime > b.mtime;
+            if (mode == 2 && a.size != b.size) return rev ? a.size < b.size : a.size > b.size;
+            if (mode == 0 && rev) return b.name < a.name;
+            return a.name < b.name;
+        });
+        out.reserve(files.size());
+        for (FileItem& f : files) out.push_back(std::move(f.path));
+    }
+
+    if (std::find(out.begin(), out.end(), targetPath) == out.end()) out.clear();
+    return out;
+}
+
+}  // namespace pixelvr

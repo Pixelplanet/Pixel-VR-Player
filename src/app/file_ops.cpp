@@ -525,7 +525,7 @@ std::vector<std::string> FileOps::sidecarsOf(const std::string& path, const std:
     if (path.empty() || patterns.empty() || fs::is_directory(path, ec)) return out;
     const bool enc = vaultcrypto::hasExtension(path);
     const std::string real = enc ? vaultcrypto::storedName(path) : fs::path(path).filename().string();
-    if (real.empty()) return out;
+    if (real.empty() || isPictureFile(real)) return out;
     const std::string base = pluginfiles::baseNameOf(real);
     if (base.empty()) return out;
     struct Entry {
@@ -540,7 +540,7 @@ std::vector<std::string> FileOps::sidecarsOf(const std::string& path, const std:
         if (disk.empty() || disk[0] == '.' || endsWith(disk, ".part")) continue;
         const std::string name = vaultcrypto::hasExtension(p) ? vaultcrypto::storedName(p) : disk;
         if (name.empty() || name == real) continue;
-        if (isPlayableFile(name)) otherBases.push_back(pluginfiles::baseNameOf(name));
+        if (isPlayableFile(name) && !isPictureFile(name)) otherBases.push_back(pluginfiles::baseNameOf(name));
         files.push_back({p, name});
     }
     for (const Entry& f : files) {

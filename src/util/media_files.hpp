@@ -24,13 +24,25 @@ inline bool isAudioFile(const std::string& name) {
                                ".aiff", ".aif", ".ape", ".mka"});
 }
 
-// Anything the player opens: videos and audio files (shown with cover art).
+inline bool isGifFile(const std::string& name) {
+    return hasExtension(name, {".gif"});
+}
+
+inline bool isPictureFile(const std::string& name) {
+    return hasExtension(name, {".jpg", ".jpeg", ".png", ".gif", ".webp", ".avif", ".heic", ".heif"});
+}
+
+inline bool isVideoFile(const std::string& name) {
+    return hasExtension(name, {".mp4", ".mkv", ".mov", ".webm", ".m4v", ".avi", ".ts", ".m2ts",
+                               ".wmv", ".flv", ".mpg", ".m3u8",
+                               // older containers FFmpeg reads just as well
+                               ".divx", ".xvid", ".mpeg", ".mpe", ".vob", ".mts", ".asf",
+                               ".3gp", ".ogv", ".f4v"});
+}
+
+// Anything the player opens: videos, pictures, and audio files (shown with cover art).
 inline bool isPlayableFile(const std::string& name) {
-    return isAudioFile(name) || hasExtension(name, {".mp4", ".mkv", ".mov", ".webm", ".m4v", ".avi", ".ts", ".m2ts",
-                                                    ".wmv", ".flv", ".mpg", ".m3u8",
-                                                    // older containers FFmpeg reads just as well
-                                                    ".divx", ".xvid", ".mpeg", ".mpe", ".vob", ".mts", ".asf",
-                                                    ".3gp", ".ogv", ".f4v"});
+    return isAudioFile(name) || isPictureFile(name) || isVideoFile(name);
 }
 
 }  // namespace pixelvr
