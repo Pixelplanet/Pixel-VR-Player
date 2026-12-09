@@ -100,6 +100,8 @@ private:
                                  std::vector<uint8_t>& outRgba,
                                  MediaMeta& outMeta,
                                  NetRead* net = nullptr);
+    bool extractPictureThumbnail(const std::string& path, const std::string& name, std::vector<uint8_t>& outRgba,
+                                 MediaMeta& outMeta, NetRead* net);
     // The local worker's decodes: one at a time with the network worker's (see localBusy_).
     bool extractLocal(const std::string& path, std::vector<uint8_t>& outRgba, MediaMeta& outMeta);
     bool netDecodeBegin(NetRead& net);  // false: the thumbnail was cancelled while it waited

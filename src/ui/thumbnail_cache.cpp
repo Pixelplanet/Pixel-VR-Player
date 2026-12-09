@@ -1,4 +1,5 @@
 #include "ui/thumbnail_cache.hpp"
+#include "media/picture_decoder.hpp"
 #include "media/vault_avio.hpp"
 #include "app/vault_crypto.hpp"
 #include "app/vault_manager.hpp"
@@ -16,6 +17,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <sstream>
 
@@ -477,11 +479,82 @@ void ThumbnailCache::setNetTimingForTest(int deadlineMs, int64_t retryMs) {
     netRetryMs_ = retryMs;
 }
 
+#ifdef PIXELVR_HAVE_MEDIA
+namespace {
+// A network file read through the thumbnail's NetRead callbacks (reads give the decode slot back meanwhile).
+class NetPictureSource : public PictureByteSource {
+public:
+    NetPictureSource(int64_t size, std::function<int(uint8_t*, int)> rd, std::function<bool()> cancelled)
+        : size_(size), rd_(std::move(rd)), cancelled_(std::move(cancelled)) {}
+    int64_t size() const override { return size_; }
+    int read(uint8_t* buf, int n) override {
+        const int got = rd_(buf, n);
+        return got == AVERROR_EOF ? 0 : got;
+    }
+    bool cancelled() const override { return cancelled_(); }
+
+private:
+    int64_t size_;
+    std::function<int(uint8_t*, int)> rd_;
+    std::function<bool()> cancelled_;
+};
+// Pictures a network thumbnail will download: a bigger file (a 100 MP panorama) is left alone.
+constexpr int64_t kMaxNetPictureBytes = 48ll << 20;
+}  // namespace
+
+bool ThumbnailCache::extractPictureThumbnail(const std::string& path, const std::string& name,
+                                             std::vector<uint8_t>& outRgba, MediaMeta& outMeta, NetRead* net) {
+    PictureDecodeOptions opts;
+    opts.firstFrameOnly = true;
+    opts.thumbWidth = kThumbW;
+    opts.thumbHeight = kThumbH;
+    opts.nameHint = name;
+    DecodedPicture pic;
+    if (!net) {
+        if (!decodePicture(path, opts, pic)) return false;
+    } else {
+        const int64_t size = net->file->size();
+        if (size > kMaxNetPictureBytes) return false;
+        NetPictureSource src(
+            size, [net](uint8_t* b, int n) { return NetRead::readCb(net, b, n); }, [net] { return net->cancelled(); });
+        std::vector<uint8_t> bytes;
+        PictureErrorKind kind = PictureErrorKind::None;
+        if (!readPictureBytes(src, bytes, kind, static_cast<std::size_t>(kMaxNetPictureBytes))) return false;
+        // The decode itself takes the shared decode slot (never together with a local decode).
+        net->slotHeld = netDecodeBegin(*net);
+        if (!net->slotHeld) return false;
+        const bool ok = decodePictureFromMemory(bytes.data(), bytes.size(), opts, pic);
+        netDecodeEnd();
+        net->slotHeld = false;
+        if (!ok) return false;
+    }
+    if (pic.frames.empty() || pic.frames[0].rgba.size() != kThumbBytes) return false;
+    outRgba = std::move(pic.frames[0].rgba);
+    outMeta.width = pic.sourceWidth;
+    outMeta.height = pic.sourceHeight;
+    outMeta.durationSec = 0.0;
+    outMeta.fps = 0.0;
+    outMeta.projectionHint = static_cast<int>(pic.projectionHint);
+    outMeta.stereoHint = 0;  // (3D pictures are not supported yet)
+    outMeta.ready = true;
+    return true;
+}
+#endif
+
 bool ThumbnailCache::extractThumbnailAndMeta(const std::string& videoPath,
                                              std::vector<uint8_t>& outRgba,
                                              MediaMeta& outMeta,
                                              NetRead* net) {
 #ifdef PIXELVR_HAVE_MEDIA
+    // A picture: no stream probing, the whole file is read (over the network through the same reader as
+    // a video thumbnail: its stop / network-video / deadline checks and decode slot) and decoded once.
+    {
+        std::string pictureName;
+        if (net) pictureName = net->name;
+        else if (vaultcrypto::isEncrypted(videoPath)) pictureName = vaultcrypto::storedName(videoPath);
+        else pictureName = fs::path(videoPath).filename().string();
+        if (isPictureFile(pictureName)) return extractPictureThumbnail(videoPath, pictureName, outRgba, outMeta, net);
+    }
     std::unique_ptr<VaultAvio> vaultIo;  // encrypted vault file: decrypted while reading (outlives fmt)
     AVFormatContext* fmt = nullptr;
     const bool encrypted = !net && vaultcrypto::isEncrypted(videoPath);

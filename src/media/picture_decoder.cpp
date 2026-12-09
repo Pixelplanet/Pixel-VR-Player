@@ -274,8 +274,9 @@ int heifOrientation(const uint8_t* d, std::size_t n, int& exifItem) {
                         m = mul(kExifMat[kCw[ccw]], m);
                         any = true;
                     } else if (std::strcmp(co.type, "imir") == 0 && co.bodyStart < co.boxEnd) {
-                        // axis 0: mirrored about the vertical axis (left-right), 1: about the horizontal one
-                        m = mul((d[co.bodyStart] & 1) ? kExifMat[4] : kExifMat[2], m);
+                        // axis 0: the rows swap places (top-bottom), 1: the columns (left-right): what libheif
+                        // and phones write (tested against libheif's own encoder for all 8 orientations)
+                        m = mul((d[co.bodyStart] & 1) ? kExifMat[2] : kExifMat[4], m);
                         any = true;
                     }
                 }
@@ -934,7 +935,8 @@ bool decodePictureFromMemory(const uint8_t* data, std::size_t size, const Pictur
         while (!stop && av_read_frame(fmt, pk) >= 0) {
             if (cancelled()) { av_packet_unref(pk); break; }
             if (pk->stream_index == vIdx) {
-                const int durMs = static_cast<int>(std::lround(pk->duration * av_q2d(tb) * 1000.0));
+                int durMs = static_cast<int>(std::lround(pk->duration * av_q2d(tb) * 1000.0));
+                if (durMs <= 10) durMs = 100;  // browser convention: 0 / 1 centisecond delays mean 100 ms
                 if (avcodec_send_packet(codec.ctx, pk) >= 0) {
                     while (avcodec_receive_frame(codec.ctx, fr) >= 0) {
                         takeFrame(fr, durMs > 0 ? durMs : 100);
@@ -966,7 +968,7 @@ bool decodePictureFromMemory(const uint8_t* data, std::size_t size, const Pictur
         }
         out.width = curW;
         out.height = curH;
-        out.framesTruncated = truncated;
+        out.framesTruncated = truncated || (animated && packetCount > static_cast<int>(maxFrames));
     }
 
     // The user's turns changed the upright size too.
