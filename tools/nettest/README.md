@@ -7,7 +7,7 @@ share logins change.
     tools/nettest/run.sh                     # everything, ~6.5 min (first run: + ~2 min for apt and the build)
     tools/nettest/run.sh --keep              # leave the servers running afterwards
     tools/nettest/run.sh --no-build          # use the net_test already built
-    tools/nettest/run.sh --only delete,sort  # a part (login list sort play download robust thumbs links delete logs)
+    tools/nettest/run.sh --only delete,sort  # a part (login list sort play download robust thumbs pictures links delete logs)
     tools/nettest/run.sh --targets sftp,dav  # some servers (smb-guest smb-secure smb-locked sftp dav)
 
 Exit code: 0 = no check failed; otherwise the number of failed checks (at most 99; 100 = the harness itself could not run, 124 = timeout).

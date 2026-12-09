@@ -14,6 +14,8 @@
 // keepSessionLogin / dropSessionLogin), Browser::poll() is driven in a loop, a folder is entered with
 // activate(). HOME points at a scratch folder: nothing of a real user's configuration is read or written.
 #include "media/media_engine.hpp"
+#include "media/picture_decoder.hpp"
+#include "util/media_files.hpp"
 #include "net/remote_fs.hpp"
 #include "app/vault_crypto.hpp"
 #include "app/vault_manager.hpp"
@@ -3586,11 +3588,83 @@ void thumbHiddenTests() {
     }
 }
 
+// Pictures on a share: listed as pictures, decoded in full (EXIF turn, GIF frames), thumbnails with the
+// right size, and a broken/oversized read fails without a name in the error.
+void pictureTests(const Target& t) {
+    const std::string tag = "pictures/" + t.id + ": ";
+    Browser b;
+    const std::vector<Browser::Entry> pics = videoRows(b, t.base + "/Pictures");
+    if (!check(pics.size() == 4, tag + "the Pictures folder lists its 4 pictures", std::to_string(pics.size()))) return;
+    bool allPics = true;
+    for (const Browser::Entry& e : pics) allPics = allPics && isPictureFile(e.label);
+    check(allPics, tag + "every row is a picture file");
+    auto decode = [&](const char* name, PictureDecodeOptions o, DecodedPicture& out) {
+        const Browser::Entry* e = findRow(pics, name);
+        if (!e) return false;
+        o.nameHint = e->label;
+        return decodePicture(e->path, o, out);
+    };
+    {
+        DecodedPicture d;
+        const bool ok = decode("plain.jpg", {}, d);
+        check(ok && d.width == 320 && d.height == 240 && d.frames.size() == 1 && !d.animated, tag + "plain.jpg: decoded 320x240, one frame",
+              std::to_string(d.width) + "x" + std::to_string(d.height));
+    }
+    {
+        DecodedPicture d;
+        const bool ok = decode("turned (6).jpg", {}, d);
+        check(ok && d.width == 240 && d.height == 320 && d.exifOrientation == 6, tag + "EXIF orientation 6: shown upright, 240x320",
+              std::to_string(d.width) + "x" + std::to_string(d.height) + " exif " + std::to_string(d.exifOrientation));
+    }
+    {
+        DecodedPicture d;
+        PictureDecodeOptions o;
+        o.extraQuarterTurnsCw = 1;
+        const bool ok = decode("plain.jpg", o, d);
+        check(ok && d.width == 240 && d.height == 320, tag + "plain.jpg turned a quarter: 240x320");
+    }
+    {
+        DecodedPicture d;
+        const bool ok = decode("shot.png", {}, d);
+        check(ok && d.width == 320 && d.height == 240, tag + "shot.png: decoded 320x240");
+    }
+    {
+        DecodedPicture d;
+        const bool ok = decode("loop.gif", {}, d);
+        check(ok && d.animated && d.frames.size() == 3 && d.width == 320, tag + "loop.gif: 3 frames",
+              std::to_string(d.frames.size()) + " frames, " + std::to_string(d.width) + " wide");
+    }
+    {   // the thumbnails
+        clearThumbDir();
+        ThumbnailCache tc;
+        auto got = fetchThumbs(tc, pics, 60);
+        std::vector<std::string> bad;
+        for (const Browser::Entry& e : pics) {
+            const ThumbGot& g = got[e.path];
+            const bool turned = contains(e.label, "turned");
+            const int w = turned ? 240 : 320, h = turned ? 320 : 240;
+            if (!(g.pic && g.meta && realPicture(g.rgba) && g.m.width == w && g.m.height == h && g.m.durationSec == 0.0))
+                bad.push_back(e.label + ": " + metaText(g));
+        }
+        check(bad.empty(), tag + "a thumbnail with a real picture and the upright size for each picture", bad.empty() ? "" : join(bad, 4));
+    }
+    {   // a file that is not a picture, under a picture name: a plain failure
+        DecodedPicture d;
+        const Browser::Entry* e = findRow(pics, "plain.jpg");
+        PictureDecodeOptions o;
+        std::atomic<bool> cancel{true};
+        o.cancel = &cancel;
+        const bool ok = e && decodePicture(e->path, o, d);
+        check(!ok && d.errorKind == PictureErrorKind::Cancelled, tag + "a cancelled read stops at once", std::to_string(static_cast<int>(d.errorKind)));
+        check(d.error.find("Pictures") == std::string::npos && d.error.find(".jpg") == std::string::npos, tag + "the error text carries no name");
+    }
+}
+
 int main(int argc, char** argv) {
     std::string confFile;
     bool probe = false;
     bool vaultChild = false;  // --vault-thumbs: the vault-share thumbnail checks (run as a child)
-    std::set<std::string> only;  // --only login,list,sort,play,download,robust,thumbs,links,delete,logs
+    std::set<std::string> only;  // --only login,list,sort,play,download,robust,thumbs,pictures,links,delete,logs
     std::set<std::string> targets;  // --targets smb-guest,smb-secure,smb-locked,sftp,dav (default: all)
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--conf") && i + 1 < argc) confFile = argv[++i];
@@ -3606,7 +3680,7 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(argv[i], "--probe")) probe = true;
         else if (!std::strcmp(argv[i], "--vault-thumbs")) vaultChild = true;
         else {
-            std::fprintf(stderr, "usage: net_test [--conf <file>] [--only login,list,sort,play,download,robust,thumbs,links,delete,logs] [--probe]\n");
+            std::fprintf(stderr, "usage: net_test [--conf <file>] [--only login,list,sort,play,download,robust,thumbs,pictures,links,delete,logs] [--probe]\n");
             return 100;
         }
     }
@@ -3746,6 +3820,9 @@ int main(int argc, char** argv) {
             gPass += p;
             gFail += std::max(0, f);
         }
+    });
+    section("pictures", "pictures on shares", [&] {
+        for (const char* id : five) pictureTests(target(id));
     });
     section("links", "symlinks over SMB (smbScanLinks)", [&] {
         if (have("smb-links")) linkTests();
