@@ -434,8 +434,10 @@ picture: upload 6.2 ms in 3 loads, list total 4.1 ms, 0 slow frames, worst 31 ms
 
 - `upload … in N loads`: time the **frame thread** spent inside `updateWebFrame` (memcpy + mip command
   recording; the GPU wait is gone), and how many loads that was (GIF frames count).
-- `list total`: time spent in `collectFolderMedia` when a picture opened (a share's folder arrives from
-  the browser's listing; a local folder is scanned on the frame thread and this is what it costs).
+- `list total`: time spent in `collectFolderMedia` on the frame thread when a picture opened. A share's
+  folder is the browser's already-sorted listing (in memory, no I/O); a local folder the browser is not
+  showing is scanned by a worker instead (no frame-thread cost). A frame-thread listing over 20 ms also
+  logs its own line.
 - **Every frame over 50 ms logs one line**, with the step that took it:
 
 ```text
