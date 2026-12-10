@@ -114,9 +114,12 @@ std::vector<std::string> collectFolderMedia(const std::string& targetPath,
             long long size = 0;
         };
         std::vector<FileItem> files;
-        const int mode = ((sortMode % 3) + 3) % 3;
-        const bool rev = sortReversed;
+        // (Music from the disk keeps the order it has always had, in every browser sort mode and
+        // direction: numbers by value, "2 x" before "10 x". Only the browser's own listing wins, so
+        // the mode / direction is not even read for it.)
         const bool natural = kind == FolderMediaKind::Audio;
+        const int mode = natural ? 0 : ((sortMode % 3) + 3) % 3;
+        const bool rev = natural ? false : sortReversed;
         std::error_code ec;
         for (const auto& it : std::filesystem::directory_iterator(
                  std::filesystem::path(dir), std::filesystem::directory_options::skip_permission_denied, ec)) {
