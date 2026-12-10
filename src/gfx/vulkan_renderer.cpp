@@ -8398,7 +8398,10 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                 const float cx = firstCx + static_cast<float>(i) * kFilmstripPitch;
                 const bool hov = pointerOnFilmstrip_ && filmstripHoverCell_ == i;
                 const bool cur = it.current;
-                if (cur) drawGlow(vpPanel, cx, stripCy, hw, hh, 0.011f, themeAccentCol, 0.18f);
+                if (cur) {
+                    const float stripGlow[4] = {themeAccentCol[0], themeAccentCol[1], themeAccentCol[2], 0.30f};
+                    drawGlow(vpPanel, cx, stripCy, hw, hh, 0.011f, stripGlow, 0.18f);
+                }
                 const float* bg = cur ? glassCardHoverT.data() : glassWellT.data();
                 const float rim[4] = {cur ? themeAccentCol[0] : 1.0f, cur ? themeAccentCol[1] : 1.0f,
                                       cur ? themeAccentCol[2] : 1.0f,
