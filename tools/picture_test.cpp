@@ -736,7 +736,7 @@ static void testSlideshowClips() {
           "a clip slide: loaded as a clip (1.0 s), in the folder at i / N = 3 / 4");
     bool adv = false;
     for (int i = 0; i < 100; ++i) adv |= s.tick(0.1, true).advanceSlide;
-    check(!adv && s.index() == 2, "clip with the slideshow paused: it waits paused, nothing advances (10 s)");
+    check(!adv && s.index() == 2, "clip with the slideshow paused: no advance (it loops, silently, like a GIF; 10 s)");
     s.setPlaying(true);
     tickTo(1.0);
     SlideshowController::ClipEndAction e = s.onClipEnded();

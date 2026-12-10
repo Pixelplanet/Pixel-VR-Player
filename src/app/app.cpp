@@ -7169,8 +7169,9 @@ int App::run() {
                 if (!sc.open) continue;
                 // Each screen plays its own audio; mute / volume per screen (the
                 // audio-follow button just sets the mutes on selection). A slideshow clip stays silent
-                // until its first frame is on the screen (no sound before a picture is visible).
-                const bool mute = sc.muted || (sc.picture && sc.picClip && !sc.picClipReady);
+                // until its first frame is on the screen, and while the slideshow is paused (it keeps
+                // animating like a GIF then, but a paused picture screen plays no sound).
+                const bool mute = sc.muted || (sc.picture && sc.picClip && (!sc.picClipReady || !sc.show.playing()));
                 if (sc.web) {
                     webHosts_[slot].setMuted(mute);
                     webHosts_[slot].setVolume(sc.volume);

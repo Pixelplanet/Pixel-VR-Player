@@ -504,7 +504,7 @@ void SettingsMenu::refresh() {
                   Action::CycleSlideshowInterval);
         rows_.back().note = "Time each picture stays on screen while a slideshow is playing.";
         segmented("GIFs & Clips", {"Play Once", "Loop"}, slideshowGifLoop_ ? 1 : 0, Action::CycleSlideshowGif);
-        rows_.back().note = "In a running slideshow: move on after one full play of a GIF or a .webm clip, or loop it until the slideshow interval has passed. A paused slideshow loops GIFs; a clip waits paused on its first frame.";
+        rows_.back().note = "In a running slideshow: move on after one full play of a GIF or a .webm clip, or loop it until the slideshow interval has passed. A paused slideshow keeps both playing (a clip silently) but never advances.";
     } else if (section_ == 2) {
         title_ = "Settings > Playback & Tracks";
         Row v{"Video Track",

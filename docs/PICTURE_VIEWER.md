@@ -78,7 +78,7 @@ When the selected screen is a picture screen (`renderer_.setPictureDock(...)`), 
 | Dock Region | `CtrlButton` | Label / Icon | Action on Picture Screen |
 |---|---|---|---|
 | Top bar | *(readout)* | `filename` · **`12 / 48`** · `W×H` | Status & folder position readout (non-interactive) |
-| Centre hero | `PlayPause` | Play / Pause icon | Start or pause the slideshow (paused = hold current photo / loop current GIF / pause current `.webm` clip) |
+| Centre hero | `PlayPause` | Play / Pause icon | Start or pause the slideshow (paused = hold current photo / loop current GIF or `.webm` clip, silently) |
 | Centre left | `SeekBack` | `\|<` (`SkipBack`), tooltip `"Previous"` | Previous picture in folder (wraps from `1` to `N`; resets slideshow timer) |
 | Centre right | `SeekFwd` | `>\|` (`SkipFwd`), tooltip `"Next"` | Next picture in folder (wraps from `N` to `1`; resets slideshow timer) |
 | Centre far-left | `Stop` | Stop square, tooltip `"Close"` | Close picture screen (and return to file browser if last screen) |
@@ -115,10 +115,10 @@ When the selected screen is a picture screen (`renderer_.setPictureDock(...)`), 
 | Section | Setting ID | Row Label | Control Type & Options | Default | Note Text | `settings.conf` Key & Values |
 |---|---|---|---|---|---|---|
 | `Files & Web` | `slideshow_interval` | `Slideshow Interval` | Segmented: `3 s` \| `5 s` \| `10 s` \| `20 s` | `5 s` (index `1`) | `"Time each picture stays on screen while a slideshow is playing."` | `slideshow_interval=5` (`3`, `5`, `10`, `20`) |
-| `Files & Web` | `slideshow_gif_loop` | `GIFs & Clips` | Segmented: `Play Once` \| `Loop` | `Play Once` (`false`) | `"In a running slideshow: advance after one full GIF or .webm play, or loop until the slideshow interval has passed. A paused slideshow loops GIFs; a clip waits paused on its first frame."` | `slideshow_gif_loop=0` (`0` = Play Once, `1` = Loop) |
+| `Files & Web` | `slideshow_gif_loop` | `GIFs & Clips` | Segmented: `Play Once` \| `Loop` | `Play Once` (`false`) | `"In a running slideshow: advance after one full GIF or .webm play, or loop until the slideshow interval has passed. A paused slideshow keeps both playing (a clip silently) but never advances."` | `slideshow_gif_loop=0` (`0` = Play Once, `1` = Loop) |
 
 **Interaction between settings and pause**:
-- **Slideshow paused** (the default when opening a single picture so the user isn't surprised by unexpected movement; pressing Play on the dock or `A` starts the slideshow): stills stay on screen indefinitely and animated GIFs loop continuously at their native frame delays while the user steps manually. A `.webm` clip is paused with the slideshow (it holds its current frame) — see 6.4 for why it does not loop silently.
+- **Slideshow paused** (the default when opening a single picture so the user isn't surprised by unexpected movement; pressing Play on the dock or `A` starts the slideshow): stills stay on screen indefinitely, animated GIFs loop continuously at their native frame delays, and a `.webm` clip loops too (silently — see 6.4) while the user steps manually.
 - **Slideshow playing + still picture**: advances to the next picture once `elapsedOnSlide >= intervalSec` (AND the next picture's decode has completed, if prefetched, or triggers decode immediately).
 - **Slideshow playing + animated GIF + `Play Once` (default)**: plays every frame of the GIF once from frame `0` to `frameCount - 1`; once the final frame's delay finishes, advances immediately to the next item in the folder (even if the GIF was shorter or longer than `intervalSec`; for a degenerate 1-frame GIF, falls back to `intervalSec`).
 - **Slideshow playing + animated GIF + `Loop`**: loops the GIF continuously and advances to the next folder item once `elapsedOnSlide >= intervalSec`.
@@ -240,22 +240,21 @@ engine's end with `onClipEnded()`:
   slideshow moves on. It therefore always plays through at least once (a 40 s clip with a 5 s interval is
   shown once in full, not cut at 5 s).
 - **Unknown length** (`duration <= 0`): the interval alone moves the slideshow on, like a still.
-- **Paused slideshow**: the clip is paused too (it holds its current frame), because the dock's play-pause
-  pauses the clip and the slideshow together. This is the one deliberate difference from an animated GIF,
-  which keeps looping while the slideshow is paused: a clip has a timeline and sound (a paused slideshow
-  must not play audio), and the picture viewer's play state should mean the same thing for both.
-  With Loop set, the clip loops whenever the slideshow is running, until the user steps or the interval
-  moves on.
+- **Paused slideshow**: the clip keeps playing and loops, exactly like an animated GIF ("paused
+  slideshows always loop"): the play-pause button stops the slideshow's advance, not the animation the
+  user is looking at. It is **silent** while paused (a paused picture screen plays no sound) and never
+  advances the slideshow; stepping moves on. With the slideshow running, the two rules above apply
+  (Play Once moves on at the clip's end, Loop at the first end after the interval).
 - Stepping (dock, bumpers, sticks, edge arrows), `i / N` and wrap-around treat pictures, GIFs and clips
   alike; any step resets the timing and stops the clip.
 
-**Audio.** A picture screen has no volume pill of its own (that place in the dock is "Rotate Right"), so a
-picture screen opens **muted**: a folder opened to look at pictures never blasts a clip's sound. The clip's
-audio still follows the screen's own `ScreenState::volume` / `muted` exactly like a video's (applied by the
-frame loop), so `Audio follow` (which unmutes the selected screen) or the mute action (if bound) makes it
-audible, and a muted screen stays silent. The engine also starts muted and is unmuted only when its first
-frame is on screen, so nothing is heard before a picture is visible; a paused slideshow plays no audio at
-all, and a clip that is skipped or fails makes no sound.
+**Audio.** A clip's audio follows the screen's own `ScreenState::volume` / `muted` exactly like a video's
+(applied by the frame loop): a muted screen stays silent, and multi-screen `Audio follow` mutes the
+screens that are not selected. Nothing is heard while the slideshow is **paused** (a clip then animates
+silently, like the GIF it stands in for) or before a clip's first frame is on screen: sound only comes
+with a running slideshow, i.e. after the user pressed Play. The picture dock has no volume pill of its
+own (that place is "Rotate Right"), so a picture screen's sound is controlled by `Audio follow`, by the
+mute action if it is bound, or by the system volume. A clip that is skipped or fails makes no sound.
 
 **Network, vault and logs.** A clip on a share opens through `MediaEngine`'s usual network path (its own
 connection, counted in `netplay` so thumbnail work yields), is never prefetched (no lookahead for a clip),

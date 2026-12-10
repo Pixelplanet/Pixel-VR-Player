@@ -89,10 +89,7 @@ void App::openPicture(const std::string& path, int slot) {
     sc.path = path;
     sc.projection = 0;
     sc.stereo = 0;
-    // A picture screen has no volume pill (that place is "Rotate Right"), so a slideshow of .webm clips
-    // starts silent: no audio blasts from a folder the user opened to look at pictures. It follows the
-    // screen's mute state like a video's audio (Audio follow / the mute action can set it).
-    sc.muted = true;
+    sc.muted = false;  // (a slideshow clip is muteable like a video's audio; it is silent while paused)
     sc.picLoaded = false;
     sc.pic.reset();
     sc.picNext.reset();
@@ -269,6 +266,7 @@ void App::startPictureClip(int slot, const std::string& path) {
     sc.picClipEofSeen = false;
     sc.picClipDuration = 0.0;
     sc.picClipPendingPath.clear();
+    sc.picShownAt = std::chrono::steady_clock::now();  // (the loading dots count from here)
     sc.engine.resetAbort();
     sc.picClipOpenOk.store(false, std::memory_order_relaxed);
     sc.picClipThreadDone.store(false, std::memory_order_release);
@@ -358,7 +356,7 @@ void App::pictureClipOpened(int slot) {
     }
     sc.engine.setVolume(sc.volume);  // the screen's own volume / mute, as a video's audio
     sc.engine.setMuted(true);        // (silent until its first frame is on the screen)
-    sc.engine.setPaused(false);      // one frame must arrive even while the slideshow is paused
+    sc.engine.setPaused(false);      // it plays like a GIF, also while the slideshow is paused
     renderer_.setPixelAspect(slot, sc.engine.pixelAspect());
     sc.picClipDuration = sc.engine.duration();
     sc.show.onClipLoaded(sc.picClipDuration);
@@ -546,10 +544,10 @@ void App::updatePictures(float dt) {
                 sc.picFrameUp = -1;
                 sc.pic.reset();
                 sc.picName = pictureDisplayName(sc.path);
-                // A paused slideshow pauses its clip here, after one frame is on the screen; the audio
-                // is the screen's from now on (silent while starting).
-                sc.engine.setMuted(sc.muted);
-                sc.engine.setPaused(!sc.show.playing());
+                // Like an animated GIF, the clip keeps playing while the slideshow is paused; it is only
+                // silent then (a paused picture screen plays no sound). Its audio follows the screen's
+                // mute / volume from now on.
+                sc.engine.setMuted(sc.muted || !sc.show.playing());
                 renderer_.setScreenTitle(slot, std::string(), 0.0f);
                 const int cw = sc.engine.width(), ch = sc.engine.height();
                 const float aspect = ch > 0 ? sc.engine.pixelAspect() * static_cast<float>(cw) / static_cast<float>(ch)
@@ -561,9 +559,9 @@ void App::updatePictures(float dt) {
             } else {
                 pumpFrame();
             }
-            // The dock's play-pause pauses the clip and the slideshow together.
-            if (!sc.engine.eof() && sc.engine.paused() != !sc.show.playing()) sc.engine.setPaused(!sc.show.playing());
-            // Its end: an animated-GIF-like "play once, then next" or a loop (SlideshowController).
+            // Its end: an animated-GIF-like "play once, then next" when the slideshow runs, else a loop
+            // (exactly what a GIF does: a paused slideshow keeps it animating but never advances). The
+            // clip is never held paused; only its sound is off while the slideshow is paused.
             const bool eof = sc.engine.eof();
             if (eof && !sc.picClipEofSeen) {
                 sc.picClipEofSeen = true;
