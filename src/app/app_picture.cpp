@@ -11,8 +11,10 @@
 #include "util/media_files.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <filesystem>
+#include <thread>
 
 namespace pixelvr {
 
@@ -28,7 +30,10 @@ std::string pictureDisplayName(const std::string& path) {
     return s == std::string::npos ? path : path.substr(s + 1);
 }
 
-constexpr int kPictureMaxDimension = 4096;  // a still fits in 4096 x 4096 (the texture's size on the GPU)
+// A flat picture screen shows about 2000 px across (1.8 m tall, ~2-3 m away, headset ~25 px/deg), so
+// 2560 keeps a margin for a big / close screen at a fraction of a 4096 decode's work, memory and upload.
+// (An eventual 180 / 360 sphere view, docs section 8.2, will need its own, larger limit.)
+constexpr int kPictureMaxDimension = 2560;
 
 PictureDecodeOptions decodeOptionsFor(const std::string& path, int turns) {
     PictureDecodeOptions o;
@@ -65,7 +70,7 @@ void App::pictureApplySettings(int slot) {
     screens_[slot].show.setSettings(settings_.slideshowIntervalSec(), settings_.slideshowGifLoop());
 }
 
-void App::openPicture(const std::string& path, int slot) {
+void App::openPicture(const std::string& path, int slot, bool startPlaying) {
     if (slot < 0 || slot >= VulkanRenderer::kMaxVideoSlots) slot = multiScreenEnabled() ? selectedScreen_ : 0;
     if (!multiScreenEnabled()) slot = 0;
     ScreenState& sc = screens_[slot];
@@ -77,7 +82,29 @@ void App::openPicture(const std::string& path, int slot) {
     }
     // The folder's pictures (and .webm clips, which play like animated GIFs), in the file browser's order
     // (also a network share's), start at this one.
-    std::vector<std::string> list = collectFolderMedia(path, FolderMediaKind::PicturesAndClips, browser_);
+    // The browser's own listing (which a share's folder already is) costs nothing and is used now.
+    // A local folder the browser is not showing needs a disk scan: that runs on a worker, and the
+    // picture opens at once as its own single-item list (the list fills in when the scan returns).
+    const std::size_t slash = path.find_last_of('/');
+    const std::string parent = slash == std::string::npos ? std::string() : (slash == 0 ? "/" : path.substr(0, slash));
+    std::string browserLoc = browser_.currentLocation();
+    while (browserLoc.size() > 1 && browserLoc.back() == '/') browserLoc.pop_back();
+    const bool asyncList = path[0] == '/' && !VaultManager::isPrivatePath(path) && browserLoc != parent;
+    std::vector<std::string> list;
+    if (asyncList) {
+        list = {path};  // (the scan is started below, after the screen is set up)
+    } else {
+        const auto listT0 = std::chrono::steady_clock::now();
+        list = collectFolderMedia(path, FolderMediaKind::PicturesAndClips, browser_);
+        const double listMs =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - listT0).count();
+        perfFrameListMs_ += listMs;
+        perfListMs_ += listMs;
+        if (listMs > 20.0) {
+            PIXELVR_LOG_INFO("PERF: folder list %.1f ms (%d items, frame thread)", listMs,
+                             static_cast<int>(list.size()));
+        }
+    }
     int at = static_cast<int>(std::find(list.begin(), list.end(), path) - list.begin());
     if (list.empty() || at >= static_cast<int>(list.size())) {
         list = {path};
@@ -107,8 +134,24 @@ void App::openPicture(const std::string& path, int slot) {
     // (picClipAbandoned / picClipPendingPath are left alone: an open still inside the engine is reaped
     // in updatePictures and a slide waiting for it starts there.)
 #endif
+    sc.picSteps = {};
+    sc.picListJob.reset();  // (a listing for a picture opened before this one: not wanted any more)
+    filmstripSlot_ = -1;    // (a new folder: the strip's window starts again, centred)
     sc.show.reset();
-    sc.show.setFolder(std::move(list), at, false);  // (a slideshow starts only when asked: Play)
+    // (Opening one picture starts paused so nothing moves unasked; "Play Folder" was asked for, so
+    // its slideshow runs.)
+    sc.show.setFolder(std::move(list), at, startPlaying);
+    if (asyncList) {
+        auto job = std::make_shared<ScreenState::PictureListJob>();
+        sc.picListJob = job;
+        sc.picListPath = path;
+        const int sortMode = browser_.sortMode();
+        const bool sortRev = browser_.sortReversed();
+        std::thread([job, path, sortMode, sortRev] {
+            job->list = collectFolderMedia(path, FolderMediaKind::PicturesAndClips, sortMode, sortRev);
+            job->done.store(true, std::memory_order_release);
+        }).detach();
+    }
     pictureApplySettings(slot);
     if (slot == 0) {
         renderer_.setProjectionMode(VulkanRenderer::ProjectionMode::Flat);
@@ -150,6 +193,7 @@ void App::closePicture(int slot) {
     if (sc.picNextJob) sc.picNextJob->cancel.store(true);
     sc.picJob.reset();
     sc.picNextJob.reset();
+    sc.picListJob.reset();
 #ifdef PIXELVR_HAVE_MEDIA
     stopPictureClip(slot, false);  // (an open still in a network call finishes on its own, then closes)
     // A frame can be held from a failed / abandoned clip whose flags are already clear: no stale video
@@ -164,6 +208,7 @@ void App::closePicture(int slot) {
     sc.picFrameUp = -1;
     sc.picName.clear();  // (no vault file name stays in memory)
     sc.picLoadingName.clear();
+    sc.picSteps = {};
     sc.show.reset();
     sc.picture = false;
     renderer_.setPictureSlot(slot, false);  // frees the texture
@@ -180,6 +225,7 @@ void App::startPictureLoad(int slot) {
     sc.path = path;
     sc.picLoaded = false;
     sc.picLoadingName = pictureDisplayName(path);
+    sc.picShownAt = std::chrono::steady_clock::now();  // (the "shown after" PERF line counts from here)
 #ifdef PIXELVR_HAVE_MEDIA
     if (isSlideshowClip(path)) {
         // A .webm clip: the screen temporarily shows video while it plays (docs/PICTURE_VIEWER.md 6.4).
@@ -211,11 +257,25 @@ void App::startPictureLoad(int slot) {
     sc.picShownAt = std::chrono::steady_clock::now();
 }
 
+void App::uploadPictureFrame(int slot, const uint8_t* rgba, int width, int height) {
+    const auto t0 = std::chrono::steady_clock::now();
+    renderer_.updateWebFrame(slot, rgba, width, height);
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    perfFrameUploadMs_ += ms;
+    perfUploadMs_ += ms;
+    ++perfFrameUploads_;
+    ++perfUploads_;
+}
+
 void App::pictureShowLoaded(int slot) {
     ScreenState& sc = screens_[slot];
     if (!sc.pic || sc.pic->frames.empty()) return;
     const DecodedPicture& p = *sc.pic;
-    renderer_.updateWebFrame(slot, p.frames[0].rgba.data(), p.width, p.height);
+    const auto uploadT0 = std::chrono::steady_clock::now();
+    uploadPictureFrame(slot, p.frames[0].rgba.data(), p.width, p.height);
+    const double uploadMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - uploadT0).count();
+    const double shownMs =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - sc.picShownAt).count();
 #ifdef PIXELVR_HAVE_MEDIA
     renderer_.clearVideo(slot);  // (a clip's held last frame now lies behind the picture)
 #endif
@@ -245,6 +305,12 @@ void App::pictureShowLoaded(int slot) {
     PIXELVR_LOG_INFO("Picture: showing %s on screen %d (%dx%d%s)",
                      log::shown(VaultManager::forLog(sc.show.currentPath())).c_str(), slot + 1, p.width, p.height,
                      p.animated ? ", animated" : "");
+    // Opening to showing is what the owner feels as "blurry until the picture appears": say the total
+    // and what the frame thread spent of it on the upload (the rest is the background decode / network).
+    if (shownMs > 50.0) {
+        PIXELVR_LOG_INFO("PERF: picture shown after %.0f ms (frame-thread upload %.1f ms, %dx%d)",
+                         shownMs, uploadMs, p.width, p.height);
+    }
 }
 
 #ifdef PIXELVR_HAVE_MEDIA
@@ -376,6 +442,11 @@ void App::pictureClipOpened(int slot) {
     PIXELVR_LOG_INFO("Picture: clip %s on screen %d (%dx%d, %.1f s)",
                      log::shown(VaultManager::forLog(sc.path)).c_str(), slot + 1, sc.engine.width(), sc.engine.height(),
                      sc.picClipDuration);
+    const double openedMs =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - sc.picShownAt).count();
+    if (openedMs > 50.0) {
+        PIXELVR_LOG_INFO("PERF: clip opened after %.0f ms (background engine open)", openedMs);
+    }
 }
 
 void App::pictureClipFailed(int slot, bool network) {
@@ -427,8 +498,20 @@ void App::pictureFailed(int slot, const PictureJob& job) {
 
 void App::pictureStep(int slot, int dir) {
     ScreenState& sc = screens_[slot];
-    if (!sc.picture || sc.show.count() <= 1) return;
-    if (sc.show.step(dir) < 0) return;
+    if (!sc.picture || sc.show.count() <= 1 || dir == 0) return;
+    // Queued, not dropped: the screen's arrows, the dock, the bumpers and the sticks may all be hit
+    // while a picture is still loading; updatePictures applies the presses together and loads once.
+    sc.picSteps.push(dir);
+}
+
+// Applies queued Previous / Next presses (their sum) in one go: pressing forward three times goes
+// three items ahead, however quickly the presses came in.
+void App::pumpPictureSteps(int slot) {
+    ScreenState& sc = screens_[slot];
+    if (!sc.picture || sc.picSteps.empty()) return;
+    const int delta = sc.picSteps.take();
+    if (delta == 0 || sc.show.count() <= 1) return;
+    if (sc.show.step(delta) < 0) return;
     xr_.triggerHaptic(renderer_.pointerHand() == 0 ? 0 : 1, 0.02f, 0.0f, 0.4f);
     startPictureLoad(slot);
 }
@@ -440,7 +523,10 @@ void App::pictureToggleSlideshow(int slot) {
     char buf[48];
     if (sc.show.playing()) std::snprintf(buf, sizeof(buf), "Slideshow: every %d s", sc.show.intervalSec());
     else std::snprintf(buf, sizeof(buf), "Slideshow paused");
-    renderer_.setScreenTitle(slot, buf, 2.0f);
+    renderer_.setScreenTitle(slot, buf, 3.0f);
+    // Also in the dock's info groove (a persistent state, not just a 3 s title): the Play/Pause button
+    // shows the same (Play icon while paused), so the state is always visible while the dock is.
+    renderer_.setDockHint(sc.show.playing() ? "Slideshow playing" : "Slideshow paused", 2.0f);
 }
 
 void App::pictureTurn(int slot, int quarterTurnsCw) {
@@ -494,6 +580,36 @@ void App::updatePictures(float dt) {
         ScreenState& sc = screens_[slot];
         if (!sc.picture) continue;
         pictureApplySettings(slot);  // (a change in Settings acts at once)
+        // A local folder's listing read on a worker has arrived: the picture was showing alone until
+        // now; add the rest of the folder around it without touching the picture on the screen.
+        if (sc.picListJob && sc.picListJob->finished()) {
+            std::shared_ptr<ScreenState::PictureListJob> lj = std::move(sc.picListJob);
+            sc.picListJob.reset();
+            if (sc.picture && sc.show.count() <= 1 && sc.show.currentPath() == sc.picListPath &&
+                lj->list.size() > 1) {
+                const std::string cur = sc.show.currentPath();
+                const auto found = std::find(lj->list.begin(), lj->list.end(), cur);
+                if (found != lj->list.end()) {
+                    const bool wasPlaying = sc.show.playing();
+                    sc.show.setFolder(std::move(lj->list), static_cast<int>(found - lj->list.begin()), wasPlaying);
+                    // The list's arrival must not stop a GIF / clip that is already animating.
+                    if (sc.pic) {
+                        std::vector<int> delays;
+                        if (sc.pic->animated) {
+                            for (const PictureFrame& f : sc.pic->frames) delays.push_back(f.durationMs);
+                        }
+                        sc.show.onSlideLoaded(std::move(delays));
+                    }
+#ifdef PIXELVR_HAVE_MEDIA
+                    else if (sc.picClip) {
+                        sc.show.onClipLoaded(sc.picClipDuration);
+                    }
+#endif
+                    PIXELVR_LOG_INFO("Picture: folder list ready on screen %d (%d items)", slot + 1, sc.show.count());
+                }
+            }
+        }
+        pumpPictureSteps(slot);      // (presses during a load were queued, not dropped)
 #ifdef PIXELVR_HAVE_MEDIA
         // A clip's open() finishing.
         if (sc.picClipOpening) {
@@ -658,8 +774,8 @@ void App::updatePictures(float dt) {
         if (r.frameChanged && sc.pic->animated) {
             const int f = std::clamp(sc.show.frameIndex(), 0, static_cast<int>(sc.pic->frames.size()) - 1);
             if (f != sc.picFrameUp) {
-                renderer_.updateWebFrame(slot, sc.pic->frames[static_cast<std::size_t>(f)].rgba.data(), sc.pic->width,
-                                         sc.pic->height);
+                uploadPictureFrame(slot, sc.pic->frames[static_cast<std::size_t>(f)].rgba.data(), sc.pic->width,
+                                   sc.pic->height);
                 sc.picFrameUp = f;
             }
         }
@@ -676,6 +792,178 @@ void App::updatePictures(float dt) {
                 sc.picNextJob = startPictureDecode(nextPath, decodeOptionsFor(nextPath, it == pictureTurns_.end() ? 0 : it->second));
             }
         }
+    }
+}
+
+// ---- The thumbnail filmstrip (docs/PICTURE_VIEWER.md section 10) --------------------------------------
+// The window model is headless (app/filmstrip.hpp); here it is filled from the slideshow's or the video
+// playlist's list, the visible thumbnails are asked of the ThumbnailCache (local, vault and network under
+// its usual rules) and uploaded, and a press is turned into "show that item".
+
+void App::updateFilmstrip(int slot) {
+    ScreenState& sc = screens_[slot];
+    VulkanRenderer::Filmstrip f;
+    const bool pic = sc.picture && sc.open && sc.show.count() > 0;
+    const bool vids = !sc.picture && sc.open && sc.videoPlaylist && !sc.folderVideos.empty();
+    if (!pic && !vids) {
+        if (filmstripSlot_ != -1 || filmstrip_.count() != 0) {
+            filmstrip_.reset();
+            filmstripSlot_ = -1;
+        }
+        renderer_.setFilmstrip(f);
+        return;
+    }
+    const std::vector<std::string>& items = pic ? sc.show.items() : sc.folderVideos;
+    int current = -1;
+    if (pic) {
+        current = sc.show.index();
+    } else {
+        const auto it = std::find(items.begin(), items.end(), sc.path);
+        if (it != items.end()) current = static_cast<int>(it - items.begin());
+    }
+    if (current < 0) {
+        renderer_.setFilmstrip(f);
+        return;
+    }
+    const int n = static_cast<int>(items.size());
+    if (slot != filmstripSlot_ || n != filmstrip_.count()) {
+        filmstrip_.setCapacity(VulkanRenderer::kFilmstripCells);
+        filmstrip_.setState(n, current);
+        filmstripSlot_ = slot;
+    } else if (current != filmstrip_.current()) {
+        filmstrip_.setCurrent(current);  // a step / automatic advance re-centres the strip
+    }
+    f.active = true;
+    f.offset = filmstrip_.offset();
+    f.count = n;
+    f.current = current;
+    const int vis = filmstrip_.visibleCount();
+    int uploads = 0;  // (a few new thumbnails a frame at most: the strip never stalls the view)
+    for (int i = 0; i < vis; ++i) {
+        const int idx = f.offset + i;
+        const std::string& path = items[static_cast<std::size_t>(idx)];
+        VulkanRenderer::FilmstripItem it;
+        it.current = idx == current;
+        it.clip = pic ? isSlideshowClip(path) : true;
+        it.key = path;
+        bool have = true;
+        if (isRemotePath(path)) {
+            // A share's thumbnail is keyed by size + date from the listing (an extra network read is
+            // never started without them); the cache serializes it with its other network work.
+            const Browser::Entry* entry = nullptr;
+            for (const Browser::Entry& e : browser_.entries()) {
+                if (e.path == path) {
+                    entry = &e;
+                    break;
+                }
+            }
+            if (entry != nullptr) {
+                thumbnailCache_.requestRemote(path, entry->size, entry->mtime, /*highPriority=*/true);
+            } else {
+                have = false;
+            }
+        } else {
+            thumbnailCache_.request(path, /*highPriority=*/true);  // local or vault
+        }
+        it.hasThumb = have;
+        f.items.push_back(it);
+        if (have && uploads < 2) {
+            std::vector<uint8_t> rgba;
+            if (thumbnailCache_.get(path, rgba)) {
+                renderer_.updateFilmstripThumbnail(i, path, rgba.data(), ThumbnailCache::kWidth,
+                                                   ThumbnailCache::kHeight);
+                ++uploads;
+            }
+        }
+    }
+    renderer_.setFilmstrip(f);
+}
+
+void App::filmstripSelect(int slot, int cell) {
+    ScreenState& sc = screens_[slot];
+    const int item = filmstrip_.itemAt(cell);
+    if (item < 0) return;
+    if (sc.picture) {
+        if (item == sc.show.index()) return;
+        if (!sc.show.jumpTo(item)) return;
+        xr_.triggerHaptic(renderer_.pointerHand() == 0 ? 0 : 1, 0.02f, 0.0f, 0.4f);
+        startPictureLoad(slot);
+        return;
+    }
+#ifdef PIXELVR_HAVE_MEDIA
+    if (item >= static_cast<int>(sc.folderVideos.size())) return;
+    const std::string target = sc.folderVideos[static_cast<std::size_t>(item)];
+    if (target == sc.path) return;
+    xr_.triggerHaptic(renderer_.pointerHand() == 0 ? 0 : 1, 0.02f, 0.0f, 0.4f);
+    PIXELVR_LOG_INFO("Filmstrip: jump on screen %d", slot + 1);
+    loadMedia(target, slot);
+#else
+    (void)slot;
+#endif
+}
+
+void App::filmstripInput(int slot, XrInputState& in) {
+    if (!renderer_.filmstripActive()) {
+        filmstripStickDir_ = 0;
+        return;
+    }
+    if (!renderer_.pointerOnFilmstrip()) {
+        if (!in.selectHeld) {
+            filmstripPressed_ = false;
+            filmstripMoved_ = false;
+        }
+        filmstripStickDir_ = 0;
+        return;
+    }
+    // The stick slides the strip while the laser rests on it (the same stick still steps the pictures
+    // anywhere else: the documented Prev / Next control).
+    const int dir = std::fabs(in.thumbstickX) > 0.6f ? (in.thumbstickX > 0.0f ? 1 : -1) : 0;
+    if (dir != 0 && filmstripStickDir_ == 0) {
+        filmstrip_.scrollBy(dir);
+        in.thumbstickX = 0.0f;  // (no grab / zoom at the same time)
+    }
+    filmstripStickDir_ = dir;
+
+    const float x = renderer_.filmstripPointerX();
+    if (in.select && !filmstripPressed_) {
+        filmstripPressed_ = true;
+        filmstripMoved_ = false;
+        filmstripPressX_ = x;
+        filmstripLastX_ = x;
+        in.select = false;  // (the strip took the press: no screen drag / dock click under it)
+        in.togglePlay = false;
+    }
+    if (filmstripPressed_ && in.selectHeld) {
+        const float dx = x - filmstripLastX_;
+        filmstripLastX_ = x;
+        if (std::fabs(x - filmstripPressX_) > 0.035f) filmstripMoved_ = true;
+        if (filmstripMoved_) {
+            const int cells = static_cast<int>(std::lround(dx / VulkanRenderer::kFilmstripPitch));
+            if (cells != 0) filmstrip_.scrollBy(cells);
+        }
+    }
+    if (filmstripPressed_ && !in.selectHeld) {
+        if (!filmstripMoved_) filmstripSelect(slot, renderer_.filmstripHoverCell());
+        filmstripPressed_ = false;
+        filmstripMoved_ = false;
+    }
+}
+
+// The file browser's "Play Folder" (docs/PICTURE_VIEWER.md): pictures, GIFs and .webm clips play in the
+// folder's picture slideshow; a flat video becomes a playlist of the folder's videos that advances at
+// each end. A 180 / 360 video is not offered it (it plays alone), so it is refused here too.
+void App::playFolder(const std::string& path) {
+    switch (folderPlayKind(pictureDisplayName(path))) {
+        case FolderPlayKind::Pictures:
+            openPicture(path, -1, /*startPlaying=*/true);
+            return;
+        case FolderPlayKind::Videos:
+            if (looksImmersive(path)) return;  // (180 / 360 plays alone: no folder playlist)
+            pendingPlayFolderPath_ = path;
+            playFromBrowser(path);  // (a running screen picker carries the pending path to the chosen screen)
+            return;
+        case FolderPlayKind::None:
+            return;
     }
 }
 
@@ -716,6 +1004,10 @@ void App::pictureDock(int slot, bool selected) {
             }
             if (p.projectionHint == PictureProjectionHint::Equirect360) d.info += "  \xC2\xB7  360";
             else if (p.projectionHint == PictureProjectionHint::Equirect180) d.info += "  \xC2\xB7  180";
+        }
+        // The slideshow state stays visible in the info groove, not only in the 3 s title after a press.
+        if (sc.show.count() > 1 && !sc.show.playing() && !d.info.empty()) {
+            d.info = "PAUSED  \xC2\xB7  " + d.info;
         }
     }
     renderer_.setPictureDock(d);

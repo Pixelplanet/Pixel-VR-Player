@@ -635,6 +635,11 @@ void App::loadMedia(const std::string& path, int slot, bool fromQueue) {
         sc.skippedTracks = 0;          // (a queue's skipped tracks belong to that queue)
         sc.skippedNote.clear();
     }
+    if (path == pendingPlayFolderPath_) {  // the file the browser's "Play Folder" was chosen on
+        sc.videoPlaylist = true;
+        pendingPlayFolderPath_.clear();
+        filmstripSlot_ = -1;  // a new playlist: the strip's window starts again
+    }
     pluginNamePath_[slot].clear();  // re-read the reported name (a vault file may have been renamed)
     const bool privatePath = VaultManager::isPrivatePath(path) || sc.webSuspended;
     if (!sameFile) sc.fingerprint = privatePath ? std::string() : PlaybackMemory::fingerprintOf(path);
@@ -2131,6 +2136,21 @@ void App::updateStalls(std::chrono::steady_clock::time_point now) {
 #ifdef PIXELVR_HAVE_MEDIA
     for (int slot = 0; slot < VulkanRenderer::kMaxVideoSlots; ++slot) {
         ScreenState& sc = screens_[slot];
+        // A "Play Folder" video playlist: at a video's end the next one of the folder starts (the
+        // same list / order the bumpers step through; a 180 / 360 video never gets a playlist).
+        if (sc.videoPlaylist && sc.open && !sc.web && !sc.picture && !sc.opening && !sc.openAbandoned &&
+            !sc.webSuspended && !sc.engine.audioOnly() && !sc.engine.paused() && sc.engine.eof()) {
+            const auto it = std::find(sc.folderVideos.begin(), sc.folderVideos.end(), sc.path);
+            if (it != sc.folderVideos.end() && it + 1 != sc.folderVideos.end()) {
+                const std::string next = *(it + 1);
+                PIXELVR_LOG_INFO("Play Folder: next video on screen %d", slot + 1);
+                loadMedia(next, slot);
+            } else {
+                sc.videoPlaylist = false;
+                renderer_.setScreenTitle(slot, "End of folder", 4.0f);
+            }
+            continue;
+        }
         // The decoder changed while playing (MediaEngine's breaker): it gave up, or moved to software.
         if (sc.open && !sc.web && !sc.picture && !sc.opening) {
             const uint32_t changes = sc.engine.decoderChanges();
@@ -2313,6 +2333,7 @@ void App::closeMedia(int slot) {
     sc.open = false;
     sc.path.clear();
     sc.folderVideos.clear();  // (no vault file names stay in memory)
+    sc.videoPlaylist = false;
     sc.stalled = false;
 #ifdef PIXELVR_HAVE_MEDIA
     sc.extraSubs.clear();  // (a vault file's subtitles do not stay in memory)
@@ -4298,6 +4319,11 @@ bool App::looksImmersive(const std::string& path) {
 
 void App::playFromBrowser(const std::string& path) {
     if (refuseUnfinishedDownload(path)) return;  // (before a screen picker or VR question)
+    if (path != pendingPlayFolderPath_) {
+        // A file opened on its own is not part of a "Play Folder" playlist (any screen's old one ends).
+        pendingPlayFolderPath_.clear();
+        for (ScreenState& s : screens_) s.videoPlaylist = false;
+    }
     // With several screens available and something already playing, ask where.
     // While a 180/360 video plays it is alone, so a new file replaces it.
     const bool immersiveMain = screens_[0].open && screens_[0].projection != 0;
@@ -5515,6 +5541,16 @@ void App::openActionMenu() {
     } else if (isPluginFile) {
         actionMenu_.options.push_back("Install Plugin");
     }
+    // "Play Folder" (docs/PICTURE_VIEWER.md): every picture / GIF / .webm of this folder in the
+    // slideshow, or every flat video of the folder as a playlist. A 180 / 360 video plays alone, so it
+    // is not offered one.
+    {
+        const FolderPlayKind playKind = fe->isDir || fe->isNetwork ? FolderPlayKind::None : folderPlayKind(fe->label);
+        if (playKind != FolderPlayKind::None &&
+            (playKind != FolderPlayKind::Videos || !looksImmersive(fe->path))) {
+            actionMenu_.options.push_back("Play Folder");
+        }
+    }
     // Network entries download from here (this used to be the X button, which
     // is Recenter now).
     if (browser_.onNetwork() && !fe->isNetwork) {
@@ -6222,6 +6258,9 @@ int App::run() {
 
         if (xr_.sessionRunning()) {
             const auto now = std::chrono::steady_clock::now();
+            const auto frameWallStart = now;  // (the whole iteration, for the slow-frame line)
+            [[maybe_unused]] double frameFeedMs = 0.0;  // this frame's steps (the PERF window keeps its own sums)
+            [[maybe_unused]] double frameViewMs = 0.0;
             lastFrameHeartbeatMs_.store(
                 std::chrono::duration_cast<std::chrono::milliseconds>(
                     now.time_since_epoch()).count(),
@@ -6261,27 +6300,34 @@ int App::run() {
                                                  sc.frame.colorspace, sc.frame.fullRange, slot);
                 }
             }
-            perfFeedMs_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - feedT0).count();
+            frameFeedMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - feedT0).count();
+            perfFeedMs_ += frameFeedMs;
 #endif
             const auto frameT0 = std::chrono::steady_clock::now();
             xr_.renderFrame(
-                [this](uint32_t viewIndex, uint32_t imageIndex,
+                [this, &frameViewMs](uint32_t viewIndex, uint32_t imageIndex,
                        const XrView& view, const ViewSwapchain& swapchain) {
                     const auto viewT0 = std::chrono::steady_clock::now();
                     renderer_.renderView(viewIndex, imageIndex, view, swapchain);
-                    perfViewCpuMs_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - viewT0).count();
+                    const double dViewMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - viewT0).count();
+                    frameViewMs += dViewMs;
+                    perfViewCpuMs_ += dViewMs;
                 },
-                [this](XrContext& xr, const XrView* views, uint32_t viewCount,
+                [this, &frameViewMs](XrContext& xr, const XrView* views, uint32_t viewCount,
                        std::vector<CompositionLayer>& out) {
                     const auto uiT0 = std::chrono::steady_clock::now();
                     renderer_.renderLayersBefore(xr, views, viewCount, out);
-                    perfViewCpuMs_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - uiT0).count();
+                    const double dUiMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - uiT0).count();
+                    frameViewMs += dUiMs;
+                    perfViewCpuMs_ += dUiMs;
                 },
-                [this](XrContext& xr, const XrView* views, uint32_t viewCount,
+                [this, &frameViewMs](XrContext& xr, const XrView* views, uint32_t viewCount,
                        std::vector<CompositionLayer>& out) {
                     const auto scT0 = std::chrono::steady_clock::now();
                     renderer_.renderLayersAfter(xr, views, viewCount, out);
-                    perfViewCpuMs_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - scT0).count();
+                    const double dScMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - scT0).count();
+                    frameViewMs += dScMs;
+                    perfViewCpuMs_ += dScMs;
                 });
             perfFrameMs_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - frameT0).count();
 
@@ -8473,6 +8519,13 @@ int App::run() {
                                             laserFocus_.hold();
                                             activateBrowserFocus();
                                         }
+                                    } else if (opt == "Play Folder") {
+                                        actionMenu_.visible = false;
+                                        if (!fe || fe->path != pendingActionPath_) {
+                                            showNotice("The folder changed meanwhile: choose it again", true);
+                                        } else {
+                                            playFolder(fe->path);
+                                        }
                                     } else if (pickMenu && (opt == "Move here" || opt == "Copy here" || opt == "Use this folder")) {
                                         actionMenu_.visible = false;
                                         confirmPick();  // (refused: the reason as a notice, the pick goes on)
@@ -9377,6 +9430,9 @@ int App::run() {
             // Cinema Transport Dock is only active when the Unified Spatial Hub is closed.
             const bool barOk = !browserOpen && !settingsOpen && !downloadsWindow_ &&
                                !actionMenu_.visible && !smbModal_.active;
+            // The thumbnail filmstrip under the dock: presses / stick / laser drags on it are its own
+            // (before the screen drag and the dock below), and a press selects that picture / video.
+            if (barOk && !wasHudDismissed) filmstripInput(selectedScreen_, in);
             // Multi-screen: point at a screen and pull the trigger to select it; the
             // dock (including its screen row) then controls that screen.
             // Single-screen mode has no lock: trigger-drag on the video moves it (not a web page or the
@@ -9991,6 +10047,7 @@ int App::run() {
                 renderer_.setTransport(controlsUp, progress, paused || (cur().picture && cur().open && !cur().show.playing()),
                                        elapsed, total);
                 pictureDock(selectedScreen_, true);
+                updateFilmstrip(selectedScreen_);  // (the strip under the dock: pictures & Play Folder)
 #else
                 (void)interacted;
 #endif
@@ -10028,19 +10085,35 @@ int App::run() {
                 }
                 playbackMemory_.save();
             }
-            // Always-on periodic perf log so decode-bound vs render-bound stalls
-            // show up in the run log even without the on-screen overlay.
-            if (cur().open && !cur().picture) {
+            // One line for every frame that took too long, with the step that took it: on the headset
+            // this is what a "blurry" patch looks like (a picture opening, a big upload, a folder list).
+            const double frameWallMs =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - frameWallStart).count();
+            if (frameWallMs > 50.0) {
+                ++perfSlowFrames_;
+                perfWorstFrameMs_ = std::max(perfWorstFrameMs_, frameWallMs);
+                PIXELVR_LOG_WARN(
+                    "PERF: slow frame %.1f ms (upload %.1f ms in %d, folder list %.1f ms, feed %.1f ms, draw %.1f ms)",
+                    frameWallMs, perfFrameUploadMs_, perfFrameUploads_, perfFrameListMs_, frameFeedMs, frameViewMs);
+            }
+            perfFrameUploadMs_ = 0.0;
+            perfFrameUploads_ = 0;
+            perfFrameListMs_ = 0.0;
+            // Always-on periodic perf log so decode-bound vs render-bound stalls show up in the run log
+            // even without the on-screen overlay. Picture screens report it too (nothing else did, so a
+            // slideshow that stalled for seconds left only the runtime's own log).
+            if (openScreenCount() > 0) {
+                const bool pictureCur = cur().picture;
                 ++perfFrames_;
                 if (perfLastLog_.time_since_epoch().count() == 0) {
                     perfLastLog_ = now;
-                    perfLastDecoded_ = cur().engine.decodedFrames();
+                    perfLastDecoded_ = pictureCur ? 0 : cur().engine.decodedFrames();
                     renderer_.takeGpuTimes();  // start the GPU averages with the window
                 } else {
                     const double since =
                         std::chrono::duration<double>(now - perfLastLog_).count();
                     if (since >= 2.0) {
-                        const uint64_t dec = cur().engine.decodedFrames();
+                        const uint64_t dec = pictureCur ? 0 : cur().engine.decodedFrames();
                         const double decFps =
                             (dec >= perfLastDecoded_)
                                 ? static_cast<double>(dec - perfLastDecoded_) / since
@@ -10057,8 +10130,8 @@ int App::run() {
                             long hz = 0;
                             if (cf >> hz) gpuMhz = hz / 1000000;
                         }
-                        const uint64_t late = cur().engine.lateFrames();
-                        const uint64_t waits = cur().engine.clockWaits();
+                        const uint64_t late = pictureCur ? 0 : cur().engine.lateFrames();
+                        const uint64_t waits = pictureCur ? 0 : cur().engine.clockWaits();
                         // GPU time per frame from timestamp queries (averaged over
                         // this window) and the eye pass's MSAA / visibility-mask state.
                         const VulkanRenderer::GpuTimes gt = renderer_.takeGpuTimes();
@@ -10081,21 +10154,29 @@ int App::run() {
                         const char* maskStr = gt.maskPasses == 0                ? "off"
                                               : gt.maskPasses == gt.eyePasses ? "on"
                                                                               : "partial";
+                        const double rateFps = pictureCur ? 0.0 : (clipEngineOpening(cur()) ? 0.0 : cur().engine.frameRate());
                         PIXELVR_LOG_INFO(
                             "PERF: render %.1f fps, decode %.1f/%.2f fps | per frame: feed %.1f ms, frame %.1f ms, "
                             "gpu wait %.1f ms, draw %.1f ms | gpu %ld MHz | late %llu, clock waits %llu | eye %dx%d "
-                            "| %s | msaa %s, mask %s",
-                            perfFrames_ / since, decFps,
-                            clipEngineOpening(cur()) ? 0.0 : cur().engine.frameRate(), perfFeedMs_ / n,
+                            "| %s | msaa %s, mask %s | picture: upload %.1f ms in %llu loads, list total %.1f ms, "
+                            "%llu slow frames, worst %.0f ms",
+                            perfFrames_ / since, decFps, rateFps, perfFeedMs_ / n,
                             perfFrameMs_ / n, gpuWaitMs / n, perfViewCpuMs_ / n, gpuMhz,
                             static_cast<unsigned long long>(late - perfLastLate_),
                             static_cast<unsigned long long>(waits - perfLastWaits_),
                             xr_.swapchains().empty() ? 0 : xr_.swapchains()[0].renderWidth,
                             xr_.swapchains().empty() ? 0 : xr_.swapchains()[0].renderHeight, gpuBuf, msaaBuf,
-                            maskStr);
+                            maskStr, perfUploads_ > 0 ? perfUploadMs_ / static_cast<double>(perfUploads_) : 0.0,
+                            static_cast<unsigned long long>(perfUploads_),
+                            perfListMs_, static_cast<unsigned long long>(perfSlowFrames_), perfWorstFrameMs_);
                         perfLastLate_ = late;
                         perfLastWaits_ = waits;
                         perfFeedMs_ = perfFrameMs_ = perfViewCpuMs_ = 0.0;
+                        perfUploadMs_ = 0.0;
+                        perfUploads_ = 0;
+                        perfListMs_ = 0.0;
+                        perfSlowFrames_ = 0;
+                        perfWorstFrameMs_ = 0.0;
                         perfFrames_ = 0;
                         perfLastDecoded_ = dec;
                         perfLastLog_ = now;

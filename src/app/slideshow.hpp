@@ -8,6 +8,20 @@
 
 namespace pixelvr {
 
+// A press on Previous / Next adds up instead of being dropped: three forward presses in a row go three
+// items ahead (the screen then loads the last one once), also when they arrive while a picture loads.
+// The app drains it once a frame; headless-tested in tools/picture_test.
+struct PictureStepQueue {
+    int pending = 0;
+    void push(int dir) { pending += dir; }
+    bool empty() const { return pending == 0; }
+    int take() {
+        const int d = pending;
+        pending = 0;
+        return d;
+    }
+};
+
 class SlideshowController {
 public:
     static constexpr std::array<int, 4> kIntervalChoicesSec = {3, 5, 10, 20};

@@ -21,6 +21,7 @@
 #include "app/browser_host.hpp"
 #include "app/chromium_installer.hpp"
 #include "app/music_queue.hpp"
+#include "app/filmstrip.hpp"
 #include "app/picture_job.hpp"
 #include "app/slideshow.hpp"
 #include "plugins/plugin_host.hpp"
@@ -591,6 +592,9 @@ private:
         // The videos of the folder this file was opened from, in the file browser's order: a bumper tap
         // steps to the previous / next one. Memory only; emptied when the screen closes.
         std::vector<std::string> folderVideos;
+        // "Play Folder" on a flat video: folderVideos is a playlist, so at a video's end the next one
+        // starts (docs/PICTURE_VIEWER.md). Off for a file opened on its own.
+        bool videoPlaylist = false;
         // Stalled stream: neither a new frame nor a moving clock for a while although it plays.
         uint64_t stallFrames = 0;
         double stallPos = -1.0;
@@ -606,6 +610,16 @@ private:
         // Picture screen (open = true, web = false, engine closed): see app_picture.cpp.
         bool picture = false;
         SlideshowController show;                 // the folder's pictures, the current one, the timing
+        PictureStepQueue picSteps;                // Previous / Next presses not applied yet (they add up)
+        // A folder listing read from the local disk on a worker because the browser is not showing
+        // that folder: the picture opens at once and the list fills in when the worker returns.
+        struct PictureListJob {
+            std::atomic<bool> done{false};
+            std::vector<std::string> list;
+            bool finished() const { return done.load(std::memory_order_acquire); }
+        };
+        std::shared_ptr<PictureListJob> picListJob;
+        std::string picListPath;                  // the picture the listing was started for
         std::shared_ptr<PictureJob> picJob;       // a decode / turn in flight (current picture)
         std::shared_ptr<PictureJob> picNextJob;   // the next picture, decoded ahead while a slideshow plays
         std::shared_ptr<DecodedPicture> pic;      // the picture on show (all frames of a GIF)
@@ -721,6 +735,11 @@ private:
     // Browser 'play' entry point: asks where to play when screens are in use.
     void playFromBrowser(const std::string& path);
     bool looksImmersive(const std::string& path);  // 180/360, judged before opening it
+    // The file browser's "Play Folder": every file of the entry's kind group in this folder, in the
+    // browser's sort order, starting at this one (pictures / GIFs / .webm in the slideshow, flat videos
+    // as a playlist that advances at each end). Not offered for 180 / 360 videos.
+    void playFolder(const std::string& path);
+    std::string pendingPlayFolderPath_;  // the loadMedia that starts a Play Folder video playlist
     int movingScreen_ = -1;  // screen being placed with the laser, or -1
     // Web browser screen (proof of concept): the pvr-browser helper's page on a
     // floating screen; the laser acts as the mouse.
@@ -768,11 +787,24 @@ private:
     // ---- Picture screens (app_picture.cpp) ----
     // Opens a picture file on a screen (the folder's other pictures become its slideshow). `slot` < 0: the
     // selected screen (or the main one without multi-screen).
-    void openPicture(const std::string& path, int slot);
+    void openPicture(const std::string& path, int slot, bool startPlaying = false);
     void closePicture(int slot);                  // frees everything of a picture screen (closeMedia calls it)
     void updatePictures(float dt);                // every frame: finished decodes, slideshow timing, GIF frames
     void startPictureLoad(int slot);              // decode the slideshow's current picture
-    void pictureStep(int slot, int dir);          // previous (-1) / next (+1), wrapping
+    void pictureStep(int slot, int dir);          // previous (-1) / next (+1), queued, wrapping
+    void pumpPictureSteps(int slot);              // applies the queued presses (they add up)
+    // The thumbnail filmstrip under the dock (docs/PICTURE_VIEWER.md section 10): builds the visible
+    // window for a picture slideshow or a "Play Folder" video playlist and feeds the thumbnails.
+    void updateFilmstrip(int slot);
+    void filmstripSelect(int slot, int cell);     // a thumbnail selected: show that item
+    void filmstripInput(int slot, XrInputState& in);  // press / release / drag on the strip
+    FilmstripModel filmstrip_;                    // the window of the strip on show
+    int filmstripSlot_ = -1;                      // which screen's folder it belongs to
+    bool filmstripPressed_ = false;               // the trigger went down on the strip
+    bool filmstripMoved_ = false;                 // ... and moved (a drag, not a click)
+    float filmstripPressX_ = 0.0f;
+    float filmstripLastX_ = 0.0f;
+    int filmstripStickDir_ = 0;  // the stick's strip-scroll latch (one cell per push)
     void pictureToggleSlideshow(int slot);
     void pictureTurn(int slot, int quarterTurnsCw);
     void pictureShowLoaded(int slot);             // hands the decoded picture to the renderer
@@ -877,6 +909,19 @@ private:
     double perfFeedMs_ = 0.0;
     double perfFrameMs_ = 0.0;
     double perfViewCpuMs_ = 0.0;
+    // Picture work on the frame thread: the texture upload (the 4096 px copy + mip chain that used to
+    // stall the view) and the folder listing when a picture opens. Window totals + the current frame's,
+    // so a slow frame can say which step took the time.
+    double perfUploadMs_ = 0.0;
+    uint64_t perfUploads_ = 0;
+    double perfListMs_ = 0.0;
+    double perfFrameUploadMs_ = 0.0;
+    int perfFrameUploads_ = 0;
+    double perfFrameListMs_ = 0.0;
+    uint64_t perfSlowFrames_ = 0;
+    double perfWorstFrameMs_ = 0.0;
+    // Hands a decoded picture (or an animated frame) to the renderer and times it for the PERF lines.
+    void uploadPictureFrame(int slot, const uint8_t* rgba, int width, int height);
     uint64_t perfLastLate_ = 0;
     uint64_t perfLastWaits_ = 0;
     void playQueueTrack(int slot, int index);

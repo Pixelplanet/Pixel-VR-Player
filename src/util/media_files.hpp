@@ -51,4 +51,14 @@ inline bool isPlayableFile(const std::string& name) {
     return isAudioFile(name) || isPictureFile(name) || isVideoFile(name);
 }
 
+// The file browser's "Play Folder" groups (docs/PICTURE_VIEWER.md): pictures, GIFs and .webm clips join
+// the picture slideshow; other videos join a video playlist. (A 180 / 360 video is not offered one; that
+// depends on the file, not its extension, and is checked by the app.)
+enum class FolderPlayKind { None, Pictures, Videos };
+inline FolderPlayKind folderPlayKind(const std::string& name) {
+    if (isPictureFile(name) || isWebClipFile(name)) return FolderPlayKind::Pictures;
+    if (isVideoFile(name)) return FolderPlayKind::Videos;
+    return FolderPlayKind::None;
+}
+
 }  // namespace pixelvr
