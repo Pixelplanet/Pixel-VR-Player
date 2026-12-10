@@ -240,11 +240,11 @@ engine's end with `onClipEnded()`:
   slideshow moves on. It therefore always plays through at least once (a 40 s clip with a 5 s interval is
   shown once in full, not cut at 5 s).
 - **Unknown length** (`duration <= 0`): the interval alone moves the slideshow on, like a still.
-- **Paused slideshow**: the clip keeps playing and loops, exactly like an animated GIF ("paused
-  slideshows always loop"): the play-pause button stops the slideshow's advance, not the animation the
-  user is looking at. It is **silent** while paused (a paused picture screen plays no sound) and never
-  advances the slideshow; stepping moves on. With the slideshow running, the two rules above apply
-  (Play Once moves on at the clip's end, Loop at the first end after the interval).
+- **Paused slideshow**: the clip keeps playing and loops, exactly like an animated GIF (a paused
+  slideshow has always kept GIFs looping): the play-pause button stops the slideshow's advance, not the
+  animation the user is looking at. It is **silent** while paused (a paused picture screen plays no
+  sound) and never advances the slideshow; stepping moves on. With the slideshow running, the two rules
+  above apply (Play Once moves on at the clip's end, Loop at the first end after the interval).
 - Stepping (dock, bumpers, sticks, edge arrows), `i / N` and wrap-around treat pictures, GIFs and clips
   alike; any step resets the timing and stops the clip.
 
