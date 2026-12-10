@@ -378,6 +378,7 @@ public:
     };
     void setFilmstrip(Filmstrip f) { filmstrip_ = std::move(f); }
     bool filmstripActive() const { return filmstrip_.active; }
+    int filmstripFirst() const { return filmstrip_.first; }  // the item of hover slot 0
     // The filmstrip thumbnail under the laser (a drawn slot); the item is first + slot.
     bool filmstripHit(int& slot) const {
         if (!filmstrip_.active || filmstrip_.hover < 0 || filmstrip_.hover >= filmstrip_.visible) return false;
@@ -386,6 +387,10 @@ public:
     }
     void updateStripThumbnail(int slot, const std::string& path, const uint8_t* rgba, int width, int height);
     void clearStripThumbnails();
+    // That strip slot already shows this path's thumbnail (no need to copy its pixels out of the cache).
+    bool stripThumbReady(int slot, const std::string& path) const {
+        return slot >= 0 && slot < kStripThumbSlots && stripThumbs_[slot].ready && stripThumbs_[slot].path == path;
+    }
     // Web browser screens: a slot marked as web shows its pvr-browser page
     // instead of video, with the slot's usual placement.
     void setWebSlot(int slot, bool web) {

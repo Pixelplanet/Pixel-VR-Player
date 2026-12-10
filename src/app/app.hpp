@@ -596,6 +596,7 @@ private:
         // "Play Folder" (a video playlist): the folder's videos listed above, this file one of them,
         // and the next one starts by itself when one ends. A plain single-video open clears it.
         bool videoPlaylist = false;
+        bool videoPlaylistDone = false;  // the folder's last video ended: the list (and strip) stay, no advance
         std::shared_ptr<FolderMediaJob> videoPlaylistJob;  // the folder listing on its worker thread
         // The filmstrip under the dock (pictures and video playlists): the visible window of the folder.
         FilmstripScroll strip;

@@ -3682,6 +3682,33 @@ void pictureTests(const Target& t) {
         check(!ok && d.errorKind == PictureErrorKind::Cancelled, tag + "a cancelled read stops at once", std::to_string(static_cast<int>(d.errorKind)));
         check(d.error.find("Pictures") == std::string::npos && d.error.find(".jpg") == std::string::npos, tag + "the error text carries no name");
     }
+    {   // The filmstrip's visible window: requestRemote(uri, 0, 0, highPriority) (the app's exact call,
+        // without a listing's size / date) still makes every thumbnail, and never two decodes at once.
+        clearThumbDir();
+        ThumbnailCache tc;
+        std::vector<Browser::Entry> window;
+        for (const Browser::Entry& e : pics) {
+            if (isPictureFile(e.label)) window.push_back(e);
+        }
+        int got = 0;
+        const auto t0 = Clock::now();
+        while (since(t0) < 60 && got < static_cast<int>(window.size())) {
+            for (const Browser::Entry& e : window) {
+                if (isRemotePath(e.path)) tc.requestRemote(e.path, 0, 0, true);  // the filmstrip asks like this
+                else tc.request(e.path, true);
+            }
+            got = 0;
+            for (const Browser::Entry& e : window) {
+                std::vector<uint8_t> px;
+                got += tc.get(e.path, px) ? 1 : 0;
+            }
+            nap(50);
+        }
+        check(got == static_cast<int>(window.size()), tag + "the filmstrip's visible window gets its thumbnails",
+              std::to_string(got) + " of " + std::to_string(window.size()));
+        check(tc.netStats().maxDecodes <= 1, tag + "one thumbnail decode at a time (filmstrip window)",
+              std::to_string(tc.netStats().maxDecodes) + " at once");
+    }
 }
 
 int main(int argc, char** argv) {

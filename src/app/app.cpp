@@ -630,12 +630,14 @@ void App::loadMedia(const std::string& path, int slot, bool fromQueue, bool keep
     }
     sc.open = false;
     sc.path = path;
+    if (keepPlaylist) sc.videoPlaylistDone = false;  // (this video's own end advances again)
     if (!fromQueue) {
         noteFolderVideos(slot, path);  // the bumper taps step through them
         sc.skippedTracks = 0;          // (a queue's skipped tracks belong to that queue)
         sc.skippedNote.clear();
         if (!keepPlaylist) {  // a plain open: no folder playlist follows the next video
             sc.videoPlaylist = false;
+            sc.videoPlaylistDone = false;
             sc.videoPlaylistJob.reset();
         }
     }
@@ -2110,8 +2112,9 @@ void App::openVideoPlaylist(const std::string& path) {
     int slot = multiScreenEnabled() ? selectedScreen_ : 0;
     loadMedia(path, slot, false, true);  // starts the video now (a plain open would clear the playlist)
     ScreenState& sc = screens_[slot];
-    if (!sc.open) return;  // (a refused open: nothing to play)
-    sc.videoPlaylist = true;
+    if (lastLoadFailed_ || sc.path != path) return;  // (a refused open: nothing to play)
+    sc.videoPlaylist = true;  // (the open itself is asynchronous: `opening` holds the screen meanwhile)
+    sc.videoPlaylistDone = false;
     sc.videoPlaylistJob = startFolderMediaScan(path, FolderMediaKind::Videos, browser_.sortMode(),
                                                browser_.sortReversed(), browser_.entries(), browser_.currentLocation());
     PIXELVR_LOG_INFO("Video: Play Folder on screen %d (the folder follows)", slot + 1);
@@ -2125,8 +2128,9 @@ bool App::advanceVideoPlaylist(int slot) {
     if (it == sc.folderVideos.end()) return false;
     const long at = static_cast<long>(it - sc.folderVideos.begin()) + 1;
     if (at >= static_cast<long>(sc.folderVideos.size())) {
-        // The end of the folder: the video stays on its last frame and says so.
-        sc.videoPlaylist = false;
+        // The end of the folder: the video stays on its last frame and says so (the list and its
+        // filmstrip stay, so the viewer can jump back in).
+        sc.videoPlaylistDone = true;
         renderer_.setScreenTitle(slot, "Last video in this folder", 4.0f);
         return true;
     }
@@ -2195,8 +2199,8 @@ void App::updateStalls(std::chrono::steady_clock::time_point now) {
             }
         }
         // A Play Folder playlist: the next video starts by itself at the end of one.
-        if (sc.videoPlaylist && sc.open && !sc.web && !sc.picture && !sc.opening && !sc.openAbandoned &&
-            sc.engine.eof() && !sc.engine.audioOnly()) {
+        if (sc.videoPlaylist && !sc.videoPlaylistDone && sc.open && !sc.web && !sc.picture && !sc.opening &&
+            !sc.openAbandoned && sc.engine.eof() && !sc.engine.audioOnly()) {
             advanceVideoPlaylist(slot);
             continue;
         }
@@ -2383,6 +2387,7 @@ void App::closeMedia(int slot) {
     sc.path.clear();
     sc.folderVideos.clear();  // (no vault file names stay in memory)
     sc.videoPlaylist = false;
+    sc.videoPlaylistDone = false;
     sc.videoPlaylistJob.reset();  // (a listing still running finishes on its own and is dropped)
     sc.stalled = false;
 #ifdef PIXELVR_HAVE_MEDIA
@@ -5591,7 +5596,7 @@ void App::openActionMenu() {
     // Pictures / GIFs / .webm open the picture slideshow (webm like a GIF); a normal (flat) video opens a
     // video playlist that moves on to the next one by itself. A 360 / 180 video is not offered: its
     // folder would jump in and out of the immersive view.
-    if (!fe->isDir && !isSmbEntry && !isPluginFile) {
+    if (!fe->isDir && !isPluginFile) {
         const std::string entryName = fe->label.empty() ? fe->path : fe->label;
         const bool playableInFolder =
             isPictureFile(entryName) || isWebClipFile(entryName) ||
@@ -6525,7 +6530,7 @@ int App::run() {
                 const bool onStrip = renderer_.filmstripHit(fs);
                 ScreenState& ss = screens_[selectedScreen_];
                 if (in.select && onStrip) {
-                    selectFilmstripItem(selectedScreen_, ss.strip.itemAt(fs));
+                    selectFilmstripItem(selectedScreen_, renderer_.filmstripFirst() + fs);
                     stripDragSlot_ = fs;
                     in.select = in.togglePlay = false;
                 } else if (in.selectHeld && onStrip) {
@@ -9849,7 +9854,7 @@ int App::run() {
                 {
                     int fsA = -1;
                     if (in.togglePlay && renderer_.filmstripHit(fsA)) {
-                        selectFilmstripItem(selectedScreen_, screens_[selectedScreen_].strip.itemAt(fsA));
+                        selectFilmstripItem(selectedScreen_, renderer_.filmstripFirst() + fsA);
                         in.togglePlay = false;
                         interacted = true;
                     }

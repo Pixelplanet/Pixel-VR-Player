@@ -457,6 +457,7 @@ void App::pictureStep(int slot, int dir) {
     if (!sc.picture || dir == 0) return;
     if (sc.show.count() <= 1) {
         sc.picStepPending += dir;  // (the worker is still listing; pictureFolderListed replays it)
+        xr_.triggerHaptic(renderer_.pointerHand() == 0 ? 0 : 1, 0.015f, 0.0f, 0.35f);  // (the press was felt)
         return;
     }
     applyPictureStep(slot, dir);
@@ -799,16 +800,23 @@ void App::updateFilmstrip(int slot) {
     std::snprintf(buf, sizeof(buf), "%d / %d", current + 1, n);
     f.counter = buf;
     f.paths.resize(static_cast<std::size_t>(f.visible));
+    int uploaded = 0;  // at most two new thumbnails per frame: a fast slide never holds the frame
     for (int i = 0; i < f.visible; ++i) {
         const int idx = sc.strip.itemAt(i);
         if (idx < 0) continue;
         const std::string& path = (*items)[static_cast<std::size_t>(idx)];
         f.paths[static_cast<std::size_t>(i)] = path;
 #ifdef PIXELVR_HAVE_FREETYPE
-        std::vector<uint8_t> rgba;
         if (isRemotePath(path)) thumbnailCache_.requestRemote(path, 0, 0, true);
         else thumbnailCache_.request(path, true);
+        if (renderer_.stripThumbReady(i, path)) continue;  // (always asked for: a reel is cheap to keep current)
+        if (uploaded >= 2) {
+            f.paths[static_cast<std::size_t>(i)].clear();  // (its well shows until the next frames)
+            continue;
+        }
+        std::vector<uint8_t> rgba;
         if (thumbnailCache_.get(path, rgba)) {
+            ++uploaded;
             renderer_.updateStripThumbnail(i, path, rgba.data(), ThumbnailCache::kWidth, ThumbnailCache::kHeight);
         }
 #endif
