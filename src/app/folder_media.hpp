@@ -49,4 +49,21 @@ inline int nextFolderVideoIndex(const std::vector<std::string>& paths, const std
     return -1;
 }
 
+// The next video of the playlist that may play in it: a 180 / 360 video plays alone (it would switch the
+// screen to immersive and close the others), so it is stepped over like an absent item. -1 when none is
+// left, and when `current` is not in the list. `playsAlone(i)` is asked for each later item only.
+// Headless-tested in tools/picture_test.
+template <typename PlaysAlone>
+inline int nextPlaylistVideoIndex(const std::vector<std::string>& paths, const std::string& current,
+                                  PlaysAlone playsAlone) {
+    for (std::size_t i = 0; i < paths.size(); ++i) {
+        if (paths[i] != current) continue;
+        for (++i; i < paths.size(); ++i) {
+            if (!playsAlone(i)) return static_cast<int>(i);
+        }
+        return -1;
+    }
+    return -1;
+}
+
 }  // namespace pixelvr

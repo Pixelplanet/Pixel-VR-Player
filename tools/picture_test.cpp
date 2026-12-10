@@ -1136,6 +1136,20 @@ static void testFilmstripAndSteps() {
           "a video playlist steps to the next video of the folder");
     check(nextFolderVideoIndex(vids, "/f/c.webm") == -1 && nextFolderVideoIndex(vids, "/f/other.mp4") == -1,
           "the last video (or one not in the list) ends the playlist");
+    {
+        // A 180/360 video plays alone: the playlist steps over it instead of opening it.
+        const std::vector<std::string> mixed = {"/f/flat.mp4", "/f/tour_360.mp4", "/f/next.mp4"};
+        auto immersive = [&](std::size_t i) { return mixed[i] == "/f/tour_360.mp4"; };
+        check(nextPlaylistVideoIndex(mixed, "/f/flat.mp4", immersive) == 2,
+              "a Play Folder playlist steps over a 180/360 video to the next flat one");
+        auto skipLast = [&](std::size_t i) { return mixed[i] == "/f/next.mp4"; };
+        check(nextPlaylistVideoIndex(mixed, "/f/flat.mp4", skipLast) == 1,
+              "a video that may play is not stepped over (only an immersive one is)");
+        auto allImmersive = [](std::size_t) { return true; };
+        check(nextPlaylistVideoIndex(mixed, "/f/flat.mp4", allImmersive) == -1 &&
+                  nextPlaylistVideoIndex(mixed, "/f/none.mp4", allImmersive) == -1,
+              "only immersive videos left (or one not in the list) end the playlist");
+    }
 
     PictureStepQueue q;
     q.push(1);

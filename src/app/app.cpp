@@ -2050,7 +2050,11 @@ void App::updateStalls(std::chrono::steady_clock::time_point now) {
         // same list / order the bumpers step through; a 180 / 360 video never gets a playlist).
         if (sc.videoPlaylist && sc.open && !sc.web && !sc.picture && !sc.opening && !sc.openAbandoned &&
             !sc.webSuspended && !sc.engine.audioOnly() && !sc.engine.paused() && sc.engine.eof()) {
-            const int next = nextFolderVideoIndex(sc.folderVideos, sc.path);
+            // A 180 / 360 video plays alone (it would switch the screen to immersive and close the
+            // others): the playlist steps over it, so a flat video after it still plays.
+            const int next = nextPlaylistVideoIndex(
+                sc.folderVideos, sc.path,
+                [&](std::size_t i) { return looksImmersive(sc.folderVideos[i]); });
             if (next >= 0) {
                 PIXELVR_LOG_INFO("Play Folder: next video on screen %d", slot + 1);
                 loadMedia(sc.folderVideos[static_cast<std::size_t>(next)], slot);
@@ -2444,6 +2448,7 @@ void App::performVaultLock() {
     VaultManager::instance().lock();
     pictureForgetPrivate();  // no turned vault picture is remembered
     renderer_.setVaultUnlocked(false);
+    pendingPlayFolderPath_.clear();  // (a "Play Folder" waiting for a screen is over too)
     actionMenu_.visible = false;
     renderer_.setActionMenu({});
 
@@ -2626,6 +2631,7 @@ void App::closeHub() {
 #endif
     settings_.close();
     downloadsWindow_ = false;
+    pendingPlayFolderPath_.clear();  // (its "play where?" picker goes with the hub)
     actionMenu_.visible = false;
     smbModal_.active = false;
     smbModal_.editingField = SmbModalState::Field::None;
@@ -4227,7 +4233,10 @@ bool App::looksImmersive(const std::string& path) {
 }
 
 void App::playFromBrowser(const std::string& path) {
-    if (refuseUnfinishedDownload(path)) return;  // (before a screen picker or VR question)
+    if (refuseUnfinishedDownload(path)) {  // (before a screen picker or VR question)
+        pendingPlayFolderPath_.clear();    // (refused: no playlist is waiting for this file)
+        return;
+    }
     if (path != pendingPlayFolderPath_) {
         // A file opened on its own is not part of a "Play Folder" playlist (any screen's old one ends).
         pendingPlayFolderPath_.clear();
@@ -4696,6 +4705,9 @@ bool App::menuBack() {
         }
         actionMenu_.visible = false;
         return true;
+    }
+    if (actionMenu_.page == menupage::ScreenPicker) {
+        pendingPlayFolderPath_.clear();  // one step back from "play where?": no screen chosen
     }
     if (!restoreMenuParent(actionMenu_.page)) actionMenu_.visible = false;  // a root page closes
     return true;
@@ -8355,6 +8367,9 @@ int App::run() {
                     ((!browser_.isOpen() && actionMenu_.page != menupage::Format && actionMenu_.page != menupage::Arrange && actionMenu_.page != menupage::Chromium &&
                       actionMenu_.page != menupage::Tracks) ||
                      downloadsWindow_ || settings_.isOpen()))) {
+                    if (actionMenu_.page == menupage::ScreenPicker) {
+                        pendingPlayFolderPath_.clear();  // the browser went away under "play where?"
+                    }
                     actionMenu_.visible = false;
                 } else {
                     const Browser::Entry* fe = browser_.focused();
@@ -8811,6 +8826,9 @@ int App::run() {
                                             if (!lastLoadFailed_) browser_.setOpen(false);
                                         }
                                     } else {
+                                        // Cancel: no screen chosen, so a "Play Folder" it was for is
+                                        // abandoned (opening that file alone later must not resume it).
+                                        pendingPlayFolderPath_.clear();
                                         actionMenu_.visible = false;
                                     }
                                 } else if (actionMenu_.page == menupage::DownloadJob) {
