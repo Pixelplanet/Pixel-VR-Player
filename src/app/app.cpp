@@ -299,6 +299,12 @@ App::~App() {
 #ifdef PIXELVR_HAVE_MEDIA
     for (int slot = 0; slot < VulkanRenderer::kMaxVideoSlots; ++slot) {
         cancelPendingOpen(slot, true);  // exit: wait for the thread (the engine goes away next)
+        ScreenState& sc = screens_[slot];
+        if (sc.picClipThread.joinable()) {  // a slideshow clip's open (app_picture.cpp)
+            sc.engine.abortOpen();
+            sc.picClipThread.join();
+            sc.engine.close();
+        }
     }
 #endif
     plugins_.shutdownAll();  // plugins stop their devices before anything else goes away
@@ -771,6 +777,7 @@ void App::pollMediaOpens(std::chrono::steady_clock::time_point now) {
                 continue;
             }
             sc.deferredAfterClipOpen = false;
+            if (startPendingPictureClip(slot)) continue;  // a slide that waited for this open starts now
         }
         if (!sc.opening) continue;
         const int st = sc.openState.load(std::memory_order_acquire);
@@ -7161,8 +7168,9 @@ int App::run() {
                 ScreenState& sc = screens_[slot];
                 if (!sc.open) continue;
                 // Each screen plays its own audio; mute / volume per screen (the
-                // audio-follow button just sets the mutes on selection).
-                const bool mute = sc.muted;
+                // audio-follow button just sets the mutes on selection). A slideshow clip stays silent
+                // until its first frame is on the screen (no sound before a picture is visible).
+                const bool mute = sc.muted || (sc.picture && sc.picClip && !sc.picClipReady);
                 if (sc.web) {
                     webHosts_[slot].setMuted(mute);
                     webHosts_[slot].setVolume(sc.volume);

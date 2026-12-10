@@ -13,6 +13,7 @@
 // asked for is answered like the sign-in dialog does (setSessionLogin, retryScan, takeLoginNeed,
 // keepSessionLogin / dropSessionLogin), Browser::poll() is driven in a loop, a folder is entered with
 // activate(). HOME points at a scratch folder: nothing of a real user's configuration is read or written.
+#include "app/folder_media.hpp"
 #include "media/media_engine.hpp"
 #include "media/picture_decoder.hpp"
 #include "util/media_files.hpp"
@@ -242,7 +243,8 @@ const Browser::Entry* findRow(const std::vector<Browser::Entry>& v, const std::s
     }
     return nullptr;
 }
-bool isVid(const std::string& name) { return endsWith(name, ".mp4") || endsWith(name, ".mkv") || isPictureFile(name); }  // (the browser's "playable": pictures open too)
+// (the browser's "playable" flag: videos, .webm clips and pictures open, audio is playable too)
+bool isVid(const std::string& name) { return isPlayableFile(name); }
 
 // Files with names that trip up URLs, shells, wildcards and command lines (make_tree.sh makes them).
 const std::vector<std::string> kOddNames = {
@@ -3594,10 +3596,31 @@ void pictureTests(const Target& t) {
     const std::string tag = "pictures/" + t.id + ": ";
     Browser b;
     const std::vector<Browser::Entry> pics = videoRows(b, t.base + "/Pictures");
-    if (!check(pics.size() == 4, tag + "the Pictures folder lists its 4 pictures", std::to_string(pics.size()))) return;
+    if (!check(pics.size() == 5, tag + "the Pictures folder lists its 4 pictures and the clip", std::to_string(pics.size()))) return;
     bool allPics = true;
-    for (const Browser::Entry& e : pics) allPics = allPics && isPictureFile(e.label);
-    check(allPics, tag + "every row is a picture file");
+    for (const Browser::Entry& e : pics) allPics = allPics && (isPictureFile(e.label) || isWebClipFile(e.label));
+    check(allPics, tag + "every row is a picture or a web clip");
+    {   // The slideshow's own list (pictures and .webm clips) against the picture-only one.
+        const Browser::Entry* pic = findRow(pics, "plain.jpg");
+        const std::vector<std::string> all = pic ? collectFolderMedia(pic->path, FolderMediaKind::PicturesAndClips, b)
+                                                 : std::vector<std::string>();
+        const std::vector<std::string> only = pic ? collectFolderMedia(pic->path, FolderMediaKind::Pictures, b)
+                                                  : std::vector<std::string>();
+        const Browser::Entry* clip = findRow(pics, "clip.webm");
+        const bool hasClip = clip && std::find(all.begin(), all.end(), clip->path) != all.end();
+        const bool clipOut = clip && std::find(only.begin(), only.end(), clip->path) == only.end();
+        check(all.size() == 5 && only.size() == 4 && hasClip && clipOut,
+              tag + "the slideshow lists the web clip with the pictures; the picture-only list does not (" +
+                  std::to_string(all.size()) + " / " + std::to_string(only.size()) + ")");
+    }
+    if (const Browser::Entry* clip = findRow(pics, "clip.webm")) {
+        // The clip opens through the video path a slideshow uses (MediaEngine), with frames.
+        const PlayOut o = playOnce(clip->path, false);
+        check(o.opened && o.w == 320 && o.h == 240 && o.duration > 1.5 && o.frames >= 5,
+              tag + "clip.webm in the picture folder opens as a video (320x240, " + std::to_string(o.duration).substr(0, 4) +
+                  " s, " + std::to_string(o.frames) + " frames)",
+              o.opened ? "" : o.err);
+    }
     auto decode = [&](const char* name, PictureDecodeOptions o, DecodedPicture& out) {
         const Browser::Entry* e = findRow(pics, name);
         if (!e) return false;
@@ -3640,6 +3663,7 @@ void pictureTests(const Target& t) {
         auto got = fetchThumbs(tc, pics, 60);
         std::vector<std::string> bad;
         for (const Browser::Entry& e : pics) {
+            if (!isPictureFile(e.label)) continue;  // (the .webm clip is a video card, not a still)
             const ThumbGot& g = got[e.path];
             const bool turned = contains(e.label, "turned");
             const int w = turned ? 240 : 320, h = turned ? 320 : 240;

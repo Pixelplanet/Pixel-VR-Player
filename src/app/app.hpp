@@ -786,6 +786,7 @@ private:
     void startPictureClip(int slot, const std::string& path);  // open it on picClipThread
     void stopPictureClip(int slot, bool keepLastFrame);        // stop playback / cancel an open
     bool reapPictureClipOpen(int slot, bool* openOk);          // join a finished open; false while it runs
+    bool startPendingPictureClip(int slot);                    // the slide waiting for an abandoned open starts
     void pictureClipOpened(int slot);                          // its engine is open: timing, audio, aspect
     void pictureClipFailed(int slot);                          // the open failed: skip or pause like a picture
 #endif

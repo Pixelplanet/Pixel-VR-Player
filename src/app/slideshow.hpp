@@ -234,8 +234,11 @@ public:
         ClipEndAction act;
         if (!clip_ || empty()) return act;
         const int n = static_cast<int>(items_.size());
+        // (The player sees the clip's first frame and its end a frame late, so the wall time here is up
+        // to one frame short; the small slack keeps the selected number of full plays exact.)
+        constexpr double kEndFrameSlackSec = 0.1;
         if (playing_ && n > 1 &&
-            (!gifLoopInSlideshow_ || slideElapsedSec_ + 1e-6 >= intervalSec_)) {
+            (!gifLoopInSlideshow_ || slideElapsedSec_ + kEndFrameSlackSec >= intervalSec_)) {
             index_ = (index_ + 1) % n;
             resetSlideTimers();
             act.advanceSlide = true;

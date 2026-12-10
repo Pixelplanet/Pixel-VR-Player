@@ -301,6 +301,18 @@ void App::stopPictureClip(int slot, bool keepLastFrame) {
     sc.picClipDuration = 0.0;
 }
 
+bool App::startPendingPictureClip(int slot) {
+    ScreenState& sc = screens_[slot];
+    if (!sc.picture || sc.picClipPendingPath.empty() || sc.show.currentPath() != sc.picClipPendingPath) {
+        sc.picClipPendingPath.clear();  // (the slideshow moved on: that slide never starts)
+        return false;
+    }
+    const std::string next = sc.picClipPendingPath;
+    sc.picClipPendingPath.clear();
+    startPictureClip(slot, next);
+    return true;
+}
+
 bool App::reapPictureClipOpen(int slot, bool* openOk) {
     ScreenState& sc = screens_[slot];
     if (!sc.picClipOpening && !sc.picClipAbandoned) {
@@ -450,13 +462,7 @@ void App::updatePictures(float dt) {
         // (An abandoned video open on the same engine is joined by pollMediaOpens first: the engine is
         // still its thread's until then. This screen's slide then starts on the next frame.)
         if (!sc.picClipAbandoned || sc.openAbandoned || !reapPictureClipOpen(slot, nullptr)) continue;
-        if (!sc.picture || sc.picClipPendingPath.empty() || sc.show.currentPath() != sc.picClipPendingPath) {
-            sc.picClipPendingPath.clear();  // (the slideshow moved on: that slide never starts)
-            continue;
-        }
-        const std::string next = sc.picClipPendingPath;
-        sc.picClipPendingPath.clear();
-        startPictureClip(slot, next);
+        startPendingPictureClip(slot);
     }
 #endif
     for (int slot = 0; slot < VulkanRenderer::kMaxVideoSlots; ++slot) {

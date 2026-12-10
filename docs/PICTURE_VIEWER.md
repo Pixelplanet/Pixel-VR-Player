@@ -9,6 +9,7 @@ This document specifies the design of the Picture Viewer for Pixel VR Player (Gi
 - **A picture is a screen like any other**: picture files open onto any of the three multi-screen slots (`screens_[0..2]`), participate in screen move/resize/curve, Arrange presets, `"Play on which screen?"` spatial picker, cinema Ambilight glow, frosted-glass UI backdrops, and close/replace flows.
 - **Whole-folder browsing & slideshow**: opening a picture builds an ordered list of all pictures in that folder (matching the file browser's current `sortMode` and `sortReversed`) so the user can step backward/forward or run a timed slideshow. Folder listing is factored into a shared helper (`collectFolderMedia`) reused by `App::buildMusicQueue` and `App::noteFolderVideos`.
 - **Formats & sources**: JPEG (`.jpg`, `.jpeg`), PNG (`.png`), GIF (`.gif`, static and animated), WebP (`.webp`), AVIF (`.avif`), and HEIC/HEIF (`.heic`, `.heif`, including multi-tile iPhone grid images), across local folders, encrypted vault files (`.pvrv`), and network shares (`smb://`, `sftp://`, `dav://`, `davs://`).
+- **WebM clips in the slideshow**: a `.webm` in a picture folder is part of the slideshow and behaves like an animated GIF (section 6.4). It is played through the video path, not decoded into frames; opened on its own it stays a normal video.
 - **Orientation**: automatic EXIF / container orientation (`1..8`, plus ISOBMFF `irot`/`imir`) applied on decode, plus 90° CCW / CW rotate controls remembered per file for the session.
 - **180° / 360° equirectangular photos**: detected via GPano XMP metadata, spherical packet side-data, or explicit VR filename tokens, and rendered through the existing sphere shader path (`sphere.vert` + `video_sphere.frag`).
 - **Thumbnails & browser integration**: image files appear as playable items in the file browser with `PHOTO` / `GIF` / `VR360` / `VR180` badges and EXIF-oriented `ThumbnailCache` card previews under existing network and privacy rules.
@@ -68,7 +69,7 @@ When the selected screen is a picture screen (`renderer_.setPictureDock(...)`), 
 ```
 
 **VR Ergonomics**:
-- **No seek bar**: clicking/dragging the top info groove does not scrub; instead it shows the current filename on the left (elided cleanly), a large bold **`12 / 48`** counter in the centre (using the heading font), and image metadata on the right (`3840×2160`, `GIF · 24f`, `90°`/`180°`/`270°` when rotated, or `Loading…`).
+- **No seek bar**: clicking/dragging the top info groove does not scrub; instead it shows the current filename on the left (elided cleanly), a large bold **`12 / 48`** counter in the centre (using the heading font), and image metadata on the right (`3840×2160`, `GIF · 24f`, `90°`/`180°`/`270°` when rotated, `CLIP · 4.2 s` for a `.webm` slide, or `Loading…`).
 - **Generous laser targets**: every flank pill is `37–42 cm × 7.2 cm` in panel space; the centre Play/Pause hero button is `15.2 cm` diameter and Prev/Next are `10.0 cm` round buttons (`UiShape::SkipBack` / `UiShape::SkipFwd`, without the `"10"` second label).
 - **On-screen edge arrows**: when a folder has 2 or more pictures, pointing near the left or right edge of a flat picture screen also reveals the existing translucent `<` / `>` screen-overlay arrows (`setScreenNav`), allowing quick effortless clicking directly on the photo edge without looking down at the dock.
 
@@ -77,7 +78,7 @@ When the selected screen is a picture screen (`renderer_.setPictureDock(...)`), 
 | Dock Region | `CtrlButton` | Label / Icon | Action on Picture Screen |
 |---|---|---|---|
 | Top bar | *(readout)* | `filename` · **`12 / 48`** · `W×H` | Status & folder position readout (non-interactive) |
-| Centre hero | `PlayPause` | Play / Pause icon | Start or pause the slideshow (paused = hold current photo / loop current GIF) |
+| Centre hero | `PlayPause` | Play / Pause icon | Start or pause the slideshow (paused = hold current photo / loop current GIF / pause current `.webm` clip) |
 | Centre left | `SeekBack` | `\|<` (`SkipBack`), tooltip `"Previous"` | Previous picture in folder (wraps from `1` to `N`; resets slideshow timer) |
 | Centre right | `SeekFwd` | `>\|` (`SkipFwd`), tooltip `"Next"` | Next picture in folder (wraps from `N` to `1`; resets slideshow timer) |
 | Centre far-left | `Stop` | Stop square, tooltip `"Close"` | Close picture screen (and return to file browser if last screen) |
@@ -114,14 +115,15 @@ When the selected screen is a picture screen (`renderer_.setPictureDock(...)`), 
 | Section | Setting ID | Row Label | Control Type & Options | Default | Note Text | `settings.conf` Key & Values |
 |---|---|---|---|---|---|---|
 | `Files & Web` | `slideshow_interval` | `Slideshow Interval` | Segmented: `3 s` \| `5 s` \| `10 s` \| `20 s` | `5 s` (index `1`) | `"Time each picture stays on screen while a slideshow is playing."` | `slideshow_interval=5` (`3`, `5`, `10`, `20`) |
-| `Files & Web` | `slideshow_gif_loop` | `GIFs in Slideshow` | Segmented: `Play Once` \| `Loop` | `Play Once` (`false`) | `"In a running slideshow: advance after one full GIF play, or loop for the slideshow interval. Paused slideshows always loop."` | `slideshow_gif_loop=0` (`0` = Play Once, `1` = Loop) |
+| `Files & Web` | `slideshow_gif_loop` | `GIFs & Clips` | Segmented: `Play Once` \| `Loop` | `Play Once` (`false`) | `"In a running slideshow: advance after one full GIF or .webm play, or loop until the slideshow interval has passed. A paused slideshow loops GIFs; a clip waits paused on its first frame."` | `slideshow_gif_loop=0` (`0` = Play Once, `1` = Loop) |
 
 **Interaction between settings and pause**:
-- **Slideshow paused** (the default when opening a single picture so the user isn't surprised by unexpected movement; pressing Play on the dock or `A` starts the slideshow): stills stay on screen indefinitely and animated GIFs loop continuously at their native frame delays while the user steps manually.
+- **Slideshow paused** (the default when opening a single picture so the user isn't surprised by unexpected movement; pressing Play on the dock or `A` starts the slideshow): stills stay on screen indefinitely and animated GIFs loop continuously at their native frame delays while the user steps manually. A `.webm` clip is paused with the slideshow (it holds its current frame) — see 6.4 for why it does not loop silently.
 - **Slideshow playing + still picture**: advances to the next picture once `elapsedOnSlide >= intervalSec` (AND the next picture's decode has completed, if prefetched, or triggers decode immediately).
 - **Slideshow playing + animated GIF + `Play Once` (default)**: plays every frame of the GIF once from frame `0` to `frameCount - 1`; once the final frame's delay finishes, advances immediately to the next item in the folder (even if the GIF was shorter or longer than `intervalSec`; for a degenerate 1-frame GIF, falls back to `intervalSec`).
 - **Slideshow playing + animated GIF + `Loop`**: loops the GIF continuously and advances to the next folder item once `elapsedOnSlide >= intervalSec`.
-- **Single-picture folder (`count == 1`)**: Play/Pause remains responsive, GIFs loop continuously, and Prev/Next are no-ops without reloading or flickering.
+- **Slideshow playing + `.webm` clip**: the same two rules, with the clip's own play-through as the GIF's frame sequence (6.4).
+- **Single-picture folder (`count == 1`)**: Play/Pause remains responsive, GIFs loop continuously, a clip loops, and Prev/Next are no-ops without reloading or flickering.
 
 ---
 
@@ -130,7 +132,7 @@ When the selected screen is a picture screen (`renderer_.setPictureDock(...)`), 
 Today `App::buildMusicQueue` and `App::noteFolderVideos` each inspect `browser_.entries()` or scan `std::filesystem::directory_iterator` with duplicated path-parent and vault-matching logic. We extract a shared module `src/app/folder_media.hpp` / `src/app/folder_media.cpp`:
 
 ```cpp
-enum class FolderMediaKind { Pictures, Audio, Videos };
+enum class FolderMediaKind { Pictures, PicturesAndClips, Audio, Videos };
 
 struct FolderMediaList {
     std::vector<std::string> paths;   // full paths or remote URLs in sort order
@@ -148,7 +150,7 @@ FolderMediaList collectFolderMedia(const std::string& targetPath,
 1. **Fast path — current `Browser` listing matches `targetPath`'s parent folder**: iterates `browser->entries()` in their exact current order (which already reflects `Browser::sortMode` — `0 = Name`, `1 = Newest`, `2 = Largest` — and `Browser::sortReversed`, works over `smb://` / `sftp://` / `dav://` / `davs://` without an extra network round-trip, and carries decrypted vault `Entry::label` values when browsing the unlocked vault). Filters non-directory entries matching `kind` (`isPictureFile`, `isAudioOnlyFile`, or `isVideoFile`).
 2. **Disk fallback — opening a local path whose parent differs from `browser->currentPath()`**: scans `std::filesystem::directory_iterator(parent, skip_permission_denied)`, skips hidden dotfiles and `.pvrv` files outside the vault path (when inside an unlocked vault directory, uses `vault->nameOf` only while unlocked), filters by `kind`, and sorts using the **exact same comparator** as `Browser::sortEntries(sortMode, sortReversed)` (natural case-insensitive name order, `mtime` descending, or byte size descending, reversed when `sortReversed` is true).
 3. **Consumer reuse**:
-   - **Picture screen**: calls `collectFolderMedia(path, FolderMediaKind::Pictures, &browser_, &vault_)` to populate the folder playlist and `"i / N"` counter.
+   - **Picture screen**: calls `collectFolderMedia(path, FolderMediaKind::PicturesAndClips, &browser_, &vault_)` to populate the folder playlist and `"i / N"` counter. `PicturesAndClips` is `isPictureFile || isWebClipFile` (`.webm`) and is used **only** by the slideshow; `Pictures` still means pictures only, so nothing else changes.
    - **`App::buildMusicQueue`**: calls `collectFolderMedia(firstPath, FolderMediaKind::Audio, &browser_, &vault_)` instead of duplicating directory scanning.
    - **`App::noteFolderVideos`**: calls `collectFolderMedia(playingPath, FolderMediaKind::Videos, &browser_, &vault_)` for video `Previous` / `Next` episode stepping.
 
@@ -197,6 +199,70 @@ All 8 EXIF orientations (`1` = normal, `2` = flip H, `3` = 180°, `4` = flip V, 
 | **180° / 360° still photo** (slot 0 immersive) | Fit within **`min(8192, maxImageDimension2D) × 4096`** | ≤ 128 MiB GPU texture | Slot 0 plays alone in sphere mode; higher horizontal limit preserves ~22 px/deg sharpness on 8K 360° panoramas while respecting GPU `maxImageDimension2D`. |
 | **Animated GIF** | Fit within **`2048 × 2048`**, dynamically reduced if needed to stay within **`128 MiB`** total RGBA across up to **`240` frames** | ≤ 128 MiB CPU frame buffer + 1 GPU slot texture | Frame delays `<= 10 ms` (0 or 1 GIF centisecond) follow browser convention and become **`100 ms`**; delays `>= 20 ms` are honoured as-is. If a GIF has >240 frames, frames beyond 240 are capped cleanly with a debug log rather than exhausting RAM. |
 | **Prefetch** | 1 decoded next-slide entry (stills only, ≤ 64 MiB) | ≤ 64 MiB | Optional single-item lookahead only when slideshow is playing locally (never prefetch over SMB while another stream is active). |
+| **`.webm` clip** | The clip's own size (the video slot's textures: one NV12 frame, or a hardware DMA-BUF import) | ~a video frame, not a frame sequence | Played through the **video path** (6.4): no RGBA frame decode, so the GIF caps above do not apply to it. |
+
+### 6.4 WebM clips in the Slideshow
+
+Folders downloaded from the web often mix animated GIFs with short `.webm` clips. Such a clip is part of
+the folder's slideshow, in the folder's order, and behaves like an animated GIF — but it is **not**
+decoded into frames.
+
+**Decision: the video path.** A slideshow clip plays on the picture screen's own `MediaEngine`, exactly as
+a video would on that screen: hardware decode on the headset (V4L2-M2M / DMA-BUF like a video), the
+screen shows the video frame, and the clip's audio comes out as it would for a video. The picture dock,
+`i / N` counter, screen title and Prev/Next/Play-Pause stay the picture ones. The reason for not decoding
+frames like a GIF: the GIF caps (2048 px, 240 frames, 128 MiB) exist because a GIF is held in RAM as RGBA
+frames; web clips are routinely longer than 240 frames (12 s at 25 fps is 300), so a frame-decoded clip
+would be truncated or huge, while the video path streams it with one frame of memory and the hardware
+decoder the player already uses.
+
+**What is a slideshow clip.** `isWebClipFile(name)` = `.webm` (in `src/util/media_files.hpp`). Only
+`.webm` joins the slideshow (`FolderMediaKind::PicturesAndClips`); a `.webm` opened from the browser on
+its own stays a normal video (`loadMedia` never routes it through `openPicture`).
+
+**Playing it (`src/app/app_picture.cpp`).**
+- `startPictureLoad` sees the slide is a clip and calls `startPictureClip`: the engine opens on
+  `picClipThread` (never on the frame thread; an SMB connect may take seconds) and the still that was on
+  the screen stays visible until the clip's first frame arrives. On that frame the picture texture is
+  released (`VulkanRenderer::releasePictureTexture`) and the video shows; `pictureAspect` then reports the
+  clip's shape (the screen takes the video's aspect, as for a still).
+- Frames are fed each frame like a video (`latestFrame` / `latestDrmFrame` → `updateVideoTexture` /
+  `updateVideoDmabuf`), with the same seek/release handshake.
+- One engine per screen: a step or a close while an open is still inside a network call aborts it and
+  reaps it when it returns (`reapPictureClipOpen`); a following slide waits for it (`picClipPendingPath`),
+  and a video load for the same screen waits too (`deferredAfterClipOpen`, started by `pollMediaOpens`).
+
+**Timing (mirrors the GIF rules).** `SlideshowController` gets `onClipLoaded(duration)` and answers the
+engine's end with `onClipEnded()`:
+- **Play Once** (default), slideshow running: the clip plays to its end, then the slideshow moves on —
+  even if that is shorter or longer than the interval.
+- **Loop**, slideshow running: the clip loops; at the first end at which `elapsedOnSlide >= interval`, the
+  slideshow moves on. It therefore always plays through at least once (a 40 s clip with a 5 s interval is
+  shown once in full, not cut at 5 s).
+- **Unknown length** (`duration <= 0`): the interval alone moves the slideshow on, like a still.
+- **Paused slideshow**: the clip is paused too (it holds its current frame), because the dock's play-pause
+  pauses the clip and the slideshow together. This is the one deliberate difference from an animated GIF,
+  which keeps looping while the slideshow is paused: a clip has a timeline and sound (a paused slideshow
+  must not play audio), and the picture viewer's play state should mean the same thing for both.
+  With Loop set, the clip loops whenever the slideshow is running, until the user steps or the interval
+  moves on.
+- Stepping (dock, bumpers, sticks, edge arrows), `i / N` and wrap-around treat pictures, GIFs and clips
+  alike; any step resets the timing and stops the clip.
+
+**Audio.** The clip's audio follows the screen's own volume and mute exactly like a video's (the same
+`ScreenState::volume` / `muted`, applied by the frame loop; the picture dock keeps the bottom-row speaker
+button and `Audio follow` works), so a muted screen or a muted clip in a multi-screen `Audio follow` setup
+stays silent. The engine starts muted and is unmuted when its first frame is on screen, so starting a clip
+never makes a noise before a picture is visible; a paused slideshow does not play audio at all. Opening a
+picture screen starts it unmuted, as a video screen does.
+
+**Network, vault and logs.** A clip on a share opens through `MediaEngine`'s usual network path (its own
+connection, counted in `netplay` so thumbnail work yields), is never prefetched (no lookahead for a clip),
+and a network failure opening one pauses the slideshow with `"Network error loading clip"` instead of
+failing through the whole share; a corrupt local clip is skipped like an unreadable picture. Vault
+clips (`.pvrv`) open like vault videos (the vault must be unlocked; locking closes the screen); every log
+line goes through `log::shown` / `VaultManager::forLog`, and the engine's own FFmpeg logging is already
+path-redacted.
 
 ---
 
@@ -206,6 +272,7 @@ All 8 EXIF orientations (`1` = normal, `2` = flip H, `3` = 180°, `4` = flip V, 
   - Never crashes or stalls the render loop.
   - **Opened directly from the browser**: keeps the user informed via a clear status notice (browser error banner or dock hint `"Cannot open picture"`), leaving any existing valid screen intact or closing an empty slot cleanly.
   - **Encountered during an active multi-picture slideshow**: logs a redacted warning (`log::shown`), skips past the bad file to the next readable picture in the folder, and shows a brief dock hint (`"Skipped unreadable picture"`). If *every* file in the folder fails (after trying up to `N` entries once), pauses the slideshow and shows `"Cannot open picture"`.
+  - **A `.webm` clip that will not open** follows the same rules: a corrupt local clip is skipped (`"Skipped an unreadable clip"`); a network failure is treated as a network error (`"Network error loading clip"`, slideshow paused) so it does not fail through every clip on the share. A still that was on the screen stays up.
 - **Network drop (`smb://`, `sftp://`, `dav://`)**:
   - The currently displayed texture stays visible on screen; if loading the next slide fails due to a network error, the slideshow pauses automatically (so it doesn't rapidly fail-skip all 500 SMB entries while offline) and displays `"Network error loading picture"` in the dock hint so the user can resume once connectivity returns.
 - **Vault & log privacy**:
@@ -246,7 +313,7 @@ Design for the next step: `shaders/video_sphere.frag` takes one `combinedImageSa
 ## 9. File Browser & ThumbnailCache Extensions
 
 - **`src/util/media_files.hpp`**:
-  - Adds `isPictureFile(ext)` (`.jpg`, `.jpeg`, `.png`, `.gif`, `.webp`, `.avif`, `.heic`, `.heif`), `isGifFile(ext)` (`.gif`), and `isVideoFile(ext)` (`isPlayableFile && !isAudioOnlyFile && !isPictureFile`).
+  - Adds `isPictureFile(ext)` (`.jpg`, `.jpeg`, `.png`, `.gif`, `.webp`, `.avif`, `.heic`, `.heif`), `isGifFile(ext)` (`.gif`), `isWebClipFile(ext)` (`.webm`; a slideshow clip, still an ordinary video), and `isVideoFile(ext)` (`isPlayableFile && !isAudioOnlyFile && !isPictureFile`).
   - Includes `isPictureFile(ext)` in `isPlayableFile(ext)` so local, vault, and remote (`smb://`, `sftp://`, `dav://`, `davs://`) directory listings include pictures automatically.
 - **`src/ui/thumbnail_cache.*`**:
   - Routes `isPictureFile` items in `extractThumbnailAndMeta` through `decodePicture` (`thumbWidth/Height`; for a network file the bytes are read through `readPictureBytes`, capped at 48 MiB) (`384 × 216` card RGBA, center-cropped `cover` fill with EXIF / `irot` / `imir` orientation applied so portrait phone photos are right-side-up on cards!).

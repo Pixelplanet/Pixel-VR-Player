@@ -159,12 +159,15 @@ mkdir -p "No Cues"
 cp "$MEDIA/long-nocues.mkv" "No Cues/no cues.mkv"
 when "Long Clips" "2017-01-01 09:00:00"
 
-# "Pictures": a JPEG, the same JPEG tagged EXIF orientation 6 (shown 240x320), a PNG and a 3-frame GIF (all 320x240 stored)
+# "Pictures": a JPEG, the same JPEG tagged EXIF orientation 6 (shown 240x320), a PNG, a 3-frame GIF and a
+# 2 s VP8 .webm clip with audio (all 320x240 stored). The clip is a slideshow item (video path) there.
 mkdir -p "Pictures"
 if [[ ! -s "$MEDIA/pic.jpg" ]]; then
   ffmpeg -v error -y -f lavfi -i "testsrc2=size=320x240:rate=1" -frames:v 1 -q:v 3 "$MEDIA/pic.jpg"
   ffmpeg -v error -y -f lavfi -i "testsrc2=size=320x240:rate=1" -frames:v 1 "$MEDIA/pic.png"
   ffmpeg -v error -y -f lavfi -i "testsrc2=size=320x240:rate=5" -frames:v 3 "$MEDIA/pic.gif"
+  ffmpeg -v error -y -f lavfi -i "testsrc2=size=320x240:rate=25" -f lavfi -i "sine=frequency=440:sample_rate=48000" \
+    -t 2 -c:v libvpx -b:v 300k -c:a libopus -b:a 32k -shortest "$MEDIA/pic.webm"
   python3 -I - "$MEDIA/pic.jpg" "$MEDIA/pic6.jpg" <<'PY'
 import struct, sys
 d = open(sys.argv[1], "rb").read()
@@ -178,6 +181,7 @@ cp "$MEDIA/pic.jpg" "Pictures/plain.jpg"
 cp "$MEDIA/pic6.jpg" "Pictures/turned (6).jpg"
 cp "$MEDIA/pic.png" "Pictures/shot.png"
 cp "$MEDIA/pic.gif" "Pictures/loop.gif"
+cp "$MEDIA/pic.webm" "Pictures/clip.webm"
 when "Pictures" "2017-02-01 09:00:00"
 when "No Cues" "2017-01-02 09:00:00"
 cp "$H264" "Thumb Change/change me.mp4"

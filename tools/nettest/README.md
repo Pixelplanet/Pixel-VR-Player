@@ -85,6 +85,11 @@ Each test derives its expectations by walking the served copy on disk, so adding
   files, ties A-Z (also reversed); expected orders come from the files on disk.
 - **play**: `MediaEngine` opens h264 / hevc / moov-at-end videos and the odd names over each protocol, reports
   size, duration and codec, decodes frames with a real picture and seeks to the middle (software decode).
+- **pictures**: the `Pictures` folder over each protocol: its JPEG (EXIF orientation 6), PNG and 3-frame GIF
+  are listed, decoded, turned and thumbnailed (upright size, no duration, the right cards); a `.webm` clip is
+  listed with them as a video row, joins the slideshow's list (`FolderMediaKind::PicturesAndClips`) but not the
+  pictures-only one, and opens through the video path a slideshow uses (320x240, 2 s, frames); a cancelled
+  picture read stops at once and the error text carries no name.
 - **download**: files (odd names, 210 characters) and a nested folder with a hidden file arrive byte for byte;
   a missing file fails cleanly; no `.part` left over.
 - **robust**: `openRemoteMedia` reads (straight and 46 random seeks) equal the file; unreachable servers and
