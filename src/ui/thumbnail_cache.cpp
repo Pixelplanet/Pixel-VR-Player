@@ -1019,7 +1019,9 @@ static bool loadMosaicFile(const std::string& base, bool vault, std::vector<uint
     meta.durationSec = hdr.durationSec;
     meta.projectionHint = hints.projection;
     meta.stereoHint = hints.stereo;
-    meta.ready = true;
+    // (A mosaic whose largest video's thumbnail was not known yet was saved with no size: its info is
+    // not ready, though the picture is.)
+    meta.ready = hdr.width > 0 && hdr.height > 0;
     rgba.assign(pixels.begin(), pixels.end());
     return true;
 }
@@ -2262,7 +2264,7 @@ void ThumbnailCache::handleRemoteFolder(const std::string& uri, long long mtime)
             if (info == netInfo_.end() || info->second.mtime != mtime) return;
             netItems_[uri].result = 2;
             remember(uri, std::move(rgba));
-            metaCache_[uri] = meta;
+            if (meta.ready) metaCache_[uri] = meta;
             return;
         }
     }
