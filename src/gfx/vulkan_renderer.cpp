@@ -3178,7 +3178,7 @@ void VulkanRenderer::pumpPictureUploads() {
             const uint32_t mips = u.reuseImage ? webTex_[slot].mipLevels : u.mips;
             if (target == VK_NULL_HANDLE) {  // (the slot was cleared while copying)
                 u.dataOwner.reset();
-                    u.dataPixels = nullptr;
+                u.dataPixels = nullptr;
                 continue;
             }
             if (u.cmd == VK_NULL_HANDLE) {
@@ -3275,10 +3275,10 @@ void VulkanRenderer::pumpPictureUploads() {
                 u.swapPending = !u.reuseImage;
             } else {
                 u.dataOwner.reset();
-                    u.dataPixels = nullptr;
+                u.dataPixels = nullptr;
             }
             u.dataOwner.reset();
-                    u.dataPixels = nullptr;
+            u.dataPixels = nullptr;
         }
     }
     picUploadFrameMs_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
