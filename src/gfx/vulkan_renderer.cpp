@@ -2900,14 +2900,15 @@ void VulkanRenderer::setFilmstrip(const Filmstrip& f) {
 void VulkanRenderer::releaseStripThumb(int cell) {
     if (cell < 0 || cell >= kFilmstripCells) return;
     CardThumbnail& t = stripThumbs_[cell];
-    if (t.view != VK_NULL_HANDLE) vkDestroyImageView(device_, t.view, nullptr);
-    if (t.image != VK_NULL_HANDLE) vkDestroyImage(device_, t.image, nullptr);
-    if (t.memory != VK_NULL_HANDLE) vkFreeMemory(device_, t.memory, nullptr);
+    // Retired like a picture texture: the previous frames may still be sampling the cell's image.
+    // The set goes with it (uploadThumbTexture allocates a fresh one), so nothing is freed in use.
+    if (t.image != VK_NULL_HANDLE || t.view != VK_NULL_HANDLE || t.memory != VK_NULL_HANDLE) {
+        retiredWeb_.push_back({t.image, t.memory, t.view, t.set});
+        t.set = VK_NULL_HANDLE;
+    }
     t.view = VK_NULL_HANDLE;
     t.image = VK_NULL_HANDLE;
     t.memory = VK_NULL_HANDLE;
-    // The descriptor set stays allocated (freed with the pool). It is only bound while ready, and
-    // uploadThumbTexture rewrites it with the next image's view.
     t.path.clear();
     t.ready = false;
 }

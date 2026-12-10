@@ -18,6 +18,7 @@
 #include "media/picture_decoder.hpp"
 #include "ui/thumbnail_cache.hpp"
 #include "util/media_files.hpp"
+#include "util/vr_names.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -1124,6 +1125,12 @@ static void testFilmstripAndSteps() {
           "other videos: the video playlist's group (.webm is a slideshow clip)");
     check(folderPlayKind("song.mp3") == FolderPlayKind::None && folderPlayKind("notes.txt") == FolderPlayKind::None,
           "audio and other files are offered no Play Folder");
+    check(vrNameIsImmersive("VR180_clip.mp4") && vrNameIsImmersive("tour_360.mp4") &&
+              vrNameIsImmersive("sphere_tour.mkv"),
+          "a 180/360 video name is recognised as VR (it gets no Play Folder)");
+    check(!vrNameIsImmersive("holiday.mp4") && !vrNameIsImmersive("IMG_1234.mp4") &&
+              !vrNameIsImmersive("SBS_movie.mkv"),
+          "a normal flat video name is not VR");
     const std::vector<std::string> vids = {"/f/a.mp4", "/f/b.mkv", "/f/c.webm"};
     check(nextFolderVideoIndex(vids, "/f/a.mp4") == 1 && nextFolderVideoIndex(vids, "/f/b.mkv") == 2,
           "a video playlist steps to the next video of the folder");
