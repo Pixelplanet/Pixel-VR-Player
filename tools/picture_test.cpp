@@ -9,7 +9,9 @@
 // WebP, a big JPEG) and `heif-enc` (HEIC, AVIF, tile grids); GIFs and EXIF / XMP blocks are written by
 // hand. A format whose tool is missing is reported as SKIP.
 
+#include "app/filmstrip.hpp"
 #include "app/folder_media.hpp"
+#include "app/picture_job.hpp"
 #include "app/slideshow.hpp"
 #include "app/vault_crypto.hpp"
 #include "media/media_engine.hpp"
@@ -25,6 +27,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <sstream>
 #include <thread>
 
@@ -1107,6 +1110,96 @@ static bool waitThumb(ThumbnailCache& c, const std::string& p, std::vector<uint8
     return false;
 }
 
+// "Play Folder" groups, the step queue (every press counts) and the filmstrip window (600+ items).
+static void testFilmstripAndSteps() {
+    std::printf("== Play Folder, step queue, filmstrip\n");
+    check(folderPlayKind("a.jpg") == FolderPlayKind::Pictures &&
+              folderPlayKind("b.PNG") == FolderPlayKind::Pictures &&
+              folderPlayKind("c.gif") == FolderPlayKind::Pictures &&
+              folderPlayKind("d.webm") == FolderPlayKind::Pictures,
+          "pictures, GIFs and .webm: the slideshow's group");
+    check(folderPlayKind("movie.mp4") == FolderPlayKind::Videos &&
+              folderPlayKind("show.mkv") == FolderPlayKind::Videos &&
+              folderPlayKind("clip.webm") == FolderPlayKind::Pictures,
+          "other videos: the video playlist's group (.webm is a slideshow clip)");
+    check(folderPlayKind("song.mp3") == FolderPlayKind::None && folderPlayKind("notes.txt") == FolderPlayKind::None,
+          "audio and other files are offered no Play Folder");
+
+    PictureStepQueue q;
+    q.push(1);
+    q.push(1);
+    q.push(1);
+    check(q.take() == 3 && q.empty(), "three forward presses go three items ahead, together");
+    q.push(-1);
+    q.push(-1);
+    check(q.take() == -2, "backward presses add up too");
+    q.push(1);
+    q.push(-1);
+    check(q.take() == 0, "opposite presses cancel (no move, no reload)");
+
+    SlideshowController s;
+    s.setFolder({"a", "b", "c", "d"}, 0, false);
+    check(s.step(3) == 3 && s.currentPath() == "d", "a queued +3 lands three items ahead");
+    check(s.step(2) == 1 && s.currentPath() == "b", "and wraps around the folder");
+
+    FilmstripModel m;
+    m.setCapacity(FilmstripModel::kDefaultCapacity); // (the dock has this many cells)
+    m.setState(600, 0);
+    check(m.offset() == 0 && m.visibleCount() == 9, "600 items: 9 cells drawn from the start");
+    m.setCurrent(300);
+    check(m.offset() == 296 && m.cellOf(300) == 4, "the current item is centred (300 -> offset 296, cell 4)");
+    check(m.itemAt(0) == 296 && m.itemAt(8) == 304, "only the visible items are in the window");
+    m.scrollBy(10);
+    check(m.offset() == 306 && m.cellOf(300) == -1, "scrolling slides the window without moving the current");
+    m.scrollBy(10000);
+    check(m.offset() == 591, "the window stops at the folder's end (600 - 9)");
+    m.scrollBy(-10000);
+    check(m.offset() == 0, "and at its start");
+    m.setCurrent(599);
+    check(m.offset() == 591 && m.cellOf(599) == 8, "the last item is centred as far as the end allows");
+    m.setCurrent(0);
+    check(m.offset() == 0 && m.cellOf(0) == 0, "the first item sits at the left");
+
+    FilmstripModel few;
+    few.setCapacity(9);
+    few.setState(5, 2);
+    check(few.offset() == 0 && few.visibleCount() == 5 && few.cellOf(2) == 2,
+          "fewer items than cells: no empty window, the whole folder shows");
+    few.scrollBy(3);
+    check(few.offset() == 0, "nothing to scroll then");
+    few.setState(0, 0);
+    check(few.visibleCount() == 0 && few.itemAt(0) == -1 && few.current() == -1, "an empty folder draws nothing");
+}
+
+// The frame thread never waits for a picture: asking for a decode returns at once, and the worker does
+// the work (this is the rule the Renderer upload path keeps on its side by retiring textures).
+static void testDecodeRequestReturns() {
+    std::printf("== frame thread never waits for a picture\n");
+    if (!haveTool("ffmpeg")) {
+        skip("non-blocking decode request (no ffmpeg CLI)");
+        return;
+    }
+    const std::string d = g_dir + "/nonblock";
+    fs::create_directories(d);
+    if (!run("cd " + d + " && ffmpeg -y -v error -f lavfi -i testsrc2=size=4000x3000 -frames:v 1 -q:v 3 big.jpg")) {
+        skip("non-blocking decode request (ffmpeg could not write the picture)");
+        return;
+    }
+    PictureDecodeOptions o;
+    o.maxDimension = 2560;  // a flat screen's size class
+    const auto t0 = std::chrono::steady_clock::now();
+    std::shared_ptr<PictureJob> job = startPictureDecode(d + "/big.jpg", o);
+    const double requestMs =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    check(job != nullptr, "startPictureDecode returns a job");
+    check(requestMs < 50.0, "it returns at once (the decode runs on its worker): " +
+                                std::to_string(static_cast<int>(requestMs + 0.5)) + " ms");
+    for (int i = 0; i < 1000 && !job->finished(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    check(job->finished() && job->ok && !job->result.frames.empty(), "the worker decodes the picture on its own");
+    check(job->result.width <= 2560 && job->result.height <= 2560 && job->result.width > 0,
+          "decoded within the screen's size class (never the full 4000 px)");
+}
+
 static void testThumbnails() {
     std::printf("== picture thumbnails\n");
     const std::string d = g_dir + "/thumb";
@@ -1194,7 +1287,9 @@ int main(int argc, char** argv) {
     testSlideshow();
     testSlideshowClips();
     testWebClips();
+    testFilmstripAndSteps();
     testFolderList();
+    testDecodeRequestReturns();
     testThumbnails();
     testVault();
     std::printf("\n%d checks, %d failed, %d skipped\n", checks, failures, skips);
