@@ -866,7 +866,9 @@ void App::updateFilmstrip(int slot) {
             if (entry != nullptr) {
                 thumbnailCache_.requestRemote(path, entry->size, entry->mtime, /*highPriority=*/true);
             } else {
-                have = false;
+                // No listing data: never start an unkeyed network read, but keep a thumbnail this cell
+                // already has (e.g. the browser was closed meanwhile).
+                have = renderer_.filmstripThumbnailReady(i, path);
             }
         } else {
             thumbnailCache_.request(path, /*highPriority=*/true);  // local or vault
@@ -886,6 +888,7 @@ void App::updateFilmstrip(int slot) {
 }
 
 void App::filmstripSelect(int slot, int cell) {
+    if (slot != filmstripSlot_) return;  // (the strip on show belongs to another screen)
     ScreenState& sc = screens_[slot];
     const int item = filmstrip_.itemAt(cell);
     if (item < 0) return;
