@@ -6,6 +6,8 @@
 #include "util/media_files.hpp"
 
 #include <algorithm>
+#include <cctype>
+#include <cstdlib>
 #include <chrono>
 #include <filesystem>
 
@@ -17,6 +19,31 @@ std::string parentFolderOf(const std::string& p) {
     const std::size_t s = p.find_last_of('/');
     if (s == std::string::npos) return {};
     return s == 0 ? std::string("/") : p.substr(0, s);
+}
+
+// File-name order with numbers compared by value ("2 x" before "10 x").
+bool naturalLess(const std::string& a, const std::string& b) {
+    size_t i = 0, j = 0;
+    while (i < a.size() && j < b.size()) {
+        if (std::isdigit(static_cast<unsigned char>(a[i])) && std::isdigit(static_cast<unsigned char>(b[j]))) {
+            size_t ie = i, je = j;
+            while (ie < a.size() && std::isdigit(static_cast<unsigned char>(a[ie]))) ++ie;
+            while (je < b.size() && std::isdigit(static_cast<unsigned char>(b[je]))) ++je;
+            const std::string na = a.substr(i, ie - i), nb = b.substr(j, je - j);
+            const unsigned long long va = std::strtoull(na.c_str(), nullptr, 10);
+            const unsigned long long vb = std::strtoull(nb.c_str(), nullptr, 10);
+            if (va != vb) return va < vb;
+            i = ie;
+            j = je;
+            continue;
+        }
+        const int ca = std::tolower(static_cast<unsigned char>(a[i]));
+        const int cb = std::tolower(static_cast<unsigned char>(b[j]));
+        if (ca != cb) return ca < cb;
+        ++i;
+        ++j;
+    }
+    return a.size() - i < b.size() - j;
 }
 
 std::string trimTrailingSlash(std::string s) {
@@ -84,6 +111,7 @@ std::vector<std::string> collectFolderMedia(const std::string& targetPath,
         std::vector<FileItem> files;
         const int mode = ((sortMode % 3) + 3) % 3;
         const bool rev = sortReversed;
+        const bool natural = kind == FolderMediaKind::Audio;
         std::error_code ec;
         for (const auto& it : std::filesystem::directory_iterator(
                  std::filesystem::path(dir), std::filesystem::directory_options::skip_permission_denied, ec)) {
@@ -104,9 +132,11 @@ std::vector<std::string> collectFolderMedia(const std::string& targetPath,
             files.push_back(std::move(f));
             if (files.size() >= 5000) break;
         }
-        std::stable_sort(files.begin(), files.end(), [mode, rev](const FileItem& a, const FileItem& b) {
+        std::stable_sort(files.begin(), files.end(), [mode, rev, natural](const FileItem& a, const FileItem& b) {
             if (mode == 1 && a.mtime != b.mtime) return rev ? a.mtime < b.mtime : a.mtime > b.mtime;
             if (mode == 2 && a.size != b.size) return rev ? a.size < b.size : a.size > b.size;
+            // (Music keeps the order it always had from the disk: numbers by value, "2 x" before "10 x".)
+            if (mode == 0 && natural) return rev ? naturalLess(b.name, a.name) : naturalLess(a.name, b.name);
             if (mode == 0 && rev) return b.name < a.name;
             return a.name < b.name;
         });
