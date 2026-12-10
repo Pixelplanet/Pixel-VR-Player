@@ -10,6 +10,8 @@
 
 #include "ui/browser.hpp"
 
+#include <atomic>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -39,5 +41,22 @@ inline std::vector<std::string> collectFolderMedia(const std::string& targetPath
     return collectFolderMedia(targetPath, kind, browser.sortMode(), browser.sortReversed(),
                               &browser.entries(), browser.currentLocation());
 }
+
+// The same listing on a worker thread, for opening a picture: a folder with hundreds of files (a share,
+// or a slow disk) is never scanned on the frame thread. The browser's entries are copied here (the frame
+// thread owns them); the worker only reads that copy. The thread is detached like a PictureJob's: a job
+// nobody waits for finishes on its own and frees what it holds.
+class FolderMediaJob {
+public:
+    std::atomic<bool> done{false};
+    std::vector<std::string> paths;  // valid once done
+    double elapsedMs = 0.0;           // what the listing took on the worker (PERF)
+    bool finished() const { return done.load(std::memory_order_acquire); }
+};
+
+std::shared_ptr<FolderMediaJob> startFolderMediaScan(const std::string& targetPath, FolderMediaKind kind,
+                                                     int sortMode, bool sortReversed,
+                                                     std::vector<Browser::Entry> browserEntries,
+                                                     std::string browserLocation);
 
 }  // namespace pixelvr

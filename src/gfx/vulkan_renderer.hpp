@@ -367,6 +367,22 @@ public:
         if (slot >= 0 && slot < kMaxVideoSlots) webSlots_[slot] = web;
     }
     void updateWebFrame(int slot, const uint8_t* rgba, int width, int height);
+    // A picture frame for a picture slot. `owner` keeps the pixels alive (the decode result), `pixels` is
+    // its RGBA (width * height * 4 bytes at least): nothing is copied here. The renderer copies it into a
+    // persistent staging buffer in bounded chunks over the next frames and copies it to the GPU without
+    // waiting for the device, so a 50 MB photo never stalls the frame loop. The picture on screen stays
+    // until the new one is complete; a frame that arrives while another uploads replaces it.
+    void requestPictureFrame(int slot, std::shared_ptr<const void> owner, const uint8_t* pixels, std::size_t bytes,
+                             int width, int height);
+    // CPU time and chunk count of the picture upload copies made since the last call (PERF), reset.
+    void takePictureUploadStats(double& cpuMs, int& chunks) {
+        cpuMs = picUploadCpuMs_;
+        chunks = picUploadChunks_;
+        picUploadCpuMs_ = 0.0;
+        picUploadChunks_ = 0;
+    }
+    // CPU time the last frame's picture upload pump took (the slow-frame log).
+    double pictureUploadFrameMs() const { return picUploadFrameMs_; }
     // Picture screens: a slot that shows a still / animated picture instead of video. It rides on the web
     // screen path (an RGBA texture uploaded when it changes) but is shaped like a video screen (the
     // picture's own aspect at the usual height), drawn edge to edge without the page card's rounded
@@ -1666,6 +1682,57 @@ private:
         bool initialized = false;  // image has been written once (layout is shader-read)
     };
     WebTexture webTex_[kMaxVideoSlots];
+    // An asynchronous picture upload (see requestPictureFrame): host copy in bounded chunks, then one
+    // submitted GPU copy whose fence is polled, never waited on. `next` is the newest frame asked for.
+    struct PictureUpload {
+        std::shared_ptr<const void> nextOwner;  // keeps the pixels below alive
+        const uint8_t* nextPixels = nullptr;
+        std::size_t nextBytes = 0;
+        int nextW = 0, nextH = 0;
+        std::shared_ptr<const void> dataOwner;  // being copied into staging
+        const uint8_t* dataPixels = nullptr;
+        int width = 0, height = 0;
+        std::size_t copied = 0;
+        bool copying = false;
+        bool inFlight = false;   // the GPU copy is submitted; its fence is polled
+        bool swapPending = false;
+        bool reuseImage = false;  // same size as the picture on show: copy into that image
+        bool discard = false;     // the slot was cleared meanwhile: do not swap the built image in
+        VkCommandBuffer cmd = VK_NULL_HANDLE;
+        VkFence fence = VK_NULL_HANDLE;
+        VkBuffer staging = VK_NULL_HANDLE;
+        VkDeviceMemory stagingMem = VK_NULL_HANDLE;
+        void* stagingPtr = nullptr;
+        VkDeviceSize stagingCap = 0;
+        // The image being built (its own view and descriptor set, so the old one keeps drawing).
+        VkImage image = VK_NULL_HANDLE;
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        VkImageView view = VK_NULL_HANDLE;
+        VkDescriptorSet set = VK_NULL_HANDLE;
+        uint32_t mips = 1;
+        int imageW = 0, imageH = 0;  // the built image's size
+    };
+    PictureUpload picUpload_[kMaxVideoSlots];
+    // GPU resources that may still be sampled by in-flight frames: freed a few frames later, never by
+    // idling the device on the frame thread.
+    struct RetiredTexture {
+        VkImage image = VK_NULL_HANDLE;
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        VkImageView view = VK_NULL_HANDLE;
+        VkDescriptorSet set = VK_NULL_HANDLE;
+        VkBuffer staging = VK_NULL_HANDLE;
+        VkDeviceMemory stagingMem = VK_NULL_HANDLE;
+        uint64_t freeAfter = 0;
+    };
+    std::vector<RetiredTexture> retiredTextures_;
+    uint64_t framesRendered_ = 0;  // frames begun (retirement counts against this)
+    double picUploadCpuMs_ = 0.0;
+    double picUploadFrameMs_ = 0.0;
+    int picUploadChunks_ = 0;
+    void pumpPictureUploads();       // once per frame, before drawing
+    void collectRetiredTextures();   // frees what is surely no longer in flight
+    void retireWebTexture(int slot, uint64_t afterFrames);
+    bool createWebImage(WebTexture& t, int width, int height);  // image + view + descriptor set (no staging)
     bool webSlots_[kMaxVideoSlots] = {};
     bool pictureSlots_[kMaxVideoSlots] = {};  // (also set in webSlots_: they share the texture path)
     PictureDock pictureDock_;

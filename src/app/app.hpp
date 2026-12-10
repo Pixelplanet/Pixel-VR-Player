@@ -17,6 +17,7 @@
 
 #include "ui/settings_menu.hpp"
 #include "ui/laser_focus.hpp"
+#include "app/folder_media.hpp"
 #include "app/playback_memory.hpp"
 #include "app/browser_host.hpp"
 #include "app/chromium_installer.hpp"
@@ -591,6 +592,10 @@ private:
         // The videos of the folder this file was opened from, in the file browser's order: a bumper tap
         // steps to the previous / next one. Memory only; emptied when the screen closes.
         std::vector<std::string> folderVideos;
+        // "Play Folder" (a video playlist): the folder's videos listed above, this file one of them,
+        // and the next one starts by itself when one ends. A plain single-video open clears it.
+        bool videoPlaylist = false;
+        std::shared_ptr<FolderMediaJob> videoPlaylistJob;  // the folder listing on its worker thread
         // Stalled stream: neither a new frame nor a moving clock for a while although it plays.
         uint64_t stallFrames = 0;
         double stallPos = -1.0;
@@ -606,6 +611,13 @@ private:
         // Picture screen (open = true, web = false, engine closed): see app_picture.cpp.
         bool picture = false;
         SlideshowController show;                 // the folder's pictures, the current one, the timing
+        // The folder listing runs on a worker thread (startFolderMediaScan): the screen starts with just
+        // the picture that was opened and gets the folder (and its arrows) when the list arrives.
+        std::shared_ptr<FolderMediaJob> picListJob;
+        uint64_t picListSerial = 0;               // the listing this screen is waiting for
+        int picStepPending = 0;                   // step presses made before the folder was known
+        bool picLoadWanted = false;               // a step wants the current slide decoded (after a settle)
+        std::chrono::steady_clock::time_point picStepAt{};
         std::shared_ptr<PictureJob> picJob;       // a decode / turn in flight (current picture)
         std::shared_ptr<PictureJob> picNextJob;   // the next picture, decoded ahead while a slideshow plays
         std::shared_ptr<DecodedPicture> pic;      // the picture on show (all frames of a GIF)
@@ -759,6 +771,13 @@ private:
     // Bumper taps on a flat video (no skip pill): previous (-1) / next (+1) episode of a Plex / Jellyfin
     // show, or the previous / next video of the folder. False when a tap means nothing there.
     bool stepVideo(int slot, int dir);
+    // "Play Folder" for a normal (flat) video: the folder's videos in the browser's order, this one first;
+    // when a video ends the next one starts (stepVideo's Previous / Next keep working on the same list).
+    void openVideoPlaylist(const std::string& path);
+    bool advanceVideoPlaylist(int slot);
+    // The file browser's "Play Folder" row: pictures / GIFs / .webm -> the picture slideshow, a flat
+    // video -> a video playlist on that screen.
+    void playFolder(const std::string& path);
     // What that tap does right now, for the button label ("" = nothing).
     std::string bumperTapText(int dir);
     // The skip pill's text for a screen ("Skip Intro" / "Skip Credits"), or "".
@@ -772,7 +791,9 @@ private:
     void closePicture(int slot);                  // frees everything of a picture screen (closeMedia calls it)
     void updatePictures(float dt);                // every frame: finished decodes, slideshow timing, GIF frames
     void startPictureLoad(int slot);              // decode the slideshow's current picture
-    void pictureStep(int slot, int dir);          // previous (-1) / next (+1), wrapping
+    void pictureStep(int slot, int dir);          // previous (-1) / next (+1), wrapping; never dropped
+    void applyPictureStep(int slot, int delta);   // moves the folder index by `delta`, one decode after a settle
+    void pictureFolderListed(int slot);           // the worker's folder listing arrived: relist, apply queued steps
     void pictureToggleSlideshow(int slot);
     void pictureTurn(int slot, int quarterTurnsCw);
     void pictureShowLoaded(int slot);             // hands the decoded picture to the renderer
@@ -834,7 +855,8 @@ private:
     ScrubPreview scrubPreview_;  // timeline hover keyframe preview (selected screen)
     // `fromQueue`: the music queue picked this track (it starts from the top,
     // keeps the queue, and leaves open menus alone).
-    void loadMedia(const std::string& path, int slot = -1, bool fromQueue = false);
+    // keepPlaylist: a step inside / the advance of a Play Folder playlist (a plain open ends it).
+    void loadMedia(const std::string& path, int slot = -1, bool fromQueue = false, bool keepPlaylist = false);
     void cancelPendingOpen(int slot, bool wait = false);  // wait: join even a stuck open (exit only)
     bool startingDeferredLoad_ = false;  // the UI part of loadMedia already ran when it was requested
     // Skip Intro / Credits with a TAP on the right bumper: counted on release, and only when the
@@ -877,6 +899,11 @@ private:
     double perfFeedMs_ = 0.0;
     double perfFrameMs_ = 0.0;
     double perfViewCpuMs_ = 0.0;
+    double perfPictureMs_ = 0.0;   // time in updatePictures (decode hand-off, folder lists, steps)
+    double perfOpensMs_ = 0.0;     // time in pollMediaOpens
+    int picDecodeCount_ = 0;       // pictures shown since start (PERF)
+    double picDecodeLastMs_ = 0.0; // the last one, request to on-screen request
+    double picListLastMs_ = 0.0;   // the last folder listing, worker time
     uint64_t perfLastLate_ = 0;
     uint64_t perfLastWaits_ = 0;
     void playQueueTrack(int slot, int index);

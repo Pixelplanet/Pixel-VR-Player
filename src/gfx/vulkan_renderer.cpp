@@ -1179,7 +1179,19 @@ VulkanRenderer::~VulkanRenderer() {
         for (int slot = 0; slot < kMaxVideoSlots; ++slot) {
             releaseWebTexture(slot);
             webTex_[slot].set = VK_NULL_HANDLE;  // freed with the pool
+            // A picture upload still in flight or waiting goes too.
+            PictureUpload& u = picUpload_[slot];
+            if (u.staging != VK_NULL_HANDLE) vkDestroyBuffer(device_, u.staging, nullptr);
+            if (u.stagingMem != VK_NULL_HANDLE) vkFreeMemory(device_, u.stagingMem, nullptr);
+            if (u.view != VK_NULL_HANDLE) vkDestroyImageView(device_, u.view, nullptr);
+            if (u.image != VK_NULL_HANDLE) vkDestroyImage(device_, u.image, nullptr);
+            if (u.memory != VK_NULL_HANDLE) vkFreeMemory(device_, u.memory, nullptr);
+            if (u.fence != VK_NULL_HANDLE) vkDestroyFence(device_, u.fence, nullptr);
+            u = PictureUpload{};
         }
+        for (RetiredTexture& r : retiredTextures_) r.freeAfter = 0;
+        framesRendered_ = 0;
+        collectRetiredTextures();
         releaseThumbSlot(kScrubThumbSlot);
         for (int s = 0; s < kMaxVideoSlots; ++s) releaseThumbSlot(kSubPicThumbSlot + s);
         if (thumbPipeline_ != VK_NULL_HANDLE)
@@ -2828,12 +2840,435 @@ void VulkanRenderer::setPictureDock(const PictureDock& d) {
     g_pictureDockPills = d.active;
 }
 
+// World-space picture uploads: frames are retired a few frames after they stop being drawn, so the frame
+// thread never has to idle the device to free a texture.
+static constexpr uint64_t kTextureRetireFrames = 8;
+// Host copy per frame per slot: about 3 ms on the headset's CPU for a 50 MB photo spread over ~13 frames,
+// so a big picture never holds the frame loop.
+static constexpr std::size_t kPictureCopyChunkBytes = 4u << 20;
+
+void VulkanRenderer::retireWebTexture(int slot, uint64_t afterFrames) {
+    WebTexture& t = webTex_[slot];
+    if (t.image == VK_NULL_HANDLE && t.view == VK_NULL_HANDLE && t.staging == VK_NULL_HANDLE &&
+        t.set == VK_NULL_HANDLE) {
+        t.width = t.height = 0;
+        t.initialized = false;
+        return;
+    }
+    RetiredTexture r;
+    r.image = t.image;
+    r.memory = t.memory;
+    r.view = t.view;
+    r.set = t.set;
+    r.staging = t.staging;
+    r.stagingMem = t.stagingMemory;
+    r.freeAfter = framesRendered_ + afterFrames;
+    retiredTextures_.push_back(r);
+    t.image = VK_NULL_HANDLE;
+    t.memory = VK_NULL_HANDLE;
+    t.view = VK_NULL_HANDLE;
+    t.set = VK_NULL_HANDLE;
+    t.staging = VK_NULL_HANDLE;
+    t.stagingMemory = VK_NULL_HANDLE;
+    t.stagingPtr = nullptr;
+    t.width = t.height = 0;
+    t.initialized = false;
+}
+
+void VulkanRenderer::collectRetiredTextures() {
+    if (device_ == VK_NULL_HANDLE) {
+        retiredTextures_.clear();
+        return;
+    }
+    for (auto it = retiredTextures_.begin(); it != retiredTextures_.end();) {
+        if (it->freeAfter > framesRendered_) {
+            ++it;
+            continue;
+        }
+        if (it->view != VK_NULL_HANDLE) vkDestroyImageView(device_, it->view, nullptr);
+        if (it->image != VK_NULL_HANDLE) vkDestroyImage(device_, it->image, nullptr);
+        if (it->memory != VK_NULL_HANDLE) vkFreeMemory(device_, it->memory, nullptr);
+        if (it->set != VK_NULL_HANDLE && textPool_ != VK_NULL_HANDLE) {
+            vkFreeDescriptorSets(device_, textPool_, 1, &it->set);
+        }
+        if (it->staging != VK_NULL_HANDLE) vkDestroyBuffer(device_, it->staging, nullptr);
+        if (it->stagingMem != VK_NULL_HANDLE) vkFreeMemory(device_, it->stagingMem, nullptr);
+        it = retiredTextures_.erase(it);
+    }
+}
+
+bool VulkanRenderer::createWebImage(WebTexture& t, int width, int height) {
+    VkMemoryRequirements req{};
+    t.mipLevels = 1;
+    for (int d = std::max(width, height); d > 1; d >>= 1) ++t.mipLevels;
+    VkImageCreateInfo ii{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    ii.imageType = VK_IMAGE_TYPE_2D;
+    ii.format = VK_FORMAT_R8G8B8A8_UNORM;
+    ii.extent = {static_cast<uint32_t>(width), static_cast<uint32_t>(height), 1};
+    ii.mipLevels = t.mipLevels;
+    ii.arrayLayers = 1;
+    ii.samples = VK_SAMPLE_COUNT_1_BIT;
+    ii.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ii.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    if (vkCreateImage(device_, &ii, nullptr, &t.image) != VK_SUCCESS) return false;
+    vkGetImageMemoryRequirements(device_, t.image, &req);
+    VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    alloc.allocationSize = req.size;
+    alloc.memoryTypeIndex = findMemoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (vkAllocateMemory(device_, &alloc, nullptr, &t.memory) != VK_SUCCESS) {
+        vkDestroyImage(device_, t.image, nullptr);
+        t.image = VK_NULL_HANDLE;
+        return false;
+    }
+    vkBindImageMemory(device_, t.image, t.memory, 0);
+    VkImageViewCreateInfo iv{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    iv.image = t.image;
+    iv.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    iv.format = VK_FORMAT_R8G8B8A8_UNORM;
+    iv.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, t.mipLevels, 0, 1};
+    if (vkCreateImageView(device_, &iv, nullptr, &t.view) != VK_SUCCESS) {
+        vkDestroyImage(device_, t.image, nullptr);
+        vkFreeMemory(device_, t.memory, nullptr);
+        t.image = VK_NULL_HANDLE;
+        t.memory = VK_NULL_HANDLE;
+        return false;
+    }
+    // Its own descriptor set: the one of the picture on show keeps pointing at the old image until the
+    // new one is complete (a set in use must not be rewritten).
+    VkDescriptorSetAllocateInfo da{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    da.descriptorPool = textPool_;
+    da.descriptorSetCount = 1;
+    da.pSetLayouts = &textSetLayout_;
+    if (vkAllocateDescriptorSets(device_, &da, &t.set) != VK_SUCCESS) {
+        vkDestroyImageView(device_, t.view, nullptr);
+        vkDestroyImage(device_, t.image, nullptr);
+        vkFreeMemory(device_, t.memory, nullptr);
+        t.view = VK_NULL_HANDLE;
+        t.image = VK_NULL_HANDLE;
+        t.memory = VK_NULL_HANDLE;
+        return false;
+    }
+    VkDescriptorImageInfo dii{};
+    dii.sampler = sampler_;
+    dii.imageView = t.view;
+    dii.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    VkWriteDescriptorSet wr{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    wr.dstSet = t.set;
+    wr.dstBinding = 0;
+    wr.descriptorCount = 1;
+    wr.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    wr.pImageInfo = &dii;
+    vkUpdateDescriptorSets(device_, 1, &wr, 0, nullptr);
+    t.width = width;
+    t.height = height;
+    return true;
+}
+
+void VulkanRenderer::requestPictureFrame(int slot, std::shared_ptr<const void> owner, const uint8_t* pixels,
+                                         std::size_t bytes, int width, int height) {
+    if (slot < 0 || slot >= kMaxVideoSlots || !pixels || width <= 0 || height <= 0 || device_ == VK_NULL_HANDLE ||
+        textPool_ == VK_NULL_HANDLE || textSetLayout_ == VK_NULL_HANDLE) {
+        return;
+    }
+    if (bytes < static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 4) return;
+    PictureUpload& u = picUpload_[slot];
+    u.nextOwner = std::move(owner);
+    u.nextPixels = pixels;
+    u.nextBytes = bytes;
+    u.nextW = width;
+    u.nextH = height;
+    u.discard = false;
+    if (u.copying) {  // replace what is still being copied in: the newest frame only
+        u.copying = false;
+        u.copied = 0;
+        u.dataOwner.reset();
+        u.dataPixels = nullptr;
+    }
+}
+
+void VulkanRenderer::pumpPictureUploads() {
+    if (device_ == VK_NULL_HANDLE || textPool_ == VK_NULL_HANDLE) return;
+    const auto t0 = std::chrono::steady_clock::now();
+    collectRetiredTextures();
+    for (int slot = 0; slot < kMaxVideoSlots; ++slot) {
+        PictureUpload& u = picUpload_[slot];
+        // 1. A submitted GPU copy: poll its fence; never wait.
+        if (u.inFlight && vkGetFenceStatus(device_, u.fence) == VK_SUCCESS) {
+            vkResetFences(device_, 1, &u.fence);
+            u.inFlight = false;
+            if (u.swapPending) {
+                u.swapPending = false;
+                if (u.discard || !pictureSlots_[slot]) {
+                    RetiredTexture r;
+                    r.image = u.image;
+                    r.memory = u.memory;
+                    r.view = u.view;
+                    r.set = u.set;
+                    r.freeAfter = framesRendered_ + kTextureRetireFrames;
+                    retiredTextures_.push_back(r);
+                } else {
+                    retireWebTexture(slot, kTextureRetireFrames);
+                    WebTexture& t = webTex_[slot];
+                    t.image = u.image;
+                    t.memory = u.memory;
+                    t.view = u.view;
+                    t.set = u.set;
+                    t.mipLevels = u.mips;
+                    t.width = u.width;
+                    t.height = u.height;
+                    t.initialized = true;
+                    ++frameSerial_[slot];  // the screen's layer copies the new picture
+                }
+                u.image = VK_NULL_HANDLE;
+                u.memory = VK_NULL_HANDLE;
+                u.view = VK_NULL_HANDLE;
+                u.set = VK_NULL_HANDLE;
+            } else if (u.reuseImage) {
+                ++frameSerial_[slot];  // the picture on show changed in place
+            }
+        }
+        if (u.inFlight) continue;  // this slot's upload finishes on its own
+
+        // 2. Start the newest request.
+        if (!u.copying && u.nextPixels != nullptr) {
+            const VkDeviceSize sz = static_cast<VkDeviceSize>(u.nextW) * static_cast<VkDeviceSize>(u.nextH) * 4;
+            u.dataOwner = std::move(u.nextOwner);
+            u.dataPixels = u.nextPixels;
+            u.nextOwner.reset();
+            u.nextPixels = nullptr;
+            u.nextBytes = 0;
+            u.width = u.nextW;
+            u.height = u.nextH;
+            u.copied = 0;
+            WebTexture& t = webTex_[slot];
+            u.reuseImage = !u.discard && t.initialized && t.image != VK_NULL_HANDLE && t.set != VK_NULL_HANDLE &&
+                           t.width == u.width && t.height == u.height;
+            if (!u.reuseImage) {
+                if (u.image != VK_NULL_HANDLE && (u.imageW != u.width || u.imageH != u.height)) {
+                    // An earlier request's image that was never submitted: it can go now.
+                    RetiredTexture r;
+                    r.image = u.image;
+                    r.memory = u.memory;
+                    r.view = u.view;
+                    r.set = u.set;
+                    r.freeAfter = framesRendered_;
+                    retiredTextures_.push_back(r);
+                    u.image = VK_NULL_HANDLE;
+                    u.memory = VK_NULL_HANDLE;
+                    u.view = VK_NULL_HANDLE;
+                    u.set = VK_NULL_HANDLE;
+                }
+                if (u.image == VK_NULL_HANDLE) {
+                    WebTexture pending;
+                    if (!createWebImage(pending, u.width, u.height)) {
+                        u.dataOwner.reset();
+                        u.dataPixels = nullptr;
+                        u.width = u.height = 0;
+                        continue;
+                    }
+                    u.image = pending.image;
+                    u.memory = pending.memory;
+                    u.view = pending.view;
+                    u.set = pending.set;
+                    u.mips = pending.mipLevels;
+                    u.imageW = u.width;
+                    u.imageH = u.height;
+                }
+            }
+            if (u.staging == VK_NULL_HANDLE || u.stagingCap < sz) {
+                if (u.staging != VK_NULL_HANDLE) vkDestroyBuffer(device_, u.staging, nullptr);
+                if (u.stagingMem != VK_NULL_HANDLE) vkFreeMemory(device_, u.stagingMem, nullptr);
+                u.staging = VK_NULL_HANDLE;
+                u.stagingMem = VK_NULL_HANDLE;
+                u.stagingPtr = nullptr;
+                VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+                bi.size = sz;
+                bi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+                bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+                if (vkCreateBuffer(device_, &bi, nullptr, &u.staging) != VK_SUCCESS) {
+                    u.staging = VK_NULL_HANDLE;
+                    u.dataOwner.reset();
+                    u.dataPixels = nullptr;
+                    continue;
+                }
+                VkMemoryRequirements req{};
+                vkGetBufferMemoryRequirements(device_, u.staging, &req);
+                VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+                alloc.allocationSize = req.size;
+                alloc.memoryTypeIndex = findMemoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                                                               VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+                if (vkAllocateMemory(device_, &alloc, nullptr, &u.stagingMem) != VK_SUCCESS ||
+                    vkBindBufferMemory(device_, u.staging, u.stagingMem, 0) != VK_SUCCESS ||
+                    vkMapMemory(device_, u.stagingMem, 0, sz, 0, &u.stagingPtr) != VK_SUCCESS) {
+                    if (u.stagingMem != VK_NULL_HANDLE) vkFreeMemory(device_, u.stagingMem, nullptr);
+                    vkDestroyBuffer(device_, u.staging, nullptr);
+                    u.staging = VK_NULL_HANDLE;
+                    u.stagingMem = VK_NULL_HANDLE;
+                    u.stagingPtr = nullptr;
+                    u.dataOwner.reset();
+                    u.dataPixels = nullptr;
+                    continue;
+                }
+                u.stagingCap = sz;
+            }
+            u.copying = true;
+        }
+
+        // 3. Copy one bounded chunk of the host pixels into the staging buffer.
+        if (u.copying && u.dataPixels != nullptr) {
+            const VkDeviceSize sz = static_cast<VkDeviceSize>(u.width) * static_cast<VkDeviceSize>(u.height) * 4;
+            const VkDeviceSize left = sz > u.copied ? sz - u.copied : 0;
+            const VkDeviceSize n = std::min<VkDeviceSize>(static_cast<VkDeviceSize>(kPictureCopyChunkBytes), left);
+            if (n > 0) {
+                std::memcpy(static_cast<uint8_t*>(u.stagingPtr) + u.copied, u.dataPixels + u.copied,
+                            static_cast<std::size_t>(n));
+                u.copied += n;
+                ++picUploadChunks_;
+            }
+            if (u.copied < sz) continue;  // more chunks on the next frames
+            u.copying = false;
+
+            // 4. Submit the copy once: barriers, mip chain, ready for sampling. No wait.
+            const VkImage target = u.reuseImage ? webTex_[slot].image : u.image;
+            const uint32_t mips = u.reuseImage ? webTex_[slot].mipLevels : u.mips;
+            if (target == VK_NULL_HANDLE) {  // (the slot was cleared while copying)
+                u.dataOwner.reset();
+                    u.dataPixels = nullptr;
+                continue;
+            }
+            if (u.cmd == VK_NULL_HANDLE) {
+                VkCommandBufferAllocateInfo ca{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+                ca.commandPool = commandPool_;
+                ca.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+                ca.commandBufferCount = 1;
+                if (vkAllocateCommandBuffers(device_, &ca, &u.cmd) != VK_SUCCESS) {
+                    u.dataOwner.reset();
+                    u.dataPixels = nullptr;
+                    continue;
+                }
+            }
+            if (u.fence == VK_NULL_HANDLE) {
+                VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+                if (vkCreateFence(device_, &fi, nullptr, &u.fence) != VK_SUCCESS) {
+                    u.dataOwner.reset();
+                    u.dataPixels = nullptr;
+                    continue;
+                }
+            }
+            vkResetCommandBuffer(u.cmd, 0);
+            VkCommandBufferBeginInfo cb{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+            cb.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+            vkBeginCommandBuffer(u.cmd, &cb);
+            VkImageMemoryBarrier toDst{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+            toDst.oldLayout = (u.reuseImage && webTex_[slot].initialized) ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+                                                                         : VK_IMAGE_LAYOUT_UNDEFINED;
+            toDst.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            toDst.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            toDst.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            toDst.image = target;
+            toDst.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, mips, 0, 1};
+            toDst.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            toDst.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            vkCmdPipelineBarrier(u.cmd, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0,
+                                 nullptr, 0, nullptr, 1, &toDst);
+            VkBufferImageCopy region{};
+            region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            region.imageExtent = {static_cast<uint32_t>(u.width), static_cast<uint32_t>(u.height), 1};
+            vkCmdCopyBufferToImage(u.cmd, u.staging, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+            int32_t mw = u.width, mh = u.height;
+            for (uint32_t level = 1; level < mips; ++level) {
+                VkImageMemoryBarrier src{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+                src.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                src.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+                src.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                src.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                src.image = target;
+                src.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, level - 1, 1, 0, 1};
+                src.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                src.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+                vkCmdPipelineBarrier(u.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0,
+                                     nullptr, 0, nullptr, 1, &src);
+                const int32_t nw = mw > 1 ? mw / 2 : 1;
+                const int32_t nh = mh > 1 ? mh / 2 : 1;
+                VkImageBlit blit{};
+                blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level - 1, 0, 1};
+                blit.srcOffsets[1] = {mw, mh, 1};
+                blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, 0, 1};
+                blit.dstOffsets[1] = {nw, nh, 1};
+                vkCmdBlitImage(u.cmd, target, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, target,
+                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
+                mw = nw;
+                mh = nh;
+            }
+            // Levels 0..n-2 are TRANSFER_SRC, the last one TRANSFER_DST: both to shader-read.
+            VkImageMemoryBarrier toRead[2]{};
+            int nRead = 0;
+            if (mips > 1) {
+                toRead[nRead].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+                toRead[nRead].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, mips - 1, 0, 1};
+                ++nRead;
+            }
+            toRead[nRead].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            toRead[nRead].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, mips - 1, 1, 0, 1};
+            ++nRead;
+            for (int i = 0; i < nRead; ++i) {
+                toRead[i].newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                toRead[i].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                toRead[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                toRead[i].image = target;
+                toRead[i].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT;
+                toRead[i].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            }
+            vkCmdPipelineBarrier(u.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0,
+                                 nullptr, 0, nullptr, nRead, toRead);
+            vkEndCommandBuffer(u.cmd);
+            VkSubmitInfo su{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+            su.commandBufferCount = 1;
+            su.pCommandBuffers = &u.cmd;
+            if (vkQueueSubmit(queue_, 1, &su, u.fence) == VK_SUCCESS) {
+                u.inFlight = true;
+                u.swapPending = !u.reuseImage;
+            } else {
+                u.dataOwner.reset();
+                    u.dataPixels = nullptr;
+            }
+            u.dataOwner.reset();
+                    u.dataPixels = nullptr;
+        }
+    }
+    picUploadFrameMs_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    picUploadCpuMs_ += picUploadFrameMs_;
+}
+
 void VulkanRenderer::releasePictureTexture(int slot) {
     if (slot < 0 || slot >= kMaxVideoSlots || device_ == VK_NULL_HANDLE) return;
-    WebTexture& t = webTex_[slot];
-    if (t.image == VK_NULL_HANDLE && t.view == VK_NULL_HANDLE && t.staging == VK_NULL_HANDLE) return;
-    vkDeviceWaitIdle(device_);
-    releaseWebTexture(slot);  // (the descriptor set stays: it is written again by updateWebFrame)
+    PictureUpload& u = picUpload_[slot];
+    u.nextOwner.reset();
+    u.nextPixels = nullptr;
+    u.nextBytes = 0;
+    u.dataOwner.reset();
+    u.dataPixels = nullptr;
+    u.copying = false;
+    u.copied = 0;
+    u.discard = u.inFlight;  // a copy already on the GPU is not swapped in
+    if (!u.inFlight) {
+        if (u.image != VK_NULL_HANDLE || u.view != VK_NULL_HANDLE) {
+            RetiredTexture r;
+            r.image = u.image;
+            r.memory = u.memory;
+            r.view = u.view;
+            r.set = u.set;
+            r.freeAfter = framesRendered_;  // never submitted: safe at once
+            retiredTextures_.push_back(r);
+            u.image = VK_NULL_HANDLE;
+                    u.memory = VK_NULL_HANDLE;
+            u.view = VK_NULL_HANDLE;
+            u.set = VK_NULL_HANDLE;
+        }
+    }
+    retireWebTexture(slot, kTextureRetireFrames);  // (in-flight frames may still sample it)
 }
 
 void VulkanRenderer::setPictureSlot(int slot, bool on) {
@@ -2842,9 +3277,9 @@ void VulkanRenderer::setPictureSlot(int slot, bool on) {
     pictureSlots_[slot] = on;
     webSlots_[slot] = on;  // (the web texture path draws it)
     if (!on && device_ != VK_NULL_HANDLE) {
-        // A picture can be 4096 px wide: its texture and staging memory go back now (the screen is gone).
-        vkDeviceWaitIdle(device_);
-        releaseWebTexture(slot);
+        // Retired a few frames later: a picture can be 2048 px wide, and the frame thread does not idle
+        // the device for it (in-flight frames may still sample it).
+        releasePictureTexture(slot);
     }
 }
 
@@ -4519,6 +4954,11 @@ bool VulkanRenderer::initText() {
 
 void VulkanRenderer::renderView(uint32_t viewIndex, uint32_t imageIndex,
                                 const XrView& view, const ViewSwapchain& swapchain) {
+    // Picture uploads advance here, before anything is drawn: a bounded host copy / one polled fence.
+    if (viewIndex == 0) {
+        ++framesRendered_;
+        pumpPictureUploads();
+    }
     // Adaptive resolution: draw only the sub-rect XrContext submits this frame.
     eyeRenderW_ = swapchain.renderWidth > 0 ? swapchain.renderWidth : swapchain.width;
     eyeRenderH_ = swapchain.renderHeight > 0 ? swapchain.renderHeight : swapchain.height;

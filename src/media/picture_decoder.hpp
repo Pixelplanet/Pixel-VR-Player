@@ -53,6 +53,10 @@ struct DecodedPicture {
 
 struct PictureDecodeOptions {
     int maxDimension = 4096;          // a still fits within maxDimension x maxDimension (never enlarged)
+    // A still's target width and height are rounded DOWN to a multiple of this (never up, never below
+    // this), so pictures of the same camera / folder share one texture size and the renderer can reuse
+    // its image instead of rebuilding one per photo. 1 = exact (tests, thumbnails).
+    int sizeQuantum = 1;
     int maxAnimatedDimension = 2048;  // an animated picture's per-side limit (before the memory budget)
     std::size_t maxAnimatedBytes = 128ull << 20;  // all frames of an animation together
     int maxAnimatedFrames = 240;

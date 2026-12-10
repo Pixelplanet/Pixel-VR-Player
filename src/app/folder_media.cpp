@@ -10,6 +10,8 @@
 #include <cstdlib>
 #include <chrono>
 #include <filesystem>
+#include <thread>
+#include <utility>
 
 namespace pixelvr {
 
@@ -155,6 +157,21 @@ std::vector<std::string> collectFolderMedia(const std::string& targetPath,
 
     if (std::find(out.begin(), out.end(), targetPath) == out.end()) out.clear();
     return out;
+}
+
+std::shared_ptr<FolderMediaJob> startFolderMediaScan(const std::string& targetPath, FolderMediaKind kind,
+                                                     int sortMode, bool sortReversed,
+                                                     std::vector<Browser::Entry> browserEntries,
+                                                     std::string browserLocation) {
+    auto job = std::make_shared<FolderMediaJob>();
+    std::thread([job, targetPath, kind, sortMode, sortReversed, browserEntries = std::move(browserEntries),
+                 browserLocation = std::move(browserLocation)] {
+        const auto t0 = std::chrono::steady_clock::now();
+        job->paths = collectFolderMedia(targetPath, kind, sortMode, sortReversed, &browserEntries, browserLocation);
+        job->elapsedMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        job->done.store(true, std::memory_order_release);
+    }).detach();
+    return job;
 }
 
 }  // namespace pixelvr

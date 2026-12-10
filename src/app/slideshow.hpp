@@ -62,6 +62,15 @@ public:
         consecutiveFailures_ = 0;
     }
 
+    // Replaces the item list around the slide that is already being shown / loaded: the folder finished
+    // listing on its worker thread after the picture started. The current index and the slide's own state
+    // (GIF frame delays, clip duration, timers) stay, so nothing flashes or restarts.
+    void relist(std::vector<std::string> paths, int currentIndex) {
+        items_ = std::move(paths);
+        index_ = items_.empty() ? -1 : std::clamp(currentIndex, 0, static_cast<int>(items_.size()) - 1);
+        consecutiveFailures_ = 0;
+    }
+
     void setSettings(int intervalSec, bool gifLoopInSlideshow) {
         intervalSec_ = static_cast<double>(normalizeIntervalSec(intervalSec));
         gifLoopInSlideshow_ = gifLoopInSlideshow;

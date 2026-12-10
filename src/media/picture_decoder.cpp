@@ -794,6 +794,14 @@ bool decodePictureFromMemory(const uint8_t* data, std::size_t size, const Pictur
     } else {
         fitWithin(upW, upH, std::max(64, opts.maxDimension), tw, th);
         if (tw > upW || th > upH) { tw = upW; th = upH; }  // never enlarged
+        // Texture size classes: round the target down (aspect change is a fraction of a percent, the
+        // picture's reported source size is unchanged), so a folder of same-camera photos decodes to the
+        // same size and the screen's image is reused instead of rebuilt per photo.
+        const int q = std::max(1, opts.sizeQuantum);
+        if (q > 1) {
+            tw = std::max(q, tw / q * q);
+            th = std::max(q, th / q * q);
+        }
     }
     // The decode size (before turning upright).
     const int dw = swapWH ? th : tw;
