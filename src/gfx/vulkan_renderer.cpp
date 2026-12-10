@@ -1192,6 +1192,25 @@ VulkanRenderer::~VulkanRenderer() {
             }
         }
         retiredWeb_.clear();
+        for (const RetiredThumb& r : retiredThumbs_) {  // (the device is idle: safe to free them all)
+            if (r.view != VK_NULL_HANDLE) vkDestroyImageView(device_, r.view, nullptr);
+            if (r.image != VK_NULL_HANDLE) vkDestroyImage(device_, r.image, nullptr);
+            if (r.memory != VK_NULL_HANDLE) vkFreeMemory(device_, r.memory, nullptr);
+            if (r.set != VK_NULL_HANDLE && textPool_ != VK_NULL_HANDLE) {
+                vkFreeDescriptorSets(device_, textPool_, 1, &r.set);
+            }
+            if (r.staging != VK_NULL_HANDLE) vkDestroyBuffer(device_, r.staging, nullptr);
+            if (r.stagingMemory != VK_NULL_HANDLE) vkFreeMemory(device_, r.stagingMemory, nullptr);
+            if (r.cmd != VK_NULL_HANDLE) vkFreeCommandBuffers(device_, commandPool_, 1, &r.cmd);
+            if (r.fence != VK_NULL_HANDLE) vkDestroyFence(device_, r.fence, nullptr);
+        }
+        retiredThumbs_.clear();
+        for (CardThumbnail& t : stripThumbs_) {  // the cells' own upload resources (kept for reuse)
+            if (t.uploadStaging != VK_NULL_HANDLE) vkDestroyBuffer(device_, t.uploadStaging, nullptr);
+            if (t.uploadStagingMemory != VK_NULL_HANDLE) vkFreeMemory(device_, t.uploadStagingMemory, nullptr);
+            if (t.uploadCmd != VK_NULL_HANDLE) vkFreeCommandBuffers(device_, commandPool_, 1, &t.uploadCmd);
+            if (t.uploadFence != VK_NULL_HANDLE) vkDestroyFence(device_, t.uploadFence, nullptr);
+        }
         releaseThumbSlot(kScrubThumbSlot);
         for (int s = 0; s < kMaxVideoSlots; ++s) releaseThumbSlot(kSubPicThumbSlot + s);
         if (thumbPipeline_ != VK_NULL_HANDLE)
@@ -2674,13 +2693,13 @@ void VulkanRenderer::setScreenSubtitlePicture(int slot, uint64_t id, const uint8
     sp.twoHalves = copies(0) ? 1 : (copies(1) ? 2 : 0);
 }
 
-void VulkanRenderer::uploadThumbTexture(CardThumbnail& t, const std::string& path,
+bool VulkanRenderer::uploadThumbTexture(CardThumbnail& t, const std::string& path,
                                         const uint8_t* rgba, int width, int height) {
     if (!rgba || width <= 0 || height <= 0 || textPool_ == VK_NULL_HANDLE || textSetLayout_ == VK_NULL_HANDLE) {
-        return;
+        return false;
     }
     if (t.ready && t.path == path) {
-        return; // Already uploaded
+        return false; // Already uploaded
     }
 
     // Free existing slot resources
@@ -2706,7 +2725,7 @@ void VulkanRenderer::uploadThumbTexture(CardThumbnail& t, const std::string& pat
     bi.size = sz;
     bi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
     bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    if (vkCreateBuffer(device_, &bi, nullptr, &staging) != VK_SUCCESS) return;
+    if (vkCreateBuffer(device_, &bi, nullptr, &staging) != VK_SUCCESS) return false;
     VkMemoryRequirements req{};
     vkGetBufferMemoryRequirements(device_, staging, &req);
     VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
@@ -2715,7 +2734,7 @@ void VulkanRenderer::uploadThumbTexture(CardThumbnail& t, const std::string& pat
         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
     if (vkAllocateMemory(device_, &alloc, nullptr, &stagingMem) != VK_SUCCESS) {
         vkDestroyBuffer(device_, staging, nullptr);
-        return;
+        return false;
     }
     vkBindBufferMemory(device_, staging, stagingMem, 0);
     void* p = nullptr;
@@ -2737,7 +2756,7 @@ void VulkanRenderer::uploadThumbTexture(CardThumbnail& t, const std::string& pat
     if (vkCreateImage(device_, &ii, nullptr, &t.image) != VK_SUCCESS) {
         vkDestroyBuffer(device_, staging, nullptr);
         vkFreeMemory(device_, stagingMem, nullptr);
-        return;
+        return false;
     }
     vkGetImageMemoryRequirements(device_, t.image, &req);
     alloc.allocationSize = req.size;
@@ -2747,7 +2766,7 @@ void VulkanRenderer::uploadThumbTexture(CardThumbnail& t, const std::string& pat
         t.image = VK_NULL_HANDLE;
         vkDestroyBuffer(device_, staging, nullptr);
         vkFreeMemory(device_, stagingMem, nullptr);
-        return;
+        return false;
     }
     vkBindImageMemory(device_, t.image, t.memory, 0);
 
@@ -2793,14 +2812,14 @@ void VulkanRenderer::uploadThumbTexture(CardThumbnail& t, const std::string& pat
     iv.viewType = VK_IMAGE_VIEW_TYPE_2D;
     iv.format = VK_FORMAT_R8G8B8A8_UNORM;
     iv.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    if (vkCreateImageView(device_, &iv, nullptr, &t.view) != VK_SUCCESS) return;
+    if (vkCreateImageView(device_, &iv, nullptr, &t.view) != VK_SUCCESS) return false;
 
     if (t.set == VK_NULL_HANDLE) {
         VkDescriptorSetAllocateInfo da{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
         da.descriptorPool = textPool_;
         da.descriptorSetCount = 1;
         da.pSetLayouts = &textSetLayout_;
-        if (vkAllocateDescriptorSets(device_, &da, &t.set) != VK_SUCCESS) return;
+        if (vkAllocateDescriptorSets(device_, &da, &t.set) != VK_SUCCESS) return false;
     }
 
     VkDescriptorImageInfo dii{};
@@ -2816,14 +2835,16 @@ void VulkanRenderer::uploadThumbTexture(CardThumbnail& t, const std::string& pat
     vkUpdateDescriptorSets(device_, 1, &wr, 0, nullptr);
 
     t.ready = true;
+    return true;
 }
 
 
 void VulkanRenderer::updateCardThumbnail(int slot, const std::string& path,
                                          const uint8_t* rgba, int width, int height) {
     if (slot < 0 || slot >= kSubPicThumbSlot + kMaxVideoSlots) return;
-    uploadThumbTexture(cardThumbs_[slot], path, rgba, width, height);
-    if (slot < kSubPicThumbSlot && cardThumbs_[slot].ready && cardThumbs_[slot].path == path) {
+    // The app feeds every visible card every frame; only a real upload (a new picture) is worth a line
+    // (the log's budget is small and this used to print ~6-12 lines a frame while the browser was open).
+    if (uploadThumbTexture(cardThumbs_[slot], path, rgba, width, height) && slot < kSubPicThumbSlot) {
         PIXELVR_LOG_INFO("VulkanRenderer: uploaded card thumbnail slot %d -> %s", slot, log::shown(path).c_str());
     }
 }
@@ -2858,8 +2879,18 @@ void VulkanRenderer::retireWebImage(int slot) {
     t.initialized = false;
 }
 
+void VulkanRenderer::reapStripUpload(CardThumbnail& t) {
+    if (!t.uploadPending || t.uploadFence == VK_NULL_HANDLE) return;
+    if (vkGetFenceStatus(device_, t.uploadFence) != VK_SUCCESS) return;  // still copying: never waited for
+    vkResetFences(device_, 1, &t.uploadFence);
+    t.uploadPending = false;  // (the staging buffer stays with the cell and is reused by its next upload)
+}
+
 void VulkanRenderer::reapRetiredWeb() {
-    if (retiredWeb_.empty() || device_ == VK_NULL_HANDLE) return;
+    if (device_ == VK_NULL_HANDLE) return;
+    // A filmstrip cell's copy that finished: its staging / command buffer may be reused (no wait).
+    for (CardThumbnail& t : stripThumbs_) reapStripUpload(t);
+    if (retiredWeb_.empty() && retiredThumbs_.empty()) return;
     // Safe only once every view submission has finished: the screen copy / eye pass sample the old
     // image from command buffers submitted on those fences.
     for (int i = 0; i < kRenderPasses; ++i) {
@@ -2875,6 +2906,23 @@ void VulkanRenderer::reapRetiredWeb() {
         }
     }
     retiredWeb_.clear();
+    for (auto it = retiredThumbs_.begin(); it != retiredThumbs_.end();) {
+        if (it->fence != VK_NULL_HANDLE && vkGetFenceStatus(device_, it->fence) != VK_SUCCESS) {
+            ++it;  // its copy is still on the GPU: the image must not go yet
+            continue;
+        }
+        if (it->view != VK_NULL_HANDLE) vkDestroyImageView(device_, it->view, nullptr);
+        if (it->image != VK_NULL_HANDLE) vkDestroyImage(device_, it->image, nullptr);
+        if (it->memory != VK_NULL_HANDLE) vkFreeMemory(device_, it->memory, nullptr);
+        if (it->set != VK_NULL_HANDLE && textPool_ != VK_NULL_HANDLE) {
+            vkFreeDescriptorSets(device_, textPool_, 1, &it->set);
+        }
+        if (it->staging != VK_NULL_HANDLE) vkDestroyBuffer(device_, it->staging, nullptr);
+        if (it->stagingMemory != VK_NULL_HANDLE) vkFreeMemory(device_, it->stagingMemory, nullptr);
+        if (it->cmd != VK_NULL_HANDLE) vkFreeCommandBuffers(device_, commandPool_, 1, &it->cmd);
+        if (it->fence != VK_NULL_HANDLE) vkDestroyFence(device_, it->fence, nullptr);
+        it = retiredThumbs_.erase(it);
+    }
 }
 
 void VulkanRenderer::releaseWebTexture(int slot) {
@@ -2903,34 +2951,203 @@ void VulkanRenderer::setFilmstrip(const Filmstrip& f) {
 void VulkanRenderer::releaseStripThumb(int cell) {
     if (cell < 0 || cell >= kFilmstripCells) return;
     CardThumbnail& t = stripThumbs_[cell];
-    // Retired like a picture texture: the previous frames may still be sampling the cell's image.
-    // The set goes with it (uploadThumbTexture allocates a fresh one), so nothing is freed in use.
-    if (t.image != VK_NULL_HANDLE || t.view != VK_NULL_HANDLE || t.memory != VK_NULL_HANDLE) {
+    if (t.uploadPending) {
+        // Its copy is still on the GPU: the image and the staging buffer it reads from are freed
+        // together once that upload's fence signals (reapRetiredWeb), never by waiting here.
+        retiredThumbs_.push_back({t.image, t.memory, t.view, t.set, t.uploadStaging, t.uploadStagingMemory,
+                                  t.uploadCmd, t.uploadFence});
+        t.uploadStaging = VK_NULL_HANDLE;
+        t.uploadStagingMemory = VK_NULL_HANDLE;
+        t.uploadStagingSize = 0;
+        t.uploadCmd = VK_NULL_HANDLE;
+        t.uploadFence = VK_NULL_HANDLE;
+        t.uploadPending = false;
+    } else if (t.image != VK_NULL_HANDLE || t.view != VK_NULL_HANDLE || t.memory != VK_NULL_HANDLE) {
+        // Retired like a picture texture: the previous frames may still be sampling the cell's image.
         retiredWeb_.push_back({t.image, t.memory, t.view, t.set});
-        t.set = VK_NULL_HANDLE;
     }
     t.view = VK_NULL_HANDLE;
     t.image = VK_NULL_HANDLE;
     t.memory = VK_NULL_HANDLE;
+    t.set = VK_NULL_HANDLE;
     t.path.clear();
     t.ready = false;
 }
 
+// A filmstrip cell does what the picture path does: the frame thread records and submits the copy and
+// goes on drawing (the upload is on the same queue, so this frame's render already sees the image); it
+// never waits for it. A cell whose previous copy is still running is simply retried on a later frame.
 void VulkanRenderer::updateFilmstripThumbnail(int cell, const std::string& key, const uint8_t* rgba, int width,
                                               int height) {
-    if (cell < 0 || cell >= kFilmstripCells || !rgba || width <= 0 || height <= 0) return;
+    if (cell < 0 || cell >= kFilmstripCells || !rgba || width <= 0 || height <= 0 || device_ == VK_NULL_HANDLE ||
+        textPool_ == VK_NULL_HANDLE || textSetLayout_ == VK_NULL_HANDLE) {
+        return;
+    }
     CardThumbnail& t = stripThumbs_[cell];
-    if (t.path.empty() || t.path != key) releaseStripThumb(cell);  // (a reused cell: a fresh image)
-    uploadThumbTexture(t, key, rgba, width, height);
+    if (t.ready && t.path == key) return;  // already there
+    reapStripUpload(t);                    // (no wait: it only clears the flag once the fence signalled)
+    if (t.uploadPending) return;           // still copying the previous one: try again next frame
+    if (t.path != key || !t.ready) releaseStripThumb(cell);  // a reused / half-built cell: a fresh image
+
+    const VkDeviceSize sz = static_cast<VkDeviceSize>(width) * height * 4;
+    if (t.uploadCmd == VK_NULL_HANDLE) {
+        VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        ai.commandPool = commandPool_;
+        ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        ai.commandBufferCount = 1;
+        if (vkAllocateCommandBuffers(device_, &ai, &t.uploadCmd) != VK_SUCCESS) {
+            t.uploadCmd = VK_NULL_HANDLE;
+            return;
+        }
+        VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        if (vkCreateFence(device_, &fi, nullptr, &t.uploadFence) != VK_SUCCESS) {
+            vkFreeCommandBuffers(device_, commandPool_, 1, &t.uploadCmd);
+            t.uploadCmd = VK_NULL_HANDLE;
+            return;
+        }
+    }
+    if (t.uploadStaging == VK_NULL_HANDLE || t.uploadStagingSize < sz) {
+        if (t.uploadStaging != VK_NULL_HANDLE) vkDestroyBuffer(device_, t.uploadStaging, nullptr);
+        if (t.uploadStagingMemory != VK_NULL_HANDLE) vkFreeMemory(device_, t.uploadStagingMemory, nullptr);
+        t.uploadStaging = VK_NULL_HANDLE;
+        t.uploadStagingMemory = VK_NULL_HANDLE;
+        t.uploadStagingSize = 0;
+        VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        bi.size = sz;
+        bi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+        bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        if (vkCreateBuffer(device_, &bi, nullptr, &t.uploadStaging) != VK_SUCCESS) {
+            t.uploadStaging = VK_NULL_HANDLE;
+            return;
+        }
+        VkMemoryRequirements req{};
+        vkGetBufferMemoryRequirements(device_, t.uploadStaging, &req);
+        VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        alloc.allocationSize = req.size;
+        alloc.memoryTypeIndex = findMemoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                                                       VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        if (vkAllocateMemory(device_, &alloc, nullptr, &t.uploadStagingMemory) != VK_SUCCESS) {
+            vkDestroyBuffer(device_, t.uploadStaging, nullptr);
+            t.uploadStaging = VK_NULL_HANDLE;
+            t.uploadStagingMemory = VK_NULL_HANDLE;
+            return;
+        }
+        vkBindBufferMemory(device_, t.uploadStaging, t.uploadStagingMemory, 0);
+        t.uploadStagingSize = sz;
+    }
+    void* p = nullptr;
+    if (vkMapMemory(device_, t.uploadStagingMemory, 0, sz, 0, &p) != VK_SUCCESS) return;
+    std::memcpy(p, rgba, static_cast<std::size_t>(sz));
+    vkUnmapMemory(device_, t.uploadStagingMemory);
+
+    VkImageCreateInfo ii{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    ii.imageType = VK_IMAGE_TYPE_2D;
+    ii.format = VK_FORMAT_R8G8B8A8_UNORM;
+    ii.extent = {static_cast<uint32_t>(width), static_cast<uint32_t>(height), 1};
+    ii.mipLevels = 1;
+    ii.arrayLayers = 1;
+    ii.samples = VK_SAMPLE_COUNT_1_BIT;
+    ii.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ii.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    if (vkCreateImage(device_, &ii, nullptr, &t.image) != VK_SUCCESS) {
+        t.image = VK_NULL_HANDLE;
+        return;
+    }
+    VkMemoryRequirements req{};
+    vkGetImageMemoryRequirements(device_, t.image, &req);
+    VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    alloc.allocationSize = req.size;
+    alloc.memoryTypeIndex = findMemoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (vkAllocateMemory(device_, &alloc, nullptr, &t.memory) != VK_SUCCESS) {
+        vkDestroyImage(device_, t.image, nullptr);
+        t.image = VK_NULL_HANDLE;
+        t.memory = VK_NULL_HANDLE;
+        return;
+    }
+    vkBindImageMemory(device_, t.image, t.memory, 0);
+
+    vkResetCommandBuffer(t.uploadCmd, 0);
+    VkCommandBufferBeginInfo cb{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    cb.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vkBeginCommandBuffer(t.uploadCmd, &cb);
+    VkImageMemoryBarrier toDst{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    toDst.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    toDst.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    toDst.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    toDst.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    toDst.image = t.image;
+    toDst.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    toDst.srcAccessMask = 0;
+    toDst.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    vkCmdPipelineBarrier(t.uploadCmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                         0, nullptr, 0, nullptr, 1, &toDst);
+    VkBufferImageCopy region{};
+    region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    region.imageExtent = {static_cast<uint32_t>(width), static_cast<uint32_t>(height), 1};
+    vkCmdCopyBufferToImage(t.uploadCmd, t.uploadStaging, t.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
+                           &region);
+    VkImageMemoryBarrier toRead = toDst;
+    toRead.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    toRead.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    toRead.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    toRead.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    vkCmdPipelineBarrier(t.uploadCmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0,
+                         0, nullptr, 0, nullptr, 1, &toRead);
+    vkEndCommandBuffer(t.uploadCmd);
+    VkSubmitInfo su{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    su.commandBufferCount = 1;
+    su.pCommandBuffers = &t.uploadCmd;
+    if (vkQueueSubmit(queue_, 1, &su, t.uploadFence) != VK_SUCCESS) return;  // (a lost device: no fence will signal)
+    t.uploadPending = true;
+
+    // The view and the descriptor are made now: submissions after this one are ordered behind the copy,
+    // so nothing samples the image before it is written. The set is fresh (the cell's own), never rewritten.
+    VkImageViewCreateInfo iv{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    iv.image = t.image;
+    iv.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    iv.format = VK_FORMAT_R8G8B8A8_UNORM;
+    iv.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    if (vkCreateImageView(device_, &iv, nullptr, &t.view) != VK_SUCCESS) {
+        t.view = VK_NULL_HANDLE;
+        return;
+    }
+    if (t.set == VK_NULL_HANDLE) {
+        VkDescriptorSetAllocateInfo da{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        da.descriptorPool = textPool_;
+        da.descriptorSetCount = 1;
+        da.pSetLayouts = &textSetLayout_;
+        if (vkAllocateDescriptorSets(device_, &da, &t.set) != VK_SUCCESS) {
+            t.set = VK_NULL_HANDLE;
+            return;
+        }
+    }
+    VkDescriptorImageInfo dii{};
+    dii.sampler = sampler_;
+    dii.imageView = t.view;
+    dii.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    VkWriteDescriptorSet wr{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    wr.dstSet = t.set;
+    wr.dstBinding = 0;
+    wr.descriptorCount = 1;
+    wr.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    wr.pImageInfo = &dii;
+    vkUpdateDescriptorSets(device_, 1, &wr, 0, nullptr);
+    t.path = key;
+    t.ready = true;
 }
 
 void VulkanRenderer::releasePictureTexture(int slot) {
     if (slot < 0 || slot >= kMaxVideoSlots || device_ == VK_NULL_HANDLE) return;
     WebTexture& t = webTex_[slot];
     if (t.image == VK_NULL_HANDLE && t.view == VK_NULL_HANDLE && t.staging == VK_NULL_HANDLE) return;
-    // The screen goes on showing a clip from the video path; the still's image can be big, but the
-    // frame thread must not wait for the device: the image and its descriptor set are retired and
-    // freed once the GPU is done (the next upload makes a fresh set).
+    // The screen goes on showing a clip from the video path: the slot's image must stop being taken as
+    // the web texture (`initialized` false), or the compositor keeps drawing the still over the clip.
+    // Only this texture's own upload is waited for (normally finished long ago), never the device; the
+    // image, view and descriptor set are retired and freed once the GPU is done with them, and the next
+    // upload allocates a fresh set.
+    releaseWebTexture(slot);
 }
 
 void VulkanRenderer::setPictureSlot(int slot, bool on) {

@@ -1671,6 +1671,15 @@ private:
         VkDescriptorSet set = VK_NULL_HANDLE;
         std::string path;
         bool ready = false;
+        // Filmstrip cells only: each cell owns its upload command buffer, fence and staging buffer, so
+        // its thumbnail is submitted and not waited for (the frame thread never stalls on the GPU; a
+        // cell still copying is simply retried on a later frame). The card path leaves these empty.
+        VkCommandBuffer uploadCmd = VK_NULL_HANDLE;
+        VkFence uploadFence = VK_NULL_HANDLE;
+        VkBuffer uploadStaging = VK_NULL_HANDLE;
+        VkDeviceMemory uploadStagingMemory = VK_NULL_HANDLE;
+        VkDeviceSize uploadStagingSize = 0;
+        bool uploadPending = false;
     };
     // Slots 0..11: file browser cards; slot 12: timeline scrub preview.
     static constexpr int kCardThumbSlots = 12;
@@ -1687,7 +1696,7 @@ private:
     };
     SubPicture subPictures_[kMaxVideoSlots];
     void releaseThumbSlot(int slot);
-    void uploadThumbTexture(CardThumbnail& t, const std::string& path, const uint8_t* rgba, int width, int height);
+    bool uploadThumbTexture(CardThumbnail& t, const std::string& path, const uint8_t* rgba, int width, int height);
     void releaseWebTexture(int slot);
     struct WebTexture {
         VkImage image = VK_NULL_HANDLE;
@@ -1719,8 +1728,23 @@ private:
         VkDescriptorSet set = VK_NULL_HANDLE;  // the old descriptor set (freed with its view)
     };
     std::vector<RetiredWeb> retiredWeb_;
+    // A filmstrip cell's image whose upload was still on the GPU when the cell was released: the image
+    // and the staging buffer it is copied from are freed once that upload's fence signals (and no view
+    // submission is still drawing it), never by waiting on the frame thread.
+    struct RetiredThumb {
+        VkImage image = VK_NULL_HANDLE;
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        VkImageView view = VK_NULL_HANDLE;
+        VkDescriptorSet set = VK_NULL_HANDLE;
+        VkBuffer staging = VK_NULL_HANDLE;
+        VkDeviceMemory stagingMemory = VK_NULL_HANDLE;
+        VkCommandBuffer cmd = VK_NULL_HANDLE;
+        VkFence fence = VK_NULL_HANDLE;
+    };
+    std::vector<RetiredThumb> retiredThumbs_;
     void retireWebImage(int slot);   // moves the image + view out of the slot (the staging stays)
     void reapRetiredWeb();           // destroys retired images once all views are done
+    void reapStripUpload(CardThumbnail& t);  // clears a filmstrip cell's upload flag once its fence signals
     void destroyWebUpload(WebTexture& t);  // waits t's own fence, destroys its command buffer + fence
     bool webSlots_[kMaxVideoSlots] = {};
     bool pictureSlots_[kMaxVideoSlots] = {};  // (also set in webSlots_: they share the texture path)
