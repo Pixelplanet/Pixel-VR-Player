@@ -14,6 +14,9 @@ namespace pixelvr {
 
 enum class FolderMediaKind {
     Pictures,
+    // Pictures plus .webm clips: the picture slideshow's list only (a .webm plays like a GIF there).
+    // Music (Audio) and folder videos (Videos) keep their own kinds and do not change.
+    PicturesAndClips,
     Audio,
     Videos,
 };

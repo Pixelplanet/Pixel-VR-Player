@@ -44,6 +44,8 @@ public:
         frameDelaysMs_.clear();
         frameIndex_ = 0;
         frameElapsedMs_ = 0.0;
+        clip_ = false;
+        clipDurationSec_ = 0.0;
         consecutiveFailures_ = 0;
     }
 
@@ -99,12 +101,28 @@ public:
         frameIndex_ = 0;
         frameElapsedMs_ = 0.0;
         slideElapsedSec_ = 0.0;
+        clip_ = false;
+        clipDurationSec_ = 0.0;
+        consecutiveFailures_ = 0;
+    }
+
+    // Configures the loaded slide as a .webm clip: the video engine plays it, this only decides when the
+    // slideshow moves on. `durationSec` <= 0 (unknown) falls back to the interval alone.
+    void onClipLoaded(double durationSec) {
+        frameDelaysMs_.clear();
+        frameIndex_ = 0;
+        frameElapsedMs_ = 0.0;
+        slideElapsedSec_ = 0.0;
+        clip_ = true;
+        clipDurationSec_ = durationSec > 0.0 ? durationSec : 0.0;
         consecutiveFailures_ = 0;
     }
 
     int frameIndex() const { return frameIndex_; }
     int frameCount() const { return std::max(1, static_cast<int>(frameDelaysMs_.size())); }
     bool isAnimated() const { return frameDelaysMs_.size() > 1; }
+    bool isClip() const { return clip_; }
+    double clipDurationSec() const { return clipDurationSec_; }
     double slideElapsedSec() const { return slideElapsedSec_; }
 
     // Manual Previous (-1) / Next (+1) navigation. Wraps around the folder and
@@ -140,6 +158,21 @@ public:
         if (!slideLoaded || empty() || dtSec <= 0.0) return res;
         const double clampedDt = std::min(dtSec, 0.5);
         const int n = static_cast<int>(items_.size());
+
+        if (clip_) {
+            // A .webm clip: the video engine plays it in real time; only the slideshow's own interval
+            // runs here (onClipEnded() answers when the clip reaches its end). A paused slideshow pauses
+            // the clip, so its clock stops too. An unknown length is ended by the interval alone.
+            if (!playing_) return res;
+            slideElapsedSec_ += clampedDt;
+            if (clipDurationSec_ <= 0.0 && n > 1 && slideElapsedSec_ + 1e-6 >= intervalSec_) {
+                index_ = (index_ + 1) % n;
+                resetSlideTimers();
+                res.advanceSlide = true;
+                res.nextIndex = index_;
+            }
+            return res;
+        }
 
         if (frameDelaysMs_.size() > 1) {
             frameElapsedMs_ += clampedDt * 1000.0;
@@ -185,6 +218,34 @@ public:
         bool pausedAllFailed = false;
     };
 
+    struct ClipEndAction {
+        bool advanceSlide = false;
+        int nextIndex = -1;
+        bool restart = false;  // play it again from the start (loop; not when it advances)
+    };
+
+    // The current slide's .webm clip reached its end (the engine reported eof). Mirrors the GIF rules:
+    //  - Play Once (default), running slideshow: move on to the next item straight away.
+    //  - Loop, running slideshow: loop it; move on at the first clip end at which the interval has
+    //    passed (so the clip has always played through at least once, however long it is).
+    //  - Paused slideshow: never advance (the clip itself is paused with it).
+    // A single-item list always loops.
+    ClipEndAction onClipEnded() {
+        ClipEndAction act;
+        if (!clip_ || empty()) return act;
+        const int n = static_cast<int>(items_.size());
+        if (playing_ && n > 1 &&
+            (!gifLoopInSlideshow_ || slideElapsedSec_ + 1e-6 >= intervalSec_)) {
+            index_ = (index_ + 1) % n;
+            resetSlideTimers();
+            act.advanceSlide = true;
+            act.nextIndex = index_;
+            return act;
+        }
+        act.restart = true;
+        return act;
+    }
+
     // Called when decoding the current slide fails. Network drops pause the
     // slideshow immediately instead of rapid-failing every item on the share;
     // corrupt local/remote files during a running slideshow are skipped once.
@@ -216,6 +277,8 @@ private:
         frameDelaysMs_.clear();
         frameIndex_ = 0;
         frameElapsedMs_ = 0.0;
+        clip_ = false;
+        clipDurationSec_ = 0.0;
     }
 
     std::vector<std::string> items_;
@@ -227,6 +290,8 @@ private:
     std::vector<int> frameDelaysMs_;
     int frameIndex_ = 0;
     double frameElapsedMs_ = 0.0;
+    bool clip_ = false;            // the loaded slide is a .webm clip (the video engine plays it)
+    double clipDurationSec_ = 0.0; // 0 = unknown
     int consecutiveFailures_ = 0;
 };
 

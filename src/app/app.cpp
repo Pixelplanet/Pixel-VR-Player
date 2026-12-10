@@ -483,6 +483,7 @@ void App::cancelPendingOpen(int slot, bool wait) {
     ScreenState& sc = screens_[slot];
     sc.hasDeferredLoad = false;
     sc.hasDeferredPlex = false;
+    sc.deferredAfterClipOpen = false;
     sc.deferredPath.clear();
     if (sc.openThread.joinable()) {
         sc.engine.abortOpen();
@@ -510,6 +511,31 @@ void App::loadMedia(const std::string& path, int slot, bool fromQueue) {
         return;
     }
     if (slot < 0 || !multiScreenEnabled()) slot = multiScreenEnabled() ? selectedScreen_ : 0;
+    {
+        // A picture screen gives way to this file (a .webm slide's open still inside its engine does
+        // first: a network call cannot be interrupted, so this load waits for it like a deferred open).
+        ScreenState& pic = screens_[slot];
+        if (pic.picClipOpening || pic.picClipAbandoned) {
+            if (!reapPictureClipOpen(slot, nullptr)) {
+                pic.engine.abortOpen();
+                pic.picClipAbandoned = true;
+                if (pic.picture) closePicture(slot);
+                pic.hasDeferredLoad = true;
+                pic.deferredAfterClipOpen = true;
+                pic.deferredPath = path;
+                pic.deferredFromQueue = fromQueue;
+                pic.openStartedAt = std::chrono::steady_clock::now();
+                pic.open = false;
+                pic.opening = true;
+                pic.openSameFile = false;
+                pic.path = path;
+                renderer_.setScreenTitle(slot, "Loading " + std::filesystem::path(formatName(path)).filename().string() + "...",
+                                         60.0f);
+                return;
+            }
+        }
+        if (screens_[slot].picture) closePicture(slot);  // (a picture screen is not a video screen)
+    }
     if (isPictureFile(formatName(path))) {  // a picture is a screen like any other (app_picture.cpp)
         openPicture(path, slot);
         return;
@@ -705,6 +731,7 @@ void App::pollMediaOpens(std::chrono::steady_clock::time_point now) {
                     const std::string next = sc.deferredPath;
                     const bool fromQueue = sc.deferredFromQueue;
                     sc.hasDeferredLoad = false;
+                    sc.deferredAfterClipOpen = false;
                     sc.deferredPath.clear();
                     sc.opening = false;
                     sc.path.clear();  // a fresh load, not "the same file"
@@ -718,6 +745,32 @@ void App::pollMediaOpens(std::chrono::steady_clock::time_point now) {
                 renderer_.setScreenTitle(slot, "Loading " + name + std::string(static_cast<std::size_t>((ms / 400) % 4), '.'), 2.0f);
             }
             continue;
+        }
+        if (sc.picClipAbandoned) {
+            // A .webm slide's open that was cancelled is still inside the engine: a waiting load starts
+            // once it is back (the same engine cannot open twice).
+            if (!reapPictureClipOpen(slot, nullptr)) {
+                if (sc.opening && sc.hasDeferredLoad) {
+                    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - sc.openStartedAt).count();
+                    std::string name = std::filesystem::path(formatName(sc.deferredPath)).filename().string();
+                    renderer_.setScreenTitle(slot, "Loading " + name + std::string(static_cast<std::size_t>((ms / 400) % 4), '.'), 2.0f);
+                }
+                continue;
+            }
+            if (sc.deferredAfterClipOpen && sc.hasDeferredLoad) {
+                sc.deferredAfterClipOpen = false;
+                const std::string next = sc.deferredPath;
+                const bool fromQueue = sc.deferredFromQueue;
+                sc.hasDeferredLoad = false;
+                sc.deferredPath.clear();
+                sc.opening = false;
+                sc.path.clear();  // a fresh load, not "the same file"
+                startingDeferredLoad_ = true;
+                loadMedia(next, slot, fromQueue);
+                startingDeferredLoad_ = false;
+                continue;
+            }
+            sc.deferredAfterClipOpen = false;
         }
         if (!sc.opening) continue;
         const int st = sc.openState.load(std::memory_order_acquire);

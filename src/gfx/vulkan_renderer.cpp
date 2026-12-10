@@ -2828,6 +2828,14 @@ void VulkanRenderer::setPictureDock(const PictureDock& d) {
     g_pictureDockPills = d.active;
 }
 
+void VulkanRenderer::releasePictureTexture(int slot) {
+    if (slot < 0 || slot >= kMaxVideoSlots || device_ == VK_NULL_HANDLE) return;
+    WebTexture& t = webTex_[slot];
+    if (t.image == VK_NULL_HANDLE && t.view == VK_NULL_HANDLE && t.staging == VK_NULL_HANDLE) return;
+    vkDeviceWaitIdle(device_);
+    releaseWebTexture(slot);  // (the descriptor set stays: it is written again by updateWebFrame)
+}
+
 void VulkanRenderer::setPictureSlot(int slot, bool on) {
     if (slot < 0 || slot >= kMaxVideoSlots) return;
     if (pictureSlots_[slot] == on) return;

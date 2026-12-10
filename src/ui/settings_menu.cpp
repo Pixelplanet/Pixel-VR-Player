@@ -503,8 +503,8 @@ void SettingsMenu::refresh() {
         segmented("Slideshow Interval", {"3 s", "5 s", "10 s", "20 s"}, slideshowIntervalIdx_ % 4,
                   Action::CycleSlideshowInterval);
         rows_.back().note = "Time each picture stays on screen while a slideshow is playing.";
-        segmented("GIFs in Slideshow", {"Play Once", "Loop"}, slideshowGifLoop_ ? 1 : 0, Action::CycleSlideshowGif);
-        rows_.back().note = "In a running slideshow: move on after one full play of a GIF, or loop it for the slideshow interval. A paused slideshow always loops.";
+        segmented("GIFs & Clips", {"Play Once", "Loop"}, slideshowGifLoop_ ? 1 : 0, Action::CycleSlideshowGif);
+        rows_.back().note = "In a running slideshow: move on after one full play of a GIF or a .webm clip, or loop it until the slideshow interval has passed. A paused slideshow loops GIFs; a clip waits paused on its first frame.";
     } else if (section_ == 2) {
         title_ = "Settings > Playback & Tracks";
         Row v{"Video Track",

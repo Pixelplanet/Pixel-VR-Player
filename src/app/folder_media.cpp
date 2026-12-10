@@ -56,6 +56,7 @@ std::string trimTrailingSlash(std::string s) {
 bool matchesFolderMediaKind(FolderMediaKind kind, const std::string& name) {
     switch (kind) {
         case FolderMediaKind::Pictures: return isPictureFile(name);
+        case FolderMediaKind::PicturesAndClips: return isPictureFile(name) || isWebClipFile(name);
         case FolderMediaKind::Audio: return isAudioFile(name);
         case FolderMediaKind::Videos: return isVideoFile(name);
     }

@@ -28,6 +28,12 @@ inline bool isGifFile(const std::string& name) {
     return hasExtension(name, {".gif"});
 }
 
+// WebM video clips that a picture slideshow plays like an animated GIF (docs/PICTURE_VIEWER.md 6.4).
+// Outside a slideshow they are ordinary videos (isVideoFile also has .webm).
+inline bool isWebClipFile(const std::string& name) {
+    return hasExtension(name, {".webm"});
+}
+
 inline bool isPictureFile(const std::string& name) {
     return hasExtension(name, {".jpg", ".jpeg", ".png", ".gif", ".webp", ".avif", ".heic", ".heif"});
 }

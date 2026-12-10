@@ -12,6 +12,7 @@
 #include "app/folder_media.hpp"
 #include "app/slideshow.hpp"
 #include "app/vault_crypto.hpp"
+#include "media/media_engine.hpp"
 #include "media/picture_decoder.hpp"
 #include "ui/thumbnail_cache.hpp"
 #include "util/media_files.hpp"
@@ -720,6 +721,208 @@ static void testSlideshow() {
 }
 
 // ===========================================================================================================
+// .webm slideshow: the video path decides (the files are opened as ordinary videos) and the timing is the
+// GIF logic's (play once -> next, loop -> the interval, stepping and wrapping across all three kinds).
+static void testSlideshowClips() {
+    std::printf("== slideshow: .webm clips\n");
+    SlideshowController s;
+    const auto tickTo = [&](double seconds) {
+        for (double t = 0.0; t + 1e-9 < seconds; t += 0.1) s.tick(0.1, true);
+    };
+    s.setSettings(5, false);
+    s.setFolder({"a.jpg", "b.gif", "c.webm", "d.jpg"}, 2, false);
+    s.onClipLoaded(1.0);
+    check(s.isClip() && s.clipDurationSec() == 1.0 && s.count() == 4 && s.index() == 2,
+          "a clip slide: loaded as a clip (1.0 s), in the folder at i / N = 3 / 4");
+    bool adv = false;
+    for (int i = 0; i < 100; ++i) adv |= s.tick(0.1, true).advanceSlide;
+    check(!adv && s.index() == 2, "clip with the slideshow paused: it waits paused, nothing advances (10 s)");
+    s.setPlaying(true);
+    tickTo(1.0);
+    SlideshowController::ClipEndAction e = s.onClipEnded();
+    check(e.advanceSlide && !e.restart && s.index() == 3,
+          "clip, play once: at its end the slideshow moves on (1 s, not the 5 s interval)");
+
+    // Play once wraps around the folder, like a GIF's last frame does.
+    s.onClipLoaded(1.0);
+    e = s.onClipEnded();
+    check(e.advanceSlide && s.index() == 0, "clip, play once: the last slide wraps to the first");
+
+    // Loop: a short clip plays again until the interval has passed (and it has played once).
+    s.setSettings(5, true);
+    s.setFolder({"a.jpg", "b.webm", "c.jpg"}, 1, true);
+    s.onClipLoaded(1.0);
+    e = {};
+    int plays = 0;
+    double endedAt = -1.0, sinceEnd = 0.0;
+    for (double t = 0.0; t < 8.0 && !e.advanceSlide; t += 0.1) {
+        s.tick(0.1, true);
+        sinceEnd += 0.1;
+        if (sinceEnd >= 1.0 - 1e-9) {
+            sinceEnd = 0.0;
+            ++plays;
+            endedAt = t + 0.1;
+            e = s.onClipEnded();
+        }
+    }
+    check(e.advanceSlide && s.index() == 2 && plays == 5 && endedAt > 4.9,
+          "clip, loop, 1 s clip / 5 s interval: loops 5 times and moves on once the interval has passed (5 s)");
+
+    // Loop with a clip longer than the interval: it still plays through once (no mid-clip cut).
+    s.setFolder({"a.jpg", "b.webm", "c.jpg"}, 1, true);
+    s.onClipLoaded(7.0);
+    e = {};
+    plays = 0;
+    sinceEnd = 0.0;
+    endedAt = -1.0;
+    for (double t = 0.0; t < 10.0 && !e.advanceSlide; t += 0.1) {
+        s.tick(0.1, true);
+        sinceEnd += 0.1;
+        if (sinceEnd >= 7.0 - 1e-9) {
+            sinceEnd = 0.0;
+            ++plays;
+            endedAt = t + 0.1;
+            e = s.onClipEnded();
+        }
+    }
+    check(e.advanceSlide && plays == 1 && endedAt > 6.9,
+          "clip, loop, 7 s clip / 5 s interval: it plays through once first, then moves on (7 s)");
+
+    // Loop with a long interval: several full plays before the interval is up.
+    s.setSettings(20, true);
+    s.setFolder({"a.jpg", "b.webm", "c.jpg"}, 1, true);
+    s.onClipLoaded(3.0);
+    e = {};
+    plays = 0;
+    sinceEnd = 0.0;
+    endedAt = -1.0;
+    for (double t = 0.0; t < 25.0 && !e.advanceSlide; t += 0.1) {
+        s.tick(0.1, true);
+        sinceEnd += 0.1;
+        if (sinceEnd >= 3.0 - 1e-9) {
+            sinceEnd = 0.0;
+            ++plays;
+            endedAt = t + 0.1;
+            e = s.onClipEnded();
+        }
+    }
+    check(e.advanceSlide && plays == 7 && endedAt > 20.5 && s.index() == 2,
+          "clip, loop, 3 s clip / 20 s interval: loops 7 times, then moves on at 21 s");
+
+    // Paused: its end never moves the slideshow on (the clip is paused with it).
+    s.setSettings(5, true);
+    s.setFolder({"a.jpg", "b.webm", "c.jpg"}, 1, false);
+    s.onClipLoaded(1.0);
+    e = s.onClipEnded();
+    check(!e.advanceSlide && e.restart && s.index() == 1, "clip, slideshow paused: its end never moves on");
+
+    // One item only: it loops (there is nowhere to go).
+    s.setFolder({"only.webm"}, 0, true);
+    s.onClipLoaded(2.0);
+    e = s.onClipEnded();
+    check(!e.advanceSlide && e.restart && s.index() == 0, "a single clip in the folder: it loops, never advances");
+    adv = false;
+    for (int i = 0; i < 100; ++i) adv |= s.tick(0.1, true).advanceSlide;
+    check(!adv, "a single clip, playing: no advance either");
+
+    // An unknown length (a stream without a duration): the interval alone ends it, like a still.
+    s.setSettings(5, false);
+    s.setFolder({"a.jpg", "b.webm", "c.jpg"}, 1, true);
+    s.onClipLoaded(0.0);
+    adv = false;
+    double at = 0.0;
+    for (double t = 0.0; t < 6.0 && !adv; t += 0.1) {
+        adv = s.tick(0.1, true).advanceSlide;
+        at = t + 0.1;
+    }
+    check(adv && at > 4.9 && s.index() == 2, "clip of unknown length: the interval alone moves the slideshow on (5 s)");
+
+    // Stepping across pictures, GIFs and clips alike, with the counter and wrapping.
+    s.setSettings(5, false);
+    s.setFolder({"a.jpg", "b.gif", "c.webm", "d.jpg"}, 0, false);
+    s.onClipLoaded(1.0);
+    check(s.step(1) == 1 && s.step(1) == 2 && s.step(1) == 3 && s.step(1) == 0,
+          "stepping forward crosses a picture, a GIF and a clip, and wraps from the last to the first");
+    check(s.step(-1) == 3, "stepping back from the first wraps to the last");
+    check(!s.isClip() && s.slideElapsedSec() == 0.0, "a step resets the timing (and the clip flag, until the slide loads)");
+    s.onSlideLoaded({});
+    check(!s.isClip(), "a still loaded over a clip: no clip timing is left");
+
+    // A clip that fails to open goes through the picture rules (skip / pause on a network error).
+    s.setFolder({"a.jpg", "b.webm", "c.jpg"}, 1, true);
+    s.onClipLoaded(1.0);
+    auto fa = s.onSlideLoadFailed(false);
+    check(fa.skipToNext && fa.nextIndex == 2, "an unreadable clip in a running slideshow: skip to the next picture");
+    fa = s.onSlideLoadFailed(true);
+    check(!fa.skipToNext && !s.playing(), "a network error on a clip: the slideshow pauses");
+}
+
+// ===========================================================================================================
+// .webm clips made here (VP8 / VP9, with and without audio, short and longer than 240 frames): the video
+// path the slideshow uses opens each one, decodes frames, and has no GIF frame cap.
+static void testWebClips() {
+    std::printf("== .webm clips (the video path)\n");
+    const std::string d = g_dir + "/clips";
+    fs::remove_all(d);
+    fs::create_directories(d);
+    if (!haveTool("ffmpeg")) { skip("webm clips (no ffmpeg CLI)"); return; }
+    struct Clip { const char* name; const char* vcodec; bool audio; int seconds; };
+    const Clip clips[] = {
+        {"vp8 no audio.webm", "libvpx", false, 2},
+        {"vp8 audio.webm", "libvpx", true, 2},
+        {"vp9 no audio.webm", "libvpx-vp9", false, 2},
+        {"vp9 audio.webm", "libvpx-vp9", true, 2},
+        {"vp8 300 frames.webm", "libvpx", false, 12},  // 12 s x 25 fps: more than the GIF cap's 240 frames
+    };
+    for (const Clip& c : clips) {
+        const std::string out = d + "/" + c.name;
+        const std::string cmd = "cd " + d + " && ffmpeg -y -v error -f lavfi -i testsrc2=size=320x240:rate=25 " +
+                                (c.audio ? "-f lavfi -i sine=frequency=440:sample_rate=48000 -c:a libopus -b:a 32k " : "") +
+                                "-t " + std::to_string(c.seconds) + " -c:v " + c.vcodec + " -b:v 300k" +
+                                (c.audio ? " -shortest" : "") + " '" + c.name + "'";
+        if (!run(cmd) || fs::file_size(out) == 0) {
+            skip(std::string("webm: could not encode ") + c.name);
+            continue;
+        }
+        check(isWebClipFile(c.name) && !isPictureFile(c.name), std::string(c.name) + ": a web clip, not a picture");
+        MediaEngine e;
+        e.setMuted(true);
+        if (!e.open(out)) {
+            check(false, std::string(c.name) + " opens as a video (" + e.lastError() + ")");
+            continue;
+        }
+        check(e.width() == 320 && e.height() == 240 && std::fabs(e.duration() - c.seconds) < 0.6,
+              std::string(c.name) + ": opens as a video, 320x240, " + std::to_string(c.seconds) + " s (" +
+                  e.codecName() + ")");
+        const bool hasAudio = !e.audioStreams().empty();
+        check(!e.audioOnly() && hasAudio == c.audio,
+              std::string(c.name) + (c.audio ? ": has its audio track" : ": no audio track (silent clip)"));
+        // Frames arrive (the screen shows video): software decode here, hardware on the headset.
+        e.setPaused(false);
+        VideoFrame f;
+        int frames = 0;
+        const auto t0 = std::chrono::steady_clock::now();
+        while (std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() < 10.0 && frames < 10) {
+            if (e.latestFrame(f) && f.width == 320 && f.height == 240) ++frames;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        check(frames >= 5, std::string(c.name) + ": decodes frames for the screen (" + std::to_string(frames) + ")");
+        if (c.seconds > 10) {
+            // 300 frames: far past the 240-frame GIF cap. Seeking there proves nothing caps it.
+            e.seek(10.0);
+            const auto t1 = std::chrono::steady_clock::now();
+            bool past = false;
+            while (std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count() < 10.0 && !past) {
+                if (e.latestFrame(f) && f.pts >= 9.9) past = true;
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            check(past, "a 300-frame clip plays past frame 240 (the video path, no GIF cap)");
+        }
+        e.close();
+    }
+}
+
+// ===========================================================================================================
 static Browser::Entry entry(const std::string& path, const std::string& label, long long mtime = 0, long long size = 0, bool dir = false) {
     Browser::Entry e;
     e.path = path;
@@ -746,7 +949,9 @@ static void testFolderList() {
     struct F { const char* name; int size; int age; };
     const F files[] = {{"b.jpg", 300, 30}, {"a.png", 100, 10}, {"c.gif", 200, 50}, {"d.webp", 50, 20},
                        {"e.heic", 400, 40}, {"notes.txt", 10, 5}, {"movie.mp4", 999, 5}, {"song.mp3", 5, 5},
-                       {".hidden.jpg", 5, 5}, {"f.AVIF", 60, 60}};
+                       {".hidden.jpg", 5, 5}, {"f.AVIF", 60, 60},
+                       // .webm clips: in the slideshow's list, never in "pictures only"
+                       {"clip.webm", 150, 15}, {"z.webm", 250, 25}, {"g.WEBM", 70, 35}};
     const auto now = fs::file_time_type::clock::now();
     for (const F& f : files) {
         std::ofstream(d + "/" + f.name) << std::string(static_cast<std::size_t>(f.size), 'x');
@@ -766,8 +971,30 @@ static void testFolderList() {
     check(base(collectFolderMedia(target, FolderMediaKind::Pictures, 1, true)) == "f.AVIF c.gif e.heic b.jpg d.webp a.png ", "disk, Oldest first");
     check(base(collectFolderMedia(target, FolderMediaKind::Pictures, 2, false)) == "e.heic b.jpg c.gif a.png f.AVIF d.webp ", "disk, Largest first");
     check(base(collectFolderMedia(target, FolderMediaKind::Pictures, 2, true)) == "d.webp f.AVIF a.png c.gif b.jpg e.heic ", "disk, Smallest first");
-    check(base(collectFolderMedia(d + "/movie.mp4", FolderMediaKind::Videos, 0, false)) == "movie.mp4 ", "videos kind: only the video");
+    check(base(collectFolderMedia(d + "/movie.mp4", FolderMediaKind::Videos, 0, false)) == "clip.webm g.WEBM movie.mp4 z.webm ",
+          "videos kind: only the videos (the .webm clips are videos too, as before)");
     check(base(collectFolderMedia(d + "/song.mp3", FolderMediaKind::Audio, 0, false)) == "song.mp3 ", "audio kind: only the track");
+    // Pictures and web clips (the slideshow's list): the clips join in the folder's own sort order.
+    check(base(collectFolderMedia(target, FolderMediaKind::PicturesAndClips, 0, false)) ==
+              "a.png b.jpg c.gif clip.webm d.webp e.heic f.AVIF g.WEBM z.webm ",
+          "disk, Name A-Z, pictures and clips: .webm clips are in the list, videos are not");
+    check(base(collectFolderMedia(target, FolderMediaKind::PicturesAndClips, 0, true)) ==
+              "z.webm g.WEBM f.AVIF e.heic d.webp clip.webm c.gif b.jpg a.png ",
+          "disk, Name Z-A, pictures and clips");
+    check(base(collectFolderMedia(target, FolderMediaKind::PicturesAndClips, 1, false)) ==
+              "a.png clip.webm d.webp z.webm b.jpg g.WEBM e.heic c.gif f.AVIF ",
+          "disk, Newest first, pictures and clips");
+    check(base(collectFolderMedia(target, FolderMediaKind::PicturesAndClips, 1, true)) ==
+              "f.AVIF c.gif e.heic g.WEBM b.jpg z.webm d.webp clip.webm a.png ",
+          "disk, Oldest first, pictures and clips");
+    check(base(collectFolderMedia(target, FolderMediaKind::PicturesAndClips, 2, false)) ==
+              "e.heic b.jpg z.webm c.gif clip.webm a.png g.WEBM f.AVIF d.webp ",
+          "disk, Largest first, pictures and clips");
+    check(base(collectFolderMedia(target, FolderMediaKind::PicturesAndClips, 2, true)) ==
+              "d.webp f.AVIF g.WEBM a.png clip.webm c.gif z.webm b.jpg e.heic ",
+          "disk, Smallest first, pictures and clips");
+    check(collectFolderMedia(d + "/clip.webm", FolderMediaKind::Pictures, 0, false).size() == 0,
+          "a .webm is not in the pictures-only list (music and folder videos are unchanged)");
     check(collectFolderMedia(d + "/notes.txt", FolderMediaKind::Pictures, 0, false).empty(), "a path that is not in the list gives an empty list");
     check(collectFolderMedia("", FolderMediaKind::Pictures, 0, false).empty() &&
               collectFolderMedia("https://example.org/a.jpg", FolderMediaKind::Pictures, 0, false).empty(),
@@ -777,16 +1004,24 @@ static void testFolderList() {
                                         entry("smb://nas/pics/sub", "sub", 0, 0, true),
                                         entry("smb://nas/pics/z.jpg", "z.jpg", 1, 5), entry("smb://nas/pics/note.txt", "note.txt"),
                                         entry("smb://nas/pics/m.mp4", "m.mp4"), entry("smb://nas/pics/y.png", "y.png"),
+                                        entry("smb://nas/pics/w.webm", "w.webm"),
                                         entry("smb://nas/other/x.jpg", "x.jpg")};
     ents[0].isBack = true;
     const auto sm = collectFolderMedia("smb://nas/pics/y.png", FolderMediaKind::Pictures, 0, false, &ents, "smb://nas/pics");
     check(joined(sm) == "z.jpg y.png ", "SMB: the browser's order is kept, folders / videos / text / other folders left out");
+    const auto smc = collectFolderMedia("smb://nas/pics/y.png", FolderMediaKind::PicturesAndClips, 0, false, &ents, "smb://nas/pics");
+    check(joined(smc) == "z.jpg y.png w.webm ", "SMB, pictures and clips: the .webm is in the slideshow's list, in the browser's order");
+    const auto smv = collectFolderMedia("smb://nas/pics/m.mp4", FolderMediaKind::Videos, 0, false, &ents, "smb://nas/pics");
+    check(joined(smv) == "m.mp4 w.webm ", "SMB, videos: the folder-video list is unchanged (it always had .webm)");
     const auto sm2 = collectFolderMedia("smb://nas/pics/y.png", FolderMediaKind::Pictures, 0, false, &ents, "smb://nas/elsewhere");
     check(joined(sm2) == "z.jpg y.png ", "SMB: the remote listing counts even if the location text differs (network paths)");
     // a vault listing: decrypted labels decide, disk names are random
-    std::vector<Browser::Entry> vents = {entry("/v/aaa.pvrv", "holiday.jpg"), entry("/v/bbb.pvrv", "clip.mp4"), entry("/v/ccc.pvrv", "beach.png")};
+    std::vector<Browser::Entry> vents = {entry("/v/aaa.pvrv", "holiday.jpg"), entry("/v/bbb.pvrv", "clip.mp4"),
+                                         entry("/v/ccc.pvrv", "beach.png"), entry("/v/ddd.pvrv", "movie.webm")};
     const auto vm = collectFolderMedia("/v/ccc.pvrv", FolderMediaKind::Pictures, 0, false, &vents, "/v");
     check(vm.size() == 2 && vm[0] == "/v/aaa.pvrv" && vm[1] == "/v/ccc.pvrv", "vault listing: decrypted labels pick the pictures");
+    const auto vmc = collectFolderMedia("/v/ccc.pvrv", FolderMediaKind::PicturesAndClips, 0, false, &vents, "/v");
+    check(vmc.size() == 3 && vmc[2] == "/v/ddd.pvrv", "vault listing, pictures and clips: a .webm label is in the slideshow");
     // local fast path: the browser order wins over the disk order
     std::vector<Browser::Entry> loc = {entry(d + "/c.gif", "c.gif"), entry(d + "/a.png", "a.png"), entry(d + "/b.jpg", "b.jpg")};
     check(base(collectFolderMedia(d + "/a.png", FolderMediaKind::Pictures, 0, false, &loc, d)) == "c.gif a.png b.jpg ", "local, browser showing the folder: its order is used");
@@ -803,6 +1038,8 @@ static void testMediaFiles() {
           "isPictureFile: jpg jpeg png gif webp avif heic heif");
     check(isPlayableFile("x.jpg") && isPlayableFile("x.mp4") && isPlayableFile("x.flac") && !isPlayableFile("x.txt"), "pictures are playable (shown and opened)");
     check(isVideoFile("x.mkv") && !isVideoFile("x.jpg") && !isVideoFile("x.flac"), "isVideoFile excludes pictures and audio");
+    check(isWebClipFile("clip.webm") && isWebClipFile("CLIP.WebM") && !isWebClipFile("clip.mp4") && !isWebClipFile("clip.webm.txt"),
+          "isWebClipFile: .webm only (any case), and a .webm is still a video file");
 }
 
 // ===========================================================================================================
@@ -899,6 +1136,8 @@ int main(int argc, char** argv) {
     testSizeLimits();
     testProjectionOfFiles();
     testSlideshow();
+    testSlideshowClips();
+    testWebClips();
     testFolderList();
     testThumbnails();
     testVault();

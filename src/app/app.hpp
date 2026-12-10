@@ -618,6 +618,21 @@ private:
         bool picFirst = true;                     // nothing has been shown on this screen yet
         std::chrono::steady_clock::time_point picShownAt{};
         float picAspect = 16.0f / 9.0f;
+#ifdef PIXELVR_HAVE_MEDIA
+        // A .webm clip in the slideshow plays through this screen's video engine (app_picture.cpp,
+        // docs/PICTURE_VIEWER.md 6.4): the screen shows video while it plays, the dock stays the picture's.
+        bool picClip = false;             // the slide on show is a clip
+        bool picClipOpening = false;      // its open() runs on picClipThread
+        bool picClipReady = false;        // its first frame is on the screen (the slideshow's timers run)
+        bool picClipAbandoned = false;    // a cancelled open is still inside the engine (reaped later)
+        bool picClipEofSeen = false;      // its end was handled (no repeat while the engine still says eof)
+        std::thread picClipThread;
+        std::atomic<bool> picClipThreadDone{true};
+        std::atomic<bool> picClipOpenOk{false};
+        std::string picClipPendingPath;   // a clip slide waiting for an abandoned open to let go
+        double picClipDuration = 0.0;     // seconds (0 = unknown), for the dock
+        bool deferredAfterClipOpen = false;  // a video load waiting for a clip's open (pollMediaOpens starts it)
+#endif
     };
     ScreenState screens_[VulkanRenderer::kMaxVideoSlots];
     int selectedScreen_ = 0;
@@ -765,6 +780,15 @@ private:
     void pictureDock(int slot, bool selected);    // dock texts for the selected picture screen
     void pictureCycleInterval();
     void pictureApplySettings(int slot);
+#ifdef PIXELVR_HAVE_MEDIA
+    // A .webm slide in a picture slideshow (app_picture.cpp): opened and played on the screen's video
+    // engine, with the slideshow's timing on top of it.
+    void startPictureClip(int slot, const std::string& path);  // open it on picClipThread
+    void stopPictureClip(int slot, bool keepLastFrame);        // stop playback / cancel an open
+    bool reapPictureClipOpen(int slot, bool* openOk);          // join a finished open; false while it runs
+    void pictureClipOpened(int slot);                          // its engine is open: timing, audio, aspect
+    void pictureClipFailed(int slot);                          // the open failed: skip or pause like a picture
+#endif
     void pictureForgetPrivate();                  // vault locked: no vault name or turn stays
     std::unordered_map<std::string, int> pictureTurns_;  // quarter turns by file, this session only
     void updateStalls(std::chrono::steady_clock::time_point now);  // "Buffering..." on a stalled stream
