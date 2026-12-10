@@ -82,6 +82,10 @@ public:
         // A file or folder inside a network share (not a workgroup, server or share itself): the
         // only network rows Delete may offer.
         bool inShare = false;
+        // A folder's card shows a mosaic of these pictures / videos directly in it (name order). Empty
+        // for a folder with none (the cache lists it itself); a fallback picture (nested, or audio) is
+        // the single member.
+        std::vector<std::string> previewMembers;
     };
     // Listing order within folders and files: 0 = name, 1 = newest first,
     // 2 = largest first; reversed gives Z-A, oldest first, smallest first.

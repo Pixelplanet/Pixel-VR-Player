@@ -7760,6 +7760,11 @@ int App::run() {
                         const std::string thumbTarget = !e.previewPath.empty()
                             ? e.previewPath
                             : (e.isVideo ? e.path : "");
+                        // A local folder's card: its mosaic (the members are asked for here, only for
+                        // cards on screen).
+                        if (e.isDir && !e.inShare && !isRemotePath(e.path) && !e.path.empty()) {
+                            thumbnailCache_.requestLocalFolder(e.path, e.previewMembers, e.mtime, /*highPriority=*/true);
+                        }
                         if (!thumbTarget.empty() && !isRemotePath(thumbTarget)) {
                             thumbnailCache_.request(thumbTarget, /*highPriority=*/true);
                         } else if (thumbTarget == e.path && isRemotePath(thumbTarget)) {
@@ -7788,7 +7793,9 @@ int App::run() {
                     item.isVideo = e.isVideo;
                     item.isBack = e.isBack;
                     item.path = e.path;
-                    item.previewPath = e.previewPath;
+                    // A folder's card is one picture: the mosaic kept under the folder's own address
+                    // (a file's card is its own thumbnail).
+                    item.previewPath = (e.isDir && !e.path.empty()) ? e.path : e.previewPath;
 
                     const std::string thumbTarget = !e.previewPath.empty()
                         ? e.previewPath
@@ -7796,6 +7803,11 @@ int App::run() {
 
                     ThumbnailCache::MediaMeta meta{};
                     bool hasMeta = false;
+                    if (e.isDir && !e.inShare && !isRemotePath(e.path) && !e.path.empty()) {
+                        // A local folder: its mosaic (composed from the members already made; the
+                        // visible cards ask for the missing ones).
+                        thumbnailCache_.requestLocalFolder(e.path, e.previewMembers, e.mtime);
+                    }
                     if (!thumbTarget.empty() && !isRemotePath(thumbTarget)) {
                         thumbnailCache_.request(thumbTarget);
                         hasMeta = thumbnailCache_.getMeta(thumbTarget, meta);
@@ -7803,7 +7815,7 @@ int App::run() {
                         thumbnailCache_.requestRemote(thumbTarget, e.size, e.mtime);
                         hasMeta = thumbnailCache_.getMeta(thumbTarget, meta);
                     } else if (thumbTarget.empty() && e.isDir && e.inShare) {
-                        // A folder on a share: its largest video's picture, under the folder's address.
+                        // A folder on a share: a mosaic of its pictures / videos, under its address.
                         thumbnailCache_.requestRemoteFolder(e.path, e.mtime);
                         hasMeta = thumbnailCache_.getMeta(e.path, meta);
                     }

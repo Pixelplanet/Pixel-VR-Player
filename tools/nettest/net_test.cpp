@@ -1819,8 +1819,94 @@ void thumbLoginTests(const Target& t) {
     }
 }
 
-// Network folder cards: the picture of the largest video directly in the folder (one listing), none
-// for a folder without one; remembered on disk until the folder's date changes.
+// What a folder card's mosaic should hold, from the served copy: pictures and videos directly in it,
+// in name order, up to 4 (the largest video is one of them). Empty for a folder without one.
+std::vector<std::string> expectedFolderMembers(const fs::path& dir, std::string* mainOut = nullptr) {
+    struct M {
+        std::string name;
+        uintmax_t size = 0;
+    };
+    std::vector<M> media;
+    std::error_code ec;
+    for (const auto& c : fs::directory_iterator(dir, ec)) {
+        const std::string n = c.path().filename().string();
+        if (n.empty() || n[0] == '.' || c.is_directory(ec) || !isVid(n) || isAudioFile(n)) continue;
+        media.push_back({n, c.file_size(ec)});
+    }
+    std::string main;
+    uintmax_t best = 0;
+    for (const M& m : media) {
+        if (m.size > best) {
+            best = m.size;
+            main = m.name;
+        }
+    }
+    std::sort(media.begin(), media.end(), [](const M& a, const M& b) { return a.name < b.name; });
+    std::vector<std::string> names;
+    for (const M& m : media) {
+        if (names.size() >= 4) break;
+        names.push_back(m.name);
+    }
+    if (!main.empty() && names.size() == 4 && std::find(names.begin(), names.end(), main) == names.end()) names.back() = main;
+    if (mainOut) *mainOut = main;
+    return names;
+}
+// A cell of the mosaic holds that member's picture: the average colour of a grid of points in the cell
+// against the same points in the member's thumbnail (a centred crop, as the cache composes it). Mean
+// colours rather than single pixels: the test patterns have sharp edges and noise.
+bool mosaicCellIsMember(const std::vector<uint8_t>& mosaic, int count, int i, const std::vector<uint8_t>& member) {
+    if (member.size() != static_cast<std::size_t>(ThumbnailCache::kWidth) * ThumbnailCache::kHeight * 4) return true;
+    int x = 0, y = 0, w = 0, h = 0;
+    ThumbnailCache::mosaicCell(count, i, x, y, w, h);
+    const double cellAspect = static_cast<double>(w) / h;
+    const double srcAspect = static_cast<double>(ThumbnailCache::kWidth) / ThumbnailCache::kHeight;
+    int cropW = ThumbnailCache::kWidth, cropH = ThumbnailCache::kHeight, offX = 0, offY = 0;
+    if (cellAspect < srcAspect) {
+        cropW = static_cast<int>(std::lround(ThumbnailCache::kHeight * cellAspect));
+        offX = (ThumbnailCache::kWidth - cropW) / 2;
+    } else if (cellAspect > srcAspect) {
+        cropH = static_cast<int>(std::lround(ThumbnailCache::kWidth / cellAspect));
+        offY = (ThumbnailCache::kHeight - cropH) / 2;
+    }
+    long long a[3] = {0, 0, 0}, b[3] = {0, 0, 0};
+    int n = 0;
+    for (int gy = 0; gy < 8; ++gy) {
+        for (int gx = 0; gx < 8; ++gx) {
+            const int cx = x + w * (2 * gx + 1) / 16, cy = y + h * (2 * gy + 1) / 16;
+            const int mx = offX + cropW * (2 * gx + 1) / 16, my = offY + cropH * (2 * gy + 1) / 16;
+            const uint8_t* pc = &mosaic[(static_cast<std::size_t>(cy) * ThumbnailCache::kWidth + cx) * 4];
+            const uint8_t* pm = &member[(static_cast<std::size_t>(my) * ThumbnailCache::kWidth + mx) * 4];
+            for (int k = 0; k < 3; ++k) {
+                a[k] += pc[k];
+                b[k] += pm[k];
+            }
+            ++n;
+        }
+    }
+    const long long d = std::llabs(a[0] / n - b[0] / n) + std::llabs(a[1] / n - b[1] / n) + std::llabs(a[2] / n - b[2] / n);
+    return d <= 45;
+}
+
+// A cell of the mosaic holds a member's picture (not the flat gap colour the empty cells keep).
+bool mosaicCellFilled(const std::vector<uint8_t>& rgba, int count, int i) {
+    int x = 0, y = 0, w = 0, h = 0;
+    ThumbnailCache::mosaicCell(count, i, x, y, w, h);
+    long long diff = 0;
+    int n = 0;
+    for (int gy = 1; gy < 6; ++gy) {
+        for (int gx = 1; gx < 6; ++gx) {
+            const int px = x + w * gx / 6, py = y + h * gy / 6;
+            const uint8_t* p = &rgba[(static_cast<std::size_t>(py) * ThumbnailCache::kWidth + px) * 4];
+            diff += std::abs(p[0] - 20) + std::abs(p[1] - 22) + std::abs(p[2] - 28);
+            ++n;
+        }
+    }
+    return diff / n > 30;
+}
+
+// Network folder cards: a mosaic of up to 4 pictures / videos directly in the folder (its largest video
+// among them, which also gives the card's resolution), one listing, none for a folder without any;
+// remembered on disk until the folder's date changes.
 void thumbFolderTests(const Target& t) {
     const std::string tag = "thumbs/" + t.id + ": folder card: ";
     clearThumbDir();
@@ -1830,60 +1916,92 @@ void thumbFolderTests(const Target& t) {
     for (const Browser::Entry& e : rows(b)) {
         if (e.isDir && e.inShare) folders.push_back(e);
     }
-    // What each should show, from the served copy: its largest video one level in ("" = none).
-    std::map<std::string, std::string> expect;
+    // What each should show, from the served copy.
+    std::map<std::string, std::vector<std::string>> expect;  // folder -> member names
+    std::map<std::string, std::string> mainVideo;
     for (const Browser::Entry& f : folders) {
         std::string label = f.label;
         if (!label.empty() && label.back() == '/') label.pop_back();
-        std::string best;
-        uintmax_t bestSize = 0;
-        std::error_code ec;
-        for (const auto& c : fs::directory_iterator(t.dir / label, ec)) {
-            const std::string n = c.path().filename().string();
-            if (n[0] == '.' || !isVid(n) || !c.is_regular_file()) continue;
-            if (best.empty() || c.file_size() > bestSize) {
-                best = n;
-                bestSize = c.file_size();
-            }
-        }
-        expect[f.path] = best;
+        expect[f.path] = expectedFolderMembers(t.dir / label, &mainVideo[f.path]);
     }
+    // Asks every folder (as App does each frame) until each one with media has all its cells filled and
+    // the picture has been steady for a moment, or time is up.
     auto ask = [&](ThumbnailCache& tc, double secs) {
         std::map<std::string, ThumbGot> got;
         const auto t0 = Clock::now();
+        auto filledFor = Clock::now();
+        bool wasFilled = false;
         while (since(t0) < secs) {
             bool all = true;
             for (const Browser::Entry& f : folders) {
                 ThumbGot& g = got[f.path];
                 tc.requestRemoteFolder(f.path, f.mtime, true);
-                if (!g.pic) g.pic = tc.get(f.path, g.rgba);
+                if (tc.get(f.path, g.rgba)) g.pic = true;  // (the mosaic grows as members arrive)
                 if (!g.meta) g.meta = tc.getMeta(f.path, g.m);
-                if (!expect[f.path].empty() && !(g.pic && g.meta)) all = false;
+                const std::vector<std::string>& want = expect[f.path];
+                if (want.empty()) {
+                    all = all && !g.pic && !g.meta;
+                    continue;
+                }
+                bool full = g.pic && g.meta;
+                if (full) {
+                    for (std::size_t i = 0; i < want.size() && full; ++i) {
+                        full = mosaicCellFilled(g.rgba, static_cast<int>(want.size()), static_cast<int>(i));
+                    }
+                }
+                all = all && full;
             }
-            if (all && since(t0) > 1.0) break;  // (a moment more: folders without a video must stay without)
+            if (all) {
+                if (!wasFilled) {
+                    wasFilled = true;
+                    filledFor = Clock::now();
+                } else if (since(filledFor) > 0.4) {
+                    break;  // (a moment steady: every member is in)
+                }
+            } else {
+                wasFilled = false;
+            }
             nap(20);
         }
         return got;
     };
     ThumbnailCache tc;
-    auto got = ask(tc, 60);
+    auto got = ask(tc, 90);
     std::vector<std::string> bad;
-    int withVideo = 0;
+    int withMedia = 0;
     for (const Browser::Entry& f : folders) {
-        const std::string& want = expect[f.path];
+        const std::vector<std::string>& want = expect[f.path];
         const ThumbGot& g = got[f.path];
         const std::string shows = tc.remoteFolderVideo(f.path);
         if (want.empty()) {
-            if (g.pic || !shows.empty()) bad.push_back(f.label + ": a picture, but no video in it");
+            if (g.pic || g.meta || !shows.empty()) bad.push_back(f.label + ": a picture, but no video in it");
             continue;
         }
-        ++withVideo;
-        if (!(g.pic && g.meta && realPicture(g.rgba) && endsWith(shows, "/" + want))) bad.push_back(f.label + ": " + metaText(g) + ", shows " + shows);
+        ++withMedia;
+        std::string why;
+        if (!g.pic) why = "no picture";
+        else if (!g.meta) why = "no info";
+        else if (!realPicture(g.rgba)) why = "flat picture";
+        else if (!endsWith(shows, "/" + mainVideo[f.path])) why = "shows " + shows;
+        for (std::size_t i = 0; i < want.size() && why.empty(); ++i) {
+            if (!mosaicCellFilled(g.rgba, static_cast<int>(want.size()), static_cast<int>(i))) why = "cell " + std::to_string(i) + " empty";
+        }
+        // The cell holds that member's own thumbnail (the same picture, cropped the same way).
+        for (std::size_t i = 0; i < want.size() && why.empty(); ++i) {
+            std::vector<uint8_t> m;
+            if (!tc.get(f.path + "/" + want[i], m)) continue;
+            if (!mosaicCellIsMember(g.rgba, static_cast<int>(want.size()), static_cast<int>(i), m)) {
+                why = "cell " + std::to_string(i) + " is not " + want[i];
+            }
+        }
+        // A layout with a spare cell (3 members in a 2x2): it stays the empty background.
+        if (why.empty() && want.size() == 3 && mosaicCellFilled(g.rgba, 3, 3)) why = "the spare cell is filled";
+        if (!why.empty()) bad.push_back(f.label + ": " + std::to_string(want.size()) + " members, " + why + ", " + metaText(g) + ", shows " + shows);
     }
-    check(bad.empty() && withVideo >= 5, tag + std::to_string(withVideo) + " folders with a video show their largest one, " +
-                                             std::to_string(folders.size() - withVideo) + " without show none", join(bad, 4));
+    check(bad.empty() && withMedia >= 5, tag + std::to_string(withMedia) + " folders show a mosaic of their largest video with up to 3 more, " +
+                                             std::to_string(folders.size() - withMedia) + " without media show none", join(bad, 4));
     const Browser::Entry* lc = findRow(folders, "Long Clips");
-    check(lc && got[lc->path].m.width == 3840 && got[lc->path].m.height == 2160, tag + "Long Clips shows its 4K video's resolution",
+    check(lc && got[lc->path].m.width == 3840 && got[lc->path].m.height == 2160, tag + "Long Clips's mosaic carries its 4K video's resolution",
           lc ? metaText(got[lc->path]) : "");
     const int listed = tc.netStats().listed;
     ask(tc, 2);
@@ -1903,10 +2021,10 @@ void thumbFolderTests(const Target& t) {
     auto got2 = ask(again, 30);
     int same = 0;
     for (const Browser::Entry& f : folders) same += !expect[f.path].empty() && got2[f.path].pic && got2[f.path].rgba == got[f.path].rgba ? 1 : 0;
-    check(same == withVideo && again.netStats().listed == 0 && again.netStats().opened == 0,
+    check(same == withMedia && again.netStats().listed == 0 && again.netStats().opened == 0,
           tag + "after a restart: from the disk, no listing, nothing opened",
           std::to_string(same) + " same, " + std::to_string(again.netStats().listed) + " listings, " + std::to_string(again.netStats().opened) + " opened");
-    // A bigger video added to a folder (its date changes): listed again, the new one shown.
+    // A bigger video added to a folder (its date changes): listed again, the mosaic has both members.
     runAsRoot({"cp", "-p", (t.dir / "Long Clips/long 4k.mp4").string(), (t.dir / "Thumb Change/bigger clip.mp4").string()});
     runAsRoot({"touch", (t.dir / "Thumb Change").string()});
     navigate(b, t.root);
@@ -1915,11 +2033,17 @@ void thumbFolderTests(const Target& t) {
         if (e.isDir && e.inShare && e.label.rfind("Thumb Change", 0) == 0) folders.push_back(e);
     }
     if (!check(folders.size() == 1, tag + "Thumb Change listed again")) return;
-    expect[folders[0].path] = "bigger clip.mp4";
+    expect[folders[0].path] = expectedFolderMembers(t.dir / "Thumb Change", &mainVideo[folders[0].path]);
     auto got3 = ask(again, 30);
     const ThumbGot& g3 = got3[folders[0].path];
-    check(g3.pic && g3.m.width == 3840 && endsWith(again.remoteFolderVideo(folders[0].path), "/bigger clip.mp4") && again.netStats().listed == 1,
-          tag + "a bigger video added (the folder's date changed): listed again, the new one shown", metaText(g3));
+    int cells = 0;
+    for (std::size_t i = 0; i < expect[folders[0].path].size(); ++i) {
+        cells += g3.pic && mosaicCellFilled(g3.rgba, static_cast<int>(expect[folders[0].path].size()), static_cast<int>(i)) ? 1 : 0;
+    }
+    check(g3.pic && g3.m.width == 3840 && endsWith(again.remoteFolderVideo(folders[0].path), "/bigger clip.mp4") &&
+              again.netStats().listed == 1 && cells == 2,
+          tag + "a bigger video added (the folder's date changed): listed again, both in the mosaic",
+          metaText(g3) + ", " + std::to_string(cells) + " cells, " + std::to_string(again.netStats().listed) + " listings");
 }
 
 // While a network video plays (or buffers) nothing is fetched; paused (full buffer) or closed they come.
@@ -2752,13 +2876,19 @@ void thumbFolderRelistTests() {
         std::string l;
         while (std::getline(in, l)) lines.push_back(l);
     }
-    if (!check(lines.size() == 4, tag + "the note holds the video, its size and date, and when it was listed", std::to_string(lines.size()) + " lines")) return;
+    // "2", when it was listed, the largest video, its size and date, the member count, then each
+    // member's name, size and date (3 lines each).
+    const long long members = lines.size() >= 6 ? std::atoll(lines[5].c_str()) : -1;
+    if (!check(lines.size() == static_cast<std::size_t>(6 + 3 * (members < 0 ? 0 : members)) && members > 0 && !lines[2].empty(),
+               tag + "the note holds when it was listed, the largest video and its members", std::to_string(lines.size()) + " lines")) {
+        return;
+    }
     {
         ThumbnailCache tc;
         check(card(tc) && tc.netStats().listed == 0, tag + "a note from today: no listing after a restart");
     }
     const long long now = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
-    lines[3] = std::to_string(now - 2 * 24 * 3600);
+    lines[1] = std::to_string(now - 2 * 24 * 3600);
     {
         std::ofstream out(note, std::ios::trunc);
         for (const std::string& l : lines) out << l << "\n";

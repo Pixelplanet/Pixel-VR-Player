@@ -60,6 +60,83 @@ constexpr int64_t kNetForgetMs = 10'000;
 // A local file asked for as a visible card within this long is "visible": network thumbnails wait for it.
 constexpr int64_t kLocalVisibleMs = 1'500;
 
+// ---- Folder mosaics -------------------------------------------------------------------------------
+// The gap between cells (and around an empty cell) of a folder card's mosaic: the card's own dark
+// background, so the cells read as separate little pictures.
+const uint8_t kMosaicGap[4] = {20, 22, 28, 255};
+constexpr int kMosaicGapPx = 2;
+
+void ThumbnailCache::mosaicCell(int count, int index, int& x, int& y, int& w, int& h) {
+    count = std::clamp(count, 1, kLocalMosaicCells);
+    const int cols = count <= 1 ? 1 : count <= 4 ? 2 : 3;
+    const int rows = (count + cols - 1) / cols;
+    const int gw = kThumbW - kMosaicGapPx * (cols - 1);
+    const int gh = kThumbH - kMosaicGapPx * (rows - 1);
+    const int baseW = gw / cols, baseH = gh / rows;
+    const int col = index % cols, row = index / cols;
+    w = baseW + (col < gw % cols ? 1 : 0);
+    h = baseH + (row < gh % rows ? 1 : 0);
+    x = col * baseW + std::min(col, gw % cols) + col * kMosaicGapPx;
+    y = row * baseH + std::min(row, gh % rows) + row * kMosaicGapPx;
+}
+
+// One member's 384x216 thumbnail into its cell, centre-cropped to the cell's shape and box-averaged
+// down to it (no cheap nearest-neighbour shimmer at a third of the size).
+static void mosaicBlit(uint8_t* dst, int x0, int y0, int cw, int ch, const uint8_t* src) {
+    int cropW = kThumbW, cropH = kThumbH, offX = 0, offY = 0;
+    const double cellAspect = static_cast<double>(cw) / ch;
+    const double srcAspect = static_cast<double>(kThumbW) / kThumbH;
+    if (cellAspect < srcAspect) {
+        cropW = std::clamp(static_cast<int>(std::lround(kThumbH * cellAspect)), 1, kThumbW);
+        offX = (kThumbW - cropW) / 2;
+    } else if (cellAspect > srcAspect) {
+        cropH = std::clamp(static_cast<int>(std::lround(kThumbW / cellAspect)), 1, kThumbH);
+        offY = (kThumbH - cropH) / 2;
+    }
+    for (int y = 0; y < ch; ++y) {
+        const int sy0 = offY + static_cast<int>(static_cast<int64_t>(y) * cropH / ch);
+        const int sy1 = offY + static_cast<int>(static_cast<int64_t>(y + 1) * cropH / ch);
+        for (int x = 0; x < cw; ++x) {
+            const int sx0 = offX + static_cast<int>(static_cast<int64_t>(x) * cropW / cw);
+            const int sx1 = offX + static_cast<int>(static_cast<int64_t>(x + 1) * cropW / cw);
+            uint32_t r = 0, g = 0, b = 0, a = 0;
+            int n = 0;
+            for (int sy = sy0; sy < std::max(sy1, sy0 + 1); ++sy) {
+                for (int sx = sx0; sx < std::max(sx1, sx0 + 1); ++sx) {
+                    const uint8_t* p = src + (static_cast<std::size_t>(sy) * kThumbW + sx) * 4;
+                    r += p[0];
+                    g += p[1];
+                    b += p[2];
+                    a += p[3];
+                    ++n;
+                }
+            }
+            uint8_t* out = dst + (static_cast<std::size_t>(y0 + y) * kThumbW + (x0 + x)) * 4;
+            out[0] = static_cast<uint8_t>(r / n);
+            out[1] = static_cast<uint8_t>(g / n);
+            out[2] = static_cast<uint8_t>(b / n);
+            out[3] = static_cast<uint8_t>(a / n);
+        }
+    }
+}
+
+// `count` cells (`pics[i]` empty: not made yet), members in the folder's order: an empty cell keeps the
+// gap colour until its member arrives.
+static void composeMosaic(std::vector<uint8_t>& out, const std::vector<std::vector<uint8_t>>& pics) {
+    out.assign(kThumbBytes, 0);
+    for (int i = 0; i < kThumbW * kThumbH; ++i) std::memcpy(out.data() + static_cast<std::size_t>(i) * 4, kMosaicGap, 4);
+    const int count = static_cast<int>(pics.size());
+    for (int i = 0; i < count && i < ThumbnailCache::kLocalMosaicCells; ++i) {
+        if (pics[i].size() != kThumbBytes) continue;
+        int x = 0, y = 0, w = 0, h = 0;
+        ThumbnailCache::mosaicCell(count, i, x, y, w, h);
+        mosaicBlit(out.data(), x, y, w, h, pics[i].data());
+    }
+}
+
+// A folder mosaic on the disk is written further down (after the thumbnail file helpers): the same
+// .rgba/.meta pair as a thumbnail (a vault item encrypted).
+
 struct DiskMetaHeader {
     uint32_t magic = 0x5056524D; // 'PVRM'
     int32_t width = 0;
@@ -231,7 +308,7 @@ ThumbnailCache::~ThumbnailCache() {
     if (netWorker_.joinable()) netWorker_.join();
 }
 
-void ThumbnailCache::request(const std::string& videoPath, bool highPriority) {
+void ThumbnailCache::request(const std::string& videoPath, bool highPriority, bool forcePixels) {
     if (videoPath.empty() || videoPath[0] != '/') return;
     std::lock_guard<std::mutex> lk(mutex_);
     if (cache_.find(videoPath) != cache_.end()) {
@@ -243,8 +320,9 @@ void ThumbnailCache::request(const std::string& videoPath, bool highPriority) {
     }
     // Background requests only fill in what is unknown: with the in-memory cap,
     // re-loading evicted pixels for every listed file would churn forever.
-    // Visible cards ask with high priority and get their pixels back.
-    if (!highPriority) {
+    // Visible cards ask with high priority and get their pixels back. A folder mosaic needs the
+    // member's pixels (forcePixels), but never jumps ahead of a visible card for them.
+    if (!highPriority && !forcePixels) {
         if (const auto m = metaCache_.find(videoPath); m != metaCache_.end() && m->second.ready) return;
     }
     const int64_t now = steadyMs();
@@ -317,6 +395,57 @@ void ThumbnailCache::forgetIf(Pred pred) {
     for (auto it = netItems_.begin(); it != netItems_.end();) it = pred(it->first) ? netItems_.erase(it) : std::next(it);
     for (auto it = netFolderVideo_.begin(); it != netFolderVideo_.end();) it = pred(it->first) ? netFolderVideo_.erase(it) : std::next(it);
     netQueue_.erase(std::remove_if(netQueue_.begin(), netQueue_.end(), pred), netQueue_.end());
+    // Folder mosaics: a folder that moved / was deleted goes entirely; a member that went is dropped
+    // from its folder's roster, whose mosaic is composed again from what is left.
+    for (auto it = localFolders_.begin(); it != localFolders_.end();) {
+        if (pred(it->first)) {
+            for (const std::string& m : it->second.members) {
+                const auto r = localMemberFolder_.find(m);
+                if (r != localMemberFolder_.end() && r->second == it->first) localMemberFolder_.erase(r);
+            }
+            it = localFolders_.erase(it);
+            continue;
+        }
+        auto& list = it->second.members;
+        const std::size_t before = list.size();
+        list.erase(std::remove_if(list.begin(), list.end(), pred), list.end());
+        if (list.size() != before) {
+            it->second.state = 0;  // asked again (a member's picture went)
+            cacheOrder_.erase(std::remove(cacheOrder_.begin(), cacheOrder_.end(), it->first), cacheOrder_.end());
+            cache_.erase(it->first);
+            metaCache_.erase(it->first);
+        }
+        ++it;
+    }
+    for (auto it = localMemberFolder_.begin(); it != localMemberFolder_.end();) {
+        it = pred(it->first) ? localMemberFolder_.erase(it) : std::next(it);
+    }
+    localMosaicQueue_.erase(std::remove_if(localMosaicQueue_.begin(), localMosaicQueue_.end(), pred),
+                            localMosaicQueue_.end());
+    for (auto it = netFolderMembers_.begin(); it != netFolderMembers_.end();) {
+        if (pred(it->first)) {
+            for (const NetMember& m : it->second) {
+                const auto r = netMemberFolder_.find(m.uri);
+                if (r != netMemberFolder_.end() && r->second == it->first) netMemberFolder_.erase(r);
+            }
+            it = netFolderMembers_.erase(it);
+            continue;
+        }
+        auto& list = it->second;
+        const std::size_t before = list.size();
+        list.erase(std::remove_if(list.begin(), list.end(),
+                                  [&](const NetMember& m) { return pred(m.uri); }),
+                   list.end());
+        if (list.size() != before) {
+            cacheOrder_.erase(std::remove(cacheOrder_.begin(), cacheOrder_.end(), it->first), cacheOrder_.end());
+            cache_.erase(it->first);
+            metaCache_.erase(it->first);
+        }
+        ++it;
+    }
+    for (auto it = netMemberFolder_.begin(); it != netMemberFolder_.end();) {
+        it = pred(it->first) ? netMemberFolder_.erase(it) : std::next(it);
+    }
 }
 
 void ThumbnailCache::clearPrivateThumbs() {
@@ -856,6 +985,81 @@ void pruneVaultThumbs(const std::string& dir) {
     }
 }
 
+// A folder mosaic on the disk: the same .rgba/.meta pair as a thumbnail (a vault item encrypted).
+static bool loadMosaicFile(const std::string& base, bool vault, std::vector<uint8_t>& rgba,
+                           ThumbnailCache::MediaMeta& meta) {
+    if (base.empty()) return false;
+    std::string pixels, metaBytes;
+    {
+        std::ifstream in(base + ".rgba", std::ios::binary);
+        if (!in) return false;
+        pixels.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+    {
+        std::ifstream in(base + ".meta", std::ios::binary);
+        if (!in) return false;
+        metaBytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+    if (vault) {
+        std::string plainPixels, plainMeta;
+        if (!vaultcrypto::decryptBlob(pixels, plainPixels) || !vaultcrypto::decryptBlob(metaBytes, plainMeta)) return false;
+        pixels.swap(plainPixels);
+        metaBytes.swap(plainMeta);
+    }
+    if (pixels.size() != kThumbBytes) return false;
+    if (metaBytes.size() < sizeof(DiskMetaHeader) + sizeof(DiskMetaHints)) return false;
+    DiskMetaHeader hdr{};
+    DiskMetaHints hints{};
+    std::memcpy(&hdr, metaBytes.data(), sizeof(hdr));
+    std::memcpy(&hints, metaBytes.data() + sizeof(hdr), sizeof(hints));
+    if (hdr.magic != kMetaMagicV2) return false;
+    meta.width = hdr.width;
+    meta.height = hdr.height;
+    meta.fps = hdr.fps;
+    meta.durationSec = hdr.durationSec;
+    meta.projectionHint = hints.projection;
+    meta.stereoHint = hints.stereo;
+    meta.ready = true;
+    rgba.assign(pixels.begin(), pixels.end());
+    return true;
+}
+
+static void saveMosaicFile(const std::string& base, bool vault, const std::vector<uint8_t>& rgba,
+                           const ThumbnailCache::MediaMeta& meta, const std::string& source) {
+    if (base.empty() || rgba.size() != kThumbBytes) return;
+    const DiskMetaHeader hdr{kMetaMagicV2, meta.width, meta.height, meta.fps, meta.durationSec};
+    const DiskMetaHints hints{meta.projectionHint, meta.stereoHint};
+    if (vault) {
+        std::string plain(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
+        plain.append(reinterpret_cast<const char*>(&hints), sizeof(hints));
+        std::string encPixels, encMeta;
+        if (vaultcrypto::encryptBlob(std::string(rgba.begin(), rgba.end()), encPixels) &&
+            vaultcrypto::encryptBlob(plain, encMeta)) {
+            std::error_code ec;
+            fs::create_directories(fs::path(base).parent_path(), ec);
+            fs::permissions(fs::path(base).parent_path(), fs::perms::owner_all, fs::perm_options::replace, ec);
+            writeBytes(base + ".rgba", encPixels);
+            writeBytes(base + ".meta", encMeta);
+        }
+        return;
+    }
+    {
+        std::ofstream out(base + ".rgba", std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(rgba.data()), static_cast<std::streamsize>(rgba.size()));
+    }
+    writeMeta(base + ".meta", meta, source);
+}
+
+// Where a local folder's mosaic is kept: by path and date, in the normal cache (or encrypted in the
+// vault's thumbnail folder), so a changed folder gets a new one.
+static std::string localFolderBase(const std::string& cacheDir, const std::string& dir, long long mtime) {
+    const std::string key = "dir:" + dir + "\n" + std::to_string(mtime);
+    if (VaultManager::isPrivatePath(dir)) {
+        return VaultManager::instance().thumbsDir() + "/d" + std::to_string(fnv1a64(key));
+    }
+    return cacheDir + "/" + std::to_string(fnv1a64(key));
+}
+
 }  // namespace
 
 void ThumbnailCache::handlePrivate(const std::string& path) {
@@ -985,11 +1189,26 @@ void ThumbnailCache::workerLoop() {
         fs::remove_all(VaultManager::instance().internalVaultDir() + "/.thumbs", ec);
     }
     while (!stop_.load()) {
+        // A folder mosaic first: composing is quick, and a card that is already listed should not show
+        // the plain folder icon for a whole folder of other thumbnails.
+        {
+            std::unique_lock<std::mutex> lk(mutex_);
+            cv_.wait(lk, [this] { return stop_.load() || !localMosaicQueue_.empty() || !queue_.empty(); });
+            if (stop_.load()) break;
+            if (!localMosaicQueue_.empty()) {
+                const std::string dir = localMosaicQueue_.front();
+                localMosaicQueue_.pop_front();
+                lk.unlock();
+                handleLocalFolder(dir);
+                continue;
+            }
+        }
         std::string path;
         {
             std::unique_lock<std::mutex> lk(mutex_);
-            cv_.wait(lk, [this] { return stop_.load() || !queue_.empty(); });
+            cv_.wait(lk, [this] { return stop_.load() || !localMosaicQueue_.empty() || !queue_.empty(); });
             if (stop_.load()) break;
+            if (!localMosaicQueue_.empty()) continue;  // (one arrived while this lock was taken)
             path = queue_.front();
             queue_.pop_front();
             LocalAsk ask;
@@ -1013,6 +1232,7 @@ void ThumbnailCache::workerLoop() {
 
         if (VaultManager::isPrivatePath(path)) {
             handlePrivate(path);
+            localMemberMade(path);  // a vault folder's mosaic fills in too (only while unlocked)
             continue;
         }
         const std::string targetCacheDir = cacheDir_;
@@ -1050,9 +1270,12 @@ void ThumbnailCache::workerLoop() {
                     if (meta.ready) writeMeta(metaFile, meta, path);
                 }
                 fs::last_write_time(cacheFile, fs::file_time_type::clock::now(), ec);  // recently used
-                std::lock_guard<std::mutex> lk(mutex_);
-                remember(path, std::move(data));
-                if (meta.ready) metaCache_[path] = meta;
+                {
+                    std::lock_guard<std::mutex> lk(mutex_);
+                    remember(path, std::move(data));
+                    if (meta.ready) metaCache_[path] = meta;
+                }
+                localMemberMade(path);  // a folder card showing it fills in that cell
                 continue;
             }
         }
@@ -1076,10 +1299,13 @@ void ThumbnailCache::workerLoop() {
                 std::ofstream out(cacheFile, std::ios::binary);
                 out.write(reinterpret_cast<const char*>(rgba.data()), kThumbBytes);
             }
-            std::lock_guard<std::mutex> lk(mutex_);
-            remember(path, std::move(rgba));
+            {
+                std::lock_guard<std::mutex> lk(mutex_);
+                remember(path, std::move(rgba));
+            }
             PIXELVR_LOG_INFO("Thumbnail generated for %s (%dx%d, %.0fs)",
                              log::shown(path).c_str(), meta.width, meta.height, meta.durationSec);
+            localMemberMade(path);  // a folder card showing it fills in that cell
         } else {
             PIXELVR_LOG_WARN("Thumbnail generation failed for %s", log::shown(path).c_str());
             std::lock_guard<std::mutex> lk(mutex_);
@@ -1148,6 +1374,318 @@ std::string ThumbnailCache::remoteFolderVideo(const std::string& uri) {
     return it == netFolderVideo_.end() ? std::string() : it->second;
 }
 
+// ---- Local folder mosaics -------------------------------------------------------------------------
+void ThumbnailCache::pruneLocalFoldersLocked(int64_t now) {
+    if (now - localFoldersPrunedMs_ < kNetForgetMs) return;
+    localFoldersPrunedMs_ = now;
+    for (auto it = localFolders_.begin(); it != localFolders_.end();) {
+        if (now - it->second.askedMs <= kNetForgetMs) {
+            ++it;
+            continue;
+        }
+        // No longer listed (the folder was left): forget the roster, not the mosaic on the disk.
+        for (const std::string& m : it->second.members) {
+            const auto r = localMemberFolder_.find(m);
+            if (r != localMemberFolder_.end() && r->second == it->first) localMemberFolder_.erase(r);
+        }
+        it = localFolders_.erase(it);
+    }
+}
+
+void ThumbnailCache::requestLocalFolder(const std::string& dir, const std::vector<std::string>& members,
+                                        long long mtime, bool highPriority) {
+    if (dir.empty() || dir[0] != '/') return;
+    std::vector<std::string> ask;
+    bool queueJob = false;
+    {
+        std::lock_guard<std::mutex> lk(mutex_);
+        if (stop_.load()) return;
+        const bool vault = VaultManager::isPrivatePath(dir);
+        if (vault && !vaultcrypto::hasKey()) return;  // locked: nothing is listed or kept
+        const int64_t now = steadyMs();
+        pruneLocalFoldersLocked(now);
+        auto& f = localFolders_[dir];
+        if (f.askedMs == 0) {
+            f.mtime = mtime;
+            f.members = members;
+        } else if (f.mtime != mtime || f.members != members) {
+            // The folder changed (or the browser listed it anew): the old mosaic goes and the roster
+            // is the new one. (The disk entry is keyed by the date, so the old one is simply unused.)
+            cacheOrder_.erase(std::remove(cacheOrder_.begin(), cacheOrder_.end(), dir), cacheOrder_.end());
+            cache_.erase(dir);
+            metaCache_.erase(dir);
+            for (const std::string& m : f.members) {
+                const auto r = localMemberFolder_.find(m);
+                if (r != localMemberFolder_.end() && r->second == dir) localMemberFolder_.erase(r);
+            }
+            f.mtime = mtime;
+            f.members = members;
+            f.state = 0;
+        }
+        f.askedMs = now;
+        if (highPriority) f.highMs = now;
+        for (const std::string& m : f.members) localMemberFolder_[m] = dir;
+        if (f.state == 0) {
+            f.state = 1;  // a compose job is queued (it lists the folder when nobody did)
+            localMosaicQueue_.push_back(dir);
+            queueJob = true;
+        }
+        if (highPriority) {
+            // A visible card: its members' thumbnails are asked for (background priority, pixels
+            // included). Not cached and not queued: the worker makes them now.
+            bool anyCached = false;
+            for (const std::string& m : f.members) {
+                if (cache_.count(m) != 0) anyCached = true;
+                else if (queuedPaths_.count(m) == 0) ask.push_back(m);
+            }
+            // (A folder listed while off screen and then scrolled into view: compose from the
+            // members that are already there.)
+            if (f.state == 2 && anyCached) {
+                f.state = 1;
+                localMosaicQueue_.push_back(dir);
+                queueJob = true;
+            }
+        }
+    }
+    if (queueJob) cv_.notify_one();
+    for (const std::string& m : ask) request(m, /*highPriority=*/false, /*forcePixels=*/true);
+}
+
+void ThumbnailCache::composeLocalFolder(const std::string& dir) {
+    std::vector<std::string> members;
+    long long mtime = 0;
+    bool vault = false;
+    {
+        std::lock_guard<std::mutex> lk(mutex_);
+        const auto it = localFolders_.find(dir);
+        if (it == localFolders_.end()) return;
+        members = it->second.members;
+        mtime = it->second.mtime;
+        vault = VaultManager::isPrivatePath(dir);
+        if (vault && !vaultcrypto::hasKey()) {
+            it->second.state = 0;
+            return;
+        }
+    }
+    if (members.empty()) return;
+    members.resize(std::min<std::size_t>(members.size(), kLocalMosaicCells));
+    std::vector<std::vector<uint8_t>> pics(members.size());
+    std::vector<MediaMeta> metas(members.size());
+    {
+        std::lock_guard<std::mutex> lk(mutex_);
+        for (std::size_t i = 0; i < members.size(); ++i) {
+            const auto c = cache_.find(members[i]);
+            if (c != cache_.end() && c->second.size() == kThumbBytes) pics[i] = c->second;
+            const auto m = metaCache_.find(members[i]);
+            if (m != metaCache_.end() && m->second.ready) metas[i] = m->second;
+        }
+    }
+    bool any = false;
+    for (const auto& p : pics) any = any || !p.empty();
+    {
+        std::lock_guard<std::mutex> lk(mutex_);
+        const auto it = localFolders_.find(dir);
+        if (it == localFolders_.end() || it->second.mtime != mtime || it->second.members != members) return;
+        if (vault && !vaultcrypto::hasKey()) return;
+        if (!any) {
+            it->second.state = 2;  // nothing made yet; a member arriving recomposes
+            return;
+        }
+        it->second.state = 3;
+    }
+    std::vector<uint8_t> mosaic;
+    composeMosaic(mosaic, pics);
+    MediaMeta meta{};
+    for (std::size_t i = 0; i < pics.size(); ++i) {
+        if (!pics[i].empty() && metas[i].ready) {
+            meta = metas[i];
+            break;
+        }
+    }
+    saveMosaicFile(localFolderBase(cacheDir_, dir, mtime), vault, mosaic, meta, dir);
+    std::lock_guard<std::mutex> lk(mutex_);
+    const auto it = localFolders_.find(dir);
+    if (it == localFolders_.end() || it->second.mtime != mtime || it->second.members != members) return;
+    if (vault && !vaultcrypto::hasKey()) return;
+    remember(dir, std::move(mosaic));
+    if (meta.ready) metaCache_[dir] = meta;
+}
+
+void ThumbnailCache::localMemberMade(const std::string& path) {
+    std::string folder;
+    {
+        std::lock_guard<std::mutex> lk(mutex_);
+        const auto it = localMemberFolder_.find(path);
+        if (it == localMemberFolder_.end()) return;
+        folder = it->second;
+        const auto f = localFolders_.find(folder);
+        if (f == localFolders_.end()) return;
+        if (f->second.state == 1) return;  // the queued job composes with it
+    }
+    composeLocalFolder(folder);
+}
+
+void ThumbnailCache::handleLocalFolder(const std::string& dir) {
+    std::vector<std::string> members;
+    long long mtime = 0;
+    bool vault = false, needList = false;
+    {
+        std::lock_guard<std::mutex> lk(mutex_);
+        const auto it = localFolders_.find(dir);
+        if (it == localFolders_.end() || it->second.state != 1) return;
+        members = it->second.members;
+        mtime = it->second.mtime;
+        vault = VaultManager::isPrivatePath(dir);
+        if (vault && !vaultcrypto::hasKey()) {
+            it->second.state = 0;
+            return;
+        }
+        needList = members.empty();
+    }
+    if (needList) {
+        // Nobody listed it for us (a bookmark, or a folder without a preview): one level, pictures
+        // and videos in name order, audio only when there is nothing else. (Encrypted vault files
+        // cannot be told apart here: the browser lists a vault folder.)
+        std::vector<std::string> media, sound;
+        std::error_code ec;
+        for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+            const fs::path p = it->path();
+            const std::string name = p.filename().string();
+            if (name.empty() || name[0] == '.') continue;
+            std::error_code sec;
+            if (it->is_directory(sec)) continue;
+            if (isPictureFile(name) || isVideoFile(name)) media.push_back(name);
+            else if (isAudioFile(name)) sound.push_back(name);
+        }
+        std::sort(media.begin(), media.end());
+        std::sort(sound.begin(), sound.end());
+        if (media.empty()) media = sound;
+        if (media.size() > static_cast<std::size_t>(kLocalMosaicCells)) media.resize(kLocalMosaicCells);
+        members.clear();
+        for (const std::string& n : media) members.push_back(dir + "/" + n);
+        bool empty = false;
+        {
+            std::lock_guard<std::mutex> lk(mutex_);
+            const auto f = localFolders_.find(dir);
+            if (f == localFolders_.end() || f->second.state != 1 || f->second.mtime != mtime) return;
+            if (f->second.members.empty()) {
+                // (A browser list that arrived meanwhile is the better one: it follows its own order.)
+                for (const std::string& m : members) localMemberFolder_[m] = dir;
+                f->second.members = members;
+            }
+            members = f->second.members;
+            empty = members.empty();
+            if (empty) f->second.state = 2;  // no media: nothing to compose (asked again if it changes)
+        }
+        if (empty) return;
+    }
+    if (members.empty()) {
+        std::lock_guard<std::mutex> lk(mutex_);
+        const auto f = localFolders_.find(dir);
+        if (f != localFolders_.end()) f->second.state = 2;
+        return;
+    }
+    // Made before, at this folder date: from the disk, the members are not read again.
+    std::vector<uint8_t> rgba;
+    MediaMeta meta{};
+    if (loadMosaicFile(localFolderBase(cacheDir_, dir, mtime), vault, rgba, meta)) {
+        std::lock_guard<std::mutex> lk(mutex_);
+        const auto f = localFolders_.find(dir);
+        if (f == localFolders_.end() || f->second.state != 1 || f->second.mtime != mtime) return;
+        if (vault && !vaultcrypto::hasKey()) return;
+        remember(dir, std::move(rgba));
+        if (meta.ready) metaCache_[dir] = meta;
+        f->second.state = 3;
+        return;
+    }
+    composeLocalFolder(dir);
+}
+
+
+
+// (mutex_ held) A failure remembered for this file at this size and date is tried again when the file
+// changed, when the login changed (kind 1) or after netRetryMs_ (kind 2).
+bool ThumbnailCache::netRetryAllowedLocked(const std::string& uri, long long size, long long mtime, int64_t now) {
+    const auto f = netFailed_.find(uri);
+    if (f == netFailed_.end()) return true;
+    NetFail& nf = f->second;
+    bool again = nf.size != size || nf.mtime != mtime;  // changed: try the new one
+    if (!again && nf.kind == 1 && now - nf.atMs >= kLoginLookMs) {
+        nf.atMs = now;
+        again = !SmbCredentialsManager::instance().loginBlocked(uri);  // signed in since
+    }
+    if (!again && nf.kind == 2) again = now - nf.atMs >= netRetryMs_;
+    if (!again) return false;
+    netFailed_.erase(f);
+    return true;
+}
+
+// (mutex_ held) An entry changed on the share since it was last listed: its picture, info and record go
+// (memory and disk; a folder's: which video it showed and its roster, not the members' own thumbnails).
+void ThumbnailCache::forgetNetChangeLocked(const std::string& uri, long long size, long long mtime, bool folder,
+                                           bool vault) {
+    cacheOrder_.erase(std::remove(cacheOrder_.begin(), cacheOrder_.end(), uri), cacheOrder_.end());
+    cache_.erase(uri);
+    metaCache_.erase(uri);
+    netItems_.erase(uri);
+    std::error_code ec;
+    if (folder) {
+        netFolderVideo_.erase(uri);
+        const auto list = netFolderMembers_.find(uri);
+        if (list != netFolderMembers_.end()) {
+            for (const NetMember& m : list->second) {
+                const auto r = netMemberFolder_.find(m.uri);
+                if (r != netMemberFolder_.end() && r->second == uri) netMemberFolder_.erase(r);
+            }
+            netFolderMembers_.erase(list);
+        }
+        const std::string note = remoteBase(cacheDir_, "dir:" + uri, size, mtime, vault);
+        if (!note.empty() && mtime != 0) fs::remove(note + ".dir", ec);
+        // The folder's mosaic is keyed by its address at that date.
+        const std::string mosaic = remoteBase(cacheDir_, uri, 0, mtime, vault);
+        if (!mosaic.empty()) {
+            fs::remove(mosaic + ".rgba", ec);
+            fs::remove(mosaic + ".meta", ec);
+        }
+        return;
+    }
+    const std::string old = remoteBase(cacheDir_, uri, size, mtime, vault);
+    if (!old.empty()) {
+        fs::remove(old + ".rgba", ec);
+        fs::remove(old + ".meta", ec);
+    }
+}
+
+// (mutex_ held) One member of a visible folder card: as requestNet for a file, but background priority
+// (a member never pushes a visible card back) and the pixels are always wanted for the mosaic.
+void ThumbnailCache::askNetMemberLocked(const std::string& uri, long long size, long long mtime, bool high) {
+    if (stop_.load() || !isRemotePath(uri)) return;
+    const int64_t now = steadyMs();
+    const auto known = netInfo_.find(uri);
+    const bool same = known != netInfo_.end() && known->second.askedMs != 0 && known->second.size == size &&
+                      known->second.mtime == mtime && !known->second.folder;
+    const bool vault = same ? known->second.vault : SmbCredentialsManager::isVaultShareUri(uri);
+    if (vault && !vaultcrypto::hasKey()) return;
+    NetInfo& info = same ? known->second : netInfo_[uri];
+    if (info.askedMs != 0 && (info.size != size || info.mtime != mtime)) {
+        forgetNetChangeLocked(uri, info.size, info.mtime, /*folder=*/false, vault);
+    }
+    if (info.size != size || info.mtime != mtime) info.slowMisses = 0;
+    info.size = size;
+    info.mtime = mtime;
+    info.askedMs = now;
+    if (high) info.highMs = now;
+    info.folder = false;
+    info.vault = vault;
+    if (cache_.find(uri) != cache_.end() || uri == netCurrent_) return;
+    if (!netRetryAllowedLocked(uri, size, mtime, now)) return;
+    if (netQueued_.find(uri) != netQueued_.end()) return;
+    netQueue_.push_back(uri);
+    netQueued_[uri] = true;
+    if (!netWorker_.joinable()) netWorker_ = std::thread([this] { netLoop(); });
+    netCv_.notify_one();
+}
+
 void ThumbnailCache::requestNet(const std::string& uri, long long size, long long mtime, bool highPriority, bool folder) {
 #ifndef PIXELVR_HAVE_MEDIA
     return;  // (no FFmpeg: no network thumbnails; the worker never starts)
@@ -1164,29 +1702,13 @@ void ThumbnailCache::requestNet(const std::string& uri, long long size, long lon
                       known->second.mtime == mtime && known->second.folder == folder;
     const bool vault = same ? known->second.vault : SmbCredentialsManager::isVaultShareUri(uri);
     if (vault && !vaultcrypto::hasKey()) return;  // locked: nothing is asked for or kept
-    if (same) {
-        known->second.askedMs = now;
-        if (!highPriority && (cache_.count(uri) != 0 || netQueued_.count(uri) != 0 || uri == netCurrent_)) return;
-    }
     NetInfo& info = same ? known->second : netInfo_[uri];
-    if (info.askedMs != 0 && (info.size != size || info.mtime != mtime)) {
-        // Changed on the share since it was last listed: the old picture goes (memory and disk; a
-        // folder's: which video it showed, not that video's own thumbnail).
-        cacheOrder_.erase(std::remove(cacheOrder_.begin(), cacheOrder_.end(), uri), cacheOrder_.end());
-        cache_.erase(uri);
-        metaCache_.erase(uri);
-        netItems_.erase(uri);
-        netFolderVideo_.erase(uri);
-        const std::string old = remoteBase(cacheDir_, info.folder ? "dir:" + uri : uri, info.size, info.mtime, vault);
-        if (!old.empty()) {
-            std::error_code ec;
-            if (info.folder) {
-                if (info.mtime != 0) fs::remove(old + ".dir", ec);
-            } else {
-                fs::remove(old + ".rgba", ec);
-                fs::remove(old + ".meta", ec);
-            }
-        }
+    if (same) {
+        info.askedMs = now;
+        if (highPriority) info.highMs = now;
+    } else if (info.askedMs != 0 && (info.size != size || info.mtime != mtime)) {
+        forgetNetChangeLocked(uri, info.size, info.mtime, info.folder, vault);
+        info.folderDone = false;
     }
     if (info.size != size || info.mtime != mtime) info.slowMisses = 0;
     info.size = size;
@@ -1194,18 +1716,18 @@ void ThumbnailCache::requestNet(const std::string& uri, long long size, long lon
     info.askedMs = now;
     info.folder = folder;
     info.vault = vault;
-    if (cache_.find(uri) != cache_.end() || uri == netCurrent_) return;
-    if (const auto f = netFailed_.find(uri); f != netFailed_.end()) {
-        NetFail& nf = f->second;
-        bool again = nf.size != size || nf.mtime != mtime;  // changed: try the new one
-        if (!again && nf.kind == 1 && now - nf.atMs >= kLoginLookMs) {
-            nf.atMs = now;
-            again = !SmbCredentialsManager::instance().loginBlocked(uri);  // signed in since
+    // A visible folder card: keep its members' thumbnails asked for (each arrival recomposes the
+    // mosaic). Background requests of folders not on screen do not start member reads.
+    if (folder && now - info.highMs < kLocalVisibleMs) {
+        const auto list = netFolderMembers_.find(uri);
+        if (list != netFolderMembers_.end()) {
+            for (const NetMember& m : list->second) askNetMemberLocked(m.uri, m.size, m.mtime, /*high=*/true);
         }
-        if (!again && nf.kind == 2) again = now - nf.atMs >= netRetryMs_;
-        if (!again) return;
-        netFailed_.erase(f);
     }
+    if (!highPriority && (cache_.count(uri) != 0 || netQueued_.count(uri) != 0 || uri == netCurrent_)) return;
+    if (cache_.find(uri) != cache_.end() || uri == netCurrent_) return;
+    if (folder && info.folderDone) return;  // its one listing (or disk note) has been used
+    if (!netRetryAllowedLocked(uri, size, mtime, now)) return;
     // As for local files: background requests only fill in what is unknown.
     if (!highPriority) {
         if (const auto m = metaCache_.find(uri); m != metaCache_.end() && m->second.ready) return;
@@ -1386,7 +1908,7 @@ void ThumbnailCache::handleRemote(const std::string& key, long long keySize, lon
         if (ok && pixels.size() == kThumbBytes && parseMetaBytes(metaBytes, meta)) {
             std::error_code ec;
             fs::last_write_time(base + ".rgba", fs::file_time_type::clock::now(), ec);  // recently used
-            store(std::vector<uint8_t>(pixels.begin(), pixels.end()), meta, 2, nullptr);
+            if (store(std::vector<uint8_t>(pixels.begin(), pixels.end()), meta, 2, nullptr)) netMemberMade(uri);
             return;
         }
     }
@@ -1485,7 +2007,7 @@ void ThumbnailCache::handleRemote(const std::string& key, long long keySize, lon
                          log::shown(uri).c_str(), meta.width, meta.height, meta.durationSec, item.bytes / 1024.0,
                          item.seconds);
     }
-    store(std::move(rgba), meta, 1, &item);
+    if (store(std::move(rgba), meta, 1, &item)) netMemberMade(uri);
 #else
     (void)key, (void)keySize, (void)keyMtime, (void)uri, (void)size, (void)mtime;
 #endif
@@ -1500,38 +2022,87 @@ void ThumbnailCache::handleRemoteFolder(const std::string& uri, long long mtime)
         if (vault && !vaultcrypto::hasKey()) return;
         netFailed_[uri] = NetFail{0, mtime, kind, steadyMs()};
         netFolderVideo_[uri].clear();
+        const auto roster = netFolderMembers_.find(uri);
+        if (roster != netFolderMembers_.end()) {
+            for (const NetMember& m : roster->second) {
+                const auto r = netMemberFolder_.find(m.uri);
+                if (r != netMemberFolder_.end() && r->second == uri) netMemberFolder_.erase(r);
+            }
+            netFolderMembers_.erase(roster);
+        }
     };
     if (SmbCredentialsManager::instance().loginBlocked(uri)) {
         noPicture(1);
         return;
     }
-    // Which video it shows, from the disk while the folder's date is the same (no listing).
+    // Which videos it shows: from the disk while the folder's date is the same (no listing). The note
+    // holds the largest video (what the card is judged by) and the members of its mosaic.
     const std::string pointer = mtime != 0 ? remoteBase(cacheDir_, "dir:" + uri, 0, mtime, vault) : std::string();
     if (mtime != 0 && pointer.empty()) return;  // (vault locked meanwhile)
+    std::string base = uri;
+    while (!base.empty() && base.back() == '/') base.pop_back();
     std::string video;
     long long vSize = 0, vMtime = 0;
+    std::vector<NetMember> members;
     bool known = false;
     if (!pointer.empty()) {
         std::string data, plain;
         if (readBytes(pointer + ".dir", data) && (!vault || vaultcrypto::decryptBlob(data, plain))) {
             if (!vault) plain.swap(data);
             std::istringstream in(plain);
-            std::string sz, mt, at;
+            std::string first;
             // A folder's date does not change when a file in it is replaced in place (or grows): a note
             // older than a day is listed again. (Notes without the listing time: listed again once.)
-            const long long listedAt = std::getline(in, video) && std::getline(in, sz) && std::getline(in, mt) &&
-                                               std::getline(in, at)
-                                           ? std::atoll(at.c_str())
-                                           : -1;
-            const long long age = unixNow() - listedAt;
-            if (listedAt > 0 && age >= 0 && age < kFolderRelistSec) {
-                vSize = std::atoll(sz.c_str());
-                vMtime = std::atoll(mt.c_str());
-                known = true;
-                std::error_code ec;
-                fs::last_write_time(pointer + ".dir", fs::file_time_type::clock::now(), ec);  // recently used
+            if (std::getline(in, first) && first == "2") {
+                std::string atLine, videoLine, szLine, mtLine, countLine;
+                long long listedAt = -1;
+                if (std::getline(in, atLine) && std::getline(in, videoLine) && std::getline(in, szLine) &&
+                    std::getline(in, mtLine) && std::getline(in, countLine)) {
+                    listedAt = std::atoll(atLine.c_str());
+                    video = videoLine;
+                    vSize = std::atoll(szLine.c_str());
+                    vMtime = std::atoll(mtLine.c_str());
+                    const long long n = std::atoll(countLine.c_str());
+                    bool ok = n >= 0 && n <= kNetMosaicCells;
+                    for (long long i = 0; ok && i < n; ++i) {
+                        std::string name, sz, mt;
+                        if (!std::getline(in, name) || !std::getline(in, sz) || !std::getline(in, mt) || name.empty()) {
+                            ok = false;
+                            break;
+                        }
+                        members.push_back(NetMember{base + "/" + name, std::atoll(sz.c_str()), std::atoll(mt.c_str())});
+                    }
+                    if (!ok) members.clear();
+                }
+                const long long age = unixNow() - listedAt;
+                // (No members in it is a note too: the folder has no media, so it is not listed again
+                // on every start.)
+                if (listedAt > 0 && age >= 0 && age < kFolderRelistSec) {
+                    known = true;
+                    std::error_code ec;
+                    fs::last_write_time(pointer + ".dir", fs::file_time_type::clock::now(), ec);  // recently used
+                } else {
+                    members.clear();
+                    video.clear();
+                }
             } else {
-                video.clear();
+                // An older note (which video the card shows): one member, the picture it showed before.
+                std::string sz, mt, at;
+                video = first;
+                const long long listedAt = std::getline(in, sz) && std::getline(in, mt) && std::getline(in, at)
+                                               ? std::atoll(at.c_str())
+                                               : -1;
+                const long long age = unixNow() - listedAt;
+                if (listedAt > 0 && age >= 0 && age < kFolderRelistSec) {
+                    vSize = std::atoll(sz.c_str());
+                    vMtime = std::atoll(mt.c_str());
+                    if (!video.empty()) members.push_back(NetMember{video, vSize, vMtime});
+                    known = true;
+                    std::error_code ec;
+                    fs::last_write_time(pointer + ".dir", fs::file_time_type::clock::now(), ec);
+                } else {
+                    video.clear();
+                }
             }
         }
     }
@@ -1574,40 +2145,162 @@ void ThumbnailCache::handleRemoteFolder(const std::string& uri, long long mtime)
             noPicture(kind);
             return;
         }
-        std::string base = uri;
-        while (!base.empty() && base.back() == '/') base.pop_back();
         long long best = -1;
+        std::vector<const RemoteEntry*> media;
         for (const RemoteEntry& e : list) {
             if (e.dir || e.name.empty() || e.hidden || !isPlayableFile(e.name) || isAudioFile(e.name)) continue;
-            if (static_cast<long long>(e.size) > best) {
-                best = static_cast<long long>(e.size);
+            const long long sz = static_cast<long long>(e.size);
+            if (sz > best) {
+                best = sz;
                 video = base + "/" + e.name;
-                vSize = static_cast<long long>(e.size);
+                vSize = sz;
                 vMtime = static_cast<long long>(e.mtime);
             }
+            media.push_back(&e);
+        }
+        // In the folder's name order, up to the mosaic's cells; the largest video stays one of them
+        // (the card is judged by it, and the info the card shows comes from its thumbnail).
+        std::sort(media.begin(), media.end(),
+                  [](const RemoteEntry* a, const RemoteEntry* b) { return a->name < b->name; });
+        for (std::size_t i = 0; i < media.size() && members.size() < static_cast<std::size_t>(kNetMosaicCells); ++i) {
+            members.push_back(NetMember{base + "/" + media[i]->name, static_cast<long long>(media[i]->size),
+                                        static_cast<long long>(media[i]->mtime)});
+        }
+        if (!video.empty() && members.size() == static_cast<std::size_t>(kNetMosaicCells)) {
+            bool hasMain = false;
+            for (const NetMember& m : members) hasMain = hasMain || m.uri == video;
+            if (!hasMain) members.back() = NetMember{video, vSize, vMtime};
         }
         if (!pointer.empty()) {
-            const std::string plain = (video.empty() ? std::string("\n0\n0\n")
-                                                     : video + "\n" + std::to_string(vSize) + "\n" + std::to_string(vMtime) + "\n") +
-                                      std::to_string(unixNow()) + "\n";
+            std::string plain = "2\n" + std::to_string(unixNow()) + "\n" + video + "\n" + std::to_string(vSize) +
+                                "\n" + std::to_string(vMtime) + "\n" + std::to_string(members.size()) + "\n";
+            for (const NetMember& m : members) {
+                const std::string prefix = base + "/";
+                const std::string name = m.uri.size() > prefix.size() && m.uri.compare(0, prefix.size(), prefix) == 0
+                                             ? m.uri.substr(prefix.size())
+                                             : fileNameOf(m.uri);
+                plain += name + "\n" + std::to_string(m.size) + "\n" + std::to_string(m.mtime) + "\n";
+            }
             std::string enc;
             if (!vault) writeBytes(pointer + ".dir", plain);
             else if (vaultcrypto::encryptBlob(plain, enc)) writeBytes(pointer + ".dir", enc);
         }
     }
-    if (video.empty()) {
+    if (video.empty() || members.empty()) {
         noPicture(3);  // no video in it: asked again when the folder's date changes
         return;
     }
     {
         std::lock_guard<std::mutex> lk(mutex_);
         if (vault && !vaultcrypto::hasKey()) return;
+        auto& roster = netFolderMembers_[uri];
+        for (const NetMember& m : roster) {
+            const auto r = netMemberFolder_.find(m.uri);
+            if (r != netMemberFolder_.end() && r->second == uri) netMemberFolder_.erase(r);
+        }
+        roster = members;
+        for (const NetMember& m : members) netMemberFolder_[m.uri] = uri;
         netFolderVideo_[uri] = video;
+        const auto info = netInfo_.find(uri);
+        if (info != netInfo_.end() && info->second.mtime == mtime) info->second.folderDone = true;
     }
-    handleRemote(uri, 0, mtime, video, vSize, vMtime);
+    // Made before at this folder date: from the disk, nothing over the network (an older note's single
+    // picture loads as a 1x1 mosaic).
+    const std::string mosaicBase = remoteBase(cacheDir_, uri, 0, mtime, vault);
+    if (!mosaicBase.empty()) {
+        std::vector<uint8_t> rgba;
+        MediaMeta meta{};
+        if (loadMosaicFile(mosaicBase, vault, rgba, meta)) {
+            std::lock_guard<std::mutex> lk(mutex_);
+            if (vault && !vaultcrypto::hasKey()) return;
+            const auto info = netInfo_.find(uri);
+            if (info == netInfo_.end() || info->second.mtime != mtime) return;
+            netItems_[uri].result = 2;
+            remember(uri, std::move(rgba));
+            metaCache_[uri] = meta;
+            return;
+        }
+    }
+    // From the members already in memory (usually none on the first pass): requestNet asks for them
+    // while the card is visible, and every arrival recomposes the mosaic.
+    composeNetFolder(uri);
 #else
     (void)uri, (void)mtime;
 #endif
+}
+
+// (worker, no mutex_ held) Asks the app for no network reads: only composes the folder's mosaic from the
+// members whose thumbnails are already in memory. One cell per member in the roster's order, an empty
+// cell until its member arrives.
+void ThumbnailCache::composeNetFolder(const std::string& folderUri) {
+#ifdef PIXELVR_HAVE_MEDIA
+    std::vector<NetMember> members;
+    std::string main;
+    long long mtime = 0;
+    bool vault = false;
+    {
+        std::lock_guard<std::mutex> lk(mutex_);
+        const auto roster = netFolderMembers_.find(folderUri);
+        if (roster == netFolderMembers_.end()) return;
+        const auto info = netInfo_.find(folderUri);
+        if (info == netInfo_.end()) return;
+        members = roster->second;
+        mtime = info->second.mtime;
+        vault = info->second.vault;
+        if (vault && !vaultcrypto::hasKey()) return;
+        const auto v = netFolderVideo_.find(folderUri);
+        if (v != netFolderVideo_.end()) main = v->second;
+    }
+    if (members.empty()) return;
+    std::vector<std::vector<uint8_t>> pics(members.size());
+    std::vector<MediaMeta> metas(members.size());
+    {
+        std::lock_guard<std::mutex> lk(mutex_);
+        for (std::size_t i = 0; i < members.size(); ++i) {
+            const auto c = cache_.find(members[i].uri);
+            if (c != cache_.end() && c->second.size() == kThumbBytes) pics[i] = c->second;
+            const auto m = metaCache_.find(members[i].uri);
+            if (m != metaCache_.end() && m->second.ready) metas[i] = m->second;
+        }
+    }
+    bool any = false;
+    for (const auto& p : pics) any = any || !p.empty();
+    if (!any) return;  // nothing yet: a member arriving composes it
+    // The card is judged by its largest video: its info (resolution) is the folder's, and it is only
+    // ready once that member's thumbnail is.
+    MediaMeta meta{};
+    for (std::size_t i = 0; i < members.size(); ++i) {
+        if (members[i].uri == main && !pics[i].empty() && metas[i].ready) {
+            meta = metas[i];
+            break;
+        }
+    }
+    std::vector<uint8_t> mosaic;
+    composeMosaic(mosaic, pics);
+    saveMosaicFile(remoteBase(cacheDir_, folderUri, 0, mtime, vault), vault, mosaic, meta, folderUri);
+    {
+        std::lock_guard<std::mutex> lk(mutex_);
+        if (vault && !vaultcrypto::hasKey()) return;
+        const auto info = netInfo_.find(folderUri);
+        if (info == netInfo_.end() || info->second.mtime != mtime) return;
+        remember(folderUri, std::move(mosaic));
+        if (meta.ready) metaCache_[folderUri] = meta;
+        netItems_[folderUri].result = 1;
+    }
+#else
+    (void)folderUri;
+#endif
+}
+
+void ThumbnailCache::netMemberMade(const std::string& memberUri) {
+    std::string folder;
+    {
+        std::lock_guard<std::mutex> lk(mutex_);
+        const auto it = netMemberFolder_.find(memberUri);
+        if (it == netMemberFolder_.end()) return;
+        folder = it->second;
+    }
+    composeNetFolder(folder);
 }
 
 } // namespace pixelvr

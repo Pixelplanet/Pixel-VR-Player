@@ -184,6 +184,15 @@ cp "$MEDIA/pic.gif" "Pictures/loop.gif"
 cp "$MEDIA/pic.webm" "Pictures/clip.webm"
 when "Pictures" "2017-02-01 09:00:00"
 when "No Cues" "2017-01-02 09:00:00"
+# Folder cards' mosaics: two and three members (the 2x1 and 3-cell layouts; the folder-card test derives
+# what it expects from here).
+mkdir -p "Mosaic Two" "Mosaic Three"
+cp "$MEDIA/h264.mp4" "Mosaic Two/a first.mp4"
+cp "$MEDIA/hevc.mkv" "Mosaic Two/b second.mkv"
+cp "$MEDIA/h264.mp4" "Mosaic Three/a.mp4"
+cp "$MEDIA/hevc.mkv" "Mosaic Three/b.mkv"
+cp "$MEDIA/moovlast.mp4" "Mosaic Three/c.mp4"
+when "Mosaic Two" "2016-04-04 09:00:00"; when "Mosaic Three" "2016-05-05 09:00:00"
 cp "$H264" "Thumb Change/change me.mp4"
 when "Thumb Change/change me.mp4" "2020-05-05 10:00:00"; when "Thumb Change" "2017-02-02 09:00:00"
 
