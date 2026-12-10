@@ -748,6 +748,20 @@ static void testSlideshowClips() {
     e = s.onClipEnded();
     check(e.advanceSlide && s.index() == 0, "clip, play once: the last slide wraps to the first");
 
+    // A known-length clip is never cut by the interval while it plays: only its end (or a step) moves on.
+    s.setFolder({"a.jpg", "b.webm", "c.jpg"}, 1, true);
+    s.onClipLoaded(10.0);
+    adv = false;
+    for (int i = 0; i < 100; ++i) adv |= s.tick(0.1, true).advanceSlide;  // 10 s of "playing"
+    check(!adv && s.index() == 1, "a running clip of known length: the timer alone never advances (its end does)");
+    s.setSettings(5, true);  // and not in Loop mode either
+    s.setFolder({"a.jpg", "b.webm", "c.jpg"}, 1, true);
+    s.onClipLoaded(10.0);
+    adv = false;
+    for (int i = 0; i < 100; ++i) adv |= s.tick(0.1, true).advanceSlide;
+    check(!adv && s.index() == 1, "Loop: the clip is not cut mid-play when the interval passes (the end decides)");
+    s.setSettings(5, false);
+
     // Loop: a short clip plays again until the interval has passed (and it has played once).
     s.setSettings(5, true);
     s.setFolder({"a.jpg", "b.webm", "c.jpg"}, 1, true);

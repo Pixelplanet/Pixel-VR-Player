@@ -89,7 +89,10 @@ void App::openPicture(const std::string& path, int slot) {
     sc.path = path;
     sc.projection = 0;
     sc.stereo = 0;
-    sc.muted = false;
+    // A picture screen has no volume pill (that place is "Rotate Right"), so a slideshow of .webm clips
+    // starts silent: no audio blasts from a folder the user opened to look at pictures. It follows the
+    // screen's mute state like a video's audio (Audio follow / the mute action can set it).
+    sc.muted = true;
     sc.picLoaded = false;
     sc.pic.reset();
     sc.picNext.reset();
@@ -340,6 +343,19 @@ void App::pictureClipOpened(int slot) {
         stopPictureClip(slot, true);
         return;
     }
+    if (sc.engine.audioOnly()) {  // a sound-only .webm: nothing to show, so it is not a picture
+        PIXELVR_LOG_WARN("Picture: clip on screen %d has no video (audio only)", slot + 1);
+        stopPictureClip(slot, true);
+        sc.picLoaded = sc.pic != nullptr;
+        const SlideshowController::FailAction act = sc.show.onSlideLoadFailed(false);
+        if (act.skipToNext) {
+            renderer_.setScreenTitle(slot, "Skipped a clip without a picture", 3.0f, true);
+            startPictureLoad(slot);
+            return;
+        }
+        renderer_.setScreenTitle(slot, "Cannot open clip: no picture in it", 8.0f, true);
+        return;
+    }
     sc.engine.setVolume(sc.volume);  // the screen's own volume / mute, as a video's audio
     sc.engine.setMuted(true);        // (silent until its first frame is on the screen)
     sc.engine.setPaused(false);      // one frame must arrive even while the slideshow is paused
@@ -358,6 +374,7 @@ void App::pictureClipOpened(int slot) {
 void App::pictureClipFailed(int slot) {
     ScreenState& sc = screens_[slot];
     const std::string why = sc.engine.lastError();
+    stopPictureClip(slot, true);  // (an engine that decoded nothing still goes; a held frame stays)
     sc.picClip = false;
     sc.picClipReady = false;
     sc.picClipDuration = 0.0;
@@ -507,6 +524,10 @@ void App::updatePictures(float dt) {
                 return false;
             };
             if (!sc.picClipReady) {
+                if (sc.engine.decoderFailed()) {  // no picture will come (nothing decoded)
+                    pictureClipFailed(slot);
+                    continue;
+                }
                 // The clip's first frame: from now on the screen shows video (the still underneath goes).
                 const bool got = pumpFrame();
                 if (!got) {

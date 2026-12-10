@@ -249,12 +249,13 @@ engine's end with `onClipEnded()`:
 - Stepping (dock, bumpers, sticks, edge arrows), `i / N` and wrap-around treat pictures, GIFs and clips
   alike; any step resets the timing and stops the clip.
 
-**Audio.** The clip's audio follows the screen's own volume and mute exactly like a video's (the same
-`ScreenState::volume` / `muted`, applied by the frame loop; the picture dock keeps the bottom-row speaker
-button and `Audio follow` works), so a muted screen or a muted clip in a multi-screen `Audio follow` setup
-stays silent. The engine starts muted and is unmuted when its first frame is on screen, so starting a clip
-never makes a noise before a picture is visible; a paused slideshow does not play audio at all. Opening a
-picture screen starts it unmuted, as a video screen does.
+**Audio.** A picture screen has no volume pill of its own (that place in the dock is "Rotate Right"), so a
+picture screen opens **muted**: a folder opened to look at pictures never blasts a clip's sound. The clip's
+audio still follows the screen's own `ScreenState::volume` / `muted` exactly like a video's (applied by the
+frame loop), so `Audio follow` (which unmutes the selected screen) or the mute action (if bound) makes it
+audible, and a muted screen stays silent. The engine also starts muted and is unmuted only when its first
+frame is on screen, so nothing is heard before a picture is visible; a paused slideshow plays no audio at
+all, and a clip that is skipped or fails makes no sound.
 
 **Network, vault and logs.** A clip on a share opens through `MediaEngine`'s usual network path (its own
 connection, counted in `netplay` so thumbnail work yields), is never prefetched (no lookahead for a clip),
