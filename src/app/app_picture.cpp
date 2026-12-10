@@ -18,6 +18,10 @@
 
 namespace pixelvr {
 
+// The strip's model and the dock's drawing agree on the number of cells it takes.
+static_assert(FilmstripModel::kDefaultCapacity == VulkanRenderer::kFilmstripCells,
+              "FilmstripModel capacity and the renderer's filmstrip cells must match");
+
 namespace {
 
 // The name shown for a picture: the file's own name, decrypted inside the vault.
