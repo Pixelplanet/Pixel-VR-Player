@@ -4188,12 +4188,19 @@ void VulkanRenderer::updatePointer() {
                 screenSkipSlot_ = screenHitSlot;  // the skip pill (drawScreenOverlay: lower right)
             }
             if (screenOverlay_[screenHitSlot].nav) {
-                // Episode arrows: the outer 16 % of the screen's width, middle 70 % of its height (a
-                // generous target: a press on the photo's edge must never be missed).
+                // Episode / picture arrows: where they are DRAWN (drawScreenOverlay), not a fixed
+                // fraction: the circle sits at u = 0.0594*ax from the edge with radius 0.0344*ax, so a
+                // portrait photo's arrow (ax ~ 2-3) is well inside the old u > 0.87 band and clicks on
+                // it were ignored. The target is at least the outer 16 % (a generous 16:9 target) and
+                // always covers the drawn circle plus a few percent of slack.
+                const ScreenHitInfo& sh = screenHit_[screenHitSlot];
+                const float dispAspect = (sh.valid && sh.halfH > 0.0f) ? sh.halfW / sh.halfH : (16.0f / 9.0f);
+                const float ax = (16.0f / 9.0f) / std::max(dispAspect, 0.05f);
+                const float edge = std::clamp(0.0594f * ax + 0.0344f * ax + 0.04f, 0.16f, 0.45f);
                 screenNavSlot_ = screenHitSlot;
                 if (screenHitV > 0.15f && screenHitV < 0.85f) {
-                    if (screenHitU < 0.16f) screenNavHover_ = 0;
-                    if (screenHitU > 0.84f) screenNavHover_ = 1;
+                    if (screenHitU < edge) screenNavHover_ = 0;
+                    if (screenHitU > 1.0f - edge) screenNavHover_ = 1;
                 }
             }
             const MusicView& mv = musicViews_[screenHitSlot];

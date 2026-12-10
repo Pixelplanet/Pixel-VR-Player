@@ -375,8 +375,10 @@ The screen-edge arrows, the dock's Prev/Next, the bumpers, the sticks and the D-
   (the previous decode is cancelled), which is what makes fast stepping through an SMB folder work.
 
 The other half of the fix is that the frame thread no longer stalls (section 10.4), so the runtime can
-deliver the press in the first place. The edge-arrow hot zone was also widened from the outer 13 % to
-the outer 16 % of the screen's width (middle 70 % of its height).
+deliver the press in the first place. The edge-arrow hot zone now follows where the arrows are drawn
+instead of a fixed fraction: on a portrait photo the circle sits well inside the old `u > 0.87` band
+(and clicks on it were ignored); the target is at least the outer 16 % of the width (middle 70 % of
+the height), and always covers the drawn circle plus 4 % slack.
 
 ### 10.3 The thumbnail filmstrip (the "filmstrip")
 
