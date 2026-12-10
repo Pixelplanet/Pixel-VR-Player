@@ -1187,6 +1187,9 @@ VulkanRenderer::~VulkanRenderer() {
             if (r.view != VK_NULL_HANDLE) vkDestroyImageView(device_, r.view, nullptr);
             if (r.image != VK_NULL_HANDLE) vkDestroyImage(device_, r.image, nullptr);
             if (r.memory != VK_NULL_HANDLE) vkFreeMemory(device_, r.memory, nullptr);
+            if (r.set != VK_NULL_HANDLE && textPool_ != VK_NULL_HANDLE) {
+                vkFreeDescriptorSets(device_, textPool_, 1, &r.set);
+            }
         }
         retiredWeb_.clear();
         releaseThumbSlot(kScrubThumbSlot);
@@ -2841,7 +2844,8 @@ void VulkanRenderer::destroyWebUpload(WebTexture& t) {
 void VulkanRenderer::retireWebImage(int slot) {
     WebTexture& t = webTex_[slot];
     if (t.image != VK_NULL_HANDLE || t.memory != VK_NULL_HANDLE || t.view != VK_NULL_HANDLE) {
-        retiredWeb_.push_back({t.image, t.memory, t.view});
+        retiredWeb_.push_back({t.image, t.memory, t.view, t.set});
+        t.set = VK_NULL_HANDLE;  // (a new one is allocated with the next image: never rewritten in use)
     }
     t.image = VK_NULL_HANDLE;
     t.memory = VK_NULL_HANDLE;
@@ -2863,6 +2867,9 @@ void VulkanRenderer::reapRetiredWeb() {
         if (r.view != VK_NULL_HANDLE) vkDestroyImageView(device_, r.view, nullptr);
         if (r.image != VK_NULL_HANDLE) vkDestroyImage(device_, r.image, nullptr);
         if (r.memory != VK_NULL_HANDLE) vkFreeMemory(device_, r.memory, nullptr);
+        if (r.set != VK_NULL_HANDLE && textPool_ != VK_NULL_HANDLE) {
+            vkFreeDescriptorSets(device_, textPool_, 1, &r.set);
+        }
     }
     retiredWeb_.clear();
 }
@@ -2918,8 +2925,8 @@ void VulkanRenderer::releasePictureTexture(int slot) {
     WebTexture& t = webTex_[slot];
     if (t.image == VK_NULL_HANDLE && t.view == VK_NULL_HANDLE && t.staging == VK_NULL_HANDLE) return;
     // The screen goes on showing a clip from the video path; the still's image can be big, but the
-    // frame thread must not wait for the device: it is retired and freed once the GPU is done.
-    releaseWebTexture(slot);  // (the descriptor set stays: it is written again by updateWebFrame)
+    // frame thread must not wait for the device: the image and its descriptor set are retired and
+    // freed once the GPU is done (the next upload makes a fresh set).
 }
 
 void VulkanRenderer::setPictureSlot(int slot, bool on) {
@@ -2965,15 +2972,6 @@ void VulkanRenderer::updateWebFrame(int slot, const uint8_t* rgba, int width, in
             vkWaitForFences(device_, 1, &t.uploadFence, VK_TRUE, UINT64_MAX);
             vkResetFences(device_, 1, &t.uploadFence);
             t.uploadPending = false;
-        }
-        // The descriptor set is rewritten below, and the previous picture's command buffers may still
-        // be sampling it: let those (per-view) submissions finish. A size change happens once per
-        // picture, not per frame; this is not a device-wide idle, and no frame waits for the upload.
-        for (int i = 0; i < kRenderPasses; ++i) {
-            if (!viewFenceInFlight_[i] || viewFences_[i] == VK_NULL_HANDLE) continue;
-            vkWaitForFences(device_, 1, &viewFences_[i], VK_TRUE, UINT64_MAX);
-            vkResetFences(device_, 1, &viewFences_[i]);
-            viewFenceInFlight_[i] = false;
         }
         if (t.staging != VK_NULL_HANDLE) vkDestroyBuffer(device_, t.staging, nullptr);
         if (t.stagingMemory != VK_NULL_HANDLE) vkFreeMemory(device_, t.stagingMemory, nullptr);

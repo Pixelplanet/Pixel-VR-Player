@@ -909,19 +909,6 @@ private:
     double perfFeedMs_ = 0.0;
     double perfFrameMs_ = 0.0;
     double perfViewCpuMs_ = 0.0;
-    // Picture work on the frame thread: the texture upload (the 4096 px copy + mip chain that used to
-    // stall the view) and the folder listing when a picture opens. Window totals + the current frame's,
-    // so a slow frame can say which step took the time.
-    double perfUploadMs_ = 0.0;
-    uint64_t perfUploads_ = 0;
-    double perfListMs_ = 0.0;
-    double perfFrameUploadMs_ = 0.0;
-    int perfFrameUploads_ = 0;
-    double perfFrameListMs_ = 0.0;
-    uint64_t perfSlowFrames_ = 0;
-    double perfWorstFrameMs_ = 0.0;
-    // Hands a decoded picture (or an animated frame) to the renderer and times it for the PERF lines.
-    void uploadPictureFrame(int slot, const uint8_t* rgba, int width, int height);
     uint64_t perfLastLate_ = 0;
     uint64_t perfLastWaits_ = 0;
     void playQueueTrack(int slot, int index);
@@ -933,6 +920,20 @@ private:
     int preferredSubtitleTrack(int slot);
     void noteAutoSubtitle(int slot, int track);
 #endif
+
+    // Picture work on the frame thread (app_picture.cpp, also without the media engine): the texture
+    // upload (the 4096 px copy + mip chain that used to stall the view) and the folder listing when a
+    // picture opens. Window totals + the current frame's, so a slow frame can say which step took it.
+    double perfUploadMs_ = 0.0;
+    uint64_t perfUploads_ = 0;
+    double perfListMs_ = 0.0;
+    double perfFrameUploadMs_ = 0.0;
+    int perfFrameUploads_ = 0;
+    double perfFrameListMs_ = 0.0;
+    uint64_t perfSlowFrames_ = 0;
+    double perfWorstFrameMs_ = 0.0;
+    // Hands a decoded picture (or an animated frame) to the renderer and times it for the PERF lines.
+    void uploadPictureFrame(int slot, const uint8_t* rgba, int width, int height);
 
     std::atomic<bool> watchdogRunning_{false};
     std::thread watchdogThread_;

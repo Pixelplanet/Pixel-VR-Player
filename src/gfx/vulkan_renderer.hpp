@@ -1713,6 +1713,7 @@ private:
         VkImage image = VK_NULL_HANDLE;
         VkDeviceMemory memory = VK_NULL_HANDLE;
         VkImageView view = VK_NULL_HANDLE;
+        VkDescriptorSet set = VK_NULL_HANDLE;  // the old descriptor set (freed with its view)
     };
     std::vector<RetiredWeb> retiredWeb_;
     void retireWebImage(int slot);   // moves the image + view out of the slot (the staging stays)
