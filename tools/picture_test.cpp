@@ -894,7 +894,8 @@ static void testWebClips() {
                                 (c.audio ? "-f lavfi -i sine=frequency=440:sample_rate=48000 -c:a libopus -b:a 32k " : "") +
                                 "-t " + std::to_string(c.seconds) + " -c:v " + c.vcodec + " -b:v 300k" +
                                 (c.audio ? " -shortest" : "") + " '" + c.name + "'";
-        if (!run(cmd) || fs::file_size(out) == 0) {
+        std::error_code ce;
+        if (!run(cmd) || !fs::exists(out) || fs::file_size(out, ce) == 0) {
             skip(std::string("webm: could not encode ") + c.name);
             continue;
         }

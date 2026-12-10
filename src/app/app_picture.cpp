@@ -522,13 +522,13 @@ void App::updatePictures(float dt) {
                 return false;
             };
             if (!sc.picClipReady) {
-                if (sc.engine.decoderFailed()) {  // no picture will come (nothing decoded)
-                    pictureClipFailed(slot);
-                    continue;
-                }
                 // The clip's first frame: from now on the screen shows video (the still underneath goes).
                 const bool got = pumpFrame();
                 if (!got) {
+                    if (sc.engine.decoderFailed() || sc.engine.eof()) {  // no picture will come (nothing decoded)
+                        pictureClipFailed(slot);
+                        continue;
+                    }
                     const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                         std::chrono::steady_clock::now() - sc.picShownAt).count();
                     if (ms > 500) {
