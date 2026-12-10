@@ -3139,7 +3139,10 @@ void VulkanRenderer::updateWebFrame(int slot, const uint8_t* rgba, int width, in
     // Submitted, not waited for: the upload is on the same queue before this frame's render, so the
     // render sees it, while the CPU moves on to draw the frame instead of stalling on the GPU (a 4096
     // px picture + its mip chain used to idle the whole device right here, and SteamVR reprojected).
-    vkQueueSubmit(queue_, 1, &su, t.uploadFence);
+    if (vkQueueSubmit(queue_, 1, &su, t.uploadFence) != VK_SUCCESS) {
+        t.initialized = false;  // (a lost device: no fence will signal; never wait for this one)
+        return;
+    }
     t.uploadPending = true;
     t.initialized = true;
     ++frameSerial_[slot];
