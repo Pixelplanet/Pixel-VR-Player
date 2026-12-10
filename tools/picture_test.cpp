@@ -886,13 +886,15 @@ static void testWebClips() {
         {"vp8 audio.webm", "libvpx", true, 2},
         {"vp9 no audio.webm", "libvpx-vp9", false, 2},
         {"vp9 audio.webm", "libvpx-vp9", true, 2},
-        {"vp8 300 frames.webm", "libvpx", false, 12},  // 12 s x 25 fps: more than the GIF cap's 240 frames
+        {"vp8 300 frames.webm", "libvpx", false, 12},    // 12 s x 25 fps: more than the GIF cap's 240 frames
+        {"vp9 300 frames.webm", "libvpx-vp9", false, 12},
     };
     for (const Clip& c : clips) {
         const std::string out = d + "/" + c.name;
+        const std::string fast = std::strcmp(c.vcodec, "libvpx-vp9") == 0 ? " -deadline realtime -cpu-used 8" : "";
         const std::string cmd = "cd " + d + " && ffmpeg -y -v error -f lavfi -i testsrc2=size=320x240:rate=25 " +
                                 (c.audio ? "-f lavfi -i sine=frequency=440:sample_rate=48000 -c:a libopus -b:a 32k " : "") +
-                                "-t " + std::to_string(c.seconds) + " -c:v " + c.vcodec + " -b:v 300k" +
+                                "-t " + std::to_string(c.seconds) + " -c:v " + c.vcodec + " -b:v 300k" + fast +
                                 (c.audio ? " -shortest" : "") + " '" + c.name + "'";
         std::error_code ce;
         if (!run(cmd) || !fs::exists(out) || fs::file_size(out, ce) == 0) {
