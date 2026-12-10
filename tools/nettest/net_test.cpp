@@ -3397,7 +3397,8 @@ void linkDeleteTests() {
                 std::string s;
                 auto add = [&](const char* what, bool there) { s += std::string(s.empty() ? "" : ", ") + what + (there ? " there" : " GONE"); };
                 add("plain/ (sibling)", has(lab / "plain/a.txt") && has(lab / "plain/sub/b.txt"));
-                add("realdir files", has(lab / "withlinks/realdir/in.txt") && has(lab / "withlinks/realdir/sub/deep.txt"));
+                add("realdir/in.txt", has(lab / "withlinks/realdir/in.txt"));
+                add("realdir/sub/deep.txt", has(lab / "withlinks/realdir/sub/deep.txt"));
                 add("far_target/f.txt", has(lab / "other/far_target/f.txt"));
                 add("outside/secret.txt", has(out / "secret.txt"));
                 add("withlinks/", has(lab / "withlinks"));
@@ -3418,9 +3419,13 @@ void linkDeleteTests() {
                 check(cd.c.ok && cd.c.keptLinks == 0 && cd.c.items == 6, tag + "follow symlinks = no: links not listed, none found, 6 items", checkText(cd));
                 check(contains(cd.question, "and 6 items in it") && !contains(cd.question, "This folder contains"), tag + "the question: 6 items, no link note",
                       cd.question);
-                // (It stops at the first folder holding a hidden link: realdir/sub, which holds "up".)
-                check(cd.d.started && !cd.d.ok && contains(cd.d.msg, "not empty") && !has(lab / "withlinks/realdir/in.txt") && has(lab / "plain/a.txt") &&
-                          has(lab / "other/far_target/f.txt") && has(out / "secret.txt"),
+                // (It stops at the first folder holding a hidden link: realdir/sub, which holds "up". Which
+                // entry of realdir the walk reaches first is the server's listing order — readdir order,
+                // not sorted — so either in.txt or sub/deep.txt is what got deleted before it stopped;
+                // both are correct, so require that it deleted one of them, not a fixed one.)
+                check(cd.d.started && !cd.d.ok && contains(cd.d.msg, "not empty") &&
+                          (!has(lab / "withlinks/realdir/in.txt") || !has(lab / "withlinks/realdir/sub/deep.txt")) &&
+                          has(lab / "plain/a.txt") && has(lab / "other/far_target/f.txt") && has(out / "secret.txt"),
                       tag + "the delete stops at the hidden links ('the folder is not empty'); nothing they point to is touched", cd.d.msg + "; " + state());
                 continue;
             }
