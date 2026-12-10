@@ -14,6 +14,9 @@ pkgs=(
   libssh-dev libcurl4-openssl-dev libssl-dev
   libdav1d-dev libgnutls28-dev zlib1g-dev curl xz-utils patch
   libx11-dev libxrandr-dev libxxf86vm-dev libgl-dev
+  # heif-enc (libheif-examples) writes the HEIC / AVIF test pictures, but since libheif 1.19
+  # Debian ships the encoders as separate plugins: x265 for HEIC, rav1e for AVIF.
+  libheif-examples libheif-plugin-x265 libheif-plugin-rav1e
   # distro FFmpeg instead of the bundled 8.0 build
   libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev
 )
