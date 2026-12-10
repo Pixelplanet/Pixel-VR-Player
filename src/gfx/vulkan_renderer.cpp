@@ -3102,6 +3102,10 @@ void VulkanRenderer::pumpPictureUploads() {
                 if (u.image == VK_NULL_HANDLE) {
                     WebTexture pending;
                     if (!createWebImage(pending, u.width, u.height)) {
+                        if (!picUploadWarned_) {
+                            picUploadWarned_ = true;
+                            PIXELVR_LOG_WARN("Picture: the texture could not be made (descriptor pool full)");
+                        }
                         u.dataOwner.reset();
                         u.dataPixels = nullptr;
                         u.width = u.height = 0;
@@ -3329,7 +3333,8 @@ void VulkanRenderer::updateWebFrame(int slot, const uint8_t* rgba, int width, in
     }
     WebTexture& t = webTex_[slot];
     const VkDeviceSize sz = static_cast<VkDeviceSize>(width) * height * 4;
-    if (t.width != width || t.height != height) {
+    // (stagingPtr: a picture slot swapped in its image has no web staging buffer of its own)
+    if (t.width != width || t.height != height || t.stagingPtr == nullptr) {
         // (Re)create a persistent image + mapped staging buffer for this size.
         vkDeviceWaitIdle(device_);
         releaseWebTexture(slot);

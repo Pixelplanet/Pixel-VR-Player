@@ -1758,6 +1758,7 @@ private:
     };
     std::vector<RetiredTexture> retiredTextures_;
     uint64_t framesRendered_ = 0;  // frames begun (retirement counts against this)
+    bool picUploadWarned_ = false;  // (one warning when the descriptor pool cannot take an image)
     double picUploadCpuMs_ = 0.0;
     double picUploadFrameMs_ = 0.0;
     int picUploadChunks_ = 0;
