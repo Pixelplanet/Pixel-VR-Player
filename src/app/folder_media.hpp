@@ -3,7 +3,10 @@
 // picture slideshow, music queue (App::buildMusicQueue), and folder video
 // stepping (App::noteFolderVideos) so all three share the file browser's sort
 // modes (0 = Name, 1 = Newest, 2 = Largest) and sortReversed direction across
-// local folders, network shares, and the vault.
+// local folders, network shares, and the vault. Music keeps two historical
+// rules: a local folder read from the disk is always in natural track order,
+// and the browser listing it is played from is queued as a whole (Bookmarks
+// works as a playlist across folders).
 
 #include "ui/browser.hpp"
 

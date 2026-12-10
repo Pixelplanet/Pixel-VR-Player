@@ -78,6 +78,9 @@ std::vector<std::string> collectFolderMedia(const std::string& targetPath,
     // 1. Fast path: use the file browser's already-sorted listing when it is
     // showing this folder (covers SMB / SFTP / WebDAV shares without an extra
     // round-trip and carries decrypted labels inside an unlocked vault).
+    // Music is the exception: buildMusicQueue has always queued the audio rows of the listing it is
+    // played from, even when that view gathers files from several folders (Bookmarks), so it keeps
+    // doing exactly that.
     if (browserEntries != nullptr) {
         bool listed = false;
         for (const Browser::Entry& e : *browserEntries) {
@@ -87,10 +90,11 @@ std::vector<std::string> collectFolderMedia(const std::string& targetPath,
             }
         }
         const std::string loc = trimTrailingSlash(browserLocation);
-        if (listed && (loc == dir || targetPath[0] != '/')) {
+        const bool musicListing = kind == FolderMediaKind::Audio;
+        if (listed && (musicListing || loc == dir || targetPath[0] != '/')) {
             for (const Browser::Entry& e : *browserEntries) {
                 if (e.isDir || e.isBack || e.isNetwork || e.path.empty()) continue;
-                if (parentFolderOf(e.path) != dir) continue;
+                if (!musicListing && parentFolderOf(e.path) != dir) continue;  // (music: any row in the view)
                 const bool matchLabel = !e.label.empty() && matchesFolderMediaKind(kind, e.label);
                 const bool matchPath = !vaultcrypto::hasExtension(e.path) && matchesFolderMediaKind(kind, e.path);
                 if (matchLabel || matchPath) out.push_back(e.path);
@@ -134,10 +138,11 @@ std::vector<std::string> collectFolderMedia(const std::string& targetPath,
             if (files.size() >= 5000) break;
         }
         std::stable_sort(files.begin(), files.end(), [mode, rev, natural](const FileItem& a, const FileItem& b) {
+            // (Music from the disk keeps the order it has always had, in every browser sort mode and
+            // direction: numbers by value, "2 x" before "10 x". Only the browser's own listing wins.)
+            if (natural) return naturalLess(a.name, b.name);
             if (mode == 1 && a.mtime != b.mtime) return rev ? a.mtime < b.mtime : a.mtime > b.mtime;
             if (mode == 2 && a.size != b.size) return rev ? a.size < b.size : a.size > b.size;
-            // (Music keeps the order it always had from the disk: numbers by value, "2 x" before "10 x".)
-            if (mode == 0 && natural) return rev ? naturalLess(b.name, a.name) : naturalLess(a.name, b.name);
             if (mode == 0 && rev) return b.name < a.name;
             return a.name < b.name;
         });

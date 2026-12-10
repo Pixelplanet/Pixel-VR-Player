@@ -823,7 +823,7 @@ static void testSlideshowClips() {
     check(e.advanceSlide && plays == 7 && endedAt > 20.5 && s.index() == 2,
           "clip, loop, 3 s clip / 20 s interval: loops 7 times, then moves on at 21 s");
 
-    // Paused: its end never moves the slideshow on (the clip is paused with it).
+    // Paused: its end never moves the slideshow on (the clip keeps looping, silently, like a GIF).
     s.setSettings(5, true);
     s.setFolder({"a.jpg", "b.webm", "c.jpg"}, 1, false);
     s.onClipLoaded(1.0);
@@ -850,6 +850,20 @@ static void testSlideshowClips() {
         at = t + 0.1;
     }
     check(adv && at > 4.9 && s.index() == 2, "clip of unknown length: the interval alone moves the slideshow on (5 s)");
+
+    // An unknown length whose end the engine does report: Play Once moves on at that end (before the
+    // interval); Loop restarts it and the interval still decides.
+    s.setSettings(5, false);
+    s.setFolder({"a.jpg", "b.webm", "c.jpg"}, 1, true);
+    s.onClipLoaded(0.0);
+    e = s.onClipEnded();
+    check(e.advanceSlide && s.index() == 2, "clip of unknown length, Play Once: an early end moves the slideshow on too");
+    s.setSettings(5, true);
+    s.setFolder({"a.jpg", "b.webm", "c.jpg"}, 1, true);
+    s.onClipLoaded(0.0);
+    e = s.onClipEnded();
+    check(!e.advanceSlide && e.restart && s.index() == 1, "clip of unknown length, Loop: an early end restarts it");
+    s.setSettings(5, false);
 
     // Stepping across pictures, GIFs and clips alike, with the counter and wrapping.
     s.setSettings(5, false);
@@ -966,6 +980,7 @@ static void testFolderList() {
     struct F { const char* name; int size; int age; };
     const F files[] = {{"b.jpg", 300, 30}, {"a.png", 100, 10}, {"c.gif", 200, 50}, {"d.webp", 50, 20},
                        {"e.heic", 400, 40}, {"notes.txt", 10, 5}, {"movie.mp4", 999, 5}, {"song.mp3", 5, 5},
+                       {"1 x.mp3", 5, 5}, {"2 x.mp3", 5, 5}, {"10 x.mp3", 5, 5},
                        {".hidden.jpg", 5, 5}, {"f.AVIF", 60, 60},
                        // .webm clips: in the slideshow's list, never in "pictures only"
                        {"clip.webm", 150, 15}, {"z.webm", 250, 25}, {"g.WEBM", 70, 35}};
@@ -990,7 +1005,19 @@ static void testFolderList() {
     check(base(collectFolderMedia(target, FolderMediaKind::Pictures, 2, true)) == "d.webp f.AVIF a.png c.gif b.jpg e.heic ", "disk, Smallest first");
     check(base(collectFolderMedia(d + "/movie.mp4", FolderMediaKind::Videos, 0, false)) == "clip.webm g.WEBM movie.mp4 z.webm ",
           "videos kind: only the videos (the .webm clips are videos too, as before)");
-    check(base(collectFolderMedia(d + "/song.mp3", FolderMediaKind::Audio, 0, false)) == "song.mp3 ", "audio kind: only the track");
+    // Music from the disk keeps its natural track order ("2 x" before "10 x") in every browser sort
+    // mode and direction, as it always did (only the browser's own listing decides the order).
+    const std::string audioNatural = "1 x.mp3 2 x.mp3 10 x.mp3 song.mp3 ";
+    check(base(collectFolderMedia(d + "/song.mp3", FolderMediaKind::Audio, 0, false)) == audioNatural,
+          "audio kind: only the tracks, natural order");
+    check(base(collectFolderMedia(d + "/song.mp3", FolderMediaKind::Audio, 0, true)) == audioNatural,
+          "audio kind, Name Z-A: the disk still keeps natural order");
+    check(base(collectFolderMedia(d + "/song.mp3", FolderMediaKind::Audio, 1, false)) == audioNatural &&
+              base(collectFolderMedia(d + "/song.mp3", FolderMediaKind::Audio, 2, false)) == audioNatural,
+          "audio kind, Newest / Largest: the disk still keeps natural order");
+    check(base(collectFolderMedia(d + "/song.mp3", FolderMediaKind::Audio, 1, true)) == audioNatural &&
+              base(collectFolderMedia(d + "/song.mp3", FolderMediaKind::Audio, 2, true)) == audioNatural,
+          "audio kind, Oldest / Smallest: the disk still keeps natural order");
     // Pictures and web clips (the slideshow's list): the clips join in the folder's own sort order.
     check(base(collectFolderMedia(target, FolderMediaKind::PicturesAndClips, 0, false)) ==
               "a.png b.jpg c.gif clip.webm d.webp e.heic f.AVIF g.WEBM z.webm ",
@@ -1042,9 +1069,21 @@ static void testFolderList() {
     // local fast path: the browser order wins over the disk order
     std::vector<Browser::Entry> loc = {entry(d + "/c.gif", "c.gif"), entry(d + "/a.png", "a.png"), entry(d + "/b.jpg", "b.jpg")};
     check(base(collectFolderMedia(d + "/a.png", FolderMediaKind::Pictures, 0, false, &loc, d)) == "c.gif a.png b.jpg ", "local, browser showing the folder: its order is used");
-    // the raw vault folder is never read from the disk
+    // A view that gathers songs from several folders (Bookmarks): the music queue has always queued
+    // its audio rows (a playlist across folders); the picture / video lists stay the file's own folder.
+    std::vector<Browser::Entry> bm = {entry("/bm/d1/song.mp3", "song.mp3"), entry("/bm/d2/other.mp3", "other.mp3"),
+                                     entry("/bm/d2/pic.jpg", "pic.jpg")};
+    check(base(collectFolderMedia("/bm/d1/song.mp3", FolderMediaKind::Audio, 0, false, &bm, "bookmarks://all")) ==
+              "song.mp3 other.mp3 ",
+          "music from a Bookmarks view queues all its audio rows, as before (also from other folders)");
+    check(collectFolderMedia("/bm/d1/song.mp3", FolderMediaKind::PicturesAndClips, 0, false, &bm, "bookmarks://all").empty(),
+          "the slideshow's list is the file's own folder even from a Bookmarks view");
+    // A vault path is private: its name (or its folder) is never read from the disk.
     fs::create_directories(g_dir + "/vaultdir");
-    std::ofstream(g_dir + "/vaultdir/x.jpg") << "x";
+    std::ofstream(g_dir + "/vaultdir/secret.jpg") << "x";
+    std::ofstream(g_dir + "/vaultdir/enc.pvrv") << "x";
+    check(collectFolderMedia(g_dir + "/vaultdir/enc.pvrv", FolderMediaKind::Pictures, 0, false).empty(),
+          "a vault path (.pvrv) is never listed from the raw directory on disk");
 }
 
 static void testMediaFiles() {
