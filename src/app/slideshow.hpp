@@ -107,7 +107,9 @@ public:
     }
 
     // Configures the loaded slide as a .webm clip: the video engine plays it, this only decides when the
-    // slideshow moves on. `durationSec` <= 0 (unknown) falls back to the interval alone.
+    // slideshow moves on. `durationSec` <= 0 (unknown): the interval moves it on like a still; if the
+    // engine reports the clip's end first, onClipEnded() decides as usual (Play Once moves on, Loop
+    // restarts it).
     void onClipLoaded(double durationSec) {
         frameDelaysMs_.clear();
         frameIndex_ = 0;
@@ -161,8 +163,10 @@ public:
 
         if (clip_) {
             // A .webm clip: the video engine plays it in real time; only the slideshow's own interval
-            // runs here (onClipEnded() answers when the clip reaches its end). A paused slideshow pauses
-            // the clip, so its clock stops too. An unknown length is ended by the interval alone.
+            // runs here (onClipEnded() answers when the clip reaches its end). A paused slideshow does
+            // not pause the clip (it keeps playing and looping, silently, like an animated GIF); it only
+            // stops the advance. An unknown length is moved on by the interval (or, before that, by the
+            // clip's end under onClipEnded()).
             if (!playing_) return res;
             slideElapsedSec_ += clampedDt;
             if (clipDurationSec_ <= 0.0 && n > 1 && slideElapsedSec_ + 1e-6 >= intervalSec_) {
@@ -228,7 +232,7 @@ public:
     //  - Play Once (default), running slideshow: move on to the next item straight away.
     //  - Loop, running slideshow: loop it; move on at the first clip end at which the interval has
     //    passed (so the clip has always played through at least once, however long it is).
-    //  - Paused slideshow: never advance (the clip itself is paused with it).
+    //  - Paused slideshow: never advance (the clip keeps playing and looping, silently, like a GIF).
     // A single-item list always loops.
     ClipEndAction onClipEnded() {
         ClipEndAction act;

@@ -248,6 +248,10 @@ void App::pictureShowLoaded(int slot) {
 }
 
 #ifdef PIXELVR_HAVE_MEDIA
+bool App::clipEngineOpening(const ScreenState& sc) const {
+    return sc.picture && (sc.picClipOpening || sc.picClipAbandoned);
+}
+
 // ---- .webm clips in the slideshow (the video path, docs/PICTURE_VIEWER.md 6.4) ---------------------
 // The clip plays on this screen's MediaEngine (hardware decode on the headset, the clip's own audio through
 // the screen's volume / mute) while the picture dock and the slideshow logic stay in charge of stepping and
@@ -272,6 +276,7 @@ void App::startPictureClip(int slot, const std::string& path) {
     sc.picClipPendingPath.clear();
     sc.picShownAt = std::chrono::steady_clock::now();  // (the loading dots count from here)
     sc.engine.resetAbort();
+    sc.engine.setMuted(true);  // silent until its first frame is on the screen (also while a slow open runs)
     sc.picClipOpenOk.store(false, std::memory_order_relaxed);
     sc.picClipThreadDone.store(false, std::memory_order_release);
     sc.picClipThread = std::thread([&sc, path] {
@@ -373,27 +378,28 @@ void App::pictureClipOpened(int slot) {
                      sc.picClipDuration);
 }
 
-void App::pictureClipFailed(int slot) {
+void App::pictureClipFailed(int slot, bool network) {
     ScreenState& sc = screens_[slot];
     const std::string why = sc.engine.lastError();
+    const bool hadFrame = sc.picClipReady;  // (a clip that failed after its first frame keeps that frame)
     stopPictureClip(slot, true);  // (an engine that decoded nothing still goes; a held frame stays)
     sc.picClip = false;
     sc.picClipReady = false;
     sc.picClipDuration = 0.0;
-    // A network failure pauses the slideshow (as for a picture) instead of failing through the whole share.
-    const bool net = isRemotePath(sc.path);
+    // A network failure pauses the slideshow (as for a picture) instead of failing through the whole
+    // share; an unreadable clip (a decoder that gave up) is skipped by a running slideshow.
     PIXELVR_LOG_WARN("Picture: clip on screen %d: %s", slot + 1, log::shown(why).c_str());
-    if (!sc.pic) uploadPicturePlaceholder(renderer_, slot);  // (a still that was on show stays)
-    sc.picLoaded = sc.pic != nullptr;
-    const SlideshowController::FailAction act = sc.show.onSlideLoadFailed(net);
+    if (!sc.pic && !hadFrame) uploadPicturePlaceholder(renderer_, slot);  // (a still that was on show stays)
+    sc.picLoaded = sc.pic != nullptr || hadFrame;
+    const SlideshowController::FailAction act = sc.show.onSlideLoadFailed(network);
     if (act.skipToNext) {
         renderer_.setScreenTitle(slot, "Skipped an unreadable clip", 3.0f, true);
         startPictureLoad(slot);
         return;
     }
-    std::string msg = net ? "Network error loading clip" : "Cannot open clip";
+    std::string msg = network ? "Network error loading clip" : "Cannot open clip";
     if (act.pausedAllFailed) msg = "Cannot open any picture of this folder";
-    else if (net && sc.show.count() > 1) msg += " (slideshow paused)";
+    else if (network && sc.show.count() > 1) msg += " (slideshow paused)";
     renderer_.setScreenTitle(slot, msg, 8.0f, true);
 }
 #endif  // PIXELVR_HAVE_MEDIA
@@ -503,7 +509,7 @@ void App::updatePictures(float dt) {
                 continue;
             }
             if (ok) pictureClipOpened(slot);
-            else pictureClipFailed(slot);
+            else pictureClipFailed(slot, isRemotePath(sc.path));
             if (!sc.picture) continue;
         }
         if (sc.picClip) {
@@ -530,8 +536,13 @@ void App::updatePictures(float dt) {
                 const bool got = pumpFrame();
                 if (!got) {
                     if (sc.engine.decoderFailed() || sc.engine.eof()) {  // no picture will come (nothing decoded)
-                        pictureClipFailed(slot);
+                        pictureClipFailed(slot, isRemotePath(sc.path));
                         continue;
+                    }
+                    if (playbackPausedForAbsence_.load(std::memory_order_relaxed)) {
+                        sc.engine.setMuted(true);
+                        if (!sc.engine.paused()) sc.engine.setPaused(true);
+                        continue;  // (the first frame comes when the headset is worn again)
                     }
                     const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                         std::chrono::steady_clock::now() - sc.picShownAt).count();
@@ -551,7 +562,8 @@ void App::updatePictures(float dt) {
                 // Like an animated GIF, the clip keeps playing while the slideshow is paused; it is only
                 // silent then (a paused picture screen plays no sound). Its audio follows the screen's
                 // mute / volume from now on.
-                sc.engine.setMuted(sc.muted || !sc.show.playing());
+                sc.engine.setMuted(sc.muted || !sc.show.playing() ||
+                                   playbackPausedForAbsence_.load(std::memory_order_relaxed));
                 renderer_.setScreenTitle(slot, std::string(), 0.0f);
                 const int cw = sc.engine.width(), ch = sc.engine.height();
                 const float aspect = ch > 0 ? sc.engine.pixelAspect() * static_cast<float>(cw) / static_cast<float>(ch)
@@ -562,6 +574,19 @@ void App::updatePictures(float dt) {
                 }
             } else {
                 pumpFrame();
+                // A decoder that gives up mid-clip never sets eof (it waits for a seek): without this
+                // the last frame would stay up and the slideshow would never move on. A corrupt file
+                // is not a network error, so a running slideshow skips it instead of pausing the share.
+                if (!sc.engine.eof() && sc.engine.decoderFailed()) {
+                    pictureClipFailed(slot, false);
+                    continue;
+                }
+            }
+            // The headset is off (pause-on-removal): the clip holds with the slideshow until it is back.
+            if (playbackPausedForAbsence_.load(std::memory_order_relaxed)) {
+                sc.engine.setMuted(true);
+                if (!sc.engine.paused()) sc.engine.setPaused(true);
+                continue;
             }
             // Its end: an animated-GIF-like "play once, then next" when the slideshow runs, else a loop
             // (exactly what a GIF does: a paused slideshow keeps it animating but never advances). The

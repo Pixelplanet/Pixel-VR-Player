@@ -239,7 +239,9 @@ engine's end with `onClipEnded()`:
 - **Loop**, slideshow running: the clip loops; at the first end at which `elapsedOnSlide >= interval`, the
   slideshow moves on. It therefore always plays through at least once (a 40 s clip with a 5 s interval is
   shown once in full, not cut at 5 s).
-- **Unknown length** (`duration <= 0`): the interval alone moves the slideshow on, like a still.
+- **Unknown length** (`duration <= 0`): the interval moves the slideshow on like a still — unless the
+  engine reports the clip's end first, which the rules above then decide (Play Once moves on at that
+  end; Loop restarts the clip and waits for the interval).
 - **Paused slideshow**: the clip keeps playing and loops, exactly like an animated GIF (a paused
   slideshow has always kept GIFs looping): the play-pause button stops the slideshow's advance, not the
   animation the user is looking at. It is **silent** while paused (a paused picture screen plays no
@@ -255,6 +257,12 @@ silently, like the GIF it stands in for) or before a clip's first frame is on sc
 with a running slideshow, i.e. after the user pressed Play. The picture dock has no volume pill of its
 own (that place is "Rotate Right"), so a picture screen's sound is controlled by `Audio follow`, by the
 mute action if it is bound, or by the system volume. A clip that is skipped or fails makes no sound.
+
+**Headset removed.** With *Settings › Display & Cinema › Pause When Headset Is Removed* on (the
+default), a playing clip pauses with its sound (the screen keeps the frame) and the slideshow's advance
+holds; it plays on when the headset is worn again. A video behaves as before (it stays paused until the
+user resumes it). With the setting off, a clip keeps playing and the slideshow keeps advancing like a
+video would.
 
 **Network, vault and logs.** A clip on a share opens through `MediaEngine`'s usual network path (its own
 connection, counted in `netplay` so thumbnail work yields), is never prefetched (no lookahead for a clip),

@@ -788,7 +788,12 @@ private:
     bool reapPictureClipOpen(int slot, bool* openOk);          // join a finished open; false while it runs
     bool startPendingPictureClip(int slot);                    // the slide waiting for an abandoned open starts
     void pictureClipOpened(int slot);                          // its engine is open: timing, audio, aspect
-    void pictureClipFailed(int slot);                          // the open failed: skip or pause like a picture
+    // The clip failed to open (`network`: the share, not the file) or its decoder gave up mid-clip:
+    // skip or pause like a picture.
+    void pictureClipFailed(int slot, bool network);
+    // A picture screen's .webm clip whose open() thread still owns the engine: its fields are not safe
+    // to read on the frame thread yet (the video path keeps sc.open false until its open is joined).
+    bool clipEngineOpening(const ScreenState& sc) const;
 #endif
     void pictureForgetPrivate();                  // vault locked: no vault name or turn stays
     std::unordered_map<std::string, int> pictureTurns_;  // quarter turns by file, this session only
@@ -889,8 +894,12 @@ private:
     std::atomic<int64_t> lastFrameHeartbeatMs_{0};
     std::atomic<bool> pendingAutoLock_{false};
     std::atomic<bool> pauseOnRemoval_{true};  // settings mirrors for the watchdog thread
-    // What each screen shows, for the watchdog thread: 0 none, 1 media, 2 web.
+    // What each screen shows, for the watchdog thread: 0 none, 1 media, 2 web, 3 picture slideshow clip
+    // (a playing .webm has sound, so headset removal must pause its engine like a video's).
     std::atomic<int> screenKind_[VulkanRenderer::kMaxVideoSlots] = {};
+    // The watchdog paused playback because the headset was removed (pause-on-removal): the picture
+    // slideshow holds its advance until the headset is worn again and the engines start again.
+    std::atomic<bool> playbackPausedForAbsence_{false};
     std::atomic<bool> pauseLivestreams_{false};
     std::chrono::steady_clock::time_point lastGripFullRelease_{};
     void watchdogLoop();

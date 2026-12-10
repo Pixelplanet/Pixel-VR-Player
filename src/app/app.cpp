@@ -351,6 +351,17 @@ void App::watchdogLoop() {
                 PIXELVR_LOG_INFO("Watchdog: user returned / frame loop resumed (vrPresent=%d xrPresent=%d hbDelta=%lldms)",
                                  (int)vrPresent, (int)xrPresent, static_cast<long long>(nowMs - lastHeartbeat));
                 prevAbsent = false;
+                // Pause-on-removal paused a picture slideshow clip's engine: start it again with the
+                // slideshow itself (a video stays paused; the user resumes it).
+                if (playbackPausedForAbsence_.exchange(false, std::memory_order_acq_rel)) {
+                    for (int slot = 0; slot < VulkanRenderer::kMaxVideoSlots; ++slot) {
+                        if (screenKind_[slot].load(std::memory_order_acquire) == 3) {
+#ifdef PIXELVR_HAVE_MEDIA
+                            screens_[slot].engine.setPaused(false);
+#endif
+                        }
+                    }
+                }
             }
         } else {
             const auto absentElapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -369,12 +380,13 @@ void App::watchdogLoop() {
                         const int kind = screenKind_[slot].load(std::memory_order_acquire);
                         if (kind == 2) {
                             webHosts_[slot].pauseMedia(pauseLivestreams_.load(std::memory_order_relaxed));
-                        } else if (kind == 1) {
+                        } else if (kind == 1 || kind == 3) {
 #ifdef PIXELVR_HAVE_MEDIA
                             screens_[slot].engine.setPaused(true);
 #endif
                         }
                     }
+                    playbackPausedForAbsence_.store(true, std::memory_order_release);
                 }
                 // Only with "Auto-Lock on Headset Removal" on, and never while a vault relocation is running
                 // (an SD card vault transfer can take 30+ minutes while the headset sits on a desk).
@@ -1368,7 +1380,7 @@ void App::updateStats() {
             std::snprintf(buf, sizeof(buf), "Dropped %d / %d frames", vi.dropped, vi.frames);
             statsLines_.emplace_back(buf);
         }
-    } else if (cur().open) {
+    } else if (cur().open && !clipEngineOpening(cur())) {
         std::snprintf(buf, sizeof(buf), "Video %dx%d  %s", cur().engine.width(),
                       cur().engine.height(), cur().engine.codecName().c_str());
         statsLines_.emplace_back(buf);
@@ -1591,7 +1603,7 @@ std::string App::powerStateRow(double renderFps) {
                 }
             }
         }
-        if (sc.opening && !sc.web) {
+        if ((sc.opening || clipEngineOpening(sc)) && !sc.web) {
             ++count;
             s = "opening";
         } else if (sc.open && (!sc.web || sc.webSuspended)) {
@@ -2729,7 +2741,7 @@ void App::selectNextScreen(int dir) {
 
 void App::cycleAudioTrack() {
 #ifdef PIXELVR_HAVE_MEDIA
-    if (cur().open && cur().engine.audioStreams().size() > 1) {
+    if (cur().open && !clipEngineOpening(cur()) && cur().engine.audioStreams().size() > 1) {
         const auto& streams = cur().engine.audioStreams();
         int curStream = cur().engine.currentAudioStream();
         int nextIdx = 0;
@@ -2752,7 +2764,7 @@ void App::cycleAudioTrack() {
 
 void App::openTracksMenu() {
 #ifdef PIXELVR_HAVE_MEDIA
-    if (!cur().open || cur().web) return;
+    if (!cur().open || cur().web || clipEngineOpening(cur())) return;
     const auto audio = cur().engine.audioStreams();
     const auto video = cur().engine.videoStreams();
     // Subtitles: the ones that can be shown first, then picture subtitles (listed, not selectable).
@@ -3898,6 +3910,7 @@ void App::updatePlugins() {
         }
 #ifdef PIXELVR_HAVE_MEDIA
         if (!sc.open || sc.path.empty()) continue;
+        if (clipEngineOpening(sc)) continue;  // (its open thread owns the engine's fields)
         s.kind = PluginScreenSnapshot::Kind::Video;
         s.path = sc.path;
         const bool plex = sc.webSuspended;
@@ -6925,7 +6938,7 @@ int App::run() {
             if (!hubShown && !actionMenu_.visible && !textEntry_.active && !screensUnlocked_ && movingScreen_ < 0) {
                 int ms = -1;
                 const int mh = renderer_.musicHover(ms);
-                if (ms >= 0 && screens_[ms].open && screens_[ms].engine.audioOnly()) {
+                if (ms >= 0 && screens_[ms].open && !screens_[ms].picture && screens_[ms].engine.audioOnly()) {
                     ScreenState& sc = screens_[ms];
                     using VR = VulkanRenderer;
                     if (in.select && mh != VR::kMusicNone && mh != VR::kMusicList) {
@@ -7171,7 +7184,10 @@ int App::run() {
                 // audio-follow button just sets the mutes on selection). A slideshow clip stays silent
                 // until its first frame is on the screen, and while the slideshow is paused (it keeps
                 // animating like a GIF then, but a paused picture screen plays no sound).
-                const bool mute = sc.muted || (sc.picture && sc.picClip && (!sc.picClipReady || !sc.show.playing()));
+                const bool mute = sc.muted ||
+                                  (sc.picture && sc.picClip &&
+                                   (!sc.picClipReady || !sc.show.playing() ||
+                                    playbackPausedForAbsence_.load(std::memory_order_relaxed)));
                 if (sc.web) {
                     webHosts_[slot].setMuted(mute);
                     webHosts_[slot].setVolume(sc.volume);
@@ -7180,8 +7196,9 @@ int App::run() {
                 if (sc.webSuspended && updatePlexPlayback(slot)) continue;
                 sc.engine.setMuted(mute);
                 sc.engine.setVolume(sc.volume);
-                // Music: the next track when one ends.
-                if (sc.engine.audioOnly() && sc.engine.eof() && !sc.queue.empty()) {
+                // Music: the next track when one ends. (A picture screen is never a music queue, and
+                // while its clip's open runs, the engine's audioOnly is not read: see clipEngineOpening.)
+                if (!sc.picture && sc.engine.audioOnly() && sc.engine.eof() && !sc.queue.empty()) {
                     const int next = sc.queue.next(true);
                     if (next >= 0) {
                         playQueueTrack(slot, next);
@@ -7437,7 +7454,12 @@ int App::run() {
             pauseOnRemoval_.store(settings_.pauseOnRemoval(), std::memory_order_relaxed);
             for (int slot = 0; slot < VulkanRenderer::kMaxVideoSlots; ++slot) {
                 const ScreenState& sc = screens_[slot];
-                screenKind_[slot].store(!sc.open || sc.picture ? 0 : (sc.web ? 2 : 1), std::memory_order_release);
+                // (A picture screen with a .webm clip has its engine's sound: kind 3, paused on removal.)
+                const int kind = (!sc.open || (sc.picture && !sc.picClip)) ? 0
+                                 : sc.picture                     ? 3
+                                 : sc.web                         ? 2
+                                                                  : 1;
+                screenKind_[slot].store(kind, std::memory_order_release);
             }
             VulkanRenderer::setKeyboardLayout(settings_.keyboardLayout());
             pauseLivestreams_.store(settings_.pauseLivestreams(), std::memory_order_relaxed);
@@ -9364,7 +9386,7 @@ int App::run() {
                 renderer_.pointerButton() < 0 && !renderer_.pointerOnTimeline() && cur().open && !cur().web &&
                 settings_.projectionMode() == 0
 #ifdef PIXELVR_HAVE_MEDIA
-                && !cur().engine.audioOnly()
+                && !clipEngineOpening(cur()) && !cur().engine.audioOnly()
 #endif
                 ) {
                 int hitSlot = -1;
@@ -9565,7 +9587,7 @@ int App::run() {
                 // its bumpers for the tracks, a web page its own keys).
                 const bool flatShiftOk = !sphereMode && cur().open && !cur().web
 #ifdef PIXELVR_HAVE_MEDIA
-                                         && !cur().engine.audioOnly()
+                                         && !clipEngineOpening(cur()) && !cur().engine.audioOnly()
 #endif
                     ;
                 const bool bumperHeldNow = (sphereMode || flatShiftOk) && (in.previousHeld || in.nextHeld);
@@ -9859,7 +9881,7 @@ int App::run() {
                               std::to_string(webHosts_[selectedScreen_].chaptersVersion());
                     }
 #ifdef PIXELVR_HAVE_MEDIA
-                    else if (cur().open) {
+                    else if (cur().open && !clipEngineOpening(cur())) {
                         chapters = &cur().engine.chapters();
                         key = "f" + std::to_string(selectedScreen_) + ":" + cur().path;
                     }
@@ -9987,7 +10009,7 @@ int App::run() {
                                         ? cur().path
                                         : std::string(),
                                     settings_.stereoMode() == 3 ? 0 : settings_.stereoMode());  // FS3D: one full view
-            if (cur().open && renderer_.pointerOnTimeline() && cur().engine.duration() > 0.0) {
+            if (cur().open && !cur().picture && renderer_.pointerOnTimeline() && cur().engine.duration() > 0.0) {
                 scrubPreview_.request(renderer_.pointerScrub() * cur().engine.duration());
             }
             {
@@ -10063,7 +10085,8 @@ int App::run() {
                             "PERF: render %.1f fps, decode %.1f/%.2f fps | per frame: feed %.1f ms, frame %.1f ms, "
                             "gpu wait %.1f ms, draw %.1f ms | gpu %ld MHz | late %llu, clock waits %llu | eye %dx%d "
                             "| %s | msaa %s, mask %s",
-                            perfFrames_ / since, decFps, cur().engine.frameRate(), perfFeedMs_ / n,
+                            perfFrames_ / since, decFps,
+                            clipEngineOpening(cur()) ? 0.0 : cur().engine.frameRate(), perfFeedMs_ / n,
                             perfFrameMs_ / n, gpuWaitMs / n, perfViewCpuMs_ / n, gpuMhz,
                             static_cast<unsigned long long>(late - perfLastLate_),
                             static_cast<unsigned long long>(waits - perfLastWaits_),
