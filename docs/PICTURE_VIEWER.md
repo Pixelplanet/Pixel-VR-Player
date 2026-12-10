@@ -361,7 +361,13 @@ existing `loadMedia` path, so format, resume point, subtitles and the multi-scre
 same as a bumper step.
 
 `folderPlayKind(name)` lives in `src/util/media_files.hpp` and is unit-tested; the VR exclusion is
-`App::looksImmersive` (remembered format → filename → thumbnail metadata).
+`App::looksImmersive` (remembered format → filename → thumbnail metadata). The same check applies to
+the **playlist's continuation**: a folder can hold flat and VR videos side by side, so the advance at a
+video's end steps over a 180°/360° member (`nextPlaylistVideoIndex()`, headless-tested) and plays the
+next flat one; a folder with nothing flat left ends there instead of switching the screen to immersive.
+A "Play Folder" the "play where?" picker never answered (Cancel, one step back, the browser or hub
+closing, a vault lock, a refused download) is abandoned rather than left pending, so opening that same
+file alone later does not turn into a playlist.
 
 ### 10.2 Every press counts (the step queue)
 
@@ -451,3 +457,9 @@ PERF: folder list 41.0 ms (614 items, frame thread)
 
 The last three separate the **frame-thread** cost (what used to blur the view) from the **background**
 cost (network + decode), so a slow SMB picture shows as a long "shown after" with a tiny upload.
+
+The filmstrip's cell thumbnails follow the same rule: each cell owns its command buffer, fence and
+staging buffer, the copy is *submitted* and not waited for, and a cell whose previous copy is still
+running is simply retried on a later frame — so a slide advance, a scroll or a strip filling in never
+stalls the frame thread. A cell released while its copy runs is freed by the reaper once that fence
+signals and no view submission is drawing it.
