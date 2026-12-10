@@ -397,6 +397,39 @@ public:
         bool rotateEnabled = true;
     };
     void setPictureDock(const PictureDock& d);
+    // The thumbnail filmstrip under the dock (docs/PICTURE_VIEWER.md section 10): for a picture
+    // slideshow and for a "Play Folder" video playlist. Only the visible cells are handed over; the app
+    // keeps the window (FilmstripModel) and asks the ThumbnailCache for the ones on screen.
+    static constexpr int kFilmstripCells = 9;
+    static constexpr float kFilmstripPitch = 0.196f;    // cell centre to cell centre
+    static constexpr float kFilmstripCellW = 0.184f;
+    static constexpr float kFilmstripCellH = 0.104f;
+    struct FilmstripItem {
+        bool hasThumb = false;  // a thumbnail with this key is uploaded in this cell
+        bool current = false;   // the item on the screen
+        bool clip = false;      // a .webm / video (a Play icon when there is no thumbnail)
+        std::string key;        // the thumbnail's identity (path or path+size for network entries)
+    };
+    struct Filmstrip {
+        bool active = false;
+        int offset = 0;  // item index of the first cell
+        int count = 0;   // items in the folder
+        int current = 0; // index of the item on the screen
+        std::vector<FilmstripItem> items;  // the visible cells (<= kFilmstripCells)
+    };
+    void setFilmstrip(const Filmstrip& f);
+    bool filmstripActive() const { return filmstrip_.active && !filmstrip_.items.empty(); }
+    void updateFilmstripThumbnail(int cell, const std::string& key, const uint8_t* rgba, int width, int height);
+    bool pointerOnFilmstrip() const { return pointerOnFilmstrip_; }
+    int filmstripHoverCell() const { return filmstripHoverCell_; }
+    float filmstripPointerX() const { return filmstripPointerX_; }  // panel metres, the drag's input
+    // Number of cells drawn and where the first one is (panel metres): the app's hit/selection helpers.
+    static int filmstripVisibleCells(int itemCount) {
+        return itemCount < 0 ? 0 : (itemCount < kFilmstripCells ? itemCount : kFilmstripCells);
+    }
+    static float filmstripFirstCx(int visibleCells) {
+        return -0.5f * static_cast<float>(std::max(0, visibleCells - 1)) * kFilmstripPitch;
+    }
     // Laser position on a web screen (u right, v down, 0..1) and which slot;
     // false when the laser is not on one.
     bool webPointer(int& slot, float& u, float& v) const {
@@ -1651,6 +1684,7 @@ private:
     };
     SubPicture subPictures_[kMaxVideoSlots];
     void releaseThumbSlot(int slot);
+    void uploadThumbTexture(CardThumbnail& t, const std::string& path, const uint8_t* rgba, int width, int height);
     void releaseWebTexture(int slot);
     struct WebTexture {
         VkImage image = VK_NULL_HANDLE;
@@ -1664,11 +1698,35 @@ private:
         int height = 0;
         uint32_t mipLevels = 1;    // full chain: a small browser screen minifies cleanly
         bool initialized = false;  // image has been written once (layout is shader-read)
+        // The picture / web upload path never blocks the frame thread for the whole device: each
+        // texture owns its upload command buffer and fence, and the previous upload (normally long
+        // finished) is the only thing a new upload waits for.
+        VkCommandBuffer uploadCmd = VK_NULL_HANDLE;
+        VkFence uploadFence = VK_NULL_HANDLE;
+        bool uploadPending = false;
     };
     WebTexture webTex_[kMaxVideoSlots];
+    // A texture image replaced (size change) or released is kept this many device frames, then
+    // destroyed once every view submission has finished; the frame thread never waits on a device idle
+    // for it. (Images the GPU may still sample are never destroyed under it.)
+    struct RetiredWeb {
+        VkImage image = VK_NULL_HANDLE;
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        VkImageView view = VK_NULL_HANDLE;
+    };
+    std::vector<RetiredWeb> retiredWeb_;
+    void retireWebImage(int slot);   // moves the image + view out of the slot (the staging stays)
+    void reapRetiredWeb();           // destroys retired images once all views are done
+    void destroyWebUpload(WebTexture& t);  // waits t's own fence, destroys its command buffer + fence
     bool webSlots_[kMaxVideoSlots] = {};
     bool pictureSlots_[kMaxVideoSlots] = {};  // (also set in webSlots_: they share the texture path)
     PictureDock pictureDock_;
+    Filmstrip filmstrip_;
+    CardThumbnail stripThumbs_[kFilmstripCells];
+    int filmstripHoverCell_ = -1;      // the cell under the laser
+    float filmstripPointerX_ = 0.0f;   // the laser's panel x on the strip
+    bool pointerOnFilmstrip_ = false;
+    void releaseStripThumb(int cell);
     int webPointerSlot_ = -1;
     float webPointerU_ = 0.0f;
     float webPointerV_ = 0.0f;

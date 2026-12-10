@@ -277,6 +277,8 @@ constexpr int kBtnCount = static_cast<int>(VulkanRenderer::CtrlButton::Count);
 
 // The multi-screen row extends the dock downward by this much when shown.
 constexpr float kDockScreenRowExtra = 0.100f;
+// The thumbnail filmstrip sits below the dock (never over the picture), with the dock's visibility.
+constexpr float kStripGapY = 0.024f;  // dock bottom -> strip top
 constexpr float kScreenPillCx = -0.325f;  // the "Screen N" pill, left of the row's buttons
 inline bool is_screen_row_button(int b) {
     using Btn = VulkanRenderer::CtrlButton;
@@ -1176,10 +1178,17 @@ VulkanRenderer::~VulkanRenderer() {
         if (modelSetLayout_ != VK_NULL_HANDLE)
             vkDestroyDescriptorSetLayout(device_, modelSetLayout_, nullptr);
         clearCardThumbnails();
+        for (int c = 0; c < kFilmstripCells; ++c) releaseStripThumb(c);
         for (int slot = 0; slot < kMaxVideoSlots; ++slot) {
             releaseWebTexture(slot);
             webTex_[slot].set = VK_NULL_HANDLE;  // freed with the pool
         }
+        for (const RetiredWeb& r : retiredWeb_) {  // (the device is idle: safe to free them all)
+            if (r.view != VK_NULL_HANDLE) vkDestroyImageView(device_, r.view, nullptr);
+            if (r.image != VK_NULL_HANDLE) vkDestroyImage(device_, r.image, nullptr);
+            if (r.memory != VK_NULL_HANDLE) vkFreeMemory(device_, r.memory, nullptr);
+        }
+        retiredWeb_.clear();
         releaseThumbSlot(kScrubThumbSlot);
         for (int s = 0; s < kMaxVideoSlots; ++s) releaseThumbSlot(kSubPicThumbSlot + s);
         if (thumbPipeline_ != VK_NULL_HANDLE)
@@ -2659,31 +2668,30 @@ void VulkanRenderer::setScreenSubtitlePicture(int slot, uint64_t id, const uint8
     sp.twoHalves = copies(0) ? 1 : (copies(1) ? 2 : 0);
 }
 
-void VulkanRenderer::updateCardThumbnail(int slot, const std::string& path,
-                                         const uint8_t* rgba, int width, int height) {
-    if (slot < 0 || slot >= kSubPicThumbSlot + kMaxVideoSlots || !rgba || width <= 0 || height <= 0 ||
-        textPool_ == VK_NULL_HANDLE || textSetLayout_ == VK_NULL_HANDLE) {
+void VulkanRenderer::uploadThumbTexture(CardThumbnail& t, const std::string& path,
+                                        const uint8_t* rgba, int width, int height) {
+    if (!rgba || width <= 0 || height <= 0 || textPool_ == VK_NULL_HANDLE || textSetLayout_ == VK_NULL_HANDLE) {
         return;
     }
-    if (cardThumbs_[slot].ready && cardThumbs_[slot].path == path) {
+    if (t.ready && t.path == path) {
         return; // Already uploaded
     }
 
     // Free existing slot resources
-    if (cardThumbs_[slot].view != VK_NULL_HANDLE) {
-        vkDestroyImageView(device_, cardThumbs_[slot].view, nullptr);
-        cardThumbs_[slot].view = VK_NULL_HANDLE;
+    if (t.view != VK_NULL_HANDLE) {
+        vkDestroyImageView(device_, t.view, nullptr);
+        t.view = VK_NULL_HANDLE;
     }
-    if (cardThumbs_[slot].image != VK_NULL_HANDLE) {
-        vkDestroyImage(device_, cardThumbs_[slot].image, nullptr);
-        cardThumbs_[slot].image = VK_NULL_HANDLE;
+    if (t.image != VK_NULL_HANDLE) {
+        vkDestroyImage(device_, t.image, nullptr);
+        t.image = VK_NULL_HANDLE;
     }
-    if (cardThumbs_[slot].memory != VK_NULL_HANDLE) {
-        vkFreeMemory(device_, cardThumbs_[slot].memory, nullptr);
-        cardThumbs_[slot].memory = VK_NULL_HANDLE;
+    if (t.memory != VK_NULL_HANDLE) {
+        vkFreeMemory(device_, t.memory, nullptr);
+        t.memory = VK_NULL_HANDLE;
     }
-    cardThumbs_[slot].ready = false;
-    cardThumbs_[slot].path = path;
+    t.ready = false;
+    t.path = path;
 
     const VkDeviceSize sz = static_cast<VkDeviceSize>(width) * height * 4;
     VkBuffer staging = VK_NULL_HANDLE;
@@ -2720,22 +2728,22 @@ void VulkanRenderer::updateCardThumbnail(int slot, const std::string& path,
     ii.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
     ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    if (vkCreateImage(device_, &ii, nullptr, &cardThumbs_[slot].image) != VK_SUCCESS) {
+    if (vkCreateImage(device_, &ii, nullptr, &t.image) != VK_SUCCESS) {
         vkDestroyBuffer(device_, staging, nullptr);
         vkFreeMemory(device_, stagingMem, nullptr);
         return;
     }
-    vkGetImageMemoryRequirements(device_, cardThumbs_[slot].image, &req);
+    vkGetImageMemoryRequirements(device_, t.image, &req);
     alloc.allocationSize = req.size;
     alloc.memoryTypeIndex = findMemoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-    if (vkAllocateMemory(device_, &alloc, nullptr, &cardThumbs_[slot].memory) != VK_SUCCESS) {
-        vkDestroyImage(device_, cardThumbs_[slot].image, nullptr);
-        cardThumbs_[slot].image = VK_NULL_HANDLE;
+    if (vkAllocateMemory(device_, &alloc, nullptr, &t.memory) != VK_SUCCESS) {
+        vkDestroyImage(device_, t.image, nullptr);
+        t.image = VK_NULL_HANDLE;
         vkDestroyBuffer(device_, staging, nullptr);
         vkFreeMemory(device_, stagingMem, nullptr);
         return;
     }
-    vkBindImageMemory(device_, cardThumbs_[slot].image, cardThumbs_[slot].memory, 0);
+    vkBindImageMemory(device_, t.image, t.memory, 0);
 
     vkResetCommandBuffer(uploadCmd_, 0);
     VkCommandBufferBeginInfo cb{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
@@ -2746,7 +2754,7 @@ void VulkanRenderer::updateCardThumbnail(int slot, const std::string& path,
     toDst.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     toDst.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     toDst.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    toDst.image = cardThumbs_[slot].image;
+    toDst.image = t.image;
     toDst.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     toDst.srcAccessMask = 0;
     toDst.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -2755,7 +2763,7 @@ void VulkanRenderer::updateCardThumbnail(int slot, const std::string& path,
     VkBufferImageCopy region{};
     region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     region.imageExtent = {static_cast<uint32_t>(width), static_cast<uint32_t>(height), 1};
-    vkCmdCopyBufferToImage(uploadCmd_, staging, cardThumbs_[slot].image,
+    vkCmdCopyBufferToImage(uploadCmd_, staging, t.image,
                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
     VkImageMemoryBarrier toRead = toDst;
     toRead.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
@@ -2775,52 +2783,99 @@ void VulkanRenderer::updateCardThumbnail(int slot, const std::string& path,
     vkFreeMemory(device_, stagingMem, nullptr);
 
     VkImageViewCreateInfo iv{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
-    iv.image = cardThumbs_[slot].image;
+    iv.image = t.image;
     iv.viewType = VK_IMAGE_VIEW_TYPE_2D;
     iv.format = VK_FORMAT_R8G8B8A8_UNORM;
     iv.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    if (vkCreateImageView(device_, &iv, nullptr, &cardThumbs_[slot].view) != VK_SUCCESS) return;
+    if (vkCreateImageView(device_, &iv, nullptr, &t.view) != VK_SUCCESS) return;
 
-    if (cardThumbs_[slot].set == VK_NULL_HANDLE) {
+    if (t.set == VK_NULL_HANDLE) {
         VkDescriptorSetAllocateInfo da{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
         da.descriptorPool = textPool_;
         da.descriptorSetCount = 1;
         da.pSetLayouts = &textSetLayout_;
-        if (vkAllocateDescriptorSets(device_, &da, &cardThumbs_[slot].set) != VK_SUCCESS) return;
+        if (vkAllocateDescriptorSets(device_, &da, &t.set) != VK_SUCCESS) return;
     }
 
     VkDescriptorImageInfo dii{};
     dii.sampler = sampler_;
-    dii.imageView = cardThumbs_[slot].view;
+    dii.imageView = t.view;
     dii.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     VkWriteDescriptorSet wr{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-    wr.dstSet = cardThumbs_[slot].set;
+    wr.dstSet = t.set;
     wr.dstBinding = 0;
     wr.descriptorCount = 1;
     wr.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     wr.pImageInfo = &dii;
     vkUpdateDescriptorSets(device_, 1, &wr, 0, nullptr);
 
-    cardThumbs_[slot].ready = true;
-    if (slot >= kSubPicThumbSlot) return;  // (a subtitle picture every few seconds: no log line each)
-    PIXELVR_LOG_INFO("VulkanRenderer: uploaded card thumbnail slot %d -> %s", slot, log::shown(path).c_str());
+    t.ready = true;
+}
+
+
+void VulkanRenderer::updateCardThumbnail(int slot, const std::string& path,
+                                         const uint8_t* rgba, int width, int height) {
+    if (slot < 0 || slot >= kSubPicThumbSlot + kMaxVideoSlots) return;
+    uploadThumbTexture(cardThumbs_[slot], path, rgba, width, height);
+    if (slot < kSubPicThumbSlot && cardThumbs_[slot].ready && cardThumbs_[slot].path == path) {
+        PIXELVR_LOG_INFO("VulkanRenderer: uploaded card thumbnail slot %d -> %s", slot, log::shown(path).c_str());
+    }
+}
+
+void VulkanRenderer::destroyWebUpload(WebTexture& t) {
+    if (t.uploadPending && t.uploadFence != VK_NULL_HANDLE) {
+        // Only this texture's own upload: normally already finished (a picture is shown once), never
+        // the whole device (which would stall every screen and the UI with it).
+        vkWaitForFences(device_, 1, &t.uploadFence, VK_TRUE, UINT64_MAX);
+        vkResetFences(device_, 1, &t.uploadFence);
+        t.uploadPending = false;
+    }
+    if (t.uploadFence != VK_NULL_HANDLE) vkDestroyFence(device_, t.uploadFence, nullptr);
+    if (t.uploadCmd != VK_NULL_HANDLE) vkFreeCommandBuffers(device_, commandPool_, 1, &t.uploadCmd);
+    t.uploadFence = VK_NULL_HANDLE;
+    t.uploadCmd = VK_NULL_HANDLE;
+}
+
+// Moves the image / view out of the slot: it may still be sampled by submissions already queued, so
+// it is destroyed later by reapRetiredWeb(), never under the GPU and never with a device-wide wait.
+void VulkanRenderer::retireWebImage(int slot) {
+    WebTexture& t = webTex_[slot];
+    if (t.image != VK_NULL_HANDLE || t.memory != VK_NULL_HANDLE || t.view != VK_NULL_HANDLE) {
+        retiredWeb_.push_back({t.image, t.memory, t.view});
+    }
+    t.image = VK_NULL_HANDLE;
+    t.memory = VK_NULL_HANDLE;
+    t.view = VK_NULL_HANDLE;
+    t.width = t.height = 0;
+    t.mipLevels = 1;
+    t.initialized = false;
+}
+
+void VulkanRenderer::reapRetiredWeb() {
+    if (retiredWeb_.empty() || device_ == VK_NULL_HANDLE) return;
+    // Safe only once every view submission has finished: the screen copy / eye pass sample the old
+    // image from command buffers submitted on those fences.
+    for (int i = 0; i < kRenderPasses; ++i) {
+        const VkFence f = viewFences_[i];
+        if (viewFenceInFlight_[i] && f != VK_NULL_HANDLE && vkGetFenceStatus(device_, f) != VK_SUCCESS) return;
+    }
+    for (const RetiredWeb& r : retiredWeb_) {
+        if (r.view != VK_NULL_HANDLE) vkDestroyImageView(device_, r.view, nullptr);
+        if (r.image != VK_NULL_HANDLE) vkDestroyImage(device_, r.image, nullptr);
+        if (r.memory != VK_NULL_HANDLE) vkFreeMemory(device_, r.memory, nullptr);
+    }
+    retiredWeb_.clear();
 }
 
 void VulkanRenderer::releaseWebTexture(int slot) {
     WebTexture& t = webTex_[slot];
-    if (t.view != VK_NULL_HANDLE) vkDestroyImageView(device_, t.view, nullptr);
-    if (t.image != VK_NULL_HANDLE) vkDestroyImage(device_, t.image, nullptr);
-    if (t.memory != VK_NULL_HANDLE) vkFreeMemory(device_, t.memory, nullptr);
+    destroyWebUpload(t);
     if (t.staging != VK_NULL_HANDLE) vkDestroyBuffer(device_, t.staging, nullptr);
     if (t.stagingMemory != VK_NULL_HANDLE) vkFreeMemory(device_, t.stagingMemory, nullptr);
-    t.view = VK_NULL_HANDLE;
-    t.image = VK_NULL_HANDLE;
-    t.memory = VK_NULL_HANDLE;
     t.staging = VK_NULL_HANDLE;
     t.stagingMemory = VK_NULL_HANDLE;
     t.stagingPtr = nullptr;
-    t.width = t.height = 0;
-    t.initialized = false;
+    retireWebImage(slot);
 }
 
 void VulkanRenderer::setPictureDock(const PictureDock& d) {
@@ -2828,11 +2883,42 @@ void VulkanRenderer::setPictureDock(const PictureDock& d) {
     g_pictureDockPills = d.active;
 }
 
+void VulkanRenderer::setFilmstrip(const Filmstrip& f) {
+    filmstrip_ = f;
+    if (filmstrip_.items.size() > static_cast<std::size_t>(kFilmstripCells)) {
+        filmstrip_.items.resize(static_cast<std::size_t>(kFilmstripCells));
+    }
+}
+
+void VulkanRenderer::releaseStripThumb(int cell) {
+    if (cell < 0 || cell >= kFilmstripCells) return;
+    CardThumbnail& t = stripThumbs_[cell];
+    if (t.view != VK_NULL_HANDLE) vkDestroyImageView(device_, t.view, nullptr);
+    if (t.image != VK_NULL_HANDLE) vkDestroyImage(device_, t.image, nullptr);
+    if (t.memory != VK_NULL_HANDLE) vkFreeMemory(device_, t.memory, nullptr);
+    t.view = VK_NULL_HANDLE;
+    t.image = VK_NULL_HANDLE;
+    t.memory = VK_NULL_HANDLE;
+    // The descriptor set stays allocated (freed with the pool). It is only bound while ready, and
+    // uploadThumbTexture rewrites it with the next image's view.
+    t.path.clear();
+    t.ready = false;
+}
+
+void VulkanRenderer::updateFilmstripThumbnail(int cell, const std::string& key, const uint8_t* rgba, int width,
+                                              int height) {
+    if (cell < 0 || cell >= kFilmstripCells || !rgba || width <= 0 || height <= 0) return;
+    CardThumbnail& t = stripThumbs_[cell];
+    if (t.path.empty() || t.path != key) releaseStripThumb(cell);  // (a reused cell: a fresh image)
+    uploadThumbTexture(t, key, rgba, width, height);
+}
+
 void VulkanRenderer::releasePictureTexture(int slot) {
     if (slot < 0 || slot >= kMaxVideoSlots || device_ == VK_NULL_HANDLE) return;
     WebTexture& t = webTex_[slot];
     if (t.image == VK_NULL_HANDLE && t.view == VK_NULL_HANDLE && t.staging == VK_NULL_HANDLE) return;
-    vkDeviceWaitIdle(device_);
+    // The screen goes on showing a clip from the video path; the still's image can be big, but the
+    // frame thread must not wait for the device: it is retired and freed once the GPU is done.
     releaseWebTexture(slot);  // (the descriptor set stays: it is written again by updateWebFrame)
 }
 
@@ -2842,8 +2928,7 @@ void VulkanRenderer::setPictureSlot(int slot, bool on) {
     pictureSlots_[slot] = on;
     webSlots_[slot] = on;  // (the web texture path draws it)
     if (!on && device_ != VK_NULL_HANDLE) {
-        // A picture can be 4096 px wide: its texture and staging memory go back now (the screen is gone).
-        vkDeviceWaitIdle(device_);
+        // A picture texture and its staging memory go back, without idling the device over a close.
         releaseWebTexture(slot);
     }
 }
@@ -2855,10 +2940,47 @@ void VulkanRenderer::updateWebFrame(int slot, const uint8_t* rgba, int width, in
     }
     WebTexture& t = webTex_[slot];
     const VkDeviceSize sz = static_cast<VkDeviceSize>(width) * height * 4;
+    if (t.uploadCmd == VK_NULL_HANDLE) {
+        VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        ai.commandPool = commandPool_;
+        ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        ai.commandBufferCount = 1;
+        if (vkAllocateCommandBuffers(device_, &ai, &t.uploadCmd) != VK_SUCCESS) {
+            t.uploadCmd = VK_NULL_HANDLE;
+            return;
+        }
+        VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        if (vkCreateFence(device_, &fi, nullptr, &t.uploadFence) != VK_SUCCESS) {
+            vkFreeCommandBuffers(device_, commandPool_, 1, &t.uploadCmd);
+            t.uploadCmd = VK_NULL_HANDLE;
+            return;
+        }
+        t.uploadPending = false;
+    }
     if (t.width != width || t.height != height) {
-        // (Re)create a persistent image + mapped staging buffer for this size.
-        vkDeviceWaitIdle(device_);
-        releaseWebTexture(slot);
+        // (Re)create this size's image + mapped staging buffer. The previous upload is waited for
+        // (only that one, and normally it finished long ago); the old image is retired to the
+        // reaper instead of idling the whole device while the UI is drawing.
+        if (t.uploadPending) {
+            vkWaitForFences(device_, 1, &t.uploadFence, VK_TRUE, UINT64_MAX);
+            vkResetFences(device_, 1, &t.uploadFence);
+            t.uploadPending = false;
+        }
+        // The descriptor set is rewritten below, and the previous picture's command buffers may still
+        // be sampling it: let those (per-view) submissions finish. A size change happens once per
+        // picture, not per frame; this is not a device-wide idle, and no frame waits for the upload.
+        for (int i = 0; i < kRenderPasses; ++i) {
+            if (!viewFenceInFlight_[i] || viewFences_[i] == VK_NULL_HANDLE) continue;
+            vkWaitForFences(device_, 1, &viewFences_[i], VK_TRUE, UINT64_MAX);
+            vkResetFences(device_, 1, &viewFences_[i]);
+            viewFenceInFlight_[i] = false;
+        }
+        if (t.staging != VK_NULL_HANDLE) vkDestroyBuffer(device_, t.staging, nullptr);
+        if (t.stagingMemory != VK_NULL_HANDLE) vkFreeMemory(device_, t.stagingMemory, nullptr);
+        t.staging = VK_NULL_HANDLE;
+        t.stagingMemory = VK_NULL_HANDLE;
+        t.stagingPtr = nullptr;
+        retireWebImage(slot);
         VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
         bi.size = sz;
         bi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
@@ -2939,8 +3061,16 @@ void VulkanRenderer::updateWebFrame(int slot, const uint8_t* rgba, int width, in
         t.width = width;
         t.height = height;
     }
+    // One staging buffer per texture: the previous upload must have read it before it is overwritten.
+    // This is this texture's own fence (normally signalled long ago), never a device-wide idle.
+    if (t.uploadPending) {
+        vkWaitForFences(device_, 1, &t.uploadFence, VK_TRUE, UINT64_MAX);
+        vkResetFences(device_, 1, &t.uploadFence);
+        t.uploadPending = false;
+    }
     std::memcpy(t.stagingPtr, rgba, static_cast<std::size_t>(sz));
 
+    const VkCommandBuffer uploadCmd_ = t.uploadCmd;  // (this texture's own: uploads never share one)
     vkResetCommandBuffer(uploadCmd_, 0);
     VkCommandBufferBeginInfo cb{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     cb.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
@@ -3007,9 +3137,11 @@ void VulkanRenderer::updateWebFrame(int slot, const uint8_t* rgba, int width, in
     VkSubmitInfo su{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     su.commandBufferCount = 1;
     su.pCommandBuffers = &uploadCmd_;
-    vkQueueSubmit(queue_, 1, &su, uploadFence_);
-    vkWaitForFences(device_, 1, &uploadFence_, VK_TRUE, UINT64_MAX);
-    vkResetFences(device_, 1, &uploadFence_);
+    // Submitted, not waited for: the upload is on the same queue before this frame's render, so the
+    // render sees it, while the CPU moves on to draw the frame instead of stalling on the GPU (a 4096
+    // px picture + its mip chain used to idle the whole device right here, and SteamVR reprojected).
+    vkQueueSubmit(queue_, 1, &su, t.uploadFence);
+    t.uploadPending = true;
     t.initialized = true;
     ++frameSerial_[slot];
 }
@@ -3526,6 +3658,9 @@ void VulkanRenderer::updatePointer() {
     musicHoverId_ = kMusicNone;
     screenNavSlot_ = -1;
     screenNavHover_ = -1;
+    filmstripHoverCell_ = -1;
+    pointerOnFilmstrip_ = false;
+    filmstripPointerX_ = 0.0f;
     screenSkipSlot_ = -1;
     // (A single flat screen too: it can be dragged with the trigger.)
     const bool screensPointable = (multiScreenActive_ || anyWeb || projectionMode_ == ProjectionMode::Flat) && !hubOpen &&
@@ -4048,11 +4183,12 @@ void VulkanRenderer::updatePointer() {
                 screenSkipSlot_ = screenHitSlot;  // the skip pill (drawScreenOverlay: lower right)
             }
             if (screenOverlay_[screenHitSlot].nav) {
-                // Episode arrows: the outer 13 % of the screen's width, middle 60 % of its height.
+                // Episode arrows: the outer 16 % of the screen's width, middle 70 % of its height (a
+                // generous target: a press on the photo's edge must never be missed).
                 screenNavSlot_ = screenHitSlot;
-                if (screenHitV > 0.20f && screenHitV < 0.80f) {
-                    if (screenHitU < 0.13f) screenNavHover_ = 0;
-                    if (screenHitU > 0.87f) screenNavHover_ = 1;
+                if (screenHitV > 0.15f && screenHitV < 0.85f) {
+                    if (screenHitU < 0.16f) screenNavHover_ = 0;
+                    if (screenHitU > 0.84f) screenNavHover_ = 1;
                 }
             }
             const MusicView& mv = musicViews_[screenHitSlot];
@@ -4142,6 +4278,30 @@ void VulkanRenderer::updatePointer() {
         }
         if (pointerActive_) {
             break;
+        }
+
+        // The thumbnail filmstrip under the dock: each cell is a big target, and a press selects it.
+        if (filmstrip_.active && !filmstrip_.items.empty()) {
+            const float rowExtra = screenControlsVisible_ ? kDockScreenRowExtra : 0.0f;
+            const float stripCy =
+                kBarY - kDockHalfH - rowExtra - kStripGapY - 0.5f * kFilmstripCellH;
+            const int n = static_cast<int>(filmstrip_.items.size());
+            const float firstCx = filmstripFirstCx(n);
+            if (hyy >= stripCy - 0.5f * kFilmstripCellH - 0.010f &&
+                hyy <= stripCy + 0.5f * kFilmstripCellH + 0.010f) {
+                const int cell = static_cast<int>(std::lround((hx - firstCx) / kFilmstripPitch));
+                if (cell >= 0 && cell < n &&
+                    std::fabs(hx - (firstCx + static_cast<float>(cell) * kFilmstripPitch)) <=
+                        0.5f * kFilmstripCellW + 0.006f) {
+                    hitHere(world.x, world.y, world.z);
+                    pointerButton_ = -1;
+                    pointerOnDock_ = true;
+                    pointerOnFilmstrip_ = true;
+                    filmstripHoverCell_ = cell;
+                    filmstripPointerX_ = hx;
+                    break;
+                }
+            }
         }
 
         // Catch the laser on the dock background plate so the beam never shoots to infinity
@@ -4543,6 +4703,7 @@ void VulkanRenderer::renderView(uint32_t viewIndex, uint32_t imageIndex,
 void VulkanRenderer::renderLayersBefore(XrContext& xr, const XrView* views, uint32_t viewCount,
                                         std::vector<CompositionLayer>& out) {
     (void)out;  // the UI layer is submitted by renderLayersAfter, over the screens
+    reapRetiredWeb();  // old picture textures whose GPU work has finished (no device-wide wait)
     gpuTimerNewFrame();  // this frame's timestamp slot (reads the one 4 frames old)
     updateVisibilityMask(xr, views, viewCount);
     uiLayerPending_ = false;
@@ -4624,7 +4785,9 @@ void VulkanRenderer::renderLayersBefore(XrContext& xr, const XrView* views, uint
         // transparent texels included, so an always-reserved bubble area cut a
         // band out of the screen above the dock.
         const float rowExtra = screenControlsVisible_ ? kDockScreenRowExtra : 0.0f;
-        const float bottom = kBarY - kDockHalfH - rowExtra - kMargin;
+        const float stripExtra =
+            (filmstrip_.active && !filmstrip_.items.empty()) ? (kStripGapY + kFilmstripCellH) : 0.0f;
+        const float bottom = kBarY - kDockHalfH - rowExtra - stripExtra - kMargin;
         // The return-hint pill (top edge kBarY + kDockHalfH + 0.066) widens the window only while it shows.
         const bool hintOn = !dockHintText_.empty() && (dockHintLeft_ > 0.0f || dockHintAlpha_ > 0.0f);
         // A plugin gauge pill sits in the same row (or one row higher while the hint shows).
@@ -8216,6 +8379,76 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                     drawFitCentered(rk.cx, rk.cy - 0.026f, 0.05f, scCaption, themeTextCol, "10");
                 }
             });
+
+        // ---------------------------------------------------------------------
+        // Thumbnail filmstrip under the dock (docs/PICTURE_VIEWER.md section 10). Only the visible
+        // cells are drawn: a 600-item folder costs the same as a 9-item one.
+        // ---------------------------------------------------------------------
+        if (filmstrip_.active && !filmstrip_.items.empty() && uiPipeline_ != VK_NULL_HANDLE) {
+            const float rowExtra = screenControlsVisible_ ? kDockScreenRowExtra : 0.0f;
+            const float stripCy = kBarY - kDockHalfH - rowExtra - kStripGapY - 0.5f * kFilmstripCellH;
+            const int n = static_cast<int>(filmstrip_.items.size());
+            const float firstCx = filmstripFirstCx(n);
+            const float hw = 0.5f * kFilmstripCellW, hh = 0.5f * kFilmstripCellH;
+            bindPipe(uiPipeline_);
+            for (int i = 0; i < n; ++i) {
+                const FilmstripItem& it = filmstrip_.items[static_cast<std::size_t>(i)];
+                const float cx = firstCx + static_cast<float>(i) * kFilmstripPitch;
+                const bool hov = pointerOnFilmstrip_ && filmstripHoverCell_ == i;
+                const bool cur = it.current;
+                if (cur) drawGlow(vpPanel, cx, stripCy, hw, hh, 0.011f, themeAccentCol, 0.18f);
+                const float* bg = cur ? glassCardHoverT.data() : glassWellT.data();
+                const float rim[4] = {cur ? themeAccentCol[0] : 1.0f, cur ? themeAccentCol[1] : 1.0f,
+                                      cur ? themeAccentCol[2] : 1.0f,
+                                      cur ? 1.0f : (hov ? 0.70f : 0.26f)};
+                drawBox(vpPanel, cx, stripCy, hw, hh, bg, 0.012f, cur ? 0.006f : 0.0035f, rim);
+            }
+            if (thumbPipeline_ != VK_NULL_HANDLE) {
+                flushText();
+                bindPipe(thumbPipeline_);
+                for (int i = 0; i < n; ++i) {
+                    const FilmstripItem& it = filmstrip_.items[static_cast<std::size_t>(i)];
+                    CardThumbnail& th = stripThumbs_[i];
+                    if (!it.hasThumb || it.key.empty() || !th.ready || th.set == VK_NULL_HANDLE || th.path != it.key) {
+                        continue;
+                    }
+                    vkCmdBindDescriptorSets(commandBuffer_, VK_PIPELINE_BIND_POINT_GRAPHICS, textPipelineLayout_, 0, 1,
+                                            &th.set, 0, nullptr);
+                    const float cx = firstCx + static_cast<float>(i) * kFilmstripPitch;
+                    TextPush tp{};
+                    tp.bend[0] = bendR;
+                    tp.bend[1] = static_cast<float>(kThumbBendSegments);
+                    std::memcpy(tp.mvp, vpPanel.m, sizeof(tp.mvp));
+                    const float white4[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+                    std::memcpy(tp.color, white4, sizeof(tp.color));
+                    tp.rect[0] = cx - hw;
+                    tp.rect[1] = stripCy - hh;
+                    tp.rect[2] = 2.0f * hw;
+                    tp.rect[3] = 2.0f * hh;
+                    tp.uv[2] = 1.0f;
+                    tp.uv[3] = 1.0f;
+                    vkCmdPushConstants(commandBuffer_, textPipelineLayout_,
+                                       VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
+                                       sizeof(TextPush), &tp);
+                    vkCmdDraw(commandBuffer_, bendR > 0.0f ? 6 * kThumbBendSegments : 6, 1, 0, 0);
+                }
+                bindPipe(uiPipeline_);
+            }
+            // Cells without a thumbnail yet: a small icon (and the item number, so a long folder's
+            // strip still reads as a position).
+            for (int i = 0; i < n; ++i) {
+                const FilmstripItem& it = filmstrip_.items[static_cast<std::size_t>(i)];
+                const float cx = firstCx + static_cast<float>(i) * kFilmstripPitch;
+                CardThumbnail& th = stripThumbs_[i];
+                const bool thumb = it.hasThumb && !it.key.empty() && th.ready && th.path == it.key;
+                if (thumb) continue;
+                drawUiElement(vpPanel, cx, stripCy + 0.008f, 0.020f, 0.020f,
+                              it.clip ? UiShape::Play : UiShape::Files, textSecondaryCol);
+                char num[16];
+                std::snprintf(num, sizeof(num), "%d", filmstrip_.offset + i + 1);
+                drawFitCentered(cx, stripCy - 0.030f, kFilmstripCellW - 0.016f, scCaption, textSecondaryCol, num);
+            }
+        }
         }
     }
 
