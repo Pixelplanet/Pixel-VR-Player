@@ -2888,6 +2888,20 @@ void thumbFolderRelistTests() {
         check(card(tc) && tc.netStats().listed == 0, tag + "a note from today: no listing after a restart");
     }
     const long long now = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+    // An older note (the video, its size and date, when it was listed) is still used: one member, no
+    // listing. The mosaic itself is on the disk under the folder's date.
+    {
+        const std::string videoLine = lines[2], sizeLine = lines[3], mtimeLine = lines[4];
+        {
+            std::ofstream out(note, std::ios::trunc);
+            out << videoLine << "\n" << sizeLine << "\n" << mtimeLine << "\n" << now << "\n";
+        }
+        ThumbnailCache tc;
+        const bool made = card(tc);
+        check(made && tc.netStats().listed == 0 && tc.remoteFolderVideo(f.path) == videoLine,
+              tag + "an older note (the video only) is still used, no listing",
+              std::to_string(tc.netStats().listed) + " listings, shows " + tc.remoteFolderVideo(f.path));
+    }
     lines[1] = std::to_string(now - 2 * 24 * 3600);
     {
         std::ofstream out(note, std::ios::trunc);
