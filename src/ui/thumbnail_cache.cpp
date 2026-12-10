@@ -349,21 +349,44 @@ void ThumbnailCache::request(const std::string& videoPath, bool highPriority, bo
     cv_.notify_one();
 }
 
+// (mutex_ held) A kept picture goes from the memory (the disk entry stays): a folder card whose mosaic
+// left the memory is made again from it, and a network folder is asked for again even though its note
+// (`folderDone`) was already used.
+void ThumbnailCache::dropCachedLocked(const std::string& path) {
+    cache_.erase(path);
+    revisions_.erase(path);
+    if (const auto f = localFolders_.find(path); f != localFolders_.end()) f->second.state = 0;
+    if (const auto n = netInfo_.find(path); n != netInfo_.end() && n->second.folder) n->second.folderDone = false;
+}
+
 void ThumbnailCache::remember(const std::string& path, std::vector<uint8_t>&& rgba) {
     if (cache_.find(path) == cache_.end()) cacheOrder_.push_back(path);
     cache_[path] = std::move(rgba);
+    revisions_[path] = ++revisionCounter_;
     while (cache_.size() > kMaxCached && !cacheOrder_.empty()) {
-        cache_.erase(cacheOrder_.front());
+        const std::string gone = cacheOrder_.front();
         cacheOrder_.pop_front();
+        dropCachedLocked(gone);
     }
 }
 
-bool ThumbnailCache::get(const std::string& videoPath, std::vector<uint8_t>& outRgba) {
+void ThumbnailCache::evictForTest(const std::string& path) {
+    std::lock_guard<std::mutex> lk(mutex_);
+    if (cache_.find(path) == cache_.end()) return;
+    cacheOrder_.erase(std::remove(cacheOrder_.begin(), cacheOrder_.end(), path), cacheOrder_.end());
+    dropCachedLocked(path);
+}
+
+bool ThumbnailCache::get(const std::string& videoPath, std::vector<uint8_t>& outRgba, uint64_t* outRevision) {
     if (videoPath.empty()) return false;
     std::lock_guard<std::mutex> lk(mutex_);
     auto it = cache_.find(videoPath);
     if (it != cache_.end() && it->second.size() == kThumbBytes) {
         outRgba = it->second;
+        if (outRevision != nullptr) {
+            const auto rev = revisions_.find(videoPath);
+            *outRevision = rev != revisions_.end() ? rev->second : 0;
+        }
         return true;
     }
     return false;
@@ -385,6 +408,7 @@ void ThumbnailCache::forgetIf(Pred pred) {
     std::lock_guard<std::mutex> lk(mutex_);
     cacheOrder_.erase(std::remove_if(cacheOrder_.begin(), cacheOrder_.end(), pred), cacheOrder_.end());
     for (auto it = cache_.begin(); it != cache_.end();) it = pred(it->first) ? cache_.erase(it) : std::next(it);
+    for (auto it = revisions_.begin(); it != revisions_.end();) it = pred(it->first) ? revisions_.erase(it) : std::next(it);
     for (auto it = metaCache_.begin(); it != metaCache_.end();) it = pred(it->first) ? metaCache_.erase(it) : std::next(it);
     for (auto it = queuedPaths_.begin(); it != queuedPaths_.end();) it = pred(it->first) ? queuedPaths_.erase(it) : std::next(it);
     for (auto it = failed_.begin(); it != failed_.end();) it = pred(it->first) ? failed_.erase(it) : std::next(it);
@@ -1195,8 +1219,23 @@ void ThumbnailCache::workerLoop() {
         // the plain folder icon for a whole folder of other thumbnails.
         {
             std::unique_lock<std::mutex> lk(mutex_);
-            cv_.wait(lk, [this] { return stop_.load() || !localMosaicQueue_.empty() || !queue_.empty(); });
+            cv_.wait(lk, [this] {
+                return stop_.load() || !localRemoveQueue_.empty() || !localMosaicQueue_.empty() || !queue_.empty();
+            });
             if (stop_.load()) break;
+            if (!localRemoveQueue_.empty()) {
+                // A folder that changed: its old mosaic on the disk is unused (deleted here, off the
+                // frame thread and without mutex_).
+                std::vector<std::string> bases(localRemoveQueue_.begin(), localRemoveQueue_.end());
+                localRemoveQueue_.clear();
+                lk.unlock();
+                for (const std::string& base : bases) {
+                    std::error_code ec;
+                    fs::remove(base + ".rgba", ec);
+                    fs::remove(base + ".meta", ec);
+                }
+                continue;
+            }
             if (!localMosaicQueue_.empty()) {
                 const std::string dir = localMosaicQueue_.front();
                 localMosaicQueue_.pop_front();
@@ -1208,9 +1247,11 @@ void ThumbnailCache::workerLoop() {
         std::string path;
         {
             std::unique_lock<std::mutex> lk(mutex_);
-            cv_.wait(lk, [this] { return stop_.load() || !localMosaicQueue_.empty() || !queue_.empty(); });
+            cv_.wait(lk, [this] {
+                return stop_.load() || !localRemoveQueue_.empty() || !localMosaicQueue_.empty() || !queue_.empty();
+            });
             if (stop_.load()) break;
-            if (!localMosaicQueue_.empty()) continue;  // (one arrived while this lock was taken)
+            if (!localRemoveQueue_.empty() || !localMosaicQueue_.empty()) continue;  // (one arrived while this lock was taken)
             path = queue_.front();
             queue_.pop_front();
             LocalAsk ask;
@@ -1423,6 +1464,28 @@ void ThumbnailCache::pruneLocalFoldersLocked(int64_t now) {
     }
 }
 
+// (mutex_ held) A share's roster nobody asked for in a while (the folder was left): forgotten, so
+// browsing many shares does not accumulate them. The folder's picture stays in the cache / on the
+// disk; folderDone goes with the roster, so a later visit lists it (or reads its note) again.
+void ThumbnailCache::pruneNetFoldersLocked(int64_t now) {
+    if (now - netFoldersPrunedMs_ < kNetForgetMs) return;
+    netFoldersPrunedMs_ = now;
+    for (auto it = netFolderMembers_.begin(); it != netFolderMembers_.end();) {
+        const auto info = netInfo_.find(it->first);
+        if (info != netInfo_.end() && now - info->second.askedMs <= kNetForgetMs) {
+            ++it;
+            continue;
+        }
+        for (const NetMember& m : it->second) {
+            const auto r = netMemberFolder_.find(m.uri);
+            if (r != netMemberFolder_.end() && r->second == it->first) netMemberFolder_.erase(r);
+        }
+        netFolderVideo_.erase(it->first);
+        if (info != netInfo_.end() && info->second.folder) info->second.folderDone = false;
+        it = netFolderMembers_.erase(it);
+    }
+}
+
 void ThumbnailCache::requestLocalFolder(const std::string& dir, const std::vector<std::string>& members,
                                         long long mtime, bool highPriority) {
     if (dir.empty() || dir[0] != '/') return;
@@ -1444,21 +1507,24 @@ void ThumbnailCache::requestLocalFolder(const std::string& dir, const std::vecto
             // is the new one. (The disk entry is keyed by the date, so the old one is simply unused.)
             cacheOrder_.erase(std::remove(cacheOrder_.begin(), cacheOrder_.end(), dir), cacheOrder_.end());
             cache_.erase(dir);
+            revisions_.erase(dir);
             metaCache_.erase(dir);
             for (const std::string& m : f.members) {
                 const auto r = localMemberFolder_.find(m);
                 if (r != localMemberFolder_.end() && r->second == dir) localMemberFolder_.erase(r);
             }
-            // (The old picture on the disk is no longer used.)
+            // (The old picture on the disk is no longer used; the worker deletes it: not under mutex_
+            // and not on the frame thread.)
             const std::string old = localFolderBase(cacheDir_, dir, f.mtime);
             if (!old.empty()) {
-                std::error_code ec;
-                fs::remove(old + ".rgba", ec);
-                fs::remove(old + ".meta", ec);
+                localRemoveQueue_.push_back(old);
+                queueJob = true;  // (wakes the worker, which also drains the removal queue)
             }
             f.mtime = mtime;
             f.members = members;
             f.state = 0;
+            f.filled = 0;
+            f.fromDisk = false;
         }
         f.askedMs = now;
         if (highPriority) f.highMs = now;
@@ -1519,15 +1585,23 @@ void ThumbnailCache::composeLocalFolder(const std::string& dir) {
             if (m != metaCache_.end() && m->second.ready) metas[i] = m->second;
         }
     }
-    bool any = false;
-    for (const auto& p : pics) any = any || !p.empty();
+    int filled = 0;
+    for (const auto& p : pics) filled += p.empty() ? 0 : 1;
     {
         std::lock_guard<std::mutex> lk(mutex_);
         const auto it = localFolders_.find(dir);
         if (it == localFolders_.end() || it->second.mtime != mtime || it->second.members != roster) return;
         if (vault && !vaultcrypto::hasKey()) return;
-        if (!any) {
+        if (filled == 0) {
             it->second.state = 2;  // nothing made yet; a member arriving recomposes
+            return;
+        }
+        // Never replace the picture with one holding fewer of the members: a mosaic read from the disk
+        // (a restart) waits until every member is in memory, so a complete saved one is never overwritten
+        // by a partial recomposition (a member's pixels may have left the cache since it was made).
+        if (it->second.fromDisk) {
+            if (filled < static_cast<int>(members.size())) return;
+        } else if (filled <= it->second.filled) {
             return;
         }
         it->second.state = 3;
@@ -1547,6 +1621,8 @@ void ThumbnailCache::composeLocalFolder(const std::string& dir) {
     if (it == localFolders_.end() || it->second.mtime != mtime || it->second.members != roster) return;
     if (vault && !vaultcrypto::hasKey()) return;
     remember(dir, std::move(mosaic));
+    it->second.filled = filled;
+    it->second.fromDisk = false;
     if (meta.ready) metaCache_[dir] = meta;
 }
 
@@ -1635,6 +1711,10 @@ void ThumbnailCache::handleLocalFolder(const std::string& dir) {
         remember(dir, std::move(rgba));
         if (meta.ready) metaCache_[dir] = meta;
         f->second.state = 3;
+        // (What the saved picture holds is not known here: it is only replaced once every member is in
+        // memory, so a complete saved mosaic is never overwritten by a partial recomposition.)
+        f->second.filled = 0;
+        f->second.fromDisk = true;
         return;
     }
     composeLocalFolder(dir);
@@ -1733,6 +1813,7 @@ void ThumbnailCache::requestNet(const std::string& uri, long long size, long lon
     const int64_t now = steadyMs();
     std::lock_guard<std::mutex> lk(mutex_);
     if (stop_.load()) return;
+    pruneNetFoldersLocked(now);
     // Called for every listed entry on every frame: an entry already known at this size and date skips
     // working out whether it is on a vault share (it parses the address). (Locking the vault clears the
     // known entries of its shares: clearPrivateThumbs.)
@@ -1748,6 +1829,8 @@ void ThumbnailCache::requestNet(const std::string& uri, long long size, long lon
     } else if (info.askedMs != 0 && (info.size != size || info.mtime != mtime)) {
         forgetNetChangeLocked(uri, info.size, info.mtime, info.folder, vault);
         info.folderDone = false;
+        info.mosaicFilled = 0;
+        info.mosaicFromDisk = false;
     }
     if (info.size != size || info.mtime != mtime) info.slowMisses = 0;
     info.size = size;
@@ -2249,7 +2332,15 @@ void ThumbnailCache::handleRemoteFolder(const std::string& uri, long long mtime)
         for (const NetMember& m : members) netMemberFolder_[m.uri] = uri;
         netFolderVideo_[uri] = video;
         const auto info = netInfo_.find(uri);
-        if (info != netInfo_.end() && info->second.mtime == mtime) info->second.folderDone = true;
+        if (info != netInfo_.end() && info->second.mtime == mtime) {
+            info->second.folderDone = true;
+            // A fresh listing (the note was missing / a day old): the roster may differ from the picture
+            // kept before, so nothing about that picture is known any more.
+            if (!known) {
+                info->second.mosaicFilled = 0;
+                info->second.mosaicFromDisk = false;
+            }
+        }
     }
     // Made before at this folder date: from the disk, nothing over the network (an older note's single
     // picture loads as a 1x1 mosaic).
@@ -2265,6 +2356,10 @@ void ThumbnailCache::handleRemoteFolder(const std::string& uri, long long mtime)
             netItems_[uri].result = 2;
             remember(uri, std::move(rgba));
             if (meta.ready) metaCache_[uri] = meta;
+            // (Only replaced once every member is in memory: a complete saved mosaic must not be
+            // overwritten by a partial recomposition.)
+            info->second.mosaicFilled = 0;
+            info->second.mosaicFromDisk = true;
             return;
         }
     }
@@ -2310,9 +2405,22 @@ void ThumbnailCache::composeNetFolder(const std::string& folderUri) {
             if (m != metaCache_.end() && m->second.ready) metas[i] = m->second;
         }
     }
-    bool any = false;
-    for (const auto& p : pics) any = any || !p.empty();
-    if (!any) return;  // nothing yet: a member arriving composes it
+    int filled = 0;
+    for (const auto& p : pics) filled += p.empty() ? 0 : 1;
+    if (filled == 0) return;  // nothing yet: a member arriving composes it
+    {
+        std::lock_guard<std::mutex> lk(mutex_);
+        if (vault && !vaultcrypto::hasKey()) return;
+        const auto info = netInfo_.find(folderUri);
+        if (info == netInfo_.end() || info->second.mtime != mtime) return;
+        // As for local folders: never replace the picture with one holding fewer members, and wait
+        // until every member is in memory before replacing one read from the disk.
+        if (info->second.mosaicFromDisk) {
+            if (filled < static_cast<int>(members.size())) return;
+        } else if (filled <= info->second.mosaicFilled) {
+            return;
+        }
+    }
     // The card is judged by its largest video: its info (resolution) is the folder's, and it is only
     // ready once that member's thumbnail is.
     MediaMeta meta{};
@@ -2333,6 +2441,8 @@ void ThumbnailCache::composeNetFolder(const std::string& folderUri) {
         remember(folderUri, std::move(mosaic));
         if (meta.ready) metaCache_[folderUri] = meta;
         netItems_[folderUri].result = 1;
+        info->second.mosaicFilled = filled;
+        info->second.mosaicFromDisk = false;
     }
 #else
     (void)folderUri;

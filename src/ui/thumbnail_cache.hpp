@@ -92,8 +92,10 @@ public:
     NetStats netStats();
     bool netItem(const std::string& uri, NetItem& out);
 
-    // Returns true and copies out the kWidth x kHeight RGBA pixels if ready.
-    bool get(const std::string& videoPath, std::vector<uint8_t>& outRgba);
+    // Returns true and copies out the kWidth x kHeight RGBA pixels if ready. `outRevision` (when not
+    // null) is set to a number that changes whenever a new picture is kept under this key: a folder
+    // card's mosaic is composed again as its members arrive, and the card must show the newer one.
+    bool get(const std::string& videoPath, std::vector<uint8_t>& outRgba, uint64_t* outRevision = nullptr);
 
     // Returns true and populates MediaMeta if probed.
     bool getMeta(const std::string& videoPath, MediaMeta& outMeta);
@@ -101,6 +103,9 @@ public:
     // Tests only: a network thumbnail's deadline (default 30 s) and the wait before a network failure is
     // tried again (default 5 min).
     void setNetTimingForTest(int deadlineMs, int64_t retryMs);
+    // Tests only: drop a kept picture from the memory as the cache cap would (its disk entry and the
+    // folder's roster stay).
+    void evictForTest(const std::string& path);
 
     // Forgets (in memory) every vault item: vault paths and any encrypted file. On lock.
     void clearPrivateThumbs();
@@ -126,6 +131,7 @@ private:
     bool netRetryAllowedLocked(const std::string& uri, long long size, long long mtime, int64_t now);
     void forgetNetChangeLocked(const std::string& uri, long long size, long long mtime, bool folder, bool vault);
     void pruneLocalFoldersLocked(int64_t now);
+    void pruneNetFoldersLocked(int64_t now);  // shares' rosters nobody asks for any more
     template <class Pred> void forgetIf(Pred pred);
     bool extractThumbnailAndMeta(const std::string& videoPath,
                                  std::vector<uint8_t>& outRgba,
@@ -160,10 +166,18 @@ private:
         int64_t askedMs = 0;
         int64_t highMs = 0;
         int state = 0;
+        // `filled` cells of this folder's mosaic are in cache_ (and on the disk), so a composition with
+        // fewer never replaces it (a member's pixels can leave the in-memory cache again). `fromDisk`: the
+        // mosaic came from the disk (nothing over the network is known about it) — it is only replaced
+        // once every member is in memory, so a complete saved mosaic is never overwritten by a partial one.
+        int filled = 0;
+        bool fromDisk = false;
     };
     std::unordered_map<std::string, LocalFolder> localFolders_;
     std::unordered_map<std::string, std::string> localMemberFolder_;
     std::deque<std::string> localMosaicQueue_;
+    std::deque<std::string> localRemoveQueue_;  // old mosaic files for the worker to delete
+    int64_t netFoldersPrunedMs_ = 0;
     int64_t localFoldersPrunedMs_ = 0;
     // Decodes never run on both workers at once (the headset renders VR at 72-120 Hz on a phone SoC; two
     // software 8K decodes at once hurt). The local worker goes first: localBusy_ while it decodes (the
@@ -178,7 +192,12 @@ private:
     std::condition_variable slotCv_;
     std::unordered_map<std::string, std::vector<uint8_t>> cache_;
     std::deque<std::string> cacheOrder_;  // insertion order: the oldest leave past kMaxCached
+    // Changes whenever the picture kept under a key is replaced (get()'s outRevision): never repeats, so
+    // a card that compares it to the one it drew notices even a mosaic that changes back and forth.
+    std::unordered_map<std::string, uint64_t> revisions_;
+    uint64_t revisionCounter_ = 0;
     void remember(const std::string& path, std::vector<uint8_t>&& rgba);  // with mutex_ held
+    void dropCachedLocked(const std::string& path);  // with mutex_ held: gone from the memory (disk stays)
     std::unordered_map<std::string, MediaMeta> metaCache_;
     std::unordered_map<std::string, long long> failed_;  // path -> size+mtime when it failed
     std::atomic<bool> stop_{false};
@@ -194,6 +213,10 @@ private:
         bool vault = false;   // on a vault share (isVaultShareUri when it was first asked for)
         bool folderDone = false;  // the folder's one listing (or its disk note) has been used
         int slowMisses = 0;   // times it ran past the deadline at this size and date
+        // A folder's mosaic: how many cells the kept one holds (a composition never replaces it with
+        // fewer), and whether it came from the disk (only replaced once every member is in memory).
+        int mosaicFilled = 0;
+        bool mosaicFromDisk = false;
     };
     struct NetFail {
         long long size = 0, mtime = 0;

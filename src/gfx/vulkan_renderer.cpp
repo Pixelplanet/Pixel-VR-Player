@@ -2597,7 +2597,13 @@ void VulkanRenderer::releaseThumbSlot(int i) {
     }
     // Retain cardThumbs_[i].set allocated from pool so it can be reused without pool leaks
     cardThumbs_[i].path.clear();
+    cardThumbs_[i].version = 0;
     cardThumbs_[i].ready = false;
+}
+
+void VulkanRenderer::clearCardThumbnail(int slot, const std::string& path) {
+    if (slot < 0 || slot >= kCardThumbSlots) return;
+    if (cardThumbs_[slot].ready && cardThumbs_[slot].path == path) releaseThumbSlot(slot);
 }
 
 void VulkanRenderer::clearCardThumbnails() {
@@ -2660,12 +2666,13 @@ void VulkanRenderer::setScreenSubtitlePicture(int slot, uint64_t id, const uint8
 }
 
 void VulkanRenderer::updateCardThumbnail(int slot, const std::string& path,
-                                         const uint8_t* rgba, int width, int height) {
+                                         const uint8_t* rgba, int width, int height, uint64_t version) {
     if (slot < 0 || slot >= kSubPicThumbSlot + kMaxVideoSlots || !rgba || width <= 0 || height <= 0 ||
         textPool_ == VK_NULL_HANDLE || textSetLayout_ == VK_NULL_HANDLE) {
         return;
     }
-    if (cardThumbs_[slot].ready && cardThumbs_[slot].path == path) {
+    if (cardThumbs_[slot].ready && cardThumbs_[slot].path == path &&
+        cardThumbs_[slot].version == version) {
         return; // Already uploaded
     }
 
@@ -2684,6 +2691,7 @@ void VulkanRenderer::updateCardThumbnail(int slot, const std::string& path,
     }
     cardThumbs_[slot].ready = false;
     cardThumbs_[slot].path = path;
+    cardThumbs_[slot].version = version;
 
     const VkDeviceSize sz = static_cast<VkDeviceSize>(width) * height * 4;
     VkBuffer staging = VK_NULL_HANDLE;

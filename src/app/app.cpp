@@ -7762,8 +7762,9 @@ int App::run() {
                             : (e.isVideo ? e.path : "");
                         // A local folder's card: its mosaic (the members are asked for here, only for
                         // cards on screen). No media found by the scan: nothing to compose.
-                        if (e.isDir && !e.inShare && !isRemotePath(e.path) && !e.path.empty() &&
-                            (!e.previewMembers.empty() || !e.previewPath.empty())) {
+                        // (Also when the scan found no media: the folder's cached mosaic may be from when
+                        // it had some — asking with the empty roster drops it.)
+                        if (e.isDir && !e.inShare && !isRemotePath(e.path) && !e.path.empty()) {
                             thumbnailCache_.requestLocalFolder(e.path, e.previewMembers, e.mtime, /*highPriority=*/true);
                         }
                         if (!thumbTarget.empty() && !isRemotePath(thumbTarget)) {
@@ -7804,10 +7805,10 @@ int App::run() {
 
                     ThumbnailCache::MediaMeta meta{};
                     bool hasMeta = false;
-                    if (e.isDir && !e.inShare && !isRemotePath(e.path) && !e.path.empty() &&
-                        (!e.previewMembers.empty() || !e.previewPath.empty())) {
+                    if (e.isDir && !e.inShare && !isRemotePath(e.path) && !e.path.empty()) {
                         // A local folder: its mosaic (composed from the members already made; the
-                        // visible cards ask for the missing ones).
+                        // visible cards ask for the missing ones). An empty roster (no media in it any
+                        // more) drops a mosaic cached from when it had some.
                         thumbnailCache_.requestLocalFolder(e.path, e.previewMembers, e.mtime);
                     }
                     if (!thumbTarget.empty() && !isRemotePath(thumbTarget)) {
@@ -8040,9 +8041,16 @@ int App::run() {
                             : ((items[idx].isVideo || (items[idx].isDir && isRemotePath(items[idx].path))) ? items[idx].path : "");
                         if (!thumbTarget.empty()) {
                             std::vector<uint8_t> rgba;
-                            if (thumbnailCache_.get(thumbTarget, rgba)) {
+                            uint64_t version = 0;
+                            if (thumbnailCache_.get(thumbTarget, rgba, &version)) {
+                                // A folder's mosaic is composed again as its members arrive: its version
+                                // changes, so the card shows the newer picture (not only once per path).
                                 renderer_.updateCardThumbnail(slot, thumbTarget, rgba.data(), ThumbnailCache::kWidth,
-                                                              ThumbnailCache::kHeight);
+                                                              ThumbnailCache::kHeight, version);
+                            } else {
+                                // No picture (any more): a card still holding this path's old one would
+                                // keep drawing it (e.g. a folder whose media were deleted).
+                                renderer_.clearCardThumbnail(slot, thumbTarget);
                             }
                         }
                     }
