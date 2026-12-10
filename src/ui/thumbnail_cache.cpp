@@ -2097,6 +2097,7 @@ void ThumbnailCache::handleRemoteFolder(const std::string& uri, long long mtime)
             if (std::getline(in, first) && first == "2") {
                 std::string atLine, videoLine, szLine, mtLine, countLine;
                 long long listedAt = -1;
+                bool parsesOk = false;
                 if (std::getline(in, atLine) && std::getline(in, videoLine) && std::getline(in, szLine) &&
                     std::getline(in, mtLine) && std::getline(in, countLine)) {
                     listedAt = std::atoll(atLine.c_str());
@@ -2114,12 +2115,13 @@ void ThumbnailCache::handleRemoteFolder(const std::string& uri, long long mtime)
                         members.push_back(NetMember{base + "/" + noteUnescape(name), std::atoll(sz.c_str()),
                                                     std::atoll(mt.c_str())});
                     }
-                    if (!ok) members.clear();
+                    // (The largest video is always one of the members, and no members means no video.)
+                    parsesOk = ok && (members.empty() == video.empty());
                 }
                 const long long age = unixNow() - listedAt;
                 // (No members in it is a note too: the folder has no media, so it is not listed again
-                // on every start.)
-                if (listedAt > 0 && age >= 0 && age < kFolderRelistSec) {
+                // on every start. A note that does not parse is listed again.)
+                if (parsesOk && listedAt > 0 && age >= 0 && age < kFolderRelistSec) {
                     known = true;
                     std::error_code ec;
                     fs::last_write_time(pointer + ".dir", fs::file_time_type::clock::now(), ec);  // recently used
@@ -2272,9 +2274,9 @@ void ThumbnailCache::handleRemoteFolder(const std::string& uri, long long mtime)
 #endif
 }
 
-// (worker, no mutex_ held) Asks the app for no network reads: only composes the folder's mosaic from the
-// members whose thumbnails are already in memory. One cell per member in the roster's order, an empty
-// cell until its member arrives.
+// (worker, no mutex_ held) Composes the folder's mosaic from the members whose thumbnails are already in
+// memory; it never starts a read itself. One cell per member in the roster's order, an empty cell until
+// its member arrives.
 void ThumbnailCache::composeNetFolder(const std::string& folderUri) {
 #ifdef PIXELVR_HAVE_MEDIA
     std::vector<NetMember> members;
