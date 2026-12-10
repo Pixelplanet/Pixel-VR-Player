@@ -19,6 +19,9 @@ pkgs=(
   libheif-examples libheif-plugin-x265 libheif-plugin-rav1e
   # distro FFmpeg instead of the bundled 8.0 build
   libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev
+  # the ffmpeg CLI: picture_test makes its .webm clips / video fixtures with it and silently skips
+  # those checks without it (a bare sandbox would report a false "0 skipped")
+  ffmpeg
 )
 
 missing=()
