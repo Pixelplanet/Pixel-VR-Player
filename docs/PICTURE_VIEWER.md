@@ -406,7 +406,8 @@ covers the picture):
   the laser rests on the strip the stick slides it one cell per push (elsewhere the stick still steps
   Prev/Next, as documented in 3.3). Pressing and dragging sideways with the trigger slides it further;
   a press that does not move counts as a selection on release. The strip takes the press before the
-  screen grab / dock underneath it.
+  screen grab / dock underneath it. If the strip has been slid away from the picture on show, it
+  slides back to it (centred) 3 s after the last scroll.
 - **Thumbnails (`ThumbnailCache`, same rules)**: local and vault items are requested normally; a
   network item only with the size and date from the browser's listing (never an unkeyed network read),
   one network read at a time, nothing while a network video plays or buffers, visible cells first. At

@@ -40,4 +40,13 @@ inline std::vector<std::string> collectFolderMedia(const std::string& targetPath
                               &browser.entries(), browser.currentLocation());
 }
 
+// The next video of a "Play Folder" video playlist: the item after `current` in the folder's list, or -1
+// at the end (and when the file is not in the list). Headless-tested in tools/picture_test.
+inline int nextFolderVideoIndex(const std::vector<std::string>& paths, const std::string& current) {
+    for (std::size_t i = 0; i < paths.size(); ++i) {
+        if (paths[i] == current) return (i + 1 < paths.size()) ? static_cast<int>(i + 1) : -1;
+    }
+    return -1;
+}
+
 }  // namespace pixelvr

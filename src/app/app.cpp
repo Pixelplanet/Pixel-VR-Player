@@ -2140,11 +2140,10 @@ void App::updateStalls(std::chrono::steady_clock::time_point now) {
         // same list / order the bumpers step through; a 180 / 360 video never gets a playlist).
         if (sc.videoPlaylist && sc.open && !sc.web && !sc.picture && !sc.opening && !sc.openAbandoned &&
             !sc.webSuspended && !sc.engine.audioOnly() && !sc.engine.paused() && sc.engine.eof()) {
-            const auto it = std::find(sc.folderVideos.begin(), sc.folderVideos.end(), sc.path);
-            if (it != sc.folderVideos.end() && it + 1 != sc.folderVideos.end()) {
-                const std::string next = *(it + 1);
+            const int next = nextFolderVideoIndex(sc.folderVideos, sc.path);
+            if (next >= 0) {
                 PIXELVR_LOG_INFO("Play Folder: next video on screen %d", slot + 1);
-                loadMedia(next, slot);
+                loadMedia(sc.folderVideos[static_cast<std::size_t>(next)], slot);
             } else {
                 sc.videoPlaylist = false;
                 renderer_.setScreenTitle(slot, "End of folder", 4.0f);

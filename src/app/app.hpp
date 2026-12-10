@@ -805,6 +805,7 @@ private:
     float filmstripPressX_ = 0.0f;
     float filmstripLastX_ = 0.0f;
     int filmstripStickDir_ = 0;  // the stick's strip-scroll latch (one cell per push)
+    std::chrono::steady_clock::time_point filmstripScrollAt_{};  // last slide / drag of the strip
     void pictureToggleSlideshow(int slot);
     void pictureTurn(int slot, int quarterTurnsCw);
     void pictureShowLoaded(int slot);             // hands the decoded picture to the renderer

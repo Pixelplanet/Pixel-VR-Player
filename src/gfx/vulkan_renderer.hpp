@@ -420,6 +420,9 @@ public:
     void setFilmstrip(const Filmstrip& f);
     bool filmstripActive() const { return filmstrip_.active && !filmstrip_.items.empty(); }
     void updateFilmstripThumbnail(int cell, const std::string& key, const uint8_t* rgba, int width, int height);
+    bool filmstripThumbnailReady(int cell, const std::string& key) const {
+        return cell >= 0 && cell < kFilmstripCells && stripThumbs_[cell].ready && stripThumbs_[cell].path == key;
+    }
     bool pointerOnFilmstrip() const { return pointerOnFilmstrip_; }
     int filmstripHoverCell() const { return filmstripHoverCell_; }
     float filmstripPointerX() const { return filmstripPointerX_; }  // panel metres, the drag's input

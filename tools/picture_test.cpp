@@ -1124,6 +1124,11 @@ static void testFilmstripAndSteps() {
           "other videos: the video playlist's group (.webm is a slideshow clip)");
     check(folderPlayKind("song.mp3") == FolderPlayKind::None && folderPlayKind("notes.txt") == FolderPlayKind::None,
           "audio and other files are offered no Play Folder");
+    const std::vector<std::string> vids = {"/f/a.mp4", "/f/b.mkv", "/f/c.webm"};
+    check(nextFolderVideoIndex(vids, "/f/a.mp4") == 1 && nextFolderVideoIndex(vids, "/f/b.mkv") == 2,
+          "a video playlist steps to the next video of the folder");
+    check(nextFolderVideoIndex(vids, "/f/c.webm") == -1 && nextFolderVideoIndex(vids, "/f/other.mp4") == -1,
+          "the last video (or one not in the list) ends the playlist");
 
     PictureStepQueue q;
     q.push(1);

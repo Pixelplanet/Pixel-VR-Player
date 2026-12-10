@@ -832,6 +832,12 @@ void App::updateFilmstrip(int slot) {
         filmstripSlot_ = slot;
     } else if (current != filmstrip_.current()) {
         filmstrip_.setCurrent(current);  // a step / automatic advance re-centres the strip
+    } else if (filmstrip_.cellOf(current) < 0 &&
+               (filmstripScrollAt_.time_since_epoch().count() == 0 ||
+                std::chrono::steady_clock::now() - filmstripScrollAt_ > std::chrono::seconds(3))) {
+        // The user slid the strip away from the picture on show and has stopped: slide back so the
+        // current item is visible / centred again.
+        filmstrip_.setCurrent(current);
     }
     f.active = true;
     f.offset = filmstrip_.offset();
@@ -867,7 +873,7 @@ void App::updateFilmstrip(int slot) {
         }
         it.hasThumb = have;
         f.items.push_back(it);
-        if (have && uploads < 2) {
+        if (have && uploads < 2 && !renderer_.filmstripThumbnailReady(i, path)) {
             std::vector<uint8_t> rgba;
             if (thumbnailCache_.get(path, rgba)) {
                 renderer_.updateFilmstripThumbnail(i, path, rgba.data(), ThumbnailCache::kWidth,
@@ -920,6 +926,7 @@ void App::filmstripInput(int slot, XrInputState& in) {
     const int dir = std::fabs(in.thumbstickX) > 0.6f ? (in.thumbstickX > 0.0f ? 1 : -1) : 0;
     if (dir != 0 && filmstripStickDir_ == 0) {
         filmstrip_.scrollBy(dir);
+        filmstripScrollAt_ = std::chrono::steady_clock::now();
         in.thumbstickX = 0.0f;  // (no grab / zoom at the same time)
     }
     filmstripStickDir_ = dir;
@@ -939,7 +946,10 @@ void App::filmstripInput(int slot, XrInputState& in) {
         if (std::fabs(x - filmstripPressX_) > 0.035f) filmstripMoved_ = true;
         if (filmstripMoved_) {
             const int cells = static_cast<int>(std::lround(dx / VulkanRenderer::kFilmstripPitch));
-            if (cells != 0) filmstrip_.scrollBy(cells);
+            if (cells != 0) {
+                filmstrip_.scrollBy(cells);
+                filmstripScrollAt_ = std::chrono::steady_clock::now();
+            }
         }
     }
     if (filmstripPressed_ && !in.selectHeld) {
