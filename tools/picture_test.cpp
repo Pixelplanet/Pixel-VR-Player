@@ -1210,6 +1210,21 @@ static void testPlayFolderAndQueue() {
     check(job->paths[0] == d + "/p0.jpg" &&
               std::find(job->paths.begin(), job->paths.end(), d + "/p39.jpg") != job->paths.end(),
           "the worker's listing is the folder's pictures (in the browser's order)");
+    // The worker reads the snapshot of the browser's listing it was given (the frame thread's view of
+    // the folder), not the disk: the snapshot's order and its other folders win.
+    std::vector<Browser::Entry> snap = {entry(d + "/v3.mp4", "v3.mp4"), entry(d + "/p2.jpg", "p2.jpg"),
+                                        entry(d + "/v1.mp4", "v1.mp4"), entry(d + "/p1.jpg", "p1.jpg")};
+    std::shared_ptr<FolderMediaJob> snapJob =
+        startFolderMediaScan(d + "/p1.jpg", FolderMediaKind::PicturesAndClips, 0, false, snap, d);
+    for (int i = 0; i < 500 && !snapJob->finished(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    check(snapJob->finished() && snapJob->paths.size() == 2 && snapJob->paths[0] == d + "/p2.jpg" &&
+              snapJob->paths[1] == d + "/p1.jpg",
+          "the worker uses the browser listing snapshot it was handed (order kept, files not in it left out)");
+    std::shared_ptr<FolderMediaJob> vidsJob =
+        startFolderMediaScan(d + "/v1.mp4", FolderMediaKind::Videos, 0, false, snap, d);
+    for (int i = 0; i < 500 && !vidsJob->finished(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    check(vidsJob->finished() && vidsJob->paths.size() == 2 && vidsJob->paths[0] == d + "/v3.mp4",
+          "the Videos kind from the same snapshot is the video group in its order (a Play Folder list)");
 
     // A burst of steps: the index moves by the presses, whatever the decode is doing, and a picture
     // requested by a click is the one that ends up current.
