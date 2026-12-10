@@ -152,6 +152,10 @@ void App::closePicture(int slot) {
     sc.picNextJob.reset();
 #ifdef PIXELVR_HAVE_MEDIA
     stopPictureClip(slot, false);  // (an open still in a network call finishes on its own, then closes)
+    // A frame can be held from a failed / abandoned clip whose flags are already clear: no stale video
+    // frame may outlive the picture screen.
+    renderer_.releaseVideoFrame(slot);
+    renderer_.clearVideo(slot);
 #endif
     sc.pic.reset();
     sc.picNext.reset();
