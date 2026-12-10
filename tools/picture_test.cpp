@@ -1287,21 +1287,77 @@ static void testFolderMosaic() {
         int x = 0, y = 0, w = 0, h = 0;
         ThumbnailCache::mosaicCell(3, 2, x, y, w, h);
         bool first = false;
+        uint64_t version1 = 0;
         for (int i = 0; i < 500 && !first; ++i) {
             cache.requestLocalFolder(dir, members, mtime0, true);
-            if (cache.get(dir, pic)) first = near(pixel(pic, x + w / 2, y + h / 2), Col{20, 22, 28}, 2);
+            if (cache.get(dir, pic, &version1)) first = near(pixel(pic, x + w / 2, y + h / 2), Col{20, 22, 28}, 2);
             if (!first) std::this_thread::sleep_for(std::chrono::milliseconds(20));
         }
         addPicture(dir, "03_later", colours[2]);  // arrives after the first composition
         const long long mtime1 = dirMtimeSec(dir);
         bool updated = false;
+        uint64_t version2 = 0;
         std::vector<uint8_t> pic2;
         for (int i = 0; i < 500 && !updated; ++i) {
             cache.requestLocalFolder(dir, members, mtime1, true);
-            if (cache.get(dir, pic2)) updated = near(pixel(pic2, x + w / 2, y + h / 2), colours[2], 60);
+            if (cache.get(dir, pic2, &version2)) updated = near(pixel(pic2, x + w / 2, y + h / 2), colours[2], 60);
             if (!updated) std::this_thread::sleep_for(std::chrono::milliseconds(20));
         }
         check(first && updated && pic != pic2, "a member made later updates the folder's mosaic");
+        // The renderer only uploads a card whose picture changed when get() says so: a recomposed
+        // mosaic must have a newer version, or the card would keep the old picture.
+        check(version1 != 0 && version2 != version1,
+              "a recomposed mosaic has a new version (a visible card uploads it again)");
+    }
+    // The folder's media are deleted: the cached mosaic must go (not keep showing the old pictures).
+    {
+        const std::string dir = root + "/emptied";
+        fs::create_directories(dir);
+        addPicture(dir, "01_a", colours[0]);
+        addPicture(dir, "02_b", colours[1]);
+        std::vector<std::string> members = {dir + "/01_a.png", dir + "/02_b.png"};
+        const long long mtime0 = dirMtimeSec(dir);
+        std::vector<uint8_t> pic;
+        bool shown = false;
+        for (int i = 0; i < 500 && !shown; ++i) {
+            cache.requestLocalFolder(dir, members, mtime0, true);
+            shown = cache.get(dir, pic);
+            if (!shown) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        fs::remove(dir + "/01_a.png");
+        fs::remove(dir + "/02_b.png");
+        // (The browser lists it with no members now; the date may not have changed within the second.)
+        const long long mtime1 = dirMtimeSec(dir);
+        bool gone = false;
+        for (int i = 0; i < 500 && !gone; ++i) {
+            cache.requestLocalFolder(dir, {}, mtime1, true);
+            gone = !cache.get(dir, pic);
+            if (!gone) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        // And it stays gone: the old members' pictures are still in memory, but they are no longer
+        // this folder's roster (a stale one must not be composed again).
+        for (int i = 0; i < 50 && gone; ++i) {
+            cache.requestLocalFolder(dir, {}, mtime1, true);
+            gone = !cache.get(dir, pic);
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        check(shown && gone, "a folder whose media all go away stops showing its old mosaic");
+    }
+    // A mosaic that leaves the memory (the cache cap) is made again from the disk when the card is asked
+    // for, instead of staying empty for the rest of the session.
+    if (!cases.empty()) {
+        const Case& cs = cases.back();
+        std::vector<uint8_t> before, after;
+        const bool had = cache.get(cs.dir, before);
+        cache.evictForTest(cs.dir);
+        bool back = false;
+        for (int i = 0; i < 500 && !back; ++i) {
+            cache.requestLocalFolder(cs.dir, cs.members, dirMtimeSec(cs.dir), true);
+            back = cache.get(cs.dir, after);
+            if (!back) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        check(had && back && before == after,
+              "a folder mosaic evicted from memory is made again from the disk");
     }
 }
 

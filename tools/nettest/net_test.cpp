@@ -2024,6 +2024,28 @@ void thumbFolderTests(const Target& t) {
     check(same == withMedia && again.netStats().listed == 0 && again.netStats().opened == 0,
           tag + "after a restart: from the disk, no listing, nothing opened",
           std::to_string(same) + " same, " + std::to_string(again.netStats().listed) + " listings, " + std::to_string(again.netStats().opened) + " opened");
+    // A folder's mosaic that leaves the memory (the cache cap) is made again from its disk entry: the
+    // card must not stay empty for the rest of the session (its note was already used).
+    if (const Browser::Entry* m = findRow(folders, "Mosaic Three")) {
+        const std::vector<uint8_t>& kept = got2[m->path].rgba;
+        const int listed0 = again.netStats().listed, opened0 = again.netStats().opened;
+        again.evictForTest(m->path);
+        bool back = false;
+        std::vector<uint8_t> rgba;
+        const auto t0 = Clock::now();
+        while (since(t0) < 10) {
+            again.requestRemoteFolder(m->path, m->mtime, true);
+            if (again.get(m->path, rgba)) {
+                back = true;
+                break;
+            }
+            nap(20);
+        }
+        check(back && rgba == kept && again.netStats().listed == listed0 && again.netStats().opened == opened0,
+              tag + "a folder card evicted from memory is made again from the disk (no listing, nothing opened)",
+              std::to_string(again.netStats().listed - listed0) + " listings, " +
+                  std::to_string(again.netStats().opened - opened0) + " opened");
+    }
     // A bigger video added to a folder (its date changes): listed again, the mosaic has both members.
     runAsRoot({"cp", "-p", (t.dir / "Long Clips/long 4k.mp4").string(), (t.dir / "Thumb Change/bigger clip.mp4").string()});
     runAsRoot({"touch", (t.dir / "Thumb Change").string()});
