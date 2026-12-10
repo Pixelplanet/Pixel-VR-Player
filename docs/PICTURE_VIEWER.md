@@ -13,6 +13,9 @@ This document specifies the design of the Picture Viewer for Pixel VR Player (Gi
 - **Orientation**: automatic EXIF / container orientation (`1..8`, plus ISOBMFF `irot`/`imir`) applied on decode, plus 90° CCW / CW rotate controls remembered per file for the session.
 - **180° / 360° equirectangular photos**: detected via GPano XMP metadata, spherical packet side-data, or explicit VR filename tokens, and rendered through the existing sphere shader path (`sphere.vert` + `video_sphere.frag`).
 - **Thumbnails & browser integration**: image files appear as playable items in the file browser with `PHOTO` / `GIF` / `VR360` / `VR180` badges and EXIF-oriented `ThumbnailCache` card previews under existing network and privacy rules.
+- **Explicit "Play Folder"** (section 10.1): pictures / GIFs / `.webm` in the slideshow, flat videos as a playlist; single-file open stays as it was.
+- **Thumbnail filmstrip** (section 10.3) under the dock for a slideshow or a Play Folder playlist: jump anywhere in a 600+ item folder, current item centred, only the visible cells drawn.
+- **No frame-thread waits** (section 10.4): a picture decode, turn, folder scan, upload and clip open never stall the XR frame; `PERF:` lines name any step over 50 ms.
 - **Out of scope for PV1**: 3D side-by-side / top-bottom photos (pictures default to `Mono`; manual format override remains available via Format) and background music during a slideshow (deferred to the music player rework).
 
 ---

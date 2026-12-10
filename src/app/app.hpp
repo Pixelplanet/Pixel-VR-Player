@@ -923,7 +923,7 @@ private:
 #endif
 
     // Picture work on the frame thread (app_picture.cpp, also without the media engine): the texture
-    // upload (the 4096 px copy + mip chain that used to stall the view) and the folder listing when a
+    // upload (the big still copy + mip chain that used to stall the view) and the folder listing when a
     // picture opens. Window totals + the current frame's, so a slow frame can say which step took it.
     double perfUploadMs_ = 0.0;
     uint64_t perfUploads_ = 0;
