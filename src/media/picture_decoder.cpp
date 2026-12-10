@@ -798,7 +798,7 @@ bool decodePictureFromMemory(const uint8_t* data, std::size_t size, const Pictur
         // picture's reported source size is unchanged), so a folder of same-camera photos decodes to the
         // same size and the screen's image is reused instead of rebuilt per photo.
         const int q = std::max(1, opts.sizeQuantum);
-        if (q > 1) {
+        if (q > 1 && (tw < upW || th < upH)) {  // (a picture shown at its own size keeps it exactly)
             tw = std::max(q, tw / q * q);
             th = std::max(q, th / q * q);
         }

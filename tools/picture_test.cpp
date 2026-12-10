@@ -1291,6 +1291,11 @@ static void testPictureScreenDecodeSize() {
     check(ok && p.width == 2048 && p.height % 8 == 0 && p.height <= 1518,
           "a 4096-wide photo decodes to 2048 x " + std::to_string(p.height) + " (not 4096)");
     check(p.sourceWidth == 4096 && p.sourceHeight == 3036, "the reported source size is unchanged");
+    // A small picture is not rounded down to the size class: it shows at its own size.
+    run("cd " + d + " && ffmpeg -y -v error -f lavfi -i testsrc2=size=100x62 -frames:v 1 small.jpg");
+    DecodedPicture small;
+    check(decodeFile(d + "/small.jpg", small, o) && small.width == 100 && small.height == 62,
+          "a 100 x 62 photo is not rounded to the size class (shown at its own size)");
     check(took < 10000.0, "the scaled decode finishes");
     // The request itself only starts a thread and returns: no decode on the caller.
     const auto r0 = std::chrono::steady_clock::now();
