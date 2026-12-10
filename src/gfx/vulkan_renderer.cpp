@@ -2616,6 +2616,9 @@ void VulkanRenderer::clearCardThumbnails() {
     for (int i = 0; i < kCardThumbSlots; ++i) {
         releaseThumbSlot(i);
     }
+    // The filmstrip's thumbnails too: a vault lock (and a moved/deleted folder) must leave no
+    // picture of a private file behind.
+    for (int c = 0; c < kFilmstripCells; ++c) releaseStripThumb(c);
 }
 
 void VulkanRenderer::updateScrubPreview(const uint8_t* rgba, int width, int height,
