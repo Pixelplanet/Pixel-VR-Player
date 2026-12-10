@@ -65,6 +65,39 @@ bool matchesFolderMediaKind(FolderMediaKind kind, const std::string& name) {
     return false;
 }
 
+bool isVrVideoName(const std::string& fileName) {
+    std::string lower;
+    lower.reserve(fileName.size());
+    for (char c : fileName) lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+    auto has = [&](const char* t) { return lower.find(t) != std::string::npos; };
+    // "360" / "180" only as a whole token: "IMG_3600.mp4" and "film_1980.mp4" are flat.
+    auto token = [&](const char* t) {
+        const std::string tok(t);
+        std::size_t pos = 0;
+        while ((pos = lower.find(tok, pos)) != std::string::npos) {
+            const bool left = pos == 0 || !std::isalnum(static_cast<unsigned char>(lower[pos - 1]));
+            const std::size_t e = pos + tok.size();
+            const bool right = e >= lower.size() || !std::isalnum(static_cast<unsigned char>(lower[e]));
+            if (left && right) return true;
+            pos = e;
+        }
+        return false;
+    };
+    return has("vr180") || has("180vr") || has("180x180") || has("vr360") || has("360vr") || has("360x180") ||
+           has("equirect") || has("sphere") || token("360") || token("180");
+}
+
+std::vector<std::string> flatVideoPlaylist(std::vector<std::string> paths) {
+    std::vector<std::string> out;
+    out.reserve(paths.size());
+    for (std::string& p : paths) {
+        const std::string name = vaultcrypto::hasExtension(p) ? vaultcrypto::storedName(p) : p;
+        if (isVrVideoName(name)) continue;
+        out.push_back(std::move(p));
+    }
+    return out;
+}
+
 std::vector<std::string> collectFolderMedia(const std::string& targetPath,
                                             FolderMediaKind kind,
                                             int sortMode,

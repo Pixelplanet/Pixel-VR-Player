@@ -9,7 +9,9 @@
 // WebP, a big JPEG) and `heif-enc` (HEIC, AVIF, tile grids); GIFs and EXIF / XMP blocks are written by
 // hand. A format whose tool is missing is reported as SKIP.
 
+#include "app/filmstrip.hpp"
 #include "app/folder_media.hpp"
+#include "app/picture_job.hpp"
 #include "app/slideshow.hpp"
 #include "app/vault_crypto.hpp"
 #include "media/media_engine.hpp"
@@ -1175,6 +1177,130 @@ static void testVault() {
     check(locked.error.find("secret") == std::string::npos, "the error text carries no name");
 }
 
+// Play Folder's video lists (a flat playlist skips VR videos), the folder listing on a worker thread,
+// and the step queue's semantics (a burst of presses is one folder move that always lands where the
+// presses add up to; nothing is dropped while a decode runs).
+static void testPlayFolderAndQueue() {
+    std::printf("== play folder and the step queue\n");
+    check(!isVrVideoName("holiday.mp4"), "a plain video is flat");
+    check(isVrVideoName("clip_vr180.mp4") && isVrVideoName("beach_360_sbs.mp4") && isVrVideoName("vr360.mp4"),
+          "VR 180 / 360 videos are recognised by their names");
+    check(!isVrVideoName("IMG_3600.mp4") && !isVrVideoName("party_1980.mp4"),
+          "a resolution-like number in a name is not a VR token");
+    std::vector<std::string> list = {"/v/a.mp4", "/v/vr180_b.mp4", "/v/c.mkv", "/v/x_360.mp4", "/v/d.webm"};
+    const std::vector<std::string> flat = flatVideoPlaylist(list);
+    check(flat == std::vector<std::string>{"/v/a.mp4", "/v/c.mkv", "/v/d.webm"},
+          "a flat Play Folder playlist keeps the order and leaves the VR videos out");
+
+    // The folder listing runs on a worker thread and returns at once (the frame thread never scans).
+    const std::string d = g_dir + "/playfolder";
+    fs::remove_all(d);
+    fs::create_directories(d);
+    for (int i = 0; i < 40; ++i) {
+        std::ofstream(d + "/p" + std::to_string(i) + ".jpg") << "x";
+        std::ofstream(d + "/v" + std::to_string(i) + ".mp4") << "x";
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    std::shared_ptr<FolderMediaJob> job =
+        startFolderMediaScan(d + "/p7.jpg", FolderMediaKind::PicturesAndClips, 0, false, {}, d);
+    const double startMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    check(startMs < 25.0, "startFolderMediaScan returns at once (it does not list on the caller's thread)");
+    for (int i = 0; i < 500 && !job->finished(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    check(job->finished() && job->paths.size() == 40, "the worker listed the folder's pictures and clips");
+    check(job->paths[0] == d + "/p0.jpg" &&
+              std::find(job->paths.begin(), job->paths.end(), d + "/p39.jpg") != job->paths.end(),
+          "the worker's listing is the folder's pictures (in the browser's order)");
+
+    // A burst of steps: the index moves by the presses, whatever the decode is doing, and a picture
+    // requested by a click is the one that ends up current.
+    SlideshowController s;
+    std::vector<std::string> paths;
+    for (int i = 0; i < 600; ++i) paths.push_back("/pics/" + std::to_string(i) + ".jpg");
+    s.setFolder(paths, 0, false);
+    int applied = 0;
+    for (int i = 0; i < 3; ++i) applied = s.step(1);
+    check(applied == 3 && s.index() == 3, "three forward presses move the folder index three ahead");
+    check(s.step(-4) == 599 && s.index() == 599, "steps wrap around the folder (3 - 4 = 599 of 600)");
+    check(s.jumpTo(42) && s.index() == 42, "a filmstrip click jumps to its item");
+    // The folder list arriving after the picture started does not restart the slide or lose the index.
+    SlideshowController r;
+    r.setFolder({"/pics/0.jpg"}, 0, true);
+    r.onSlideLoaded({100});
+    r.relist(paths, 0);
+    check(r.count() == 600 && r.index() == 0 && r.playing() && r.frameCount() == 1,
+          "relist keeps the slide on show (its frame timing and play state) and adds the folder around it");
+    r.step(1);
+    check(r.index() == 1 && r.count() == 600, "a step after the folder arrives moves within it");
+}
+
+// The filmstrip model: which items a folder draws (only the visible window of 600+), where the current
+// one is, and how scrolling and selection behave.
+static void testFilmstrip() {
+    std::printf("== filmstrip\n");
+    FilmstripWindow w = filmstripWindow(1, 0);
+    check(w.count == 1 && w.first == 0 && w.currentSlot == 0, "a one-item folder draws one item");
+    w = filmstripWindow(600, 0);
+    check(w.count == 7 && w.first == 0 && w.currentSlot == 0, "600 items, at the start: the first seven, the current in slot 0");
+    w = filmstripWindow(600, 300);
+    check(w.count == 7 && w.first == 297 && w.currentSlot == 3, "600 items, in the middle: the current is centred");
+    w = filmstripWindow(600, 599);
+    check(w.count == 7 && w.first == 593 && w.currentSlot == 6, "600 items, at the end: the current is the last slot");
+    w = filmstripWindow(600, 2);
+    check(w.first == 0 && w.currentSlot == 2, "near the start the window cannot move left (the current is off-centre)");
+    check(filmstripWindow(0, 0).count == 0 && filmstripWindow(600, 0, 0).count == 0, "no items / no slots: nothing drawn");
+
+    FilmstripScroll s;
+    s.setItems(600, 300);
+    check(s.first() == 297 && s.visible() == 7 && s.itemAt(3) == 300 && s.slotOf(300) == 3,
+          "the scroll keeps the current centred and maps slots to items");
+    check(!s.scrollBy(-1000) || s.first() == 0, "scrolling left clamps at the first item");
+    s.setItems(600, 300);
+    s.scrollBy(-2);
+    check(s.first() == 295 && s.slotOf(300) == 5 && s.current() == 300,
+          "sliding the strip moves the window, not the selection");
+    s.setCurrent(300);
+    check(s.first() == 297 && s.slotOf(300) == 3, "a selection re-centres the window");
+    s.setItems(600, 599);
+    check(s.first() == 593 && !s.canScrollRight() && s.canScrollLeft(), "at the end the strip cannot slide further right");
+    s.setItems(3, 1);
+    check(s.visible() == 3 && s.first() == 0 && s.itemAt(2) == 2, "a short folder shows every item");
+    s.scrollBy(5);
+    check(s.first() == 0, "a short folder does not scroll");
+    s.setItems(600, 0);
+    for (int i = 0; i < 1000; ++i) s.scrollBy(1);
+    check(s.first() == 593, "scrolling right a thousand times stops at the last window (600 items)");
+    check(s.itemAt(0) == 593 && s.itemAt(6) == 599 && s.itemAt(7) == -1, "only the visible window is addressable");
+}
+
+// The decode side of "the frame thread never waits": a still is decoded to the size the screen needs
+// (its own size class), so a 4096 px photo never becomes a 4096 px texture + upload.
+static void testPictureScreenDecodeSize() {
+    std::printf("== picture screen decode size\n");
+    const std::string d = g_dir + "/screen";
+    fs::remove_all(d);
+    fs::create_directories(d);
+    if (!haveTool("ffmpeg")) { skip("screen decode size (no ffmpeg CLI)"); return; }
+    run("cd " + d + " && ffmpeg -y -v error -f lavfi -i testsrc2=size=4096x3037 -frames:v 1 -q:v 4 photo.jpg");  // (mjpeg rounds to 3036)
+    PictureDecodeOptions o;
+    o.maxDimension = 2048;
+    o.sizeQuantum = 8;
+    DecodedPicture p;
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool ok = decodeFile(d + "/photo.jpg", p, o);
+    const double took = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    check(ok && p.width == 2048 && p.height % 8 == 0 && p.height <= 1518,
+          "a 4096-wide photo decodes to 2048 x " + std::to_string(p.height) + " (not 4096)");
+    check(p.sourceWidth == 4096 && p.sourceHeight == 3036, "the reported source size is unchanged");
+    check(took < 10000.0, "the scaled decode finishes");
+    // The request itself only starts a thread and returns: no decode on the caller.
+    const auto r0 = std::chrono::steady_clock::now();
+    std::shared_ptr<PictureJob> job = startPictureDecode(d + "/photo.jpg", o);
+    const double requestMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - r0).count();
+    check(requestMs < 25.0, "startPictureDecode returns at once (the decode runs on its own thread)");
+    for (int i = 0; i < 5000 && !job->finished(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    check(job->finished() && job->ok && job->result.width == 2048, "the job finishes with the scaled picture");
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) {
         std::printf("usage: picture_test <scratch dir>\n");
@@ -1195,6 +1321,9 @@ int main(int argc, char** argv) {
     testSlideshowClips();
     testWebClips();
     testFolderList();
+    testPlayFolderAndQueue();
+    testFilmstrip();
+    testPictureScreenDecodeSize();
     testThumbnails();
     testVault();
     std::printf("\n%d checks, %d failed, %d skipped\n", checks, failures, skips);

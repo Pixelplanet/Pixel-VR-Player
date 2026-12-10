@@ -40,7 +40,13 @@ Picture screens reuse `webTex_[slot]` via a parallel `pictureSlots_[kMaxVideoSlo
 
 1. **Unmodified image corners & colours**: `shaders/thumb.frag` rounds card corners and adds top/bottom text scrims unless `pc.bend.z > 0.5`. Picture slots pass `tp.bend[2] = 1.0f` in `recordScreenCopy`, `recordView`, and `drawLivePreview` so photos display edge-to-edge with accurate sRGB colours. Any image alpha (e.g. transparent PNG/GIF/WebP) is composited over opaque black `(0, 0, 0, 255)` on the worker thread so compositor layers preserve `alpha = 1.0`.
 2. **Height-constant aspect geometry**: Web screens keep a 3.2 m width and grow taller for their toolbar (`scale *= (16/9) / eyeAspect`), which would make a 9:16 portrait photo 5.7 m tall. Picture screens use the **video screen** sizing rule (`eyeAspect = width / height`, height `1.8 m * scale`, width `1.8 m * eyeAspect * scale`), matching `App::screenEyeAspect(slot)` so multi-screen edge snapping (`computeArrangement`) aligns portrait and landscape photos cleanly without gaps or overlap.
-3. **No cross-fade (not built)**: a new picture replaces the old texture at once (the old one is released after `vkDeviceWaitIdle`-safe retirement through the web-texture path). The aspect change is immediate. A 0.22 s fade with a retained previous texture is a possible follow-up.
+3. **The frame thread never waits (PV2)**: a picture frame is handed to the renderer (`requestPictureFrame`) and uploaded over the following frames:
+   - the pixels stay in the decoder's `DecodedPicture` (`shared_ptr<const void>` owner), nothing is copied on the frame thread at hand-off;
+   - a persistent, grow-only host-visible staging buffer per slot takes the RGBA in chunks of 4 MiB per frame (a 12 MB 2048 px photo: ~3 frames, about 1–2 ms each);
+   - the GPU copy (with the full mip chain) is submitted with its own command buffer and fence and **polled**, never waited on; the previous picture keeps being drawn meanwhile;
+   - the new image (`createWebImage`) is built beside the one on screen with its own descriptor set; when the fence signals it is swapped in (the old image and set are retired and freed some frames later, `collectRetiredTextures`), so neither `vkDeviceWaitIdle` nor a descriptor-set rewrite of an in-use set is needed;
+   - when the new frame has the **same size** as the one on screen (a camera folder, GIF frames) the existing image is copied into in place — no image rebuild at all;
+   - `releasePictureTexture` / `setPictureSlot(false)` retire the texture a few frames later instead of idling the device. The aspect change is immediate when the new picture is swapped in; a 0.22 s fade is a possible follow-up.
 
 ---
 
@@ -66,7 +72,30 @@ When the selected screen is a picture screen (`renderer_.setPictureDock(...)`), 
 | - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -|
 |  [ Screen 1 ]             (Vol)   (Lock)   (123)   (Grid)   ( X )   [multi-only] |
 +----------------------------------------------------------------------------------+
+|  +------+  +----+ +----+ +----+ +----+ +----+ +----+ +----+                      |
+|  |12/48 |  |    | |    | |####| |    | |    | |    | |    |   (filmstrip row)    |
+|  +------+  +----+ +----+ +----+ +----+ +----+ +----+ +----+                      |
++----------------------------------------------------------------------------------+
 ```
+
+**Filmstrip row (PV3)**: when the selected screen is a picture slideshow or a Play Folder playlist, a second
+glass row as wide as the dock hangs under it (`kStripGap` 2.4 cm below the dock, `kStripHalfH` 9.2 cm), and
+moves with it (hidden when the dock is hidden). It holds:
+
+- a **counter pill** at its left end (`12 / 48`, the same number as the dock's groove: the dock keeps it too);
+- up to **seven 19.6 × 11.0 cm thumbnails** (16:9, 0.5 cm larger for the current item), pitch 20.5 cm:
+  the current item centred whenever the folder's ends allow it (`filmstripWindow`), an accent rim around it,
+  a brighter rim under the laser. Only the seven visible ones exist as textures (`stripThumbs_`); a folder of
+  600+ photos costs the same as a folder of 7.
+- **Selection**: a trigger (or A) on a thumbnail shows that item at once — a picture jumps its index (one
+  decode after the 120 ms settle), a playlist video opens on the same screen with the playlist intact.
+- **Sliding**: the stick's left/right steps move the selection and the window follows; holding the trigger and
+  moving the beam across thumbnails slides the window without moving the selection (release selects nothing).
+- **Thumbnails**: `ThumbnailCache` (local, vault, network) with `highPriority` for the visible ones; network
+  thumbnails go through `requestRemote`, so the one-network-read-at-a-time rule, the pause while a network
+  video plays, and the visible-first order still hold. Nothing is asked for a folder with one item.
+- **VR ergonomics**: bigger than the dock's 7.2 cm pills, never over the picture (it hangs below the screen,
+  under the dock), and it disappears with the dock (Y / Hide UI).
 
 **VR Ergonomics**:
 - **No seek bar**: clicking/dragging the top info groove does not scrub; instead it shows the current filename on the left (elided cleanly), a large bold **`12 / 48`** counter in the centre (using the heading font), and image metadata on the right (`3840×2160`, `GIF · 24f`, `90°`/`180°`/`270°` when rotated, `CLIP · 4.2 s` for a `.webm` slide, or `Loading…`).
@@ -151,6 +180,7 @@ FolderMediaList collectFolderMedia(const std::string& targetPath,
 2. **Disk fallback — opening a local path whose parent differs from `browser->currentPath()`**: scans `std::filesystem::directory_iterator(parent, skip_permission_denied)`, skips hidden dotfiles and `.pvrv` files outside the vault path (when inside an unlocked vault directory, uses `vault->nameOf` only while unlocked), filters by `kind`, and sorts using the **exact same comparator** as `Browser::sortEntries(sortMode, sortReversed)` (natural case-insensitive name order, `mtime` descending, or byte size descending, reversed when `sortReversed` is true).
 3. **Consumer reuse**:
    - **Picture screen**: calls `collectFolderMedia(path, FolderMediaKind::PicturesAndClips, &browser_, &vault_)` to populate the folder playlist and `"i / N"` counter. `PicturesAndClips` is `isPictureFile || isWebClipFile` (`.webm`) and is used **only** by the slideshow; `Pictures` still means pictures only, so nothing else changes.
+   - **`App::openPicture` / `App::openVideoPlaylist`**: do the same listing **on a worker thread** (`startFolderMediaScan(const FolderMediaJob)`): the file browser's entries are copied on the frame thread (a few hundred short strings) and the worker reads only that copy (or scans the disk for a path the browser is not showing). The screen starts with the opened file alone and gets the folder — its arrows, counter and filmstrip — when the list arrives (`pictureFolderListed`, `ScreenState::videoPlaylistJob`). No frame ever waits on a directory listing.
    - **`App::buildMusicQueue`**: calls `collectFolderMedia(firstPath, FolderMediaKind::Audio, &browser_, &vault_)` instead of duplicating directory scanning.
    - **`App::noteFolderVideos`**: calls `collectFolderMedia(playingPath, FolderMediaKind::Videos, &browser_, &vault_)` for video `Previous` / `Next` episode stepping.
 
@@ -195,8 +225,8 @@ All 8 EXIF orientations (`1` = normal, `2` = flip H, `3` = 180°, `4` = flip V, 
 
 | Content Kind | Max Decoded Dimensions | Peak CPU / GPU RGBA Memory | Policy |
 |---|---|---|---|
-| **Flat still photo** | Fit within **`4096 × 4096`** (aspect-preserved, never upscaled) | ≤ 64 MiB GPU texture (+ mip chain) | Downscaled on worker thread via `swscale` (`SWS_AREA` when shrinking >2×, `SWS_BILINEAR` otherwise); staging buffer released after upload or reused per slot. |
-| **180° / 360° still photo** (slot 0 immersive) | Fit within **`min(8192, maxImageDimension2D) × 4096`** | ≤ 128 MiB GPU texture | Slot 0 plays alone in sphere mode; higher horizontal limit preserves ~22 px/deg sharpness on 8K 360° panoramas while respecting GPU `maxImageDimension2D`. |
+| **Flat still photo** | Fit within **`2048 × 2048`**, rounded down to multiples of **8** (`PictureDecodeOptions::sizeQuantum`; aspect-preserved, never upscaled) | ≤ 16 MiB GPU texture (+ mip chain) | A screen shows ~2000 px across, so a 4096 px photo is decoded at half resolution with FFmpeg's `lowres` path where it applies and `swscale` (`SWS_AREA` when shrinking >2×, `SWS_BICUBIC` otherwise): 1/4 the pixels of the old 4096 cap, 12 MB instead of 50 MB. The size quantisation makes a camera folder decode to one texture size, so the upload reuses the image. |
+| **180° / 360° still photo** (a VR file-name token: `vr360`, `vr180`, …) | Fit within **`4096 × 4096`** | ≤ 64 MiB GPU texture | The immersive view is the next step (section 8); the larger cap keeps the sharpness such a photo is meant to have. (A picture's other metadata can still mark it VR; the name rule decides the decode size.) |
 | **Animated GIF** | Fit within **`2048 × 2048`**, dynamically reduced if needed to stay within **`128 MiB`** total RGBA across up to **`240` frames** | ≤ 128 MiB CPU frame buffer + 1 GPU slot texture | Frame delays `<= 10 ms` (0 or 1 GIF centisecond) follow browser convention and become **`100 ms`**; delays `>= 20 ms` are honoured as-is. If a GIF has >240 frames, frames beyond 240 are capped cleanly with a debug log rather than exhausting RAM. |
 | **Prefetch** | 1 decoded next-slide entry (stills only, ≤ 64 MiB) | ≤ 64 MiB | Optional single-item lookahead only when slideshow is playing locally (never prefetch over SMB while another stream is active). |
 | **`.webm` clip** | The clip's own size (the video slot's textures: one NV12 frame, or a hardware DMA-BUF import) | ~a video frame, not a frame sequence | Played through the **video path** (6.4): no RGBA frame decode, so the GIF caps above do not apply to it. |
@@ -330,3 +360,60 @@ Design for the next step: `shaders/video_sphere.frag` takes one `combinedImageSa
 - **Browser cards & folder subtitles (`src/ui/browser.cpp`, `src/app/app.cpp`)**:
   - Folder subtitles are unchanged (not done: counting photos).
   - Picture cards omit the `"--"` video duration pill, display dimensions (`"4032×3024"`) once metadata is cached, and carry clear format badges (`PHOTO`, `GIF`, `VR360`, or `VR180`).
+
+---
+
+## 10. "Play Folder" (PV2): an explicit folder choice
+
+The file browser's Options menu (`App::openActionMenu`) gets a **"Play Folder"** row for a focused file that
+belongs to a folder-playable group. A / trigger on the card keeps its old meaning.
+
+| Focused file | "Play Folder" plays |
+|---|---|
+| Picture / GIF | the picture slideshow (`openPicture`): `PicturesAndClips`, this picture first, folders in the browser's `sortMode` / `sortReversed` |
+| `.webm` clip | the same slideshow (a clip plays like an animated GIF, section 6.4) |
+| Normal (flat) video | a **video playlist** on that screen: the folder's flat videos in the browser's order, this one first; when a video ends the next one starts (`advanceVideoPlaylist`) |
+| 180° / 360° video | *not offered*: its folder would jump in and out of the immersive view. Detected by the name tokens (`isVrVideoName`) or the thumbnail probe (`looksImmersive`); the playlist itself also drops VR names (`flatVideoPlaylist`). |
+
+**Opening a single file** with A / trigger is unchanged: a `.webm` or a video plays alone, a picture opens in
+its folder (the owner steps through pictures; that stays).
+
+**The video playlist (`ScreenState::videoPlaylist`)**:
+- the list is `collectFolderMedia(..., Videos, ...)` on a worker thread (`videoPlaylistJob`), assigned when it
+  arrives; only flat videos (`flatVideoPlaylist`);
+- at `engine.eof()` of a flat video (`updateStalls`) the next list entry is opened on the same screen with
+  `loadMedia(target, slot, false, keepPlaylist=true)`; the list's end says **"Last video in this folder"** and
+  stops (no wrap-around, like the bumper stepping's folder end);
+- the bumper taps / stick steps keep working (`stepVideo`) and keep the playlist (`keepPlaylist`);
+- a plain single-file open (`loadMedia` without `keepPlaylist`), closing the screen, or opening another file
+  ends it. VR videos never enter the list.
+
+**Slideshow pause is a state**: the picture dock's centre hero Play/Pause button toggles it, A on the
+controller does the same (`curTogglePause`), and the dock's info groove reads **"Slideshow paused"** for as
+long as it is paused (the transport icon shows it too). A paused slideshow still loops GIFs / clips silently
+and never advances (section 4).
+
+---
+
+## 11. Never drop a step; never wait on the frame thread (PV2)
+
+**Step queue (`pictureStep` / `applyPictureStep`)**:
+- every press moves the folder index at once, so `12 / 48` (dock and filmstrip) changes immediately, even while
+  a picture is decoding;
+- a press while a decode runs **cancels** that stale job (a network read aborts cleanly at its next step) and
+  arms `picLoadWanted`; the decode for the final index starts after a **120 ms settle**, so holding the stick
+  or tapping three times costs one decode, not three, and the last one is always what shows;
+- presses before the folder listing has arrived (count == 1) accumulate in `picStepPending` and are replayed
+  when the list arrives (`pictureFolderListed`), so a press during the first load is never lost;
+- a filmstrip click is the same path (`selectFilmstripItem` → `SlideshowController::jumpTo`).
+
+**Frame thread budget & logs** (per frame, on the headset):
+- `PERF: picture render … fps, N screen(s), M slides | per frame: opens … ms, pictures … ms, feed … ms,
+  frame … ms, view … ms, upload … ms | upload N chunks … ms | decodes N, last … ms, folder list … ms | WxH` —
+  every 2 s while only picture screens are open (it used to be written for video screens only). `pictures` is
+  `updatePictures` (decode hand-off, fold lists, steps); `upload` is the renderer's texture work; `decodes` /
+  `folder list` are the last worker times.
+- `Frame: XX ms (opens …, pictures [… update], feed …, render …, upload …) at WxH` — **one line for any frame
+  over 50 ms**, so a stall names the step that took it (no file names, no paths).
+- `Picture: showing <name> on screen s (WxH, ... ms)` (decode to on-screen hand-off) and
+  `Picture: screen s is in a folder of N` (the listing arrived).

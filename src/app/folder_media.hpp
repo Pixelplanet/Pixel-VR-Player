@@ -28,6 +28,13 @@ enum class FolderMediaKind {
 
 bool matchesFolderMediaKind(FolderMediaKind kind, const std::string& name);
 
+// A 180 / 360 video by its file name (vr180 / 180vr / vr360 / 360vr / "360" as a whole token, ...).
+// "Play Folder" does not offer these and a flat video playlist leaves them out: the folder would jump in
+// and out of the immersive view. (A file's metadata can still say VR; looksImmersive() covers the row.)
+bool isVrVideoName(const std::string& fileName);
+// A Play Folder playlist keeps only flat videos (see isVrVideoName), in the order given.
+std::vector<std::string> flatVideoPlaylist(std::vector<std::string> paths);
+
 std::vector<std::string> collectFolderMedia(const std::string& targetPath,
                                             FolderMediaKind kind,
                                             int sortMode = 0,

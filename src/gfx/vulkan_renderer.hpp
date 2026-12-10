@@ -361,6 +361,31 @@ public:
                     const std::string& status);
     void updateCardThumbnail(int slot, const std::string& path, const uint8_t* rgba, int width, int height);
     void clearCardThumbnails();
+    // The filmstrip under the dock (pictures / Play Folder): only the visible thumbnails are drawn.
+    // Slots 0..kStripThumbSlots-1 hold the drawn ones; a slot is "ready" when its pixels were uploaded
+    // for that path. The app fills this each frame (window from FilmstripScroll); the renderer owns the
+    // laser hover.
+    static constexpr int kStripThumbSlots = 7;
+    struct Filmstrip {
+        bool active = false;
+        int count = 0;      // items in the folder
+        int first = 0;      // first drawn item
+        int visible = 0;    // drawn items (<= kStripThumbSlots)
+        int current = 0;    // the item on the screen
+        int hover = -1;     // drawn slot under the laser (-1: none)
+        std::string counter;  // "12 / 48" (the number stays readable)
+        std::vector<std::string> paths;  // per drawn slot: what its thumbnail is of ("" = none)
+    };
+    void setFilmstrip(Filmstrip f) { filmstrip_ = std::move(f); }
+    bool filmstripActive() const { return filmstrip_.active; }
+    // The filmstrip thumbnail under the laser (a drawn slot); the item is first + slot.
+    bool filmstripHit(int& slot) const {
+        if (!filmstrip_.active || filmstrip_.hover < 0 || filmstrip_.hover >= filmstrip_.visible) return false;
+        slot = filmstrip_.hover;
+        return true;
+    }
+    void updateStripThumbnail(int slot, const std::string& path, const uint8_t* rgba, int width, int height);
+    void clearStripThumbnails();
     // Web browser screens: a slot marked as web shows its pvr-browser page
     // instead of video, with the slot's usual placement.
     void setWebSlot(int slot, bool web) {
@@ -1657,6 +1682,8 @@ private:
     static constexpr int kScrubThumbSlot = 12;
     static constexpr int kSubPicThumbSlot = 13;  // + screen slot: that screen's subtitle picture
     CardThumbnail cardThumbs_[13 + kMaxVideoSlots];
+    CardThumbnail stripThumbs_[kStripThumbSlots];  // the filmstrip's visible thumbnails
+    Filmstrip filmstrip_;
     struct SubPicture {
         uint64_t id = 0;  // 0 = none
         int canvasW = 0, canvasH = 0, x = 0, y = 0, w = 0, h = 0;
@@ -1729,6 +1756,7 @@ private:
     double picUploadCpuMs_ = 0.0;
     double picUploadFrameMs_ = 0.0;
     int picUploadChunks_ = 0;
+    void updateThumbTexture(CardThumbnail& t, const std::string& path, const uint8_t* rgba, int width, int height);
     void pumpPictureUploads();       // once per frame, before drawing
     void collectRetiredTextures();   // frees what is surely no longer in flight
     void retireWebTexture(int slot, uint64_t afterFrames);

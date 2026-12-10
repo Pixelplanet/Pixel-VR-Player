@@ -36,7 +36,7 @@ std::string pictureDisplayName(const std::string& path) {
 constexpr int kPictureMaxDimension = 2048;
 constexpr int kPictureMaxDimensionVr = 4096;
 // Pictures of the same camera land on the same decoded size; the renderer then reuses the texture image.
-constexpr int kPictureSizeQuantum = 16;
+constexpr int kPictureSizeQuantum = 8;
 
 PictureDecodeOptions decodeOptionsFor(const std::string& path, int turns) {
     PictureDecodeOptions o;
@@ -761,6 +761,87 @@ void App::updatePictures(float dt) {
                 sc.picNextJob = startPictureDecode(nextPath, decodeOptionsFor(nextPath, it == pictureTurns_.end() ? 0 : it->second));
             }
         }
+    }
+}
+
+// The filmstrip under the dock (docs/PICTURE_VIEWER.md): the current item's place in the folder, the
+// window of seven (only those are drawn), and their thumbnails from ThumbnailCache. Local and vault
+// thumbnails are asked for with high priority (they are visible); a network file goes through
+// requestRemote, so the cache's one-at-a-time rule, its pause while a network video plays, and the
+// visible-first ordering all still hold. A folder may hold 600+ photos: only the window is touched.
+void App::updateFilmstrip(int slot) {
+    ScreenState& sc = screens_[slot];
+    const std::vector<std::string>* items = nullptr;
+    int current = -1;
+    if (sc.picture) {
+        items = &sc.show.items();
+        current = sc.show.index();
+    } else if (sc.videoPlaylist && sc.open && !sc.web) {
+        items = &sc.folderVideos;
+        const auto it = std::find(items->begin(), items->end(), sc.path);
+        if (it != items->end()) current = static_cast<int>(it - items->begin());
+    }
+    VulkanRenderer::Filmstrip f;
+    if (items == nullptr || current < 0 || items->size() < 2) {
+        renderer_.setFilmstrip(std::move(f));  // (no filmstrip: one item is not a folder to jump in)
+        return;
+    }
+    const int n = static_cast<int>(items->size());
+    if (sc.strip.count() != n) sc.strip.setItems(n, current);
+    else if (sc.strip.current() != current) sc.strip.setCurrent(current);  // (a step re-centres the strip)
+
+    f.active = true;
+    f.count = n;
+    f.first = sc.strip.first();
+    f.visible = sc.strip.visible();
+    f.current = current;
+    char buf[48];
+    std::snprintf(buf, sizeof(buf), "%d / %d", current + 1, n);
+    f.counter = buf;
+    f.paths.resize(static_cast<std::size_t>(f.visible));
+    for (int i = 0; i < f.visible; ++i) {
+        const int idx = sc.strip.itemAt(i);
+        if (idx < 0) continue;
+        const std::string& path = (*items)[static_cast<std::size_t>(idx)];
+        f.paths[static_cast<std::size_t>(i)] = path;
+#ifdef PIXELVR_HAVE_FREETYPE
+        std::vector<uint8_t> rgba;
+        if (isRemotePath(path)) thumbnailCache_.requestRemote(path, 0, 0, true);
+        else thumbnailCache_.request(path, true);
+        if (thumbnailCache_.get(path, rgba)) {
+            renderer_.updateStripThumbnail(i, path, rgba.data(), ThumbnailCache::kWidth, ThumbnailCache::kHeight);
+        }
+#endif
+    }
+    renderer_.setFilmstrip(std::move(f));
+}
+
+// A thumbnail click (trigger / A): that item on the screen. A picture is loaded like a step (the strip's
+// counter and highlight move at once); a playlist video opens on the same screen, the playlist intact.
+void App::selectFilmstripItem(int slot, int item) {
+    ScreenState& sc = screens_[slot];
+    if (item < 0) return;
+    if (sc.picture) {
+        if (item == sc.show.index() || !sc.show.jumpTo(item)) return;
+        xr_.triggerHaptic(renderer_.pointerHand() == 0 ? 0 : 1, 0.02f, 0.0f, 0.4f);
+        if (sc.picJob && !sc.picJob->finished()) {
+            sc.picJob->cancel.store(true);
+            sc.picJob.reset();
+        }
+        if (sc.picNextJob) sc.picNextJob->cancel.store(true);
+        sc.picNextJob.reset();
+        sc.picNext.reset();
+        sc.picNextPath.clear();
+        sc.picLoaded = false;
+        sc.picLoadWanted = true;
+        sc.picStepAt = std::chrono::steady_clock::now();
+        return;
+    }
+    if (sc.videoPlaylist && item < static_cast<int>(sc.folderVideos.size())) {
+        const std::string target = sc.folderVideos[static_cast<std::size_t>(item)];
+        if (target == sc.path) return;
+        xr_.triggerHaptic(renderer_.pointerHand() == 0 ? 0 : 1, 0.02f, 0.0f, 0.4f);
+        loadMedia(target, slot, false, true);
     }
 }
 

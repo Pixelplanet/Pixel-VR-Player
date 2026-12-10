@@ -17,6 +17,7 @@
 
 #include "ui/settings_menu.hpp"
 #include "ui/laser_focus.hpp"
+#include "app/filmstrip.hpp"
 #include "app/folder_media.hpp"
 #include "app/playback_memory.hpp"
 #include "app/browser_host.hpp"
@@ -596,6 +597,8 @@ private:
         // and the next one starts by itself when one ends. A plain single-video open clears it.
         bool videoPlaylist = false;
         std::shared_ptr<FolderMediaJob> videoPlaylistJob;  // the folder listing on its worker thread
+        // The filmstrip under the dock (pictures and video playlists): the visible window of the folder.
+        FilmstripScroll strip;
         // Stalled stream: neither a new frame nor a moving clock for a while although it plays.
         uint64_t stallFrames = 0;
         double stallPos = -1.0;
@@ -799,6 +802,11 @@ private:
     void pictureShowLoaded(int slot);             // hands the decoded picture to the renderer
     void pictureFailed(int slot, const PictureJob& job);
     void pictureDock(int slot, bool selected);    // dock texts for the selected picture screen
+    // The filmstrip under the dock: the window around the current item, its visible thumbnails from
+    // ThumbnailCache (visible ones first; the cache's network rules decide the rest), and the counter.
+    void updateFilmstrip(int slot);
+    void selectFilmstripItem(int slot, int item);  // a thumbnail click: that item on the screen
+    int stripDragSlot_ = -1;                       // the drawn slot under the laser while the trigger is held
     void pictureCycleInterval();
     void pictureApplySettings(int slot);
 #ifdef PIXELVR_HAVE_MEDIA

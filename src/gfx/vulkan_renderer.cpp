@@ -278,6 +278,20 @@ constexpr int kBtnCount = static_cast<int>(VulkanRenderer::CtrlButton::Count);
 // The multi-screen row extends the dock downward by this much when shown.
 constexpr float kDockScreenRowExtra = 0.100f;
 constexpr float kScreenPillCx = -0.325f;  // the "Screen N" pill, left of the row's buttons
+
+// Filmstrip row under the dock (docs/PICTURE_VIEWER.md): the dock's width, the current item centred,
+// seven thumbnails at most (only those are drawn), the "12 / 48" counter pill at its left end.
+constexpr float kStripHalfH = 0.092f;
+constexpr float kStripGap = 0.024f;
+constexpr float kStripThumbW = 0.196f;
+constexpr float kStripThumbH = 0.110f;      // 16:9
+constexpr float kStripPitch = 0.205f;
+constexpr float kStripFirstX = -0.45f;      // centre of drawn slot 0
+constexpr float kStripCounterX = -0.775f;
+inline float stripRowY(float rowExtra) {
+    return kBarY - kDockHalfH - rowExtra - kStripGap - kStripHalfH;
+}
+inline float stripThumbX(int slot) { return kStripFirstX + static_cast<float>(slot) * kStripPitch; }
 inline bool is_screen_row_button(int b) {
     using Btn = VulkanRenderer::CtrlButton;
     const auto cb = static_cast<Btn>(b);
@@ -1176,6 +1190,7 @@ VulkanRenderer::~VulkanRenderer() {
         if (modelSetLayout_ != VK_NULL_HANDLE)
             vkDestroyDescriptorSetLayout(device_, modelSetLayout_, nullptr);
         clearCardThumbnails();
+        clearStripThumbnails();
         for (int slot = 0; slot < kMaxVideoSlots; ++slot) {
             releaseWebTexture(slot);
             webTex_[slot].set = VK_NULL_HANDLE;  // freed with the pool
@@ -2618,6 +2633,18 @@ void VulkanRenderer::clearCardThumbnails() {
     }
 }
 
+void VulkanRenderer::clearStripThumbnails() {
+    if (device_ == VK_NULL_HANDLE) return;
+    for (CardThumbnail& t : stripThumbs_) {
+        if (t.view != VK_NULL_HANDLE) vkDestroyImageView(device_, t.view, nullptr);
+        if (t.image != VK_NULL_HANDLE) vkDestroyImage(device_, t.image, nullptr);
+        if (t.memory != VK_NULL_HANDLE) vkFreeMemory(device_, t.memory, nullptr);
+        if (t.set != VK_NULL_HANDLE && textPool_ != VK_NULL_HANDLE) vkFreeDescriptorSets(device_, textPool_, 1, &t.set);
+        t = CardThumbnail{};
+    }
+    filmstrip_ = Filmstrip{};
+}
+
 void VulkanRenderer::updateScrubPreview(const uint8_t* rgba, int width, int height,
                                         double seconds) {
     updateCardThumbnail(kScrubThumbSlot, "scrub@" + std::to_string(seconds), rgba, width, height);
@@ -2671,31 +2698,31 @@ void VulkanRenderer::setScreenSubtitlePicture(int slot, uint64_t id, const uint8
     sp.twoHalves = copies(0) ? 1 : (copies(1) ? 2 : 0);
 }
 
-void VulkanRenderer::updateCardThumbnail(int slot, const std::string& path,
-                                         const uint8_t* rgba, int width, int height) {
-    if (slot < 0 || slot >= kSubPicThumbSlot + kMaxVideoSlots || !rgba || width <= 0 || height <= 0 ||
-        textPool_ == VK_NULL_HANDLE || textSetLayout_ == VK_NULL_HANDLE) {
+void VulkanRenderer::updateThumbTexture(CardThumbnail& t, const std::string& path, const uint8_t* rgba, int width,
+                                        int height) {
+    if (!rgba || width <= 0 || height <= 0 || textPool_ == VK_NULL_HANDLE || textSetLayout_ == VK_NULL_HANDLE ||
+        device_ == VK_NULL_HANDLE) {
         return;
     }
-    if (cardThumbs_[slot].ready && cardThumbs_[slot].path == path) {
+    if (t.ready && t.path == path) {
         return; // Already uploaded
     }
 
     // Free existing slot resources
-    if (cardThumbs_[slot].view != VK_NULL_HANDLE) {
-        vkDestroyImageView(device_, cardThumbs_[slot].view, nullptr);
-        cardThumbs_[slot].view = VK_NULL_HANDLE;
+    if (t.view != VK_NULL_HANDLE) {
+        vkDestroyImageView(device_, t.view, nullptr);
+        t.view = VK_NULL_HANDLE;
     }
-    if (cardThumbs_[slot].image != VK_NULL_HANDLE) {
-        vkDestroyImage(device_, cardThumbs_[slot].image, nullptr);
-        cardThumbs_[slot].image = VK_NULL_HANDLE;
+    if (t.image != VK_NULL_HANDLE) {
+        vkDestroyImage(device_, t.image, nullptr);
+        t.image = VK_NULL_HANDLE;
     }
-    if (cardThumbs_[slot].memory != VK_NULL_HANDLE) {
-        vkFreeMemory(device_, cardThumbs_[slot].memory, nullptr);
-        cardThumbs_[slot].memory = VK_NULL_HANDLE;
+    if (t.memory != VK_NULL_HANDLE) {
+        vkFreeMemory(device_, t.memory, nullptr);
+        t.memory = VK_NULL_HANDLE;
     }
-    cardThumbs_[slot].ready = false;
-    cardThumbs_[slot].path = path;
+    t.ready = false;
+    t.path = path;
 
     const VkDeviceSize sz = static_cast<VkDeviceSize>(width) * height * 4;
     VkBuffer staging = VK_NULL_HANDLE;
@@ -2732,22 +2759,22 @@ void VulkanRenderer::updateCardThumbnail(int slot, const std::string& path,
     ii.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
     ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    if (vkCreateImage(device_, &ii, nullptr, &cardThumbs_[slot].image) != VK_SUCCESS) {
+    if (vkCreateImage(device_, &ii, nullptr, &t.image) != VK_SUCCESS) {
         vkDestroyBuffer(device_, staging, nullptr);
         vkFreeMemory(device_, stagingMem, nullptr);
         return;
     }
-    vkGetImageMemoryRequirements(device_, cardThumbs_[slot].image, &req);
+    vkGetImageMemoryRequirements(device_, t.image, &req);
     alloc.allocationSize = req.size;
     alloc.memoryTypeIndex = findMemoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-    if (vkAllocateMemory(device_, &alloc, nullptr, &cardThumbs_[slot].memory) != VK_SUCCESS) {
-        vkDestroyImage(device_, cardThumbs_[slot].image, nullptr);
-        cardThumbs_[slot].image = VK_NULL_HANDLE;
+    if (vkAllocateMemory(device_, &alloc, nullptr, &t.memory) != VK_SUCCESS) {
+        vkDestroyImage(device_, t.image, nullptr);
+        t.image = VK_NULL_HANDLE;
         vkDestroyBuffer(device_, staging, nullptr);
         vkFreeMemory(device_, stagingMem, nullptr);
         return;
     }
-    vkBindImageMemory(device_, cardThumbs_[slot].image, cardThumbs_[slot].memory, 0);
+    vkBindImageMemory(device_, t.image, t.memory, 0);
 
     vkResetCommandBuffer(uploadCmd_, 0);
     VkCommandBufferBeginInfo cb{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
@@ -2758,7 +2785,7 @@ void VulkanRenderer::updateCardThumbnail(int slot, const std::string& path,
     toDst.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     toDst.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     toDst.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    toDst.image = cardThumbs_[slot].image;
+    toDst.image = t.image;
     toDst.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     toDst.srcAccessMask = 0;
     toDst.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -2767,7 +2794,7 @@ void VulkanRenderer::updateCardThumbnail(int slot, const std::string& path,
     VkBufferImageCopy region{};
     region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     region.imageExtent = {static_cast<uint32_t>(width), static_cast<uint32_t>(height), 1};
-    vkCmdCopyBufferToImage(uploadCmd_, staging, cardThumbs_[slot].image,
+    vkCmdCopyBufferToImage(uploadCmd_, staging, t.image,
                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
     VkImageMemoryBarrier toRead = toDst;
     toRead.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
@@ -2787,35 +2814,47 @@ void VulkanRenderer::updateCardThumbnail(int slot, const std::string& path,
     vkFreeMemory(device_, stagingMem, nullptr);
 
     VkImageViewCreateInfo iv{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
-    iv.image = cardThumbs_[slot].image;
+    iv.image = t.image;
     iv.viewType = VK_IMAGE_VIEW_TYPE_2D;
     iv.format = VK_FORMAT_R8G8B8A8_UNORM;
     iv.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    if (vkCreateImageView(device_, &iv, nullptr, &cardThumbs_[slot].view) != VK_SUCCESS) return;
+    if (vkCreateImageView(device_, &iv, nullptr, &t.view) != VK_SUCCESS) return;
 
-    if (cardThumbs_[slot].set == VK_NULL_HANDLE) {
+    if (t.set == VK_NULL_HANDLE) {
         VkDescriptorSetAllocateInfo da{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
         da.descriptorPool = textPool_;
         da.descriptorSetCount = 1;
         da.pSetLayouts = &textSetLayout_;
-        if (vkAllocateDescriptorSets(device_, &da, &cardThumbs_[slot].set) != VK_SUCCESS) return;
+        if (vkAllocateDescriptorSets(device_, &da, &t.set) != VK_SUCCESS) return;
     }
 
     VkDescriptorImageInfo dii{};
     dii.sampler = sampler_;
-    dii.imageView = cardThumbs_[slot].view;
+    dii.imageView = t.view;
     dii.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     VkWriteDescriptorSet wr{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-    wr.dstSet = cardThumbs_[slot].set;
+    wr.dstSet = t.set;
     wr.dstBinding = 0;
     wr.descriptorCount = 1;
     wr.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     wr.pImageInfo = &dii;
     vkUpdateDescriptorSets(device_, 1, &wr, 0, nullptr);
 
-    cardThumbs_[slot].ready = true;
-    if (slot >= kSubPicThumbSlot) return;  // (a subtitle picture every few seconds: no log line each)
+    t.ready = true;
+}
+
+void VulkanRenderer::updateCardThumbnail(int slot, const std::string& path, const uint8_t* rgba, int width,
+                                         int height) {
+    if (slot < 0 || slot >= kSubPicThumbSlot + kMaxVideoSlots) return;
+    updateThumbTexture(cardThumbs_[slot], path, rgba, width, height);
+    if (!cardThumbs_[slot].ready || slot >= kSubPicThumbSlot) return;  // (a subtitle picture: no log line each)
     PIXELVR_LOG_INFO("VulkanRenderer: uploaded card thumbnail slot %d -> %s", slot, log::shown(path).c_str());
+}
+
+void VulkanRenderer::updateStripThumbnail(int slot, const std::string& path, const uint8_t* rgba, int width,
+                                          int height) {
+    if (slot < 0 || slot >= kStripThumbSlots) return;
+    updateThumbTexture(stripThumbs_[slot], path, rgba, width, height);
 }
 
 void VulkanRenderer::releaseWebTexture(int slot) {
@@ -3962,6 +4001,7 @@ void VulkanRenderer::updatePointer() {
     screenNavSlot_ = -1;
     screenNavHover_ = -1;
     screenSkipSlot_ = -1;
+    filmstrip_.hover = -1;
     // (A single flat screen too: it can be dragged with the trigger.)
     const bool screensPointable = (multiScreenActive_ || anyWeb || projectionMode_ == ProjectionMode::Flat) && !hubOpen &&
                                   !actionMenuOpen && !kbOpen;
@@ -4579,6 +4619,19 @@ void VulkanRenderer::updatePointer() {
             break;
         }
 
+        // Filmstrip under the dock: the laser on a thumbnail (hover, and the trigger selects it). It is
+        // tested before the plate so a beam at the dock's lower edge does not fall through.
+        if (filmstrip_.active && filmstrip_.visible > 0) {
+            const float sy = stripRowY(screenControlsVisible_ ? kDockScreenRowExtra : 0.0f);
+            if (hx >= -kDockHalfW && hx <= kDockHalfW && hyy >= sy - kStripHalfH && hyy <= sy + kStripHalfH) {
+                const int slot = static_cast<int>(std::lround((hx - kStripFirstX) / kStripPitch));
+                if (slot >= 0 && slot < filmstrip_.visible && slot < kStripThumbSlots) filmstrip_.hover = slot;
+                hitHere(world.x, world.y, world.z);
+                pointerButton_ = -1;
+                pointerOnDock_ = true;
+                break;
+            }
+        }
         // Catch the laser on the dock background plate so the beam never shoots to infinity
         const float dockBottom = kBarY - kDockHalfH -
                                  (screenControlsVisible_ ? kDockScreenRowExtra : 0.0f);
@@ -5064,7 +5117,10 @@ void VulkanRenderer::renderLayersBefore(XrContext& xr, const XrView* views, uint
         // transparent texels included, so an always-reserved bubble area cut a
         // band out of the screen above the dock.
         const float rowExtra = screenControlsVisible_ ? kDockScreenRowExtra : 0.0f;
-        const float bottom = kBarY - kDockHalfH - rowExtra - kMargin;
+        const float stripExtra = filmstrip_.active && filmstrip_.visible > 0
+                                     ? (kStripGap + 2.0f * kStripHalfH)
+                                     : 0.0f;
+        const float bottom = kBarY - kDockHalfH - rowExtra - stripExtra - kMargin;
         // The return-hint pill (top edge kBarY + kDockHalfH + 0.066) widens the window only while it shows.
         const bool hintOn = !dockHintText_.empty() && (dockHintLeft_ > 0.0f || dockHintAlpha_ > 0.0f);
         // A plugin gauge pill sits in the same row (or one row higher while the hint shows).
@@ -8112,6 +8168,79 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
             const float labelRim[4] = {themeAccentCol[0], themeAccentCol[1], themeAccentCol[2], 0.70f};
             drawBox(vpPanel, kScreenPillCx, kBarY - 0.250f, 0.125f, tok::kCtlM, labelBg.data(), tok::kRadiusPill,
                     tok::kBorderRest, labelRim);
+        }
+
+        // Filmstrip under the dock (a picture slideshow / a Play Folder playlist): only the drawn slots
+        // are drawn, the current item highlighted and (when the folder allows) centred, the "12 / 48"
+        // counter at the left end. It appears and goes with the dock.
+        const bool stripShown = filmstrip_.active && filmstrip_.visible > 0;
+        const float stripY = stripRowY(rowExtra);
+        if (stripShown) {
+            drawGlow(vpPanel, 0.0f, stripY, kDockHalfW, kStripHalfH, 0.05f, dockShadow, 0.12f, true);
+            drawGlass(0.0f, stripY, kDockHalfW - 0.004f, kStripHalfH, glassPanelT.data(),
+                      relM(tok::kRadiusL, kDockHalfW, kStripHalfH), relM(tok::kBorderStrong, kDockHalfW, kStripHalfH),
+                      kGlassRim);
+            // The thumbnails themselves (a small texture each; slots without pixels show a dark well).
+            if (thumbPipeline_ != VK_NULL_HANDLE) {
+                bindPipe(thumbPipeline_);
+                for (int i = 0; i < filmstrip_.visible && i < kStripThumbSlots; ++i) {
+                    const bool cur = filmstrip_.first + i == filmstrip_.current;
+                    const bool have = i < static_cast<int>(filmstrip_.paths.size()) && !filmstrip_.paths[i].empty();
+                    const bool ready = have && stripThumbs_[i].ready && stripThumbs_[i].path == filmstrip_.paths[i] &&
+                                       stripThumbs_[i].set != VK_NULL_HANDLE;
+                    if (!ready) continue;
+                    const float w = cur ? kStripThumbW * 1.06f : kStripThumbW;
+                    const float h = cur ? kStripThumbH * 1.06f : kStripThumbH;
+                    vkCmdBindDescriptorSets(commandBuffer_, VK_PIPELINE_BIND_POINT_GRAPHICS, textPipelineLayout_, 0, 1,
+                                            &stripThumbs_[i].set, 0, nullptr);
+                    TextPush push{};
+                    push.bend[0] = bendR;
+                    push.bend[1] = static_cast<float>(kThumbBendSegments);
+                    std::memcpy(push.mvp, vpPanel.m, sizeof(push.mvp));
+                    const float white4[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+                    std::memcpy(push.color, white4, sizeof(push.color));
+                    push.rect[0] = stripThumbX(i) - w * 0.5f;
+                    push.rect[1] = stripY - h * 0.5f;
+                    push.rect[2] = w;
+                    push.rect[3] = h;
+                    push.uv[0] = 0.0f;
+                    push.uv[1] = 0.0f;
+                    push.uv[2] = 1.0f;
+                    push.uv[3] = 1.0f;
+                    vkCmdPushConstants(commandBuffer_, textPipelineLayout_,
+                                       VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(TextPush),
+                                       &push);
+                    vkCmdDraw(commandBuffer_, bendR > 0.0f ? 6 * kThumbBendSegments : 6, 1, 0, 0);
+                }
+                bindPipe(uiPipeline_);
+            }
+            // Wells / highlights: an empty well for a slot without pixels, an accent rim around the
+            // current item, a brighter rim under the laser.
+            for (int i = 0; i < filmstrip_.visible && i < kStripThumbSlots; ++i) {
+                const bool cur = filmstrip_.first + i == filmstrip_.current;
+                const bool hov = filmstrip_.hover == i;
+                const bool have = i < static_cast<int>(filmstrip_.paths.size()) && !filmstrip_.paths[i].empty();
+                const bool ready = have && stripThumbs_[i].ready && stripThumbs_[i].path == filmstrip_.paths[i];
+                const float w = cur ? kStripThumbW * 1.06f : kStripThumbW;
+                const float h = cur ? kStripThumbH * 1.06f : kStripThumbH;
+                if (!ready) {
+                    const float well[4] = {0.03f, 0.04f, 0.06f, 0.85f};
+                    drawUiElement(vpPanel, stripThumbX(i), stripY, w * 0.5f, h * 0.5f, UiShape::RoundedBox, well, 0.14f);
+                }
+                if (cur || hov) {
+                    const float rim[4] = {themeAccentCol[0], themeAccentCol[1], themeAccentCol[2], hov ? 1.0f : 0.85f};
+                    drawUiElement(vpPanel, stripThumbX(i), stripY, w * 0.5f + 0.004f, h * 0.5f + 0.004f,
+                                  UiShape::RoundedBox, kGlassRimFaint, 0.16f, hov ? 0.030f : 0.018f, rim);
+                }
+            }
+            // Counter pill (the number stays readable at the left end).
+            drawBox(vpPanel, kStripCounterX, stripY, 0.105f, 0.048f, glassWellT.data(), tok::kRadiusPill,
+                    tok::kBorderRest, kGlassRimFaint);
+            bindPipe(textPipeline_);
+            vkCmdBindDescriptorSets(commandBuffer_, VK_PIPELINE_BIND_POINT_GRAPHICS, textPipelineLayout_, 0, 1,
+                                    &textSet_, 0, nullptr);
+            drawFitCentered(kStripCounterX, stripY, 0.19f, scBody, themeTextCol, filmstrip_.counter);
+            bindPipe(uiPipeline_);
         }
 
         // Top scrubber groove

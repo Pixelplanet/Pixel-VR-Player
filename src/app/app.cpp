@@ -2191,7 +2191,7 @@ void App::updateStalls(std::chrono::steady_clock::time_point now) {
             sc.videoPlaylistJob.reset();
             if (sc.videoPlaylist && sc.open && !job->paths.empty() &&
                 std::find(job->paths.begin(), job->paths.end(), sc.path) != job->paths.end()) {
-                sc.folderVideos = std::move(job->paths);
+                sc.folderVideos = flatVideoPlaylist(std::move(job->paths));  // (a flat playlist skips VR videos)
             }
         }
         // A Play Folder playlist: the next video starts by itself at the end of one.
@@ -2643,6 +2643,7 @@ void App::performVaultLock() {
     downloadToast_ = {};
     downloadToastText_.clear();
     renderer_.clearCardThumbnails();
+    renderer_.clearStripThumbnails();  // (a filmstrip thumbnail of a vault photo is pixels like any other)
     thumbnailCache_.clearPrivateThumbs();
     badgeNameCache_.clear();
 #endif
@@ -5594,7 +5595,7 @@ void App::openActionMenu() {
         const std::string entryName = fe->label.empty() ? fe->path : fe->label;
         const bool playableInFolder =
             isPictureFile(entryName) || isWebClipFile(entryName) ||
-            (isVideoFile(entryName) && !looksImmersive(fe->path));
+            (isVideoFile(entryName) && !isVrVideoName(entryName) && !looksImmersive(fe->path));
         if (playableInFolder) actionMenu_.options.push_back("Play Folder");
     }
     // Network entries download from here (this used to be the X button, which
@@ -6514,6 +6515,26 @@ int App::run() {
                         in.previous = false;
                     }
                     prevTapDown_ = false;
+                }
+            }
+            // Filmstrip under the dock: the trigger on a thumbnail shows that item; holding the trigger
+            // and moving the beam slides the strip (the selection stays where it is).
+            if (renderer_.filmstripActive() && !actionMenu_.visible && !browser_.isOpen() && !settings_.isOpen() &&
+                !downloadsWindow_) {
+                int fs = -1;
+                const bool onStrip = renderer_.filmstripHit(fs);
+                ScreenState& ss = screens_[selectedScreen_];
+                if (in.select && onStrip) {
+                    selectFilmstripItem(selectedScreen_, ss.strip.itemAt(fs));
+                    stripDragSlot_ = fs;
+                    in.select = in.togglePlay = false;
+                } else if (in.selectHeld && onStrip) {
+                    if (stripDragSlot_ >= 0 && fs != stripDragSlot_) {
+                        ss.strip.scrollBy(fs - stripDragSlot_);
+                        stripDragSlot_ = fs;
+                    }
+                } else if (!in.selectHeld) {
+                    stripDragSlot_ = -1;
                 }
             }
             if (in.select) {
@@ -9824,6 +9845,15 @@ int App::run() {
                         interacted = true;
                     }
                 }
+                // A on a filmstrip thumbnail chooses that item (instead of play / pause).
+                {
+                    int fsA = -1;
+                    if (in.togglePlay && renderer_.filmstripHit(fsA)) {
+                        selectFilmstripItem(selectedScreen_, screens_[selectedScreen_].strip.itemAt(fsA));
+                        in.togglePlay = false;
+                        interacted = true;
+                    }
+                }
 #ifdef PIXELVR_HAVE_MEDIA
                 if (in.togglePlay && cur().open) {
                     curTogglePause();
@@ -10107,6 +10137,8 @@ int App::run() {
                 renderer_.setTransport(controlsUp, progress, paused || (cur().picture && cur().open && !cur().show.playing()),
                                        elapsed, total);
                 pictureDock(selectedScreen_, true);
+                if (controlsUp) updateFilmstrip(selectedScreen_);
+                else renderer_.setFilmstrip({});  // (it shows and hides with the dock)
 #else
                 (void)interacted;
 #endif
