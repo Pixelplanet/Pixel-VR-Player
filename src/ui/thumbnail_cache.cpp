@@ -1328,6 +1328,35 @@ long long unixNow() {
 // The worker idle this long: the SFTP connection kept for the next thumbnail is closed.
 constexpr int64_t kPoolIdleMs = 20'000;
 
+// A folder note is line based: a member's name is stored with '%', line breaks and CRs escaped, so a
+// name the server allows with one in it cannot break the roster.
+std::string noteEscape(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (char ch : s) {
+        const unsigned char c = static_cast<unsigned char>(ch);
+        if (c == '%') out += "%25";
+        else if (c == '\n') out += "%0A";
+        else if (c == '\r') out += "%0D";
+        else out.push_back(ch);
+    }
+    return out;
+}
+std::string noteUnescape(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (std::size_t i = 0; i < s.size(); ++i) {
+        if (s[i] == '%' && i + 2 < s.size() && std::isxdigit(static_cast<unsigned char>(s[i + 1])) &&
+            std::isxdigit(static_cast<unsigned char>(s[i + 2]))) {
+            out.push_back(static_cast<char>(std::stoi(s.substr(i + 1, 2), nullptr, 16)));
+            i += 2;
+        } else {
+            out.push_back(s[i]);
+        }
+    }
+    return out;
+}
+
 // Where a network thumbnail is kept on disk: by address, size and date (a changed file is another
 // one). Vault shares: in the vault's thumbnail folder, named so that only the key can match it.
 std::string remoteBase(const std::string& cacheDir, const std::string& uri, long long size, long long mtime,
@@ -1418,6 +1447,13 @@ void ThumbnailCache::requestLocalFolder(const std::string& dir, const std::vecto
                 const auto r = localMemberFolder_.find(m);
                 if (r != localMemberFolder_.end() && r->second == dir) localMemberFolder_.erase(r);
             }
+            // (The old picture on the disk is no longer used.)
+            const std::string old = localFolderBase(cacheDir_, dir, f.mtime);
+            if (!old.empty()) {
+                std::error_code ec;
+                fs::remove(old + ".rgba", ec);
+                fs::remove(old + ".meta", ec);
+            }
             f.mtime = mtime;
             f.members = members;
             f.state = 0;
@@ -1452,14 +1488,14 @@ void ThumbnailCache::requestLocalFolder(const std::string& dir, const std::vecto
 }
 
 void ThumbnailCache::composeLocalFolder(const std::string& dir) {
-    std::vector<std::string> members;
+    std::vector<std::string> roster, members;
     long long mtime = 0;
     bool vault = false;
     {
         std::lock_guard<std::mutex> lk(mutex_);
         const auto it = localFolders_.find(dir);
         if (it == localFolders_.end()) return;
-        members = it->second.members;
+        roster = it->second.members;
         mtime = it->second.mtime;
         vault = VaultManager::isPrivatePath(dir);
         if (vault && !vaultcrypto::hasKey()) {
@@ -1467,7 +1503,8 @@ void ThumbnailCache::composeLocalFolder(const std::string& dir) {
             return;
         }
     }
-    if (members.empty()) return;
+    if (roster.empty()) return;
+    members = roster;
     members.resize(std::min<std::size_t>(members.size(), kLocalMosaicCells));
     std::vector<std::vector<uint8_t>> pics(members.size());
     std::vector<MediaMeta> metas(members.size());
@@ -1485,7 +1522,7 @@ void ThumbnailCache::composeLocalFolder(const std::string& dir) {
     {
         std::lock_guard<std::mutex> lk(mutex_);
         const auto it = localFolders_.find(dir);
-        if (it == localFolders_.end() || it->second.mtime != mtime || it->second.members != members) return;
+        if (it == localFolders_.end() || it->second.mtime != mtime || it->second.members != roster) return;
         if (vault && !vaultcrypto::hasKey()) return;
         if (!any) {
             it->second.state = 2;  // nothing made yet; a member arriving recomposes
@@ -1505,7 +1542,7 @@ void ThumbnailCache::composeLocalFolder(const std::string& dir) {
     saveMosaicFile(localFolderBase(cacheDir_, dir, mtime), vault, mosaic, meta, dir);
     std::lock_guard<std::mutex> lk(mutex_);
     const auto it = localFolders_.find(dir);
-    if (it == localFolders_.end() || it->second.mtime != mtime || it->second.members != members) return;
+    if (it == localFolders_.end() || it->second.mtime != mtime || it->second.members != roster) return;
     if (vault && !vaultcrypto::hasKey()) return;
     remember(dir, std::move(mosaic));
     if (meta.ready) metaCache_[dir] = meta;
@@ -1714,11 +1751,15 @@ void ThumbnailCache::requestNet(const std::string& uri, long long size, long lon
     info.size = size;
     info.mtime = mtime;
     info.askedMs = now;
+    if (highPriority) info.highMs = now;
     info.folder = folder;
     info.vault = vault;
+    // (Copied: asking for members may add entries to netInfo_, which can invalidate `info`.)
+    const bool folderDone = info.folderDone;
+    const int64_t highMs = info.highMs;
     // A visible folder card: keep its members' thumbnails asked for (each arrival recomposes the
     // mosaic). Background requests of folders not on screen do not start member reads.
-    if (folder && now - info.highMs < kLocalVisibleMs) {
+    if (folder && now - highMs < kLocalVisibleMs) {
         const auto list = netFolderMembers_.find(uri);
         if (list != netFolderMembers_.end()) {
             for (const NetMember& m : list->second) askNetMemberLocked(m.uri, m.size, m.mtime, /*high=*/true);
@@ -1726,7 +1767,7 @@ void ThumbnailCache::requestNet(const std::string& uri, long long size, long lon
     }
     if (!highPriority && (cache_.count(uri) != 0 || netQueued_.count(uri) != 0 || uri == netCurrent_)) return;
     if (cache_.find(uri) != cache_.end() || uri == netCurrent_) return;
-    if (folder && info.folderDone) return;  // its one listing (or disk note) has been used
+    if (folder && folderDone) return;  // its one listing (or disk note) has been used
     if (!netRetryAllowedLocked(uri, size, mtime, now)) return;
     // As for local files: background requests only fill in what is unknown.
     if (!highPriority) {
@@ -2059,7 +2100,7 @@ void ThumbnailCache::handleRemoteFolder(const std::string& uri, long long mtime)
                 if (std::getline(in, atLine) && std::getline(in, videoLine) && std::getline(in, szLine) &&
                     std::getline(in, mtLine) && std::getline(in, countLine)) {
                     listedAt = std::atoll(atLine.c_str());
-                    video = videoLine;
+                    video = noteUnescape(videoLine);
                     vSize = std::atoll(szLine.c_str());
                     vMtime = std::atoll(mtLine.c_str());
                     const long long n = std::atoll(countLine.c_str());
@@ -2070,7 +2111,8 @@ void ThumbnailCache::handleRemoteFolder(const std::string& uri, long long mtime)
                             ok = false;
                             break;
                         }
-                        members.push_back(NetMember{base + "/" + name, std::atoll(sz.c_str()), std::atoll(mt.c_str())});
+                        members.push_back(NetMember{base + "/" + noteUnescape(name), std::atoll(sz.c_str()),
+                                                    std::atoll(mt.c_str())});
                     }
                     if (!ok) members.clear();
                 }
@@ -2172,14 +2214,15 @@ void ThumbnailCache::handleRemoteFolder(const std::string& uri, long long mtime)
             if (!hasMain) members.back() = NetMember{video, vSize, vMtime};
         }
         if (!pointer.empty()) {
-            std::string plain = "2\n" + std::to_string(unixNow()) + "\n" + video + "\n" + std::to_string(vSize) +
-                                "\n" + std::to_string(vMtime) + "\n" + std::to_string(members.size()) + "\n";
+            std::string plain = "2\n" + std::to_string(unixNow()) + "\n" + noteEscape(video) + "\n" +
+                                std::to_string(vSize) + "\n" + std::to_string(vMtime) + "\n" +
+                                std::to_string(members.size()) + "\n";
             for (const NetMember& m : members) {
                 const std::string prefix = base + "/";
                 const std::string name = m.uri.size() > prefix.size() && m.uri.compare(0, prefix.size(), prefix) == 0
                                              ? m.uri.substr(prefix.size())
                                              : fileNameOf(m.uri);
-                plain += name + "\n" + std::to_string(m.size) + "\n" + std::to_string(m.mtime) + "\n";
+                plain += noteEscape(name) + "\n" + std::to_string(m.size) + "\n" + std::to_string(m.mtime) + "\n";
             }
             std::string enc;
             if (!vault) writeBytes(pointer + ".dir", plain);

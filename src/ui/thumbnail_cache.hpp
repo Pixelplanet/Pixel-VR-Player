@@ -35,9 +35,9 @@ public:
     static constexpr int kLocalMosaicCells = 9;
     static constexpr int kNetMosaicCells = 4;
     // The cell (x, y, w, h within the kWidth x kHeight picture) of member `index` when a mosaic shows
-    // `count` members: cells of a 1x1, 2x1, 2x2 or 3x3 grid, with a small gap between them. Members past
-    // `count` have no cell (the layout is fixed by the folder's roster, so a cell fills in when its
-    // member's thumbnail arrives).
+    // `count` members: the smallest grid that holds them (1x1, 2x1, 2x2, 3x2, 3x3), with a small gap
+    // between the cells. Members past `count` have no cell (the layout is fixed by the folder's roster,
+    // so a cell fills in when its member's thumbnail arrives).
     static void mosaicCell(int count, int index, int& x, int& y, int& w, int& h);
 
     ThumbnailCache();

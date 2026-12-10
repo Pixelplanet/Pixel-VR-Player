@@ -83,8 +83,8 @@ public:
         // only network rows Delete may offer.
         bool inShare = false;
         // A folder's card shows a mosaic of these pictures / videos directly in it (name order). Empty
-        // for a folder with none (the cache lists it itself); a fallback picture (nested, or audio) is
-        // the single member.
+        // when the scan found none; a fallback picture (one level deeper, or audio) is the single
+        // member.
         std::vector<std::string> previewMembers;
     };
     // Listing order within folders and files: 0 = name, 1 = newest first,

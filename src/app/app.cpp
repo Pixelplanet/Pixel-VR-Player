@@ -7761,8 +7761,9 @@ int App::run() {
                             ? e.previewPath
                             : (e.isVideo ? e.path : "");
                         // A local folder's card: its mosaic (the members are asked for here, only for
-                        // cards on screen).
-                        if (e.isDir && !e.inShare && !isRemotePath(e.path) && !e.path.empty()) {
+                        // cards on screen). No media found by the scan: nothing to compose.
+                        if (e.isDir && !e.inShare && !isRemotePath(e.path) && !e.path.empty() &&
+                            (!e.previewMembers.empty() || !e.previewPath.empty())) {
                             thumbnailCache_.requestLocalFolder(e.path, e.previewMembers, e.mtime, /*highPriority=*/true);
                         }
                         if (!thumbTarget.empty() && !isRemotePath(thumbTarget)) {
@@ -7803,7 +7804,8 @@ int App::run() {
 
                     ThumbnailCache::MediaMeta meta{};
                     bool hasMeta = false;
-                    if (e.isDir && !e.inShare && !isRemotePath(e.path) && !e.path.empty()) {
+                    if (e.isDir && !e.inShare && !isRemotePath(e.path) && !e.path.empty() &&
+                        (!e.previewMembers.empty() || !e.previewPath.empty())) {
                         // A local folder: its mosaic (composed from the members already made; the
                         // visible cards ask for the missing ones).
                         thumbnailCache_.requestLocalFolder(e.path, e.previewMembers, e.mtime);
