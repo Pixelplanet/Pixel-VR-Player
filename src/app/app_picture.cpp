@@ -471,7 +471,7 @@ void App::applyPictureStep(int slot, int delta) {
     // The picture that was wanted is no longer it: stop its read and its lookahead, keep what is on
     // screen. (The decode for the new index starts in updatePictures after a short settle, so holding
     // the stick / tapping three times costs one decode, not one per press.)
-    if (sc.picJob && !sc.picJob->finished()) {
+    if (sc.picJob) {  // (also a decode that just finished for the index we left: its result is stale)
         sc.picJob->cancel.store(true);
         sc.picJob.reset();
     }
@@ -690,6 +690,12 @@ void App::updatePictures(float dt) {
         if (sc.picJob && sc.picJob->finished()) {
             std::shared_ptr<PictureJob> job = std::move(sc.picJob);
             sc.picJob.reset();
+            if (!job->isTurn && job->path != sc.show.currentPath()) {
+                // A decode of a slide the folder has already left (a step raced its finish): never show
+                // it under the new counter; the new slide is loaded (at once if the presses settled).
+                sc.picLoadWanted = true;
+                continue;
+            }
             if (job->ok && !job->result.frames.empty()) {
                 sc.pic = std::make_shared<DecodedPicture>(std::move(job->result));
                 pictureShowLoaded(slot);
@@ -832,7 +838,7 @@ void App::selectFilmstripItem(int slot, int item) {
     if (sc.picture) {
         if (item == sc.show.index() || !sc.show.jumpTo(item)) return;
         xr_.triggerHaptic(renderer_.pointerHand() == 0 ? 0 : 1, 0.02f, 0.0f, 0.4f);
-        if (sc.picJob && !sc.picJob->finished()) {
+        if (sc.picJob) {  // (a stale decode, finished or not: this jump leaves that slide)
             sc.picJob->cancel.store(true);
             sc.picJob.reset();
         }
