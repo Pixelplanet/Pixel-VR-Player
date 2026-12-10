@@ -471,6 +471,7 @@ void App::applyPictureStep(int slot, int delta) {
     // The picture that was wanted is no longer it: stop its read and its lookahead, keep what is on
     // screen. (The decode for the new index starts in updatePictures after a short settle, so holding
     // the stick / tapping three times costs one decode, not one per press.)
+    const bool wasBusy = sc.picJob != nullptr;  // (a decode in flight: the settle lets a burst coalesce)
     if (sc.picJob) {  // (also a decode that just finished for the index we left: its result is stale)
         sc.picJob->cancel.store(true);
         sc.picJob.reset();
@@ -481,7 +482,9 @@ void App::applyPictureStep(int slot, int delta) {
     sc.picNextPath.clear();
     sc.picLoaded = false;  // (timers hold while the new picture is not on screen)
     sc.picLoadWanted = true;
-    sc.picStepAt = std::chrono::steady_clock::now();
+    // A lone press starts at once; only a press that interrupts a decode waits for the burst to settle.
+    sc.picStepAt = wasBusy ? std::chrono::steady_clock::now()
+                           : std::chrono::steady_clock::now() - std::chrono::milliseconds(200);
 }
 
 void App::pictureFolderListed(int slot) {
@@ -838,6 +841,7 @@ void App::selectFilmstripItem(int slot, int item) {
     if (sc.picture) {
         if (item == sc.show.index() || !sc.show.jumpTo(item)) return;
         xr_.triggerHaptic(renderer_.pointerHand() == 0 ? 0 : 1, 0.02f, 0.0f, 0.4f);
+        const bool wasBusy = sc.picJob != nullptr;
         if (sc.picJob) {  // (a stale decode, finished or not: this jump leaves that slide)
             sc.picJob->cancel.store(true);
             sc.picJob.reset();
@@ -848,7 +852,8 @@ void App::selectFilmstripItem(int slot, int item) {
         sc.picNextPath.clear();
         sc.picLoaded = false;
         sc.picLoadWanted = true;
-        sc.picStepAt = std::chrono::steady_clock::now();
+        sc.picStepAt = wasBusy ? std::chrono::steady_clock::now()
+                               : std::chrono::steady_clock::now() - std::chrono::milliseconds(200);
         return;
     }
     if (sc.videoPlaylist && item < static_cast<int>(sc.folderVideos.size())) {

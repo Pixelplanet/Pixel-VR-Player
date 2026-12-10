@@ -87,8 +87,9 @@ moves with it (hidden when the dock is hidden). It holds:
   the current item centred whenever the folder's ends allow it (`filmstripWindow`), an accent rim around it,
   a brighter rim under the laser. Only the seven visible ones exist as textures (`stripThumbs_`); a folder of
   600+ photos costs the same as a folder of 7.
-- **Selection**: a trigger (or A) on a thumbnail shows that item at once — a picture jumps its index (one
-  decode after the 120 ms settle), a playlist video opens on the same screen with the playlist intact.
+- **Selection**: a trigger (or A) on a thumbnail shows that item at once — a picture jumps its index (a lone
+  press decodes at once; presses that interrupt a decode settle 120 ms so a burst costs one decode), a
+  playlist video opens on the same screen with the playlist intact.
 - **Sliding**: the stick's left/right steps move the selection and the window follows; holding the trigger and
   moving the beam across thumbnails slides the window without moving the selection (release selects nothing).
 - **Thumbnails**: `ThumbnailCache` (local, vault, network) with `highPriority` for the visible ones; network
@@ -400,9 +401,10 @@ and never advances (section 4).
 **Step queue (`pictureStep` / `applyPictureStep`)**:
 - every press moves the folder index at once, so `12 / 48` (dock and filmstrip) changes immediately, even while
   a picture is decoding;
-- a press while a decode runs **cancels** that stale job (a network read aborts cleanly at its next step) and
-  arms `picLoadWanted`; the decode for the final index starts after a **120 ms settle**, so holding the stick
-  or tapping three times costs one decode, not three, and the last one is always what shows;
+- a lone press with nothing decoding starts the new picture at once; a press while a decode runs **cancels**
+  that stale job (a network read aborts cleanly at its next step) and arms `picLoadWanted`, and the decode for
+  the final index starts after a **120 ms settle** — holding the stick or tapping three times costs one decode,
+  not three, and the last one is always what shows;
 - presses before the folder listing has arrived (count == 1) accumulate in `picStepPending` and are replayed
   when the list arrives (`pictureFolderListed`), so a press during the first load is never lost;
 - a filmstrip click is the same path (`selectFilmstripItem` → `SlideshowController::jumpTo`).
