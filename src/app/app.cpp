@@ -2200,7 +2200,7 @@ void App::updateStalls(std::chrono::steady_clock::time_point now) {
         }
         // A Play Folder playlist: the next video starts by itself at the end of one.
         if (sc.videoPlaylist && !sc.videoPlaylistDone && sc.open && !sc.web && !sc.picture && !sc.opening &&
-            !sc.openAbandoned && sc.engine.eof() && !sc.engine.audioOnly()) {
+            !sc.openAbandoned && sc.engine.eof() && !sc.engine.paused() && !sc.engine.audioOnly()) {
             advanceVideoPlaylist(slot);
             continue;
         }

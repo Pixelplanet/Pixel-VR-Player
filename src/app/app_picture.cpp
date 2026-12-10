@@ -151,8 +151,8 @@ void App::openPicture(const std::string& path, int slot) {
 #endif
     downloadsWindow_ = false;
     selectScreen(slot);
-    PIXELVR_LOG_INFO("Picture: opening %s on screen %d (%d in its folder)", log::shown(VaultManager::forLog(path)).c_str(),
-                     slot + 1, sc.show.count());
+    PIXELVR_LOG_INFO("Picture: opening %s on screen %d (the folder is listed on a worker)", 
+                     log::shown(VaultManager::forLog(path)).c_str(), slot + 1);
     startPictureLoad(slot);
 }
 
