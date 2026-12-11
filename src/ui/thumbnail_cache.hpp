@@ -30,13 +30,24 @@ public:
     // magnified there; much larger would alias on the small cards, no mips).
     static constexpr int kWidth = 384;
     static constexpr int kHeight = 216;
+    // A folder card shows a mosaic of its members: up to a 3x3 locally, up to a 2x2 on a share (each
+    // member there is a network read, so fewer).
+    static constexpr int kLocalMosaicCells = 9;
+    static constexpr int kNetMosaicCells = 4;
+    // The cell (x, y, w, h within the kWidth x kHeight picture) of member `index` when a mosaic shows
+    // `count` members: the smallest grid that holds them (1x1, 2x1, 2x2, 3x2, 3x3), with a small gap
+    // between the cells. Members past `count` have no cell (the layout is fixed by the folder's roster,
+    // so a cell fills in when its member's thumbnail arrives).
+    static void mosaicCell(int count, int index, int& x, int& y, int& w, int& h);
 
     ThumbnailCache();
     ~ThumbnailCache();
 
     // Requests thumbnail extraction/load and metadata probe for a path (non-blocking).
     // If highPriority is true, it is inserted at the front of the queue (e.g. visible page cards).
-    void request(const std::string& videoPath, bool highPriority = false);
+    // forcePixels asks for the picture even when the metadata is already known (a folder mosaic needs
+    // the member's pixels); it never raises the priority, so it cannot push a visible card back.
+    void request(const std::string& videoPath, bool highPriority = false, bool forcePixels = false);
 
     // The same for a video on a network share (smb:// sftp:// dav(s)://), with the size and modification
     // time from the listing: they key the thumbnail (a share can't be stat'd cheaply), so a changed file
@@ -46,12 +57,22 @@ public:
     // vault share only while the vault is unlocked (stored encrypted, like vault files). Ask again each
     // frame while the file is listed: a queued file not asked for in a while is dropped (folder left).
     void requestRemote(const std::string& uri, long long size, long long mtime, bool highPriority = false);
-    // A network folder's card (`mtime`: the folder's date from the listing): the picture and info of the
-    // largest video directly in it, found with one listing of the folder (remembered on disk until the
-    // folder's date changes) plus that video's thumbnail. get() / getMeta() with the folder's address.
+    // A network folder's card (`mtime`: the folder's date from the listing): a mosaic of up to 4 pictures
+    // / videos directly in it, found with one listing of the folder (remembered on disk until the
+    // folder's date changes). Each member's thumbnail is made by the network worker under the usual
+    // rules (one read at a time, nothing while a network video plays, per-key failure memory, vault
+    // shares only while unlocked); the mosaic composes what exists and fills in as members arrive.
+    // get() / getMeta() with the folder's address. Members are asked for only while the card is visible.
     void requestRemoteFolder(const std::string& uri, long long mtime, bool highPriority = false);
-    // The video a network folder's card shows ("" while unknown, or none in it).
+    // The video a network folder's card is judged by (the largest video in it; "" while unknown / none).
     std::string remoteFolderVideo(const std::string& uri);
+    // A local folder's card: a mosaic of up to 9 pictures / videos in it, `members` in the browser's name
+    // order (empty: the worker lists the folder itself, for a folder the browser had no preview for).
+    // The members' thumbnails are made by the local worker, only while the card is visible; the mosaic
+    // composes what exists and fills in as they arrive. `mtime` (the folder's date) keys it on disk, so
+    // a changed folder gets a new mosaic. get() / getMeta() with the folder's path.
+    void requestLocalFolder(const std::string& dir, const std::vector<std::string>& members, long long mtime,
+                            bool highPriority = false);
 
     // What network thumbnails cost (tests and measurements).
     struct NetItem {
@@ -71,8 +92,10 @@ public:
     NetStats netStats();
     bool netItem(const std::string& uri, NetItem& out);
 
-    // Returns true and copies out the kWidth x kHeight RGBA pixels if ready.
-    bool get(const std::string& videoPath, std::vector<uint8_t>& outRgba);
+    // Returns true and copies out the kWidth x kHeight RGBA pixels if ready. `outRevision` (when not
+    // null) is set to a number that changes whenever a new picture is kept under this key: a folder
+    // card's mosaic is composed again as its members arrive, and the card must show the newer one.
+    bool get(const std::string& videoPath, std::vector<uint8_t>& outRgba, uint64_t* outRevision = nullptr);
 
     // Returns true and populates MediaMeta if probed.
     bool getMeta(const std::string& videoPath, MediaMeta& outMeta);
@@ -80,6 +103,9 @@ public:
     // Tests only: a network thumbnail's deadline (default 30 s) and the wait before a network failure is
     // tried again (default 5 min).
     void setNetTimingForTest(int deadlineMs, int64_t retryMs);
+    // Tests only: drop a kept picture from the memory as the cache cap would (its disk entry and the
+    // folder's roster stay).
+    void evictForTest(const std::string& path);
 
     // Forgets (in memory) every vault item: vault paths and any encrypted file. On lock.
     void clearPrivateThumbs();
@@ -95,6 +121,17 @@ private:
                       long long size, long long mtime);
     void handleRemoteFolder(const std::string& uri, long long mtime);
     void handlePrivate(const std::string& path);  // vault items: encrypted thumbnails, internal folder
+    // Folder mosaics (all with mutex_ held, except the composition itself):
+    void handleLocalFolder(const std::string& dir);       // worker: list if needed, load from disk, compose
+    void composeLocalFolder(const std::string& dir);      // worker: compose from the members in memory
+    void localMemberMade(const std::string& path);        // worker: a member's pixels are in memory
+    void composeNetFolder(const std::string& folderUri);  // worker: compose from the members in memory
+    void netMemberMade(const std::string& memberUri);     // worker: a member's pixels are in memory
+    void askNetMemberLocked(const std::string& uri, long long size, long long mtime, bool high);
+    bool netRetryAllowedLocked(const std::string& uri, long long size, long long mtime, int64_t now);
+    void forgetNetChangeLocked(const std::string& uri, long long size, long long mtime, bool folder, bool vault);
+    void pruneLocalFoldersLocked(int64_t now);
+    void pruneNetFoldersLocked(int64_t now);  // shares' rosters nobody asks for any more
     template <class Pred> void forgetIf(Pred pred);
     bool extractThumbnailAndMeta(const std::string& videoPath,
                                  std::vector<uint8_t>& outRgba,
@@ -119,6 +156,29 @@ private:
         int64_t highMs = 0;
     };
     std::unordered_map<std::string, LocalAsk> queuedPaths_;
+    // Local folder cards (with mutex_ held): the members the browser listed (or the worker found), the
+    // folder's date the mosaic is keyed by, and how far it got: 0 nothing yet, 1 a job is queued,
+    // 2 listed and no media, 3 a mosaic is in cache_. localMemberFolder_ maps a member back to its
+    // folder, so a thumbnail arriving later recomposes the mosaic.
+    struct LocalFolder {
+        std::vector<std::string> members;
+        long long mtime = 0;
+        int64_t askedMs = 0;
+        int64_t highMs = 0;
+        int state = 0;
+        // `filled` cells of this folder's mosaic are in cache_ (and on the disk), so a composition with
+        // fewer never replaces it (a member's pixels can leave the in-memory cache again). `fromDisk`: the
+        // mosaic came from the disk (nothing over the network is known about it) — it is only replaced
+        // once every member is in memory, so a complete saved mosaic is never overwritten by a partial one.
+        int filled = 0;
+        bool fromDisk = false;
+    };
+    std::unordered_map<std::string, LocalFolder> localFolders_;
+    std::unordered_map<std::string, std::string> localMemberFolder_;
+    std::deque<std::string> localMosaicQueue_;
+    std::deque<std::string> localRemoveQueue_;  // old mosaic files for the worker to delete
+    int64_t netFoldersPrunedMs_ = 0;
+    int64_t localFoldersPrunedMs_ = 0;
     // Decodes never run on both workers at once (the headset renders VR at 72-120 Hz on a phone SoC; two
     // software 8K decodes at once hurt). The local worker goes first: localBusy_ while it decodes (the
     // network worker waits at its next decode step); netDecoding_ while the network worker decodes one
@@ -132,7 +192,12 @@ private:
     std::condition_variable slotCv_;
     std::unordered_map<std::string, std::vector<uint8_t>> cache_;
     std::deque<std::string> cacheOrder_;  // insertion order: the oldest leave past kMaxCached
+    // Changes whenever the picture kept under a key is replaced (get()'s outRevision): never repeats, so
+    // a card that compares it to the one it drew notices even a mosaic that changes back and forth.
+    std::unordered_map<std::string, uint64_t> revisions_;
+    uint64_t revisionCounter_ = 0;
     void remember(const std::string& path, std::vector<uint8_t>&& rgba);  // with mutex_ held
+    void dropCachedLocked(const std::string& path);  // with mutex_ held: gone from the memory (disk stays)
     std::unordered_map<std::string, MediaMeta> metaCache_;
     std::unordered_map<std::string, long long> failed_;  // path -> size+mtime when it failed
     std::atomic<bool> stop_{false};
@@ -143,9 +208,15 @@ private:
     struct NetInfo {
         long long size = 0, mtime = 0;
         int64_t askedMs = 0;  // last asked for (a queued job not asked for a while is dropped)
+        int64_t highMs = 0;   // last asked for as a visible card (its members are kept asked for too)
         bool folder = false;  // a folder's card (requestRemoteFolder)
         bool vault = false;   // on a vault share (isVaultShareUri when it was first asked for)
+        bool folderDone = false;  // the folder's one listing (or its disk note) has been used
         int slowMisses = 0;   // times it ran past the deadline at this size and date
+        // A folder's mosaic: how many cells the kept one holds (a composition never replaces it with
+        // fewer), and whether it came from the disk (only replaced once every member is in memory).
+        int mosaicFilled = 0;
+        bool mosaicFromDisk = false;
     };
     struct NetFail {
         long long size = 0, mtime = 0;
@@ -157,7 +228,15 @@ private:
     std::deque<std::string> netQueue_;
     std::unordered_map<std::string, bool> netQueued_;
     std::unordered_map<std::string, NetItem> netItems_;
-    std::unordered_map<std::string, std::string> netFolderVideo_;  // folder -> the video its card shows
+    std::unordered_map<std::string, std::string> netFolderVideo_;  // folder -> the video its card is judged by
+    // Folder mosaics on shares: the folder's roster (name order, from its note or its one listing) and
+    // the member -> folder map, so an arriving member recomposes it.
+    struct NetMember {
+        std::string uri;
+        long long size = 0, mtime = 0;
+    };
+    std::unordered_map<std::string, std::vector<NetMember>> netFolderMembers_;
+    std::unordered_map<std::string, std::string> netMemberFolder_;
     std::string netCurrent_;  // being made now (not queued again meanwhile)
     NetStats netStats_;
     int netDeadlineMs_ = 30'000;     // a thumbnail that takes longer is given up (stalled or very slow server)

@@ -559,6 +559,11 @@ void Browser::scanLocalInto(const std::string& dir, ScanResult& out) {
             long long bestPreviewSize = -1;
             int videoCount = 0;
             int audioCount = 0;
+            // The folder card's mosaic: pictures and videos directly in it, in name order (audio only
+            // when there is nothing else). A fallback picture (one level deeper, or audio) is a single
+            // member so the card looks as it did before.
+            constexpr std::size_t kMosaicMembers = 9;
+            std::vector<std::pair<std::string, std::string>> mosaicMedia, mosaicSound;  // (name, path)
             std::error_code sec;
             for (fs::directory_iterator subIt(p, sec), subEnd; !sec && subIt != subEnd; subIt.increment(sec)) {
                 const std::string subName = subIt->path().filename().string();
@@ -573,6 +578,11 @@ void Browser::scanLocalInto(const std::string& dir, ScanResult& out) {
                         preview = subIt->path().string();
                     }
                     ++(is_audio(subName) ? audioCount : videoCount);
+                    if (isPictureFile(subName) || isVideoFile(subName)) {
+                        mosaicMedia.emplace_back(subName, subIt->path().string());
+                    } else if (isAudioFile(subName)) {
+                        mosaicSound.emplace_back(subName, subIt->path().string());
+                    }
                 } else if (subIt->is_directory(sdec)) {
                     // Check one level deeper (e.g. ~/Videos/MovieFolder/movie.mp4)
                     std::error_code ssec2;
@@ -602,8 +612,21 @@ void Browser::scanLocalInto(const std::string& dir, ScanResult& out) {
             std::string detail = !counts.empty()
                 ? (counts + (bestPreviewSize > 0 ? "  \xB7  " + format_size(bestPreviewSize) : ""))
                 : "Folder";
-            dirs.push_back({name + "/", p.string(), true, false, false, false, detail,
-                            bestPreviewSize > 0 ? bestPreviewSize : 0, preview, mtime_of(p)});
+            auto byName = [](const std::pair<std::string, std::string>& a,
+                             const std::pair<std::string, std::string>& b) { return a.first < b.first; };
+            std::sort(mosaicMedia.begin(), mosaicMedia.end(), byName);
+            std::sort(mosaicSound.begin(), mosaicSound.end(), byName);
+            if (mosaicMedia.empty()) mosaicMedia.swap(mosaicSound);
+            std::vector<std::string> previewMembers;
+            for (const auto& m : mosaicMedia) {
+                if (previewMembers.size() >= kMosaicMembers) break;
+                previewMembers.push_back(m.second);
+            }
+            if (previewMembers.empty() && !preview.empty()) previewMembers.push_back(preview);
+            Entry dirEntry{name + "/", p.string(), true, false, false, false, detail,
+                           bestPreviewSize > 0 ? bestPreviewSize : 0, preview, mtime_of(p)};
+            dirEntry.previewMembers = std::move(previewMembers);
+            dirs.push_back(std::move(dirEntry));
         } else {
             // Encrypted vault file: shown under its real name (stored inside it) and plain size.
             std::string shown = name;

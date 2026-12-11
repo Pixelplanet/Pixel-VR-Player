@@ -1266,6 +1266,220 @@ static void testThumbnails() {
     check(!cache.get(d + "/broken.jpg", none), "a broken picture gets no thumbnail (and nothing crashes)");
 }
 
+// ---- folder card mosaics (local) ----------------------------------------------------------------------
+static void writeSolidPpm(const std::string& path, int w, int h, int r, int g, int b) {
+    std::ofstream f(path, std::ios::binary);
+    f << "P6\n" << w << " " << h << "\n255\n";
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            const char px[3] = {static_cast<char>(r), static_cast<char>(g), static_cast<char>(b)};
+            f.write(px, 3);
+        }
+    }
+}
+static long long dirMtimeSec(const std::string& d) {
+    std::error_code ec;
+    return std::chrono::duration_cast<std::chrono::seconds>(fs::last_write_time(d, ec).time_since_epoch()).count();
+}
+static void testFolderMosaic() {
+    std::printf("== folder mosaics\n");
+    const std::string root = g_dir + "/mosaic";
+    fs::remove_all(root);
+    fs::create_directories(root);
+    if (!haveTool("ffmpeg")) { skip("folder mosaics (no ffmpeg CLI)"); return; }
+    struct Col { int r, g, b; };
+    const Col colours[9] = {{230, 20, 20}, {20, 210, 20}, {20, 20, 230}, {240, 230, 20}, {230, 20, 230},
+                            {20, 220, 220}, {245, 245, 245}, {245, 140, 20}, {140, 20, 200}};
+    auto addPicture = [&](const std::string& dir, const std::string& base, const Col& c) {
+        const std::string ppm = dir + "/" + base + ".ppm";
+        writeSolidPpm(ppm, 32, 24, c.r, c.g, c.b);
+        run("ffmpeg -y -v error -i " + ppm + " " + dir + "/" + base + ".png");
+        fs::remove(ppm);
+    };
+    auto addVideo = [&](const std::string& dir, const std::string& base, const Col& c) {
+        char col[32];
+        std::snprintf(col, sizeof(col), "0x%02X%02X%02X", c.r, c.g, c.b);
+        run("ffmpeg -y -v error -f lavfi -i color=c=" + std::string(col) +
+            ":size=320x240:duration=1:rate=10 -c:v libx264 -preset ultrafast -pix_fmt yuv420p " + dir + "/" + base +
+            ".mp4");
+    };
+    // One folder per member count; every third member is a video (pictures and videos mixed).
+    struct Case {
+        std::string dir;
+        std::vector<std::string> members;
+        std::vector<Col> cols;  // one per member, in the order given to the cache
+    };
+    std::vector<Case> cases;
+    for (int n : {1, 2, 3, 4, 9}) {
+        Case cs;
+        cs.dir = root + "/n" + std::to_string(n);
+        fs::create_directories(cs.dir);
+        for (int i = 0; i < n; ++i) {
+            char name[32];
+            std::snprintf(name, sizeof(name), "%02d_%s", i, (i % 3 == 2) ? "clip" : "pic");
+            if (i % 3 == 2) addVideo(cs.dir, name, colours[i]);
+            else addPicture(cs.dir, name, colours[i]);
+            cs.members.push_back(cs.dir + "/" + name + ((i % 3 == 2) ? ".mp4" : ".png"));
+            cs.cols.push_back(colours[i]);
+        }
+        cases.push_back(std::move(cs));
+    }
+    auto pixel = [](const std::vector<uint8_t>& v, int x, int y) {
+        const std::size_t i = (static_cast<std::size_t>(y) * ThumbnailCache::kWidth + x) * 4;
+        return Col{v[i], v[i + 1], v[i + 2]};
+    };
+    auto near = [](const Col& a, const Col& b, int tol) {
+        return std::abs(a.r - b.r) <= tol && std::abs(a.g - b.g) <= tol && std::abs(a.b - b.b) <= tol;
+    };
+    ThumbnailCache cache;
+    bool allGood = true;
+    for (Case& cs : cases) {
+        const long long mtime = dirMtimeSec(cs.dir);
+        std::vector<uint8_t> pic;
+        bool ready = false;
+        const auto t0 = std::chrono::steady_clock::now();
+        while (std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() < 30.0) {
+            cache.requestLocalFolder(cs.dir, cs.members, mtime, true);
+            if (!cache.get(cs.dir, pic)) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                continue;
+            }
+            // Every member's cell must hold its picture (a video's YUV colour may be a little off).
+            bool full = true;
+            for (std::size_t i = 0; i < cs.members.size(); ++i) {
+                int x = 0, y = 0, w = 0, h = 0;
+                ThumbnailCache::mosaicCell(static_cast<int>(cs.members.size()), static_cast<int>(i), x, y, w, h);
+                full = full && near(pixel(pic, x + w / 2, y + h / 2), cs.cols[i], 60);
+            }
+            ready = true;
+            if (full) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        const int n = static_cast<int>(cs.members.size());
+        check(ready && pic.size() == static_cast<std::size_t>(ThumbnailCache::kWidth) * ThumbnailCache::kHeight * 4,
+              "folder of " + std::to_string(n) + ": a 384x216 mosaic");
+        bool caseOk = true;
+        std::string shown;
+        for (int i = 0; i < n; ++i) {
+            int x = 0, y = 0, w = 0, h = 0;
+            ThumbnailCache::mosaicCell(n, i, x, y, w, h);
+            const Col got = pic.empty() ? Col{} : pixel(pic, x + w / 2, y + h / 2);
+            const bool ok = near(got, cs.cols[i], 60);
+            caseOk = caseOk && ok;
+            if (!ok) shown += " cell " + std::to_string(i) + "=" + std::to_string(got.r) + "," + std::to_string(got.g) + "," +
+                              std::to_string(got.b);
+        }
+        allGood = allGood && caseOk;
+        check(caseOk, "folder of " + std::to_string(n) + ": each member's picture in its own cell (mixed pictures / videos)" + shown);
+        if (n == 3) {
+            // (A 2x2 layout: the fourth cell is empty and keeps the gap colour.)
+            int x = 0, y = 0, w = 0, h = 0;
+            ThumbnailCache::mosaicCell(3, 3, x, y, w, h);
+            const Col gap = pic.empty() ? Col{} : pixel(pic, x + w / 2, y + h / 2);
+            check(near(gap, Col{20, 22, 28}, 2), "folder of 3: the unused cell is the empty background");
+        }
+    }
+    // From the disk after a restart: the same picture, the members are not read again.
+    if (!cases.empty()) {
+        const Case& cs = cases.back();
+        std::vector<uint8_t> before;
+        ThumbnailCache again;
+        const bool had = cache.get(cs.dir, before);
+        std::vector<uint8_t> after;
+        bool ok = false;
+        for (int i = 0; i < 500 && !ok; ++i) {
+            again.requestLocalFolder(cs.dir, cs.members, dirMtimeSec(cs.dir), true);
+            ok = again.get(cs.dir, after);
+            if (!ok) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        check(had && ok && before == after, "a folder mosaic is kept on the disk: after a restart the same picture");
+    }
+    // A member whose thumbnail arrives later fills its cell (and changes the picture).
+    {
+        const std::string dir = root + "/late";
+        fs::create_directories(dir);
+        addPicture(dir, "01_first", colours[0]);
+        addPicture(dir, "02_second", colours[1]);
+        std::vector<std::string> members = {dir + "/01_first.png", dir + "/02_second.png", dir + "/03_later.png"};
+        const long long mtime0 = dirMtimeSec(dir);
+        std::vector<uint8_t> pic;
+        int x = 0, y = 0, w = 0, h = 0;
+        ThumbnailCache::mosaicCell(3, 2, x, y, w, h);
+        bool first = false;
+        uint64_t version1 = 0;
+        for (int i = 0; i < 500 && !first; ++i) {
+            cache.requestLocalFolder(dir, members, mtime0, true);
+            if (cache.get(dir, pic, &version1)) first = near(pixel(pic, x + w / 2, y + h / 2), Col{20, 22, 28}, 2);
+            if (!first) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        addPicture(dir, "03_later", colours[2]);  // arrives after the first composition
+        const long long mtime1 = dirMtimeSec(dir);
+        bool updated = false;
+        uint64_t version2 = 0;
+        std::vector<uint8_t> pic2;
+        for (int i = 0; i < 500 && !updated; ++i) {
+            cache.requestLocalFolder(dir, members, mtime1, true);
+            if (cache.get(dir, pic2, &version2)) updated = near(pixel(pic2, x + w / 2, y + h / 2), colours[2], 60);
+            if (!updated) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        check(first && updated && pic != pic2, "a member made later updates the folder's mosaic");
+        // The renderer only uploads a card whose picture changed when get() says so: a recomposed
+        // mosaic must have a newer version, or the card would keep the old picture.
+        check(version1 != 0 && version2 != version1,
+              "a recomposed mosaic has a new version (a visible card uploads it again)");
+    }
+    // The folder's media are deleted: the cached mosaic must go (not keep showing the old pictures).
+    {
+        const std::string dir = root + "/emptied";
+        fs::create_directories(dir);
+        addPicture(dir, "01_a", colours[0]);
+        addPicture(dir, "02_b", colours[1]);
+        std::vector<std::string> members = {dir + "/01_a.png", dir + "/02_b.png"};
+        const long long mtime0 = dirMtimeSec(dir);
+        std::vector<uint8_t> pic;
+        bool shown = false;
+        for (int i = 0; i < 500 && !shown; ++i) {
+            cache.requestLocalFolder(dir, members, mtime0, true);
+            shown = cache.get(dir, pic);
+            if (!shown) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        fs::remove(dir + "/01_a.png");
+        fs::remove(dir + "/02_b.png");
+        // (The browser lists it with no members now; the date may not have changed within the second.)
+        const long long mtime1 = dirMtimeSec(dir);
+        bool gone = false;
+        for (int i = 0; i < 500 && !gone; ++i) {
+            cache.requestLocalFolder(dir, {}, mtime1, true);
+            gone = !cache.get(dir, pic);
+            if (!gone) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        // And it stays gone: the old members' pictures are still in memory, but they are no longer
+        // this folder's roster (a stale one must not be composed again).
+        for (int i = 0; i < 50 && gone; ++i) {
+            cache.requestLocalFolder(dir, {}, mtime1, true);
+            gone = !cache.get(dir, pic);
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        check(shown && gone, "a folder whose media all go away stops showing its old mosaic");
+    }
+    // A mosaic that leaves the memory (the cache cap) is made again from the disk when the card is asked
+    // for, instead of staying empty for the rest of the session.
+    if (!cases.empty()) {
+        const Case& cs = cases.back();
+        std::vector<uint8_t> before, after;
+        const bool had = cache.get(cs.dir, before);
+        cache.evictForTest(cs.dir);
+        bool back = false;
+        for (int i = 0; i < 500 && !back; ++i) {
+            cache.requestLocalFolder(cs.dir, cs.members, dirMtimeSec(cs.dir), true);
+            back = cache.get(cs.dir, after);
+            if (!back) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        check(had && back && before == after,
+              "a folder mosaic evicted from memory is made again from the disk");
+    }
+}
+
 static void testVault() {
     std::printf("== vault pictures\n");
     namespace vc = pixelvr::vaultcrypto;
@@ -1317,6 +1531,7 @@ int main(int argc, char** argv) {
     testFolderList();
     testDecodeRequestReturns();
     testThumbnails();
+    testFolderMosaic();
     testVault();
     std::printf("\n%d checks, %d failed, %d skipped\n", checks, failures, skips);
     return failures == 0 ? 0 : 1;

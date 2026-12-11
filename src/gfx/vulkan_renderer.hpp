@@ -359,7 +359,13 @@ public:
     void setBrowser(bool visible, const std::string& title,
                     const std::vector<std::string>& rows, int selected,
                     const std::string& status);
-    void updateCardThumbnail(int slot, const std::string& path, const uint8_t* rgba, int width, int height);
+    // `version` changes whenever the picture under `path` is a newer one (a folder card's mosaic fills
+    // in as its members arrive); an unchanged path with a new version is uploaded again.
+    void updateCardThumbnail(int slot, const std::string& path, const uint8_t* rgba, int width, int height,
+                             uint64_t version = 0);
+    // Drops the picture of `path` from a card slot (the picture went away, e.g. its folder is empty):
+    // the card draws its icon instead. A slot holding another path is left alone.
+    void clearCardThumbnail(int slot, const std::string& path);
     void clearCardThumbnails();
     // Web browser screens: a slot marked as web shows its pvr-browser page
     // instead of video, with the slot's usual placement.
@@ -1670,6 +1676,7 @@ private:
         VkImageView view = VK_NULL_HANDLE;
         VkDescriptorSet set = VK_NULL_HANDLE;
         std::string path;
+        uint64_t version = 0;
         bool ready = false;
         // Filmstrip cells only: each cell owns its upload command buffer, fence and staging buffer, so
         // its thumbnail is submitted and not waited for (the frame thread never stalls on the GPU; a
@@ -1696,7 +1703,8 @@ private:
     };
     SubPicture subPictures_[kMaxVideoSlots];
     void releaseThumbSlot(int slot);
-    bool uploadThumbTexture(CardThumbnail& t, const std::string& path, const uint8_t* rgba, int width, int height);
+    bool uploadThumbTexture(CardThumbnail& t, const std::string& path, const uint8_t* rgba, int width, int height,
+                            uint64_t version = 0);
     void releaseWebTexture(int slot);
     struct WebTexture {
         VkImage image = VK_NULL_HANDLE;

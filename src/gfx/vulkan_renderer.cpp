@@ -2628,7 +2628,13 @@ void VulkanRenderer::releaseThumbSlot(int i) {
     }
     // Retain cardThumbs_[i].set allocated from pool so it can be reused without pool leaks
     cardThumbs_[i].path.clear();
+    cardThumbs_[i].version = 0;
     cardThumbs_[i].ready = false;
+}
+
+void VulkanRenderer::clearCardThumbnail(int slot, const std::string& path) {
+    if (slot < 0 || slot >= kCardThumbSlots) return;
+    if (cardThumbs_[slot].ready && cardThumbs_[slot].path == path) releaseThumbSlot(slot);
 }
 
 void VulkanRenderer::clearCardThumbnails() {
@@ -2694,11 +2700,12 @@ void VulkanRenderer::setScreenSubtitlePicture(int slot, uint64_t id, const uint8
 }
 
 bool VulkanRenderer::uploadThumbTexture(CardThumbnail& t, const std::string& path,
-                                        const uint8_t* rgba, int width, int height) {
+                                        const uint8_t* rgba, int width, int height, uint64_t version) {
     if (!rgba || width <= 0 || height <= 0 || textPool_ == VK_NULL_HANDLE || textSetLayout_ == VK_NULL_HANDLE) {
         return false;
     }
-    if (t.ready && t.path == path) {
+    // (The version changes when the picture under the same path is replaced: a folder mosaic filling in.)
+    if (t.ready && t.path == path && t.version == version) {
         return false; // Already uploaded
     }
 
@@ -2717,6 +2724,7 @@ bool VulkanRenderer::uploadThumbTexture(CardThumbnail& t, const std::string& pat
     }
     t.ready = false;
     t.path = path;
+    t.version = version;
 
     const VkDeviceSize sz = static_cast<VkDeviceSize>(width) * height * 4;
     VkBuffer staging = VK_NULL_HANDLE;
@@ -2840,11 +2848,11 @@ bool VulkanRenderer::uploadThumbTexture(CardThumbnail& t, const std::string& pat
 
 
 void VulkanRenderer::updateCardThumbnail(int slot, const std::string& path,
-                                         const uint8_t* rgba, int width, int height) {
+                                         const uint8_t* rgba, int width, int height, uint64_t version) {
     if (slot < 0 || slot >= kSubPicThumbSlot + kMaxVideoSlots) return;
     // The app feeds every visible card every frame; only a real upload (a new picture) is worth a line
     // (the log's budget is small and this used to print ~6-12 lines a frame while the browser was open).
-    if (uploadThumbTexture(cardThumbs_[slot], path, rgba, width, height) && slot < kSubPicThumbSlot) {
+    if (uploadThumbTexture(cardThumbs_[slot], path, rgba, width, height, version) && slot < kSubPicThumbSlot) {
         PIXELVR_LOG_INFO("VulkanRenderer: uploaded card thumbnail slot %d -> %s", slot, log::shown(path).c_str());
     }
 }
