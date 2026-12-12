@@ -5,10 +5,12 @@
 #include "xr/render_model.hpp"
 
 #ifdef PIXELVR_HAVE_MEDIA
+#include "app/clip_engine.hpp"
 #include "media/media_engine.hpp"
 #include "media/scrub_preview.hpp"
 #include "media/subtitle_sources.hpp"
 #endif
+#include "util/stall_watchdog.hpp"
 
 #ifdef PIXELVR_HAVE_FREETYPE
 #include "ui/browser.hpp"
@@ -636,13 +638,11 @@ private:
         // A .webm clip in the slideshow plays through this screen's video engine (app_picture.cpp,
         // docs/PICTURE_VIEWER.md 6.4): the screen shows video while it plays, the dock stays the picture's.
         bool picClip = false;             // the slide on show is a clip
-        bool picClipOpening = false;      // its open() runs on picClipThread
         bool picClipReady = false;        // its first frame is on the screen (the slideshow's timers run)
-        bool picClipAbandoned = false;    // a cancelled open is still inside the engine (reaped later)
         bool picClipEofSeen = false;      // its end was handled (no repeat while the engine still says eof)
-        std::thread picClipThread;
-        std::atomic<bool> picClipThreadDone{true};
-        std::atomic<bool> picClipOpenOk{false};
+        // The clip's own engine (app/clip_engine.hpp): open() on a worker, close() on the reaper. The
+        // frame thread never opens, closes or joins one, so a step / an end of clip cannot stall the view.
+        ClipEngineSession<MediaEngine> clip;
         std::string picClipPendingPath;   // a clip slide waiting for an abandoned open to let go
         double picClipDuration = 0.0;     // seconds (0 = unknown), for the dock
         bool deferredAfterClipOpen = false;  // a video load waiting for a clip's open (pollMediaOpens starts it)
@@ -816,7 +816,7 @@ private:
 #ifdef PIXELVR_HAVE_MEDIA
     // A .webm slide in a picture slideshow (app_picture.cpp): opened and played on the screen's video
     // engine, with the slideshow's timing on top of it.
-    void startPictureClip(int slot, const std::string& path);  // open it on picClipThread
+    void startPictureClip(int slot, const std::string& path);  // open it on the clip's own engine
     void stopPictureClip(int slot, bool keepLastFrame);        // stop playback / cancel an open
     bool reapPictureClipOpen(int slot, bool* openOk);          // join a finished open; false while it runs
     bool startPendingPictureClip(int slot);                    // the slide waiting for an abandoned open starts
@@ -939,6 +939,8 @@ private:
     std::atomic<bool> watchdogRunning_{false};
     std::thread watchdogThread_;
     std::atomic<int64_t> lastFrameHeartbeatMs_{0};
+    // The frame loop's own stack when it stops: a hang we cannot reproduce here (docs section 10.5).
+    StallWatchdog stallWatchdog_;
     std::atomic<bool> pendingAutoLock_{false};
     std::atomic<bool> pauseOnRemoval_{true};  // settings mirrors for the watchdog thread
     // What each screen shows, for the watchdog thread: 0 none, 1 media, 2 web, 3 picture slideshow clip

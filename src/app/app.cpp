@@ -209,13 +209,9 @@ App::~App() {
 #ifdef PIXELVR_HAVE_MEDIA
     for (int slot = 0; slot < VulkanRenderer::kMaxVideoSlots; ++slot) {
         cancelPendingOpen(slot, true);  // exit: wait for the thread (the engine goes away next)
-        ScreenState& sc = screens_[slot];
-        if (sc.picClipThread.joinable()) {  // a slideshow clip's open (app_picture.cpp)
-            sc.engine.abortOpen();
-            sc.picClipThread.join();
-            sc.engine.close();
-        }
+        screens_[slot].clip.shutdown();  // a slideshow clip's own engine (app_picture.cpp)
     }
+    clipEngineReaper().drain();  // the clip engines retired on the way out are closed before the exit
 #endif
     plugins_.shutdownAll();  // plugins stop their devices before anything else goes away
     watchdogRunning_.store(false);
@@ -267,7 +263,7 @@ void App::watchdogLoop() {
                     for (int slot = 0; slot < VulkanRenderer::kMaxVideoSlots; ++slot) {
                         if (screenKind_[slot].load(std::memory_order_acquire) == 3) {
 #ifdef PIXELVR_HAVE_MEDIA
-                            screens_[slot].engine.setPaused(false);
+                            screens_[slot].clip.setPausedAnyThread(false);  // (the clip's own engine)
 #endif
                         }
                     }
@@ -290,9 +286,13 @@ void App::watchdogLoop() {
                         const int kind = screenKind_[slot].load(std::memory_order_acquire);
                         if (kind == 2) {
                             webHosts_[slot].pauseMedia(pauseLivestreams_.load(std::memory_order_relaxed));
-                        } else if (kind == 1 || kind == 3) {
+                        } else if (kind == 1) {
 #ifdef PIXELVR_HAVE_MEDIA
                             screens_[slot].engine.setPaused(true);
+#endif
+                        } else if (kind == 3) {
+#ifdef PIXELVR_HAVE_MEDIA
+                            screens_[slot].clip.setPausedAnyThread(true);  // a slideshow clip's own engine
 #endif
                         }
                     }
@@ -443,10 +443,9 @@ void App::loadMedia(const std::string& path, int slot, bool fromQueue) {
         // A picture screen gives way to this file (a .webm slide's open still inside its engine does
         // first: a network call cannot be interrupted, so this load waits for it like a deferred open).
         ScreenState& pic = screens_[slot];
-        if (pic.picClipOpening || pic.picClipAbandoned) {
+        if (pic.clip.busy()) {
             if (!reapPictureClipOpen(slot, nullptr)) {
-                pic.engine.abortOpen();
-                pic.picClipAbandoned = true;
+                pic.clip.stop();  // (an abandoned open is reaped when it returns)
                 if (pic.picture) closePicture(slot);
                 pic.hasDeferredLoad = true;
                 pic.deferredAfterClipOpen = true;
@@ -679,9 +678,9 @@ void App::pollMediaOpens(std::chrono::steady_clock::time_point now) {
             }
             continue;
         }
-        if (sc.picClipAbandoned) {
-            // A .webm slide's open that was cancelled is still inside the engine: a waiting load starts
-            // once it is back (the same engine cannot open twice).
+        if (sc.clip.abandoned()) {
+            // A .webm slide's open that was cancelled is still inside its engine: a waiting load starts
+            // once it is back.
             if (!reapPictureClipOpen(slot, nullptr)) {
                 if (sc.opening && sc.hasDeferredLoad) {
                     const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - sc.openStartedAt).count();
@@ -6160,6 +6159,9 @@ int App::run() {
         std::memory_order_relaxed);
     watchdogRunning_.store(true);
     watchdogThread_ = std::thread(&App::watchdogLoop, this);
+    // The frame loop's own stack when it freezes (docs/PICTURE_VIEWER.md 10.5): a hang in a decoder
+    // close or a driver ioctl that no other thread can look at. Silent while frames come.
+    stallWatchdog_.start();
     playbackMemory_.load();
     if (!benchScriptPath_.empty() && !startBench()) {
         exitRequested_ = true;  // fall through to the normal shutdown below
@@ -6186,6 +6188,7 @@ int App::run() {
                 std::chrono::duration_cast<std::chrono::milliseconds>(
                     now.time_since_epoch()).count(),
                 std::memory_order_relaxed);
+            stallWatchdog_.beat();
             // Compute frame delta-time for continuous seek (F4).
             float dt = 0.0f;
             if (lastFrameTime_.time_since_epoch().count() > 0) {
@@ -7161,8 +7164,13 @@ int App::run() {
                     continue;
                 }
                 if (sc.webSuspended && updatePlexPlayback(slot)) continue;
-                sc.engine.setMuted(mute);
-                sc.engine.setVolume(sc.volume);
+                // A picture screen's sound is its slideshow clip's, on the clip's own engine (a video
+                // engine on a picture screen is idle); anything else is the screen's video engine.
+                MediaEngine* sound = sc.picture ? sc.clip.engine() : &sc.engine;
+                if (sound != nullptr) {
+                    sound->setMuted(mute);
+                    sound->setVolume(sc.volume);
+                }
                 // Music: the next track when one ends. (A picture screen is never a music queue, and
                 // while its clip's open runs, the engine's audioOnly is not read: see clipEngineOpening.)
                 if (!sc.picture && sc.engine.audioOnly() && sc.engine.eof() && !sc.queue.empty()) {
@@ -10159,6 +10167,7 @@ int App::run() {
     if (watchdogThread_.joinable()) {
         watchdogThread_.join();
     }
+    stallWatchdog_.stop();
     power_.stop();
     VrKeyboard::instance().shutdown();
     renderModels_.shutdown();  // destroy XR model handles before the session

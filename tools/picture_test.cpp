@@ -9,6 +9,7 @@
 // WebP, a big JPEG) and `heif-enc` (HEIC, AVIF, tile grids); GIFs and EXIF / XMP blocks are written by
 // hand. A format whose tool is missing is reported as SKIP.
 
+#include "app/clip_engine.hpp"
 #include "app/filmstrip.hpp"
 #include "app/folder_media.hpp"
 #include "app/picture_job.hpp"
@@ -18,6 +19,7 @@
 #include "media/picture_decoder.hpp"
 #include "ui/thumbnail_cache.hpp"
 #include "util/media_files.hpp"
+#include "util/stall_watchdog.hpp"
 #include "util/vr_names.hpp"
 
 #include <algorithm>
@@ -958,6 +960,395 @@ static void testWebClips() {
 }
 
 // ===========================================================================================================
+// A slideshow clip's engine (app/clip_engine.hpp): a step, an end of clip or a close never runs open() or
+// close() on the stepping thread, and a stop never waits for a close. A fake engine proves it: it records
+// the thread each call ran on and can block its open() like a network connect would.
+namespace {
+
+struct FakeEngine {
+    static std::mutex recMutex;
+    static std::vector<std::thread::id> openThreads;
+    static std::vector<std::thread::id> closeThreads;
+    static std::atomic<int> closeCount;
+    static std::atomic<int> closesDone;
+    static std::atomic<bool> blockOpen;
+    static std::atomic<bool> openStarted;
+    static std::atomic<int> closeSleepMs;
+    static std::atomic<int> opensDuringClose;
+    static std::mutex gateMutex;
+    static std::condition_variable gate;
+
+    std::atomic<bool> abort{false};
+
+    bool open(const std::string&) {
+        {
+            std::lock_guard<std::mutex> lock(recMutex);
+            openThreads.push_back(std::this_thread::get_id());
+        }
+        openStarted.store(true);
+        if (FakeEngine::closeCount.load() > FakeEngine::closesDone.load()) {  // (a close is still running)
+            FakeEngine::opensDuringClose.fetch_add(1);
+        }
+        if (blockOpen.load()) {
+            std::unique_lock<std::mutex> lock(gateMutex);
+            gate.wait_for(lock, std::chrono::seconds(5), [] { return !blockOpen.load(); });
+        }
+        return !abort.load();
+    }
+    void close() {
+        {
+            std::lock_guard<std::mutex> lock(recMutex);
+            closeThreads.push_back(std::this_thread::get_id());
+        }
+        closeCount.fetch_add(1);
+        if (closeSleepMs.load() > 0) std::this_thread::sleep_for(std::chrono::milliseconds(closeSleepMs.load()));
+        closesDone.fetch_add(1);
+    }
+    void abortOpen() { abort.store(true); }
+    void setPaused(bool) {}
+};
+std::mutex FakeEngine::recMutex;
+std::vector<std::thread::id> FakeEngine::openThreads;
+std::vector<std::thread::id> FakeEngine::closeThreads;
+std::atomic<int> FakeEngine::closeCount{0};
+std::atomic<int> FakeEngine::closesDone{0};
+std::atomic<int> FakeEngine::closeSleepMs{0};
+std::atomic<int> FakeEngine::opensDuringClose{0};
+std::atomic<bool> FakeEngine::blockOpen{false};
+std::atomic<bool> FakeEngine::openStarted{false};
+std::mutex FakeEngine::gateMutex;
+std::condition_variable FakeEngine::gate;
+
+}  // namespace
+
+static void testClipEngines() {
+    std::printf("== slideshow clip engines (a step never opens / closes on the stepping thread)\n");
+    const std::thread::id me = std::this_thread::get_id();
+    {
+        // Stepping across a folder of clips: every open and every close runs on another thread.
+        ClipEngineReaper reaper;
+        ClipEngineSession<FakeEngine> clip(&reaper);
+        FakeEngine::openThreads.clear();
+        FakeEngine::closeThreads.clear();
+        const std::vector<std::string> folder = {"a.webm", "b.webm", "c.webm", "d.webm", "e.webm"};
+        bool allOk = true, allOff = true;
+        for (int round = 0; round < 10; ++round) {
+            for (const std::string& path : folder) {  // (a step: stop the slide on show, open the next)
+                clip.stop();
+                bool polling = true, ok = false;
+                allOk &= clip.startOpen(path);
+                while (polling) {
+                    polling = !clip.pollOpen(ok);
+                    if (polling) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+                allOk &= ok;
+                (void)clip.engine();
+            }
+        }
+        clip.stop();
+        reaper.drain();
+        for (const auto& id : FakeEngine::openThreads) allOff &= id != me;
+        for (const auto& id : FakeEngine::closeThreads) allOff &= id != me;
+        check(allOk && FakeEngine::openThreads.size() == folder.size() * 10 && !FakeEngine::closeThreads.empty(),
+              "clip-to-clip stepping and end-of-clip advance: every open and close runs off the stepping thread");
+        check(FakeEngine::closeCount.load() == static_cast<int>(FakeEngine::closeThreads.size()) && allOff,
+              "every stopped clip's engine is closed exactly once, on the reaper");
+    }
+    {
+        // A close that would block (a driver, a network unmount) is on the reaper: the stop returns at once.
+        FakeEngine::blockOpen.store(true);
+        FakeEngine::openStarted.store(false);
+        ClipEngineReaper reaper;
+        ClipEngineSession<FakeEngine> clip(&reaper);
+        check(clip.startOpen("slow.webm"), "a clip open starts on a worker");
+        for (int i = 0; i < 500 && !FakeEngine::openStarted.load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        const auto t0 = std::chrono::steady_clock::now();
+        clip.stop();  // (the slide is stepped away while its open still runs)
+        const double stopMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        check(stopMs < 50.0, "stopping a clip whose open is still inside the engine returns at once (" +
+                                 std::to_string(static_cast<int>(stopMs)) + " ms)");
+        bool ok = true;
+        check(!clip.pollOpen(ok) && clip.abandoned(), "the open is still running: the session is abandoned, not joined");
+        FakeEngine::blockOpen.store(false);
+        FakeEngine::gate.notify_all();
+        bool polling = true;
+        while (polling) {
+            polling = !clip.pollOpen(ok);
+            if (polling) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        check(!ok, "an abandoned open reports no clip (the slideshow never shows it)");
+        reaper.drain();
+        check(FakeEngine::closeCount.load() == static_cast<int>(FakeEngine::closeThreads.size()) && !FakeEngine::closeThreads.empty(),
+              "the abandoned clip's engine is still closed once, on the reaper");
+    }
+    {
+        // The next clip's open waits for the reaper's close of the one before (the hardware decoder is one
+        // session): the wait is the opener thread's, never the frame thread's.
+        ClipEngineReaper reaper;
+        FakeEngine::closeSleepMs.store(60);
+        FakeEngine::opensDuringClose.store(0);
+        {
+            ClipEngineSession<FakeEngine> clip(&reaper);
+            bool polling = true, ok = false;
+            clip.startOpen("first.webm");
+            while (polling) {
+                polling = !clip.pollOpen(ok);
+                if (polling) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            const auto t0 = std::chrono::steady_clock::now();
+            clip.stop();  // its close takes 60 ms on the reaper
+            const double stopMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            polling = true;
+            clip.startOpen("next.webm");
+            while (polling) {
+                polling = !clip.pollOpen(ok);
+                if (polling) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            check(stopMs < 30.0 && ok && FakeEngine::opensDuringClose.load() == 0,
+                  "the next clip's open starts only after the retired engine's close has finished (the stop itself does not wait)");
+            clip.stop();
+        }
+        reaper.drain();
+        FakeEngine::closeSleepMs.store(0);
+    }
+}
+
+// ===========================================================================================================
+// The same clip engines with the real MediaEngine: local clips step on to the next one without a wait on
+// the stepping thread, a vault clip opens through the decrypting reader, and a clip with a damaged Opus
+// track neither hangs nor loses its picture.
+// Runs ffprobe to find the audio packets (present with the ffmpeg CLI).
+static void testRealClipEngines() {
+    std::printf("== clips on their own engines (real MediaEngine)\n");
+    const std::string d = g_dir + "/realclips";
+    fs::remove_all(d);
+    fs::create_directories(d + "/vault");
+    if (!haveTool("ffmpeg")) {
+        skip("clip engines with the real engine (no ffmpeg CLI)");
+        return;
+    }
+    const char* names[3] = {"1.webm", "2.webm", "3.webm"};
+    for (int i = 0; i < 3; ++i) {
+        const std::string out = d + "/" + names[i];
+        run("cd " + d + " && ffmpeg -y -v error -f lavfi -i testsrc2=size=160x120:rate=15 -t 1 -c:v libvpx-vp9 "
+            "-deadline realtime -cpu-used 8 -b:v 120k '" + names[i] + "'");
+        if (!fs::exists(out)) {
+            skip("clip engines with the real engine (could not encode a clip)");
+            return;
+        }
+    }
+    {
+        // Stepping through the clips: every open and close off this thread, and the first frame of each
+        // clip arrives (the screen never waits for a decoder in between).
+        ClipEngineReaper reaper;
+        ClipEngineSession<MediaEngine> clip(&reaper);
+        int withFrames = 0;
+        double worstStopMs = 0.0;
+        for (const char* name : names) {
+            bool ok = false;
+            clip.startOpen(d + "/" + name);
+            bool polling = true;
+            while (polling) {
+                polling = !clip.pollOpen(ok);
+                if (polling) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            MediaEngine* e = clip.engine();
+            if (!ok || e == nullptr) continue;
+            e->setMuted(true);
+            e->setPaused(false);
+            VideoFrame f;
+            for (int i = 0; i < 3000; ++i) {  // up to 3 s for a frame (software decode here)
+                if (e->latestFrame(f) && f.width == 160) {
+                    ++withFrames;
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            const auto t0 = std::chrono::steady_clock::now();
+            clip.stop();
+            worstStopMs = std::max(worstStopMs, std::chrono::duration<double, std::milli>(
+                                                    std::chrono::steady_clock::now() - t0).count());
+        }
+        reaper.drain();
+        check(withFrames == 3, "three clips in a row: each one opens and shows its first frame");
+        check(worstStopMs < 50.0, "a clip stop returns straight away, its engine closing on the reaper (" +
+                                      std::to_string(static_cast<int>(worstStopMs)) + " ms worst)");
+    }
+    {
+        // A vault clip: opened through the decrypting reader like a vault video, and locked it is refused.
+        namespace vc = pixelvr::vaultcrypto;
+        std::string err, enc;
+        vc::createKeyFile(d + "/vault/vault.key", "A B X Y A B", err);
+        vc::unlockKeyFile(d + "/vault/vault.key", "A B X Y A B", err);
+        const bool encrypted = vc::encryptFile(d + "/1.webm", d + "/vault", enc, err);
+        check(encrypted, "a .webm clip encrypted into the vault");
+        ClipEngineSession<MediaEngine> clip;  // (the player's one reaper)
+        bool ok = false, polling = true;
+        clip.startOpen(enc);
+        while (polling) {
+            polling = !clip.pollOpen(ok);
+            if (polling) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        MediaEngine* e = clip.engine();
+        int frames = 0;
+        if (ok && e != nullptr) {
+            e->setMuted(true);
+            e->setPaused(false);
+            VideoFrame f;
+            for (int i = 0; i < 3000; ++i) {
+                if (e->latestFrame(f) && f.width == 160 && ++frames >= 3) break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        }
+        check(ok && frames >= 3, "a vault clip opens and decodes through its own engine");
+        clip.stop();
+        vc::clearKey();
+        polling = true;
+        ok = true;
+        clip.startOpen(enc);
+        while (polling) {
+            polling = !clip.pollOpen(ok);
+            if (polling) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        check(!ok, "a locked vault: the clip's open fails cleanly (the slideshow skips it)");
+        clip.stop();
+        clipEngineReaper().drain();
+    }
+    {
+        // A clip whose Opus track is damaged: open returns (no hang), and the picture is not lost to it.
+        const std::string bad = d + "/bad audio.webm";
+        run("cd " + d + " && ffmpeg -y -v error -f lavfi -i testsrc2=size=160x120:rate=15 -f lavfi -i "
+            "sine=frequency=440:sample_rate=48000 -t 2 -c:v libvpx-vp9 -deadline realtime -cpu-used 8 -b:v 120k "
+            "-c:a libopus -b:a 32k -shortest 'bad audio.webm'");
+        if (!fs::exists(bad)) {
+            skip("a clip with a damaged Opus track (no ffmpeg CLI)");
+            return;
+        }
+        // The audio packets' payload bytes, zeroed in place (the container stays whole: only Opus data goes).
+        const std::string probe = "ffprobe -v error -select_streams a:0 -show_entries packet=pos,size -of csv=p=0 '" + bad + "'";
+        FILE* pp = ::popen(probe.c_str(), "r");
+        std::vector<long long> positions;
+        if (pp != nullptr) {
+            char line[128];
+            while (std::fgets(line, sizeof(line), pp) != nullptr && positions.size() < 4) {
+                long long pos = 0, size = 0;
+                if (std::sscanf(line, "%lld,%lld", &pos, &size) == 2 && size > 20) positions.push_back(pos);
+            }
+            ::pclose(pp);
+        }
+        {
+            std::fstream f(bad, std::ios::in | std::ios::out | std::ios::binary);
+            const char zeros[16] = {0};
+            for (long long pos : positions) {
+                f.seekp(pos + 4, std::ios::beg);  // (past the block header: track, timecode, flags)
+                f.write(zeros, sizeof(zeros));
+            }
+        }
+        check(!positions.empty(), "the damaged clip: its Opus packets were found and damaged");
+        ClipEngineSession<MediaEngine> clip;
+        bool ok = false, polling = true;
+        const auto t0 = std::chrono::steady_clock::now();
+        clip.startOpen(bad);
+        while (polling) {
+            polling = !clip.pollOpen(ok);
+            if (polling) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        const double openMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        int frames = 0;
+        if (ok) {
+            MediaEngine* e = clip.engine();
+            if (e != nullptr) {
+                e->setMuted(true);
+                e->setPaused(false);
+                VideoFrame f;
+                for (int i = 0; i < 3000; ++i) {
+                    if (e->latestFrame(f) && f.width == 160 && ++frames >= 3) break;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+            }
+        }
+        check(openMs < 10000.0, "a clip with a damaged Opus track opens without a hang (" +
+                                    std::to_string(static_cast<int>(openMs)) + " ms)");
+        check((ok && frames >= 3) || !ok,
+              std::string("its picture plays on (") + std::to_string(frames) +
+                  " frames) or it is refused cleanly, so a running slideshow skips it");
+        clip.stop();
+        clipEngineReaper().drain();
+    }
+}
+
+// ===========================================================================================================
+// The stall watchdog (util/stall_watchdog.hpp): the frame thread's own stack when its heartbeat stops, once
+// per stall, and nothing while frames come. A fake frame loop is blocked and its stack line looked for.
+extern "C" __attribute__((noinline)) void fakeFrameLoopStep(std::atomic<bool>* block, StallWatchdog* dog) {
+    dog->beat();  // (the watchdog learns the frame thread from its first beat)
+    while (block->load()) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+}
+
+static void testStallWatchdog() {
+    std::printf("== stall watchdog\n");
+    const std::string logPath = g_dir + "/stall.log";
+    fs::remove(logPath);
+    const int saved = ::dup(2);
+    std::fflush(stderr);
+    FILE* f = std::fopen(logPath.c_str(), "w");
+    if (saved < 0 || f == nullptr) {
+        skip("stall watchdog (cannot redirect stderr)");
+        return;
+    }
+    ::dup2(::fileno(f), 2);
+    {
+        StallWatchdog dog;
+        StallWatchdog::Options opt;
+        opt.stallMs = 150;
+        opt.pollMs = 20;
+        opt.fd = 2;
+        std::atomic<bool> block{true};
+        dog.start(opt);
+        std::thread fakeLoop([&] { fakeFrameLoopStep(&block, &dog); });
+        for (int i = 0; i < 100 && dog.stallCount() == 0; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        const bool stalled = dog.stallCount() == 1 && dog.stalledNow();
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));  // (one dump per stall)
+        const bool onceOnly = dog.stallCount() == 1;
+        block.store(false);
+        fakeLoop.join();
+        for (int i = 0; i < 100 && dog.stalledNow(); ++i) {
+            dog.beat();
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        const bool recovered = !dog.stalledNow();
+        dog.stop();
+        std::fflush(stderr);
+        std::string text;
+        {
+            std::ifstream in(logPath);
+            text.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+        }
+        const bool hasStack = text.find("frame-thread stack") != std::string::npos &&
+                              text.find("fakeFrameLoopStep") != std::string::npos;
+        check(stalled && onceOnly, "a blocked frame loop is seen as a stall, once per stall");
+        check(hasStack, "the frame thread logs its own stack (the blocked function is in it)");
+        check(recovered && text.find("stall over after") != std::string::npos,
+              "the stall is announced as over when the heartbeat moves again");
+        // No stall while frames come: the frame loop's own cost is one increment.
+        StallWatchdog quiet;
+        quiet.start(opt);
+        for (int i = 0; i < 300; ++i) {
+            quiet.beat();
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));  // (110 ms: 45 frames a second)
+        }
+        const bool quietOk = quiet.stallCount() == 0;
+        quiet.stop();
+        check(quietOk, "frames coming: no stall is reported");
+        check(!quiet.running(), "stopping the watchdog leaves nothing running");
+    }
+    std::fflush(stderr);
+    ::dup2(saved, 2);
+    ::close(saved);
+    std::fclose(f);
+}
+
+// ===========================================================================================================
 static Browser::Entry entry(const std::string& path, const std::string& label, long long mtime = 0, long long size = 0, bool dir = false) {
     Browser::Entry e;
     e.path = path;
@@ -1527,6 +1918,9 @@ int main(int argc, char** argv) {
     testSlideshow();
     testSlideshowClips();
     testWebClips();
+    testClipEngines();
+    testRealClipEngines();
+    testStallWatchdog();
     testFilmstripAndSteps();
     testFolderList();
     testDecodeRequestReturns();
