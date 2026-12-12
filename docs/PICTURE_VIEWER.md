@@ -436,7 +436,7 @@ direction:
 |---|---|
 | pictures / GIFs / `.webm` (and no flat videos) | the picture slideshow, **playing**, from the first of them |
 | flat videos only | the video playlist, from the first of them (at each end the next plays; the last says `End of folder`) |
-| **both** | **asks**, with two rows: `Play Pictures & Clips` / `Play Videos` (+ a row-less Cancel: B closes it). No group is "bigger wins": the user picks, since both are one press away and guessing wrong would start the wrong kind of screen |
+| **both** | **asks**, with two rows: `Play Pictures & Clips` / `Play Videos` (and `Cancel`; B also closes it). No group is "bigger wins": the user picks, since both are one press away and guessing wrong would start the wrong kind of screen |
 | nothing playable | says `Nothing to play in this folder` (a short notice). For a local or vault folder this is exact; a share's listing is one network read the same answer comes from |
 | a 180° / 360° video among others | that video is left out of the playlist (it plays alone, as Play Folder has always treated one) |
 
