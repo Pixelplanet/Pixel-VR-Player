@@ -109,6 +109,12 @@ public:
     bool abandoned() const { return abandoned_; }
     bool ready() const { return ready_; }
 
+    // The reaper's promise for the engine retired last: ready when its close() has finished. The frame
+    // thread only hands it on (a video that replaces the picture waits on it in its own open thread, so
+    // the single hardware decoder session is free before that video's decoder opens); it never waits on
+    // it itself.
+    std::shared_future<void> previousClose() const { return previousClose_; }
+
     // The engine in use (a ready clip), else null. The frame thread only: the engine is retired on this
     // same thread, and nothing else frees it while a frame is using it.
     Engine* engine() { return ready_ ? enginePtr() : nullptr; }

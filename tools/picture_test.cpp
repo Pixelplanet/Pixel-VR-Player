@@ -1111,6 +1111,32 @@ static void testClipEngines() {
         reaper.drain();
         FakeEngine::closeSleepMs.store(0);
     }
+    {
+        // A video that replaces the picture gets the same promise: its open thread (loadMedia) waits for
+        // the retired clip engine's close before the video's decoder opens, so the one hardware decoder
+        // session is free. Exposed to the video path as ClipEngineSession::previousClose().
+        ClipEngineReaper reaper;
+        FakeEngine::closeSleepMs.store(60);
+        const int closesBefore = FakeEngine::closesDone.load();
+        {
+            ClipEngineSession<FakeEngine> clip(&reaper);
+            bool polling = true, ok = false;
+            clip.startOpen("shown.webm");
+            while (polling) {
+                polling = !clip.pollOpen(ok);
+                if (polling) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            clip.stop();  // its close takes 60 ms on the reaper
+            const std::shared_future<void> pending = clip.previousClose();
+            check(pending.valid(), "a retired clip engine exposes the reaper's close promise to the video path");
+            const bool closing = pending.wait_for(std::chrono::milliseconds(0)) == std::future_status::timeout;
+            pending.wait_for(std::chrono::seconds(8));
+            check(closing && FakeEngine::closesDone.load() == closesBefore + 1,
+                  "waiting on that promise means the clip engine is fully closed (a video's decoder can open)");
+        }
+        reaper.drain();
+        FakeEngine::closeSleepMs.store(0);
+    }
 }
 
 // ===========================================================================================================
