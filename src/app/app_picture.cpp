@@ -620,8 +620,13 @@ void App::updatePictures(float dt) {
                 }
                 continue;
             }
-            if (ok) pictureClipOpened(slot);
-            else pictureClipFailed(slot, isRemotePath(sc.path));
+            if (ok) {
+                pictureClipOpened(slot);
+            } else if (sc.picClip) {
+                // (A clip that was stepped away from / closed while its open ran is reaped as "no"; that
+                // is not a failure of the slide now on show, so only a clip still wanted reports one.)
+                pictureClipFailed(slot, isRemotePath(sc.path));
+            }
             if (!sc.picture) continue;
         }
         if (sc.picClip) {
