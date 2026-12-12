@@ -96,9 +96,11 @@ working) that is
 The useful targets are therefore 20–30° below the eyes, inside a comfortable nod. (The model: a panel
 point `y` sits at `y·cos(0.22)` below the eyes and comes `−y·sin(0.22)` nearer than the panel's centre;
 below eye level is negative.) The strip used to centre at `-1.166 m`, ≈ 34°: that is what "too low"
-meant. The return hint, a flank pill's tooltip and the plugin gauge keep their rows directly above the
-dock; while the strip shows, those rows move one strip higher (`dockOverlayY()`), so no cell is ever
-covered, and the UI layer's window grows upward over the strip.
+meant. (The panel's 12.6° pitch leaves the dock's face about 16° off the line of sight at that height:
+text stays square enough to read, and the hub, which shares the plane, keeps its own tilt.) The return
+hint, a flank pill's tooltip and the plugin gauge keep their rows directly above the dock; while the
+strip shows, those rows move one strip higher (`dockOverlayY()`), so no cell is ever covered, and the
+UI layer's window grows upward over the strip.
 
 ### 3.2 Dock Buttons
 
@@ -274,9 +276,9 @@ headless test can drive it with a fake engine (picture_test: no `open()` or `clo
 thread, a stop that does not wait for the close, the next open after the previous close).
 
 **Playing it (`src/app/app_picture.cpp`).**
-- `startPictureLoad` sees the slide is a clip and calls `startPictureClip`: the engine opens on
-  `picClipThread` (never on the frame thread; an SMB connect may take seconds) and the still that was on
-  the screen stays visible until the clip's first frame arrives. On that frame the picture texture is
+- `startPictureLoad` sees the slide is a clip and calls `startPictureClip`: a fresh engine's `open()`
+  runs on a worker thread (never on the frame thread; an SMB connect may take seconds) and the still that
+  was on the screen stays visible until the clip's first frame arrives. On that frame the picture texture is
   released (`VulkanRenderer::releasePictureTexture`) and the video shows; `pictureAspect` then reports the
   clip's shape (the screen takes the video's aspect, as for a still).
 - Frames are fed each frame like a video (`latestFrame` / `latestDrmFrame` → `updateVideoTexture` /
