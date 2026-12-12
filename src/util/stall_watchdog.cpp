@@ -68,6 +68,7 @@ void StallWatchdog::stop() {
 }
 
 void StallWatchdog::beat() {
+    idle_.store(false, std::memory_order_relaxed);
     beats_.fetch_add(1, std::memory_order_relaxed);
     if (!haveThread_.load(std::memory_order_relaxed)) {
         frameThread_ = pthread_self();  // (only the frame loop calls beat(): a plain write)
@@ -87,6 +88,15 @@ void StallWatchdog::loop() {
         if (!running_.load(std::memory_order_relaxed)) break;
         const uint64_t b = beats_.load(std::memory_order_relaxed);
         const auto now = Clock::now();
+        if (idle_.load(std::memory_order_relaxed)) {  // (no frames are expected: nothing is stalled)
+            lastBeats = b;
+            lastBeat = now;
+            if (stalled) {
+                stalled = false;
+                stalled_.store(false, std::memory_order_relaxed);
+            }
+            continue;
+        }
         if (b != lastBeats) {
             const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - lastBeat).count();
             lastBeats = b;

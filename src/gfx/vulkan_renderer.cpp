@@ -8634,7 +8634,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
             });
 
         // ---------------------------------------------------------------------
-        // Thumbnail filmstrip under the dock (docs/PICTURE_VIEWER.md section 10). Only the visible
+        // Thumbnail filmstrip above the dock (docs/PICTURE_VIEWER.md section 10). Only the visible
         // cells are drawn: a 600-item folder costs the same as a 9-item one.
         // ---------------------------------------------------------------------
         if (filmstrip_.active && !filmstrip_.items.empty() && uiPipeline_ != VK_NULL_HANDLE) {

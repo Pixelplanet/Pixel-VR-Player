@@ -14,7 +14,7 @@ This document specifies the design of the Picture Viewer for Pixel VR Player (Gi
 - **180° / 360° equirectangular photos**: detected via GPano XMP metadata, spherical packet side-data, or explicit VR filename tokens, and rendered through the existing sphere shader path (`sphere.vert` + `video_sphere.frag`).
 - **Thumbnails & browser integration**: image files appear as playable items in the file browser with `PHOTO` / `GIF` / `VR360` / `VR180` badges and EXIF-oriented `ThumbnailCache` card previews under existing network and privacy rules.
 - **Explicit "Play Folder"** (section 10.1): pictures / GIFs / `.webm` in the slideshow, flat videos as a playlist; single-file open stays as it was.
-- **Thumbnail filmstrip** (section 10.3) under the dock for a slideshow or a Play Folder playlist: jump anywhere in a 600+ item folder, current item centred, only the visible cells drawn.
+- **Thumbnail filmstrip** (section 10.3) above the dock for a slideshow or a Play Folder playlist: jump anywhere in a 600+ item folder, current item centred, only the visible cells drawn.
 - **No frame-thread waits** (section 10.4): a picture decode, turn, folder scan, upload and clip open never stall the XR frame; `PERF:` lines name any step over 50 ms.
 - **Out of scope for PV1**: 3D side-by-side / top-bottom photos (pictures default to `Mono`; manual format override remains available via Format) and background music during a slideshow (deferred to the music player rework).
 
@@ -74,9 +74,31 @@ When the selected screen is a picture screen (`renderer_.setPictureDock(...)`), 
 **VR Ergonomics**:
 - **No seek bar**: clicking/dragging the top info groove does not scrub; instead it shows the current filename on the left (elided cleanly), a large bold **`12 / 48`** counter in the centre (using the heading font), and image metadata on the right (`3840×2160`, `GIF · 24f`, `90°`/`180°`/`270°` when rotated, `CLIP · 4.2 s` for a `.webm` slide, or `Loading…`).
 - **Slideshow state is visible**: while the slideshow is paused with more than one item, the info groove starts with `PAUSED · …` (the hero button then shows the Play icon, its tooltip "Start slideshow"). Pressing Play/Pause (dock, `A`, or the controller bind) also shows a 3 s `Slideshow: every N s` / `Slideshow paused` title and a dock hint.
-- **The filmstrip** (section 10) sits directly under the dock, never over the picture, and appears/hides with the dock.
+- **The filmstrip** (section 10) sits directly **above** the dock and appears/hides with it. (Below the dock it was another 9 cm further down than the dock's own bottom edge — near the hips on the
+  Frame; above it its cells are about 20° below the eyes, in the same down-glance as the dock.)
 - **Generous laser targets**: every flank pill is `37–42 cm × 7.2 cm` in panel space; the centre Play/Pause hero button is `15.2 cm` diameter and Prev/Next are `10.0 cm` round buttons (`UiShape::SkipBack` / `UiShape::SkipFwd`, without the `"10"` second label).
 - **On-screen edge arrows**: when a folder has 2 or more pictures, pointing near the left or right edge of a flat picture screen also reveals the existing translucent `<` / `>` screen-overlay arrows (`setScreenNav`), allowing quick effortless clicking directly on the photo edge without looking down at the dock.
+
+**Where the dock is (and why).** The dock is drawn on the UI panel's own plane
+(`src/gfx/vulkan_renderer.cpp`), pitched `-0.22 rad`; `kBarY` is its centre below the panel's centre:
+**`-0.95 m`** (it was `-0.86 m`). At the default Menu Distance (*Settings › UI & Appearance › Menu
+Distance*, Comfort, 1.9 m — there is no separate dock-height setting, so a saved distance keeps
+working) that is
+
+| Part of the dock | Panel y | Below the eyes | Distance |
+|---|---|---|---|
+| filmstrip centre | `-0.644 m` | ≈ 20° | ≈ 1.76 m |
+| dock top edge | `-0.72 m` | ≈ 22° | ≈ 1.74 m |
+| dock centre | `-0.95 m` | ≈ 29° | ≈ 1.69 m |
+| dock bottom edge | `-1.18 m` | ≈ 35° | ≈ 1.64 m |
+| multi-screen row (2+ screens) | `-1.28 m` | ≈ 38° | ≈ 1.62 m |
+
+The useful targets are therefore 20–30° below the eyes, inside a comfortable nod. (The model: a panel
+point `y` sits at `y·cos(0.22)` below the eyes and comes `−y·sin(0.22)` nearer than the panel's centre;
+below eye level is negative.) The strip used to centre at `-1.166 m`, ≈ 34°: that is what "too low"
+meant. The return hint, a flank pill's tooltip and the plugin gauge keep their rows directly above the
+dock; while the strip shows, those rows move one strip higher (`dockOverlayY()`), so no cell is ever
+covered, and the UI layer's window grows upward over the strip.
 
 ### 3.2 Dock Buttons
 
@@ -225,6 +247,32 @@ decoder the player already uses.
 `.webm` joins the slideshow (`FolderMediaKind::PicturesAndClips`); a `.webm` opened from the browser on
 its own stays a normal video (`loadMedia` never routes it through `openPicture`).
 
+**One engine per clip, and the frame thread never waits for one (`src/app/clip_engine.hpp`).** The
+player once froze completely while a Play Folder slideshow stepped from one `.webm` to the next (the
+headset log: the clip opened with `vp9_v4l2m2m`, the frame loop's heartbeat stopped ~10 s later, the
+watchdog said `stalled=1` and nothing more). The step at a clip's end ran on the frame thread:
+`stopPictureClip()` joined the clip's open thread and called `MediaEngine::close()` on the screen's
+engine — which joins the decode and read-ahead threads and closes the V4L2 hardware decoder, where a
+driver can block — and the next clip then opened on that same engine object. So:
+
+- each slideshow clip gets **its own `MediaEngine`** (`ScreenState::clip`, a `ClipEngineSession`), never
+  the screen's video engine: a picture screen's video engine stays idle (and a clip can never be closed
+  out from under a video's open, or the other way round);
+- `startOpen()` creates the engine and runs `open()` on a worker thread; `pollOpen()` joins that thread
+  only after its `open()` has returned (never while it works);
+- `stop()` — a step, an end of clip, a close, a video replacing the picture — hands the engine to
+  **`ClipEngineReaper`**, one background thread that runs `close()` in retire order, and returns at
+  once. An open still inside a network call is marked *abandoned* and is reaped when it returns. Each
+  `retire()` returns a future the next clip's worker waits on (up to 8 s) before it opens, so the one
+  hardware decoder session is free again without the frame thread's waiting for it;
+- the watchdog thread's pause-on-removal (`setPausedAnyThread`) and the frame loop's mute / volume
+  reach the engine under a lock that keeps it alive (`shared_ptr`), never through a raw pointer.
+
+`clip.busy()` (opening or abandoned), `clip.opening()`, `clip.abandoned()` and `clip.engine()` replace
+the old `picClipOpening` / `picClipAbandoned` / `picClipThread` fields. The session is a template so a
+headless test can drive it with a fake engine (picture_test: no `open()` or `close()` on the stepping
+thread, a stop that does not wait for the close, the next open after the previous close).
+
 **Playing it (`src/app/app_picture.cpp`).**
 - `startPictureLoad` sees the slide is a clip and calls `startPictureClip`: the engine opens on
   `picClipThread` (never on the frame thread; an SMB connect may take seconds) and the still that was on
@@ -233,9 +281,14 @@ its own stays a normal video (`loadMedia` never routes it through `openPicture`)
   clip's shape (the screen takes the video's aspect, as for a still).
 - Frames are fed each frame like a video (`latestFrame` / `latestDrmFrame` → `updateVideoTexture` /
   `updateVideoDmabuf`), with the same seek/release handshake.
-- One engine per screen: a step or a close while an open is still inside a network call aborts it and
-  reaps it when it returns (`reapPictureClipOpen`); a following slide waits for it (`picClipPendingPath`),
-  and a video load for the same screen waits too (`deferredAfterClipOpen`, started by `pollMediaOpens`).
+- One open at a time per screen: a step or a close while an open is still inside a network call aborts
+  it and reaps it when it returns (`reapPictureClipOpen`); a following slide waits for it
+  (`picClipPendingPath`), and a video load for the same screen waits too (`deferredAfterClipOpen`,
+  started by `pollMediaOpens`).
+- A clip whose audio track is damaged (the owner's log showed `[opus] Error parsing Opus packet header`)
+  is no special case: the picture plays on while FFmpeg reports the bad packets, and a clip that cannot
+  open or whose decoder gives up is skipped by a running slideshow like any unreadable picture
+  (`"Skipped an unreadable clip"`). Neither can freeze the frame loop: nothing it does is on that thread.
 
 **Timing (mirrors the GIF rules).** `SlideshowController` gets `onClipLoaded(duration)` and answers the
 engine's end with `onClipEnded()`:
@@ -369,6 +422,37 @@ A "Play Folder" the "play where?" picker never answered (Cancel, one step back, 
 closing, a vault lock, a refused download) is abandoned rather than left pending, so opening that same
 file alone later does not turn into a playlist.
 
+#### Play Folder on a FOLDER card
+
+A folder's own card (the folder seen from its parent) has the same **Play Folder** row: local folders,
+folders inside the vault, and folders inside a share (a workgroup / server / share row is not a folder
+card). It plays **that folder's** media, starting at the first item in the browser's own sort order and
+direction:
+
+| The folder holds | Play Folder does |
+|---|---|
+| pictures / GIFs / `.webm` (and no flat videos) | the picture slideshow, **playing**, from the first of them |
+| flat videos only | the video playlist, from the first of them (at each end the next plays; the last says `End of folder`) |
+| **both** | **asks**, with two rows: `Play Pictures & Clips` / `Play Videos` (+ a row-less Cancel: B closes it). No group is "bigger wins": the user picks, since both are one press away and guessing wrong would start the wrong kind of screen |
+| nothing playable | says `Nothing to play in this folder` (a short notice). For a local or vault folder this is exact; a share's listing is one network read the same answer comes from |
+| a 180° / 360° video among others | that video is left out of the playlist (it plays alone, as Play Folder has always treated one) |
+
+**Never on the frame thread.** The folder's listing is read on a worker (`App::playFolderCard` →
+`App::FolderPlayJob`, polled by `App::pollFolderPlay` once a frame): a local or vault folder with
+`scanLocalFolderMedia` (inside the vault the real names are decrypted there, and only while it is
+unlocked — a locked vault lists nothing), a share's with `listRemoteFolder`. The browser's sort order
+is reproduced by `sortFolderMediaEntries` (name / newest / largest, reversed when the browser is) and
+the split into the two groups by `folderPlayGroups` (`src/app/folder_media.hpp`, headless-tested: 0 =
+name, 1 = newest, 2 = largest, `.webm` with the pictures, non-media files, hidden files and the vault's
+`.incoming` downloads left out).
+
+**Reuse, not a second listing.** The picture slideshow takes the worker's list as it is
+(`openPicture(..., presetList)`), so it does not list the folder again and a share's folder shows all of
+its pictures even though the browser is not in it; a video playlist hands its list to
+`noteFolderVideos` through `pendingPlayFolderList_` (the screen picker can take its time: the pending
+list travels with `pendingPlayFolderPath_` and is dropped whenever that is). A vault lock cancels a
+listing still running and forgets the question.
+
 ### 10.2 Every press counts (the step queue)
 
 The screen-edge arrows, the dock's Prev/Next, the bumpers, the sticks and the D-pad all call
@@ -389,14 +473,12 @@ the height), and always covers the drawn circle plus 4 % slack.
 ### 10.3 The thumbnail filmstrip (the "filmstrip")
 
 For a picture slideshow **and** a Play Folder video playlist, a horizontal strip of thumbnails is drawn
-directly under the dock (in the dock's panel layer, so it appears and hides with the dock and never
-covers the picture):
+directly **above** the dock (in the dock's panel layer, so it appears and hides with the dock). Under
+the dock its cells were ~9 cm below the dock's bottom edge, ≈ 34° below the eyes: too low to look at
+comfortably. Above the dock they sit ≈ 20° below the eyes, in the same down-glance (the numbers are in
+section 3.1):
 
 ```text
-                       +----------------------------------------------+
-                       |  IMG_2048.HEIC   12 / 48   PAUSED · 4032x3024 |
-                       |  (Main Menu)  (|)  (|<)  (||)  (>|)  (v)      |   <- the dock (unchanged)
-                       +----------------------------------------------+
    +--------+ +--------+ +--------+ +--------+ +--------+ +--------+ +--------+
    |        | |        | | thumb  | | thumb  | | thumb  | | thumb  | |        |
    | thumb  | | thumb  | |  10    | | [ 11 ] | |  12    | |  13    | | thumb  |
@@ -406,7 +488,16 @@ covers the picture):
         |            |                    +-- current item: accent rim + glow, centred when possible
         |            +-- a cell with no thumbnail (yet): an icon and the item number
         +-- 9 cells, 18.4 x 10.4 cm each, 19.6 cm pitch: big VR targets
+                       +----------------------------------------------+
+                       |  IMG_2048.HEIC   12 / 48   PAUSED · 4032x3024 |
+                       |  (Main Menu)  (|)  (|<)  (||)  (>|)  (v)      |   <- the dock (unchanged)
+                       +----------------------------------------------+
 ```
+
+The strip is centred on the dock's X; the return hint, a flank pill's tooltip and the plugin gauge
+keep their rows above the dock and move one strip higher while it shows (`dockOverlayY()`), so a cell
+never covers them. The dock's own window in the UI layer now grows upward over the strip; it reaches
+down only to the dock's screen row.
 
 - **Window model (`src/app/filmstrip.hpp`, headless-tested)**: `FilmstripModel` keeps the folder size,
   the current item and the window offset. The current item is centred (`offset = current − capacity/2`,
@@ -463,3 +554,33 @@ staging buffer, the copy is *submitted* and not waited for, and a cell whose pre
 running is simply retried on a later frame — so a slide advance, a scroll or a strip filling in never
 stalls the frame thread. A cell released while its copy runs is freed by the reaper once that fence
 signals and no view submission is drawing it.
+
+### 10.5 When the frame loop stops: the stall watchdog
+
+The freeze described in 6.4 (a slideshow stepping from one `.webm` to the next) left the log with a
+gap: the frame loop's heartbeat stopped and nothing said where it was, because the frame thread was
+inside a call (a decoder close, a driver ioctl) that no other thread can look at. `StallWatchdog`
+(`src/util/stall_watchdog.hpp`) exists for that class of hang:
+
+- the frame loop calls `beat()` once a frame: one relaxed increment (plus, once, the thread's own id).
+  **No cost when frames come**;
+- a thread of its own looks at the counter every 250 ms. When it has not moved for **2 s**, it logs
+
+  ```text
+  WARN Watchdog: frame loop stalled for 2013 ms (no heartbeat): the frame thread's own stack follows
+  Watchdog: frame-thread stack (stalled; symbols and addresses only)
+  pixelvr(fakeFrameLoopStep+0x…) [0x…]
+  …
+  ```
+
+  once per stall, and makes the **frame thread** write its own stack: `pthread_kill()` with a
+  real-time signal (`SIGRTMIN + 6`) whose handler calls `backtrace()` + `backtrace_symbols_fd()`. Both
+  are async-signal-safe (primed at `start()`, so nothing is loaded lazily inside the handler), the stack
+  is the stalled thread's own, and only function names and addresses are written — never a file name, a
+  path, a title or a vault item. It goes to the log's own descriptor (stderr, fd 2);
+- when the heartbeat moves again it logs `Watchdog: frame loop running again: stall over after N ms`.
+
+`App::run()` starts it next to the existing watchdog (which handles headset removal) and stops it at
+exit. `picture_test` blocks a fake frame loop and checks that the stall is reported once, that the
+blocked function's name is in the dump and that "stall over" follows; a second run with frames coming
+checks that no stall is reported at all.

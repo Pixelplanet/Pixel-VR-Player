@@ -818,7 +818,7 @@ private:
     void startPictureLoad(int slot);              // decode the slideshow's current picture
     void pictureStep(int slot, int dir);          // previous (-1) / next (+1), queued, wrapping
     void pumpPictureSteps(int slot);              // applies the queued presses (they add up)
-    // The thumbnail filmstrip under the dock (docs/PICTURE_VIEWER.md section 10): builds the visible
+    // The thumbnail filmstrip above the dock (docs/PICTURE_VIEWER.md section 10): builds the visible
     // window for a picture slideshow or a "Play Folder" video playlist and feeds the thumbnails.
     void updateFilmstrip(int slot);
     void filmstripSelect(int slot, int cell);     // a thumbnail selected: show that item

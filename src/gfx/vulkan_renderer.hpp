@@ -404,7 +404,7 @@ public:
         bool rotateEnabled = true;
     };
     void setPictureDock(const PictureDock& d);
-    // The thumbnail filmstrip under the dock (docs/PICTURE_VIEWER.md section 10): for a picture
+    // The thumbnail filmstrip above the dock (docs/PICTURE_VIEWER.md section 10): for a picture
     // slideshow and for a "Play Folder" video playlist. Only the visible cells are handed over; the app
     // keeps the window (FilmstripModel) and asks the ThumbnailCache for the ones on screen.
     static constexpr int kFilmstripCells = 9;

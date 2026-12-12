@@ -44,6 +44,9 @@ public:
 
     // The frame loop's heartbeat: once a frame. One relaxed increment (plus, once, the thread's own id).
     void beat();
+    // The frame loop is not running frames at all (no XR session: the headset is off): nothing is stalled,
+    // so nothing is reported. A beat() clears it again.
+    void setIdle(bool idle) { idle_.store(idle, std::memory_order_relaxed); }
 
 
     bool running() const { return running_.load(std::memory_order_relaxed); }
@@ -57,6 +60,7 @@ private:
     Options opt_{};
     std::atomic<uint64_t> beats_{0};
     std::atomic<bool> running_{false};
+    std::atomic<bool> idle_{false};
     std::atomic<bool> stalled_{false};
     std::atomic<uint64_t> stallCount_{0};
     std::atomic<bool> haveThread_{false};

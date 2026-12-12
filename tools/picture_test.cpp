@@ -1341,6 +1341,16 @@ static void testStallWatchdog() {
         quiet.stop();
         check(quietOk, "frames coming: no stall is reported");
         check(!quiet.running(), "stopping the watchdog leaves nothing running");
+        // The headset is off (no XR session: no frame loop runs): that is not a stall.
+        StallWatchdog off;
+        off.start(opt);
+        off.beat();  // (the frame loop ran, then the session ended)
+        off.setIdle(true);
+        std::this_thread::sleep_for(std::chrono::milliseconds(400));
+        const bool idleQuiet = off.stallCount() == 0 && !off.stalledNow();
+        off.setIdle(false);
+        off.stop();
+        check(idleQuiet, "no session (headset off): a frame loop that is not running is no stall");
     }
     std::fflush(stderr);
     ::dup2(saved, 2);

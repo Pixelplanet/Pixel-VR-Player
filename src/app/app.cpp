@@ -1295,12 +1295,14 @@ void App::updateStats() {
             statsLines_.emplace_back(buf);
         }
     } else if (cur().open && !clipEngineOpening(cur())) {
-        std::snprintf(buf, sizeof(buf), "Video %dx%d  %s", cur().engine.width(),
-                      cur().engine.height(), cur().engine.codecName().c_str());
-        statsLines_.emplace_back(buf);
-        std::snprintf(buf, sizeof(buf), "Decode %.1f / %.2f fps", decFpsEma_,
-                      cur().engine.frameRate());
-        statsLines_.emplace_back(buf);
+        // (A picture screen's clip is on its own engine; the video engine there is idle.)
+        const MediaEngine* eng = cur().picture ? cur().clip.engine() : &cur().engine;
+        if (eng != nullptr) {
+            std::snprintf(buf, sizeof(buf), "Video %dx%d  %s", eng->width(), eng->height(), eng->codecName().c_str());
+            statsLines_.emplace_back(buf);
+            std::snprintf(buf, sizeof(buf), "Decode %.1f / %.2f fps", decFpsEma_, eng->frameRate());
+            statsLines_.emplace_back(buf);
+        }
     }
     if (cpuPct >= 0.0f) {
         std::snprintf(buf, sizeof(buf), "CPU %.0f%%", cpuPct);
@@ -1524,17 +1526,19 @@ std::string App::powerStateRow(double renderFps) {
             if (!sc.web) ++count;
             const char* proj = sc.projection == 1 ? "360" : sc.projection == 2 ? "180" : "flat";
             const char* st = sc.stereo == 1 ? "sbs" : sc.stereo == 2 ? "tb" : "mono";
-            const char* state = sc.stalled         ? "stalled"
-                                : sc.engine.eof()    ? "end"
-                                : sc.engine.paused() ? "pause"
-                                                     : "play";
-            std::string codec = sc.engine.codecName();
-            if (sc.engine.audioOnly()) {
+            // (A picture screen's clip is on its own engine; the video engine there is idle.)
+            const MediaEngine* eng = (sc.picture && sc.clip.engine() != nullptr) ? sc.clip.engine() : &sc.engine;
+            const char* state = sc.stalled          ? "stalled"
+                                : eng->eof()        ? "end"
+                                : eng->paused()     ? "pause"
+                                                    : "play";
+            std::string codec = eng->codecName();
+            if (eng->audioOnly()) {
                 std::snprintf(buf, sizeof(buf), "audio %s %s", codec.c_str(), state);
             } else {
-                std::snprintf(buf, sizeof(buf), "%s %dx%d@%.2f %s %s%s %s", codec.c_str(), sc.engine.width(),
-                              sc.engine.height(), sc.engine.frameRate(), proj, st,
-                              sc.engine.drmActive() ? " zerocopy" : "", state);
+                std::snprintf(buf, sizeof(buf), "%s %dx%d@%.2f %s %s%s %s", codec.c_str(), eng->width(),
+                              eng->height(), eng->frameRate(), proj, st,
+                              eng->drmActive() ? " zerocopy" : "", state);
             }
             s = (sc.web ? s + " " : std::string()) + buf;
         }
@@ -6200,7 +6204,9 @@ int App::run() {
         if (!xr_.pollEvents(exitRequested_) || exitRequested_) {
             break;
         }
-        // No frames run without a session: plugins still learn it lost focus.
+        // No frames run without a session: plugins still learn it lost focus, and the stall watchdog
+        // must not call a frame loop that is not running "stalled" (headset off).
+        stallWatchdog_.setIdle(!xr_.sessionRunning());
         if (!xr_.sessionRunning()) updatePlugins();
 
         if (xr_.sessionRunning()) {
@@ -9431,7 +9437,7 @@ int App::run() {
             // Cinema Transport Dock is only active when the Unified Spatial Hub is closed.
             const bool barOk = !browserOpen && !settingsOpen && !downloadsWindow_ &&
                                !actionMenu_.visible && !smbModal_.active;
-            // The thumbnail filmstrip under the dock: presses / stick / laser drags on it are its own
+            // The thumbnail filmstrip above the dock: presses / stick / laser drags on it are its own
             // (before the screen drag and the dock below), and a press selects that picture / video.
             if (barOk && !wasHudDismissed) filmstripInput(selectedScreen_, in);
             // Multi-screen: point at a screen and pull the trigger to select it; the
@@ -10048,7 +10054,7 @@ int App::run() {
                 renderer_.setTransport(controlsUp, progress, paused || (cur().picture && cur().open && !cur().show.playing()),
                                        elapsed, total);
                 pictureDock(selectedScreen_, true);
-                updateFilmstrip(selectedScreen_);  // (the strip under the dock: pictures & Play Folder)
+                updateFilmstrip(selectedScreen_);  // (the strip above the dock: pictures & Play Folder)
 #else
                 (void)interacted;
 #endif
