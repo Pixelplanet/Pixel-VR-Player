@@ -40,6 +40,35 @@ inline std::vector<std::string> collectFolderMedia(const std::string& targetPath
                               &browser.entries(), browser.currentLocation());
 }
 
+// ---- "Play Folder" on a folder card (docs/PICTURE_VIEWER.md 10.1) ----------------------------------
+// A folder's own listing, read off the frame thread (a worker or the browser), sorted like the browser
+// would show it, and split into the two groups Play Folder plays.
+struct FolderMediaEntry {
+    std::string path;  // full path or remote URL
+    std::string name;  // the shown name (decrypted inside the vault)
+    long long size = 0;
+    long long mtime = 0;  // seconds since the epoch (the browser's Newest / Oldest order)
+};
+
+// The browser's order: 0 = name A-Z, 1 = newest first, 2 = largest first; `reversed` gives Z-A /
+// oldest / smallest. (The same comparator as Browser's, so a folder card's Play Folder starts where the
+// folder would: folders never come into it, only these files.)
+void sortFolderMediaEntries(std::vector<FolderMediaEntry>& entries, int sortMode, bool sortReversed);
+
+struct FolderPlayGroups {
+    std::vector<std::string> pictures;  // pictures and .webm clips: the slideshow (playing)
+    std::vector<std::string> videos;    // flat videos: the playlist (a 180 / 360 video plays alone, left out)
+    bool empty() const { return pictures.empty() && videos.empty(); }
+};
+// Splits a folder listing (sorted here) into those two groups, each in the browser's order.
+FolderPlayGroups folderPlayGroups(std::vector<FolderMediaEntry> entries, int sortMode, bool sortReversed);
+
+// A local (or vault) folder's files, for Play Folder on a folder card: names inside the vault are
+// decrypted here (call it from a worker; a locked vault lists nothing). Hidden dotfiles, the vault's
+// .incoming downloads and subfolders are left out. False (with `err` for the log) when the folder
+// cannot be read. Headless-tested in tools/picture_test.
+bool scanLocalFolderMedia(const std::string& dir, std::vector<FolderMediaEntry>& out, std::string& err);
+
 // The next video of a "Play Folder" video playlist: the item after `current` in the folder's list, or -1
 // at the end (and when the file is not in the list). Headless-tested in tools/picture_test.
 inline int nextFolderVideoIndex(const std::vector<std::string>& paths, const std::string& current) {

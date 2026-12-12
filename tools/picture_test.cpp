@@ -1672,6 +1672,94 @@ static long long dirMtimeSec(const std::string& d) {
     std::error_code ec;
     return std::chrono::duration_cast<std::chrono::seconds>(fs::last_write_time(d, ec).time_since_epoch()).count();
 }
+
+// ===========================================================================================================
+// "Play Folder" on a folder card (docs/PICTURE_VIEWER.md 10.1): the folder's own listing, in the
+// browser's order, split into the slideshow's group (pictures and .webm clips) and the playlist's (flat
+// videos; a 180 / 360 video plays alone, so it is left out), and a vault folder's decrypted listing.
+static FolderMediaEntry fme(const std::string& name, long long size, long long mtime) {
+    FolderMediaEntry e;
+    e.name = name;
+    e.path = "/f/" + name;
+    e.size = size;
+    e.mtime = mtime;
+    return e;
+}
+
+static void testFolderPlayGroups() {
+    std::printf("== Play Folder on a folder\n");
+    std::vector<FolderMediaEntry> entries = {
+        fme("b.jpg", 300, 30), fme("a.png", 100, 10), fme("c.gif", 200, 50), fme("clip.webm", 150, 15),
+        fme("m.mp4", 900, 60), fme("VR180_tour.mp4", 800, 70), fme("notes.txt", 5, 5), fme("song.mp3", 5, 5),
+    };
+    auto names = [](const std::vector<std::string>& v) {
+        std::string s;
+        for (const std::string& p : v) s += fs::path(p).filename().string() + " ";
+        return s;
+    };
+    FolderPlayGroups g = folderPlayGroups(entries, 0, false);
+    check(names(g.pictures) == "a.png b.jpg c.gif clip.webm " && names(g.videos) == "m.mp4 ",
+          "Name A-Z: pictures and .webm clips in the slideshow's group, flat videos in the playlist's "
+          "(a VR video and non-media files left out)");
+    g = folderPlayGroups(entries, 0, true);
+    check(names(g.pictures) == "clip.webm c.gif b.jpg a.png " && names(g.videos) == "m.mp4 ",
+          "Name Z-A: the browser's reversed order");
+    g = folderPlayGroups(entries, 1, false);
+    check(names(g.pictures) == "c.gif b.jpg clip.webm a.png " && names(g.videos) == "m.mp4 ",
+          "Newest first: the same order the browser shows the folder in");
+    g = folderPlayGroups(entries, 1, true);
+    check(names(g.pictures) == "a.png clip.webm b.jpg c.gif ", "Oldest first");
+    g = folderPlayGroups(entries, 2, false);
+    check(names(g.pictures) == "b.jpg c.gif clip.webm a.png " && names(g.videos) == "m.mp4 ", "Largest first");
+    g = folderPlayGroups(entries, 2, true);
+    check(names(g.pictures) == "a.png clip.webm c.gif b.jpg ", "Smallest first");
+    g = folderPlayGroups({fme("only.mp4", 10, 1)}, 0, false);
+    check(g.pictures.empty() && g.videos.size() == 1, "a folder of videos only: the playlist's group");
+    g = folderPlayGroups({}, 0, false);
+    check(g.empty(), "nothing playable: neither group (the row says so)");
+
+    // A local folder read from the disk: subfolders, hidden files and non-media files left out.
+    const std::string d = g_dir + "/folderplay";
+    fs::remove_all(d);
+    fs::create_directories(d + "/sub");
+    for (const char* n : {"one.png", "two.webm", "movie.mkv", "readme.txt", ".hidden.jpg"})
+        std::ofstream(d + "/" + n) << "x";
+    std::vector<FolderMediaEntry> scanned;
+    std::string err;
+    const bool scannedOk = scanLocalFolderMedia(d, scanned, err);
+    FolderPlayGroups fromDisk = folderPlayGroups(scanned, 0, false);
+    check(scannedOk && names(fromDisk.pictures) == "one.png two.webm " && names(fromDisk.videos) == "movie.mkv ",
+          "a local folder from the disk: its pictures / clips and its video (subfolder, hidden and other files left out)");
+    check(!scanLocalFolderMedia(d + "/missing", scanned, err) && err.find('/') == std::string::npos,
+          "an unreadable folder says so, and the reason names no path");
+
+    // A vault folder: the names are inside the files, so the listing is decrypted (only while unlocked).
+    namespace vc = pixelvr::vaultcrypto;
+    const std::string v = g_dir + "/folderplay_vault";
+    fs::remove_all(v);
+    fs::create_directories(v + "/store");
+    vc::createKeyFile(v + "/vault.key", "A B X Y A B", err);
+    vc::unlockKeyFile(v + "/vault.key", "A B X Y A B", err);
+    std::ofstream(v + "/still.png") << "x";
+    std::ofstream(v + "/holiday clip.webm") << "y";
+    std::string enc1, enc2;
+    const bool vok = vc::encryptFile(v + "/still.png", v + "/store", enc1, err) &&
+                     vc::encryptFile(v + "/holiday clip.webm", v + "/store", enc2, err);
+    scanned.clear();
+    const bool vscan = scanLocalFolderMedia(v + "/store", scanned, err);
+    std::vector<std::string> shownNames;  // (the decrypted names, not the encrypted files' names)
+    for (const FolderMediaEntry& e : scanned) shownNames.push_back(e.name);
+    std::sort(shownNames.begin(), shownNames.end());
+    FolderPlayGroups vg = folderPlayGroups(scanned, 0, false);
+    check(vok && vscan && shownNames == std::vector<std::string>{"holiday clip.webm", "still.png"} &&
+              vg.pictures.size() == 2 && vg.videos.empty(),
+          "a vault folder: the decrypted names decide (pictures and clips), never the encrypted file names");
+    vc::clearKey();
+    scanned.clear();
+    check(scanLocalFolderMedia(v + "/store", scanned, err) && scanned.empty(),
+          "a locked vault folder lists nothing");
+}
+
 static void testFolderMosaic() {
     std::printf("== folder mosaics\n");
     const std::string root = g_dir + "/mosaic";
@@ -1925,6 +2013,7 @@ int main(int argc, char** argv) {
     testFolderList();
     testDecodeRequestReturns();
     testThumbnails();
+    testFolderPlayGroups();
     testFolderMosaic();
     testVault();
     std::printf("\n%d checks, %d failed, %d skipped\n", checks, failures, skips);

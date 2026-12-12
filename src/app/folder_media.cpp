@@ -4,6 +4,7 @@
 #include "app/vault_manager.hpp"
 #include "net/remote_fs.hpp"
 #include "util/media_files.hpp"
+#include "util/vr_names.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -52,6 +53,73 @@ std::string trimTrailingSlash(std::string s) {
 }
 
 }  // namespace
+
+void sortFolderMediaEntries(std::vector<FolderMediaEntry>& entries, int sortMode, bool sortReversed) {
+    const int mode = ((sortMode % 3) + 3) % 3;
+    const bool rev = sortReversed;
+    std::stable_sort(entries.begin(), entries.end(), [mode, rev](const FolderMediaEntry& a, const FolderMediaEntry& b) {
+        // (Exactly Browser's file order: size / date when asked, else the shown name, reversed when asked.)
+        if (mode == 1 && a.mtime != b.mtime) return rev ? a.mtime < b.mtime : a.mtime > b.mtime;
+        if (mode == 2 && a.size != b.size) return rev ? a.size < b.size : a.size > b.size;
+        if (mode == 0 && rev) return b.name < a.name;
+        return a.name < b.name;
+    });
+}
+
+FolderPlayGroups folderPlayGroups(std::vector<FolderMediaEntry> entries, int sortMode, bool sortReversed) {
+    sortFolderMediaEntries(entries, sortMode, sortReversed);
+    FolderPlayGroups out;
+    for (FolderMediaEntry& e : entries) {
+        if (isPictureFile(e.name) || isWebClipFile(e.name)) {
+            out.pictures.push_back(std::move(e.path));
+        } else if (isVideoFile(e.name) && !vrNameIsImmersive(e.name)) {
+            // (A 180 / 360 video plays alone: the folder's playlist steps over it, so it is not in it.)
+            out.videos.push_back(std::move(e.path));
+        }
+    }
+    return out;
+}
+
+bool scanLocalFolderMedia(const std::string& dir, std::vector<FolderMediaEntry>& out, std::string& err) {
+    out.clear();
+    err.clear();
+    if (dir.empty()) return false;
+    std::error_code ec;
+    std::filesystem::directory_iterator it(std::filesystem::path(dir),
+                                           std::filesystem::directory_options::skip_permission_denied, ec);
+    if (ec) {
+        err = "the folder could not be read";
+        return false;
+    }
+    const std::string incoming = VaultManager::instance().incomingDir();
+    for (; !ec && it != std::filesystem::directory_iterator(); it.increment(ec)) {
+        const std::string name = it->path().filename().string();
+        if (name.empty() || name[0] == '.') continue;
+        std::error_code fec;
+        if (!it->is_regular_file(fec)) continue;
+        FolderMediaEntry e;
+        e.path = it->path().string();
+        if (!incoming.empty() && e.path.rfind(incoming, 0) == 0) continue;  // (downloads still arriving)
+        if (vaultcrypto::hasExtension(name)) {
+            // A vault item: its real name lives inside it, and only while the vault is unlocked.
+            if (!vaultcrypto::hasKey()) continue;
+            vaultcrypto::Reader reader;
+            if (!reader.open(e.path)) continue;
+            e.name = reader.name();
+            e.size = static_cast<long long>(reader.size());
+            if (e.name.empty() || e.name[0] == '.') continue;
+        } else {
+            e.name = name;
+            const auto sz = it->file_size(fec);
+            if (!fec) e.size = static_cast<long long>(sz);
+        }
+        const auto wt = it->last_write_time(fec);
+        if (!fec) e.mtime = std::chrono::duration_cast<std::chrono::seconds>(wt.time_since_epoch()).count();
+        out.push_back(std::move(e));
+        if (out.size() >= 5000) break;
+    }
+    return true;
+}
 
 bool matchesFolderMediaKind(FolderMediaKind kind, const std::string& name) {
     switch (kind) {

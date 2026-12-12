@@ -74,7 +74,8 @@ void App::pictureApplySettings(int slot) {
     screens_[slot].show.setSettings(settings_.slideshowIntervalSec(), settings_.slideshowGifLoop());
 }
 
-void App::openPicture(const std::string& path, int slot, bool startPlaying) {
+void App::openPicture(const std::string& path, int slot, bool startPlaying,
+                      const std::vector<std::string>* presetList) {
     if (slot < 0 || slot >= VulkanRenderer::kMaxVideoSlots) slot = multiScreenEnabled() ? selectedScreen_ : 0;
     if (!multiScreenEnabled()) slot = 0;
     ScreenState& sc = screens_[slot];
@@ -95,7 +96,11 @@ void App::openPicture(const std::string& path, int slot, bool startPlaying) {
     while (browserLoc.size() > 1 && browserLoc.back() == '/') browserLoc.pop_back();
     const bool asyncList = path[0] == '/' && !VaultManager::isPrivatePath(path) && browserLoc != parent;
     std::vector<std::string> list;
-    if (asyncList) {
+    const bool preset =
+        presetList != nullptr && std::find(presetList->begin(), presetList->end(), path) != presetList->end();
+    if (preset) {
+        list = *presetList;  // (Play Folder on the folder itself: its listing was read on a worker)
+    } else if (asyncList) {
         list = {path};  // (the scan is started below, after the screen is set up)
     } else {
         const auto listT0 = std::chrono::steady_clock::now();
@@ -144,7 +149,7 @@ void App::openPicture(const std::string& path, int slot, bool startPlaying) {
     // (Opening one picture starts paused so nothing moves unasked; "Play Folder" was asked for, so
     // its slideshow runs.)
     sc.show.setFolder(std::move(list), at, startPlaying);
-    if (asyncList) {
+    if (asyncList && !preset) {
         auto job = std::make_shared<ScreenState::PictureListJob>();
         sc.picListJob = job;
         sc.picListPath = path;
@@ -972,6 +977,108 @@ void App::playFolder(const std::string& path) {
         case FolderPlayKind::None:
             return;
     }
+}
+
+// ---- Play Folder on a FOLDER card (docs/PICTURE_VIEWER.md 10.1) -----------------------------------
+// The folder's own listing is read on a worker (a share's is a network round trip, a vault folder's
+// names are decrypted there), then the first playable item of its group starts: pictures & clips as the
+// slideshow, flat videos as the playlist. A folder with both asks which one (the question's rows are
+// "Play Pictures & Clips" / "Play Videos"). Nothing is listed on the frame thread.
+
+void App::playFolderCard(const std::string& dir) {
+    if (dir.empty()) return;
+    if (folderPlayJob_) folderPlayJob_->cancelled.store(true);
+    auto job = std::make_shared<FolderPlayJob>();
+    job->dir = dir;
+    folderPlayJob_ = job;
+    const int sortMode = browser_.sortMode();
+    const bool sortRev = browser_.sortReversed();
+    const bool remote = isRemotePath(dir);
+    // (No name in the notice: the folder may be one of the vault's.)
+    showNotice(remote ? "Looking in the folder on the share..." : "Looking in the folder...", false, false, 3.0);
+    std::thread([job, dir, sortMode, sortRev, remote] {
+        std::vector<FolderMediaEntry> entries;
+        std::string err;
+        bool ok = true;
+#ifdef PIXELVR_HAVE_MEDIA
+        if (remote) {
+            std::vector<RemoteEntry> rows;
+            ok = listRemoteFolder(dir, rows, err);
+            if (ok && !job->cancelled.load()) {
+                std::string base = dir;
+                while (base.size() > 1 && base.back() == '/') base.pop_back();
+                for (const RemoteEntry& r : rows) {
+                    if (r.name.empty() || r.name[0] == '.' || r.hidden || r.dir) continue;
+                    FolderMediaEntry e;
+                    e.path = base + "/" + r.name;
+                    e.name = r.name;
+                    e.size = static_cast<long long>(r.size);
+                    e.mtime = r.mtime;
+                    entries.push_back(std::move(e));
+                }
+            }
+        } else
+#endif
+        {
+            if (VaultManager::isPrivatePath(dir) && !VaultManager::instance().isUnlocked()) ok = false;
+            else ok = scanLocalFolderMedia(dir, entries, err);
+        }
+        if (job->cancelled.load(std::memory_order_acquire)) return;
+        if (ok) {
+            FolderPlayGroups groups = folderPlayGroups(std::move(entries), sortMode, sortRev);
+            job->pictures = std::move(groups.pictures);
+            job->videos = std::move(groups.videos);
+        }
+        job->failed = !ok;
+        job->done.store(true, std::memory_order_release);
+    }).detach();
+}
+
+void App::startFolderVideos(const std::vector<std::string>& videos) {
+    if (videos.empty()) return;
+    pendingPlayFolderPath_ = videos.front();
+    pendingPlayFolderList_ = videos;
+    playFromBrowser(videos.front());  // (the screen picker, the VR question, and the playlist flag come with it)
+}
+
+void App::pollFolderPlay() {
+    if (!folderPlayJob_ || !folderPlayJob_->finished()) return;
+    std::shared_ptr<FolderPlayJob> job = std::move(folderPlayJob_);
+    folderPlayJob_.reset();
+    if (job->cancelled.load(std::memory_order_acquire)) return;
+    const bool privateDir = VaultManager::isPrivatePath(job->dir);
+    if (privateDir && !VaultManager::instance().isUnlocked()) return;  // (locked while it was listed)
+    if (job->failed) {
+        PIXELVR_LOG_WARN("Play Folder: the folder could not be listed");
+        showNotice("Cannot open this folder", true);
+        return;
+    }
+    if (job->pictures.empty() && job->videos.empty()) {
+        showNotice("Nothing to play in this folder", true);
+        return;
+    }
+    PIXELVR_LOG_INFO("Play Folder: the folder has %d pictures & clips, %d videos",
+                     static_cast<int>(job->pictures.size()), static_cast<int>(job->videos.size()));
+    if (job->pictures.empty()) {  // videos only: the playlist, from the first one
+        startFolderVideos(job->videos);
+        return;
+    }
+    if (job->videos.empty()) {  // pictures / clips only: the slideshow, playing
+        const std::vector<std::string> list = job->pictures;
+        openPicture(list.front(), -1, /*startPlaying=*/true, &list);
+        return;
+    }
+    // Both: ask. (The rows name the two groups; the folder itself is the subtitle.)
+    folderPlayDir_ = job->dir;
+    folderPlayPictures_ = std::move(job->pictures);
+    folderPlayVideos_ = std::move(job->videos);
+    actionMenu_.visible = true;
+    actionMenu_.page = menupage::FolderPlay;
+    actionMenu_.title = "Play Folder";
+    actionMenu_.subtitle = privateDir ? std::string() : std::filesystem::path(job->dir).filename().string();
+    actionMenu_.options = {"Play Pictures & Clips", "Play Videos", "Cancel"};
+    actionMenu_.selectedOption = 0;
+    menuStack_.clear();
 }
 
 void App::pictureDock(int slot, bool selected) {

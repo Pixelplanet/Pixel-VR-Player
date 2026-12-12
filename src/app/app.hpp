@@ -740,6 +740,28 @@ private:
     // as a playlist that advances at each end). Not offered for 180 / 360 videos.
     void playFolder(const std::string& path);
     std::string pendingPlayFolderPath_;  // the loadMedia that starts a Play Folder video playlist
+    // Its playlist's videos, when the folder's own listing was read on a worker (Play Folder on a folder
+    // card): noteFolderVideos takes these instead of listing the folder again.
+    std::vector<std::string> pendingPlayFolderList_;
+    // "Play Folder" on a FOLDER card (docs/PICTURE_VIEWER.md 10.1): the folder's own listing is read on
+    // a worker (a share's over the network, a vault's decrypted there), then its pictures & clips play as
+    // the slideshow or its flat videos as a playlist; a folder with both asks which.
+    struct FolderPlayJob {
+        std::atomic<bool> done{false};
+        std::atomic<bool> cancelled{false};
+        std::string dir;
+        std::vector<std::string> pictures;  // written before done
+        std::vector<std::string> videos;
+        bool failed = false;
+        bool finished() const { return done.load(std::memory_order_acquire); }
+    };
+    std::shared_ptr<FolderPlayJob> folderPlayJob_;
+    void playFolderCard(const std::string& dir);   // starts the worker listing
+    void pollFolderPlay();                         // the frame loop: acts when the listing is back
+    void startFolderVideos(const std::vector<std::string>& videos);  // a video playlist from the first one
+    std::string folderPlayDir_;                    // the folder the "which group?" question is about
+    std::vector<std::string> folderPlayPictures_;
+    std::vector<std::string> folderPlayVideos_;
     int movingScreen_ = -1;  // screen being placed with the laser, or -1
     // Web browser screen (proof of concept): the pvr-browser helper's page on a
     // floating screen; the laser acts as the mouse.
@@ -787,7 +809,10 @@ private:
     // ---- Picture screens (app_picture.cpp) ----
     // Opens a picture file on a screen (the folder's other pictures become its slideshow). `slot` < 0: the
     // selected screen (or the main one without multi-screen).
-    void openPicture(const std::string& path, int slot, bool startPlaying = false);
+    // `presetList`: the folder's items already read (Play Folder on a folder card, whose folder the
+    // browser is not showing): used as the slideshow's list instead of listing the folder again.
+    void openPicture(const std::string& path, int slot, bool startPlaying = false,
+                     const std::vector<std::string>* presetList = nullptr);
     void closePicture(int slot);                  // frees everything of a picture screen (closeMedia calls it)
     void updatePictures(float dt);                // every frame: finished decodes, slideshow timing, GIF frames
     void startPictureLoad(int slot);              // decode the slideshow's current picture

@@ -546,7 +546,7 @@ void App::loadMedia(const std::string& path, int slot, bool fromQueue) {
     }
     if (path == pendingPlayFolderPath_) {  // the file the browser's "Play Folder" was chosen on
         sc.videoPlaylist = true;
-        pendingPlayFolderPath_.clear();
+        pendingPlayFolderPath_.clear(); pendingPlayFolderList_.clear();
         filmstripSlot_ = -1;  // a new playlist: the strip's window starts again
     }
     pluginNamePath_[slot].clear();  // re-read the reported name (a vault file may have been renamed)
@@ -1945,6 +1945,13 @@ void App::noteFolderVideos(int slot, const std::string& path) {
     if (std::find(sc.folderVideos.begin(), sc.folderVideos.end(), path) != sc.folderVideos.end()) return;
     sc.folderVideos.clear();
     if (path.empty() || isHttpUrl(path) || path == kWebPath || plexLoading_ || sc.webSuspended) return;
+    // Play Folder on a folder card listed that folder on a worker (its videos can be a share's, which
+    // the browser is not showing): that very list is the playlist.
+    if (!pendingPlayFolderList_.empty() && path == pendingPlayFolderPath_) {
+        sc.folderVideos = pendingPlayFolderList_;
+        pendingPlayFolderList_.clear();
+        return;
+    }
     // As the file browser lists the folder (its sort order; network shares and the vault too), else a
     // local folder from the disk in that same order (never the vault: its file names say nothing).
     sc.folderVideos = collectFolderMedia(path, FolderMediaKind::Videos, browser_);
@@ -2447,7 +2454,14 @@ void App::performVaultLock() {
     VaultManager::instance().lock();
     pictureForgetPrivate();  // no turned vault picture is remembered
     renderer_.setVaultUnlocked(false);
-    pendingPlayFolderPath_.clear();  // (a "Play Folder" waiting for a screen is over too)
+    pendingPlayFolderPath_.clear(); pendingPlayFolderList_.clear();  // (a "Play Folder" waiting for a screen is over too)
+    if (folderPlayJob_) {  // (a folder being listed for Play Folder: its listing may hold vault names)
+        folderPlayJob_->cancelled.store(true);
+        folderPlayJob_.reset();
+    }
+    folderPlayDir_.clear();
+    folderPlayPictures_.clear();
+    folderPlayVideos_.clear();
     actionMenu_.visible = false;
     renderer_.setActionMenu({});
 
@@ -2630,7 +2644,7 @@ void App::closeHub() {
 #endif
     settings_.close();
     downloadsWindow_ = false;
-    pendingPlayFolderPath_.clear();  // (its "play where?" picker goes with the hub)
+    pendingPlayFolderPath_.clear(); pendingPlayFolderList_.clear();  // (its "play where?" picker goes with the hub)
     actionMenu_.visible = false;
     smbModal_.active = false;
     smbModal_.editingField = SmbModalState::Field::None;
@@ -4233,12 +4247,12 @@ bool App::looksImmersive(const std::string& path) {
 
 void App::playFromBrowser(const std::string& path) {
     if (refuseUnfinishedDownload(path)) {  // (before a screen picker or VR question)
-        pendingPlayFolderPath_.clear();    // (refused: no playlist is waiting for this file)
+        pendingPlayFolderPath_.clear(); pendingPlayFolderList_.clear();    // (refused: no playlist is waiting for this file)
         return;
     }
     if (path != pendingPlayFolderPath_) {
         // A file opened on its own is not part of a "Play Folder" playlist (any screen's old one ends).
-        pendingPlayFolderPath_.clear();
+        pendingPlayFolderPath_.clear(); pendingPlayFolderList_.clear();
         for (ScreenState& s : screens_) s.videoPlaylist = false;
     }
     // With several screens available and something already playing, ask where.
@@ -4706,7 +4720,13 @@ bool App::menuBack() {
         return true;
     }
     if (actionMenu_.page == menupage::ScreenPicker) {
-        pendingPlayFolderPath_.clear();  // one step back from "play where?": no screen chosen
+        pendingPlayFolderPath_.clear(); pendingPlayFolderList_.clear();  // one step back from "play where?": no screen chosen
+    }
+    if (actionMenu_.page == menupage::FolderPlay) {
+        // ("Which group?" B'd away: the folder's listing goes with it.)
+        folderPlayDir_.clear();
+        folderPlayPictures_.clear();
+        folderPlayVideos_.clear();
     }
     if (!restoreMenuParent(actionMenu_.page)) actionMenu_.visible = false;  // a root page closes
     return true;
@@ -5461,13 +5481,17 @@ void App::openActionMenu() {
     } else if (isPluginFile) {
         actionMenu_.options.push_back("Install Plugin");
     }
-    // "Play Folder" (docs/PICTURE_VIEWER.md): every picture / GIF / .webm of this folder in the
+    // "Play Folder" (docs/PICTURE_VIEWER.md 10.1): every picture / GIF / .webm of this folder in the
     // slideshow, or every flat video of the folder as a playlist. A 180 / 360 video plays alone, so it
-    // is not offered one.
+    // is not offered one. A FOLDER card has it too (its own contents, seen from its parent): local, in
+    // the vault and inside a share (a workgroup / server / share row is no folder card). What is in it
+    // is read on a worker once it is chosen; "nothing in it" then says so.
     {
-        const FolderPlayKind playKind = fe->isDir || fe->isNetwork ? FolderPlayKind::None : folderPlayKind(fe->label);
-        if (playKind != FolderPlayKind::None &&
-            (playKind != FolderPlayKind::Videos || !looksImmersive(fe->path))) {
+        const bool folderCard = fe->isDir && !fe->isBack && !fe->path.empty() &&
+                                (fe->inShare || !isRemotePath(fe->path));
+        const FolderPlayKind playKind = (fe->isDir || fe->isNetwork) ? FolderPlayKind::None : folderPlayKind(fe->label);
+        if (folderCard || (playKind != FolderPlayKind::None &&
+                           (playKind != FolderPlayKind::Videos || !looksImmersive(fe->path)))) {
             actionMenu_.options.push_back("Play Folder");
         }
     }
@@ -6197,6 +6221,7 @@ int App::run() {
             }
             lastFrameTime_ = now;
 
+            pollFolderPlay();  // ("Play Folder" on a folder card: its listing came back from the worker)
 #ifdef PIXELVR_HAVE_MEDIA
             pollMediaOpens(now);
             updatePictures(dt);
@@ -8395,10 +8420,10 @@ int App::run() {
                 if (!confirmYes_ &&
                     (actionMenu_.page == menupage::DownloadJob ? !dlWin :
                     ((!browser_.isOpen() && actionMenu_.page != menupage::Format && actionMenu_.page != menupage::Arrange && actionMenu_.page != menupage::Chromium &&
-                      actionMenu_.page != menupage::Tracks) ||
+                      actionMenu_.page != menupage::Tracks && actionMenu_.page != menupage::FolderPlay) ||
                      downloadsWindow_ || settings_.isOpen()))) {
                     if (actionMenu_.page == menupage::ScreenPicker) {
-                        pendingPlayFolderPath_.clear();  // the browser went away under "play where?"
+                        pendingPlayFolderPath_.clear(); pendingPlayFolderList_.clear();  // the browser went away under "play where?"
                     }
                     actionMenu_.visible = false;
                 } else {
@@ -8477,6 +8502,8 @@ int App::run() {
                                         actionMenu_.visible = false;
                                         if (!fe || fe->path != pendingActionPath_) {
                                             showNotice("The folder changed meanwhile: choose it again", true);
+                                        } else if (fe->isDir) {
+                                            playFolderCard(fe->path);  // (the folder's own contents, read on a worker)
                                         } else {
                                             playFolder(fe->path);
                                         }
@@ -8700,6 +8727,23 @@ int App::run() {
                                     } else if (opt == "Cancel") {
                                         actionMenu_.visible = false;
                                     }
+                                } else if (actionMenu_.page == menupage::FolderPlay) {
+                                    // Play Folder on a folder that has pictures & clips AND videos: which
+                                    // group to play (docs/PICTURE_VIEWER.md 10.1). Nothing to cancel back
+                                    // to: the browser's Options were closed before the listing ran.
+                                    actionMenu_.visible = false;
+                                    const std::string dir = folderPlayDir_;
+                                    std::vector<std::string> pictures = std::move(folderPlayPictures_);
+                                    std::vector<std::string> videos = std::move(folderPlayVideos_);
+                                    folderPlayDir_.clear();
+                                    folderPlayPictures_.clear();
+                                    folderPlayVideos_.clear();
+                                    if (opt.rfind("Play Pictures", 0) == 0) {
+                                        if (!pictures.empty()) openPicture(pictures.front(), -1, /*startPlaying=*/true, &pictures);
+                                    } else if (opt == "Play Videos") {
+                                        startFolderVideos(videos);
+                                    }
+                                    (void)dir;
                                 } else if (actionMenu_.page == menupage::VrQuestion) {
                                     // 180/360 with other screens open.
                                     actionMenu_.visible = false;
@@ -8858,7 +8902,7 @@ int App::run() {
                                     } else {
                                         // Cancel: no screen chosen, so a "Play Folder" it was for is
                                         // abandoned (opening that file alone later must not resume it).
-                                        pendingPlayFolderPath_.clear();
+                                        pendingPlayFolderPath_.clear(); pendingPlayFolderList_.clear();
                                         actionMenu_.visible = false;
                                     }
                                 } else if (actionMenu_.page == menupage::DownloadJob) {

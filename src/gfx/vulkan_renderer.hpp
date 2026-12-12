@@ -37,6 +37,7 @@ enum : int {
     Chromium = 9,      // install the browser engine
     VrQuestion = 10,   // "play as VR?"
     Tracks = 11,       // audio / video tracks
+    FolderPlay = 12,   // "Play Folder" on a folder: pictures & clips, or videos? (a plain list page)
 };
 }  // namespace menupage
 
