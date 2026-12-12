@@ -137,7 +137,8 @@ void StallWatchdog::loop() {
             (void)ignored;
             ::backtrace_symbols_fd(g_stallFrames, framesReady - 1, fd);
         } else {
-            PIXELVR_LOG_WARN("Watchdog: the stalled thread did not run its stack dump (a call that cannot be interrupted)");
+            PIXELVR_LOG_WARN(
+                "Watchdog: the stalled thread did not run its stack dump (a call that cannot be interrupted)");
         }
         // (One dump per stall: the next line comes when the heartbeat moves again.)
     }
