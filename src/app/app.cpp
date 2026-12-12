@@ -1210,12 +1210,15 @@ void App::updateStats() {
     using clock = std::chrono::steady_clock;
     const auto now = clock::now();
     ++statsFrameAccum_;
-    // A picture screen's clip decodes on its own engine; the video engine there is idle.
+    // A picture screen's clip decodes on its own engine; the video engine there is idle. While an open
+    // thread owns an engine (a clip's or an abandoned video open's), its counters are not read at all.
     const MediaEngine* statsEngine =
-        (cur().picture && cur().clip.engine() != nullptr) ? cur().clip.engine() : &cur().engine;
+        clipEngineOpening(cur())
+            ? nullptr
+            : ((cur().picture && cur().clip.engine() != nullptr) ? cur().clip.engine() : &cur().engine);
     if (lastStatsUpdate_.time_since_epoch().count() == 0) {
         lastStatsUpdate_ = now;
-        statsLastDecoded_ = statsEngine->decodedFrames();
+        statsLastDecoded_ = statsEngine != nullptr ? statsEngine->decodedFrames() : 0;
         return;
     }
     const double elapsed =
@@ -1225,7 +1228,7 @@ void App::updateStats() {
     }
 
     const double fps = statsFrameAccum_ / elapsed;
-    const uint64_t dec = statsEngine->decodedFrames();
+    const uint64_t dec = statsEngine != nullptr ? statsEngine->decodedFrames() : 0;
     if (dec >= statsLastDecoded_) {
         const double decFps =
             static_cast<double>(dec - statsLastDecoded_) / elapsed;
