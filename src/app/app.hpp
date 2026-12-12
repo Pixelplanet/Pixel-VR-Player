@@ -635,8 +635,8 @@ private:
         std::chrono::steady_clock::time_point picShownAt{};
         float picAspect = 16.0f / 9.0f;
 #ifdef PIXELVR_HAVE_MEDIA
-        // A .webm clip in the slideshow plays through this screen's video engine (app_picture.cpp,
-        // docs/PICTURE_VIEWER.md 6.4): the screen shows video while it plays, the dock stays the picture's.
+        // A .webm clip in the slideshow plays on its own MediaEngine (app_picture.cpp, docs/PICTURE_VIEWER.md
+        // 6.4): the screen shows video while it plays, the dock stays the picture's.
         bool picClip = false;             // the slide on show is a clip
         bool picClipReady = false;        // its first frame is on the screen (the slideshow's timers run)
         bool picClipEofSeen = false;      // its end was handled (no repeat while the engine still says eof)
