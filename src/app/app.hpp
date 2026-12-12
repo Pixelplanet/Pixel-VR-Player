@@ -805,6 +805,7 @@ private:
     bool filmstripMoved_ = false;                 // ... and moved (a drag, not a click)
     float filmstripPressX_ = 0.0f;
     float filmstripLastX_ = 0.0f;
+    float filmstripDrag_ = 0.0f;  // panel metres the grabbed strip is moved by, less whole cells already scrolled
     int filmstripStickDir_ = 0;  // the stick's strip-scroll latch (one cell per push)
     std::chrono::steady_clock::time_point filmstripScrollAt_{};  // last slide / drag of the strip
     void pictureToggleSlideshow(int slot);

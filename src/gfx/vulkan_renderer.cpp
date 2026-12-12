@@ -4531,7 +4531,7 @@ void VulkanRenderer::updatePointer() {
             const float stripCy =
                 kBarY - kDockHalfH - rowExtra - kStripGapY - 0.5f * kFilmstripCellH;
             const int n = static_cast<int>(filmstrip_.items.size());
-            const float firstCx = filmstripFirstCx(n);
+            const float firstCx = filmstripFirstCx(n) + filmstrip_.shift;
             if (hyy >= stripCy - 0.5f * kFilmstripCellH - 0.010f &&
                 hyy <= stripCy + 0.5f * kFilmstripCellH + 0.010f) {
                 const int cell = static_cast<int>(std::lround((hx - firstCx) / kFilmstripPitch));
@@ -8640,7 +8640,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
             const float rowExtra = screenControlsVisible_ ? kDockScreenRowExtra : 0.0f;
             const float stripCy = kBarY - kDockHalfH - rowExtra - kStripGapY - 0.5f * kFilmstripCellH;
             const int n = static_cast<int>(filmstrip_.items.size());
-            const float firstCx = filmstripFirstCx(n);
+            const float firstCx = filmstripFirstCx(n) + filmstrip_.shift;
             const float hw = 0.5f * kFilmstripCellW, hh = 0.5f * kFilmstripCellH;
             bindPipe(uiPipeline_);
             for (int i = 0; i < n; ++i) {

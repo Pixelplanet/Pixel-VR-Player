@@ -845,6 +845,7 @@ void App::updateFilmstrip(int slot) {
     }
     f.active = true;
     f.offset = filmstrip_.offset();
+    f.shift = filmstripDrag_;  // (a laser drag in progress: the cells follow the hand)
     f.count = n;
     f.current = current;
     const int vis = filmstrip_.visibleCount();
@@ -924,6 +925,7 @@ void App::filmstripInput(int slot, XrInputState& in) {
         if (!in.selectHeld) {
             filmstripPressed_ = false;
             filmstripMoved_ = false;
+            filmstripDrag_ = 0.0f;
         }
         filmstripStickDir_ = 0;
         return;
@@ -952,17 +954,31 @@ void App::filmstripInput(int slot, XrInputState& in) {
         filmstripLastX_ = x;
         if (std::fabs(x - filmstripPressX_) > 0.035f) filmstripMoved_ = true;
         if (filmstripMoved_) {
-            const int cells = static_cast<int>(std::lround(dx / VulkanRenderer::kFilmstripPitch));
-            if (cells != 0) {
-                filmstrip_.scrollBy(cells);
-                filmstripScrollAt_ = std::chrono::steady_clock::now();
+            // Grabbed: the strip follows the hand smoothly (the cells shift by the distance); each time
+            // it has moved half a cell, the window steps one item and the shift gives that cell back.
+            // (Per-frame steps rounded to whole cells never moved it: a frame's hand motion is far less.)
+            const float pitch = VulkanRenderer::kFilmstripPitch;
+            filmstripDrag_ += dx;
+            while (filmstripDrag_ > 0.5f * pitch) {
+                const int before = filmstrip_.offset();
+                filmstrip_.scrollBy(-1);  // dragged right: earlier items come in from the left
+                if (filmstrip_.offset() == before) { filmstripDrag_ = 0.5f * pitch; break; }  // (the start)
+                filmstripDrag_ -= pitch;
             }
+            while (filmstripDrag_ < -0.5f * pitch) {
+                const int before = filmstrip_.offset();
+                filmstrip_.scrollBy(1);
+                if (filmstrip_.offset() == before) { filmstripDrag_ = -0.5f * pitch; break; }  // (the end)
+                filmstripDrag_ += pitch;
+            }
+            filmstripScrollAt_ = std::chrono::steady_clock::now();
         }
     }
     if (filmstripPressed_ && !in.selectHeld) {
         if (!filmstripMoved_) filmstripSelect(slot, renderer_.filmstripHoverCell());
         filmstripPressed_ = false;
         filmstripMoved_ = false;
+        filmstripDrag_ = 0.0f;  // let go: the cells settle on their places
     }
 }
 

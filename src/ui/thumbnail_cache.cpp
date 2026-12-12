@@ -944,17 +944,53 @@ bool ThumbnailCache::extractThumbnailAndMeta(const std::string& videoPath,
             srcH = frame->height / 2;
         }
 
+        // The shape as shown: non-square pixels and the display matrix (a phone's portrait video is
+        // stored landscape with a turn). A mono video whose shape is far from the card's is fitted whole
+        // (centred, transparent sides) and turned upright; stereo / VR frames and near-16:9 ones fill the
+        // card as before (an eye of a VR180 frame is meant to fill it).
+        double dispW = srcW;
+        const AVRational sar = av_guess_sample_aspect_ratio(fmt, st, frame);
+        if (sar.num > 0 && sar.den > 0) {
+            const double pa = static_cast<double>(sar.num) / sar.den;
+            if (pa >= 0.25 && pa <= 4.0) dispW *= pa;
+        }
+        int orient = sideDataOrientation(st, frame);
+        if (orient < 1 || orient > 8) orient = 1;
+        const bool turned = orient >= 5;
+        const int upW = static_cast<int>(std::lround(turned ? srcH : dispW));
+        const int upH = static_cast<int>(std::lround(turned ? dispW : srcH));
+        const bool mono = layout <= 0;
+        const bool fit = mono && (orient != 1 || thumbnailShouldFit(upW, upH, kThumbW, kThumbH));
+        int outW = kThumbW, outH = kThumbH;  // the scaled size, before turning upright
+        if (fit) {
+            const double s = std::min(static_cast<double>(kThumbW) / upW, static_cast<double>(kThumbH) / upH);
+            const int fw = std::clamp(static_cast<int>(std::lround(upW * s)), 1, kThumbW);
+            const int fh = std::clamp(static_cast<int>(std::lround(upH * s)), 1, kThumbH);
+            outW = turned ? fh : fw;
+            outH = turned ? fw : fh;
+        }
         SwsContext* sws = sws_getContext(
             srcW, srcH, static_cast<AVPixelFormat>(frame->format),
-            kThumbW, kThumbH, AV_PIX_FMT_RGBA,
+            outW, outH, AV_PIX_FMT_RGBA,
             SWS_BILINEAR, nullptr, nullptr, nullptr);
         if (sws) {
-            outRgba.resize(kThumbBytes);
-            uint8_t* dstData[4] = {outRgba.data(), nullptr, nullptr, nullptr};
-            int dstLinesize[4] = {kThumbW * 4, 0, 0, 0};
+            std::vector<uint8_t> scaled(static_cast<std::size_t>(outW) * outH * 4);
+            uint8_t* dstData[4] = {scaled.data(), nullptr, nullptr, nullptr};
+            int dstLinesize[4] = {outW * 4, 0, 0, 0};
             sws_scale(sws, frame->data, frame->linesize, 0, srcH, dstData, dstLinesize);
             sws_freeContext(sws);
-            ok = true;
+            int w = outW, h = outH;
+            if (orient != 1) {
+                std::vector<uint8_t> up;
+                int nw = 0, nh = 0;
+                applyExifOrientationRgba(scaled.data(), w, h, orient, up, nw, nh);
+                scaled = std::move(up);
+                w = nw;
+                h = nh;
+            }
+            if (fit) padCentreRgba(scaled, w, h, kThumbW, kThumbH);
+            outRgba = std::move(scaled);
+            ok = static_cast<int>(outRgba.size()) == kThumbW * kThumbH * 4;
         }
     }
 
@@ -1188,7 +1224,7 @@ static void dropWideThumbnailsOnce(const std::string& dir) {
 static void dropThumbnailsForLayoutOnce(const std::string& dir) {
     std::error_code ec;
     if (dir.empty() || !fs::is_directory(dir, ec)) return;
-    const std::string stamp = dir + "/.layout-redone";
+    const std::string stamp = dir + "/.layout-redone-2";  // (-2: portrait pictures and videos fitted, not stretched)
     if (fs::exists(stamp, ec)) return;
     std::vector<fs::path> drop;
     for (const auto& e : fs::directory_iterator(dir, ec)) {
@@ -1200,7 +1236,7 @@ static void dropThumbnailsForLayoutOnce(const std::string& dir) {
         fs::remove(f, te);
     }
     std::ofstream(stamp) << "1";
-    if (!drop.empty()) PIXELVR_LOG_INFO("Thumbnails: made again once (%zu files: 3D layouts)", drop.size());
+    if (!drop.empty()) PIXELVR_LOG_INFO("Thumbnails: made again once (%zu files: 3D layouts, portrait shapes)", drop.size());
 }
 
 void ThumbnailCache::workerLoop() {

@@ -424,6 +424,7 @@ public:
         int offset = 0;  // item index of the first cell
         int count = 0;   // items in the folder
         int current = 0; // index of the item on the screen
+        float shift = 0.0f;  // panel metres: a laser drag in progress moves the cells with the hand
         std::vector<FilmstripItem> items;  // the visible cells (<= kFilmstripCells)
     };
     void setFilmstrip(const Filmstrip& f);

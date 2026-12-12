@@ -14,6 +14,9 @@
 #include <string>
 #include <vector>
 
+struct AVStream;
+struct AVFrame;
+
 namespace pixelvr {
 
 struct PictureFrame {
@@ -83,6 +86,16 @@ PictureHeaderInfo parsePictureHeader(const uint8_t* data, std::size_t size);
 int composeExifWithQuarterTurnsCw(int exifOrientation, int quarterTurnsCw);
 // EXIF `first` applied, then `second`.
 int composeExifOrientation(int first, int second);
+
+// Card thumbnails: true when a picture of w x h would look wrong filled into tw x th (its shape differs by
+// more than 15 %: portrait, square, ultra-wide). It is then fitted whole, centred on a transparent canvas
+// (the card's own background shows at the sides), instead of stretched or cropped.
+bool thumbnailShouldFit(int w, int h, int tw, int th);
+// px (w x h, already scaled to fit) centred on a transparent tw x th canvas; w / h become tw / th.
+void padCentreRgba(std::vector<uint8_t>& px, int& w, int& h, int tw, int th);
+// The EXIF-style orientation (1..8) a video stream / frame asks for through FFmpeg's display matrix
+// (a phone's portrait video is stored landscape with a 90-degree turn); 0 when it says nothing.
+int sideDataOrientation(const AVStream* st, const AVFrame* fr);
 
 // Turns an RGBA image upright by EXIF orientation 1..8 (dst is resized; dims swap for 5..8).
 void applyExifOrientationRgba(const uint8_t* src, int srcW, int srcH, int exifOrientation,

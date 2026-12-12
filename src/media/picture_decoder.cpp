@@ -634,6 +634,8 @@ private:
     SwsContext* sws_ = nullptr;
 };
 
+}  // namespace
+
 // Orientation of a stream / frame from FFmpeg's own side data (when the header parser found none).
 int sideDataOrientation(const AVStream* st, const AVFrame* fr) {
     const int32_t* m = nullptr;
@@ -655,6 +657,27 @@ int sideDataOrientation(const AVStream* st, const AVFrame* fr) {
     return composeExifWithQuarterTurnsCw(1, q);
 }
 
+bool thumbnailShouldFit(int w, int h, int tw, int th) {
+    if (w <= 0 || h <= 0 || tw <= 0 || th <= 0) return false;
+    const double ratio = (static_cast<double>(w) / h) / (static_cast<double>(tw) / th);
+    return ratio < 1.0 / 1.15 || ratio > 1.15;
+}
+
+void padCentreRgba(std::vector<uint8_t>& px, int& w, int& h, int tw, int th) {
+    if (w == tw && h == th) return;
+    std::vector<uint8_t> out(static_cast<std::size_t>(tw) * th * 4, 0);  // transparent
+    const int cw = std::min(w, tw), ch = std::min(h, th);
+    const int x0 = (tw - cw) / 2, y0 = (th - ch) / 2;
+    const int sx = (w - cw) / 2, sy = (h - ch) / 2;
+    for (int y = 0; y < ch; ++y) {
+        std::memcpy(out.data() + (static_cast<std::size_t>(y + y0) * tw + x0) * 4,
+                    px.data() + (static_cast<std::size_t>(y + sy) * w + sx) * 4, static_cast<std::size_t>(cw) * 4);
+    }
+    px = std::move(out);
+    w = tw;
+    h = th;
+}
+
 void cropCentre(std::vector<uint8_t>& px, int& w, int& h, int tw, int th) {
     if (w == tw && h == th) return;
     std::vector<uint8_t> out(static_cast<std::size_t>(tw) * th * 4);
@@ -668,6 +691,8 @@ void cropCentre(std::vector<uint8_t>& px, int& w, int& h, int tw, int th) {
     w = tw;
     h = th;
 }
+
+namespace {
 
 void fail(DecodedPicture& out, PictureErrorKind k, const char* text) {
     out.errorKind = k;
@@ -777,7 +802,15 @@ bool decodePictureFromMemory(const uint8_t* data, std::size_t size, const Pictur
 
     // Target size (upright).
     int tw, th;
-    if (opts.thumbWidth > 0 && opts.thumbHeight > 0) {
+    // A thumbnail fills the card when its shape is close; a portrait / square / very wide one is fitted
+    // whole (centred, transparent sides) instead of cut down to the card's middle.
+    const bool thumbFit = opts.thumbWidth > 0 && opts.thumbHeight > 0 &&
+                          thumbnailShouldFit(upW, upH, opts.thumbWidth, opts.thumbHeight);
+    if (opts.thumbWidth > 0 && opts.thumbHeight > 0 && thumbFit) {
+        const double s = std::min(static_cast<double>(opts.thumbWidth) / upW, static_cast<double>(opts.thumbHeight) / upH);
+        tw = std::clamp(static_cast<int>(std::lround(upW * s)), 1, opts.thumbWidth);
+        th = std::clamp(static_cast<int>(std::lround(upH * s)), 1, opts.thumbHeight);
+    } else if (opts.thumbWidth > 0 && opts.thumbHeight > 0) {
         const double s = std::max(static_cast<double>(opts.thumbWidth) / upW, static_cast<double>(opts.thumbHeight) / upH);
         tw = std::max(opts.thumbWidth, static_cast<int>(std::ceil(upW * s)));
         th = std::max(opts.thumbHeight, static_cast<int>(std::ceil(upH * s)));
@@ -821,7 +854,10 @@ bool decodePictureFromMemory(const uint8_t* data, std::size_t size, const Pictur
             w = nw;
             h = nh;
         }
-        if (opts.thumbWidth > 0 && opts.thumbHeight > 0) cropCentre(px, w, h, opts.thumbWidth, opts.thumbHeight);
+        if (opts.thumbWidth > 0 && opts.thumbHeight > 0) {
+            if (thumbFit) padCentreRgba(px, w, h, opts.thumbWidth, opts.thumbHeight);
+            else cropCentre(px, w, h, opts.thumbWidth, opts.thumbHeight);
+        }
     };
 
     // -------- a grid of tiles
