@@ -5,10 +5,12 @@
 #include "xr/render_model.hpp"
 
 #ifdef PIXELVR_HAVE_MEDIA
+#include "app/clip_engine.hpp"
 #include "media/media_engine.hpp"
 #include "media/scrub_preview.hpp"
 #include "media/subtitle_sources.hpp"
 #endif
+#include "util/stall_watchdog.hpp"
 
 #ifdef PIXELVR_HAVE_FREETYPE
 #include "ui/browser.hpp"
@@ -22,6 +24,7 @@
 #include "app/chromium_installer.hpp"
 #include "app/music_queue.hpp"
 #include "app/filmstrip.hpp"
+#include "app/folder_media.hpp"
 #include "app/picture_job.hpp"
 #include "app/slideshow.hpp"
 #include "plugins/plugin_host.hpp"
@@ -40,6 +43,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 
 namespace pixelvr {
 
@@ -634,16 +638,14 @@ private:
         std::chrono::steady_clock::time_point picShownAt{};
         float picAspect = 16.0f / 9.0f;
 #ifdef PIXELVR_HAVE_MEDIA
-        // A .webm clip in the slideshow plays through this screen's video engine (app_picture.cpp,
-        // docs/PICTURE_VIEWER.md 6.4): the screen shows video while it plays, the dock stays the picture's.
+        // A .webm clip in the slideshow plays on its own MediaEngine (app_picture.cpp, docs/PICTURE_VIEWER.md
+        // 6.4): the screen shows video while it plays, the dock stays the picture's.
         bool picClip = false;             // the slide on show is a clip
-        bool picClipOpening = false;      // its open() runs on picClipThread
         bool picClipReady = false;        // its first frame is on the screen (the slideshow's timers run)
-        bool picClipAbandoned = false;    // a cancelled open is still inside the engine (reaped later)
         bool picClipEofSeen = false;      // its end was handled (no repeat while the engine still says eof)
-        std::thread picClipThread;
-        std::atomic<bool> picClipThreadDone{true};
-        std::atomic<bool> picClipOpenOk{false};
+        // The clip's own engine (app/clip_engine.hpp): open() on a worker, close() on the reaper. The
+        // frame thread never opens, closes or joins one, so a step / an end of clip cannot stall the view.
+        ClipEngineSession<MediaEngine> clip;
         std::string picClipPendingPath;   // a clip slide waiting for an abandoned open to let go
         double picClipDuration = 0.0;     // seconds (0 = unknown), for the dock
         bool deferredAfterClipOpen = false;  // a video load waiting for a clip's open (pollMediaOpens starts it)
@@ -741,6 +743,34 @@ private:
     // as a playlist that advances at each end). Not offered for 180 / 360 videos.
     void playFolder(const std::string& path);
     std::string pendingPlayFolderPath_;  // the loadMedia that starts a Play Folder video playlist
+    // Its playlist's videos, when the folder's own listing was read on a worker (Play Folder on a folder
+    // card): noteFolderVideos takes these instead of listing the folder again.
+    std::vector<std::string> pendingPlayFolderList_;
+    // "Play Folder" on a FOLDER card (docs/PICTURE_VIEWER.md 10.1): the folder's own listing is read on
+    // a worker (a share's over the network, a vault's decrypted there), then its pictures & clips play as
+    // the slideshow or its flat videos as a playlist; a folder with both asks which.
+    struct FolderPlayJob {
+        std::atomic<bool> done{false};
+        std::atomic<bool> cancelled{false};
+        std::string dir;
+        std::vector<std::string> pictures;  // written before done
+        std::vector<std::string> videos;
+        // The folder's listing as read (a share's size / date are the filmstrip's only key for a
+        // network thumbnail: the browser lists the parent folder, not this one).
+        std::vector<FolderMediaEntry> entries;
+        bool failed = false;
+        bool finished() const { return done.load(std::memory_order_acquire); }
+    };
+    std::shared_ptr<FolderPlayJob> folderPlayJob_;
+    void playFolderCard(const std::string& dir);   // starts the worker listing
+    void pollFolderPlay();                         // the frame loop: acts when the listing is back
+    void startFolderVideos(const std::vector<std::string>& videos);  // a video playlist from the first one
+    std::string folderPlayDir_;                    // the folder the "which group?" question is about
+    std::vector<std::string> folderPlayPictures_;
+    std::vector<std::string> folderPlayVideos_;
+    // A remote folder played from its own card: path -> (size, mtime) from that listing, for the
+    // slideshow's filmstrip thumbnails (which the browser's listing of the parent cannot key).
+    std::unordered_map<std::string, std::pair<long long, long long>> folderPlayThumbKeys_;
     int movingScreen_ = -1;  // screen being placed with the laser, or -1
     // Web browser screen (proof of concept): the pvr-browser helper's page on a
     // floating screen; the laser acts as the mouse.
@@ -788,13 +818,16 @@ private:
     // ---- Picture screens (app_picture.cpp) ----
     // Opens a picture file on a screen (the folder's other pictures become its slideshow). `slot` < 0: the
     // selected screen (or the main one without multi-screen).
-    void openPicture(const std::string& path, int slot, bool startPlaying = false);
+    // `presetList`: the folder's items already read (Play Folder on a folder card, whose folder the
+    // browser is not showing): used as the slideshow's list instead of listing the folder again.
+    void openPicture(const std::string& path, int slot, bool startPlaying = false,
+                     const std::vector<std::string>* presetList = nullptr);
     void closePicture(int slot);                  // frees everything of a picture screen (closeMedia calls it)
     void updatePictures(float dt);                // every frame: finished decodes, slideshow timing, GIF frames
     void startPictureLoad(int slot);              // decode the slideshow's current picture
     void pictureStep(int slot, int dir);          // previous (-1) / next (+1), queued, wrapping
     void pumpPictureSteps(int slot);              // applies the queued presses (they add up)
-    // The thumbnail filmstrip under the dock (docs/PICTURE_VIEWER.md section 10): builds the visible
+    // The thumbnail filmstrip above the dock (docs/PICTURE_VIEWER.md section 10): builds the visible
     // window for a picture slideshow or a "Play Folder" video playlist and feeds the thumbnails.
     void updateFilmstrip(int slot);
     void filmstripSelect(int slot, int cell);     // a thumbnail selected: show that item
@@ -818,7 +851,7 @@ private:
 #ifdef PIXELVR_HAVE_MEDIA
     // A .webm slide in a picture slideshow (app_picture.cpp): opened and played on the screen's video
     // engine, with the slideshow's timing on top of it.
-    void startPictureClip(int slot, const std::string& path);  // open it on picClipThread
+    void startPictureClip(int slot, const std::string& path);  // open it on the clip's own engine
     void stopPictureClip(int slot, bool keepLastFrame);        // stop playback / cancel an open
     bool reapPictureClipOpen(int slot, bool* openOk);          // join a finished open; false while it runs
     bool startPendingPictureClip(int slot);                    // the slide waiting for an abandoned open starts
@@ -941,6 +974,8 @@ private:
     std::atomic<bool> watchdogRunning_{false};
     std::thread watchdogThread_;
     std::atomic<int64_t> lastFrameHeartbeatMs_{0};
+    // The frame loop's own stack when it stops: a hang we cannot reproduce here (docs section 10.5).
+    StallWatchdog stallWatchdog_;
     std::atomic<bool> pendingAutoLock_{false};
     std::atomic<bool> pauseOnRemoval_{true};  // settings mirrors for the watchdog thread
     // What each screen shows, for the watchdog thread: 0 none, 1 media, 2 web, 3 picture slideshow clip

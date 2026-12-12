@@ -127,6 +127,7 @@ pixelvr_compile_shaders(pixelvr_shaders
 # ---------------------------------------------------------------------------
 add_library(pixelvr_core STATIC
     src/util/logging.cpp
+    src/util/stall_watchdog.cpp
     src/util/power_monitor.cpp
     src/xr/xr_result.cpp
     src/xr/xr_context.cpp
@@ -152,6 +153,7 @@ add_library(pixelvr_core STATIC
     src/app/chromium_installer.cpp
     src/app/hub_nav.cpp
     src/app/folder_media.cpp
+    src/app/clip_engine.cpp
     src/media/picture_decoder.cpp
     src/app/picture_job.cpp
     src/app/app_picture.cpp
@@ -279,6 +281,11 @@ target_compile_options(pixelvr_core PRIVATE
 # ---------------------------------------------------------------------------
 add_executable(pixelvr src/main.cpp src/app/bundled_ffmpeg.cpp)
 target_link_libraries(pixelvr PRIVATE pixelvr_core)
+# Function names in a stall watchdog stack dump (src/util/stall_watchdog.cpp: backtrace_symbols_fd
+# reads the dynamic symbol table; without this the dump only has addresses).
+if(UNIX AND NOT APPLE)
+    target_link_options(pixelvr PRIVATE -rdynamic)
+endif()
 
 # Release builds embed the player's own FFmpeg 8.0 (third_party/ffmpeg:
 # zero-copy dma-buf decode, AV1 via dav1d); the player unpacks the libraries at
@@ -366,6 +373,9 @@ if(PIXELVR_BUILD_TOOLS)
     target_link_libraries(vault_crypto_test PRIVATE pixelvr_core)
     add_executable(picture_test tools/picture_test.cpp)
     target_link_libraries(picture_test PRIVATE pixelvr_core)
+    if(UNIX AND NOT APPLE)
+        target_link_options(picture_test PRIVATE -rdynamic)  # (symbols in a stall watchdog dump)
+    endif()
     add_executable(fileops_test tools/fileops_test.cpp)
     target_link_libraries(fileops_test PRIVATE pixelvr_core)
     add_executable(subtitle_pick_test tools/subtitle_pick_test.cpp)

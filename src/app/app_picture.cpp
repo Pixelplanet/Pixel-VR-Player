@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <thread>
+#include <utility>
 
 namespace pixelvr {
 
@@ -74,7 +75,8 @@ void App::pictureApplySettings(int slot) {
     screens_[slot].show.setSettings(settings_.slideshowIntervalSec(), settings_.slideshowGifLoop());
 }
 
-void App::openPicture(const std::string& path, int slot, bool startPlaying) {
+void App::openPicture(const std::string& path, int slot, bool startPlaying,
+                      const std::vector<std::string>* presetList) {
     if (slot < 0 || slot >= VulkanRenderer::kMaxVideoSlots) slot = multiScreenEnabled() ? selectedScreen_ : 0;
     if (!multiScreenEnabled()) slot = 0;
     ScreenState& sc = screens_[slot];
@@ -95,7 +97,11 @@ void App::openPicture(const std::string& path, int slot, bool startPlaying) {
     while (browserLoc.size() > 1 && browserLoc.back() == '/') browserLoc.pop_back();
     const bool asyncList = path[0] == '/' && !VaultManager::isPrivatePath(path) && browserLoc != parent;
     std::vector<std::string> list;
-    if (asyncList) {
+    const bool preset =
+        presetList != nullptr && std::find(presetList->begin(), presetList->end(), path) != presetList->end();
+    if (preset) {
+        list = *presetList;  // (Play Folder on the folder itself: its listing was read on a worker)
+    } else if (asyncList) {
         list = {path};  // (the scan is started below, after the screen is set up)
     } else {
         const auto listT0 = std::chrono::steady_clock::now();
@@ -131,12 +137,11 @@ void App::openPicture(const std::string& path, int slot, bool startPlaying) {
     sc.picAspect = 16.0f / 9.0f;
 #ifdef PIXELVR_HAVE_MEDIA
     sc.picClip = false;
-    sc.picClipOpening = false;
     sc.picClipReady = false;
     sc.picClipEofSeen = false;
     sc.picClipDuration = 0.0;
-    // (picClipAbandoned / picClipPendingPath are left alone: an open still inside the engine is reaped
-    // in updatePictures and a slide waiting for it starts there.)
+    // (A clip open still inside its engine, and picClipPendingPath, are left alone: it is reaped in
+    // updatePictures and a slide waiting for it starts there.)
 #endif
     sc.picSteps = {};
     sc.picListJob.reset();  // (a listing for a picture opened before this one: not wanted any more)
@@ -145,7 +150,7 @@ void App::openPicture(const std::string& path, int slot, bool startPlaying) {
     // (Opening one picture starts paused so nothing moves unasked; "Play Folder" was asked for, so
     // its slideshow runs.)
     sc.show.setFolder(std::move(list), at, startPlaying);
-    if (asyncList) {
+    if (asyncList && !preset) {
         auto job = std::make_shared<ScreenState::PictureListJob>();
         sc.picListJob = job;
         sc.picListPath = path;
@@ -319,63 +324,57 @@ void App::pictureShowLoaded(int slot) {
 
 #ifdef PIXELVR_HAVE_MEDIA
 bool App::clipEngineOpening(const ScreenState& sc) const {
-    return sc.picture && (sc.picClipOpening || sc.picClipAbandoned);
+    // A clip's own open, or a video open this screen abandoned (a picture replaced a video that was still
+    // opening): both own an engine's fields on their thread until pollMediaOpens / reapPictureClipOpen
+    // joins them, so the frame thread must not read sc.engine there. (sc.opening is a deferred video load
+    // for the same screen, whose open thread will own the engine.)
+    return sc.picture && (sc.clip.busy() || sc.openAbandoned || sc.opening);
 }
 
 // ---- .webm clips in the slideshow (the video path, docs/PICTURE_VIEWER.md 6.4) ---------------------
-// The clip plays on this screen's MediaEngine (hardware decode on the headset, the clip's own audio through
-// the screen's volume / mute) while the picture dock and the slideshow logic stay in charge of stepping and
-// the timing. Only one open at a time: a network open cannot be interrupted, so a step while one runs makes
-// the wanted slide wait for it (picClipPendingPath) instead of opening a second engine.
+// Each clip plays on its own MediaEngine (hardware decode on the headset, the clip's own audio through
+// the screen's volume / mute) while the picture dock and the slideshow logic stay in charge of stepping
+// and the timing. The frame thread only talks to that engine through ClipEngineSession (clip_engine.hpp):
+// open() runs on a worker, close() on the reaper, so a step, an end of clip or a close never waits for
+// the decoder. Only one open at a time: a network open cannot be interrupted, so a step while one runs
+// makes the wanted slide wait for it (picClipPendingPath).
 
 void App::startPictureClip(int slot, const std::string& path) {
     ScreenState& sc = screens_[slot];
-    if (sc.picClipOpening || sc.picClipAbandoned || sc.openAbandoned) {
-        // An earlier open is still inside the engine (e.g. an SMB connect): this slide waits for it.
-        if (sc.picClipOpening || sc.openAbandoned) sc.engine.abortOpen();
-        sc.picClipAbandoned = true;
+    // A clip already on show: its engine goes to the reaper now (nothing here waits for its close).
+    stopPictureClip(slot, true);
+    if (sc.clip.busy() || sc.openAbandoned) {
+        // An earlier open is still inside an engine (e.g. an SMB connect), or an abandoned video open
+        // still owns this screen's video engine: this slide waits for it.
+        sc.clip.stop();
         sc.picClipPendingPath = path;
         return;
     }
-    if (sc.picClip) stopPictureClip(slot, true);  // this screen played another clip: it goes at once
     sc.picClip = true;
-    sc.picClipOpening = true;
     sc.picClipReady = false;
     sc.picClipEofSeen = false;
     sc.picClipDuration = 0.0;
     sc.picClipPendingPath.clear();
     sc.picShownAt = std::chrono::steady_clock::now();  // (the loading dots count from here)
-    sc.engine.resetAbort();
-    sc.engine.setMuted(true);  // silent until its first frame is on the screen (also while a slow open runs)
-    sc.picClipOpenOk.store(false, std::memory_order_relaxed);
-    sc.picClipThreadDone.store(false, std::memory_order_release);
-    sc.picClipThread = std::thread([&sc, path] {
-        const bool ok = sc.engine.open(path);
-        sc.picClipOpenOk.store(ok, std::memory_order_release);
-        sc.picClipThreadDone.store(true, std::memory_order_release);
-    });
+    sc.clip.startOpen(path);  // (a fresh engine; open() on a worker thread)
+    // Silent until its first frame is on the screen (also while a slow open runs), and before the open
+    // thread can have produced any sound.
+    if (MediaEngine* opening = sc.clip.pending()) {
+        opening->setMuted(true);
+        opening->setVolume(sc.volume);
+    }
 }
 
 void App::stopPictureClip(int slot, bool keepLastFrame) {
     ScreenState& sc = screens_[slot];
     sc.picClipPendingPath.clear();
-    if (!sc.picClip && !sc.picClipOpening && !sc.picClipAbandoned) return;
-    if (sc.picClipThread.joinable()) {
-        sc.engine.abortOpen();
-        if (sc.picClipThreadDone.load(std::memory_order_acquire)) {
-            sc.picClipThread.join();
-            sc.engine.close();
-            renderer_.releaseVideoFrame(slot, keepLastFrame);
-        } else {
-            sc.picClipAbandoned = true;  // joined in updatePictures once the open returns
-        }
-    } else if (sc.picClip) {
-        sc.engine.close();
-        renderer_.releaseVideoFrame(slot, keepLastFrame);
-    }
+    if (!sc.picClip && !sc.clip.busy()) return;
+    // The renderer's dma-buf references go before the engine is retired: the close runs on the reaper and
+    // must not find frames the GPU still samples.
+    renderer_.releaseVideoFrame(slot, keepLastFrame);
+    sc.clip.stop();  // close() on the reaper thread; an open still running is reaped when it returns
     if (!keepLastFrame) renderer_.clearVideo(slot);
     sc.picClip = false;
-    sc.picClipOpening = false;
     sc.picClipReady = false;
     sc.picClipEofSeen = false;
     sc.picClipDuration = 0.0;
@@ -395,32 +394,29 @@ bool App::startPendingPictureClip(int slot) {
 
 bool App::reapPictureClipOpen(int slot, bool* openOk) {
     ScreenState& sc = screens_[slot];
-    if (!sc.picClipOpening && !sc.picClipAbandoned) {
+    if (!sc.clip.busy()) {
         if (openOk) *openOk = true;
         return true;
     }
-    if (sc.openAbandoned) return false;  // (that open's thread still owns the engine)
-    if (!sc.picClipThreadDone.load(std::memory_order_acquire)) return false;
-    if (sc.picClipThread.joinable()) sc.picClipThread.join();
-    const bool ok = sc.picClipOpenOk.load(std::memory_order_acquire);
-    const bool abandoned = sc.picClipAbandoned;
-    sc.picClipOpening = false;
-    sc.picClipAbandoned = false;
-    if (abandoned || !sc.picture) {
-        sc.engine.close();
-        renderer_.releaseVideoFrame(slot, true);  // the last frame (if any) stays until the next slide
+    if (!sc.clip.opening()) {  // (an abandoned open: its thread still owns the engine)
+        if (openOk) *openOk = false;
+        return false;
     }
-    if (openOk) *openOk = ok && !abandoned;
+    bool ok = false;
+    if (!sc.clip.pollOpen(ok)) return false;  // (still opening: joins only once open() has returned)
+    if (!ok) renderer_.releaseVideoFrame(slot, true);  // the last frame (if any) stays until the next slide
+    if (openOk) *openOk = ok;
     return true;
 }
 
 void App::pictureClipOpened(int slot) {
     ScreenState& sc = screens_[slot];
-    if (!sc.picture || !isSlideshowClip(sc.path)) {  // the screen moved on meanwhile
+    MediaEngine* eng = sc.clip.engine();
+    if (!sc.picture || !isSlideshowClip(sc.path) || eng == nullptr) {  // the screen moved on meanwhile
         stopPictureClip(slot, true);
         return;
     }
-    if (sc.engine.audioOnly()) {  // a sound-only .webm: nothing to show, so it is not a picture
+    if (eng->audioOnly()) {  // a sound-only .webm: nothing to show, so it is not a picture
         PIXELVR_LOG_WARN("Picture: clip on screen %d has no video (audio only)", slot + 1);
         stopPictureClip(slot, true);
         sc.picLoaded = sc.pic != nullptr;
@@ -433,18 +429,18 @@ void App::pictureClipOpened(int slot) {
         renderer_.setScreenTitle(slot, "Cannot open clip: no picture in it", 8.0f, true);
         return;
     }
-    sc.engine.setVolume(sc.volume);  // the screen's own volume / mute, as a video's audio
-    sc.engine.setMuted(true);        // (silent until its first frame is on the screen)
-    sc.engine.setPaused(false);      // it plays like a GIF, also while the slideshow is paused
-    renderer_.setPixelAspect(slot, sc.engine.pixelAspect());
-    sc.picClipDuration = sc.engine.duration();
+    eng->setVolume(sc.volume);  // the screen's own volume / mute, as a video's audio
+    eng->setMuted(true);        // (silent until its first frame is on the screen)
+    eng->setPaused(false);      // it plays like a GIF, also while the slideshow is paused
+    renderer_.setPixelAspect(slot, eng->pixelAspect());
+    sc.picClipDuration = eng->duration();
     sc.show.onClipLoaded(sc.picClipDuration);
     sc.picName = pictureDisplayName(sc.path);
     sc.pic.reset();
     sc.picNext.reset();
     sc.picNextPath.clear();
     PIXELVR_LOG_INFO("Picture: clip %s on screen %d (%dx%d, %.1f s)",
-                     log::shown(VaultManager::forLog(sc.path)).c_str(), slot + 1, sc.engine.width(), sc.engine.height(),
+                     log::shown(VaultManager::forLog(sc.path)).c_str(), slot + 1, eng->width(), eng->height(),
                      sc.picClipDuration);
     const double openedMs =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - sc.picShownAt).count();
@@ -455,7 +451,8 @@ void App::pictureClipOpened(int slot) {
 
 void App::pictureClipFailed(int slot, bool network) {
     ScreenState& sc = screens_[slot];
-    const std::string why = sc.engine.lastError();
+    MediaEngine* eng = sc.clip.lastEngine();
+    const std::string why = eng != nullptr ? eng->lastError() : std::string();
     const bool hadFrame = sc.picClipReady;  // (a clip that failed after its first frame keeps that frame)
     stopPictureClip(slot, true);  // (an engine that decoded nothing still goes; a held frame stays)
     sc.picClip = false;
@@ -576,7 +573,7 @@ void App::updatePictures(float dt) {
         ScreenState& sc = screens_[slot];
         // (An abandoned video open on the same engine is joined by pollMediaOpens first: the engine is
         // still its thread's until then. This screen's slide then starts on the next frame.)
-        if (!sc.picClipAbandoned || sc.openAbandoned || !reapPictureClipOpen(slot, nullptr)) continue;
+        if (!sc.clip.abandoned() || sc.openAbandoned || !reapPictureClipOpen(slot, nullptr)) continue;
         startPendingPictureClip(slot);
     }
 #endif
@@ -616,7 +613,7 @@ void App::updatePictures(float dt) {
         pumpPictureSteps(slot);      // (presses during a load were queued, not dropped)
 #ifdef PIXELVR_HAVE_MEDIA
         // A clip's open() finishing.
-        if (sc.picClipOpening) {
+        if (sc.clip.opening()) {
             bool ok = false;
             if (!reapPictureClipOpen(slot, &ok)) {
                 const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -628,23 +625,31 @@ void App::updatePictures(float dt) {
                 }
                 continue;
             }
-            if (ok) pictureClipOpened(slot);
-            else pictureClipFailed(slot, isRemotePath(sc.path));
+            if (ok) {
+                pictureClipOpened(slot);
+            } else if (sc.picClip) {
+                // (A clip that was stepped away from / closed while its open ran is reaped as "no"; that
+                // is not a failure of the slide now on show, so only a clip still wanted reports one.)
+                pictureClipFailed(slot, isRemotePath(sc.path));
+            }
             if (!sc.picture) continue;
         }
         if (sc.picClip) {
-            // .webm clip: play it on the video engine; the slideshow's own timing stays in the controller.
+            // .webm clip: play it on the clip's own engine; the slideshow's own timing stays in the
+            // controller. (Nothing here opens, closes or joins an engine: see clip_engine.hpp.)
+            MediaEngine* eng = sc.clip.engine();
+            if (eng == nullptr) continue;  // (its engine is on its way to the reaper)
             auto pumpFrame = [&]() -> bool {
-                if (sc.engine.needsFrameRelease()) {
+                if (eng->needsFrameRelease()) {
                     renderer_.releaseVideoFrame(slot, true);  // seeking: keep the picture up
-                    sc.engine.confirmFrameRelease();
+                    eng->confirmFrameRelease();
                 }
-                if (sc.engine.drmActive()) {
-                    if (sc.engine.latestDrmFrame(sc.drmFrame)) {
+                if (eng->drmActive()) {
+                    if (eng->latestDrmFrame(sc.drmFrame)) {
                         renderer_.updateVideoDmabuf(sc.drmFrame, slot);
                         return true;
                     }
-                } else if (sc.engine.latestFrame(sc.frame)) {
+                } else if (eng->latestFrame(sc.frame)) {
                     renderer_.updateVideoTexture(sc.frame.width, sc.frame.height, sc.frame.y.data(), sc.frame.uv.data(),
                                                  sc.frame.colorspace, sc.frame.fullRange, slot);
                     return true;
@@ -655,13 +660,13 @@ void App::updatePictures(float dt) {
                 // The clip's first frame: from now on the screen shows video (the still underneath goes).
                 const bool got = pumpFrame();
                 if (!got) {
-                    if (sc.engine.decoderFailed() || sc.engine.eof()) {  // no picture will come (nothing decoded)
+                    if (eng->decoderFailed() || eng->eof()) {  // no picture will come (nothing decoded)
                         pictureClipFailed(slot, isRemotePath(sc.path));
                         continue;
                     }
                     if (playbackPausedForAbsence_.load(std::memory_order_relaxed)) {
-                        sc.engine.setMuted(true);
-                        if (!sc.engine.paused()) sc.engine.setPaused(true);
+                        eng->setMuted(true);
+                        if (!eng->paused()) eng->setPaused(true);
                         continue;  // (the first frame comes when the headset is worn again)
                     }
                     const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -682,11 +687,11 @@ void App::updatePictures(float dt) {
                 // Like an animated GIF, the clip keeps playing while the slideshow is paused; it is only
                 // silent then (a paused picture screen plays no sound). Its audio follows the screen's
                 // mute / volume from now on.
-                sc.engine.setMuted(sc.muted || !sc.show.playing() ||
-                                   playbackPausedForAbsence_.load(std::memory_order_relaxed));
+                eng->setMuted(sc.muted || !sc.show.playing() ||
+                              playbackPausedForAbsence_.load(std::memory_order_relaxed));
                 renderer_.setScreenTitle(slot, std::string(), 0.0f);
-                const int cw = sc.engine.width(), ch = sc.engine.height();
-                const float aspect = ch > 0 ? sc.engine.pixelAspect() * static_cast<float>(cw) / static_cast<float>(ch)
+                const int cw = eng->width(), ch = eng->height();
+                const float aspect = ch > 0 ? eng->pixelAspect() * static_cast<float>(cw) / static_cast<float>(ch)
                                             : sc.picAspect;
                 if (std::fabs(aspect - sc.picAspect) > 0.002f) {
                     sc.picAspect = aspect;
@@ -697,21 +702,21 @@ void App::updatePictures(float dt) {
                 // A decoder that gives up mid-clip never sets eof (it waits for a seek): without this
                 // the last frame would stay up and the slideshow would never move on. A corrupt file
                 // is not a network error, so a running slideshow skips it instead of pausing the share.
-                if (!sc.engine.eof() && sc.engine.decoderFailed()) {
+                if (!eng->eof() && eng->decoderFailed()) {
                     pictureClipFailed(slot, false);
                     continue;
                 }
             }
             // The headset is off (pause-on-removal): the clip holds with the slideshow until it is back.
             if (playbackPausedForAbsence_.load(std::memory_order_relaxed)) {
-                sc.engine.setMuted(true);
-                if (!sc.engine.paused()) sc.engine.setPaused(true);
+                eng->setMuted(true);
+                if (!eng->paused()) eng->setPaused(true);
                 continue;
             }
             // Its end: an animated-GIF-like "play once, then next" when the slideshow runs, else a loop
             // (exactly what a GIF does: a paused slideshow keeps it animating but never advances). The
             // clip is never held paused; only its sound is off while the slideshow is paused.
-            const bool eof = sc.engine.eof();
+            const bool eof = eng->eof();
             if (eof && !sc.picClipEofSeen) {
                 sc.picClipEofSeen = true;
                 const SlideshowController::ClipEndAction end = sc.show.onClipEnded();
@@ -719,7 +724,7 @@ void App::updatePictures(float dt) {
                     startPictureLoad(slot);
                     continue;
                 }
-                if (end.restart) sc.engine.seek(0.0);  // (eof clears once the seek is applied)
+                if (end.restart) eng->seek(0.0);  // (eof clears once the seek is applied)
             } else if (!eof) {
                 sc.picClipEofSeen = false;
             }
@@ -870,6 +875,10 @@ void App::updateFilmstrip(int slot) {
             }
             if (entry != nullptr) {
                 thumbnailCache_.requestRemote(path, entry->size, entry->mtime, /*highPriority=*/true);
+            } else if (const auto key = folderPlayThumbKeys_.find(path); key != folderPlayThumbKeys_.end()) {
+                // A folder played from its own card inside a share: the browser lists the parent, so
+                // the listing from Play Folder is the size / date this item's thumbnail is keyed by.
+                thumbnailCache_.requestRemote(path, key->second.first, key->second.second, /*highPriority=*/true);
             } else {
                 // No listing data: never start an unkeyed network read, but keep a thumbnail this cell
                 // already has (e.g. the browser was closed meanwhile).
@@ -1000,6 +1009,124 @@ void App::playFolder(const std::string& path) {
     }
 }
 
+// ---- Play Folder on a FOLDER card (docs/PICTURE_VIEWER.md 10.1) -----------------------------------
+// The folder's own listing is read on a worker (a share's is a network round trip, a vault folder's
+// names are decrypted there), then the first playable item of its group starts: pictures & clips as the
+// slideshow, flat videos as the playlist. A folder with both asks which one (the question's rows are
+// "Play Pictures & Clips" / "Play Videos"). Nothing is listed on the frame thread.
+
+void App::playFolderCard(const std::string& dir) {
+    if (dir.empty()) return;
+    if (folderPlayJob_) folderPlayJob_->cancelled.store(true);
+    auto job = std::make_shared<FolderPlayJob>();
+    job->dir = dir;
+    folderPlayJob_ = job;
+    const int sortMode = browser_.sortMode();
+    const bool sortRev = browser_.sortReversed();
+    const bool remote = isRemotePath(dir);
+    // (No name in the notice: the folder may be one of the vault's.)
+    showNotice(remote ? "Looking in the folder on the share..." : "Looking in the folder...", false, false, 3.0);
+    std::thread([job, dir, sortMode, sortRev, remote] {
+        std::vector<FolderMediaEntry> entries;
+        std::string err;
+        bool ok = true;
+#ifdef PIXELVR_HAVE_MEDIA
+        if (remote) {
+            std::vector<RemoteEntry> rows;
+            ok = listRemoteFolder(dir, rows, err);
+            if (ok && !job->cancelled.load()) {
+                std::string base = dir;
+                while (base.size() > 1 && base.back() == '/') base.pop_back();
+                for (const RemoteEntry& r : rows) {
+                    if (r.name.empty() || r.name[0] == '.' || r.hidden || r.dir) continue;
+                    FolderMediaEntry e;
+                    e.path = base + "/" + r.name;
+                    e.name = r.name;
+                    e.size = static_cast<long long>(r.size);
+                    e.mtime = r.mtime;
+                    entries.push_back(std::move(e));
+                }
+            }
+        } else
+#endif
+        {
+            if (VaultManager::isPrivatePath(dir) && !VaultManager::instance().isUnlocked()) ok = false;
+            else ok = scanLocalFolderMedia(dir, entries, err);
+        }
+        if (job->cancelled.load(std::memory_order_acquire)) return;
+        if (ok) {
+            FolderPlayGroups groups = folderPlayGroups(entries, sortMode, sortRev);  // (copied: kept below)
+            job->pictures = std::move(groups.pictures);
+            job->videos = std::move(groups.videos);
+            job->entries = std::move(entries);  // (a share's size / date: the filmstrip's network key)
+        }
+        job->failed = !ok;
+        job->done.store(true, std::memory_order_release);
+    }).detach();
+}
+
+void App::startFolderVideos(const std::vector<std::string>& videos) {
+    if (videos.empty()) return;
+    pendingPlayFolderPath_ = videos.front();
+    pendingPlayFolderList_ = videos;
+    playFromBrowser(videos.front());  // (the screen picker, the VR question, and the playlist flag come with it)
+}
+
+void App::pollFolderPlay() {
+    if (!folderPlayJob_ || !folderPlayJob_->finished()) return;
+    std::shared_ptr<FolderPlayJob> job = std::move(folderPlayJob_);
+    folderPlayJob_.reset();
+    if (job->cancelled.load(std::memory_order_acquire)) return;
+    const bool privateDir = VaultManager::isPrivatePath(job->dir);
+    if (privateDir && !VaultManager::instance().isUnlocked()) return;  // (locked while it was listed)
+    if (job->failed) {
+        PIXELVR_LOG_WARN("Play Folder: the folder could not be listed");
+        showNotice("Cannot open this folder", true);
+        return;
+    }
+    // The slideshow's filmstrip starts its network thumbnails only with the size and date from a
+    // listing. For a folder played from its own card the browser is showing the parent, so keep this
+    // folder's listing keys for the strip (a local folder needs none: the cache stats those itself).
+    folderPlayThumbKeys_.clear();
+    if (isRemotePath(job->dir)) {
+        for (const FolderMediaEntry& e : job->entries) {
+            folderPlayThumbKeys_.emplace(e.path, std::make_pair(e.size, e.mtime));
+        }
+    }
+    FolderPlayGroups groups;
+    groups.pictures = job->pictures;
+    groups.videos = job->videos;
+    const FolderPlayChoice choice = folderPlayChoice(groups);
+    PIXELVR_LOG_INFO("Play Folder: the folder has %d pictures & clips, %d videos",
+                     static_cast<int>(job->pictures.size()), static_cast<int>(job->videos.size()));
+    switch (choice) {
+        case FolderPlayChoice::Nothing:
+            showNotice("Nothing to play in this folder", true);
+            return;
+        case FolderPlayChoice::Videos:  // videos only: the playlist, from the first one
+            startFolderVideos(job->videos);
+            return;
+        case FolderPlayChoice::Pictures: {  // pictures / clips only: the slideshow, playing
+            const std::vector<std::string> list = job->pictures;
+            openPicture(list.front(), -1, /*startPlaying=*/true, &list);
+            return;
+        }
+        case FolderPlayChoice::AskBoth:
+            break;
+    }
+    // Both: ask. (The rows name the two groups; the folder itself is the subtitle.)
+    folderPlayDir_ = job->dir;
+    folderPlayPictures_ = std::move(job->pictures);
+    folderPlayVideos_ = std::move(job->videos);
+    actionMenu_.visible = true;
+    actionMenu_.page = menupage::FolderPlay;
+    actionMenu_.title = "Play Folder";
+    actionMenu_.subtitle = privateDir ? std::string() : std::filesystem::path(job->dir).filename().string();
+    actionMenu_.options = {"Play Pictures & Clips", "Play Videos", "Cancel"};
+    actionMenu_.selectedOption = 0;
+    menuStack_.clear();
+}
+
 void App::pictureDock(int slot, bool selected) {
     if (!selected) return;
     const ScreenState& sc = screens_[slot];
@@ -1015,7 +1142,9 @@ void App::pictureDock(int slot, bool selected) {
 #ifdef PIXELVR_HAVE_MEDIA
         } else if (sc.picClip) {
             // A .webm clip: the picture dock stays, with the clip's details (no track picker, no timeline).
-            std::snprintf(buf, sizeof(buf), "%d x %d", sc.engine.width(), sc.engine.height());
+            const MediaEngine* eng = sc.clip.engine();
+            std::snprintf(buf, sizeof(buf), "%d x %d", eng != nullptr ? eng->width() : 0,
+                          eng != nullptr ? eng->height() : 0);
             d.info = buf;
             if (sc.picClipDuration > 0.0) {
                 std::snprintf(buf, sizeof(buf), "  \xC2\xB7  CLIP %.1f s", sc.picClipDuration);

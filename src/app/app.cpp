@@ -30,6 +30,7 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -209,13 +210,9 @@ App::~App() {
 #ifdef PIXELVR_HAVE_MEDIA
     for (int slot = 0; slot < VulkanRenderer::kMaxVideoSlots; ++slot) {
         cancelPendingOpen(slot, true);  // exit: wait for the thread (the engine goes away next)
-        ScreenState& sc = screens_[slot];
-        if (sc.picClipThread.joinable()) {  // a slideshow clip's open (app_picture.cpp)
-            sc.engine.abortOpen();
-            sc.picClipThread.join();
-            sc.engine.close();
-        }
+        screens_[slot].clip.shutdown();  // a slideshow clip's own engine (app_picture.cpp)
     }
+    clipEngineReaper().drain();  // the clip engines retired on the way out are closed before the exit
 #endif
     plugins_.shutdownAll();  // plugins stop their devices before anything else goes away
     watchdogRunning_.store(false);
@@ -245,6 +242,12 @@ void App::watchdogLoop() {
         const bool xrPresent = xr_.userPresent();
         const bool userPresent = vrPresent && xrPresent;
 
+        // Nobody wears the headset: no frames are expected (the runtime may withhold them until it is
+        // worn again, which is exactly when this frame loop stops beating). That is not a stall, so the
+        // stall watchdog is idle until someone is present again. (This thread keeps running then, which
+        // the frame loop itself could not promise.)
+        stallWatchdog_.setIdle(!userPresent);
+
         const bool isAbsent = !userPresent || heartbeatStalled;
 
         // The lock that a running vault move held back: due once the move is over and nobody is back.
@@ -267,7 +270,7 @@ void App::watchdogLoop() {
                     for (int slot = 0; slot < VulkanRenderer::kMaxVideoSlots; ++slot) {
                         if (screenKind_[slot].load(std::memory_order_acquire) == 3) {
 #ifdef PIXELVR_HAVE_MEDIA
-                            screens_[slot].engine.setPaused(false);
+                            screens_[slot].clip.setPausedAnyThread(false);  // (the clip's own engine)
 #endif
                         }
                     }
@@ -290,9 +293,13 @@ void App::watchdogLoop() {
                         const int kind = screenKind_[slot].load(std::memory_order_acquire);
                         if (kind == 2) {
                             webHosts_[slot].pauseMedia(pauseLivestreams_.load(std::memory_order_relaxed));
-                        } else if (kind == 1 || kind == 3) {
+                        } else if (kind == 1) {
 #ifdef PIXELVR_HAVE_MEDIA
                             screens_[slot].engine.setPaused(true);
+#endif
+                        } else if (kind == 3) {
+#ifdef PIXELVR_HAVE_MEDIA
+                            screens_[slot].clip.setPausedAnyThread(true);  // a slideshow clip's own engine
 #endif
                         }
                     }
@@ -443,10 +450,9 @@ void App::loadMedia(const std::string& path, int slot, bool fromQueue) {
         // A picture screen gives way to this file (a .webm slide's open still inside its engine does
         // first: a network call cannot be interrupted, so this load waits for it like a deferred open).
         ScreenState& pic = screens_[slot];
-        if (pic.picClipOpening || pic.picClipAbandoned) {
+        if (pic.clip.busy()) {
             if (!reapPictureClipOpen(slot, nullptr)) {
-                pic.engine.abortOpen();
-                pic.picClipAbandoned = true;
+                pic.clip.stop();  // (an abandoned open is reaped when it returns)
                 if (pic.picture) closePicture(slot);
                 pic.hasDeferredLoad = true;
                 pic.deferredAfterClipOpen = true;
@@ -547,7 +553,7 @@ void App::loadMedia(const std::string& path, int slot, bool fromQueue) {
     }
     if (path == pendingPlayFolderPath_) {  // the file the browser's "Play Folder" was chosen on
         sc.videoPlaylist = true;
-        pendingPlayFolderPath_.clear();
+        pendingPlayFolderPath_.clear(); pendingPlayFolderList_.clear();
         filmstripSlot_ = -1;  // a new playlist: the strip's window starts again
     }
     pluginNamePath_[slot].clear();  // re-read the reported name (a vault file may have been renamed)
@@ -639,7 +645,13 @@ void App::loadMedia(const std::string& path, int slot, bool fromQueue) {
     sc.openState.store(0, std::memory_order_release);
     sc.engine.resetAbort();
     sc.openThreadDone.store(false, std::memory_order_release);
-    sc.openThread = std::thread([&sc, path] {
+    // A picture screen's clip engine that was just retired is closed on the reaper: the video's decoder
+    // waits for that close on this open's own thread (never the frame thread), so the single hardware
+    // decoder session is free again before it opens. (The clip session gives video loads the same
+    // promise its next clip's worker would wait on.)
+    const std::shared_future<void> previousClipClose = sc.clip.previousClose();
+    sc.openThread = std::thread([&sc, path, previousClipClose] {
+        if (previousClipClose.valid()) previousClipClose.wait_for(std::chrono::milliseconds(8000));
         const bool ok = sc.engine.open(path);
         sc.openState.store(ok ? 1 : 2, std::memory_order_release);
         sc.openThreadDone.store(true, std::memory_order_release);
@@ -671,6 +683,10 @@ void App::pollMediaOpens(std::chrono::steady_clock::time_point now) {
                     startingDeferredLoad_ = true;
                     loadMedia(next, slot, fromQueue);
                     startingDeferredLoad_ = false;
+                } else if (startPendingPictureClip(slot)) {
+                    // A clip slide was put off because this video open still owned the engine (a picture
+                    // replaced a video that was still opening): with it reaped, the slide starts now.
+                    // (Without this a .webm slide of such a screen would wait for a next press.)
                 }
             } else if (sc.hasDeferredLoad) {
                 const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - sc.openStartedAt).count();
@@ -679,9 +695,9 @@ void App::pollMediaOpens(std::chrono::steady_clock::time_point now) {
             }
             continue;
         }
-        if (sc.picClipAbandoned) {
-            // A .webm slide's open that was cancelled is still inside the engine: a waiting load starts
-            // once it is back (the same engine cannot open twice).
+        if (sc.clip.abandoned()) {
+            // A .webm slide's open that was cancelled is still inside its engine: a waiting load starts
+            // once it is back.
             if (!reapPictureClipOpen(slot, nullptr)) {
                 if (sc.opening && sc.hasDeferredLoad) {
                     const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - sc.openStartedAt).count();
@@ -1194,9 +1210,15 @@ void App::updateStats() {
     using clock = std::chrono::steady_clock;
     const auto now = clock::now();
     ++statsFrameAccum_;
+    // A picture screen's clip decodes on its own engine; the video engine there is idle. While an open
+    // thread owns an engine (a clip's or an abandoned video open's), its counters are not read at all.
+    const MediaEngine* statsEngine =
+        clipEngineOpening(cur())
+            ? nullptr
+            : ((cur().picture && cur().clip.engine() != nullptr) ? cur().clip.engine() : &cur().engine);
     if (lastStatsUpdate_.time_since_epoch().count() == 0) {
         lastStatsUpdate_ = now;
-        statsLastDecoded_ = cur().engine.decodedFrames();
+        statsLastDecoded_ = statsEngine != nullptr ? statsEngine->decodedFrames() : 0;
         return;
     }
     const double elapsed =
@@ -1206,7 +1228,7 @@ void App::updateStats() {
     }
 
     const double fps = statsFrameAccum_ / elapsed;
-    const uint64_t dec = cur().engine.decodedFrames();
+    const uint64_t dec = statsEngine != nullptr ? statsEngine->decodedFrames() : 0;
     if (dec >= statsLastDecoded_) {
         const double decFps =
             static_cast<double>(dec - statsLastDecoded_) / elapsed;
@@ -1296,12 +1318,14 @@ void App::updateStats() {
             statsLines_.emplace_back(buf);
         }
     } else if (cur().open && !clipEngineOpening(cur())) {
-        std::snprintf(buf, sizeof(buf), "Video %dx%d  %s", cur().engine.width(),
-                      cur().engine.height(), cur().engine.codecName().c_str());
-        statsLines_.emplace_back(buf);
-        std::snprintf(buf, sizeof(buf), "Decode %.1f / %.2f fps", decFpsEma_,
-                      cur().engine.frameRate());
-        statsLines_.emplace_back(buf);
+        // (A picture screen's clip is on its own engine; the video engine there is idle.)
+        const MediaEngine* eng = cur().picture ? cur().clip.engine() : &cur().engine;
+        if (eng != nullptr) {
+            std::snprintf(buf, sizeof(buf), "Video %dx%d  %s", eng->width(), eng->height(), eng->codecName().c_str());
+            statsLines_.emplace_back(buf);
+            std::snprintf(buf, sizeof(buf), "Decode %.1f / %.2f fps", decFpsEma_, eng->frameRate());
+            statsLines_.emplace_back(buf);
+        }
     }
     if (cpuPct >= 0.0f) {
         std::snprintf(buf, sizeof(buf), "CPU %.0f%%", cpuPct);
@@ -1525,17 +1549,19 @@ std::string App::powerStateRow(double renderFps) {
             if (!sc.web) ++count;
             const char* proj = sc.projection == 1 ? "360" : sc.projection == 2 ? "180" : "flat";
             const char* st = sc.stereo == 1 ? "sbs" : sc.stereo == 2 ? "tb" : "mono";
-            const char* state = sc.stalled         ? "stalled"
-                                : sc.engine.eof()    ? "end"
-                                : sc.engine.paused() ? "pause"
-                                                     : "play";
-            std::string codec = sc.engine.codecName();
-            if (sc.engine.audioOnly()) {
+            // (A picture screen's clip is on its own engine; the video engine there is idle.)
+            const MediaEngine* eng = (sc.picture && sc.clip.engine() != nullptr) ? sc.clip.engine() : &sc.engine;
+            const char* state = sc.stalled          ? "stalled"
+                                : eng->eof()        ? "end"
+                                : eng->paused()     ? "pause"
+                                                    : "play";
+            std::string codec = eng->codecName();
+            if (eng->audioOnly()) {
                 std::snprintf(buf, sizeof(buf), "audio %s %s", codec.c_str(), state);
             } else {
-                std::snprintf(buf, sizeof(buf), "%s %dx%d@%.2f %s %s%s %s", codec.c_str(), sc.engine.width(),
-                              sc.engine.height(), sc.engine.frameRate(), proj, st,
-                              sc.engine.drmActive() ? " zerocopy" : "", state);
+                std::snprintf(buf, sizeof(buf), "%s %dx%d@%.2f %s %s%s %s", codec.c_str(), eng->width(),
+                              eng->height(), eng->frameRate(), proj, st,
+                              eng->drmActive() ? " zerocopy" : "", state);
             }
             s = (sc.web ? s + " " : std::string()) + buf;
         }
@@ -1946,6 +1972,13 @@ void App::noteFolderVideos(int slot, const std::string& path) {
     if (std::find(sc.folderVideos.begin(), sc.folderVideos.end(), path) != sc.folderVideos.end()) return;
     sc.folderVideos.clear();
     if (path.empty() || isHttpUrl(path) || path == kWebPath || plexLoading_ || sc.webSuspended) return;
+    // Play Folder on a folder card listed that folder on a worker (its videos can be a share's, which
+    // the browser is not showing): that very list is the playlist.
+    if (!pendingPlayFolderList_.empty() && path == pendingPlayFolderPath_) {
+        sc.folderVideos = pendingPlayFolderList_;
+        pendingPlayFolderList_.clear();
+        return;
+    }
     // As the file browser lists the folder (its sort order; network shares and the vault too), else a
     // local folder from the disk in that same order (never the vault: its file names say nothing).
     sc.folderVideos = collectFolderMedia(path, FolderMediaKind::Videos, browser_);
@@ -2455,7 +2488,14 @@ void App::performVaultLock() {
     VaultManager::instance().lock();
     pictureForgetPrivate();  // no turned vault picture is remembered
     renderer_.setVaultUnlocked(false);
-    pendingPlayFolderPath_.clear();  // (a "Play Folder" waiting for a screen is over too)
+    pendingPlayFolderPath_.clear(); pendingPlayFolderList_.clear();  // (a "Play Folder" waiting for a screen is over too)
+    if (folderPlayJob_) {  // (a folder being listed for Play Folder: its listing may hold vault names)
+        folderPlayJob_->cancelled.store(true);
+        folderPlayJob_.reset();
+    }
+    folderPlayDir_.clear();
+    folderPlayPictures_.clear();
+    folderPlayVideos_.clear();
     actionMenu_.visible = false;
     renderer_.setActionMenu({});
 
@@ -2638,7 +2678,7 @@ void App::closeHub() {
 #endif
     settings_.close();
     downloadsWindow_ = false;
-    pendingPlayFolderPath_.clear();  // (its "play where?" picker goes with the hub)
+    pendingPlayFolderPath_.clear(); pendingPlayFolderList_.clear();  // (its "play where?" picker goes with the hub)
     actionMenu_.visible = false;
     smbModal_.active = false;
     smbModal_.editingField = SmbModalState::Field::None;
@@ -3878,10 +3918,12 @@ void App::updatePlugins() {
         else if (sc.path.find("://") != std::string::npos) s.source = "http";
         else s.source = "local";
         s.isPrivate = encrypted || VaultManager::isPrivatePath(sc.path);
-        s.duration = sc.engine.duration();
-        s.position = sc.engine.position();
-        s.playing = !sc.engine.paused() && !sc.engine.eof();
-        s.ended = sc.engine.eof();
+        // A picture screen's slideshow clip is on its own engine; the video engine there is idle.
+        const MediaEngine& e = (sc.picture && sc.clip.engine() != nullptr) ? *sc.clip.engine() : sc.engine;
+        s.duration = e.duration();
+        s.position = e.position();
+        s.playing = !e.paused() && !e.eof();
+        s.ended = e.eof();
         s.scrubbing = (slot == selectedScreen_) && pluginScrubbing_;
         s.projection = sc.projection;
         s.stereo = sc.stereo;
@@ -3989,7 +4031,9 @@ bool App::applyFormat(int projection, int stereo) {
 #ifdef PIXELVR_HAVE_MEDIA
         if (projection != 0) {  // immersive plays alone
             for (int i = 1; i < VulkanRenderer::kMaxVideoSlots; ++i) {
-                if (screens_[i].open) screens_[i].engine.setPaused(true);
+                if (!screens_[i].open) continue;
+                if (screens_[i].picture) screens_[i].clip.setPausedAnyThread(true);  // (a slide's own engine)
+                else screens_[i].engine.setPaused(true);
             }
         }
 #endif
@@ -4241,12 +4285,12 @@ bool App::looksImmersive(const std::string& path) {
 
 void App::playFromBrowser(const std::string& path) {
     if (refuseUnfinishedDownload(path)) {  // (before a screen picker or VR question)
-        pendingPlayFolderPath_.clear();    // (refused: no playlist is waiting for this file)
+        pendingPlayFolderPath_.clear(); pendingPlayFolderList_.clear();    // (refused: no playlist is waiting for this file)
         return;
     }
     if (path != pendingPlayFolderPath_) {
         // A file opened on its own is not part of a "Play Folder" playlist (any screen's old one ends).
-        pendingPlayFolderPath_.clear();
+        pendingPlayFolderPath_.clear(); pendingPlayFolderList_.clear();
         for (ScreenState& s : screens_) s.videoPlaylist = false;
     }
     // With several screens available and something already playing, ask where.
@@ -4714,7 +4758,13 @@ bool App::menuBack() {
         return true;
     }
     if (actionMenu_.page == menupage::ScreenPicker) {
-        pendingPlayFolderPath_.clear();  // one step back from "play where?": no screen chosen
+        pendingPlayFolderPath_.clear(); pendingPlayFolderList_.clear();  // one step back from "play where?": no screen chosen
+    }
+    if (actionMenu_.page == menupage::FolderPlay) {
+        // ("Which group?" B'd away: the folder's listing goes with it.)
+        folderPlayDir_.clear();
+        folderPlayPictures_.clear();
+        folderPlayVideos_.clear();
     }
     if (!restoreMenuParent(actionMenu_.page)) actionMenu_.visible = false;  // a root page closes
     return true;
@@ -5469,13 +5519,17 @@ void App::openActionMenu() {
     } else if (isPluginFile) {
         actionMenu_.options.push_back("Install Plugin");
     }
-    // "Play Folder" (docs/PICTURE_VIEWER.md): every picture / GIF / .webm of this folder in the
+    // "Play Folder" (docs/PICTURE_VIEWER.md 10.1): every picture / GIF / .webm of this folder in the
     // slideshow, or every flat video of the folder as a playlist. A 180 / 360 video plays alone, so it
-    // is not offered one.
+    // is not offered one. A FOLDER card has it too (its own contents, seen from its parent): local, in
+    // the vault and inside a share (a workgroup / server / share row is no folder card). What is in it
+    // is read on a worker once it is chosen; "nothing in it" then says so.
     {
-        const FolderPlayKind playKind = fe->isDir || fe->isNetwork ? FolderPlayKind::None : folderPlayKind(fe->label);
-        if (playKind != FolderPlayKind::None &&
-            (playKind != FolderPlayKind::Videos || !looksImmersive(fe->path))) {
+        const bool folderCard = fe->isDir && !fe->isBack && !fe->path.empty() &&
+                                (fe->inShare || !isRemotePath(fe->path));
+        const FolderPlayKind playKind = (fe->isDir || fe->isNetwork) ? FolderPlayKind::None : folderPlayKind(fe->label);
+        if (folderCard || (playKind != FolderPlayKind::None &&
+                           (playKind != FolderPlayKind::Videos || !looksImmersive(fe->path)))) {
             actionMenu_.options.push_back("Play Folder");
         }
     }
@@ -6167,6 +6221,9 @@ int App::run() {
         std::memory_order_relaxed);
     watchdogRunning_.store(true);
     watchdogThread_ = std::thread(&App::watchdogLoop, this);
+    // The frame loop's own stack when it freezes (docs/PICTURE_VIEWER.md 10.5): a hang in a decoder
+    // close or a driver ioctl that no other thread can look at. Silent while frames come.
+    stallWatchdog_.start();
     playbackMemory_.load();
     if (!benchScriptPath_.empty() && !startBench()) {
         exitRequested_ = true;  // fall through to the normal shutdown below
@@ -6181,7 +6238,11 @@ int App::run() {
         if (!xr_.pollEvents(exitRequested_) || exitRequested_) {
             break;
         }
-        // No frames run without a session: plugins still learn it lost focus.
+        // No frames run without a session: plugins still learn it lost focus, and the stall watchdog
+        // must not call a frame loop that is not running "stalled". (A headset that is off *with* a
+        // running session is idled by the other watchdog thread: this loop may be the very thing the
+        // runtime has stopped then, so it cannot report its own absence.)
+        stallWatchdog_.setIdle(!xr_.sessionRunning());
         if (!xr_.sessionRunning()) updatePlugins();
 
         if (xr_.sessionRunning()) {
@@ -6193,6 +6254,7 @@ int App::run() {
                 std::chrono::duration_cast<std::chrono::milliseconds>(
                     now.time_since_epoch()).count(),
                 std::memory_order_relaxed);
+            stallWatchdog_.beat();
             // Compute frame delta-time for continuous seek (F4).
             float dt = 0.0f;
             if (lastFrameTime_.time_since_epoch().count() > 0) {
@@ -6201,6 +6263,7 @@ int App::run() {
             }
             lastFrameTime_ = now;
 
+            pollFolderPlay();  // ("Play Folder" on a folder card: its listing came back from the worker)
 #ifdef PIXELVR_HAVE_MEDIA
             pollMediaOpens(now);
             updatePictures(dt);
@@ -7176,8 +7239,13 @@ int App::run() {
                     continue;
                 }
                 if (sc.webSuspended && updatePlexPlayback(slot)) continue;
-                sc.engine.setMuted(mute);
-                sc.engine.setVolume(sc.volume);
+                // A picture screen's sound is its slideshow clip's, on the clip's own engine (a video
+                // engine on a picture screen is idle); anything else is the screen's video engine.
+                MediaEngine* sound = sc.picture ? sc.clip.engine() : &sc.engine;
+                if (sound != nullptr) {
+                    sound->setMuted(mute);
+                    sound->setVolume(sc.volume);
+                }
                 // Music: the next track when one ends. (A picture screen is never a music queue, and
                 // while its clip's open runs, the engine's audioOnly is not read: see clipEngineOpening.)
                 if (!sc.picture && sc.engine.audioOnly() && sc.engine.eof() && !sc.queue.empty()) {
@@ -8402,10 +8470,10 @@ int App::run() {
                 if (!confirmYes_ &&
                     (actionMenu_.page == menupage::DownloadJob ? !dlWin :
                     ((!browser_.isOpen() && actionMenu_.page != menupage::Format && actionMenu_.page != menupage::Arrange && actionMenu_.page != menupage::Chromium &&
-                      actionMenu_.page != menupage::Tracks) ||
+                      actionMenu_.page != menupage::Tracks && actionMenu_.page != menupage::FolderPlay) ||
                      downloadsWindow_ || settings_.isOpen()))) {
                     if (actionMenu_.page == menupage::ScreenPicker) {
-                        pendingPlayFolderPath_.clear();  // the browser went away under "play where?"
+                        pendingPlayFolderPath_.clear(); pendingPlayFolderList_.clear();  // the browser went away under "play where?"
                     }
                     actionMenu_.visible = false;
                 } else {
@@ -8484,6 +8552,8 @@ int App::run() {
                                         actionMenu_.visible = false;
                                         if (!fe || fe->path != pendingActionPath_) {
                                             showNotice("The folder changed meanwhile: choose it again", true);
+                                        } else if (fe->isDir) {
+                                            playFolderCard(fe->path);  // (the folder's own contents, read on a worker)
                                         } else {
                                             playFolder(fe->path);
                                         }
@@ -8707,6 +8777,23 @@ int App::run() {
                                     } else if (opt == "Cancel") {
                                         actionMenu_.visible = false;
                                     }
+                                } else if (actionMenu_.page == menupage::FolderPlay) {
+                                    // Play Folder on a folder that has pictures & clips AND videos: which
+                                    // group to play (docs/PICTURE_VIEWER.md 10.1). Nothing to cancel back
+                                    // to: the browser's Options were closed before the listing ran.
+                                    actionMenu_.visible = false;
+                                    const std::string dir = folderPlayDir_;
+                                    std::vector<std::string> pictures = std::move(folderPlayPictures_);
+                                    std::vector<std::string> videos = std::move(folderPlayVideos_);
+                                    folderPlayDir_.clear();
+                                    folderPlayPictures_.clear();
+                                    folderPlayVideos_.clear();
+                                    if (opt.rfind("Play Pictures", 0) == 0) {
+                                        if (!pictures.empty()) openPicture(pictures.front(), -1, /*startPlaying=*/true, &pictures);
+                                    } else if (opt == "Play Videos") {
+                                        startFolderVideos(videos);
+                                    }
+                                    (void)dir;
                                 } else if (actionMenu_.page == menupage::VrQuestion) {
                                     // 180/360 with other screens open.
                                     actionMenu_.visible = false;
@@ -8865,7 +8952,7 @@ int App::run() {
                                     } else {
                                         // Cancel: no screen chosen, so a "Play Folder" it was for is
                                         // abandoned (opening that file alone later must not resume it).
-                                        pendingPlayFolderPath_.clear();
+                                        pendingPlayFolderPath_.clear(); pendingPlayFolderList_.clear();
                                         actionMenu_.visible = false;
                                     }
                                 } else if (actionMenu_.page == menupage::DownloadJob) {
@@ -9394,7 +9481,7 @@ int App::run() {
             // Cinema Transport Dock is only active when the Unified Spatial Hub is closed.
             const bool barOk = !browserOpen && !settingsOpen && !downloadsWindow_ &&
                                !actionMenu_.visible && !smbModal_.active;
-            // The thumbnail filmstrip under the dock: presses / stick / laser drags on it are its own
+            // The thumbnail filmstrip above the dock: presses / stick / laser drags on it are its own
             // (before the screen drag and the dock below), and a press selects that picture / video.
             if (barOk && !wasHudDismissed) filmstripInput(selectedScreen_, in);
             // Multi-screen: point at a screen and pull the trigger to select it; the
@@ -10014,7 +10101,7 @@ int App::run() {
                 renderer_.setTransport(controlsUp, progress, paused || (cur().picture && cur().open && !cur().show.playing()),
                                        elapsed, total);
                 pictureDock(selectedScreen_, true);
-                updateFilmstrip(selectedScreen_);  // (the strip under the dock: pictures & Play Folder)
+                updateFilmstrip(selectedScreen_);  // (the strip above the dock: pictures & Play Folder)
 #else
                 (void)interacted;
 #endif
@@ -10161,6 +10248,9 @@ int App::run() {
         }
     }
 
+    // The frame loop is over: nothing can stall any more. (The shutdown below may wait on a driver or
+    // an smbclient, and that must not be reported as a stalled frame loop with a shutdown stack.)
+    stallWatchdog_.stop();
     for (int slot = 0; slot < VulkanRenderer::kMaxVideoSlots; ++slot) {
         rememberPlaybackPosition(slot);
     }
@@ -10177,6 +10267,7 @@ int App::run() {
     if (watchdogThread_.joinable()) {
         watchdogThread_.join();
     }
+    stallWatchdog_.stop();
     power_.stop();
     VrKeyboard::instance().shutdown();
     renderModels_.shutdown();  // destroy XR model handles before the session
