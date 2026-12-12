@@ -24,6 +24,7 @@
 #include "app/chromium_installer.hpp"
 #include "app/music_queue.hpp"
 #include "app/filmstrip.hpp"
+#include "app/folder_media.hpp"
 #include "app/picture_job.hpp"
 #include "app/slideshow.hpp"
 #include "plugins/plugin_host.hpp"
@@ -42,6 +43,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 
 namespace pixelvr {
 
@@ -752,6 +754,9 @@ private:
         std::string dir;
         std::vector<std::string> pictures;  // written before done
         std::vector<std::string> videos;
+        // The folder's listing as read (a share's size / date are the filmstrip's only key for a
+        // network thumbnail: the browser lists the parent folder, not this one).
+        std::vector<FolderMediaEntry> entries;
         bool failed = false;
         bool finished() const { return done.load(std::memory_order_acquire); }
     };
@@ -762,6 +767,9 @@ private:
     std::string folderPlayDir_;                    // the folder the "which group?" question is about
     std::vector<std::string> folderPlayPictures_;
     std::vector<std::string> folderPlayVideos_;
+    // A remote folder played from its own card: path -> (size, mtime) from that listing, for the
+    // slideshow's filmstrip thumbnails (which the browser's listing of the parent cannot key).
+    std::unordered_map<std::string, std::pair<long long, long long>> folderPlayThumbKeys_;
     int movingScreen_ = -1;  // screen being placed with the laser, or -1
     // Web browser screen (proof of concept): the pvr-browser helper's page on a
     // floating screen; the laser acts as the mouse.

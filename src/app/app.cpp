@@ -30,6 +30,7 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -240,6 +241,12 @@ void App::watchdogLoop() {
         const bool vrPresent = VrKeyboard::instance().isUserPresent();
         const bool xrPresent = xr_.userPresent();
         const bool userPresent = vrPresent && xrPresent;
+
+        // Nobody wears the headset: no frames are expected (the runtime may withhold them until it is
+        // worn again, which is exactly when this frame loop stops beating). That is not a stall, so the
+        // stall watchdog is idle until someone is present again. (This thread keeps running then, which
+        // the frame loop itself could not promise.)
+        stallWatchdog_.setIdle(!userPresent);
 
         const bool isAbsent = !userPresent || heartbeatStalled;
 
@@ -638,7 +645,13 @@ void App::loadMedia(const std::string& path, int slot, bool fromQueue) {
     sc.openState.store(0, std::memory_order_release);
     sc.engine.resetAbort();
     sc.openThreadDone.store(false, std::memory_order_release);
-    sc.openThread = std::thread([&sc, path] {
+    // A picture screen's clip engine that was just retired is closed on the reaper: the video's decoder
+    // waits for that close on this open's own thread (never the frame thread), so the single hardware
+    // decoder session is free again before it opens. (The clip session gives video loads the same
+    // promise its next clip's worker would wait on.)
+    const std::shared_future<void> previousClipClose = sc.clip.previousClose();
+    sc.openThread = std::thread([&sc, path, previousClipClose] {
+        if (previousClipClose.valid()) previousClipClose.wait_for(std::chrono::milliseconds(8000));
         const bool ok = sc.engine.open(path);
         sc.openState.store(ok ? 1 : 2, std::memory_order_release);
         sc.openThreadDone.store(true, std::memory_order_release);
@@ -670,6 +683,10 @@ void App::pollMediaOpens(std::chrono::steady_clock::time_point now) {
                     startingDeferredLoad_ = true;
                     loadMedia(next, slot, fromQueue);
                     startingDeferredLoad_ = false;
+                } else if (startPendingPictureClip(slot)) {
+                    // A clip slide was put off because this video open still owned the engine (a picture
+                    // replaced a video that was still opening): with it reaped, the slide starts now.
+                    // (Without this a .webm slide of such a screen would wait for a next press.)
                 }
             } else if (sc.hasDeferredLoad) {
                 const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - sc.openStartedAt).count();
@@ -1193,9 +1210,12 @@ void App::updateStats() {
     using clock = std::chrono::steady_clock;
     const auto now = clock::now();
     ++statsFrameAccum_;
+    // A picture screen's clip decodes on its own engine; the video engine there is idle.
+    const MediaEngine* statsEngine =
+        (cur().picture && cur().clip.engine() != nullptr) ? cur().clip.engine() : &cur().engine;
     if (lastStatsUpdate_.time_since_epoch().count() == 0) {
         lastStatsUpdate_ = now;
-        statsLastDecoded_ = cur().engine.decodedFrames();
+        statsLastDecoded_ = statsEngine->decodedFrames();
         return;
     }
     const double elapsed =
@@ -1205,7 +1225,7 @@ void App::updateStats() {
     }
 
     const double fps = statsFrameAccum_ / elapsed;
-    const uint64_t dec = cur().engine.decodedFrames();
+    const uint64_t dec = statsEngine->decodedFrames();
     if (dec >= statsLastDecoded_) {
         const double decFps =
             static_cast<double>(dec - statsLastDecoded_) / elapsed;
@@ -3888,10 +3908,12 @@ void App::updatePlugins() {
         else if (sc.path.find("://") != std::string::npos) s.source = "http";
         else s.source = "local";
         s.isPrivate = encrypted || VaultManager::isPrivatePath(sc.path);
-        s.duration = sc.engine.duration();
-        s.position = sc.engine.position();
-        s.playing = !sc.engine.paused() && !sc.engine.eof();
-        s.ended = sc.engine.eof();
+        // A picture screen's slideshow clip is on its own engine; the video engine there is idle.
+        const MediaEngine& e = (sc.picture && sc.clip.engine() != nullptr) ? *sc.clip.engine() : sc.engine;
+        s.duration = e.duration();
+        s.position = e.position();
+        s.playing = !e.paused() && !e.eof();
+        s.ended = e.eof();
         s.scrubbing = (slot == selectedScreen_) && pluginScrubbing_;
         s.projection = sc.projection;
         s.stereo = sc.stereo;
@@ -6207,7 +6229,9 @@ int App::run() {
             break;
         }
         // No frames run without a session: plugins still learn it lost focus, and the stall watchdog
-        // must not call a frame loop that is not running "stalled" (headset off).
+        // must not call a frame loop that is not running "stalled". (A headset that is off *with* a
+        // running session is idled by the other watchdog thread: this loop may be the very thing the
+        // runtime has stopped then, so it cannot report its own absence.)
         stallWatchdog_.setIdle(!xr_.sessionRunning());
         if (!xr_.sessionRunning()) updatePlugins();
 
@@ -10203,6 +10227,9 @@ int App::run() {
         }
     }
 
+    // The frame loop is over: nothing can stall any more. (The shutdown below may wait on a driver or
+    // an smbclient, and that must not be reported as a stalled frame loop with a shutdown stack.)
+    stallWatchdog_.stop();
     for (int slot = 0; slot < VulkanRenderer::kMaxVideoSlots; ++slot) {
         rememberPlaybackPosition(slot);
     }

@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <thread>
+#include <utility>
 
 namespace pixelvr {
 
@@ -323,7 +324,11 @@ void App::pictureShowLoaded(int slot) {
 
 #ifdef PIXELVR_HAVE_MEDIA
 bool App::clipEngineOpening(const ScreenState& sc) const {
-    return sc.picture && sc.clip.busy();
+    // A clip's own open, or a video open this screen abandoned (a picture replaced a video that was still
+    // opening): both own an engine's fields on their thread until pollMediaOpens / reapPictureClipOpen
+    // joins them, so the frame thread must not read sc.engine there. (sc.opening is a deferred video load
+    // for the same screen, whose open thread will own the engine.)
+    return sc.picture && (sc.clip.busy() || sc.openAbandoned || sc.opening);
 }
 
 // ---- .webm clips in the slideshow (the video path, docs/PICTURE_VIEWER.md 6.4) ---------------------
@@ -869,6 +874,10 @@ void App::updateFilmstrip(int slot) {
             }
             if (entry != nullptr) {
                 thumbnailCache_.requestRemote(path, entry->size, entry->mtime, /*highPriority=*/true);
+            } else if (const auto key = folderPlayThumbKeys_.find(path); key != folderPlayThumbKeys_.end()) {
+                // A folder played from its own card inside a share: the browser lists the parent, so
+                // the listing from Play Folder is the size / date this item's thumbnail is keyed by.
+                thumbnailCache_.requestRemote(path, key->second.first, key->second.second, /*highPriority=*/true);
             } else {
                 // No listing data: never start an unkeyed network read, but keep a thumbnail this cell
                 // already has (e.g. the browser was closed meanwhile).
@@ -1030,9 +1039,10 @@ void App::playFolderCard(const std::string& dir) {
         }
         if (job->cancelled.load(std::memory_order_acquire)) return;
         if (ok) {
-            FolderPlayGroups groups = folderPlayGroups(std::move(entries), sortMode, sortRev);
+            FolderPlayGroups groups = folderPlayGroups(entries, sortMode, sortRev);  // (copied: kept below)
             job->pictures = std::move(groups.pictures);
             job->videos = std::move(groups.videos);
+            job->entries = std::move(entries);  // (a share's size / date: the filmstrip's network key)
         }
         job->failed = !ok;
         job->done.store(true, std::memory_order_release);
@@ -1057,6 +1067,15 @@ void App::pollFolderPlay() {
         PIXELVR_LOG_WARN("Play Folder: the folder could not be listed");
         showNotice("Cannot open this folder", true);
         return;
+    }
+    // The slideshow's filmstrip starts its network thumbnails only with the size and date from a
+    // listing. For a folder played from its own card the browser is showing the parent, so keep this
+    // folder's listing keys for the strip (a local folder needs none: the cache stats those itself).
+    folderPlayThumbKeys_.clear();
+    if (isRemotePath(job->dir)) {
+        for (const FolderMediaEntry& e : job->entries) {
+            folderPlayThumbKeys_.emplace(e.path, std::make_pair(e.size, e.mtime));
+        }
     }
     FolderPlayGroups groups;
     groups.pictures = job->pictures;
