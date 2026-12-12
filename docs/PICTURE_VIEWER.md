@@ -265,8 +265,10 @@ driver can block — and the next clip then opened on that same engine object. S
 - `stop()` — a step, an end of clip, a close, a video replacing the picture — hands the engine to
   **`ClipEngineReaper`**, one background thread that runs `close()` in retire order, and returns at
   once. An open still inside a network call is marked *abandoned* and is reaped when it returns. Each
-  `retire()` returns a future the next clip's worker waits on (up to 8 s) before it opens, so the one
-  hardware decoder session is free again without the frame thread's waiting for it;
+  `retire()` returns a promise the next clip's worker waits on (up to 8 s) before it opens, so the one
+  hardware decoder session is free again without the frame thread's waiting for it. A **video that
+  replaces the picture** waits on that same promise (`ClipEngineSession::previousClose()`) in its own
+  open thread, so its hardware decoder does not race the reaper's close of the clip engine;
 - the watchdog thread's pause-on-removal (`setPausedAnyThread`) and the frame loop's mute / volume
   reach the engine under a lock that keeps it alive (`shared_ptr`), never through a raw pointer.
 
@@ -286,7 +288,11 @@ thread, a stop that does not wait for the close, the next open after the previou
 - One open at a time per screen: a step or a close while an open is still inside a network call aborts
   it and reaps it when it returns (`reapPictureClipOpen`); a following slide waits for it
   (`picClipPendingPath`), and a video load for the same screen waits too (`deferredAfterClipOpen`,
-  started by `pollMediaOpens`).
+  started by `pollMediaOpens`). A picture opened while a *video* was still opening owns that video's
+  engine until it returns (a picture sets `sc.open`, unlike a video load); its clip slide waits the same
+  way and `pollMediaOpens` starts it the moment the abandoned open is reaped. Until then
+  `clipEngineOpening()` is true for the picture screen, so nothing on the frame thread reads the engine
+  fields that open thread owns.
 - A clip whose audio track is damaged (the owner's log showed `[opus] Error parsing Opus packet header`)
   is no special case: the picture plays on while FFmpeg reports the bad packets, and a clip that cannot
   open or whose decoder gives up is skipped by a running slideshow like any unreadable picture
@@ -499,8 +505,11 @@ section 3.1):
 
 The strip is centred on the dock's X; the return hint, a flank pill's tooltip and the plugin gauge
 keep their rows above the dock and move one strip higher while it shows (`dockOverlayY()`), so a cell
-never covers them. The dock's own window in the UI layer now grows upward over the strip; it reaches
-down only to the dock's screen row.
+never covers them. The scrub bubble's **keyframe preview** does the same: in a Play Folder video
+playlist (the case where the strip and the time line both show) it sat exactly on the strip's cells and
+was drawn under them; it now rises one strip (`stripRoomY()`) while the strip shows, and the UI layer's
+window grows up to it. The dock's own window in the UI layer now grows upward over the strip; it
+reaches down only to the dock's screen row.
 
 - **Window model (`src/app/filmstrip.hpp`, headless-tested)**: `FilmstripModel` keeps the folder size,
   the current item and the window offset. The current item is centred (`offset = current − capacity/2`,
@@ -515,7 +524,11 @@ down only to the dock's screen row.
   slides back to it (centred) 3 s after the last scroll.
 - **Thumbnails (`ThumbnailCache`, same rules)**: local and vault items are requested normally; a
   network item only with the size and date from the browser's listing (never an unkeyed network read),
-  one network read at a time, nothing while a network video plays or buffers, visible cells first. At
+  one network read at a time, nothing while a network video plays or buffers, visible cells first. A
+  folder played from its own card inside a share has no browser listing of *that* folder (the browser
+  shows its parent), so the strip takes the size and date from the Play Folder listing the slideshow
+  was started with (`App::FolderPlayJob::entries`, kept per path for the strip): those cells get their
+  thumbnails like a local folder's. At
   most **two new thumbnails are uploaded per frame**, and the 384×216 RGBA uploads are the cache's
   small ones, not a picture-sized texture, so the strip never stalls the view. A cell without a
   thumbnail shows a Play icon (clip) or Files icon (picture) and its **item number**, so a long
@@ -576,14 +589,26 @@ inside a call (a decoder close, a driver ioctl) that no other thread can look at
   …
   ```
 
-  once per stall, and makes the **frame thread** write its own stack: `pthread_kill()` with a
-  real-time signal (`SIGRTMIN + 6`) whose handler calls `backtrace()` + `backtrace_symbols_fd()`. Both
-  are async-signal-safe (primed at `start()`, so nothing is loaded lazily inside the handler), the stack
-  is the stalled thread's own, and only function names and addresses are written — never a file name, a
-  path, a title or a vault item. It goes to the log's own descriptor (stderr, fd 2);
-- when the heartbeat moves again it logs `Watchdog: frame loop running again: stall over after N ms`.
+  once per stall, and makes the **frame thread** fill its own stack: `pthread_kill()` with a real-time
+  signal (`SIGRTMIN + 6`) whose handler calls only `backtrace()` into a fixed buffer (no allocation, no
+  formatting, no locks). The watchdog thread, in ordinary context, then writes the head line and runs
+  `backtrace_symbols_fd()` on those frames. That call takes `dladdr`'s dynamic-loader lock, so it must
+  never run inside the handler: a signal landing while the frame thread was inside `malloc`/`dlopen`
+  could deadlock there and turn a slow frame into a permanent freeze. `backtrace()` is primed at
+  `start()`; it is the one handler call POSIX does not list as async-signal-safe (the unwinder may
+  allocate on first use in a thread), and symbolising inside the handler would be strictly worse. The
+  stack is the stalled thread's own, and only function names and addresses are written — never a file
+  name, a path, a title or a vault item. It goes to the log's own descriptor (stderr, fd 2). If the
+  signalled thread cannot run its handler at all (an uninterruptible driver call), the watchdog says so
+  instead, and that is itself the useful fact;
+- when the heartbeat moves again it logs `Watchdog: frame loop running again: stall over after N ms`;
+- it is **idle while nobody wears the headset**: the runtime may withhold frames then while the session
+  still runs (that is the state the headset-removal watchdog handles by pausing from its own thread), so
+  an empty frame loop is not a stall. The headset-removal watchdog thread (which keeps running then)
+  sets that idle state; the frame loop itself could not report its own absence.
 
-`App::run()` starts it next to the existing watchdog (which handles headset removal) and stops it at
-exit. `picture_test` blocks a fake frame loop and checks that the stall is reported once, that the
-blocked function's name is in the dump and that "stall over" follows; a second run with frames coming
-checks that no stall is reported at all.
+`App::run()` starts it next to the existing watchdog and **stops it the moment the frame loop ends**,
+before the shutdown (which may wait on a driver, a running download or `smbclient` and must not be
+dumped as a stalled frame loop). `picture_test` blocks a fake frame loop and checks that the stall is
+reported once, that the blocked function's name is in the dump and that "stall over" follows; a second
+run with frames coming checks that no stall is reported at all.
