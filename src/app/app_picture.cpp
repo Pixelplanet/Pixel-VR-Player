@@ -1058,20 +1058,26 @@ void App::pollFolderPlay() {
         showNotice("Cannot open this folder", true);
         return;
     }
-    if (job->pictures.empty() && job->videos.empty()) {
-        showNotice("Nothing to play in this folder", true);
-        return;
-    }
+    FolderPlayGroups groups;
+    groups.pictures = job->pictures;
+    groups.videos = job->videos;
+    const FolderPlayChoice choice = folderPlayChoice(groups);
     PIXELVR_LOG_INFO("Play Folder: the folder has %d pictures & clips, %d videos",
                      static_cast<int>(job->pictures.size()), static_cast<int>(job->videos.size()));
-    if (job->pictures.empty()) {  // videos only: the playlist, from the first one
-        startFolderVideos(job->videos);
-        return;
-    }
-    if (job->videos.empty()) {  // pictures / clips only: the slideshow, playing
-        const std::vector<std::string> list = job->pictures;
-        openPicture(list.front(), -1, /*startPlaying=*/true, &list);
-        return;
+    switch (choice) {
+        case FolderPlayChoice::Nothing:
+            showNotice("Nothing to play in this folder", true);
+            return;
+        case FolderPlayChoice::Videos:  // videos only: the playlist, from the first one
+            startFolderVideos(job->videos);
+            return;
+        case FolderPlayChoice::Pictures: {  // pictures / clips only: the slideshow, playing
+            const std::vector<std::string> list = job->pictures;
+            openPicture(list.front(), -1, /*startPlaying=*/true, &list);
+            return;
+        }
+        case FolderPlayChoice::AskBoth:
+            break;
     }
     // Both: ask. (The rows name the two groups; the folder itself is the subtitle.)
     folderPlayDir_ = job->dir;

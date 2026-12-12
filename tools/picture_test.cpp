@@ -1743,6 +1743,16 @@ static void testFolderPlayGroups() {
     check(g.pictures.empty() && g.videos.size() == 1, "a folder of videos only: the playlist's group");
     g = folderPlayGroups({}, 0, false);
     check(g.empty(), "nothing playable: neither group (the row says so)");
+    check(folderPlayChoice(folderPlayGroups(entries, 0, false)) == FolderPlayChoice::AskBoth,
+          "a folder with pictures and videos: Play Folder asks which");
+    check(folderPlayChoice(folderPlayGroups({fme("a.jpg", 1, 1), fme("b.webm", 1, 1)}, 0, false)) ==
+              FolderPlayChoice::Pictures,
+          "pictures / GIFs / clips only: the slideshow");
+    check(folderPlayChoice(folderPlayGroups({fme("a.mp4", 1, 1)}, 0, false)) == FolderPlayChoice::Videos,
+          "flat videos only: the playlist");
+    check(folderPlayChoice(folderPlayGroups({fme("notes.txt", 1, 1), fme("VR180_x.mp4", 1, 1)}, 0, false)) ==
+              FolderPlayChoice::Nothing,
+          "only a text file and a VR video: nothing to play, so the notice");
 
     // A local folder read from the disk: subfolders, hidden files and non-media files left out.
     const std::string d = g_dir + "/folderplay";

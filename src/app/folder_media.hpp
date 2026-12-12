@@ -63,6 +63,16 @@ struct FolderPlayGroups {
 // Splits a folder listing (sorted here) into those two groups, each in the browser's order.
 FolderPlayGroups folderPlayGroups(std::vector<FolderMediaEntry> entries, int sortMode, bool sortReversed);
 
+// What Play Folder on a folder does, from those groups: one group starts at its first item, both are put
+// to the user as a question (two rows), nothing playable gets a notice. Headless-tested.
+enum class FolderPlayChoice { Nothing, Pictures, Videos, AskBoth };
+inline FolderPlayChoice folderPlayChoice(const FolderPlayGroups& groups) {
+    if (groups.pictures.empty() && groups.videos.empty()) return FolderPlayChoice::Nothing;
+    if (groups.pictures.empty()) return FolderPlayChoice::Videos;
+    if (groups.videos.empty()) return FolderPlayChoice::Pictures;
+    return FolderPlayChoice::AskBoth;
+}
+
 // A local (or vault) folder's files, for Play Folder on a folder card: names inside the vault are
 // decrypted here (call it from a worker; a locked vault lists nothing). Hidden dotfiles, the vault's
 // .incoming downloads and subfolders are left out. False (with `err` for the log) when the folder
