@@ -270,15 +270,30 @@ struct CtrlButtonRect {
     float hh = 0.0f;
 };
 
-constexpr float kBarY = -0.86f;
+// The dock's centre, in panel metres below the panel's own centre (the panel is pitched -0.22 rad, so a
+// point this low also comes ~21 % of its height nearer). At the default Menu Distance (1.9 m) this puts
+// the dock's centre about 29 deg below the eyes: a comfortable down-glance, and low enough that the
+// player's HUD clears a picture's lower edge. (It was -0.86, about 26 deg.)
+constexpr float kBarY = -0.95f;
 constexpr float kDockHalfW = 0.92f;
 constexpr float kDockHalfH = 0.23f;
 constexpr int kBtnCount = static_cast<int>(VulkanRenderer::CtrlButton::Count);
 
 // The multi-screen row extends the dock downward by this much when shown.
 constexpr float kDockScreenRowExtra = 0.100f;
-// The thumbnail filmstrip sits below the dock (never over the picture), with the dock's visibility.
-constexpr float kStripGapY = 0.024f;  // dock bottom -> strip top
+// The thumbnail filmstrip sits ABOVE the dock, with the dock's visibility (docs/PICTURE_VIEWER.md 10.3):
+// under the dock it was another 9 cm further down than the dock's own bottom edge, near the hips. Above
+// the dock its cells sit about 20 deg below the eyes, in the same glance as the dock. The return hint, a
+// pill's tooltip and the plugin gauge keep their rows above the dock, now one strip higher (see
+// dockOverlayY below), so no cell is ever covered.
+constexpr float kStripGapY = 0.024f;  // dock top -> strip bottom, and strip top -> the hint row
+
+// Where the filmstrip's cells are (panel y), when it shows, and how much room above the dock it needs.
+inline float stripCentreY() { return kBarY + kDockHalfH + kStripGapY + 0.5f * VulkanRenderer::kFilmstripCellH; }
+inline float stripRoomY() { return kStripGapY + VulkanRenderer::kFilmstripCellH + kStripGapY; }
+// The row above the dock that the return hint, a pill's tooltip and the plugin gauge use (their centre
+// 4 cm above the dock's top edge): one strip higher while the filmstrip shows, so no cell is covered.
+inline float dockOverlayY(bool stripOn) { return kBarY + kDockHalfH + 0.040f + (stripOn ? stripRoomY() : 0.0f); }
 constexpr float kScreenPillCx = -0.325f;  // the "Screen N" pill, left of the row's buttons
 inline bool is_screen_row_button(int b) {
     using Btn = VulkanRenderer::CtrlButton;
@@ -4517,11 +4532,9 @@ void VulkanRenderer::updatePointer() {
             break;
         }
 
-        // The thumbnail filmstrip under the dock: each cell is a big target, and a press selects it.
+        // The thumbnail filmstrip above the dock: each cell is a big target, and a press selects it.
         if (filmstrip_.active && !filmstrip_.items.empty()) {
-            const float rowExtra = screenControlsVisible_ ? kDockScreenRowExtra : 0.0f;
-            const float stripCy =
-                kBarY - kDockHalfH - rowExtra - kStripGapY - 0.5f * kFilmstripCellH;
+            const float stripCy = stripCentreY();
             const int n = static_cast<int>(filmstrip_.items.size());
             const float firstCx = filmstripFirstCx(n);
             if (hyy >= stripCy - 0.5f * kFilmstripCellH - 0.010f &&
@@ -5022,19 +5035,21 @@ void VulkanRenderer::renderLayersBefore(XrContext& xr, const XrView* views, uint
         // transparent texels included, so an always-reserved bubble area cut a
         // band out of the screen above the dock.
         const float rowExtra = screenControlsVisible_ ? kDockScreenRowExtra : 0.0f;
-        const float stripExtra =
-            (filmstrip_.active && !filmstrip_.items.empty()) ? (kStripGapY + kFilmstripCellH) : 0.0f;
-        const float bottom = kBarY - kDockHalfH - rowExtra - stripExtra - kMargin;
+        // The filmstrip is above the dock now: its band (plus the hint rows above it) widens the window
+        // upward; nothing of the dock's window reaches below the dock and its screen row any more.
+        const bool stripOn = filmstrip_.active && !filmstrip_.items.empty();
+        const float stripRoom = stripOn ? stripRoomY() : 0.0f;
+        const float bottom = kBarY - kDockHalfH - rowExtra - kMargin;
         // The return-hint pill (top edge kBarY + kDockHalfH + 0.066) widens the window only while it shows.
         const bool hintOn = !dockHintText_.empty() && (dockHintLeft_ > 0.0f || dockHintAlpha_ > 0.0f);
         // A plugin gauge pill sits in the same row (or one row higher while the hint shows).
         const bool gaugeOn = pluginGaugeValue_ >= 0.0f || pluginGaugeAlpha_ > 0.0f;
-        float above = (hintOn ? 0.070f : 0.0f) + (gaugeOn ? (hintOn ? 0.062f : 0.070f) : 0.0f);
+        float above = stripRoom + (hintOn ? 0.070f : 0.0f) + (gaugeOn ? (hintOn ? 0.062f : 0.070f) : 0.0f);
         // A flank pill's / the time readout's tooltip: one row above the dock (over the hint and the
         // gauge). The window ended at the dock's top edge, so it showed as a cut-off sliver there.
         if (dockTipAbove()) {
             const float rows = (hintOn ? 1.0f : 0.0f) + (gaugeOn ? 1.0f : 0.0f);
-            above = std::max(above, 0.040f + 0.026f + 0.062f * rows);
+            above = std::max(above, stripRoom + 0.040f + 0.026f + 0.062f * rows);
         }
         const float top = kBarY + (pointerOnTimeline_ ? std::max(0.40f, kDockHalfH + above) : kDockHalfH + above) + kMargin;
         pass.cx = 0.0f;
@@ -8455,7 +8470,8 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                 const bool gaugeUp = pluginGaugeAlpha_ > 0.005f;
                 const float rowsBelow = (hintUp ? 1.0f : 0.0f) + (gaugeUp ? 1.0f : 0.0f);
                 dockTipX = std::clamp(rT.cx, -kDockHalfW + dockTipHw + 0.01f, kDockHalfW - dockTipHw - 0.01f);
-                dockTipY = above ? kBarY + kDockHalfH + 0.040f + 0.062f * rowsBelow : rT.cy + 0.075f;
+                const bool stripOn = filmstrip_.active && !filmstrip_.items.empty();
+                dockTipY = above ? dockOverlayY(stripOn) + 0.062f * rowsBelow : rT.cy + 0.075f;
             }
             // The time readout is clickable: it lights up like a button under the laser.
             if (pointerOnTimeToggle_ && transportDuration_ > 0.0) {
@@ -8477,7 +8493,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
         // Return hint: a glass pill 1.4 cm above the dock's top edge (centre
         // kBarY + kDockHalfH + 0.040, half-height 0.026), same style as the scrub bubble.
         const float hintHh = 0.026f;
-        const float hintY = kBarY + kDockHalfH + 0.014f + hintHh;
+        const float hintY = dockOverlayY(filmstrip_.active && !filmstrip_.items.empty());
         const float hintHw = dockHintText_.empty()
                                  ? 0.0f
                                  : std::clamp(0.5f * measureString(tipSc, dockHintText_) + 0.034f, 0.14f, 0.62f);
@@ -8622,8 +8638,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
         // cells are drawn: a 600-item folder costs the same as a 9-item one.
         // ---------------------------------------------------------------------
         if (filmstrip_.active && !filmstrip_.items.empty() && uiPipeline_ != VK_NULL_HANDLE) {
-            const float rowExtra = screenControlsVisible_ ? kDockScreenRowExtra : 0.0f;
-            const float stripCy = kBarY - kDockHalfH - rowExtra - kStripGapY - 0.5f * kFilmstripCellH;
+            const float stripCy = stripCentreY();
             const int n = static_cast<int>(filmstrip_.items.size());
             const float firstCx = filmstripFirstCx(n);
             const float hw = 0.5f * kFilmstripCellW, hh = 0.5f * kFilmstripCellH;
