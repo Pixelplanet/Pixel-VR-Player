@@ -396,8 +396,9 @@ Design for the next step: `shaders/video_sphere.frag` takes one `combinedImageSa
 ### 10.1 "Play Folder" (an explicit choice)
 
 The file browser's Options menu gains a **Play Folder** row for every picture, GIF, `.webm` and flat
-(non-VR) video. It plays **every file of that kind group in the same folder, in the browser's current
-sort order and direction**, starting at the chosen file:
+(non-VR) video — and for a folder's own card, which plays *that* folder (see below). It plays **every
+file of that kind group in the same folder, in the browser's current sort order and direction**,
+starting at the chosen file:
 
 | Chosen file | `folderPlayKind` | Play Folder does |
 |---|---|---|

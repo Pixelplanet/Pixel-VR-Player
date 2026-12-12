@@ -1273,6 +1273,22 @@ static void testRealClipEngines() {
               std::string("its picture plays on (") + std::to_string(frames) +
                   " frames) or it is refused cleanly, so a running slideshow skips it");
         clip.stop();
+        // A clip that cannot open at all is refused, and the slideshow's own rule skips it.
+        const std::string broken = d + "/broken.webm";
+        writeAll(broken, {'n', 'o', 't', ' ', 'a', ' ', 'c', 'l', 'i', 'p'});
+        bool brokenOk = true, pollingBroken = true;
+        clip.startOpen(broken);
+        while (pollingBroken) {
+            pollingBroken = !clip.pollOpen(brokenOk);
+            if (pollingBroken) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        check(!brokenOk, "a .webm that is not a video is refused by its engine");
+        SlideshowController show;
+        show.setFolder({"a.jpg", "broken.webm", "c.jpg"}, 1, true);
+        const SlideshowController::FailAction fa = show.onSlideLoadFailed(false);
+        check(fa.skipToNext && fa.nextIndex == 2 && show.index() == 2,
+              "a running slideshow skips the clip that would not open, on to the next picture");
+        clip.stop();
         clipEngineReaper().drain();
     }
 }

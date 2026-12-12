@@ -82,6 +82,7 @@ public:
     // giving up after that rather than never opening.
     bool startOpen(std::string path, unsigned waitCloseMs = 8000) {
         if (opening_ || abandoned_) return false;
+        retireEngine();  // (an engine whose open failed was kept for lastError(): its close goes to the reaper)
         auto engine = std::make_shared<Engine>();
         {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -146,17 +147,16 @@ public:
     // Stops the clip: a ready engine goes to the reaper now, an open still running is asked to abort
     // and its engine is retired when it returns. Never waits. True when there was an engine.
     bool stop() {
-        const bool had = ready_ || opening_;
-        if (ready_) {
-            retireEngine();
-            ready_ = false;
-        }
+        const bool had = ready_ || opening_ || engine_ != nullptr;
         if (opening_) {
             stopRequested_.store(true, std::memory_order_release);
             if (Engine* e = enginePtr()) {
                 if constexpr (requires(Engine& x) { x.abortOpen(); }) e->abortOpen();
             }
             abandoned_ = true;
+        } else {
+            retireEngine();  // (the ready clip, or one whose open failed: close() on the reaper)
+            ready_ = false;
         }
         return had;
     }
