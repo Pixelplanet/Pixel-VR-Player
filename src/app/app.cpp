@@ -3999,7 +3999,9 @@ bool App::applyFormat(int projection, int stereo) {
 #ifdef PIXELVR_HAVE_MEDIA
         if (projection != 0) {  // immersive plays alone
             for (int i = 1; i < VulkanRenderer::kMaxVideoSlots; ++i) {
-                if (screens_[i].open) screens_[i].engine.setPaused(true);
+                if (!screens_[i].open) continue;
+                if (screens_[i].picture) screens_[i].clip.setPausedAnyThread(true);  // (a slide's own engine)
+                else screens_[i].engine.setPaused(true);
             }
         }
 #endif
