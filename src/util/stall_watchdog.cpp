@@ -23,18 +23,22 @@ int stallSignal() {
 std::atomic<int> g_stallFd{-1};
 std::atomic<bool> g_handlerOn{false};
 
-// Async-signal-safe: write(), backtrace() and backtrace_symbols_fd() only (no malloc, no log
-// formatting, no locks). The stack is the signalled thread's own; frames carry function names and
-// addresses, never a file name or a path.
+// The signalled thread's frames. The handler only fills this fixed buffer with backtrace() (no
+// allocation of its own, no formatting, no locks); the watchdog thread, in an ordinary context, reads
+// it and writes the head line + backtrace_symbols_fd(). backtrace_symbols_fd() calls dladdr() and takes
+// the dynamic loader's lock, so it must never run inside the handler: a SIGRT landing while the frame
+// thread was inside malloc/dlopen could then deadlock, turning a slow frame into a permanent freeze.
+void* g_stallFrames[56];
+std::atomic<int> g_stallFrameCount{0};  // 0 = not filled; n+1 = the handler put n frames in the buffer
+
+// Only backtrace() runs here (primed at start()). It is not on the POSIX async-signal-safe list (the
+// unwinder may allocate on first use in a thread), but it takes no loader lock; the symbol lookup that
+// does is done by the watchdog thread. The stack is the signalled thread's own; frames carry function
+// names and addresses, never a file name or a path.
 void stallSignalHandler(int, siginfo_t*, void*) {
-    const int fd = g_stallFd.load(std::memory_order_relaxed);
-    if (fd < 0) return;
-    void* frames[56];
-    const int n = ::backtrace(frames, 56);
-    static const char kHead[] = "Watchdog: frame-thread stack (stalled; symbols and addresses only)\n";
-    const ssize_t ignored = ::write(fd, kHead, sizeof(kHead) - 1);
-    (void)ignored;
-    ::backtrace_symbols_fd(frames, n, fd);
+    if (g_stallFd.load(std::memory_order_relaxed) < 0) return;
+    const int n = ::backtrace(g_stallFrames, 56);
+    g_stallFrameCount.store(n + 1, std::memory_order_release);
 }
 
 }  // namespace
@@ -116,7 +120,25 @@ void StallWatchdog::loop() {
         stallCount_.fetch_add(1, std::memory_order_relaxed);
         PIXELVR_LOG_WARN("Watchdog: frame loop stalled for %lld ms (no heartbeat): the frame thread's own stack follows",
                          static_cast<long long>(silentMs));
+        g_stallFrameCount.store(0, std::memory_order_relaxed);
         pthread_kill(frameThread_, stallSignal());
+        // The handler only copies the frames; the symbol lookup (dladdr's loader lock) and the write run
+        // here, in this ordinary thread. If the signalled thread cannot run at all (an uninterruptible
+        // driver call) the wait times out and the log says so, which is itself the useful fact.
+        int framesReady = 0;
+        for (int i = 0; i < 250 && framesReady <= 0; ++i) {  // up to ~250 ms
+            framesReady = g_stallFrameCount.load(std::memory_order_acquire);
+            if (framesReady <= 0) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        const int fd = opt_.fd;
+        if (framesReady > 0) {
+            static const char kHead[] = "Watchdog: frame-thread stack (stalled; symbols and addresses only)\n";
+            const ssize_t ignored = ::write(fd, kHead, sizeof(kHead) - 1);
+            (void)ignored;
+            ::backtrace_symbols_fd(g_stallFrames, framesReady - 1, fd);
+        } else {
+            PIXELVR_LOG_WARN("Watchdog: the stalled thread did not run its stack dump (a call that cannot be interrupted)");
+        }
         // (One dump per stall: the next line comes when the heartbeat moves again.)
     }
 }

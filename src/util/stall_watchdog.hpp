@@ -6,10 +6,15 @@
 //
 // So: a small thread of its own watches the frame loop's heartbeat (`beat()` once a frame). When it has
 // not moved for `stallMs`, the watchdog makes the *frame thread* write its own stack to the log, once
-// per stall: pthread_kill() with a signal whose handler calls backtrace() + backtrace_symbols_fd().
-// Those are async-signal-safe (primed at start() so nothing is loaded lazily in the handler) and the
-// stack belongs to the stalled thread itself, which no other thread could read. Only function names and
-// addresses are printed: never a file name, a path or a title.
+// per stall: pthread_kill() with a signal whose handler calls only backtrace() into a fixed buffer (no
+// allocation, no formatting, no locks). The watchdog thread, in an ordinary context, then writes the
+// head line and runs backtrace_symbols_fd() on those frames: that calls dladdr() and takes the dynamic
+// loader's lock, so it must never run inside the handler (a signal landing while the frame thread was in
+// malloc/dlopen could deadlock there, turning a slow frame into a permanent freeze). The stack belongs
+// to the stalled thread itself, which no other thread could read. Only function names and addresses are
+// printed: never a file name, a path or a title. backtrace() itself is primed at start(); it is the one
+// call in the handler that POSIX does not list as async-signal-safe, and the alternative (symbol lookups
+// inside the handler) is strictly worse.
 //
 // When the heartbeat moves again it logs "stall over after N ms". Nothing runs while frames come: the
 // frame loop's whole cost is one relaxed increment, and the thread wakes up a few times a second to look
@@ -44,8 +49,8 @@ public:
 
     // The frame loop's heartbeat: once a frame. One relaxed increment (plus, once, the thread's own id).
     void beat();
-    // The frame loop is not running frames at all (no XR session: the headset is off): nothing is stalled,
-    // so nothing is reported. A beat() clears it again.
+    // No frames are expected at all (no XR session, or the headset is off / nobody wears it): the frame
+    // loop legitimately does not beat, so nothing is stalled. A beat() clears it again.
     void setIdle(bool idle) { idle_.store(idle, std::memory_order_relaxed); }
 
 
