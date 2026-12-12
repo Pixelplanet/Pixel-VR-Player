@@ -5051,7 +5051,10 @@ void VulkanRenderer::renderLayersBefore(XrContext& xr, const XrView* views, uint
             const float rows = (hintOn ? 1.0f : 0.0f) + (gaugeOn ? 1.0f : 0.0f);
             above = std::max(above, stripRoom + 0.040f + 0.026f + 0.062f * rows);
         }
-        const float top = kBarY + (pointerOnTimeline_ ? std::max(0.40f, kDockHalfH + above) : kDockHalfH + above) + kMargin;
+        // While the timeline is pointed at, the scrub bubble and its keyframe preview rise above the
+        // dock: one strip higher still when the filmstrip shows (the preview moves with it).
+        const float top = kBarY + (pointerOnTimeline_ ? std::max(0.40f + stripRoom, kDockHalfH + above)
+                                                       : kDockHalfH + above) + kMargin;
         pass.cx = 0.0f;
         pass.cy = 0.5f * (bottom + top);
         pass.hw = kDockHalfW + kMargin;
@@ -8402,13 +8405,16 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
             drawBox(vpPanel, bubbleX, bubbleY, bubbleHw, bubbleHh, glassControlT.data(), tok::kRadiusL, tok::kBorderRest,
                     kGlassRim);
 
-            // Keyframe preview above the bubble (mockup #4), once decoded
+            // Keyframe preview above the bubble (mockup #4), once decoded. It moves up one strip while
+            // the filmstrip shows (a Play Folder video playlist): otherwise its box sat exactly on the
+            // strip's cells and was drawn under them.
             const CardThumbnail& scrub = cardThumbs_[kScrubThumbSlot];
             if (scrub.ready && scrub.set != VK_NULL_HANDLE && thumbPipeline_ != VK_NULL_HANDLE) {
                 const float pvHalfW = 0.100f;
                 const float pvHalfH = pvHalfW * 9.0f / 16.0f;
                 const float pvX = std::clamp(rawScrubX, -trackHalfW + pvHalfW, trackHalfW - pvHalfW);
-                const float pvY = bubbleY + bubbleHh + 0.012f + pvHalfH;
+                const bool stripOn = filmstrip_.active && !filmstrip_.items.empty();
+                const float pvY = bubbleY + bubbleHh + 0.012f + pvHalfH + (stripOn ? stripRoomY() : 0.0f);
                 drawBox(vpPanel, pvX, pvY, pvHalfW + 0.006f, pvHalfH + 0.006f, glassControlT.data(), tok::kRadiusM,
                         tok::kBorderStrong, kGlassRim);
                 bindPipe(thumbPipeline_);
