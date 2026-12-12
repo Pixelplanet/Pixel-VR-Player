@@ -287,8 +287,10 @@ inline bool is_screen_row_button(int b) {
            cb == Btn::ScreenLayout || cb == Btn::ScreenClose;
 }
 
-// While the dock shows a picture screen's controls the free left pill (where Recenter was) is "Rotate Left".
+// While the dock shows a picture screen's controls the free left pill (where Recenter was) is "Rotate Left";
+// on a video screen's dock it is "Loop".
 static bool g_pictureDockPills = false;
+static bool g_loopPill = false;
 
 inline CtrlButtonRect get_ctrl_button_rect(int b) {
     using Btn = VulkanRenderer::CtrlButton;
@@ -303,7 +305,8 @@ inline CtrlButtonRect get_ctrl_button_rect(int b) {
         // Left flank pills: HUB, RECENTER, VOLUME (rows match the right flank)
         case Btn::Files:        return {-0.62f, kBarY + 0.040f, 0.185f, tok::kCtlM};
         case Btn::Recenter:     // removed (X recenters); the place is kept free (a picture screen's Rotate Left)
-            return {-0.62f, kBarY - 0.044f, g_pictureDockPills ? 0.185f : 0.0f, g_pictureDockPills ? tok::kCtlM : 0.0f};
+            return {-0.62f, kBarY - 0.044f, (g_pictureDockPills || g_loopPill) ? 0.185f : 0.0f,
+                    (g_pictureDockPills || g_loopPill) ? tok::kCtlM : 0.0f};
         case Btn::Volume:       return {-0.62f, kBarY - 0.128f, 0.185f, tok::kCtlM};
 
         // Right flank pills: Projection/Format, Audio, Screen
@@ -2942,6 +2945,11 @@ void VulkanRenderer::releaseWebTexture(int slot) {
     t.stagingMemory = VK_NULL_HANDLE;
     t.stagingPtr = nullptr;
     retireWebImage(slot);
+}
+
+void VulkanRenderer::setLoopPill(bool available, bool on) {
+    g_loopPill = available;
+    loopPillOn_ = available && on;
 }
 
 void VulkanRenderer::setPictureDock(const PictureDock& d) {
@@ -8152,7 +8160,10 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                 if (hovered) {
                     drawGlow(vpPanel, r.cx, r.cy, r.hw, r.hh, tok::kGlowSpread, hoverGlow);
                 }
-                drawBox(vpPanel, r.cx, r.cy, r.hw, r.hh, bg, tok::kRadiusPill, borderM, border);
+                // Loop on: an accent rim, so it reads at a glance that the video will repeat.
+                const bool loopLit = cb == CtrlButton::Recenter && !pictureDock_.active && loopPillOn_;
+                drawBox(vpPanel, r.cx, r.cy, r.hw, r.hh, bg, tok::kRadiusPill, loopLit ? tok::kBorderStrong : borderM,
+                        loopLit ? btnBorderHover : border);
                 const bool picPill = pictureDock_.active && cb != CtrlButton::Files;  // "Rotate ..." (text pass)
                 UiShape iconShape = (cb == CtrlButton::Recenter) ? UiShape::Recenter : UiShape::Files;
                 if (cb == CtrlButton::Volume && !picPill) {
@@ -8574,6 +8585,10 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                 const CtrlButtonRect rRr = get_ctrl_button_rect(static_cast<int>(CtrlButton::Volume));
                 drawFitCentered(rRl.cx, rRl.cy, rRl.hw * 1.7f, pillSc, themeTextCol, "Rotate Left");
                 drawFitCentered(rRr.cx, rRr.cy, rRr.hw * 1.7f, pillSc, themeTextCol, "Rotate Right");
+            }
+            if (!picDock && g_loopPill) {
+                const CtrlButtonRect rL = get_ctrl_button_rect(static_cast<int>(CtrlButton::Recenter));
+                drawFitCentered(rL.cx, rL.cy, rL.hw * 1.7f, pillSc, themeTextCol, loopPillOn_ ? "Loop: On" : "Loop: Off");
             }
             // Left flank pills: HUB and RECENTER
             const CtrlButtonRect rHub = get_ctrl_button_rect(static_cast<int>(CtrlButton::Files));
@@ -15459,6 +15474,8 @@ std::string VulkanRenderer::dockTooltip(int button) const {
         }
     }
     switch (static_cast<CtrlButton>(button)) {
+        case CtrlButton::Recenter:
+            return loopPillOn_ ? "Stop repeating this video" : "Repeat this video until turned off";
         case CtrlButton::SeekBack: return "Back 10 s";
         case CtrlButton::SeekFwd: return "Forward 10 s";
         case CtrlButton::Stop: return "Stop";

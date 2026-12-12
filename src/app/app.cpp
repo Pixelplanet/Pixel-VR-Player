@@ -2046,6 +2046,12 @@ void App::updateStalls(std::chrono::steady_clock::time_point now) {
 #ifdef PIXELVR_HAVE_MEDIA
     for (int slot = 0; slot < VulkanRenderer::kMaxVideoSlots; ++slot) {
         ScreenState& sc = screens_[slot];
+        // Loop: at its end the video starts again (a playlist moves on only once Loop is off again).
+        if (sc.loop && sc.open && !sc.web && !sc.picture && !sc.opening && !sc.openAbandoned &&
+            !sc.webSuspended && !sc.engine.audioOnly() && !sc.engine.paused() && sc.engine.eof()) {
+            sc.engine.seek(0.0);
+            continue;
+        }
         // A "Play Folder" video playlist: at a video's end the next one of the folder starts (the
         // same list / order the bumpers step through; a 180 / 360 video never gets a playlist).
         if (sc.videoPlaylist && sc.open && !sc.web && !sc.picture && !sc.opening && !sc.openAbandoned &&
@@ -2200,6 +2206,7 @@ void App::clearSlotKeepLayout(int slot) {
 void App::closeMedia(int slot) {
     if (slot < 0) slot = selectedScreen_;
     ScreenState& sc = screens_[slot];
+    sc.loop = false;  // (Loop belongs to what was open)
 #ifdef PIXELVR_HAVE_MEDIA
     cancelPendingOpen(slot);
 #endif
@@ -7091,6 +7098,14 @@ int App::run() {
 
             // Live settings + place the screen in front on first head tracking.
             renderer_.setSwapEyes(settings_.swapEyes());
+            {
+                // The dock's Loop pill: for the selected screen while it shows a video (not a picture,
+                // a web page or music; nothing read from an engine whose open is still running).
+                const ScreenState& ls = cur();
+                const bool video = ls.open && !ls.opening && !ls.openAbandoned && !ls.web && !ls.picture &&
+                                   !ls.engine.audioOnly();
+                renderer_.setLoopPill(video, ls.loop);
+            }
             renderer_.setSoftHighlights(settings_.softHighlights());
             updateStereoShift();
             pollDecoderFree();
@@ -9443,8 +9458,11 @@ int App::run() {
                     } else if (cur().picture && cb == VulkanRenderer::CtrlButton::FormatToggle) {
                         // (2D Flat: the immersive 180 / 360 view of a picture is the next step)
                     } else if (cb == VulkanRenderer::CtrlButton::Recenter) {
-                        if (in.headValid) {
-                            recenterView(in);
+                        // On a video screen the free left pill is "Loop" (Recenter is the X button now).
+                        ScreenState& ls = cur();
+                        if (ls.open && !ls.web && !ls.engine.audioOnly()) {
+                            ls.loop = !ls.loop;
+                            renderer_.setScreenTitle(selectedScreen_, ls.loop ? "Loop on" : "Loop off", 2.0f);
                         }
                     } else if (cb == VulkanRenderer::CtrlButton::Files) {
 #ifdef PIXELVR_HAVE_FREETYPE

@@ -595,6 +595,7 @@ private:
         // "Play Folder" on a flat video: folderVideos is a playlist, so at a video's end the next one
         // starts (docs/PICTURE_VIEWER.md). Off for a file opened on its own.
         bool videoPlaylist = false;
+        bool loop = false;  // Loop (dock): the video starts again at its end until turned off
         // Stalled stream: neither a new frame nor a moving clock for a while although it plays.
         uint64_t stallFrames = 0;
         double stallPos = -1.0;

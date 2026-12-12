@@ -403,6 +403,9 @@ public:
         bool rotateEnabled = true;
     };
     void setPictureDock(const PictureDock& d);
+    // The free left pill (where Recenter was) on a video screen's dock: "Loop: Off" / "Loop: On".
+    // `available` false hides it (no video, a web page, music, a picture screen).
+    void setLoopPill(bool available, bool on);
     // The thumbnail filmstrip under the dock (docs/PICTURE_VIEWER.md section 10): for a picture
     // slideshow and for a "Play Folder" video playlist. Only the visible cells are handed over; the app
     // keeps the window (FilmstripModel) and asks the ThumbnailCache for the ones on screen.
@@ -1757,6 +1760,7 @@ private:
     bool webSlots_[kMaxVideoSlots] = {};
     bool pictureSlots_[kMaxVideoSlots] = {};  // (also set in webSlots_: they share the texture path)
     PictureDock pictureDock_;
+    bool loopPillOn_ = false;           // the video screen's Loop is on (setLoopPill)
     Filmstrip filmstrip_;
     CardThumbnail stripThumbs_[kFilmstripCells];
     int filmstripHoverCell_ = -1;      // the cell under the laser
