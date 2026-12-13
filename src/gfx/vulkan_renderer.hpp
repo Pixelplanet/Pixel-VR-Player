@@ -39,6 +39,12 @@ enum : int {
     Tracks = 11,       // audio / video tracks
     FolderPlay = 12,   // "Play Folder" on a folder: pictures & clips, or videos? (a plain list page)
 };
+// The pages drawn and pointed at as a plain list of rows (every new list page belongs here, or it
+// opens as an empty box).
+inline bool isPlainList(int page) {
+    return page == Main || page == MoveTo || page == Format || page == Tracks || page == Chromium ||
+           page == VrQuestion || page == FolderPlay;
+}
 }  // namespace menupage
 
 struct DrmVideoFrame;
@@ -414,8 +420,11 @@ public:
     static constexpr float kFilmstripPitch = 0.196f;    // cell centre to cell centre
     static constexpr float kFilmstripCellW = 0.184f;
     static constexpr float kFilmstripCellH = 0.104f;
+    // Thumbnails are kept per item (by key), not per cell: when the strip slides, a cell shows the texture
+    // its new item already has, so nothing is uploaded again (a laser drag stays steady, no flicker).
+    static constexpr int kStripThumbSlots = kFilmstripCells + 8;
     struct FilmstripItem {
-        bool hasThumb = false;  // a thumbnail with this key is uploaded in this cell
+        bool hasThumb = false;  // the app may show a thumbnail for this key (its texture: by key)
         bool current = false;   // the item on the screen
         bool clip = false;      // a .webm / video (a Play icon when there is no thumbnail)
         std::string key;        // the thumbnail's identity (path or path+size for network entries)
@@ -430,10 +439,8 @@ public:
     };
     void setFilmstrip(const Filmstrip& f);
     bool filmstripActive() const { return filmstrip_.active && !filmstrip_.items.empty(); }
-    void updateFilmstripThumbnail(int cell, const std::string& key, const uint8_t* rgba, int width, int height);
-    bool filmstripThumbnailReady(int cell, const std::string& key) const {
-        return cell >= 0 && cell < kFilmstripCells && stripThumbs_[cell].ready && stripThumbs_[cell].path == key;
-    }
+    void updateFilmstripThumbnail(const std::string& key, const uint8_t* rgba, int width, int height);
+    bool filmstripThumbnailReady(const std::string& key) const { return stripThumbFind(key) >= 0; }
     bool pointerOnFilmstrip() const { return pointerOnFilmstrip_; }
     int filmstripHoverCell() const { return filmstripHoverCell_; }
     float filmstripPointerX() const { return filmstripPointerX_; }  // panel metres, the drag's input
@@ -1683,6 +1690,12 @@ private:
         std::string path;
         uint64_t version = 0;
         bool ready = false;
+        // Filmstrip only: the part of the thumbnail that is picture (u0, v0, u1, v1; the rest is the
+        // transparent canvas a portrait / square / very wide thumbnail is centred on), so the cell takes
+        // the picture's own shape; and when it was last drawn (the slot reused first is the oldest).
+        float content[4] = {0.0f, 0.0f, 1.0f, 1.0f};
+        float contentAspect = 0.0f;  // its width / height in pixels (0: unknown, the plain cell shape)
+        uint64_t lastUse = 0;
         // Filmstrip cells only: each cell owns its upload command buffer, fence and staging buffer, so
         // its thumbnail is submitted and not waited for (the frame thread never stalls on the GPU; a
         // cell still copying is simply retried on a later frame). The card path leaves these empty.
@@ -1764,11 +1777,13 @@ private:
     PictureDock pictureDock_;
     bool loopPillOn_ = false;           // the video screen's Loop is on (setLoopPill)
     Filmstrip filmstrip_;
-    CardThumbnail stripThumbs_[kFilmstripCells];
+    CardThumbnail stripThumbs_[kStripThumbSlots];
+    uint64_t stripThumbTick_ = 0;  // counts drawn frames (CardThumbnail::lastUse)
+    int stripThumbFind(const std::string& key) const;
     int filmstripHoverCell_ = -1;      // the cell under the laser
     float filmstripPointerX_ = 0.0f;   // the laser's panel x on the strip
     bool pointerOnFilmstrip_ = false;
-    void releaseStripThumb(int cell);
+    void releaseStripThumb(int slot);
     int webPointerSlot_ = -1;
     float webPointerU_ = 0.0f;
     float webPointerV_ = 0.0f;

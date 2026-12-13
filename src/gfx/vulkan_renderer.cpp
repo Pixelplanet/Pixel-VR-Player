@@ -1196,7 +1196,7 @@ VulkanRenderer::~VulkanRenderer() {
         if (modelSetLayout_ != VK_NULL_HANDLE)
             vkDestroyDescriptorSetLayout(device_, modelSetLayout_, nullptr);
         clearCardThumbnails();
-        for (int c = 0; c < kFilmstripCells; ++c) releaseStripThumb(c);
+        for (int c = 0; c < kStripThumbSlots; ++c) releaseStripThumb(c);
         for (int slot = 0; slot < kMaxVideoSlots; ++slot) {
             releaseWebTexture(slot);
             webTex_[slot].set = VK_NULL_HANDLE;  // freed with the pool
@@ -2661,7 +2661,7 @@ void VulkanRenderer::clearCardThumbnails() {
     }
     // The filmstrip's thumbnails too: a vault lock (and a moved/deleted folder) must leave no
     // picture of a private file behind.
-    for (int c = 0; c < kFilmstripCells; ++c) releaseStripThumb(c);
+    for (int c = 0; c < kStripThumbSlots; ++c) releaseStripThumb(c);
 }
 
 void VulkanRenderer::updateScrubPreview(const uint8_t* rgba, int width, int height,
@@ -2979,9 +2979,17 @@ void VulkanRenderer::setFilmstrip(const Filmstrip& f) {
     }
 }
 
-void VulkanRenderer::releaseStripThumb(int cell) {
-    if (cell < 0 || cell >= kFilmstripCells) return;
-    CardThumbnail& t = stripThumbs_[cell];
+int VulkanRenderer::stripThumbFind(const std::string& key) const {
+    if (key.empty()) return -1;
+    for (int i = 0; i < kStripThumbSlots; ++i) {
+        if (stripThumbs_[i].ready && stripThumbs_[i].path == key) return i;
+    }
+    return -1;
+}
+
+void VulkanRenderer::releaseStripThumb(int slot) {
+    if (slot < 0 || slot >= kStripThumbSlots) return;
+    CardThumbnail& t = stripThumbs_[slot];
     if (t.uploadPending) {
         // Its copy is still on the GPU: the image and the staging buffer it reads from are freed
         // together once that upload's fence signals (reapRetiredWeb), never by waiting here.
@@ -3003,22 +3011,71 @@ void VulkanRenderer::releaseStripThumb(int cell) {
     t.set = VK_NULL_HANDLE;
     t.path.clear();
     t.ready = false;
+    t.content[0] = t.content[1] = 0.0f;
+    t.content[2] = t.content[3] = 1.0f;
+    t.contentAspect = 0.0f;
+    t.lastUse = 0;
 }
 
 // A filmstrip cell does what the picture path does: the frame thread records and submits the copy and
 // goes on drawing (the upload is on the same queue, so this frame's render already sees the image); it
 // never waits for it. A cell whose previous copy is still running is simply retried on a later frame.
-void VulkanRenderer::updateFilmstripThumbnail(int cell, const std::string& key, const uint8_t* rgba, int width,
-                                              int height) {
-    if (cell < 0 || cell >= kFilmstripCells || !rgba || width <= 0 || height <= 0 || device_ == VK_NULL_HANDLE ||
+void VulkanRenderer::updateFilmstripThumbnail(const std::string& key, const uint8_t* rgba, int width, int height) {
+    if (key.empty() || !rgba || width <= 0 || height <= 0 || device_ == VK_NULL_HANDLE ||
         textPool_ == VK_NULL_HANDLE || textSetLayout_ == VK_NULL_HANDLE) {
         return;
     }
-    CardThumbnail& t = stripThumbs_[cell];
-    if (t.ready && t.path == key) return;  // already there
-    reapStripUpload(t);                    // (no wait: it only clears the flag once the fence signalled)
-    if (t.uploadPending) return;           // still copying the previous one: try again next frame
-    if (t.path != key || !t.ready) releaseStripThumb(cell);  // a reused / half-built cell: a fresh image
+    if (stripThumbFind(key) >= 0) return;  // already there (in whichever slot)
+    // A slot for it: an empty one, else the one drawn longest ago that no visible cell shows now and
+    // whose previous copy is finished (never waited for: all busy means "try again next frame").
+    int slot = -1;
+    for (int i = 0; i < kStripThumbSlots; ++i) {
+        CardThumbnail& c = stripThumbs_[i];
+        reapStripUpload(c);  // (no wait: it only clears the flag once the fence signalled)
+        if (c.uploadPending) continue;
+        bool visible = false;
+        if (c.ready) {
+            for (const FilmstripItem& it : filmstrip_.items) {
+                if (it.key == c.path) {
+                    visible = true;
+                    break;
+                }
+            }
+        }
+        if (visible) continue;
+        if (!c.ready) {
+            slot = i;
+            break;
+        }
+        if (slot < 0 || c.lastUse < stripThumbs_[slot].lastUse) slot = i;
+    }
+    if (slot < 0) return;
+    CardThumbnail& t = stripThumbs_[slot];
+    releaseStripThumb(slot);  // (its old image is retired: earlier frames may still sample it)
+    // The picture part of the thumbnail (the cache centres a portrait / square / very wide one on a
+    // transparent canvas): the cell is drawn in that shape.
+    {
+        int x0 = width, y0 = height, x1 = -1, y1 = -1;
+        for (int y = 0; y < height; ++y) {
+            const uint8_t* row = rgba + static_cast<std::size_t>(y) * width * 4;
+            for (int x = 0; x < width; ++x) {
+                if (row[x * 4 + 3] > 8) {
+                    if (x < x0) x0 = x;
+                    if (x > x1) x1 = x;
+                    if (y < y0) y0 = y;
+                    if (y > y1) y1 = y;
+                }
+            }
+        }
+        if (x1 >= x0 && y1 >= y0 && (x1 - x0 + 1) * 4 >= width / 4 && (y1 - y0 + 1) * 4 >= height / 4) {
+            t.content[0] = static_cast<float>(x0) / width;
+            t.content[1] = static_cast<float>(y0) / height;
+            t.content[2] = static_cast<float>(x1 + 1) / width;
+            t.content[3] = static_cast<float>(y1 + 1) / height;
+        }
+        t.contentAspect = (t.content[2] - t.content[0]) * static_cast<float>(width) /
+                          std::max(1e-6f, (t.content[3] - t.content[1]) * static_cast<float>(height));
+    }
 
     const VkDeviceSize sz = static_cast<VkDeviceSize>(width) * height * 4;
     if (t.uploadCmd == VK_NULL_HANDLE) {
@@ -3704,8 +3761,7 @@ bool VulkanRenderer::focusedElementCentre(float& x, float& y) const {
         const int n = static_cast<int>(actionMenu_.options.size());
         if (sel < 0) return false;
         const int page = actionMenu_.page;
-        if (page == menupage::Main || page == menupage::MoveTo || page == menupage::Format || page == menupage::Tracks ||
-            page == menupage::Chromium || page == menupage::VrQuestion) {
+        if (menupage::isPlainList(page)) {
             if (sel >= n) return false;
             return at(hub::actionMenuOption(sel, n, page == menupage::Tracks ? hub::kTracksRowHalfW : 0.38f));
         }
@@ -4041,8 +4097,7 @@ void VulkanRenderer::updatePointer() {
                 }
                 if (actionMenuCloseHovered_) {
                     // (nothing else under the X)
-                } else if (actionMenu_.page == menupage::Main || actionMenu_.page == menupage::MoveTo || actionMenu_.page == menupage::Format || actionMenu_.page == menupage::Tracks || actionMenu_.page == menupage::Chromium ||
-                    actionMenu_.page == menupage::VrQuestion) {
+                } else if (menupage::isPlainList(actionMenu_.page)) {
                     for (int i = 0; i < optCount; ++i) {
                         if (hub::actionMenuOption(i, optCount, actionMenu_.page == menupage::Tracks ? hub::kTracksRowHalfW : 0.38f)
                                 .contains(hx, hyy, 0.002f)) {
@@ -4779,10 +4834,10 @@ bool VulkanRenderer::initText() {
     dl.pBindings = &lb;
     PIXELVR_VK_CHECK(
         vkCreateDescriptorSetLayout(device_, &dl, nullptr, &textSetLayout_));
-    VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 64};
+    VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 96};
     VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     dp.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
-    dp.maxSets = 64;
+    dp.maxSets = 96;
     dp.poolSizeCount = 1;
     dp.pPoolSizes = &ps;
     PIXELVR_VK_CHECK(vkCreateDescriptorPool(device_, &dp, nullptr, &textPool_));
@@ -8663,10 +8718,30 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
             const int n = static_cast<int>(filmstrip_.items.size());
             const float firstCx = filmstripFirstCx(n) + filmstrip_.shift;
             const float hw = 0.5f * kFilmstripCellW, hh = 0.5f * kFilmstripCellH;
+            ++stripThumbTick_;
+            // Each cell's texture (by its item's key, so a slide never re-uploads) and its shape: a
+            // thumbnail's picture part (a portrait one is narrow) fitted into the cell, so the frame
+            // hugs the picture instead of a fixed 16:9 box around it.
+            int thumbOf[kFilmstripCells];
+            float cellHw[kFilmstripCells], cellHh[kFilmstripCells];
+            for (int i = 0; i < n; ++i) {
+                const FilmstripItem& it = filmstrip_.items[static_cast<std::size_t>(i)];
+                thumbOf[i] = it.hasThumb ? stripThumbFind(it.key) : -1;
+                cellHw[i] = hw;
+                cellHh[i] = hh;
+                if (thumbOf[i] < 0) continue;
+                CardThumbnail& th = stripThumbs_[thumbOf[i]];
+                th.lastUse = stripThumbTick_;
+                const float aspect = th.contentAspect;
+                if (aspect <= 0.0f) continue;
+                if (aspect < hw / hh) cellHw[i] = std::max(0.25f * hw, hh * aspect);
+                else cellHh[i] = std::max(0.25f * hh, hw / aspect);
+            }
             bindPipe(uiPipeline_);
             for (int i = 0; i < n; ++i) {
                 const FilmstripItem& it = filmstrip_.items[static_cast<std::size_t>(i)];
                 const float cx = firstCx + static_cast<float>(i) * kFilmstripPitch;
+                const float hw = cellHw[i], hh = cellHh[i];
                 const bool hov = pointerOnFilmstrip_ && filmstripHoverCell_ == i;
                 const bool cur = it.current;
                 if (cur) {
@@ -8683,11 +8758,10 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                 flushText();
                 bindPipe(thumbPipeline_);
                 for (int i = 0; i < n; ++i) {
-                    const FilmstripItem& it = filmstrip_.items[static_cast<std::size_t>(i)];
-                    CardThumbnail& th = stripThumbs_[i];
-                    if (!it.hasThumb || it.key.empty() || !th.ready || th.set == VK_NULL_HANDLE || th.path != it.key) {
-                        continue;
-                    }
+                    if (thumbOf[i] < 0) continue;
+                    const CardThumbnail& th = stripThumbs_[thumbOf[i]];
+                    if (th.set == VK_NULL_HANDLE) continue;
+                    const float hw = cellHw[i], hh = cellHh[i];
                     vkCmdBindDescriptorSets(commandBuffer_, VK_PIPELINE_BIND_POINT_GRAPHICS, textPipelineLayout_, 0, 1,
                                             &th.set, 0, nullptr);
                     const float cx = firstCx + static_cast<float>(i) * kFilmstripPitch;
@@ -8701,8 +8775,10 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                     tp.rect[1] = stripCy - hh;
                     tp.rect[2] = 2.0f * hw;
                     tp.rect[3] = 2.0f * hh;
-                    tp.uv[2] = 1.0f;
-                    tp.uv[3] = 1.0f;
+                    tp.uv[0] = th.content[0];
+                    tp.uv[1] = th.content[1];
+                    tp.uv[2] = th.content[2];
+                    tp.uv[3] = th.content[3];
                     vkCmdPushConstants(commandBuffer_, textPipelineLayout_,
                                        VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
                                        sizeof(TextPush), &tp);
@@ -8715,9 +8791,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
             for (int i = 0; i < n; ++i) {
                 const FilmstripItem& it = filmstrip_.items[static_cast<std::size_t>(i)];
                 const float cx = firstCx + static_cast<float>(i) * kFilmstripPitch;
-                CardThumbnail& th = stripThumbs_[i];
-                const bool thumb = it.hasThumb && !it.key.empty() && th.ready && th.path == it.key;
-                if (thumb) continue;
+                if (thumbOf[i] >= 0) continue;
                 drawUiElement(vpPanel, cx, stripCy + 0.008f, 0.020f, 0.020f,
                               it.clip ? UiShape::Play : UiShape::Files, textSecondaryCol);
                 char num[16];
@@ -10824,8 +10898,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                       [&](int a, int b) { return arrTiles[a].depth < arrTiles[b].depth; });
         }
 
-        if (actionMenu_.page == menupage::Main || actionMenu_.page == menupage::MoveTo || actionMenu_.page == menupage::Format || actionMenu_.page == menupage::Tracks || actionMenu_.page == menupage::Chromium ||
-            actionMenu_.page == menupage::VrQuestion) {
+        if (menupage::isPlainList(actionMenu_.page)) {
             const float btnHalfW = actionMenu_.page == menupage::Tracks ? hub::kTracksRowHalfW : 0.38f;
             const float btnHalfH = tok::kCtlS;
             for (int i = 0; i < menuOptCount; ++i) {
@@ -11272,8 +11345,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
             }
         }
 
-        if (actionMenu_.page == menupage::Main || actionMenu_.page == menupage::MoveTo || actionMenu_.page == menupage::Format || actionMenu_.page == menupage::Tracks || actionMenu_.page == menupage::Chromium ||
-            actionMenu_.page == menupage::VrQuestion) {
+        if (menupage::isPlainList(actionMenu_.page)) {
             if (actionMenu_.page == menupage::Main && !actionMenu_.footer.empty()) {  // "B: Close" under the rows
                 drawFitCentered(0.0f, -mHalfH + 0.034f, mHalfW * 1.8f, scCaption, slateCol, actionMenu_.footer);
             }

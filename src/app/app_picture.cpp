@@ -332,7 +332,7 @@ bool App::clipEngineOpening(const ScreenState& sc) const {
 }
 
 // ---- .webm clips in the slideshow (the video path, docs/PICTURE_VIEWER.md 6.4) ---------------------
-// Each clip plays on its own MediaEngine (hardware decode on the headset, the clip's own audio through
+// Each clip plays on its own MediaEngine (software decode up to 4K: clip_engine.hpp; the clip's own audio through
 // the screen's volume / mute) while the picture dock and the slideshow logic stay in charge of stepping
 // and the timing. The frame thread only talks to that engine through ClipEngineSession (clip_engine.hpp):
 // open() runs on a worker, close() on the reaper, so a step, an end of clip or a close never waits for
@@ -882,23 +882,26 @@ void App::updateFilmstrip(int slot) {
             } else {
                 // No listing data: never start an unkeyed network read, but keep a thumbnail this cell
                 // already has (e.g. the browser was closed meanwhile).
-                have = renderer_.filmstripThumbnailReady(i, path);
+                have = renderer_.filmstripThumbnailReady(path);
             }
         } else {
             thumbnailCache_.request(path, /*highPriority=*/true);  // local or vault
         }
         it.hasThumb = have;
         f.items.push_back(it);
-        if (have && uploads < 2 && !renderer_.filmstripThumbnailReady(i, path)) {
-            std::vector<uint8_t> rgba;
-            if (thumbnailCache_.get(path, rgba)) {
-                renderer_.updateFilmstripThumbnail(i, path, rgba.data(), ThumbnailCache::kWidth,
-                                                   ThumbnailCache::kHeight);
-                ++uploads;
-            }
+    }
+    // The cells first, then the uploads: the renderer keeps the textures of the cells on show and reuses
+    // an off-screen one, and a texture belongs to its item (a slide or a drag re-uploads nothing).
+    renderer_.setFilmstrip(f);
+    for (const VulkanRenderer::FilmstripItem& it : f.items) {
+        if (uploads >= 2) break;
+        if (!it.hasThumb || renderer_.filmstripThumbnailReady(it.key)) continue;
+        std::vector<uint8_t> rgba;
+        if (thumbnailCache_.get(it.key, rgba)) {
+            renderer_.updateFilmstripThumbnail(it.key, rgba.data(), ThumbnailCache::kWidth, ThumbnailCache::kHeight);
+            ++uploads;
         }
     }
-    renderer_.setFilmstrip(f);
 }
 
 void App::filmstripSelect(int slot, int cell) {
