@@ -66,8 +66,15 @@ ClipEngineReaper& clipEngineReaper();
 
 // One screen's slideshow clip engine. `Engine` needs open(path), close() (MediaEngine; a fake in the
 // tests may add abortOpen()).
-// Slideshow clips of at most this size never use the hardware decoder (see startOpen).
-inline constexpr long long kClipSoftwareDecodePixels = 3840LL * 2160LL;
+// Slideshow clips never use the hardware decoder (see startOpen): any size is decoded in software.
+inline constexpr long long kClipSoftwareDecodePixels = 1LL << 40;
+
+// Where a slideshow clip's timeline seek lands: inside the clip and a moment before its end (a seek onto
+// the end would make a running slideshow advance at once).
+inline double clipSeekTarget(double t, double duration) {
+    const double last = duration > 0.25 ? duration - 0.25 : 0.0;
+    return t < 0.0 ? 0.0 : (t > last ? last : t);
+}
 
 template <class Engine>
 class ClipEngineSession {
@@ -87,8 +94,8 @@ public:
         if (opening_ || abandoned_) return false;
         retireEngine();  // (an engine whose open failed was kept for lastError(): its close goes to the reaper)
         auto engine = std::make_shared<Engine>();
-        // A clip up to 4K is decoded in software (MediaEngine::setSoftwareDecodeUpTo: the hardware decoder's
-        // quick open / close per clip crashed the headset's kernel). (A test's fake engine has no decoder.)
+        // A clip is decoded in software (MediaEngine::setSoftwareDecodeUpTo: the hardware decoder's quick
+        // open / close per clip crashed the headset's kernel). (A test's fake engine has no decoder.)
         if constexpr (requires { engine->setSoftwareDecodeUpTo(0LL); }) {
             engine->setSoftwareDecodeUpTo(kClipSoftwareDecodePixels);
         }

@@ -924,6 +924,7 @@ static void testWebClips() {
         check(isWebClipFile(c.name) && !isPictureFile(c.name), std::string(c.name) + ": a web clip, not a picture");
         MediaEngine e;
         e.setMuted(true);
+        e.setSoftwareDecodeUpTo(kClipSoftwareDecodePixels);  // (as every slideshow clip: never the V4L2 decoder)
         if (!e.open(out)) {
             check(false, std::string(c.name) + " opens as a video (" + e.lastError() + ")");
             continue;
@@ -1136,6 +1137,15 @@ static void testClipEngines() {
         }
         reaper.drain();
         FakeEngine::closeSleepMs.store(0);
+    }
+    {
+        // A clip's timeline seek stays inside the clip and a moment before its end (a seek onto the end
+        // would make a running slideshow advance at once).
+        check(clipSeekTarget(-3.0, 10.0) == 0.0 && clipSeekTarget(4.0, 10.0) == 4.0,
+              "a clip timeline seek inside the clip lands where it was let go (before the start: 0)");
+        check(std::fabs(clipSeekTarget(10.0, 10.0) - 9.75) < 1e-9 && std::fabs(clipSeekTarget(99.0, 10.0) - 9.75) < 1e-9,
+              "a clip timeline seek at or past the end lands 0.25 s before it");
+        check(clipSeekTarget(0.1, 0.2) == 0.0, "a clip shorter than 0.25 s is seeked to its start");
     }
 }
 

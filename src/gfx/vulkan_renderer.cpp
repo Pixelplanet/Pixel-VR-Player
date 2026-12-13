@@ -4539,8 +4539,9 @@ void VulkanRenderer::updatePointer() {
             break;
         }
 
-        // Draggable timeline track (top band of dock): a picture screen has none
-        if (!pictureDock_.active) {
+        // Draggable timeline track (top band of dock): a picture screen has none (a clip in the
+        // slideshow with a known length has)
+        if (!pictureDock_.active || pictureDock_.timeline) {
             const float trackY = kBarY + 0.150f;
             if (hyy >= trackY - 0.045f && hyy <= trackY + 0.045f &&
                 hx >= -0.58f && hx <= 0.58f) {
@@ -8307,14 +8308,16 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
         const float* trackBg = tok::kTrack.data();
         const float* thumbCol = tok::kKnob.data();
 
-        const bool picDock = pictureDock_.active;  // a picture has no timeline: the groove carries its details
-        if (!picDock) {
+        const bool picDock = pictureDock_.active;
+        // A picture has no timeline: the groove carries its details (a slideshow clip's timeline is drawn).
+        const bool picInfo = picDock && !pictureDock_.timeline;
+        if (!picInfo) {
             drawUiElement(vpPanel, 0.0f, trackY, trackHalfW, trackHalfH,
                           UiShape::RoundedBox, trackBg, 1.0f);
         }
 
         const float p = std::clamp(transportProgress_, 0.0f, 1.0f);
-        if (p > 0.002f && !picDock) {
+        if (p > 0.002f && !picInfo) {
             const float fillW = trackHalfW * p;
             const float fillCx = -trackHalfW + fillW;
             const float fillGlow[4] = {
@@ -8348,7 +8351,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
         // Plugin heat (e.g. funscript intensity) as a small graph just above the track: one rounded
         // bar per bin, taller and warmer the more intense (teal -> amber -> red), the part already
         // played dimmed, on a faint baseline.
-        if (!transportHeat_.empty() && transportLive_ == 0 && !picDock) {
+        if (!transportHeat_.empty() && transportLive_ == 0 && !picInfo) {
             const int n = static_cast<int>(transportHeat_.size());
             const float binW = 2.0f * trackHalfW / static_cast<float>(n);
             const float baseY = trackY + 0.011f;
@@ -8448,7 +8451,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
         const float bubbleY = trackY + 0.034f + bubbleHh;
 
         const float thumbX = -trackHalfW + 2.0f * trackHalfW * p;
-        if (!picDock) {
+        if (!picInfo) {
             drawBox(vpPanel, thumbX, trackY, 0.011f, 0.024f, thumbCol, tok::kRadiusPill, tok::kBorderRest, kGlassRim);
         }
 
@@ -8654,10 +8657,15 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
             if (picDock) {
                 // The groove: file name (left), "12 / 48" (centre, big), size and turn (right).
                 const float innerL = -(kDockHalfW - 0.045f) + 0.034f, innerR = (kDockHalfW - 0.045f) - 0.034f;
-                const float infoW = std::min(0.40f, measureString(pillSc, pictureDock_.info));
-                drawFit(innerR - infoW, trackY, 0.40f, pillSc, textSecondaryCol, pictureDock_.info);
-                withHeadingFont([&] { drawFitCentered(0.0f, trackY, 0.30f, timeSc, themeTextCol, pictureDock_.counter); });
-                drawFit(innerL, trackY, 0.44f, pillSc, themeTextCol, pictureDock_.name);
+                if (picInfo) {
+                    const float infoW = std::min(0.40f, measureString(pillSc, pictureDock_.info));
+                    drawFit(innerR - infoW, trackY, 0.40f, pillSc, textSecondaryCol, pictureDock_.info);
+                    withHeadingFont([&] { drawFitCentered(0.0f, trackY, 0.30f, timeSc, themeTextCol, pictureDock_.counter); });
+                    drawFit(innerL, trackY, 0.44f, pillSc, themeTextCol, pictureDock_.name);
+                } else {
+                    // A clip's timeline fills the groove: only "3 / 12" stays, left of the elapsed time.
+                    drawFit(innerL, trackY, 0.12f, pillSc, textSecondaryCol, pictureDock_.counter);
+                }
                 const CtrlButtonRect rRl = get_ctrl_button_rect(static_cast<int>(CtrlButton::Recenter));
                 const CtrlButtonRect rRr = get_ctrl_button_rect(static_cast<int>(CtrlButton::Volume));
                 drawFitCentered(rRl.cx, rRl.cy, rRl.hw * 1.7f, pillSc, themeTextCol, "Rotate Left");

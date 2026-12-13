@@ -87,6 +87,8 @@ private:
     std::chrono::steady_clock::time_point navNextRepeatX_{};
     bool scrubbing_ = false;     // dragging the timeline / stick-scrubbing
     double scrubTarget_ = 0.0;   // pending scrub position (seconds)
+    int scrubClipSlot_ = -1;          // a slideshow clip's timeline drag: the screen and the clip
+    uint32_t scrubClipSerial_ = 0;    // (ScreenState::picClipSerial) it started on
     // Web screens only: after a scrub commits, the bar keeps showing the target
     // until the page reports a time near it (its time trails the seek). Any other
     // seek clears it (curSeek / curSeekRelative). -1 = no hold.
@@ -643,6 +645,8 @@ private:
         bool picClip = false;             // the slide on show is a clip
         bool picClipReady = false;        // its first frame is on the screen (the slideshow's timers run)
         bool picClipEofSeen = false;      // its end was handled (no repeat while the engine still says eof)
+        uint32_t picClipSerial = 0;       // changes with every clip started / stopped (timeline drags)
+        int picClipSeekPending = 0;       // frames left in which an end is not taken (a timeline seek in flight)
         // The clip's own engine (app/clip_engine.hpp): open() on a worker, close() on the reaper. The
         // frame thread never opens, closes or joins one, so a step / an end of clip cannot stall the view.
         ClipEngineSession<MediaEngine> clip;
@@ -862,6 +866,9 @@ private:
     // A picture screen's .webm clip whose open() thread still owns the engine: its fields are not safe
     // to read on the frame thread yet (the video path keeps sc.open false until its open is joined).
     bool clipEngineOpening(const ScreenState& sc) const;
+    // The slideshow clip on show whose timeline can be used (open, showing frames, a known length), else
+    // null. Frame thread only; never kept across frames.
+    MediaEngine* clipTimelineEngine(int slot);
 #endif
     void pictureForgetPrivate();                  // vault locked: no vault name or turn stays
     std::unordered_map<std::string, int> pictureTurns_;  // quarter turns by file, this session only

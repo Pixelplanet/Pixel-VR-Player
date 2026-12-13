@@ -10,6 +10,7 @@
 #include "util/logging.hpp"
 #include "util/media_files.hpp"
 
+#include <unistd.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -331,8 +332,18 @@ bool App::clipEngineOpening(const ScreenState& sc) const {
     return sc.picture && (sc.clip.busy() || sc.openAbandoned || sc.opening);
 }
 
+MediaEngine* App::clipTimelineEngine(int slot) {
+    if (slot < 0 || slot >= VulkanRenderer::kMaxVideoSlots) return nullptr;
+    ScreenState& sc = screens_[slot];
+    // Only a clip that is open and showing frames (never while its session opens or is abandoned: then
+    // its worker owns the engine). Read again every frame: a retired engine is freed by the reaper.
+    if (!sc.picture || !sc.open || !sc.picClip || !sc.picClipReady || sc.clip.busy()) return nullptr;
+    MediaEngine* e = sc.clip.engine();
+    return (e != nullptr && e->duration() > 0.0) ? e : nullptr;  // (no length: no timeline, the old dock)
+}
+
 // ---- .webm clips in the slideshow (the video path, docs/PICTURE_VIEWER.md 6.4) ---------------------
-// Each clip plays on its own MediaEngine (software decode up to 4K: clip_engine.hpp; the clip's own audio through
+// Each clip plays on its own MediaEngine (software decode: clip_engine.hpp; the clip's own audio through
 // the screen's volume / mute) while the picture dock and the slideshow logic stay in charge of stepping
 // and the timing. The frame thread only talks to that engine through ClipEngineSession (clip_engine.hpp):
 // open() runs on a worker, close() on the reaper, so a step, an end of clip or a close never waits for
@@ -351,6 +362,9 @@ void App::startPictureClip(int slot, const std::string& path) {
         return;
     }
     sc.picClip = true;
+    ++sc.picClipSerial;
+    sc.picClipSeekPending = 0;  // (a timeline drag on the previous clip never seeks this one)
+    if (slot == selectedScreen_) renderer_.clearScrubPreview();
     sc.picClipReady = false;
     sc.picClipEofSeen = false;
     sc.picClipDuration = 0.0;
@@ -369,9 +383,15 @@ void App::stopPictureClip(int slot, bool keepLastFrame) {
     ScreenState& sc = screens_[slot];
     sc.picClipPendingPath.clear();
     if (!sc.picClip && !sc.clip.busy()) return;
+    ++sc.picClipSerial;
+    if (slot == selectedScreen_) renderer_.clearScrubPreview();
     // The renderer's dma-buf references go before the engine is retired: the close runs on the reaper and
-    // must not find frames the GPU still samples.
+    // must not find frames the GPU still samples. A frame the renderer did not take (a failed import)
+    // still holds a reference into the clip's decoder: it goes too, so the decoder's last release is the
+    // reaper's close and never a later frame on this thread.
     renderer_.releaseVideoFrame(slot, keepLastFrame);
+    if (sc.drmFrame.fd >= 0) ::close(sc.drmFrame.fd);
+    sc.drmFrame = {};
     sc.clip.stop();  // close() on the reaper thread; an open still running is reaped when it returns
     if (!keepLastFrame) renderer_.clearVideo(slot);
     sc.picClip = false;
@@ -713,10 +733,22 @@ void App::updatePictures(float dt) {
                 if (!eng->paused()) eng->setPaused(true);
                 continue;
             }
+            // The user holds this clip's timeline: no end and no interval advance until the drag is let
+            // go (its one seek then decides where the clip goes on).
+            if (scrubbing_ && slot == selectedScreen_ && scrubClipSlot_ == slot &&
+                scrubClipSerial_ == sc.picClipSerial) {
+                continue;
+            }
             // Its end: an animated-GIF-like "play once, then next" when the slideshow runs, else a loop
             // (exactly what a GIF does: a paused slideshow keeps it animating but never advances). The
             // clip is never held paused; only its sound is off while the slideshow is paused.
-            const bool eof = eng->eof();
+            bool eof = eng->eof();
+            if (sc.picClipSeekPending > 0) {
+                // A timeline seek in flight: an end the decode thread reported before taking it is not
+                // the clip's end (the seek lands 0.25 s before it, so a real end comes later).
+                --sc.picClipSeekPending;
+                eof = false;
+            }
             if (eof && !sc.picClipEofSeen) {
                 sc.picClipEofSeen = true;
                 const SlideshowController::ClipEndAction end = sc.show.onClipEnded();
@@ -1144,7 +1176,9 @@ void App::pictureDock(int slot, bool selected) {
             d.info = sc.picJob && sc.picJob->isTurn ? "Turning..." : "Loading...";
 #ifdef PIXELVR_HAVE_MEDIA
         } else if (sc.picClip) {
-            // A .webm clip: the picture dock stays, with the clip's details (no track picker, no timeline).
+            // A .webm clip: the picture dock stays, with the clip's details (no track picker); a clip with
+            // a known length shows the video timeline in the dock's groove instead (scrub it like a video).
+            d.timeline = clipTimelineEngine(slot) != nullptr;
             const MediaEngine* eng = sc.clip.engine();
             std::snprintf(buf, sizeof(buf), "%d x %d", eng != nullptr ? eng->width() : 0,
                           eng != nullptr ? eng->height() : 0);

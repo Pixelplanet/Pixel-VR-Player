@@ -125,6 +125,9 @@ void ScrubPreview::setSource(const std::string& path, int stereoMode) {
     ++sourceGen_;
     hasRequest_ = false;
     resultNew_ = false;
+    // The old source's preview is not this one's: a request for the same 2 s slot must decode again.
+    result_.clear();
+    resultSec_ = -1.0;
     cv_.notify_all();
 }
 

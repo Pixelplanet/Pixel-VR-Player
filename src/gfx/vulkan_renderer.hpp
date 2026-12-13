@@ -408,6 +408,9 @@ public:
         std::string counter;  // "12 / 48"
         std::string info;     // "4032x3024  90 deg" or "Loading..."
         bool rotateEnabled = true;
+        // A slideshow clip with a known length: the groove shows the video timeline (setTransport's
+        // progress / times, dragged like a video's) with only the counter beside it.
+        bool timeline = false;
     };
     void setPictureDock(const PictureDock& d);
     // The free left pill (where Recenter was) on a video screen's dock: "Loop: Off" / "Loop: On".

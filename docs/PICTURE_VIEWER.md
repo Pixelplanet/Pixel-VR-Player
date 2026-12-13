@@ -72,7 +72,7 @@ When the selected screen is a picture screen (`renderer_.setPictureDock(...)`), 
 ```
 
 **VR Ergonomics**:
-- **No seek bar**: clicking/dragging the top info groove does not scrub; instead it shows the current filename on the left (elided cleanly), a large bold **`12 / 48`** counter in the centre (using the heading font), and image metadata on the right (`3840×2160`, `GIF · 24f`, `90°`/`180°`/`270°` when rotated, `CLIP · 4.2 s` for a `.webm` slide, or `Loading…`).
+- **No seek bar** (except for a `.webm` clip with a known length: section 6.4, *Timeline*): clicking/dragging the top info groove does not scrub; instead it shows the current filename on the left (elided cleanly), a large bold **`12 / 48`** counter in the centre (using the heading font), and image metadata on the right (`3840×2160`, `GIF · 24f`, `90°`/`180°`/`270°` when rotated, `CLIP · 4.2 s` for a `.webm` slide, or `Loading…`).
 - **Slideshow state is visible**: while the slideshow is paused with more than one item, the info groove starts with `PAUSED · …` (the hero button then shows the Play icon, its tooltip "Start slideshow"). Pressing Play/Pause (dock, `A`, or the controller bind) also shows a 3 s `Slideshow: every N s` / `Slideshow paused` title and a dock hint.
 - **The filmstrip** (section 10) sits directly **above** the dock and appears/hides with it. (Below the dock it was another 9 cm further down than the dock's own bottom edge — near the hips on the
   Frame; above it its cells are about 20° below the eyes, in the same down-glance as the dock.)
@@ -237,13 +237,33 @@ the folder's slideshow, in the folder's order, and behaves like an animated GIF 
 decoded into frames.
 
 **Decision: the video path.** A slideshow clip plays on the picture screen's own `MediaEngine`, exactly as
-a video would on that screen: hardware decode on the headset (V4L2-M2M / DMA-BUF like a video), the
+a video would on that screen, but always **decoded in software** (see "Software decode" below), the
 screen shows the video frame, and the clip's audio comes out as it would for a video. The picture dock,
 `i / N` counter, screen title and Prev/Next/Play-Pause stay the picture ones. The reason for not decoding
 frames like a GIF: the GIF caps (2048 px, 240 frames, 128 MiB) exist because a GIF is held in RAM as RGBA
 frames; web clips are routinely longer than 240 frames (12 s at 25 fps is 300), so a frame-decoded clip
 would be truncated or huge, while the video path streams it with one frame of memory and the hardware
 decoder the player already uses.
+
+**Software decode (2026-12-13).** Stepping back and forth through a slideshow with hardware-decoded VP9
+clips crashed the headset's kernel: `BUG: Bad page map` on a `qcom-iris-decoder` (`/dev/video22`)
+mapping, then an oops in `__zap_vma_range` inside the `munmap` of a capture buffer, while a retired clip
+engine was closed. The dying thread held the player's mmap lock: the player, its watchdog, journald and
+sshd all blocked and the headset needed a hard reset. Opening and closing a hardware decoder session
+every few seconds is the pattern the Iris driver does not survive, and a slideshow is exactly that, so
+every clip engine is told `MediaEngine::setSoftwareDecodeUpTo(kClipSoftwareDecodePixels)` (any size)
+and never opens `/dev/video*`. Web clips are short and small; software VP8 / VP9 / AV1 handles them.
+Videos (and Play Folder's *video* playlist) keep the hardware decoder. `stopPictureClip()` also drops a
+frame the renderer did not import (`ScreenState::drmFrame`), so a decoder's last reference is always
+released by its engine's close.
+
+**Timeline.** A clip with a known length shows the video timeline in the dock's groove (only the
+`i / N` counter stays, at the left): drag it or push the right stick to scrub, one seek on release
+(`App::clipTimelineEngine`, `curSeek`). The seek lands at most 0.25 s before the end (`clipSeekTarget`)
+so a running slideshow does not advance at once; while the timeline is held the slideshow neither ends
+the clip nor advances, and a slide that changes mid-drag drops the seek (`ScreenState::picClipSerial`).
+The keyframe preview works for local and vault clips. The D-pad and the bumpers keep stepping slides
+(the left stick's ±30 s step is off on a clip). A panel opening during a scrub drops it.
 
 **What is a slideshow clip.** `isWebClipFile(name)` = `.webm` (in `src/util/media_files.hpp`). Only
 `.webm` joins the slideshow (`FolderMediaKind::PicturesAndClips`); a `.webm` opened from the browser on

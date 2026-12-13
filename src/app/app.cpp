@@ -3754,7 +3754,12 @@ bool App::curPaused() {
 }
 
 double App::curPosition() {
-    if (cur().picture) return 0.0;
+    if (cur().picture) {  // a slideshow clip with a known length has the timeline
+#ifdef PIXELVR_HAVE_MEDIA
+        if (const MediaEngine* e = clipTimelineEngine(selectedScreen_)) return e->position();
+#endif
+        return 0.0;
+    }
     if (cur().web) return webHosts_[selectedScreen_].media().position;
 #ifdef PIXELVR_HAVE_MEDIA
     return cur().engine.position();
@@ -3764,7 +3769,12 @@ double App::curPosition() {
 }
 
 double App::curDuration() {
-    if (cur().picture) return 0.0;  // no timeline
+    if (cur().picture) {  // no timeline, except for a slideshow clip with a known length
+#ifdef PIXELVR_HAVE_MEDIA
+        if (const MediaEngine* e = clipTimelineEngine(selectedScreen_)) return e->duration();
+#endif
+        return 0.0;
+    }
     if (cur().web) {
         const BrowserHost::Media& m = webHosts_[selectedScreen_].media();
         if (!m.present) return 0.0;
@@ -3820,7 +3830,22 @@ bool App::webSeekBlocked() const {
 
 void App::curSeek(double t) {
     scrubHoldPos_ = -1.0;  // a newer seek replaces any scrub display hold
-    if (cur().picture) return;
+    if (cur().picture) {
+#ifdef PIXELVR_HAVE_MEDIA
+        // A slideshow clip's timeline: one seek on release, into the clip the drag started on (the
+        // slide may have changed meanwhile), and never onto its very end (a running slideshow would
+        // advance at once).
+        MediaEngine* e = clipTimelineEngine(selectedScreen_);
+        ScreenState& sc = cur();
+        if (e == nullptr || (scrubClipSlot_ == selectedScreen_ && scrubClipSerial_ != sc.picClipSerial)) return;
+        // A stale end must not advance after this seek: neither one already reported nor one the decode
+        // thread reports before it takes the seek (updatePictures ignores the end until it has).
+        if (e->eof()) sc.picClipEofSeen = true;
+        sc.picClipSeekPending = 36;  // (~0.5 s: the decode thread takes the seek well before)
+        e->seek(clipSeekTarget(t, e->duration()));
+#endif
+        return;
+    }
     if (cur().web) {
         if (!webSeekBlocked()) webHosts_[selectedScreen_].mediaSeek(t);
         return;
@@ -9909,12 +9934,18 @@ int App::run() {
                     }
                     return scrubHoldPos_;
                 };
-                if (cur().open && !cur().picture) {
+                // A slideshow clip with a known length has the video timeline too (drag / right stick;
+                // the left stick and the D-pad keep stepping the slides).
+                bool clipTimeline = false;
+#ifdef PIXELVR_HAVE_MEDIA
+                clipTimeline = cur().picture && clipTimelineEngine(selectedScreen_) != nullptr;
+#endif
+                if (cur().open && (!cur().picture || clipTimeline)) {
                     // Unified stick mapping across Flat and 360/180 (when Bumper is not held):
-                    // Left stick X steps -/+30s; Right stick X scrubs continuously.
+                    // Left stick X steps -/+30s (not on a picture screen's clip); Right stick X scrubs continuously.
                     constexpr double kStep = 30.0;
                     const bool stepPush = std::fabs(in.thumbstickLX) >= std::fabs(in.thumbstickLY);
-                    if (!stepPush) {
+                    if (!stepPush || cur().picture) {
                         // a zoom push: no step
                     } else if (!bumperShift && in.thumbstickLX > 0.6f && seekStepArmed_) {
                         curSeekRelative(kStep);
@@ -9950,6 +9981,12 @@ int App::run() {
                     }
                     // Plugins (device outputs) pause while the user scrubs: stick or timeline drag.
                     pluginScrubbing_ = scrubInput || timelineDrag;
+                    if (scrubInput && !scrubbing_) {
+                        scrubClipSlot_ = cur().picture ? selectedScreen_ : -1;
+#ifdef PIXELVR_HAVE_MEDIA
+                        scrubClipSerial_ = cur().picClipSerial;
+#endif
+                    }
                     if (scrubInput) {
                         scrubbing_ = true;
                         if (hudShown || timelineDrag) interacted = true;
@@ -9961,7 +9998,13 @@ int App::run() {
                             scrubHoldScreen_ = selectedScreen_;
                             scrubHoldUntil_ = nowT + std::chrono::milliseconds(1500);
                         }
+                        scrubClipSlot_ = -1;
                     }
+                } else if (scrubbing_) {
+                    // The clip under a drag went away (it ended, failed, or the slide changed): no seek.
+                    scrubbing_ = false;
+                    pluginScrubbing_ = false;
+                    scrubClipSlot_ = -1;
                 }
                 if (interacted) {
                     lastControllerActivity_ = nowT;
@@ -10105,6 +10148,12 @@ int App::run() {
 #else
                 (void)interacted;
 #endif
+            } else if (scrubbing_) {
+                // A panel opened over a scrub (Menu, Settings, a share login): the scrub is dropped, not
+                // committed later with a stale target (and a held slideshow clip goes on).
+                scrubbing_ = false;
+                pluginScrubbing_ = false;
+                scrubClipSlot_ = -1;
             }
 
 #ifdef PIXELVR_HAVE_MEDIA
@@ -10115,13 +10164,18 @@ int App::run() {
             // for the hovered time and upload whatever the worker has finished.
             // Plex / Jellyfin streams (webSuspended, http) get it too: without it scrubbing showed
             // nothing until release (user report). The worker opens its own connection.
-            scrubPreview_.setSource(cur().open && !cur().web && !cur().picture && (!cur().webSuspended || isHttpUrl(cur().path)) &&
-                                            !isRemotePath(cur().path)
-                                        ? cur().path
-                                        : std::string(),
-                                    settings_.stereoMode() == 3 ? 0 : settings_.stereoMode());  // FS3D: one full view
-            if (cur().open && !cur().picture && renderer_.pointerOnTimeline() && cur().engine.duration() > 0.0) {
-                scrubPreview_.request(renderer_.pointerScrub() * cur().engine.duration());
+            {
+                // (A slideshow clip with a timeline gets it too: decoded on the preview's own worker.)
+                const bool clipTl = cur().picture && clipTimelineEngine(selectedScreen_) != nullptr;
+                scrubPreview_.setSource(cur().open && !cur().web && (!cur().picture || clipTl) &&
+                                                (!cur().webSuspended || isHttpUrl(cur().path)) && !isRemotePath(cur().path)
+                                            ? cur().path
+                                            : std::string(),
+                                        cur().picture ? 0 : (settings_.stereoMode() == 3 ? 0 : settings_.stereoMode()));  // FS3D: one full view
+                const double tlDur = cur().picture ? (clipTl ? curDuration() : 0.0) : cur().engine.duration();
+                if (cur().open && renderer_.pointerOnTimeline() && tlDur > 0.0) {
+                    scrubPreview_.request(renderer_.pointerScrub() * tlDur);
+                }
             }
             {
                 std::vector<uint8_t> pv;
