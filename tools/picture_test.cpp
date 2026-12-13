@@ -1706,10 +1706,12 @@ static void testThumbnails() {
         // upright result is "BRYG" quadrants of a 64x96 picture: cover-cropped to 384x216 the middle band remains.
         auto px = [&](const std::vector<uint8_t>& v, int x, int y) { return classify(&v[(static_cast<std::size_t>(y) * 384 + x) * 4]); };
         check(px(a, 96, 54) == 'R' && px(a, 288, 54) == 'G' && px(a, 96, 162) == 'B' && px(a, 288, 162) == 'Y', "landscape thumbnail: quadrants RGBY");
-        // portrait 64x96 upright = BRYG: top half B|R, bottom half Y|G; the card crops the middle 216/ (384*96/64=576) of it:
-        // the centre rows around y=108 sit exactly on the B/R-Y/G boundary, so sample slightly above and below
-        check(px(b, 96, 60) == 'B' && px(b, 288, 60) == 'R' && px(b, 96, 156) == 'Y' && px(b, 288, 156) == 'G',
+        // portrait 64x96 upright = BRYG: top half B|R, bottom half Y|G. A portrait thumbnail is fitted whole
+        // into the card (216 high, 144 wide, centred: x 120..264) on a transparent canvas.
+        check(px(b, 156, 54) == 'B' && px(b, 228, 54) == 'R' && px(b, 156, 162) == 'Y' && px(b, 228, 162) == 'G',
               "EXIF 6 thumbnail is upright (BRYG): the card shows the picture the right way up");
+        check(b[(static_cast<std::size_t>(108) * 384 + 40) * 4 + 3] == 0 && b[(static_cast<std::size_t>(108) * 384 + 344) * 4 + 3] == 0,
+              "a portrait thumbnail is fitted whole: transparent beside the picture, not cropped");
     }
     // a broken picture: no thumbnail, no crash
     writeAll(d + "/broken.jpg", std::vector<uint8_t>(2000, 7));
