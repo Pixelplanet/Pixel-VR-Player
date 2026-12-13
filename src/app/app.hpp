@@ -769,6 +769,17 @@ private:
     void playFolderCard(const std::string& dir);   // starts the worker listing
     void pollFolderPlay();                         // the frame loop: acts when the listing is back
     void startFolderVideos(const std::vector<std::string>& videos);  // a video playlist from the first one
+    void startFolderPictures(const std::string& first, const std::vector<std::string>& list);  // the slideshow (asks the screen)
+    bool pendingPictureFolder_ = false;              // "Play on which screen?" is for Play Folder's pictures
+    void clearPendingPlayFolder() {                  // no Play Folder waits for a screen any more (also its names)
+        pendingPlayFolderPath_.clear();
+        pendingPlayFolderList_.clear();
+        pendingPictureFolder_ = false;
+        pendingPicturePath_.clear();
+        pendingPictureList_.clear();
+    }
+    std::string pendingPicturePath_;                 // (the first one)
+    std::vector<std::string> pendingPictureList_;    // (the folder's list when it was read on a worker; else empty)
     std::string folderPlayDir_;                    // the folder the "which group?" question is about
     std::vector<std::string> folderPlayPictures_;
     std::vector<std::string> folderPlayVideos_;
@@ -845,6 +856,11 @@ private:
     float filmstripDrag_ = 0.0f;  // panel metres the grabbed strip is moved by, less whole cells already scrolled
     int filmstripStickDir_ = 0;  // the stick's strip-scroll latch (one cell per push)
     std::chrono::steady_clock::time_point filmstripScrollAt_{};  // last slide / drag of the strip
+    // The window moved by itself (an advance re-centred it, the stick slid it): the cells glide from
+    // where they were instead of jumping (panel metres, eased to 0).
+    float filmstripGlide_ = 0.0f;
+    int filmstripShownOffset_ = -1;  // the window's offset the cells were last drawn for
+    std::chrono::steady_clock::time_point filmstripGlideAt_{};
     void pictureToggleSlideshow(int slot);
     void pictureTurn(int slot, int quarterTurnsCw);
     void pictureShowLoaded(int slot);             // hands the decoded picture to the renderer

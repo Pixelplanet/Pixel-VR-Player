@@ -553,7 +553,7 @@ void App::loadMedia(const std::string& path, int slot, bool fromQueue) {
     }
     if (path == pendingPlayFolderPath_) {  // the file the browser's "Play Folder" was chosen on
         sc.videoPlaylist = true;
-        pendingPlayFolderPath_.clear(); pendingPlayFolderList_.clear();
+        clearPendingPlayFolder();
         filmstripSlot_ = -1;  // a new playlist: the strip's window starts again
     }
     pluginNamePath_[slot].clear();  // re-read the reported name (a vault file may have been renamed)
@@ -2488,7 +2488,7 @@ void App::performVaultLock() {
     VaultManager::instance().lock();
     pictureForgetPrivate();  // no turned vault picture is remembered
     renderer_.setVaultUnlocked(false);
-    pendingPlayFolderPath_.clear(); pendingPlayFolderList_.clear();  // (a "Play Folder" waiting for a screen is over too)
+    clearPendingPlayFolder();  // (a "Play Folder" waiting for a screen is over too)
     if (folderPlayJob_) {  // (a folder being listed for Play Folder: its listing may hold vault names)
         folderPlayJob_->cancelled.store(true);
         folderPlayJob_.reset();
@@ -2678,7 +2678,11 @@ void App::closeHub() {
 #endif
     settings_.close();
     downloadsWindow_ = false;
-    pendingPlayFolderPath_.clear(); pendingPlayFolderList_.clear();  // (its "play where?" picker goes with the hub)
+    clearPendingPlayFolder();  // (its "play where?" picker goes with the hub)
+    if (folderPlayJob_) {  // (a folder card's listing still running: it no longer plays anything)
+        folderPlayJob_->cancelled.store(true);
+        folderPlayJob_.reset();
+    }
     actionMenu_.visible = false;
     smbModal_.active = false;
     smbModal_.editingField = SmbModalState::Field::None;
@@ -4310,12 +4314,12 @@ bool App::looksImmersive(const std::string& path) {
 
 void App::playFromBrowser(const std::string& path) {
     if (refuseUnfinishedDownload(path)) {  // (before a screen picker or VR question)
-        pendingPlayFolderPath_.clear(); pendingPlayFolderList_.clear();    // (refused: no playlist is waiting for this file)
+        clearPendingPlayFolder();    // (refused: no playlist is waiting for this file)
         return;
     }
     if (path != pendingPlayFolderPath_) {
         // A file opened on its own is not part of a "Play Folder" playlist (any screen's old one ends).
-        pendingPlayFolderPath_.clear(); pendingPlayFolderList_.clear();
+        clearPendingPlayFolder();
         for (ScreenState& s : screens_) s.videoPlaylist = false;
     }
     // With several screens available and something already playing, ask where.
@@ -4783,7 +4787,7 @@ bool App::menuBack() {
         return true;
     }
     if (actionMenu_.page == menupage::ScreenPicker) {
-        pendingPlayFolderPath_.clear(); pendingPlayFolderList_.clear();  // one step back from "play where?": no screen chosen
+        clearPendingPlayFolder();  // one step back from "play where?": no screen chosen
     }
     if (actionMenu_.page == menupage::FolderPlay) {
         // ("Which group?" B'd away: the folder's listing goes with it.)
@@ -8498,7 +8502,7 @@ int App::run() {
                       actionMenu_.page != menupage::Tracks && actionMenu_.page != menupage::FolderPlay) ||
                      downloadsWindow_ || settings_.isOpen()))) {
                     if (actionMenu_.page == menupage::ScreenPicker) {
-                        pendingPlayFolderPath_.clear(); pendingPlayFolderList_.clear();  // the browser went away under "play where?"
+                        clearPendingPlayFolder();  // the browser went away under "play where?"
                     }
                     actionMenu_.visible = false;
                 } else {
@@ -8814,7 +8818,7 @@ int App::run() {
                                     folderPlayPictures_.clear();
                                     folderPlayVideos_.clear();
                                     if (opt.rfind("Play Pictures", 0) == 0) {
-                                        if (!pictures.empty()) openPicture(pictures.front(), -1, /*startPlaying=*/true, &pictures);
+                                        if (!pictures.empty()) startFolderPictures(pictures.front(), pictures);
                                     } else if (opt == "Play Videos") {
                                         startFolderVideos(videos);
                                     }
@@ -8966,6 +8970,14 @@ int App::run() {
                                         } else {
                                             if (pendingPlayPath_ == kWebPath) {
                                                 loadWeb(chosen, pendingWebUrl_, pendingWebKiosk_, pendingWebIncognito_);
+                                            } else if (pendingPictureFolder_ && pendingPlayPath_ == pendingPicturePath_) {
+                                                // Play Folder's pictures & clips: the slideshow, playing, on the
+                                                // chosen screen (with the folder's list when it was read already).
+                                                const std::vector<std::string> list = std::move(pendingPictureList_);
+                                                pendingPictureFolder_ = false;
+                                                pendingPictureList_.clear();
+                                                openPicture(pendingPlayPath_, chosen, /*startPlaying=*/true,
+                                                            list.empty() ? nullptr : &list);
                                             } else {
 #ifdef PIXELVR_HAVE_MEDIA
                                                 loadMedia(pendingPlayPath_, chosen);
@@ -8977,7 +8989,7 @@ int App::run() {
                                     } else {
                                         // Cancel: no screen chosen, so a "Play Folder" it was for is
                                         // abandoned (opening that file alone later must not resume it).
-                                        pendingPlayFolderPath_.clear(); pendingPlayFolderList_.clear();
+                                        clearPendingPlayFolder();
                                         actionMenu_.visible = false;
                                     }
                                 } else if (actionMenu_.page == menupage::DownloadJob) {

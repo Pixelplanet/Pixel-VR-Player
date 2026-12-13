@@ -425,7 +425,7 @@ public:
     static constexpr float kFilmstripCellH = 0.104f;
     // Thumbnails are kept per item (by key), not per cell: when the strip slides, a cell shows the texture
     // its new item already has, so nothing is uploaded again (a laser drag stays steady, no flicker).
-    static constexpr int kStripThumbSlots = kFilmstripCells + 8;
+    static constexpr int kStripThumbSlots = kFilmstripCells + 10;  // (window + 4 each side + 2 spare)
     struct FilmstripItem {
         bool hasThumb = false;  // the app may show a thumbnail for this key (its texture: by key)
         bool current = false;   // the item on the screen
@@ -437,9 +437,15 @@ public:
         int offset = 0;  // item index of the first cell
         int count = 0;   // items in the folder
         int current = 0; // index of the item on the screen
-        float shift = 0.0f;  // panel metres: a laser drag in progress moves the cells with the hand
-        std::vector<FilmstripItem> items;  // the visible cells (<= kFilmstripCells)
+        float shift = 0.0f;  // panel metres: a laser drag / a slide moves the cells by this
+        // items: `lead` items before the window, its `visible` cells, then the ones after it. While the
+        // strip is shifted, a cell is drawn as long as any part of it is inside the strip's own extent
+        // (clipped at the edges), so nothing pops in or out at the ends.
+        int lead = 0;
+        int visible = 0;
+        std::vector<FilmstripItem> items;
     };
+    static constexpr int kFilmstripEdgeItems = 4;  // at most this many before / after the window (a centring move is <= 4)
     void setFilmstrip(const Filmstrip& f);
     bool filmstripActive() const { return filmstrip_.active && !filmstrip_.items.empty(); }
     void updateFilmstripThumbnail(const std::string& key, const uint8_t* rgba, int width, int height);

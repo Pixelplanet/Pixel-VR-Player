@@ -871,6 +871,8 @@ void App::updateFilmstrip(int slot) {
         filmstrip_.setCapacity(VulkanRenderer::kFilmstripCells);
         filmstrip_.setState(n, current);
         filmstripSlot_ = slot;
+        filmstripShownOffset_ = -1;  // (a new strip appears in place: nothing to glide from)
+        filmstripGlide_ = 0.0f;
     } else if (current != filmstrip_.current()) {
         filmstrip_.setCurrent(current);  // a step / automatic advance re-centres the strip
     } else if (filmstrip_.cellOf(current) < 0 &&
@@ -882,12 +884,42 @@ void App::updateFilmstrip(int slot) {
     }
     f.active = true;
     f.offset = filmstrip_.offset();
-    f.shift = filmstripDrag_;  // (a laser drag in progress: the cells follow the hand)
+    const float pitch = VulkanRenderer::kFilmstripPitch;
+    {
+        // The window moved without the hand (a drag moves the offset itself and sets this): glide.
+        const auto now = std::chrono::steady_clock::now();
+        const float dtGlide = filmstripGlideAt_.time_since_epoch().count() == 0
+                                  ? 0.0f
+                                  : std::chrono::duration<float>(now - filmstripGlideAt_).count();
+        filmstripGlideAt_ = now;
+        if (filmstripShownOffset_ >= 0 && f.offset != filmstripShownOffset_) {
+            const int moved = f.offset - filmstripShownOffset_;
+            // (A long jump, e.g. to the other end of the folder, is not animated through every cell.)
+            filmstripGlide_ = std::abs(moved) <= VulkanRenderer::kFilmstripEdgeItems
+                                  ? filmstripGlide_ + static_cast<float>(moved) * pitch
+                                  : 0.0f;
+        }
+        if (dtGlide > 0.2f) filmstripGlide_ = 0.0f;  // (the strip was hidden meanwhile: it appears in place)
+        filmstripShownOffset_ = f.offset;
+        // Never further than the items passed beside the window reach (no empty gap at an edge).
+        const float reach = static_cast<float>(VulkanRenderer::kFilmstripEdgeItems) * pitch;
+        filmstripGlide_ = std::clamp(filmstripGlide_, -reach - filmstripDrag_, reach - filmstripDrag_);
+        filmstripGlide_ *= std::exp(-std::min(dtGlide, 0.1f) / 0.07f);  // (about a quarter second)
+        if (std::fabs(filmstripGlide_) < 0.0005f) filmstripGlide_ = 0.0f;
+    }
+    f.shift = filmstripDrag_ + filmstripGlide_;  // (a drag: the cells follow the hand; a slide: they glide)
     f.count = n;
     f.current = current;
     const int vis = filmstrip_.visibleCount();
+    // The items just outside the window go along every frame: a drag or a glide shows them (cut at the
+    // strip's edge) the moment any part of them is inside, and their thumbnails are already loaded then.
+    const int edge = VulkanRenderer::kFilmstripEdgeItems;
+    const int before = std::min(edge, f.offset);
+    const int after = std::max(0, std::min(edge, n - (f.offset + vis)));
+    f.lead = before;
+    f.visible = vis;
     int uploads = 0;  // (a few new thumbnails a frame at most: the strip never stalls the view)
-    for (int i = 0; i < vis; ++i) {
+    for (int i = -before; i < vis + after; ++i) {
         const int idx = f.offset + i;
         const std::string& path = items[static_cast<std::size_t>(idx)];
         VulkanRenderer::FilmstripItem it;
@@ -925,7 +957,16 @@ void App::updateFilmstrip(int slot) {
     // The cells first, then the uploads: the renderer keeps the textures of the cells on show and reuses
     // an off-screen one, and a texture belongs to its item (a slide or a drag re-uploads nothing).
     renderer_.setFilmstrip(f);
-    for (const VulkanRenderer::FilmstripItem& it : f.items) {
+    // The window's cells first, then the ones beside it (nearest first).
+    std::vector<int> order;
+    order.reserve(f.items.size());
+    for (int i = 0; i < vis; ++i) order.push_back(before + i);
+    for (int k = 1; k <= edge; ++k) {
+        if (k <= after) order.push_back(before + vis + k - 1);
+        if (k <= before) order.push_back(before - k);
+    }
+    for (const int oi : order) {
+        const VulkanRenderer::FilmstripItem& it = f.items[static_cast<std::size_t>(oi)];
         if (uploads >= 2) break;
         if (!it.hasThumb || renderer_.filmstripThumbnailReady(it.key)) continue;
         std::vector<uint8_t> rgba;
@@ -969,6 +1010,7 @@ void App::filmstripInput(int slot, XrInputState& in) {
         if (!in.selectHeld) {
             filmstripPressed_ = false;
             filmstripMoved_ = false;
+            filmstripGlide_ += filmstripDrag_;  // (let go off the strip: the cells still glide home)
             filmstripDrag_ = 0.0f;
         }
         filmstripStickDir_ = 0;
@@ -996,7 +1038,11 @@ void App::filmstripInput(int slot, XrInputState& in) {
     if (filmstripPressed_ && in.selectHeld) {
         const float dx = x - filmstripLastX_;
         filmstripLastX_ = x;
-        if (std::fabs(x - filmstripPressX_) > 0.035f) filmstripMoved_ = true;
+        if (!filmstripMoved_ && std::fabs(x - filmstripPressX_) > 0.035f) {
+            filmstripMoved_ = true;
+            filmstripDrag_ += filmstripGlide_;  // (grabbed mid-glide: the hand takes the cells where they are)
+            filmstripGlide_ = 0.0f;
+        }
         if (filmstripMoved_) {
             // Grabbed: the strip follows the hand smoothly (the cells shift by the distance); each time
             // it has moved half a cell, the window steps one item and the shift gives that cell back.
@@ -1016,13 +1062,15 @@ void App::filmstripInput(int slot, XrInputState& in) {
                 filmstripDrag_ += pitch;
             }
             filmstripScrollAt_ = std::chrono::steady_clock::now();
+            filmstripShownOffset_ = filmstrip_.offset();  // (the drag's own steps do not glide: it follows the hand)
         }
     }
     if (filmstripPressed_ && !in.selectHeld) {
         if (!filmstripMoved_) filmstripSelect(slot, renderer_.filmstripHoverCell());
         filmstripPressed_ = false;
         filmstripMoved_ = false;
-        filmstripDrag_ = 0.0f;  // let go: the cells settle on their places
+        filmstripGlide_ += filmstripDrag_;  // let go: the cells glide onto their places (no snap)
+        filmstripDrag_ = 0.0f;
     }
 }
 
@@ -1032,7 +1080,7 @@ void App::filmstripInput(int slot, XrInputState& in) {
 void App::playFolder(const std::string& path) {
     switch (folderPlayKind(pictureDisplayName(path))) {
         case FolderPlayKind::Pictures:
-            openPicture(path, -1, /*startPlaying=*/true);
+            startFolderPictures(path, {});
             return;
         case FolderPlayKind::Videos:
             if (looksImmersive(path)) return;  // (180 / 360 plays alone: no folder playlist)
@@ -1100,6 +1148,28 @@ void App::playFolderCard(const std::string& dir) {
     }).detach();
 }
 
+// Play Folder's pictures & clips: with something already on a screen (multi-screen), ask where like a
+// video does ("Play on which screen?"); the slideshow then starts playing on the chosen screen.
+void App::startFolderPictures(const std::string& first, const std::vector<std::string>& list) {
+    if (first.empty()) return;
+    // (Asked only where the question can stay: the browser shown, no Downloads / Settings over it. A
+    // listing that came back after the browser closed plays where a single picture would.)
+    bool canAsk = !downloadsWindow_ && !settings_.isOpen();
+#ifdef PIXELVR_HAVE_FREETYPE
+    canAsk = canAsk && browser_.isOpen();
+#endif
+    if (canAsk && multiScreenEnabled() && openScreenCount() > 0 && !(screens_[0].open && screens_[0].projection != 0)) {
+        pendingPlayFolderPath_.clear();
+        pendingPlayFolderList_.clear();
+        pendingPictureFolder_ = true;
+        pendingPicturePath_ = first;
+        pendingPictureList_ = list;
+        openPlayTargetMenu(first);
+        return;
+    }
+    openPicture(first, -1, /*startPlaying=*/true, list.empty() ? nullptr : &list);  // (closes the browser)
+}
+
 void App::startFolderVideos(const std::vector<std::string>& videos) {
     if (videos.empty()) return;
     pendingPlayFolderPath_ = videos.front();
@@ -1142,8 +1212,7 @@ void App::pollFolderPlay() {
             startFolderVideos(job->videos);
             return;
         case FolderPlayChoice::Pictures: {  // pictures / clips only: the slideshow, playing
-            const std::vector<std::string> list = job->pictures;
-            openPicture(list.front(), -1, /*startPlaying=*/true, &list);
+            startFolderPictures(job->pictures.front(), job->pictures);
             return;
         }
         case FolderPlayChoice::AskBoth:

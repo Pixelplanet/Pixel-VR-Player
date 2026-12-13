@@ -2974,8 +2974,14 @@ void VulkanRenderer::setPictureDock(const PictureDock& d) {
 
 void VulkanRenderer::setFilmstrip(const Filmstrip& f) {
     filmstrip_ = f;
-    if (filmstrip_.items.size() > static_cast<std::size_t>(kFilmstripCells)) {
-        filmstrip_.items.resize(static_cast<std::size_t>(kFilmstripCells));
+    filmstrip_.lead = std::clamp(filmstrip_.lead, 0, kFilmstripEdgeItems);
+    filmstrip_.visible = std::clamp(filmstrip_.visible, 0, kFilmstripCells);
+    const std::size_t maxItems = static_cast<std::size_t>(kFilmstripCells + 2 * kFilmstripEdgeItems);
+    if (filmstrip_.items.size() > maxItems) filmstrip_.items.resize(maxItems);
+    if (static_cast<int>(filmstrip_.items.size()) < filmstrip_.lead + filmstrip_.visible) {
+        filmstrip_.lead = 0;  // (inconsistent: show the items as the window, unshifted)
+        filmstrip_.visible = std::min(static_cast<int>(filmstrip_.items.size()), kFilmstripCells);
+        filmstrip_.items.resize(static_cast<std::size_t>(filmstrip_.visible));
     }
 }
 
@@ -4597,12 +4603,14 @@ void VulkanRenderer::updatePointer() {
         }
 
         // The thumbnail filmstrip above the dock: each cell is a big target, and a press selects it.
-        if (filmstrip_.active && !filmstrip_.items.empty()) {
+        if (filmstrip_.active && filmstrip_.visible > 0) {
             const float stripCy = stripCentreY();
-            const int n = static_cast<int>(filmstrip_.items.size());
+            const int n = filmstrip_.visible;
             const float firstCx = filmstripFirstCx(n) + filmstrip_.shift;
+            const float stripL = filmstripFirstCx(n) - 0.5f * kFilmstripCellW;
+            const float stripR = -stripL;
             if (hyy >= stripCy - 0.5f * kFilmstripCellH - 0.010f &&
-                hyy <= stripCy + 0.5f * kFilmstripCellH + 0.010f) {
+                hyy <= stripCy + 0.5f * kFilmstripCellH + 0.010f && hx >= stripL - 0.006f && hx <= stripR + 0.006f) {
                 const int cell = static_cast<int>(std::lround((hx - firstCx) / kFilmstripPitch));
                 if (cell >= 0 && cell < n &&
                     std::fabs(hx - (firstCx + static_cast<float>(cell) * kFilmstripPitch)) <=
@@ -8721,17 +8729,24 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
         // Thumbnail filmstrip above the dock (docs/PICTURE_VIEWER.md section 10). Only the visible
         // cells are drawn: a 600-item folder costs the same as a 9-item one.
         // ---------------------------------------------------------------------
-        if (filmstrip_.active && !filmstrip_.items.empty() && uiPipeline_ != VK_NULL_HANDLE) {
+        if (filmstrip_.active && filmstrip_.visible > 0 && uiPipeline_ != VK_NULL_HANDLE) {
             const float stripCy = stripCentreY();
             const int n = static_cast<int>(filmstrip_.items.size());
-            const float firstCx = filmstripFirstCx(n) + filmstrip_.shift;
+            const int lead = filmstrip_.lead;
+            // The strip's own extent (the window's cells unshifted); a shifted cell is clipped to it.
+            const float stripL = filmstripFirstCx(filmstrip_.visible) - 0.5f * kFilmstripCellW;
+            const float stripR = -stripL;
+            const float firstCx = filmstripFirstCx(filmstrip_.visible) + filmstrip_.shift -
+                                  static_cast<float>(lead) * kFilmstripPitch;
             const float hw = 0.5f * kFilmstripCellW, hh = 0.5f * kFilmstripCellH;
             ++stripThumbTick_;
             // Each cell's texture (by its item's key, so a slide never re-uploads) and its shape: a
             // thumbnail's picture part (a portrait one is narrow) fitted into the cell, so the frame
             // hugs the picture instead of a fixed 16:9 box around it.
-            int thumbOf[kFilmstripCells];
-            float cellHw[kFilmstripCells], cellHh[kFilmstripCells];
+            int thumbOf[kFilmstripCells + 2 * kFilmstripEdgeItems];
+            float cellHw[kFilmstripCells + 2 * kFilmstripEdgeItems], cellHh[kFilmstripCells + 2 * kFilmstripEdgeItems];
+            // Each cell's part inside the strip: [x0, x1] (empty: not drawn) and its centre / half width.
+            float clipX0[kFilmstripCells + 2 * kFilmstripEdgeItems], clipX1[kFilmstripCells + 2 * kFilmstripEdgeItems];
             for (int i = 0; i < n; ++i) {
                 const FilmstripItem& it = filmstrip_.items[static_cast<std::size_t>(i)];
                 thumbOf[i] = it.hasThumb ? stripThumbFind(it.key) : -1;
@@ -8745,12 +8760,19 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                 if (aspect < hw / hh) cellHw[i] = std::max(0.25f * hw, hh * aspect);
                 else cellHh[i] = std::max(0.25f * hh, hw / aspect);
             }
+            for (int i = 0; i < n; ++i) {
+                const float cx = firstCx + static_cast<float>(i) * kFilmstripPitch;
+                clipX0[i] = std::max(stripL, cx - cellHw[i]);
+                clipX1[i] = std::min(stripR, cx + cellHw[i]);
+            }
             bindPipe(uiPipeline_);
             for (int i = 0; i < n; ++i) {
                 const FilmstripItem& it = filmstrip_.items[static_cast<std::size_t>(i)];
-                const float cx = firstCx + static_cast<float>(i) * kFilmstripPitch;
-                const float hw = cellHw[i], hh = cellHh[i];
-                const bool hov = pointerOnFilmstrip_ && filmstripHoverCell_ == i;
+                if (clipX1[i] - clipX0[i] < 0.002f) continue;  // (wholly outside the strip)
+                // The part inside the strip (a cell sliding out is cut at the edge, not removed).
+                const float cx = 0.5f * (clipX0[i] + clipX1[i]);
+                const float hw = 0.5f * (clipX1[i] - clipX0[i]), hh = cellHh[i];
+                const bool hov = pointerOnFilmstrip_ && filmstripHoverCell_ == i - lead;
                 const bool cur = it.current;
                 if (cur) {
                     const float stripGlow[4] = {themeAccentCol[0], themeAccentCol[1], themeAccentCol[2], 0.30f};
@@ -8769,10 +8791,18 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                     if (thumbOf[i] < 0) continue;
                     const CardThumbnail& th = stripThumbs_[thumbOf[i]];
                     if (th.set == VK_NULL_HANDLE) continue;
-                    const float hw = cellHw[i], hh = cellHh[i];
+                    if (clipX1[i] - clipX0[i] < 0.002f) continue;
+                    const float fullCx = firstCx + static_cast<float>(i) * kFilmstripPitch;
+                    const float fullHw = cellHw[i], hh = cellHh[i];
+                    // The visible part of the picture: its u range cut where the cell is.
+                    const float a = (clipX0[i] - (fullCx - fullHw)) / (2.0f * fullHw);
+                    const float b = (clipX1[i] - (fullCx - fullHw)) / (2.0f * fullHw);
+                    const float cu0 = th.content[0] + a * (th.content[2] - th.content[0]);
+                    const float cu1 = th.content[0] + b * (th.content[2] - th.content[0]);
+                    const float cx = 0.5f * (clipX0[i] + clipX1[i]);
+                    const float hw = 0.5f * (clipX1[i] - clipX0[i]);
                     vkCmdBindDescriptorSets(commandBuffer_, VK_PIPELINE_BIND_POINT_GRAPHICS, textPipelineLayout_, 0, 1,
                                             &th.set, 0, nullptr);
-                    const float cx = firstCx + static_cast<float>(i) * kFilmstripPitch;
                     TextPush tp{};
                     tp.bend[0] = bendR;
                     tp.bend[1] = static_cast<float>(kThumbBendSegments);
@@ -8783,9 +8813,9 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                     tp.rect[1] = stripCy - hh;
                     tp.rect[2] = 2.0f * hw;
                     tp.rect[3] = 2.0f * hh;
-                    tp.uv[0] = th.content[0];
+                    tp.uv[0] = cu0;
                     tp.uv[1] = th.content[1];
-                    tp.uv[2] = th.content[2];
+                    tp.uv[2] = cu1;
                     tp.uv[3] = th.content[3];
                     vkCmdPushConstants(commandBuffer_, textPipelineLayout_,
                                        VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
@@ -8800,10 +8830,12 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                 const FilmstripItem& it = filmstrip_.items[static_cast<std::size_t>(i)];
                 const float cx = firstCx + static_cast<float>(i) * kFilmstripPitch;
                 if (thumbOf[i] >= 0) continue;
+                // (Only while the whole cell is inside: an icon or number cut in half reads as a glitch.)
+                if (cx - cellHw[i] < stripL - 0.001f || cx + cellHw[i] > stripR + 0.001f) continue;
                 drawUiElement(vpPanel, cx, stripCy + 0.008f, 0.020f, 0.020f,
                               it.clip ? UiShape::Play : UiShape::Files, textSecondaryCol);
                 char num[16];
-                std::snprintf(num, sizeof(num), "%d", filmstrip_.offset + i + 1);
+                std::snprintf(num, sizeof(num), "%d", filmstrip_.offset + i - lead + 1);
                 drawFitCentered(cx, stripCy - 0.030f, kFilmstripCellW - 0.016f, scCaption, textSecondaryCol, num);
             }
         }
