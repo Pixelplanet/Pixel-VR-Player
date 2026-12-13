@@ -125,6 +125,12 @@ public:
     // Frame-sequential 3D: -1 = detect (default), 0 = never, 1 = always (needs >= 40 fps); applies at
     // the next open(). frameSequential(): the open file is paired into SBS frames.
     void setFrameSequentialMode(int mode);
+    // A video of at most this many pixels (width x height) is decoded in software, never on the hardware
+    // decoder; 0 (default): the usual choice. Applies at the next open(). The picture slideshow's clips
+    // use it: stepping through clips opens and closes a decoder session every few seconds, and doing
+    // that on the Iris V4L2 decoder has crashed the headset's kernel (a bad page map in the munmap of a
+    // capture buffer, which froze the whole system), while a short webm decodes easily in software.
+    void setSoftwareDecodeUpTo(long long pixels);
     bool frameSequential() const;
     std::string codecName() const;   // decoder name + (hw)/(sw)
     // Non-empty when the hardware decoder was refused while another process

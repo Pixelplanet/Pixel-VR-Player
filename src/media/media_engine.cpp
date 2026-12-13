@@ -1003,6 +1003,7 @@ struct MediaEngine::Impl {
     bool frameSeq = false;
     bool frameSeqRightFirst = false;  // Matroska block_rl / inverted side data
     int frameSeqMode = -1;            // -1 detect, 0 off, 1 on (manual choice)
+    long long softwareUpTo = 0;       // setSoftwareDecodeUpTo: software for a video of at most this many pixels
     double frameSeqFps = 0.0;         // the file's frame rate (both views)
     double frameSeqStart = 0.0;       // stream start: frame parity is counted from here
     int captureBuffers = 0;                 // num_capture_buffers for reopen
@@ -3443,7 +3444,10 @@ bool MediaEngine::open(const std::string& path) {
         const bool hwZeroCopy = drmPrime && !impl_->frameSeq && decoderHasDrmPrime(hwDec);
         const bool tenBitHw = codecId == AV_CODEC_ID_HEVC ||
                               (codecId == AV_CODEC_ID_AV1 && std::getenv("PIXELVR_AV1_10BIT_SW") == nullptr);
+        const bool softwareBySize = impl_->softwareUpTo > 0 &&
+                                    static_cast<long long>(par->width) * par->height <= impl_->softwareUpTo;
         const char* notHw = hwDec == nullptr                                  ? nullptr
+                            : softwareBySize                                  ? "a slideshow clip"
                             : !yuv420                                         ? "not 4:2:0"
                             : !profileOk                                      ? "profile"
                             : depth > 10                                      ? "more than 10 bits"
@@ -3829,6 +3833,7 @@ uint64_t MediaEngine::lateFrames() const { return impl_->lateCount.load(std::mem
 uint64_t MediaEngine::clockWaits() const { return impl_->clockWaitCount.load(std::memory_order_relaxed); }
 double MediaEngine::duration() const { return impl_->duration; }
 void MediaEngine::setFrameSequentialMode(int mode) { impl_->frameSeqMode = mode; }
+void MediaEngine::setSoftwareDecodeUpTo(long long pixels) { impl_->softwareUpTo = pixels < 0 ? 0 : pixels; }
 bool MediaEngine::frameSequential() const { return impl_ && impl_->frameSeq; }
 
 double MediaEngine::frameRate() const {
