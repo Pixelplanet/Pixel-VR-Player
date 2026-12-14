@@ -565,7 +565,8 @@ alone stays:
 - **Thumbnails** of 180° / 360° videos (browser cards and the filmstrip) show the view **straight ahead**:
   90° of one eye, a 16:9 card high (`vrThumbnailCrop`, headless-tested), instead of the whole eye squeezed
   into the card. Known by the file's metadata or its name. Older VR thumbnails are made again once
-  (stamp `.vr-ahead-1`; the vault's thumbnails all at once, since their files say nothing without the key).
+  (stamps `.vr-ahead-1` / `.vr-ahead-2` in the plain cache's folder; the vault's thumbnails all at once, since
+  their files say nothing without the key; a folder that does not exist yet just gets its stamp).
 
 A "Play Folder" the "play where?" picker never answered (Cancel, one step back, the browser or hub
 closing, a vault lock, a refused download) is abandoned rather than left pending, so opening that same

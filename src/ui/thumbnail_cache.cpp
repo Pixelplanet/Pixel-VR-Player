@@ -1311,11 +1311,18 @@ static void dropWideThumbnailsOnce(const std::string& dir) {
 // squeezed into the card). Dropped and made again on the next visit: the plain cache by the source's name
 // or format hint (its .meta says both), the vault's all at once (its files say nothing without the key;
 // they are made again from the disk).
-static void dropVrThumbnailsOnce(const std::string& dir, bool vault) {
+// The stamps live in the plain cache's folder (always made here): a folder that does not exist yet has
+// nothing old in it, and must not lose the thumbnails made from now on at the next start.
+static void dropVrThumbnailsOnce(const std::string& dir, bool vault, const std::string& stampDir) {
     std::error_code ec;
-    if (dir.empty() || !fs::is_directory(dir, ec)) return;
-    const std::string stamp = dir + "/.vr-ahead-1";
+    if (dir.empty() || stampDir.empty()) return;
+    const std::string stamp = stampDir + (vault ? "/.vr-ahead-2" : "/.vr-ahead-1");
     if (fs::exists(stamp, ec)) return;
+    fs::create_directories(stampDir, ec);
+    if (!fs::is_directory(dir, ec)) {
+        std::ofstream(stamp) << "1";
+        return;
+    }
     std::vector<fs::path> metas;
     for (const auto& e : fs::directory_iterator(dir, ec)) {
         if (e.path().extension() == ".meta") metas.push_back(e.path());
@@ -1369,9 +1376,9 @@ void ThumbnailCache::workerLoop() {
     pruneThumbnails(cacheDir_);
     dropWideThumbnailsOnce(cacheDir_);
     dropThumbnailsForLayoutOnce(cacheDir_);
-    dropVrThumbnailsOnce(cacheDir_, false);
+    dropVrThumbnailsOnce(cacheDir_, false, cacheDir_);
     pruneVaultThumbs(VaultManager::instance().thumbsDir());
-    dropVrThumbnailsOnce(VaultManager::instance().thumbsDir(), true);
+    dropVrThumbnailsOnce(VaultManager::instance().thumbsDir(), true, cacheDir_);
     {
         // Before v1.19 vault thumbnails were plain pictures inside the vault folder: gone for good.
         std::error_code ec;
