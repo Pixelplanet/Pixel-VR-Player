@@ -1157,6 +1157,14 @@ size_t onDavRead(char* p, size_t sz, size_t n, void* ud) {
     u->sent += take;
     return take;
 }
+// A server that wants a login answers the first PUT with 401; curl then sends the body again (a handle is
+// reset for every request, so it does not know the login is needed yet): it must be able to rewind.
+int onDavSeek(void* ud, curl_off_t offset, int origin) {
+    auto* u = static_cast<DavUpload*>(ud);
+    if (origin != SEEK_SET || offset < 0 || static_cast<std::size_t>(offset) > u->body->size()) return CURL_SEEKFUNC_CANTSEEK;
+    u->sent = static_cast<std::size_t>(offset);
+    return CURL_SEEKFUNC_OK;
+}
 int davInterruptCheck(void* ud, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
     const auto* f = static_cast<const std::function<bool()>*>(ud);
     return (f && *f && (*f)()) ? 1 : 0;
@@ -1252,6 +1260,8 @@ OrientationWriteResult davWriteJpegOrientation(const RemoteUri& u, int target, i
         curl_easy_setopt(h->curl, CURLOPT_UPLOAD, 1L);
         curl_easy_setopt(h->curl, CURLOPT_READFUNCTION, onDavRead);
         curl_easy_setopt(h->curl, CURLOPT_READDATA, &up);
+        curl_easy_setopt(h->curl, CURLOPT_SEEKFUNCTION, onDavSeek);
+        curl_easy_setopt(h->curl, CURLOPT_SEEKDATA, &up);
         curl_easy_setopt(h->curl, CURLOPT_INFILESIZE_LARGE, static_cast<curl_off_t>(body.size()));
         if (hdr) curl_easy_setopt(h->curl, CURLOPT_HTTPHEADER, hdr);
         rc = curl_easy_perform(h->curl);

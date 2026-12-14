@@ -14,6 +14,9 @@
 // keepSessionLogin / dropSessionLogin), Browser::poll() is driven in a loop, a folder is entered with
 // activate(). HOME points at a scratch folder: nothing of a real user's configuration is read or written.
 #include "app/folder_media.hpp"
+#include "app/picture_orientation.hpp"
+#include "app/picture_orientation_writer.hpp"
+#include "media/jpeg_orientation.hpp"
 #include "media/media_engine.hpp"
 #include "media/picture_decoder.hpp"
 #include "util/media_files.hpp"
@@ -3868,11 +3871,528 @@ void pictureTests(const Target& t) {
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// 9b. Turned pictures kept for good (docs/PICTURE_VIEWER.md 6.6): the JPEG orientation writer over each
+//     protocol, the player's own memory with the thumbnails that follow it.
+// ---------------------------------------------------------------------------------------------
+
+// The orientation (1..8) a JPEG's bytes carry: the one the planner finds nothing to change for. 0 = none.
+int jpegOrientationOf(const std::string& bytes) {
+    for (int o = 1; o <= 8; ++o) {
+        const JpegOrientationPlan p = planJpegOrientation(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), o);
+        if (p.kind == JpegOrientationPlan::Kind::NoChange) return o;
+    }
+    return 0;
+}
+// From the first start-of-scan marker on: what the writer must never touch.
+std::string scanBytesOf(const std::string& bytes) {
+    const std::size_t at = bytes.find("\xff\xda");
+    return at == std::string::npos ? std::string() : bytes.substr(at);
+}
+long long diskMtime(const fs::path& p) {
+    struct stat st{};
+    return ::stat(p.c_str(), &st) == 0 ? static_cast<long long>(st.st_mtime) : -1;
+}
+void setDiskMtime(const fs::path& p, long long secs) {
+    timespec ts[2] = {{static_cast<time_t>(secs), 0}, {static_cast<time_t>(secs), 0}};
+    ::utimensat(AT_FDCWD, p.c_str(), ts, 0);
+}
+bool leftoverTemp(const fs::path& dir) {
+    std::error_code ec;
+    for (const auto& e : fs::directory_iterator(dir, ec)) {
+        if (e.path().filename().string().find(".pvtmp") != std::string::npos) return true;
+    }
+    return false;
+}
+const char* writeName(OrientationWrite w) {
+    switch (w) {
+        case OrientationWrite::Written: return "written";
+        case OrientationWrite::NoChange: return "no change";
+        case OrientationWrite::Refused: return "refused";
+        case OrientationWrite::ReadOnly: return "read-only";
+        case OrientationWrite::Changed: return "changed";
+        case OrientationWrite::Busy: return "busy";
+        case OrientationWrite::Network: return "network";
+        case OrientationWrite::Login: return "login";
+        case OrientationWrite::Failed: return "failed";
+    }
+    return "?";
+}
+constexpr long long kTurnDate = 1551693600;  // 2019-03-04 10:00:00 UTC
+
+// The served "Turn Test" folder of a target (made here, so nothing else in the tree changes), owned by the
+// test user the servers act as and open to everybody: returns its local path, or an empty path when it cannot be made.
+fs::path makeTurnFolder(const Target& t) {
+    const fs::path dir = t.dir / "Turn Test";
+    const fs::path media = fs::path(C.dir) / "media";
+    std::error_code ec;
+    if (!fs::exists(media / "pic.jpg", ec) || !fs::exists(media / "pic6.jpg", ec)) return {};
+    bool ok = runAsRoot({"rm", "-rf", dir.string()}) && runAsRoot({"mkdir", dir.string()});
+    const struct { const char* from; const char* to; } files[] = {
+        {"pic.jpg", "plain.jpg"}, {"pic6.jpg", "tagged.jpg"}, {"pic.jpg", "changed.jpg"}, {"pic.jpg", "busy.jpg"},
+        {"pic.jpg", "thumb.jpg"}, {"pic.jpg", "service.jpg"}, {"pic.png", "shot.png"},
+    };
+    for (const auto& f : files) {
+        ok = ok && runAsRoot({"cp", (media / f.from).string(), (dir / f.to).string()}) &&
+             runAsRoot({"touch", "-d", "@" + std::to_string(kTurnDate), (dir / f.to).string()});
+    }
+    // (a guest of a public share is not the owner: it goes by the "other" bits, as the rest of that share)
+    ok = ok && runAsRoot({"chown", "-R", C.user + ":" + C.user, dir.string()}) && runAsRoot({"chmod", "-R", "a+rwX", dir.string()});
+    return ok ? dir : fs::path();
+}
+void removeTurnFolder(const fs::path& dir) { runAsRoot({"rm", "-rf", dir.string()}); }
+
+void turnTests(const Target& t) {
+    const std::string tag = "turn/" + t.id + ": ";
+    const fs::path dir = makeTurnFolder(t);
+    if (dir.empty()) {
+        skip(tag + "turn tests", "the test folder could not be made");
+        return;
+    }
+    Browser b;
+    if (!navigate(b, t.base + "/Turn Test")) {
+        check(false, tag + "the Turn Test folder lists");
+        return;
+    }
+    const std::vector<Browser::Entry> list = rows(b);
+    auto row = [&](const char* name) { return findRow(list, name); };
+    const bool dav = t.proto == "dav";
+    // An anonymous guest (the two public shares) cannot set the date of a file it just made: Samba creates it
+    // with its "create mask" (0744) and a guest gets no say over the times of it. The write itself works.
+    const bool guest = t.proto == "smb" && !t.needsLogin;
+    auto bytesOf = [&](const char* name) { return readFile(dir / name); };
+    auto decode = [&](const Browser::Entry& e, DecodedPicture& d) {
+        PictureDecodeOptions o;
+        o.nameHint = e.label;
+        return decodePicture(e.path, o, d);
+    };
+
+    {   // A JPEG without an Exif block: a segment is added (a rewrite of the file).
+        const Browser::Entry* e = row("plain.jpg");
+        if (!check(e != nullptr, tag + "plain.jpg is listed")) return;
+        const std::string before = bytesOf("plain.jpg");
+        const OrientationWriteResult r = writePictureOrientation(e->path, 6, e->size, e->mtime);
+        const std::string after = bytesOf("plain.jpg");
+        check(r.status == OrientationWrite::Written, tag + "no Exif block: the orientation is written", writeName(r.status));
+        check(jpegOrientationOf(after) == 6, tag + "the file on the server now says orientation 6", std::to_string(jpegOrientationOf(after)));
+        check(after.size() > before.size() && after.size() - before.size() < 64 && scanBytesOf(after) == scanBytesOf(before),
+              tag + "only a small header grew: the picture data is byte for byte the same",
+              std::to_string(before.size()) + " -> " + std::to_string(after.size()));
+        if (!dav && !guest) check(diskMtime(dir / "plain.jpg") == kTurnDate, tag + "the modification time is kept", std::to_string(diskMtime(dir / "plain.jpg")));
+        else info(tag + "the modification time of a rewritten file is not kept here", dav ? "a PUT sets it" : "an anonymous guest cannot set times (Samba's create mask)");
+        check(r.size == static_cast<long long>(after.size()) && (r.mtime == diskMtime(dir / "plain.jpg") || (guest && r.mtime == -1)),
+              tag + "the result carries the file's new size and date", std::to_string(r.size) + " / " + std::to_string(r.mtime));
+        check(!leftoverTemp(dir), tag + "no temporary file is left behind");
+        DecodedPicture d;
+        const bool ok = decode(*e, d);
+        check(ok && d.exifOrientation == 6 && d.width == 240 && d.height == 320, tag + "read back through the decoder: orientation 6, shown 240x320",
+              std::to_string(d.width) + "x" + std::to_string(d.height) + " exif " + std::to_string(d.exifOrientation));
+    }
+    {   // A JPEG with the tag (6): the two bytes are changed in place, the file keeps its size.
+        const Browser::Entry* e = row("tagged.jpg");
+        if (check(e != nullptr, tag + "tagged.jpg is listed")) {
+            const std::string before = bytesOf("tagged.jpg");
+            const OrientationWriteResult r = writePictureOrientation(e->path, 8, e->size, e->mtime);
+            const std::string after = bytesOf("tagged.jpg");
+            check(r.status == OrientationWrite::Written, tag + "tagged: the orientation is written", writeName(r.status));
+            check(jpegOrientationOf(after) == 8 && after.size() == before.size() && scanBytesOf(after) == scanBytesOf(before),
+                  tag + "tagged: orientation 8, same size, same picture data");
+            if (!dav) check(diskMtime(dir / "tagged.jpg") == kTurnDate, tag + "tagged: the modification time is kept");
+            check(!leftoverTemp(dir), tag + "tagged: no temporary file is left behind");
+            // The same again, as the player does with the stamps the first write reported: nothing to do.
+            const OrientationWriteResult again = writePictureOrientation(e->path, 8, r.size, r.mtime);
+            check(again.status == OrientationWrite::NoChange, tag + "the same orientation again: nothing to write", writeName(again.status));
+            // And back to the original, still with the reported stamps.
+            const OrientationWriteResult back = writePictureOrientation(e->path, 6, r.size, r.mtime);
+            check(back.status == OrientationWrite::Written && bytesOf("tagged.jpg") == before, tag + "turned back: the file is byte for byte the first one",
+                  writeName(back.status));
+        }
+    }
+    {   // A file somebody changed since the player saw it: nothing is written.
+        const Browser::Entry* e = row("changed.jpg");
+        if (check(e != nullptr, tag + "changed.jpg is listed")) {
+            const std::string before = bytesOf("changed.jpg");
+            const OrientationWriteResult wrongSize = writePictureOrientation(e->path, 6, e->size + 1, e->mtime);
+            const OrientationWriteResult wrongDate = writePictureOrientation(e->path, 6, e->size, e->mtime - 7);
+            check(wrongSize.status == OrientationWrite::Changed, tag + "another size than the player saw: refused as changed", writeName(wrongSize.status));
+            check(wrongDate.status == OrientationWrite::Changed, tag + "another date than the player saw: refused as changed", writeName(wrongDate.status));
+            check(bytesOf("changed.jpg") == before && diskMtime(dir / "changed.jpg") == kTurnDate && !leftoverTemp(dir),
+                  tag + "a refused write leaves the file, its date and the folder as they were");
+        }
+    }
+    {   // Never while a network video is open: Busy, untouched; written once it is closed.
+        const Browser::Entry* e = row("busy.jpg");
+        if (check(e != nullptr, tag + "busy.jpg is listed")) {
+            const std::string before = bytesOf("busy.jpg");
+            netplay::streamOpened();
+            const OrientationWriteResult during = writePictureOrientation(e->path, 3, e->size, e->mtime);
+            netplay::streamClosed();
+            check(during.status == OrientationWrite::Busy && bytesOf("busy.jpg") == before, tag + "a network video is open: nothing is written (busy)", writeName(during.status));
+            const OrientationWriteResult after = writePictureOrientation(e->path, 3, e->size, e->mtime);
+            check(after.status == OrientationWrite::Written && jpegOrientationOf(bytesOf("busy.jpg")) == 3, tag + "the video closed: written", writeName(after.status));
+        }
+    }
+    {   // Not a JPEG: the writer does not touch it (the player keeps the orientation itself).
+        const Browser::Entry* e = row("shot.png");
+        if (check(e != nullptr, tag + "shot.png is listed")) {
+            const std::string before = bytesOf("shot.png");
+            const OrientationWriteResult r = writePictureOrientation(e->path, 6, e->size, e->mtime);
+            check(r.status == OrientationWrite::Refused && bytesOf("shot.png") == before, tag + "a PNG is refused and left alone", writeName(r.status));
+        }
+    }
+    {   // The whole service: turned, flushed, written by its worker, the player's entry gone.
+        const Browser::Entry* e = row("service.jpg");
+        if (check(e != nullptr, tag + "service.jpg is listed")) {
+            const fs::path pub = fs::path(C.dir) / ("turn-" + t.id + ".tsv"), vlt = fs::path(C.dir) / ("turn-" + t.id + ".vault");
+            std::error_code ec;
+            fs::remove(pub, ec);
+            fs::remove(vlt, ec);
+            PictureOrientationService svc(pub.string(), vlt.string());
+            svc.load();
+            svc.turned(e->path, 6, 1, e->size, e->mtime);
+            check(svc.target(e->path, e->size, e->mtime) == 6 && svc.pending(e->path), tag + "service: a turned picture is remembered at once");
+            svc.flush(e->path);
+            const bool idle = svc.waitIdleForTest(60000);
+            PictureOrientationService::Event ev;
+            bool written = false;
+            while (svc.poll(ev)) written = written || ev.kind == PictureOrientationService::EventKind::Written;
+            check(idle && written && jpegOrientationOf(bytesOf("service.jpg")) == 6, tag + "service: the worker wrote it, and said so");
+            check(svc.target(e->path, e->size, e->mtime) == 0 && svc.target(e->path) == 0, tag + "service: the file carries it now, the entry is gone");
+            check(!leftoverTemp(dir), tag + "service: no temporary file is left behind");
+            svc.shutdown();
+        }
+    }
+    {   // Thumbnails follow the orientation, and again once it is forgotten.
+        const Browser::Entry* e = row("thumb.jpg");
+        if (check(e != nullptr, tag + "thumb.jpg is listed")) {
+            clearThumbDir();
+            std::mutex mu;
+            int remembered = 0;
+            long long askedSize = -2, askedMtime = -2;
+            ThumbnailCache tc;
+            tc.setOrientationLookup([&](const std::string& path, long long size, long long mtime) {
+                std::lock_guard<std::mutex> lk(mu);
+                if (path != e->path) return 0;
+                askedSize = size;
+                askedMtime = mtime;
+                return remembered;
+            });
+            const std::vector<Browser::Entry> one{*e};
+            auto first = fetchThumbs(tc, one, 60);
+            const ThumbGot& g0 = first[e->path];
+            check(g0.pic && g0.meta && g0.m.width == 320 && g0.m.height == 240 && realPicture(g0.rgba), tag + "thumbnail: upright as the file is, 320x240", metaText(g0));
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                remembered = 6;
+            }
+            tc.invalidate(e->path, e->size, e->mtime);
+            auto turned = fetchThumbs(tc, one, 60);
+            const ThumbGot& g1 = turned[e->path];
+            check(g1.pic && g1.meta && g1.m.width == 240 && g1.m.height == 320 && realPicture(g1.rgba), tag + "thumbnail: turned at once after invalidate, 240x320", metaText(g1));
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                check(askedSize == e->size && askedMtime == e->mtime, tag + "thumbnail: the lookup is asked with the listing's size and date",
+                      std::to_string(askedSize) + " / " + std::to_string(askedMtime));
+                remembered = 0;
+            }
+            tc.invalidate(e->path, e->size, e->mtime);
+            auto undone = fetchThumbs(tc, one, 60);
+            const ThumbGot& g2 = undone[e->path];
+            check(g2.pic && g2.meta && g2.m.width == 320 && g2.m.height == 240, tag + "thumbnail: forgotten, upright again", metaText(g2));
+        }
+    }
+    removeTurnFolder(dir);
+}
+
+// A read-only share: refused cleanly (the player keeps the orientation itself and says so quietly).
+void turnReadOnlyTests() {
+    const Target& t = target("smb-locked");
+    const std::string tag = "turn/" + t.id + ": ";
+    const fs::path dir = makeTurnFolder(t);
+    if (dir.empty()) {
+        skip(tag + "turn tests", "the test folder could not be made");
+        return;
+    }
+    Browser b;
+    if (!navigate(b, t.root + "/Turn Test")) {
+        check(false, tag + "the Turn Test folder lists");
+        return;
+    }
+    const std::vector<Browser::Entry> list = rows(b);
+    for (const char* name : {"plain.jpg", "tagged.jpg"}) {
+        const Browser::Entry* e = findRow(list, name);
+        if (!check(e != nullptr, tag + name + " is listed")) continue;
+        const std::string before = readFile(dir / name);
+        const OrientationWriteResult r = writePictureOrientation(e->path, 3, e->size, e->mtime);
+        check(r.status == OrientationWrite::ReadOnly, tag + name + ": read-only share is refused", writeName(r.status));
+        check(readFile(dir / name) == before && diskMtime(dir / name) == kTurnDate && !leftoverTemp(dir),
+              tag + name + ": the file, its date and the folder are as they were");
+    }
+    if (const Browser::Entry* e = findRow(list, "service.jpg")) {
+        const fs::path pub = fs::path(C.dir) / "turn-locked.tsv", vlt = fs::path(C.dir) / "turn-locked.vault";
+        std::error_code ec;
+        fs::remove(pub, ec);
+        fs::remove(vlt, ec);
+        PictureOrientationService svc(pub.string(), vlt.string());
+        svc.load();
+        svc.turned(e->path, 6, 1, e->size, e->mtime);
+        svc.flush(e->path);
+        const bool idle = svc.waitIdleForTest(60000);
+        PictureOrientationService::Event ev;
+        bool readOnly = false;
+        while (svc.poll(ev)) readOnly = readOnly || ev.kind == PictureOrientationService::EventKind::ReadOnly;
+        check(idle && readOnly, tag + "service: a read-only share ends as the 'kept in the player' notice");
+        check(svc.target(e->path, e->size, e->mtime) == 6 && !svc.pending(e->path), tag + "service: the player keeps the orientation, no more tries");
+        svc.shutdown();
+    }
+    removeTurnFolder(dir);
+}
+
+// A server of our own that speaks just enough WebDAV for the orientation writer: GET / HEAD of one file
+// (with an ETag and a Last-Modified, or without), and a PUT with its preconditions checked and recorded.
+struct FakeDav {
+    std::string body;                                       // the served file
+    std::string etag;                                       // "" = none (weak ones start with W/)
+    std::string lastModified = "Mon, 04 Mar 2019 10:00:00 GMT";
+    std::string newLastModified = "Tue, 05 Mar 2019 11:00:00 GMT";  // after an accepted PUT
+    int getStatus = 200;
+    int putStatus = 204;          // the answer to a PUT whose preconditions hold
+    bool changeBeforePut = false;  // the file changes between the GET and the PUT
+    int port = 0;
+    int lfd = -1;
+    std::atomic<bool> stop{false};
+    std::atomic<int> gets{0}, puts{0};
+    std::mutex mu;
+    std::string putIfMatch, putIfUnmodified, putBody;  // what the last PUT carried
+    std::vector<int> fds;
+    std::vector<std::thread> threads;
+    std::thread acceptor;
+
+    bool start() {
+        lfd = ::socket(AF_INET, SOCK_STREAM, 0);
+        sockaddr_in a{};
+        a.sin_family = AF_INET;
+        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        socklen_t len = sizeof(a);
+        if (lfd < 0 || ::bind(lfd, reinterpret_cast<sockaddr*>(&a), sizeof(a)) != 0 || ::listen(lfd, 8) != 0 ||
+            ::getsockname(lfd, reinterpret_cast<sockaddr*>(&a), &len) != 0) {
+            return false;
+        }
+        port = ntohs(a.sin_port);
+        acceptor = std::thread([this] {
+            while (!stop.load()) {
+                pollfd p{lfd, POLLIN, 0};
+                if (::poll(&p, 1, 100) <= 0) continue;
+                const int fd = ::accept(lfd, nullptr, nullptr);
+                if (fd < 0) continue;
+                std::lock_guard<std::mutex> lk(mu);
+                fds.push_back(fd);
+                threads.emplace_back([this, fd] { serve(fd); });
+            }
+        });
+        return true;
+    }
+    std::string uri(const std::string& name = "pic.jpg") const { return "dav://127.0.0.1:" + std::to_string(port) + "/" + name; }
+    static std::string headerOf(const std::string& head, const std::string& name) {
+        std::string low = head;
+        for (char& c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        const std::size_t at = low.find("\r\n" + name + ":");
+        if (at == std::string::npos) return "";
+        const std::size_t from = at + 3 + name.size();
+        const std::size_t end = head.find("\r\n", from);
+        std::string v = head.substr(from, end == std::string::npos ? std::string::npos : end - from);
+        while (!v.empty() && v.front() == ' ') v.erase(0, 1);
+        return v;
+    }
+    bool sendAll(int fd, const std::string& s) {
+        std::size_t off = 0;
+        while (off < s.size()) {
+            const ssize_t w = ::send(fd, s.data() + off, s.size() - off, MSG_NOSIGNAL);
+            if (w <= 0) return false;
+            off += static_cast<std::size_t>(w);
+        }
+        return true;
+    }
+    std::string reply(int status, const std::string& extra, const std::string& payload, bool withBody) {
+        std::ostringstream h;
+        h << "HTTP/1.1 " << status << " X\r\nContent-Length: " << payload.size() << "\r\n" << extra << "\r\n";
+        return h.str() + (withBody ? payload : std::string());
+    }
+    void serve(int fd) {
+        std::string req;
+        char buf[8192];
+        while (!stop.load()) {
+            const std::size_t end = req.find("\r\n\r\n");
+            if (end == std::string::npos) {
+                pollfd p{fd, POLLIN, 0};
+                if (::poll(&p, 1, 100) <= 0) continue;
+                const ssize_t r = ::recv(fd, buf, sizeof(buf), 0);
+                if (r <= 0) return;
+                req.append(buf, static_cast<std::size_t>(r));
+                continue;
+            }
+            const std::string head = req.substr(0, end + 2);  // (keeps the last line's CRLF for headerOf)
+            const std::string method = head.substr(0, head.find(' '));
+            const long long clen = std::atoll(headerOf("\r\n" + head, "content-length").c_str());
+            if (req.size() < end + 4 + static_cast<std::size_t>(clen)) {
+                pollfd p{fd, POLLIN, 0};
+                if (::poll(&p, 1, 100) <= 0) continue;
+                const ssize_t r = ::recv(fd, buf, sizeof(buf), 0);
+                if (r <= 0) return;
+                req.append(buf, static_cast<std::size_t>(r));
+                continue;
+            }
+            const std::string payload = req.substr(end + 4, static_cast<std::size_t>(clen));
+            req.erase(0, end + 4 + static_cast<std::size_t>(clen));
+            const std::string full = "\r\n" + head;
+            std::string out;
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                std::string meta = "Accept-Ranges: bytes\r\nLast-Modified: " + lastModified + "\r\n";
+                if (!etag.empty()) meta += "ETag: " + etag + "\r\n";
+                if (method == "GET" || method == "HEAD") {
+                    if (method == "GET") ++gets;
+                    if (getStatus != 200) out = reply(getStatus, "", "", false);
+                    else out = reply(200, meta, body, method == "GET");
+                } else if (method == "PUT") {
+                    ++puts;
+                    putIfMatch = headerOf(full, "if-match");
+                    putIfUnmodified = headerOf(full, "if-unmodified-since");
+                    const bool stale = changeBeforePut || (!putIfMatch.empty() && putIfMatch != etag) ||
+                                       (!putIfUnmodified.empty() && putIfUnmodified != lastModified);
+                    if (stale) {
+                        out = reply(412, "", "", false);
+                    } else if (putStatus != 204 && putStatus != 200 && putStatus != 201) {
+                        out = reply(putStatus, "", "", false);
+                    } else {
+                        putBody = payload;
+                        body = payload;
+                        lastModified = newLastModified;
+                        if (!etag.empty()) etag = "\"after\"";
+                        out = reply(putStatus, "", "", false);
+                    }
+                } else {
+                    out = reply(405, "", "", false);
+                }
+            }
+            if (!sendAll(fd, out)) return;
+        }
+    }
+    ~FakeDav() {
+        stop.store(true);
+        if (acceptor.joinable()) acceptor.join();
+        if (lfd >= 0) ::close(lfd);
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            for (int fd : fds) ::shutdown(fd, SHUT_RDWR);
+        }
+        for (std::thread& th : threads) th.join();
+        for (int fd : fds) ::close(fd);
+    }
+};
+
+// The WebDAV writer's preconditions and answers, against a server that can be told to misbehave.
+void turnDavFakeTests() {
+    const std::string tag = "turn/dav-fake: ";
+    const std::string jpeg = readFile(fs::path(C.dir) / "media" / "pic.jpg");
+    const std::string jpeg6 = readFile(fs::path(C.dir) / "media" / "pic6.jpg");
+    if (jpeg.empty() || jpeg6.empty()) {
+        skip(tag + "turn tests", "no sample pictures");
+        return;
+    }
+    const long long date = 1551693600;  // = the server's first Last-Modified
+    {   // A strong ETag: the PUT is conditional on it; the new header is the old one with the tag added.
+        FakeDav s;
+        s.body = jpeg;
+        s.etag = "\"v1\"";
+        if (!check(s.start(), tag + "the server starts")) return;
+        const OrientationWriteResult r = writePictureOrientation(s.uri(), 6, static_cast<long long>(jpeg.size()), date);
+        std::lock_guard<std::mutex> lk(s.mu);
+        check(r.status == OrientationWrite::Written && s.puts == 1, tag + "strong ETag: written with one PUT", writeName(r.status));
+        check(s.putIfMatch == "\"v1\"" && s.putIfUnmodified.empty(), tag + "strong ETag: the PUT carries If-Match with that tag", s.putIfMatch + " / " + s.putIfUnmodified);
+        check(jpegOrientationOf(s.putBody) == 6 && scanBytesOf(s.putBody) == scanBytesOf(jpeg), tag + "strong ETag: the body says 6, the picture data is the same");
+        check(r.size == static_cast<long long>(s.putBody.size()) && r.mtime == date + 90000, tag + "strong ETag: the result has the new size and the server's new date",
+              std::to_string(r.size) + " / " + std::to_string(r.mtime));
+    }
+    {   // No ETag (or a weak one): If-Unmodified-Since with the date it was read at.
+        for (const char* tagText : {"", "W/\"weak\""}) {
+            FakeDav s;
+            s.body = jpeg;
+            s.etag = tagText;
+            if (!check(s.start(), tag + "the server starts")) return;
+            const OrientationWriteResult r = writePictureOrientation(s.uri(), 8, static_cast<long long>(jpeg.size()), date);
+            std::lock_guard<std::mutex> lk(s.mu);
+            const std::string what = std::string(tagText[0] ? "weak ETag" : "no ETag") + ": ";
+            check(r.status == OrientationWrite::Written, tag + what + "written", writeName(r.status));
+            check(s.putIfMatch.empty() && s.putIfUnmodified == "Mon, 04 Mar 2019 10:00:00 GMT", tag + what + "the PUT carries If-Unmodified-Since only", s.putIfMatch + " / " + s.putIfUnmodified);
+        }
+    }
+    {   // The file changed between the read and the write: 412, nothing written, said as changed.
+        FakeDav s;
+        s.body = jpeg;
+        s.etag = "\"v1\"";
+        s.changeBeforePut = true;
+        if (!check(s.start(), tag + "the server starts")) return;
+        const OrientationWriteResult r = writePictureOrientation(s.uri(), 6, static_cast<long long>(jpeg.size()), date);
+        std::lock_guard<std::mutex> lk(s.mu);
+        check(r.status == OrientationWrite::Changed && s.body == jpeg, tag + "a file changed meanwhile (412): refused as changed, untouched", writeName(r.status));
+    }
+    {   // The player saw another size or date: no PUT is even tried.
+        FakeDav s;
+        s.body = jpeg;
+        s.etag = "\"v1\"";
+        if (!check(s.start(), tag + "the server starts")) return;
+        const OrientationWriteResult a = writePictureOrientation(s.uri(), 6, static_cast<long long>(jpeg.size()) + 5, date);
+        const OrientationWriteResult b = writePictureOrientation(s.uri(), 6, static_cast<long long>(jpeg.size()), date + 60);
+        check(a.status == OrientationWrite::Changed && b.status == OrientationWrite::Changed && s.puts == 0,
+              tag + "another size or date than the player saw: refused, no PUT sent", std::string(writeName(a.status)) + ", " + writeName(b.status));
+    }
+    {   // A file that already says it, a file that is not a JPEG, a file that is gone: no PUT.
+        FakeDav s;
+        s.body = jpeg6;
+        if (!check(s.start(), tag + "the server starts")) return;
+        const OrientationWriteResult same = writePictureOrientation(s.uri(), 6, static_cast<long long>(jpeg6.size()), date);
+        { std::lock_guard<std::mutex> lk(s.mu); s.body = "GIF89a not a jpeg"; }
+        const OrientationWriteResult notJpeg = writePictureOrientation(s.uri(), 6, -1, -1);
+        { std::lock_guard<std::mutex> lk(s.mu); s.getStatus = 404; }
+        const OrientationWriteResult gone = writePictureOrientation(s.uri(), 6, -1, -1);
+        check(same.status == OrientationWrite::NoChange && notJpeg.status == OrientationWrite::Refused && gone.status == OrientationWrite::Changed && s.puts == 0,
+              tag + "already so / not a JPEG / gone: no change, refused, changed, and no PUT",
+              std::string(writeName(same.status)) + ", " + writeName(notJpeg.status) + ", " + writeName(gone.status));
+    }
+    {   // Refused and failing servers.
+        const struct { int code; OrientationWrite want; } cases[] = {
+            {403, OrientationWrite::ReadOnly}, {405, OrientationWrite::ReadOnly}, {423, OrientationWrite::ReadOnly}, {500, OrientationWrite::Network},
+        };
+        for (const auto& c : cases) {
+            FakeDav s;
+            s.body = jpeg;
+            s.etag = "\"v1\"";
+            s.putStatus = c.code;
+            if (!check(s.start(), tag + "the server starts")) return;
+            const OrientationWriteResult r = writePictureOrientation(s.uri(), 6, -1, -1);
+            std::lock_guard<std::mutex> lk(s.mu);
+            check(r.status == c.want && r.size == -1 && s.body == jpeg, tag + "a PUT answered " + std::to_string(c.code) + ": " + writeName(c.want) + ", nothing changed", writeName(r.status));
+        }
+    }
+    {   // A server that is not there: a network error to try again, never a name in the text.
+        FakeDav s;
+        if (!check(s.start(), tag + "the server starts")) return;
+        const std::string addr = s.uri();
+        s.stop.store(true);
+        if (s.acceptor.joinable()) s.acceptor.join();
+        ::close(s.lfd);
+        s.lfd = -1;
+        const OrientationWriteResult r = writePictureOrientation(addr, 6, -1, -1);
+        check(r.status == OrientationWrite::Network, tag + "a server that is gone: a network error (tried again later)", writeName(r.status));
+    }
+}
+
 int main(int argc, char** argv) {
     std::string confFile;
     bool probe = false;
     bool vaultChild = false;  // --vault-thumbs: the vault-share thumbnail checks (run as a child)
-    std::set<std::string> only;  // --only login,list,sort,play,download,robust,thumbs,pictures,links,delete,logs
+    std::set<std::string> only;  // --only login,list,sort,play,download,robust,thumbs,pictures,turn,links,delete,logs
     std::set<std::string> targets;  // --targets smb-guest,smb-secure,smb-locked,sftp,dav (default: all)
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--conf") && i + 1 < argc) confFile = argv[++i];
@@ -3888,7 +4408,7 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(argv[i], "--probe")) probe = true;
         else if (!std::strcmp(argv[i], "--vault-thumbs")) vaultChild = true;
         else {
-            std::fprintf(stderr, "usage: net_test [--conf <file>] [--only login,list,sort,play,download,robust,thumbs,pictures,links,delete,logs] [--probe]\n");
+            std::fprintf(stderr, "usage: net_test [--conf <file>] [--only login,list,sort,play,download,robust,thumbs,pictures,turn,links,delete,logs] [--probe]\n");
             return 100;
         }
     }
@@ -4031,6 +4551,11 @@ int main(int argc, char** argv) {
     });
     section("pictures", "pictures on shares", [&] {
         for (const char* id : five) pictureTests(target(id));
+    });
+    section("turn", "turned pictures kept in the file or the player", [&] {
+        for (const char* id : five) turnTests(target(id));
+        if (have("smb-locked")) turnReadOnlyTests();
+        turnDavFakeTests();
     });
     section("links", "symlinks over SMB (smbScanLinks)", [&] {
         if (have("smb-links")) linkTests();

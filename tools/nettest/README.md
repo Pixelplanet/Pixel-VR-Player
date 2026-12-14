@@ -7,7 +7,7 @@ share logins change.
     tools/nettest/run.sh                     # everything, ~6.5 min (first run: + ~2 min for apt and the build)
     tools/nettest/run.sh --keep              # leave the servers running afterwards
     tools/nettest/run.sh --no-build          # use the net_test already built
-    tools/nettest/run.sh --only delete,sort  # a part (login list sort play download robust thumbs pictures links delete logs)
+    tools/nettest/run.sh --only delete,sort  # a part (login list sort play download robust thumbs pictures turn links delete logs)
     tools/nettest/run.sh --targets sftp,dav  # some servers (smb-guest smb-secure smb-locked sftp dav)
 
 Exit code: 0 = no check failed; otherwise the number of failed checks (at most 99; 100 = the harness itself could not run, 124 = timeout).
@@ -90,6 +90,14 @@ Each test derives its expectations by walking the served copy on disk, so adding
   listed with them as a video row, joins the slideshow's list (`FolderMediaKind::PicturesAndClips`) but not the
   pictures-only one, and opens through the video path a slideshow uses (320x240, 2 s, frames); a cancelled
   picture read stops at once and the error text carries no name.
+- **turn**: a picture turned by the user is kept for good (docs/PICTURE_VIEWER.md 6.6). In a `Turn Test` folder
+  the test makes in each served copy: `writePictureOrientation` adds an Exif block to a plain JPEG (rewrite) and
+  edits the tag of a tagged one in place; the on-disk orientation, the unchanged picture data, the kept
+  modification time (not over WebDAV: a PUT sets it), no `.pvtmp` left, and a read back through the decoder are
+  checked. A file of another size or date is refused as changed; nothing is written while a network video is
+  open; a PNG is refused; `PictureOrientationService` writes through its worker; a thumbnail is turned after
+  `invalidate`. The read-only share is refused cleanly (the player keeps the turn). A small in-process WebDAV
+  server checks `If-Match` / `If-Unmodified-Since`, 412 (changed), 403/405/423 (read-only), 500 and a dead server.
 - **download**: files (odd names, 210 characters) and a nested folder with a hidden file arrive byte for byte;
   a missing file fails cleanly; no `.part` left over.
 - **robust**: `openRemoteMedia` reads (straight and 46 random seeks) equal the file; unreachable servers and
