@@ -10,6 +10,7 @@ project(PixelVRPlayer
 # ---------------------------------------------------------------------------
 option(PIXELVR_ENABLE_MEDIA "Build the FFmpeg-based media engine" ON)
 option(PIXELVR_ENABLE_VALIDATION "Enable Vulkan validation layers in debug" ON)
+option(PIXELVR_ENABLE_DEPTH3D "Build the experimental CPU depth-to-stereo prototype" OFF)
 set(PIXELVR_OPENXR_TAG "release-1.1.63" CACHE STRING
     "Git tag of KhronosGroup/OpenXR-SDK to fetch (adjust if unavailable)")
 
@@ -161,6 +162,11 @@ add_library(pixelvr_core STATIC
     src/app/picture_job.cpp
     src/app/app_picture.cpp
     src/app/app.cpp)
+
+if(PIXELVR_ENABLE_DEPTH3D)
+    target_sources(pixelvr_core PRIVATE src/media/depth3d.cpp)
+    target_compile_definitions(pixelvr_core PUBLIC PIXELVR_ENABLE_DEPTH3D=1)
+endif()
 
 target_include_directories(pixelvr_core PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
@@ -362,6 +368,10 @@ endif()
 # Development tool for the SFTP / WebDAV access layer (never part of a release).
 option(PIXELVR_BUILD_TOOLS "Build development tools (tools/remote_fs_test)" OFF)
 if(PIXELVR_BUILD_TOOLS)
+    if(PIXELVR_ENABLE_DEPTH3D)
+        add_executable(depth3d_test tools/depth3d_test.cpp src/media/depth3d.cpp)
+        target_include_directories(depth3d_test PRIVATE src)
+    endif()
     add_executable(remote_fs_test tools/remote_fs_test.cpp)
     target_link_libraries(remote_fs_test PRIVATE pixelvr_core)
     add_executable(plugin_host_test tools/plugin_host_test.cpp)
