@@ -181,6 +181,20 @@ struct PlayFolderPlan {
 PlayFolderPlan planPlayFolder(const PlayFolderRequest& req, const FolderLister& lister,
                               const std::function<bool()>& cancelled = {});
 
+// Does a screen keep its folder list when `path` is loaded (App::noteFolderVideos)? A step to a video
+// the list holds (bumper, filmstrip, the end of a video) keeps it; the file a Play Folder was chosen on
+// (`playFolderStart`, empty when none waits) always starts its own list, even when the old one holds it:
+// otherwise Play Folder on a movie after Play Folder on its movie folder's card would keep that card's
+// one-item list. Headless-tested in tools/picture_test.
+inline bool keepFolderVideoList(const std::vector<std::string>& list, const std::string& path,
+                                const std::string& playFolderStart) {
+    if (!playFolderStart.empty() && path == playFolderStart) return false;
+    for (const std::string& p : list) {
+        if (p == path) return true;
+    }
+    return false;
+}
+
 // The next video of a "Play Folder" video playlist: the item after `current` in the folder's list, or -1
 // at the end (and when the file is not in the list). Headless-tested in tools/picture_test.
 inline int nextFolderVideoIndex(const std::vector<std::string>& paths, const std::string& current) {

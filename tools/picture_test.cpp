@@ -1970,6 +1970,14 @@ static void testMovieFolders() {
               joinFolderPath("smb://s/sh/", "x") == "smb://s/sh/x",
           "folderParentOf / joinFolderPath: trailing slashes, URIs, never above a server");
 
+    // The stale-list fix: a step keeps the screen's list; the file Play Folder was chosen on starts its own.
+    const std::vector<std::string> oneMovie = {"/d/Film/Film.mkv"};
+    check(keepFolderVideoList(oneMovie, "/d/Film/Film.mkv", "") && !keepFolderVideoList(oneMovie, "/d/other.mp4", ""),
+          "a bumper / filmstrip / end-of-video step to a video the list holds keeps the list");
+    check(!keepFolderVideoList(oneMovie, "/d/Film/Film.mkv", "/d/Film/Film.mkv") &&
+              keepFolderVideoList(oneMovie, "/d/Film/Film.mkv", "/d/elsewhere.mp4"),
+          "Play Folder chosen on a file the old one-item list holds: that list is not kept (it played just that movie)");
+
     // --- the fake share --------------------------------------------------------------------------------
     std::map<std::string, std::vector<FolderMediaEntry>> tree;
     std::vector<std::string> asked;

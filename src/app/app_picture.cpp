@@ -1166,6 +1166,9 @@ void App::playFolder(const std::string& path) {
 // names are decrypted there), then the first playable item of its group starts: pictures & clips as the
 // slideshow, flat videos as the playlist. A folder with both asks which one (the question's rows are
 // "Play Pictures & Clips" / "Play Videos"). Nothing is listed on the frame thread.
+// "Movie folders" (a folder holding exactly one video count as that movie, folder_media.hpp) join the
+// playlist: the movie of each subfolder of a folder card, and a movie-folder card plays the playlist of
+// the folder it lies in, from its movie. The same worker serves Play Folder on a video file.
 
 void App::playFolderCard(const std::string& dir) {
     if (dir.empty()) return;
@@ -1188,15 +1191,9 @@ void App::playFolderCard(const std::string& dir) {
             if (req.haveRows) req.rows = std::move(rows);
         }
     }
-    // (No name in the notice: the folder may be one of the vault's.)
-    int dirs = 0;
-    for (const FolderMediaEntry& r : req.rows) dirs += r.dir ? 1 : 0;
-    const bool remote = isRemotePath(dir);
-    std::string notice = remote ? "Looking in the folder on the share..." : "Looking in the folder...";
-    if (dirs > 1) {
-        const int n = std::min(dirs, remote ? kPlayFolderShareDirs : kPlayFolderLocalDirs);
-        notice = "Looking in " + std::to_string(n) + (remote ? " folders on the share..." : " folders...");
-    }
+    // (No name in the notice: the folder may be one of the vault's. Nor a folder count: whether this folder
+    // is a movie folder, and so how many are looked into, is only known once it is listed.)
+    const std::string notice = isRemotePath(dir) ? "Looking in the folder on the share..." : "Looking in the folder...";
     startFolderPlayJob(req, dir, notice);
 }
 

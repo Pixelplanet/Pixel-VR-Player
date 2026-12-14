@@ -13,7 +13,7 @@ This document specifies the design of the Picture Viewer for Pixel VR Player (Gi
 - **Orientation**: automatic EXIF / container orientation (`1..8`, plus ISOBMFF `irot`/`imir`) applied on decode, plus 90° CCW / CW rotate controls remembered per file for the session.
 - **180° / 360° equirectangular photos**: detected via GPano XMP metadata, spherical packet side-data, or explicit VR filename tokens, and rendered through the existing sphere shader path (`sphere.vert` + `video_sphere.frag`).
 - **Thumbnails & browser integration**: image files appear as playable items in the file browser with `PHOTO` / `GIF` / `VR360` / `VR180` badges and EXIF-oriented `ThumbnailCache` card previews under existing network and privacy rules.
-- **Explicit "Play Folder"** (section 10.1): pictures / GIFs / `.webm` in the slideshow, flat videos as a playlist; single-file open stays as it was.
+- **Explicit "Play Folder"** (section 10.1): pictures / GIFs / `.webm` in the slideshow, flat videos as a playlist (a folder holding exactly one video, a "movie folder", counts as that movie); single-file open stays as it was.
 - **Thumbnail filmstrip** (section 10.3) above the dock for a slideshow or a Play Folder playlist: jump anywhere in a 600+ item folder, each item as wide as its picture, following the current one until moved, only the items in view drawn.
 - **No frame-thread waits** (section 10.4): a picture decode, turn, folder scan, upload and clip open never stall the XR frame; `PERF:` lines name any step over 50 ms.
 - **Out of scope for PV1**: 3D side-by-side / top-bottom photos (pictures default to `Mono`; manual format override remains available via Format) and background music during a slideshow (deferred to the music player rework).
@@ -435,7 +435,7 @@ starting at the chosen file:
 |---|---|---|
 | `.jpg`, `.jpeg`, `.png`, `.gif`, `.webp`, `.avif`, `.heic`, `.heif` | `Pictures` | Opens the picture slideshow (`collectFolderMedia(path, PicturesAndClips)`) **playing**, centred on this file. |
 | `.webm` | `Pictures` | The same slideshow; the clip behaves like an animated GIF (section 6.4). |
-| any other `isVideoFile` (`.mp4`, `.mkv`, …) | `Videos` | A **video playlist** on that screen (`collectFolderMedia(path, Videos)`, the same list the bumpers step through). At a video's natural end the next one starts; the last one stops with `End of folder`. |
+| any other `isVideoFile` (`.mp4`, `.mkv`, …) | `Videos` | A **video playlist** on that screen (`collectFolderMedia(path, Videos)`, the same list the bumpers step through). At a video's natural end the next one starts; the last one stops with `End of folder`. **Movie folders** among the folder's subfolders add their movie (below): that case is read on a worker. |
 | a 180° / 360° video | `Videos` (extension) but `looksImmersive()` | **Not offered**: a VR video plays alone. |
 
 Opening a single file with `A` / trigger is unchanged: a `.webm` or video plays alone, a picture still
@@ -468,11 +468,13 @@ direction:
 | **both** | **asks**, with two rows: `Play Pictures & Clips` / `Play Videos` (and `Cancel`; B also closes it). No group is "bigger wins": the user picks, since both are one press away and guessing wrong would start the wrong kind of screen |
 | nothing playable | says `Nothing to play in this folder` (a short notice). For a local or vault folder this is exact; a share's listing is one network read the same answer comes from |
 | a 180° / 360° video among others | that video is left out of the playlist (it plays alone, as Play Folder has always treated one) |
+| **movie folders** among its subfolders | the movie of each one is in the video playlist too (next section); a movie-folder card itself plays its **parent's** playlist |
 
 **Never on the frame thread.** The folder's listing is read on a worker (`App::playFolderCard` →
-`App::FolderPlayJob`, polled by `App::pollFolderPlay` once a frame): a local or vault folder with
-`scanLocalFolderMedia` (inside the vault the real names are decrypted there, and only while it is
-unlocked — a locked vault lists nothing), a share's with `listRemoteFolder`. The browser's sort order
+`App::startFolderPlayJob` → `App::FolderPlayJob`, polled by `App::pollFolderPlay` once a frame): a local
+or vault folder with `scanLocalFolderMedia` (inside the vault the real names are decrypted there, and
+only while it is unlocked — a locked vault lists nothing), a share's with `listRemoteFolder`
+(`makeFolderLister`; the plan itself is `planPlayFolder`, below). The browser's sort order
 is reproduced by `sortFolderMediaEntries` (name / newest / largest, reversed when the browser is) and
 the split into the two groups by `folderPlayGroups` (`src/app/folder_media.hpp`, headless-tested: 0 =
 name, 1 = newest, 2 = largest, `.webm` with the pictures, non-media files, hidden files and the vault's
@@ -483,7 +485,54 @@ name, 1 = newest, 2 = largest, `.webm` with the pictures, non-media files, hidde
 its pictures even though the browser is not in it; a video playlist hands its list to
 `noteFolderVideos` through `pendingPlayFolderList_` (the screen picker can take its time: the pending
 list travels with `pendingPlayFolderPath_` and is dropped whenever that is). A vault lock cancels a
-listing still running and forgets the question.
+listing still running, forgets the question and the stored listing keys (below).
+
+#### Movie folders
+
+Downloaded movies often sit in a folder of their own (the movie, a subtitle, an `.nfo`, a poster). Play
+Folder counts such a folder as **its one movie**, so a folder with loose movies and a few movie folders
+plays as one playlist (previously: the loose files only, and Play Folder on a movie-folder card played
+just that movie).
+
+**The rule** (`movieFolderVideo`, `src/app/folder_media.hpp`, headless-tested on the folder's *direct*
+files; inside the vault the decrypted names): exactly **one flat video**. Ignored: subtitles, `.nfo` /
+`.txt`, audio, hidden files, up to **four pictures** (poster / fanart / cover art) and **every
+subfolder** (`Subs/`, `Extras/`). **Not** a movie folder: two or more videos, any `.webm` (a slideshow
+clip) or a 180° / 360° video (that plays alone), more than four pictures.
+
+| Play Folder on | does |
+|---|---|
+| a movie-folder **card** | the video playlist of the folder being browsed — its own videos plus the movie of each movie folder, **in the browser's order** (folders first, then files), with the filmstrip — **starting with this movie**. Pictures next to it are not involved. |
+| a **parent folder's card** | as before for pictures; the playlist is the movies of its movie folders (in the browser's folder order, as if that folder were shown) and then its own flat videos. Pictures and videos / movie folders: the same "which one" question. A parent that is itself a movie folder plays as the row above. |
+| a movie **file** | the browsed folder's playlist with its movie folders' movies, starting at that file (a folder without subfolders keeps the plain synchronous path). |
+
+How it is worked out (`planPlayFolder`, `resolveMoviePlaylist`, `orderMovieItemsLikeBrowser`; all
+headless-tested with a fake lister in `picture_test` and against real SMB / SFTP / WebDAV shares in
+`tools/nettest`, group `movies`):
+
+- The browser's rows of the folder are **copied at the click** (`App::browsedFolderRows`, frame thread,
+  cheap) when the browser is showing it: the playlist then follows exactly the order on screen, in all six
+  sort orders. Without them (a Bookmarks view, say) the worker lists the parent itself and sorts the
+  folders by their label `name/`, by date, or (Largest) by their movie's size — on the disk only: the
+  browser gives a share's or the vault's folder cards no size, so Largest is the name order there.
+- **Chosen folder first.** The folder Play Folder was chosen on is listed before any other and always,
+  whatever the cap or the deadline; then the others in the shown order. A **cap** (`kPlayFolderShareDirs`
+  = 200 on a share, `kPlayFolderLocalDirs` = 2000 on the disk) and an overall **deadline**
+  (`kPlayFolderSeconds` = 20 s) stop the look; the rest is left out and what was found is kept. A cancel
+  (a newer Play Folder, the hub closing, a vault lock) ends it between folders and inside an SMB listing.
+- **One SMB connection.** `RemoteFolderLister` (`src/media/media_engine.hpp`) keeps one libsmbclient
+  context for all the folders of a job, so listing 200 subfolders is one connect and login, not 200
+  (each `listRemoteFolder` call makes its own). SFTP and WebDAV go through `remoteList` as before.
+- **Waits behind a notice**, no names: `Looking in N folders on the share...` (the first version plays
+  when the whole look is done; a look that starts the chosen movie at once and fills the rest in later is
+  not done). A subfolder that cannot be read is simply not a movie folder.
+- The log carries counts only (`N movie folders, N folders looked into, N left out`), never a folder or
+  file name; the vault lock cancels the job, and a private folder is only listed while it is unlocked
+  (vault subfolder *names* are plain on disk, but the movie in them is found by its decrypted name).
+- **Stale list fix.** `App::noteFolderVideos` used to keep the screen's old list whenever it already
+  held the file, so Play Folder on a movie that an earlier Play Folder (say on its movie-folder card) had
+  left a one-item list for kept playing just that one movie. The file Play Folder was chosen on now
+  always gets its own list.
 
 ### 10.2 Every press counts (the step queue)
 
@@ -560,8 +609,9 @@ reaches down only to the dock's screen row.
   one network read at a time, nothing while a network video plays or buffers, visible cells first. A
   folder played from its own card inside a share has no browser listing of *that* folder (the browser
   shows its parent), so the strip takes the size and date from the Play Folder listing the slideshow
-  was started with (`App::FolderPlayJob::entries`, kept per path for the strip): those cells get their
-  thumbnails like a local folder's. At
+  was started with (`PlayFolderPlan::keys`, kept per path in `folderPlayThumbKeys_` for the strip, a vault
+  lock clears them): those cells get their thumbnails like a local folder's. The same keys carry the
+  movies of **movie folders** on a share: they lie in folders the browser never listed. At
   most **two new thumbnails are uploaded per frame**, and the 384×216 RGBA uploads are the cache's
   small ones, not a picture-sized texture, so the strip never stalls the view. A cell without a
   thumbnail shows a Play icon (clip) or Files icon (picture) and its **item number**, so a long

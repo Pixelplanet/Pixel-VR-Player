@@ -1973,10 +1973,7 @@ void App::noteFolderVideos(int slot, const std::string& path) {
     // otherwise keep playing just that one movie.)
     const bool playFolderStart = !pendingPlayFolderPath_.empty() && path == pendingPlayFolderPath_;
     // A step to the next video of the list keeps the list.
-    if (!playFolderStart &&
-        std::find(sc.folderVideos.begin(), sc.folderVideos.end(), path) != sc.folderVideos.end()) {
-        return;
-    }
+    if (keepFolderVideoList(sc.folderVideos, path, pendingPlayFolderPath_)) return;
     sc.folderVideos.clear();
     if (path.empty() || isHttpUrl(path) || path == kWebPath || plexLoading_ || sc.webSuspended) return;
     // Play Folder listed the folder on a worker (a folder card, or a folder with movie folders; its
