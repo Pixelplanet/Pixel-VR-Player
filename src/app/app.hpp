@@ -485,6 +485,11 @@ private:
     // The turns the user made to pictures, kept for good (app/picture_orientation.hpp). Declared before the
     // thumbnail cache, whose workers ask it: the cache goes first.
     PictureOrientationService orientation_;
+    // The orientation the player wrote into a picture file this session: a decode that read the file just
+    // before the write would otherwise take the old tag for the file's own (never a vault picture: those
+    // are never written). Memory only.
+    std::unordered_map<std::string, int> writtenExif_;
+    int fileOwnExif(const std::string& path, int decoded) const;  // writtenExif_, else what the decode read
 #ifdef PIXELVR_HAVE_FREETYPE
     Browser browser_;
     ThumbnailCache thumbnailCache_;

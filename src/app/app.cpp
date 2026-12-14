@@ -4427,6 +4427,11 @@ void App::playFromBrowser(const std::string& path) {
         // A file opened on its own is not part of a "Play Folder" playlist (any screen's old one ends).
         clearPendingPlayFolder();
         for (ScreenState& s : screens_) s.videoPlaylist = false;
+        // A Play Folder still looking into folders gives way too: it must not replace this file when done.
+        if (folderPlayJob_) {
+            folderPlayJob_->cancelled.store(true);
+            folderPlayJob_.reset();
+        }
     }
     // With several screens available and something already playing, ask where.
     // While a 180/360 video plays it is alone, so a new file replaces it.

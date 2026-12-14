@@ -358,11 +358,13 @@ void PictureOrientationService::turned(const std::string& path, int target, int 
     e.target = target;
     e.touched = unixSeconds();
     if (!had) {
-        // The file as the user saw it (the stamps of our own last write when it is a fresh look).
+        // The file as the user saw it. After our own write the caller's stamps (the decode, the listing)
+        // are from before it: a write that added the Exif segment or got a new date from the server would
+        // make the next turn look like "the file changed". Our own last write wins.
         const auto own = stamps_.find(path);
         e.size = size;
         e.mtime = mtime;
-        if (own != stamps_.end() && (size < 0 || mtime < 0)) {
+        if (own != stamps_.end()) {
             e.size = own->second.first;
             e.mtime = own->second.second;
         }

@@ -255,7 +255,7 @@ void App::startPictureLoad(int slot) {
         sc.pic = std::move(sc.picNext);
         sc.picNext.reset();
         sc.picNextPath.clear();
-        sc.picFileExif = sc.pic->exifOrientation;
+        sc.picFileExif = fileOwnExif(path, sc.pic->exifOrientation);
         pictureShowLoaded(slot);
         return;
     }
@@ -619,6 +619,14 @@ void App::pictureTurn(int slot, int quarterTurnsCw) {
 
 void App::pictureForgetPrivate() {
     orientation_.vaultLocked();  // no vault picture's turn stays in the memory
+    for (auto it = writtenExif_.begin(); it != writtenExif_.end();) {  // (none should be: belt and braces)
+        it = VaultManager::isPrivatePath(it->first) ? writtenExif_.erase(it) : std::next(it);
+    }
+}
+
+int App::fileOwnExif(const std::string& path, int decoded) const {
+    const auto it = writtenExif_.find(path);
+    return it != writtenExif_.end() ? it->second : decoded;
 }
 
 void App::pictureOrientationUpdate() {
@@ -638,6 +646,11 @@ void App::pictureOrientationUpdate() {
                     sc.picNext.reset();
                     sc.picNextPath.clear();
                 }
+            }
+            // (A decode still running read the file before the write: it takes this, not the old tag.)
+            if (!VaultManager::isPrivatePath(ev.path)) {
+                if (writtenExif_.size() > 4096) writtenExif_.clear();
+                writtenExif_[ev.path] = ev.target;
             }
         }
         if (ev.kind == PictureOrientationService::EventKind::Written ||
@@ -869,7 +882,7 @@ void App::updatePictures(float dt) {
             sc.picJob.reset();
             if (job->ok && !job->result.frames.empty()) {
                 sc.pic = std::make_shared<DecodedPicture>(std::move(job->result));
-                if (!job->isTurn) sc.picFileExif = sc.pic->exifOrientation;  // (a turn leaves the file's own as it was)
+                if (!job->isTurn) sc.picFileExif = fileOwnExif(sc.show.currentPath(), sc.pic->exifOrientation);  // (a turn leaves the file's own as it was)
                 pictureShowLoaded(slot);
             } else if (job->isTurn) {
                 startPictureLoad(slot);  // (the turn lost the picture: load it again, turned)

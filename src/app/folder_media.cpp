@@ -183,11 +183,34 @@ bool scanLocalFolderMedia(const std::string& dir, std::vector<FolderMediaEntry>&
     return true;
 }
 
+bool movieExtrasFolderName(const std::string& name) {
+    std::string n;
+    for (char c : name) {
+        if (c == '/') continue;
+        n += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    static const char* const kExtras[] = {
+        "subs", "sub", "subtitles", "subtitle", "extras", "extra", "featurettes", "featurette", "behind the scenes",
+        "deleted scenes", "interviews", "scenes", "shorts", "trailers", "trailer", "sample", "samples", "other",
+        "others", "bonus", "artwork", "art", "covers", "posters", "extrafanart", "extrathumbs", "metadata", "proof",
+    };
+    for (const char* x : kExtras) {
+        if (n == x) return true;
+    }
+    return false;
+}
+
 bool movieFolderVideo(const std::vector<FolderMediaEntry>& files, FolderMediaEntry& movie) {
     int videos = 0, pictures = 0;
     const FolderMediaEntry* found = nullptr;
     for (const FolderMediaEntry& e : files) {
-        if (e.dir || e.name.empty() || e.name[0] == '.') continue;  // (Subs/, Extras/ and hidden files say nothing)
+        if (e.name.empty() || e.name[0] == '.') continue;  // (hidden files say nothing)
+        if (e.dir) {
+            // Subs/, Extras/, Featurettes/ ... belong to the movie. Any other subfolder (Season 1/, a folder of
+            // movies) makes it an ordinary folder: its own Play Folder looks into those.
+            if (!movieExtrasFolderName(e.name)) return false;
+            continue;
+        }
         if (isWebClipFile(e.name)) return false;  // a .webm is a slideshow clip: an ordinary folder
         if (isVideoFile(e.name)) {  // (a 180 / 360 one too: the playlist switches to immersive for it)
             if (++videos > 1) return false;

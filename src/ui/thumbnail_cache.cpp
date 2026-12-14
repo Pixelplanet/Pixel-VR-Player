@@ -421,6 +421,8 @@ void ThumbnailCache::forgetIf(Pred pred) {
     for (auto it = netQueued_.begin(); it != netQueued_.end();) it = pred(it->first) ? netQueued_.erase(it) : std::next(it);
     for (auto it = netItems_.begin(); it != netItems_.end();) it = pred(it->first) ? netItems_.erase(it) : std::next(it);
     for (auto it = netFolderVideo_.begin(); it != netFolderVideo_.end();) it = pred(it->first) ? netFolderVideo_.erase(it) : std::next(it);
+    // (Turned pictures' counters: a vault address must not stay. A worker that read one sees it change.)
+    for (auto it = invalidations_.begin(); it != invalidations_.end();) it = pred(it->first) ? invalidations_.erase(it) : std::next(it);
     netQueue_.erase(std::remove_if(netQueue_.begin(), netQueue_.end(), pred), netQueue_.end());
     // Folder mosaics: a folder that moved / was deleted goes entirely; a member that went is dropped
     // from its folder's roster, whose mosaic is composed again from what is left.
@@ -1338,7 +1340,8 @@ static void dropVrThumbnailsOnce(const std::string& dir, bool vault) {
         ++dropped;
     }
     std::ofstream(stamp) << "1";
-    if (dropped > 0) PIXELVR_LOG_INFO("Thumbnails: %d of 180 / 360 videos are made again", dropped);
+    // (Not for the vault: a count would hint at it while it is locked, and its entries are all of them.)
+    if (dropped > 0 && !vault) PIXELVR_LOG_INFO("Thumbnails: %d of 180 / 360 videos are made again", dropped);
 }
 
 // Once: thumbnails made before the crop followed the video's layout (3D side-by-side showed both eyes;

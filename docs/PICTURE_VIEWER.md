@@ -613,9 +613,11 @@ just that movie).
 
 **The rule** (`movieFolderVideo`, `src/app/folder_media.hpp`, headless-tested on the folder's *direct*
 files; inside the vault the decrypted names): exactly **one video** (flat or 180° / 360°). Ignored: subtitles, `.nfo` /
-`.txt`, audio, hidden files, up to **four pictures** (poster / fanart / cover art) and **every
-subfolder** (`Subs/`, `Extras/`). **Not** a movie folder: two or more videos, any `.webm` (a slideshow
-clip), more than four pictures.
+`.txt`, audio, hidden files, up to **four pictures** (poster / fanart / cover art) and the **movie's
+extras folders** (`Subs/`, `Subtitles/`, `Extras/`, `Featurettes/`, `Behind The Scenes/`, `Sample/`,
+`Trailers/`, artwork folders: `movieExtrasFolderName`). **Not** a movie folder: two or more videos, any
+`.webm` (a slideshow clip), more than four pictures, or any other subfolder (`Season 1/`, a folder of
+movies with one trailer next to them: Play Folder on it looks into those).
 
 | Play Folder on | does |
 |---|---|

@@ -2093,6 +2093,15 @@ static void testMovieFolders() {
     check(movieFolderVideo(mk({"VR180_tour.mp4", "tour.srt"}), movie) && movie.name == "VR180_tour.mp4",
           "a 180 / 360 video alone in its folder: a movie folder too (the playlist switches to immersive for it)");
     check(!movieFolderVideo(mk({"Film.mkv", "x_360.mp4"}), movie), "a flat and a VR video: two videos, an ordinary folder");
+    {
+        std::vector<FolderMediaEntry> shelf = mk({"trailer.mp4"});
+        shelf.push_back(dirRow("/f/Season 1"));
+        check(!movieFolderVideo(shelf, movie),
+              "one video next to a subfolder that is not a movie's extras (Season 1/, movies): an ordinary folder");
+        std::vector<FolderMediaEntry> extras = mk({"Film.mkv"});
+        for (const char* d : {"Featurettes", "Behind The Scenes", "subtitles", "Sample"}) extras.push_back(dirRow(std::string("/f/") + d));
+        check(movieFolderVideo(extras, movie), "Featurettes/, Behind The Scenes/, Subtitles/, Sample/ belong to the movie");
+    }
     std::vector<FolderMediaEntry> many = mk({"Film.mkv"});
     for (int i = 0; i < 4; ++i) many.push_back(fme("art" + std::to_string(i) + ".jpg", 1, 1));
     check(movieFolderVideo(many, movie), "four pictures of artwork are fine");
@@ -3804,6 +3813,13 @@ int main(int argc, char** argv) {
     }
     g_dir = argv[1];
     fs::create_directories(g_dir);
+    {
+        // A home of its own: the thumbnail caches, the vault's thumbnails, the stores under ~/.config/pixelvr
+        // are the scratch dir's, never the user's (the code finds all of them through HOME).
+        const std::string home = fs::absolute(g_dir + "/home").string();
+        fs::create_directories(home);
+        setenv("HOME", home.c_str(), 1);
+    }
     testMediaFiles();
     testOrientationMath();
     testHeaderParser();

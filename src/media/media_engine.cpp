@@ -596,7 +596,21 @@ public:
         errno = 0;
         SMBCFILE* f = smbc_getFunctionOpen(ctx_)(ctx_, smbUrl(name).c_str(), O_RDWR, 0);
         if (f == nullptr) {
-            err = smbEditError(errno, name, true);
+            const int e = errno;
+            if (SmbCredentialsManager::isLoginErrno(e)) {
+                // A read-only file or share refuses O_RDWR with a valid login too (a pending turn retried
+                // after a start, before the share was browsed): if it opens for reading, the login is fine
+                // and the file is read-only. Never mark the share's login refused for that.
+                errno = 0;
+                SMBCFILE* r = smbc_getFunctionOpen(ctx_)(ctx_, smbUrl(name).c_str(), O_RDONLY, 0);
+                if (r != nullptr) {
+                    smbc_getFunctionClose(ctx_)(ctx_, r);
+                    SmbCredentialsManager::instance().noteLoginWorked(name);
+                    err = EditError::ReadOnly;
+                    return nullptr;
+                }
+            }
+            err = smbEditError(e, name, true);
             return nullptr;
         }
         return std::make_unique<SmbEditFile>(ctx_, f);
@@ -620,11 +634,15 @@ public:
         return name.substr(0, slash + 1) + "." + name.substr(slash + 1) + "." + tag + ".pvtmp";
     }
     bool replace(const std::string& from, const std::string& to, EditError& err) override {
-        // (SMB's rename does not replace a file: the old one steps aside first and goes once the new one is in.)
-        if (rename(from, to, err)) return true;
-        if (err != EditError::Exists) return false;
-        return replaceViaAside([this](const std::string& a, const std::string& b, EditError& e) { return rename(a, b, e); },
-                               [this](const std::string& n) { remove(n); }, from, to, tempNameFor(to), err, stranded_);
+        // The old file steps aside first (ours), and goes once the new one is in. Never a rename over the
+        // existing file: libsmbclient then unlinks it and renames again, two steps a dropped connection can
+        // split, with the original already gone.
+        if (replaceViaAside([this](const std::string& a, const std::string& b, EditError& e) { return rename(a, b, e); },
+                            [this](const std::string& n) { remove(n); }, from, to, tempNameFor(to), err, stranded_)) {
+            return true;
+        }
+        if (!stranded_.empty() || err != EditError::Gone) return false;
+        return rename(from, to, err);  // (nothing at `to` any more: the new one just goes in)
     }
     std::string strandedOriginal() const override { return stranded_; }
     void remove(const std::string& name) override {

@@ -119,8 +119,10 @@ bool scanLocalFolderMedia(const std::string& dir, std::vector<FolderMediaEntry>&
 // A downloaded movie often sits in a folder of its own with a subtitle, an .nfo and a poster. Play Folder
 // counts such a folder as its one movie. The rule, on the folder's own files (decrypted names in the
 // vault): exactly one flat video, whatever else is subtitles, .nfo / .txt, audio or up to four pictures
-// (artwork), and every subfolder (Subs/, Extras/) is ignored. Two or more videos or a .webm (a picture
-// slideshow clip) make it an ordinary folder; a 180 / 360 video counts like a flat one. Pure: headless-tested.
+// (artwork), and subfolders of a movie's extras (Subs/, Extras/, Featurettes/ ...: movieExtrasFolderName) are
+// ignored. Two or more videos, a .webm (a picture slideshow clip) or any other subfolder (Season 1/, movies of
+// their own) make it an ordinary folder; a 180 / 360 video counts like a flat one. Pure: headless-tested.
+bool movieExtrasFolderName(const std::string& name);
 bool movieFolderVideo(const std::vector<FolderMediaEntry>& files, FolderMediaEntry& movie);
 
 // One folder's own listing with its subfolders, for the steps below (a worker's: local disk, vault or a
