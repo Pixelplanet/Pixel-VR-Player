@@ -1,0 +1,77 @@
+# Music Player Design (MU1)
+
+This document describes the reworked music player in Pixel VR Player as built, together with the owner's binding decisions from 2026-12-14 and the staged roadmap. See [docs/MUSIC_PLAYER_PROPOSALS.md](MUSIC_PLAYER_PROPOSALS.md) for the pre-rework inventory and full proposals.
+
+---
+
+## 1. Owner Decisions (2026-12-14, binding for every stage)
+
+1. **Controls on the music screen & dock:** Remove the music screen's own transport buttons (stage 2); the dock + bumpers + `A` are the controls. Queue rows stay clickable, and a trigger press brings the dock back.
+   - Dock `|<` / `>|` = previous / next track (D-pad keeps ±10 s, left stick ±30 s).
+   - Dock left-middle pill = **Repeat** (`Off / All / One`, where video's `Loop` sits).
+   - Dock right-top pill = **Shuffle** (replaces the 3D Format pill, which makes no sense for audio).
+   - Dock right-middle pill = **Minimize** (background music) once stage 5 exists; **Queue / Lyrics** are tabs in the screen's queue panel. Until stage 5, the right-middle pill is hidden.
+   - Bumper **hold** + stick resizes the music screen again; a bumper **tap** steps tracks (same tap rules as Play Folder video). No SteamVR action names change.
+2. **Single file vs Play Folder:** Opening a single music file plays **only that file** (a 1-track queue). **Play Folder** (file Options or folder card) queues the folder. Later, clicking a track in an album / playlist / folder library view plays that list from that track.
+3. **Music in the hub:** `~/Music` is visible in Home and appears as a quick location (**Music**) next to Videos in Files. A dedicated rail tab arrives only with library views (stage 7).
+4. **Background music (stage 5):** Pauses while a video **with sound** plays and resumes when that video closes or pauses; keeps playing alongside pictures, slideshows, muted videos, and 360° photos. It holds no screen slot, so VR video does not end it.
+5. **Headset off:** Pauses and stays paused, like video.
+6. **Playlists (stage 3):** Full `smb://` / `sftp://` / `dav://` URIs in local playlists are fine (never logins/credentials in the file).
+7. **Scope exclusions & deferrals:**
+   - Dropped for now: Consume toggle, star ratings, trigger-drag of the music screen, and compositor-layer rework of the music view (deferred separately).
+   - Vault music features (vault tag probing, vault playlists) are deferred to a late stage: keep existing vault behaviour (vault screens close on lock), never show or log anything vault-related, and never let a vault path into playlists, recent, background music, or caches.
+   - Gapless playback (stage 4): prepare the next track ahead (open + start decoding near the end of the current track) so albums play without silent gaps or frame-thread compute spikes.
+
+---
+
+## 2. Build Order
+
+1. **Stage 1 (built):** Single file vs Play Folder for music, `~/Music` visible in Home and Files quick locations, network tag probing + immediate playing-track tag sync, pause queue on network/login error instead of skipping, flicker-free track changes, skip letterbox detection on audio.
+2. **Stage 2:** Music dock (decision 1), remove on-screen transport buttons, `uiTextScale_` in the music view, `kMusicList` haptic fix.
+3. **Stage 3:** Playlists + queue editing (`.m3u` / `.m3u8` / `.pls`, HLS `.m3u8` stays video, *Add to Playlist* / *Play Next* / *Add to Queue*).
+4. **Stage 4:** Gapless playback (+ optional crossfade setting if cheap).
+5. **Stage 5:** Background music / mini-player.
+6. **Stage 6:** Reworked Now Playing (format line, folder `cover.jpg` fallback, embedded / `.lrc` lyrics, remembered Shuffle / Repeat).
+7. **Stage 7:** Library views (Playlists, Recent first; Albums / Artists with an index later), then vault music and ReplayGain.
+
+---
+
+## 3. Stage 1 — As Built
+
+### 3.1 Single-file open vs Play Folder (`src/util/media_files.hpp`, `src/app/folder_media.*`, `src/app/app*.cpp`)
+- **Single-file open:** Opening an audio file directly from the browser (or CLI) sets a 1-track queue (`sc.queue.set({path}, 0, &tags)`).
+- **Play Folder on a music file:** `folderPlayKind()` adds `FolderPlayKind::Audio`. Choosing *Options -> Play Folder* on any audio file collects the folder's audio entries (`collectFolderMedia(..., FolderMediaKind::Audio, browser_)` — natural track order on disk, browser sort order on shares) and starts playback at that file.
+- **Play Folder on a folder card:** `FolderPlayGroups` adds `audio` (using `naturalLess` in Name mode, reversed when reversed, and browser order in Newest/Largest).
+  - Music-only folder (`FolderPlayChoice::Audio`): starts the music queue directly from its first track.
+  - Mixed folder (any combination of pictures, videos, and music): `folderPlayChoice` returns `AskBoth` and `folderPlayRows` adds `"Play Music"` before `"Cancel"`. A movie folder card with `hasStart` still starts its movie directly.
+- `App::looksImmersive()` returns `false` for audio files, and `App::loadMedia()` keeps audio screens `Flat` / `Mono` so tokens like `360` or `180` in song titles never trigger VR mode.
+
+### 3.2 `~/Music` in Home and Files (`src/ui/browser.*`, `src/gfx/vulkan_renderer.*`, `src/app/hub_nav.cpp`)
+- Removed `"Music"` from the hidden `$HOME` directory list in `Browser::scanLocalInto()`.
+- Added `Browser::openMusic()` and a **Music** quick-location row right below **Videos** in the Files rail (`0=Home, 1=Videos, 2=Music, 3=Network, 4=Download folder, 5=Bookmarks, 6=Vault`), shifting the 7th item (Vault when unlocked) onto `kSettingsRail7HoverId` so it does not collide with Lock Vault (`9`).
+
+### 3.3 Share Tag Probing & Immediate Tag Sync (`src/media/cover_art.*`, `src/app/music_queue.*`)
+- **Immediate sync:** When `MediaEngine::open()` finishes for an audio track, `App::finishLoadMedia()` copies `sc.engine.audioTags()` (with `duration` fallback) into `MusicQueue` at once (`set(..., &tags)` / `updateTrackTags()`), so the active track always has real tags without waiting on background probing.
+- **Probe order:** `musicProbeOrder(count, current)` probes the current track first, then neighbours alternating outward (`current+1, current-1, current+2, current-2, ...`).
+- **Network shares (`smb://`, `sftp://`, `dav://`, `davs://`):** `probeRemoteAudioTags()` opens one track at a time (`gRemoteTagProbeMutex`) via `openRemoteMedia(..., smallReads=true)` with a 32 KiB `AVIOContext`, conservative probesize (`256 KiB`, `1 s`), a 10 s per-track deadline, and `nullptr` filename so FFmpeg logs never include share addresses or track names. `MusicQueue`'s probe worker waits while `netplay::busy()` and passes `stopProbe_ || netplay::busy()` as its cancellation predicate so active media streams are never starved. Idle SFTP connections are dropped (`remoteDropIdleConns()`) when the probe thread finishes.
+- **Vault paths:** Skipped by `MusicQueue`'s background probe (`VaultManager::isPrivatePath` / `.pvrv`), keeping existing vault behaviour intact until late-stage vault music support.
+
+### 3.4 Network Error Pausing (`classifyMusicOpenFailure`, `src/app/app.cpp`)
+- When opening a queued track fails (`fromQueue == true`), `classifyMusicOpenFailure(path, error)` returns:
+  - `Cancelled`: no action.
+  - `PauseLogin`: login missing or refused on a share -> pauses the queue (`musicNetworkPaused = true`), keeps the music screen open, and shows `"Share login required (queue paused)"` or `"Share login refused (queue paused)"`.
+  - `PauseNetwork`: share connection/timeout/server error -> pauses the queue, keeps the music screen open, and shows `"Network error loading track (queue paused)"`.
+  - `Skip`: local file failure, or remote file-specific error (corrupt container, missing file / 404, no audio stream, unsupported codec, file permission denied) -> skips to the next track with `"Skipped <name>: <why>"`, matching existing behaviour.
+- Pressing Play/Pause (dock, `A`, or the screen's Play button) retries the paused track.
+
+### 3.5 Flicker-Free Track Changes & Letterbox Skip (`src/app/app.cpp`)
+- On queued track transitions (`fromQueue && sc.musicScreen && !sc.queue.empty()`), `App::loadMedia()` passes `keepMusic = true` to `renderer_.releaseVideoFrame(slot, keepMusic)` and skips `renderer_.clearVideo(slot)`, preserving the old cover texture until the new track posts its first frame.
+- `ScreenState` caches `musicScreen`, `musicTags`, and `musicHeldPaused` so `App::updateMusicView()` keeps the music panel visible without touching `sc.engine` while `openThread` runs.
+- `App::finishLoadMedia()` skips `letterboxDetector_.request()` whenever `sc.engine.audioOnly()` is true.
+
+---
+
+## 4. Verification & Privacy Rules
+
+- **Headless tests:** `tools/music_test.cpp` (`build-pool/bin/music_test <scratch dir>`, setting `HOME` and `XDG_*` to a scratch directory) checks Play Folder rules for music, single-file vs folder queues, natural vs browser share order, local tag probing (`ffmpeg` CLI fixtures), `classifyMusicOpenFailure`, and `~/Music` browser visibility. `tools/nettest` (`music` section) verifies `probeRemoteAudioTags`, `MusicQueue` background probing, corrupt-file handling, and `netplay::busy()` yielding across SMB, SFTP, and WebDAV.
+- **Privacy:** Logs pass through `log::shown` / `VaultManager::forLog`, `probeRemoteAudioTags` passes `nullptr` to FFmpeg, and `tools/nettest` `logs` + `log_redact_test` verify no file names, folder names, host addresses, usernames, or passwords leak into default logs.

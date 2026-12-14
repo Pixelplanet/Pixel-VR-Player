@@ -280,8 +280,9 @@ any video: pick the screen, move it, resize it, arrange it, open several.
 
 ## Music
 
-Audio files (MP3, FLAC, M4A, OGG, Opus, WAV, ...) play with their album cover. Opening a
-track queues its whole folder, with shuffle, repeat and a queue shown on the screen.
+Audio files (MP3, FLAC, M4A, OGG, Opus, WAV, ...) play with their album cover, shuffle, repeat,
+and a queue shown on the screen. Opening a single track plays that track; **Play Folder**
+(Options menu on a track or folder card, or `~/Music` in Files) queues the whole folder.
 
 ## Pictures and Play Folder
 
