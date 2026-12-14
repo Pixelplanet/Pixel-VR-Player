@@ -107,6 +107,7 @@ public:
     void openNetwork();
     void openHome();
     void openVideos();
+    void openMusic();
     void openDownloads();
     void openDrives();
     void openVault();

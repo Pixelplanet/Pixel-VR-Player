@@ -8589,12 +8589,13 @@ int App::run() {
                     } else if (browser_.isOpen()) {
                         if (sub == 0) browser_.openHome();
                         else if (sub == 1) browser_.openVideos();
-                        else if (sub == 2) browser_.openNetwork();
-                        else if (sub == 3) browser_.openDownloads();
-                        else if (sub == 4) browser_.openBookmarks();
-                        else if (sub == 5 && VaultManager::instance().isUnlocked()) browser_.openVault();
+                        else if (sub == 2) browser_.openMusic();
+                        else if (sub == 3) browser_.openNetwork();
+                        else if (sub == 4) browser_.openDownloads();
+                        else if (sub == 5) browser_.openBookmarks();
+                        else if (sub == 6 && VaultManager::instance().isUnlocked()) browser_.openVault();
                     }
-                } else if (sbHover == 9 || sbHover == 8) {
+                } else if (sbHover == 9) {
                     // Lock Vault button
                     if (VaultManager::instance().isUnlocked()) {
                         xr_.triggerHaptic(0, 0.050f, 0.0f, 0.7f);

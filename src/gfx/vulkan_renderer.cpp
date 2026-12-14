@@ -414,12 +414,12 @@ constexpr int kShortcutIncogHoverBase = 20;
 inline int mainTabHoverId(int s) { return s < kFixedTabCount ? s : kShortcutHoverBase + (s - kFixedTabCount); }
 // Display, UI, Files & Web, Playback & Tracks, Controls, Plugins, Vault (when unlocked).
 constexpr float kSettingsSubY[7] = {-0.01f, -0.076f, -0.142f, -0.208f, -0.274f, -0.340f, -0.406f};
-// Rail hover id of a sub-navigation entry (the Settings list's 7th has its own: 9 is Lock Vault).
-inline int subHoverId(int page, int sub) {
-    return (page == 2 && sub >= 6) ? VulkanRenderer::kSettingsRail7HoverId : 3 + sub;
+// Rail hover id of a sub-navigation entry (the 7th entry in Files/Settings has its own: 9 is Lock Vault).
+inline int subHoverId(int /*page*/, int sub) {
+    return (sub >= 6) ? VulkanRenderer::kSettingsRail7HoverId : 3 + sub;
 }
 constexpr float kDownloadsSubY[3] = {-0.05f, -0.14f, -0.23f};
-constexpr float kFilesSubY[6] = {-0.04f, -0.11f, -0.18f, -0.25f, -0.32f, -0.39f};
+constexpr float kFilesSubY[7] = {-0.01f, -0.076f, -0.142f, -0.208f, -0.274f, -0.340f, -0.406f};
 constexpr float kHitPad = 0.004f;  // laser targets are slightly larger than drawn
 
 inline UiRect mainTab(int s) { return {kRailCx, mainTabY(s), kRailItemHalfW, mainTabHalfH()}; }
@@ -428,10 +428,10 @@ inline UiRect mainTabIncogBtn(int s) { return {-0.574f, mainTabY(s), 0.044f, mai
 inline UiRect subTab(int page, int sub) {
     if (page == 2) return {kRailCx, subY(kSettingsSubY[sub]), kRailItemHalfW, subHalfH(0.030f)};
     if (page == 1) return {kRailCx, subY(kDownloadsSubY[sub]), kRailItemHalfW, subHalfH(0.032f)};
-    return {kRailCx, subY(kFilesSubY[sub]), kRailItemHalfW, subHalfH(0.032f)};
+    return {kRailCx, subY(kFilesSubY[sub]), kRailItemHalfW, subHalfH(0.030f)};
 }
 inline UiRect lockVaultButton(int page) {
-    return {kRailCx, subY(page == 2 ? -0.478f : -0.47f), kRailItemHalfW, subHalfH(0.030f)};
+    return {kRailCx, subY((page == 0 || page == 2) ? -0.478f : -0.47f), kRailItemHalfW, subHalfH(0.030f)};
 }
 
 constexpr float kHeaderY = 0.455f;
@@ -3690,8 +3690,8 @@ bool railItemRect(int page, int id, UiRect& r) {
     if (id >= 0 && id < hub::kFixedTabCount) {
         r = hub::mainTab(id);
     } else if (id == VulkanRenderer::kSettingsRail7HoverId) {
-        if (page != 2) return false;  // the Settings list's 7th entry (Vault) has its own id: 9 is Lock Vault
-        r = hub::subTab(2, 6);
+        if (page != 0 && page != 2) return false;  // 7th entry (Vault) in Files/Settings has its own id: 9 is Lock Vault
+        r = hub::subTab(page, 6);
     } else if (id >= hub::kShortcutIncogHoverBase && id - hub::kShortcutIncogHoverBase < hub::gShortcutCount) {
         r = hub::mainTabIncogBtn(hub::kFixedTabCount + id - hub::kShortcutIncogHoverBase);
     } else if (id >= hub::kShortcutHoverBase && id - hub::kShortcutHoverBase < hub::gShortcutCount) {
@@ -3709,11 +3709,11 @@ bool railItemRect(int page, int id, UiRect& r) {
 }  // namespace
 
 int VulkanRenderer::railSubCount() const {
-    // (The same counts the rail draws and the laser tests.) Settings: Display, UI, Files & Web,
-    // Playback & Tracks, Controls, Plugins and, while it is unlocked, Vault.
-    if (settingsVisible_) return vaultUnlocked_ ? 7 : 6;
+    // (The same counts the rail draws and the laser tests.) Files: Home, Videos, Music, Network,
+    // Downloads, Bookmarks, and Vault. Settings: Display, UI, Files & Web, Playback & Tracks, Controls,
+    // Plugins, and Vault.
     if (downloadsVisible_) return 3;
-    return vaultUnlocked_ ? 6 : 5;
+    return vaultUnlocked_ ? 7 : 6;
 }
 
 int VulkanRenderer::railActiveSub() const {
@@ -4249,8 +4249,7 @@ void VulkanRenderer::updatePointer() {
                     }
                 }
                 if (browserSidebarHovered_ < 0) {
-                    const int numSub = (page == 1) ? 3 : (page == 2 ? (vaultUnlocked_ ? 7 : 6)
-                                                                    : (vaultUnlocked_ ? 6 : 5));
+                    const int numSub = (page == 1) ? 3 : (vaultUnlocked_ ? 7 : 6);
                     for (int sub = 0; sub < numSub; ++sub) {
                         if (hub::subTab(page, sub).contains(hx, hyy, hub::kHitPad)) {
                             browserSidebarHovered_ = hub::subHoverId(page, sub);
@@ -9143,7 +9142,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
         const float* fileSubY = hub::kFilesSubY;
         const bool isSet = (activeMainTab == 2);
         const bool isDl = (activeMainTab == 1);
-        const int subCount = isDl ? 3 : (isSet ? (vaultUnlocked_ ? 7 : 6) : (vaultUnlocked_ ? 6 : 5));
+        const int subCount = isDl ? 3 : (vaultUnlocked_ ? 7 : 6);
         int activeSubTab = browserQuickFilter_;
         if (activeMainTab == 1) {
             activeSubTab = downloadsFilter_;
@@ -9153,7 +9152,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
         const float* slateIconCol = textSecondaryCol;
         for (int sub = 0; sub < subCount; ++sub) {
             const float sy = hub::subY(isSet ? setSubY[sub] : (isDl ? dlSubY[sub] : fileSubY[sub]));
-            const float sH = hub::subHalfH(isSet ? 0.030f : 0.032f);
+            const float sH = hub::subHalfH(isDl ? 0.032f : 0.030f);
             const bool hov = (browserSidebarHovered_ == hub::subHoverId(activeMainTab, sub));
             const bool subAct = (sub == activeSubTab);
             // Settings: the section marked with the buttons (Up from a page's first row), in the accent.
@@ -9168,7 +9167,9 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                 drawControl(vpPanel, {-0.695f, sy, 0.172f, sH}, st, tok::kRadiusM, kGlassVeil);
             }
             if (activeMainTab == 0) {
-                const UiShape qIcons[6] = {UiShape::Home, UiShape::CurvedDisplay, UiShape::List, UiShape::Download, UiShape::Star, UiShape::Lock};
+                const UiShape qIcons[7] = {UiShape::Home, UiShape::CurvedDisplay, UiShape::Speaker,
+                                           UiShape::List, UiShape::Download,      UiShape::Star,
+                                           UiShape::Lock};
                 drawUiElement(vpPanel, -0.825f, sy, tok::kIconM, tok::kIconM, qIcons[sub],
                               subAct ? accentTextCol : slateIconCol);
             }
@@ -9664,8 +9665,8 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
             drawRailText();
             // Places, named like the folder path names them ("Home"); "Download folder", not a second "Downloads".
             drawFit(-0.855f, hub::railDividerY() - 0.015f, 0.34f, scDetail, slateCol, "PLACES");
-            const char* qLabels[6] = {"Home", "Videos", "Network", "Download folder", "Bookmarks", "Vault"};
-            const int qCount = vaultUnlocked_ ? 6 : 5;
+            const char* qLabels[7] = {"Home", "Videos", "Music", "Network", "Download folder", "Bookmarks", "Vault"};
+            const int qCount = vaultUnlocked_ ? 7 : 6;
             for (int sub = 0; sub < qCount; ++sub) {
                 const float* col = (browserQuickFilter_ == sub) ? themeTextCol : slateCol;
                 drawFit(-0.790f, hub::subY(fileSubY[sub]), 0.28f, scSub, col, qLabels[sub]);

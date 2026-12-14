@@ -116,11 +116,11 @@ void App::navFeedbackEnd() {
 
 namespace {
 // The rail hover id of section entry `sub` (the same as the renderer's hub::subHoverId: the
-// Settings list's 7th entry has its own id, 9 is Lock Vault).
-int railSubId(bool settingsPage, int sub) { return (settingsPage && sub >= 6) ? VR::kSettingsRail7HoverId : 3 + sub; }
+// 7th entry in Files / Settings has its own id, 9 is Lock Vault).
+int railSubId(bool /*settingsPage*/, int sub) { return (sub >= 6) ? VR::kSettingsRail7HoverId : 3 + sub; }
 // The other way round: the section entry a rail id is (-1: not a section entry).
-int railSubOf(bool settingsPage, int id) {
-    if (settingsPage && id == VR::kSettingsRail7HoverId) return 6;
+int railSubOf(bool /*settingsPage*/, int id) {
+    if (id == VR::kSettingsRail7HoverId) return 6;
     return (id >= 3 && id <= 8) ? id - 3 : -1;
 }
 }  // namespace

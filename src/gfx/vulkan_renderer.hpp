@@ -1950,7 +1950,7 @@ private:
     std::vector<int> settingsCrumbTargets_;
     int settingsCrumbHovered_ = -1;
     bool hubCloseHovered_ = false;
-    int browserQuickFilter_ = 0;  // 0=Local, 1=Videos, 2=SMB, 3=Downloads, 4=Bookmarks, 5=Vault
+    int browserQuickFilter_ = 0;  // 0=Local, 1=Videos, 2=Music, 3=SMB, 4=Downloads, 5=Bookmarks, 6=Vault
     int downloadsFilter_ = 0;  // 0=All, 1=Active, 2=Completed
     int downloadsFirst_ = 0;   // first shown job among those the filter lets through
     int downloadsFocus_ = -1;  // button focus: job index (-1 = none), see setDownloadsFocus
