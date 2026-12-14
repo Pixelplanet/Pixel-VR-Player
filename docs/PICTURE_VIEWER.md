@@ -403,9 +403,12 @@ A change of length is written as a hidden temp file next to the original (`.name
 browsers skip), streamed in 256 KiB chunks, re-checked against the original (size / date), then renamed over
 it; a failure removes the temp file. Before anything is written the file is compared with what the player
 saw (size, modification time, and the old bytes re-read): another state is `Changed` and nothing is written.
-Over SMB the rename steps the old file aside first (SMB renames do not replace); over SFTP the same;
+Over SMB the rename steps the old file aside first (SMB renames do not replace); over SFTP the same
+(`replaceViaAside`, `util/edit_fs.hpp`). If the connection drops between the two renames the old file is
+put back, tried three times; if that fails too nothing is deleted: the original stays under its hidden
+`.pvtmp` name next to the whole new copy, and the log names the hidden file (`Failed`, kept in the player).
 over WebDAV the file is fetched whole (up to `kMaxPictureFileBytes`, 256 MiB; a larger file is refused), changed in memory and PUT back with `If-Match` (a strong
-ETag) or else `If-Unmodified-Since`; a 412 is `Changed`, 403 / 405 / 423 / 409 are read-only, 401 a login, 5xx
+ETag) or else `If-Unmodified-Since` (a server that gives neither: refused, the player keeps the turn); a 412 is `Changed`, 403 / 405 / 423 / 409 are read-only, 401 a login, 5xx
 and a broken connection are retried later. A server that wants a login answers the first PUT with 401, so
 the upload can rewind (`CURLOPT_SEEKFUNCTION`). Nothing is written while a network video is open
 (`netplay::openStreams() != 0`: `Busy`, retried), nor when the share's login is blocked.

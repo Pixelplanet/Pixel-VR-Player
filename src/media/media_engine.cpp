@@ -623,16 +623,10 @@ public:
         // (SMB's rename does not replace a file: the old one steps aside first and goes once the new one is in.)
         if (rename(from, to, err)) return true;
         if (err != EditError::Exists) return false;
-        const std::string aside = tempNameFor(to);
-        if (!rename(to, aside, err)) return false;
-        if (!rename(from, to, err)) {
-            EditError ignore;
-            rename(aside, to, ignore);
-            return false;
-        }
-        remove(aside);
-        return true;
+        return replaceViaAside([this](const std::string& a, const std::string& b, EditError& e) { return rename(a, b, e); },
+                               [this](const std::string& n) { remove(n); }, from, to, tempNameFor(to), err, stranded_);
     }
+    std::string strandedOriginal() const override { return stranded_; }
     void remove(const std::string& name) override {
         std::lock_guard<std::mutex> smb(smbGlobalLock());
         smbc_getFunctionUnlink(ctx_)(ctx_, smbUrl(name).c_str());
@@ -657,6 +651,7 @@ private:
     }
     SMBCCTX* ctx_;
     std::function<bool()> interrupted_;
+    std::string stranded_;
 };
 
 }  // namespace

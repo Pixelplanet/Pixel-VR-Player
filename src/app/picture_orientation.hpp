@@ -26,6 +26,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace pixelvr {
 
@@ -103,6 +104,7 @@ private:
     void saveVaultStore();
     void savePublicStore();
     void scheduleLocked(const std::string& path, int delayMs);
+    void settledWithoutWriteLocked(const std::string& path, Entry& entry, int writtenTarget);
     void post(Event e);
     static std::string vaultKey(const std::string& path);
 
@@ -111,6 +113,7 @@ private:
     std::condition_variable cv_;
     std::unordered_map<std::string, Entry> entries_;       // public: by path / address
     std::unordered_map<std::string, Entry> vaultEntries_;  // vault: by keyedName (only while unlocked)
+    std::unordered_set<std::string> vaultErased_;  // turned back / forgotten before the store was read
     std::map<std::string, int64_t> jobs_;                  // public path -> when its work is due (steady ms)
     std::unordered_map<std::string, std::pair<long long, long long>> stamps_;  // size / date after our own write
     std::deque<Event> events_;

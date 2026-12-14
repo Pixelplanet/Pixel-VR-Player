@@ -786,16 +786,10 @@ public:
         // aside first and goes once the new one is in.)
         if (rename(from, to, err)) return true;
         if (err == EditError::ReadOnly || err == EditError::Network || err == EditError::Gone) return false;
-        const std::string aside = tempNameFor(to);
-        if (!rename(to, aside, err)) return false;
-        if (!rename(from, to, err)) {
-            EditError ignore;
-            rename(aside, to, ignore);
-            return false;
-        }
-        remove(aside);
-        return true;
+        return replaceViaAside([this](const std::string& a, const std::string& b, EditError& e) { return rename(a, b, e); },
+                               [this](const std::string& n) { remove(n); }, from, to, tempNameFor(to), err, stranded_);
     }
+    std::string strandedOriginal() const override { return stranded_; }
     void remove(const std::string& name) override {
         std::lock_guard<std::mutex> lk(conn_->mutex);
         sftp_unlink(conn_->sftp, pathOf(name).c_str());
@@ -823,6 +817,7 @@ private:
     }
     std::shared_ptr<SshConn> conn_;
     std::function<bool()> interrupted_;
+    std::string stranded_;
 };
 
 }  // namespace
@@ -1252,6 +1247,12 @@ OrientationWriteResult davWriteJpegOrientation(const RemoteUri& u, int target, i
     up.body = &body;
     curl_slist* hdr = nullptr;
     const bool strongTag = !got.etag.empty() && got.etag.rfind("W/", 0) != 0;
+    if (!strongTag && got.lastModified.empty()) {
+        // Nothing to make the PUT conditional on: a change on the server since the GET would be silently
+        // overwritten. The player keeps the turn itself instead.
+        res.status = OrientationWrite::Refused;
+        return res;
+    }
     if (strongTag) hdr = curl_slist_append(hdr, ("If-Match: " + got.etag).c_str());
     else if (!got.lastModified.empty()) hdr = curl_slist_append(hdr, ("If-Unmodified-Since: " + got.lastModified).c_str());
     {

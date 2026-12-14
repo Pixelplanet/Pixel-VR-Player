@@ -163,6 +163,11 @@ private:
     void netDecodeEnd();
     bool localUrgentLocked() const;     // (mutex_ held) visible local cards wait for the local worker
 
+    // How often each picture was invalidated (a turn): a worker that read or decoded a thumbnail before
+    // that must not remember it afterwards (it shows the old way up). Only turned pictures are in it.
+    std::unordered_map<std::string, uint64_t> invalidations_;  // (with mutex_ held)
+    uint64_t invalidationsOf(const std::string& path);         // takes mutex_
+    uint64_t invalidationsLocked(const std::string& path) const;
     std::string cacheDir_;
     std::mutex mutex_;
     std::condition_variable cv_;

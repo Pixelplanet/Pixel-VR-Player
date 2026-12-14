@@ -490,6 +490,16 @@ void ThumbnailCache::setOrientationLookup(OrientationLookup lookup) {
     orientationLookup_ = std::move(lookup);
 }
 
+uint64_t ThumbnailCache::invalidationsLocked(const std::string& path) const {
+    const auto it = invalidations_.find(path);
+    return it == invalidations_.end() ? 0 : it->second;
+}
+
+uint64_t ThumbnailCache::invalidationsOf(const std::string& path) {
+    std::lock_guard<std::mutex> lk(mutex_);
+    return invalidationsLocked(path);
+}
+
 int ThumbnailCache::orientationFor(const std::string& path, long long size, long long mtime) {
     OrientationLookup lookup;
     {
@@ -1170,6 +1180,7 @@ void ThumbnailCache::handlePrivate(const std::string& path) {
     // Encrypted files: keyed by their random name (stays the same when moved inside the vault or to the
     // SD card); plain leftovers in the vault by path.
     // A picture the user turned: its thumbnail (turned) is kept under the name with the turn in it.
+    const uint64_t gen = invalidationsOf(path);  // (before the turn is looked at)
     const int turned = orientationFor(path);
     const std::string key =
         orientedKey(vaultcrypto::hasExtension(path) ? fs::path(path).filename().string() : path, turned);
@@ -1211,6 +1222,7 @@ void ThumbnailCache::handlePrivate(const std::string& path) {
         std::vector<uint8_t> data(plain.begin(), plain.end());
         std::lock_guard<std::mutex> lk(mutex_);
         if (!vaultcrypto::hasKey()) return;  // locked while reading
+        if (invalidationsLocked(path) != gen) return;  // turned while it was read: made again (invalidate asked)
         remember(path, std::move(data));
         if (meta.ready) metaCache_[path] = meta;
         return;
@@ -1230,6 +1242,7 @@ void ThumbnailCache::handlePrivate(const std::string& path) {
     }
     std::lock_guard<std::mutex> lk(mutex_);
     if (!vaultcrypto::hasKey()) return;
+    if (invalidationsLocked(path) != gen) return;  // turned since: made again (invalidate asked)
     if (meta.ready) metaCache_[path] = meta;
     if (ok && rgba.size() == kThumbBytes) remember(path, std::move(rgba));
     else failed_[path] = fileStamp(path);
@@ -1360,6 +1373,7 @@ void ThumbnailCache::workerLoop() {
         }
         const std::string targetCacheDir = cacheDir_;
         // A picture the user turned: its thumbnail (turned) is kept under the name with the turn in it.
+        const uint64_t gen = invalidationsOf(path);  // (before the turn is looked at)
         const int turned = orientationFor(path);
         const std::string baseHash = std::to_string(fnv1a64(orientedKey(path, turned)));
         const std::string cacheFile = targetCacheDir + "/" + baseHash + ".rgba";
@@ -1397,6 +1411,7 @@ void ThumbnailCache::workerLoop() {
                 fs::last_write_time(cacheFile, fs::file_time_type::clock::now(), ec);  // recently used
                 {
                     std::lock_guard<std::mutex> lk(mutex_);
+                    if (invalidationsLocked(path) != gen) continue;  // turned while it was read: made again
                     remember(path, std::move(data));
                     if (meta.ready) metaCache_[path] = meta;
                 }
@@ -1431,6 +1446,7 @@ void ThumbnailCache::workerLoop() {
             }
             {
                 std::lock_guard<std::mutex> lk(mutex_);
+                if (invalidationsLocked(path) != gen) continue;  // turned meanwhile: made again
                 remember(path, std::move(rgba));
             }
             PIXELVR_LOG_INFO("Thumbnail generated for %s (%dx%d, %.0fs)",
@@ -2086,6 +2102,7 @@ void ThumbnailCache::handleRemote(const std::string& key, long long keySize, lon
         return;
     }
     // A picture the user turned: its thumbnail (turned) is kept under the name with the turn in it.
+    const uint64_t gen = invalidationsOf(uri);  // (before the turn is looked at)
     const int turned = orientationFor(uri, size, mtime);
     const std::string base = remoteBase(cacheDir_, uri, size, mtime, vault, turned);
     if (base.empty()) return;  // (vault locked meanwhile)
@@ -2106,6 +2123,7 @@ void ThumbnailCache::handleRemote(const std::string& key, long long keySize, lon
         if (result == 2) ++netStats_.fromDisk;
         else ++netStats_.made;
         if (!stillAsked()) return false;  // changed meanwhile
+        if (invalidationsLocked(uri) != gen) return false;  // turned meanwhile: asked again by invalidate
         remember(key, std::move(rgba));
         if (meta.ready) metaCache_[key] = meta;
         return true;
@@ -2558,13 +2576,13 @@ void ThumbnailCache::netMemberMade(const std::string& memberUri) {
 void ThumbnailCache::invalidate(const std::string& path, long long size, long long mtime) {
     if (path.empty()) return;
     std::lock_guard<std::mutex> lk(mutex_);
+    ++invalidations_[path];
     const bool net = isRemotePath(path);
     const bool vault = VaultManager::isPrivatePath(path);
     // What is kept on the disk for it: under every name the thumbnail can have (plain, and each turn). The
     // worker deletes them (not here: the frame thread calls this).
     auto removeDisk = [&](const std::function<std::string(int)>& baseFor) {
-        for (int o = 0; o <= 8; ++o) {
-            if (o == 1) continue;
+        for (int o = 0; o <= 8; ++o) {  // (0: the plain name; 1 is a name of its own: a file turned to 1 that is not)
             const std::string base = baseFor(o);
             if (!base.empty()) localRemoveQueue_.push_back(base);
         }

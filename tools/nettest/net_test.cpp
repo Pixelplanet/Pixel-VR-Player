@@ -4248,7 +4248,8 @@ struct FakeDav {
             std::string out;
             {
                 std::lock_guard<std::mutex> lk(mu);
-                std::string meta = "Accept-Ranges: bytes\r\nLast-Modified: " + lastModified + "\r\n";
+                std::string meta = "Accept-Ranges: bytes\r\n";
+                if (!lastModified.empty()) meta += "Last-Modified: " + lastModified + "\r\n";
                 if (!etag.empty()) meta += "ETag: " + etag + "\r\n";
                 if (method == "GET" || method == "HEAD") {
                     if (method == "GET") ++gets;
@@ -4326,6 +4327,16 @@ void turnDavFakeTests() {
             check(r.status == OrientationWrite::Written, tag + what + "written", writeName(r.status));
             check(s.putIfMatch.empty() && s.putIfUnmodified == "Mon, 04 Mar 2019 10:00:00 GMT", tag + what + "the PUT carries If-Unmodified-Since only", s.putIfMatch + " / " + s.putIfUnmodified);
         }
+    }
+    {   // Neither an ETag nor a Last-Modified: nothing to make the PUT conditional on, so none is sent.
+        FakeDav s;
+        s.body = jpeg;
+        s.lastModified.clear();
+        if (!check(s.start(), tag + "the server starts")) return;
+        const OrientationWriteResult r = writePictureOrientation(s.uri(), 6, static_cast<long long>(jpeg.size()), date);
+        std::lock_guard<std::mutex> lk(s.mu);
+        check(r.status == OrientationWrite::Refused && s.puts == 0 && s.body == jpeg,
+              tag + "no ETag and no date: refused, no unconditional PUT", writeName(r.status));
     }
     {   // The file changed between the read and the write: 412, nothing written, said as changed.
         FakeDav s;

@@ -200,7 +200,11 @@ void PictureOrientationService::loadVaultStore() {
     }
     std::lock_guard<std::mutex> lk(mu_);
     if (gen != vaultGen_ || !vaultcrypto::hasKey()) return;  // locked (or locked and unlocked) meanwhile
-    for (auto& [k, e] : loaded) vaultEntries_.emplace(k, e);  // (what was turned since is newer)
+    // (What was turned since is newer; what was turned back or forgotten since stays gone.)
+    for (auto& [k, e] : loaded) {
+        if (vaultErased_.count(k) == 0) vaultEntries_.emplace(k, e);
+    }
+    vaultErased_.clear();
     vaultLoaded_ = readable;
     vaultUnreadable_ = !readable;
     if (!readable) vaultDirty_ = false;
@@ -256,6 +260,7 @@ void PictureOrientationService::tick() {
 void PictureOrientationService::vaultLocked() {
     std::lock_guard<std::mutex> lk(mu_);
     vaultEntries_.clear();
+    vaultErased_.clear();
     vaultLoaded_ = false;
     vaultUnreadable_ = false;
     vaultKeySeen_ = false;
@@ -316,6 +321,7 @@ void PictureOrientationService::turned(const std::string& path, int target, int 
         std::lock_guard<std::mutex> lk(mu_);
         if (target == fileOwn) {
             vaultEntries_.erase(k);
+            if (!vaultLoaded_) vaultErased_.insert(k);  // (the store is still being read: it must not bring it back)
         } else {
             Entry& e = vaultEntries_[k];
             e.target = target;
@@ -379,6 +385,7 @@ void PictureOrientationService::forget(const std::string& path) {
         if (!vaultcrypto::hasKey()) return;
         const std::string k = vaultKey(path);
         std::lock_guard<std::mutex> lk(mu_);
+        if (!k.empty() && !vaultLoaded_) vaultErased_.insert(k);
         if (!k.empty() && vaultEntries_.erase(k) != 0) {
             vaultDirty_ = true;
             vaultSaveDueMs_ = steadyMs() + kSaveDelayMs;
@@ -511,6 +518,17 @@ void PictureOrientationService::loop() {
     }
 }
 
+// (mu_ held) A write ended without the file being changed (read-only, refused, failed): the turn stays in
+// the player. If the picture was turned again meanwhile, that newer turn has not had its try yet.
+void PictureOrientationService::settledWithoutWriteLocked(const std::string& path, Entry& entry, int writtenTarget) {
+    if (entry.target == writtenTarget) {
+        entry.pending = false;
+        return;
+    }
+    entry.pending = true;
+    scheduleLocked(path, kDebounceMs);
+}
+
 void PictureOrientationService::settle(const std::string& path) {
     Entry e;
     {
@@ -572,13 +590,13 @@ void PictureOrientationService::settle(const std::string& path) {
             case OrientationWrite::ReadOnly:
                 what = "the file is read-only: kept in the player";
                 ev.kind = EventKind::ReadOnly;
-                if (it != entries_.end()) it->second.pending = false;
+                if (it != entries_.end()) settledWithoutWriteLocked(path, it->second, e.target);
                 break;
             case OrientationWrite::Refused:
             case OrientationWrite::Failed:
                 what = "kept in the player";
                 ev.kind = EventKind::Stored;
-                if (it != entries_.end()) it->second.pending = false;
+                if (it != entries_.end()) settledWithoutWriteLocked(path, it->second, e.target);
                 break;
             case OrientationWrite::Changed:
                 what = "the file changed: the turn is dropped";
@@ -597,6 +615,10 @@ void PictureOrientationService::settle(const std::string& path) {
         saveDueMs_ = steadyMs();
     }
     PIXELVR_LOG_INFO("Picture turn: %s (%s)", what, log::shown(VaultManager::forLog(path)).c_str());
+    if (!r.stranded.empty()) {
+        PIXELVR_LOG_WARN("Picture turn: the connection dropped while the file was replaced; the original is kept as %s",
+                         log::shown(VaultManager::forLog(r.stranded)).c_str());
+    }
     if (report) post(std::move(ev));
 }
 

@@ -88,6 +88,8 @@ OrientationWriteResult writeJpegOrientation(EditFs& fs, const std::string& name,
     if (plan.sameLength()) {
         // The tag only: ten bytes in place. (A failed write leaves at worst a tag the reader does not
         // understand, which reads as "no orientation": the player then keeps its own memory of the turn.)
+        // Stopped (a network video started) since the checks above: not written now.
+        if (fs.interrupted()) return result(OrientationWrite::Busy);
         if (!in->pwrite(plan.replacement.data(), static_cast<int>(plan.replacement.size()),
                         static_cast<int64_t>(plan.offset))) {
             return result(statusFor(in->lastError()));
@@ -158,10 +160,21 @@ OrientationWriteResult writeJpegOrientation(EditFs& fs, const std::string& name,
     in->close();  // (an SMB server will not rename over a file that is still open)
     in.reset();
     const bool kept = keepMtime && fs.setMtime(tmp, mtime);
-    if (fs.interrupted() || !fs.replace(tmp, name, err)) {
-        const bool stopped = fs.interrupted();
+    if (fs.interrupted()) {
         fs.remove(tmp);
-        return result(stopped ? OrientationWrite::Busy : statusFor(err));
+        return result(OrientationWrite::Busy);
+    }
+    if (!fs.replace(tmp, name, err)) {
+        const std::string stranded = fs.strandedOriginal();
+        if (!stranded.empty()) {
+            // The connection dropped between the two renames and the original could not be put back: it
+            // stays where it is, and so does the new copy (nothing is deleted; both are whole files).
+            OrientationWriteResult r = result(OrientationWrite::Failed);
+            r.stranded = stranded;
+            return r;
+        }
+        fs.remove(tmp);
+        return result(statusFor(err));
     }
     fs.syncParentOf(name);
     return result(OrientationWrite::Written, at, kept ? mtime : -1);

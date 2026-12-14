@@ -26,6 +26,7 @@
 #include "util/vr_names.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -35,6 +36,7 @@
 #include <functional>
 #include <fstream>
 #include <memory>
+#include <set>
 #include <sstream>
 #include <thread>
 
@@ -3003,6 +3005,250 @@ static void testTurnedThumbnails() {
     }
 }
 
+
+// An EditFs over the local one, to make a server's trouble: a replace that fails, a stop that comes late.
+class FlakyEditFs : public EditFs {
+public:
+    explicit FlakyEditFs(std::unique_ptr<EditFs> inner) : in_(std::move(inner)) {}
+    std::unique_ptr<EditFile> openExisting(const std::string& n, EditError& e) override { return in_->openExisting(n, e); }
+    std::unique_ptr<EditFile> createNew(const std::string& n, EditFile& m, EditError& e) override { return in_->createNew(n, m, e); }
+    std::string tempNameFor(const std::string& n) override { return in_->tempNameFor(n); }
+    bool replace(const std::string& from, const std::string& to, EditError& e) override {
+        if (!failReplace) return in_->replace(from, to, e);
+        e = EditError::Network;
+        if (strandOnFail) stranded = "stranded-name";
+        return false;
+    }
+    void remove(const std::string& n) override { in_->remove(n); }
+    bool setMtime(const std::string& n, int64_t m) override { return in_->setMtime(n, m); }
+    bool interrupted() override { return ++asked > stopAfter; }
+    std::string strandedOriginal() const override { return stranded; }
+    bool failReplace = false, strandOnFail = false;
+    int asked = 0, stopAfter = 1 << 30;
+    std::string stranded;
+
+private:
+    std::unique_ptr<EditFs> in_;
+};
+
+// Review fixes: a replace that cannot be completed loses nothing; a stop before the in-place write; a
+// failed write of an older turn does not drop the newer one; a vault turn-back during the store load;
+// a thumbnail read before a turn is not shown after it; every disk variant goes with invalidate.
+static void testReviewFixes() {
+    std::printf("== turned pictures: review fixes\n");
+    const std::string d = g_dir + "/reviewfix";
+    fs::remove_all(d);
+    fs::create_directories(d);
+
+    // ---- replaceViaAside: the old file steps aside; a drop between the two renames puts it back
+    {
+        std::set<std::string> files;
+        int failNext = 0;      // renames to fail (any)
+        int failFrom = -1;     // rename number (1-based) from which every rename fails
+        int n = 0;
+        auto rename = [&](const std::string& a, const std::string& b, EditError& e) {
+            ++n;
+            if ((failFrom > 0 && n >= failFrom) || (failNext > 0 && failNext-- > 0)) { e = EditError::Network; return false; }
+            if (!files.count(a)) { e = EditError::Gone; return false; }
+            if (files.count(b)) { e = EditError::Exists; return false; }
+            files.erase(a);
+            files.insert(b);
+            return true;
+        };
+        auto remove = [&](const std::string& name) { files.erase(name); };
+        std::string stranded;
+        EditError err = EditError::None;
+        auto fresh = [&] { files = {"new", "pic"}; n = 0; failNext = 0; failFrom = -1; stranded.clear(); };
+
+        fresh();
+        check(replaceViaAside(rename, remove, "new", "pic", "aside", err, stranded, 3, 0) && files == std::set<std::string>{"pic"} && stranded.empty(),
+              "replace via aside: the new file is in, the old one gone");
+        fresh();
+        failFrom = 1;
+        check(!replaceViaAside(rename, remove, "new", "pic", "aside", err, stranded, 3, 0) && files == std::set<std::string>({"new", "pic"}) && stranded.empty(),
+              "replace via aside: the first rename fails: nothing moved");
+        fresh();
+        failFrom = 2;  // aside works, the connection drops for good
+        check(!replaceViaAside(rename, remove, "new", "pic", "aside", err, stranded, 3, 0) && stranded == "aside" &&
+                  files == std::set<std::string>({"new", "aside"}) && err == EditError::Network,
+              "replace via aside: dropped between the two renames and not coming back: both files kept, the original's name reported");
+        fresh();
+        // the second rename fails once, the restore fails once, the second try of the restore works
+        {
+            int call = 0;
+            auto flaky = [&](const std::string& a, const std::string& b, EditError& e) {
+                ++call;
+                if (call == 2 || call == 3) { e = EditError::Network; return false; }
+                return rename(a, b, e);
+            };
+            check(!replaceViaAside(flaky, remove, "new", "pic", "aside", err, stranded, 3, 0) && stranded.empty() &&
+                      files == std::set<std::string>({"new", "pic"}),
+                  "replace via aside: the original is put back on a later try");
+        }
+    }
+
+    // ---- the writer: stranded original keeps the new copy; a stop before the in-place write
+    if (!haveTool("ffmpeg")) {
+        skip("writer review fixes (no ffmpeg CLI)");
+    } else {
+        writePpm(d + "/q.ppm", 64, 48);
+        run("cd " + d + " && ffmpeg -y -v error -i q.ppm -q:v 1 base.jpg");
+        const auto base = readAll(d + "/base.jpg");
+        {
+            writeAll(d + "/plain.jpg", base);
+            FlakyEditFs fx(makeLocalEditFs());
+            fx.failReplace = true;
+            fx.strandOnFail = true;
+            const OrientationWriteResult r = writeJpegOrientation(fx, d + "/plain.jpg", 6, -1, -1);
+            check(r.status == OrientationWrite::Failed && r.stranded == "stranded-name" && hasTmp(d),
+                  "writer: a replace that strands the original keeps the new copy (nothing deleted)");
+            for (const auto& e : fs::directory_iterator(d)) {
+                if (e.path().filename().string().find(".pvtmp") != std::string::npos) fs::remove(e.path());
+            }
+            FlakyEditFs fy(makeLocalEditFs());
+            fy.failReplace = true;
+            const OrientationWriteResult r2 = writeJpegOrientation(fy, d + "/plain.jpg", 6, -1, -1);
+            check(r2.status == OrientationWrite::Network && r2.stranded.empty() && !hasTmp(d),
+                  "writer: a replace that fails cleanly removes the temp copy");
+        }
+        {
+            const auto tagged = jpegWithExif(base, 6);
+            writeAll(d + "/tagged.jpg", tagged);
+            FlakyEditFs fx(makeLocalEditFs());
+            fx.stopAfter = 1;  // the first check (before the header is read) passes, the one before the write stops
+            const OrientationWriteResult r = writeJpegOrientation(fx, d + "/tagged.jpg", 3, -1, -1);
+            check(r.status == OrientationWrite::Busy && readAll(d + "/tagged.jpg") == tagged,
+                  "writer: stopped right before the in-place tag write: Busy, the file untouched");
+        }
+    }
+
+    // ---- the service
+    const std::string store = d + "/orientation.tsv", vstore = d + "/v.bin";
+    {
+        // a vault turn-back while its store is still unread stays turned back
+        std::string err;
+        vaultcrypto::createKeyFile(d + "/vault.key", "A B X Y A B", err);
+        vaultcrypto::unlockKeyFile(d + "/vault.key", "A B X Y A B", err);
+        const std::string a = d + "/vf/aaa.pvrv", b = d + "/vf/bbb.pvrv";
+        {
+            PictureOrientationService s(store, vstore);
+            s.load();
+            s.tick();
+            s.waitIdleForTest(5000);
+            s.turned(a, 6, 1, -1, -1);
+            s.turned(b, 8, 1, -1, -1);
+            s.waitIdleForTest(5000);
+        }
+        PictureOrientationService s(store, vstore);
+        s.load();
+        // (no tick yet: the store is not read; the picture is opened and turned back, another forgotten)
+        s.turned(a, 1, 1, -1, -1);
+        s.forget(b);
+        s.tick();
+        s.waitIdleForTest(5000);
+        check(s.target(a) == 0 && s.target(b) == 0 && s.vaultCountForTest() == 0,
+              "vault: turned back / forgotten before the store was read: the load does not bring it back");
+        PictureOrientationService s2(store, vstore);
+        s2.load();
+        s2.tick();
+        s2.waitIdleForTest(5000);
+        check(s2.target(a) == 0 && s2.target(b) == 0, "... and it is gone from the saved store too");
+        vaultcrypto::clearKey();
+        s.tick();
+        s2.tick();
+    }
+
+    // ---- thumbnails
+    if (!haveTool("ffmpeg")) {
+        skip("thumbnail review fixes (no ffmpeg CLI)");
+        return;
+    }
+    char tag[32];
+    std::snprintf(tag, sizeof tag, "%ld", static_cast<long>(::getpid()));
+    writePpm(d + "/p.ppm", 96, 64);
+    run("cd " + d + " && ffmpeg -y -v error -i p.ppm -q:v 1 pic.jpg");
+    const auto pic = readAll(d + "/pic.jpg");
+    auto px = [&](const std::vector<uint8_t>& v, int x, int y) { return classify(&v[(static_cast<std::size_t>(y) * 384 + x) * 4]); };
+    auto landscape = [&](const std::vector<uint8_t>& v) {
+        return px(v, 96, 54) == 'R' && px(v, 288, 54) == 'G' && px(v, 96, 162) == 'B' && px(v, 288, 162) == 'Y';
+    };
+    auto portrait = [&](const std::vector<uint8_t>& v) {
+        return px(v, 156, 54) == 'B' && px(v, 228, 54) == 'R' && px(v, 156, 162) == 'Y' && px(v, 228, 162) == 'G';
+    };
+    const std::string home = std::getenv("HOME") ? std::getenv("HOME") : "/home/steamos";
+    const std::string cacheDir = home + "/.cache/pixelvr/thumbs";
+    auto cacheFiles = [&] {
+        std::set<std::string> v;
+        std::error_code ec;
+        for (const auto& e : fs::directory_iterator(cacheDir, ec)) v.insert(e.path().filename().string());
+        return v;
+    };
+    {
+        // a thumbnail read before the turn is not remembered after it
+        const std::string f = d + "/r" + tag + ".jpg";
+        writeAll(f, pic);
+        {
+            ThumbnailCache warm;  // (the plain thumbnail on the disk)
+            std::vector<uint8_t> v;
+            warm.request(f, true);
+            check(waitThumb(warm, f, v) && landscape(v), "review: the plain thumbnail is made");
+        }
+        std::atomic<int> turn{0};
+        std::atomic<bool> inLookup{false}, release{false};
+        const std::thread::id me = std::this_thread::get_id();
+        ThumbnailCache cache;
+        cache.setOrientationLookup([&](const std::string&, long long, long long) {
+            if (std::this_thread::get_id() != me && !inLookup.exchange(true)) {
+                const int answer = turn.load();  // (what it saw when it started: the old way up)
+                for (int i = 0; i < 3000 && !release.load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                return answer;
+            }
+            return turn.load();
+        });
+        cache.request(f, true);
+        check(waitUntil([&] { return inLookup.load(); }, 5000), "review: the worker is looking up the turn");
+        turn = 6;
+        cache.invalidate(f);  // the turn: the worker has read (or will read) the old way up
+        release = true;
+        bool stale = false, got = false;
+        std::vector<uint8_t> v;
+        for (int i = 0; i < 15000 && !got; ++i) {
+            if (cache.get(f, v)) {
+                if (landscape(v)) stale = true;
+                if (portrait(v)) got = true;
+            }
+            if (!got) std::this_thread::sleep_for(std::chrono::microseconds(500));
+        }
+        check(got && !stale, "review: the old-way-up thumbnail the worker had read is never shown after the turn");
+    }
+    {
+        // every disk name goes with invalidate, the plain-looking turn 1 of a file that is not 1 included
+        const std::string f = d + "/s" + tag + ".jpg";
+        writeAll(f, jpegWithExif(pic, 6));
+        std::atomic<int> turn{1};  // an EXIF 6 file turned back to the stored pixels
+        ThumbnailCache cache;
+        cache.setOrientationLookup([&](const std::string&, long long, long long) { return turn.load(); });
+        const auto before = cacheFiles();
+        std::vector<uint8_t> v;
+        cache.request(f, true);
+        check(waitThumb(cache, f, v) && landscape(v), "review: a file turned to 1 has its thumbnail");
+        std::set<std::string> mine;
+        for (const auto& n : cacheFiles()) if (!before.count(n)) mine.insert(n);
+        check(!mine.empty(), "review: ... under a name of its own on the disk");
+        turn = 3;
+        cache.invalidate(f);
+        check(waitUntil([&] {
+                  const auto now = cacheFiles();
+                  for (const auto& n : mine) if (now.count(n)) return false;
+                  return true;
+              }, 8000),
+              "review: invalidate removes the turn-1 variant from the disk");
+        std::vector<uint8_t> w;
+        cache.request(f, true);
+        waitThumb(cache, f, w);
+    }
+}
+
 // --decode <out dir> <files...>: each file through the decoder as a picture screen (2560) and a card
 // thumbnail (320 x 180) would ask, with a PPM of each result to look at. Real-world files the generated
 // test set cannot make (a phone's HEIC, say). Exit 1 if any file fails.
@@ -3082,6 +3328,7 @@ int main(int argc, char** argv) {
     testJpegOrientationWriter();
     testOrientationMemory();
     testTurnedThumbnails();
+    testReviewFixes();
     std::printf("\n%d checks, %d failed, %d skipped\n", checks, failures, skips);
     return failures == 0 ? 0 : 1;
 }

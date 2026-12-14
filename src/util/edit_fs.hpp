@@ -3,9 +3,11 @@
 // (app/picture_orientation_writer.cpp) serves a local disk, an SMB share and an SFTP server. Each backend
 // maps its own errors to EditError (never the server's text: it may name the share).
 
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <thread>
 
 namespace pixelvr {
 
@@ -50,7 +52,37 @@ public:
     virtual bool interrupted() { return false; }
     // After a durable replace (a folder sync on a local disk).
     virtual void syncParentOf(const std::string&) {}
+    // After a failed replace(): the hidden name the original file was left under (it could not be put
+    // back), empty when nothing is stranded. The new copy is then not to be deleted either.
+    virtual std::string strandedOriginal() const { return {}; }
 };
+
+// `from` replaces `to` on a server whose rename does not replace: the old file steps aside, the new one
+// goes in, the old one goes. (`rename(a, b, err)` and `remove(name)` are the backend's own.) If the second
+// rename fails (the connection dropped between the two), the old file is put back, tried a few times; when
+// that fails too nothing is deleted and `stranded` is set to where the original is: a copy of it (and the
+// new file) stay on the server, never lost.
+template <class Rename, class Remove>
+bool replaceViaAside(Rename&& rename, Remove&& remove, const std::string& from, const std::string& to,
+                     const std::string& aside, EditError& err, std::string& stranded, int tries = 3,
+                     int pauseMs = 700) {
+    stranded.clear();
+    if (!rename(to, aside, err)) return false;  // (nothing moved)
+    EditError second = EditError::None;
+    if (rename(from, to, second)) {
+        remove(aside);
+        return true;
+    }
+    err = second;
+    for (int i = 0; i < tries; ++i) {
+        if (i > 0 && pauseMs > 0) std::this_thread::sleep_for(std::chrono::milliseconds(pauseMs));
+        EditError again = EditError::None;
+        if (rename(aside, to, again)) return false;  // the original is back where it was
+        if (again == EditError::Exists) break;       // something is at `to` now: never put over it
+    }
+    stranded = aside;
+    return false;
+}
 
 
 enum class OrientationWrite {
@@ -69,6 +101,9 @@ struct OrientationWriteResult {
     OrientationWrite status = OrientationWrite::Failed;
     int64_t size = -1;   // the file's size and date after a write (the listing's size / date, seconds)
     int64_t mtime = -1;
+    // Failed with the original left under a hidden name (the connection dropped while it was replaced):
+    // that name, for the log. Empty otherwise.
+    std::string stranded;
 };
 
 }  // namespace pixelvr
