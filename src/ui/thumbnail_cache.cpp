@@ -7,6 +7,7 @@
 #include "net/smb_credentials.hpp"
 #include "util/logging.hpp"
 #include "util/media_files.hpp"
+#include "util/vr_names.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -933,7 +934,16 @@ bool ThumbnailCache::extractThumbnailAndMeta(const std::string& videoPath,
     const int fromPicture = (gotFrame && fromMetadata < 0) ? stereoFromPicture(frame) : -1;
     if (gotFrame && outMeta.stereoHint < 0) outMeta.stereoHint = std::max(0, fromPicture);
     const int fromName = stereoFromName(lowerName);
-    const int layout = fromMetadata >= 0 ? fromMetadata : fromName >= 0 ? fromName : fromPicture;
+    // A 180 / 360 video (its metadata, else its name): its card is the view straight ahead of one eye.
+    const int vrProj = outMeta.projectionHint > 0 ? outMeta.projectionHint
+                       : is_vr360_text(lowerName) ? 1 : is_vr180_text(lowerName) ? 2 : 0;
+    int layout = fromMetadata >= 0 ? fromMetadata : fromName >= 0 ? fromName : fromPicture;
+    if (vrProj > 0 && layout <= 0 && gotFrame && frame->height > 0) {
+        // (Its eyes by the frame's shape when nothing else said: a 180 eye is square, a 360 one 2:1.)
+        const double ar = static_cast<double>(frame->width) / frame->height;
+        if (vrProj == 2) layout = ar >= 1.6 ? 1 : ar <= 0.7 ? 2 : layout;
+        else layout = ar >= 3.0 ? 1 : ar <= 1.3 ? 2 : layout;
+    }
     bool ok = false;
     if (gotFrame && frame->width > 0 && frame->height > 0) {
         int srcW = frame->width;
@@ -960,8 +970,15 @@ bool ThumbnailCache::extractThumbnailAndMeta(const std::string& videoPath,
         const int upW = static_cast<int>(std::lround(turned ? srcH : dispW));
         const int upH = static_cast<int>(std::lround(turned ? dispW : srcH));
         const bool mono = layout <= 0;
-        const bool fit = mono && (orient != 1 || thumbnailShouldFit(upW, upH, kThumbW, kThumbH));
+        // (Scaled so that the centred card-sized part is the view straight ahead: cropped below.)
+        double vrW = 1.0, vrH = 1.0;
+        const bool vrCrop = orient == 1 && vrThumbnailCrop(vrProj, vrW, vrH);
+        const bool fit = !vrCrop && mono && (orient != 1 || thumbnailShouldFit(upW, upH, kThumbW, kThumbH));
         int outW = kThumbW, outH = kThumbH;  // the scaled size, before turning upright
+        if (vrCrop) {
+            outW = std::max(kThumbW, static_cast<int>(std::lround(kThumbW / vrW)));
+            outH = std::max(kThumbH, static_cast<int>(std::lround(kThumbH / vrH)));
+        }
         if (fit) {
             const double s = std::min(static_cast<double>(kThumbW) / upW, static_cast<double>(kThumbH) / upH);
             const int fw = std::clamp(static_cast<int>(std::lround(upW * s)), 1, kThumbW);
@@ -989,6 +1006,18 @@ bool ThumbnailCache::extractThumbnailAndMeta(const std::string& videoPath,
                 h = nh;
             }
             if (fit) padCentreRgba(scaled, w, h, kThumbW, kThumbH);
+            if (vrCrop && (w != kThumbW || h != kThumbH)) {
+                std::vector<uint8_t> view(static_cast<std::size_t>(kThumbW) * kThumbH * 4);
+                const int x0 = (w - kThumbW) / 2, y0 = (h - kThumbH) / 2;
+                for (int y = 0; y < kThumbH; ++y) {
+                    std::memcpy(view.data() + static_cast<std::size_t>(y) * kThumbW * 4,
+                                scaled.data() + (static_cast<std::size_t>(y + y0) * w + x0) * 4,
+                                static_cast<std::size_t>(kThumbW) * 4);
+                }
+                scaled = std::move(view);
+                w = kThumbW;
+                h = kThumbH;
+            }
             outRgba = std::move(scaled);
             ok = static_cast<int>(outRgba.size()) == kThumbW * kThumbH * 4;
         }
@@ -1219,6 +1248,42 @@ static void dropWideThumbnailsOnce(const std::string& dir) {
     if (dropped > 0) PIXELVR_LOG_INFO("Thumbnails: %d of very wide videos are made again", dropped);
 }
 
+// Once: 180 / 360 videos' thumbnails made before they showed the view straight ahead (the whole eye was
+// squeezed into the card). Dropped and made again on the next visit: the plain cache by the source's name
+// or format hint (its .meta says both), the vault's all at once (its files say nothing without the key;
+// they are made again from the disk).
+static void dropVrThumbnailsOnce(const std::string& dir, bool vault) {
+    std::error_code ec;
+    if (dir.empty() || !fs::is_directory(dir, ec)) return;
+    const std::string stamp = dir + "/.vr-ahead-1";
+    if (fs::exists(stamp, ec)) return;
+    std::vector<fs::path> metas;
+    for (const auto& e : fs::directory_iterator(dir, ec)) {
+        if (e.path().extension() == ".meta") metas.push_back(e.path());
+    }
+    int dropped = 0;
+    for (const fs::path& m : metas) {
+        bool drop = vault;
+        if (!drop) {
+            std::ifstream in(m, std::ios::binary);
+            DiskMetaHeader hdr{};
+            if (!in.read(reinterpret_cast<char*>(&hdr), sizeof(hdr))) continue;
+            DiskMetaHints hints{};
+            if (hdr.magic == kMetaMagicV2 && !in.read(reinterpret_cast<char*>(&hints), sizeof(hints))) continue;
+            std::string source((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            if (const std::size_t slash = source.find_last_of('/'); slash != std::string::npos) source = source.substr(slash + 1);
+            drop = hints.projection > 0 || vrNameIsImmersive(source);
+        }
+        if (!drop) continue;
+        std::error_code te;
+        fs::remove(fs::path(m).replace_extension(".rgba"), te);
+        fs::remove(m, te);
+        ++dropped;
+    }
+    std::ofstream(stamp) << "1";
+    if (dropped > 0) PIXELVR_LOG_INFO("Thumbnails: %d of 180 / 360 videos are made again", dropped);
+}
+
 // Once: thumbnails made before the crop followed the video's layout (3D side-by-side showed both eyes;
 // a name with "ou" or "tb" anywhere showed only the top half). All are made again on the next visit.
 static void dropThumbnailsForLayoutOnce(const std::string& dir) {
@@ -1244,7 +1309,9 @@ void ThumbnailCache::workerLoop() {
     pruneThumbnails(cacheDir_);
     dropWideThumbnailsOnce(cacheDir_);
     dropThumbnailsForLayoutOnce(cacheDir_);
+    dropVrThumbnailsOnce(cacheDir_, false);
     pruneVaultThumbs(VaultManager::instance().thumbsDir());
+    dropVrThumbnailsOnce(VaultManager::instance().thumbsDir(), true);
     {
         // Before v1.19 vault thumbnails were plain pictures inside the vault folder: gone for good.
         std::error_code ec;

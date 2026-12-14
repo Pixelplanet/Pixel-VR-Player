@@ -67,21 +67,42 @@ void sortFolderMediaEntries(std::vector<FolderMediaEntry>& entries, int sortMode
 
 struct FolderPlayGroups {
     std::vector<std::string> pictures;  // pictures and .webm clips: the slideshow (playing)
-    std::vector<std::string> videos;    // flat videos: the playlist (a 180 / 360 video plays alone, left out)
+    // Videos, flat and 180 / 360 mixed: the playlist (a VR one switches the screen to immersive and back).
+    std::vector<std::string> videos;
+    std::vector<char> videoVr;  // per video: 180 / 360 by its name (vrNameIsImmersive), else flat
     bool empty() const { return pictures.empty() && videos.empty(); }
+    int vrCount() const {
+        int n = 0;
+        for (char v : videoVr) n += v ? 1 : 0;
+        return n;
+    }
+    // Both kinds of video: Play Folder on the folder asks which (all, flat only, VR only).
+    bool mixedVideos() const {
+        const int vr = vrCount();
+        return vr > 0 && vr < static_cast<int>(videos.size());
+    }
 };
 // Splits a folder listing (sorted here) into those two groups, each in the browser's order.
 FolderPlayGroups folderPlayGroups(std::vector<FolderMediaEntry> entries, int sortMode, bool sortReversed);
 
-// What Play Folder on a folder does, from those groups: one group starts at its first item, both are put
-// to the user as a question (two rows), nothing playable gets a notice. Headless-tested.
+// What Play Folder on a folder does, from those groups: one group starts at its first item; pictures and
+// videos, or flat and VR videos, are put to the user as a question (folderPlayRows); nothing playable gets
+// a notice. `hasStart`: the playlist starts at a chosen video (a movie folder's card), which plays without
+// a question. Headless-tested.
 enum class FolderPlayChoice { Nothing, Pictures, Videos, AskBoth };
-inline FolderPlayChoice folderPlayChoice(const FolderPlayGroups& groups) {
+inline FolderPlayChoice folderPlayChoice(const FolderPlayGroups& groups, bool hasStart = false) {
     if (groups.pictures.empty() && groups.videos.empty()) return FolderPlayChoice::Nothing;
-    if (groups.pictures.empty()) return FolderPlayChoice::Videos;
+    if (hasStart && !groups.videos.empty()) return FolderPlayChoice::Videos;
+    if (groups.pictures.empty()) return groups.mixedVideos() ? FolderPlayChoice::AskBoth : FolderPlayChoice::Videos;
     if (groups.videos.empty()) return FolderPlayChoice::Pictures;
     return FolderPlayChoice::AskBoth;
 }
+// The question's rows, in order (the first is the default): "Play Pictures & Clips" when there are any,
+// then "Play Videos", or with flat and VR videos mixed "Play All Videos", "Only Flat Videos" and
+// "Only VR Videos"; "Cancel" last. Headless-tested.
+std::vector<std::string> folderPlayRows(const FolderPlayGroups& groups);
+// The videos of a row: all, or only the flat / only the VR ones (`onlyVr` -1 all, 0 flat, 1 VR), in order.
+std::vector<std::string> folderPlayVideosFor(const FolderPlayGroups& groups, int onlyVr);
 
 // A local (or vault) folder's files, for Play Folder on a folder card: names inside the vault are
 // decrypted here (call it from a worker; a locked vault lists nothing). Hidden dotfiles, the vault's
@@ -98,8 +119,8 @@ bool scanLocalFolderMedia(const std::string& dir, std::vector<FolderMediaEntry>&
 // A downloaded movie often sits in a folder of its own with a subtitle, an .nfo and a poster. Play Folder
 // counts such a folder as its one movie. The rule, on the folder's own files (decrypted names in the
 // vault): exactly one flat video, whatever else is subtitles, .nfo / .txt, audio or up to four pictures
-// (artwork), and every subfolder (Subs/, Extras/) is ignored. Two or more videos, a .webm (a picture
-// slideshow clip) or a 180 / 360 video make it an ordinary folder. Pure: headless-tested.
+// (artwork), and every subfolder (Subs/, Extras/) is ignored. Two or more videos or a .webm (a picture
+// slideshow clip) make it an ordinary folder; a 180 / 360 video counts like a flat one. Pure: headless-tested.
 bool movieFolderVideo(const std::vector<FolderMediaEntry>& files, FolderMediaEntry& movie);
 
 // One folder's own listing with its subfolders, for the steps below (a worker's: local disk, vault or a
@@ -120,6 +141,7 @@ struct MovieItem {
     long long size = 0;     // the video's size / date as listed (a share's filmstrip key)
     long long mtime = 0;
     long long dirMtime = 0;  // the movie folder's own date (its card's place in Newest / Oldest)
+    bool vr = false;         // 180 / 360 by its name
 };
 struct MoviePlaylist {
     std::vector<MovieItem> items;  // in row order: a movie folder's slot holds its movie
@@ -240,10 +262,10 @@ inline int nextFolderVideoIndex(const std::vector<std::string>& paths, const std
     return -1;
 }
 
-// The next video of the playlist that may play in it: a 180 / 360 video plays alone (it would switch the
-// screen to immersive and close the others), so it is stepped over like an absent item. -1 when none is
-// left, and when `current` is not in the list. `playsAlone(i)` is asked for each later item only.
-// Headless-tested in tools/picture_test.
+// The next video of the playlist that may play in it now: at a video's end a 180 / 360 video is stepped
+// over only while other screens are open (it would close them; App asks `playsAlone` only then), so a
+// flat video after it still plays. -1 when none is left, and when `current` is not in the list.
+// `playsAlone(i)` is asked for each later item only. Headless-tested in tools/picture_test.
 template <typename PlaysAlone>
 inline int nextPlaylistVideoIndex(const std::vector<std::string>& paths, const std::string& current,
                                   PlaysAlone playsAlone) {

@@ -598,9 +598,14 @@ private:
         // The videos of the folder this file was opened from, in the file browser's order: a bumper tap
         // steps to the previous / next one. Memory only; emptied when the screen closes.
         std::vector<std::string> folderVideos;
-        // "Play Folder" on a flat video: folderVideos is a playlist, so at a video's end the next one
-        // starts (docs/PICTURE_VIEWER.md). Off for a file opened on its own.
+        // "Play Folder" on a video: folderVideos is a playlist (flat and 180 / 360 mixed), so at a video's
+        // end the next one starts (docs/PICTURE_VIEWER.md). Off for a file opened on its own.
         bool videoPlaylist = false;
+        // A playlist step that waits for the video playing now to have been open a moment (App::
+        // playPlaylistItem: the Iris decoder does not survive sessions opened and closed in quick
+        // succession), and when that video's open ended. Memory only.
+        std::string stepPath;
+        std::chrono::steady_clock::time_point openedAt{};
         bool loop = false;  // Loop (dock): the video starts again at its end until turned off
         // Stalled stream: neither a new frame nor a moving clock for a while although it plays.
         uint64_t stallFrames = 0;
@@ -777,6 +782,8 @@ private:
     static constexpr int kPlayFolderShareDirs = 200;
     static constexpr int kPlayFolderLocalDirs = 2000;
     static constexpr int kPlayFolderSeconds = 20;
+    // A playlist step waits until the video playing now has been open this long (App::playPlaylistItem).
+    static constexpr std::chrono::milliseconds kPlaylistStepGap{1500};
     static constexpr int kPlayFolderGraceSeconds = 5;  // seconds after the deadline at which one listing still running is stopped
     void playFolderCard(const std::string& dir);   // starts the worker listing
     // The worker for both (a folder card, or a video file when `req.file` is set): runs planPlayFolder
@@ -803,6 +810,7 @@ private:
     std::string folderPlayDir_;                    // the folder the "which group?" question is about
     std::vector<std::string> folderPlayPictures_;
     std::vector<std::string> folderPlayVideos_;
+    std::vector<char> folderPlayVideoVr_;  // per video: 180 / 360 (the question's "Only Flat / VR" rows)
     // A remote folder played from its own card: path -> (size, mtime) from that listing, for the
     // slideshow's filmstrip thumbnails (which the browser's listing of the parent cannot key).
     std::unordered_map<std::string, std::pair<long long, long long>> folderPlayThumbKeys_;
@@ -844,6 +852,11 @@ private:
     // Bumper taps on a flat video (no skip pill): previous (-1) / next (+1) episode of a Plex / Jellyfin
     // show, or the previous / next video of the folder. False when a tap means nothing there.
     bool stepVideo(int slot, int dir);
+    // Plays `target` of screen `slot`'s Play Folder list (the bumpers, the filmstrip, a video's end): after a
+    // short wait when the current video has only just opened; a 180 / 360 one moves the playlist to the
+    // main screen, and with other screens open asks first (it plays alone).
+    void playPlaylistItem(int slot, const std::string& target);
+    bool otherScreensOpen(int slot) const;  // a screen other than `slot` is open or opening
     // What that tap does right now, for the button label ("" = nothing).
     std::string bumperTapText(int dir);
     // The skip pill's text for a screen ("Skip Intro" / "Skip Credits"), or "".

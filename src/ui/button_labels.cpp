@@ -185,9 +185,10 @@ std::string buttonLabelText(InputAction a, const ButtonLabelState& s) {
         return "Pan · Tilt";
     }
     if (s.sphere && s.panShift && (a == InputAction::Previous || a == InputAction::Next)) return "Release: Scrub · Zoom";
-    // 360 / 180: a tap on Next still skips an intro / credits while the pill shows.
-    if (s.sphere && s.mediaOpen && !s.music && !s.web && a == InputAction::Next && !s.nextTap.empty() && t->sphere) {
-        return s.nextTap + "\n" + t->sphere;
+    // 360 / 180: a tap still skips an intro / credits while the pill shows, and steps a Play Folder playlist.
+    if (s.sphere && s.mediaOpen && !s.music && !s.web && (a == InputAction::Next || a == InputAction::Previous) && t->sphere) {
+        const std::string& tap = a == InputAction::Previous ? s.previousTap : s.nextTap;
+        if (!tap.empty()) return tap + "\n" + t->sphere;
     }
     const char* w = (s.sphere && t->sphere) ? t->sphere : t->watching;
     return w ? w : "";

@@ -481,18 +481,23 @@ void App::loadMedia(const std::string& path, int slot, bool fromQueue) {
         VulkanRenderer::StereoMode st = VulkanRenderer::StereoMode::Mono;
         bool fromName = false;
         detect_format(formatName(path), p, st, fromName);
-        if (slot > 0 && p != VulkanRenderer::ProjectionMode::Flat) slot = 0;
+        // (Its name, a format picked by hand, or the thumbnail's dimensions: so a VR video the name does
+        // not tell opens on the main screen at once, instead of being opened, closed and opened again
+        // there. A bench run reads no playback memory.)
+        const bool immersive = benchScriptPath_.empty() ? looksImmersive(path) : p != VulkanRenderer::ProjectionMode::Flat;
+        if (slot > 0 && immersive) slot = 0;
         // Immersive plays alone, and its decoder must open with the hardware
         // to itself: every other screen (a 1080p clip, a browser page with a
         // playing video) still holds a decoder session, and an 8K session on
         // top of one is refused ("current session not supported") so the clip
         // would silently fall back to software decoding. Close them first.
-        if (p != VulkanRenderer::ProjectionMode::Flat) {
+        if (immersive) {
             for (int i = 1; i < VulkanRenderer::kMaxVideoSlots; ++i) {
                 if (screens_[i].open || screens_[i].opening) closeMedia(i);
             }
         }
     }
+    screens_[slot].stepPath.clear();  // (a playlist step that waited is replaced by this file)
     if (screens_[slot].web) clearSlotKeepLayout(slot);  // a file replaces a browser screen
     ScreenState& sc = screens_[slot];
     // A reload of the same file keeps its place and format; while it is still opening for the
@@ -623,6 +628,10 @@ void App::loadMedia(const std::string& path, int slot, bool fromQueue) {
         hudDismissed_ = false;
         lastControllerActivity_ = std::chrono::steady_clock::now();
         if (textEntry_.active) cancelKeyboard();
+        // (A "Play the VR video?" for another file, asked during playback, goes unanswered: nothing waits.)
+        if (actionMenu_.visible && actionMenu_.page == menupage::VrQuestion && path != pendingPlayFolderPath_) {
+            clearPendingPlayFolder();
+        }
         actionMenu_.visible = false;
         smbModal_.active = false;
         smbModal_.editingField = SmbModalState::Field::None;
@@ -842,6 +851,7 @@ void App::finishLoadMedia(int slot) {
     sc.openPlex = false;
     sc.openSeekPos = -1.0;
     sc.openStartPaused = false;
+    sc.openedAt = std::chrono::steady_clock::now();  // (a playlist step waits a moment after this)
 
     if (!sc.open) {
         // Clear stale video from the previous clip so the renderer shows black
@@ -999,6 +1009,14 @@ void App::finishLoadMedia(int slot) {
     // Dimension-based detection can turn a file immersive only after opening:
     // move it to the main screen in that case.
     if (slot > 0 && proj != VulkanRenderer::ProjectionMode::Flat) {
+        // A Play Folder playlist goes along (the main screen takes it up as a Play Folder start).
+        if (sc.videoPlaylist && !sc.folderVideos.empty()) {
+            pendingPlayFolderPath_ = path;
+            pendingPlayFolderList_ = std::move(sc.folderVideos);
+        }
+        sc.folderVideos.clear();
+        sc.videoPlaylist = false;
+        sc.stepPath.clear();
         sc.engine.close();
         sc.open = false;
         sc.path.clear();
@@ -2007,6 +2025,65 @@ const char* App::skipPillLabel(int slot) {
 #endif
 }
 
+bool App::otherScreensOpen(int slot) const {
+    for (int i = 0; i < VulkanRenderer::kMaxVideoSlots; ++i) {
+        if (i != slot && (screens_[i].open || screens_[i].opening)) return true;
+    }
+    return false;
+}
+
+void App::playPlaylistItem(int slot, const std::string& target) {
+#ifdef PIXELVR_HAVE_MEDIA
+    ScreenState& sc = screens_[slot];
+    if (target == sc.path) {  // (taps that came back to the video playing: nothing to load)
+        sc.stepPath.clear();
+        return;
+    }
+    // The Iris decoder does not survive hardware sessions opened and closed in quick succession (an 8K
+    // one least of all: see the slideshow clips), so a step waits until the video playing now has been
+    // open a moment. updateStalls() plays it then; further taps step on from it.
+    if (sc.open && std::chrono::steady_clock::now() - sc.openedAt < kPlaylistStepGap) {
+        sc.stepPath = target;
+        renderer_.setScreenTitle(slot, "Loading...", 2.0f);
+        return;
+    }
+    sc.stepPath.clear();
+    if (!looksImmersive(target)) {
+        loadMedia(target, slot);
+        return;
+    }
+    // 180 / 360 plays alone on the main screen. With other screens open, ask (as the browser does): a
+    // Play Folder playlist goes along when it plays, and stays where it is when not. (A file opened on
+    // its own steps through its folder too, but that never becomes a playlist.)
+    const bool playlist = sc.videoPlaylist && !sc.folderVideos.empty();
+    if (otherScreensOpen(slot)) {
+        clearPendingPlayFolder();
+        pendingPlayPath_ = target;
+        if (playlist) {
+            pendingPlayFolderPath_ = target;
+            pendingPlayFolderList_ = sc.folderVideos;
+        }
+        actionMenu_.visible = true;
+        actionMenu_.page = menupage::VrQuestion;
+        actionMenu_.title = "Play the VR video?";
+        actionMenu_.subtitle = "180° and 360° videos play on their own, so the other screens close.";
+        actionMenu_.options = {"Play", "Cancel"};
+        actionMenu_.selectedOption = 0;
+        menuStack_.clear();
+        return;
+    }
+    if (slot != 0 && playlist) {  // (the main screen takes the list up as a Play Folder start; this screen closes)
+        pendingPlayFolderPath_ = target;
+        pendingPlayFolderList_ = sc.folderVideos;
+    }
+    loadMedia(target, slot);
+    if (lastLoadFailed_) clearPendingPlayFolder();
+#else
+    (void)slot;
+    (void)target;
+#endif
+}
+
 bool App::stepVideo(int slot, int dir) {
 #ifdef PIXELVR_HAVE_MEDIA
     if (slot < 0 || slot >= VulkanRenderer::kMaxVideoSlots) return false;
@@ -2017,7 +2094,8 @@ bool App::stepVideo(int slot, int dir) {
         return true;
     }
     if (!sc.open || sc.opening || sc.web || sc.openAbandoned || sc.engine.audioOnly()) return false;
-    if (slot == selectedScreen_ ? settings_.projectionMode() != 0 : sc.projection != 0) return false;  // flat only
+    // 360 / 180: only a Play Folder playlist steps (a single VR file's folder is not one to browse blind).
+    if ((slot == selectedScreen_ ? settings_.projectionMode() != 0 : sc.projection != 0) && !sc.videoPlaylist) return false;
     const auto now = std::chrono::steady_clock::now();
     if (sc.webSuspended) {  // a Plex / Jellyfin hand-off: the show's previous / next episode
         if (!sc.plexEpisode || sc.plexAwaitingNext) return false;
@@ -2033,7 +2111,9 @@ bool App::stepVideo(int slot, int dir) {
                          slot + 1);
         return true;
     }
-    const auto it = std::find(sc.folderVideos.begin(), sc.folderVideos.end(), sc.path);
+    // (From a step that still waits, so taps add up.)
+    const std::string& from = sc.stepPath.empty() ? sc.path : sc.stepPath;
+    const auto it = std::find(sc.folderVideos.begin(), sc.folderVideos.end(), from);
     if (it == sc.folderVideos.end()) return false;
     const long at = static_cast<long>(it - sc.folderVideos.begin()) + dir;
     if (at < 0 || at >= static_cast<long>(sc.folderVideos.size())) {
@@ -2044,7 +2124,7 @@ bool App::stepVideo(int slot, int dir) {
     const std::string target = sc.folderVideos[static_cast<std::size_t>(at)];
     xr_.triggerHaptic(renderer_.pointerHand() == 0 ? 0 : 1, 0.02f, 0.0f, 0.4f);
     PIXELVR_LOG_INFO("Bumper: %s video of the folder on screen %d", dir < 0 ? "previous" : "next", slot + 1);
-    loadMedia(target, slot);
+    playPlaylistItem(slot, target);
     return true;
 #else
     (void)slot;
@@ -2063,13 +2143,13 @@ std::string App::bumperTapText(int dir) {
     const ScreenState& sc = cur();
     if (sc.picture) return sc.open && sc.show.count() > 1 ? (dir < 0 ? "Previous Picture" : "Next Picture") : std::string();
     if (!sc.open || sc.opening || sc.web || sc.openAbandoned || sc.engine.audioOnly()) return std::string();
-    if (settings_.projectionMode() != 0) return std::string();  // 360 / 180: the bumpers pan (stepVideo: flat only)
+    if (settings_.projectionMode() != 0 && !sc.videoPlaylist) return std::string();  // 360 / 180: a playlist only
     if (sc.webSuspended) {
         if (!sc.plexEpisode || sc.plexAwaitingNext) return std::string();
         return dir < 0 ? "Previous Episode" : "Next Episode";
     }
     // Only when there is a video that way (at the folder's end the tap just says so: no label).
-    const auto it = std::find(sc.folderVideos.begin(), sc.folderVideos.end(), sc.path);
+    const auto it = std::find(sc.folderVideos.begin(), sc.folderVideos.end(), sc.stepPath.empty() ? sc.path : sc.stepPath);
     if (it == sc.folderVideos.end()) return std::string();
     const long at = static_cast<long>(it - sc.folderVideos.begin()) + dir;
     if (at < 0 || at >= static_cast<long>(sc.folderVideos.size())) return std::string();
@@ -2090,18 +2170,35 @@ void App::updateStalls(std::chrono::steady_clock::time_point now) {
             sc.engine.seek(0.0);
             continue;
         }
+        // A playlist step that waited for the current video to have been open a moment.
+        if (!sc.stepPath.empty()) {
+            if (!sc.open && !sc.opening) {
+                sc.stepPath.clear();  // (its video failed or closed)
+            } else if (sc.open && !sc.opening && now - sc.openedAt >= kPlaylistStepGap && !actionMenu_.visible &&
+                       !settings_.isOpen() && !downloadsWindow_ && !textEntry_.active
+#ifdef PIXELVR_HAVE_FREETYPE
+                       && !browser_.isOpen()
+#endif
+            ) {  // (and not into a menu or the browser opened meanwhile: it waits for them to close)
+                const std::string target = sc.stepPath;
+                sc.stepPath.clear();
+                playPlaylistItem(slot, target);
+                continue;
+            }
+        }
         // A "Play Folder" video playlist: at a video's end the next one of the folder starts (the
-        // same list / order the bumpers step through; a 180 / 360 video never gets a playlist).
+        // same list / order the bumpers step through; flat and 180 / 360 mixed).
         if (sc.videoPlaylist && sc.open && !sc.web && !sc.picture && !sc.opening && !sc.openAbandoned &&
-            !sc.webSuspended && !sc.engine.audioOnly() && !sc.engine.paused() && sc.engine.eof()) {
-            // A 180 / 360 video plays alone (it would switch the screen to immersive and close the
-            // others): the playlist steps over it, so a flat video after it still plays.
+            !sc.webSuspended && !sc.engine.audioOnly() && !sc.engine.paused() && sc.engine.eof() && sc.stepPath.empty()) {
+            // A 180 / 360 video plays alone: with other screens open it would close them, so then the
+            // playlist steps over it (nobody is asked at a video's end) and a flat video after it plays.
+            const bool others = otherScreensOpen(slot);
             const int next = nextPlaylistVideoIndex(
                 sc.folderVideos, sc.path,
-                [&](std::size_t i) { return looksImmersive(sc.folderVideos[i]); });
+                [&](std::size_t i) { return others && looksImmersive(sc.folderVideos[i]); });
             if (next >= 0) {
                 PIXELVR_LOG_INFO("Play Folder: next video on screen %d", slot + 1);
-                loadMedia(sc.folderVideos[static_cast<std::size_t>(next)], slot);
+                playPlaylistItem(slot, sc.folderVideos[static_cast<std::size_t>(next)]);
             } else {
                 sc.videoPlaylist = false;
                 renderer_.setScreenTitle(slot, "End of folder", 4.0f);
@@ -2292,6 +2389,7 @@ void App::closeMedia(int slot) {
     sc.path.clear();
     sc.folderVideos.clear();  // (no vault file names stay in memory)
     sc.videoPlaylist = false;
+    sc.stepPath.clear();
     sc.stalled = false;
 #ifdef PIXELVR_HAVE_MEDIA
     sc.extraSubs.clear();  // (a vault file's subtitles do not stay in memory)
@@ -2502,6 +2600,7 @@ void App::performVaultLock() {
     folderPlayDir_.clear();
     folderPlayPictures_.clear();
     folderPlayVideos_.clear();
+    folderPlayVideoVr_.clear();
     actionMenu_.visible = false;
     renderer_.setActionMenu({});
 
@@ -4792,14 +4891,15 @@ bool App::menuBack() {
         actionMenu_.visible = false;
         return true;
     }
-    if (actionMenu_.page == menupage::ScreenPicker) {
-        clearPendingPlayFolder();  // one step back from "play where?": no screen chosen
+    if (actionMenu_.page == menupage::ScreenPicker || actionMenu_.page == menupage::VrQuestion) {
+        clearPendingPlayFolder();  // one step back from "play where?" / "play the VR video?": nothing chosen
     }
     if (actionMenu_.page == menupage::FolderPlay) {
         // ("Which group?" B'd away: the folder's listing goes with it.)
         folderPlayDir_.clear();
         folderPlayPictures_.clear();
         folderPlayVideos_.clear();
+        folderPlayVideoVr_.clear();
     }
     if (!restoreMenuParent(actionMenu_.page)) actionMenu_.visible = false;  // a root page closes
     return true;
@@ -5555,16 +5655,14 @@ void App::openActionMenu() {
         actionMenu_.options.push_back("Install Plugin");
     }
     // "Play Folder" (docs/PICTURE_VIEWER.md 10.1): every picture / GIF / .webm of this folder in the
-    // slideshow, or every flat video of the folder as a playlist. A 180 / 360 video plays alone, so it
-    // is not offered one. A FOLDER card has it too (its own contents, seen from its parent): local, in
+    // slideshow, or every video of the folder as a playlist (flat and 180 / 360 mixed). A FOLDER card has it too (its own contents, seen from its parent): local, in
     // the vault and inside a share (a workgroup / server / share row is no folder card). What is in it
     // is read on a worker once it is chosen; "nothing in it" then says so.
     {
         const bool folderCard = fe->isDir && !fe->isBack && !fe->path.empty() &&
                                 (fe->inShare || !isRemotePath(fe->path));
         const FolderPlayKind playKind = (fe->isDir || fe->isNetwork) ? FolderPlayKind::None : folderPlayKind(fe->label);
-        if (folderCard || (playKind != FolderPlayKind::None &&
-                           (playKind != FolderPlayKind::Videos || !looksImmersive(fe->path)))) {
+        if (folderCard || playKind != FolderPlayKind::None) {
             actionMenu_.options.push_back("Play Folder");
         }
     }
@@ -8522,9 +8620,11 @@ int App::run() {
                 if (!confirmYes_ &&
                     (actionMenu_.page == menupage::DownloadJob ? !dlWin :
                     ((!browser_.isOpen() && actionMenu_.page != menupage::Format && actionMenu_.page != menupage::Arrange && actionMenu_.page != menupage::Chromium &&
-                      actionMenu_.page != menupage::Tracks && actionMenu_.page != menupage::FolderPlay) ||
+                      actionMenu_.page != menupage::Tracks && actionMenu_.page != menupage::FolderPlay &&
+                      actionMenu_.page != menupage::VrQuestion) ||
                      downloadsWindow_ || settings_.isOpen()))) {
-                    if (actionMenu_.page == menupage::ScreenPicker) {
+                    // (The VR question also comes from a playlist step while a video plays: no browser.)
+                    if (actionMenu_.page == menupage::ScreenPicker || actionMenu_.page == menupage::VrQuestion) {
                         clearPendingPlayFolder();  // the browser went away under "play where?"
                     }
                     actionMenu_.visible = false;
@@ -8835,26 +8935,34 @@ int App::run() {
                                     // to: the browser's Options were closed before the listing ran.
                                     actionMenu_.visible = false;
                                     const std::string dir = folderPlayDir_;
-                                    std::vector<std::string> pictures = std::move(folderPlayPictures_);
-                                    std::vector<std::string> videos = std::move(folderPlayVideos_);
+                                    FolderPlayGroups groups;
+                                    groups.pictures = std::move(folderPlayPictures_);
+                                    groups.videos = std::move(folderPlayVideos_);
+                                    groups.videoVr = std::move(folderPlayVideoVr_);
                                     folderPlayDir_.clear();
                                     folderPlayPictures_.clear();
                                     folderPlayVideos_.clear();
+                                    folderPlayVideoVr_.clear();
+                                    // (From the first: a folder asked about has no start.)
                                     if (opt.rfind("Play Pictures", 0) == 0) {
-                                        if (!pictures.empty()) startFolderPictures(pictures.front(), pictures);
-                                    } else if (opt == "Play Videos") {
-                                        startFolderVideos(videos);  // (from the first: a folder asked about has no start)
+                                        if (!groups.pictures.empty()) startFolderPictures(groups.pictures.front(), groups.pictures);
+                                    } else if (opt == "Play Videos" || opt == "Play All Videos") {
+                                        startFolderVideos(groups.videos);
+                                    } else if (opt == "Only Flat Videos" || opt == "Only VR Videos") {
+                                        startFolderVideos(folderPlayVideosFor(groups, opt == "Only VR Videos" ? 1 : 0));
                                     }
                                     (void)dir;
                                 } else if (actionMenu_.page == menupage::VrQuestion) {
                                     // 180/360 with other screens open.
                                     actionMenu_.visible = false;
+                                    if (opt != "Play") clearPendingPlayFolder();  // (no playlist waits for it)
                                     if (opt == "Play") {
                                         for (int i = 0; i < VulkanRenderer::kMaxVideoSlots; ++i) {
                                             if (screens_[i].open) closeMedia(i);
                                         }
 #ifdef PIXELVR_HAVE_MEDIA
                                         loadMedia(pendingPlayPath_, 0);
+                                        if (lastLoadFailed_) clearPendingPlayFolder();
 #endif
 #ifdef PIXELVR_HAVE_FREETYPE
                                         if (!lastLoadFailed_) browser_.setOpen(false);

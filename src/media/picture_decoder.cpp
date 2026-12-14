@@ -663,6 +663,13 @@ bool thumbnailShouldFit(int w, int h, int tw, int th) {
     return ratio < 1.0 / 1.15 || ratio > 1.15;
 }
 
+bool vrThumbnailCrop(int projection, double& widthShare, double& heightShare) {
+    if (projection != 1 && projection != 2) return false;
+    widthShare = projection == 1 ? 90.0 / 360.0 : 90.0 / 180.0;
+    heightShare = (90.0 * 9.0 / 16.0) / 180.0;
+    return true;
+}
+
 void padCentreRgba(std::vector<uint8_t>& px, int& w, int& h, int tw, int th) {
     if (w == tw && h == th) return;
     std::vector<uint8_t> out(static_cast<std::size_t>(tw) * th * 4, 0);  // transparent

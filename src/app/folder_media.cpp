@@ -93,10 +93,34 @@ FolderPlayGroups folderPlayGroups(std::vector<FolderMediaEntry> entries, int sor
     for (FolderMediaEntry& e : entries) {
         if (isPictureFile(e.name) || isWebClipFile(e.name)) {
             out.pictures.push_back(std::move(e.path));
-        } else if (isVideoFile(e.name) && !vrNameIsImmersive(e.name)) {
-            // (A 180 / 360 video plays alone: the folder's playlist steps over it, so it is not in it.)
+        } else if (isVideoFile(e.name)) {  // (flat and 180 / 360 alike: one playlist)
+            out.videoVr.push_back(vrNameIsImmersive(e.name) ? 1 : 0);
             out.videos.push_back(std::move(e.path));
         }
+    }
+    return out;
+}
+
+std::vector<std::string> folderPlayRows(const FolderPlayGroups& groups) {
+    std::vector<std::string> rows;
+    if (!groups.pictures.empty()) rows.emplace_back("Play Pictures & Clips");
+    if (groups.mixedVideos()) {
+        rows.emplace_back("Play All Videos");
+        rows.emplace_back("Only Flat Videos");
+        rows.emplace_back("Only VR Videos");
+    } else if (!groups.videos.empty()) {
+        rows.emplace_back("Play Videos");
+    }
+    rows.emplace_back("Cancel");
+    return rows;
+}
+
+std::vector<std::string> folderPlayVideosFor(const FolderPlayGroups& groups, int onlyVr) {
+    if (onlyVr < 0) return groups.videos;
+    std::vector<std::string> out;
+    for (std::size_t i = 0; i < groups.videos.size(); ++i) {
+        const bool vr = i < groups.videoVr.size() && groups.videoVr[i];
+        if (vr == (onlyVr == 1)) out.push_back(groups.videos[i]);
     }
     return out;
 }
@@ -165,8 +189,7 @@ bool movieFolderVideo(const std::vector<FolderMediaEntry>& files, FolderMediaEnt
     for (const FolderMediaEntry& e : files) {
         if (e.dir || e.name.empty() || e.name[0] == '.') continue;  // (Subs/, Extras/ and hidden files say nothing)
         if (isWebClipFile(e.name)) return false;  // a .webm is a slideshow clip: an ordinary folder
-        if (isVideoFile(e.name)) {
-            if (vrNameIsImmersive(e.name)) return false;  // (a 180 / 360 video plays alone)
+        if (isVideoFile(e.name)) {  // (a 180 / 360 one too: the playlist switches to immersive for it)
             if (++videos > 1) return false;
             found = &e;
         } else if (isPictureFile(e.name)) {
@@ -204,6 +227,7 @@ MoviePlaylist resolveMoviePlaylist(const std::vector<FolderMediaEntry>& rows, co
         sl.item.size = movie.size;
         sl.item.mtime = movie.mtime;
         sl.item.dirMtime = sl.row->mtime;
+        sl.item.vr = vrNameIsImmersive(movie.name);
         ++out.movieFolders;
     };
     const auto isCandidate = [](const FolderMediaEntry& r) {
@@ -243,6 +267,7 @@ MoviePlaylist resolveMoviePlaylist(const std::vector<FolderMediaEntry>& rows, co
             it.path = sl.row->path;
             it.size = sl.row->size;
             it.mtime = sl.row->mtime;
+            it.vr = vrNameIsImmersive(sl.row->name);
             out.items.push_back(std::move(it));
         }
     }
@@ -272,14 +297,15 @@ void orderMovieItemsLikeBrowser(std::vector<MovieItem>& items, int sortMode, boo
 
 namespace {
 
-bool isFlatCardVideo(const std::string& name) {
-    return isVideoFile(name) && !isWebClipFile(name) && !vrNameIsImmersive(name);
+// A card's video: a .webm is a slideshow clip (the pictures' group), never a video of the playlist.
+bool isCardVideo(const std::string& name) {
+    return isVideoFile(name) && !isWebClipFile(name);
 }
 
-void keepRowsForPlaylist(const std::vector<FolderMediaEntry>& in, bool flatOnly, std::vector<FolderMediaEntry>& out) {
+void keepRowsForPlaylist(const std::vector<FolderMediaEntry>& in, bool cardOnly, std::vector<FolderMediaEntry>& out) {
     for (const FolderMediaEntry& r : in) {
         if (r.dir) out.push_back(r);
-        else if (flatOnly ? isFlatCardVideo(r.name) : isVideoFile(r.name)) out.push_back(r);
+        else if (cardOnly ? isCardVideo(r.name) : isVideoFile(r.name)) out.push_back(r);
     }
 }
 
@@ -311,9 +337,10 @@ PlayFolderPlan planPlayFolder(const PlayFolderRequest& req, const FolderLister& 
         k.mtime = mtime;
         plan.keys.push_back(std::move(k));
     };
-    const auto takeResult = [&](MoviePlaylist& mp, std::vector<std::string>& videos) {
+    const auto takeResult = [&](MoviePlaylist& mp, std::vector<std::string>& videos, std::vector<char>& vr) {
         for (const MovieItem& it : mp.items) {
             videos.push_back(it.path);
+            vr.push_back(it.vr ? 1 : 0);
             noteKey(it.path, it.size, it.mtime);
         }
         plan.dirsLooked = mp.dirsLooked;
@@ -347,7 +374,7 @@ PlayFolderPlan planPlayFolder(const PlayFolderRequest& req, const FolderLister& 
                 const std::string parent = folderParentOf(req.dir);
                 if (!parent.empty() && lister(parent, listed, perr)) {
                     std::vector<FolderMediaEntry> dirs, files;
-                    keepRowsForPlaylist(listed, true, dirs);  // (dirs and flat videos, still mixed)
+                    keepRowsForPlaylist(listed, true, dirs);  // (dirs and videos, still mixed)
                     std::vector<FolderMediaEntry> onlyDirs;
                     for (FolderMediaEntry& r : dirs) (r.dir ? onlyDirs : files).push_back(std::move(r));
                     sortFolderRowsForLooking(onlyDirs, req.sortMode, req.sortRev);  // (the final order comes below)
@@ -379,7 +406,7 @@ PlayFolderPlan planPlayFolder(const PlayFolderRequest& req, const FolderLister& 
                 return plan;
             }
             if (!req.haveRows) orderMovieItemsLikeBrowser(mp.items, req.sortMode, req.sortRev, dirSizes);
-            takeResult(mp, plan.groups.videos);
+            takeResult(mp, plan.groups.videos, plan.groups.videoVr);
             plan.start = movie.path;
             return plan;
         }
@@ -396,9 +423,12 @@ PlayFolderPlan planPlayFolder(const PlayFolderRequest& req, const FolderLister& 
         }
         orderMovieItemsLikeBrowser(mp.items, req.sortMode, req.sortRev, dirSizes);  // (the browser shows the parent, not this)
         std::vector<std::string> videos;
-        takeResult(mp, videos);
+        std::vector<char> vr;
+        takeResult(mp, videos, vr);
         videos.insert(videos.end(), plan.groups.videos.begin(), plan.groups.videos.end());
+        vr.insert(vr.end(), plan.groups.videoVr.begin(), plan.groups.videoVr.end());
         plan.groups.videos = std::move(videos);
+        plan.groups.videoVr = std::move(vr);
         return plan;
     }
 
@@ -414,7 +444,7 @@ PlayFolderPlan planPlayFolder(const PlayFolderRequest& req, const FolderLister& 
         plan.cancelled = true;
         return plan;
     }
-    takeResult(mp, plan.groups.videos);
+    takeResult(mp, plan.groups.videos, plan.groups.videoVr);
     plan.start = req.file;
     return plan;
 }

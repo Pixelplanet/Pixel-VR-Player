@@ -99,7 +99,7 @@ inline bool is_vr360_text(const std::string& lower) {
     return false;
 }
 
-// The name-only part of "this is a 180 / 360 video" (what Play Folder uses to stay away from VR videos).
+// The name-only part of "this is a 180 / 360 video" (Play Folder's "Only Flat / VR Videos", the VR card crop).
 inline bool vrNameIsImmersive(const std::string& fileName) {
     const std::string lower = to_lower(fileName);
     return is_vr180_text(lower) || is_vr360_text(lower);

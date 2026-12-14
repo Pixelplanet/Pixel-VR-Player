@@ -1035,10 +1035,13 @@ void App::filmstripSelect(int slot, int item) {
 #ifdef PIXELVR_HAVE_MEDIA
     if (item >= static_cast<int>(sc.folderVideos.size())) return;
     const std::string target = sc.folderVideos[static_cast<std::size_t>(item)];
-    if (target == sc.path) return;
+    if (target == sc.path) {
+        sc.stepPath.clear();  // (back to the one playing: a step still waiting is called off)
+        return;
+    }
     xr_.triggerHaptic(renderer_.pointerHand() == 0 ? 0 : 1, 0.02f, 0.0f, 0.4f);
     PIXELVR_LOG_INFO("Filmstrip: jump on screen %d", slot + 1);
-    loadMedia(target, slot);
+    playPlaylistItem(slot, target);
 #else
     (void)slot;
 #endif
@@ -1121,7 +1124,7 @@ void App::playFolder(const std::string& path) {
             startFolderPictures(path, {});
             return;
         case FolderPlayKind::Videos:
-            if (looksImmersive(path)) return;  // (180 / 360 plays alone: no folder playlist)
+            // (A 180 / 360 video too: the playlist switches to immersive and back as it steps.)
 #ifdef PIXELVR_HAVE_MEDIA
             {
                 PlayFolderRequest req;
@@ -1288,11 +1291,11 @@ void App::pollFolderPlay() {
             folderPlayThumbKeys_.emplace(e.path, std::make_pair(e.size, e.mtime));
         }
     }
-    const FolderPlayChoice choice = folderPlayChoice(plan.groups);
+    const FolderPlayChoice choice = folderPlayChoice(plan.groups, !plan.start.empty());
     // (Counts only: no folder or file names.)
-    PIXELVR_LOG_INFO("Play Folder: the folder has %d pictures & clips, %d videos (%d movie folders, %d folders looked into, %d left out)",
+    PIXELVR_LOG_INFO("Play Folder: the folder has %d pictures & clips, %d videos (%d VR; %d movie folders, %d folders looked into, %d left out)",
                      static_cast<int>(plan.groups.pictures.size()), static_cast<int>(plan.groups.videos.size()),
-                     plan.movieFolders, plan.dirsLooked, plan.dirsSkipped);
+                     plan.groups.vrCount(), plan.movieFolders, plan.dirsLooked, plan.dirsSkipped);
     switch (choice) {
         case FolderPlayChoice::Nothing:
             showNotice("Nothing to play in this folder", true);
@@ -1307,15 +1310,17 @@ void App::pollFolderPlay() {
         case FolderPlayChoice::AskBoth:
             break;
     }
-    // Both: ask. (The rows name the two groups; the folder itself is the subtitle.)
+    // Pictures and videos, or flat and VR videos: ask. (The rows name the groups; the folder itself is
+    // the subtitle.)
     folderPlayDir_ = job->dir;
+    actionMenu_.options = folderPlayRows(job->plan.groups);
     folderPlayPictures_ = std::move(job->plan.groups.pictures);
     folderPlayVideos_ = std::move(job->plan.groups.videos);
+    folderPlayVideoVr_ = std::move(job->plan.groups.videoVr);
     actionMenu_.visible = true;
     actionMenu_.page = menupage::FolderPlay;
     actionMenu_.title = "Play Folder";
     actionMenu_.subtitle = privateDir ? std::string() : std::filesystem::path(job->dir).filename().string();
-    actionMenu_.options = {"Play Pictures & Clips", "Play Videos", "Cancel"};
     actionMenu_.selectedOption = 0;
     menuStack_.clear();
 }

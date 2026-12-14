@@ -13,7 +13,7 @@ This document specifies the design of the Picture Viewer for Pixel VR Player (Gi
 - **Orientation**: automatic EXIF / container orientation (`1..8`, plus ISOBMFF `irot`/`imir`) applied on decode, plus 90° CCW / CW rotate controls remembered per file for the session.
 - **180° / 360° equirectangular photos**: detected via GPano XMP metadata, spherical packet side-data, or explicit VR filename tokens, and rendered through the existing sphere shader path (`sphere.vert` + `video_sphere.frag`).
 - **Thumbnails & browser integration**: image files appear as playable items in the file browser with `PHOTO` / `GIF` / `VR360` / `VR180` badges and EXIF-oriented `ThumbnailCache` card previews under existing network and privacy rules.
-- **Explicit "Play Folder"** (section 10.1): pictures / GIFs / `.webm` in the slideshow, flat videos as a playlist (a folder holding exactly one video, a "movie folder", counts as that movie); single-file open stays as it was.
+- **Explicit "Play Folder"** (section 10.1): pictures / GIFs / `.webm` in the slideshow, videos as a playlist (flat and 180° / 360° mixed) (a folder holding exactly one video, a "movie folder", counts as that movie); single-file open stays as it was.
 - **Thumbnail filmstrip** (section 10.3) above the dock for a slideshow or a Play Folder playlist: jump anywhere in a 600+ item folder, each item as wide as its picture, following the current one until moved, only the items in view drawn.
 - **No frame-thread waits** (section 10.4): a picture decode, turn, folder scan, upload and clip open never stall the XR frame; `PERF:` lines name any step over 50 ms.
 - **Out of scope for PV1**: 3D side-by-side / top-bottom photos (pictures default to `Mono`; manual format override remains available via Format) and background music during a slideshow (deferred to the music player rework).
@@ -430,8 +430,8 @@ Design for the next step: `shaders/video_sphere.frag` takes one `combinedImageSa
 
 ### 10.1 "Play Folder" (an explicit choice)
 
-The file browser's Options menu gains a **Play Folder** row for every picture, GIF, `.webm` and flat
-(non-VR) video — and for a folder's own card, which plays *that* folder (see below). It plays **every
+The file browser's Options menu gains a **Play Folder** row for every picture, GIF, `.webm` and video
+(flat or 180° / 360°) — and for a folder's own card, which plays *that* folder (see below). It plays **every
 file of that kind group in the same folder, in the browser's current sort order and direction**,
 starting at the chosen file:
 
@@ -440,7 +440,7 @@ starting at the chosen file:
 | `.jpg`, `.jpeg`, `.png`, `.gif`, `.webp`, `.avif`, `.heic`, `.heif` | `Pictures` | Opens the picture slideshow (`collectFolderMedia(path, PicturesAndClips)`) **playing**, centred on this file. |
 | `.webm` | `Pictures` | The same slideshow; the clip behaves like an animated GIF (section 6.4). |
 | any other `isVideoFile` (`.mp4`, `.mkv`, …) | `Videos` | A **video playlist** on that screen (`collectFolderMedia(path, Videos)`, the same list the bumpers step through). At a video's natural end the next one starts; the last one stops with `End of folder`. **Movie folders** among the folder's subfolders add their movie (below): that case is read on a worker. |
-| a 180° / 360° video | `Videos` (extension) but `looksImmersive()` | **Not offered**: a VR video plays alone. |
+| a 180° / 360° video | `Videos` | The same playlist: flat and VR videos are **one mixed list** (section *VR videos in a playlist* below). |
 
 Opening a single file with `A` / trigger is unchanged: a `.webm` or video plays alone, a picture still
 opens in its folder (paused), and a single picture can be stepped through. The playlist flag lives on
@@ -449,11 +449,40 @@ runs in `App::updateStalls` (paused / seeking / Plex hand-offs are left alone); 
 existing `loadMedia` path, so format, resume point, subtitles and the multi-screen placement are the
 same as a bumper step.
 
-`folderPlayKind(name)` lives in `src/util/media_files.hpp` and is unit-tested; the VR exclusion is
-`App::looksImmersive` (remembered format → filename → thumbnail metadata). The same check applies to
-the **playlist's continuation**: a folder can hold flat and VR videos side by side, so the advance at a
-video's end steps over a 180°/360° member (`nextPlaylistVideoIndex()`, headless-tested) and plays the
-next flat one; a folder with nothing flat left ends there instead of switching the screen to immersive.
+`folderPlayKind(name)` lives in `src/util/media_files.hpp` and is unit-tested.
+
+#### VR videos in a playlist (2026-12-14)
+
+A folder can hold flat and 180° / 360° videos side by side; Play Folder plays them as **one playlist in
+the browser's order**. Stepping onto a VR video (its end, the bumpers, the filmstrip) switches the screen
+into the immersive view; the next flat one switches back to a flat screen. The rule that a VR video plays
+alone stays:
+
+- Whether an item is VR is `App::looksImmersive` (remembered format → file name → thumbnail metadata),
+  asked for the one item being stepped to (`App::playPlaylistItem`, the one path of every step).
+- A VR video always plays on the main screen. A playlist on screen 2 / 3 moves there with it (the main
+  screen takes the list up like a Play Folder start; the old screen closes, its list with it). The same
+  happens when a video turns out to be VR only once opened (`finishLoadMedia`'s move).
+- **Other screens open:** a step the user asked for (bumper, filmstrip) asks first: *Play the VR video?*
+  — `Play` closes the other screens and the playlist goes on in VR, `Cancel` / B keep everything as it
+  was. The automatic step at a video's end asks nobody: it goes over VR videos while other screens are
+  open (`nextPlaylistVideoIndex()`, headless-tested) and plays the next flat one.
+- `loadMedia` decides "plays on the main screen" with `looksImmersive` too (not by the name alone), so a VR
+  video known by its remembered format or its thumbnail opens there at once instead of being opened on
+  another screen, closed and opened again. (A bench run keeps the name rule: it reads no memory.)
+- In the immersive view a **bumper tap** steps the playlist like on a flat screen (holding a bumper still
+  pans / tilts with the sticks; a stick moved during the hold spoils the tap). Only a Play Folder playlist
+  steps in VR: a single VR file's folder is not browsed blind. The filmstrip shows above the dock there
+  as well.
+- **Iris safety:** a step waits until the video playing now has been open for 1.5 s
+  (`kPlaylistStepGap`; `ScreenState::stepPath`, played by `updateStalls`). Taps meanwhile add up from the
+  waiting item. Fast open/close of hardware decoder sessions (8K VR above all) has frozen the headset's
+  kernel before.
+- **Thumbnails** of 180° / 360° videos (browser cards and the filmstrip) show the view **straight ahead**:
+  90° of one eye, a 16:9 card high (`vrThumbnailCrop`, headless-tested), instead of the whole eye squeezed
+  into the card. Known by the file's metadata or its name. Older VR thumbnails are made again once
+  (stamp `.vr-ahead-1`; the vault's thumbnails all at once, since their files say nothing without the key).
+
 A "Play Folder" the "play where?" picker never answered (Cancel, one step back, the browser or hub
 closing, a vault lock, a refused download) is abandoned rather than left pending, so opening that same
 file alone later does not turn into a playlist.
@@ -467,11 +496,11 @@ direction:
 
 | The folder holds | Play Folder does |
 |---|---|
-| pictures / GIFs / `.webm` (and no flat videos) | the picture slideshow, **playing**, from the first of them |
-| flat videos only | the video playlist, from the first of them (at each end the next plays; the last says `End of folder`) |
-| **both** | **asks**, with two rows: `Play Pictures & Clips` / `Play Videos` (and `Cancel`; B also closes it). No group is "bigger wins": the user picks, since both are one press away and guessing wrong would start the wrong kind of screen |
+| pictures / GIFs / `.webm` (and no videos) | the picture slideshow, **playing**, from the first of them |
+| videos of one kind only (flat, or 180° / 360°) | the video playlist, from the first of them (at each end the next plays; the last says `End of folder`) |
+| **flat and VR videos** | **asks**: `Play All Videos` (first, the default) / `Only Flat Videos` / `Only VR Videos` (and `Cancel`). Which is which comes from the names, on the worker (`FolderPlayGroups::videoVr`; `folderPlayRows`, `folderPlayVideosFor`, headless-tested) |
+| **pictures and videos** | **asks**, with the rows `Play Pictures & Clips` / `Play Videos` (with mixed videos the three video rows above) and `Cancel`; B also closes it. No group is "bigger wins": the user picks, since both are one press away and guessing wrong would start the wrong kind of screen |
 | nothing playable | says `Nothing to play in this folder` (a short notice). For a local or vault folder this is exact; a share's listing is one network read the same answer comes from |
-| a 180° / 360° video among others | that video is left out of the playlist (it plays alone, as Play Folder has always treated one) |
 | **movie folders** among its subfolders | the movie of each one is in the video playlist too (next section); a movie-folder card itself plays its **parent's** playlist |
 
 **Never on the frame thread.** The folder's listing is read on a worker (`App::playFolderCard` →
@@ -499,15 +528,15 @@ plays as one playlist (previously: the loose files only, and Play Folder on a mo
 just that movie).
 
 **The rule** (`movieFolderVideo`, `src/app/folder_media.hpp`, headless-tested on the folder's *direct*
-files; inside the vault the decrypted names): exactly **one flat video**. Ignored: subtitles, `.nfo` /
+files; inside the vault the decrypted names): exactly **one video** (flat or 180° / 360°). Ignored: subtitles, `.nfo` /
 `.txt`, audio, hidden files, up to **four pictures** (poster / fanart / cover art) and **every
 subfolder** (`Subs/`, `Extras/`). **Not** a movie folder: two or more videos, any `.webm` (a slideshow
-clip) or a 180° / 360° video (that plays alone), more than four pictures.
+clip), more than four pictures.
 
 | Play Folder on | does |
 |---|---|
 | a movie-folder **card** | the video playlist of the folder being browsed — its own videos plus the movie of each movie folder, **in the browser's order** (folders first, then files), with the filmstrip — **starting with this movie**. Pictures next to it are not involved. |
-| a **parent folder's card** | as before for pictures; the playlist is the movies of its movie folders (in the browser's folder order, as if that folder were shown) and then its own flat videos. Pictures and videos / movie folders: the same "which one" question. A parent that is itself a movie folder plays as the row above. |
+| a **parent folder's card** | as before for pictures; the playlist is the movies of its movie folders (in the browser's folder order, as if that folder were shown) and then its own videos. Pictures and videos / movie folders: the same "which one" question. A parent that is itself a movie folder plays as the row above. |
 | a movie **file** | the browsed folder's playlist with its movie folders' movies, starting at that file (a folder without subfolders keeps the plain synchronous path). |
 
 How it is worked out (`planPlayFolder`, `resolveMoviePlaylist`, `orderMovieItemsLikeBrowser`; all

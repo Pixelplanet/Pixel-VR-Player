@@ -1681,7 +1681,7 @@ static void testFilmstripAndSteps() {
           "audio and other files are offered no Play Folder");
     check(vrNameIsImmersive("VR180_clip.mp4") && vrNameIsImmersive("tour_360.mp4") &&
               vrNameIsImmersive("sphere_tour.mkv"),
-          "a 180/360 video name is recognised as VR (it gets no Play Folder)");
+          "a 180/360 video name is recognised as VR");
     check(!vrNameIsImmersive("holiday.mp4") && !vrNameIsImmersive("IMG_1234.mp4") &&
               !vrNameIsImmersive("SBS_movie.mkv"),
           "a normal flat video name is not VR");
@@ -1691,7 +1691,8 @@ static void testFilmstripAndSteps() {
     check(nextFolderVideoIndex(vids, "/f/c.webm") == -1 && nextFolderVideoIndex(vids, "/f/other.mp4") == -1,
           "the last video (or one not in the list) ends the playlist");
     {
-        // A 180/360 video plays alone: the playlist steps over it instead of opening it.
+        // With other screens open a 180/360 video would close them: the playlist's end-of-video step goes
+        // over it (App asks playsAlone only then).
         const std::vector<std::string> mixed = {"/f/flat.mp4", "/f/tour_360.mp4", "/f/next.mp4"};
         auto immersive = [&](std::size_t i) { return mixed[i] == "/f/tour_360.mp4"; };
         check(nextPlaylistVideoIndex(mixed, "/f/flat.mp4", immersive) == 2,
@@ -1900,19 +1901,23 @@ static void testFolderPlayGroups() {
         return s;
     };
     FolderPlayGroups g = folderPlayGroups(entries, 0, false);
-    check(names(g.pictures) == "a.png b.jpg c.gif clip.webm " && names(g.videos) == "m.mp4 ",
-          "Name A-Z: pictures and .webm clips in the slideshow's group, flat videos in the playlist's "
-          "(a VR video and non-media files left out)");
+    check(names(g.pictures) == "a.png b.jpg c.gif clip.webm " && names(g.videos) == "VR180_tour.mp4 m.mp4 ",
+          "Name A-Z: pictures and .webm clips in the slideshow's group, flat and VR videos in the playlist's "
+          "(non-media files left out)");
+    check(g.videoVr.size() == 2 && g.videoVr[0] == 1 && g.videoVr[1] == 0 && g.vrCount() == 1 && g.mixedVideos(),
+          "each video says whether it is 180 / 360 (by its name)");
     g = folderPlayGroups(entries, 0, true);
-    check(names(g.pictures) == "clip.webm c.gif b.jpg a.png " && names(g.videos) == "m.mp4 ",
-          "Name Z-A: the browser's reversed order");
+    check(names(g.pictures) == "clip.webm c.gif b.jpg a.png " && names(g.videos) == "m.mp4 VR180_tour.mp4 " &&
+              g.videoVr[0] == 0 && g.videoVr[1] == 1,
+          "Name Z-A: the browser's reversed order (the VR flag goes with its video)");
     g = folderPlayGroups(entries, 1, false);
-    check(names(g.pictures) == "c.gif b.jpg clip.webm a.png " && names(g.videos) == "m.mp4 ",
+    check(names(g.pictures) == "c.gif b.jpg clip.webm a.png " && names(g.videos) == "VR180_tour.mp4 m.mp4 ",
           "Newest first: the same order the browser shows the folder in");
     g = folderPlayGroups(entries, 1, true);
     check(names(g.pictures) == "a.png clip.webm b.jpg c.gif ", "Oldest first");
     g = folderPlayGroups(entries, 2, false);
-    check(names(g.pictures) == "b.jpg c.gif clip.webm a.png " && names(g.videos) == "m.mp4 ", "Largest first");
+    check(names(g.pictures) == "b.jpg c.gif clip.webm a.png " && names(g.videos) == "m.mp4 VR180_tour.mp4 ",
+          "Largest first");
     g = folderPlayGroups(entries, 2, true);
     check(names(g.pictures) == "a.png clip.webm c.gif b.jpg ", "Smallest first");
     g = folderPlayGroups({fme("only.mp4", 10, 1)}, 0, false);
@@ -1927,8 +1932,29 @@ static void testFolderPlayGroups() {
     check(folderPlayChoice(folderPlayGroups({fme("a.mp4", 1, 1)}, 0, false)) == FolderPlayChoice::Videos,
           "flat videos only: the playlist");
     check(folderPlayChoice(folderPlayGroups({fme("notes.txt", 1, 1), fme("VR180_x.mp4", 1, 1)}, 0, false)) ==
-              FolderPlayChoice::Nothing,
-          "only a text file and a VR video: nothing to play, so the notice");
+              FolderPlayChoice::Videos,
+          "only a text file and a VR video: the VR video's playlist");
+    check(folderPlayChoice(folderPlayGroups({fme("notes.txt", 1, 1)}, 0, false)) == FolderPlayChoice::Nothing,
+          "nothing playable: the notice");
+    const FolderPlayGroups mixed = folderPlayGroups({fme("a.mp4", 1, 1), fme("b_360.mp4", 1, 2), fme("c.mkv", 1, 3)}, 0, false);
+    check(folderPlayChoice(mixed) == FolderPlayChoice::AskBoth && folderPlayChoice(mixed, true) == FolderPlayChoice::Videos,
+          "flat and VR videos: Play Folder asks which (a movie folder's card, which starts at its movie, does not)");
+    auto rowsOf = [](const std::vector<std::string>& r) {
+        std::string s;
+        for (const std::string& x : r) s += x + "|";
+        return s;
+    };
+    check(rowsOf(folderPlayRows(mixed)) == "Play All Videos|Only Flat Videos|Only VR Videos|Cancel|",
+          "flat and VR videos: all of them first, then only the flat or only the VR ones");
+    check(rowsOf(folderPlayRows(folderPlayGroups(entries, 0, false))) ==
+              "Play Pictures & Clips|Play All Videos|Only Flat Videos|Only VR Videos|Cancel|",
+          "with pictures as well: the slideshow's row first");
+    check(rowsOf(folderPlayRows(folderPlayGroups({fme("a.jpg", 1, 1), fme("m.mp4", 1, 1)}, 0, false))) ==
+              "Play Pictures & Clips|Play Videos|Cancel|",
+          "pictures and one kind of video: the two rows as before");
+    check(names(folderPlayVideosFor(mixed, -1)) == "a.mp4 b_360.mp4 c.mkv " &&
+              names(folderPlayVideosFor(mixed, 0)) == "a.mp4 c.mkv " && names(folderPlayVideosFor(mixed, 1)) == "b_360.mp4 ",
+          "the rows' playlists: all, only the flat ones, only the VR ones (in order)");
 
     // A local folder read from the disk: subfolders, hidden files and non-media files left out.
     const std::string d = g_dir + "/folderplay";
@@ -1995,6 +2021,48 @@ static FolderMediaEntry fileRow(const std::string& path, long long size = 1, lon
     return e;
 }
 
+// Flat and 180 / 360 videos in one Play Folder playlist: the VR flag of each item through the movie
+// folders and the plan, and the card thumbnail's view straight ahead.
+static void testVrPlaylists() {
+    std::printf("== VR videos in Play Folder\n");
+    const std::string R = "/V";
+    std::map<std::string, std::vector<FolderMediaEntry>> tree;
+    tree[R] = {dirRow(R + "/Tour", 5), fileRow(R + "/a flat.mp4", 10, 1), fileRow(R + "/b VR180.mp4", 20, 2)};
+    tree[R + "/Tour"] = {fileRow(R + "/Tour/tour_360.mp4", 30, 3), fileRow(R + "/Tour/tour.srt", 1, 3)};
+    const FolderLister lister = [&](const std::string& dir, std::vector<FolderMediaEntry>& out, std::string& err) {
+        const auto it = tree.find(dir);
+        if (it == tree.end()) {
+            err = "no such folder";
+            return false;
+        }
+        out = it->second;
+        return true;
+    };
+    MoviePlaylist mp = resolveMoviePlaylist(tree[R], std::string(), lister, MovieLimits{});
+    std::string flags;
+    for (const MovieItem& it : mp.items) flags += it.vr ? "V" : "f";
+    check(mp.items.size() == 3 && mp.movieFolders == 1 && flags == "VfV",
+          "a VR movie folder's movie and a loose VR file carry their VR flag (got " + flags + ")");
+    PlayFolderRequest req;
+    req.dir = R;
+    PlayFolderPlan plan = planPlayFolder(req, lister);
+    check(plan.ok && plan.groups.videos.size() == 3 && plan.groups.videoVr.size() == 3 && plan.groups.vrCount() == 2 &&
+              plan.groups.videoVr[0] == 1 && folderPlayChoice(plan.groups) == FolderPlayChoice::AskBoth,
+          "Play Folder on the folder: its movie folder's VR movie first, its own flat and VR files, and the question");
+    PlayFolderRequest onFile;
+    onFile.file = R + "/a flat.mp4";
+    onFile.haveRows = true;
+    onFile.rows = tree[R];
+    plan = planPlayFolder(onFile, lister);
+    check(plan.ok && plan.groups.videos.size() == 3 && plan.groups.videoVr.size() == 3 && plan.start == onFile.file,
+          "Play Folder on a flat file: the VR videos are in its playlist too");
+    double w = 0, h = 0;
+    check(vrThumbnailCrop(1, w, h) && std::fabs(w - 0.25) < 1e-9 && std::fabs(h - 0.28125) < 1e-9,
+          "a 360 video's card: 90 degrees of the eye's 360 wide, a 16:9 card's height");
+    check(vrThumbnailCrop(2, w, h) && std::fabs(w - 0.5) < 1e-9 && !vrThumbnailCrop(0, w, h),
+          "a 180 video's card: 90 of its 180 degrees; a flat video is not cropped");
+}
+
 static void testMovieFolders() {
     std::printf("== movie folders\n");
     auto mk = [](std::initializer_list<const char*> names) {
@@ -2012,8 +2080,9 @@ static void testMovieFolders() {
     check(!movieFolderVideo(mk({"a.mkv", "b.mkv"}), movie), "two videos: an ordinary folder");
     check(!movieFolderVideo(mk({"clip.webm"}), movie) && !movieFolderVideo(mk({"Film.mkv", "clip.webm"}), movie),
           "a .webm (a slideshow clip) makes it an ordinary folder");
-    check(!movieFolderVideo(mk({"VR180_tour.mp4"}), movie) && !movieFolderVideo(mk({"Film.mkv", "x_360.mp4"}), movie),
-          "a 180 / 360 video: the folder is not a movie folder (it plays alone)");
+    check(movieFolderVideo(mk({"VR180_tour.mp4", "tour.srt"}), movie) && movie.name == "VR180_tour.mp4",
+          "a 180 / 360 video alone in its folder: a movie folder too (the playlist switches to immersive for it)");
+    check(!movieFolderVideo(mk({"Film.mkv", "x_360.mp4"}), movie), "a flat and a VR video: two videos, an ordinary folder");
     std::vector<FolderMediaEntry> many = mk({"Film.mkv"});
     for (int i = 0; i < 4; ++i) many.push_back(fme("art" + std::to_string(i) + ".jpg", 1, 1));
     check(movieFolderVideo(many, movie), "four pictures of artwork are fine");
@@ -2647,6 +2716,7 @@ int main(int argc, char** argv) {
     testThumbnails();
     testFolderPlayGroups();
     testMovieFolders();
+    testVrPlaylists();
     testFolderMosaic();
     testVault();
     std::printf("\n%d checks, %d failed, %d skipped\n", checks, failures, skips);
