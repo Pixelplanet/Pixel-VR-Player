@@ -6,7 +6,7 @@
 
 A native VR video player for the **Valve Steam Frame**, playing flat 2D, 180°, and
 360° video (mono and stereoscopic 3D) from local storage and the local network, plus
-music, YouTube and a full web browser on floating screens.
+pictures and slideshows, music, YouTube and a full web browser on floating screens.
 
 - **Platform:** SteamOS (Arch Linux, ARM64) on Snapdragon 8 Gen 3
 - **Stack:** C++20 · OpenXR (SteamVR runtime) · Vulkan · FFmpeg (V4L2 M2M HW decode)
@@ -282,6 +282,19 @@ any video: pick the screen, move it, resize it, arrange it, open several.
 
 Audio files (MP3, FLAC, M4A, OGG, Opus, WAV, ...) play with their album cover. Opening a
 track queues its whole folder, with shuffle, repeat and a queue shown on the screen.
+
+## Pictures and Play Folder
+
+Pictures (JPEG, PNG, GIF, WebP, AVIF, HEIC / HEIF) open on a screen like a video, from local
+folders, the vault and network shares. The whole folder comes along: step with the dock, the
+bumpers or the thumbsticks, or press **A** for a slideshow (Settings > Files & Web).
+
+- **Turning a picture is kept:** a JPEG gets the standard orientation tag written into the
+  file (the picture itself is not re-encoded); other formats, read-only files and vault
+  pictures are remembered by the player.
+- **Play Folder** (Options menu of a picture, a video or a folder card) plays a folder's
+  pictures as a slideshow or its videos as a playlist, flat and 180° / 360° mixed, with a
+  thumbnail filmstrip above the dock. A folder holding one movie counts as that movie.
 
 
 ## Discreet Media Vault
