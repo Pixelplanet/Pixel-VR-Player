@@ -862,8 +862,9 @@ void App::updateFilmstrip(int slot) {
     using VR = VulkanRenderer;
     ScreenState& sc = screens_[slot];
     VR::Filmstrip f;
-    const bool pic = sc.picture && sc.open && sc.show.count() > 0;
-    const bool vids = !sc.picture && sc.open && sc.videoPlaylist && !sc.folderVideos.empty();
+    // (One item is no row to choose from: a folder holding a single movie, a picture opened alone.)
+    const bool pic = sc.picture && sc.open && sc.show.count() > 1;
+    const bool vids = !sc.picture && sc.open && sc.videoPlaylist && sc.folderVideos.size() > 1;
     if (!pic && !vids) {
         if (filmstripSlot_ != -1 || filmstrip_.count() != 0) {
             filmstrip_.reset(0, VR::kFilmstripStripW, VR::kFilmstripGap, VR::kFilmstripCellW);
