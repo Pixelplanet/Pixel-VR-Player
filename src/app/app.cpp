@@ -552,13 +552,14 @@ void App::loadMedia(const std::string& path, int slot, bool fromQueue) {
         webHosts_[slot].stop();
         sc.webSuspended = false;
     }
+    const bool wasOpen = sc.open;
     sc.open = false;
     sc.path = path;
     const bool isAudio = isAudioFile(formatName(path));
     const bool keepMusic = fromQueue && sc.musicScreen && !sc.queue.empty();
     if (keepMusic) {
         if (sc.musicNetworkPaused) sc.musicHeldPaused = false;
-        else if (sc.open && !sc.opening && !sc.openAbandoned) sc.musicHeldPaused = sc.engine.paused();
+        else if (wasOpen && !sc.opening && !sc.openAbandoned) sc.musicHeldPaused = sc.engine.paused();
         sc.musicNetworkPaused = false;
     } else {
         sc.musicScreen = false;
@@ -2010,7 +2011,10 @@ void App::buildMusicQueue(int slot, const std::string& path, const AudioTags* cu
 
 void App::playQueueTrack(int slot, int index) {
 #ifdef PIXELVR_HAVE_MEDIA
-    screens_[slot].musicNetworkPaused = false;
+    if (screens_[slot].musicNetworkPaused) {
+        screens_[slot].musicNetworkPaused = false;
+        screens_[slot].musicHeldPaused = false;
+    }
     MusicQueue& q = screens_[slot].queue;
     if (index >= 0 && index < q.size()) {
         const std::string next = q.track(index).path;
