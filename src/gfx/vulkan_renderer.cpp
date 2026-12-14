@@ -296,8 +296,9 @@ constexpr float kTurnBtnR = 0.085f;
 constexpr float kTurnBtnY = -0.73f;     // lower corners, below the arrows' band (v 0.15 .. 0.85)
 constexpr float kTurnBtnInset = 0.19f;  // from the side edge, as the arrows
 // The slideshow progress bar under a picture (same model units; the screen's scale applies).
-constexpr float kProgressBarHalfH = 0.009f;
+constexpr float kProgressBarHalfH = 0.0055f;
 constexpr float kProgressBarGap = 0.035f;  // picture bottom edge -> bar
+constexpr float kBarFill = 0.4f;           // the bar layer: the bar's share of its height (the rest: AA margin)
 constexpr float kFilmstripReturnR = 0.030f;    // "back to the current one": a round button
 constexpr float kFilmstripReturnGap = 0.014f;  // (right of the strip)
 // The row above the dock that the return hint, a pill's tooltip and the plugin gauge use (their centre
@@ -1256,6 +1257,7 @@ VulkanRenderer::~VulkanRenderer() {
         destroyLayerTargets(uiLayerTargets_);
         destroyLayerTargets(cursorTargets_);
         destroyLayerTargets(beamTargets_);
+        for (BarLayer& b : barLayers_) destroyLayerTargets(b.targets);
         for (ViewTargets& t : modelTargets_) destroyLayerTargets(t);
         destroyDepthTarget(modelDepthImage_, modelDepthMemory_, modelDepthView_);
         for (ScreenLayer& L : screenLayers_) destroyLayerTargets(L.targets);
@@ -2378,6 +2380,14 @@ bool VulkanRenderer::createLayerResources(XrContext& xr, int64_t colorFormat) {
         !createLayerTargets(beamSwapchain_, beamTargets_)) {
         xr.destroyLayerSwapchain(beamSwapchain_);
         destroyLayerTargets(beamTargets_);
+    }
+    for (BarLayer& b : barLayers_) {
+        b.drawnKey = -1;
+        destroyLayerTargets(b.targets);
+        if (!xr.createLayerSwapchain(colorFormat, kBarLayerW, kBarLayerH, b.sc) || !createLayerTargets(b.sc, b.targets)) {
+            xr.destroyLayerSwapchain(b.sc);
+            destroyLayerTargets(b.targets);
+        }
     }
     // Controller models layers (see modelSwapchains_). Each quad is its eye's
     // image plane; the image is kModelLayerSupersample x the eye buffer's
@@ -5279,6 +5289,13 @@ void VulkanRenderer::renderLayersAfter(XrContext& xr, const XrView* views, uint3
         int badge;
     };
     std::vector<Pending> copies;
+    struct BarPending {
+        int slot;
+        uint32_t imageIndex;
+        float aspect;    // layer width / height (world)
+        float progress;  // 0..1
+    };
+    std::vector<BarPending> bars;
     bool cursorPending = false;
     uint32_t cursorImage = 0;
 
@@ -5438,6 +5455,55 @@ void VulkanRenderer::renderLayersAfter(XrContext& xr, const XrView* views, uint3
         if (st == StereoMode::Mono) {
             cl.imageRect = cropRows({{0, 0}, {fullW, fullH}});
             out.push_back(cl);
+            // The slideshow progress bar: its own thin layer just under the picture, on the same plane
+            // or cylinder (same pose, moved down along the screen's own up axis).
+            BarLayer& B = barLayers_[slot];
+            const float prog = screenProgress_[slot];
+            if (prog >= 0.0f && pictureSlots_[slot] && B.sc.handle != XR_NULL_HANDLE &&
+                !B.targets.framebuffers.empty()) {
+                // The layer is the bar plus a transparent margin of (1 - kBarFill) / kBarFill of its half
+                // height on every side (for the compositor's filtering): wider than the picture by that
+                // margin, so the bar itself spans exactly the picture's width.
+                const float hhW = sh.halfH * kProgressBarHalfH / 0.9f;  // the bar's half height (world)
+                const float barH = 2.0f * hhW / kBarFill;              // the whole layer's height
+                const float marginW = hhW * (1.0f - kBarFill) / kBarFill;
+                const float layerHalfW = sh.halfW + marginW;
+                const float down = sh.halfH * (1.0f + (kProgressBarGap + kProgressBarHalfH) / 0.9f);
+                const float aspect = 2.0f * layerHalfW / barH;
+                const long long key = std::llround(std::clamp(prog, 0.0f, 1.0f) * kBarLayerW) +
+                                      (kBarLayerW + 1LL) * (std::llround(aspect * 8.0f) +
+                                                            (1LL << 20) * static_cast<long long>(themeAccentKey()));
+                bool show = B.drawnKey >= 0;  // an earlier image was released: it can be shown again
+                if (B.drawnKey != key) {
+                    uint32_t bi = 0;
+                    if (xr.acquireLayerImage(B.sc, bi)) {
+                        if (bi < B.targets.framebuffers.size()) {
+                            bars.push_back({slot, bi, aspect, std::clamp(prog, 0.0f, 1.0f)});
+                            B.drawnKey = key;
+                            show = true;
+                        } else {
+                            xr.releaseLayerImage(B.sc);
+                        }
+                    }
+                }
+                if (show) {
+                    CompositionLayer bl = cl;
+                    bl.swapchain = B.sc.handle;
+                    bl.width = 2.0f * layerHalfW;
+                    if (cl.cylinder) bl.centralAngle = 2.0f * layerHalfW / sh.bendR;
+                    Mat4 bm = multiply(frame, translation(Vec3{0.0f, -down, 0.0f}));
+                    if (cl.cylinder) {
+                        bm = multiply(bm, translation(Vec3{0.0f, 0.0f, sh.bendR}));
+                        bl.aspectRatio = aspect;
+                    }
+                    bl.height = barH;
+                    const Quat bq = quatFromMat(bm);
+                    bl.pose.orientation = {bq.x, bq.y, bq.z, bq.w};
+                    bl.pose.position = {bm.m[12], bm.m[13], bm.m[14]};
+                    bl.imageRect = {{0, 0}, {B.targets.width, B.targets.height}};
+                    out.push_back(bl);
+                }
+            }
         } else {
             for (int eye = 0; eye < 2; ++eye) {
                 const int half = ((eye == 0) != swapEyes_) ? 0 : 1;
@@ -5622,7 +5688,7 @@ void VulkanRenderer::renderLayersAfter(XrContext& xr, const XrView* views, uint3
         beamPending = true;
     }
 
-    if (copies.empty() && !cursorPending && !beamPending && !modelPending) {
+    if (copies.empty() && bars.empty() && !cursorPending && !beamPending && !modelPending) {
         if (!beams.empty()) {
             // (texture already drawn) fall through to submit the beam quads
         } else {
@@ -5643,6 +5709,10 @@ void VulkanRenderer::renderLayersAfter(XrContext& xr, const XrView* views, uint3
     beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     if (vkBeginCommandBuffer(commandBuffer_, &beginInfo) != VK_SUCCESS) {
         for (const Pending& p : copies) xr.releaseLayerImage(screenLayers_[p.slot].sc);
+        for (const BarPending& b : bars) {
+            xr.releaseLayerImage(barLayers_[b.slot].sc);
+            barLayers_[b.slot].drawnKey = -1;
+        }
         if (cursorPending) xr.releaseLayerImage(cursorSwapchain_);
         if (beamPending) xr.releaseLayerImage(beamSwapchain_);
         for (uint32_t e = 0; e < 2; ++e) {
@@ -5786,6 +5856,50 @@ void VulkanRenderer::renderLayersAfter(XrContext& xr, const XrView* views, uint3
         vkCmdEndRenderPass(commandBuffer_);
     }
     gpuTimerEnd(commandBuffer_, tsCursor);
+    // Progress bars: cleared to transparent, a faint track and the accent fill as capsules. The ortho keeps
+    // world proportions (the layer's aspect), so the round ends stay round; the transparent margin round
+    // the bar lets the compositor's filtering smooth its edges.
+    for (const BarPending& b : bars) {
+        const ViewTargets& bt = barLayers_[b.slot].targets;
+        VkClearValue clear{};
+        clear.color = {{0.0f, 0.0f, 0.0f, 0.0f}};
+        VkRenderPassBeginInfo rp{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+        rp.renderPass = uiLayerPass_;
+        rp.framebuffer = bt.framebuffers[b.imageIndex];
+        rp.renderArea = {{0, 0}, {static_cast<uint32_t>(bt.width), static_cast<uint32_t>(bt.height)}};
+        rp.clearValueCount = 1;
+        rp.pClearValues = &clear;
+        vkCmdBeginRenderPass(commandBuffer_, &rp, VK_SUBPASS_CONTENTS_INLINE);
+        VkViewport vp{0.0f, 0.0f, static_cast<float>(bt.width), static_cast<float>(bt.height), 0.0f, 1.0f};
+        vkCmdSetViewport(commandBuffer_, 0, 1, &vp);
+        VkRect2D sc = rp.renderArea;
+        vkCmdSetScissor(commandBuffer_, 0, 1, &sc);
+        vkCmdBindPipeline(commandBuffer_, VK_PIPELINE_BIND_POINT_GRAPHICS, uiPipelineLayer_);
+        const float a = std::max(b.aspect, 1.0f);
+        const Mat4 ortho = orthographicVulkan(-a, a, -1.0f, 1.0f);
+        const float hh = kBarFill;           // the bar's half height (the layer's is 1)
+        const float hw = a - (1.0f - hh);    // (the same margin at the ends: the layer is that much wider)
+        auto capsule = [&](float cx, float half, const float col[4]) {
+            UiPush push{};
+            std::memcpy(push.mvp, ortho.m, sizeof(push.mvp));
+            std::memcpy(push.color, col, sizeof(push.color));
+            push.params[0] = static_cast<float>(UiShape::RoundedBox);
+            push.params[1] = 1.0f;
+            push.rect[0] = cx;
+            push.rect[2] = half;
+            push.rect[3] = hh;
+            vkCmdPushConstants(commandBuffer_, uiPipelineLayout_,
+                               VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(UiPush), &push);
+            vkCmdDraw(commandBuffer_, 6, 1, 0, 0);
+        };
+        const float* ac = themeAccentColor();
+        const float track[4] = {1.0f, 1.0f, 1.0f, 0.16f};
+        const float fill[4] = {ac[0], ac[1], ac[2], 0.92f};
+        capsule(0.0f, hw, track);
+        const float w = hw * b.progress;
+        if (w > hh) capsule(-hw + w, w, fill);
+        vkCmdEndRenderPass(commandBuffer_);
+    }
     vkEndCommandBuffer(commandBuffer_);
     VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     submit.commandBufferCount = 1;
@@ -5795,6 +5909,10 @@ void VulkanRenderer::renderLayersAfter(XrContext& xr, const XrView* views, uint3
         viewFenceInFlight_[slotCb] = true;
     }
     for (const Pending& p : copies) xr.releaseLayerImage(screenLayers_[p.slot].sc);
+    for (const BarPending& b : bars) {
+        xr.releaseLayerImage(barLayers_[b.slot].sc);
+        if (!submitted) barLayers_[b.slot].drawnKey = -1;  // (not drawn: draw it again next frame)
+    }
     if (beamPending) xr.releaseLayerImage(beamSwapchain_);
     if (modelPending) {
         for (uint32_t e = 0; e < 2; ++e) {
@@ -7947,7 +8065,9 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                 // accent colour. Drawn here (not in the screen's layer) and in the screen's own space without
                 // its width stretch, so the round ends stay round on a portrait or a panorama.
                 const float prog = screenProgress_[slot];
-                if (prog >= 0.0f && pictureSlots_[slot] && webHere && uiPipeline_ != VK_NULL_HANDLE) {
+                const bool barLayer = screenLayerLive_[slot] && barLayers_[slot].sc.handle != XR_NULL_HANDLE &&
+                                      !barLayers_[slot].targets.framebuffers.empty();
+                if (prog >= 0.0f && pictureSlots_[slot] && webHere && !barLayer && uiPipeline_ != VK_NULL_HANDLE) {
                     const float ws = std::max(widthScale, 0.01f);
                     const Mat4 mvpBar = multiply(multiply(mvp, translation(Vec3{0.0f, 0.0f, 0.004f})),
                                                  scaling(Vec3{1.0f / ws, 1.0f, 1.0f / ws}));

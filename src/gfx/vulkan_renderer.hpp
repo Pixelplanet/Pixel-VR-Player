@@ -1365,6 +1365,17 @@ private:
     bool screenLayerLive_[kMaxVideoSlots] = {};   // eye passes skip these screens
     float letterbox_[kMaxVideoSlots] = {};        // setLetterbox()
     uint64_t frameSerial_[kMaxVideoSlots] = {};   // bumps with every new video / page frame
+    // The slideshow progress bar under a picture screen shown as a layer: its own small layer per screen
+    // (placed and bent like the screen's), so the compositor draws it as sharp as the screen. Redrawn only
+    // when the filled length (in texels) or the colour changes. The eye-pass drawing is the fallback.
+    static constexpr int kBarLayerW = 4096;  // (wide: the round ends stay crisp on a panorama)
+    static constexpr int kBarLayerH = 16;
+    struct BarLayer {
+        ViewSwapchain sc;
+        ViewTargets targets;
+        long long drawnKey = -1;
+    };
+    BarLayer barLayers_[kMaxVideoSlots];
     ViewSwapchain cursorSwapchain_;                // pointer cursor over layer screens
     ViewTargets cursorTargets_;
     // The laser beam as a thin billboard layer: the compositor depth-sorts
