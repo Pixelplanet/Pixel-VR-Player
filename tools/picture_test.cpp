@@ -2139,9 +2139,54 @@ static void testVault() {
     check(locked.error.find("secret") == std::string::npos, "the error text carries no name");
 }
 
+// --decode <out dir> <files...>: each file through the decoder as a picture screen (2560) and a card
+// thumbnail (320 x 180) would ask, with a PPM of each result to look at. Real-world files the generated
+// test set cannot make (a phone's HEIC, say). Exit 1 if any file fails.
+static void writePpm(const std::string& path, const std::vector<uint8_t>& rgba, int w, int h) {
+    std::ofstream f(path, std::ios::binary);
+    f << "P6\n" << w << " " << h << "\n255\n";
+    for (std::size_t i = 0; i + 3 < rgba.size(); i += 4) f.write(reinterpret_cast<const char*>(&rgba[i]), 3);
+}
+
+static int decodeFiles(int argc, char** argv) {
+    const std::string out = argv[2];
+    fs::create_directories(out);
+    int failed = 0;
+    for (int i = 3; i < argc; ++i) {
+        const std::string path = argv[i];
+        const std::string stem = fs::path(path).stem().string();
+        for (int pass = 0; pass < 2; ++pass) {
+            PictureDecodeOptions o;
+            o.nameHint = fs::path(path).filename().string();
+            if (pass == 0) {
+                o.maxDimension = 2560;
+            } else {
+                o.firstFrameOnly = true;
+                o.thumbWidth = 320;
+                o.thumbHeight = 180;
+            }
+            DecodedPicture d;
+            const auto t0 = std::chrono::steady_clock::now();
+            const bool ok = decodePicture(path, o, d);
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            if (!ok || d.frames.empty()) {
+                std::printf("FAIL  %s (%s): %s\n", stem.c_str(), pass == 0 ? "screen" : "thumb", d.error.c_str());
+                ++failed;
+                continue;
+            }
+            std::printf("OK    %-34s %-6s source %dx%d exif %d -> %dx%d, %.0f ms\n", stem.c_str(),
+                        pass == 0 ? "screen" : "thumb", d.sourceWidth, d.sourceHeight, d.exifOrientation, d.width,
+                        d.height, ms);
+            writePpm(out + "/" + stem + (pass == 0 ? ".ppm" : ".thumb.ppm"), d.frames[0].rgba, d.width, d.height);
+        }
+    }
+    return failed == 0 ? 0 : 1;
+}
+
 int main(int argc, char** argv) {
+    if (argc >= 4 && std::string(argv[1]) == "--decode") return decodeFiles(argc, argv);
     if (argc < 2) {
-        std::printf("usage: picture_test <scratch dir>\n");
+        std::printf("usage: picture_test <scratch dir> | picture_test --decode <out dir> <files...>\n");
         return 2;
     }
     g_dir = argv[1];
