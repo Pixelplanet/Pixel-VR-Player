@@ -7,6 +7,9 @@
 #ifdef PIXELVR_HAVE_MEDIA
 #include "app/clip_engine.hpp"
 #include "media/media_engine.hpp"
+#ifdef PIXELVR_ENABLE_DEPTH3D
+#include "media/depth3d.hpp"
+#endif
 #include "media/scrub_preview.hpp"
 #include "media/subtitle_sources.hpp"
 #endif
@@ -176,6 +179,16 @@ private:
     static constexpr float kManualFocusMaxDeg = 20.0f;
     void updateStereoShift();  // applies manualFocusDeg_ (only for a stereo 3D 180 / 360 video on slot 0)
     int64_t colorFormat_ = 0;
+#ifdef PIXELVR_ENABLE_DEPTH3D
+    bool depth3dEnabled_ = false;
+    float depth3dStrength_ = 1.0f;
+    std::string depth3dModelParam_;
+    std::chrono::steady_clock::time_point depth3dPerfAt_{};
+    uint64_t depth3dPerfCount_ = 0;
+    uint64_t depth3dPerfWarpCount_ = 0;
+    double depth3dPerfInferenceMs_ = 0.0;
+    double depth3dPerfWarpMs_ = 0.0;
+#endif
     // Menu nav stick auto-repeat: -1/+1 to step (initial press + hold), else 0.
     int navStep(float axisY, std::chrono::steady_clock::time_point now);
     int navStepX(float axisX, std::chrono::steady_clock::time_point now);
@@ -547,6 +560,11 @@ private:
         MediaEngine engine;
         VideoFrame frame;
         DrmVideoFrame drmFrame;
+#ifdef PIXELVR_ENABLE_DEPTH3D
+        std::unique_ptr<Depth3DWorker> depth3dWorker;
+        bool depth3dStereoApplied = false;
+        uint64_t depth3dLastSubmittedSerial = 0;
+#endif
 #endif
         bool open = false;
         bool opening = false;       // MediaEngine::open() is running on openThread

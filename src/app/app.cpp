@@ -204,7 +204,31 @@ float wrapAngle(float a) { return std::atan2(std::sin(a), std::cos(a)); }
 
 } // namespace
 
+#ifdef PIXELVR_ENABLE_DEPTH3D
+App::App() {
+    const char* enabled = std::getenv("PIXELVR_2D3D");
+    depth3dEnabled_ = enabled != nullptr && std::strcmp(enabled, "1") == 0;
+    if (!depth3dEnabled_) return;
+    const char* strength = std::getenv("PIXELVR_2D3D_STRENGTH");
+    if (strength != nullptr && *strength != '\0') {
+        char* end = nullptr;
+        const float parsed = std::strtof(strength, &end);
+        if (end != strength && *end == '\0' && std::isfinite(parsed))
+            depth3dStrength_ = std::clamp(parsed, 0.0f, 2.0f);
+    }
+    if (const char* model = std::getenv("PIXELVR_2D3D_MODEL"); model != nullptr && *model != '\0') {
+        depth3dModelParam_ = model;
+    } else {
+        const char* home = std::getenv("HOME");
+        depth3dModelParam_ = (fs::path(home != nullptr ? home : ".") /
+            ".local/share/pixelvr/depth3d/zipdepth-512x288.ncnn.param").string();
+    }
+    depth3dPerfAt_ = std::chrono::steady_clock::now();
+    PIXELVR_LOG_INFO("2D3D enabled: ZipDepth ncnn, model=%s, strength=%.2f", depth3dModelParam_.c_str(), depth3dStrength_);
+}
+#else
 App::App() = default;
+#endif
 
 App::~App() {
 #ifdef PIXELVR_HAVE_MEDIA
@@ -608,6 +632,10 @@ void App::loadMedia(const std::string& path, int slot, bool fromQueue) {
     if (!sameFile) {
         sc.projection = static_cast<int>(proj);
         sc.stereo = static_cast<int>(stereo);
+#ifdef PIXELVR_ENABLE_DEPTH3D
+        sc.depth3dStereoApplied = false;
+        sc.depth3dLastSubmittedSerial = 0;
+#endif
         if (slot == 0) {
             renderer_.setProjectionMode(proj);
             renderer_.setStereoMode(stereo);
@@ -660,8 +688,21 @@ void App::loadMedia(const std::string& path, int slot, bool fromQueue) {
     // decoder session is free again before it opens. (The clip session gives video loads the same
     // promise its next clip's worker would wait on.)
     const std::shared_future<void> previousClipClose = sc.clip.previousClose();
-    sc.openThread = std::thread([&sc, path, previousClipClose] {
+    const bool depth3dSoftwareDecode =
+#ifdef PIXELVR_ENABLE_DEPTH3D
+        depth3dEnabled_ && slot == 0
+            && proj == VulkanRenderer::ProjectionMode::Flat
+            && stereo == VulkanRenderer::StereoMode::Mono;
+#else
+        false;
+#endif
+    sc.openThread = std::thread([&sc, path, previousClipClose, depth3dSoftwareDecode] {
         if (previousClipClose.valid()) previousClipClose.wait_for(std::chrono::milliseconds(8000));
+#ifdef PIXELVR_ENABLE_DEPTH3D
+        if (depth3dSoftwareDecode) sc.engine.setSoftwareDecodeUpTo(1920LL * 1080LL);
+#else
+        (void)depth3dSoftwareDecode;
+#endif
         const bool ok = sc.engine.open(path);
         sc.openState.store(ok ? 1 : 2, std::memory_order_release);
         sc.openThreadDone.store(true, std::memory_order_release);
@@ -6426,6 +6467,45 @@ int App::run() {
             for (int slot = 0; slot < VulkanRenderer::kMaxVideoSlots; ++slot) {
                 ScreenState& sc = screens_[slot];
                 if (!sc.open || sc.web || sc.picture) continue;
+#ifdef PIXELVR_ENABLE_DEPTH3D
+                const bool depth3dEligible = depth3dEnabled_ && slot == 0 && sc.projection == 0 && sc.stereo == 0;
+                auto setDepthStereoMode = [&](bool enabled) {
+                    if (sc.depth3dStereoApplied == enabled) return;
+                    sc.depth3dStereoApplied = enabled;
+                    if (slot == 0) {
+                        renderer_.setStereoMode(enabled ? VulkanRenderer::StereoMode::SideBySide
+                                                        : rendererStereo(sc.stereo));
+                    } else {
+                        VulkanRenderer::ScreenPlacement pl = renderer_.screenPlacement(slot);
+                        pl.stereo = enabled ? VulkanRenderer::StereoMode::SideBySide : rendererStereo(sc.stereo);
+                        renderer_.setScreenPlacement(slot, pl);
+                    }
+                };
+                if (!depth3dEligible) setDepthStereoMode(false);
+                if (depth3dEligible && sc.depth3dWorker) {
+                    StereoImage result;
+                    if (sc.depth3dWorker->take(result)) {
+                        renderer_.updateVideoTexture(result.width, result.height, result.y.data(), result.uv.data(),
+                                                     result.colorspace, result.fullRange, slot);
+                        setDepthStereoMode(true);
+                        if (result.depthUpdated) ++depth3dPerfCount_;
+                        ++depth3dPerfWarpCount_;
+                        depth3dPerfInferenceMs_ += result.depthMs;
+                        depth3dPerfWarpMs_ += result.warpMs;
+                        const auto tNow = std::chrono::steady_clock::now();
+                        const double elapsed = std::chrono::duration<double>(tNow - depth3dPerfAt_).count();
+                        if (elapsed >= 5.0) {
+                            const double wn = std::max<uint64_t>(1, depth3dPerfWarpCount_);
+                            PIXELVR_LOG_INFO("PERF 2D3D depth=%.2f ms warp=%.2f ms depth_fps=%.2f",
+                                depth3dPerfInferenceMs_ / wn, depth3dPerfWarpMs_ / wn, depth3dPerfCount_ / elapsed);
+                            depth3dPerfAt_ = tNow;
+                            depth3dPerfCount_ = 0;
+                            depth3dPerfWarpCount_ = 0;
+                            depth3dPerfInferenceMs_ = depth3dPerfWarpMs_ = 0.0;
+                        }
+                    }
+                }
+#endif
                 if (sc.engine.needsFrameRelease()) {
                     renderer_.releaseVideoFrame(slot, true);  // seeking: keep the picture up
                     sc.engine.confirmFrameRelease();
@@ -6436,9 +6516,42 @@ int App::run() {
                         renderer_.updateVideoDmabuf(sc.drmFrame, slot);
                     }
                 } else if (sc.engine.latestFrame(sc.frame)) {
+#ifdef PIXELVR_ENABLE_DEPTH3D
+                    const bool eligibleFrame = depth3dEligible && sc.frame.width <= 1920 && sc.frame.height <= 1080
+                        && sc.frame.width > 1 && sc.frame.height > 1
+                        && (sc.frame.width & 1) == 0 && (sc.frame.height & 1) == 0;
+                    if (eligibleFrame) {
+                        if (!sc.depth3dWorker)
+                            sc.depth3dWorker = std::make_unique<Depth3DWorker>(depth3dModelParam_, depth3dStrength_);
+                    }
+                    if (eligibleFrame && sc.depth3dWorker && sc.depth3dWorker->modelReady()) {
+                        if (!sc.depth3dStereoApplied) {
+                            renderer_.updateVideoTexture(sc.frame.width, sc.frame.height,
+                                sc.frame.y.data(), sc.frame.uv.data(), sc.frame.colorspace, sc.frame.fullRange, slot);
+                        }
+                        if (sc.frame.serial != sc.depth3dLastSubmittedSerial) {
+                            Nv12Frame input;
+                            input.width = sc.frame.width;
+                            input.height = sc.frame.height;
+                            input.y = std::move(sc.frame.y);
+                            input.uv = std::move(sc.frame.uv);
+                            input.colorspace = sc.frame.colorspace;
+                            input.fullRange = sc.frame.fullRange;
+                            input.pts = sc.frame.pts;
+                            input.serial = sc.frame.serial;
+                            if (sc.depth3dWorker->submit(std::move(input)))
+                                sc.depth3dLastSubmittedSerial = sc.frame.serial;
+                        }
+                    } else {
+                        setDepthStereoMode(false);
+                        renderer_.updateVideoTexture(sc.frame.width, sc.frame.height,
+                            sc.frame.y.data(), sc.frame.uv.data(), sc.frame.colorspace, sc.frame.fullRange, slot);
+                    }
+#else
                     renderer_.updateVideoTexture(sc.frame.width, sc.frame.height,
                                                  sc.frame.y.data(), sc.frame.uv.data(),
                                                  sc.frame.colorspace, sc.frame.fullRange, slot);
+#endif
                 }
             }
             frameFeedMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - feedT0).count();

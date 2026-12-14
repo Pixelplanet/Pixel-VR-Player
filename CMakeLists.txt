@@ -10,7 +10,11 @@ project(PixelVRPlayer
 # ---------------------------------------------------------------------------
 option(PIXELVR_ENABLE_MEDIA "Build the FFmpeg-based media engine" ON)
 option(PIXELVR_ENABLE_VALIDATION "Enable Vulkan validation layers in debug" ON)
-option(PIXELVR_ENABLE_DEPTH3D "Build the experimental CPU depth-to-stereo prototype" OFF)
+option(PIXELVR_ENABLE_DEPTH3D "Build ZipDepth/ncnn 2D-to-3D playback support" OFF)
+set(PIXELVR_DEPTH3D_NCNN_TAG "20261020" CACHE STRING "ncnn release used by the depth3d feature")
+if(PIXELVR_ENABLE_DEPTH3D AND NOT PIXELVR_ENABLE_MEDIA)
+    message(FATAL_ERROR "PIXELVR_ENABLE_DEPTH3D requires PIXELVR_ENABLE_MEDIA")
+endif()
 set(PIXELVR_OPENXR_TAG "release-1.1.63" CACHE STRING
     "Git tag of KhronosGroup/OpenXR-SDK to fetch (adjust if unavailable)")
 
@@ -164,8 +168,34 @@ add_library(pixelvr_core STATIC
     src/app/app.cpp)
 
 if(PIXELVR_ENABLE_DEPTH3D)
+    find_package(ncnn CONFIG QUIET)
+    if(NOT TARGET ncnn)
+        set(NCNN_VULKAN ON CACHE BOOL "" FORCE)
+        set(NCNN_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
+        set(NCNN_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+        set(NCNN_BUILD_BENCHMARK OFF CACHE BOOL "" FORCE)
+        set(NCNN_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+        set(NCNN_INSTALL_SDK OFF CACHE BOOL "" FORCE)
+        FetchContent_Declare(ncnn
+            GIT_REPOSITORY https://github.com/Tencent/ncnn.git
+            GIT_TAG ${PIXELVR_DEPTH3D_NCNN_TAG}
+            GIT_SHALLOW TRUE
+            GIT_SUBMODULES glslang
+            GIT_SUBMODULES_RECURSE TRUE)
+        FetchContent_MakeAvailable(ncnn)
+    endif()
     target_sources(pixelvr_core PRIVATE src/media/depth3d.cpp)
-    target_compile_definitions(pixelvr_core PUBLIC PIXELVR_ENABLE_DEPTH3D=1)
+    target_compile_definitions(pixelvr_core PUBLIC PIXELVR_ENABLE_DEPTH3D=1 PIXELVR_HAVE_NCNN_DEPTH=1)
+    find_package(OpenMP QUIET)
+    if(OpenMP_CXX_FOUND)
+        target_link_libraries(pixelvr_core PUBLIC OpenMP::OpenMP_CXX)
+    endif()
+    if(NCNN_VULKAN)
+        target_compile_definitions(pixelvr_core PUBLIC NCNN_VULKAN=1)
+    else()
+        target_compile_definitions(pixelvr_core PUBLIC NCNN_VULKAN=0)
+    endif()
+    target_link_libraries(pixelvr_core PUBLIC ncnn)
 endif()
 
 target_include_directories(pixelvr_core PUBLIC
@@ -369,8 +399,8 @@ endif()
 option(PIXELVR_BUILD_TOOLS "Build development tools (tools/remote_fs_test)" OFF)
 if(PIXELVR_BUILD_TOOLS)
     if(PIXELVR_ENABLE_DEPTH3D)
-        add_executable(depth3d_test tools/depth3d_test.cpp src/media/depth3d.cpp)
-        target_include_directories(depth3d_test PRIVATE src)
+        add_executable(depth3d_test tools/depth3d_test.cpp)
+        target_link_libraries(depth3d_test PRIVATE pixelvr_core)
     endif()
     add_executable(remote_fs_test tools/remote_fs_test.cpp)
     target_link_libraries(remote_fs_test PRIVATE pixelvr_core)
