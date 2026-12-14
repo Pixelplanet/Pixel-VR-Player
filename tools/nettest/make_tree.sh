@@ -185,6 +185,22 @@ cp "$MEDIA/pic.gif" "Pictures/loop.gif"
 cp "$MEDIA/pic.webm" "Pictures/clip.webm"
 when "Pictures" "2017-02-01 09:00:00"
 when "No Cues" "2017-01-02 09:00:00"
+
+# "Music": 3 small 2 s tagged tracks (MP3, FLAC, OGG) plus a broken .mp3 for remote tag-probing tests.
+mkdir -p "Music"
+if [[ ! -s "$MEDIA/track1.mp3" ]]; then
+  ffmpeg -v error -y -f lavfi -i "sine=frequency=440:duration=2" -c:a libmp3lame -b:a 64k \
+    -metadata title="Track One" -metadata artist="Share Artist" -metadata album="Share Album" "$MEDIA/track1.mp3"
+  ffmpeg -v error -y -f lavfi -i "sine=frequency=523:duration=2" -c:a flac \
+    -metadata title="Track Two" -metadata artist="Share Artist" -metadata album="Share Album" "$MEDIA/track2.flac"
+  ffmpeg -v error -y -f lavfi -i "sine=frequency=659:duration=2" -c:a libvorbis -q:a 1 \
+    -metadata title="Track Three" -metadata artist="Share Artist" -metadata album="Share Album" "$MEDIA/track3.ogg"
+fi
+cp "$MEDIA/track1.mp3" "Music/01 track.mp3"
+cp "$MEDIA/track2.flac" "Music/02 track.flac"
+cp "$MEDIA/track3.ogg" "Music/03 track.ogg"
+printf 'not an audio file\n' > "Music/broken.mp3"
+when "Music" "2017-02-05 09:00:00"
 # Folder cards' mosaics: two and three members (the 2x1 and 3-cell layouts; the folder-card test derives
 # what it expects from here).
 mkdir -p "Mosaic Two" "Mosaic Three"

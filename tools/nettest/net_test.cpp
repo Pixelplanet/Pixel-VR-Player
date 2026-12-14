@@ -14,8 +14,10 @@
 // keepSessionLogin / dropSessionLogin), Browser::poll() is driven in a loop, a folder is entered with
 // activate(). HOME points at a scratch folder: nothing of a real user's configuration is read or written.
 #include "app/folder_media.hpp"
+#include "app/music_queue.hpp"
 #include "app/picture_orientation.hpp"
 #include "app/picture_orientation_writer.hpp"
+#include "media/cover_art.hpp"
 #include "media/jpeg_orientation.hpp"
 #include "media/media_engine.hpp"
 #include "media/picture_decoder.hpp"
@@ -4005,6 +4007,58 @@ void movieFolderTests(const Target& t) {
     }
 }
 
+void musicTests(const Target& t) {
+    const std::string tag = "music/" + t.id + ": ";
+    Browser b;
+    const std::vector<Browser::Entry> rows = videoRows(b, t.base + "/Music");
+    if (!check(rows.size() == 4, tag + "the Music folder lists 3 tracks and broken.mp3", std::to_string(rows.size()))) return;
+    const Browser::Entry* e1 = findRow(rows, "01 track.mp3");
+    const Browser::Entry* e2 = findRow(rows, "02 track.flac");
+    const Browser::Entry* e3 = findRow(rows, "03 track.ogg");
+    const Browser::Entry* eb = findRow(rows, "broken.mp3");
+    if (!check(e1 && e2 && e3 && eb, tag + "all 4 Music entries found")) return;
+
+    struct Want { const Browser::Entry* e; const char* title; };
+    const Want wants[] = {{e1, "Track One"}, {e2, "Track Two"}, {e3, "Track Three"}};
+    for (const Want& w : wants) {
+        AudioTags tags;
+        const bool ok = probeRemoteAudioTags(w.e->path, tags);
+        check(ok && tags.title == w.title && tags.artist == "Share Artist" && tags.album == "Share Album" &&
+                  tags.duration > 1.5 && tags.duration < 2.5,
+              tag + "probeRemoteAudioTags reads " + w.e->label);
+    }
+    {
+        AudioTags bad;
+        check(!probeRemoteAudioTags(eb->path, bad), tag + "probeRemoteAudioTags fails cleanly on broken.mp3");
+    }
+    {
+        MusicQueue q;
+        q.set({e1->path, e2->path, e3->path}, 1);
+        const auto t0 = Clock::now();
+        while (since(t0) < 10.0) {
+            if (q.track(0).probed && q.track(1).probed && q.track(2).probed) break;
+            nap(20);
+        }
+        check(q.track(0).title == "Track One" && q.track(1).title == "Track Two" && q.track(2).title == "Track Three" &&
+                  q.track(1).artist == "Share Artist" && q.totalDuration() > 4.5,
+              tag + "MusicQueue probes all 3 share tracks in background");
+    }
+    {
+        netplay::streamOpened();
+        netplay::waitBegin();
+        AudioTags skipped;
+        bool interrupted = false;
+        const bool ok = probeRemoteAudioTags(e1->path, skipped, [] { return netplay::busy(); }, &interrupted);
+        netplay::waitEnd();
+        netplay::streamClosed();
+        AudioTags resumed;
+        bool interruptedAfter = false;
+        const bool okAfter = probeRemoteAudioTags(e1->path, resumed, [] { return netplay::busy(); }, &interruptedAfter);
+        check(!ok && interrupted && okAfter && !interruptedAfter && resumed.title == "Track One",
+              tag + "probeRemoteAudioTags yields when netplay::busy() and succeeds once idle");
+    }
+}
+
 void pictureTests(const Target& t) {
     const std::string tag = "pictures/" + t.id + ": ";
     Browser b;
@@ -4629,7 +4683,7 @@ int main(int argc, char** argv) {
     std::string confFile;
     bool probe = false;
     bool vaultChild = false;  // --vault-thumbs: the vault-share thumbnail checks (run as a child)
-    std::set<std::string> only;  // --only login,list,sort,play,download,robust,thumbs,pictures,movies,turn,links,delete,logs
+    std::set<std::string> only;  // --only login,list,sort,play,download,robust,thumbs,pictures,music,movies,turn,links,delete,logs
     std::set<std::string> targets;  // --targets smb-guest,smb-secure,smb-locked,sftp,dav (default: all)
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--conf") && i + 1 < argc) confFile = argv[++i];
@@ -4645,7 +4699,7 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(argv[i], "--probe")) probe = true;
         else if (!std::strcmp(argv[i], "--vault-thumbs")) vaultChild = true;
         else {
-            std::fprintf(stderr, "usage: net_test [--conf <file>] [--only login,list,sort,play,download,robust,thumbs,pictures,movies,turn,links,delete,logs] [--probe]\n");
+            std::fprintf(stderr, "usage: net_test [--conf <file>] [--only login,list,sort,play,download,robust,thumbs,pictures,music,movies,turn,links,delete,logs] [--probe]\n");
             return 100;
         }
     }
@@ -4788,6 +4842,9 @@ int main(int argc, char** argv) {
     });
     section("pictures", "pictures on shares", [&] {
         for (const char* id : five) pictureTests(target(id));
+    });
+    section("music", "music tag probing on shares", [&] {
+        for (const char* id : four) musicTests(target(id));
     });
     section("movies", "Play Folder: movie folders on shares", [&] {
         for (const char* id : five) movieFolderTests(target(id));
