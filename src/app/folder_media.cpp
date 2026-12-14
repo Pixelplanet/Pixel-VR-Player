@@ -3,6 +3,9 @@
 #include "app/vault_crypto.hpp"
 #include "app/vault_manager.hpp"
 #include "net/remote_fs.hpp"
+#ifdef PIXELVR_HAVE_MEDIA
+#include "media/media_engine.hpp"
+#endif
 #include "util/media_files.hpp"
 #include "util/vr_names.hpp"
 
@@ -52,7 +55,25 @@ std::string trimTrailingSlash(std::string s) {
     return s;
 }
 
+// The last part of a path ("/a/b/" -> "b").
+std::string lastComponent(const std::string& p) {
+    const std::string t = trimTrailingSlash(p);
+    const std::size_t s = t.find_last_of('/');
+    return s == std::string::npos ? t : t.substr(s + 1);
+}
+
 }  // namespace
+
+std::string folderParentOf(const std::string& path) {
+    const std::string parent = parentFolderOf(trimTrailingSlash(path));
+    // Never above a server: "smb://srv" has no parent folder ("smb:/" is not a place).
+    if (parent.size() >= 2 && parent.back() == '/' && parent[parent.size() - 2] == ':') return {};
+    return parent;
+}
+
+std::string joinFolderPath(const std::string& base, const std::string& name) {
+    return trimTrailingSlash(base) + "/" + name;
+}
 
 void sortFolderMediaEntries(std::vector<FolderMediaEntry>& entries, int sortMode, bool sortReversed) {
     const int mode = ((sortMode % 3) + 3) % 3;
@@ -80,7 +101,8 @@ FolderPlayGroups folderPlayGroups(std::vector<FolderMediaEntry> entries, int sor
     return out;
 }
 
-bool scanLocalFolderMedia(const std::string& dir, std::vector<FolderMediaEntry>& out, std::string& err) {
+bool scanLocalFolderMedia(const std::string& dir, std::vector<FolderMediaEntry>& out, std::string& err,
+                          bool withDirs, const std::function<bool()>& cancelled) {
     out.clear();
     err.clear();
     if (dir.empty()) return false;
@@ -93,13 +115,29 @@ bool scanLocalFolderMedia(const std::string& dir, std::vector<FolderMediaEntry>&
     }
     const std::string incoming = VaultManager::instance().incomingDir();
     for (; !ec && it != std::filesystem::directory_iterator(); it.increment(ec)) {
+        if (cancelled && cancelled()) {
+            out.clear();
+            err = "cancelled";
+            return false;
+        }
         const std::string name = it->path().filename().string();
         if (name.empty() || name[0] == '.') continue;
         std::error_code fec;
-        if (!it->is_regular_file(fec)) continue;
         FolderMediaEntry e;
         e.path = it->path().string();
         if (!incoming.empty() && e.path.rfind(incoming, 0) == 0) continue;  // (downloads still arriving)
+        if (withDirs && it->is_directory(fec)) {
+            // A subfolder keeps its plain name even in the vault (only file names are encrypted).
+            e.name = name;
+            e.dir = true;
+            const auto dwt = it->last_write_time(fec);
+            if (!fec) e.mtime = std::chrono::duration_cast<std::chrono::seconds>(dwt.time_since_epoch()).count();
+            out.push_back(std::move(e));
+            if (out.size() >= 5000) break;
+            continue;
+        }
+        fec.clear();
+        if (!it->is_regular_file(fec)) continue;
         if (vaultcrypto::hasExtension(name)) {
             // A vault item: its real name lives inside it, and only while the vault is unlocked.
             if (!vaultcrypto::hasKey()) continue;
@@ -120,6 +158,298 @@ bool scanLocalFolderMedia(const std::string& dir, std::vector<FolderMediaEntry>&
     }
     return true;
 }
+
+bool movieFolderVideo(const std::vector<FolderMediaEntry>& files, FolderMediaEntry& movie) {
+    int videos = 0, pictures = 0;
+    const FolderMediaEntry* found = nullptr;
+    for (const FolderMediaEntry& e : files) {
+        if (e.dir || e.name.empty() || e.name[0] == '.') continue;  // (Subs/, Extras/ and hidden files say nothing)
+        if (isWebClipFile(e.name)) return false;  // a .webm is a slideshow clip: an ordinary folder
+        if (isVideoFile(e.name)) {
+            if (vrNameIsImmersive(e.name)) return false;  // (a 180 / 360 video plays alone)
+            if (++videos > 1) return false;
+            found = &e;
+        } else if (isPictureFile(e.name)) {
+            if (++pictures > 4) return false;  // (a poster, fanart, a cover: not a folder of pictures)
+        }
+    }
+    if (found == nullptr) return false;
+    movie = *found;
+    return true;
+}
+
+MoviePlaylist resolveMoviePlaylist(const std::vector<FolderMediaEntry>& rows, const std::string& priorityDir,
+                                   const FolderLister& lister, const MovieLimits& limits,
+                                   const std::function<bool()>& cancelled) {
+    MoviePlaylist out;
+    const std::string prio = trimTrailingSlash(priorityDir);
+    struct Slot {
+        const FolderMediaEntry* row = nullptr;
+        bool found = false;
+        MovieItem item;
+    };
+    std::vector<Slot> slots(rows.size());
+    for (std::size_t i = 0; i < rows.size(); ++i) slots[i].row = &rows[i];
+    const auto isCancelled = [&] { return cancelled && cancelled(); };
+    const auto lookInto = [&](Slot& sl) {
+        ++out.dirsLooked;
+        std::vector<FolderMediaEntry> files;
+        std::string err;
+        if (!lister(sl.row->path, files, err)) return;  // (cannot be read: not a movie folder)
+        FolderMediaEntry movie;
+        if (!movieFolderVideo(files, movie)) return;
+        sl.found = true;
+        sl.item.path = movie.path;
+        sl.item.dir = trimTrailingSlash(sl.row->path);
+        sl.item.size = movie.size;
+        sl.item.mtime = movie.mtime;
+        sl.item.dirMtime = sl.row->mtime;
+        ++out.movieFolders;
+    };
+    const auto isCandidate = [](const FolderMediaEntry& r) {
+        return r.dir && !r.path.empty() && !r.name.empty() && r.name[0] != '.';
+    };
+    const bool hasDeadline = limits.deadline.time_since_epoch().count() != 0;
+    // The folder the user chose first (the cap and the deadline never leave it out) ...
+    if (!prio.empty()) {
+        for (Slot& sl : slots) {
+            if (isCandidate(*sl.row) && trimTrailingSlash(sl.row->path) == prio) {
+                if (!isCancelled()) lookInto(sl);
+                break;
+            }
+        }
+    }
+    // ... then the others in the order they are shown.
+    for (Slot& sl : slots) {
+        if (!isCandidate(*sl.row)) continue;
+        if (!prio.empty() && trimTrailingSlash(sl.row->path) == prio) continue;
+        if (out.cancelled || isCancelled()) {
+            out.cancelled = true;
+            ++out.dirsSkipped;
+            continue;
+        }
+        if (out.dirsLooked >= limits.maxDirs || (hasDeadline && std::chrono::steady_clock::now() >= limits.deadline)) {
+            ++out.dirsSkipped;
+            continue;
+        }
+        lookInto(sl);
+    }
+    if (isCancelled()) out.cancelled = true;
+    for (Slot& sl : slots) {
+        if (sl.row->dir) {
+            if (sl.found) out.items.push_back(std::move(sl.item));
+        } else {
+            MovieItem it;
+            it.path = sl.row->path;
+            it.size = sl.row->size;
+            it.mtime = sl.row->mtime;
+            out.items.push_back(std::move(it));
+        }
+    }
+    return out;
+}
+
+void orderMovieItemsLikeBrowser(std::vector<MovieItem>& items, int sortMode, bool sortReversed, bool dirSizes) {
+    const int mode = ((sortMode % 3) + 3) % 3;
+    const bool rev = sortReversed;
+    std::vector<std::size_t> at;  // the movie folders' slots
+    std::vector<MovieItem> dirs;
+    for (std::size_t i = 0; i < items.size(); ++i) {
+        if (items[i].dir.empty()) continue;
+        at.push_back(i);
+        dirs.push_back(items[i]);
+    }
+    // (Browser's order for folders: the shown label "name/" is the key in Name and the tie-break.)
+    std::stable_sort(dirs.begin(), dirs.end(), [mode, rev, dirSizes](const MovieItem& a, const MovieItem& b) {
+        if (mode == 1 && a.dirMtime != b.dirMtime) return rev ? a.dirMtime < b.dirMtime : a.dirMtime > b.dirMtime;
+        if (mode == 2 && dirSizes && a.size != b.size) return rev ? a.size < b.size : a.size > b.size;
+        const std::string la = lastComponent(a.dir) + "/", lb = lastComponent(b.dir) + "/";
+        if (mode == 0 && rev) return lb < la;
+        return la < lb;
+    });
+    for (std::size_t k = 0; k < at.size(); ++k) items[at[k]] = std::move(dirs[k]);
+}
+
+namespace {
+
+bool isFlatCardVideo(const std::string& name) {
+    return isVideoFile(name) && !isWebClipFile(name) && !vrNameIsImmersive(name);
+}
+
+void keepRowsForPlaylist(const std::vector<FolderMediaEntry>& in, bool flatOnly, std::vector<FolderMediaEntry>& out) {
+    for (const FolderMediaEntry& r : in) {
+        if (r.dir) out.push_back(r);
+        else if (flatOnly ? isFlatCardVideo(r.name) : isVideoFile(r.name)) out.push_back(r);
+    }
+}
+
+// The folders in the order the browser would show them, as far as a listing tells: the name (Name,
+// reversed when asked) or the date (Date). A folder's size is not known before it is looked into, so
+// Largest falls back to the name. Used before the looking, so a cap or the deadline leaves out the folders
+// the browser would show last, not the ones that come last in the alphabet.
+void sortFolderRowsForLooking(std::vector<FolderMediaEntry>& dirs, int sortMode, bool sortReversed) {
+    const int mode = ((sortMode % 3) + 3) % 3;
+    const bool rev = sortReversed;
+    std::stable_sort(dirs.begin(), dirs.end(), [mode, rev](const FolderMediaEntry& a, const FolderMediaEntry& b) {
+        if (mode == 1 && a.mtime != b.mtime) return rev ? a.mtime < b.mtime : a.mtime > b.mtime;
+        const std::string la = a.name + "/", lb = b.name + "/";
+        if (mode == 0 && rev) return lb < la;
+        return la < lb;
+    });
+}
+
+}  // namespace
+
+PlayFolderPlan planPlayFolder(const PlayFolderRequest& req, const FolderLister& lister,
+                              const std::function<bool()>& cancelled) {
+    PlayFolderPlan plan;
+    const auto isCancelled = [&] { return cancelled && cancelled(); };
+    const auto noteKey = [&plan](const std::string& path, long long size, long long mtime) {
+        FolderMediaEntry k;
+        k.path = path;
+        k.size = size;
+        k.mtime = mtime;
+        plan.keys.push_back(std::move(k));
+    };
+    const auto takeResult = [&](MoviePlaylist& mp, std::vector<std::string>& videos) {
+        for (const MovieItem& it : mp.items) {
+            videos.push_back(it.path);
+            noteKey(it.path, it.size, it.mtime);
+        }
+        plan.dirsLooked = mp.dirsLooked;
+        plan.dirsSkipped = mp.dirsSkipped;
+        plan.movieFolders = mp.movieFolders;
+    };
+    // (The browser's folder cards have a size only on the disk, outside the vault: see orderMovieItemsLikeBrowser.)
+    const bool dirSizes = !req.dir.empty() && !isRemotePath(req.dir) && !VaultManager::isPrivatePath(req.dir);
+
+    if (!req.dir.empty()) {
+        std::vector<FolderMediaEntry> own;
+        std::string err;
+        if (!lister(req.dir, own, err)) {
+            plan.ok = false;
+            plan.cancelled = isCancelled();
+            return plan;
+        }
+        if (isCancelled()) {
+            plan.cancelled = true;
+            return plan;
+        }
+        FolderMediaEntry movie;
+        if (movieFolderVideo(own, movie)) {
+            // A movie folder: the playlist of the folder it lies in, from this movie.
+            std::vector<FolderMediaEntry> rows;
+            if (req.haveRows) {
+                keepRowsForPlaylist(req.rows, true, rows);
+            } else {
+                std::vector<FolderMediaEntry> listed;
+                std::string perr;
+                const std::string parent = folderParentOf(req.dir);
+                if (!parent.empty() && lister(parent, listed, perr)) {
+                    std::vector<FolderMediaEntry> dirs, files;
+                    keepRowsForPlaylist(listed, true, dirs);  // (dirs and flat videos, still mixed)
+                    std::vector<FolderMediaEntry> onlyDirs;
+                    for (FolderMediaEntry& r : dirs) (r.dir ? onlyDirs : files).push_back(std::move(r));
+                    sortFolderRowsForLooking(onlyDirs, req.sortMode, req.sortRev);  // (the final order comes below)
+                    sortFolderMediaEntries(files, req.sortMode, req.sortRev);
+                    rows = std::move(onlyDirs);
+                    rows.insert(rows.end(), files.begin(), files.end());
+                }
+            }
+            const std::string chosen = trimTrailingSlash(req.dir);
+            bool listedRow = false;
+            for (const FolderMediaEntry& r : rows) listedRow = listedRow || (r.dir && trimTrailingSlash(r.path) == chosen);
+            if (!listedRow) {  // (not among the rows: it still plays)
+                FolderMediaEntry self;
+                self.path = chosen;
+                self.name = lastComponent(chosen);
+                self.dir = true;
+                rows.insert(rows.begin(), std::move(self));
+            }
+            const FolderLister withOwn = [&](const std::string& d, std::vector<FolderMediaEntry>& o, std::string& e) {
+                if (trimTrailingSlash(d) == chosen) {  // (already read: not asked again)
+                    o = own;
+                    return true;
+                }
+                return lister(d, o, e);
+            };
+            MoviePlaylist mp = resolveMoviePlaylist(rows, req.dir, withOwn, req.limits, cancelled);
+            if (mp.cancelled) {
+                plan.cancelled = true;
+                return plan;
+            }
+            if (!req.haveRows) orderMovieItemsLikeBrowser(mp.items, req.sortMode, req.sortRev, dirSizes);
+            takeResult(mp, plan.groups.videos);
+            plan.start = movie.path;
+            return plan;
+        }
+        // An ordinary folder: its own pictures and videos as ever, and the movie of each movie folder in it.
+        std::vector<FolderMediaEntry> files, dirs;
+        for (FolderMediaEntry& e : own) (e.dir ? dirs : files).push_back(std::move(e));
+        for (const FolderMediaEntry& f : files) noteKey(f.path, f.size, f.mtime);
+        plan.groups = folderPlayGroups(std::move(files), req.sortMode, req.sortRev);
+        sortFolderRowsForLooking(dirs, req.sortMode, req.sortRev);
+        MoviePlaylist mp = resolveMoviePlaylist(dirs, std::string(), lister, req.limits, cancelled);
+        if (mp.cancelled) {
+            plan.cancelled = true;
+            return plan;
+        }
+        orderMovieItemsLikeBrowser(mp.items, req.sortMode, req.sortRev, dirSizes);  // (the browser shows the parent, not this)
+        std::vector<std::string> videos;
+        takeResult(mp, videos);
+        videos.insert(videos.end(), plan.groups.videos.begin(), plan.groups.videos.end());
+        plan.groups.videos = std::move(videos);
+        return plan;
+    }
+
+    // A video file of the folder the browser shows: that folder's rows, movie folders included.
+    if (req.file.empty() || !req.haveRows) {
+        plan.ok = false;
+        return plan;
+    }
+    std::vector<FolderMediaEntry> rows;
+    keepRowsForPlaylist(req.rows, false, rows);
+    MoviePlaylist mp = resolveMoviePlaylist(rows, std::string(), lister, req.limits, cancelled);
+    if (mp.cancelled) {
+        plan.cancelled = true;
+        return plan;
+    }
+    takeResult(mp, plan.groups.videos);
+    plan.start = req.file;
+    return plan;
+}
+
+#ifdef PIXELVR_HAVE_MEDIA
+FolderLister makeFolderLister(RemoteFolderLister& remote, const std::function<bool()>& jobCancelled,
+                              std::chrono::steady_clock::time_point giveUpAt) {
+    const bool hasGiveUp = giveUpAt.time_since_epoch().count() != 0;
+    // A listing stops when the job is cancelled or, with a hard stop, when that time has passed.
+    const std::function<bool()> cancelled = [jobCancelled, hasGiveUp, giveUpAt] {
+        return (jobCancelled && jobCancelled()) || (hasGiveUp && std::chrono::steady_clock::now() >= giveUpAt);
+    };
+    return [&remote, cancelled](const std::string& dir, std::vector<FolderMediaEntry>& out, std::string& err) {
+        out.clear();
+        if (VaultManager::isPrivatePath(dir) && !VaultManager::instance().isUnlocked()) {
+            err = "locked";
+            return false;
+        }
+        if (!isRemotePath(dir)) return scanLocalFolderMedia(dir, out, err, true, cancelled);
+        std::vector<RemoteEntry> rows;
+        if (!remote.list(dir, rows, err, cancelled)) return false;
+        for (const RemoteEntry& r : rows) {
+            if (r.name.empty() || r.name[0] == '.' || r.hidden) continue;
+            FolderMediaEntry e;
+            e.path = joinFolderPath(dir, r.name);
+            e.name = r.name;
+            e.size = static_cast<long long>(r.size);
+            e.mtime = r.mtime;
+            e.dir = r.dir;
+            out.push_back(std::move(e));
+        }
+        return true;
+    };
+}
+#endif
 
 bool matchesFolderMediaKind(FolderMediaKind kind, const std::string& name) {
     switch (kind) {

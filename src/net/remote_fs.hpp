@@ -80,7 +80,10 @@ inline bool isRemotePermissionError(const std::string& err) { return err == kRem
 // is then only kept in memory, see sshConnect).
 void remoteForgetHostKey(const std::string& host, int port);
 
-bool remoteList(const std::string& uri, std::vector<RemoteEntry>& out, std::string& err);
+// `cancelled` (optional): asked between entries (SFTP) and about once a second while a WebDAV request
+// waits for the server; true ends the listing, which then fails with err "cancelled".
+bool remoteList(const std::string& uri, std::vector<RemoteEntry>& out, std::string& err,
+                const std::function<bool()>& cancelled = {});
 // `smallReads`: a reader that takes a few small pieces (thumbnails: a header and one picture) asks the
 // server for small amounts after each jump instead of the big read-ahead playback and downloads want.
 // `cancelled` (small readers, optional): asked while a WebDAV request waits for the server (about once a

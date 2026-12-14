@@ -1969,13 +1969,17 @@ void App::musicNext(int slot) {
 
 void App::noteFolderVideos(int slot, const std::string& path) {
     ScreenState& sc = screens_[slot];
+    // The file a "Play Folder" was chosen on starts its own list. (An old list that happens to hold the
+    // file must not stay: Play Folder on a movie after Play Folder on its movie folder's card would
+    // otherwise keep playing just that one movie.)
+    const bool playFolderStart = !pendingPlayFolderPath_.empty() && path == pendingPlayFolderPath_;
     // A step to the next video of the list keeps the list.
-    if (std::find(sc.folderVideos.begin(), sc.folderVideos.end(), path) != sc.folderVideos.end()) return;
+    if (keepFolderVideoList(sc.folderVideos, path, pendingPlayFolderPath_)) return;
     sc.folderVideos.clear();
     if (path.empty() || isHttpUrl(path) || path == kWebPath || plexLoading_ || sc.webSuspended) return;
-    // Play Folder on a folder card listed that folder on a worker (its videos can be a share's, which
-    // the browser is not showing): that very list is the playlist.
-    if (!pendingPlayFolderList_.empty() && path == pendingPlayFolderPath_) {
+    // Play Folder listed the folder on a worker (a folder card, or a folder with movie folders; its
+    // videos can be a share's, which the browser is not showing): that very list is the playlist.
+    if (playFolderStart && !pendingPlayFolderList_.empty()) {
         sc.folderVideos = pendingPlayFolderList_;
         pendingPlayFolderList_.clear();
         return;
@@ -2494,6 +2498,7 @@ void App::performVaultLock() {
         folderPlayJob_->cancelled.store(true);
         folderPlayJob_.reset();
     }
+    folderPlayThumbKeys_.clear();  // (a vault share's addresses, with their sizes and dates)
     folderPlayDir_.clear();
     folderPlayPictures_.clear();
     folderPlayVideos_.clear();
@@ -8838,7 +8843,7 @@ int App::run() {
                                     if (opt.rfind("Play Pictures", 0) == 0) {
                                         if (!pictures.empty()) startFolderPictures(pictures.front(), pictures);
                                     } else if (opt == "Play Videos") {
-                                        startFolderVideos(videos);
+                                        startFolderVideos(videos);  // (from the first: a folder asked about has no start)
                                     }
                                     (void)dir;
                                 } else if (actionMenu_.page == menupage::VrQuestion) {

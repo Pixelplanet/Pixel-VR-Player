@@ -504,14 +504,25 @@ std::unique_ptr<RemoteFile> openRemoteMedia(const std::string& path, std::string
 #endif
 }
 
-bool listRemoteFolder(const std::string& uri, std::vector<RemoteEntry>& out, std::string& err,
-                      const std::function<bool()>& cancelled) {
+namespace {
+#ifdef PIXELVR_HAVE_SMB
+using SmbCtxPtr = SMBCCTX*;
+#else
+using SmbCtxPtr = void*;
+#endif
+
+// One listing. `shared` (RemoteFolderLister) is an SMB context kept between calls: the first call makes
+// it, later ones reuse it (and the server connection libsmbclient keeps in it), so a run of folders on
+// one share costs one connect, not one each. Without it the context lives for this call only.
+bool listRemoteFolderWith(const std::string& uri, std::vector<RemoteEntry>& out, std::string& err,
+                          const std::function<bool()>& cancelled, SmbCtxPtr* shared) {
+    (void)shared;
     if (cancelled && cancelled()) {
         err = kRemoteListCancelled;
         return false;
     }
     if (uri.rfind("smb://", 0) != 0) {
-        const bool ok = remoteList(uri, out, err);
+        const bool ok = remoteList(uri, out, err, cancelled);
         for (RemoteEntry& e : out) e.hidden = !e.name.empty() && e.name[0] == '.';  // (as the browser lists them)
         if (!ok && isRemoteLoginError(err)) err = loginErrorText(uri);
         if (!ok && isRemotePermissionError(err)) err = kNoPermissionText;
@@ -525,19 +536,21 @@ bool listRemoteFolder(const std::string& uri, std::vector<RemoteEntry>& out, std
     }
     // The SMB lock is held per call (as SmbFile::read), not for the whole listing, so playback and the
     // browser get in between; a server that stops answering gives up after kBackgroundSmbTimeoutMs.
-    SMBCCTX* ctx = nullptr;
+    SMBCCTX* ctx = shared != nullptr ? *shared : nullptr;
     SMBCFILE* dir = nullptr;
     smbc_readdirplus2_fn readFn = nullptr;
     smbc_closedir_fn closeFn = nullptr;
     {
         std::lock_guard<std::mutex> smb(smbGlobalLock());
-        ctx = smbc_new_context();
-        if (ctx != nullptr) {
-            smbc_setFunctionAuthDataWithContext(ctx, &smb_auth);
-            smbc_setTimeout(ctx, kBackgroundSmbTimeoutMs);
-            if (smbc_init_context(ctx) == nullptr) {
-                smbc_free_context(ctx, 1);
-                ctx = nullptr;
+        if (ctx == nullptr) {
+            ctx = smbc_new_context();
+            if (ctx != nullptr) {
+                smbc_setFunctionAuthDataWithContext(ctx, &smb_auth);
+                smbc_setTimeout(ctx, kBackgroundSmbTimeoutMs);
+                if (smbc_init_context(ctx) == nullptr) {
+                    smbc_free_context(ctx, 1);
+                    ctx = nullptr;
+                }
             }
         }
         smbc_opendir_fn openFn = ctx != nullptr ? smbc_getFunctionOpendir(ctx) : nullptr;
@@ -547,7 +560,9 @@ bool listRemoteFolder(const std::string& uri, std::vector<RemoteEntry>& out, std
         dir = (openFn != nullptr && readFn != nullptr && closeFn != nullptr) ? openFn(ctx, smbUrl(uri).c_str()) : nullptr;
         if (dir == nullptr) {
             const int e = errno;
+            // (A kept context is dropped on a failure too: its connection may be the broken one.)
             if (ctx != nullptr) smbc_free_context(ctx, 1);
+            if (shared != nullptr) *shared = nullptr;
             if (openFn != nullptr && SmbCredentialsManager::isLoginErrno(e)) {
                 err = creds.noteLoginRefused(uri) ? loginErrorText(uri) : std::string(kNoPermissionText);
             } else {
@@ -581,7 +596,8 @@ bool listRemoteFolder(const std::string& uri, std::vector<RemoteEntry>& out, std
     {
         std::lock_guard<std::mutex> smb(smbGlobalLock());
         closeFn(ctx, dir);
-        smbc_free_context(ctx, 1);
+        if (shared != nullptr) *shared = ctx;  // (kept for the next folder)
+        else smbc_free_context(ctx, 1);
     }
     if (stopped) {
         out.clear();
@@ -594,6 +610,37 @@ bool listRemoteFolder(const std::string& uri, std::vector<RemoteEntry>& out, std
     return false;
 #endif
 }
+
+}  // namespace
+
+bool listRemoteFolder(const std::string& uri, std::vector<RemoteEntry>& out, std::string& err,
+                      const std::function<bool()>& cancelled) {
+    return listRemoteFolderWith(uri, out, err, cancelled, nullptr);
+}
+
+struct RemoteFolderLister::Impl {
+    SmbCtxPtr ctx = nullptr;
+    int listings = 0;
+};
+
+RemoteFolderLister::RemoteFolderLister() : impl_(std::make_unique<Impl>()) {}
+
+RemoteFolderLister::~RemoteFolderLister() {
+#ifdef PIXELVR_HAVE_SMB
+    if (impl_ && impl_->ctx != nullptr) {
+        std::lock_guard<std::mutex> smb(smbGlobalLock());
+        smbc_free_context(impl_->ctx, 1);
+    }
+#endif
+}
+
+bool RemoteFolderLister::list(const std::string& uri, std::vector<RemoteEntry>& out, std::string& err,
+                              const std::function<bool()>& cancelled) {
+    ++impl_->listings;
+    return listRemoteFolderWith(uri, out, err, cancelled, uri.rfind("smb://", 0) == 0 ? &impl_->ctx : nullptr);
+}
+
+int RemoteFolderLister::listings() const { return impl_->listings; }
 
 namespace {
 

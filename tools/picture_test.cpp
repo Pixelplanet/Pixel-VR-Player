@@ -15,6 +15,7 @@
 #include "app/picture_job.hpp"
 #include "app/slideshow.hpp"
 #include "app/vault_crypto.hpp"
+#include "app/vault_manager.hpp"
 #include "media/media_engine.hpp"
 #include "media/picture_decoder.hpp"
 #include "ui/thumbnail_cache.hpp"
@@ -30,6 +31,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <memory>
 #include <sstream>
 #include <thread>
@@ -1970,6 +1972,380 @@ static void testFolderPlayGroups() {
           "a locked vault folder lists nothing");
 }
 
+// ===========================================================================================================
+// "Movie folders" (docs/PICTURE_VIEWER.md 10.1): a folder that directly holds exactly one flat video counts
+// as that movie in Play Folder's playlists. The rule, the playlist a browsed folder's rows give (the
+// browser's order, in all six sort orders), the chosen folder first under a cap / deadline, a cancel, a
+// vault subfolder, and the plan Play Folder makes for a folder card and for a video file. A fake lister
+// stands in for a share here; tools/nettest runs the same on real ones.
+static FolderMediaEntry dirRow(const std::string& path, long long mtime = 0) {
+    FolderMediaEntry e;
+    e.path = path;
+    e.name = fs::path(path).filename().string();
+    e.dir = true;
+    e.mtime = mtime;
+    return e;
+}
+static FolderMediaEntry fileRow(const std::string& path, long long size = 1, long long mtime = 0) {
+    FolderMediaEntry e;
+    e.path = path;
+    e.name = fs::path(path).filename().string();
+    e.size = size;
+    e.mtime = mtime;
+    return e;
+}
+
+static void testMovieFolders() {
+    std::printf("== movie folders\n");
+    auto mk = [](std::initializer_list<const char*> names) {
+        std::vector<FolderMediaEntry> v;
+        for (const char* n : names) v.push_back(fme(n, 10, 1));
+        return v;
+    };
+    FolderMediaEntry movie;
+    check(movieFolderVideo(mk({"Film.mkv", "Film.srt", "Film.nfo", "poster.jpg"}), movie) && movie.name == "Film.mkv",
+          "a video with its subtitle, .nfo and a poster is a movie folder");
+    std::vector<FolderMediaEntry> withSubs = mk({"Film.mp4", "notes.txt", "theme.mp3"});
+    withSubs.push_back(dirRow("/f/Subs"));
+    withSubs.push_back(dirRow("/f/Extras"));
+    check(movieFolderVideo(withSubs, movie), "subfolders (Subs/, Extras/), text and audio files are ignored");
+    check(!movieFolderVideo(mk({"a.mkv", "b.mkv"}), movie), "two videos: an ordinary folder");
+    check(!movieFolderVideo(mk({"clip.webm"}), movie) && !movieFolderVideo(mk({"Film.mkv", "clip.webm"}), movie),
+          "a .webm (a slideshow clip) makes it an ordinary folder");
+    check(!movieFolderVideo(mk({"VR180_tour.mp4"}), movie) && !movieFolderVideo(mk({"Film.mkv", "x_360.mp4"}), movie),
+          "a 180 / 360 video: the folder is not a movie folder (it plays alone)");
+    std::vector<FolderMediaEntry> many = mk({"Film.mkv"});
+    for (int i = 0; i < 4; ++i) many.push_back(fme("art" + std::to_string(i) + ".jpg", 1, 1));
+    check(movieFolderVideo(many, movie), "four pictures of artwork are fine");
+    many.push_back(fme("art4.jpg", 1, 1));
+    check(!movieFolderVideo(many, movie), "five pictures: a folder of pictures with a video, not a movie folder");
+    check(!movieFolderVideo(mk({".hidden.mkv"}), movie) && movieFolderVideo(mk({".hidden.mkv", "Film.mkv"}), movie),
+          "a hidden video does not count");
+    check(!movieFolderVideo({}, movie) && !movieFolderVideo(mk({"readme.txt", "a.jpg"}), movie),
+          "no video: not a movie folder");
+    check(folderParentOf("/a/b/") == "/a" && folderParentOf("/x") == "/" &&
+              folderParentOf("smb://srv/share/Movies/A") == "smb://srv/share/Movies" &&
+              folderParentOf("sftp://h:22/a/b/") == "sftp://h:22/a" && folderParentOf("smb://srv").empty() &&
+              joinFolderPath("smb://s/sh/", "x") == "smb://s/sh/x",
+          "folderParentOf / joinFolderPath: trailing slashes, URIs, never above a server");
+
+    // The stale-list fix: a step keeps the screen's list; the file Play Folder was chosen on starts its own.
+    const std::vector<std::string> oneMovie = {"/d/Film/Film.mkv"};
+    check(keepFolderVideoList(oneMovie, "/d/Film/Film.mkv", "") && !keepFolderVideoList(oneMovie, "/d/other.mp4", ""),
+          "a bumper / filmstrip / end-of-video step to a video the list holds keeps the list");
+    check(!keepFolderVideoList(oneMovie, "/d/Film/Film.mkv", "/d/Film/Film.mkv") &&
+              keepFolderVideoList(oneMovie, "/d/Film/Film.mkv", "/d/elsewhere.mp4"),
+          "Play Folder chosen on a file the old one-item list holds: that list is not kept (it played just that movie)");
+
+    // --- the fake share --------------------------------------------------------------------------------
+    std::map<std::string, std::vector<FolderMediaEntry>> tree;
+    std::vector<std::string> asked;
+    auto add = [&](const std::string& dir, const std::string& name, long long size, long long mtime, bool isDir = false) {
+        FolderMediaEntry e = isDir ? dirRow(dir + "/" + name, mtime) : fileRow(dir + "/" + name, size, mtime);
+        tree[dir].push_back(e);
+    };
+    const std::string R = "smb://srv/sh/Shelf";
+    add(R, "A", 0, 300, true);
+    add(R, "A 2", 0, 100, true);
+    add(R, "Season", 0, 400, true);
+    add(R, "Subbed", 0, 200, true);
+    add(R, "Pics", 0, 50, true);
+    add(R, "Empty", 0, 60, true);
+    add(R, "loose.mp4", 600, 20);
+    add(R, "aaa.mkv", 700, 10);
+    add(R + "/A", "a.mkv", 5000, 11);
+    add(R + "/A", "a.srt", 3, 11);
+    add(R + "/A", "poster.jpg", 30, 11);
+    add(R + "/A 2", "a2.mp4", 9000, 12);
+    add(R + "/Season", "e1.mkv", 1, 13);
+    add(R + "/Season", "e2.mkv", 1, 13);
+    add(R + "/Subbed", "s.mp4", 7000, 14);
+    add(R + "/Subbed", "Subs", 0, 14, true);
+    add(R + "/Pics", "1.jpg", 1, 1);
+    add(R + "/Pics", "2.jpg", 1, 1);
+    const FolderLister lister = [&](const std::string& dir, std::vector<FolderMediaEntry>& out, std::string& err) {
+        asked.push_back(dir);
+        const auto it = tree.find(dir);
+        if (it == tree.end()) {
+            err = "no such folder";
+            return false;
+        }
+        out = it->second;
+        return true;
+    };
+    auto base = [](const std::vector<std::string>& v) {
+        std::string s;
+        for (const std::string& p : v) s += p.substr(p.rfind('/') + 1) + " ";
+        return s;
+    };
+    // The browser's rows (as shown in Name order): folders, then the files' rows.
+    std::vector<FolderMediaEntry> rows = {dirRow(R + "/A 2", 100),  dirRow(R + "/A", 300),    dirRow(R + "/Empty", 60),
+                                          dirRow(R + "/Pics", 50),  dirRow(R + "/Season", 400), dirRow(R + "/Subbed", 200),
+                                          fileRow(R + "/aaa.mkv", 700, 10), fileRow(R + "/loose.mp4", 600, 20)};
+    MovieLimits lim;
+    MoviePlaylist mp = resolveMoviePlaylist(rows, R + "/A", lister, lim);
+    std::vector<std::string> paths;
+    for (const MovieItem& it : mp.items) paths.push_back(it.path);
+    check(base(paths) == "a2.mp4 a.mkv s.mp4 aaa.mkv loose.mp4 " && mp.movieFolders == 3 && mp.dirsLooked == 6 &&
+              mp.dirsSkipped == 0 && !mp.cancelled,
+          "the browser's rows give the playlist in their order: each movie folder's movie in its folder's slot "
+          "(Season's two videos, Pics, Empty left out), then the files");
+    check(asked.front() == R + "/A", "the folder Play Folder was chosen on is listed first");
+    check(mp.items[1].size == 5000 && mp.items[1].mtime == 11 && mp.items[1].dir == R + "/A" && mp.items[1].dirMtime == 300 &&
+              mp.items[3].dir.empty() && mp.items[3].size == 700,
+          "each item keeps the listing's size / date (a share's filmstrip key) and the folder it came from");
+
+    // Cap, deadline, cancel: the chosen folder is always looked into, what was found is kept.
+    asked.clear();
+    lim.maxDirs = 2;
+    mp = resolveMoviePlaylist(rows, R + "/Subbed", lister, lim);
+    paths.clear();
+    for (const MovieItem& it : mp.items) paths.push_back(it.path);
+    check(mp.dirsLooked == 2 && mp.dirsSkipped == 4 && base(paths) == "a2.mp4 s.mp4 aaa.mkv loose.mp4 " &&
+              asked.front() == R + "/Subbed",
+          "a cap of 2 folders: the chosen one first, then the first in the shown order; the rest left out, "
+          "partial result kept");
+    asked.clear();
+    lim = MovieLimits{};
+    lim.deadline = std::chrono::steady_clock::now() - std::chrono::seconds(1);
+    mp = resolveMoviePlaylist(rows, R + "/A", lister, lim);
+    check(mp.dirsLooked == 1 && mp.dirsSkipped == 5 && mp.movieFolders == 1 && mp.items.size() == 3,
+          "a deadline already passed: only the chosen folder is looked into, the files stay");
+    asked.clear();
+    int calls = 0;
+    const FolderLister cancelling = [&](const std::string& d, std::vector<FolderMediaEntry>& o, std::string& e) {
+        ++calls;
+        return lister(d, o, e);
+    };
+    mp = resolveMoviePlaylist(rows, std::string(), cancelling, MovieLimits{}, [&] { return calls >= 2; });
+    check(mp.cancelled && calls == 2, "a cancel stops between folders (no further listing is asked)");
+
+    // --- the plan for a folder card -------------------------------------------------------------------
+    PlayFolderRequest req;
+    req.dir = R + "/A";
+    req.haveRows = true;
+    req.rows = rows;
+    PlayFolderPlan plan = planPlayFolder(req, lister);
+    check(plan.ok && base(plan.groups.videos) == "a2.mp4 a.mkv s.mp4 aaa.mkv loose.mp4 " && plan.start == R + "/A/a.mkv" &&
+              plan.groups.pictures.empty() && plan.movieFolders == 3,
+          "Play Folder on a movie folder's card: the playlist of the folder it lies in, starting with its movie");
+    bool keyOk = false;
+    for (const FolderMediaEntry& k : plan.keys) keyOk = keyOk || (k.path == R + "/Subbed/s.mp4" && k.size == 7000 && k.mtime == 14);
+    check(keyOk, "the plan carries the listing keys of the movies inside subfolders (the share's filmstrip)");
+    asked.clear();
+    req.dir = R + "/A";
+    plan = planPlayFolder(req, lister);
+    int ownListings = 0;
+    for (const std::string& a : asked) ownListings += (a == R + "/A") ? 1 : 0;
+    check(ownListings == 1, "the chosen folder is listed once (the plan keeps it)");
+
+    // Not a movie folder: the folder's own groups as before, plus its movie folders' movies first.
+    tree[R].push_back(fileRow(R + "/pic.jpg", 10, 5));
+    req = PlayFolderRequest{};
+    req.dir = R;
+    plan = planPlayFolder(req, lister);
+    check(plan.ok && base(plan.groups.pictures) == "pic.jpg " &&
+              base(plan.groups.videos) == "a2.mp4 a.mkv s.mp4 aaa.mkv loose.mp4 " &&
+              plan.start.empty() && folderPlayChoice(plan.groups) == FolderPlayChoice::AskBoth,
+          "Play Folder on a parent folder: its movie folders' movies and its files in the playlist; pictures as "
+          "before; pictures and videos still ask which");
+    tree[R].pop_back();
+
+    // The six sort orders, no rows (the browser is not showing that folder): names, dates and sizes.
+    // (A share's folder cards have no size in the browser, so Largest keeps their name order there and
+    // only the files go by size; on the disk a folder card's size is its largest file's.)
+    struct Order { int mode; bool rev; const char* want; const char* wantShare; };
+    const Order orders[] = {
+        {0, false, "a2.mp4 a.mkv s.mp4 aaa.mkv loose.mp4 ", "a2.mp4 a.mkv s.mp4 aaa.mkv loose.mp4 "},  // "A 2/" < "A/" < "Subbed/"; files A-Z
+        {0, true, "s.mp4 a.mkv a2.mp4 loose.mp4 aaa.mkv ", "s.mp4 a.mkv a2.mp4 loose.mp4 aaa.mkv "},
+        {1, false, "a.mkv s.mp4 a2.mp4 loose.mp4 aaa.mkv ", "a.mkv s.mp4 a2.mp4 loose.mp4 aaa.mkv "},   // folders by their date, newest first; files too
+        {1, true, "a2.mp4 s.mp4 a.mkv aaa.mkv loose.mp4 ", "a2.mp4 s.mp4 a.mkv aaa.mkv loose.mp4 "},
+        {2, false, "a2.mp4 s.mp4 a.mkv aaa.mkv loose.mp4 ", "a2.mp4 a.mkv s.mp4 aaa.mkv loose.mp4 "},   // by size, largest first
+        {2, true, "a.mkv s.mp4 a2.mp4 loose.mp4 aaa.mkv ", "a2.mp4 a.mkv s.mp4 loose.mp4 aaa.mkv "},
+    };
+    for (const Order& o : orders) {
+        req = PlayFolderRequest{};
+        req.dir = R + "/A";
+        req.sortMode = o.mode;
+        req.sortRev = o.rev;
+        plan = planPlayFolder(req, lister);
+        check(plan.ok && base(plan.groups.videos) == o.wantShare && plan.start == R + "/A/a.mkv",
+              std::string("a movie folder on a share listed without the browser's rows: ") +
+                  (o.mode == 0 ? "Name" : o.mode == 1 ? "Newest" : "Largest") + (o.rev ? " reversed" : "") +
+                  " order like the browser's (got: " + base(plan.groups.videos) + ")");
+    }
+
+    // A cap leaves out the folders the browser would show last: the parent card looks into folders in the
+    // browser's order (Newest here: Season, A, ... not the alphabet's A, A 2, ...).
+    {
+        req = PlayFolderRequest{};
+        req.dir = R;
+        req.sortMode = 1;
+        req.limits.maxDirs = 2;
+        asked.clear();
+        plan = planPlayFolder(req, lister);
+        check(plan.ok && asked.size() == 3 && asked[1] == R + "/Season" && asked[2] == R + "/A" && plan.movieFolders == 1,
+              "a cap on a parent card: the folders looked into are the first in the browser's order (Newest), "
+              "not the first by name");
+        req.sortMode = 0;
+        req.sortRev = true;
+        asked.clear();
+        plan = planPlayFolder(req, lister);
+        check(plan.ok && asked.size() == 3 && asked[1] == R + "/Subbed" && asked[2] == R + "/Season",
+              "... and Name reversed starts from the other end");
+    }
+
+    // --- Play Folder on a video file -------------------------------------------------------------------
+    req = PlayFolderRequest{};
+    req.file = R + "/loose.mp4";
+    req.haveRows = true;
+    req.rows = rows;
+    req.rows.push_back(fileRow(R + "/notes.txt"));  // (only videos join)
+    plan = planPlayFolder(req, lister);
+    check(plan.ok && base(plan.groups.videos) == "a2.mp4 a.mkv s.mp4 aaa.mkv loose.mp4 " && plan.start == R + "/loose.mp4",
+          "Play Folder on a movie file: the folder's playlist with its movie folders' movies, starting at that file");
+    req.haveRows = false;
+    check(!planPlayFolder(req, lister).ok, "a file without the browser's rows has no plan (the caller keeps its old path)");
+
+    // A folder that cannot be listed.
+    req = PlayFolderRequest{};
+    req.dir = R + "/missing";
+    check(!planPlayFolder(req, lister).ok, "an unreadable folder card: no plan, the notice says so");
+
+    // --- the disk, and a vault subfolder -----------------------------------------------------------------
+    const std::string d = g_dir + "/movieshelf";
+    fs::remove_all(d);
+    auto put = [&](const std::string& rel, std::size_t size) {
+        fs::create_directories(fs::path(d + "/" + rel).parent_path());
+        std::ofstream(d + "/" + rel) << std::string(size, 'x');
+    };
+    put("A/a.mkv", 5000);
+    put("A/a.srt", 3);
+    put("A/poster.jpg", 30);
+    put("A 2/a2.mp4", 9000);
+    put("Season/e1.mkv", 1);
+    put("Season/e2.mkv", 1);
+    put("Subbed/s.mp4", 7000);
+    put("Subbed/Subs/s.srt", 3);
+    put("Pics/1.jpg", 1);
+    fs::create_directories(d + "/Empty");
+    put("loose.mp4", 600);
+    put("aaa.mkv", 700);
+    put("pic.jpg", 10);
+    const auto setTime = [&](const std::string& rel, long long secs) {
+        std::error_code ec;
+        fs::last_write_time(d + "/" + rel, fs::file_time_type(std::chrono::seconds(secs)), ec);
+    };
+    setTime("A/a.mkv", 11);
+    setTime("A 2/a2.mp4", 12);
+    setTime("Subbed/s.mp4", 14);
+    setTime("loose.mp4", 20);
+    setTime("aaa.mkv", 10);
+    setTime("A", 300);
+    setTime("A 2", 100);
+    setTime("Subbed", 200);
+    std::vector<FolderMediaEntry> scanned;
+    std::string err;
+    check(scanLocalFolderMedia(d, scanned, err) &&
+              std::none_of(scanned.begin(), scanned.end(), [](const FolderMediaEntry& e) { return e.dir; }),
+          "scanLocalFolderMedia without subfolders still leaves them out");
+    scanned.clear();
+    int nd = 0;
+    bool plainNames = true;
+    check(scanLocalFolderMedia(d, scanned, err, true), "scanLocalFolderMedia with subfolders reads the folder");
+    for (const FolderMediaEntry& e : scanned) {
+        nd += e.dir ? 1 : 0;
+        plainNames = plainNames && (!e.dir || e.name == fs::path(e.path).filename().string());
+    }
+    check(nd == 6 && plainNames, "... and lists the 6 subfolders with their plain names");
+    const FolderLister disk = [&](const std::string& dir, std::vector<FolderMediaEntry>& out, std::string& e) {
+        return scanLocalFolderMedia(dir, out, e, true);
+    };
+    for (const Order& o : orders) {
+        req = PlayFolderRequest{};
+        req.dir = d + "/A";
+        req.sortMode = o.mode;
+        req.sortRev = o.rev;
+        req.limits.maxDirs = 2000;
+        plan = planPlayFolder(req, disk);
+        check(plan.ok && base(plan.groups.videos) == o.want,
+              std::string("a movie folder on the disk, no rows: ") + (o.mode == 0 ? "Name" : o.mode == 1 ? "Newest" : "Largest") +
+                  (o.rev ? " reversed" : "") + " (got: " + base(plan.groups.videos) + ")");
+    }
+    req = PlayFolderRequest{};
+    req.dir = d;
+    plan = planPlayFolder(req, disk);
+    check(plan.ok && base(plan.groups.pictures) == "pic.jpg " &&
+              base(plan.groups.videos) == "a2.mp4 a.mkv s.mp4 aaa.mkv loose.mp4 " && plan.movieFolders == 3,
+          "the disk's parent folder card: pictures as before, the three movie folders' movies, then its files");
+
+    // A vault subfolder: the folder's name is plain, the movie inside is found by its decrypted name, and only
+    // while the vault is unlocked.
+    namespace vc = pixelvr::vaultcrypto;
+    const std::string v = g_dir + "/movieshelf_vault";
+    fs::remove_all(v);
+    fs::create_directories(v + "/store/Film One");
+    vc::createKeyFile(v + "/vault.key", "A B X Y A B", err);
+    vc::unlockKeyFile(v + "/vault.key", "A B X Y A B", err);
+    std::ofstream(v + "/Film One.mkv") << "movie";
+    std::ofstream(v + "/cover.jpg") << "art";
+    std::string e1, e2;
+    const bool vok = vc::encryptFile(v + "/Film One.mkv", v + "/store/Film One", e1, err) &&
+                     vc::encryptFile(v + "/cover.jpg", v + "/store/Film One", e2, err);
+    req = PlayFolderRequest{};
+    req.dir = v + "/store/Film One";
+    plan = planPlayFolder(req, disk);
+    check(vok && plan.ok && plan.groups.videos.size() == 1 && plan.start == plan.groups.videos.front() &&
+              plan.start.find("Film One.mkv") == std::string::npos,
+          "a vault subfolder (unlocked): the movie is found by its decrypted name; its path is the encrypted file's");
+    vc::clearKey();
+    plan = planPlayFolder(req, disk);
+    check(plan.ok && plan.groups.videos.empty() && plan.groups.pictures.empty(),
+          "the same vault subfolder locked: nothing found (no names, no movie)");
+#ifdef PIXELVR_HAVE_MEDIA
+    {
+        // The App's own lister (not the bare disk scan): a private folder is refused while locked, so there is
+        // no plan at all; a vault-named folder here stands for any private path.
+        const std::string priv = g_dir + "/movieshelf_private.pvrv";
+        fs::remove_all(priv);
+        fs::create_directories(priv);
+        std::ofstream(priv + "/Film.mkv") << "movie";
+        RemoteFolderLister remote;
+        const FolderLister real = makeFolderLister(remote);
+        std::vector<FolderMediaEntry> listed;
+        std::string lerr;
+        check(!VaultManager::instance().isUnlocked() && VaultManager::isPrivatePath(priv) && !real(priv, listed, lerr) &&
+                  lerr == "locked" && listed.empty(),
+              "the App's lister refuses a private folder while the vault is locked");
+        req = PlayFolderRequest{};
+        req.dir = priv;
+        check(!planPlayFolder(req, real).ok, "so Play Folder on a private folder has no plan while locked");
+        // A cancel (the vault locking, a newer Play Folder) and the hard stop end a local listing too.
+        listed.clear();
+        check(!scanLocalFolderMedia(d, listed, lerr, true, [] { return true; }) && lerr == "cancelled" && listed.empty(),
+              "a cancel stops a local listing (nothing listed)");
+        const FolderLister stopped = makeFolderLister(remote, {}, std::chrono::steady_clock::now() - std::chrono::seconds(1));
+        check(!stopped(d, listed, lerr) && lerr == "cancelled" && listed.empty(),
+              "a listing still running past the hard stop is ended");
+        const FolderLister notYet = makeFolderLister(remote, {}, std::chrono::steady_clock::now() + std::chrono::seconds(60));
+        check(notYet(d, listed, lerr) && !listed.empty(), "... but not before it");
+        // The browser's rows, copied by the one function the App and the net tests share.
+        struct Row { std::string label, path; bool isDir, isBack, isNetwork; long long size, mtime; };
+        std::vector<Row> shown = {{"..", d + "/..", true, true, false, 0, 0},
+                                  {"A/", d + "/A", true, false, false, 0, 300},
+                                  {"loose.mp4", d + "/loose.mp4", false, false, false, 600, 20},
+                                  {"Network (SMB)", "", true, false, true, 0, 0},
+                                  {"elsewhere.mp4", "/other/elsewhere.mp4", false, false, false, 5, 5}};
+        std::vector<FolderMediaEntry> copied;
+        check(copyBrowsedFolderRows(d + "/", d, shown, copied) && copied.size() == 2 && copied[0].name == "A" &&
+                  copied[0].dir && copied[0].mtime == 300 && copied[1].name == "loose.mp4" && copied[1].size == 600,
+              "the browser's rows are copied: no back / network rows, none from another folder, folder names without '/'");
+        check(!copyBrowsedFolderRows(d + "/A", d, shown, copied) && copied.empty(),
+              "a browser showing another folder gives no rows");
+    }
+#endif
+}
+
 static void testFolderMosaic() {
     std::printf("== folder mosaics\n");
     const std::string root = g_dir + "/mosaic";
@@ -2270,6 +2646,7 @@ int main(int argc, char** argv) {
     testDecodeRequestReturns();
     testThumbnails();
     testFolderPlayGroups();
+    testMovieFolders();
     testFolderMosaic();
     testVault();
     std::printf("\n%d checks, %d failed, %d skipped\n", checks, failures, skips);

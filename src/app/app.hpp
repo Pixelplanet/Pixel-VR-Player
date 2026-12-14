@@ -746,7 +746,9 @@ private:
     bool looksImmersive(const std::string& path);  // 180/360, judged before opening it
     // The file browser's "Play Folder": every file of the entry's kind group in this folder, in the
     // browser's sort order, starting at this one (pictures / GIFs / .webm in the slideshow, flat videos
-    // as a playlist that advances at each end). Not offered for 180 / 360 videos.
+    // as a playlist that advances at each end). Not offered for 180 / 360 videos. A video in a folder that
+    // has subfolders is played from a worker's listing of them: the movie of each "movie folder" (a folder
+    // holding exactly one flat video, folder_media.hpp) is in the playlist too.
     void playFolder(const std::string& path);
     std::string pendingPlayFolderPath_;  // the loadMedia that starts a Play Folder video playlist
     // Its playlist's videos, when the folder's own listing was read on a worker (Play Folder on a folder
@@ -754,23 +756,39 @@ private:
     std::vector<std::string> pendingPlayFolderList_;
     // "Play Folder" on a FOLDER card (docs/PICTURE_VIEWER.md 10.1): the folder's own listing is read on
     // a worker (a share's over the network, a vault's decrypted there), then its pictures & clips play as
-    // the slideshow or its flat videos as a playlist; a folder with both asks which.
+    // the slideshow or its flat videos (and the movie of each movie folder in it) as a playlist; a
+    // folder with both asks which. A card that is itself a movie folder plays the playlist of the folder
+    // it lies in, starting with its movie. The same worker serves Play Folder on a video file whose folder
+    // has subfolders. Nothing is listed on the frame thread; the browser's rows are copied at the click.
     struct FolderPlayJob {
         std::atomic<bool> done{false};
         std::atomic<bool> cancelled{false};
-        std::string dir;
-        std::vector<std::string> pictures;  // written before done
-        std::vector<std::string> videos;
-        // The folder's listing as read (a share's size / date are the filmstrip's only key for a
-        // network thumbnail: the browser lists the parent folder, not this one).
-        std::vector<FolderMediaEntry> entries;
-        bool failed = false;
+        std::string dir;  // the folder card, or the video file, it was started on (never logged)
+        // What the worker found (written before done): the slideshow and playlist, where the playlist
+        // starts, and a share's size / date per file (the filmstrip's only key for a network thumbnail:
+        // the browser lists the parent folder, not the folder the movies are in).
+        PlayFolderPlan plan;
         bool finished() const { return done.load(std::memory_order_acquire); }
     };
     std::shared_ptr<FolderPlayJob> folderPlayJob_;
+    // How far Play Folder looks into subfolders for movie folders (folders listed; the rest are left
+    // out) and for how long in all; the folder it was chosen on is always listed first. A share's
+    // listings are network round trips, the disk's are cheap.
+    static constexpr int kPlayFolderShareDirs = 200;
+    static constexpr int kPlayFolderLocalDirs = 2000;
+    static constexpr int kPlayFolderSeconds = 20;
+    static constexpr int kPlayFolderGraceSeconds = 5;  // seconds after the deadline at which one listing still running is stopped
     void playFolderCard(const std::string& dir);   // starts the worker listing
+    // The worker for both (a folder card, or a video file when `req.file` is set): runs planPlayFolder
+    // with the real listers (local disk, vault, shares) and stops when cancelled or the vault locks.
+    void startFolderPlayJob(const PlayFolderRequest& req, const std::string& anchor, const std::string& notice);
+    // The browser's rows of `folder` as FolderMediaEntry (folders with `dir`), in the order shown; false
+    // when the browser is not showing that folder. Copied on the frame thread: workers never touch it.
+    bool browsedFolderRows(const std::string& folder, std::vector<FolderMediaEntry>& rows) const;
     void pollFolderPlay();                         // the frame loop: acts when the listing is back
-    void startFolderVideos(const std::vector<std::string>& videos);  // a video playlist from the first one
+    // A video playlist, from `start` (empty: the first one). A start that is not in the list plays with
+    // the playlist the browser would make.
+    void startFolderVideos(const std::vector<std::string>& videos, const std::string& start = std::string());
     void startFolderPictures(const std::string& first, const std::vector<std::string>& list);  // the slideshow (asks the screen)
     bool pendingPictureFolder_ = false;              // "Play on which screen?" is for Play Folder's pictures
     void clearPendingPlayFolder() {                  // no Play Folder waits for a screen any more (also its names)

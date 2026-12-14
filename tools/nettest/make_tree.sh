@@ -12,6 +12,7 @@
 #   - 4 levels of folders, an empty folder, a folder with a "Subs" subfolder
 #   - "Link Holder": a symlink to a folder and one to a file (SFTP and SMB only, not WebDAV)
 #   - "Locked (root owned)": a folder the test user may read but not delete from
+#   - "Movie Shelf": folders holding one movie each (and some that do not) for Play Folder's movie folders
 #   - three videos: h264 mp4, hevc mkv, and an mp4 with its index (moov) at the end
 #   - "Long Clips": longer, bigger videos (720p h264 / hevc, moov first and last, 4K) to measure what
 #     a network thumbnail reads; "Thumb Change": a video the thumbnail test replaces
@@ -195,6 +196,28 @@ cp "$MEDIA/moovlast.mp4" "Mosaic Three/c.mp4"
 when "Mosaic Two" "2016-04-04 09:00:00"; when "Mosaic Three" "2016-05-05 09:00:00"
 cp "$H264" "Thumb Change/change me.mp4"
 when "Thumb Change/change me.mp4" "2020-05-05 10:00:00"; when "Thumb Change" "2017-02-02 09:00:00"
+
+# "Movie Shelf" (Play Folder's movie folders): folders that each hold one movie count as that movie. Four do
+# (with a subtitle, an .nfo, a poster, a "Subs" folder; "Gamma 2" sorts before "Gamma" by the browser's label
+# "name/" rule), four do not (two videos, a folder of pictures, only a .webm clip, nothing), and two loose
+# videos lie next to them. net_test's movieFolderTests derives sizes and dates from the served copy.
+MS="Movie Shelf"
+mkdir -p "$MS/Alpha (1999)/Subs" "$MS/Beta & Co" "$MS/Gamma" "$MS/Gamma 2" "$MS/Double Feature" "$MS/Poster Wall" "$MS/Clip Box" "$MS/Nothing Here"
+cp "$H264" "$MS/Alpha (1999)/Alpha.mp4"; text "$MS/Alpha (1999)/Alpha.srt" "subtitle"; cp "$MEDIA/pic.jpg" "$MS/Alpha (1999)/poster.jpg"
+text "$MS/Alpha (1999)/Subs/Alpha.en.srt" "subtitle"
+cp "$HEVC" "$MS/Beta & Co/Beta.mkv"; text "$MS/Beta & Co/Beta.nfo" "info"
+cp "$MOOV" "$MS/Gamma/gamma.mp4"
+cp "$H264" "$MS/Gamma 2/gamma two.mp4"
+cp "$H264" "$MS/Double Feature/part 1.mp4"; cp "$HEVC" "$MS/Double Feature/part 2.mkv"
+for i in 1 2 3 4 5; do cp "$MEDIA/pic.jpg" "$MS/Poster Wall/p$i.jpg"; done
+cp "$MEDIA/pic.webm" "$MS/Clip Box/clip.webm"
+cp "$H264" "$MS/loose.mp4"; cp "$HEVC" "$MS/aaa loose.mkv"
+when "$MS" "2017-03-01 09:00:00"
+when "$MS/Alpha (1999)" "2024-05-01 09:00:00"; when "$MS/Beta & Co" "2023-05-01 09:00:00"
+when "$MS/Gamma" "2025-01-01 09:00:00"; when "$MS/Gamma 2" "2022-01-01 09:00:00"
+when "$MS/Double Feature" "2021-01-01 09:00:00"; when "$MS/Poster Wall" "2020-01-01 09:00:00"
+when "$MS/Clip Box" "2019-01-01 09:00:00"; when "$MS/Nothing Here" "2018-01-01 09:00:00"
+when "$MS/loose.mp4" "2024-03-03 10:00:00"; when "$MS/aaa loose.mkv" "2023-03-03 10:00:00"
 
 # A big folder (listing speed)
 mkdir -p "Many Files"

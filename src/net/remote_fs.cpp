@@ -345,7 +345,8 @@ std::string sftpPath(const std::string& p) {
     return p.rfind("/~/", 0) == 0 ? p.substr(3) : p;
 }
 
-bool sftpList(const RemoteUri& u, std::vector<RemoteEntry>& out, std::string& err) {
+bool sftpList(const RemoteUri& u, std::vector<RemoteEntry>& out, std::string& err,
+              const std::function<bool()>& cancelled) {
     const SmbShare cred = credentialsFor(u);
     for (int attempt = 0; attempt < 2; ++attempt) {
         auto conn = cachedConn(u, cred, attempt > 0, err);
@@ -358,7 +359,14 @@ bool sftpList(const RemoteUri& u, std::vector<RemoteEntry>& out, std::string& er
             return false;
         }
         std::vector<RemoteEntry> entries;
+        bool stopped = false;
         while (sftp_attributes a = sftp_readdir(conn->sftp, dir)) {
+            // (Asked between entries; a request the server never answers still waits for libssh's timeout.)
+            if (cancelled && cancelled()) {
+                sftp_attributes_free(a);
+                stopped = true;
+                break;
+            }
             std::string name = a->name ? a->name : "";
             if (!name.empty() && name != "." && name != "..") {
                 RemoteEntry e;
@@ -378,8 +386,12 @@ bool sftpList(const RemoteUri& u, std::vector<RemoteEntry>& out, std::string& er
             }
             sftp_attributes_free(a);
         }
-        const bool ok = sftp_dir_eof(dir) != 0;
+        const bool ok = stopped || sftp_dir_eof(dir) != 0;
         sftp_closedir(dir);
+        if (stopped) {
+            err = "cancelled";
+            return false;
+        }
         if (!ok) {
             err = std::string("folder listing interrupted: ") + ssh_get_error(conn->session);
             if (attempt == 0) continue;
@@ -859,7 +871,15 @@ std::vector<XmlResponse> parsePropfind(const std::string& xml) {
     return out;
 }
 
-bool davList(const RemoteUri& u, std::vector<RemoteEntry>& out, std::string& err) {
+// A listing's request ends (curl asks about once a second, also while the server says nothing) once the
+// caller gives up: a newer Play Folder, a vault lock, the deadline.
+int davListCancelCheck(void* ud, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
+    const auto* cancelled = static_cast<const std::function<bool()>*>(ud);
+    return (cancelled && *cancelled && (*cancelled)()) ? 1 : 0;
+}
+
+bool davList(const RemoteUri& u, std::vector<RemoteEntry>& out, std::string& err,
+             const std::function<bool()>& cancelled) {
     curlInitOnce();
     const SmbShare cred = credentialsFor(u);
     auto h = davHandle(u, cred);
@@ -881,9 +901,18 @@ bool davList(const RemoteUri& u, std::vector<RemoteEntry>& out, std::string& err
         curl_easy_setopt(h->curl, CURLOPT_POSTFIELDS, kBody);
         curl_easy_setopt(h->curl, CURLOPT_POSTFIELDSIZE, static_cast<long>(sizeof(kBody) - 1));
         curl_easy_setopt(h->curl, CURLOPT_HTTPHEADER, hdr);
+        if (cancelled) {
+            curl_easy_setopt(h->curl, CURLOPT_XFERINFOFUNCTION, davListCancelCheck);
+            curl_easy_setopt(h->curl, CURLOPT_XFERINFODATA, &cancelled);
+            curl_easy_setopt(h->curl, CURLOPT_NOPROGRESS, 0L);
+        }
         rc = curl_easy_perform(h->curl);
         curl_easy_getinfo(h->curl, CURLINFO_RESPONSE_CODE, &code);
         curl_slist_free_all(hdr);
+    }
+    if (rc == CURLE_ABORTED_BY_CALLBACK) {
+        err = "cancelled";
+        return false;
     }
     if (rc != CURLE_OK || code != 207) {
         err = httpError(code, rc, nullptr);
@@ -1146,7 +1175,8 @@ private:
 
 // ---------------------------------------------------------------- facade --
 namespace {
-bool listServer(const std::string& uri, std::vector<RemoteEntry>& out, std::string& err);
+bool listServer(const std::string& uri, std::vector<RemoteEntry>& out, std::string& err,
+                const std::function<bool()>& cancelled);
 std::unique_ptr<RemoteFile> openServer(const std::string& uri, std::string& err, bool smallReads,
                                        std::function<bool()> cancelled);
 
@@ -1221,14 +1251,15 @@ void remoteForgetHostKey(const std::string& host, int port) {
     }
 }
 
-bool remoteList(const std::string& uri, std::vector<RemoteEntry>& out, std::string& err) {
+bool remoteList(const std::string& uri, std::vector<RemoteEntry>& out, std::string& err,
+                const std::function<bool()>& cancelled) {
     // No try with a login known to be missing or refused there (a wrong password is not sent again).
     SmbCredentialsManager& creds = SmbCredentialsManager::instance();
     if (creds.loginBlocked(uri)) {
         err = kRemoteLoginError;
         return false;
     }
-    const bool ok = listServer(uri, out, err);
+    const bool ok = listServer(uri, out, err, cancelled);
     noteAccess(uri, ok, err);
     return ok;
 }
@@ -1319,7 +1350,8 @@ bool remoteDelete(const std::string& uri, bool isDir, std::string& err, const st
 }
 
 namespace {
-bool listServer(const std::string& uri, std::vector<RemoteEntry>& out, std::string& err) {
+bool listServer(const std::string& uri, std::vector<RemoteEntry>& out, std::string& err,
+                const std::function<bool()>& cancelled) {
     RemoteUri u;
     if (!parseRemoteUri(uri, u)) {
         err = "not a network address";
@@ -1331,14 +1363,14 @@ bool listServer(const std::string& uri, std::vector<RemoteEntry>& out, std::stri
     }
     if (u.protocol == "sftp") {
 #ifdef PIXELVR_HAVE_LIBSSH
-        return sftpList(u, out, err);
+        return sftpList(u, out, err, cancelled);
 #else
         err = "SFTP support not built";
         return false;
 #endif
     }
 #ifdef PIXELVR_HAVE_CURL
-    return davList(u, out, err);
+    return davList(u, out, err, cancelled);
 #else
     err = "WebDAV support not built";
     return false;
