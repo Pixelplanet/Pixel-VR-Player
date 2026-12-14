@@ -495,7 +495,7 @@ void App::loadMedia(const std::string& path, int slot, bool fromQueue) {
         // would silently fall back to software decoding. Close them first.
         if (immersive) {
             for (int i = 1; i < VulkanRenderer::kMaxVideoSlots; ++i) {
-                if (screens_[i].open || screens_[i].opening) closeMedia(i);
+                if (slotActive(i)) closeMedia(i);
             }
         }
     }
@@ -555,6 +555,17 @@ void App::loadMedia(const std::string& path, int slot, bool fromQueue) {
     sc.open = false;
     sc.path = path;
     const bool isAudio = isAudioFile(formatName(path));
+    const bool keepMusic = fromQueue && sc.musicScreen && !sc.queue.empty();
+    if (keepMusic) {
+        if (sc.musicNetworkPaused) sc.musicHeldPaused = false;
+        else if (sc.open && !sc.opening && !sc.openAbandoned) sc.musicHeldPaused = sc.engine.paused();
+        sc.musicNetworkPaused = false;
+    } else {
+        sc.musicScreen = false;
+        sc.musicNetworkPaused = false;
+        sc.musicHeldPaused = false;
+        sc.musicTags = {};
+    }
     if (!fromQueue) {
         if (isAudio) sc.folderVideos.clear();
         else noteFolderVideos(slot, path);  // the bumper taps step through them
@@ -589,8 +600,8 @@ void App::loadMedia(const std::string& path, int slot, bool fromQueue) {
         }
     }
 
-    renderer_.releaseVideoFrame(slot);  // free the previous clip's dma-buf before reopening
-    if (!sameFile) renderer_.clearVideo(slot);
+    renderer_.releaseVideoFrame(slot, keepMusic);  // free the previous clip's dma-buf before reopening
+    if (!sameFile && !keepMusic) renderer_.clearVideo(slot);
     if (slot == 0 && !sameFile) {
         renderer_.setSphereZoom(1.0f);  // reset the 360/180 viewpoint per clip
         manualFocusDeg_ = 0.0f;         // and the Focus (grip + stick)
@@ -873,11 +884,24 @@ void App::finishLoadMedia(int slot) {
         // instead of the last decoded frame of the old file.
         const std::string why = sc.engine.lastError();
         lastLoadFailed_ = true;
-        if (fromQueue) {  // the queue moves on to the next track
-            // (The reason first: a vault share's address hides the rest of the line; a file in the
-            // vault is not named at all.)
+        if (fromQueue) {  // the queue pauses on network/login failures or skips broken files
+            const MusicOpenFailure fail = classifyMusicOpenFailure(path, why);
+            if (fail == MusicOpenFailure::Cancelled) return;
             PIXELVR_LOG_WARN("Failed to open (%s): %s", log::shown(why).c_str(), log::shown(VaultManager::forLog(path)).c_str());
-            // Said on the music screen once the next track plays (never silently skipped).
+            if (fail == MusicOpenFailure::PauseNetwork || fail == MusicOpenFailure::PauseLogin) {
+                sc.musicNetworkPaused = true;
+                sc.musicScreen = true;
+                sc.openQueueTries = 0;
+                const std::string msg =
+                    fail == MusicOpenFailure::PauseLogin
+                        ? (why.find("not accepted") != std::string::npos
+                               ? "Share login refused (queue paused)"
+                               : "Share login required (queue paused)")
+                        : "Network error loading track (queue paused)";
+                renderer_.setScreenTitle(slot, msg, 8.0f, true);
+                return;
+            }
+            // Broken/missing file: skip to the next track and say so once that plays.
             ++sc.skippedTracks;
             sc.skippedNote = sc.skippedTracks == 1
                                  ? "Skipped " + std::filesystem::path(formatName(path)).filename().string() + ": " + why
@@ -1087,7 +1111,7 @@ void App::finishLoadMedia(int slot) {
     renderer_.setLetterbox(slot, 0.0f);
     // Vault files are measured too, but their result stays in memory (nothing about them on disk).
     const bool vaultFile = VaultManager::isPrivatePath(path);
-    sc.letterboxPending = !privatePath || sc.webSuspended || vaultFile;
+    sc.letterboxPending = !sc.engine.audioOnly() && (!privatePath || sc.webSuspended || vaultFile);
     if (sc.letterboxPending) letterboxDetector_.request(path, vaultFile);
     if (slot == 0) {
         renderer_.setProjectionMode(proj);
@@ -1097,7 +1121,7 @@ void App::finishLoadMedia(int slot) {
             // first, see playFromBrowser; this catches a format found only
             // now, from the picture size).
             for (int i = 1; i < VulkanRenderer::kMaxVideoSlots; ++i) {
-                if (screens_[i].open || screens_[i].opening) closeMedia(i);
+                if (slotActive(i)) closeMedia(i);
             }
         }
     } else {
@@ -1123,6 +1147,10 @@ void App::finishLoadMedia(int slot) {
     if (sc.engine.audioOnly()) {
         AudioTags tags = sc.engine.audioTags();
         if (tags.duration <= 0.0 && sc.engine.duration() > 0.0) tags.duration = sc.engine.duration();
+        sc.musicScreen = true;
+        sc.musicNetworkPaused = false;
+        sc.musicHeldPaused = startPaused;
+        sc.musicTags = tags;
         const int existing = fromQueue ? sc.queue.indexOf(path) : -1;
         if (existing >= 0) {
             sc.queue.setCurrent(existing);
@@ -1141,8 +1169,12 @@ void App::finishLoadMedia(int slot) {
         if (curTrack < sc.musicFirst || curTrack >= sc.musicFirst + VulkanRenderer::kMusicRows) {
             sc.musicFirst = std::max(0, curTrack - 2);  // keep the playing track in view
         }
-    } else if (!sc.queue.empty()) {
-        sc.queue.clear();
+    } else {
+        sc.musicScreen = false;
+        sc.musicNetworkPaused = false;
+        sc.musicHeldPaused = false;
+        sc.musicTags = {};
+        if (!sc.queue.empty()) sc.queue.clear();
     }
     // The loaded screen becomes the selected one (publishes its track lists and
     // format to the settings / HUD). The queue moving on keeps the selection.
@@ -1779,7 +1811,7 @@ void App::updateBench(std::chrono::steady_clock::time_point now) {
             is >> what;
             if (what == "all") {
                 for (int i = VulkanRenderer::kMaxVideoSlots - 1; i >= 0; --i) {
-                    if (screens_[i].open || screens_[i].opening) closeMedia(i);
+                    if (slotActive(i)) closeMedia(i);
                 }
             } else {
                 const int slot = std::atoi(what.c_str()) - 1;
@@ -1978,6 +2010,7 @@ void App::buildMusicQueue(int slot, const std::string& path, const AudioTags* cu
 
 void App::playQueueTrack(int slot, int index) {
 #ifdef PIXELVR_HAVE_MEDIA
+    screens_[slot].musicNetworkPaused = false;
     MusicQueue& q = screens_[slot].queue;
     if (index >= 0 && index < q.size()) {
         const std::string next = q.track(index).path;
@@ -1999,6 +2032,10 @@ void App::musicPrevious(int slot) {
     ScreenState& sc = screens_[slot];
     // Like any player: back to the start, unless just started.
     const int prev = sc.queue.previous();
+    if (sc.musicNetworkPaused) {
+        if (prev >= 0) playQueueTrack(slot, prev);
+        return;
+    }
     if (sc.engine.position() > 3.0 || prev < 0 || prev == sc.queue.current()) sc.engine.seek(0.0);
     else playQueueTrack(slot, prev);
 #else
@@ -2057,7 +2094,7 @@ const char* App::skipPillLabel(int slot) {
 
 bool App::otherScreensOpen(int slot) const {
     for (int i = 0; i < VulkanRenderer::kMaxVideoSlots; ++i) {
-        if (i != slot && (screens_[i].open || screens_[i].opening)) return true;
+        if (i != slot && slotActive(i)) return true;
     }
     return false;
 }
@@ -2305,23 +2342,27 @@ void App::updateMusicView(int slot) {
 #ifdef PIXELVR_HAVE_MEDIA
     ScreenState& sc = screens_[slot];
     VulkanRenderer::MusicView v;
-    if (!sc.open || sc.web || sc.picture || !sc.engine.audioOnly()) {
+    const bool engineReady = sc.open && !sc.opening && !sc.openAbandoned && !sc.web && !sc.picture;
+    const bool audioHere = engineReady && sc.engine.audioOnly();
+    const bool keepView = sc.musicScreen && !sc.web && !sc.picture && !sc.queue.empty() &&
+                          (sc.opening || sc.openAbandoned || sc.musicNetworkPaused);
+    if (!audioHere && !keepView) {
         renderer_.setMusicView(slot, v);
         return;
     }
     const MusicQueue& q = sc.queue;
     const int count = q.size();
     const int current = q.current();
-    const AudioTags& tags = sc.engine.audioTags();
+    const AudioTags tags = audioHere ? sc.engine.audioTags() : sc.musicTags;
     const MusicQueue::Track playing = q.track(current);
     v.active = true;
     v.title = !tags.title.empty() ? tags.title : playing.title;
-    v.artist = tags.artist;
+    v.artist = !tags.artist.empty() ? tags.artist : playing.artist;
     v.album = tags.album;
     v.count = count;
     v.shuffle = q.shuffle();
     v.repeat = static_cast<int>(q.repeat());
-    v.paused = sc.engine.paused();
+    v.paused = audioHere ? sc.engine.paused() : (sc.musicNetworkPaused ? true : sc.musicHeldPaused);
     const double total = q.totalDuration();
     v.queueInfo = std::to_string(count) + (count == 1 ? " track" : " tracks");
     if (total > 0.0) v.queueInfo += "  \xB7  " + formatClock(total);
@@ -2412,8 +2453,12 @@ void App::closeMedia(int slot) {
     sc.webSuspended = false;
 #ifdef PIXELVR_HAVE_MEDIA
     sc.queue.clear();
+    sc.musicTags = {};
 #endif
     sc.musicFirst = 0;
+    sc.musicScreen = false;
+    sc.musicNetworkPaused = false;
+    sc.musicHeldPaused = false;
     sc.openMusicFolder = false;
     sc.openMusicList.clear();
     renderer_.setMusicView(slot, {});
@@ -2451,7 +2496,7 @@ void App::closeMedia(int slot) {
         // Hand control to another open screen (main first), else stay on main.
         int next = 0;
         for (int i = 0; i < VulkanRenderer::kMaxVideoSlots; ++i) {
-            if (screens_[i].open || screens_[i].opening) {
+            if (slotActive(i)) {
                 next = i;
                 break;
             }
@@ -2639,7 +2684,7 @@ void App::performVaultLock() {
 
 #ifdef PIXELVR_HAVE_MEDIA
     for (int slot = 0; slot < VulkanRenderer::kMaxVideoSlots; ++slot) {
-        if ((screens_[slot].open || screens_[slot].opening) && VaultManager::isPrivatePath(screens_[slot].path)) {  // any encrypted file too
+        if (slotActive(slot) && VaultManager::isPrivatePath(screens_[slot].path)) {  // any encrypted file too
             closeMedia(slot);
         } else if (screens_[slot].open && screens_[slot].web && !webHosts_[slot].kiosk() &&
                    webHosts_[slot].incognito() && !settings_.privateBrowsing()) {
@@ -2857,7 +2902,7 @@ void App::selectNextScreen(int dir) {
     constexpr int n = VulkanRenderer::kMaxVideoSlots;
     for (int k = 1; k < n; ++k) {
         const int s = ((selectedScreen_ + dir * k) % n + n) % n;
-        if (screens_[s].open || screens_[s].opening) {
+        if (slotActive(s)) {
             selectScreen(s);
             return;
         }
@@ -3884,6 +3929,7 @@ void App::pressKeyboardKey(int key) {
 // Dock transport (video engine or a browser screen's page video)
 // ---------------------------------------------------------------------------
 bool App::curPaused() {
+    if (cur().musicNetworkPaused) return true;
     if (cur().picture) return false;  // (the slideshow's own state: cur().show.playing())
     if (cur().web) {
         const BrowserHost::Media& m = webHosts_[selectedScreen_].media();
@@ -3897,6 +3943,7 @@ bool App::curPaused() {
 }
 
 double App::curPosition() {
+    if (cur().musicNetworkPaused) return 0.0;
     if (cur().picture) {  // a slideshow clip with a known length has the timeline
 #ifdef PIXELVR_HAVE_MEDIA
         if (const MediaEngine* e = clipTimelineEngine(selectedScreen_)) return e->position();
@@ -3912,6 +3959,7 @@ double App::curPosition() {
 }
 
 double App::curDuration() {
+    if (cur().musicNetworkPaused) return 0.0;
     if (cur().picture) {  // no timeline, except for a slideshow clip with a known length
 #ifdef PIXELVR_HAVE_MEDIA
         if (const MediaEngine* e = clipTimelineEngine(selectedScreen_)) return e->duration();
@@ -3948,6 +3996,11 @@ int App::curLive() {
 }
 
 void App::curTogglePause() {
+    if (cur().musicNetworkPaused && !cur().queue.empty()) {
+        cur().musicNetworkPaused = false;
+        playQueueTrack(selectedScreen_, cur().queue.current());
+        return;
+    }
     if (cur().picture) {  // Play / Pause starts and stops the slideshow
         pictureToggleSlideshow(selectedScreen_);
         return;
@@ -4022,13 +4075,13 @@ bool App::multiScreenEnabled() const {
 
 int App::openScreenCount() const {
     int n = 0;
-    for (const ScreenState& sc : screens_) n += (sc.open || sc.opening) ? 1 : 0;
+    for (int i = 0; i < VulkanRenderer::kMaxVideoSlots; ++i) n += slotActive(i) ? 1 : 0;
     return n;
 }
 
 int App::freeScreenSlot() const {
     for (int slot = 1; slot < VulkanRenderer::kMaxVideoSlots; ++slot) {
-        if (!screens_[slot].open && !screens_[slot].opening) return slot;
+        if (!slotActive(slot)) return slot;
     }
     return -1;
 }
@@ -4358,7 +4411,7 @@ void App::openPlayTargetMenu(const std::string& path) {
     // Cancel; the renderer draws them as live preview tiles.
     actionMenu_.options.clear();
     for (int slot = 0; slot < VulkanRenderer::kMaxVideoSlots; ++slot) {
-        actionMenu_.options.push_back((screens_[slot].open || screens_[slot].opening) ? "Replace" : "Add");
+        actionMenu_.options.push_back(slotActive(slot) ? "Replace" : "Add");
     }
     actionMenu_.options.push_back("Cancel");
     actionMenu_.selectedOption = selectedScreen_;
@@ -5494,7 +5547,7 @@ void App::loadWeb(int slot, const std::string& url, bool kiosk, bool forceIncogn
         selectScreen(slot);
         return;
     }
-    if (screens_[slot].open || screens_[slot].opening) clearSlotKeepLayout(slot);  // also a load in flight
+    if (slotActive(slot)) clearSlotKeepLayout(slot);  // also a load in flight
     BrowserHost::Options opt;
     opt.kiosk = kiosk;
     opt.incognito = wantIncognito;
@@ -5782,7 +5835,7 @@ void App::deleteNetworkEntry(const std::string& path) {
     }
     // A playing or paused file keeps its stream open on the share: stop it first (as Move asks).
     for (int i = 0; i < VulkanRenderer::kMaxVideoSlots; ++i) {
-        if ((screens_[i].open || screens_[i].opening) && !screens_[i].path.empty() && pathIsUnder(screens_[i].path, path)) {
+        if (slotActive(i) && !screens_[i].path.empty() && pathIsUnder(screens_[i].path, path)) {
             showNotice(fe->isDir ? "Stop the video first: a file in this folder is playing"
                                  : "Stop the video first: it is playing",
                        true);
@@ -5896,7 +5949,7 @@ void App::startVaultMove(bool lockWhenDone) {
     }
     // Vault films keep their readers open: close them, the files move.
     for (int i = 0; i < VulkanRenderer::kMaxVideoSlots; ++i) {
-        if ((screens_[i].open || screens_[i].opening) && VaultManager::isPrivatePath(screens_[i].path)) closeMedia(i);
+        if (slotActive(i) && VaultManager::isPrivatePath(screens_[i].path)) closeMedia(i);
     }
     if (picking()) cancelPick(false);
     FileOps::Request r;
@@ -7174,7 +7227,12 @@ int App::run() {
             if (!hubShown && !actionMenu_.visible && !textEntry_.active && !screensUnlocked_ && movingScreen_ < 0) {
                 int ms = -1;
                 const int mh = renderer_.musicHover(ms);
-                if (ms >= 0 && screens_[ms].open && !screens_[ms].picture && screens_[ms].engine.audioOnly()) {
+                const bool musicReady =
+                    ms >= 0 && !screens_[ms].picture && !screens_[ms].web &&
+                    ((screens_[ms].open && !screens_[ms].opening && !screens_[ms].openAbandoned &&
+                      screens_[ms].engine.audioOnly()) ||
+                     screens_[ms].musicNetworkPaused);
+                if (musicReady) {
                     ScreenState& sc = screens_[ms];
                     using VR = VulkanRenderer;
                     if (in.select && mh != VR::kMusicNone && mh != VR::kMusicList) {
@@ -7184,7 +7242,12 @@ int App::run() {
                         } else if (mh == VR::kMusicRepeat) {
                             sc.queue.cycleRepeat();
                         } else if (mh == VR::kMusicPlay) {
-                            sc.engine.togglePause();
+                            if (sc.musicNetworkPaused && !sc.queue.empty()) {
+                                sc.musicNetworkPaused = false;
+                                playQueueTrack(ms, sc.queue.current());
+                            } else {
+                                sc.engine.togglePause();
+                            }
                         } else if (mh == VR::kMusicPrev) {
                             musicPrevious(ms);
                         } else if (mh == VR::kMusicNext) {
@@ -7398,7 +7461,7 @@ int App::run() {
             // classic single main screen; audio follows the chosen mode.
             if (!multiScreenEnabled()) {
                 for (int slot = 1; slot < VulkanRenderer::kMaxVideoSlots; ++slot) {
-                    if (screens_[slot].open || screens_[slot].opening) closeMedia(slot);
+                    if (slotActive(slot)) closeMedia(slot);
                 }
                 if (selectedScreen_ != 0) selectScreen(0);
                 if (singleMoved_ && movingScreen_ < 0 &&
@@ -7495,7 +7558,7 @@ int App::run() {
 #endif
             renderer_.setMultiScreen(multiScreenEnabled() && openScreenCount() > 0, selectedScreen_);
             if (!multiScreenEnabled() || openScreenCount() == 0) screensUnlocked_ = false;
-            renderer_.setScreenControls(multiScreenEnabled() && (cur().open || cur().opening), selectedScreen_ + 1,
+            renderer_.setScreenControls(multiScreenEnabled() && slotActive(selectedScreen_), selectedScreen_ + 1,
                                         cur().muted, screensUnlocked_,
                                         screensUnlocked_ ? numbersWhileUnlocked_ : settings_.screenNumbers());
             renderer_.setBrowserViewMode(static_cast<VulkanRenderer::BrowserViewMode>(settings_.browserViewMode()));
@@ -7818,7 +7881,7 @@ int App::run() {
                     // A web page as the selected screen: B is always its page back, wherever the laser
                     // is (the dock hides with View / bumper + Menu / its own button there).
                     webHosts_[selectedScreen_].back();
-                } else if (cur().open && renderer_.controlBarVisible()) {
+                } else if ((cur().open || cur().musicNetworkPaused) && renderer_.controlBarVisible()) {
                     dismissHud(in, nowT);  // HUD shown during playback: hide it
                 }
             }
@@ -9151,7 +9214,7 @@ int App::run() {
                                 } else if (actionMenu_.page == menupage::ScreenPicker) {
                                     // Screen picker: 0..2 = screen slot tile, 3 = Cancel.
                                     if (chosen < VulkanRenderer::kMaxVideoSlots) {
-                                        const bool occupied = screens_[chosen].open || screens_[chosen].opening;
+                                        const bool occupied = slotActive(chosen);
                                         if (!occupied && !decoderBudgetAllows(pendingPlayPath_)) {
                                             actionMenu_.subtitle = "Not enough decoder capacity - close a screen first";
                                         } else {
@@ -9779,7 +9842,7 @@ int App::run() {
 #endif
                     }
 #ifdef PIXELVR_HAVE_MEDIA
-                    else if (cur().open &&
+                    else if ((cur().open || cur().musicNetworkPaused) &&
                              cb == VulkanRenderer::CtrlButton::PlayPause) {
                         curTogglePause();
                     } else if (cur().open &&
@@ -10041,7 +10104,7 @@ int App::run() {
                     }
                 }
 #ifdef PIXELVR_HAVE_MEDIA
-                if (in.togglePlay && cur().open) {
+                if (in.togglePlay && (cur().open || cur().musicNetworkPaused)) {
                     curTogglePause();
                     interacted = true;
                 }
@@ -10078,7 +10141,9 @@ int App::run() {
                     }
                 }
                 // Previous / Next: the music view's track buttons (video: nothing yet).
-                if ((in.previous || in.next) && cur().open && !cur().web && !cur().picture && cur().engine.audioOnly()) {
+                if ((in.previous || in.next) && !cur().web && !cur().picture &&
+                    ((cur().open && !cur().opening && !cur().openAbandoned && cur().engine.audioOnly()) ||
+                     cur().musicNetworkPaused)) {
                     if (in.previous) musicPrevious(selectedScreen_);
                     else musicNext(selectedScreen_);
                     interacted = true;
@@ -10089,7 +10154,7 @@ int App::run() {
                     cur().muted = !cur().muted;
                     interacted = true;
                 }
-                if (in.stop && (cur().open || cur().opening)) {
+                if (in.stop && slotActive(selectedScreen_)) {
                     if (!returnFromPlex(selectedScreen_)) closeMedia();
 #ifdef PIXELVR_HAVE_FREETYPE
                     if (openScreenCount() == 0) browser_.open();
@@ -10206,9 +10271,9 @@ int App::run() {
                 if (interacted) {
                     lastControllerActivity_ = nowT;
                 }
-                const bool paused = (cur().open && curPaused()) || cur().opening;
+                const bool paused = (cur().open && curPaused()) || cur().opening || cur().musicNetworkPaused;
                 const bool controlsUp =
-                    (cur().open || cur().opening) && !hudDismissed_ &&
+                    slotActive(selectedScreen_) && !hudDismissed_ &&
                     (paused || (controllersEngaged && (in.controllers[0].active ||
                                                        in.controllers[1].active)));
                 float progress = 0.0f;

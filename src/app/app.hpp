@@ -599,6 +599,12 @@ private:
         MusicQueue queue;    // audio files: single track or Play Folder queue
 #endif
         int musicFirst = 0;  // first queue row shown in the music view
+        bool musicScreen = false;         // keeps music view and cover frame across queued track opens
+        bool musicNetworkPaused = false;  // paused on a share network/login error instead of skipping
+        bool musicHeldPaused = false;     // cached paused state while the next track opens
+#ifdef PIXELVR_HAVE_MEDIA
+        AudioTags musicTags;              // cached tags of the active/last track while opening or paused
+#endif
         // "Play Folder" on music: carried from loadMedia into finishLoadMedia once open() finishes.
         bool openMusicFolder = false;
         std::vector<std::string> openMusicList;
@@ -679,6 +685,9 @@ private:
     int selectedScreen_ = 0;
     ScreenState& cur() { return screens_[selectedScreen_]; }
     bool multiScreenEnabled() const;
+    bool slotActive(int slot) const {
+        return screens_[slot].open || screens_[slot].opening || screens_[slot].musicNetworkPaused;
+    }
     int openScreenCount() const;
     int freeScreenSlot() const;  // first unused extra slot, or -1
     void selectScreen(int slot);

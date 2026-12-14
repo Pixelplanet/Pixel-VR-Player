@@ -81,7 +81,7 @@ void App::openPicture(const std::string& path, int slot, bool startPlaying,
     // Whatever was on this screen (a video, a web page, another picture) goes; its place in the layout stays.
     if (sc.picture) {
         closePicture(slot);  // (a turn waiting for its write is written now)
-    } else if (sc.open || sc.opening) {
+    } else if (slotActive(slot)) {
         clearSlotKeepLayout(slot);
     }
     // The folder's pictures (and .webm clips, which play like animated GIFs), in the file browser's order
