@@ -2085,14 +2085,16 @@ static void testMovieFolders() {
     tree[R].pop_back();
 
     // The six sort orders, no rows (the browser is not showing that folder): names, dates and sizes.
-    struct Order { int mode; bool rev; const char* want; };
+    // (A share's folder cards have no size in the browser, so Largest keeps their name order there and
+    // only the files go by size; on the disk a folder card's size is its largest file's.)
+    struct Order { int mode; bool rev; const char* want; const char* wantShare; };
     const Order orders[] = {
-        {0, false, "a2.mp4 a.mkv s.mp4 aaa.mkv loose.mp4 "},  // "A 2/" < "A/" < "Subbed/"; files A-Z
-        {0, true, "s.mp4 a.mkv a2.mp4 loose.mp4 aaa.mkv "},
-        {1, false, "a.mkv s.mp4 a2.mp4 loose.mp4 aaa.mkv "},   // folders by their date, newest first; files too
-        {1, true, "a2.mp4 s.mp4 a.mkv aaa.mkv loose.mp4 "},
-        {2, false, "a2.mp4 s.mp4 a.mkv aaa.mkv loose.mp4 "},   // by size, largest first
-        {2, true, "a.mkv s.mp4 a2.mp4 loose.mp4 aaa.mkv "},
+        {0, false, "a2.mp4 a.mkv s.mp4 aaa.mkv loose.mp4 ", "a2.mp4 a.mkv s.mp4 aaa.mkv loose.mp4 "},  // "A 2/" < "A/" < "Subbed/"; files A-Z
+        {0, true, "s.mp4 a.mkv a2.mp4 loose.mp4 aaa.mkv ", "s.mp4 a.mkv a2.mp4 loose.mp4 aaa.mkv "},
+        {1, false, "a.mkv s.mp4 a2.mp4 loose.mp4 aaa.mkv ", "a.mkv s.mp4 a2.mp4 loose.mp4 aaa.mkv "},   // folders by their date, newest first; files too
+        {1, true, "a2.mp4 s.mp4 a.mkv aaa.mkv loose.mp4 ", "a2.mp4 s.mp4 a.mkv aaa.mkv loose.mp4 "},
+        {2, false, "a2.mp4 s.mp4 a.mkv aaa.mkv loose.mp4 ", "a2.mp4 a.mkv s.mp4 aaa.mkv loose.mp4 "},   // by size, largest first
+        {2, true, "a.mkv s.mp4 a2.mp4 loose.mp4 aaa.mkv ", "a2.mp4 a.mkv s.mp4 loose.mp4 aaa.mkv "},
     };
     for (const Order& o : orders) {
         req = PlayFolderRequest{};
@@ -2100,8 +2102,8 @@ static void testMovieFolders() {
         req.sortMode = o.mode;
         req.sortRev = o.rev;
         plan = planPlayFolder(req, lister);
-        check(plan.ok && base(plan.groups.videos) == o.want && plan.start == R + "/A/a.mkv",
-              std::string("a movie folder listed without the browser's rows: ") +
+        check(plan.ok && base(plan.groups.videos) == o.wantShare && plan.start == R + "/A/a.mkv",
+              std::string("a movie folder on a share listed without the browser's rows: ") +
                   (o.mode == 0 ? "Name" : o.mode == 1 ? "Newest" : "Largest") + (o.rev ? " reversed" : "") +
                   " order like the browser's (got: " + base(plan.groups.videos) + ")");
     }

@@ -138,9 +138,19 @@ MoviePlaylist resolveMoviePlaylist(const std::vector<FolderMediaEntry>& rows, co
 
 // The browser's order for folder cards (label "name/", Newest by date, Largest by size), for the movie
 // folders of a listing the browser is not showing: only the folders' slots are sorted, among
-// themselves. A movie folder's own size is not known without looking deeper, so its movie's size stands
-// in for it. Headless-tested in all six orders.
-void orderMovieItemsLikeBrowser(std::vector<MovieItem>& items, int sortMode, bool sortReversed);
+// themselves. The browser gives a folder card a size only on the disk (its largest playable file, here
+// its movie's size stands in); a share's folder (and a vault's) has none, so Largest is the name order
+// there: `dirSizes` false. Headless-tested in all six orders.
+void orderMovieItemsLikeBrowser(std::vector<MovieItem>& items, int sortMode, bool sortReversed, bool dirSizes = true);
+
+#ifdef PIXELVR_HAVE_MEDIA
+class RemoteFolderLister;
+// The lister Play Folder's worker uses: network folders (SMB through `remote`, so one connection serves
+// all the folders of a share; sftp / dav(s) as listRemoteFolder) and local folders (the vault's names
+// decrypted). A private folder (vault, vault share) is refused while the vault is locked. `cancelled`
+// (optional) ends a share listing early. `remote` must outlive the returned lister.
+FolderLister makeFolderLister(RemoteFolderLister& remote, const std::function<bool()>& cancelled = {});
+#endif
 
 // What Play Folder (a folder card or a video file) plays, worked out on a worker.
 struct PlayFolderRequest {

@@ -3776,6 +3776,227 @@ void thumbHiddenTests() {
 
 // Pictures on a share: listed as pictures, decoded in full (EXIF turn, GIF frames), thumbnails with the
 // right size, and a broken/oversized read fails without a name in the error.
+// Play Folder's movie folders on a share (docs/PICTURE_VIEWER.md 10.1): "Movie Shelf" holds four folders with
+// one movie each (a subtitle, an .nfo, a poster, a Subs folder), four that are not movie folders, and two
+// loose videos. The playlist a folder card gets is the movies in the browser's order, the same with the
+// browser's rows as without them, in all six sort orders; its keys are the listing's size and date (the
+// filmstrip's thumbnail keys); the chosen folder is listed first under a cap; a cancel is quick; and the
+// SMB connection is made once for all the folders.
+void movieFolderTests(const Target& t) {
+    const std::string tag = "movies/" + t.id + ": ";
+    const std::string shelf = t.base + "/Movie Shelf";
+    const fs::path disk = t.dir / "Movie Shelf";
+    struct Item {
+        std::string label, path;
+        long long mtime = 0, size = 0;
+    };
+    auto stamp = [](const fs::path& p) {  // (seconds since the epoch, as a server lists them)
+        std::error_code ec;
+        const auto ft = fs::last_write_time(p, ec);
+        return static_cast<long long>(std::chrono::duration_cast<std::chrono::seconds>(
+                                          std::chrono::clock_cast<std::chrono::system_clock>(ft).time_since_epoch())
+                                          .count());
+    };
+    // What the served copy holds: the four movie folders (their movie's size, the folder's date) and the two loose files.
+    const std::vector<std::pair<std::string, std::string>> movieDirs = {
+        {"Alpha (1999)", "Alpha.mp4"}, {"Beta & Co", "Beta.mkv"}, {"Gamma", "gamma.mp4"}, {"Gamma 2", "gamma two.mp4"}};
+    std::vector<Item> dirItems, fileItems;
+    bool treeOk = fs::is_directory(disk);
+    for (const auto& m : movieDirs) {
+        const fs::path f = disk / m.first / m.second;
+        std::error_code ec;
+        treeOk = treeOk && fs::is_regular_file(f, ec);
+        dirItems.push_back({m.first + "/", shelf + "/" + m.first + "/" + m.second, stamp(disk / m.first),
+                            treeOk ? static_cast<long long>(fs::file_size(f, ec)) : 0});
+    }
+    for (const char* n : {"loose.mp4", "aaa loose.mkv"}) {
+        std::error_code ec;
+        treeOk = treeOk && fs::is_regular_file(disk / n, ec);
+        fileItems.push_back({n, shelf + "/" + n, stamp(disk / n), treeOk ? static_cast<long long>(fs::file_size(disk / n, ec)) : 0});
+    }
+    if (!check(treeOk, tag + "the Movie Shelf is in the served copy")) return;
+    // The browser's order, as the share shows it: folders (no size on a share: ties in Largest fall to the
+    // name), then files; `rev` flips the key only.
+    auto expected = [&](int mode, bool rev) {
+        auto order = [mode, rev](bool dirs) {
+            return [mode, rev, dirs](const Item& a, const Item& b) {
+                if (mode == 1 && a.mtime != b.mtime) return rev ? a.mtime < b.mtime : a.mtime > b.mtime;
+                if (mode == 2 && !dirs && a.size != b.size) return rev ? a.size < b.size : a.size > b.size;
+                if (mode == 0 && rev) return b.label < a.label;
+                return a.label < b.label;
+            };
+        };
+        std::vector<Item> d = dirItems, f = fileItems;
+        std::stable_sort(d.begin(), d.end(), order(true));
+        std::stable_sort(f.begin(), f.end(), order(false));
+        std::vector<std::string> out;
+        for (const Item& i : d) out.push_back(i.path);
+        for (const Item& i : f) out.push_back(i.path);
+        return out;
+    };
+    auto fromBrowser = [&](const Browser& b, const std::string& folder) {  // (as App::browsedFolderRows copies them)
+        std::vector<FolderMediaEntry> out;
+        for (const Browser::Entry& e : b.entries()) {
+            if (e.isBack || e.isNetwork || e.path.empty() || folderParentOf(e.path) != folder) continue;
+            FolderMediaEntry r;
+            r.path = e.path;
+            r.name = e.label;
+            if (e.isDir && !r.name.empty() && r.name.back() == '/') r.name.pop_back();
+            r.size = e.size;
+            r.mtime = e.mtime;
+            r.dir = e.isDir;
+            out.push_back(std::move(r));
+        }
+        return out;
+    };
+    auto join = [](const std::vector<std::string>& v) {
+        std::string s;
+        for (const std::string& p : v) s += p.substr(p.rfind('/') + 1) + " | ";
+        return s;
+    };
+    const char* const names[3] = {"Name", "Newest", "Largest"};
+    Browser b;
+    if (!navigate(b, shelf)) {
+        check(false, tag + "the Movie Shelf opens");
+        return;
+    }
+    const std::string chosen = shelf + "/Gamma 2";
+    for (int mode = 0; mode < 3; ++mode) {
+        for (bool rev : {false, true}) {
+            const std::string what = std::string(names[mode]) + (rev ? " reversed" : "");
+            const std::vector<std::string> want = expected(mode, rev);
+            RemoteFolderLister lister;
+            PlayFolderRequest req;
+            req.dir = chosen;
+            req.sortMode = mode;
+            req.sortRev = rev;
+            PlayFolderPlan noRows = planPlayFolder(req, makeFolderLister(lister));
+            b.setSortMode(mode, rev);
+            req.haveRows = true;
+            req.rows = fromBrowser(b, shelf);
+            PlayFolderPlan withRows = planPlayFolder(req, makeFolderLister(lister));
+            check(noRows.ok && noRows.groups.videos == want && noRows.start == shelf + "/Gamma 2/gamma two.mp4",
+                  tag + what + ": a movie folder's card, the folder listed (no rows): the movies in the browser's order, starting with its own",
+                  noRows.ok ? "got " + join(noRows.groups.videos) : "not ok");
+            check(withRows.ok && withRows.groups.videos == want && withRows.start == noRows.start,
+                  tag + what + ": ... and with the browser's rows (the share's own order): the same playlist",
+                  withRows.ok ? "got " + join(withRows.groups.videos) : "not ok");
+        }
+    }
+    // Keys: what the listing says, for every video (the filmstrip's network thumbnail key).
+    {
+        RemoteFolderLister lister;
+        PlayFolderRequest req;
+        req.dir = chosen;
+        PlayFolderPlan plan = planPlayFolder(req, makeFolderLister(lister));
+        int right = 0, all = 0;
+        for (const std::vector<Item>* v : {&dirItems, &fileItems}) {
+            for (const Item& i : *v) {
+                ++all;
+                const std::string rel = i.path.substr(shelf.size() + 1);
+                for (const FolderMediaEntry& k : plan.keys) {
+                    if (k.path == i.path && k.size == i.size && k.mtime == stamp(disk / rel)) ++right;
+                }
+            }
+        }
+        check(right == all, tag + "the plan's keys: every movie's size and date as listed, the movies inside folders included",
+              std::to_string(right) + " of " + std::to_string(all));
+        check(plan.movieFolders == 4 && plan.dirsLooked == 8 && plan.dirsSkipped == 0,
+              tag + "of the 8 folders 4 are movie folders (two videos, pictures, a .webm clip and an empty one are not)",
+              std::to_string(plan.movieFolders) + " of " + std::to_string(plan.dirsLooked));
+    }
+    // The shelf's own card: its movie folders' movies, then its two files (no pictures), played as a playlist.
+    {
+        RemoteFolderLister lister;
+        PlayFolderRequest req;
+        req.dir = shelf;
+        PlayFolderPlan plan = planPlayFolder(req, makeFolderLister(lister));
+        check(plan.ok && plan.groups.videos == expected(0, false) && plan.groups.pictures.empty() && plan.start.empty() &&
+                  folderPlayChoice(plan.groups) == FolderPlayChoice::Videos,
+              tag + "Play Folder on the shelf's card: the four movies and the two files as one playlist", join(plan.groups.videos));
+    }
+    // A video file: the browsed folder's playlist, starting at that file.
+    {
+        b.setSortMode(0, false);
+        RemoteFolderLister lister;
+        PlayFolderRequest req;
+        req.file = shelf + "/loose.mp4";
+        req.haveRows = true;
+        req.rows = fromBrowser(b, shelf);
+        PlayFolderPlan plan = planPlayFolder(req, makeFolderLister(lister));
+        check(plan.ok && plan.groups.videos == expected(0, false) && plan.start == req.file,
+              tag + "Play Folder on a movie file: the same playlist, starting at that file", join(plan.groups.videos));
+    }
+    // A cap: the chosen folder first, then the first in the order; the rest left out.
+    {
+        RemoteFolderLister lister;
+        PlayFolderRequest req;
+        req.dir = shelf;  // (a parent: all its folders are candidates)
+        req.limits.maxDirs = 3;
+        PlayFolderPlan plan = planPlayFolder(req, makeFolderLister(lister));
+        check(plan.ok && plan.dirsLooked == 3 && plan.dirsSkipped == 5 && plan.movieFolders >= 1 && plan.movieFolders <= 3,
+              tag + "a cap of 3 folders: three looked into, the other five left out, what was found kept",
+              std::to_string(plan.dirsLooked) + " looked, " + std::to_string(plan.dirsSkipped) + " left out, " +
+                  std::to_string(plan.movieFolders) + " movie folders");
+        PlayFolderRequest one;
+        one.dir = chosen;
+        one.limits.maxDirs = 1;
+        one.haveRows = true;
+        one.rows = fromBrowser(b, shelf);
+        plan = planPlayFolder(one, makeFolderLister(lister));
+        check(plan.ok && plan.dirsLooked == 1 && plan.start == shelf + "/Gamma 2/gamma two.mp4" &&
+                  std::find(plan.groups.videos.begin(), plan.groups.videos.end(), plan.start) != plan.groups.videos.end(),
+              tag + "a cap of 1: the folder Play Folder was chosen on is still looked into and plays");
+    }
+    // A cancel is quick: the lister is asked once more, then the job ends without waiting for the rest.
+    {
+        RemoteFolderLister lister;
+        std::atomic<int> calls{0};
+        const std::function<bool()> cancelled = [&] { return calls.load() >= 2; };
+        FolderLister inner = makeFolderLister(lister, cancelled);
+        FolderLister counting = [&](const std::string& d, std::vector<FolderMediaEntry>& o, std::string& e) {
+            ++calls;
+            return inner(d, o, e);
+        };
+        PlayFolderRequest req;
+        req.dir = shelf;
+        const auto t0 = Clock::now();
+        PlayFolderPlan plan = planPlayFolder(req, counting, cancelled);
+        check(plan.cancelled && calls.load() <= 3 && since(t0) < 3.0, tag + "a cancel ends the job at once (no more folders are asked for)",
+              std::to_string(calls.load()) + " listings, " + std::to_string(since(t0)).substr(0, 5) + " s");
+        std::vector<RemoteEntry> r;
+        std::string err;
+        const bool ok = listRemoteFolder(shelf, r, err, [] { return true; });
+        check(!ok && err == kRemoteListCancelled, tag + "listRemoteFolder with a cancel already given does not even start");
+    }
+    // The connection: listing the 8 folders through one RemoteFolderLister against one connect each.
+    {
+        const std::vector<std::string> dirs = {"Alpha (1999)", "Beta & Co", "Gamma", "Gamma 2", "Double Feature", "Poster Wall", "Clip Box", "Nothing Here"};
+        double sharedSecs = 0, plainSecs = 0;
+        int got = 0;
+        for (int round = 0; round < 3; ++round) {
+            RemoteFolderLister lister;
+            auto t0 = Clock::now();
+            for (const std::string& d : dirs) {
+                std::vector<RemoteEntry> r;
+                std::string err;
+                if (lister.list(shelf + "/" + d, r, err)) ++got;
+            }
+            sharedSecs += since(t0);
+            t0 = Clock::now();
+            for (const std::string& d : dirs) {
+                std::vector<RemoteEntry> r;
+                std::string err;
+                listRemoteFolder(shelf + "/" + d, r, err);
+            }
+            plainSecs += since(t0);
+        }
+        check(got == 24, tag + "one RemoteFolderLister lists all 8 folders (3 rounds)", std::to_string(got) + " of 24");
+        info(tag + "8 folder listings, 3 rounds", "kept connection " + std::to_string(sharedSecs / 3).substr(0, 5) + " s, a connection each " +
+                                                     std::to_string(plainSecs / 3).substr(0, 5) + " s");
+    }
+}
+
 void pictureTests(const Target& t) {
     const std::string tag = "pictures/" + t.id + ": ";
     Browser b;
@@ -3872,7 +4093,7 @@ int main(int argc, char** argv) {
     std::string confFile;
     bool probe = false;
     bool vaultChild = false;  // --vault-thumbs: the vault-share thumbnail checks (run as a child)
-    std::set<std::string> only;  // --only login,list,sort,play,download,robust,thumbs,pictures,links,delete,logs
+    std::set<std::string> only;  // --only login,list,sort,play,download,robust,thumbs,pictures,movies,links,delete,logs
     std::set<std::string> targets;  // --targets smb-guest,smb-secure,smb-locked,sftp,dav (default: all)
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--conf") && i + 1 < argc) confFile = argv[++i];
@@ -3888,7 +4109,7 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(argv[i], "--probe")) probe = true;
         else if (!std::strcmp(argv[i], "--vault-thumbs")) vaultChild = true;
         else {
-            std::fprintf(stderr, "usage: net_test [--conf <file>] [--only login,list,sort,play,download,robust,thumbs,pictures,links,delete,logs] [--probe]\n");
+            std::fprintf(stderr, "usage: net_test [--conf <file>] [--only login,list,sort,play,download,robust,thumbs,pictures,movies,links,delete,logs] [--probe]\n");
             return 100;
         }
     }
@@ -4031,6 +4252,9 @@ int main(int argc, char** argv) {
     });
     section("pictures", "pictures on shares", [&] {
         for (const char* id : five) pictureTests(target(id));
+    });
+    section("movies", "Play Folder: movie folders on shares", [&] {
+        for (const char* id : five) movieFolderTests(target(id));
     });
     section("links", "symlinks over SMB (smbScanLinks)", [&] {
         if (have("smb-links")) linkTests();

@@ -3,6 +3,9 @@
 #include "app/vault_crypto.hpp"
 #include "app/vault_manager.hpp"
 #include "net/remote_fs.hpp"
+#ifdef PIXELVR_HAVE_MEDIA
+#include "media/media_engine.hpp"
+#endif
 #include "util/media_files.hpp"
 #include "util/vr_names.hpp"
 
@@ -241,7 +244,7 @@ MoviePlaylist resolveMoviePlaylist(const std::vector<FolderMediaEntry>& rows, co
     return out;
 }
 
-void orderMovieItemsLikeBrowser(std::vector<MovieItem>& items, int sortMode, bool sortReversed) {
+void orderMovieItemsLikeBrowser(std::vector<MovieItem>& items, int sortMode, bool sortReversed, bool dirSizes) {
     const int mode = ((sortMode % 3) + 3) % 3;
     const bool rev = sortReversed;
     std::vector<std::size_t> at;  // the movie folders' slots
@@ -252,9 +255,9 @@ void orderMovieItemsLikeBrowser(std::vector<MovieItem>& items, int sortMode, boo
         dirs.push_back(items[i]);
     }
     // (Browser's order for folders: the shown label "name/" is the key in Name and the tie-break.)
-    std::stable_sort(dirs.begin(), dirs.end(), [mode, rev](const MovieItem& a, const MovieItem& b) {
+    std::stable_sort(dirs.begin(), dirs.end(), [mode, rev, dirSizes](const MovieItem& a, const MovieItem& b) {
         if (mode == 1 && a.dirMtime != b.dirMtime) return rev ? a.dirMtime < b.dirMtime : a.dirMtime > b.dirMtime;
-        if (mode == 2 && a.size != b.size) return rev ? a.size < b.size : a.size > b.size;
+        if (mode == 2 && dirSizes && a.size != b.size) return rev ? a.size < b.size : a.size > b.size;
         const std::string la = lastComponent(a.dir) + "/", lb = lastComponent(b.dir) + "/";
         if (mode == 0 && rev) return lb < la;
         return la < lb;
@@ -297,6 +300,8 @@ PlayFolderPlan planPlayFolder(const PlayFolderRequest& req, const FolderLister& 
         plan.dirsSkipped = mp.dirsSkipped;
         plan.movieFolders = mp.movieFolders;
     };
+    // (The browser's folder cards have a size only on the disk, outside the vault: see orderMovieItemsLikeBrowser.)
+    const bool dirSizes = !req.dir.empty() && !isRemotePath(req.dir) && !VaultManager::isPrivatePath(req.dir);
     const auto byLabel = [](const FolderMediaEntry& a, const FolderMediaEntry& b) { return a.name + "/" < b.name + "/"; };
 
     if (!req.dir.empty()) {
@@ -354,7 +359,7 @@ PlayFolderPlan planPlayFolder(const PlayFolderRequest& req, const FolderLister& 
                 plan.cancelled = true;
                 return plan;
             }
-            if (!req.haveRows) orderMovieItemsLikeBrowser(mp.items, req.sortMode, req.sortRev);
+            if (!req.haveRows) orderMovieItemsLikeBrowser(mp.items, req.sortMode, req.sortRev, dirSizes);
             takeResult(mp, plan.groups.videos);
             plan.start = movie.path;
             return plan;
@@ -370,7 +375,7 @@ PlayFolderPlan planPlayFolder(const PlayFolderRequest& req, const FolderLister& 
             plan.cancelled = true;
             return plan;
         }
-        orderMovieItemsLikeBrowser(mp.items, req.sortMode, req.sortRev);  // (the browser shows the parent, not this)
+        orderMovieItemsLikeBrowser(mp.items, req.sortMode, req.sortRev, dirSizes);  // (the browser shows the parent, not this)
         std::vector<std::string> videos;
         takeResult(mp, videos);
         videos.insert(videos.end(), plan.groups.videos.begin(), plan.groups.videos.end());
@@ -394,6 +399,32 @@ PlayFolderPlan planPlayFolder(const PlayFolderRequest& req, const FolderLister& 
     plan.start = req.file;
     return plan;
 }
+
+#ifdef PIXELVR_HAVE_MEDIA
+FolderLister makeFolderLister(RemoteFolderLister& remote, const std::function<bool()>& cancelled) {
+    return [&remote, cancelled](const std::string& dir, std::vector<FolderMediaEntry>& out, std::string& err) {
+        out.clear();
+        if (VaultManager::isPrivatePath(dir) && !VaultManager::instance().isUnlocked()) {
+            err = "locked";
+            return false;
+        }
+        if (!isRemotePath(dir)) return scanLocalFolderMedia(dir, out, err, true);
+        std::vector<RemoteEntry> rows;
+        if (!remote.list(dir, rows, err, cancelled)) return false;
+        for (const RemoteEntry& r : rows) {
+            if (r.name.empty() || r.name[0] == '.' || r.hidden) continue;
+            FolderMediaEntry e;
+            e.path = joinFolderPath(dir, r.name);
+            e.name = r.name;
+            e.size = static_cast<long long>(r.size);
+            e.mtime = r.mtime;
+            e.dir = r.dir;
+            out.push_back(std::move(e));
+        }
+        return true;
+    };
+}
+#endif
 
 bool matchesFolderMediaKind(FolderMediaKind kind, const std::string& name) {
     switch (kind) {

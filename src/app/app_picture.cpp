@@ -1221,36 +1221,13 @@ void App::startFolderPlayJob(const PlayFolderRequest& request, const std::string
 #ifdef PIXELVR_HAVE_MEDIA
         // One object for all the folders of this job: an SMB share is connected once, not per folder.
         RemoteFolderLister remoteLister;
-#endif
-        const FolderLister lister = [&](const std::string& dir, std::vector<FolderMediaEntry>& out, std::string& err) {
-            out.clear();
-            if (VaultManager::isPrivatePath(dir) && !VaultManager::instance().isUnlocked()) {
-                err = "locked";
-                return false;
-            }
-#ifdef PIXELVR_HAVE_MEDIA
-            if (isRemotePath(dir)) {
-                std::vector<RemoteEntry> rows;
-                if (!remoteLister.list(dir, rows, err, cancelled)) return false;
-                for (const RemoteEntry& r : rows) {
-                    if (r.name.empty() || r.name[0] == '.' || r.hidden) continue;
-                    FolderMediaEntry e;
-                    e.path = joinFolderPath(dir, r.name);
-                    e.name = r.name;
-                    e.size = static_cast<long long>(r.size);
-                    e.mtime = r.mtime;
-                    e.dir = r.dir;
-                    out.push_back(std::move(e));
-                }
-                return true;
-            }
-#endif
-            if (isRemotePath(dir)) {
-                err = "no network support";
-                return false;
-            }
-            return scanLocalFolderMedia(dir, out, err, true);
+        const FolderLister lister = makeFolderLister(remoteLister, cancelled);
+#else
+        const FolderLister lister = [](const std::string&, std::vector<FolderMediaEntry>&, std::string& err) {
+            err = "no media support";
+            return false;
         };
+#endif
         PlayFolderPlan plan = planPlayFolder(req, lister, cancelled);
         if (job->cancelled.load(std::memory_order_acquire)) return;
         job->plan = std::move(plan);
