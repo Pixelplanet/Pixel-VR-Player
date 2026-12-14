@@ -70,7 +70,8 @@ struct FolderPlayGroups {
     // Videos, flat and 180 / 360 mixed: the playlist (a VR one switches the screen to immersive and back).
     std::vector<std::string> videos;
     std::vector<char> videoVr;  // per video: 180 / 360 by its name (vrNameIsImmersive), else flat
-    bool empty() const { return pictures.empty() && videos.empty(); }
+    std::vector<std::string> audio;     // audio files: the music queue
+    bool empty() const { return pictures.empty() && videos.empty() && audio.empty(); }
     int vrCount() const {
         int n = 0;
         for (char v : videoVr) n += v ? 1 : 0;
@@ -82,24 +83,29 @@ struct FolderPlayGroups {
         return vr > 0 && vr < static_cast<int>(videos.size());
     }
 };
-// Splits a folder listing (sorted here) into those two groups, each in the browser's order.
+// Splits a folder listing (sorted here) into those groups, each in the browser's order
+// (audio in Name mode uses natural track order so "2 x" comes before "10 x").
 FolderPlayGroups folderPlayGroups(std::vector<FolderMediaEntry> entries, int sortMode, bool sortReversed);
 
-// What Play Folder on a folder does, from those groups: one group starts at its first item; pictures and
-// videos, or flat and VR videos, are put to the user as a question (folderPlayRows); nothing playable gets
-// a notice. `hasStart`: the playlist starts at a chosen video (a movie folder's card), which plays without
-// a question. Headless-tested.
-enum class FolderPlayChoice { Nothing, Pictures, Videos, AskBoth };
+// What Play Folder on a folder does, from those groups: one group starts at its first item; pictures,
+// videos, and/or music, or flat and VR videos, are put to the user as a question (folderPlayRows); nothing
+// playable gets a notice. `hasStart`: the playlist starts at a chosen video (a movie folder's card), which
+// plays without a question. Headless-tested.
+enum class FolderPlayChoice { Nothing, Pictures, Videos, Audio, AskBoth };
 inline FolderPlayChoice folderPlayChoice(const FolderPlayGroups& groups, bool hasStart = false) {
-    if (groups.pictures.empty() && groups.videos.empty()) return FolderPlayChoice::Nothing;
-    if (hasStart && !groups.videos.empty()) return FolderPlayChoice::Videos;
-    if (groups.pictures.empty()) return groups.mixedVideos() ? FolderPlayChoice::AskBoth : FolderPlayChoice::Videos;
-    if (groups.videos.empty()) return FolderPlayChoice::Pictures;
-    return FolderPlayChoice::AskBoth;
+    const bool hasPic = !groups.pictures.empty();
+    const bool hasVid = !groups.videos.empty();
+    const bool hasAud = !groups.audio.empty();
+    if (!hasPic && !hasVid && !hasAud) return FolderPlayChoice::Nothing;
+    if (hasStart && hasVid) return FolderPlayChoice::Videos;
+    if ((hasPic ? 1 : 0) + (hasVid ? 1 : 0) + (hasAud ? 1 : 0) > 1) return FolderPlayChoice::AskBoth;
+    if (hasPic) return FolderPlayChoice::Pictures;
+    if (hasVid) return groups.mixedVideos() ? FolderPlayChoice::AskBoth : FolderPlayChoice::Videos;
+    return FolderPlayChoice::Audio;
 }
 // The question's rows, in order (the first is the default): "Play Pictures & Clips" when there are any,
-// then "Play Videos", or with flat and VR videos mixed "Play All Videos", "Only Flat Videos" and
-// "Only VR Videos"; "Cancel" last. Headless-tested.
+// then "Play Videos" (or with flat and VR videos mixed "Play All Videos", "Only Flat Videos" and
+// "Only VR Videos"), then "Play Music" when there are any; "Cancel" last. Headless-tested.
 std::vector<std::string> folderPlayRows(const FolderPlayGroups& groups);
 // The videos of a row: all, or only the flat / only the VR ones (`onlyVr` -1 all, 0 flat, 1 VR), in order.
 std::vector<std::string> folderPlayVideosFor(const FolderPlayGroups& groups, int onlyVr);

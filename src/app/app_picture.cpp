@@ -1231,6 +1231,12 @@ void App::playFolder(const std::string& path) {
             pendingPlayFolderPath_ = path;
             playFromBrowser(path);  // (a running screen picker carries the pending path to the chosen screen)
             return;
+        case FolderPlayKind::Audio: {
+            std::vector<std::string> tracks = collectFolderMedia(path, FolderMediaKind::Audio, browser_);
+            if (std::find(tracks.begin(), tracks.end(), path) == tracks.end()) tracks = {path};
+            startFolderMusic(tracks, path);
+            return;
+        }
         case FolderPlayKind::None:
             return;
     }
@@ -1349,6 +1355,15 @@ void App::startFolderVideos(const std::vector<std::string>& videos, const std::s
     playFromBrowser(first);  // (the screen picker, the VR question, and the playlist flag come with it)
 }
 
+void App::startFolderMusic(const std::vector<std::string>& tracks, const std::string& start) {
+    const std::string first = !start.empty() ? start : (tracks.empty() ? std::string() : tracks.front());
+    if (first.empty()) return;
+    pendingPlayFolderPath_ = first;
+    if (std::find(tracks.begin(), tracks.end(), first) != tracks.end()) pendingPlayFolderList_ = tracks;
+    else pendingPlayFolderList_.clear();
+    playFromBrowser(first);
+}
+
 void App::pollFolderPlay() {
     if (!folderPlayJob_ || !folderPlayJob_->finished()) return;
     std::shared_ptr<FolderPlayJob> job = std::move(folderPlayJob_);
@@ -1375,9 +1390,10 @@ void App::pollFolderPlay() {
     }
     const FolderPlayChoice choice = folderPlayChoice(plan.groups, !plan.start.empty());
     // (Counts only: no folder or file names.)
-    PIXELVR_LOG_INFO("Play Folder: the folder has %d pictures & clips, %d videos (%d VR; %d movie folders, %d folders looked into, %d left out)",
+    PIXELVR_LOG_INFO("Play Folder: the folder has %d pictures & clips, %d videos (%d VR), %d music (%d movie folders, %d folders looked into, %d left out)",
                      static_cast<int>(plan.groups.pictures.size()), static_cast<int>(plan.groups.videos.size()),
-                     plan.groups.vrCount(), plan.movieFolders, plan.dirsLooked, plan.dirsSkipped);
+                     plan.groups.vrCount(), static_cast<int>(plan.groups.audio.size()),
+                     plan.movieFolders, plan.dirsLooked, plan.dirsSkipped);
     switch (choice) {
         case FolderPlayChoice::Nothing:
             showNotice("Nothing to play in this folder", true);
@@ -1389,16 +1405,20 @@ void App::pollFolderPlay() {
             startFolderPictures(plan.groups.pictures.front(), plan.groups.pictures);
             return;
         }
+        case FolderPlayChoice::Audio:
+            startFolderMusic(plan.groups.audio);
+            return;
         case FolderPlayChoice::AskBoth:
             break;
     }
-    // Pictures and videos, or flat and VR videos: ask. (The rows name the groups; the folder itself is
-    // the subtitle.)
+    // Pictures, videos, and/or music, or flat and VR videos: ask. (The rows name the groups; the folder
+    // itself is the subtitle.)
     folderPlayDir_ = job->dir;
     actionMenu_.options = folderPlayRows(job->plan.groups);
     folderPlayPictures_ = std::move(job->plan.groups.pictures);
     folderPlayVideos_ = std::move(job->plan.groups.videos);
     folderPlayVideoVr_ = std::move(job->plan.groups.videoVr);
+    folderPlayAudio_ = std::move(job->plan.groups.audio);
     actionMenu_.visible = true;
     actionMenu_.page = menupage::FolderPlay;
     actionMenu_.title = "Play Folder";

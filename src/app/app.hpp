@@ -596,9 +596,12 @@ private:
         std::chrono::steady_clock::time_point plexNextSince{};
         float volume = 1.0f; // this screen's own volume (on top of the system volume)
 #ifdef PIXELVR_HAVE_MEDIA
-        MusicQueue queue;    // audio files: the folder they were opened from
+        MusicQueue queue;    // audio files: single track or Play Folder queue
 #endif
         int musicFirst = 0;  // first queue row shown in the music view
+        // "Play Folder" on music: carried from loadMedia into finishLoadMedia once open() finishes.
+        bool openMusicFolder = false;
+        std::vector<std::string> openMusicList;
         std::string fingerprint;     // file identity for the playback memory
         bool formatPending = false;  // 3D layout still to come from the picture check
         float letterbox = 0.0f;      // black bars left out (share of the height, top and bottom each)
@@ -807,6 +810,7 @@ private:
     // the playlist the browser would make.
     void startFolderVideos(const std::vector<std::string>& videos, const std::string& start = std::string());
     void startFolderPictures(const std::string& first, const std::vector<std::string>& list);  // the slideshow (asks the screen)
+    void startFolderMusic(const std::vector<std::string>& tracks, const std::string& start = std::string());
     bool pendingPictureFolder_ = false;              // "Play on which screen?" is for Play Folder's pictures
     void clearPendingPlayFolder() {                  // no Play Folder waits for a screen any more (also its names)
         pendingPlayFolderPath_.clear();
@@ -821,6 +825,7 @@ private:
     std::vector<std::string> folderPlayPictures_;
     std::vector<std::string> folderPlayVideos_;
     std::vector<char> folderPlayVideoVr_;  // per video: 180 / 360 (the question's "Only Flat / VR" rows)
+    std::vector<std::string> folderPlayAudio_;
     // A remote folder played from its own card: path -> (size, mtime) from that listing, for the
     // slideshow's filmstrip thumbnails (which the browser's listing of the parent cannot key).
     std::unordered_map<std::string, std::pair<long long, long long>> folderPlayThumbKeys_;
@@ -993,7 +998,7 @@ private:
     void pollSubtitleLookups();
     void addFoundSubtitles(int slot);
     void pollMediaOpens(std::chrono::steady_clock::time_point now);
-    void buildMusicQueue(int slot, const std::string& path);  // audio file opened from a folder
+    void buildMusicQueue(int slot, const std::string& path, const AudioTags* currentTags = nullptr);  // Play Folder on an audio file
     // Empties `slot` for new content, keeping its place in the screen layout.
     void clearSlotKeepLayout(int slot);
     void applyAudioFollow();  // audio-follow on: only the selected screen is heard

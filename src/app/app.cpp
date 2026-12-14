@@ -436,6 +436,8 @@ void App::cancelPendingOpen(int slot, bool wait) {
     sc.openPlex = false;
     sc.openSeekPos = -1.0;
     sc.openStartPaused = false;
+    sc.openMusicFolder = false;
+    sc.openMusicList.clear();
 }
 
 void App::loadMedia(const std::string& path, int slot, bool fromQueue) {
@@ -552,15 +554,22 @@ void App::loadMedia(const std::string& path, int slot, bool fromQueue) {
     }
     sc.open = false;
     sc.path = path;
+    const bool isAudio = isAudioFile(formatName(path));
     if (!fromQueue) {
-        noteFolderVideos(slot, path);  // the bumper taps step through them
+        if (isAudio) sc.folderVideos.clear();
+        else noteFolderVideos(slot, path);  // the bumper taps step through them
         sc.skippedTracks = 0;          // (a queue's skipped tracks belong to that queue)
         sc.skippedNote.clear();
     }
     if (path == pendingPlayFolderPath_) {  // the file the browser's "Play Folder" was chosen on
-        sc.videoPlaylist = true;
+        sc.videoPlaylist = !isAudio;
+        sc.openMusicFolder = isAudio;
+        sc.openMusicList = isAudio ? pendingPlayFolderList_ : std::vector<std::string>{};
         clearPendingPlayFolder();
         filmstripSlot_ = -1;  // a new playlist: the strip's window starts again
+    } else if (!fromQueue) {
+        sc.openMusicFolder = false;
+        sc.openMusicList.clear();
     }
     pluginNamePath_[slot].clear();  // re-read the reported name (a vault file may have been renamed)
     const bool privatePath = VaultManager::isPrivatePath(path) || sc.webSuspended;
@@ -572,10 +581,12 @@ void App::loadMedia(const std::string& path, int slot, bool fromQueue) {
     VulkanRenderer::ProjectionMode proj = VulkanRenderer::ProjectionMode::Flat;
     VulkanRenderer::StereoMode stereo = VulkanRenderer::StereoMode::Mono;
     bool stereoFromName = false;
-    detect_format(formatName(path), proj, stereo, stereoFromName);
-    if (remembered != nullptr && remembered->projection >= 0 && remembered->stereo >= 0) {
-        proj = static_cast<VulkanRenderer::ProjectionMode>(remembered->projection);
-        stereo = rendererStereo(remembered->stereo);
+    if (!isAudio) {
+        detect_format(formatName(path), proj, stereo, stereoFromName);
+        if (remembered != nullptr && remembered->projection >= 0 && remembered->stereo >= 0) {
+            proj = static_cast<VulkanRenderer::ProjectionMode>(remembered->projection);
+            stereo = rendererStereo(remembered->stereo);
+        }
     }
 
     renderer_.releaseVideoFrame(slot);  // free the previous clip's dma-buf before reopening
@@ -848,9 +859,13 @@ void App::finishLoadMedia(int slot) {
     const BrowserHost::PlexPlay plexPlay = sc.openPlexPlay;
     const double explicitSeek = sc.openSeekPos;
     const bool startPaused = sc.openStartPaused;
+    const bool openMusicFolder = sc.openMusicFolder;
+    std::vector<std::string> openMusicList = std::move(sc.openMusicList);
     sc.openPlex = false;
     sc.openSeekPos = -1.0;
     sc.openStartPaused = false;
+    sc.openMusicFolder = false;
+    sc.openMusicList.clear();
     sc.openedAt = std::chrono::steady_clock::now();  // (a playlist step waits a moment after this)
 
     if (!sc.open) {
@@ -1104,10 +1119,24 @@ void App::finishLoadMedia(int slot) {
         sc.engine.seek(remembered->position);
         PIXELVR_LOG_INFO("Resuming %s at %.1fs", log::shown(VaultManager::forLog(path)).c_str(), remembered->position);
     }
-    // Audio files play through the folder they came from.
+    // Opening a single music file plays only that file; Play Folder queues the folder.
     if (sc.engine.audioOnly()) {
-        if (!fromQueue || sc.queue.indexOf(path) < 0) buildMusicQueue(slot, path);
-        else sc.queue.setCurrent(sc.queue.indexOf(path));
+        AudioTags tags = sc.engine.audioTags();
+        if (tags.duration <= 0.0 && sc.engine.duration() > 0.0) tags.duration = sc.engine.duration();
+        const int existing = fromQueue ? sc.queue.indexOf(path) : -1;
+        if (existing >= 0) {
+            sc.queue.setCurrent(existing);
+            sc.queue.updateTrackTags(existing, path, tags);
+        } else if (openMusicFolder) {
+            const auto it = std::find(openMusicList.begin(), openMusicList.end(), path);
+            if (!openMusicList.empty() && it != openMusicList.end()) {
+                sc.queue.set(openMusicList, static_cast<int>(it - openMusicList.begin()), &tags);
+            } else {
+                buildMusicQueue(slot, path, &tags);
+            }
+        } else {
+            sc.queue.set({path}, 0, &tags);
+        }
         const int curTrack = sc.queue.current();
         if (curTrack < sc.musicFirst || curTrack >= sc.musicFirst + VulkanRenderer::kMusicRows) {
             sc.musicFirst = std::max(0, curTrack - 2);  // keep the playing track in view
@@ -1931,18 +1960,19 @@ std::string formatClock(double sec) {
 }
 }  // namespace
 
-void App::buildMusicQueue(int slot, const std::string& path) {
+void App::buildMusicQueue(int slot, const std::string& path, const AudioTags* currentTags) {
 #ifdef PIXELVR_HAVE_MEDIA
     // The audio files next to it: as listed in the file browser when it is showing that folder (its
     // sort order, SMB too), else from the disk (collectFolderMedia, shared with the picture screens).
     std::vector<std::string> paths = collectFolderMedia(path, FolderMediaKind::Audio, browser_);
     if (std::find(paths.begin(), paths.end(), path) == paths.end()) paths = {path};
     const int at = static_cast<int>(std::find(paths.begin(), paths.end(), path) - paths.begin());
-    screens_[slot].queue.set(paths, at);
+    screens_[slot].queue.set(paths, at, currentTags);
     PIXELVR_LOG_INFO("Music: %d tracks queued on screen %d", static_cast<int>(paths.size()), slot + 1);
 #else
     (void)slot;
     (void)path;
+    (void)currentTags;
 #endif
 }
 
@@ -2384,6 +2414,8 @@ void App::closeMedia(int slot) {
     sc.queue.clear();
 #endif
     sc.musicFirst = 0;
+    sc.openMusicFolder = false;
+    sc.openMusicList.clear();
     renderer_.setMusicView(slot, {});
     sc.open = false;
     sc.path.clear();
@@ -2601,6 +2633,7 @@ void App::performVaultLock() {
     folderPlayPictures_.clear();
     folderPlayVideos_.clear();
     folderPlayVideoVr_.clear();
+    folderPlayAudio_.clear();
     actionMenu_.visible = false;
     renderer_.setActionMenu({});
 
@@ -4395,7 +4428,8 @@ void App::openPlayTargetMenu(const std::string& path) {
 }
 
 bool App::looksImmersive(const std::string& path) {
-    if (isPictureFile(formatName(path))) return false;  // (pictures are shown flat for now; no VR question)
+    const std::string fmtName = formatName(path);
+    if (isPictureFile(fmtName) || isAudioFile(fmtName)) return false;  // (pictures flat for now; audio is never VR)
     // What is known before opening: a format picked by hand, the name, then
     // the thumbnail worker's probe (metadata or picture size).
     if (!VaultManager::isPrivatePath(path)) {
@@ -4906,6 +4940,7 @@ bool App::menuBack() {
         folderPlayPictures_.clear();
         folderPlayVideos_.clear();
         folderPlayVideoVr_.clear();
+        folderPlayAudio_.clear();
     }
     if (!restoreMenuParent(actionMenu_.page)) actionMenu_.visible = false;  // a root page closes
     return true;
@@ -8959,6 +8994,8 @@ int App::run() {
                                     folderPlayPictures_.clear();
                                     folderPlayVideos_.clear();
                                     folderPlayVideoVr_.clear();
+                                    groups.audio = std::move(folderPlayAudio_);
+                                    folderPlayAudio_.clear();
                                     // (From the first: a folder asked about has no start.)
                                     if (opt.rfind("Play Pictures", 0) == 0) {
                                         if (!groups.pictures.empty()) startFolderPictures(groups.pictures.front(), groups.pictures);
@@ -8966,6 +9003,8 @@ int App::run() {
                                         startFolderVideos(groups.videos);
                                     } else if (opt == "Only Flat Videos" || opt == "Only VR Videos") {
                                         startFolderVideos(folderPlayVideosFor(groups, opt == "Only VR Videos" ? 1 : 0));
+                                    } else if (opt == "Play Music") {
+                                        startFolderMusic(groups.audio);
                                     }
                                     (void)dir;
                                 } else if (actionMenu_.page == menupage::VrQuestion) {

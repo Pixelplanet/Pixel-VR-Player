@@ -51,12 +51,14 @@ inline bool isPlayableFile(const std::string& name) {
     return isAudioFile(name) || isPictureFile(name) || isVideoFile(name);
 }
 
-// The file browser's "Play Folder" groups (docs/PICTURE_VIEWER.md): pictures, GIFs and .webm clips join
-// the picture slideshow; other videos join a video playlist (flat and 180 / 360 alike).
-enum class FolderPlayKind { None, Pictures, Videos };
+// The file browser's "Play Folder" groups (docs/PICTURE_VIEWER.md, docs/MUSIC_PLAYER.md): pictures, GIFs
+// and .webm clips join the picture slideshow; other videos join a video playlist (flat and 180 / 360 alike);
+// audio files join a music queue.
+enum class FolderPlayKind { None, Pictures, Videos, Audio };
 inline FolderPlayKind folderPlayKind(const std::string& name) {
     if (isPictureFile(name) || isWebClipFile(name)) return FolderPlayKind::Pictures;
     if (isVideoFile(name)) return FolderPlayKind::Videos;
+    if (isAudioFile(name)) return FolderPlayKind::Audio;
     return FolderPlayKind::None;
 }
 

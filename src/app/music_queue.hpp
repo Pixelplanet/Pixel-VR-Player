@@ -3,6 +3,8 @@
 // opened from, in folder order, with shuffle / repeat and the next / previous
 // logic. Tags (title, artist, duration) are read in the background.
 
+#include "media/cover_art.hpp"
+
 #include <atomic>
 #include <mutex>
 #include <string>
@@ -26,8 +28,10 @@ public:
     MusicQueue(const MusicQueue&) = delete;
     MusicQueue& operator=(const MusicQueue&) = delete;
 
-    // Replaces the queue; `current` is the track playing now.
-    void set(const std::vector<std::string>& paths, int current);
+    // Replaces the queue; `current` is the track playing now. If `currentTags` is given,
+    // those tags are applied immediately to `current` without waiting for background probing.
+    void set(const std::vector<std::string>& paths, int current, const AudioTags* currentTags = nullptr);
+    void updateTrackTags(int index, const std::string& path, const AudioTags& tags);
     void clear();
     bool empty() const;
     int size() const;

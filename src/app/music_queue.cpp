@@ -24,13 +24,29 @@ void MusicQueue::stopProbe() {
     stopProbe_.store(false);
 }
 
-void MusicQueue::set(const std::vector<std::string>& paths, int current) {
+void MusicQueue::updateTrackTags(int index, const std::string& path, const AudioTags& tags) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (index < 0 || index >= static_cast<int>(tracks_.size())) return;
+    Track& t = tracks_[static_cast<size_t>(index)];
+    if (t.path != path) return;
+    if (!tags.title.empty()) t.title = tags.title;
+    t.artist = tags.artist;
+    if (tags.duration > 0.0) t.duration = tags.duration;
+}
+
+void MusicQueue::set(const std::vector<std::string>& paths, int current, const AudioTags* currentTags) {
     stopProbe();
     {
         std::lock_guard<std::mutex> lock(mutex_);
         tracks_.clear();
         for (const std::string& p : paths) tracks_.push_back({p, fileTitle(p), {}, 0.0});
         current_ = tracks_.empty() ? -1 : std::clamp(current, 0, static_cast<int>(tracks_.size()) - 1);
+        if (currentTags != nullptr && current_ >= 0) {
+            Track& t = tracks_[static_cast<size_t>(current_)];
+            if (!currentTags->title.empty()) t.title = currentTags->title;
+            t.artist = currentTags->artist;
+            if (currentTags->duration > 0.0) t.duration = currentTags->duration;
+        }
         rebuildOrder();
     }
     // Tags in the background, starting with the tracks around the current one.

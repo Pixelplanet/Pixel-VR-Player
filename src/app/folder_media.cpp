@@ -90,14 +90,26 @@ void sortFolderMediaEntries(std::vector<FolderMediaEntry>& entries, int sortMode
 FolderPlayGroups folderPlayGroups(std::vector<FolderMediaEntry> entries, int sortMode, bool sortReversed) {
     sortFolderMediaEntries(entries, sortMode, sortReversed);
     FolderPlayGroups out;
+    std::vector<FolderMediaEntry> audioEntries;
     for (FolderMediaEntry& e : entries) {
         if (isPictureFile(e.name) || isWebClipFile(e.name)) {
             out.pictures.push_back(std::move(e.path));
         } else if (isVideoFile(e.name)) {  // (flat and 180 / 360 alike: one playlist)
             out.videoVr.push_back(vrNameIsImmersive(e.name) ? 1 : 0);
             out.videos.push_back(std::move(e.path));
+        } else if (isAudioFile(e.name)) {
+            audioEntries.push_back(std::move(e));
         }
     }
+    const int mode = ((sortMode % 3) + 3) % 3;
+    if (mode == 0 && !audioEntries.empty()) {
+        std::stable_sort(audioEntries.begin(), audioEntries.end(),
+                         [sortReversed](const FolderMediaEntry& a, const FolderMediaEntry& b) {
+                             return sortReversed ? naturalLess(b.name, a.name) : naturalLess(a.name, b.name);
+                         });
+    }
+    out.audio.reserve(audioEntries.size());
+    for (FolderMediaEntry& e : audioEntries) out.audio.push_back(std::move(e.path));
     return out;
 }
 
@@ -111,6 +123,7 @@ std::vector<std::string> folderPlayRows(const FolderPlayGroups& groups) {
     } else if (!groups.videos.empty()) {
         rows.emplace_back("Play Videos");
     }
+    if (!groups.audio.empty()) rows.emplace_back("Play Music");
     rows.emplace_back("Cancel");
     return rows;
 }

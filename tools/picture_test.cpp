@@ -1687,8 +1687,11 @@ static void testFilmstripAndSteps() {
               folderPlayKind("show.mkv") == FolderPlayKind::Videos &&
               folderPlayKind("clip.webm") == FolderPlayKind::Pictures,
           "other videos: the video playlist's group (.webm is a slideshow clip)");
-    check(folderPlayKind("song.mp3") == FolderPlayKind::None && folderPlayKind("notes.txt") == FolderPlayKind::None,
-          "audio and other files are offered no Play Folder");
+    check(folderPlayKind("song.mp3") == FolderPlayKind::Audio &&
+              folderPlayKind("track.FLAC") == FolderPlayKind::Audio,
+          "audio files have their own Play Folder group");
+    check(folderPlayKind("notes.txt") == FolderPlayKind::None,
+          "non-media files are offered no Play Folder");
     check(vrNameIsImmersive("VR180_clip.mp4") && vrNameIsImmersive("tour_360.mp4") &&
               vrNameIsImmersive("sphere_tour.mkv"),
           "a 180/360 video name is recognised as VR");
@@ -1957,8 +1960,8 @@ static void testFolderPlayGroups() {
     check(rowsOf(folderPlayRows(mixed)) == "Play All Videos|Only Flat Videos|Only VR Videos|Cancel|",
           "flat and VR videos: all of them first, then only the flat or only the VR ones");
     check(rowsOf(folderPlayRows(folderPlayGroups(entries, 0, false))) ==
-              "Play Pictures & Clips|Play All Videos|Only Flat Videos|Only VR Videos|Cancel|",
-          "with pictures as well: the slideshow's row first");
+              "Play Pictures & Clips|Play All Videos|Only Flat Videos|Only VR Videos|Play Music|Cancel|",
+          "with pictures and music as well: the slideshow's row first, music before Cancel");
     check(rowsOf(folderPlayRows(folderPlayGroups({fme("a.jpg", 1, 1), fme("m.mp4", 1, 1)}, 0, false))) ==
               "Play Pictures & Clips|Play Videos|Cancel|",
           "pictures and one kind of video: the two rows as before");
