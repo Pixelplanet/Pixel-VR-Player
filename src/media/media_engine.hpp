@@ -33,6 +33,23 @@ struct RemoteEntry;
 inline constexpr const char* kRemoteListCancelled = "cancelled";
 bool listRemoteFolder(const std::string& uri, std::vector<RemoteEntry>& out, std::string& err,
                       const std::function<bool()>& cancelled = {});
+// Many folders one after the other (Play Folder looking into the subfolders of a share): the same as
+// listRemoteFolder, but the SMB connection is made once and kept until this object goes, instead of
+// one connect (and login) per folder. One thread at a time (it is a worker's object); sftp / dav(s)
+// folders go through remoteList as before.
+class RemoteFolderLister {
+public:
+    RemoteFolderLister();
+    ~RemoteFolderLister();
+    RemoteFolderLister(const RemoteFolderLister&) = delete;
+    RemoteFolderLister& operator=(const RemoteFolderLister&) = delete;
+    bool list(const std::string& uri, std::vector<RemoteEntry>& out, std::string& err,
+              const std::function<bool()>& cancelled = {});
+    int listings() const;  // folders asked for so far (tests)
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
 
 #ifdef PIXELVR_HAVE_MEDIA
 // The software decoder for `id`: never a hardware wrapper (v4l2m2m and the like), and dav1d for AV1

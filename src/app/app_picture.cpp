@@ -1095,9 +1095,36 @@ void App::filmstripInput(int slot, XrInputState& in) {
     }
 }
 
+// The browser's rows of `folder`, copied for a worker. Only rows that are in that folder (a Bookmarks or
+// search view lists several), without the navigation rows; a folder row's name has no trailing '/'.
+bool App::browsedFolderRows(const std::string& folder, std::vector<FolderMediaEntry>& rows) const {
+    rows.clear();
+    if (folder.empty()) return false;
+    std::string loc = browser_.currentLocation();
+    while (loc.size() > 1 && loc.back() == '/') loc.pop_back();
+    std::string want = folder;
+    while (want.size() > 1 && want.back() == '/') want.pop_back();
+    if (loc != want) return false;
+    for (const Browser::Entry& e : browser_.entries()) {
+        if (e.isBack || e.isNetwork || e.path.empty()) continue;
+        if (folderParentOf(e.path) != want) continue;
+        FolderMediaEntry r;
+        r.path = e.path;
+        r.name = e.label;
+        if (e.isDir && !r.name.empty() && r.name.back() == '/') r.name.pop_back();
+        r.size = e.size;
+        r.mtime = e.mtime;
+        r.dir = e.isDir;
+        rows.push_back(std::move(r));
+    }
+    return true;
+}
+
 // The file browser's "Play Folder" (docs/PICTURE_VIEWER.md): pictures, GIFs and .webm clips play in the
 // folder's picture slideshow; a flat video becomes a playlist of the folder's videos that advances at
 // each end. A 180 / 360 video is not offered it (it plays alone), so it is refused here too.
+// A folder with subfolders may hold "movie folders" (one movie each, that count as their movie): they
+// are looked into on a worker, so the playlist has their movies too.
 void App::playFolder(const std::string& path) {
     switch (folderPlayKind(pictureDisplayName(path))) {
         case FolderPlayKind::Pictures:
@@ -1105,6 +1132,27 @@ void App::playFolder(const std::string& path) {
             return;
         case FolderPlayKind::Videos:
             if (looksImmersive(path)) return;  // (180 / 360 plays alone: no folder playlist)
+#ifdef PIXELVR_HAVE_MEDIA
+            {
+                PlayFolderRequest req;
+                if (browsedFolderRows(folderParentOf(path), req.rows)) {
+                    int dirs = 0;
+                    for (const FolderMediaEntry& r : req.rows) dirs += (r.dir && !r.name.empty() && r.name[0] != '.') ? 1 : 0;
+                    if (dirs > 0) {  // (a folder without subfolders needs no listing: the rows are the list)
+                        req.haveRows = true;
+                        req.file = path;
+                        req.sortMode = browser_.sortMode();
+                        req.sortRev = browser_.sortReversed();
+                        const bool remote = isRemotePath(path);
+                        const int cap = remote ? kPlayFolderShareDirs : kPlayFolderLocalDirs;
+                        startFolderPlayJob(req, path,
+                                           remote ? "Looking in " + std::to_string(std::min(dirs, cap)) + " folders on the share..."
+                                                  : "Looking in " + std::to_string(std::min(dirs, cap)) + " folders...");
+                        return;
+                    }
+                }
+            }
+#endif
             pendingPlayFolderPath_ = path;
             playFromBrowser(path);  // (a running screen picker carries the pending path to the chosen screen)
             return;
@@ -1121,50 +1169,91 @@ void App::playFolder(const std::string& path) {
 
 void App::playFolderCard(const std::string& dir) {
     if (dir.empty()) return;
+    PlayFolderRequest req;
+    req.dir = dir;
+    req.sortMode = browser_.sortMode();
+    req.sortRev = browser_.sortReversed();
+    // The folder the card lies in, as the browser shows it: a movie folder plays that listing's playlist
+    // in exactly this order (else the worker lists the parent and sorts it the same way).
+    {
+        std::vector<FolderMediaEntry> rows;
+        std::string chosen = dir;
+        while (chosen.size() > 1 && chosen.back() == '/') chosen.pop_back();
+        if (browsedFolderRows(folderParentOf(dir), rows)) {
+            for (const FolderMediaEntry& r : rows) {
+                std::string rp = r.path;
+                while (rp.size() > 1 && rp.back() == '/') rp.pop_back();
+                if (r.dir && rp == chosen) req.haveRows = true;
+            }
+            if (req.haveRows) req.rows = std::move(rows);
+        }
+    }
+    // (No name in the notice: the folder may be one of the vault's.)
+    int dirs = 0;
+    for (const FolderMediaEntry& r : req.rows) dirs += r.dir ? 1 : 0;
+    const bool remote = isRemotePath(dir);
+    std::string notice = remote ? "Looking in the folder on the share..." : "Looking in the folder...";
+    if (dirs > 1) {
+        const int n = std::min(dirs, remote ? kPlayFolderShareDirs : kPlayFolderLocalDirs);
+        notice = "Looking in " + std::to_string(n) + (remote ? " folders on the share..." : " folders...");
+    }
+    startFolderPlayJob(req, dir, notice);
+}
+
+void App::startFolderPlayJob(const PlayFolderRequest& request, const std::string& anchor, const std::string& notice) {
+    if (anchor.empty()) return;
     if (folderPlayJob_) folderPlayJob_->cancelled.store(true);
     auto job = std::make_shared<FolderPlayJob>();
-    job->dir = dir;
+    job->dir = anchor;
     folderPlayJob_ = job;
-    const int sortMode = browser_.sortMode();
-    const bool sortRev = browser_.sortReversed();
-    const bool remote = isRemotePath(dir);
-    // (No name in the notice: the folder may be one of the vault's.)
-    showNotice(remote ? "Looking in the folder on the share..." : "Looking in the folder...", false, false, 3.0);
-    std::thread([job, dir, sortMode, sortRev, remote] {
-        std::vector<FolderMediaEntry> entries;
-        std::string err;
-        bool ok = true;
+    PlayFolderRequest req = request;
+    req.limits.maxDirs = isRemotePath(anchor) ? kPlayFolderShareDirs : kPlayFolderLocalDirs;
+    req.limits.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(kPlayFolderSeconds);
+    showNotice(notice, false, false, 6.0);
+    std::thread([job, req] {
+        // A private folder (vault, vault share) is only read while the vault is unlocked: locking ends
+        // the listing (and performVaultLock drops the job).
+        const bool priv = VaultManager::isPrivatePath(job->dir);
+        const std::function<bool()> cancelled = [&job, priv] {
+            return job->cancelled.load(std::memory_order_acquire) ||
+                   (priv && !VaultManager::instance().isUnlocked());
+        };
 #ifdef PIXELVR_HAVE_MEDIA
-        if (remote) {
-            std::vector<RemoteEntry> rows;
-            ok = listRemoteFolder(dir, rows, err);
-            if (ok && !job->cancelled.load()) {
-                std::string base = dir;
-                while (base.size() > 1 && base.back() == '/') base.pop_back();
+        // One object for all the folders of this job: an SMB share is connected once, not per folder.
+        RemoteFolderLister remoteLister;
+#endif
+        const FolderLister lister = [&](const std::string& dir, std::vector<FolderMediaEntry>& out, std::string& err) {
+            out.clear();
+            if (VaultManager::isPrivatePath(dir) && !VaultManager::instance().isUnlocked()) {
+                err = "locked";
+                return false;
+            }
+#ifdef PIXELVR_HAVE_MEDIA
+            if (isRemotePath(dir)) {
+                std::vector<RemoteEntry> rows;
+                if (!remoteLister.list(dir, rows, err, cancelled)) return false;
                 for (const RemoteEntry& r : rows) {
-                    if (r.name.empty() || r.name[0] == '.' || r.hidden || r.dir) continue;
+                    if (r.name.empty() || r.name[0] == '.' || r.hidden) continue;
                     FolderMediaEntry e;
-                    e.path = base + "/" + r.name;
+                    e.path = joinFolderPath(dir, r.name);
                     e.name = r.name;
                     e.size = static_cast<long long>(r.size);
                     e.mtime = r.mtime;
-                    entries.push_back(std::move(e));
+                    e.dir = r.dir;
+                    out.push_back(std::move(e));
                 }
+                return true;
             }
-        } else
 #endif
-        {
-            if (VaultManager::isPrivatePath(dir) && !VaultManager::instance().isUnlocked()) ok = false;
-            else ok = scanLocalFolderMedia(dir, entries, err);
-        }
+            if (isRemotePath(dir)) {
+                err = "no network support";
+                return false;
+            }
+            return scanLocalFolderMedia(dir, out, err, true);
+        };
+        PlayFolderPlan plan = planPlayFolder(req, lister, cancelled);
         if (job->cancelled.load(std::memory_order_acquire)) return;
-        if (ok) {
-            FolderPlayGroups groups = folderPlayGroups(entries, sortMode, sortRev);  // (copied: kept below)
-            job->pictures = std::move(groups.pictures);
-            job->videos = std::move(groups.videos);
-            job->entries = std::move(entries);  // (a share's size / date: the filmstrip's network key)
-        }
-        job->failed = !ok;
+        job->plan = std::move(plan);
         job->done.store(true, std::memory_order_release);
     }).detach();
 }
@@ -1191,11 +1280,14 @@ void App::startFolderPictures(const std::string& first, const std::vector<std::s
     openPicture(first, -1, /*startPlaying=*/true, list.empty() ? nullptr : &list);  // (closes the browser)
 }
 
-void App::startFolderVideos(const std::vector<std::string>& videos) {
-    if (videos.empty()) return;
-    pendingPlayFolderPath_ = videos.front();
-    pendingPlayFolderList_ = videos;
-    playFromBrowser(videos.front());  // (the screen picker, the VR question, and the playlist flag come with it)
+void App::startFolderVideos(const std::vector<std::string>& videos, const std::string& start) {
+    const std::string first = !start.empty() ? start : (videos.empty() ? std::string() : videos.front());
+    if (first.empty()) return;
+    pendingPlayFolderPath_ = first;
+    // (A start the list does not hold plays with the list the browser makes for it.)
+    if (std::find(videos.begin(), videos.end(), first) != videos.end()) pendingPlayFolderList_ = videos;
+    else pendingPlayFolderList_.clear();
+    playFromBrowser(first);  // (the screen picker, the VR question, and the playlist flag come with it)
 }
 
 void App::pollFolderPlay() {
@@ -1205,35 +1297,37 @@ void App::pollFolderPlay() {
     if (job->cancelled.load(std::memory_order_acquire)) return;
     const bool privateDir = VaultManager::isPrivatePath(job->dir);
     if (privateDir && !VaultManager::instance().isUnlocked()) return;  // (locked while it was listed)
-    if (job->failed) {
+    const PlayFolderPlan& plan = job->plan;
+    if (plan.cancelled) return;
+    if (!plan.ok) {
         PIXELVR_LOG_WARN("Play Folder: the folder could not be listed");
         showNotice("Cannot open this folder", true);
         return;
     }
     // The slideshow's filmstrip starts its network thumbnails only with the size and date from a
-    // listing. For a folder played from its own card the browser is showing the parent, so keep this
-    // folder's listing keys for the strip (a local folder needs none: the cache stats those itself).
+    // listing. For a folder played from its own card the browser is showing the parent, and the movies
+    // of movie folders are in folders it does not list at all, so keep the listing keys of everything the
+    // job found (a local folder needs none: the cache stats those itself).
     folderPlayThumbKeys_.clear();
     if (isRemotePath(job->dir)) {
-        for (const FolderMediaEntry& e : job->entries) {
+        for (const FolderMediaEntry& e : plan.keys) {
             folderPlayThumbKeys_.emplace(e.path, std::make_pair(e.size, e.mtime));
         }
     }
-    FolderPlayGroups groups;
-    groups.pictures = job->pictures;
-    groups.videos = job->videos;
-    const FolderPlayChoice choice = folderPlayChoice(groups);
-    PIXELVR_LOG_INFO("Play Folder: the folder has %d pictures & clips, %d videos",
-                     static_cast<int>(job->pictures.size()), static_cast<int>(job->videos.size()));
+    const FolderPlayChoice choice = folderPlayChoice(plan.groups);
+    // (Counts only: no folder or file names.)
+    PIXELVR_LOG_INFO("Play Folder: the folder has %d pictures & clips, %d videos (%d movie folders, %d folders looked into, %d left out)",
+                     static_cast<int>(plan.groups.pictures.size()), static_cast<int>(plan.groups.videos.size()),
+                     plan.movieFolders, plan.dirsLooked, plan.dirsSkipped);
     switch (choice) {
         case FolderPlayChoice::Nothing:
             showNotice("Nothing to play in this folder", true);
             return;
-        case FolderPlayChoice::Videos:  // videos only: the playlist, from the first one
-            startFolderVideos(job->videos);
+        case FolderPlayChoice::Videos:  // videos only: the playlist, from its start (a movie folder's movie)
+            startFolderVideos(plan.groups.videos, plan.start);
             return;
         case FolderPlayChoice::Pictures: {  // pictures / clips only: the slideshow, playing
-            startFolderPictures(job->pictures.front(), job->pictures);
+            startFolderPictures(plan.groups.pictures.front(), plan.groups.pictures);
             return;
         }
         case FolderPlayChoice::AskBoth:
@@ -1241,8 +1335,8 @@ void App::pollFolderPlay() {
     }
     // Both: ask. (The rows name the two groups; the folder itself is the subtitle.)
     folderPlayDir_ = job->dir;
-    folderPlayPictures_ = std::move(job->pictures);
-    folderPlayVideos_ = std::move(job->videos);
+    folderPlayPictures_ = std::move(job->plan.groups.pictures);
+    folderPlayVideos_ = std::move(job->plan.groups.videos);
     actionMenu_.visible = true;
     actionMenu_.page = menupage::FolderPlay;
     actionMenu_.title = "Play Folder";

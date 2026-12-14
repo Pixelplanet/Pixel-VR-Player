@@ -10,7 +10,10 @@
 
 #include "ui/browser.hpp"
 
+#include <chrono>
+#include <functional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace pixelvr {
@@ -48,7 +51,14 @@ struct FolderMediaEntry {
     std::string name;  // the shown name (decrypted inside the vault)
     long long size = 0;
     long long mtime = 0;  // seconds since the epoch (the browser's Newest / Oldest order)
+    bool dir = false;     // a subfolder (only in listings asked for with them; `name` has no trailing '/')
 };
+
+// "/a/b/c" -> "/a/b", "smb://srv/share/x" -> "smb://srv/share", "" when there is no '/'. A folder row's
+// trailing '/' is dropped first. (Any path or URI of the browser; it never climbs above the first '/'.)
+std::string folderParentOf(const std::string& path);
+// base + "/" + name, without doubling the slash a folder row carries.
+std::string joinFolderPath(const std::string& base, const std::string& name);
 
 // The browser's order: 0 = name A-Z, 1 = newest first, 2 = largest first; `reversed` gives Z-A /
 // oldest / smallest. (The same comparator as Browser's, so a folder card's Play Folder starts where the
@@ -77,7 +87,89 @@ inline FolderPlayChoice folderPlayChoice(const FolderPlayGroups& groups) {
 // decrypted here (call it from a worker; a locked vault lists nothing). Hidden dotfiles, the vault's
 // .incoming downloads and subfolders are left out. False (with `err` for the log) when the folder
 // cannot be read. Headless-tested in tools/picture_test.
-bool scanLocalFolderMedia(const std::string& dir, std::vector<FolderMediaEntry>& out, std::string& err);
+// `withDirs` also lists the subfolders (FolderMediaEntry::dir, their plain name and date; a vault's
+// folder names are not encrypted), for Play Folder's look into "movie folders".
+bool scanLocalFolderMedia(const std::string& dir, std::vector<FolderMediaEntry>& out, std::string& err,
+                          bool withDirs = false);
+
+// ---- "Movie folders" (docs/PICTURE_VIEWER.md 10.1) ---------------------------------------------------
+// A downloaded movie often sits in a folder of its own with a subtitle, an .nfo and a poster. Play Folder
+// counts such a folder as its one movie. The rule, on the folder's own files (decrypted names in the
+// vault): exactly one flat video, whatever else is subtitles, .nfo / .txt, audio or up to four pictures
+// (artwork), and every subfolder (Subs/, Extras/) is ignored. Two or more videos, a .webm (a picture
+// slideshow clip) or a 180 / 360 video make it an ordinary folder. Pure: headless-tested.
+bool movieFolderVideo(const std::vector<FolderMediaEntry>& files, FolderMediaEntry& movie);
+
+// One folder's own listing with its subfolders, for the steps below (a worker's: local disk, vault or a
+// share). False with `err` when it cannot be read; a folder that cannot be read is simply not a movie
+// folder to resolveMoviePlaylist.
+using FolderLister = std::function<bool(const std::string& dir, std::vector<FolderMediaEntry>& out, std::string& err)>;
+
+struct MovieLimits {
+    int maxDirs = 200;  // folders looked into (a share ~200, the disk ~2000); the rest are left out
+    // Looking stops here (what was found is kept). The default, a time of 0, is no deadline. The folder
+    // asked for first is always looked into.
+    std::chrono::steady_clock::time_point deadline{};
+};
+
+struct MovieItem {
+    std::string path;       // the video
+    std::string dir;        // the movie folder it was found in; empty for a file lying in the browsed folder
+    long long size = 0;     // the video's size / date as listed (a share's filmstrip key)
+    long long mtime = 0;
+    long long dirMtime = 0;  // the movie folder's own date (its card's place in Newest / Oldest)
+};
+struct MoviePlaylist {
+    std::vector<MovieItem> items;  // in row order: a movie folder's slot holds its movie
+    int dirsLooked = 0;            // folders listed
+    int dirsSkipped = 0;           // folders not looked into (the cap, the deadline, a cancel)
+    int movieFolders = 0;
+    bool cancelled = false;        // `cancelled` ended it (the result is not to be used)
+};
+// The playlist of a browsed folder's rows, `rows` in the order the browser shows them (folders, then
+// files): each folder row (FolderMediaEntry::dir) is listed with `lister` and takes the place of its one
+// movie if it is a movie folder; the other rows (the caller left only the videos in) stay as they are.
+// `priorityDir` (may be empty) is looked into first, whatever the cap and the deadline say, so the
+// folder Play Folder was chosen on is never the one left out. `cancelled` (optional) is asked between
+// folders. Headless-tested with a fake lister.
+MoviePlaylist resolveMoviePlaylist(const std::vector<FolderMediaEntry>& rows, const std::string& priorityDir,
+                                   const FolderLister& lister, const MovieLimits& limits,
+                                   const std::function<bool()>& cancelled = {});
+
+// The browser's order for folder cards (label "name/", Newest by date, Largest by size), for the movie
+// folders of a listing the browser is not showing: only the folders' slots are sorted, among
+// themselves. A movie folder's own size is not known without looking deeper, so its movie's size stands
+// in for it. Headless-tested in all six orders.
+void orderMovieItemsLikeBrowser(std::vector<MovieItem>& items, int sortMode, bool sortReversed);
+
+// What Play Folder (a folder card or a video file) plays, worked out on a worker.
+struct PlayFolderRequest {
+    std::string dir;   // Play Folder on this folder card (a movie folder or a parent folder), or
+    std::string file;  // on this video file of the folder the browser shows
+    int sortMode = 0;
+    bool sortRev = false;
+    // The browser's rows of the folder the card / file lies in (as shown: folders, then files, with
+    // FolderMediaEntry::dir), when it shows that folder; else not given and the folder is listed.
+    bool haveRows = false;
+    std::vector<FolderMediaEntry> rows;
+    MovieLimits limits;
+};
+struct PlayFolderPlan {
+    bool ok = true;         // false: the folder could not be listed
+    bool cancelled = false;
+    FolderPlayGroups groups;  // pictures & clips (a folder card only) and the video playlist
+    std::string start;        // the video the playlist starts with; empty = its first
+    // path -> size / date of every file the groups name, as listed: a share's filmstrip thumbnails
+    // need them (the browser lists another folder). Local files are not keyed.
+    std::vector<FolderMediaEntry> keys;
+    int dirsLooked = 0, dirsSkipped = 0, movieFolders = 0;
+};
+// Play Folder on a folder card: a movie folder plays the browsed folder's playlist from its movie; any
+// other folder gives its own pictures & videos as before, plus the movies of its movie folders. On a
+// video file: the browsed folder's playlist (movie folders included) from that file. The chosen folder is
+// listed first. Headless-tested (fake lister: picture_test; real shares: nettest).
+PlayFolderPlan planPlayFolder(const PlayFolderRequest& req, const FolderLister& lister,
+                              const std::function<bool()>& cancelled = {});
 
 // The next video of a "Play Folder" video playlist: the item after `current` in the folder's list, or -1
 // at the end (and when the file is not in the list). Headless-tested in tools/picture_test.
