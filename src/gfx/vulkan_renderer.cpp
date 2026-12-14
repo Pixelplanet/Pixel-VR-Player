@@ -291,6 +291,8 @@ constexpr float kStripGapY = 0.024f;  // dock top -> strip bottom, and strip top
 // Where the filmstrip's cells are (panel y), when it shows, and how much room above the dock it needs.
 inline float stripCentreY() { return kBarY + kDockHalfH + kStripGapY + 0.5f * VulkanRenderer::kFilmstripCellH; }
 inline float stripRoomY() { return kStripGapY + VulkanRenderer::kFilmstripCellH + kStripGapY; }
+constexpr float kFilmstripReturnR = 0.030f;    // "back to the current one": a round button
+constexpr float kFilmstripReturnGap = 0.014f;  // (right of the strip)
 // The row above the dock that the return hint, a pill's tooltip and the plugin gauge use (their centre
 // 4 cm above the dock's top edge): one strip higher while the filmstrip shows, so no cell is covered.
 inline float dockOverlayY(bool stripOn) { return kBarY + kDockHalfH + 0.040f + (stripOn ? stripRoomY() : 0.0f); }
@@ -2974,15 +2976,10 @@ void VulkanRenderer::setPictureDock(const PictureDock& d) {
 
 void VulkanRenderer::setFilmstrip(const Filmstrip& f) {
     filmstrip_ = f;
-    filmstrip_.lead = std::clamp(filmstrip_.lead, 0, kFilmstripEdgeItems);
-    filmstrip_.visible = std::clamp(filmstrip_.visible, 0, kFilmstripCells);
-    const std::size_t maxItems = static_cast<std::size_t>(kFilmstripCells + 2 * kFilmstripEdgeItems);
-    if (filmstrip_.items.size() > maxItems) filmstrip_.items.resize(maxItems);
-    if (static_cast<int>(filmstrip_.items.size()) < filmstrip_.lead + filmstrip_.visible) {
-        filmstrip_.lead = 0;  // (inconsistent: show the items as the window, unshifted)
-        filmstrip_.visible = std::min(static_cast<int>(filmstrip_.items.size()), kFilmstripCells);
-        filmstrip_.items.resize(static_cast<std::size_t>(filmstrip_.visible));
+    if (filmstrip_.items.size() > static_cast<std::size_t>(kFilmstripMaxItems)) {
+        filmstrip_.items.resize(static_cast<std::size_t>(kFilmstripMaxItems));
     }
+    filmstrip_.halfW = std::clamp(filmstrip_.halfW, 0.0f, 0.5f * kFilmstripStripW);
 }
 
 int VulkanRenderer::stripThumbFind(const std::string& key) const {
@@ -3973,7 +3970,8 @@ void VulkanRenderer::updatePointer() {
     musicHoverId_ = kMusicNone;
     screenNavSlot_ = -1;
     screenNavHover_ = -1;
-    filmstripHoverCell_ = -1;
+    filmstripHoverItem_ = -1;
+    filmstripReturnHover_ = false;
     pointerOnFilmstrip_ = false;
     filmstripPointerX_ = 0.0f;
     screenSkipSlot_ = -1;
@@ -4603,26 +4601,37 @@ void VulkanRenderer::updatePointer() {
         }
 
         // The thumbnail filmstrip above the dock: each cell is a big target, and a press selects it.
-        if (filmstrip_.active && filmstrip_.visible > 0) {
+        if (filmstrip_.active && !filmstrip_.items.empty()) {
             const float stripCy = stripCentreY();
-            const int n = filmstrip_.visible;
-            const float firstCx = filmstripFirstCx(n) + filmstrip_.shift;
-            const float stripL = filmstripFirstCx(n) - 0.5f * kFilmstripCellW;
-            const float stripR = -stripL;
-            if (hyy >= stripCy - 0.5f * kFilmstripCellH - 0.010f &&
-                hyy <= stripCy + 0.5f * kFilmstripCellH + 0.010f && hx >= stripL - 0.006f && hx <= stripR + 0.006f) {
-                const int cell = static_cast<int>(std::lround((hx - firstCx) / kFilmstripPitch));
-                if (cell >= 0 && cell < n &&
-                    std::fabs(hx - (firstCx + static_cast<float>(cell) * kFilmstripPitch)) <=
-                        0.5f * kFilmstripCellW + 0.006f) {
-                    hitHere(world.x, world.y, world.z);
-                    pointerButton_ = -1;
-                    pointerOnDock_ = true;
-                    pointerOnFilmstrip_ = true;
-                    filmstripHoverCell_ = cell;
-                    filmstripPointerX_ = hx;
-                    break;
+            const float halfW = filmstrip_.halfW;
+            const bool inBand = hyy >= stripCy - 0.5f * kFilmstripCellH - 0.010f &&
+                                hyy <= stripCy + 0.5f * kFilmstripCellH + 0.010f;
+            // "Back to the current one", just right of the strip.
+            if (filmstrip_.showReturn && inBand &&
+                std::fabs(hx - (halfW + kFilmstripReturnGap + kFilmstripReturnR)) <= kFilmstripReturnR + 0.008f) {
+                hitHere(world.x, world.y, world.z);
+                pointerButton_ = -1;
+                pointerOnDock_ = true;
+                pointerOnFilmstrip_ = true;
+                filmstripReturnHover_ = true;
+                filmstripPointerX_ = hx;
+                break;
+            }
+            if (inBand && hx >= -halfW - 0.006f && hx <= halfW + 0.006f) {
+                // The whole strip takes the laser (a drag can start in a gap); the item is the one whose
+                // place (with half the gap on each side) is under it.
+                hitHere(world.x, world.y, world.z);
+                pointerButton_ = -1;
+                pointerOnDock_ = true;
+                pointerOnFilmstrip_ = true;
+                filmstripPointerX_ = hx;
+                for (const FilmstripItem& it : filmstrip_.items) {
+                    if (std::fabs(hx - it.x) <= it.hw + 0.5f * kFilmstripGap) {
+                        filmstripHoverItem_ = it.index;
+                        break;
+                    }
                 }
+                break;
             }
         }
 
@@ -4843,10 +4852,10 @@ bool VulkanRenderer::initText() {
     dl.pBindings = &lb;
     PIXELVR_VK_CHECK(
         vkCreateDescriptorSetLayout(device_, &dl, nullptr, &textSetLayout_));
-    VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 96};
+    VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 128};
     VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     dp.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
-    dp.maxSets = 96;
+    dp.maxSets = 128;  // (text, cards and the filmstrip's kStripThumbSlots thumbnails)
     dp.poolSizeCount = 1;
     dp.pPoolSizes = &ps;
     PIXELVR_VK_CHECK(vkCreateDescriptorPool(device_, &dp, nullptr, &textPool_));
@@ -5129,7 +5138,7 @@ void VulkanRenderer::renderLayersBefore(XrContext& xr, const XrView* views, uint
                                                        : kDockHalfH + above) + kMargin;
         pass.cx = 0.0f;
         pass.cy = 0.5f * (bottom + top);
-        pass.hw = kDockHalfW + kMargin;
+        pass.hw = kDockHalfW + kMargin + 0.03f;  // (the filmstrip's "back to the current one" button reaches out)
         pass.hh = 0.5f * (top - bottom);
     }
 
@@ -8729,60 +8738,41 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
         // Thumbnail filmstrip above the dock (docs/PICTURE_VIEWER.md section 10). Only the visible
         // cells are drawn: a 600-item folder costs the same as a 9-item one.
         // ---------------------------------------------------------------------
-        if (filmstrip_.active && filmstrip_.visible > 0 && uiPipeline_ != VK_NULL_HANDLE) {
+        if (filmstrip_.active && !filmstrip_.items.empty() && uiPipeline_ != VK_NULL_HANDLE) {
             const float stripCy = stripCentreY();
             const int n = static_cast<int>(filmstrip_.items.size());
-            const int lead = filmstrip_.lead;
-            // The strip's own extent (the window's cells unshifted); a shifted cell is clipped to it.
-            const float stripL = filmstripFirstCx(filmstrip_.visible) - 0.5f * kFilmstripCellW;
-            const float stripR = -stripL;
-            const float firstCx = filmstripFirstCx(filmstrip_.visible) + filmstrip_.shift -
-                                  static_cast<float>(lead) * kFilmstripPitch;
-            const float hw = 0.5f * kFilmstripCellW, hh = 0.5f * kFilmstripCellH;
+            // The strip's extent: an item sliding past an edge is cut there, not removed.
+            const float stripR = filmstrip_.halfW;
+            const float stripL = -stripR;
             ++stripThumbTick_;
-            // Each cell's texture (by its item's key, so a slide never re-uploads) and its shape: a
-            // thumbnail's picture part (a portrait one is narrow) fitted into the cell, so the frame
-            // hugs the picture instead of a fixed 16:9 box around it.
-            int thumbOf[kFilmstripCells + 2 * kFilmstripEdgeItems];
-            float cellHw[kFilmstripCells + 2 * kFilmstripEdgeItems], cellHh[kFilmstripCells + 2 * kFilmstripEdgeItems];
-            // Each cell's part inside the strip: [x0, x1] (empty: not drawn) and its centre / half width.
-            float clipX0[kFilmstripCells + 2 * kFilmstripEdgeItems], clipX1[kFilmstripCells + 2 * kFilmstripEdgeItems];
+            // Each item's texture (by its key, so a slide never re-uploads); its shape and place come
+            // from the app (its picture's shape, side by side with the same gap).
+            int thumbOf[kFilmstripMaxItems];
+            float clipX0[kFilmstripMaxItems], clipX1[kFilmstripMaxItems];
             for (int i = 0; i < n; ++i) {
                 const FilmstripItem& it = filmstrip_.items[static_cast<std::size_t>(i)];
                 thumbOf[i] = it.hasThumb ? stripThumbFind(it.key) : -1;
-                cellHw[i] = hw;
-                cellHh[i] = hh;
-                if (thumbOf[i] < 0) continue;
-                CardThumbnail& th = stripThumbs_[thumbOf[i]];
-                th.lastUse = stripThumbTick_;
-                const float aspect = th.contentAspect;
-                if (aspect <= 0.0f) continue;
-                if (aspect < hw / hh) cellHw[i] = std::max(0.25f * hw, hh * aspect);
-                else cellHh[i] = std::max(0.25f * hh, hw / aspect);
-            }
-            for (int i = 0; i < n; ++i) {
-                const float cx = firstCx + static_cast<float>(i) * kFilmstripPitch;
-                clipX0[i] = std::max(stripL, cx - cellHw[i]);
-                clipX1[i] = std::min(stripR, cx + cellHw[i]);
+                if (thumbOf[i] >= 0) stripThumbs_[thumbOf[i]].lastUse = stripThumbTick_;
+                clipX0[i] = std::max(stripL, it.x - it.hw);
+                clipX1[i] = std::min(stripR, it.x + it.hw);
             }
             bindPipe(uiPipeline_);
             for (int i = 0; i < n; ++i) {
                 const FilmstripItem& it = filmstrip_.items[static_cast<std::size_t>(i)];
                 if (clipX1[i] - clipX0[i] < 0.002f) continue;  // (wholly outside the strip)
-                // The part inside the strip (a cell sliding out is cut at the edge, not removed).
                 const float cx = 0.5f * (clipX0[i] + clipX1[i]);
-                const float hw = 0.5f * (clipX1[i] - clipX0[i]), hh = cellHh[i];
-                const bool hov = pointerOnFilmstrip_ && filmstripHoverCell_ == i - lead;
+                const float hw = 0.5f * (clipX1[i] - clipX0[i]), hh = it.hh;
+                const bool hov = pointerOnFilmstrip_ && filmstripHoverItem_ == it.index;
                 const bool cur = it.current;
                 if (cur) {
                     const float stripGlow[4] = {themeAccentCol[0], themeAccentCol[1], themeAccentCol[2], 0.30f};
-                    drawGlow(vpPanel, cx, stripCy, hw, hh, 0.011f, stripGlow, 0.18f);
+                    drawGlow(vpPanel, cx, stripCy, hw, hh, 0.011f, stripGlow, std::min(0.18f, hw));
                 }
                 const float* bg = cur ? glassCardHoverT.data() : glassWellT.data();
                 const float rim[4] = {cur ? themeAccentCol[0] : 1.0f, cur ? themeAccentCol[1] : 1.0f,
                                       cur ? themeAccentCol[2] : 1.0f,
                                       cur ? 1.0f : (hov ? 0.70f : 0.26f)};
-                drawBox(vpPanel, cx, stripCy, hw, hh, bg, 0.012f, cur ? 0.006f : 0.0035f, rim);
+                drawBox(vpPanel, cx, stripCy, hw, hh, bg, std::min(0.012f, hw), cur ? 0.006f : 0.0035f, rim);
             }
             if (thumbPipeline_ != VK_NULL_HANDLE) {
                 flushText();
@@ -8792,15 +8782,14 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                     const CardThumbnail& th = stripThumbs_[thumbOf[i]];
                     if (th.set == VK_NULL_HANDLE) continue;
                     if (clipX1[i] - clipX0[i] < 0.002f) continue;
-                    const float fullCx = firstCx + static_cast<float>(i) * kFilmstripPitch;
-                    const float fullHw = cellHw[i], hh = cellHh[i];
-                    // The visible part of the picture: its u range cut where the cell is.
-                    const float a = (clipX0[i] - (fullCx - fullHw)) / (2.0f * fullHw);
-                    const float b = (clipX1[i] - (fullCx - fullHw)) / (2.0f * fullHw);
+                    const FilmstripItem& it = filmstrip_.items[static_cast<std::size_t>(i)];
+                    // The visible part of the picture: its u range cut where the item is cut.
+                    const float a = (clipX0[i] - (it.x - it.hw)) / (2.0f * it.hw);
+                    const float b = (clipX1[i] - (it.x - it.hw)) / (2.0f * it.hw);
                     const float cu0 = th.content[0] + a * (th.content[2] - th.content[0]);
                     const float cu1 = th.content[0] + b * (th.content[2] - th.content[0]);
                     const float cx = 0.5f * (clipX0[i] + clipX1[i]);
-                    const float hw = 0.5f * (clipX1[i] - clipX0[i]);
+                    const float hw = 0.5f * (clipX1[i] - clipX0[i]), hh = it.hh;
                     vkCmdBindDescriptorSets(commandBuffer_, VK_PIPELINE_BIND_POINT_GRAPHICS, textPipelineLayout_, 0, 1,
                                             &th.set, 0, nullptr);
                     TextPush tp{};
@@ -8824,19 +8813,28 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                 }
                 bindPipe(uiPipeline_);
             }
-            // Cells without a thumbnail yet: a small icon (and the item number, so a long folder's
-            // strip still reads as a position).
+            // Items without a thumbnail yet: a small icon (and the item number, so a long folder's strip
+            // still reads as a position) - only while the whole item is inside (cut in half reads as a glitch).
             for (int i = 0; i < n; ++i) {
                 const FilmstripItem& it = filmstrip_.items[static_cast<std::size_t>(i)];
-                const float cx = firstCx + static_cast<float>(i) * kFilmstripPitch;
                 if (thumbOf[i] >= 0) continue;
-                // (Only while the whole cell is inside: an icon or number cut in half reads as a glitch.)
-                if (cx - cellHw[i] < stripL - 0.001f || cx + cellHw[i] > stripR + 0.001f) continue;
-                drawUiElement(vpPanel, cx, stripCy + 0.008f, 0.020f, 0.020f,
+                if (it.x - it.hw < stripL - 0.001f || it.x + it.hw > stripR + 0.001f) continue;
+                drawUiElement(vpPanel, it.x, stripCy + 0.008f, 0.020f, 0.020f,
                               it.clip ? UiShape::Play : UiShape::Files, textSecondaryCol);
                 char num[16];
-                std::snprintf(num, sizeof(num), "%d", filmstrip_.offset + i - lead + 1);
-                drawFitCentered(cx, stripCy - 0.030f, kFilmstripCellW - 0.016f, scCaption, textSecondaryCol, num);
+                std::snprintf(num, sizeof(num), "%d", it.index + 1);
+                drawFitCentered(it.x, stripCy - 0.030f, 2.0f * it.hw - 0.016f, scCaption, textSecondaryCol, num);
+            }
+            // "Back to the current one" (the strip was moved away from the item on the screen).
+            if (filmstrip_.showReturn) {
+                const float bx = stripR + kFilmstripReturnGap + kFilmstripReturnR;
+                const float rim[4] = {themeAccentCol[0], themeAccentCol[1], themeAccentCol[2],
+                                      filmstripReturnHover_ ? 1.0f : 0.55f};
+                drawBox(vpPanel, bx, stripCy, kFilmstripReturnR, kFilmstripReturnR,
+                        filmstripReturnHover_ ? glassCardHoverT.data() : glassWellT.data(), kFilmstripReturnR, 0.004f,
+                        rim);
+                drawUiElement(vpPanel, bx, stripCy, 0.020f, 0.020f, UiShape::Recenter,
+                              filmstripReturnHover_ ? themeTextCol : textSecondaryCol);
             }
         }
         }

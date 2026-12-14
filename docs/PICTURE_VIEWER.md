@@ -14,7 +14,7 @@ This document specifies the design of the Picture Viewer for Pixel VR Player (Gi
 - **180° / 360° equirectangular photos**: detected via GPano XMP metadata, spherical packet side-data, or explicit VR filename tokens, and rendered through the existing sphere shader path (`sphere.vert` + `video_sphere.frag`).
 - **Thumbnails & browser integration**: image files appear as playable items in the file browser with `PHOTO` / `GIF` / `VR360` / `VR180` badges and EXIF-oriented `ThumbnailCache` card previews under existing network and privacy rules.
 - **Explicit "Play Folder"** (section 10.1): pictures / GIFs / `.webm` in the slideshow, flat videos as a playlist; single-file open stays as it was.
-- **Thumbnail filmstrip** (section 10.3) above the dock for a slideshow or a Play Folder playlist: jump anywhere in a 600+ item folder, current item centred, only the visible cells drawn.
+- **Thumbnail filmstrip** (section 10.3) above the dock for a slideshow or a Play Folder playlist: jump anywhere in a 600+ item folder, each item as wide as its picture, following the current one until moved, only the items in view drawn.
 - **No frame-thread waits** (section 10.4): a picture decode, turn, folder scan, upload and clip open never stall the XR frame; `PERF:` lines name any step over 50 ms.
 - **Out of scope for PV1**: 3D side-by-side / top-bottom photos (pictures default to `Mono`; manual format override remains available via Format) and background music during a slideshow (deferred to the music player rework).
 
@@ -328,11 +328,14 @@ engine's end with `onClipEnded()`:
 - **Unknown length** (`duration <= 0`): the interval moves the slideshow on like a still — unless the
   engine reports the clip's end first, which the rules above then decide (Play Once moves on at that
   end; Loop restarts the clip and waits for the interval).
-- **Paused slideshow**: the clip keeps playing and loops, exactly like an animated GIF (a paused
-  slideshow has always kept GIFs looping): the play-pause button stops the slideshow's advance, not the
-  animation the user is looking at. It is **silent** while paused (a paused picture screen plays no
-  sound) and never advances the slideshow; stepping moves on. With the slideshow running, the two rules
-  above apply (Play Once moves on at the clip's end, Loop at the first end after the interval).
+- **Paused slideshow**: Pause pressed while a clip plays pauses the clip with the slideshow (its frame
+  stays up, silent); Play goes on from there (before, it kept animating, which read as "Pause does not
+  work": a clip has a timeline and sound, unlike a GIF). A clip that comes up while the slideshow is
+  paused (stepped to, or opened on its own) still plays and loops silently like an animated GIF, until
+  Pause is pressed on it. A timeline seek while it is held moves the position; the picture updates on
+  Play. Only a change of that hold is applied to the engine, so a 360 video pausing the other screens
+  keeps their clips paused. Stepping moves on. With the slideshow running, the two rules above apply (Play Once moves on at the
+  clip's end, Loop at the first end after the interval).
 - Stepping (dock, bumpers, sticks, edge arrows), `i / N` and wrap-around treat pictures, GIFs and clips
   alike; any step resets the timing and stops the clip.
 
@@ -531,17 +534,27 @@ was drawn under them; it now rises one strip (`stripRoomY()`) while the strip sh
 window grows up to it. The dock's own window in the UI layer now grows upward over the strip; it
 reaches down only to the dock's screen row.
 
-- **Window model (`src/app/filmstrip.hpp`, headless-tested)**: `FilmstripModel` keeps the folder size,
-  the current item and the window offset. The current item is centred (`offset = current − capacity/2`,
-  clamped at both ends); only `visibleCount()` cells (≤ 9) are ever built or drawn, so 600 items cost
-  the same as 9. Scrolling moves the window without changing what the screen shows; a step, a
-  selection or an automatic advance re-centres it.
-- **Interaction**: point at a cell and pull the trigger (or press `A` on it) to show that item. While
-  the laser rests on the strip the stick slides it one cell per push (elsewhere the stick still steps
-  Prev/Next, as documented in 3.3). Pressing and dragging sideways with the trigger slides it further;
-  a press that does not move counts as a selection on release. The strip takes the press before the
-  screen grab / dock underneath it. If the strip has been slid away from the picture on show, it
-  slides back to it (centred) 3 s after the last scroll.
+- **Row model (`src/app/filmstrip.hpp`, `FilmstripRow`, headless-tested)**: the items sit side by side
+  in one row, **each as wide as its picture** (a portrait is narrow, a panorama keeps the full width and
+  gets lower) with the **same 1.2 cm gap** between any two, so a portrait never sits in a 16:9 slot. An
+  item is a 16:9 cell until its thumbnail's shape is known; when one left of the centre changes, the
+  row moves under the strip by as much, so the centred item stays put. The strip is a fixed window
+  (9 × 19.6 cm − the gap, or the whole row centred when it is shorter) at a continuous scroll position;
+  only the items in view and 30 cm beyond each edge are built and handed over (≤ 36), so 600 items cost
+  the same as 9. An item crossing an edge is **cut there** (box narrowed, the thumbnail's u range cut),
+  never popped in or out, and the ones about to come in already have their thumbnails.
+- **Following and the "back to the current one" button**: at the start the strip follows the item on
+  the screen: each step or automatic advance glides it to the centre (~0.25 s; a jump of more than 3 m,
+  e.g. to the other end of a long folder, is simply there). Once the user moves the strip (drag or
+  stick) it **stays where it was put**, also while the slideshow goes on; a round button (Recenter
+  icon) then shows just right of the strip and brings the current item back to the centre and follows
+  it again. A strip that was hidden meanwhile (dock dismissed, hub open) appears in its place without
+  a glide.
+- **Interaction**: point at an item and pull the trigger (or press `A` on it) to show it. While the laser
+  rests on the strip the stick slides it about two cells per push (elsewhere the stick still steps
+  Prev/Next, as documented in 3.3). Pressing and dragging sideways with the trigger moves it with the
+  hand (no snapping to cells); a press that does not move counts as a selection on release. The strip
+  takes the press before the screen grab / dock underneath it.
 - **Thumbnails (`ThumbnailCache`, same rules)**: local and vault items are requested normally; a
   network item only with the size and date from the browser's listing (never an unkeyed network read),
   one network read at a time, nothing while a network video plays or buffers, visible cells first. A

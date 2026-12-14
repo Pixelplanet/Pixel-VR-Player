@@ -647,6 +647,8 @@ private:
         bool picClipEofSeen = false;      // its end was handled (no repeat while the engine still says eof)
         uint32_t picClipSerial = 0;       // changes with every clip started / stopped (timeline drags)
         int picClipSeekPending = 0;       // frames left in which an end is not taken (a timeline seek in flight)
+        bool picClipUserPaused = false;   // the user paused the slideshow on this clip: the clip holds too
+        bool picClipHeld = false;         // ... and that pause is applied to its engine
         // The clip's own engine (app/clip_engine.hpp): open() on a worker, close() on the reaper. The
         // frame thread never opens, closes or joins one, so a step / an end of clip cannot stall the view.
         ClipEngineSession<MediaEngine> clip;
@@ -845,22 +847,17 @@ private:
     // The thumbnail filmstrip above the dock (docs/PICTURE_VIEWER.md section 10): builds the visible
     // window for a picture slideshow or a "Play Folder" video playlist and feeds the thumbnails.
     void updateFilmstrip(int slot);
-    void filmstripSelect(int slot, int cell);     // a thumbnail selected: show that item
+    void filmstripSelect(int slot, int item);     // a thumbnail selected: show that item (folder index)
     void filmstripInput(int slot, XrInputState& in);  // press / release / drag on the strip
-    FilmstripModel filmstrip_;                    // the window of the strip on show
+    FilmstripRow filmstrip_;                      // the row of the strip on show (app/filmstrip.hpp)
     int filmstripSlot_ = -1;                      // which screen's folder it belongs to
+    std::unordered_map<std::string, float> filmstripAspects_;  // picture shapes seen (key -> width / height)
     bool filmstripPressed_ = false;               // the trigger went down on the strip
     bool filmstripMoved_ = false;                 // ... and moved (a drag, not a click)
     float filmstripPressX_ = 0.0f;
     float filmstripLastX_ = 0.0f;
-    float filmstripDrag_ = 0.0f;  // panel metres the grabbed strip is moved by, less whole cells already scrolled
-    int filmstripStickDir_ = 0;  // the stick's strip-scroll latch (one cell per push)
-    std::chrono::steady_clock::time_point filmstripScrollAt_{};  // last slide / drag of the strip
-    // The window moved by itself (an advance re-centred it, the stick slid it): the cells glide from
-    // where they were instead of jumping (panel metres, eased to 0).
-    float filmstripGlide_ = 0.0f;
-    int filmstripShownOffset_ = -1;  // the window's offset the cells were last drawn for
-    std::chrono::steady_clock::time_point filmstripGlideAt_{};
+    int filmstripStickDir_ = 0;  // the stick's strip-scroll latch (one slide per push)
+    std::chrono::steady_clock::time_point filmstripTickAt_{};  // the strip's last frame (its glide's time step)
     void pictureToggleSlideshow(int slot);
     void pictureTurn(int slot, int quarterTurnsCw);
     void pictureShowLoaded(int slot);             // hands the decoded picture to the renderer

@@ -1621,33 +1621,70 @@ static void testFilmstripAndSteps() {
     check(s.step(3) == 3 && s.currentPath() == "d", "a queued +3 lands three items ahead");
     check(s.step(2) == 1 && s.currentPath() == "b", "and wraps around the folder");
 
-    FilmstripModel m;
-    m.setCapacity(FilmstripModel::kDefaultCapacity); // (the dock has this many cells)
-    m.setState(600, 0);
-    check(m.offset() == 0 && m.visibleCount() == 9, "600 items: 9 cells drawn from the start");
-    m.setCurrent(300);
-    check(m.offset() == 296 && m.cellOf(300) == 4, "the current item is centred (300 -> offset 296, cell 4)");
-    check(m.itemAt(0) == 296 && m.itemAt(8) == 304, "only the visible items are in the window");
-    m.scrollBy(10);
-    check(m.offset() == 306 && m.cellOf(300) == -1, "scrolling slides the window without moving the current");
-    m.scrollBy(10000);
-    check(m.offset() == 591, "the window stops at the folder's end (600 - 9)");
-    m.scrollBy(-10000);
-    check(m.offset() == 0, "and at its start");
-    m.setCurrent(599);
-    check(m.offset() == 591 && m.cellOf(599) == 8, "the last item is centred as far as the end allows");
-    m.setCurrent(0);
-    check(m.offset() == 0 && m.cellOf(0) == 0, "the first item sits at the left");
+    // The filmstrip row: 16:9 cells 0.184 wide, gap 0.012, a 1.752 m strip (9 cells).
+    const float W = 0.184f, G = 0.012f, S = 9 * 0.196f - G;
+    auto near = [](float a, float b) { return std::fabs(a - b) < 0.002f; };
+    FilmstripRow r;
+    r.reset(600, S, G, W);
+    r.setCurrent(0);
+    check(near(r.scroll(), 0.5f * S) && r.itemAtX(-0.5f * S + 0.05f) == 0, "600 items: the strip starts at the first");
+    int first = 0, last = -1;
+    r.range(0.0f, first, last);
+    check(first == 0 && last == 8, "only the items in view are handed over (9 cells)");
+    r.setCurrent(12);
+    r.tick(0.05f, false);
+    check(r.scroll() > 0.5f * S && r.scroll() < r.itemCentre(12), "following: the strip glides toward the new current");
+    for (int k = 0; k < 40; ++k) r.tick(0.05f, false);
+    check(near(r.scroll(), r.itemCentre(12)) && near(r.itemX(12), 0.0f), "and ends with it centred");
+    r.setCurrent(13);
+    r.tick(1.0f, false, 0.07f, 0.0f);
+    check(near(r.itemX(13), 0.0f), "a step: the current is centred again while following");
+    r.dragBy(1.0f);
+    check(!r.following() && near(r.itemX(13), 1.0f), "a drag moves the strip with the hand and stops following");
+    r.setCurrent(14);
+    for (int k = 0; k < 40; ++k) r.tick(0.05f, false);
+    check(near(r.itemX(13), 1.0f) && r.awayFromCurrent(), "the slideshow moving on leaves a moved strip where it is");
+    r.returnToCurrent();
+    for (int k = 0; k < 40; ++k) r.tick(0.05f, false);
+    check(r.following() && near(r.itemX(14), 0.0f) && !r.awayFromCurrent(), "back to the current one: centred, following");
+    r.dragBy(-1000.0f);
+    check(near(r.scroll(), r.total() - 0.5f * S), "a drag stops at the folder's end");
+    r.dragBy(1000.0f);
+    check(near(r.scroll(), 0.5f * S), "and at its start");
+    r.setCurrent(10);
+    r.returnToCurrent();
+    r.tick(1.0f, false, 0.07f, 0.0f);
+    check(near(r.itemX(10), 0.0f), "the current one in the middle of the strip");
+    // A portrait's width: the same gap to its neighbours, and the centred item stays put.
+    const float before = r.itemX(10);
+    r.setWidth(9, 0.078f);
+    r.setWidth(11, 0.078f);
+    check(near(r.itemX(10), before), "a narrower item left / right of the centre does not move the centred one");
+    check(near(r.itemLeft(10) - (r.itemLeft(9) + r.itemWidth(9)), G) &&
+              near(r.itemLeft(9) - (r.itemLeft(8) + r.itemWidth(8)), G),
+          "a portrait has the same gap to its neighbours as any item");
+    check(r.itemAtX(r.itemX(9)) == 9 && r.itemAtX(r.itemX(9) + 0.5f * 0.078f + 0.004f) == 9 &&
+              r.itemAtX(r.itemX(9) + 0.5f * 0.078f + 0.008f) == 10,
+          "the laser picks the item under it (half the gap each side)");
+    r.range(0.0f, first, last);
+    check(r.itemX(first) - 0.5f * r.itemWidth(first) < -0.5f * S + G + 0.001f &&
+              r.itemX(last) + 0.5f * r.itemWidth(last) > 0.5f * S - G - 0.001f,
+          "the items handed over reach both edges of the strip (cut there, no gap)");
+    r.dragBy(0.09f);
+    r.range(0.0f, first, last);
+    check(r.itemX(first) - 0.5f * r.itemWidth(first) < -0.5f * S + G + 0.001f,
+          "mid-drag, the item coming in at the edge is already handed over");
 
-    FilmstripModel few;
-    few.setCapacity(9);
-    few.setState(5, 2);
-    check(few.offset() == 0 && few.visibleCount() == 5 && few.cellOf(2) == 2,
-          "fewer items than cells: no empty window, the whole folder shows");
-    few.scrollBy(3);
-    check(few.offset() == 0, "nothing to scroll then");
-    few.setState(0, 0);
-    check(few.visibleCount() == 0 && few.itemAt(0) == -1 && few.current() == -1, "an empty folder draws nothing");
+    FilmstripRow few;
+    few.reset(5, S, G, W);
+    few.setCurrent(2);
+    check(!few.scrollable() && near(few.halfWidth(), 0.5f * (5 * W + 4 * G)) && near(few.itemX(2), 0.0f),
+          "fewer items than the strip holds: the whole folder shows, centred");
+    few.dragBy(0.3f);
+    check(near(few.itemX(2), 0.0f) && !few.awayFromCurrent(), "nothing to scroll then (no button)");
+    few.reset(0, S, G, W);
+    few.range(0.0f, first, last);
+    check(last < first && few.itemAtX(0.0f) == -1 && few.current() == -1, "an empty folder draws nothing");
 }
 
 // The frame thread never waits for a picture: asking for a decode returns at once, and the worker does

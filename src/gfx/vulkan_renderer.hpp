@@ -417,49 +417,58 @@ public:
     // `available` false hides it (no video, a web page, music, a picture screen).
     void setLoopPill(bool available, bool on);
     // The thumbnail filmstrip above the dock (docs/PICTURE_VIEWER.md section 10): for a picture
-    // slideshow and for a "Play Folder" video playlist. Only the visible cells are handed over; the app
-    // keeps the window (FilmstripModel) and asks the ThumbnailCache for the ones on screen.
-    static constexpr int kFilmstripCells = 9;
-    static constexpr float kFilmstripPitch = 0.196f;    // cell centre to cell centre
-    static constexpr float kFilmstripCellW = 0.184f;
-    static constexpr float kFilmstripCellH = 0.104f;
-    // Thumbnails are kept per item (by key), not per cell: when the strip slides, a cell shows the texture
-    // its new item already has, so nothing is uploaded again (a laser drag stays steady, no flicker).
-    static constexpr int kStripThumbSlots = kFilmstripCells + 10;  // (window + 4 each side + 2 spare)
+    // slideshow and for a "Play Folder" video playlist. The app keeps the row (app/filmstrip.hpp: each
+    // item as wide as its picture, the same gap between all) and hands over the items in view with their
+    // places; the renderer draws them cut at the strip's edges and says what the laser is on.
+    static constexpr int kFilmstripCells = 9;            // the strip is as wide as this many 16:9 cells
+    static constexpr float kFilmstripPitch = 0.196f;    // a 16:9 cell plus the gap
+    static constexpr float kFilmstripCellW = 0.184f;    // a 16:9 cell (the widest any item is)
+    static constexpr float kFilmstripCellH = 0.104f;    // (the tallest)
+    static constexpr float kFilmstripGap = kFilmstripPitch - kFilmstripCellW;
+    static constexpr float kFilmstripStripW = kFilmstripCells * kFilmstripPitch - kFilmstripGap;
+    // Items handed over at most (the strip full of the narrowest ones, plus one beyond each edge).
+    static constexpr int kFilmstripMaxItems = 36;
+    // Thumbnails are kept per item (by key), not per cell: when the strip slides, an item shows the
+    // texture it already has, so nothing is uploaded again (a laser drag stays steady, no flicker).
+    static constexpr int kStripThumbSlots = kFilmstripMaxItems + 4;
+    // The size an item takes for its picture's shape (width / height; 0 = not known yet: a 16:9 cell).
+    static void filmstripCellHalfSize(float aspect, float& hw, float& hh) {
+        hw = 0.5f * kFilmstripCellW;
+        hh = 0.5f * kFilmstripCellH;
+        if (aspect <= 0.0f) return;
+        if (aspect < hw / hh) hw = std::max(0.25f * hw, hh * aspect);
+        else hh = std::max(0.25f * hh, hw / aspect);
+    }
     struct FilmstripItem {
         bool hasThumb = false;  // the app may show a thumbnail for this key (its texture: by key)
         bool current = false;   // the item on the screen
         bool clip = false;      // a .webm / video (a Play icon when there is no thumbnail)
         std::string key;        // the thumbnail's identity (path or path+size for network entries)
+        int index = 0;          // its place in the folder
+        float x = 0.0f;         // its centre on the strip (panel metres, 0 = the strip's centre)
+        float hw = 0.0f, hh = 0.0f;  // its half size
     };
     struct Filmstrip {
         bool active = false;
-        int offset = 0;  // item index of the first cell
-        int count = 0;   // items in the folder
-        int current = 0; // index of the item on the screen
-        float shift = 0.0f;  // panel metres: a laser drag / a slide moves the cells by this
-        // items: `lead` items before the window, its `visible` cells, then the ones after it. While the
-        // strip is shifted, a cell is drawn as long as any part of it is inside the strip's own extent
-        // (clipped at the edges), so nothing pops in or out at the ends.
-        int lead = 0;
-        int visible = 0;
-        std::vector<FilmstripItem> items;
+        int count = 0;          // items in the folder
+        int current = 0;        // index of the item on the screen
+        float halfW = 0.0f;     // the strip's half width: an item is drawn only inside it (cut at the edges)
+        bool showReturn = false;  // the "back to the current one" button at the strip's right end
+        std::vector<FilmstripItem> items;  // the items in view (and next to it), left to right
     };
-    static constexpr int kFilmstripEdgeItems = 4;  // at most this many before / after the window (a centring move is <= 4)
     void setFilmstrip(const Filmstrip& f);
     bool filmstripActive() const { return filmstrip_.active && !filmstrip_.items.empty(); }
     void updateFilmstripThumbnail(const std::string& key, const uint8_t* rgba, int width, int height);
     bool filmstripThumbnailReady(const std::string& key) const { return stripThumbFind(key) >= 0; }
+    // The picture shape of an uploaded thumbnail (width / height), 0 when it has none (yet).
+    float filmstripThumbAspect(const std::string& key) const {
+        const int i = stripThumbFind(key);
+        return i >= 0 ? stripThumbs_[i].contentAspect : 0.0f;
+    }
     bool pointerOnFilmstrip() const { return pointerOnFilmstrip_; }
-    int filmstripHoverCell() const { return filmstripHoverCell_; }
+    int filmstripHoverItem() const { return filmstripHoverItem_; }  // folder index, -1 = none
+    bool filmstripReturnHover() const { return filmstripReturnHover_; }  // on "back to the current one"
     float filmstripPointerX() const { return filmstripPointerX_; }  // panel metres, the drag's input
-    // Number of cells drawn and where the first one is (panel metres): the app's hit/selection helpers.
-    static int filmstripVisibleCells(int itemCount) {
-        return itemCount < 0 ? 0 : (itemCount < kFilmstripCells ? itemCount : kFilmstripCells);
-    }
-    static float filmstripFirstCx(int visibleCells) {
-        return -0.5f * static_cast<float>(std::max(0, visibleCells - 1)) * kFilmstripPitch;
-    }
     // Laser position on a web screen (u right, v down, 0..1) and which slot;
     // false when the laser is not on one.
     bool webPointer(int& slot, float& u, float& v) const {
@@ -1789,7 +1798,8 @@ private:
     CardThumbnail stripThumbs_[kStripThumbSlots];
     uint64_t stripThumbTick_ = 0;  // counts drawn frames (CardThumbnail::lastUse)
     int stripThumbFind(const std::string& key) const;
-    int filmstripHoverCell_ = -1;      // the cell under the laser
+    int filmstripHoverItem_ = -1;      // the item under the laser (folder index)
+    bool filmstripReturnHover_ = false;  // the laser is on the "back to the current one" button
     float filmstripPointerX_ = 0.0f;   // the laser's panel x on the strip
     bool pointerOnFilmstrip_ = false;
     void releaseStripThumb(int slot);

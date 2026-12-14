@@ -20,10 +20,6 @@
 
 namespace pixelvr {
 
-// The strip's model and the dock's drawing agree on the number of cells it takes.
-static_assert(FilmstripModel::kDefaultCapacity == VulkanRenderer::kFilmstripCells,
-              "FilmstripModel capacity and the renderer's filmstrip cells must match");
-
 namespace {
 
 // The name shown for a picture: the file's own name, decrypted inside the vault.
@@ -140,6 +136,8 @@ void App::openPicture(const std::string& path, int slot, bool startPlaying,
     sc.picClip = false;
     sc.picClipReady = false;
     sc.picClipEofSeen = false;
+    sc.picClipUserPaused = false;
+    sc.picClipHeld = false;
     sc.picClipDuration = 0.0;
     // (A clip open still inside its engine, and picClipPendingPath, are left alone: it is reaped in
     // updatePictures and a slide waiting for it starts there.)
@@ -364,6 +362,8 @@ void App::startPictureClip(int slot, const std::string& path) {
     sc.picClip = true;
     ++sc.picClipSerial;
     sc.picClipSeekPending = 0;  // (a timeline drag on the previous clip never seeks this one)
+    sc.picClipUserPaused = false;  // (a new clip plays, like a GIF, also in a paused slideshow)
+    sc.picClipHeld = false;
     if (slot == selectedScreen_) renderer_.clearScrubPreview();
     sc.picClipReady = false;
     sc.picClipEofSeen = false;
@@ -451,7 +451,7 @@ void App::pictureClipOpened(int slot) {
     }
     eng->setVolume(sc.volume);  // the screen's own volume / mute, as a video's audio
     eng->setMuted(true);        // (silent until its first frame is on the screen)
-    eng->setPaused(false);      // it plays like a GIF, also while the slideshow is paused
+    eng->setPaused(false);      // it plays like a GIF, also while the slideshow is paused (until Pause is pressed on it)
     renderer_.setPixelAspect(slot, eng->pixelAspect());
     sc.picClipDuration = eng->duration();
     sc.show.onClipLoaded(sc.picClipDuration);
@@ -541,6 +541,9 @@ void App::pictureToggleSlideshow(int slot) {
     ScreenState& sc = screens_[slot];
     if (!sc.picture) return;
     sc.show.togglePlaying();
+    // Pause on a clip pauses the clip too (Play goes on). A clip that comes up while the slideshow is
+    // paused still plays like a GIF; only this press holds it.
+    sc.picClipUserPaused = sc.picClip && !sc.show.playing();
     char buf[48];
     if (sc.show.playing()) std::snprintf(buf, sizeof(buf), "Slideshow: every %d s", sc.show.intervalSec());
     else std::snprintf(buf, sizeof(buf), "Slideshow paused");
@@ -704,9 +707,8 @@ void App::updatePictures(float dt) {
                 sc.picFrameUp = -1;
                 sc.pic.reset();
                 sc.picName = pictureDisplayName(sc.path);
-                // Like an animated GIF, the clip keeps playing while the slideshow is paused; it is only
-                // silent then (a paused picture screen plays no sound). Its audio follows the screen's
-                // mute / volume from now on.
+                // Like an animated GIF, the clip plays also while the slideshow is paused (silent then);
+                // Pause pressed on it holds it (below). Its audio follows the screen's mute / volume.
                 eng->setMuted(sc.muted || !sc.show.playing() ||
                               playbackPausedForAbsence_.load(std::memory_order_relaxed));
                 renderer_.setScreenTitle(slot, std::string(), 0.0f);
@@ -731,17 +733,23 @@ void App::updatePictures(float dt) {
             if (playbackPausedForAbsence_.load(std::memory_order_relaxed)) {
                 eng->setMuted(true);
                 if (!eng->paused()) eng->setPaused(true);
+                sc.picClipHeld = false;  // (the return un-pauses the engine: a user pause is applied again)
                 continue;
             }
+            // Pause pressed on the clip holds it (its frame stays up; Play goes on from there). Only a
+            // change is applied, so another pause of the engine (a 360 video taking over) is left alone.
+            if (sc.picClipUserPaused != sc.picClipHeld) {
+                eng->setPaused(sc.picClipUserPaused);
+                sc.picClipHeld = sc.picClipUserPaused;
+            }
+            if (sc.picClipUserPaused) continue;  // (no end, no advance while it is held)
             // The user holds this clip's timeline: no end and no interval advance until the drag is let
             // go (its one seek then decides where the clip goes on).
             if (scrubbing_ && slot == selectedScreen_ && scrubClipSlot_ == slot &&
                 scrubClipSerial_ == sc.picClipSerial) {
                 continue;
             }
-            // Its end: an animated-GIF-like "play once, then next" when the slideshow runs, else a loop
-            // (exactly what a GIF does: a paused slideshow keeps it animating but never advances). The
-            // clip is never held paused; only its sound is off while the slideshow is paused.
+            // Its end: "play once, then next" while the slideshow runs (a single clip loops).
             bool eof = eng->eof();
             if (sc.picClipSeekPending > 0) {
                 // A timeline seek in flight: an end the decode thread reported before taking it is not
@@ -842,13 +850,15 @@ void App::updatePictures(float dt) {
 // its usual rules) and uploaded, and a press is turned into "show that item".
 
 void App::updateFilmstrip(int slot) {
+    using VR = VulkanRenderer;
     ScreenState& sc = screens_[slot];
-    VulkanRenderer::Filmstrip f;
+    VR::Filmstrip f;
     const bool pic = sc.picture && sc.open && sc.show.count() > 0;
     const bool vids = !sc.picture && sc.open && sc.videoPlaylist && !sc.folderVideos.empty();
     if (!pic && !vids) {
         if (filmstripSlot_ != -1 || filmstrip_.count() != 0) {
-            filmstrip_.reset();
+            filmstrip_.reset(0, VR::kFilmstripStripW, VR::kFilmstripGap, VR::kFilmstripCellW);
+            filmstripAspects_.clear();
             filmstripSlot_ = -1;
         }
         renderer_.setFilmstrip(f);
@@ -868,64 +878,80 @@ void App::updateFilmstrip(int slot) {
     }
     const int n = static_cast<int>(items.size());
     if (slot != filmstripSlot_ || n != filmstrip_.count()) {
-        filmstrip_.setCapacity(VulkanRenderer::kFilmstripCells);
-        filmstrip_.setState(n, current);
+        // A new folder: every item a 16:9 cell until its thumbnail's shape is known; following.
+        filmstrip_.reset(n, VR::kFilmstripStripW, VR::kFilmstripGap, VR::kFilmstripCellW);
+        filmstripAspects_.clear();
         filmstripSlot_ = slot;
-        filmstripShownOffset_ = -1;  // (a new strip appears in place: nothing to glide from)
-        filmstripGlide_ = 0.0f;
-    } else if (current != filmstrip_.current()) {
-        filmstrip_.setCurrent(current);  // a step / automatic advance re-centres the strip
-    } else if (filmstrip_.cellOf(current) < 0 &&
-               (filmstripScrollAt_.time_since_epoch().count() == 0 ||
-                std::chrono::steady_clock::now() - filmstripScrollAt_ > std::chrono::seconds(3))) {
-        // The user slid the strip away from the picture on show and has stopped: slide back so the
-        // current item is visible / centred again.
-        filmstrip_.setCurrent(current);
+        filmstripTickAt_ = {};
+        filmstripPressed_ = false;
+        filmstripMoved_ = false;
     }
-    f.active = true;
-    f.offset = filmstrip_.offset();
-    const float pitch = VulkanRenderer::kFilmstripPitch;
-    {
-        // The window moved without the hand (a drag moves the offset itself and sets this): glide.
-        const auto now = std::chrono::steady_clock::now();
-        const float dtGlide = filmstripGlideAt_.time_since_epoch().count() == 0
-                                  ? 0.0f
-                                  : std::chrono::duration<float>(now - filmstripGlideAt_).count();
-        filmstripGlideAt_ = now;
-        if (filmstripShownOffset_ >= 0 && f.offset != filmstripShownOffset_) {
-            const int moved = f.offset - filmstripShownOffset_;
-            // (A long jump, e.g. to the other end of the folder, is not animated through every cell.)
-            filmstripGlide_ = std::abs(moved) <= VulkanRenderer::kFilmstripEdgeItems
-                                  ? filmstripGlide_ + static_cast<float>(moved) * pitch
-                                  : 0.0f;
+    const auto now = std::chrono::steady_clock::now();
+    const float dt = filmstripTickAt_.time_since_epoch().count() == 0
+                         ? 1.0f
+                         : std::chrono::duration<float>(now - filmstripTickAt_).count();
+    filmstripTickAt_ = now;
+
+    // The items in view and next to it (their thumbnails load before they slide in).
+    constexpr float kPrefetch = 0.30f;  // panel metres beyond each edge
+    auto shapeOf = [&](int i, float& hw, float& hh) {
+        const std::string& key = items[static_cast<std::size_t>(i)];
+        float aspect = 0.0f;
+        if (const auto known = filmstripAspects_.find(key); known != filmstripAspects_.end()) {
+            aspect = known->second;
+        } else {
+            aspect = renderer_.filmstripThumbAspect(key);
+            if (aspect > 0.0f) filmstripAspects_[key] = aspect;
         }
-        if (dtGlide > 0.2f) filmstripGlide_ = 0.0f;  // (the strip was hidden meanwhile: it appears in place)
-        filmstripShownOffset_ = f.offset;
-        // Never further than the items passed beside the window reach (no empty gap at an edge).
-        const float reach = static_cast<float>(VulkanRenderer::kFilmstripEdgeItems) * pitch;
-        filmstripGlide_ = std::clamp(filmstripGlide_, -reach - filmstripDrag_, reach - filmstripDrag_);
-        filmstripGlide_ *= std::exp(-std::min(dtGlide, 0.1f) / 0.07f);  // (about a quarter second)
-        if (std::fabs(filmstripGlide_) < 0.0005f) filmstripGlide_ = 0.0f;
+        VR::filmstripCellHalfSize(aspect, hw, hh);
+    };
+    {
+        // Each item as wide as its picture (the row keeps the centre steady when one changes).
+        int first = 0, last = -1;
+        filmstrip_.range(kPrefetch, first, last);
+        for (int i = first; i <= last; ++i) {
+            float hw = 0.0f, hh = 0.0f;
+            shapeOf(i, hw, hh);
+            filmstrip_.setWidth(i, 2.0f * hw);
+        }
     }
-    f.shift = filmstripDrag_ + filmstripGlide_;  // (a drag: the cells follow the hand; a slide: they glide)
+    filmstrip_.setCurrent(current);
+    // A strip that was not shown for a moment (the dock hidden, the hub open) is simply where it belongs.
+    filmstrip_.tick(dt, filmstripPressed_ && filmstripMoved_, 0.07f, dt > 0.2f ? 0.0f : 3.0f);
+    {
+        // (Again where the strip is now: after a jump, the items in view get their widths this frame.)
+        int first = 0, last = -1;
+        filmstrip_.range(kPrefetch, first, last);
+        for (int i = first; i <= last; ++i) {
+            float hw = 0.0f, hh = 0.0f;
+            shapeOf(i, hw, hh);
+            filmstrip_.setWidth(i, 2.0f * hw);
+        }
+    }
+
+    f.active = true;
     f.count = n;
     f.current = current;
-    const int vis = filmstrip_.visibleCount();
-    // The items just outside the window go along every frame: a drag or a glide shows them (cut at the
-    // strip's edge) the moment any part of them is inside, and their thumbnails are already loaded then.
-    const int edge = VulkanRenderer::kFilmstripEdgeItems;
-    const int before = std::min(edge, f.offset);
-    const int after = std::max(0, std::min(edge, n - (f.offset + vis)));
-    f.lead = before;
-    f.visible = vis;
-    int uploads = 0;  // (a few new thumbnails a frame at most: the strip never stalls the view)
-    for (int i = -before; i < vis + after; ++i) {
-        const int idx = f.offset + i;
+    f.halfW = filmstrip_.halfWidth();
+    f.showReturn = filmstrip_.awayFromCurrent();
+    int first = 0, last = -1;
+    filmstrip_.range(kPrefetch, first, last);
+    if (last - first + 1 > VR::kFilmstripMaxItems) {
+        // (Only with very narrow pictures: keep the ones nearest the centre.)
+        int centre = filmstrip_.itemAtX(0.0f);
+        if (centre < 0) centre = (first + last) / 2;
+        first = std::max(first, centre - VR::kFilmstripMaxItems / 2);
+        last = std::min(last, first + VR::kFilmstripMaxItems - 1);
+    }
+    for (int idx = first; idx <= last; ++idx) {
         const std::string& path = items[static_cast<std::size_t>(idx)];
-        VulkanRenderer::FilmstripItem it;
+        VR::FilmstripItem it;
         it.current = idx == current;
         it.clip = pic ? isSlideshowClip(path) : true;
         it.key = path;
+        it.index = idx;
+        it.x = filmstrip_.itemX(idx);
+        shapeOf(idx, it.hw, it.hh);
         bool have = true;
         if (isRemotePath(path)) {
             // A share's thumbnail is keyed by size + date from the listing (an extra network read is
@@ -954,20 +980,19 @@ void App::updateFilmstrip(int slot) {
         it.hasThumb = have;
         f.items.push_back(it);
     }
-    // The cells first, then the uploads: the renderer keeps the textures of the cells on show and reuses
-    // an off-screen one, and a texture belongs to its item (a slide or a drag re-uploads nothing).
+    // The items first, then the uploads: the renderer keeps the textures of the items handed over and
+    // reuses another one's, and a texture belongs to its item (a slide or a drag re-uploads nothing).
     renderer_.setFilmstrip(f);
-    // The window's cells first, then the ones beside it (nearest first).
-    std::vector<int> order;
-    order.reserve(f.items.size());
-    for (int i = 0; i < vis; ++i) order.push_back(before + i);
-    for (int k = 1; k <= edge; ++k) {
-        if (k <= after) order.push_back(before + vis + k - 1);
-        if (k <= before) order.push_back(before - k);
-    }
+    // Nearest the strip's centre first (what is in view before what is about to come in).
+    std::vector<int> order(f.items.size());
+    for (std::size_t i = 0; i < order.size(); ++i) order[i] = static_cast<int>(i);
+    std::sort(order.begin(), order.end(), [&](int a, int b) {
+        return std::fabs(f.items[static_cast<std::size_t>(a)].x) < std::fabs(f.items[static_cast<std::size_t>(b)].x);
+    });
+    int uploads = 0;  // (a few new thumbnails a frame at most: the strip never stalls the view)
     for (const int oi : order) {
-        const VulkanRenderer::FilmstripItem& it = f.items[static_cast<std::size_t>(oi)];
         if (uploads >= 2) break;
+        const VR::FilmstripItem& it = f.items[static_cast<std::size_t>(oi)];
         if (!it.hasThumb || renderer_.filmstripThumbnailReady(it.key)) continue;
         std::vector<uint8_t> rgba;
         if (thumbnailCache_.get(it.key, rgba)) {
@@ -977,11 +1002,10 @@ void App::updateFilmstrip(int slot) {
     }
 }
 
-void App::filmstripSelect(int slot, int cell) {
+void App::filmstripSelect(int slot, int item) {
     if (slot != filmstripSlot_) return;  // (the strip on show belongs to another screen)
     ScreenState& sc = screens_[slot];
-    const int item = filmstrip_.itemAt(cell);
-    if (item < 0) return;
+    if (item < 0 || item >= filmstrip_.count()) return;
     if (sc.picture) {
         if (item == sc.show.index()) return;
         if (!sc.show.jumpTo(item)) return;
@@ -1001,17 +1025,19 @@ void App::filmstripSelect(int slot, int cell) {
 #endif
 }
 
+// The strip stays where the user puts it (also when the slideshow moves on); the round button at its
+// right end brings the current item back to the centre and follows it again.
 void App::filmstripInput(int slot, XrInputState& in) {
     if (!renderer_.filmstripActive()) {
         filmstripStickDir_ = 0;
+        filmstripPressed_ = false;
+        filmstripMoved_ = false;
         return;
     }
     if (!renderer_.pointerOnFilmstrip()) {
         if (!in.selectHeld) {
-            filmstripPressed_ = false;
+            filmstripPressed_ = false;  // (a drag let go off the strip: it stays where it was put)
             filmstripMoved_ = false;
-            filmstripGlide_ += filmstripDrag_;  // (let go off the strip: the cells still glide home)
-            filmstripDrag_ = 0.0f;
         }
         filmstripStickDir_ = 0;
         return;
@@ -1020,10 +1046,10 @@ void App::filmstripInput(int slot, XrInputState& in) {
     // anywhere else: the documented Prev / Next control).
     const int dir = std::fabs(in.thumbstickX) > 0.6f ? (in.thumbstickX > 0.0f ? 1 : -1) : 0;
     if (dir != 0 && filmstripStickDir_ == 0) {
-        filmstrip_.scrollBy(dir);
-        filmstripScrollAt_ = std::chrono::steady_clock::now();
+        filmstrip_.nudge(static_cast<float>(dir) * 2.0f * VulkanRenderer::kFilmstripPitch);
         in.thumbstickX = 0.0f;  // (no grab / zoom at the same time)
     }
+    if (dir != 0) in.thumbstickX = 0.0f;
     filmstripStickDir_ = dir;
 
     const float x = renderer_.filmstripPointerX();
@@ -1036,41 +1062,26 @@ void App::filmstripInput(int slot, XrInputState& in) {
         in.togglePlay = false;
     }
     if (filmstripPressed_ && in.selectHeld) {
-        const float dx = x - filmstripLastX_;
-        filmstripLastX_ = x;
-        if (!filmstripMoved_ && std::fabs(x - filmstripPressX_) > 0.035f) {
+        if (!filmstripMoved_ && std::fabs(x - filmstripPressX_) > 0.035f && !renderer_.filmstripReturnHover()) {
+            // Grabbed: the strip follows the hand from here (including the way it moved to get here).
             filmstripMoved_ = true;
-            filmstripDrag_ += filmstripGlide_;  // (grabbed mid-glide: the hand takes the cells where they are)
-            filmstripGlide_ = 0.0f;
+            filmstrip_.dragBy(x - filmstripPressX_);
+        } else if (filmstripMoved_) {
+            filmstrip_.dragBy(x - filmstripLastX_);
         }
-        if (filmstripMoved_) {
-            // Grabbed: the strip follows the hand smoothly (the cells shift by the distance); each time
-            // it has moved half a cell, the window steps one item and the shift gives that cell back.
-            // (Per-frame steps rounded to whole cells never moved it: a frame's hand motion is far less.)
-            const float pitch = VulkanRenderer::kFilmstripPitch;
-            filmstripDrag_ += dx;
-            while (filmstripDrag_ > 0.5f * pitch) {
-                const int before = filmstrip_.offset();
-                filmstrip_.scrollBy(-1);  // dragged right: earlier items come in from the left
-                if (filmstrip_.offset() == before) { filmstripDrag_ = 0.5f * pitch; break; }  // (the start)
-                filmstripDrag_ -= pitch;
-            }
-            while (filmstripDrag_ < -0.5f * pitch) {
-                const int before = filmstrip_.offset();
-                filmstrip_.scrollBy(1);
-                if (filmstrip_.offset() == before) { filmstripDrag_ = -0.5f * pitch; break; }  // (the end)
-                filmstripDrag_ += pitch;
-            }
-            filmstripScrollAt_ = std::chrono::steady_clock::now();
-            filmstripShownOffset_ = filmstrip_.offset();  // (the drag's own steps do not glide: it follows the hand)
-        }
+        filmstripLastX_ = x;
     }
     if (filmstripPressed_ && !in.selectHeld) {
-        if (!filmstripMoved_) filmstripSelect(slot, renderer_.filmstripHoverCell());
+        if (!filmstripMoved_) {
+            if (renderer_.filmstripReturnHover()) {
+                filmstrip_.returnToCurrent();
+                xr_.triggerHaptic(renderer_.pointerHand() == 0 ? 0 : 1, 0.02f, 0.0f, 0.4f);
+            } else {
+                filmstripSelect(slot, renderer_.filmstripHoverItem());
+            }
+        }
         filmstripPressed_ = false;
         filmstripMoved_ = false;
-        filmstripGlide_ += filmstripDrag_;  // let go: the cells glide onto their places (no snap)
-        filmstripDrag_ = 0.0f;
     }
 }
 
