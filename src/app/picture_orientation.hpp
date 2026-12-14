@@ -1,5 +1,5 @@
 #pragma once
-// What the player remembers of the way up the user turned a picture to (docs/PICTURE_VIEWER.md 6.6):
+// What the player remembers of the way up the user turned a picture to (docs/PICTURE_VIEWER.md 6.5):
 // the absolute EXIF-style orientation 1..8 of the stored pixels, not relative turns, so a decode that races
 // the file being rewritten shows the same picture before and after.
 //

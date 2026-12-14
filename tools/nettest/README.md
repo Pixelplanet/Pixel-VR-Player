@@ -90,7 +90,7 @@ Each test derives its expectations by walking the served copy on disk, so adding
   listed with them as a video row, joins the slideshow's list (`FolderMediaKind::PicturesAndClips`) but not the
   pictures-only one, and opens through the video path a slideshow uses (320x240, 2 s, frames); a cancelled
   picture read stops at once and the error text carries no name.
-- **turn**: a picture turned by the user is kept for good (docs/PICTURE_VIEWER.md 6.6). In a `Turn Test` folder
+- **turn**: a picture turned by the user is kept for good (docs/PICTURE_VIEWER.md 6.5). In a `Turn Test` folder
   the test makes in each served copy: `writePictureOrientation` adds an Exif block to a plain JPEG (rewrite) and
   edits the tag of a tagged one in place; the on-disk orientation, the unchanged picture data, the kept
   modification time (not over WebDAV: a PUT sets it), no `.pvtmp` left, and a read back through the decoder are

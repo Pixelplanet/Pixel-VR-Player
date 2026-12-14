@@ -3872,7 +3872,7 @@ void pictureTests(const Target& t) {
 }
 
 // ---------------------------------------------------------------------------------------------
-// 9b. Turned pictures kept for good (docs/PICTURE_VIEWER.md 6.6): the JPEG orientation writer over each
+// 9b. Turned pictures kept for good (docs/PICTURE_VIEWER.md 6.5): the JPEG orientation writer over each
 //     protocol, the player's own memory with the thumbnails that follow it.
 // ---------------------------------------------------------------------------------------------
 

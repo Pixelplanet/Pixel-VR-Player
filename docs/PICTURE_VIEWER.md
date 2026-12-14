@@ -10,7 +10,7 @@ This document specifies the design of the Picture Viewer for Pixel VR Player (Gi
 - **Whole-folder browsing & slideshow**: opening a picture builds an ordered list of all pictures in that folder (matching the file browser's current `sortMode` and `sortReversed`) so the user can step backward/forward or run a timed slideshow. Folder listing is factored into a shared helper (`collectFolderMedia`) reused by `App::buildMusicQueue` and `App::noteFolderVideos`.
 - **Formats & sources**: JPEG (`.jpg`, `.jpeg`), PNG (`.png`), GIF (`.gif`, static and animated), WebP (`.webp`), AVIF (`.avif`), and HEIC/HEIF (`.heic`, `.heif`, including multi-tile iPhone grid images), across local folders, encrypted vault files (`.pvrv`), and network shares (`smb://`, `sftp://`, `dav://`, `davs://`).
 - **WebM clips in the slideshow**: a `.webm` in a picture folder is part of the slideshow and behaves like an animated GIF (section 6.4). It is played through the video path, not decoded into frames; opened on its own it stays a normal video.
-- **Orientation**: automatic EXIF / container orientation (`1..8`, plus ISOBMFF `irot`/`imir`) applied on decode, plus 90° CCW / CW rotate controls remembered per file for the session.
+- **Orientation**: automatic EXIF / container orientation (`1..8`, plus ISOBMFF `irot`/`imir`) applied on decode, plus 90° CCW / CW rotate controls whose result is kept for good: written into a JPEG file, remembered by the player for everything else (section 6.5), and followed by the card thumbnails, folder mosaics and the filmstrip.
 - **180° / 360° equirectangular photos**: detected via GPano XMP metadata, spherical packet side-data, or explicit VR filename tokens, and rendered through the existing sphere shader path (`sphere.vert` + `video_sphere.frag`).
 - **Thumbnails & browser integration**: image files appear as playable items in the file browser with `PHOTO` / `GIF` / `VR360` / `VR180` badges and EXIF-oriented `ThumbnailCache` card previews under existing network and privacy rules.
 - **Explicit "Play Folder"** (section 10.1): pictures / GIFs / `.webm` in the slideshow, flat videos as a playlist; single-file open stays as it was.
@@ -115,7 +115,7 @@ UI layer's window grows upward over the strip.
 | Left row 1 | `Files` | `"Main Menu"` | Open/toggle File Browser hub |
 | Left row 2 | `Recenter` slot | `"Loop: Off"` / `"Loop: On"` (accent rim when on) | GIFs & Clips: play once, or loop until the slideshow interval has passed (the setting, saved) |
 | Left row 3 | `Volume` | speaker + level bar | The screen's volume / mute (a clip's sound), as on a video |
-| Picture, lower corners | turn buttons | Rotate icons, while the laser is on the picture | Turn the current picture 90° anticlockwise (left) / clockwise (right), saved for the file for the session; not on a clip |
+| Picture, lower corners | turn buttons | Rotate icons, while the laser is on the picture | Turn the current picture 90° anticlockwise (left) / clockwise (right), kept for good (section 6.5); not on a clip |
 | Right row 1 | `FormatToggle` | `"2D Flat"` (disabled) | Not active yet: pictures always show flat (see 8) |
 | Right row 2 | `AudioToggle` | `"Every 3 s"` / `"Every 5 s"` / `"Every 10 s"` / `"Every 20 s"` | Cycle slideshow interval (`3 → 5 → 10 → 20 s`) and persist setting |
 | Right row 3 | `ScreenToggle` | `"Curve: …"` (flat) / `"Reset Horizon"` (180°/360°) | Cycle screen curvature (flat) or reset horizon tilt & yaw (sphere) |
@@ -219,7 +219,7 @@ Modern phone `.heic` photos are stored as a grid of 512×512 HEVC tiles (`fmt->n
    - ISOBMFF / HEIF / AVIF `Exif` item AND `ipco` `irot` (CCW 0/90/180/270°) + `imir` (vertical/horizontal mirror) item properties mapped to the equivalent EXIF `1..8` transform,
 2. Fallback to FFmpeg frame/stream `"Orientation"` metadata or `AV_FRAME_DATA_DISPLAYMATRIX` when the header parser finds no tag.
 
-All 8 EXIF orientations (`1` = normal, `2` = flip H, `3` = 180°, `4` = flip V, `5` = transpose, `6` = 90° CW, `7` = transverse, `8` = 270° CW) are composed with the user's per-file extra CW quarter-turns (`0, 1, 2, 3` stored in `std::unordered_map<std::string, int> pictureRotations_` for the current session and wiped for vault paths on vault lock) into a single cache-friendly pixel pass on the worker thread. Rotating an already-loaded still picture in-place rotates the decoded RGBA buffer(s) by 90° without re-downloading over the network.
+All 8 EXIF orientations (`1` = normal, `2` = flip H, `3` = 180°, `4` = flip V, `5` = transpose, `6` = 90° CW, `7` = transverse, `8` = 270° CW) are composed with what the user turned the picture to into a single cache-friendly pixel pass on the worker thread. The user's turn is kept as an **absolute target orientation** (`1..8`, section 6.5), not as relative turns: `PictureDecodeOptions::orientationOverride` makes the decoder use it instead of the file's own value (`extraQuarterTurnsCw` is still there for a one-off turn), and the output size, the thumbnail fit and `sourceWidth` / `sourceHeight` all come from the final orientation (an odd number of turns swaps width and height; a thumbnail used to be sized before the swap). Rotating an already-loaded still picture in-place rotates the decoded RGBA buffer(s) by 90° without re-downloading over the network.
 
 ### 6.3 Memory & Texture Size Limits
 
@@ -361,6 +361,87 @@ clips (`.pvrv`) open like vault videos (the vault must be unlocked; locking clos
 line goes through `log::shown` / `VaultManager::forLog`, and the engine's own FFmpeg logging is already
 path-redacted.
 
+### 6.5 Turned Pictures Are Kept For Good (`src/app/picture_orientation*.{hpp,cpp}`, `src/media/jpeg_orientation.*`)
+
+The turn buttons (3.2) used to be a session memory (`pictureRotations_`). A turn now survives a restart and
+shows on the card thumbnails, folder mosaics and the filmstrip at once. What is stored is the **absolute
+EXIF-style orientation `1..8` of the stored pixels** (`compose(finalOrientation, turn)`), not relative
+turns, so a decode that races the file being rewritten shows the same picture before and after. Where it
+lives depends on the file:
+
+| File | Where the turn is kept |
+|---|---|
+| JPEG on a local disk, `smb://`, `sftp://`, `dav://`, `davs://` | **In the file**: the standard EXIF Orientation tag, written losslessly (below) |
+| JPEG that cannot be written (read-only share or file, MPF the writer will not touch, a 64 KiB Exif overflow, a changed file) | The player's own store (below); a read-only refusal shows one short notice, `"Saved in the player: the file is read-only"`, no names |
+| PNG, WebP, GIF, HEIC / HEIF / AVIF | The player's own store |
+| Every vault picture (`.pvrv`, vault shares) | The player's own *encrypted* store; **never written to the file** |
+
+**The service** (`PictureOrientationService`, one serial worker thread; the frame thread only records and
+polls). `turned(path, target, fileOwn, size, mtime)` remembers the turn in memory at once (the decoder, the
+thumbnails and a reopened picture ask `target(path, size, mtime)`); a JPEG's write starts **2 s after the
+last turn**, or at once when the slide changes or the screen closes (`flush`). `target == fileOwn` (turned
+back to what the file says) forgets the entry. An entry is checked against the size and date it was made
+for (a local file's are read by the worker); a file that changed makes it stale and it is dropped. Events
+(`Written`, `Stored`, `ReadOnly`, `Dropped`) are polled by `App::pictureOrientationUpdate()` each frame; a
+file move / rename retargets entries (`retarget`), moving into the vault or removing a share forgets them.
+Quitting inside the 2 s leaves the entry pending: it is written ~30 s after the next start (`kRetryMs`;
+a server that could not be reached, or a network video that is open, is retried the same way).
+
+**The JPEG writer** (`writeJpegOrientation`, `src/app/picture_orientation_writer.cpp`, one algorithm over
+the `EditFs` interface in `src/util/edit_fs.hpp`; backends: local POSIX, libsmbclient, libssh SFTP, and a
+whole-file GET / conditional PUT for WebDAV). `planJpegOrientation` (`src/media/jpeg_orientation.*`, a pure
+function over the header bytes) decides, and the picture data (every byte from SOS on) is never touched,
+never re-encoded:
+
+- the first Exif APP1 with an Orientation tag (the one `parsePictureHeader` reads): the two tag bytes are
+  patched **in place** (same length: `pwrite` + sync, then the old modification time is put back);
+- an Exif APP1 without the tag: a corrected copy of IFD0 with the tag is appended to that segment;
+- no Exif at all: a 36-byte big-endian Exif segment is inserted after SOI (after JFIF / JFXX when present);
+- refused (the player keeps it itself): not a JPEG, a header cut off, a segment that would pass 64 KiB, an
+  MPF block whose offsets a longer segment would break. XMP's `tiff:Orientation` is not patched.
+A change of length is written as a hidden temp file next to the original (`.name.<tag>.pvtmp`, which the
+browsers skip), streamed in 256 KiB chunks, re-checked against the original (size / date), then renamed over
+it; a failure removes the temp file. Before anything is written the file is compared with what the player
+saw (size, modification time, and the old bytes re-read): another state is `Changed` and nothing is written.
+Over SMB the rename steps the old file aside first (SMB renames do not replace); over SFTP the same;
+over WebDAV the file is fetched whole (up to `kMaxPictureFileBytes`, 256 MiB; a larger file is refused), changed in memory and PUT back with `If-Match` (a strong
+ETag) or else `If-Unmodified-Since`; a 412 is `Changed`, 403 / 405 / 423 / 409 are read-only, 401 a login, 5xx
+and a broken connection are retried later. A server that wants a login answers the first PUT with 401, so
+the upload can rewind (`CURLOPT_SEEKFUNCTION`). Nothing is written while a network video is open
+(`netplay::openStreams() != 0`: `Busy`, retried), nor when the share's login is blocked.
+
+*What a share keeps of the date.* A local file, SMB (with a login) and SFTP get their modification time back
+(`utimensat`, `smbc_utimes`, `sftp_utimes`). WebDAV cannot (a PUT sets it); the listing shows the new date.
+An anonymous SMB guest cannot set the date of a file it just created, and Samba's own create mask applies
+to the new file. A hard link is not kept by a rewrite (an in-place edit keeps it); ownership and permission
+bits are copied where the backend has them.
+
+**The stores.** `~/.config/pixelvr/picture_orientation.tsv` (public entries): `path`, `target`, `size`,
+`mtime`, `touched`, `pending` per line, saved with temp + rename, at most 5000 entries (the oldest go).
+Vault items are **not** in it: they are in `<internal vault dir>/picture_orientation.bin`, an
+`encryptBlob` of lines `hex(keyedName)  target  touched` (the key is `vaultcrypto::keyedName` of `"pictureorientation\n"` plus the file name, or the whole path when it has no extension,
+so no plain name is ever stored), behind a magic line
+because the cipher has no authentication (a wrong key is told by the magic). The vault store is read on the
+worker after the vault unlocks (`tick()` sees the key), saved when changed, wiped from memory when the vault
+locks (`vaultLocked()`, called from `pictureForgetPrivate`; queued vault work is dropped by a generation
+counter), and never overwritten when it could not be read. A vault item never produces an event or a log
+line, and nothing about the vault is touched while it is locked.
+
+**Thumbnails follow the turn.** `ThumbnailCache::setOrientationLookup` (given by `App`: `(path, size,
+mtime) -> orientation, 0 = none`) feeds every picture decode as `orientationOverride`; the orientation is
+part of the disk key (`key + "\no<N>"` for local files, the vault thumbnails and the network `remoteBase`),
+so a turned picture's thumbnail is its own file. After a turn `App::pictureOrientationChanged(path)` calls
+`ThumbnailCache::invalidate(path, size, mtime)` (memory entries, queued work, failures, the plain and every
+override disk variant, the folder mosaic counters and the stale mosaic file, then a fresh request),
+`VulkanRenderer::dropFilmstripThumbnail` and erases the filmstrip's aspect. A decode that was already
+running with another orientation is discarded and asked again. The dock's degree text is the number of
+clockwise turns from the file's own orientation (`ScreenState::picFileExif`), which a successful write
+resets to 0.
+
+**Not done / limits.** XMP and the Exif thumbnail inside a JPEG are not patched. Both are in the nettest
+(`turn` section) and `picture_test` (planner for all 8x8 orientations in both byte orders, the local writer,
+the stores, override decode with odd turns, turned thumbnails); not checked on a headset.
+
 ---
 
 ## 7. Error Handling & Privacy
@@ -375,7 +456,7 @@ path-redacted.
 - **Vault & log privacy**:
   - Every log message passes paths/URLs through `VaultManager::forLog` / `log::shown(...)`.
   - Custom `AVIOContext` passes `nullptr` (or `"file.ext"` for `VaultAvio`) to FFmpeg so `av_log` can never print paths, hostnames, or credentials.
-  - `performVaultLock()` immediately closes any picture screen whose current path or folder playlist contains a vault path, wipes vault keys from `pictureRotations_`, and clears browser card thumbnails.
+  - `performVaultLock()` immediately closes any picture screen whose current path or folder playlist contains a vault path, tells the orientation service that the vault locked (its encrypted entries leave the memory, section 6.5), and clears browser card thumbnails.
 
 ---
 
