@@ -794,7 +794,15 @@ bool decodePictureFromMemory(const uint8_t* data, std::size_t size, const Pictur
     if (!exif && !grid) exif = sideDataOrientation(fmt->streams[vIdx], nullptr);
     if (!exif) exif = 1;
     out.exifOrientation = exif;
-    const bool swapWH = exif >= 5;
+    // What the pixels have to be turned by to look upright: the file's own orientation plus the user's turns,
+    // or (orientationOverride) the absolute orientation the player remembers for this file. The sizes below
+    // all come from this one value: a picture turned a quarter is as tall as it was wide, and a thumbnail
+    // (cover-fit or fitted whole) has to be sized for the shape it will have, not for the file's own.
+    const int userTurns = ((opts.extraQuarterTurnsCw % 4) + 4) % 4;
+    const int finalExif = (opts.orientationOverride >= 1 && opts.orientationOverride <= 8)
+                              ? opts.orientationOverride
+                              : composeExifWithQuarterTurnsCw(exif, userTurns);
+    const bool swapWH = finalExif >= 5;
     const int upW = swapWH ? srcH : srcW;  // upright size
     const int upH = swapWH ? srcW : srcH;
     out.sourceWidth = upW;
@@ -831,9 +839,6 @@ bool decodePictureFromMemory(const uint8_t* data, std::size_t size, const Pictur
     // The decode size (before turning upright).
     const int dw = swapWH ? th : tw;
     const int dh = swapWH ? tw : th;
-
-    const int userTurns = ((opts.extraQuarterTurnsCw % 4) + 4) % 4;
-    const int finalExif = composeExifWithQuarterTurnsCw(exif, userTurns);
 
     // DCT / wavelet shortcut for big photos: decode at 1/2, 1/4, 1/8 when that is still enough.
     int lowres = 0;
@@ -1007,8 +1012,6 @@ bool decodePictureFromMemory(const uint8_t* data, std::size_t size, const Pictur
         out.framesTruncated = truncated || (animated && packetCount > static_cast<int>(maxFrames));
     }
 
-    // The user's turns changed the upright size too.
-    if (userTurns & 1) std::swap(out.sourceWidth, out.sourceHeight);
     out.animated = out.frames.size() > 1;
     out.projectionHint = head.hasProjection ? head.projectionHint
                                             : pictureProjectionFromName(opts.nameHint, out.sourceWidth, out.sourceHeight);

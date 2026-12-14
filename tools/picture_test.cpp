@@ -12,9 +12,11 @@
 #include "app/clip_engine.hpp"
 #include "app/filmstrip.hpp"
 #include "app/folder_media.hpp"
+#include "app/picture_orientation_writer.hpp"
 #include "app/picture_job.hpp"
 #include "app/slideshow.hpp"
 #include "app/vault_crypto.hpp"
+#include "media/jpeg_orientation.hpp"
 #include "media/media_engine.hpp"
 #include "media/picture_decoder.hpp"
 #include "ui/thumbnail_cache.hpp"
@@ -33,6 +35,10 @@
 #include <memory>
 #include <sstream>
 #include <thread>
+
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace fs = std::filesystem;
 using namespace pixelvr;
@@ -2139,6 +2145,492 @@ static void testVault() {
     check(locked.error.find("secret") == std::string::npos, "the error text carries no name");
 }
 
+// ===========================================================================================================
+// Turning a picture for good: the absolute orientation override, thumbnails of turned pictures, the JPEG
+// orientation planner and the writer (local disk; the shares are tested in tools/nettest).
+
+// A TIFF block with the given entries (tag, type, count, value-or-offset) and `data` after the IFD.
+struct TiffEntry { int tag, type, count; uint32_t value; };
+static std::vector<uint8_t> tiffWith(const std::vector<TiffEntry>& es, bool little, const std::vector<uint8_t>& after,
+                                     uint32_t nextIfd = 0) {
+    std::vector<uint8_t> t;
+    auto p16 = [&](int v) {
+        if (little) { t.push_back(v & 255); t.push_back(v >> 8); } else { t.push_back(v >> 8); t.push_back(v & 255); }
+    };
+    auto p32 = [&](uint32_t v) {
+        if (little) for (int i = 0; i < 4; ++i) t.push_back((v >> (8 * i)) & 255);
+        else for (int i = 3; i >= 0; --i) t.push_back((v >> (8 * i)) & 255);
+    };
+    t.push_back(little ? 'I' : 'M');
+    t.push_back(little ? 'I' : 'M');
+    p16(42);
+    p32(8);
+    p16(static_cast<int>(es.size()));
+    for (const TiffEntry& e : es) {
+        p16(e.tag);
+        p16(e.type);
+        p32(static_cast<uint32_t>(e.count));
+        if (e.type == 3 && e.count == 1) { p16(static_cast<int>(e.value)); p16(0); }
+        else p32(e.value);
+    }
+    p32(nextIfd);
+    t.insert(t.end(), after.begin(), after.end());
+    return t;
+}
+static std::vector<uint8_t> jpegWithExifBlock(const std::vector<uint8_t>& jpg, const std::vector<uint8_t>& tiff) {
+    std::vector<uint8_t> p = {'E', 'x', 'i', 'f', 0, 0};
+    p.insert(p.end(), tiff.begin(), tiff.end());
+    return jpegWithApp1(jpg, p);
+}
+// The offset of the first scan (FF DA) by walking the segments.
+static std::size_t scanStart(const std::vector<uint8_t>& j) {
+    std::size_t p = 2;
+    while (p + 4 <= j.size()) {
+        if (j[p] != 0xFF) return 0;
+        if (j[p + 1] == 0xDA) return p;
+        p += 2 + static_cast<std::size_t>(j[p + 2] << 8 | j[p + 3]);
+    }
+    return 0;
+}
+static std::vector<uint8_t> applyPlan(const std::vector<uint8_t>& j, const JpegOrientationPlan& pl) {
+    std::vector<uint8_t> out(j.begin(), j.begin() + static_cast<long>(pl.offset));
+    out.insert(out.end(), pl.replacement.begin(), pl.replacement.end());
+    out.insert(out.end(), j.begin() + static_cast<long>(pl.offset + pl.oldLen), j.end());
+    return out;
+}
+static int orientationOf(const std::vector<uint8_t>& j) {
+    const PictureHeaderInfo h = parsePictureHeader(j.data(), j.size());
+    return h.hasOrientation ? h.exifOrientation : 1;
+}
+static bool sameScan(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b) {
+    const std::size_t sa = scanStart(a), sb = scanStart(b);
+    return sa > 0 && sb > 0 && a.size() - sa == b.size() - sb && std::equal(a.begin() + static_cast<long>(sa), a.end(), b.begin() + static_cast<long>(sb));
+}
+
+// What the four quadrants of the picture inside the rectangle (x0, y0, rw, rh) look like.
+static std::string quadrantsIn(const PictureFrame& f, int w, int x0, int y0, int rw, int rh) {
+    std::string s;
+    const int xs[2] = {x0 + rw / 4, x0 + 3 * rw / 4}, ys[2] = {y0 + rh / 4, y0 + 3 * rh / 4};
+    for (int yi = 0; yi < 2; ++yi)
+        for (int xi = 0; xi < 2; ++xi) s += classify(&f.rgba[(static_cast<std::size_t>(ys[yi]) * w + xs[xi]) * 4]);
+    return s;
+}
+
+static void testOrientationOverride() {
+    std::printf("== orientation override and thumbnails of turned pictures\n");
+    const std::string d = g_dir + "/override";
+    fs::create_directories(d);
+    if (!haveTool("ffmpeg")) { skip("orientation override (no ffmpeg CLI)"); return; }
+    writePpm(d + "/q.ppm", 320, 240);
+    writePpm(d + "/wide.ppm", 320, 180);
+    run("cd " + d + " && ffmpeg -y -v error -i q.ppm -q:v 1 base.jpg && ffmpeg -y -v error -i wide.ppm -q:v 1 wide.jpg");
+    const auto base = readAll(d + "/base.jpg");
+    writeAll(d + "/o6.jpg", jpegWithExif(base, 6));
+    // The override is the final orientation of the stored pixels: not added to the file's own.
+    bool ok = true;
+    std::string bad;
+    for (int o = 1; o <= 8; ++o) {
+        for (const char* f : {"/base.jpg", "/o6.jpg"}) {
+            PictureDecodeOptions opt;
+            opt.orientationOverride = o;
+            DecodedPicture p;
+            const bool good = decodeFile(d + f, p, opt);
+            const bool swap = o >= 5;
+            if (!good || p.width != (swap ? 240 : 320) || p.height != (swap ? 320 : 240) ||
+                quadrants(p.frames[0], p.width, p.height) != kUpright[o] || p.sourceWidth != p.width ||
+                p.sourceHeight != p.height) {
+                ok = false;
+                bad += " " + std::string(f) + ":" + std::to_string(o);
+            }
+        }
+    }
+    check(ok, "orientationOverride 1..8 shows the stored pixels in exactly that orientation (replaces the file's own)" + bad);
+    {
+        PictureDecodeOptions opt;
+        opt.orientationOverride = 3;
+        opt.extraQuarterTurnsCw = 1;  // (ignored with an override)
+        DecodedPicture p;
+        check(decodeFile(d + "/o6.jpg", p, opt) && quadrants(p.frames[0], p.width, p.height) == kUpright[3],
+              "an override wins over the user's relative turns");
+    }
+
+    // Thumbnails: a card thumbnail of a turned picture has its card size, the picture's new shape, no stray bytes.
+    const int tw = ThumbnailCache::kWidth, th = ThumbnailCache::kHeight;
+    ok = true;
+    bad.clear();
+    struct Src { const char* file; int w, h; };
+    for (const Src& s : {Src{"/base.jpg", 320, 240}, Src{"/wide.jpg", 320, 180}, Src{"/o6.jpg", 320, 240}}) {
+        for (int turns = 0; turns < 4; ++turns) {
+            for (int viaOverride = 0; viaOverride < 2; ++viaOverride) {
+                PictureDecodeOptions opt;
+                opt.firstFrameOnly = true;
+                opt.thumbWidth = tw;
+                opt.thumbHeight = th;
+                const int fileExif = std::string(s.file) == "/o6.jpg" ? 6 : 1;
+                const int finalExif = composeExifWithQuarterTurnsCw(fileExif, turns);
+                if (viaOverride) opt.orientationOverride = finalExif;
+                else opt.extraQuarterTurnsCw = turns;
+                DecodedPicture p;
+                const bool good = decodeFile(d + s.file, p, opt);
+                // The picture as shown: fileExif's own swap is in s.w / s.h already (320x240 stored).
+                const bool swap = finalExif >= 5;
+                const int upW = swap ? s.h : s.w, upH = swap ? s.w : s.h;
+                bool shape = good && p.width == tw && p.height == th && p.frames.size() == 1 &&
+                             p.frames[0].rgba.size() == static_cast<std::size_t>(tw) * th * 4 && p.sourceWidth == upW &&
+                             p.sourceHeight == upH;
+                // The picture's own area inside the card: filled (cover) or fitted whole and centred.
+                if (shape) {
+                    int x0 = 0, y0 = 0, rw = tw, rh = th;
+                    if (thumbnailShouldFit(upW, upH, tw, th)) {
+                        const double sc = std::min(static_cast<double>(tw) / upW, static_cast<double>(th) / upH);
+                        rw = std::clamp(static_cast<int>(std::lround(upW * sc)), 1, tw);
+                        rh = std::clamp(static_cast<int>(std::lround(upH * sc)), 1, th);
+                        x0 = (tw - rw) / 2;
+                        y0 = (th - rh) / 2;
+                    }
+                    shape = quadrantsIn(p.frames[0], tw, x0, y0, rw, rh) == kUpright[finalExif];
+                }
+                if (!shape) {
+                    ok = false;
+                    bad += " " + std::string(s.file) + " t" + std::to_string(turns) + (viaOverride ? " override" : " turns");
+                }
+            }
+        }
+    }
+    check(ok, "card thumbnails of turned pictures (every turn, 4:3 / 16:9 / EXIF 6, relative and override): card size, right shape and content" + bad);
+}
+
+static void testJpegOrientationPlanner() {
+    std::printf("== JPEG orientation planner\n");
+    const std::string d = g_dir + "/jpegplan";
+    fs::create_directories(d);
+    if (!haveTool("ffmpeg")) { skip("JPEG orientation planner (no ffmpeg CLI)"); return; }
+    writePpm(d + "/q.ppm", 320, 240);
+    run("cd " + d + " && ffmpeg -y -v error -i q.ppm -q:v 1 base.jpg");
+    const auto plainBase = readAll(d + "/base.jpg");  // (FFmpeg writes a comment segment first, no JFIF)
+    // The same with a JFIF segment after SOI, as cameras and most encoders write.
+    const std::vector<uint8_t> jfif = {0xFF, 0xE0, 0x00, 0x10, 'J', 'F', 'I', 'F', 0, 1, 1, 0, 0, 1, 0, 1, 0, 0};
+    std::vector<uint8_t> base(plainBase.begin(), plainBase.begin() + 2);
+    base.insert(base.end(), jfif.begin(), jfif.end());
+    base.insert(base.end(), plainBase.begin() + 2, plainBase.end());
+    check(plainBase.size() > 100 && base[2] == 0xFF && base[3] == 0xE0 && sameScan(plainBase, base), "test JPEG has a JFIF segment");
+
+    // Every source orientation (tag present, either byte order) to every target.
+    int bad = 0, edits = 0, inPlace = 0;
+    std::string firstBad;
+    for (int le = 0; le < 2; ++le) {
+        for (int src = 1; src <= 8; ++src) {
+            const auto j = jpegWithExif(base, src, le == 1);
+            for (int tgt = 1; tgt <= 8; ++tgt) {
+                const JpegOrientationPlan pl = planJpegOrientation(j.data(), j.size(), tgt);
+                bool good;
+                if (src == tgt) {
+                    good = pl.kind == JpegOrientationPlan::Kind::NoChange;
+                } else {
+                    good = pl.kind == JpegOrientationPlan::Kind::Edit && pl.sameLength() && pl.oldLen == 10;
+                    if (good) {
+                        const auto out = applyPlan(j, pl);
+                        good = out.size() == j.size() && orientationOf(out) == tgt && sameScan(j, out) &&
+                               pl.offset < scanStart(j);
+                        ++edits;
+                        ++inPlace;
+                    }
+                }
+                if (!good) {
+                    ++bad;
+                    if (firstBad.empty()) firstBad = std::to_string(src) + "->" + std::to_string(tgt) + (le ? " LE" : " BE");
+                }
+            }
+        }
+    }
+    check(bad == 0 && edits == 2 * 56, "tag present: all 8x8 orientations, both byte orders: an in-place 10-byte patch that reads back as the target, scan untouched" +
+                                           (bad ? " (first bad " + firstBad + ")" : std::string()));
+    // The patched files decode to the right picture.
+    {
+        bool ok = true;
+        for (int tgt = 1; tgt <= 8; ++tgt) {
+            const auto j = jpegWithExif(base, tgt == 6 ? 1 : 6, tgt % 2 == 0);
+            const JpegOrientationPlan pl = planJpegOrientation(j.data(), j.size(), tgt);
+            writeAll(d + "/patched.jpg", pl.kind == JpegOrientationPlan::Kind::Edit ? applyPlan(j, pl) : j);
+            DecodedPicture p;
+            if (!decodeFile(d + "/patched.jpg", p) || quadrants(p.frames[0], p.width, p.height) != kUpright[tgt]) ok = false;
+        }
+        check(ok, "a patched file decodes upright for each of the 8 targets");
+    }
+
+    // No Exif at all: a new segment after SOI / after the JFIF segment.
+    {
+        bool ok = true;
+        for (int tgt = 2; tgt <= 8 && ok; ++tgt) {
+            const JpegOrientationPlan pl = planJpegOrientation(base.data(), base.size(), tgt);
+            const auto out = applyPlan(base, pl);
+            const std::size_t jfifEnd = 2 + 2 + (base[4] << 8 | base[5]);
+            ok = pl.kind == JpegOrientationPlan::Kind::Edit && pl.oldLen == 0 && pl.replacement.size() == 36 &&
+                 pl.offset == jfifEnd && out.size() == base.size() + 36 && orientationOf(out) == tgt && sameScan(base, out) &&
+                 std::equal(base.begin(), base.begin() + static_cast<long>(jfifEnd), out.begin());
+        }
+        check(ok, "no Exif: a 36-byte Exif segment goes in after the JFIF segment (orientation 2..8), the rest follows unchanged");
+        check(planJpegOrientation(base.data(), base.size(), 1).kind == JpegOrientationPlan::Kind::NoChange,
+              "no Exif and target 1: nothing to write");
+        // no JFIF either (SOI, then another segment): right after SOI
+        const std::vector<uint8_t>& bare = plainBase;
+        const JpegOrientationPlan pl = planJpegOrientation(bare.data(), bare.size(), 6);
+        const auto out = applyPlan(bare, pl);
+        check(pl.kind == JpegOrientationPlan::Kind::Edit && pl.offset == 2 && orientationOf(out) == 6 && sameScan(bare, out),
+              "no Exif, no JFIF: the segment goes in right after SOI");
+        // JFIF followed by JFXX: after both
+        std::vector<uint8_t> jfxx = {0xFF, 0xE0, 0x00, 0x10, 'J', 'F', 'X', 'X', 0, 0x10, 0, 0, 0, 0, 0, 0, 0, 0};
+        std::vector<uint8_t> withX(base.begin(), base.begin() + 2 + 2 + (base[4] << 8 | base[5]));
+        withX.insert(withX.end(), jfxx.begin(), jfxx.end());
+        withX.insert(withX.end(), base.begin() + 2 + 2 + (base[4] << 8 | base[5]), base.end());
+        const JpegOrientationPlan px = planJpegOrientation(withX.data(), withX.size(), 8);
+        check(px.kind == JpegOrientationPlan::Kind::Edit && px.offset == 2 + 2 + (base[4] << 8 | base[5]) + jfxx.size() &&
+                  orientationOf(applyPlan(withX, px)) == 8,
+              "JFIF then JFXX: the segment goes in after both");
+    }
+
+    // An Exif IFD 0 without an Orientation tag: a copy with the tag is appended; the other entries, their data
+    // and the next-IFD pointer keep working.
+    {
+        bool ok = true;
+        for (int le = 0; le < 2 && ok; ++le) {
+            const bool little = le == 1;
+            // IFD at 8 with 2 entries: Make (ASCII, 6 bytes at 8+2+24+4 = 38) and DateTime (20 bytes at 44), next IFD -> 64
+            std::vector<uint8_t> after;
+            after.insert(after.end(), "Canon", "Canon" + 6);
+            const char* dt = "2020:01:02 03:04:05";
+            after.insert(after.end(), dt, dt + 20);
+            const auto tiff = tiffWith({{0x010F, 2, 6, 38}, {0x0132, 2, 20, 44}}, little, after, 64);
+            for (int tgt : {6, 3, 8}) {
+                const auto j = jpegWithExifBlock(base, tiff);
+                const JpegOrientationPlan pl = planJpegOrientation(j.data(), j.size(), tgt);
+                const auto out = applyPlan(j, pl);
+                ok = pl.kind == JpegOrientationPlan::Kind::Edit && !pl.sameLength() && orientationOf(out) == tgt &&
+                     sameScan(j, out);
+                if (!ok) break;
+                // The new segment: the old block unchanged at its start (except the IFD pointer), then the new IFD.
+                const std::size_t seg = pl.offset;
+                const std::size_t len = static_cast<std::size_t>(out[seg + 2] << 8 | out[seg + 3]);
+                ok = len == pl.replacement.size() - 2 && seg + 2 + len <= out.size();
+                const uint8_t* t = out.data() + seg + 10;
+                const std::size_t newIfd = little ? (t[4] | t[5] << 8 | t[6] << 16 | t[7] << 24)
+                                                  : (t[7] | t[6] << 8 | t[5] << 16 | t[4] << 24);
+                ok = ok && newIfd >= tiff.size() && std::memcmp(t + 38, "Canon", 6) == 0 && std::memcmp(t + 44, dt, 20) == 0;
+                auto r16 = [&](std::size_t o) { return little ? (t[o] | t[o + 1] << 8) : (t[o] << 8 | t[o + 1]); };
+                auto r32 = [&](std::size_t o) {
+                    return little ? static_cast<uint32_t>(t[o] | t[o + 1] << 8 | t[o + 2] << 16 | t[o + 3] << 24)
+                                  : static_cast<uint32_t>(t[o + 3] | t[o + 2] << 8 | t[o + 1] << 16 | t[o] << 24);
+                };
+                ok = ok && r16(newIfd) == 3 && r16(newIfd + 2) == 0x010F && r16(newIfd + 2 + 12) == 0x0112 &&
+                     r16(newIfd + 2 + 24) == 0x0132 && r32(newIfd + 2 + 8) == 38 && r32(newIfd + 2 + 24 + 8) == 44 &&
+                     r32(newIfd + 2 + 36) == 64;
+                if (!ok) break;
+            }
+        }
+        check(ok, "IFD 0 without Orientation: appended copy with the tag in sorted place, other entries / data offsets / next-IFD pointer kept (LE and BE)");
+    }
+    // A tag that is not a SHORT (LONG): converted, the reader then sees it.
+    {
+        const auto tiff = tiffWith({{0x0112, 4, 1, 6}}, true, {});
+        const auto j = jpegWithExifBlock(base, tiff);
+        check(orientationOf(j) == 1, "(a LONG-typed tag is not read by the player)");
+        const JpegOrientationPlan pl = planJpegOrientation(j.data(), j.size(), 6);
+        const auto out = applyPlan(j, pl);
+        check(pl.kind == JpegOrientationPlan::Kind::Edit && pl.sameLength() && orientationOf(out) == 6,
+              "a LONG-typed tag is rewritten as a SHORT");
+        const JpegOrientationPlan one = planJpegOrientation(j.data(), j.size(), 1);
+        check(one.kind == JpegOrientationPlan::Kind::Edit && orientationOf(applyPlan(j, one)) == 1 &&
+                  applyPlan(j, one)[one.offset] == 3 || applyPlan(j, one)[one.offset + 1] == 3,
+              "target 1 over a LONG tag still rewrites it (other readers would turn the picture)");
+    }
+    // An invalid value (0 / 9) in the first Exif segment, a valid one in a second: the first is the one edited.
+    {
+        const auto bad = jpegWithExifBlock(base, tiffWith({{0x0112, 3, 1, 9}}, true, {}));
+        const JpegOrientationPlan pl = planJpegOrientation(bad.data(), bad.size(), 6);
+        check(pl.kind == JpegOrientationPlan::Kind::Edit && orientationOf(applyPlan(bad, pl)) == 6, "an out-of-range tag value is replaced");
+    }
+    // Refusals.
+    {
+        const auto j = jpegWithExif(base, 1);
+        const std::size_t sos = scanStart(j);
+        const JpegOrientationPlan cut = planJpegOrientation(j.data(), sos - 5, 6);
+        check(cut.kind == JpegOrientationPlan::Kind::Refuse, "a header cut off before the scan: refused");
+        const JpegOrientationPlan tiny = planJpegOrientation(j.data(), 3, 6);
+        check(tiny.kind == JpegOrientationPlan::Kind::Refuse, "three bytes: refused");
+        std::vector<uint8_t> png = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 0};
+        check(planJpegOrientation(png.data(), png.size(), 6).kind == JpegOrientationPlan::Kind::Refuse, "not a JPEG: refused");
+        check(planJpegOrientation(j.data(), j.size(), 0).kind == JpegOrientationPlan::Kind::Refuse &&
+                  planJpegOrientation(j.data(), j.size(), 9).kind == JpegOrientationPlan::Kind::Refuse,
+              "target outside 1..8: refused");
+        // MPF: the primary picture's length is written inside the file: anything that changes the length is refused
+        std::vector<uint8_t> mpf = {0xFF, 0xE2, 0x00, 0x0A, 'M', 'P', 'F', 0, 0, 0, 0, 0};
+        std::vector<uint8_t> m(base.begin(), base.begin() + 2 + 2 + (base[4] << 8 | base[5]));
+        m.insert(m.end(), mpf.begin(), mpf.end());
+        m.insert(m.end(), base.begin() + 2 + 2 + (base[4] << 8 | base[5]), base.end());
+        check(planJpegOrientation(m.data(), m.size(), 6).kind == JpegOrientationPlan::Kind::Refuse,
+              "a multi-picture file with no Exif: refused (a new segment would make its recorded length wrong)");
+        std::vector<uint8_t> m2 = jpegWithExif(m, 1);
+        const JpegOrientationPlan pm = planJpegOrientation(m2.data(), m2.size(), 6);
+        check(pm.kind == JpegOrientationPlan::Kind::Edit && pm.sameLength(), "a multi-picture file with the tag: patched in place (same length)");
+        // The 64 KiB segment limit: an Exif block that cannot grow
+        std::vector<uint8_t> big(65495, 0);
+        const auto tiff = tiffWith({{0x010F, 7, 65495, 38}}, true, big);
+        const auto jb = jpegWithExifBlock(base, tiff);
+        const JpegOrientationPlan pb = planJpegOrientation(jb.data(), jb.size(), 6);
+        check(pb.kind == JpegOrientationPlan::Kind::Refuse, "an Exif block that would pass 64 KiB: refused");
+        // an IFD that runs outside its block: treated as no Exif (a new segment first), never read beyond
+        std::vector<uint8_t> broken = tiffWith({{0x010F, 2, 6, 38}}, true, {});
+        broken[8] = 200;  // 200 entries
+        const auto jbr = jpegWithExifBlock(base, broken);
+        const JpegOrientationPlan pbr = planJpegOrientation(jbr.data(), jbr.size(), 6);
+        check(pbr.kind == JpegOrientationPlan::Kind::Edit && orientationOf(applyPlan(jbr, pbr)) == 6, "a damaged Exif IFD does not stop a new segment from going in");
+    }
+}
+
+static std::string slurp(const std::string& p) {
+    const auto v = readAll(p);
+    return std::string(v.begin(), v.end());
+}
+static bool hasTmp(const std::string& dir) {
+    for (const auto& e : fs::directory_iterator(dir)) {
+        if (e.path().filename().string().find(".pvtmp") != std::string::npos) return true;
+    }
+    return false;
+}
+
+static void testJpegOrientationWriter() {
+    std::printf("== JPEG orientation writer (local files)\n");
+    const std::string d = g_dir + "/jpegwrite";
+    fs::remove_all(d);
+    fs::create_directories(d);
+    if (!haveTool("ffmpeg")) { skip("JPEG orientation writer (no ffmpeg CLI)"); return; }
+    writePpm(d + "/q.ppm", 320, 240);
+    run("cd " + d + " && ffmpeg -y -v error -i q.ppm -q:v 1 base.jpg");
+    const auto base = readAll(d + "/base.jpg");
+    auto stampOf = [](const std::string& p, int64_t& size, int64_t& mtime) {
+        struct stat st{};
+        ::stat(p.c_str(), &st);
+        size = st.st_size;
+        mtime = st.st_mtim.tv_sec;
+    };
+    auto setOld = [](const std::string& p) {
+        struct timespec ts[2] = {{1500000000, 123456789}, {1500000000, 123456789}};
+        ::utimensat(AT_FDCWD, p.c_str(), ts, 0);
+    };
+
+    // In place (the file has the tag) and a rewrite (it has no Exif): the date, the mode and the scan stay.
+    for (int rewrite = 0; rewrite < 2; ++rewrite) {
+        const std::string f = d + (rewrite ? "/plain.jpg" : "/tagged.jpg");
+        const auto orig = rewrite ? base : jpegWithExif(base, 6);
+        writeAll(f, orig);
+        ::chmod(f.c_str(), 0640);
+        setOld(f);
+        int64_t size, mtime;
+        stampOf(f, size, mtime);
+        const OrientationWriteResult r = writePictureOrientation(f, 3, size, mtime);
+        int64_t size2, mtime2;
+        stampOf(f, size2, mtime2);
+        struct stat st{};
+        ::stat(f.c_str(), &st);
+        const auto now = readAll(f);
+        DecodedPicture p;
+        const bool dec = decodeFile(f, p);
+        const char* what = rewrite ? "rewrite (no Exif: a segment is added)" : "in place (tag edited)";
+        check(r.status == OrientationWrite::Written && orientationOf(now) == 3 && sameScan(orig, now) &&
+                  now.size() == (rewrite ? orig.size() + 36 : orig.size()) && r.size == size2 && dec &&
+                  quadrants(p.frames[0], p.width, p.height) == kUpright[3],
+              std::string("writer, ") + what + ": orientation 3 written, scan unchanged, decodes upright");
+        check(mtime2 == 1500000000 && st.st_mtim.tv_nsec == 123456789 && r.mtime == 1500000000,
+              std::string("writer, ") + what + ": modification time kept to the nanosecond");
+        check((st.st_mode & 0777) == 0640 && !hasTmp(d), std::string("writer, ") + what + ": mode kept, no temp file left");
+    }
+    // Already the target: nothing written (the file's date is not touched).
+    {
+        const std::string f = d + "/tagged.jpg";
+        setOld(f);
+        int64_t size, mtime;
+        stampOf(f, size, mtime);
+        const OrientationWriteResult r = writePictureOrientation(f, 3, size, mtime);
+        int64_t size2, mtime2;
+        stampOf(f, size2, mtime2);
+        check(r.status == OrientationWrite::NoChange && mtime2 == mtime && size2 == size, "writer: a file that already reads as the target is left alone");
+    }
+    // A symbolic link: the file behind it is changed, the link stays a link.
+    {
+        writeAll(d + "/real.jpg", base);
+        fs::create_symlink("real.jpg", d + "/link.jpg");
+        const OrientationWriteResult r = writePictureOrientation(d + "/link.jpg", 8, -1, -1);
+        check(r.status == OrientationWrite::Written && fs::is_symlink(d + "/link.jpg") && orientationOf(readAll(d + "/real.jpg")) == 8 &&
+                  !hasTmp(d),
+              "writer: a symbolic link is followed (the link is not replaced by a copy)");
+    }
+    // Changed meanwhile.
+    {
+        const std::string f = d + "/changed.jpg";
+        writeAll(f, base);
+        int64_t size, mtime;
+        stampOf(f, size, mtime);
+        const std::string before = slurp(f);
+        check(writePictureOrientation(f, 6, size + 1, mtime).status == OrientationWrite::Changed && slurp(f) == before,
+              "writer: another size than recorded: nothing written");
+        check(writePictureOrientation(f, 6, size, mtime + 5).status == OrientationWrite::Changed && slurp(f) == before,
+              "writer: another date than recorded: nothing written");
+        check(writePictureOrientation(d + "/nothere.jpg", 6, -1, -1).status == OrientationWrite::Changed, "writer: a file that is gone: nothing written");
+    }
+    // Not writable.
+    if (::geteuid() == 0) {
+        skip("writer: read-only file / folder (running as root: permissions do not apply)");
+    } else {
+        const std::string f = d + "/ro.jpg";
+        writeAll(f, base);
+        ::chmod(f.c_str(), 0444);
+        const std::string before = slurp(f);
+        check(writePictureOrientation(f, 6, -1, -1).status == OrientationWrite::ReadOnly && slurp(f) == before && !hasTmp(d),
+              "writer: a read-only file is refused cleanly");
+        fs::create_directories(d + "/rodir");
+        writeAll(d + "/rodir/plain.jpg", base);
+        ::chmod((d + "/rodir").c_str(), 0555);
+        const bool refused = writePictureOrientation(d + "/rodir/plain.jpg", 6, -1, -1).status == OrientationWrite::ReadOnly;
+        const bool same = slurp(d + "/rodir/plain.jpg") == std::string(base.begin(), base.end()) && !hasTmp(d + "/rodir");
+        ::chmod((d + "/rodir").c_str(), 0755);
+        check(refused && same, "writer: a rewrite in a read-only folder is refused cleanly, no temp file");
+        writeAll(d + "/rodir/tagged.jpg", jpegWithExif(base, 6));
+        ::chmod((d + "/rodir").c_str(), 0555);
+        const bool inplace = writePictureOrientation(d + "/rodir/tagged.jpg", 1, -1, -1).status == OrientationWrite::Written;
+        ::chmod((d + "/rodir").c_str(), 0755);
+        check(inplace && orientationOf(readAll(d + "/rodir/tagged.jpg")) == 1, "writer: an in-place patch needs no write access to the folder");
+    }
+    // Interrupted in the middle of a rewrite (a big file: a network video started): no temp file, original intact.
+    {
+        std::vector<uint8_t> big = base;
+        for (int i = 0; i < 3 * 1024 * 1024; ++i) big.push_back(static_cast<uint8_t>(i * 31));  // (trailing data after the picture)
+        const std::string f = d + "/big.jpg";
+        writeAll(f, big);
+        int calls = 0;
+        const OrientationWriteResult r = writePictureOrientation(f, 6, -1, -1, [&] { return ++calls >= 4; });
+        check(r.status == OrientationWrite::Busy && slurp(f) == std::string(big.begin(), big.end()) && !hasTmp(d),
+              "writer: interrupted while copying a big file: Busy, the file unchanged, the temp file removed");
+        const OrientationWriteResult ok = writePictureOrientation(f, 6, -1, -1);
+        const auto now = readAll(f);
+        check(ok.status == OrientationWrite::Written && now.size() == big.size() + 36 && orientationOf(now) == 6 &&
+                  std::equal(big.end() - 2 * 1024 * 1024, big.end(), now.end() - 2 * 1024 * 1024),
+              "writer: the same big file (3 MiB of trailing data) written when not interrupted: everything after the header intact");
+    }
+    // Things that are never written.
+    {
+        std::vector<uint8_t> png = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 0, 0, 0, 0, 0};
+        writeAll(d + "/x.png", png);
+        check(writePictureOrientation(d + "/x.png", 6, -1, -1).status == OrientationWrite::Refused && slurp(d + "/x.png") == std::string(png.begin(), png.end()),
+              "writer: a PNG is refused (the player remembers it itself)");
+        std::vector<uint8_t> enc = {'P', 'V', 'R', 'V', '1', 1};
+        enc.resize(vaultcrypto::kHeaderSize + 64, 0);
+        writeAll(d + "/enc.pvrv", enc);
+        check(writePictureOrientation(d + "/enc.pvrv", 6, -1, -1).status == OrientationWrite::Refused && readAll(d + "/enc.pvrv") == enc,
+              "writer: an encrypted vault file is never written");
+        check(writePictureOrientation("relative.jpg", 6, -1, -1).status == OrientationWrite::Refused, "writer: not an absolute path: refused");
+    }
+}
+
 // --decode <out dir> <files...>: each file through the decoder as a picture screen (2560) and a card
 // thumbnail (320 x 180) would ask, with a PPM of each result to look at. Real-world files the generated
 // test set cannot make (a phone's HEIC, say). Exit 1 if any file fails.
@@ -2213,6 +2705,9 @@ int main(int argc, char** argv) {
     testFolderPlayGroups();
     testFolderMosaic();
     testVault();
+    testOrientationOverride();
+    testJpegOrientationPlanner();
+    testJpegOrientationWriter();
     std::printf("\n%d checks, %d failed, %d skipped\n", checks, failures, skips);
     return failures == 0 ? 0 : 1;
 }

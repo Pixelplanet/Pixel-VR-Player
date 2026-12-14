@@ -43,7 +43,7 @@ enum class PictureErrorKind {
 struct DecodedPicture {
     int width = 0;                  // upright, scaled size of every frame
     int height = 0;
-    int sourceWidth = 0;            // upright size of the file's picture (before scaling)
+    int sourceWidth = 0;            // upright size of the picture as shown, with the user's turns (before scaling)
     int sourceHeight = 0;
     int exifOrientation = 1;        // what the file asked for (1..8; 1 = none)
     PictureProjectionHint projectionHint = PictureProjectionHint::Flat;
@@ -60,6 +60,9 @@ struct PictureDecodeOptions {
     std::size_t maxAnimatedBytes = 128ull << 20;  // all frames of an animation together
     int maxAnimatedFrames = 240;
     int extraQuarterTurnsCw = 0;      // the user's own turns, added to the file's orientation
+    // 1..8: the absolute orientation to show the stored pixels in (what the player remembers for a picture
+    // the user turned); it replaces the file's own orientation and extraQuarterTurnsCw. 0 = not used.
+    int orientationOverride = 0;
     bool firstFrameOnly = false;      // a thumbnail: no animation
     int thumbWidth = 0;               // > 0 (with thumbHeight): cover-fit centre crop to exactly this size
     int thumbHeight = 0;

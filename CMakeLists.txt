@@ -143,6 +143,7 @@ add_library(pixelvr_core STATIC
     src/ui/thumbnail_cache.cpp
     src/app/vault_manager.cpp
     src/app/playback_memory.cpp
+    src/app/picture_orientation_writer.cpp
     src/app/subtitle_pick.cpp
     src/app/browser_host.cpp
     src/plugins/plugin_host.cpp
@@ -155,6 +156,7 @@ add_library(pixelvr_core STATIC
     src/app/folder_media.cpp
     src/app/clip_engine.cpp
     src/media/picture_decoder.cpp
+    src/media/jpeg_orientation.cpp
     src/app/picture_job.cpp
     src/app/app_picture.cpp
     src/app/app.cpp)
