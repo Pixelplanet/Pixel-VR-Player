@@ -1,7 +1,15 @@
 #include "media/cover_art.hpp"
 
+#include "media/media_engine.hpp"
+#include "net/remote_fs.hpp"
+#include "net/smb_credentials.hpp"
+
 #include <algorithm>
+#include <cerrno>
+#include <chrono>
 #include <cmath>
+#include <memory>
+#include <mutex>
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -106,7 +114,17 @@ void readAudioTags(AVFormatContext* fmt, AudioTags& out) {
     out.artist = tag("artist");
     if (out.artist.empty()) out.artist = tag("album_artist");
     out.album = tag("album");
-    if (fmt->duration > 0) out.duration = static_cast<double>(fmt->duration) / AV_TIME_BASE;
+    if (fmt->duration > 0) {
+        out.duration = static_cast<double>(fmt->duration) / AV_TIME_BASE;
+    } else {
+        for (unsigned i = 0; i < fmt->nb_streams; ++i) {
+            const AVStream* st = fmt->streams[i];
+            if (st->codecpar->codec_type == AVMEDIA_TYPE_AUDIO && st->duration > 0 && st->time_base.den > 0) {
+                out.duration = static_cast<double>(st->duration) * av_q2d(st->time_base);
+                break;
+            }
+        }
+    }
 }
 
 bool probeAudioTags(const std::string& path, AudioTags& out) {
@@ -117,6 +135,120 @@ bool probeAudioTags(const std::string& path, AudioTags& out) {
     readAudioTags(fmt, out);
     avformat_close_input(&fmt);
     return true;
+}
+
+namespace {
+std::mutex gRemoteTagProbeMutex;
+
+struct RemoteTagRead {
+    std::unique_ptr<RemoteFile> file;
+    std::function<bool()> cancelled;
+    std::chrono::steady_clock::time_point deadline;
+    int64_t pos = 0;
+    bool abortedByCaller = false;
+
+    bool checkCancelled() {
+        if (cancelled && cancelled()) {
+            abortedByCaller = true;
+            return true;
+        }
+        return std::chrono::steady_clock::now() > deadline;
+    }
+
+    static int readCb(void* opaque, uint8_t* buf, int size) {
+        auto* r = static_cast<RemoteTagRead*>(opaque);
+        if (r->checkCancelled()) return AVERROR_EXIT;
+        const int got = r->file->read(buf, size);
+        if (got < 0) {
+            r->checkCancelled();
+            return AVERROR(EIO);
+        }
+        if (got == 0) return AVERROR_EOF;
+        r->pos += got;
+        return got;
+    }
+
+    static int64_t seekCb(void* opaque, int64_t offset, int whence) {
+        auto* r = static_cast<RemoteTagRead*>(opaque);
+        const int64_t sz = r->file->size();
+        if ((whence & ~AVSEEK_FORCE) == AVSEEK_SIZE) return sz;
+        const int w = whence & ~AVSEEK_FORCE;
+        const int64_t target = w == SEEK_SET ? offset : (w == SEEK_CUR ? r->pos + offset
+                                                                       : (w == SEEK_END && sz >= 0 ? sz + offset : -1));
+        if (target < 0 || r->checkCancelled()) return -1;
+        if (target == r->pos) return target;
+        if (!r->file->seek(target)) return -1;
+        r->pos = target;
+        return target;
+    }
+
+    static int interruptCb(void* opaque) {
+        return static_cast<RemoteTagRead*>(opaque)->checkCancelled() ? 1 : 0;
+    }
+};
+}  // namespace
+
+bool probeRemoteAudioTags(const std::string& uri, AudioTags& out, const std::function<bool()>& cancelled,
+                          bool* interrupted) {
+    if (interrupted) *interrupted = false;
+    if (!isRemotePath(uri)) return false;
+
+    std::lock_guard<std::mutex> probeLock(gRemoteTagProbeMutex);
+    if (SmbCredentialsManager::instance().loginBlocked(uri)) return false;
+
+    RemoteTagRead reader;
+    reader.cancelled = cancelled;
+    reader.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    if (reader.checkCancelled()) {
+        if (interrupted) *interrupted = reader.abortedByCaller;
+        return false;
+    }
+
+    std::string err;
+    reader.file = openRemoteMedia(uri, err, /*smallReads=*/true, [&reader] { return reader.checkCancelled(); });
+    if (!reader.file) {
+        if (interrupted) *interrupted = reader.abortedByCaller;
+        return false;
+    }
+
+    constexpr int kBuf = 32 << 10;
+    auto* buffer = static_cast<unsigned char*>(av_malloc(kBuf));
+    AVIOContext* avio = buffer ? avio_alloc_context(buffer, kBuf, 0, &reader, &RemoteTagRead::readCb, nullptr,
+                                                    &RemoteTagRead::seekCb)
+                               : nullptr;
+    if (!avio) {
+        av_free(buffer);
+        return false;
+    }
+    AVFormatContext* fmt = avformat_alloc_context();
+    if (!fmt) {
+        av_freep(&avio->buffer);
+        avio_context_free(&avio);
+        return false;
+    }
+    fmt->pb = avio;
+    fmt->flags |= AVFMT_FLAG_CUSTOM_IO;
+    fmt->probesize = 256 * 1024;
+    fmt->max_analyze_duration = 1 * AV_TIME_BASE;
+    fmt->interrupt_callback.callback = &RemoteTagRead::interruptCb;
+    fmt->interrupt_callback.opaque = &reader;
+
+    // Never pass the share URI into FFmpeg so av_log cannot print server/file names.
+    if (avformat_open_input(&fmt, nullptr, nullptr, nullptr) < 0 || !fmt) {
+        av_freep(&avio->buffer);
+        avio_context_free(&avio);
+        if (interrupted) *interrupted = reader.abortedByCaller;
+        return false;
+    }
+    if (fmt->duration <= 0) avformat_find_stream_info(fmt, nullptr);
+    const bool haveAudio = av_find_best_stream(fmt, AVMEDIA_TYPE_AUDIO, -1, -1, nullptr, 0) >= 0;
+    const bool ok = haveAudio && !reader.checkCancelled();
+    if (ok) readAudioTags(fmt, out);
+    avformat_close_input(&fmt);
+    av_freep(&avio->buffer);
+    avio_context_free(&avio);
+    if (!ok && interrupted) *interrupted = reader.abortedByCaller;
+    return ok;
 }
 
 void composeAudioCard(const std::vector<uint8_t>& cover, int coverW, int coverH, int w, int h,

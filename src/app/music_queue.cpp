@@ -1,9 +1,13 @@
 #include "app/music_queue.hpp"
 
+#include "app/vault_crypto.hpp"
+#include "app/vault_manager.hpp"
 #include "media/cover_art.hpp"
+#include "net/remote_fs.hpp"
+#include "net/smb_credentials.hpp"
 
 #include <algorithm>
-#include <numeric>
+#include <chrono>
 #include <random>
 
 namespace pixelvr {
@@ -14,7 +18,47 @@ std::string fileTitle(const std::string& path) {
     const size_t dot = name.find_last_of('.');
     return dot == std::string::npos || dot == 0 ? name : name.substr(0, dot);
 }
+
+bool startsWith(const std::string& s, const char* prefix) {
+    return s.rfind(prefix, 0) == 0;
+}
 }  // namespace
+
+std::vector<int> musicProbeOrder(int count, int current) {
+    std::vector<int> order;
+    if (count <= 0) return order;
+    order.reserve(static_cast<size_t>(count));
+    const int c = std::clamp(current, 0, count - 1);
+    order.push_back(c);
+    for (int d = 1; d < count; ++d) {
+        if (c + d < count) order.push_back(c + d);
+        if (c - d >= 0) order.push_back(c - d);
+    }
+    return order;
+}
+
+MusicOpenFailure classifyMusicOpenFailure(const std::string& path, const std::string& error) {
+    if (error == "cancelled") return MusicOpenFailure::Cancelled;
+    if (!isRemotePath(path)) return MusicOpenFailure::Skip;
+    if (isRemoteLoginError(error) ||
+        error.find("(open the share in Files to sign in)") != std::string::npos ||
+        (error.find("not accepted") != std::string::npos && error.find("password") != std::string::npos)) {
+        return MusicOpenFailure::PauseLogin;
+    }
+    if (error == "the file could not be opened" ||
+        error == "unknown or damaged file format" ||
+        error == "no video or audio in the file" ||
+        startsWith(error, "no decoder for ") ||
+        startsWith(error, "cannot decode ") ||
+        error == "no audio output available" ||
+        error == "not found" ||
+        error == "no permission to open this file on the share" ||
+        isRemotePermissionError(error) ||
+        error == "the file is no longer on the share") {
+        return MusicOpenFailure::Skip;
+    }
+    return MusicOpenFailure::PauseNetwork;
+}
 
 MusicQueue::~MusicQueue() { stopProbe(); }
 
@@ -32,6 +76,7 @@ void MusicQueue::updateTrackTags(int index, const std::string& path, const Audio
     if (!tags.title.empty()) t.title = tags.title;
     t.artist = tags.artist;
     if (tags.duration > 0.0) t.duration = tags.duration;
+    t.probed = true;
 }
 
 void MusicQueue::set(const std::vector<std::string>& paths, int current, const AudioTags* currentTags) {
@@ -39,36 +84,58 @@ void MusicQueue::set(const std::vector<std::string>& paths, int current, const A
     {
         std::lock_guard<std::mutex> lock(mutex_);
         tracks_.clear();
-        for (const std::string& p : paths) tracks_.push_back({p, fileTitle(p), {}, 0.0});
+        for (const std::string& p : paths) tracks_.push_back({p, fileTitle(p), {}, 0.0, false});
         current_ = tracks_.empty() ? -1 : std::clamp(current, 0, static_cast<int>(tracks_.size()) - 1);
         if (currentTags != nullptr && current_ >= 0) {
             Track& t = tracks_[static_cast<size_t>(current_)];
             if (!currentTags->title.empty()) t.title = currentTags->title;
             t.artist = currentTags->artist;
             if (currentTags->duration > 0.0) t.duration = currentTags->duration;
+            t.probed = true;
         }
         rebuildOrder();
     }
-    // Tags in the background, starting with the tracks around the current one.
+    // Tags in the background, starting with the current track's neighbours.
     probe_ = std::thread([this, paths, current] {
-        std::vector<int> todo(paths.size());
-        std::iota(todo.begin(), todo.end(), 0);
-        std::stable_sort(todo.begin(), todo.end(), [current](int a, int b) {
-            const auto key = [current](int i) { return i >= current ? i - current : 100000 + i; };
-            return key(a) < key(b);
-        });
+        const std::vector<int> todo = musicProbeOrder(static_cast<int>(paths.size()), current);
+        bool usedSftp = false;
         for (int i : todo) {
-            if (stopProbe_.load()) return;
-            if (paths[static_cast<size_t>(i)].empty() || paths[static_cast<size_t>(i)][0] != '/') continue;
+            if (stopProbe_.load()) break;
+            const std::string& p = paths[static_cast<size_t>(i)];
+            if (p.empty() || VaultManager::isPrivatePath(p) || vaultcrypto::hasExtension(p)) continue;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                if (i >= static_cast<int>(tracks_.size()) || tracks_[static_cast<size_t>(i)].path != p) break;
+                if (tracks_[static_cast<size_t>(i)].probed) continue;
+            }
             AudioTags tags;
-            if (!probeAudioTags(paths[static_cast<size_t>(i)], tags)) continue;
+            bool ok = false;
+            if (p[0] == '/') {
+                ok = probeAudioTags(p, tags);
+            } else if (isRemotePath(p)) {
+                if (hasPrefix(p, "sftp://")) usedSftp = true;
+                for (int attempt = 0; attempt < 5 && !stopProbe_.load(); ++attempt) {
+                    while (netplay::busy() && !stopProbe_.load()) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                    }
+                    if (stopProbe_.load()) break;
+                    if (SmbCredentialsManager::instance().loginBlocked(p)) break;
+                    bool interrupted = false;
+                    ok = probeRemoteAudioTags(
+                        p, tags, [this] { return stopProbe_.load() || netplay::busy(); }, &interrupted);
+                    if (ok || !interrupted) break;
+                }
+            }
+            if (!ok) continue;
             std::lock_guard<std::mutex> lock(mutex_);
-            if (i >= static_cast<int>(tracks_.size()) || tracks_[static_cast<size_t>(i)].path != paths[static_cast<size_t>(i)]) return;
+            if (i >= static_cast<int>(tracks_.size()) || tracks_[static_cast<size_t>(i)].path != p) break;
             Track& t = tracks_[static_cast<size_t>(i)];
             if (!tags.title.empty()) t.title = tags.title;
             t.artist = tags.artist;
-            t.duration = tags.duration;
+            if (tags.duration > 0.0) t.duration = tags.duration;
+            t.probed = true;
         }
+        if (usedSftp && !stopProbe_.load()) remoteDropIdleConns();
     });
 }
 

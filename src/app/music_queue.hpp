@@ -13,6 +13,14 @@
 
 namespace pixelvr {
 
+// Probe order around `current`: current track first, then neighbours alternating outward
+// (current+1, current-1, current+2, current-2, ...). Pure, headless-tested.
+std::vector<int> musicProbeOrder(int count, int current);
+
+// Outcome when opening a queued track fails (headless-tested).
+enum class MusicOpenFailure { Skip, PauseNetwork, PauseLogin, Cancelled };
+MusicOpenFailure classifyMusicOpenFailure(const std::string& path, const std::string& error);
+
 class MusicQueue {
 public:
     struct Track {
@@ -20,6 +28,7 @@ public:
         std::string title;   // tag, else the file name
         std::string artist;  // tag, may be empty
         double duration = 0.0;
+        bool probed = false;
     };
     enum class Repeat { Off, All, One };
 
