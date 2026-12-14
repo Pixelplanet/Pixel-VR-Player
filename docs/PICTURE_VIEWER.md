@@ -140,12 +140,13 @@ UI layer's window grows upward over the strip.
 
 ## 4. Slideshow Settings (`src/ui/settings_menu.*`)
 
-`VulkanRenderer` caps non-compact Settings pages at 12 visible cards (`hub::settingsMaxVisible`). Because `Playback & Tracks` already contains 11 cards, adding two rows there would exceed 12 and clip `Detailed Logs`. `Files & Web` currently has only 4 cards (`Download Folder`, `List View Columns`, `Shortcuts`, `Private Browsing`), so the two picture slideshow settings are placed in **`Settings > Files & Web`** (bringing that page to 6 spacious cards):
+`VulkanRenderer` caps non-compact Settings pages at 12 visible cards (`hub::settingsMaxVisible`). Because `Playback & Tracks` already contains 11 cards, adding two rows there would exceed 12 and clip `Detailed Logs`. `Files & Web` currently has only 4 cards (`Download Folder`, `List View Columns`, `Shortcuts`, `Private Browsing`), so the picture slideshow settings are placed in **`Settings > Files & Web`** (bringing that page to 7 spacious cards):
 
 | Section | Setting ID | Row Label | Control Type & Options | Default | Note Text | `settings.conf` Key & Values |
 |---|---|---|---|---|---|---|
 | `Files & Web` | `slideshow_interval` | `Slideshow Interval` | Segmented: `3 s` \| `5 s` \| `10 s` \| `20 s` | `5 s` (index `1`) | `"Time each picture stays on screen while a slideshow is playing."` | `slideshow_interval=5` (`3`, `5`, `10`, `20`) |
 | `Files & Web` | `slideshow_gif_loop` | `GIFs & Clips` | Segmented: `Play Once` \| `Loop` | `Play Once` (`false`) | `"In a running slideshow: advance after one full GIF or .webm play, or loop until the slideshow interval has passed. A paused slideshow keeps both playing (a clip silently) but never advances."` | `slideshow_gif_loop=0` (`0` = Play Once, `1` = Loop) |
+| `Files & Web` | `slideshow_progress` | `Slideshow Progress Bar` | Toggle | On | `"A thin bar under a picture of a running slideshow fills up until the next picture. Not for clips and videos: they move on when they end."` | `slideshow_progress=1` (`0` = off) |
 
 **Interaction between settings and pause**:
 - **Slideshow paused** (the default when opening a single picture so the user isn't surprised by unexpected movement; pressing Play on the dock or `A` starts the slideshow): stills stay on screen indefinitely, animated GIFs loop continuously at their native frame delays, and a `.webm` clip loops too (silently — see 6.4) while the user steps manually.
@@ -349,7 +350,10 @@ Loop) sets the screen's volume and mute, as on a video; `Audio follow` applies t
 
 **Headset removed.** With *Settings › Display & Cinema › Pause When Headset Is Removed* on (the
 default), a playing clip pauses with its sound (the screen keeps the frame) and the slideshow's advance
-holds; it plays on when the headset is worn again. A video behaves as before (it stays paused until the
+holds: a still's or a GIF's interval stands still too (it already did in practice, as the runtime stops the
+frame loop, but the first ~3 s used to count). When the headset is worn again the clip plays on, and the
+picture on screen gets a whole interval again, so it never switches the moment the user looks (also after
+any gap of more than 1.5 s without frames, whatever the setting). A video behaves as before (it stays paused until the
 user resumes it). With the setting off, a clip keeps playing and the slideshow keeps advancing like a
 video would.
 
@@ -584,6 +588,20 @@ reaches down only to the dock's screen row.
 - The UI drawn on a screen (title pill, arrows, turn buttons, badge) is part of the screen's own image:
   that image is now at least 1536 texels wide (capped 4096 high), so on a small clip (700x933) or picture
   that UI stays sharp instead of being as blurry as the clip.
+
+### 10.3b The slideshow progress bar (2026-12-14)
+
+- A thin bar with no text just under a picture of a **running** slideshow: a faint track, the elapsed
+  part in the accent colour, full when the next picture comes (`SlideshowController::timedProgress()`).
+- Only where a timed switch is coming: a still, a one-frame GIF or a looping GIF. Not for a clip or a
+  Play Once GIF (they move on at their own end, like videos), not for a single picture, not while paused
+  (Play starts the interval at 0 again) or while the headset is off.
+- *Settings › Files & Web › Slideshow Progress Bar* (on by default).
+- Drawn in the eye pass every frame (`VulkanRenderer::setScreenProgress`), not into the screen's own
+  layer image: a bar that moves every frame would re-copy that image each frame. It sits in the screen's
+  own space without the width stretch, so its round ends stay round on a portrait or a panorama, and it
+  bends with the screen. The dock and the filmstrip (their own layer) can cover it if the screen is placed
+  very low.
 
 ### 10.4 Making it measurable: the `PERF:` lines
 

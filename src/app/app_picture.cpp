@@ -609,10 +609,19 @@ void App::updatePictures(float dt) {
         startPendingPictureClip(slot);
     }
 #endif
+    // While the headset is off (pause-on-removal) a picture's slideshow timer stands still, and when the
+    // user is back (or the frame loop ran again after a long gap) the picture on screen gets a whole
+    // interval again. (A clip holds with its engine, below.)
+    const bool away = playbackPausedForAbsence_.load(std::memory_order_relaxed);
+    const uint32_t returns = absenceReturnSerial_.load(std::memory_order_acquire);
+    const bool backAgain = returns != absenceReturnSeen_ || frameGapResume_;
+    absenceReturnSeen_ = returns;
+    frameGapResume_ = false;
     for (int slot = 0; slot < VulkanRenderer::kMaxVideoSlots; ++slot) {
         ScreenState& sc = screens_[slot];
         if (!sc.picture) continue;
         pictureApplySettings(slot);  // (a change in Settings acts at once)
+        if (backAgain && !sc.picClip) sc.show.restartSlideTimer();
         // A local folder's listing read on a worker has arrived: the picture was showing alone until
         // now; add the rest of the folder around it without touching the picture on the screen.
         if (sc.picListJob && sc.picListJob->finished()) {
@@ -823,8 +832,8 @@ void App::updatePictures(float dt) {
             }
         }
         if (!sc.picLoaded || !sc.pic) continue;
-        // Slideshow and GIF timing.
-        const SlideshowController::TickResult r = sc.show.tick(dt, true);
+        // Slideshow and GIF timing (standing still while the headset is off).
+        const SlideshowController::TickResult r = sc.show.tick(away ? 0.0f : dt, true);
         if (r.advanceSlide) {
             startPictureLoad(slot);
             continue;

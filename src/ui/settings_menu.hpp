@@ -113,6 +113,7 @@ public:
         ToggleMoveShowsUi,  // moving a controller brings faded player controls back
         CycleSlideshowInterval,  // Files & Web: how long a picture stays in a slideshow
         CycleSlideshowGif,       // Files & Web: a GIF in a slideshow plays once / loops
+        ToggleSlideshowProgress, // Files & Web: the thin bar under a picture until the next one
     };
 
     // How a row's value is presented: the renderer draws a stepped slider for
@@ -435,6 +436,7 @@ public:
     int slideshowIntervalSec() const;
     void setSlideshowIntervalSec(int sec);
     bool slideshowGifLoop() const { return slideshowGifLoop_; }
+    bool slideshowProgressBar() const { return slideshowProgress_; }
     void setSlideshowGifLoop(bool on);  // (the dock's Loop pill on a picture screen; saved)
     std::string subtitleLanguage() const;
 
@@ -627,6 +629,7 @@ private:
     int subtitleMode_ = 0;  // 0 = Off, 1 = Foreign parts only, 2 = Always
     int slideshowIntervalIdx_ = 1;  // 3 / 5 / 10 / 20 s
     bool slideshowGifLoop_ = false;
+    bool slideshowProgress_ = true;
     int subLangIdx_ = 0;    // index into kSubtitleLanguages (0 = same as audio)
     bool subLangList_ = false;  // the language list page (12) shows the subtitle languages
 };

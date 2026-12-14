@@ -141,6 +141,19 @@ public:
     double clipDurationSec() const { return clipDurationSec_; }
     double slideElapsedSec() const { return slideElapsedSec_; }
 
+    // How far the current slide is towards its timed move to the next one (0..1), or -1 when no timed move
+    // is coming: paused, a single item, a clip (it moves on at its end), a Play Once GIF (after one play).
+    // (The progress bar under a picture shows this.)
+    double timedProgress() const {
+        if (!playing_ || items_.size() <= 1 || index_ < 0 || clip_) return -1.0;
+        const bool timerDriven = frameDelaysMs_.size() <= 1 || gifLoopInSlideshow_;
+        if (!timerDriven || intervalSec_ <= 0.0) return -1.0;
+        return std::clamp(slideElapsedSec_ / intervalSec_, 0.0, 1.0);
+    }
+    // The current slide gets a whole interval again (the headset came back on: the picture must not
+    // switch the moment the user looks again).
+    void restartSlideTimer() { slideElapsedSec_ = 0.0; }
+
     // Manual Previous (-1) / Next (+1) navigation. Wraps around the folder and
     // resets the slide timer. Returns the new index, or -1 if count() <= 1.
     int step(int delta) {

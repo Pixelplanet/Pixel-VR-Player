@@ -1005,6 +1005,13 @@ private:
     // The watchdog paused playback because the headset was removed (pause-on-removal): the picture
     // slideshow holds its advance until the headset is worn again and the engines start again.
     std::atomic<bool> playbackPausedForAbsence_{false};
+    // Counts the user's returns (the watchdog, on every return; any thread may read it). The frame thread
+    // compares it with absenceReturnSeen_ and gives each running slideshow picture a whole interval again,
+    // as it does after a gap of more than 1.5 s without frames (frameGapResume_): the runtime stops the
+    // frame loop while the headset is off, and a picture must not switch the moment the user looks again.
+    std::atomic<uint32_t> absenceReturnSerial_{0};
+    uint32_t absenceReturnSeen_ = 0;
+    bool frameGapResume_ = false;
     std::atomic<bool> pauseLivestreams_{false};
     std::chrono::steady_clock::time_point lastGripFullRelease_{};
     void watchdogLoop();

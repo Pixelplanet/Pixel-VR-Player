@@ -264,6 +264,7 @@ void App::watchdogLoop() {
                 PIXELVR_LOG_INFO("Watchdog: user returned / frame loop resumed (vrPresent=%d xrPresent=%d hbDelta=%lldms)",
                                  (int)vrPresent, (int)xrPresent, static_cast<long long>(nowMs - lastHeartbeat));
                 prevAbsent = false;
+                absenceReturnSerial_.fetch_add(1, std::memory_order_acq_rel);
                 // Pause-on-removal paused a picture slideshow clip's engine: start it again with the
                 // slideshow itself (a video stays paused; the user resumes it).
                 if (playbackPausedForAbsence_.exchange(false, std::memory_order_acq_rel)) {
@@ -6288,6 +6289,7 @@ int App::run() {
             float dt = 0.0f;
             if (lastFrameTime_.time_since_epoch().count() > 0) {
                 dt = std::chrono::duration<float>(now - lastFrameTime_).count();
+                if (dt > 1.5f) frameGapResume_ = true;  // (the frame loop stood still: headset off, a hitch)
                 dt = std::clamp(dt, 0.0f, 0.1f);  // cap to avoid huge jumps
             }
             lastFrameTime_ = now;
@@ -6363,6 +6365,14 @@ int App::run() {
                 // A still picture's turn buttons (lower corners); a clip cannot be turned.
                 // (Also while a turn runs: a quick second press lands on the button, never on the screen.)
                 renderer_.setScreenRotate(s, es.open && es.picture && !es.picClip && (es.picLoaded || es.picJob));
+                // The slideshow's progress bar: a running slideshow on a picture (not a clip, not a Play Once GIF:
+                // those move on at their own end), with the setting on. Hidden while the headset is off.
+                float prog = -1.0f;
+                if (es.open && es.picture && !es.picClip && es.picLoaded && es.pic && settings_.slideshowProgressBar() &&
+                    !playbackPausedForAbsence_.load(std::memory_order_relaxed)) {
+                    prog = static_cast<float>(es.show.timedProgress());
+                }
+                renderer_.setScreenProgress(s, prog);
                 renderer_.setScreenSkip(s, skipPillLabel(s));
                 // (A flat screen carries its subtitle in its picture; 360 / 180 floats it below the view centre.)
                 std::string subs;

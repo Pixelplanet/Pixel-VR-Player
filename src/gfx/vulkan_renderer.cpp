@@ -295,6 +295,9 @@ inline float stripRoomY() { return kStripGapY + VulkanRenderer::kFilmstripCellH 
 constexpr float kTurnBtnR = 0.085f;
 constexpr float kTurnBtnY = -0.73f;     // lower corners, below the arrows' band (v 0.15 .. 0.85)
 constexpr float kTurnBtnInset = 0.19f;  // from the side edge, as the arrows
+// The slideshow progress bar under a picture (same model units; the screen's scale applies).
+constexpr float kProgressBarHalfH = 0.009f;
+constexpr float kProgressBarGap = 0.035f;  // picture bottom edge -> bar
 constexpr float kFilmstripReturnR = 0.030f;    // "back to the current one": a round button
 constexpr float kFilmstripReturnGap = 0.014f;  // (right of the strip)
 // The row above the dock that the return hint, a pill's tooltip and the plugin gauge use (their centre
@@ -3250,6 +3253,7 @@ void VulkanRenderer::setPictureSlot(int slot, bool on) {
     if (pictureSlots_[slot] == on) return;
     pictureSlots_[slot] = on;
     webSlots_[slot] = on;  // (the web texture path draws it)
+    if (!on) screenProgress_[slot] = -1.0f;
     if (!on && device_ != VK_NULL_HANDLE) {
         // A picture texture and its staging memory go back, without idling the device over a close.
         releaseWebTexture(slot);
@@ -7937,6 +7941,27 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                     // quad.vert's arc radius, in world units (model x and z
                     // are both scaled by widthScale * scale).
                     hit.bendR = (curvature > 0.005f) ? widthScale * scale * 3.2f / (curvature * 1.75f) : 0.0f;
+                }
+
+                // The slideshow's progress bar: a thin track just under the picture, the elapsed part in the
+                // accent colour. Drawn here (not in the screen's layer) and in the screen's own space without
+                // its width stretch, so the round ends stay round on a portrait or a panorama.
+                const float prog = screenProgress_[slot];
+                if (prog >= 0.0f && pictureSlots_[slot] && webHere && uiPipeline_ != VK_NULL_HANDLE) {
+                    const float ws = std::max(widthScale, 0.01f);
+                    const Mat4 mvpBar = multiply(multiply(mvp, translation(Vec3{0.0f, 0.0f, 0.004f})),
+                                                 scaling(Vec3{1.0f / ws, 1.0f, 1.0f / ws}));
+                    uiBendOverride = screenBend[slot] * ws;
+                    bindPipe(uiPipeline_);
+                    const float halfW = 1.6f * ws;
+                    const float hh = kProgressBarHalfH;
+                    const float cy = -0.9f - kProgressBarGap - hh;
+                    const float track[4] = {1.0f, 1.0f, 1.0f, 0.16f};
+                    const float fill[4] = {themeAccentCol[0], themeAccentCol[1], themeAccentCol[2], 0.92f};
+                    drawUiElement(mvpBar, 0.0f, cy, halfW, hh, UiShape::RoundedBox, track, 1.0f);
+                    const float w = halfW * std::clamp(prog, 0.0f, 1.0f);
+                    if (w > hh) drawUiElement(mvpBar, -halfW + w, cy, w, hh, UiShape::RoundedBox, fill, 1.0f);
+                    uiBendOverride = -1.0f;
                 }
 
                 const MusicView& mv = musicViews_[slot];

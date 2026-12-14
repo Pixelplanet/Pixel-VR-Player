@@ -1040,6 +1040,12 @@ public:
     void setScreenRotate(int slot, bool on) {
         if (slot >= 0 && slot < kMaxVideoSlots) screenOverlay_[slot].rotate = on;
     }
+    // A running slideshow's progress towards the next picture (0..1) as a thin bar under the picture;
+    // < 0 hides it. Drawn in the eye pass every frame, never baked into the screen's layer (a moving
+    // bar would re-copy the whole layer image each frame).
+    void setScreenProgress(int slot, float progress) {
+        if (slot >= 0 && slot < kMaxVideoSlots) screenProgress_[slot] = progress;
+    }
     // The laser is on a picture's turn button: side 0 = anticlockwise (lower left), 1 = clockwise.
     bool screenRotateHit(int& slot, int& side) const {
         if (screenNavSlot_ < 0 || screenRotateHover_ < 0) return false;
@@ -1805,7 +1811,8 @@ private:
     void reapStripUpload(CardThumbnail& t);  // clears a filmstrip cell's upload flag once its fence signals
     void destroyWebUpload(WebTexture& t);  // waits t's own fence, destroys its command buffer + fence
     bool webSlots_[kMaxVideoSlots] = {};
-    bool pictureSlots_[kMaxVideoSlots] = {};  // (also set in webSlots_: they share the texture path)
+    bool pictureSlots_[kMaxVideoSlots] = {};
+    float screenProgress_[kMaxVideoSlots] = {-1.0f, -1.0f, -1.0f};  // (setScreenProgress)  // (also set in webSlots_: they share the texture path)
     PictureDock pictureDock_;
     bool loopPillOn_ = false;           // the video screen's Loop is on (setLoopPill)
     Filmstrip filmstrip_;

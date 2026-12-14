@@ -729,6 +729,64 @@ static void testSlideshow() {
 // ===========================================================================================================
 // .webm slideshow: the video path decides (the files are opened as ordinary videos) and the timing is the
 // GIF logic's (play once -> next, loop -> the interval, stepping and wrapping across all three kinds).
+// The progress bar under a picture shows timedProgress(): 0..1 towards the next timed switch, -1 when
+// none is coming (paused, one item, a clip, a Play Once GIF).
+static void testSlideshowProgress() {
+    std::printf("== slideshow progress bar\n");
+    auto near = [](double a, double b) { return std::fabs(a - b) < 0.03; };
+    SlideshowController s;
+    s.setSettings(5, false);
+    s.setFolder({"a", "b", "c"}, 0, false);
+    s.onSlideLoaded({});
+    check(s.timedProgress() < 0.0, "progress: none while paused");
+    s.setPlaying(true);
+    for (int i = 0; i < 25; ++i) s.tick(0.1, true);
+    check(near(s.timedProgress(), 0.5), "progress: half way at 2.5 s of 5 (" + std::to_string(s.timedProgress()) + ")");
+    s.setPlaying(true);
+    check(near(s.timedProgress(), 0.5), "progress: Play while already playing changes nothing");
+    s.tick(0.0, true);
+    check(near(s.timedProgress(), 0.5), "progress: stands still with no time passing (headset off)");
+    s.tick(0.1, false);
+    check(near(s.timedProgress(), 0.5), "progress: stands still while the picture is not on screen");
+    s.restartSlideTimer();
+    check(s.timedProgress() == 0.0, "progress: a whole interval again when the user is back");
+    for (int i = 0; i < 25; ++i) s.tick(0.1, true);
+    s.setSettings(3, false);
+    s.tick(0.01, true);
+    check(s.timedProgress() <= 1.0, "progress: never past 1 after a shorter interval is chosen mid-picture");
+    for (int i = 0; i < 60 && s.index() == 0; ++i) s.tick(0.1, true);
+    check(s.index() == 1 && s.timedProgress() == 0.0, "progress: 0 after the switch, before the next picture is loaded");
+    s.onSlideLoaded({});
+    check(s.timedProgress() == 0.0, "progress: 0 on the new picture");
+    for (int i = 0; i < 10; ++i) s.tick(0.1, true);
+    s.step(1);
+    check(s.timedProgress() == 0.0, "progress: 0 after a manual step");
+    s.onSlideLoaded({});
+    s.setPlaying(false);
+    s.setPlaying(true);
+    check(s.timedProgress() == 0.0, "progress: Play after a pause starts at 0");
+    // GIFs: Play Once moves on at its own end (no bar); Loop and a one-frame GIF run on the interval.
+    s.setSettings(5, false);
+    s.setFolder({"a", "g.gif", "c"}, 1, true);
+    s.onSlideLoaded({100, 100, 100});
+    check(s.timedProgress() < 0.0, "progress: none for a Play Once GIF");
+    s.onSlideLoaded({100});
+    check(s.timedProgress() == 0.0, "progress: a one-frame GIF counts as a still");
+    s.setSettings(5, true);
+    s.onSlideLoaded({100, 100, 100});
+    for (int i = 0; i < 10; ++i) s.tick(0.1, true);
+    check(near(s.timedProgress(), 0.2), "progress: a looping GIF runs on the interval");
+    // A clip moves on at its end; one picture alone never moves.
+    s.setFolder({"a", "c.webm", "b"}, 1, true);
+    s.onClipLoaded(4.0);
+    check(s.timedProgress() < 0.0, "progress: none for a clip");
+    SlideshowController one;
+    one.setSettings(5, false);
+    one.setFolder({"a"}, 0, true);
+    one.onSlideLoaded({});
+    check(one.timedProgress() < 0.0, "progress: none for a single picture");
+}
+
 static void testSlideshowClips() {
     std::printf("== slideshow: .webm clips\n");
     SlideshowController s;
@@ -2201,6 +2259,7 @@ int main(int argc, char** argv) {
     testSizeLimits();
     testProjectionOfFiles();
     testSlideshow();
+    testSlideshowProgress();
     testSlideshowClips();
     testWebClips();
     testClipEngines();

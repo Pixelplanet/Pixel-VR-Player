@@ -505,6 +505,8 @@ void SettingsMenu::refresh() {
         rows_.back().note = "Time each picture stays on screen while a slideshow is playing.";
         segmented("GIFs & Clips", {"Play Once", "Loop"}, slideshowGifLoop_ ? 1 : 0, Action::CycleSlideshowGif);
         rows_.back().note = "In a running slideshow: move on after one full play of a GIF or a .webm clip, or loop it until the slideshow interval has passed. A paused slideshow never advances: a GIF keeps playing, a clip pauses with it. Also on the dock's Loop pill.";
+        toggle("Slideshow Progress Bar", slideshowProgress_, Action::ToggleSlideshowProgress);
+        rows_.back().note = "A thin bar under a picture of a running slideshow fills up until the next picture. Not for clips and videos: they move on when they end.";
     } else if (section_ == 2) {
         title_ = "Settings > Playback & Tracks";
         Row v{"Video Track",
@@ -1444,6 +1446,11 @@ SettingsMenu::Action SettingsMenu::activate() {
             saveConfig();
             refresh();
             break;
+        case Action::ToggleSlideshowProgress:
+            slideshowProgress_ = !slideshowProgress_;
+            saveConfig();
+            refresh();
+            break;
         case Action::PickSubtitleLanguage:
             subLangIdx_ = std::clamp(rows_[selected_].data, 0, kSubtitleLanguageCount - 1);
             saveConfig();
@@ -2190,6 +2197,7 @@ void SettingsMenu::loadConfig() {
                 const int sec = std::stoi(val);
                 slideshowIntervalIdx_ = sec <= 3 ? 0 : sec <= 5 ? 1 : sec <= 10 ? 2 : 3;
             } else if (key == "slideshow_gif_loop") slideshowGifLoop_ = (val == "1" || val == "true");
+            else if (key == "slideshow_progress") slideshowProgress_ = (val == "1" || val == "true");
             else if (key == "subtitle_lang") {  // the language's code ("audio" = same as the audio track)
                 subLangIdx_ = 0;
                 for (int i = 1; i < kSubtitleLanguageCount; ++i) {
@@ -2284,6 +2292,7 @@ void SettingsMenu::saveConfig() const {
             file << "subtitle_mode=" << subtitleMode_ << "\n";
             file << "slideshow_interval=" << kSlideshowSeconds[slideshowIntervalIdx_ % 4] << "\n";
             file << "slideshow_gif_loop=" << (slideshowGifLoop_ ? 1 : 0) << "\n";
+            file << "slideshow_progress=" << (slideshowProgress_ ? 1 : 0) << "\n";
             file << "subtitle_lang=" << (subLangIdx_ > 0 ? subtitleLanguage() : std::string("audio")) << "\n";
             file << "curvature=" << curvatureIdx_ << "\n";
             file << "ui_text_scale=" << uiTextScaleIdx_ << "\n";
