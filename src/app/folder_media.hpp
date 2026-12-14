@@ -89,8 +89,10 @@ inline FolderPlayChoice folderPlayChoice(const FolderPlayGroups& groups) {
 // cannot be read. Headless-tested in tools/picture_test.
 // `withDirs` also lists the subfolders (FolderMediaEntry::dir, their plain name and date; a vault's
 // folder names are not encrypted), for Play Folder's look into "movie folders".
+// `cancelled` (optional) is asked before each entry (a vault folder opens every file); true stops with
+// err "cancelled" and nothing listed. A read the disk itself blocks on cannot be interrupted.
 bool scanLocalFolderMedia(const std::string& dir, std::vector<FolderMediaEntry>& out, std::string& err,
-                          bool withDirs = false);
+                          bool withDirs = false, const std::function<bool()>& cancelled = {});
 
 // ---- "Movie folders" (docs/PICTURE_VIEWER.md 10.1) ---------------------------------------------------
 // A downloaded movie often sits in a folder of its own with a subtitle, an .nfo and a poster. Play Folder
@@ -143,13 +145,47 @@ MoviePlaylist resolveMoviePlaylist(const std::vector<FolderMediaEntry>& rows, co
 // there: `dirSizes` false. Headless-tested in all six orders.
 void orderMovieItemsLikeBrowser(std::vector<MovieItem>& items, int sortMode, bool sortReversed, bool dirSizes = true);
 
+// The rows a file browser shows for `folder`, copied as FolderMediaEntry for a worker (App's click
+// on Play Folder does it on the frame thread; nettest checks the same code). `entries` is anything
+// iterable of Browser::Entry-like rows (label, path, isDir, isBack, isNetwork, size, mtime), `currentLoc`
+// the browser's location. False when the browser does not show `folder` (no rows are taken). Only rows
+// that lie in that folder (a Bookmarks or search view lists several) and no navigation rows; a folder
+// row's name has no trailing '/'.
+template <class Entries>
+bool copyBrowsedFolderRows(const std::string& currentLoc, const std::string& folder, const Entries& entries,
+                           std::vector<FolderMediaEntry>& rows) {
+    rows.clear();
+    if (folder.empty()) return false;
+    std::string loc = currentLoc;
+    while (loc.size() > 1 && loc.back() == '/') loc.pop_back();
+    std::string want = folder;
+    while (want.size() > 1 && want.back() == '/') want.pop_back();
+    if (loc != want) return false;
+    for (const auto& e : entries) {
+        if (e.isBack || e.isNetwork || e.path.empty()) continue;
+        if (folderParentOf(e.path) != want) continue;
+        FolderMediaEntry r;
+        r.path = e.path;
+        r.name = e.label;
+        if (e.isDir && !r.name.empty() && r.name.back() == '/') r.name.pop_back();
+        r.size = e.size;
+        r.mtime = e.mtime;
+        r.dir = e.isDir;
+        rows.push_back(std::move(r));
+    }
+    return true;
+}
+
 #ifdef PIXELVR_HAVE_MEDIA
 class RemoteFolderLister;
 // The lister Play Folder's worker uses: network folders (SMB through `remote`, so one connection serves
 // all the folders of a share; sftp / dav(s) as listRemoteFolder) and local folders (the vault's names
 // decrypted). A private folder (vault, vault share) is refused while the vault is locked. `cancelled`
-// (optional) ends a share listing early. `remote` must outlive the returned lister.
-FolderLister makeFolderLister(RemoteFolderLister& remote, const std::function<bool()>& cancelled = {});
+// (optional) ends a listing early (share, sftp / dav request, local folder). `giveUpAt` (optional, a
+// time_since_epoch of 0 is none) is the hard stop for any single listing that is still running: the
+// 20 s deadline is otherwise only looked at between folders. `remote` must outlive the returned lister.
+FolderLister makeFolderLister(RemoteFolderLister& remote, const std::function<bool()>& cancelled = {},
+                              std::chrono::steady_clock::time_point giveUpAt = {});
 #endif
 
 // What Play Folder (a folder card or a video file) plays, worked out on a worker.

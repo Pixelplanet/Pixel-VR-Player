@@ -522,7 +522,7 @@ bool listRemoteFolderWith(const std::string& uri, std::vector<RemoteEntry>& out,
         return false;
     }
     if (uri.rfind("smb://", 0) != 0) {
-        const bool ok = remoteList(uri, out, err);
+        const bool ok = remoteList(uri, out, err, cancelled);
         for (RemoteEntry& e : out) e.hidden = !e.name.empty() && e.name[0] == '.';  // (as the browser lists them)
         if (!ok && isRemoteLoginError(err)) err = loginErrorText(uri);
         if (!ok && isRemotePermissionError(err)) err = kNoPermissionText;

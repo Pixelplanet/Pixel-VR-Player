@@ -1098,26 +1098,7 @@ void App::filmstripInput(int slot, XrInputState& in) {
 // The browser's rows of `folder`, copied for a worker. Only rows that are in that folder (a Bookmarks or
 // search view lists several), without the navigation rows; a folder row's name has no trailing '/'.
 bool App::browsedFolderRows(const std::string& folder, std::vector<FolderMediaEntry>& rows) const {
-    rows.clear();
-    if (folder.empty()) return false;
-    std::string loc = browser_.currentLocation();
-    while (loc.size() > 1 && loc.back() == '/') loc.pop_back();
-    std::string want = folder;
-    while (want.size() > 1 && want.back() == '/') want.pop_back();
-    if (loc != want) return false;
-    for (const Browser::Entry& e : browser_.entries()) {
-        if (e.isBack || e.isNetwork || e.path.empty()) continue;
-        if (folderParentOf(e.path) != want) continue;
-        FolderMediaEntry r;
-        r.path = e.path;
-        r.name = e.label;
-        if (e.isDir && !r.name.empty() && r.name.back() == '/') r.name.pop_back();
-        r.size = e.size;
-        r.mtime = e.mtime;
-        r.dir = e.isDir;
-        rows.push_back(std::move(r));
-    }
-    return true;
+    return copyBrowsedFolderRows(browser_.currentLocation(), folder, browser_.entries(), rows);
 }
 
 // The file browser's "Play Folder" (docs/PICTURE_VIEWER.md): pictures, GIFs and .webm clips play in the
@@ -1218,11 +1199,21 @@ void App::startFolderPlayJob(const PlayFolderRequest& request, const std::string
 #ifdef PIXELVR_HAVE_MEDIA
         // One object for all the folders of this job: an SMB share is connected once, not per folder.
         RemoteFolderLister remoteLister;
-        const FolderLister lister = makeFolderLister(remoteLister, cancelled);
+        const FolderLister lister = makeFolderLister(remoteLister, cancelled,
+                                                        req.limits.deadline + std::chrono::seconds(kPlayFolderGraceSeconds));
 #else
-        const FolderLister lister = [](const std::string&, std::vector<FolderMediaEntry>&, std::string& err) {
-            err = "no media support";
-            return false;
+        // (Without media support there is no network listing; the disk and the vault still list.)
+        const FolderLister lister = [cancelled](const std::string& d, std::vector<FolderMediaEntry>& out, std::string& err) {
+            out.clear();
+            if (isRemotePath(d)) {
+                err = "no media support";
+                return false;
+            }
+            if (VaultManager::isPrivatePath(d) && !VaultManager::instance().isUnlocked()) {
+                err = "locked";
+                return false;
+            }
+            return scanLocalFolderMedia(d, out, err, true, cancelled);
         };
 #endif
         PlayFolderPlan plan = planPlayFolder(req, lister, cancelled);

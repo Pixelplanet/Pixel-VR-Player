@@ -102,7 +102,7 @@ FolderPlayGroups folderPlayGroups(std::vector<FolderMediaEntry> entries, int sor
 }
 
 bool scanLocalFolderMedia(const std::string& dir, std::vector<FolderMediaEntry>& out, std::string& err,
-                          bool withDirs) {
+                          bool withDirs, const std::function<bool()>& cancelled) {
     out.clear();
     err.clear();
     if (dir.empty()) return false;
@@ -115,6 +115,11 @@ bool scanLocalFolderMedia(const std::string& dir, std::vector<FolderMediaEntry>&
     }
     const std::string incoming = VaultManager::instance().incomingDir();
     for (; !ec && it != std::filesystem::directory_iterator(); it.increment(ec)) {
+        if (cancelled && cancelled()) {
+            out.clear();
+            err = "cancelled";
+            return false;
+        }
         const std::string name = it->path().filename().string();
         if (name.empty() || name[0] == '.') continue;
         std::error_code fec;
@@ -278,6 +283,21 @@ void keepRowsForPlaylist(const std::vector<FolderMediaEntry>& in, bool flatOnly,
     }
 }
 
+// The folders in the order the browser would show them, as far as a listing tells: the name (Name,
+// reversed when asked) or the date (Date). A folder's size is not known before it is looked into, so
+// Largest falls back to the name. Used before the looking, so a cap or the deadline leaves out the folders
+// the browser would show last, not the ones that come last in the alphabet.
+void sortFolderRowsForLooking(std::vector<FolderMediaEntry>& dirs, int sortMode, bool sortReversed) {
+    const int mode = ((sortMode % 3) + 3) % 3;
+    const bool rev = sortReversed;
+    std::stable_sort(dirs.begin(), dirs.end(), [mode, rev](const FolderMediaEntry& a, const FolderMediaEntry& b) {
+        if (mode == 1 && a.mtime != b.mtime) return rev ? a.mtime < b.mtime : a.mtime > b.mtime;
+        const std::string la = a.name + "/", lb = b.name + "/";
+        if (mode == 0 && rev) return lb < la;
+        return la < lb;
+    });
+}
+
 }  // namespace
 
 PlayFolderPlan planPlayFolder(const PlayFolderRequest& req, const FolderLister& lister,
@@ -302,7 +322,6 @@ PlayFolderPlan planPlayFolder(const PlayFolderRequest& req, const FolderLister& 
     };
     // (The browser's folder cards have a size only on the disk, outside the vault: see orderMovieItemsLikeBrowser.)
     const bool dirSizes = !req.dir.empty() && !isRemotePath(req.dir) && !VaultManager::isPrivatePath(req.dir);
-    const auto byLabel = [](const FolderMediaEntry& a, const FolderMediaEntry& b) { return a.name + "/" < b.name + "/"; };
 
     if (!req.dir.empty()) {
         std::vector<FolderMediaEntry> own;
@@ -331,7 +350,7 @@ PlayFolderPlan planPlayFolder(const PlayFolderRequest& req, const FolderLister& 
                     keepRowsForPlaylist(listed, true, dirs);  // (dirs and flat videos, still mixed)
                     std::vector<FolderMediaEntry> onlyDirs;
                     for (FolderMediaEntry& r : dirs) (r.dir ? onlyDirs : files).push_back(std::move(r));
-                    std::stable_sort(onlyDirs.begin(), onlyDirs.end(), byLabel);  // (the final order comes below)
+                    sortFolderRowsForLooking(onlyDirs, req.sortMode, req.sortRev);  // (the final order comes below)
                     sortFolderMediaEntries(files, req.sortMode, req.sortRev);
                     rows = std::move(onlyDirs);
                     rows.insert(rows.end(), files.begin(), files.end());
@@ -369,7 +388,7 @@ PlayFolderPlan planPlayFolder(const PlayFolderRequest& req, const FolderLister& 
         for (FolderMediaEntry& e : own) (e.dir ? dirs : files).push_back(std::move(e));
         for (const FolderMediaEntry& f : files) noteKey(f.path, f.size, f.mtime);
         plan.groups = folderPlayGroups(std::move(files), req.sortMode, req.sortRev);
-        std::stable_sort(dirs.begin(), dirs.end(), byLabel);
+        sortFolderRowsForLooking(dirs, req.sortMode, req.sortRev);
         MoviePlaylist mp = resolveMoviePlaylist(dirs, std::string(), lister, req.limits, cancelled);
         if (mp.cancelled) {
             plan.cancelled = true;
@@ -401,14 +420,20 @@ PlayFolderPlan planPlayFolder(const PlayFolderRequest& req, const FolderLister& 
 }
 
 #ifdef PIXELVR_HAVE_MEDIA
-FolderLister makeFolderLister(RemoteFolderLister& remote, const std::function<bool()>& cancelled) {
+FolderLister makeFolderLister(RemoteFolderLister& remote, const std::function<bool()>& jobCancelled,
+                              std::chrono::steady_clock::time_point giveUpAt) {
+    const bool hasGiveUp = giveUpAt.time_since_epoch().count() != 0;
+    // A listing stops when the job is cancelled or, with a hard stop, when that time has passed.
+    const std::function<bool()> cancelled = [jobCancelled, hasGiveUp, giveUpAt] {
+        return (jobCancelled && jobCancelled()) || (hasGiveUp && std::chrono::steady_clock::now() >= giveUpAt);
+    };
     return [&remote, cancelled](const std::string& dir, std::vector<FolderMediaEntry>& out, std::string& err) {
         out.clear();
         if (VaultManager::isPrivatePath(dir) && !VaultManager::instance().isUnlocked()) {
             err = "locked";
             return false;
         }
-        if (!isRemotePath(dir)) return scanLocalFolderMedia(dir, out, err, true);
+        if (!isRemotePath(dir)) return scanLocalFolderMedia(dir, out, err, true, cancelled);
         std::vector<RemoteEntry> rows;
         if (!remote.list(dir, rows, err, cancelled)) return false;
         for (const RemoteEntry& r : rows) {

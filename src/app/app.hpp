@@ -777,6 +777,7 @@ private:
     static constexpr int kPlayFolderShareDirs = 200;
     static constexpr int kPlayFolderLocalDirs = 2000;
     static constexpr int kPlayFolderSeconds = 20;
+    static constexpr int kPlayFolderGraceSeconds = 5;  // seconds after the deadline at which one listing still running is stopped
     void playFolderCard(const std::string& dir);   // starts the worker listing
     // The worker for both (a folder card, or a video file when `req.file` is set): runs planPlayFolder
     // with the real listers (local disk, vault, shares) and stops when cancelled or the vault locks.

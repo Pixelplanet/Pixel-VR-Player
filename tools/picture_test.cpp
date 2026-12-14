@@ -15,6 +15,7 @@
 #include "app/picture_job.hpp"
 #include "app/slideshow.hpp"
 #include "app/vault_crypto.hpp"
+#include "app/vault_manager.hpp"
 #include "media/media_engine.hpp"
 #include "media/picture_decoder.hpp"
 #include "ui/thumbnail_cache.hpp"
@@ -2116,6 +2117,26 @@ static void testMovieFolders() {
                   " order like the browser's (got: " + base(plan.groups.videos) + ")");
     }
 
+    // A cap leaves out the folders the browser would show last: the parent card looks into folders in the
+    // browser's order (Newest here: Season, A, ... not the alphabet's A, A 2, ...).
+    {
+        req = PlayFolderRequest{};
+        req.dir = R;
+        req.sortMode = 1;
+        req.limits.maxDirs = 2;
+        asked.clear();
+        plan = planPlayFolder(req, lister);
+        check(plan.ok && asked.size() == 3 && asked[1] == R + "/Season" && asked[2] == R + "/A" && plan.movieFolders == 1,
+              "a cap on a parent card: the folders looked into are the first in the browser's order (Newest), "
+              "not the first by name");
+        req.sortMode = 0;
+        req.sortRev = true;
+        asked.clear();
+        plan = planPlayFolder(req, lister);
+        check(plan.ok && asked.size() == 3 && asked[1] == R + "/Subbed" && asked[2] == R + "/Season",
+              "... and Name reversed starts from the other end");
+    }
+
     // --- Play Folder on a video file -------------------------------------------------------------------
     req = PlayFolderRequest{};
     req.file = R + "/loose.mp4";
@@ -2223,6 +2244,48 @@ static void testMovieFolders() {
     plan = planPlayFolder(req, disk);
     check(plan.ok && plan.groups.videos.empty() && plan.groups.pictures.empty(),
           "the same vault subfolder locked: nothing found (no names, no movie)");
+#ifdef PIXELVR_HAVE_MEDIA
+    {
+        // The App's own lister (not the bare disk scan): a private folder is refused while locked, so there is
+        // no plan at all; a vault-named folder here stands for any private path.
+        const std::string priv = g_dir + "/movieshelf_private.pvrv";
+        fs::remove_all(priv);
+        fs::create_directories(priv);
+        std::ofstream(priv + "/Film.mkv") << "movie";
+        RemoteFolderLister remote;
+        const FolderLister real = makeFolderLister(remote);
+        std::vector<FolderMediaEntry> listed;
+        std::string lerr;
+        check(!VaultManager::instance().isUnlocked() && VaultManager::isPrivatePath(priv) && !real(priv, listed, lerr) &&
+                  lerr == "locked" && listed.empty(),
+              "the App's lister refuses a private folder while the vault is locked");
+        req = PlayFolderRequest{};
+        req.dir = priv;
+        check(!planPlayFolder(req, real).ok, "so Play Folder on a private folder has no plan while locked");
+        // A cancel (the vault locking, a newer Play Folder) and the hard stop end a local listing too.
+        listed.clear();
+        check(!scanLocalFolderMedia(d, listed, lerr, true, [] { return true; }) && lerr == "cancelled" && listed.empty(),
+              "a cancel stops a local listing (nothing listed)");
+        const FolderLister stopped = makeFolderLister(remote, {}, std::chrono::steady_clock::now() - std::chrono::seconds(1));
+        check(!stopped(d, listed, lerr) && lerr == "cancelled" && listed.empty(),
+              "a listing still running past the hard stop is ended");
+        const FolderLister notYet = makeFolderLister(remote, {}, std::chrono::steady_clock::now() + std::chrono::seconds(60));
+        check(notYet(d, listed, lerr) && !listed.empty(), "... but not before it");
+        // The browser's rows, copied by the one function the App and the net tests share.
+        struct Row { std::string label, path; bool isDir, isBack, isNetwork; long long size, mtime; };
+        std::vector<Row> shown = {{"..", d + "/..", true, true, false, 0, 0},
+                                  {"A/", d + "/A", true, false, false, 0, 300},
+                                  {"loose.mp4", d + "/loose.mp4", false, false, false, 600, 20},
+                                  {"Network (SMB)", "", true, false, true, 0, 0},
+                                  {"elsewhere.mp4", "/other/elsewhere.mp4", false, false, false, 5, 5}};
+        std::vector<FolderMediaEntry> copied;
+        check(copyBrowsedFolderRows(d + "/", d, shown, copied) && copied.size() == 2 && copied[0].name == "A" &&
+                  copied[0].dir && copied[0].mtime == 300 && copied[1].name == "loose.mp4" && copied[1].size == 600,
+              "the browser's rows are copied: no back / network rows, none from another folder, folder names without '/'");
+        check(!copyBrowsedFolderRows(d + "/A", d, shown, copied) && copied.empty(),
+              "a browser showing another folder gives no rows");
+    }
+#endif
 }
 
 static void testFolderMosaic() {

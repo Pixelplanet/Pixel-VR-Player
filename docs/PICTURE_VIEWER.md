@@ -512,14 +512,23 @@ headless-tested with a fake lister in `picture_test` and against real SMB / SFTP
 
 - The browser's rows of the folder are **copied at the click** (`App::browsedFolderRows`, frame thread,
   cheap) when the browser is showing it: the playlist then follows exactly the order on screen, in all six
-  sort orders. Without them (a Bookmarks view, say) the worker lists the parent itself and sorts the
+  sort orders (`copyBrowsedFolderRows` in `folder_media.hpp`, the one copy the App and the net tests
+  share). Without them (a Bookmarks view, say) the worker lists the parent itself and sorts the
   folders by their label `name/`, by date, or (Largest) by their movie's size — on the disk only: the
   browser gives a share's or the vault's folder cards no size, so Largest is the name order there.
+  The folders are also *looked into* in that order (Name / Date; Largest has no size before the look, so
+  the name), so a cap or the deadline leaves out the folders the browser would show last.
 - **Chosen folder first.** The folder Play Folder was chosen on is listed before any other and always,
   whatever the cap or the deadline; then the others in the shown order. A **cap** (`kPlayFolderShareDirs`
   = 200 on a share, `kPlayFolderLocalDirs` = 2000 on the disk) and an overall **deadline**
   (`kPlayFolderSeconds` = 20 s) stop the look; the rest is left out and what was found is kept. A cancel
-  (a newer Play Folder, the hub closing, a vault lock) ends it between folders and inside an SMB listing.
+  (a newer Play Folder, the hub closing, a vault lock) ends it between folders and **inside a listing**:
+  per entry on SMB, SFTP and local folders, and about once a second while a WebDAV request waits for the
+  server. A single listing still running `kPlayFolderGraceSeconds` (5 s) after the deadline is stopped
+  the same way (`makeFolderLister`'s `giveUpAt`). Not interruptible: a request libssh or the disk is
+  blocked in (SFTP waits for its own timeout, a hung local mount).
+- Without media support (`PIXELVR_ENABLE_MEDIA=OFF`) the worker still lists local and vault folders;
+  shares are not listed.
 - **One SMB connection.** `RemoteFolderLister` (`src/media/media_engine.hpp`) keeps one libsmbclient
   context for all the folders of a job, so listing 200 subfolders is one connect and login, not 200
   (each `listRemoteFolder` call makes its own). SFTP and WebDAV go through `remoteList` as before.

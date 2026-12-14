@@ -3834,19 +3834,9 @@ void movieFolderTests(const Target& t) {
         for (const Item& i : f) out.push_back(i.path);
         return out;
     };
-    auto fromBrowser = [&](const Browser& b, const std::string& folder) {  // (as App::browsedFolderRows copies them)
+    auto fromBrowser = [&](const Browser& b, const std::string& folder) {  // (the App's own copy)
         std::vector<FolderMediaEntry> out;
-        for (const Browser::Entry& e : b.entries()) {
-            if (e.isBack || e.isNetwork || e.path.empty() || folderParentOf(e.path) != folder) continue;
-            FolderMediaEntry r;
-            r.path = e.path;
-            r.name = e.label;
-            if (e.isDir && !r.name.empty() && r.name.back() == '/') r.name.pop_back();
-            r.size = e.size;
-            r.mtime = e.mtime;
-            r.dir = e.isDir;
-            out.push_back(std::move(r));
-        }
+        copyBrowsedFolderRows(b.currentLocation(), folder, b.entries(), out);
         return out;
     };
     auto join = [](const std::vector<std::string>& v) {
@@ -3968,6 +3958,21 @@ void movieFolderTests(const Target& t) {
         std::string err;
         const bool ok = listRemoteFolder(shelf, r, err, [] { return true; });
         check(!ok && err == kRemoteListCancelled, tag + "listRemoteFolder with a cancel already given does not even start");
+        if (shelf.rfind("smb://", 0) != 0) {
+            // sftp / WebDAV: a cancel is also asked inside the listing (between entries; about once a second
+            // while a WebDAV request waits), so it ends there and not only before the next folder. The
+            // request may be answered before curl asks (loopback): then the listing simply completes.
+            r.clear();
+            std::string rerr;
+            const auto t1 = Clock::now();
+            const bool rok = remoteList(shelf, r, rerr, [] { return true; });
+            const bool sftp = shelf.rfind("sftp://", 0) == 0;
+            check((!rok && rerr == "cancelled") || (!sftp && rok), tag + "remoteList with a cancel that is true ends as cancelled",
+                  std::string(rok ? "listed" : rerr) + ", " + std::to_string(since(t1)).substr(0, 5) + " s");
+            r.clear();
+            const bool again = remoteList(shelf, r, rerr, [] { return false; });
+            check(again && !r.empty(), tag + "... and the same server lists fine right after (the connection is not left broken)");
+        }
     }
     // The connection: listing the 8 folders through one RemoteFolderLister against one connect each.
     {
