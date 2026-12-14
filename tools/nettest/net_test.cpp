@@ -1862,23 +1862,36 @@ bool mosaicCellIsMember(const std::vector<uint8_t>& mosaic, int count, int i, co
     const double srcAspect = static_cast<double>(ThumbnailCache::kWidth) / ThumbnailCache::kHeight;
     int cropW = ThumbnailCache::kWidth, cropH = ThumbnailCache::kHeight, offX = 0, offY = 0;
     if (cellAspect < srcAspect) {
-        cropW = static_cast<int>(std::lround(ThumbnailCache::kHeight * cellAspect));
+        cropW = std::clamp(static_cast<int>(std::lround(ThumbnailCache::kHeight * cellAspect)), 1, ThumbnailCache::kWidth);
         offX = (ThumbnailCache::kWidth - cropW) / 2;
     } else if (cellAspect > srcAspect) {
-        cropH = static_cast<int>(std::lround(ThumbnailCache::kWidth / cellAspect));
+        cropH = std::clamp(static_cast<int>(std::lround(ThumbnailCache::kWidth / cellAspect)), 1, ThumbnailCache::kHeight);
         offY = (ThumbnailCache::kHeight - cropH) / 2;
     }
     long long a[3] = {0, 0, 0}, b[3] = {0, 0, 0};
     int n = 0;
     for (int gy = 0; gy < 8; ++gy) {
         for (int gx = 0; gx < 8; ++gx) {
-            const int cx = x + w * (2 * gx + 1) / 16, cy = y + h * (2 * gy + 1) / 16;
-            const int mx = offX + cropW * (2 * gx + 1) / 16, my = offY + cropH * (2 * gy + 1) / 16;
+            // The member's side is the very box of source pixels the cache averaged into this mosaic pixel
+            // (single pixels differ wherever a sharp edge of the test pattern falls in that box: fitted 4:3
+            // thumbnails put the bar edges right on the sample grid).
+            const int px = w * (2 * gx + 1) / 16, py = h * (2 * gy + 1) / 16;
+            const int cx = x + px, cy = y + py;
+            const int sx0 = offX + px * cropW / w, sx1 = std::max(offX + (px + 1) * cropW / w, sx0 + 1);
+            const int sy0 = offY + py * cropH / h, sy1 = std::max(offY + (py + 1) * cropH / h, sy0 + 1);
+            long long box[3] = {0, 0, 0};
+            int bn = 0;
+            for (int sy = sy0; sy < sy1; ++sy) {
+                for (int sx = sx0; sx < sx1; ++sx) {
+                    const uint8_t* pm = &member[(static_cast<std::size_t>(sy) * ThumbnailCache::kWidth + sx) * 4];
+                    for (int k = 0; k < 3; ++k) box[k] += pm[k];
+                    ++bn;
+                }
+            }
             const uint8_t* pc = &mosaic[(static_cast<std::size_t>(cy) * ThumbnailCache::kWidth + cx) * 4];
-            const uint8_t* pm = &member[(static_cast<std::size_t>(my) * ThumbnailCache::kWidth + mx) * 4];
             for (int k = 0; k < 3; ++k) {
                 a[k] += pc[k];
-                b[k] += pm[k];
+                b[k] += box[k] / bn;
             }
             ++n;
         }
