@@ -5,6 +5,7 @@
 #include "media/subtitle_source.hpp"
 #include "media/subtitle_text.hpp"
 
+#include "util/edit_fs.hpp"
 #include "util/logging.hpp"
 #include "util/smb_lock.hpp"
 
@@ -500,6 +501,179 @@ std::unique_ptr<RemoteFile> openRemoteMedia(const std::string& path, std::string
     return std::make_unique<SmbFile>(ctx, file);
 #else
     err = "SMB support not built";
+    return nullptr;
+#endif
+}
+
+// ---- writing a picture's orientation on an SMB share (app/picture_orientation_writer.cpp) ----------------
+#ifdef PIXELVR_HAVE_SMB
+namespace {
+
+EditError smbEditError(int e, const std::string& uri, bool opening) {
+    if (opening && SmbCredentialsManager::isLoginErrno(e)) {
+        // A refused login, unless this login already worked in the share (then it is a file's or a
+        // folder's own permission): the same rule as a read.
+        return SmbCredentialsManager::instance().noteLoginRefused(uri) ? EditError::Login : EditError::ReadOnly;
+    }
+    if (e == EACCES || e == EPERM || e == EROFS) return EditError::ReadOnly;
+    if (e == ENOENT || e == ENOTDIR) return EditError::Gone;
+    if (e == EEXIST) return EditError::Exists;
+    if (e == ETIMEDOUT || e == ECONNRESET || e == ECONNREFUSED || e == EHOSTUNREACH || e == ENETUNREACH ||
+        e == ECONNABORTED || e == EPIPE || e == EIO || e == EHOSTDOWN) {
+        return EditError::Network;
+    }
+    return EditError::Failed;
+}
+
+// The SMB lock is taken per call, never across a job (playback and the browser use libsmbclient too).
+class SmbEditFile : public EditFile {
+public:
+    SmbEditFile(SMBCCTX* ctx, SMBCFILE* f) : ctx_(ctx), file_(f) {}
+    ~SmbEditFile() override { close(); }
+    bool stat(int64_t& size, int64_t& mtime) override {
+        std::lock_guard<std::mutex> smb(smbGlobalLock());
+        struct ::stat st{};
+        if (smbc_getFunctionFstat(ctx_)(ctx_, file_, &st) != 0) return false;
+        size = static_cast<int64_t>(st.st_size);
+        mtime = static_cast<int64_t>(st.st_mtime);
+        atime = static_cast<int64_t>(st.st_atime);
+        mode = st.st_mode & 0777;
+        return true;
+    }
+    int pread(uint8_t* buf, int n, int64_t offset) override {
+        std::lock_guard<std::mutex> smb(smbGlobalLock());
+        if (smbc_getFunctionLseek(ctx_)(ctx_, file_, static_cast<off_t>(offset), SEEK_SET) < 0) return -1;
+        return static_cast<int>(smbc_getFunctionRead(ctx_)(ctx_, file_, buf, static_cast<size_t>(n)));
+    }
+    bool pwrite(const uint8_t* buf, int n, int64_t offset) override {
+        while (n > 0) {
+            std::lock_guard<std::mutex> smb(smbGlobalLock());
+            if (smbc_getFunctionLseek(ctx_)(ctx_, file_, static_cast<off_t>(offset), SEEK_SET) < 0) {
+                err_ = EditError::Failed;
+                return false;
+            }
+            errno = 0;
+            const ssize_t put = smbc_getFunctionWrite(ctx_)(ctx_, file_, buf, static_cast<size_t>(n));
+            if (put <= 0) {
+                err_ = smbEditError(errno, std::string(), false);
+                return false;
+            }
+            buf += put;
+            n -= static_cast<int>(put);
+            offset += put;
+        }
+        return true;
+    }
+    bool sync() override { return true; }  // (SMB has no flush call in libsmbclient: close completes the writes)
+    bool close() override {
+        std::lock_guard<std::mutex> smb(smbGlobalLock());
+        bool ok = true;
+        if (file_ != nullptr) {
+            ok = smbc_getFunctionClose(ctx_)(ctx_, file_) == 0;
+            file_ = nullptr;
+        }
+        return ok;
+    }
+    EditError lastError() const override { return err_; }
+    int64_t atime = 0;
+    mode_t mode = 0644;
+
+private:
+    SMBCCTX* ctx_;
+    SMBCFILE* file_;
+    EditError err_ = EditError::Failed;
+};
+
+class SmbEditFs : public EditFs {
+public:
+    SmbEditFs(SMBCCTX* ctx, std::function<bool()> interrupted) : ctx_(ctx), interrupted_(std::move(interrupted)) {}
+    ~SmbEditFs() override {
+        std::lock_guard<std::mutex> smb(smbGlobalLock());
+        smbc_free_context(ctx_, 1);
+    }
+    std::unique_ptr<EditFile> openExisting(const std::string& name, EditError& err) override {
+        std::lock_guard<std::mutex> smb(smbGlobalLock());
+        errno = 0;
+        SMBCFILE* f = smbc_getFunctionOpen(ctx_)(ctx_, smbUrl(name).c_str(), O_RDWR, 0);
+        if (f == nullptr) {
+            err = smbEditError(errno, name, true);
+            return nullptr;
+        }
+        return std::make_unique<SmbEditFile>(ctx_, f);
+    }
+    std::unique_ptr<EditFile> createNew(const std::string& name, EditFile& modeLike, EditError& err) override {
+        std::lock_guard<std::mutex> smb(smbGlobalLock());
+        errno = 0;
+        const mode_t mode = static_cast<SmbEditFile&>(modeLike).mode | 0600;
+        SMBCFILE* f = smbc_getFunctionOpen(ctx_)(ctx_, smbUrl(name).c_str(), O_WRONLY | O_CREAT | O_EXCL, mode);
+        if (f == nullptr) {
+            err = smbEditError(errno, name, false);
+            return nullptr;
+        }
+        return std::make_unique<SmbEditFile>(ctx_, f);
+    }
+    std::string tempNameFor(const std::string& name) override {
+        static std::atomic<unsigned> seq{0};
+        const std::size_t slash = name.find_last_of('/');
+        char tag[40];
+        std::snprintf(tag, sizeof tag, "%x%x", static_cast<unsigned>(::getpid()), ++seq);
+        return name.substr(0, slash + 1) + "." + name.substr(slash + 1) + "." + tag + ".pvtmp";
+    }
+    bool replace(const std::string& from, const std::string& to, EditError& err) override {
+        // (SMB's rename does not replace a file: the old one steps aside first and goes once the new one is in.)
+        if (rename(from, to, err)) return true;
+        if (err != EditError::Exists) return false;
+        return replaceViaAside([this](const std::string& a, const std::string& b, EditError& e) { return rename(a, b, e); },
+                               [this](const std::string& n) { remove(n); }, from, to, tempNameFor(to), err, stranded_);
+    }
+    std::string strandedOriginal() const override { return stranded_; }
+    void remove(const std::string& name) override {
+        std::lock_guard<std::mutex> smb(smbGlobalLock());
+        smbc_getFunctionUnlink(ctx_)(ctx_, smbUrl(name).c_str());
+    }
+    bool setMtime(const std::string& name, int64_t mtime) override {
+        std::lock_guard<std::mutex> smb(smbGlobalLock());
+        struct timeval tv[2];
+        tv[0].tv_sec = static_cast<time_t>(mtime);  // (the access time follows: libsmbclient sets both)
+        tv[0].tv_usec = 0;
+        tv[1] = tv[0];
+        return smbc_getFunctionUtimes(ctx_)(ctx_, smbUrl(name).c_str(), tv) == 0;
+    }
+    bool interrupted() override { return interrupted_ && interrupted_(); }
+
+private:
+    bool rename(const std::string& from, const std::string& to, EditError& err) {
+        std::lock_guard<std::mutex> smb(smbGlobalLock());
+        errno = 0;
+        if (smbc_getFunctionRename(ctx_)(ctx_, smbUrl(from).c_str(), ctx_, smbUrl(to).c_str()) == 0) return true;
+        err = smbEditError(errno, to, false);
+        return false;
+    }
+    SMBCCTX* ctx_;
+    std::function<bool()> interrupted_;
+    std::string stranded_;
+};
+
+}  // namespace
+#endif
+
+std::unique_ptr<EditFs> makeSmbEditFs(const std::string& uri, std::function<bool()> interrupted) {
+#ifdef PIXELVR_HAVE_SMB
+    if (SmbCredentialsManager::instance().loginBlocked(uri)) return nullptr;
+    std::lock_guard<std::mutex> smb(smbGlobalLock());
+    SMBCCTX* ctx = smbc_new_context();
+    if (ctx == nullptr) return nullptr;
+    smbc_setFunctionAuthDataWithContext(ctx, &smb_auth);
+    // Like the other background work: a server that stops answering must not hold the lock for 20 s a wait.
+    smbc_setTimeout(ctx, kBackgroundSmbTimeoutMs);
+    if (smbc_init_context(ctx) == nullptr) {
+        smbc_free_context(ctx, 1);
+        return nullptr;
+    }
+    return std::make_unique<SmbEditFs>(ctx, std::move(interrupted));
+#else
+    (void)uri;
+    (void)interrupted;
     return nullptr;
 #endif
 }

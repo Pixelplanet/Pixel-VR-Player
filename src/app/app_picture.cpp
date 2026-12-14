@@ -37,10 +37,11 @@ std::string pictureDisplayName(const std::string& path) {
 // (An eventual 180 / 360 sphere view, docs section 8.2, will need its own, larger limit.)
 constexpr int kPictureMaxDimension = 2560;
 
-PictureDecodeOptions decodeOptionsFor(const std::string& path, int turns) {
+// `orientation`: what the player remembers for the file (1..8), 0 = it is shown as the file says.
+PictureDecodeOptions decodeOptionsFor(const std::string& path, int orientation) {
     PictureDecodeOptions o;
     o.maxDimension = kPictureMaxDimension;
-    o.extraQuarterTurnsCw = turns;
+    o.orientationOverride = orientation;
     o.nameHint = pictureDisplayName(path);
     return o;
 }
@@ -79,7 +80,7 @@ void App::openPicture(const std::string& path, int slot, bool startPlaying,
     ScreenState& sc = screens_[slot];
     // Whatever was on this screen (a video, a web page, another picture) goes; its place in the layout stays.
     if (sc.picture) {
-        closePicture(slot);
+        closePicture(slot);  // (a turn waiting for its write is written now)
     } else if (sc.open || sc.opening) {
         clearSlotKeepLayout(slot);
     }
@@ -197,6 +198,7 @@ void App::openPicture(const std::string& path, int slot, bool startPlaying,
 void App::closePicture(int slot) {
     ScreenState& sc = screens_[slot];
     if (!sc.picture) return;
+    if (!sc.path.empty()) orientation_.flush(sc.path);  // (a turn waiting for its 2 s is written now)
     if (sc.picJob) sc.picJob->cancel.store(true);
     if (sc.picNextJob) sc.picNextJob->cancel.store(true);
     sc.picJob.reset();
@@ -230,6 +232,7 @@ void App::startPictureLoad(int slot) {
     if (sc.picJob) sc.picJob->cancel.store(true);
     sc.picJob.reset();
     const std::string path = sc.show.currentPath();
+    if (!sc.path.empty() && sc.path != path) orientation_.flush(sc.path);  // (the slide changes: its turn is written now)
     sc.path = path;
     sc.picLoaded = false;
     sc.picLoadingName = pictureDisplayName(path);
@@ -247,13 +250,12 @@ void App::startPictureLoad(int slot) {
     // A still replaces a clip: the clip stops, but its last frame stays up until the picture is decoded.
     stopPictureClip(slot, true);
 #endif
-    const auto turnIt = pictureTurns_.find(path);
-    const int turns = turnIt == pictureTurns_.end() ? 0 : turnIt->second;
     // Decoded ahead already (a running slideshow): shown at once.
     if (sc.picNext && sc.picNextPath == path) {
         sc.pic = std::move(sc.picNext);
         sc.picNext.reset();
         sc.picNextPath.clear();
+        sc.picFileExif = sc.pic->exifOrientation;
         pictureShowLoaded(slot);
         return;
     }
@@ -261,7 +263,7 @@ void App::startPictureLoad(int slot) {
     sc.picNextJob.reset();
     sc.picNext.reset();
     sc.picNextPath.clear();
-    sc.picJob = startPictureDecode(path, decodeOptionsFor(path, turns));
+    sc.picJob = startPictureDecode(path, decodeOptionsFor(path, pictureRememberedOrientation(path)));
     sc.picShownAt = std::chrono::steady_clock::now();
 }
 
@@ -553,13 +555,57 @@ void App::pictureToggleSlideshow(int slot) {
     renderer_.setDockHint(sc.show.playing() ? "Slideshow playing" : "Slideshow paused", 2.0f);
 }
 
+bool App::pictureListedStamp(const std::string& path, long long& size, long long& mtime) const {
+    if (!isRemotePath(path)) return false;
+#ifdef PIXELVR_HAVE_FREETYPE
+    for (const Browser::Entry& e : browser_.entries()) {
+        if (e.path == path) {
+            size = e.size;
+            mtime = e.mtime;
+            return true;
+        }
+    }
+#endif
+    const auto key = folderPlayThumbKeys_.find(path);
+    if (key == folderPlayThumbKeys_.end()) return false;
+    size = key->second.first;
+    mtime = key->second.second;
+    return true;
+}
+
+int App::pictureRememberedOrientation(const std::string& path) {
+    long long size = -1, mtime = -1;
+    pictureListedStamp(path, size, mtime);  // (a local file's entry is checked by the workers that stat it)
+    return orientation_.target(path, size, mtime);
+}
+
+void App::pictureOrientationChanged(const std::string& path) {
+    long long size = -1, mtime = -1;
+    pictureListedStamp(path, size, mtime);
+    filmstripAspects_.erase(path);
+    renderer_.dropFilmstripThumbnail(path);  // (the strip asks for and uploads the new one)
+#ifdef PIXELVR_HAVE_FREETYPE
+    thumbnailCache_.invalidate(path, size, mtime);
+#endif
+}
+
 void App::pictureTurn(int slot, int quarterTurnsCw) {
     ScreenState& sc = screens_[slot];
     if (!sc.picture || !sc.picLoaded || !sc.pic || sc.picJob) return;  // (one change at a time)
     const std::string path = sc.show.currentPath();
-    const int now = (((pictureTurns_.count(path) ? pictureTurns_[path] : 0) + quarterTurnsCw) % 4 + 4) % 4;
-    if (now == 0) pictureTurns_.erase(path);
-    else pictureTurns_[path] = now;
+    // The orientation to show the stored pixels in, absolute: what the picture is shown as now, turned on.
+    // (The player's memory and the file's own tag both say this, so a decode that races a write of it
+    // shows the same picture before and after.)
+    const int target = composeExifWithQuarterTurnsCw(sc.pic->finalOrientation, quarterTurnsCw);
+    long long size = sc.pic->fileSize, mtime = sc.pic->fileMtime;
+    long long listedSize = -1, listedMtime = -1;
+    if (pictureListedStamp(path, listedSize, listedMtime)) {
+        size = listedSize;
+        mtime = listedMtime;
+    }
+    orientation_.turned(path, target, sc.picFileExif, size, mtime);
+    // The thumbnails (filmstrip, card, folder mosaic) follow at once, and after a restart.
+    pictureOrientationChanged(path);
     // A decoded successor was turned without this: it is decoded again when needed.
     sc.picNext.reset();
     sc.picNextPath.clear();
@@ -572,9 +618,32 @@ void App::pictureTurn(int slot, int quarterTurnsCw) {
 }
 
 void App::pictureForgetPrivate() {
-    for (auto it = pictureTurns_.begin(); it != pictureTurns_.end();) {
-        if (VaultManager::isPrivatePath(it->first)) it = pictureTurns_.erase(it);
-        else ++it;
+    orientation_.vaultLocked();  // no vault picture's turn stays in the memory
+}
+
+void App::pictureOrientationUpdate() {
+    orientation_.tick();
+    PictureOrientationService::Event ev;
+    while (orientation_.poll(ev)) {
+        if (ev.kind == PictureOrientationService::EventKind::ReadOnly) {
+            showNotice("Saved in the player: the file is read-only");
+        }
+        if (ev.kind == PictureOrientationService::EventKind::Written) {
+            // The file carries the turn now (the player's own entry is gone): what a screen shows of it is
+            // the file's own orientation from here on; a successor decoded ahead is decoded again.
+            for (int s = 0; s < VulkanRenderer::kMaxVideoSlots; ++s) {
+                ScreenState& sc = screens_[s];
+                if (sc.picture && sc.pic && sc.show.currentPath() == ev.path) sc.picFileExif = ev.target;
+                if (sc.picNextPath == ev.path) {
+                    sc.picNext.reset();
+                    sc.picNextPath.clear();
+                }
+            }
+        }
+        if (ev.kind == PictureOrientationService::EventKind::Written ||
+            ev.kind == PictureOrientationService::EventKind::Dropped) {
+            pictureOrientationChanged(ev.path);
+        }
     }
 }
 
@@ -800,6 +869,7 @@ void App::updatePictures(float dt) {
             sc.picJob.reset();
             if (job->ok && !job->result.frames.empty()) {
                 sc.pic = std::make_shared<DecodedPicture>(std::move(job->result));
+                if (!job->isTurn) sc.picFileExif = sc.pic->exifOrientation;  // (a turn leaves the file's own as it was)
                 pictureShowLoaded(slot);
             } else if (job->isTurn) {
                 startPictureLoad(slot);  // (the turn lost the picture: load it again, turned)
@@ -855,8 +925,7 @@ void App::updatePictures(float dt) {
             // clip is a video stream of its own, so that would be wasted work / a network stream too early.)
             const bool likelyAnimation = isGifFile(pictureDisplayName(nextPath)) || isSlideshowClip(nextPath);
             if (!likelyAnimation && (!isRemotePath(nextPath) || netplay::openStreams() == 0)) {
-                const auto it = pictureTurns_.find(nextPath);
-                sc.picNextJob = startPictureDecode(nextPath, decodeOptionsFor(nextPath, it == pictureTurns_.end() ? 0 : it->second));
+                sc.picNextJob = startPictureDecode(nextPath, decodeOptionsFor(nextPath, pictureRememberedOrientation(nextPath)));
             }
         }
     }
@@ -1359,10 +1428,12 @@ void App::pictureDock(int slot, bool selected) {
                 std::snprintf(buf, sizeof(buf), "  \xC2\xB7  GIF %d frames", static_cast<int>(p.frames.size()));
                 d.info += buf;
             }
-            const auto it = pictureTurns_.find(sc.show.currentPath());
-            if (it != pictureTurns_.end() && it->second != 0) {
-                std::snprintf(buf, sizeof(buf), "  \xC2\xB7  %d\xC2\xB0", it->second * 90);
-                d.info += buf;
+            for (int t = 1; t < 4; ++t) {  // (the turn the user gave it: the shown orientation seen from the file's)
+                if (composeExifWithQuarterTurnsCw(sc.picFileExif, t) == p.finalOrientation) {
+                    std::snprintf(buf, sizeof(buf), "  \xC2\xB7  %d\xC2\xB0", t * 90);
+                    d.info += buf;
+                    break;
+                }
             }
             if (p.projectionHint == PictureProjectionHint::Equirect360) d.info += "  \xC2\xB7  360";
             else if (p.projectionHint == PictureProjectionHint::Equirect180) d.info += "  \xC2\xB7  180";

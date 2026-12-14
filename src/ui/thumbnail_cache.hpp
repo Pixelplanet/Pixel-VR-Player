@@ -4,6 +4,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -107,6 +108,19 @@ public:
     // folder's roster stay).
     void evictForTest(const std::string& path);
 
+    // The orientation (1..8) the player remembers for a picture the user turned (0 = none: the file's own
+    // is used): asked on the cache's workers for every picture it decodes, with the size and date
+    // (seconds; -1 when not known) the answer may be checked against. The thumbnail is decoded with it
+    // and kept on disk under a name that holds it, so a turned picture's thumbnail never meets the
+    // plain one, also after a restart. Set once, before the first request.
+    using OrientationLookup = std::function<int(const std::string& path, long long size, long long mtime)>;
+    void setOrientationLookup(OrientationLookup lookup);
+    // A picture was turned (or its file now carries the turn): its thumbnail goes from the memory and
+    // the disk and is made again, and the folder card whose mosaic shows it is composed again. Only
+    // this one picture: folder rosters and everything else stay. `size` / `mtime`: a network picture as
+    // listed (its thumbnail is keyed by them); -1 for a local or vault picture. Nothing blocks.
+    void invalidate(const std::string& path, long long size = -1, long long mtime = -1);
+
     // Forgets (in memory) every vault item: vault paths and any encrypted file. On lock.
     void clearPrivateThumbs();
     // Forgets (in memory) a path and everything under it (a file / folder that was moved or deleted).
@@ -133,18 +147,27 @@ private:
     void pruneLocalFoldersLocked(int64_t now);
     void pruneNetFoldersLocked(int64_t now);  // shares' rosters nobody asks for any more
     template <class Pred> void forgetIf(Pred pred);
+    // `orientation`: what orientationFor() said when this thumbnail was keyed (pictures only).
     bool extractThumbnailAndMeta(const std::string& videoPath,
                                  std::vector<uint8_t>& outRgba,
                                  MediaMeta& outMeta,
-                                 NetRead* net = nullptr);
+                                 NetRead* net = nullptr, int orientation = 0);
     bool extractPictureThumbnail(const std::string& path, const std::string& name, std::vector<uint8_t>& outRgba,
-                                 MediaMeta& outMeta, NetRead* net);
+                                 MediaMeta& outMeta, NetRead* net, int orientation);
     // The local worker's decodes: one at a time with the network worker's (see localBusy_).
-    bool extractLocal(const std::string& path, std::vector<uint8_t>& outRgba, MediaMeta& outMeta);
+    bool extractLocal(const std::string& path, std::vector<uint8_t>& outRgba, MediaMeta& outMeta, int orientation = 0);
+    // The remembered orientation of a picture (0 = none), asked of the lookup without mutex_ held; a local
+    // path is looked at on the disk for the size and date.
+    int orientationFor(const std::string& path, long long size = -1, long long mtime = -1);
     bool netDecodeBegin(NetRead& net);  // false: the thumbnail was cancelled while it waited
     void netDecodeEnd();
     bool localUrgentLocked() const;     // (mutex_ held) visible local cards wait for the local worker
 
+    // How often each picture was invalidated (a turn): a worker that read or decoded a thumbnail before
+    // that must not remember it afterwards (it shows the old way up). Only turned pictures are in it.
+    std::unordered_map<std::string, uint64_t> invalidations_;  // (with mutex_ held)
+    uint64_t invalidationsOf(const std::string& path);         // takes mutex_
+    uint64_t invalidationsLocked(const std::string& path) const;
     std::string cacheDir_;
     std::mutex mutex_;
     std::condition_variable cv_;
@@ -176,7 +199,8 @@ private:
     std::unordered_map<std::string, LocalFolder> localFolders_;
     std::unordered_map<std::string, std::string> localMemberFolder_;
     std::deque<std::string> localMosaicQueue_;
-    std::deque<std::string> localRemoveQueue_;  // old mosaic files for the worker to delete
+    std::deque<std::string> localRemoveQueue_;  // old mosaic / thumbnail files (their names without extension) for the worker to delete
+    OrientationLookup orientationLookup_;
     int64_t netFoldersPrunedMs_ = 0;
     int64_t localFoldersPrunedMs_ = 0;
     // Decodes never run on both workers at once (the headset renders VR at 72-120 Hz on a phone SoC; two

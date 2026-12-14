@@ -1,5 +1,7 @@
 #include "net/remote_fs.hpp"
 
+#include "media/jpeg_orientation.hpp"
+#include "media/picture_decoder.hpp"
 #include "net/smb_credentials.hpp"
 #include "util/logging.hpp"
 
@@ -677,6 +679,159 @@ private:
     int64_t fetched_ = 0;
 };
 
+
+// ---- writing a picture's orientation over SFTP (app/picture_orientation_writer.cpp) ----------------------
+
+EditError sftpEditError(const std::shared_ptr<SshConn>& conn) {
+    if (!ssh_is_connected(conn->session)) return EditError::Network;
+    switch (sftp_get_error(conn->sftp)) {
+        case SSH_FX_PERMISSION_DENIED:
+        case SSH_FX_WRITE_PROTECT:
+            return EditError::ReadOnly;
+        case SSH_FX_NO_SUCH_FILE:
+        case SSH_FX_NO_SUCH_PATH:
+            return EditError::Gone;
+        case SSH_FX_FILE_ALREADY_EXISTS:
+            return EditError::Exists;
+        case SSH_FX_CONNECTION_LOST:
+        case SSH_FX_NO_CONNECTION:
+            return EditError::Network;
+        default:
+            return EditError::Failed;
+    }
+}
+
+class SftpEditFile : public EditFile {
+public:
+    SftpEditFile(std::shared_ptr<SshConn> conn, sftp_file f) : conn_(std::move(conn)), file_(f) {}
+    ~SftpEditFile() override { close(); }
+    bool stat(int64_t& size, int64_t& mtime) override {
+        std::lock_guard<std::mutex> lk(conn_->mutex);
+        sftp_attributes a = sftp_fstat(file_);
+        if (!a) return false;
+        size = static_cast<int64_t>(a->size);
+        mtime = static_cast<int64_t>(a->mtime);
+        mode = (a->flags & SSH_FILEXFER_ATTR_PERMISSIONS) ? (a->permissions & 0777) : 0644;
+        sftp_attributes_free(a);
+        return true;
+    }
+    int pread(uint8_t* buf, int n, int64_t offset) override {
+        std::lock_guard<std::mutex> lk(conn_->mutex);
+        if (sftp_seek64(file_, static_cast<uint64_t>(offset)) != 0) return -1;
+        return static_cast<int>(sftp_read(file_, buf, static_cast<size_t>(std::min<int>(n, 32768))));
+    }
+    bool pwrite(const uint8_t* buf, int n, int64_t offset) override {
+        std::lock_guard<std::mutex> lk(conn_->mutex);
+        if (sftp_seek64(file_, static_cast<uint64_t>(offset)) != 0) {
+            err_ = sftpEditError(conn_);
+            return false;
+        }
+        while (n > 0) {
+            const ssize_t put = sftp_write(file_, buf, static_cast<size_t>(std::min<int>(n, 32768)));
+            if (put <= 0) {
+                err_ = sftpEditError(conn_);
+                return false;
+            }
+            buf += put;
+            n -= static_cast<int>(put);
+        }
+        return true;
+    }
+    bool sync() override {
+        std::lock_guard<std::mutex> lk(conn_->mutex);
+        (void)sftp_fsync(file_);  // (only where the server has the extension)
+        return true;
+    }
+    bool close() override {
+        std::lock_guard<std::mutex> lk(conn_->mutex);
+        bool ok = true;
+        if (file_) {
+            ok = sftp_close(file_) == SSH_OK;
+            file_ = nullptr;
+        }
+        return ok;
+    }
+    EditError lastError() const override { return err_; }
+    mode_t mode = 0644;
+
+private:
+    std::shared_ptr<SshConn> conn_;
+    sftp_file file_;
+    EditError err_ = EditError::Failed;
+};
+
+// Names are sftp:// addresses of one server; the connection is the one the browser and the readers share.
+class SftpEditFs : public EditFs {
+public:
+    SftpEditFs(std::shared_ptr<SshConn> conn, std::function<bool()> interrupted)
+        : conn_(std::move(conn)), interrupted_(std::move(interrupted)) {}
+    std::unique_ptr<EditFile> openExisting(const std::string& name, EditError& err) override {
+        std::lock_guard<std::mutex> lk(conn_->mutex);
+        sftp_file f = sftp_open(conn_->sftp, pathOf(name).c_str(), O_RDWR, 0);
+        if (!f) {
+            err = sftpEditError(conn_);
+            return nullptr;
+        }
+        return std::make_unique<SftpEditFile>(conn_, f);
+    }
+    std::unique_ptr<EditFile> createNew(const std::string& name, EditFile& modeLike, EditError& err) override {
+        int64_t s, m;
+        modeLike.stat(s, m);  // (reads the permissions into the file object)
+        const mode_t mode = static_cast<SftpEditFile&>(modeLike).mode | 0600;
+        std::lock_guard<std::mutex> lk(conn_->mutex);
+        sftp_file f = sftp_open(conn_->sftp, pathOf(name).c_str(), O_WRONLY | O_CREAT | O_EXCL, mode);
+        if (!f) {
+            err = sftpEditError(conn_);
+            return nullptr;
+        }
+        return std::make_unique<SftpEditFile>(conn_, f);
+    }
+    std::string tempNameFor(const std::string& name) override {
+        static std::atomic<unsigned> seq{0};
+        const std::size_t slash = name.find_last_of('/');
+        char tag[40];
+        std::snprintf(tag, sizeof tag, "%x%x", static_cast<unsigned>(::getpid()), ++seq);
+        return name.substr(0, slash + 1) + "." + name.substr(slash + 1) + "." + tag + ".pvtmp";
+    }
+    bool replace(const std::string& from, const std::string& to, EditError& err) override {
+        // (Servers without the POSIX rename extension refuse to rename over a file: the old one steps
+        // aside first and goes once the new one is in.)
+        if (rename(from, to, err)) return true;
+        if (err == EditError::ReadOnly || err == EditError::Network || err == EditError::Gone) return false;
+        return replaceViaAside([this](const std::string& a, const std::string& b, EditError& e) { return rename(a, b, e); },
+                               [this](const std::string& n) { remove(n); }, from, to, tempNameFor(to), err, stranded_);
+    }
+    std::string strandedOriginal() const override { return stranded_; }
+    void remove(const std::string& name) override {
+        std::lock_guard<std::mutex> lk(conn_->mutex);
+        sftp_unlink(conn_->sftp, pathOf(name).c_str());
+    }
+    bool setMtime(const std::string& name, int64_t mtime) override {
+        std::lock_guard<std::mutex> lk(conn_->mutex);
+        struct timeval tv[2];
+        tv[0].tv_sec = static_cast<time_t>(mtime);
+        tv[0].tv_usec = 0;
+        tv[1] = tv[0];
+        return sftp_utimes(conn_->sftp, pathOf(name).c_str(), tv) == 0;
+    }
+    bool interrupted() override { return interrupted_ && interrupted_(); }
+
+private:
+    static std::string pathOf(const std::string& uri) {
+        RemoteUri u;
+        return parseRemoteUri(uri, u) ? sftpPath(u.path) : std::string();
+    }
+    bool rename(const std::string& from, const std::string& to, EditError& err) {
+        std::lock_guard<std::mutex> lk(conn_->mutex);
+        if (sftp_rename(conn_->sftp, pathOf(from).c_str(), pathOf(to).c_str()) == 0) return true;
+        err = sftpEditError(conn_);
+        return false;
+    }
+    std::shared_ptr<SshConn> conn_;
+    std::function<bool()> interrupted_;
+    std::string stranded_;
+};
+
 }  // namespace
 #endif
 
@@ -705,6 +860,8 @@ struct Collected {
     std::string body;
     std::string contentRange;
     std::string disposition;
+    std::string etag;          // the ETag header, as the server sent it
+    std::string lastModified;  // the Last-Modified header
     int64_t limit = -1;  // stop receiving past this many bytes
     int64_t received = 0;
 };
@@ -728,6 +885,14 @@ size_t onHeader(char* p, size_t sz, size_t n, void* ud) {
     const std::string line(p, sz * n);
     if (line.size() > 14 && strncasecmp(line.c_str(), "content-range:", 14) == 0) c->contentRange = line.substr(14);
     if (line.size() > 20 && strncasecmp(line.c_str(), "content-disposition:", 20) == 0) c->disposition = line.substr(20);
+    auto trimmed = [&](std::size_t from) {
+        std::string v = line.substr(from);
+        const std::size_t a = v.find_first_not_of(" \t");
+        const std::size_t b = v.find_last_not_of(" \t\r\n");
+        return a == std::string::npos ? std::string() : v.substr(a, b - a + 1);
+    };
+    if (line.size() > 5 && strncasecmp(line.c_str(), "etag:", 5) == 0) c->etag = trimmed(5);
+    if (line.size() > 14 && strncasecmp(line.c_str(), "last-modified:", 14) == 0) c->lastModified = trimmed(14);
     return sz * n;
 }
 
@@ -997,6 +1162,164 @@ bool davDelete(const RemoteUri& u, bool isDir, const std::atomic<bool>* stop, st
     else if (answered && code == 404) err = "it is no longer there";
     else err = httpError(code, rc, nullptr);
     return false;
+}
+
+// ---- writing a picture's orientation over WebDAV (app/picture_orientation_writer.cpp) --------------------
+// WebDAV has no partial write: the whole file is fetched (and checked against the size and date the player
+// recorded), the header changed, and the file put back in one request that the server only accepts when the
+// file is still the one fetched (If-Match with its ETag, else If-Unmodified-Since with its date). The date
+// cannot be kept: the server sets it.
+
+struct DavUpload {
+    const std::string* body = nullptr;
+    std::size_t sent = 0;
+};
+size_t onDavRead(char* p, size_t sz, size_t n, void* ud) {
+    auto* u = static_cast<DavUpload*>(ud);
+    const size_t take = std::min(sz * n, u->body->size() - u->sent);
+    std::memcpy(p, u->body->data() + u->sent, take);
+    u->sent += take;
+    return take;
+}
+// A server that wants a login answers the first PUT with 401; curl then sends the body again (a handle is
+// reset for every request, so it does not know the login is needed yet): it must be able to rewind.
+int onDavSeek(void* ud, curl_off_t offset, int origin) {
+    auto* u = static_cast<DavUpload*>(ud);
+    if (origin != SEEK_SET || offset < 0 || static_cast<std::size_t>(offset) > u->body->size()) return CURL_SEEKFUNC_CANTSEEK;
+    u->sent = static_cast<std::size_t>(offset);
+    return CURL_SEEKFUNC_OK;
+}
+int davInterruptCheck(void* ud, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
+    const auto* f = static_cast<const std::function<bool()>*>(ud);
+    return (f && *f && (*f)()) ? 1 : 0;
+}
+
+OrientationWriteResult davWriteJpegOrientation(const RemoteUri& u, int target, int64_t expectSize,
+                                               int64_t expectMtime, const std::function<bool()>& interrupted) {
+    OrientationWriteResult res;
+    curlInitOnce();
+    const SmbShare cred = credentialsFor(u);
+    auto h = davHandle(u, cred);
+    auto setup = [&](Collected& col) {
+        davPrepare(h->curl, u, cred, u.path, col);
+        curl_easy_setopt(h->curl, CURLOPT_TIMEOUT, 600L);
+        curl_easy_setopt(h->curl, CURLOPT_XFERINFOFUNCTION, davInterruptCheck);
+        curl_easy_setopt(h->curl, CURLOPT_XFERINFODATA, const_cast<std::function<bool()>*>(&interrupted));
+        curl_easy_setopt(h->curl, CURLOPT_NOPROGRESS, 0L);
+    };
+    auto failure = [&](CURLcode rc, long code) {
+        if (rc == CURLE_ABORTED_BY_CALLBACK) return OrientationWrite::Busy;
+        if (rc != CURLE_OK && rc != CURLE_WRITE_ERROR) return OrientationWrite::Network;
+        if (code == 401) return OrientationWrite::Login;
+        if (code == 403 || code == 405 || code == 423 || code == 409) return OrientationWrite::ReadOnly;
+        if (code == 404 || code == 410 || code == 412) return OrientationWrite::Changed;
+        if (code >= 500) return OrientationWrite::Network;
+        return OrientationWrite::Failed;
+    };
+
+    // 1. The file as it is now.
+    Collected got;
+    got.limit = static_cast<int64_t>(kMaxPictureFileBytes) + 1;
+    long code = 0;
+    CURLcode rc;
+    {
+        std::lock_guard<std::mutex> lk(h->mutex);
+        setup(got);
+        rc = curl_easy_perform(h->curl);
+        curl_easy_getinfo(h->curl, CURLINFO_RESPONSE_CODE, &code);
+    }
+    if (rc == CURLE_WRITE_ERROR && got.received > static_cast<int64_t>(kMaxPictureFileBytes)) {
+        res.status = OrientationWrite::Refused;
+        return res;
+    }
+    if (rc != CURLE_OK || code != 200) {
+        res.status = failure(rc, code);
+        return res;
+    }
+    const int64_t size = static_cast<int64_t>(got.body.size());
+    int64_t mtime = -1;
+    if (!got.lastModified.empty()) {
+        const time_t t = curl_getdate(got.lastModified.c_str(), nullptr);
+        if (t != static_cast<time_t>(-1)) mtime = static_cast<int64_t>(t);
+    }
+    if ((expectSize >= 0 && size != expectSize) || (expectMtime >= 0 && mtime >= 0 && mtime != expectMtime)) {
+        res.status = OrientationWrite::Changed;
+        return res;
+    }
+    const auto* bytes = reinterpret_cast<const uint8_t*>(got.body.data());
+    const JpegOrientationPlan plan =
+        planJpegOrientation(bytes, std::min<std::size_t>(got.body.size(), kJpegPlanHeaderBytes), target);
+    res.size = size;
+    res.mtime = mtime;
+    if (plan.kind == JpegOrientationPlan::Kind::Refuse) {
+        res.status = OrientationWrite::Refused;
+        return res;
+    }
+    if (plan.kind == JpegOrientationPlan::Kind::NoChange) {
+        res.status = OrientationWrite::NoChange;
+        return res;
+    }
+    std::string body = got.body.substr(0, plan.offset);
+    body.append(reinterpret_cast<const char*>(plan.replacement.data()), plan.replacement.size());
+    body.append(got.body, plan.offset + plan.oldLen, std::string::npos);
+    got.body.clear();
+    got.body.shrink_to_fit();
+    if (interrupted && interrupted()) {
+        res.status = OrientationWrite::Busy;
+        return res;
+    }
+
+    // 2. Put it back, if it is still the file we read.
+    Collected answer;
+    answer.limit = 64 << 10;
+    DavUpload up;
+    up.body = &body;
+    curl_slist* hdr = nullptr;
+    const bool strongTag = !got.etag.empty() && got.etag.rfind("W/", 0) != 0;
+    if (!strongTag && got.lastModified.empty()) {
+        // Nothing to make the PUT conditional on: a change on the server since the GET would be silently
+        // overwritten. The player keeps the turn itself instead.
+        res.status = OrientationWrite::Refused;
+        return res;
+    }
+    if (strongTag) hdr = curl_slist_append(hdr, ("If-Match: " + got.etag).c_str());
+    else if (!got.lastModified.empty()) hdr = curl_slist_append(hdr, ("If-Unmodified-Since: " + got.lastModified).c_str());
+    {
+        std::lock_guard<std::mutex> lk(h->mutex);
+        setup(answer);
+        curl_easy_setopt(h->curl, CURLOPT_UPLOAD, 1L);
+        curl_easy_setopt(h->curl, CURLOPT_READFUNCTION, onDavRead);
+        curl_easy_setopt(h->curl, CURLOPT_READDATA, &up);
+        curl_easy_setopt(h->curl, CURLOPT_SEEKFUNCTION, onDavSeek);
+        curl_easy_setopt(h->curl, CURLOPT_SEEKDATA, &up);
+        curl_easy_setopt(h->curl, CURLOPT_INFILESIZE_LARGE, static_cast<curl_off_t>(body.size()));
+        if (hdr) curl_easy_setopt(h->curl, CURLOPT_HTTPHEADER, hdr);
+        rc = curl_easy_perform(h->curl);
+        curl_easy_getinfo(h->curl, CURLINFO_RESPONSE_CODE, &code);
+    }
+    if (hdr) curl_slist_free_all(hdr);
+    if (!((rc == CURLE_OK || rc == CURLE_WRITE_ERROR) && (code == 200 || code == 201 || code == 204))) {
+        res.status = failure(rc, code);
+        res.size = res.mtime = -1;
+        return res;
+    }
+    // 3. The date the server gave it now (so the player's own record of the file stays right).
+    res.status = OrientationWrite::Written;
+    res.size = static_cast<int64_t>(body.size());
+    res.mtime = -1;
+    Collected head;
+    head.limit = 0;
+    {
+        std::lock_guard<std::mutex> lk(h->mutex);
+        davPrepare(h->curl, u, cred, u.path, head);
+        curl_easy_setopt(h->curl, CURLOPT_NOBODY, 1L);
+        curl_easy_setopt(h->curl, CURLOPT_TIMEOUT, 30L);
+        if (curl_easy_perform(h->curl) == CURLE_OK && !head.lastModified.empty()) {
+            const time_t t = curl_getdate(head.lastModified.c_str(), nullptr);
+            if (t != static_cast<time_t>(-1)) res.mtime = static_cast<int64_t>(t);
+        }
+    }
+    return res;
 }
 
 class DavFile : public RemoteFile {
@@ -1318,6 +1641,43 @@ bool busy() {
     return gWaiting.load() > 0 || nowMs() - gLastReadMs.load(std::memory_order_relaxed) < kIdleAfterMs;
 }
 }  // namespace netplay
+
+std::unique_ptr<EditFs> makeSftpEditFs(const std::string& uri, std::function<bool()> interrupted, EditError& why) {
+    why = EditError::Failed;
+#ifdef PIXELVR_HAVE_LIBSSH
+    RemoteUri u;
+    if (!parseRemoteUri(uri, u) || u.protocol != "sftp" || !u.url.empty()) return nullptr;
+    std::string err;
+    // (The connection the listings use: a login that worked there works here. A dropped one: a new one.)
+    std::shared_ptr<SshConn> conn = cachedConn(u, credentialsFor(u), false, err);
+    if (conn && !ssh_is_connected(conn->session)) conn = cachedConn(u, credentialsFor(u), true, err);
+    if (!conn) {
+        why = isRemoteLoginError(err) ? EditError::Login : EditError::Network;
+        return nullptr;
+    }
+    return std::make_unique<SftpEditFs>(std::move(conn), std::move(interrupted));
+#else
+    (void)uri;
+    (void)interrupted;
+    return nullptr;
+#endif
+}
+
+OrientationWriteResult writeDavJpegOrientation(const std::string& uri, int target, int64_t expectSize,
+                                               int64_t expectMtime, const std::function<bool()>& interrupted) {
+    OrientationWriteResult res;
+    RemoteUri u;
+    if (!parseRemoteUri(uri, u) || !u.url.empty() || u.protocol == "sftp") return res;
+#ifdef PIXELVR_HAVE_CURL
+    return davWriteJpegOrientation(u, target, expectSize, expectMtime, interrupted);
+#else
+    (void)target;
+    (void)expectSize;
+    (void)expectMtime;
+    (void)interrupted;
+    return res;
+#endif
+}
 
 bool remoteDelete(const std::string& uri, bool isDir, std::string& err, const std::atomic<bool>* stop) {
     // No try with a login known to be missing or refused there (as remoteList).

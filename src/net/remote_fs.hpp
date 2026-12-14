@@ -6,6 +6,8 @@
 // davs://host[:port]/path (https). Credentials come from SmbCredentialsManager,
 // matched by protocol, host and port.
 
+#include "util/edit_fs.hpp"
+
 #include <atomic>
 #include <cstdint>
 #include <functional>
@@ -97,6 +99,13 @@ std::unique_ptr<RemoteFile> remoteOpen(const std::string& uri, std::string& err,
 // as deleted; the item itself gone is an error ("it is no longer there"). `isDir` only shapes the
 // WebDAV address (SFTP asks the server what the item is).
 bool remoteDelete(const std::string& uri, bool isDir, std::string& err, const std::atomic<bool>* stop = nullptr);
+
+// Writing a picture's orientation (app/picture_orientation_writer.cpp): a file system for SFTP (null on
+// failure, `why` says why), and the whole WebDAV edit (fetch, change the header, put it back only if
+// the file is unchanged). Blocking: worker thread only.
+std::unique_ptr<EditFs> makeSftpEditFs(const std::string& uri, std::function<bool()> interrupted, EditError& why);
+OrientationWriteResult writeDavJpegOrientation(const std::string& uri, int target, int64_t expectSize,
+                                               int64_t expectMtime, const std::function<bool()>& interrupted);
 
 // Closes the SFTP connections small readers (thumbnails) kept for the next one (remoteOpen smallReads).
 // The thumbnail worker calls it once it has been idle a while, so no SSH session stays open to the server,

@@ -24,6 +24,11 @@ class RemoteFile;
 // playback uses. Null on failure (`err` says why). `smallReads`: see remoteOpen (thumbnails).
 std::unique_ptr<RemoteFile> openRemoteMedia(const std::string& path, std::string& err, bool smallReads = false,
                                             std::function<bool()> cancelled = {});
+class EditFs;
+// A file system for writing on an SMB share (app/picture_orientation_writer.cpp): its own libsmbclient
+// context, the SMB lock taken per call. Null without SMB support, or when the share's login is missing /
+// refused. `interrupted` is asked between pieces of work.
+std::unique_ptr<EditFs> makeSmbEditFs(const std::string& uri, std::function<bool()> interrupted);
 struct RemoteEntry;
 // Lists a network folder (smb:// on its own connection, as above; sftp:// dav(s):// through remoteList),
 // with sizes and dates, under the same login rules. False on failure (`err` says why). For background
