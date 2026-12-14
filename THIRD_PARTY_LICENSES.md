@@ -152,3 +152,28 @@ Vulkan and the Vulkan logo are trademarks of the Khronos Group Inc.
 If the bundled fonts are missing, UI text falls back to fonts available on the host operating system:
 - **Noto Sans:** Licensed under the SIL Open Font License, Version 1.1 (OFL).
 - **DejaVu Sans:** Licensed under the Bitstream Vera Fonts License and Free Software Foundation public domain dedication.
+
+---
+
+## 11. ncnn
+- **Copyright:** (c) 2017 Tencent
+- **License:** BSD 3-Clause License (with bundled third-party notices)
+- **Version:** 20261020
+- **Website:** https://github.com/Tencent/ncnn
+- **License text:** [`third_party/licenses/ncnn-LICENSE.txt`](third_party/licenses/ncnn-LICENSE.txt)
+
+The optional depth feature links ncnn. The upstream license file includes the notices for ncnn's bundled components.
+
+---
+
+## 12. ZipDepth model weights
+- **Copyright:** (c) 2026 Fabio Tosi
+- **License:** MIT License
+- **Version:** ZipDepth v1.0 `zipdepth_base_npu.pth`
+- **Website:** https://github.com/fabiotosi92/ZipDepth
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of the model weights and associated documentation files (the “Software”), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED “AS IS”, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
