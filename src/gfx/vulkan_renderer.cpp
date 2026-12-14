@@ -291,6 +291,10 @@ constexpr float kStripGapY = 0.024f;  // dock top -> strip bottom, and strip top
 // Where the filmstrip's cells are (panel y), when it shows, and how much room above the dock it needs.
 inline float stripCentreY() { return kBarY + kDockHalfH + kStripGapY + 0.5f * VulkanRenderer::kFilmstripCellH; }
 inline float stripRoomY() { return kStripGapY + VulkanRenderer::kFilmstripCellH + kStripGapY; }
+// A picture's turn buttons (screen overlay, model units: the screen is +-1.6 x +-0.9).
+constexpr float kTurnBtnR = 0.085f;
+constexpr float kTurnBtnY = -0.73f;     // lower corners, below the arrows' band (v 0.15 .. 0.85)
+constexpr float kTurnBtnInset = 0.19f;  // from the side edge, as the arrows
 constexpr float kFilmstripReturnR = 0.030f;    // "back to the current one": a round button
 constexpr float kFilmstripReturnGap = 0.014f;  // (right of the strip)
 // The row above the dock that the return hint, a pill's tooltip and the plugin gauge use (their centre
@@ -304,8 +308,8 @@ inline bool is_screen_row_button(int b) {
            cb == Btn::ScreenLayout || cb == Btn::ScreenClose;
 }
 
-// While the dock shows a picture screen's controls the free left pill (where Recenter was) is "Rotate Left";
-// on a video screen's dock it is "Loop".
+// The free left pill (where Recenter was) is "Loop": a video's own repeat, or on a picture screen's dock
+// the slideshow's GIFs & Clips "Play Once / Loop" (the picture's turn buttons are on the screen itself).
 static bool g_pictureDockPills = false;
 static bool g_loopPill = false;
 
@@ -321,7 +325,7 @@ inline CtrlButtonRect get_ctrl_button_rect(int b) {
 
         // Left flank pills: HUB, RECENTER, VOLUME (rows match the right flank)
         case Btn::Files:        return {-0.62f, kBarY + 0.040f, 0.185f, tok::kCtlM};
-        case Btn::Recenter:     // removed (X recenters); the place is kept free (a picture screen's Rotate Left)
+        case Btn::Recenter:     // removed (X recenters); the place is the Loop pill (video or slideshow)
             return {-0.62f, kBarY - 0.044f, (g_pictureDockPills || g_loopPill) ? 0.185f : 0.0f,
                     (g_pictureDockPills || g_loopPill) ? tok::kCtlM : 0.0f};
         case Btn::Volume:       return {-0.62f, kBarY - 0.128f, 0.185f, tok::kCtlM};
@@ -3965,11 +3969,12 @@ void VulkanRenderer::updatePointer() {
     bool anyWeb = false;
     for (int i = 0; i < kMaxVideoSlots; ++i) anyWeb = anyWeb || (webSlots_[i] && !pictureSlots_[i]);
     for (const MusicView& mv : musicViews_) anyWeb = anyWeb || mv.active;  // laser targets too
-    for (const ScreenOverlay& so : screenOverlay_) anyWeb = anyWeb || so.nav;  // episode arrows
+    for (const ScreenOverlay& so : screenOverlay_) anyWeb = anyWeb || so.nav || so.rotate;  // arrows, turn buttons
     musicHoverSlot_ = -1;
     musicHoverId_ = kMusicNone;
     screenNavSlot_ = -1;
     screenNavHover_ = -1;
+    screenRotateHover_ = -1;
     filmstripHoverItem_ = -1;
     filmstripReturnHover_ = false;
     pointerOnFilmstrip_ = false;
@@ -4494,7 +4499,23 @@ void VulkanRenderer::updatePointer() {
                 screenHitV > 0.632f && screenHitV < 0.767f) {
                 screenSkipSlot_ = screenHitSlot;  // the skip pill (drawScreenOverlay: lower right)
             }
-            if (screenOverlay_[screenHitSlot].nav) {
+            if (screenOverlay_[screenHitSlot].rotate) {
+                // A picture's turn buttons in the lower corners (drawScreenOverlay: below the arrows'
+                // band, so the two never overlap). Same geometry as drawn, plus some slack.
+                const ScreenHitInfo& sh = screenHit_[screenHitSlot];
+                const float dispAspect = (sh.valid && sh.halfH > 0.0f) ? sh.halfW / sh.halfH : (16.0f / 9.0f);
+                const float ax = (16.0f / 9.0f) / std::max(dispAspect, 0.05f);
+                screenNavSlot_ = screenHitSlot;
+                const float du = (kTurnBtnR + 0.03f) * ax / 3.2f;
+                const float dv = (kTurnBtnR + 0.03f) / 1.8f;
+                const float vc = 0.5f - kTurnBtnY / 1.8f;
+                const float xs = std::max(1.6f - kTurnBtnInset * ax, (kTurnBtnR + 0.03f) * ax);  // (a very tall picture)
+                for (int side = 0; side < 2; ++side) {
+                    const float uc = 0.5f + (side == 0 ? -1.0f : 1.0f) * xs / 3.2f;
+                    if (std::fabs(screenHitU - uc) <= du && std::fabs(screenHitV - vc) <= dv) screenRotateHover_ = side;
+                }
+            }
+            if (screenOverlay_[screenHitSlot].nav && screenRotateHover_ < 0) {
                 // Episode / picture arrows: where they are DRAWN (drawScreenOverlay), not a fixed
                 // fraction: the circle sits at u = 0.0594*ax from the edge with radius 0.0344*ax, so a
                 // portrait photo's arrow (ax ~ 2-3) is well inside the old u > 0.87 band and clicks on
@@ -5309,17 +5330,23 @@ void VulkanRenderer::renderLayersAfter(XrContext& xr, const XrView* views, uint3
         }
         // Snap to a few sizes so the swapchain is not rebuilt as the viewer sways.
         static const int kSteps[] = {1024, 1536, 2048, 3072, 4096, 6144, 8192};
+        // The title pill, the arrows and the turn buttons are drawn into this image too: on a picture
+        // screen (a small picture, a 700x933 slideshow clip) it gets the step's width (at least 1024,
+        // 1536 for most screens) however small the source, or that UI is as blurry as the clip. (The
+        // copy upscales the content; the compositor would have done the same.) Not for a web page (its
+        // texture is already the page's size: a second resample would soften its text) nor a video.
+        const int kMinUiW = pictureSlots_[slot] ? 1536 : 0;
         int tw = srcW;
         for (int stp : kSteps) {
             if (stp >= wantW) {
-                tw = std::min(stp, srcW);
+                tw = std::max(std::min(stp, srcW), std::min(stp, kMinUiW));
                 break;
             }
         }
         // Hysteresis: a rebuild waits for the GPU, so keep the current size
         // until the wanted size is clearly past a step (10% up, 15% under the
         // step below), not every time the viewer sways across a boundary.
-        if (L.sc.handle != XR_NULL_HANDLE && L.sc.width <= srcW) {
+        if (L.sc.handle != XR_NULL_HANDLE && L.sc.width <= std::max(srcW, kMinUiW)) {
             const int cur = L.sc.width;
             int lower = 0;
             for (int stp : kSteps) {
@@ -5327,6 +5354,10 @@ void VulkanRenderer::renderLayersAfter(XrContext& xr, const XrView* views, uint3
             }
             const int curTh = std::max(2, static_cast<int>(std::lround(static_cast<double>(cur) * srcH / srcW)) & ~1);
             if (curTh == L.sc.height && wantW <= cur + cur / 10 && wantW >= lower - lower * 3 / 20) tw = cur;
+        }
+        // (A tall portrait source is capped at 4096 high: the upscale is for the UI, not more memory.)
+        if (tw > srcW && static_cast<double>(tw) * srcH / srcW > 4096.0) {
+            tw = std::max(srcW, static_cast<int>(4096.0 * srcW / srcH));
         }
         tw &= ~1;
         const int th = std::max(2, static_cast<int>(std::lround(static_cast<double>(tw) * srcH / srcW)) & ~1);
@@ -5859,6 +5890,7 @@ void VulkanRenderer::renderLayersAfter(XrContext& xr, const XrView* views, uint3
         // A little bigger over something it can click on the picture (skip pill, episode arrow, the
         // music view's buttons and rows): hover feedback.
         const bool onTarget = screenSkipSlot_ >= 0 || (screenNavSlot_ >= 0 && screenNavHover_ >= 0) ||
+                              (screenNavSlot_ >= 0 && screenRotateHover_ >= 0) ||
                               (musicHoverId_ != kMusicNone && musicHoverId_ != kMusicList);
         const float hoverGrow = onTarget ? 1.3f : 1.0f;
         cl.width = 0.08f * shrink * farGrow * hoverGrow;
@@ -6094,16 +6126,18 @@ int VulkanRenderer::screenOverlayKey(int slot) const {
     // 0 = nothing on top of the picture; otherwise changes whenever the overlay looks different.
     const int alphaStep = static_cast<int>(screenTitleAlpha(slot) * 20.0f + 0.5f);
     const bool arrows = screenOverlay_[slot].nav && screenNavSlot_ == slot;
+    const bool turns = screenOverlay_[slot].rotate && screenNavSlot_ == slot;
     const std::string& skip = screenOverlay_[slot].skip;
     const std::string& subs = screenOverlay_[slot].subs;
     const uint64_t pic = subPictures_[slot].id;
-    if (alphaStep == 0 && !arrows && skip.empty() && subs.empty() && pic == 0) return 0;
-    const int hover = arrows ? (screenNavHover_ + 2) : 0;  // 1 = arrows, no hover; 2/3 = hovered side
+    if (alphaStep == 0 && !arrows && !turns && skip.empty() && subs.empty() && pic == 0) return 0;
+    const int hover = (arrows ? (screenNavHover_ + 2) : 0) +  // 1 = arrows, no hover; 2/3 = hovered side
+                      (turns ? 4 * (screenRotateHover_ + 2) : 0);  // (the turn buttons likewise)
     const int skipKey = skip.empty() ? 0 : static_cast<int>(skip.size()) * 2 + (screenSkipSlot_ == slot ? 1 : 0);
     std::size_t h = std::hash<std::string>{}(screenOverlay_[slot].title);
     h = h * 1000003u + std::hash<std::string>{}(subs);
     h = h * 1000003u + static_cast<std::size_t>(pic);
-    h = h * 1000003u + static_cast<std::size_t>(alphaStep + 32 * hover + 4096 * skipKey);
+    h = h * 1000003u + static_cast<std::size_t>(alphaStep + 32 * hover + 65536 * skipKey);
     h = h * 1000003u + (screenOverlay_[slot].warn ? 1u : 0u) + (skip.empty() ? 0u : 2u * std::hash<std::string>{}(skipTag_));
     return 1 + static_cast<int>(h & 0x3FFFFFFF);
 }
@@ -6488,6 +6522,25 @@ void VulkanRenderer::drawScreenOverlay(int slot, float ax, const math::Mat4& ort
         }
         drawCopyText(screenOverlay_[slot].skip, skipTag_.empty() ? cx : cx + 0.070f, cy, 0.082f, 0.60f, white, ax, ortho,
                      glyphCursor);
+    }
+    // A picture's turn buttons in the lower corners while the laser is on this screen (they were the
+    // dock's "Rotate Left / Right" pills: that place is the slideshow's Loop and the volume now).
+    if (screenOverlay_[slot].rotate && screenNavSlot_ == slot) {
+        for (int side = 0; side < 2; ++side) {
+            const bool hov = screenRotateHover_ == side;
+            // (A very tall picture: the two stay apart instead of crossing over.)
+            const float xs = std::max(1.6f - kTurnBtnInset * ax, (kTurnBtnR + 0.03f) * ax);
+            const float x = (side == 0 ? -1.0f : 1.0f) * xs / ax;
+            const float r = hov ? kTurnBtnR * 1.12f : kTurnBtnR;
+            const float* bgC = hov ? uitok::kGlassCardHover.data() : uitok::kBadgeBg.data();
+            const float bg[4] = {bgC[0], bgC[1], bgC[2], hov ? 0.86f : 0.62f};
+            const float rim[4] = {hov ? ac[0] : 1.0f, hov ? ac[1] : 1.0f, hov ? ac[2] : 1.0f, hov ? 1.0f : 0.30f};
+            shape(x, kTurnBtnY, r, r, UiShape::RoundedBox, bg, 1.0f, hov ? 0.07f : 0.04f, rim);
+            const float icon[4] = {1.0f, 1.0f, 1.0f, hov ? 1.0f : 0.85f};
+            const float none[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            shape(x, kTurnBtnY, r * 0.55f, r * 0.55f, side == 0 ? UiShape::RotateCcw : UiShape::RotateCw, icon, 0.0f,
+                  0.0f, none);
+        }
     }
     // Previous / next episode arrows at the edges while the laser is on this screen.
     if (screenOverlay_[slot].nav && screenNavSlot_ == slot) {
@@ -8252,10 +8305,10 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                     drawGlow(vpPanel, r.cx, r.cy, r.hw, r.hh, tok::kGlowSpread, hoverGlow);
                 }
                 // Loop on: an accent rim, so it reads at a glance that the video will repeat.
-                const bool loopLit = cb == CtrlButton::Recenter && !pictureDock_.active && loopPillOn_;
+                const bool loopLit = cb == CtrlButton::Recenter && loopPillOn_;
                 drawBox(vpPanel, r.cx, r.cy, r.hw, r.hh, bg, tok::kRadiusPill, loopLit ? tok::kBorderStrong : borderM,
                         loopLit ? btnBorderHover : border);
-                const bool picPill = pictureDock_.active && cb != CtrlButton::Files;  // "Rotate ..." (text pass)
+                const bool picPill = false;  // (a picture screen's pills are Loop and the volume, as a video's)
                 UiShape iconShape = (cb == CtrlButton::Recenter) ? UiShape::Recenter : UiShape::Files;
                 if (cb == CtrlButton::Volume && !picPill) {
                     iconShape = volumeMuted_ ? UiShape::SpeakerMuted : UiShape::Speaker;
@@ -8549,9 +8602,15 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
             const bool timeTip = pointerOnTimeToggle_ && transportLive_ == 0 && transportDuration_ > 0.0;
             if (timeTip) dockTip = timeShowRemaining_ ? "Show total time" : "Show time left";
             else if (pointerButton_ >= 0) dockTip = dockTooltip(pointerButton_);
+            // The filmstrip's round button (it is not a dock button: its own text and place).
+            const bool retTip = !timeTip && pointerButton_ < 0 && filmstripReturnHover_ && filmstrip_.showReturn;
+            if (retTip) dockTip = pictureDock_.active ? "Back to the current picture" : "Back to the current video";
             if (!dockTip.empty()) {
                 const CtrlButtonRect rT = timeTip ? CtrlButtonRect{0.70f, kBarY + 0.150f, 0.115f, 0.040f}
-                                                  : get_ctrl_button_rect(pointerButton_);
+                                          : retTip ? CtrlButtonRect{filmstrip_.halfW + kFilmstripReturnGap +
+                                                                        kFilmstripReturnR,
+                                                                    stripCentreY(), kFilmstripReturnR, kFilmstripReturnR}
+                                                   : get_ctrl_button_rect(pointerButton_);
                 if (textReady_) {
                     dockTipHw = std::max(0.052f, 0.5f * measureString(scSecondary, dockTip) + 0.034f);
                 }
@@ -8683,12 +8742,8 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                     // A clip's timeline fills the groove: only "3 / 12" stays, left of the elapsed time.
                     drawFit(innerL, trackY, 0.12f, pillSc, textSecondaryCol, pictureDock_.counter);
                 }
-                const CtrlButtonRect rRl = get_ctrl_button_rect(static_cast<int>(CtrlButton::Recenter));
-                const CtrlButtonRect rRr = get_ctrl_button_rect(static_cast<int>(CtrlButton::Volume));
-                drawFitCentered(rRl.cx, rRl.cy, rRl.hw * 1.7f, pillSc, themeTextCol, "Rotate Left");
-                drawFitCentered(rRr.cx, rRr.cy, rRr.hw * 1.7f, pillSc, themeTextCol, "Rotate Right");
             }
-            if (!picDock && g_loopPill) {
+            if (g_loopPill) {
                 const CtrlButtonRect rL = get_ctrl_button_rect(static_cast<int>(CtrlButton::Recenter));
                 drawFitCentered(rL.cx, rL.cy, rL.hw * 1.7f, pillSc, themeTextCol, loopPillOn_ ? "Loop: On" : "Loop: Off");
             }
@@ -13357,7 +13412,7 @@ bool VulkanRenderer::createVideoResources(VideoSlot& v, int width, int height) {
     }
 
     // Staging holds the luma plane (w*h) followed by the chroma plane (w*h/2).
-    v.stagingSize = static_cast<VkDeviceSize>(width) * height * 3 / 2;
+    v.stagingSize = static_cast<VkDeviceSize>(width) * height * 3 / 2 + 8;  // (+ the chroma plane's alignment)
     VkBufferCreateInfo bufInfo{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     bufInfo.size = v.stagingSize;
     bufInfo.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
@@ -15431,9 +15486,20 @@ void VulkanRenderer::updateVideoTexture(int width, int height, const uint8_t* y,
 
     const std::size_t lumaBytes = static_cast<std::size_t>(width) * height;
     const std::size_t chromaBytes = static_cast<std::size_t>(width) * (height / 2);
+    // The chroma image is (w/2) x (h/2) R8G8: (w/2)*2 bytes a row, its start a multiple of 4. An odd
+    // width's frame rows are w bytes (one more), so they are repacked; else its colours shear.
+    const std::size_t chromaOff = (lumaBytes + 3) & ~static_cast<std::size_t>(3);
     auto* dst = static_cast<uint8_t*>(v.stagingMapped);
     std::memcpy(dst, y, lumaBytes);
-    std::memcpy(dst + lumaBytes, uv, chromaBytes);
+    if ((width & 1) == 0) {
+        std::memcpy(dst + chromaOff, uv, chromaBytes);
+    } else {
+        const std::size_t rowOut = static_cast<std::size_t>(width / 2) * 2;
+        for (int row = 0; row < height / 2; ++row) {
+            std::memcpy(dst + chromaOff + static_cast<std::size_t>(row) * rowOut,
+                        uv + static_cast<std::size_t>(row) * width, rowOut);
+        }
+    }
 
     vkResetCommandBuffer(uploadCmd_, 0);
     VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
@@ -15552,7 +15618,7 @@ void VulkanRenderer::updateVideoTexture(int width, int height, const uint8_t* y,
 
     upload_plane(v.lumaImage, width, height, v.lumaMipLevels, 0);
     upload_plane(v.chromaImage, width / 2, height / 2, v.chromaMipLevels,
-                 static_cast<VkDeviceSize>(lumaBytes));
+                 static_cast<VkDeviceSize>(chromaOff));
     gpuTimerEnd(uploadCmd_, tsUpload);
 
     vkEndCommandBuffer(uploadCmd_);
@@ -15599,8 +15665,10 @@ std::string VulkanRenderer::dockTooltip(int button) const {
             case CtrlButton::Stop: return "Close picture";
             case CtrlButton::HideHud: return "Hide UI";
             case CtrlButton::PlayPause: return transportPaused_ ? "Start slideshow" : "Pause slideshow";
-            case CtrlButton::Recenter: return "Turn 90 degrees left";
-            case CtrlButton::Volume: return "Turn 90 degrees right";
+            case CtrlButton::Recenter:
+                return loopPillOn_ ? "Clips & GIFs repeat until the slideshow moves on"
+                                   : "Clips & GIFs play once, then the slideshow moves on";
+            case CtrlButton::Volume: break;  // (a clip's sound: the volume, as on a video)
             default: return std::string();
         }
     }
@@ -15625,6 +15693,11 @@ std::string VulkanRenderer::dockTooltip(int button) const {
 bool VulkanRenderer::dockTipAbove() const {
     if (is_screen_row_button(pointerButton_) && screenControlsVisible_) return false;  // a row tip: in the dock
     if (pointerOnTimeToggle_ && transportLive_ == 0 && transportDuration_ > 0.0) return true;
+    // The filmstrip's "back to the current one" button: its tip goes in the row above the strip.
+    if (pointerButton_ < 0 && filmstripReturnHover_ && filmstrip_.showReturn && filmstrip_.active &&
+        !filmstrip_.items.empty()) {
+        return true;
+    }
     if (pointerButton_ < 0 || dockTooltip(pointerButton_).empty()) return false;
     const CtrlButtonRect r = get_ctrl_button_rect(pointerButton_);
     return r.hw > r.hh * 1.5f;  // pills; round buttons have theirs right above themselves, inside the dock

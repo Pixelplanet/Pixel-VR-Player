@@ -588,6 +588,15 @@ void App::pictureCycleInterval() {
     renderer_.setScreenTitle(selectedScreen_, buf, 2.0f);
 }
 
+void App::pictureToggleLoop() {
+    settings_.setSlideshowGifLoop(!settings_.slideshowGifLoop());
+    for (int s = 0; s < VulkanRenderer::kMaxVideoSlots; ++s) {
+        if (screens_[s].picture) pictureApplySettings(s);
+    }
+    renderer_.setScreenTitle(selectedScreen_,
+                             settings_.slideshowGifLoop() ? "Clips & GIFs: loop" : "Clips & GIFs: play once", 2.0f);
+}
+
 void App::updatePictures(float dt) {
 #ifdef PIXELVR_HAVE_MEDIA
     // A clip open that was cancelled (a step or a close while the engine was in a network call) is

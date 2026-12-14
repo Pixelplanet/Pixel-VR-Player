@@ -937,6 +937,8 @@ public:
         UpArrow = 42,       // arrow up: an update is available
         HueStrip = 43,      // colour picker: rounded box filled with all hues, top to bottom
         SatValSquare = 44,  // colour picker: rounded box, saturation left to right, brightness bottom to top
+        RotateCw = 45,      // turn a picture clockwise (open ring with an arrow head)
+        RotateCcw = 46,     // ... anticlockwise
         GlassPanel = 25, // rounded box with bevel + eye-dependent reflection sheen
     };
 
@@ -1034,6 +1036,16 @@ public:
     }
     void setScreenNav(int slot, bool on) {
         if (slot >= 0 && slot < kMaxVideoSlots) screenOverlay_[slot].nav = on;
+    }
+    void setScreenRotate(int slot, bool on) {
+        if (slot >= 0 && slot < kMaxVideoSlots) screenOverlay_[slot].rotate = on;
+    }
+    // The laser is on a picture's turn button: side 0 = anticlockwise (lower left), 1 = clockwise.
+    bool screenRotateHit(int& slot, int& side) const {
+        if (screenNavSlot_ < 0 || screenRotateHover_ < 0) return false;
+        slot = screenNavSlot_;
+        side = screenRotateHover_;
+        return true;
     }
     // Subtitle lines for a flat screen ('\n' between lines), drawn at the bottom of the picture.
     // A picture subtitle (Blu-ray / DVD) for that screen, placed on the subtitle track's canvas;
@@ -1646,6 +1658,7 @@ private:
         std::string title;
         std::chrono::steady_clock::time_point shownAt{}, until{};
         bool nav = false;  // an episode: previous / next arrows while the laser is on it
+        bool rotate = false;  // a picture: turn buttons in the lower corners while the laser is on it
         std::string skip;  // "Skip Intro" / "Skip Credits" pill at the lower right (empty: none)
         std::string subs;  // subtitle lines
         bool warn = false;  // the title is a problem (amber rim), not a plain title
@@ -1666,6 +1679,7 @@ private:
     ScreenOverlay screenOverlay_[kMaxVideoSlots];
     int screenNavSlot_ = -1;   // the episode screen the laser is on
     int screenNavHover_ = -1;  // 0 = previous arrow, 1 = next arrow
+    int screenRotateHover_ = -1;  // 0 = turn left button, 1 = turn right button (on screenNavSlot_)
     float screenTitleAlpha(int slot) const;
     int screenOverlayKey(int slot) const;
     void drawCopyText(const std::string& utf8, float cx, float cy, float h, float maxW, const float color[4], float ax,

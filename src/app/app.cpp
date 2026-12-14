@@ -6360,6 +6360,9 @@ int App::run() {
                 const ScreenState& es = screens_[s];
                 renderer_.setScreenNav(s, (es.open && es.webSuspended && es.plexEpisode && !es.plexAwaitingNext) ||
                                               (es.open && es.picture && es.show.count() > 1));
+                // A still picture's turn buttons (lower corners); a clip cannot be turned.
+                // (Also while a turn runs: a quick second press lands on the button, never on the screen.)
+                renderer_.setScreenRotate(s, es.open && es.picture && !es.picClip && (es.picLoaded || es.picJob));
                 renderer_.setScreenSkip(s, skipPillLabel(s));
                 // (A flat screen carries its subtitle in its picture; 360 / 180 floats it below the view centre.)
                 std::string subs;
@@ -6477,7 +6480,10 @@ int App::run() {
             }
             if (in.select) {
                 int ns = -1, side = -1;
-                if (renderer_.screenNavHit(ns, side) && screens_[ns].picture) {
+                if (renderer_.screenRotateHit(ns, side) && screens_[ns].picture) {
+                    pictureTurn(ns, side == 0 ? -1 : 1);  // a turn button in the picture's lower corner
+                    in.select = in.togglePlay = false;
+                } else if (renderer_.screenNavHit(ns, side) && screens_[ns].picture) {
                     pictureStep(ns, side == 0 ? -1 : 1);  // the arrow on the picture's edge
                     in.select = in.togglePlay = false;
                 } else if (renderer_.screenNavHit(ns, side) && screens_[ns].webSuspended && screens_[ns].plexEpisode &&
@@ -7191,12 +7197,14 @@ int App::run() {
             // Live settings + place the screen in front on first head tracking.
             renderer_.setSwapEyes(settings_.swapEyes());
             {
-                // The dock's Loop pill: for the selected screen while it shows a video (not a picture,
-                // a web page or music; nothing read from an engine whose open is still running).
+                // The dock's Loop pill: for the selected screen while it shows a video (not a web page or
+                // music; nothing read from an engine whose open is still running), and on a picture screen
+                // the slideshow's GIFs & Clips "Play Once / Loop".
                 const ScreenState& ls = cur();
                 const bool video = ls.open && !ls.opening && !ls.openAbandoned && !ls.web && !ls.picture &&
                                    !ls.engine.audioOnly();
-                renderer_.setLoopPill(video, ls.loop);
+                const bool pic = ls.open && ls.picture;
+                renderer_.setLoopPill(video || pic, pic ? settings_.slideshowGifLoop() : ls.loop);
             }
             renderer_.setSoftHighlights(settings_.softHighlights());
             updateStereoShift();
@@ -9574,9 +9582,7 @@ int App::run() {
                         if (openScreenCount() == 0) browser_.open();  // large file selection
 #endif
                     } else if (cur().picture && cb == VulkanRenderer::CtrlButton::Recenter) {
-                        pictureTurn(selectedScreen_, -1);  // "Rotate Left" (the pill that was Recenter)
-                    } else if (cur().picture && cb == VulkanRenderer::CtrlButton::Volume) {
-                        pictureTurn(selectedScreen_, 1);  // "Rotate Right"
+                        pictureToggleLoop();  // "Loop": GIFs & Clips play once / loop (the turn buttons are on the screen)
                     } else if (cur().picture && cb == VulkanRenderer::CtrlButton::AudioToggle) {
                         pictureCycleInterval();  // "Every 5 s": 3 -> 5 -> 10 -> 20 -> 3
                     } else if (cur().picture && cb == VulkanRenderer::CtrlButton::FormatToggle) {

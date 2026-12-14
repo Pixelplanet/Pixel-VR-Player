@@ -504,7 +504,7 @@ void SettingsMenu::refresh() {
                   Action::CycleSlideshowInterval);
         rows_.back().note = "Time each picture stays on screen while a slideshow is playing.";
         segmented("GIFs & Clips", {"Play Once", "Loop"}, slideshowGifLoop_ ? 1 : 0, Action::CycleSlideshowGif);
-        rows_.back().note = "In a running slideshow: move on after one full play of a GIF or a .webm clip, or loop it until the slideshow interval has passed. A paused slideshow keeps both playing (a clip silently) but never advances.";
+        rows_.back().note = "In a running slideshow: move on after one full play of a GIF or a .webm clip, or loop it until the slideshow interval has passed. A paused slideshow never advances: a GIF keeps playing, a clip pauses with it. Also on the dock's Loop pill.";
     } else if (section_ == 2) {
         title_ = "Settings > Playback & Tracks";
         Row v{"Video Track",
@@ -1728,6 +1728,13 @@ void SettingsMenu::setSlideshowIntervalSec(int sec) {
     if (idx == slideshowIntervalIdx_) return;
     slideshowIntervalIdx_ = idx;
     saveConfig();
+}
+
+void SettingsMenu::setSlideshowGifLoop(bool on) {
+    if (on == slideshowGifLoop_) return;
+    slideshowGifLoop_ = on;
+    saveConfig();
+    if (isOpen()) refresh();  // (the settings page, if it is showing, follows the dock's pill)
 }
 
 std::string SettingsMenu::audioLanguage() const {

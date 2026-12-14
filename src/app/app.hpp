@@ -864,6 +864,7 @@ private:
     void pictureFailed(int slot, const PictureJob& job);
     void pictureDock(int slot, bool selected);    // dock texts for the selected picture screen
     void pictureCycleInterval();
+    void pictureToggleLoop();  // the dock's Loop pill: GIFs & Clips play once / loop (the setting)
     void pictureApplySettings(int slot);
 #ifdef PIXELVR_HAVE_MEDIA
     // A .webm slide in a picture slideshow (app_picture.cpp): opened and played on the screen's video

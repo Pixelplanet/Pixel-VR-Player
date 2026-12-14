@@ -338,6 +338,13 @@ void main() {
         float c2 = sdSegment(p, vec2(0.0, -0.02), vec2(0.36, 0.30)) - kStroke;
         float bar = sdRoundedBox(p - vec2(0.0, -0.36), vec2(0.42, 0.065), 0.05);
         d = min(min(c1, c2), bar);
+    } else if (shape == 45 || shape == 46) {
+        // Shapes 45 / 46: turn clockwise / anticlockwise (an open ring, its arrow head at the gap)
+        vec2 q = (shape == 46) ? vec2(-p.x, p.y) : p;
+        float ring = abs(length(q) - 0.46) - kStroke;
+        float wedge = sdTriangle(q, vec2(0.0, 0.0), vec2(1.0, 0.0), vec2(0.64, 0.77));  // 0..50 degrees open
+        float head = sdTriangle(q, vec2(0.40, 0.23), vec2(0.33, 0.62), vec2(0.10, 0.20)) - 0.02;
+        d = min(max(ring, -wedge), head);
     } else if (shape == 42) {
         // Shape 42: Update available (an arrow pointing up)
         float shaft = sdRoundedBox(p - vec2(0.0, -0.16), vec2(0.10, 0.40), 0.05);

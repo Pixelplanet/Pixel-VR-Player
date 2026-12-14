@@ -61,10 +61,10 @@ When the selected screen is a picture screen (`renderer_.setPictureDock(...)`), 
 |  |   Main Menu   |       +----------------------------+       |    2D Flat    |  |
 |  +---------------+       |           ( || )           |       +---------------+  |
 |  +---------------+       |  ( [] )  ( |< )  ( >| ) (v)|       +---------------+  |
-|  |  Rotate Left  |       |   Stop    Prev    Next Hide|       |   Every 5 s   |  |
+|  |   Loop: Off   |       |   Stop    Prev    Next Hide|       |   Every 5 s   |  |
 |  +---------------+       +----------------------------+       +---------------+  |
 |  +---------------+                                            +---------------+  |
-|  | Rotate Right  |                                            |  Curve: Flat  |  |
+|  | (spk) Volume  |                                            |  Curve: Flat  |  |
 |  +---------------+                                            +---------------+  |
 | - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -|
 |  [ Screen 1 ]             (Vol)   (Lock)   (123)   (Grid)   ( X )   [multi-only] |
@@ -113,8 +113,9 @@ UI layer's window grows upward over the strip.
 | Centre far-left | `Stop` | Stop square, tooltip `"Close"` | Close picture screen (and return to file browser if last screen) |
 | Centre far-right | `HideHud` | Chevron down, tooltip `"Hide UI"` | Hide floating dock |
 | Left row 1 | `Files` | `"Main Menu"` | Open/toggle File Browser hub |
-| Left row 2 | `RotateLeft` | `"Rotate Left"` + CCW icon | Rotate current picture 90° counter-clockwise (saved for this file for the session) |
-| Left row 3 | `RotateRight` | `"Rotate Right"` + CW icon | Rotate current picture 90° clockwise (saved for this file for the session) |
+| Left row 2 | `Recenter` slot | `"Loop: Off"` / `"Loop: On"` (accent rim when on) | GIFs & Clips: play once, or loop until the slideshow interval has passed (the setting, saved) |
+| Left row 3 | `Volume` | speaker + level bar | The screen's volume / mute (a clip's sound), as on a video |
+| Picture, lower corners | turn buttons | Rotate icons, while the laser is on the picture | Turn the current picture 90° anticlockwise (left) / clockwise (right), saved for the file for the session; not on a clip |
 | Right row 1 | `FormatToggle` | `"2D Flat"` (disabled) | Not active yet: pictures always show flat (see 8) |
 | Right row 2 | `AudioToggle` | `"Every 3 s"` / `"Every 5 s"` / `"Every 10 s"` / `"Every 20 s"` | Cycle slideshow interval (`3 → 5 → 10 → 20 s`) and persist setting |
 | Right row 3 | `ScreenToggle` | `"Curve: …"` (flat) / `"Reset Horizon"` (180°/360°) | Cycle screen curvature (flat) or reset horizon tilt & yaw (sphere) |
@@ -343,9 +344,8 @@ engine's end with `onClipEnded()`:
 (applied by the frame loop): a muted screen stays silent, and multi-screen `Audio follow` mutes the
 screens that are not selected. Nothing is heard while the slideshow is **paused** (a clip then animates
 silently, like the GIF it stands in for) or before a clip's first frame is on screen: sound only comes
-with a running slideshow, i.e. after the user pressed Play. The picture dock has no volume pill of its
-own (that place is "Rotate Right"), so a picture screen's sound is controlled by `Audio follow`, by the
-mute action if it is bound, or by the system volume. A clip that is skipped or fails makes no sound.
+with a running slideshow, i.e. after the user pressed Play. The picture dock's volume pill (below
+Loop) sets the screen's volume and mute, as on a video; `Audio follow` applies too. A clip that is skipped or fails makes no sound.
 
 **Headset removed.** With *Settings › Display & Cinema › Pause When Headset Is Removed* on (the
 default), a playing clip pauses with its sound (the screen keeps the frame) and the slideshow's advance
@@ -568,6 +568,22 @@ reaches down only to the dock's screen row.
   folder's strip still reads as a position.
 - **The `12 / 48` counter stays** in the dock's top groove (section 3.1); the strip is an addition, not
   a replacement.
+
+### 10.3a Dock pills and the turn buttons (2026-12-14)
+
+- The dock's left pill on a picture screen is **Loop** ("Loop: On / Off", accent rim when on), the same
+  place and look as a video's Loop. It is the GIFs & Clips setting (Play Once / Loop, also in Settings ›
+  Files & Web): with it on, a GIF or clip in a running slideshow repeats until the interval has passed;
+  off, the slideshow moves on after one play. The pill below it is the screen's **volume** (a clip's
+  sound), as on a video.
+- **Turn left / right** moved from those pills onto the picture itself: two round buttons in its lower
+  corners (Rotate icons), shown like the prev / next arrows while the laser is on the screen, only for a
+  still picture (a clip cannot be turned).
+- The filmstrip's round "back to the current one" button has a tooltip ("Back to the current picture" /
+  "... video") in the row above the strip.
+- The UI drawn on a screen (title pill, arrows, turn buttons, badge) is part of the screen's own image:
+  that image is now at least 1536 texels wide (capped 4096 high), so on a small clip (700x933) or picture
+  that UI stays sharp instead of being as blurry as the clip.
 
 ### 10.4 Making it measurable: the `PERF:` lines
 

@@ -966,6 +966,7 @@ struct MediaEngine::Impl {
     AVFormatContext* format = nullptr;
     AVCodecContext* codec = nullptr;
     SwsContext* sws = nullptr;
+    std::vector<uint8_t> uvPad;  // (decode thread) an odd-sized frame's padded NV12 chroma plane
     AVIOContext* avio = nullptr;
     std::unique_ptr<VaultAvio> vaultIo;  // encrypted vault file (decrypting reader)
     ReadAhead remoteReader;
@@ -2223,10 +2224,24 @@ void MediaEngine::Impl::decodeLoop() {
                     PIXELVR_LOG_ERROR("MediaEngine: sws_getCachedContext failed");
                     return;
                 }
-                uint8_t* dstData[4] = {y.data(), uv.data(), nullptr, nullptr};
-                int dstLinesize[4] = {w, w, 0, 0};
+                // NV12's chroma plane of an odd-sized frame is (w + 1) & ~1 bytes wide and (h + 1) / 2
+                // rows tall: more than the tight w x h/2 frame keeps. libswscale writes all of it, so an
+                // odd size (e.g. a 700x933 slideshow clip) is converted into a padded plane and repacked;
+                // writing it straight into uv ran past its end and corrupted the heap.
+                const int uvLs = (w + 1) & ~1;
+                const int uvRows = (h + 1) / 2;
+                const bool padded = uvLs != w || uvRows != h / 2;
+                if (padded) uvPad.resize(static_cast<std::size_t>(uvLs) * uvRows);
+                uint8_t* dstData[4] = {y.data(), padded ? uvPad.data() : uv.data(), nullptr, nullptr};
+                int dstLinesize[4] = {w, padded ? uvLs : w, 0, 0};
                 sws_scale(sws, frame->data, frame->linesize, 0, h, dstData,
                           dstLinesize);
+                if (padded) {
+                    for (int row = 0; row < h / 2; ++row) {
+                        std::memcpy(uv.data() + static_cast<std::size_t>(row) * w,
+                                    uvPad.data() + static_cast<std::size_t>(row) * uvLs, static_cast<std::size_t>(w));
+                    }
+                }
             }
         }
 

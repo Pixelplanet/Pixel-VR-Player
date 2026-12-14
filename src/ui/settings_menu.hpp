@@ -435,6 +435,7 @@ public:
     int slideshowIntervalSec() const;
     void setSlideshowIntervalSec(int sec);
     bool slideshowGifLoop() const { return slideshowGifLoop_; }
+    void setSlideshowGifLoop(bool on);  // (the dock's Loop pill on a picture screen; saved)
     std::string subtitleLanguage() const;
 
     void loadConfig();

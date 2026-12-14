@@ -958,6 +958,47 @@ static void testWebClips() {
         }
         e.close();
     }
+    // An odd-sized clip (a 700x933 one crashed the player: libswscale wrote NV12's (h + 1) / 2 chroma rows
+    // and the odd width's padded row into the tight w x h/2 buffer, corrupting the heap).
+    {
+        const std::string name = "odd 701x933.webm";
+        const std::string out = d + "/" + name;
+        std::error_code ce;
+        if (!run("cd " + d + " && ffmpeg -y -v error -f lavfi -i testsrc=size=701x933:rate=25 -t 3 -pix_fmt yuv420p -c:v libvpx-vp9 "
+                 "-b:v 300k -deadline realtime -cpu-used 8 '" + name + "'") ||
+            !fs::exists(out) || fs::file_size(out, ce) == 0) {
+            skip("webm: could not encode an odd-sized clip");
+        } else {
+            MediaEngine e;
+            e.setMuted(true);
+            e.setSoftwareDecodeUpTo(kClipSoftwareDecodePixels);
+            if (!e.open(out)) {
+                check(false, "an odd-sized clip opens (" + e.lastError() + ")");
+            } else {
+                e.setPaused(false);
+                VideoFrame f;
+                int frames = 0;
+                bool sizesOk = true;
+                const auto t0 = std::chrono::steady_clock::now();
+                while (std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() < 15.0 &&
+                       frames < 60) {
+                    if (e.latestFrame(f)) {
+                        ++frames;
+                        if (frames == 1) {
+                            std::printf("  odd clip frame: %dx%d y=%zu uv=%zu\n", f.width, f.height, f.y.size(),
+                                        f.uv.size());
+                        }
+                        sizesOk = sizesOk && f.width == 701 && f.height == 933 && f.y.size() == 701u * 933u &&
+                                  f.uv.size() == 701u * (933u / 2u);
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                }
+                check(frames >= 30 && sizesOk, "an odd-sized clip (701x933) decodes in software without overrunning "
+                                               "its frame (" + std::to_string(frames) + " frames)");
+                e.close();
+            }
+        }
+    }
 }
 
 // ===========================================================================================================
