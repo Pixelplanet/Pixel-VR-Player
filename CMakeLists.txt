@@ -144,6 +144,7 @@ add_library(pixelvr_core STATIC
     src/app/vault_manager.cpp
     src/app/playback_memory.cpp
     src/app/picture_orientation_writer.cpp
+    src/app/picture_orientation.cpp
     src/app/subtitle_pick.cpp
     src/app/browser_host.cpp
     src/plugins/plugin_host.cpp

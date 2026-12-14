@@ -26,6 +26,7 @@
 #include "app/filmstrip.hpp"
 #include "app/folder_media.hpp"
 #include "app/picture_job.hpp"
+#include "app/picture_orientation.hpp"
 #include "app/slideshow.hpp"
 #include "plugins/plugin_host.hpp"
 #include "plugins/plugin_repo.hpp"
@@ -481,6 +482,9 @@ private:
     std::chrono::steady_clock::time_point hubNoticeSince_{};
     void updateNoticeToast(std::chrono::steady_clock::time_point now);
 
+    // The turns the user made to pictures, kept for good (app/picture_orientation.hpp). Declared before the
+    // thumbnail cache, whose workers ask it: the cache goes first.
+    PictureOrientationService orientation_;
 #ifdef PIXELVR_HAVE_FREETYPE
     Browser browser_;
     ThumbnailCache thumbnailCache_;
@@ -639,6 +643,7 @@ private:
         bool picFirst = true;                     // nothing has been shown on this screen yet
         std::chrono::steady_clock::time_point picShownAt{};
         float picAspect = 16.0f / 9.0f;
+        int picFileExif = 1;                      // what the picture's file itself reads as (a written turn is then the file's)
 #ifdef PIXELVR_HAVE_MEDIA
         // A .webm clip in the slideshow plays on its own MediaEngine (app_picture.cpp, docs/PICTURE_VIEWER.md
         // 6.4): the screen shows video while it plays, the dock stays the picture's.
@@ -885,7 +890,14 @@ private:
     MediaEngine* clipTimelineEngine(int slot);
 #endif
     void pictureForgetPrivate();                  // vault locked: no vault name or turn stays
-    std::unordered_map<std::string, int> pictureTurns_;  // quarter turns by file, this session only
+    void pictureOrientationUpdate();              // every frame: the vault store, finished writes of a turn
+    // A picture on a share as the browser (or Play Folder) listed it: size and date, which key its thumbnail
+    // and its remembered turn. False when it is not listed (a local file: the worker looks).
+    bool pictureListedStamp(const std::string& path, long long& size, long long& mtime) const;
+    // The remembered turn of a picture, with the listed size and date where it has them (0 = none).
+    int pictureRememberedOrientation(const std::string& path);
+    // A picture's turn changed (turned, written into the file, dropped): its thumbnails are made again.
+    void pictureOrientationChanged(const std::string& path);
     void updateStalls(std::chrono::steady_clock::time_point now);  // "Buffering..." on a stalled stream
     bool webStickLatched_ = false;
     std::chrono::steady_clock::time_point webStickUntil_{};

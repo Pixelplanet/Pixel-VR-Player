@@ -3306,6 +3306,7 @@ void App::scrubShareTraces(const SmbShare& s) {
     // bookmarks (kept now, but in memory only), the SFTP host key in known_hosts.
     auto priv = [](const std::string& p) { return isRemotePath(p) && SmbCredentialsManager::isVaultShareUri(p); };
     playbackMemory_.forgetIf(priv);
+    orientation_.forgetIf(priv);
     playbackMemory_.save();
     letterboxDetector_.forgetIf(priv);
 #ifdef PIXELVR_HAVE_FREETYPE
@@ -6108,6 +6109,7 @@ void App::drainFileOps() {
             thumbnailCache_.forgetUnder(m.from);
             if (res.intoPrivate && !res.relocated) {
                 playbackMemory_.forgetUnder(m.from);
+                orientation_.forgetIf([&](const std::string& p) { return pathIsUnder(p, m.from); });
                 letterboxDetector_.forgetUnder(m.from);
                 browser_.dropBookmarksUnder(m.from);
                 // The download folder went with it: downloads must not recreate it in plain.
@@ -6118,6 +6120,7 @@ void App::drainFileOps() {
                 }
             } else {
                 browser_.retargetBookmarks(m.from, m.to);
+                orientation_.retarget(m.from, m.to);  // (a turned picture keeps its turn when it moves)
             }
         }
         if (!res.moved.empty()) playbackMemory_.save();
@@ -6254,6 +6257,13 @@ int App::run() {
     // close or a driver ioctl that no other thread can look at. Silent while frames come.
     stallWatchdog_.start();
     playbackMemory_.load();
+    orientation_.load();
+#ifdef PIXELVR_HAVE_FREETYPE
+    // Thumbnails follow the turns the user made (their workers ask for each picture's orientation).
+    thumbnailCache_.setOrientationLookup([this](const std::string& path, long long size, long long mtime) {
+        return orientation_.target(path, size, mtime);
+    });
+#endif
     if (!benchScriptPath_.empty() && !startBench()) {
         exitRequested_ = true;  // fall through to the normal shutdown below
     }
@@ -6293,6 +6303,7 @@ int App::run() {
             lastFrameTime_ = now;
 
             pollFolderPlay();  // ("Play Folder" on a folder card: its listing came back from the worker)
+            pictureOrientationUpdate();  // (turned pictures: the vault's store, finished writes)
 #ifdef PIXELVR_HAVE_MEDIA
             pollMediaOpens(now);
             updatePictures(dt);

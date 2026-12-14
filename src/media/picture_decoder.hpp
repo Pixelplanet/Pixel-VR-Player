@@ -46,12 +46,19 @@ struct DecodedPicture {
     int sourceWidth = 0;            // upright size of the picture as shown, with the user's turns (before scaling)
     int sourceHeight = 0;
     int exifOrientation = 1;        // what the file asked for (1..8; 1 = none)
+    // What the frames were turned by to be upright: the file's own plus the user's turns, or the
+    // override; turned along with the frames (rotateDecodedQuarterTurnsCw).
+    int finalOrientation = 1;
     PictureProjectionHint projectionHint = PictureProjectionHint::Flat;
     bool animated = false;          // frames.size() > 1
     bool framesTruncated = false;   // a long GIF was cut at the frame limit
     std::vector<PictureFrame> frames;
     PictureErrorKind errorKind = PictureErrorKind::None;
     std::string error;              // short text for the user (never a path or host)
+    // The file as it was read: its size and, for a local file, its date (seconds); -1 when not known.
+    // The player's memory of a turn is made for exactly this file (app/picture_orientation.hpp).
+    long long fileSize = -1;
+    long long fileMtime = -1;
 };
 
 struct PictureDecodeOptions {

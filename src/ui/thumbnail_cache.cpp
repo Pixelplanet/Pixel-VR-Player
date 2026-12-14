@@ -21,6 +21,8 @@
 #include <iterator>
 #include <sstream>
 
+#include <sys/stat.h>
+
 #ifdef __linux__
 #include <sched.h>
 #include <sys/resource.h>
@@ -483,6 +485,36 @@ void ThumbnailCache::forgetUnder(const std::string& path) {
     });
 }
 
+void ThumbnailCache::setOrientationLookup(OrientationLookup lookup) {
+    std::lock_guard<std::mutex> lk(mutex_);
+    orientationLookup_ = std::move(lookup);
+}
+
+int ThumbnailCache::orientationFor(const std::string& path, long long size, long long mtime) {
+    OrientationLookup lookup;
+    {
+        std::lock_guard<std::mutex> lk(mutex_);
+        lookup = orientationLookup_;
+    }
+    if (!lookup) return 0;
+    // A local file: its size and date (seconds) to check the remembered turn against. (Not a vault file:
+    // nothing about it is looked at.)
+    if (size < 0 && path[0] == '/' && !vaultcrypto::hasExtension(path) && !VaultManager::isPrivatePath(path)) {
+        struct stat st{};
+        if (::stat(path.c_str(), &st) == 0) {
+            size = static_cast<long long>(st.st_size);
+            mtime = static_cast<long long>(st.st_mtim.tv_sec);
+        }
+    }
+    const int o = lookup(path, size, mtime);
+    return o >= 1 && o <= 8 ? o : 0;
+}
+
+// The disk name of a thumbnail made with a remembered orientation: the plain one's key and the turn.
+static std::string orientedKey(const std::string& key, int orientation) {
+    return orientation != 0 ? key + "\no" + std::to_string(orientation) : key;
+}
+
 // One network thumbnail being made: the file on the share behind an FFmpeg reader, what it cost, and
 // when to give up (stopped, a network video started, the vault locked, too slow).
 struct ThumbnailCache::NetRead {
@@ -570,7 +602,8 @@ struct ThumbnailCache::NetRead {
 #endif
 };
 
-bool ThumbnailCache::extractLocal(const std::string& path, std::vector<uint8_t>& outRgba, MediaMeta& outMeta) {
+bool ThumbnailCache::extractLocal(const std::string& path, std::vector<uint8_t>& outRgba, MediaMeta& outMeta,
+                                  int orientation) {
     {
         std::unique_lock<std::mutex> lk(mutex_);
         // A visible card goes first: the network worker stops at its next decode step. A background file
@@ -585,7 +618,7 @@ bool ThumbnailCache::extractLocal(const std::string& path, std::vector<uint8_t>&
         localBusy_ = true;
         netStats_.maxDecodes = std::max(netStats_.maxDecodes, ++decodesNow_);
     }
-    const bool ok = extractThumbnailAndMeta(path, outRgba, outMeta);
+    const bool ok = extractThumbnailAndMeta(path, outRgba, outMeta, nullptr, orientation);
     {
         std::lock_guard<std::mutex> lk(mutex_);
         --decodesNow_;
@@ -656,9 +689,11 @@ constexpr int64_t kMaxNetPictureBytes = 48ll << 20;
 }  // namespace
 
 bool ThumbnailCache::extractPictureThumbnail(const std::string& path, const std::string& name,
-                                             std::vector<uint8_t>& outRgba, MediaMeta& outMeta, NetRead* net) {
+                                             std::vector<uint8_t>& outRgba, MediaMeta& outMeta, NetRead* net,
+                                             int orientation) {
     PictureDecodeOptions opts;
     opts.firstFrameOnly = true;
+    opts.orientationOverride = orientation;  // (what the user turned it to: the thumbnail follows)
     opts.thumbWidth = kThumbW;
     opts.thumbHeight = kThumbH;
     opts.nameHint = name;
@@ -697,7 +732,7 @@ bool ThumbnailCache::extractPictureThumbnail(const std::string& path, const std:
 bool ThumbnailCache::extractThumbnailAndMeta(const std::string& videoPath,
                                              std::vector<uint8_t>& outRgba,
                                              MediaMeta& outMeta,
-                                             NetRead* net) {
+                                             NetRead* net, int orientation) {
 #ifdef PIXELVR_HAVE_MEDIA
     // A picture: no stream probing, the whole file is read (over the network through the same reader as
     // a video thumbnail: its stop / network-video / deadline checks and decode slot) and decoded once.
@@ -706,7 +741,7 @@ bool ThumbnailCache::extractThumbnailAndMeta(const std::string& videoPath,
         if (net) pictureName = net->name;
         else if (vaultcrypto::isEncrypted(videoPath)) pictureName = vaultcrypto::storedName(videoPath);
         else pictureName = fs::path(videoPath).filename().string();
-        if (isPictureFile(pictureName)) return extractPictureThumbnail(videoPath, pictureName, outRgba, outMeta, net);
+        if (isPictureFile(pictureName)) return extractPictureThumbnail(videoPath, pictureName, outRgba, outMeta, net, orientation);
     }
     std::unique_ptr<VaultAvio> vaultIo;  // encrypted vault file: decrypted while reading (outlives fmt)
     AVFormatContext* fmt = nullptr;
@@ -1004,6 +1039,7 @@ bool ThumbnailCache::extractThumbnailAndMeta(const std::string& videoPath,
     (void)outRgba;
     (void)outMeta;
     (void)net;
+    (void)orientation;
     return false;
 #endif
 }
@@ -1133,7 +1169,10 @@ void ThumbnailCache::handlePrivate(const std::string& path) {
     fs::permissions(dir, fs::perms::owner_all, fs::perm_options::replace, ec);
     // Encrypted files: keyed by their random name (stays the same when moved inside the vault or to the
     // SD card); plain leftovers in the vault by path.
-    const std::string key = vaultcrypto::hasExtension(path) ? fs::path(path).filename().string() : path;
+    // A picture the user turned: its thumbnail (turned) is kept under the name with the turn in it.
+    const int turned = orientationFor(path);
+    const std::string key =
+        orientedKey(vaultcrypto::hasExtension(path) ? fs::path(path).filename().string() : path, turned);
     const std::string base = dir + "/" + std::to_string(fnv1a64(key));
     MediaMeta meta{};
     auto parseMeta = [&](const std::string& plain) {
@@ -1165,7 +1204,7 @@ void ThumbnailCache::handlePrivate(const std::string& path) {
         if (readBytes(base + ".meta", mb) && vaultcrypto::decryptBlob(mb, mp)) parseMeta(mp);
         if (!meta.ready) {
             std::vector<uint8_t> dummy;
-            extractLocal(path, dummy, meta);
+            extractLocal(path, dummy, meta, turned);
             if (meta.ready) saveMeta();
         }
         fs::last_write_time(base + ".rgba", fs::file_time_type::clock::now(), ec);
@@ -1177,8 +1216,13 @@ void ThumbnailCache::handlePrivate(const std::string& path) {
         return;
     }
     std::vector<uint8_t> rgba;
-    const bool ok = extractLocal(path, rgba, meta);
+    const bool ok = extractLocal(path, rgba, meta, turned);
     if (stop_.load()) return;
+    // Turned (or turned back) while it was made: this one shows the old way up. Made again.
+    if (orientationFor(path) != turned) {
+        request(path, /*highPriority=*/true);
+        return;
+    }
     if (meta.ready) saveMeta();
     if (ok && rgba.size() == kThumbBytes) {
         std::string enc;
@@ -1315,7 +1359,9 @@ void ThumbnailCache::workerLoop() {
             continue;
         }
         const std::string targetCacheDir = cacheDir_;
-        const std::string baseHash = std::to_string(fnv1a64(path));
+        // A picture the user turned: its thumbnail (turned) is kept under the name with the turn in it.
+        const int turned = orientationFor(path);
+        const std::string baseHash = std::to_string(fnv1a64(orientedKey(path, turned)));
         const std::string cacheFile = targetCacheDir + "/" + baseHash + ".rgba";
         const std::string metaFile = targetCacheDir + "/" + baseHash + ".meta";
 
@@ -1345,7 +1391,7 @@ void ThumbnailCache::workerLoop() {
                 if (!meta.ready) {
                     // Quick metadata probe if .meta was not cached yet (or is old)
                     std::vector<uint8_t> dummy;
-                    extractLocal(path, dummy, meta);
+                    extractLocal(path, dummy, meta, turned);
                     if (meta.ready) writeMeta(metaFile, meta, path);
                 }
                 fs::last_write_time(cacheFile, fs::file_time_type::clock::now(), ec);  // recently used
@@ -1361,8 +1407,13 @@ void ThumbnailCache::workerLoop() {
 
         std::vector<uint8_t> rgba;
         MediaMeta meta{};
-        bool ok = extractLocal(path, rgba, meta);
+        bool ok = extractLocal(path, rgba, meta, turned);
         if (stop_.load()) break;  // (quitting: not "failed")
+        if (orientationFor(path) != turned) {
+            // Turned (or turned back) while it was decoded: this one shows the old way up. Made again.
+            request(path, /*highPriority=*/true);
+            continue;
+        }
         {
             // Moved into the vault (or deleted) while it was being decoded: nothing public is written.
             std::error_code gec;
@@ -1439,8 +1490,8 @@ std::string noteUnescape(const std::string& s) {
 // Where a network thumbnail is kept on disk: by address, size and date (a changed file is another
 // one). Vault shares: in the vault's thumbnail folder, named so that only the key can match it.
 std::string remoteBase(const std::string& cacheDir, const std::string& uri, long long size, long long mtime,
-                       bool vault) {
-    const std::string key = uri + "\n" + std::to_string(size) + "\n" + std::to_string(mtime);
+                       bool vault, int orientation = 0) {
+    const std::string key = orientedKey(uri + "\n" + std::to_string(size) + "\n" + std::to_string(mtime), orientation);
     if (!vault) return cacheDir + "/" + std::to_string(fnv1a64(key));
     std::string name;
     if (!vaultcrypto::keyedName(key, name)) return {};
@@ -2034,7 +2085,9 @@ void ThumbnailCache::handleRemote(const std::string& key, long long keySize, lon
         fail(1, nullptr);
         return;
     }
-    const std::string base = remoteBase(cacheDir_, uri, size, mtime, vault);
+    // A picture the user turned: its thumbnail (turned) is kept under the name with the turn in it.
+    const int turned = orientationFor(uri, size, mtime);
+    const std::string base = remoteBase(cacheDir_, uri, size, mtime, vault, turned);
     if (base.empty()) return;  // (vault locked meanwhile)
     if (vault) {
         std::error_code ec;
@@ -2107,7 +2160,7 @@ void ThumbnailCache::handleRemote(const std::string& key, long long keySize, lon
     }
     std::vector<uint8_t> rgba;
     MediaMeta meta{};
-    const bool ok = extractThumbnailAndMeta(uri, rgba, meta, &net) && rgba.size() == kThumbBytes;
+    const bool ok = extractThumbnailAndMeta(uri, rgba, meta, &net, turned) && rgba.size() == kThumbBytes;
     NetItem item;
     item.bytes = std::max<int64_t>(0, net.file->bytesFetched());
     item.fileSize = net.file->size();
@@ -2143,6 +2196,12 @@ void ThumbnailCache::handleRemote(const std::string& key, long long keySize, lon
             kind = misses >= 2 ? 3 : 2;
         }
         fail(kind, &meta);
+        return;
+    }
+    if (orientationFor(uri, size, mtime) != turned) {
+        // Turned (or turned back) while it was read: this one shows the old way up. Made again.
+        std::lock_guard<std::mutex> lk(mutex_);
+        askNetMemberLocked(uri, size, mtime, /*high=*/false);
         return;
     }
     // On the disk first (vault shares: encrypted), then in memory.
@@ -2494,6 +2553,95 @@ void ThumbnailCache::netMemberMade(const std::string& memberUri) {
         folder = it->second;
     }
     composeNetFolder(folder);
+}
+
+void ThumbnailCache::invalidate(const std::string& path, long long size, long long mtime) {
+    if (path.empty()) return;
+    std::lock_guard<std::mutex> lk(mutex_);
+    const bool net = isRemotePath(path);
+    const bool vault = VaultManager::isPrivatePath(path);
+    // What is kept on the disk for it: under every name the thumbnail can have (plain, and each turn). The
+    // worker deletes them (not here: the frame thread calls this).
+    auto removeDisk = [&](const std::function<std::string(int)>& baseFor) {
+        for (int o = 0; o <= 8; ++o) {
+            if (o == 1) continue;
+            const std::string base = baseFor(o);
+            if (!base.empty()) localRemoveQueue_.push_back(base);
+        }
+    };
+    bool wake = false;
+    // The memory: the picture and what is known about it (made again by the next request).
+    cacheOrder_.erase(std::remove(cacheOrder_.begin(), cacheOrder_.end(), path), cacheOrder_.end());
+    cache_.erase(path);
+    metaCache_.erase(path);
+    failed_.erase(path);
+    queuedPaths_.erase(path);
+    queue_.erase(std::remove(queue_.begin(), queue_.end(), path), queue_.end());
+    revisions_.erase(path);  // (the card shows nothing until the new picture arrives, with a new revision)
+    if (!net) {
+        if (!vault) {
+            removeDisk([&](int o) { return cacheDir_ + "/" + std::to_string(fnv1a64(orientedKey(path, o))); });
+            wake = true;
+        } else if (vaultcrypto::hasKey()) {
+            const std::string key = vaultcrypto::hasExtension(path) ? fs::path(path).filename().string() : path;
+            removeDisk([&](int o) {
+                return VaultManager::instance().thumbsDir() + "/" + std::to_string(fnv1a64(orientedKey(key, o)));
+            });
+            wake = true;
+        }
+        // The folder card that shows it: composed again when the picture is back (a mosaic only ever grows,
+        // so what it holds is reset; the old one on the disk goes so a restart does not bring it back).
+        const auto mf = localMemberFolder_.find(path);
+        if (mf != localMemberFolder_.end()) {
+            const auto f = localFolders_.find(mf->second);
+            if (f != localFolders_.end()) {
+                f->second.filled = 0;
+                f->second.fromDisk = false;
+                const std::string old = localFolderBase(cacheDir_, f->first, f->second.mtime);
+                if (!old.empty()) localRemoveQueue_.push_back(old);
+                wake = true;
+            }
+        }
+        // Asked for again at once (no card may be waiting: a mosaic member or the filmstrip is).
+        const int64_t now = steadyMs();
+        queuedPaths_[path].askedMs = now;
+        queue_.push_back(path);
+        wake = true;
+    } else {
+        netItems_.erase(path);
+        netFailed_.erase(path);
+        netQueued_.erase(path);
+        netQueue_.erase(std::remove(netQueue_.begin(), netQueue_.end(), path), netQueue_.end());
+        const auto info = netInfo_.find(path);
+        const long long keySize = info != netInfo_.end() ? info->second.size : size;
+        const long long keyMtime = info != netInfo_.end() ? info->second.mtime : mtime;
+        const bool shareVault = vault && vaultcrypto::hasKey();
+        if ((!vault || shareVault) && keySize >= 0) {
+            removeDisk([&](int o) { return remoteBase(cacheDir_, path, keySize, keyMtime, vault, o); });
+            if (keySize != size && size >= 0) {
+                removeDisk([&](int o) { return remoteBase(cacheDir_, path, size, mtime, vault, o); });
+            }
+            wake = true;
+        }
+        const auto mf = netMemberFolder_.find(path);
+        if (mf != netMemberFolder_.end()) {
+            const auto fi = netInfo_.find(mf->second);
+            if (fi != netInfo_.end()) {
+                fi->second.mosaicFilled = 0;
+                fi->second.mosaicFromDisk = false;
+                const std::string old = remoteBase(cacheDir_, mf->second, 0, fi->second.mtime, fi->second.vault);
+                if (!old.empty()) localRemoveQueue_.push_back(old);
+                wake = true;
+            }
+        }
+        // Made again while it is listed (a visible card asks every frame); a member of a folder card asked
+        // for once more here, with the size and date it was keyed by.
+        if (info != netInfo_.end() && !info->second.folder && keySize >= 0 && !(vault && !vaultcrypto::hasKey())) {
+            const std::string uri = path;
+            askNetMemberLocked(uri, keySize, keyMtime, /*high=*/false);
+        }
+    }
+    if (wake) cv_.notify_one();
 }
 
 } // namespace pixelvr

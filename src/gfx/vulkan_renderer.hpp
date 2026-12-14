@@ -460,6 +460,9 @@ public:
     bool filmstripActive() const { return filmstrip_.active && !filmstrip_.items.empty(); }
     void updateFilmstripThumbnail(const std::string& key, const uint8_t* rgba, int width, int height);
     bool filmstripThumbnailReady(const std::string& key) const { return stripThumbFind(key) >= 0; }
+    // The cell's thumbnail goes (the picture was turned: the next updateFilmstrip asks for and uploads the
+    // new one). Never waits: the image is retired like any other (releaseStripThumb).
+    void dropFilmstripThumbnail(const std::string& key) { releaseStripThumb(stripThumbFind(key)); }
     // The picture shape of an uploaded thumbnail (width / height), 0 when it has none (yet).
     float filmstripThumbAspect(const std::string& key) const {
         const int i = stripThumbFind(key);

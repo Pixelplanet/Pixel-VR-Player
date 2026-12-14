@@ -12,6 +12,8 @@
 #include <fstream>
 #include <memory>
 
+#include <sys/stat.h>
+
 #ifdef PIXELVR_HAVE_MEDIA
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -106,6 +108,7 @@ void applyExifOrientationRgba(const uint8_t* src, int srcW, int srcH, int exif, 
 void rotateDecodedQuarterTurnsCw(DecodedPicture& pic, int quarterTurnsCw) {
     const int exif = composeExifWithQuarterTurnsCw(1, quarterTurnsCw);
     if (exif == 1) return;
+    pic.finalOrientation = composeExifWithQuarterTurnsCw(pic.finalOrientation, quarterTurnsCw);
     int nw = pic.width, nh = pic.height;
     for (PictureFrame& f : pic.frames) {
         std::vector<uint8_t> out;
@@ -802,6 +805,7 @@ bool decodePictureFromMemory(const uint8_t* data, std::size_t size, const Pictur
     const int finalExif = (opts.orientationOverride >= 1 && opts.orientationOverride <= 8)
                               ? opts.orientationOverride
                               : composeExifWithQuarterTurnsCw(exif, userTurns);
+    out.finalOrientation = finalExif;
     const bool swapWH = finalExif >= 5;
     const int upW = swapWH ? srcH : srcW;  // upright size
     const int upH = swapWH ? srcW : srcH;
@@ -1036,6 +1040,7 @@ bool decodePicture(const std::string& path, const PictureDecodeOptions& optsIn, 
     PictureErrorKind kind = PictureErrorKind::None;
     bool read = false;
     std::string err;
+    long long fileMtime = -1;
     if (vaultcrypto::isEncrypted(path)) {
         VaultSource src(path, opts.cancel);
         if (!src.ok()) {
@@ -1069,6 +1074,8 @@ bool decodePicture(const std::string& path, const PictureDecodeOptions& optsIn, 
             out.error = "Cannot open this picture";
             return false;
         }
+        struct stat st{};
+        if (::stat(path.c_str(), &st) == 0) fileMtime = static_cast<long long>(st.st_mtim.tv_sec);
         if (opts.nameHint.empty()) {
             const std::size_t s = path.find_last_of('/');
             opts.nameHint = s == std::string::npos ? path : path.substr(s + 1);
@@ -1085,7 +1092,13 @@ bool decodePicture(const std::string& path, const PictureDecodeOptions& optsIn, 
         }
         return false;
     }
-    return decodePictureFromMemory(bytes.data(), bytes.size(), opts, out);
+    const bool ok = decodePictureFromMemory(bytes.data(), bytes.size(), opts, out);
+    // (Nothing about a vault file: its size and date say nothing the player needs.)
+    if (!vaultcrypto::isEncrypted(path)) {
+        out.fileSize = static_cast<long long>(bytes.size());
+        out.fileMtime = fileMtime;
+    }
+    return ok;
 }
 
 }  // namespace pixelvr

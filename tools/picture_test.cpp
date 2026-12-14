@@ -12,6 +12,7 @@
 #include "app/clip_engine.hpp"
 #include "app/filmstrip.hpp"
 #include "app/folder_media.hpp"
+#include "app/picture_orientation.hpp"
 #include "app/picture_orientation_writer.hpp"
 #include "app/picture_job.hpp"
 #include "app/slideshow.hpp"
@@ -31,6 +32,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <fstream>
 #include <memory>
 #include <sstream>
@@ -2631,6 +2633,376 @@ static void testJpegOrientationWriter() {
     }
 }
 
+static bool waitUntil(const std::function<bool()>& f, int ms = 15000) {
+    for (int i = 0; i < ms / 10; ++i) {
+        if (f()) return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    return f();
+}
+static std::vector<PictureOrientationService::Event> drainEvents(PictureOrientationService& s) {
+    std::vector<PictureOrientationService::Event> v;
+    PictureOrientationService::Event e;
+    while (s.poll(e)) v.push_back(e);
+    return v;
+}
+
+// The player's memory of a turn: the public store (round trip, validation, prune), the writer's hand-over
+// for JPEGs (written, read-only, changed, flushed), and the encrypted vault store.
+static void testOrientationMemory() {
+    std::printf("== turned pictures: the player's memory\n");
+    namespace vc = pixelvr::vaultcrypto;
+    const std::string d = g_dir + "/memory";
+    fs::remove_all(d);
+    fs::create_directories(d);
+    if (!haveTool("ffmpeg")) { skip("orientation memory (no ffmpeg CLI)"); return; }
+    writePpm(d + "/q.ppm", 96, 64);
+    run("cd " + d + " && ffmpeg -y -v error -i q.ppm -q:v 1 base.jpg && ffmpeg -y -v error -i q.ppm base.png");
+    const auto jpg = readAll(d + "/base.jpg");
+    auto stat2 = [](const std::string& p, long long& size, long long& mtime) {
+        struct stat st{};
+        ::stat(p.c_str(), &st);
+        size = st.st_size;
+        mtime = st.st_mtim.tv_sec;
+    };
+    const std::string store = d + "/orientation.tsv", vstore = d + "/vault.bin";
+    long long size = 0, mtime = 0;
+
+    // ---- a PNG: kept by the player only, saved, found again after a restart, checked against the file
+    fs::copy_file(d + "/base.png", d + "/a.png");
+    stat2(d + "/a.png", size, mtime);
+    {
+        PictureOrientationService s(store, vstore);
+        s.load();
+        check(s.target(d + "/a.png") == 0, "nothing remembered for a picture never turned");
+        s.turned(d + "/a.png", 6, 1, size, mtime);
+        check(s.target(d + "/a.png") == 6 && !s.pending(d + "/a.png"), "a turned PNG is remembered at once, with no write to come");
+        check(s.waitIdleForTest(5000), "the memory settles");
+        auto ev = drainEvents(s);
+        check(ev.empty(), "a PNG: nothing to report (no write was ever to come)");
+        s.turned(d + "/a.png", 3, 1, size, mtime);
+        check(s.target(d + "/a.png") == 3, "turned again: the absolute orientation is the new one");
+        check(s.waitIdleForTest(5000), "settled again");
+        s.turned(d + "/a.png", 1, 1, size, mtime);  // back to how the file is
+        check(s.target(d + "/a.png") == 0, "turned back to the file's own orientation: the entry is gone");
+        s.turned(d + "/a.png", 8, 1, size, mtime);
+        s.waitIdleForTest(5000);
+    }
+    check(readAll(store).size() > 0, "the public store is written");
+    {
+        const std::string text = slurp(store);
+        check(text.find(d + "/a.png\t8\t") == 0 && text.find("\t0\n") != std::string::npos, "store line: path, target 8, size, date, no write pending");
+    }
+    {
+        PictureOrientationService s(store, vstore);
+        s.load();
+        check(s.target(d + "/a.png", size, mtime) == 8, "after a restart the turn is still there (size and date match)");
+        check(s.target(d + "/a.png", size + 1, mtime) == 0, "a file of another size: the entry is stale and dropped");
+        check(s.target(d + "/a.png", size, mtime) == 0, "... and stays dropped");
+        s.waitIdleForTest(5000);
+        PictureOrientationService s2(store, vstore);
+        s2.load();
+        check(s2.target(d + "/a.png") == 0, "the dropped entry is also gone from the store");
+        // another date
+        s2.turned(d + "/a.png", 6, 1, size, mtime);
+        check(s2.target(d + "/a.png", size, mtime + 10) == 0, "a file of another date: stale");
+        // pruning: more than kMaxEntries, the newest stay
+        for (int i = 0; i < static_cast<int>(PictureOrientationService::kMaxEntries) + 50; ++i) {
+            s2.turned("/nonexistent/p" + std::to_string(i) + ".png", 3, 1, 1, 1);
+        }
+        s2.waitIdleForTest(20000);
+        std::size_t lines = 0;
+        for (char c : slurp(store)) lines += c == '\n';
+        check(lines == PictureOrientationService::kMaxEntries, "the store is pruned to " + std::to_string(PictureOrientationService::kMaxEntries) + " entries (" + std::to_string(lines) + ")");
+        check(!hasTmp(d) && !fs::exists(store + ".tmp"), "saved with a temp file that is renamed over (none left)");
+    }
+    fs::remove(store);
+
+    // ---- a JPEG: written into the file after the debounce, the entry then gone; the date is kept
+    {
+        PictureOrientationService s(store, vstore);
+        s.load();
+        fs::copy_file(d + "/base.jpg", d + "/b.jpg");
+        struct timespec ts[2] = {{1600000000, 5}, {1600000000, 5}};
+        ::utimensat(AT_FDCWD, (d + "/b.jpg").c_str(), ts, 0);
+        stat2(d + "/b.jpg", size, mtime);
+        const auto t0 = std::chrono::steady_clock::now();
+        s.turned(d + "/b.jpg", 6, 1, size, mtime);
+        check(s.target(d + "/b.jpg") == 6 && s.pending(d + "/b.jpg"), "a turned JPEG: remembered at once, its write pending");
+        check(orientationOf(readAll(d + "/b.jpg")) == 1, "... and the file is not touched before the debounce is over");
+        std::vector<PictureOrientationService::Event> ev;
+        check(waitUntil([&] { auto e = drainEvents(s); ev.insert(ev.end(), e.begin(), e.end()); return !ev.empty(); }, 8000), "the write happens");
+        const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        check(sec >= 1.8 && sec < 6.0, "... about 2 s after the last turn (" + std::to_string(sec) + " s)");
+        check(ev.size() == 1 && ev[0].kind == PictureOrientationService::EventKind::Written && ev[0].target == 6,
+              "event: written into the file");
+        check(orientationOf(readAll(d + "/b.jpg")) == 6 && s.target(d + "/b.jpg") == 0 && !s.pending(d + "/b.jpg"),
+              "the file carries orientation 6 now and the player's entry is gone");
+        struct stat st{};
+        ::stat((d + "/b.jpg").c_str(), &st);
+        check(st.st_mtim.tv_sec == 1600000000 && st.st_mtim.tv_nsec == 5 && ev[0].mtime == 1600000000, "the file's date is kept");
+        // a second turn right after: against the file as it is now
+        stat2(d + "/b.jpg", size, mtime);
+        s.turned(d + "/b.jpg", 3, 6, size, mtime);
+        s.flush(d + "/b.jpg");
+        check(waitUntil([&] { return orientationOf(readAll(d + "/b.jpg")) == 3; }, 1500), "flush: the write starts at once (slide changed / screen closed)");
+        s.waitIdleForTest(5000);
+        drainEvents(s);
+        // turned twice within the debounce: one write, the last
+        stat2(d + "/b.jpg", size, mtime);
+        s.turned(d + "/b.jpg", 8, 3, size, mtime);
+        s.turned(d + "/b.jpg", 1, 3, size, mtime);  // not the file's own (3): kept
+        s.flush(d + "/b.jpg");
+        s.waitIdleForTest(5000);
+        check(orientationOf(readAll(d + "/b.jpg")) == 1, "turned several times: the last one is written");
+        drainEvents(s);
+        // the file's own orientation again: nothing to write, entry gone
+        s.turned(d + "/b.jpg", 1, 1, 0, 0);
+        check(s.target(d + "/b.jpg") == 0 && !s.pending(d + "/b.jpg"), "turned back to the file's own: no entry, no write");
+    }
+    // ---- a read-only JPEG stays in the player (and says so once)
+    if (::geteuid() != 0) {
+        PictureOrientationService s(store, vstore);
+        s.load();
+        fs::copy_file(d + "/base.jpg", d + "/ro.jpg");
+        ::chmod((d + "/ro.jpg").c_str(), 0444);
+        stat2(d + "/ro.jpg", size, mtime);
+        s.turned(d + "/ro.jpg", 6, 1, size, mtime);
+        s.flush(d + "/ro.jpg");
+        s.waitIdleForTest(5000);
+        const auto ev = drainEvents(s);
+        check(ev.size() == 1 && ev[0].kind == PictureOrientationService::EventKind::ReadOnly, "a read-only JPEG: 'read-only' event");
+        PictureOrientationService::Entry e;
+        check(s.entryForTest(d + "/ro.jpg", e) && e.target == 6 && !e.pending && s.target(d + "/ro.jpg") == 6,
+              "... the player keeps the turn for good (no write pending any more)");
+        check(orientationOf(readAll(d + "/ro.jpg")) == 1 && !hasTmp(d), "... and the file is untouched");
+        check(slurp(store).find("ro.jpg\t6\t") != std::string::npos, "... also in the store");
+    }
+    // ---- a JPEG that changed after the turn: not written, entry dropped
+    {
+        PictureOrientationService s(store, vstore);
+        s.load();
+        fs::copy_file(d + "/base.jpg", d + "/c.jpg");
+        stat2(d + "/c.jpg", size, mtime);
+        s.turned(d + "/c.jpg", 6, 1, size + 7, mtime);  // (it was another file when the user turned it)
+        s.flush(d + "/c.jpg");
+        s.waitIdleForTest(5000);
+        const auto ev = drainEvents(s);
+        check(ev.size() == 1 && ev[0].kind == PictureOrientationService::EventKind::Dropped && orientationOf(readAll(d + "/c.jpg")) == 1 &&
+                  s.target(d + "/c.jpg") == 0,
+              "a JPEG changed since it was turned: not written, the entry dropped");
+    }
+    // ---- a restart with a write still pending: it is written
+    {
+        {
+            PictureOrientationService s(store, vstore);
+            s.load();
+            fs::copy_file(d + "/base.jpg", d + "/p.jpg");
+            stat2(d + "/p.jpg", size, mtime);
+            s.turned(d + "/p.jpg", 6, 1, size, mtime);
+            s.waitIdleForTest(100);  // (the debounce is not over)
+            s.shutdown();            // quitting inside the 2 s
+        }
+        check(orientationOf(readAll(d + "/p.jpg")) == 1 && slurp(store).find("p.jpg\t6\t") != std::string::npos &&
+                  slurp(store).find("p.jpg\t6\t" + std::to_string(size) + "\t" + std::to_string(mtime) + "\t") != std::string::npos,
+              "quitting inside the debounce: the file is untouched, the pending turn is in the store");
+        PictureOrientationService s(store, vstore);
+        s.load();
+        check(s.target(d + "/p.jpg") == 6 && s.pending(d + "/p.jpg"), "at the next start the turn is remembered and still pending");
+    }
+    // ---- moved
+    {
+        PictureOrientationService s(store, vstore);
+        s.load();
+        fs::create_directories(d + "/sub");
+        s.turned(d + "/sub/m.png", 6, 1, 1, 1);
+        s.retarget(d + "/sub", d + "/sub2");
+        check(s.target(d + "/sub2/m.png") == 6 && s.target(d + "/sub/m.png") == 0, "a moved folder takes its pictures' turns along");
+        s.forgetIf([&](const std::string& p) { return p.compare(0, (d + "/sub2").size(), d + "/sub2") == 0; });
+        check(s.target(d + "/sub2/m.png") == 0, "forgetIf drops entries");
+        s.waitIdleForTest(5000);
+    }
+
+    // ---- the vault: encrypted store, no plain names, gone from the memory when it locks
+    {
+        std::string err;
+        fs::remove(vstore);
+        fs::remove(store);
+        vc::createKeyFile(d + "/vault.key", "A B X Y A B", err);
+        vc::unlockKeyFile(d + "/vault.key", "A B X Y A B", err);
+        const std::string secret = d + "/vaultfolder/zzsecretnamezz.pvrv";
+        PictureOrientationService s(store, vstore);
+        s.load();
+        s.tick();
+        s.waitIdleForTest(5000);
+        s.turned(secret, 6, 1, -1, -1);
+        check(s.target(secret) == 6, "a vault picture's turn is remembered while the vault is open");
+        s.waitIdleForTest(5000);
+        check(fs::exists(vstore) && !fs::exists(store), "it goes to the vault store, nothing to the public one");
+        const std::string raw = slurp(vstore);
+        check(raw.find("zzsecretnamezz") == std::string::npos && raw.find(".pvrv") == std::string::npos && raw.find("vaultfolder") == std::string::npos &&
+                  raw.find("\t6\t") == std::string::npos,
+              "the vault store holds no plain name and no plain value");
+        check(drainEvents(s).empty(), "no event (no name) for a vault picture");
+        vc::clearKey();
+        s.tick();
+        check(s.target(secret) == 0 && s.vaultCountForTest() == 0, "locked: nothing is remembered in the memory");
+        check(slurp(vstore) == raw, "the vault store file is left alone while locked");
+        vc::unlockKeyFile(d + "/vault.key", "A B X Y A B", err);
+        s.tick();
+        check(waitUntil([&] { return s.target(secret) == 6; }, 5000), "unlocked again: the turn is read back");
+        // a file moved inside the vault keeps its name on disk, so the entry follows it
+        check(s.target(d + "/other_folder/zzsecretnamezz.pvrv") == 6, "a vault file is found by its name on disk, wherever it lies in the vault");
+        s.turned(secret, 1, 1, -1, -1);
+        check(s.target(secret) == 0, "turned back: gone from the vault store");
+        s.waitIdleForTest(5000);
+        // a wrong key: the old store is not readable and is never overwritten
+        s.turned(secret, 6, 1, -1, -1);
+        s.waitIdleForTest(5000);
+        const std::string before = slurp(vstore);
+        vc::clearKey();
+        s.tick();
+        const uint8_t other[32] = {9, 9, 9};
+        vc::setKey(other);
+        s.tick();
+        s.waitIdleForTest(5000);
+        s.turned(d + "/x.pvrv", 3, 1, -1, -1);
+        s.waitIdleForTest(5000);
+        check(slurp(vstore) == before, "a store the key cannot read is not overwritten");
+        vc::clearKey();
+        s.tick();
+    }
+}
+
+// Thumbnails follow the turn: made turned, at once, from the disk after a restart, and the folder card's mosaic.
+static void testTurnedThumbnails() {
+    std::printf("== turned pictures: thumbnails follow\n");
+    const std::string d = g_dir + "/turnthumb";
+    fs::remove_all(d);
+    fs::create_directories(d + "/folder");
+    if (!haveTool("ffmpeg")) { skip("turned thumbnails (no ffmpeg CLI)"); return; }
+    writePpm(d + "/q.ppm", 96, 64);
+    run("cd " + d + " && ffmpeg -y -v error -i q.ppm -q:v 1 base.jpg && ffmpeg -y -v error -i q.ppm base.png");
+    // (names made unique per run: the thumbnail cache lives in the user's cache folder)
+    char tag[32];
+    std::snprintf(tag, sizeof tag, "%ld", static_cast<long>(::getpid()));
+    const std::string png = d + "/t" + tag + ".png", jpgPath = d + "/t" + tag + ".jpg", member = d + "/folder/m" + tag + ".png";
+    fs::copy_file(d + "/base.png", png);
+    fs::copy_file(d + "/base.jpg", jpgPath);
+    fs::copy_file(d + "/base.png", member);
+    auto px = [&](const std::vector<uint8_t>& v, int x, int y) { return classify(&v[(static_cast<std::size_t>(y) * 384 + x) * 4]); };
+    auto portraitUpright = [&](const std::vector<uint8_t>& v) {  // 64x96 picture BRYG, fitted at x 120..264
+        return px(v, 156, 54) == 'B' && px(v, 228, 54) == 'R' && px(v, 156, 162) == 'Y' && px(v, 228, 162) == 'G';
+    };
+    auto landscape = [&](const std::vector<uint8_t>& v) {
+        return px(v, 96, 54) == 'R' && px(v, 288, 54) == 'G' && px(v, 96, 162) == 'B' && px(v, 288, 162) == 'Y';
+    };
+    const std::string store = d + "/orientation.tsv";
+    long long size = 0, mtime = 0;
+    {
+        PictureOrientationService s(store, d + "/v.bin");
+        s.load();
+        ThumbnailCache cache;
+        cache.setOrientationLookup([&](const std::string& p, long long sz, long long mt) { return s.target(p, sz, mt); });
+        std::vector<uint8_t> a, b;
+        cache.request(png, true);
+        check(waitThumb(cache, png, a) && landscape(a), "before the turn: the landscape thumbnail");
+        // turned: the entry first, then the thumbnail goes (as App::pictureTurn does)
+        struct stat st{};
+        ::stat(png.c_str(), &st);
+        s.turned(png, 6, 1, st.st_size, st.st_mtim.tv_sec);
+        cache.invalidate(png);
+        std::vector<uint8_t> gone;
+        check(!cache.get(png, gone), "invalidate: the old thumbnail is out of the memory at once");
+        cache.request(png, true);
+        ThumbnailCache::MediaMeta m;
+        check(waitThumb(cache, png, b) && portraitUpright(b), "after the turn: the thumbnail is made turned (BRYG, portrait, fitted)");
+        check(cache.getMeta(png, m) && m.width == 64 && m.height == 96, "its picture info is the turned size (64x96)");
+        // turned back
+        s.turned(png, 1, 1, st.st_size, st.st_mtim.tv_sec);
+        cache.invalidate(png);
+        cache.request(png, true);
+        check(waitThumb(cache, png, a) && landscape(a), "turned back: the plain thumbnail again");
+        s.turned(png, 6, 1, st.st_size, st.st_mtim.tv_sec);
+        cache.invalidate(png);
+        cache.request(png, true);
+        check(waitThumb(cache, png, b) && portraitUpright(b), "turned once more");
+        s.waitIdleForTest(5000);
+        ::stat(jpgPath.c_str(), &st);
+        size = st.st_size;
+        mtime = st.st_mtim.tv_sec;
+        // a JPEG: turned thumbnail first (override), then the file is written; the thumbnail is made again from it
+        cache.request(jpgPath, true);
+        check(waitThumb(cache, jpgPath, a) && landscape(a), "a JPEG's thumbnail before the turn");
+        s.turned(jpgPath, 6, 1, size, mtime);
+        cache.invalidate(jpgPath);
+        cache.request(jpgPath, true);
+        check(waitThumb(cache, jpgPath, b) && portraitUpright(b), "the JPEG's thumbnail follows the turn before the file is written");
+        s.flush(jpgPath);
+        check(waitUntil([&] { return orientationOf(readAll(jpgPath)) == 6; }, 8000), "the JPEG file is written");
+        s.waitIdleForTest(5000);
+        const auto ev = drainEvents(s);
+        for (const auto& e : ev) cache.invalidate(e.path);  // (App::pictureOrientationChanged)
+        cache.request(jpgPath, true);
+        check(waitThumb(cache, jpgPath, b) && portraitUpright(b) && s.target(jpgPath) == 0,
+              "after the write the thumbnail is made from the file itself: still turned, no entry any more");
+    }
+    {
+        // restart: a new cache, the store read again: the turned thumbnail comes from the disk, not a decode
+        PictureOrientationService s(store, d + "/v.bin");
+        s.load();
+        ThumbnailCache cache;
+        cache.setOrientationLookup([&](const std::string& p, long long sz, long long mt) { return s.target(p, sz, mt); });
+        std::vector<uint8_t> b, c;
+        cache.request(png, true);
+        cache.request(jpgPath, true);
+        check(waitThumb(cache, png, b) && portraitUpright(b), "after a restart the PNG's thumbnail is still turned");
+        check(waitThumb(cache, jpgPath, c) && portraitUpright(c), "after a restart the JPEG's thumbnail is still turned");
+        // the same cache but no memory of the turn (the entry gone): the thumbnail of the plain file
+        ThumbnailCache plain;
+        std::vector<uint8_t> a;
+        plain.request(png, true);
+        check(waitThumb(plain, png, a) && landscape(a), "without the memory the PNG's thumbnail is the plain one (the turned one has its own disk name)");
+    }
+    // the folder card's mosaic follows
+    {
+        PictureOrientationService s(d + "/orientation2.tsv", d + "/v.bin");
+        s.load();
+        ThumbnailCache cache;
+        cache.setOrientationLookup([&](const std::string& p, long long sz, long long mt) { return s.target(p, sz, mt); });
+        const long long dm = dirMtimeSec(d + "/folder");
+        std::vector<uint8_t> mosaic;
+        bool first = false;
+        for (int i = 0; i < 1500 && !first; ++i) {
+            cache.requestLocalFolder(d + "/folder", {member}, dm, true);
+            first = cache.get(d + "/folder", mosaic) && landscape(mosaic);
+            if (!first) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        check(first, "folder card: the mosaic of a picture, landscape");
+        struct stat st{};
+        ::stat(member.c_str(), &st);
+        s.turned(member, 6, 1, st.st_size, st.st_mtim.tv_sec);
+        cache.invalidate(member);
+        bool turned = false;
+        for (int i = 0; i < 1500 && !turned; ++i) {
+            cache.requestLocalFolder(d + "/folder", {member}, dm, true);
+            turned = cache.get(d + "/folder", mosaic) && portraitUpright(mosaic);
+            if (!turned) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        check(turned, "folder card: after the turn the mosaic is composed again with the turned picture");
+        // and from the disk after a restart (the old mosaic on the disk is gone)
+        ThumbnailCache again;
+        again.setOrientationLookup([&](const std::string& p, long long sz, long long mt) { return s.target(p, sz, mt); });
+        bool back = false;
+        for (int i = 0; i < 1500 && !back; ++i) {
+            again.requestLocalFolder(d + "/folder", {member}, dm, true);
+            back = again.get(d + "/folder", mosaic) && portraitUpright(mosaic);
+            if (!back) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        check(back, "folder card after a restart: the turned mosaic (the stale one was removed from the disk)");
+    }
+}
+
 // --decode <out dir> <files...>: each file through the decoder as a picture screen (2560) and a card
 // thumbnail (320 x 180) would ask, with a PPM of each result to look at. Real-world files the generated
 // test set cannot make (a phone's HEIC, say). Exit 1 if any file fails.
@@ -2708,6 +3080,8 @@ int main(int argc, char** argv) {
     testOrientationOverride();
     testJpegOrientationPlanner();
     testJpegOrientationWriter();
+    testOrientationMemory();
+    testTurnedThumbnails();
     std::printf("\n%d checks, %d failed, %d skipped\n", checks, failures, skips);
     return failures == 0 ? 0 : 1;
 }

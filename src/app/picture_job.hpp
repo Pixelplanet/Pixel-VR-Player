@@ -19,7 +19,6 @@ struct PictureJob {
     bool ok = false;
     DecodedPicture result;
     std::string path;      // what was asked for (decode job)
-    int quarterTurns = 0;  // the user's turns the picture was decoded with / turned by
     bool isTurn = false;
 
     bool finished() const { return done.load(std::memory_order_acquire); }
