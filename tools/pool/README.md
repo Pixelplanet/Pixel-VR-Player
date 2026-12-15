@@ -19,6 +19,7 @@
 | `ui_color_test` | pass (ALL OK) |
 | `subtitle_pick_test` | pass (83 checks, 0 failed) |
 | `power_monitor_test` | pass |
+| `decoder_policy_test [<video>]` | pass (47 pure checks; 50 with a clip: opens + plays 1.5 s through the MediaEngine) |
 | `fileops_test <scratch dir under ~>` | pass (0 failures) |
 | `vault_crypto_test <video> <scratch>` | pass (0 failures), with a 5 s clip made by `ffmpeg -f lavfi -i testsrc` |
 | `subtitle_sources_test <video folder> <empty work folder>` | pass, via `tools/pool/subtitle_check.sh` (see below) |

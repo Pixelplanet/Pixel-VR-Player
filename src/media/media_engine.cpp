@@ -2,6 +2,7 @@
 
 #include "media/vault_avio.hpp"
 #include "media/cover_art.hpp"
+#include "media/decoder_policy.hpp"
 #include "media/subtitle_source.hpp"
 #include "media/subtitle_text.hpp"
 
@@ -89,6 +90,21 @@ bool decoderHasDrmPrime(const AVCodec* dec) {
 }
 
 namespace {
+
+// Process-wide: files whose hardware session reported decode errors (they open in software from then
+// on), and when the last hardware session was opened (a minimum gap between two: see decoder_policy.hpp).
+decoder_policy::HwBanList& hwBanList() {
+    static decoder_policy::HwBanList* b = new decoder_policy::HwBanList;
+    return *b;
+}
+decoder_policy::HwOpenGate& hwOpenGate() {
+    static decoder_policy::HwOpenGate* g = new decoder_policy::HwOpenGate;
+    return *g;
+}
+int64_t steadyNowMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
 
 // Other processes with the hardware decoder node open, as "comm (pid), ...".
 // The iris driver budgets decoder sessions core-wide, so a foreign session
@@ -1237,6 +1253,11 @@ struct MediaEngine::Impl {
     bool reducedBuffers = false;                 // the retry with fewer capture buffers was made
     int hwTrips = 0;                             // sessions that stopped in this file
     bool swFallbackAllowed = false;              // software can take over at this size
+    // Hardware decode errors (frames the driver flagged, AVERROR_INVALIDDATA): enough of them in a
+    // short time reopen the video in software, once per open (decoder_policy.hpp). Decode thread only,
+    // except startOpen() in open(), before the thread runs.
+    decoder_policy::HwErrorFallback errorFallback;
+    std::string hwBanKey;                        // the path as opened: banned from hardware after a fallback
     // Frame-sequential 3D (FS3D): left and right views alternate frame by frame (e.g. 48 fps = 24 per
     // eye). The decode thread pairs them into one full side-by-side frame, so the rest of the player
     // sees a 2x-wide SBS video at half the frame rate.
@@ -2660,11 +2681,34 @@ void MediaEngine::Impl::decodeLoop() {
     };
 #endif
 
+    auto hwDecoder = [&] {
+        return videoDecoder != nullptr && std::strstr(videoDecoder->name, "v4l2m2m") != nullptr;
+    };
+    // Decode errors of the hardware decoder, counted from what libavcodec reports, not from its log: a
+    // picture the driver flagged (V4L2_BUF_FLAG_ERROR: "capture: driver decode error") comes out with
+    // FF_DECODE_ERROR_INVALID_BITSTREAM in decode_error_flags, and a call can return AVERROR_INVALIDDATA.
+    // 3 within 2 s ask for a reopen in software (hwFallbackPending, acted on at the top of the loop).
+    bool hwFallbackPending = false;
+    auto noteHwDecodeError = [&] {
+        if (errorFallback.onDecodeError(hwDecoder(), steadyNowMs())) hwFallbackPending = true;
+        return hwFallbackPending;
+    };
+
     // Takes every frame the decoder has ready; returns how many.
     auto drain = [&](AVCodecContext* ctx, bool video) -> int {
         int got = 0;
         if (ctx == nullptr) return 0;
-        while (avcodec_receive_frame(ctx, frame) == 0) {
+        for (;;) {
+            const int rc = avcodec_receive_frame(ctx, frame);
+            if (rc != 0) {
+                if (video && rc == AVERROR_INVALIDDATA) noteHwDecodeError();
+                break;
+            }
+            if (video && (frame->decode_error_flags & FF_DECODE_ERROR_INVALID_BITSTREAM) != 0 && hwDecoder() &&
+                noteHwDecodeError()) {
+                av_frame_unref(frame);  // (the last bad picture is not shown: the software decoder takes over)
+                break;
+            }
             ++got;
             if (video) {
                 progressReset();  // (frames dropped after a seek count: the decoder works)
@@ -2683,9 +2727,6 @@ void MediaEngine::Impl::decodeLoop() {
         return got;
     };
 
-    auto hwDecoder = [&] {
-        return videoDecoder != nullptr && std::strstr(videoDecoder->name, "v4l2m2m") != nullptr;
-    };
     // A hardware session that does not start or stopped: packets go in, no picture comes out. Only
     // asked while packets are fed (not paused, not at the end), so waits for data never count.
     auto decoderDead = [&](const char*& why) -> bool {
@@ -2795,6 +2836,35 @@ void MediaEngine::Impl::decodeLoop() {
                          hwTrips < kMaxDecoderTrips ? "on the next seek" : "when the file is opened again");
     };
 
+    // Too many hardware decode errors (noteHwDecodeError): the video goes on in software, from where
+    // it stands, through the seek path (a fresh decoder; audio is re-anchored there, pause is untouched).
+    // Once per open, and the file is banned from the hardware for the rest of this run, so the next
+    // open of it, or a playlist coming back to it, starts in software. No hardware session is opened
+    // here, so the minimum gap between sessions is not at stake. Logged without a file name.
+    auto fallBackToSoftware = [&] {
+        hwFallbackPending = false;
+        AVStream* vs = format->streams[videoStream];
+        const AVCodec* sw = softwareDecoderFor(vs->codecpar->codec_id);
+        if (sw == nullptr || !hwDecoder()) return;
+        const std::string hwName = videoDecoder->name;
+        const double at = resumePoint();
+        hwBanList().ban(hwBanKey);
+        videoDecoder = sw;
+        decoderDrm = false;
+        usingDrm.store(false);  // (the screen takes the copied frames; the dma-buf it holds goes with the seek)
+        chooseCaptureBuffers(vs->codecpar);
+        {
+            std::lock_guard<std::mutex> lock(statusMutex);
+            codecName = std::string(sw->name) + " (sw)";
+            hwBlockedBy.clear();
+        }
+        PIXELVR_LOG_WARN("MediaEngine: hardware decoder %s reported %d decode errors within %d ms: reopening the video in software (%s) at %.1f s, hardware off for this file",
+                         hwName.c_str(), decoder_policy::kErrorsToTrip, static_cast<int>(decoder_policy::kErrorWindowMs),
+                         sw->name, at);
+        internalSeek(at);
+        decoderSwitches.fetch_add(1, std::memory_order_release);
+    };
+
     constexpr int kMaxPacketsInFlight = 64;
     bool ptsSeen = false;  // a packet with a time was read since the start or the last seek
 
@@ -2825,6 +2895,7 @@ void MediaEngine::Impl::decodeLoop() {
                 continue;
             }
         }
+        if (hwFallbackPending) fallBackToSoftware();
         // Throttle seek handling to ~8/s. Rapid scrubbing otherwise flushes the
         // hardware decoder faster than it can emit a frame, wedging it so the
         // picture freezes; a deferred seek stays in seekTarget, so the latest
@@ -3064,7 +3135,7 @@ void MediaEngine::Impl::decodeLoop() {
             const char* why = nullptr;
             bool dead = false;
             int spins = 0;
-            while (rc == AVERROR(EAGAIN) && running.load() && seekTarget.load() < 0.0) {
+            while (rc == AVERROR(EAGAIN) && running.load() && seekTarget.load() < 0.0 && !hwFallbackPending) {
                 // Full: take its pictures out, then hand in the same packet again (dropping it broke
                 // the picture until the next key frame).
                 const int got = drain(codec, true);
@@ -3268,6 +3339,8 @@ bool MediaEngine::open(const std::string& path) {
     impl_->reducedBuffers = false;
     impl_->hwTrips = 0;
     impl_->swFallbackAllowed = false;
+    impl_->errorFallback.startOpen();
+    impl_->hwBanKey = path;
     impl_->highBitDepth = false;
 
     const bool encrypted = vaultcrypto::isEncrypted(path);
@@ -3700,8 +3773,18 @@ bool MediaEngine::open(const std::string& path) {
                               (codecId == AV_CODEC_ID_AV1 && std::getenv("PIXELVR_AV1_10BIT_SW") == nullptr);
         const bool softwareBySize = impl_->softwareUpTo > 0 &&
                                     static_cast<long long>(par->width) * par->height <= impl_->softwareUpTo;
+        // VP9 up to 1080p in software (the Iris VP9 session flags decode errors and jumps back); a file
+        // whose hardware session already failed in this run stays in software.
+        // PIXELVR_VP9_SW=1 / PIXELVR_VP9_HW=1 force it either way (decoder_policy.hpp).
+        const decoder_policy::Vp9Switch vp9Switch = decoder_policy::vp9SwitchFromEnv();
+        const bool vp9Software = codecId == AV_CODEC_ID_VP9 && decoder_policy::vp9InSoftware(par->width, par->height, vp9Switch);
+        const bool hwBanned = hwDec != nullptr && hwBanList().banned(path);
         const char* notHw = hwDec == nullptr                                  ? nullptr
                             : softwareBySize                                  ? "a slideshow clip"
+                            : hwBanned                                        ? "it gave decode errors earlier in this session"
+                            : vp9Software                                     ? (vp9Switch == decoder_policy::Vp9Switch::ForceSoftware
+                                                                                     ? "VP9 in software (PIXELVR_VP9_SW)"
+                                                                                     : "VP9 up to 1080p is decoded in software")
                             : !yuv420                                         ? "not 4:2:0"
                             : !profileOk                                      ? "profile"
                             : depth > 10                                      ? "more than 10 bits"
@@ -3758,6 +3841,7 @@ bool MediaEngine::open(const std::string& path) {
                 av_opt_set_int(impl_->codec->priv_data, "drm_prime", 1, 0);
                 impl_->codec->apply_cropping = 0;
             }
+            if (v4l2) hwOpenGate().noteOpen(steadyNowMs());
             if (avcodec_open2(impl_->codec, dec, nullptr) < 0) return false;
             if (v4l2) keepDecoderFdsFromChildren();
             return true;
@@ -3766,6 +3850,18 @@ bool MediaEngine::open(const std::string& path) {
         {
             std::lock_guard<std::mutex> lock(impl_->statusMutex);
             impl_->hwBlockedBy.clear();
+        }
+        if (hardware) {
+            // A minimum time between two hardware sessions (the driver has crashed the kernel when they
+            // were opened and closed in quick succession). open() runs on a worker thread.
+            const int64_t wait = hwOpenGate().waitMs(steadyNowMs());
+            if (wait > 0) {
+                PIXELVR_LOG_INFO("MediaEngine: waiting %lld ms since the last hardware decoder session", static_cast<long long>(wait));
+                const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(wait);
+                while (std::chrono::steady_clock::now() < until && !impl_->openAborted.load(std::memory_order_acquire)) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                }
+            }
         }
         bool opened = open_with(decoder);
         if (!opened && hardware && !impl_->openAborted.load(std::memory_order_acquire)) {

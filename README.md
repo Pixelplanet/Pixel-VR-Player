@@ -474,13 +474,19 @@ also after renaming it.
 
 Requirements and tips:
 
-- **H.264, HEVC, VP9 and AV1** play on the hardware decoder (4:2:0, 8-bit). 10-bit
+- **H.264, HEVC, VP9 and AV1** play on the hardware decoder (4:2:0, 8-bit), except **VP9 up to 1080p**
+  (1920x1088 pixels), which is decoded on the CPU: the Frame's VP9 hardware session reported decode
+  errors and made short `.webm` clips jump back on the timeline. Bigger VP9 stays on the hardware. 10-bit
   HEVC Main10 and AV1 Main go through the zero-copy path (P010 + UBWC). 4:4:4, 4:2:2,
   12-bit, H.264 High 10 and 10-bit VP9 are decoded on the CPU. If the hardware decoder
   does not start, AV1 plays in software (dav1d) up to about 8K30 (10-bit: 4K60), the other
   codecs up to 4K60.
 - `PIXELVR_FORCE_SW=1` forces software decode (useful for debugging).
   `PIXELVR_AV1_SW=1` decodes only AV1 in software, `PIXELVR_AV1_10BIT_SW=1` only 10-bit AV1.
+  `PIXELVR_VP9_SW=1` / `PIXELVR_VP9_HW=1` force VP9 to the CPU / the hardware decoder at any size
+  (default: CPU up to 1080p; with both set, software wins). Whatever the codec, a hardware session that
+  reports repeated decode errors (3 within 2 s) is replaced by software at the current position, once,
+  and that file stays in software until the player restarts (log: `reopening the video in software`).
 - `PIXELVR_LOG=debug` raises log verbosity.
 - The log names no files, folders, addresses or titles, and says nothing about the vault. To include
   names for debugging, turn on Settings > Playback & Tracks > Detailed Logs, or set

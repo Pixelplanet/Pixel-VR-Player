@@ -250,7 +250,10 @@ Requirements:
   H.264 High 10 and 10-bit VP9 are decoded on the CPU. If the hardware session does
   not start, AV1 falls back to dav1d (software) up to about 8K30 (10-bit: 4K60).
 - `PIXELVR_FORCE_SW=1` forces software decode (debugging); `PIXELVR_AV1_SW=1` only
-  for AV1, `PIXELVR_AV1_10BIT_SW=1` only for 10-bit AV1.
+  for AV1, `PIXELVR_AV1_10BIT_SW=1` only for 10-bit AV1. VP9 up to 1080p is decoded in software by
+  default (the VP9 hardware session flags decode errors on short clips); `PIXELVR_VP9_HW=1` /
+  `PIXELVR_VP9_SW=1` force it either way (testing). A hardware session with repeated decode errors
+  is replaced by software for that file (see docs/PICTURE_VIEWER.md 6.4).
 - `pixelvr --ffmpeg-info` shows whether this FFmpeg has AV1 / VP9 hardware decode and
   zero-copy (drm_prime). `PIXELVR_PROBE_SECONDS=30 pixelvr --probe <clip>` decodes a
   clip headless and compares the frames delivered with the file's frame rate;

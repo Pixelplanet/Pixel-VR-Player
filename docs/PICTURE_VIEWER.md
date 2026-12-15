@@ -255,9 +255,37 @@ sshd all blocked and the headset needed a hard reset. Opening and closing a hard
 every few seconds is the pattern the Iris driver does not survive, and a slideshow is exactly that, so
 every clip engine is told `MediaEngine::setSoftwareDecodeUpTo(kClipSoftwareDecodePixels)` (any size)
 and never opens `/dev/video*`. Web clips are short and small; software VP8 / VP9 / AV1 handles them.
-Videos (and Play Folder's *video* playlist) keep the hardware decoder. `stopPictureClip()` also drops a
+Videos (and Play Folder's *video* playlist) keep the hardware decoder (VP9 up to 1080p excepted, see below). `stopPictureClip()` also drops a
 frame the renderer did not import (`ScreenState::drmFrame`), so a decoder's last reference is always
 released by its engine's close.
+
+**A `.webm` opened as a video: VP9 in software too (2026-12-15, `src/media/decoder_policy.hpp`).** The
+owner's headset log of a VP9 1280x720 / 782x720 clip opened on its own (hardware, `vp9_v4l2m2m`): right
+after the open `ERROR FFmpeg: [vp9_v4l2m2m] capture: driver decode error`, "last message repeated 3-5
+times" every ~1.5 s for the whole clip, late and dropped frames in PERF, felt as jumps back on the
+timeline. H.264 in the same session was clean, VP8 (software) too. So **VP9 up to 1920x1088 pixels is
+decoded in software by default** (`vp9InSoftware`; the cut-off is a quarter of the 4K60 that
+`softwareKeepsUp` already trusts FFmpeg's VP9 with on the Frame's CPU, and the clips above are software
+anyway); bigger VP9 stays on the hardware, zero-copy. `PIXELVR_VP9_SW=1` / `PIXELVR_VP9_HW=1` force it
+either way (both: software); `PIXELVR_FORCE_SW=1` still wins over everything. The open log says
+`vp9 8-bit WxH: software decoder (hardware: VP9 up to 1080p is decoded in software)` and then
+`codec=vp9 (software)`.
+
+**Any hardware decoder: decode errors reopen in software, once.** libavcodec's v4l2m2m marks every
+picture the driver flagged (`V4L2_BUF_FLAG_ERROR`, the "driver decode error" line) with
+`FF_DECODE_ERROR_INVALID_BITSTREAM` in `AVFrame::decode_error_flags` (checked against FFmpeg 8.0's
+`v4l2_buffers.c`), and `avcodec_receive_frame` can return `AVERROR_INVALIDDATA`; the decode thread counts
+those, never log text (`DecodeErrorWindow`: 3 within 2 s). Then it reopens the video in software through
+the seek path, at the position shown (a fresh decoder, audio re-anchored there, pause untouched), logs
+`hardware decoder X reported 3 decode errors within 2000 ms: reopening the video in software (...) at N s,
+hardware off for this file` (no file name), and drops the last flagged picture. This happens **once per
+open**; the file is **banned from the hardware** for the rest of the run (`HwBanList`, a hash of the path in
+memory; opening it again says `(hardware: it gave decode errors earlier in this session)`). Unlike the
+existing "decoder stopped" handover (`tripDecoder`, only before a dma-buf was shown) it also works after
+zero-copy frames were on screen. It opens no hardware session, so it never churns the driver; and every
+hardware open waits until `kMinHardwareOpenGapMs` (1.5 s) after the previous one (`HwOpenGate`, on the
+open worker thread; log `waiting N ms since the last hardware decoder session`). The software decoder may
+not keep up with a big file (8K); the errors would have been shown anyway.
 
 **Timeline.** A clip with a known length shows the video timeline in the dock's groove (only the
 `i / N` counter stays, at the left): drag it or push the right stick to scrub, one seek on release
