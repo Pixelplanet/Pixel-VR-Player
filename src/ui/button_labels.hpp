@@ -28,6 +28,7 @@ struct ButtonLabelState {
     bool dialog = false;           // menus: an action menu / dialog is up over the hub
     bool dialogLeftRight = false;  // ... and it takes left / right (the two-button delete confirm)
     bool optionsWork = false;      // menus: Options opens / closes File Actions (Files tab, or a menu is up)
+    bool resetDefault = false;     // menus: Options resets the selected 2D-to-3D tuning slider to default
     bool recenterWorks = false;    // menus: the hub, Downloads or Settings is open (they recenter)
     bool noStick = false;          // menus: Downloads or the download confirm (no stick / D-pad there)
     bool laserOnWeb = false;       // watching: the laser is on a web page (B = page back, stick Y scrolls)

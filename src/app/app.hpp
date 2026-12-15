@@ -7,6 +7,9 @@
 #ifdef PIXELVR_HAVE_MEDIA
 #include "app/clip_engine.hpp"
 #include "media/media_engine.hpp"
+#ifdef PIXELVR_ENABLE_DEPTH3D
+#include "media/depth3d.hpp"
+#endif
 #include "media/scrub_preview.hpp"
 #include "media/subtitle_sources.hpp"
 #endif
@@ -176,6 +179,28 @@ private:
     static constexpr float kManualFocusMaxDeg = 20.0f;
     void updateStereoShift();  // applies manualFocusDeg_ (only for a stereo 3D 180 / 360 video on slot 0)
     int64_t colorFormat_ = 0;
+#ifdef PIXELVR_ENABLE_DEPTH3D
+    bool depth3dPreferVulkan_ = false;
+    bool depth3dModelPresent_ = false;
+    bool depth3dLoadFailed_ = false;
+    bool depth3dTuningPanelEnv_ = false;   // test-only dock tuning strip (PIXELVR_2D3D_TUNING=1)
+    int depth3dTuningDragSlider_ = -1;     // active dragged slider on the dock tuning strip (-1 = none)
+    bool depth3dTuningDragDirty_ = false;  // true while a drag changed a slider (saved on release)
+    Depth3DModelStamp depth3dModelStamp_{};
+    Depth3DModelStamp depth3dFailedStamp_{};
+    std::chrono::steady_clock::time_point depth3dLastModelCheck_{};
+    std::string depth3dModelParam_;
+    uint64_t depth3dPerfCount_ = 0;
+    double depth3dPerfDepthMs_ = 0.0;
+    double depth3dPerfUploadMs_ = 0.0;
+    void refreshDepth3dModelStatus(std::chrono::steady_clock::time_point now, bool force = false);
+    bool depth3dEffectiveEnabled() const;
+    Depth3DParams depth3dEffectiveParams() const;
+    bool depth3dModelUsable() const;
+    bool depth3dEligibleForScreen(int slot) const;
+    bool depth3dDockToggleActive() const;
+    void toggleDepth3D();
+#endif
     // Menu nav stick auto-repeat: -1/+1 to step (initial press + hold), else 0.
     int navStep(float axisY, std::chrono::steady_clock::time_point now);
     int navStepX(float axisX, std::chrono::steady_clock::time_point now);
@@ -513,6 +538,7 @@ private:
         bool subtitle = false;  // a subtitle row (index -1 = off): no reload
         bool unusable = false;  // a picture subtitle track: listed so people see why it can't be picked
         std::string help;       // what this row is, in a sentence (shown under the title while it is selected)
+        bool openFormat = false;  // opens the 3D / VR Format menu (always reachable on video screens)
     };
     std::vector<TrackRow> trackRows_;
     void downloadFocusedEntry();    // network entry: download (a folder asks first)
@@ -548,6 +574,14 @@ private:
         MediaEngine engine;
         VideoFrame frame;
         DrmVideoFrame drmFrame;
+#ifdef PIXELVR_ENABLE_DEPTH3D
+        std::unique_ptr<Depth3DWorker> depth3dWorker;
+        uint64_t depth3dLastSubmittedSerial = 0;
+        std::chrono::steady_clock::time_point depth3dLastSubmitAt{};
+        std::vector<uint8_t> depth3dGrabRgba;
+        bool depth3dWasSeekPending = false;
+        bool depth3dResetAfterFade = false;
+#endif
 #endif
         bool open = false;
         bool opening = false;       // MediaEngine::open() is running on openThread
@@ -1028,6 +1062,13 @@ private:
     double perfViewCpuMs_ = 0.0;
     uint64_t perfLastLate_ = 0;
     uint64_t perfLastWaits_ = 0;
+    // 5-second video smoothness + 2D-to-3D PERF window (logged both with and without 2D3D).
+    std::chrono::steady_clock::time_point perf5sAt_{};
+    uint64_t perf5sLastLate_ = 0;
+    uint64_t perf5sLastWaits_ = 0;
+    uint64_t perf5sLastDecoded_ = 0;
+    uint64_t perf5sPresented_ = 0;
+    int perf5sLastSlot_ = -1;
     void playQueueTrack(int slot, int index);
     void updateMusicView(int slot);
     float musicScrollAccum_ = 0.0f;

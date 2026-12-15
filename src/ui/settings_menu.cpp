@@ -192,6 +192,9 @@ void SettingsMenu::open() {
     // Vault section is only reachable while the vault is unlocked.
     if (section_ == kPluginSection) section_ = kPluginsSection;  // a plugin's page reopens at the plugin list
     if (section_ == kVaultMoveSection) section_ = 4;
+#ifdef PIXELVR_ENABLE_DEPTH3D
+    if (section_ == kDepth3DSection) section_ = 0;
+#endif
     if (colorPickerTarget() >= 0) section_ = 1;
     if (section_ == kPluginsSection && plugins_) plugins_->rescan();
     railFocus_ = false;
@@ -249,6 +252,9 @@ int SettingsMenu::parentOf(int s) const {
     if (s == kPluginSection || s == kStoreSection) return kPluginsSection;
     if (s == kStoreItemSection) return storeUpdate_ ? kPluginsSection : kStoreSection;
     if (s == kVaultMoveSection) return 4;
+#ifdef PIXELVR_ENABLE_DEPTH3D
+    if (s == kDepth3DSection) return 0;
+#endif
     return -1;
 }
 
@@ -299,6 +305,9 @@ bool SettingsMenu::navigateBack() {
     vaultMoveArmed_ = false;
     refresh();
     if (from == kVaultMoveSection) selectRowWithAction(Action::MoveVault);
+#ifdef PIXELVR_ENABLE_DEPTH3D
+    if (from == kDepth3DSection) selectRowWithAction(Action::EnterDepth3D);
+#endif
     return true;
 }
 
@@ -432,6 +441,21 @@ void SettingsMenu::refresh() {
         toggle("Swap Left/Right Eye", swapEyes_, Action::ToggleSwapEyes);
         toggle("Multiple Screens", multiScreen_, Action::ToggleMultiScreen);
         toggle("Remove Black Bars", removeBlackBars_, Action::ToggleRemoveBlackBars);
+#ifdef PIXELVR_ENABLE_DEPTH3D
+        {
+            char d3dVal[64];
+            if (!depth3dModelPresent_) {
+                std::snprintf(d3dVal, sizeof(d3dVal), "Model missing");
+            } else if (depth3dEnabled()) {
+                std::snprintf(d3dVal, sizeof(d3dVal), "On  \xC2\xB7  Strength %.2f",
+                              static_cast<double>(depth3dParams().strength));
+            } else {
+                std::snprintf(d3dVal, sizeof(d3dVal), "Off  \xC2\xB7  Tune settings");
+            }
+            rows_.push_back({"2D to 3D", d3dVal, Action::EnterDepth3D});
+            rows_.back().note = "Convert flat 2D mono videos to 3D on the main screen and tune depth live.";
+        }
+#endif
     } else if (section_ == 1) {
         title_ = "Settings > UI & Appearance";
         choice("Text Size", kUiTextScaleNames[uiTextScaleIdx_ % kUiTextScaleCount],
@@ -1085,6 +1109,44 @@ void SettingsMenu::refresh() {
         rows_.push_back({"Other Folder...", "Choose in the file browser", Action::PickDownloadFolder});
         rows_.push_back({"Back to Files & Web", "", Action::BackToFilesWeb});
         hint("Downloads are saved to the checked folder.");
+#ifdef PIXELVR_ENABLE_DEPTH3D
+    } else if (section_ == kDepth3DSection) {
+        const Depth3DParams curP = depth3dParams();
+        title_ = "Settings > Display & Cinema > 2D to 3D";
+        hint(depth3dModelPresent_
+                 ? "Changes apply live while playing. Click a step, use Left / Right, or press Y to reset a row."
+                 : "ZipDepth model not found in ~/.local/share/pixelvr/depth3d/.");
+        toggle("2D to 3D", depth3dEnabled(), Action::ToggleDepth3D);
+        rows_.back().note = "Turn 2D-to-3D on or off for flat mono video on the main screen (default Off; also on the dock).";
+
+        static constexpr Action kSliderActions[kDepth3DSliderCount] = {
+            Action::CycleDepth3DStrength,
+            Action::CycleDepth3DPlane,
+            Action::CycleDepth3DNearCap,
+            Action::CycleDepth3DFarCap,
+            Action::CycleDepth3DSmoothing,
+            Action::CycleDepth3DEdgeGuard,
+        };
+        static constexpr const char* kSliderNotes[kDepth3DSliderCount] = {
+            "Overall 3D depth strength, 0 to 2 (default 0.40). Higher = stronger separation. Press Y to reset.",
+            "Which depth sits at the screen (default 35% front; old was 15%). More = more pops out in front, less behind. Press Y to reset.",
+            "Safety ceiling on pop-out in front of the screen (% of width/eye, default 0.25%). Only clamps above current Strength (~0.08% at default 0.40); acts mostly at higher Strength or more front Screen Plane. Press Y to reset.",
+            "Safety ceiling on depth behind the screen (% of width/eye, default 0.40%). Only clamps above current Strength (~0.16% at default 0.40); acts mostly at higher Strength to prevent eye divergence. Press Y to reset.",
+            "Temporal blend speed between depth maps (default Medium). Higher steadies shimmer; lower reacts faster. Press Y to reset.",
+            "Occlusion cliff guard and border softness (default Medium). Higher cuts edge stretching around foreground objects. Press Y to reset.",
+        };
+        for (int i = 0; i < kDepth3DSliderCount; ++i) {
+            const Depth3DSliderSpec& spec = depth3dSliderSpec(i);
+            const int stepIdx = depth3dSliderStepForParams(curP, i);
+            choice(spec.label, depth3dSliderFormatValue(curP, i), spec.count, stepIdx, kSliderActions[i], true,
+                   spec.names);
+            rows_.back().note = kSliderNotes[i];
+        }
+
+        rows_.push_back({"Reset to Defaults", "Restore default tuning", Action::ResetDepth3DDefaults});
+        rows_.back().note = "Reset all 2D-to-3D tuning sliders to defaults (keeps 2D to 3D On/Off as set).";
+        rows_.push_back({"Back to Display & Cinema", "", Action::Back});
+#endif
     } else if (section_ == 10) {
         title_ = "Settings > Playback & Tracks > Video Track";
         for (std::size_t i = 0; i < videoStreams_.size(); ++i) {
@@ -1181,11 +1243,52 @@ SettingsMenu::Action SettingsMenu::activate() {
         case Action::EnterAudioList: section_ = 11; selected_ = 0; refresh(); break;
         case Action::EnterLangList:  subLangList_ = false; section_ = 12; selected_ = 0; refresh(); break;
         case Action::EnterSubLangList: subLangList_ = true; section_ = 12; selected_ = 0; refresh(); break;
-        case Action::Back:
-            section_ = (section_ >= 10) ? 2 : 0;  // list -> Tracks; else -> Display
+        case Action::Back: {
+            const int from = section_;
+            section_ = (section_ >= 10 && section_ <= 12) ? 2 : 0;  // list -> Tracks; else -> Display
+            selected_ = 0;
+            refresh();
+#ifdef PIXELVR_ENABLE_DEPTH3D
+            if (from == kDepth3DSection) selectRowWithAction(Action::EnterDepth3D);
+#else
+            (void)from;
+#endif
+            break;
+        }
+#ifdef PIXELVR_ENABLE_DEPTH3D
+        case Action::EnterDepth3D:
+            section_ = kDepth3DSection;
             selected_ = 0;
             refresh();
             break;
+        case Action::ToggleDepth3D:
+            depth3dEnabled_ = !depth3dEnabled();
+            depth3dSessionForceOn_ = false;
+            saveConfig();
+            refresh();
+            break;
+        case Action::CycleDepth3DStrength:
+        case Action::CycleDepth3DPlane:
+        case Action::CycleDepth3DNearCap:
+        case Action::CycleDepth3DFarCap:
+        case Action::CycleDepth3DSmoothing:
+        case Action::CycleDepth3DEdgeGuard: {
+            int sliderIdx = 0;
+            if (act == Action::CycleDepth3DPlane) sliderIdx = static_cast<int>(Depth3DSliderId::ScreenPlane);
+            else if (act == Action::CycleDepth3DNearCap) sliderIdx = static_cast<int>(Depth3DSliderId::PopOutLimit);
+            else if (act == Action::CycleDepth3DFarCap) sliderIdx = static_cast<int>(Depth3DSliderId::BackgroundLimit);
+            else if (act == Action::CycleDepth3DSmoothing) sliderIdx = static_cast<int>(Depth3DSliderId::Smoothing);
+            else if (act == Action::CycleDepth3DEdgeGuard) sliderIdx = static_cast<int>(Depth3DSliderId::EdgeSoftness);
+            const Depth3DSliderSpec& spec = depth3dSliderSpec(sliderIdx);
+            const int curStep = depth3dSliderStepForParams(depth3dParams(), sliderIdx);
+            setDepth3dSliderStep(sliderIdx, (curStep + 1) % spec.count, true);
+            if (!isOpen()) refresh();
+            break;
+        }
+        case Action::ResetDepth3DDefaults:
+            resetDepth3DDefaults();
+            break;
+#endif
         case Action::InstallRepoPlugin:
             repoEntryToInstall_ = rows_[static_cast<size_t>(selected_)].data;  // index into the repository entries
             break;  // the app downloads and installs it
@@ -1744,6 +1847,126 @@ void SettingsMenu::setSlideshowGifLoop(bool on) {
     if (isOpen()) refresh();  // (the settings page, if it is showing, follows the dock's pill)
 }
 
+#ifdef PIXELVR_ENABLE_DEPTH3D
+void SettingsMenu::setDepth3dEnabled(bool on) {
+    const bool changed = (on != depth3dEnabled()) || depth3dSessionForceOn_;
+    depth3dSessionForceOn_ = false;
+    depth3dEnabled_ = on;
+    if (!changed) return;
+    saveConfig();
+    if (isOpen()) refresh();
+}
+
+Depth3DParams SettingsMenu::depth3dParams() const {
+    Depth3DParams p = depth3dParams_;
+    if (depth3dSessionStrength_ >= 0.0f) {
+        p.strength = depth3dSessionStrength_;
+    }
+    return depth3dClampParams(p);
+}
+
+void SettingsMenu::setDepth3dParams(const Depth3DParams& p) {
+    depth3dSessionStrength_ = -1.0f;
+    depth3dParams_ = depth3dClampParams(p);
+    saveConfig();
+    if (isOpen()) refresh();
+}
+
+bool SettingsMenu::setDepth3dSliderStep(int sliderIdx, int stepIdx, bool saveNow) {
+    if (sliderIdx < 0 || sliderIdx >= kDepth3DSliderCount) return false;
+    const Depth3DSliderSpec& spec = depth3dSliderSpec(sliderIdx);
+    const int clampedStep = std::clamp(stepIdx, 0, spec.count - 1);
+    const float nextVal = spec.values[clampedStep];
+    const bool isStrength = (sliderIdx == static_cast<int>(Depth3DSliderId::Strength));
+    const float curVal = depth3dSliderGetValue(depth3dParams(), sliderIdx);
+    const bool clearingSession = isStrength && depth3dSessionStrength_ >= 0.0f;
+    if (std::fabs(curVal - nextVal) <= 1e-6f && !clearingSession) return false;
+    if (isStrength) depth3dSessionStrength_ = -1.0f;
+    depth3dSliderSetValue(depth3dParams_, sliderIdx, nextVal);
+    depth3dParams_ = depth3dClampParams(depth3dParams_);
+    if (saveNow) saveConfig();
+    if (isOpen()) refresh();
+    return true;
+}
+
+void SettingsMenu::setDepth3dSessionOverrides(bool forceOn, float strengthOverride) {
+    depth3dSessionForceOn_ = forceOn;
+    depth3dSessionStrength_ = (strengthOverride >= 0.0f && std::isfinite(strengthOverride))
+                                  ? std::clamp(strengthOverride, 0.0f, kDepth3DMaxStrength)
+                                  : -1.0f;
+    if (isOpen() && (section_ == 0 || section_ == kDepth3DSection)) refresh();
+}
+
+void SettingsMenu::resetDepth3DDefaults() {
+    depth3dSessionStrength_ = -1.0f;
+    depth3dParams_ = Depth3DParams{};
+    saveConfig();
+    refresh();
+    status_ = "2D to 3D tuning reset to defaults.";
+}
+
+bool SettingsMenu::onResettableDepth3DRow() const {
+    if (section_ != kDepth3DSection || railFocus_) return false;
+    if (selected_ < 0 || selected_ >= static_cast<int>(rows_.size())) return false;
+    switch (rows_[static_cast<std::size_t>(selected_)].action) {
+        case Action::CycleDepth3DStrength:
+        case Action::CycleDepth3DPlane:
+        case Action::CycleDepth3DNearCap:
+        case Action::CycleDepth3DFarCap:
+        case Action::CycleDepth3DSmoothing:
+        case Action::CycleDepth3DEdgeGuard:
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool SettingsMenu::resetSelectedDepth3DRow() {
+    if (!onResettableDepth3DRow()) return false;
+    const Action act = rows_[static_cast<std::size_t>(selected_)].action;
+    std::string msg;
+    switch (act) {
+        case Action::CycleDepth3DStrength:
+            depth3dSessionStrength_ = -1.0f;
+            depth3dParams_.strength = kDepth3DDefaultStrength;
+            msg = "Depth Strength reset to default (0.40).";
+            break;
+        case Action::CycleDepth3DPlane:
+            depth3dParams_.zeroPlane = kDepth3DDefaultZeroPlane;
+            msg = "Screen Plane reset to default (35% front).";
+            break;
+        case Action::CycleDepth3DNearCap:
+            depth3dParams_.maxNearUv = kDepth3DDefaultMaxNearUv;
+            msg = "Pop-out Limit reset to default (0.25%).";
+            break;
+        case Action::CycleDepth3DFarCap:
+            depth3dParams_.maxFarUv = kDepth3DDefaultMaxFarUv;
+            msg = "Background Limit reset to default (0.40%).";
+            break;
+        case Action::CycleDepth3DSmoothing:
+            depth3dParams_.smoothing = kDepth3DDefaultSmoothing;
+            msg = "Depth Smoothing reset to default (Medium).";
+            break;
+        case Action::CycleDepth3DEdgeGuard:
+            depth3dParams_.edgeGuard = kDepth3DDefaultEdgeGuard;
+            msg = "Edge Softness reset to default (Medium).";
+            break;
+        default:
+            return false;
+    }
+    saveConfig();
+    refresh();
+    status_ = msg;
+    return true;
+}
+
+void SettingsMenu::setDepth3dModelPresent(bool present) {
+    if (depth3dModelPresent_ == present) return;
+    depth3dModelPresent_ = present;
+    if (isOpen() && (section_ == 0 || section_ == kDepth3DSection)) refresh();
+}
+#endif
+
 std::string SettingsMenu::audioLanguage() const {
     return kLangCodes[audioLangIdx_ % kLangCount];
 }
@@ -2248,6 +2471,15 @@ void SettingsMenu::loadConfig() {
             else if (key == "browser_sort_rev") browserSortRev_ = (val == "1");
             else if (key == "music_shuffle") musicShuffle_ = (val == "1" || val == "true");
             else if (key == "music_repeat") musicRepeat_ = std::clamp(std::stoi(val), 0, 2);
+#ifdef PIXELVR_ENABLE_DEPTH3D
+            else if (key == "depth3d_enabled") depth3dEnabled_ = (val == "1" || val == "true");
+            else if (key == "depth3d_strength") depth3dParams_.strength = std::stof(val);
+            else if (key == "depth3d_zero_plane") depth3dParams_.zeroPlane = std::stof(val);
+            else if (key == "depth3d_near_cap") depth3dParams_.maxNearUv = std::stof(val);
+            else if (key == "depth3d_far_cap") depth3dParams_.maxFarUv = std::stof(val);
+            else if (key == "depth3d_smoothing") depth3dParams_.smoothing = std::stof(val);
+            else if (key == "depth3d_edge_guard") depth3dParams_.edgeGuard = std::stof(val);
+#endif
         } catch (const std::exception&) {
             PIXELVR_LOG_WARN("Ignoring malformed setting '%s' in %s", key.c_str(), path.c_str());
         }
@@ -2259,6 +2491,9 @@ void SettingsMenu::loadConfig() {
     // A file from before the picker: the saved choice becomes its colour (written as RGB from the next save on).
     if (!textRgbSeen && oldTextColorIdx >= 0) uiTextRgb_ = uicolor::kTextSwatches[oldTextColorIdx].rgb;
     if (!accentRgbSeen && oldAccentColorIdx >= 0) uiAccentRgb_ = uicolor::kAccentSwatches[oldAccentColorIdx].rgb;
+#ifdef PIXELVR_ENABLE_DEPTH3D
+    depth3dParams_ = depth3dClampParams(depth3dParams_);
+#endif
     log::set_detailed(detailedLogs_);
     PIXELVR_LOG_INFO("Loaded settings from %s", path.c_str());
 }
@@ -2334,6 +2569,15 @@ void SettingsMenu::saveConfig() const {
             file << "browser_sort_rev=" << (browserSortRev_ ? 1 : 0) << "\n";
             file << "music_shuffle=" << (musicShuffle_ ? 1 : 0) << "\n";
             file << "music_repeat=" << musicRepeat_ << "\n";
+#ifdef PIXELVR_ENABLE_DEPTH3D
+            file << "depth3d_enabled=" << (depth3dEnabled_ ? 1 : 0) << "\n";
+            file << "depth3d_strength=" << depth3dParams_.strength << "\n";
+            file << "depth3d_zero_plane=" << depth3dParams_.zeroPlane << "\n";
+            file << "depth3d_near_cap=" << depth3dParams_.maxNearUv << "\n";
+            file << "depth3d_far_cap=" << depth3dParams_.maxFarUv << "\n";
+            file << "depth3d_smoothing=" << depth3dParams_.smoothing << "\n";
+            file << "depth3d_edge_guard=" << depth3dParams_.edgeGuard << "\n";
+#endif
             if (!quickPath_.empty()) {
                 file << "quick_path=" << quickPath_ << "\n";
             }

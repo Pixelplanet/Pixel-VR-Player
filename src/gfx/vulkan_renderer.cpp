@@ -5,6 +5,7 @@
 
 #include "gfx/gltf_mesh.hpp"
 #include "gfx/ui_tokens.hpp"
+#include "media/depth3d.hpp"
 #include "media/media_engine.hpp"
 #include "net/remote_fs.hpp"
 #include "xr/xr_context.hpp"
@@ -292,6 +293,14 @@ constexpr float kStripGapY = 0.024f;  // dock top -> strip bottom, and strip top
 // Where the filmstrip's cells are (panel y), when it shows, and how much room above the dock it needs.
 inline float stripCentreY() { return kBarY + kDockHalfH + kStripGapY + 0.5f * VulkanRenderer::kFilmstripCellH; }
 inline float stripRoomY() { return kStripGapY + VulkanRenderer::kFilmstripCellH + kStripGapY; }
+#ifdef PIXELVR_ENABLE_DEPTH3D
+// Test-only 3D tuning strip (PIXELVR_2D3D_TUNING=1): sits right above the dock, or stacks above the filmstrip.
+inline float depth3dTuningRoomY() { return kDepth3DTuningPanelH + kStripGapY; }
+inline Depth3DTuningLayout depth3dTuningLayout(bool stripOn) {
+    const float anchorBottom = kBarY + kDockHalfH + (stripOn ? stripRoomY() : kStripGapY);
+    return depth3dComputeTuningLayout(anchorBottom, kDockHalfW, kStripGapY);
+}
+#endif
 // A picture's turn buttons (screen overlay, model units: the screen is +-1.6 x +-0.9).
 constexpr float kTurnBtnR = 0.085f;
 constexpr float kTurnBtnY = -0.73f;     // lower corners, below the arrows' band (v 0.15 .. 0.85)
@@ -303,8 +312,16 @@ constexpr float kBarFill = 0.4f;           // the bar layer: the bar's share of 
 constexpr float kFilmstripReturnR = 0.030f;    // "back to the current one": a round button
 constexpr float kFilmstripReturnGap = 0.014f;  // (right of the strip)
 // The row above the dock that the return hint, a pill's tooltip and the plugin gauge use (their centre
-// 4 cm above the dock's top edge): one strip higher while the filmstrip shows, so no cell is covered.
-inline float dockOverlayY(bool stripOn) { return kBarY + kDockHalfH + 0.040f + (stripOn ? stripRoomY() : 0.0f); }
+// 4 cm above the dock's top edge): moves up for the filmstrip and/or test-only 3D tuning strip.
+inline float dockOverlayY(bool stripOn, bool tuningOn = false) {
+#ifdef PIXELVR_ENABLE_DEPTH3D
+    const float tuningRoom = tuningOn ? depth3dTuningRoomY() : 0.0f;
+#else
+    (void)tuningOn;
+    const float tuningRoom = 0.0f;
+#endif
+    return kBarY + kDockHalfH + 0.040f + (stripOn ? stripRoomY() : 0.0f) + tuningRoom;
+}
 constexpr float kScreenPillCx = -0.325f;  // the "Screen N" pill, left of the row's buttons
 inline bool is_screen_row_button(int b) {
     using Btn = VulkanRenderer::CtrlButton;
@@ -1142,9 +1159,13 @@ VulkanRenderer::~VulkanRenderer() {
         if (depthMemory_ != VK_NULL_HANDLE)
             vkFreeMemory(device_, depthMemory_, nullptr);
         for (VideoSlot& v : videoSlots_) {
+            destroyDepthResources(v);
+            destroyDepthGrabResources(v);
             destroyVideoResources(v);
             destroyYcbcr(v);
         }
+        destroyDepthDummy();
+        if (depthSampler_ != VK_NULL_HANDLE) vkDestroySampler(device_, depthSampler_, nullptr);
         if (sampler_ != VK_NULL_HANDLE) vkDestroySampler(device_, sampler_, nullptr);
         if (descriptorPool_ != VK_NULL_HANDLE)
             vkDestroyDescriptorPool(device_, descriptorPool_, nullptr);
@@ -2511,6 +2532,10 @@ bool VulkanRenderer::createRenderResources(
     allocInfo.commandBufferCount = 1;
     PIXELVR_VK_CHECK(vkAllocateCommandBuffers(device_, &allocInfo, &uploadCmd_));
     PIXELVR_VK_CHECK(vkCreateFence(device_, &fenceInfo, nullptr, &uploadFence_));
+
+    if (!createDepthDummy()) {
+        return false;
+    }
 
     if (!recreateSwapchainTargets(swapchains)) {
         return false;
@@ -3989,6 +4014,11 @@ void VulkanRenderer::updatePointer() {
     filmstripReturnHover_ = false;
     pointerOnFilmstrip_ = false;
     filmstripPointerX_ = 0.0f;
+#ifdef PIXELVR_ENABLE_DEPTH3D
+    depth3dTuningHit_ = {};
+    depth3dTuningPtrValid_ = false;
+    depth3dTuningPtrX_ = 0.0f;
+#endif
     screenSkipSlot_ = -1;
     // (A single flat screen too: it can be dragged with the trigger.)
     const bool screensPointable = (multiScreenActive_ || anyWeb || projectionMode_ == ProjectionMode::Flat) && !hubOpen &&
@@ -4566,6 +4596,12 @@ void VulkanRenderer::updatePointer() {
             takeScreenHit();
             break;
         }
+#ifdef PIXELVR_ENABLE_DEPTH3D
+        if (depth3dTuningVisible_) {
+            depth3dTuningPtrValid_ = true;
+            depth3dTuningPtrX_ = hx;
+        }
+#endif
 
         // Draggable timeline track (top band of dock): a picture screen has none (a clip in the
         // slideshow with a known length has)
@@ -4658,6 +4694,21 @@ void VulkanRenderer::updatePointer() {
                 break;
             }
         }
+#ifdef PIXELVR_ENABLE_DEPTH3D
+        // Test-only 3D tuning strip above the dock (or stacked above the filmstrip when shown).
+        if (depth3dTuningVisible_) {
+            const bool stripOn = filmstrip_.active && !filmstrip_.items.empty();
+            const Depth3DTuningLayout tl = depth3dTuningLayout(stripOn);
+            const Depth3DTuningHit th = depth3dHitTestTuning(tl, hx, hyy);
+            if (th.onPanel) {
+                hitHere(world.x, world.y, world.z);
+                pointerButton_ = -1;
+                pointerOnDock_ = true;
+                depth3dTuningHit_ = th;
+                break;
+            }
+        }
+#endif
 
         // Catch the laser on the dock background plate so the beam never shoots to infinity
         const float dockBottom = kBarY - kDockHalfH -
@@ -5152,21 +5203,27 @@ void VulkanRenderer::renderLayersBefore(XrContext& xr, const XrView* views, uint
         // upward; nothing of the dock's window reaches below the dock and its screen row any more.
         const bool stripOn = filmstrip_.active && !filmstrip_.items.empty();
         const float stripRoom = stripOn ? stripRoomY() : 0.0f;
+#ifdef PIXELVR_ENABLE_DEPTH3D
+        const float tuningRoom = depth3dTuningVisible_ ? depth3dTuningRoomY() : 0.0f;
+#else
+        const float tuningRoom = 0.0f;
+#endif
+        const float stackRoom = stripRoom + tuningRoom;
         const float bottom = kBarY - kDockHalfH - rowExtra - kMargin;
         // The return-hint pill (top edge kBarY + kDockHalfH + 0.066) widens the window only while it shows.
         const bool hintOn = !dockHintText_.empty() && (dockHintLeft_ > 0.0f || dockHintAlpha_ > 0.0f);
         // A plugin gauge pill sits in the same row (or one row higher while the hint shows).
         const bool gaugeOn = pluginGaugeValue_ >= 0.0f || pluginGaugeAlpha_ > 0.0f;
-        float above = stripRoom + (hintOn ? 0.070f : 0.0f) + (gaugeOn ? (hintOn ? 0.062f : 0.070f) : 0.0f);
+        float above = stackRoom + (hintOn ? 0.070f : 0.0f) + (gaugeOn ? (hintOn ? 0.062f : 0.070f) : 0.0f);
         // A flank pill's / the time readout's tooltip: one row above the dock (over the hint and the
         // gauge). The window ended at the dock's top edge, so it showed as a cut-off sliver there.
         if (dockTipAbove()) {
             const float rows = (hintOn ? 1.0f : 0.0f) + (gaugeOn ? 1.0f : 0.0f);
-            above = std::max(above, stripRoom + 0.040f + 0.026f + 0.062f * rows);
+            above = std::max(above, stackRoom + 0.040f + 0.026f + 0.062f * rows);
         }
         // While the timeline is pointed at, the scrub bubble and its keyframe preview rise above the
-        // dock: one strip higher still when the filmstrip shows (the preview moves with it).
-        const float top = kBarY + (pointerOnTimeline_ ? std::max(0.40f + stripRoom, kDockHalfH + above)
+        // dock: one strip higher still when the filmstrip / tuning strip shows.
+        const float top = kBarY + (pointerOnTimeline_ ? std::max(0.40f + stackRoom, kDockHalfH + above)
                                                        : kDockHalfH + above) + kMargin;
         pass.cx = 0.0f;
         pass.cy = 0.5f * (bottom + top);
@@ -5304,6 +5361,7 @@ void VulkanRenderer::renderLayersAfter(XrContext& xr, const XrView* views, uint3
         if (!sh.valid || sh.halfW <= 0.0f || sh.halfH <= 0.0f) continue;
         ScreenLayer& L = screenLayers_[slot];
         const bool web = webSlots_[slot] && webTex_[slot].initialized;
+        const bool depth3d = !web && depth3dActive(slot);
         const VideoSlot& v = videoSlots_[slot];
         const bool ycbcr = !web && v.usingDmabuf && v.resolveImage != VK_NULL_HANDLE;
         // Source frame size (the whole frame: both views of 3D content).
@@ -5314,12 +5372,16 @@ void VulkanRenderer::renderLayersAfter(XrContext& xr, const XrView* views, uint3
             srcH = static_cast<int>(std::lround(srcH * v.drmUvScaleY));
         }
         if (srcW <= 0 || srcH <= 0) continue;
+        // 2D-to-3D renders two per-eye views side-by-side into the screen layer
+        // from the mono video source.
+        if (depth3d) srcW *= 2;
         // Letterbox: the copy leaves the bars out, so the image is only as tall as the picture.
         if (!web && letterboxFor(slot) > 0.0f) {
             srcH = std::max(2, static_cast<int>(std::lround(srcH * (1.0f - 2.0f * letterboxFor(slot)))));
         }
         const StereoMode st = web ? StereoMode::Mono
-                                  : ((slot == 0) ? stereoMode_ : screenPlacements_[slot].stereo);
+                                  : (depth3d ? StereoMode::SideBySide
+                                             : ((slot == 0) ? stereoMode_ : screenPlacements_[slot].stereo));
         // Texels wanted across the frame, from the screen's angular size.
         const Vec3 c{sh.center[0], sh.center[1], sh.center[2]};
         const float dist = std::max(length(c - head), 0.3f);
@@ -5328,19 +5390,21 @@ void VulkanRenderer::renderLayersAfter(XrContext& xr, const XrView* views, uint3
         const int wantW = static_cast<int>(angW * kTexelsPerDegree * viewsAcross);
         // Per view, so the next content in this slot (another 3D layout) is judged right at once.
         L.wantW = static_cast<int>(angW * kTexelsPerDegree);
+        const int srcWantW = depth3d ? L.wantW : wantW;
         // A held (paused) frame converted at half size for a screen that has since grown: convert it
         // again at full size now, as no new frame would do it. (Growing past 115%, as at import.)
         if (ycbcr && L.halfResolve && !v.directMode && v.drmImage != VK_NULL_HANDLE && v.importW > 0 &&
-            (!resolveHalf_ || wantW > v.importW / 2 + v.importW * 3 / 40)) {
+            (!resolveHalf_ || srcWantW > v.importW / 2 + v.importW * 3 / 40)) {
             VideoSlot& vm = videoSlots_[slot];
             vkDeviceWaitIdle(device_);
             if (createResolveTarget(vm, vm.importW, vm.importH, true)) {
                 resolveFrame(vm, vm.drmImage, false, true);
                 L.halfResolve = false;
                 PIXELVR_LOG_INFO("Video resolve slot %d: held frame back to %dx%d (layer wants %d)", slot,
-                                 vm.importW, vm.importH, wantW);
+                                 vm.importW, vm.importH, srcWantW);
                 srcW = static_cast<int>(std::lround(vm.resolveW * vm.drmUvScaleX));
                 srcH = static_cast<int>(std::lround(vm.resolveH * vm.drmUvScaleY));
+                if (depth3d) srcW *= 2;
                 if (letterboxFor(slot) > 0.0f) {
                     srcH = std::max(2, static_cast<int>(std::lround(srcH * (1.0f - 2.0f * letterboxFor(slot)))));
                 }
@@ -6103,9 +6167,30 @@ void VulkanRenderer::recordScreenCopy(int slot, const ScreenLayer& L, uint32_t i
             }
             push.stereo[0] = 0.0f;  // whole frame; the layers pick each eye's half
             push.stereo[3] = 0.0f;  // flat: the compositor bends the layer
-            vkCmdPushConstants(commandBuffer_, layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
-                               sizeof(PushConstants), &push);
-            vkCmdDraw(commandBuffer_, 64 * 6, 1, 0, 0);
+            if (depth3dActive(slot)) {
+                fillDepthPush(slot, push.extra, push.range[3]);
+                const int halfW = L.targets.width / 2;
+                const int innerH = std::max(L.targets.height - 2, 1);
+                for (int eye = 0; eye < 2; ++eye) {
+                    const int vx = (eye == 0) ? 1 : halfW;
+                    const int vw = (eye == 0) ? std::max(halfW - 1, 1) : std::max(L.targets.width - halfW - 1, 1);
+                    VkViewport eyeVp{static_cast<float>(vx), 1.0f, static_cast<float>(vw),
+                                     static_cast<float>(innerH), 0.0f, 1.0f};
+                    VkRect2D eyeSc{{vx, 1}, {static_cast<uint32_t>(vw), static_cast<uint32_t>(innerH)}};
+                    vkCmdSetViewport(commandBuffer_, 0, 1, &eyeVp);
+                    vkCmdSetScissor(commandBuffer_, 0, 1, &eyeSc);
+                    push.stereo[1] = static_cast<float>(eye);
+                    push.stereo[2] = 0.0f;  // renderLayersAfter applies swapEyes_ when choosing the half
+                    vkCmdPushConstants(commandBuffer_, layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                                       0, sizeof(PushConstants), &push);
+                    vkCmdDraw(commandBuffer_, 64 * 6, 1, 0, 0);
+                }
+                vkCmdSetViewport(commandBuffer_, 0, 1, &vp);
+            } else {
+                vkCmdPushConstants(commandBuffer_, layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
+                                   sizeof(PushConstants), &push);
+                vkCmdDraw(commandBuffer_, 64 * 6, 1, 0, 0);
+            }
             vkCmdSetScissor(commandBuffer_, 0, 1, &sc);
         }
     }
@@ -6117,7 +6202,8 @@ void VulkanRenderer::recordScreenCopy(int slot, const ScreenLayer& L, uint32_t i
         glyphMapped_[3] != nullptr) {
         const bool sel = badge >= 10;
         const StereoMode st = L.web ? StereoMode::Mono
-                                    : ((slot == 0) ? stereoMode_ : screenPlacements_[slot].stereo);
+                                    : (depth3dActive(slot) ? StereoMode::SideBySide
+                                                           : ((slot == 0) ? stereoMode_ : screenPlacements_[slot].stereo));
         const int views = (st == StereoMode::Mono) ? 1 : 2;
         const float w = static_cast<float>(L.targets.width);
         const float h = static_cast<float>(L.targets.height);
@@ -6193,7 +6279,9 @@ void VulkanRenderer::recordScreenCopy(int slot, const ScreenLayer& L, uint32_t i
     }
     if (screenOverlayKey(slot) != 0 && uiPipelineLayer_ != VK_NULL_HANDLE && textPipelineLayer_ != VK_NULL_HANDLE &&
         textReady_ && glyphMapped_[3] != nullptr) {
-        const StereoMode st = L.web ? StereoMode::Mono : ((slot == 0) ? stereoMode_ : screenPlacements_[slot].stereo);
+        const StereoMode st = L.web ? StereoMode::Mono
+                                    : (depth3dActive(slot) ? StereoMode::SideBySide
+                                                           : ((slot == 0) ? stereoMode_ : screenPlacements_[slot].stereo));
         const int views = (st == StereoMode::Mono) ? 1 : 2;
         const float w = static_cast<float>(L.targets.width);
         const float h = static_cast<float>(L.targets.height);
@@ -8030,6 +8118,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                     push.stereo[1] = static_cast<float>(viewIndex);
                     push.stereo[2] = swapEyes_ ? 1.0f : 0.0f;
                     push.stereo[3] = curvature;
+                    fillDepthPush(slot, push.extra, push.range[3]);
                     vkCmdPushConstants(commandBuffer_, layout,
                                        VK_SHADER_STAGE_VERTEX_BIT |
                                            VK_SHADER_STAGE_FRAGMENT_BIT,
@@ -8485,9 +8574,10 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                 if (hovered && enabled) {
                     drawGlow(vpPanel, r.cx, r.cy, r.hw, r.hh, tok::kGlowSpread, hoverGlow);
                 }
+                const bool fmtLit = (cb == CtrlButton::FormatToggle) && enabled && hudFormatActive_;
                 drawBox(vpPanel, r.cx, r.cy, r.hw, r.hh, enabled ? bg : disabledBg, tok::kRadiusPill,
-                        !enabled ? tok::kBorderRest : (toggleLit ? tok::kBorderStrong : borderM),
-                        !enabled ? kGlassRimFaint : (toggleLit ? btnBorderHover : border));
+                        !enabled ? tok::kBorderRest : ((toggleLit || fmtLit) ? tok::kBorderStrong : borderM),
+                        !enabled ? kGlassRimFaint : ((toggleLit || fmtLit) ? btnBorderHover : border));
             } else if (cb == CtrlButton::Files || cb == CtrlButton::Recenter || cb == CtrlButton::Volume) {
                 if (hovered) {
                     drawGlow(vpPanel, r.cx, r.cy, r.hw, r.hh, tok::kGlowSpread, hoverGlow);
@@ -8745,7 +8835,12 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                 const float pvHalfH = pvHalfW * 9.0f / 16.0f;
                 const float pvX = std::clamp(rawScrubX, -trackHalfW + pvHalfW, trackHalfW - pvHalfW);
                 const bool stripOn = filmstrip_.active && !filmstrip_.items.empty();
-                const float pvY = bubbleY + bubbleHh + 0.012f + pvHalfH + (stripOn ? stripRoomY() : 0.0f);
+#ifdef PIXELVR_ENABLE_DEPTH3D
+                const float tuningRoom = depth3dTuningVisible_ ? depth3dTuningRoomY() : 0.0f;
+#else
+                const float tuningRoom = 0.0f;
+#endif
+                const float pvY = bubbleY + bubbleHh + 0.012f + pvHalfH + (stripOn ? stripRoomY() : 0.0f) + tuningRoom;
                 drawBox(vpPanel, pvX, pvY, pvHalfW + 0.006f, pvHalfH + 0.006f, glassControlT.data(), tok::kRadiusM,
                         tok::kBorderStrong, kGlassRim);
                 bindPipe(thumbPipeline_);
@@ -8814,7 +8909,12 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                 const float rowsBelow = (hintUp ? 1.0f : 0.0f) + (gaugeUp ? 1.0f : 0.0f);
                 dockTipX = std::clamp(rT.cx, -kDockHalfW + dockTipHw + 0.01f, kDockHalfW - dockTipHw - 0.01f);
                 const bool stripOn = filmstrip_.active && !filmstrip_.items.empty();
-                dockTipY = above ? dockOverlayY(stripOn) + 0.062f * rowsBelow : rT.cy + 0.075f;
+#ifdef PIXELVR_ENABLE_DEPTH3D
+                const bool tuningOn = depth3dTuningVisible_;
+#else
+                const bool tuningOn = false;
+#endif
+                dockTipY = above ? dockOverlayY(stripOn, tuningOn) + 0.062f * rowsBelow : rT.cy + 0.075f;
             }
             // The time readout is clickable: it lights up like a button under the laser.
             if (pointerOnTimeToggle_ && transportDuration_ > 0.0) {
@@ -8836,7 +8936,11 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
         // Return hint: a glass pill 1.4 cm above the dock's top edge (centre
         // kBarY + kDockHalfH + 0.040, half-height 0.026), same style as the scrub bubble.
         const float hintHh = 0.026f;
+#ifdef PIXELVR_ENABLE_DEPTH3D
+        const float hintY = dockOverlayY(filmstrip_.active && !filmstrip_.items.empty(), depth3dTuningVisible_);
+#else
         const float hintY = dockOverlayY(filmstrip_.active && !filmstrip_.items.empty());
+#endif
         const float hintHw = dockHintText_.empty()
                                  ? 0.0f
                                  : std::clamp(0.5f * measureString(tipSc, dockHintText_) + 0.034f, 0.14f, 0.62f);
@@ -9093,6 +9197,105 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
             }
         }
         }
+#ifdef PIXELVR_ENABLE_DEPTH3D
+        // ---------------------------------------------------------------------
+        // Test-only 3D tuning strip above the dock (only when PIXELVR_2D3D_TUNING=1).
+        // Stacks cleanly above the filmstrip when the filmstrip is visible.
+        // ---------------------------------------------------------------------
+        if (depth3dTuningVisible_) {
+            const bool stripOn = filmstrip_.active && !filmstrip_.items.empty();
+            const Depth3DTuningLayout tl = depth3dTuningLayout(stripOn);
+            flushText();
+            bindPipe(uiPipeline_);
+            drawGlow(vpPanel, tl.panel.cx, tl.panel.cy - 0.008f, tl.panel.hw, tl.panel.hh, 0.05f, dockShadow, 0.14f, true);
+            drawGlass(tl.panel.cx, tl.panel.cy, tl.panel.hw, tl.panel.hh, glassPanelT.data(),
+                      relM(tok::kRadiusL, tl.panel.hw, tl.panel.hh),
+                      relM(tok::kBorderStrong, tl.panel.hw, tl.panel.hh), kGlassRim);
+
+            for (int i = 0; i < kDepth3DSliderCount; ++i) {
+                const Depth3DSliderSpec& spec = depth3dSliderSpec(i);
+                const Depth3DTuningSliderGeom& g = tl.sliders[i];
+                const bool dragging = (depth3dTuningDragSlider_ == i);
+                const bool hovered = dragging || (depth3dTuningDragSlider_ < 0 && depth3dTuningHit_.slider == i);
+                if (hovered) {
+                    drawGlow(vpPanel, g.card.cx, g.card.cy, g.card.hw, g.card.hh, tok::kGlowSpread, hoverGlow);
+                }
+                drawBox(vpPanel, g.card.cx, g.card.cy, g.card.hw, g.card.hh,
+                        hovered ? glassCardHoverT.data() : glassCardT.data(), tok::kRadiusM,
+                        hovered ? tok::kBorderStrong : tok::kBorderRest,
+                        hovered ? btnBorderHover : kGlassRimFaint);
+
+                // Horizontal slider track + accent fill + discrete step ticks + knob
+                const float trackHalfW = 0.5f * (g.trackX1 - g.trackX0);
+                const float trackCx = 0.5f * (g.trackX0 + g.trackX1);
+                constexpr float kTrackHalfH = 0.0050f;
+                drawUiElement(vpPanel, trackCx, g.trackY, trackHalfW, kTrackHalfH,
+                              UiShape::RoundedBox, tok::kTrack.data(), 1.0f);
+
+                const int curStep = depth3dSliderStepForParams(depth3dTuningParams_, i);
+                const float frac = depth3dSliderFractionForStep(i, curStep);
+                const float knobX = g.trackX0 + (g.trackX1 - g.trackX0) * frac;
+                if (frac > 0.001f) {
+                    const float fillHw = 0.5f * (knobX - g.trackX0);
+                    drawUiElement(vpPanel, g.trackX0 + fillHw, g.trackY, fillHw, kTrackHalfH,
+                                  UiShape::RoundedBox, themeAccentCol, 1.0f);
+                }
+                for (int s = 0; s < spec.count; ++s) {
+                    const float sf = depth3dSliderFractionForStep(i, s);
+                    const float sx = g.trackX0 + (g.trackX1 - g.trackX0) * sf;
+                    const bool hovStep = hovered && !dragging && depth3dTuningHit_.step == s;
+                    const float dotR = hovStep ? 0.0055f : 0.0028f;
+                    const float dotCol[4] = {
+                        hovStep ? themeAccentCol[0] : 1.0f,
+                        hovStep ? themeAccentCol[1] : 1.0f,
+                        hovStep ? themeAccentCol[2] : 1.0f,
+                        hovStep ? 0.95f : (s <= curStep ? 0.65f : 0.30f)};
+                    drawUiElement(vpPanel, sx, g.trackY, dotR, dotR, UiShape::RoundedBox, dotCol, 1.0f);
+                }
+                const float knobHw = hovered ? 0.0115f : 0.0095f;
+                const float knobHh = hovered ? 0.0175f : 0.0150f;
+                drawBox(vpPanel, knobX, g.trackY, knobHw, knobHh, tok::kKnob.data(), tok::kRadiusPill,
+                        hovered ? tok::kBorderStrong : tok::kBorderRest,
+                        hovered ? btnBorderHover : kGlassRim);
+            }
+
+            // Right-hand Reset button
+            const bool resetHov = (depth3dTuningDragSlider_ < 0 && depth3dTuningHit_.onReset);
+            if (resetHov) {
+                drawGlow(vpPanel, tl.resetBtn.cx, tl.resetBtn.cy, tl.resetBtn.hw, tl.resetBtn.hh,
+                         tok::kGlowSpread, hoverGlow);
+            }
+            drawBox(vpPanel, tl.resetBtn.cx, tl.resetBtn.cy, tl.resetBtn.hw, tl.resetBtn.hh,
+                    resetHov ? glassCardHoverT.data() : glassControlT.data(), tok::kRadiusPill,
+                    resetHov ? tok::kBorderStrong : tok::kBorderRest,
+                    resetHov ? btnBorderHover : kGlassRim);
+
+            if (textReady_) {
+                for (int i = 0; i < kDepth3DSliderCount; ++i) {
+                    const Depth3DSliderSpec& spec = depth3dSliderSpec(i);
+                    const Depth3DTuningSliderGeom& g = tl.sliders[i];
+                    const bool hovered = (depth3dTuningDragSlider_ == i) ||
+                                         (depth3dTuningDragSlider_ < 0 && depth3dTuningHit_.slider == i);
+                    const std::string valStr = depth3dSliderFormatValue(depth3dTuningParams_, i);
+                    const float valW = std::min(0.20f, measureString(scBody, valStr));
+                    const float leftX = g.card.cx - g.card.hw + 0.022f;
+                    const float rightX = g.card.cx + g.card.hw - 0.022f;
+                    const float maxLabelW = std::max(0.10f, (rightX - leftX) - valW - 0.018f);
+                    drawFit(leftX, g.labelY, maxLabelW, scSecondary, hovered ? themeTextCol : textSecondaryCol,
+                            spec.label);
+                    withHeadingFont([&] {
+                        drawFit(rightX - valW, g.labelY, 0.20f, scBody, hovered ? accentTextCol : themeTextCol, valStr);
+                    });
+                }
+                withHeadingFont([&] {
+                    drawFitCentered(tl.resetBtn.cx, tl.badgeY, tl.resetBtn.hw * 2.0f, scCaption, accentTextCol,
+                                    "3D TUNE");
+                });
+                drawFitCentered(tl.resetBtn.cx, tl.resetBtn.cy, tl.resetBtn.hw * 1.80f, scBody, themeTextCol, "Reset");
+                flushText();
+            }
+        }
+#endif
     }
 
     // =========================================================================
@@ -13501,8 +13704,31 @@ bool VulkanRenderer::createSamplerAndDescriptors() {
     samplerInfo.borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK;
     PIXELVR_VK_CHECK(vkCreateSampler(device_, &samplerInfo, nullptr, &sampler_));
 
-    VkDescriptorSetLayoutBinding bindings[2]{};
-    for (uint32_t i = 0; i < 2; ++i) {
+    // Linear clamp-to-edge sampler for 512x288 2D-to-3D depth textures.
+    VkSamplerCreateInfo dsi{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+    dsi.magFilter = VK_FILTER_LINEAR;
+    dsi.minFilter = VK_FILTER_LINEAR;
+    dsi.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    dsi.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    dsi.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    dsi.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    dsi.minLod = 0.0f;
+    dsi.maxLod = 0.0f;
+    dsi.borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK;
+    PIXELVR_VK_CHECK(vkCreateSampler(device_, &dsi, nullptr, &depthSampler_));
+
+    VkFormatProperties depthFp{};
+    vkGetPhysicalDeviceFormatProperties(physicalDevice_, VK_FORMAT_R16_UNORM, &depthFp);
+    const VkFormatFeatureFlags needDepthFeats =
+        VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
+        VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+    depthTexFormat_ = ((depthFp.optimalTilingFeatures & needDepthFeats) == needDepthFeats)
+                          ? VK_FORMAT_R16_UNORM
+                          : VK_FORMAT_R8_UNORM;
+
+    // Bindings 0..1: luma + chroma; bindings 2..3: ping-pong depth textures (depth0, depth1).
+    VkDescriptorSetLayoutBinding bindings[4]{};
+    for (uint32_t i = 0; i < 4; ++i) {
         bindings[i].binding = i;
         bindings[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         bindings[i].descriptorCount = 1;
@@ -13511,14 +13737,14 @@ bool VulkanRenderer::createSamplerAndDescriptors() {
 
     VkDescriptorSetLayoutCreateInfo layoutInfo{
         VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-    layoutInfo.bindingCount = 2;
+    layoutInfo.bindingCount = 4;
     layoutInfo.pBindings = bindings;
     PIXELVR_VK_CHECK(vkCreateDescriptorSetLayout(device_, &layoutInfo, nullptr,
                                                  &descriptorSetLayout_));
 
     VkDescriptorPoolSize poolSize{};
     poolSize.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    poolSize.descriptorCount = 2 * kMaxVideoSlots;
+    poolSize.descriptorCount = 4 * kMaxVideoSlots;
 
     VkDescriptorPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     poolInfo.maxSets = kMaxVideoSlots;
@@ -13651,6 +13877,7 @@ bool VulkanRenderer::createVideoResources(VideoSlot& v, int width, int height) {
         writes[i].pImageInfo = &infos[i];
     }
     vkUpdateDescriptorSets(device_, 2, writes, 0, nullptr);
+    writeDepthDescriptors(v);
 
     v.videoWidth = width;
     v.videoHeight = height;
@@ -13830,20 +14057,23 @@ bool VulkanRenderer::createYcbcrPipeline(VideoSlot& v, uint32_t fourcc, int colo
         PIXELVR_VK_CHECK(vkCreateSampler(device_, &rs, nullptr, &v.resolveSampler));
     }
     {
-        VkDescriptorSetLayoutBinding b{};
-        b.binding = 0;
-        b.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-        b.descriptorCount = 1;
-        b.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+        // Binding 0: resolved RGBA video; bindings 1..2: ping-pong 2D-to-3D depth maps.
+        VkDescriptorSetLayoutBinding b[3]{};
+        for (uint32_t i = 0; i < 3; ++i) {
+            b[i].binding = i;
+            b[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            b[i].descriptorCount = 1;
+            b[i].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+        }
         VkDescriptorSetLayoutCreateInfo li{
             VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-        li.bindingCount = 1;
-        li.pBindings = &b;
+        li.bindingCount = 3;
+        li.pBindings = b;
         PIXELVR_VK_CHECK(vkCreateDescriptorSetLayout(device_, &li, nullptr,
                                                      &v.resolveSetLayout));
         VkDescriptorPoolSize ps{};
         ps.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-        ps.descriptorCount = 1;
+        ps.descriptorCount = 3;
         VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
         pi.maxSets = 1;
         pi.poolSizeCount = 1;
@@ -13854,6 +14084,7 @@ bool VulkanRenderer::createYcbcrPipeline(VideoSlot& v, uint32_t fourcc, int colo
         ai.descriptorSetCount = 1;
         ai.pSetLayouts = &v.resolveSetLayout;
         PIXELVR_VK_CHECK(vkAllocateDescriptorSets(device_, &ai, &v.resolveSet));
+        writeDepthDescriptors(v);
     }
     {
         VkAttachmentDescription at{};
@@ -15324,7 +15555,13 @@ void VulkanRenderer::resolveFrame(VideoSlot& v, VkImage importedImage, bool acqu
         vkWaitForFences(device_, 1, &v.resolveFence, VK_TRUE, UINT64_MAX);
         vkResetFences(device_, 1, &v.resolveFence);
         v.resolvePending = false;
+        if (v.depthGrabInFlight) {
+            v.depthGrabInFlight = false;
+            v.depthGrabReady = true;
+        }
     }
+    const bool doDepthGrab = !acquireOnly && v.depthGrabWanted && !v.depthGrabInFlight && !v.depthGrabReady &&
+                             createDepthGrabResources(v);
     const VkCommandBuffer cmd = v.resolveCmd;
     vkResetCommandBuffer(cmd, 0);
     VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
@@ -15432,6 +15669,74 @@ void VulkanRenderer::resolveFrame(VideoSlot& v, VkImage importedImage, bool acqu
         mh = nh;
     }
 
+    // 3b. Optional async 512x288 RGBA GPU readback for the 2D-to-3D depth worker.
+    // Runs inside the resolve command buffer only when the worker is ready (~15-20x/s),
+    // keeping hardware zero-copy decode active with no frame-thread stalls.
+    if (doDepthGrab) {
+        const int vis0W = std::clamp(static_cast<int>(std::lround(v.resolveW * v.drmUvScaleX)), 1, v.resolveW);
+        const int vis0H = std::clamp(static_cast<int>(std::lround(v.resolveH * v.drmUvScaleY)), 1, v.resolveH);
+        uint32_t srcMip = 0;
+        if (v.resolveMips >= 3 && vis0W >= kDepth3DWidth * 4 && vis0H >= kDepth3DHeight * 4) {
+            srcMip = 2;
+        } else if (v.resolveMips >= 2 && vis0W >= kDepth3DWidth * 2 && vis0H >= kDepth3DHeight * 2) {
+            srcMip = 1;
+        }
+        const int32_t mipW = std::max(1, v.resolveW >> srcMip);
+        const int32_t mipH = std::max(1, v.resolveH >> srcMip);
+        const int32_t srcW = std::clamp(static_cast<int32_t>(std::lround(mipW * v.drmUvScaleX)), 1, mipW);
+        const int32_t srcH = std::clamp(static_cast<int32_t>(std::lround(mipH * v.drmUvScaleY)), 1, mipH);
+
+        VkImageMemoryBarrier toDst{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+        toDst.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        toDst.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        toDst.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        toDst.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        toDst.image = v.depthGrabImage;
+        toDst.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        toDst.srcAccessMask = 0;
+        toDst.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             0, 0, nullptr, 0, nullptr, 1, &toDst);
+
+        VkImageBlit gb{};
+        gb.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, srcMip, 0, 1};
+        gb.srcOffsets[1] = {srcW, srcH, 1};
+        gb.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        gb.dstOffsets[1] = {kDepth3DWidth, kDepth3DHeight, 1};
+        vkCmdBlitImage(cmd, v.resolveImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                       v.depthGrabImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &gb, VK_FILTER_LINEAR);
+
+        VkImageMemoryBarrier toSrc{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+        toSrc.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        toSrc.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        toSrc.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        toSrc.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        toSrc.image = v.depthGrabImage;
+        toSrc.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        toSrc.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        toSrc.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             0, 0, nullptr, 0, nullptr, 1, &toSrc);
+
+        VkBufferImageCopy copy{};
+        copy.bufferOffset = 0;
+        copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        copy.imageExtent = {static_cast<uint32_t>(kDepth3DWidth), static_cast<uint32_t>(kDepth3DHeight), 1};
+        vkCmdCopyImageToBuffer(cmd, v.depthGrabImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                               v.depthGrabBuffer, 1, &copy);
+
+        VkBufferMemoryBarrier hostBar{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+        hostBar.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        hostBar.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+        hostBar.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        hostBar.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        hostBar.buffer = v.depthGrabBuffer;
+        hostBar.offset = 0;
+        hostBar.size = VK_WHOLE_SIZE;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                             0, 0, nullptr, 1, &hostBar, 0, nullptr);
+    }
+
     // 4. All mips (currently TRANSFER_SRC) -> shader read for the video pass.
     VkImageMemoryBarrier sr{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
     sr.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
@@ -15452,6 +15757,11 @@ void VulkanRenderer::resolveFrame(VideoSlot& v, VkImage importedImage, bool acqu
     submit.commandBufferCount = 1;
     submit.pCommandBuffers = &cmd;
     v.resolvePending = vkQueueSubmit(queue_, 1, &submit, v.resolveFence) == VK_SUCCESS;
+    if (doDepthGrab && v.resolvePending) {
+        v.depthGrabInFlight = true;
+        v.depthGrabWanted = false;
+        ++v.depthGrabSerial;
+    }
 }
 
 void VulkanRenderer::updateVideoDmabuf(DrmVideoFrame& frame, int slot) {
@@ -15495,6 +15805,16 @@ void VulkanRenderer::updateVideoDmabuf(DrmVideoFrame& frame, int slot) {
     if (!imported) {
         return;  // keep the previous frame's image + descriptor valid
     }
+
+    // Compute visible crop ratios up front so resolveFrame() can crop any
+    // optional 512x288 depth grab accurately.
+    int visibleW = frame.width - frame.crop[0] - frame.crop[2];
+    int visibleH = frame.height - frame.crop[1] - frame.crop[3];
+    if (visibleW <= 0) visibleW = frame.width;
+    if (visibleH <= 0) visibleH = frame.height;
+    v.videoAspect = v.pixelAspect * static_cast<float>(visibleW) / static_cast<float>(visibleH);
+    v.drmUvScaleX = static_cast<float>(visibleW) / static_cast<float>(frame.width);
+    v.drmUvScaleY = static_cast<float>(visibleH) / static_cast<float>(frame.height);
 
     // 180/360 on the main screen: draw straight from this frame (the sampler
     // converts YCbCr on fetch). No 8K RGBA copy per frame, far less GPU work.
@@ -15604,13 +15924,6 @@ void VulkanRenderer::updateVideoDmabuf(DrmVideoFrame& frame, int slot) {
         v.drmKeepAlive = std::move(frame.keepAlive);
     }
 
-    int visibleW = frame.width - frame.crop[0] - frame.crop[2];
-    int visibleH = frame.height - frame.crop[1] - frame.crop[3];
-    if (visibleW <= 0) visibleW = frame.width;
-    if (visibleH <= 0) visibleH = frame.height;
-    v.videoAspect = v.pixelAspect * static_cast<float>(visibleW) / static_cast<float>(visibleH);
-    v.drmUvScaleX = static_cast<float>(visibleW) / static_cast<float>(frame.width);
-    v.drmUvScaleY = static_cast<float>(visibleH) / static_cast<float>(frame.height);
     v.range[2] = rangeFlag();  // re-encode to sRGB in the shader (matches the CPU path)
     v.usingDmabuf = true;
     v.hasVideo = true;
@@ -15662,6 +15975,8 @@ void VulkanRenderer::releaseVideoFrame(int slot, bool keepPicture) {
     v.drmImage = VK_NULL_HANDLE;
     v.drmMemory = VK_NULL_HANDLE;
     v.drmKeepAlive.reset();  // return the decoder's V4L2 capture buffer
+    v.depthGrabInFlight = false;
+    v.depthGrabReady = false;
     // The resolve target keeps the last frame on screen until the next import.
 }
 
@@ -15859,6 +16174,553 @@ void VulkanRenderer::updateVideoTexture(int width, int height, const uint8_t* y,
     ++frameSerial_[slot];
 }
 
+bool VulkanRenderer::createDepthDummy() {
+    if (depthDummyImage_ != VK_NULL_HANDLE) return true;
+    VkImageCreateInfo ii{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    ii.imageType = VK_IMAGE_TYPE_2D;
+    ii.format = depthTexFormat_;
+    ii.extent = {1, 1, 1};
+    ii.mipLevels = 1;
+    ii.arrayLayers = 1;
+    ii.samples = VK_SAMPLE_COUNT_1_BIT;
+    ii.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ii.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    PIXELVR_VK_CHECK(vkCreateImage(device_, &ii, nullptr, &depthDummyImage_));
+
+    VkMemoryRequirements req{};
+    vkGetImageMemoryRequirements(device_, depthDummyImage_, &req);
+    VkMemoryAllocateInfo ma{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    ma.allocationSize = req.size;
+    ma.memoryTypeIndex = findMemoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    PIXELVR_VK_CHECK(vkAllocateMemory(device_, &ma, nullptr, &depthDummyMemory_));
+    PIXELVR_VK_CHECK(vkBindImageMemory(device_, depthDummyImage_, depthDummyMemory_, 0));
+
+    VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    vi.image = depthDummyImage_;
+    vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    vi.format = depthTexFormat_;
+    vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    PIXELVR_VK_CHECK(vkCreateImageView(device_, &vi, nullptr, &depthDummyView_));
+
+    vkResetCommandBuffer(uploadCmd_, 0);
+    VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vkBeginCommandBuffer(uploadCmd_, &begin);
+
+    VkImageMemoryBarrier toDst{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    toDst.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    toDst.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    toDst.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    toDst.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    toDst.image = depthDummyImage_;
+    toDst.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    toDst.srcAccessMask = 0;
+    toDst.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    vkCmdPipelineBarrier(uploadCmd_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         0, 0, nullptr, 0, nullptr, 1, &toDst);
+
+    VkClearColorValue neutral{};
+    neutral.float32[0] = kDepth3DDefaultZeroPlane;
+    neutral.float32[1] = 0.0f;
+    neutral.float32[2] = 0.0f;
+    neutral.float32[3] = 1.0f;
+    VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    vkCmdClearColorImage(uploadCmd_, depthDummyImage_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &neutral, 1, &range);
+
+    VkImageMemoryBarrier toRead{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    toRead.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    toRead.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    toRead.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    toRead.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    toRead.image = depthDummyImage_;
+    toRead.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    toRead.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    toRead.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    vkCmdPipelineBarrier(uploadCmd_, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                         0, 0, nullptr, 0, nullptr, 1, &toRead);
+
+    vkEndCommandBuffer(uploadCmd_);
+    VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    submit.commandBufferCount = 1;
+    submit.pCommandBuffers = &uploadCmd_;
+    vkQueueSubmit(queue_, 1, &submit, uploadFence_);
+    vkWaitForFences(device_, 1, &uploadFence_, VK_TRUE, UINT64_MAX);
+    vkResetFences(device_, 1, &uploadFence_);
+
+    for (VideoSlot& v : videoSlots_) {
+        writeDepthDescriptors(v);
+    }
+    return true;
+}
+
+void VulkanRenderer::destroyDepthDummy() {
+    if (device_ == VK_NULL_HANDLE) return;
+    if (depthDummyView_ != VK_NULL_HANDLE) {
+        vkDestroyImageView(device_, depthDummyView_, nullptr);
+        depthDummyView_ = VK_NULL_HANDLE;
+    }
+    if (depthDummyImage_ != VK_NULL_HANDLE) {
+        vkDestroyImage(device_, depthDummyImage_, nullptr);
+        depthDummyImage_ = VK_NULL_HANDLE;
+    }
+    if (depthDummyMemory_ != VK_NULL_HANDLE) {
+        vkFreeMemory(device_, depthDummyMemory_, nullptr);
+        depthDummyMemory_ = VK_NULL_HANDLE;
+    }
+}
+
+void VulkanRenderer::writeDepthDescriptors(VideoSlot& v) {
+    if (device_ == VK_NULL_HANDLE || depthSampler_ == VK_NULL_HANDLE) return;
+    VkImageView v0 = (v.depthViews[0] != VK_NULL_HANDLE) ? v.depthViews[0] : depthDummyView_;
+    VkImageView v1 = (v.depthViews[1] != VK_NULL_HANDLE) ? v.depthViews[1] : depthDummyView_;
+    if (v0 == VK_NULL_HANDLE || v1 == VK_NULL_HANDLE) return;
+
+    VkDescriptorImageInfo infos[2]{};
+    infos[0].sampler = depthSampler_;
+    infos[0].imageView = v0;
+    infos[0].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    infos[1].sampler = depthSampler_;
+    infos[1].imageView = v1;
+    infos[1].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+    if (v.descriptorSet != VK_NULL_HANDLE) {
+        VkWriteDescriptorSet w[2]{};
+        for (uint32_t i = 0; i < 2; ++i) {
+            w[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+            w[i].dstSet = v.descriptorSet;
+            w[i].dstBinding = 2 + i;
+            w[i].descriptorCount = 1;
+            w[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            w[i].pImageInfo = &infos[i];
+        }
+        vkUpdateDescriptorSets(device_, 2, w, 0, nullptr);
+    }
+    if (v.resolveSet != VK_NULL_HANDLE) {
+        VkWriteDescriptorSet w[2]{};
+        for (uint32_t i = 0; i < 2; ++i) {
+            w[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+            w[i].dstSet = v.resolveSet;
+            w[i].dstBinding = 1 + i;
+            w[i].descriptorCount = 1;
+            w[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            w[i].pImageInfo = &infos[i];
+        }
+        vkUpdateDescriptorSets(device_, 2, w, 0, nullptr);
+    }
+}
+
+bool VulkanRenderer::createDepthResources(VideoSlot& v, int width, int height) {
+    vkDeviceWaitIdle(device_);
+    destroyDepthResources(v);
+
+    for (int i = 0; i < 2; ++i) {
+        VkImageCreateInfo ii{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+        ii.imageType = VK_IMAGE_TYPE_2D;
+        ii.format = depthTexFormat_;
+        ii.extent = {static_cast<uint32_t>(width), static_cast<uint32_t>(height), 1};
+        ii.mipLevels = 1;
+        ii.arrayLayers = 1;
+        ii.samples = VK_SAMPLE_COUNT_1_BIT;
+        ii.tiling = VK_IMAGE_TILING_OPTIMAL;
+        ii.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        if (vkCreateImage(device_, &ii, nullptr, &v.depthImages[i]) != VK_SUCCESS) {
+            destroyDepthResources(v);
+            return false;
+        }
+        VkMemoryRequirements req{};
+        vkGetImageMemoryRequirements(device_, v.depthImages[i], &req);
+        VkMemoryAllocateInfo ma{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        ma.allocationSize = req.size;
+        ma.memoryTypeIndex = findMemoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        if (vkAllocateMemory(device_, &ma, nullptr, &v.depthMemories[i]) != VK_SUCCESS ||
+            vkBindImageMemory(device_, v.depthImages[i], v.depthMemories[i], 0) != VK_SUCCESS) {
+            destroyDepthResources(v);
+            return false;
+        }
+        VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        vi.image = v.depthImages[i];
+        vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        vi.format = depthTexFormat_;
+        vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        if (vkCreateImageView(device_, &vi, nullptr, &v.depthViews[i]) != VK_SUCCESS) {
+            destroyDepthResources(v);
+            return false;
+        }
+        v.depthLayoutInit[i] = false;
+    }
+
+    const VkDeviceSize bpp = (depthTexFormat_ == VK_FORMAT_R16_UNORM) ? 2 : 1;
+    v.depthStagingSize = static_cast<VkDeviceSize>(width) * height * bpp;
+    VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    bi.size = v.depthStagingSize;
+    bi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    if (vkCreateBuffer(device_, &bi, nullptr, &v.depthStagingBuffer) != VK_SUCCESS) {
+        destroyDepthResources(v);
+        return false;
+    }
+    VkMemoryRequirements breq{};
+    vkGetBufferMemoryRequirements(device_, v.depthStagingBuffer, &breq);
+    VkMemoryAllocateInfo ba{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    ba.allocationSize = breq.size;
+    ba.memoryTypeIndex = findMemoryType(
+        breq.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    if (vkAllocateMemory(device_, &ba, nullptr, &v.depthStagingMemory) != VK_SUCCESS ||
+        vkBindBufferMemory(device_, v.depthStagingBuffer, v.depthStagingMemory, 0) != VK_SUCCESS ||
+        vkMapMemory(device_, v.depthStagingMemory, 0, v.depthStagingSize, 0, &v.depthStagingMapped) != VK_SUCCESS) {
+        destroyDepthResources(v);
+        return false;
+    }
+
+    VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    ai.commandPool = commandPool_;
+    ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    ai.commandBufferCount = 1;
+    VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    if (vkAllocateCommandBuffers(device_, &ai, &v.depthUploadCmd) != VK_SUCCESS ||
+        vkCreateFence(device_, &fi, nullptr, &v.depthUploadFence) != VK_SUCCESS) {
+        destroyDepthResources(v);
+        return false;
+    }
+
+    v.depthW = width;
+    v.depthH = height;
+    v.depthState.clear();
+    writeDepthDescriptors(v);
+    PIXELVR_LOG_INFO("2D3D: GPU depth textures ready (%dx%d, %s)", width, height,
+                     depthTexFormat_ == VK_FORMAT_R16_UNORM ? "R16" : "R8");
+    return true;
+}
+
+void VulkanRenderer::destroyDepthResources(VideoSlot& v) {
+    if (device_ == VK_NULL_HANDLE) return;
+    if (v.depthUploadFence != VK_NULL_HANDLE) {
+        if (v.depthUploadPending) vkWaitForFences(device_, 1, &v.depthUploadFence, VK_TRUE, UINT64_MAX);
+        vkDestroyFence(device_, v.depthUploadFence, nullptr);
+        v.depthUploadFence = VK_NULL_HANDLE;
+        v.depthUploadPending = false;
+    }
+    if (v.depthUploadCmd != VK_NULL_HANDLE) {
+        vkFreeCommandBuffers(device_, commandPool_, 1, &v.depthUploadCmd);
+        v.depthUploadCmd = VK_NULL_HANDLE;
+    }
+    if (v.depthStagingMapped != nullptr) {
+        vkUnmapMemory(device_, v.depthStagingMemory);
+        v.depthStagingMapped = nullptr;
+    }
+    if (v.depthStagingBuffer != VK_NULL_HANDLE) {
+        vkDestroyBuffer(device_, v.depthStagingBuffer, nullptr);
+        v.depthStagingBuffer = VK_NULL_HANDLE;
+    }
+    if (v.depthStagingMemory != VK_NULL_HANDLE) {
+        vkFreeMemory(device_, v.depthStagingMemory, nullptr);
+        v.depthStagingMemory = VK_NULL_HANDLE;
+    }
+    for (int i = 0; i < 2; ++i) {
+        if (v.depthViews[i] != VK_NULL_HANDLE) {
+            vkDestroyImageView(device_, v.depthViews[i], nullptr);
+            v.depthViews[i] = VK_NULL_HANDLE;
+        }
+        if (v.depthImages[i] != VK_NULL_HANDLE) {
+            vkDestroyImage(device_, v.depthImages[i], nullptr);
+            v.depthImages[i] = VK_NULL_HANDLE;
+        }
+        if (v.depthMemories[i] != VK_NULL_HANDLE) {
+            vkFreeMemory(device_, v.depthMemories[i], nullptr);
+            v.depthMemories[i] = VK_NULL_HANDLE;
+        }
+        v.depthLayoutInit[i] = false;
+    }
+    v.depthStagingSize = 0;
+    v.depthW = 0;
+    v.depthH = 0;
+    v.depthState.clear();
+}
+
+bool VulkanRenderer::createDepthGrabResources(VideoSlot& v) {
+    if (v.depthGrabImage != VK_NULL_HANDLE && v.depthGrabBuffer != VK_NULL_HANDLE) return true;
+    VkImageCreateInfo ii{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    ii.imageType = VK_IMAGE_TYPE_2D;
+    ii.format = VK_FORMAT_R8G8B8A8_UNORM;
+    ii.extent = {static_cast<uint32_t>(kDepth3DWidth), static_cast<uint32_t>(kDepth3DHeight), 1};
+    ii.mipLevels = 1;
+    ii.arrayLayers = 1;
+    ii.samples = VK_SAMPLE_COUNT_1_BIT;
+    ii.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ii.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    if (vkCreateImage(device_, &ii, nullptr, &v.depthGrabImage) != VK_SUCCESS) {
+        destroyDepthGrabResources(v);
+        return false;
+    }
+    VkMemoryRequirements ireq{};
+    vkGetImageMemoryRequirements(device_, v.depthGrabImage, &ireq);
+    VkMemoryAllocateInfo ia{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    ia.allocationSize = ireq.size;
+    ia.memoryTypeIndex = findMemoryType(ireq.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (vkAllocateMemory(device_, &ia, nullptr, &v.depthGrabImageMemory) != VK_SUCCESS ||
+        vkBindImageMemory(device_, v.depthGrabImage, v.depthGrabImageMemory, 0) != VK_SUCCESS) {
+        destroyDepthGrabResources(v);
+        return false;
+    }
+
+    const VkDeviceSize bytes = static_cast<VkDeviceSize>(kDepth3DWidth) * kDepth3DHeight * 4;
+    VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    bi.size = bytes;
+    bi.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    if (vkCreateBuffer(device_, &bi, nullptr, &v.depthGrabBuffer) != VK_SUCCESS) {
+        destroyDepthGrabResources(v);
+        return false;
+    }
+    VkMemoryRequirements breq{};
+    vkGetBufferMemoryRequirements(device_, v.depthGrabBuffer, &breq);
+    VkPhysicalDeviceMemoryProperties memProps{};
+    vkGetPhysicalDeviceMemoryProperties(physicalDevice_, &memProps);
+    uint32_t chosenType = UINT32_MAX;
+    bool coherent = false;
+    auto pickMem = [&](VkMemoryPropertyFlags want) -> bool {
+        for (uint32_t i = 0; i < memProps.memoryTypeCount; ++i) {
+            if ((breq.memoryTypeBits & (1u << i)) &&
+                (memProps.memoryTypes[i].propertyFlags & want) == want) {
+                chosenType = i;
+                coherent = (memProps.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
+                return true;
+            }
+        }
+        return false;
+    };
+    if (!pickMem(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                 VK_MEMORY_PROPERTY_HOST_CACHED_BIT) &&
+        !pickMem(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT) &&
+        !pickMem(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
+        destroyDepthGrabResources(v);
+        return false;
+    }
+    VkMemoryAllocateInfo ba{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    ba.allocationSize = breq.size;
+    ba.memoryTypeIndex = chosenType;
+    if (vkAllocateMemory(device_, &ba, nullptr, &v.depthGrabBufferMemory) != VK_SUCCESS ||
+        vkBindBufferMemory(device_, v.depthGrabBuffer, v.depthGrabBufferMemory, 0) != VK_SUCCESS ||
+        vkMapMemory(device_, v.depthGrabBufferMemory, 0, bytes, 0, &v.depthGrabMapped) != VK_SUCCESS) {
+        destroyDepthGrabResources(v);
+        return false;
+    }
+    v.depthGrabCoherent = coherent;
+    return true;
+}
+
+void VulkanRenderer::destroyDepthGrabResources(VideoSlot& v) {
+    if (device_ == VK_NULL_HANDLE) return;
+    if (v.depthGrabMapped != nullptr) {
+        vkUnmapMemory(device_, v.depthGrabBufferMemory);
+        v.depthGrabMapped = nullptr;
+    }
+    if (v.depthGrabBuffer != VK_NULL_HANDLE) {
+        vkDestroyBuffer(device_, v.depthGrabBuffer, nullptr);
+        v.depthGrabBuffer = VK_NULL_HANDLE;
+    }
+    if (v.depthGrabBufferMemory != VK_NULL_HANDLE) {
+        vkFreeMemory(device_, v.depthGrabBufferMemory, nullptr);
+        v.depthGrabBufferMemory = VK_NULL_HANDLE;
+    }
+    if (v.depthGrabImage != VK_NULL_HANDLE) {
+        vkDestroyImage(device_, v.depthGrabImage, nullptr);
+        v.depthGrabImage = VK_NULL_HANDLE;
+    }
+    if (v.depthGrabImageMemory != VK_NULL_HANDLE) {
+        vkFreeMemory(device_, v.depthGrabImageMemory, nullptr);
+        v.depthGrabImageMemory = VK_NULL_HANDLE;
+    }
+    v.depthGrabCoherent = false;
+    v.depthGrabWanted = false;
+    v.depthGrabInFlight = false;
+    v.depthGrabReady = false;
+}
+
+bool VulkanRenderer::depth3dActive(int slot) const {
+    if (slot != 0) return false;
+    if (projectionMode_ != ProjectionMode::Flat || stereoMode_ != StereoMode::Mono) return false;
+    if (webSlots_[slot] || pictureSlots_[slot] || musicViews_[slot].active) return false;
+    const VideoSlot& v = videoSlots_[slot];
+    return v.depthViews[0] != VK_NULL_HANDLE && v.depthState.isActive();
+}
+
+void VulkanRenderer::fillDepthPush(int slot, float extra[4], float& rangeW) const {
+    const bool active = depth3dActive(slot);
+    if (!active) {
+        extra[0] = extra[1] = extra[2] = extra[3] = 0.0f;
+        rangeW = 0.0f;
+        return;
+    }
+    videoSlots_[slot].depthState.fillPush(true, extra, rangeW);
+}
+
+void VulkanRenderer::setVideoDepthConfig(int slot, bool enabled, const Depth3DParams& params) {
+    if (slot < 0 || slot >= kMaxVideoSlots) return;
+    VideoSlot& v = videoSlots_[slot];
+    const bool changed = v.depthState.setConfig(enabled, params);
+    if (!enabled) {
+        v.depthGrabWanted = false;
+    }
+    if (changed) ++frameSerial_[slot];
+}
+
+void VulkanRenderer::clearVideoDepth(int slot) {
+    if (slot < 0 || slot >= kMaxVideoSlots) return;
+    VideoSlot& v = videoSlots_[slot];
+    const bool wasActive = v.depthState.clear();
+    v.depthLastUploadAt = {};
+    v.depthGrabWanted = false;
+    v.depthGrabReady = false;
+    if (wasActive) ++frameSerial_[slot];
+}
+
+bool VulkanRenderer::updateVideoDepth(int slot, int width, int height, const uint16_t* depth16,
+                                      bool sceneCut, double* uploadMsOut) {
+    if (slot < 0 || slot >= kMaxVideoSlots || width <= 0 || height <= 0 || depth16 == nullptr) {
+        return false;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    VideoSlot& v = videoSlots_[slot];
+    if (v.depthImages[0] == VK_NULL_HANDLE || v.depthW != width || v.depthH != height) {
+        if (!createDepthResources(v, width, height)) {
+            return false;
+        }
+    }
+    if (v.depthUploadPending) {
+        vkWaitForFences(device_, 1, &v.depthUploadFence, VK_TRUE, UINT64_MAX);
+        vkResetFences(device_, 1, &v.depthUploadFence);
+        v.depthUploadPending = false;
+    }
+
+    const std::size_t pixels = static_cast<std::size_t>(width) * height;
+    if (depthTexFormat_ == VK_FORMAT_R16_UNORM) {
+        std::memcpy(v.depthStagingMapped, depth16, pixels * sizeof(uint16_t));
+    } else {
+        auto* dst = static_cast<uint8_t*>(v.depthStagingMapped);
+        for (std::size_t i = 0; i < pixels; ++i) {
+            dst[i] = static_cast<uint8_t>((static_cast<uint32_t>(depth16[i]) + 128u) >> 8);
+        }
+    }
+
+    const bool firstMap = !v.depthState.hasMap;
+    const int targetIdx = v.depthState.nextUploadTargetIndex();
+
+    vkResetCommandBuffer(v.depthUploadCmd, 0);
+    VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vkBeginCommandBuffer(v.depthUploadCmd, &begin);
+
+    auto copyTo = [&](int idx) {
+        const bool wasInit = v.depthLayoutInit[idx];
+        VkImageMemoryBarrier toDst{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+        toDst.oldLayout = wasInit ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
+        toDst.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        toDst.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        toDst.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        toDst.image = v.depthImages[idx];
+        toDst.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        toDst.srcAccessMask = wasInit ? VK_ACCESS_SHADER_READ_BIT : 0;
+        toDst.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        vkCmdPipelineBarrier(v.depthUploadCmd,
+                             wasInit ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &toDst);
+
+        VkBufferImageCopy reg{};
+        reg.bufferOffset = 0;
+        reg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        reg.imageExtent = {static_cast<uint32_t>(width), static_cast<uint32_t>(height), 1};
+        vkCmdCopyBufferToImage(v.depthUploadCmd, v.depthStagingBuffer, v.depthImages[idx],
+                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &reg);
+
+        VkImageMemoryBarrier toRead{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+        toRead.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        toRead.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        toRead.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        toRead.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        toRead.image = v.depthImages[idx];
+        toRead.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        toRead.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        toRead.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        vkCmdPipelineBarrier(v.depthUploadCmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &toRead);
+        v.depthLayoutInit[idx] = true;
+    };
+
+    if (firstMap) {
+        copyTo(0);
+        copyTo(1);
+    } else {
+        copyTo(targetIdx);
+    }
+
+    vkEndCommandBuffer(v.depthUploadCmd);
+    VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    submit.commandBufferCount = 1;
+    submit.pCommandBuffers = &v.depthUploadCmd;
+    v.depthUploadPending = vkQueueSubmit(queue_, 1, &submit, v.depthUploadFence) == VK_SUCCESS;
+
+    const auto now = std::chrono::steady_clock::now();
+    float intervalSec = -1.0f;
+    if (!firstMap && v.depthLastUploadAt.time_since_epoch().count() > 0) {
+        intervalSec = std::chrono::duration<float>(now - v.depthLastUploadAt).count();
+    }
+    v.depthLastUploadAt = now;
+    v.depthState.onMapUploaded(sceneCut, intervalSec);
+    ++frameSerial_[slot];
+
+    if (uploadMsOut != nullptr) {
+        *uploadMsOut = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    }
+    return v.depthUploadPending;
+}
+
+void VulkanRenderer::advanceVideoDepth(int slot, float dt) {
+    if (slot < 0 || slot >= kMaxVideoSlots) return;
+    VideoSlot& v = videoSlots_[slot];
+    bool droppedMap = false;
+    const bool dirty = v.depthState.advance(dt, &droppedMap);
+    if (droppedMap) {
+        v.depthLastUploadAt = {};
+    }
+    if (dirty) ++frameSerial_[slot];
+}
+
+void VulkanRenderer::setDepthGrabWanted(int slot, bool wanted) {
+    if (slot < 0 || slot >= kMaxVideoSlots) return;
+    videoSlots_[slot].depthGrabWanted = wanted;
+}
+
+bool VulkanRenderer::takeDepthGrab(int slot, std::vector<uint8_t>& rgbaOut, uint64_t& serialOut) {
+    if (slot < 0 || slot >= kMaxVideoSlots) return false;
+    VideoSlot& v = videoSlots_[slot];
+    if (v.depthGrabInFlight && v.resolveFence != VK_NULL_HANDLE &&
+        vkGetFenceStatus(device_, v.resolveFence) == VK_SUCCESS) {
+        v.depthGrabInFlight = false;
+        v.depthGrabReady = true;
+    }
+    if (!v.depthGrabReady || v.depthGrabMapped == nullptr) return false;
+    const std::size_t bytes = static_cast<std::size_t>(kDepth3DWidth) * kDepth3DHeight * 4;
+    if (!v.depthGrabCoherent && v.depthGrabBufferMemory != VK_NULL_HANDLE) {
+        VkMappedMemoryRange mr{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
+        mr.memory = v.depthGrabBufferMemory;
+        mr.offset = 0;
+        mr.size = VK_WHOLE_SIZE;
+        vkInvalidateMappedMemoryRanges(device_, 1, &mr);
+    }
+    rgbaOut.resize(bytes);
+    std::memcpy(rgbaOut.data(), v.depthGrabMapped, bytes);
+    serialOut = v.depthGrabSerial;
+    v.depthGrabReady = false;
+    return true;
+}
+
 std::string VulkanRenderer::dockTooltip(int button) const {
     if (musicDock_.active) {
         switch (static_cast<CtrlButton>(button)) {
@@ -15892,7 +16754,12 @@ std::string VulkanRenderer::dockTooltip(int button) const {
         case CtrlButton::SeekFwd: return "Forward 10 s";
         case CtrlButton::Stop: return "Stop";
         case CtrlButton::HideHud: return "Hide UI";
-        // (The flank pills say what they do on themselves: no tooltip that only repeats it.)
+        // (The flank pills normally say what they do on themselves; in 2D-to-3D mode their
+        // tooltips clarify the 3D toggle and that Format moved into Tracks.)
+        case CtrlButton::FormatToggle:
+            return hudFormatDepth3d_ ? hudTipFormat_ : std::string();
+        case CtrlButton::AudioToggle:
+            return hudFormatDepth3d_ ? hudTipAudio_ : std::string();
         case CtrlButton::Volume: {
             if (volumeMuted_) return "Muted: click the speaker to unmute";
             char vol[32];
@@ -15929,6 +16796,15 @@ float VulkanRenderer::volumeLevelAtPointer(bool drag) const {
     const float v = std::clamp((x - x0) / std::max(x1 - x0, 1e-4f), 0.0f, 1.0f);
     return std::round(v * 20.0f) / 20.0f;
 }
+
+#ifdef PIXELVR_ENABLE_DEPTH3D
+int VulkanRenderer::depth3dTuningDragStep(int sliderIdx) const {
+    if (!depth3dTuningVisible_ || !depth3dTuningPtrValid_) return -1;
+    const bool stripOn = filmstrip_.active && !filmstrip_.items.empty();
+    const Depth3DTuningLayout tl = depth3dTuningLayout(stripOn);
+    return ::pixelvr::depth3dTuningDragStep(tl, sliderIdx, depth3dTuningPtrX_);
+}
+#endif
 
 // Colour picker page: the control under the laser, and where the laser is on the panel (a dragged
 // square or hue strip follows it, also beside the control).

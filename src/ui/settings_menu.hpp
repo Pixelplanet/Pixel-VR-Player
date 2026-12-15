@@ -1,5 +1,7 @@
 #pragma once
 
+#include "media/depth3d.hpp"
+
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -114,6 +116,17 @@ public:
         CycleSlideshowInterval,  // Files & Web: how long a picture stays in a slideshow
         CycleSlideshowGif,       // Files & Web: a GIF in a slideshow plays once / loops
         ToggleSlideshowProgress, // Files & Web: the thin bar under a picture until the next one
+#ifdef PIXELVR_ENABLE_DEPTH3D
+        EnterDepth3D,            // Display & Cinema > 2D to 3D tuning page
+        ToggleDepth3D,           // 2D-to-3D on / off (also on the dock's Format pill)
+        CycleDepth3DStrength,    // overall disparity strength 0..2
+        CycleDepth3DPlane,       // zero-disparity screen plane (more = more pop-out)
+        CycleDepth3DNearCap,     // max near disparity (% of screen width per eye)
+        CycleDepth3DFarCap,      // max far disparity (% of screen width per eye)
+        CycleDepth3DSmoothing,   // temporal blend smoothing speed
+        CycleDepth3DEdgeGuard,   // disocclusion cliff guard & edge softness
+        ResetDepth3DDefaults,    // reset all 2D-to-3D tuning sliders to defaults
+#endif
     };
 
     // How a row's value is presented: the renderer draws a stepped slider for
@@ -446,6 +459,21 @@ public:
     void setSlideshowGifLoop(bool on);  // (the dock's Loop pill on a picture screen; saved)
     std::string subtitleLanguage() const;
 
+#ifdef PIXELVR_ENABLE_DEPTH3D
+    static constexpr int kDepth3DSection = 14;
+    bool depth3dEnabled() const { return depth3dSessionForceOn_ || depth3dEnabled_; }
+    void setDepth3dEnabled(bool on);
+    Depth3DParams depth3dParams() const;
+    void setDepth3dParams(const Depth3DParams& p);
+    bool setDepth3dSliderStep(int sliderIdx, int stepIdx, bool saveNow = true);
+    void setDepth3dSessionOverrides(bool forceOn, float strengthOverride);
+    void resetDepth3DDefaults();
+    bool onResettableDepth3DRow() const;
+    bool resetSelectedDepth3DRow();
+    void setDepth3dModelPresent(bool present);
+    bool depth3dModelPresent() const { return depth3dModelPresent_; }
+#endif
+
     void loadConfig();
     void saveConfig() const;
 
@@ -640,6 +668,13 @@ private:
     bool slideshowProgress_ = true;
     int subLangIdx_ = 0;    // index into kSubtitleLanguages (0 = same as audio)
     bool subLangList_ = false;  // the language list page (12) shows the subtitle languages
+#ifdef PIXELVR_ENABLE_DEPTH3D
+    bool depth3dEnabled_ = false;
+    bool depth3dSessionForceOn_ = false;
+    float depth3dSessionStrength_ = -1.0f;
+    bool depth3dModelPresent_ = true;
+    Depth3DParams depth3dParams_{};
+#endif
 };
 
 } // namespace pixelvr
