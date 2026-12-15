@@ -701,6 +701,26 @@ static void testBumperTapGate() {
     check(g.update(false, true, false), "single-frame tap edge fires when unblocked");
 }
 
+static void testMusicQueueScrollGate() {
+    std::printf("== Music queue scroll vs bumper-resize gate\n");
+    check(musicQueueScrollTakesStick(true, 0.8f, false, false, false),
+          "hovering queue + stick up scrolls queue when no bumper is held");
+    check(musicQueueScrollTakesStick(true, -0.8f, false, false, false),
+          "hovering queue + stick down scrolls queue when no bumper is held");
+    check(!musicQueueScrollTakesStick(true, 0.3f, false, false, false) &&
+              !musicQueueScrollTakesStick(true, -0.29f, false, false, false) &&
+              !musicQueueScrollTakesStick(true, 0.0f, false, false, false),
+          "queue scroll respects 0.3 stick deadzone");
+    check(!musicQueueScrollTakesStick(false, 0.9f, false, false, false),
+          "stick does not scroll queue when laser is off the queue panel");
+    check(!musicQueueScrollTakesStick(true, 0.8f, true, false, false),
+          "previous bumper held lets stick resize instead of scrolling queue");
+    check(!musicQueueScrollTakesStick(true, -0.8f, false, true, false),
+          "next bumper held lets stick resize instead of scrolling queue");
+    check(!musicQueueScrollTakesStick(true, 0.8f, false, false, true),
+          "latched bumper shift lets stick resize even after bumper release");
+}
+
 static void testButtonLabelsMusic() {
     std::printf("== Floating button labels on music screen\n");
     ButtonLabelState s;
@@ -873,6 +893,7 @@ int main(int argc, char** argv) {
     testMusicDock();
     testPreviousTrackRule();
     testBumperTapGate();
+    testMusicQueueScrollGate();
     testButtonLabelsMusic();
     testMusicViewLayout();
     testSettingsRoundTrip(home);

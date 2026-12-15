@@ -198,6 +198,17 @@ struct BumperTapGate {
     }
 };
 
+// Whether thumbstick Y should scroll the hovered music queue panel instead of passing through
+// to flat-screen distance/resize. When either bumper is held or a bumper shift is still latched
+// until the sticks return to centre, the stick must reach the resize handler even while the
+// laser rests on the queue panel.
+inline bool musicQueueScrollTakesStick(bool hoveringQueue, float thumbstickY, bool previousHeld,
+                                       bool nextHeld, bool panShiftLatched) {
+    if (!hoveringQueue) return false;
+    if (previousHeld || nextHeld || panShiftLatched) return false;
+    return std::fabs(thumbstickY) > 0.3f;
+}
+
 // Pure layout metrics for the music view (in screen model units: x -1.6..1.6, y -0.9..0.9),
 // scaled by uiTextScale_ and clamped so text never overflows its cover column or queue panel.
 struct MusicViewLayout {

@@ -7246,7 +7246,12 @@ int App::run() {
                         in.select = false;
                         in.togglePlay = false;
                     }
-                    if ((mh == VR::kMusicList || (mh >= 0 && mh < VR::kMusicList)) && std::fabs(in.thumbstickY) > 0.3f) {
+                    const bool hoveringQueue = (mh == VR::kMusicList || (mh >= 0 && mh < VR::kMusicList));
+                    if (in.previousHeld || in.nextHeld || panShiftLatched_) {
+                        musicScrollAccum_ = 0.0f;
+                    }
+                    if (musicQueueScrollTakesStick(hoveringQueue, in.thumbstickY, in.previousHeld,
+                                                   in.nextHeld, panShiftLatched_)) {
                         musicScrollAccum_ += in.thumbstickY * dt * 9.0f;  // rows per second at full tilt
                         const int steps = static_cast<int>(musicScrollAccum_);
                         if (steps != 0) {
