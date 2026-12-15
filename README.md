@@ -245,7 +245,7 @@ Default buttons on the Steam Frame controllers:
 | **View** | Show / Hide UI | Show or hide the player controls |
 | **Y** | Options | File actions for the highlighted entry, including Download |
 | **X** | Recenter | Bring the screens and menus back in front of you |
-| **Bumpers** | Previous / Next | Switch tabs in the menu; previous / next track in music |
+| **Bumpers** | Previous / Next | Switch tabs in the menu; tap for previous / next track in music (hold + stick resizes the screen) |
 | **D-pad** | Up / Vol +, Down / Vol −, Left / −10 s, Right / +10 s | Move the highlight in menus; volume and seeking while watching |
 | **Right stick** | Scrub / Distance | Left/right scrubs through the video, up/down moves the screen nearer or farther. In 360° / 180°: up/down tilts the view, left/right zooms. In 3D 360° / 180°, holding a grip while pushing a stick up/down changes the Focus (up pushes the picture farther, for close-ups that are hard to look at; it starts at 0 with every video). Zoom and Focus show their value while they change |
 | **Left stick** | Skip / Distance | Left/right skips 30 s, up/down moves the screen. In 360° / 180°: left/right scrubs |
@@ -280,9 +280,12 @@ any video: pick the screen, move it, resize it, arrange it, open several.
 
 ## Music
 
-Audio files (MP3, FLAC, M4A, OGG, Opus, WAV, ...) play with their album cover, shuffle, repeat,
-and a queue shown on the screen. Opening a single track plays that track; **Play Folder**
-(Options menu on a track or folder card, or `~/Music` in Files) queues the whole folder.
+Audio files (MP3, FLAC, M4A, OGG, Opus, WAV, ...) play with their album cover and a clickable
+queue shown on the screen, controlled from the dock (play/pause, previous/next track, repeat,
+shuffle — remembered across sessions) and controller (bumpers tap for previous/next track or hold
++ stick to resize; A pauses; D-pad seeks ±10 s and adjusts volume; left stick skips ±30 s; trigger
+brings the dock back). Opening a single track plays that track; **Play Folder** (Options menu on a
+track or folder card, or `~/Music` in Files) queues the whole folder.
 
 ## Pictures and Play Folder
 

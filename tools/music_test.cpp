@@ -14,6 +14,8 @@
 #include "media/cover_art.hpp"
 #include "net/remote_fs.hpp"
 #include "ui/browser.hpp"
+#include "ui/button_labels.hpp"
+#include "ui/settings_menu.hpp"
 #include "util/media_files.hpp"
 
 #include <algorithm>
@@ -609,6 +611,241 @@ static void testStalledServerNonBlocking() {
     ::close(srv);
 }
 
+// ---------------------------------------------------------------------------------------------
+// 7. MU1 stage 2: music dock descriptor, previous-track rule, bumper tap gate, button labels,
+//    MusicView layout scaling bounds, and Shuffle/Repeat settings persistence.
+// ---------------------------------------------------------------------------------------------
+static void testMusicDock() {
+    std::printf("== Music dock descriptor\n");
+    const MusicDockInfo off = describeMusicDock(false, true, MusicQueue::Repeat::All);
+    check(!off.active && !off.seekIconsAreTrackSkip && !off.repeatVisible && !off.shuffleVisible &&
+              !off.middleRightVisible && off.repeatLabel.empty() && off.shuffleLabel.empty(),
+          "inactive music dock hides all music pills");
+
+    const MusicQueue::Repeat reps[] = {MusicQueue::Repeat::Off, MusicQueue::Repeat::All, MusicQueue::Repeat::One};
+    const char* repLabels[] = {"Repeat: Off", "Repeat: All", "Repeat: One"};
+    for (int s = 0; s < 2; ++s) {
+        const bool shuf = (s == 1);
+        for (int r = 0; r < 3; ++r) {
+            const MusicDockInfo d = describeMusicDock(true, shuf, reps[r]);
+            check(d.active && d.seekIconsAreTrackSkip && d.seekBackTip == "Previous track" &&
+                      d.seekFwdTip == "Next track" && d.repeatVisible &&
+                      d.repeatLabel == repLabels[r] && d.repeatLit == (r != 0) && !d.repeatTip.empty() &&
+                      d.shuffleVisible && d.shuffleLit == shuf &&
+                      d.shuffleLabel == (shuf ? "Shuffle: On" : "Shuffle: Off") && !d.middleRightVisible,
+                  std::string("music dock pills match shuffle=") + (shuf ? "1 " : "0 ") + repLabels[r]);
+        }
+    }
+}
+
+static void testPreviousTrackRule() {
+    std::printf("== Previous-track rule\n");
+    auto p = planMusicPrevious(0.0, 2, 1);
+    check(p.action == MusicPreviousPlan::Action::PlayTrack && p.trackIndex == 1,
+          "at 0.0 s goes to previous track");
+    p = planMusicPrevious(2.9, 2, 1);
+    check(p.action == MusicPreviousPlan::Action::PlayTrack && p.trackIndex == 1,
+          "at 2.9 s (< 3 s) goes to previous track");
+    p = planMusicPrevious(3.0, 2, 1);
+    check(p.action == MusicPreviousPlan::Action::PlayTrack && p.trackIndex == 1,
+          "at 3.0 s goes to previous track");
+    p = planMusicPrevious(3.01, 2, 1);
+    check(p.action == MusicPreviousPlan::Action::RestartTrack && p.trackIndex == 2,
+          "past 3.0 s restarts current track");
+    p = planMusicPrevious(15.0, 2, 1);
+    check(p.action == MusicPreviousPlan::Action::RestartTrack && p.trackIndex == 2,
+          "at 15.0 s restarts current track");
+    p = planMusicPrevious(0.5, 0, 0);
+    check(p.action == MusicPreviousPlan::Action::RestartTrack && p.trackIndex == 0,
+          "first track with Repeat Off restarts track 0");
+    p = planMusicPrevious(0.5, 0, 3);
+    check(p.action == MusicPreviousPlan::Action::PlayTrack && p.trackIndex == 3,
+          "first track with Repeat All wraps to last track");
+    p = planMusicPrevious(12.0, 2, 1, /*networkPaused=*/true);
+    check(p.action == MusicPreviousPlan::Action::PlayTrack && p.trackIndex == 1,
+          "network-paused screen steps to previous track regardless of position");
+    p = planMusicPrevious(0.0, 2, -1, /*networkPaused=*/true);
+    check(p.action == MusicPreviousPlan::Action::None,
+          "network-paused screen with no previous returns None");
+    p = planMusicPrevious(0.0, -1, -1);
+    check(p.action == MusicPreviousPlan::Action::None,
+          "empty queue returns None");
+}
+
+static void testBumperTapGate() {
+    std::printf("== Bumper tap-vs-hold gate\n");
+    BumperTapGate g;
+    // Clean press + release fires once.
+    check(!g.update(true, false, false), "clean press held does not fire early");
+    check(g.update(false, true, false), "clean release tap fires");
+
+    // Hold + stick moved during hold + stick centred on release -> suppressed.
+    check(!g.update(true, false, false), "hold start");
+    check(!g.update(true, false, true), "stick moved during hold marks spoiled");
+    check(!g.update(true, false, false), "stick returned to centre while still held");
+    check(!g.update(false, true, false), "spoiled hold suppresses tap on release");
+
+    // Clean hold, stick off on release frame -> suppressed.
+    check(!g.update(true, false, false), "clean hold");
+    check(!g.update(false, true, true), "blocked at release suppresses tap");
+
+    // Hold + other bumper / menu open -> suppressed.
+    check(!g.update(true, false, true), "menu or other bumper during hold spoils tap");
+    check(!g.update(false, true, false), "release after menu/other bumper does not fire");
+
+    // Clean tap right after a spoiled hold -> resets cleanly and fires.
+    check(!g.update(true, false, false) && g.update(false, true, false),
+          "clean tap after spoiled hold resets and fires");
+
+    // Instant single-frame tap edge without prior held frame.
+    check(g.update(false, true, false), "single-frame tap edge fires when unblocked");
+}
+
+static void testButtonLabelsMusic() {
+    std::printf("== Floating button labels on music screen\n");
+    ButtonLabelState s;
+    s.context = ButtonLabelState::Context::Watching;
+    s.mediaOpen = true;
+    s.music = true;
+    s.sphere = false;
+    s.web = false;
+    s.controlsVisible = true;
+
+    check(buttonLabelText(InputAction::Previous, s) == "Previous Track\nHold: Size",
+          "Previous bumper shows Previous Track + Hold: Size");
+    check(buttonLabelText(InputAction::Next, s) == "Next Track\nHold: Size",
+          "Next bumper shows Next Track + Hold: Size");
+    s.nextTap = "Skip Intro";
+    check(buttonLabelText(InputAction::Next, s) == "Skip Intro\nHold: Size",
+          "Next bumper shows explicit tap override + Hold: Size");
+    s.nextTap.clear();
+
+    ButtonLabelState shifted = s;
+    shifted.panShift = true;
+    check(buttonLabelText(InputAction::Previous, shifted) == "Release: Scrub \xC2\xB7 Distance" &&
+              buttonLabelText(InputAction::Next, shifted) == "Release: Scrub \xC2\xB7 Distance",
+          "bumper shift changes bumper labels to Release: Scrub · Distance");
+    check(buttonLabelText(InputAction::StickLeft, shifted) == "Size" &&
+              buttonLabelText(InputAction::StickRight, shifted) == "Size",
+          "bumper shift changes stick labels to Size on music screen");
+
+    check(buttonLabelText(InputAction::StickRight, s) == "Scrub \xC2\xB7 Distance",
+          "right stick keeps Scrub · Distance on music screen");
+    check(buttonLabelText(InputAction::StickLeft, s) == "Skip 30 s \xC2\xB7 Distance",
+          "left stick keeps Skip 30 s · Distance on music screen");
+    check(buttonLabelText(InputAction::DpadLeft, s) == "\xE2\x80\x93" "10 s" &&
+              buttonLabelText(InputAction::DpadRight, s) == "+10 s" &&
+              buttonLabelText(InputAction::DpadUp, s) == "Volume +" &&
+              buttonLabelText(InputAction::DpadDown, s) == "Volume \xE2\x80\x93",
+          "D-pad keeps ±10 s and volume on music screen");
+    check(buttonLabelText(InputAction::PlayOk, s) == "Play / Pause",
+          "A button shows Play / Pause on music screen");
+    check(buttonLabelText(InputAction::Select, s) == "Select",
+          "Trigger shows Select (no drag) on music screen");
+    check(buttonLabelText(InputAction::Format3d, s).empty() &&
+              buttonLabelText(InputAction::AudioTrack, s).empty(),
+          "3D Format and Audio Track labels are hidden on music screen");
+}
+
+static void testMusicViewLayout() {
+    std::printf("== MusicView text scale layout bounds\n");
+    const MusicViewLayout compact = computeMusicViewLayout(0.90f);
+    const MusicViewLayout def = computeMusicViewLayout(1.20f);
+    const MusicViewLayout big = computeMusicViewLayout(1.60f);
+    check(compact.infoTitleH < def.infoTitleH && def.infoTitleH < big.infoTitleH,
+          "MusicView title scales monotonically with uiTextScale");
+
+    const float coverBottom = music::kCoverCy - music::kCoverHalf;
+    const float panelLeft = MusicViewLayout::kPanelCx - MusicViewLayout::kPanelHw;
+    bool allFit = true;
+    for (float scale : {0.85f, 0.90f, 1.05f, 1.20f, 1.40f, 1.60f, 1.75f}) {
+        const MusicViewLayout l = computeMusicViewLayout(scale);
+        const float titleTop = l.infoTitleY + 0.5f * l.infoTitleH;
+        const float titleBot = l.infoTitleY - 0.5f * l.infoTitleH;
+        const float artistTop = l.infoArtistY + 0.5f * l.infoArtistH;
+        const float artistBot = l.infoArtistY - 0.5f * l.infoArtistH;
+        const float albumTop = l.infoAlbumY + 0.5f * l.infoAlbumH;
+        const float albumBot = l.infoAlbumY - 0.5f * l.infoAlbumH;
+        const bool leftYOk = titleTop < coverBottom - 0.01f && titleBot > artistTop &&
+                             artistBot > albumTop && albumBot >= -0.85f;
+        const bool leftXOk = (l.infoCx - 0.5f * l.infoMaxW) > -1.60f &&
+                             (l.infoCx + 0.5f * l.infoMaxW) < panelLeft;
+        const bool headerOk = (l.headerY + 0.5f * l.headerTitleH) <= (MusicViewLayout::kPanelCy + MusicViewLayout::kPanelHh) &&
+                              (l.headerY - 0.5f * l.headerTitleH) >= MusicViewLayout::kRowsTop &&
+                              (l.headerTitleMaxW + l.headerInfoMaxW) <= (2.0f * MusicViewLayout::kPanelHw - 0.12f);
+        const float rowTitleTop = l.rowTitleOffY + 0.5f * l.rowTitleH;
+        const float rowTitleBot = l.rowTitleOffY - 0.5f * l.rowTitleH;
+        const float rowArtistTop = l.rowArtistOffY + 0.5f * l.rowArtistH;
+        const float rowArtistBot = l.rowArtistOffY - 0.5f * l.rowArtistH;
+        const bool rowOk = rowTitleTop <= MusicViewLayout::kRowHalfH &&
+                           rowArtistBot >= -MusicViewLayout::kRowHalfH &&
+                           rowTitleBot > rowArtistTop &&
+                           l.rowSingleTitleH <= 2.0f * MusicViewLayout::kRowHalfH;
+        if (!leftYOk || !leftXOk || !headerOk || !rowOk) allFit = false;
+    }
+    check(allFit, "MusicView text layout fits within cover column, panel header, and row bounds at all scales");
+}
+
+static void testSettingsRoundTrip(const std::string& home) {
+    std::printf("== Music Shuffle / Repeat settings persistence\n");
+    const std::string conf = home + "/.config/pixelvr/settings.conf";
+    std::error_code ec;
+    fs::remove(conf, ec);
+
+    {
+        SettingsMenu s;
+        check(!s.musicShuffle() && s.musicRepeat() == 0,
+              "default music settings are shuffle=false, repeat=0 (Off)");
+        s.setMusicShuffle(true);
+        s.setMusicRepeat(2);
+    }
+    {
+        std::ifstream f(conf);
+        std::string contents((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        check(contents.find("music_shuffle=1") != std::string::npos &&
+                  contents.find("music_repeat=2") != std::string::npos,
+              "settings.conf writes music_shuffle=1 and music_repeat=2");
+    }
+    {
+        SettingsMenu s;
+        check(s.musicShuffle() && s.musicRepeat() == 2,
+              "reloading SettingsMenu restores shuffle=true and repeat=2 (One)");
+        s.setMusicShuffle(false);
+        s.setMusicRepeat(1);
+    }
+    {
+        SettingsMenu s;
+        check(!s.musicShuffle() && s.musicRepeat() == 1,
+              "reloading SettingsMenu restores shuffle=false and repeat=1 (All)");
+    }
+    {
+        std::ofstream f(conf);
+        f << "music_shuffle=true\nmusic_repeat=99\n";
+    }
+    {
+        SettingsMenu s;
+        check(s.musicShuffle() && s.musicRepeat() == 2,
+              "out-of-range music_repeat clamps cleanly on load");
+    }
+    {
+        std::ofstream f(conf);
+        f << "music_shuffle=0\nmusic_repeat=not_a_number\n";
+    }
+    {
+        SettingsMenu s;
+        check(!s.musicShuffle() && s.musicRepeat() == 0,
+              "malformed music_repeat is ignored safely");
+    }
+
+    MusicQueue q;
+    q.setRepeat(musicRepeatFromInt(1));
+    check(q.repeat() == MusicQueue::Repeat::All, "musicRepeatFromInt(1) + setRepeat sets Repeat::All");
+    q.setRepeat(musicRepeatFromInt(2));
+    check(q.repeat() == MusicQueue::Repeat::One, "musicRepeatFromInt(2) + setRepeat sets Repeat::One");
+    q.setRepeat(musicRepeatFromInt(0));
+    check(q.repeat() == MusicQueue::Repeat::Off, "musicRepeatFromInt(0) + setRepeat sets Repeat::Off");
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) {
         std::printf("usage: music_test <scratch dir>\n");
@@ -633,6 +870,12 @@ int main(int argc, char** argv) {
     testFailureClassification();
     testBrowserMusicVisibility(home);
     testStalledServerNonBlocking();
+    testMusicDock();
+    testPreviousTrackRule();
+    testBumperTapGate();
+    testButtonLabelsMusic();
+    testMusicViewLayout();
+    testSettingsRoundTrip(home);
 
     std::printf("\n%d checks, %d failed, %d skipped\n", checks, failures, skips);
     return failures == 0 ? 0 : 1;

@@ -27,7 +27,7 @@ This document describes the reworked music player in Pixel VR Player as built, t
 ## 2. Build Order
 
 1. **Stage 1 (built):** Single file vs Play Folder for music, `~/Music` visible in Home and Files quick locations, network tag probing + immediate playing-track tag sync, pause queue on network/login error instead of skipping, flicker-free track changes, skip letterbox detection on audio.
-2. **Stage 2:** Music dock (decision 1), remove on-screen transport buttons, `uiTextScale_` in the music view, `kMusicList` haptic fix.
+2. **Stage 2 (built):** Music dock (decision 1), remove on-screen transport buttons, `uiTextScale_` in the music view, `kMusicList` haptic fix, bumper hold + stick resize vs tap track-skip, remembered Shuffle / Repeat in `settings.conf`.
 3. **Stage 3:** Playlists + queue editing (`.m3u` / `.m3u8` / `.pls`, HLS `.m3u8` stays video, *Add to Playlist* / *Play Next* / *Add to Queue*).
 4. **Stage 4:** Gapless playback (+ optional crossfade setting if cheap).
 5. **Stage 5:** Background music / mini-player.
@@ -72,7 +72,27 @@ This document describes the reworked music player in Pixel VR Player as built, t
 
 ---
 
-## 4. Verification & Privacy Rules
+## 4. Stage 2 — As Built
 
-- **Headless tests:** `tools/music_test.cpp` (`build-pool/bin/music_test <scratch dir>`, setting `HOME` and `XDG_*` to a scratch directory) checks Play Folder rules for music (including cover-artwork albums and share order parity), `planMusicOpenQueue` single-file vs folder queue decisions, natural vs browser share order, local tag probing (`ffmpeg` CLI fixtures), `musicRemoteProbeShouldWait`, non-blocking `MusicQueue::clear()`/`~MusicQueue()` against a stalled local socket, `classifyMusicOpenFailure`, and `~/Music` browser visibility (`App` itself requires Vulkan/OpenXR and is not run headless). `tools/nettest` (`music` section) verifies `probeRemoteAudioTags`, `MusicQueue` background probing, corrupt-file handling, `netplay::busy()` yielding, and `smb://` yielding while `netplay::openStreams() > 0` across SMB, SFTP, and WebDAV.
+### 4.1 Unified Music Dock & Transport Cleanup (`src/app/music_queue.hpp`, `src/gfx/vulkan_renderer.*`, `src/app/app.cpp`)
+- **On-screen transport removed:** Removed the 5 round transport buttons (`kMusicShuffle`–`kMusicRepeat`) and repeat `"1"` badge from `MusicView` on the screen. Queue rows remain clickable with the trigger, and the freed area below the cover is given to the title / artist / album block (`computeMusicViewLayout`). A trigger press on an empty area still brings the dock back without dragging the music screen.
+- **Music dock (`describeMusicDock`, `VulkanRenderer::setMusicDock`):** When a music screen is selected:
+  - `SeekBack` / `SeekFwd` show `UiShape::SkipBack` / `UiShape::SkipFwd` (without `"10"`), tooltips `"Previous track"` / `"Next track"`, and run `musicPrevious()` / `musicNext()` (`planMusicPrevious`: within the first `3.0 s` steps to the previous track, past `3.0 s` restarts at `0.0`).
+  - Left-middle pill (`CtrlButton::Recenter`) shows `Repeat: Off` / `Repeat: All` / `Repeat: One` with a `Repeat` icon and accent rim when active.
+  - Right-top pill (`CtrlButton::FormatToggle`) shows `Shuffle: Off` / `Shuffle: On` with an accent rim when active (replacing 3D Format).
+  - Right-middle pill (`CtrlButton::AudioToggle`) is hidden on music screens until stage 5 (`Minimize`).
+  - D-pad keeps `±10 s` / volume and left stick keeps `±30 s` / distance.
+- **Persisted Shuffle & Repeat (`src/ui/settings_menu.*`):** `music_shuffle` and `music_repeat` (`0=Off, 1=All, 2=One`) are saved in `settings.conf` and restored when opening a new music queue.
+
+### 4.2 Bumper Hold-to-Resize vs Tap, Button Labels, Text Size & Haptics
+- **Bumper tap vs hold (`BumperTapGate`, `src/app/app.cpp`, `src/ui/button_labels.cpp`):** Music screens allow `flatShiftOk`, so holding a bumper + moving the stick up/down resizes the screen (same rules as Play Folder video: moving a stick, holding the other bumper, holding past the tap window, or opening a menu spoils the tap). Clean bumper taps step tracks via `stepVideo()`. No SteamVR action names changed.
+- **Floating button labels (`src/ui/button_labels.cpp`):** Music screens show `Previous Track` / `Next Track` above `Hold: Size` on bumpers (switching to `Release: Scrub · Distance` and `Size` on sticks during a bumper shift), `Select` on Trigger, and suppress `3D Format` / `Audio Track` chord labels.
+- **Text Size (`computeMusicViewLayout`, `src/gfx/vulkan_renderer.cpp`):** `MusicView` text (track info, `"Queue"` header, queue info, row title/artist/duration/numbers) scales with `uiTextScale_` and clamps to panel/row bounds.
+- **Hover haptics (`src/app/app.cpp`):** Hovering empty background space in `kMusicList` no longer triggers a haptic tick (only queue rows and interactive buttons do).
+
+---
+
+## 5. Verification & Privacy Rules
+
+- **Headless tests:** `tools/music_test.cpp` (`build-pool/bin/music_test <scratch dir>`, setting `HOME` and `XDG_*` to a scratch directory) checks Play Folder rules for music (including cover-artwork albums and share order parity), `planMusicOpenQueue` single-file vs folder queue decisions, natural vs browser share order, local tag probing (`ffmpeg` CLI fixtures), `musicRemoteProbeShouldWait`, non-blocking `MusicQueue::clear()`/`~MusicQueue()` against a stalled local socket, `classifyMusicOpenFailure`, `~/Music` browser visibility, and Stage 2 pure logic (`describeMusicDock`, `planMusicPrevious`, `BumperTapGate`, `buttonLabelText` on music screens, `computeMusicViewLayout` bounds across `uiTextScale_`, and `SettingsMenu` `music_shuffle`/`music_repeat` round-trips) (`App` itself requires Vulkan/OpenXR and is not run headless). `tools/nettest` (`music` section) verifies `probeRemoteAudioTags`, `MusicQueue` background probing, corrupt-file handling, `netplay::busy()` yielding, and `smb://` yielding while `netplay::openStreams() > 0` across SMB, SFTP, and WebDAV.
 - **Privacy:** Logs pass through `log::shown` / `VaultManager::forLog`, `probeRemoteAudioTags` passes `nullptr` to FFmpeg, and `tools/nettest` `logs` + `log_redact_test` verify no file names, folder names, host addresses, usernames, or passwords leak into default logs.
