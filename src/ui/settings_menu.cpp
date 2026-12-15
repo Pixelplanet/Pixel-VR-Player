@@ -2246,6 +2246,8 @@ void SettingsMenu::loadConfig() {
             else if (key == "panel_curve") panelCurveIdx_ = std::clamp(std::stoi(val), 0, kPanelCurveCount - 1);
             else if (key == "browser_sort") browserSort_ = std::clamp(std::stoi(val), 0, 2);
             else if (key == "browser_sort_rev") browserSortRev_ = (val == "1");
+            else if (key == "music_shuffle") musicShuffle_ = (val == "1" || val == "true");
+            else if (key == "music_repeat") musicRepeat_ = std::clamp(std::stoi(val), 0, 2);
         } catch (const std::exception&) {
             PIXELVR_LOG_WARN("Ignoring malformed setting '%s' in %s", key.c_str(), path.c_str());
         }
@@ -2330,6 +2332,8 @@ void SettingsMenu::saveConfig() const {
             file << "audio_follow=" << (audioFollow_ ? 1 : 0) << "\n";
             file << "browser_sort=" << browserSort_ << "\n";
             file << "browser_sort_rev=" << (browserSortRev_ ? 1 : 0) << "\n";
+            file << "music_shuffle=" << (musicShuffle_ ? 1 : 0) << "\n";
+            file << "music_repeat=" << musicRepeat_ << "\n";
             if (!quickPath_.empty()) {
                 file << "quick_path=" << quickPath_ << "\n";
             }

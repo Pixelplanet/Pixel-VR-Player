@@ -292,6 +292,11 @@ MusicQueue::Repeat MusicQueue::repeat() const {
     return state_->repeat;
 }
 
+void MusicQueue::setRepeat(Repeat r) {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    state_->repeat = r;
+}
+
 void MusicQueue::cycleRepeat() {
     std::lock_guard<std::mutex> lock(state_->mutex);
     state_->repeat =

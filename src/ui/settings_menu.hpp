@@ -411,6 +411,12 @@ public:
     const std::string& quickPath() const { return quickPath_; }
     void setQuickPath(const std::string& p) { quickPath_ = p; saveConfig(); }
 
+    // Music player preferences (saved across restarts).
+    bool musicShuffle() const { return musicShuffle_; }
+    void setMusicShuffle(bool on) { musicShuffle_ = on; saveConfig(); }
+    int musicRepeat() const { return musicRepeat_; }  // 0=Off, 1=All, 2=One
+    void setMusicRepeat(int mode) { musicRepeat_ = std::clamp(mode, 0, 2); saveConfig(); }
+
     int section() const { return section_; }
     void setSection(int s) {
         section_ = s;
@@ -613,6 +619,8 @@ private:
     bool listShowSize_ = true;
     bool listShowDuration_ = true;
     std::string quickPath_;
+    bool musicShuffle_ = false;
+    int musicRepeat_ = 0;  // 0=Off, 1=All, 2=One
     bool hoverHapticsEnabled_ = true;
     int hoverHapticsStrengthIdx_ = 1;
     int ambilightIdx_ = 2;     // 0=Off, 1=Subtle, 2=Medium (default), 3=Strong
