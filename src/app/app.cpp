@@ -565,6 +565,7 @@ void App::loadMedia(const std::string& path, int slot, bool fromQueue) {
         sc.musicScreen = false;
         sc.musicNetworkPaused = false;
         sc.musicHeldPaused = false;
+        sc.musicTrackRevealPending = false;
         sc.musicTags = {};
     }
     if (!fromQueue) {
@@ -1169,14 +1170,21 @@ void App::finishLoadMedia(int slot) {
             buildMusicQueue(slot, path, &tags);
         }
         const int curTrack = sc.queue.current();
-        if (curTrack < sc.musicFirst || curTrack >= sc.musicFirst + VulkanRenderer::kMusicRows) {
-            sc.musicFirst = std::max(0, curTrack - 2);  // keep the playing track in view
+        if (renderer_.musicLayoutValid(slot)) {
+            sc.musicFirst =
+                followMusicQueueTrack(sc.musicFirst, curTrack, sc.queue.size(), renderer_.musicVisibleRows(slot));
+            sc.musicTrackRevealPending = false;
+        } else {
+            sc.musicFirst =
+                followMusicQueueTrack(sc.musicFirst, curTrack, sc.queue.size(), VulkanRenderer::kMusicRows);
+            sc.musicTrackRevealPending = true;
         }
         updateMusicView(slot);
     } else {
         sc.musicScreen = false;
         sc.musicNetworkPaused = false;
         sc.musicHeldPaused = false;
+        sc.musicTrackRevealPending = false;
         sc.musicTags = {};
         if (!sc.queue.empty()) sc.queue.clear();
     }
@@ -2369,6 +2377,7 @@ void App::updateStalls(std::chrono::steady_clock::time_point now) {
 
 void App::updateMusicView(int slot) {
 #ifdef PIXELVR_HAVE_MEDIA
+    if (slot < 0 || slot >= VulkanRenderer::kMaxVideoSlots) return;
     ScreenState& sc = screens_[slot];
     VulkanRenderer::MusicView v;
     const bool engineReady = sc.open && !sc.opening && !sc.openAbandoned && !sc.web && !sc.picture;
@@ -2393,7 +2402,12 @@ void App::updateMusicView(int slot) {
     const double total = q.totalDuration();
     v.queueInfo = std::to_string(count) + (count == 1 ? " track" : " tracks");
     if (total > 0.0) v.queueInfo += "  \xB7  " + formatClock(total);
-    sc.musicFirst = std::clamp(sc.musicFirst, 0, std::max(0, count - VulkanRenderer::kMusicRows));
+    const int visRows = renderer_.musicVisibleRows(slot);
+    if (sc.musicTrackRevealPending && renderer_.musicLayoutValid(slot)) {
+        sc.musicFirst = followMusicQueueTrack(sc.musicFirst, current, count, visRows);
+        sc.musicTrackRevealPending = false;
+    }
+    sc.musicFirst = clampMusicQueueScroll(sc.musicFirst, count, visRows);
     v.first = sc.musicFirst;
     for (int i = v.first; i < std::min(count, v.first + VulkanRenderer::kMusicRows); ++i) {
         const MusicQueue::Track t = q.track(i);
@@ -2486,6 +2500,7 @@ void App::closeMedia(int slot) {
     sc.musicScreen = false;
     sc.musicNetworkPaused = false;
     sc.musicHeldPaused = false;
+    sc.musicTrackRevealPending = false;
     sc.openMusicFolder = false;
     sc.openMusicList.clear();
     renderer_.setMusicView(slot, {});

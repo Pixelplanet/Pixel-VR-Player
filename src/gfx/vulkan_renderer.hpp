@@ -1,5 +1,6 @@
 #pragma once
 
+#include "app/music_queue.hpp"
 #include "gfx/text_atlas.hpp"
 #include "ui/button_labels.hpp"
 #include "ui/ui_colors.hpp"
@@ -302,11 +303,21 @@ public:
         int count = 0;   // whole queue
         bool paused = false;
     };
-    static constexpr int kMusicRows = 9;  // (taller rows for readable text: one fewer)
+    static constexpr int kMusicRows = kMusicMaxQueueRows;
     // musicHover() ids besides queue indices (0..count-1).
-    enum MusicHit { kMusicNone = -1, kMusicList = 100000 };
+    enum MusicHit { kMusicNone = kMusicHitNone, kMusicList = kMusicHitList };
     void setMusicView(int slot, const MusicView& view) {
-        if (slot >= 0 && slot < kMaxVideoSlots) musicViews_[slot] = view;
+        if (slot >= 0 && slot < kMaxVideoSlots) {
+            musicViews_[slot] = view;
+            if (!view.active) musicAdaptive_[slot] = {};
+        }
+    }
+    int musicVisibleRows(int slot) const {
+        if (slot < 0 || slot >= kMaxVideoSlots || !musicAdaptive_[slot].valid) return kMusicRows;
+        return musicLayouts_[slot].visibleRows;
+    }
+    bool musicLayoutValid(int slot) const {
+        return slot >= 0 && slot < kMaxVideoSlots && musicAdaptive_[slot].valid;
     }
     // What the laser points at on a music view (and on which screen).
     int musicHover(int& slot) const {
@@ -1684,6 +1695,10 @@ private:
     float volumeDisplay_ = 1.0f;
     bool volumeMuted_ = false;
     MusicView musicViews_[kMaxVideoSlots];
+    MusicViewLayout musicLayouts_[kMaxVideoSlots];
+    MusicViewAdaptiveState musicAdaptive_[kMaxVideoSlots];
+    float headPos_[3] = {0.0f, 0.0f, 0.0f};
+    bool headPosValid_ = false;
     int musicHoverSlot_ = -1;
     struct ScreenOverlay {
         std::string title;

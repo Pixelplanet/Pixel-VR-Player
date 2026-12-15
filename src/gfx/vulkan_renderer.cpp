@@ -921,20 +921,6 @@ inline const std::vector<KbKey>& keyboardKeys() {
                                                   buildKeyboard(3), buildKeyboard(4)};
     return layouts[(gKeyboardLayout >= 0 && gKeyboardLayout < 5) ? gKeyboardLayout : 0];
 }
-// Music view on a screen (model units: x -1.6..1.6, y -0.9..0.9). The cover is
-// part of the video frame (music::kCover*); this is everything drawn on top.
-namespace musicui {
-constexpr float kInfoCx = MusicViewLayout::kInfoCx;
-constexpr UiRect kPanel{MusicViewLayout::kPanelCx, MusicViewLayout::kPanelCy,
-                        MusicViewLayout::kPanelHw, MusicViewLayout::kPanelHh};
-constexpr float kHeaderY = MusicViewLayout::kHeaderY;
-constexpr float kRowsTop = MusicViewLayout::kRowsTop, kRowH = MusicViewLayout::kRowH;
-inline UiRect row(int i) {
-    return {kPanel.cx, kRowsTop - kRowH * (static_cast<float>(i) + 0.5f), kPanel.hw - 0.04f,
-            MusicViewLayout::kRowHalfH};
-}
-}  // namespace musicui
-
 // "Play on which screen?" picker (action menu page 6): three 16:9 tiles in a row
 // (index = left-to-right position) plus a Cancel button (option 3).
 constexpr float kPickHalfW = 0.68f;
@@ -4557,16 +4543,13 @@ void VulkanRenderer::updatePointer() {
             const MusicView& mv = musicViews_[screenHitSlot];
             if (mv.active) {
                 // Back to the screen's model units (the card is 16:9, so unscaled).
-                const float mx = (screenHitU - 0.5f) * 3.2f;
-                const float my = (0.5f - screenHitV) * 1.8f;
+                const float mx = (screenHitU - 0.5f) * kMusicScreenModelW;
+                const float my = (0.5f - screenHitV) * kMusicScreenModelH;
                 musicHoverSlot_ = screenHitSlot;
-                if (hub::musicui::kPanel.contains(mx, my)) {
-                    musicHoverId_ = kMusicList;
-                    const int rows = std::min<int>(kMusicRows, static_cast<int>(mv.rows.size()));
-                    for (int i = 0; i < rows; ++i) {
-                        if (hub::musicui::row(i).contains(mx, my, 0.003f)) musicHoverId_ = mv.first + i;
-                    }
-                }
+                const MusicViewLayout ml = musicAdaptive_[screenHitSlot].valid
+                                               ? musicLayouts_[screenHitSlot]
+                                               : computeMusicViewLayout(std::clamp(uiTextScale_, 0.85f, 1.75f));
+                musicHoverId_ = hitTestMusicView(ml, mx, my, mv.first, static_cast<int>(mv.rows.size()));
             }
             return true;
         };
@@ -5077,6 +5060,14 @@ void VulkanRenderer::renderLayersBefore(XrContext& xr, const XrView* views, uint
     (void)out;  // the UI layer is submitted by renderLayersAfter, over the screens
     reapRetiredWeb();  // old picture textures whose GPU work has finished (no device-wide wait)
     gpuTimerNewFrame();  // this frame's timestamp slot (reads the one 4 frames old)
+    if (viewCount > 0) {
+        const XrView& v0 = views[0];
+        const XrView& v1 = views[viewCount > 1 ? 1 : 0];
+        headPos_[0] = 0.5f * (v0.pose.position.x + v1.pose.position.x);
+        headPos_[1] = 0.5f * (v0.pose.position.y + v1.pose.position.y);
+        headPos_[2] = 0.5f * (v0.pose.position.z + v1.pose.position.z);
+        headPosValid_ = true;
+    }
     updateVisibilityMask(xr, views, viewCount);
     uiLayerPending_ = false;
     modelsInView_ = controllerModelsInView(views, viewCount);
@@ -8091,6 +8082,28 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
 
                 const MusicView& mv = musicViews_[slot];
                 if (mv.active && textReady_ && uiPipeline_ != VK_NULL_HANDLE && glyphOut != nullptr) {
+                    if (viewIndex == 0 || !musicAdaptive_[slot].valid) {
+                        const Vec3 xAxis = transformDir(rot, Vec3{1.0f, 0.0f, 0.0f});
+                        const Vec3 nAxis = transformDir(rot, Vec3{0.0f, 0.0f, 1.0f});
+                        const float head[3] = {
+                            headPosValid_ ? headPos_[0] : view.pose.position.x,
+                            headPosValid_ ? headPos_[1] : view.pose.position.y,
+                            headPosValid_ ? headPos_[2] : view.pose.position.z,
+                        };
+                        const float ctr[3] = {center.x, center.y, center.z};
+                        const float xa[3] = {xAxis.x, xAxis.y, xAxis.z};
+                        const float na[3] = {nAxis.x, nAxis.y, nAxis.z};
+                        const float screenH = kMusicScreenModelH * scale;
+                        const float halfW = 0.5f * kMusicScreenModelW * widthScale * scale;
+                        const float bendR =
+                            (curvature > 0.005f) ? widthScale * scale * kMusicScreenModelW / (curvature * 1.75f) : 0.0f;
+                        const float distM = musicScreenEffectiveDistance(head, ctr, xa, na, halfW, bendR);
+                        musicLayouts_[slot] =
+                            computeMusicViewLayout(screenH, distM, tScale, &musicAdaptive_[slot]);
+                        musicAdaptive_[slot] = musicLayouts_[slot].adaptiveState();
+                    }
+                    const MusicViewLayout& ml = musicLayouts_[slot];
+
                     // On the screen surface, lifted a hair toward the viewer.
                     const Mat4 mvpUi = multiply(mvp, translation(Vec3{0.0f, 0.0f, 0.004f}));
                     uiBendOverride = screenBend[slot];
@@ -8105,71 +8118,128 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                     const float* rowCur = rowCurC.data();
                     const float* rowHov = kGlassVeil;
                     const float* dim = textSecondaryCol;
-                    drawUiElement(mvpUi, hub::musicui::kPanel.cx, hub::musicui::kPanel.cy, hub::musicui::kPanel.hw, hub::musicui::kPanel.hh,
-                                  UiShape::RoundedBox, panelBg, 0.05f, 0.004f, kGlassRimFaint);
-                    const int rows = std::min<int>(kMusicRows, static_cast<int>(mv.rows.size()));
-                    for (int i = 0; i < rows; ++i) {
-                        const UiRect r = hub::musicui::row(i);
-                        if (mv.rows[static_cast<size_t>(i)].current) {
-                            drawUiElement(mvpUi, r.cx, r.cy, r.hw, r.hh, UiShape::RoundedBox, rowCur, 0.25f);
-                        } else if (hovHere && hov == mv.first + i) {
-                            drawUiElement(mvpUi, r.cx, r.cy, r.hw, r.hh, UiShape::RoundedBox, rowHov, 0.25f);
+                    const int rows =
+                        ml.showQueuePanel ? std::min<int>(ml.visibleRows, static_cast<int>(mv.rows.size())) : 0;
+                    if (ml.showQueuePanel) {
+                        drawUiElement(mvpUi, ml.panelCx, ml.panelCy, ml.panelHw, ml.panelHh,
+                                      UiShape::RoundedBox, panelBg, 0.05f, 0.004f, kGlassRimFaint);
+                        for (int i = 0; i < rows; ++i) {
+                            float rcx = 0.0f, rcy = 0.0f, rhw = 0.0f, rhh = 0.0f;
+                            if (!ml.rowRect(i, rcx, rcy, rhw, rhh)) continue;
+                            const float rowRadius = std::min(0.25f, 0.024f / std::max(rhh, 0.01f));
+                            if (mv.rows[static_cast<size_t>(i)].current) {
+                                drawUiElement(mvpUi, rcx, rcy, rhw, rhh, UiShape::RoundedBox, rowCur, rowRadius);
+                            } else if (hovHere && hov == mv.first + i) {
+                                drawUiElement(mvpUi, rcx, rcy, rhw, rhh, UiShape::RoundedBox, rowHov, rowRadius);
+                            }
+                            if (mv.rows[static_cast<size_t>(i)].current) {
+                                drawUiElement(mvpUi, rcx - rhw + ml.rowNumOffX, rcy, ml.rowIconHalf,
+                                              ml.rowIconHalf, mv.paused ? UiShape::Pause : UiShape::Play,
+                                              accentTextCol);
+                            }
                         }
-                        if (mv.rows[static_cast<size_t>(i)].current) {
-                            drawUiElement(mvpUi, r.cx - r.hw + 0.055f, r.cy, 0.022f, 0.022f,
-                                          mv.paused ? UiShape::Pause : UiShape::Play, accentTextCol);
-                        }
+                        // Scroll position when the queue is longer than the visible rows.
+                        const float trackH = static_cast<float>(ml.visibleRows) * ml.rowH;
+                        drawScrollbar(mvpUi, ml.panelCx + ml.panelHw - 0.022f,
+                                      ml.rowsTop - 0.5f * trackH, 0.005f, 0.5f * trackH, mv.first,
+                                      ml.visibleRows, mv.count);
                     }
-                    // Scroll position when the queue is longer than the list.
-                    {
-                        const float trackH = kMusicRows * hub::musicui::kRowH;
-                        drawScrollbar(mvpUi, hub::musicui::kPanel.cx + hub::musicui::kPanel.hw - 0.022f,
-                                      hub::musicui::kRowsTop - 0.5f * trackH, 0.005f, 0.5f * trackH, mv.first, kMusicRows,
-                                      mv.count);
-                    }
-                    // Text, scaled by uiTextScale_ and clamped to its cover column / queue panel.
+                    // Adaptive text, scaled to keep >= kMusicMinBodyAngleDeg * uiTextScale.
                     const Mat4* prevVp = curTextVp;
                     const float prevBend = curTextBend;
                     curTextVp = &mvpUi;
                     curTextBend = screenBend[slot];
                     const float lh = fontAtlas_.lineHeight > 0.0f ? fontAtlas_.lineHeight : 1.0f;
-                    const MusicViewLayout ml = computeMusicViewLayout(tScale);
+                    bool drewWrappedTitle = false;
                     withHeadingFont([&] {
-                        drawFitCentered(ml.infoCx, ml.infoTitleY, ml.infoMaxW, ml.infoTitleH / lh, themeTextCol,
-                                        mv.title);
-                        drawFit(hub::musicui::kPanel.cx - hub::musicui::kPanel.hw + 0.06f, ml.headerY,
-                                ml.headerTitleMaxW, ml.headerTitleH / lh, themeTextCol, "Queue");
-                    });
-                    drawFitCentered(ml.infoCx, ml.infoArtistY, ml.infoMaxW, ml.infoArtistH / lh, themeTextCol,
-                                    mv.artist);
-                    drawFitCentered(ml.infoCx, mv.artist.empty() ? ml.infoArtistY : ml.infoAlbumY, ml.infoMaxW,
-                                    ml.infoAlbumH / lh, dim, mv.album);
-                    {
-                        const float sc = ml.headerInfoH / lh;
-                        const float w = std::min(ml.headerInfoMaxW, measureString(sc, mv.queueInfo));
-                        drawFit(hub::musicui::kPanel.cx + hub::musicui::kPanel.hw - 0.06f - w, ml.headerY,
-                                ml.headerInfoMaxW, sc, dim, mv.queueInfo);
-                    }
-                    for (int i = 0; i < rows; ++i) {
-                        const UiRect r = hub::musicui::row(i);
-                        const MusicView::Row& row = mv.rows[static_cast<size_t>(i)];
-                        const float left = r.cx - r.hw + 0.11f;
-                        if (!row.current) {
-                            drawFitCentered(r.cx - r.hw + 0.055f, r.cy, 0.08f, ml.rowNumH / lh, dim,
-                                            std::to_string(mv.first + i + 1));
-                        }
-                        const float durSc = ml.rowDurH / lh;
-                        const float durW = std::min(ml.rowMaxDurW, measureString(durSc, row.duration));
-                        const float maxW = std::max(0.20f, 2.0f * r.hw - 0.11f - 0.035f - durW - 0.04f);
-                        if (row.artist.empty()) {
-                            drawFit(left, r.cy, maxW, ml.rowSingleTitleH / lh,
-                                    row.current ? accentTextCol : themeTextCol, row.title);
+                        const float titleSc = ml.infoTitleH / lh;
+                        if (ml.infoCentered) {
+                            drawFitCentered(ml.infoCx, ml.infoTitleY, ml.infoMaxW, titleSc, themeTextCol,
+                                            mv.title);
+                        } else if (ml.allowTitleWrap && measureString(titleSc, mv.title) > ml.infoMaxW) {
+                            std::string line1 = mv.title, line2;
+                            std::size_t cut = std::string::npos;
+                            for (std::size_t p = line1.find(' '); p != std::string::npos;
+                                 p = line1.find(' ', p + 1)) {
+                                if (measureString(titleSc, line1.substr(0, p)) > ml.infoMaxW) break;
+                                cut = p;
+                            }
+                            if (cut != std::string::npos) {
+                                line2 = line1.substr(cut + 1);
+                                line1.resize(cut);
+                                while (!line1.empty() && line1.back() == ' ') line1.pop_back();
+                                while (!line2.empty() && line2.front() == ' ') line2.erase(0, 1);
+                            }
+                            if (!line2.empty()) {
+                                drewWrappedTitle = true;
+                                const float y1 = mv.artist.empty() ? ml.infoSingleLine1Y : ml.infoTitleLine1Y;
+                                const float y2 = mv.artist.empty() ? ml.infoSingleLine2Y : ml.infoTitleLine2Y;
+                                drawFit(ml.infoCx, y1, ml.infoMaxW, titleSc, themeTextCol, line1);
+                                drawFit(ml.infoCx, y2, ml.infoMaxW, titleSc, themeTextCol, line2);
+                            } else {
+                                drawFit(ml.infoCx, mv.artist.empty() ? ml.infoSingleTitleY : ml.infoTitleY,
+                                        ml.infoMaxW, titleSc, themeTextCol, mv.title);
+                            }
                         } else {
-                            drawFit(left, r.cy + ml.rowTitleOffY, maxW, ml.rowTitleH / lh,
-                                    row.current ? accentTextCol : themeTextCol, row.title);
-                            drawFit(left, r.cy + ml.rowArtistOffY, maxW, ml.rowArtistH / lh, dim, row.artist);
+                            drawFit(ml.infoCx, mv.artist.empty() ? ml.infoSingleTitleY : ml.infoTitleY,
+                                    ml.infoMaxW, titleSc, themeTextCol, mv.title);
                         }
-                        drawFit(r.cx + r.hw - 0.035f - durW, r.cy, ml.rowMaxDurW, durSc, dim, row.duration);
+                        if (ml.showQueuePanel) {
+                            drawFit(ml.panelCx - ml.panelHw + 0.06f, ml.headerY, ml.headerTitleMaxW,
+                                    ml.headerTitleH / lh, themeTextCol, "Queue");
+                        }
+                    });
+                    if (!mv.artist.empty()) {
+                        if (ml.infoCentered) {
+                            drawFitCentered(ml.infoCx, ml.infoArtistY, ml.infoMaxW, ml.infoArtistH / lh,
+                                            themeTextCol, mv.artist);
+                        } else {
+                            const float artistY = drewWrappedTitle ? ml.infoArtistWrapY : ml.infoArtistY;
+                            drawFit(ml.infoCx, artistY, ml.infoMaxW, ml.infoArtistH / lh, themeTextCol,
+                                    mv.artist);
+                        }
+                    }
+                    if (ml.showAlbum && !mv.album.empty()) {
+                        drawFitCentered(ml.infoCx, mv.artist.empty() ? ml.infoArtistY : ml.infoAlbumY,
+                                        ml.infoMaxW, ml.infoAlbumH / lh, dim, mv.album);
+                    }
+                    if (ml.showQueuePanel) {
+                        {
+                            const float sc = ml.headerInfoH / lh;
+                            const float w = std::min(ml.headerInfoMaxW, measureString(sc, mv.queueInfo));
+                            drawFit(ml.panelCx + ml.panelHw - 0.06f - w, ml.headerY, ml.headerInfoMaxW, sc,
+                                    dim, mv.queueInfo);
+                        }
+                        for (int i = 0; i < rows; ++i) {
+                            float rcx = 0.0f, rcy = 0.0f, rhw = 0.0f, rhh = 0.0f;
+                            if (!ml.rowRect(i, rcx, rcy, rhw, rhh)) continue;
+                            const MusicView::Row& row = mv.rows[static_cast<size_t>(i)];
+                            const float left = rcx - rhw + ml.rowTextLeftOff;
+                            if (ml.showRowNumber && !row.current) {
+                                drawFitCentered(rcx - rhw + ml.rowNumOffX, rcy, ml.rowNumMaxW, ml.rowNumH / lh,
+                                                dim, std::to_string(mv.first + i + 1));
+                            }
+                            const float durSc = ml.rowDurH / lh;
+                            const float durW = (ml.showRowDuration && !row.duration.empty())
+                                                   ? std::min(ml.rowMaxDurW, measureString(durSc, row.duration))
+                                                   : 0.0f;
+                            const float durGap = durW > 0.0f ? 0.04f : 0.0f;
+                            const float maxW =
+                                std::max(0.20f, 2.0f * rhw - ml.rowTextLeftOff - 0.035f - durW - durGap);
+                            if (!ml.showRowArtist || row.artist.empty()) {
+                                drawFit(left, rcy, maxW, ml.rowSingleTitleH / lh,
+                                        row.current ? accentTextCol : themeTextCol, row.title);
+                            } else {
+                                drawFit(left, rcy + ml.rowTitleOffY, maxW, ml.rowTitleH / lh,
+                                        row.current ? accentTextCol : themeTextCol, row.title);
+                                drawFit(left, rcy + ml.rowArtistOffY, maxW, ml.rowArtistH / lh, dim,
+                                        row.artist);
+                            }
+                            if (durW > 0.0f) {
+                                drawFit(rcx + rhw - 0.035f - durW, rcy, ml.rowMaxDurW, durSc, dim,
+                                        row.duration);
+                            }
+                        }
                     }
                     flushText();
                     curTextVp = prevVp;
