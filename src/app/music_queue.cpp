@@ -114,7 +114,7 @@ void MusicQueue::set(const std::vector<std::string>& paths, int current, const A
                 ok = probeAudioTags(p, tags);
             } else if (isRemotePath(p)) {
                 if (hasPrefix(p, "sftp://")) usedSftp = true;
-                for (int attempt = 0; attempt < 5 && !stopProbe_.load(); ++attempt) {
+                for (int attempt = 0; attempt < 20 && !stopProbe_.load(); ++attempt) {
                     while (netplay::busy() && !stopProbe_.load()) {
                         std::this_thread::sleep_for(std::chrono::milliseconds(50));
                     }
@@ -124,6 +124,9 @@ void MusicQueue::set(const std::vector<std::string>& paths, int current, const A
                     ok = probeRemoteAudioTags(
                         p, tags, [this] { return stopProbe_.load() || netplay::busy(); }, &interrupted);
                     if (ok || !interrupted) break;
+                    for (int s = 0; s < 3 && !stopProbe_.load(); ++s) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                    }
                 }
             }
             if (!ok) continue;

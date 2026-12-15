@@ -900,6 +900,7 @@ void App::finishLoadMedia(int slot) {
                                : "Share login required (queue paused)")
                         : "Network error loading track (queue paused)";
                 renderer_.setScreenTitle(slot, msg, 8.0f, true);
+                updateMusicView(slot);
                 return;
             }
             // Broken/missing file: skip to the next track and say so once that plays.
@@ -1170,6 +1171,7 @@ void App::finishLoadMedia(int slot) {
         if (curTrack < sc.musicFirst || curTrack >= sc.musicFirst + VulkanRenderer::kMusicRows) {
             sc.musicFirst = std::max(0, curTrack - 2);  // keep the playing track in view
         }
+        updateMusicView(slot);
     } else {
         sc.musicScreen = false;
         sc.musicNetworkPaused = false;
