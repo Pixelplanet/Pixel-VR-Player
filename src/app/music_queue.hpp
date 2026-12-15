@@ -6,9 +6,10 @@
 #include "media/cover_art.hpp"
 
 #include <atomic>
+#include <cstdint>
+#include <memory>
 #include <mutex>
 #include <string>
-#include <thread>
 #include <vector>
 
 namespace pixelvr {
@@ -17,9 +18,24 @@ namespace pixelvr {
 // (current+1, current-1, current+2, current-2, ...). Pure, headless-tested.
 std::vector<int> musicProbeOrder(int count, int current);
 
+// True when a remote tag probe for `uri` must pause/yield so playback is not starved or
+// blocked on the SMB lock (smb:// waits whenever any network stream is open, even paused).
+bool musicRemoteProbeShouldWait(const std::string& uri, bool busy, int openStreams);
+bool musicRemoteProbeShouldWait(const std::string& uri);
+
 // Outcome when opening a queued track fails (headless-tested).
 enum class MusicOpenFailure { Skip, PauseNetwork, PauseLogin, Cancelled };
 MusicOpenFailure classifyMusicOpenFailure(const std::string& path, const std::string& error);
+
+// Queue update decision when an audio file finishes opening in App::finishLoadMedia (headless-tested).
+struct MusicOpenQueuePlan {
+    enum class Action { UpdateExisting, SetList, BuildFromFolder };
+    Action action = Action::SetList;
+    std::vector<std::string> tracks;
+    int current = 0;
+};
+MusicOpenQueuePlan planMusicOpenQueue(const std::string& path, bool fromQueue, int existingIndex,
+                                      bool openMusicFolder, const std::vector<std::string>& openMusicList);
 
 class MusicQueue {
 public:
@@ -61,17 +77,23 @@ public:
     void cycleRepeat();  // Off -> All -> One -> Off
 
 private:
-    void rebuildOrder();  // mutex held
+    struct Shared {
+        mutable std::mutex mutex;
+        std::vector<Track> tracks;
+        std::vector<int> order;  // play order (indices into tracks)
+        int current = -1;
+        bool shuffle = false;
+        Repeat repeat = Repeat::Off;
+        uint64_t generation = 0;
+        void rebuildOrderLocked();
+    };
+
     void stopProbe();
 
-    mutable std::mutex mutex_;
-    std::vector<Track> tracks_;
-    std::vector<int> order_;  // play order (indices into tracks_)
-    int current_ = -1;
-    bool shuffle_ = false;
-    Repeat repeat_ = Repeat::Off;
-    std::thread probe_;
-    std::atomic<bool> stopProbe_{false};
+    // Shared with detached background probe workers so set()/clear()/~MusicQueue() never block
+    // the XR frame thread waiting on network timeouts.
+    std::shared_ptr<Shared> state_ = std::make_shared<Shared>();
+    std::shared_ptr<std::atomic<bool>> probeStop_;
 };
 
 }  // namespace pixelvr

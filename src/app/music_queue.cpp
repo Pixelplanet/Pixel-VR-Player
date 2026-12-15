@@ -8,7 +8,9 @@
 
 #include <algorithm>
 #include <chrono>
+#include <numeric>
 #include <random>
+#include <thread>
 
 namespace pixelvr {
 
@@ -37,6 +39,14 @@ std::vector<int> musicProbeOrder(int count, int current) {
     return order;
 }
 
+bool musicRemoteProbeShouldWait(const std::string& uri, bool busy, int openStreams) {
+    return busy || (hasPrefix(uri, "smb://") && openStreams > 0);
+}
+
+bool musicRemoteProbeShouldWait(const std::string& uri) {
+    return musicRemoteProbeShouldWait(uri, netplay::busy(), netplay::openStreams());
+}
+
 MusicOpenFailure classifyMusicOpenFailure(const std::string& path, const std::string& error) {
     if (error == "cancelled") return MusicOpenFailure::Cancelled;
     if (!isRemotePath(path)) return MusicOpenFailure::Skip;
@@ -60,18 +70,44 @@ MusicOpenFailure classifyMusicOpenFailure(const std::string& path, const std::st
     return MusicOpenFailure::PauseNetwork;
 }
 
+MusicOpenQueuePlan planMusicOpenQueue(const std::string& path, bool fromQueue, int existingIndex,
+                                      bool openMusicFolder, const std::vector<std::string>& openMusicList) {
+    MusicOpenQueuePlan plan;
+    if (fromQueue && existingIndex >= 0) {
+        plan.action = MusicOpenQueuePlan::Action::UpdateExisting;
+        plan.current = existingIndex;
+        return plan;
+    }
+    if (openMusicFolder) {
+        const auto it = std::find(openMusicList.begin(), openMusicList.end(), path);
+        if (!openMusicList.empty() && it != openMusicList.end()) {
+            plan.action = MusicOpenQueuePlan::Action::SetList;
+            plan.tracks = openMusicList;
+            plan.current = static_cast<int>(it - openMusicList.begin());
+            return plan;
+        }
+        plan.action = MusicOpenQueuePlan::Action::BuildFromFolder;
+        return plan;
+    }
+    plan.action = MusicOpenQueuePlan::Action::SetList;
+    plan.tracks = {path};
+    plan.current = 0;
+    return plan;
+}
+
 MusicQueue::~MusicQueue() { stopProbe(); }
 
 void MusicQueue::stopProbe() {
-    stopProbe_.store(true);
-    if (probe_.joinable()) probe_.join();
-    stopProbe_.store(false);
+    if (probeStop_) {
+        probeStop_->store(true, std::memory_order_release);
+        probeStop_.reset();
+    }
 }
 
 void MusicQueue::updateTrackTags(int index, const std::string& path, const AudioTags& tags) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (index < 0 || index >= static_cast<int>(tracks_.size())) return;
-    Track& t = tracks_[static_cast<size_t>(index)];
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    if (index < 0 || index >= static_cast<int>(state_->tracks.size())) return;
+    Track& t = state_->tracks[static_cast<size_t>(index)];
     if (t.path != path) return;
     if (!tags.title.empty()) t.title = tags.title;
     t.artist = tags.artist;
@@ -81,32 +117,54 @@ void MusicQueue::updateTrackTags(int index, const std::string& path, const Audio
 
 void MusicQueue::set(const std::vector<std::string>& paths, int current, const AudioTags* currentTags) {
     stopProbe();
+    uint64_t gen = 0;
+    bool needProbe = false;
     {
-        std::lock_guard<std::mutex> lock(mutex_);
-        tracks_.clear();
-        for (const std::string& p : paths) tracks_.push_back({p, fileTitle(p), {}, 0.0, false});
-        current_ = tracks_.empty() ? -1 : std::clamp(current, 0, static_cast<int>(tracks_.size()) - 1);
-        if (currentTags != nullptr && current_ >= 0) {
-            Track& t = tracks_[static_cast<size_t>(current_)];
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        gen = ++state_->generation;
+        state_->tracks.clear();
+        for (const std::string& p : paths) state_->tracks.push_back({p, fileTitle(p), {}, 0.0, false});
+        state_->current = state_->tracks.empty() ? -1 : std::clamp(current, 0, static_cast<int>(state_->tracks.size()) - 1);
+        if (currentTags != nullptr && state_->current >= 0) {
+            Track& t = state_->tracks[static_cast<size_t>(state_->current)];
             if (!currentTags->title.empty()) t.title = currentTags->title;
             t.artist = currentTags->artist;
             if (currentTags->duration > 0.0) t.duration = currentTags->duration;
             t.probed = true;
         }
-        rebuildOrder();
+        state_->rebuildOrderLocked();
+        for (const Track& t : state_->tracks) {
+            if (!t.probed && !t.path.empty() && !VaultManager::isPrivatePath(t.path) &&
+                !vaultcrypto::hasExtension(t.path)) {
+                needProbe = true;
+                break;
+            }
+        }
     }
+    if (!needProbe) return;
+
+    auto stop = std::make_shared<std::atomic<bool>>(false);
+    probeStop_ = stop;
+    std::weak_ptr<Shared> weakState = state_;
+
     // Tags in the background, starting with the current track's neighbours.
-    probe_ = std::thread([this, paths, current] {
+    // Detached with generation + weak state so set()/clear()/destructor never stall the frame thread.
+    std::thread([weakState, stop, gen, paths, current] {
         const std::vector<int> todo = musicProbeOrder(static_cast<int>(paths.size()), current);
         bool usedSftp = false;
         for (int i : todo) {
-            if (stopProbe_.load()) break;
+            if (stop->load(std::memory_order_acquire)) break;
             const std::string& p = paths[static_cast<size_t>(i)];
             if (p.empty() || VaultManager::isPrivatePath(p) || vaultcrypto::hasExtension(p)) continue;
             {
-                std::lock_guard<std::mutex> lock(mutex_);
-                if (i >= static_cast<int>(tracks_.size()) || tracks_[static_cast<size_t>(i)].path != p) break;
-                if (tracks_[static_cast<size_t>(i)].probed) continue;
+                std::shared_ptr<Shared> st = weakState.lock();
+                if (!st) break;
+                std::lock_guard<std::mutex> lock(st->mutex);
+                if (st->generation != gen || i >= static_cast<int>(st->tracks.size()) ||
+                    st->tracks[static_cast<size_t>(i)].path != p) {
+                    break;
+                }
+                if (st->tracks[static_cast<size_t>(i)].probed) continue;
             }
             AudioTags tags;
             bool ok = false;
@@ -114,131 +172,141 @@ void MusicQueue::set(const std::vector<std::string>& paths, int current, const A
                 ok = probeAudioTags(p, tags);
             } else if (isRemotePath(p)) {
                 if (hasPrefix(p, "sftp://")) usedSftp = true;
-                for (int attempt = 0; attempt < 20 && !stopProbe_.load(); ++attempt) {
-                    while (netplay::busy() && !stopProbe_.load()) {
+                auto yieldNow = [&p] { return musicRemoteProbeShouldWait(p); };
+                for (int attempt = 0; attempt < 20 && !stop->load(std::memory_order_acquire); ++attempt) {
+                    while (yieldNow() && !stop->load(std::memory_order_acquire)) {
                         std::this_thread::sleep_for(std::chrono::milliseconds(50));
                     }
-                    if (stopProbe_.load()) break;
+                    if (stop->load(std::memory_order_acquire)) break;
                     if (SmbCredentialsManager::instance().loginBlocked(p)) break;
                     bool interrupted = false;
                     ok = probeRemoteAudioTags(
-                        p, tags, [this] { return stopProbe_.load() || netplay::busy(); }, &interrupted);
+                        p, tags, [&] { return stop->load(std::memory_order_acquire) || yieldNow(); }, &interrupted);
                     if (ok || !interrupted) break;
-                    for (int s = 0; s < 3 && !stopProbe_.load(); ++s) {
+                    for (int s = 0; s < 3 && !stop->load(std::memory_order_acquire); ++s) {
                         std::this_thread::sleep_for(std::chrono::milliseconds(50));
                     }
                 }
             }
             if (!ok) continue;
-            std::lock_guard<std::mutex> lock(mutex_);
-            if (i >= static_cast<int>(tracks_.size()) || tracks_[static_cast<size_t>(i)].path != p) break;
-            Track& t = tracks_[static_cast<size_t>(i)];
+            std::shared_ptr<Shared> st = weakState.lock();
+            if (!st || stop->load(std::memory_order_acquire)) break;
+            std::lock_guard<std::mutex> lock(st->mutex);
+            if (st->generation != gen || i >= static_cast<int>(st->tracks.size()) ||
+                st->tracks[static_cast<size_t>(i)].path != p) {
+                break;
+            }
+            Track& t = st->tracks[static_cast<size_t>(i)];
             if (!tags.title.empty()) t.title = tags.title;
             t.artist = tags.artist;
             if (tags.duration > 0.0) t.duration = tags.duration;
             t.probed = true;
         }
-        if (usedSftp && !stopProbe_.load()) remoteDropIdleConns();
-    });
+        if (usedSftp && !stop->load(std::memory_order_acquire)) remoteDropIdleConns();
+    }).detach();
 }
 
 void MusicQueue::clear() {
     stopProbe();
-    std::lock_guard<std::mutex> lock(mutex_);
-    tracks_.clear();
-    order_.clear();
-    current_ = -1;
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    ++state_->generation;
+    state_->tracks.clear();
+    state_->order.clear();
+    state_->current = -1;
 }
 
 bool MusicQueue::empty() const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return tracks_.empty();
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    return state_->tracks.empty();
 }
 
 int MusicQueue::size() const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return static_cast<int>(tracks_.size());
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    return static_cast<int>(state_->tracks.size());
 }
 
 int MusicQueue::current() const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return current_;
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    return state_->current;
 }
 
 void MusicQueue::setCurrent(int index) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (index >= 0 && index < static_cast<int>(tracks_.size())) current_ = index;
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    if (index >= 0 && index < static_cast<int>(state_->tracks.size())) state_->current = index;
 }
 
 int MusicQueue::indexOf(const std::string& path) const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    for (size_t i = 0; i < tracks_.size(); ++i) {
-        if (tracks_[i].path == path) return static_cast<int>(i);
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    for (size_t i = 0; i < state_->tracks.size(); ++i) {
+        if (state_->tracks[i].path == path) return static_cast<int>(i);
     }
     return -1;
 }
 
 MusicQueue::Track MusicQueue::track(int index) const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return (index >= 0 && index < static_cast<int>(tracks_.size())) ? tracks_[static_cast<size_t>(index)] : Track{};
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    return (index >= 0 && index < static_cast<int>(state_->tracks.size()))
+               ? state_->tracks[static_cast<size_t>(index)]
+               : Track{};
 }
 
 double MusicQueue::totalDuration() const {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<std::mutex> lock(state_->mutex);
     double sum = 0.0;
-    for (const Track& t : tracks_) sum += t.duration;
+    for (const Track& t : state_->tracks) sum += t.duration;
     return sum;
 }
 
 int MusicQueue::next(bool finished) const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (tracks_.empty() || current_ < 0) return -1;
-    if (finished && repeat_ == Repeat::One) return current_;
-    const auto it = std::find(order_.begin(), order_.end(), current_);
-    const size_t pos = static_cast<size_t>(it - order_.begin());
-    if (pos + 1 < order_.size()) return order_[pos + 1];
-    return repeat_ == Repeat::Off ? -1 : order_.front();
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    if (state_->tracks.empty() || state_->current < 0) return -1;
+    if (finished && state_->repeat == Repeat::One) return state_->current;
+    const auto it = std::find(state_->order.begin(), state_->order.end(), state_->current);
+    const size_t pos = static_cast<size_t>(it - state_->order.begin());
+    if (pos + 1 < state_->order.size()) return state_->order[pos + 1];
+    return state_->repeat == Repeat::Off ? -1 : state_->order.front();
 }
 
 int MusicQueue::previous() const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (tracks_.empty() || current_ < 0) return -1;
-    const auto it = std::find(order_.begin(), order_.end(), current_);
-    const size_t pos = static_cast<size_t>(it - order_.begin());
-    if (pos > 0 && pos < order_.size()) return order_[pos - 1];
-    return repeat_ == Repeat::Off ? current_ : order_.back();
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    if (state_->tracks.empty() || state_->current < 0) return -1;
+    const auto it = std::find(state_->order.begin(), state_->order.end(), state_->current);
+    const size_t pos = static_cast<size_t>(it - state_->order.begin());
+    if (pos > 0 && pos < state_->order.size()) return state_->order[pos - 1];
+    return state_->repeat == Repeat::Off ? state_->current : state_->order.back();
 }
 
 bool MusicQueue::shuffle() const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return shuffle_;
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    return state_->shuffle;
 }
 
 void MusicQueue::setShuffle(bool on) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    shuffle_ = on;
-    rebuildOrder();
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    state_->shuffle = on;
+    state_->rebuildOrderLocked();
 }
 
 MusicQueue::Repeat MusicQueue::repeat() const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return repeat_;
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    return state_->repeat;
 }
 
 void MusicQueue::cycleRepeat() {
-    std::lock_guard<std::mutex> lock(mutex_);
-    repeat_ = repeat_ == Repeat::Off ? Repeat::All : (repeat_ == Repeat::All ? Repeat::One : Repeat::Off);
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    state_->repeat =
+        state_->repeat == Repeat::Off ? Repeat::All : (state_->repeat == Repeat::All ? Repeat::One : Repeat::Off);
 }
 
-void MusicQueue::rebuildOrder() {
-    order_.resize(tracks_.size());
-    std::iota(order_.begin(), order_.end(), 0);
-    if (!shuffle_ || order_.empty()) return;
+void MusicQueue::Shared::rebuildOrderLocked() {
+    order.resize(tracks.size());
+    std::iota(order.begin(), order.end(), 0);
+    if (!shuffle || order.empty()) return;
     // Shuffled: the current track first, the rest in random order after it.
     static std::mt19937 rng{std::random_device{}()};
-    std::shuffle(order_.begin(), order_.end(), rng);
-    const auto it = std::find(order_.begin(), order_.end(), current_);
-    if (it != order_.end()) std::iter_swap(order_.begin(), it);
+    std::shuffle(order.begin(), order.end(), rng);
+    const auto it = std::find(order.begin(), order.end(), current);
+    if (it != order.end()) std::iter_swap(order.begin(), it);
 }
 
 }  // namespace pixelvr

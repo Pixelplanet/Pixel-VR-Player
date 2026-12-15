@@ -1154,18 +1154,15 @@ void App::finishLoadMedia(int slot) {
         sc.musicHeldPaused = startPaused;
         sc.musicTags = tags;
         const int existing = fromQueue ? sc.queue.indexOf(path) : -1;
-        if (existing >= 0) {
-            sc.queue.setCurrent(existing);
-            sc.queue.updateTrackTags(existing, path, tags);
-        } else if (openMusicFolder) {
-            const auto it = std::find(openMusicList.begin(), openMusicList.end(), path);
-            if (!openMusicList.empty() && it != openMusicList.end()) {
-                sc.queue.set(openMusicList, static_cast<int>(it - openMusicList.begin()), &tags);
-            } else {
-                buildMusicQueue(slot, path, &tags);
-            }
+        const MusicOpenQueuePlan qPlan =
+            planMusicOpenQueue(path, fromQueue, existing, openMusicFolder, openMusicList);
+        if (qPlan.action == MusicOpenQueuePlan::Action::UpdateExisting) {
+            sc.queue.setCurrent(qPlan.current);
+            sc.queue.updateTrackTags(qPlan.current, path, tags);
+        } else if (qPlan.action == MusicOpenQueuePlan::Action::SetList) {
+            sc.queue.set(qPlan.tracks, qPlan.current, &tags);
         } else {
-            sc.queue.set({path}, 0, &tags);
+            buildMusicQueue(slot, path, &tags);
         }
         const int curTrack = sc.queue.current();
         if (curTrack < sc.musicFirst || curTrack >= sc.musicFirst + VulkanRenderer::kMusicRows) {
