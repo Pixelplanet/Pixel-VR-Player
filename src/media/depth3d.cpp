@@ -34,11 +34,6 @@ inline float dampNear(float x) {
     return kKnee + kSpan * (1.0f - std::exp(-(x - kKnee) / kSpan));
 }
 
-inline float comfortShift(float d, float range, float dZero, float maxCap) {
-    const float raw = (d - dZero) * range;
-    return std::clamp(raw, -maxCap, maxCap * kDepth3DMaxNearRatio);
-}
-
 inline float smoothstepf(float edge0, float edge1, float x) {
     const float t = std::clamp((x - edge0) / (edge1 - edge0), 0.0f, 1.0f);
     return t * t * (3.0f - 2.0f * t);
@@ -264,7 +259,8 @@ struct ZipDepthRunner {
 };
 
 void postprocessDepth(const std::vector<float>& raw, const std::vector<float>& curLuma,
-                      DepthTemporalState& state, std::vector<uint16_t>& out16, bool& sceneCut) {
+                      float depthAlpha, DepthTemporalState& state, std::vector<uint16_t>& out16,
+                      bool& sceneCut) {
     const size_t n = raw.size();
     std::vector<float> sorted = raw;
     const size_t loIdx = n * 5 / 100;
@@ -318,12 +314,12 @@ void postprocessDepth(const std::vector<float>& raw, const std::vector<float>& c
         curDepth[i] = dampNear((raw[i] - state.smoothLow) / range);
     }
 
-    // Mild IIR temporal stabilization between non-cut frames; the renderer also
-    // blends smoothly between the previous and new depth textures over several XR frames.
-    if (!sceneCut && state.prevDepth.size() == n) {
-        constexpr float kDepthAlpha = 0.55f;
+    // IIR temporal stabilization between non-cut frames (controlled live by
+    // the Depth Smoothing slider); the renderer also cross-fades between depth textures.
+    if (!sceneCut && state.prevDepth.size() == n && depthAlpha < 0.999f) {
+        const float a = std::clamp(depthAlpha, 0.10f, 1.0f);
         for (size_t i = 0; i < n; ++i) {
-            curDepth[i] = curDepth[i] * kDepthAlpha + state.prevDepth[i] * (1.0f - kDepthAlpha);
+            curDepth[i] = curDepth[i] * a + state.prevDepth[i] * (1.0f - a);
         }
     }
 
@@ -342,17 +338,27 @@ void postprocessDepth(const std::vector<float>& raw, const std::vector<float>& c
 } // namespace
 
 void depth3dReferenceWarp(const RgbImage& src, const uint16_t* depthPrev, const uint16_t* depthCurr,
-                          int depthW, int depthH, float blend, float strength, int eye, RgbImage& out) {
+                          int depthW, int depthH, float blend, const Depth3DParams& params, float fade,
+                          int eye, RgbImage& out) {
     const int w = src.width;
     const int h = src.height;
     out.width = w;
     out.height = h;
     out.pixels.resize(static_cast<size_t>(w) * h * 3);
 
-    const float clampedStrength = std::clamp(strength, 0.0f, kDepth3DMaxStrength);
-    const float baseRange = kDepth3DRangePerStrength * clampedStrength;
-    const float dZero = kDepth3DZeroPlane;
-    const float maxCap = kDepth3DMaxPerEyeUv;
+    const Depth3DParams clamped = depth3dClampParams(params);
+    const float f = std::clamp(fade, 0.0f, 1.0f);
+    const float baseRange = kDepth3DRangePerStrength * clamped.strength * f;
+    const float dZero = clamped.zeroPlane;
+    const float maxFarCap = clamped.maxFarUv * f;
+    float maxNearCap = clamped.maxNearUv * f;
+    float edgeGuard = clamped.edgeGuard;
+    // Mirror the exact push-constant packing path used by quad.frag / video_quad.frag.
+    depth3dUnpackNearAndGuard(depth3dPackNearAndGuard(maxNearCap, edgeGuard), maxNearCap, edgeGuard);
+    float cliffThresh = 0.15f;
+    float borderFade = 0.02f;
+    depth3dEdgeGuardTerms(edgeGuard, cliffThresh, borderFade);
+
     const float eyeSign = (eye == 0) ? -1.0f : 1.0f;
     const float b = std::clamp(blend, 0.0f, 1.0f);
 
@@ -373,9 +379,10 @@ void depth3dReferenceWarp(const RgbImage& src, const uint16_t* depthPrev, const 
         const float v = (static_cast<float>(y) + 0.5f) * invH;
         for (int x = 0; x < w; ++x) {
             const float u = (static_cast<float>(x) + 0.5f) * invW;
-            const float edgeFade = smoothstepf(0.0f, 0.02f, u) * smoothstepf(0.0f, 0.02f, 1.0f - u);
+            const float edgeFade = smoothstepf(0.0f, borderFade, u) * smoothstepf(0.0f, borderFade, 1.0f - u);
             const float effRange = baseRange * edgeFade;
-            const float effCap = maxCap * edgeFade;
+            const float effFarCap = maxFarCap * edgeFade;
+            const float effNearCap = maxNearCap * edgeFade;
 
             float uSrc = u;
             if (effRange > 1e-6f) {
@@ -383,7 +390,7 @@ void depth3dReferenceWarp(const RgbImage& src, const uint16_t* depthPrev, const 
                 // matching quad.frag / video_quad.frag.
                 constexpr int kSteps = 5;
                 float tPrev = 1.0f;
-                float uPrev = std::clamp(u + eyeSign * comfortShift(1.0f, effRange, dZero, effCap), 0.0f, 1.0f);
+                float uPrev = std::clamp(u + eyeSign * depth3dComfortShift(1.0f, effRange, dZero, effFarCap, effNearCap), 0.0f, 1.0f);
                 float dPrev = sampleDepth(uPrev, v);
                 float hitT = dPrev;
                 bool hit = (dPrev >= 1.0f);
@@ -392,20 +399,20 @@ void depth3dReferenceWarp(const RgbImage& src, const uint16_t* depthPrev, const 
                 } else {
                     for (int i = 1; i <= kSteps; ++i) {
                         const float t = 1.0f - static_cast<float>(i) * (1.0f / static_cast<float>(kSteps));
-                        const float uCand = std::clamp(u + eyeSign * comfortShift(t, effRange, dZero, effCap), 0.0f, 1.0f);
+                        const float uCand = std::clamp(u + eyeSign * depth3dComfortShift(t, effRange, dZero, effFarCap, effNearCap), 0.0f, 1.0f);
                         const float dCand = sampleDepth(uCand, v);
                         if (dPrev >= t && dCand < t) {
                             hitT = dPrev;
-                            uSrc = std::clamp(u + eyeSign * comfortShift(hitT, effRange, dZero, effCap), 0.0f, 1.0f);
+                            uSrc = std::clamp(u + eyeSign * depth3dComfortShift(hitT, effRange, dZero, effFarCap, effNearCap), 0.0f, 1.0f);
                             hit = true;
                             break;
                         }
                         if (dCand >= t) {
-                            if (dCand <= tPrev + 0.15f) {
+                            if (dCand <= tPrev + cliffThresh) {
                                 const float denom = std::max(1e-5f, (tPrev - dPrev) + (dCand - t));
                                 const float frac = std::clamp((tPrev - dPrev) / denom, 0.0f, 1.0f);
                                 hitT = tPrev + (t - tPrev) * frac;
-                                uSrc = std::clamp(u + eyeSign * comfortShift(hitT, effRange, dZero, effCap), 0.0f, 1.0f);
+                                uSrc = std::clamp(u + eyeSign * depth3dComfortShift(hitT, effRange, dZero, effFarCap, effNearCap), 0.0f, 1.0f);
                             } else {
                                 // Disocclusion cliff: stay on the background side instead of smearing foreground.
                                 uSrc = uPrev;
@@ -498,6 +505,10 @@ void Depth3DWorker::reset() {
         input_ = InputJob{};
         resultReady_ = false;
     }
+}
+
+void Depth3DWorker::setTemporalSmoothing(float smoothing) {
+    smoothing_.store(std::clamp(smoothing, 0.0f, 1.0f), std::memory_order_relaxed);
 }
 
 uint64_t Depth3DWorker::completed() const { return completed_.load(std::memory_order_relaxed); }
@@ -594,7 +605,8 @@ void Depth3DWorker::run() {
         out.width = kDepth3DWidth;
         out.height = kDepth3DHeight;
         out.serial = job.serial;
-        postprocessDepth(rawDepth, curLuma, temporal, out.depth16, out.sceneCut);
+        const float depthAlpha = depth3dTemporalAlpha(smoothing_.load(std::memory_order_relaxed));
+        postprocessDepth(rawDepth, curLuma, depthAlpha, temporal, out.depth16, out.sceneCut);
         const auto t1 = std::chrono::steady_clock::now();
         out.depthMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
 

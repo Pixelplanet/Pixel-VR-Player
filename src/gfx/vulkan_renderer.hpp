@@ -1,6 +1,7 @@
 #pragma once
 
 #include "gfx/text_atlas.hpp"
+#include "media/depth3d.hpp"
 #include "ui/button_labels.hpp"
 #include "ui/ui_colors.hpp"
 #include "util/chapter.hpp"
@@ -135,7 +136,12 @@ public:
     // (0 = far, 65535 = near) asynchronously without blocking the XR frame thread,
     // and smoothly cross-fades between previous and new depth maps over several
     // XR frames (snapping on scene cuts).
-    void setVideoDepthConfig(int slot, bool enabled, float strength);
+    void setVideoDepthConfig(int slot, bool enabled, const Depth3DParams& params);
+    bool depth3dHasDepth(int slot) const {
+        if (slot < 0 || slot >= kMaxVideoSlots) return false;
+        const VideoSlot& v = videoSlots_[slot];
+        return v.depthHasMap || v.depthFade > 1e-4f;
+    }
     bool updateVideoDepth(int slot, int width, int height, const uint16_t* depth16,
                           bool sceneCut, double* uploadMsOut = nullptr);
     void advanceVideoDepth(int slot, float dt);
@@ -1147,12 +1153,15 @@ public:
     bool controlBarVisible() const { return controlBarVisible_; }
     void setHudLabels(const std::string& format, const std::string& audio,
                       const std::string& screen, bool formatEnabled = true,
-                      bool audioEnabled = true) {
+                      bool audioEnabled = true, bool formatActive = false,
+                      bool formatDepth3d = false) {
         hudFormat_ = format;
         hudAudio_ = audio;
         hudScreen_ = screen;
         hudFormatEnabled_ = formatEnabled;
         hudAudioEnabled_ = audioEnabled;
+        hudFormatActive_ = formatActive;
+        hudFormatDepth3d_ = formatDepth3d;
     }
 
     // Per-hand laser pointer toggle (grip full press). Only one controller has
@@ -1325,7 +1334,7 @@ private:
     void destroyDepthGrabResources(VideoSlot& v);
     void writeDepthDescriptors(VideoSlot& v);
     bool depth3dActive(int slot) const;
-    void fillDepthPush(int slot, float extra[4]) const;
+    void fillDepthPush(int slot, float extra[4], float& rangeW) const;
     bool createYcbcrPipeline(VideoSlot& v, uint32_t fourcc, int colorspace, bool fullRange);
     void destroyYcbcr(VideoSlot& v);
     // `mips`: a full mip chain (flat screens shown small); 180/360 needs none.
@@ -1738,6 +1747,8 @@ private:
     std::string hudScreen_ = "Curved";
     bool hudFormatEnabled_ = true;
     bool hudAudioEnabled_ = true;
+    bool hudFormatActive_ = false;
+    bool hudFormatDepth3d_ = false;
     float sphereFollowYaw_ = 0.0f;
     bool sphereFollowInit_ = false;
     // 360 / 180: the subtitle of the main video floats below the view centre, 2 m away, and follows
@@ -2197,7 +2208,8 @@ private:
         VkFence depthUploadFence = VK_NULL_HANDLE;
         bool depthUploadPending = false;
         bool depthEnabled = false;
-        float depthStrength = 0.5f;
+        Depth3DParams depthParams{};
+        float depthFade = 0.0f;
         bool depthHasMap = false;
         int depthCurrIdx = 0;
         float depthBlend = 1.0f;

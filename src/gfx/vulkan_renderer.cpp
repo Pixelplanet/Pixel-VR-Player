@@ -6123,7 +6123,7 @@ void VulkanRenderer::recordScreenCopy(int slot, const ScreenLayer& L, uint32_t i
             push.stereo[0] = 0.0f;  // whole frame; the layers pick each eye's half
             push.stereo[3] = 0.0f;  // flat: the compositor bends the layer
             if (depth3dActive(slot)) {
-                fillDepthPush(slot, push.extra);
+                fillDepthPush(slot, push.extra, push.range[3]);
                 const int halfW = L.targets.width / 2;
                 const int innerH = std::max(L.targets.height - 2, 1);
                 for (int eye = 0; eye < 2; ++eye) {
@@ -8074,7 +8074,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                     push.stereo[1] = static_cast<float>(viewIndex);
                     push.stereo[2] = swapEyes_ ? 1.0f : 0.0f;
                     push.stereo[3] = curvature;
-                    fillDepthPush(slot, push.extra);
+                    fillDepthPush(slot, push.extra, push.range[3]);
                     vkCmdPushConstants(commandBuffer_, layout,
                                        VK_SHADER_STAGE_VERTEX_BIT |
                                            VK_SHADER_STAGE_FRAGMENT_BIT,
@@ -8484,8 +8484,10 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                 if (hovered && enabled) {
                     drawGlow(vpPanel, r.cx, r.cy, r.hw, r.hh, tok::kGlowSpread, hoverGlow);
                 }
+                const bool fmtLit = (cb == CtrlButton::FormatToggle) && enabled && hudFormatActive_;
                 drawBox(vpPanel, r.cx, r.cy, r.hw, r.hh, enabled ? bg : disabledBg, tok::kRadiusPill,
-                        enabled ? borderM : tok::kBorderRest, enabled ? border : kGlassRimFaint);
+                        fmtLit ? tok::kBorderStrong : (enabled ? borderM : tok::kBorderRest),
+                        fmtLit ? btnBorderHover : (enabled ? border : kGlassRimFaint));
             } else if (cb == CtrlButton::Files || cb == CtrlButton::Recenter || cb == CtrlButton::Volume) {
                 if (hovered) {
                     drawGlow(vpPanel, r.cx, r.cy, r.hw, r.hh, tok::kGlowSpread, hoverGlow);
@@ -16003,7 +16005,7 @@ bool VulkanRenderer::createDepthDummy() {
                          0, 0, nullptr, 0, nullptr, 1, &toDst);
 
     VkClearColorValue neutral{};
-    neutral.float32[0] = kDepth3DZeroPlane;
+    neutral.float32[0] = kDepth3DDefaultZeroPlane;
     neutral.float32[1] = 0.0f;
     neutral.float32[2] = 0.0f;
     neutral.float32[3] = 1.0f;
@@ -16333,28 +16335,38 @@ bool VulkanRenderer::depth3dActive(int slot) const {
     if (projectionMode_ != ProjectionMode::Flat || stereoMode_ != StereoMode::Mono) return false;
     if (webSlots_[slot] || pictureSlots_[slot] || musicViews_[slot].active) return false;
     const VideoSlot& v = videoSlots_[slot];
-    return v.depthEnabled && v.depthHasMap && v.depthStrength > 1e-4f && v.depthViews[0] != VK_NULL_HANDLE;
+    return v.depthHasMap && v.depthViews[0] != VK_NULL_HANDLE &&
+           v.depthParams.strength > 1e-4f && v.depthFade > 1e-4f;
 }
 
-void VulkanRenderer::fillDepthPush(int slot, float extra[4]) const {
+void VulkanRenderer::fillDepthPush(int slot, float extra[4], float& rangeW) const {
     if (!depth3dActive(slot)) {
         extra[0] = extra[1] = extra[2] = extra[3] = 0.0f;
+        rangeW = 0.0f;
         return;
     }
     const VideoSlot& v = videoSlots_[slot];
-    extra[0] = kDepth3DRangePerStrength * std::clamp(v.depthStrength, 0.0f, kDepth3DMaxStrength);
+    const float fade = std::clamp(v.depthFade, 0.0f, 1.0f);
+    extra[0] = kDepth3DRangePerStrength * v.depthParams.strength * fade;
     extra[1] = (v.depthCurrIdx == 1) ? v.depthBlend : (1.0f - v.depthBlend);
-    extra[2] = kDepth3DZeroPlane;
-    extra[3] = kDepth3DMaxPerEyeUv;
+    extra[2] = v.depthParams.zeroPlane;
+    extra[3] = v.depthParams.maxFarUv * fade;
+    rangeW = depth3dPackNearAndGuard(v.depthParams.maxNearUv * fade, v.depthParams.edgeGuard);
 }
 
-void VulkanRenderer::setVideoDepthConfig(int slot, bool enabled, float strength) {
+void VulkanRenderer::setVideoDepthConfig(int slot, bool enabled, const Depth3DParams& params) {
     if (slot < 0 || slot >= kMaxVideoSlots) return;
     VideoSlot& v = videoSlots_[slot];
-    const float clamped = std::clamp(strength, 0.0f, kDepth3DMaxStrength);
-    const bool changed = (v.depthEnabled != enabled) || (std::abs(v.depthStrength - clamped) > 1e-4f);
+    const Depth3DParams clamped = depth3dClampParams(params);
+    const bool changed = (v.depthEnabled != enabled) ||
+                         (std::abs(v.depthParams.strength - clamped.strength) > 1e-5f) ||
+                         (std::abs(v.depthParams.zeroPlane - clamped.zeroPlane) > 1e-5f) ||
+                         (std::abs(v.depthParams.maxFarUv - clamped.maxFarUv) > 1e-6f) ||
+                         (std::abs(v.depthParams.maxNearUv - clamped.maxNearUv) > 1e-6f) ||
+                         (std::abs(v.depthParams.smoothing - clamped.smoothing) > 1e-5f) ||
+                         (std::abs(v.depthParams.edgeGuard - clamped.edgeGuard) > 1e-5f);
     v.depthEnabled = enabled;
-    v.depthStrength = clamped;
+    v.depthParams = clamped;
     if (!enabled) {
         v.depthGrabWanted = false;
     }
@@ -16364,8 +16376,9 @@ void VulkanRenderer::setVideoDepthConfig(int slot, bool enabled, float strength)
 void VulkanRenderer::clearVideoDepth(int slot) {
     if (slot < 0 || slot >= kMaxVideoSlots) return;
     VideoSlot& v = videoSlots_[slot];
-    const bool wasActive = v.depthHasMap;
+    const bool wasActive = v.depthHasMap || v.depthFade > 1e-4f;
     v.depthHasMap = false;
+    v.depthFade = 0.0f;
     v.depthCurrIdx = 0;
     v.depthBlend = 1.0f;
     v.depthLastUploadAt = {};
@@ -16462,7 +16475,8 @@ bool VulkanRenderer::updateVideoDepth(int slot, int width, int height, const uin
     const auto now = std::chrono::steady_clock::now();
     if (!firstMap && v.depthLastUploadAt.time_since_epoch().count() > 0) {
         const float interval = std::chrono::duration<float>(now - v.depthLastUploadAt).count();
-        const float targetDur = std::clamp(interval * 0.85f, 0.035f, 0.110f);
+        const float scale = depth3dBlendDurationScale(v.depthParams.smoothing);
+        const float targetDur = std::clamp(interval * 0.85f * scale, 0.015f, 0.220f);
         v.depthBlendDuration = v.depthBlendDuration * 0.7f + targetDur * 0.3f;
     }
     v.depthLastUploadAt = now;
@@ -16479,12 +16493,28 @@ bool VulkanRenderer::updateVideoDepth(int slot, int width, int height, const uin
 
 void VulkanRenderer::advanceVideoDepth(int slot, float dt) {
     if (slot < 0 || slot >= kMaxVideoSlots) return;
-    if (!depth3dActive(slot)) return;
     VideoSlot& v = videoSlots_[slot];
-    if (v.depthBlend < 1.0f) {
-        v.depthBlend = std::min(1.0f, v.depthBlend + std::max(0.0f, dt) / std::max(0.015f, v.depthBlendDuration));
-        ++frameSerial_[slot];
+    if (!v.depthHasMap && v.depthFade <= 0.0f) return;
+    bool dirty = false;
+    const bool targetOn = v.depthEnabled && v.depthHasMap && v.depthParams.strength > 1e-4f;
+    const float nextFade = depth3dAdvanceFade(v.depthFade, targetOn, dt);
+    if (std::abs(nextFade - v.depthFade) > 1e-6f) {
+        v.depthFade = nextFade;
+        dirty = true;
     }
+    if (!v.depthEnabled && v.depthFade <= 1e-5f && v.depthHasMap) {
+        v.depthFade = 0.0f;
+        v.depthHasMap = false;
+        v.depthCurrIdx = 0;
+        v.depthBlend = 1.0f;
+        v.depthLastUploadAt = {};
+        dirty = true;
+    }
+    if (v.depthHasMap && v.depthBlend < 1.0f) {
+        v.depthBlend = std::min(1.0f, v.depthBlend + std::max(0.0f, dt) / std::max(0.015f, v.depthBlendDuration));
+        dirty = true;
+    }
+    if (dirty) ++frameSerial_[slot];
 }
 
 void VulkanRenderer::setDepthGrabWanted(int slot, bool wanted) {
@@ -16538,7 +16568,12 @@ std::string VulkanRenderer::dockTooltip(int button) const {
         case CtrlButton::SeekFwd: return "Forward 10 s";
         case CtrlButton::Stop: return "Stop";
         case CtrlButton::HideHud: return "Hide UI";
-        // (The flank pills say what they do on themselves: no tooltip that only repeats it.)
+        // (The flank pills normally say what they do on themselves; in 2D-to-3D mode their
+        // tooltips clarify the 3D toggle and that Format moved into Tracks.)
+        case CtrlButton::FormatToggle:
+            return hudFormatDepth3d_ ? hudTipFormat_ : std::string();
+        case CtrlButton::AudioToggle:
+            return hudFormatDepth3d_ ? hudTipAudio_ : std::string();
         case CtrlButton::Volume: {
             if (volumeMuted_) return "Muted: click the speaker to unmute";
             char vol[32];

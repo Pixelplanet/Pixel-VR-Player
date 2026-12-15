@@ -11,9 +11,9 @@ layout(binding = 2) uniform sampler2D depth1;
 layout(push_constant) uniform Push {
     mat4 mvp;
     vec4 conversion;  // xy: crop UV scale
-    vec4 range;       // z: sRGB encode flag
+    vec4 range;       // z: sRGB encode flag, w: packed (edgeGuard, nearCap)
     vec4 stereo;      // x: mode (0 mono/1 SBS/2 TB), y: eye, z: swap, w: curvature
-    vec4 extra;       // x: depth parallax UV range (0=off), y: blend weight, z: zero-plane depth, w: max per-eye UV cap
+    vec4 extra;       // x: depth parallax UV range (0=off), y: blend weight, z: zero-plane depth, w: max far per-eye UV cap
 } pc;
 
 layout(location = 0) in vec2 vUV;
@@ -38,15 +38,24 @@ float sampleDepth(vec2 uv) {
     return mix(d0, d1, pc.extra.y);
 }
 
-float comfortShift(float d, float range, float dZero, float maxCap) {
-    return clamp((d - dZero) * range, -maxCap, maxCap * 0.25);
+float comfortShift(float d, float range, float dZero, float maxFarCap, float maxNearCap) {
+    return clamp((d - dZero) * range, -maxFarCap, maxNearCap);
 }
 
 vec2 applyDepthParallax(vec2 uv, float eye) {
     if (pc.extra.x <= 1e-6) return uv;
-    float edgeFade = smoothstep(0.0, 0.02, uv.x) * smoothstep(0.0, 0.02, 1.0 - uv.x);
+    float packed = max(0.0, pc.range.w);
+    float hi = floor(packed * (1.0 / 4096.0));
+    float lo = packed - hi * 4096.0;
+    float maxNearCap = lo * 1e-5;
+    float edgeGuard = clamp(hi * 1e-3, 0.0, 1.0);
+    float borderFade = 0.01 + 0.02 * edgeGuard;
+    float cliffThresh = (edgeGuard <= 0.01) ? 1.0 : (0.28 - 0.26 * edgeGuard);
+
+    float edgeFade = smoothstep(0.0, borderFade, uv.x) * smoothstep(0.0, borderFade, 1.0 - uv.x);
     float effRange = pc.extra.x * edgeFade;
-    float effCap = pc.extra.w * edgeFade;
+    float effFarCap = pc.extra.w * edgeFade;
+    float effNearCap = maxNearCap * edgeFade;
     if (effRange <= 1e-6) return uv;
 
     float dZero = pc.extra.z;
@@ -56,25 +65,25 @@ vec2 applyDepthParallax(vec2 uv, float eye) {
     // resolves foreground occlusion cleanly and guards against disocclusion cliffs
     // so foreground edges do not smear into background gaps.
     float tPrev = 1.0;
-    float uPrev = clamp(uv.x + eyeSign * comfortShift(1.0, effRange, dZero, effCap), 0.0, 1.0);
+    float uPrev = clamp(uv.x + eyeSign * comfortShift(1.0, effRange, dZero, effFarCap, effNearCap), 0.0, 1.0);
     float dPrev = sampleDepth(vec2(uPrev, uv.y));
     if (dPrev >= 1.0) return vec2(uPrev, uv.y);
 
     const int kSteps = 5;
     for (int i = 1; i <= kSteps; ++i) {
         float t = 1.0 - float(i) * (1.0 / float(kSteps));
-        float uCand = clamp(uv.x + eyeSign * comfortShift(t, effRange, dZero, effCap), 0.0, 1.0);
+        float uCand = clamp(uv.x + eyeSign * comfortShift(t, effRange, dZero, effFarCap, effNearCap), 0.0, 1.0);
         float dCand = sampleDepth(vec2(uCand, uv.y));
         if (dPrev >= t && dCand < t) {
-            float uHit = clamp(uv.x + eyeSign * comfortShift(dPrev, effRange, dZero, effCap), 0.0, 1.0);
+            float uHit = clamp(uv.x + eyeSign * comfortShift(dPrev, effRange, dZero, effFarCap, effNearCap), 0.0, 1.0);
             return vec2(uHit, uv.y);
         }
         if (dCand >= t) {
-            if (dCand <= tPrev + 0.15) {
+            if (dCand <= tPrev + cliffThresh) {
                 float denom = max(1e-5, (tPrev - dPrev) + (dCand - t));
                 float frac = clamp((tPrev - dPrev) / denom, 0.0, 1.0);
                 float hitT = mix(tPrev, t, frac);
-                float uHit = clamp(uv.x + eyeSign * comfortShift(hitT, effRange, dZero, effCap), 0.0, 1.0);
+                float uHit = clamp(uv.x + eyeSign * comfortShift(hitT, effRange, dZero, effFarCap, effNearCap), 0.0, 1.0);
                 return vec2(uHit, uv.y);
             }
             return vec2(uPrev, uv.y);
