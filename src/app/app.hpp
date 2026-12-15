@@ -181,13 +181,12 @@ private:
     int64_t colorFormat_ = 0;
 #ifdef PIXELVR_ENABLE_DEPTH3D
     bool depth3dEnabled_ = false;
-    float depth3dStrength_ = 1.0f;
+    bool depth3dPreferVulkan_ = false;
+    float depth3dStrength_ = kDepth3DDefaultStrength;
     std::string depth3dModelParam_;
-    std::chrono::steady_clock::time_point depth3dPerfAt_{};
     uint64_t depth3dPerfCount_ = 0;
-    uint64_t depth3dPerfWarpCount_ = 0;
-    double depth3dPerfInferenceMs_ = 0.0;
-    double depth3dPerfWarpMs_ = 0.0;
+    double depth3dPerfDepthMs_ = 0.0;
+    double depth3dPerfUploadMs_ = 0.0;
 #endif
     // Menu nav stick auto-repeat: -1/+1 to step (initial press + hold), else 0.
     int navStep(float axisY, std::chrono::steady_clock::time_point now);
@@ -562,8 +561,10 @@ private:
         DrmVideoFrame drmFrame;
 #ifdef PIXELVR_ENABLE_DEPTH3D
         std::unique_ptr<Depth3DWorker> depth3dWorker;
-        bool depth3dStereoApplied = false;
         uint64_t depth3dLastSubmittedSerial = 0;
+        std::chrono::steady_clock::time_point depth3dLastSubmitAt{};
+        std::vector<uint8_t> depth3dGrabRgba;
+        bool depth3dWasSeekPending = false;
 #endif
 #endif
         bool open = false;
@@ -1034,6 +1035,13 @@ private:
     double perfViewCpuMs_ = 0.0;
     uint64_t perfLastLate_ = 0;
     uint64_t perfLastWaits_ = 0;
+    // 5-second video smoothness + 2D-to-3D PERF window (logged both with and without 2D3D).
+    std::chrono::steady_clock::time_point perf5sAt_{};
+    uint64_t perf5sLastLate_ = 0;
+    uint64_t perf5sLastWaits_ = 0;
+    uint64_t perf5sLastDecoded_ = 0;
+    uint64_t perf5sPresented_ = 0;
+    int perf5sLastSlot_ = -1;
     void playQueueTrack(int slot, int index);
     void updateMusicView(int slot);
     float musicScrollAccum_ = 0.0f;
