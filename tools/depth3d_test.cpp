@@ -158,12 +158,21 @@ static bool selfTestDisparityAndFade() {
         prevFarMag = fMag;
     }
 
-    // 3. Caps clamp at strength=2.0, and strength=0 gives zero disparity.
+    // 3. Caps clamp at strength=2.0, low-end cap steps clamp even at default strength=0.40,
+    //    and strength=0 gives zero disparity.
     Depth3DParams maxP = defP;
     maxP.strength = 2.0f;
     if (std::fabs(depth3dEvalDisparityUv(0.0f, maxP) + maxP.maxFarUv) > 1e-6f ||
         std::fabs(depth3dEvalDisparityUv(1.0f, maxP) - maxP.maxNearUv) > 1e-6f) {
         std::fprintf(stderr, "self-test FAILED (caps at strength=2.0)\n");
+        return false;
+    }
+    Depth3DParams tightP = defP;
+    tightP.maxNearUv = 0.0005f;
+    tightP.maxFarUv = 0.0010f;
+    if (std::fabs(depth3dEvalDisparityUv(1.0f, tightP) - 0.0005f) > 1e-6f ||
+        std::fabs(depth3dEvalDisparityUv(0.0f, tightP) + 0.0010f) > 1e-6f) {
+        std::fprintf(stderr, "self-test FAILED (low caps binding at default strength)\n");
         return false;
     }
     Depth3DParams zeroP = defP;
@@ -173,8 +182,8 @@ static bool selfTestDisparityAndFade() {
         return false;
     }
 
-    // 4. Push-constant packing round-trip across slider range.
-    for (float nearUv : {0.0f, 0.0010f, 0.0015f, 0.0025f, 0.0050f, 0.0100f}) {
+    // 4. Push-constant packing round-trip across slider range (including 0.05% step).
+    for (float nearUv : {0.0f, 0.0005f, 0.0010f, 0.0015f, 0.0025f, 0.0050f, 0.0100f}) {
         for (float eg : {0.0f, 0.25f, 0.50f, 0.75f, 1.0f}) {
             const float packed = depth3dPackNearAndGuard(nearUv, eg);
             float uNear = -1.0f, uEg = -1.0f;
@@ -270,16 +279,22 @@ static bool selfTestSettingsRoundTrip() {
         fs::remove_all(scratch, ec);
     };
 
-    // Model file presence helper check.
+    // Model file presence & stamp change detection (missing -> partial -> present -> replaced -> deleted).
     const fs::path fakeParam = scratch / "model.ncnn.param";
     const fs::path fakeBin = scratch / "model.ncnn.bin";
     if (depth3dModelFilesPresent(fakeParam.string())) ok = false;
     { std::ofstream f(fakeParam); f << "7767517\n"; }
     if (depth3dModelFilesPresent(fakeParam.string())) ok = false;  // missing .bin
     { std::ofstream f(fakeBin); f << "bin"; }
-    if (!depth3dModelFilesPresent(fakeParam.string())) ok = false;
+    const Depth3DModelStamp stamp1 = depth3dStatModelFiles(fakeParam.string());
+    if (!stamp1.present || !depth3dModelFilesPresent(fakeParam.string())) ok = false;
+    { std::ofstream f(fakeBin); f << "repaired-bin-payload"; }
+    const Depth3DModelStamp stamp2 = depth3dStatModelFiles(fakeParam.string());
+    if (!stamp2.present || stamp2 == stamp1) ok = false;
+    fs::remove(fakeBin, ec);
+    if (depth3dStatModelFiles(fakeParam.string()).present) ok = false;
     if (!ok) {
-        std::fprintf(stderr, "self-test FAILED (model presence check)\n");
+        std::fprintf(stderr, "self-test FAILED (model presence/stamp check)\n");
         restoreHome();
         return false;
     }
@@ -344,9 +359,9 @@ static bool selfTestSettingsRoundTrip() {
         m.selectRowWithAction(SettingsMenu::Action::CycleDepth3DPlane);
         m.activateSegment(5);  // 50% front -> zeroPlane 0.50
         m.selectRowWithAction(SettingsMenu::Action::CycleDepth3DNearCap);
-        m.activateSegment(5);  // 0.50% -> 0.0050
+        m.activateSegment(6);  // 0.50% -> 0.0050 (step 1 is 0.05%)
         m.selectRowWithAction(SettingsMenu::Action::CycleDepth3DFarCap);
-        m.activateSegment(1);  // 0.25% -> 0.0025
+        m.activateSegment(1);  // 0.10% -> 0.0010 (binds even at default strength)
         m.selectRowWithAction(SettingsMenu::Action::CycleDepth3DSmoothing);
         m.activateSegment(5);  // Heavy -> 0.80
         m.selectRowWithAction(SettingsMenu::Action::CycleDepth3DEdgeGuard);
@@ -377,7 +392,7 @@ static bool selfTestSettingsRoundTrip() {
             std::fabs(p.strength - 1.00f) > 1e-4f ||
             std::fabs(p.zeroPlane - 0.50f) > 1e-4f ||
             std::fabs(p.maxNearUv - 0.0050f) > 1e-5f ||
-            std::fabs(p.maxFarUv - 0.0025f) > 1e-5f ||
+            std::fabs(p.maxFarUv - 0.0010f) > 1e-5f ||
             std::fabs(p.smoothing - 0.80f) > 1e-4f ||
             std::fabs(p.edgeGuard - 1.00f) > 1e-4f) {
             std::fprintf(stderr, "self-test FAILED: settings.conf round-trip mismatch\n");
@@ -406,6 +421,78 @@ static bool selfTestSettingsRoundTrip() {
             std::fabs(r.smoothing - kDepth3DDefaultSmoothing) > 1e-4f ||
             std::fabs(r.edgeGuard - kDepth3DDefaultEdgeGuard) > 1e-4f) {
             std::fprintf(stderr, "self-test FAILED: ResetDepth3DDefaults\n");
+            ok = false;
+        }
+
+        // Session env overrides (PIXELVR_2D3D=1 and PIXELVR_2D3D_STRENGTH=1.00):
+        // - UI rows reflect effective state on both Display & Cinema and 2D to 3D pages.
+        // - Unrelated saves do not persist session overrides to settings.conf.
+        // - Y-reset on a non-Strength row preserves session Strength override.
+        // - Y-reset on Strength clears session Strength override.
+        // - Toggling in Settings or via setDepth3dEnabled(false) clears session force-on and flips to Off.
+        reloaded.setDepth3dEnabled(false);
+        reloaded.setDepth3dSessionOverrides(true, 1.00f);
+        reloaded.open();  // Display & Cinema (section 0)
+        bool foundDisplayRow = false;
+        for (const auto& row : reloaded.rows()) {
+            if (row.action == SettingsMenu::Action::EnterDepth3D) {
+                foundDisplayRow = (row.value.rfind("On", 0) == 0 && row.value.find("1.00") != std::string::npos);
+            }
+        }
+        if (!reloaded.depth3dEnabled() || std::fabs(reloaded.depth3dParams().strength - 1.00f) > 1e-4f ||
+            !foundDisplayRow) {
+            std::fprintf(stderr, "self-test FAILED: Display & Cinema row did not reflect env overrides\n");
+            ok = false;
+        }
+        reloaded.selectRowWithAction(SettingsMenu::Action::EnterDepth3D);
+        reloaded.activate();  // enter 2D to 3D page
+        bool toggleShowsOn = false, strengthShows100 = false;
+        for (const auto& row : reloaded.rows()) {
+            if (row.action == SettingsMenu::Action::ToggleDepth3D && row.value == "On") toggleShowsOn = true;
+            if (row.action == SettingsMenu::Action::CycleDepth3DStrength && row.value == "1.00") strengthShows100 = true;
+        }
+        if (!toggleShowsOn || !strengthShows100) {
+            std::fprintf(stderr, "self-test FAILED: 2D to 3D page did not reflect env overrides\n");
+            ok = false;
+        }
+        // Edit Screen Plane, verify unrelated save does not persist env overrides to disk,
+        // then Y-reset Screen Plane and confirm session Strength override (1.00) is preserved!
+        reloaded.selectRowWithAction(SettingsMenu::Action::CycleDepth3DPlane);
+        reloaded.activateSegment(5);
+        {
+            SettingsMenu fromDisk;
+            if (fromDisk.depth3dEnabled() ||
+                std::fabs(fromDisk.depth3dParams().strength - kDepth3DDefaultStrength) > 1e-4f) {
+                std::fprintf(stderr, "self-test FAILED: session env overrides leaked into settings.conf\n");
+                ok = false;
+            }
+        }
+        if (!reloaded.resetSelectedDepth3DRow() ||
+            std::fabs(reloaded.depth3dParams().zeroPlane - kDepth3DDefaultZeroPlane) > 1e-4f ||
+            std::fabs(reloaded.depth3dParams().strength - 1.00f) > 1e-4f) {
+            std::fprintf(stderr, "self-test FAILED: Y-reset on Plane should preserve env Strength override\n");
+            ok = false;
+        }
+        // Y-reset on Strength clears the session Strength override.
+        reloaded.selectRowWithAction(SettingsMenu::Action::CycleDepth3DStrength);
+        if (!reloaded.resetSelectedDepth3DRow() ||
+            std::fabs(reloaded.depth3dParams().strength - kDepth3DDefaultStrength) > 1e-4f) {
+            std::fprintf(stderr, "self-test FAILED: Y-reset on Strength should clear env Strength override\n");
+            ok = false;
+        }
+        // Toggling in Settings while env force-on is active flips cleanly to Off.
+        reloaded.selectRowWithAction(SettingsMenu::Action::ToggleDepth3D);
+        reloaded.activate();
+        if (reloaded.depth3dEnabled()) {
+            std::fprintf(stderr, "self-test FAILED: Settings toggle while PIXELVR_2D3D=1 should flip to Off\n");
+            ok = false;
+        }
+        // Dock toggle (setDepth3dEnabled(false)) while env force-on is active also flips cleanly to Off.
+        reloaded.setDepth3dSessionOverrides(true, -1.0f);
+        if (!reloaded.depth3dEnabled()) ok = false;
+        reloaded.setDepth3dEnabled(false);
+        if (reloaded.depth3dEnabled()) {
+            std::fprintf(stderr, "self-test FAILED: setDepth3dEnabled(false) should clear env force-on\n");
             ok = false;
         }
     }
@@ -500,11 +587,408 @@ static bool selfTestReferenceWarp() {
     return true;
 }
 
+namespace glsl_eval {
+
+struct vec2 {
+    float x = 0.0f;
+    float y = 0.0f;
+    vec2() = default;
+    vec2(float xx, float yy) : x(xx), y(yy) {}
+};
+
+struct vec4 {
+    float x = 0.0f;
+    float y = 0.0f;
+    float z = 0.0f;
+    float w = 0.0f;
+};
+
+struct Push {
+    vec4 range;
+    vec4 extra;
+};
+
+static Push pc{};
+static const uint16_t* gDepth0 = nullptr;
+static const uint16_t* gDepth1 = nullptr;
+static int gDepthW = 0;
+static int gDepthH = 0;
+
+template <typename A, typename B>
+inline float max(A a, B b) {
+    return std::max(static_cast<float>(a), static_cast<float>(b));
+}
+template <typename X, typename A, typename B>
+inline float clamp(X x, A a, B b) {
+    return std::clamp(static_cast<float>(x), static_cast<float>(a), static_cast<float>(b));
+}
+template <typename X>
+inline float floor(X x) {
+    return std::floor(static_cast<float>(x));
+}
+template <typename A, typename B, typename T>
+inline float mix(A a, B b, T t) {
+    const float fa = static_cast<float>(a), fb = static_cast<float>(b), ft = static_cast<float>(t);
+    return fa * (1.0f - ft) + fb * ft;
+}
+template <typename E0, typename E1, typename X>
+inline float smoothstep(E0 e0, E1 e1, X x) {
+    const float fe0 = static_cast<float>(e0), fe1 = static_cast<float>(e1), fx = static_cast<float>(x);
+    const float t = std::clamp((fx - fe0) / (fe1 - fe0), 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
+
+inline float sampleTex(const uint16_t* depth, float u, float v) {
+    const float fx = std::clamp(u, 0.0f, 1.0f) * static_cast<float>(gDepthW - 1);
+    const float fy = std::clamp(v, 0.0f, 1.0f) * static_cast<float>(gDepthH - 1);
+    const int x0 = std::clamp(static_cast<int>(std::floor(fx)), 0, gDepthW - 1);
+    const int y0 = std::clamp(static_cast<int>(std::floor(fy)), 0, gDepthH - 1);
+    const int x1 = std::min(gDepthW - 1, x0 + 1);
+    const int y1 = std::min(gDepthH - 1, y0 + 1);
+    const float ax = fx - static_cast<float>(x0);
+    const float ay = fy - static_cast<float>(y0);
+    const float d00 = depth[static_cast<size_t>(y0) * gDepthW + x0] * (1.0f / 65535.0f);
+    const float d10 = depth[static_cast<size_t>(y0) * gDepthW + x1] * (1.0f / 65535.0f);
+    const float d01 = depth[static_cast<size_t>(y1) * gDepthW + x0] * (1.0f / 65535.0f);
+    const float d11 = depth[static_cast<size_t>(y1) * gDepthW + x1] * (1.0f / 65535.0f);
+    return (d00 * (1.0f - ax) + d10 * ax) * (1.0f - ay) +
+           (d01 * (1.0f - ax) + d11 * ax) * ay;
+}
+
+inline float sampleDepth(vec2 uv) {
+    const float d0 = sampleTex(gDepth0, uv.x, uv.y);
+    const float d1 = sampleTex(gDepth1, uv.x, uv.y);
+    return mix(d0, d1, pc.extra.y);
+}
+
+// Compile the exact GLSL comfortShift + applyDepthParallax extracted from shaders/quad.frag
+// (verified byte-for-byte identical to shaders/video_quad.frag at build time).
+#include "depth3d_shader_parallax.inl"
+
+} // namespace glsl_eval
+
+static bool selfTestRendererSlotState() {
+    Depth3DSlotState st;
+    const Depth3DParams defP;
+    const float dt90 = 1.0f / 90.0f;
+    bool dropped = false;
+
+    // 1. Idle state: inactive, no depth, advance() is a no-op (no spurious redraws).
+    if (st.hasDepth() || st.isActive() || st.advance(dt90, &dropped) || dropped) {
+        std::fprintf(stderr, "self-test FAILED (slot state initial)\n");
+        return false;
+    }
+
+    // 2. Enabling before first map arrives bumps config dirty, but fade stays at 0.
+    if (!st.setConfig(true, defP) || st.setConfig(true, defP)) {
+        std::fprintf(stderr, "self-test FAILED (slot state setConfig idempotence)\n");
+        return false;
+    }
+    if (st.advance(dt90, &dropped) || st.fade != 0.0f || st.isActive() || dropped) {
+        std::fprintf(stderr, "self-test FAILED (slot state pre-map fade)\n");
+        return false;
+    }
+
+    // 3. First map upload targets slot 0 with blend=1.0, then fades in over ~0.3 s and settles.
+    if (st.nextUploadTargetIndex() != 0) {
+        std::fprintf(stderr, "self-test FAILED (slot state first upload idx)\n");
+        return false;
+    }
+    st.onMapUploaded(false, -1.0f);
+    if (!st.hasMap || st.currIdx != 0 || std::fabs(st.blend - 1.0f) > 1e-6f) {
+        std::fprintf(stderr, "self-test FAILED (slot state first map state)\n");
+        return false;
+    }
+    int dirtySteps = 0;
+    for (int i = 0; i < 40; ++i) {
+        if (st.advance(dt90, &dropped)) ++dirtySteps;
+        if (dropped) {
+            std::fprintf(stderr, "self-test FAILED (slot state unexpected drop during fade-in)\n");
+            return false;
+        }
+    }
+    if (dirtySteps < 20 || std::fabs(st.fade - 1.0f) > 1e-6f || !st.isActive() ||
+        st.advance(dt90, &dropped)) {
+        std::fprintf(stderr, "self-test FAILED (slot state fade-in settle: steps=%d fade=%.4f)\n",
+                     dirtySteps, st.fade);
+        return false;
+    }
+
+    // 4. Live parameter update while settled triggers redraw (paused video updates live).
+    Depth3DParams liveP = defP;
+    liveP.edgeGuard = 1.0f;
+    if (!st.setConfig(true, liveP)) {
+        std::fprintf(stderr, "self-test FAILED (slot state live param dirty)\n");
+        return false;
+    }
+
+    // 5. Second map (non-cut) flips ping-pong index 0 -> 1 and cross-fades; scene cut snaps blend to 1.
+    if (st.nextUploadTargetIndex() != 1) {
+        std::fprintf(stderr, "self-test FAILED (slot state ping-pong target)\n");
+        return false;
+    }
+    st.onMapUploaded(false, 0.050f);
+    if (st.currIdx != 1 || st.blend != 0.0f) {
+        std::fprintf(stderr, "self-test FAILED (slot state non-cut blend start)\n");
+        return false;
+    }
+    float extra[4]{}, rangeW = 0.0f;
+    st.fillPush(true, extra, rangeW);
+    if (std::fabs(extra[1] - 0.0f) > 1e-6f) {
+        std::fprintf(stderr, "self-test FAILED (slot state extra[1] at blend=0)\n");
+        return false;
+    }
+    for (int i = 0; i < 20; ++i) st.advance(dt90, &dropped);
+    if (std::fabs(st.blend - 1.0f) > 1e-6f) {
+        std::fprintf(stderr, "self-test FAILED (slot state blend settle)\n");
+        return false;
+    }
+    st.onMapUploaded(true, 0.050f);  // scene cut snaps immediately
+    if (st.currIdx != 0 || std::fabs(st.blend - 1.0f) > 1e-6f) {
+        std::fprintf(stderr, "self-test FAILED (slot state scene cut snap)\n");
+        return false;
+    }
+
+    // 6. Fade-out keeps map while fading; mid-fade re-enable reverses smoothly without dropping map.
+    st.setConfig(false, liveP);
+    for (int i = 0; i < 13; ++i) {
+        if (!st.advance(dt90, &dropped) || dropped || !st.hasMap || !st.hasDepth()) {
+            std::fprintf(stderr, "self-test FAILED (slot state mid-fade-out dropped prematurely)\n");
+            return false;
+        }
+    }
+    const float midFade = st.fade;
+    if (!(midFade > 0.45f && midFade < 0.56f)) {
+        std::fprintf(stderr, "self-test FAILED (slot state midFade=%.4f)\n", midFade);
+        return false;
+    }
+    st.setConfig(true, liveP);
+    if (!st.advance(dt90, &dropped) || dropped || !(st.fade > midFade) || !st.hasMap) {
+        std::fprintf(stderr, "self-test FAILED (slot state mid-fade re-enable)\n");
+        return false;
+    }
+    for (int i = 0; i < 30; ++i) st.advance(dt90, &dropped);
+    if (std::fabs(st.fade - 1.0f) > 1e-6f || !st.hasMap) {
+        std::fprintf(stderr, "self-test FAILED (slot state re-enable full recovery)\n");
+        return false;
+    }
+
+    // 7. Full fade-out drops map ONLY once fade reaches 0, then becomes quiescent.
+    st.setConfig(false, liveP);
+    bool sawDrop = false;
+    for (int i = 0; i < 40; ++i) {
+        st.advance(dt90, &dropped);
+        if (dropped) {
+            sawDrop = true;
+            break;
+        }
+    }
+    if (!sawDrop || st.hasMap || st.hasDepth() || st.fade != 0.0f || st.currIdx != 0 ||
+        st.blend != 1.0f || st.advance(dt90, &dropped)) {
+        std::fprintf(stderr, "self-test FAILED (slot state post-fade-out drop)\n");
+        return false;
+    }
+
+    // 8. Strength=0 while enabled fades to 0 but keeps map; clear() resets immediately.
+    st.setConfig(true, defP);
+    st.onMapUploaded(false, -1.0f);
+    for (int i = 0; i < 35; ++i) st.advance(dt90, &dropped);
+    Depth3DParams zeroStr = defP;
+    zeroStr.strength = 0.0f;
+    st.setConfig(true, zeroStr);
+    for (int i = 0; i < 35; ++i) st.advance(dt90, &dropped);
+    if (st.fade != 0.0f || !st.hasMap || st.isActive() || dropped) {
+        std::fprintf(stderr, "self-test FAILED (slot state strength=0 keeps map)\n");
+        return false;
+    }
+    if (!st.clear() || st.hasDepth() || st.clear()) {
+        std::fprintf(stderr, "self-test FAILED (slot state clear)\n");
+        return false;
+    }
+
+    std::printf("SELFTEST renderer_slot_state=OK\n");
+    return true;
+}
+
+static bool selfTestShaderParity() {
+    // Compare the literal GLSL applyDepthParallax() from shaders/quad.frag (verified
+    // identical to shaders/video_quad.frag) against depth3dReferenceWarp() across
+    // smooth ramps, disocclusion cliffs, horizontal borders, caps, fade, and ping-pong blends.
+    constexpr int w = 256, h = 24;
+    RgbImage src{w, h, std::vector<uint8_t>(static_cast<size_t>(w) * h * 3, 0)};
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            const size_t i = (static_cast<size_t>(y) * w + x) * 3;
+            src.pixels[i + 0] = static_cast<uint8_t>((x * 255) / (w - 1));
+            src.pixels[i + 1] = static_cast<uint8_t>(((x * 7 + y * 13) & 255));
+            src.pixels[i + 2] = static_cast<uint8_t>(((x / 4) & 1) ? 230 : 25);
+        }
+    }
+
+    // Depth map A: smooth ramp on left half, sharp disocclusion cliff (0.10 -> 0.95 -> 0.15) on right half.
+    std::vector<uint16_t> depthA(static_cast<size_t>(w) * h, 0);
+    std::vector<uint16_t> depthB(static_cast<size_t>(w) * h, 0);
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            float dA = 0.0f;
+            if (x < w / 2) {
+                dA = static_cast<float>(x) / static_cast<float>(w / 2 - 1);
+            } else if (x < 170) {
+                dA = 0.10f;
+            } else if (x < 215) {
+                dA = 0.95f;
+            } else {
+                dA = 0.15f;
+            }
+            const float dB = std::clamp(dA * 0.85f + 0.08f, 0.0f, 1.0f);
+            depthA[static_cast<size_t>(y) * w + x] = static_cast<uint16_t>(std::lround(dA * 65535.0f));
+            depthB[static_cast<size_t>(y) * w + x] = static_cast<uint16_t>(std::lround(dB * 65535.0f));
+        }
+    }
+
+    auto warpViaGlsl = [&](const uint16_t* depthPrev, const uint16_t* depthCurr,
+                           float blend, int currIdx, const Depth3DParams& params, float fade,
+                           int eye, RgbImage& out) {
+        Depth3DSlotState st;
+        st.enabled = true;
+        st.params = depth3dClampParams(params);
+        st.fade = std::clamp(fade, 0.0f, 1.0f);
+        st.hasMap = true;
+        st.currIdx = currIdx;
+        st.blend = std::clamp(blend, 0.0f, 1.0f);
+
+        float extra[4]{}, rangeW = 0.0f;
+        st.fillPush(true, extra, rangeW);
+        glsl_eval::pc.extra = {extra[0], extra[1], extra[2], extra[3]};
+        glsl_eval::pc.range = {0.0f, 1.0f, 0.0f, rangeW};
+        // Mirror VulkanRenderer's ping-pong binding: currIdx==1 -> depth0=prev, depth1=curr;
+        // currIdx==0 -> depth0=curr, depth1=prev.
+        glsl_eval::gDepth0 = (currIdx == 1) ? depthPrev : depthCurr;
+        glsl_eval::gDepth1 = (currIdx == 1) ? depthCurr : depthPrev;
+        glsl_eval::gDepthW = w;
+        glsl_eval::gDepthH = h;
+
+        out.width = w;
+        out.height = h;
+        out.pixels.resize(src.pixels.size());
+        const float invW = 1.0f / static_cast<float>(w);
+        const float invH = 1.0f / static_cast<float>(h);
+        for (int y = 0; y < h; ++y) {
+            const float v = (static_cast<float>(y) + 0.5f) * invH;
+            for (int x = 0; x < w; ++x) {
+                const float u = (static_cast<float>(x) + 0.5f) * invW;
+                const glsl_eval::vec2 uvSrc = glsl_eval::applyDepthParallax(glsl_eval::vec2(u, v), static_cast<float>(eye));
+                const float fx = std::clamp(uvSrc.x * static_cast<float>(w) - 0.5f, 0.0f, static_cast<float>(w - 1));
+                const int x0 = std::clamp(static_cast<int>(std::floor(fx)), 0, w - 1);
+                const int x1 = std::min(w - 1, x0 + 1);
+                const float ax = fx - static_cast<float>(x0);
+                const size_t p0 = (static_cast<size_t>(y) * w + x0) * 3;
+                const size_t p1 = (static_cast<size_t>(y) * w + x1) * 3;
+                const size_t dst = (static_cast<size_t>(y) * w + x) * 3;
+                for (int c = 0; c < 3; ++c) {
+                    const float val = src.pixels[p0 + c] * (1.0f - ax) + src.pixels[p1 + c] * ax;
+                    out.pixels[dst + c] = static_cast<uint8_t>(std::lround(std::clamp(val, 0.0f, 255.0f)));
+                }
+            }
+        }
+    };
+
+    struct Case {
+        const char* name;
+        Depth3DParams params;
+        float fade;
+        float blend;
+        int currIdx;
+    };
+    std::vector<Case> cases;
+    {
+        Depth3DParams p;
+        cases.push_back({"default", p, 1.0f, 1.0f, 0});
+    }
+    {
+        Depth3DParams p;
+        p.maxNearUv = 0.0005f;
+        p.maxFarUv = 0.0010f;
+        cases.push_back({"tight_caps_at_default_strength", p, 1.0f, 1.0f, 0});
+    }
+    {
+        Depth3DParams p;
+        p.strength = 2.0f;
+        p.zeroPlane = 0.40f;
+        p.maxNearUv = 0.0025f;
+        p.maxFarUv = 0.0040f;
+        p.edgeGuard = 0.0f;
+        cases.push_back({"high_strength_guard_off", p, 1.0f, 0.35f, 1});
+    }
+    {
+        Depth3DParams p;
+        p.strength = 2.0f;
+        p.zeroPlane = 0.40f;
+        p.maxNearUv = 0.0025f;
+        p.maxFarUv = 0.0040f;
+        p.edgeGuard = 1.0f;
+        cases.push_back({"high_strength_guard_max", p, 1.0f, 0.35f, 0});
+    }
+    {
+        Depth3DParams p;
+        p.strength = 1.3f;
+        p.edgeGuard = 0.25f;
+        cases.push_back({"mid_fade_pingpong", p, 0.5f, 0.60f, 1});
+    }
+    {
+        Depth3DParams p;
+        cases.push_back({"fade_zero", p, 0.0f, 1.0f, 0});
+    }
+
+    int maxDiffOverall = 0;
+    RgbImage guardOffImg, guardMaxImg;
+    for (const Case& tc : cases) {
+        for (int eye = 0; eye < 2; ++eye) {
+            RgbImage refOut, glslOut;
+            depth3dReferenceWarp(src, depthA.data(), depthB.data(), w, h, tc.blend, tc.params, tc.fade, eye, refOut);
+            warpViaGlsl(depthA.data(), depthB.data(), tc.blend, tc.currIdx, tc.params, tc.fade, eye, glslOut);
+            int maxDiff = 0;
+            for (size_t i = 0; i < refOut.pixels.size(); ++i) {
+                const int d = std::abs(static_cast<int>(refOut.pixels[i]) - static_cast<int>(glslOut.pixels[i]));
+                if (d > maxDiff) maxDiff = d;
+            }
+            if (maxDiff > maxDiffOverall) maxDiffOverall = maxDiff;
+            if (maxDiff > 1) {
+                std::fprintf(stderr, "self-test FAILED (shader parity '%s' eye=%d): maxDiff=%d\n",
+                             tc.name, eye, maxDiff);
+                return false;
+            }
+            if (eye == 0 && std::string(tc.name) == "high_strength_guard_off") guardOffImg = glslOut;
+            if (eye == 0 && std::string(tc.name) == "high_strength_guard_max") guardMaxImg = glslOut;
+        }
+    }
+
+    // Confirm edgeGuard actually changes output at the cliff/border so parity isn't vacuous.
+    int guardDeltaPixels = 0;
+    for (size_t i = 0; i < guardOffImg.pixels.size(); i += 3) {
+        if (guardOffImg.pixels[i] != guardMaxImg.pixels[i] ||
+            guardOffImg.pixels[i + 1] != guardMaxImg.pixels[i + 1] ||
+            guardOffImg.pixels[i + 2] != guardMaxImg.pixels[i + 2]) {
+            ++guardDeltaPixels;
+        }
+    }
+    if (guardDeltaPixels == 0) {
+        std::fprintf(stderr, "self-test FAILED (shader parity: edgeGuard 0 vs 1 produced identical images)\n");
+        return false;
+    }
+
+    std::printf("SELFTEST shader_parity=OK cases=%zu max_channel_diff=%d guard_delta_px=%d\n",
+                cases.size() * 2, maxDiffOverall, guardDeltaPixels);
+    return true;
+}
+
 int main(int argc, char** argv) {
     if (argc == 2 && std::string(argv[1]) == "--self-test") {
         if (!selfTestDisparityAndFade()) return 6;
         if (!selfTestSettingsRoundTrip()) return 6;
         if (!selfTestReferenceWarp()) return 6;
+        if (!selfTestRendererSlotState()) return 6;
+        if (!selfTestShaderParity()) return 6;
         std::printf("ALL DEPTH3D SELF-TESTS OK\n");
         return 0;
     }
@@ -518,6 +1002,8 @@ int main(int argc, char** argv) {
     if (!selfTestDisparityAndFade()) return 6;
     if (!selfTestSettingsRoundTrip()) return 6;
     if (!selfTestReferenceWarp()) return 6;
+    if (!selfTestRendererSlotState()) return 6;
+    if (!selfTestShaderParity()) return 6;
 
     float strength = kDepth3DDefaultStrength;
     bool preferVulkan = depth3dDefaultPreferVulkan();

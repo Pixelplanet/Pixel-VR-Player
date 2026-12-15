@@ -35,6 +35,7 @@ float sampleDepth(vec2 uv) {
     return mix(d0, d1, pc.extra.y);
 }
 
+// BEGIN_DEPTH3D_PARALLAX
 float comfortShift(float d, float range, float dZero, float maxFarCap, float maxNearCap) {
     return clamp((d - dZero) * range, -maxFarCap, maxNearCap);
 }
@@ -91,6 +92,7 @@ vec2 applyDepthParallax(vec2 uv, float eye) {
     }
     return vec2(uPrev, uv.y);
 }
+// END_DEPTH3D_PARALLAX
 
 void main() {
     vec2 uv = vUV;
