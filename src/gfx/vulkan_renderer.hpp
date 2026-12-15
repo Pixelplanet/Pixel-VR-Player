@@ -126,7 +126,24 @@ public:
     // extra flat screens of multi-screen mode.
     static constexpr int kMaxVideoSlots = 3;
     bool hasVideo(int slot = 0) const { return videoSlots_[slot].hasVideo; }
-    void clearVideo(int slot = 0) { videoSlots_[slot].hasVideo = false; }
+    void clearVideo(int slot = 0) {
+        videoSlots_[slot].hasVideo = false;
+        clearVideoDepth(slot);
+    }
+
+    // 2D-to-3D GPU depth parallax: uploads a normalized 512x288 depth map
+    // (0 = far, 65535 = near) asynchronously without blocking the XR frame thread,
+    // and smoothly cross-fades between previous and new depth maps over several
+    // XR frames (snapping on scene cuts).
+    void setVideoDepthConfig(int slot, bool enabled, float strength);
+    bool updateVideoDepth(int slot, int width, int height, const uint16_t* depth16,
+                          bool sceneCut, double* uploadMsOut = nullptr);
+    void advanceVideoDepth(int slot, float dt);
+    void clearVideoDepth(int slot);
+    // Async 512x288 RGBA readback from the hardware-decoded resolve target for
+    // the depth worker, keeping zero-copy hardware decode active.
+    void setDepthGrabWanted(int slot, bool wanted);
+    bool takeDepthGrab(int slot, std::vector<uint8_t>& rgbaOut, uint64_t& serialOut);
 
     enum class ProjectionMode { Flat, Equirect360, Equirect180 };
     enum class StereoMode { Mono, SideBySide, TopBottom };
@@ -1300,6 +1317,15 @@ private:
     int gpuTimerBeginVideo(VkCommandBuffer cb);   // next free video pair
     bool createVideoResources(VideoSlot& v, int width, int height);
     void destroyVideoResources(VideoSlot& v);
+    bool createDepthDummy();
+    void destroyDepthDummy();
+    bool createDepthResources(VideoSlot& v, int width, int height);
+    void destroyDepthResources(VideoSlot& v);
+    bool createDepthGrabResources(VideoSlot& v);
+    void destroyDepthGrabResources(VideoSlot& v);
+    void writeDepthDescriptors(VideoSlot& v);
+    bool depth3dActive(int slot) const;
+    void fillDepthPush(int slot, float extra[4]) const;
     bool createYcbcrPipeline(VideoSlot& v, uint32_t fourcc, int colorspace, bool fullRange);
     void destroyYcbcr(VideoSlot& v);
     // `mips`: a full mip chain (flat screens shown small); 180/360 needs none.
@@ -2154,7 +2180,47 @@ private:
             std::shared_ptr<void> keepAlive;  // the decoder's buffer
         };
         std::deque<RetiredFrame> retired;
+
+        // 2D-to-3D ping-pong depth textures (512x288 R16_UNORM / R8_UNORM) +
+        // async upload command buffer/fence (no frame-thread waits).
+        VkImage depthImages[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+        VkDeviceMemory depthMemories[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+        VkImageView depthViews[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+        bool depthLayoutInit[2] = {false, false};
+        int depthW = 0;
+        int depthH = 0;
+        VkBuffer depthStagingBuffer = VK_NULL_HANDLE;
+        VkDeviceMemory depthStagingMemory = VK_NULL_HANDLE;
+        VkDeviceSize depthStagingSize = 0;
+        void* depthStagingMapped = nullptr;
+        VkCommandBuffer depthUploadCmd = VK_NULL_HANDLE;
+        VkFence depthUploadFence = VK_NULL_HANDLE;
+        bool depthUploadPending = false;
+        bool depthEnabled = false;
+        float depthStrength = 0.5f;
+        bool depthHasMap = false;
+        int depthCurrIdx = 0;
+        float depthBlend = 1.0f;
+        float depthBlendDuration = 0.055f;
+        std::chrono::steady_clock::time_point depthLastUploadAt{};
+
+        // Async 512x288 RGBA GPU readback from resolveImage for HW-decoded 2D-to-3D.
+        VkImage depthGrabImage = VK_NULL_HANDLE;
+        VkDeviceMemory depthGrabImageMemory = VK_NULL_HANDLE;
+        VkBuffer depthGrabBuffer = VK_NULL_HANDLE;
+        VkDeviceMemory depthGrabBufferMemory = VK_NULL_HANDLE;
+        bool depthGrabCoherent = false;
+        void* depthGrabMapped = nullptr;
+        bool depthGrabWanted = false;
+        bool depthGrabInFlight = false;
+        bool depthGrabReady = false;
+        uint64_t depthGrabSerial = 0;
     };
+    VkSampler depthSampler_ = VK_NULL_HANDLE;
+    VkFormat depthTexFormat_ = VK_FORMAT_R8_UNORM;
+    VkImage depthDummyImage_ = VK_NULL_HANDLE;
+    VkDeviceMemory depthDummyMemory_ = VK_NULL_HANDLE;
+    VkImageView depthDummyView_ = VK_NULL_HANDLE;
     VideoSlot videoSlots_[kMaxVideoSlots];
     ScreenPlacement screenPlacements_[kMaxVideoSlots];
     ScreenPlacement arrangePreview_[kMaxVideoSlots];
