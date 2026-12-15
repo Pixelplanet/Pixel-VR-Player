@@ -1,13 +1,15 @@
 # 2D-to-3D prototype
 
 This is a playable, experimental path for flat mono video. It is compiled out by
-default (`-DPIXELVR_ENABLE_DEPTH3D=ON` enables it). When enabled and
-`PIXELVR_2D3D=1`:
+default (`-DPIXELVR_ENABLE_DEPTH3D=ON` enables it; when compiled out, the player
+is completely unchanged). With the feature compiled in and the ZipDepth model
+installed:
 
 - **Video stays on its normal path unchanged** — including zero-copy hardware
   decode (`h264_v4l2m2m` / `hevc_v4l2m2m` / `vp9_v4l2m2m` / `av1_v4l2m2m` →
-  dma-buf). Playback runs at the video's own frame rate regardless of how fast
-  depth maps arrive.
+  dma-buf), at **any resolution** (1080p, 4K, etc. — there is no resolution cap).
+  Playback runs at the video's own frame rate regardless of how fast depth maps
+  arrive.
 - **Cheap low-res feed to the depth worker:**
   - On hardware decode, `VulkanRenderer::resolveFrame()` blits the visible crop
     of the already-resolved RGBA mip chain into a 512×288 RGBA8 buffer on its
@@ -15,7 +17,7 @@ default (`-DPIXELVR_ENABLE_DEPTH3D=ON` enables it). When enabled and
     `takeDepthGrab()` reads it non-blockingly after the resolve fence signals.
   - On software decode, the decoded NV12 frame is moved to the worker and
     downscaled directly to 512×288 planar RGB in a single pass (~14× fewer
-    pixels than full-res 1080p RGB conversion).
+    pixels than 1080p, ~56× fewer than 4K).
 - **Depth inference & comfort shaping (`Depth3DWorker`):**
   - Runs ZipDepth through ncnn at 512×288 on a background thread (defaulting to
     **ncnn CPU on aarch64**, which is faster than Vulkan on the Steam Frame and
@@ -33,33 +35,87 @@ default (`-DPIXELVR_ENABLE_DEPTH3D=ON` enables it). When enabled and
     textures (falling back to `R8_UNORM` if linear sampling of `R16_UNORM` is
     unsupported).
   - Between depth updates, the renderer smoothly cross-fades from the previous
-    to the new depth map over ~4–5 XR frames (or snaps immediately on a scene
-    cut).
+    to the new depth map (snapping immediately on a scene cut).
+  - Toggling 2D-to-3D on or off fades disparity smoothly over **0.3 s** instead
+    of jumping.
   - Both flat video shaders (`quad.frag` for CPU NV12 and `video_quad.frag` for
     hardware dma-buf) perform a 6-step occlusion-aware parallax search per eye
-    with a disocclusion cliff guard and a 2% horizontal border fade to limit
+    with a tunable disocclusion cliff guard and horizontal border fade to limit
     edge stretching and keep the screen border clean.
   - When OpenXR screen composition layers are active, the screen layer renders
     the left and right eye views side-by-side and submits per-eye composition
     layers so video and subtitles stay crisp.
-- **Comfort defaults:**
-  - Default strength is `0.5` (`PIXELVR_2D3D_STRENGTH`, clamped to `0..2`),
-    about half of the earlier prototype's `1.0` (~0.3% of screen width per eye,
-    0.6% binocular range at default strength).
-  - Zero-disparity plane sits at `0.85` of normalized depth, pushing most of the
-    scene comfortably behind the screen plane with minimal negative parallax.
-  - Hard disparity cap limits shift to at most `0.6%` of screen width per eye
-    (`1.2%` binocular total) and negative parallax to `0.15%` per eye (`0.3%`
-    binocular) even at `PIXELVR_2D3D_STRENGTH=2.0`.
-- 360/180, native SBS/TB stereo, secondary screens, web screens, and music
-  views stay on the existing path untouched.
+- 360/180, native SBS/TB stereo, secondary screens, web screens, pictures, and
+  music views stay on the existing path untouched.
+
+## In-VR controls
+
+No environment variable is needed once built with `-DPIXELVR_ENABLE_DEPTH3D=ON`
+(default is **Off**, remembered in `~/.config/pixelvr/settings.conf`).
+
+### Dock toggle (`3D: Off` / `3D: On`)
+
+- On the **main screen (Screen 1)** while playing a **flat 2D mono video** with
+  the model installed, the dock's **Format pill** becomes **`3D: Off`** /
+  **`3D: On`** (lit with an accent rim when on).
+- Tapping it toggles 2D-to-3D immediately and fades the disparity in or out
+  smoothly over ~0.3 s.
+- On every other video (native 3D SBS/TB/FS, 180°/360°, secondary screens,
+  pictures, web screens, or if the model is missing), the Format pill behaves
+  identically to a normal build.
+- Because a side-by-side or VR file misdetected as flat 2D must still be
+  fixable, the **Tracks** pill menu adds a **`Video Format...`** row on every
+  video screen (even single-track videos with no subtitles) that opens the
+  standard **3D / VR Format** menu. All other dock pills (including **Loop**)
+  stay in place.
+
+### Live tuning sliders (`Settings > Display & Cinema > 2D to 3D`)
+
+All tuning sliders apply **live while the video plays** behind the settings
+panel, save to `settings.conf`, and support clicking individual steps, Left /
+Right stepping, **Y (`Options`)** to reset the highlighted slider to its
+default, and a **`Reset to Defaults`** row to restore all tuning sliders at once.
+
+| Slider | Range | Default | What it controls |
+| --- | --- | --- | --- |
+| **Depth Strength** | `0.00` .. `2.00` | **`0.40`** | Overall disparity multiplier (0.00 = flat, 1.00 = 0.6%/eye raw range). |
+| **Screen Plane** | `10% front` .. `70% front` (`zeroPlane` `0.90` .. `0.30`) | **`35% front`** (`0.65`) | Which depth sits at the screen plane (0 disparity). Higher = more of the scene pops out in front and less pushes behind. |
+| **Pop-out Limit** | `0.00%` .. `1.00%` / eye | **`0.25%`** / eye | Hard cap on crossed (near) disparity in front of the screen. |
+| **Background Limit** | `0.15%` .. `1.00%` / eye | **`0.40%`** / eye | Hard cap on uncrossed (far) disparity behind the screen. |
+| **Depth Smoothing** | `Off` .. `Max` (`0.00` .. `1.00`) | **`Medium`** (`0.50`) | Temporal smoothing speed (controls both worker IIR alpha and GPU depth cross-fade duration; scene cuts still snap). |
+| **Edge Softness** | `Off` .. `Max` (`0.00` .. `1.00`) | **`Medium`** (`0.50`) | Disocclusion cliff guard threshold (`1.0` off → `0.15` medium → `0.02` max) and horizontal border fade (`1%` → `2%` → `3%`). |
+
+### Why these defaults were chosen
+
+The earlier prototype used `strength = 0.50`, `zeroPlane = 0.85` (15% front),
+`farCap = 0.60%/eye`, and `nearCap = 0.15%/eye`. On-headset feedback on a 25 fps
+flat clip reported smooth playback (0 dropped frames, ~22 ms depth) but noted
+eye fatigue from too much background depth and asked for slightly less depth
+behind, a bit more in front, and slightly less overall.
+
+Because `dampNear()` compresses the 95th depth percentile to ~0.89, a fixed
+zero-plane at `0.85` pushed almost the entire scene behind the screen (~0.255%
+per eye uncrossed vs ~0.012% per eye crossed at p95). The new defaults address
+all three points directly:
+
+- **~39% less depth behind the screen:** shifting `zeroPlane` from `0.85` to
+  `0.65` (`35% front`) and `strength` from `0.50` to `0.40` lowers far
+  background shift at `d = 0` from `0.255%/eye` to `0.156%/eye`, and lowering
+  **Background Limit** from `0.60%` to `0.40%/eye` prevents excessive eye
+  divergence even when testing higher strengths.
+- **Gentle foreground presence in front of the screen:** at `d = 0.89` (p95),
+  foreground now sits at `+0.058%/eye` (`+0.084%/eye` at `d = 1.0`), and
+  **Pop-out Limit** is `0.25%/eye` (up from `0.15%/eye`) so moving **Screen
+  Plane** further forward is visibly felt without crossing into strain.
+- **~20% less total disparity:** overall range drops from `0.30%/eye` (`0.60%`
+  binocular) to `0.24%/eye` (`0.48%` binocular).
 
 ## Environment variables
 
 | Variable | Default | Effect |
 | --- | --- | --- |
-| `PIXELVR_2D3D` | unset (off) | Set `1` to enable 2D-to-3D for flat mono video on screen 1 |
-| `PIXELVR_2D3D_STRENGTH` | `0.5` | Parallax strength (`0.0` .. `2.0`, subject to comfort cap) |
+| `PIXELVR_2D3D` | unset (uses `settings.conf`, default Off) | Set `1` to force 2D-to-3D on at launch for this session |
+| `PIXELVR_2D3D_STRENGTH` | unset (uses `settings.conf`, default `0.40`) | Session override for parallax strength (`0.0` .. `2.0`) until changed in Settings |
 | `PIXELVR_2D3D_GPU` | `0` on `aarch64`, `1` elsewhere | Set `1` to try ncnn Vulkan compute; `0` forces ncnn CPU |
 | `PIXELVR_2D3D_MODEL` | `~/.local/share/pixelvr/depth3d/zipdepth-512x288.ncnn.param` | Override ncnn model `.param` path |
 
@@ -92,58 +148,61 @@ Build natively on SteamOS in `~/pvr-d1` (model already in
 ```sh
 cd ~/pvr-d1
 git fetch origin
-git checkout agent/j-20261215-124609-218b
+git checkout agent/j-20261215-144756-5d4a
 git pull --ff-only
 tools/build.sh -DPIXELVR_ENABLE_DEPTH3D=ON -DPIXELVR_BUILD_TOOLS=ON
 ```
 
-### A/B playback test (compare smoothness and comfort)
+### In-headset test plan (1080p & 4K flat videos)
 
-Baseline without 2D-to-3D (note the `PERF 5s:` lines in the log):
-
-```sh
-build/bin/pixelvr /path/to/flat-1080p.mp4
-```
-
-With 2D-to-3D enabled (defaults: ncnn CPU on aarch64, strength `0.5`, model from
-`~/.local/share/pixelvr/depth3d/zipdepth-512x288.ncnn.param`, hardware decode
-active):
-
-```sh
-PIXELVR_2D3D=1 build/bin/pixelvr /path/to/flat-1080p.mp4
-```
-
-Optional tuning overrides:
-
-```sh
-# Slightly stronger or gentler depth (clamped to 0..2, hard-capped at 1.2% binocular)
-PIXELVR_2D3D=1 PIXELVR_2D3D_STRENGTH=0.7 build/bin/pixelvr /path/to/flat-1080p.mp4
-
-# Try Vulkan ncnn backend instead of default CPU on aarch64
-PIXELVR_2D3D=1 PIXELVR_2D3D_GPU=1 build/bin/pixelvr /path/to/flat-1080p.mp4
-```
+1. Launch normally (no `PIXELVR_2D3D=1` needed) with a 1080p and a 4K flat mono
+   video:
+   ```sh
+   build/bin/pixelvr /path/to/flat-1080p.mp4
+   build/bin/pixelvr /path/to/flat-4k.mp4
+   ```
+2. **Dock toggle & fade:** verify the dock's Format pill reads **`3D: Off`** on
+   Screen 1, toggles smoothly to **`3D: On`** (accent rim, ~0.3 s disparity fade
+   in) and back to **`3D: Off`** (~0.3 s fade out).
+3. **Tracks → Video Format...:** open the **Tracks** pill (including on a
+   single-track video with no subtitles), pick **`Video Format...`**, switch to
+   3D SBS and verify the Format pill reverts to **`3D SBS`**, then switch back
+   to 2D Flat and verify **`3D: Off / On`** returns.
+4. **Live tuning:** open **Settings › Display & Cinema › 2D to 3D** while a
+   video plays and adjust **Depth Strength**, **Screen Plane**, **Pop-out
+   Limit**, **Background Limit**, **Depth Smoothing**, and **Edge Softness**
+   live. Test **Y** on a slider to reset that row and **Reset to Defaults**.
+5. **Persistence:** close and reopen the player to confirm `3D: On / Off` and
+   slider values persist in `~/.config/pixelvr/settings.conf`.
 
 ### Checking `PERF 5s:` metrics
 
-Every 5 seconds during video playback (both with and without `PIXELVR_2D3D=1`),
-the log prints a directly comparable summary line (with no file names):
+Every 5 seconds during video playback, the log prints a summary line (with no
+file names) including the active tuning values when 2D-to-3D is on:
 
 ```text
-PERF 5s: 2d3d=on (cpu) | video dropped/late 0, clock waits 0, presented 150 (30.0/30.00 fps, decode 30.0 fps) | depth 28.40 ms, upload 0.08 ms, depth_fps 19.60
-PERF 5s: 2d3d=off | video dropped/late 0, clock waits 0, presented 150 (30.0/30.00 fps, decode 30.0 fps) | depth 0.00 ms, upload 0.00 ms, depth_fps 0.00
+PERF 5s: 2d3d=on (cpu) [str=0.40 plane=0.65 near=0.25% far=0.40% smooth=0.50 edge=0.50] | video dropped/late 0, clock waits 0, presented 125 (25.0/25.00 fps, decode 25.0 fps) | depth 22.10 ms, upload 0.08 ms, depth_fps 12.50
+PERF 5s: 2d3d=off | video dropped/late 0, clock waits 0, presented 125 (25.0/25.00 fps, decode 25.0 fps) | depth 0.00 ms, upload 0.00 ms, depth_fps 0.00
 ```
 
 Compare `video dropped/late`, `clock waits`, and `presented` FPS between
-`2d3d=off` and `2d3d=on (cpu)`, and verify `upload` stays well under 1 ms.
-Missing or invalid model files leave mono playback running and emit a warning
-without file paths.
+`2d3d=off` and `2d3d=on (cpu)` on both 1080p and 4K clips, and check the tuning
+bracket in the log to record the exact slider values you liked best. Missing or
+invalid model files leave mono playback running and emit a warning without file
+paths.
 
-## Headless image and self-test check
+## Headless tests
 
-`depth3d_test` runs built-in orthoscopic stereo-sign, disparity-cap, and
-scene-cut checks, then runs ZipDepth on the synthetic perspective scene
-(`tools/depth3d/render_test_scene.py`) and writes reference left/right/depth
-PPMs using the CPU mirror of the flat-video parallax shader:
+Pure unit tests (no model required — settings round-trip in a scratch `HOME`,
+disparity mapping from slider values, push-constant packing, smooth fade, and
+reference warp sign/caps):
+
+```sh
+build/bin/depth3d_test --self-test
+```
+
+Full end-to-end ZipDepth inference on the synthetic perspective scene
+(`tools/depth3d/render_test_scene.py`), writing reference left/right/depth PPMs:
 
 ```sh
 tools/depth3d/test_scene.sh \
@@ -153,6 +212,4 @@ tools/depth3d/test_scene.sh \
 
 Pass `--rgba` to exercise the 512×288 RGBA input path (matching HW decode GPU
 readback) instead of the NV12 SW-decode downscale path, or `--gpu` to test ncnn
-Vulkan. On this x86_64 sandbox (CPU ncnn), `depth3d_test` measured ~24.5–27.1 ms
-per depth map (~37–41 maps/s) on the 512×288 RGBA path and ~25.1–30.4 ms
-(~33–40 maps/s) on the 1080p NV12 path, with zero per-frame CPU warp.
+Vulkan.
