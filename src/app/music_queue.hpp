@@ -209,8 +209,69 @@ inline bool musicQueueScrollTakesStick(bool hoveringQueue, float thumbstickY, bo
     return std::fabs(thumbstickY) > 0.3f;
 }
 
-// Pure layout metrics for the music view (in screen model units: x -1.6..1.6, y -0.9..0.9),
-// scaled by uiTextScale_ and clamped so text never overflows its cover column or queue panel.
+// Pure adaptive layout metrics for the music view (in screen model units: x -1.6..1.6,
+// y -0.9..0.9). Enforces a minimum readable visual angle for body text from the screen's real
+// height and head distance, simplifying in order with hysteresis as space tightens:
+//   Full (9..5 two-line rows + album) -> CompactQueue (5..4 single-line rows, no row artist/album)
+//   -> CoverOnly (queue hidden, large cover + title + artist across the screen).
+constexpr float kMusicScreenModelW = 3.2f;
+constexpr float kMusicScreenModelH = 1.8f;
+constexpr float kMusicMinBodyAngleDeg = 0.92f;   // multiplied by clamped uiTextScale (1.104 deg at 120%)
+constexpr float kMusicLayoutHysteresis = 0.08f;  // 8% restore margin prevents flip-flopping on resize
+constexpr int kMusicMaxQueueRows = 9;
+constexpr int kMusicMinFullRows = 5;
+constexpr int kMusicMaxCompactRows = 5;
+constexpr int kMusicMinCompactRows = 4;
+constexpr int kMusicHitNone = -1;
+constexpr int kMusicHitList = 100000;
+
+enum class MusicViewMode { Full, CompactQueue, CoverOnly };
+
+struct MusicViewAdaptiveState {
+    MusicViewMode mode = MusicViewMode::Full;
+    int visibleRows = kMusicMaxQueueRows;
+    bool valid = false;
+};
+
+inline float musicModelHeightToAngleDeg(float modelH, float screenHeightM, float distanceM) {
+    const float hM = std::max(screenHeightM, 0.05f);
+    const float dM = std::max(distanceM, 0.25f);
+    const float worldH = std::max(0.0f, modelH) * (hM / kMusicScreenModelH);
+    return 2.0f * std::atan(0.5f * worldH / dM) * 57.2957795f;
+}
+
+inline float musicAngleDegToModelHeight(float angleDeg, float screenHeightM, float distanceM) {
+    const float hM = std::max(screenHeightM, 0.05f);
+    const float dM = std::max(distanceM, 0.25f);
+    const float worldH = 2.0f * dM * std::tan(0.5f * std::max(0.0f, angleDeg) * 0.0174532925f);
+    return worldH * (kMusicScreenModelH / hM);
+}
+
+// Effective viewing distance in metres from `headPos` to a screen (flat or curved cylinder of
+// radius `bendR` wrapping toward `+nAxis` as in quad.vert / ui.vert).
+inline float musicScreenEffectiveDistance(const float headPos[3], const float center[3], const float xAxis[3],
+                                          const float nAxis[3], float halfW, float bendR) {
+    auto distTo = [&](float px, float py, float pz) {
+        const float dx = px - headPos[0];
+        const float dy = py - headPos[1];
+        const float dz = pz - headPos[2];
+        return std::sqrt(dx * dx + dy * dy + dz * dz);
+    };
+    if (bendR <= 1e-4f || halfW <= 1e-4f) {
+        return std::max(0.25f, distTo(center[0], center[1], center[2]));
+    }
+    float sum = 0.0f;
+    for (float sign : {-0.5f, 0.5f}) {
+        const float a = (sign * halfW) / bendR;
+        const float lx = bendR * std::sin(a);
+        const float lz = bendR * (1.0f - std::cos(a));
+        sum += distTo(center[0] + xAxis[0] * lx + nAxis[0] * lz,
+                      center[1] + xAxis[1] * lx + nAxis[1] * lz,
+                      center[2] + xAxis[2] * lx + nAxis[2] * lz);
+    }
+    return std::max(0.25f, 0.5f * sum);
+}
+
 struct MusicViewLayout {
     static constexpr float kPanelCx = 0.73f;
     static constexpr float kPanelCy = 0.0f;
@@ -223,11 +284,39 @@ struct MusicViewLayout {
     static constexpr float kInfoCx = music::kCoverCx;
     static constexpr float kInfoMaxW = 1.28f;
 
+    MusicViewMode mode = MusicViewMode::Full;
+    bool showQueuePanel = true;
+    bool showAlbum = true;
+    bool showRowArtist = true;
+    bool showRowNumber = true;
+    bool showRowDuration = true;
+    bool infoCentered = true;
+    bool allowTitleWrap = false;
+    int visibleRows = kMusicMaxQueueRows;
+
+    float panelCx = kPanelCx;
+    float panelCy = kPanelCy;
+    float panelHw = kPanelHw;
+    float panelHh = kPanelHh;
+    float rowsTop = kRowsTop;
+    float rowH = kRowH;
+    float rowHalfH = kRowHalfH;
+    float rowIconHalf = 0.022f;
+    float rowNumOffX = 0.055f;
+    float rowNumMaxW = 0.08f;
+    float rowTextLeftOff = 0.11f;
+
     float infoCx = kInfoCx;
     float infoMaxW = kInfoMaxW;
     float infoTitleY = 0.0f;
     float infoArtistY = 0.0f;
     float infoAlbumY = 0.0f;
+    float infoSingleTitleY = 0.0f;
+    float infoTitleLine1Y = 0.0f;
+    float infoTitleLine2Y = 0.0f;
+    float infoArtistWrapY = 0.0f;
+    float infoSingleLine1Y = 0.0f;
+    float infoSingleLine2Y = 0.0f;
     float infoTitleH = 0.0f;
     float infoArtistH = 0.0f;
     float infoAlbumH = 0.0f;
@@ -246,56 +335,337 @@ struct MusicViewLayout {
     float rowDurH = 0.0f;
     float rowNumH = 0.0f;
     float rowMaxDurW = 0.24f;
+
+    float minBodyAngleDeg = 0.0f;
+    float effectiveBodyH = 0.0f;
+
+    MusicViewAdaptiveState adaptiveState() const { return {mode, visibleRows, true}; }
+
+    bool rowRect(int i, float& cx, float& cy, float& hw, float& hh) const {
+        if (!showQueuePanel || i < 0 || i >= visibleRows) return false;
+        cx = panelCx;
+        cy = rowsTop - rowH * (static_cast<float>(i) + 0.5f);
+        hw = panelHw - 0.04f;
+        hh = rowHalfH;
+        return true;
+    }
 };
 
-inline MusicViewLayout computeMusicViewLayout(float uiTextScale) {
+inline MusicViewLayout computeMusicViewLayout(float screenHeightM, float distanceM, float uiTextScale,
+                                              const MusicViewAdaptiveState* prev = nullptr) {
     MusicViewLayout l;
     const float tScale = std::clamp(uiTextScale, 0.85f, 1.75f);
     const float s = tScale / 1.20f;
+    const float hM = std::max(screenHeightM, 0.05f);
+    const float dM = std::max(distanceM, 0.25f);
 
-    // Left column below the cover: expanded into the space freed by removing on-screen transport buttons.
+    const float minBodyDeg = kMusicMinBodyAngleDeg * tScale;
+    const float baseBodyH = 2.0f * uitok::kTextBody * s;
+    const float reqBodyH = musicAngleDegToModelHeight(minBodyDeg, hM, dM);
+    const float bodyH = std::max(baseBodyH, reqBodyH);
+    l.minBodyAngleDeg = minBodyDeg;
+    l.effectiveBodyH = bodyH;
+
+    constexpr float kPanelTop = MusicViewLayout::kPanelCy + MusicViewLayout::kPanelHh;  // 0.82
+    constexpr float kRowsBottom = -0.76f;
     constexpr float kCoverBottom = music::kCoverCy - music::kCoverHalf;  // -0.23
-    constexpr float kTopY = kCoverBottom - 0.060f;                        // -0.29
-    constexpr float kBottomLimit = -0.82f;
-    constexpr float kAvailH = kTopY - kBottomLimit;  // 0.53
+    constexpr float kLeftTop = kCoverBottom - 0.050f;                    // -0.28
+    constexpr float kLeftBottom = -0.84f;
+    constexpr float kLeftAvailH = kLeftTop - kLeftBottom;  // 0.56
 
-    float titleH = 0.088f * s;
-    float artistH = 0.074f * s;
-    float albumH = 0.062f * s;
-    float gap = std::clamp(0.036f * s, 0.026f, 0.044f);
-    const float totalH = titleH + artistH + albumH + 2.0f * gap;
-    if (totalH > kAvailH) {
-        const float fit = kAvailH / totalH;
-        titleH *= fit;
-        artistH *= fit;
-        albumH *= fit;
-        gap *= fit;
+    auto headerYFor = [&](float b) {
+        return std::min(MusicViewLayout::kHeaderY, kPanelTop - 0.040f - 0.5f * b);
+    };
+    auto rowsTopFor = [&](float b) {
+        return std::min(MusicViewLayout::kRowsTop, headerYFor(b) - 0.5f * b - 0.045f);
+    };
+    auto rowsAvailFor = [&](float b) {
+        return std::max(0.0f, rowsTopFor(b) - kRowsBottom);
+    };
+    auto fullRowArtistFor = [&](float b) { return 0.75f * b; };
+    auto fullRowGapFor = [&](float b) { return std::max(0.008f, 0.13f * b); };
+    auto fullRowPadFor = [&](float b) { return std::max(0.024f, 0.35f * b); };
+    auto minFullRowFor = [&](float b) {
+        return b + fullRowArtistFor(b) + fullRowGapFor(b) + fullRowPadFor(b);
+    };
+    auto minCompactRowFor = [&](float b) {
+        return std::max(0.150f, 2.05f * b);
+    };
+
+    auto fullFits = [&](float b) {
+        const int rowsFit = static_cast<int>(std::floor(rowsAvailFor(b) / minFullRowFor(b)));
+        if (rowsFit < kMusicMinFullRows) return false;
+        const float tH = std::max(0.088f * s, 1.20f * b);
+        const float aH = std::max(0.074f * s, 1.05f * b);
+        const float alH = std::max(0.062f * s, 1.00f * b);
+        return (tH + aH + alH + 2.0f * 0.018f) <= kLeftAvailH;
+    };
+    auto compactFits = [&](float b) {
+        const int rowsFit = static_cast<int>(std::floor(rowsAvailFor(b) / minCompactRowFor(b)));
+        if (rowsFit < kMusicMinCompactRows) return false;
+        const float tH = std::max(0.088f * s, 1.18f * b);
+        const float aH = std::max(0.074f * s, 1.00f * b);
+        return (tH + aH + 0.024f) <= kLeftAvailH;
+    };
+
+    const float hystBodyH = bodyH * (1.0f + kMusicLayoutHysteresis);
+    if (!prev || !prev->valid) {
+        if (fullFits(bodyH)) l.mode = MusicViewMode::Full;
+        else if (compactFits(bodyH)) l.mode = MusicViewMode::CompactQueue;
+        else l.mode = MusicViewMode::CoverOnly;
+    } else if (prev->mode == MusicViewMode::Full) {
+        if (fullFits(bodyH)) l.mode = MusicViewMode::Full;
+        else if (compactFits(bodyH)) l.mode = MusicViewMode::CompactQueue;
+        else l.mode = MusicViewMode::CoverOnly;
+    } else if (prev->mode == MusicViewMode::CompactQueue) {
+        if (fullFits(hystBodyH)) l.mode = MusicViewMode::Full;
+        else if (compactFits(bodyH)) l.mode = MusicViewMode::CompactQueue;
+        else l.mode = MusicViewMode::CoverOnly;
+    } else {
+        if (fullFits(hystBodyH)) l.mode = MusicViewMode::Full;
+        else if (compactFits(hystBodyH)) l.mode = MusicViewMode::CompactQueue;
+        else l.mode = MusicViewMode::CoverOnly;
     }
-    l.infoTitleH = titleH;
-    l.infoArtistH = artistH;
-    l.infoAlbumH = albumH;
-    l.infoTitleY = kTopY - 0.5f * titleH;
-    l.infoArtistY = l.infoTitleY - 0.5f * titleH - gap - 0.5f * artistH;
-    l.infoAlbumY = l.infoArtistY - 0.5f * artistH - gap - 0.5f * albumH;
 
-    // Queue panel header.
-    l.headerTitleH = std::min(0.110f, 2.0f * uitok::kTextBody * s);
-    l.headerInfoH = std::min(0.100f, 2.0f * uitok::kTextSecondary * s);
+    auto applyRowCount = [&](int minRows, int maxRows, float minRowH, float availH) {
+        const int maxFit = std::clamp(static_cast<int>(std::floor(availH / minRowH)), minRows, maxRows);
+        if (prev && prev->valid && prev->mode == l.mode) {
+            const int growFit = std::clamp(
+                static_cast<int>(std::floor(availH / (minRowH * (1.0f + kMusicLayoutHysteresis)))), minRows, maxRows);
+            const int prevRows = std::clamp(prev->visibleRows, minRows, maxRows);
+            if (maxFit < prevRows) l.visibleRows = maxFit;
+            else if (growFit > prevRows) l.visibleRows = growFit;
+            else l.visibleRows = prevRows;
+        } else {
+            l.visibleRows = maxFit;
+        }
+    };
 
-    // Queue rows: keep two-line rows comfortably inside [-kRowHalfH, +kRowHalfH].
-    l.rowSingleTitleH = std::min(0.108f, 2.0f * uitok::kTextBody * s);
-    const float rawTitleH = 2.0f * uitok::kTextBody * s;
-    const float rawArtistH = 2.0f * uitok::kTextCaption * s;
-    constexpr float kRowLineGap = 0.008f;
-    constexpr float kMaxTwoLineH = 2.0f * MusicViewLayout::kRowHalfH - 0.014f - kRowLineGap;  // 0.116
-    const float k = std::min(1.0f, kMaxTwoLineH / (rawTitleH + rawArtistH));
-    l.rowTitleH = rawTitleH * k;
-    l.rowArtistH = rawArtistH * k;
-    l.rowTitleOffY = 0.5f * (l.rowArtistH + kRowLineGap);
-    l.rowArtistOffY = -0.5f * (l.rowTitleH + kRowLineGap);
-    l.rowDurH = std::min(0.092f, 2.0f * uitok::kTextSecondary * s);
-    l.rowNumH = std::min(0.080f, 2.0f * uitok::kTextCaption * s);
+    if (l.mode == MusicViewMode::Full) {
+        l.showQueuePanel = true;
+        l.showAlbum = true;
+        l.showRowArtist = true;
+        l.showRowNumber = true;
+        l.showRowDuration = true;
+        l.infoCentered = true;
+        l.allowTitleWrap = false;
+
+        l.headerY = headerYFor(bodyH);
+        l.rowsTop = rowsTopFor(bodyH);
+        const float avail = rowsAvailFor(bodyH);
+        const float minRow = minFullRowFor(bodyH);
+        applyRowCount(kMusicMinFullRows, kMusicMaxQueueRows, minRow, avail);
+
+        l.rowH = avail / static_cast<float>(l.visibleRows);
+        const float rowGap = std::clamp(0.08f * l.rowH, 0.012f, 0.024f);
+        l.rowHalfH = 0.5f * (l.rowH - rowGap);
+
+        const float rawTitleH = bodyH;
+        const float rawArtistH = fullRowArtistFor(bodyH);
+        const float lineGap = fullRowGapFor(bodyH);
+        const float maxTwoLineH = std::max(0.04f, 2.0f * l.rowHalfH - 0.012f - lineGap);
+        const float fit = std::min(1.0f, maxTwoLineH / (rawTitleH + rawArtistH));
+        l.rowTitleH = rawTitleH * fit;
+        l.rowArtistH = rawArtistH * fit;
+        l.rowSingleTitleH = std::min(l.rowHalfH * 1.6f, std::max(bodyH, 1.05f * bodyH));
+        l.rowTitleOffY = 0.5f * (l.rowArtistH + lineGap);
+        l.rowArtistOffY = -0.5f * (l.rowTitleH + lineGap);
+
+        l.rowDurH = std::min(l.rowHalfH * 1.6f, std::max(2.0f * uitok::kTextSecondary * s, 0.85f * bodyH));
+        l.rowNumH = std::min(l.rowHalfH * 1.5f, std::max(2.0f * uitok::kTextCaption * s, 0.75f * bodyH));
+        l.rowIconHalf = std::clamp(0.36f * l.rowTitleH, 0.022f, std::min(0.044f, l.rowHalfH * 0.65f));
+        l.rowNumMaxW = std::clamp(1.75f * l.rowNumH, 0.08f, 0.17f);
+        const float leadSpan = std::max(2.0f * l.rowIconHalf, l.rowNumMaxW);
+        l.rowNumOffX = 0.020f + 0.5f * leadSpan;
+        l.rowTextLeftOff = l.rowNumOffX + 0.5f * leadSpan + 0.022f;
+        l.rowMaxDurW = std::clamp(4.4f * l.rowDurH, 0.24f, 0.44f);
+
+        l.headerTitleH = bodyH;
+        l.headerInfoH = std::max(2.0f * uitok::kTextSecondary * s, 0.85f * bodyH);
+        l.headerTitleMaxW = std::clamp(l.headerTitleH * 5.0f, 0.42f, 0.62f);
+        l.headerInfoMaxW = std::max(0.45f, 2.0f * l.panelHw - 0.12f - l.headerTitleMaxW - 0.05f);
+
+        float titleH = std::max(0.088f * s, 1.20f * bodyH);
+        float artistH = std::max(0.074f * s, 1.05f * bodyH);
+        float albumH = std::max(0.062f * s, 1.00f * bodyH);
+        float gap = std::clamp(0.036f * (bodyH / 0.060f), 0.018f, 0.042f);
+        if (titleH + artistH + albumH + 2.0f * gap > kLeftAvailH) {
+            gap = std::max(0.018f, 0.5f * (kLeftAvailH - (titleH + artistH + albumH)));
+        }
+        const float totalH = titleH + artistH + albumH + 2.0f * gap;
+        if (totalH > kLeftAvailH) {
+            const float lf = kLeftAvailH / totalH;
+            titleH *= lf;
+            artistH *= lf;
+            albumH *= lf;
+            gap *= lf;
+        }
+        l.infoTitleH = titleH;
+        l.infoArtistH = artistH;
+        l.infoAlbumH = albumH;
+        const float padTop = std::min(0.020f, 0.5f * std::max(0.0f, kLeftAvailH - (titleH + artistH + albumH + 2.0f * gap)));
+        const float topY = kLeftTop - padTop;
+        l.infoTitleY = topY - 0.5f * titleH;
+        l.infoArtistY = l.infoTitleY - 0.5f * titleH - gap - 0.5f * artistH;
+        l.infoAlbumY = l.infoArtistY - 0.5f * artistH - gap - 0.5f * albumH;
+    } else if (l.mode == MusicViewMode::CompactQueue) {
+        l.showQueuePanel = true;
+        l.showAlbum = false;
+        l.showRowArtist = false;
+        l.showRowNumber = true;
+        l.showRowDuration = true;
+        l.infoCentered = true;
+        l.allowTitleWrap = false;
+
+        l.headerY = headerYFor(bodyH);
+        l.rowsTop = rowsTopFor(bodyH);
+        const float avail = rowsAvailFor(bodyH);
+        const float minRow = minCompactRowFor(bodyH);
+        applyRowCount(kMusicMinCompactRows, kMusicMaxCompactRows, minRow, avail);
+
+        l.rowH = avail / static_cast<float>(l.visibleRows);
+        const float rowGap = std::clamp(0.08f * l.rowH, 0.014f, 0.028f);
+        l.rowHalfH = 0.5f * (l.rowH - rowGap);
+
+        l.rowSingleTitleH = std::min(l.rowHalfH * 1.65f, bodyH);
+        l.rowTitleH = l.rowSingleTitleH;
+        l.rowArtistH = 0.0f;
+        l.rowTitleOffY = 0.0f;
+        l.rowArtistOffY = 0.0f;
+
+        l.rowDurH = std::min(l.rowHalfH * 1.55f, std::max(2.0f * uitok::kTextSecondary * s, 0.82f * bodyH));
+        l.rowNumH = std::min(l.rowHalfH * 1.45f, std::max(2.0f * uitok::kTextCaption * s, 0.72f * bodyH));
+        l.rowIconHalf = std::clamp(0.35f * bodyH, 0.024f, std::min(0.048f, l.rowHalfH * 0.65f));
+        l.rowNumMaxW = std::clamp(1.70f * l.rowNumH, 0.09f, 0.19f);
+        const float leadSpan = std::max(2.0f * l.rowIconHalf, l.rowNumMaxW);
+        l.rowNumOffX = 0.020f + 0.5f * leadSpan;
+        l.rowTextLeftOff = l.rowNumOffX + 0.5f * leadSpan + 0.022f;
+        l.rowMaxDurW = std::clamp(4.2f * l.rowDurH, 0.26f, 0.46f);
+        const float rowInnerW = 2.0f * (l.panelHw - 0.04f);
+        if (rowInnerW - l.rowTextLeftOff - l.rowMaxDurW - 0.08f < 0.72f) {
+            l.showRowDuration = false;
+        }
+
+        l.headerTitleH = bodyH;
+        l.headerInfoH = std::max(2.0f * uitok::kTextSecondary * s, 0.82f * bodyH);
+        l.headerTitleMaxW = std::clamp(l.headerTitleH * 4.5f, 0.42f, 0.72f);
+        l.headerInfoMaxW = std::max(0.36f, 2.0f * l.panelHw - 0.12f - l.headerTitleMaxW - 0.05f);
+
+        float titleH = std::max(0.088f * s, 1.18f * bodyH);
+        float artistH = std::max(0.074f * s, 1.00f * bodyH);
+        float gap = std::clamp(0.036f * (bodyH / 0.060f), 0.024f, 0.052f);
+        if (titleH + artistH + gap > kLeftAvailH) {
+            gap = std::max(0.020f, kLeftAvailH - (titleH + artistH));
+        }
+        const float totalH = titleH + artistH + gap;
+        if (totalH > kLeftAvailH) {
+            const float lf = kLeftAvailH / totalH;
+            titleH *= lf;
+            artistH *= lf;
+            gap *= lf;
+        }
+        l.infoTitleH = titleH;
+        l.infoArtistH = artistH;
+        l.infoAlbumH = 0.0f;
+        const float centerY = 0.5f * (kLeftTop + kLeftBottom);
+        const float usedH = titleH + artistH + gap;
+        const float topY = centerY + 0.5f * usedH;
+        l.infoTitleY = topY - 0.5f * titleH;
+        l.infoArtistY = l.infoTitleY - 0.5f * titleH - gap - 0.5f * artistH;
+        l.infoAlbumY = l.infoArtistY;
+    } else {
+        l.showQueuePanel = false;
+        l.showAlbum = false;
+        l.showRowArtist = false;
+        l.showRowNumber = false;
+        l.showRowDuration = false;
+        l.infoCentered = false;
+        l.visibleRows = 0;
+
+        // Cover sits at x: -1.28..-0.32, y: -0.23..+0.73; place Title + Artist large on the right half.
+        l.infoCx = -0.20f;
+        l.infoMaxW = 1.70f;
+        constexpr float kAreaTop = 0.80f;
+        constexpr float kAreaBot = -0.80f;
+        constexpr float kAreaAvail = kAreaTop - kAreaBot;  // 1.60
+
+        float titleH = std::max(0.22f * s, 1.22f * bodyH);
+        float artistH = std::max(0.18f * s, 1.00f * bodyH);
+        float gap = std::clamp(0.32f * artistH, 0.045f, 0.14f);
+        if (titleH + artistH + gap > kAreaAvail) {
+            gap = std::max(0.04f, kAreaAvail - (titleH + artistH));
+        }
+        if (titleH + artistH + gap > kAreaAvail) {
+            const float lf = kAreaAvail / (titleH + artistH + gap);
+            titleH *= lf;
+            artistH *= lf;
+            gap *= lf;
+        }
+        l.infoTitleH = titleH;
+        l.infoArtistH = artistH;
+        l.infoAlbumH = 0.0f;
+
+        const float blockH = titleH + artistH + gap;
+        const float blockCy = std::clamp(0.18f, kAreaBot + 0.5f * blockH, kAreaTop - 0.5f * blockH);
+        l.infoTitleY = blockCy + 0.5f * (artistH + gap);
+        l.infoArtistY = blockCy - 0.5f * (titleH + gap);
+        l.infoAlbumY = l.infoArtistY;
+        l.infoSingleTitleY = std::clamp(0.22f, kAreaBot + 0.5f * titleH, kAreaTop - 0.5f * titleH);
+
+        const float wrapGap = std::clamp(0.18f * titleH, 0.025f, 0.065f);
+        const float wrapBlockH = 2.0f * titleH + wrapGap + gap + artistH;
+        if (wrapBlockH <= kAreaAvail) {
+            l.allowTitleWrap = true;
+            const float wCy = std::clamp(0.18f, kAreaBot + 0.5f * wrapBlockH, kAreaTop - 0.5f * wrapBlockH);
+            l.infoTitleLine1Y = wCy + 0.5f * wrapBlockH - 0.5f * titleH;
+            l.infoTitleLine2Y = l.infoTitleLine1Y - titleH - wrapGap;
+            l.infoArtistWrapY = wCy - 0.5f * wrapBlockH + 0.5f * artistH;
+
+            const float singleBlockH = 2.0f * titleH + wrapGap;
+            const float sCy = std::clamp(0.22f, kAreaBot + 0.5f * singleBlockH, kAreaTop - 0.5f * singleBlockH);
+            l.infoSingleLine1Y = sCy + 0.5f * (titleH + wrapGap);
+            l.infoSingleLine2Y = sCy - 0.5f * (titleH + wrapGap);
+        } else {
+            l.allowTitleWrap = false;
+        }
+    }
     return l;
+}
+
+inline MusicViewLayout computeMusicViewLayout(float uiTextScale) {
+    return computeMusicViewLayout(kMusicScreenModelH, 3.0f, uiTextScale, nullptr);
+}
+
+// Hit test in screen model coordinates (x -1.6..1.6, y -0.9..0.9) matching the layout drawn.
+inline int hitTestMusicView(const MusicViewLayout& ml, float mx, float my, int first, int rowCount) {
+    if (!ml.showQueuePanel || ml.visibleRows <= 0) return kMusicHitNone;
+    if (std::fabs(mx - ml.panelCx) > ml.panelHw || std::fabs(my - ml.panelCy) > ml.panelHh) {
+        return kMusicHitNone;
+    }
+    const int rows = std::min(ml.visibleRows, std::max(0, rowCount));
+    for (int i = 0; i < rows; ++i) {
+        float cx = 0.0f, cy = 0.0f, hw = 0.0f, hh = 0.0f;
+        if (ml.rowRect(i, cx, cy, hw, hh) && std::fabs(mx - cx) <= hw + 0.003f &&
+            std::fabs(my - cy) <= hh + 0.003f) {
+            return first + i;
+        }
+    }
+    return kMusicHitList;
+}
+
+inline int clampMusicQueueScroll(int first, int count, int visibleRows) {
+    if (count <= 0) return 0;
+    if (visibleRows <= 0) return std::clamp(first, 0, count - 1);
+    return std::clamp(first, 0, std::max(0, count - visibleRows));
+}
+
+inline int followMusicQueueTrack(int first, int current, int count, int visibleRows) {
+    if (count <= 0 || current < 0) return 0;
+    if (visibleRows <= 0) return clampMusicQueueScroll(first, count, 0);
+    if (current < first || current >= first + visibleRows) {
+        first = std::max(0, current - std::min(2, visibleRows / 2));
+    }
+    return clampMusicQueueScroll(first, count, visibleRows);
 }
 
 }  // namespace pixelvr
