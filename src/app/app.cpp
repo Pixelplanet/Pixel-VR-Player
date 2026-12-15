@@ -565,7 +565,7 @@ void App::loadMedia(const std::string& path, int slot, bool fromQueue) {
         sc.musicScreen = false;
         sc.musicNetworkPaused = false;
         sc.musicHeldPaused = false;
-        sc.musicTrackRevealPending = false;
+        sc.musicScroll = {};
         sc.musicTags = {};
     }
     if (!fromQueue) {
@@ -1169,22 +1169,13 @@ void App::finishLoadMedia(int slot) {
             sc.queue.setShuffle(settings_.musicShuffle());
             buildMusicQueue(slot, path, &tags);
         }
-        const int curTrack = sc.queue.current();
-        if (renderer_.musicLayoutValid(slot)) {
-            sc.musicFirst =
-                followMusicQueueTrack(sc.musicFirst, curTrack, sc.queue.size(), renderer_.musicVisibleRows(slot));
-            sc.musicTrackRevealPending = false;
-        } else {
-            sc.musicFirst =
-                followMusicQueueTrack(sc.musicFirst, curTrack, sc.queue.size(), VulkanRenderer::kMusicRows);
-            sc.musicTrackRevealPending = true;
-        }
+        sc.musicScroll.revealPending = true;
         updateMusicView(slot);
     } else {
         sc.musicScreen = false;
         sc.musicNetworkPaused = false;
         sc.musicHeldPaused = false;
-        sc.musicTrackRevealPending = false;
+        sc.musicScroll = {};
         sc.musicTags = {};
         if (!sc.queue.empty()) sc.queue.clear();
     }
@@ -2031,6 +2022,7 @@ void App::playQueueTrack(int slot, int index) {
         const std::string next = q.track(index).path;
         if (!next.empty()) {
             q.setCurrent(index);
+            screens_[slot].musicScroll.revealPending = true;
             loadMedia(next, slot, true);
             return;
         }
@@ -2385,6 +2377,7 @@ void App::updateMusicView(int slot) {
     const bool keepView = sc.musicScreen && !sc.web && !sc.picture && !sc.queue.empty() &&
                           (sc.opening || sc.openAbandoned || sc.musicNetworkPaused);
     if (!audioHere && !keepView) {
+        sc.musicScroll.lastVisibleRows = -1;
         renderer_.setMusicView(slot, v);
         return;
     }
@@ -2403,12 +2396,8 @@ void App::updateMusicView(int slot) {
     v.queueInfo = std::to_string(count) + (count == 1 ? " track" : " tracks");
     if (total > 0.0) v.queueInfo += "  \xB7  " + formatClock(total);
     const int visRows = renderer_.musicVisibleRows(slot);
-    if (sc.musicTrackRevealPending && renderer_.musicLayoutValid(slot)) {
-        sc.musicFirst = followMusicQueueTrack(sc.musicFirst, current, count, visRows);
-        sc.musicTrackRevealPending = false;
-    }
-    sc.musicFirst = clampMusicQueueScroll(sc.musicFirst, count, visRows);
-    v.first = sc.musicFirst;
+    const bool layoutValid = renderer_.musicLayoutValid(slot);
+    v.first = syncMusicQueueScroll(sc.musicScroll, current, count, visRows, layoutValid);
     for (int i = v.first; i < std::min(count, v.first + VulkanRenderer::kMusicRows); ++i) {
         const MusicQueue::Track t = q.track(i);
         v.rows.push_back({t.title, t.artist, formatClock(t.duration), i == current});
@@ -2496,11 +2485,10 @@ void App::closeMedia(int slot) {
     sc.queue.clear();
     sc.musicTags = {};
 #endif
-    sc.musicFirst = 0;
+    sc.musicScroll = {};
     sc.musicScreen = false;
     sc.musicNetworkPaused = false;
     sc.musicHeldPaused = false;
-    sc.musicTrackRevealPending = false;
     sc.openMusicFolder = false;
     sc.openMusicList.clear();
     renderer_.setMusicView(slot, {});
@@ -7270,7 +7258,9 @@ int App::run() {
                         musicScrollAccum_ += in.thumbstickY * dt * 9.0f;  // rows per second at full tilt
                         const int steps = static_cast<int>(musicScrollAccum_);
                         if (steps != 0) {
-                            sc.musicFirst -= steps;  // stick up = toward the start
+                            sc.musicScroll.first = clampMusicQueueScroll(
+                                sc.musicScroll.first - steps, sc.queue.size(), renderer_.musicVisibleRows(ms));
+                            sc.musicScroll.revealPending = false;
                             musicScrollAccum_ -= static_cast<float>(steps);
                         }
                         in.thumbstickY = 0.0f;

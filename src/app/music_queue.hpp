@@ -668,4 +668,55 @@ inline int followMusicQueueTrack(int first, int current, int count, int visibleR
     return clampMusicQueueScroll(first, count, visibleRows);
 }
 
+struct MusicQueueScrollState {
+    int first = 0;
+    int lastVisibleRows = -1;     // -1 = no valid adaptive layout observed yet
+    bool revealPending = false;   // reveal active track once layout is valid with visibleRows > 0
+};
+
+inline int syncMusicQueueScroll(MusicQueueScrollState& s, int current, int count,
+                                int visibleRows, bool layoutValid) {
+    if (count <= 0) {
+        s.first = 0;
+        s.lastVisibleRows = layoutValid ? visibleRows : -1;
+        s.revealPending = false;
+        return 0;
+    }
+    if (!layoutValid) {
+        if (s.revealPending && current >= 0) {
+            // Best-effort initial window until the first rendered frame reports real visibleRows;
+            // keep revealPending set so the first valid layout refines it.
+            s.first = followMusicQueueTrack(s.first, current, count, kMusicMaxQueueRows);
+        } else {
+            s.first = clampMusicQueueScroll(s.first, count, kMusicMaxQueueRows);
+        }
+        s.lastVisibleRows = -1;
+        return s.first;
+    }
+
+    const int prevRows = s.lastVisibleRows;
+    const bool wasVisible = (prevRows > 0 && current >= 0 &&
+                             current >= s.first && current < s.first + prevRows);
+
+    if (visibleRows <= 0) {
+        // CoverOnly: queue is hidden. Keep revealPending set across track changes while hidden,
+        // and arm it if the active track was visible before hiding so returning rows reveal it.
+        if (wasVisible) s.revealPending = true;
+        s.first = clampMusicQueueScroll(s.first, count, 0);
+        s.lastVisibleRows = 0;
+        return s.first;
+    }
+
+    const bool shrunkOffscreen = (prevRows > visibleRows && wasVisible &&
+                                  (current < s.first || current >= s.first + visibleRows));
+    if (s.revealPending || shrunkOffscreen) {
+        s.first = followMusicQueueTrack(s.first, current, count, visibleRows);
+        s.revealPending = false;
+    } else {
+        s.first = clampMusicQueueScroll(s.first, count, visibleRows);
+    }
+    s.lastVisibleRows = visibleRows;
+    return s.first;
+}
+
 }  // namespace pixelvr

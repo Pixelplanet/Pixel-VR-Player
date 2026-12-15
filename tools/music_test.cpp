@@ -1041,6 +1041,58 @@ static void testMusicViewAdaptive() {
     check(followMusicQueueTrack(0, 5, 12, 5) == 3 && followMusicQueueTrack(2, 4, 12, 5) == 2 &&
               followMusicQueueTrack(4, 9, 12, 0) == 4,
           "followMusicQueueTrack reveals active track inside adaptive visibleRows");
+
+    // Deferred initial layout -> reduced rows refines scroll once valid visibleRows arrives.
+    MusicQueueScrollState deferred;
+    deferred.revealPending = true;
+    const int d0 = syncMusicQueueScroll(deferred, 7, 12, 9, false);
+    check(d0 == 0 && deferred.revealPending && deferred.lastVisibleRows == -1,
+          "syncMusicQueueScroll keeps revealPending until layoutValid is true");
+    const int d1 = syncMusicQueueScroll(deferred, 7, 12, 5, true);
+    check(d1 == 5 && !deferred.revealPending && deferred.lastVisibleRows == 5,
+          "syncMusicQueueScroll refines scroll once valid reduced visibleRows arrives");
+
+    // Track change while in CoverOnly reveals the active track on leaving CoverOnly.
+    MusicQueueScrollState coverChange{0, 0, true};
+    const int c0 = syncMusicQueueScroll(coverChange, 10, 12, 0, true);
+    check(c0 == 0 && coverChange.revealPending,
+          "CoverOnly keeps revealPending armed across track change while hidden");
+    const int c1 = syncMusicQueueScroll(coverChange, 10, 12, 4, true);
+    check(c1 == 8 && !coverChange.revealPending,
+          "leaving CoverOnly after track change reveals active track in [first, first+4)");
+
+    // Shrinking visibleRows during resize keeps a previously visible active track in view.
+    MusicQueueScrollState shrink{0, -1, false};
+    syncMusicQueueScroll(shrink, 7, 12, 9, true);
+    const int s1 = syncMusicQueueScroll(shrink, 7, 12, 6, true);
+    check(s1 == 5 && !shrink.revealPending,
+          "shrinking visibleRows from 9 to 6 keeps visible track 7 inside [5, 11)");
+
+    // Direct jump Full(9) -> CoverOnly(0) -> CompactQueue(5) keeps active track visible.
+    MusicQueueScrollState jump{0, -1, false};
+    syncMusicQueueScroll(jump, 7, 12, 9, true);
+    syncMusicQueueScroll(jump, 7, 12, 0, true);
+    check(jump.revealPending, "entering CoverOnly with track visible arms revealPending");
+    const int j1 = syncMusicQueueScroll(jump, 7, 12, 5, true);
+    check(j1 == 5 && !jump.revealPending,
+          "restoring from CoverOnly to CompactQueue(5) keeps track 7 in [5, 10)");
+
+    // Manual scroll away from active track is preserved across shrink and brief CoverOnly.
+    MusicQueueScrollState manual{0, -1, false};
+    syncMusicQueueScroll(manual, 0, 20, 9, true);
+    manual.first = 10;
+    manual.revealPending = false;
+    check(syncMusicQueueScroll(manual, 0, 20, 7, true) == 10,
+          "manual scroll away from active track is preserved when rows shrink 9 -> 7");
+    syncMusicQueueScroll(manual, 0, 20, 0, true);
+    check(!manual.revealPending && manual.first == 10,
+          "manual scroll away does not arm revealPending when entering CoverOnly");
+    check(syncMusicQueueScroll(manual, 0, 20, 7, true) == 10,
+          "manual scroll away is preserved across brief CoverOnly without track change");
+    manual.first = 15;
+    check(syncMusicQueueScroll(manual, 0, 20, 5, true) == 15 &&
+              syncMusicQueueScroll(manual, 0, 20, 9, true) == 11,
+          "growing from bottom clamps cleanly from 15 (5 rows) to 11 (9 rows)");
 }
 
 static void testSettingsRoundTrip(const std::string& home) {

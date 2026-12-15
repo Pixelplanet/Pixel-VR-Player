@@ -599,11 +599,10 @@ private:
 #ifdef PIXELVR_HAVE_MEDIA
         MusicQueue queue;    // audio files: single track or Play Folder queue
 #endif
-        int musicFirst = 0;  // first queue row shown in the music view
+        MusicQueueScrollState musicScroll;
         bool musicScreen = false;         // keeps music view and cover frame across queued track opens
         bool musicNetworkPaused = false;  // paused on a share network/login error instead of skipping
         bool musicHeldPaused = false;     // cached paused state while the next track opens
-        bool musicTrackRevealPending = false;  // reveal playing track once adaptive row count is known
 #ifdef PIXELVR_HAVE_MEDIA
         AudioTags musicTags;              // cached tags of the active/last track while opening or paused
 #endif
