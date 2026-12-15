@@ -62,6 +62,29 @@ std::string lastComponent(const std::string& p) {
     return s == std::string::npos ? t : t.substr(s + 1);
 }
 
+// Static cover/album artwork filenames commonly bundled with music albums (never GIF animations).
+bool isAlbumArtworkName(const std::string& name) {
+    if (!isPictureFile(name)) return false;
+    const std::size_t dot = name.find_last_of('.');
+    if (dot == std::string::npos || dot == 0) return false;
+    std::string ext;
+    for (std::size_t i = dot + 1; i < name.size(); ++i) {
+        ext += static_cast<char>(std::tolower(static_cast<unsigned char>(name[i])));
+    }
+    if (ext == "gif") return false;
+    std::string stem;
+    for (std::size_t i = 0; i < dot; ++i) {
+        stem += static_cast<char>(std::tolower(static_cast<unsigned char>(name[i])));
+    }
+    static const char* const kArtworkStems[] = {
+        "cover", "folder", "front", "back", "album", "artwork", "albumart", "albumartsmall", "thumb",
+    };
+    for (const char* s : kArtworkStems) {
+        if (stem == s) return true;
+    }
+    return false;
+}
+
 }  // namespace
 
 std::string folderParentOf(const std::string& path) {
@@ -91,8 +114,10 @@ FolderPlayGroups folderPlayGroups(std::vector<FolderMediaEntry> entries, int sor
     sortFolderMediaEntries(entries, sortMode, sortReversed);
     FolderPlayGroups out;
     std::vector<FolderMediaEntry> audioEntries;
+    bool allPicsArtwork = true;
     for (FolderMediaEntry& e : entries) {
         if (isPictureFile(e.name) || isWebClipFile(e.name)) {
+            if (!isAlbumArtworkName(e.name)) allPicsArtwork = false;
             out.pictures.push_back(std::move(e.path));
         } else if (isVideoFile(e.name)) {  // (flat and 180 / 360 alike: one playlist)
             out.videoVr.push_back(vrNameIsImmersive(e.name) ? 1 : 0);
@@ -101,8 +126,9 @@ FolderPlayGroups folderPlayGroups(std::vector<FolderMediaEntry> entries, int sor
             audioEntries.push_back(std::move(e));
         }
     }
+    out.picturesAreArtworkOnly = !out.pictures.empty() && allPicsArtwork;
     const int mode = ((sortMode % 3) + 3) % 3;
-    if (mode == 0 && !audioEntries.empty()) {
+    if (mode == 0 && !audioEntries.empty() && !isRemotePath(audioEntries.front().path)) {
         std::stable_sort(audioEntries.begin(), audioEntries.end(),
                          [sortReversed](const FolderMediaEntry& a, const FolderMediaEntry& b) {
                              return sortReversed ? naturalLess(b.name, a.name) : naturalLess(a.name, b.name);

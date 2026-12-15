@@ -71,6 +71,9 @@ struct FolderPlayGroups {
     std::vector<std::string> videos;
     std::vector<char> videoVr;  // per video: 180 / 360 by its name (vrNameIsImmersive), else flat
     std::vector<std::string> audio;     // audio files: the music queue
+    // True when `pictures` contains only static album artwork (cover.jpg, folder.jpg, ...).
+    // Set by folderPlayGroups(); lets a music album folder with cover art play music directly.
+    bool picturesAreArtworkOnly = false;
     bool empty() const { return pictures.empty() && videos.empty() && audio.empty(); }
     int vrCount() const {
         int n = 0;
@@ -84,7 +87,7 @@ struct FolderPlayGroups {
     }
 };
 // Splits a folder listing (sorted here) into those groups, each in the browser's order
-// (audio in Name mode uses natural track order so "2 x" comes before "10 x").
+// (audio in Name mode uses natural track order on disk and browser order on shares).
 FolderPlayGroups folderPlayGroups(std::vector<FolderMediaEntry> entries, int sortMode, bool sortReversed);
 
 // What Play Folder on a folder does, from those groups: one group starts at its first item; pictures,
@@ -98,8 +101,11 @@ inline FolderPlayChoice folderPlayChoice(const FolderPlayGroups& groups, bool ha
     const bool hasAud = !groups.audio.empty();
     if (!hasPic && !hasVid && !hasAud) return FolderPlayChoice::Nothing;
     if (hasStart && hasVid) return FolderPlayChoice::Videos;
-    if ((hasPic ? 1 : 0) + (hasVid ? 1 : 0) + (hasAud ? 1 : 0) > 1) return FolderPlayChoice::AskBoth;
-    if (hasPic) return FolderPlayChoice::Pictures;
+    // A music album folder with cover artwork (cover.jpg, folder.jpg, ...) plays music directly
+    // rather than prompting for a slideshow of the cover image.
+    const bool effectivePic = hasPic && !(hasAud && !hasVid && groups.picturesAreArtworkOnly);
+    if ((effectivePic ? 1 : 0) + (hasVid ? 1 : 0) + (hasAud ? 1 : 0) > 1) return FolderPlayChoice::AskBoth;
+    if (effectivePic) return FolderPlayChoice::Pictures;
     if (hasVid) return groups.mixedVideos() ? FolderPlayChoice::AskBoth : FolderPlayChoice::Videos;
     return FolderPlayChoice::Audio;
 }
