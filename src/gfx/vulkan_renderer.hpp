@@ -1037,8 +1037,26 @@ public:
         if (!pointerActive_ || !pointerOnDock_) return -2;
         if (pointerOnTimeline_) return 100 + static_cast<int>(pointerScrub_ * 20.0f);
         if (pointerOnTimeToggle_) return 200;
+#ifdef PIXELVR_ENABLE_DEPTH3D
+        if (depth3dTuningHit_.onReset) return 300;
+        if (depth3dTuningHit_.slider >= 0) {
+            return 310 + depth3dTuningHit_.slider * 16 + std::max(0, depth3dTuningHit_.step);
+        }
+        if (depth3dTuningHit_.onPanel) return 299;
+#endif
         return pointerButton_;
     }
+#ifdef PIXELVR_ENABLE_DEPTH3D
+    // Test-only 3D tuning strip attached above the dock (activated only by PIXELVR_2D3D_TUNING=1).
+    void setDepth3dTuningPanel(bool visible, const Depth3DParams& params, int draggingSlider = -1) {
+        depth3dTuningVisible_ = visible;
+        depth3dTuningParams_ = depth3dClampParams(params);
+        depth3dTuningDragSlider_ = draggingSlider;
+    }
+    bool depth3dTuningVisible() const { return depth3dTuningVisible_; }
+    Depth3DTuningHit depth3dTuningHit() const { return depth3dTuningHit_; }
+    int depth3dTuningDragStep(int sliderIdx) const;
+#endif
     // Letterbox bars to leave out (share of the picture height at the top and at the bottom each, per
     // eye view). Applied to flat screens shown as compositor layers: the layer shows only the picture
     // and the screen takes its shape.
@@ -1748,6 +1766,14 @@ private:
     bool hudAudioEnabled_ = true;
     bool hudFormatActive_ = false;
     bool hudFormatDepth3d_ = false;
+#ifdef PIXELVR_ENABLE_DEPTH3D
+    bool depth3dTuningVisible_ = false;
+    Depth3DParams depth3dTuningParams_{};
+    int depth3dTuningDragSlider_ = -1;
+    Depth3DTuningHit depth3dTuningHit_{};
+    bool depth3dTuningPtrValid_ = false;
+    float depth3dTuningPtrX_ = 0.0f;
+#endif
     float sphereFollowYaw_ = 0.0f;
     bool sphereFollowInit_ = false;
     // 360 / 180: the subtitle of the main video floats below the view centre, 2 m away, and follows

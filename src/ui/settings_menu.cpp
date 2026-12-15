@@ -117,48 +117,6 @@ constexpr int kDistanceSteps = 8;
 const char* kScreenSizeNames[] = {"Standard", "Large", "Cinema", "Original Pixels"};
 constexpr int kScreenSizeCount = 4;
 
-#ifdef PIXELVR_ENABLE_DEPTH3D
-// 2D-to-3D live tuning slider tables (each <= 10 steps so the renderer draws clickable segments).
-constexpr float kDepth3DStrengthVals[] = {0.00f, 0.20f, 0.30f, 0.40f, 0.50f, 0.70f, 1.00f, 1.30f, 1.60f, 2.00f};
-const char* kDepth3DStrengthNames[] = {"0.00", "0.20", "0.30", "0.40", "0.50", "0.70", "1.00", "1.30", "1.60", "2.00"};
-constexpr int kDepth3DStrengthCount = 10;
-
-// Screen plane: left = mostly behind (old 0.85 = 15% front), right = more pops out in front.
-constexpr float kDepth3DZeroPlaneVals[] = {0.90f, 0.85f, 0.75f, 0.65f, 0.55f, 0.50f, 0.40f, 0.30f};
-const char* kDepth3DZeroPlaneNames[] = {
-    "10% front", "15% front", "25% front", "35% front", "45% front", "50% front", "60% front", "70% front"};
-constexpr int kDepth3DZeroPlaneCount = 8;
-
-constexpr float kDepth3DNearCapVals[] = {0.0000f, 0.0005f, 0.0010f, 0.0015f, 0.0025f, 0.0035f, 0.0050f, 0.0070f, 0.0100f};
-const char* kDepth3DNearCapNames[] = {"0.00%", "0.05%", "0.10%", "0.15%", "0.25%", "0.35%", "0.50%", "0.70%", "1.00%"};
-constexpr int kDepth3DNearCapCount = 9;
-
-constexpr float kDepth3DFarCapVals[] = {0.0005f, 0.0010f, 0.0015f, 0.0025f, 0.0040f, 0.0050f, 0.0060f, 0.0080f, 0.0100f};
-const char* kDepth3DFarCapNames[] = {"0.05%", "0.10%", "0.15%", "0.25%", "0.40%", "0.50%", "0.60%", "0.80%", "1.00%"};
-constexpr int kDepth3DFarCapCount = 9;
-
-constexpr float kDepth3DSmoothVals[] = {0.00f, 0.20f, 0.35f, 0.50f, 0.65f, 0.80f, 1.00f};
-const char* kDepth3DSmoothNames[] = {"Off", "Fast", "Light", "Medium", "Smooth", "Heavy", "Max"};
-constexpr int kDepth3DSmoothCount = 7;
-
-constexpr float kDepth3DEdgeGuardVals[] = {0.00f, 0.25f, 0.50f, 0.75f, 1.00f};
-const char* kDepth3DEdgeGuardNames[] = {"Off", "Light", "Medium", "Strong", "Max"};
-constexpr int kDepth3DEdgeGuardCount = 5;
-
-int nearestStepIndex(float val, const float* vals, int count) {
-    int best = 0;
-    float bestDist = std::fabs(val - vals[0]);
-    for (int i = 1; i < count; ++i) {
-        const float d = std::fabs(val - vals[i]);
-        if (d < bestDist) {
-            bestDist = d;
-            best = i;
-        }
-    }
-    return best;
-}
-#endif
-
 std::string getConfigPath() {
 #ifdef _WIN32
     const char* appData = std::getenv("APPDATA");
@@ -1161,44 +1119,29 @@ void SettingsMenu::refresh() {
         toggle("2D to 3D", depth3dEnabled(), Action::ToggleDepth3D);
         rows_.back().note = "Turn 2D-to-3D on or off for flat mono video on the main screen (default Off; also on the dock).";
 
-        const int strIdx = nearestStepIndex(curP.strength, kDepth3DStrengthVals, kDepth3DStrengthCount);
-        char strBuf[24];
-        std::snprintf(strBuf, sizeof(strBuf), "%.2f", static_cast<double>(curP.strength));
-        choice("Depth Strength", strBuf, kDepth3DStrengthCount, strIdx, Action::CycleDepth3DStrength, true,
-               kDepth3DStrengthNames);
-        rows_.back().note = "Overall 3D depth strength, 0 to 2 (default 0.40). Higher = stronger separation. Press Y to reset.";
-
-        const int plIdx = nearestStepIndex(curP.zeroPlane, kDepth3DZeroPlaneVals, kDepth3DZeroPlaneCount);
-        char plBuf[32];
-        const int frontPct = static_cast<int>(std::lround((1.0f - curP.zeroPlane) * 100.0f));
-        std::snprintf(plBuf, sizeof(plBuf), "%d%% front", frontPct);
-        choice("Screen Plane", plBuf, kDepth3DZeroPlaneCount, plIdx, Action::CycleDepth3DPlane, true,
-               kDepth3DZeroPlaneNames);
-        rows_.back().note = "Which depth sits at the screen (default 35% front; old was 15%). More = more pops out in front, less behind. Press Y to reset.";
-
-        const int nearIdx = nearestStepIndex(curP.maxNearUv, kDepth3DNearCapVals, kDepth3DNearCapCount);
-        char nearBuf[24];
-        std::snprintf(nearBuf, sizeof(nearBuf), "%.2f%%", static_cast<double>(curP.maxNearUv * 100.0f));
-        choice("Pop-out Limit", nearBuf, kDepth3DNearCapCount, nearIdx, Action::CycleDepth3DNearCap, true,
-               kDepth3DNearCapNames);
-        rows_.back().note = "Safety ceiling on pop-out in front of the screen (% of width/eye, default 0.25%). Only clamps above current Strength (~0.08% at default 0.40); acts mostly at higher Strength or more front Screen Plane. Press Y to reset.";
-
-        const int farIdx = nearestStepIndex(curP.maxFarUv, kDepth3DFarCapVals, kDepth3DFarCapCount);
-        char farBuf[24];
-        std::snprintf(farBuf, sizeof(farBuf), "%.2f%%", static_cast<double>(curP.maxFarUv * 100.0f));
-        choice("Background Limit", farBuf, kDepth3DFarCapCount, farIdx, Action::CycleDepth3DFarCap, true,
-               kDepth3DFarCapNames);
-        rows_.back().note = "Safety ceiling on depth behind the screen (% of width/eye, default 0.40%). Only clamps above current Strength (~0.16% at default 0.40); acts mostly at higher Strength to prevent eye divergence. Press Y to reset.";
-
-        const int smIdx = nearestStepIndex(curP.smoothing, kDepth3DSmoothVals, kDepth3DSmoothCount);
-        choice("Depth Smoothing", kDepth3DSmoothNames[smIdx], kDepth3DSmoothCount, smIdx,
-               Action::CycleDepth3DSmoothing, true, kDepth3DSmoothNames);
-        rows_.back().note = "Temporal blend speed between depth maps (default Medium). Higher steadies shimmer; lower reacts faster. Press Y to reset.";
-
-        const int egIdx = nearestStepIndex(curP.edgeGuard, kDepth3DEdgeGuardVals, kDepth3DEdgeGuardCount);
-        choice("Edge Softness", kDepth3DEdgeGuardNames[egIdx], kDepth3DEdgeGuardCount, egIdx,
-               Action::CycleDepth3DEdgeGuard, true, kDepth3DEdgeGuardNames);
-        rows_.back().note = "Occlusion cliff guard and border softness (default Medium). Higher cuts edge stretching around foreground objects. Press Y to reset.";
+        static constexpr Action kSliderActions[kDepth3DSliderCount] = {
+            Action::CycleDepth3DStrength,
+            Action::CycleDepth3DPlane,
+            Action::CycleDepth3DNearCap,
+            Action::CycleDepth3DFarCap,
+            Action::CycleDepth3DSmoothing,
+            Action::CycleDepth3DEdgeGuard,
+        };
+        static constexpr const char* kSliderNotes[kDepth3DSliderCount] = {
+            "Overall 3D depth strength, 0 to 2 (default 0.40). Higher = stronger separation. Press Y to reset.",
+            "Which depth sits at the screen (default 35% front; old was 15%). More = more pops out in front, less behind. Press Y to reset.",
+            "Safety ceiling on pop-out in front of the screen (% of width/eye, default 0.25%). Only clamps above current Strength (~0.08% at default 0.40); acts mostly at higher Strength or more front Screen Plane. Press Y to reset.",
+            "Safety ceiling on depth behind the screen (% of width/eye, default 0.40%). Only clamps above current Strength (~0.16% at default 0.40); acts mostly at higher Strength to prevent eye divergence. Press Y to reset.",
+            "Temporal blend speed between depth maps (default Medium). Higher steadies shimmer; lower reacts faster. Press Y to reset.",
+            "Occlusion cliff guard and border softness (default Medium). Higher cuts edge stretching around foreground objects. Press Y to reset.",
+        };
+        for (int i = 0; i < kDepth3DSliderCount; ++i) {
+            const Depth3DSliderSpec& spec = depth3dSliderSpec(i);
+            const int stepIdx = depth3dSliderStepForParams(curP, i);
+            choice(spec.label, depth3dSliderFormatValue(curP, i), spec.count, stepIdx, kSliderActions[i], true,
+                   spec.names);
+            rows_.back().note = kSliderNotes[i];
+        }
 
         rows_.push_back({"Reset to Defaults", "Restore default tuning", Action::ResetDepth3DDefaults});
         rows_.back().note = "Reset all 2D-to-3D tuning sliders to defaults (keeps 2D to 3D On/Off as set).";
@@ -1324,54 +1267,22 @@ SettingsMenu::Action SettingsMenu::activate() {
             saveConfig();
             refresh();
             break;
-        case Action::CycleDepth3DStrength: {
-            const float cur = depth3dParams().strength;
-            const int next = (nearestStepIndex(cur, kDepth3DStrengthVals, kDepth3DStrengthCount) + 1) %
-                             kDepth3DStrengthCount;
-            depth3dSessionStrength_ = -1.0f;
-            depth3dParams_.strength = kDepth3DStrengthVals[next];
-            saveConfig();
-            refresh();
-            break;
-        }
-        case Action::CycleDepth3DPlane: {
-            const int next = (nearestStepIndex(depth3dParams_.zeroPlane, kDepth3DZeroPlaneVals, kDepth3DZeroPlaneCount) + 1) %
-                             kDepth3DZeroPlaneCount;
-            depth3dParams_.zeroPlane = kDepth3DZeroPlaneVals[next];
-            saveConfig();
-            refresh();
-            break;
-        }
-        case Action::CycleDepth3DNearCap: {
-            const int next = (nearestStepIndex(depth3dParams_.maxNearUv, kDepth3DNearCapVals, kDepth3DNearCapCount) + 1) %
-                             kDepth3DNearCapCount;
-            depth3dParams_.maxNearUv = kDepth3DNearCapVals[next];
-            saveConfig();
-            refresh();
-            break;
-        }
-        case Action::CycleDepth3DFarCap: {
-            const int next = (nearestStepIndex(depth3dParams_.maxFarUv, kDepth3DFarCapVals, kDepth3DFarCapCount) + 1) %
-                             kDepth3DFarCapCount;
-            depth3dParams_.maxFarUv = kDepth3DFarCapVals[next];
-            saveConfig();
-            refresh();
-            break;
-        }
-        case Action::CycleDepth3DSmoothing: {
-            const int next = (nearestStepIndex(depth3dParams_.smoothing, kDepth3DSmoothVals, kDepth3DSmoothCount) + 1) %
-                             kDepth3DSmoothCount;
-            depth3dParams_.smoothing = kDepth3DSmoothVals[next];
-            saveConfig();
-            refresh();
-            break;
-        }
+        case Action::CycleDepth3DStrength:
+        case Action::CycleDepth3DPlane:
+        case Action::CycleDepth3DNearCap:
+        case Action::CycleDepth3DFarCap:
+        case Action::CycleDepth3DSmoothing:
         case Action::CycleDepth3DEdgeGuard: {
-            const int next = (nearestStepIndex(depth3dParams_.edgeGuard, kDepth3DEdgeGuardVals, kDepth3DEdgeGuardCount) + 1) %
-                             kDepth3DEdgeGuardCount;
-            depth3dParams_.edgeGuard = kDepth3DEdgeGuardVals[next];
-            saveConfig();
-            refresh();
+            int sliderIdx = 0;
+            if (act == Action::CycleDepth3DPlane) sliderIdx = static_cast<int>(Depth3DSliderId::ScreenPlane);
+            else if (act == Action::CycleDepth3DNearCap) sliderIdx = static_cast<int>(Depth3DSliderId::PopOutLimit);
+            else if (act == Action::CycleDepth3DFarCap) sliderIdx = static_cast<int>(Depth3DSliderId::BackgroundLimit);
+            else if (act == Action::CycleDepth3DSmoothing) sliderIdx = static_cast<int>(Depth3DSliderId::Smoothing);
+            else if (act == Action::CycleDepth3DEdgeGuard) sliderIdx = static_cast<int>(Depth3DSliderId::EdgeSoftness);
+            const Depth3DSliderSpec& spec = depth3dSliderSpec(sliderIdx);
+            const int curStep = depth3dSliderStepForParams(depth3dParams(), sliderIdx);
+            setDepth3dSliderStep(sliderIdx, (curStep + 1) % spec.count, true);
+            if (!isOpen()) refresh();
             break;
         }
         case Action::ResetDepth3DDefaults:
@@ -1959,6 +1870,23 @@ void SettingsMenu::setDepth3dParams(const Depth3DParams& p) {
     depth3dParams_ = depth3dClampParams(p);
     saveConfig();
     if (isOpen()) refresh();
+}
+
+bool SettingsMenu::setDepth3dSliderStep(int sliderIdx, int stepIdx, bool saveNow) {
+    if (sliderIdx < 0 || sliderIdx >= kDepth3DSliderCount) return false;
+    const Depth3DSliderSpec& spec = depth3dSliderSpec(sliderIdx);
+    const int clampedStep = std::clamp(stepIdx, 0, spec.count - 1);
+    const float nextVal = spec.values[clampedStep];
+    const bool isStrength = (sliderIdx == static_cast<int>(Depth3DSliderId::Strength));
+    const float curVal = depth3dSliderGetValue(depth3dParams(), sliderIdx);
+    const bool clearingSession = isStrength && depth3dSessionStrength_ >= 0.0f;
+    if (std::fabs(curVal - nextVal) <= 1e-6f && !clearingSession) return false;
+    if (isStrength) depth3dSessionStrength_ = -1.0f;
+    depth3dSliderSetValue(depth3dParams_, sliderIdx, nextVal);
+    depth3dParams_ = depth3dClampParams(depth3dParams_);
+    if (saveNow) saveConfig();
+    if (isOpen()) refresh();
+    return true;
 }
 
 void SettingsMenu::setDepth3dSessionOverrides(bool forceOn, float strengthOverride) {

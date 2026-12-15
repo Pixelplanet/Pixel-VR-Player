@@ -208,6 +208,8 @@ float wrapAngle(float a) { return std::atan2(std::sin(a), std::cos(a)); }
 App::App() {
     const char* enabled = std::getenv("PIXELVR_2D3D");
     const bool envForceOn = enabled != nullptr && std::strcmp(enabled, "1") == 0;
+    const char* tuningPanel = std::getenv("PIXELVR_2D3D_TUNING");
+    depth3dTuningPanelEnv_ = tuningPanel != nullptr && std::strcmp(tuningPanel, "1") == 0;
     float envStrength = -1.0f;
     const char* strength = std::getenv("PIXELVR_2D3D_STRENGTH");
     if (strength != nullptr && *strength != '\0') {
@@ -232,10 +234,11 @@ App::App() {
     }
     refreshDepth3dModelStatus(std::chrono::steady_clock::now(), true);
     const Depth3DParams p = depth3dEffectiveParams();
-    PIXELVR_LOG_INFO("2D3D: model %s (backend=%s, state=%s, str=%.2f, plane=%.2f, near=%.2f%%, far=%.2f%%)",
+    PIXELVR_LOG_INFO("2D3D: model %s (backend=%s, state=%s, tuning_panel=%s, str=%.2f, plane=%.2f, near=%.2f%%, far=%.2f%%)",
                      depth3dModelPresent_ ? "present" : "not found",
                      depth3dPreferVulkan_ ? "vulkan" : "cpu",
                      depth3dEffectiveEnabled() ? "on" : "off",
+                     depth3dTuningPanelEnv_ ? "on" : "off",
                      p.strength, p.zeroPlane, p.maxNearUv * 100.0f, p.maxFarUv * 100.0f);
 }
 
@@ -8600,6 +8603,10 @@ int App::run() {
                 renderer_.setControlBar(!barBlocked && controllersEngaged && !hudDismissed_ &&
                                         (in.controllers[0].active ||
                                          in.controllers[1].active));
+#ifdef PIXELVR_ENABLE_DEPTH3D
+                renderer_.setDepth3dTuningPanel(depth3dTuningPanelEnv_ && depth3dDockToggleActive(),
+                                                depth3dEffectiveParams(), depth3dTuningDragSlider_);
+#endif
                 // Keep laser active when UI panels, activity, or virtual keyboard are active!
                 // While typing on the in-app keyboard, make sure a laser is on
                 // (on whichever hand is active) so keys can always be pointed at.
@@ -8706,6 +8713,13 @@ int App::run() {
                 if (!target && curSettingsHov >= 0) target = id(12, renderer_.settingsSegmentHovered());
                 if (!target) target = id(19, renderer_.colorPickerZone());
                 if (!target && musicSlot >= 0 && music >= 0) target = id(13 + musicSlot, music);
+#ifdef PIXELVR_ENABLE_DEPTH3D
+                if (!target && renderer_.depth3dTuningVisible() && depth3dTuningDragSlider_ < 0) {
+                    const Depth3DTuningHit th = renderer_.depth3dTuningHit();
+                    if (th.onReset) target = 20900;
+                    else if (th.slider >= 0 && th.step >= 0) target = id(21 + th.slider, th.step);
+                }
+#endif
                 static int lastTarget = 0;
                 if (target != lastTarget && target != 0) {
                     xr_.triggerHaptic(activeH, 0.008f, 0.0f, settings_.hoverHapticsStrength());
@@ -10112,7 +10126,50 @@ int App::run() {
                     else renderer_.toggleTimeDisplay();  // total <-> time remaining
                     interacted = true;
                 }
+#ifdef PIXELVR_ENABLE_DEPTH3D
+                if (depth3dTuningPanelEnv_ && depth3dDockToggleActive()) {
+                    const Depth3DTuningHit th = renderer_.depth3dTuningHit();
+                    if (in.select && th.onPanel) {
+                        const int activeHand = (renderer_.pointerHand() == 0) ? 0 : 1;
+                        if (th.onReset) {
+                            settings_.resetDepth3DDefaults();
+                            renderer_.setScreenTitle(selectedScreen_, "2D to 3D tuning reset", 2.0f);
+                            xr_.triggerHaptic(activeHand, 0.020f, 0.0f, 0.45f);
+                        } else if (th.slider >= 0 && th.step >= 0) {
+                            depth3dTuningDragSlider_ = th.slider;
+                            if (settings_.setDepth3dSliderStep(th.slider, th.step, /*saveNow=*/false)) {
+                                depth3dTuningDragDirty_ = true;
+                            }
+                            xr_.triggerHaptic(activeHand, 0.015f, 0.0f, 0.40f);
+                        }
+                        interacted = true;
+                    }
+                }
+#endif
             }
+#ifdef PIXELVR_ENABLE_DEPTH3D
+            // Continue or finish an active 3D tuning slider drag (saves once on release).
+            if (depth3dTuningDragSlider_ >= 0) {
+                const bool canDrag = barOk && !wasHudDismissed && renderer_.controlBarVisible() &&
+                                     depth3dTuningPanelEnv_ && depth3dDockToggleActive() && in.selectHeld;
+                if (canDrag) {
+                    const int step = renderer_.depth3dTuningDragStep(depth3dTuningDragSlider_);
+                    if (step >= 0 && settings_.setDepth3dSliderStep(depth3dTuningDragSlider_, step, /*saveNow=*/false)) {
+                        depth3dTuningDragDirty_ = true;
+                        const int activeHand = (renderer_.pointerHand() == 0) ? 0 : 1;
+                        const float str = settings_.hoverHapticsEnabled() ? settings_.hoverHapticsStrength() : 0.25f;
+                        xr_.triggerHaptic(activeHand, 0.008f, 0.0f, str);
+                    }
+                    interacted = true;
+                } else {
+                    if (depth3dTuningDragDirty_) {
+                        settings_.saveConfig();
+                        depth3dTuningDragDirty_ = false;
+                    }
+                    depth3dTuningDragSlider_ = -1;
+                }
+            }
+#endif
             // Viewpoint / transport controls only when no panel is open (the
             // thumbstick drives in-panel navigation otherwise).
             if (barOk && !browserOpen) {
@@ -10589,6 +10646,10 @@ int App::run() {
                 }
                 renderer_.setHudLabels(fLabel, aLabel, sLabel, !cur().picture, aEnabled, fActive, fDepth3d);
                 renderer_.setHudTips(fTip, aTip, sTip);
+#ifdef PIXELVR_ENABLE_DEPTH3D
+                renderer_.setDepth3dTuningPanel(depth3dTuningPanelEnv_ && depth3dDockToggleActive(),
+                                                depth3dEffectiveParams(), depth3dTuningDragSlider_);
+#endif
                 renderer_.setTransport(controlsUp, progress, paused || (cur().picture && cur().open && !cur().show.playing()),
                                        elapsed, total);
                 pictureDock(selectedScreen_, true);

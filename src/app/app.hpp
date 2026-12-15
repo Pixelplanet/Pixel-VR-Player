@@ -183,6 +183,9 @@ private:
     bool depth3dPreferVulkan_ = false;
     bool depth3dModelPresent_ = false;
     bool depth3dLoadFailed_ = false;
+    bool depth3dTuningPanelEnv_ = false;   // test-only dock tuning strip (PIXELVR_2D3D_TUNING=1)
+    int depth3dTuningDragSlider_ = -1;     // active dragged slider on the dock tuning strip (-1 = none)
+    bool depth3dTuningDragDirty_ = false;  // true while a drag changed a slider (saved on release)
     Depth3DModelStamp depth3dModelStamp_{};
     Depth3DModelStamp depth3dFailedStamp_{};
     std::chrono::steady_clock::time_point depth3dLastModelCheck_{};

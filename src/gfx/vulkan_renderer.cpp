@@ -292,6 +292,14 @@ constexpr float kStripGapY = 0.024f;  // dock top -> strip bottom, and strip top
 // Where the filmstrip's cells are (panel y), when it shows, and how much room above the dock it needs.
 inline float stripCentreY() { return kBarY + kDockHalfH + kStripGapY + 0.5f * VulkanRenderer::kFilmstripCellH; }
 inline float stripRoomY() { return kStripGapY + VulkanRenderer::kFilmstripCellH + kStripGapY; }
+#ifdef PIXELVR_ENABLE_DEPTH3D
+// Test-only 3D tuning strip (PIXELVR_2D3D_TUNING=1): sits right above the dock, or stacks above the filmstrip.
+inline float depth3dTuningRoomY() { return kDepth3DTuningPanelH + kStripGapY; }
+inline Depth3DTuningLayout depth3dTuningLayout(bool stripOn) {
+    const float anchorBottom = kBarY + kDockHalfH + (stripOn ? stripRoomY() : kStripGapY);
+    return depth3dComputeTuningLayout(anchorBottom, kDockHalfW, kStripGapY);
+}
+#endif
 // A picture's turn buttons (screen overlay, model units: the screen is +-1.6 x +-0.9).
 constexpr float kTurnBtnR = 0.085f;
 constexpr float kTurnBtnY = -0.73f;     // lower corners, below the arrows' band (v 0.15 .. 0.85)
@@ -303,8 +311,16 @@ constexpr float kBarFill = 0.4f;           // the bar layer: the bar's share of 
 constexpr float kFilmstripReturnR = 0.030f;    // "back to the current one": a round button
 constexpr float kFilmstripReturnGap = 0.014f;  // (right of the strip)
 // The row above the dock that the return hint, a pill's tooltip and the plugin gauge use (their centre
-// 4 cm above the dock's top edge): one strip higher while the filmstrip shows, so no cell is covered.
-inline float dockOverlayY(bool stripOn) { return kBarY + kDockHalfH + 0.040f + (stripOn ? stripRoomY() : 0.0f); }
+// 4 cm above the dock's top edge): moves up for the filmstrip and/or test-only 3D tuning strip.
+inline float dockOverlayY(bool stripOn, bool tuningOn = false) {
+#ifdef PIXELVR_ENABLE_DEPTH3D
+    const float tuningRoom = tuningOn ? depth3dTuningRoomY() : 0.0f;
+#else
+    (void)tuningOn;
+    const float tuningRoom = 0.0f;
+#endif
+    return kBarY + kDockHalfH + 0.040f + (stripOn ? stripRoomY() : 0.0f) + tuningRoom;
+}
 constexpr float kScreenPillCx = -0.325f;  // the "Screen N" pill, left of the row's buttons
 inline bool is_screen_row_button(int b) {
     using Btn = VulkanRenderer::CtrlButton;
@@ -4002,6 +4018,11 @@ void VulkanRenderer::updatePointer() {
     filmstripReturnHover_ = false;
     pointerOnFilmstrip_ = false;
     filmstripPointerX_ = 0.0f;
+#ifdef PIXELVR_ENABLE_DEPTH3D
+    depth3dTuningHit_ = {};
+    depth3dTuningPtrValid_ = false;
+    depth3dTuningPtrX_ = 0.0f;
+#endif
     screenSkipSlot_ = -1;
     // (A single flat screen too: it can be dragged with the trigger.)
     const bool screensPointable = (multiScreenActive_ || anyWeb || projectionMode_ == ProjectionMode::Flat) && !hubOpen &&
@@ -4586,6 +4607,12 @@ void VulkanRenderer::updatePointer() {
             takeScreenHit();
             break;
         }
+#ifdef PIXELVR_ENABLE_DEPTH3D
+        if (depth3dTuningVisible_) {
+            depth3dTuningPtrValid_ = true;
+            depth3dTuningPtrX_ = hx;
+        }
+#endif
 
         // Draggable timeline track (top band of dock): a picture screen has none (a clip in the
         // slideshow with a known length has)
@@ -4678,6 +4705,21 @@ void VulkanRenderer::updatePointer() {
                 break;
             }
         }
+#ifdef PIXELVR_ENABLE_DEPTH3D
+        // Test-only 3D tuning strip above the dock (or stacked above the filmstrip when shown).
+        if (depth3dTuningVisible_) {
+            const bool stripOn = filmstrip_.active && !filmstrip_.items.empty();
+            const Depth3DTuningLayout tl = depth3dTuningLayout(stripOn);
+            const Depth3DTuningHit th = depth3dHitTestTuning(tl, hx, hyy);
+            if (th.onPanel) {
+                hitHere(world.x, world.y, world.z);
+                pointerButton_ = -1;
+                pointerOnDock_ = true;
+                depth3dTuningHit_ = th;
+                break;
+            }
+        }
+#endif
 
         // Catch the laser on the dock background plate so the beam never shoots to infinity
         const float dockBottom = kBarY - kDockHalfH -
@@ -5164,21 +5206,27 @@ void VulkanRenderer::renderLayersBefore(XrContext& xr, const XrView* views, uint
         // upward; nothing of the dock's window reaches below the dock and its screen row any more.
         const bool stripOn = filmstrip_.active && !filmstrip_.items.empty();
         const float stripRoom = stripOn ? stripRoomY() : 0.0f;
+#ifdef PIXELVR_ENABLE_DEPTH3D
+        const float tuningRoom = depth3dTuningVisible_ ? depth3dTuningRoomY() : 0.0f;
+#else
+        const float tuningRoom = 0.0f;
+#endif
+        const float stackRoom = stripRoom + tuningRoom;
         const float bottom = kBarY - kDockHalfH - rowExtra - kMargin;
         // The return-hint pill (top edge kBarY + kDockHalfH + 0.066) widens the window only while it shows.
         const bool hintOn = !dockHintText_.empty() && (dockHintLeft_ > 0.0f || dockHintAlpha_ > 0.0f);
         // A plugin gauge pill sits in the same row (or one row higher while the hint shows).
         const bool gaugeOn = pluginGaugeValue_ >= 0.0f || pluginGaugeAlpha_ > 0.0f;
-        float above = stripRoom + (hintOn ? 0.070f : 0.0f) + (gaugeOn ? (hintOn ? 0.062f : 0.070f) : 0.0f);
+        float above = stackRoom + (hintOn ? 0.070f : 0.0f) + (gaugeOn ? (hintOn ? 0.062f : 0.070f) : 0.0f);
         // A flank pill's / the time readout's tooltip: one row above the dock (over the hint and the
         // gauge). The window ended at the dock's top edge, so it showed as a cut-off sliver there.
         if (dockTipAbove()) {
             const float rows = (hintOn ? 1.0f : 0.0f) + (gaugeOn ? 1.0f : 0.0f);
-            above = std::max(above, stripRoom + 0.040f + 0.026f + 0.062f * rows);
+            above = std::max(above, stackRoom + 0.040f + 0.026f + 0.062f * rows);
         }
         // While the timeline is pointed at, the scrub bubble and its keyframe preview rise above the
-        // dock: one strip higher still when the filmstrip shows (the preview moves with it).
-        const float top = kBarY + (pointerOnTimeline_ ? std::max(0.40f + stripRoom, kDockHalfH + above)
+        // dock: one strip higher still when the filmstrip / tuning strip shows.
+        const float top = kBarY + (pointerOnTimeline_ ? std::max(0.40f + stackRoom, kDockHalfH + above)
                                                        : kDockHalfH + above) + kMargin;
         pass.cx = 0.0f;
         pass.cy = 0.5f * (bottom + top);
@@ -8741,7 +8789,12 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                 const float pvHalfH = pvHalfW * 9.0f / 16.0f;
                 const float pvX = std::clamp(rawScrubX, -trackHalfW + pvHalfW, trackHalfW - pvHalfW);
                 const bool stripOn = filmstrip_.active && !filmstrip_.items.empty();
-                const float pvY = bubbleY + bubbleHh + 0.012f + pvHalfH + (stripOn ? stripRoomY() : 0.0f);
+#ifdef PIXELVR_ENABLE_DEPTH3D
+                const float tuningRoom = depth3dTuningVisible_ ? depth3dTuningRoomY() : 0.0f;
+#else
+                const float tuningRoom = 0.0f;
+#endif
+                const float pvY = bubbleY + bubbleHh + 0.012f + pvHalfH + (stripOn ? stripRoomY() : 0.0f) + tuningRoom;
                 drawBox(vpPanel, pvX, pvY, pvHalfW + 0.006f, pvHalfH + 0.006f, glassControlT.data(), tok::kRadiusM,
                         tok::kBorderStrong, kGlassRim);
                 bindPipe(thumbPipeline_);
@@ -8810,7 +8863,12 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                 const float rowsBelow = (hintUp ? 1.0f : 0.0f) + (gaugeUp ? 1.0f : 0.0f);
                 dockTipX = std::clamp(rT.cx, -kDockHalfW + dockTipHw + 0.01f, kDockHalfW - dockTipHw - 0.01f);
                 const bool stripOn = filmstrip_.active && !filmstrip_.items.empty();
-                dockTipY = above ? dockOverlayY(stripOn) + 0.062f * rowsBelow : rT.cy + 0.075f;
+#ifdef PIXELVR_ENABLE_DEPTH3D
+                const bool tuningOn = depth3dTuningVisible_;
+#else
+                const bool tuningOn = false;
+#endif
+                dockTipY = above ? dockOverlayY(stripOn, tuningOn) + 0.062f * rowsBelow : rT.cy + 0.075f;
             }
             // The time readout is clickable: it lights up like a button under the laser.
             if (pointerOnTimeToggle_ && transportDuration_ > 0.0) {
@@ -8832,7 +8890,11 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
         // Return hint: a glass pill 1.4 cm above the dock's top edge (centre
         // kBarY + kDockHalfH + 0.040, half-height 0.026), same style as the scrub bubble.
         const float hintHh = 0.026f;
+#ifdef PIXELVR_ENABLE_DEPTH3D
+        const float hintY = dockOverlayY(filmstrip_.active && !filmstrip_.items.empty(), depth3dTuningVisible_);
+#else
         const float hintY = dockOverlayY(filmstrip_.active && !filmstrip_.items.empty());
+#endif
         const float hintHw = dockHintText_.empty()
                                  ? 0.0f
                                  : std::clamp(0.5f * measureString(tipSc, dockHintText_) + 0.034f, 0.14f, 0.62f);
@@ -9081,6 +9143,105 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
             }
         }
         }
+#ifdef PIXELVR_ENABLE_DEPTH3D
+        // ---------------------------------------------------------------------
+        // Test-only 3D tuning strip above the dock (only when PIXELVR_2D3D_TUNING=1).
+        // Stacks cleanly above the filmstrip when the filmstrip is visible.
+        // ---------------------------------------------------------------------
+        if (depth3dTuningVisible_) {
+            const bool stripOn = filmstrip_.active && !filmstrip_.items.empty();
+            const Depth3DTuningLayout tl = depth3dTuningLayout(stripOn);
+            flushText();
+            bindPipe(uiPipeline_);
+            drawGlow(vpPanel, tl.panel.cx, tl.panel.cy - 0.008f, tl.panel.hw, tl.panel.hh, 0.05f, dockShadow, 0.14f, true);
+            drawGlass(tl.panel.cx, tl.panel.cy, tl.panel.hw, tl.panel.hh, glassPanelT.data(),
+                      relM(tok::kRadiusL, tl.panel.hw, tl.panel.hh),
+                      relM(tok::kBorderStrong, tl.panel.hw, tl.panel.hh), kGlassRim);
+
+            for (int i = 0; i < kDepth3DSliderCount; ++i) {
+                const Depth3DSliderSpec& spec = depth3dSliderSpec(i);
+                const Depth3DTuningSliderGeom& g = tl.sliders[i];
+                const bool dragging = (depth3dTuningDragSlider_ == i);
+                const bool hovered = dragging || (depth3dTuningDragSlider_ < 0 && depth3dTuningHit_.slider == i);
+                if (hovered) {
+                    drawGlow(vpPanel, g.card.cx, g.card.cy, g.card.hw, g.card.hh, tok::kGlowSpread, hoverGlow);
+                }
+                drawBox(vpPanel, g.card.cx, g.card.cy, g.card.hw, g.card.hh,
+                        hovered ? glassCardHoverT.data() : glassCardT.data(), tok::kRadiusM,
+                        hovered ? tok::kBorderStrong : tok::kBorderRest,
+                        hovered ? btnBorderHover : kGlassRimFaint);
+
+                // Horizontal slider track + accent fill + discrete step ticks + knob
+                const float trackHalfW = 0.5f * (g.trackX1 - g.trackX0);
+                const float trackCx = 0.5f * (g.trackX0 + g.trackX1);
+                constexpr float kTrackHalfH = 0.0050f;
+                drawUiElement(vpPanel, trackCx, g.trackY, trackHalfW, kTrackHalfH,
+                              UiShape::RoundedBox, tok::kTrack.data(), 1.0f);
+
+                const int curStep = depth3dSliderStepForParams(depth3dTuningParams_, i);
+                const float frac = depth3dSliderFractionForStep(i, curStep);
+                const float knobX = g.trackX0 + (g.trackX1 - g.trackX0) * frac;
+                if (frac > 0.001f) {
+                    const float fillHw = 0.5f * (knobX - g.trackX0);
+                    drawUiElement(vpPanel, g.trackX0 + fillHw, g.trackY, fillHw, kTrackHalfH,
+                                  UiShape::RoundedBox, themeAccentCol, 1.0f);
+                }
+                for (int s = 0; s < spec.count; ++s) {
+                    const float sf = depth3dSliderFractionForStep(i, s);
+                    const float sx = g.trackX0 + (g.trackX1 - g.trackX0) * sf;
+                    const bool hovStep = hovered && !dragging && depth3dTuningHit_.step == s;
+                    const float dotR = hovStep ? 0.0055f : 0.0028f;
+                    const float dotCol[4] = {
+                        hovStep ? themeAccentCol[0] : 1.0f,
+                        hovStep ? themeAccentCol[1] : 1.0f,
+                        hovStep ? themeAccentCol[2] : 1.0f,
+                        hovStep ? 0.95f : (s <= curStep ? 0.65f : 0.30f)};
+                    drawUiElement(vpPanel, sx, g.trackY, dotR, dotR, UiShape::RoundedBox, dotCol, 1.0f);
+                }
+                const float knobHw = hovered ? 0.0115f : 0.0095f;
+                const float knobHh = hovered ? 0.0175f : 0.0150f;
+                drawBox(vpPanel, knobX, g.trackY, knobHw, knobHh, tok::kKnob.data(), tok::kRadiusPill,
+                        hovered ? tok::kBorderStrong : tok::kBorderRest,
+                        hovered ? btnBorderHover : kGlassRim);
+            }
+
+            // Right-hand Reset button
+            const bool resetHov = (depth3dTuningDragSlider_ < 0 && depth3dTuningHit_.onReset);
+            if (resetHov) {
+                drawGlow(vpPanel, tl.resetBtn.cx, tl.resetBtn.cy, tl.resetBtn.hw, tl.resetBtn.hh,
+                         tok::kGlowSpread, hoverGlow);
+            }
+            drawBox(vpPanel, tl.resetBtn.cx, tl.resetBtn.cy, tl.resetBtn.hw, tl.resetBtn.hh,
+                    resetHov ? glassCardHoverT.data() : glassControlT.data(), tok::kRadiusPill,
+                    resetHov ? tok::kBorderStrong : tok::kBorderRest,
+                    resetHov ? btnBorderHover : kGlassRim);
+
+            if (textReady_) {
+                for (int i = 0; i < kDepth3DSliderCount; ++i) {
+                    const Depth3DSliderSpec& spec = depth3dSliderSpec(i);
+                    const Depth3DTuningSliderGeom& g = tl.sliders[i];
+                    const bool hovered = (depth3dTuningDragSlider_ == i) ||
+                                         (depth3dTuningDragSlider_ < 0 && depth3dTuningHit_.slider == i);
+                    const std::string valStr = depth3dSliderFormatValue(depth3dTuningParams_, i);
+                    const float valW = std::min(0.20f, measureString(scBody, valStr));
+                    const float leftX = g.card.cx - g.card.hw + 0.022f;
+                    const float rightX = g.card.cx + g.card.hw - 0.022f;
+                    const float maxLabelW = std::max(0.10f, (rightX - leftX) - valW - 0.018f);
+                    drawFit(leftX, g.labelY, maxLabelW, scSecondary, hovered ? themeTextCol : textSecondaryCol,
+                            spec.label);
+                    withHeadingFont([&] {
+                        drawFit(rightX - valW, g.labelY, 0.20f, scBody, hovered ? accentTextCol : themeTextCol, valStr);
+                    });
+                }
+                withHeadingFont([&] {
+                    drawFitCentered(tl.resetBtn.cx, tl.badgeY, tl.resetBtn.hw * 2.0f, scCaption, accentTextCol,
+                                    "3D TUNE");
+                });
+                drawFitCentered(tl.resetBtn.cx, tl.resetBtn.cy, tl.resetBtn.hw * 1.80f, scBody, themeTextCol, "Reset");
+                flushText();
+            }
+        }
+#endif
     }
 
     // =========================================================================
@@ -16568,6 +16729,15 @@ float VulkanRenderer::volumeLevelAtPointer(bool drag) const {
     const float v = std::clamp((x - x0) / std::max(x1 - x0, 1e-4f), 0.0f, 1.0f);
     return std::round(v * 20.0f) / 20.0f;
 }
+
+#ifdef PIXELVR_ENABLE_DEPTH3D
+int VulkanRenderer::depth3dTuningDragStep(int sliderIdx) const {
+    if (!depth3dTuningVisible_ || !depth3dTuningPtrValid_) return -1;
+    const bool stripOn = filmstrip_.active && !filmstrip_.items.empty();
+    const Depth3DTuningLayout tl = depth3dTuningLayout(stripOn);
+    return ::pixelvr::depth3dTuningDragStep(tl, sliderIdx, depth3dTuningPtrX_);
+}
+#endif
 
 // Colour picker page: the control under the laser, and where the laser is on the panel (a dragged
 // square or hue strip follows it, also beside the control).

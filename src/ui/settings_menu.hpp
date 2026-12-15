@@ -459,6 +459,7 @@ public:
     void setDepth3dEnabled(bool on);
     Depth3DParams depth3dParams() const;
     void setDepth3dParams(const Depth3DParams& p);
+    bool setDepth3dSliderStep(int sliderIdx, int stepIdx, bool saveNow = true);
     void setDepth3dSessionOverrides(bool forceOn, float strengthOverride);
     void resetDepth3DDefaults();
     bool onResettableDepth3DRow() const;
