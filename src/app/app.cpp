@@ -1160,8 +1160,12 @@ void App::finishLoadMedia(int slot) {
             sc.queue.setCurrent(qPlan.current);
             sc.queue.updateTrackTags(qPlan.current, path, tags);
         } else if (qPlan.action == MusicOpenQueuePlan::Action::SetList) {
+            sc.queue.setRepeat(musicRepeatFromInt(settings_.musicRepeat()));
+            sc.queue.setShuffle(settings_.musicShuffle());
             sc.queue.set(qPlan.tracks, qPlan.current, &tags);
         } else {
+            sc.queue.setRepeat(musicRepeatFromInt(settings_.musicRepeat()));
+            sc.queue.setShuffle(settings_.musicShuffle());
             buildMusicQueue(slot, path, &tags);
         }
         const int curTrack = sc.queue.current();
@@ -2030,17 +2034,32 @@ void App::playQueueTrack(int slot, int index) {
 #endif
 }
 
+bool App::isMusicScreen(int slot) const {
+#ifdef PIXELVR_HAVE_MEDIA
+    if (slot < 0 || slot >= VulkanRenderer::kMaxVideoSlots) return false;
+    const ScreenState& sc = screens_[slot];
+    if (sc.web || sc.picture) return false;
+    if (sc.open && !sc.opening && !sc.openAbandoned && sc.engine.audioOnly()) return true;
+    return sc.musicScreen && !sc.queue.empty() &&
+           (sc.open || sc.opening || sc.openAbandoned || sc.musicNetworkPaused);
+#else
+    (void)slot;
+    return false;
+#endif
+}
+
 void App::musicPrevious(int slot) {
 #ifdef PIXELVR_HAVE_MEDIA
     ScreenState& sc = screens_[slot];
-    // Like any player: back to the start, unless just started.
-    const int prev = sc.queue.previous();
-    if (sc.musicNetworkPaused) {
-        if (prev >= 0) playQueueTrack(slot, prev);
-        return;
+    const bool opening = sc.opening || sc.openAbandoned;
+    const double pos = (opening || sc.musicNetworkPaused) ? 0.0 : sc.engine.position();
+    const MusicPreviousPlan plan =
+        planMusicPrevious(pos, sc.queue.current(), sc.queue.previous(), sc.musicNetworkPaused);
+    if (plan.action == MusicPreviousPlan::Action::PlayTrack) {
+        playQueueTrack(slot, plan.trackIndex);
+    } else if (plan.action == MusicPreviousPlan::Action::RestartTrack && !opening) {
+        sc.engine.seek(0.0);
     }
-    if (sc.engine.position() > 3.0 || prev < 0 || prev == sc.queue.current()) sc.engine.seek(0.0);
-    else playQueueTrack(slot, prev);
 #else
     (void)slot;
 #endif
@@ -2163,6 +2182,12 @@ bool App::stepVideo(int slot, int dir) {
         pictureStep(slot, dir);
         return true;
     }
+    if (isMusicScreen(slot)) {
+        if (dir < 0) musicPrevious(slot);
+        else musicNext(slot);
+        xr_.triggerHaptic(renderer_.pointerHand() == 0 ? 0 : 1, 0.02f, 0.0f, 0.4f);
+        return true;
+    }
     if (!sc.open || sc.opening || sc.web || sc.openAbandoned || sc.engine.audioOnly()) return false;
     // 360 / 180: only a Play Folder playlist steps (a single VR file's folder is not one to browse blind).
     if ((slot == selectedScreen_ ? settings_.projectionMode() != 0 : sc.projection != 0) && !sc.videoPlaylist) return false;
@@ -2212,6 +2237,7 @@ std::string App::bumperTapText(int dir) {
     }
     const ScreenState& sc = cur();
     if (sc.picture) return sc.open && sc.show.count() > 1 ? (dir < 0 ? "Previous Picture" : "Next Picture") : std::string();
+    if (isMusicScreen(selectedScreen_)) return dir < 0 ? "Previous Track" : "Next Track";
     if (!sc.open || sc.opening || sc.web || sc.openAbandoned || sc.engine.audioOnly()) return std::string();
     if (settings_.projectionMode() != 0 && !sc.videoPlaylist) return std::string();  // 360 / 180: a playlist only
     if (sc.webSuspended) {
@@ -2363,8 +2389,6 @@ void App::updateMusicView(int slot) {
     v.artist = !tags.artist.empty() ? tags.artist : playing.artist;
     v.album = tags.album;
     v.count = count;
-    v.shuffle = q.shuffle();
-    v.repeat = static_cast<int>(q.repeat());
     v.paused = audioHere ? sc.engine.paused() : (sc.musicNetworkPaused ? true : sc.musicHeldPaused);
     const double total = q.totalDuration();
     v.queueInfo = std::to_string(count) + (count == 1 ? " track" : " tracks");
@@ -2465,6 +2489,7 @@ void App::closeMedia(int slot) {
     sc.openMusicFolder = false;
     sc.openMusicList.clear();
     renderer_.setMusicView(slot, {});
+    if (slot == selectedScreen_) renderer_.setMusicDock({});
     sc.open = false;
     sc.path.clear();
     sc.folderVideos.clear();  // (no vault file names stay in memory)
@@ -3208,11 +3233,10 @@ void App::updateButtonLabels(std::chrono::steady_clock::time_point nowT, bool la
     st.recenterWorks = settings_.isOpen();
 #endif
     st.laserOnWeb = laserOnWeb;
-    st.mediaOpen = cur().open;
+    const bool musicNow = isMusicScreen(selectedScreen_);
+    st.mediaOpen = cur().open || musicNow;
     st.web = cur().open && cur().web;
-#ifdef PIXELVR_HAVE_MEDIA
-    st.music = cur().open && !cur().web && !cur().picture && cur().engine.audioOnly();
-#endif
+    st.music = musicNow;
     st.sphere = settings_.projectionMode() != 0;
     st.panShift = panShiftLatched_;  // 360 / 180: pan and tilt; flat video: size
     st.controlsVisible = cur().open && !hudDismissed_ && renderer_.controlBarVisible();
@@ -6664,38 +6688,20 @@ int App::run() {
                 // what makes the bumper a shift, and that is checked here.)
                 const bool blocked = stickOff || in.previousHeld || browser_.isOpen() ||
                                      settings_.isOpen() || downloadsWindow_ || actionMenu_.visible;
-                if (in.nextHeld) {
-                    if (!skipTapDown_) {
-                        skipTapDown_ = true;
-                        skipTapSpoiled_ = false;
-                    }
-                    if (blocked) skipTapSpoiled_ = true;
-                } else {
-                    if (in.next && !blocked && !(skipTapDown_ && skipTapSpoiled_)) {
-                        // The selected screen first, else any screen showing the pill.
-                        bool done = skipPart(selectedScreen_);
-                        for (int s = 0; s < VulkanRenderer::kMaxVideoSlots && !done; ++s) done = skipPart(s);
-                        // No skip pill: on to the next episode / the next video of the folder (flat video).
-                        if (!done && !textEntry_.active) done = stepVideo(selectedScreen_, 1);
-                        if (done) in.next = false;  // the skip took the tap (no Next track on a music screen too)
-                    }
-                    skipTapDown_ = false;
+                if (nextTapGate_.update(in.nextHeld, in.next, blocked)) {
+                    // The selected screen first, else any screen showing the pill.
+                    bool done = skipPart(selectedScreen_);
+                    for (int s = 0; s < VulkanRenderer::kMaxVideoSlots && !done; ++s) done = skipPart(s);
+                    // No skip pill: on to the next episode / track / video of the folder (flat).
+                    if (!done && !textEntry_.active) done = stepVideo(selectedScreen_, 1);
+                    if (done) in.next = false;  // the skip took the tap
                 }
-                // The left bumper's tap, by the same rules: the previous episode / video of the folder.
+                // The left bumper's tap, by the same rules: previous episode / track / video of the folder.
                 const bool prevBlocked = stickOff || in.nextHeld || browser_.isOpen() || settings_.isOpen() ||
                                          downloadsWindow_ || actionMenu_.visible || textEntry_.active;
-                if (in.previousHeld) {
-                    if (!prevTapDown_) {
-                        prevTapDown_ = true;
-                        prevTapSpoiled_ = false;
-                    }
-                    if (prevBlocked) prevTapSpoiled_ = true;
-                } else {
-                    if (in.previous && !prevBlocked && !(prevTapDown_ && prevTapSpoiled_) &&
-                        stepVideo(selectedScreen_, -1)) {
-                        in.previous = false;
-                    }
-                    prevTapDown_ = false;
+                if (prevTapGate_.update(in.previousHeld, in.previous, prevBlocked) &&
+                    stepVideo(selectedScreen_, -1)) {
+                    in.previous = false;
                 }
             }
             if (in.select) {
@@ -7225,44 +7231,22 @@ int App::run() {
             }
 
 #ifdef PIXELVR_HAVE_MEDIA
-            // Music view on a screen: buttons and queue rows; the stick scrolls
-            // the queue while pointing at it.
+            // Music view on a screen: queue rows are clickable, and the stick scrolls
+            // the queue while pointing at it (transport controls live on the dock).
             if (!hubShown && !actionMenu_.visible && !textEntry_.active && !screensUnlocked_ && movingScreen_ < 0) {
                 int ms = -1;
                 const int mh = renderer_.musicHover(ms);
-                const bool musicReady =
-                    ms >= 0 && !screens_[ms].picture && !screens_[ms].web &&
-                    ((screens_[ms].open && !screens_[ms].opening && !screens_[ms].openAbandoned &&
-                      screens_[ms].engine.audioOnly()) ||
-                     screens_[ms].musicNetworkPaused);
-                if (musicReady) {
+                if (isMusicScreen(ms)) {
                     ScreenState& sc = screens_[ms];
                     using VR = VulkanRenderer;
-                    if (in.select && mh != VR::kMusicNone && mh != VR::kMusicList) {
+                    if (in.select && mh >= 0 && mh < VR::kMusicList) {
                         if (ms != selectedScreen_) selectScreen(ms);
-                        if (mh == VR::kMusicShuffle) {
-                            sc.queue.setShuffle(!sc.queue.shuffle());
-                        } else if (mh == VR::kMusicRepeat) {
-                            sc.queue.cycleRepeat();
-                        } else if (mh == VR::kMusicPlay) {
-                            if (sc.musicNetworkPaused && !sc.queue.empty()) {
-                                sc.musicNetworkPaused = false;
-                                playQueueTrack(ms, sc.queue.current());
-                            } else {
-                                sc.engine.togglePause();
-                            }
-                        } else if (mh == VR::kMusicPrev) {
-                            musicPrevious(ms);
-                        } else if (mh == VR::kMusicNext) {
-                            musicNext(ms);
-                        } else if (mh >= 0) {
-                            playQueueTrack(ms, mh);  // a queue row
-                        }
+                        playQueueTrack(ms, mh);  // a queue row
                         xr_.triggerHaptic(renderer_.pointerHand() == 0 ? 0 : 1, 0.015f, 0.0f, 0.4f);
                         in.select = false;
                         in.togglePlay = false;
                     }
-                    if ((mh == VR::kMusicList || (mh >= 0 && mh < VR::kMusicShuffle)) && std::fabs(in.thumbstickY) > 0.3f) {
+                    if ((mh == VR::kMusicList || (mh >= 0 && mh < VR::kMusicList)) && std::fabs(in.thumbstickY) > 0.3f) {
                         musicScrollAccum_ += in.thumbstickY * dt * 9.0f;  // rows per second at full tilt
                         const int steps = static_cast<int>(musicScrollAccum_);
                         if (steps != 0) {
@@ -7434,7 +7418,25 @@ int App::run() {
                 const bool video = ls.open && !ls.opening && !ls.openAbandoned && !ls.web && !ls.picture &&
                                    !ls.engine.audioOnly();
                 const bool pic = ls.open && ls.picture;
+                const bool musicDockNow = isMusicScreen(selectedScreen_);
                 renderer_.setLoopPill(video || pic, pic ? settings_.slideshowGifLoop() : ls.loop);
+                VulkanRenderer::MusicDock md;
+#ifdef PIXELVR_HAVE_MEDIA
+                if (musicDockNow) {
+                    const MusicDockInfo info = describeMusicDock(true, ls.queue.shuffle(), ls.queue.repeat());
+                    md.active = info.active;
+                    md.repeatLit = info.repeatLit;
+                    md.shuffleLit = info.shuffleLit;
+                    md.middleRightVisible = info.middleRightVisible;
+                    md.repeatLabel = info.repeatLabel;
+                    md.repeatTip = info.repeatTip;
+                    md.seekBackTip = info.seekBackTip;
+                    md.seekFwdTip = info.seekFwdTip;
+                }
+#else
+                (void)musicDockNow;
+#endif
+                renderer_.setMusicDock(md);
             }
             renderer_.setSoftHighlights(settings_.softHighlights());
             updateStereoShift();
@@ -7718,16 +7720,13 @@ int App::run() {
             const bool skipFwdPressed = in.skipForward;
             const bool prevPressed = in.previous;
             const bool nextPressed = in.next;
-            bool musicActive = false;
-#ifdef PIXELVR_HAVE_MEDIA
-            musicActive = cur().open && !cur().web && !cur().picture && cur().engine.audioOnly();
-#endif
+            const bool musicActive = isMusicScreen(selectedScreen_);
             const bool quietRecenter = watching && settings_.silentRecenter();
             const bool quietSkip = watching && settings_.silentScrub();
-            // The bumper as a shift: 360 / 180 pans and tilts (never wakes the controls); flat video
-            // changes the screen's size (quiet when zoom / distance is set to stay quiet).
-            const bool quietBumper = watching && !musicActive &&
-                                     (sphereNow || (cur().open && !cur().web && settings_.silentZoom()));
+            // The bumper as a shift: 360 / 180 pans and tilts (never wakes the controls); flat video /
+            // music changes the screen's size (quiet when zoom / distance is set to stay quiet).
+            const bool quietBumper = watching &&
+                                     (sphereNow || ((cur().open || musicActive) && !cur().web && settings_.silentZoom()));
             const bool silentPlaybackAction = (quietRecenter && recenterPressed) ||
                                               (quietSkip && (skipBackPressed || skipFwdPressed)) ||
                                               (quietBumper && (prevPressed || nextPressed));
@@ -8562,7 +8561,9 @@ int App::run() {
                 if (!target && renderer_.settingsHeaderButtonHovered()) target = 11900;
                 if (!target && curSettingsHov >= 0) target = id(12, renderer_.settingsSegmentHovered());
                 if (!target) target = id(19, renderer_.colorPickerZone());
-                if (!target && musicSlot >= 0 && music >= 0) target = id(13 + musicSlot, music);
+                if (!target && musicSlot >= 0 && music >= 0 && music != VulkanRenderer::kMusicList) {
+                    target = id(13 + musicSlot, music);
+                }
                 static int lastTarget = 0;
                 if (target != lastTarget && target != 0) {
                     xr_.triggerHaptic(activeH, 0.008f, 0.0f, settings_.hoverHapticsStrength());
@@ -9783,7 +9784,7 @@ int App::run() {
                 renderer_.pointerButton() < 0 && !renderer_.pointerOnTimeline() && cur().open && !cur().web &&
                 settings_.projectionMode() == 0
 #ifdef PIXELVR_HAVE_MEDIA
-                && !clipEngineOpening(cur()) && !cur().engine.audioOnly()
+                && !clipEngineOpening(cur()) && !isMusicScreen(selectedScreen_)
 #endif
                 ) {
                 int hitSlot = -1;
@@ -9832,6 +9833,15 @@ int App::run() {
                         pictureCycleInterval();  // "Every 5 s": 3 -> 5 -> 10 -> 20 -> 3
                     } else if (cur().picture && cb == VulkanRenderer::CtrlButton::FormatToggle) {
                         // (2D Flat: the immersive 180 / 360 view of a picture is the next step)
+                    } else if (isMusicScreen(selectedScreen_) && cb == VulkanRenderer::CtrlButton::Recenter) {
+#ifdef PIXELVR_HAVE_MEDIA
+                        cur().queue.cycleRepeat();
+                        settings_.setMusicRepeat(static_cast<int>(cur().queue.repeat()));
+                        const MusicDockInfo md =
+                            describeMusicDock(true, cur().queue.shuffle(), cur().queue.repeat());
+                        renderer_.setScreenTitle(selectedScreen_, md.repeatLabel, 2.0f);
+                        updateMusicView(selectedScreen_);
+#endif
                     } else if (cb == VulkanRenderer::CtrlButton::Recenter) {
                         // On a video screen the free left pill is "Loop" (Recenter is the X button now).
                         ScreenState& ls = cur();
@@ -9848,6 +9858,12 @@ int App::run() {
                     else if ((cur().open || cur().musicNetworkPaused) &&
                              cb == VulkanRenderer::CtrlButton::PlayPause) {
                         curTogglePause();
+                    } else if (isMusicScreen(selectedScreen_) &&
+                               cb == VulkanRenderer::CtrlButton::SeekBack) {
+                        musicPrevious(selectedScreen_);
+                    } else if (isMusicScreen(selectedScreen_) &&
+                               cb == VulkanRenderer::CtrlButton::SeekFwd) {
+                        musicNext(selectedScreen_);
                     } else if (cur().open &&
                                cb == VulkanRenderer::CtrlButton::SeekBack) {
                         curSeekRelative(-10.0);
@@ -9861,6 +9877,14 @@ int App::run() {
                             openWebKeyboard(selectedScreen_, nullptr, in);
                             webHosts_[selectedScreen_].requestFocusReport();  // fill in the field, if any
                         }
+                    } else if (isMusicScreen(selectedScreen_) && cb == VulkanRenderer::CtrlButton::FormatToggle) {
+                        const bool on = !cur().queue.shuffle();
+                        cur().queue.setShuffle(on);
+                        settings_.setMusicShuffle(on);
+                        renderer_.setScreenTitle(selectedScreen_, on ? "Shuffle: On" : "Shuffle: Off", 2.0f);
+                        updateMusicView(selectedScreen_);
+                    } else if (isMusicScreen(selectedScreen_) && cb == VulkanRenderer::CtrlButton::AudioToggle) {
+                        // Hidden on music screens until stage 5.
                     } else if (cb == VulkanRenderer::CtrlButton::FormatToggle) {
                         openFormatMenu();
                     } else if (cb == VulkanRenderer::CtrlButton::AudioToggle) {
@@ -9981,11 +10005,11 @@ int App::run() {
                         in.thumbstickRY = 0.0f;
                     }
                 }
-                // Flat video: the bumper turns the stick's up / down from distance into size (music keeps
-                // its bumpers for the tracks, a web page its own keys).
-                const bool flatShiftOk = !sphereMode && cur().open && !cur().web
+                // Flat video / picture / music: the bumper turns the stick's up / down from distance into size
+                // (a web page keeps its own keys).
+                const bool flatShiftOk = !sphereMode && (cur().open || cur().musicNetworkPaused) && !cur().web
 #ifdef PIXELVR_HAVE_MEDIA
-                                         && !clipEngineOpening(cur()) && !cur().engine.audioOnly()
+                                         && !clipEngineOpening(cur())
 #endif
                     ;
                 const bool bumperHeldNow = (sphereMode || flatShiftOk) && (in.previousHeld || in.nextHeld);
@@ -10143,14 +10167,6 @@ int App::run() {
                         interacted = true;
                     }
                 }
-                // Previous / Next: the music view's track buttons (video: nothing yet).
-                if ((in.previous || in.next) && !cur().web && !cur().picture &&
-                    ((cur().open && !cur().opening && !cur().openAbandoned && cur().engine.audioOnly()) ||
-                     cur().musicNetworkPaused)) {
-                    if (in.previous) musicPrevious(selectedScreen_);
-                    else musicNext(selectedScreen_);
-                    interacted = true;
-                }
                 // Actions with no default binding (SteamVR chords / long presses):
                 // each runs what its dock button or menu entry does.
                 if (in.mute) {
@@ -10181,7 +10197,7 @@ int App::run() {
                     cycleAudioTrack();
                     interacted = true;
                 }
-                if (in.format3d && cur().open && !cur().web && !cur().picture) {
+                if (in.format3d && cur().open && !cur().web && !cur().picture && !isMusicScreen(selectedScreen_)) {
                     openFormatMenu();
                     interacted = true;
                 }
@@ -10403,6 +10419,15 @@ int App::run() {
                     aEnabled = true;
                     fTip = "Page fullscreen (F11)";
                     aTip = "Type into the page";
+                }
+                if (isMusicScreen(selectedScreen_)) {  // music screens: Shuffle pill top right, middle hidden
+                    const MusicDockInfo md =
+                        describeMusicDock(true, cur().queue.shuffle(), cur().queue.repeat());
+                    fLabel = md.shuffleLabel;
+                    aLabel.clear();
+                    aEnabled = md.middleRightVisible;
+                    fTip = "";
+                    aTip = "";
                 }
                 renderer_.setHudLabels(fLabel, aLabel, sLabel, !cur().picture, aEnabled);
                 renderer_.setHudTips(fTip, aTip, sTip);

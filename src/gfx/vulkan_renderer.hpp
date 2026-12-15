@@ -282,9 +282,9 @@ public:
         volumeMuted_ = muted;
     }
 
-    // Music view, drawn on a screen that plays an audio file: track info and
-    // buttons beside the cover (part of the video frame), the queue on the
-    // right. Rows hold only the visible window of the queue.
+    // Music view, drawn on a screen that plays an audio file: track info beside
+    // the cover (part of the video frame), and the queue on the right (controls live on the dock).
+    // Rows hold only the visible window of the queue.
     struct MusicView {
         bool active = false;
         std::string title;
@@ -300,14 +300,11 @@ public:
         std::vector<Row> rows;
         int first = 0;   // queue index of rows[0]
         int count = 0;   // whole queue
-        bool shuffle = false;
-        int repeat = 0;  // 0 off, 1 all, 2 one
         bool paused = false;
     };
     static constexpr int kMusicRows = 9;  // (taller rows for readable text: one fewer)
     // musicHover() ids besides queue indices (0..count-1).
-    enum MusicHit { kMusicNone = -1, kMusicShuffle = 100000, kMusicPrev, kMusicPlay, kMusicNext, kMusicRepeat,
-                    kMusicList };
+    enum MusicHit { kMusicNone = -1, kMusicList = 100000 };
     void setMusicView(int slot, const MusicView& view) {
         if (slot >= 0 && slot < kMaxVideoSlots) musicViews_[slot] = view;
     }
@@ -413,6 +410,20 @@ public:
         bool timeline = false;
     };
     void setPictureDock(const PictureDock& d);
+    // The dock for a music screen: SeekBack/SeekFwd become Previous/Next track,
+    // Recenter becomes Repeat (Off/All/One), FormatToggle becomes Shuffle, and
+    // AudioToggle is hidden until stage 5's Minimize pill.
+    struct MusicDock {
+        bool active = false;
+        bool repeatLit = false;
+        bool shuffleLit = false;
+        bool middleRightVisible = false;
+        std::string repeatLabel;
+        std::string repeatTip;
+        std::string seekBackTip;
+        std::string seekFwdTip;
+    };
+    void setMusicDock(const MusicDock& d);
     // The free left pill (where Recenter was) on a video screen's dock: "Loop: Off" / "Loop: On".
     // `available` false hides it (no video, a web page, music, a picture screen).
     void setLoopPill(bool available, bool on);
@@ -1828,6 +1839,7 @@ private:
     bool pictureSlots_[kMaxVideoSlots] = {};
     float screenProgress_[kMaxVideoSlots] = {-1.0f, -1.0f, -1.0f};  // (setScreenProgress)  // (also set in webSlots_: they share the texture path)
     PictureDock pictureDock_;
+    MusicDock musicDock_;
     bool loopPillOn_ = false;           // the video screen's Loop is on (setLoopPill)
     Filmstrip filmstrip_;
     CardThumbnail stripThumbs_[kStripThumbSlots];

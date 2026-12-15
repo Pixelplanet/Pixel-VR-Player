@@ -1,5 +1,6 @@
 #include "gfx/vulkan_renderer.hpp"
 
+#include "app/music_queue.hpp"
 #include "media/cover_art.hpp"
 
 #include "gfx/gltf_mesh.hpp"
@@ -316,6 +317,8 @@ inline bool is_screen_row_button(int b) {
 // the slideshow's GIFs & Clips "Play Once / Loop" (the picture's turn buttons are on the screen itself).
 static bool g_pictureDockPills = false;
 static bool g_loopPill = false;
+static bool g_musicDock = false;
+static bool g_musicMiddleRight = false;
 
 inline CtrlButtonRect get_ctrl_button_rect(int b) {
     using Btn = VulkanRenderer::CtrlButton;
@@ -329,14 +332,16 @@ inline CtrlButtonRect get_ctrl_button_rect(int b) {
 
         // Left flank pills: HUB, RECENTER, VOLUME (rows match the right flank)
         case Btn::Files:        return {-0.62f, kBarY + 0.040f, 0.185f, tok::kCtlM};
-        case Btn::Recenter:     // removed (X recenters); the place is the Loop pill (video or slideshow)
-            return {-0.62f, kBarY - 0.044f, (g_pictureDockPills || g_loopPill) ? 0.185f : 0.0f,
-                    (g_pictureDockPills || g_loopPill) ? tok::kCtlM : 0.0f};
+        case Btn::Recenter:     // removed (X recenters); the place is Loop (video/slideshow) or Repeat (music)
+            return {-0.62f, kBarY - 0.044f, (g_pictureDockPills || g_loopPill || g_musicDock) ? 0.185f : 0.0f,
+                    (g_pictureDockPills || g_loopPill || g_musicDock) ? tok::kCtlM : 0.0f};
         case Btn::Volume:       return {-0.62f, kBarY - 0.128f, 0.185f, tok::kCtlM};
 
-        // Right flank pills: Projection/Format, Audio, Screen
+        // Right flank pills: Projection/Format (or Shuffle on music), Audio (hidden on music for now), Screen
         case Btn::FormatToggle: return { 0.62f, kBarY + 0.040f, 0.210f, tok::kCtlM};
-        case Btn::AudioToggle:  return { 0.62f, kBarY - 0.044f, 0.210f, tok::kCtlM};
+        case Btn::AudioToggle:
+            return { 0.62f, kBarY - 0.044f, (g_musicDock && !g_musicMiddleRight) ? 0.0f : 0.210f,
+                     (g_musicDock && !g_musicMiddleRight) ? 0.0f : tok::kCtlM};
         case Btn::ScreenToggle: return { 0.62f, kBarY - 0.128f, 0.210f, tok::kCtlM};
 
         // Multi-screen row (below the main controls, only while shown)
@@ -919,18 +924,14 @@ inline const std::vector<KbKey>& keyboardKeys() {
 // Music view on a screen (model units: x -1.6..1.6, y -0.9..0.9). The cover is
 // part of the video frame (music::kCover*); this is everything drawn on top.
 namespace musicui {
-constexpr float kInfoCx = -0.80f;
-constexpr float kTitleY = -0.35f, kArtistY = -0.45f, kAlbumY = -0.545f;
-constexpr float kButtonsY = -0.71f;
-constexpr float kButtonX[5] = {-1.22f, -1.01f, -0.80f, -0.59f, -0.38f};  // shuffle, prev, play, next, repeat
-constexpr float kButtonR = 0.062f, kPlayR = 0.085f;
-constexpr UiRect kPanel{0.73f, 0.0f, 0.79f, 0.82f};
-constexpr float kHeaderY = 0.705f;
-constexpr float kRowsTop = 0.62f, kRowH = 0.150f;  // (kMusicRows of them: text near subtitle size)
-inline UiRect row(int i) { return {kPanel.cx, kRowsTop - kRowH * (static_cast<float>(i) + 0.5f), kPanel.hw - 0.04f, kRowH * 0.5f - 0.006f}; }
-inline UiRect button(int i) {
-    const float r = (i == 2) ? kPlayR : kButtonR;
-    return {kButtonX[i], kButtonsY, r, r};
+constexpr float kInfoCx = MusicViewLayout::kInfoCx;
+constexpr UiRect kPanel{MusicViewLayout::kPanelCx, MusicViewLayout::kPanelCy,
+                        MusicViewLayout::kPanelHw, MusicViewLayout::kPanelHh};
+constexpr float kHeaderY = MusicViewLayout::kHeaderY;
+constexpr float kRowsTop = MusicViewLayout::kRowsTop, kRowH = MusicViewLayout::kRowH;
+inline UiRect row(int i) {
+    return {kPanel.cx, kRowsTop - kRowH * (static_cast<float>(i) + 0.5f), kPanel.hw - 0.04f,
+            MusicViewLayout::kRowHalfH};
 }
 }  // namespace musicui
 
@@ -2994,6 +2995,12 @@ void VulkanRenderer::setPictureDock(const PictureDock& d) {
     g_pictureDockPills = d.active;
 }
 
+void VulkanRenderer::setMusicDock(const MusicDock& d) {
+    musicDock_ = d;
+    g_musicDock = d.active;
+    g_musicMiddleRight = d.active && d.middleRightVisible;
+}
+
 void VulkanRenderer::setFilmstrip(const Filmstrip& f) {
     filmstrip_ = f;
     if (filmstrip_.items.size() > static_cast<std::size_t>(kFilmstripMaxItems)) {
@@ -4553,9 +4560,6 @@ void VulkanRenderer::updatePointer() {
                 const float mx = (screenHitU - 0.5f) * 3.2f;
                 const float my = (0.5f - screenHitV) * 1.8f;
                 musicHoverSlot_ = screenHitSlot;
-                for (int i = 0; i < 5; ++i) {
-                    if (hub::musicui::button(i).contains(mx, my, 0.03f)) musicHoverId_ = kMusicShuffle + i;
-                }
                 if (hub::musicui::kPanel.contains(mx, my)) {
                     musicHoverId_ = kMusicList;
                     const int rows = std::min<int>(kMusicRows, static_cast<int>(mv.rows.size()));
@@ -7685,7 +7689,6 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
     // The accent where it colours text or thin icons (a dark accent is brightened for those).
     const auto accentTextC = tok::accentText(themeAccentCol);
     const float* accentTextCol = accentTextC.data();
-    const float accentRimCol[4] = {themeAccentCol[0], themeAccentCol[1], themeAccentCol[2], 1.0f};
     // A picked accent close to a meaning colour: that meaning's elements add a strong rim / their mark.
     const bool accentLikeDanger = tok::collides(themeAccentCol, tok::kDanger);
     const bool accentLikeSuccess = tok::collides(themeAccentCol, tok::kSuccess);
@@ -8097,13 +8100,11 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                     const bool hovHere = hovSlot == slot;
                     const float panelBg[4] = {0.025f, 0.03f, 0.05f, 0.62f};
                     // The shared states: the track playing = selected (accent tint), the row under the
-                    // laser = lighter fill; the buttons as on the dock (focus look under the laser).
+                    // laser = lighter fill.
                     const auto rowCurC = tok::accentTint(themeAccentCol, false);
                     const float* rowCur = rowCurC.data();
                     const float* rowHov = kGlassVeil;
-                    const float* btnHov = kGlassCardHover;
                     const float* dim = textSecondaryCol;
-                    const float* off = textDisabledCol;
                     drawUiElement(mvpUi, hub::musicui::kPanel.cx, hub::musicui::kPanel.cy, hub::musicui::kPanel.hw, hub::musicui::kPanel.hh,
                                   UiShape::RoundedBox, panelBg, 0.05f, 0.004f, kGlassRimFaint);
                     const int rows = std::min<int>(kMusicRows, static_cast<int>(mv.rows.size()));
@@ -8126,81 +8127,49 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                                       hub::musicui::kRowsTop - 0.5f * trackH, 0.005f, 0.5f * trackH, mv.first, kMusicRows,
                                       mv.count);
                     }
-                    // Buttons: shuffle, previous, play/pause, next, repeat.
-                    for (int i = 0; i < 5; ++i) {
-                        const UiRect b = hub::musicui::button(i);
-                        const bool h = hovHere && hov == kMusicShuffle + i;
-                        // One family with the dock: Play filled with the accent and a dark icon, the
-                        // others glass with a faint rim.
-                        if (i == 2) {
-                            const float heroBg[4] = {themeAccentCol[0] * tok::kPrimaryRest, themeAccentCol[1] * tok::kPrimaryRest,
-                                                     themeAccentCol[2] * tok::kPrimaryRest, 0.98f};
-                            const float heroRim[4] = {1.0f, 1.0f, 1.0f, 0.35f};
-                            drawUiElement(mvpUi, b.cx, b.cy, b.hw, b.hh, UiShape::RoundedBox, h ? themeAccentCol : heroBg,
-                                          1.0f, 0.03f, heroRim);
-                        } else {
-                            drawUiElement(mvpUi, b.cx, b.cy, b.hw, b.hh, UiShape::RoundedBox, h ? btnHov : kGlassControl,
-                                          1.0f, h ? 0.045f : 0.03f, h ? accentRimCol : kGlassRimFaint);
-                        }
-                        const bool lit = (i == 0 && mv.shuffle) || (i == 4 && mv.repeat != 0);
-                        const auto heroIcon = tok::labelOnAccent(themeAccentCol);  // readable on any accent
-                        const float* col = (i == 0 || i == 4) ? (lit ? accentTextCol : off)
-                                         : (i == 2)           ? heroIcon.data()
-                                                              : themeTextCol;
-                        const float k = (i == 2) ? 0.42f : 0.48f;
-                        UiShape icon = UiShape::Shuffle;
-                        if (i == 1) icon = UiShape::SkipBack;
-                        else if (i == 2) icon = mv.paused ? UiShape::Play : UiShape::Pause;
-                        else if (i == 3) icon = UiShape::SkipFwd;
-                        else if (i == 4) icon = UiShape::Repeat;
-                        drawUiElement(mvpUi, b.cx, b.cy, b.hw * k, b.hh * k, icon, col);
-                    }
-                    // Text.
+                    // Text, scaled by uiTextScale_ and clamped to its cover column / queue panel.
                     const Mat4* prevVp = curTextVp;
                     const float prevBend = curTextBend;
                     curTextVp = &mvpUi;
                     curTextBend = screenBend[slot];
-                    const float lh = fontAtlas_.lineHeight;
-                    const float infoW = 2.0f * music::kCoverHalf + 0.10f;
-                    // The shared text scale at twice the size (screen units; near the subtitles' 0.088:
-                    // readable from the couch and on a wall of screens).
-                    constexpr float kMusicK = 2.0f;
-                    const float mTitle = kMusicK * tok::kTextTitle / lh, mLarge = kMusicK * tok::kTextLarge / lh,
-                                mBody = kMusicK * tok::kTextBody / lh, mSecondary = kMusicK * tok::kTextSecondary / lh,
-                                mCaption = kMusicK * tok::kTextCaption / lh;
+                    const float lh = fontAtlas_.lineHeight > 0.0f ? fontAtlas_.lineHeight : 1.0f;
+                    const MusicViewLayout ml = computeMusicViewLayout(tScale);
                     withHeadingFont([&] {
-                        drawFitCentered(hub::musicui::kInfoCx, hub::musicui::kTitleY, infoW, mTitle, themeTextCol,
+                        drawFitCentered(ml.infoCx, ml.infoTitleY, ml.infoMaxW, ml.infoTitleH / lh, themeTextCol,
                                         mv.title);
-                        drawFit(hub::musicui::kPanel.cx - hub::musicui::kPanel.hw + 0.06f, hub::musicui::kHeaderY, 0.6f, mBody,
-                                themeTextCol, "Queue");
+                        drawFit(hub::musicui::kPanel.cx - hub::musicui::kPanel.hw + 0.06f, ml.headerY,
+                                ml.headerTitleMaxW, ml.headerTitleH / lh, themeTextCol, "Queue");
                     });
-                    drawFitCentered(hub::musicui::kInfoCx, hub::musicui::kArtistY, infoW, mLarge, themeTextCol, mv.artist);
-                    drawFitCentered(hub::musicui::kInfoCx, hub::musicui::kAlbumY, infoW, mBody, dim, mv.album);
+                    drawFitCentered(ml.infoCx, ml.infoArtistY, ml.infoMaxW, ml.infoArtistH / lh, themeTextCol,
+                                    mv.artist);
+                    drawFitCentered(ml.infoCx, mv.artist.empty() ? ml.infoArtistY : ml.infoAlbumY, ml.infoMaxW,
+                                    ml.infoAlbumH / lh, dim, mv.album);
                     {
-                        const float sc = mSecondary;
-                        const float w = measureString(sc, mv.queueInfo);
-                        drawFit(hub::musicui::kPanel.cx + hub::musicui::kPanel.hw - 0.06f - w, hub::musicui::kHeaderY, 0.9f, sc, dim,
-                                mv.queueInfo);
-                    }
-                    if (mv.repeat == 2) {  // "1" on the repeat button: repeat this track
-                        const UiRect b = hub::musicui::button(4);
-                        drawFitCentered(b.cx + 0.040f, b.cy + 0.040f, 0.05f, mCaption, accentTextCol, "1");
+                        const float sc = ml.headerInfoH / lh;
+                        const float w = std::min(ml.headerInfoMaxW, measureString(sc, mv.queueInfo));
+                        drawFit(hub::musicui::kPanel.cx + hub::musicui::kPanel.hw - 0.06f - w, ml.headerY,
+                                ml.headerInfoMaxW, sc, dim, mv.queueInfo);
                     }
                     for (int i = 0; i < rows; ++i) {
                         const UiRect r = hub::musicui::row(i);
                         const MusicView::Row& row = mv.rows[static_cast<size_t>(i)];
                         const float left = r.cx - r.hw + 0.11f;
                         if (!row.current) {
-                            drawFitCentered(r.cx - r.hw + 0.055f, r.cy, 0.08f, mCaption, dim,
+                            drawFitCentered(r.cx - r.hw + 0.055f, r.cy, 0.08f, ml.rowNumH / lh, dim,
                                             std::to_string(mv.first + i + 1));
                         }
-                        const float durSc = mSecondary;
-                        const float durW = measureString(durSc, row.duration);
-                        const float maxW = 2.0f * r.hw - 0.16f - durW - 0.05f;
-                        drawFit(left, r.cy + (row.artist.empty() ? 0.0f : 0.026f), maxW, mBody,
-                                row.current ? accentTextCol : themeTextCol, row.title);
-                        if (!row.artist.empty()) drawFit(left, r.cy - 0.036f, maxW, mCaption, dim, row.artist);
-                        drawFit(r.cx + r.hw - 0.03f - durW, r.cy, durW + 0.01f, durSc, dim, row.duration);
+                        const float durSc = ml.rowDurH / lh;
+                        const float durW = std::min(ml.rowMaxDurW, measureString(durSc, row.duration));
+                        const float maxW = std::max(0.20f, 2.0f * r.hw - 0.11f - 0.035f - durW - 0.04f);
+                        if (row.artist.empty()) {
+                            drawFit(left, r.cy, maxW, ml.rowSingleTitleH / lh,
+                                    row.current ? accentTextCol : themeTextCol, row.title);
+                        } else {
+                            drawFit(left, r.cy + ml.rowTitleOffY, maxW, ml.rowTitleH / lh,
+                                    row.current ? accentTextCol : themeTextCol, row.title);
+                            drawFit(left, r.cy + ml.rowArtistOffY, maxW, ml.rowArtistH / lh, dim, row.artist);
+                        }
+                        drawFit(r.cx + r.hw - 0.035f - durW, r.cy, ml.rowMaxDurW, durSc, dim, row.duration);
                     }
                     flushText();
                     curTextVp = prevVp;
@@ -8441,22 +8410,27 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
             } else if (cb == CtrlButton::FormatToggle || cb == CtrlButton::AudioToggle || cb == CtrlButton::ScreenToggle) {
                 const bool enabled = (cb == CtrlButton::FormatToggle) ? hudFormatEnabled_ :
                                      (cb == CtrlButton::AudioToggle)  ? hudAudioEnabled_ : true;
+                const bool toggleLit = musicDock_.active && cb == CtrlButton::FormatToggle && musicDock_.shuffleLit;
                 const float disabledBg[4] = {0.05f, 0.06f, 0.09f, 0.45f};
                 if (hovered && enabled) {
                     drawGlow(vpPanel, r.cx, r.cy, r.hw, r.hh, tok::kGlowSpread, hoverGlow);
                 }
                 drawBox(vpPanel, r.cx, r.cy, r.hw, r.hh, enabled ? bg : disabledBg, tok::kRadiusPill,
-                        enabled ? borderM : tok::kBorderRest, enabled ? border : kGlassRimFaint);
+                        !enabled ? tok::kBorderRest : (toggleLit ? tok::kBorderStrong : borderM),
+                        !enabled ? kGlassRimFaint : (toggleLit ? btnBorderHover : border));
             } else if (cb == CtrlButton::Files || cb == CtrlButton::Recenter || cb == CtrlButton::Volume) {
                 if (hovered) {
                     drawGlow(vpPanel, r.cx, r.cy, r.hw, r.hh, tok::kGlowSpread, hoverGlow);
                 }
-                // Loop on: an accent rim, so it reads at a glance that the video will repeat.
-                const bool loopLit = cb == CtrlButton::Recenter && loopPillOn_;
+                // Loop / Repeat on: an accent rim, so it reads at a glance.
+                const bool loopLit =
+                    cb == CtrlButton::Recenter && (musicDock_.active ? musicDock_.repeatLit : loopPillOn_);
                 drawBox(vpPanel, r.cx, r.cy, r.hw, r.hh, bg, tok::kRadiusPill, loopLit ? tok::kBorderStrong : borderM,
                         loopLit ? btnBorderHover : border);
                 const bool picPill = false;  // (a picture screen's pills are Loop and the volume, as a video's)
-                UiShape iconShape = (cb == CtrlButton::Recenter) ? UiShape::Recenter : UiShape::Files;
+                UiShape iconShape = (cb == CtrlButton::Recenter)
+                                        ? (musicDock_.active ? UiShape::Repeat : UiShape::Recenter)
+                                        : UiShape::Files;
                 if (cb == CtrlButton::Volume && !picPill) {
                     iconShape = volumeMuted_ ? UiShape::SpeakerMuted : UiShape::Speaker;
                     // Level bar on the right half of the pill.
@@ -8493,8 +8467,9 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                 }
                 drawBox(vpPanel, r.cx, r.cy, r.hw, r.hh, bg, tok::kRadiusPill, borderM, border);
                 UiShape iconShape = UiShape::RoundedBox;
-                if (cb == CtrlButton::SeekBack) iconShape = pictureDock_.active ? UiShape::SkipBack : UiShape::SeekBack;
-                else if (cb == CtrlButton::SeekFwd) iconShape = pictureDock_.active ? UiShape::SkipFwd : UiShape::SeekFwd;
+                const bool skipIcons = pictureDock_.active || musicDock_.active;
+                if (cb == CtrlButton::SeekBack) iconShape = skipIcons ? UiShape::SkipBack : UiShape::SeekBack;
+                else if (cb == CtrlButton::SeekFwd) iconShape = skipIcons ? UiShape::SkipFwd : UiShape::SeekFwd;
                 else if (cb == CtrlButton::Stop) iconShape = UiShape::Stop;
                 else if (cb == CtrlButton::HideHud) iconShape = UiShape::HideDock;  // not Close's X
                 else if (cb == CtrlButton::ScreenAudioFollow) iconShape = UiShape::AudioFollow;
@@ -8506,7 +8481,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                 // One icon size on every round button of both rows (it grows with the button's hover).
                 const float iconK = tok::kIconL / get_ctrl_button_rect(b).hh;
                 // The seek buttons carry their step ("10") under the icon: the icon moves up a little.
-                if ((cb == CtrlButton::SeekBack || cb == CtrlButton::SeekFwd) && !pictureDock_.active) r.cy += 0.009f;
+                if ((cb == CtrlButton::SeekBack || cb == CtrlButton::SeekFwd) && !skipIcons) r.cy += 0.009f;
                 const float* iconCol = (cb == CtrlButton::ScreenAudioFollow && audioFollow_) ? accentTextCol
                                      : (cb == CtrlButton::ScreenAudioFollow) ? textDisabledCol
                                      : (cb == CtrlButton::ScreenLock && screensUnlocked_) ? accentTextCol
@@ -8890,9 +8865,15 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                     drawFit(innerL, trackY, 0.12f, pillSc, textSecondaryCol, pictureDock_.counter);
                 }
             }
-            if (g_loopPill) {
+            if (g_loopPill || g_musicDock) {
                 const CtrlButtonRect rL = get_ctrl_button_rect(static_cast<int>(CtrlButton::Recenter));
-                drawFitCentered(rL.cx, rL.cy, rL.hw * 1.7f, pillSc, themeTextCol, loopPillOn_ ? "Loop: On" : "Loop: Off");
+                if (musicDock_.active) {
+                    drawFitCentered(rL.cx + 0.012f, rL.cy, rL.hw * 1.55f, pillSc, themeTextCol,
+                                    musicDock_.repeatLabel);
+                } else {
+                    drawFitCentered(rL.cx, rL.cy, rL.hw * 1.7f, pillSc, themeTextCol,
+                                    loopPillOn_ ? "Loop: On" : "Loop: Off");
+                }
             }
             // Left flank pills: HUB and RECENTER
             const CtrlButtonRect rHub = get_ctrl_button_rect(static_cast<int>(CtrlButton::Files));
@@ -8906,8 +8887,10 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                             hudFormatEnabled_ ? themeTextCol : pillDisabledCol, hudFormat_);
 
             const CtrlButtonRect rA = get_ctrl_button_rect(static_cast<int>(CtrlButton::AudioToggle));
-            drawFitCentered(rA.cx, rA.cy, rA.hw * 1.88f, pillSc,
-                            hudAudioEnabled_ ? themeTextCol : pillDisabledCol, hudAudio_);
+            if (rA.hw > 0.0f) {
+                drawFitCentered(rA.cx, rA.cy, rA.hw * 1.88f, pillSc,
+                                hudAudioEnabled_ ? themeTextCol : pillDisabledCol, hudAudio_);
+            }
 
             const CtrlButtonRect rS = get_ctrl_button_rect(static_cast<int>(CtrlButton::ScreenToggle));
             drawFitCentered(rS.cx, rS.cy, rS.hw * 1.88f, pillSc, themeTextCol, hudScreen_);
@@ -8929,7 +8912,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                 drawFitCentered(dockTipX, dockTipY, 2.0f * dockTipHw - 0.012f, scSecondary, themeTextCol, dockTip);
             }
             // The seek buttons' step, under their icon.
-            if (!picDock) withHeadingFont([&] {
+            if (!picDock && !musicDock_.active) withHeadingFont([&] {
                 for (const CtrlButton sb : {CtrlButton::SeekBack, CtrlButton::SeekFwd}) {
                     const CtrlButtonRect rk = get_ctrl_button_rect(static_cast<int>(sb));
                     drawFitCentered(rk.cx, rk.cy - 0.026f, 0.05f, scCaption, themeTextCol, "10");
@@ -15807,6 +15790,17 @@ void VulkanRenderer::updateVideoTexture(int width, int height, const uint8_t* y,
 }
 
 std::string VulkanRenderer::dockTooltip(int button) const {
+    if (musicDock_.active) {
+        switch (static_cast<CtrlButton>(button)) {
+            case CtrlButton::SeekBack: return musicDock_.seekBackTip;
+            case CtrlButton::SeekFwd: return musicDock_.seekFwdTip;
+            case CtrlButton::Recenter: return musicDock_.repeatTip;
+            case CtrlButton::Stop: return "Stop";
+            case CtrlButton::HideHud: return "Hide UI";
+            case CtrlButton::Volume: break;  // falls through to volume tooltip below
+            default: return std::string();
+        }
+    }
     if (pictureDock_.active) {
         switch (static_cast<CtrlButton>(button)) {
             case CtrlButton::SeekBack: return "Previous picture";

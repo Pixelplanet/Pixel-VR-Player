@@ -499,8 +499,9 @@ private:
     void closeHub();                // hub, its menus, dialogs and the keyboard
     void cycleHubTab(int dir);      // Previous / Next: the rail's main tabs, wrapping
     void selectNextScreen(int dir); // Next / Previous Screen (multi-screen)
-    void musicPrevious(int slot);   // the music view's prev / next buttons
+    void musicPrevious(int slot);   // previous track / restart track (< 3 s vs > 3 s)
     void musicNext(int slot);
+    bool isMusicScreen(int slot) const;
     void cycleAudioTrack();         // the dock's Audio button
     void openFormatMenu();          // the dock's Format button (page 5)
     // The dock's Audio button: a list of the file's audio tracks (and video tracks when it has
@@ -988,13 +989,10 @@ private:
     void loadMedia(const std::string& path, int slot = -1, bool fromQueue = false);
     void cancelPendingOpen(int slot, bool wait = false);  // wait: join even a stuck open (exit only)
     bool startingDeferredLoad_ = false;  // the UI part of loadMedia already ran when it was requested
-    // Skip Intro / Credits with a TAP on the right bumper: counted on release, and only when the
-    // bumper was not used as a shift meanwhile (held long, a stick moved, the other bumper held).
-    bool skipTapDown_ = false;
-    bool skipTapSpoiled_ = false;
-    // The left bumper's tap, by the same rules (previous episode / previous video of the folder).
-    bool prevTapDown_ = false;
-    bool prevTapSpoiled_ = false;
+    // Tap-vs-hold gates for the bumpers: counted on release, and only when the bumper was not
+    // used as a shift meanwhile (held long, a stick moved, the other bumper held, or a menu open).
+    BumperTapGate nextTapGate_;
+    BumperTapGate prevTapGate_;
     // The right stick's gesture: 0 none, 1 up / down (distance, size, zoom), 2 left / right (scrub).
     // The other direction needs a firm push until the stick is back in the middle.
     int stickAxis_ = 0;

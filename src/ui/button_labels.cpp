@@ -26,6 +26,7 @@ enum : unsigned {
     kMenusStick = 1u << 8,         // menus: a stick / D-pad move (not in Downloads or the download confirm)
     kMenusLeftRight = 1u << 9,     // menus: left / right, which dialogs mostly ignore
     kNotLaserOnWeb = 1u << 10,     // watching: not while the laser is on a web page (the D-pad)
+    kNotMusic = 1u << 11,          // watching: not on a music screen (no 3D Format / Audio Track)
 };
 struct LabelTexts {
     InputAction action;
@@ -70,9 +71,9 @@ const LabelTexts kLabelTexts[] = {
     {InputAction::SkipBack, nullptr, "Back 30 s", nullptr, nullptr, nullptr, kSingleSource | kNeedsMedia},
     {InputAction::SkipForward, nullptr, "Forward 30 s", nullptr, nullptr, nullptr, kSingleSource | kNeedsMedia},
     {InputAction::LockScreens, nullptr, "Lock Screens", nullptr, nullptr, nullptr, kSingleSource | kNeedsMedia},
-    {InputAction::AudioTrack, nullptr, "Audio Track", nullptr, nullptr, nullptr, kSingleSource | kNotWeb},
+    {InputAction::AudioTrack, nullptr, "Audio Track", nullptr, nullptr, nullptr, kSingleSource | kNotWeb | kNotMusic},
     {InputAction::Format3d, nullptr, "3D Format", nullptr, nullptr, nullptr,
-     kSingleSource | kNeedsMedia | kNotWeb},
+     kSingleSource | kNeedsMedia | kNotWeb | kNotMusic},
 };
 
 const LabelTexts* textsFor(InputAction a) {
@@ -161,20 +162,23 @@ std::string buttonLabelText(InputAction a, const ButtonLabelState& s) {
         return t->menus ? t->menus : "";
     }
     if ((t->flags & kNeedsMedia) && !s.mediaOpen) return std::string();
-    // Flat video: a held bumper turns the sticks' up / down into the screen's size; a tap does what
-    // the app says (skip, previous / next episode or video), on a line of its own above.
-    const bool flatVideo = !s.sphere && s.mediaOpen && !s.music && !s.web;
-    if (flatVideo && (a == InputAction::Previous || a == InputAction::Next)) {
+    // Flat video / picture / music: a held bumper turns the sticks' up / down into the screen's size;
+    // a tap does what the app says (skip, previous / next track, episode, picture or video), above.
+    const bool flatShift = !s.sphere && s.mediaOpen && !s.web;
+    if (flatShift && (a == InputAction::Previous || a == InputAction::Next)) {
         if (s.panShift) return "Release: Scrub \xC2\xB7 Distance";
-        const std::string& tap = a == InputAction::Previous ? s.previousTap : s.nextTap;
+        std::string tap = a == InputAction::Previous ? s.previousTap : s.nextTap;
+        if (tap.empty() && s.music) tap = a == InputAction::Previous ? "Previous Track" : "Next Track";
         return tap.empty() ? std::string("Hold: Size") : tap + "\nHold: Size";
     }
-    if (flatVideo && s.panShift && (a == InputAction::StickRight || a == InputAction::StickLeft)) return "Size";
+    if (flatShift && s.panShift && (a == InputAction::StickRight || a == InputAction::StickLeft)) return "Size";
     // (360 / 180 keep "Hold: Pan · Tilt" on the bumpers.)
     if (shiftBumper && !s.sphere) return "Shift";
     if ((t->flags & kNeedsMusic) && !s.music && !(s.sphere && t->sphere)) return std::string();
+    if ((t->flags & kNotMusic) && s.music) return std::string();
     if ((t->flags & kNotWeb) && s.web) return std::string();
     if ((t->flags & kNotLaserOnWeb) && s.laserOnWeb) return std::string();
+    if (s.music && a == InputAction::Select) return "Select";
     // On a web page the page takes B (page back) and the stick's Y (scroll).
     if (s.laserOnWeb && t->webPage && !(s.sphere && t->sphere)) return t->webPage;
     // A web page as the selected screen: B is always its page back (wherever the laser is).
