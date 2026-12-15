@@ -114,12 +114,34 @@ all three points directly:
   (`> ~1.0`) or pushing **Screen Plane** further forward, while the low steps
   (`0.00%`–`0.15%`) allow explicit clamping even at default strength.
 
+### Test-only dock 3D tuning strip (`PIXELVR_2D3D_TUNING=1`)
+
+For quick live testing without opening Settings every time, launch with
+`PIXELVR_2D3D_TUNING=1`:
+
+```sh
+PIXELVR_2D3D_TUNING=1 build/bin/pixelvr /path/to/flat-video.mp4
+```
+
+- Adds a compact frosted tuning strip right above the transport dock (stacking
+  above the folder filmstrip when the filmstrip is shown), visible only while
+  the dock is visible and the selected screen has 2D-to-3D available. Never
+  shown without `PIXELVR_2D3D_TUNING=1` and has no Settings row.
+- Exposes all six tuning sliders (**Depth Strength**, **Screen Plane**,
+  **Pop-out Limit**, **Background Limit**, **Depth Smoothing**, **Edge
+  Softness**) with live printed values, click-to-step and continuous laser drag,
+  plus a **Reset** button.
+- Shares the exact same slider state and `settings.conf` persistence as
+  **Settings › Display & Cinema › 2D to 3D** (changes apply live immediately
+  and save on click / drag release, and both UIs stay in sync).
+
 ## Environment variables
 
 | Variable | Default | Effect |
 | --- | --- | --- |
 | `PIXELVR_2D3D` | unset (uses `settings.conf`, default Off) | Set `1` to force 2D-to-3D on at launch for this session |
-| `PIXELVR_2D3D_STRENGTH` | unset (uses `settings.conf`, default `0.40`) | Session override for parallax strength (`0.0` .. `2.0`) until changed in Settings |
+| `PIXELVR_2D3D_STRENGTH` | unset (uses `settings.conf`, default `0.40`) | Session override for parallax strength (`0.0` .. `2.0`) until changed in Settings or the tuning strip |
+| `PIXELVR_2D3D_TUNING` | unset (off) | Test-only: set `1` to show the live 3D tuning slider strip above the dock while playing eligible flat video |
 | `PIXELVR_2D3D_GPU` | `0` on `aarch64`, `1` elsewhere | Set `1` to try ncnn Vulkan compute; `0` forces ncnn CPU |
 | `PIXELVR_2D3D_MODEL` | `~/.local/share/pixelvr/depth3d/zipdepth-512x288.ncnn.param` | Override ncnn model `.param` path |
 
@@ -172,10 +194,15 @@ tools/build.sh -DPIXELVR_ENABLE_DEPTH3D=ON -DPIXELVR_BUILD_TOOLS=ON
    single-track video with no subtitles), pick **`Video Format...`**, switch to
    3D SBS and verify the Format pill reverts to **`3D SBS`**, then switch back
    to 2D Flat and verify **`3D: Off / On`** returns.
-4. **Live tuning:** open **Settings › Display & Cinema › 2D to 3D** while a
-   video plays and adjust **Depth Strength**, **Screen Plane**, **Pop-out
-   Limit**, **Background Limit**, **Depth Smoothing**, and **Edge Softness**
-   live. Test **Y** on a slider to reset that row and **Reset to Defaults**.
+4. **Live tuning (Settings & optional dock strip):**
+   - Open **Settings › Display & Cinema › 2D to 3D** while a video plays and
+     adjust all six sliders live, test **Y** on a slider to reset that row, and
+     test **Reset to Defaults**.
+   - For faster testing directly from the dock, relaunch with
+     `PIXELVR_2D3D_TUNING=1 build/bin/pixelvr /path/to/flat-1080p.mp4`, drag and
+     click-to-step the sliders above the dock (and with a folder filmstrip open
+     to verify stacking), click **Reset**, and confirm Settings shows the exact
+     same values.
 5. **Persistence:** close and reopen the player to confirm `3D: On / Off` and
    slider values persist in `~/.config/pixelvr/settings.conf`.
 
