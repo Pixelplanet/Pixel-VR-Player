@@ -18,7 +18,7 @@ ffmpeg -y -hide_banner -loglevel error -framerate 4 -i "$out/rendered/render_%02
     -c:v libx264 -pix_fmt yuv420p -t 3 "$out/scene.mp4"
 ffmpeg -y -hide_banner -loglevel error -i "$out/scene.mp4" -vf fps=1 -vsync 0 \
     "$out/decoded_%02d.ppm"
-"$test_bin" "$model" "$out/decoded_01.ppm" "$out/results" 1.0 \
+"$test_bin" "$model" "$out/decoded_01.ppm" "$out/results" 0.5 \
     "$out/decoded_02.ppm" "$out/decoded_03.ppm" "$@"
 echo "Input clip and decoded frames: $out"
 echo "Stereo and depth PPMs: $out/results"
