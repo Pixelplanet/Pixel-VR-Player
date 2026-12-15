@@ -1590,6 +1590,8 @@ struct MediaEngine::Impl {
             av_opt_set_int(codec->priv_data, "drm_prime", 1, 0);
             codec->apply_cropping = 0;
         }
+        // (Not waited for, so scrubbing is not stalled, but counted: the next open() keeps its distance.)
+        if (std::strstr(videoDecoder->name, "v4l2m2m") != nullptr) hwOpenGate().noteOpen(steadyNowMs());
         if (avcodec_open2(codec, videoDecoder, nullptr) < 0) {
             avcodec_free_context(&codec);  // (null, not allocated but unopened: nothing is fed to it)
             return false;
@@ -2704,10 +2706,14 @@ void MediaEngine::Impl::decodeLoop() {
                 if (video && rc == AVERROR_INVALIDDATA) noteHwDecodeError();
                 break;
             }
-            if (video && (frame->decode_error_flags & FF_DECODE_ERROR_INVALID_BITSTREAM) != 0 && hwDecoder() &&
-                noteHwDecodeError()) {
-                av_frame_unref(frame);  // (the last bad picture is not shown: the software decoder takes over)
-                break;
+            if (video && (frame->decode_error_flags & FF_DECODE_ERROR_INVALID_BITSTREAM) != 0 && hwDecoder()) {
+                // A picture the driver flagged is never shown (stale or garbled buffer); it counts as an
+                // error, and as a sign of life for the no-picture breaker (the decoder does answer).
+                const bool trip = noteHwDecodeError();
+                av_frame_unref(frame);
+                progressReset();
+                if (trip || !running.load()) break;  // (tripped: the software decoder takes over)
+                continue;
             }
             ++got;
             if (video) {
@@ -2846,6 +2852,19 @@ void MediaEngine::Impl::decodeLoop() {
         AVStream* vs = format->streams[videoStream];
         const AVCodec* sw = softwareDecoderFor(vs->codecpar->codec_id);
         if (sw == nullptr || !hwDecoder()) return;
+        // (Same rule as tripDecoder: software only where it keeps up; above that it would only stutter.)
+        if (!swFallbackAllowed) {
+            PIXELVR_LOG_WARN("MediaEngine: hardware decoder %s reported decode errors; software cannot keep up with this video, staying on the hardware",
+                             videoDecoder->name);
+            return;
+        }
+        // (Back from a given-up decoder: the seek below starts it again.)
+        if (failedIdle) {
+            failedIdle = false;
+            decoderFailed.store(false);
+            std::lock_guard<std::mutex> lock(statusMutex);
+            lastError.clear();
+        }
         const std::string hwName = videoDecoder->name;
         const double at = resumePoint();
         hwBanList().ban(hwBanKey);
@@ -2872,6 +2891,7 @@ void MediaEngine::Impl::decodeLoop() {
         // Given up on the decoder (tripDecoder): nothing is read or fed, so a session the firmware
         // refuses is not started again and again. A seek tries once more, when the back-off has
         // passed (it waits until then); after kMaxDecoderTrips seeks only move the position.
+        if (hwFallbackPending) fallBackToSoftware();  // (also from a given-up decoder: it is the rescue)
         if (failedIdle) {
             if (seekTarget.load() >= 0.0) {
                 if (hwTrips < kMaxDecoderTrips && clock::now() >= nextDecoderRetry) {
@@ -2895,7 +2915,6 @@ void MediaEngine::Impl::decodeLoop() {
                 continue;
             }
         }
-        if (hwFallbackPending) fallBackToSoftware();
         // Throttle seek handling to ~8/s. Rapid scrubbing otherwise flushes the
         // hardware decoder faster than it can emit a frame, wedging it so the
         // picture freezes; a deferred seek stays in seekTarget, so the latest
@@ -2930,6 +2949,7 @@ void MediaEngine::Impl::decodeLoop() {
                 PIXELVR_LOG_ERROR("MediaEngine: video decoder reopen failed on seek");
             }
             PIXELVR_LOG_INFO("MediaEngine: seek %.2fs reopen=%d", seekTo, reopened);
+            errorFallback.resetWindow();  // (errors before a seek belong to another stretch of the stream)
             drmDiag = 0;  // re-log the first frames so seek recovery is visible
             if (audioCodec != nullptr) {
                 avcodec_flush_buffers(audioCodec);
@@ -3854,12 +3874,18 @@ bool MediaEngine::open(const std::string& path) {
         if (hardware) {
             // A minimum time between two hardware sessions (the driver has crashed the kernel when they
             // were opened and closed in quick succession). open() runs on a worker thread.
-            const int64_t wait = hwOpenGate().waitMs(steadyNowMs());
+            const int64_t wait = hwOpenGate().reserve(steadyNowMs());  // (checks and notes in one step)
             if (wait > 0) {
                 PIXELVR_LOG_INFO("MediaEngine: waiting %lld ms since the last hardware decoder session", static_cast<long long>(wait));
                 const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(wait);
                 while (std::chrono::steady_clock::now() < until && !impl_->openAborted.load(std::memory_order_acquire)) {
                     std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                }
+                if (impl_->openAborted.load(std::memory_order_acquire)) {
+                    // Cancelled while waiting: no hardware session is opened just to be closed again.
+                    close();
+                    impl_->setLastError("cancelled");
+                    return false;
                 }
             }
         }

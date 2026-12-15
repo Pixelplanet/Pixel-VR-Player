@@ -7,6 +7,9 @@
 //
 //   decoder_policy_test            the pure checks
 //   decoder_policy_test <video>    also: open + play 1.5 s through the MediaEngine
+//   decoder_policy_test <video> "(sw)"   also: the codec name must contain that (VP9 <= 1080p: "(sw)")
+// (The fallback's wiring in the decode thread needs a V4L2 decoder that errors: see the headset check
+// in docs/deploy-to-steam-frame.md; the policy it relies on is covered above.)
 
 #include "media/decoder_policy.hpp"
 
@@ -154,6 +157,28 @@ int main(int argc, char** argv) {
         g.noteOpen(60000);
         expectInt("the new open counts", g.waitMs(60100), kMinHardwareOpenGapMs - 100);
     }
+    {
+        // Two openers at the same moment: only the first goes ahead at once.
+        HwOpenGate g;
+        expectInt("reserve: first goes at once", g.reserve(1000), 0);
+        expectInt("reserve: second waits the gap", g.reserve(1000), kMinHardwareOpenGapMs);
+        expectInt("reserve: third waits two gaps", g.reserve(1000), 2 * kMinHardwareOpenGapMs);
+        expectInt("reserve: after both", g.reserve(1000 + 3 * kMinHardwareOpenGapMs), 0);
+        expectInt("reserve counts as an open", g.waitMs(1000 + 3 * kMinHardwareOpenGapMs + 100), kMinHardwareOpenGapMs - 100);
+    }
+    // ---- a seek starts a new stretch (what the decode loop does after every seek) -------------------
+    {
+        HwErrorFallback f;
+        f.startOpen();
+        expect("seek: error 1", f.onDecodeError(true, 0), false);
+        expect("seek: error 2", f.onDecodeError(true, 100), false);
+        f.resetWindow();  // the user seeks
+        expect("seek: first error of the new stretch", f.onDecodeError(true, 500), false);
+        expect("seek: second of the new stretch", f.onDecodeError(true, 600), false);
+        expect("seek: third of the new stretch trips", f.onDecodeError(true, 700), true);
+        f.resetWindow();  // after the fallback's own seek
+        expect("seek: once per open still", f.onDecodeError(true, 800) || f.onDecodeError(true, 810) || f.onDecodeError(true, 820), false);
+    }
 
 #ifdef PIXELVR_HAVE_MEDIA
     if (argc > 1) {
@@ -166,9 +191,15 @@ int main(int argc, char** argv) {
             e.setPaused(false);
             const std::string codec = e.codecName();
             std::printf("opened %dx%d with %s\n", e.width(), e.height(), codec.c_str());
-            expect("no hardware decoder without V4L2 (or: it is the expected one)", codec.find("(sw)") != std::string::npos ||
-                       codec.find("v4l2m2m") != std::string::npos,
-                   true);
+            // Second argument: what the codec name must contain ("(sw)", "v4l2m2m", ...). Without it the
+            // check only says it is one of the two.
+            if (argc > 2) {
+                expect("the expected decoder", codec.find(argv[2]) != std::string::npos, true);
+            } else {
+                expect("a software or a V4L2 decoder", codec.find("(sw)") != std::string::npos ||
+                           codec.find("v4l2m2m") != std::string::npos,
+                       true);
+            }
             VideoFrame f;  // (the decoder is paced to its consumer: take the frames as a screen would)
             int shown = 0;
             uint64_t lastSerial = 0;
@@ -184,7 +215,6 @@ int main(int argc, char** argv) {
             expect("it plays", shown > 10 && e.position() > 0.5, true);
             e.close();
         }
-        ++checks;
     }
 #else
     (void)argc;

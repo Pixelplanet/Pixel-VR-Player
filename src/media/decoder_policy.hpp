@@ -157,6 +157,16 @@ public:
         const int64_t left = last_ + gapMs - nowMs;
         return left > 0 ? left : 0;
     }
+    // Check and note in one step (two openers cannot both see 0): returns the wait, and records the
+    // open as happening after it, so the next opener's gap starts from there.
+    int64_t reserve(int64_t nowMs, int64_t gapMs = kMinHardwareOpenGapMs) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        int64_t wait = 0;
+        if (any_ && last_ + gapMs > nowMs) wait = last_ + gapMs - nowMs;
+        any_ = true;
+        last_ = nowMs + wait;
+        return wait;
+    }
     void noteOpen(int64_t nowMs) {
         std::lock_guard<std::mutex> lock(mutex_);
         any_ = true;

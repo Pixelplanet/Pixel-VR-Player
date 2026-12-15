@@ -485,7 +485,7 @@ Requirements and tips:
   `PIXELVR_AV1_SW=1` decodes only AV1 in software, `PIXELVR_AV1_10BIT_SW=1` only 10-bit AV1.
   `PIXELVR_VP9_SW=1` / `PIXELVR_VP9_HW=1` force VP9 to the CPU / the hardware decoder at any size
   (default: CPU up to 1080p; with both set, software wins). Whatever the codec, a hardware session that
-  reports repeated decode errors (3 within 2 s) is replaced by software at the current position, once,
+  reports repeated decode errors (3 within 2 s) is replaced by software (where software keeps up) at the current position, once,
   and that file stays in software until the player restarts (log: `reopening the video in software`).
 - `PIXELVR_LOG=debug` raises log verbosity.
 - The log names no files, folders, addresses or titles, and says nothing about the vault. To include
