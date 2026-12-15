@@ -16172,9 +16172,7 @@ bool VulkanRenderer::createDepthResources(VideoSlot& v, int width, int height) {
 
     v.depthW = width;
     v.depthH = height;
-    v.depthHasMap = false;
-    v.depthCurrIdx = 0;
-    v.depthBlend = 1.0f;
+    v.depthState.clear();
     writeDepthDescriptors(v);
     PIXELVR_LOG_INFO("2D3D: GPU depth textures ready (%dx%d, %s)", width, height,
                      depthTexFormat_ == VK_FORMAT_R16_UNORM ? "R16" : "R8");
@@ -16223,9 +16221,7 @@ void VulkanRenderer::destroyDepthResources(VideoSlot& v) {
     v.depthStagingSize = 0;
     v.depthW = 0;
     v.depthH = 0;
-    v.depthHasMap = false;
-    v.depthCurrIdx = 0;
-    v.depthBlend = 1.0f;
+    v.depthState.clear();
 }
 
 bool VulkanRenderer::createDepthGrabResources(VideoSlot& v) {
@@ -16335,38 +16331,23 @@ bool VulkanRenderer::depth3dActive(int slot) const {
     if (projectionMode_ != ProjectionMode::Flat || stereoMode_ != StereoMode::Mono) return false;
     if (webSlots_[slot] || pictureSlots_[slot] || musicViews_[slot].active) return false;
     const VideoSlot& v = videoSlots_[slot];
-    return v.depthHasMap && v.depthViews[0] != VK_NULL_HANDLE &&
-           v.depthParams.strength > 1e-4f && v.depthFade > 1e-4f;
+    return v.depthViews[0] != VK_NULL_HANDLE && v.depthState.isActive();
 }
 
 void VulkanRenderer::fillDepthPush(int slot, float extra[4], float& rangeW) const {
-    if (!depth3dActive(slot)) {
+    const bool active = depth3dActive(slot);
+    if (!active) {
         extra[0] = extra[1] = extra[2] = extra[3] = 0.0f;
         rangeW = 0.0f;
         return;
     }
-    const VideoSlot& v = videoSlots_[slot];
-    const float fade = std::clamp(v.depthFade, 0.0f, 1.0f);
-    extra[0] = kDepth3DRangePerStrength * v.depthParams.strength * fade;
-    extra[1] = (v.depthCurrIdx == 1) ? v.depthBlend : (1.0f - v.depthBlend);
-    extra[2] = v.depthParams.zeroPlane;
-    extra[3] = v.depthParams.maxFarUv * fade;
-    rangeW = depth3dPackNearAndGuard(v.depthParams.maxNearUv * fade, v.depthParams.edgeGuard);
+    videoSlots_[slot].depthState.fillPush(true, extra, rangeW);
 }
 
 void VulkanRenderer::setVideoDepthConfig(int slot, bool enabled, const Depth3DParams& params) {
     if (slot < 0 || slot >= kMaxVideoSlots) return;
     VideoSlot& v = videoSlots_[slot];
-    const Depth3DParams clamped = depth3dClampParams(params);
-    const bool changed = (v.depthEnabled != enabled) ||
-                         (std::abs(v.depthParams.strength - clamped.strength) > 1e-5f) ||
-                         (std::abs(v.depthParams.zeroPlane - clamped.zeroPlane) > 1e-5f) ||
-                         (std::abs(v.depthParams.maxFarUv - clamped.maxFarUv) > 1e-6f) ||
-                         (std::abs(v.depthParams.maxNearUv - clamped.maxNearUv) > 1e-6f) ||
-                         (std::abs(v.depthParams.smoothing - clamped.smoothing) > 1e-5f) ||
-                         (std::abs(v.depthParams.edgeGuard - clamped.edgeGuard) > 1e-5f);
-    v.depthEnabled = enabled;
-    v.depthParams = clamped;
+    const bool changed = v.depthState.setConfig(enabled, params);
     if (!enabled) {
         v.depthGrabWanted = false;
     }
@@ -16376,11 +16357,7 @@ void VulkanRenderer::setVideoDepthConfig(int slot, bool enabled, const Depth3DPa
 void VulkanRenderer::clearVideoDepth(int slot) {
     if (slot < 0 || slot >= kMaxVideoSlots) return;
     VideoSlot& v = videoSlots_[slot];
-    const bool wasActive = v.depthHasMap || v.depthFade > 1e-4f;
-    v.depthHasMap = false;
-    v.depthFade = 0.0f;
-    v.depthCurrIdx = 0;
-    v.depthBlend = 1.0f;
+    const bool wasActive = v.depthState.clear();
     v.depthLastUploadAt = {};
     v.depthGrabWanted = false;
     v.depthGrabReady = false;
@@ -16415,8 +16392,8 @@ bool VulkanRenderer::updateVideoDepth(int slot, int width, int height, const uin
         }
     }
 
-    const bool firstMap = !v.depthHasMap;
-    const int targetIdx = firstMap ? 0 : (1 - v.depthCurrIdx);
+    const bool firstMap = !v.depthState.hasMap;
+    const int targetIdx = v.depthState.nextUploadTargetIndex();
 
     vkResetCommandBuffer(v.depthUploadCmd, 0);
     VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
@@ -16473,16 +16450,12 @@ bool VulkanRenderer::updateVideoDepth(int slot, int width, int height, const uin
     v.depthUploadPending = vkQueueSubmit(queue_, 1, &submit, v.depthUploadFence) == VK_SUCCESS;
 
     const auto now = std::chrono::steady_clock::now();
+    float intervalSec = -1.0f;
     if (!firstMap && v.depthLastUploadAt.time_since_epoch().count() > 0) {
-        const float interval = std::chrono::duration<float>(now - v.depthLastUploadAt).count();
-        const float scale = depth3dBlendDurationScale(v.depthParams.smoothing);
-        const float targetDur = std::clamp(interval * 0.85f * scale, 0.015f, 0.220f);
-        v.depthBlendDuration = v.depthBlendDuration * 0.7f + targetDur * 0.3f;
+        intervalSec = std::chrono::duration<float>(now - v.depthLastUploadAt).count();
     }
     v.depthLastUploadAt = now;
-    v.depthCurrIdx = targetIdx;
-    v.depthBlend = (firstMap || sceneCut) ? 1.0f : 0.0f;
-    v.depthHasMap = true;
+    v.depthState.onMapUploaded(sceneCut, intervalSec);
     ++frameSerial_[slot];
 
     if (uploadMsOut != nullptr) {
@@ -16494,25 +16467,10 @@ bool VulkanRenderer::updateVideoDepth(int slot, int width, int height, const uin
 void VulkanRenderer::advanceVideoDepth(int slot, float dt) {
     if (slot < 0 || slot >= kMaxVideoSlots) return;
     VideoSlot& v = videoSlots_[slot];
-    if (!v.depthHasMap && v.depthFade <= 0.0f) return;
-    bool dirty = false;
-    const bool targetOn = v.depthEnabled && v.depthHasMap && v.depthParams.strength > 1e-4f;
-    const float nextFade = depth3dAdvanceFade(v.depthFade, targetOn, dt);
-    if (std::abs(nextFade - v.depthFade) > 1e-6f) {
-        v.depthFade = nextFade;
-        dirty = true;
-    }
-    if (!v.depthEnabled && v.depthFade <= 1e-5f && v.depthHasMap) {
-        v.depthFade = 0.0f;
-        v.depthHasMap = false;
-        v.depthCurrIdx = 0;
-        v.depthBlend = 1.0f;
+    bool droppedMap = false;
+    const bool dirty = v.depthState.advance(dt, &droppedMap);
+    if (droppedMap) {
         v.depthLastUploadAt = {};
-        dirty = true;
-    }
-    if (v.depthHasMap && v.depthBlend < 1.0f) {
-        v.depthBlend = std::min(1.0f, v.depthBlend + std::max(0.0f, dt) / std::max(0.015f, v.depthBlendDuration));
-        dirty = true;
     }
     if (dirty) ++frameSerial_[slot];
 }

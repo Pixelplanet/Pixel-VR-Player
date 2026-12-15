@@ -207,15 +207,17 @@ float wrapAngle(float a) { return std::atan2(std::sin(a), std::cos(a)); }
 #ifdef PIXELVR_ENABLE_DEPTH3D
 App::App() {
     const char* enabled = std::getenv("PIXELVR_2D3D");
-    depth3dEnvForceOn_ = enabled != nullptr && std::strcmp(enabled, "1") == 0;
+    const bool envForceOn = enabled != nullptr && std::strcmp(enabled, "1") == 0;
+    float envStrength = -1.0f;
     const char* strength = std::getenv("PIXELVR_2D3D_STRENGTH");
     if (strength != nullptr && *strength != '\0') {
         char* end = nullptr;
         const float parsed = std::strtof(strength, &end);
         if (end != strength && *end == '\0' && std::isfinite(parsed)) {
-            depth3dEnvStrengthOverride_ = std::clamp(parsed, 0.0f, kDepth3DMaxStrength);
+            envStrength = std::clamp(parsed, 0.0f, kDepth3DMaxStrength);
         }
     }
+    settings_.setDepth3dSessionOverrides(envForceOn, envStrength);
     depth3dPreferVulkan_ = depth3dDefaultPreferVulkan();
     if (const char* gpu = std::getenv("PIXELVR_2D3D_GPU"); gpu != nullptr && *gpu != '\0') {
         if (std::strcmp(gpu, "1") == 0) depth3dPreferVulkan_ = true;
@@ -228,8 +230,7 @@ App::App() {
         depth3dModelParam_ = (fs::path(home != nullptr ? home : ".") /
             ".local/share/pixelvr/depth3d/zipdepth-512x288.ncnn.param").string();
     }
-    depth3dModelPresent_ = depth3dModelFilesPresent(depth3dModelParam_);
-    settings_.setDepth3dModelPresent(depth3dModelPresent_);
+    refreshDepth3dModelStatus(std::chrono::steady_clock::now(), true);
     const Depth3DParams p = depth3dEffectiveParams();
     PIXELVR_LOG_INFO("2D3D: model %s (backend=%s, state=%s, str=%.2f, plane=%.2f, near=%.2f%%, far=%.2f%%)",
                      depth3dModelPresent_ ? "present" : "not found",
@@ -238,20 +239,55 @@ App::App() {
                      p.strength, p.zeroPlane, p.maxNearUv * 100.0f, p.maxFarUv * 100.0f);
 }
 
+void App::refreshDepth3dModelStatus(std::chrono::steady_clock::time_point now, bool force) {
+    if (!force && depth3dLastModelCheck_.time_since_epoch().count() > 0 &&
+        (now - depth3dLastModelCheck_) < std::chrono::seconds(2)) {
+        return;
+    }
+    const bool firstCheck = depth3dLastModelCheck_.time_since_epoch().count() == 0;
+    depth3dLastModelCheck_ = now;
+    const Depth3DModelStamp st = depth3dStatModelFiles(depth3dModelParam_);
+#ifdef PIXELVR_HAVE_MEDIA
+    auto& worker = screens_[0].depth3dWorker;
+    if (worker && !worker->modelReady() && !worker->modelError().empty() && !depth3dLoadFailed_) {
+        depth3dLoadFailed_ = true;
+        depth3dFailedStamp_ = depth3dModelStamp_;
+    }
+    if (depth3dLoadFailed_ && (!st.present || st != depth3dFailedStamp_)) {
+        depth3dLoadFailed_ = false;
+        depth3dFailedStamp_ = {};
+        if (worker && !worker->modelReady()) {
+            worker.reset();
+        }
+        if (st.present) {
+            PIXELVR_LOG_INFO("2D3D: model files updated; retrying on next enable");
+        }
+    }
+#else
+    if (depth3dLoadFailed_ && (!st.present || st != depth3dFailedStamp_)) {
+        depth3dLoadFailed_ = false;
+        depth3dFailedStamp_ = {};
+    }
+#endif
+    const bool wasPresent = depth3dModelPresent_;
+    depth3dModelStamp_ = st;
+    depth3dModelPresent_ = st.present;
+    if (!firstCheck && !wasPresent && st.present && !depth3dLoadFailed_) {
+        PIXELVR_LOG_INFO("2D3D: model files detected");
+    }
+    settings_.setDepth3dModelPresent(depth3dModelUsable());
+}
+
 bool App::depth3dEffectiveEnabled() const {
-    return depth3dEnvForceOn_ || settings_.depth3dEnabled();
+    return settings_.depth3dEnabled();
 }
 
 Depth3DParams App::depth3dEffectiveParams() const {
-    Depth3DParams p = settings_.depth3dParams();
-    if (depth3dEnvStrengthOverride_ >= 0.0f) {
-        p.strength = depth3dEnvStrengthOverride_;
-    }
-    return depth3dClampParams(p);
+    return settings_.depth3dParams();
 }
 
 bool App::depth3dModelUsable() const {
-    if (!depth3dModelPresent_) return false;
+    if (!depth3dModelPresent_ || depth3dLoadFailed_) return false;
 #ifdef PIXELVR_HAVE_MEDIA
     const auto& w = screens_[0].depth3dWorker;
     if (w && !w->modelReady() && !w->modelError().empty()) return false;
@@ -277,7 +313,6 @@ bool App::depth3dDockToggleActive() const {
 
 void App::toggleDepth3D() {
     const bool next = !depth3dEffectiveEnabled();
-    depth3dEnvForceOn_ = false;
     settings_.setDepth3dEnabled(next);
     renderer_.setScreenTitle(selectedScreen_, next ? "2D to 3D on" : "2D to 3D off", 2.0f);
     const int pH = renderer_.pointerHand();
@@ -697,6 +732,7 @@ void App::loadMedia(const std::string& path, int slot, bool fromQueue) {
         sc.depth3dResetAfterFade = false;
         if (sc.depth3dWorker) sc.depth3dWorker->reset();
         renderer_.clearVideoDepth(slot);
+        refreshDepth3dModelStatus(std::chrono::steady_clock::now(), true);
 #endif
         if (slot == 0) {
             renderer_.setProjectionMode(proj);
@@ -6504,6 +6540,9 @@ int App::run() {
 
         if (xr_.sessionRunning()) {
             const auto now = std::chrono::steady_clock::now();
+#ifdef PIXELVR_ENABLE_DEPTH3D
+            refreshDepth3dModelStatus(now, false);
+#endif
             const auto frameWallStart = now;  // (the whole iteration, for the slow-frame line)
             [[maybe_unused]] double frameFeedMs = 0.0;  // this frame's steps (the PERF window keeps its own sums)
             [[maybe_unused]] double frameViewMs = 0.0;
@@ -6574,6 +6613,10 @@ int App::run() {
                         }
                         sc.depth3dWorker->setTemporalSmoothing(depth3dParams.smoothing);
                         if (!sc.depth3dWorker->modelReady() && !sc.depth3dWorker->modelError().empty()) {
+                            if (!depth3dLoadFailed_) {
+                                depth3dLoadFailed_ = true;
+                                depth3dFailedStamp_ = depth3dModelStamp_;
+                            }
                             settings_.setDepth3dModelPresent(false);
                         }
                         DepthMap dmap;
@@ -9770,7 +9813,6 @@ int App::run() {
 #ifdef PIXELVR_ENABLE_DEPTH3D
                 if (in.options && settings_.onResettableDepth3DRow()) {
                     if (settings_.resetSelectedDepth3DRow()) {
-                        depth3dEnvStrengthOverride_ = -1.0f;
                         const int pH = renderer_.pointerHand();
                         xr_.triggerHaptic((pH >= 0 && pH <= 1) ? pH : 1, 0.020f, 0.0f, 0.4f);
                     }
@@ -9781,11 +9823,8 @@ int App::run() {
                     const int seg = (!stepped && laserRow >= 0) ? renderer_.settingsSegmentHovered() : -1;
                     auto act = stepped ? stepAct : (seg >= 0) ? settings_.activateSegment(seg) : settings_.press();
 #ifdef PIXELVR_ENABLE_DEPTH3D
-                        if (act == SettingsMenu::Action::ToggleDepth3D) {
-                            depth3dEnvForceOn_ = false;
-                        } else if (act == SettingsMenu::Action::CycleDepth3DStrength ||
-                                   act == SettingsMenu::Action::ResetDepth3DDefaults) {
-                            depth3dEnvStrengthOverride_ = -1.0f;
+                        if (act == SettingsMenu::Action::EnterDepth3D) {
+                            refreshDepth3dModelStatus(now, true);
                         }
 #endif
                         if (act == SettingsMenu::Action::PickDownloadFolder) {

@@ -455,10 +455,11 @@ public:
 
 #ifdef PIXELVR_ENABLE_DEPTH3D
     static constexpr int kDepth3DSection = 14;
-    bool depth3dEnabled() const { return depth3dEnabled_; }
+    bool depth3dEnabled() const { return depth3dSessionForceOn_ || depth3dEnabled_; }
     void setDepth3dEnabled(bool on);
-    const Depth3DParams& depth3dParams() const { return depth3dParams_; }
+    Depth3DParams depth3dParams() const;
     void setDepth3dParams(const Depth3DParams& p);
+    void setDepth3dSessionOverrides(bool forceOn, float strengthOverride);
     void resetDepth3DDefaults();
     bool onResettableDepth3DRow() const;
     bool resetSelectedDepth3DRow();
@@ -660,6 +661,8 @@ private:
     bool subLangList_ = false;  // the language list page (12) shows the subtitle languages
 #ifdef PIXELVR_ENABLE_DEPTH3D
     bool depth3dEnabled_ = false;
+    bool depth3dSessionForceOn_ = false;
+    float depth3dSessionStrength_ = -1.0f;
     bool depth3dModelPresent_ = true;
     Depth3DParams depth3dParams_{};
 #endif

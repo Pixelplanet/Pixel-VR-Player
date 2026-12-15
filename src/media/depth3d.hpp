@@ -19,12 +19,15 @@ inline constexpr int kDepth3DHeight = 288;
 
 // Default comfort parameters shared between Settings, the renderer shaders, and tests.
 // Tuned for relaxed viewing on Steam Frame:
-// - Strength 0.40 (~0.24%/eye range, ~20% gentler overall than the 0.50 prototype)
+// - Strength 0.40 (0.24%/eye raw range, ~20% gentler overall than the 0.50 prototype)
 // - Zero-disparity plane at 0.65 (35% of depth range pops out in front, 65% behind;
-//   compared to 0.85 this cuts uncrossed background divergence by ~39% while giving
-//   a gentle, natural foreground presence)
-// - Far cap 0.40%/eye (0.80% binocular, down from 0.60%/eye)
-// - Near cap 0.25%/eye (0.50% binocular, up from 0.15%/eye)
+//   shifting the plane from 0.85 to 0.65 cuts uncrossed background divergence by ~24%,
+//   and combined with lowering Strength from 0.50 to 0.40 cuts far divergence by ~39%:
+//   0.156%/eye vs 0.255%/eye, while giving gentle foreground presence of +0.084%/eye)
+// - Far cap 0.40%/eye (0.80% binocular, down from 0.60%/eye) and Near cap 0.25%/eye
+//   (0.50% binocular, up from 0.15%/eye): hard comfort ceilings that stay non-binding
+//   at default Strength 0.40 and actively clamp when Strength (>~1.0) or Screen Plane
+//   is pushed higher
 // - Smoothing 0.50 (matches the prototype's IIR alpha 0.55 and blend cadence)
 // - Edge guard 0.50 (matches the prototype's 0.15 disocclusion cliff guard and 2% border fade)
 inline constexpr float kDepth3DDefaultStrength = 0.40f;
@@ -128,16 +131,160 @@ inline void depth3dUnpackNearAndGuard(float packed, float& maxNearUv, float& edg
     edgeGuard = std::clamp(hi * 1e-3f, 0.0f, 1.0f);
 }
 
-// Returns true when both the ncnn .param and sibling .bin model files exist as regular files.
-inline bool depth3dModelFilesPresent(const std::string& paramPath) {
-    if (paramPath.empty()) return false;
+// Metadata stamp for the ZipDepth .param + .bin files so runtime re-checks can
+// detect newly installed or replaced model files without repeatedly retrying a broken file.
+struct Depth3DModelStamp {
+    bool present = false;
+    int64_t paramMtime = 0;
+    uint64_t paramSize = 0;
+    int64_t binMtime = 0;
+    uint64_t binSize = 0;
+
+    bool operator==(const Depth3DModelStamp& o) const = default;
+    bool operator!=(const Depth3DModelStamp& o) const = default;
+};
+
+inline Depth3DModelStamp depth3dStatModelFiles(const std::string& paramPath) {
+    Depth3DModelStamp st;
+    if (paramPath.empty()) return st;
     std::error_code ec;
     const std::filesystem::path p(paramPath);
-    if (!std::filesystem::is_regular_file(p, ec)) return false;
+    if (!std::filesystem::is_regular_file(p, ec) || ec) return st;
     std::filesystem::path bin = p;
     bin.replace_extension(".bin");
-    return std::filesystem::is_regular_file(bin, ec);
+    if (!std::filesystem::is_regular_file(bin, ec) || ec) return st;
+    const auto pTime = std::filesystem::last_write_time(p, ec);
+    if (ec) return st;
+    const auto pSize = std::filesystem::file_size(p, ec);
+    if (ec) return st;
+    const auto bTime = std::filesystem::last_write_time(bin, ec);
+    if (ec) return st;
+    const auto bSize = std::filesystem::file_size(bin, ec);
+    if (ec) return st;
+    st.present = true;
+    st.paramMtime = static_cast<int64_t>(pTime.time_since_epoch().count());
+    st.paramSize = static_cast<uint64_t>(pSize);
+    st.binMtime = static_cast<int64_t>(bTime.time_since_epoch().count());
+    st.binSize = static_cast<uint64_t>(bSize);
+    return st;
 }
+
+// Returns true when both the ncnn .param and sibling .bin model files exist as regular files.
+inline bool depth3dModelFilesPresent(const std::string& paramPath) {
+    return depth3dStatModelFiles(paramPath).present;
+}
+
+// Renderer-side per-slot 2D-to-3D playback state machine (ping-pong depth blend,
+// smooth 0.3 s on/off fade, post-fade map drop, and shader push-constant packing).
+// Embedded directly in VulkanRenderer::VideoSlot so headless tests exercise the
+// exact production transitions without requiring a Vulkan device.
+struct Depth3DSlotState {
+    bool enabled = false;
+    Depth3DParams params{};
+    float fade = 0.0f;
+    bool hasMap = false;
+    int currIdx = 0;
+    float blend = 1.0f;
+    float blendDuration = 0.050f;
+
+    bool isActive() const {
+        return hasMap && params.strength > 1e-4f && fade > 1e-4f;
+    }
+
+    bool hasDepth() const {
+        return hasMap || fade > 1e-4f;
+    }
+
+    // Returns true when config changed (caller should redraw / bump frame serial).
+    bool setConfig(bool nextEnabled, const Depth3DParams& nextParams) {
+        const Depth3DParams clamped = depth3dClampParams(nextParams);
+        const bool changed = (enabled != nextEnabled) ||
+                             (std::abs(params.strength - clamped.strength) > 1e-5f) ||
+                             (std::abs(params.zeroPlane - clamped.zeroPlane) > 1e-5f) ||
+                             (std::abs(params.maxFarUv - clamped.maxFarUv) > 1e-6f) ||
+                             (std::abs(params.maxNearUv - clamped.maxNearUv) > 1e-6f) ||
+                             (std::abs(params.smoothing - clamped.smoothing) > 1e-5f) ||
+                             (std::abs(params.edgeGuard - clamped.edgeGuard) > 1e-5f);
+        enabled = nextEnabled;
+        params = clamped;
+        return changed;
+    }
+
+    // Returns true if an active depth state was cleared (caller should redraw).
+    bool clear() {
+        const bool wasActive = hasDepth();
+        hasMap = false;
+        fade = 0.0f;
+        currIdx = 0;
+        blend = 1.0f;
+        blendDuration = 0.050f;
+        return wasActive;
+    }
+
+    // Returns the ping-pong texture index that the next depth map upload should target.
+    int nextUploadTargetIndex() const {
+        return !hasMap ? 0 : (1 - currIdx);
+    }
+
+    // Updates ping-pong index, blend factor, and smoothed blend duration after a depth map upload.
+    // Pass `intervalSec > 0` when a previous upload timestamp is available.
+    void onMapUploaded(bool sceneCut, float intervalSec) {
+        const bool firstMap = !hasMap;
+        const int targetIdx = nextUploadTargetIndex();
+        if (!firstMap && intervalSec > 0.0f && std::isfinite(intervalSec)) {
+            const float scale = depth3dBlendDurationScale(params.smoothing);
+            const float targetDur = std::clamp(intervalSec * 0.85f * scale, 0.015f, 0.220f);
+            blendDuration = blendDuration * 0.7f + targetDur * 0.3f;
+        }
+        currIdx = targetIdx;
+        blend = (firstMap || sceneCut) ? 1.0f : 0.0f;
+        hasMap = true;
+    }
+
+    // Advances the 0.3 s fade and depth cross-fade by `dt` seconds.
+    // Returns true when visual state changed; sets `droppedMapOut` if fade-out completed
+    // and cleared the depth map (so the renderer can reset its upload timestamp).
+    bool advance(float dt, bool* droppedMapOut = nullptr) {
+        if (droppedMapOut != nullptr) *droppedMapOut = false;
+        if (!hasMap && fade <= 0.0f) return false;
+        bool dirty = false;
+        const bool targetOn = enabled && hasMap && params.strength > 1e-4f;
+        const float nextFade = depth3dAdvanceFade(fade, targetOn, dt);
+        if (std::abs(nextFade - fade) > 1e-6f) {
+            fade = nextFade;
+            dirty = true;
+        }
+        if (!enabled && fade <= 1e-5f && hasMap) {
+            fade = 0.0f;
+            hasMap = false;
+            currIdx = 0;
+            blend = 1.0f;
+            blendDuration = 0.050f;
+            if (droppedMapOut != nullptr) *droppedMapOut = true;
+            dirty = true;
+        }
+        if (hasMap && blend < 1.0f) {
+            blend = std::min(1.0f, blend + std::max(0.0f, dt) / std::max(0.015f, blendDuration));
+            dirty = true;
+        }
+        return dirty;
+    }
+
+    // Populates shader push constants `extra[4]` and `rangeW`.
+    void fillPush(bool active, float extra[4], float& rangeW) const {
+        if (!active || !isActive()) {
+            extra[0] = extra[1] = extra[2] = extra[3] = 0.0f;
+            rangeW = 0.0f;
+            return;
+        }
+        const float f = std::clamp(fade, 0.0f, 1.0f);
+        extra[0] = kDepth3DRangePerStrength * params.strength * f;
+        extra[1] = (currIdx == 1) ? blend : (1.0f - blend);
+        extra[2] = params.zeroPlane;
+        extra[3] = params.maxFarUv * f;
+        rangeW = depth3dPackNearAndGuard(params.maxNearUv * f, params.edgeGuard);
+    }
+};
 
 // Default ncnn backend: CPU on aarch64 (faster than Vulkan on Steam Frame and
 // leaves the GPU free for VR rendering), Vulkan elsewhere unless overridden.

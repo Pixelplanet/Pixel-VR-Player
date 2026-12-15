@@ -180,14 +180,17 @@ private:
     void updateStereoShift();  // applies manualFocusDeg_ (only for a stereo 3D 180 / 360 video on slot 0)
     int64_t colorFormat_ = 0;
 #ifdef PIXELVR_ENABLE_DEPTH3D
-    bool depth3dEnvForceOn_ = false;
     bool depth3dPreferVulkan_ = false;
     bool depth3dModelPresent_ = false;
-    float depth3dEnvStrengthOverride_ = -1.0f;
+    bool depth3dLoadFailed_ = false;
+    Depth3DModelStamp depth3dModelStamp_{};
+    Depth3DModelStamp depth3dFailedStamp_{};
+    std::chrono::steady_clock::time_point depth3dLastModelCheck_{};
     std::string depth3dModelParam_;
     uint64_t depth3dPerfCount_ = 0;
     double depth3dPerfDepthMs_ = 0.0;
     double depth3dPerfUploadMs_ = 0.0;
+    void refreshDepth3dModelStatus(std::chrono::steady_clock::time_point now, bool force = false);
     bool depth3dEffectiveEnabled() const;
     Depth3DParams depth3dEffectiveParams() const;
     bool depth3dModelUsable() const;

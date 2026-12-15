@@ -139,8 +139,7 @@ public:
     void setVideoDepthConfig(int slot, bool enabled, const Depth3DParams& params);
     bool depth3dHasDepth(int slot) const {
         if (slot < 0 || slot >= kMaxVideoSlots) return false;
-        const VideoSlot& v = videoSlots_[slot];
-        return v.depthHasMap || v.depthFade > 1e-4f;
+        return videoSlots_[slot].depthState.hasDepth();
     }
     bool updateVideoDepth(int slot, int width, int height, const uint16_t* depth16,
                           bool sceneCut, double* uploadMsOut = nullptr);
@@ -2207,13 +2206,7 @@ private:
         VkCommandBuffer depthUploadCmd = VK_NULL_HANDLE;
         VkFence depthUploadFence = VK_NULL_HANDLE;
         bool depthUploadPending = false;
-        bool depthEnabled = false;
-        Depth3DParams depthParams{};
-        float depthFade = 0.0f;
-        bool depthHasMap = false;
-        int depthCurrIdx = 0;
-        float depthBlend = 1.0f;
-        float depthBlendDuration = 0.055f;
+        Depth3DSlotState depthState{};
         std::chrono::steady_clock::time_point depthLastUploadAt{};
 
         // Async 512x288 RGBA GPU readback from resolveImage for HW-decoded 2D-to-3D.

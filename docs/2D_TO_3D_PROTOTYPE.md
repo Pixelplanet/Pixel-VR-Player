@@ -80,8 +80,8 @@ default, and a **`Reset to Defaults`** row to restore all tuning sliders at once
 | --- | --- | --- | --- |
 | **Depth Strength** | `0.00` .. `2.00` | **`0.40`** | Overall disparity multiplier (0.00 = flat, 1.00 = 0.6%/eye raw range). |
 | **Screen Plane** | `10% front` .. `70% front` (`zeroPlane` `0.90` .. `0.30`) | **`35% front`** (`0.65`) | Which depth sits at the screen plane (0 disparity). Higher = more of the scene pops out in front and less pushes behind. |
-| **Pop-out Limit** | `0.00%` .. `1.00%` / eye | **`0.25%`** / eye | Hard cap on crossed (near) disparity in front of the screen. |
-| **Background Limit** | `0.15%` .. `1.00%` / eye | **`0.40%`** / eye | Hard cap on uncrossed (far) disparity behind the screen. |
+| **Pop-out Limit** | `0.00%` .. `1.00%` / eye (9 steps starting at `0.00%`, `0.05%`, `0.10%`) | **`0.25%`** / eye | Hard safety ceiling on crossed (near) disparity in front of the screen. Only clamps above the current Strength (~`0.08%` at default `0.40`); primarily acts at higher Strength or more forward Screen Plane (or when lowered to `0.00%`–`0.05%`). |
+| **Background Limit** | `0.05%` .. `1.00%` / eye (9 steps starting at `0.05%`, `0.10%`, `0.15%`) | **`0.40%`** / eye | Hard safety ceiling on uncrossed (far) disparity behind the screen. Only clamps above the current Strength (~`0.16%` at default `0.40`); primarily acts at higher Strength to prevent eye divergence (or when lowered to `0.05%`–`0.15%`). |
 | **Depth Smoothing** | `Off` .. `Max` (`0.00` .. `1.00`) | **`Medium`** (`0.50`) | Temporal smoothing speed (controls both worker IIR alpha and GPU depth cross-fade duration; scene cuts still snap). |
 | **Edge Softness** | `Off` .. `Max` (`0.00` .. `1.00`) | **`Medium`** (`0.50`) | Disocclusion cliff guard threshold (`1.0` off → `0.15` medium → `0.02` max) and horizontal border fade (`1%` → `2%` → `3%`). |
 
@@ -99,16 +99,20 @@ per eye uncrossed vs ~0.012% per eye crossed at p95). The new defaults address
 all three points directly:
 
 - **~39% less depth behind the screen:** shifting `zeroPlane` from `0.85` to
-  `0.65` (`35% front`) and `strength` from `0.50` to `0.40` lowers far
-  background shift at `d = 0` from `0.255%/eye` to `0.156%/eye`, and lowering
-  **Background Limit** from `0.60%` to `0.40%/eye` prevents excessive eye
-  divergence even when testing higher strengths.
+  `0.65` (`35% front`, ~24% reduction on its own) together with lowering
+  `strength` from `0.50` to `0.40` (~20% overall) lowers far background shift
+  at `d = 0` from `0.255%/eye` to `0.156%/eye`.
 - **Gentle foreground presence in front of the screen:** at `d = 0.89` (p95),
-  foreground now sits at `+0.058%/eye` (`+0.084%/eye` at `d = 1.0`), and
-  **Pop-out Limit** is `0.25%/eye` (up from `0.15%/eye`) so moving **Screen
-  Plane** further forward is visibly felt without crossing into strain.
+  foreground now sits at `+0.058%/eye` (`+0.084%/eye` at `d = 1.0`).
 - **~20% less total disparity:** overall range drops from `0.30%/eye` (`0.60%`
   binocular) to `0.24%/eye` (`0.48%` binocular).
+- **Non-clipping safety ceilings at default Strength:** the default **Pop-out
+  Limit** (`0.25%/eye`, up from `0.15%`) and **Background Limit** (`0.40%/eye`,
+  down from `0.60%`) intentionally sit above the default `strength = 0.40`
+  peaks (`+0.084%` / `-0.156%`) so the default depth gradient is not flattened;
+  they kick in as comfort ceilings when testing higher **Depth Strength**
+  (`> ~1.0`) or pushing **Screen Plane** further forward, while the low steps
+  (`0.00%`–`0.15%`) allow explicit clamping even at default strength.
 
 ## Environment variables
 
@@ -193,12 +197,16 @@ paths.
 
 ## Headless tests
 
-Pure unit tests (no model required — settings round-trip in a scratch `HOME`,
-disparity mapping from slider values, push-constant packing, smooth fade, and
-reference warp sign/caps):
+Pure unit tests (no model required — settings round-trip and session env-override
+checks in a scratch `HOME`, model file stamp detection, disparity mapping and
+caps, push-constant packing, smooth fade, renderer slot state machine, reference
+warp sign/caps, and GLSL shader parity between `shaders/quad.frag`,
+`shaders/video_quad.frag`, and `depth3dReferenceWarp`):
 
 ```sh
 build/bin/depth3d_test --self-test
+# or via CTest (registered when PIXELVR_ENABLE_DEPTH3D=ON and PIXELVR_BUILD_TOOLS=ON):
+ctest --test-dir build --output-on-failure
 ```
 
 Full end-to-end ZipDepth inference on the synthetic perspective scene
