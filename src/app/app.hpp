@@ -180,13 +180,20 @@ private:
     void updateStereoShift();  // applies manualFocusDeg_ (only for a stereo 3D 180 / 360 video on slot 0)
     int64_t colorFormat_ = 0;
 #ifdef PIXELVR_ENABLE_DEPTH3D
-    bool depth3dEnabled_ = false;
+    bool depth3dEnvForceOn_ = false;
     bool depth3dPreferVulkan_ = false;
-    float depth3dStrength_ = kDepth3DDefaultStrength;
+    bool depth3dModelPresent_ = false;
+    float depth3dEnvStrengthOverride_ = -1.0f;
     std::string depth3dModelParam_;
     uint64_t depth3dPerfCount_ = 0;
     double depth3dPerfDepthMs_ = 0.0;
     double depth3dPerfUploadMs_ = 0.0;
+    bool depth3dEffectiveEnabled() const;
+    Depth3DParams depth3dEffectiveParams() const;
+    bool depth3dModelUsable() const;
+    bool depth3dEligibleForScreen(int slot) const;
+    bool depth3dDockToggleActive() const;
+    void toggleDepth3D();
 #endif
     // Menu nav stick auto-repeat: -1/+1 to step (initial press + hold), else 0.
     int navStep(float axisY, std::chrono::steady_clock::time_point now);
@@ -524,6 +531,7 @@ private:
         bool subtitle = false;  // a subtitle row (index -1 = off): no reload
         bool unusable = false;  // a picture subtitle track: listed so people see why it can't be picked
         std::string help;       // what this row is, in a sentence (shown under the title while it is selected)
+        bool openFormat = false;  // opens the 3D / VR Format menu (always reachable on video screens)
     };
     std::vector<TrackRow> trackRows_;
     void downloadFocusedEntry();    // network entry: download (a folder asks first)
@@ -565,6 +573,7 @@ private:
         std::chrono::steady_clock::time_point depth3dLastSubmitAt{};
         std::vector<uint8_t> depth3dGrabRgba;
         bool depth3dWasSeekPending = false;
+        bool depth3dResetAfterFade = false;
 #endif
 #endif
         bool open = false;

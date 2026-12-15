@@ -207,15 +207,14 @@ float wrapAngle(float a) { return std::atan2(std::sin(a), std::cos(a)); }
 #ifdef PIXELVR_ENABLE_DEPTH3D
 App::App() {
     const char* enabled = std::getenv("PIXELVR_2D3D");
-    depth3dEnabled_ = enabled != nullptr && std::strcmp(enabled, "1") == 0;
-    if (!depth3dEnabled_) return;
-    depth3dStrength_ = kDepth3DDefaultStrength;
+    depth3dEnvForceOn_ = enabled != nullptr && std::strcmp(enabled, "1") == 0;
     const char* strength = std::getenv("PIXELVR_2D3D_STRENGTH");
     if (strength != nullptr && *strength != '\0') {
         char* end = nullptr;
         const float parsed = std::strtof(strength, &end);
-        if (end != strength && *end == '\0' && std::isfinite(parsed))
-            depth3dStrength_ = std::clamp(parsed, 0.0f, kDepth3DMaxStrength);
+        if (end != strength && *end == '\0' && std::isfinite(parsed)) {
+            depth3dEnvStrengthOverride_ = std::clamp(parsed, 0.0f, kDepth3DMaxStrength);
+        }
     }
     depth3dPreferVulkan_ = depth3dDefaultPreferVulkan();
     if (const char* gpu = std::getenv("PIXELVR_2D3D_GPU"); gpu != nullptr && *gpu != '\0') {
@@ -229,8 +228,61 @@ App::App() {
         depth3dModelParam_ = (fs::path(home != nullptr ? home : ".") /
             ".local/share/pixelvr/depth3d/zipdepth-512x288.ncnn.param").string();
     }
-    PIXELVR_LOG_INFO("2D3D enabled: ZipDepth ncnn (backend=%s, strength=%.2f)",
-                     depth3dPreferVulkan_ ? "vulkan" : "cpu", depth3dStrength_);
+    depth3dModelPresent_ = depth3dModelFilesPresent(depth3dModelParam_);
+    settings_.setDepth3dModelPresent(depth3dModelPresent_);
+    const Depth3DParams p = depth3dEffectiveParams();
+    PIXELVR_LOG_INFO("2D3D: model %s (backend=%s, state=%s, str=%.2f, plane=%.2f, near=%.2f%%, far=%.2f%%)",
+                     depth3dModelPresent_ ? "present" : "not found",
+                     depth3dPreferVulkan_ ? "vulkan" : "cpu",
+                     depth3dEffectiveEnabled() ? "on" : "off",
+                     p.strength, p.zeroPlane, p.maxNearUv * 100.0f, p.maxFarUv * 100.0f);
+}
+
+bool App::depth3dEffectiveEnabled() const {
+    return depth3dEnvForceOn_ || settings_.depth3dEnabled();
+}
+
+Depth3DParams App::depth3dEffectiveParams() const {
+    Depth3DParams p = settings_.depth3dParams();
+    if (depth3dEnvStrengthOverride_ >= 0.0f) {
+        p.strength = depth3dEnvStrengthOverride_;
+    }
+    return depth3dClampParams(p);
+}
+
+bool App::depth3dModelUsable() const {
+    if (!depth3dModelPresent_) return false;
+#ifdef PIXELVR_HAVE_MEDIA
+    const auto& w = screens_[0].depth3dWorker;
+    if (w && !w->modelReady() && !w->modelError().empty()) return false;
+#endif
+    return true;
+}
+
+bool App::depth3dEligibleForScreen(int slot) const {
+#ifdef PIXELVR_HAVE_MEDIA
+    if (slot != 0 || !depth3dModelUsable()) return false;
+    const ScreenState& sc = screens_[0];
+    return sc.open && !sc.web && !sc.picture && !sc.openAbandoned &&
+           !sc.engine.audioOnly() && sc.projection == 0 && sc.stereo == 0;
+#else
+    (void)slot;
+    return false;
+#endif
+}
+
+bool App::depth3dDockToggleActive() const {
+    return selectedScreen_ == 0 && depth3dEligibleForScreen(0);
+}
+
+void App::toggleDepth3D() {
+    const bool next = !depth3dEffectiveEnabled();
+    depth3dEnvForceOn_ = false;
+    settings_.setDepth3dEnabled(next);
+    renderer_.setScreenTitle(selectedScreen_, next ? "2D to 3D on" : "2D to 3D off", 2.0f);
+    const int pH = renderer_.pointerHand();
+    xr_.triggerHaptic((pH >= 0 && pH <= 1) ? pH : 1, 0.020f, 0.0f, 0.45f);
+    PIXELVR_LOG_INFO("2D3D: toggled %s", next ? "on" : "off");
 }
 #else
 App::App() = default;
@@ -642,6 +694,7 @@ void App::loadMedia(const std::string& path, int slot, bool fromQueue) {
         sc.depth3dLastSubmittedSerial = 0;
         sc.depth3dLastSubmitAt = {};
         sc.depth3dWasSeekPending = false;
+        sc.depth3dResetAfterFade = false;
         if (sc.depth3dWorker) sc.depth3dWorker->reset();
         renderer_.clearVideoDepth(slot);
 #endif
@@ -2903,10 +2956,15 @@ void App::openTracksMenu() {
             if (s.usable == usable) subs.push_back(s);
         }
     }
-    if (audio.size() < 2 && video.size() < 2 && subs.empty()) return;
+#ifdef PIXELVR_ENABLE_DEPTH3D
+    const bool showFormatRow = !cur().engine.audioOnly();
+#else
+    const bool showFormatRow = false;
+#endif
+    if (!showFormatRow && audio.size() < 2 && video.size() < 2 && subs.empty()) return;
     actionMenu_.visible = true;
     actionMenu_.page = menupage::Tracks;
-    actionMenu_.title = (video.size() > 1 || !subs.empty()) ? "Tracks" : "Audio Track";
+    actionMenu_.title = (showFormatRow || video.size() > 1 || !subs.empty()) ? "Tracks" : "Audio Track";
     actionMenu_.subtitle.clear();  // (the selected row's explanation, set while the menu is open)
     actionMenu_.options.clear();
     actionMenu_.optionKinds.clear();
@@ -2918,10 +2976,14 @@ void App::openTracksMenu() {
         for (char& c : s) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
         return s;
     };
-    // At most 10 rows fit the menu. Subtitles get what audio leaves (at least Off + 4), video the rest.
-    const std::size_t audioRows = audio.size() > 1 ? std::min<std::size_t>(audio.size(), subs.empty() ? 10 : 5) : 0;
+    // At most 10 rows fit the menu (reserve 1 when Video Format... is present).
+    // Subtitles get what audio leaves (at least Off + 4), video the rest.
+    const std::size_t maxTrackRows = showFormatRow ? 9 : 10;
+    const std::size_t audioRows = audio.size() > 1
+        ? std::min<std::size_t>(audio.size(), subs.empty() ? maxTrackRows : std::min<std::size_t>(5, maxTrackRows))
+        : 0;
     const int curSub = cur().engine.subtitleStream();
-    for (std::size_t i = 0; i < audioRows && trackRows_.size() < 10; ++i) {
+    for (std::size_t i = 0; i < audioRows && trackRows_.size() < maxTrackRows; ++i) {
         const bool on = audio[i].index == curAudio;
         const std::string shortName = audio[i].language.empty() ? "#" + std::to_string(i + 1) : upper(audio[i].language);
         actionMenu_.options.push_back(shortName + "|" + audio[i].label);
@@ -2930,13 +2992,13 @@ void App::openTracksMenu() {
         if (on) actionMenu_.selectedOption = static_cast<int>(trackRows_.size());
         trackRows_.push_back({true, audio[i].index, false, false, help});
     }
-    if (!subs.empty()) {
+    if (!subs.empty() && trackRows_.size() < maxTrackRows) {
         actionMenu_.options.push_back("Off|No subtitles");
         actionMenu_.optionKinds.push_back(2 + (curSub < 0 ? 16 : 0));
         if (audioRows == 0 && curSub < 0) actionMenu_.selectedOption = static_cast<int>(trackRows_.size());
         trackRows_.push_back({false, -1, true, false, "Subtitles are switched off."});
         using SI = MediaEngine::StreamInfo;
-        for (std::size_t i = 0; i < subs.size() && trackRows_.size() < 10; ++i) {
+        for (std::size_t i = 0; i < subs.size() && trackRows_.size() < maxTrackRows; ++i) {
             const SI& st = subs[i];
             const bool on = st.index == curSub;
             // What it is, in plain words (people don't know what "forced" or "SDH" means), and a sentence
@@ -2975,13 +3037,19 @@ void App::openTracksMenu() {
             trackRows_.push_back({false, st.index, true, !st.usable, help});
         }
     }
-    for (std::size_t i = 0; video.size() > 1 && i < video.size() && trackRows_.size() < 10; ++i) {
+    for (std::size_t i = 0; video.size() > 1 && i < video.size() && trackRows_.size() < maxTrackRows; ++i) {
         const bool on = video[i].index == curVideo;
         actionMenu_.options.push_back("#" + std::to_string(i + 1) + "|" + video[i].label);
         actionMenu_.optionKinds.push_back(3 + (on ? 16 : 0));
         trackRows_.push_back({false, video[i].index, false, false,
                               on ? std::string("Video track: this one is playing.")
                                  : std::string("Video track. The video reloads at the same position.")});
+    }
+    if (showFormatRow) {
+        actionMenu_.options.push_back("Video Format...");
+        actionMenu_.optionKinds.push_back(0);
+        trackRows_.push_back({false, -1, false, false,
+                              "Change 2D / 3D / VR180 / VR360 projection and stereo format.", true});
     }
     actionMenu_.options.push_back("Close");
     actionMenu_.optionKinds.push_back(0);
@@ -3153,7 +3221,7 @@ void App::updateButtonLabels(std::chrono::steady_clock::time_point nowT, bool la
                           actionMenu_.page == menupage::ShareLogin);
 #ifdef PIXELVR_HAVE_FREETYPE
     // Options opens File Actions on the Files tab, a download's menu on the Downloads tab, and closes
-    // an open action menu (not the share editor); it does nothing in Settings.
+    // an open action menu (not the share editor); on 2D-to-3D tuning sliders it resets the selected row.
     st.optionsWork = !settings_.isOpen() &&
                      (actionMenu_.visible ? (actionMenu_.page != menupage::ShareEditor && actionMenu_.page != menupage::ShareLogin)
                                          : (browser_.isOpen() || downloadsWindow_));
@@ -3162,6 +3230,10 @@ void App::updateButtonLabels(std::chrono::steady_clock::time_point nowT, bool la
     st.noStick = false;
 #else
     st.recenterWorks = settings_.isOpen();
+#endif
+#ifdef PIXELVR_ENABLE_DEPTH3D
+    st.resetDefault = settings_.isOpen() && settings_.onResettableDepth3DRow();
+    if (st.resetDefault) st.optionsWork = true;
 #endif
     st.laserOnWeb = laserOnWeb;
     st.mediaOpen = cur().open;
@@ -6479,39 +6551,55 @@ int App::run() {
                 }
                 sc.depth3dWasSeekPending = seekNow;
 
-                const bool depth3dEligible = depth3dEnabled_ && slot == 0 && sc.projection == 0 && sc.stereo == 0 &&
-                                             !sc.engine.audioOnly();
-                renderer_.setVideoDepthConfig(slot, depth3dEligible, depth3dStrength_);
-                if (!depth3dEligible) {
+                const bool depth3dMediaEligible = depth3dEligibleForScreen(slot);
+                const bool depth3dEligible = depth3dMediaEligible && depth3dEffectiveEnabled();
+                const Depth3DParams depth3dParams = depth3dEffectiveParams();
+                renderer_.setVideoDepthConfig(slot, depth3dEligible, depth3dParams);
+                if (!depth3dMediaEligible) {
                     renderer_.clearVideoDepth(slot);
                 } else {
-                    if (!sc.depth3dWorker) {
-                        sc.depth3dWorker = std::make_unique<Depth3DWorker>(depth3dModelParam_, depth3dPreferVulkan_);
-                    }
-                    DepthMap dmap;
-                    if (sc.depth3dWorker->take(dmap)) {
-                        double uploadMs = 0.0;
-                        if (renderer_.updateVideoDepth(slot, dmap.width, dmap.height,
-                                                       dmap.depth16.data(), dmap.sceneCut, &uploadMs)) {
-                            ++depth3dPerfCount_;
-                            depth3dPerfDepthMs_ += dmap.depthMs;
-                            depth3dPerfUploadMs_ += uploadMs;
-                        }
-                    }
                     renderer_.advanceVideoDepth(slot, dt);
-                    if (sc.engine.drmActive()) {
-                        uint64_t grabSerial = 0;
-                        if (sc.depth3dWorker->canAccept() &&
-                            renderer_.takeDepthGrab(slot, sc.depth3dGrabRgba, grabSerial)) {
-                            if (sc.depth3dWorker->submitRgba512x288(std::move(sc.depth3dGrabRgba), grabSerial)) {
-                                sc.depth3dLastSubmitAt = now;
+                    if (!depth3dEligible) {
+                        renderer_.setDepthGrabWanted(slot, false);
+                        if (!renderer_.depth3dHasDepth(slot) && sc.depth3dWorker && !sc.depth3dResetAfterFade) {
+                            sc.depth3dWorker->reset();
+                            sc.depth3dLastSubmittedSerial = 0;
+                            sc.depth3dLastSubmitAt = {};
+                            sc.depth3dResetAfterFade = true;
+                        }
+                    } else {
+                        sc.depth3dResetAfterFade = false;
+                        if (!sc.depth3dWorker) {
+                            sc.depth3dWorker = std::make_unique<Depth3DWorker>(depth3dModelParam_, depth3dPreferVulkan_);
+                        }
+                        sc.depth3dWorker->setTemporalSmoothing(depth3dParams.smoothing);
+                        if (!sc.depth3dWorker->modelReady() && !sc.depth3dWorker->modelError().empty()) {
+                            settings_.setDepth3dModelPresent(false);
+                        }
+                        DepthMap dmap;
+                        if (sc.depth3dWorker->take(dmap)) {
+                            double uploadMs = 0.0;
+                            if (renderer_.updateVideoDepth(slot, dmap.width, dmap.height,
+                                                           dmap.depth16.data(), dmap.sceneCut, &uploadMs)) {
+                                ++depth3dPerfCount_;
+                                depth3dPerfDepthMs_ += dmap.depthMs;
+                                depth3dPerfUploadMs_ += uploadMs;
                             }
                         }
-                        const bool paceOk = sc.depth3dLastSubmitAt.time_since_epoch().count() == 0 ||
-                                            (now - sc.depth3dLastSubmitAt) >= std::chrono::milliseconds(45);
-                        renderer_.setDepthGrabWanted(slot, paceOk && sc.depth3dWorker->canAccept());
-                    } else {
-                        renderer_.setDepthGrabWanted(slot, false);
+                        if (sc.engine.drmActive()) {
+                            uint64_t grabSerial = 0;
+                            if (sc.depth3dWorker->canAccept() &&
+                                renderer_.takeDepthGrab(slot, sc.depth3dGrabRgba, grabSerial)) {
+                                if (sc.depth3dWorker->submitRgba512x288(std::move(sc.depth3dGrabRgba), grabSerial)) {
+                                    sc.depth3dLastSubmitAt = now;
+                                }
+                            }
+                            const bool paceOk = sc.depth3dLastSubmitAt.time_since_epoch().count() == 0 ||
+                                                (now - sc.depth3dLastSubmitAt) >= std::chrono::milliseconds(45);
+                            renderer_.setDepthGrabWanted(slot, paceOk && sc.depth3dWorker->canAccept());
+                        } else {
+                            renderer_.setDepthGrabWanted(slot, false);
+                        }
                     }
                 }
 #endif
@@ -9124,7 +9212,9 @@ int App::run() {
 #ifdef PIXELVR_HAVE_MEDIA
                                     if (chosen < static_cast<int>(trackRows_.size()) && cur().open) {
                                         const TrackRow tr = trackRows_[static_cast<std::size_t>(chosen)];
-                                        if (tr.unusable) {
+                                        if (tr.openFormat) {
+                                            openFormatMenu();
+                                        } else if (tr.unusable) {
                                             renderer_.setScreenTitle(selectedScreen_, "This subtitle format can't be shown", 5.0f);
                                         } else if (tr.subtitle) {  // at once, no reload
                                             cur().engine.setSubtitleStream(tr.index);
@@ -9677,10 +9767,27 @@ int App::run() {
                         listA = true;
                     }
                 }
+#ifdef PIXELVR_ENABLE_DEPTH3D
+                if (in.options && settings_.onResettableDepth3DRow()) {
+                    if (settings_.resetSelectedDepth3DRow()) {
+                        depth3dEnvStrengthOverride_ = -1.0f;
+                        const int pH = renderer_.pointerHand();
+                        xr_.triggerHaptic((pH >= 0 && pH <= 1) ? pH : 1, 0.020f, 0.0f, 0.4f);
+                    }
+                }
+#endif
                 if (stepped || (((in.select && (hovered >= 0 || std::fabs(in.thumbstickY) > 0.25f)) || in.togglePlay) &&
                                 (!listPage || laserRow >= 0 || listA))) {
                     const int seg = (!stepped && laserRow >= 0) ? renderer_.settingsSegmentHovered() : -1;
                     auto act = stepped ? stepAct : (seg >= 0) ? settings_.activateSegment(seg) : settings_.press();
+#ifdef PIXELVR_ENABLE_DEPTH3D
+                        if (act == SettingsMenu::Action::ToggleDepth3D) {
+                            depth3dEnvForceOn_ = false;
+                        } else if (act == SettingsMenu::Action::CycleDepth3DStrength ||
+                                   act == SettingsMenu::Action::ResetDepth3DDefaults) {
+                            depth3dEnvStrengthOverride_ = -1.0f;
+                        }
+#endif
                         if (act == SettingsMenu::Action::PickDownloadFolder) {
                             startDownloadDirPick();
                         } else if (act == SettingsMenu::Action::StartVaultMoveLock) {
@@ -9869,7 +9976,14 @@ int App::run() {
                             webHosts_[selectedScreen_].requestFocusReport();  // fill in the field, if any
                         }
                     } else if (cb == VulkanRenderer::CtrlButton::FormatToggle) {
-                        openFormatMenu();
+#ifdef PIXELVR_ENABLE_DEPTH3D
+                        if (depth3dDockToggleActive()) {
+                            toggleDepth3D();
+                        } else
+#endif
+                        {
+                            openFormatMenu();
+                        }
                     } else if (cb == VulkanRenderer::CtrlButton::AudioToggle) {
                         openTracksMenu();
                     } else if (cb == VulkanRenderer::CtrlButton::ScreenToggle) {
@@ -10329,9 +10443,11 @@ int App::run() {
 
                 // The Tracks pill: the audio language and the subtitle state ("ENG \xC2\xB7 Subs GER",
                 // "ENG \xC2\xB7 Subs Off"); "Audio 2" when the track names no language (never the codec).
-                // Nothing to choose: "Tracks" in the disabled colour.
+                // Nothing to choose: "Tracks" in the disabled colour (with 2D-to-3D compiled in,
+                // every video screen enables it so "Video Format..." is always reachable).
                 std::string aLabel = "Tracks";
                 bool aEnabled = false;
+                bool hasTrackChoices = false;
                 if (cur().open && !cur().web && !cur().picture && !cur().openAbandoned) {  // only an engine that is this screen's
                     const auto aStreams = cur().engine.audioStreams();
                     const auto sStreams = cur().engine.subtitleStreams();  // also ones that only explain themselves
@@ -10354,7 +10470,11 @@ int App::run() {
                         break;
                     }
                     if (audioPart.empty()) audioPart = "Audio";
-                    aEnabled = (aStreams.size() > 1) || cur().engine.videoStreams().size() > 1 || !sStreams.empty();
+                    hasTrackChoices = (aStreams.size() > 1) || cur().engine.videoStreams().size() > 1 || !sStreams.empty();
+                    aEnabled = hasTrackChoices;
+#ifdef PIXELVR_ENABLE_DEPTH3D
+                    if (!cur().engine.audioOnly()) aEnabled = true;
+#endif
                     if (!sStreams.empty()) {
                         std::string subPart = "Subs Off";
                         const int curS = cur().engine.subtitleStream();
@@ -10365,7 +10485,7 @@ int App::run() {
                             break;
                         }
                         aLabel = audioPart + " \xC2\xB7 " + subPart;
-                    } else if (aEnabled) {
+                    } else if (hasTrackChoices) {
                         aLabel = audioPart.rfind("Audio", 0) == 0 ? audioPart : "Audio: " + audioPart;
                     }
                 }
@@ -10388,6 +10508,21 @@ int App::run() {
                 // What a click on each right-hand pill does (their hover tooltips).
                 std::string fTip = "3D Format...", aTip = aEnabled ? "Audio & Subtitles..." : "Only one track",
                             sTip = "Level the view in front of you";
+                bool fActive = false;
+                bool fDepth3d = false;
+#ifdef PIXELVR_ENABLE_DEPTH3D
+                if (cur().open && !cur().web && !cur().picture && !cur().openAbandoned && !cur().engine.audioOnly()) {
+                    aTip = hasTrackChoices ? "Audio, Subtitles & Video Format..." : "Video Format...";
+                }
+                if (depth3dDockToggleActive()) {
+                    const bool d3dOn = depth3dEffectiveEnabled();
+                    fLabel = d3dOn ? "3D: On" : "3D: Off";
+                    fTip = d3dOn ? "Turn 2D-to-3D off (Format is in Tracks)"
+                                 : "Turn 2D-to-3D on (Format is in Tracks)";
+                    fActive = d3dOn;
+                    fDepth3d = true;
+                }
+#endif
                 if (settings_.projectionMode() == 0) {
                     const bool wall = groupedScreen(selectedScreen_) && !arrangement_.flat && arrangement_.order.size() > 1;
                     sTip = wall ? "Curve on / off" : "More curve (then flat again)";
@@ -10401,6 +10536,8 @@ int App::run() {
                     aEnabled = true;
                     fTip = "";
                     aTip = "Slideshow pace (3, 5, 10, 20 s)";
+                    fActive = false;
+                    fDepth3d = false;
                 }
                 if (cur().web) {  // browser screens: F11 and the keyboard instead
                     fLabel = "Fullscreen";
@@ -10408,8 +10545,10 @@ int App::run() {
                     aEnabled = true;
                     fTip = "Page fullscreen (F11)";
                     aTip = "Type into the page";
+                    fActive = false;
+                    fDepth3d = false;
                 }
-                renderer_.setHudLabels(fLabel, aLabel, sLabel, !cur().picture, aEnabled);
+                renderer_.setHudLabels(fLabel, aLabel, sLabel, !cur().picture, aEnabled, fActive, fDepth3d);
                 renderer_.setHudTips(fTip, aTip, sTip);
                 renderer_.setTransport(controlsUp, progress, paused || (cur().picture && cur().open && !cur().show.playing()),
                                        elapsed, total);
@@ -10586,17 +10725,29 @@ int App::run() {
                             const uint64_t dDec = (dec >= perf5sLastDecoded_) ? (dec - perf5sLastDecoded_) : dec;
                             const double rateFps = clipEngineOpening(cur()) ? 0.0 : cur().engine.frameRate();
                             const char* modeLabel = "off";
+                            std::string tuningTag;
                             double avgDepthMs = 0.0;
                             double avgUploadMs = 0.0;
                             double depthFps = 0.0;
 #ifdef PIXELVR_ENABLE_DEPTH3D
                             const ScreenState& s0 = screens_[0];
-                            if (depth3dEnabled_ && selectedScreen_ == 0 && s0.projection == 0 && s0.stereo == 0) {
+                            if (depth3dEffectiveEnabled() && selectedScreen_ == 0 && depth3dEligibleForScreen(0)) {
                                 if (s0.depth3dWorker && s0.depth3dWorker->modelReady()) {
                                     modeLabel = s0.depth3dWorker->usingVulkan() ? "on (vulkan)" : "on (cpu)";
                                 } else {
                                     modeLabel = "on (loading)";
                                 }
+                                const Depth3DParams dp = depth3dEffectiveParams();
+                                char tbuf[128];
+                                std::snprintf(tbuf, sizeof(tbuf),
+                                              " [str=%.2f plane=%.2f near=%.2f%% far=%.2f%% smooth=%.2f edge=%.2f]",
+                                              static_cast<double>(dp.strength),
+                                              static_cast<double>(dp.zeroPlane),
+                                              static_cast<double>(dp.maxNearUv * 100.0f),
+                                              static_cast<double>(dp.maxFarUv * 100.0f),
+                                              static_cast<double>(dp.smoothing),
+                                              static_cast<double>(dp.edgeGuard));
+                                tuningTag = tbuf;
                                 if (depth3dPerfCount_ > 0) {
                                     const double dn = static_cast<double>(depth3dPerfCount_);
                                     avgDepthMs = depth3dPerfDepthMs_ / dn;
@@ -10609,9 +10760,9 @@ int App::run() {
                             depth3dPerfUploadMs_ = 0.0;
 #endif
                             PIXELVR_LOG_INFO(
-                                "PERF 5s: 2d3d=%s | video dropped/late %llu, clock waits %llu, presented %llu "
+                                "PERF 5s: 2d3d=%s%s | video dropped/late %llu, clock waits %llu, presented %llu "
                                 "(%.1f/%.2f fps, decode %.1f fps) | depth %.2f ms, upload %.2f ms, depth_fps %.2f",
-                                modeLabel,
+                                modeLabel, tuningTag.c_str(),
                                 static_cast<unsigned long long>(dLate),
                                 static_cast<unsigned long long>(dWaits),
                                 static_cast<unsigned long long>(perf5sPresented_),

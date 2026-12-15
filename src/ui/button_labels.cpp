@@ -154,6 +154,7 @@ std::string buttonLabelText(InputAction a, const ButtonLabelState& s) {
     if (s.context == C::Menus) {
         if (shiftBumper) return "Shift";
         if ((t->flags & kNotInDialog) && s.dialog) return std::string();
+        if (a == InputAction::Options && s.resetDefault) return "Reset Default";
         if ((t->flags & kMenusNeedOptions) && !s.optionsWork) return std::string();
         if ((t->flags & kMenusNeedRecenter) && !s.recenterWorks) return std::string();
         if ((t->flags & kMenusStick) && s.noStick) return std::string();
