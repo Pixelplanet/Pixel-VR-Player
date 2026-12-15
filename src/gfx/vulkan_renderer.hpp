@@ -1185,7 +1185,7 @@ public:
     };
     static constexpr int kSettingsKindSegmented = 6;
     static constexpr int kSettingsKindReadOnly = 11;  // a table line (the Buttons pages): no control, no hover
-    // Rail hover id of the Settings section list's 7th entry (3..8 are the first six, 9 is Lock Vault).
+    // Rail hover id of the 7th sub-tab (Vault when unlocked) shared by Files and Settings (3..8 are 0..5, 9 is Lock Vault).
     static constexpr int kSettingsRail7HoverId = 30;
     // Settings with buttons: the rail entry of the page shown, the one marked while the focus is on
     // the section list (-1: the focus is on the page, its selected row is drawn like a hovered one),

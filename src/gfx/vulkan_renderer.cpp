@@ -419,7 +419,9 @@ inline int subHoverId(int /*page*/, int sub) {
     return (sub >= 6) ? VulkanRenderer::kSettingsRail7HoverId : 3 + sub;
 }
 constexpr float kDownloadsSubY[3] = {-0.05f, -0.14f, -0.23f};
-constexpr float kFilesSubY[7] = {-0.01f, -0.076f, -0.142f, -0.208f, -0.274f, -0.340f, -0.406f};
+// Home, Videos, Music, Network, Download folder, Bookmarks, Vault (when unlocked).
+// Starts below the "PLACES" header (railDividerY() - 0.015f) with clearance for Vault + Lock Vault.
+constexpr float kFilesSubY[7] = {-0.036f, -0.097f, -0.158f, -0.219f, -0.280f, -0.341f, -0.402f};
 constexpr float kHitPad = 0.004f;  // laser targets are slightly larger than drawn
 
 inline UiRect mainTab(int s) { return {kRailCx, mainTabY(s), kRailItemHalfW, mainTabHalfH()}; }
@@ -428,10 +430,11 @@ inline UiRect mainTabIncogBtn(int s) { return {-0.574f, mainTabY(s), 0.044f, mai
 inline UiRect subTab(int page, int sub) {
     if (page == 2) return {kRailCx, subY(kSettingsSubY[sub]), kRailItemHalfW, subHalfH(0.030f)};
     if (page == 1) return {kRailCx, subY(kDownloadsSubY[sub]), kRailItemHalfW, subHalfH(0.032f)};
-    return {kRailCx, subY(kFilesSubY[sub]), kRailItemHalfW, subHalfH(0.030f)};
+    return {kRailCx, subY(kFilesSubY[sub]), kRailItemHalfW, subHalfH(0.025f)};
 }
 inline UiRect lockVaultButton(int page) {
-    return {kRailCx, subY((page == 0 || page == 2) ? -0.478f : -0.47f), kRailItemHalfW, subHalfH(0.030f)};
+    const float y = (page == 0) ? -0.476f : ((page == 2) ? -0.478f : -0.47f);
+    return {kRailCx, subY(y), kRailItemHalfW, subHalfH(0.030f)};
 }
 
 constexpr float kHeaderY = 0.455f;
@@ -9138,7 +9141,6 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
 
         // Sub-navigation items in rail (contextual to Files / Downloads / Settings)
         const float* setSubY = hub::kSettingsSubY;
-        const float* dlSubY = hub::kDownloadsSubY;
         const float* fileSubY = hub::kFilesSubY;
         const bool isSet = (activeMainTab == 2);
         const bool isDl = (activeMainTab == 1);
@@ -9151,8 +9153,9 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
         }
         const float* slateIconCol = textSecondaryCol;
         for (int sub = 0; sub < subCount; ++sub) {
-            const float sy = hub::subY(isSet ? setSubY[sub] : (isDl ? dlSubY[sub] : fileSubY[sub]));
-            const float sH = hub::subHalfH(isDl ? 0.032f : 0.030f);
+            const UiRect sr = hub::subTab(activeMainTab, sub);
+            const float sy = sr.cy;
+            const float sH = sr.hh;
             const bool hov = (browserSidebarHovered_ == hub::subHoverId(activeMainTab, sub));
             const bool subAct = (sub == activeSubTab);
             // Settings: the section marked with the buttons (Up from a page's first row), in the accent.
