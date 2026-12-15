@@ -786,24 +786,261 @@ static void testMusicViewLayout() {
         const float artistBot = l.infoArtistY - 0.5f * l.infoArtistH;
         const float albumTop = l.infoAlbumY + 0.5f * l.infoAlbumH;
         const float albumBot = l.infoAlbumY - 0.5f * l.infoAlbumH;
-        const bool leftYOk = titleTop < coverBottom - 0.01f && titleBot > artistTop &&
-                             artistBot > albumTop && albumBot >= -0.85f;
+        const bool leftYOk = l.mode == MusicViewMode::Full && titleTop < coverBottom - 0.01f &&
+                             titleBot > artistTop && artistBot > albumTop && albumBot >= -0.85f;
         const bool leftXOk = (l.infoCx - 0.5f * l.infoMaxW) > -1.60f &&
                              (l.infoCx + 0.5f * l.infoMaxW) < panelLeft;
-        const bool headerOk = (l.headerY + 0.5f * l.headerTitleH) <= (MusicViewLayout::kPanelCy + MusicViewLayout::kPanelHh) &&
-                              (l.headerY - 0.5f * l.headerTitleH) >= MusicViewLayout::kRowsTop &&
-                              (l.headerTitleMaxW + l.headerInfoMaxW) <= (2.0f * MusicViewLayout::kPanelHw - 0.12f);
+        const bool headerOk = (l.headerY + 0.5f * l.headerTitleH) <= (l.panelCy + l.panelHh) &&
+                              (l.headerY - 0.5f * l.headerTitleH) >= l.rowsTop &&
+                              (l.headerTitleMaxW + l.headerInfoMaxW) <= (2.0f * l.panelHw - 0.12f);
         const float rowTitleTop = l.rowTitleOffY + 0.5f * l.rowTitleH;
         const float rowTitleBot = l.rowTitleOffY - 0.5f * l.rowTitleH;
         const float rowArtistTop = l.rowArtistOffY + 0.5f * l.rowArtistH;
         const float rowArtistBot = l.rowArtistOffY - 0.5f * l.rowArtistH;
-        const bool rowOk = rowTitleTop <= MusicViewLayout::kRowHalfH &&
-                           rowArtistBot >= -MusicViewLayout::kRowHalfH &&
-                           rowTitleBot > rowArtistTop &&
-                           l.rowSingleTitleH <= 2.0f * MusicViewLayout::kRowHalfH;
+        const bool rowOk = l.visibleRows >= kMusicMinFullRows && rowTitleTop <= l.rowHalfH &&
+                           rowArtistBot >= -l.rowHalfH && rowTitleBot > rowArtistTop &&
+                           l.rowSingleTitleH <= 2.0f * l.rowHalfH &&
+                           l.rowDurH <= 2.0f * l.rowHalfH && l.rowNumH <= 2.0f * l.rowHalfH;
         if (!leftYOk || !leftXOk || !headerOk || !rowOk) allFit = false;
     }
-    check(allFit, "MusicView text layout fits within cover column, panel header, and row bounds at all scales");
+    check(allFit, "MusicView text layout fits within cover column, panel header, and adaptive row bounds at all scales");
+}
+
+static bool checkLayoutBounds(const MusicViewLayout& l) {
+    const float coverBottom = music::kCoverCy - music::kCoverHalf;
+    const float panelLeft = l.panelCx - l.panelHw;
+    if (l.mode == MusicViewMode::CoverOnly) {
+        if (l.showQueuePanel || l.visibleRows != 0 || l.showAlbum || l.showRowArtist || l.infoCentered) {
+            return false;
+        }
+        const bool xOk = l.infoCx > (music::kCoverCx + music::kCoverHalf) && (l.infoCx + l.infoMaxW) <= 1.55f;
+        const float titleTop = l.infoTitleY + 0.5f * l.infoTitleH;
+        const float titleBot = l.infoTitleY - 0.5f * l.infoTitleH;
+        const float artistTop = l.infoArtistY + 0.5f * l.infoArtistH;
+        const float artistBot = l.infoArtistY - 0.5f * l.infoArtistH;
+        const bool y1Ok = titleTop <= 0.85f && titleBot > artistTop && artistBot >= -0.85f;
+        const float singleTop = l.infoSingleTitleY + 0.5f * l.infoTitleH;
+        const float singleBot = l.infoSingleTitleY - 0.5f * l.infoTitleH;
+        const bool singleOk = singleTop <= 0.85f && singleBot >= -0.85f;
+        bool wrapOk = true;
+        if (l.allowTitleWrap) {
+            const float l1Top = l.infoTitleLine1Y + 0.5f * l.infoTitleH;
+            const float l1Bot = l.infoTitleLine1Y - 0.5f * l.infoTitleH;
+            const float l2Top = l.infoTitleLine2Y + 0.5f * l.infoTitleH;
+            const float l2Bot = l.infoTitleLine2Y - 0.5f * l.infoTitleH;
+            const float wArtTop = l.infoArtistWrapY + 0.5f * l.infoArtistH;
+            const float wArtBot = l.infoArtistWrapY - 0.5f * l.infoArtistH;
+            const float s1Top = l.infoSingleLine1Y + 0.5f * l.infoTitleH;
+            const float s1Bot = l.infoSingleLine1Y - 0.5f * l.infoTitleH;
+            const float s2Top = l.infoSingleLine2Y + 0.5f * l.infoTitleH;
+            const float s2Bot = l.infoSingleLine2Y - 0.5f * l.infoTitleH;
+            wrapOk = l1Top <= 0.85f && l1Bot > l2Top && l2Bot > wArtTop && wArtBot >= -0.85f &&
+                     s1Top <= 0.85f && s1Bot > s2Top && s2Bot >= -0.85f;
+        }
+        return xOk && y1Ok && singleOk && wrapOk;
+    }
+
+    if (!l.showQueuePanel || l.visibleRows <= 0 || !l.infoCentered) return false;
+    const float titleTop = l.infoTitleY + 0.5f * l.infoTitleH;
+    const float titleBot = l.infoTitleY - 0.5f * l.infoTitleH;
+    const float artistTop = l.infoArtistY + 0.5f * l.infoArtistH;
+    const float artistBot = l.infoArtistY - 0.5f * l.infoArtistH;
+    bool leftYOk = titleTop < coverBottom - 0.01f && titleBot > artistTop && artistBot >= -0.85f;
+    if (l.showAlbum) {
+        const float albumTop = l.infoAlbumY + 0.5f * l.infoAlbumH;
+        const float albumBot = l.infoAlbumY - 0.5f * l.infoAlbumH;
+        leftYOk = leftYOk && artistBot > albumTop && albumBot >= -0.85f;
+    }
+    const bool leftXOk = (l.infoCx - 0.5f * l.infoMaxW) > -1.60f &&
+                         (l.infoCx + 0.5f * l.infoMaxW) < panelLeft;
+    const bool headerOk = (l.headerY + 0.5f * l.headerTitleH) <= (l.panelCy + l.panelHh) &&
+                          (l.headerY - 0.5f * l.headerTitleH) >= l.rowsTop &&
+                          (l.headerTitleMaxW + l.headerInfoMaxW) <= (2.0f * l.panelHw - 0.12f);
+    if (!leftYOk || !leftXOk || !headerOk) return false;
+
+    for (int i = 0; i < l.visibleRows; ++i) {
+        float cx = 0.0f, cy = 0.0f, hw = 0.0f, hh = 0.0f;
+        if (!l.rowRect(i, cx, cy, hw, hh)) return false;
+        if (cy + hh > l.rowsTop + 1e-4f || cy - hh < l.panelCy - l.panelHh - 1e-4f) return false;
+        if (l.rowTextLeftOff + 0.20f + (l.showRowDuration ? l.rowMaxDurW : 0.0f) > 2.0f * hw) return false;
+        if (l.showRowArtist) {
+            const float rTitleTop = l.rowTitleOffY + 0.5f * l.rowTitleH;
+            const float rTitleBot = l.rowTitleOffY - 0.5f * l.rowTitleH;
+            const float rArtTop = l.rowArtistOffY + 0.5f * l.rowArtistH;
+            const float rArtBot = l.rowArtistOffY - 0.5f * l.rowArtistH;
+            if (rTitleTop > hh || rArtBot < -hh || rTitleBot <= rArtTop) return false;
+        }
+        if (l.rowSingleTitleH > 2.0f * hh || l.rowDurH > 2.0f * hh || l.rowNumH > 2.0f * hh) return false;
+    }
+    return true;
+}
+
+static void testMusicViewAdaptive() {
+    std::printf("== Adaptive readable MusicView layout (angle, simplification, hysteresis, hit-test)\n");
+
+    // 1. Visual-angle round trip and curved-screen effective distance.
+    for (float h : {0.63f, 1.0f, 1.8f, 3.0f}) {
+        for (float d : {1.5f, 3.0f, 6.0f}) {
+            const float mh = musicAngleDegToModelHeight(1.25f, h, d);
+            const float deg = musicModelHeightToAngleDeg(mh, h, d);
+            if (std::fabs(deg - 1.25f) > 1e-3f) {
+                check(false, "musicModelHeightToAngleDeg <-> musicAngleDegToModelHeight round-trip");
+                return;
+            }
+        }
+    }
+    check(true, "musicModelHeightToAngleDeg <-> musicAngleDegToModelHeight round-trip");
+
+    const float head[3] = {0.0f, 0.0f, 0.0f};
+    const float center[3] = {0.0f, 0.0f, -3.0f};
+    const float xAxis[3] = {1.0f, 0.0f, 0.0f};
+    const float nAxis[3] = {0.0f, 0.0f, 1.0f};
+    const float flatDist = musicScreenEffectiveDistance(head, center, xAxis, nAxis, 1.6f, 0.0f);
+    const float curvedDist = musicScreenEffectiveDistance(head, center, xAxis, nAxis, 1.6f, 2.5f);
+    check(std::fabs(flatDist - 3.0f) < 1e-4f && curvedDist < flatDist && curvedDist > 2.4f,
+          "musicScreenEffectiveDistance accounts for screen curvature toward viewer");
+
+    // 2. Shrinking height progression: Full (9..5 rows) -> CompactQueue (5..4 rows) -> CoverOnly (0 rows).
+    bool sawFull9 = false, sawReducedFull = false, sawCompact = false, sawCoverOnly = false;
+    bool monotonicRows = true;
+    int prevRows = 99;
+    MusicViewAdaptiveState st;
+    for (int step = 0; step <= 50; ++step) {
+        const float hM = 1.80f - (1.80f - 0.55f) * (static_cast<float>(step) / 50.0f);
+        const MusicViewLayout l = computeMusicViewLayout(hM, 3.0f, 1.20f, &st);
+        st = l.adaptiveState();
+        if (l.visibleRows > prevRows) monotonicRows = false;
+        prevRows = l.visibleRows;
+        if (l.mode == MusicViewMode::Full && l.visibleRows == 9) sawFull9 = true;
+        if (l.mode == MusicViewMode::Full && l.visibleRows < 9 && l.visibleRows >= kMusicMinFullRows) {
+            sawReducedFull = true;
+        }
+        if (l.mode == MusicViewMode::CompactQueue) {
+            sawCompact = true;
+        }
+        if (l.mode == MusicViewMode::CoverOnly) sawCoverOnly = true;
+    }
+    check(sawFull9 && sawReducedFull && sawCompact && sawCoverOnly && monotonicRows,
+          "shrinking height steps Full(9) -> fewer rows -> CompactQueue -> CoverOnly monotonically");
+
+    // 3. Distance increase progression: moving far away simplifies identically.
+    bool farFull = false, farCompact = false, farCover = false;
+    MusicViewAdaptiveState stFar;
+    for (int step = 0; step <= 60; ++step) {
+        const float dM = 2.5f + (10.0f - 2.5f) * (static_cast<float>(step) / 60.0f);
+        const MusicViewLayout l = computeMusicViewLayout(1.80f, dM, 1.20f, &stFar);
+        stFar = l.adaptiveState();
+        if (l.mode == MusicViewMode::Full && l.visibleRows == 9) farFull = true;
+        if (l.mode == MusicViewMode::CompactQueue) farCompact = true;
+        if (l.mode == MusicViewMode::CoverOnly) farCover = true;
+    }
+    check(farFull && farCompact && farCover,
+          "increasing distance steps Full(9) -> CompactQueue -> CoverOnly");
+
+    // 4. Minimum visual angle guarantee & layout bounds across Text Size, screen heights, distances.
+    bool angleOk = true;
+    bool boundsOk = true;
+    for (float scale : {0.90f, 1.05f, 1.20f, 1.40f, 1.60f}) {
+        for (float hM : {0.63f, 0.80f, 0.95f, 1.20f, 1.80f, 2.70f, 3.60f}) {
+            for (float dM : {1.5f, 2.5f, 3.0f, 4.0f, 6.0f, 8.0f}) {
+                const MusicViewLayout l = computeMusicViewLayout(hM, dM, scale, nullptr);
+                if (!checkLayoutBounds(l)) boundsOk = false;
+                const float minBodyModel =
+                    l.showQueuePanel ? (l.showRowArtist ? l.rowTitleH : l.rowSingleTitleH)
+                                     : std::min(l.infoTitleH, l.infoArtistH);
+                const float deg = musicModelHeightToAngleDeg(minBodyModel, hM, dM);
+                if (deg + 0.01f < kMusicMinBodyAngleDeg * scale) angleOk = false;
+            }
+        }
+    }
+    check(angleOk, "smallest body text stays >= kMusicMinBodyAngleDeg * uiTextScale across sizes and distances");
+    check(boundsOk, "adaptive layout stays strictly inside cover/panel bounds across all modes and scales");
+
+    // 5. Hysteresis: jittering +-3% around every transition boundary never flips mode or row count.
+    auto findBoundaryHeight = [](MusicViewMode targetMode, int targetMaxRows) {
+        MusicViewAdaptiveState s;
+        for (int i = 0; i <= 250; ++i) {
+            const float h = 1.80f - (1.80f - 0.50f) * (static_cast<float>(i) / 250.0f);
+            const MusicViewLayout l = computeMusicViewLayout(h, 3.0f, 1.20f, &s);
+            s = l.adaptiveState();
+            if (l.mode == targetMode && l.visibleRows <= targetMaxRows) return h;
+        }
+        return -1.0f;
+    };
+    const float bFull6 = findBoundaryHeight(MusicViewMode::Full, 6);
+    const float bCompact = findBoundaryHeight(MusicViewMode::CompactQueue, kMusicMaxCompactRows);
+    const float bCover = findBoundaryHeight(MusicViewMode::CoverOnly, 0);
+    bool jitterStable = (bFull6 > 0.0f && bCompact > 0.0f && bCover > 0.0f);
+    for (float b : {bFull6, bCompact, bCover}) {
+        if (b <= 0.0f) continue;
+        MusicViewAdaptiveState s;
+        const MusicViewLayout initial = computeMusicViewLayout(b, 3.0f, 1.20f, nullptr);
+        s = initial.adaptiveState();
+        for (float factor : {1.00f, 1.03f, 0.99f, 1.03f, 1.00f, 1.02f, 0.985f, 1.03f}) {
+            const MusicViewLayout cur = computeMusicViewLayout(b * factor, 3.0f, 1.20f, &s);
+            if (cur.mode != initial.mode || cur.visibleRows != initial.visibleRows) jitterStable = false;
+            s = cur.adaptiveState();
+        }
+    }
+    check(jitterStable, "8% hysteresis prevents oscillation during +-3% height jitter at mode/row boundaries");
+
+    // Restoring past the hysteresis margin recovers CompactQueue -> Full(9), and large jump restores directly.
+    MusicViewAdaptiveState sRestore;
+    sRestore = computeMusicViewLayout(0.55f, 3.0f, 1.20f, nullptr).adaptiveState();
+    check(sRestore.mode == MusicViewMode::CoverOnly, "starts CoverOnly at tiny 0.55 m height");
+    MusicViewLayout steppedUp;
+    for (int i = 0; i <= 50; ++i) {
+        const float h = 0.55f + (1.80f - 0.55f) * (static_cast<float>(i) / 50.0f);
+        steppedUp = computeMusicViewLayout(h, 3.0f, 1.20f, &sRestore);
+        sRestore = steppedUp.adaptiveState();
+    }
+    check(steppedUp.mode == MusicViewMode::Full && steppedUp.visibleRows == 9,
+          "growing back to 1.80 m restores Full mode with 9 rows");
+    const MusicViewAdaptiveState coverState = {MusicViewMode::CoverOnly, 0, true};
+    const MusicViewLayout jumpUp = computeMusicViewLayout(1.80f, 3.0f, 1.20f, &coverState);
+    check(jumpUp.mode == MusicViewMode::Full && jumpUp.visibleRows == 9,
+          "jumping directly from CoverOnly to full size restores Full(9)");
+
+    // 6. Hit tests follow drawn layout and never match hidden or empty rows.
+    const MusicViewLayout lFull6 = computeMusicViewLayout(1.10f, 3.0f, 1.20f, nullptr);
+    float r0x = 0.0f, r0y = 0.0f, r0w = 0.0f, r0h = 0.0f;
+    const bool gotR0 = lFull6.rowRect(0, r0x, r0y, r0w, r0h);
+    float rLastVisX = 0.0f, rLastVisY = 0.0f, rLastVisW = 0.0f, rLastVisH = 0.0f;
+    const bool gotLastVis = lFull6.rowRect(lFull6.visibleRows - 1, rLastVisX, rLastVisY, rLastVisW, rLastVisH);
+    const float panelBottomPadY = lFull6.panelCy - lFull6.panelHh + 0.02f;
+    const float belowPanelY = lFull6.rowsTop - lFull6.rowH * (static_cast<float>(lFull6.visibleRows) + 0.5f);
+    check(gotR0 && gotLastVis && lFull6.visibleRows < 9 &&
+              hitTestMusicView(lFull6, r0x, r0y, 3, 9) == 3 &&
+              hitTestMusicView(lFull6, rLastVisX, rLastVisY, 3, 9) == 3 + lFull6.visibleRows - 1 &&
+              hitTestMusicView(lFull6, rLastVisX, rLastVisY, 3, lFull6.visibleRows - 1) == kMusicHitList &&
+              hitTestMusicView(lFull6, r0x, panelBottomPadY, 3, 9) == kMusicHitList &&
+              hitTestMusicView(lFull6, r0x, belowPanelY, 3, 9) == kMusicHitNone &&
+              hitTestMusicView(lFull6, -0.8f, 0.0f, 3, 9) == kMusicHitNone,
+          "Full reduced-row hit test hits visible rows and ignores empty/hidden rows");
+
+    const MusicViewLayout lCompact = computeMusicViewLayout(bCompact, 3.0f, 1.20f, nullptr);
+    float rLastX = 0.0f, rLastY = 0.0f, rLastW = 0.0f, rLastH = 0.0f;
+    const bool gotLast = lCompact.rowRect(lCompact.visibleRows - 1, rLastX, rLastY, rLastW, rLastH);
+    check(gotLast && lCompact.mode == MusicViewMode::CompactQueue &&
+              hitTestMusicView(lCompact, rLastX, rLastY, 2, 9) == 2 + lCompact.visibleRows - 1 &&
+              hitTestMusicView(lCompact, lCompact.panelCx, lCompact.panelCy - lCompact.panelHh + 0.01f, 2, 9) ==
+                  kMusicHitList,
+          "CompactQueue hit test hits visible single-line rows only");
+
+    const MusicViewLayout lCover = computeMusicViewLayout(0.55f, 3.0f, 1.20f, nullptr);
+    check(lCover.mode == MusicViewMode::CoverOnly &&
+              hitTestMusicView(lCover, 0.73f, 0.0f, 0, 9) == kMusicHitNone &&
+              hitTestMusicView(lCover, r0x, r0y, 0, 9) == kMusicHitNone &&
+              hitTestMusicView(lCover, -0.8f, 0.25f, 0, 9) == kMusicHitNone,
+          "CoverOnly hit test returns kMusicHitNone across the entire screen");
+
+    // 7. Queue scroll clamping & active-track reveal with adaptive visibleRows.
+    check(clampMusicQueueScroll(8, 12, 5) == 7 && clampMusicQueueScroll(8, 12, 0) == 8 &&
+              clampMusicQueueScroll(2, 3, 5) == 0 && clampMusicQueueScroll(5, 0, 4) == 0,
+          "clampMusicQueueScroll respects adaptive visibleRows and preserves position in CoverOnly");
+    check(followMusicQueueTrack(0, 5, 12, 5) == 3 && followMusicQueueTrack(2, 4, 12, 5) == 2 &&
+              followMusicQueueTrack(4, 9, 12, 0) == 4,
+          "followMusicQueueTrack reveals active track inside adaptive visibleRows");
 }
 
 static void testSettingsRoundTrip(const std::string& home) {
@@ -896,6 +1133,7 @@ int main(int argc, char** argv) {
     testMusicQueueScrollGate();
     testButtonLabelsMusic();
     testMusicViewLayout();
+    testMusicViewAdaptive();
     testSettingsRoundTrip(home);
 
     std::printf("\n%d checks, %d failed, %d skipped\n", checks, failures, skips);
