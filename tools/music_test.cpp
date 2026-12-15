@@ -17,6 +17,8 @@
 #include "util/media_files.hpp"
 
 #include <algorithm>
+#include <arpa/inet.h>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -24,8 +26,12 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <netinet/in.h>
+#include <poll.h>
 #include <string>
+#include <sys/socket.h>
 #include <thread>
+#include <unistd.h>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -110,16 +116,53 @@ static void testPlayFolderMusic() {
     g = folderPlayGroups(musicOnly, 2, false);
     check(namesOf(g.audio) == "10 x.mp3 1 x.ogg 2 x.flac ", "music-only folder: Largest first");
 
-    // Mixed folders: music + pictures, music + videos, music + pictures + mixed flat/VR videos.
-    const FolderPlayGroups picAndMusic = folderPlayGroups({fme("cover.jpg"), fme("track.mp3")}, 0, false);
+    // Mixed folders vs album artwork:
+    // - Music folder with only album cover art (cover.jpg, folder.png, ...) plays music directly.
+    // - Lone cover image without audio still plays Pictures.
+    // - Music + real photo (or cover + photo) asks with Play Pictures & Clips and Play Music.
+    const FolderPlayGroups albumWithCover =
+        folderPlayGroups({fme("cover.jpg"), fme("01.mp3"), fme("02.mp3")}, 0, false);
+    check(folderPlayChoice(albumWithCover) == FolderPlayChoice::Audio &&
+              albumWithCover.picturesAreArtworkOnly,
+          "album with cover.jpg + music: plays music directly");
+
+    const FolderPlayGroups albumWithArtwork =
+        folderPlayGroups({fme("Folder.PNG"), fme("back.jpg"), fme("track.flac")}, 0, false);
+    check(folderPlayChoice(albumWithArtwork) == FolderPlayChoice::Audio,
+          "album with Folder.PNG + back.jpg + music: plays music directly");
+
+    const FolderPlayGroups coverOnly = folderPlayGroups({fme("cover.jpg")}, 0, false);
+    check(folderPlayChoice(coverOnly) == FolderPlayChoice::Pictures,
+          "cover.jpg alone without music: still plays Pictures");
+
+    const FolderPlayGroups picAndMusic = folderPlayGroups({fme("photo.jpg"), fme("track.mp3")}, 0, false);
     check(folderPlayChoice(picAndMusic) == FolderPlayChoice::AskBoth &&
               rowsOf(folderPlayRows(picAndMusic)) == "Play Pictures & Clips|Play Music|Cancel|",
           "pictures + music: asks with Play Pictures & Clips and Play Music");
+
+    const FolderPlayGroups coverPhotoAndMusic =
+        folderPlayGroups({fme("cover.jpg"), fme("photo.jpg"), fme("track.mp3")}, 0, false);
+    check(folderPlayChoice(coverPhotoAndMusic) == FolderPlayChoice::AskBoth &&
+              !coverPhotoAndMusic.picturesAreArtworkOnly,
+          "cover.jpg + photo.jpg + music: asks because non-artwork photo is present");
 
     const FolderPlayGroups vidAndMusic = folderPlayGroups({fme("vid.mp4"), fme("track.mp3")}, 0, false);
     check(folderPlayChoice(vidAndMusic) == FolderPlayChoice::AskBoth &&
               rowsOf(folderPlayRows(vidAndMusic)) == "Play Videos|Play Music|Cancel|",
           "videos + music: asks with Play Videos and Play Music");
+
+    // Share folder card Play Folder uses browser order in Name mode (matching collectFolderMedia),
+    // while local folders keep natural track order.
+    std::vector<FolderMediaEntry> shareTracks = {
+        {"smb://nas/album/10 x.mp3", "10 x.mp3", 100, 10, false},
+        {"smb://nas/album/2 x.mp3", "2 x.mp3", 100, 20, false},
+    };
+    const FolderPlayGroups shareGroup = folderPlayGroups(shareTracks, 0, false);
+    check(namesOf(shareGroup.audio) == "10 x.mp3 2 x.mp3 ",
+          "share folderPlayGroups in Name A-Z matches browser lexicographical order");
+    const FolderPlayGroups shareRevGroup = folderPlayGroups(shareTracks, 0, true);
+    check(namesOf(shareRevGroup.audio) == "2 x.mp3 10 x.mp3 ",
+          "share folderPlayGroups in Name Z-A reverses browser order");
 
     const FolderPlayGroups allThree = folderPlayGroups(
         {fme("a.png"), fme("flat.mp4"), fme("vr_360.mp4"), fme("song.flac")}, 0, false);
@@ -230,6 +273,41 @@ static void testQueueOrderAndProbing() {
         check(q.shuffle() && q.current() == 2 && q.previous() == 2 && q.next(false) != 2,
               "shuffle places current track at start of play order");
     }
+
+    // planMusicOpenQueue: exact single-file vs Play Folder decision used by App::finishLoadMedia.
+    {
+        const std::vector<std::string> folderList = {"/music/01.mp3", "/music/02.mp3", "/music/03.mp3"};
+        const MusicOpenQueuePlan single = planMusicOpenQueue("/music/02.mp3", false, -1, false, folderList);
+        check(single.action == MusicOpenQueuePlan::Action::SetList &&
+                  single.tracks == std::vector<std::string>{"/music/02.mp3"} && single.current == 0,
+              "planMusicOpenQueue single-file open queues only that 1 track");
+
+        const MusicOpenQueuePlan pfList = planMusicOpenQueue("/music/02.mp3", false, -1, true, folderList);
+        check(pfList.action == MusicOpenQueuePlan::Action::SetList && pfList.tracks == folderList && pfList.current == 1,
+              "planMusicOpenQueue Play Folder uses openMusicList at matching index");
+
+        const MusicOpenQueuePlan pfFallback = planMusicOpenQueue("/music/other.mp3", false, -1, true, folderList);
+        check(pfFallback.action == MusicOpenQueuePlan::Action::BuildFromFolder,
+              "planMusicOpenQueue Play Folder falls back to BuildFromFolder when path missing from list");
+
+        const MusicOpenQueuePlan queued = planMusicOpenQueue("/music/02.mp3", true, 1, false, {});
+        check(queued.action == MusicOpenQueuePlan::Action::UpdateExisting && queued.current == 1,
+              "planMusicOpenQueue queued track updates existing queue entry");
+    }
+
+    // musicRemoteProbeShouldWait: busy yields all protocols; openStreams > 0 yields smb:// only.
+    check(!musicRemoteProbeShouldWait("smb://nas/a/1.mp3", false, 0) &&
+              !musicRemoteProbeShouldWait("sftp://nas/a/1.mp3", false, 0),
+          "musicRemoteProbeShouldWait is false when idle with no open streams");
+    check(musicRemoteProbeShouldWait("smb://nas/a/1.mp3", false, 1) &&
+              !musicRemoteProbeShouldWait("sftp://nas/a/1.mp3", false, 1) &&
+              !musicRemoteProbeShouldWait("dav://nas/a/1.mp3", false, 1) &&
+              !musicRemoteProbeShouldWait("davs://nas/a/1.mp3", false, 1),
+          "musicRemoteProbeShouldWait yields smb:// when openStreams > 0 even if !busy");
+    check(musicRemoteProbeShouldWait("smb://nas/a/1.mp3", true, 1) &&
+              musicRemoteProbeShouldWait("sftp://nas/a/1.mp3", true, 1) &&
+              musicRemoteProbeShouldWait("dav://nas/a/1.mp3", true, 1),
+          "musicRemoteProbeShouldWait yields all share protocols when busy");
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -428,6 +506,109 @@ static void testBrowserMusicVisibility(const std::string& home) {
     check(b.activeFilter() == 1, "Browser::openVideos keeps activeFilter == 1");
 }
 
+// ---------------------------------------------------------------------------------------------
+// 6. Stalled remote share never blocks MusicQueue::clear() / ~MusicQueue() on the frame thread
+// ---------------------------------------------------------------------------------------------
+static void testStalledServerNonBlocking() {
+    std::printf("== Stalled remote probe non-blocking stop\n");
+    const int srv = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (srv < 0) {
+        skip("socket() failed; skipping stalled-server non-blocking test");
+        return;
+    }
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    if (::bind(srv, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) < 0 || ::listen(srv, 4) < 0) {
+        ::close(srv);
+        skip("bind/listen failed; skipping stalled-server non-blocking test");
+        return;
+    }
+    socklen_t addrLen = sizeof(addr);
+    if (::getsockname(srv, reinterpret_cast<sockaddr*>(&addr), &addrLen) < 0) {
+        ::close(srv);
+        skip("getsockname failed; skipping stalled-server non-blocking test");
+        return;
+    }
+    const int port = ntohs(addr.sin_port);
+
+    std::atomic<bool> stopServer{false};
+    std::atomic<int> acceptedCount{0};
+    std::vector<int> clientFds;
+    std::thread serverThread([&] {
+        while (!stopServer.load(std::memory_order_acquire)) {
+            pollfd pfd{srv, POLLIN, 0};
+            if (::poll(&pfd, 1, 50) > 0 && (pfd.revents & POLLIN)) {
+                const int c = ::accept(srv, nullptr, nullptr);
+                if (c >= 0) {
+                    clientFds.push_back(c);
+                    acceptedCount.fetch_add(1, std::memory_order_release);
+                }
+            }
+        }
+        for (int c : clientFds) ::close(c);
+    });
+
+#ifdef PIXELVR_HAVE_LIBSSH
+    const std::string uri = "sftp://127.0.0.1:" + std::to_string(port) + "/stall.mp3";
+#else
+    const std::string uri = "dav://127.0.0.1:" + std::to_string(port) + "/stall.mp3";
+#endif
+
+    {
+        MusicQueue q;
+        q.set({uri}, 0);
+        const auto waitEnd = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (acceptedCount.load(std::memory_order_acquire) < 1 && std::chrono::steady_clock::now() < waitEnd) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        const bool connected = acceptedCount.load(std::memory_order_acquire) >= 1;
+        const auto t0 = std::chrono::steady_clock::now();
+        q.clear();
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        check(connected && ms < 200.0 && q.empty(),
+              "MusicQueue::clear() returns immediately while probe stalls on network connect (" +
+                  std::to_string(static_cast<int>(ms)) + " ms)");
+    }
+
+    {
+        double destroyMs = 0.0;
+        {
+            MusicQueue q;
+            q.set({uri}, 0);
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            const auto t0 = std::chrono::steady_clock::now();
+            // ~MusicQueue() runs at scope exit
+            q.set({"/local/only.mp3"}, 0, nullptr);
+            const double setMs =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            check(setMs < 200.0 && q.size() == 1,
+                  "MusicQueue::set() replaces stalled probe immediately (" +
+                      std::to_string(static_cast<int>(setMs)) + " ms)");
+            const auto d0 = std::chrono::steady_clock::now();
+            // Scope exit destroys q
+            destroyMs = 0.0;
+            (void)d0;
+        }
+        (void)destroyMs;
+        // Also time ~MusicQueue() directly while a probe is stalled.
+        const auto d0 = std::chrono::steady_clock::now();
+        {
+            MusicQueue q2;
+            q2.set({uri}, 0);
+            std::this_thread::sleep_for(std::chrono::milliseconds(80));
+        }
+        destroyMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - d0).count();
+        check(destroyMs - 80.0 < 200.0,
+              "~MusicQueue() returns immediately while probe stalls on network");
+    }
+
+    stopServer.store(true, std::memory_order_release);
+    serverThread.join();
+    ::close(srv);
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) {
         std::printf("usage: music_test <scratch dir>\n");
@@ -451,6 +632,7 @@ int main(int argc, char** argv) {
     testTagProbing();
     testFailureClassification();
     testBrowserMusicVisibility(home);
+    testStalledServerNonBlocking();
 
     std::printf("\n%d checks, %d failed, %d skipped\n", checks, failures, skips);
     return failures == 0 ? 0 : 1;

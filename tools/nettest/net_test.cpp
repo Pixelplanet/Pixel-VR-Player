@@ -4057,6 +4057,40 @@ void musicTests(const Target& t) {
         check(!ok && interrupted && okAfter && !interruptedAfter && resumed.title == "Track One",
               tag + "probeRemoteAudioTags yields when netplay::busy() and succeeds once idle");
     }
+    if (t.id == "smb-guest") {
+        // SMB tag probe must also wait while an SMB stream is open even after netplay::busy() clears (> 3 s idle),
+        // matching ThumbnailCache's SMB-lock rule.
+        struct StreamGuard {
+            bool open = false;
+            StreamGuard() {
+                netplay::streamOpened();
+                open = true;
+            }
+            void close() {
+                if (open) {
+                    netplay::streamClosed();
+                    open = false;
+                }
+            }
+            ~StreamGuard() { close(); }
+        } guard;
+        nap(3200);
+        const bool idleWithOpenStream = !netplay::busy() && netplay::openStreams() > 0;
+        AudioTags firstTags;
+        firstTags.title = "Track One";
+        MusicQueue q;
+        q.set({e1->path, e2->path}, 0, &firstTags);
+        nap(400);
+        const bool waitedWhileOpen = !q.track(1).probed;
+        guard.close();
+        const auto t0 = Clock::now();
+        while (since(t0) < 5.0) {
+            if (q.track(1).probed) break;
+            nap(20);
+        }
+        check(idleWithOpenStream && waitedWhileOpen && q.track(1).probed && q.track(1).title == "Track Two",
+              tag + "SMB MusicQueue probe waits while netplay::openStreams() > 0 even when !busy()");
+    }
 }
 
 void pictureTests(const Target& t) {
