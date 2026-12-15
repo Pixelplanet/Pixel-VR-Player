@@ -6,84 +6,203 @@
 #include <cmath>
 #include <cstring>
 #include <filesystem>
-#include <numeric>
 
 #ifdef PIXELVR_HAVE_NCNN_DEPTH
 #include <net.h>
 #endif
 
 namespace pixelvr {
+
+bool depth3dDefaultPreferVulkan() {
+#if defined(__aarch64__) || defined(_M_ARM64)
+    return false;
+#else
+    return true;
+#endif
+}
+
 namespace {
-constexpr int kModelWidth = 512;
-constexpr int kModelHeight = 288;
 
-RgbImage nv12ToRgb(const Nv12Frame& frame) {
-    RgbImage rgb{frame.width, frame.height,
-                 std::vector<uint8_t>(static_cast<size_t>(frame.width) * frame.height * 3)};
-    const bool bt709 = frame.colorspace == 1;
-    const float kr = bt709 ? 0.2126f : 0.299f;
-    const float kb = bt709 ? 0.0722f : 0.114f;
-    const float kg = 1.0f - kr - kb;
-#ifdef _OPENMP
-#pragma omp parallel for num_threads(4) schedule(static)
-#endif
-    for (int y = 0; y < frame.height; ++y) {
-        for (int x = 0; x < frame.width; ++x) {
-            const float yy0 = frame.y[static_cast<size_t>(y) * frame.width + x];
-            const size_t ci = static_cast<size_t>(y / 2) * frame.width + (x & ~1);
-            const float cb0 = frame.uv[ci], cr0 = frame.uv[ci + 1];
-            const float yy = frame.fullRange ? yy0 / 255.0f : (yy0 - 16.0f) / 219.0f;
-            const float cb = frame.fullRange ? cb0 / 255.0f - 0.5f : (cb0 - 128.0f) / 224.0f;
-            const float cr = frame.fullRange ? cr0 / 255.0f - 0.5f : (cr0 - 128.0f) / 224.0f;
-            const float r = yy + 2.0f * (1.0f - kr) * cr;
-            const float b = yy + 2.0f * (1.0f - kb) * cb;
-            const float g = yy - (2.0f * kb * (1.0f - kb) / kg) * cb
-                              - (2.0f * kr * (1.0f - kr) / kg) * cr;
-            const size_t i = (static_cast<size_t>(y) * frame.width + x) * 3;
-            rgb.pixels[i] = static_cast<uint8_t>(std::lround(std::clamp(r, 0.0f, 1.0f) * 255.0f));
-            rgb.pixels[i + 1] = static_cast<uint8_t>(std::lround(std::clamp(g, 0.0f, 1.0f) * 255.0f));
-            rgb.pixels[i + 2] = static_cast<uint8_t>(std::lround(std::clamp(b, 0.0f, 1.0f) * 255.0f));
-        }
-    }
-    return rgb;
+// Linear for far-to-midground [0, 0.70]; smooth C1 shoulder above 0.70
+// asymptotically approaching 1.0 so extreme near outliers are damped instead
+// of causing uncomfortable pop-out.
+inline float dampNear(float x) {
+    if (x <= 0.0f) return 0.0f;
+    constexpr float kKnee = 0.70f;
+    if (x <= kKnee) return x;
+    constexpr float kSpan = 1.0f - kKnee;
+    return kKnee + kSpan * (1.0f - std::exp(-(x - kKnee) / kSpan));
 }
 
-RgbImage resizeRgb(const RgbImage& src, int width, int height) {
-    RgbImage dst{width, height, std::vector<uint8_t>(static_cast<size_t>(width) * height * 3)};
-    const float scaleX = static_cast<float>(src.width) / width;
-    const float scaleY = static_cast<float>(src.height) / height;
-#ifdef _OPENMP
-#pragma omp parallel for num_threads(4) schedule(static)
-#endif
-    for (int y = 0; y < height; ++y) for (int x = 0; x < width; ++x) {
-        const float fx = (x + 0.5f) * scaleX - 0.5f;
-        const float fy = (y + 0.5f) * scaleY - 0.5f;
-        const int x0 = std::clamp(static_cast<int>(std::floor(fx)), 0, src.width - 1);
-        const int y0 = std::clamp(static_cast<int>(std::floor(fy)), 0, src.height - 1);
-        const int x1 = std::min(src.width - 1, x0 + 1), y1 = std::min(src.height - 1, y0 + 1);
-        const float ax = std::clamp(fx - std::floor(fx), 0.0f, 1.0f);
-        const float ay = std::clamp(fy - std::floor(fy), 0.0f, 1.0f);
-        const size_t d = (static_cast<size_t>(y) * width + x) * 3;
-        for (int c = 0; c < 3; ++c) {
-            const float a = src.pixels[(static_cast<size_t>(y0) * src.width + x0) * 3 + c];
-            const float b = src.pixels[(static_cast<size_t>(y0) * src.width + x1) * 3 + c];
-            const float c0 = src.pixels[(static_cast<size_t>(y1) * src.width + x0) * 3 + c];
-            const float d0 = src.pixels[(static_cast<size_t>(y1) * src.width + x1) * 3 + c];
-            dst.pixels[d + c] = static_cast<uint8_t>(std::lround(
-                (a * (1.0f - ax) + b * ax) * (1.0f - ay) + (c0 * (1.0f - ax) + d0 * ax) * ay));
-        }
-    }
-    return dst;
+inline float comfortShift(float d, float range, float dZero, float maxCap) {
+    const float raw = (d - dZero) * range;
+    return std::clamp(raw, -maxCap, maxCap * kDepth3DMaxNearRatio);
 }
 
-bool inferZipDepth(const RgbImage& input, const std::string& paramPath,
-                   bool preferVulkan, std::vector<float>& depth, double& depthMs, std::string& error) {
+inline float smoothstepf(float edge0, float edge1, float x) {
+    const float t = std::clamp((x - edge0) / (edge1 - edge0), 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
+
+inline float sampleDepthBilinear(const uint16_t* depth, int w, int h, float u, float v) {
+    const float fx = std::clamp(u, 0.0f, 1.0f) * static_cast<float>(w - 1);
+    const float fy = std::clamp(v, 0.0f, 1.0f) * static_cast<float>(h - 1);
+    const int x0 = std::clamp(static_cast<int>(std::floor(fx)), 0, w - 1);
+    const int y0 = std::clamp(static_cast<int>(std::floor(fy)), 0, h - 1);
+    const int x1 = std::min(w - 1, x0 + 1);
+    const int y1 = std::min(h - 1, y0 + 1);
+    const float ax = fx - static_cast<float>(x0);
+    const float ay = fy - static_cast<float>(y0);
+    const float d00 = depth[static_cast<size_t>(y0) * w + x0] * (1.0f / 65535.0f);
+    const float d10 = depth[static_cast<size_t>(y0) * w + x1] * (1.0f / 65535.0f);
+    const float d01 = depth[static_cast<size_t>(y1) * w + x0] * (1.0f / 65535.0f);
+    const float d11 = depth[static_cast<size_t>(y1) * w + x1] * (1.0f / 65535.0f);
+    return (d00 * (1.0f - ax) + d10 * ax) * (1.0f - ay) +
+           (d01 * (1.0f - ax) + d11 * ax) * ay;
+}
+
 #ifdef PIXELVR_HAVE_NCNN_DEPTH
-    static thread_local ncnn::Net net;
-    static thread_local std::string loadedParam;
-    static thread_local bool loadedPreferVulkan = false;
-    if (loadedParam != paramPath || loadedPreferVulkan != preferVulkan) {
+
+// Single-pass direct downscale from NV12 to 512x288 planar RGB float [0, 1]
+// plus a 512x288 luma buffer for scene-cut detection. Samples only 147k pixels
+// regardless of source resolution (14x fewer than 1080p full-res conversion).
+bool nv12ToModelInput(const Nv12Frame& frame, ncnn::Mat& in, std::vector<float>& luma) {
+    if (frame.width < 2 || frame.height < 2 || (frame.width & 1) || (frame.height & 1) ||
+        frame.y.size() != static_cast<size_t>(frame.width) * frame.height ||
+        frame.uv.size() != static_cast<size_t>(frame.width) * frame.height / 2) {
+        return false;
+    }
+    in.create(kDepth3DWidth, kDepth3DHeight, 3);
+    luma.resize(static_cast<size_t>(kDepth3DWidth) * kDepth3DHeight);
+
+    float* chR = in.channel(0);
+    float* chG = in.channel(1);
+    float* chB = in.channel(2);
+
+    float kr = 0.2126f;
+    float kb = 0.0722f;
+    if (frame.colorspace == 5 || frame.colorspace == 6) {
+        kr = 0.299f;
+        kb = 0.114f;
+    } else if (frame.colorspace == 9) {
+        kr = 0.2627f;
+        kb = 0.0593f;
+    }
+    const float kg = 1.0f - kr - kb;
+    const float c0 = 2.0f * (1.0f - kr);
+    const float c1 = -2.0f * kb * (1.0f - kb) / kg;
+    const float c2 = -2.0f * kr * (1.0f - kr) / kg;
+    const float c3 = 2.0f * (1.0f - kb);
+
+    const float scaleX = static_cast<float>(frame.width) / static_cast<float>(kDepth3DWidth);
+    const float scaleY = static_cast<float>(frame.height) / static_cast<float>(kDepth3DHeight);
+    const int srcW = frame.width;
+    const int srcH = frame.height;
+    const int uvH = srcH / 2;
+    const uint8_t* yPlane = frame.y.data();
+    const uint8_t* uvPlane = frame.uv.data();
+    const bool fullRange = frame.fullRange;
+
+#ifdef _OPENMP
+#pragma omp parallel for num_threads(4) schedule(static)
+#endif
+    for (int dy = 0; dy < kDepth3DHeight; ++dy) {
+        const float fy = (static_cast<float>(dy) + 0.5f) * scaleY - 0.5f;
+        const int y0 = std::clamp(static_cast<int>(std::floor(fy)), 0, srcH - 1);
+        const int y1 = std::min(srcH - 1, y0 + 1);
+        const float wy = std::clamp(fy - std::floor(fy), 0.0f, 1.0f);
+        const int cy = std::clamp(y0 / 2, 0, uvH - 1);
+        const uint8_t* rowY0 = yPlane + static_cast<size_t>(y0) * srcW;
+        const uint8_t* rowY1 = yPlane + static_cast<size_t>(y1) * srcW;
+        const uint8_t* rowUV = uvPlane + static_cast<size_t>(cy) * srcW;
+
+        const size_t dstRow = static_cast<size_t>(dy) * kDepth3DWidth;
+        for (int dx = 0; dx < kDepth3DWidth; ++dx) {
+            const float fx = (static_cast<float>(dx) + 0.5f) * scaleX - 0.5f;
+            const int x0 = std::clamp(static_cast<int>(std::floor(fx)), 0, srcW - 1);
+            const int x1 = std::min(srcW - 1, x0 + 1);
+            const float wx = std::clamp(fx - std::floor(fx), 0.0f, 1.0f);
+
+            const float y00 = static_cast<float>(rowY0[x0]);
+            const float y10 = static_cast<float>(rowY0[x1]);
+            const float y01 = static_cast<float>(rowY1[x0]);
+            const float y11 = static_cast<float>(rowY1[x1]);
+            const float yVal = (y00 * (1.0f - wx) + y10 * wx) * (1.0f - wy) +
+                               (y01 * (1.0f - wx) + y11 * wx) * wy;
+
+            const int cx = x0 & ~1;
+            const float cb0 = static_cast<float>(rowUV[cx]);
+            const float cr0 = static_cast<float>(rowUV[cx + 1]);
+
+            const float yy = fullRange ? (yVal * (1.0f / 255.0f)) : ((yVal - 16.0f) * (1.0f / 219.0f));
+            const float cb = fullRange ? (cb0 * (1.0f / 255.0f) - 0.5f) : ((cb0 - 128.0f) * (1.0f / 224.0f));
+            const float cr = fullRange ? (cr0 * (1.0f / 255.0f) - 0.5f) : ((cr0 - 128.0f) * (1.0f / 224.0f));
+
+            const float r = std::clamp(yy + c0 * cr, 0.0f, 1.0f);
+            const float g = std::clamp(yy + c1 * cb + c2 * cr, 0.0f, 1.0f);
+            const float b = std::clamp(yy + c3 * cb, 0.0f, 1.0f);
+
+            const size_t idx = dstRow + static_cast<size_t>(dx);
+            chR[idx] = r;
+            chG[idx] = g;
+            chB[idx] = b;
+            luma[idx] = std::clamp(yy, 0.0f, 1.0f);
+        }
+    }
+    return true;
+}
+
+bool rgba512ToModelInput(const std::vector<uint8_t>& rgba, ncnn::Mat& in, std::vector<float>& luma) {
+    const size_t pixels = static_cast<size_t>(kDepth3DWidth) * kDepth3DHeight;
+    if (rgba.size() != pixels * 4) return false;
+    in.create(kDepth3DWidth, kDepth3DHeight, 3);
+    luma.resize(pixels);
+    float* chR = in.channel(0);
+    float* chG = in.channel(1);
+    float* chB = in.channel(2);
+    const uint8_t* src = rgba.data();
+    constexpr float kInv255 = 1.0f / 255.0f;
+    for (size_t i = 0; i < pixels; ++i) {
+        const float r = src[i * 4 + 0] * kInv255;
+        const float g = src[i * 4 + 1] * kInv255;
+        const float b = src[i * 4 + 2] * kInv255;
+        chR[i] = r;
+        chG[i] = g;
+        chB[i] = b;
+        luma[i] = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+    }
+    return true;
+}
+
+struct DepthTemporalState {
+    std::vector<float> prevDepth;
+    std::vector<float> prevLuma;
+    float smoothLow = 0.0f;
+    float smoothHigh = 1.0f;
+    bool hasRange = false;
+
+    void clear() {
+        prevDepth.clear();
+        prevLuma.clear();
+        smoothLow = 0.0f;
+        smoothHigh = 1.0f;
+        hasRange = false;
+    }
+};
+
+struct ZipDepthRunner {
+    ncnn::Net net;
+    std::string loadedParam;
+    bool loadedPreferVulkan = false;
+    bool loaded = false;
+    bool usingVulkan = false;
+
+    bool ensureLoaded(const std::string& paramPath, bool preferVulkan, std::string& error) {
+        if (loaded && loadedParam == paramPath && loadedPreferVulkan == preferVulkan) return true;
         net.clear();
+        loaded = false;
+        usingVulkan = false;
+
         net.opt.num_threads = 4;
         net.opt.use_fp16_storage = true;
         net.opt.use_fp16_arithmetic = true;
@@ -92,250 +211,237 @@ bool inferZipDepth(const RgbImage& input, const std::string& paramPath,
         const int gpuCount = preferVulkan ? ncnn::get_gpu_count() : 0;
         if (gpuCount > 0) {
             net.opt.use_vulkan_compute = true;
+            usingVulkan = true;
             PIXELVR_LOG_INFO("2D3D: ncnn Vulkan compute enabled (%d device(s))", gpuCount);
         } else {
-            PIXELVR_LOG_INFO("2D3D: %s; using CPU inference",
-                preferVulkan ? "no ncnn Vulkan device" : "CPU selected by test harness");
+            PIXELVR_LOG_INFO("2D3D: using ncnn CPU inference (%s)",
+                             preferVulkan ? "no Vulkan compute device" : "CPU selected");
         }
 #else
-        PIXELVR_LOG_INFO("2D3D: ncnn built without Vulkan; using CPU inference");
+        PIXELVR_LOG_INFO("2D3D: using ncnn CPU inference (built without Vulkan)");
 #endif
         if (net.load_param(paramPath.c_str()) != 0) {
-            error = "cannot load ncnn param: " + paramPath;
+            error = "cannot load ncnn param";
             return false;
         }
         std::filesystem::path binPath(paramPath);
         binPath.replace_extension(".bin");
         if (net.load_model(binPath.c_str()) != 0) {
-            error = "cannot load ncnn weights: " + binPath.string();
+            error = "cannot load ncnn weights";
             net.clear();
             return false;
         }
         loadedParam = paramPath;
         loadedPreferVulkan = preferVulkan;
+        loaded = true;
+        return true;
     }
-    RgbImage modelInput = resizeRgb(input, kModelWidth, kModelHeight);
-    ncnn::Mat in(kModelWidth, kModelHeight, 3);
-    for (int c = 0; c < 3; ++c) {
-        ncnn::Mat channel = in.channel(c);
-        for (int y = 0; y < kModelHeight; ++y) {
-            float* row = channel.row(y);
-            for (int x = 0; x < kModelWidth; ++x)
-                row[x] = modelInput.pixels[(static_cast<size_t>(y) * kModelWidth + x) * 3 + c] / 255.0f;
+
+    bool inferRaw(const ncnn::Mat& in, std::vector<float>& rawOut, double& depthMs, std::string& error) {
+        const auto t0 = std::chrono::steady_clock::now();
+        ncnn::Extractor ex = net.create_extractor();
+        if (ex.input("in0", in) != 0) {
+            error = "ncnn input blob in0 not found";
+            return false;
+        }
+        ncnn::Mat out;
+        if (ex.extract("out0", out) != 0 || out.empty()) {
+            error = "ncnn output blob out0 not found";
+            return false;
+        }
+        const auto t1 = std::chrono::steady_clock::now();
+        depthMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        const size_t pixels = static_cast<size_t>(kDepth3DWidth) * kDepth3DHeight;
+        if (out.w != kDepth3DWidth || out.h != kDepth3DHeight || out.total() < pixels) {
+            error = "unexpected ZipDepth output tensor shape";
+            return false;
+        }
+        rawOut.resize(pixels);
+        const float* values = out.channel(0);
+        std::copy(values, values + pixels, rawOut.begin());
+        return true;
+    }
+};
+
+void postprocessDepth(const std::vector<float>& raw, const std::vector<float>& curLuma,
+                      DepthTemporalState& state, std::vector<uint16_t>& out16, bool& sceneCut) {
+    const size_t n = raw.size();
+    std::vector<float> sorted = raw;
+    const size_t loIdx = n * 5 / 100;
+    const size_t hiIdx = n * 95 / 100;
+    std::nth_element(sorted.begin(), sorted.begin() + loIdx, sorted.end());
+    const float pLow = sorted[loIdx];
+    std::nth_element(sorted.begin() + loIdx, sorted.begin() + hiIdx, sorted.end());
+    const float pHigh = sorted[hiIdx];
+    const float instantRange = std::max(1e-4f, pHigh - pLow);
+
+    // Check for scene cuts using both input luma MAD and per-frame normalized depth MAD
+    // so sudden cuts snap cleanly instead of smearing.
+    sceneCut = state.prevDepth.size() != n;
+    if (!sceneCut) {
+        double lumaDiff = 0.0;
+        if (state.prevLuma.size() == n && curLuma.size() == n) {
+            for (size_t i = 0; i < n; ++i) {
+                lumaDiff += std::abs(curLuma[i] - state.prevLuma[i]);
+            }
+            if (lumaDiff / static_cast<double>(n) > 0.18) {
+                sceneCut = true;
+            }
+        }
+        if (!sceneCut) {
+            double depthDiff = 0.0;
+            for (size_t i = 0; i < n; ++i) {
+                const float instantNorm = dampNear((raw[i] - pLow) / instantRange);
+                depthDiff += std::abs(instantNorm - state.prevDepth[i]);
+            }
+            if (depthDiff / static_cast<double>(n) > 0.22) {
+                sceneCut = true;
+            }
         }
     }
-    const auto t0 = std::chrono::steady_clock::now();
-    ncnn::Extractor ex = net.create_extractor();
-    if (ex.input("in0", in) != 0) { error = "ncnn input blob in0 not found"; return false; }
-    ncnn::Mat out;
-    if (ex.extract("out0", out) != 0 || out.empty()) { error = "ncnn output blob out0 not found"; return false; }
-    const auto t1 = std::chrono::steady_clock::now();
-    depthMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
-    if (out.w != kModelWidth || out.h != kModelHeight || out.total() < static_cast<size_t>(kModelWidth) * kModelHeight) {
-        error = "unexpected ZipDepth output tensor shape";
-        return false;
+
+    // Smooth percentile bounds over time so the depth range does not pump when
+    // foreground objects enter or leave the frame; snap immediately on cuts.
+    if (sceneCut || !state.hasRange) {
+        state.smoothLow = pLow;
+        state.smoothHigh = pHigh;
+        state.hasRange = true;
+    } else {
+        constexpr float kRangeAlpha = 0.15f;
+        state.smoothLow = state.smoothLow * (1.0f - kRangeAlpha) + pLow * kRangeAlpha;
+        state.smoothHigh = state.smoothHigh * (1.0f - kRangeAlpha) + pHigh * kRangeAlpha;
     }
-    depth.resize(static_cast<size_t>(kModelWidth) * kModelHeight);
-    const float* values = out.channel(0);
-    std::copy(values, values + depth.size(), depth.begin());
-    // ZipDepth produces relative inverse depth. Stretch robust 5th/95th
-    // percentiles to the conservative 0..1 warp interval.
-    std::vector<float> sorted = depth;
-    const size_t lo = sorted.size() * 5 / 100, hi = sorted.size() * 95 / 100;
-    std::nth_element(sorted.begin(), sorted.begin() + lo, sorted.end());
-    const float near = sorted[lo];
-    std::nth_element(sorted.begin() + lo, sorted.begin() + hi, sorted.end());
-    const float far = sorted[hi];
-    const float range = std::max(1e-6f, far - near);
-    for (float& v : depth) v = std::clamp((v - near) / range, 0.0f, 1.0f);
-    return true;
-#else
-    (void)input; (void)paramPath; (void)preferVulkan; (void)depth; (void)depthMs;
-    error = "depth3d compiled without ncnn";
-    return false;
-#endif
-}
+    const float range = std::max(1e-4f, state.smoothHigh - state.smoothLow);
 
-uint8_t luma(const RgbImage& im, int x, int y) {
-    const size_t i = (static_cast<size_t>(y) * im.width + x) * 3;
-    return static_cast<uint8_t>((77u * im.pixels[i] + 150u * im.pixels[i + 1] + 29u * im.pixels[i + 2]) >> 8);
-}
-
-float guidedDepth(const RgbImage& im, const std::vector<float>& low, int dw, int dh, int x, int y) {
-    const float gx = (static_cast<float>(x) * (dw - 1)) / std::max(1, im.width - 1);
-    const float gy = (static_cast<float>(y) * (dh - 1)) / std::max(1, im.height - 1);
-    const int ix = static_cast<int>(gx), iy = static_cast<int>(gy);
-    const float fx = gx - ix, fy = gy - iy;
-    const float centerLum = luma(im, x, y) / 255.0f;
-    float sum = 0.0f, ws = 0.0f;
-    for (int oy = 0; oy <= 1; ++oy) for (int ox = 0; ox <= 1; ++ox) {
-        const int xx = std::min(dw - 1, ix + ox), yy = std::min(dh - 1, iy + oy);
-        const float v = low[static_cast<size_t>(yy) * dw + xx];
-        const float spatial = (ox ? fx : 1 - fx) * (oy ? fy : 1 - fy);
-        const int sx = std::clamp(static_cast<int>(std::lround(static_cast<float>(xx) * (im.width - 1) / std::max(1, dw - 1))), 0, im.width - 1);
-        const int sy = std::clamp(static_cast<int>(std::lround(static_cast<float>(yy) * (im.height - 1) / std::max(1, dh - 1))), 0, im.height - 1);
-        const float guide = luma(im, sx, sy) / 255.0f;
-        const float w = spatial * std::exp(-std::abs(guide - centerLum) * 18.0f);
-        sum += v * w; ws += w;
+    std::vector<float> curDepth(n);
+    for (size_t i = 0; i < n; ++i) {
+        curDepth[i] = dampNear((raw[i] - state.smoothLow) / range);
     }
-    return ws > 1e-6f ? sum / ws : low[static_cast<size_t>(iy) * dw + ix];
-}
 
-void warpEye(const RgbImage& in, const std::vector<float>& depth, int depthW, int depthH,
-             float sign, float strength, RgbImage& out) {
-    const int w = in.width, h = in.height;
-    out = {w, h, std::vector<uint8_t>(in.pixels.size(), 0)};
-    std::vector<float> z(static_cast<size_t>(w) * h, -1.0f);
-    // At strength 1, each eye shifts at most 0.3% of width (0.6% total
-    // separation); the midpoint of the depth range stays at the screen plane.
-    const float maxShift = w * 0.003f * strength;
-#ifdef _OPENMP
-#pragma omp parallel for num_threads(4) schedule(static)
-#endif
-    for (int y = 0; y < h; ++y) for (int x = 0; x < w; ++x) {
-        const size_t p = static_cast<size_t>(y) * w + x;
-        const int dx = std::min(depthW - 1, x * depthW / w);
-        const int dy = std::min(depthH - 1, y * depthH / h);
-        const float d = depth[static_cast<size_t>(dy) * depthW + dx];
-        const int tx = std::clamp(static_cast<int>(std::lround(x + sign * (d - 0.5f) * 2.0f * maxShift)), 0, w - 1);
-        const size_t q = static_cast<size_t>(y) * w + tx;
-        if (d >= z[q]) {
-            z[q] = d;
-            std::memcpy(out.pixels.data() + q * 3, in.pixels.data() + p * 3, 3);
+    // Mild IIR temporal stabilization between non-cut frames; the renderer also
+    // blends smoothly between the previous and new depth textures over several XR frames.
+    if (!sceneCut && state.prevDepth.size() == n) {
+        constexpr float kDepthAlpha = 0.55f;
+        for (size_t i = 0; i < n; ++i) {
+            curDepth[i] = curDepth[i] * kDepthAlpha + state.prevDepth[i] * (1.0f - kDepthAlpha);
         }
     }
+
+    state.prevDepth = curDepth;
+    state.prevLuma = curLuma;
+
+    out16.resize(n);
+    for (size_t i = 0; i < n; ++i) {
+        const float d = std::clamp(curDepth[i], 0.0f, 1.0f);
+        out16[i] = static_cast<uint16_t>(std::lround(d * 65535.0f));
+    }
+}
+
+#endif // PIXELVR_HAVE_NCNN_DEPTH
+
+} // namespace
+
+void depth3dReferenceWarp(const RgbImage& src, const uint16_t* depthPrev, const uint16_t* depthCurr,
+                          int depthW, int depthH, float blend, float strength, int eye, RgbImage& out) {
+    const int w = src.width;
+    const int h = src.height;
+    out.width = w;
+    out.height = h;
+    out.pixels.resize(static_cast<size_t>(w) * h * 3);
+
+    const float clampedStrength = std::clamp(strength, 0.0f, kDepth3DMaxStrength);
+    const float baseRange = kDepth3DRangePerStrength * clampedStrength;
+    const float dZero = kDepth3DZeroPlane;
+    const float maxCap = kDepth3DMaxPerEyeUv;
+    const float eyeSign = (eye == 0) ? -1.0f : 1.0f;
+    const float b = std::clamp(blend, 0.0f, 1.0f);
+
+    auto sampleDepth = [&](float u, float v) -> float {
+        const float d0 = sampleDepthBilinear(depthPrev, depthW, depthH, u, v);
+        if (depthCurr == nullptr || depthCurr == depthPrev || b <= 0.0f) return d0;
+        const float d1 = sampleDepthBilinear(depthCurr, depthW, depthH, u, v);
+        return d0 * (1.0f - b) + d1 * b;
+    };
+
+    const float invW = 1.0f / static_cast<float>(std::max(1, w));
+    const float invH = 1.0f / static_cast<float>(std::max(1, h));
+
 #ifdef _OPENMP
 #pragma omp parallel for num_threads(4) schedule(static)
 #endif
     for (int y = 0; y < h; ++y) {
-        const size_t row = static_cast<size_t>(y) * w;
-        int last = -1;
+        const float v = (static_cast<float>(y) + 0.5f) * invH;
         for (int x = 0; x < w; ++x) {
-            if (z[row + x] >= 0.0f) { last = x; continue; }
-            int next = x + 1;
-            while (next < w && z[row + next] < 0.0f) ++next;
-            const int pick = last < 0 ? next : (next >= w || x - last <= next - x ? last : next);
-            if (pick < w) std::memcpy(out.pixels.data() + (row + x) * 3, out.pixels.data() + (row + pick) * 3, 3);
-        }
-    }
-}
+            const float u = (static_cast<float>(x) + 0.5f) * invW;
+            const float edgeFade = smoothstepf(0.0f, 0.02f, u) * smoothstepf(0.0f, 0.02f, 1.0f - u);
+            const float effRange = baseRange * edgeFade;
+            const float effCap = maxCap * edgeFade;
 
-void rgbToSbsNv12(const RgbImage& left, const RgbImage& right, int colorspace, bool fullRange,
-                  StereoImage& out) {
-    const int w = left.width, h = left.height, sw = w * 2;
-    const float kr = colorspace == 1 ? 0.2126f : 0.299f;
-    const float kb = colorspace == 1 ? 0.0722f : 0.114f;
-    out.width = sw; out.height = h;
-    out.y.resize(static_cast<size_t>(sw) * h);
-    out.uv.resize(static_cast<size_t>(sw) * ((h + 1) / 2));
-    auto sample = [&](const RgbImage& im, int x, int y, int c) {
-        return im.pixels[(static_cast<size_t>(std::min(y, h - 1)) * w + std::min(x, w - 1)) * 3 + c] / 255.0f;
-    };
-#ifdef _OPENMP
-#pragma omp parallel for num_threads(4) schedule(static)
-#endif
-    for (int y = 0; y < h; ++y) for (int eye = 0; eye < 2; ++eye) {
-        const RgbImage& im = eye == 0 ? left : right;
-        for (int x = 0; x < w; ++x) {
-            const float r = sample(im, x, y, 0), g = sample(im, x, y, 1), b = sample(im, x, y, 2);
-            const float yy = kr * r + (1.0f - kr - kb) * g + kb * b;
-            const size_t dx = static_cast<size_t>(y) * sw + eye * w + x;
-            out.y[dx] = static_cast<uint8_t>(std::lround(std::clamp(fullRange ? yy * 255.0f : 16.0f + yy * 219.0f, 0.0f, 255.0f)));
-        }
-    }
-#ifdef _OPENMP
-#pragma omp parallel for num_threads(4) schedule(static)
-#endif
-    for (int y = 0; y < h; y += 2) for (int eye = 0; eye < 2; ++eye) {
-        const RgbImage& im = eye == 0 ? left : right;
-        for (int x = 0; x < w; x += 2) {
-            float rr = 0, gg = 0, bb = 0;
-            for (int oy = 0; oy < 2; ++oy) for (int ox = 0; ox < 2; ++ox) {
-                rr += sample(im, x + ox, y + oy, 0) * 0.25f;
-                gg += sample(im, x + ox, y + oy, 1) * 0.25f;
-                bb += sample(im, x + ox, y + oy, 2) * 0.25f;
+            float uSrc = u;
+            if (effRange > 1e-6f) {
+                // 6-step occlusion-aware parallax search from near (t=1) to far (t=0)
+                // matching quad.frag / video_quad.frag.
+                constexpr int kSteps = 5;
+                float tPrev = 1.0f;
+                float uPrev = std::clamp(u + eyeSign * comfortShift(1.0f, effRange, dZero, effCap), 0.0f, 1.0f);
+                float dPrev = sampleDepth(uPrev, v);
+                float hitT = dPrev;
+                bool hit = (dPrev >= 1.0f);
+                if (hit) {
+                    uSrc = uPrev;
+                } else {
+                    for (int i = 1; i <= kSteps; ++i) {
+                        const float t = 1.0f - static_cast<float>(i) * (1.0f / static_cast<float>(kSteps));
+                        const float uCand = std::clamp(u + eyeSign * comfortShift(t, effRange, dZero, effCap), 0.0f, 1.0f);
+                        const float dCand = sampleDepth(uCand, v);
+                        if (dPrev >= t && dCand < t) {
+                            hitT = dPrev;
+                            uSrc = std::clamp(u + eyeSign * comfortShift(hitT, effRange, dZero, effCap), 0.0f, 1.0f);
+                            hit = true;
+                            break;
+                        }
+                        if (dCand >= t) {
+                            if (dCand <= tPrev + 0.15f) {
+                                const float denom = std::max(1e-5f, (tPrev - dPrev) + (dCand - t));
+                                const float frac = std::clamp((tPrev - dPrev) / denom, 0.0f, 1.0f);
+                                hitT = tPrev + (t - tPrev) * frac;
+                                uSrc = std::clamp(u + eyeSign * comfortShift(hitT, effRange, dZero, effCap), 0.0f, 1.0f);
+                            } else {
+                                // Disocclusion cliff: stay on the background side instead of smearing foreground.
+                                uSrc = uPrev;
+                            }
+                            hit = true;
+                            break;
+                        }
+                        tPrev = t;
+                        uPrev = uCand;
+                        dPrev = dCand;
+                    }
+                    if (!hit) {
+                        uSrc = uPrev;
+                    }
+                }
             }
-            const float cb = (bb - (kr * rr + (1.0f - kr - kb) * gg + kb * bb)) / (2.0f * (1.0f - kb));
-            const float cr = (rr - (kr * rr + (1.0f - kr - kb) * gg + kb * bb)) / (2.0f * (1.0f - kr));
-            const float scale = fullRange ? 255.0f : 224.0f;
-            const float offset = fullRange ? 127.5f : 128.0f;
-            const size_t di = static_cast<size_t>(y / 2) * sw + eye * w + x;
-            out.uv[di] = static_cast<uint8_t>(std::lround(std::clamp(offset + cb * scale, 0.0f, 255.0f)));
-            out.uv[di + 1] = static_cast<uint8_t>(std::lround(std::clamp(offset + cr * scale, 0.0f, 255.0f)));
-        }
-    }
-}
 
-bool processFrame(const Nv12Frame& frame, const std::string& modelParam, float strength,
-                  bool preferVulkan,
-                  std::vector<float>& previous, std::chrono::steady_clock::time_point& lastInference,
-                  StereoImage& output, std::string& error) {
-    if (frame.width < 2 || frame.height < 2 || (frame.width & 1) || (frame.height & 1)
-        || frame.y.size() != static_cast<size_t>(frame.width) * frame.height
-        || frame.uv.size() != static_cast<size_t>(frame.width) * frame.height / 2) {
-        error = "invalid NV12 frame dimensions or planes";
-        return false;
-    }
-    const auto depth0 = std::chrono::steady_clock::now();
-    const RgbImage rgb = nv12ToRgb(frame);
-    std::vector<float> low;
-    double inferenceMs = 0.0;
-    const auto now = std::chrono::steady_clock::now();
-    const bool runDepth = previous.empty() || now - lastInference >= std::chrono::milliseconds(50);
-    if (runDepth) {
-        if (!inferZipDepth(rgb, modelParam, preferVulkan, low, inferenceMs, error)) return false;
-        if (previous.size() == low.size()) {
-            double delta = 0.0;
-            for (size_t i = 0; i < low.size(); ++i) delta += std::abs(low[i] - previous[i]);
-            if (delta / low.size() <= 0.22) {
-                for (size_t i = 0; i < low.size(); ++i) low[i] = low[i] * 0.35f + previous[i] * 0.65f;
+            // Bilinear sample source RGB at (uSrc, v)
+            const float fx = std::clamp(uSrc * static_cast<float>(w) - 0.5f, 0.0f, static_cast<float>(w - 1));
+            const int x0 = std::clamp(static_cast<int>(std::floor(fx)), 0, w - 1);
+            const int x1 = std::min(w - 1, x0 + 1);
+            const float ax = fx - static_cast<float>(x0);
+            const size_t p0 = (static_cast<size_t>(y) * w + x0) * 3;
+            const size_t p1 = (static_cast<size_t>(y) * w + x1) * 3;
+            const size_t dst = (static_cast<size_t>(y) * w + x) * 3;
+            for (int c = 0; c < 3; ++c) {
+                const float val = src.pixels[p0 + c] * (1.0f - ax) + src.pixels[p1 + c] * ax;
+                out.pixels[dst + c] = static_cast<uint8_t>(std::lround(std::clamp(val, 0.0f, 255.0f)));
             }
         }
-        previous = low;
-        lastInference = now;
-    } else {
-        low = previous;
     }
-    const int depthW = (frame.width + 1) / 2;
-    const int depthH = (frame.height + 1) / 2;
-    std::vector<float> guided(static_cast<size_t>(depthW) * depthH);
-#ifdef _OPENMP
-#pragma omp parallel for num_threads(4) schedule(static)
-#endif
-    for (int y = 0; y < depthH; ++y) for (int x = 0; x < depthW; ++x) {
-        const int sx = std::min(frame.width - 1, x * 2), sy = std::min(frame.height - 1, y * 2);
-        guided[static_cast<size_t>(y) * depthW + x] = guidedDepth(rgb, low, kModelWidth, kModelHeight, sx, sy);
-    }
-    const auto depth1 = std::chrono::steady_clock::now();
-    const auto warp0 = std::chrono::steady_clock::now();
-    RgbImage left, right;
-    warpEye(rgb, guided, depthW, depthH, -1.0f, strength, left);
-    warpEye(rgb, guided, depthW, depthH, +1.0f, strength, right);
-    rgbToSbsNv12(left, right, frame.colorspace, frame.fullRange, output);
-    const auto warp1 = std::chrono::steady_clock::now();
-    output.serial = frame.serial;
-    output.colorspace = frame.colorspace;
-    output.fullRange = frame.fullRange;
-    output.depthUpdated = runDepth;
-    output.depthGray.resize(static_cast<size_t>(frame.width) * frame.height);
-#ifdef _OPENMP
-#pragma omp parallel for num_threads(4) schedule(static)
-#endif
-    for (int y = 0; y < frame.height; ++y) for (int x = 0; x < frame.width; ++x) {
-        const int dx = std::min(depthW - 1, x * depthW / frame.width);
-        const int dy = std::min(depthH - 1, y * depthH / frame.height);
-        const float d = guided[static_cast<size_t>(dy) * depthW + dx];
-        output.depthGray[static_cast<size_t>(y) * frame.width + x] =
-            static_cast<uint8_t>(std::lround(std::clamp(d, 0.0f, 1.0f) * 255.0f));
-    }
-    output.depthMs = std::chrono::duration<double, std::milli>(depth1 - depth0).count();
-    output.warpMs = std::chrono::duration<double, std::milli>(warp1 - warp0).count();
-    return true;
 }
-} // namespace
 
-Depth3DWorker::Depth3DWorker(std::string modelParam, float strength, bool preferVulkan)
-    : modelParam_(std::move(modelParam)), strength_(std::clamp(strength, 0.0f, 2.0f)), preferVulkan_(preferVulkan),
+Depth3DWorker::Depth3DWorker(std::string modelParam, bool preferVulkan)
+    : modelParam_(std::move(modelParam)),
+      preferVulkan_(preferVulkan),
       thread_(&Depth3DWorker::run, this) {}
 
 Depth3DWorker::~Depth3DWorker() {
@@ -344,27 +450,59 @@ Depth3DWorker::~Depth3DWorker() {
     if (thread_.joinable()) thread_.join();
 }
 
-bool Depth3DWorker::submit(Nv12Frame frame) {
+bool Depth3DWorker::canAccept() const {
+    if (!modelReady_.load(std::memory_order_acquire)) return false;
+    if (busy_.load(std::memory_order_acquire)) return false;
     std::unique_lock lock(mutex_, std::try_to_lock);
-    if (!lock.owns_lock()) return false;
-    if (pending_) return false;
-    input_ = std::move(frame);
+    return lock.owns_lock() && !pending_;
+}
+
+bool Depth3DWorker::submitRgba512x288(std::vector<uint8_t> rgba, uint64_t serial) {
+    if (rgba.size() != static_cast<size_t>(kDepth3DWidth) * kDepth3DHeight * 4) return false;
+    std::unique_lock lock(mutex_, std::try_to_lock);
+    if (!lock.owns_lock() || pending_) return false;
+    input_.kind = InputJob::Kind::Rgba512;
+    input_.rgba = std::move(rgba);
+    input_.nv12 = Nv12Frame{};
+    input_.serial = serial;
     pending_ = true;
     cv_.notify_one();
     return true;
 }
 
-bool Depth3DWorker::take(StereoImage& result) {
+bool Depth3DWorker::submitNv12(Nv12Frame frame) {
     std::unique_lock lock(mutex_, std::try_to_lock);
-    if (!lock.owns_lock()) return false;
-    if (!resultReady_) return false;
+    if (!lock.owns_lock() || pending_) return false;
+    input_.kind = InputJob::Kind::Nv12;
+    input_.rgba.clear();
+    input_.serial = frame.serial;
+    input_.nv12 = std::move(frame);
+    pending_ = true;
+    cv_.notify_one();
+    return true;
+}
+
+bool Depth3DWorker::take(DepthMap& result) {
+    std::unique_lock lock(mutex_, std::try_to_lock);
+    if (!lock.owns_lock() || !resultReady_) return false;
     result = std::move(result_);
     resultReady_ = false;
     return true;
 }
 
-uint64_t Depth3DWorker::completed() const { return completed_.load(); }
-bool Depth3DWorker::modelReady() const { return modelReady_.load(); }
+void Depth3DWorker::reset() {
+    resetEpoch_.fetch_add(1, std::memory_order_acq_rel);
+    std::unique_lock lock(mutex_, std::try_to_lock);
+    if (lock.owns_lock()) {
+        pending_ = false;
+        input_ = InputJob{};
+        resultReady_ = false;
+    }
+}
+
+uint64_t Depth3DWorker::completed() const { return completed_.load(std::memory_order_relaxed); }
+bool Depth3DWorker::modelReady() const { return modelReady_.load(std::memory_order_acquire); }
+bool Depth3DWorker::usingVulkan() const { return usingVulkan_.load(std::memory_order_acquire); }
 
 std::string Depth3DWorker::modelError() const {
     std::lock_guard lock(mutex_);
@@ -381,46 +519,103 @@ void Depth3DWorker::run() {
     setModelError("ncnn support was not built");
     return;
 #else
-    std::vector<float> previous;
-    auto lastInference = std::chrono::steady_clock::time_point{};
-    RgbImage warmup{kModelWidth, kModelHeight,
-                    std::vector<uint8_t>(static_cast<size_t>(kModelWidth) * kModelHeight * 3, 128)};
-    std::vector<float> warmDepth;
-    double warmMs = 0.0;
+    ZipDepthRunner runner;
     std::string warmError;
-    if (!inferZipDepth(warmup, modelParam_, preferVulkan_, warmDepth, warmMs, warmError)) {
+    if (!runner.ensureLoaded(modelParam_, preferVulkan_, warmError)) {
+        setModelError(warmError);
+        PIXELVR_LOG_WARN("2D3D: model load failed: %s", warmError.c_str());
+        return;
+    }
+    usingVulkan_.store(runner.usingVulkan, std::memory_order_release);
+
+    ncnn::Mat warmIn(kDepth3DWidth, kDepth3DHeight, 3);
+    warmIn.fill(0.5f);
+    std::vector<float> warmRaw;
+    double warmMs = 0.0;
+    if (!runner.inferRaw(warmIn, warmRaw, warmMs, warmError)) {
         setModelError(warmError);
         PIXELVR_LOG_WARN("2D3D: model warm-up failed: %s", warmError.c_str());
         return;
     }
-    modelReady_.store(true);
-    PIXELVR_LOG_INFO("2D3D: ZipDepth ready (warm-up %.1f ms)", warmMs);
+    modelReady_.store(true, std::memory_order_release);
+    PIXELVR_LOG_INFO("2D3D: ZipDepth ready (%s, warm-up %.1f ms)",
+                     runner.usingVulkan ? "vulkan" : "cpu", warmMs);
+
+    DepthTemporalState temporal;
+    uint64_t seenEpoch = resetEpoch_.load(std::memory_order_acquire);
+    ncnn::Mat modelIn;
+    std::vector<float> curLuma;
+    std::vector<float> rawDepth;
+
     while (!stop_.load()) {
-        Nv12Frame frame;
+        InputJob job;
         {
             std::unique_lock lock(mutex_);
             cv_.wait(lock, [this] { return stop_.load() || pending_; });
             if (stop_.load()) break;
-            frame = std::move(input_);
+            job = std::move(input_);
+            input_ = InputJob{};
             pending_ = false;
+            busy_.store(true, std::memory_order_release);
         }
-        StereoImage out;
+
+        const uint64_t epoch = resetEpoch_.load(std::memory_order_acquire);
+        if (epoch != seenEpoch) {
+            temporal.clear();
+            seenEpoch = epoch;
+        }
+
+        const auto t0 = std::chrono::steady_clock::now();
+        bool inputOk = false;
+        if (job.kind == InputJob::Kind::Rgba512) {
+            inputOk = rgba512ToModelInput(job.rgba, modelIn, curLuma);
+        } else if (job.kind == InputJob::Kind::Nv12) {
+            inputOk = nv12ToModelInput(job.nv12, modelIn, curLuma);
+        }
+
         std::string error;
-        if (!processFrame(frame, modelParam_, strength_, preferVulkan_, previous, lastInference, out, error)) {
-            if (!error.empty() && modelError().empty()) {
+        double inferMs = 0.0;
+        if (!inputOk) {
+            error = "invalid depth input frame";
+        } else if (!runner.inferRaw(modelIn, rawDepth, inferMs, error)) {
+            // error already set
+        }
+
+        if (!error.empty()) {
+            busy_.store(false, std::memory_order_release);
+            if (modelError().empty()) {
                 setModelError(error);
                 PIXELVR_LOG_WARN("2D3D: %s", error.c_str());
             }
             continue;
         }
+
+        DepthMap out;
+        out.width = kDepth3DWidth;
+        out.height = kDepth3DHeight;
+        out.serial = job.serial;
+        postprocessDepth(rawDepth, curLuma, temporal, out.depth16, out.sceneCut);
+        const auto t1 = std::chrono::steady_clock::now();
+        out.depthMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
+
+        // If reset() happened while inferring, drop this stale depth map.
+        if (resetEpoch_.load(std::memory_order_acquire) != epoch) {
+            temporal.clear();
+            seenEpoch = resetEpoch_.load(std::memory_order_acquire);
+            busy_.store(false, std::memory_order_release);
+            continue;
+        }
+
         {
             std::lock_guard lock(mutex_);
             result_ = std::move(out);
             resultReady_ = true;
             modelError_.clear();
+            busy_.store(false, std::memory_order_release);
         }
-        completed_.fetch_add(1);
+        completed_.fetch_add(1, std::memory_order_relaxed);
     }
 #endif
 }
+
 } // namespace pixelvr
