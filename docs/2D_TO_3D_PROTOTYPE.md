@@ -202,12 +202,12 @@ paths.
 
 ## Headless tests
 
-Pure unit tests (no model required — pill body/gear hit regions, panel close rules, slider copy completeness, settings reset/round-trip and session env-override
-checks in a scratch `HOME`, model file stamp detection, multi-screen ownership
-rules, worker reset between dequeue and inference, rapid hand-over, disparity mapping and caps,
-push-constant packing, smooth fade, renderer slot state machine, reference
-warp sign/caps, and GLSL shader parity between `shaders/quad.frag`,
-`shaders/video_quad.frag`, and `depth3dReferenceWarp`):
+The headless suite requires no model or headset. It exercises same-file reopen
+and rapid hand-over through the app with synthetic video, plus the worker reset
+between dequeue and inference. It also checks ownership rules, settings and
+dock controls, model file stamps, disparity and fades, push constants, and GLSL
+parity between `shaders/quad.frag`, `shaders/video_quad.frag`, and
+`depth3dReferenceWarp`.
 
 ```sh
 build/bin/depth3d_test --self-test

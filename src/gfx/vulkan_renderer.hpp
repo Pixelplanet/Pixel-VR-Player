@@ -59,6 +59,7 @@ struct GltfMesh;
 // swapchain image; later phases render the video projection meshes here.
 class VulkanRenderer {
     friend struct MusicAppTest;
+    friend struct Depth3DAppTest;
 public:
     VulkanRenderer() = default;
     ~VulkanRenderer();

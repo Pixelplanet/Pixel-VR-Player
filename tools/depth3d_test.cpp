@@ -1,3 +1,4 @@
+#include "app/app.hpp"
 #include "gfx/text_atlas.hpp"
 #include "gfx/ui_tokens.hpp"
 #include "media/depth3d.hpp"
@@ -267,6 +268,116 @@ static bool selfTestDisparityAndFade() {
     return true;
 }
 
+#ifdef PIXELVR_HAVE_MEDIA
+namespace pixelvr {
+struct Depth3DAppTest {
+    static bool run(const std::filesystem::path& scratch) {
+        using Clock = std::chrono::steady_clock;
+        using namespace std::chrono_literals;
+        const auto check = [](bool ok, const char* label) {
+            if (!ok) std::fprintf(stderr, "self-test FAILED (app depth transitions: %s)\n", label);
+            return ok;
+        };
+
+        // A flat clip for real asynchronous MediaEngine opens without a hardware
+        // decoder. The fake model files satisfy eligibility without running inference.
+        const auto clip = scratch / "flat-test.y4m";
+        {
+            std::ofstream out(clip, std::ios::binary);
+            out << "YUV4MPEG2 W64 H36 F25:1 Ip A1:1 C420jpeg\n";
+            const std::string pixels(64 * 36 * 3 / 2, static_cast<char>(128));
+            for (int i = 0; i < 10; ++i) out << "FRAME\n" << pixels;
+            if (!check(static_cast<bool>(out), "could not write test video")) return false;
+        }
+        const auto model = scratch / "available.ncnn.param";
+        { std::ofstream param(model); param << "presence check"; }
+        { std::ofstream bin(scratch / "available.ncnn.bin"); bin << "presence check"; }
+
+        App app;
+        app.depth3dModelParam_ = model.string();
+        // The scratch path contains "3d", which the player can interpret as SBS.
+        app.playbackMemory_.setFormat(clip.string(),
+                                      static_cast<int>(VulkanRenderer::ProjectionMode::Flat),
+                                      static_cast<int>(VulkanRenderer::StereoMode::Mono));
+        app.settings_.setDepth3dSessionOverrides(false, -1.0f);
+        app.settings_.setDepth3dEnabled(true);
+        const Depth3DParams params = app.depth3dEffectiveParams();
+        auto& owner = app.depth3dOwnership_.activeScreen;
+        const auto finishOpen = [&](int slot) {
+            const auto deadline = Clock::now() + 5s;
+            while (app.screens_[slot].opening && Clock::now() < deadline) {
+                app.pollMediaOpens(Clock::now());
+                app.releaseIneligibleDepth3DOwner();
+                if (app.screens_[slot].opening) std::this_thread::sleep_for(1ms);
+            }
+            return !app.screens_[slot].opening;
+        };
+        const auto advance = [&](float dt) {
+            for (int slot = 0; slot < 2; ++slot) app.updateDepth3DScreen(slot, dt, params);
+        };
+
+        app.loadMedia(clip.string(), 0);
+        if (!check(finishOpen(0) && app.screens_[0].open && owner == 0, "first open claims 3D")) return false;
+        app.loadMedia(clip.string(), 1);
+        if (!check(finishOpen(1) && app.screens_[1].open && owner == 0, "second open starts in 2D")) return false;
+
+        app.selectScreen(0);
+        app.switchTracks(false);
+        app.releaseIneligibleDepth3DOwner();
+        const auto& screenA = app.screens_[0];
+        if (!check(screenA.opening && screenA.openSameFile && owner == 0 &&
+                       !app.updateDepth3DScreen(0, 0.01f, params),
+                   "track reopen reserves ownership and pauses depth input")) return false;
+        if (!check(finishOpen(0) && screenA.open && owner == 0 &&
+                       app.updateDepth3DScreen(0, 0.01f, params),
+                   "track reopen resumes depth input")) return false;
+
+        // Simulate completed GPU uploads using the exact state the renderer updates.
+        auto& slotA = app.renderer_.videoSlots_[0];
+        auto& a = slotA.depthState;
+        auto& b = app.renderer_.videoSlots_[1].depthState;
+        a.onMapUploaded(true, -1.0f);
+        advance(kDepth3DFadeSeconds);
+        a.onMapUploaded(false, 0.05f);
+        advance(0.06f);
+        slotA.depthGrabInFlight = true;
+
+        app.selectScreen(1);
+        app.toggleDepth3D();
+        advance(0.10f);
+        if (!check(owner == 1 && a.isActive() && a.fade < 1.0f && !b.isActive() &&
+                       !slotA.depthGrabInFlight,
+                   "old map fades, old readback is discarded, new slot waits for depth")) return false;
+        b.onMapUploaded(true, -1.0f);
+        advance(0.05f);
+        const float fadingA = a.fade;
+        const float fadingB = b.fade;
+        const int mapA = a.currIdx;
+
+        app.selectScreen(0);
+        app.toggleDepth3D();
+        if (!check(a.isActive() && a.fade == fadingA && a.currIdx == mapA,
+                   "returning keeps the visible map")) return false;
+        advance(0.01f);
+        if (!check(owner == 0 && a.fade > fadingA && b.fade < fadingB,
+                   "returning reverses the fade before fresh depth")) return false;
+        a.onMapUploaded(true, 0.05f);  // first map of the new worker epoch
+        if (!check(a.currIdx != mapA && a.blend == 0.0f && a.isActive(),
+                   "fresh depth blends from the visible map")) return false;
+
+        advance(kDepth3DFadeSeconds);
+        app.selectScreen(1);
+        app.toggleDepth3D();
+        advance(0.05f);
+        if (!check(owner == 1 && !b.hasDepth() && b.nextUploadTargetIndex() == 0,
+                   "expired fade waits for a new map")) return false;
+        std::printf("SELFTEST app_depth_transitions=OK\n");
+        return true;
+    }
+};
+} // namespace pixelvr
+#endif
+
 static bool selfTestSettingsRoundTrip() {
     namespace fs = std::filesystem;
     const fs::path scratch = fs::temp_directory_path() /
@@ -505,8 +616,13 @@ static bool selfTestSettingsRoundTrip() {
         }
     }
 
+    if (ok) {
+        std::printf("SELFTEST settings_roundtrip=OK\n");
+#ifdef PIXELVR_HAVE_MEDIA
+        ok = Depth3DAppTest::run(scratch);
+#endif
+    }
     restoreHome();
-    if (ok) std::printf("SELFTEST settings_roundtrip=OK\n");
     return ok;
 }
 
@@ -890,64 +1006,6 @@ static bool selfTestWorkerResetEpoch() {
         return false;
     }
     std::printf("SELFTEST worker_reset_epoch=OK\n");
-    return true;
-}
-
-static bool selfTestRapidScreenHandover() {
-    Depth3DScreenOwnership own;
-    Depth3DSlotState slots[2];
-    const Depth3DParams params;
-    auto enableSelected = [&](int slot) {
-        own.toggle(slot, true);
-        for (int i = 0; i < 2; ++i) slots[i].setConfig(i == own.activeScreen, params);
-    };
-    auto& a = slots[0];
-    auto& b = slots[1];
-    enableSelected(0);
-    a.onMapUploaded(true, -1.0f);
-    a.advance(kDepth3DFadeSeconds);
-    a.onMapUploaded(false, 0.05f);
-    a.advance(0.06f);
-
-    enableSelected(1);
-    a.advance(0.10f);
-    b.advance(0.10f);
-    if (!a.isActive() || a.fade >= 1.0f || b.isActive()) {
-        std::fprintf(stderr, "self-test FAILED (handover: old map fade or first-map wait)\n");
-        return false;
-    }
-    b.onMapUploaded(true, -1.0f);
-    a.advance(0.05f);
-    b.advance(0.05f);
-    const float fadingA = a.fade;
-    const float fadingB = b.fade;
-    const int mapA = a.currIdx;
-
-    enableSelected(0);
-    if (!a.isActive() || a.fade != fadingA || a.currIdx != mapA) {
-        std::fprintf(stderr, "self-test FAILED (handover: returning dropped A's visible map)\n");
-        return false;
-    }
-    a.advance(0.01f);
-    b.advance(0.01f);
-    if (a.fade <= fadingA || b.fade >= fadingB) {
-        std::fprintf(stderr, "self-test FAILED (handover: fade did not reverse before fresh depth)\n");
-        return false;
-    }
-    a.onMapUploaded(true, 0.05f);  // first map of the new worker epoch
-    if (a.currIdx == mapA || a.blend != 0.0f || !a.isActive()) {
-        std::fprintf(stderr, "self-test FAILED (handover: fresh depth did not blend from the visible map)\n");
-        return false;
-    }
-    a.advance(kDepth3DFadeSeconds);
-    b.advance(kDepth3DFadeSeconds);
-    enableSelected(1);
-    b.advance(0.05f);
-    if (b.hasDepth() || b.nextUploadTargetIndex() != 0) {
-        std::fprintf(stderr, "self-test FAILED (handover: expired fade reused an old map)\n");
-        return false;
-    }
-    std::printf("SELFTEST rapid_screen_handover=OK\n");
     return true;
 }
 
@@ -1419,7 +1477,6 @@ int main(int argc, char** argv) {
         if (!selfTestRendererSlotState()) return 6;
         if (!selfTestScreenOwnership()) return 6;
         if (!selfTestWorkerResetEpoch()) return 6;
-        if (!selfTestRapidScreenHandover()) return 6;
         if (!selfTestShaderParity()) return 6;
         if (!selfTestTuningPanel()) return 6;
         std::printf("ALL DEPTH3D SELF-TESTS OK\n");

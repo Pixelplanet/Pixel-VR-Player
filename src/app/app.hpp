@@ -68,6 +68,7 @@ public:
 
 private:
     friend struct MusicAppTest;
+    friend struct Depth3DAppTest;
 
     // Declaration order matters for teardown: the XR session (xr_) must be
     // destroyed before the Vulkan device (renderer_), so renderer_ is declared
@@ -210,6 +211,7 @@ private:
     bool depth3dReopeningScreen(int slot) const;
     void resetDepth3DInput(int slot);
     void releaseIneligibleDepth3DOwner();
+    bool updateDepth3DScreen(int slot, float dt, const Depth3DParams& params);
     bool depth3dDockToggleActive() const;
     void toggleDepth3D();
     void syncDepth3DPreference();

@@ -334,6 +334,18 @@ void App::releaseIneligibleDepth3DOwner() {
     }
 }
 
+bool App::updateDepth3DScreen(int slot, float dt, const Depth3DParams& params) {
+    const bool eligible = depth3dEligibleForScreen(slot);
+    const bool enabled = depth3dEffectiveEnabled() && depth3dOwnership_.activeScreen == slot;
+    if (eligible || depth3dReopeningScreen(slot)) {
+        renderer_.setVideoDepthConfig(slot, enabled, params);
+        renderer_.advanceVideoDepth(slot, dt);
+    } else {
+        renderer_.clearVideoDepth(slot);
+    }
+    return enabled && eligible;
+}
+
 bool App::depth3dDockToggleActive() const {
     return depth3dEligibleForScreen(selectedScreen_);
 }
@@ -345,13 +357,14 @@ void App::toggleDepth3D() {
     const bool next = newOwner >= 0;
     settings_.setDepth3dEnabled(next);
     resetDepth3DInput(next ? newOwner : oldOwner);
-    if (oldOwner >= 0 && next) {
-        PIXELVR_LOG_INFO("2D3D: active screen %d -> %d", oldOwner + 1, newOwner + 1);
-    }
     renderer_.setScreenTitle(selectedScreen_, next ? "2D to 3D on" : "2D to 3D off", 2.0f);
     const int pH = renderer_.pointerHand();
     xr_.triggerHaptic((pH >= 0 && pH <= 1) ? pH : 1, 0.020f, 0.0f, 0.45f);
-    PIXELVR_LOG_INFO("2D3D: toggled %s", next ? "on" : "off");
+    if (oldOwner >= 0 && next) {
+        PIXELVR_LOG_INFO("2D3D: active screen %d -> %d", oldOwner + 1, newOwner + 1);
+    } else {
+        PIXELVR_LOG_INFO("2D3D: toggled %s", next ? "on" : "off");
+    }
 }
 
 void App::syncDepth3DPreference() {
@@ -7204,20 +7217,11 @@ int App::run() {
 #ifdef PIXELVR_ENABLE_DEPTH3D
             releaseIneligibleDepth3DOwner();
             const Depth3DParams depth3dParams = depth3dEffectiveParams();
-            const bool depth3dWanted = depth3dEffectiveEnabled();
 #endif
             for (int slot = 0; slot < VulkanRenderer::kMaxVideoSlots; ++slot) {
                 ScreenState& sc = screens_[slot];
 #ifdef PIXELVR_ENABLE_DEPTH3D
-                const bool depth3dMediaEligible = depth3dEligibleForScreen(slot);
-                const bool depth3dEnabled = depth3dWanted && depth3dOwnership_.activeScreen == slot;
-                const bool depth3dEligible = depth3dEnabled && depth3dMediaEligible;
-                if (depth3dMediaEligible || depth3dReopeningScreen(slot)) {
-                    renderer_.setVideoDepthConfig(slot, depth3dEnabled, depth3dParams);
-                    renderer_.advanceVideoDepth(slot, dt);
-                } else {
-                    renderer_.clearVideoDepth(slot);
-                }
+                const bool depth3dEligible = updateDepth3DScreen(slot, dt, depth3dParams);
 #endif
                 if (!sc.open || sc.web || sc.picture) continue;
                 if (sc.engine.needsFrameRelease()) {
