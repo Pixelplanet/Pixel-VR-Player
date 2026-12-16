@@ -1,3 +1,5 @@
+#include "gfx/text_atlas.hpp"
+#include "gfx/ui_tokens.hpp"
 #include "media/depth3d.hpp"
 #include "ui/button_labels.hpp"
 #include "ui/settings_menu.hpp"
@@ -987,6 +989,61 @@ static bool selfTestShaderParity() {
     return true;
 }
 
+static bool selfTestTuningExplanations(const Depth3DTuningLayout& layout) {
+    const auto sample = depth3dWrapTuningExplanation("one two three", 7.0f,
+        [](const std::string& line) { return static_cast<float>(line.size()); });
+    if (sample != std::vector<std::string>{"one two", "three"}) {
+        std::fprintf(stderr, "self-test FAILED (3D slider explanation word wrapping)\n");
+        return false;
+    }
+
+#ifdef PIXELVR_HAVE_FREETYPE
+    const FontAtlas medium = buildFontAtlas(PIXELVR_FONT_DIR "/Inter-Medium.ttf", 96);
+    const FontAtlas semiBold = buildFontAtlas(PIXELVR_FONT_DIR "/Inter-SemiBold.ttf", 96);
+    if (!medium.ok || !semiBold.ok) {
+        std::fprintf(stderr, "self-test FAILED (3D settings panel fonts unavailable)\n");
+        return false;
+    }
+
+    // Cover every Text Size preset and the renderer's upper scale clamp. Captions use
+    // SemiBold when available and Medium otherwise, with scale based on Medium's line height.
+    for (const FontAtlas* face : {&medium, &semiBold}) {
+        for (float textScale : {0.90f, 1.05f, 1.20f, 1.40f, 1.60f, 1.75f}) {
+            const float lineHeight = uitok::kTextCaption * textScale;
+            const float glyphScale = lineHeight / medium.lineHeight;
+            auto measure = [&](const std::string& line) {
+                float width = 0.0f;
+                for (unsigned char ch : line) width += face->glyphs[ch].advance * glyphScale;
+                return width;
+            };
+            for (int i = 0; i < kDepth3DSliderCount; ++i) {
+                const Depth3DSliderSpec& spec = depth3dSliderSpec(i);
+                const Depth3DTuningSliderGeom& g = layout.sliders[i];
+                const float width = g.textX1 - g.textX0;
+                const auto lines = depth3dWrapTuningExplanation(spec.explanation, width, measure);
+                std::string joined;
+                bool fitsWidth = true;
+                for (const std::string& line : lines) {
+                    fitsWidth = fitsWidth && !line.empty() && measure(line) <= width;
+                    if (!joined.empty()) joined += ' ';
+                    joined += line;
+                }
+                if (!fitsWidth || joined != spec.explanation || lines.size() > 2 ||
+                    g.explanationTopY > g.labelY - 0.5f * uitok::kTextBody * textScale ||
+                    g.explanationTopY - lines.size() * lineHeight < g.trackY + kDepth3DTuningHoverKnobHalfH) {
+                    std::fprintf(stderr, "self-test FAILED (3D slider %d explanation fit at %.0f%%)\n", i,
+                                 textScale * 100.0f);
+                    return false;
+                }
+            }
+        }
+    }
+#else
+    (void)layout;
+#endif
+    return true;
+}
+
 static bool selfTestTuningPanel() {
     // 1. Shared slider specs: every slider has 2..10 steps, exact step <-> fraction round-trip,
     //    and default value matches a discrete step whose formatted string matches its label.
@@ -1050,7 +1107,8 @@ static bool selfTestTuningPanel() {
         for (int i = 0; i < kDepth3DSliderCount; ++i) {
             const Depth3DTuningSliderGeom& g = lay.sliders[i];
             if (!insidePanel(g.card) || rectsOverlap(g.card, lay.resetBtn)) return false;
-            if (g.trackX0 <= g.card.cx - g.card.hw || g.trackX1 >= g.card.cx + g.card.hw ||
+            if (g.textX0 <= g.card.cx - g.card.hw || g.textX1 >= g.card.cx + g.card.hw ||
+                g.trackX0 <= g.card.cx - g.card.hw || g.trackX1 >= g.card.cx + g.card.hw ||
                 (g.trackX1 - g.trackX0) < 0.30f) {
                 return false;
             }
@@ -1066,6 +1124,7 @@ static bool selfTestTuningPanel() {
         std::fprintf(stderr, "self-test FAILED (3D settings panel layout geometry)\n");
         return false;
     }
+    if (!selfTestTuningExplanations(layNoStrip)) return false;
 
     // 3. Pure pill hit zones, panel close policy, panel controls and drag clamping.
     const Depth3DPillHit pillBody = depth3dHitTestPill(0.62f, -0.91f, 0.62f, -0.91f, 0.21f, 0.028f);

@@ -460,6 +460,9 @@ struct Depth3DTuningSliderGeom {
     float trackX1 = 0.0f;
     float trackY = 0.0f;
     float labelY = 0.0f;
+    float textX0 = 0.0f;
+    float textX1 = 0.0f;
+    float explanationTopY = 0.0f;
 };
 
 struct Depth3DTuningLayout {
@@ -497,19 +500,24 @@ inline bool depth3dPanelShouldClose(bool requestedOpen, bool dockVisible, bool e
     return requestedOpen && (!dockVisible || !eligible || !sameMedia);
 }
 
-inline constexpr float kDepth3DTuningPanelH = 0.600f;
+// Three rows with space for two caption lines per card at the largest Text Size.
+inline constexpr float kDepth3DTuningPanelH = 0.708f;
+inline constexpr float kDepth3DTuningHoverKnobHalfH = 0.0175f;
 
-// `anchorBottomY` is the bottom edge where the strip sits:
+// `anchorBottomY` is the bottom edge where the panel sits:
 //   dockTop + gapY                    (when the filmstrip is hidden)
 //   dockTop + stripRoomY              (when the filmstrip is visible; stacks above it)
 inline Depth3DTuningLayout depth3dComputeTuningLayout(float anchorBottomY, float dockHalfW, float gapY) {
     Depth3DTuningLayout out{};
     constexpr float kPadX = 0.025f;
-    constexpr float kRowH = 0.148f;
+    constexpr float kHeaderH = 0.112f;
+    constexpr float kBottomPad = 0.028f;
     constexpr float kRowGap = 0.008f;
     constexpr float kColGap = 0.020f;
     constexpr float kResetW = 0.160f;
-    const float panelH = kDepth3DTuningPanelH;
+    constexpr float panelH = kDepth3DTuningPanelH;
+    constexpr int kRows = kDepth3DSliderCount / 2;
+    constexpr float kRowH = (panelH - kHeaderH - kBottomPad - (kRows - 1) * kRowGap) / kRows;
     const float panelHh = 0.5f * panelH;
     const float panelCy = anchorBottomY + panelHh;
     out.panel = {0.0f, panelCy, dockHalfW, panelHh};
@@ -528,7 +536,7 @@ inline Depth3DTuningLayout depth3dComputeTuningLayout(float anchorBottomY, float
     const float colW = (gridW - kColGap) / 2.0f;
     const float cardHw = 0.5f * colW;
     const float cardHh = 0.5f * kRowH;
-    const float firstRowCy = out.hintY - 0.094f;
+    const float firstRowCy = panelCy + panelHh - kHeaderH - cardHh;
 
     for (int i = 0; i < kDepth3DSliderCount; ++i) {
         const int row = i / 2;
@@ -537,12 +545,36 @@ inline Depth3DTuningLayout depth3dComputeTuningLayout(float anchorBottomY, float
         const float cy = firstRowCy - static_cast<float>(row) * (kRowH + kRowGap);
         Depth3DTuningSliderGeom& g = out.sliders[i];
         g.card = {cx, cy, cardHw, cardHh};
-        g.labelY = cy + 0.047f;
-        g.trackY = cy - 0.040f;
+        g.labelY = cy + cardHh - 0.027f;
+        g.explanationTopY = g.labelY - 0.032f;
+        g.trackY = cy - cardHh + 0.026f;
         g.trackX0 = cx - cardHw + 0.045f;
         g.trackX1 = cx + cardHw - 0.045f;
+        g.textX0 = cx - cardHw + 0.022f;
+        g.textX1 = cx + cardHw - 0.022f;
     }
     return out;
+}
+
+// The shared copy is a sentence with single spaces. Wrap it at measured word boundaries.
+template <typename MeasureWidth>
+std::vector<std::string> depth3dWrapTuningExplanation(const std::string& text, float maxWidth,
+                                                     MeasureWidth measureWidth) {
+    if (measureWidth(text) <= maxWidth) return {text};
+
+    std::vector<std::string> lines;
+    std::size_t start = 0;
+    std::size_t end = 0;
+    while (end < text.size()) {
+        const std::size_t nextEnd = std::min(text.find(' ', end + 1), text.size());
+        if (end > start && measureWidth(text.substr(start, nextEnd - start)) > maxWidth) {
+            lines.push_back(text.substr(start, end - start));
+            start = end + 1;
+        }
+        end = nextEnd;
+    }
+    lines.push_back(text.substr(start));
+    return lines;
 }
 
 inline int depth3dTuningDragStep(const Depth3DTuningLayout& layout, int sliderIdx, float hx, float* fracOut = nullptr) {

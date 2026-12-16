@@ -9315,7 +9315,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                     drawUiElement(vpPanel, sx, g.trackY, dotR, dotR, UiShape::RoundedBox, dotCol, 1.0f);
                 }
                 const float knobHw = hovered ? 0.0115f : 0.0095f;
-                const float knobHh = hovered ? 0.0175f : 0.0150f;
+                const float knobHh = hovered ? kDepth3DTuningHoverKnobHalfH : 0.0150f;
                 drawBox(vpPanel, knobX, g.trackY, knobHw, knobHh, tok::kKnob.data(), tok::kRadiusPill,
                         hovered ? tok::kBorderStrong : tok::kBorderRest,
                         hovered ? btnBorderHover : kGlassRim);
@@ -9333,6 +9333,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                     resetHov ? btnBorderHover : kGlassRim);
 
             if (textReady_) {
+                const float captionLineH = tok::kTextCaption * tScale;
                 for (int i = 0; i < kDepth3DSliderCount; ++i) {
                     const Depth3DSliderSpec& spec = depth3dSliderSpec(i);
                     const Depth3DTuningSliderGeom& g = tl.sliders[i];
@@ -9340,16 +9341,20 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                                          (depth3dTuningDragSlider_ < 0 && depth3dTuningHit_.slider == i);
                     const std::string valStr = depth3dSliderFormatValue(depth3dTuningParams_, i);
                     const float valW = std::min(0.20f, measureString(scBody, valStr));
-                    const float leftX = g.card.cx - g.card.hw + 0.022f;
-                    const float rightX = g.card.cx + g.card.hw - 0.022f;
-                    const float maxLabelW = std::max(0.10f, (rightX - leftX) - valW - 0.018f);
-                    drawFit(leftX, g.labelY, maxLabelW, scSecondary, hovered ? themeTextCol : textSecondaryCol,
+                    const float textWidth = g.textX1 - g.textX0;
+                    const float maxLabelW = std::max(0.10f, textWidth - valW - 0.018f);
+                    drawFit(g.textX0, g.labelY, maxLabelW, scSecondary, hovered ? themeTextCol : textSecondaryCol,
                             spec.label);
                     withHeadingFont([&] {
-                        drawFit(rightX - valW, g.labelY, 0.20f, scBody, hovered ? accentTextCol : themeTextCol, valStr);
+                        drawFit(g.textX1 - valW, g.labelY, 0.20f, scBody, hovered ? accentTextCol : themeTextCol, valStr);
                     });
-                    drawFit(leftX, g.labelY - 0.035f, rightX - leftX, scCaption, textSecondaryCol,
-                            spec.explanation);
+                    const auto lines = depth3dWrapTuningExplanation(spec.explanation, textWidth,
+                        [&](const std::string& s) { return measureString(scCaption, s); });
+                    float baseline = g.explanationTopY - 0.5f * captionLineH - 0.35f * curFont->ascent * scCaption;
+                    for (const std::string& line : lines) {
+                        drawString(g.textX0, baseline, scCaption, textSecondaryCol, line);
+                        baseline -= captionLineH;
+                    }
                 }
                 withHeadingFont([&] {
                     drawFit(-tl.panel.hw + 0.025f, tl.titleY, 0.56f, scBody, accentTextCol, "3D settings");
