@@ -707,6 +707,8 @@ EditError sftpEditError(const std::shared_ptr<SshConn>& conn) {
             return EditError::Gone;
         case SSH_FX_FILE_ALREADY_EXISTS:
             return EditError::Exists;
+        case SSH_FX_OP_UNSUPPORTED:
+            return EditError::Unsupported;
         case SSH_FX_CONNECTION_LOST:
         case SSH_FX_NO_CONNECTION:
             return EditError::Network;
@@ -816,6 +818,13 @@ public:
                                [this](const std::string& n) { remove(n); }, from, to, tempNameFor(to), err, stranded_);
     }
     std::string strandedOriginal() const override { return stranded_; }
+    bool resizeExisting(const std::string& name, EditFile&, int64_t size) override {
+        std::lock_guard<std::mutex> lk(conn_->mutex);
+        sftp_attributes_struct sizeAttr{};
+        sizeAttr.flags = SSH_FILEXFER_ATTR_SIZE;
+        sizeAttr.size = static_cast<uint64_t>(size);
+        return sftp_setstat(conn_->sftp, pathOf(name).c_str(), &sizeAttr) == SSH_OK;
+    }
     void remove(const std::string& name) override {
         std::lock_guard<std::mutex> lk(conn_->mutex);
         sftp_unlink(conn_->sftp, pathOf(name).c_str());
@@ -1208,6 +1217,94 @@ int davInterruptCheck(void* ud, curl_off_t, curl_off_t, curl_off_t, curl_off_t) 
     return (f && *f && (*f)()) ? 1 : 0;
 }
 
+void davPrepareUpload(CURL* curl, DavUpload& up) {
+    curl_easy_setopt(curl, CURLOPT_UPLOAD, 1L);
+    curl_easy_setopt(curl, CURLOPT_READFUNCTION, onDavRead);
+    curl_easy_setopt(curl, CURLOPT_READDATA, &up);
+    curl_easy_setopt(curl, CURLOPT_SEEKFUNCTION, onDavSeek);
+    curl_easy_setopt(curl, CURLOPT_SEEKDATA, &up);
+    curl_easy_setopt(curl, CURLOPT_INFILESIZE_LARGE, static_cast<curl_off_t>(up.body->size()));
+}
+
+EditError davReplaceFile(const RemoteUri& uri, const std::string& body) {
+    curlInitOnce();
+    const SmbShare cred = credentialsFor(uri);
+    auto handle = davHandle(uri, cred);
+    if (!handle->curl) return EditError::Failed;
+
+    struct Response {
+        long code = 0;
+        CURLcode transfer = CURLE_OK;
+        bool ok() const { return transfer == CURLE_OK && code >= 200 && code < 300 && code != 207; }
+        bool permitsOverwrite() const {
+            // Some DAV servers (including mod_dav_fs) report a failed write
+            // to a protected directory as 500. The original can still be writable.
+            return transfer == CURLE_OK && (code == 403 || code == 405 || code == 500 || code == 501);
+        }
+        EditError error() const {
+            if (transfer != CURLE_OK) return EditError::Network;
+            if (code == 401) return EditError::Login;
+            if (code == 403 || code == 405 || code == 423 || code == 501) return EditError::ReadOnly;
+            if (code == 404 || code == 410) return EditError::Gone;
+            return EditError::Failed;
+        }
+    };
+    auto request = [&](const char* method, const std::string& path, Collected& answer,
+                       std::initializer_list<std::string> headers = {}) {
+        std::lock_guard lock(handle->mutex);
+        CURL* curl = handle->curl;
+        davPrepare(curl, uri, cred, path, answer);
+        curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 0L);
+        curl_easy_setopt(curl, CURLOPT_TIMEOUT, 30L);
+        answer.limit = 64 << 10;
+        DavUpload upload{&body, 0};
+        if (std::strcmp(method, "PUT") == 0) davPrepareUpload(curl, upload);
+        else if (std::strcmp(method, "HEAD") == 0) curl_easy_setopt(curl, CURLOPT_NOBODY, 1L);
+        else curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, method);
+        curl_slist* list = nullptr;
+        for (const auto& header : headers) list = curl_slist_append(list, header.c_str());
+        if (list) curl_easy_setopt(curl, CURLOPT_HTTPHEADER, list);
+        Response response;
+        response.transfer = curl_easy_perform(curl);
+        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &response.code);
+        curl_slist_free_all(list);
+        return response;
+    };
+
+    Collected original;
+    const Response head = request("HEAD", uri.path, original);
+    if (!head.ok()) return head.error();
+    const bool strongTag = !original.etag.empty() && original.etag.rfind("W/", 0) != 0;
+
+    static std::atomic<unsigned> sequence{0};
+    const auto slash = uri.path.find_last_of('/');
+    const std::string temp = uri.path.substr(0, slash + 1) + ".pixelvr-playlist-" +
+                             std::to_string(::getpid()) + "-" + std::to_string(++sequence) + ".pvtmp";
+    Collected upload;
+    Response published = request("PUT", temp, upload, {"If-None-Match: *"});
+    if (published.ok()) {
+        Collected moved;
+        const std::string destination = davUrl(uri, uri.path);
+        // A tagged If applies to the destination of MOVE, whereas If-Match would
+        // refer to the newly uploaded temporary file.
+        const std::string condition = "If: <" + destination + "> ([" + original.etag + "])";
+        const std::string header = "Destination: " + destination;
+        published = strongTag ? request("MOVE", temp, moved, {header, "Overwrite: T", condition})
+                              : request("MOVE", temp, moved, {header, "Overwrite: T"});
+        if (published.ok()) return EditError::None;
+        Collected cleanup;
+        request("DELETE", temp, cleanup);
+    }
+    if (!published.permitsOverwrite()) return published.error();
+
+    Collected put;
+    const std::string match = "If-Match: " + (strongTag ? original.etag : "*");
+    const Response overwritten = !strongTag && !original.lastModified.empty()
+        ? request("PUT", uri.path, put, {"If-Unmodified-Since: " + original.lastModified})
+        : request("PUT", uri.path, put, {match});
+    return overwritten.ok() ? EditError::None : overwritten.error();
+}
+
 OrientationWriteResult davWriteJpegOrientation(const RemoteUri& u, int target, int64_t expectSize,
                                                int64_t expectMtime, const std::function<bool()>& interrupted) {
     OrientationWriteResult res;
@@ -1301,12 +1398,7 @@ OrientationWriteResult davWriteJpegOrientation(const RemoteUri& u, int target, i
     {
         std::lock_guard<std::mutex> lk(h->mutex);
         setup(answer);
-        curl_easy_setopt(h->curl, CURLOPT_UPLOAD, 1L);
-        curl_easy_setopt(h->curl, CURLOPT_READFUNCTION, onDavRead);
-        curl_easy_setopt(h->curl, CURLOPT_READDATA, &up);
-        curl_easy_setopt(h->curl, CURLOPT_SEEKFUNCTION, onDavSeek);
-        curl_easy_setopt(h->curl, CURLOPT_SEEKDATA, &up);
-        curl_easy_setopt(h->curl, CURLOPT_INFILESIZE_LARGE, static_cast<curl_off_t>(body.size()));
+        davPrepareUpload(h->curl, up);
         if (hdr) curl_easy_setopt(h->curl, CURLOPT_HTTPHEADER, hdr);
         rc = curl_easy_perform(h->curl);
         curl_easy_getinfo(h->curl, CURLINFO_RESPONSE_CODE, &code);
@@ -1674,6 +1766,19 @@ std::unique_ptr<EditFs> makeSftpEditFs(const std::string& uri, std::function<boo
     (void)uri;
     (void)interrupted;
     return nullptr;
+#endif
+}
+
+EditError replaceDavFile(const std::string& uri, const std::string& body) {
+#ifdef PIXELVR_HAVE_CURL
+    RemoteUri parsed;
+    if (!parseRemoteUri(uri, parsed) || (parsed.protocol != "dav" && parsed.protocol != "davs")) return EditError::Failed;
+    if (SmbCredentialsManager::instance().loginBlocked(uri)) return EditError::Login;
+    return davReplaceFile(parsed, body);
+#else
+    (void)uri;
+    (void)body;
+    return EditError::Unsupported;
 #endif
 }
 

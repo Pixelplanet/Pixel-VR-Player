@@ -106,6 +106,9 @@ bool remoteDelete(const std::string& uri, bool isDir, std::string& err, const st
 // failure, `why` says why), and the whole WebDAV edit (fetch, change the header, put it back only if
 // the file is unchanged). Blocking: worker thread only.
 std::unique_ptr<EditFs> makeSftpEditFs(const std::string& uri, std::function<bool()> interrupted, EditError& why);
+// Replace a small WebDAV file with PUT to a sibling and MOVE, or conditional PUT
+// if the server doesn't allow a temporary resource or MOVE. Worker thread only.
+EditError replaceDavFile(const std::string& uri, const std::string& body);
 OrientationWriteResult writeDavJpegOrientation(const std::string& uri, int target, int64_t expectSize,
                                                int64_t expectMtime, const std::function<bool()>& interrupted);
 

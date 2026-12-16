@@ -18,6 +18,7 @@ enum class EditError {
     Exists,    // the temp name is taken
     Login,     // the share wants a (new) login
     Network,   // the server cannot be reached / the connection dropped
+    Unsupported,
     Failed,    // anything else
 };
 
@@ -45,6 +46,8 @@ public:
     virtual std::string tempNameFor(const std::string& name) = 0;
     // `from` replaces `to`.
     virtual bool replace(const std::string& from, const std::string& to, EditError& err) = 0;
+    // Used by whole-file writes when the server does not allow a replacement rename.
+    virtual bool resizeExisting(const std::string&, EditFile&, int64_t) { return false; }
     virtual void remove(const std::string& name) = 0;
     // Sets the modification time (seconds) of the file at `name`; false where the backend cannot.
     virtual bool setMtime(const std::string& name, int64_t mtime) = 0;

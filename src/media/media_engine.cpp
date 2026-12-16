@@ -536,6 +536,7 @@ EditError smbEditError(int e, const std::string& uri, bool opening) {
     if (e == EACCES || e == EPERM || e == EROFS) return EditError::ReadOnly;
     if (e == ENOENT || e == ENOTDIR) return EditError::Gone;
     if (e == EEXIST) return EditError::Exists;
+    if (e == ENOSYS || e == EOPNOTSUPP) return EditError::Unsupported;
     if (e == ETIMEDOUT || e == ECONNRESET || e == ECONNREFUSED || e == EHOSTUNREACH || e == ENETUNREACH ||
         e == ECONNABORTED || e == EPIPE || e == EIO || e == EHOSTDOWN) {
         return EditError::Network;
@@ -593,6 +594,10 @@ public:
         return ok;
     }
     EditError lastError() const override { return err_; }
+    bool resize(int64_t length) {
+        std::lock_guard<std::mutex> smb(smbGlobalLock());
+        return smbc_getFunctionFtruncate(ctx_)(ctx_, file_, static_cast<off_t>(length)) == 0;
+    }
     int64_t atime = 0;
     mode_t mode = 0644;
 
@@ -663,6 +668,9 @@ public:
         return rename(from, to, err);  // (nothing at `to` any more: the new one just goes in)
     }
     std::string strandedOriginal() const override { return stranded_; }
+    bool resizeExisting(const std::string&, EditFile& file, int64_t size) override {
+        return static_cast<SmbEditFile&>(file).resize(size);
+    }
     void remove(const std::string& name) override {
         std::lock_guard<std::mutex> smb(smbGlobalLock());
         smbc_getFunctionUnlink(ctx_)(ctx_, smbUrl(name).c_str());
