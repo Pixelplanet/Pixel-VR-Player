@@ -8,6 +8,7 @@ share logins change.
     tools/nettest/run.sh --keep              # leave the servers running afterwards
     tools/nettest/run.sh --no-build          # use the net_test already built
     tools/nettest/run.sh --only delete,sort  # a part (login list sort play download robust thumbs pictures movies turn links delete logs)
+    tools/nettest/run.sh --only music        # playlist reads, write-back, links, and tags on all shares
     tools/nettest/run.sh --targets sftp,dav  # some servers (smb-guest smb-secure smb-locked sftp dav)
 
 Exit code: 0 = no check failed; otherwise the number of failed checks (at most 99; 100 = the harness itself could not run, 124 = timeout).
@@ -90,6 +91,9 @@ Each test derives its expectations by walking the served copy on disk, so adding
   listed with them as a video row, joins the slideshow's list (`FolderMediaKind::PicturesAndClips`) but not the
   pictures-only one, and opens through the video path a slideshow uses (320x240, 2 s, frames); a cancelled
   picture read stops at once and the error text carries no name.
+- **music** covers share-relative PLS playback, duplicate rows, missing tracks, and tag probes.
+  Write-back checks M3U, M3U8, and PLS replacement on SMB, SFTP, and WebDAV. It checks read-only
+  locations, the in-place fallback, and availability of external playlist links.
 - **turn**: a picture turned by the user is kept for good (docs/PICTURE_VIEWER.md 6.5). In a `Turn Test` folder
   the test makes in each served copy: `writePictureOrientation` adds an Exif block to a plain JPEG (rewrite) and
   edits the tag of a tagged one in place; the on-disk orientation, the unchanged picture data, the kept

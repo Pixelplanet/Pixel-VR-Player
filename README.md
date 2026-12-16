@@ -296,10 +296,14 @@ track or folder card, or `~/Music` in Files) queues the whole folder.
 Music playlists use `.m3u`, `.m3u8` and `.pls` files; player playlists are UTF-8 `.m3u8` files stored
 under `~/Music/Playlists`. Existing playlists in `~/.config/pixelvr/playlists` migrate on the first
 library scan. Migrated tracks keep their original locations, and a name clash imports the old file
-with an `(imported N)` suffix. The queue header shows the playlist name and marks unsaved changes as
-**Edited**. **Save** writes an opened local playlist atomically in its original format, preserving row
-order, entry titles and durations even when Shuffle is enabled. Entries can use full local or network
-paths, and public playlists refuse vault paths. HLS `.m3u8` manifests remain video streams.
+with an `(imported N)` suffix. Use **Add to Playlists** in Files to keep a link to a local, SMB, SFTP,
+or WebDAV playlist. The Playlists section shows linked files alongside player playlists and marks
+missing or offline links as **unavailable**.
+
+The queue header shows the playlist name and marks unsaved changes as **Edited**. **Save** writes
+the open playlist in its original format, preserving row order, entry titles, and durations while
+Shuffle is enabled. **Save as new...** creates a player playlist and links the current queue to it.
+Player playlists and links reject credentials and vault paths. HLS `.m3u8` manifests remain video streams.
 
 ## Pictures and Play Folder
 
