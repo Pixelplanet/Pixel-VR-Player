@@ -1266,11 +1266,19 @@ static void testPlaylistStage3(const std::string& home) {
     for (const std::string ext : {"m3u", "m3u8", "pls"}) {
         const std::string file = home + "/writeback." + ext;
         const bool isPls = ext == "pls";
-        const char* header = isPls ? "[playlist]" : "#EXTM3U";
-        std::ofstream(file) << (isPls
-            ? "[playlist]\nFile1=a.mp3\nTitle1=First\nLength1=41\nFile2=a.mp3\nTitle2=Second\nLength2=42\nFile3=drop.mp3\n"
-            : "#EXTM3U\n#EXTINF:41,First\na.mp3\n#EXTINF:42,Second\na.mp3\ndrop.mp3\n");
+        const std::string header = isPls ? "[playlist]" : "#EXTM3U name=\"Mix\"";
+        std::ofstream(file) << header << (isPls
+            ? "\r\nX-Playlist=Mix\r\nx-Tag2Mode8= extra=value \r\nEmpty8=\r\n"
+              "File3=a.mp3\r\nTitle3=Same\r\nLength3=41\r\nx-Tag2Mode3=First\r\n"
+              "File8=a.mp3\r\nTitle8=Same\r\nLength8=41\r\nFile11=drop.mp3\r\nTag11=Removed\r\n"
+            : "\r\n#EXTENC:UTF-8\r\n#EXTGRP:First\r\n#EXTINF:41,Same\r\na.mp3\r\n"
+              "#EXTINF:41,Same\r\n#EXTVLCOPT:http-user-agent=Second Agent \r\n#EXTVLCOPT:network-caching=500\r\na.mp3\r\n"
+              "#EXTGRP:Removed\r\ndrop.mp3\r\n#End of Mix\r\n");
         const auto initial = readPlaylistFile(file);
+        if (initial.entries.size() != 3) {
+            check(false, ext + " reads all three rows with their extra fields");
+            continue;
+        }
         MusicQueue linked;
         linked.setPlaylist(initial.entries);
         linked.setShuffle(true);
@@ -1280,15 +1288,33 @@ static void testPlaylistStage3(const std::string& home) {
         linked.updateTrackTags(0, home + "/a.mp3", tags);
         check(linked.matchesPlaylist(initial.entries) && linked.moveTrack(0, 1) &&
                   !linked.matchesPlaylist(initial.entries) && linked.current() == 1 && linked.removeTrack(2),
-              ext + " queue detects reordering duplicate rows and keeps tags out of the saved metadata");
-        const std::vector<PlaylistEntry> expected = {
-            {home + "/a.mp3", "Second", "42"}, {home + "/a.mp3", "First", "41"}
+              ext + " queue detects reordering duplicates whose only difference is their extra fields");
+        std::vector<PlaylistEntry> expected = {initial.entries[1], initial.entries[0]};
+        const auto saved = store.saveFile(file, linked.playlistEntries(), initial.metadata);
+        const auto readText = [&file] {
+            std::ifstream in(file, std::ios::binary);
+            return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
         };
-        const auto saved = store.saveFile(file, linked.playlistEntries());
-        std::string firstLine;
-        std::getline(std::ifstream(file), firstLine);
-        check(saved == SaveResult::Saved && readPlaylistFile(file).entries == expected && firstLine == header,
-              ext + " linked save keeps the format and writes row order, titles and lengths with Shuffle on");
+        const std::string a = home + "/a.mp3";
+        const std::string firstTwoRows = isPls
+            ? "File1=" + a + "\nTitle1=Same\nLength1=41\nx-Tag2Mode1= extra=value \nEmpty1=\n"
+              "File2=" + a + "\nTitle2=Same\nLength2=41\nx-Tag2Mode2=First\n"
+            : "#EXTINF:41,Same\n#EXTVLCOPT:http-user-agent=Second Agent \n#EXTVLCOPT:network-caching=500\n" + a + "\n"
+              "#EXTGRP:First\n#EXTINF:41,Same\n" + a + "\n";
+        const std::string preamble = header + (isPls ? "\n" : "\n#EXTENC:UTF-8\n");
+        const std::string trailer = isPls ? "X-Playlist=Mix\nNumberOfEntries=2\nVersion=2\n" : "#End of Mix\n";
+        check(saved == SaveResult::Saved && readPlaylistFile(file).entries == expected &&
+                  readText() == preamble + firstTwoRows + trailer,
+              ext + " write-back moves opaque metadata with rows and preserves the native format");
+
+        const std::string added = home + "/add.mp3";
+        const auto didAppend = store.appendFile(file, {a, added, added});
+        expected.push_back({added, {}});
+        const std::string appendedRow = isPls ? "File3=" + added + "\n" : added + "\n";
+        const std::string appendedTrailer = isPls ? "X-Playlist=Mix\nNumberOfEntries=3\nVersion=2\n" : trailer;
+        check(didAppend == SaveResult::Appended && readPlaylistFile(file).entries == expected &&
+                  readText() == preamble + firstTwoRows + appendedRow + appendedTrailer,
+              ext + " library append preserves extra fields on the original rows");
         fs::permissions(file, fs::perms::owner_read);
         check(store.saveFile(file, initial.entries) == SaveResult::ReadOnly &&
                   readPlaylistFile(file).entries == expected,
@@ -1519,9 +1545,11 @@ struct MusicAppTest {
         }
         fs::copy_file(a, b, fs::copy_options::overwrite_existing);
         fs::copy_file(a, c, fs::copy_options::overwrite_existing);
+        const std::string header = "#EXTM3U name=\"Playback\"";
         {
             std::ofstream out(list);
-            out << "#EXTM3U\nmissing.mp3\n#EXTINF:41,First A\na.wav\nb.wav\n#EXTINF:42,Second A\na.wav\nc.wav\n";
+            out << header << "\nmissing.mp3\n#EXTINF:41,First A\n#EXTVLCOPT:http-user-agent=Test Agent\n"
+                             "a.wav\nb.wav\n#EXTGRP:Second\n#EXTINF:42,Second A\na.wav\nc.wav\n";
         }
         app.loadMedia(list, 0);
         if (!finishOpens() || !screen.open) {
@@ -1570,8 +1598,13 @@ struct MusicAppTest {
         screen.queue.moveTrack(1, 1);
         const bool saved = pump(libraryTick, [&] { return !app.playlistSave_.valid(); });
         app.updateMusicView(0);
-        check(saved && readPlaylistFile(list).entries == reordered && view.playlistEdited,
-              "linked Save preserves row order and metadata, and a later edit stays marked after the write");
+        const auto written = readPlaylistFile(list);
+        check(saved && written.entries == reordered && written.metadata.m3uHeader == header &&
+                  written.entries[1].metadata.m3uDirectives ==
+                      std::vector<std::string>{"#EXTVLCOPT:http-user-agent=Test Agent"} &&
+                  written.entries[2].metadata.m3uDirectives == std::vector<std::string>{"#EXTGRP:Second"} &&
+                  view.playlistEdited,
+              "linked Save preserves the M3U header and row directives, and a later edit stays marked");
         screen.queue.moveTrack(2, -1);
         app.updateMusicView(0);
         check(!view.playlistEdited, "undoing an edit restores the latest saved queue state");
@@ -1697,6 +1730,23 @@ struct MusicAppTest {
                   app.playlistStore_.load("Audio from Mixed").entries == editedAudio &&
                   readPlaylistFile(mixed).entries == expectedMixed,
               "Save as new writes the edited audio rows to a separate file and leaves the mixed source intact");
+
+        const std::string pls = home + "/Options.pls";
+        std::ofstream(pls) << "[playlist]\nFile1=a.wav\nTitle1=Song\nLength1=1\nCustom1=Player option\n";
+        const auto plsRows = readPlaylistFile(pls).entries;
+        app.loadMedia(pls, 0);
+        check(finishOpens() && screen.open && screen.linkedPlaylist && screen.queue.matchesPlaylist(plsRows),
+              "a PLS with an extra key opens as a linked queue");
+        app.openSavePlaylistAsNew({0, screen.queue.generation()}, {});
+        app.textEntry_.text = "PLS Copy";
+        app.commitKeyboard();
+        const bool plsCopy = pump(libraryTick, [&] { return !app.playlistSave_.valid(); });
+        app.updateMusicView(0);
+        const auto exported = app.playlistStore_.load("PLS Copy");
+        check(plsCopy && exported.entries == std::vector<PlaylistEntry>{{a.string(), "Song", "1"}} &&
+                  screen.queue.matchesPlaylist(exported.entries) && !view.playlistEdited &&
+                  readPlaylistFile(pls).entries == plsRows,
+              "Save as new relinks a PLS queue to its M3U8 copy with matching metadata");
         app.closeMedia(0);
     }
 };

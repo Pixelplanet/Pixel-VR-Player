@@ -80,6 +80,7 @@ public:
     // The editable row order and file metadata are independent of Shuffle and audio tags.
     std::vector<PlaylistEntry> playlistEntries() const;
     bool matchesPlaylist(const std::vector<PlaylistEntry>& entries) const;
+    void clearPlsFields();  // after saving this queue to a new M3U8
     uint64_t editRevision() const;
     uint64_t generation() const;
     Track track(int index) const;  // copy; safe while tags are being read
@@ -97,9 +98,13 @@ public:
     void cycleRepeat();  // Off -> All -> One -> Off
 
 private:
+    struct QueuedTrack : Track {
+        PlaylistEntryMetadata metadata{};
+    };
+
     struct Shared {
         mutable std::mutex mutex;
-        std::vector<Track> tracks;
+        std::vector<QueuedTrack> tracks;
         std::vector<int> order;  // play order (indices into tracks)
         int current = -1;
         bool shuffle = false;

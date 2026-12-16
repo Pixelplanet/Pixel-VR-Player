@@ -4282,9 +4282,10 @@ void playlistWriteTests(const Target& t) {
                runAsRoot({"chmod", mode, dest.string()});
     };
     const std::string m3u = "#EXTM3U\n#EXTINF:42,First\n../Music/01 track.mp3\n"
-                            "#EXTINF:24,Duplicate\n../Music/01 track.mp3\n../Music/02 track.flac\n";
+                            "#EXTINF:24,Duplicate\n#EXTVLCOPT:http-user-agent=Share Test\n../Music/01 track.mp3\n"
+                            "../Music/02 track.flac\n";
     const std::string pls = "[playlist]\nFile1=../Music/01 track.mp3\nTitle1=First\nLength1=42\n"
-                            "File2=../Music/01 track.mp3\nTitle2=Duplicate\nLength2=24\n"
+                            "File2=../Music/01 track.mp3\nTitle2=Duplicate\nLength2=24\nCustom2=Share Test\n"
                             "File3=../Music/02 track.flac\nNumberOfEntries=3\nVersion=2\n";
     PlaylistStore store;
     for (const std::string ext : {"m3u", "m3u8", "pls"}) {
@@ -4307,8 +4308,10 @@ void playlistWriteTests(const Target& t) {
         const std::string written = readFile(disk);
         check(before.st_ino != after.st_ino && !leftoverTemp(directory) &&
                   written.rfind(ext == "pls" ? "[playlist]" : "#EXTM3U", 0) == 0 &&
-                  contains(written, "../Music/01 track.mp3") && contains(written, "file:///media/local%20song.mp3"),
-              tag + ext + " publishes a complete replacement with portable relative paths and cleans the temporary file");
+                  contains(written, "../Music/01 track.mp3") && contains(written, "file:///media/local%20song.mp3") &&
+                  contains(written, ext == "pls" ? "Custom1=Share Test\n"
+                                                : "#EXTINF:24,Duplicate\n#EXTVLCOPT:http-user-agent=Share Test\n"),
+              tag + ext + " keeps relative paths and entry options on replacement and cleans the temporary file");
     }
 
     const fs::path readOnly = directory / "Read Only";

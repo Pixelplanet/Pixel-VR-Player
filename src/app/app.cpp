@@ -828,15 +828,15 @@ void App::loadMedia(const std::string& path, int slot, bool fromQueue) {
                 const auto absolute = std::filesystem::absolute(path, ec);
                 if (!ec) playlist->sourcePath = absolute.lexically_normal().string();
             }
-            const ParsedPlaylist parsed = cancelled() ? ParsedPlaylist{}
+            ParsedPlaylist parsed = cancelled() ? ParsedPlaylist{}
                 : readPlaylistFile(playlist->sourcePath, cancelled, &playlist->error);
             if (!parsed.hls) {
                 if (cancelled()) {
                     playlist->error = "cancelled";
                 } else if (parsed.ok) {
-                    for (const PlaylistEntry& entry : parsed.entries) {
+                    for (PlaylistEntry& entry : parsed.entries) {
                         if (!playlistContainsVaultPath({entry.path}) && isAudioFile(formatName(entry.path))) {
-                            playlist->entries.push_back(entry);
+                            playlist->entries.push_back(std::move(entry));
                         }
                     }
                     if (playlist->entries.empty()) {
@@ -846,6 +846,7 @@ void App::loadMedia(const std::string& path, int slot, bool fromQueue) {
                         // Queue saves replace the entire file, so a filtered queue cannot write back.
                         playlist->canWriteBack = true;
                         playlist->sourceKey = playlistSourceKey(playlist->sourcePath);
+                        playlist->metadata = std::move(parsed.metadata);
                     }
                 } else if (playlist->error.empty()) {
                     playlist->error = "playlist is empty or invalid";
@@ -955,7 +956,8 @@ void App::pollMediaOpens(std::chrono::steady_clock::time_point now) {
             if (playlist->canWriteBack) {
                 sc.linkedPlaylist = std::make_shared<LinkedPlaylist>(LinkedPlaylist{
                     playlist->sourcePath, std::filesystem::path(playlist->sourcePath).stem().string(),
-                    std::move(playlist->sourceKey), std::move(playlist->entries), sc.queue.editRevision()
+                    std::move(playlist->sourceKey), std::move(playlist->entries), sc.queue.editRevision(),
+                    false, std::move(playlist->metadata)
                 });
             }
             sc.musicScreen = true;
@@ -2248,6 +2250,8 @@ void App::savePlaylistAsNew(std::string name, std::vector<PlaylistEntry> entries
     if (!canStartPlaylistSave()) return;
     playlistSave_ = std::async(std::launch::async,
         [store = playlistStore_, name = std::move(name), entries = std::move(entries), target]() mutable {
+            // New player playlists use M3U8, which has no PLS fields.
+            for (auto& entry : entries) entry.metadata.plsFields.clear();
             const auto result = store.saveNew(name, entries);
             const auto path = store.pathFor(name);
             return PlaylistSave{result, path, std::move(entries), target, true, playlistSourceKey(path)};
@@ -2267,7 +2271,7 @@ void App::saveLinkedPlaylist(int slot, const std::shared_ptr<LinkedPlaylist>& li
     auto& queue = screens_[slot].queue;
     if (!append.empty()) {
         std::unordered_set<std::string> seen;
-        for (const auto& entry : queue.playlistEntries()) seen.insert(entry.path);
+        for (const auto& path : queue.paths()) seen.insert(path);
         std::vector<std::string> additions;
         for (const auto& track : append) {
             if (seen.insert(track).second) additions.push_back(track);
@@ -2280,8 +2284,9 @@ void App::saveLinkedPlaylist(int slot, const std::shared_ptr<LinkedPlaylist>& li
     }
     const PlaylistQueueTarget target{slot, queue.generation()};
     playlistSave_ = std::async(std::launch::async,
-        [store = playlistStore_, path = link->path, entries = queue.playlistEntries(), target]() mutable {
-            const auto result = store.saveFile(path, entries);
+        [store = playlistStore_, path = link->path, entries = queue.playlistEntries(),
+         metadata = link->metadata, target]() mutable {
+            const auto result = store.saveFile(path, entries, metadata);
             const auto key = playlistSourceKey(path);
             return PlaylistSave{result, std::move(path), std::move(entries), target, false, key};
         });
@@ -2448,6 +2453,7 @@ void App::pollPlaylistOperations() {
         if (succeeded && !save.sourcePath.empty()) {
             if (save.newFile && playlistQueueStillOpen(save.target)) {
                 auto& screen = screens_[save.target.slot];
+                screen.queue.clearPlsFields();
                 screen.linkedPlaylist = std::make_shared<LinkedPlaylist>(LinkedPlaylist{
                     save.sourcePath, std::filesystem::path(save.sourcePath).stem().string(), save.sourceKey, {}, {}
                 });

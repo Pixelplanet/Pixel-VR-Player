@@ -142,9 +142,27 @@ std::string storedPathFor(const std::string& playlist, const std::string& track)
 using SaveResult = PlaylistStore::SaveResult;
 
 SaveResult serializePlaylist(const std::string& path, const std::vector<PlaylistEntry>& entries,
-                             std::string& content, bool useRelativePaths = true) {
+                             std::string& content, const PlaylistFileMetadata& metadata = {},
+                             bool useRelativePaths = true) {
     const bool pls = lowerAscii(fs::path(path).extension().string()) == ".pls";
-    content = pls ? "[playlist]\n" : "#EXTM3U\n";
+    content.clear();
+    const auto appendLine = [&](const std::string& line) {
+        if (!validPlaylistField(line)) return false;
+        content += line + "\n";
+        return true;
+    };
+    const auto appendLines = [&](auto first, auto last) {
+        for (; first != last; ++first) {
+            if (!appendLine(*first)) return false;
+        }
+        return true;
+    };
+    if (pls) {
+        content = "[playlist]\n";
+    } else if (!appendLine(metadata.m3uHeader.empty() ? "#EXTM3U" : metadata.m3uHeader) ||
+               !appendLines(metadata.m3uPreamble.begin(), metadata.m3uPreamble.end())) {
+        return SaveResult::InvalidTracks;
+    }
     std::error_code ec;
     for (size_t i = 0; i < entries.size(); ++i) {
         const PlaylistEntry& entry = entries[i];
@@ -162,16 +180,29 @@ SaveResult serializePlaylist(const std::string& path, const std::vector<Playlist
                        (path.find("://") == std::string::npos ? track : storedPathFor(path, track)) + "\n";
             if (!entry.title.empty()) content += "Title" + number + "=" + entry.title + "\n";
             if (entry.length) content += "Length" + number + "=" + *entry.length + "\n";
+            for (const auto& [key, value] : entry.metadata.plsFields) {
+                if (!appendLine(key + number + "=" + value)) return SaveResult::InvalidTracks;
+            }
         } else {
+            const auto& directives = entry.metadata.m3uDirectives;
+            const auto split = directives.begin() + std::min(entry.metadata.directivesBeforeExtInf, directives.size());
+            if (!appendLines(directives.begin(), split)) return SaveResult::InvalidTracks;
             if (entry.length || !entry.title.empty())
                 content += "#EXTINF:" + entry.length.value_or("-1") + "," + entry.title + "\n";
+            if (!appendLines(split, directives.end())) return SaveResult::InvalidTracks;
             const std::string stored = useRelativePaths ? storedPathFor(path, track) : track;
             if (stored.front() == '#') content += "./";
             content += stored + "\n";
         }
         if (content.size() > kMaxPlaylistBytes) return SaveResult::WriteFailed;
     }
-    if (pls) content += "NumberOfEntries=" + std::to_string(entries.size()) + "\nVersion=2\n";
+    if (pls) {
+        if (!appendLines(metadata.plsFields.begin(), metadata.plsFields.end()))
+            return SaveResult::InvalidTracks;
+        content += "NumberOfEntries=" + std::to_string(entries.size()) + "\nVersion=2\n";
+    } else if (!appendLines(metadata.m3uTrailer.begin(), metadata.m3uTrailer.end())) {
+        return SaveResult::InvalidTracks;
+    }
     if (content.size() > kMaxPlaylistBytes) return SaveResult::WriteFailed;
     return SaveResult::Saved;
 }
@@ -209,9 +240,10 @@ SaveResult publishLocalFile(const std::string& path, const std::string& content,
 }
 
 SaveResult writePlaylist(const std::string& path, const std::vector<PlaylistEntry>& entries,
-                         bool replace, std::optional<mode_t> mode = {}) {
+                         bool replace, std::optional<mode_t> mode = {},
+                         const PlaylistFileMetadata& metadata = {}) {
     std::string content;
-    const SaveResult result = serializePlaylist(path, entries, content);
+    const SaveResult result = serializePlaylist(path, entries, content, metadata);
     return result == SaveResult::Saved ? publishLocalFile(path, content, replace, mode) : result;
 }
 
@@ -382,36 +414,48 @@ ParsedPlaylist parsePlaylist(const std::string& content, const std::string& base
     for (size_t pos=0; pos <= text.size();) {
         size_t end = text.find('\n', pos);
         if (end == std::string::npos) end = text.size();
-        lines.push_back(trim(text.substr(pos, end-pos)));
+        size_t length = end - pos;
+        if (length && text[end - 1] == '\r') --length;
+        lines.push_back(text.substr(pos, length));
         if (end == text.size()) break;
         pos = end + 1;
     }
-    for (const auto& line : lines) if (line.rfind("#EXT-X-", 0) == 0) { result.hls = true; return result; }
+    for (const auto& line : lines) if (trim(line).starts_with("#EXT-X-")) { result.hls = true; return result; }
     const bool pls = std::any_of(lines.begin(), lines.end(), [](const std::string& line) {
-        return lowerAscii(line) == "[playlist]";
+        return lowerAscii(trim(line)) == "[playlist]";
     });
     if (pls) {
         std::map<int, PlaylistEntry> entries;
         bool inPlaylist = false;
-        for (const auto& line : lines) {
+        for (const auto& raw : lines) {
+            const std::string line = trim(raw);
             if (line.empty() || line.front() == ';' || line.front() == '#') continue;
             if (line.front() == '[') {
                 inPlaylist = lowerAscii(line) == "[playlist]";
                 continue;
             }
             if (!inPlaylist) continue;
-            const auto eq = line.find('=');
+            const auto eq = raw.find('=');
             if (eq == std::string::npos) continue;
-            const std::string key = lowerAscii(trim(line.substr(0, eq)));
-            const auto digits = key.find_first_of("0123456789");
-            if (digits == std::string::npos) continue;
-            const std::string field = key.substr(0, digits);
-            if (field != "file" && field != "title" && field != "length") continue;
+            const std::string key = trim(raw.substr(0, eq));
+            if (key.empty()) continue;
+            const auto lastNonDigit = key.find_last_not_of("0123456789");
+            const auto digits = lastNonDigit == std::string::npos ? 0 : lastNonDigit + 1;
+            if (digits == 0 || digits == key.size()) {
+                const std::string field = lowerAscii(key);
+                if (field != "numberofentries" && field != "version") result.metadata.plsFields.push_back(raw);
+                continue;
+            }
             const char* end = key.data() + key.size();
             int n = 0;
             const auto [ptr, error] = std::from_chars(key.data() + digits, end, n);
             if (error != std::errc{} || ptr != end || n <= 0) continue;
-            std::string value = trim(line.substr(eq + 1));
+            const std::string field = lowerAscii(key.substr(0, digits));
+            if (field != "file" && field != "title" && field != "length") {
+                entries[n].metadata.plsFields.emplace_back(key.substr(0, digits), raw.substr(eq + 1));
+                continue;
+            }
+            std::string value = trim(raw.substr(eq + 1));
             if (value.empty()) continue;
             if (field == "file") entries[n].path = resolve(base, value);
             else if (field == "title") entries[n].title = std::move(value);
@@ -422,22 +466,39 @@ ParsedPlaylist parsePlaylist(const std::string& content, const std::string& base
         }
     } else {
         PlaylistEntry pending;
-        for (const auto& line : lines) {
+        for (const auto& raw : lines) {
+            const std::string line = trim(raw);
             if (line.empty()) continue;
+            if (line == "#EXTM3U" || line.starts_with("#EXTM3U ") || line.starts_with("#EXTM3U\t")) {
+                if (result.metadata.m3uHeader.empty()) result.metadata.m3uHeader = raw;
+                continue;
+            }
+            if (result.entries.empty() && (line.starts_with("#EXTENC:") || line.starts_with("#PLAYLIST:"))) {
+                result.metadata.m3uPreamble.push_back(raw);
+                continue;
+            }
             if (line.rfind("#EXTINF:", 0) == 0) {
                 const auto comma = line.find(',', 8);
                 pending.title = comma == std::string::npos ? std::string() : line.substr(comma + 1);
                 pending.length.reset();
-                if (comma != std::string::npos) pending.length = line.substr(8, comma - 8);
+                pending.metadata.directivesBeforeExtInf = 0;
+                if (comma != std::string::npos) {
+                    pending.length = line.substr(8, comma - 8);
+                    pending.metadata.directivesBeforeExtInf = pending.metadata.m3uDirectives.size();
+                }
                 continue;
             }
-            if (line.front() == '#') continue;
+            if (line.front() == '#') {
+                pending.metadata.m3uDirectives.push_back(raw);
+                continue;
+            }
             pending.path = resolve(base, line);
             result.entries.push_back(std::move(pending));
             pending = {};
         }
+        result.metadata.m3uTrailer = std::move(pending.metadata.m3uDirectives);
     }
-    result.ok = pls || !result.entries.empty() || std::find(lines.begin(), lines.end(), "#EXTM3U") != lines.end();
+    result.ok = pls || !result.entries.empty() || !result.metadata.m3uHeader.empty();
     return result;
 }
 
@@ -542,7 +603,7 @@ void PlaylistStore::migrateLegacy() const {
             const fs::path target = fs::path(root_) / name;
             if (fs::exists(target, ec)) continue;
             if (ec) break;
-            const SaveResult result = writePlaylist(target.string(), parsed.entries, false, mode);
+            const SaveResult result = writePlaylist(target.string(), parsed.entries, false, mode, parsed.metadata);
             if (result == SaveResult::AlreadyExists) continue;
             if (result == SaveResult::Saved) {
                 filecopy::syncDir(root_);
@@ -695,13 +756,14 @@ PlaylistStore::SaveResult PlaylistStore::saveNew(const std::string& name, const 
     return writePlaylist(path, entries, false);
 }
 
-PlaylistStore::SaveResult PlaylistStore::saveFile(const std::string& path, const std::vector<PlaylistEntry>& entries) const {
+PlaylistStore::SaveResult PlaylistStore::saveFile(const std::string& path, const std::vector<PlaylistEntry>& entries,
+                                                  const PlaylistFileMetadata& metadata) const {
     if (entries.empty()) return SaveResult::NameOrTracksRequired;
     if (!validPlaylistPath(path)) return SaveResult::InvalidTracks;
     if (path.find("://") != std::string::npos) {
 #ifdef PIXELVR_HAVE_MEDIA
         std::string content;
-        const SaveResult result = serializePlaylist(path, entries, content);
+        const SaveResult result = serializePlaylist(path, entries, content, metadata);
         return result == SaveResult::Saved ? writeSharePlaylist(path, content) : result;
 #else
         return SaveResult::WriteFailed;
@@ -719,7 +781,7 @@ PlaylistStore::SaveResult PlaylistStore::saveFile(const std::string& path, const
     std::string content;
     // Both the alias and the original should still play after saving a symlink.
     const bool sameDirectory = fs::equivalent(fs::path(path).parent_path(), target.parent_path(), ec);
-    const SaveResult result = serializePlaylist(path, entries, content, sameDirectory);
+    const SaveResult result = serializePlaylist(path, entries, content, metadata, sameDirectory);
     if (result != SaveResult::Saved) return result;
     return publishLocalFile(target.string(), content, true, mode);
 }
@@ -739,7 +801,7 @@ PlaylistStore::SaveResult PlaylistStore::appendFile(const std::string& path, con
         if (ec) return SaveResult::InvalidTracks;
         if (seen.insert(resolved).second) current.entries.push_back({resolved, {}});
     }
-    const SaveResult result = saveFile(path, current.entries);
+    const SaveResult result = saveFile(path, current.entries, current.metadata);
     if (saved) *saved = std::move(current.entries);
     return result == SaveResult::Saved ? SaveResult::Appended : result;
 }
