@@ -1,6 +1,7 @@
 #include "gfx/text_atlas.hpp"
 #include "gfx/ui_tokens.hpp"
 #include "media/depth3d.hpp"
+#include "media/depth3d_temporal_state.hpp"
 #include "ui/button_labels.hpp"
 #include "ui/settings_menu.hpp"
 
@@ -846,6 +847,41 @@ static bool selfTestScreenOwnership() {
     return ok;
 }
 
+static bool selfTestWorkerResetEpoch() {
+    Depth3DTemporalState temporal;
+    constexpr uint64_t oldEpoch = 0;
+    constexpr uint64_t newEpoch = 1;
+    if (!temporal.beginJob(oldEpoch, oldEpoch)) return false;
+    temporal.prevDepth = {0.25f};
+    temporal.prevLuma = {0.5f};
+    temporal.smoothLow = 0.1f;
+    temporal.smoothHigh = 0.8f;
+    temporal.hasRange = true;
+    if (!temporal.beginJob(oldEpoch, oldEpoch) || !temporal.hasRange ||
+        temporal.prevDepth.empty() || temporal.prevLuma.empty()) {
+        std::fprintf(stderr, "self-test FAILED (worker epoch: same-epoch history lost)\n");
+        return false;
+    }
+
+    // Reset after dequeue, before the worker validates the old job.
+    if (temporal.beginJob(oldEpoch, newEpoch) || !temporal.beginJob(newEpoch, newEpoch) ||
+        !temporal.prevDepth.empty() || !temporal.prevLuma.empty() || temporal.hasRange ||
+        temporal.smoothLow != 0.0f || temporal.smoothHigh != 1.0f) {
+        std::fprintf(stderr, "self-test FAILED (worker epoch: history survived a stale dequeue)\n");
+        return false;
+    }
+    // Reset after an accepted job has already written history during postprocessing.
+    temporal.prevDepth = {0.75f};
+    temporal.hasRange = true;
+    if (!temporal.beginJob(newEpoch + 1, newEpoch + 1) ||
+        !temporal.prevDepth.empty() || temporal.hasRange) {
+        std::fprintf(stderr, "self-test FAILED (worker epoch: history survived in-flight reset)\n");
+        return false;
+    }
+    std::printf("SELFTEST worker_reset_epoch=OK\n");
+    return true;
+}
+
 static bool selfTestShaderParity() {
     // Compare the literal GLSL applyDepthParallax() from shaders/quad.frag (verified
     // identical to shaders/video_quad.frag) against depth3dReferenceWarp() across
@@ -1313,6 +1349,7 @@ int main(int argc, char** argv) {
         if (!selfTestReferenceWarp()) return 6;
         if (!selfTestRendererSlotState()) return 6;
         if (!selfTestScreenOwnership()) return 6;
+        if (!selfTestWorkerResetEpoch()) return 6;
         if (!selfTestShaderParity()) return 6;
         if (!selfTestTuningPanel()) return 6;
         std::printf("ALL DEPTH3D SELF-TESTS OK\n");

@@ -1,4 +1,5 @@
 #include "media/depth3d.hpp"
+#include "media/depth3d_temporal_state.hpp"
 
 #include "util/logging.hpp"
 
@@ -169,22 +170,6 @@ bool rgba512ToModelInput(const std::vector<uint8_t>& rgba, ncnn::Mat& in, std::v
     return true;
 }
 
-struct DepthTemporalState {
-    std::vector<float> prevDepth;
-    std::vector<float> prevLuma;
-    float smoothLow = 0.0f;
-    float smoothHigh = 1.0f;
-    bool hasRange = false;
-
-    void clear() {
-        prevDepth.clear();
-        prevLuma.clear();
-        smoothLow = 0.0f;
-        smoothHigh = 1.0f;
-        hasRange = false;
-    }
-};
-
 struct ZipDepthRunner {
     ncnn::Net net;
     std::string loadedParam;
@@ -259,7 +244,7 @@ struct ZipDepthRunner {
 };
 
 void postprocessDepth(const std::vector<float>& raw, const std::vector<float>& curLuma,
-                      float depthAlpha, DepthTemporalState& state, std::vector<uint16_t>& out16,
+                      float depthAlpha, Depth3DTemporalState& state, std::vector<uint16_t>& out16,
                       bool& sceneCut) {
     const size_t n = raw.size();
     std::vector<float> sorted = raw;
@@ -559,8 +544,7 @@ void Depth3DWorker::run() {
     PIXELVR_LOG_INFO("2D3D: ZipDepth ready (%s, warm-up %.1f ms)",
                      runner.usingVulkan ? "vulkan" : "cpu", warmMs);
 
-    DepthTemporalState temporal;
-    uint64_t seenEpoch = resetEpoch_.load(std::memory_order_acquire);
+    Depth3DTemporalState temporal;
     ncnn::Mat modelIn;
     std::vector<float> curLuma;
     std::vector<float> rawDepth;
@@ -578,15 +562,9 @@ void Depth3DWorker::run() {
         }
 
         const uint64_t epoch = job.resetEpoch;
-        if (epoch != resetEpoch_.load(std::memory_order_acquire)) {
-            if (epoch != seenEpoch) temporal.clear();
-            seenEpoch = resetEpoch_.load(std::memory_order_acquire);
+        if (!temporal.beginJob(epoch, resetEpoch_.load(std::memory_order_acquire))) {
             busy_.store(false, std::memory_order_release);
             continue;
-        }
-        if (epoch != seenEpoch) {
-            temporal.clear();
-            seenEpoch = epoch;
         }
 
         const auto t0 = std::chrono::steady_clock::now();
@@ -625,8 +603,6 @@ void Depth3DWorker::run() {
 
         // If reset() happened while inferring, drop this stale depth map.
         if (resetEpoch_.load(std::memory_order_acquire) != epoch) {
-            temporal.clear();
-            seenEpoch = resetEpoch_.load(std::memory_order_acquire);
             busy_.store(false, std::memory_order_release);
             continue;
         }
