@@ -466,6 +466,10 @@ void Browser::open() {
     browseOpen_.store(true);
     status_.clear();
     saveCurrentFolderState();
+    if (lastLocation_ == "playlists://") {
+        beginScan(lastLocation_, false, true);
+        return;
+    }
     // Resume where the user last was this session (local folder or SMB share).
     if (lastInSmb_ && !lastLocation_.empty()) {
         beginScan(lastLocation_, true, true);
@@ -901,7 +905,7 @@ void Browser::scanSmbInto(const std::string& uri, ScanResult& out) {
 }
 
 void Browser::updateActiveFilterFor(const std::string& loc, bool isSmb) {
-    if (!playlistDir_.empty() && (loc == playlistDir_ || loc.rfind(playlistDir_ + "/", 0) == 0)) {
+    if (loc == "playlists://") {
         activeFilter_ = 3;
     } else if (loc == "bookmarks://") {
         activeFilter_ = 6;
@@ -952,6 +956,8 @@ void Browser::beginScan(const std::string& location, bool isSmb,
         title_ = "Vault (Private)";
     } else if (!location.empty() && location == sdCardMount()) {
         title_ = "SD card";
+    } else if (location == "playlists://") {
+        title_ = "Playlists";
     } else if (location == "bookmarks://") {
         title_ = "Bookmarks";
     } else {
@@ -972,6 +978,7 @@ void Browser::beginScan(const std::string& location, bool isSmb,
         pendingScanRestore_ = restoreView;
         pendingScanChildPath_ = childPath;
         hasPendingScan_ = true;
+        cancelPlaylistScan_.store(true);
         return;
     }
     if (scanThread_.joinable()) scanThread_.join();  // previous scan has finished
@@ -979,10 +986,10 @@ void Browser::beginScan(const std::string& location, bool isSmb,
     restoreChildPath_ = childPath;
     scanReady_.store(false);
     scanning_.store(true);
+    cancelPlaylistScan_.store(false);
     scanBookmarks_ = bookmarks_;  // the scan thread never reads bookmarks_ itself
-    const bool createPlaylistDir = !isSmb && !playlistDir_.empty() && location == playlistDir_;
-    scanThread_ = std::thread([this, location, isSmb, createPlaylistDir] {
-        runScan(location, isSmb, createPlaylistDir);
+    scanThread_ = std::thread([this, location, isSmb, playlistDir = playlistDir_] {
+        runScan(location, isSmb, playlistDir);
     });
 }
 
@@ -1043,8 +1050,7 @@ void Browser::openMusic() {
 
 void Browser::openPlaylists(const std::string& playlistDir) {
     playlistDir_ = playlistDir;
-    openPath(playlistDir_);
-    activeFilter_ = 3;
+    openPath("playlists://");
 }
 
 void Browser::openDownloads() {
@@ -1344,7 +1350,7 @@ bool Browser::downloadingIntoVault() const {
 }
 
 bool Browser::isFileActionTarget(const Entry& e) const {
-    if (e.isBack || e.isNetwork || e.path.empty() || e.path[0] != '/' || inSmb_) return false;
+    if (e.isBack || e.isNetwork || e.playlistLink || e.path.empty() || e.path[0] != '/' || inSmb_) return false;
     if (location_ == kVaultMissing || isRemotePath(e.path)) return false;
     const std::string card = sdCardMount();
     if (!card.empty() && e.path == card) return false;  // the card itself (Delete would wipe it)
@@ -1794,6 +1800,7 @@ std::vector<Browser::Crumb> Browser::crumbs() const {
     std::vector<Crumb> out;
     if (location_.empty()) return out;
     if (location_ == "bookmarks://") return {{"Bookmarks", location_, false}};
+    if (onPlaylists()) return {{"Playlists", location_, false}};
     if (location_ == kVaultMissing) return {{"Vault (Private)", location_, false}};
     auto lastPart = [](const std::string& p) {
         std::string s = p;
@@ -1908,6 +1915,7 @@ bool Browser::renameFocused(const std::string& newName) {
 }
 
 std::string Browser::parentDir() const {
+    if (onPlaylists()) return homeDir_ + "/Music";
     if (location_ == "bookmarks://") return homeDir_;
     if (location_.empty() || location_ == "/" || inSmb_) return "";
     fs::path p(location_);
@@ -1931,7 +1939,7 @@ std::string Browser::downloadsDir() const {
     return fs::is_directory(d, ec) ? d : homeDir();
 }
 
-void Browser::runScan(std::string location, bool isSmb, bool createPlaylistDir) {
+void Browser::runScan(std::string location, bool isSmb, const std::string& playlistDir) {
     ScanResult r;
     if (location == kVaultMissing) {
         r.location = location;
@@ -1942,6 +1950,28 @@ void Browser::runScan(std::string location, bool isSmb, bool createPlaylistDir) 
                              "The vault is on the SD card"});
     } else if (location == "bookmarks://") {
         scanBookmarksInto(r);
+    } else if (location == "playlists://") {
+        r.location = location;
+        r.title = "Playlists";
+        r.entries.push_back({".. (Music)", homeDir_ + "/Music", true, false, true, false});
+        for (const auto& file : PlaylistStore(playlistDir).library(true, [this] { return cancelPlaylistScan_.load(); })) {
+            std::string label = file.name;
+            if (!file.available) label += " (unavailable)";
+            Entry row{std::move(label), file.path, false, file.available, false, false,
+                      file.linked ? "Linked playlist" : "Playlist"};
+            row.playlistLink = file.linked;
+            row.playlistUnavailable = !file.available;
+            if (!file.linked) {
+                std::error_code ec;
+                const auto bytes = fs::file_size(file.path, ec);
+                if (!ec) row.size = static_cast<long long>(bytes);
+                row.mtime = mtime_of(file.path);
+            }
+            r.entries.push_back(std::move(row));
+        }
+        r.sortMode = sortMode_.load();
+        r.sortRev = sortRev_.load();
+        resort_entries(r.entries, r.sortMode, r.sortRev);
     } else {
         // The order is read once here and kept with the result (see poll()).
         r.sortMode = sortMode_.load();
@@ -1949,10 +1979,7 @@ void Browser::runScan(std::string location, bool isSmb, bool createPlaylistDir) 
         if (isSmb) {
             scanSmbInto(location, r);
         } else {
-            std::error_code ec;
-            if (createPlaylistDir) fs::create_directories(location, ec);
             scanLocalInto(location, r);
-            if (ec) r.status = "Could not open the playlists folder";
         }
     }
     // (A folder in the vault has a plain name, and the status of a vault share's folder may name the
@@ -1976,6 +2003,10 @@ Browser::Result Browser::activate(std::string& playPath) {
 
     if (e.isBack) {
         const std::string prevChild = location_;
+        if (onPlaylists()) {
+            beginScan(homeDir_ + "/Music", false, true);
+            return Result::Navigated;
+        }
         if (location_ == "bookmarks://" || location_ == kVaultMissing) {
             beginScan(homeDir_, false, true, location_ == kVaultMissing ? std::string() : prevChild);
             return Result::Navigated;
@@ -2062,6 +2093,7 @@ const Browser::Entry* Browser::focused() const {
 
 Browser::~Browser() {
     shutdownDownloads();  // (normally done already, before the XR teardown)
+    cancelPlaylistScan_.store(true);
     if (scanThread_.joinable()) scanThread_.join();
     if (dlThread_.joinable()) dlThread_.join();
     if (measureThread_.joinable()) measureThread_.join();
@@ -3231,6 +3263,9 @@ Browser::Result Browser::poll(std::string& playPath) {
             return Result::None;
         } else {
             std::lock_guard<std::mutex> lk(scanMutex_);
+            std::erase_if(scanResult_.entries, [](const Entry& entry) {
+                return entry.playlistLink && VaultManager::isPrivatePath(entry.path);
+            });
             if (!VaultManager::instance().isUnlocked()) {
                 // (A list read while the vault was unlocked, e.g. the network list with its vault shares.)
                 auto& es = scanResult_.entries;

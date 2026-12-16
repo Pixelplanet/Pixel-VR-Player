@@ -415,6 +415,11 @@ uint64_t MusicQueue::editRevision() const {
     return state_->editRevision;
 }
 
+uint64_t MusicQueue::generation() const {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    return state_->generation;
+}
+
 MusicQueue::Track MusicQueue::track(int index) const {
     std::lock_guard<std::mutex> lock(state_->mutex);
     return (index >= 0 && index < static_cast<int>(state_->tracks.size()))

@@ -34,6 +34,7 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -822,13 +823,21 @@ void App::loadMedia(const std::string& path, int slot, bool fromQueue) {
         if (previousClipClose.valid()) previousClipClose.wait_for(std::chrono::milliseconds(8000));
         if (playlist) {
             const auto cancelled = [&] { return playlist->cancelled.load(std::memory_order_acquire); };
-            const ParsedPlaylist parsed = cancelled() ? ParsedPlaylist{} : readPlaylistFile(path, cancelled, &playlist->error);
+            if (path.find("://") == std::string::npos && std::filesystem::path(path).is_relative()) {
+                std::error_code ec;
+                const auto absolute = std::filesystem::absolute(path, ec);
+                if (!ec) playlist->sourcePath = absolute.lexically_normal().string();
+            }
+            playlist->publicSource = !playlistContainsVaultPath({playlist->sourcePath});
+            if (playlist->publicSource) playlist->sourceKey = playlistSourceKey(playlist->sourcePath);
+            const ParsedPlaylist parsed = cancelled() ? ParsedPlaylist{}
+                : readPlaylistFile(playlist->sourcePath, cancelled, &playlist->error);
             if (!parsed.hls) {
                 if (cancelled()) {
                     playlist->error = "cancelled";
                 } else if (parsed.ok) {
                     for (const PlaylistEntry& entry : parsed.entries) {
-                        if (isAudioFile(formatName(entry.path)) && !VaultManager::isPrivatePath(entry.path)) {
+                        if (!playlistContainsVaultPath({entry.path}) && isAudioFile(formatName(entry.path))) {
                             playlist->entries.push_back(entry);
                         }
                     }
@@ -938,10 +947,12 @@ void App::pollMediaOpens(std::chrono::steady_clock::time_point now) {
             sc.queue.setRepeat(musicRepeatFromInt(settings_.musicRepeat()));
             sc.queue.setShuffle(settings_.musicShuffle());
             sc.queue.setPlaylist(playlist->entries);
-            sc.linkedPlaylist = std::make_shared<LinkedPlaylist>(LinkedPlaylist{
-                playlist->sourcePath, std::filesystem::path(playlist->sourcePath).stem().string(),
-                std::move(playlist->entries), sc.queue.editRevision()
-            });
+            if (playlist->publicSource) {
+                sc.linkedPlaylist = std::make_shared<LinkedPlaylist>(LinkedPlaylist{
+                    playlist->sourcePath, std::filesystem::path(playlist->sourcePath).stem().string(),
+                    std::move(playlist->sourceKey), std::move(playlist->entries), sc.queue.editRevision()
+                });
+            }
             sc.musicScreen = true;
             playQueueTrack(slot, 0);
             continue;
@@ -2187,14 +2198,54 @@ void App::buildMusicQueue(int slot, const std::string& path, const AudioTags* cu
 #endif
 }
 
-void App::saveQueueAsPlaylist(std::string name, std::vector<std::string> tracks, bool append) {
+bool App::canStartPlaylistSave() {
     if (playlistSave_.valid()) {
         showNotice("A playlist save is still in progress", true);
+        return false;
+    }
+    if (playlistLibraryChange_.valid()) {
+        showNotice("The playlist library is still being updated", true);
+        return false;
+    }
+    return true;
+}
+
+bool App::playlistQueueStillOpen(PlaylistQueueTarget target) const {
+#ifdef PIXELVR_HAVE_MEDIA
+    return isMusicScreen(target.slot) && screens_[target.slot].queue.generation() == target.generation;
+#else
+    (void)target;
+    return false;
+#endif
+}
+
+void App::openSavePlaylistAsNew(PlaylistQueueTarget target, const XrInputState& in) {
+#ifdef PIXELVR_HAVE_MEDIA
+    if (!playlistQueueStillOpen(target)) {
+        showNotice("That queue is no longer open", true);
         return;
     }
+    openKeyboard("Save as new playlist", "", false, in, [this, target](const std::string& name) {
+        if (!playlistQueueStillOpen(target)) {
+            showNotice("That queue is no longer open", true);
+            return;
+        }
+        savePlaylistAsNew(name, screens_[target.slot].queue.playlistEntries(), target);
+    });
+    textEntry_.enterLabel = "Save";
+#else
+    (void)target;
+    (void)in;
+#endif
+}
+
+void App::savePlaylistAsNew(std::string name, std::vector<PlaylistEntry> entries, PlaylistQueueTarget target) {
+    if (!canStartPlaylistSave()) return;
     playlistSave_ = std::async(std::launch::async,
-        [store = playlistStore_, name = std::move(name), tracks = std::move(tracks), append] {
-            return PlaylistSave{store.save(name, tracks, append), {}, {}};
+        [store = playlistStore_, name = std::move(name), entries = std::move(entries), target]() mutable {
+            const auto result = store.saveNew(name, entries);
+            const auto path = store.pathFor(name);
+            return PlaylistSave{result, path, std::move(entries), target, true, playlistSourceKey(path)};
         });
     showNotice("Saving playlist...");
 }
@@ -2203,21 +2254,19 @@ void App::saveLinkedPlaylist(int slot, const std::shared_ptr<LinkedPlaylist>& li
                              const std::vector<std::string>& append) {
 #ifdef PIXELVR_HAVE_MEDIA
     // Replacing a live std::async future can block while its worker finishes.
-    // Check here before either operation changes the queue or starts a writer.
-    if (playlistSave_.valid()) {
-        showNotice("A playlist save is still in progress", true);
-        return;
-    }
+    if (!canStartPlaylistSave()) return;
     if (!link || !isMusicScreen(slot) || screens_[slot].linkedPlaylist != link) {
         showNotice("That playlist is no longer open", true);
         return;
     }
     auto& queue = screens_[slot].queue;
+    const PlaylistQueueTarget target{slot, queue.generation()};
     queue.addTracks(append);
     playlistSave_ = std::async(std::launch::async,
-        [store = playlistStore_, path = link->path, entries = queue.playlistEntries()]() mutable {
+        [store = playlistStore_, path = link->path, entries = queue.playlistEntries(), target]() mutable {
             const auto result = store.saveFile(path, entries);
-            return PlaylistSave{result, std::move(path), std::move(entries)};
+            const auto key = playlistSourceKey(path);
+            return PlaylistSave{result, std::move(path), std::move(entries), target, false, key};
         });
     showNotice("Saving playlist...");
     updateMusicView(slot);
@@ -2228,16 +2277,82 @@ void App::saveLinkedPlaylist(int slot, const std::shared_ptr<LinkedPlaylist>& li
 #endif
 }
 
+void App::appendToLibraryPlaylist(PlaylistStore::LibraryEntry item, const std::vector<std::string>& tracks) {
+    if (!canStartPlaylistSave()) return;
+#ifdef PIXELVR_HAVE_MEDIA
+    auto matches = [&](int slot) {
+        return isMusicScreen(slot) && screens_[slot].linkedPlaylist &&
+               screens_[slot].linkedPlaylist->sourceKey == item.sourceKey;
+    };
+    int slot = matches(selectedScreen_) ? selectedScreen_ : -1;
+    for (int i = 0; slot < 0 && i < VulkanRenderer::kMaxVideoSlots; ++i) {
+        if (matches(i)) slot = i;
+    }
+    if (slot >= 0) {
+        auto& screen = screens_[slot];
+        std::unordered_set<std::string> seen;
+        for (const auto& entry : screen.queue.playlistEntries()) seen.insert(entry.path);
+        std::vector<std::string> additions;
+        for (const auto& track : tracks) {
+            if (seen.insert(track).second) additions.push_back(track);
+        }
+        if (additions.empty()) showNotice("Those tracks are already in the playlist");
+        else saveLinkedPlaylist(slot, screen.linkedPlaylist, additions);
+        return;
+    }
+#endif
+    playlistSave_ = std::async(std::launch::async, [store = playlistStore_, path = std::move(item.path), tracks] {
+        std::vector<PlaylistEntry> entries;
+        const auto result = store.appendFile(path, tracks, &entries);
+        if (entries.empty()) {
+            for (const auto& track : tracks) entries.push_back({track, {}});
+        }
+        return PlaylistSave{result, path, std::move(entries), {}, false, playlistSourceKey(path)};
+    });
+    showNotice("Saving playlist...");
+}
+
+void App::changePlaylistLibrary(PlaylistLibraryAction action, std::string path, std::string newName) {
+    if (playlistSave_.valid() || playlistLibraryChange_.valid()) {
+        showNotice("A playlist operation is still in progress", true);
+        return;
+    }
+    playlistLibraryChange_ = std::async(std::launch::async,
+        [store = playlistStore_, action, path = std::move(path), newName = std::move(newName)] {
+            using Result = PlaylistStore::LinkResult;
+            PlaylistLibraryChange change{action, Result::WriteFailed, path, {}};
+            switch (action) {
+                case PlaylistLibraryAction::AddLink:
+                case PlaylistLibraryAction::RemoveLink:
+                    change.result = store.editLink(path, action == PlaylistLibraryAction::RemoveLink);
+                    break;
+                case PlaylistLibraryAction::RenameFile:
+                    change.newPath = store.renamePlayerFile(path, newName);
+                    if (!change.newPath.empty()) {
+                        change.result = Result::Updated;
+                        change.newKey = playlistSourceKey(change.newPath);
+                    }
+                    break;
+                case PlaylistLibraryAction::DeleteFile:
+                    if (store.deletePlayerFile(path)) change.result = Result::Updated;
+                    break;
+                case PlaylistLibraryAction::PruneLinks:
+                    break;  // queued by the vault changes and run after any user edit
+            }
+            return change;
+        });
+}
+
 void App::openPlaylistPicker(const std::vector<std::string>& tracks) {
     if (tracks.empty()) {
         showNotice("No music tracks to add", true);
         return;
     }
     pendingPlaylistTracks_ = tracks;
+    pendingPlaylistItems_.clear();
     pendingThisPlaylist_.reset();
     pendingThisPlaylistSlot_ = -1;
-    if (selectedScreen_ >= 0 && selectedScreen_ < VulkanRenderer::kMaxVideoSlots &&
-        isMusicScreen(selectedScreen_) && screens_[selectedScreen_].linkedPlaylist) {
+    if (isMusicScreen(selectedScreen_) && screens_[selectedScreen_].linkedPlaylist) {
         pendingThisPlaylist_ = screens_[selectedScreen_].linkedPlaylist;
         pendingThisPlaylistSlot_ = selectedScreen_;
     }
@@ -2251,56 +2366,170 @@ void App::openPlaylistPicker(const std::vector<std::string>& tracks) {
     actionMenu_.footer = buttonName(InputAction::Back) + ": Close";
     menuStack_.clear();
     if (!playlistNames_.valid()) {
-        playlistNames_ = std::async(std::launch::async, [store = playlistStore_] { return store.names(); });
+        playlistNames_ = std::async(std::launch::async, [store = playlistStore_] { return store.library(false); });
+    }
+}
+
+void App::choosePlaylistPicker(int chosen, const XrInputState& in) {
+    const int firstLibraryItem = pendingThisPlaylist_ ? 1 : 0;
+    const int newIndex = firstLibraryItem + static_cast<int>(pendingPlaylistItems_.size());
+    if (playlistNames_.valid() || chosen == newIndex + 1) {
+        menuBack();
+        return;
+    }
+    const auto link = std::exchange(pendingThisPlaylist_, {});
+    const int slot = std::exchange(pendingThisPlaylistSlot_, -1);
+    auto tracks = std::exchange(pendingPlaylistTracks_, {});
+    auto items = std::exchange(pendingPlaylistItems_, {});
+    actionMenu_.visible = false;
+    if (chosen == newIndex) {
+        openKeyboard("New Playlist Name", "", false, in, [this, tracks = std::move(tracks)](const std::string& name) {
+            std::vector<PlaylistEntry> entries;
+            for (const auto& track : tracks) entries.push_back({track, {}});
+            savePlaylistAsNew(name, std::move(entries), {});
+        });
+        textEntry_.enterLabel = "Save";
+    } else if (link && chosen == 0) {
+        saveLinkedPlaylist(slot, link, tracks);
+    } else if (chosen >= firstLibraryItem && chosen < newIndex) {
+        appendToLibraryPlaylist(std::move(items[static_cast<size_t>(chosen - firstLibraryItem)]), tracks);
+    }
+}
+
+void App::choosePlaylistSaveFallback(bool saveAsNew, const XrInputState& in) {
+    actionMenu_.visible = false;
+    auto fallback = std::exchange(playlistSaveFallback_, std::nullopt);
+    if (!saveAsNew || !fallback) return;
+    if (fallback->target.slot >= 0) {
+        openSavePlaylistAsNew(fallback->target, in);
+    } else {
+        openKeyboard("Save as new playlist", "", false, in,
+            [this, entries = std::move(fallback->entries)](const std::string& name) {
+                savePlaylistAsNew(name, entries, {});
+            });
+        textEntry_.enterLabel = "Save";
     }
 }
 
 void App::pollPlaylistOperations() {
     using namespace std::chrono_literals;
     if (playlistNames_.valid() && playlistNames_.wait_for(0s) == std::future_status::ready) {
-        auto names = playlistNames_.get();
+        auto items = playlistNames_.get();
         if (actionMenu_.visible && actionMenu_.page == menupage::PlaylistPicker) {
+            std::erase_if(items, [](const auto& item) { return VaultManager::isPrivatePath(item.path); });
+            pendingPlaylistItems_ = std::move(items);
             const auto count = pendingPlaylistTracks_.size();
             actionMenu_.subtitle = std::to_string(count) + (count == 1 ? " track" : " tracks");
             actionMenu_.options.clear();
             if (pendingThisPlaylist_) {
                 actionMenu_.options.push_back("This playlist: " + pendingThisPlaylist_->name);
             }
-            actionMenu_.options.insert(actionMenu_.options.end(), names.begin(), names.end());
+            for (const auto& item : pendingPlaylistItems_)
+                actionMenu_.options.push_back(item.name + (item.linked ? " (linked)" : ""));
             actionMenu_.options.push_back("New Playlist...");
             actionMenu_.options.push_back("Cancel");
             actionMenu_.selectedOption = 0;
         }
     }
-    if (!playlistSave_.valid() || playlistSave_.wait_for(0s) != std::future_status::ready) return;
-    using SaveResult = PlaylistStore::SaveResult;
-    const PlaylistSave save = playlistSave_.get();
-    const SaveResult result = save.result;
-    if (result == SaveResult::Saved && !save.sourcePath.empty()) {
-        for (auto& sc : screens_) {
-            if (sc.linkedPlaylist && sc.linkedPlaylist->path == save.sourcePath) {
-                // Edits can continue during the write. Compare against what
-                // reached disk, even if the current queue has since changed.
-                sc.linkedPlaylist->savedEntries = save.entries;
-                sc.linkedPlaylist->checkedRevision.reset();
+    bool rescanLibrary = false;
+    if (playlistSave_.valid() && playlistSave_.wait_for(0s) == std::future_status::ready) {
+        using SaveResult = PlaylistStore::SaveResult;
+        PlaylistSave save = playlistSave_.get();
+        const bool succeeded = save.result == SaveResult::Saved || save.result == SaveResult::Appended;
+        if (succeeded && !save.sourcePath.empty()) {
+            if (save.newFile && playlistQueueStillOpen(save.target)) {
+                auto& screen = screens_[save.target.slot];
+                screen.linkedPlaylist = std::make_shared<LinkedPlaylist>(LinkedPlaylist{
+                    save.sourcePath, std::filesystem::path(save.sourcePath).stem().string(), save.sourceKey, {}, {}
+                });
+            }
+            for (auto& sc : screens_) {
+                if (sc.linkedPlaylist && sc.linkedPlaylist->sourceKey == save.sourceKey) {
+                    // Edits can continue during a write. Compare to the rows that reached disk.
+                    sc.linkedPlaylist->savedEntries = save.entries;
+                    sc.linkedPlaylist->checkedRevision.reset();
+                }
             }
         }
+        std::string notice;
+        switch (save.result) {
+            case SaveResult::Saved: notice = "Playlist saved"; break;
+            case SaveResult::Appended: notice = "Added tracks to playlist"; break;
+            case SaveResult::NameOrTracksRequired: notice = "Playlist name and music tracks are required"; break;
+            case SaveResult::AlreadyExists: notice = "A playlist with that name already exists"; break;
+            case SaveResult::ReadFailed: notice = "The original playlist could not be opened"; break;
+            case SaveResult::InvalidTracks: notice = "Playlist contains private paths, credentials, or invalid entries"; break;
+            case SaveResult::ReadOnly: notice = "The original playlist or its location is read-only"; break;
+            case SaveResult::ShareUnavailable: notice = "The playlist share is unavailable or needs a sign-in"; break;
+            case SaveResult::RecoveryNeeded: notice = "The share write failed and the original could not be restored"; break;
+            case SaveResult::WriteFailed:
+                notice = isRemotePath(save.sourcePath) ? "The share rejected the playlist write" : "Playlist could not be saved";
+                break;
+        }
+        showNotice(notice, !succeeded);
+        const bool openSource = playlistQueueStillOpen(save.target) && screens_[save.target.slot].linkedPlaylist &&
+            playlistPathKey(screens_[save.target.slot].linkedPlaylist->path) == playlistPathKey(save.sourcePath);
+        if (!succeeded && !save.newFile && (openSource || (save.target.slot < 0 && !save.entries.empty()))) {
+            playlistSaveFallback_ = PlaylistSaveFallback{save.target, std::move(notice), std::move(save.entries)};
+        }
+        rescanLibrary = succeeded;
     }
-    switch (result) {
-        case SaveResult::Saved: showNotice("Playlist saved"); break;
-        case SaveResult::Appended: showNotice("Added tracks to playlist"); break;
-        case SaveResult::NameOrTracksRequired: showNotice("Playlist name and music tracks are required", true); break;
-        case SaveResult::AlreadyExists: showNotice("A playlist with that name already exists", true); break;
-        case SaveResult::ReadFailed: showNotice("Could not read that playlist", true); break;
-        case SaveResult::InvalidTracks: showNotice("Playlist contains private paths, credentials, or invalid entries", true); break;
-        case SaveResult::WriteFailed: showNotice("Playlist could not be saved", true); break;
+    if (playlistLibraryChange_.valid() && playlistLibraryChange_.wait_for(0s) == std::future_status::ready) {
+        using Result = PlaylistStore::LinkResult;
+        const PlaylistLibraryChange change = playlistLibraryChange_.get();
+        if (change.result == Result::Updated) {
+            switch (change.action) {
+                case PlaylistLibraryAction::AddLink: showNotice("Added to Playlists"); break;
+                case PlaylistLibraryAction::RemoveLink: showNotice("Removed from Playlists"); break;
+                case PlaylistLibraryAction::RenameFile:
+                    for (auto& sc : screens_) {
+                        if (sc.linkedPlaylist && playlistPathKey(sc.linkedPlaylist->path) == playlistPathKey(change.path)) {
+                            sc.linkedPlaylist->path = change.newPath;
+                            sc.linkedPlaylist->name = std::filesystem::path(change.newPath).stem().string();
+                            sc.linkedPlaylist->sourceKey = change.newKey;
+                        }
+                    }
+                    showNotice("Playlist renamed");
+                    break;
+                case PlaylistLibraryAction::DeleteFile: showNotice("Playlist deleted"); break;
+                case PlaylistLibraryAction::PruneLinks: break;
+            }
+            rescanLibrary = true;
+        } else if (change.result == Result::AlreadyAdded) {
+            showNotice("That playlist is already in Playlists");
+        } else if (change.result == Result::InvalidPath) {
+            showNotice("That playlist path cannot be saved as a link", true);
+        } else {
+            showNotice("Could not update the playlist library", true);
+        }
+    }
+    if (prunePlaylistLinks_ && !playlistLibraryChange_.valid()) {
+        playlistLibraryChange_ = std::async(std::launch::async,
+            [store = playlistStore_, paths = std::exchange(pathsToPruneFromPlaylistLinks_, {})] {
+                return PlaylistLibraryChange{PlaylistLibraryAction::PruneLinks, store.pruneLinks(paths), {}, {}};
+            });
+        prunePlaylistLinks_ = false;
     }
 #ifdef PIXELVR_HAVE_FREETYPE
-    if ((result == SaveResult::Saved || result == SaveResult::Appended) && browser_.isOpen() &&
-        browser_.currentLocation() == playlistStore_.root()) {
-        browser_.rescan();
-    }
+    if (rescanLibrary && browser_.isOpen() &&
+        (browser_.onPlaylists() || browser_.currentLocation() == playlistStore_.root())) browser_.rescan();
+#else
+    (void)rescanLibrary;
 #endif
+    if (playlistSaveFallback_ && playlistSaveFallback_->target.slot >= 0 &&
+        !playlistQueueStillOpen(playlistSaveFallback_->target)) playlistSaveFallback_.reset();
+    if (playlistSaveFallback_ && !actionMenu_.visible && !textEntry_.active &&
+        !settings_.isOpen() && !downloadsWindow_) {
+        actionMenu_ = {};
+        actionMenu_.visible = true;
+        actionMenu_.page = menupage::PlaylistSaveFailed;
+        actionMenu_.title = "Could not save playlist";
+        actionMenu_.subtitle = playlistSaveFallback_->message;
+        actionMenu_.options = {"Save as new...", "Cancel"};
+        actionMenu_.selectedOption = 0;
+        actionMenu_.footer = buttonName(InputAction::Back) + ": Close";
+        menuStack_.clear();
+    }
 }
 
 void App::playQueueTrack(int slot, int index) {
@@ -3844,6 +4073,10 @@ void App::scrubShareTraces(const SmbShare& s) {
     orientation_.forgetIf(priv);
     playbackMemory_.save();
     letterboxDetector_.forgetIf(priv);
+    prunePlaylistLinks_ = true;
+    for (auto& sc : screens_) {
+        if (sc.linkedPlaylist && priv(sc.linkedPlaylist->path)) sc.linkedPlaylist.reset();
+    }
 #ifdef PIXELVR_HAVE_FREETYPE
     browser_.saveBookmarks();  // (rewritten without them)
 #endif
@@ -5349,9 +5582,11 @@ bool App::menuBack() {
     }
     if (actionMenu_.page == menupage::PlaylistPicker) {
         pendingPlaylistTracks_.clear();
+        pendingPlaylistItems_.clear();
         pendingThisPlaylist_.reset();
         pendingThisPlaylistSlot_ = -1;
     }
+    if (actionMenu_.page == menupage::PlaylistSaveFailed) playlistSaveFallback_.reset();
     if (!restoreMenuParent(actionMenu_.page)) actionMenu_.visible = false;  // a root page closes
     return true;
 }
@@ -6069,7 +6304,7 @@ void App::openActionMenu() {
         // The folder itself: what the header buttons do, reachable by buttons.
         static const char* const kViewNames[3] = {"Large", "Grid", "List"};
         actionMenu_.title = "Options";
-        actionMenu_.subtitle = browser_.currentPath();
+        actionMenu_.subtitle = browser_.onPlaylists() ? "Playlists" : browser_.currentPath();
         if (browser_.canCreateFolder() && !(FileOps::instance().relocationPending() && browser_.inVault())) {
             actionMenu_.options.push_back("New Folder");
         }
@@ -6077,6 +6312,7 @@ void App::openActionMenu() {
                                       kBrowserSortNames[(settings_.browserSort() % 3) * 2 +
                                                         (settings_.browserSortReversed() ? 1 : 0)]);
         actionMenu_.options.push_back(std::string("View: ") + kViewNames[settings_.browserViewMode() % 3]);
+        if (browser_.onPlaylists()) return;
         actionMenu_.dividerBefore = static_cast<int>(actionMenu_.options.size());
         if (browser_.isCurrentBookmarked()) {
             actionMenu_.options.push_back("Remove from Bookmarks");
@@ -6090,6 +6326,17 @@ void App::openActionMenu() {
     // destructive ones after, then a line and the folder's bookmark row (it is not about the entry).
     actionMenu_.title = "Options";
     actionMenu_.subtitle = fe->label;
+
+    if (browser_.onPlaylists()) {
+        if (fe->isVideo) actionMenu_.options.push_back("Play");
+        if (fe->playlistLink) {
+            actionMenu_.options.push_back("Remove from Playlists");
+        } else if (fe->isVideo) {
+            actionMenu_.options.push_back("Rename");
+            actionMenu_.options.push_back("Delete");
+        }
+        return;
+    }
 
     const bool isSmbRoot = (browser_.currentPath() == "smb://" || browser_.currentPath().empty());
     const bool isSmbEntry = isRemotePath(fe->path);
@@ -6118,6 +6365,8 @@ void App::openActionMenu() {
         }
     }
     const bool musicFile = !fe->isDir && isAudioFile(fe->label);
+    if (!fe->isDir && isPlaylistFile(fe->path) && !VaultManager::isPrivatePath(fe->path))
+        actionMenu_.options.push_back("Add to Playlists");
     if (musicFile || folderCard) {
         actionMenu_.options.push_back("Add to Playlist");
         if (isMusicScreen(selectedScreen_)) {
@@ -6458,6 +6707,10 @@ void App::openPickMenu() {
 void App::activateBrowserFocus() {
 #ifdef PIXELVR_HAVE_FREETYPE
     const Browser::Entry* row = browser_.focused();
+    if (row && row->playlistUnavailable) {
+        showNotice("This playlist is unavailable", true);
+        return;
+    }
     const int hand = renderer_.pointerHand() == 0 ? 0 : 1;
     if (picking() && row && !row->isDir && !row->isBack && !row->isNetwork) {
         // Choosing a target folder: files don't open (and nothing plays meanwhile).
@@ -6631,6 +6884,9 @@ void App::publishBrowserGuide() {
     } else if (real == 0 && loc == "bookmarks://") {
         title = "No bookmarks yet";
         line = "Open a folder and choose Bookmark in the header (or " + opts + ": Bookmark This Folder)";
+    } else if (real == 0 && browser_.onPlaylists()) {
+        title = "No playlists yet";
+        line = "Use Save as new in a music queue or Add to Playlists on a playlist file";
     } else if (real == 0) {
         title = "This folder is empty";
         line = back + ": Up" + (browser_.canCreateFolder() ? std::string("   |   + Folder to create one") : std::string());
@@ -6674,6 +6930,11 @@ void App::drainFileOps() {
                 orientation_.forgetIf([&](const std::string& p) { return pathIsUnder(p, m.from); });
                 letterboxDetector_.forgetUnder(m.from);
                 browser_.dropBookmarksUnder(m.from);
+                pathsToPruneFromPlaylistLinks_.push_back(m.from);
+                prunePlaylistLinks_ = true;
+                for (auto& sc : screens_) {
+                    if (sc.linkedPlaylist && pathIsUnder(sc.linkedPlaylist->path, m.from)) sc.linkedPlaylist.reset();
+                }
                 // The download folder went with it: downloads must not recreate it in plain.
                 const std::string custom = settings_.customDownloadDir();
                 if (!custom.empty() && pathIsUnder(custom, m.from)) {
@@ -7678,16 +7939,12 @@ int App::run() {
                     ScreenState& sc = screens_[ms];
                     using VR = VulkanRenderer;
                     int editRow = -1, editAction = -1;
-                    if (in.select && mh == VR::kMusicSavePlaylist) {
+                    if (in.select && (mh == VR::kMusicSavePlaylist || mh == VR::kMusicSaveNewPlaylist)) {
                         if (ms != selectedScreen_) selectScreen(ms);
-                        if (sc.linkedPlaylist) {
+                        if (mh == VR::kMusicSavePlaylist) {
                             saveLinkedPlaylist(ms, sc.linkedPlaylist);
                         } else {
-                            openKeyboard("Save as Playlist", "", false, in,
-                                         [this, tracks = sc.queue.paths()](const std::string& name) {
-                                             saveQueueAsPlaylist(name, tracks, false);
-                                         });
-                            textEntry_.enterLabel = "Save";
+                            openSavePlaylistAsNew({ms, sc.queue.generation()}, in);
                         }
                         in.select = false;
                         in.togglePlay = false;
@@ -8044,7 +8301,8 @@ int App::run() {
                                         cur().muted, screensUnlocked_,
                                         screensUnlocked_ ? numbersWhileUnlocked_ : settings_.screenNumbers());
             renderer_.setBrowserViewMode(static_cast<VulkanRenderer::BrowserViewMode>(settings_.browserViewMode()));
-            renderer_.setBrowserBookmarked(browser_.isCurrentBookmarked());
+            renderer_.setBrowserBookmarked(browser_.isBookmarked(
+                browser_.onPlaylists() ? playlistStore_.root() : browser_.currentPath()));
             renderer_.setBrowserCanCreateFolder(browser_.canCreateFolder());
 #ifdef PIXELVR_HAVE_FREETYPE
             drainFileOps();
@@ -9235,7 +9493,7 @@ int App::run() {
                     (actionMenu_.page == menupage::DownloadJob ? !dlWin :
                     ((!browser_.isOpen() && actionMenu_.page != menupage::Format && actionMenu_.page != menupage::Arrange && actionMenu_.page != menupage::Chromium &&
                       actionMenu_.page != menupage::Tracks && actionMenu_.page != menupage::FolderPlay &&
-                      actionMenu_.page != menupage::PlaylistPicker &&
+                      actionMenu_.page != menupage::PlaylistPicker && actionMenu_.page != menupage::PlaylistSaveFailed &&
                       actionMenu_.page != menupage::VrQuestion) ||
                      downloadsWindow_ || settings_.isOpen()))) {
                     // (The VR question also comes from a playlist step while a video plays: no browser.)
@@ -9323,6 +9581,15 @@ int App::run() {
                                             playFolderCard(fe->path);  // (the folder's own contents, read on a worker)
                                         } else {
                                             playFolder(fe->path);
+                                        }
+                                    } else if (opt == "Add to Playlists" || opt == "Remove from Playlists") {
+                                        actionMenu_.visible = false;
+                                        if (!fe || fe->path != pendingActionPath_) {
+                                            showNotice("The list changed meanwhile: choose the playlist again", true);
+                                        } else {
+                                            const auto action = opt == "Add to Playlists" ? PlaylistLibraryAction::AddLink
+                                                                                         : PlaylistLibraryAction::RemoveLink;
+                                            changePlaylistLibrary(action, fe->path);
                                         }
                                     } else if (opt == "Add to Playlist" || opt == "Play Next" || opt == "Add to Queue") {
                                         actionMenu_.visible = false;
@@ -9483,6 +9750,15 @@ int App::run() {
                                             startPick(opt == "Move" ? PickState::Kind::Move : PickState::Kind::Copy, *fe);
                                             if (picking()) xr_.triggerHaptic(1, 0.040f, 0.0f, 0.6f);
                                         }
+                                    } else if (opt == "Rename" && browser_.onPlaylists()) {
+                                        actionMenu_.visible = false;
+                                        if (fe && fe->path == pendingActionPath_ && fe->isVideo && !fe->playlistLink) {
+                                            openKeyboard("Rename Playlist", std::filesystem::path(fe->path).stem().string(),
+                                                         false, in, [this, path = fe->path](const std::string& name) {
+                                                changePlaylistLibrary(PlaylistLibraryAction::RenameFile, path, name);
+                                            });
+                                            textEntry_.enterLabel = "Rename";
+                                        }
                                     } else if (opt == "Rename") {
                                         actionMenu_.visible = false;
                                         if (fe && browser_.isFileActionTarget(*fe)) {
@@ -9517,6 +9793,16 @@ int App::run() {
                                                     }
                                                 });
                                             textEntry_.enterLabel = "Rename";  // the key says what it does
+                                        }
+                                    } else if (opt == "Delete" && browser_.onPlaylists()) {
+                                        if (!fe || fe->path != pendingActionPath_ || !fe->isVideo || fe->playlistLink) {
+                                            actionMenu_.visible = false;
+                                            showNotice("The list changed meanwhile: choose the playlist again", true);
+                                        } else {
+                                            askConfirm("Delete Playlist?", "\"" + fe->label + "\" is deleted permanently.",
+                                                       "Yes, Delete", [this, path = fe->path] {
+                                                changePlaylistLibrary(PlaylistLibraryAction::DeleteFile, path);
+                                            });
                                         }
                                     } else if (opt == "Delete" && browser_.onNetwork()) {
                                         // A file / folder on a network share: the same question; the
@@ -9592,33 +9878,9 @@ int App::run() {
                                     }
                                     (void)dir;
                                 } else if (actionMenu_.page == menupage::PlaylistPicker) {
-                                    const int thisCount = pendingThisPlaylist_ ? 1 : 0;
-                                    const int playlistCount = std::max(0, static_cast<int>(actionMenu_.options.size()) - 2 - thisCount);
-                                    const int newIndex = thisCount + playlistCount;
-                                    const int cancelIndex = newIndex + 1;
-                                    if (playlistNames_.valid() || chosen == cancelIndex) {
-                                        menuBack();
-                                    } else if (chosen == newIndex) {
-                                        actionMenu_.visible = false;
-                                        pendingThisPlaylist_.reset();
-                                        pendingThisPlaylistSlot_ = -1;
-                                        openKeyboard("New Playlist Name", "", false, in,
-                                                     [this, tracks = std::exchange(pendingPlaylistTracks_, {})](const std::string& name) {
-                                                         saveQueueAsPlaylist(name, tracks, false);
-                                                     });
-                                        textEntry_.enterLabel = "Save";
-                                    } else if (thisCount && chosen == 0) {
-                                        saveLinkedPlaylist(std::exchange(pendingThisPlaylistSlot_, -1),
-                                                           std::exchange(pendingThisPlaylist_, {}),
-                                                           std::exchange(pendingPlaylistTracks_, {}));
-                                        actionMenu_.visible = false;
-                                    } else if (chosen >= thisCount && chosen < newIndex) {
-                                        const std::string chosenName = actionMenu_.options[static_cast<size_t>(chosen)];
-                                        actionMenu_.visible = false;
-                                        pendingThisPlaylist_.reset();
-                                        pendingThisPlaylistSlot_ = -1;
-                                        saveQueueAsPlaylist(chosenName, std::exchange(pendingPlaylistTracks_, {}), true);
-                                    }
+                                    choosePlaylistPicker(chosen, in);
+                                } else if (actionMenu_.page == menupage::PlaylistSaveFailed) {
+                                    choosePlaylistSaveFallback(chosen == 0, in);
                                 } else if (actionMenu_.page == menupage::VrQuestion) {
                                     // 180/360 with other screens open.
                                     actionMenu_.visible = false;
@@ -10072,7 +10334,7 @@ int App::run() {
                     } else if (pbHover == 6) {
                         openNewFolderKeyboard(in);
                     } else if (pbHover == 3) {
-                        const std::string cur = browser_.currentPath();
+                        const std::string cur = browser_.onPlaylists() ? playlistStore_.root() : browser_.currentPath();
                         if (cur != "bookmarks://") {
                             if (browser_.isBookmarked(cur)) {
                                 browser_.removeBookmark(cur);

@@ -81,6 +81,7 @@ public:
     std::vector<PlaylistEntry> playlistEntries() const;
     bool matchesPlaylist(const std::vector<PlaylistEntry>& entries) const;
     uint64_t editRevision() const;
+    uint64_t generation() const;
     Track track(int index) const;  // copy; safe while tags are being read
     double totalDuration() const;  // of the tracks read so far
 
@@ -241,6 +242,7 @@ constexpr int kMusicMinCompactRows = 4;
 constexpr int kMusicHitNone = -1;
 constexpr int kMusicHitList = 100000;
 constexpr int kMusicHitSavePlaylist = 100001;
+constexpr int kMusicHitSaveNewPlaylist = 100002;
 constexpr int kMusicHitEditBase = 200000;  // 3 ids per absolute queue row: move up, move down, remove
 inline int musicQueueEditHit(int row, int action) { return kMusicHitEditBase + row * 3 + action; }
 inline bool decodeMusicQueueEditHit(int hit, int& row, int& action) {
@@ -375,6 +377,14 @@ struct MusicViewLayout {
         hh = rowHalfH;
         return true;
     }
+
+    // Both actions share the header row in Full and CompactQueue.
+    float saveNewWidth() const { return std::clamp(5.5f * headerInfoH, 0.34f, 0.52f); }
+    float saveWidth() const { return std::clamp(2.4f * headerInfoH, 0.15f, 0.21f); }
+    float saveRight() const { return panelCx + panelHw - 0.035f; }
+    float saveHalfHeight() const { return std::clamp(0.55f * headerInfoH, 0.034f, 0.055f); }
+    float saveNewLeft() const { return saveRight() - saveNewWidth(); }
+    float saveLeft() const { return saveNewLeft() - 0.025f - saveWidth(); }
 };
 
 inline MusicViewLayout computeMusicViewLayout(float screenHeightM, float distanceM, float uiTextScale,
@@ -663,13 +673,15 @@ inline MusicViewLayout computeMusicViewLayout(float uiTextScale) {
 }
 
 // Hit test in screen model coordinates (x -1.6..1.6, y -0.9..0.9) matching the layout drawn.
-inline int hitTestMusicView(const MusicViewLayout& ml, float mx, float my, int first, int rowCount) {
+inline int hitTestMusicView(const MusicViewLayout& ml, float mx, float my, int first, int rowCount, bool linked = false) {
     if (!ml.showQueuePanel || ml.visibleRows <= 0) return kMusicHitNone;
     if (std::fabs(mx - ml.panelCx) > ml.panelHw || std::fabs(my - ml.panelCy) > ml.panelHh) {
         return kMusicHitNone;
     }
-    if (mx > ml.panelCx + ml.panelHw - 0.20f && my > ml.headerY - 0.035f && my < ml.headerY + 0.035f)
-        return kMusicHitSavePlaylist;
+    if (std::fabs(my - ml.headerY) <= ml.saveHalfHeight()) {
+        if (mx >= ml.saveNewLeft() && mx <= ml.saveRight()) return kMusicHitSaveNewPlaylist;
+        if (linked && mx >= ml.saveLeft() && mx <= ml.saveLeft() + ml.saveWidth()) return kMusicHitSavePlaylist;
+    }
     const int rows = std::min(ml.visibleRows, std::max(0, rowCount));
     for (int i = 0; i < rows; ++i) {
         float cx = 0.0f, cy = 0.0f, hw = 0.0f, hh = 0.0f;

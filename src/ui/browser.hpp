@@ -86,6 +86,8 @@ public:
         // when the scan found none; a fallback picture (one level deeper, or audio) is the single
         // member.
         std::vector<std::string> previewMembers;
+        bool playlistLink = false;
+        bool playlistUnavailable = false;
     };
     // Listing order within folders and files: 0 = name, 1 = newest first,
     // 2 = largest first; reversed gives Z-A, oldest first, smallest first.
@@ -109,6 +111,7 @@ public:
     void openVideos();
     void openMusic();
     void openPlaylists(const std::string& playlistDir);
+    bool onPlaylists() const { return location_ == "playlists://"; }
     void openDownloads();
     void openDrives();
     void openVault();
@@ -205,6 +208,7 @@ public:
     void setOpen(bool o) {
         open_ = o;
         browseOpen_.store(o);
+        if (!o) cancelPlaylistScan_.store(true);
     }
 
     const std::string& title() const { return title_; }
@@ -376,7 +380,7 @@ private:
     void beginScan(const std::string& location, bool isSmb,
                    bool restoreView = false,
                    const std::string& childPath = "");        // async navigate
-    void runScan(std::string location, bool isSmb, bool createPlaylistDir);
+    void runScan(std::string location, bool isSmb, const std::string& playlistDir);
     void saveCurrentFolderState();
     void updateActiveFilterFor(const std::string& loc, bool isSmb);
     int activeFilter_ = 0;
@@ -426,6 +430,7 @@ private:
     std::string homeDir_;
     std::string quickPath_;  // bookmarked folder for one-button jump
     std::string playlistDir_;
+    std::atomic<bool> cancelPlaylistScan_{false};
     std::vector<Bookmark> bookmarks_;
     std::vector<Bookmark> scanBookmarks_;  // the scan thread's copy (the frame thread edits bookmarks_)
     std::string lastLocation_;  // last folder visited (local or smb), for re-open

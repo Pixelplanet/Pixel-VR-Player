@@ -514,8 +514,8 @@ static void testBrowserMusicVisibility(const std::string& home) {
     const std::string playlists = home + "/Music/Playlists";
     b.openPlaylists(playlists);
     const bool playlistsDone = pumpScan();
-    check(playlistsDone && b.currentLocation() == playlists && b.activeFilter() == 3 && fs::is_directory(playlists),
-          "the Playlists quick location creates and scans its folder on first use");
+    check(playlistsDone && b.onPlaylists() && b.activeFilter() == 3 && fs::is_directory(playlists),
+          "the Playlists quick location creates the player playlist folder on first use");
 
     b.openVideos();
     pumpScan();
@@ -1040,6 +1040,11 @@ static void testMusicViewAdaptive() {
               hitTestMusicView(lCompact, lCompact.panelCx, lCompact.panelCy - lCompact.panelHh + 0.01f, 2, 9) ==
                   kMusicHitList,
           "CompactQueue hit test hits visible single-line rows only");
+    check(hitTestMusicView(lCompact, lCompact.saveLeft() + lCompact.saveWidth() * 0.5f,
+                           lCompact.headerY, 2, 9, true) == kMusicHitSavePlaylist &&
+              hitTestMusicView(lCompact, lCompact.saveRight() - 0.025f,
+                               lCompact.headerY, 2, 9, true) == kMusicHitSaveNewPlaylist,
+          "Compact Queue keeps both linked playlist save targets");
 
     const MusicViewLayout lCover = computeMusicViewLayout(0.55f, 3.0f, 1.20f, nullptr);
     check(lCover.mode == MusicViewMode::CoverOnly &&
@@ -1285,7 +1290,7 @@ static void testPlaylistStage3(const std::string& home) {
         check(saved == SaveResult::Saved && readPlaylistFile(file).entries == expected && firstLine == header,
               ext + " linked save keeps the format and writes row order, titles and lengths with Shuffle on");
         fs::permissions(file, fs::perms::owner_read);
-        check(store.saveFile(file, initial.entries) == SaveResult::WriteFailed &&
+        check(store.saveFile(file, initial.entries) == SaveResult::ReadOnly &&
                   readPlaylistFile(file).entries == expected,
               ext + " linked save leaves a read-only file intact");
     }
@@ -1336,14 +1341,86 @@ static void testPlaylistStage3(const std::string& home) {
     check(hitTestMusicView(editLayout, rowCx + rowHw - 0.235f, rowCy, 0, 3) == musicQueueEditHit(0, 0) &&
               decodeMusicQueueEditHit(musicQueueEditHit(4, 2), decodedRow, decodedAction) && decodedRow == 4 && decodedAction == 2,
           "music queue row edit controls hit-test and decode to stable row/action ids");
-    check(hitTestMusicView(editLayout, editLayout.panelCx + editLayout.panelHw - 0.105f, editLayout.headerY, 0, 3) ==
-              kMusicHitSavePlaylist,
-          "music queue header Save target hit-tests");
+    const float saveX = editLayout.saveLeft() + 0.5f * editLayout.saveWidth();
+    const float newX = editLayout.saveNewLeft() + 0.5f * editLayout.saveNewWidth();
+    check(hitTestMusicView(editLayout, saveX, editLayout.headerY, 0, 3, true) == kMusicHitSavePlaylist &&
+              hitTestMusicView(editLayout, newX, editLayout.headerY, 0, 3, true) == kMusicHitSaveNewPlaylist,
+          "linked queues show separate Save and Save as new targets");
+    check(hitTestMusicView(editLayout, saveX, editLayout.headerY, 0, 3) == kMusicHitList &&
+              hitTestMusicView(editLayout, newX, editLayout.headerY, 0, 3) == kMusicHitSaveNewPlaylist,
+          "unlinked queues show only the Save as new target");
     MusicViewAdaptiveState compactPrev; compactPrev.valid = true; compactPrev.mode = MusicViewMode::CoverOnly;
     const MusicViewLayout coverOnly = computeMusicViewLayout(0.55f, 4.0f, 1.0f, &compactPrev);
     check(hitTestMusicView(coverOnly, rowCx + rowHw - 0.235f, rowCy, 0, 3) == kMusicHitNone,
           "music row controls stay hidden when the adaptive layout hides the queue");
     (void)next;
+}
+
+static void testPlaylistLinks(const std::string& home) {
+    std::printf("== Persistent playlist library links\n");
+    using LinkResult = PlaylistStore::LinkResult;
+    const std::string original = home + "/External Mix.pls";
+    const std::string missing = home + "/Offline Mix.m3u8";
+    std::ofstream(original) << "[playlist]\nFile1=track.mp3\nTitle1=Keep this title\nLength1=22\n";
+    const auto source = readPlaylistFile(original).entries;
+    PlaylistStore store;
+    check(store.editLink(original, false) == LinkResult::Updated &&
+              store.editLink(original, false) == LinkResult::AlreadyAdded &&
+              store.editLink(missing, false) == LinkResult::Updated,
+          "external links are saved once, including a reference that is temporarily unavailable");
+    check(store.editLink("smb://user:password@nas/share/plain.m3u8", false) == LinkResult::InvalidPath &&
+              store.editLink("dav://nas/secret.pls?token=hidden.pls", false) == LinkResult::InvalidPath &&
+              store.editLink(home + "/.pixelvr_vault/private.m3u8", false) == LinkResult::InvalidPath,
+          "playlist link persistence rejects credentials and private paths");
+    const std::string remote = "sftp://nas/example/Remote.m3u8";
+    const bool remoteAdded = store.editLink(remote, false) == LinkResult::Updated;
+    const auto stored = PlaylistStore{}.library(false);
+    check(remoteAdded && std::any_of(stored.begin(), stored.end(), [&](const auto& entry) {
+        return entry.path == remote && entry.linked;
+    }), "a new store sees the persisted share URI");
+    check(store.editLink(remote, true) == LinkResult::Updated, "a share link can be removed without connecting");
+
+    Browser browser;
+    browser.openPlaylists(store.root());
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    std::string play;
+    while (browser.scanSerial() == 0 && std::chrono::steady_clock::now() < deadline) {
+        browser.poll(play);
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    const auto& rows = browser.entries();
+    const auto live = std::find_if(rows.begin(), rows.end(), [&](const auto& row) { return row.path == original; });
+    const auto offline = std::find_if(rows.begin(), rows.end(), [&](const auto& row) { return row.path == missing; });
+    check(live != rows.end() && live->playlistLink && live->isVideo && !browser.isFileActionTarget(*live),
+          "Playlists lists the playable external reference without file delete or rename actions");
+    if (offline != rows.end()) browser.setSelected(static_cast<int>(offline - rows.begin()));
+    check(offline != rows.end() && offline->playlistUnavailable &&
+              offline->label.find("unavailable") != std::string::npos && browser.activate(play) == Browser::Result::None,
+          "an unavailable link is listed and cannot be played");
+    check(store.editLink(original, true) == LinkResult::Updated && readPlaylistFile(original).entries == source,
+          "removing a playlist link leaves the original file and metadata intact");
+
+    const auto real = home + "/Real.m3u8";
+    const auto alias = store.root() + "/Alias.m3u8";
+    std::ofstream(real) << "#EXTM3U\nfirst.mp3\n";
+    std::error_code symlinkError;
+    fs::create_symlink(real, alias, symlinkError);
+    if (!symlinkError) {
+        const std::vector<PlaylistEntry> mixed = {{home + "/Music/next.mp3", "Next song", "10"}};
+        check(store.saveFile(alias, mixed) == PlaylistStore::SaveResult::Saved && fs::is_symlink(alias) &&
+                  readPlaylistFile(alias).entries == mixed && readPlaylistFile(real).entries == mixed &&
+                  playlistSourceKey(alias) == playlistSourceKey(real),
+              "saving via a local alias updates the original and keeps paths usable through both names");
+        fs::remove(alias);
+    }
+
+    check(store.saveNew("Library file", source) == PlaylistStore::SaveResult::Saved, "create a player playlist for library actions");
+    const auto oldName = store.pathFor("Library file");
+    const auto newName = store.renamePlayerFile(oldName, "Renamed player list");
+    check(!newName.empty() && !fs::exists(oldName) && readPlaylistFile(newName).entries == source &&
+              !store.deletePlayerFile(original) && store.deletePlayerFile(newName) && !fs::exists(newName),
+          "library rename and delete work only on player-owned files");
+    check(store.pruneLinks({missing}) == LinkResult::Updated, "a reference is removed when its source moves to the vault");
 }
 
 namespace pixelvr {
@@ -1401,7 +1478,7 @@ struct MusicAppTest {
 #endif
 
         const std::vector<std::string> paths = {home + "/a.wav", home + "/b.wav", home + "/a.wav"};
-        app.saveQueueAsPlaylist("App Mix", paths, false);
+        app.savePlaylistAsNew("App Mix", {{paths[0], {}}, {paths[1], {}}, {paths[2], {}}}, {});
         check(app.playlistSave_.valid() && app.hubNotice_ == "Saving playlist..." &&
                   pump(libraryTick, [&] { return !app.playlistSave_.valid(); }) && app.hubNotice_ == "Playlist saved" &&
                   app.playlistStore_.load("App Mix").entries.size() == paths.size(),
@@ -1409,7 +1486,7 @@ struct MusicAppTest {
         app.openPlaylistPicker(paths);
         check(app.playlistNames_.valid() && app.actionMenu_.options == std::vector<std::string>{"Cancel"} &&
                   pump(libraryTick, [&] { return !app.playlistNames_.valid(); }) &&
-                  std::find(app.actionMenu_.options.begin(), app.actionMenu_.options.end(), "App Mix") !=
+                  std::find(app.actionMenu_.options.begin(), app.actionMenu_.options.end(), "App Mix.m3u8") !=
                       app.actionMenu_.options.end(),
               "App picker publishes the worker listing");
         app.menuBack();
@@ -1506,6 +1583,71 @@ struct MusicAppTest {
         check(appended && withAppend.size() == reordered.size() + 1 && withAppend.back().path == add.front() &&
                   screen.queue.matchesPlaylist(withAppend) && !view.playlistEdited,
               "adding to This playlist saves the new row and clears the Edited marker");
+
+        std::error_code symlinkError;
+        const std::string alias = home + "/Playlist Alias.m3u";
+        fs::create_symlink(list, alias, symlinkError);
+        const std::string linkSource = symlinkError ? list : alias;
+        app.changePlaylistLibrary(App::PlaylistLibraryAction::AddLink, linkSource);
+        check(pump(libraryTick, [&] { return !app.playlistLibraryChange_.valid(); }) && app.hubNotice_ == "Added to Playlists",
+              "Files adds a persistent external playlist via the playlist library worker");
+        const std::string addedViaLibrary = home + "/from-library.wav";
+        app.openPlaylistPicker({addedViaLibrary});
+        check(pump(libraryTick, [&] { return !app.playlistNames_.valid(); }), "the picker reads the updated library");
+        const std::string linkLabel = fs::path(linkSource).filename().string() + " (linked)";
+        const auto libraryEntry = std::find(app.actionMenu_.options.begin(), app.actionMenu_.options.end(), linkLabel);
+        const bool foundLink = libraryEntry != app.actionMenu_.options.end();
+        if (foundLink)
+            app.choosePlaylistPicker(static_cast<int>(libraryEntry - app.actionMenu_.options.begin()), {});
+        check(foundLink &&
+                  pump(libraryTick, [&] { return !app.playlistSave_.valid(); }) &&
+                  screen.queue.playlistEntries().back().path == addedViaLibrary &&
+                  readPlaylistFile(list).entries == screen.queue.playlistEntries(),
+              "appending through the external library row updates the currently linked queue and file");
+        app.saveLinkedPlaylist(0, screen.linkedPlaylist);
+        const bool savedAgain = pump(libraryTick, [&] { return !app.playlistSave_.valid(); });
+        const auto beforeCopy = readPlaylistFile(list).entries;
+        check(savedAgain && !beforeCopy.empty() && beforeCopy.back().path == addedViaLibrary,
+              "a later linked Save keeps the track appended through the library row");
+
+        fs::permissions(list, fs::perms::owner_read);
+        screen.queue.moveTrack(0, 1);
+        app.saveLinkedPlaylist(0, screen.linkedPlaylist);
+        check(pump(libraryTick, [&] { return !app.playlistSave_.valid(); }) &&
+                  app.actionMenu_.page == menupage::PlaylistSaveFailed && app.actionMenu_.visible &&
+                  app.actionMenu_.subtitle.find("read-only") != std::string::npos &&
+                  app.actionMenu_.options.front() == "Save as new...",
+              "a read-only linked save offers Save as new and explains the failure");
+        app.choosePlaylistSaveFallback(true, {});
+        check(app.textEntry_.active, "the failed save opens the playlist name keyboard");
+        app.textEntry_.text = "Recovered Mix";
+        app.commitKeyboard();
+        const bool copySaved = pump(libraryTick, [&] { return !app.playlistSave_.valid(); });
+        app.updateMusicView(0);
+        const std::string copiedPath = app.playlistStore_.pathFor("Recovered Mix");
+        check(copySaved && screen.linkedPlaylist && screen.linkedPlaylist->path == copiedPath &&
+                  view.playlistName == "Recovered Mix" && !view.playlistEdited &&
+                  readPlaylistFile(copiedPath).entries == screen.queue.playlistEntries() &&
+                  readPlaylistFile(list).entries == beforeCopy,
+              "Save as new preserves entries and relinks the queue while leaving the source untouched");
+
+        const std::string addedViaPlayerFile = home + "/from-player-file.wav";
+        app.openPlaylistPicker({addedViaPlayerFile});
+        check(pump(libraryTick, [&] { return !app.playlistNames_.valid(); }), "refresh the picker after creating a player playlist");
+        const auto playerEntry = std::find(app.actionMenu_.options.begin(), app.actionMenu_.options.end(), "Recovered Mix.m3u8");
+        const bool foundPlayer = playerEntry != app.actionMenu_.options.end();
+        if (foundPlayer) app.choosePlaylistPicker(static_cast<int>(playerEntry - app.actionMenu_.options.begin()), {});
+        check(foundPlayer && pump(libraryTick, [&] { return !app.playlistSave_.valid(); }) &&
+                  screen.queue.playlistEntries().back().path == addedViaPlayerFile &&
+                  readPlaylistFile(copiedPath).entries == screen.queue.playlistEntries(),
+              "appending through the player playlist library row updates the open queue and saved snapshot");
+
+        app.openSavePlaylistAsNew({0, screen.queue.generation()}, {});
+        app.textEntry_.text = "Second Copy";
+        app.commitKeyboard();
+        check(pump(libraryTick, [&] { return !app.playlistSave_.valid(); }) &&
+                  screen.linkedPlaylist && screen.linkedPlaylist->path == app.playlistStore_.pathFor("Second Copy"),
+              "Save as new is available directly on a linked queue");
         app.closeMedia(0);
     }
 };
@@ -1544,6 +1686,7 @@ int main(int argc, char** argv) {
     testMusicViewAdaptive();
     testSettingsRoundTrip(home);
     testPlaylistStage3(home);
+    testPlaylistLinks(home);
     MusicAppTest::run(home);
 
     std::printf("\n%d checks, %d failed, %d skipped\n", checks, failures, skips);

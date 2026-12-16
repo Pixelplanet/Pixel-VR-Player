@@ -4266,6 +4266,91 @@ bool leftoverTemp(const fs::path& dir) {
     }
     return false;
 }
+
+void playlistWriteTests(const Target& t) {
+    using SaveResult = PlaylistStore::SaveResult;
+    const std::string tag = "playlist save/" + t.id + ": ";
+    const fs::path directory = t.dir / "Playlist Write Test";
+    const fs::path staged = fs::path(C.dir) / "playlist-write-fixture.txt";
+    const std::string base = t.base + "/Playlist Write Test/";
+    if (!check(runAsRoot({"mkdir", "-p", directory.string()}) &&
+                  runAsRoot({"chmod", "777", directory.string()}), tag + "create the served test folder")) return;
+    auto stageFile = [&](const fs::path& dest, const std::string& bytes, const char* mode) {
+        std::ofstream(staged) << bytes;
+        return runAsRoot({"cp", staged.string(), dest.string()}) &&
+               runAsRoot({"chown", C.user + ":" + C.user, dest.string()}) &&
+               runAsRoot({"chmod", mode, dest.string()});
+    };
+    const std::string m3u = "#EXTM3U\n#EXTINF:42,First\n../Music/01 track.mp3\n"
+                            "#EXTINF:24,Duplicate\n../Music/01 track.mp3\n../Music/02 track.flac\n";
+    const std::string pls = "[playlist]\nFile1=../Music/01 track.mp3\nTitle1=First\nLength1=42\n"
+                            "File2=../Music/01 track.mp3\nTitle2=Duplicate\nLength2=24\n"
+                            "File3=../Music/02 track.flac\nNumberOfEntries=3\nVersion=2\n";
+    PlaylistStore store;
+    for (const std::string ext : {"m3u", "m3u8", "pls"}) {
+        const auto disk = directory / ("Mix." + ext);
+        const auto uri = base + disk.filename().string();
+        if (!check(stageFile(disk, ext == "pls" ? pls : m3u, "666"), tag + ext + " fixture is served")) continue;
+        struct stat before{}, after{};
+        ::stat(disk.c_str(), &before);
+        auto original = readPlaylistFile(uri).entries;
+        if (!check(original.size() == 3 && original.front().path == t.base + "/Music/01 track.mp3",
+                   tag + ext + " reads relative paths from the share")) continue;
+        std::swap(original[0], original[1]);
+        original.pop_back();
+        // A local absolute track must remain local when the playlist itself lives on the share.
+        original.push_back({"/media/local song.mp3", "Local track", "12"});
+        const auto result = store.saveFile(uri, original);
+        ::stat(disk.c_str(), &after);
+        check(result == SaveResult::Saved && readPlaylistFile(uri).entries == original,
+              tag + ext + " writes back in row order with duplicate metadata and a local track", std::to_string(static_cast<int>(result)));
+        const std::string written = readFile(disk);
+        check(before.st_ino != after.st_ino && !leftoverTemp(directory) &&
+                  written.rfind(ext == "pls" ? "[playlist]" : "#EXTM3U", 0) == 0 &&
+                  contains(written, "../Music/01 track.mp3") && contains(written, "file:///media/local%20song.mp3"),
+              tag + ext + " publishes a complete replacement with portable relative paths and cleans the temporary file");
+    }
+
+    const fs::path readOnly = directory / "Read Only";
+    const bool protectedFixture = runAsRoot({"mkdir", "-p", readOnly.string()}) &&
+        stageFile(readOnly / "Mix.m3u8", m3u, "444") && runAsRoot({"chmod", "555", readOnly.string()});
+    if (check(protectedFixture, tag + "create a playlist in a read-only location")) {
+        const auto result = store.saveFile(base + "Read Only/Mix.m3u8", {{t.base + "/Music/03 track.ogg", {}, {}}});
+        // mod_dav_fs returns HTTP 500 for a file-system permission denial.
+        const bool refused = result == SaveResult::ReadOnly || (t.proto == "dav" && result == SaveResult::WriteFailed);
+        check(refused && readFile(readOnly / "Mix.m3u8") == m3u && !leftoverTemp(readOnly),
+              tag + "read-only playlist stays intact", std::to_string(static_cast<int>(result)));
+    }
+
+    if (t.proto != "dav") {
+        const fs::path restricted = directory / "No Rename";
+        const bool fixture = runAsRoot({"mkdir", "-p", restricted.string()}) &&
+            stageFile(restricted / "Mix.m3u8", m3u, "666") && runAsRoot({"chmod", "555", restricted.string()});
+        if (check(fixture, tag + "create a writable playlist in a directory that rejects temporary files")) {
+            const std::string uri = base + "No Rename/Mix.m3u8";
+            const std::vector<PlaylistEntry> shorter = {{t.base + "/Music/03 track.ogg", {}, {}}};
+            const auto result = store.saveFile(uri, shorter);
+            check(result == SaveResult::Saved && readPlaylistFile(uri).entries == shorter && !leftoverTemp(restricted),
+                  tag + "in-place overwrite truncates old rows when the share disallows a replacement",
+                  std::to_string(static_cast<int>(result)));
+        }
+    }
+
+    const std::string linked = base + "Mix.m3u8";
+    const bool added = store.editLink(linked, false) == PlaylistStore::LinkResult::Updated;
+    auto available = [&](bool expected) {
+        const auto library = store.library();
+        return std::any_of(library.begin(), library.end(), [&](const auto& entry) {
+            return entry.path == linked && entry.linked && entry.available == expected;
+        });
+    };
+    check(added && available(true), tag + "external share link is listed as available");
+    check(runAsRoot({"rm", (directory / "Mix.m3u8").string()}) && available(false),
+          tag + "a missing share playlist stays listed as unavailable");
+    store.editLink(linked, true);
+    runAsRoot({"rm", "-rf", directory.string()});
+}
+
 const char* writeName(OrientationWrite w) {
     switch (w) {
         case OrientationWrite::Written: return "written";
@@ -4520,12 +4605,14 @@ struct FakeDav {
     int getStatus = 200;
     int putStatus = 204;          // the answer to a PUT whose preconditions hold
     bool changeBeforePut = false;  // the file changes between the GET and the PUT
+    bool allowTemporary = false;
     int port = 0;
     int lfd = -1;
     std::atomic<bool> stop{false};
     std::atomic<int> gets{0}, puts{0};
     std::mutex mu;
     std::string putIfMatch, putIfUnmodified, putBody;  // what the last PUT carried
+    std::string temporaryBody;
     std::vector<int> fds;
     std::vector<std::thread> threads;
     std::thread acceptor;
@@ -4595,6 +4682,8 @@ struct FakeDav {
             }
             const std::string head = req.substr(0, end + 2);  // (keeps the last line's CRLF for headerOf)
             const std::string method = head.substr(0, head.find(' '));
+            const auto targetStart = method.size() + 1;
+            const bool temporary = contains(head.substr(targetStart, head.find(' ', targetStart) - targetStart), ".pvtmp");
             const long long clen = std::atoll(headerOf("\r\n" + head, "content-length").c_str());
             if (req.size() < end + 4 + static_cast<std::size_t>(clen)) {
                 pollfd p{fd, POLLIN, 0};
@@ -4617,6 +4706,12 @@ struct FakeDav {
                     if (method == "GET") ++gets;
                     if (getStatus != 200) out = reply(getStatus, "", "", false);
                     else out = reply(200, meta, body, method == "GET");
+                } else if (method == "PUT" && temporary && allowTemporary) {
+                    temporaryBody = payload;
+                    out = reply(201, "", "", false);
+                } else if (method == "DELETE" && temporary && allowTemporary) {
+                    temporaryBody.clear();
+                    out = reply(204, "", "", false);
                 } else if (method == "PUT") {
                     ++puts;
                     putIfMatch = headerOf(full, "if-match");
@@ -4653,6 +4748,20 @@ struct FakeDav {
         for (int fd : fds) ::close(fd);
     }
 };
+
+void playlistDavFallbackTest() {
+    FakeDav server;
+    server.body = "#EXTM3U\nold.mp3\n";
+    server.etag = "\"before\"";
+    server.allowTemporary = true;  // accepts the sibling upload but does not support MOVE
+    if (!check(server.start(), "playlist save/DAV fallback: start loopback server")) return;
+    const auto uri = server.uri("playlist.m3u8");
+    const auto result = PlaylistStore{}.saveFile(uri, {{server.uri("new.mp3"), "New row", "22"}});
+    std::lock_guard lock(server.mu);
+    check(result == PlaylistStore::SaveResult::Saved && server.temporaryBody.empty() &&
+              server.putIfMatch == "\"before\"" && server.body == "#EXTM3U\n#EXTINF:22,New row\nnew.mp3\n",
+          "playlist save/DAV fallback: rejected MOVE cleans the sibling and conditionally overwrites the original");
+}
 
 // The WebDAV writer's preconditions and answers, against a server that can be told to misbehave.
 void turnDavFakeTests() {
@@ -4927,6 +5036,8 @@ int main(int argc, char** argv) {
     });
     section("music", "music playlists and tags on shares", [&] {
         for (const char* id : four) musicTests(target(id));
+        for (const char* id : four) playlistWriteTests(target(id));
+        if (have("dav")) playlistDavFallbackTest();
     });
     section("movies", "Play Folder: movie folders on shares", [&] {
         for (const char* id : five) movieFolderTests(target(id));

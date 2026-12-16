@@ -570,20 +570,45 @@ private:
     SettingsMenu settings_;
     PlaybackMemory playbackMemory_;  // resume position + format override per file
     PlaylistStore playlistStore_;
-    std::future<std::vector<std::string>> playlistNames_;
+    std::future<std::vector<PlaylistStore::LibraryEntry>> playlistNames_;
+    struct PlaylistQueueTarget {
+        int slot = -1;
+        uint64_t generation = 0;
+    };
     struct PlaylistSave {
         PlaylistStore::SaveResult result;
         std::string sourcePath;
         std::vector<PlaylistEntry> entries;
+        PlaylistQueueTarget target;
+        bool newFile = false;
+        std::string sourceKey;
     };
     std::future<PlaylistSave> playlistSave_;
     struct LinkedPlaylist {
         std::string path;
         std::string name;
+        std::string sourceKey;
         std::vector<PlaylistEntry> savedEntries;
         std::optional<uint64_t> checkedRevision;
         bool edited = false;
     };
+    struct PlaylistSaveFallback {
+        PlaylistQueueTarget target;
+        std::string message;
+        std::vector<PlaylistEntry> entries;
+    };
+    std::optional<PlaylistSaveFallback> playlistSaveFallback_;
+    enum class PlaylistLibraryAction { AddLink, RemoveLink, RenameFile, DeleteFile, PruneLinks };
+    struct PlaylistLibraryChange {
+        PlaylistLibraryAction action;
+        PlaylistStore::LinkResult result;
+        std::string path;
+        std::string newPath;
+        std::string newKey;
+    };
+    std::future<PlaylistLibraryChange> playlistLibraryChange_;
+    std::vector<std::string> pathsToPruneFromPlaylistLinks_;
+    bool prunePlaylistLinks_ = false;
     std::chrono::steady_clock::time_point lastPlaybackRemember_{};
 
     // Multi-screen: one player per video slot (slot 0 = main screen, also used
@@ -595,6 +620,8 @@ private:
         std::vector<PlaylistEntry> entries;
         std::string error;
         std::string sourcePath;
+        std::string sourceKey;
+        bool publicSource = false;
     };
     struct ScreenState {
 #ifdef PIXELVR_HAVE_MEDIA
@@ -890,7 +917,14 @@ private:
     void startFolderPictures(const std::string& first, const std::vector<std::string>& list);  // the slideshow (asks the screen)
     void startFolderMusic(const std::vector<std::string>& tracks, const std::string& start = std::string());
     void openPlaylistPicker(const std::vector<std::string>& tracks);
-    void saveQueueAsPlaylist(std::string name, std::vector<std::string> tracks, bool append);
+    void choosePlaylistPicker(int chosen, const XrInputState& in);
+    void choosePlaylistSaveFallback(bool saveAsNew, const XrInputState& in);
+    bool canStartPlaylistSave();
+    bool playlistQueueStillOpen(PlaylistQueueTarget target) const;
+    void openSavePlaylistAsNew(PlaylistQueueTarget target, const XrInputState& in);
+    void savePlaylistAsNew(std::string name, std::vector<PlaylistEntry> entries, PlaylistQueueTarget target);
+    void appendToLibraryPlaylist(PlaylistStore::LibraryEntry item, const std::vector<std::string>& tracks);
+    void changePlaylistLibrary(PlaylistLibraryAction action, std::string path, std::string newName = {});
     void saveLinkedPlaylist(int slot, const std::shared_ptr<LinkedPlaylist>& link,
                             const std::vector<std::string>& append = {});
     void pollPlaylistOperations();
@@ -1055,6 +1089,7 @@ private:
     float movingDistance_ = 3.0f;
     std::string pendingPlayPath_;  // file waiting for the "play where?" choice
     std::vector<std::string> pendingPlaylistTracks_;
+    std::vector<PlaylistStore::LibraryEntry> pendingPlaylistItems_;
     std::shared_ptr<LinkedPlaylist> pendingThisPlaylist_;
     int pendingThisPlaylistSlot_ = -1;
 

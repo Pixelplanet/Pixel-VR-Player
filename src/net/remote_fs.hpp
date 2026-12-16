@@ -65,6 +65,8 @@ struct RemoteUri {
     std::string path;      // starts with '/'
 };
 bool parseRemoteUri(const std::string& uri, RemoteUri& out);
+std::string urlDecode(const std::string& in);
+std::string urlEncodePath(const std::string& in);
 // "sftp://host:22/a/b" -> "sftp://host:22/a" ("" above the server root)
 std::string remoteParent(const std::string& uri);
 

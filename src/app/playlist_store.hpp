@@ -24,14 +24,36 @@ ParsedPlaylist readPlaylistFile(const std::string& path, const std::function<boo
                                 std::string* error = nullptr);
 std::string safePlaylistName(const std::string& name);
 bool playlistContainsVaultPath(const std::vector<std::string>& tracks);
+// A lexical key for comparing playlist source paths on the frame thread.
+std::string playlistPathKey(const std::string& path);
+// Worker-side source identity also resolves local symlinks.
+std::string playlistSourceKey(const std::string& path);
 
 class PlaylistStore {
 public:
-    enum class SaveResult { Saved, Appended, NameOrTracksRequired, AlreadyExists, ReadFailed, InvalidTracks, WriteFailed };
+    enum class SaveResult {
+        Saved, Appended, NameOrTracksRequired, AlreadyExists, ReadFailed, InvalidTracks,
+        ReadOnly, ShareUnavailable, RecoveryNeeded, WriteFailed
+    };
+    enum class LinkResult { Updated, AlreadyAdded, InvalidPath, WriteFailed };
+    struct LibraryEntry {
+        std::string path;
+        std::string name;
+        bool linked = false;
+        bool available = true;
+        std::string sourceKey;
+    };
 
     explicit PlaylistStore(std::string root = {});
     const std::string& root() const { return root_; }
     std::vector<std::string> names() const;
+    // Both operations perform disk or share I/O. Call from a worker.
+    std::vector<LibraryEntry> library(bool checkAvailability = true,
+                                      const std::function<bool()>& cancelled = {}) const;
+    LinkResult editLink(const std::string& path, bool remove) const;
+    LinkResult pruneLinks(const std::vector<std::string>& movedToPrivate) const;
+    std::string renamePlayerFile(const std::string& path, const std::string& newName) const;
+    bool deletePlayerFile(const std::string& path) const;
     // One-time import from the pre-MU1 config directory. Runs with the caller's
     // worker-side library scan, never from the XR frame loop.
     void migrateLegacy() const;
@@ -40,9 +62,11 @@ public:
     // existing rows in place and adds each new path at most once. Its name
     // comes from names(), which returns the exact on-disk stem.
     SaveResult save(const std::string& name, const std::vector<std::string>& tracks, bool append = false) const;
-    // Replace an opened playlist in its original format. Remote paths are
-    // deliberately rejected until their protocol exposes an atomic writer.
+    SaveResult saveNew(const std::string& name, const std::vector<PlaylistEntry>& entries) const;
+    // Replace an opened local or share playlist in its original format.
     SaveResult saveFile(const std::string& path, const std::vector<PlaylistEntry>& entries) const;
+    SaveResult appendFile(const std::string& path, const std::vector<std::string>& tracks,
+                          std::vector<PlaylistEntry>* saved = nullptr) const;
     ParsedPlaylist load(const std::string& name) const;
     bool remove(const std::string& name) const;
     bool rename(const std::string& oldName, const std::string& newName) const;

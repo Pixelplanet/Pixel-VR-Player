@@ -4586,7 +4586,8 @@ void VulkanRenderer::updatePointer() {
                 const MusicViewLayout ml = musicAdaptive_[screenHitSlot].valid
                                                ? musicLayouts_[screenHitSlot]
                                                : computeMusicViewLayout(std::clamp(uiTextScale_, 0.85f, 1.75f));
-                musicHoverId_ = hitTestMusicView(ml, mx, my, mv.first, static_cast<int>(mv.rows.size()));
+                musicHoverId_ = hitTestMusicView(ml, mx, my, mv.first, static_cast<int>(mv.rows.size()),
+                                                 !mv.playlistName.empty());
             }
             return true;
         };
@@ -8229,16 +8230,22 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                     const float* dim = textSecondaryCol;
                     const int rows =
                         ml.showQueuePanel ? std::min<int>(ml.visibleRows, static_cast<int>(mv.rows.size())) : 0;
-                    const float saveCx = ml.panelCx + ml.panelHw - 0.105f;
-                    const float saveCy = ml.headerY;
-                    const bool saveHov = hovHere && hov == kMusicHitSavePlaylist;
+                    const bool linked = !mv.playlistName.empty();
+                    const float newCx = ml.saveNewLeft() + 0.5f * ml.saveNewWidth();
+                    const float saveCx = ml.saveLeft() + 0.5f * ml.saveWidth();
                     if (ml.showQueuePanel) {
                         drawUiElement(mvpUi, ml.panelCx, ml.panelCy, ml.panelHw, ml.panelHh,
                                       UiShape::RoundedBox, panelBg, 0.05f, 0.004f, kGlassRimFaint);
-                        const float saveFill[4] = {themeAccentCol[0], themeAccentCol[1], themeAccentCol[2], saveHov ? 0.36f : 0.18f};
-                        drawUiElement(mvpUi, saveCx, saveCy, 0.072f, 0.033f, UiShape::RoundedBox, saveFill,
-                                      0.28f, saveHov ? 0.012f : 0.004f,
-                                      saveHov ? themeAccentCol : kGlassRimFaint);
+                        auto drawSaveButton = [&](float cx, float width, int hit) {
+                            const bool hovered = hovHere && hov == hit;
+                            const float fill[4] = {themeAccentCol[0], themeAccentCol[1], themeAccentCol[2],
+                                                   hovered ? 0.36f : 0.18f};
+                            drawUiElement(mvpUi, cx, ml.headerY, 0.5f * width, ml.saveHalfHeight(),
+                                          UiShape::RoundedBox, fill, 0.28f, hovered ? 0.012f : 0.004f,
+                                          hovered ? themeAccentCol : kGlassRimFaint);
+                        };
+                        if (linked) drawSaveButton(saveCx, ml.saveWidth(), kMusicHitSavePlaylist);
+                        drawSaveButton(newCx, ml.saveNewWidth(), kMusicHitSaveNewPlaylist);
                         for (int i = 0; i < rows; ++i) {
                             float rcx = 0.0f, rcy = 0.0f, rhw = 0.0f, rhh = 0.0f;
                             if (!ml.rowRect(i, rcx, rcy, rhw, rhh)) continue;
@@ -8286,10 +8293,12 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                     curTextBend = screenBend[slot];
                     const float lh = fontAtlas_.lineHeight > 0.0f ? fontAtlas_.lineHeight : 1.0f;
                     const float queueHeaderLeft = ml.panelCx - ml.panelHw + 0.06f;
-                    const float queueInfoRight = saveCx - 0.09f;
+                    const float queueInfoRight = (linked ? ml.saveLeft() : ml.saveNewLeft()) - 0.035f;
                     const std::string queueInfo = mv.playlistEdited ? "Edited  ·  " + mv.queueInfo : mv.queueInfo;
-                    const float queueInfoScale = ml.headerInfoH / lh;
-                    const float queueInfoMax = queueInfoRight - queueHeaderLeft - ml.headerTitleMaxW - 0.04f;
+                    const float headerScale = ml.headerInfoH / lh;
+                    const float queueInfoMax = std::max(0.20f, queueInfoRight - queueHeaderLeft - 0.36f);
+                    const float editedWidth = mv.playlistEdited ? measureString(headerScale, "Edited...") : 0.0f;
+                    const float queueInfoScale = headerScale * (editedWidth > queueInfoMax ? queueInfoMax / editedWidth : 1.0f);
                     const float queueInfoWidth = std::min(queueInfoMax, measureString(queueInfoScale, queueInfo));
                     bool drewWrappedTitle = false;
                     withHeadingFont([&] {
@@ -8329,7 +8338,14 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                             const float titleWidth = queueInfoRight - queueInfoWidth - queueHeaderLeft - 0.04f;
                             drawFit(queueHeaderLeft, ml.headerY, titleWidth, ml.headerTitleH / lh,
                                     themeTextCol, mv.playlistName.empty() ? "Queue" : mv.playlistName);
-                            drawFitCentered(saveCx, saveCy, 0.13f, ml.headerTitleH / lh, themeTextCol, "Save");
+                            auto drawSaveLabel = [&](float cx, float width, const std::string& label) {
+                                const float available = width - 0.04f;
+                                const float measured = measureString(headerScale, label);
+                                const float scale = headerScale * std::min(1.0f, available / std::max(0.01f, measured));
+                                drawFitCentered(cx, ml.headerY, available, scale, themeTextCol, label);
+                            };
+                            if (linked) drawSaveLabel(saveCx, ml.saveWidth(), "Save");
+                            drawSaveLabel(newCx, ml.saveNewWidth(), "Save as new...");
                         }
                     });
                     if (!mv.artist.empty()) {

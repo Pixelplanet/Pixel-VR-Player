@@ -55,7 +55,9 @@ const char* const kRemoteForbidden = "forbidden";
     return 443;
 }
 
-[[maybe_unused]] std::string urlDecode(const std::string& in) {
+}  // namespace
+
+std::string urlDecode(const std::string& in) {
     std::string out;
     for (size_t i = 0; i < in.size(); ++i) {
         if (in[i] == '%' && i + 2 < in.size() && std::isxdigit(static_cast<unsigned char>(in[i + 1])) &&
@@ -69,7 +71,7 @@ const char* const kRemoteForbidden = "forbidden";
     return out;
 }
 
-[[maybe_unused]] std::string urlEncodePath(const std::string& in) {
+std::string urlEncodePath(const std::string& in) {
     std::string out;
     for (const unsigned char c : in) {
         if (std::isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~' || c == '/') {
@@ -82,6 +84,8 @@ const char* const kRemoteForbidden = "forbidden";
     }
     return out;
 }
+
+namespace {
 
 SmbShare credentialsFor(const RemoteUri& u) {
     SmbShare s;
