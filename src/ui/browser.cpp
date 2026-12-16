@@ -24,8 +24,6 @@
 #include <mutex>
 #include <map>
 #include <set>
-
-#ifdef PIXELVR_HAVE_SMB
 #include <fcntl.h>
 #include <signal.h>
 #include <spawn.h>
@@ -33,9 +31,10 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-#include <libsmbclient.h>
-
 #include "util/spawn.hpp"
+
+#ifdef PIXELVR_HAVE_SMB
+#include <libsmbclient.h>
 
 extern char** environ;
 #endif

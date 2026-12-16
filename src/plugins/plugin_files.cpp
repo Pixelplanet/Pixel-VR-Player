@@ -8,6 +8,7 @@
 #include <cctype>
 #include <filesystem>
 #include <unistd.h>
+#include <fcntl.h>
 #include <fnmatch.h>
 #include <fstream>
 #include <iterator>
@@ -18,7 +19,6 @@
 
 #include <cerrno>
 #include <cstring>
-#include <fcntl.h>
 #include <libsmbclient.h>
 #endif
 
