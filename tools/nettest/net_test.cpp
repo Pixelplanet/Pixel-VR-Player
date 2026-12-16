@@ -4044,6 +4044,37 @@ void musicTests(const Target& t) {
               tag + "MusicQueue probes all 3 share tracks in background");
     }
     {
+        // Stage 3 adds queue rows while playback may own the network share. The detached add worker must
+        // wait and retry after playback releases it, and one result must tag duplicate live rows too.
+        struct StreamGuard {
+            bool open = true;
+            StreamGuard() {
+                netplay::streamOpened();
+                netplay::waitBegin();
+            }
+            void close() {
+                if (!open) return;
+                netplay::waitEnd();
+                netplay::streamClosed();
+                open = false;
+            }
+            ~StreamGuard() { close(); }
+        } guard;
+        AudioTags currentTags;
+        currentTags.title = "Track One";
+        MusicQueue q;
+        q.set({e1->path}, 0, &currentTags);
+        q.addTracks({e2->path, e2->path});
+        nap(300);
+        const bool waited = !q.track(1).probed && !q.track(2).probed;
+        guard.close();
+        const auto t0 = Clock::now();
+        while (since(t0) < 10.0 && (!q.track(1).probed || !q.track(2).probed)) nap(20);
+        check(waited && q.track(1).title == "Track Two" && q.track(2).title == "Track Two" &&
+                  q.track(1).probed && q.track(2).probed,
+              tag + "added queue rows retry a busy share probe and tag duplicate paths");
+    }
+    {
         netplay::streamOpened();
         netplay::waitBegin();
         AudioTags skipped;

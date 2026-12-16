@@ -504,6 +504,12 @@ static void testBrowserMusicVisibility(const std::string& home) {
     check(musicDone && b.currentLocation() == home + "/Music" && b.activeFilter() == 2 && sawDemo,
           "Browser::openMusic opens ~/Music with activeFilter == 2 and lists tracks");
 
+    const std::string playlists = home + "/.config/pixelvr/playlists";
+    b.openPlaylists(playlists);
+    const bool playlistsDone = pumpScan();
+    check(playlistsDone && b.currentLocation() == playlists && b.activeFilter() == 3,
+          "Browser::openPlaylists selects the Playlists quick location");
+
     b.openVideos();
     pumpScan();
     check(b.activeFilter() == 1, "Browser::openVideos keeps activeFilter == 1");
@@ -1158,6 +1164,9 @@ static void testSettingsRoundTrip(const std::string& home) {
 
 static void testPlaylistStage3(const std::string& home) {
     std::printf("== Playlist parsing, storage, and queue edits\n");
+    check(isPlaylistFile("mix.m3u") && isPlaylistFile("mix.m3u8") && isPlaylistFile("mix.pls") &&
+              isPlayableFile("mix.m3u") && isVideoFile("hls.m3u8"),
+          "M3U and PLS are browser-playable playlists while M3U8 remains video-capable for HLS");
     const auto m3u = parsePlaylist("#EXTM3U\r\n#EXTINF:42,Artist – Tïtle\r\n01.mp3\r\nhttps://host/share/a.flac\r\n", "/music/album");
     check(m3u.ok && m3u.entries.size()==2 && m3u.entries[0].path=="/music/album/01.mp3" && m3u.entries[0].title=="Artist – Tïtle" && m3u.entries[1].path=="https://host/share/a.flac", "M3U parses EXTINF, CRLF, UTF-8, and relative paths");
     const std::string bom="\xef\xbb\xbf#EXTM3U\nsub/song.mp3\n";
@@ -1188,6 +1197,10 @@ static void testPlaylistStage3(const std::string& home) {
     check(store.save("Existing", {"/music/existing.mp3"}) && !store.rename("Test Mix", "Existing") && store.load("Test Mix").ok,
           "playlist rename refuses to replace an existing playlist");
     check(store.rename("Test Mix","Renamed") && store.names().size()==2 && store.remove("Renamed"), "playlist rename, list, delete");
+    const std::string inputPlaylist = home + "/remote-like.m3u";
+    { std::ofstream out(inputPlaylist); out << "#EXTM3U\n01.mp3\n02.flac\n"; }
+    const ParsedPlaylist readBack = readPlaylistFile(inputPlaylist);
+    check(readBack.ok && readBack.entries.size() == 2, "playlist file reader parses local playlist contents");
 
     MusicQueue q; q.set({"a.mp3","b.mp3","c.mp3","d.mp3"},1); q.setShuffle(false);
     check(q.moveTrack(2,-1) && q.track(1).path=="c.mp3" && q.current()==2, "move up preserves current track identity with shuffle off");
@@ -1204,6 +1217,28 @@ static void testPlaylistStage3(const std::string& home) {
     MusicQueue moved; moved.set({"a", "b", "c"}, 0); moved.setShuffle(false);
     check(moved.moveTrack(2, -1) && moved.track(moved.next(false)).path == "c",
           "moving a row changes unshuffled next-track order");
+    MusicQueue duplicates; duplicates.set({"same.mp3", "same.mp3", "other.mp3"}, 0);
+    AudioTags dupTags; dupTags.title = "Shared tag"; dupTags.artist = "Artist"; dupTags.duration = 17.0;
+    duplicates.updateTrackTags(0, "same.mp3", dupTags);
+    check(duplicates.track(0).probed && duplicates.track(1).probed && duplicates.track(1).title == "Shared tag",
+          "tag updates reach every matching duplicate queue row");
+    MusicQueue removePlaying; removePlaying.set({"a", "b", "c"}, 1); removePlaying.setShuffle(false);
+    check(removePlaying.removeTrack(1) && removePlaying.track(removePlaying.current()).path == "c",
+          "removing the current queue row selects the next row");
+    const MusicViewLayout editLayout = computeMusicViewLayout(1.0f);
+    float rowCx = 0.0f, rowCy = 0.0f, rowHw = 0.0f, rowHh = 0.0f;
+    editLayout.rowRect(0, rowCx, rowCy, rowHw, rowHh);
+    int decodedRow = -1, decodedAction = -1;
+    check(hitTestMusicView(editLayout, rowCx + rowHw - 0.235f, rowCy, 0, 3) == musicQueueEditHit(0, 0) &&
+              decodeMusicQueueEditHit(musicQueueEditHit(4, 2), decodedRow, decodedAction) && decodedRow == 4 && decodedAction == 2,
+          "music queue row edit controls hit-test and decode to stable row/action ids");
+    check(hitTestMusicView(editLayout, editLayout.panelCx + editLayout.panelHw - 0.105f, editLayout.headerY, 0, 3) ==
+              kMusicHitSavePlaylist,
+          "music queue header Save target hit-tests");
+    MusicViewAdaptiveState compactPrev; compactPrev.valid = true; compactPrev.mode = MusicViewMode::CoverOnly;
+    const MusicViewLayout coverOnly = computeMusicViewLayout(0.55f, 4.0f, 1.0f, &compactPrev);
+    check(hitTestMusicView(coverOnly, rowCx + rowHw - 0.235f, rowCy, 0, 3) == kMusicHitNone,
+          "music row controls stay hidden when the adaptive layout hides the queue");
     (void)next;
 }
 
