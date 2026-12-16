@@ -340,7 +340,7 @@ inline const Depth3DSliderSpec& depth3dSliderSpec(int idx) {
     static constexpr Depth3DSliderSpec kSpecs[kDepth3DSliderCount] = {
         {Depth3DSliderId::Strength, "Depth", "How strong the 3D effect looks overall.", kDepth3DStrengthVals, kDepth3DStrengthNames,
          kDepth3DStrengthCount, kDepth3DDefaultStrength},
-        {Depth3DSliderId::ScreenPlane, "Screen distance", "Lower lets more of the picture come out toward you.", kDepth3DZeroPlaneVals, kDepth3DZeroPlaneNames,
+        {Depth3DSliderId::ScreenPlane, "Screen distance", "Higher percentages bring more of the picture in front.", kDepth3DZeroPlaneVals, kDepth3DZeroPlaneNames,
          kDepth3DZeroPlaneCount, kDepth3DDefaultZeroPlane},
         {Depth3DSliderId::PopOutLimit, "Pop-out limit", "How far things may come out; lower it if your eyes feel strained.", kDepth3DNearCapVals, kDepth3DNearCapNames,
          kDepth3DNearCapCount, kDepth3DDefaultMaxNearUv},

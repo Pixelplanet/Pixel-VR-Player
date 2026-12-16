@@ -82,7 +82,7 @@ press **Y (Options)** on a Settings row to reset that slider, or choose **Reset
 | Slider | Range | Default | Explanation |
 | --- | --- | --- | --- |
 | **Depth** | `0.00` .. `2.00` | **`0.30`** | How strong the 3D effect looks overall. |
-| **Screen distance** | `10% front` .. `70% front` | **`35% front`** | Lower lets more of the picture come out toward you. |
+| **Screen distance** | `10% front` .. `70% front` | **`35% front`** | Higher percentages bring more of the picture in front. |
 | **Pop-out limit** | `0.00%` .. `1.00%` / eye | **`0.15%`** / eye | How far things may come out; lower it if your eyes feel strained. |
 | **Background depth** | `0.05%` .. `1.00%` / eye | **`0.40%`** / eye | How far the background sits behind the screen. |
 | **Smoothness** | `Off` .. `Max` | **`Smooth`** | Higher calms flicker but reacts slower to cuts. |

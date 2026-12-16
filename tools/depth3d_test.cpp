@@ -141,19 +141,24 @@ static bool selfTestDisparityAndFade() {
         return false;
     }
 
-    // 2. Screen plane slider: lower zeroPlane (= more % front) => more pop-out, less background.
+    // 2. Increasing the displayed percentage brings more of the depth range in front.
+    const int plane = static_cast<int>(Depth3DSliderId::ScreenPlane);
+    const Depth3DSliderSpec& spec = depth3dSliderSpec(plane);
     float prevNear = -1.0f, prevFarMag = 1e9f;
-    for (float zp : {0.90f, 0.85f, 0.75f, 0.65f, 0.55f, 0.50f, 0.40f, 0.30f}) {
+    int prevFrontPercent = 0;
+    for (int step = 0; step < spec.count; ++step) {
         Depth3DParams p = defP;
-        p.zeroPlane = zp;
+        depth3dSliderSetValue(p, plane, spec.values[step]);
         p.maxNearUv = 0.01f;
         p.maxFarUv = 0.01f;
+        const int frontPercent = std::atoi(depth3dSliderFormatValue(p, plane).c_str());
         const float n = depth3dEvalDisparityUv(1.0f, p);
         const float fMag = std::fabs(depth3dEvalDisparityUv(0.0f, p));
-        if (!(n > prevNear && fMag < prevFarMag)) {
-            std::fprintf(stderr, "self-test FAILED (screen plane monotonic at zp=%.2f)\n", zp);
+        if (!(frontPercent > prevFrontPercent && n > prevNear && fMag < prevFarMag)) {
+            std::fprintf(stderr, "self-test FAILED (screen distance direction at step %d)\n", step);
             return false;
         }
+        prevFrontPercent = frontPercent;
         prevNear = n;
         prevFarMag = fMag;
     }
@@ -1162,12 +1167,13 @@ static bool selfTestTuningPanel() {
         }
         bool rowSynced = false;
         for (const auto& r : m.rows()) {
-            if (r.action == SettingsMenu::Action::CycleDepth3DPlane && r.stepIdx == 6 && r.value == "60% front") {
+            if (r.action == SettingsMenu::Action::CycleDepth3DPlane && r.stepIdx == 6 && r.value == "60% front" &&
+                r.note == "Higher percentages bring more of the picture in front.") {
                 rowSynced = true;
             }
         }
         if (!rowSynced) {
-            std::fprintf(stderr, "self-test FAILED (Settings row out of sync with dock 3D settings panel)\n");
+            std::fprintf(stderr, "self-test FAILED (Settings screen distance value or guidance)\n");
             ok = false;
         }
         {
