@@ -1175,7 +1175,10 @@ static void testPlaylistStage3(const std::string& home) {
               isPlayableFile("mix.m3u") && isVideoFile("hls.m3u8"),
           "M3U and PLS are browser-playable playlists while M3U8 remains video-capable for HLS");
     const auto m3u = parsePlaylist("#EXTM3U\r\n#EXTINF:42,Artist – Tïtle\r\n01.mp3\r\nhttps://host/share/a.flac\r\n", "/music/album");
-    check(m3u.ok && m3u.entries.size()==2 && m3u.entries[0].path=="/music/album/01.mp3" && m3u.entries[0].title=="Artist – Tïtle" && m3u.entries[1].path=="https://host/share/a.flac", "M3U parses EXTINF, CRLF, UTF-8, and relative paths");
+    check(m3u.ok && m3u.entries.size() == 2 &&
+              m3u.entries[0] == PlaylistEntry{"/music/album/01.mp3", "Artist – Tïtle", "42"} &&
+              m3u.entries[1].path == "https://host/share/a.flac",
+          "M3U parses EXTINF titles and lengths along with CRLF, UTF-8, and relative paths");
     const std::string bom="\xef\xbb\xbf#EXTM3U\nsub/song.mp3\n";
     check(parsePlaylist(bom,"smb://nas/share/list/").entries[0].path=="smb://nas/share/list/sub/song.mp3", "BOM and share-relative M3U entries resolve against playlist directory URI");
     check(parsePlaylist("../song.mp3\n", "smb://nas/share/album").entries[0].path=="smb://nas/share/song.mp3" &&
@@ -1183,8 +1186,11 @@ static void testPlaylistStage3(const std::string& home) {
               parsePlaylist("/music/song.mp3\n", "dav://nas/share/album/").entries[0].path=="dav://nas/music/song.mp3",
           "directory URI bases resolve SMB, SFTP, and WebDAV references with parent segments normalized");
     check(parsePlaylist("#EXTM3U\n#EXT-X-TARGETDURATION:10\n", "/tmp").hls, "HLS EXT-X manifest detected");
-    const auto pls=parsePlaylist("[playlist]\r\nFile2=two.mp3\r\nTitle2=Second\r\nFile1=one.mp3\r\n", "/music");
-    check(pls.ok && pls.entries.size()==2 && pls.entries[0].path=="/music/one.mp3" && pls.entries[1].title=="Second", "PLS entries sorted numerically and relative paths resolved");
+    const auto pls = parsePlaylist(
+        "[playlist]\r\nFile2=two.mp3\r\nTitle2=Second\r\nLength2=18\r\nFile1=one.mp3\r\n", "/music");
+    check(pls.ok && pls.entries == std::vector<PlaylistEntry>{
+              {"/music/one.mp3", {}, {}}, {"/music/two.mp3", "Second", "18"}},
+          "PLS resolves paths and attaches titles and lengths by numeric entry index");
     const auto mixedPls = parsePlaylist(
         "\xef\xbb\xbf[Playlist]\r\nfile10 = Ten.MP3\r\ntItLe10=Über den Wolken\r\n"
         "FILE2=Two.mp3\r\nfile2extra=ignored.mp3\r\nfile3=  \r\n[Other]\r\nFile1=ignored.mp3\r\n",
@@ -1243,7 +1249,8 @@ static void testPlaylistStage3(const std::string& home) {
     check(store.save(exactStem, {"relative.mp3"}, true) == SaveResult::Appended,
           "append uses the exact picker stem even when it ends in a playlist extension");
     const auto appended = readPlaylistFile(exactPath);
-    check(appended.entries.size() == 2 && appended.entries[0].title == "Original title" &&
+    check(appended.entries.size() == 2 &&
+              appended.entries[0] == PlaylistEntry{"/music/a.mp3", "Original title", "42"} &&
               appended.entries[1].path == fs::absolute("relative.mp3").string() &&
               fs::status(exactPath).permissions() == privateMode && store.load("Existing").entries.size() == 1,
           "append preserves titles and permissions and resolves incoming relative playback paths");
@@ -1251,22 +1258,53 @@ static void testPlaylistStage3(const std::string& home) {
     { std::ofstream out(inputPlaylist); out << "#EXTM3U\n01.mp3\n02.flac\n"; }
     const ParsedPlaylist readBack = readPlaylistFile(inputPlaylist);
     check(readBack.ok && readBack.entries.size() == 2, "playlist file reader parses local playlist contents");
-    const std::string writeM3u = home + "/writeback.m3u";
-    const std::string writePls = home + "/writeback.pls";
-    { std::ofstream(writeM3u) << "#EXTM3U\nold.mp3\n"; std::ofstream(writePls) << "[playlist]\nFile1=old.mp3\n"; }
-    check(store.saveFile(writeM3u, {"/new/a.mp3", "/new/b.mp3"}) == SaveResult::Saved &&
-              store.saveFile(writePls, {"/new/c.mp3"}) == SaveResult::Saved &&
-              readPlaylistFile(writeM3u).entries.size() == 2 && readPlaylistFile(writePls).entries[0].path == "/new/c.mp3",
-          "linked save writes back in the opened M3U and PLS formats");
+    for (const std::string ext : {"m3u", "m3u8", "pls"}) {
+        const std::string file = home + "/writeback." + ext;
+        const bool isPls = ext == "pls";
+        const char* header = isPls ? "[playlist]" : "#EXTM3U";
+        std::ofstream(file) << (isPls
+            ? "[playlist]\nFile1=a.mp3\nTitle1=First\nLength1=41\nFile2=a.mp3\nTitle2=Second\nLength2=42\nFile3=drop.mp3\n"
+            : "#EXTM3U\n#EXTINF:41,First\na.mp3\n#EXTINF:42,Second\na.mp3\ndrop.mp3\n");
+        const auto initial = readPlaylistFile(file);
+        MusicQueue linked;
+        linked.setPlaylist(initial.entries);
+        linked.setShuffle(true);
+        AudioTags tags;
+        tags.title = "Tag title";
+        tags.duration = 100.0;
+        linked.updateTrackTags(0, home + "/a.mp3", tags);
+        check(linked.matchesPlaylist(initial.entries) && linked.moveTrack(0, 1) &&
+                  !linked.matchesPlaylist(initial.entries) && linked.current() == 1 && linked.removeTrack(2),
+              ext + " queue detects reordering duplicate rows and keeps tags out of the saved metadata");
+        const std::vector<PlaylistEntry> expected = {
+            {home + "/a.mp3", "Second", "42"}, {home + "/a.mp3", "First", "41"}
+        };
+        const auto saved = store.saveFile(file, linked.playlistEntries());
+        std::string firstLine;
+        std::getline(std::ifstream(file), firstLine);
+        check(saved == SaveResult::Saved && readPlaylistFile(file).entries == expected && firstLine == header,
+              ext + " linked save keeps the format and writes row order, titles and lengths with Shuffle on");
+        fs::permissions(file, fs::perms::owner_read);
+        check(store.saveFile(file, initial.entries) == SaveResult::WriteFailed &&
+                  readPlaylistFile(file).entries == expected,
+              ext + " linked save leaves a read-only file intact");
+    }
     const std::string defaultRoot = home + "/Music/Playlists";
-    fs::create_directories(home + "/.config/pixelvr/playlists");
-    { std::ofstream(home + "/.config/pixelvr/playlists/legacy.m3u8") << "#EXTM3U\n/old/song.mp3\n";
-      std::ofstream(defaultRoot + "/legacy.m3u8") << "#EXTM3U\n/new/song.mp3\n"; }
+    const std::string legacyRoot = home + "/.config/pixelvr/playlists";
+    fs::create_directories(legacyRoot);
+    const std::string legacyFile = legacyRoot + "/legacy.m3u8";
+    const std::string existingFile = defaultRoot + "/legacy.m3u8";
+    const std::string importedFile = defaultRoot + "/legacy (imported 1).m3u8";
+    std::ofstream(legacyFile) << "#EXTM3U\n#EXTINF:42,Legacy title\n../album/song.mp3\n../../../Music/sub/song.mp3\n";
+    std::ofstream(existingFile) << "#EXTM3U\n/new/song.mp3\n";
+    const auto legacyEntries = readPlaylistFile(legacyFile).entries;
     PlaylistStore defaultStore;
     const auto migratedNames = defaultStore.names();
-    check(fs::exists(defaultRoot + "/legacy.m3u8") && fs::exists(defaultRoot + "/legacy (imported 1).m3u8") &&
+    check(paths(readPlaylistFile(existingFile)) == std::vector<std::string>{"/new/song.mp3"} &&
+              readPlaylistFile(importedFile).entries == legacyEntries && !fs::exists(legacyFile) &&
               std::find(migratedNames.begin(), migratedNames.end(), "legacy (imported 1)") != migratedNames.end(),
-          "first-use playlist migration keeps the Music playlist on a name clash and imports the old file");
+          "playlist migration keeps the existing file and resolves imported relative entries against the old directory");
+    check(defaultStore.names() == migratedNames, "repeated scans do not import the moved playlist again");
 
     MusicQueue q; q.set({"a.mp3","b.mp3","c.mp3","d.mp3"},1); q.setShuffle(false);
     check(q.moveTrack(2,-1) && q.track(1).path=="c.mp3" && q.current()==2, "move up preserves current track identity with shuffle off");
@@ -1406,7 +1444,7 @@ struct MusicAppTest {
         fs::copy_file(a, c, fs::copy_options::overwrite_existing);
         {
             std::ofstream out(list);
-            out << "#EXTM3U\nmissing.mp3\na.wav\nb.wav\na.wav\nc.wav\n";
+            out << "#EXTM3U\nmissing.mp3\n#EXTINF:41,First A\na.wav\nb.wav\n#EXTINF:42,Second A\na.wav\nc.wav\n";
         }
         app.loadMedia(list, 0);
         if (!finishOpens() || !screen.open) {
@@ -1416,6 +1454,12 @@ struct MusicAppTest {
         check(screen.queue.size() == 5 && screen.queue.current() == 1 && screen.path == a.string() &&
                   screen.queue.track(0).path == home + "/missing.mp3",
               "skip a missing first track while keeping all playlist rows");
+        const auto& view = app.renderer_.musicViews_[0];
+        screen.queue.setShuffle(true);
+        app.updateMusicView(0);
+        check(view.playlistName == "playback" && !view.playlistEdited,
+              "the linked queue displays its playlist name and stays clean when Shuffle changes");
+        screen.queue.setShuffle(false);
         app.playQueueTrack(0, 3);
         check(finishOpens() && screen.open && screen.queue.current() == 3 &&
                   screen.queue.track(screen.queue.next(true)).path == c.string(),
@@ -1424,6 +1468,44 @@ struct MusicAppTest {
         const bool moved = screen.queue.moveTrack(3, -1);
         check(moved && finishOpens() && screen.open && screen.queue.current() == 2 && screen.path == a.string(),
               "moving the selected duplicate while it opens keeps its row current");
+
+        app.updateMusicView(0);
+        check(view.playlistEdited, "moving a playlist row marks the queue Edited");
+        const auto reordered = screen.queue.playlistEntries();
+        const std::vector<std::string> add = {home + "/new.wav"};
+        app.openPlaylistPicker(add);
+        check(pump(libraryTick, [&] { return !app.playlistNames_.valid(); }) &&
+                  app.actionMenu_.options.front() == "This playlist: playback",
+              "Add to Playlist shows the linked playlist first");
+        app.menuBack();
+
+        std::promise<App::PlaylistSave> pendingSave;
+        app.playlistSave_ = pendingSave.get_future();
+        app.saveLinkedPlaylist(0, screen.linkedPlaylist, add);
+        check(screen.queue.matchesPlaylist(reordered) && app.hubNotice_ == "A playlist save is still in progress",
+              "a second linked save leaves both the pending save and queue intact");
+        pendingSave.set_value({PlaylistStore::SaveResult::Appended, {}, {}});
+        check(pump(libraryTick, [&] { return !app.playlistSave_.valid(); }) && app.hubNotice_ == "Added tracks to playlist",
+              "the original pending save result is processed");
+
+        screen.queue.setShuffle(true);
+        app.saveLinkedPlaylist(0, screen.linkedPlaylist);
+        screen.queue.moveTrack(1, 1);
+        const bool saved = pump(libraryTick, [&] { return !app.playlistSave_.valid(); });
+        app.updateMusicView(0);
+        check(saved && readPlaylistFile(list).entries == reordered && view.playlistEdited,
+              "linked Save preserves row order and metadata, and a later edit stays marked after the write");
+        screen.queue.moveTrack(2, -1);
+        app.updateMusicView(0);
+        check(!view.playlistEdited, "undoing an edit restores the latest saved queue state");
+
+        app.saveLinkedPlaylist(0, screen.linkedPlaylist, add);
+        const bool appended = pump(libraryTick, [&] { return !app.playlistSave_.valid(); });
+        app.updateMusicView(0);
+        const auto withAppend = readPlaylistFile(list).entries;
+        check(appended && withAppend.size() == reordered.size() + 1 && withAppend.back().path == add.front() &&
+                  screen.queue.matchesPlaylist(withAppend) && !view.playlistEdited,
+              "adding to This playlist saves the new row and clears the Edited marker");
         app.closeMedia(0);
     }
 };

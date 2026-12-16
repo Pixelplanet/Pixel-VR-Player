@@ -14,6 +14,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <mutex>
 #include <system_error>
 #include <unordered_set>
 #include <cstdlib>
@@ -103,8 +104,75 @@ std::string storedPathFor(const std::string& playlist, const std::string& track)
     auto ti = target.begin(), mi = musicRoot.begin();
     for (; mi != musicRoot.end() && ti != target.end() && *mi == *ti; ++mi, ++ti) {}
     if (mi != musicRoot.end() || ti == target.end()) return track;
-    const fs::path relative = fs::relative(target, fs::path(playlist).parent_path(), ec);
-    return ec ? track : relative.generic_string();
+    const fs::path base = fs::path(playlist).parent_path();
+    const fs::path relative = fs::relative(target, base, ec);
+    if (ec || relative.empty()) return track;
+    // A symlink in the playlist directory can make a parent-relative path
+    // resolve differently for the parser and the file system.
+    const fs::path resolved = fs::weakly_canonical((base / relative).lexically_normal(), ec);
+    return ec || resolved != target ? track : relative.generic_string();
+}
+
+using SaveResult = PlaylistStore::SaveResult;
+
+bool validPlaylistField(const std::string& field) {
+    return field.find_first_of("\r\n\0", 0, 3) == std::string::npos;
+}
+
+SaveResult writePlaylist(const std::string& path, const std::vector<PlaylistEntry>& entries,
+                         bool replace, std::optional<mode_t> mode = {}) {
+    const bool pls = lowerAscii(fs::path(path).extension().string()) == ".pls";
+    std::string content = pls ? "[playlist]\n" : "#EXTM3U\n";
+    std::error_code ec;
+    for (size_t i = 0; i < entries.size(); ++i) {
+        const PlaylistEntry& entry = entries[i];
+        if (entry.path.empty() || !validPlaylistField(entry.path) ||
+            !validPlaylistField(entry.title) || (entry.length && !validPlaylistField(*entry.length))) {
+            return SaveResult::InvalidTracks;
+        }
+        const std::string track = absoluteEntry(entry.path) ? entry.path : fs::absolute(entry.path, ec).string();
+        if (ec || isPrivatePlaylistPath(track) || hasCredentials(track)) return SaveResult::InvalidTracks;
+        if (pls) {
+            const std::string number = std::to_string(i + 1);
+            content += "File" + number + "=" + track + "\n";
+            if (!entry.title.empty()) content += "Title" + number + "=" + entry.title + "\n";
+            if (entry.length) content += "Length" + number + "=" + *entry.length + "\n";
+        } else {
+            if (entry.length || !entry.title.empty())
+                content += "#EXTINF:" + entry.length.value_or("-1") + "," + entry.title + "\n";
+            const std::string stored = storedPathFor(path, track);
+            if (stored.front() == '#') content += "./";
+            content += stored + "\n";
+        }
+        if (content.size() > kMaxPlaylistBytes) return SaveResult::WriteFailed;
+    }
+    if (pls) content += "NumberOfEntries=" + std::to_string(entries.size()) + "\nVersion=2\n";
+    if (content.size() > kMaxPlaylistBytes) return SaveResult::WriteFailed;
+
+    std::string temp;
+    const int fd = filecopy::openUniqueTemp(path, temp, mode.value_or(0666));
+    if (fd < 0) return SaveResult::WriteFailed;
+    std::FILE* out = ::fdopen(fd, "wb");
+    bool written = false;
+    if (out) {
+        written = std::fwrite(content.data(), 1, content.size(), out) == content.size() &&
+                  std::fflush(out) == 0 && (!mode || ::fchmod(fd, *mode) == 0) && ::fsync(fd) == 0;
+        if (std::fclose(out) != 0) written = false;
+    } else {
+        ::close(fd);
+    }
+    SaveResult result = SaveResult::WriteFailed;
+    if (written) {
+        if (replace) {
+            fs::rename(temp, path, ec);
+            if (!ec) return SaveResult::Saved;
+        } else {
+            if (filecopy::renameNoReplace(temp, path)) return SaveResult::Saved;
+            if (errno == EEXIST) result = SaveResult::AlreadyExists;
+        }
+    }
+    fs::remove(temp, ec);
+    return result;
 }
 }
 
@@ -144,9 +212,8 @@ ParsedPlaylist parsePlaylist(const std::string& content, const std::string& base
     const bool pls = std::any_of(lines.begin(), lines.end(), [](const std::string& line) {
         return lowerAscii(line) == "[playlist]";
     });
-    std::string pendingTitle;
     if (pls) {
-        std::map<int, std::string> files, titles;
+        std::map<int, PlaylistEntry> entries;
         bool inPlaylist = false;
         for (const auto& line : lines) {
             if (line.empty() || line.front() == ';' || line.front() == '#') continue;
@@ -158,22 +225,38 @@ ParsedPlaylist parsePlaylist(const std::string& content, const std::string& base
             const auto eq = line.find('=');
             if (eq == std::string::npos) continue;
             const std::string key = lowerAscii(trim(line.substr(0, eq)));
-            const bool isFile = key.rfind("file", 0) == 0;
-            if (!isFile && key.rfind("title", 0) != 0) continue;
+            const auto digits = key.find_first_of("0123456789");
+            if (digits == std::string::npos) continue;
+            const std::string field = key.substr(0, digits);
+            if (field != "file" && field != "title" && field != "length") continue;
             const char* end = key.data() + key.size();
             int n = 0;
-            const auto [ptr, error] = std::from_chars(key.data() + (isFile ? 4 : 5), end, n);
+            const auto [ptr, error] = std::from_chars(key.data() + digits, end, n);
             if (error != std::errc{} || ptr != end || n <= 0) continue;
             std::string value = trim(line.substr(eq + 1));
-            if (!value.empty()) (isFile ? files : titles)[n] = std::move(value);
+            if (value.empty()) continue;
+            if (field == "file") entries[n].path = resolve(base, value);
+            else if (field == "title") entries[n].title = std::move(value);
+            else entries[n].length = std::move(value);
         }
-        for (const auto& [n,p] : files) result.entries.push_back({resolve(base,p), titles[n]});
+        for (auto& [n, entry] : entries) {
+            if (!entry.path.empty()) result.entries.push_back(std::move(entry));
+        }
     } else {
+        PlaylistEntry pending;
         for (const auto& line : lines) {
             if (line.empty()) continue;
-            if (line.rfind("#EXTINF:",0)==0) { const auto comma=line.find(','); pendingTitle=comma==std::string::npos?std::string():line.substr(comma+1); continue; }
-            if (line[0]=='#') continue;
-            result.entries.push_back({resolve(base,line),pendingTitle}); pendingTitle.clear();
+            if (line.rfind("#EXTINF:", 0) == 0) {
+                const auto comma = line.find(',', 8);
+                pending.title = comma == std::string::npos ? std::string() : line.substr(comma + 1);
+                pending.length.reset();
+                if (comma != std::string::npos) pending.length = line.substr(8, comma - 8);
+                continue;
+            }
+            if (line.front() == '#') continue;
+            pending.path = resolve(base, line);
+            result.entries.push_back(std::move(pending));
+            pending = {};
         }
     }
     result.ok = pls || !result.entries.empty() || std::find(lines.begin(), lines.end(), "#EXTM3U") != lines.end();
@@ -254,30 +337,49 @@ std::string PlaylistStore::pathFor(const std::string& name) const { const auto s
 void PlaylistStore::migrateLegacy() const {
     const char* home = std::getenv("HOME");
     if (!home || root_ != std::string(home) + "/Music/Playlists") return;
+    // Both the Files browser and the Add to Playlist picker can scan at once.
+    static std::mutex migrationMutex;
+    std::lock_guard lock(migrationMutex);
     const fs::path legacy = fs::path(home) / ".config/pixelvr/playlists";
     std::error_code ec;
     if (!fs::is_directory(legacy, ec)) return;
     fs::create_directories(root_, ec);
     if (ec) return;
     for (fs::directory_iterator it(legacy, ec), end; !ec && it != end; it.increment(ec)) {
-        if (!it->is_regular_file(ec) || it->path().extension() != ".m3u8") continue;
-        fs::path target = fs::path(root_) / it->path().filename();
-        if (fs::exists(target, ec)) {
+        const fs::path source = it->path();
+        const auto status = it->status(ec);
+        if (ec || !fs::is_regular_file(status) || source.extension() != ".m3u8") {
             ec.clear();
-            const std::string stem = it->path().stem().string();
-            for (int n = 1; n < 10000; ++n) {
-                target = fs::path(root_) / (stem + " (imported " + std::to_string(n) + ").m3u8");
-                if (!fs::exists(target, ec) && !ec) break;
-                ec.clear();
+            continue;
+        }
+        // Resolve paths using the old directory before publishing on the new
+        // file system. Never unlink the source until the destination is complete.
+        const ParsedPlaylist parsed = readPlaylistFile(source.string());
+        if (!parsed.ok) continue;
+        const mode_t mode = static_cast<mode_t>(status.permissions()) & 0777;
+        const std::string stem = source.stem().string();
+        for (int n = 0; n < 10000; ++n) {
+            const std::string name = n == 0 ? source.filename().string()
+                : stem + " (imported " + std::to_string(n) + ").m3u8";
+            const fs::path target = fs::path(root_) / name;
+            if (fs::exists(target, ec)) continue;
+            if (ec) break;
+            const SaveResult result = writePlaylist(target.string(), parsed.entries, false, mode);
+            if (result == SaveResult::AlreadyExists) continue;
+            if (result == SaveResult::Saved) {
+                filecopy::syncDir(root_);
+                if (!fs::remove(source, ec) && ec) {
+                    // Retain the source and undo this import if it could not be moved.
+                    fs::remove(target, ec);
+                } else {
+                    filecopy::syncDir(legacy.string());
+                }
             }
+            break;
         }
         ec.clear();
-        fs::rename(it->path(), target, ec);
-        // A cross-device or permission failure must not lose the old copy.
-        if (ec) { ec.clear(); fs::copy_file(it->path(), target, fs::copy_options::none, ec); }
-        ec.clear();
     }
-    fs::remove(legacy, ec);  // only succeeds if empty
+    if (fs::is_directory(fs::symlink_status(legacy, ec))) fs::remove(legacy, ec);  // only if empty
 }
 std::vector<std::string> PlaylistStore::names() const {
     migrateLegacy();
@@ -321,96 +423,24 @@ PlaylistStore::SaveResult PlaylistStore::save(const std::string& name, const std
         if (!append || seen.insert(resolved).second) entries.push_back({std::move(resolved), {}});
     }
 
-    size_t bytes = sizeof("#EXTM3U\n") - 1;
-    for (const PlaylistEntry& entry : entries) {
-        if (entry.path.find_first_of("\r\n\0", 0, 3) != std::string::npos ||
-            isPrivatePlaylistPath(entry.path) || hasCredentials(entry.path)) {
-            return SaveResult::InvalidTracks;
-        }
-        bytes += entry.path.size() + 1;
-        if (!entry.title.empty()) bytes += sizeof("#EXTINF:-1,\n") - 1 + entry.title.size();
-        if (bytes > kMaxPlaylistBytes) return SaveResult::WriteFailed;
-    }
-
     fs::create_directories(root_, ec);
     if (ec) return SaveResult::WriteFailed;
-    // Publish only a complete file, so a failed append leaves the old playlist readable.
-    std::string temp;
-    const int fd = filecopy::openUniqueTemp(path, temp, mode);
-    if (fd < 0) return SaveResult::WriteFailed;
-    std::FILE* out = ::fdopen(fd, "wb");
-    bool written = out != nullptr;
-    if (out != nullptr) {
-        written = std::fputs("#EXTM3U\n", out) >= 0;
-        for (const PlaylistEntry& entry : entries) {
-            if (!written) break;
-            if (!entry.title.empty()) written = std::fprintf(out, "#EXTINF:-1,%s\n", entry.title.c_str()) >= 0;
-            if (written) {
-                const std::string stored = storedPathFor(path, entry.path);
-                written = std::fprintf(out, "%s\n", stored.c_str()) >= 0;
-            }
-        }
-        if (append && ::fchmod(fd, mode) != 0) written = false;
-        if (std::fclose(out) != 0) written = false;
-    } else {
-        ::close(fd);
-    }
-    SaveResult result = SaveResult::WriteFailed;
-    if (written) {
-        if (append) {
-            fs::rename(temp, path, ec);
-            if (!ec) return SaveResult::Appended;
-        } else {
-            if (filecopy::renameNoReplace(temp, path)) return SaveResult::Saved;
-            if (errno == EEXIST) result = SaveResult::AlreadyExists;
-        }
-    }
-    fs::remove(temp, ec);
-    return result;
+    const SaveResult result = writePlaylist(path, entries, append, append ? std::optional{mode} : std::nullopt);
+    return append && result == SaveResult::Saved ? SaveResult::Appended : result;
 }
-PlaylistStore::SaveResult PlaylistStore::saveFile(const std::string& path, const std::vector<std::string>& tracks) const {
+
+PlaylistStore::SaveResult PlaylistStore::saveFile(const std::string& path, const std::vector<PlaylistEntry>& entries) const {
     if (path.find("://") != std::string::npos) return SaveResult::WriteFailed;
-    if (tracks.empty()) return SaveResult::NameOrTracksRequired;
-    if (playlistContainsVaultPath(tracks)) return SaveResult::InvalidTracks;
-    size_t bytes = 32;
-    for (const auto& track : tracks) {
-        if (track.empty() || track.find_first_of("\r\n\0", 0, 3) != std::string::npos) return SaveResult::InvalidTracks;
-        bytes += track.size() + 1;
-        if (bytes > kMaxPlaylistBytes) return SaveResult::WriteFailed;
-    }
+    if (entries.empty()) return SaveResult::NameOrTracksRequired;
     const std::string ext = lowerAscii(fs::path(path).extension().string());
     if (ext != ".m3u" && ext != ".m3u8" && ext != ".pls") return SaveResult::WriteFailed;
     std::error_code ec;
     const auto status = fs::status(path, ec);
     if (ec || !fs::is_regular_file(status)) return SaveResult::ReadFailed;
     const mode_t mode = static_cast<mode_t>(status.permissions()) & 0777;
-    std::string temp;
-    const int fd = filecopy::openUniqueTemp(path, temp, mode);
-    if (fd < 0) return SaveResult::WriteFailed;
-    std::FILE* out = ::fdopen(fd, "wb");
-    bool ok = out != nullptr;
-    if (out) {
-        if (ext == ".pls") {
-            ok = std::fprintf(out, "[playlist]\n") >= 0;
-            for (size_t i = 0; ok && i < tracks.size(); ++i)
-                ok = std::fprintf(out, "File%zu=%s\n", i + 1, tracks[i].c_str()) >= 0;
-            if (ok) ok = std::fprintf(out, "NumberOfEntries=%zu\nVersion=2\n", tracks.size()) >= 0;
-        } else {
-            ok = std::fputs("#EXTM3U\n", out) >= 0;
-            for (const auto& track : tracks) if (ok) {
-                const std::string stored = storedPathFor(path, track);
-                ok = std::fprintf(out, "%s\n", stored.c_str()) >= 0;
-            }
-        }
-        if (::fchmod(fd, mode) != 0) ok = false;
-        if (std::fclose(out) != 0) ok = false;
-    } else ::close(fd);
-    if (ok) {
-        fs::rename(temp, path, ec);
-        if (!ec) return SaveResult::Saved;
-    }
-    fs::remove(temp, ec);
-    return SaveResult::WriteFailed;
+    if ((mode & 0222) == 0 || ::faccessat(AT_FDCWD, path.c_str(), W_OK, AT_EACCESS) != 0)
+        return SaveResult::WriteFailed;
+    return writePlaylist(path, entries, true, mode);
 }
 ParsedPlaylist PlaylistStore::load(const std::string& name) const { const auto p=pathFor(name); return p.empty()?ParsedPlaylist{}:readPlaylistFile(p); }
 bool PlaylistStore::remove(const std::string& name) const { const auto p=pathFor(name); std::error_code ec; return !p.empty() && fs::remove(p,ec) && !ec; }

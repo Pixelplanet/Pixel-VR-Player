@@ -8285,6 +8285,12 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                     curTextVp = &mvpUi;
                     curTextBend = screenBend[slot];
                     const float lh = fontAtlas_.lineHeight > 0.0f ? fontAtlas_.lineHeight : 1.0f;
+                    const float queueHeaderLeft = ml.panelCx - ml.panelHw + 0.06f;
+                    const float queueInfoRight = saveCx - 0.09f;
+                    const std::string queueInfo = mv.playlistEdited ? "Edited  ·  " + mv.queueInfo : mv.queueInfo;
+                    const float queueInfoScale = ml.headerInfoH / lh;
+                    const float queueInfoMax = queueInfoRight - queueHeaderLeft - ml.headerTitleMaxW - 0.04f;
+                    const float queueInfoWidth = std::min(queueInfoMax, measureString(queueInfoScale, queueInfo));
                     bool drewWrappedTitle = false;
                     withHeadingFont([&] {
                         const float titleSc = ml.infoTitleH / lh;
@@ -8320,8 +8326,9 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                                     ml.infoMaxW, titleSc, themeTextCol, mv.title);
                         }
                         if (ml.showQueuePanel) {
-                            drawFit(ml.panelCx - ml.panelHw + 0.06f, ml.headerY, ml.headerTitleMaxW,
-                                    ml.headerTitleH / lh, themeTextCol, "Queue");
+                            const float titleWidth = queueInfoRight - queueInfoWidth - queueHeaderLeft - 0.04f;
+                            drawFit(queueHeaderLeft, ml.headerY, titleWidth, ml.headerTitleH / lh,
+                                    themeTextCol, mv.playlistName.empty() ? "Queue" : mv.playlistName);
                             drawFitCentered(saveCx, saveCy, 0.13f, ml.headerTitleH / lh, themeTextCol, "Save");
                         }
                     });
@@ -8340,14 +8347,8 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                                         ml.infoMaxW, ml.infoAlbumH / lh, dim, mv.album);
                     }
                     if (ml.showQueuePanel) {
-                        {
-                            const float sc = ml.headerInfoH / lh;
-                            const float infoRight = saveCx - 0.09f;
-                            const float infoMax = std::max(0.12f, infoRight - (ml.panelCx - ml.panelHw + 0.54f));
-                            const float w = std::min(infoMax, measureString(sc, mv.queueInfo));
-                            drawFit(infoRight - w, ml.headerY, infoMax, sc,
-                                    dim, mv.queueInfo);
-                        }
+                        drawFit(queueInfoRight - queueInfoWidth, ml.headerY, queueInfoMax, queueInfoScale,
+                                mv.playlistEdited ? accentTextCol : dim, queueInfo);
                         for (int i = 0; i < rows; ++i) {
                             float rcx = 0.0f, rcy = 0.0f, rhw = 0.0f, rhh = 0.0f;
                             if (!ml.rowRect(i, rcx, rcy, rhw, rhh)) continue;

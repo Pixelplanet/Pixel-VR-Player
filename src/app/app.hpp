@@ -571,9 +571,19 @@ private:
     PlaybackMemory playbackMemory_;  // resume position + format override per file
     PlaylistStore playlistStore_;
     std::future<std::vector<std::string>> playlistNames_;
-    std::future<PlaylistStore::SaveResult> playlistSave_;
-    int linkedSaveSlot_ = -1;
-    std::vector<std::string> linkedSaveTracks_;
+    struct PlaylistSave {
+        PlaylistStore::SaveResult result;
+        std::string sourcePath;
+        std::vector<PlaylistEntry> entries;
+    };
+    std::future<PlaylistSave> playlistSave_;
+    struct LinkedPlaylist {
+        std::string path;
+        std::string name;
+        std::vector<PlaylistEntry> savedEntries;
+        std::optional<uint64_t> checkedRevision;
+        bool edited = false;
+    };
     std::chrono::steady_clock::time_point lastPlaybackRemember_{};
 
     // Multi-screen: one player per video slot (slot 0 = main screen, also used
@@ -624,10 +634,7 @@ private:
         int openQueueTries = 0;
         std::string path;    // for resume and reloading on a track change
         std::shared_ptr<PlaylistOpen> playlistOpen;
-        // A queue opened from a playlist remains linked to its source. The snapshot
-        // is compared after queue edits to show the unsaved marker.
-        std::string linkedPlaylistPath;
-        std::vector<std::string> linkedPlaylistSnapshot;
+        std::shared_ptr<LinkedPlaylist> linkedPlaylist;
         bool muted = false;  // user mute (the audio mode may mute it as well)
         int projection = 0;  // 0 flat, 1 360, 2 180 (extra screens: always 0)
         int stereo = 0;      // 0 mono, 1 SBS, 2 TB
@@ -884,6 +891,8 @@ private:
     void startFolderMusic(const std::vector<std::string>& tracks, const std::string& start = std::string());
     void openPlaylistPicker(const std::vector<std::string>& tracks);
     void saveQueueAsPlaylist(std::string name, std::vector<std::string> tracks, bool append);
+    void saveLinkedPlaylist(int slot, const std::shared_ptr<LinkedPlaylist>& link,
+                            const std::vector<std::string>& append = {});
     void pollPlaylistOperations();
     bool pendingPictureFolder_ = false;              // "Play on which screen?" is for Play Folder's pictures
     void clearPendingPlayFolder() {                  // no Play Folder waits for a screen any more (also its names)
@@ -1046,7 +1055,7 @@ private:
     float movingDistance_ = 3.0f;
     std::string pendingPlayPath_;  // file waiting for the "play where?" choice
     std::vector<std::string> pendingPlaylistTracks_;
-    std::string pendingThisPlaylistPath_;
+    std::shared_ptr<LinkedPlaylist> pendingThisPlaylist_;
     int pendingThisPlaylistSlot_ = -1;
 
 #ifdef PIXELVR_HAVE_MEDIA

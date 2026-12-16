@@ -1,12 +1,20 @@
 #pragma once
 
-#include <string>
 #include <functional>
+#include <optional>
+#include <string>
 #include <vector>
 
 namespace pixelvr {
 
-struct PlaylistEntry { std::string path; std::string title; };
+struct PlaylistEntry {
+    std::string path;
+    std::string title;
+    // The value from EXTINF (before the comma) or LengthN, if present.
+    std::optional<std::string> length;
+
+    bool operator==(const PlaylistEntry&) const = default;
+};
 struct ParsedPlaylist { bool ok = false; bool hls = false; std::vector<PlaylistEntry> entries; };
 
 // Parses UTF-8 M3U/M3U8 and PLS text, resolving relative entries against base (a
@@ -34,7 +42,7 @@ public:
     SaveResult save(const std::string& name, const std::vector<std::string>& tracks, bool append = false) const;
     // Replace an opened playlist in its original format. Remote paths are
     // deliberately rejected until their protocol exposes an atomic writer.
-    SaveResult saveFile(const std::string& path, const std::vector<std::string>& tracks) const;
+    SaveResult saveFile(const std::string& path, const std::vector<PlaylistEntry>& entries) const;
     ParsedPlaylist load(const std::string& name) const;
     bool remove(const std::string& name) const;
     bool rename(const std::string& oldName, const std::string& newName) const;

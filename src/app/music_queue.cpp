@@ -116,18 +116,12 @@ void MusicQueue::updateTrackTags(int index, const std::string& path, const Audio
     }
 }
 
-void MusicQueue::updateTrackTitle(int index, const std::string& path, const std::string& title) {
-    std::lock_guard<std::mutex> lock(state_->mutex);
-    if (index < 0 || index >= static_cast<int>(state_->tracks.size()) || title.empty()) return;
-    Track& t = state_->tracks[static_cast<size_t>(index)];
-    if (t.path == path) t.title = title;
-}
-
 void MusicQueue::set(const std::vector<std::string>& paths, int current, const AudioTags* currentTags, Probe probe) {
     stopProbe();
     {
         std::lock_guard<std::mutex> lock(state_->mutex);
         ++state_->generation;
+        ++state_->editRevision;
         state_->tracks.clear();
         for (const std::string& p : paths) state_->tracks.push_back({p, fileTitle(p), {}, 0.0, false});
         state_->current = state_->tracks.empty() ? -1 : std::clamp(current, 0, static_cast<int>(state_->tracks.size()) - 1);
@@ -141,6 +135,20 @@ void MusicQueue::set(const std::vector<std::string>& paths, int current, const A
         state_->rebuildOrderLocked();
     }
     if (probe == Probe::Start) startProbe();
+}
+
+void MusicQueue::setPlaylist(const std::vector<PlaylistEntry>& entries) {
+    std::vector<std::string> paths;
+    paths.reserve(entries.size());
+    for (const PlaylistEntry& entry : entries) paths.push_back(entry.path);
+    set(paths, 0, nullptr, Probe::Defer);
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    for (size_t i = 0; i < entries.size(); ++i) {
+        Track& track = state_->tracks[i];
+        track.playlistTitle = entries[i].title;
+        track.playlistLength = entries[i].length;
+        if (!track.playlistTitle.empty()) track.title = track.playlistTitle;
+    }
 }
 
 void MusicQueue::startProbe() {
@@ -226,6 +234,7 @@ void MusicQueue::clear() {
     stopProbe();
     std::lock_guard<std::mutex> lock(state_->mutex);
     ++state_->generation;
+    ++state_->editRevision;
     state_->tracks.clear();
     state_->order.clear();
     state_->current = -1;
@@ -265,6 +274,7 @@ bool MusicQueue::moveTrack(int index, int delta) {
     }
     if (state_->current == index) state_->current = target;
     else if (state_->current == target) state_->current = index;
+    ++state_->editRevision;
     return true;
 }
 
@@ -286,10 +296,12 @@ bool MusicQueue::removeTrack(int index) {
         if (nextCurrent > index) --nextCurrent;
         state_->current = nextCurrent;
     }
+    ++state_->editRevision;
     return true;
 }
 
 void MusicQueue::addTracks(const std::vector<std::string>& paths, bool playNext) {
+    if (paths.empty()) return;
     uint64_t gen = 0;
     {
         std::lock_guard<std::mutex> lock(state_->mutex);
@@ -311,9 +323,9 @@ void MusicQueue::addTracks(const std::vector<std::string>& paths, bool playNext)
         for (size_t n = 0; n < paths.size(); ++n)
             state_->order.insert(state_->order.begin() + std::min(orderInsert + static_cast<int>(n), static_cast<int>(state_->order.size())),
                                  trackInsert + static_cast<int>(n));
+        ++state_->editRevision;
         gen = state_->generation;
     }
-    if (paths.empty()) return;
     std::weak_ptr<Shared> weakState = state_;
     std::thread([weakState, paths, gen] {
         bool usedSftp = false;
@@ -379,6 +391,28 @@ std::vector<std::string> MusicQueue::paths() const {
     for (int index : state_->order) if (index >= 0 && index < static_cast<int>(state_->tracks.size()))
         out.push_back(state_->tracks[static_cast<size_t>(index)].path);
     return out;
+}
+
+std::vector<PlaylistEntry> MusicQueue::playlistEntries() const {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    std::vector<PlaylistEntry> entries;
+    entries.reserve(state_->tracks.size());
+    for (const auto& track : state_->tracks)
+        entries.push_back({track.path, track.playlistTitle, track.playlistLength});
+    return entries;
+}
+
+bool MusicQueue::matchesPlaylist(const std::vector<PlaylistEntry>& entries) const {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    return std::equal(state_->tracks.begin(), state_->tracks.end(), entries.begin(), entries.end(),
+                      [](const Track& track, const PlaylistEntry& entry) {
+        return track.path == entry.path && track.playlistTitle == entry.title && track.playlistLength == entry.length;
+    });
+}
+
+uint64_t MusicQueue::editRevision() const {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    return state_->editRevision;
 }
 
 MusicQueue::Track MusicQueue::track(int index) const {

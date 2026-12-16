@@ -3,6 +3,7 @@
 // opened from, in folder order, with shuffle / repeat and the next / previous
 // logic. Tags (title, artist, duration) are read in the background.
 
+#include "app/playlist_store.hpp"
 #include "gfx/ui_tokens.hpp"
 #include "media/cover_art.hpp"
 
@@ -48,6 +49,8 @@ public:
         std::string artist;  // tag, may be empty
         double duration = 0.0;
         bool probed = false;
+        std::string playlistTitle;
+        std::optional<std::string> playlistLength;
     };
     enum class Repeat { Off, All, One };
 
@@ -62,9 +65,9 @@ public:
     enum class Probe { Start, Defer };
     void set(const std::vector<std::string>& paths, int current, const AudioTags* currentTags = nullptr,
              Probe probe = Probe::Start);
+    void setPlaylist(const std::vector<PlaylistEntry>& entries);
     void startProbe();
     void updateTrackTags(int index, const std::string& path, const AudioTags& tags);
-    void updateTrackTitle(int index, const std::string& path, const std::string& title);
     void clear();
     bool empty() const;
     int size() const;
@@ -73,7 +76,11 @@ public:
     bool moveTrack(int index, int delta);
     bool removeTrack(int index);
     void addTracks(const std::vector<std::string>& paths, bool playNext = false);
-    std::vector<std::string> paths() const;
+    std::vector<std::string> paths() const;  // playback order
+    // The editable row order and file metadata are independent of Shuffle and audio tags.
+    std::vector<PlaylistEntry> playlistEntries() const;
+    bool matchesPlaylist(const std::vector<PlaylistEntry>& entries) const;
+    uint64_t editRevision() const;
     Track track(int index) const;  // copy; safe while tags are being read
     double totalDuration() const;  // of the tracks read so far
 
@@ -97,6 +104,7 @@ private:
         bool shuffle = false;
         Repeat repeat = Repeat::Off;
         uint64_t generation = 0;
+        uint64_t editRevision = 0;
         void rebuildOrderLocked();
     };
 

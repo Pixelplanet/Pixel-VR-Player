@@ -57,6 +57,7 @@ struct GltfMesh;
 // resources. For Phase 0/1 it draws a pose-anchored test triangle into each eye
 // swapchain image; later phases render the video projection meshes here.
 class VulkanRenderer {
+    friend struct MusicAppTest;
 public:
     VulkanRenderer() = default;
     ~VulkanRenderer();
@@ -314,6 +315,8 @@ public:
         std::string title;
         std::string artist;
         std::string album;
+        std::string playlistName;
+        bool playlistEdited = false;
         std::string queueInfo;  // e.g. "12 tracks  ·  48 min"
         struct Row {
             std::string title;
