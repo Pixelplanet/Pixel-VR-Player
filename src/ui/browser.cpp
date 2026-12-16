@@ -49,6 +49,9 @@ const char* const kBadNameText = "a file name holds a character the SMB download
 
 bool is_audio(const std::string& name) { return isAudioFile(name); }
 bool is_video(const std::string& name) { return isPlayableFile(name); }  // anything playable
+bool isPreviewMedia(const std::string& name) {
+    return isPictureFile(name) || isVideoFile(name) || isAudioFile(name);
+}
 
 #ifdef PIXELVR_HAVE_SMB
 void smb_auth(const char* srv, const char* shr, char* wg, int wgLen, char* user, int userLen,
@@ -568,7 +571,7 @@ void Browser::scanLocalInto(const std::string& dir, ScanResult& out) {
                 const std::string subName = subIt->path().filename().string();
                 if (subName.empty() || subName[0] == '.') continue;
                 std::error_code sdec;
-                if (!subIt->is_directory(sdec) && is_video(subName)) {
+                if (!subIt->is_directory(sdec) && isPreviewMedia(subName)) {
                     std::error_code fsec;
                     const long long vsz = static_cast<long long>(fs::file_size(subIt->path(), fsec));
                     const long long score = (!fsec ? vsz : 1);
@@ -589,7 +592,7 @@ void Browser::scanLocalInto(const std::string& dir, ScanResult& out) {
                          !ssec2 && subIt2 != subEnd2; subIt2.increment(ssec2)) {
                         const std::string subName2 = subIt2->path().filename().string();
                         if (subName2.empty() || subName2[0] == '.') continue;
-                        if (!subIt2->is_directory(ssec2) && is_video(subName2)) {
+                        if (!subIt2->is_directory(ssec2) && isPreviewMedia(subName2)) {
                             std::error_code fsec2;
                             const long long vsz2 = static_cast<long long>(fs::file_size(subIt2->path(), fsec2));
                             const long long score2 = (!fsec2 ? vsz2 : 1);

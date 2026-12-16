@@ -2360,6 +2360,7 @@ void ThumbnailCache::handleRemoteFolder(const std::string& uri, long long mtime)
     std::string video;
     long long vSize = 0, vMtime = 0;
     std::vector<NetMember> members;
+    const auto canShowInMosaic = [](const std::string& name) { return isPictureFile(name) || isVideoFile(name); };
     bool known = false;
     if (!pointer.empty()) {
         std::string data, plain;
@@ -2425,6 +2426,21 @@ void ThumbnailCache::handleRemoteFolder(const std::string& uri, long long mtime)
             }
         }
     }
+    if (known && ((!video.empty() && !canShowInMosaic(video)) ||
+                  std::any_of(members.begin(), members.end(),
+                              [&](const NetMember& member) { return !canShowInMosaic(member.uri); }))) {
+        // A saved roster may have treated a playable music playlist as a visual file.
+        // Read the folder again and drop its old mosaic.
+        known = false;
+        members.clear();
+        video.clear();
+        const std::string mosaic = remoteBase(cacheDir_, uri, 0, mtime, vault);
+        if (!mosaic.empty()) {
+            std::error_code ec;
+            fs::remove(mosaic + ".rgba", ec);
+            fs::remove(mosaic + ".meta", ec);
+        }
+    }
     if (!known) {
         // One listing of the folder (one level, as cheap as a file's header): its largest video.
         std::vector<RemoteEntry> list;
@@ -2467,7 +2483,7 @@ void ThumbnailCache::handleRemoteFolder(const std::string& uri, long long mtime)
         long long best = -1;
         std::vector<const RemoteEntry*> media;
         for (const RemoteEntry& e : list) {
-            if (e.dir || e.name.empty() || e.hidden || !isPlayableFile(e.name) || isAudioFile(e.name)) continue;
+            if (e.dir || e.name.empty() || e.hidden || !canShowInMosaic(e.name)) continue;
             const long long sz = static_cast<long long>(e.size);
             if (sz > best) {
                 best = sz;

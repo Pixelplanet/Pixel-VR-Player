@@ -52,7 +52,7 @@ This document describes the reworked music player in Pixel VR Player as built, t
 - Open a playlist from SMB, SFTP, and WebDAV with relative track paths. Put a track from a signed-out or unreachable share first. Check that the queue pauses on that row, then sign in or reconnect and use Play to retry it.
 - Open **Files → Playlists** on first use. Open **Add to Playlist** from a track and a folder. While directory reads or saves are slow, check that head tracking, menus, and the keyboard respond. Cancel the picker during loading and check that it stays closed when the listing arrives.
 - Save A, B, A from the queue, reopen it, and check all three rows. Save again using the same name and check the collision notice. Append existing and new tracks and check that only new paths are appended. Verify rename and delete from Files and rejection of private paths or credential-bearing entries.
-- Exercise **Play Next**, **Add to Queue**, and the row edit controls while playing. Check that removing the playing row advances, and that compact layouts hide the row controls. Open a picture and a regular video afterward to check the switch away from the music view.
+- Exercise **Play Next**, **Add to Queue**, and the row edit controls while playing. Check that removing the playing row advances, and that compact layouts hide the row controls. Open a picture and a regular video afterward to check the switch away from the music view. Check folder previews in Files when a music folder contains a PLS or M3U alongside the tracks.
 
 ---
 

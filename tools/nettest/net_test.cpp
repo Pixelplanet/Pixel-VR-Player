@@ -1836,7 +1836,7 @@ std::vector<std::string> expectedFolderMembers(const fs::path& dir, std::string*
     std::error_code ec;
     for (const auto& c : fs::directory_iterator(dir, ec)) {
         const std::string n = c.path().filename().string();
-        if (n.empty() || n[0] == '.' || c.is_directory(ec) || !isVid(n) || isAudioFile(n)) continue;
+        if (n.empty() || n[0] == '.' || c.is_directory(ec) || (!isPictureFile(n) && !isVideoFile(n))) continue;
         media.push_back({n, c.file_size(ec)});
     }
     std::string main;

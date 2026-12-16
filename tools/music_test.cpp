@@ -472,6 +472,7 @@ static void testBrowserMusicVisibility(const std::string& home) {
     fs::create_directories(home + "/Videos");
     fs::create_directories(home + "/Desktop");
     std::ofstream(home + "/Music/demo.mp3") << "x";
+    std::ofstream(home + "/Music/demo.pls") << "[Playlist]\nFile1=demo.mp3\n";
 
     Browser b;
     auto pumpScan = [&]() {
@@ -487,23 +488,28 @@ static void testBrowserMusicVisibility(const std::string& home) {
 
     b.openHome();
     const bool homeDone = pumpScan();
-    bool sawMusic = false, sawVideos = false, sawDesktop = false;
+    bool sawMusic = false, sawVideos = false, sawDesktop = false, musicPreview = false;
     for (const Browser::Entry& e : b.entries()) {
-        if (e.isDir && e.label == "Music/") sawMusic = true;
+        if (e.isDir && e.label == "Music/") {
+            sawMusic = true;
+            musicPreview = e.previewPath == home + "/Music/demo.mp3" && e.detail.rfind("1 track", 0) == 0;
+        }
         if (e.isDir && e.label == "Videos/") sawVideos = true;
         if (e.isDir && e.label == "Desktop/") sawDesktop = true;
     }
     check(homeDone && sawMusic && sawVideos && !sawDesktop,
           "Home lists Music/ and Videos/ while Desktop/ stays hidden");
+    check(musicPreview, "the Music folder uses the audio track as its preview when a PLS is present");
 
     b.openMusic();
     const bool musicDone = pumpScan();
-    bool sawDemo = false;
+    bool sawDemo = false, sawPlaylist = false;
     for (const Browser::Entry& e : b.entries()) {
         if (!e.isDir && e.label == "demo.mp3") sawDemo = true;
+        if (e.isVideo && e.label == "demo.pls") sawPlaylist = true;
     }
-    check(musicDone && b.currentLocation() == home + "/Music" && b.activeFilter() == 2 && sawDemo,
-          "Browser::openMusic opens ~/Music with activeFilter == 2 and lists tracks");
+    check(musicDone && b.currentLocation() == home + "/Music" && b.activeFilter() == 2 && sawDemo && sawPlaylist,
+          "Browser::openMusic opens ~/Music with activeFilter == 2 and lists tracks and playlists");
 
     const std::string playlists = home + "/.config/pixelvr/playlists";
     b.openPlaylists(playlists);
