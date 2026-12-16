@@ -1065,6 +1065,7 @@ public:
         if (pointerOnTimeline_) return 100 + static_cast<int>(pointerScrub_ * 20.0f);
         if (pointerOnTimeToggle_) return 200;
 #ifdef PIXELVR_ENABLE_DEPTH3D
+        if (depth3dGearHovered_) return 201;
         if (depth3dTuningHit_.onReset) return 300;
         if (depth3dTuningHit_.slider >= 0) {
             return 310 + depth3dTuningHit_.slider * 16 + std::max(0, depth3dTuningHit_.step);
@@ -1074,7 +1075,7 @@ public:
         return pointerButton_;
     }
 #ifdef PIXELVR_ENABLE_DEPTH3D
-    // Test-only 3D tuning strip attached above the dock (activated only by PIXELVR_2D3D_TUNING=1).
+    // User-facing 3D settings panel attached above the dock.
     void setDepth3dTuningPanel(bool visible, const Depth3DParams& params, int draggingSlider = -1) {
         depth3dTuningVisible_ = visible;
         depth3dTuningParams_ = depth3dClampParams(params);
@@ -1083,6 +1084,7 @@ public:
     bool depth3dTuningVisible() const { return depth3dTuningVisible_; }
     Depth3DTuningHit depth3dTuningHit() const { return depth3dTuningHit_; }
     int depth3dTuningDragStep(int sliderIdx) const;
+    bool depth3dGearHovered() const { return depth3dGearHovered_; }
 #endif
     // Letterbox bars to leave out (share of the picture height at the top and at the bottom each, per
     // eye view). Applied to flat screens shown as compositor layers: the layer shows only the picture
@@ -1804,6 +1806,7 @@ private:
     Depth3DTuningHit depth3dTuningHit_{};
     bool depth3dTuningPtrValid_ = false;
     float depth3dTuningPtrX_ = 0.0f;
+    bool depth3dGearHovered_ = false;
 #endif
     float sphereFollowYaw_ = 0.0f;
     bool sphereFollowInit_ = false;

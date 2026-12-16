@@ -208,8 +208,6 @@ float wrapAngle(float a) { return std::atan2(std::sin(a), std::cos(a)); }
 App::App() {
     const char* enabled = std::getenv("PIXELVR_2D3D");
     const bool envForceOn = enabled != nullptr && std::strcmp(enabled, "1") == 0;
-    const char* tuningPanel = std::getenv("PIXELVR_2D3D_TUNING");
-    depth3dTuningPanelEnv_ = tuningPanel != nullptr && std::strcmp(tuningPanel, "1") == 0;
     float envStrength = -1.0f;
     const char* strength = std::getenv("PIXELVR_2D3D_STRENGTH");
     if (strength != nullptr && *strength != '\0') {
@@ -234,11 +232,10 @@ App::App() {
     }
     refreshDepth3dModelStatus(std::chrono::steady_clock::now(), true);
     const Depth3DParams p = depth3dEffectiveParams();
-    PIXELVR_LOG_INFO("2D3D: model %s (backend=%s, state=%s, tuning_panel=%s, str=%.2f, plane=%.2f, near=%.2f%%, far=%.2f%%)",
+    PIXELVR_LOG_INFO("2D3D: model %s (backend=%s, state=%s, str=%.2f, plane=%.2f, near=%.2f%%, far=%.2f%%)",
                      depth3dModelPresent_ ? "present" : "not found",
                      depth3dPreferVulkan_ ? "vulkan" : "cpu",
                      depth3dEffectiveEnabled() ? "on" : "off",
-                     depth3dTuningPanelEnv_ ? "on" : "off",
                      p.strength, p.zeroPlane, p.maxNearUv * 100.0f, p.maxFarUv * 100.0f);
 }
 
@@ -8865,7 +8862,11 @@ int App::run() {
                                         (in.controllers[0].active ||
                                          in.controllers[1].active));
 #ifdef PIXELVR_ENABLE_DEPTH3D
-                renderer_.setDepth3dTuningPanel(depth3dTuningPanelEnv_ && depth3dDockToggleActive(),
+                if (depth3dPanelShouldClose(depth3dPanelOpen_, renderer_.controlBarVisible(),
+                                            depth3dDockToggleActive(), depth3dPanelMediaPath_ == cur().path)) {
+                    depth3dPanelOpen_ = false;
+                }
+                renderer_.setDepth3dTuningPanel(depth3dPanelOpen_ && depth3dDockToggleActive(),
                                                 depth3dEffectiveParams(), depth3dTuningDragSlider_);
 #endif
                 // Keep laser active when UI panels, activity, or virtual keyboard are active!
@@ -10362,7 +10363,13 @@ int App::run() {
                     } else if (cb == VulkanRenderer::CtrlButton::FormatToggle) {
 #ifdef PIXELVR_ENABLE_DEPTH3D
                         if (depth3dDockToggleActive()) {
-                            toggleDepth3D();
+                            if (renderer_.depth3dGearHovered()) {
+                                depth3dPanelOpen_ = !depth3dPanelOpen_;
+                                if (depth3dPanelOpen_) depth3dPanelMediaPath_ = cur().path;
+                                depth3dTuningDragSlider_ = -1;
+                            } else {
+                                toggleDepth3D();
+                            }
                         } else
 #endif
                         {
@@ -10458,13 +10465,16 @@ int App::run() {
                     interacted = true;
                 }
 #ifdef PIXELVR_ENABLE_DEPTH3D
-                if (depth3dTuningPanelEnv_ && depth3dDockToggleActive()) {
+                if (depth3dPanelOpen_ && depth3dDockToggleActive()) {
                     const Depth3DTuningHit th = renderer_.depth3dTuningHit();
                     if (in.select && th.onPanel) {
                         const int activeHand = (renderer_.pointerHand() == 0) ? 0 : 1;
-                        if (th.onReset) {
+                        if (th.onClose) {
+                            depth3dPanelOpen_ = false;
+                            depth3dTuningDragSlider_ = -1;
+                        } else if (th.onReset) {
                             settings_.resetDepth3DDefaults();
-                            renderer_.setScreenTitle(selectedScreen_, "2D to 3D tuning reset", 2.0f);
+                            renderer_.setScreenTitle(selectedScreen_, "3D settings reset", 2.0f);
                             xr_.triggerHaptic(activeHand, 0.020f, 0.0f, 0.45f);
                         } else if (th.slider >= 0 && th.step >= 0) {
                             depth3dTuningDragSlider_ = th.slider;
@@ -10482,7 +10492,7 @@ int App::run() {
             // Continue or finish an active 3D tuning slider drag (saves once on release).
             if (depth3dTuningDragSlider_ >= 0) {
                 const bool canDrag = barOk && !wasHudDismissed && renderer_.controlBarVisible() &&
-                                     depth3dTuningPanelEnv_ && depth3dDockToggleActive() && in.selectHeld;
+                                     depth3dPanelOpen_ && depth3dDockToggleActive() && in.selectHeld;
                 if (canDrag) {
                     const int step = renderer_.depth3dTuningDragStep(depth3dTuningDragSlider_);
                     if (step >= 0 && settings_.setDepth3dSliderStep(depth3dTuningDragSlider_, step, /*saveNow=*/false)) {
@@ -10983,7 +10993,7 @@ int App::run() {
                 renderer_.setHudLabels(fLabel, aLabel, sLabel, !cur().picture, aEnabled, fActive, fDepth3d);
                 renderer_.setHudTips(fTip, aTip, sTip);
 #ifdef PIXELVR_ENABLE_DEPTH3D
-                renderer_.setDepth3dTuningPanel(depth3dTuningPanelEnv_ && depth3dDockToggleActive(),
+                renderer_.setDepth3dTuningPanel(depth3dPanelOpen_ && depth3dDockToggleActive(),
                                                 depth3dEffectiveParams(), depth3dTuningDragSlider_);
 #endif
                 renderer_.setTransport(controlsUp, progress, paused || (cur().picture && cur().open && !cur().show.playing()),

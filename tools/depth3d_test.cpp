@@ -982,7 +982,7 @@ static bool selfTestShaderParity() {
     return true;
 }
 
-static bool selfTestTuningStrip() {
+static bool selfTestTuningPanel() {
     // 1. Shared slider specs: every slider has 2..10 steps, exact step <-> fraction round-trip,
     //    and default value matches a discrete step whose formatted string matches its label.
     const Depth3DParams defP;
@@ -1040,7 +1040,8 @@ static bool selfTestTuningStrip() {
             return (r.cx - r.hw) >= pLeft - 1e-5f && (r.cx + r.hw) <= pRight + 1e-5f &&
                    (r.cy - r.hh) >= pBottom - 1e-5f && (r.cy + r.hh) <= pTop + 1e-5f;
         };
-        if (!insidePanel(lay.resetBtn)) return false;
+        if (!insidePanel(lay.resetBtn) || !insidePanel(lay.closeBtn) ||
+            rectsOverlap(lay.resetBtn, lay.closeBtn)) return false;
         for (int i = 0; i < kDepth3DSliderCount; ++i) {
             const Depth3DTuningSliderGeom& g = lay.sliders[i];
             if (!insidePanel(g.card) || rectsOverlap(g.card, lay.resetBtn)) return false;
@@ -1057,26 +1058,55 @@ static bool selfTestTuningStrip() {
     if (!checkLayout(layNoStrip, kDockTop + kGap) ||
         !checkLayout(layWithStrip, kDockTop + kGap + kFilmstripH + kGap) ||
         std::fabs((layWithStrip.panel.cy - layNoStrip.panel.cy) - (kFilmstripH + kGap)) > 1e-4f) {
-        std::fprintf(stderr, "self-test FAILED (tuning strip layout geometry)\n");
+        std::fprintf(stderr, "self-test FAILED (3D settings panel layout geometry)\n");
         return false;
     }
 
-    // 3. Hit testing & continuous drag clamping.
+    // 3. Pure pill hit zones, panel close policy, panel controls and drag clamping.
+    const Depth3DPillHit pillBody = depth3dHitTestPill(0.62f, -0.91f, 0.62f, -0.91f, 0.21f, 0.028f);
+    const Depth3DPillHit pillGear = depth3dHitTestPill(0.62f + 0.21f - 0.034f, -0.91f,
+                                                       0.62f, -0.91f, 0.21f, 0.028f);
+    const Depth3DPillHit pillMiss = depth3dHitTestPill(-0.2f, 0.0f, 0.62f, -0.91f, 0.21f, 0.028f);
+    if (!pillBody.body || pillBody.gear || !pillGear.gear || pillGear.body ||
+        pillMiss.body || pillMiss.gear ||
+        depth3dPanelShouldClose(true, false, true) != true ||
+        depth3dPanelShouldClose(true, true, false) != true ||
+        depth3dPanelShouldClose(true, true, true, false) != true ||
+        depth3dPanelShouldClose(true, true, true) ||
+        depth3dPanelShouldClose(false, false, false)) {
+        std::fprintf(stderr, "self-test FAILED (3D pill hit zones or panel close rules)\n");
+        return false;
+    }
+    for (int i = 0; i < kDepth3DSliderCount; ++i) {
+        const Depth3DSliderSpec& spec = depth3dSliderSpec(i);
+        if (spec.label == nullptr || *spec.label == '\0' || spec.explanation == nullptr ||
+            *spec.explanation == '\0' || spec.count <= 0 || spec.defaultValue != depth3dSliderGetValue(Depth3DParams{}, i)) {
+            std::fprintf(stderr, "self-test FAILED (3D slider copy/default completeness at %d)\n", i);
+            return false;
+        }
+    }
+
+    // 4. Hit testing & continuous drag clamping.
     const Depth3DTuningHit missBelow = depth3dHitTestTuning(layNoStrip, 0.0f, kDockTop - 0.05f);
     const Depth3DTuningHit missAbove = depth3dHitTestTuning(layNoStrip, 0.0f, layNoStrip.panel.cy + layNoStrip.panel.hh + 0.05f);
     if (missBelow.onPanel || missAbove.onPanel) {
-        std::fprintf(stderr, "self-test FAILED (tuning strip miss outside panel)\n");
+        std::fprintf(stderr, "self-test FAILED (3D settings panel miss outside panel)\n");
         return false;
     }
     const Depth3DTuningHit hitReset = depth3dHitTestTuning(layNoStrip, layNoStrip.resetBtn.cx, layNoStrip.resetBtn.cy);
     if (!hitReset.onPanel || !hitReset.onReset || hitReset.slider >= 0) {
-        std::fprintf(stderr, "self-test FAILED (tuning strip reset hit)\n");
+        std::fprintf(stderr, "self-test FAILED (3D settings panel reset hit)\n");
+        return false;
+    }
+    const Depth3DTuningHit hitClose = depth3dHitTestTuning(layNoStrip, layNoStrip.closeBtn.cx, layNoStrip.closeBtn.cy);
+    if (!hitClose.onPanel || !hitClose.onClose || hitClose.onReset || hitClose.slider >= 0) {
+        std::fprintf(stderr, "self-test FAILED (3D panel close hit)\n");
         return false;
     }
     // Panel margin between Reset button and top edge catches laser without triggering Reset or any slider.
     const Depth3DTuningHit hitPlate = depth3dHitTestTuning(layNoStrip, layNoStrip.resetBtn.cx, layNoStrip.badgeY);
     if (!hitPlate.onPanel || hitPlate.onReset || hitPlate.slider >= 0) {
-        std::fprintf(stderr, "self-test FAILED (tuning strip plate catch)\n");
+        std::fprintf(stderr, "self-test FAILED (3D settings panel plate catch)\n");
         return false;
     }
     for (int i = 0; i < kDepth3DSliderCount; ++i) {
@@ -1086,18 +1116,18 @@ static bool selfTestTuningStrip() {
         const Depth3DTuningHit hRight = depth3dHitTestTuning(layNoStrip, g.trackX1, g.trackY);
         if (!hLeft.onPanel || hLeft.slider != i || hLeft.step != 0 ||
             !hRight.onPanel || hRight.slider != i || hRight.step != spec.count - 1) {
-            std::fprintf(stderr, "self-test FAILED (tuning strip slider %d endpoint hits)\n", i);
+            std::fprintf(stderr, "self-test FAILED (3D settings panel slider %d endpoint hits)\n", i);
             return false;
         }
         // Drag past either end clamps cleanly to 0 / count-1 regardless of vertical position.
         if (depth3dTuningDragStep(layNoStrip, i, g.trackX0 - 0.50f) != 0 ||
             depth3dTuningDragStep(layNoStrip, i, g.trackX1 + 0.50f) != spec.count - 1) {
-            std::fprintf(stderr, "self-test FAILED (tuning strip slider %d drag clamp)\n", i);
+            std::fprintf(stderr, "self-test FAILED (3D settings panel slider %d drag clamp)\n", i);
             return false;
         }
     }
 
-    // 4. Shared SettingsMenu sync & deferred save during drag (in scratch HOME).
+    // 5. Shared SettingsMenu sync & deferred save during drag (in scratch HOME).
     namespace fs = std::filesystem;
     const fs::path scratch = fs::temp_directory_path() /
                              ("pixelvr-depth3d-tuning-" + std::to_string(static_cast<long>(::getpid())));
@@ -1137,7 +1167,7 @@ static bool selfTestTuningStrip() {
             }
         }
         if (!rowSynced) {
-            std::fprintf(stderr, "self-test FAILED (Settings row out of sync with dock tuning strip)\n");
+            std::fprintf(stderr, "self-test FAILED (Settings row out of sync with dock 3D settings panel)\n");
             ok = false;
         }
         {
@@ -1177,7 +1207,7 @@ static bool selfTestTuningStrip() {
     restoreHome();
     if (!ok) return false;
 
-    std::printf("SELFTEST tuning_strip=OK sliders=%d panel_h=%.3fm\n",
+    std::printf("SELFTEST settings_panel=OK sliders=%d panel_h=%.3fm\n",
                 kDepth3DSliderCount, layNoStrip.panel.hh * 2.0f);
     return true;
 }
@@ -1189,7 +1219,7 @@ int main(int argc, char** argv) {
         if (!selfTestReferenceWarp()) return 6;
         if (!selfTestRendererSlotState()) return 6;
         if (!selfTestShaderParity()) return 6;
-        if (!selfTestTuningStrip()) return 6;
+        if (!selfTestTuningPanel()) return 6;
         std::printf("ALL DEPTH3D SELF-TESTS OK\n");
         return 0;
     }
@@ -1205,7 +1235,7 @@ int main(int argc, char** argv) {
     if (!selfTestReferenceWarp()) return 6;
     if (!selfTestRendererSlotState()) return 6;
     if (!selfTestShaderParity()) return 6;
-    if (!selfTestTuningStrip()) return 6;
+    if (!selfTestTuningPanel()) return 6;
 
     float strength = kDepth3DDefaultStrength;
     bool preferVulkan = depth3dDefaultPreferVulkan();

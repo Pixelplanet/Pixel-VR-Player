@@ -1127,23 +1127,15 @@ void SettingsMenu::refresh() {
             Action::CycleDepth3DSmoothing,
             Action::CycleDepth3DEdgeGuard,
         };
-        static constexpr const char* kSliderNotes[kDepth3DSliderCount] = {
-            "Overall 3D depth strength, 0 to 2 (default 0.40). Higher = stronger separation. Press Y to reset.",
-            "Which depth sits at the screen (default 35% front; old was 15%). More = more pops out in front, less behind. Press Y to reset.",
-            "Safety ceiling on pop-out in front of the screen (% of width/eye, default 0.25%). Only clamps above current Strength (~0.08% at default 0.40); acts mostly at higher Strength or more front Screen Plane. Press Y to reset.",
-            "Safety ceiling on depth behind the screen (% of width/eye, default 0.40%). Only clamps above current Strength (~0.16% at default 0.40); acts mostly at higher Strength to prevent eye divergence. Press Y to reset.",
-            "Temporal blend speed between depth maps (default Medium). Higher steadies shimmer; lower reacts faster. Press Y to reset.",
-            "Occlusion cliff guard and border softness (default Medium). Higher cuts edge stretching around foreground objects. Press Y to reset.",
-        };
         for (int i = 0; i < kDepth3DSliderCount; ++i) {
             const Depth3DSliderSpec& spec = depth3dSliderSpec(i);
             const int stepIdx = depth3dSliderStepForParams(curP, i);
             choice(spec.label, depth3dSliderFormatValue(curP, i), spec.count, stepIdx, kSliderActions[i], true,
                    spec.names);
-            rows_.back().note = kSliderNotes[i];
+            rows_.back().note = spec.explanation;
         }
 
-        rows_.push_back({"Reset to Defaults", "Restore default tuning", Action::ResetDepth3DDefaults});
+        rows_.push_back({"Reset 3D settings", "Restore default tuning", Action::ResetDepth3DDefaults});
         rows_.back().note = "Reset all 2D-to-3D tuning sliders to defaults (keeps 2D to 3D On/Off as set).";
         rows_.push_back({"Back to Display & Cinema", "", Action::Back});
 #endif
@@ -1929,27 +1921,27 @@ bool SettingsMenu::resetSelectedDepth3DRow() {
         case Action::CycleDepth3DStrength:
             depth3dSessionStrength_ = -1.0f;
             depth3dParams_.strength = kDepth3DDefaultStrength;
-            msg = "Depth Strength reset to default (0.40).";
+            msg = "Depth reset to default (0.30).";
             break;
         case Action::CycleDepth3DPlane:
             depth3dParams_.zeroPlane = kDepth3DDefaultZeroPlane;
-            msg = "Screen Plane reset to default (35% front).";
+            msg = "Screen distance reset to default (35% front).";
             break;
         case Action::CycleDepth3DNearCap:
             depth3dParams_.maxNearUv = kDepth3DDefaultMaxNearUv;
-            msg = "Pop-out Limit reset to default (0.25%).";
+            msg = "Pop-out limit reset to default (0.15%).";
             break;
         case Action::CycleDepth3DFarCap:
             depth3dParams_.maxFarUv = kDepth3DDefaultMaxFarUv;
-            msg = "Background Limit reset to default (0.40%).";
+            msg = "Background depth reset to default (0.40%).";
             break;
         case Action::CycleDepth3DSmoothing:
             depth3dParams_.smoothing = kDepth3DDefaultSmoothing;
-            msg = "Depth Smoothing reset to default (Medium).";
+            msg = "Smoothness reset to default (Smooth).";
             break;
         case Action::CycleDepth3DEdgeGuard:
             depth3dParams_.edgeGuard = kDepth3DDefaultEdgeGuard;
-            msg = "Edge Softness reset to default (Medium).";
+            msg = "Edge softness reset to default (Strong).";
             break;
         default:
             return false;

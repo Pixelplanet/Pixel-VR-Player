@@ -294,7 +294,7 @@ constexpr float kStripGapY = 0.024f;  // dock top -> strip bottom, and strip top
 inline float stripCentreY() { return kBarY + kDockHalfH + kStripGapY + 0.5f * VulkanRenderer::kFilmstripCellH; }
 inline float stripRoomY() { return kStripGapY + VulkanRenderer::kFilmstripCellH + kStripGapY; }
 #ifdef PIXELVR_ENABLE_DEPTH3D
-// Test-only 3D tuning strip (PIXELVR_2D3D_TUNING=1): sits right above the dock, or stacks above the filmstrip.
+// 3D settings panel: sits above the dock, or stacks above the filmstrip.
 inline float depth3dTuningRoomY() { return kDepth3DTuningPanelH + kStripGapY; }
 inline Depth3DTuningLayout depth3dTuningLayout(bool stripOn) {
     const float anchorBottom = kBarY + kDockHalfH + (stripOn ? stripRoomY() : kStripGapY);
@@ -312,7 +312,7 @@ constexpr float kBarFill = 0.4f;           // the bar layer: the bar's share of 
 constexpr float kFilmstripReturnR = 0.030f;    // "back to the current one": a round button
 constexpr float kFilmstripReturnGap = 0.014f;  // (right of the strip)
 // The row above the dock that the return hint, a pill's tooltip and the plugin gauge use (their centre
-// 4 cm above the dock's top edge): moves up for the filmstrip and/or test-only 3D tuning strip.
+// 4 cm above the dock's top edge): moves up for the filmstrip and/or 3D settings panel.
 inline float dockOverlayY(bool stripOn, bool tuningOn = false) {
 #ifdef PIXELVR_ENABLE_DEPTH3D
     const float tuningRoom = tuningOn ? depth3dTuningRoomY() : 0.0f;
@@ -4023,6 +4023,7 @@ void VulkanRenderer::updatePointer() {
     depth3dTuningHit_ = {};
     depth3dTuningPtrValid_ = false;
     depth3dTuningPtrX_ = 0.0f;
+    depth3dGearHovered_ = false;
 #endif
     screenSkipSlot_ = -1;
     // (A single flat screen too: it can be dragged with the trigger.)
@@ -4645,6 +4646,19 @@ void VulkanRenderer::updatePointer() {
                 if (cb == CtrlButton::FormatToggle && !hudFormatEnabled_) continue;
                 const CtrlButtonRect r = get_ctrl_button_rect(b);
                 if (r.hw <= 0.0f) continue;
+#ifdef PIXELVR_ENABLE_DEPTH3D
+                if (cb == CtrlButton::FormatToggle && hudFormatDepth3d_) {
+                    const Depth3DPillHit ph = depth3dHitTestPill(hx, hyy, r.cx, r.cy, r.hw, r.hh);
+                    if (!ph.body && !ph.gear) continue;
+                    hitHere(world.x, world.y, world.z);
+                    pointerButton_ = b;
+                    pointerOnDock_ = true;
+                    depth3dGearHovered_ = ph.gear;
+                    best = b;
+                    bestOut = 0.0f;
+                    break;
+                }
+#endif
                 const bool pill = r.hw > r.hh * 1.5f;
                 const float pad = pill ? 0.006f : 0.010f;
                 const float dx = std::max(std::fabs(hx - r.cx) - r.hw, 0.0f);
@@ -4701,7 +4715,7 @@ void VulkanRenderer::updatePointer() {
             }
         }
 #ifdef PIXELVR_ENABLE_DEPTH3D
-        // Test-only 3D tuning strip above the dock (or stacked above the filmstrip when shown).
+        // 3D settings panel above the dock (or stacked above the filmstrip when shown).
         if (depth3dTuningVisible_) {
             const bool stripOn = filmstrip_.active && !filmstrip_.items.empty();
             const Depth3DTuningLayout tl = depth3dTuningLayout(stripOn);
@@ -5228,7 +5242,7 @@ void VulkanRenderer::renderLayersBefore(XrContext& xr, const XrView* views, uint
             above = std::max(above, stackRoom + 0.040f + 0.026f + 0.062f * rows);
         }
         // While the timeline is pointed at, the scrub bubble and its keyframe preview rise above the
-        // dock: one strip higher still when the filmstrip / tuning strip shows.
+        // dock: one strip higher still when the filmstrip / 3D panel shows.
         const float top = kBarY + (pointerOnTimeline_ ? std::max(0.40f + stackRoom, kDockHalfH + above)
                                                        : kDockHalfH + above) + kMargin;
         pass.cx = 0.0f;
@@ -9095,8 +9109,19 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
 
             // Right flank pills: projection / format, audio, screen
             const CtrlButtonRect rF = get_ctrl_button_rect(static_cast<int>(CtrlButton::FormatToggle));
-            drawFitCentered(rF.cx, rF.cy, rF.hw * 1.88f, pillSc,
+            drawFitCentered(rF.cx - (hudFormatDepth3d_ ? 0.012f : 0.0f), rF.cy,
+                            rF.hw * (hudFormatDepth3d_ ? 1.42f : 1.88f), pillSc,
                             hudFormatEnabled_ ? themeTextCol : pillDisabledCol, hudFormat_);
+#ifdef PIXELVR_ENABLE_DEPTH3D
+            if (hudFormatDepth3d_) {
+                const float gx = rF.cx + rF.hw - 0.034f;
+                if (depth3dGearHovered_) {
+                    drawGlow(vpPanel, gx, rF.cy, 0.025f, 0.025f, tok::kGlowSpread, hoverGlow);
+                }
+                drawUiElement(vpPanel, gx, rF.cy, 0.016f, 0.016f, UiShape::Settings,
+                              depth3dGearHovered_ ? themeTextCol : textSecondaryCol);
+            }
+#endif
 
             const CtrlButtonRect rA = get_ctrl_button_rect(static_cast<int>(CtrlButton::AudioToggle));
             if (rA.hw > 0.0f) {
@@ -9237,8 +9262,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
         }
 #ifdef PIXELVR_ENABLE_DEPTH3D
         // ---------------------------------------------------------------------
-        // Test-only 3D tuning strip above the dock (only when PIXELVR_2D3D_TUNING=1).
-        // Stacks cleanly above the filmstrip when the filmstrip is visible.
+        // 3D settings panel above the dock. It stacks above the filmstrip when visible.
         // ---------------------------------------------------------------------
         if (depth3dTuningVisible_) {
             const bool stripOn = filmstrip_.active && !filmstrip_.items.empty();
@@ -9324,12 +9348,26 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                     withHeadingFont([&] {
                         drawFit(rightX - valW, g.labelY, 0.20f, scBody, hovered ? accentTextCol : themeTextCol, valStr);
                     });
+                    drawFit(leftX, g.labelY - 0.035f, rightX - leftX, scCaption, textSecondaryCol,
+                            spec.explanation);
                 }
                 withHeadingFont([&] {
-                    drawFitCentered(tl.resetBtn.cx, tl.badgeY, tl.resetBtn.hw * 2.0f, scCaption, accentTextCol,
-                                    "3D TUNE");
+                    drawFit(-tl.panel.hw + 0.025f, tl.titleY, 0.56f, scBody, accentTextCol, "3D settings");
                 });
-                drawFitCentered(tl.resetBtn.cx, tl.resetBtn.cy, tl.resetBtn.hw * 1.80f, scBody, themeTextCol, "Reset");
+                drawFit(-tl.panel.hw + 0.025f, tl.hintY, tl.panel.hw * 1.78f, scCaption, textSecondaryCol,
+                        "Takes effect immediately. If your eyes feel strained, lower Depth or Pop-out limit.");
+                drawFitCentered(tl.resetBtn.cx, tl.resetBtn.cy, tl.resetBtn.hw * 1.80f, scCaption, themeTextCol,
+                                "Reset");
+                if (depth3dTuningHit_.onClose) {
+                    drawGlow(vpPanel, tl.closeBtn.cx, tl.closeBtn.cy, tl.closeBtn.hw, tl.closeBtn.hh,
+                             tok::kGlowSpread, hoverGlow);
+                }
+                drawBox(vpPanel, tl.closeBtn.cx, tl.closeBtn.cy, tl.closeBtn.hw, tl.closeBtn.hh,
+                        depth3dTuningHit_.onClose ? glassCardHoverT.data() : glassControlT.data(),
+                        tok::kRadiusPill, depth3dTuningHit_.onClose ? tok::kBorderStrong : tok::kBorderRest,
+                        depth3dTuningHit_.onClose ? btnBorderHover : kGlassRim);
+                drawUiElement(vpPanel, tl.closeBtn.cx, tl.closeBtn.cy, 0.014f, 0.014f, UiShape::Close,
+                              depth3dTuningHit_.onClose ? themeTextCol : textSecondaryCol);
                 flushText();
             }
         }
@@ -16795,6 +16833,9 @@ std::string VulkanRenderer::dockTooltip(int button) const {
         // (The flank pills normally say what they do on themselves; in 2D-to-3D mode their
         // tooltips clarify the 3D toggle and that Format moved into Tracks.)
         case CtrlButton::FormatToggle:
+#ifdef PIXELVR_ENABLE_DEPTH3D
+            if (depth3dGearHovered_) return depth3dTuningVisible_ ? "Close 3D settings" : "Open 3D settings";
+#endif
             return hudFormatDepth3d_ ? hudTipFormat_ : std::string();
         case CtrlButton::AudioToggle:
             return hudFormatDepth3d_ ? hudTipAudio_ : std::string();

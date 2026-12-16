@@ -1,6 +1,6 @@
-# 2D-to-3D prototype
+# 2D-to-3D
 
-This is a playable, experimental path for flat mono video. It is compiled out by
+This feature converts eligible flat mono video to stereo 3D. It is compiled out by
 default (`-DPIXELVR_ENABLE_DEPTH3D=ON` enables it; when compiled out, the player
 is completely unchanged). With the feature compiled in and the ZipDepth model
 installed:
@@ -69,79 +69,44 @@ No environment variable is needed once built with `-DPIXELVR_ENABLE_DEPTH3D=ON`
   standard **3D / VR Format** menu. All other dock pills (including **Loop**)
   stay in place.
 
-### Live tuning sliders (`Settings > Display & Cinema > 2D to 3D`)
+### 3D settings panel and sliders
 
-All tuning sliders apply **live while the video plays** behind the settings
-panel, save to `settings.conf`, and support clicking individual steps, Left /
-Right stepping, **Y (`Options`)** to reset the highlighted slider to its
-default, and a **`Reset to Defaults`** row to restore all tuning sliders at once.
+Point at the gear at the right end of the dock's **3D: Off / On** pill to open
+or close the live settings panel. The pill body still toggles 3D. A close button
+on the panel also dismisses it. The panel closes when the dock hides or the
+current video stops being eligible. Settings are saved to `settings.conf` and
+shared with **Settings > Display & Cinema > 2D to 3D**. Click or drag a slider;
+press **Y (Options)** on a Settings row to reset that slider, or choose **Reset
+3D settings** to restore all six defaults.
 
-| Slider | Range | Default | What it controls |
+| Slider | Range | Default | Explanation |
 | --- | --- | --- | --- |
-| **Depth Strength** | `0.00` .. `2.00` | **`0.40`** | Overall disparity multiplier (0.00 = flat, 1.00 = 0.6%/eye raw range). |
-| **Screen Plane** | `10% front` .. `70% front` (`zeroPlane` `0.90` .. `0.30`) | **`35% front`** (`0.65`) | Which depth sits at the screen plane (0 disparity). Higher = more of the scene pops out in front and less pushes behind. |
-| **Pop-out Limit** | `0.00%` .. `1.00%` / eye (9 steps starting at `0.00%`, `0.05%`, `0.10%`) | **`0.25%`** / eye | Hard safety ceiling on crossed (near) disparity in front of the screen. Only clamps above the current Strength (~`0.08%` at default `0.40`); primarily acts at higher Strength or more forward Screen Plane (or when lowered to `0.00%`–`0.05%`). |
-| **Background Limit** | `0.05%` .. `1.00%` / eye (9 steps starting at `0.05%`, `0.10%`, `0.15%`) | **`0.40%`** / eye | Hard safety ceiling on uncrossed (far) disparity behind the screen. Only clamps above the current Strength (~`0.16%` at default `0.40`); primarily acts at higher Strength to prevent eye divergence (or when lowered to `0.05%`–`0.15%`). |
-| **Depth Smoothing** | `Off` .. `Max` (`0.00` .. `1.00`) | **`Medium`** (`0.50`) | Temporal smoothing speed (controls both worker IIR alpha and GPU depth cross-fade duration; scene cuts still snap). |
-| **Edge Softness** | `Off` .. `Max` (`0.00` .. `1.00`) | **`Medium`** (`0.50`) | Disocclusion cliff guard threshold (`1.0` off → `0.15` medium → `0.02` max) and horizontal border fade (`1%` → `2%` → `3%`). |
+| **Depth** | `0.00` .. `2.00` | **`0.30`** | How strong the 3D effect looks overall. |
+| **Screen distance** | `10% front` .. `70% front` | **`35% front`** | Lower lets more of the picture come out toward you. |
+| **Pop-out limit** | `0.00%` .. `1.00%` / eye | **`0.15%`** / eye | How far things may come out; lower it if your eyes feel strained. |
+| **Background depth** | `0.05%` .. `1.00%` / eye | **`0.40%`** / eye | How far the background sits behind the screen. |
+| **Smoothness** | `Off` .. `Max` | **`Smooth`** | Higher calms flicker but reacts slower to cuts. |
+| **Edge softness** | `Off` .. `Max` | **`Strong`** | Softens object outlines to hide doubled edges. |
 
-### Why these defaults were chosen
+The panel says: “Takes effect immediately. If your eyes feel strained, lower
+Depth or Pop-out limit.” The Settings page uses the same slider names and
+explanations.
 
-The earlier prototype used `strength = 0.50`, `zeroPlane = 0.85` (15% front),
-`farCap = 0.60%/eye`, and `nearCap = 0.15%/eye`. On-headset feedback on a 25 fps
-flat clip reported smooth playback (0 dropped frames, ~22 ms depth) but noted
-eye fatigue from too much background depth and asked for slightly less depth
-behind, a bit more in front, and slightly less overall.
+### Comfort notes
 
-Because `dampNear()` compresses the 95th depth percentile to ~0.89, a fixed
-zero-plane at `0.85` pushed almost the entire scene behind the screen (~0.255%
-per eye uncrossed vs ~0.012% per eye crossed at p95). The new defaults address
-all three points directly:
-
-- **~39% less depth behind the screen:** shifting `zeroPlane` from `0.85` to
-  `0.65` (`35% front`, ~24% reduction on its own) together with lowering
-  `strength` from `0.50` to `0.40` (~20% overall) lowers far background shift
-  at `d = 0` from `0.255%/eye` to `0.156%/eye`.
-- **Gentle foreground presence in front of the screen:** at `d = 0.89` (p95),
-  foreground now sits at `+0.058%/eye` (`+0.084%/eye` at `d = 1.0`).
-- **~20% less total disparity:** overall range drops from `0.30%/eye` (`0.60%`
-  binocular) to `0.24%/eye` (`0.48%` binocular).
-- **Non-clipping safety ceilings at default Strength:** the default **Pop-out
-  Limit** (`0.25%/eye`, up from `0.15%`) and **Background Limit** (`0.40%/eye`,
-  down from `0.60%`) intentionally sit above the default `strength = 0.40`
-  peaks (`+0.084%` / `-0.156%`) so the default depth gradient is not flattened;
-  they kick in as comfort ceilings when testing higher **Depth Strength**
-  (`> ~1.0`) or pushing **Screen Plane** further forward, while the low steps
-  (`0.00%`–`0.15%`) allow explicit clamping even at default strength.
-
-### Test-only dock 3D tuning strip (`PIXELVR_2D3D_TUNING=1`)
-
-For quick live testing without opening Settings every time, launch with
-`PIXELVR_2D3D_TUNING=1`:
-
-```sh
-PIXELVR_2D3D_TUNING=1 build/bin/pixelvr /path/to/flat-video.mp4
-```
-
-- Adds a compact frosted tuning strip right above the transport dock (stacking
-  above the folder filmstrip when the filmstrip is shown), visible only while
-  the dock is visible and the selected screen has 2D-to-3D available. Never
-  shown without `PIXELVR_2D3D_TUNING=1` and has no Settings row.
-- Exposes all six tuning sliders (**Depth Strength**, **Screen Plane**,
-  **Pop-out Limit**, **Background Limit**, **Depth Smoothing**, **Edge
-  Softness**) with live printed values, click-to-step and continuous laser drag,
-  plus a **Reset** button.
-- Shares the exact same slider state and `settings.conf` persistence as
-  **Settings › Display & Cinema › 2D to 3D** (changes apply live immediately
-  and save on click / drag release, and both UIs stay in sync).
+The default values are Depth `0.30`, Screen distance `35% front`, Pop-out limit
+`0.15%` per eye, Background depth `0.40%` per eye, Smoothness `Smooth` (`0.65`),
+and Edge softness `Strong` (`0.75`). The near and far limits cap the maximum
+per-eye offset toward and away from the screen. Lower Depth or Pop-out limit if
+the image feels uncomfortable; higher Smoothness reduces flicker but responds
+more slowly after cuts.
 
 ## Environment variables
 
 | Variable | Default | Effect |
 | --- | --- | --- |
 | `PIXELVR_2D3D` | unset (uses `settings.conf`, default Off) | Set `1` to force 2D-to-3D on at launch for this session |
-| `PIXELVR_2D3D_STRENGTH` | unset (uses `settings.conf`, default `0.40`) | Session override for parallax strength (`0.0` .. `2.0`) until changed in Settings or the tuning strip |
-| `PIXELVR_2D3D_TUNING` | unset (off) | Test-only: set `1` to show the live 3D tuning slider strip above the dock while playing eligible flat video |
+| `PIXELVR_2D3D_STRENGTH` | unset (uses `settings.conf`, default `0.30`) | Session override for parallax strength (`0.0` .. `2.0`) until changed in Settings or the dock panel |
 | `PIXELVR_2D3D_GPU` | `0` on `aarch64`, `1` elsewhere | Set `1` to try ncnn Vulkan compute; `0` forces ncnn CPU |
 | `PIXELVR_2D3D_MODEL` | `~/.local/share/pixelvr/depth3d/zipdepth-512x288.ncnn.param` | Override ncnn model `.param` path |
 
@@ -194,15 +159,11 @@ tools/build.sh -DPIXELVR_ENABLE_DEPTH3D=ON -DPIXELVR_BUILD_TOOLS=ON
    single-track video with no subtitles), pick **`Video Format...`**, switch to
    3D SBS and verify the Format pill reverts to **`3D SBS`**, then switch back
    to 2D Flat and verify **`3D: Off / On`** returns.
-4. **Live tuning (Settings & optional dock strip):**
+4. **Live tuning (dock gear & Settings):**
    - Open **Settings › Display & Cinema › 2D to 3D** while a video plays and
      adjust all six sliders live, test **Y** on a slider to reset that row, and
-     test **Reset to Defaults**.
-   - For faster testing directly from the dock, relaunch with
-     `PIXELVR_2D3D_TUNING=1 build/bin/pixelvr /path/to/flat-1080p.mp4`, drag and
-     click-to-step the sliders above the dock (and with a folder filmstrip open
-     to verify stacking), click **Reset**, and confirm Settings shows the exact
-     same values.
+     test **Reset 3D settings**. Also open the panel from the 3D pill gear and
+     verify its close button, slider drag, and reset button.
 5. **Persistence:** close and reopen the player to confirm `3D: On / Off` and
    slider values persist in `~/.config/pixelvr/settings.conf`.
 
@@ -212,7 +173,7 @@ Every 5 seconds during video playback, the log prints a summary line (with no
 file names) including the active tuning values when 2D-to-3D is on:
 
 ```text
-PERF 5s: 2d3d=on (cpu) [str=0.40 plane=0.65 near=0.25% far=0.40% smooth=0.50 edge=0.50] | video dropped/late 0, clock waits 0, presented 125 (25.0/25.00 fps, decode 25.0 fps) | depth 22.10 ms, upload 0.08 ms, depth_fps 12.50
+PERF 5s: 2d3d=on (cpu) [str=0.30 plane=0.65 near=0.15% far=0.40% smooth=0.65 edge=0.75] | video dropped/late 0, clock waits 0, presented 125 (25.0/25.00 fps, decode 25.0 fps) | depth 22.10 ms, upload 0.08 ms, depth_fps 12.50
 PERF 5s: 2d3d=off | video dropped/late 0, clock waits 0, presented 125 (25.0/25.00 fps, decode 25.0 fps) | depth 0.00 ms, upload 0.00 ms, depth_fps 0.00
 ```
 
@@ -224,7 +185,7 @@ paths.
 
 ## Headless tests
 
-Pure unit tests (no model required — settings round-trip and session env-override
+Pure unit tests (no model required — pill body/gear hit regions, panel close rules, slider copy completeness, settings reset/round-trip and session env-override
 checks in a scratch `HOME`, model file stamp detection, disparity mapping and
 caps, push-constant packing, smooth fade, renderer slot state machine, reference
 warp sign/caps, and GLSL shader parity between `shaders/quad.frag`,

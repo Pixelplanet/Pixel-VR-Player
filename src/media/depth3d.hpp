@@ -19,18 +19,7 @@ inline constexpr int kDepth3DWidth = 512;
 inline constexpr int kDepth3DHeight = 288;
 
 // Default comfort parameters shared between Settings, the renderer shaders, and tests.
-// Tuned for relaxed viewing on Steam Frame:
-// - Strength 0.40 (0.24%/eye raw range, ~20% gentler overall than the 0.50 prototype)
-// - Zero-disparity plane at 0.65 (35% of depth range pops out in front, 65% behind;
-//   shifting the plane from 0.85 to 0.65 cuts uncrossed background divergence by ~24%,
-//   and combined with lowering Strength from 0.50 to 0.40 cuts far divergence by ~39%:
-//   0.156%/eye vs 0.255%/eye, while giving gentle foreground presence of +0.084%/eye)
-// - Far cap 0.40%/eye (0.80% binocular, down from 0.60%/eye) and Near cap 0.25%/eye
-//   (0.50% binocular, up from 0.15%/eye): hard comfort ceilings that stay non-binding
-//   at default Strength 0.40 and actively clamp when Strength (>~1.0) or Screen Plane
-//   is pushed higher
-// - Smoothing 0.50 (matches the prototype's IIR alpha 0.55 and blend cadence)
-// - Edge guard 0.50 (matches the prototype's 0.15 disocclusion cliff guard and 2% border fade)
+// Current comfort defaults are shared by Settings, the dock panel, renderer, and tests.
 inline constexpr float kDepth3DDefaultStrength = 0.30f;  // owner test 2026-12-15
 inline constexpr float kDepth3DMaxStrength = 2.0f;
 inline constexpr float kDepth3DRangePerStrength = 0.006f;   // per-eye UV range at strength 1.0
@@ -289,7 +278,7 @@ struct Depth3DSlotState {
 
 // ---------------------------------------------------------------------------
 // Shared 2D-to-3D tuning slider definitions (single source of truth for both
-// Settings > Display & Cinema > 2D to 3D and the test-only dock tuning strip).
+// Settings > Display & Cinema > 2D to 3D and the dock settings panel).
 // ---------------------------------------------------------------------------
 enum class Depth3DSliderId : int {
     Strength = 0,
@@ -302,8 +291,8 @@ enum class Depth3DSliderId : int {
 };
 inline constexpr int kDepth3DSliderCount = static_cast<int>(Depth3DSliderId::Count);
 
-// Each slider has <= 10 discrete steps so Settings draws clickable segments and
-// the dock tuning strip snaps to the exact same values.
+// Each slider has <= 10 discrete steps so Settings and the dock panel snap to
+// exactly the same values.
 inline constexpr float kDepth3DStrengthVals[] = {0.00f, 0.20f, 0.30f, 0.40f, 0.50f, 0.70f, 1.00f, 1.30f, 1.60f, 2.00f};
 inline constexpr const char* kDepth3DStrengthNames[] = {
     "0.00", "0.20", "0.30", "0.40", "0.50", "0.70", "1.00", "1.30", "1.60", "2.00"};
@@ -340,6 +329,7 @@ inline constexpr int kDepth3DEdgeGuardCount = 5;
 struct Depth3DSliderSpec {
     Depth3DSliderId id;
     const char* label;
+    const char* explanation;
     const float* values;
     const char* const* names;
     int count;
@@ -348,17 +338,17 @@ struct Depth3DSliderSpec {
 
 inline const Depth3DSliderSpec& depth3dSliderSpec(int idx) {
     static constexpr Depth3DSliderSpec kSpecs[kDepth3DSliderCount] = {
-        {Depth3DSliderId::Strength, "Depth Strength", kDepth3DStrengthVals, kDepth3DStrengthNames,
+        {Depth3DSliderId::Strength, "Depth", "How strong the 3D effect looks overall.", kDepth3DStrengthVals, kDepth3DStrengthNames,
          kDepth3DStrengthCount, kDepth3DDefaultStrength},
-        {Depth3DSliderId::ScreenPlane, "Screen Plane", kDepth3DZeroPlaneVals, kDepth3DZeroPlaneNames,
+        {Depth3DSliderId::ScreenPlane, "Screen distance", "Lower lets more of the picture come out toward you.", kDepth3DZeroPlaneVals, kDepth3DZeroPlaneNames,
          kDepth3DZeroPlaneCount, kDepth3DDefaultZeroPlane},
-        {Depth3DSliderId::PopOutLimit, "Pop-out Limit", kDepth3DNearCapVals, kDepth3DNearCapNames,
+        {Depth3DSliderId::PopOutLimit, "Pop-out limit", "How far things may come out; lower it if your eyes feel strained.", kDepth3DNearCapVals, kDepth3DNearCapNames,
          kDepth3DNearCapCount, kDepth3DDefaultMaxNearUv},
-        {Depth3DSliderId::BackgroundLimit, "Background Limit", kDepth3DFarCapVals, kDepth3DFarCapNames,
+        {Depth3DSliderId::BackgroundLimit, "Background depth", "How far the background sits behind the screen.", kDepth3DFarCapVals, kDepth3DFarCapNames,
          kDepth3DFarCapCount, kDepth3DDefaultMaxFarUv},
-        {Depth3DSliderId::Smoothing, "Depth Smoothing", kDepth3DSmoothVals, kDepth3DSmoothNames,
+        {Depth3DSliderId::Smoothing, "Smoothness", "Higher calms flicker but reacts slower to cuts.", kDepth3DSmoothVals, kDepth3DSmoothNames,
          kDepth3DSmoothCount, kDepth3DDefaultSmoothing},
-        {Depth3DSliderId::EdgeSoftness, "Edge Softness", kDepth3DEdgeGuardVals, kDepth3DEdgeGuardNames,
+        {Depth3DSliderId::EdgeSoftness, "Edge softness", "Softens object outlines to hide doubled edges.", kDepth3DEdgeGuardVals, kDepth3DEdgeGuardNames,
          kDepth3DEdgeGuardCount, kDepth3DDefaultEdgeGuard},
     };
     const int clamped = std::clamp(idx, 0, kDepth3DSliderCount - 1);
@@ -451,8 +441,8 @@ inline std::string depth3dSliderFormatValue(const Depth3DParams& p, int idx) {
 }
 
 // ---------------------------------------------------------------------------
-// Pure layout & hit-test geometry for the test-only dock 3D tuning strip
-// (activated by PIXELVR_2D3D_TUNING=1). Coordinates are panel-local metres.
+// Pure layout & hit-test geometry for the dock 3D settings panel and pill gear.
+// Coordinates are panel-local metres.
 // ---------------------------------------------------------------------------
 struct Depth3DTuningRect {
     float cx = 0.0f;
@@ -476,6 +466,9 @@ struct Depth3DTuningLayout {
     Depth3DTuningRect panel;
     Depth3DTuningSliderGeom sliders[kDepth3DSliderCount];
     Depth3DTuningRect resetBtn;
+    Depth3DTuningRect closeBtn;
+    float titleY = 0.0f;
+    float hintY = 0.0f;
     float badgeY = 0.0f;
     float roomY = 0.0f;  // height + gap reserved above the anchor edge
 };
@@ -486,24 +479,37 @@ struct Depth3DTuningHit {
     int step = -1;         // discrete step under the laser on that slider
     float frac = 0.0f;     // clamped 0..1 position along that slider's track
     bool onReset = false;
+    bool onClose = false;
 };
 
-inline constexpr float kDepth3DTuningPanelH = 0.242f;
+struct Depth3DPillHit { bool body = false; bool gear = false; };
+inline Depth3DPillHit depth3dHitTestPill(float x, float y, float cx, float cy, float hw, float hh) {
+    Depth3DPillHit hit{};
+    if (std::fabs(y - cy) > hh + 0.010f || std::fabs(x - cx) > hw + 0.010f) return hit;
+    // The gear gets a generous 5 cm target at the right edge; the remaining pill body toggles 3D.
+    const float gearCx = cx + hw - 0.034f;
+    hit.gear = std::fabs(x - gearCx) <= 0.030f;
+    hit.body = !hit.gear;
+    return hit;
+}
+
+inline bool depth3dPanelShouldClose(bool requestedOpen, bool dockVisible, bool eligible, bool sameMedia = true) {
+    return requestedOpen && (!dockVisible || !eligible || !sameMedia);
+}
+
+inline constexpr float kDepth3DTuningPanelH = 0.600f;
 
 // `anchorBottomY` is the bottom edge where the strip sits:
 //   dockTop + gapY                    (when the filmstrip is hidden)
 //   dockTop + stripRoomY              (when the filmstrip is visible; stacks above it)
 inline Depth3DTuningLayout depth3dComputeTuningLayout(float anchorBottomY, float dockHalfW, float gapY) {
     Depth3DTuningLayout out{};
-    constexpr float kPadX = 0.026f;
-    constexpr float kPadY = 0.018f;
-    constexpr float kRowH = 0.096f;
-    constexpr float kRowGap = 0.014f;
-    constexpr float kColGap = 0.016f;
-    constexpr float kResetW = 0.148f;
-    constexpr float kResetGap = 0.018f;
-
-    const float panelH = 2.0f * kRowH + kRowGap + 2.0f * kPadY;  // == kDepth3DTuningPanelH (0.242 m)
+    constexpr float kPadX = 0.025f;
+    constexpr float kRowH = 0.148f;
+    constexpr float kRowGap = 0.008f;
+    constexpr float kColGap = 0.020f;
+    constexpr float kResetW = 0.160f;
+    const float panelH = kDepth3DTuningPanelH;
     const float panelHh = 0.5f * panelH;
     const float panelCy = anchorBottomY + panelHh;
     out.panel = {0.0f, panelCy, dockHalfW, panelHh};
@@ -511,27 +517,30 @@ inline Depth3DTuningLayout depth3dComputeTuningLayout(float anchorBottomY, float
 
     const float innerL = -dockHalfW + kPadX;
     const float innerR = dockHalfW - kPadX;
-    out.resetBtn = {innerR - 0.5f * kResetW, panelCy - 0.022f, 0.5f * kResetW, 0.042f};
-    out.badgeY = panelCy + 0.062f;
+    out.titleY = panelCy + panelH * 0.5f - 0.042f;
+    out.hintY = out.titleY - 0.050f;
+    out.resetBtn = {innerR - 0.5f * (kResetW + 0.120f), out.titleY, 0.5f * kResetW, 0.025f};
+    out.closeBtn = {innerR - 0.024f, out.titleY, 0.022f, 0.022f};
+    out.badgeY = out.hintY;
 
-    const float slidersR = innerR - kResetW - kResetGap;
+    const float slidersR = innerR;
     const float gridW = std::max(0.1f, slidersR - innerL);
-    const float colW = (gridW - 2.0f * kColGap) / 3.0f;
+    const float colW = (gridW - kColGap) / 2.0f;
     const float cardHw = 0.5f * colW;
     const float cardHh = 0.5f * kRowH;
-    const float rowCy[2] = {panelCy + 0.5f * (kRowH + kRowGap), panelCy - 0.5f * (kRowH + kRowGap)};
+    const float firstRowCy = out.hintY - 0.094f;
 
     for (int i = 0; i < kDepth3DSliderCount; ++i) {
-        const int row = i / 3;
-        const int col = i % 3;
+        const int row = i / 2;
+        const int col = i % 2;
         const float cx = innerL + cardHw + static_cast<float>(col) * (colW + kColGap);
-        const float cy = rowCy[row];
+        const float cy = firstRowCy - static_cast<float>(row) * (kRowH + kRowGap);
         Depth3DTuningSliderGeom& g = out.sliders[i];
         g.card = {cx, cy, cardHw, cardHh};
-        g.labelY = cy + 0.020f;
-        g.trackY = cy - 0.020f;
-        g.trackX0 = cx - cardHw + 0.024f;
-        g.trackX1 = cx + cardHw - 0.024f;
+        g.labelY = cy + 0.047f;
+        g.trackY = cy - 0.040f;
+        g.trackX0 = cx - cardHw + 0.045f;
+        g.trackX1 = cx + cardHw - 0.045f;
     }
     return out;
 }
@@ -551,6 +560,10 @@ inline Depth3DTuningHit depth3dHitTestTuning(const Depth3DTuningLayout& layout, 
     hit.onPanel = true;
     if (layout.resetBtn.contains(hx, hy, 0.008f, 0.008f)) {
         hit.onReset = true;
+        return hit;
+    }
+    if (layout.closeBtn.contains(hx, hy, 0.008f, 0.008f)) {
+        hit.onClose = true;
         return hit;
     }
     for (int i = 0; i < kDepth3DSliderCount; ++i) {
