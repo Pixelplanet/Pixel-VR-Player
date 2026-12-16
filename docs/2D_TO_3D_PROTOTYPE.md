@@ -45,8 +45,9 @@ installed:
   - When OpenXR screen composition layers are active, the screen layer renders
     the left and right eye views side-by-side and submits per-eye composition
     layers so video and subtitles stay crisp.
-- 360/180, native SBS/TB stereo, secondary screens, web screens, pictures, and
-  music views stay on the existing path untouched.
+- 360/180, native SBS/TB stereo, web screens, pictures, and music views stay on
+  the existing path untouched. Eligible flat mono MediaEngine video can use
+  2D-to-3D on any screen, with one shared worker and one active screen at a time.
 
 ## In-VR controls
 
@@ -55,14 +56,18 @@ No environment variable is needed once built with `-DPIXELVR_ENABLE_DEPTH3D=ON`
 
 ### Dock toggle (`3D: Off` / `3D: On`)
 
-- On the **main screen (Screen 1)** while playing a **flat 2D mono video** with
-  the model installed, the dock's **Format pill** becomes **`3D: Off`** /
-  **`3D: On`** (lit with an accent rim when on).
-- Tapping it toggles 2D-to-3D immediately and fades the disparity in or out
-  smoothly over ~0.3 s.
-- On every other video (native 3D SBS/TB/FS, 180°/360°, secondary screens,
-  pictures, web screens, or if the model is missing), the Format pill behaves
-  identically to a normal build.
+- On any screen playing a **flat 2D mono MediaEngine video** with the model
+  installed, the selected screen's dock **Format pill** becomes **`3D: Off`** /
+  **`3D: On`** (lit with an accent rim only on the active screen).
+- Tapping an inactive screen's pill moves 3D there live: the old screen fades
+  to 2D and the new screen fades in after its first depth map is ready. Tapping
+  the active screen's pill turns 3D off. Both fades take ~0.3 s.
+- If saved 3D is On and no screen owns the worker, a newly opened eligible video
+  claims it. If another screen owns it, the new video starts in 2D. Closing the
+  owner or making its video ineligible frees the worker without moving it
+  automatically. The saved On/Off preference and six slider values are shared.
+- Native 3D SBS/TB/FS, 180°/360°, pictures, web screens, music views, and videos
+  without a usable model remain ineligible.
 - Because a side-by-side or VR file misdetected as flat 2D must still be
   fixable, the **Tracks** pill menu adds a **`Video Format...`** row on every
   video screen (even single-track videos with no subtitles) that opens the
@@ -152,9 +157,14 @@ tools/build.sh -DPIXELVR_ENABLE_DEPTH3D=ON -DPIXELVR_BUILD_TOOLS=ON
    build/bin/pixelvr /path/to/flat-1080p.mp4
    build/bin/pixelvr /path/to/flat-4k.mp4
    ```
-2. **Dock toggle & fade:** verify the dock's Format pill reads **`3D: Off`** on
-   Screen 1, toggles smoothly to **`3D: On`** (accent rim, ~0.3 s disparity fade
-   in) and back to **`3D: Off`** (~0.3 s fade out).
+2. **Two screens and live hand-over:** open two flat mono videos side by side.
+   With saved 3D On, the first eligible video should claim 3D and the second
+   should show **`3D: Off`**. Select the second screen and turn 3D on: verify
+   the first fades to 2D over ~0.3 s and the second fades in after depth is
+   ready, with no restart or playback interruption. The pill should say On
+   only for the active screen. Turn it off on that screen and verify the fade.
+   Close the owner and confirm 3D is free; a later eligible video should claim
+   it because the saved preference is still On.
 3. **Tracks → Video Format...:** open the **Tracks** pill (including on a
    single-track video with no subtitles), pick **`Video Format...`**, switch to
    3D SBS and verify the Format pill reverts to **`3D SBS`**, then switch back
@@ -186,8 +196,8 @@ paths.
 ## Headless tests
 
 Pure unit tests (no model required — pill body/gear hit regions, panel close rules, slider copy completeness, settings reset/round-trip and session env-override
-checks in a scratch `HOME`, model file stamp detection, disparity mapping and
-caps, push-constant packing, smooth fade, renderer slot state machine, reference
+checks in a scratch `HOME`, model file stamp detection, multi-screen ownership
+rules, disparity mapping and caps, push-constant packing, smooth fade, renderer slot state machine, reference
 warp sign/caps, and GLSL shader parity between `shaders/quad.frag`,
 `shaders/video_quad.frag`, and `depth3dReferenceWarp`):
 

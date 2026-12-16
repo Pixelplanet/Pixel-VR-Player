@@ -249,7 +249,7 @@ void App::refreshDepth3dModelStatus(std::chrono::steady_clock::time_point now, b
     depth3dLastModelCheck_ = now;
     const Depth3DModelStamp st = depth3dStatModelFiles(depth3dModelParam_);
 #ifdef PIXELVR_HAVE_MEDIA
-    auto& worker = screens_[0].depth3dWorker;
+    auto& worker = depth3dWorker_;
     if (worker && !worker->modelReady() && !worker->modelError().empty() && !depth3dLoadFailed_) {
         depth3dLoadFailed_ = true;
         depth3dFailedStamp_ = depth3dModelStamp_;
@@ -290,7 +290,7 @@ Depth3DParams App::depth3dEffectiveParams() const {
 bool App::depth3dModelUsable() const {
     if (!depth3dModelPresent_ || depth3dLoadFailed_) return false;
 #ifdef PIXELVR_HAVE_MEDIA
-    const auto& w = screens_[0].depth3dWorker;
+    const auto& w = depth3dWorker_;
     if (w && !w->modelReady() && !w->modelError().empty()) return false;
 #endif
     return true;
@@ -298,10 +298,11 @@ bool App::depth3dModelUsable() const {
 
 bool App::depth3dEligibleForScreen(int slot) const {
 #ifdef PIXELVR_HAVE_MEDIA
-    if (slot != 0 || !depth3dModelUsable()) return false;
-    const ScreenState& sc = screens_[0];
-    return sc.open && !sc.web && !sc.picture && !sc.openAbandoned &&
-           !sc.engine.audioOnly() && sc.projection == 0 && sc.stereo == 0;
+    if (slot < 0 || slot >= VulkanRenderer::kMaxVideoSlots) return false;
+    const ScreenState& sc = screens_[slot];
+    return !sc.openAbandoned && Depth3DScreenOwnership::eligible(
+        sc.open, sc.web, sc.picture, sc.open && !sc.picture && !sc.web && sc.engine.audioOnly(),
+        sc.projection, sc.stereo, depth3dModelUsable());
 #else
     (void)slot;
     return false;
@@ -309,16 +310,43 @@ bool App::depth3dEligibleForScreen(int slot) const {
 }
 
 bool App::depth3dDockToggleActive() const {
-    return selectedScreen_ == 0 && depth3dEligibleForScreen(0);
+    return depth3dEligibleForScreen(selectedScreen_);
 }
 
 void App::toggleDepth3D() {
-    const bool next = !depth3dEffectiveEnabled();
+    if (!depth3dEligibleForScreen(selectedScreen_)) return;
+    const int oldOwner = depth3dOwnership_.activeScreen;
+    const int newOwner = depth3dOwnership_.toggle(selectedScreen_, true);
+    const bool next = newOwner >= 0;
     settings_.setDepth3dEnabled(next);
+    if (newOwner >= 0 && oldOwner != newOwner) {
+        if (depth3dWorker_) depth3dWorker_->reset();
+        screens_[newOwner].depth3dLastSubmittedSerial = 0;
+        screens_[newOwner].depth3dLastSubmitAt = {};
+        renderer_.clearVideoDepth(newOwner);
+        if (oldOwner >= 0) PIXELVR_LOG_INFO("2D3D: active screen %d -> %d", oldOwner + 1, newOwner + 1);
+    } else if (newOwner < 0 && depth3dWorker_) {
+        depth3dWorker_->reset();
+    }
     renderer_.setScreenTitle(selectedScreen_, next ? "2D to 3D on" : "2D to 3D off", 2.0f);
     const int pH = renderer_.pointerHand();
     xr_.triggerHaptic((pH >= 0 && pH <= 1) ? pH : 1, 0.020f, 0.0f, 0.45f);
     PIXELVR_LOG_INFO("2D3D: toggled %s", next ? "on" : "off");
+}
+
+void App::syncDepth3DPreference() {
+    if (!depth3dEffectiveEnabled()) {
+        if (depth3dOwnership_.activeScreen >= 0 && depth3dWorker_) depth3dWorker_->reset();
+        depth3dOwnership_.activeScreen = -1;
+        return;
+    }
+    if (depth3dOwnership_.activeScreen >= 0 || !depth3dDockToggleActive()) return;
+    if (depth3dOwnership_.onOpen(selectedScreen_, true, true)) {
+        if (depth3dWorker_) depth3dWorker_->reset();
+        screens_[selectedScreen_].depth3dLastSubmittedSerial = 0;
+        screens_[selectedScreen_].depth3dLastSubmitAt = {};
+        renderer_.clearVideoDepth(selectedScreen_);
+    }
 }
 #else
 App::App() = default;
@@ -758,7 +786,7 @@ void App::loadMedia(const std::string& path, int slot, bool fromQueue) {
         sc.depth3dLastSubmitAt = {};
         sc.depth3dWasSeekPending = false;
         sc.depth3dResetAfterFade = false;
-        if (sc.depth3dWorker) sc.depth3dWorker->reset();
+        if (depth3dOwnership_.activeScreen == slot && depth3dWorker_) depth3dWorker_->reset();
         renderer_.clearVideoDepth(slot);
         refreshDepth3dModelStatus(std::chrono::steady_clock::now(), true);
 #endif
@@ -1267,6 +1295,15 @@ void App::finishLoadMedia(int slot, const std::string& playlistError) {
     }
     sc.projection = static_cast<int>(proj);
     sc.stereo = sc.engine.frameSequential() ? 3 : static_cast<int>(stereo);  // FS3D shows as its own format
+#ifdef PIXELVR_ENABLE_DEPTH3D
+    if (!sameFile && depth3dEffectiveEnabled() && depth3dOwnership_.activeScreen < 0 &&
+        depth3dEligibleForScreen(slot) && depth3dOwnership_.onOpen(slot, true, true)) {
+        if (depth3dWorker_) depth3dWorker_->reset();
+        sc.depth3dLastSubmittedSerial = 0;
+        sc.depth3dLastSubmitAt = {};
+        renderer_.clearVideoDepth(slot);
+    }
+#endif
     renderer_.setPixelAspect(slot, sc.engine.pixelAspect());  // non-square pixels: the display shape
     // Subtitles: the same file again (a track switch) keeps the choice; a Plex / Jellyfin play takes the
     // track chosen on the page; a file whose track (or "off") was picked by hand before gets that again;
@@ -7150,6 +7187,17 @@ int App::run() {
             // dma-buf frames are released when a decoder is about to seek so it
             // can reclaim its V4L2 capture buffers (otherwise it wedges).
             const auto feedT0 = std::chrono::steady_clock::now();
+#ifdef PIXELVR_ENABLE_DEPTH3D
+            if (depth3dOwnership_.activeScreen >= 0) {
+                const int owner = depth3dOwnership_.activeScreen;
+                if (!depth3dEligibleForScreen(owner) && depth3dOwnership_.releaseIfIneligible(false)) {
+                    if (depth3dWorker_) depth3dWorker_->reset();
+                    screens_[owner].depth3dLastSubmittedSerial = 0;
+                    screens_[owner].depth3dLastSubmitAt = {};
+                    renderer_.clearVideoDepth(owner);
+                }
+            }
+#endif
             for (int slot = 0; slot < VulkanRenderer::kMaxVideoSlots; ++slot) {
                 ScreenState& sc = screens_[slot];
                 if (!sc.open || sc.web || sc.picture) continue;
@@ -7157,20 +7205,28 @@ int App::run() {
                     renderer_.releaseVideoFrame(slot, true);  // seeking: keep the picture up
                     sc.engine.confirmFrameRelease();
 #ifdef PIXELVR_ENABLE_DEPTH3D
-                    if (sc.depth3dWorker) sc.depth3dWorker->reset();
+                    if (depth3dOwnership_.activeScreen == slot && depth3dWorker_) depth3dWorker_->reset();
                     sc.depth3dLastSubmitAt = {};
 #endif
                 }
 #ifdef PIXELVR_ENABLE_DEPTH3D
                 const bool seekNow = sc.engine.seekPending();
                 if (seekNow && !sc.depth3dWasSeekPending) {
-                    if (sc.depth3dWorker) sc.depth3dWorker->reset();
+                    if (depth3dOwnership_.activeScreen == slot && depth3dWorker_) depth3dWorker_->reset();
                     sc.depth3dLastSubmitAt = {};
                 }
                 sc.depth3dWasSeekPending = seekNow;
 
                 const bool depth3dMediaEligible = depth3dEligibleForScreen(slot);
-                const bool depth3dEligible = depth3dMediaEligible && depth3dEffectiveEnabled();
+                if (depth3dOwnership_.activeScreen == slot &&
+                    depth3dOwnership_.releaseIfIneligible(depth3dMediaEligible)) {
+                    if (depth3dWorker_) depth3dWorker_->reset();
+                    sc.depth3dLastSubmittedSerial = 0;
+                    sc.depth3dLastSubmitAt = {};
+                    renderer_.clearVideoDepth(slot);
+                }
+                const bool depth3dEligible = depth3dMediaEligible &&
+                    depth3dOwnership_.activeScreen == slot && depth3dEffectiveEnabled();
                 const Depth3DParams depth3dParams = depth3dEffectiveParams();
                 renderer_.setVideoDepthConfig(slot, depth3dEligible, depth3dParams);
                 if (!depth3dMediaEligible) {
@@ -7179,19 +7235,20 @@ int App::run() {
                     renderer_.advanceVideoDepth(slot, dt);
                     if (!depth3dEligible) {
                         renderer_.setDepthGrabWanted(slot, false);
-                        if (!renderer_.depth3dHasDepth(slot) && sc.depth3dWorker && !sc.depth3dResetAfterFade) {
-                            sc.depth3dWorker->reset();
+                        if (!renderer_.depth3dHasDepth(slot) && depth3dWorker_ &&
+                            depth3dOwnership_.activeScreen == slot && !sc.depth3dResetAfterFade) {
+                            depth3dWorker_->reset();
                             sc.depth3dLastSubmittedSerial = 0;
                             sc.depth3dLastSubmitAt = {};
                             sc.depth3dResetAfterFade = true;
                         }
                     } else {
                         sc.depth3dResetAfterFade = false;
-                        if (!sc.depth3dWorker) {
-                            sc.depth3dWorker = std::make_unique<Depth3DWorker>(depth3dModelParam_, depth3dPreferVulkan_);
+                        if (!depth3dWorker_) {
+                            depth3dWorker_ = std::make_unique<Depth3DWorker>(depth3dModelParam_, depth3dPreferVulkan_);
                         }
-                        sc.depth3dWorker->setTemporalSmoothing(depth3dParams.smoothing);
-                        if (!sc.depth3dWorker->modelReady() && !sc.depth3dWorker->modelError().empty()) {
+                        depth3dWorker_->setTemporalSmoothing(depth3dParams.smoothing);
+                        if (!depth3dWorker_->modelReady() && !depth3dWorker_->modelError().empty()) {
                             if (!depth3dLoadFailed_) {
                                 depth3dLoadFailed_ = true;
                                 depth3dFailedStamp_ = depth3dModelStamp_;
@@ -7199,7 +7256,7 @@ int App::run() {
                             settings_.setDepth3dModelPresent(false);
                         }
                         DepthMap dmap;
-                        if (sc.depth3dWorker->take(dmap)) {
+                        if (depth3dWorker_->take(dmap)) {
                             double uploadMs = 0.0;
                             if (renderer_.updateVideoDepth(slot, dmap.width, dmap.height,
                                                            dmap.depth16.data(), dmap.sceneCut, &uploadMs)) {
@@ -7210,15 +7267,15 @@ int App::run() {
                         }
                         if (sc.engine.drmActive()) {
                             uint64_t grabSerial = 0;
-                            if (sc.depth3dWorker->canAccept() &&
+                            if (depth3dWorker_->canAccept() &&
                                 renderer_.takeDepthGrab(slot, sc.depth3dGrabRgba, grabSerial)) {
-                                if (sc.depth3dWorker->submitRgba512x288(std::move(sc.depth3dGrabRgba), grabSerial)) {
+                                if (depth3dWorker_->submitRgba512x288(std::move(sc.depth3dGrabRgba), grabSerial)) {
                                     sc.depth3dLastSubmitAt = now;
                                 }
                             }
                             const bool paceOk = sc.depth3dLastSubmitAt.time_since_epoch().count() == 0 ||
                                                 (now - sc.depth3dLastSubmitAt) >= std::chrono::milliseconds(45);
-                            renderer_.setDepthGrabWanted(slot, paceOk && sc.depth3dWorker->canAccept());
+                            renderer_.setDepthGrabWanted(slot, paceOk && depth3dWorker_->canAccept());
                         } else {
                             renderer_.setDepthGrabWanted(slot, false);
                         }
@@ -7239,7 +7296,7 @@ int App::run() {
                                                  sc.frame.colorspace, sc.frame.fullRange, slot);
                     if (slot == selectedScreen_) ++perf5sPresented_;
 #ifdef PIXELVR_ENABLE_DEPTH3D
-                    if (depth3dEligible && sc.depth3dWorker && sc.depth3dWorker->canAccept() &&
+                    if (depth3dEligible && depth3dWorker_ && depth3dWorker_->canAccept() &&
                         sc.frame.width >= 2 && sc.frame.height >= 2 &&
                         (sc.frame.width & 1) == 0 && (sc.frame.height & 1) == 0 &&
                         sc.frame.serial != sc.depth3dLastSubmittedSerial) {
@@ -7255,7 +7312,7 @@ int App::run() {
                             input.fullRange = sc.frame.fullRange;
                             input.pts = sc.frame.pts;
                             input.serial = sc.frame.serial;
-                            if (sc.depth3dWorker->submitNv12(std::move(input))) {
+                            if (depth3dWorker_->submitNv12(std::move(input))) {
                                 sc.depth3dLastSubmittedSerial = sc.frame.serial;
                                 sc.depth3dLastSubmitAt = now;
                             }
@@ -10501,6 +10558,7 @@ int App::run() {
                     const int seg = (!stepped && laserRow >= 0) ? renderer_.settingsSegmentHovered() : -1;
                     auto act = stepped ? stepAct : (seg >= 0) ? settings_.activateSegment(seg) : settings_.press();
 #ifdef PIXELVR_ENABLE_DEPTH3D
+                        if (act == SettingsMenu::Action::ToggleDepth3D) syncDepth3DPreference();
                         if (act == SettingsMenu::Action::EnterDepth3D) {
                             refreshDepth3dModelStatus(now, true);
                         }
@@ -11301,7 +11359,7 @@ int App::run() {
                     aTip = hasTrackChoices ? "Audio, Subtitles & Video Format..." : "Video Format...";
                 }
                 if (depth3dDockToggleActive()) {
-                    const bool d3dOn = depth3dEffectiveEnabled();
+                    const bool d3dOn = depth3dOwnership_.activeScreen == selectedScreen_;
                     fLabel = d3dOn ? "3D: On" : "3D: Off";
                     fTip = d3dOn ? "Turn 2D-to-3D off (Format is in Tracks)"
                                  : "Turn 2D-to-3D on (Format is in Tracks)";
@@ -11531,10 +11589,11 @@ int App::run() {
                             double avgUploadMs = 0.0;
                             double depthFps = 0.0;
 #ifdef PIXELVR_ENABLE_DEPTH3D
-                            const ScreenState& s0 = screens_[0];
-                            if (depth3dEffectiveEnabled() && selectedScreen_ == 0 && depth3dEligibleForScreen(0)) {
-                                if (s0.depth3dWorker && s0.depth3dWorker->modelReady()) {
-                                    modeLabel = s0.depth3dWorker->usingVulkan() ? "on (vulkan)" : "on (cpu)";
+                            if (depth3dEffectiveEnabled() && depth3dOwnership_.activeScreen >= 0 &&
+                                selectedScreen_ == depth3dOwnership_.activeScreen &&
+                                depth3dEligibleForScreen(selectedScreen_)) {
+                                if (depth3dWorker_ && depth3dWorker_->modelReady()) {
+                                    modeLabel = depth3dWorker_->usingVulkan() ? "on (vulkan)" : "on (cpu)";
                                 } else {
                                     modeLabel = "on (loading)";
                                 }

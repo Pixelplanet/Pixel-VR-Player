@@ -261,6 +261,9 @@ stereo 3D. While playing, the dock's **3D: Off / On** pill toggles the effect;
 point at its gear to open the six live comfort sliders. The same controls are in
 **Settings > Display & Cinema > 2D to 3D**. The gear panel and Settings share
 saved values; lower **Depth** or **Pop-out limit** if your eyes feel strained.
+The pill is available on any eligible video screen. Only one screen uses 3D at a
+time; turning it on for another screen moves the effect there, while all screens
+share the same saved On/Off preference and slider values.
 
 The control bar has a **Download** button (arrow) that downloads the entry
 highlighted in the browser, and a **Downloads** button (list icon) that opens the

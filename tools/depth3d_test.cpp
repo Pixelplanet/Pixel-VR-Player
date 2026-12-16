@@ -817,6 +817,35 @@ static bool selfTestRendererSlotState() {
     return true;
 }
 
+static bool selfTestScreenOwnership() {
+    int cases = 0;
+    auto check = [&](bool ok, const char* label) {
+        ++cases;
+        if (!ok) std::fprintf(stderr, "self-test FAILED (screen ownership: %s)\n", label);
+        return ok;
+    };
+    bool ok = true;
+    Depth3DScreenOwnership own;
+    ok &= check(own.onOpen(0, true, true) && own.activeScreen == 0, "open wanted claims free worker");
+    ok &= check(!own.onOpen(1, true, true) && own.activeScreen == 0, "open while occupied starts 2D");
+    ok &= check(own.toggle(1, true) == 1, "toggle moves worker");
+    ok &= check(own.toggle(1, true) == -1, "toggle active screen off");
+    ok &= check(own.onOpen(2, true, true) && own.activeScreen == 2, "open claims freed worker");
+    ok &= check(own.releaseIfIneligible(false) && own.activeScreen == -1, "ineligible owner releases worker");
+    ok &= check(!own.onOpen(0, false, true) && own.activeScreen == -1, "saved off does not claim");
+    ok &= check(!own.onOpen(0, true, false), "ineligible open does not claim");
+    ok &= check(Depth3DScreenOwnership::eligible(true, false, false, false, 0, 0, true), "flat mono video eligible");
+    ok &= check(!Depth3DScreenOwnership::eligible(true, false, false, false, 0, 0, false), "missing model ineligible");
+    ok &= check(!Depth3DScreenOwnership::eligible(true, false, false, false, 1, 0, true), "immersive projection ineligible");
+    ok &= check(!Depth3DScreenOwnership::eligible(true, false, false, false, 0, 1, true), "stereo video ineligible");
+    ok &= check(!Depth3DScreenOwnership::eligible(true, true, false, false, 0, 0, true), "browser ineligible");
+    ok &= check(!Depth3DScreenOwnership::eligible(true, false, true, false, 0, 0, true), "picture ineligible");
+    ok &= check(!Depth3DScreenOwnership::eligible(true, false, false, true, 0, 0, true), "music ineligible");
+    ok &= check(!Depth3DScreenOwnership::eligible(false, false, false, false, 0, 0, true), "closed screen ineligible");
+    if (ok) std::printf("SELFTEST screen_ownership=OK cases=%d\n", cases);
+    return ok;
+}
+
 static bool selfTestShaderParity() {
     // Compare the literal GLSL applyDepthParallax() from shaders/quad.frag (verified
     // identical to shaders/video_quad.frag) against depth3dReferenceWarp() across
@@ -1283,6 +1312,7 @@ int main(int argc, char** argv) {
         if (!selfTestSettingsRoundTrip()) return 6;
         if (!selfTestReferenceWarp()) return 6;
         if (!selfTestRendererSlotState()) return 6;
+        if (!selfTestScreenOwnership()) return 6;
         if (!selfTestShaderParity()) return 6;
         if (!selfTestTuningPanel()) return 6;
         std::printf("ALL DEPTH3D SELF-TESTS OK\n");
@@ -1299,6 +1329,7 @@ int main(int argc, char** argv) {
     if (!selfTestSettingsRoundTrip()) return 6;
     if (!selfTestReferenceWarp()) return 6;
     if (!selfTestRendererSlotState()) return 6;
+    if (!selfTestScreenOwnership()) return 6;
     if (!selfTestShaderParity()) return 6;
     if (!selfTestTuningPanel()) return 6;
 

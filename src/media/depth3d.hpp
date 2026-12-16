@@ -276,6 +276,38 @@ struct Depth3DSlotState {
     }
 };
 
+// Pure screen ownership policy shared by the app and headless tests. A saved
+// enabled setting is a request; at most one eligible screen owns the worker.
+struct Depth3DScreenOwnership {
+    int activeScreen = -1;
+
+    static bool eligible(bool open, bool web, bool picture, bool audioOnly,
+                         int projection, int stereo, bool modelUsable) {
+        return open && modelUsable && !web && !picture && !audioOnly &&
+               projection == 0 && stereo == 0;
+    }
+
+    // Opening a screen may claim a free worker, but never displaces an owner.
+    bool onOpen(int screen, bool wanted, bool canOwn) {
+        if (screen < 0 || !wanted || !canOwn || activeScreen >= 0) return false;
+        activeScreen = screen;
+        return true;
+    }
+
+    // Tapping an eligible screen turns off its own 3D or moves ownership to it.
+    int toggle(int screen, bool canOwn) {
+        if (screen < 0 || !canOwn) return activeScreen;
+        activeScreen = (activeScreen == screen) ? -1 : screen;
+        return activeScreen;
+    }
+
+    bool releaseIfIneligible(bool canOwn) {
+        if (activeScreen < 0 || canOwn) return false;
+        activeScreen = -1;
+        return true;
+    }
+};
+
 // ---------------------------------------------------------------------------
 // Shared 2D-to-3D tuning slider definitions (single source of truth for both
 // Settings > Display & Cinema > 2D to 3D and the dock settings panel).
@@ -686,6 +718,7 @@ private:
         std::vector<uint8_t> rgba;
         Nv12Frame nv12;
         uint64_t serial = 0;
+        uint64_t resetEpoch = 0;
     };
 
     void run();
@@ -706,6 +739,7 @@ private:
     InputJob input_;
     DepthMap result_;
     bool resultReady_ = false;
+    uint64_t resultEpoch_ = 0;
     std::string modelError_;
     std::thread thread_;
 };

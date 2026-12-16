@@ -472,6 +472,7 @@ bool Depth3DWorker::submitRgba512x288(std::vector<uint8_t> rgba, uint64_t serial
     input_.rgba = std::move(rgba);
     input_.nv12 = Nv12Frame{};
     input_.serial = serial;
+    input_.resetEpoch = resetEpoch_.load(std::memory_order_acquire);
     pending_ = true;
     cv_.notify_one();
     return true;
@@ -483,6 +484,7 @@ bool Depth3DWorker::submitNv12(Nv12Frame frame) {
     input_.kind = InputJob::Kind::Nv12;
     input_.rgba.clear();
     input_.serial = frame.serial;
+    input_.resetEpoch = resetEpoch_.load(std::memory_order_acquire);
     input_.nv12 = std::move(frame);
     pending_ = true;
     cv_.notify_one();
@@ -492,8 +494,13 @@ bool Depth3DWorker::submitNv12(Nv12Frame frame) {
 bool Depth3DWorker::take(DepthMap& result) {
     std::unique_lock lock(mutex_, std::try_to_lock);
     if (!lock.owns_lock() || !resultReady_) return false;
+    if (resultEpoch_ != resetEpoch_.load(std::memory_order_acquire)) {
+        resultReady_ = false;
+        return false;
+    }
     result = std::move(result_);
     resultReady_ = false;
+    if (resultEpoch_ != resetEpoch_.load(std::memory_order_acquire)) return false;
     return true;
 }
 
@@ -570,7 +577,13 @@ void Depth3DWorker::run() {
             busy_.store(true, std::memory_order_release);
         }
 
-        const uint64_t epoch = resetEpoch_.load(std::memory_order_acquire);
+        const uint64_t epoch = job.resetEpoch;
+        if (epoch != resetEpoch_.load(std::memory_order_acquire)) {
+            if (epoch != seenEpoch) temporal.clear();
+            seenEpoch = resetEpoch_.load(std::memory_order_acquire);
+            busy_.store(false, std::memory_order_release);
+            continue;
+        }
         if (epoch != seenEpoch) {
             temporal.clear();
             seenEpoch = epoch;
@@ -621,6 +634,7 @@ void Depth3DWorker::run() {
         {
             std::lock_guard lock(mutex_);
             result_ = std::move(out);
+            resultEpoch_ = epoch;
             resultReady_ = true;
             modelError_.clear();
             busy_.store(false, std::memory_order_release);

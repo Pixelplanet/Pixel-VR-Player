@@ -195,6 +195,10 @@ private:
     Depth3DModelStamp depth3dFailedStamp_{};
     std::chrono::steady_clock::time_point depth3dLastModelCheck_{};
     std::string depth3dModelParam_;
+    Depth3DScreenOwnership depth3dOwnership_{};
+#ifdef PIXELVR_HAVE_MEDIA
+    std::unique_ptr<Depth3DWorker> depth3dWorker_;
+#endif
     uint64_t depth3dPerfCount_ = 0;
     double depth3dPerfDepthMs_ = 0.0;
     double depth3dPerfUploadMs_ = 0.0;
@@ -205,6 +209,7 @@ private:
     bool depth3dEligibleForScreen(int slot) const;
     bool depth3dDockToggleActive() const;
     void toggleDepth3D();
+    void syncDepth3DPreference();
 #endif
     // Menu nav stick auto-repeat: -1/+1 to step (initial press + hold), else 0.
     int navStep(float axisY, std::chrono::steady_clock::time_point now);
@@ -629,7 +634,6 @@ private:
         VideoFrame frame;
         DrmVideoFrame drmFrame;
 #ifdef PIXELVR_ENABLE_DEPTH3D
-        std::unique_ptr<Depth3DWorker> depth3dWorker;
         uint64_t depth3dLastSubmittedSerial = 0;
         std::chrono::steady_clock::time_point depth3dLastSubmitAt{};
         std::vector<uint8_t> depth3dGrabRgba;

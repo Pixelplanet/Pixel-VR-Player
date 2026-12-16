@@ -16640,8 +16640,10 @@ void VulkanRenderer::destroyDepthGrabResources(VideoSlot& v) {
 }
 
 bool VulkanRenderer::depth3dActive(int slot) const {
-    if (slot != 0) return false;
-    if (projectionMode_ != ProjectionMode::Flat || stereoMode_ != StereoMode::Mono) return false;
+    if (slot < 0 || slot >= kMaxVideoSlots) return false;
+    const ProjectionMode projection = slot == 0 ? projectionMode_ : ProjectionMode::Flat;
+    const StereoMode stereo = slot == 0 ? stereoMode_ : screenPlacements_[slot].stereo;
+    if (projection != ProjectionMode::Flat || stereo != StereoMode::Mono) return false;
     if (webSlots_[slot] || pictureSlots_[slot] || musicViews_[slot].active) return false;
     const VideoSlot& v = videoSlots_[slot];
     return v.depthViews[0] != VK_NULL_HANDLE && v.depthState.isActive();
@@ -16673,6 +16675,7 @@ void VulkanRenderer::clearVideoDepth(int slot) {
     const bool wasActive = v.depthState.clear();
     v.depthLastUploadAt = {};
     v.depthGrabWanted = false;
+    v.depthGrabInFlight = false;
     v.depthGrabReady = false;
     if (wasActive) ++frameSerial_[slot];
 }
@@ -16690,7 +16693,7 @@ bool VulkanRenderer::updateVideoDepth(int slot, int width, int height, const uin
         }
     }
     if (v.depthUploadPending) {
-        vkWaitForFences(device_, 1, &v.depthUploadFence, VK_TRUE, UINT64_MAX);
+        if (vkGetFenceStatus(device_, v.depthUploadFence) != VK_SUCCESS) return false;
         vkResetFences(device_, 1, &v.depthUploadFence);
         v.depthUploadPending = false;
     }
