@@ -20,6 +20,8 @@
 namespace pixelvr {
 namespace fs = std::filesystem;
 namespace {
+constexpr size_t kMaxPlaylistBytes = 4 * 1024 * 1024;
+
 std::string trim(std::string s) {
     const auto a = s.find_first_not_of(" \t\r\n");
     if (a == std::string::npos) return {};
@@ -163,7 +165,6 @@ ParsedPlaylist parsePlaylist(const std::string& content, const std::string& base
 
 ParsedPlaylist readPlaylistFile(const std::string& path, const std::function<bool()>& cancelled,
                                 std::string* error) {
-    constexpr size_t kMaxPlaylistBytes = 4 * 1024 * 1024;
     constexpr size_t kBlockBytes = 16 * 1024;
     std::string text;
     if (path.find("://") != std::string::npos) {
@@ -240,40 +241,56 @@ std::vector<std::string> PlaylistStore::names() const {
 }
 PlaylistStore::SaveResult PlaylistStore::save(const std::string& name, const std::vector<std::string>& tracks,
                                               bool append) const {
-    const std::string path = pathFor(name);
-    if (path.empty() || tracks.empty()) return SaveResult::NameOrTracksRequired;
+    // A name chosen in the picker is already the stem of an existing file.
+    // Sanitizing it again could turn it into the name of a different playlist.
+    const std::string stem = append ? name : safePlaylistName(name);
+    if (stem.empty() || stem.find('/') != std::string::npos || stem.find('\0') != std::string::npos || tracks.empty()) {
+        return SaveResult::NameOrTracksRequired;
+    }
+    const std::string path = root_ + "/" + stem + ".m3u8";
 
     std::error_code ec;
     std::vector<PlaylistEntry> entries;
+    std::unordered_set<std::string> seen;
+    mode_t mode = 0666;
     if (append) {
-        if (!fs::is_regular_file(path, ec)) return SaveResult::ReadFailed;
+        const auto status = fs::status(path, ec);
+        if (ec || !fs::is_regular_file(status)) return SaveResult::ReadFailed;
+        mode = static_cast<mode_t>(status.permissions()) & 0777;
         ParsedPlaylist current = readPlaylistFile(path);
         if (!current.ok) return SaveResult::ReadFailed;
         entries = std::move(current.entries);
-        std::unordered_set<std::string> seen;
         for (const PlaylistEntry& entry : entries) seen.insert(entry.path);
-        for (const std::string& track : tracks) {
-            if (seen.insert(track).second) entries.push_back({track, {}});
-        }
     } else {
         if (fs::exists(path, ec)) return SaveResult::AlreadyExists;
         if (ec) return SaveResult::WriteFailed;
         entries.reserve(tracks.size());
-        for (const std::string& track : tracks) entries.push_back({track, {}});
+    }
+    for (const std::string& track : tracks) {
+        if (track.empty()) return SaveResult::InvalidTracks;
+        // CLI playback can pass a relative path. The saved file lives in a
+        // different directory, so store the original track's absolute path.
+        std::string resolved = absoluteEntry(track) ? track : fs::absolute(track, ec).string();
+        if (ec) return SaveResult::InvalidTracks;
+        if (!append || seen.insert(resolved).second) entries.push_back({std::move(resolved), {}});
     }
 
+    size_t bytes = sizeof("#EXTM3U\n") - 1;
     for (const PlaylistEntry& entry : entries) {
-        if (entry.path.empty() || entry.path.find_first_of("\r\n\0", 0, 3) != std::string::npos ||
+        if (entry.path.find_first_of("\r\n\0", 0, 3) != std::string::npos ||
             isPrivatePlaylistPath(entry.path) || hasCredentials(entry.path)) {
             return SaveResult::InvalidTracks;
         }
+        bytes += entry.path.size() + 1;
+        if (!entry.title.empty()) bytes += sizeof("#EXTINF:-1,\n") - 1 + entry.title.size();
+        if (bytes > kMaxPlaylistBytes) return SaveResult::WriteFailed;
     }
 
     fs::create_directories(root_, ec);
     if (ec) return SaveResult::WriteFailed;
     // Publish only a complete file, so a failed append leaves the old playlist readable.
     std::string temp;
-    const int fd = filecopy::openUniqueTemp(path, temp, 0666);
+    const int fd = filecopy::openUniqueTemp(path, temp, mode);
     if (fd < 0) return SaveResult::WriteFailed;
     std::FILE* out = ::fdopen(fd, "wb");
     bool written = out != nullptr;
@@ -284,6 +301,7 @@ PlaylistStore::SaveResult PlaylistStore::save(const std::string& name, const std
             if (!entry.title.empty()) written = std::fprintf(out, "#EXTINF:-1,%s\n", entry.title.c_str()) >= 0;
             if (written) written = std::fprintf(out, "%s\n", entry.path.c_str()) >= 0;
         }
+        if (append && ::fchmod(fd, mode) != 0) written = false;
         if (std::fclose(out) != 0) written = false;
     } else {
         ::close(fd);

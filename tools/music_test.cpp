@@ -1226,6 +1226,21 @@ static void testPlaylistStage3(const std::string& home) {
               !store.rename("Test Mix", "Existing") && store.load("Test Mix").ok,
           "playlist rename refuses to replace an existing playlist");
     check(store.rename("Test Mix","Renamed") && store.names().size()==2 && store.remove("Renamed"), "playlist rename, list, delete");
+    const std::string exactStem = "Existing.m3u8";
+    const std::string exactPath = store.root() + "/" + exactStem + ".m3u8";
+    {
+        std::ofstream out(exactPath);
+        out << "#EXTM3U\n#EXTINF:42,Original title\n/music/a.mp3\n";
+    }
+    const auto privateMode = fs::perms::owner_read | fs::perms::owner_write;
+    fs::permissions(exactPath, privateMode);
+    check(store.save(exactStem, {"relative.mp3"}, true) == SaveResult::Appended,
+          "append uses the exact picker stem even when it ends in a playlist extension");
+    const auto appended = readPlaylistFile(exactPath);
+    check(appended.entries.size() == 2 && appended.entries[0].title == "Original title" &&
+              appended.entries[1].path == fs::absolute("relative.mp3").string() &&
+              fs::status(exactPath).permissions() == privateMode && store.load("Existing").entries.size() == 1,
+          "append preserves titles and permissions and resolves incoming relative playback paths");
     const std::string inputPlaylist = home + "/remote-like.m3u";
     { std::ofstream out(inputPlaylist); out << "#EXTM3U\n01.mp3\n02.flac\n"; }
     const ParsedPlaylist readBack = readPlaylistFile(inputPlaylist);

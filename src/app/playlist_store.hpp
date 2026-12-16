@@ -26,7 +26,8 @@ public:
     std::vector<std::string> names() const;
     std::string pathFor(const std::string& name) const;
     // A new save preserves playback order and duplicates. Appending leaves
-    // existing rows in place and adds each new path at most once.
+    // existing rows in place and adds each new path at most once. Its name
+    // comes from names(), which returns the exact on-disk stem.
     SaveResult save(const std::string& name, const std::vector<std::string>& tracks, bool append = false) const;
     ParsedPlaylist load(const std::string& name) const;
     bool remove(const std::string& name) const;
