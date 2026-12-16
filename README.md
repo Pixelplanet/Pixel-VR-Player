@@ -300,9 +300,11 @@ with an `(imported N)` suffix. Use **Add to Playlists** in Files to keep a link 
 or WebDAV playlist. The Playlists section shows linked files alongside player playlists and marks
 missing or offline links as **unavailable**.
 
-The queue header shows the playlist name and marks unsaved changes as **Edited**. **Save** writes
-the open playlist in its original format, preserving row order, entry titles, and durations while
-Shuffle is enabled. **Save as new...** creates a player playlist and links the current queue to it.
+The linked queue header shows the playlist name and marks unsaved changes as **Edited**. **Save**
+writes the open playlist in its original format, preserving row order, entry titles, and durations
+while Shuffle is enabled. If opening a playlist filters out entries, the queue offers only
+**Save as new...**. This creates a player playlist and links the current queue to it.
+Both **This playlist** and the matching library row append each new track path once.
 Player playlists and links reject credentials and vault paths. HLS `.m3u8` manifests remain video streams.
 
 ## Pictures and Play Folder
