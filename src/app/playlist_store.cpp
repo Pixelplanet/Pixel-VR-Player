@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -20,6 +21,12 @@ std::string trim(std::string s) {
     const auto a = s.find_first_not_of(" \t\r\n");
     if (a == std::string::npos) return {};
     return s.substr(a, s.find_last_not_of(" \t\r\n") - a + 1);
+}
+std::string lowerAscii(std::string s) {
+    for (char& c : s) {
+        if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+    }
+    return s;
 }
 bool absoluteEntry(const std::string& p) {
     return (!p.empty() && p[0] == '/') || p.find("://") != std::string::npos;
@@ -112,17 +119,31 @@ ParsedPlaylist parsePlaylist(const std::string& content, const std::string& base
         pos = end + 1;
     }
     for (const auto& line : lines) if (line.rfind("#EXT-X-", 0) == 0) { result.hls = true; return result; }
-    const bool pls = std::any_of(lines.begin(), lines.end(), [](const std::string& l) { return l == "[playlist]"; });
+    const bool pls = std::any_of(lines.begin(), lines.end(), [](const std::string& line) {
+        return lowerAscii(line) == "[playlist]";
+    });
     std::string pendingTitle;
     if (pls) {
         std::map<int, std::string> files, titles;
+        bool inPlaylist = false;
         for (const auto& line : lines) {
-            if (line.empty() || line[0] == '[' || line[0] == ';') continue;
-            const auto eq = line.find('='); if (eq == std::string::npos) continue;
-            const std::string key = line.substr(0,eq), val = line.substr(eq+1);
-            for (const char* prefix : {"File", "Title"}) if (key.rfind(prefix,0)==0) {
-                try { int n = std::stoi(key.substr(std::char_traits<char>::length(prefix))); if (n > 0) (std::string(prefix)=="File" ? files : titles)[n]=val; } catch (...) {}
+            if (line.empty() || line.front() == ';' || line.front() == '#') continue;
+            if (line.front() == '[') {
+                inPlaylist = lowerAscii(line) == "[playlist]";
+                continue;
             }
+            if (!inPlaylist) continue;
+            const auto eq = line.find('=');
+            if (eq == std::string::npos) continue;
+            const std::string key = lowerAscii(trim(line.substr(0, eq)));
+            const bool isFile = key.rfind("file", 0) == 0;
+            if (!isFile && key.rfind("title", 0) != 0) continue;
+            const char* end = key.data() + key.size();
+            int n = 0;
+            const auto [ptr, error] = std::from_chars(key.data() + (isFile ? 4 : 5), end, n);
+            if (error != std::errc{} || ptr != end || n <= 0) continue;
+            std::string value = trim(line.substr(eq + 1));
+            if (!value.empty()) (isFile ? files : titles)[n] = std::move(value);
         }
         for (const auto& [n,p] : files) result.entries.push_back({resolve(base,p), titles[n]});
     } else {
@@ -133,7 +154,7 @@ ParsedPlaylist parsePlaylist(const std::string& content, const std::string& base
             result.entries.push_back({resolve(base,line),pendingTitle}); pendingTitle.clear();
         }
     }
-    result.ok = !result.entries.empty() || std::any_of(lines.begin(),lines.end(),[](const auto& l){return l=="#EXTM3U" || l=="[playlist]";});
+    result.ok = pls || !result.entries.empty() || std::find(lines.begin(), lines.end(), "#EXTM3U") != lines.end();
     return result;
 }
 

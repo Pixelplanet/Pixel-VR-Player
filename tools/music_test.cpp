@@ -1178,6 +1178,15 @@ static void testPlaylistStage3(const std::string& home) {
     check(parsePlaylist("#EXTM3U\n#EXT-X-TARGETDURATION:10\n", "/tmp").hls, "HLS EXT-X manifest detected");
     const auto pls=parsePlaylist("[playlist]\r\nFile2=two.mp3\r\nTitle2=Second\r\nFile1=one.mp3\r\n", "/music");
     check(pls.ok && pls.entries.size()==2 && pls.entries[0].path=="/music/one.mp3" && pls.entries[1].title=="Second", "PLS entries sorted numerically and relative paths resolved");
+    const auto mixedPls = parsePlaylist(
+        "\xef\xbb\xbf[Playlist]\r\nfile10 = Ten.MP3\r\ntItLe10=Über den Wolken\r\n"
+        "FILE2=Two.mp3\r\nfile2extra=ignored.mp3\r\nfile3=  \r\n[Other]\r\nFile1=ignored.mp3\r\n",
+        "/music");
+    check(mixedPls.ok && mixedPls.entries.size() == 2 && mixedPls.entries[0].path == "/music/Two.mp3" &&
+              mixedPls.entries[1].path == "/music/Ten.MP3" && mixedPls.entries[1].title == "Über den Wolken",
+          "mixed-case PLS section and keys are recognized without changing paths or titles");
+    const auto emptyPls = parsePlaylist("[PLAYLIST]\nNumberOfEntries=0\n", "/music");
+    check(emptyPls.ok && emptyPls.entries.empty(), "empty uppercase PLS does not become an M3U path list");
     check(safePlaylistName("../Jazz / Live.m3u8")=="Jazz  Live" && safePlaylistName("..").empty(), "playlist names cannot escape the store directory");
     check(playlistContainsVaultPath({"/private/.pvrv/abc"}), "vault paths rejected from public playlists");
     check(playlistContainsVaultPath({"smb://user:secret@nas/share/song.mp3"}) &&
