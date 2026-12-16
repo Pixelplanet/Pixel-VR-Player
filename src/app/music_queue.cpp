@@ -160,11 +160,9 @@ void MusicQueue::set(const std::vector<std::string>& paths, int current, const A
                 std::shared_ptr<Shared> st = weakState.lock();
                 if (!st) break;
                 std::lock_guard<std::mutex> lock(st->mutex);
-                if (st->generation != gen || i >= static_cast<int>(st->tracks.size()) ||
-                    st->tracks[static_cast<size_t>(i)].path != p) {
-                    break;
-                }
-                if (st->tracks[static_cast<size_t>(i)].probed) continue;
+                if (st->generation != gen) break;
+                const auto live = std::find_if(st->tracks.begin(), st->tracks.end(), [&p](const Track& t) { return t.path == p; });
+                if (live == st->tracks.end() || live->probed) continue;
             }
             AudioTags tags;
             bool ok = false;
@@ -192,11 +190,10 @@ void MusicQueue::set(const std::vector<std::string>& paths, int current, const A
             std::shared_ptr<Shared> st = weakState.lock();
             if (!st || stop->load(std::memory_order_acquire)) break;
             std::lock_guard<std::mutex> lock(st->mutex);
-            if (st->generation != gen || i >= static_cast<int>(st->tracks.size()) ||
-                st->tracks[static_cast<size_t>(i)].path != p) {
-                break;
-            }
-            Track& t = st->tracks[static_cast<size_t>(i)];
+            if (st->generation != gen) break;
+            const auto live = std::find_if(st->tracks.begin(), st->tracks.end(), [&p](const Track& t) { return t.path == p; });
+            if (live == st->tracks.end()) continue;
+            Track& t = *live;
             if (!tags.title.empty()) t.title = tags.title;
             t.artist = tags.artist;
             if (tags.duration > 0.0) t.duration = tags.duration;
@@ -244,6 +241,9 @@ bool MusicQueue::moveTrack(int index, int delta) {
         if (item == index) item = target;
         else if (item == target) item = index;
     }
+    if (!state_->shuffle) {
+        std::iota(state_->order.begin(), state_->order.end(), 0);
+    }
     if (state_->current == index) state_->current = target;
     else if (state_->current == target) state_->current = index;
     return true;
@@ -261,26 +261,77 @@ bool MusicQueue::removeTrack(int index) {
 }
 
 void MusicQueue::addTracks(const std::vector<std::string>& paths, bool playNext) {
-    std::lock_guard<std::mutex> lock(state_->mutex);
-    int insert = static_cast<int>(state_->tracks.size());
-    if (playNext && state_->current >= 0) {
-        const auto it = std::find(state_->order.begin(), state_->order.end(), state_->current);
-        if (it != state_->order.end()) insert = static_cast<int>(it - state_->order.begin()) + 1;
+    uint64_t gen = 0;
+    {
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        int trackInsert = static_cast<int>(state_->tracks.size());
+        int orderInsert = static_cast<int>(state_->order.size());
+        if (playNext && state_->current >= 0) {
+            const auto it = std::find(state_->order.begin(), state_->order.end(), state_->current);
+            if (it != state_->order.end()) {
+                orderInsert = static_cast<int>(it - state_->order.begin()) + 1;
+                trackInsert = state_->current + 1;
+            }
+        }
+        for (int& item : state_->order) if (item >= trackInsert) item += static_cast<int>(paths.size());
+        state_->tracks.insert(state_->tracks.begin() + trackInsert, paths.size(), Track{});
+        for (size_t n = 0; n < paths.size(); ++n) {
+            const auto& p = paths[n];
+            state_->tracks[static_cast<size_t>(trackInsert) + n] = {p, fileTitle(p), {}, 0.0, false};
+        }
+        for (size_t n = 0; n < paths.size(); ++n)
+            state_->order.insert(state_->order.begin() + std::min(orderInsert + static_cast<int>(n), static_cast<int>(state_->order.size())),
+                                 trackInsert + static_cast<int>(n));
+        gen = state_->generation;
     }
-    std::vector<int> newOrder;
-    newOrder.reserve(state_->order.size() + paths.size());
-    for (int n=0; n<insert && n<static_cast<int>(state_->order.size()); ++n) newOrder.push_back(state_->order[static_cast<size_t>(n)]);
-    const int first = static_cast<int>(state_->tracks.size());
-    for (const auto& p : paths) state_->tracks.push_back({p, fileTitle(p), {}, 0.0, false});
-    for (size_t n=0; n<paths.size(); ++n) newOrder.push_back(first + static_cast<int>(n));
-    for (int n=insert; n<static_cast<int>(state_->order.size()); ++n) newOrder.push_back(state_->order[static_cast<size_t>(n)]);
-    state_->order = std::move(newOrder);
+    if (paths.empty()) return;
+    std::weak_ptr<Shared> weakState = state_;
+    std::thread([weakState, paths, gen] {
+        bool usedSftp = false;
+        for (const std::string& p : paths) {
+            std::shared_ptr<Shared> st = weakState.lock();
+            if (!st) break;
+            {
+                std::lock_guard<std::mutex> lock(st->mutex);
+                if (st->generation != gen) break;
+            }
+            if (p.empty() || VaultManager::isPrivatePath(p) || vaultcrypto::hasExtension(p)) continue;
+            AudioTags tags;
+            bool ok = false;
+            if (p[0] == '/') ok = probeAudioTags(p, tags);
+            else if (isRemotePath(p)) {
+                if (startsWith(p, "sftp://")) usedSftp = true;
+                auto interrupted = [&weakState, gen, &p] {
+                    if (musicRemoteProbeShouldWait(p)) return true;
+                    auto current = weakState.lock();
+                    if (!current) return true;
+                    std::lock_guard<std::mutex> lock(current->mutex);
+                    return current->generation != gen;
+                };
+                if (!SmbCredentialsManager::instance().loginBlocked(p))
+                    ok = probeRemoteAudioTags(p, tags, interrupted);
+            }
+            if (!ok) continue;
+            st = weakState.lock();
+            if (!st) break;
+            std::lock_guard<std::mutex> lock(st->mutex);
+            if (st->generation != gen) break;
+            const auto live = std::find_if(st->tracks.begin(), st->tracks.end(), [&p](const Track& t) { return t.path == p; });
+            if (live == st->tracks.end()) continue;
+            if (!tags.title.empty()) live->title = tags.title;
+            live->artist = tags.artist;
+            if (tags.duration > 0.0) live->duration = tags.duration;
+            live->probed = true;
+        }
+        if (usedSftp) remoteDropIdleConns();
+    }).detach();
 }
 
 std::vector<std::string> MusicQueue::paths() const {
     std::lock_guard<std::mutex> lock(state_->mutex);
     std::vector<std::string> out; out.reserve(state_->tracks.size());
-    for (const auto& t : state_->tracks) out.push_back(t.path);
+    for (int index : state_->order) if (index >= 0 && index < static_cast<int>(state_->tracks.size()))
+        out.push_back(state_->tracks[static_cast<size_t>(index)].path);
     return out;
 }
 

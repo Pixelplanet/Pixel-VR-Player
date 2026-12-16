@@ -1161,27 +1161,49 @@ static void testPlaylistStage3(const std::string& home) {
     const auto m3u = parsePlaylist("#EXTM3U\r\n#EXTINF:42,Artist – Tïtle\r\n01.mp3\r\nhttps://host/share/a.flac\r\n", "/music/album");
     check(m3u.ok && m3u.entries.size()==2 && m3u.entries[0].path=="/music/album/01.mp3" && m3u.entries[0].title=="Artist – Tïtle" && m3u.entries[1].path=="https://host/share/a.flac", "M3U parses EXTINF, CRLF, UTF-8, and relative paths");
     const std::string bom="\xef\xbb\xbf#EXTM3U\nsub/song.mp3\n";
-    check(parsePlaylist(bom,"smb://nas/share/list").entries[0].path=="smb://nas/share/sub/song.mp3", "BOM and share-relative M3U entries resolve against playlist URI");
+    check(parsePlaylist(bom,"smb://nas/share/list/").entries[0].path=="smb://nas/share/list/sub/song.mp3", "BOM and share-relative M3U entries resolve against playlist directory URI");
+    check(parsePlaylist("../song.mp3\n", "smb://nas/share/album").entries[0].path=="smb://nas/share/song.mp3" &&
+              parsePlaylist("song.mp3\n", "sftp://nas/share/album/").entries[0].path=="sftp://nas/share/album/song.mp3" &&
+              parsePlaylist("/music/song.mp3\n", "dav://nas/share/album/").entries[0].path=="dav://nas/music/song.mp3",
+          "directory URI bases resolve SMB, SFTP, and WebDAV references with parent segments normalized");
     check(parsePlaylist("#EXTM3U\n#EXT-X-TARGETDURATION:10\n", "/tmp").hls, "HLS EXT-X manifest detected");
     const auto pls=parsePlaylist("[playlist]\r\nFile2=two.mp3\r\nTitle2=Second\r\nFile1=one.mp3\r\n", "/music");
     check(pls.ok && pls.entries.size()==2 && pls.entries[0].path=="/music/one.mp3" && pls.entries[1].title=="Second", "PLS entries sorted numerically and relative paths resolved");
     check(safePlaylistName("../Jazz / Live.m3u8")=="Jazz  Live" && safePlaylistName("..").empty(), "playlist names cannot escape the store directory");
     check(playlistContainsVaultPath({"/private/.pvrv/abc"}), "vault paths rejected from public playlists");
+    check(playlistContainsVaultPath({"smb://user:secret@nas/share/song.mp3"}) &&
+              playlistContainsVaultPath({"https://nas/song.mp3?access_token=secret"}),
+          "credential-bearing playlist URIs are rejected");
+    const std::string vault = home + "/.pixelvr_vault";
+    fs::create_directories(vault + "/nested");
+    check(playlistContainsVaultPath({vault + "/nested/../song.mp3"}), "normalized vault paths are rejected");
+    std::error_code symlinkEc;
+    fs::create_directory_symlink(vault, home + "/vault-link", symlinkEc);
+    if (!symlinkEc) check(playlistContainsVaultPath({home + "/vault-link/song.mp3"}), "symlink paths into vault are rejected");
     PlaylistStore store(home+"/.config/pixelvr/playlists");
     check(store.save("Test Mix",{"/music/a.mp3","smb://nas/share/b.flac"}), "playlist writer saves UTF-8 M3U8");
     const auto round=store.load("Test Mix");
     check(round.ok && round.entries.size()==2 && round.entries[1].path=="smb://nas/share/b.flac", "playlist writer round trips local and network paths");
     check(!store.save("Vault",{"/private/.pvrv/abc"}), "vault path save refused");
-    check(store.rename("Test Mix","Renamed") && store.names().size()==1 && store.remove("Renamed"), "playlist rename, list, delete");
+    check(store.save("Existing", {"/music/existing.mp3"}) && !store.rename("Test Mix", "Existing") && store.load("Test Mix").ok,
+          "playlist rename refuses to replace an existing playlist");
+    check(store.rename("Test Mix","Renamed") && store.names().size()==2 && store.remove("Renamed"), "playlist rename, list, delete");
 
     MusicQueue q; q.set({"a.mp3","b.mp3","c.mp3","d.mp3"},1); q.setShuffle(false);
     check(q.moveTrack(2,-1) && q.track(1).path=="c.mp3" && q.current()==2, "move up preserves current track identity with shuffle off");
     check(q.removeTrack(0) && q.track(q.current()).path=="b.mp3", "remove adjusts current index");
     q.setShuffle(true); const int cur=q.current(); const int next=q.next(false);
     q.addTracks({"next.mp3"},true);
-    check(q.next(false)==3 && q.track(q.current()).path=="b.mp3" && q.size()==4, "Play Next inserts after current in shuffled order");
+    check(q.track(q.next(false)).path=="next.mp3" && q.track(q.current()).path=="b.mp3" && q.size()==4,
+          "Play Next inserts after current in shuffled order");
     q.addTracks({"queued.mp3"},false);
     check(q.size()==5 && q.track(cur).path=="b.mp3", "Add to Queue appends without changing current track");
+    q.setShuffle(false);
+    check(q.paths()[2] == "next.mp3" && q.track(q.next(false)).path == "next.mp3",
+          "Play Next remains next after shuffle is disabled and is present in saved queue order");
+    MusicQueue moved; moved.set({"a", "b", "c"}, 0); moved.setShuffle(false);
+    check(moved.moveTrack(2, -1) && moved.track(moved.next(false)).path == "c",
+          "moving a row changes unshuffled next-track order");
     (void)next;
 }
 

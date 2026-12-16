@@ -20,16 +20,57 @@ std::string trim(std::string s) {
 bool absoluteEntry(const std::string& p) {
     return (!p.empty() && p[0] == '/') || p.find("://") != std::string::npos;
 }
+bool hasCredentials(const std::string& uri) {
+    const auto scheme = uri.find("://");
+    if (scheme == std::string::npos) return false;
+    const auto authorityEnd = uri.find_first_of("/?#", scheme + 3);
+    const auto at = uri.find('@', scheme + 3);
+    if (at != std::string::npos && (authorityEnd == std::string::npos || at < authorityEnd)) return true;
+    const auto query = uri.find('?');
+    if (query == std::string::npos) return false;
+    std::string q = uri.substr(query + 1);
+    std::transform(q.begin(), q.end(), q.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    for (const char* key : {"password=", "passwd=", "token=", "access_token=", "username=", "user="})
+        if (q.find(key) != std::string::npos) return true;
+    return false;
+}
+bool isPrivatePlaylistPath(const std::string& path) {
+    if (VaultManager::isPrivatePath(path) || path.find(".pvrv") != std::string::npos) return true;
+    if (path.find("://") != std::string::npos) return false;
+    std::error_code ec;
+    const fs::path canonicalPath = fs::weakly_canonical(fs::path(path), ec);
+    if (ec) return false;
+    const std::string canonical = canonicalPath.string();
+    const std::string vault = VaultManager::instance().vaultDir();
+    if (vault.empty()) return false;
+    ec.clear();
+    const std::string canonicalVault = fs::weakly_canonical(fs::path(vault), ec).string();
+    return !ec && (canonical == canonicalVault ||
+        (canonical.size() > canonicalVault.size() && canonical.compare(0, canonicalVault.size(), canonicalVault) == 0 && canonical[canonicalVault.size()] == '/'));
+}
 std::string resolve(const std::string& base, const std::string& entry) {
-    if (absoluteEntry(entry)) return entry;
     if (base.find("://") != std::string::npos) {
-        const auto slash = base.find_last_of('/');
-        return (slash == std::string::npos ? base + "/" : base.substr(0, slash + 1)) + entry;
+        const auto authority = base.find("://") + 3;
+        const auto slash = base.find('/', authority);
+        const std::string origin = slash == std::string::npos ? base : base.substr(0, slash);
+        const std::string basePath = slash == std::string::npos ? "/" : base.substr(slash);
+        if (entry.find("://") != std::string::npos) return entry;
+        if (entry.rfind("//", 0) == 0) return base.substr(0, base.find(':') + 1) + entry;
+        const std::string joined = !entry.empty() && entry.front() == '/'
+            ? entry : (basePath.back() == '/' ? basePath : basePath + "/") + entry;
+        return origin + fs::path(joined).lexically_normal().generic_string();
     }
+    if (absoluteEntry(entry)) return entry;
     return (fs::path(base) / fs::path(entry)).lexically_normal().string();
 }
 std::string playlistBase(const std::string& path) {
-    if (path.find("://") != std::string::npos) return path;
+    if (path.find("://") != std::string::npos) {
+        const auto authority = path.find("://") + 3;
+        const auto slash = path.find('/', authority);
+        if (slash == std::string::npos) return path + "/";
+        const auto last = path.find_last_of('/');
+        return path.substr(0, last + 1);
+    }
     return fs::path(path).parent_path().string();
 }
 }
@@ -49,7 +90,7 @@ std::string safePlaylistName(const std::string& raw) {
 
 bool playlistContainsVaultPath(const std::vector<std::string>& tracks) {
     return std::any_of(tracks.begin(), tracks.end(), [](const std::string& p) {
-        return VaultManager::isPrivatePath(p) || p.find(".pvrv") != std::string::npos;
+        return isPrivatePlaylistPath(p) || hasCredentials(p);
     });
 }
 
@@ -126,6 +167,7 @@ ParsedPlaylist PlaylistStore::load(const std::string& name) const { const auto p
 bool PlaylistStore::remove(const std::string& name) const { const auto p=pathFor(name); std::error_code ec; return !p.empty() && fs::remove(p,ec) && !ec; }
 bool PlaylistStore::rename(const std::string& oldName,const std::string& newName) const {
     const auto a=pathFor(oldName), b=pathFor(newName); if(a.empty()||b.empty()||a==b) return false;
-    std::error_code ec; fs::rename(a,b,ec); return !ec;
+    std::error_code ec; if (fs::exists(b, ec) || ec) return false;
+    fs::rename(a,b,ec); return !ec;
 }
 } // namespace pixelvr
