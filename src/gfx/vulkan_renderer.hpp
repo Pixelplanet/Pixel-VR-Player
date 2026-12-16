@@ -141,10 +141,6 @@ public:
     // and smoothly cross-fades between previous and new depth maps over several
     // XR frames (snapping on scene cuts).
     void setVideoDepthConfig(int slot, bool enabled, const Depth3DParams& params);
-    bool depth3dHasDepth(int slot) const {
-        if (slot < 0 || slot >= kMaxVideoSlots) return false;
-        return videoSlots_[slot].depthState.hasDepth();
-    }
     bool updateVideoDepth(int slot, int width, int height, const uint16_t* depth16,
                           bool sceneCut, double* uploadMsOut = nullptr);
     void advanceVideoDepth(int slot, float dt);
@@ -152,6 +148,7 @@ public:
     // Async 512x288 RGBA readback from the hardware-decoded resolve target for
     // the depth worker, keeping zero-copy hardware decode active.
     void setDepthGrabWanted(int slot, bool wanted);
+    void discardDepthGrab(int slot);
     bool takeDepthGrab(int slot, std::vector<uint8_t>& rgbaOut, uint64_t& serialOut);
 
     enum class ProjectionMode { Flat, Equirect360, Equirect180 };

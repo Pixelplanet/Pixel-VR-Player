@@ -176,6 +176,7 @@ struct Depth3DSlotState {
     int currIdx = 0;
     float blend = 1.0f;
     float blendDuration = 0.050f;
+    bool blendAfterResume = false;
 
     bool isActive() const {
         return hasMap && params.strength > 1e-4f && fade > 1e-4f;
@@ -195,6 +196,7 @@ struct Depth3DSlotState {
                              (std::abs(params.maxNearUv - clamped.maxNearUv) > 1e-6f) ||
                              (std::abs(params.smoothing - clamped.smoothing) > 1e-5f) ||
                              (std::abs(params.edgeGuard - clamped.edgeGuard) > 1e-5f);
+        if (nextEnabled && !enabled && isActive()) blendAfterResume = true;
         enabled = nextEnabled;
         params = clamped;
         return changed;
@@ -208,6 +210,7 @@ struct Depth3DSlotState {
         currIdx = 0;
         blend = 1.0f;
         blendDuration = 0.050f;
+        blendAfterResume = false;
         return wasActive;
     }
 
@@ -227,7 +230,10 @@ struct Depth3DSlotState {
             blendDuration = blendDuration * 0.7f + targetDur * 0.3f;
         }
         currIdx = targetIdx;
-        blend = (firstMap || sceneCut) ? 1.0f : 0.0f;
+        // A fresh worker epoch reports a scene cut on its first map. When
+        // resuming a visible map, cross-fade into the fresh map from this screen.
+        blend = (firstMap || (sceneCut && !blendAfterResume)) ? 1.0f : 0.0f;
+        blendAfterResume = false;
         hasMap = true;
     }
 
@@ -245,11 +251,7 @@ struct Depth3DSlotState {
             dirty = true;
         }
         if (!enabled && fade <= 1e-5f && hasMap) {
-            fade = 0.0f;
-            hasMap = false;
-            currIdx = 0;
-            blend = 1.0f;
-            blendDuration = 0.050f;
+            clear();
             if (droppedMapOut != nullptr) *droppedMapOut = true;
             dirty = true;
         }
@@ -288,8 +290,8 @@ struct Depth3DScreenOwnership {
     }
 
     // Opening a screen may claim a free worker, but never displaces an owner.
-    bool onOpen(int screen, bool wanted, bool canOwn) {
-        if (screen < 0 || !wanted || !canOwn || activeScreen >= 0) return false;
+    bool onOpen(int screen, bool wanted, bool canOwn, bool sameFile = false) {
+        if (sameFile || screen < 0 || !wanted || !canOwn || activeScreen >= 0) return false;
         activeScreen = screen;
         return true;
     }
@@ -301,8 +303,8 @@ struct Depth3DScreenOwnership {
         return activeScreen;
     }
 
-    bool releaseIfIneligible(bool canOwn) {
-        if (activeScreen < 0 || canOwn) return false;
+    bool releaseIfIneligible(bool canOwn, bool reopening = false) {
+        if (activeScreen < 0 || canOwn || reopening) return false;
         activeScreen = -1;
         return true;
     }

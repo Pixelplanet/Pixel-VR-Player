@@ -61,11 +61,15 @@ No environment variable is needed once built with `-DPIXELVR_ENABLE_DEPTH3D=ON`
   **`3D: On`** (lit with an accent rim only on the active screen).
 - Tapping an inactive screen's pill moves 3D there live: the old screen fades
   to 2D and the new screen fades in after its first depth map is ready. Tapping
-  the active screen's pill turns 3D off. Both fades take ~0.3 s.
+  the active screen's pill turns 3D off. Both fades take ~0.3 s. Moving back
+  before a fade-out finishes reverses that fade using the depth still visible
+  on the returning screen.
 - If saved 3D is On and no screen owns the worker, a newly opened eligible video
   claims it. If another screen owns it, the new video starts in 2D. Closing the
   owner or making its video ineligible frees the worker without moving it
-  automatically. The saved On/Off preference and six slider values are shared.
+  automatically. Reopening the same video to switch audio tracks keeps its
+  existing ownership while it loads. The saved On/Off preference and six
+  slider values are shared.
 - Native 3D SBS/TB/FS, 180°/360°, pictures, web screens, music views, and videos
   without a usable model remain ineligible.
 - Because a side-by-side or VR file misdetected as flat 2D must still be
@@ -162,9 +166,12 @@ tools/build.sh -DPIXELVR_ENABLE_DEPTH3D=ON -DPIXELVR_BUILD_TOOLS=ON
    should show **`3D: Off`**. Select the second screen and turn 3D on: verify
    the first fades to 2D over ~0.3 s and the second fades in after depth is
    ready, with no restart or playback interruption. The pill should say On
-   only for the active screen. Turn it off on that screen and verify the fade.
+   only for the active screen. Move back before the first fade finishes and
+   check that its depth returns smoothly. Switch audio tracks on the active
+   video and verify the pill still says On after playback resumes.
    Close the owner and confirm 3D is free; a later eligible video should claim
-   it because the saved preference is still On.
+   it because the saved preference is still On. Turn 3D off on that screen
+   and verify the fade.
 3. **Tracks → Video Format...:** open the **Tracks** pill (including on a
    single-track video with no subtitles), pick **`Video Format...`**, switch to
    3D SBS and verify the Format pill reverts to **`3D SBS`**, then switch back
@@ -197,7 +204,8 @@ paths.
 
 Pure unit tests (no model required — pill body/gear hit regions, panel close rules, slider copy completeness, settings reset/round-trip and session env-override
 checks in a scratch `HOME`, model file stamp detection, multi-screen ownership
-rules, disparity mapping and caps, push-constant packing, smooth fade, renderer slot state machine, reference
+rules, worker reset between dequeue and inference, rapid hand-over, disparity mapping and caps,
+push-constant packing, smooth fade, renderer slot state machine, reference
 warp sign/caps, and GLSL shader parity between `shaders/quad.frag`,
 `shaders/video_quad.frag`, and `depth3dReferenceWarp`):
 

@@ -843,6 +843,17 @@ static bool selfTestScreenOwnership() {
     ok &= check(!Depth3DScreenOwnership::eligible(true, false, true, false, 0, 0, true), "picture ineligible");
     ok &= check(!Depth3DScreenOwnership::eligible(true, false, false, true, 0, 0, true), "music ineligible");
     ok &= check(!Depth3DScreenOwnership::eligible(false, false, false, false, 0, 0, true), "closed screen ineligible");
+    ok &= check(own.onOpen(0, true, true), "open before a track switch");
+    ok &= check(!own.releaseIfIneligible(false, true) && own.activeScreen == 0,
+                "owner survives frames during a same-file reopen");
+    ok &= check(!own.onOpen(1, true, true) && own.activeScreen == 0,
+                "other open cannot claim during the owner's reopen");
+    ok &= check(!own.releaseIfIneligible(true) && own.activeScreen == 0,
+                "successful reopen keeps owner");
+    ok &= check(own.releaseIfIneligible(false) && own.activeScreen == -1,
+                "failed or ineligible reopen frees worker");
+    ok &= check(!own.onOpen(1, true, true, true) && own.activeScreen == -1,
+                "non-owner's same-file reopen leaves worker free");
     if (ok) std::printf("SELFTEST screen_ownership=OK cases=%d\n", cases);
     return ok;
 }
@@ -879,6 +890,64 @@ static bool selfTestWorkerResetEpoch() {
         return false;
     }
     std::printf("SELFTEST worker_reset_epoch=OK\n");
+    return true;
+}
+
+static bool selfTestRapidScreenHandover() {
+    Depth3DScreenOwnership own;
+    Depth3DSlotState slots[2];
+    const Depth3DParams params;
+    auto enableSelected = [&](int slot) {
+        own.toggle(slot, true);
+        for (int i = 0; i < 2; ++i) slots[i].setConfig(i == own.activeScreen, params);
+    };
+    auto& a = slots[0];
+    auto& b = slots[1];
+    enableSelected(0);
+    a.onMapUploaded(true, -1.0f);
+    a.advance(kDepth3DFadeSeconds);
+    a.onMapUploaded(false, 0.05f);
+    a.advance(0.06f);
+
+    enableSelected(1);
+    a.advance(0.10f);
+    b.advance(0.10f);
+    if (!a.isActive() || a.fade >= 1.0f || b.isActive()) {
+        std::fprintf(stderr, "self-test FAILED (handover: old map fade or first-map wait)\n");
+        return false;
+    }
+    b.onMapUploaded(true, -1.0f);
+    a.advance(0.05f);
+    b.advance(0.05f);
+    const float fadingA = a.fade;
+    const float fadingB = b.fade;
+    const int mapA = a.currIdx;
+
+    enableSelected(0);
+    if (!a.isActive() || a.fade != fadingA || a.currIdx != mapA) {
+        std::fprintf(stderr, "self-test FAILED (handover: returning dropped A's visible map)\n");
+        return false;
+    }
+    a.advance(0.01f);
+    b.advance(0.01f);
+    if (a.fade <= fadingA || b.fade >= fadingB) {
+        std::fprintf(stderr, "self-test FAILED (handover: fade did not reverse before fresh depth)\n");
+        return false;
+    }
+    a.onMapUploaded(true, 0.05f);  // first map of the new worker epoch
+    if (a.currIdx == mapA || a.blend != 0.0f || !a.isActive()) {
+        std::fprintf(stderr, "self-test FAILED (handover: fresh depth did not blend from the visible map)\n");
+        return false;
+    }
+    a.advance(kDepth3DFadeSeconds);
+    b.advance(kDepth3DFadeSeconds);
+    enableSelected(1);
+    b.advance(0.05f);
+    if (b.hasDepth() || b.nextUploadTargetIndex() != 0) {
+        std::fprintf(stderr, "self-test FAILED (handover: expired fade reused an old map)\n");
+        return false;
+    }
+    std::printf("SELFTEST rapid_screen_handover=OK\n");
     return true;
 }
 
@@ -1350,6 +1419,7 @@ int main(int argc, char** argv) {
         if (!selfTestRendererSlotState()) return 6;
         if (!selfTestScreenOwnership()) return 6;
         if (!selfTestWorkerResetEpoch()) return 6;
+        if (!selfTestRapidScreenHandover()) return 6;
         if (!selfTestShaderParity()) return 6;
         if (!selfTestTuningPanel()) return 6;
         std::printf("ALL DEPTH3D SELF-TESTS OK\n");

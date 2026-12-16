@@ -207,6 +207,9 @@ private:
     Depth3DParams depth3dEffectiveParams() const;
     bool depth3dModelUsable() const;
     bool depth3dEligibleForScreen(int slot) const;
+    bool depth3dReopeningScreen(int slot) const;
+    void resetDepth3DInput(int slot);
+    void releaseIneligibleDepth3DOwner();
     bool depth3dDockToggleActive() const;
     void toggleDepth3D();
     void syncDepth3DPreference();
@@ -638,7 +641,6 @@ private:
         std::chrono::steady_clock::time_point depth3dLastSubmitAt{};
         std::vector<uint8_t> depth3dGrabRgba;
         bool depth3dWasSeekPending = false;
-        bool depth3dResetAfterFade = false;
 #endif
 #endif
         bool open = false;

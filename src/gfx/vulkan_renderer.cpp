@@ -16663,9 +16663,7 @@ void VulkanRenderer::setVideoDepthConfig(int slot, bool enabled, const Depth3DPa
     if (slot < 0 || slot >= kMaxVideoSlots) return;
     VideoSlot& v = videoSlots_[slot];
     const bool changed = v.depthState.setConfig(enabled, params);
-    if (!enabled) {
-        v.depthGrabWanted = false;
-    }
+    if (!enabled) discardDepthGrab(slot);
     if (changed) ++frameSerial_[slot];
 }
 
@@ -16674,9 +16672,7 @@ void VulkanRenderer::clearVideoDepth(int slot) {
     VideoSlot& v = videoSlots_[slot];
     const bool wasActive = v.depthState.clear();
     v.depthLastUploadAt = {};
-    v.depthGrabWanted = false;
-    v.depthGrabInFlight = false;
-    v.depthGrabReady = false;
+    discardDepthGrab(slot);
     if (wasActive) ++frameSerial_[slot];
 }
 
@@ -16794,6 +16790,15 @@ void VulkanRenderer::advanceVideoDepth(int slot, float dt) {
 void VulkanRenderer::setDepthGrabWanted(int slot, bool wanted) {
     if (slot < 0 || slot >= kMaxVideoSlots) return;
     videoSlots_[slot].depthGrabWanted = wanted;
+}
+
+void VulkanRenderer::discardDepthGrab(int slot) {
+    if (slot < 0 || slot >= kMaxVideoSlots) return;
+    VideoSlot& v = videoSlots_[slot];
+    v.depthGrabWanted = false;
+    v.depthGrabInFlight = false;
+    v.depthGrabReady = false;
+    // The resolve fence still protects the buffer until the GPU is done.
 }
 
 bool VulkanRenderer::takeDepthGrab(int slot, std::vector<uint8_t>& rgbaOut, uint64_t& serialOut) {
