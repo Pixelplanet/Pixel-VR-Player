@@ -65,6 +65,10 @@ public:
     int size() const;
     int current() const;
     void setCurrent(int index);
+    bool moveTrack(int index, int delta);
+    bool removeTrack(int index);
+    void addTracks(const std::vector<std::string>& paths, bool playNext = false);
+    std::vector<std::string> paths() const;
     int indexOf(const std::string& path) const;
     Track track(int index) const;  // copy; safe while tags are being read
     double totalDuration() const;  // of the tracks read so far

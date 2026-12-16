@@ -287,6 +287,10 @@ shuffle — remembered across sessions) and controller (bumpers tap for previous
 brings the dock back). Opening a single track plays that track; **Play Folder** (Options menu on a
 track or folder card, or `~/Music` in Files) queues the whole folder.
 
+Music playlists use `.m3u`, `.m3u8` and `.pls` files; player playlists are UTF-8 `.m3u8` files stored
+under `~/.config/pixelvr/playlists`. Entries can use full local or network paths, and public
+playlists refuse vault paths. HLS `.m3u8` manifests remain video streams.
+
 ## Pictures and Play Folder
 
 Pictures (JPEG, PNG, GIF, WebP, AVIF, HEIC / HEIF) open on a screen like a video, from local

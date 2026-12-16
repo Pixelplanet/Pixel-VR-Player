@@ -235,6 +235,55 @@ void MusicQueue::setCurrent(int index) {
     if (index >= 0 && index < static_cast<int>(state_->tracks.size())) state_->current = index;
 }
 
+bool MusicQueue::moveTrack(int index, int delta) {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    const int target = index + delta;
+    if (index < 0 || target < 0 || index >= static_cast<int>(state_->tracks.size()) || target >= static_cast<int>(state_->tracks.size())) return false;
+    std::swap(state_->tracks[static_cast<size_t>(index)], state_->tracks[static_cast<size_t>(target)]);
+    for (int& item : state_->order) {
+        if (item == index) item = target;
+        else if (item == target) item = index;
+    }
+    if (state_->current == index) state_->current = target;
+    else if (state_->current == target) state_->current = index;
+    return true;
+}
+
+bool MusicQueue::removeTrack(int index) {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    if (index < 0 || index >= static_cast<int>(state_->tracks.size())) return false;
+    if (state_->current == index) return false; // never silently stop the playing track
+    state_->tracks.erase(state_->tracks.begin() + index);
+    state_->order.erase(std::remove(state_->order.begin(), state_->order.end(), index), state_->order.end());
+    for (int& item : state_->order) if (item > index) --item;
+    if (state_->current > index) --state_->current;
+    return true;
+}
+
+void MusicQueue::addTracks(const std::vector<std::string>& paths, bool playNext) {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    int insert = static_cast<int>(state_->tracks.size());
+    if (playNext && state_->current >= 0) {
+        const auto it = std::find(state_->order.begin(), state_->order.end(), state_->current);
+        if (it != state_->order.end()) insert = static_cast<int>(it - state_->order.begin()) + 1;
+    }
+    std::vector<int> newOrder;
+    newOrder.reserve(state_->order.size() + paths.size());
+    for (int n=0; n<insert && n<static_cast<int>(state_->order.size()); ++n) newOrder.push_back(state_->order[static_cast<size_t>(n)]);
+    const int first = static_cast<int>(state_->tracks.size());
+    for (const auto& p : paths) state_->tracks.push_back({p, fileTitle(p), {}, 0.0, false});
+    for (size_t n=0; n<paths.size(); ++n) newOrder.push_back(first + static_cast<int>(n));
+    for (int n=insert; n<static_cast<int>(state_->order.size()); ++n) newOrder.push_back(state_->order[static_cast<size_t>(n)]);
+    state_->order = std::move(newOrder);
+}
+
+std::vector<std::string> MusicQueue::paths() const {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    std::vector<std::string> out; out.reserve(state_->tracks.size());
+    for (const auto& t : state_->tracks) out.push_back(t.path);
+    return out;
+}
+
 int MusicQueue::indexOf(const std::string& path) const {
     std::lock_guard<std::mutex> lock(state_->mutex);
     for (size_t i = 0; i < state_->tracks.size(); ++i) {

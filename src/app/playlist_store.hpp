@@ -1,0 +1,33 @@
+#pragma once
+
+#include <string>
+#include <vector>
+
+namespace pixelvr {
+
+struct PlaylistEntry { std::string path; std::string title; };
+struct ParsedPlaylist { bool ok = false; bool hls = false; std::vector<PlaylistEntry> entries; };
+
+// Parses UTF-8 M3U/M3U8 and PLS text, resolving relative entries against base (a
+// directory path or URI). HLS manifests are identified by #EXT-X- tags.
+ParsedPlaylist parsePlaylist(const std::string& text, const std::string& base);
+ParsedPlaylist readPlaylistFile(const std::string& path);
+bool writePlaylistFile(const std::string& path, const std::vector<std::string>& tracks);
+std::string safePlaylistName(const std::string& name);
+bool playlistContainsVaultPath(const std::vector<std::string>& tracks);
+
+class PlaylistStore {
+public:
+    explicit PlaylistStore(std::string root = {});
+    const std::string& root() const { return root_; }
+    std::vector<std::string> names() const;
+    std::string pathFor(const std::string& name) const;
+    bool save(const std::string& name, const std::vector<std::string>& tracks) const;
+    ParsedPlaylist load(const std::string& name) const;
+    bool remove(const std::string& name) const;
+    bool rename(const std::string& oldName, const std::string& newName) const;
+private:
+    std::string root_;
+};
+
+} // namespace pixelvr

@@ -35,6 +35,12 @@ This document describes the reworked music player in Pixel VR Player as built, t
 6. **Stage 6:** Reworked Now Playing (format line, folder `cover.jpg` fallback, embedded / `.lrc` lyrics).
 7. **Stage 7:** Library views (Playlists, Recent first; Albums / Artists with an index later), then vault music and ReplayGain.
 
+### Stage 3 implementation notes
+
+`src/app/playlist_store.{hpp,cpp}` provides UTF-8 M3U/M3U8 and PLS parsing, URI/local relative-entry resolution, `#EXT-X-` HLS detection, M3U8 writing, and the public playlist store under `~/.config/pixelvr/playlists`. Names are sanitized to a leaf name; save rejects empty queues and vault paths. `MusicQueue` now exposes ordered path snapshots and index based move/remove/add operations; removing the playing row is refused, and edits remap the shuffled play order and current index.
+
+The parser/store and queue primitives are headless tested in `tools/music_test.cpp`. Stage 3 VR wiring (playlist browser location and Options actions, row edit hit targets, and asynchronous playlist open/HLS sniff routing) remains to be connected before this stage is considered complete.
+
 ---
 
 ## 3. Stage 1 — As Built
