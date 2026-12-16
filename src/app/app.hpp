@@ -621,7 +621,7 @@ private:
         std::string error;
         std::string sourcePath;
         std::string sourceKey;
-        bool publicSource = false;
+        bool canWriteBack = false;
     };
     struct ScreenState {
 #ifdef PIXELVR_HAVE_MEDIA

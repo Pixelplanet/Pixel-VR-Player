@@ -1576,13 +1576,27 @@ struct MusicAppTest {
         app.updateMusicView(0);
         check(!view.playlistEdited, "undoing an edit restores the latest saved queue state");
 
-        app.saveLinkedPlaylist(0, screen.linkedPlaylist, add);
+        app.openPlaylistPicker({a.string(), add.front(), add.front()});
+        check(pump(libraryTick, [&] { return !app.playlistNames_.valid(); }) &&
+                  app.actionMenu_.options.front() == "This playlist: playback",
+              "the picker offers This playlist for a selection with repeated paths");
+        app.choosePlaylistPicker(0, {});
         const bool appended = pump(libraryTick, [&] { return !app.playlistSave_.valid(); });
         app.updateMusicView(0);
+        auto expectedAppend = reordered;
+        expectedAppend.push_back({add.front(), {}});
         const auto withAppend = readPlaylistFile(list).entries;
-        check(appended && withAppend.size() == reordered.size() + 1 && withAppend.back().path == add.front() &&
+        check(appended && withAppend == expectedAppend &&
                   screen.queue.matchesPlaylist(withAppend) && !view.playlistEdited,
-              "adding to This playlist saves the new row and clears the Edited marker");
+              "This playlist adds each new path once and preserves existing duplicate rows and metadata");
+
+        app.openPlaylistPicker({a.string()});
+        check(pump(libraryTick, [&] { return !app.playlistNames_.valid(); }), "open the picker for an existing track");
+        app.choosePlaylistPicker(0, {});
+        check(!app.playlistSave_.valid() && screen.queue.matchesPlaylist(withAppend) &&
+                  app.hubNotice_ == "Those tracks are already in the playlist",
+              "This playlist skips a save when all selected paths already exist");
+        pump(libraryTick, [&] { return !app.playlistSave_.valid(); });
 
         std::error_code symlinkError;
         const std::string alias = home + "/Playlist Alias.m3u";
@@ -1592,18 +1606,18 @@ struct MusicAppTest {
         check(pump(libraryTick, [&] { return !app.playlistLibraryChange_.valid(); }) && app.hubNotice_ == "Added to Playlists",
               "Files adds a persistent external playlist via the playlist library worker");
         const std::string addedViaLibrary = home + "/from-library.wav";
-        app.openPlaylistPicker({addedViaLibrary});
+        app.openPlaylistPicker({a.string(), addedViaLibrary, addedViaLibrary});
         check(pump(libraryTick, [&] { return !app.playlistNames_.valid(); }), "the picker reads the updated library");
         const std::string linkLabel = fs::path(linkSource).filename().string() + " (linked)";
         const auto libraryEntry = std::find(app.actionMenu_.options.begin(), app.actionMenu_.options.end(), linkLabel);
         const bool foundLink = libraryEntry != app.actionMenu_.options.end();
         if (foundLink)
             app.choosePlaylistPicker(static_cast<int>(libraryEntry - app.actionMenu_.options.begin()), {});
+        expectedAppend.push_back({addedViaLibrary, {}});
         check(foundLink &&
                   pump(libraryTick, [&] { return !app.playlistSave_.valid(); }) &&
-                  screen.queue.playlistEntries().back().path == addedViaLibrary &&
-                  readPlaylistFile(list).entries == screen.queue.playlistEntries(),
-              "appending through the external library row updates the currently linked queue and file");
+                  screen.queue.matchesPlaylist(expectedAppend) && readPlaylistFile(list).entries == expectedAppend,
+              "the open playlist's external library row uses the same duplicate handling as This playlist");
         app.saveLinkedPlaylist(0, screen.linkedPlaylist);
         const bool savedAgain = pump(libraryTick, [&] { return !app.playlistSave_.valid(); });
         const auto beforeCopy = readPlaylistFile(list).entries;
@@ -1648,6 +1662,41 @@ struct MusicAppTest {
         check(pump(libraryTick, [&] { return !app.playlistSave_.valid(); }) &&
                   screen.linkedPlaylist && screen.linkedPlaylist->path == app.playlistStore_.pathFor("Second Copy"),
               "Save as new is available directly on a linked queue");
+
+        const std::string mixed = home + "/Mixed.m3u";
+        std::ofstream(mixed) << "#EXTM3U\na.wav\n#EXTINF:12,Video\nclip.mp4\nb.wav\n"
+                                "#EXTINF:-1,Radio\nhttps://example.test/live\n";
+        auto expectedMixed = readPlaylistFile(mixed).entries;
+        const std::vector<PlaylistEntry> audioRows = {{a.string(), {}}, {b.string(), {}}};
+        app.loadMedia(mixed, 0);
+        check(finishOpens() && screen.open && screen.queue.matchesPlaylist(audioRows) &&
+                  !screen.linkedPlaylist && view.playlistName.empty(),
+              "a mixed playlist plays its audio rows without exposing Save on the filtered queue");
+        app.changePlaylistLibrary(App::PlaylistLibraryAction::AddLink, mixed);
+        check(pump(libraryTick, [&] { return !app.playlistLibraryChange_.valid(); }) && app.hubNotice_ == "Added to Playlists",
+              "a mixed playlist can still be linked in the library");
+        app.openPlaylistPicker({a.string(), c.string(), c.string()});
+        check(pump(libraryTick, [&] { return !app.playlistNames_.valid(); }) &&
+                  std::none_of(app.actionMenu_.options.begin(), app.actionMenu_.options.end(),
+                      [](const auto& option) { return option.starts_with("This playlist: "); }),
+              "a filtered queue does not offer This playlist");
+        const auto mixedEntry = std::find(app.actionMenu_.options.begin(), app.actionMenu_.options.end(), "Mixed.m3u (linked)");
+        const bool foundMixed = mixedEntry != app.actionMenu_.options.end();
+        if (foundMixed) app.choosePlaylistPicker(static_cast<int>(mixedEntry - app.actionMenu_.options.begin()), {});
+        expectedMixed.push_back({c.string(), {}});
+        check(foundMixed && pump(libraryTick, [&] { return !app.playlistSave_.valid(); }) &&
+                  readPlaylistFile(mixed).entries == expectedMixed && screen.queue.matchesPlaylist(audioRows),
+              "the mixed playlist's library row appends once while keeping every original entry and its metadata");
+
+        screen.queue.moveTrack(0, 1);
+        const auto editedAudio = screen.queue.playlistEntries();
+        app.openSavePlaylistAsNew({0, screen.queue.generation()}, {});
+        app.textEntry_.text = "Audio from Mixed";
+        app.commitKeyboard();
+        check(pump(libraryTick, [&] { return !app.playlistSave_.valid(); }) &&
+                  app.playlistStore_.load("Audio from Mixed").entries == editedAudio &&
+                  readPlaylistFile(mixed).entries == expectedMixed,
+              "Save as new writes the edited audio rows to a separate file and leaves the mixed source intact");
         app.closeMedia(0);
     }
 };

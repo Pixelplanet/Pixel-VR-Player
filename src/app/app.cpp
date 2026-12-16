@@ -828,8 +828,6 @@ void App::loadMedia(const std::string& path, int slot, bool fromQueue) {
                 const auto absolute = std::filesystem::absolute(path, ec);
                 if (!ec) playlist->sourcePath = absolute.lexically_normal().string();
             }
-            playlist->publicSource = !playlistContainsVaultPath({playlist->sourcePath});
-            if (playlist->publicSource) playlist->sourceKey = playlistSourceKey(playlist->sourcePath);
             const ParsedPlaylist parsed = cancelled() ? ParsedPlaylist{}
                 : readPlaylistFile(playlist->sourcePath, cancelled, &playlist->error);
             if (!parsed.hls) {
@@ -841,7 +839,14 @@ void App::loadMedia(const std::string& path, int slot, bool fromQueue) {
                             playlist->entries.push_back(entry);
                         }
                     }
-                    if (playlist->entries.empty()) playlist->error = "playlist contains no playable music";
+                    if (playlist->entries.empty()) {
+                        playlist->error = "playlist contains no playable music";
+                    } else if (playlist->entries.size() == parsed.entries.size() &&
+                               !playlistContainsVaultPath({playlist->sourcePath})) {
+                        // Queue saves replace the entire file, so a filtered queue cannot write back.
+                        playlist->canWriteBack = true;
+                        playlist->sourceKey = playlistSourceKey(playlist->sourcePath);
+                    }
                 } else if (playlist->error.empty()) {
                     playlist->error = "playlist is empty or invalid";
                 }
@@ -947,7 +952,7 @@ void App::pollMediaOpens(std::chrono::steady_clock::time_point now) {
             sc.queue.setRepeat(musicRepeatFromInt(settings_.musicRepeat()));
             sc.queue.setShuffle(settings_.musicShuffle());
             sc.queue.setPlaylist(playlist->entries);
-            if (playlist->publicSource) {
+            if (playlist->canWriteBack) {
                 sc.linkedPlaylist = std::make_shared<LinkedPlaylist>(LinkedPlaylist{
                     playlist->sourcePath, std::filesystem::path(playlist->sourcePath).stem().string(),
                     std::move(playlist->sourceKey), std::move(playlist->entries), sc.queue.editRevision()
@@ -2260,8 +2265,20 @@ void App::saveLinkedPlaylist(int slot, const std::shared_ptr<LinkedPlaylist>& li
         return;
     }
     auto& queue = screens_[slot].queue;
+    if (!append.empty()) {
+        std::unordered_set<std::string> seen;
+        for (const auto& entry : queue.playlistEntries()) seen.insert(entry.path);
+        std::vector<std::string> additions;
+        for (const auto& track : append) {
+            if (seen.insert(track).second) additions.push_back(track);
+        }
+        if (additions.empty()) {
+            showNotice("Those tracks are already in the playlist");
+            return;
+        }
+        queue.addTracks(additions);
+    }
     const PlaylistQueueTarget target{slot, queue.generation()};
-    queue.addTracks(append);
     playlistSave_ = std::async(std::launch::async,
         [store = playlistStore_, path = link->path, entries = queue.playlistEntries(), target]() mutable {
             const auto result = store.saveFile(path, entries);
@@ -2278,7 +2295,6 @@ void App::saveLinkedPlaylist(int slot, const std::shared_ptr<LinkedPlaylist>& li
 }
 
 void App::appendToLibraryPlaylist(PlaylistStore::LibraryEntry item, const std::vector<std::string>& tracks) {
-    if (!canStartPlaylistSave()) return;
 #ifdef PIXELVR_HAVE_MEDIA
     auto matches = [&](int slot) {
         return isMusicScreen(slot) && screens_[slot].linkedPlaylist &&
@@ -2289,18 +2305,11 @@ void App::appendToLibraryPlaylist(PlaylistStore::LibraryEntry item, const std::v
         if (matches(i)) slot = i;
     }
     if (slot >= 0) {
-        auto& screen = screens_[slot];
-        std::unordered_set<std::string> seen;
-        for (const auto& entry : screen.queue.playlistEntries()) seen.insert(entry.path);
-        std::vector<std::string> additions;
-        for (const auto& track : tracks) {
-            if (seen.insert(track).second) additions.push_back(track);
-        }
-        if (additions.empty()) showNotice("Those tracks are already in the playlist");
-        else saveLinkedPlaylist(slot, screen.linkedPlaylist, additions);
+        saveLinkedPlaylist(slot, screens_[slot].linkedPlaylist, tracks);
         return;
     }
 #endif
+    if (!canStartPlaylistSave()) return;
     playlistSave_ = std::async(std::launch::async, [store = playlistStore_, path = std::move(item.path), tracks] {
         std::vector<PlaylistEntry> entries;
         const auto result = store.appendFile(path, tracks, &entries);
