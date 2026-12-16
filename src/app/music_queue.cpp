@@ -123,13 +123,11 @@ void MusicQueue::updateTrackTitle(int index, const std::string& path, const std:
     if (t.path == path) t.title = title;
 }
 
-void MusicQueue::set(const std::vector<std::string>& paths, int current, const AudioTags* currentTags) {
+void MusicQueue::set(const std::vector<std::string>& paths, int current, const AudioTags* currentTags, Probe probe) {
     stopProbe();
-    uint64_t gen = 0;
-    bool needProbe = false;
     {
         std::lock_guard<std::mutex> lock(state_->mutex);
-        gen = ++state_->generation;
+        ++state_->generation;
         state_->tracks.clear();
         for (const std::string& p : paths) state_->tracks.push_back({p, fileTitle(p), {}, 0.0, false});
         state_->current = state_->tracks.empty() ? -1 : std::clamp(current, 0, static_cast<int>(state_->tracks.size()) - 1);
@@ -141,15 +139,27 @@ void MusicQueue::set(const std::vector<std::string>& paths, int current, const A
             t.probed = true;
         }
         state_->rebuildOrderLocked();
-        for (const Track& t : state_->tracks) {
-            if (!t.probed && !t.path.empty() && !VaultManager::isPrivatePath(t.path) &&
-                !vaultcrypto::hasExtension(t.path)) {
-                needProbe = true;
-                break;
-            }
-        }
     }
-    if (!needProbe) return;
+    if (probe == Probe::Start) startProbe();
+}
+
+void MusicQueue::startProbe() {
+    if (probeStop_) return;
+    uint64_t gen;
+    int current;
+    std::vector<std::string> paths;
+    {
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        gen = state_->generation;
+        current = state_->current;
+        paths.reserve(state_->tracks.size());
+        bool needProbe = false;
+        for (const Track& t : state_->tracks) {
+            paths.push_back(t.path);
+            if (!t.probed && !t.path.empty()) needProbe = true;
+        }
+        if (!needProbe) return;
+    }
 
     auto stop = std::make_shared<std::atomic<bool>>(false);
     probeStop_ = stop;
@@ -157,7 +167,7 @@ void MusicQueue::set(const std::vector<std::string>& paths, int current, const A
 
     // Tags in the background, starting with the current track's neighbours.
     // Detached with generation + weak state so set()/clear()/destructor never stall the frame thread.
-    std::thread([weakState, stop, gen, paths, current] {
+    std::thread([weakState, stop, gen, paths = std::move(paths), current] {
         const std::vector<int> todo = musicProbeOrder(static_cast<int>(paths.size()), current);
         bool usedSftp = false;
         for (int i : todo) {
@@ -369,14 +379,6 @@ std::vector<std::string> MusicQueue::paths() const {
     for (int index : state_->order) if (index >= 0 && index < static_cast<int>(state_->tracks.size()))
         out.push_back(state_->tracks[static_cast<size_t>(index)].path);
     return out;
-}
-
-int MusicQueue::indexOf(const std::string& path) const {
-    std::lock_guard<std::mutex> lock(state_->mutex);
-    for (size_t i = 0; i < state_->tracks.size(); ++i) {
-        if (state_->tracks[i].path == path) return static_cast<int>(i);
-    }
-    return -1;
 }
 
 MusicQueue::Track MusicQueue::track(int index) const {

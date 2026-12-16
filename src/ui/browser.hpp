@@ -376,7 +376,7 @@ private:
     void beginScan(const std::string& location, bool isSmb,
                    bool restoreView = false,
                    const std::string& childPath = "");        // async navigate
-    void runScan(std::string location, bool isSmb);           // worker body
+    void runScan(std::string location, bool isSmb, bool createPlaylistDir);
     void saveCurrentFolderState();
     void updateActiveFilterFor(const std::string& loc, bool isSmb);
     int activeFilter_ = 0;

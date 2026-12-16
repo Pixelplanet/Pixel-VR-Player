@@ -537,8 +537,8 @@ bool App::init(const std::string& mediaPath) {
 void App::cancelPendingOpen(int slot, bool wait) {
     if (slot < 0 || slot >= VulkanRenderer::kMaxVideoSlots) return;
     ScreenState& sc = screens_[slot];
-    if (sc.openPlaylistCancel) sc.openPlaylistCancel->store(true, std::memory_order_release);
-    sc.openPlaylistCancel.reset();
+    if (sc.playlistOpen) sc.playlistOpen->cancelled.store(true, std::memory_order_release);
+    sc.playlistOpen.reset();
     sc.hasDeferredLoad = false;
     sc.hasDeferredPlex = false;
     sc.deferredAfterClipOpen = false;
@@ -554,13 +554,12 @@ void App::cancelPendingOpen(int slot, bool wait) {
         }
     }
     sc.opening = false;
-    sc.openState.store(0, std::memory_order_relaxed);
+    sc.openState.store(MediaOpenResult::Pending, std::memory_order_relaxed);
     sc.openPlex = false;
     sc.openSeekPos = -1.0;
     sc.openStartPaused = false;
     sc.openMusicFolder = false;
     sc.openMusicList.clear();
-    sc.openMusicTitles.clear();
 }
 
 void App::loadMedia(const std::string& path, int slot, bool fromQueue) {
@@ -809,7 +808,7 @@ void App::loadMedia(const std::string& path, int slot, bool fromQueue) {
     sc.openSameFile = sameFile;
     sc.openStartedAt = std::chrono::steady_clock::now();
     sc.opening = true;
-    sc.openState.store(0, std::memory_order_release);
+    sc.openState.store(MediaOpenResult::Pending, std::memory_order_release);
     sc.engine.resetAbort();
     sc.openThreadDone.store(false, std::memory_order_release);
     // A picture screen's clip engine that was just retired is closed on the reaper: the video's decoder
@@ -817,49 +816,33 @@ void App::loadMedia(const std::string& path, int slot, bool fromQueue) {
     // decoder session is free again before it opens. (The clip session gives video loads the same
     // promise its next clip's worker would wait on.)
     const std::shared_future<void> previousClipClose = sc.clip.previousClose();
-    sc.openWasPlaylist = false;
-    sc.openPlaylistPath.clear();
-    sc.openResolvedPath.clear();
-    sc.openPlaylistTracks.clear();
-    sc.openPlaylistTitles.clear();
-    sc.openPlaylistError.clear();
-    sc.openPlaylistCancel = std::make_shared<std::atomic<bool>>(false);
-    const auto playlistCancel = sc.openPlaylistCancel;
-    sc.openThread = std::thread([&sc, path, previousClipClose, playlistCandidate, playlistCancel] {
+    if (playlistCandidate) sc.playlistOpen = std::make_shared<PlaylistOpen>();
+    sc.openThread = std::thread([&sc, path, previousClipClose, playlist = sc.playlistOpen] {
         if (previousClipClose.valid()) previousClipClose.wait_for(std::chrono::milliseconds(8000));
-        std::string openPath = path;
-        if (playlistCandidate && !playlistCancel->load(std::memory_order_acquire)) {
-            std::string error;
-            ParsedPlaylist parsed = readPlaylistFile(path, [playlistCancel] {
-                return playlistCancel->load(std::memory_order_acquire);
-            }, &error);
+        if (playlist) {
+            const auto cancelled = [&] { return playlist->cancelled.load(std::memory_order_acquire); };
+            const ParsedPlaylist parsed = cancelled() ? ParsedPlaylist{} : readPlaylistFile(path, cancelled, &playlist->error);
             if (!parsed.hls) {
-                sc.openWasPlaylist = true;
-                sc.openPlaylistPath = path;
-                if (!parsed.ok) {
-                    sc.openPlaylistError = error.empty() ? "playlist is empty or invalid" : error;
-                    sc.openState.store(2, std::memory_order_release);
-                    sc.openThreadDone.store(true, std::memory_order_release);
-                    return;
-                }
-                for (const PlaylistEntry& entry : parsed.entries) {
-                    if (isAudioFile(formatName(entry.path)) && !VaultManager::isPrivatePath(entry.path)) {
-                        sc.openPlaylistTracks.push_back(entry.path);
-                        sc.openPlaylistTitles.push_back(entry.title);
+                if (cancelled()) {
+                    playlist->error = "cancelled";
+                } else if (parsed.ok) {
+                    for (const PlaylistEntry& entry : parsed.entries) {
+                        if (isAudioFile(formatName(entry.path)) && !VaultManager::isPrivatePath(entry.path)) {
+                            playlist->entries.push_back(entry);
+                        }
                     }
+                    if (playlist->entries.empty()) playlist->error = "playlist contains no playable music";
+                } else if (playlist->error.empty()) {
+                    playlist->error = "playlist is empty or invalid";
                 }
-                if (sc.openPlaylistTracks.empty()) {
-                    sc.openPlaylistError = "playlist contains no playable music";
-                    sc.openState.store(2, std::memory_order_release);
-                    sc.openThreadDone.store(true, std::memory_order_release);
-                    return;
-                }
-                openPath = sc.openPlaylistTracks.front();
-                sc.openResolvedPath = openPath;
+                sc.openState.store(playlist->entries.empty() ? MediaOpenResult::Failed : MediaOpenResult::PlaylistReady,
+                                   std::memory_order_release);
+                sc.openThreadDone.store(true, std::memory_order_release);
+                return;
             }
         }
-        const bool ok = sc.engine.open(openPath);
-        sc.openState.store(ok ? 1 : 2, std::memory_order_release);
+        const bool ok = sc.engine.open(path);
+        sc.openState.store(ok ? MediaOpenResult::Opened : MediaOpenResult::Failed, std::memory_order_release);
         sc.openThreadDone.store(true, std::memory_order_release);
     });
 }
@@ -872,7 +855,7 @@ void App::pollMediaOpens(std::chrono::steady_clock::time_point now) {
             if (sc.openThreadDone.load(std::memory_order_acquire)) {
                 if (sc.openThread.joinable()) sc.openThread.join();
                 sc.engine.close();
-                sc.openState.store(0, std::memory_order_relaxed);
+                sc.openState.store(MediaOpenResult::Pending, std::memory_order_relaxed);
                 sc.openAbandoned = false;
                 if (sc.hasDeferredPlex) {
                     const BrowserHost::PlexPlay play = sc.deferredPlex;
@@ -929,8 +912,8 @@ void App::pollMediaOpens(std::chrono::steady_clock::time_point now) {
             if (startPendingPictureClip(slot)) continue;  // a slide that waited for this open starts now
         }
         if (!sc.opening) continue;
-        const int st = sc.openState.load(std::memory_order_acquire);
-        if (st == 0) {
+        const auto result = sc.openState.load(std::memory_order_acquire);
+        if (result == MediaOpenResult::Pending) {
             // Keep the loading indicator alive with animated dots while the background open runs.
             const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - sc.openStartedAt).count();
             const int dots = static_cast<int>((elapsedMs / 400) % 4);
@@ -943,20 +926,29 @@ void App::pollMediaOpens(std::chrono::steady_clock::time_point now) {
         }
         if (sc.openThread.joinable()) sc.openThread.join();
         sc.opening = false;
-        sc.openState.store(0, std::memory_order_relaxed);
-        sc.open = (st == 1);
-        if (sc.openWasPlaylist) {
-            if (sc.open) {
-                sc.path = sc.openResolvedPath;
-                sc.openMusicFolder = true;
-                sc.openMusicList = sc.openPlaylistTracks;
-                sc.openMusicTitles = sc.openPlaylistTitles;
-            } else {
-                sc.path = sc.openPlaylistPath;
+        sc.openState.store(MediaOpenResult::Pending, std::memory_order_relaxed);
+        sc.open = result == MediaOpenResult::Opened;
+        const auto playlist = std::move(sc.playlistOpen);
+        if (result == MediaOpenResult::PlaylistReady) {
+            // Start the queue before attempting its first track. All track opens then share
+            // the same skip, network pause and retry behavior.
+            std::vector<std::string> tracks;
+            tracks.reserve(playlist->entries.size());
+            for (const PlaylistEntry& entry : playlist->entries) tracks.push_back(entry.path);
+            sc.videoPlaylist = false;
+            sc.folderVideos.clear();
+            sc.queue.setRepeat(musicRepeatFromInt(settings_.musicRepeat()));
+            sc.queue.setShuffle(settings_.musicShuffle());
+            sc.queue.set(tracks, 0, nullptr, MusicQueue::Probe::Defer);
+            for (size_t i = 0; i < playlist->entries.size(); ++i) {
+                sc.queue.updateTrackTitle(static_cast<int>(i), tracks[i], playlist->entries[i].title);
             }
+            sc.musicScreen = true;
+            playQueueTrack(slot, 0);
+            continue;
         }
         renderer_.setScreenTitle(slot, std::string(), 0.0f);
-        finishLoadMedia(slot);
+        finishLoadMedia(slot, playlist ? playlist->error : std::string());
     }
 }
 
@@ -1045,7 +1037,7 @@ void App::pollSubtitleLookups() {
     }
 }
 
-void App::finishLoadMedia(int slot) {
+void App::finishLoadMedia(int slot, const std::string& playlistError) {
     ScreenState& sc = screens_[slot];
     const std::string path = sc.path;
     const bool fromQueue = sc.openFromQueue;
@@ -1056,26 +1048,17 @@ void App::finishLoadMedia(int slot) {
     const bool startPaused = sc.openStartPaused;
     const bool openMusicFolder = sc.openMusicFolder;
     std::vector<std::string> openMusicList = std::move(sc.openMusicList);
-    std::vector<std::string> openMusicTitles = std::move(sc.openMusicTitles);
-    std::string openPlaylistError = std::move(sc.openPlaylistError);
-    sc.openWasPlaylist = false;
-    sc.openPlaylistPath.clear();
-    sc.openResolvedPath.clear();
-    sc.openPlaylistTracks.clear();
-    sc.openPlaylistTitles.clear();
-    sc.openPlaylistCancel.reset();
     sc.openPlex = false;
     sc.openSeekPos = -1.0;
     sc.openStartPaused = false;
     sc.openMusicFolder = false;
     sc.openMusicList.clear();
-    sc.openMusicTitles.clear();
     sc.openedAt = std::chrono::steady_clock::now();  // (a playlist step waits a moment after this)
 
     if (!sc.open) {
         // Clear stale video from the previous clip so the renderer shows black
         // instead of the last decoded frame of the old file.
-        const std::string why = !openPlaylistError.empty() ? openPlaylistError : sc.engine.lastError();
+        const std::string why = !playlistError.empty() ? playlistError : sc.engine.lastError();
         lastLoadFailed_ = true;
         if (fromQueue) {  // the queue pauses on network/login failures or skips broken files
             const MusicOpenFailure fail = classifyMusicOpenFailure(path, why);
@@ -1345,20 +1328,18 @@ void App::finishLoadMedia(int slot) {
         sc.musicNetworkPaused = false;
         sc.musicHeldPaused = startPaused;
         sc.musicTags = tags;
-        const int existing = fromQueue ? sc.queue.indexOf(path) : -1;
+        // playQueueTrack selects a row before starting its open. Queue edits keep that
+        // row current even when its index changes or other rows have the same path.
+        const int existing = fromQueue ? sc.queue.current() : -1;
         const MusicOpenQueuePlan qPlan =
             planMusicOpenQueue(path, fromQueue, existing, openMusicFolder, openMusicList);
         if (qPlan.action == MusicOpenQueuePlan::Action::UpdateExisting) {
-            sc.queue.setCurrent(qPlan.current);
             sc.queue.updateTrackTags(qPlan.current, path, tags);
+            sc.queue.startProbe();
         } else if (qPlan.action == MusicOpenQueuePlan::Action::SetList) {
             sc.queue.setRepeat(musicRepeatFromInt(settings_.musicRepeat()));
             sc.queue.setShuffle(settings_.musicShuffle());
             sc.queue.set(qPlan.tracks, qPlan.current, &tags);
-            for (size_t i = 0; i < openMusicTitles.size() && i < qPlan.tracks.size(); ++i) {
-                if (i == static_cast<size_t>(qPlan.current) && !tags.title.empty()) continue;
-                sc.queue.updateTrackTitle(static_cast<int>(i), qPlan.tracks[i], openMusicTitles[i]);
-            }
         } else {
             sc.queue.setRepeat(musicRepeatFromInt(settings_.musicRepeat()));
             sc.queue.setShuffle(settings_.musicShuffle());
@@ -2206,36 +2187,16 @@ void App::buildMusicQueue(int slot, const std::string& path, const AudioTags* cu
 #endif
 }
 
-bool App::saveQueueAsPlaylist(const std::string& name, const std::vector<std::string>& tracks, bool append) {
-    const std::string safe = safePlaylistName(name);
-    if (safe.empty() || tracks.empty()) {
-        showNotice("Playlist name and music tracks are required", true);
-        return false;
+void App::saveQueueAsPlaylist(std::string name, std::vector<std::string> tracks, bool append) {
+    if (playlistSave_.valid()) {
+        showNotice("A playlist save is still in progress", true);
+        return;
     }
-    const std::vector<std::string> existingNames = playlistStore_.names();
-    const bool exists = std::find(existingNames.begin(), existingNames.end(), safe) != existingNames.end();
-    if (exists && !append) {
-        showNotice("A playlist with that name already exists", true);
-        return false;
-    }
-    std::vector<std::string> combined;
-    if (append && exists) {
-        const ParsedPlaylist current = playlistStore_.load(safe);
-        if (!current.ok) {
-            showNotice("Could not read that playlist", true);
-            return false;
-        }
-        for (const PlaylistEntry& entry : current.entries) combined.push_back(entry.path);
-    }
-    for (const std::string& path : tracks) {
-        if (std::find(combined.begin(), combined.end(), path) == combined.end()) combined.push_back(path);
-    }
-    if (!playlistStore_.save(safe, combined)) {
-        showNotice("Playlist could not be saved (private paths and credentials are blocked)", true);
-        return false;
-    }
-    showNotice(exists ? "Added tracks to playlist" : "Playlist saved");
-    return true;
+    playlistSave_ = std::async(std::launch::async,
+        [store = playlistStore_, name = std::move(name), tracks = std::move(tracks), append] {
+            return store.save(name, tracks, append);
+        });
+    showNotice("Saving playlist...");
 }
 
 void App::openPlaylistPicker(const std::vector<std::string>& tracks) {
@@ -2247,14 +2208,48 @@ void App::openPlaylistPicker(const std::vector<std::string>& tracks) {
     actionMenu_.visible = true;
     actionMenu_.page = menupage::PlaylistPicker;
     actionMenu_.title = "Add to Playlist";
-    actionMenu_.subtitle = std::to_string(tracks.size()) + (tracks.size() == 1 ? " track" : " tracks");
-    actionMenu_.options = playlistStore_.names();
-    actionMenu_.options.push_back("New Playlist...");
-    actionMenu_.options.push_back("Cancel");
+    actionMenu_.subtitle = "Loading playlists...";
+    actionMenu_.options = {"Cancel"};
     actionMenu_.selectedOption = 0;
     actionMenu_.dividerBefore = -1;
     actionMenu_.footer = buttonName(InputAction::Back) + ": Close";
     menuStack_.clear();
+    if (!playlistNames_.valid()) {
+        playlistNames_ = std::async(std::launch::async, [store = playlistStore_] { return store.names(); });
+    }
+}
+
+void App::pollPlaylistOperations() {
+    using namespace std::chrono_literals;
+    if (playlistNames_.valid() && playlistNames_.wait_for(0s) == std::future_status::ready) {
+        auto names = playlistNames_.get();
+        if (actionMenu_.visible && actionMenu_.page == menupage::PlaylistPicker) {
+            const auto count = pendingPlaylistTracks_.size();
+            actionMenu_.subtitle = std::to_string(count) + (count == 1 ? " track" : " tracks");
+            actionMenu_.options = std::move(names);
+            actionMenu_.options.push_back("New Playlist...");
+            actionMenu_.options.push_back("Cancel");
+            actionMenu_.selectedOption = 0;
+        }
+    }
+    if (!playlistSave_.valid() || playlistSave_.wait_for(0s) != std::future_status::ready) return;
+    using SaveResult = PlaylistStore::SaveResult;
+    const SaveResult result = playlistSave_.get();
+    switch (result) {
+        case SaveResult::Saved: showNotice("Playlist saved"); break;
+        case SaveResult::Appended: showNotice("Added tracks to playlist"); break;
+        case SaveResult::NameOrTracksRequired: showNotice("Playlist name and music tracks are required", true); break;
+        case SaveResult::AlreadyExists: showNotice("A playlist with that name already exists", true); break;
+        case SaveResult::ReadFailed: showNotice("Could not read that playlist", true); break;
+        case SaveResult::InvalidTracks: showNotice("Playlist contains private paths, credentials, or invalid entries", true); break;
+        case SaveResult::WriteFailed: showNotice("Playlist could not be saved", true); break;
+    }
+#ifdef PIXELVR_HAVE_FREETYPE
+    if ((result == SaveResult::Saved || result == SaveResult::Appended) && browser_.isOpen() &&
+        browser_.currentLocation() == playlistStore_.root()) {
+        browser_.rescan();
+    }
+#endif
 }
 
 void App::playQueueTrack(int slot, int index) {
@@ -6808,6 +6803,7 @@ int App::run() {
             lastFrameTime_ = now;
 
             pollFolderPlay();  // ("Play Folder" on a folder card: its listing came back from the worker)
+            pollPlaylistOperations();
             pictureOrientationUpdate();  // (turned pictures: the vault's store, finished writes)
 #ifdef PIXELVR_HAVE_MEDIA
             pollMediaOpens(now);
@@ -9524,25 +9520,19 @@ int App::run() {
                                     (void)dir;
                                 } else if (actionMenu_.page == menupage::PlaylistPicker) {
                                     const int playlistCount = std::max(0, static_cast<int>(actionMenu_.options.size()) - 2);
-                                    if (chosen == playlistCount + 1) {
-                                        pendingPlaylistTracks_.clear();
-                                        actionMenu_.visible = false;
+                                    if (playlistNames_.valid() || chosen == playlistCount + 1) {
+                                        menuBack();
                                     } else if (chosen == playlistCount) {
-                                        const std::vector<std::string> tracks = pendingPlaylistTracks_;
                                         actionMenu_.visible = false;
                                         openKeyboard("New Playlist Name", "", false, in,
-                                                     [this, tracks](const std::string& name) {
+                                                     [this, tracks = std::exchange(pendingPlaylistTracks_, {})](const std::string& name) {
                                                          saveQueueAsPlaylist(name, tracks, false);
-                                                         pendingPlaylistTracks_.clear();
-                                                     },
-                                                     [this] { pendingPlaylistTracks_.clear(); });
+                                                     });
                                         textEntry_.enterLabel = "Save";
                                     } else if (chosen >= 0 && chosen < playlistCount) {
                                         const std::string chosenName = actionMenu_.options[static_cast<size_t>(chosen)];
-                                        const std::vector<std::string> tracks = pendingPlaylistTracks_;
                                         actionMenu_.visible = false;
-                                        saveQueueAsPlaylist(chosenName, tracks, true);
-                                        pendingPlaylistTracks_.clear();
+                                        saveQueueAsPlaylist(chosenName, std::exchange(pendingPlaylistTracks_, {}), true);
                                     }
                                 } else if (actionMenu_.page == menupage::VrQuestion) {
                                     // 180/360 with other screens open.

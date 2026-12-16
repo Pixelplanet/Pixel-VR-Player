@@ -1,6 +1,7 @@
 #include "app/playlist_store.hpp"
 
 #include "app/vault_manager.hpp"
+#include "util/file_copy.hpp"
 #ifdef PIXELVR_HAVE_MEDIA
 #include "media/media_engine.hpp"
 #include "net/remote_fs.hpp"
@@ -9,10 +10,12 @@
 #include <algorithm>
 #include <cctype>
 #include <charconv>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <map>
 #include <system_error>
+#include <unordered_set>
 
 namespace pixelvr {
 namespace fs = std::filesystem;
@@ -160,6 +163,8 @@ ParsedPlaylist parsePlaylist(const std::string& content, const std::string& base
 
 ParsedPlaylist readPlaylistFile(const std::string& path, const std::function<bool()>& cancelled,
                                 std::string* error) {
+    constexpr size_t kMaxPlaylistBytes = 4 * 1024 * 1024;
+    constexpr size_t kBlockBytes = 16 * 1024;
     std::string text;
     if (path.find("://") != std::string::npos) {
 #ifdef PIXELVR_HAVE_MEDIA
@@ -169,12 +174,11 @@ ParsedPlaylist readPlaylistFile(const std::string& path, const std::function<boo
             if (error) *error = why.empty() ? "could not read playlist" : why;
             return {};
         }
-        constexpr int64_t kMaxPlaylistBytes = 4 * 1024 * 1024;
-        if (file->size() > kMaxPlaylistBytes) {
+        if (file->size() > static_cast<int64_t>(kMaxPlaylistBytes)) {
             if (error) *error = "playlist is too large";
             return {};
         }
-        std::vector<uint8_t> buffer(16 * 1024);
+        std::vector<uint8_t> buffer(kBlockBytes);
         for (;;) {
             if (cancelled && cancelled()) {
                 if (error) *error = "cancelled";
@@ -186,7 +190,7 @@ ParsedPlaylist readPlaylistFile(const std::string& path, const std::function<boo
                 return {};
             }
             if (n == 0) break;
-            if (text.size() + static_cast<size_t>(n) > static_cast<size_t>(kMaxPlaylistBytes)) {
+            if (text.size() + static_cast<size_t>(n) > kMaxPlaylistBytes) {
                 if (error) *error = "playlist is too large";
                 return {};
             }
@@ -202,23 +206,27 @@ ParsedPlaylist readPlaylistFile(const std::string& path, const std::function<boo
             if (error) *error = "could not read playlist";
             return {};
         }
-        text.assign(std::istreambuf_iterator<char>(in), {});
-        if (text.size() > 4 * 1024 * 1024) {
-            if (error) *error = "playlist is too large";
+        char buffer[kBlockBytes];
+        do {
+            if (cancelled && cancelled()) {
+                if (error) *error = "cancelled";
+                return {};
+            }
+            in.read(buffer, sizeof buffer);
+            const auto n = static_cast<size_t>(in.gcount());
+            if (text.size() + n > kMaxPlaylistBytes) {
+                if (error) *error = "playlist is too large";
+                return {};
+            }
+            text.append(buffer, n);
+        } while (in);
+        if (in.bad() || !in.eof()) {
+            if (error) *error = "could not read playlist";
             return {};
         }
     }
     if (error) error->clear();
     return parsePlaylist(text, playlistBase(path));
-}
-
-bool writePlaylistFile(const std::string& path, const std::vector<std::string>& tracks) {
-    if (playlistContainsVaultPath(tracks)) return false;
-    std::ofstream out(path, std::ios::binary | std::ios::trunc);
-    if (!out) return false;
-    out << "#EXTM3U\n";
-    for (const auto& track : tracks) out << track << '\n';
-    return out.good();
 }
 
 PlaylistStore::PlaylistStore(std::string root) : root_(std::move(root)) {
@@ -230,9 +238,68 @@ std::vector<std::string> PlaylistStore::names() const {
     for (fs::directory_iterator it(root_,ec), end; !ec && it!=end; it.increment(ec)) if (it->is_regular_file(ec) && it->path().extension()==".m3u8") out.push_back(it->path().stem().string());
     std::sort(out.begin(),out.end()); return out;
 }
-bool PlaylistStore::save(const std::string& name,const std::vector<std::string>& tracks) const {
-    const auto p=pathFor(name); if(p.empty() || tracks.empty() || playlistContainsVaultPath(tracks)) return false;
-    std::error_code ec; fs::create_directories(root_,ec); return !ec && writePlaylistFile(p,tracks);
+PlaylistStore::SaveResult PlaylistStore::save(const std::string& name, const std::vector<std::string>& tracks,
+                                              bool append) const {
+    const std::string path = pathFor(name);
+    if (path.empty() || tracks.empty()) return SaveResult::NameOrTracksRequired;
+
+    std::error_code ec;
+    std::vector<PlaylistEntry> entries;
+    if (append) {
+        if (!fs::is_regular_file(path, ec)) return SaveResult::ReadFailed;
+        ParsedPlaylist current = readPlaylistFile(path);
+        if (!current.ok) return SaveResult::ReadFailed;
+        entries = std::move(current.entries);
+        std::unordered_set<std::string> seen;
+        for (const PlaylistEntry& entry : entries) seen.insert(entry.path);
+        for (const std::string& track : tracks) {
+            if (seen.insert(track).second) entries.push_back({track, {}});
+        }
+    } else {
+        if (fs::exists(path, ec)) return SaveResult::AlreadyExists;
+        if (ec) return SaveResult::WriteFailed;
+        entries.reserve(tracks.size());
+        for (const std::string& track : tracks) entries.push_back({track, {}});
+    }
+
+    for (const PlaylistEntry& entry : entries) {
+        if (entry.path.empty() || entry.path.find_first_of("\r\n\0", 0, 3) != std::string::npos ||
+            isPrivatePlaylistPath(entry.path) || hasCredentials(entry.path)) {
+            return SaveResult::InvalidTracks;
+        }
+    }
+
+    fs::create_directories(root_, ec);
+    if (ec) return SaveResult::WriteFailed;
+    // Publish only a complete file, so a failed append leaves the old playlist readable.
+    std::string temp;
+    const int fd = filecopy::openUniqueTemp(path, temp, 0666);
+    if (fd < 0) return SaveResult::WriteFailed;
+    std::FILE* out = ::fdopen(fd, "wb");
+    bool written = out != nullptr;
+    if (out != nullptr) {
+        written = std::fputs("#EXTM3U\n", out) >= 0;
+        for (const PlaylistEntry& entry : entries) {
+            if (!written) break;
+            if (!entry.title.empty()) written = std::fprintf(out, "#EXTINF:-1,%s\n", entry.title.c_str()) >= 0;
+            if (written) written = std::fprintf(out, "%s\n", entry.path.c_str()) >= 0;
+        }
+        if (std::fclose(out) != 0) written = false;
+    } else {
+        ::close(fd);
+    }
+    SaveResult result = SaveResult::WriteFailed;
+    if (written) {
+        if (append) {
+            fs::rename(temp, path, ec);
+            if (!ec) return SaveResult::Appended;
+        } else {
+            if (filecopy::renameNoReplace(temp, path)) return SaveResult::Saved;
+            if (errno == EEXIST) result = SaveResult::AlreadyExists;
+        }
+    }
+    fs::remove(temp, ec);
+    return result;
 }
 ParsedPlaylist PlaylistStore::load(const std::string& name) const { const auto p=pathFor(name); return p.empty()?ParsedPlaylist{}:readPlaylistFile(p); }
 bool PlaylistStore::remove(const std::string& name) const { const auto p=pathFor(name); std::error_code ec; return !p.empty() && fs::remove(p,ec) && !ec; }

@@ -45,6 +45,7 @@
 #include <memory>
 #include <optional>
 #include <functional>
+#include <future>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -66,6 +67,8 @@ public:
     void setBenchScript(const std::string& path) { benchScriptPath_ = path; }
 
 private:
+    friend struct MusicAppTest;
+
     // Declaration order matters for teardown: the XR session (xr_) must be
     // destroyed before the Vulkan device (renderer_), so renderer_ is declared
     // first and therefore destroyed last.
@@ -566,11 +569,19 @@ private:
     SettingsMenu settings_;
     PlaybackMemory playbackMemory_;  // resume position + format override per file
     PlaylistStore playlistStore_;
+    std::future<std::vector<std::string>> playlistNames_;
+    std::future<PlaylistStore::SaveResult> playlistSave_;
     std::chrono::steady_clock::time_point lastPlaybackRemember_{};
 
     // Multi-screen: one player per video slot (slot 0 = main screen, also used
     // for 360/180; slots 1..2 = extra flat screens). Everything that used to act
     // on "the" video acts on the selected screen via cur().
+    enum class MediaOpenResult { Pending, Opened, Failed, PlaylistReady };
+    struct PlaylistOpen {
+        std::atomic<bool> cancelled{false};
+        std::vector<PlaylistEntry> entries;
+        std::string error;
+    };
     struct ScreenState {
 #ifdef PIXELVR_HAVE_MEDIA
         MediaEngine engine;
@@ -588,7 +599,7 @@ private:
         bool open = false;
         bool opening = false;       // MediaEngine::open() is running on openThread
         std::thread openThread;
-        std::atomic<int> openState{0};  // 0 = idle/running, 1 = succeeded, 2 = failed
+        std::atomic<MediaOpenResult> openState{MediaOpenResult::Pending};
         // A cancelled open whose thread is still inside the network library (an SMB connect or
         // read can't be interrupted): it is left to finish on its own, never joined on the frame
         // thread. Until then the engine belongs to that thread; a new load for this screen waits.
@@ -608,13 +619,7 @@ private:
         bool openStartPaused = false;
         int openQueueTries = 0;
         std::string path;    // for resume and reloading on a track change
-        bool openWasPlaylist = false;
-        std::string openPlaylistPath;
-        std::string openResolvedPath;
-        std::vector<std::string> openPlaylistTracks;
-        std::vector<std::string> openPlaylistTitles;
-        std::string openPlaylistError;
-        std::shared_ptr<std::atomic<bool>> openPlaylistCancel;
+        std::shared_ptr<PlaylistOpen> playlistOpen;
         bool muted = false;  // user mute (the audio mode may mute it as well)
         int projection = 0;  // 0 flat, 1 360, 2 180 (extra screens: always 0)
         int stereo = 0;      // 0 mono, 1 SBS, 2 TB
@@ -652,7 +657,6 @@ private:
         // "Play Folder" on music: carried from loadMedia into finishLoadMedia once open() finishes.
         bool openMusicFolder = false;
         std::vector<std::string> openMusicList;
-        std::vector<std::string> openMusicTitles;
         std::string fingerprint;     // file identity for the playback memory
         bool formatPending = false;  // 3D layout still to come from the picture check
         float letterbox = 0.0f;      // black bars left out (share of the height, top and bottom each)
@@ -871,7 +875,8 @@ private:
     void startFolderPictures(const std::string& first, const std::vector<std::string>& list);  // the slideshow (asks the screen)
     void startFolderMusic(const std::vector<std::string>& tracks, const std::string& start = std::string());
     void openPlaylistPicker(const std::vector<std::string>& tracks);
-    bool saveQueueAsPlaylist(const std::string& name, const std::vector<std::string>& tracks, bool append);
+    void saveQueueAsPlaylist(std::string name, std::vector<std::string> tracks, bool append);
+    void pollPlaylistOperations();
     bool pendingPictureFolder_ = false;              // "Play on which screen?" is for Play Folder's pictures
     void clearPendingPlayFolder() {                  // no Play Folder waits for a screen any more (also its names)
         pendingPlayFolderPath_.clear();
@@ -1049,7 +1054,7 @@ private:
     // The other direction needs a firm push until the stick is back in the middle.
     int stickAxis_ = 0;
     bool panShiftLatched_ = false;       // 360/180: bumper + stick pan lasts until the sticks are centred
-    void finishLoadMedia(int slot);
+    void finishLoadMedia(int slot, const std::string& playlistError);
     // Subtitles from outside the file (media/subtitle_sources.hpp): asked for when a file has opened,
     // added to the screen's track list when the worker has them.
     SubtitleFinder subtitleFinder_;

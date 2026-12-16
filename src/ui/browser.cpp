@@ -975,8 +975,10 @@ void Browser::beginScan(const std::string& location, bool isSmb,
     scanReady_.store(false);
     scanning_.store(true);
     scanBookmarks_ = bookmarks_;  // the scan thread never reads bookmarks_ itself
-    scanThread_ =
-        std::thread([this, location, isSmb] { runScan(location, isSmb); });
+    const bool createPlaylistDir = !isSmb && !playlistDir_.empty() && location == playlistDir_;
+    scanThread_ = std::thread([this, location, isSmb, createPlaylistDir] {
+        runScan(location, isSmb, createPlaylistDir);
+    });
 }
 
 void Browser::openPath(const std::string& localDir) {
@@ -1036,8 +1038,6 @@ void Browser::openMusic() {
 
 void Browser::openPlaylists(const std::string& playlistDir) {
     playlistDir_ = playlistDir;
-    std::error_code ec;
-    fs::create_directories(playlistDir_, ec);
     openPath(playlistDir_);
     activeFilter_ = 3;
 }
@@ -1926,7 +1926,7 @@ std::string Browser::downloadsDir() const {
     return fs::is_directory(d, ec) ? d : homeDir();
 }
 
-void Browser::runScan(std::string location, bool isSmb) {
+void Browser::runScan(std::string location, bool isSmb, bool createPlaylistDir) {
     ScanResult r;
     if (location == kVaultMissing) {
         r.location = location;
@@ -1941,8 +1941,14 @@ void Browser::runScan(std::string location, bool isSmb) {
         // The order is read once here and kept with the result (see poll()).
         r.sortMode = sortMode_.load();
         r.sortRev = sortRev_.load();
-        if (isSmb) scanSmbInto(location, r);
-        else scanLocalInto(location, r);
+        if (isSmb) {
+            scanSmbInto(location, r);
+        } else {
+            std::error_code ec;
+            if (createPlaylistDir) fs::create_directories(location, ec);
+            scanLocalInto(location, r);
+            if (ec) r.status = "Could not open the playlists folder";
+        }
     }
     // (A folder in the vault has a plain name, and the status of a vault share's folder may name the
     // share: neither is logged.)

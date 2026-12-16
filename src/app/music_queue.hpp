@@ -58,7 +58,11 @@ public:
 
     // Replaces the queue; `current` is the track playing now. If `currentTags` is given,
     // those tags are applied immediately to `current` without waiting for background probing.
-    void set(const std::vector<std::string>& paths, int current, const AudioTags* currentTags = nullptr);
+    // For a new playlist, defer probing until its first playable track has opened.
+    enum class Probe { Start, Defer };
+    void set(const std::vector<std::string>& paths, int current, const AudioTags* currentTags = nullptr,
+             Probe probe = Probe::Start);
+    void startProbe();
     void updateTrackTags(int index, const std::string& path, const AudioTags& tags);
     void updateTrackTitle(int index, const std::string& path, const std::string& title);
     void clear();
@@ -70,7 +74,6 @@ public:
     bool removeTrack(int index);
     void addTracks(const std::vector<std::string>& paths, bool playNext = false);
     std::vector<std::string> paths() const;
-    int indexOf(const std::string& path) const;
     Track track(int index) const;  // copy; safe while tags are being read
     double totalDuration() const;  // of the tracks read so far
 

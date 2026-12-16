@@ -9,6 +9,7 @@
 // HOME, XDG_CONFIG_HOME, XDG_CACHE_HOME and XDG_DATA_HOME are pointed at a scratch directory so
 // ~/.config/pixelvr, ~/.cache/pixelvr and the user's vault are never touched.
 
+#include "app/app.hpp"
 #include "app/folder_media.hpp"
 #include "app/music_queue.hpp"
 #include "app/playlist_store.hpp"
@@ -507,8 +508,8 @@ static void testBrowserMusicVisibility(const std::string& home) {
     const std::string playlists = home + "/.config/pixelvr/playlists";
     b.openPlaylists(playlists);
     const bool playlistsDone = pumpScan();
-    check(playlistsDone && b.currentLocation() == playlists && b.activeFilter() == 3,
-          "Browser::openPlaylists selects the Playlists quick location");
+    check(playlistsDone && b.currentLocation() == playlists && b.activeFilter() == 3 && fs::is_directory(playlists),
+          "the Playlists quick location creates and scans its folder on first use");
 
     b.openVideos();
     pumpScan();
@@ -1199,11 +1200,30 @@ static void testPlaylistStage3(const std::string& home) {
     fs::create_directory_symlink(vault, home + "/vault-link", symlinkEc);
     if (!symlinkEc) check(playlistContainsVaultPath({home + "/vault-link/song.mp3"}), "symlink paths into vault are rejected");
     PlaylistStore store(home+"/.config/pixelvr/playlists");
-    check(store.save("Test Mix",{"/music/a.mp3","smb://nas/share/b.flac"}), "playlist writer saves UTF-8 M3U8");
+    using SaveResult = PlaylistStore::SaveResult;
+    const std::vector<std::string> duplicateTracks = {"/music/a.mp3", "smb://nas/share/b.flac", "/music/a.mp3"};
+    check(store.save("Test Mix", duplicateTracks) == SaveResult::Saved, "playlist writer saves UTF-8 M3U8");
     const auto round=store.load("Test Mix");
-    check(round.ok && round.entries.size()==2 && round.entries[1].path=="smb://nas/share/b.flac", "playlist writer round trips local and network paths");
-    check(!store.save("Vault",{"/private/.pvrv/abc"}), "vault path save refused");
-    check(store.save("Existing", {"/music/existing.mp3"}) && !store.rename("Test Mix", "Existing") && store.load("Test Mix").ok,
+    const auto paths = [](const ParsedPlaylist& parsed) {
+        std::vector<std::string> out;
+        for (const auto& entry : parsed.entries) out.push_back(entry.path);
+        return out;
+    };
+    check(round.ok && paths(round) == duplicateTracks, "saving a new playlist preserves repeated rows in order");
+    const std::string newTrack = "/music/c.mp3";
+    check(store.save("Test Mix", {duplicateTracks[0], newTrack, newTrack}, true) == SaveResult::Appended &&
+              paths(store.load("Test Mix")) ==
+                  std::vector<std::string>{duplicateTracks[0], duplicateTracks[1], duplicateTracks[2], newTrack},
+          "appending keeps existing duplicates and adds each new path once");
+    check(store.save("Test Mix", {"/other.mp3"}) == SaveResult::AlreadyExists &&
+              store.load("Test Mix").entries.size() == 4,
+          "saving under an existing name leaves that playlist intact");
+    check(store.save("Test Mix", {"smb://user:secret@nas/share/song.mp3"}, true) == SaveResult::InvalidTracks &&
+              store.load("Test Mix").entries.size() == 4,
+          "an invalid append leaves the old playlist readable");
+    check(store.save("Vault", {"/private/.pvrv/abc"}) == SaveResult::InvalidTracks, "vault path save refused");
+    check(store.save("Existing", {"/music/existing.mp3"}) == SaveResult::Saved &&
+              !store.rename("Test Mix", "Existing") && store.load("Test Mix").ok,
           "playlist rename refuses to replace an existing playlist");
     check(store.rename("Test Mix","Renamed") && store.names().size()==2 && store.remove("Renamed"), "playlist rename, list, delete");
     const std::string inputPlaylist = home + "/remote-like.m3u";
@@ -1251,6 +1271,127 @@ static void testPlaylistStage3(const std::string& home) {
     (void)next;
 }
 
+namespace pixelvr {
+struct MusicAppTest {
+    static void run(const std::string& home) {
+        std::printf("== Playlist open and library actions in App\n");
+        using Clock = std::chrono::steady_clock;
+        using namespace std::chrono_literals;
+        App app;
+        auto& screen = app.screens_[0];
+        app.settings_.setMusicShuffle(false);
+        app.settings_.setMusicRepeat(0);
+        const auto pump = [](const auto& tick, const auto& done) {
+            const auto deadline = Clock::now() + 5s;
+            do {
+                tick();
+                if (done()) return true;
+                std::this_thread::sleep_for(5ms);
+            } while (Clock::now() < deadline);
+            return false;
+        };
+        const auto finishOpens = [&] {
+            return pump([&] { app.pollMediaOpens(Clock::now()); }, [&] { return !screen.opening; });
+        };
+        const auto libraryTick = [&] { app.pollPlaylistOperations(); };
+
+        const std::string list = home + "/playback.m3u";
+        {
+            std::ofstream out(list);
+            out << "#EXTM3U\nmissing.mp3\nmissing-too.mp3\n";
+        }
+        app.loadMedia(list, 0);
+        check(finishOpens() && !screen.open && screen.queue.empty() &&
+                  app.hubNotice_.find("None of the tracks here can be played") != std::string::npos,
+              "opening a playlist with all tracks missing exhausts the queue and reports the failure");
+
+#ifdef PIXELVR_HAVE_CURL
+        SmbShare share;
+        share.protocol = "dav";
+        share.host = "127.0.0.1";
+        share.port = 9932;
+        share.username = "listener";
+        share.savePassword = false;
+        const std::string shareTrack = "dav://127.0.0.1:9932/locked.mp3";
+        const bool savedShare = SmbCredentialsManager::instance().addOrUpdateShare(share);
+        {
+            std::ofstream out(list);
+            out << "#EXTM3U\n" << shareTrack << "\nlocal.mp3\n";
+        }
+        app.loadMedia(list, 0);
+        check(savedShare && finishOpens() && screen.musicNetworkPaused && screen.queue.size() == 2 &&
+                  screen.queue.current() == 0 && screen.path == shareTrack,
+              "a login-required first playlist track pauses on that row and retains the queue");
+        app.closeMedia(0);
+#endif
+
+        const std::vector<std::string> paths = {home + "/a.wav", home + "/b.wav", home + "/a.wav"};
+        app.saveQueueAsPlaylist("App Mix", paths, false);
+        check(app.playlistSave_.valid() && app.hubNotice_ == "Saving playlist..." &&
+                  pump(libraryTick, [&] { return !app.playlistSave_.valid(); }) && app.hubNotice_ == "Playlist saved" &&
+                  app.playlistStore_.load("App Mix").entries.size() == paths.size(),
+              "App polls the worker save and records repeated queue rows");
+        app.openPlaylistPicker(paths);
+        check(app.playlistNames_.valid() && app.actionMenu_.options == std::vector<std::string>{"Cancel"} &&
+                  pump(libraryTick, [&] { return !app.playlistNames_.valid(); }) &&
+                  std::find(app.actionMenu_.options.begin(), app.actionMenu_.options.end(), "App Mix") !=
+                      app.actionMenu_.options.end(),
+              "App picker publishes the worker listing");
+        app.menuBack();
+        app.openPlaylistPicker(paths);
+        app.menuBack();
+        check(pump(libraryTick, [&] { return !app.playlistNames_.valid(); }) &&
+                  !app.actionMenu_.visible && app.pendingPlaylistTracks_.empty(),
+              "closing the picker while loading discards its result");
+
+        if (!haveTool("ffmpeg")) {
+            skip("ffmpeg unavailable for playback completion regression");
+            return;
+        }
+        const auto a = fs::path(paths.front());
+        const auto b = a.parent_path() / "b.wav";
+        const auto c = a.parent_path() / "c.wav";
+        if (!runCmd("ffmpeg -y -f lavfi -i sine=frequency=440:duration=1 '" + a.string() + "'")) {
+            check(false, "create a WAV fixture for playback completion");
+            return;
+        }
+        {
+            MediaEngine audio;
+            if (!audio.open(a.string())) {
+                if (audio.lastError() == "no audio output available")
+                    skip("audio output unavailable for playback completion regression");
+                else
+                    check(false, "open a WAV fixture for playback completion");
+                return;
+            }
+        }
+        fs::copy_file(a, b, fs::copy_options::overwrite_existing);
+        fs::copy_file(a, c, fs::copy_options::overwrite_existing);
+        {
+            std::ofstream out(list);
+            out << "#EXTM3U\nmissing.mp3\na.wav\nb.wav\na.wav\nc.wav\n";
+        }
+        app.loadMedia(list, 0);
+        if (!finishOpens() || !screen.open) {
+            check(false, "skip a missing first track and open the next song");
+            return;
+        }
+        check(screen.queue.size() == 5 && screen.queue.current() == 1 && screen.path == a.string() &&
+                  screen.queue.track(0).path == home + "/missing.mp3",
+              "skip a missing first track while keeping all playlist rows");
+        app.playQueueTrack(0, 3);
+        check(finishOpens() && screen.open && screen.queue.current() == 3 &&
+                  screen.queue.track(screen.queue.next(true)).path == c.string(),
+              "completing an open of the second A lets automatic playback reach C");
+        app.playQueueTrack(0, 3);
+        const bool moved = screen.queue.moveTrack(3, -1);
+        check(moved && finishOpens() && screen.open && screen.queue.current() == 2 && screen.path == a.string(),
+              "moving the selected duplicate while it opens keeps its row current");
+        app.closeMedia(0);
+    }
+};
+} // namespace pixelvr
+
 int main(int argc, char** argv) {
     if (argc < 2) {
         std::printf("usage: music_test <scratch dir>\n");
@@ -1284,6 +1425,7 @@ int main(int argc, char** argv) {
     testMusicViewAdaptive();
     testSettingsRoundTrip(home);
     testPlaylistStage3(home);
+    MusicAppTest::run(home);
 
     std::printf("\n%d checks, %d failed, %d skipped\n", checks, failures, skips);
     return failures == 0 ? 0 : 1;

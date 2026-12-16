@@ -14,17 +14,20 @@ struct ParsedPlaylist { bool ok = false; bool hls = false; std::vector<PlaylistE
 ParsedPlaylist parsePlaylist(const std::string& text, const std::string& base);
 ParsedPlaylist readPlaylistFile(const std::string& path, const std::function<bool()>& cancelled = {},
                                 std::string* error = nullptr);
-bool writePlaylistFile(const std::string& path, const std::vector<std::string>& tracks);
 std::string safePlaylistName(const std::string& name);
 bool playlistContainsVaultPath(const std::vector<std::string>& tracks);
 
 class PlaylistStore {
 public:
+    enum class SaveResult { Saved, Appended, NameOrTracksRequired, AlreadyExists, ReadFailed, InvalidTracks, WriteFailed };
+
     explicit PlaylistStore(std::string root = {});
     const std::string& root() const { return root_; }
     std::vector<std::string> names() const;
     std::string pathFor(const std::string& name) const;
-    bool save(const std::string& name, const std::vector<std::string>& tracks) const;
+    // A new save preserves playback order and duplicates. Appending leaves
+    // existing rows in place and adds each new path at most once.
+    SaveResult save(const std::string& name, const std::vector<std::string>& tracks, bool append = false) const;
     ParsedPlaylist load(const std::string& name) const;
     bool remove(const std::string& name) const;
     bool rename(const std::string& oldName, const std::string& newName) const;
