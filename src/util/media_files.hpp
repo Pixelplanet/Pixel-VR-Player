@@ -46,9 +46,13 @@ inline bool isVideoFile(const std::string& name) {
                                ".3gp", ".ogv", ".f4v"});
 }
 
+inline bool isPlaylistFile(const std::string& name) {
+    return hasExtension(name, {".m3u", ".m3u8", ".pls"});
+}
+
 // Anything the player opens: videos, pictures, and audio files (shown with cover art).
 inline bool isPlayableFile(const std::string& name) {
-    return isAudioFile(name) || isPictureFile(name) || isVideoFile(name);
+    return isAudioFile(name) || isPictureFile(name) || isVideoFile(name) || isPlaylistFile(name);
 }
 
 // The file browser's "Play Folder" groups (docs/PICTURE_VIEWER.md, docs/MUSIC_PLAYER.md): pictures, GIFs

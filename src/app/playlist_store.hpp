@@ -1,6 +1,7 @@
 #pragma once
 
 #include <string>
+#include <functional>
 #include <vector>
 
 namespace pixelvr {
@@ -11,7 +12,8 @@ struct ParsedPlaylist { bool ok = false; bool hls = false; std::vector<PlaylistE
 // Parses UTF-8 M3U/M3U8 and PLS text, resolving relative entries against base (a
 // directory path or URI). HLS manifests are identified by #EXT-X- tags.
 ParsedPlaylist parsePlaylist(const std::string& text, const std::string& base);
-ParsedPlaylist readPlaylistFile(const std::string& path);
+ParsedPlaylist readPlaylistFile(const std::string& path, const std::function<bool()>& cancelled = {},
+                                std::string* error = nullptr);
 bool writePlaylistFile(const std::string& path, const std::vector<std::string>& tracks);
 std::string safePlaylistName(const std::string& name);
 bool playlistContainsVaultPath(const std::vector<std::string>& tracks);

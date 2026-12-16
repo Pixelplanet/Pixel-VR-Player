@@ -40,12 +40,13 @@ enum : int {
     VrQuestion = 10,   // "play as VR?"
     Tracks = 11,       // audio / video tracks
     FolderPlay = 12,   // "Play Folder" on a folder: pictures & clips, or videos? (a plain list page)
+    PlaylistPicker = 13, // Add to Playlist / Save as Playlist
 };
 // The pages drawn and pointed at as a plain list of rows (every new list page belongs here, or it
 // opens as an empty box).
 inline bool isPlainList(int page) {
     return page == Main || page == MoveTo || page == Format || page == Tracks || page == Chromium ||
-           page == VrQuestion || page == FolderPlay;
+           page == VrQuestion || page == FolderPlay || page == PlaylistPicker;
 }
 }  // namespace menupage
 
@@ -327,7 +328,11 @@ public:
     };
     static constexpr int kMusicRows = kMusicMaxQueueRows;
     // musicHover() ids besides queue indices (0..count-1).
-    enum MusicHit { kMusicNone = kMusicHitNone, kMusicList = kMusicHitList };
+    enum MusicHit {
+        kMusicNone = kMusicHitNone,
+        kMusicList = kMusicHitList,
+        kMusicSavePlaylist = pixelvr::kMusicHitSavePlaylist
+    };
     void setMusicView(int slot, const MusicView& view) {
         if (slot >= 0 && slot < kMaxVideoSlots) {
             musicViews_[slot] = view;

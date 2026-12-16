@@ -437,13 +437,14 @@ inline int mainTabHoverId(int s) { return s < kFixedTabCount ? s : kShortcutHove
 // Display, UI, Files & Web, Playback & Tracks, Controls, Plugins, Vault (when unlocked).
 constexpr float kSettingsSubY[7] = {-0.01f, -0.076f, -0.142f, -0.208f, -0.274f, -0.340f, -0.406f};
 // Rail hover id of a sub-navigation entry (the 7th entry in Files/Settings has its own: 9 is Lock Vault).
-inline int subHoverId(int /*page*/, int sub) {
-    return (sub >= 6) ? VulkanRenderer::kSettingsRail7HoverId : 3 + sub;
+inline int subHoverId(int page, int sub) {
+    if (page == 2) return sub >= 6 ? VulkanRenderer::kSettingsRail7HoverId : 3 + sub;
+    return sub < 6 ? 3 + sub : VulkanRenderer::kSettingsRail7HoverId + sub - 6;
 }
 constexpr float kDownloadsSubY[3] = {-0.05f, -0.14f, -0.23f};
 // Home, Videos, Music, Network, Download folder, Bookmarks, Vault (when unlocked).
 // Starts below the "PLACES" header (railDividerY() - 0.015f) with clearance for Vault + Lock Vault.
-constexpr float kFilesSubY[7] = {-0.036f, -0.097f, -0.158f, -0.219f, -0.280f, -0.341f, -0.402f};
+constexpr float kFilesSubY[8] = {-0.028f, -0.082f, -0.136f, -0.190f, -0.244f, -0.298f, -0.352f, -0.406f};
 constexpr float kHitPad = 0.004f;  // laser targets are slightly larger than drawn
 
 inline UiRect mainTab(int s) { return {kRailCx, mainTabY(s), kRailItemHalfW, mainTabHalfH()}; }
@@ -3713,6 +3714,9 @@ bool railItemRect(int page, int id, UiRect& r) {
     } else if (id == VulkanRenderer::kSettingsRail7HoverId) {
         if (page != 0 && page != 2) return false;  // 7th entry (Vault) in Files/Settings has its own id: 9 is Lock Vault
         r = hub::subTab(page, 6);
+    } else if (id == VulkanRenderer::kSettingsRail7HoverId + 1) {
+        if (page != 0) return false;
+        r = hub::subTab(page, 7);
     } else if (id >= hub::kShortcutIncogHoverBase && id - hub::kShortcutIncogHoverBase < hub::gShortcutCount) {
         r = hub::mainTabIncogBtn(hub::kFixedTabCount + id - hub::kShortcutIncogHoverBase);
     } else if (id >= hub::kShortcutHoverBase && id - hub::kShortcutHoverBase < hub::gShortcutCount) {
@@ -3734,7 +3738,8 @@ int VulkanRenderer::railSubCount() const {
     // Downloads, Bookmarks, and Vault. Settings: Display, UI, Files & Web, Playback & Tracks, Controls,
     // Plugins, and Vault.
     if (downloadsVisible_) return 3;
-    return vaultUnlocked_ ? 7 : 6;
+    if (settingsVisible_) return vaultUnlocked_ ? 7 : 6;
+    return vaultUnlocked_ ? 8 : 7;
 }
 
 int VulkanRenderer::railActiveSub() const {
@@ -4275,7 +4280,8 @@ void VulkanRenderer::updatePointer() {
                     }
                 }
                 if (browserSidebarHovered_ < 0) {
-                    const int numSub = (page == 1) ? 3 : (vaultUnlocked_ ? 7 : 6);
+                    const int numSub = (page == 1) ? 3 : (page == 2 ? (vaultUnlocked_ ? 7 : 6)
+                                                                     : (vaultUnlocked_ ? 8 : 7));
                     for (int sub = 0; sub < numSub; ++sub) {
                         if (hub::subTab(page, sub).contains(hx, hyy, hub::kHitPad)) {
                             browserSidebarHovered_ = hub::subHoverId(page, sub);
@@ -8209,9 +8215,16 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                     const float* dim = textSecondaryCol;
                     const int rows =
                         ml.showQueuePanel ? std::min<int>(ml.visibleRows, static_cast<int>(mv.rows.size())) : 0;
+                    const float saveCx = ml.panelCx + ml.panelHw - 0.105f;
+                    const float saveCy = ml.headerY;
+                    const bool saveHov = hovHere && hov == kMusicHitSavePlaylist;
                     if (ml.showQueuePanel) {
                         drawUiElement(mvpUi, ml.panelCx, ml.panelCy, ml.panelHw, ml.panelHh,
                                       UiShape::RoundedBox, panelBg, 0.05f, 0.004f, kGlassRimFaint);
+                        const float saveFill[4] = {themeAccentCol[0], themeAccentCol[1], themeAccentCol[2], saveHov ? 0.36f : 0.18f};
+                        drawUiElement(mvpUi, saveCx, saveCy, 0.072f, 0.033f, UiShape::RoundedBox, saveFill,
+                                      0.28f, saveHov ? 0.012f : 0.004f,
+                                      saveHov ? themeAccentCol : kGlassRimFaint);
                         for (int i = 0; i < rows; ++i) {
                             float rcx = 0.0f, rcy = 0.0f, rhw = 0.0f, rhh = 0.0f;
                             if (!ml.rowRect(i, rcx, rcy, rhw, rhh)) continue;
@@ -8220,6 +8233,20 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                                 drawUiElement(mvpUi, rcx, rcy, rhw, rhh, UiShape::RoundedBox, rowCur, rowRadius);
                             } else if (hovHere && hov == mv.first + i) {
                                 drawUiElement(mvpUi, rcx, rcy, rhw, rhh, UiShape::RoundedBox, rowHov, rowRadius);
+                            }
+                            if (ml.mode == MusicViewMode::Full) {
+                                const float bx[3] = {rcx + rhw - 0.235f, rcx + rhw - 0.155f, rcx + rhw - 0.075f};
+                                for (int a = 0; a < 3; ++a) {
+                                    const bool buttonHov = hovHere && hov == musicQueueEditHit(mv.first + i, a);
+                                    const float fill[4] = {buttonHov ? themeAccentCol[0] : 1.0f,
+                                                           buttonHov ? themeAccentCol[1] : 1.0f,
+                                                           buttonHov ? themeAccentCol[2] : 1.0f,
+                                                           buttonHov ? 0.38f : 0.10f};
+                                    drawUiElement(mvpUi, bx[a], rcy, 0.034f, std::min(0.038f, rhh * 0.72f),
+                                                  UiShape::RoundedBox, fill, 0.35f,
+                                                  buttonHov ? 0.010f : 0.002f,
+                                                  buttonHov ? themeAccentCol : kGlassRimFaint);
+                                }
                             }
                             if (mv.rows[static_cast<size_t>(i)].current) {
                                 drawUiElement(mvpUi, rcx - rhw + ml.rowNumOffX, rcy, ml.rowIconHalf,
@@ -8276,6 +8303,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                         if (ml.showQueuePanel) {
                             drawFit(ml.panelCx - ml.panelHw + 0.06f, ml.headerY, ml.headerTitleMaxW,
                                     ml.headerTitleH / lh, themeTextCol, "Queue");
+                            drawFitCentered(saveCx, saveCy, 0.13f, ml.headerTitleH / lh, themeTextCol, "Save");
                         }
                     });
                     if (!mv.artist.empty()) {
@@ -8295,8 +8323,10 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                     if (ml.showQueuePanel) {
                         {
                             const float sc = ml.headerInfoH / lh;
-                            const float w = std::min(ml.headerInfoMaxW, measureString(sc, mv.queueInfo));
-                            drawFit(ml.panelCx + ml.panelHw - 0.06f - w, ml.headerY, ml.headerInfoMaxW, sc,
+                            const float infoRight = saveCx - 0.09f;
+                            const float infoMax = std::max(0.12f, infoRight - (ml.panelCx - ml.panelHw + 0.54f));
+                            const float w = std::min(infoMax, measureString(sc, mv.queueInfo));
+                            drawFit(infoRight - w, ml.headerY, infoMax, sc,
                                     dim, mv.queueInfo);
                         }
                         for (int i = 0; i < rows; ++i) {
@@ -8313,8 +8343,9 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                                                    ? std::min(ml.rowMaxDurW, measureString(durSc, row.duration))
                                                    : 0.0f;
                             const float durGap = durW > 0.0f ? 0.04f : 0.0f;
+                            const float editReserve = ml.mode == MusicViewMode::Full ? 0.31f : 0.0f;
                             const float maxW =
-                                std::max(0.20f, 2.0f * rhw - ml.rowTextLeftOff - 0.035f - durW - durGap);
+                                std::max(0.20f, 2.0f * rhw - ml.rowTextLeftOff - 0.035f - durW - durGap - editReserve);
                             if (!ml.showRowArtist || row.artist.empty()) {
                                 drawFit(left, rcy, maxW, ml.rowSingleTitleH / lh,
                                         row.current ? accentTextCol : themeTextCol, row.title);
@@ -8325,8 +8356,15 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                                         row.artist);
                             }
                             if (durW > 0.0f) {
-                                drawFit(rcx + rhw - 0.035f - durW, rcy, ml.rowMaxDurW, durSc, dim,
+                                drawFit(rcx + rhw - editReserve - 0.035f - durW, rcy, ml.rowMaxDurW, durSc, dim,
                                         row.duration);
+                            }
+                            if (ml.mode == MusicViewMode::Full) {
+                                const float bx[3] = {rcx + rhw - 0.235f, rcx + rhw - 0.155f, rcx + rhw - 0.075f};
+                                const char* labels[3] = {"UP", "DN", "X"};
+                                for (int a = 0; a < 3; ++a)
+                                    drawFitCentered(bx[a], rcy, 0.052f, std::min(ml.rowSingleTitleH / lh, 0.055f),
+                                                    themeTextCol, labels[a]);
                             }
                         }
                     }
@@ -9400,7 +9438,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
         const float* fileSubY = hub::kFilesSubY;
         const bool isSet = (activeMainTab == 2);
         const bool isDl = (activeMainTab == 1);
-        const int subCount = isDl ? 3 : (vaultUnlocked_ ? 7 : 6);
+        const int subCount = isDl ? 3 : (isSet ? (vaultUnlocked_ ? 7 : 6) : (vaultUnlocked_ ? 8 : 7));
         int activeSubTab = browserQuickFilter_;
         if (activeMainTab == 1) {
             activeSubTab = downloadsFilter_;
@@ -9426,8 +9464,8 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                 drawControl(vpPanel, {-0.695f, sy, 0.172f, sH}, st, tok::kRadiusM, kGlassVeil);
             }
             if (activeMainTab == 0) {
-                const UiShape qIcons[7] = {UiShape::Home, UiShape::CurvedDisplay, UiShape::Speaker,
-                                           UiShape::List, UiShape::Download,      UiShape::Star,
+                const UiShape qIcons[8] = {UiShape::Home, UiShape::CurvedDisplay, UiShape::Speaker,
+                                           UiShape::List, UiShape::Globe, UiShape::Download, UiShape::Star,
                                            UiShape::Lock};
                 drawUiElement(vpPanel, -0.825f, sy, tok::kIconM, tok::kIconM, qIcons[sub],
                               subAct ? accentTextCol : slateIconCol);
@@ -9924,8 +9962,8 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
             drawRailText();
             // Places, named like the folder path names them ("Home"); "Download folder", not a second "Downloads".
             drawFit(-0.855f, hub::railDividerY() - 0.015f, 0.34f, scDetail, slateCol, "PLACES");
-            const char* qLabels[7] = {"Home", "Videos", "Music", "Network", "Download folder", "Bookmarks", "Vault"};
-            const int qCount = vaultUnlocked_ ? 7 : 6;
+            const char* qLabels[8] = {"Home", "Videos", "Music", "Playlists", "Network", "Download folder", "Bookmarks", "Vault"};
+            const int qCount = vaultUnlocked_ ? 8 : 7;
             for (int sub = 0; sub < qCount; ++sub) {
                 const float* col = (browserQuickFilter_ == sub) ? themeTextCol : slateCol;
                 drawFit(-0.790f, hub::subY(fileSubY[sub]), 0.28f, scSub, col, qLabels[sub]);

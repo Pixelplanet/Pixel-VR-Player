@@ -26,6 +26,7 @@
 #include "app/browser_host.hpp"
 #include "app/chromium_installer.hpp"
 #include "app/music_queue.hpp"
+#include "app/playlist_store.hpp"
 #include "app/filmstrip.hpp"
 #include "app/folder_media.hpp"
 #include "app/picture_job.hpp"
@@ -564,6 +565,7 @@ private:
 
     SettingsMenu settings_;
     PlaybackMemory playbackMemory_;  // resume position + format override per file
+    PlaylistStore playlistStore_;
     std::chrono::steady_clock::time_point lastPlaybackRemember_{};
 
     // Multi-screen: one player per video slot (slot 0 = main screen, also used
@@ -606,6 +608,13 @@ private:
         bool openStartPaused = false;
         int openQueueTries = 0;
         std::string path;    // for resume and reloading on a track change
+        bool openWasPlaylist = false;
+        std::string openPlaylistPath;
+        std::string openResolvedPath;
+        std::vector<std::string> openPlaylistTracks;
+        std::vector<std::string> openPlaylistTitles;
+        std::string openPlaylistError;
+        std::shared_ptr<std::atomic<bool>> openPlaylistCancel;
         bool muted = false;  // user mute (the audio mode may mute it as well)
         int projection = 0;  // 0 flat, 1 360, 2 180 (extra screens: always 0)
         int stereo = 0;      // 0 mono, 1 SBS, 2 TB
@@ -643,6 +652,7 @@ private:
         // "Play Folder" on music: carried from loadMedia into finishLoadMedia once open() finishes.
         bool openMusicFolder = false;
         std::vector<std::string> openMusicList;
+        std::vector<std::string> openMusicTitles;
         std::string fingerprint;     // file identity for the playback memory
         bool formatPending = false;  // 3D layout still to come from the picture check
         float letterbox = 0.0f;      // black bars left out (share of the height, top and bottom each)
@@ -823,6 +833,7 @@ private:
     // it lies in, starting with its movie. The same worker serves Play Folder on a video file whose folder
     // has subfolders. Nothing is listed on the frame thread; the browser's rows are copied at the click.
     struct FolderPlayJob {
+        enum class Purpose { Play, AddToPlaylist, PlayNext, AddToQueue };
         std::atomic<bool> done{false};
         std::atomic<bool> cancelled{false};
         std::string dir;  // the folder card, or the video file, it was started on (never logged)
@@ -830,6 +841,8 @@ private:
         // starts, and a share's size / date per file (the filmstrip's only key for a network thumbnail:
         // the browser lists the parent folder, not the folder the movies are in).
         PlayFolderPlan plan;
+        Purpose purpose = Purpose::Play;
+        int queueSlot = -1;
         bool finished() const { return done.load(std::memory_order_acquire); }
     };
     std::shared_ptr<FolderPlayJob> folderPlayJob_;
@@ -842,10 +855,12 @@ private:
     // A playlist step waits until the video playing now has been open this long (App::playPlaylistItem).
     static constexpr std::chrono::milliseconds kPlaylistStepGap{1500};
     static constexpr int kPlayFolderGraceSeconds = 5;  // seconds after the deadline at which one listing still running is stopped
-    void playFolderCard(const std::string& dir);   // starts the worker listing
+    void playFolderCard(const std::string& dir, FolderPlayJob::Purpose purpose = FolderPlayJob::Purpose::Play,
+                        int queueSlot = -1);   // starts the worker listing
     // The worker for both (a folder card, or a video file when `req.file` is set): runs planPlayFolder
     // with the real listers (local disk, vault, shares) and stops when cancelled or the vault locks.
-    void startFolderPlayJob(const PlayFolderRequest& req, const std::string& anchor, const std::string& notice);
+    void startFolderPlayJob(const PlayFolderRequest& req, const std::string& anchor, const std::string& notice,
+                            FolderPlayJob::Purpose purpose = FolderPlayJob::Purpose::Play, int queueSlot = -1);
     // The browser's rows of `folder` as FolderMediaEntry (folders with `dir`), in the order shown; false
     // when the browser is not showing that folder. Copied on the frame thread: workers never touch it.
     bool browsedFolderRows(const std::string& folder, std::vector<FolderMediaEntry>& rows) const;
@@ -855,6 +870,8 @@ private:
     void startFolderVideos(const std::vector<std::string>& videos, const std::string& start = std::string());
     void startFolderPictures(const std::string& first, const std::vector<std::string>& list);  // the slideshow (asks the screen)
     void startFolderMusic(const std::vector<std::string>& tracks, const std::string& start = std::string());
+    void openPlaylistPicker(const std::vector<std::string>& tracks);
+    bool saveQueueAsPlaylist(const std::string& name, const std::vector<std::string>& tracks, bool append);
     bool pendingPictureFolder_ = false;              // "Play on which screen?" is for Play Folder's pictures
     void clearPendingPlayFolder() {                  // no Play Folder waits for a screen any more (also its names)
         pendingPlayFolderPath_.clear();
@@ -1015,6 +1032,7 @@ private:
     void curSeekRelative(double d);
     float movingDistance_ = 3.0f;
     std::string pendingPlayPath_;  // file waiting for the "play where?" choice
+    std::vector<std::string> pendingPlaylistTracks_;
 
 #ifdef PIXELVR_HAVE_MEDIA
     ScrubPreview scrubPreview_;  // timeline hover keyframe preview (selected screen)

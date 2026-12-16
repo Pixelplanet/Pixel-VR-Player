@@ -1,6 +1,10 @@
 #include "app/playlist_store.hpp"
 
 #include "app/vault_manager.hpp"
+#ifdef PIXELVR_HAVE_MEDIA
+#include "media/media_engine.hpp"
+#include "net/remote_fs.hpp"
+#endif
 
 #include <algorithm>
 #include <cctype>
@@ -133,11 +137,57 @@ ParsedPlaylist parsePlaylist(const std::string& content, const std::string& base
     return result;
 }
 
-ParsedPlaylist readPlaylistFile(const std::string& path) {
-    if (path.find("://") != std::string::npos) return {};
-    std::ifstream in(path, std::ios::binary);
-    if (!in) return {};
-    std::string text((std::istreambuf_iterator<char>(in)), {});
+ParsedPlaylist readPlaylistFile(const std::string& path, const std::function<bool()>& cancelled,
+                                std::string* error) {
+    std::string text;
+    if (path.find("://") != std::string::npos) {
+#ifdef PIXELVR_HAVE_MEDIA
+        std::string why;
+        auto file = openRemoteMedia(path, why, true, cancelled);
+        if (!file) {
+            if (error) *error = why.empty() ? "could not read playlist" : why;
+            return {};
+        }
+        constexpr int64_t kMaxPlaylistBytes = 4 * 1024 * 1024;
+        if (file->size() > kMaxPlaylistBytes) {
+            if (error) *error = "playlist is too large";
+            return {};
+        }
+        std::vector<uint8_t> buffer(16 * 1024);
+        for (;;) {
+            if (cancelled && cancelled()) {
+                if (error) *error = "cancelled";
+                return {};
+            }
+            const int n = file->read(buffer.data(), static_cast<int>(buffer.size()));
+            if (n < 0) {
+                if (error) *error = "could not read playlist";
+                return {};
+            }
+            if (n == 0) break;
+            if (text.size() + static_cast<size_t>(n) > static_cast<size_t>(kMaxPlaylistBytes)) {
+                if (error) *error = "playlist is too large";
+                return {};
+            }
+            text.append(reinterpret_cast<const char*>(buffer.data()), static_cast<size_t>(n));
+        }
+#else
+        if (error) *error = "network playlist reading is unavailable";
+        return {};
+#endif
+    } else {
+        std::ifstream in(path, std::ios::binary);
+        if (!in) {
+            if (error) *error = "could not read playlist";
+            return {};
+        }
+        text.assign(std::istreambuf_iterator<char>(in), {});
+        if (text.size() > 4 * 1024 * 1024) {
+            if (error) *error = "playlist is too large";
+            return {};
+        }
+    }
+    if (error) error->clear();
     return parsePlaylist(text, playlistBase(path));
 }
 

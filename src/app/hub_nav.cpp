@@ -117,10 +117,15 @@ void App::navFeedbackEnd() {
 namespace {
 // The rail hover id of section entry `sub` (the same as the renderer's hub::subHoverId: the
 // 7th entry in Files / Settings has its own id, 9 is Lock Vault).
-int railSubId(bool /*settingsPage*/, int sub) { return (sub >= 6) ? VR::kSettingsRail7HoverId : 3 + sub; }
+int railSubId(bool settingsPage, int sub) {
+    if (settingsPage) return sub >= 6 ? VR::kSettingsRail7HoverId : 3 + sub;
+    return sub < 6 ? 3 + sub : VR::kSettingsRail7HoverId + sub - 6;
+}
 // The other way round: the section entry a rail id is (-1: not a section entry).
-int railSubOf(bool /*settingsPage*/, int id) {
-    if (id == VR::kSettingsRail7HoverId) return 6;
+int railSubOf(bool settingsPage, int id) {
+    if (settingsPage && id == VR::kSettingsRail7HoverId) return 6;
+    if (!settingsPage && id == VR::kSettingsRail7HoverId) return 6;
+    if (!settingsPage && id == VR::kSettingsRail7HoverId + 1) return 7;
     return (id >= 3 && id <= 8) ? id - 3 : -1;
 }
 }  // namespace
@@ -224,7 +229,8 @@ int App::updateHubNav(XrInputState& in, std::chrono::steady_clock::time_point no
     // Another tab came up (bumpers, a click): a focused section item meant the old tab's list.
     const int page = settings_.isOpen() ? 2 : (downloadsWindow_ ? 1 : 0);
     if (hubNavZone_ == VR::kNavRail && page != hubNavPage_ &&
-        ((hubNavId_ >= 3 && hubNavId_ <= 9) || hubNavId_ == VR::kSettingsRail7HoverId)) {
+        ((hubNavId_ >= 3 && hubNavId_ <= 9) || hubNavId_ == VR::kSettingsRail7HoverId ||
+         hubNavId_ == VR::kSettingsRail7HoverId + 1)) {
         hubNavId_ = railEntryId();
     }
     hubNavPage_ = page;
@@ -262,7 +268,7 @@ int App::updateHubNav(XrInputState& in, std::chrono::steady_clock::time_point no
         }
     } else if (hubNavZone_ == VR::kNavRail) {
         const std::vector<int> items = railNavItems();
-        const bool onIncog = hubNavId_ >= 20 && hubNavId_ != VR::kSettingsRail7HoverId &&
+        const bool onIncog = hubNavId_ >= 20 && hubNavId_ < VR::kSettingsRail7HoverId &&
                              renderer_.railShortcutHasIncog(hubNavId_ - 20);
         int base = onIncog ? hubNavId_ - 10 : hubNavId_;  // the shortcut tab an Incog badge belongs to
         auto it = std::find(items.begin(), items.end(), base);

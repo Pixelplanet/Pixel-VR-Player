@@ -35,11 +35,14 @@ This document describes the reworked music player in Pixel VR Player as built, t
 6. **Stage 6:** Reworked Now Playing (format line, folder `cover.jpg` fallback, embedded / `.lrc` lyrics).
 7. **Stage 7:** Library views (Playlists, Recent first; Albums / Artists with an index later), then vault music and ReplayGain.
 
-### Stage 3 implementation notes
+### Stage 3 — Playlists & Queue Editing (as built)
 
-`src/app/playlist_store.{hpp,cpp}` provides UTF-8 M3U/M3U8 and PLS parsing, URI/local relative-entry resolution, `#EXT-X-` HLS detection, M3U8 writing, and the public playlist store under `~/.config/pixelvr/playlists`. Names are sanitized to a leaf name; save rejects empty queues and vault paths. `MusicQueue` now exposes ordered path snapshots and index based move/remove/add operations; removing the playing row is refused, and edits remap the shuffled play order and current index.
-
-The parser/store and queue primitives are headless tested in `tools/music_test.cpp`. Stage 3 VR wiring (playlist browser location and Options actions, row edit hit targets, and asynchronous playlist open/HLS sniff routing) remains to be connected before this stage is considered complete.
+- **Open playlist files:** The Files browser treats `.m3u`, `.m3u8`, and `.pls` as playable. The media open worker reads local files or `smb://`, `sftp://`, and `dav(s)://` share files off the frame thread. M3U/M3U8 and PLS entries join the current music queue; relative entries resolve against the playlist directory. `#EXT-X-` manifests continue to the video engine as HLS video. HTTP(S) `.m3u8` URLs go straight to the video engine.
+- **Playlist library:** Files has a **Playlists** quick location for `~/.config/pixelvr/playlists`. Opening an item plays it; Options provides Play, Rename, and Delete. Names are sanitized, existing destinations are not replaced on rename, saves reject credential-bearing URIs and private vault paths, and an added track is appended only once.
+- **Playlist actions:** Audio files and folder cards offer **Add to Playlist**. The picker can append to a saved playlist or create **New Playlist...** with the in-app keyboard. Music files and folders also offer **Play Next** and **Add to Queue** while a music queue is active. Folder contents are collected on a worker.
+- **Queue editing:** In the music screen's Full layout, each queue row draws and hit-tests **UP**, **DN**, and **X** controls. They move or remove rows; removing the playing row advances to the next row. Stage 2b compact layouts hide these row controls. **Save** in the queue header opens the in-app keyboard and stores the queue as a new playlist. Queue edits preserve the current track and playback order, including Play Next when shuffle is later disabled.
+- **Tags:** Background probing waits and retries while network playback owns the share. A tag result updates every live row with the matching path, including duplicate queue entries.
+- **Headless coverage:** `tools/music_test.cpp` checks playlist classification and parsing, local reader behavior, URI resolution, HLS detection, privacy and credential rejection, queue edits, duplicate tag propagation, and the new renderer hit-test geometry. Remote playlist reads and headset input still need device/share checks.
 
 ---
 

@@ -60,6 +60,7 @@ public:
     // those tags are applied immediately to `current` without waiting for background probing.
     void set(const std::vector<std::string>& paths, int current, const AudioTags* currentTags = nullptr);
     void updateTrackTags(int index, const std::string& path, const AudioTags& tags);
+    void updateTrackTitle(int index, const std::string& path, const std::string& title);
     void clear();
     bool empty() const;
     int size() const;
@@ -228,6 +229,16 @@ constexpr int kMusicMaxCompactRows = 5;
 constexpr int kMusicMinCompactRows = 4;
 constexpr int kMusicHitNone = -1;
 constexpr int kMusicHitList = 100000;
+constexpr int kMusicHitSavePlaylist = 100001;
+constexpr int kMusicHitEditBase = 200000;  // 3 ids per absolute queue row: move up, move down, remove
+inline int musicQueueEditHit(int row, int action) { return kMusicHitEditBase + row * 3 + action; }
+inline bool decodeMusicQueueEditHit(int hit, int& row, int& action) {
+    if (hit < kMusicHitEditBase) return false;
+    const int v = hit - kMusicHitEditBase;
+    row = v / 3;
+    action = v % 3;
+    return true;
+}
 
 enum class MusicViewMode { Full, CompactQueue, CoverOnly };
 
@@ -646,13 +657,19 @@ inline int hitTestMusicView(const MusicViewLayout& ml, float mx, float my, int f
     if (std::fabs(mx - ml.panelCx) > ml.panelHw || std::fabs(my - ml.panelCy) > ml.panelHh) {
         return kMusicHitNone;
     }
+    if (mx > ml.panelCx + ml.panelHw - 0.20f && my > ml.headerY - 0.035f && my < ml.headerY + 0.035f)
+        return kMusicHitSavePlaylist;
     const int rows = std::min(ml.visibleRows, std::max(0, rowCount));
     for (int i = 0; i < rows; ++i) {
         float cx = 0.0f, cy = 0.0f, hw = 0.0f, hh = 0.0f;
-        if (ml.rowRect(i, cx, cy, hw, hh) && std::fabs(mx - cx) <= hw + 0.003f &&
-            std::fabs(my - cy) <= hh + 0.003f) {
-            return first + i;
+        if (!ml.rowRect(i, cx, cy, hw, hh) || std::fabs(mx - cx) > hw + 0.003f ||
+            std::fabs(my - cy) > hh + 0.003f) continue;
+        if (ml.mode == MusicViewMode::Full && mx >= cx + hw - 0.29f) {
+            const float bx[3] = {cx + hw - 0.235f, cx + hw - 0.155f, cx + hw - 0.075f};
+            for (int a = 0; a < 3; ++a) if (std::fabs(mx - bx[a]) <= 0.032f)
+                return musicQueueEditHit(first + i, a);
         }
+            return first + i;
     }
     return kMusicHitList;
 }

@@ -896,16 +896,18 @@ void Browser::scanSmbInto(const std::string& uri, ScanResult& out) {
 }
 
 void Browser::updateActiveFilterFor(const std::string& loc, bool isSmb) {
-    if (loc == "bookmarks://") {
-        activeFilter_ = 5;
-    } else if (isSmb || isRemotePath(loc)) {
+    if (!playlistDir_.empty() && (loc == playlistDir_ || loc.rfind(playlistDir_ + "/", 0) == 0)) {
         activeFilter_ = 3;
-    } else if (loc == kVaultMissing || VaultManager::instance().isVaultPath(loc)) {
+    } else if (loc == "bookmarks://") {
         activeFilter_ = 6;
+    } else if (isSmb || isRemotePath(loc)) {
+        activeFilter_ = 4;
+    } else if (loc == kVaultMissing || VaultManager::instance().isVaultPath(loc)) {
+        activeFilter_ = 7;
     } else if (!downloadDir_.empty() && (loc == downloadDir_ || loc.rfind(downloadDir_ + "/", 0) == 0)) {
-        activeFilter_ = 4;
+        activeFilter_ = 5;
     } else if (loc == homeDir_ + "/Downloads" || loc.rfind(homeDir_ + "/Downloads/", 0) == 0) {
-        activeFilter_ = 4;
+        activeFilter_ = 5;
     } else if (loc == homeDir_ + "/Music" || loc.rfind(homeDir_ + "/Music/", 0) == 0) {
         activeFilter_ = 2;
     } else if (loc == homeDir_ + "/Videos" || loc.rfind(homeDir_ + "/Videos/", 0) == 0) {
@@ -989,7 +991,7 @@ void Browser::openNetwork() {
     browseOpen_.store(true);
     status_.clear();
     beginScan("smb://", true);
-    activeFilter_ = 3;
+    activeFilter_ = 4;
 }
 
 void Browser::leaveLoginFolder() {
@@ -1032,13 +1034,21 @@ void Browser::openMusic() {
     activeFilter_ = 2;
 }
 
+void Browser::openPlaylists(const std::string& playlistDir) {
+    playlistDir_ = playlistDir;
+    std::error_code ec;
+    fs::create_directories(playlistDir_, ec);
+    openPath(playlistDir_);
+    activeFilter_ = 3;
+}
+
 void Browser::openDownloads() {
     std::error_code ec;
     if (!fs::is_directory(downloadDir_, ec)) {
         fs::create_directories(downloadDir_, ec);
     }
     openPath(downloadDir_);
-    activeFilter_ = 4;
+    activeFilter_ = 5;
 }
 
 void Browser::openDrives() {
@@ -1060,11 +1070,11 @@ void Browser::openVault() {
         browseOpen_.store(true);
         status_.clear();
         beginScan(kVaultMissing, false);
-        activeFilter_ = 6;
+        activeFilter_ = 7;
         return;
     }
     openPath(vm.vaultDir());
-    activeFilter_ = 6;
+    activeFilter_ = 7;
 }
 
 void Browser::openBookmarks() {
@@ -1072,7 +1082,7 @@ void Browser::openBookmarks() {
     browseOpen_.store(true);
     status_.clear();
     beginScan("bookmarks://", false);
-    activeFilter_ = 5;
+    activeFilter_ = 6;
 }
 
 void Browser::addBookmark(const std::string& path, const std::string& label) {

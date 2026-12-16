@@ -1251,7 +1251,7 @@ void App::playFolder(const std::string& path) {
 // playlist: the movie of each subfolder of a folder card, and a movie-folder card plays the playlist of
 // the folder it lies in, from its movie. The same worker serves Play Folder on a video file.
 
-void App::playFolderCard(const std::string& dir) {
+void App::playFolderCard(const std::string& dir, FolderPlayJob::Purpose purpose, int queueSlot) {
     if (dir.empty()) return;
     PlayFolderRequest req;
     req.dir = dir;
@@ -1275,14 +1275,17 @@ void App::playFolderCard(const std::string& dir) {
     // (No name in the notice: the folder may be one of the vault's. Nor a folder count: whether this folder
     // is a movie folder, and so how many are looked into, is only known once it is listed.)
     const std::string notice = isRemotePath(dir) ? "Looking in the folder on the share..." : "Looking in the folder...";
-    startFolderPlayJob(req, dir, notice);
+    startFolderPlayJob(req, dir, notice, purpose, queueSlot);
 }
 
-void App::startFolderPlayJob(const PlayFolderRequest& request, const std::string& anchor, const std::string& notice) {
+void App::startFolderPlayJob(const PlayFolderRequest& request, const std::string& anchor, const std::string& notice,
+                             FolderPlayJob::Purpose purpose, int queueSlot) {
     if (anchor.empty()) return;
     if (folderPlayJob_) folderPlayJob_->cancelled.store(true);
     auto job = std::make_shared<FolderPlayJob>();
     job->dir = anchor;
+    job->purpose = purpose;
+    job->queueSlot = queueSlot;
     folderPlayJob_ = job;
     PlayFolderRequest req = request;
     req.limits.maxDirs = isRemotePath(anchor) ? kPlayFolderShareDirs : kPlayFolderLocalDirs;
@@ -1376,6 +1379,25 @@ void App::pollFolderPlay() {
     if (!plan.ok) {
         PIXELVR_LOG_WARN("Play Folder: the folder could not be listed");
         showNotice("Cannot open this folder", true);
+        return;
+    }
+    if (job->purpose != FolderPlayJob::Purpose::Play) {
+        const std::vector<std::string>& tracks = plan.groups.audio;
+        if (tracks.empty()) {
+            showNotice("No music tracks in this folder", true);
+            return;
+        }
+        if (job->purpose == FolderPlayJob::Purpose::AddToPlaylist) {
+            openPlaylistPicker(tracks);
+        } else if (job->queueSlot >= 0 && job->queueSlot < VulkanRenderer::kMaxVideoSlots &&
+                   isMusicScreen(job->queueSlot)) {
+            const bool playNext = job->purpose == FolderPlayJob::Purpose::PlayNext;
+            screens_[job->queueSlot].queue.addTracks(tracks, playNext);
+            updateMusicView(job->queueSlot);
+            showNotice(playNext ? "Added folder tracks to play next" : "Added folder tracks to queue");
+        } else {
+            showNotice("The music queue closed before the folder finished scanning", true);
+        }
         return;
     }
     // The slideshow's filmstrip starts its network thumbnails only with the size and date from a

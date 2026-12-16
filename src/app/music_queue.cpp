@@ -107,12 +107,20 @@ void MusicQueue::stopProbe() {
 void MusicQueue::updateTrackTags(int index, const std::string& path, const AudioTags& tags) {
     std::lock_guard<std::mutex> lock(state_->mutex);
     if (index < 0 || index >= static_cast<int>(state_->tracks.size())) return;
+    if (state_->tracks[static_cast<size_t>(index)].path != path) return;
+    for (Track& t : state_->tracks) if (t.path == path) {
+        if (!tags.title.empty()) t.title = tags.title;
+        t.artist = tags.artist;
+        if (tags.duration > 0.0) t.duration = tags.duration;
+        t.probed = true;
+    }
+}
+
+void MusicQueue::updateTrackTitle(int index, const std::string& path, const std::string& title) {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    if (index < 0 || index >= static_cast<int>(state_->tracks.size()) || title.empty()) return;
     Track& t = state_->tracks[static_cast<size_t>(index)];
-    if (t.path != path) return;
-    if (!tags.title.empty()) t.title = tags.title;
-    t.artist = tags.artist;
-    if (tags.duration > 0.0) t.duration = tags.duration;
-    t.probed = true;
+    if (t.path == path) t.title = title;
 }
 
 void MusicQueue::set(const std::vector<std::string>& paths, int current, const AudioTags* currentTags) {
@@ -161,8 +169,10 @@ void MusicQueue::set(const std::vector<std::string>& paths, int current, const A
                 if (!st) break;
                 std::lock_guard<std::mutex> lock(st->mutex);
                 if (st->generation != gen) break;
-                const auto live = std::find_if(st->tracks.begin(), st->tracks.end(), [&p](const Track& t) { return t.path == p; });
-                if (live == st->tracks.end() || live->probed) continue;
+                const bool needsTag = std::any_of(st->tracks.begin(), st->tracks.end(), [&p](const Track& t) {
+                    return t.path == p && !t.probed;
+                });
+                if (!needsTag) continue;
             }
             AudioTags tags;
             bool ok = false;
@@ -191,13 +201,12 @@ void MusicQueue::set(const std::vector<std::string>& paths, int current, const A
             if (!st || stop->load(std::memory_order_acquire)) break;
             std::lock_guard<std::mutex> lock(st->mutex);
             if (st->generation != gen) break;
-            const auto live = std::find_if(st->tracks.begin(), st->tracks.end(), [&p](const Track& t) { return t.path == p; });
-            if (live == st->tracks.end()) continue;
-            Track& t = *live;
-            if (!tags.title.empty()) t.title = tags.title;
-            t.artist = tags.artist;
-            if (tags.duration > 0.0) t.duration = tags.duration;
-            t.probed = true;
+            for (Track& t : st->tracks) if (t.path == p) {
+                if (!tags.title.empty()) t.title = tags.title;
+                t.artist = tags.artist;
+                if (tags.duration > 0.0) t.duration = tags.duration;
+                t.probed = true;
+            }
         }
         if (usedSftp && !stop->load(std::memory_order_acquire)) remoteDropIdleConns();
     }).detach();
@@ -252,11 +261,21 @@ bool MusicQueue::moveTrack(int index, int delta) {
 bool MusicQueue::removeTrack(int index) {
     std::lock_guard<std::mutex> lock(state_->mutex);
     if (index < 0 || index >= static_cast<int>(state_->tracks.size())) return false;
-    if (state_->current == index) return false; // never silently stop the playing track
+    int nextCurrent = state_->current;
+    if (state_->current == index && state_->tracks.size() > 1) {
+        const auto it = std::find(state_->order.begin(), state_->order.end(), index);
+        const int pos = it == state_->order.end() ? 0 : static_cast<int>(it - state_->order.begin());
+        if (pos + 1 < static_cast<int>(state_->order.size())) nextCurrent = state_->order[static_cast<size_t>(pos + 1)];
+        else if (pos > 0) nextCurrent = state_->order[static_cast<size_t>(pos - 1)];
+    }
     state_->tracks.erase(state_->tracks.begin() + index);
     state_->order.erase(std::remove(state_->order.begin(), state_->order.end(), index), state_->order.end());
     for (int& item : state_->order) if (item > index) --item;
-    if (state_->current > index) --state_->current;
+    if (state_->tracks.empty()) state_->current = -1;
+    else {
+        if (nextCurrent > index) --nextCurrent;
+        state_->current = nextCurrent;
+    }
     return true;
 }
 
@@ -301,27 +320,44 @@ void MusicQueue::addTracks(const std::vector<std::string>& paths, bool playNext)
             if (p[0] == '/') ok = probeAudioTags(p, tags);
             else if (isRemotePath(p)) {
                 if (startsWith(p, "sftp://")) usedSftp = true;
-                auto interrupted = [&weakState, gen, &p] {
-                    if (musicRemoteProbeShouldWait(p)) return true;
-                    auto current = weakState.lock();
-                    if (!current) return true;
-                    std::lock_guard<std::mutex> lock(current->mutex);
-                    return current->generation != gen;
-                };
-                if (!SmbCredentialsManager::instance().loginBlocked(p))
-                    ok = probeRemoteAudioTags(p, tags, interrupted);
+                auto yieldNow = [&p] { return musicRemoteProbeShouldWait(p); };
+                for (int attempt = 0; attempt < 20; ++attempt) {
+                    while (yieldNow()) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                        st = weakState.lock();
+                        if (!st) break;
+                        std::lock_guard<std::mutex> lock(st->mutex);
+                        if (st->generation != gen) break;
+                    }
+                    if (!st) break;
+                    {
+                        std::lock_guard<std::mutex> lock(st->mutex);
+                        if (st->generation != gen) break;
+                    }
+                    if (SmbCredentialsManager::instance().loginBlocked(p)) break;
+                    bool interrupted = false;
+                    ok = probeRemoteAudioTags(p, tags, [&] {
+                        if (yieldNow()) return true;
+                        auto current = weakState.lock();
+                        if (!current) return true;
+                        std::lock_guard<std::mutex> lock(current->mutex);
+                        return current->generation != gen;
+                    }, &interrupted);
+                    if (ok || !interrupted) break;
+                    for (int s = 0; s < 3; ++s) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                }
             }
             if (!ok) continue;
             st = weakState.lock();
             if (!st) break;
             std::lock_guard<std::mutex> lock(st->mutex);
             if (st->generation != gen) break;
-            const auto live = std::find_if(st->tracks.begin(), st->tracks.end(), [&p](const Track& t) { return t.path == p; });
-            if (live == st->tracks.end()) continue;
-            if (!tags.title.empty()) live->title = tags.title;
-            live->artist = tags.artist;
-            if (tags.duration > 0.0) live->duration = tags.duration;
-            live->probed = true;
+            for (Track& live : st->tracks) if (live.path == p) {
+                if (!tags.title.empty()) live.title = tags.title;
+                live.artist = tags.artist;
+                if (tags.duration > 0.0) live.duration = tags.duration;
+                live.probed = true;
+            }
         }
         if (usedSftp) remoteDropIdleConns();
     }).detach();

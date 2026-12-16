@@ -108,6 +108,7 @@ public:
     void openHome();
     void openVideos();
     void openMusic();
+    void openPlaylists(const std::string& playlistDir);
     void openDownloads();
     void openDrives();
     void openVault();
@@ -424,6 +425,7 @@ private:
     std::string location_;   // current local dir or smb:// URI
     std::string homeDir_;
     std::string quickPath_;  // bookmarked folder for one-button jump
+    std::string playlistDir_;
     std::vector<Bookmark> bookmarks_;
     std::vector<Bookmark> scanBookmarks_;  // the scan thread's copy (the frame thread edits bookmarks_)
     std::string lastLocation_;  // last folder visited (local or smb), for re-open
