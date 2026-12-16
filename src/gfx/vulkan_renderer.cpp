@@ -8260,6 +8260,11 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                                                   UiShape::RoundedBox, fill, 0.35f,
                                                   buttonHov ? 0.010f : 0.002f,
                                                   buttonHov ? themeAccentCol : kGlassRimFaint);
+                                    const UiShape icon = a == 0 ? UiShape::UpArrow
+                                                       : a == 1 ? UiShape::SwapV
+                                                                : UiShape::Close;
+                                    drawUiElement(mvpUi, bx[a], rcy, 0.018f, 0.018f, icon,
+                                                  buttonHov ? themeTextCol : textSecondaryCol);
                                 }
                             }
                             if (mv.rows[static_cast<size_t>(i)].current) {
@@ -8372,13 +8377,6 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                             if (durW > 0.0f) {
                                 drawFit(rcx + rhw - editReserve - 0.035f - durW, rcy, ml.rowMaxDurW, durSc, dim,
                                         row.duration);
-                            }
-                            if (ml.mode == MusicViewMode::Full) {
-                                const float bx[3] = {rcx + rhw - 0.235f, rcx + rhw - 0.155f, rcx + rhw - 0.075f};
-                                const char* labels[3] = {"UP", "DN", "X"};
-                                for (int a = 0; a < 3; ++a)
-                                    drawFitCentered(bx[a], rcy, 0.052f, std::min(ml.rowSingleTitleH / lh, 0.055f),
-                                                    themeTextCol, labels[a]);
                             }
                         }
                     }

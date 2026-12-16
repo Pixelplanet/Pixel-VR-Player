@@ -294,8 +294,11 @@ brings the dock back). Opening a single track plays that track; **Play Folder** 
 track or folder card, or `~/Music` in Files) queues the whole folder.
 
 Music playlists use `.m3u`, `.m3u8` and `.pls` files; player playlists are UTF-8 `.m3u8` files stored
-under `~/.config/pixelvr/playlists`. Entries can use full local or network paths, and public
-playlists refuse vault paths. HLS `.m3u8` manifests remain video streams.
+under `~/Music/Playlists`. Existing playlists in `~/.config/pixelvr/playlists` migrate on the first
+library scan; a name clash keeps both files by importing the old one with an `(imported N)` suffix.
+Saving an opened local playlist rewrites it atomically in its original format. Entries can use full
+local or network paths, and public playlists refuse vault paths. HLS `.m3u8` manifests remain video
+streams.
 
 ## Pictures and Play Folder
 

@@ -572,6 +572,8 @@ private:
     PlaylistStore playlistStore_;
     std::future<std::vector<std::string>> playlistNames_;
     std::future<PlaylistStore::SaveResult> playlistSave_;
+    int linkedSaveSlot_ = -1;
+    std::vector<std::string> linkedSaveTracks_;
     std::chrono::steady_clock::time_point lastPlaybackRemember_{};
 
     // Multi-screen: one player per video slot (slot 0 = main screen, also used
@@ -582,6 +584,7 @@ private:
         std::atomic<bool> cancelled{false};
         std::vector<PlaylistEntry> entries;
         std::string error;
+        std::string sourcePath;
     };
     struct ScreenState {
 #ifdef PIXELVR_HAVE_MEDIA
@@ -621,6 +624,10 @@ private:
         int openQueueTries = 0;
         std::string path;    // for resume and reloading on a track change
         std::shared_ptr<PlaylistOpen> playlistOpen;
+        // A queue opened from a playlist remains linked to its source. The snapshot
+        // is compared after queue edits to show the unsaved marker.
+        std::string linkedPlaylistPath;
+        std::vector<std::string> linkedPlaylistSnapshot;
         bool muted = false;  // user mute (the audio mode may mute it as well)
         int projection = 0;  // 0 flat, 1 360, 2 180 (extra screens: always 0)
         int stereo = 0;      // 0 mono, 1 SBS, 2 TB
@@ -1039,6 +1046,8 @@ private:
     float movingDistance_ = 3.0f;
     std::string pendingPlayPath_;  // file waiting for the "play where?" choice
     std::vector<std::string> pendingPlaylistTracks_;
+    std::string pendingThisPlaylistPath_;
+    int pendingThisPlaylistSlot_ = -1;
 
 #ifdef PIXELVR_HAVE_MEDIA
     ScrubPreview scrubPreview_;  // timeline hover keyframe preview (selected screen)

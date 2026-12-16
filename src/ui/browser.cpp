@@ -5,6 +5,7 @@
 #include "app/file_ops.hpp"
 #include "app/vault_manager.hpp"
 #include "app/vault_crypto.hpp"
+#include "app/playlist_store.hpp"
 #include "net/remote_fs.hpp"
 #include "net/smb_credentials.hpp"
 
@@ -513,6 +514,7 @@ void Browser::setSortMode(int mode, bool reversed) {
 }
 
 void Browser::scanLocalInto(const std::string& dir, ScanResult& out) {
+    if (dir == homeDir_ + "/Music/Playlists") PlaylistStore(dir).migrateLegacy();
     out.inSmb = false;
     out.location = dir;
     if (VaultManager::instance().isVaultPath(dir)) {

@@ -24,11 +24,17 @@ public:
     explicit PlaylistStore(std::string root = {});
     const std::string& root() const { return root_; }
     std::vector<std::string> names() const;
+    // One-time import from the pre-MU1 config directory. Runs with the caller's
+    // worker-side library scan, never from the XR frame loop.
+    void migrateLegacy() const;
     std::string pathFor(const std::string& name) const;
     // A new save preserves playback order and duplicates. Appending leaves
     // existing rows in place and adds each new path at most once. Its name
     // comes from names(), which returns the exact on-disk stem.
     SaveResult save(const std::string& name, const std::vector<std::string>& tracks, bool append = false) const;
+    // Replace an opened playlist in its original format. Remote paths are
+    // deliberately rejected until their protocol exposes an atomic writer.
+    SaveResult saveFile(const std::string& path, const std::vector<std::string>& tracks) const;
     ParsedPlaylist load(const std::string& name) const;
     bool remove(const std::string& name) const;
     bool rename(const std::string& oldName, const std::string& newName) const;

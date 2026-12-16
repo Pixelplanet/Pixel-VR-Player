@@ -511,7 +511,7 @@ static void testBrowserMusicVisibility(const std::string& home) {
     check(musicDone && b.currentLocation() == home + "/Music" && b.activeFilter() == 2 && sawDemo && sawPlaylist,
           "Browser::openMusic opens ~/Music with activeFilter == 2 and lists tracks and playlists");
 
-    const std::string playlists = home + "/.config/pixelvr/playlists";
+    const std::string playlists = home + "/Music/Playlists";
     b.openPlaylists(playlists);
     const bool playlistsDone = pumpScan();
     check(playlistsDone && b.currentLocation() == playlists && b.activeFilter() == 3 && fs::is_directory(playlists),
@@ -1251,6 +1251,22 @@ static void testPlaylistStage3(const std::string& home) {
     { std::ofstream out(inputPlaylist); out << "#EXTM3U\n01.mp3\n02.flac\n"; }
     const ParsedPlaylist readBack = readPlaylistFile(inputPlaylist);
     check(readBack.ok && readBack.entries.size() == 2, "playlist file reader parses local playlist contents");
+    const std::string writeM3u = home + "/writeback.m3u";
+    const std::string writePls = home + "/writeback.pls";
+    { std::ofstream(writeM3u) << "#EXTM3U\nold.mp3\n"; std::ofstream(writePls) << "[playlist]\nFile1=old.mp3\n"; }
+    check(store.saveFile(writeM3u, {"/new/a.mp3", "/new/b.mp3"}) == SaveResult::Saved &&
+              store.saveFile(writePls, {"/new/c.mp3"}) == SaveResult::Saved &&
+              readPlaylistFile(writeM3u).entries.size() == 2 && readPlaylistFile(writePls).entries[0].path == "/new/c.mp3",
+          "linked save writes back in the opened M3U and PLS formats");
+    const std::string defaultRoot = home + "/Music/Playlists";
+    fs::create_directories(home + "/.config/pixelvr/playlists");
+    { std::ofstream(home + "/.config/pixelvr/playlists/legacy.m3u8") << "#EXTM3U\n/old/song.mp3\n";
+      std::ofstream(defaultRoot + "/legacy.m3u8") << "#EXTM3U\n/new/song.mp3\n"; }
+    PlaylistStore defaultStore;
+    const auto migratedNames = defaultStore.names();
+    check(fs::exists(defaultRoot + "/legacy.m3u8") && fs::exists(defaultRoot + "/legacy (imported 1).m3u8") &&
+              std::find(migratedNames.begin(), migratedNames.end(), "legacy (imported 1)") != migratedNames.end(),
+          "first-use playlist migration keeps the Music playlist on a name clash and imports the old file");
 
     MusicQueue q; q.set({"a.mp3","b.mp3","c.mp3","d.mp3"},1); q.setShuffle(false);
     check(q.moveTrack(2,-1) && q.track(1).path=="c.mp3" && q.current()==2, "move up preserves current track identity with shuffle off");

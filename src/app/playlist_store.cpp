@@ -16,6 +16,7 @@
 #include <map>
 #include <system_error>
 #include <unordered_set>
+#include <cstdlib>
 
 namespace pixelvr {
 namespace fs = std::filesystem;
@@ -88,6 +89,22 @@ std::string playlistBase(const std::string& path) {
         return path.substr(0, last + 1);
     }
     return fs::path(path).parent_path().string();
+}
+std::string storedPathFor(const std::string& playlist, const std::string& track) {
+    if (track.find("://") != std::string::npos) return track;
+    const char* home = std::getenv("HOME");
+    const fs::path music = fs::path(home ? home : ".") / "Music";
+    std::error_code ec;
+    const fs::path target = fs::weakly_canonical(fs::path(track), ec);
+    if (ec) return track;
+    ec.clear();
+    const fs::path musicRoot = fs::weakly_canonical(music, ec);
+    if (ec) return track;
+    auto ti = target.begin(), mi = musicRoot.begin();
+    for (; mi != musicRoot.end() && ti != target.end() && *mi == *ti; ++mi, ++ti) {}
+    if (mi != musicRoot.end() || ti == target.end()) return track;
+    const fs::path relative = fs::relative(target, fs::path(playlist).parent_path(), ec);
+    return ec ? track : relative.generic_string();
 }
 }
 
@@ -231,10 +248,39 @@ ParsedPlaylist readPlaylistFile(const std::string& path, const std::function<boo
 }
 
 PlaylistStore::PlaylistStore(std::string root) : root_(std::move(root)) {
-    if (root_.empty()) { const char* home = std::getenv("HOME"); root_ = std::string(home ? home : ".") + "/.config/pixelvr/playlists"; }
+    if (root_.empty()) { const char* home = std::getenv("HOME"); root_ = std::string(home ? home : ".") + "/Music/Playlists"; }
 }
 std::string PlaylistStore::pathFor(const std::string& name) const { const auto safe=safePlaylistName(name); return safe.empty()?std::string():root_+"/"+safe+".m3u8"; }
+void PlaylistStore::migrateLegacy() const {
+    const char* home = std::getenv("HOME");
+    if (!home || root_ != std::string(home) + "/Music/Playlists") return;
+    const fs::path legacy = fs::path(home) / ".config/pixelvr/playlists";
+    std::error_code ec;
+    if (!fs::is_directory(legacy, ec)) return;
+    fs::create_directories(root_, ec);
+    if (ec) return;
+    for (fs::directory_iterator it(legacy, ec), end; !ec && it != end; it.increment(ec)) {
+        if (!it->is_regular_file(ec) || it->path().extension() != ".m3u8") continue;
+        fs::path target = fs::path(root_) / it->path().filename();
+        if (fs::exists(target, ec)) {
+            ec.clear();
+            const std::string stem = it->path().stem().string();
+            for (int n = 1; n < 10000; ++n) {
+                target = fs::path(root_) / (stem + " (imported " + std::to_string(n) + ").m3u8");
+                if (!fs::exists(target, ec) && !ec) break;
+                ec.clear();
+            }
+        }
+        ec.clear();
+        fs::rename(it->path(), target, ec);
+        // A cross-device or permission failure must not lose the old copy.
+        if (ec) { ec.clear(); fs::copy_file(it->path(), target, fs::copy_options::none, ec); }
+        ec.clear();
+    }
+    fs::remove(legacy, ec);  // only succeeds if empty
+}
 std::vector<std::string> PlaylistStore::names() const {
+    migrateLegacy();
     std::vector<std::string> out; std::error_code ec;
     for (fs::directory_iterator it(root_,ec), end; !ec && it!=end; it.increment(ec)) if (it->is_regular_file(ec) && it->path().extension()==".m3u8") out.push_back(it->path().stem().string());
     std::sort(out.begin(),out.end()); return out;
@@ -299,7 +345,10 @@ PlaylistStore::SaveResult PlaylistStore::save(const std::string& name, const std
         for (const PlaylistEntry& entry : entries) {
             if (!written) break;
             if (!entry.title.empty()) written = std::fprintf(out, "#EXTINF:-1,%s\n", entry.title.c_str()) >= 0;
-            if (written) written = std::fprintf(out, "%s\n", entry.path.c_str()) >= 0;
+            if (written) {
+                const std::string stored = storedPathFor(path, entry.path);
+                written = std::fprintf(out, "%s\n", stored.c_str()) >= 0;
+            }
         }
         if (append && ::fchmod(fd, mode) != 0) written = false;
         if (std::fclose(out) != 0) written = false;
@@ -318,6 +367,50 @@ PlaylistStore::SaveResult PlaylistStore::save(const std::string& name, const std
     }
     fs::remove(temp, ec);
     return result;
+}
+PlaylistStore::SaveResult PlaylistStore::saveFile(const std::string& path, const std::vector<std::string>& tracks) const {
+    if (path.find("://") != std::string::npos) return SaveResult::WriteFailed;
+    if (tracks.empty()) return SaveResult::NameOrTracksRequired;
+    if (playlistContainsVaultPath(tracks)) return SaveResult::InvalidTracks;
+    size_t bytes = 32;
+    for (const auto& track : tracks) {
+        if (track.empty() || track.find_first_of("\r\n\0", 0, 3) != std::string::npos) return SaveResult::InvalidTracks;
+        bytes += track.size() + 1;
+        if (bytes > kMaxPlaylistBytes) return SaveResult::WriteFailed;
+    }
+    const std::string ext = lowerAscii(fs::path(path).extension().string());
+    if (ext != ".m3u" && ext != ".m3u8" && ext != ".pls") return SaveResult::WriteFailed;
+    std::error_code ec;
+    const auto status = fs::status(path, ec);
+    if (ec || !fs::is_regular_file(status)) return SaveResult::ReadFailed;
+    const mode_t mode = static_cast<mode_t>(status.permissions()) & 0777;
+    std::string temp;
+    const int fd = filecopy::openUniqueTemp(path, temp, mode);
+    if (fd < 0) return SaveResult::WriteFailed;
+    std::FILE* out = ::fdopen(fd, "wb");
+    bool ok = out != nullptr;
+    if (out) {
+        if (ext == ".pls") {
+            ok = std::fprintf(out, "[playlist]\n") >= 0;
+            for (size_t i = 0; ok && i < tracks.size(); ++i)
+                ok = std::fprintf(out, "File%zu=%s\n", i + 1, tracks[i].c_str()) >= 0;
+            if (ok) ok = std::fprintf(out, "NumberOfEntries=%zu\nVersion=2\n", tracks.size()) >= 0;
+        } else {
+            ok = std::fputs("#EXTM3U\n", out) >= 0;
+            for (const auto& track : tracks) if (ok) {
+                const std::string stored = storedPathFor(path, track);
+                ok = std::fprintf(out, "%s\n", stored.c_str()) >= 0;
+            }
+        }
+        if (::fchmod(fd, mode) != 0) ok = false;
+        if (std::fclose(out) != 0) ok = false;
+    } else ::close(fd);
+    if (ok) {
+        fs::rename(temp, path, ec);
+        if (!ec) return SaveResult::Saved;
+    }
+    fs::remove(temp, ec);
+    return SaveResult::WriteFailed;
 }
 ParsedPlaylist PlaylistStore::load(const std::string& name) const { const auto p=pathFor(name); return p.empty()?ParsedPlaylist{}:readPlaylistFile(p); }
 bool PlaylistStore::remove(const std::string& name) const { const auto p=pathFor(name); std::error_code ec; return !p.empty() && fs::remove(p,ec) && !ec; }
