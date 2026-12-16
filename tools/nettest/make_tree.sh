@@ -186,7 +186,7 @@ cp "$MEDIA/pic.webm" "Pictures/clip.webm"
 when "Pictures" "2017-02-01 09:00:00"
 when "No Cues" "2017-01-02 09:00:00"
 
-# "Music": 3 small 2 s tagged tracks (MP3, FLAC, OGG) plus a broken .mp3 for remote tag-probing tests.
+# "Music": 3 small tagged tracks, a broken MP3 and a PLS with a missing first track and duplicate rows.
 mkdir -p "Music"
 if [[ ! -s "$MEDIA/track1.mp3" ]]; then
   ffmpeg -v error -y -f lavfi -i "sine=frequency=440:duration=2" -c:a libmp3lame -b:a 64k \
@@ -200,6 +200,16 @@ cp "$MEDIA/track1.mp3" "Music/01 track.mp3"
 cp "$MEDIA/track2.flac" "Music/02 track.flac"
 cp "$MEDIA/track3.ogg" "Music/03 track.ogg"
 printf 'not an audio file\n' > "Music/broken.mp3"
+cat > "Music/queue.pls" <<'EOF'
+[Playlist]
+file4=03 track.ogg
+file3=01 track.mp3
+file2=01 track.mp3
+title2=First playable track
+file1=missing.mp3
+NumberOfEntries=4
+Version=2
+EOF
 when "Music" "2017-02-05 09:00:00"
 # Folder cards' mosaics: two and three members (the 2x1 and 3-cell layouts; the folder-card test derives
 # what it expects from here).

@@ -61,7 +61,7 @@ MusicOpenFailure classifyMusicOpenFailure(const std::string& path, const std::st
         startsWith(error, "no decoder for ") ||
         startsWith(error, "cannot decode ") ||
         error == "no audio output available" ||
-        error == "not found" ||
+        error == kRemoteNotFoundError ||
         error == "no permission to open this file on the share" ||
         isRemotePermissionError(error) ||
         error == "the file is no longer on the share") {

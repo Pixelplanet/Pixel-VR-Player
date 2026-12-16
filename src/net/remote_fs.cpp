@@ -42,6 +42,7 @@ namespace {
 const char* const kRemoteCancelled = "stopped";
 }  // namespace
 const char* const kRemotePermissionError = "access denied (no permission)";
+const char* const kRemoteNotFoundError = "not found";
 
 namespace {
 
@@ -501,6 +502,19 @@ bool sftpDelete(const RemoteUri& u, const std::atomic<bool>* stop, std::string& 
     return false;
 }
 
+std::string sftpReadError(const SshConn& conn, const char* context) {
+    if (!ssh_is_connected(conn.session)) return "the connection was lost";
+    switch (sftp_get_error(conn.sftp)) {
+        case SSH_FX_NO_SUCH_FILE:
+        case SSH_FX_NO_SUCH_PATH:
+            return kRemoteNotFoundError;
+        case SSH_FX_PERMISSION_DENIED:
+            return kRemotePermissionError;
+        default:
+            return context + std::string(ssh_get_error(conn.session));
+    }
+}
+
 class SftpFile : public RemoteFile {
 public:
     ~SftpFile() override {
@@ -538,7 +552,7 @@ public:
                 continue;
             }
             if (!st) {
-                err = std::string("cannot read file: ") + ssh_get_error(conn_->session);
+                err = sftpReadError(*conn_, "cannot read file: ");
                 return false;
             }
         }
@@ -547,7 +561,7 @@ public:
         sftp_attributes_free(st);
         file_ = sftp_open(conn_->sftp, sftpPath(u.path).c_str(), O_RDONLY, 0);
         if (!file_) {
-            err = std::string("cannot open file: ") + ssh_get_error(conn_->session);
+            err = sftpReadError(*conn_, "cannot open file: ");
             return false;
         }
         chunkLen_ = kSftpMaxRead;
@@ -965,7 +979,7 @@ std::string httpError(long code, CURLcode rc, CURL* c) {
     (void)c;
     if (code == 401) return kRemoteLoginError;
     if (code == 403) return kRemoteForbidden;
-    if (code == 404) return "not found";
+    if (code == 404) return kRemoteNotFoundError;
     return "HTTP " + std::to_string(code);
 }
 

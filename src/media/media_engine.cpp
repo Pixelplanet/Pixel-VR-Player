@@ -506,6 +506,8 @@ std::unique_ptr<RemoteFile> openRemoteMedia(const std::string& path, std::string
             // permission is missing and the share is not blocked).
             err = SmbCredentialsManager::instance().noteLoginRefused(path) ? loginErrorText(path)
                                                                            : std::string(kNoPermissionText);
+        } else if (e == ENOENT || e == ENOTDIR) {
+            err = kRemoteNotFoundError;
         } else {
             err = "the file on the share could not be opened";
             // (No address here: a vault share's would be hidden with the rest of the line.)

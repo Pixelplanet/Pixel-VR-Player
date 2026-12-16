@@ -15,6 +15,7 @@
 // activate(). HOME points at a scratch folder: nothing of a real user's configuration is read or written.
 #include "app/folder_media.hpp"
 #include "app/music_queue.hpp"
+#include "app/playlist_store.hpp"
 #include "app/picture_orientation.hpp"
 #include "app/picture_orientation_writer.hpp"
 #include "media/cover_art.hpp"
@@ -4011,12 +4012,28 @@ void musicTests(const Target& t) {
     const std::string tag = "music/" + t.id + ": ";
     Browser b;
     const std::vector<Browser::Entry> rows = videoRows(b, t.base + "/Music");
-    if (!check(rows.size() == 4, tag + "the Music folder lists 3 tracks and broken.mp3", std::to_string(rows.size()))) return;
+    if (!check(rows.size() == 5, tag + "the Music folder lists 3 tracks, broken.mp3 and a playlist", std::to_string(rows.size()))) return;
     const Browser::Entry* e1 = findRow(rows, "01 track.mp3");
     const Browser::Entry* e2 = findRow(rows, "02 track.flac");
     const Browser::Entry* e3 = findRow(rows, "03 track.ogg");
     const Browser::Entry* eb = findRow(rows, "broken.mp3");
-    if (!check(e1 && e2 && e3 && eb, tag + "all 4 Music entries found")) return;
+    const Browser::Entry* list = findRow(rows, "queue.pls");
+    if (!check(e1 && e2 && e3 && eb && list, tag + "all 5 Music entries found")) return;
+
+    std::string readError;
+    const auto parsed = readPlaylistFile(list->path, {}, &readError);
+    if (check(parsed.ok && parsed.entries.size() == 4 &&
+                  parsed.entries[0].path == t.base + "/Music/missing.mp3" && parsed.entries[1].path == e1->path &&
+                  parsed.entries[1].title == "First playable track" && parsed.entries[2].path == e1->path &&
+                  parsed.entries[3].path == e3->path,
+              tag + "share PLS resolves relative tracks in numeric order and keeps duplicates", readError)) {
+        MediaEngine missing;
+        const auto& first = parsed.entries.front().path;
+        const bool opened = missing.open(first);
+        const std::string why = missing.lastError();
+        check(!opened && why == kRemoteNotFoundError && classifyMusicOpenFailure(first, why) == MusicOpenFailure::Skip,
+              tag + "a missing first playlist track produces a skippable share error", why);
+    }
 
     struct Want { const Browser::Entry* e; const char* title; };
     const Want wants[] = {{e1, "Track One"}, {e2, "Track Two"}, {e3, "Track Three"}};
@@ -4908,7 +4925,7 @@ int main(int argc, char** argv) {
     section("pictures", "pictures on shares", [&] {
         for (const char* id : five) pictureTests(target(id));
     });
-    section("music", "music tag probing on shares", [&] {
+    section("music", "music playlists and tags on shares", [&] {
         for (const char* id : four) musicTests(target(id));
     });
     section("movies", "Play Folder: movie folders on shares", [&] {

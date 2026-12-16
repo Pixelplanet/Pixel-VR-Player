@@ -77,6 +77,8 @@ inline bool isRemoteLoginError(const std::string& err) { return err == kRemoteLo
 // may not open (not a login problem: no sign-in is asked for, nothing is blocked).
 extern const char* const kRemotePermissionError;
 inline bool isRemotePermissionError(const std::string& err) { return err == kRemotePermissionError; }
+// The server answered that this file or one of its parent directories is absent.
+extern const char* const kRemoteNotFoundError;
 
 // Takes an SFTP server out of the player's known_hosts file (it became a vault share: its host key
 // is then only kept in memory, see sshConnect).
