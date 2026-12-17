@@ -4687,7 +4687,7 @@ void VulkanRenderer::updatePointer() {
             float bestOut = 1e9f;
             for (int b = 0; b < kBtnCount; ++b) {
                 const auto cb = static_cast<CtrlButton>(b);
-                if (cb == CtrlButton::AudioToggle && !hudAudioEnabled_) continue;
+                if (cb == CtrlButton::AudioToggle && !audioPillEnabled()) continue;
                 if (is_screen_row_button(b) && !screenControlsVisible_) continue;
                 if (cb == CtrlButton::FormatToggle && !hudFormatEnabled_) continue;
                 const CtrlButtonRect r = get_ctrl_button_rect(b);
@@ -8686,7 +8686,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                               iconShape, heroIcon.data());
             } else if (cb == CtrlButton::FormatToggle || cb == CtrlButton::AudioToggle || cb == CtrlButton::ScreenToggle) {
                 const bool enabled = (cb == CtrlButton::FormatToggle) ? hudFormatEnabled_ :
-                                     (cb == CtrlButton::AudioToggle)  ? hudAudioEnabled_ : true;
+                                     (cb == CtrlButton::AudioToggle)  ? audioPillEnabled() : true;
                 const bool toggleLit = musicDock_.active && cb == CtrlButton::FormatToggle && musicDock_.shuffleLit;
                 const float disabledBg[4] = {0.05f, 0.06f, 0.09f, 0.45f};
                 if (hovered && enabled) {
@@ -9206,7 +9206,8 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
             const CtrlButtonRect rA = get_ctrl_button_rect(static_cast<int>(CtrlButton::AudioToggle));
             if (rA.hw > 0.0f) {
                 drawFitCentered(rA.cx, rA.cy, rA.hw * 1.88f, pillSc,
-                                hudAudioEnabled_ ? themeTextCol : pillDisabledCol, hudAudio_);
+                                audioPillEnabled() ? themeTextCol : pillDisabledCol,
+                                musicDock_.active ? "Minimize" : hudAudio_);
             }
 
             const CtrlButtonRect rS = get_ctrl_button_rect(static_cast<int>(CtrlButton::ScreenToggle));

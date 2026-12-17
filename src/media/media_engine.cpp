@@ -3965,7 +3965,7 @@ static void prepareAudioSource(AudioSource& s, const NextTrackOptions& opts) {
     finish(NS::Ready, "");
 }
 
-bool MediaEngine::open(const std::string& path) {
+bool MediaEngine::open(const std::string& path, bool startPaused) {
     close();
     if (impl_->openAborted.load(std::memory_order_acquire)) {
         impl_->setLastError("cancelled");
@@ -4658,7 +4658,7 @@ bool MediaEngine::open(const std::string& path) {
 
     impl_->setLastError(std::string());
     impl_->eof.store(false);
-    impl_->paused.store(false);
+    impl_->paused.store(startPaused);
     // A fresh file starts at its beginning, with no seek carried over.
     impl_->seekTarget.store(-1.0);
     impl_->displayPos.store(-1.0);
@@ -5227,6 +5227,11 @@ static std::size_t selectDueIndex(double clock, bool primed,
         return primed ? static_cast<std::size_t>(-1) : 0;  // hold, or prime
     }
     return due;
+}
+
+void MediaEngine::requestAudioCard() {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    if (impl_->audioOnly) impl_->cardPending = true;
 }
 
 bool MediaEngine::latestFrame(VideoFrame& out) {

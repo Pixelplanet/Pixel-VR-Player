@@ -638,7 +638,7 @@ static void testMusicDock() {
     std::printf("== Music dock descriptor\n");
     const MusicDockInfo off = describeMusicDock(false, true, MusicQueue::Repeat::All);
     check(!off.active && !off.seekIconsAreTrackSkip && !off.repeatVisible && !off.shuffleVisible &&
-              !off.middleRightVisible && off.repeatLabel.empty() && off.shuffleLabel.empty(),
+              off.repeatLabel.empty() && off.shuffleLabel.empty(),
           "inactive music dock hides all music pills");
 
     const MusicQueue::Repeat reps[] = {MusicQueue::Repeat::Off, MusicQueue::Repeat::All, MusicQueue::Repeat::One};
@@ -651,7 +651,7 @@ static void testMusicDock() {
                       d.seekFwdTip == "Next track" && d.repeatVisible &&
                       d.repeatLabel == repLabels[r] && d.repeatLit == (r != 0) && !d.repeatTip.empty() &&
                       d.shuffleVisible && d.shuffleLit == shuf &&
-                      d.shuffleLabel == (shuf ? "Shuffle: On" : "Shuffle: Off") && !d.middleRightVisible,
+                      d.shuffleLabel == (shuf ? "Shuffle: On" : "Shuffle: Off"),
                   std::string("music dock pills match shuffle=") + (shuf ? "1 " : "0 ") + repLabels[r]);
         }
     }
@@ -1489,6 +1489,152 @@ static void testPlaylistLinks(const std::string& home) {
 
 namespace pixelvr {
 struct MusicAppTest {
+    static void background(const std::string& home) {
+#ifdef PIXELVR_HAVE_PULSE
+        std::printf("== Background music dock, headset pause and queue opens in App\n");
+        using Clock = std::chrono::steady_clock;
+        using namespace std::chrono_literals;
+        if (!haveTool("ffmpeg")) {
+            skip("ffmpeg unavailable for the background music checks");
+            return;
+        }
+        const std::string first = home + "/background-first.wav";
+        const std::string last = home + "/background-last.wav";
+        const std::string corrupt = home + "/background-corrupt.mp3";
+        const std::string missing = home + "/background-missing.mp3";
+        const std::string tone = "ffmpeg -v error -y -f lavfi -i sine=frequency=440:duration=5 ";
+        if (!runCmd(tone + "-metadata title='First song' '" + first + "'") ||
+            !runCmd(tone + "-metadata title='Last song' '" + last + "'")) {
+            check(false, "create tagged WAV fixtures for the background music checks");
+            return;
+        }
+        std::ofstream(corrupt) << "damaged audio";
+        App app;
+        auto* const music = &app.screens_[0];
+        music->engine.setAudioSinkForTest([](const int16_t*, size_t) {});
+        app.settings_.setMusicShuffle(false);
+        app.settings_.setMusicRepeat(0);
+        const auto pump = [](const auto& tick, const auto& done) {
+            const auto deadline = Clock::now() + 5s;
+            do {
+                tick();
+                if (done()) return true;
+                std::this_thread::sleep_for(5ms);
+            } while (Clock::now() < deadline);
+            return false;
+        };
+        const auto update = [&] { app.updateBackgroundMusicPolicy(); };
+        app.loadMedia(first, 0);
+        if (!pump([&] { app.pollMediaOpens(Clock::now()); }, [&] { return music->open; })) {
+            check(false, "open a tagged audio track through App using the capture sink");
+            return;
+        }
+        app.renderer_.setHudLabels("2D Flat", "Audio", "Curved", true, false);
+        music->queue.set({first, home + "/private.pvrv"}, 0);
+        app.updateMusicDock();
+        check(!app.renderer_.audioPillEnabled() && !app.minimizeMusic(), "vault queue hides the Minimize pill");
+
+        music->queue.set({first, missing, corrupt, last}, 0, &music->musicTags);
+        app.updateMusicDock();
+        check(app.renderer_.musicDock_.middleRightVisible && app.renderer_.audioPillEnabled(),
+              "public queue shows and enables Minimize even if video Audio is disabled");
+        VideoFrame cover;
+        check(music->engine.latestFrame(cover), "the music screen consumes its initial cover frame");
+        if (!app.minimizeMusic()) {
+            check(false, "activate Minimize through App");
+            return;
+        }
+        check(!app.slotActive(0) && &app.screens_[App::kBackgroundMusicSlot] == music &&
+                  app.renderer_.miniPlayer_.title == "First song",
+              "Minimize frees the screen and publishes the same session in the mini-player");
+        app.pauseOnRemoval_.store(false);
+        app.pauseMediaForAbsence();
+        update();
+        check(!music->engine.paused() && !music->musicPausedForHeadset,
+              "the watchdog leaves background playback running with Pause on Removal off");
+        app.pauseOnRemoval_.store(true);
+        app.pauseMediaForAbsence();
+        update();
+        check(music->engine.paused() && music->musicPausedForHeadset,
+              "the watchdog pauses background playback with Pause on Removal on");
+        check(app.restoreBackgroundMusic() && &app.screens_[0] == music &&
+                  music->engine.paused() && music->engine.latestFrame(cover),
+              "restore preserves the paused session and republishes its cover");
+        std::atomic<bool> stopPausing{false};
+        std::thread watchdog([&] {
+            while (!stopPausing.load(std::memory_order_relaxed)) {
+                app.pauseMediaForAbsence();
+                std::this_thread::yield();
+            }
+        });
+        bool moved = true;
+        for (int i = 0; i < 32; ++i) {
+            if (!app.minimizeMusic() || !app.restoreBackgroundMusic()) {
+                moved = false;
+                break;
+            }
+        }
+        stopPausing.store(true, std::memory_order_relaxed);
+        watchdog.join();
+        check(moved && &app.screens_[0] == music && music->engine.paused(),
+              "the watchdog can pause while the frame thread repeatedly moves the music session");
+        if (!app.minimizeMusic()) {
+            check(false, "minimize the restored music again");
+            return;
+        }
+        app.musicNext(App::kBackgroundMusicSlot);
+        check(music->opening && music->queue.current() == 1, "an asynchronous open selects the attempted row");
+        const auto settled = [&] { return app.backgroundRestoreSlot_ < 0 || !music->opening; };
+        if (!pump(update, settled) || app.backgroundRestoreSlot_ < 0 || !music->open) {
+            check(false, "background Next skips missing and corrupt local tracks and opens the playable row");
+            return;
+        }
+        check(music->queue.current() == 3 && app.renderer_.miniPlayer_.title == "Last song" &&
+                  app.hubNotice_.find("Skipped 2 tracks") != std::string::npos,
+              "background Next publishes the playable row's tags and the skipped-track notice");
+        check(music->engine.paused(), "headset pause survives worker opens and automatic skips");
+        app.toggleBackgroundMusicPause();
+        check(!music->engine.paused(), "mini-player Play clears the headset pause");
+
+#ifdef PIXELVR_HAVE_CURL
+        SmbShare share;
+        share.protocol = "dav";
+        share.host = "127.0.0.1";
+        share.port = 9933;
+        share.username = "listener";
+        share.savePassword = false;
+        const std::string shareTrack = "dav://127.0.0.1:9933/locked.mp3";
+        const bool savedShare = SmbCredentialsManager::instance().addOrUpdateShare(share);
+        music->queue.set({last, shareTrack}, 0, &music->musicTags);
+        app.musicNext(App::kBackgroundMusicSlot);
+        if (!savedShare || !pump(update, settled) || app.backgroundRestoreSlot_ < 0) {
+            check(false, "background share open completes while retaining the queue");
+            return;
+        }
+        check(music->musicNetworkPaused && music->queue.current() == 1 && app.renderer_.miniPlayer_.paused &&
+                  app.renderer_.miniPlayer_.artist == "Share login required (queue paused)",
+              "a login-required track remains selected with its error in the mini-player");
+        app.toggleBackgroundMusicPause();
+        check(music->opening && music->path == shareTrack && music->queue.current() == 1,
+              "retry opens the same share row");
+        if (!pump(update, settled) || app.backgroundRestoreSlot_ < 0) {
+            check(false, "the failed share retry settles");
+            return;
+        }
+#endif
+        music->queue.set({missing, corrupt}, 0);
+        music->queue.setRepeat(MusicQueue::Repeat::All);
+        app.playBackgroundTrack(0);
+        check(pump(update, [&] { return app.backgroundRestoreSlot_ < 0; }) &&
+                  !app.renderer_.miniPlayer_.active &&
+                  app.hubNotice_.find("None of the remaining tracks can be played") != std::string::npos,
+              "an all-broken background queue stops after one pass even with Repeat All");
+#else
+        (void)home;
+        skip("capture sink unavailable for the background music checks");
+#endif
+    }
+
     static void run(const std::string& home) {
         std::printf("== Playlist open and library actions in App\n");
         using Clock = std::chrono::steady_clock;
@@ -2388,6 +2534,7 @@ int main(int argc, char** argv) {
     testPlaylistStage3(home);
     testPlaylistLinks(home);
     MusicAppTest::run(home);
+    MusicAppTest::background(home);
     testGaplessPlan();
 #ifdef PIXELVR_HAVE_PULSE
     testGaplessSplice();

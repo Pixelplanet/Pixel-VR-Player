@@ -1823,6 +1823,9 @@ private:
     std::string hudScreen_ = "Curved";
     bool hudFormatEnabled_ = true;
     bool hudAudioEnabled_ = true;
+    bool audioPillEnabled() const {
+        return musicDock_.active ? musicDock_.middleRightVisible : hudAudioEnabled_;
+    }
     bool hudFormatActive_ = false;
     bool hudFormatDepth3d_ = false;
 #ifdef PIXELVR_ENABLE_DEPTH3D

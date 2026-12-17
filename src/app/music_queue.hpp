@@ -159,7 +159,6 @@ struct MusicDockInfo {
     bool shuffleVisible = false;
     bool shuffleLit = false;
     std::string shuffleLabel;
-    bool middleRightVisible = false;  // right-middle pill hidden until stage 5
 };
 
 inline MusicDockInfo describeMusicDock(bool active, bool shuffle, MusicQueue::Repeat repeat) {
@@ -189,7 +188,6 @@ inline MusicDockInfo describeMusicDock(bool active, bool shuffle, MusicQueue::Re
     info.shuffleVisible = true;
     info.shuffleLit = shuffle;
     info.shuffleLabel = shuffle ? "Shuffle: On" : "Shuffle: Off";
-    info.middleRightVisible = false;
     return info;
 }
 

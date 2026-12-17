@@ -382,6 +382,10 @@ App::App() = default;
 #endif
 
 App::~App() {
+    watchdogRunning_.store(false);
+    if (watchdogThread_.joinable()) {
+        watchdogThread_.join();
+    }
 #ifdef PIXELVR_HAVE_MEDIA
     stopBackgroundMusic();
     for (int slot = 0; slot < VulkanRenderer::kMaxVideoSlots; ++slot) {
@@ -391,10 +395,44 @@ App::~App() {
     clipEngineReaper().drain();  // the clip engines retired on the way out are closed before the exit
 #endif
     plugins_.shutdownAll();  // plugins stop their devices before anything else goes away
-    watchdogRunning_.store(false);
-    if (watchdogThread_.joinable()) {
-        watchdogThread_.join();
+}
+
+void App::pauseMediaForAbsence() {
+    if (!pauseOnRemoval_.load(std::memory_order_relaxed)) return;
+    bool web[VulkanRenderer::kMaxVideoSlots] = {};
+    {
+        std::lock_guard<std::mutex> lock(screenPlaybackMutex_);
+        for (int slot = 0; slot < VulkanRenderer::kMaxVideoSlots; ++slot) {
+            const int kind = screenKind_[slot].load(std::memory_order_acquire);
+            web[slot] = (kind == 2);
+#ifdef PIXELVR_HAVE_MEDIA
+            ScreenState& sc = screens_[slot];
+            if (kind == 1) {
+                sc.engine.setPaused(true);
+                // A just-restored player may still be waiting for a video to finish.
+                // The video finishing must no longer resume it after headset removal.
+                if (sc.musicPausedForVideo) {
+                    sc.musicPausedForVideo = false;
+                    sc.musicPausedForHeadset = true;
+                }
+            } else if (kind == 3) {
+                sc.clip.setPausedAnyThread(true);
+            }
+#endif
+        }
+#ifdef PIXELVR_HAVE_MEDIA
+        if (backgroundRestoreSlot_ >= 0) {
+            ScreenState& bg = screens_[kBackgroundMusicSlot];
+            bg.engine.setPaused(true);
+            bg.musicPausedForHeadset = true;
+            bg.musicPausedForVideo = false;
+        }
+#endif
     }
+    for (int slot = 0; slot < VulkanRenderer::kMaxVideoSlots; ++slot) {
+        if (web[slot]) webHosts_[slot].pauseMedia(pauseLivestreams_.load(std::memory_order_relaxed));
+    }
+    playbackPausedForAbsence_.store(true, std::memory_order_release);
 }
 
 void App::watchdogLoop() {
@@ -444,13 +482,14 @@ void App::watchdogLoop() {
                 // Pause-on-removal paused a picture slideshow clip's engine: start it again with the
                 // slideshow itself (a video stays paused; the user resumes it).
                 if (playbackPausedForAbsence_.exchange(false, std::memory_order_acq_rel)) {
+#ifdef PIXELVR_HAVE_MEDIA
+                    std::lock_guard<std::mutex> lock(screenPlaybackMutex_);
                     for (int slot = 0; slot < VulkanRenderer::kMaxVideoSlots; ++slot) {
                         if (screenKind_[slot].load(std::memory_order_acquire) == 3) {
-#ifdef PIXELVR_HAVE_MEDIA
                             screens_[slot].clip.setPausedAnyThread(false);  // (the clip's own engine)
-#endif
                         }
                     }
+#endif
                 }
             }
         } else {
@@ -463,33 +502,7 @@ void App::watchdogLoop() {
 
                 // From here, not the frame loop: that may be stalled while the
                 // headset is off, and a page's audio would keep playing.
-                if (pauseOnRemoval_.load(std::memory_order_relaxed)) {
-                    // screenKind_ mirrors the screens (the main thread owns them);
-                    // pausing an engine / host is thread-safe.
-                    for (int slot = 0; slot < VulkanRenderer::kMaxVideoSlots; ++slot) {
-                        const int kind = screenKind_[slot].load(std::memory_order_acquire);
-                        if (kind == 2) {
-                            webHosts_[slot].pauseMedia(pauseLivestreams_.load(std::memory_order_relaxed));
-                        } else if (kind == 1) {
-#ifdef PIXELVR_HAVE_MEDIA
-                            screens_[slot].engine.setPaused(true);
-#endif
-                        } else if (kind == 3) {
-#ifdef PIXELVR_HAVE_MEDIA
-                            screens_[slot].clip.setPausedAnyThread(true);  // a slideshow clip's own engine
-#endif
-                        }
-                    }
-                    playbackPausedForAbsence_.store(true, std::memory_order_release);
-                }
-#ifdef PIXELVR_HAVE_MEDIA
-                if (backgroundRestoreSlot_ >= 0) {
-                    ScreenState& bg = screens_[kBackgroundMusicSlot];
-                    bg.engine.setPaused(true);
-                    bg.musicPausedForHeadset.store(true, std::memory_order_release);
-                    bg.musicPausedForVideo = false;
-                }
-#endif
+                pauseMediaForAbsence();
                 // Only with "Auto-Lock on Headset Removal" on, and never while a vault relocation is running
                 // (an SD card vault transfer can take 30+ minutes while the headset sits on a desk).
                 if (VaultManager::instance().isUnlocked() && VaultManager::instance().autoLockHeadsetOff()) {
@@ -750,8 +763,14 @@ void App::loadMedia(const std::string& path, int slot, bool fromQueue) {
         else if (wasOpen && !sc.opening && !sc.openAbandoned) sc.musicHeldPaused = sc.engine.paused();
         sc.musicNetworkPaused = false;
     } else {
+        {
+            std::lock_guard<std::mutex> lock(screenPlaybackMutex_);
+            sc.musicPausedForHeadset = false;
+            sc.musicPausedForVideo = false;
+        }
         sc.musicScreen = false;
         sc.musicNetworkPaused = false;
+        sc.musicPauseMessage.clear();
         sc.musicHeldPaused = false;
         sc.musicScroll = {};
         sc.musicTags = {};
@@ -1123,6 +1142,15 @@ void App::pollSubtitleLookups() {
     }
 }
 
+static const char* musicQueuePauseMessage(MusicOpenFailure failure, const std::string& why) {
+    if (failure == MusicOpenFailure::PauseLogin) {
+        return why.find("not accepted") != std::string::npos
+                   ? "Share login refused (queue paused)"
+                   : "Share login required (queue paused)";
+    }
+    return "Network error loading track (queue paused)";
+}
+
 void App::finishLoadMedia(int slot, const std::string& playlistError) {
     ScreenState& sc = screens_[slot];
     const std::string path = sc.path;
@@ -1154,13 +1182,8 @@ void App::finishLoadMedia(int slot, const std::string& playlistError) {
                 sc.musicNetworkPaused = true;
                 sc.musicScreen = true;
                 sc.openQueueTries = 0;
-                const std::string msg =
-                    fail == MusicOpenFailure::PauseLogin
-                        ? (why.find("not accepted") != std::string::npos
-                               ? "Share login refused (queue paused)"
-                               : "Share login required (queue paused)")
-                        : "Network error loading track (queue paused)";
-                renderer_.setScreenTitle(slot, msg, 8.0f, true);
+                sc.musicPauseMessage = musicQueuePauseMessage(fail, why);
+                renderer_.setScreenTitle(slot, sc.musicPauseMessage, 8.0f, true);
                 updateMusicView(slot);
                 return;
             }
@@ -2627,6 +2650,7 @@ void App::playQueueTrack(int slot, int index) {
     if (screens_[slot].musicNetworkPaused) {
         screens_[slot].musicNetworkPaused = false;
         screens_[slot].musicHeldPaused = false;
+        screens_[slot].musicPauseMessage.clear();
     }
     MusicQueue& q = screens_[slot].queue;
     if (index >= 0 && index < q.size()) {
@@ -2648,14 +2672,14 @@ void App::playQueueTrack(int slot, int index) {
 #ifdef PIXELVR_HAVE_MEDIA
 void App::updateGapless(int slot) {
     ScreenState& sc = screens_[slot];
+    if (!sc.open || sc.opening || sc.openAbandoned || sc.musicNetworkPaused) return;
     // The engine went on to the next track by itself, and it is heard now: follow it. (Not while an
     // open owns the engine: open() / close() write what takeTrackChange swaps.)
     MediaEngine::TrackChange tc;
-    if (!sc.opening && !sc.openAbandoned && sc.engine.takeTrackChange(tc)) {
+    if (sc.engine.takeTrackChange(tc)) {
         onGaplessAdvance(slot, tc);
         return;
     }
-    if (sc.opening || sc.openAbandoned) return;
     if (sc.engine.eof()) {
         // No gapless change (nothing ready in time, a failed or declined next track, the queue's
         // end): the normal open, which also says why a track can't be played.
@@ -2820,18 +2844,46 @@ bool App::isMusicScreen(int slot) const {
 #endif
 }
 
+bool App::canMinimizeMusic(int slot) const {
+#ifdef PIXELVR_HAVE_MEDIA
+    if (backgroundRestoreSlot_ >= 0 || !isMusicScreen(slot)) return false;
+    const ScreenState& music = screens_[slot];
+    return !music.opening && !music.openAbandoned && musicCanMinimize(music.queue.paths());
+#else
+    (void)slot;
+    return false;
+#endif
+}
+
+void App::updateMusicDock() {
+    VulkanRenderer::MusicDock dock;
+#ifdef PIXELVR_HAVE_MEDIA
+    if (isMusicScreen(selectedScreen_)) {
+        const MusicQueue& queue = cur().queue;
+        const MusicDockInfo info = describeMusicDock(true, queue.shuffle(), queue.repeat());
+        dock.active = info.active;
+        dock.repeatLit = info.repeatLit;
+        dock.shuffleLit = info.shuffleLit;
+        dock.middleRightVisible = canMinimizeMusic(selectedScreen_);
+        dock.repeatLabel = info.repeatLabel;
+        dock.repeatTip = info.repeatTip;
+        dock.seekBackTip = info.seekBackTip;
+        dock.seekFwdTip = info.seekFwdTip;
+    }
+#endif
+    renderer_.setMusicDock(dock);
+}
+
 bool App::minimizeMusic() {
 #ifdef PIXELVR_HAVE_MEDIA
-    if (backgroundRestoreSlot_ >= 0 || !isMusicScreen(selectedScreen_)) return false;
-    ScreenState& music = screens_[selectedScreen_];
-    if (!musicCanMinimize(music.queue.paths())) return false;
     const int oldSlot = selectedScreen_;
-    auto background = screens_.take(oldSlot);
-    screens_.put(oldSlot, std::make_unique<ScreenState>());
-    backgroundRestoreSlot_ = oldSlot;
-    background->musicPausedForVideo = false;
-    background->musicPausedForHeadset = false;
-    screens_.put(kBackgroundMusicSlot, std::move(background));
+    if (!canMinimizeMusic(oldSlot)) return false;
+    {
+        std::lock_guard<std::mutex> lock(screenPlaybackMutex_);
+        screens_.swap(oldSlot, kBackgroundMusicSlot);
+        backgroundRestoreSlot_ = oldSlot;
+        screenKind_[oldSlot].store(0, std::memory_order_release);
+    }
     renderer_.setMusicView(oldSlot, {});
     renderer_.setScreenTitle(oldSlot, std::string(), 0.0f);
     renderer_.releaseVideoFrame(oldSlot);
@@ -2849,16 +2901,32 @@ bool App::restoreBackgroundMusic() {
     if (backgroundRestoreSlot_ < 0 || screens_[kBackgroundMusicSlot].queue.empty()) return false;
     if (screens_[kBackgroundMusicSlot].opening) return false;
     std::vector<bool> occupied(VulkanRenderer::kMaxVideoSlots, false);
-    for (int i = 0; i < VulkanRenderer::kMaxVideoSlots; ++i) occupied[i] = slotActive(i);
+    for (int i = 0; i < VulkanRenderer::kMaxVideoSlots; ++i) {
+        const ScreenState& sc = screens_[i];
+        occupied[i] = slotActive(i) || sc.openAbandoned || sc.clip.abandoned();
+    }
     if (!multiScreenEnabled() && occupied[0]) return false;
     const int slot = multiScreenEnabled() ? musicRestoreSlot(backgroundRestoreSlot_, occupied) : 0;
     if (slot < 0) return false;
-    auto music = screens_.take(kBackgroundMusicSlot);
-    screens_.put(kBackgroundMusicSlot, std::make_unique<ScreenState>());
-    screens_.put(slot, std::move(music));
-    backgroundRestoreSlot_ = -1;
-    screens_[slot].frame.serial = 0;  // ask MediaEngine for its held cover frame again
-    selectedScreen_ = slot;
+    auto empty = std::make_unique<ScreenState>();
+    std::unique_ptr<ScreenState> replaced;
+    {
+        std::lock_guard<std::mutex> lock(screenPlaybackMutex_);
+        screens_.swap(slot, kBackgroundMusicSlot);
+        replaced = screens_.replace(kBackgroundMusicSlot, std::move(empty));
+        screenKind_[slot].store(screens_[slot].open ? 1 : 0, std::memory_order_release);
+        backgroundRestoreSlot_ = -1;
+    }
+    ScreenState& music = screens_[slot];
+    if (music.open) music.engine.requestAudioCard();
+    if (music.musicNetworkPaused) renderer_.setScreenTitle(slot, music.musicPauseMessage, 8.0f, true);
+    if (slot > 0 && !renderer_.screenPlacement(slot).active) {
+        placeNewScreen(slot);
+        auto placement = renderer_.screenPlacement(slot);
+        placement.active = true;
+        renderer_.setScreenPlacement(slot, placement);
+        joinArrangement(slot);
+    }
     renderer_.setMusicDock({});
     renderer_.setMiniPlayer({});
     updateMusicView(slot);
@@ -2872,8 +2940,15 @@ bool App::restoreBackgroundMusic() {
 void App::stopBackgroundMusic() {
 #ifdef PIXELVR_HAVE_MEDIA
     if (backgroundRestoreSlot_ < 0) return;
-    auto retired = std::shared_ptr<ScreenState>(screens_.take(kBackgroundMusicSlot).release());
-    screens_.put(kBackgroundMusicSlot, std::make_unique<ScreenState>());
+    auto empty = std::make_unique<ScreenState>();
+    std::unique_ptr<ScreenState> music;
+    {
+        std::lock_guard<std::mutex> lock(screenPlaybackMutex_);
+        music = screens_.replace(kBackgroundMusicSlot, std::move(empty));
+        backgroundRestoreSlot_ = -1;
+    }
+    auto retired = std::shared_ptr<ScreenState>(std::move(music));
+    retired->engine.setPaused(true);
     retired->gapless = {};
     retired->queue.clear();
     retired->musicScreen = false;
@@ -2886,7 +2961,6 @@ void App::stopBackgroundMusic() {
         if (retired->openThread.joinable()) retired->openThread.join();
         retired->engine.close();
     });
-    backgroundRestoreSlot_ = -1;
     renderer_.setMiniPlayer({});
     renderer_.clearMiniPlayerCover();
     miniCoverPath_.clear();
@@ -2902,17 +2976,23 @@ bool App::playBackgroundTrack(int queueIndex) {
     if (bg.openThread.joinable()) bg.openThread.join();  // finished worker only
     const std::string path = bg.queue.track(queueIndex).path;
     if (path.empty() || VaultManager::isPrivatePath(path)) return false;
+    bg.queue.setCurrent(queueIndex);
     bg.musicNetworkPaused = false;
+    bg.musicPauseMessage.clear();
     bg.engine.cancelNext();
     bg.gapless = {};
-    bg.deferredPath = path;
-    bg.openQueueTries = queueIndex;
+    bg.path = path;
+    bg.openQueueTries = 0;
+    bg.open = false;
     bg.openState.store(MediaOpenResult::Pending, std::memory_order_release);
     bg.openThreadDone.store(false, std::memory_order_release);
     bg.opening = true;
+    bg.engine.resetAbort();
     ScreenState* state = &bg;
     bg.openThread = std::thread([state, path] {
-        const bool ok = state->engine.open(path);
+        // The frame thread applies the current video and headset policy before playback starts.
+        const bool ok = state->engine.open(path, /*startPaused=*/true);
+        if (ok) state->fingerprint = PlaybackMemory::fingerprintOf(path);
         state->openState.store(ok ? MediaOpenResult::Opened : MediaOpenResult::Failed,
                                std::memory_order_release);
         state->openThreadDone.store(true, std::memory_order_release);
@@ -2924,91 +3004,133 @@ bool App::playBackgroundTrack(int queueIndex) {
 #endif
 }
 
+void App::toggleBackgroundMusicPause() {
+#ifdef PIXELVR_HAVE_MEDIA
+    if (backgroundRestoreSlot_ < 0) return;
+    ScreenState& bg = screens_[kBackgroundMusicSlot];
+    if (bg.opening) return;
+    {
+        std::lock_guard<std::mutex> lock(screenPlaybackMutex_);
+        bg.musicPausedForHeadset = false;
+        bg.musicPausedForVideo = false;
+        if (!bg.musicNetworkPaused) bg.engine.togglePause();
+    }
+    if (bg.musicNetworkPaused) playBackgroundTrack(bg.queue.current());
+    updateBackgroundMusicPolicy();
+#endif
+}
+
 void App::updateBackgroundMusicPolicy() {
 #ifdef PIXELVR_HAVE_MEDIA
     ScreenState* bg = backgroundRestoreSlot_ >= 0 ? &screens_[kBackgroundMusicSlot] : nullptr;
+    bool justOpened = false;
     if (bg && bg->opening && bg->openThreadDone.load(std::memory_order_acquire)) {
         if (bg->openThread.joinable()) bg->openThread.join();
-        const bool ok = bg->openState.load(std::memory_order_acquire) == MediaOpenResult::Opened;
+        justOpened = bg->openState.load(std::memory_order_acquire) == MediaOpenResult::Opened;
         bg->opening = false;
-        if (ok) {
-            const int index = bg->openQueueTries;
-            bg->path = bg->deferredPath;
+        if (justOpened) {
             bg->open = true;
-            bg->queue.setCurrent(index);
             bg->engine.setMuted(false);
             bg->engine.setVolume(bg->volume);
-            bg->musicTags = bg->engine.audioTags();
-            bg->musicNetworkPaused = false;
-            applyMusicTrackInfo(kBackgroundMusicSlot, bg->path, index);
+            bg->openQueueTries = 0;
+            applyMusicTrackInfo(kBackgroundMusicSlot, bg->path, bg->queue.current());
+            if (bg->skippedTracks > 0) {
+                showNotice(bg->skippedNote, true);
+                bg->skippedNote.clear();
+                bg->skippedTracks = 0;
+            }
         } else {
-            bg->engine.setPaused(true);
-            bg->musicNetworkPaused = true;
+            const std::string why = bg->engine.lastError();
+            const MusicOpenFailure failure = classifyMusicOpenFailure(bg->path, why);
+            if (failure == MusicOpenFailure::Cancelled) {
+                stopBackgroundMusic();
+                return;
+            }
+            PIXELVR_LOG_WARN("Failed to open background track (%s): %s", log::shown(why).c_str(),
+                             log::shown(VaultManager::forLog(bg->path)).c_str());
+            if (failure == MusicOpenFailure::Skip) {
+                ++bg->skippedTracks;
+                bg->skippedNote = bg->skippedTracks == 1
+                                      ? "Skipped " + std::filesystem::path(formatName(bg->path)).filename().string() + ": " + why
+                                      : "Skipped " + std::to_string(bg->skippedTracks) + " tracks that can't be played";
+                const int next = bg->queue.next(false);
+                const int tries = bg->openQueueTries + 1;
+                if (next < 0 || tries >= bg->queue.size() || !playBackgroundTrack(next)) {
+                    stopBackgroundMusic();
+                    showNotice("None of the remaining tracks can be played: " + why, true);
+                    return;
+                }
+                bg->openQueueTries = tries;
+            } else {
+                bg->musicNetworkPaused = true;
+                bg->musicPauseMessage = musicQueuePauseMessage(failure, why);
+                bg->openQueueTries = 0;
+            }
         }
-        bg->deferredPath.clear();
     }
-    bool reconcileRestored = false;
-    for (int i = 0; i < VulkanRenderer::kMaxVideoSlots; ++i) {
-        const ScreenState& sc = screens_[i];
-        reconcileRestored = reconcileRestored || (sc.musicScreen &&
-            (sc.musicPausedForVideo || sc.musicPausedForHeadset.load(std::memory_order_acquire)));
+    {
+        std::lock_guard<std::mutex> lock(screenPlaybackMutex_);
+        bool reconcileRestored = false;
+        for (const ScreenState& sc : screens_) {
+            reconcileRestored |= sc.musicScreen && (sc.musicPausedForVideo || sc.musicPausedForHeadset);
+        }
+        if (!bg && !reconcileRestored) return;
+        bool soundVideoPlaying = false;
+        for (const ScreenState& sc : screens_) {
+            if (!sc.open || sc.opening || sc.openAbandoned || sc.picture || sc.web || sc.engine.audioOnly() ||
+                sc.engine.paused() || sc.muted || sc.engine.audioStreams().empty()) continue;
+            soundVideoPlaying = true;
+            break;
+        }
+        auto applyPolicy = [&](ScreenState& music, bool starting) {
+            BackgroundMusicPolicyState state{!starting && music.engine.paused(),
+                                             !starting && music.musicPausedForVideo, music.musicPausedForHeadset};
+            state = pixelvr::updateBackgroundMusicPolicy(state, BackgroundPlaybackEvent::Tick, soundVideoPlaying);
+            music.musicPausedForVideo = state.pausedForVideo;
+            music.engine.setPaused(state.paused);
+        };
+        if (bg && bg->open) applyPolicy(*bg, justOpened);
+        for (ScreenState& sc : screens_) {
+            if (sc.open && sc.musicScreen && (sc.musicPausedForVideo || sc.musicPausedForHeadset)) {
+                applyPolicy(sc, false);
+            }
+        }
     }
-    if (!bg && !reconcileRestored) return;
-    bool soundVideoPlaying = false;
-    for (int i = 0; i < VulkanRenderer::kMaxVideoSlots; ++i) {
-        const ScreenState& sc = screens_[i];
-        if (!sc.open || sc.opening || sc.openAbandoned || sc.picture || sc.web || sc.engine.audioOnly() ||
-            sc.engine.paused() || sc.muted || sc.engine.audioStreams().empty()) continue;
-        soundVideoPlaying = true;
-        break;
-    }
-    auto applyPolicy = [&](ScreenState& music) {
-        BackgroundMusicPolicyState state{music.engine.paused(), music.musicPausedForVideo,
-                                         music.musicPausedForHeadset.load(std::memory_order_acquire)};
-        state = pixelvr::updateBackgroundMusicPolicy(state, BackgroundPlaybackEvent::Tick, soundVideoPlaying);
-        music.musicPausedForVideo = state.pausedForVideo;
-        music.engine.setPaused(state.paused);
-    };
     if (bg) {
-        applyPolicy(*bg);
         VulkanRenderer::MiniPlayer mini;
-        mini.active = bg->open && !bg->queue.empty();
-        mini.paused = bg->engine.paused();
+        mini.active = !bg->queue.empty();
+        mini.paused = bg->opening || bg->musicNetworkPaused || bg->engine.paused();
         const MusicQueue::Track track = bg->queue.track(bg->queue.current());
-        const AudioTags tags = bg->engine.audioTags();
-        mini.title = bg->musicNetworkPaused ? "Network error loading track"
-                                            : (!tags.title.empty() ? tags.title : track.title);
-        mini.artist = bg->musicNetworkPaused ? std::string()
-                                             : (!tags.artist.empty() ? tags.artist : track.artist);
+        // During an open, use the requested row's cached metadata. Engine tags are
+        // copied to musicTags on the frame thread only after the open has finished.
+        mini.title = bg->open && !bg->musicTags.title.empty() ? bg->musicTags.title : track.title;
+        mini.artist = bg->musicNetworkPaused ? bg->musicPauseMessage
+                    : bg->open && !bg->musicTags.artist.empty() ? bg->musicTags.artist : track.artist;
         mini.cover = track.path;
         if (miniCoverPath_ != track.path) {
             renderer_.clearMiniPlayerCover();
             miniCoverPath_ = track.path;
             miniCoverRevision_ = 0;
             nextMiniCoverPoll_ = {};
-            if (!track.path.empty() && track.path[0] == '/') thumbnailCache_.request(track.path, true);
         }
         const auto now = std::chrono::steady_clock::now();
-        if (now >= nextMiniCoverPoll_) {
+        if (!track.path.empty() && now >= nextMiniCoverPoll_) {
             nextMiniCoverPoll_ = now + std::chrono::milliseconds(250);
             std::vector<uint8_t> rgba;
             uint64_t revision = 0;
-            if (!track.path.empty() && thumbnailCache_.get(track.path, rgba, &revision) &&
-                revision != miniCoverRevision_) {
-                renderer_.updateMiniPlayerCover(track.path, rgba.data(), ThumbnailCache::kWidth,
-                                                ThumbnailCache::kHeight, revision);
-                miniCoverRevision_ = revision;
+            if (thumbnailCache_.get(track.path, rgba, &revision)) {
+                if (revision != miniCoverRevision_) {
+                    renderer_.updateMiniPlayerCover(track.path, rgba.data(), ThumbnailCache::kWidth,
+                                                    ThumbnailCache::kHeight, revision);
+                    miniCoverRevision_ = revision;
+                }
+            } else if (track.path[0] == '/') {
+                thumbnailCache_.request(track.path, true);
             }
         }
         renderer_.setMiniPlayer(mini);
     } else {
         renderer_.setMiniPlayer({});
-    }
-    for (int i = 0; i < VulkanRenderer::kMaxVideoSlots; ++i) {
-        ScreenState& sc = screens_[i];
-        if (sc.musicScreen && (sc.musicPausedForVideo || sc.musicPausedForHeadset.load(std::memory_order_acquire))) {
-            applyPolicy(sc);
-        }
     }
 #endif
 }
@@ -3469,6 +3591,12 @@ void App::closeMedia(int slot) {
     sc.musicScroll = {};
     sc.musicScreen = false;
     sc.musicNetworkPaused = false;
+    sc.musicPauseMessage.clear();
+    {
+        std::lock_guard<std::mutex> lock(screenPlaybackMutex_);
+        sc.musicPausedForHeadset = false;
+        sc.musicPausedForVideo = false;
+    }
     sc.musicHeldPaused = false;
     sc.openMusicFolder = false;
     sc.openMusicList.clear();
@@ -5030,11 +5158,17 @@ int App::curLive() {
 }
 
 void App::curTogglePause() {
+#ifdef PIXELVR_HAVE_MEDIA
     if (cur().musicNetworkPaused && !cur().queue.empty()) {
-        cur().musicNetworkPaused = false;
+        {
+            std::lock_guard<std::mutex> lock(screenPlaybackMutex_);
+            cur().musicPausedForHeadset = false;
+            cur().musicPausedForVideo = false;
+        }
         playQueueTrack(selectedScreen_, cur().queue.current());
         return;
     }
+#endif
     if (cur().picture) {  // Play / Pause starts and stops the slideshow
         pictureToggleSlideshow(selectedScreen_);
         return;
@@ -5044,8 +5178,9 @@ void App::curTogglePause() {
         return;
     }
 #ifdef PIXELVR_HAVE_MEDIA
+    std::lock_guard<std::mutex> lock(screenPlaybackMutex_);
     if (cur().musicScreen) {
-        cur().musicPausedForHeadset.store(false, std::memory_order_release);
+        cur().musicPausedForHeadset = false;
         cur().musicPausedForVideo = false;
     }
     cur().engine.togglePause();
@@ -8604,26 +8739,9 @@ int App::run() {
                 const bool video = ls.open && !ls.opening && !ls.openAbandoned && !ls.web && !ls.picture &&
                                    !ls.engine.audioOnly();
                 const bool pic = ls.open && ls.picture;
-                const bool musicDockNow = isMusicScreen(selectedScreen_);
                 renderer_.setLoopPill(video || pic, pic ? settings_.slideshowGifLoop() : ls.loop);
-                VulkanRenderer::MusicDock md;
-#ifdef PIXELVR_HAVE_MEDIA
-                if (musicDockNow) {
-                    const MusicDockInfo info = describeMusicDock(true, ls.queue.shuffle(), ls.queue.repeat());
-                    md.active = info.active;
-                    md.repeatLit = info.repeatLit;
-                    md.shuffleLit = info.shuffleLit;
-                    md.middleRightVisible = musicCanMinimize(ls.queue.paths()) && backgroundRestoreSlot_ < 0;
-                    md.repeatLabel = info.repeatLabel;
-                    md.repeatTip = info.repeatTip;
-                    md.seekBackTip = info.seekBackTip;
-                    md.seekFwdTip = info.seekFwdTip;
-                }
-#else
-                (void)musicDockNow;
-#endif
-                renderer_.setMusicDock(md);
             }
+            updateMusicDock();
             renderer_.setSoftHighlights(settings_.softHighlights());
             updateStereoShift();
             pollDecoderFree();
@@ -11092,12 +11210,7 @@ int App::run() {
                 } else if (miniButton == VulkanRenderer::kMiniPlayerClose) {
                     stopBackgroundMusic();
                 } else if (miniButton == VulkanRenderer::kMiniPlayerPlayPause) {
-                    ScreenState& bg = screens_[kBackgroundMusicSlot];
-                    bg.musicPausedForHeadset.store(false, std::memory_order_release);
-                    bg.musicPausedForVideo = false;
-                    if (bg.musicNetworkPaused) playBackgroundTrack(bg.queue.current());
-                    else bg.engine.togglePause();
-                    updateBackgroundMusicPolicy();
+                    toggleBackgroundMusicPause();
                 } else if (miniButton == VulkanRenderer::kMiniPlayerPrevious) {
                     musicPrevious(kBackgroundMusicSlot);
                 } else if (miniButton == VulkanRenderer::kMiniPlayerNext) {
@@ -11798,14 +11911,11 @@ int App::run() {
                     fActive = false;
                     fDepth3d = false;
                 }
-                if (isMusicScreen(selectedScreen_)) {  // music screens: Shuffle pill top right, middle hidden
+                if (isMusicScreen(selectedScreen_)) {  // music dock supplies its own Minimize pill
                     const MusicDockInfo md =
                         describeMusicDock(true, cur().queue.shuffle(), cur().queue.repeat());
                     fLabel = md.shuffleLabel;
-                    aLabel = md.middleRightVisible ? "Minimize" : "";
-                    aEnabled = md.middleRightVisible;
                     fTip = "";
-                    aTip = md.middleRightVisible ? "Keep playing in the background" : "";
                     fActive = false;
                     fDepth3d = false;
                 }

@@ -43,6 +43,7 @@
 #include <atomic>
 #include <chrono>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <functional>
 #include <future>
@@ -542,9 +543,12 @@ private:
     void musicPrevious(int slot);   // previous track / restart track (< 3 s vs > 3 s)
     void musicNext(int slot);
     bool isMusicScreen(int slot) const;
+    bool canMinimizeMusic(int slot) const;
+    void updateMusicDock();
     bool minimizeMusic();
     bool restoreBackgroundMusic();
     void stopBackgroundMusic();
+    void toggleBackgroundMusicPause();
     bool playBackgroundTrack(int queueIndex);
     void updateBackgroundMusicPolicy();
     void cycleAudioTrack();         // the dock's Audio button
@@ -708,8 +712,10 @@ private:
         bool musicScreen = false;         // keeps music view and cover frame across queued track opens
         bool musicNetworkPaused = false;  // paused on a share network/login error instead of skipping
         bool musicHeldPaused = false;     // cached paused state while the next track opens
-        std::atomic<bool> musicPausedForVideo{false};
-        std::atomic<bool> musicPausedForHeadset{false};
+        // Pause reasons shared with the watchdog, guarded by screenPlaybackMutex_.
+        bool musicPausedForVideo = false;
+        bool musicPausedForHeadset = false;
+        std::string musicPauseMessage;    // share error shown beside the failed row
         // Gapless playback (stage 4): the queue row whose track the engine opens ahead
         // (MediaEngine::prepareNext), by index and path (rows are renumbered by edits).
         struct GaplessArm {
@@ -814,13 +820,18 @@ private:
         }
         ScreenState& operator[](int i) { return *items[i]; }
         const ScreenState& operator[](int i) const { return *items[i]; }
-        std::unique_ptr<ScreenState> take(int i) { return std::move(items[i]); }
-        void put(int i, std::unique_ptr<ScreenState> state) { items[i] = std::move(state); }
+        void swap(int a, int b) { items[a].swap(items[b]); }
+        std::unique_ptr<ScreenState> replace(int i, std::unique_ptr<ScreenState> state) {
+            return std::exchange(items[i], std::move(state));
+        }
         Iterator begin() { return {items}; }
         Iterator end() { return {items + VulkanRenderer::kMaxVideoSlots}; }
     };
     ScreenSlots screens_;
-    std::atomic<int> backgroundRestoreSlot_{-1};
+    // The frame thread owns the slots. Hold this lock when moving a state or
+    // accessing it from the watchdog, and when changing music's pause reasons.
+    std::mutex screenPlaybackMutex_;
+    int backgroundRestoreSlot_ = -1;
     std::string miniCoverPath_;
     uint64_t miniCoverRevision_ = 0;
     std::chrono::steady_clock::time_point nextMiniCoverPoll_{};
@@ -1239,7 +1250,8 @@ private:
     std::atomic<bool> pauseOnRemoval_{true};  // settings mirrors for the watchdog thread
     // What each screen shows, for the watchdog thread: 0 none, 1 media, 2 web, 3 picture slideshow clip
     // (a playing .webm has sound, so headset removal must pause its engine like a video's).
-    std::atomic<int> screenKind_[VulkanRenderer::kMaxVideoSlots + 1] = {};
+    std::atomic<int> screenKind_[VulkanRenderer::kMaxVideoSlots] = {};
+    void pauseMediaForAbsence();
     // The watchdog paused playback because the headset was removed (pause-on-removal): the picture
     // slideshow holds its advance until the headset is worn again and the engines start again.
     std::atomic<bool> playbackPausedForAbsence_{false};

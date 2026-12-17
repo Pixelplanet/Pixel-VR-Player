@@ -103,17 +103,18 @@ The owner's priority: no silent gap between album tracks, and no compute spike a
 
 - **Retained session:** Minimize moves the complete music `ScreenState` into a dedicated slot outside the renderer's three screen slots. Queue order, selected row, decoder, audio output, and any prepared gapless track remain live. Restoring moves the same state back and re-requests its held cover frame; no file is reopened.
 - **Mini-player:** When the dock or Hub is visible, a compact glass strip shows track title / artist, a square crop of the cached audio-card artwork when available, previous, play/pause, next, restore, and close controls. Local art is requested through `ThumbnailCache` on its worker; remote queues use the generic cover tile. Text follows the Text Size setting. Previous / next and bumpers aimed at the mini-player advance the background queue directly. Close retires the engine on the existing worker reaper and clears its queue.
-- **Audio policy:** An audible, unmuted, playing video pauses background music. A paused or closed video resumes music only when the video caused that pause. Flat silent or muted video, pictures, slideshow clips, and VR photos do not pause it. VR video with an audio stream does. Audio Follow does not mute background music. When a track cannot use the gapless path, the next track opens on a worker; no disk or network work moves to the XR frame.
-- **Headset removal:** The watchdog pauses background playback while the headset is absent. Returning to the headset does not resume it; the mini-player's Play control clears the removal pause.
-- **Privacy:** Queues containing private vault paths are not eligible for minimize. No title, path, or vault state is written to logs by the mini-player.
+- **Audio policy:** An audible, unmuted, playing video pauses background music. A paused or closed video resumes music only when the video caused that pause. Flat silent or muted video, pictures, slideshow clips, and VR photos do not pause it. VR video with an audio stream does. Audio Follow does not mute background music. Tracks that cannot play gaplessly open on a worker. Broken files are skipped, with at most one pass through the queue. A share login or connection error keeps the attempted row selected so Play can retry it.
+- **Headset removal:** With **Pause on Removal** enabled, the watchdog pauses background playback while the headset is absent. The pause carries through track changes and stays in effect until Play is pressed.
+- **Privacy:** Queues containing private vault paths are not eligible for minimize. Background open errors follow the player's Detailed Logs setting, and vault paths stay private.
 
 #### Stage 5 headset checklist
 
 1. Play a local multi-track queue and choose **Minimize**. Confirm the full music screen disappears, the mini-player appears above the dock, and another screen can use the freed slot.
 2. Use the mini-player's previous / next and play/pause controls. Restore the screen and confirm the same queue row, shuffle / repeat settings, and playback position are shown. Close with **X** and confirm playback stops.
 3. Minimize music, start a flat video with sound, and confirm music pauses. Pause and resume the video, then close it; confirm music resumes only when the video is paused or closed. Repeat with a muted video, a silent video, a picture slideshow, and a 360 photo; music should continue. Repeat with an audible 180° / 360° video; music should pause and resume as above.
-4. Minimize music, remove the headset until playback pauses, then put it back on. Confirm playback stays paused until Play is pressed.
+4. With **Pause on Removal** enabled, minimize music and take off the headset until playback pauses. Put it back on and confirm playback stays paused until Play is pressed. Repeat with the setting disabled and confirm playback continues.
 5. Open a vault music screen and confirm **Minimize** is hidden. Lock the vault and confirm its screen closes as it does today.
+6. Skip to a corrupt local track and confirm the mini-player moves to the next playable track. Skip to a share track that needs sign-in, confirm the mini-player shows the error on that row, then sign in through Files and press Play to retry it.
 
 ---
 

@@ -123,7 +123,7 @@ public:
     MediaEngine(const MediaEngine&) = delete;
     MediaEngine& operator=(const MediaEngine&) = delete;
 
-    bool open(const std::string& path);
+    bool open(const std::string& path, bool startPaused = false);
     // Why the last open() failed, for the user (e.g. "no decoder for av1"); also why playback stopped
     // (decoderFailed) or ended early (eof() with this set: "the file ends early ..."). Empty otherwise.
     std::string lastError() const;
@@ -186,6 +186,8 @@ public:
     // out.serial. Returns true if `out` was updated. Thread-safe; call every
     // render frame with the same VideoFrame instance.
     bool latestFrame(VideoFrame& out);
+    // Let a new renderer slot upload the current audio cover again.
+    void requestAudioCard();
 
     // True when the decoder is emitting zero-copy DMA-BUF frames (drm_prime).
     bool drmActive() const;
