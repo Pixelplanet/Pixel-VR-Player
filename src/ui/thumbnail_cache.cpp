@@ -62,6 +62,7 @@ static int64_t steadyMs() {
 constexpr int64_t kNetForgetMs = 10'000;
 // A local file asked for as a visible card within this long is "visible": network thumbnails wait for it.
 constexpr int64_t kLocalVisibleMs = 1'500;
+constexpr int64_t kLocalFailureCheckMs = 1'000;
 
 // ---- Folder mosaics -------------------------------------------------------------------------------
 // The gap between cells (and around an empty cell) of a folder card's mosaic: the card's own dark
@@ -317,18 +318,16 @@ void ThumbnailCache::request(const std::string& videoPath, bool highPriority, bo
     if (cache_.find(videoPath) != cache_.end()) {
         return;
     }
-    if (const auto f = failed_.find(videoPath); f != failed_.end()) {
-        if (f->second == fileStamp(videoPath)) return;  // unchanged: it would fail again
-        failed_.erase(f);  // changed since (e.g. its download finished): try again
-    }
+    const int64_t now = steadyMs();
+    const auto fail = failed_.find(videoPath);
+    if (fail != failed_.end() && now < fail->second.nextCheckMs) return;
     // Background requests only fill in what is unknown: with the in-memory cap,
     // re-loading evicted pixels for every listed file would churn forever.
     // Visible cards ask with high priority and get their pixels back. A folder mosaic needs the
     // member's pixels (forcePixels), but never jumps ahead of a visible card for them.
-    if (!highPriority && !forcePixels) {
+    if (!highPriority && !forcePixels && fail == failed_.end()) {
         if (const auto m = metaCache_.find(videoPath); m != metaCache_.end() && m->second.ready) return;
     }
-    const int64_t now = steadyMs();
     if (highPriority) {
         // If already queued, move it to the front so visible items decode immediately
         LocalAsk& ask = queuedPaths_[videoPath];
@@ -1267,16 +1266,18 @@ void ThumbnailCache::handlePrivate(const std::string& path) {
         return;
     }
     if (meta.ready) saveMeta();
-    if (ok && rgba.size() == kThumbBytes) {
+    const bool made = ok && rgba.size() == kThumbBytes;
+    if (made) {
         std::string enc;
         if (vaultcrypto::encryptBlob(std::string(rgba.begin(), rgba.end()), enc)) writeBytes(base + ".rgba", enc);
     }
+    const long long failedStamp = made ? 0 : fileStamp(path);
     std::lock_guard<std::mutex> lk(mutex_);
     if (!vaultcrypto::hasKey()) return;
     if (invalidationsLocked(path) != gen) return;  // turned since: made again (invalidate asked)
     if (meta.ready) metaCache_[path] = meta;
-    if (ok && rgba.size() == kThumbBytes) remember(path, std::move(rgba));
-    else failed_[path] = fileStamp(path);
+    if (made) remember(path, std::move(rgba));
+    else failed_[path] = {failedStamp, steadyMs() + kLocalFailureCheckMs};
 }
 
 // Once: thumbnails of very wide frames made before v1.19.2 may show only the left half (a wide frame with
@@ -1436,6 +1437,22 @@ void ThumbnailCache::workerLoop() {
                 ++netStats_.localDropped;
                 continue;
             }
+            if (cache_.find(path) != cache_.end()) continue;  // requested again during the decode
+            if (const auto fail = failed_.find(path); fail != failed_.end()) {
+                if (now < fail->second.nextCheckMs) continue;
+                fail->second.nextCheckMs = now + kLocalFailureCheckMs;
+                const uint64_t gen = invalidationsLocked(path);
+                lk.unlock();
+                const long long stamp = fileStamp(path);
+                lk.lock();
+                const auto current = failed_.find(path);
+                if (current == failed_.end() || invalidationsLocked(path) != gen) continue;
+                if (current->second.stamp == stamp) {
+                    current->second.nextCheckMs = steadyMs() + kLocalFailureCheckMs;
+                    continue;  // unchanged: avoid another decode that would fail
+                }
+                failed_.erase(current);
+            }
             localUrgent_ = ask.highMs != 0 && now - ask.highMs < kLocalVisibleMs;
         }
 
@@ -1531,8 +1548,9 @@ void ThumbnailCache::workerLoop() {
             localMemberMade(path);  // a folder card showing it fills in that cell
         } else {
             PIXELVR_LOG_WARN("Thumbnail generation failed for %s", log::shown(path).c_str());
+            const long long stamp = fileStamp(path);
             std::lock_guard<std::mutex> lk(mutex_);
-            failed_[path] = fileStamp(path);  // e.g. no decoder: asking again every frame floods the log
+            if (invalidationsLocked(path) == gen) failed_[path] = {stamp, steadyMs() + kLocalFailureCheckMs};
         }
     }
 }

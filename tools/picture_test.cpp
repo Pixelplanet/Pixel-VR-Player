@@ -1865,12 +1865,22 @@ static void testThumbnails() {
         check(b[(static_cast<std::size_t>(108) * 384 + 40) * 4 + 3] == 0 && b[(static_cast<std::size_t>(108) * 384 + 344) * 4 + 3] == 0,
               "a portrait thumbnail is fitted whole: transparent beside the picture, not cropped");
     }
-    // a broken picture: no thumbnail, no crash
-    writeAll(d + "/broken.jpg", std::vector<uint8_t>(2000, 7));
-    cache.request(d + "/broken.jpg", true);
-    std::this_thread::sleep_for(std::chrono::milliseconds(800));
-    std::vector<uint8_t> none;
-    check(!cache.get(d + "/broken.jpg", none), "a broken picture gets no thumbnail (and nothing crashes)");
+    const std::string broken = d + "/broken.jpg";
+    writeAll(broken, std::vector<uint8_t>(2000, 7));
+    cache.invalidate(broken);
+    cache.request(broken, true);
+    // Let the same worker complete a later request before checking the failure.
+    cache.request(d + "/base.jpg");
+    std::vector<uint8_t> pixels;
+    check(waitThumb(cache, d + "/base.jpg", pixels) && !cache.get(broken, pixels),
+          "a broken picture gets no thumbnail (and nothing crashes)");
+    writeAll(broken, jpg);
+    bool recovered = false;
+    for (int i = 0; i < 50 && !recovered; ++i) {
+        cache.request(broken, true);
+        recovered = waitThumb(cache, broken, pixels, 100);
+    }
+    check(recovered, "a changed file gets a thumbnail after a failed decode without explicit invalidation");
 }
 
 // ---- folder card mosaics (local) ----------------------------------------------------------------------

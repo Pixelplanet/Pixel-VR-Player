@@ -223,7 +223,11 @@ private:
     void remember(const std::string& path, std::vector<uint8_t>&& rgba);  // with mutex_ held
     void dropCachedLocked(const std::string& path);  // with mutex_ held: gone from the memory (disk stays)
     std::unordered_map<std::string, MediaMeta> metaCache_;
-    std::unordered_map<std::string, long long> failed_;  // path -> size+mtime when it failed
+    struct LocalFailure {
+        long long stamp = 0;      // size and mtime when the attempt failed
+        int64_t nextCheckMs = 0;  // throttle repeated checks for a visible card
+    };
+    std::unordered_map<std::string, LocalFailure> failed_;
     std::atomic<bool> stop_{false};
     std::thread worker_;
 
