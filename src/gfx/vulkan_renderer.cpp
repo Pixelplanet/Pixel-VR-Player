@@ -295,10 +295,15 @@ inline float stripCentreY() { return kBarY + kDockHalfH + kStripGapY + 0.5f * Vu
 inline float stripRoomY() { return kStripGapY + VulkanRenderer::kFilmstripCellH + kStripGapY; }
 #ifdef PIXELVR_ENABLE_DEPTH3D
 // 3D settings panel: sits above the dock, or stacks above the filmstrip.
-inline float depth3dTuningRoomY() { return kDepth3DTuningPanelH + kStripGapY; }
+// Its height follows the Text Size (VulkanRenderer::noteDepth3dTextScale).
+float g_depth3dTextScale = 1.20f;
+inline float depth3dTuningPanelH() {
+    return depth3dTuningPanelHeight(g_depth3dTextScale, tok::kTextBody, tok::kTextCaption);
+}
+inline float depth3dTuningRoomY() { return depth3dTuningPanelH() + kStripGapY; }
 inline Depth3DTuningLayout depth3dTuningLayout(bool stripOn) {
     const float anchorBottom = kBarY + kDockHalfH + (stripOn ? stripRoomY() : kStripGapY);
-    return depth3dComputeTuningLayout(anchorBottom, kDockHalfW, kStripGapY);
+    return depth3dComputeTuningLayout(anchorBottom, kDockHalfW, kStripGapY, depth3dTuningPanelH());
 }
 #endif
 // A picture's turn buttons (screen overlay, model units: the screen is +-1.6 x +-0.9).
@@ -8645,6 +8650,20 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                 drawBox(vpPanel, r.cx, r.cy, r.hw, r.hh, enabled ? bg : disabledBg, tok::kRadiusPill,
                         !enabled ? tok::kBorderRest : ((toggleLit || fmtLit) ? tok::kBorderStrong : borderM),
                         !enabled ? kGlassRimFaint : ((toggleLit || fmtLit) ? btnBorderHover : border));
+#ifdef PIXELVR_ENABLE_DEPTH3D
+                // The 3D pill's gear: drawn here with the pill (the label pass draws text only),
+                // behind a thin divider so it reads as its own target.
+                if (cb == CtrlButton::FormatToggle && hudFormatDepth3d_) {
+                    const float gx = r.cx + r.hw - 0.034f;
+                    const float divider[4] = {1.0f, 1.0f, 1.0f, 0.22f};
+                    drawUiElement(vpPanel, gx - 0.032f, r.cy, 0.0010f, r.hh * 0.55f, UiShape::RoundedBox, divider, 0.0f);
+                    if (depth3dGearHovered_) {
+                        drawGlow(vpPanel, gx, r.cy, 0.022f, 0.022f, tok::kGlowSpread, hoverGlow);
+                    }
+                    drawUiElement(vpPanel, gx, r.cy, tok::kIconM, tok::kIconM, UiShape::Settings,
+                                  depth3dGearHovered_ ? themeTextCol : accentTextCol);
+                }
+#endif
             } else if (cb == CtrlButton::Files || cb == CtrlButton::Recenter || cb == CtrlButton::Volume) {
                 if (hovered) {
                     drawGlow(vpPanel, r.cx, r.cy, r.hw, r.hh, tok::kGlowSpread, hoverGlow);
@@ -9124,19 +9143,10 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
 
             // Right flank pills: projection / format, audio, screen
             const CtrlButtonRect rF = get_ctrl_button_rect(static_cast<int>(CtrlButton::FormatToggle));
-            drawFitCentered(rF.cx - (hudFormatDepth3d_ ? 0.012f : 0.0f), rF.cy,
-                            rF.hw * (hudFormatDepth3d_ ? 1.42f : 1.88f), pillSc,
+            // With the 3D gear the label centres in the part left of its divider.
+            drawFitCentered(rF.cx - (hudFormatDepth3d_ ? 0.033f : 0.0f), rF.cy,
+                            hudFormatDepth3d_ ? (2.0f * rF.hw - 0.080f) * 0.9f : rF.hw * 1.88f, pillSc,
                             hudFormatEnabled_ ? themeTextCol : pillDisabledCol, hudFormat_);
-#ifdef PIXELVR_ENABLE_DEPTH3D
-            if (hudFormatDepth3d_) {
-                const float gx = rF.cx + rF.hw - 0.034f;
-                if (depth3dGearHovered_) {
-                    drawGlow(vpPanel, gx, rF.cy, 0.025f, 0.025f, tok::kGlowSpread, hoverGlow);
-                }
-                drawUiElement(vpPanel, gx, rF.cy, 0.016f, 0.016f, UiShape::Settings,
-                              depth3dGearHovered_ ? themeTextCol : textSecondaryCol);
-            }
-#endif
 
             const CtrlButtonRect rA = get_ctrl_button_rect(static_cast<int>(CtrlButton::AudioToggle));
             if (rA.hw > 0.0f) {
@@ -16933,6 +16943,14 @@ bool VulkanRenderer::colorPickerPointer(int zone, float& a, float& b) const {
     a = zone == kColorPickerHue ? 1.0f - v : u;  // the strip's hue runs from the top down
     b = v;
     return true;
+}
+
+void VulkanRenderer::noteDepth3dTextScale(float textScale) {
+#ifdef PIXELVR_ENABLE_DEPTH3D
+    g_depth3dTextScale = textScale;
+#else
+    (void)textScale;
+#endif
 }
 
 } // namespace pixelvr

@@ -534,24 +534,32 @@ inline bool depth3dPanelShouldClose(bool requestedOpen, bool dockVisible, bool e
     return requestedOpen && (!dockVisible || !eligible || !sameMedia);
 }
 
-// Three rows with space for two caption lines per card at the largest Text Size.
-inline constexpr float kDepth3DTuningPanelH = 0.708f;
+// Three compact rows: title + value line, up to two caption lines, the track (owner: no dead space).
+inline constexpr float kDepth3DTuningPanelH = 0.500f;
 inline constexpr float kDepth3DTuningHoverKnobHalfH = 0.0175f;
+
+// Panel height for a Text Size: the compact minimum above, taller only when a card's title, two caption lines
+// and the slider (with its hover knob) need it. bodyH / captionH are the UI body and caption line heights.
+inline float depth3dTuningPanelHeight(float textScale, float bodyH, float captionH) {
+    const float rowNeed = 0.024f + 0.020f + std::max(0.027f, 0.5f * bodyH * textScale) + 2.0f * captionH * textScale +
+                          kDepth3DTuningHoverKnobHalfH + 0.002f;
+    return std::max(kDepth3DTuningPanelH, 0.090f + 0.020f + 2.0f * 0.008f + 3.0f * rowNeed);
+}
 
 // `anchorBottomY` is the bottom edge where the panel sits:
 //   dockTop + gapY                    (when the filmstrip is hidden)
 //   dockTop + stripRoomY              (when the filmstrip is visible; stacks above it)
-inline Depth3DTuningLayout depth3dComputeTuningLayout(float anchorBottomY, float dockHalfW, float gapY) {
+inline Depth3DTuningLayout depth3dComputeTuningLayout(float anchorBottomY, float dockHalfW, float gapY,
+                                                      float panelH = kDepth3DTuningPanelH) {
     Depth3DTuningLayout out{};
     constexpr float kPadX = 0.025f;
-    constexpr float kHeaderH = 0.112f;
-    constexpr float kBottomPad = 0.028f;
+    constexpr float kHeaderH = 0.090f;
+    constexpr float kBottomPad = 0.020f;
     constexpr float kRowGap = 0.008f;
     constexpr float kColGap = 0.020f;
     constexpr float kResetW = 0.160f;
-    constexpr float panelH = kDepth3DTuningPanelH;
     constexpr int kRows = kDepth3DSliderCount / 2;
-    constexpr float kRowH = (panelH - kHeaderH - kBottomPad - (kRows - 1) * kRowGap) / kRows;
+    const float kRowH = (panelH - kHeaderH - kBottomPad - (kRows - 1) * kRowGap) / kRows;
     const float panelHh = 0.5f * panelH;
     const float panelCy = anchorBottomY + panelHh;
     out.panel = {0.0f, panelCy, dockHalfW, panelHh};
@@ -559,8 +567,8 @@ inline Depth3DTuningLayout depth3dComputeTuningLayout(float anchorBottomY, float
 
     const float innerL = -dockHalfW + kPadX;
     const float innerR = dockHalfW - kPadX;
-    out.titleY = panelCy + panelH * 0.5f - 0.042f;
-    out.hintY = out.titleY - 0.050f;
+    out.titleY = panelCy + panelH * 0.5f - 0.034f;
+    out.hintY = out.titleY - 0.036f;
     out.resetBtn = {innerR - 0.5f * (kResetW + 0.120f), out.titleY, 0.5f * kResetW, 0.025f};
     out.closeBtn = {innerR - 0.024f, out.titleY, 0.022f, 0.022f};
     out.badgeY = out.hintY;
@@ -579,9 +587,9 @@ inline Depth3DTuningLayout depth3dComputeTuningLayout(float anchorBottomY, float
         const float cy = firstRowCy - static_cast<float>(row) * (kRowH + kRowGap);
         Depth3DTuningSliderGeom& g = out.sliders[i];
         g.card = {cx, cy, cardHw, cardHh};
-        g.labelY = cy + cardHh - 0.027f;
-        g.explanationTopY = g.labelY - 0.032f;
-        g.trackY = cy - cardHh + 0.026f;
+        g.labelY = cy + cardHh - 0.024f;
+        g.explanationTopY = g.labelY - 0.027f;  // clears half a title line up to 175 % Text Size
+        g.trackY = cy - cardHh + 0.020f;
         g.trackX0 = cx - cardHw + 0.045f;
         g.trackX1 = cx + cardHw - 0.045f;
         g.textX0 = cx - cardHw + 0.022f;

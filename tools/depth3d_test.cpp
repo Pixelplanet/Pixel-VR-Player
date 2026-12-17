@@ -1181,7 +1181,7 @@ static bool selfTestShaderParity() {
     return true;
 }
 
-static bool selfTestTuningExplanations(const Depth3DTuningLayout& layout) {
+static bool selfTestTuningExplanations(float anchorBottomY, float dockHw, float gap) {
     const auto sample = depth3dWrapTuningExplanation("one two three", 7.0f,
         [](const std::string& line) { return static_cast<float>(line.size()); });
     if (sample != std::vector<std::string>{"one two", "three"}) {
@@ -1201,6 +1201,9 @@ static bool selfTestTuningExplanations(const Depth3DTuningLayout& layout) {
     // SemiBold when available and Medium otherwise, with scale based on Medium's line height.
     for (const FontAtlas* face : {&medium, &semiBold}) {
         for (float textScale : {0.90f, 1.05f, 1.20f, 1.40f, 1.60f, 1.75f}) {
+            // The player sizes the panel for the Text Size; check that panel.
+            const Depth3DTuningLayout layout = depth3dComputeTuningLayout(
+                anchorBottomY, dockHw, gap, depth3dTuningPanelHeight(textScale, uitok::kTextBody, uitok::kTextCaption));
             const float lineHeight = uitok::kTextCaption * textScale;
             const float glyphScale = lineHeight / medium.lineHeight;
             auto measure = [&](const std::string& line) {
@@ -1231,7 +1234,7 @@ static bool selfTestTuningExplanations(const Depth3DTuningLayout& layout) {
         }
     }
 #else
-    (void)layout;
+    (void)anchorBottomY; (void)dockHw; (void)gap;
 #endif
     return true;
 }
@@ -1316,7 +1319,7 @@ static bool selfTestTuningPanel() {
         std::fprintf(stderr, "self-test FAILED (3D settings panel layout geometry)\n");
         return false;
     }
-    if (!selfTestTuningExplanations(layNoStrip)) return false;
+    if (!selfTestTuningExplanations(kDockTop + kGap, kDockHw, kGap)) return false;
 
     // 3. Pure pill hit zones, panel close policy, panel controls and drag clamping.
     const Depth3DPillHit pillBody = depth3dHitTestPill(0.62f, -0.91f, 0.62f, -0.91f, 0.21f, 0.028f);

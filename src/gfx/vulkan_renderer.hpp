@@ -617,11 +617,13 @@ public:
     bool vaultUnlocked() const { return vaultUnlocked_; }
     void setPointerSuppressed(bool s) { pointerSuppressed_ = s; }
     bool pointerSuppressed() const { return pointerSuppressed_; }
+    static void noteDepth3dTextScale(float textScale);  // the 3D settings panel's height follows Text Size
     uint64_t ycbcrRebuildCount() const { return ycbcrRebuildCount_; }
     // textRgb / accentRgb: the theme's colours as 0xRRGGBB (too dark ones are brightened).
     void setUiAppearance(float textScale, uint32_t textRgb, uint32_t accentRgb,
                          float uiDistance) {
         uiTextScale_ = textScale;
+        noteDepth3dTextScale(textScale);
         uicolor::toFloat(uicolor::usable(false, textRgb), themeTextRgb_);
         uicolor::toFloat(uicolor::usable(true, accentRgb), themeAccentRgb_);
         uiDistance_ = uiDistance;
