@@ -210,7 +210,7 @@ public:
     // the consumer takes the requested frame. An FS3D pair counts as one frame.
     bool stepForward();
     bool stepBackward();
-    enum class FrameStepStatus { Idle, Busy, Stepped, Failed };
+    enum class FrameStepStatus { Idle, Busy, Stepped, Failed, ResumeFailed };
     struct FrameStepState {
         bool available = false;
         FrameStepStatus status = FrameStepStatus::Idle;

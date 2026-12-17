@@ -1532,7 +1532,7 @@ struct MediaEngine::Impl {
     FrameStepStatus stepStatus = FrameStepStatus::Idle;  // remaining step state guarded by mutex
     int stepDirection = 0;
     bool stepped = false;
-    bool shownOnStepDecoder = false;
+    bool stepNeedsSoftware = false;  // the playback queue cannot continue from the shown picture
     std::atomic<bool> stepUsesSoftware{false};  // select the CPU presentation path during a software step
     std::chrono::steady_clock::time_point stepDeadline;
     std::unique_ptr<FrameStepWorker> stepWorker;
@@ -1692,7 +1692,10 @@ struct MediaEngine::Impl {
     // The newest requested seek has produced its first shown frame (or sound):
     // position() follows the playback clock again. The caller holds `mutex`.
     void settleDisplayLocked() {
-        if (appliedSerial == seekSerial) displayPos.store(-1.0);
+        if (appliedSerial == seekSerial) {
+            stepResumeTicks.store(AV_NOPTS_VALUE);
+            displayPos.store(-1.0);
+        }
     }
 
     // Playback position in seconds for consumer-side frame selection, in the
@@ -1714,12 +1717,12 @@ struct MediaEngine::Impl {
         stepUsesSoftware.store(false);
         stepStatus = FrameStepStatus::Idle;
         stepDirection = 0;
-        stepped = shownOnStepDecoder = false;
+        stepped = stepNeedsSoftware = false;
     }
 
     void failStepLocked() {
         stepStatus = FrameStepStatus::Failed;
-        stepUsesSoftware.store(shownOnStepDecoder);
+        stepUsesSoftware.store(stepNeedsSoftware);
     }
 
     void finishEmptySeekLocked() {
@@ -1728,6 +1731,15 @@ struct MediaEngine::Impl {
             if (std::isfinite(last)) masterClock.store(last);
             settleDisplayLocked();
         }
+    }
+
+    void failStepResumeLocked() {
+        paused.store(true);
+        eof.store(false);
+        stepped = stepNeedsSoftware = true;
+        stepStatus = FrameStepStatus::ResumeFailed;
+        finishEmptySeekLocked();
+        PIXELVR_LOG_WARN("MediaEngine: could not resume at the stepped picture");
     }
 
     void recordShownLocked(double pts, int64_t ticks) {
@@ -1740,7 +1752,7 @@ struct MediaEngine::Impl {
         recordShownLocked(pts, ticks);
         stepStatus = FrameStepStatus::Stepped;
         stepped = true;
-        shownOnStepDecoder = software;
+        stepNeedsSoftware = software;
     }
 
     void queueSeekLocked(double seconds, int64_t resumeTicks = AV_NOPTS_VALUE) {
@@ -2538,7 +2550,14 @@ void MediaEngine::Impl::decodeLoop() {
     // dropped (-1 = not discarding). The caps bound the frozen wait on a very
     // long GOP at 8K, where the hardware decoder is only about real time.
     double videoDiscardUntil = -1.0;
-    int64_t exactResumeTicks = AV_NOPTS_VALUE;
+    struct {
+        int64_t anchor = AV_NOPTS_VALUE;
+        int backoff = 1;  // seconds to seek before the anchor
+        bool missed = false;
+        uint64_t serial = 0;
+        clock::time_point deadline{};
+    } resume;
+    constexpr int kMaxResumeBackoff = 64;
     // FS3D: the first view of the current pair, waiting for its partner (index -10 = none).
     VideoFrame fsFirst;
     long long fsIdx = -10;
@@ -2615,13 +2634,19 @@ void MediaEngine::Impl::decodeLoop() {
 
         const int64_t ts = videoTimestamp(*frame);
         const double pts = (ts == AV_NOPTS_VALUE) ? 0.0 : ts * av_q2d(timeBase);
+        const long long pairIndex = frameSeq ? frameSequentialIndex(pts, frameSeqStart, frameSeqFps) : -10;
 
         // Ordinary seeks keep their existing discard cap. A resume after a step uses the
         // stepped frame's exact timestamp and runs through the whole preroll if needed.
-        if (exactResumeTicks != AV_NOPTS_VALUE) {
-            if (ts == AV_NOPTS_VALUE || ts < exactResumeTicks) return;
-            exactResumeTicks = AV_NOPTS_VALUE;
-            videoDiscardUntil = -1.0;
+        if (resume.anchor != AV_NOPTS_VALUE) {
+            if (resume.missed || ts == AV_NOPTS_VALUE || ts < resume.anchor ||
+                frame->decode_error_flags || (frame->flags & AV_FRAME_FLAG_CORRUPT)) return;
+            const bool secondEye = frameSeq && fsIdx != -10 && fsFirst.ptsTicks == resume.anchor &&
+                                   pairIndex == fsIdx + 1;
+            if (ts > resume.anchor && !secondEye) {
+                resume.missed = true;
+                return;
+            }
         } else if (videoDiscardUntil >= 0.0) {
             const bool early = ts != AV_NOPTS_VALUE && pts < videoDiscardUntil - halfFrame;
             if (early && discardCount < kMaxDiscardFrames &&
@@ -2698,16 +2723,21 @@ void MediaEngine::Impl::decodeLoop() {
             cpu.ptsTicks = ts;
             if (frameSeq) {
                 // Pair adjacent views into one SBS presentation. A lone second eye after a seek is dropped.
-                const long long idx = frameSequentialIndex(pts, frameSeqStart, frameSeqFps);
-                if (idx % 2 == 0) {
+                if (pairIndex % 2 == 0) {
                     fsFirst = std::move(cpu);
-                    fsIdx = idx;
+                    fsIdx = pairIndex;
                     return;
                 }
-                if (fsIdx != idx - 1 || fsFirst.width != w || fsFirst.height != h) return;
+                if (fsIdx != pairIndex - 1 || fsFirst.width != w || fsFirst.height != h) return;
                 joinFrameSequentialPair(fsFirst, cpu, frameSeqRightFirst);
                 fsIdx = -10;
             }
+        }
+
+        if (resume.anchor != AV_NOPTS_VALUE) {
+            // Conversion and, for FS3D, pairing succeeded before the resume is accepted.
+            resume.anchor = AV_NOPTS_VALUE;
+            videoDiscardUntil = -1.0;
         }
 
         // With audio, the blocking audio writes pace the loop and provide the
@@ -3291,7 +3321,7 @@ void MediaEngine::Impl::decodeLoop() {
     const char* deferredDecoderTrip = nullptr;
     auto handleDecoderTrip = [&](const char* why) {
         // A paused forward step may feed the existing decoder, but never restarts it.
-        if (paused.load()) deferredDecoderTrip = why;
+        if (paused.load() && !stepResumePending()) deferredDecoderTrip = why;
         else tripDecoder(why);
     };
     while (running.load()) {
@@ -3315,6 +3345,23 @@ void MediaEngine::Impl::decodeLoop() {
             if (deferredDecoderTrip && seekTarget.load() < 0.0) tripDecoder(deferredDecoderTrip);
             deferredDecoderTrip = nullptr;
         }
+        if (resume.anchor != AV_NOPTS_VALUE && seekTarget.load() < 0.0) {
+            const bool expired = clock::now() >= resume.deadline;
+            if (resume.missed || eofFlushed || expired || failedIdle) {
+                std::lock_guard<std::mutex> lock(mutex);
+                if (resume.serial == seekSerial && seekTarget.load() < 0.0) {
+                    if (!expired && !failedIdle && resume.backoff < kMaxResumeBackoff) {
+                        resume.backoff *= 2;
+                        PIXELVR_LOG_INFO("MediaEngine: retrying frame-step resume with %d seconds of preroll", resume.backoff);
+                        seekTarget.store(displayPos.load());
+                    } else {
+                        failStepResumeLocked();
+                        resume.anchor = AV_NOPTS_VALUE;
+                        eofFlushed = true;
+                    }
+                }
+            }
+        }
         if (failedIdle) {
             if (seekTarget.load() >= 0.0) {
                 if (hwTrips < kMaxDecoderTrips && clock::now() >= nextDecoderRetry) {
@@ -3331,7 +3378,9 @@ void MediaEngine::Impl::decodeLoop() {
                     std::lock_guard<std::mutex> lock(mutex);
                     masterClock.store(seekTarget.exchange(-1.0));
                     appliedSerial = seekSerial;
-                    if (paused.load() || stepResumePending()) finishEmptySeekLocked();
+                    resume = {};
+                    if (stepResumePending()) failStepResumeLocked();
+                    else if (paused.load()) finishEmptySeekLocked();
                 }
             }
             if (failedIdle) {
@@ -3361,6 +3410,11 @@ void MediaEngine::Impl::decodeLoop() {
                 // later is known to belong to this seek (see settleDisplayLocked).
                 seekTo = seekTarget.exchange(-1.0);
                 appliedSerial = seekSerial;
+                if (resumeTicks == AV_NOPTS_VALUE || resume.serial != seekSerial) {
+                    resume = {};
+                    resume.serial = seekSerial;
+                    resume.deadline = clock::now() + kFrameStepTimeout;
+                }
 #ifdef PIXELVR_HAVE_PULSE
                 if (retired && announced) seekBack = std::move(announced);
 #endif
@@ -3373,23 +3427,34 @@ void MediaEngine::Impl::decodeLoop() {
 #ifdef PIXELVR_HAVE_PULSE
             swapBack(std::move(seekBack));
 #endif
-            const int stream = resumeTicks == AV_NOPTS_VALUE ? -1 : videoStream;
-            // Give an exact resume preroll even if the demuxer indexes a keyframe by DTS.
-            const int64_t ts = stream < 0 ? static_cast<int64_t>(seekTo * AV_TIME_BASE)
-                : av_sat_sub64(resumeTicks, av_rescale_q(1, AVRational{1, 1}, timeBase));
-            // Never land on a keyframe after the target (demuxers with their own
-            // seek2); fall back to the open bound when nothing lies before it.
-            if (avformat_seek_file(format, stream, INT64_MIN, ts, ts, 0) < 0) {
-                avformat_seek_file(format, stream, INT64_MIN, ts, INT64_MAX, 0);
-            }
-            if (resumeTicks != AV_NOPTS_VALUE && hwDecoder()) {
-                // Reserve just before reopening, after any slow I/O. The renderer holds
-                // the stepped picture while this thread waits for the Iris open gap.
-                while (running.load() && seekTarget.load() < 0.0 && !hwOpenGate().tryReserve(steadyNowMs())) {
-                    std::unique_lock<std::mutex> lock(mutex);
-                    queueCv.wait_for(lock, std::chrono::milliseconds(20));
+            resume.anchor = resumeTicks;
+            resume.missed = false;
+            if (resumeTicks == AV_NOPTS_VALUE) {
+                const int64_t ts = static_cast<int64_t>(seekTo * AV_TIME_BASE);
+                if (avformat_seek_file(format, -1, INT64_MIN, ts, ts, 0) < 0) {
+                    avformat_seek_file(format, -1, INT64_MIN, ts, INT64_MAX, 0);
                 }
-                if (!running.load() || seekTarget.load() >= 0.0) continue;
+            } else {
+                // DTS-based indexes can land past the anchor in presentation order.
+                if (clock::now() >= resume.deadline) continue;
+                const int64_t preroll = av_rescale_q(resume.backoff, AVRational{1, 1}, timeBase);
+                const int64_t bound = av_sat_sub64(resumeTicks, preroll);
+                if (avformat_seek_file(format, videoStream, INT64_MIN, bound, resumeTicks, 0) < 0) {
+                    resume.missed = true;
+                    continue;
+                }
+            }
+            if (resumeTicks != AV_NOPTS_VALUE) {
+                if (hwDecoder()) {
+                    // Reserve just before reopening, after any slow I/O. The renderer holds
+                    // the stepped picture while this thread waits for the Iris open gap.
+                    while (running.load() && seekTarget.load() < 0.0 && clock::now() < resume.deadline &&
+                           !hwOpenGate().tryReserve(steadyNowMs())) {
+                        std::unique_lock<std::mutex> lock(mutex);
+                        queueCv.wait_for(lock, std::chrono::milliseconds(20));
+                    }
+                }
+                if (!running.load() || seekTarget.load() >= 0.0 || clock::now() >= resume.deadline) continue;
             }
             const bool reopened = audioOnly || reopenDecoder();  // fresh decoder avoids HW wedge
             if (!reopened) {
@@ -3417,7 +3482,6 @@ void MediaEngine::Impl::decodeLoop() {
             masterClock.store(seekTo);
             playClock.reset();  // the next presented frame re-anchors the clock
             videoDiscardUntil = audioOnly ? -1.0 : seekTo;
-            exactResumeTicks = resumeTicks;
             fsIdx = -10;  // FS3D: a pair never spans a seek
             audioDiscardUntil = seekTo;
 #ifdef PIXELVR_HAVE_PULSE
@@ -3438,7 +3502,7 @@ void MediaEngine::Impl::decodeLoop() {
                 continue;
             }
         }
-        if (seekTarget.load() >= 0.0 && stepResumePending()) {
+        if (seekTarget.load() >= 0.0 && (stepResumePending() || resume.anchor != AV_NOPTS_VALUE)) {
             std::unique_lock<std::mutex> lock(mutex);
             queueCv.wait_for(lock, std::chrono::milliseconds(10));
             continue;  // the stepped picture stays up through the ordinary seek throttle
@@ -3461,7 +3525,7 @@ void MediaEngine::Impl::decodeLoop() {
             std::unique_lock<std::mutex> lock(mutex);
             const bool canDecode = !eofFlushed && !hwFallbackPending && !deferredDecoderTrip;
             if (!canDecode) {
-                finishEmptySeekLocked();
+                if (!stepResumePending()) finishEmptySeekLocked();
                 if (takingMainStepLocked() && swQueue.empty() && drmQueue.empty()) failStepLocked();
             }
             if (seekTarget.load() >= 0.0 || !canDecode || !needsPausedVideoLocked()) {
@@ -3616,13 +3680,7 @@ void MediaEngine::Impl::decodeLoop() {
             }
 #endif
             eofFlushed = true;
-            if (!audioOnly) {
-                if (stepResumePending()) {
-                    std::lock_guard<std::mutex> lock(mutex);
-                    finishEmptySeekLocked();
-                }
-                eof.store(true);
-            }
+            if (!audioOnly && resume.anchor == AV_NOPTS_VALUE) eof.store(true);
             // Stay alive so a seek can resume instead of ending the thread.
             continue;
         }
@@ -5015,7 +5073,7 @@ bool MediaEngine::requestFrameStep(int direction) {
         impl_->failStepLocked();
         return false;
     }
-    const bool software = direction < 0 || impl_->shownOnStepDecoder;
+    const bool software = direction < 0 || impl_->stepNeedsSoftware;
     impl_->stepStatus = FrameStepStatus::Busy;
     impl_->stepDeadline = std::chrono::steady_clock::now() + kFrameStepTimeout;
     if (software) {
@@ -5409,7 +5467,7 @@ bool MediaEngine::latestFrame(VideoFrame& out) {
         clock = q.front().pts;
         impl_->clockWaitCount.fetch_add(1, std::memory_order_relaxed);
     }
-    const std::size_t due = paused ? 0 : selectDueIndex(
+    const std::size_t due = paused || (!impl_->primed && impl_->stepResumePending()) ? 0 : selectDueIndex(
         clock, impl_->primed,
         [&](std::size_t i) { return q[i].pts; }, q.size());
     if (due == static_cast<std::size_t>(-1)) {
@@ -5478,7 +5536,7 @@ bool MediaEngine::latestDrmFrame(DrmVideoFrame& out) {
         clock = q.front().pts;
         impl_->clockWaitCount.fetch_add(1, std::memory_order_relaxed);
     }
-    const std::size_t due = paused ? 0 : selectDueIndex(
+    const std::size_t due = paused || (!impl_->primed && impl_->stepResumePending()) ? 0 : selectDueIndex(
         clock, impl_->primed,
         [&](std::size_t i) { return q[i].pts; }, q.size());
     if (due == static_cast<std::size_t>(-1)) {

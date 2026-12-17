@@ -114,7 +114,8 @@ struct Consumer {
         const auto until = Clock::now() + 25s;
         while (Clock::now() < until) {
             if (poll(media) && (!seek || !media.seekPending())) return true;
-            if (!seek && media.frameStepState().status == Status::Failed) return false;
+            const auto status = media.frameStepState().status;
+            if (status == Status::ResumeFailed || (!seek && status == Status::Failed)) return false;
             std::this_thread::sleep_for(1ms);
         }
         return false;
@@ -201,16 +202,22 @@ bool run(const char* path, double at, int n, bool pairs, bool edges) {
     if (!check(held(media, consumer, 70ms) && audioSamples.load() == pausedSamples,
                "picture or audio advanced without a step")) return false;
 
+    const auto playAt = [&](int64_t stamp) {
+        media.setPaused(false);
+        if (!check(media.seekPending() && consumer.wait(media) && !media.seekPending(),
+                   "Play did not complete its seek on the first presented frame")) return false;
+        std::cout << "Play at " << consumer.stamp << " ticks, expected " << stamp << '\n';
+        media.setPaused(true);
+        return check(consumer.stamp == stamp, "Play did not resume at the stepped frame");
+    };
+
     // Play supersedes a busy request and rejoins at the last frame actually shown.
     const auto resume = std::prev(anchor);
     std::vector<double> transition;
     if (!step(-1, *resume, transition) || !check(media.stepBackward(), "could not start a step before Play")) {
         return false;
     }
-    media.setPaused(false);
-    if (!check(media.seekPending() && consumer.wait(media, true), "Play did not complete its seek") ||
-        !check(consumer.stamp == *resume, "Play did not resume at the stepped frame")) return false;
-    media.setPaused(true);
+    if (!playAt(*resume)) return false;
     std::vector<double> mainForward;
     expected = resume;
     for (int i = 0; i < n && std::next(expected) != reference.stamps.end(); ++i) {
@@ -220,7 +227,7 @@ bool run(const char* path, double at, int n, bool pairs, bool edges) {
 
     // An ordinary seek supersedes a busy backward step and stays paused.
     if (!check(media.stepBackward(), "could not start the cancellation check")) return false;
-    media.seek(*anchor * reference.tick);
+    media.seek(at);
     if (!check(consumer.wait(media, true) && consumer.stamp == *anchor &&
                media.frameStepState().status == Status::Idle && held(media, consumer, 70ms),
                "a cancelled step replaced the paused seek's picture")) return false;
@@ -233,6 +240,8 @@ bool run(const char* path, double at, int n, bool pairs, bool edges) {
                 !check(request(direction), "boundary step was not accepted") ||
                 !check(!consumer.wait(media) && media.frameStepState().status == Status::Failed && consumer.stamp == edge,
                        "boundary step did not fail cleanly")) return false;
+            if (direction < 0 && (!step(1, reference.stamps[1], transition) ||
+                                  !step(-1, edge, transition) || !playAt(edge))) return false;
         }
         // When the container ends beyond the last timestamp and the seek tolerance,
         // a paused seek to that endpoint must settle while holding the old picture.

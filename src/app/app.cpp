@@ -11593,6 +11593,7 @@ int App::run() {
                     if (step.available) {
                         busy = step.status == MediaEngine::FrameStepStatus::Busy;
                         const char* suffix = busy ? " ..." :
+                            step.status == MediaEngine::FrameStepStatus::ResumeFailed ? " - can't resume" :
                             step.status == MediaEngine::FrameStepStatus::Failed ? " - can't step" : "";
                         const char* direction = step.direction < 0 ? " (-1)" : step.direction > 0 ? " (+1)" : "";
                         char label[80];

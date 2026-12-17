@@ -11,7 +11,8 @@ opt-in and use the dock's existing point-and-click input.
 - **Forward from playback** takes the next queued presentation without consulting
   the frozen clock. If the queue is empty, the normal decoder feeds it while
   audio remains paused. In frame-sequential 3D (FS3D), a complete left/right pair
-  is one presentation.
+  is one presentation. Both step directions move between distinct timestamps
+  when the source has repeated PTS values.
 - **Backward** opens a second demuxer and software decoder for the selected video
   stream. It seeks with an upper bound before the displayed timestamp and decodes
   forward, keeping the latest complete presentation strictly before the anchor in
@@ -21,11 +22,15 @@ opt-in and use the dock's existing point-and-click input.
 - **Forward after backward** first uses the anchor already decoded during the
   backward scan. Further forward steps continue on that same software decoder.
   The worker keeps one lookahead presentation and the codec's reference buffers.
-- **Play after a step** cancels any in-flight work and seeks once from the last
-  stepped picture to rejoin normal video and audio. A hardware reopen on this
-  path respects the 1,500 ms Iris gap. An explicit seek or source change also
-  cancels the software work. A regular paused seek primes one picture if it can
-  and keeps the existing picture visible while it waits.
+- **Play after a step** cancels any in-flight work and seeks to the exact
+  timestamp of the last stepped presentation. If the demuxer lands too late,
+  the playback decoder retries with earlier seek bounds, up to 64 seconds before
+  the anchor and within the 20-second scan deadline. Audio waits until the
+  matching presentation is shown. If the timestamp cannot be recovered, the
+  player stays paused on the stepped picture and the readout says **can't resume**.
+  Each hardware reopen on this path respects the 1,500 ms Iris gap. An explicit
+  seek or source change also cancels the software work. A regular paused seek
+  primes one picture if it can and keeps the existing picture visible while it waits.
 
 The step scan has a 20-second deadline and tries seek bounds up to 64 seconds
 before the anchor. It can decode beyond the ordinary seek's 3-second/600-frame
@@ -42,12 +47,13 @@ and storage speed.
 
 Run `tools/pool/setup.sh` and `tools/pool/build.sh`. The latter builds
 `build-pool/bin/frame_step_test` with `PIXELVR_BUILD_TOOLS=ON`. The tool pauses and
-seeks through `MediaEngine`, checks N backward and N forward steps against a
-separate linear decode in native timestamp ticks, and prints latency for every
+seeks through `MediaEngine`, checks N backward and N forward steps against the
+distinct presentation timestamps from a separate linear decode, and prints latency for every
 step. It also checks repeat presses, cancellation, Play from a stepped picture,
 forward steps on the playback decoder and paused audio. Use `--edges` to check
-failure at both boundaries and picture retention when a paused seek reaches an
-endpoint beyond the last timestamp. `--fs3d` treats each pair as one presentation.
+failure at both boundaries, exact Play from the first presentation, and picture
+retention when a paused seek reaches an endpoint beyond the last timestamp.
+`--fs3d` treats each pair as one presentation.
 
 Generate fixtures outside the checkout with the FFmpeg CLI.
 
@@ -68,6 +74,12 @@ ffmpeg -v error -f lavfi -i testsrc2=size=640x360:rate=48 -frames:v 289 \
   -c:v libx264 -preset ultrafast -crf 28 -g 97 -bf 3 -sc_threshold 0 -threads 2 "$fixtures/pairs.mp4"
 ffmpeg -v error -f lavfi -i testsrc2=size=640x360:rate=30 -t 24 \
   -c:v libx264 -preset ultrafast -crf 28 -g 660 -bf 3 -sc_threshold 0 -threads 2 "$fixtures/long-660.mp4"
+ffmpeg -v error -f lavfi -i testsrc2=size=480x272:rate=30 \
+  -f lavfi -i sine=sample_rate=48000 -t 10 \
+  -c:v libx264 -preset ultrafast -crf 28 -g 90 -bf 3 -sc_threshold 0 -threads 2 \
+  -c:a aac -f mpegts "$fixtures/b-frames.ts"
+ffmpeg -v error -f lavfi -i testsrc2=size=320x180:rate=30 -frames:v 150 \
+  -vf 'setpts=2*floor(N/2)' -fps_mode passthrough -c:v ffv1 "$fixtures/repeated-pts.mkv"
 
 export PIXELVR_FORCE_SW=1
 build-pool/bin/frame_step_test "$fixtures/h264-1080.mp4" 8 8 --edges
@@ -75,12 +87,16 @@ build-pool/bin/frame_step_test "$fixtures/hevc-4k.mp4" 6 8 --edges
 build-pool/bin/frame_step_test "$fixtures/vfr.mkv" 3.64 8 --edges
 build-pool/bin/frame_step_test "$fixtures/pairs.mp4" 4.05 8 --fs3d --edges
 build-pool/bin/frame_step_test "$fixtures/long-660.mp4" 22 4 --edges
+build-pool/bin/frame_step_test "$fixtures/b-frames.ts" 2.8 4
+build-pool/bin/frame_step_test "$fixtures/repeated-pts.mkv" 2 4 --edges
 ```
 
 The Debian pool VM used four x86-64 Xeon vCPUs and FFmpeg 7.1.6. All five
 fixtures passed, for 72 round-trip timestamp checks. The latency runs used
 eight steps per direction at the next keyframe, 8 s for H.264 and 6 s for
 HEVC. Timings end when the engine returns the presentation, before GPU upload.
+The MPEG-TS regression checks Play from 4.433 s, one picture before a keyframe.
+The Matroska regression has 75 distinct timestamps shared by 150 decoded frames.
 
 | Software fixture | Backward median (min–max), ms | Forward on software step decoder, ms | Forward on playback decoder, ms |
 | --- | ---: | ---: | ---: |
