@@ -9004,8 +9004,16 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
             }
             // The time readout is clickable: it lights up like a button under the laser.
             if (pointerOnTimeToggle_ && transportDuration_ > 0.0) {
-                drawGlow(vpPanel, 0.70f, kBarY + 0.150f, 0.115f, tok::kCtlM, tok::kGlowSpread, hoverGlow);
-                drawBox(vpPanel, 0.70f, kBarY + 0.150f, 0.115f, tok::kCtlM, btnBgHover, tok::kRadiusPill,
+                // Centred on the readout as drawn below (left-aligned at the track end + 0.026), so the
+                // highlight sits around the text whatever its length.
+                const std::string shown = timeShowRemaining_
+                    ? "-" + format_time(transportDuration_ - transportElapsed_)
+                    : format_time(transportDuration_);
+                const float textW = std::min(measureString(scTitle, shown), 0.25f);
+                const float pillHw = 0.5f * textW + 0.030f;
+                const float pillCx = trackHalfW + 0.026f + 0.5f * textW;
+                drawGlow(vpPanel, pillCx, kBarY + 0.150f, pillHw, tok::kCtlM, tok::kGlowSpread, hoverGlow);
+                drawBox(vpPanel, pillCx, kBarY + 0.150f, pillHw, tok::kCtlM, btnBgHover, tok::kRadiusPill,
                         tok::kBorderStrong, btnBorderHover);
             }
         }
