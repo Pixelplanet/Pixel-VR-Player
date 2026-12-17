@@ -102,6 +102,13 @@ struct DrmVideoFrame {
     std::shared_ptr<void> keepAlive;
 };
 
+// Gapless music (docs/MUSIC_PLAYER.md, stage 4): how MediaEngine::prepareNext opens the next track.
+struct NextTrackOptions {
+    double maxDurationSec = 0.0;  // > 0: a track this long (or of unknown length) is Declined
+    // Runs on the engine's worker thread (PlaybackMemory::fingerprintOf), never on the caller's.
+    std::function<std::string(const std::string&)> fingerprint;
+};
+
 // Opens a media file and decodes its video stream on a background thread,
 // publishing the most recent frame for the renderer to sample.
 //
@@ -280,6 +287,33 @@ public:
     void setPreferredVideoStream(int containerIndex);
     void setPreferredAudioStream(int containerIndex);
     void setPreferredAudioLanguage(const std::string& isoLang);
+
+    // --- Gapless music (audio files only; docs/MUSIC_PLAYER.md, stage 4) -------------------------
+    // The next track is opened on the engine's own worker thread while this one plays. At this
+    // track's real end the decode thread continues with it on the same audio output (no new
+    // PulseAudio stream, no prebuffer gap, no dropped tail); eof() is then never set.
+    // prepareNext: non-blocking (it only hands a job to the worker); false = refused (not an audio
+    // file playing, a vault / private path, http(s), or a change already committed). A second call
+    // replaces the first. cancelNext: non-blocking; once the change is Committed it asks the decode
+    // thread to undo it, which happens while some of the old track's sound is still queued (state
+    // None afterwards), else the change goes ahead and takeTrackChange follows.
+    enum class NextState { None, Preparing, Ready, Failed, Declined, Committed };
+    bool prepareNext(const std::string& path, const NextTrackOptions& opts);
+    void cancelNext();
+    NextState nextState(std::string* path = nullptr) const;
+    // Frame thread: true once per change, after the next track's first sample was heard. It swaps
+    // in the new track's tags, duration, chapters, track list and cover card (a few moves), so
+    // audioTags() / duration() follow from then on.
+    struct TrackChange {
+        std::string path;
+        std::string fingerprint;
+    };
+    bool takeTrackChange(TrackChange& out);
+#ifdef PIXELVR_HAVE_PULSE
+    // Tests: the sound goes to `sink` (interleaved S16 stereo, 48 kHz) instead of PulseAudio, still
+    // in real time. Set before open(); applies to every open() after it.
+    void setAudioSinkForTest(std::function<void(const int16_t*, size_t frames)> sink);
+#endif
 
 private:
     struct Impl;

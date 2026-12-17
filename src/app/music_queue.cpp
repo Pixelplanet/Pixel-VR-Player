@@ -5,6 +5,7 @@
 #include "media/cover_art.hpp"
 #include "net/remote_fs.hpp"
 #include "net/smb_credentials.hpp"
+#include "util/media_files.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -452,6 +453,21 @@ int MusicQueue::next(bool finished) const {
     return state_->repeat == Repeat::Off ? -1 : state_->order.front();
 }
 
+int MusicQueue::findAfterCurrent(const std::string& path) const {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    const int n = static_cast<int>(state_->order.size());
+    if (n == 0 || path.empty()) return -1;
+    const auto it = std::find(state_->order.begin(), state_->order.end(), state_->current);
+    const int pos = it != state_->order.end() ? static_cast<int>(it - state_->order.begin()) : -1;
+    for (int k = 1; k <= n; ++k) {
+        const int idx = state_->order[static_cast<size_t>((pos + k + n) % n)];
+        if (idx >= 0 && idx < static_cast<int>(state_->tracks.size()) && state_->tracks[static_cast<size_t>(idx)].path == path) {
+            return idx;
+        }
+    }
+    return -1;
+}
+
 int MusicQueue::previous() const {
     std::lock_guard<std::mutex> lock(state_->mutex);
     if (state_->tracks.empty() || state_->current < 0) return -1;
@@ -497,6 +513,48 @@ void MusicQueue::Shared::rebuildOrderLocked() {
     std::shuffle(order.begin(), order.end(), rng);
     const auto it = std::find(order.begin(), order.end(), current);
     if (it != order.end()) std::iter_swap(order.begin(), it);
+}
+
+bool gaplessPathOk(const std::string& path) {
+    if (path.empty() || !isAudioFile(path)) return false;
+    if (path[0] == '/') return true;
+    for (const char* scheme : {"smb://", "sftp://", "dav://", "davs://"}) {
+        if (path.rfind(scheme, 0) == 0) return true;
+    }
+    return false;
+}
+
+bool gaplessEligible(const GaplessConditions& c, const std::string& nextPath) {
+    return c.screenReady && !c.networkPaused && !c.deferredLoad && !c.bench && c.duration > 0.0 &&
+           c.duration < kGaplessMaxTrackSec && !c.currentPrivate && !c.nextPrivate && !c.nextLoginBlocked &&
+           !c.nextUnfinished && gaplessPathOk(nextPath);
+}
+
+GaplessArmPlan planGaplessArm(const GaplessArmInput& in) {
+    using A = GaplessArmPlan::Action;
+    const bool armed = !in.armedPath.empty();
+    const bool samePath = armed && in.armedPath == in.nextPath;
+    if (in.committed) {
+        // The engine switched already (not heard yet): keep it while it is still what comes next,
+        // else undo it (cancelNext un-commits while none of it was played).
+        if (in.eligible && in.nextIndex >= 0 && samePath) return {A::Keep, in.nextIndex};
+        return {A::Cancel, -1};
+    }
+    if (!in.eligible || in.nextIndex < 0 || in.nextPath.empty()) {
+        return armed ? GaplessArmPlan{A::Cancel, -1} : GaplessArmPlan{A::None, -1};
+    }
+    const double left = in.duration - in.position;
+    const bool inWindow = in.duration > 0.0 && left <= kGaplessLeadSec;
+    if (!inWindow) {
+        // A seek back out of the window keeps the arm for a while (a small step back), not for the
+        // rest of a long track: a prepared share track holds a read-ahead and a netplay stream.
+        const bool farOut = in.duration > 0.0 && left > kGaplessKeepOutsideSec;
+        return (armed && (!samePath || farOut)) ? GaplessArmPlan{A::Cancel, -1} : GaplessArmPlan{A::None, -1};
+    }
+    // (Failed / Declined stay as they are: the normal open at the end says why.)
+    if (samePath && in.engineHasArmed) return {A::Keep, in.nextIndex};
+    if (in.sinceLastPrepareSec < kGaplessMinPrepareGapSec) return {A::None, -1};
+    return {A::Prepare, in.nextIndex};
 }
 
 }  // namespace pixelvr

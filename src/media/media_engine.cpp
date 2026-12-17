@@ -1067,6 +1067,83 @@ int64_t remote_seek(void* opaque, int64_t offset, int whence) {
     return static_cast<ReadAhead*>(opaque)->seek(offset, whence);
 }
 
+// Gapless music: the next track of a queue, opened on the engine's worker thread while the current
+// one plays (MediaEngine::prepareNext). At the current track's end the decode thread takes its
+// FFmpeg objects over (they are nulled here); what it held of the old track comes back in one of
+// these ("retired") and is freed on the worker once the app took the change (takeTrackChange).
+struct AudioSource {
+    std::string path;
+    AVFormatContext* format = nullptr;
+    AVIOContext* avio = nullptr;
+    std::unique_ptr<ReadAhead> reader = std::make_unique<ReadAhead>();  // (stable: abort() may come any time)
+    bool network = false;
+    int stream = -1;
+    AVCodecContext* codec = nullptr;
+    AVRational tb{1, 1};
+    double duration = 0.0;
+    double formatStart = 0.0;
+    AudioTags tags;
+    VideoFrame card;
+    std::string codecName;
+    ChapterList chapters;
+    std::vector<MediaEngine::StreamInfo> audioStreamList;
+    std::string fingerprint;
+    std::atomic<bool> abort{false};
+    // What the format's interrupt callback reads. FFmpeg copies the callback (with this pointer) into
+    // the file's own I/O context when it opens a local file, and keeps calling that copy on every read,
+    // so the flag lives as long as the format does: it moves with the format to the decode thread and
+    // back (MediaEngine::Impl::formatIoAbort), never with this source.
+    std::shared_ptr<std::atomic<bool>> ioAbort = std::make_shared<std::atomic<bool>>(false);
+    std::atomic<MediaEngine::NextState> state{MediaEngine::NextState::Preparing};
+    uint32_t serial = 0;    // the track number its sound is queued under (decode thread)
+    bool audible = false;   // its first sample was played (MediaEngine::Impl::mutex)
+    bool consumed = false;  // takeTrackChange took it (MediaEngine::Impl::mutex)
+
+    ~AudioSource() { release(); }
+    void stop() {
+        abort.store(true);
+        if (ioAbort) ioAbort->store(true);  // (null once the decode thread plays this source's format)
+        if (reader) reader->abort();
+    }
+    void release() {
+        if (codec != nullptr) avcodec_free_context(&codec);
+        if (format != nullptr) avformat_close_input(&format);
+        if (avio != nullptr) {
+            av_freep(&avio->buffer);
+            avio_context_free(&avio);
+        }
+        if (reader) reader->shutdown();  // (after the format context that read through it)
+    }
+};
+
+int audioSourceInterrupt(void* opaque) {
+    return static_cast<std::atomic<bool>*>(opaque)->load(std::memory_order_relaxed) ? 1 : 0;
+}
+
+// One thread per engine (started on first use) for opening next tracks and freeing sources. It owns
+// nothing of the engine, so the engine never waits for it: a job stuck in a network library finishes
+// on its own after the engine is gone.
+struct NextWorker {
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::deque<std::function<void()>> jobs;
+    bool quit = false;
+
+    static void run(std::shared_ptr<NextWorker> self) {
+        for (;;) {
+            std::function<void()> job;
+            {
+                std::unique_lock<std::mutex> lk(self->mutex);
+                self->cv.wait(lk, [&] { return self->quit || !self->jobs.empty(); });
+                if (self->jobs.empty()) return;  // (quit, and every job done)
+                job = std::move(self->jobs.front());
+                self->jobs.pop_front();
+            }
+            job();
+        }
+    }
+};
+
 }  // namespace
 
 // Playback clock in the VIDEO PTS timeline. It starts when the first frame is
@@ -1234,7 +1311,14 @@ struct MediaEngine::Impl {
     std::vector<uint8_t> uvPad;  // (decode thread) an odd-sized frame's padded NV12 chroma plane
     AVIOContext* avio = nullptr;
     std::unique_ptr<VaultAvio> vaultIo;  // encrypted vault file (decrypting reader)
-    ReadAhead remoteReader;
+    // The playing file's read-ahead (network shares). A gapless track change swaps the object (the
+    // decode thread, under readerMutex), so other threads reach it only under that lock.
+    std::unique_ptr<ReadAhead> remoteReader = std::make_unique<ReadAhead>();
+    std::mutex readerMutex;
+    void abortReader() {
+        std::lock_guard<std::mutex> lk(readerMutex);
+        remoteReader->abort();
+    }
     std::atomic<bool> networkSource{false};  // a network file is open (netplay: playing = reading packets)
     int videoStream = -1;
     int width = 0;
@@ -1396,6 +1480,7 @@ struct MediaEngine::Impl {
         std::vector<uint8_t> pcm;
         double pts = -1.0;
         double duration = 0.0;
+        uint32_t track = 0;  // trackSerial when it was decoded (a gapless change starts a new number)
     };
     std::mutex audioMutex;
     std::condition_variable audioCv;
@@ -1458,7 +1543,77 @@ struct MediaEngine::Impl {
     VideoFrame card;
     bool cardPending = false;  // guarded by mutex
 
-    ~Impl() { teardown(); }
+    // --- Gapless music (prepareNext) ---
+    std::mutex nextMutex;
+    std::shared_ptr<AudioSource> next;       // nextMutex: being prepared / ready / committed
+    std::mutex workerMutex;
+    std::shared_ptr<NextWorker> worker;      // workerMutex; started on first use
+    void postJob(std::function<void()> job) {
+        std::shared_ptr<NextWorker> w;
+        {
+            std::lock_guard<std::mutex> lk(workerMutex);
+            if (!worker) {
+                worker = std::make_shared<NextWorker>();
+                std::thread(&NextWorker::run, worker).detach();
+            }
+            w = worker;
+        }
+        {
+            std::lock_guard<std::mutex> lk(w->mutex);
+            w->jobs.push_back(std::move(job));
+        }
+        w->cv.notify_one();
+    }
+    // Frees a source on the worker (never on the frame thread: closing a network file joins threads).
+    void dispose(std::shared_ptr<AudioSource> src) {
+        if (!src) return;
+        src->stop();
+        postJob([src = std::move(src)]() mutable { src.reset(); });
+    }
+    // The old track after a change, until the new one is heard (a seek before that goes back to it).
+    std::shared_ptr<AudioSource> retired;    // decode thread
+    // The interrupt flag a gapless source's format was opened with (AudioSource::ioAbort): kept while
+    // the decode thread plays that format, freed after it (null for a format open() made).
+    std::shared_ptr<std::atomic<bool>> formatIoAbort;
+    std::atomic<bool> uncommitReq{false};  // cancelNext of a committed change (decode thread undoes it)
+    static constexpr double kAudioAheadSec = 1.5;  // audio files: decoded sound queued ahead of playback
+    std::shared_ptr<AudioSource> announced;  // the change on its way to the app (mutex)
+    std::atomic<uint32_t> trackSerial{0};    // written by the decode thread
+    double srcDuration = 0.0;                // the decoded file's length (decode thread; `duration` is the app's)
+#ifdef PIXELVR_HAVE_PULSE
+    std::function<void(const int16_t*, size_t)> testSink;  // setAudioSinkForTest
+#endif
+    static int engineInterrupt(void* opaque) {
+        return static_cast<MediaEngine::Impl*>(opaque)->openAborted.load(std::memory_order_relaxed) ? 1 : 0;
+    }
+
+    ~Impl() {
+        teardown();
+        dropGapless();
+        std::lock_guard<std::mutex> lk(workerMutex);
+        if (worker) {
+            {
+                std::lock_guard<std::mutex> wl(worker->mutex);
+                worker->quit = true;  // (it finishes the jobs it has, then ends)
+            }
+            worker->cv.notify_all();
+        }
+    }
+    // Cancels and frees every gapless source (the decode thread is not running).
+    void dropGapless() {
+        std::shared_ptr<AudioSource> n, a;
+        {
+            std::lock_guard<std::mutex> lk(nextMutex);
+            n = std::move(next);
+        }
+        {
+            std::lock_guard<std::mutex> lk(mutex);
+            a = std::move(announced);
+        }
+        if (n && n != a) dispose(std::move(n));
+        if (a) dispose(std::move(a));
+        if (retired) dispose(std::move(retired));
+    }
 
     void teardown() {
 #ifdef PIXELVR_HAVE_PULSE
@@ -1493,12 +1648,13 @@ struct MediaEngine::Impl {
         if (format) {
             avformat_close_input(&format);
         }
+        formatIoAbort.reset();  // (after the format whose file I/O read it)
         if (avio != nullptr) {
             av_freep(&avio->buffer);
             avio_context_free(&avio);
         }
         vaultIo.reset();  // after the format context that read through it
-        remoteReader.shutdown();
+        remoteReader->shutdown();
         networkSource.store(false);
         clearQueues();
         maxQueue = kMaxQueue;
@@ -2302,7 +2458,7 @@ void MediaEngine::Impl::decodeLoop() {
     int midReadErrors = 0;
     int64_t endProbeSize = -1;  // the size at the first clean end at the last byte (did it grow since?)
     double lastPacketPts = -1.0;  // the newest packet time read, in seconds from the file's start
-    const double formatStart = (format != nullptr && format->start_time != AV_NOPTS_VALUE)
+    double formatStart = (format != nullptr && format->start_time != AV_NOPTS_VALUE)
                                    ? static_cast<double>(format->start_time) / AV_TIME_BASE
                                    : 0.0;
     bool failedIdle = false;                // given up on the decoder: read nothing until a retry
@@ -2583,6 +2739,72 @@ void MediaEngine::Impl::decodeLoop() {
     };
 
 #ifdef PIXELVR_HAVE_PULSE
+    double lastPushedEnd = -1.0;  // where the newest queued chunk ends (its track's time)
+    // AAC in MP4 / M4A: the encoder's padding after the last real sample decodes as up to a frame or
+    // two of silence that FFmpeg leaves in (a gap between gapless album tracks). The stream's length
+    // from its edit list says where the music ends; what lies after it is dropped, at most
+    // kMaxEndTrim samples per file (a wrong length cannot cut more than that), and only when that
+    // length ends within the file's last few packets (endChecked): a stream length shorter than the
+    // file's real sound would otherwise cut a piece out of the middle.
+    double audioEndPts = -1.0;
+    int endTrimmed = 0;
+    int endChecked = 0;  // 0 = not yet, 1 = the length ends in the last packets, -1 = it does not
+    constexpr int kMaxEndTrim = 4096;
+    constexpr int kEndTailPackets = 4;
+    auto audioEndInTail = [&]() -> bool {
+        if (endChecked == 0) {
+            // (Asked at the first chunk past the length: the demuxer's index covers what it read by then.)
+            AVStream* st = format->streams[audioStream];
+            const int n = avformat_index_get_entries_count(st);
+            const AVIndexEntry* e = n > kEndTailPackets ? avformat_index_get_entry(st, n - kEndTailPackets) : nullptr;
+            endChecked = (e == nullptr || static_cast<double>(e->timestamp) * av_q2d(st->time_base) <= audioEndPts) ? 1 : -1;
+            if (endChecked < 0) PIXELVR_LOG_INFO("MediaEngine: AAC stream length ends before the file's last packets; not trimmed");
+        }
+        return endChecked > 0;
+    };
+    auto findAudioEnd = [&] {
+        audioEndPts = -1.0;
+        endTrimmed = 0;
+        endChecked = 0;
+        if (!audioOnly || format == nullptr || audioCodec == nullptr || audioStream < 0 ||
+            audioCodec->codec_id != AV_CODEC_ID_AAC || format->iformat == nullptr ||
+            (std::strstr(format->iformat->name, "mp4") == nullptr && std::strstr(format->iformat->name, "mov") == nullptr)) {
+            return;
+        }
+        const AVStream* st = format->streams[audioStream];
+        if (st->duration == AV_NOPTS_VALUE || st->duration <= 0) return;
+        const int64_t start = st->start_time != AV_NOPTS_VALUE ? st->start_time : 0;
+        audioEndPts = static_cast<double>(start + st->duration) * av_q2d(st->time_base);
+    };
+    findAudioEnd();
+    auto queueChunk = [&](std::vector<uint8_t>&& pcm, double pts, double dur) {
+        if (audioOnly) {
+            // No video to pace the loop: hold decoding ~1.5 s ahead of playback, by time (64 chunks
+            // of FLAC's 4096-sample frames would be ~6 s, and a gapless change is committed that far
+            // ahead of being heard: the window in which a queue edit can no longer undo it).
+            for (;;) {
+                {
+                    std::lock_guard<std::mutex> lk(audioMutex);
+                    double queued = 0.0;
+                    for (const AudioChunk& c : audioQueue) queued += c.duration;
+                    if (audioQueue.size() < 64 && queued < kAudioAheadSec) break;
+                }
+                if (uncommitReq.load()) break;  // (handled at the top of the loop: this chunk may go)
+                if (!running.load() || seekTarget.load() >= 0.0) return;
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+        }
+        if (pts >= 0.0) lastPushedEnd = pts + dur;
+        {
+            std::lock_guard<std::mutex> lk(audioMutex);
+            // Keep up to ~5s of decoded audio in RAM; never block the video decode loop.
+            while (audioQueue.size() >= 250) {
+                audioQueue.pop_front();
+            }
+            audioQueue.push_back(AudioChunk{std::move(pcm), pts, dur, trackSerial.load(std::memory_order_relaxed)});
+        }
+        audioCv.notify_one();
+    };
     auto process_audio = [&]() {
         // The decoder's real output can differ from the stream header swr was set up from
         // (DTS-HD / TrueHD core vs. full layout after a seek, mid-stream changes). Feeding
@@ -2640,7 +2862,7 @@ void MediaEngine::Impl::decodeLoop() {
         if (seekTarget.load() >= 0.0) {
             return;
         }
-        if (!pa) {
+        if (!pa && !testSink) {
             return;
         }
 
@@ -2669,27 +2891,36 @@ void MediaEngine::Impl::decodeLoop() {
             }
             audioDiscardUntil = -1.0;
         }
+        if (audioEndPts > 0.0 && pts >= 0.0 && endTrimmed < kMaxEndTrim &&
+            pts + dur > audioEndPts + 0.5 / kOutSampleRate && audioEndInTail()) {
+            const std::size_t frames = pcm.size() / (kOutChannels * 2);
+            const auto keep = static_cast<std::size_t>(
+                std::clamp(std::lround((audioEndPts - pts) * kOutSampleRate), 0L, static_cast<long>(frames)));
+            endTrimmed += static_cast<int>(frames - keep);
+            if (keep == 0) return;
+            pcm.resize(keep * kOutChannels * 2);
+            dur = static_cast<double>(keep) / kOutSampleRate;
+        }
 
-        if (audioOnly) {
-            // No video to pace the loop: hold decoding ~1.5 s ahead of playback.
-            for (;;) {
-                {
-                    std::lock_guard<std::mutex> lk(audioMutex);
-                    if (audioQueue.size() < 64) break;
+        queueChunk(std::move(pcm), pts, dur);
+    };
+    // The resampler's last samples (its filter delay), at a track's end: a chunk of its own.
+    // Afterwards the resampler is set up again for whatever comes next.
+    auto flushSwrTail = [&]() {
+        if (swr == nullptr) return;
+        if (seekTarget.load() < 0.0 && (pa != nullptr || testSink)) {
+            const int n = swr_get_out_samples(swr, 0);
+            if (n > 0) {
+                std::vector<uint8_t> pcm(static_cast<std::size_t>(n) * kOutChannels * 2);
+                uint8_t* out[1] = {pcm.data()};
+                const int got = swr_convert(swr, out, n, nullptr, 0);
+                if (got > 0) {
+                    pcm.resize(static_cast<std::size_t>(got) * kOutChannels * 2);
+                    queueChunk(std::move(pcm), lastPushedEnd, static_cast<double>(got) / kOutSampleRate);
                 }
-                if (!running.load() || seekTarget.load() >= 0.0) return;
-                std::this_thread::sleep_for(std::chrono::milliseconds(10));
             }
         }
-        {
-            std::lock_guard<std::mutex> lk(audioMutex);
-            // Keep up to ~5s of decoded audio in RAM; never block the video decode loop.
-            while (audioQueue.size() >= 250) {
-                audioQueue.pop_front();
-            }
-            audioQueue.push_back(AudioChunk{std::move(pcm), pts, dur});
-        }
-        audioCv.notify_one();
+        swrInFormat = -1;  // (process_audio builds a fresh one for the next frame)
     };
 #endif
 
@@ -2897,7 +3128,176 @@ void MediaEngine::Impl::decodeLoop() {
     constexpr int kMaxPacketsInFlight = 64;
     bool ptsSeen = false;  // a packet with a time was read since the start or the last seek
 
+#ifdef PIXELVR_HAVE_PULSE
+    // What this thread plays from, moved between the engine and a gapless source (both ways).
+    auto takeCurrentInto = [&](AudioSource& dst) {
+        dst.format = format;
+        dst.avio = avio;
+        dst.codec = audioCodec;
+        dst.stream = audioStream;
+        dst.tb = audioTimeBase;
+        dst.network = networkSource.load();
+        dst.duration = srcDuration;
+        dst.formatStart = formatStart;
+        dst.ioAbort = std::move(formatIoAbort);  // (travels with the format)
+        format = nullptr;
+        avio = nullptr;
+        audioCodec = nullptr;
+    };
+    auto installFrom = [&](AudioSource& src) {
+        {
+            // (abort() from other threads reaches whichever reader is current)
+            std::lock_guard<std::mutex> lk(readerMutex);
+            std::swap(remoteReader, src.reader);
+        }
+        format = src.format;
+        avio = src.avio;
+        audioCodec = src.codec;
+        audioStream = src.stream;
+        audioTimeBase = src.tb;
+        srcDuration = src.duration;
+        formatStart = src.formatStart;
+        networkSource.store(src.network);
+        formatIoAbort = std::move(src.ioAbort);  // (the file's I/O still calls it: alive with the format)
+        src.format = nullptr;
+        src.avio = nullptr;
+        src.codec = nullptr;
+        format->interrupt_callback.callback = &Impl::engineInterrupt;
+        format->interrupt_callback.opaque = this;
+    };
+    auto resetForTrack = [&]() {
+        audioDiscardUntil = -1.0;
+        eofFlushed = false;
+        readRetries = 0;
+        midReadErrors = 0;
+        audioErrors = 0;
+        endProbeSize = -1;
+        lastPacketPts = 0.0;
+        ptsSeen = false;
+        lastPushedEnd = -1.0;
+        // (httpSource stays false: an http track never changes gaplessly, trySwapToNext)
+    };
+    // Gapless: at this track's real end, continue with the prepared next one (if it is ready) on
+    // the same audio output. The sound already queued plays on; the audio thread notices the new
+    // track number and moves the clock over (audioThreadLoop).
+    auto trySwapToNext = [&]() -> bool {
+        // (Not from an http track either: a swap back to it would lose its reconnect handling.)
+        if (!audioOnly || !running.load() || seekTarget.load() >= 0.0 || vaultIo || httpSource || format == nullptr) {
+            return false;
+        }
+        std::shared_ptr<AudioSource> src;
+        {
+            std::lock_guard<std::mutex> lk(nextMutex);
+            if (!next || next->state.load() != MediaEngine::NextState::Ready) return false;
+            next->state.store(MediaEngine::NextState::Committed);
+            src = next;
+        }
+        const AVCodecContext* nc = src->codec;
+        const bool sameFormat = swr != nullptr && nc->sample_fmt == swrInFormat && nc->sample_rate == swrInRate &&
+                                av_channel_layout_compare(&nc->ch_layout, &swrInLayout) == 0;
+        // The same input format keeps the resampler as it is (44.1 -> 48 kHz stays continuous);
+        // another one gets the old resampler's tail first (process_audio then builds a new one).
+        if (!sameFormat) flushSwrTail();
+        if (retired) dispose(std::move(retired));
+        auto old = std::make_shared<AudioSource>();
+        old->state.store(MediaEngine::NextState::Committed);
+        takeCurrentInto(*old);
+        installFrom(*src);
+        old->reader = std::move(src->reader);  // (the old track's read-ahead, swapped out above)
+        src->reader = std::make_unique<ReadAhead>();
+        retired = std::move(old);
+        src->serial = trackSerial.load() + 1;
+        trackSerial.store(src->serial);
+        {
+            std::lock_guard<std::mutex> lk(mutex);
+            announced = src;
+        }
+        resetForTrack();
+        findAudioEnd();
+        subtitleStream.store(-1);  // (a track number of the old file)
+        {
+            std::lock_guard<std::mutex> lock(statusMutex);
+            lastError.clear();
+        }
+        PIXELVR_LOG_INFO("MediaEngine: gapless change to the next track (%s)",
+                         sameFormat ? "same format" : "new format");
+        return true;
+    };
+    // A seek the app made before it took the change (takeTrackChange): back to the old track, heard
+    // or not, since the seek is in that track's time. `back` is the change, taken out of `announced`
+    // under the same lock that took the seek, so the app cannot take it in between (takeTrackChange
+    // also waits while a seek is pending).
+    auto swapBack = [&](std::shared_ptr<AudioSource> back) {
+        if (!back || !retired) return;
+        std::shared_ptr<AudioSource> old = std::move(retired);
+        takeCurrentInto(*back);
+        installFrom(*old);
+        back->reader = std::move(old->reader);  // (the new track's read-ahead, swapped out above)
+        old->reader = std::make_unique<ReadAhead>();
+        {
+            std::lock_guard<std::mutex> lk(nextMutex);
+            if (next == back) next.reset();  // (the app prepares it again)
+        }
+        dispose(std::move(back));
+        trackSerial.store(trackSerial.load() + 1);
+        resetForTrack();
+        findAudioEnd();
+        swrInFormat = -1;
+        PIXELVR_LOG_INFO("MediaEngine: seek before the track change was taken: back to the current one");
+    };
+    // cancelNext after the change was committed (a queue edit in the last seconds): while the old
+    // track still has sound queued, the change is undone. The new track's queued sound is dropped and
+    // the old track is back, at its end (eofFlushed); the app then prepares the right next track, or
+    // the normal open follows at the end. Once only the new track's sound is left it is too late.
+    auto uncommit = [&]() {
+        if (!retired) return;
+        const uint32_t newTrack = trackSerial.load();
+        std::shared_ptr<AudioSource> back;
+        double oldEnd = -1.0;
+        {
+            std::lock_guard<std::mutex> lk(mutex);  // (then audioMutex: the order the seek path uses)
+            if (!announced || announced->audible || announced->serial != newTrack) return;
+            std::lock_guard<std::mutex> alk(audioMutex);
+            const bool oldQueued = std::any_of(audioQueue.begin(), audioQueue.end(),
+                                               [&](const AudioChunk& c) { return c.track != newTrack; });
+            if (!oldQueued) return;
+            back = std::move(announced);
+            while (!audioQueue.empty() && audioQueue.back().track == newTrack) audioQueue.pop_back();
+            oldEnd = audioQueue.back().pts + audioQueue.back().duration;  // (an old chunk is left)
+        }
+        std::shared_ptr<AudioSource> old = std::move(retired);
+        takeCurrentInto(*back);
+        installFrom(*old);
+        back->reader = std::move(old->reader);  // (the new track's read-ahead, swapped out above)
+        old->reader = std::make_unique<ReadAhead>();
+        {
+            std::lock_guard<std::mutex> lk(nextMutex);
+            if (next == back) next.reset();
+        }
+        dispose(std::move(back));
+        trackSerial.store(newTrack - 1);  // (the old track's sound in the queue keeps its number)
+        resetForTrack();
+        findAudioEnd();
+        lastPushedEnd = oldEnd;
+        eofFlushed = true;  // (its decoder was drained when the change was made)
+        swrInFormat = -1;   // (a fresh resampler for whatever comes next)
+        PIXELVR_LOG_INFO("MediaEngine: committed track change undone (the queue changed)");
+    };
+#endif
+
     while (running.load()) {
+#ifdef PIXELVR_HAVE_PULSE
+        if (uncommitReq.exchange(false)) uncommit();
+        if (retired) {
+            // The app took the change: the old track is not coming back (a seek before that goes to it).
+            bool taken;
+            {
+                std::lock_guard<std::mutex> lk(mutex);
+                taken = !announced;
+            }
+            if (taken) dispose(std::move(retired));
+        }
+#endif
         // Given up on the decoder (tripDecoder): nothing is read or fed, so a session the firmware
         // refuses is not started again and again. A seek tries once more, when the back-off has
         // passed (it waits until then); after kMaxDecoderTrips seeks only move the position.
@@ -2930,6 +3330,9 @@ void MediaEngine::Impl::decodeLoop() {
         // picture freezes; a deferred seek stays in seekTarget, so the latest
         // still wins.
         double seekTo = -1.0;
+#ifdef PIXELVR_HAVE_PULSE
+        std::shared_ptr<AudioSource> seekBack;  // a change the app had not taken when it asked for this seek
+#endif
         if (seekTarget.load() >= 0.0 &&
             std::chrono::duration<double>(clock::now() - lastSeekWall).count() >= 0.12) {
             lastSeekWall = clock::now();
@@ -2942,12 +3345,18 @@ void MediaEngine::Impl::decodeLoop() {
                 // later is known to belong to this seek (see settleDisplayLocked).
                 seekTo = seekTarget.exchange(-1.0);
                 appliedSerial = seekSerial;
+#ifdef PIXELVR_HAVE_PULSE
+                if (retired && announced) seekBack = std::move(announced);
+#endif
                 clearQueues();  // drop stale pre-seek frames
                 releaseReq.store(true);
                 releaseCv.wait_for(lock, std::chrono::milliseconds(150), [&] {
                     return !releaseReq.load() || !running.load();
                 });
             }
+#ifdef PIXELVR_HAVE_PULSE
+            swapBack(std::move(seekBack));
+#endif
             const int64_t ts = static_cast<int64_t>(seekTo * AV_TIME_BASE);
             // Never land on a keyframe after the target (demuxers with their own
             // seek2); fall back to the open bound when nothing lies before it.
@@ -2982,6 +3391,9 @@ void MediaEngine::Impl::decodeLoop() {
             videoDiscardUntil = audioOnly ? -1.0 : seekTo;
             fsIdx = -10;  // FS3D: a pair never spans a seek
             audioDiscardUntil = seekTo;
+#ifdef PIXELVR_HAVE_PULSE
+            endTrimmed = 0;
+#endif
             discardCount = 0;
             eofFlushed = false;
             readRetries = 0;
@@ -3024,6 +3436,8 @@ void MediaEngine::Impl::decodeLoop() {
         if (eofFlushed) {
             // The end: the decoders are drained, so nothing more would be taken. Wait for a seek.
 #ifdef PIXELVR_HAVE_PULSE
+            // (A next track that became ready only after this one's end, while its sound still plays.)
+            if (audioOnly && !eof.load() && trySwapToNext()) continue;
             if (audioOnly && !eof.load()) {
                 // Audio files end once the queued sound has played.
                 std::lock_guard<std::mutex> lk(audioMutex);
@@ -3081,7 +3495,7 @@ void MediaEngine::Impl::decodeLoop() {
                 ptsSeen = true;
             }
         } else if (httpSource && !eofFlushed && readRetries < 6 && !atFileEnd &&
-                   (readResult != AVERROR_EOF || duration <= 0.0 || masterClock.load() < duration - 15.0)) {
+                   (readResult != AVERROR_EOF || srcDuration <= 0.0 || masterClock.load() < srcDuration - 15.0)) {
             // A dropped connection far from the end is not the end of the file:
             // re-seek the I/O layer to where it stopped (this clears its sticky
             // EOF/error flag and makes the HTTP layer open a fresh request).
@@ -3096,8 +3510,8 @@ void MediaEngine::Impl::decodeLoop() {
             // file's length (a file still being written, a share that dropped, a damaged packet the
             // demuxer skipped) is waited out and read again, about 11 s in all; then the file counts
             // as ending early, with a reason.
-            const bool nearEnd = duration <= 0.0 || !ptsSeen ||
-                                 lastPacketPts >= duration - std::max(2.0, 0.01 * duration);
+            const bool nearEnd = srcDuration <= 0.0 || !ptsSeen ||
+                                 lastPacketPts >= srcDuration - std::max(2.0, 0.01 * srcDuration);
             // (Near the end, at the file's last byte, any error is the end: a damaged tail.) An end the
             // demuxer decided while the I/O is fine and not at its end is final as well; so is a clean
             // end at the last byte once the file stopped growing (a length estimated too long).
@@ -3125,17 +3539,17 @@ void MediaEngine::Impl::decodeLoop() {
                 if (format->pb != nullptr) {
                     // Read the same place again: clears the I/O layer's sticky end / error, and a share's
                     // read-ahead reads from where it stopped.
-                    if (avio == format->pb) remoteReader.retry();
+                    if (avio == format->pb) remoteReader->retry();
                     format->pb->error = 0;
                     avio_seek(format->pb, avio_tell(format->pb), SEEK_SET);
                 }
                 lastVideoOut = clock::now();
                 continue;
             }
-            if (!realEnd || (endProbeSize >= 0 && duration > 0.0 && lastPacketPts < 0.9 * duration)) {
+            if (!realEnd || (endProbeSize >= 0 && srcDuration > 0.0 && lastPacketPts < 0.9 * srcDuration)) {
                 // (A clean end that stopped growing well short of the length is still reported.)
                 PIXELVR_LOG_WARN("MediaEngine: the file ends early at %.1f s of %.1f s (it may be incomplete)",
-                                 lastPacketPts, duration);
+                                 lastPacketPts, srcDuration);
                 std::lock_guard<std::mutex> lock(statusMutex);
                 lastError = "the file ends early (it may be incomplete or still downloading)";
             }
@@ -3152,6 +3566,9 @@ void MediaEngine::Impl::decodeLoop() {
             if (audioEnabled) {
                 avcodec_send_packet(audioCodec, nullptr);
                 drain(audioCodec, false);
+                // Gapless: the next track continues right after this one's last sample.
+                if (audioOnly && trySwapToNext()) continue;
+                flushSwrTail();
             }
 #endif
             eofFlushed = true;
@@ -3235,14 +3652,57 @@ void MediaEngine::Impl::audioThreadLoop() {
     // Pre-write lead time (~45ms) matching the PulseAudio buffer so samples
     // written now emerge from the speakers when playClock reaches chunk.pts.
     constexpr double kAudioLeadSec = 0.045;
+    // Gapless track changes (audio files): the sound of the next track follows in the same queue
+    // under a new track number. When its first chunk comes up, the clock moves into the new track's
+    // time with nothing dropped or re-anchored; until that chunk is heard, position() still reports
+    // the old track's time (`shift`), then the change is published for the app (takeTrackChange).
+    uint32_t writtenTrack = trackSerial.load();
+    double lastWrittenEnd = -1.0;  // where the last written chunk ends (its track's time)
+    bool boundaryPending = false;
+    double boundaryPts = 0.0;
+    uint32_t boundaryTrack = 0;
+    double shift = 0.0;  // old-track time = clock + shift, while boundaryPending
+    auto publishBoundary = [&] {
+        boundaryPending = false;
+        shift = 0.0;
+        masterClock.store(playClock.now(), std::memory_order_relaxed);
+        std::lock_guard<std::mutex> lk(mutex);
+        if (announced && announced->serial == boundaryTrack) announced->audible = true;
+        settleDisplayLocked();
+    };
 
     while (running.load()) {
         if (audioOnly && !paused.load()) {
+            if (boundaryPending && playClock.running.load() && playClock.now() >= boundaryPts) publishBoundary();
             // No video frame anchors the clock: the first queued sound does
             // (again after a seek, when the clock restarts from zero).
             double anchored = -1.0;
             {
                 std::lock_guard<std::mutex> lk(audioMutex);
+                if (!audioQueue.empty()) {
+                    const AudioChunk& f = audioQueue.front();
+                    if (audioReanchor) {
+                        // A seek: whatever track it is in, the clock starts again from its sound.
+                        writtenTrack = f.track;
+                        boundaryPending = false;
+                        shift = 0.0;
+                    } else if (f.track != writtenTrack) {
+                        const double fp = std::max(f.pts, 0.0);
+                        writtenTrack = f.track;
+                        boundaryTrack = f.track;
+                        boundaryPts = fp;
+                        boundaryPending = true;
+                        if (lastWrittenEnd >= 0.0 && playClock.running.load()) {
+                            // The first new sample is due where the last old one ends, or now if
+                            // that is past already (the new track's sound came late: a gap, but
+                            // nothing of its start is dropped as late below).
+                            shift = std::max(lastWrittenEnd, playClock.now()) - fp;
+                            playClock.start(playClock.now() - shift);
+                        } else {
+                            shift = 0.0;  // (nothing of the old track written: anchored below)
+                        }
+                    }
+                }
                 if (!audioQueue.empty() && audioQueue.front().pts >= 0.0) {
                     const double first = audioQueue.front().pts;
                     if (audioReanchor || !playClock.running.load() ||
@@ -3252,6 +3712,10 @@ void MediaEngine::Impl::audioThreadLoop() {
                         audioReanchor = false;
                     }
                 }
+            }
+            if (anchored >= 0.0 && boundaryPending) {
+                publishBoundary();  // (the new track's first sound anchors the clock: heard now)
+                anchored = -1.0;
             }
             if (anchored >= 0.0) {
                 // The sound after the seek is due: report its time from now on.
@@ -3279,12 +3743,14 @@ void MediaEngine::Impl::audioThreadLoop() {
             const double vClock = playClock.now();
             // Drop any chunks that are already late (> 80ms behind current video clock)
             // so post-startup or post-seek audio snaps into sync with video immediately.
+            // (Never past a gapless track change: the next track's time starts again.)
             while (!audioQueue.empty() && audioQueue.front().pts >= 0.0 &&
+                   (!audioOnly || audioQueue.front().track == writtenTrack) &&
                    (audioQueue.front().pts + audioQueue.front().duration) < (vClock - 0.080)) {
                 audioQueue.pop_front();
             }
-            if (audioQueue.empty()) {
-                continue;
+            if (audioQueue.empty() || (audioOnly && audioQueue.front().track != writtenTrack)) {
+                continue;  // (a change comes up: the clock moves over at the top of the loop)
             }
 
             const double targetPlayTime = vClock + kAudioLeadSec;
@@ -3305,7 +3771,7 @@ void MediaEngine::Impl::audioThreadLoop() {
             continue;
         }
 
-        if (haveChunk && pa != nullptr && !chunk.pcm.empty()) {
+        if (haveChunk && (pa != nullptr || testSink) && !chunk.pcm.empty()) {
             int err = 0;
             if (muted.load(std::memory_order_relaxed)) {
                 // Write silence of the same length so pacing / A-V sync is unchanged.
@@ -3316,8 +3782,15 @@ void MediaEngine::Impl::audioThreadLoop() {
                 const float g = vol * vol;  // roughly even loudness steps
                 for (size_t i = 0; i < n; ++i) s16[i] = static_cast<int16_t>(static_cast<float>(s16[i]) * g);
             }
-            pa_simple_write(pa, chunk.pcm.data(), chunk.pcm.size(), &err);
-            if (audioOnly) masterClock.store(playClock.now(), std::memory_order_relaxed);
+            if (pa != nullptr) {
+                pa_simple_write(pa, chunk.pcm.data(), chunk.pcm.size(), &err);
+            } else {
+                testSink(reinterpret_cast<const int16_t*>(chunk.pcm.data()), chunk.pcm.size() / (kOutChannels * 2));
+            }
+            if (chunk.pts >= 0.0) lastWrittenEnd = chunk.pts + chunk.duration;
+            if (audioOnly) {
+                masterClock.store(playClock.now() + (boundaryPending ? shift : 0.0), std::memory_order_relaxed);
+            }
         }
     }
 #endif
@@ -3352,8 +3825,144 @@ void MediaEngine::resetAbort() {
 void MediaEngine::abortOpen() {
     if (!impl_) return;
     impl_->openAborted.store(true, std::memory_order_release);
-    impl_->remoteReader.abort();
+    impl_->abortReader();
     impl_->stopSubtitleCatchUp();  // (its reads are broken off too)
+}
+
+// An audio file's "now playing" card (cover art, or a placeholder) as one 1280x720 NV12 frame, and
+// its tags. True when the file has cover art. (open() and the gapless worker.)
+static bool buildAudioCard(AVFormatContext* format, VideoFrame& card, AudioTags& tags) {
+    constexpr int kCardW = 1280, kCardH = 720;
+    std::vector<uint8_t> cover, rgba;
+    int cw = 0, ch = 0;
+    decodeCoverArt(format, cover, cw, ch);
+    composeAudioCard(cover, cw, ch, kCardW, kCardH, rgba, true);
+    readAudioTags(format, tags);
+    card.width = kCardW;
+    card.height = kCardH;
+    card.y.assign(static_cast<size_t>(kCardW) * kCardH, 0);
+    card.uv.assign(static_cast<size_t>(kCardW) * kCardH / 2, 128);
+    if (SwsContext* sws = sws_getContext(kCardW, kCardH, AV_PIX_FMT_RGBA, kCardW, kCardH, AV_PIX_FMT_NV12,
+                                         SWS_BILINEAR, nullptr, nullptr, nullptr)) {
+        const uint8_t* src[4] = {rgba.data(), nullptr, nullptr, nullptr};
+        const int srcStride[4] = {kCardW * 4, 0, 0, 0};
+        uint8_t* dst[4] = {card.y.data(), card.uv.data(), nullptr, nullptr};
+        const int dstStride[4] = {kCardW, kCardW, 0, 0};
+        sws_scale(sws, src, srcStride, 0, kCardH, dst, dstStride);
+        sws_freeContext(sws);
+    }
+    card.colorspace = AVCOL_SPC_BT709;
+    card.fullRange = false;
+    card.pts = 0.0;
+    return !cover.empty();
+}
+
+// Gapless: a path prepareNext never opens ahead (it keeps the normal open, with its own rules).
+static bool refusedForGapless(const std::string& path) {
+    if (path.empty()) return true;
+    if (path.rfind("http://", 0) == 0 || path.rfind("https://", 0) == 0) return true;  // Plex, web: cold path
+    if (vaultcrypto::hasExtension(path) || log::is_private_path(path)) return true;
+    if (isRemotePath(path)) return SmbCredentialsManager::isVaultShareUri(path);
+    return path[0] != '/';
+}
+
+// The gapless worker's job: opens `s.path` up to a ready audio decoder, its card, tags and the rest.
+// Never logs names. Ends with s.state Ready, Failed or Declined.
+static void prepareAudioSource(AudioSource& s, const NextTrackOptions& opts) {
+    using NS = MediaEngine::NextState;
+    const auto t0 = std::chrono::steady_clock::now();
+    auto finish = [&](NS st, const char* why) {
+        if (st != NS::Ready || s.abort.load()) {
+            if (st == NS::Ready) st = NS::Failed;
+            PIXELVR_LOG_INFO("MediaEngine: next track not prepared (%s)", s.abort.load() ? "cancelled" : why);
+        }
+        s.state.store(st);
+    };
+    if (s.abort.load()) return finish(NS::Failed, "cancelled");
+    if (vaultcrypto::isEncrypted(s.path)) return finish(NS::Declined, "private");
+    s.format = avformat_alloc_context();
+    if (s.format == nullptr) return finish(NS::Failed, "no memory");
+    s.format->interrupt_callback.callback = &audioSourceInterrupt;
+    s.format->interrupt_callback.opaque = s.ioAbort.get();
+    if (isRemotePath(s.path)) {
+        // Counted for netplay from before the open, as open() does, so tag probes and thumbnails give way.
+        netplay::streamOpened();
+        std::string err;
+        std::unique_ptr<RemoteFile> remote;
+        {
+            netplay::Waiting w;
+            remote = openRemoteMedia(s.path, err, false, [&s] { return s.abort.load(); });
+        }
+        if (!remote) {
+            netplay::streamClosed();
+            return finish(NS::Failed, "the share could not be opened");
+        }
+        s.reader->start(std::move(remote), /*alreadyCounted=*/true);
+        s.network = true;
+        if (s.abort.load()) s.reader->abort();  // (a cancel before start() was undone by it)
+        constexpr int kBuf = 1 << 16;
+        auto* buffer = static_cast<unsigned char*>(av_malloc(kBuf));
+        s.avio = buffer != nullptr
+                     ? avio_alloc_context(buffer, kBuf, 0, s.reader.get(), &remote_read, nullptr, &remote_seek)
+                     : nullptr;
+        if (s.avio == nullptr) {
+            av_free(buffer);
+            return finish(NS::Failed, "no memory");
+        }
+        s.format->pb = s.avio;
+        s.format->flags |= AVFMT_FLAG_CUSTOM_IO;
+    }
+    if (avformat_open_input(&s.format, s.path.c_str(), nullptr, nullptr) < 0) {
+        return finish(NS::Failed, "cannot open");  // (avformat_open_input freed the context)
+    }
+    s.format->flags |= AVFMT_FLAG_DISCARD_CORRUPT;
+    if (s.abort.load() || avformat_find_stream_info(s.format, nullptr) < 0) return finish(NS::Failed, "no stream info");
+    if (findVideoStream(s.format) >= 0) return finish(NS::Declined, "a video");
+    const AVCodec* dec = nullptr;
+    s.stream = av_find_best_stream(s.format, AVMEDIA_TYPE_AUDIO, -1, -1, &dec, 0);
+    if (s.stream < 0 || dec == nullptr) return finish(NS::Failed, "no audio");
+    AVStream* as = s.format->streams[s.stream];
+    s.codec = avcodec_alloc_context3(dec);
+    if (s.codec == nullptr || avcodec_parameters_to_context(s.codec, as->codecpar) < 0 ||
+        avcodec_open2(s.codec, dec, nullptr) < 0) {
+        return finish(NS::Failed, "no decoder");
+    }
+    if (s.codec->sample_rate <= 0 || s.codec->ch_layout.nb_channels <= 0) return finish(NS::Failed, "no format");
+    s.tb = as->time_base;
+    s.duration = s.format->duration > 0 ? s.format->duration / static_cast<double>(AV_TIME_BASE) : 0.0;
+    s.formatStart = s.format->start_time != AV_NOPTS_VALUE ? static_cast<double>(s.format->start_time) / AV_TIME_BASE : 0.0;
+    if (opts.maxDurationSec > 0.0 && (s.duration <= 0.0 || s.duration >= opts.maxDurationSec)) {
+        return finish(NS::Declined, "long or of unknown length");
+    }
+    if (s.abort.load()) return finish(NS::Failed, "cancelled");
+    buildAudioCard(s.format, s.card, s.tags);
+    s.codecName = std::string(dec->name) + " (audio)";
+    for (unsigned ci = 0; ci < s.format->nb_chapters; ++ci) {
+        const AVChapter* chp = s.format->chapters[ci];
+        Chapter c;
+        c.start = std::max(0.0, static_cast<double>(chp->start) * av_q2d(chp->time_base));
+        if (const AVDictionaryEntry* t = av_dict_get(chp->metadata, "title", nullptr, 0)) c.title = t->value;
+        if (c.title.empty()) c.title = "Chapter " + std::to_string(ci + 1);
+        s.chapters.push_back(std::move(c));
+    }
+    std::sort(s.chapters.begin(), s.chapters.end(), [](const Chapter& a, const Chapter& b) { return a.start < b.start; });
+    for (unsigned si = 0; si < s.format->nb_streams; ++si) {
+        const AVCodecParameters* cp = s.format->streams[si]->codecpar;
+        if (cp->codec_type != AVMEDIA_TYPE_AUDIO) continue;
+        std::string lang;
+        if (AVDictionaryEntry* e = av_dict_get(s.format->streams[si]->metadata, "language", nullptr, 0)) lang = e->value;
+        const AVCodec* dc = avcodec_find_decoder(cp->codec_id);
+        char buf[160];
+        std::snprintf(buf, sizeof(buf), "%s %dch%s%s", dc ? dc->name : "?", cp->ch_layout.nb_channels,
+                      lang.empty() ? "" : " ", lang.c_str());
+        s.audioStreamList.push_back({static_cast<int>(si), buf, lang});
+    }
+    if (opts.fingerprint) s.fingerprint = opts.fingerprint(s.path);
+    PIXELVR_LOG_INFO("MediaEngine: next track ready in %d ms (%.1f s%s)",
+                     static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                          std::chrono::steady_clock::now() - t0).count()),
+                     s.duration, s.network ? ", share" : "");
+    finish(NS::Ready, "");
 }
 
 bool MediaEngine::open(const std::string& path) {
@@ -3414,10 +4023,10 @@ bool MediaEngine::open(const std::string& path) {
             impl_->setLastError("cancelled");
             return false;
         }
-        impl_->remoteReader.start(std::move(remote), /*alreadyCounted=*/true);
+        impl_->remoteReader->start(std::move(remote), /*alreadyCounted=*/true);
         impl_->networkSource.store(true);
         if (impl_->openAborted.load(std::memory_order_acquire)) {
-            impl_->remoteReader.abort();
+            impl_->abortReader();
             close();
             impl_->setLastError("cancelled");
             return false;
@@ -3426,7 +4035,7 @@ bool MediaEngine::open(const std::string& path) {
         constexpr int kBuf = 1 << 16;  // 64 KiB AVIO buffer (ring is separate)
         auto* buffer = static_cast<unsigned char*>(av_malloc(kBuf));
         impl_->avio = (buffer != nullptr)
-                          ? avio_alloc_context(buffer, kBuf, 0, &impl_->remoteReader,
+                          ? avio_alloc_context(buffer, kBuf, 0, impl_->remoteReader.get(),
                                                &remote_read, nullptr, &remote_seek)
                           : nullptr;
         if (impl_->avio == nullptr) {
@@ -3650,29 +4259,9 @@ bool MediaEngine::open(const std::string& path) {
         // Audio file: the screen shows its cover art (or a placeholder) as a
         // single NV12 frame; playback runs on the audio clock.
         impl_->audioOnly = true;
-        constexpr int kCardW = 1280, kCardH = 720;
-        std::vector<uint8_t> cover, rgba;
-        int cw = 0, ch = 0;
-        decodeCoverArt(impl_->format, cover, cw, ch);
-        composeAudioCard(cover, cw, ch, kCardW, kCardH, rgba, true);
-        readAudioTags(impl_->format, impl_->tags);
         VideoFrame& card = impl_->card;
-        card.width = kCardW;
-        card.height = kCardH;
-        card.y.assign(static_cast<size_t>(kCardW) * kCardH, 0);
-        card.uv.assign(static_cast<size_t>(kCardW) * kCardH / 2, 128);
-        if (SwsContext* sws = sws_getContext(kCardW, kCardH, AV_PIX_FMT_RGBA, kCardW, kCardH, AV_PIX_FMT_NV12,
-                                             SWS_BILINEAR, nullptr, nullptr, nullptr)) {
-            const uint8_t* src[4] = {rgba.data(), nullptr, nullptr, nullptr};
-            const int srcStride[4] = {kCardW * 4, 0, 0, 0};
-            uint8_t* dst[4] = {card.y.data(), card.uv.data(), nullptr, nullptr};
-            const int dstStride[4] = {kCardW, kCardW, 0, 0};
-            sws_scale(sws, src, srcStride, 0, kCardH, dst, dstStride);
-            sws_freeContext(sws);
-        }
-        card.colorspace = AVCOL_SPC_BT709;
-        card.fullRange = false;
-        card.pts = 0.0;
+        const bool hasCover = buildAudioCard(impl_->format, card, impl_->tags);
+        const int kCardW = card.width, kCardH = card.height;
         {
             std::lock_guard<std::mutex> lock(impl_->mutex);
             card.serial = ++impl_->serial;
@@ -3686,7 +4275,7 @@ bool MediaEngine::open(const std::string& path) {
                               : 0.0;
         impl_->decodedCount.store(0);
         PIXELVR_LOG_INFO("MediaEngine: %s  audio only  %.1fs  cover=%s", shown, impl_->duration,
-                         cover.empty() ? "none" : "yes");
+                         hasCover ? "yes" : "none");
     }
 
     if (!impl_->audioOnly) {
@@ -4029,10 +4618,14 @@ bool MediaEngine::open(const std::string& path) {
                 ba.minreq = static_cast<uint32_t>(pa_usec_to_bytes(20000, &spec));
                 ba.prebuf = static_cast<uint32_t>(-1);
                 ba.maxlength = static_cast<uint32_t>(-1);
-                impl_->pa =
-                    pa_simple_new(nullptr, "PixelVRPlayer", PA_STREAM_PLAYBACK,
-                                  nullptr, "video", &spec, nullptr, &ba, nullptr);
-                impl_->audioEnabled = (impl_->pa != nullptr);
+                if (impl_->testSink) {
+                    impl_->audioEnabled = true;  // (tests: the sound goes to the sink)
+                } else {
+                    impl_->pa =
+                        pa_simple_new(nullptr, "PixelVRPlayer", PA_STREAM_PLAYBACK,
+                                      nullptr, "video", &spec, nullptr, &ba, nullptr);
+                    impl_->audioEnabled = (impl_->pa != nullptr);
+                }
             }
             av_channel_layout_uninit(&outLayout);
         }
@@ -4072,6 +4665,8 @@ bool MediaEngine::open(const std::string& path) {
     impl_->masterClock.store(0.0);
     impl_->seekSerial = 0;
     impl_->appliedSerial = 0;
+    impl_->uncommitReq.store(false);
+    impl_->srcDuration = impl_->duration;
     impl_->running.store(true);
     impl_->thread = std::thread([this] { impl_->decodeLoop(); });
 #ifdef PIXELVR_HAVE_PULSE
@@ -4107,11 +4702,12 @@ void MediaEngine::close() {
         impl_->audioThread.join();
     }
 #endif
-    impl_->remoteReader.abort();  // unblock a decode thread stalled in remote_read
+    impl_->abortReader();  // unblock a decode thread stalled in remote_read
     if (impl_->thread.joinable()) {
         impl_->thread.join();
     }
     impl_->teardown();
+    impl_->dropGapless();  // (a next track being prepared, or the old one after a change: freed on the worker)
     if (impl_->subCodec != nullptr) avcodec_free_context(&impl_->subCodec);  // (the decode thread is gone)
     impl_->subCodecStream = -1;
     impl_->subtitleData.clear();  // (a vault file's subtitles do not stay in memory)
@@ -4129,6 +4725,100 @@ void MediaEngine::close() {
     impl_->paused.store(false);
     impl_->decoderFailed.store(false);
 }
+
+bool MediaEngine::prepareNext(const std::string& path, const NextTrackOptions& opts) {
+#ifdef PIXELVR_HAVE_PULSE
+    if (!impl_ || !impl_->audioOnly || !impl_->audioEnabled || !impl_->running.load() || impl_->vaultIo ||
+        impl_->httpSource) {
+        return false;  // (an http track ends with the normal open: trySwapToNext)
+    }
+    if (refusedForGapless(path)) return false;
+    auto src = std::make_shared<AudioSource>();
+    src->path = path;
+    std::shared_ptr<AudioSource> old;
+    {
+        std::lock_guard<std::mutex> lk(impl_->nextMutex);
+        if (impl_->next && impl_->next->state.load() == NextState::Committed) return false;
+        old = std::move(impl_->next);
+        impl_->next = src;
+    }
+    impl_->dispose(std::move(old));  // (queued before the new job: the worker takes them in order)
+    impl_->postJob([src, opts] { prepareAudioSource(*src, opts); });
+    return true;
+#else
+    (void)path;
+    (void)opts;
+    return false;
+#endif
+}
+
+void MediaEngine::cancelNext() {
+    if (!impl_) return;
+    std::shared_ptr<AudioSource> old;
+    {
+        std::lock_guard<std::mutex> lk(impl_->nextMutex);
+        if (!impl_->next) return;
+        if (impl_->next->state.load() == NextState::Committed) {
+            // The decode thread undoes the change if none of it was played yet (uncommit), else
+            // nothing changes and takeTrackChange follows.
+            impl_->uncommitReq.store(true);
+            impl_->queueCv.notify_all();
+            return;
+        }
+        old = std::move(impl_->next);
+    }
+    impl_->dispose(std::move(old));
+}
+
+MediaEngine::NextState MediaEngine::nextState(std::string* path) const {
+    if (!impl_) return NextState::None;
+    std::lock_guard<std::mutex> lk(impl_->nextMutex);
+    if (!impl_->next) {
+        if (path != nullptr) path->clear();
+        return NextState::None;
+    }
+    if (path != nullptr) *path = impl_->next->path;
+    return impl_->next->state.load();
+}
+
+bool MediaEngine::takeTrackChange(TrackChange& out) {
+    if (!impl_) return false;
+    std::shared_ptr<AudioSource> src;
+    {
+        std::lock_guard<std::mutex> lk(impl_->mutex);
+        if (!impl_->announced || !impl_->announced->audible || impl_->announced->consumed) return false;
+        // A seek asked for in the old track's time and not handled yet: the decode thread goes back
+        // to the old track for it (swapBack), so the change is not taken now.
+        if (impl_->seekTarget.load() >= 0.0) return false;
+        src = std::move(impl_->announced);
+        src->consumed = true;
+        impl_->card = std::move(src->card);
+        impl_->card.serial = ++impl_->serial;
+        impl_->cardPending = true;
+    }
+    {
+        std::lock_guard<std::mutex> lk(impl_->nextMutex);
+        if (impl_->next == src) impl_->next.reset();
+    }
+    {
+        std::lock_guard<std::mutex> lk(impl_->statusMutex);
+        impl_->codecName = std::move(src->codecName);
+    }
+    // (Only the app thread reads these, as after open().)
+    impl_->tags = std::move(src->tags);
+    impl_->duration = src->duration;
+    impl_->chapters = std::move(src->chapters);
+    impl_->audioStreamList = std::move(src->audioStreamList);
+    out.path = std::move(src->path);
+    out.fingerprint = std::move(src->fingerprint);
+    return true;  // (src holds no FFmpeg objects any more: the decode thread took them)
+}
+
+#ifdef PIXELVR_HAVE_PULSE
+void MediaEngine::setAudioSinkForTest(std::function<void(const int16_t*, size_t)> sink) {
+    if (impl_) impl_->testSink = std::move(sink);
+}
+#endif
 
 int MediaEngine::width() const { return impl_->width; }
 int MediaEngine::height() const { return impl_->height; }

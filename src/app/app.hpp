@@ -703,6 +703,15 @@ private:
         bool musicScreen = false;         // keeps music view and cover frame across queued track opens
         bool musicNetworkPaused = false;  // paused on a share network/login error instead of skipping
         bool musicHeldPaused = false;     // cached paused state while the next track opens
+        // Gapless playback (stage 4): the queue row whose track the engine opens ahead
+        // (MediaEngine::prepareNext), by index and path (rows are renumbered by edits).
+        struct GaplessArm {
+            int index = -1;
+            std::string path;
+            bool refused = false;  // prepareNext said no: left to the normal open
+            std::chrono::steady_clock::time_point lastPrepare{};
+            std::chrono::steady_clock::time_point lastPlan{};  // (planned ~10 times a second, not every frame)
+        } gapless;
 #ifdef PIXELVR_HAVE_MEDIA
         AudioTags musicTags;              // cached tags of the active/last track while opening or paused
 #endif
@@ -1157,6 +1166,14 @@ private:
     uint64_t perf5sPresented_ = 0;
     int perf5sLastSlot_ = -1;
     void playQueueTrack(int slot, int index);
+#ifdef PIXELVR_HAVE_MEDIA
+    // Gapless music: arms the engine's next track near the end, takes the engine's track change
+    // (onGaplessAdvance: queue, tags, view; no loadMedia), else the normal next-track open at eof.
+    void updateGapless(int slot);
+    void onGaplessAdvance(int slot, const MediaEngine::TrackChange& tc);
+    // The audio part of finishLoadMedia that a gapless change repeats: tags, the queue row, the view.
+    void applyMusicTrackInfo(int slot, const std::string& path, int queueIndex);
+#endif
     void updateMusicView(int slot);
     float musicScrollAccum_ = 0.0f;
     void switchTracks(bool byLanguage);  // reload current media at its position

@@ -90,6 +90,9 @@ public:
     // `finished` = the current track ended by itself (Repeat::One replays it).
     int next(bool finished) const;
     int previous() const;
+    // The first row with `path` after the current one in play order (wrapping, the current row
+    // last), or -1.
+    int findAfterCurrent(const std::string& path) const;
 
     bool shuffle() const;
     void setShuffle(bool on);
@@ -198,6 +201,48 @@ inline MusicPreviousPlan planMusicPrevious(double positionSec, int currentIndex,
     if (currentIndex >= 0) return {MusicPreviousPlan::Action::RestartTrack, currentIndex};
     return {MusicPreviousPlan::Action::None, -1};
 }
+
+// Gapless playback (stage 4, docs/MUSIC_PLAYER.md): when the frame loop asks the engine to open the
+// next track ahead (MediaEngine::prepareNext). Pure, headless-tested.
+constexpr double kGaplessLeadSec = 15.0;             // arm this long before the end
+constexpr double kGaplessMaxTrackSec = 20.0 * 60.0;  // longer tracks keep their resume position (cold path)
+constexpr double kGaplessMinPrepareGapSec = 0.25;    // between two Prepare starts (queue edits in a burst)
+constexpr double kGaplessKeepOutsideSec = 30.0;      // a seek back further than this from the end drops the arm
+
+// Whether a screen may play its queue gaplessly at all, and whether `nextPath` may be opened ahead.
+struct GaplessConditions {
+    bool screenReady = false;     // open, not opening, no abandoned open, a music screen, not web / Plex
+    bool networkPaused = false;   // the queue paused on a share error
+    bool deferredLoad = false;    // a load waits for the engine
+    bool bench = false;           // a bench script runs
+    double duration = 0.0;        // the playing track's length
+    bool currentPrivate = false;  // the playing track is a vault / private path
+    bool nextPrivate = false;     // ... the next one (VaultManager, .pvrv, vault share)
+    bool nextLoginBlocked = false;
+    bool nextUnfinished = false;  // a download still being written
+};
+// Local files and smb:// sftp:// dav(s):// shares with an audio extension (no http, no playlists).
+bool gaplessPathOk(const std::string& path);
+bool gaplessEligible(const GaplessConditions& c, const std::string& nextPath);
+
+struct GaplessArmInput {
+    bool eligible = false;
+    bool committed = false;        // the engine already switched to armedPath (not yet taken by the app)
+    double position = 0.0;
+    double duration = 0.0;
+    int nextIndex = -1;            // queue.next(true)
+    std::string nextPath;
+    int armedIndex = -1;           // what this screen armed (empty path: nothing)
+    std::string armedPath;
+    bool engineHasArmed = false;   // the engine holds armedPath (Preparing / Ready / Failed / Declined)
+    double sinceLastPrepareSec = 1e9;
+};
+struct GaplessArmPlan {
+    enum class Action { None, Keep, Prepare, Cancel };
+    Action action = Action::None;
+    int index = -1;
+};
+GaplessArmPlan planGaplessArm(const GaplessArmInput& in);
 
 // Tap-vs-hold gate for bumpers: a bumper tap fires on release only if it was not held too long,
 // no stick moved off-centre, and no menu/other bumper blocked it while held or at release.

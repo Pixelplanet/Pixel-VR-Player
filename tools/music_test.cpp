@@ -14,6 +14,8 @@
 #include "app/music_queue.hpp"
 #include "app/playlist_store.hpp"
 #include "media/cover_art.hpp"
+#include "media/media_engine.hpp"
+#include "util/logging.hpp"
 #include "net/remote_fs.hpp"
 #include "ui/browser.hpp"
 #include "ui/button_labels.hpp"
@@ -27,9 +29,12 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <mutex>
 #include <netinet/in.h>
 #include <poll.h>
 #include <string>
@@ -1752,6 +1757,568 @@ struct MusicAppTest {
 };
 } // namespace pixelvr
 
+// ---- Stage 4: gapless playback -------------------------------------------------------------------
+
+static void testGaplessPlan() {
+    std::printf("== Gapless: when the next track is armed (planGaplessArm, gaplessEligible)\n");
+    using A = GaplessArmPlan::Action;
+    GaplessArmInput b;
+    b.eligible = true;
+    b.duration = 200.0;
+    b.position = 100.0;
+    b.nextIndex = 1;
+    b.nextPath = "/m/b.flac";
+    check(planGaplessArm(b).action == A::None, "gapless: nothing armed 100 s before the end");
+    GaplessArmInput in = b;
+    in.position = 186.0;
+    GaplessArmPlan pl = planGaplessArm(in);
+    check(pl.action == A::Prepare && pl.index == 1, "gapless: armed inside the last 15 s");
+    in.armedIndex = 1;
+    in.armedPath = "/m/b.flac";
+    in.engineHasArmed = true;
+    in.sinceLastPrepareSec = 0.02;
+    check(planGaplessArm(in).action == A::Keep, "gapless: the next tick keeps the arm");
+    in.nextIndex = 3;
+    pl = planGaplessArm(in);
+    check(pl.action == A::Keep && pl.index == 3, "gapless: the same track on a renumbered row is kept, new index");
+    in.engineHasArmed = false;
+    in.sinceLastPrepareSec = 0.1;
+    check(planGaplessArm(in).action == A::None, "gapless: 250 ms between two prepares");
+    in.sinceLastPrepareSec = 0.3;
+    check(planGaplessArm(in).action == A::Prepare, "gapless: engine dropped it (seek swap-back): prepared again");
+    in.engineHasArmed = true;
+    in.nextPath = "/m/c.flac";
+    in.nextIndex = 2;
+    pl = planGaplessArm(in);
+    check(pl.action == A::Prepare && pl.index == 2, "gapless: another next track in the window replaces the arm");
+    in.position = 50.0;
+    check(planGaplessArm(in).action == A::Cancel, "gapless: another next track outside the window cancels");
+    in.nextPath = "/m/b.flac";
+    in.position = 200.0 - kGaplessKeepOutsideSec + 5.0;
+    check(planGaplessArm(in).action == A::None, "gapless: a small seek back out of the window keeps the arm");
+    in.position = 50.0;
+    check(planGaplessArm(in).action == A::Cancel,
+          "gapless: a seek back far out of the window drops the arm (no share read-ahead for the rest of the track)");
+    in.position = 199.0;
+    in.committed = true;
+    pl = planGaplessArm(in);
+    check(pl.action == A::Keep && pl.index == 2, "gapless: committed and still next: kept");
+    in.nextPath = "/m/c.flac";
+    check(planGaplessArm(in).action == A::Cancel, "gapless: committed but the queue changed: cancel (un-commit)");
+    in.nextPath = "/m/b.flac";
+    in.eligible = false;
+    check(planGaplessArm(in).action == A::Cancel, "gapless: committed, no longer eligible: cancel (un-commit)");
+    in.eligible = true;
+    in.position = 190.0;
+    in.committed = false;
+    in.eligible = false;
+    check(planGaplessArm(in).action == A::Cancel, "gapless: no longer eligible while armed: cancel");
+    GaplessArmInput off = b;
+    off.position = 190.0;
+    off.eligible = false;
+    check(planGaplessArm(off).action == A::None, "gapless: not eligible, nothing armed: nothing");
+    off.eligible = true;
+    off.nextIndex = -1;
+    off.nextPath.clear();
+    check(planGaplessArm(off).action == A::None, "gapless: end of the queue (Repeat Off): nothing");
+    off.armedPath = "/m/b.flac";
+    off.armedIndex = 1;
+    check(planGaplessArm(off).action == A::Cancel, "gapless: the next track went away while armed: cancel");
+    GaplessArmInput shortTrack = b;
+    shortTrack.duration = 9.0;
+    shortTrack.position = 0.0;
+    check(planGaplessArm(shortTrack).action == A::Prepare, "gapless: a track shorter than the lead arms at once");
+    GaplessArmInput unknown = b;
+    unknown.duration = 0.0;
+    unknown.position = 0.0;
+    check(planGaplessArm(unknown).action == A::None, "gapless: unknown length: never armed");
+
+    GaplessConditions c;
+    c.screenReady = true;
+    c.duration = 200.0;
+    check(gaplessEligible(c, "/m/b.flac"), "gapless eligible: local audio file");
+    check(gaplessEligible(c, "smb://nas/music/b.mp3") && gaplessEligible(c, "sftp://h/b.ogg") &&
+              gaplessEligible(c, "dav://h/b.m4a") && gaplessEligible(c, "davs://h/b.opus"),
+          "gapless eligible: SMB, SFTP, WebDAV shares");
+    check(!gaplessEligible(c, "http://h/b.mp3") && !gaplessEligible(c, "https://h/b.mp3"), "gapless: http(s) never");
+    check(!gaplessEligible(c, "/m/clip.mkv") && !gaplessEligible(c, "/m/list.m3u") && !gaplessEligible(c, "b.mp3"),
+          "gapless: video, playlist and relative paths never");
+    auto with = [&](auto set) {
+        GaplessConditions x = c;
+        set(x);
+        return gaplessEligible(x, "/m/b.flac");
+    };
+    check(!with([](GaplessConditions& x) { x.screenReady = false; }), "gapless: screen not ready (opening, web, ...)");
+    check(!with([](GaplessConditions& x) { x.networkPaused = true; }), "gapless: queue paused on a share error");
+    check(!with([](GaplessConditions& x) { x.deferredLoad = true; }), "gapless: a deferred load");
+    check(!with([](GaplessConditions& x) { x.bench = true; }), "gapless: bench run");
+    check(!with([](GaplessConditions& x) { x.duration = 0.0; }), "gapless: unknown length");
+    check(!with([](GaplessConditions& x) { x.duration = kGaplessMaxTrackSec; }) &&
+              with([](GaplessConditions& x) { x.duration = kGaplessMaxTrackSec - 1.0; }),
+          "gapless: 20 min and longer keep the resume path");
+    check(!with([](GaplessConditions& x) { x.currentPrivate = true; }) &&
+              !with([](GaplessConditions& x) { x.nextPrivate = true; }),
+          "gapless: private / vault paths never");
+    check(!with([](GaplessConditions& x) { x.nextLoginBlocked = true; }), "gapless: signed-out share");
+    check(!with([](GaplessConditions& x) { x.nextUnfinished = true; }), "gapless: unfinished download");
+
+    // The next track as the queue gives it (Repeat, Shuffle, edits).
+    MusicQueue q;
+    q.set({"/m/1.flac", "/m/2.flac", "/m/3.flac", "/m/4.flac"}, 3, nullptr, MusicQueue::Probe::Defer);
+    q.setRepeat(MusicQueue::Repeat::Off);
+    check(q.next(true) == -1, "gapless queue: Repeat Off on the last track: no next");
+    q.setRepeat(MusicQueue::Repeat::All);
+    check(q.next(true) == 0, "gapless queue: Repeat All wraps to the first track");
+    q.setRepeat(MusicQueue::Repeat::One);
+    check(q.next(true) == 3 && q.track(q.next(true)).path == "/m/4.flac", "gapless queue: Repeat One: the same file");
+    q.setRepeat(MusicQueue::Repeat::Off);
+    q.setCurrent(0);
+    GaplessArmInput qi;
+    qi.eligible = true;
+    qi.duration = 100.0;
+    qi.position = 95.0;
+    qi.nextIndex = q.next(true);
+    qi.nextPath = q.track(qi.nextIndex).path;
+    pl = planGaplessArm(qi);
+    check(pl.action == A::Prepare && pl.index == 1, "gapless queue: arms row 2");
+    qi.armedIndex = pl.index;
+    qi.armedPath = qi.nextPath;
+    qi.engineHasArmed = true;
+    q.addTracks({"/m/new.flac"}, true);  // Play Next
+    qi.nextIndex = q.next(true);
+    qi.nextPath = q.track(qi.nextIndex).path;
+    check(qi.nextPath == "/m/new.flac" && planGaplessArm(qi).action == A::Prepare,
+          "gapless queue: Play Next in the window re-arms the new next track");
+    qi.armedIndex = qi.nextIndex;
+    qi.armedPath = qi.nextPath;
+    q.moveTrack(qi.armedIndex, 1);  // the armed row moves one down: no longer next
+    qi.nextIndex = q.next(true);
+    qi.nextPath = q.track(qi.nextIndex).path;
+    check(qi.nextPath == "/m/2.flac" && planGaplessArm(qi).action == A::Prepare, "gapless queue: moving the armed row re-arms");
+    qi.armedIndex = qi.nextIndex;
+    qi.armedPath = qi.nextPath;
+    q.removeTrack(q.next(true) + 1);  // a row after the next one: nothing changes
+    qi.nextIndex = q.next(true);
+    qi.nextPath = q.track(qi.nextIndex).path;
+    check(planGaplessArm(qi).action == A::Keep, "gapless queue: removing another row keeps the arm");
+    q.setShuffle(true);
+    const int sn = q.next(true);
+    qi.nextIndex = sn;
+    qi.nextPath = sn >= 0 ? q.track(sn).path : std::string();
+    const GaplessArmPlan sp = planGaplessArm(qi);
+    check(sn >= 0 && ((qi.nextPath == qi.armedPath && sp.action == A::Keep && sp.index == sn) ||
+                      (qi.nextPath != qi.armedPath && sp.action == A::Prepare && sp.index == sn)),
+          "gapless queue: Shuffle on: the shuffled successor is what is armed");
+    q.clear();
+
+    // onGaplessAdvance after an edit made once the change was committed: the heard track's row.
+    MusicQueue fq;
+    fq.set({"/m/1.flac", "/m/2.flac", "/m/3.flac", "/m/2.flac"}, 2, nullptr, MusicQueue::Probe::Defer);
+    fq.setRepeat(MusicQueue::Repeat::All);
+    check(fq.findAfterCurrent("/m/2.flac") == 3, "gapless follow: the first row with the path after the current one");
+    check(fq.findAfterCurrent("/m/1.flac") == 0, "gapless follow: wraps in play order");
+    check(fq.findAfterCurrent("/m/3.flac") == 2, "gapless follow: the current row comes last");
+    check(fq.findAfterCurrent("/m/gone.flac") == -1 && fq.findAfterCurrent("") == -1, "gapless follow: no such row: -1");
+    fq.setCurrent(0);
+    fq.addTracks({"/m/new.flac"}, true);  // Play Next after the change to row 2 was made
+    const int armedRow = fq.findAfterCurrent("/m/2.flac");
+    check(fq.next(true) >= 0 && fq.track(fq.next(true)).path == "/m/new.flac" && armedRow >= 0 &&
+              fq.track(armedRow).path == "/m/2.flac",
+          "gapless follow: Play Next in the last second: the heard track is still found (not cut off)");
+    fq.clear();
+}
+
+#ifdef PIXELVR_HAVE_PULSE
+namespace {
+struct GaplessRun {
+    bool opened = false;
+    bool prepared = false;
+    int changes = 0;
+    std::string path, fingerprint;
+    double durBefore = 0.0, durAfter = 0.0, posAfter = -1.0;
+    bool durationHeld = true;  // duration() unchanged until the change
+    double prepareMs = 0.0, cancelMs = 0.0, maxTakeMs = 0.0;
+    double commitToTakeSec = -1.0;  // from Committed (first seen) to the change taken
+    int commits = 0;
+    int uncommitted = 0;  // 1 = cancelNext sent while committed, 2 = undone (state None)
+    bool reprepared = false;
+    bool ended = false;
+    std::vector<int16_t> pcm;  // interleaved stereo
+};
+
+// Plays `a` into a capture sink with `b` prepared as the next track, until the end (real time).
+struct GaplessOpts {
+    double seekAfterCommit = -1.0;  // seek (in A's time) as soon as the change is committed
+    double holdTakeSec = -1.0;      // >= 0: no takeTrackChange until this long after the commit, then seek(1.0)
+    bool uncommit = false;          // cancelNext once committed; when undone, prepare B again
+};
+GaplessRun runGapless(const std::string& a, const std::string& b, const GaplessOpts& go = {},
+                      std::vector<double>* posTrace = nullptr) {
+    GaplessRun r;
+    std::mutex m;
+    std::vector<int16_t> cap;
+    MediaEngine e;
+    e.setAudioSinkForTest([&](const int16_t* p, size_t frames) {
+        std::lock_guard<std::mutex> lk(m);
+        cap.insert(cap.end(), p, p + frames * 2);
+    });
+    if (!e.open(a)) return r;
+    r.opened = true;
+    r.durBefore = e.duration();
+    NextTrackOptions o;
+    o.fingerprint = [](const std::string&) { return std::string("fp-test"); };
+    auto t0 = std::chrono::steady_clock::now();
+    r.prepared = e.prepareNext(b, o);
+    r.prepareMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    bool seeked = false;
+    std::chrono::steady_clock::time_point committedAt{};
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    while (std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        const MediaEngine::NextState ns = e.nextState();
+        if (ns == MediaEngine::NextState::Committed && committedAt == std::chrono::steady_clock::time_point{}) {
+            committedAt = std::chrono::steady_clock::now();
+            ++r.commits;
+        }
+        if (go.seekAfterCommit >= 0.0 && !seeked && ns == MediaEngine::NextState::Committed) {
+            e.seek(go.seekAfterCommit);
+            seeked = true;
+        }
+        if (go.uncommit && r.uncommitted == 0 && ns == MediaEngine::NextState::Committed) {
+            e.cancelNext();
+            r.uncommitted = 1;
+        } else if (go.uncommit && r.uncommitted == 1 && ns == MediaEngine::NextState::None) {
+            r.uncommitted = 2;  // undone: the app prepares the (right) next track again
+            r.reprepared = e.prepareNext(b, o);
+            committedAt = {};
+        }
+        if (go.holdTakeSec >= 0.0) {
+            if (committedAt == std::chrono::steady_clock::time_point{} ||
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - committedAt).count() < go.holdTakeSec) {
+                if (posTrace) posTrace->push_back(e.position());
+                continue;
+            }
+            if (!seeked) {
+                e.seek(1.0);  // in A's time: the app has not taken the change
+                seeked = true;
+            }
+        }
+        MediaEngine::TrackChange tc;
+        t0 = std::chrono::steady_clock::now();
+        const bool got = e.takeTrackChange(tc);
+        r.maxTakeMs = std::max(r.maxTakeMs, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+        if (got) {
+            ++r.changes;
+            if (committedAt != std::chrono::steady_clock::time_point{}) {
+                r.commitToTakeSec = std::chrono::duration<double>(std::chrono::steady_clock::now() - committedAt).count();
+            }
+            r.path = tc.path;
+            r.fingerprint = tc.fingerprint;
+            r.posAfter = e.position();
+            r.durAfter = e.duration();
+        } else if (r.changes == 0 && e.duration() != r.durBefore) {
+            r.durationHeld = false;
+        }
+        if (posTrace) posTrace->push_back(e.position());
+        if (e.eof()) {
+            r.ended = true;
+            break;
+        }
+    }
+    e.close();
+    r.pcm = std::move(cap);
+    return r;
+}
+
+// Longest run of near-silent samples (left channel) and largest step between neighbours, between
+// `from` and `to` frames.
+void gapStats(const std::vector<int16_t>& pcm, size_t from, size_t to, int& longestQuiet, int& maxStep) {
+    longestQuiet = 0;
+    maxStep = 0;
+    int run = 0;
+    const size_t frames = pcm.size() / 2;
+    to = std::min(to, frames);
+    for (size_t i = from; i < to; ++i) {
+        const int v = pcm[i * 2];
+        run = std::abs(v) < 50 ? run + 1 : 0;
+        longestQuiet = std::max(longestQuiet, run);
+        if (i > from) maxStep = std::max(maxStep, std::abs(v - pcm[(i - 1) * 2]));
+    }
+}
+}  // namespace
+
+static void testGaplessSplice() {
+    std::printf("== Gapless: one tone cut in two, played as two tracks (MediaEngine, capture sink)\n");
+    if (!haveTool("ffmpeg")) {
+        skip("ffmpeg CLI not available: skipping the gapless splice checks");
+        return;
+    }
+    const std::string dir = g_dir + "/gapless";
+    fs::create_directories(dir);
+    // Log lines of the whole group go to a file: no fixture name may appear in them.
+    const std::string logPath = dir + "/log.txt";
+    std::fflush(stderr);
+    const int savedErr = dup(2);
+    const int logFd = ::open(logPath.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0600);
+    if (logFd >= 0) dup2(logFd, 2);
+    log::set_detailed(false);
+
+    constexpr double kAmp = 0.5 * 32767.0;  // -6 dB
+    struct Src {
+        int rate;
+        int cut;
+    };
+    auto makeSource = [&](int rate) {
+        const std::string out = dir + "/gapfix_src" + std::to_string(rate) + ".wav";
+        const std::string tone = "0.5*sin(2*PI*997*t)";
+        if (!runCmd("ffmpeg -v error -y -f lavfi -i \"aevalsrc=" + tone + "|" + tone + ":s=" + std::to_string(rate) +
+                    ":d=4\" -c:a pcm_s16le \"" + out + "\"")) {
+            return std::string();
+        }
+        return out;
+    };
+    const std::string src48 = makeSource(48000), src44 = makeSource(44100);
+    const std::string ref48 = dir + "/gapfix_ref48.raw";
+    const bool haveRef = !src48.empty() && runCmd("ffmpeg -v error -y -i \"" + src48 + "\" -f s16le \"" + ref48 + "\"");
+    std::vector<int16_t> ref;
+    if (haveRef) {
+        std::ifstream in(ref48, std::ios::binary);
+        std::vector<char> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        ref.resize(bytes.size() / 2);
+        std::memcpy(ref.data(), bytes.data(), ref.size() * 2);
+    }
+    struct Case {
+        const char* name;
+        const char* ext;
+        const char* codec;
+        int rate;
+        bool lossless;
+    };
+    const Case cases[] = {
+        {"flac", "flac", "-c:a flac", 48000, true},
+        {"wav", "wav", "-c:a pcm_s16le", 48000, true},
+        {"mp3", "mp3", "-c:a libmp3lame -b:a 192k", 48000, false},
+        {"m4a/aac", "m4a", "-c:a aac -b:a 192k", 48000, false},
+        {"opus", "opus", "-c:a libopus -b:a 160k", 48000, false},
+        {"vorbis", "ogg", "-c:a libvorbis -q:a 6", 48000, false},
+        {"flac 44.1 kHz", "flac", "-c:a flac", 44100, true},
+    };
+    std::vector<std::string> summary;
+    std::string firstA, firstB;
+    int firstCut = 0;
+    for (const Case& cs : cases) {
+        const std::string& src = cs.rate == 48000 ? src48 : src44;
+        if (src.empty()) {
+            skip(std::string("gapless ") + cs.name + ": no source tone");
+            continue;
+        }
+        const int cut = cs.rate == 48000 ? 120017 : 110261;  // (2.5 s + a bit: A and B differ in length)
+        const std::string tag = std::string(cs.ext) + std::to_string(cs.rate);
+        const std::string a = dir + "/gapfix_A_" + tag + "." + cs.ext, b = dir + "/gapfix_B_" + tag + "." + cs.ext;
+        const bool made =
+            runCmd("ffmpeg -v error -y -i \"" + src + "\" -af \"atrim=end_sample=" + std::to_string(cut) +
+                   ",asetpts=PTS-STARTPTS\" " + cs.codec + " \"" + a + "\"") &&
+            runCmd("ffmpeg -v error -y -i \"" + src + "\" -af \"atrim=start_sample=" + std::to_string(cut) +
+                   ",asetpts=PTS-STARTPTS\" " + cs.codec + " \"" + b + "\"");
+        if (!made) {
+            skip(std::string("gapless ") + cs.name + ": encoder missing");
+            continue;
+        }
+        if (firstA.empty()) {
+            firstA = a;
+            firstB = b;
+            firstCut = cut;
+        }
+        const GaplessRun r = runGapless(a, b);
+        const std::string n = std::string("gapless ") + cs.name + ": ";
+        check(r.opened && r.prepared, n + "opened, next track prepared");
+        check(r.changes == 1 && r.path == b && r.fingerprint == "fp-test", n + "one track change, to B, fingerprint from the worker");
+        check(r.posAfter >= 0.0 && r.posAfter < 0.5, n + "position restarts near 0 at the change (" + std::to_string(r.posAfter) + ")");
+        const double durA = static_cast<double>(cut) / cs.rate, durB = 4.0 - durA;
+        check(std::fabs(r.durBefore - durA) < 0.1 && std::fabs(r.durAfter - durB) < 0.1 && r.durationHeld,
+              n + "duration is A's until the change, then B's");
+        check(r.commitToTakeSec > 0.0 && r.commitToTakeSec < 2.0,
+              n + "committed at most ~1.5 s before it is heard (" + std::to_string(r.commitToTakeSec) + " s)");
+        check(r.prepareMs < 1.0 && r.maxTakeMs < 1.0,
+              n + "prepareNext / takeTrackChange are cheap (" + std::to_string(r.prepareMs) + " / " +
+                  std::to_string(r.maxTakeMs) + " ms)");
+        check(r.ended, n + "eof after B");
+        const long long frames = static_cast<long long>(r.pcm.size() / 2);
+        const long long delta = frames - 4LL * 48000;
+        int quiet = 0, step = 0;
+        const size_t margin = 960;  // 20 ms
+        gapStats(r.pcm, margin, r.pcm.size() / 2 > margin ? r.pcm.size() / 2 - margin : 0, quiet, step);
+        const double maxSlope = kAmp * 2.0 * M_PI * 997.0 / 48000.0;
+        if (cs.lossless) {
+            const bool resampled = cs.rate != 48000;  // (one resampler across the joint: continuous)
+            check(quiet <= 2, n + "no silence anywhere between the tracks (longest quiet run " + std::to_string(quiet) + ")");
+            check(step <= 1.5 * maxSlope, n + "no click at the joint (largest step " + std::to_string(step) + ", tone " +
+                                              std::to_string(static_cast<int>(maxSlope)) + ")");
+            if (resampled) {
+                check(std::llabs(delta) <= 2, n + "as long as the source at 48 kHz (" + std::to_string(delta) + " frames)");
+            } else {
+                check(delta == 0, n + "exactly as long as the source (" + std::to_string(delta) + " frames)");
+                check(haveRef && r.pcm.size() == ref.size() && std::equal(r.pcm.begin(), r.pcm.end(), ref.begin()),
+                      n + "sample-exact against the uncut source");
+            }
+        } else {
+            // A lossy encoder rings at a hard cut in any player: compared with FFmpeg's own decode of A
+            // and B one after the other, nothing may be added (silence) or lost at the joint.
+            const std::string ra = dir + "/gapfix_ra.raw", rb = dir + "/gapfix_rb.raw";
+            std::vector<int16_t> refAB;
+            if (runCmd("ffmpeg -v error -y -i \"" + a + "\" -f s16le -ar 48000 -ac 2 \"" + ra + "\"") &&
+                runCmd("ffmpeg -v error -y -i \"" + b + "\" -f s16le -ar 48000 -ac 2 \"" + rb + "\"")) {
+                for (const std::string& f : {ra, rb}) {
+                    std::ifstream in(f, std::ios::binary);
+                    std::vector<char> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+                    const size_t at = refAB.size();
+                    refAB.resize(at + bytes.size() / 2);
+                    std::memcpy(refAB.data() + at, bytes.data(), (bytes.size() / 2) * 2);
+                }
+            }
+            int refQuiet = 0, refStep = 0;
+            gapStats(refAB, margin, refAB.size() / 2 > margin ? refAB.size() / 2 - margin : 0, refQuiet, refStep);
+            const long long refDelta = static_cast<long long>(refAB.size() / 2) - 4LL * 48000;
+            const bool aacPadding = std::string(cs.ext) == "m4a";
+            check(!refAB.empty() && quiet <= std::max(2, aacPadding ? 2 : refQuiet),
+                  n + "no silence between the tracks (longest quiet run " + std::to_string(quiet) + ", FFmpeg alone " +
+                      std::to_string(refQuiet) + ")");
+            if (aacPadding) {
+                // (The edit list's length cuts the padding; FFmpeg's muxer writes it a few samples short.)
+                check(std::llabs(delta) <= 96, n + "encoder padding cut (" + std::to_string(delta) +
+                                                   " frames vs source; FFmpeg alone " + std::to_string(refDelta) + ")");
+            } else {
+                check(step <= std::max(1.5 * maxSlope, 1.1 * refStep + 50.0),
+                      n + "the joint is as FFmpeg decodes the two files (largest step " + std::to_string(step) +
+                          ", FFmpeg alone " + std::to_string(refStep) + ")");
+                check(delta == refDelta, n + "as long as FFmpeg's decode (" + std::to_string(delta) + " frames vs source)");
+            }
+        }
+        summary.push_back(std::string(cs.name) + ": " + std::to_string(delta) + " frames vs source, quiet " +
+                          std::to_string(quiet) + ", step " + std::to_string(step));
+    }
+
+    if (!firstA.empty()) {
+        // A seek while the change is on its way (swapped, not heard yet): back to A, nothing changes.
+        std::vector<double> trace;
+        GaplessOpts seekGo;
+        seekGo.seekAfterCommit = 1.0;
+        const GaplessRun r = runGapless(firstA, firstB, seekGo, &trace);
+        double maxPos = 0.0;
+        for (double p : trace) maxPos = std::max(maxPos, p);
+        check(r.changes == 0 && r.ended, "gapless seek in flight: back to A, no change, A ends normally");
+        check(maxPos < r.durBefore + 0.2, "gapless seek in flight: position stays in A");
+        const long long frames = static_cast<long long>(r.pcm.size() / 2);
+        check(frames > 48000 && frames < 3 * 48000, "gapless seek in flight: only A's sound after the seek (" +
+                                                        std::to_string(frames) + " frames)");
+
+        // The change was heard but the app had not taken it yet when it seeked (in A's time): back to A.
+        GaplessOpts heldGo;
+        heldGo.holdTakeSec = 2.0;
+        std::vector<double> heldTrace;
+        const GaplessRun h = runGapless(firstA, firstB, heldGo, &heldTrace);
+        check(h.changes == 0 && h.ended, "gapless seek after the change was heard, not taken: back to A, no change");
+        const long long hFrames = static_cast<long long>(h.pcm.size() / 2);
+        // A to its end (~2.5 s) + what of B was heard + A again from 1.0 s (~1.5 s); B's rest is not played.
+        check(hFrames > static_cast<long long>(firstCut) + 48000 && hFrames < static_cast<long long>(firstCut) + 2 * 48000 + 24000,
+              "gapless seek after the change was heard: A's rest plays after it, not B's (" + std::to_string(hFrames) + " frames)");
+
+        // B still being read after the app took the change (B longer than the decode-ahead): the file's
+        // own I/O keeps calling the interrupt callback it was opened with, which must outlive the
+        // source takeTrackChange lets go of. (A freed one is only reliably caught by an ASan build of
+        // music_test; here the track must play to its end with no read errors.)
+        const std::string la = dir + "/gapfix_LA.wav", lb = dir + "/gapfix_LB.wav";
+        if (!src48.empty() &&
+            runCmd("ffmpeg -v error -y -i \"" + src48 + "\" -af \"atrim=end_sample=48000,asetpts=PTS-STARTPTS\" -c:a pcm_s16le \"" + la + "\"") &&
+            runCmd("ffmpeg -v error -y -i \"" + src48 + "\" -af \"atrim=start_sample=48000,asetpts=PTS-STARTPTS\" -c:a pcm_s16le \"" + lb + "\"")) {
+            std::fflush(stderr);
+            const auto logBefore = fs::file_size(logPath);
+            const GaplessRun l = runGapless(la, lb);
+            std::fflush(stderr);
+            std::string tail;
+            {
+                std::ifstream lin(logPath);
+                lin.seekg(static_cast<std::streamoff>(logBefore));
+                tail.assign((std::istreambuf_iterator<char>(lin)), std::istreambuf_iterator<char>());
+            }
+            const long long lDelta = static_cast<long long>(l.pcm.size() / 2) - 4LL * 48000;
+            check(l.changes == 1 && l.ended && lDelta == 0 && tail.find("ends early") == std::string::npos &&
+                      tail.find("read error") == std::string::npos,
+                  "gapless: a next track still read after the change plays to its end (" + std::to_string(lDelta) +
+                      " frames vs source)");
+        } else {
+            skip("gapless: no long next-track fixture");
+        }
+
+        // A queue edit right after the commit: the change is undone, and B prepared again changes gaplessly.
+        GaplessOpts unGo;
+        unGo.uncommit = true;
+        const GaplessRun u = runGapless(firstA, firstB, unGo);
+        check(u.uncommitted == 2 && u.reprepared, "gapless un-commit: cancelNext after the commit undoes the change");
+        check(u.commits == 2 && u.changes == 1 && u.path == firstB && u.ended,
+              "gapless un-commit: the next track prepared again is changed to once");
+        const long long uDelta = static_cast<long long>(u.pcm.size() / 2) - 4LL * 48000;
+        int uQuiet = 0, uStep = 0;
+        gapStats(u.pcm, 960, u.pcm.size() / 2 > 960 ? u.pcm.size() / 2 - 960 : 0, uQuiet, uStep);
+        check(uDelta == 0 && uQuiet <= 2,
+              "gapless un-commit: none of B's dropped sound is heard, the joint stays gapless (" + std::to_string(uDelta) +
+                  " frames vs source, quiet " + std::to_string(uQuiet) + ")");
+
+        MediaEngine e;
+        e.setAudioSinkForTest([](const int16_t*, size_t) {});
+        if (e.open(firstA)) {
+            NextTrackOptions o;
+            auto t0 = std::chrono::steady_clock::now();
+            e.prepareNext(firstB, o);
+            e.cancelNext();
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            check(ms < 2.0 && e.nextState() == MediaEngine::NextState::None, "gapless: cancelNext while preparing is instant (" +
+                                                                                  std::to_string(ms) + " ms)");
+            check(!e.prepareNext("http://127.0.0.1:9/x.mp3", o) && !e.prepareNext("https://h/x.flac", o),
+                  "gapless: http(s) next tracks are refused");
+            check(!e.prepareNext(dir + "/x.pvrv", o), "gapless: vault files are refused");
+            auto waitState = [&] {
+                for (int i = 0; i < 400 && e.nextState() == MediaEngine::NextState::Preparing; ++i) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                }
+                return e.nextState();
+            };
+            const std::string video = dir + "/gapfix_video.mkv";
+            if (runCmd("ffmpeg -v error -y -f lavfi -i testsrc=d=1:s=64x48 -f lavfi -i \"sine=d=1\" -c:v mpeg4 -c:a pcm_s16le \"" +
+                       video + "\"")) {
+                check(e.prepareNext(video, o) && waitState() == MediaEngine::NextState::Declined,
+                      "gapless: a video as the next track is declined (normal open)");
+            } else {
+                skip("gapless: no video fixture");
+            }
+            NextTrackOptions shortCap;
+            shortCap.maxDurationSec = 1.0;
+            check(e.prepareNext(firstB, shortCap) && waitState() == MediaEngine::NextState::Declined,
+                  "gapless: a track over the length cap is declined (resume positions keep the normal open)");
+            e.cancelNext();
+            check(e.prepareNext(firstB, o) && waitState() == MediaEngine::NextState::Ready, "gapless: prepared again: ready");
+            e.close();
+            check(e.nextState() == MediaEngine::NextState::None, "gapless: close() drops the prepared track");
+        } else {
+            check(false, "gapless: open A again");
+        }
+    }
+
+    std::fflush(stderr);
+    if (logFd >= 0) {
+        dup2(savedErr, 2);
+        ::close(logFd);
+    }
+    ::close(savedErr);
+    std::ifstream lin(logPath);
+    const std::string logText((std::istreambuf_iterator<char>(lin)), std::istreambuf_iterator<char>());
+    check(!logText.empty() && logText.find("gapfix") == std::string::npos,
+          "gapless: no fixture name in the log without Detailed Logs");
+    check(logText.find("gapless change to the next track") != std::string::npos, "gapless: the change is logged (no names)");
+    for (const std::string& line : summary) std::printf("      %s\n", line.c_str());
+}
+#endif
+
 int main(int argc, char** argv) {
     if (argc < 2) {
         std::printf("usage: music_test <scratch dir>\n");
@@ -1787,6 +2354,10 @@ int main(int argc, char** argv) {
     testPlaylistStage3(home);
     testPlaylistLinks(home);
     MusicAppTest::run(home);
+    testGaplessPlan();
+#ifdef PIXELVR_HAVE_PULSE
+    testGaplessSplice();
+#endif
 
     std::printf("\n%d checks, %d failed, %d skipped\n", checks, failures, skips);
     return failures == 0 ? 0 : 1;

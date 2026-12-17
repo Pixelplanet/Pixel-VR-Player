@@ -296,6 +296,11 @@ shuffle — remembered across sessions) and controller (bumpers tap for previous
 brings the dock back). Opening a single track plays that track; **Play Folder** (Options menu on a
 track or folder card, or `~/Music` in Files) queues the whole folder.
 
+Tracks of a queue play **gaplessly**: the next track opens in the background during the last 15 s
+of the current one and starts on the exact sample after it (local files and SMB, SFTP and WebDAV
+shares; FLAC, WAV, MP3, Opus, Vorbis and M4A). Vault tracks, web streams, videos in the queue and
+tracks of 20 minutes or more keep the normal track change.
+
 Music playlists use `.m3u`, `.m3u8` and `.pls` files; player playlists are UTF-8 `.m3u8` files stored
 under `~/Music/Playlists`. Existing playlists in `~/.config/pixelvr/playlists` migrate on the first
 library scan. Migrated tracks keep their original locations, and a name clash imports the old file

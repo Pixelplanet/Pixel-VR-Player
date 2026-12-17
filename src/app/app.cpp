@@ -862,6 +862,7 @@ void App::loadMedia(const std::string& path, int slot, bool fromQueue) {
 
     sc.openFromQueue = fromQueue;
     sc.openSameFile = sameFile;
+    sc.gapless = {};  // (engine.open() drops a next track it was preparing)
     sc.openStartedAt = std::chrono::steady_clock::now();
     sc.opening = true;
     sc.openState.store(MediaOpenResult::Pending, std::memory_order_release);
@@ -2634,6 +2635,152 @@ void App::playQueueTrack(int slot, int index) {
 #endif
 }
 
+#ifdef PIXELVR_HAVE_MEDIA
+void App::updateGapless(int slot) {
+    ScreenState& sc = screens_[slot];
+    // The engine went on to the next track by itself, and it is heard now: follow it. (Not while an
+    // open owns the engine: open() / close() write what takeTrackChange swaps.)
+    MediaEngine::TrackChange tc;
+    if (!sc.opening && !sc.openAbandoned && sc.engine.takeTrackChange(tc)) {
+        onGaplessAdvance(slot, tc);
+        return;
+    }
+    if (sc.engine.eof()) {
+        // No gapless change (nothing ready in time, a failed or declined next track, the queue's
+        // end): the normal open, which also says why a track can't be played.
+        sc.engine.cancelNext();
+        sc.gapless = {};
+        const int next = sc.queue.next(true);
+        if (next >= 0) {
+            playQueueTrack(slot, next);
+        } else if (!sc.engine.paused()) {
+            sc.engine.setPaused(true);  // end of the queue: stop on the last track
+        }
+        return;
+    }
+    if (sc.opening) return;
+    const double duration = sc.engine.duration();
+    const double position = sc.engine.position();
+    const bool armed = !sc.gapless.path.empty();
+    // (Cheap way out on most frames: far from the end with nothing armed, nothing to do.)
+    if (!armed && !(duration > 0.0 && duration - position <= kGaplessLeadSec)) return;
+    const auto now = std::chrono::steady_clock::now();
+    if (now - sc.gapless.lastPlan < std::chrono::milliseconds(100)) return;
+    sc.gapless.lastPlan = now;
+
+    const int next = sc.queue.next(true);
+    const std::string nextPath = next >= 0 ? sc.queue.track(next).path : std::string();
+    GaplessConditions c;
+    c.screenReady = sc.open && !sc.opening && !sc.openAbandoned && sc.musicScreen && !sc.web && !sc.webSuspended;
+    c.networkPaused = sc.musicNetworkPaused;
+    c.deferredLoad = sc.hasDeferredLoad;
+    c.bench = !benchScriptPath_.empty();
+    c.duration = duration;
+    auto privatePath = [](const std::string& p) {
+        return VaultManager::isPrivatePath(p) || vaultcrypto::hasExtension(p) ||
+               (isRemotePath(p) && SmbCredentialsManager::isVaultShareUri(p));
+    };
+    c.currentPrivate = privatePath(sc.path);
+    if (!nextPath.empty()) {
+        c.nextPrivate = privatePath(nextPath);
+        c.nextLoginBlocked = isRemotePath(nextPath) && SmbCredentialsManager::instance().loginBlocked(nextPath);
+        c.nextUnfinished = browser_.isUnfinishedDownload(nextPath);
+    }
+    std::string enginePath;
+    const MediaEngine::NextState st = sc.engine.nextState(&enginePath);
+    GaplessArmInput in;
+    in.eligible = gaplessEligible(c, nextPath);
+    in.committed = st == MediaEngine::NextState::Committed;
+    in.position = position;
+    in.duration = duration;
+    in.nextIndex = next;
+    in.nextPath = nextPath;
+    in.armedIndex = sc.gapless.index;
+    // (Once committed, what the engine switched to counts: this screen's arm may be cleared already.)
+    in.armedPath = in.committed ? enginePath : sc.gapless.path;
+    in.engineHasArmed = armed && (sc.gapless.refused || (st != MediaEngine::NextState::None && enginePath == sc.gapless.path));
+    in.sinceLastPrepareSec = std::chrono::duration<double>(now - sc.gapless.lastPrepare).count();
+    const GaplessArmPlan plan = planGaplessArm(in);
+    switch (plan.action) {
+    case GaplessArmPlan::Action::None:
+        break;
+    case GaplessArmPlan::Action::Keep:
+        sc.gapless.index = plan.index;  // (the same track, its row renumbered by an edit)
+        if (in.committed) sc.gapless.path = enginePath;
+        break;
+    case GaplessArmPlan::Action::Cancel:
+        sc.engine.cancelNext();
+        sc.gapless = {};
+        break;
+    case GaplessArmPlan::Action::Prepare: {
+        NextTrackOptions opts;
+        opts.maxDurationSec = kGaplessMaxTrackSec;
+        opts.fingerprint = &PlaybackMemory::fingerprintOf;  // (on the engine's worker)
+        const bool started = sc.engine.prepareNext(nextPath, opts);
+        sc.gapless.index = plan.index;
+        sc.gapless.path = nextPath;
+        sc.gapless.refused = !started;  // (not asked again for this path: the normal open handles it)
+        sc.gapless.lastPrepare = now;
+        break;
+    }
+    }
+}
+
+void App::applyMusicTrackInfo(int slot, const std::string& path, int queueIndex) {
+    ScreenState& sc = screens_[slot];
+    AudioTags tags = sc.engine.audioTags();
+    if (tags.duration <= 0.0 && sc.engine.duration() > 0.0) tags.duration = sc.engine.duration();
+    sc.musicTags = tags;
+    sc.queue.updateTrackTags(queueIndex, path, tags);
+    sc.queue.startProbe();
+    sc.musicScroll.revealPending = true;
+    updateMusicView(slot);
+}
+
+void App::onGaplessAdvance(int slot, const MediaEngine::TrackChange& tc) {
+    ScreenState& sc = screens_[slot];
+    MusicQueue& q = sc.queue;
+    // The row by path, never by index alone (Play Next, moves and removals renumber rows).
+    int index = -1;
+    if (sc.gapless.index >= 0 && sc.gapless.index < q.size() && q.track(sc.gapless.index).path == tc.path) {
+        index = sc.gapless.index;
+    } else if (const int n = q.next(true); n >= 0 && q.track(n).path == tc.path) {
+        index = n;
+    } else {
+        // An edit after the change was made (Play Next, a move): the track that is heard now is
+        // still in the queue, so follow it rather than cut it off.
+        index = q.findAfterCurrent(tc.path);
+    }
+    sc.gapless = {};
+    if (index < 0) {
+        // Its row went away in the last seconds: play what the queue says comes next instead.
+        const int n = q.next(true);
+        if (n >= 0) {
+            playQueueTrack(slot, n);
+        } else if (!sc.engine.paused()) {
+            sc.engine.setPaused(true);
+        }
+        return;
+    }
+    q.setCurrent(index);
+    sc.path = tc.path;
+    sc.fingerprint = tc.fingerprint;
+    pluginNamePath_[slot].clear();  // (re-read the reported name)
+    applyMusicTrackInfo(slot, tc.path, index);
+    const auto now = std::chrono::steady_clock::now();
+    sc.openedAt = now;
+    sc.seenDecoderChanges = sc.engine.decoderChanges();
+    sc.earlyEndShown = false;
+    sc.stallPos = -1.0;
+    sc.stallSince = now;
+    sc.stalled = false;
+    sc.skippedNote.clear();
+    sc.skippedTracks = 0;
+    sc.openQueueTries = 0;
+    PIXELVR_LOG_INFO("Loaded %s on screen %d (gapless)", log::shown(VaultManager::forLog(tc.path)).c_str(), slot + 1);
+}
+#endif
+
 bool App::isMusicScreen(int slot) const {
 #ifdef PIXELVR_HAVE_MEDIA
     if (slot < 0 || slot >= VulkanRenderer::kMaxVideoSlots) return false;
@@ -3053,6 +3200,7 @@ void App::closeMedia(int slot) {
     if (slot < 0) slot = selectedScreen_;
     ScreenState& sc = screens_[slot];
     sc.loop = false;  // (Loop belongs to what was open)
+    sc.gapless = {};
 #ifdef PIXELVR_HAVE_MEDIA
     cancelPendingOpen(slot);
 #endif
@@ -8317,16 +8465,10 @@ int App::run() {
                     sound->setMuted(mute);
                     sound->setVolume(sc.volume);
                 }
-                // Music: the next track when one ends. (A picture screen is never a music queue, and
-                // while its clip's open runs, the engine's audioOnly is not read: see clipEngineOpening.)
-                if (!sc.picture && sc.engine.audioOnly() && sc.engine.eof() && !sc.queue.empty()) {
-                    const int next = sc.queue.next(true);
-                    if (next >= 0) {
-                        playQueueTrack(slot, next);
-                    } else if (!sc.engine.paused()) {
-                        sc.engine.setPaused(true);  // end of the queue: stop on the last track
-                    }
-                }
+                // Music: the next track, gapless when the engine has it ready, else when one ends.
+                // (A picture screen is never a music queue, and while its clip's open runs, the
+                // engine's audioOnly is not read: see clipEngineOpening.)
+                if (!sc.picture && sc.engine.audioOnly() && !sc.queue.empty()) updateGapless(slot);
             }
             for (int slot = 0; slot < VulkanRenderer::kMaxVideoSlots; ++slot) {
                 updateMusicView(slot);
