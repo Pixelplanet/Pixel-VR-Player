@@ -159,7 +159,7 @@ struct Decoder {
             if (rc == 0) {
                 const int64_t pts = videoTimestamp(*frame);
                 if (frame->decode_error_flags || (frame->flags & AV_FRAME_FLAG_CORRUPT) || pts == AV_NOPTS_VALUE ||
-                    (lastDecoded != AV_NOPTS_VALUE && pts <= lastDecoded)) return false;
+                    (lastDecoded != AV_NOPTS_VALUE && pts < lastDecoded)) return false;
                 lastDecoded = pts;
                 return true;
             }
@@ -198,6 +198,13 @@ struct Decoder {
         return {};
     }
 
+    Picture nextAfter(int64_t anchor) {
+        for (Picture picture = nextPicture(); picture.first; picture = nextPicture()) {
+            if (picture.timestamp() > anchor) return picture;
+        }
+        return {};
+    }
+
     // Accept a result only when the scan actually reaches the anchor as a complete picture.
     Picture scan(const Request& req) {
         Picture previous;
@@ -206,11 +213,11 @@ struct Decoder {
             const int64_t pts = current.timestamp();
             if (!current.first || pts > req.anchor) return {};
             if (pts == req.anchor) {
-                if (req.direction > 0) return nextPicture();
+                if (req.direction > 0) return nextAfter(req.anchor);
                 if (previous.first) lookahead = std::move(current);
                 return previous;
             }
-            if (req.direction < 0) previous = std::move(current);
+            if (req.direction < 0 && pts != previous.timestamp()) previous = std::move(current);
         }
     }
 
@@ -219,7 +226,7 @@ struct Decoder {
         if (!codec && !open()) return {};
         Picture picture;
         if (req.direction > 0 && cursor == req.anchor) {
-            picture = lookahead.first ? std::exchange(lookahead, Picture{}) : nextPicture();
+            picture = lookahead.first ? std::exchange(lookahead, Picture{}) : nextAfter(req.anchor);
         } else {
             lookahead = {};
             // A keyframe can be indexed by DTS rather than PTS, so even the closed upper bound

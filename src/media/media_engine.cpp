@@ -5381,12 +5381,16 @@ bool MediaEngine::latestFrame(VideoFrame& out) {
     const bool step = paused && impl_->takingMainStepLocked();
     if (paused && impl_->primed && !step) return false;
     auto& q = impl_->swQueue;
+    while (step && !q.empty() && q.front().ptsTicks == impl_->shownTicks) {
+        q.pop_front();
+        impl_->queueCv.notify_one();
+    }
     if (q.empty()) {
         if (step && (impl_->eof.load() || impl_->decoderFailed.load() ||
                      std::chrono::steady_clock::now() >= impl_->stepDeadline)) impl_->failStepLocked();
         return false;
     }
-    if (step && (q.front().ptsTicks == AV_NOPTS_VALUE || q.front().ptsTicks <= impl_->shownTicks)) {
+    if (step && (q.front().ptsTicks == AV_NOPTS_VALUE || q.front().ptsTicks < impl_->shownTicks)) {
         impl_->failStepLocked();
         return false;
     }
@@ -5444,12 +5448,17 @@ bool MediaEngine::latestDrmFrame(DrmVideoFrame& out) {
     const bool step = paused && impl_->takingMainStepLocked();
     if (paused && impl_->primed && !step) return false;
     auto& q = impl_->drmQueue;
+    while (step && !q.empty() && q.front().ptsTicks == impl_->shownTicks) {
+        if (q.front().fd >= 0) ::close(q.front().fd);
+        q.pop_front();
+        impl_->queueCv.notify_one();
+    }
     if (q.empty()) {
         if (step && (impl_->eof.load() || impl_->decoderFailed.load() ||
                      std::chrono::steady_clock::now() >= impl_->stepDeadline)) impl_->failStepLocked();
         return false;
     }
-    if (step && (q.front().ptsTicks == AV_NOPTS_VALUE || q.front().ptsTicks <= impl_->shownTicks)) {
+    if (step && (q.front().ptsTicks == AV_NOPTS_VALUE || q.front().ptsTicks < impl_->shownTicks)) {
         impl_->failStepLocked();
         return false;
     }

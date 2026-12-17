@@ -32,6 +32,7 @@ struct Reference {
     AVPacket* packet = av_packet_alloc();
     AVFrame* frame = av_frame_alloc();
     std::vector<int64_t> stamps;
+    size_t repeatedStamps = 0;
     double tick = 0.0;
 
     ~Reference() {
@@ -61,7 +62,7 @@ struct Reference {
             while ((rc = avcodec_receive_frame(codec, frame)) == 0) {
                 const int64_t pts = frame->best_effort_timestamp != AV_NOPTS_VALUE
                     ? frame->best_effort_timestamp : frame->pts;
-                if (pts == AV_NOPTS_VALUE || (!raw.empty() && pts <= raw.back())) return false;
+                if (pts == AV_NOPTS_VALUE || (!raw.empty() && pts < raw.back())) return false;
                 raw.push_back(pts);
                 av_frame_unref(frame);
             }
@@ -77,6 +78,9 @@ struct Reference {
         if (rc != AVERROR_EOF || avcodec_send_packet(codec, nullptr) < 0 || !drain()) return false;
         if (!pairs) stamps = std::move(raw);
         else for (size_t i = 0; i + 1 < raw.size(); i += 2) stamps.push_back(raw[i]);
+        const auto end = std::unique(stamps.begin(), stamps.end());
+        repeatedStamps = std::distance(end, stamps.end());
+        stamps.erase(end, stamps.end());
         return !stamps.empty();
     }
 };
@@ -162,7 +166,8 @@ bool run(const char* path, double at, int n, bool pairs, bool edges) {
         !check(anchor - reference.stamps.begin() >= n, "fewer than N frames before the anchor")) return false;
     if (pairs && !check(consumer.width == 2 * reference.codec->width, "a single eye was presented")) return false;
     std::cout << std::fixed << std::setprecision(3) << reference.codec->width << 'x' << reference.codec->height
-              << " | reference presentations " << reference.stamps.size() << " | anchor "
+              << " | distinct reference timestamps " << reference.stamps.size()
+              << " | repeated " << reference.repeatedStamps << " | anchor "
               << *anchor * reference.tick << " s | requested " << at << " s\n";
 
     const auto request = [&](int direction) { return direction < 0 ? media.stepBackward() : media.stepForward(); };
