@@ -1044,6 +1044,8 @@ public:
         ScreenLayout,  // multi-screen row: arrange screens with a preset
         ScreenClose,   // multi-screen row: close the selected screen
         Volume,        // left pill: this screen's volume (bar = click / drag / stick, icon = mute)
+        FrameBack,
+        FrameForward,
         Count
     };
     // Multi-screen row under the dock (shown while Multiple Screens is on and a
@@ -1077,6 +1079,10 @@ public:
     void setSkipTag(const std::string& tag) { skipTag_ = tag; }
     // The selected screen is waiting for data: the dock's Play button pulses.
     void setTransportStalled(bool stalled) { transportStalled_ = stalled; }
+    void setFrameStepDock(std::string readout, bool busy) {
+        frameStepReadout_ = std::move(readout);
+        frameStepBusy_ = busy;
+    }
     // Hover tooltips for the three right-hand dock pills (what a click does).
     void setHudTips(const std::string& format, const std::string& audio, const std::string& screen) {
         hudTipFormat_ = format;
@@ -1796,6 +1802,8 @@ private:
     };
     std::string skipTag_ = "RB";  // the button named on the skip pill (empty: none)
     bool transportStalled_ = false;  // the selected screen waits for data (the Play button pulses)
+    std::string frameStepReadout_;
+    bool frameStepBusy_ = false;
     bool pointerOnDock_ = false;     // the laser is on the dock (a button, the timeline, the plate)
     // Hover tooltips of the three right-hand dock pills (format, tracks, screen); empty = none.
     std::string hudTipFormat_, hudTipAudio_, hudTipScreen_;

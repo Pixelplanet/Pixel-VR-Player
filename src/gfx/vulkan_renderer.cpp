@@ -279,6 +279,7 @@ struct CtrlButtonRect {
 constexpr float kBarY = -0.95f;
 constexpr float kDockHalfW = 0.92f;
 constexpr float kDockHalfH = 0.23f;
+constexpr float kFrameStepY = kBarY - 0.151f;
 constexpr int kBtnCount = static_cast<int>(VulkanRenderer::CtrlButton::Count);
 
 // The multi-screen row extends the dock downward by this much when shown.
@@ -335,6 +336,11 @@ inline bool is_screen_row_button(int b) {
            cb == Btn::ScreenLayout || cb == Btn::ScreenClose;
 }
 
+inline bool is_frame_step_button(VulkanRenderer::CtrlButton button) {
+    using Btn = VulkanRenderer::CtrlButton;
+    return button == Btn::FrameBack || button == Btn::FrameForward;
+}
+
 // The free left pill (where Recenter was) is "Loop": a video's own repeat, or on a picture screen's dock
 // the slideshow's GIFs & Clips "Play Once / Loop" (the picture's turn buttons are on the screen itself).
 static bool g_pictureDockPills = false;
@@ -351,6 +357,8 @@ inline CtrlButtonRect get_ctrl_button_rect(int b) {
         case Btn::PlayPause:    return { 0.00f, kBarY - 0.045f, 0.076f, 0.076f}; // Hero button!
         case Btn::SeekFwd:      return { 0.130f, kBarY - 0.045f, 0.050f, 0.050f};
         case Btn::HideHud:      return { 0.26f, kBarY - 0.045f, 0.046f, 0.046f};
+        case Btn::FrameBack:    return {-0.33f, kFrameStepY, 0.030f, 0.026f};
+        case Btn::FrameForward: return { 0.33f, kFrameStepY, 0.030f, 0.026f};
 
         // Left flank pills: HUB, RECENTER, VOLUME (rows match the right flank)
         case Btn::Files:        return {-0.62f, kBarY + 0.040f, 0.185f, tok::kCtlM};
@@ -4687,6 +4695,7 @@ void VulkanRenderer::updatePointer() {
             float bestOut = 1e9f;
             for (int b = 0; b < kBtnCount; ++b) {
                 const auto cb = static_cast<CtrlButton>(b);
+                if (is_frame_step_button(cb) && frameStepReadout_.empty()) continue;
                 if (cb == CtrlButton::AudioToggle && !audioPillEnabled()) continue;
                 if (is_screen_row_button(b) && !screenControlsVisible_) continue;
                 if (cb == CtrlButton::FormatToggle && !hudFormatEnabled_) continue;
@@ -8639,6 +8648,8 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
 
         for (int b = 0; b < kBtnCount; ++b) {
             const auto cb = static_cast<CtrlButton>(b);
+            const bool frameStep = is_frame_step_button(cb);
+            if (frameStep && frameStepReadout_.empty()) continue;
             if (is_screen_row_button(b) && !screenControlsVisible_) continue;
             CtrlButtonRect r = get_ctrl_button_rect(b);
             if (r.hw <= 0.0f) continue;  // a place without a button
@@ -8771,11 +8782,14 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                 else if (cb == CtrlButton::ScreenNumbers) iconShape = UiShape::ScreenNumber;
                 else if (cb == CtrlButton::ScreenLayout) iconShape = UiShape::Layout;
                 else if (cb == CtrlButton::ScreenClose) iconShape = UiShape::Close;
+                else if (cb == CtrlButton::FrameBack) iconShape = UiShape::SkipBack;
+                else if (cb == CtrlButton::FrameForward) iconShape = UiShape::SkipFwd;
                 // One icon size on every round button of both rows (it grows with the button's hover).
-                const float iconK = tok::kIconL / get_ctrl_button_rect(b).hh;
+                const float iconK = frameStep ? 0.52f : tok::kIconL / get_ctrl_button_rect(b).hh;
                 // The seek buttons carry their step ("10") under the icon: the icon moves up a little.
                 if ((cb == CtrlButton::SeekBack || cb == CtrlButton::SeekFwd) && !skipIcons) r.cy += 0.009f;
-                const float* iconCol = (cb == CtrlButton::ScreenAudioFollow && audioFollow_) ? accentTextCol
+                const float* iconCol = (frameStep && frameStepBusy_) ? textDisabledCol
+                                     : (cb == CtrlButton::ScreenAudioFollow && audioFollow_) ? accentTextCol
                                      : (cb == CtrlButton::ScreenAudioFollow) ? textDisabledCol
                                      : (cb == CtrlButton::ScreenLock && screensUnlocked_) ? accentTextCol
                                      : (cb == CtrlButton::ScreenNumbers && !screenNumbersOn_) ? textDisabledCol
@@ -9118,6 +9132,9 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
             const float pillSc = scBody;
             const float* pillDisabledCol = textDisabledCol;
 
+            if (!frameStepReadout_.empty()) {
+                drawFitCentered(0.0f, kFrameStepY, 0.50f, scSecondary, themeTextCol, frameStepReadout_);
+            }
             if (transportDuration_ > 0.0) {
                 const std::string leftStr = format_time(transportElapsed_);
                 withHeadingFont([&] {
@@ -16195,7 +16212,8 @@ void VulkanRenderer::releaseVideoFrame(int slot, bool keepPicture) {
         return;
     }
     vkDeviceWaitIdle(device_);  // the GPU may still sample the imported image
-    if (keepPicture && v.directMode && v.drmImage != VK_NULL_HANDLE && v.directW > 0 && v.directH > 0) {
+    if (keepPicture && v.usingDmabuf && v.directMode && v.drmImage != VK_NULL_HANDLE &&
+        v.directW > 0 && v.directH > 0) {
         // Seeking a clip drawn straight from the decoder: convert its current
         // frame once into the resolve image (made on the first seek, no mips),
         // which is drawn until the next frame arrives.
@@ -16246,14 +16264,13 @@ void VulkanRenderer::updateVideoTexture(int width, int height, const uint8_t* y,
     if (width <= 0 || height <= 0 || y == nullptr || uv == nullptr) {
         return;
     }
-    v.usingDmabuf = false;  // CPU NV12 path owns the video draw from here
-
     if (v.lumaImage == VK_NULL_HANDLE || width != v.videoWidth ||
         height != v.videoHeight) {
         if (!createVideoResources(v, width, height)) {
             return;
         }
     }
+    v.usingDmabuf = false;  // the CPU picture can now replace a paused dma-buf picture
     // The shape of what is shown now. (The hardware path sets it per frame; without this a frame of the
     // same size as the last software one - a music card after a film - kept the film's shape, and the
     // screen overlapped its neighbours in an arrangement.)
@@ -17019,6 +17036,8 @@ std::string VulkanRenderer::dockTooltip(int button) const {
             return loopPillOn_ ? "Stop repeating this video" : "Repeat this video until turned off";
         case CtrlButton::SeekBack: return "Back 10 s";
         case CtrlButton::SeekFwd: return "Forward 10 s";
+        case CtrlButton::FrameBack: return "Frame back";
+        case CtrlButton::FrameForward: return "Frame forward";
         case CtrlButton::Stop: return "Stop";
         case CtrlButton::HideHud: return "Hide UI";
         // (The flank pills normally say what they do on themselves; in 2D-to-3D mode their
@@ -17049,6 +17068,7 @@ bool VulkanRenderer::dockTipAbove() const {
         return true;
     }
     if (pointerButton_ < 0 || dockTooltip(pointerButton_).empty()) return false;
+    if (is_frame_step_button(static_cast<CtrlButton>(pointerButton_))) return true;
     const CtrlButtonRect r = get_ctrl_button_rect(pointerButton_);
     return r.hw > r.hh * 1.5f;  // pills; round buttons have theirs right above themselves, inside the dock
 }

@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -78,6 +79,7 @@ struct VideoFrame {
     bool fullRange = false;   // JPEG/full-range luma
     double pts = 0.0;         // presentation time in seconds
     uint64_t serial = 0;      // 0 = no frame yet
+    int64_t ptsTicks = std::numeric_limits<int64_t>::min();  // native video-stream timestamp, when known
 };
 
 // A decoded frame delivered as a zero-copy DMA-BUF handle (the V4L2 decoder's
@@ -97,6 +99,7 @@ struct DrmVideoFrame {
     bool fullRange = false;
     double pts = 0.0;
     uint64_t serial = 0;
+    int64_t ptsTicks = std::numeric_limits<int64_t>::min();
     // Holds a reference to the decoder's AVFrame so the V4L2 capture buffer is
     // not re-queued (overwritten) while the GPU still samples this dma-buf.
     std::shared_ptr<void> keepAlive;
@@ -189,7 +192,8 @@ public:
     // Let a new renderer slot upload the current audio cover again.
     void requestAudioCard();
 
-    // True when the decoder is emitting zero-copy DMA-BUF frames (drm_prime).
+    // True when presentation takes the zero-copy DMA-BUF path. A paused software
+    // step uses latestFrame() while the hardware playback session stays open.
     bool drmActive() const;
 
     // Moves the newest DMA-BUF frame into `out` (transferring `fd` ownership)
@@ -203,6 +207,19 @@ public:
     void setPaused(bool paused);
     void togglePause();
     bool paused() const;
+
+    // Paused, seekable video only. Accept one step at a time and complete it when
+    // the consumer takes the requested frame. An FS3D pair counts as one frame.
+    bool stepForward();
+    bool stepBackward();
+    enum class FrameStepStatus { Idle, Busy, Stepped, Failed, ResumeFailed };
+    struct FrameStepState {
+        bool available = false;
+        FrameStepStatus status = FrameStepStatus::Idle;
+        double position = 0.0;
+        int direction = 0;
+    };
+    FrameStepState frameStepState() const;
     // Mute keeps decoding and the audio clock running but outputs silence
     // (multi-screen: only one screen is usually audible).
     void setMuted(bool muted);
@@ -318,6 +335,7 @@ public:
 #endif
 
 private:
+    bool requestFrameStep(int direction);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

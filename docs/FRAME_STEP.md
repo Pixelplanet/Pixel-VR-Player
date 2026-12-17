@@ -1,0 +1,114 @@
+# Frame stepping
+
+Launch with `PIXELVR_FRAME_STEP=1` to enable the test dock controls. Pause a
+seekable video and use **|<** or **>|** below the transport. Each press advances
+one presentation. The readout shows the time and direction, with an ellipsis
+while the request is busy. A press during a step is ignored. The controls are
+opt-in and use the dock's existing point-and-click input.
+
+## Engine behavior
+
+- **Forward from playback** takes the next queued presentation without consulting
+  the frozen clock. If the queue is empty, the normal decoder feeds it while
+  audio remains paused. In frame-sequential 3D (FS3D), a complete left/right pair
+  is one presentation. Both step directions move between distinct timestamps
+  when the source has repeated PTS values.
+- **Backward** opens a second demuxer and software decoder for the selected video
+  stream. It seeks with an upper bound before the displayed timestamp and decodes
+  forward, keeping the latest complete presentation strictly before the anchor in
+  stream ticks. It must also decode the anchor to prove the result. If the seek
+  lands too late, it retries with progressively earlier bounds. The Iris session
+  stays open throughout.
+- **Forward after backward** first uses the anchor already decoded during the
+  backward scan. Further forward steps continue on that same software decoder.
+  The worker keeps one lookahead presentation and the codec's reference buffers.
+- **Play after a step** cancels any in-flight work and seeks to the exact
+  timestamp of the last stepped presentation. If the demuxer lands too late,
+  the playback decoder retries with earlier seek bounds, up to 64 seconds before
+  the anchor and within the 20-second scan deadline. Audio waits until the
+  matching presentation is shown. If the timestamp cannot be recovered, the
+  player stays paused on the stepped picture and the readout says **can't resume**.
+  Each hardware reopen on this path respects the 1,500 ms Iris gap. An explicit
+  seek or source change also cancels the software work. A regular paused seek
+  primes one picture if it can and keeps the existing picture visible while it waits.
+
+The step scan has a 20-second deadline and tries seek bounds up to 64 seconds
+before the anchor. It can decode beyond the ordinary seek's 3-second/600-frame
+preroll cap. At a boundary, or if timestamps, decoding or seeking cannot establish
+the adjacent presentation, the readout says **can't step** and the picture stays
+in place. The software reader needs a seekable input with video stream metadata
+available in the container headers. Live, HLS and DASH inputs are outside this
+path. Software step pictures use the player's NV12 upload, including from
+10-bit source video. The first upload after a dma-buf picture may need to allocate
+CPU video textures. Backward latency depends on GOP length, codec, resolution
+and storage speed.
+
+## Pool verification
+
+Run `tools/pool/setup.sh` and `tools/pool/build.sh`. The latter builds
+`build-pool/bin/frame_step_test` with `PIXELVR_BUILD_TOOLS=ON`. The tool pauses and
+seeks through `MediaEngine`, checks N backward and N forward steps against the
+distinct presentation timestamps from a separate linear decode, and prints latency for every
+step. It also checks repeat presses, cancellation, Play from a stepped picture,
+forward steps on the playback decoder and paused audio. Use `--edges` to check
+failure at both boundaries, exact Play from the first presentation, and picture
+retention when a paused seek reaches an endpoint beyond the last timestamp.
+`--fs3d` treats each pair as one presentation.
+
+Generate fixtures outside the checkout with the FFmpeg CLI.
+
+```sh
+fixtures=$(mktemp -d)
+ffmpeg -v error -f lavfi -i testsrc2=size=1920x1080:rate=30 \
+  -f lavfi -i sine=frequency=440:sample_rate=48000 -t 10 \
+  -c:v libx264 -preset ultrafast -crf 28 -g 240 -bf 3 -sc_threshold 0 -threads 4 \
+  -c:a aac "$fixtures/h264-1080.mp4"
+ffmpeg -v error -f lavfi -i testsrc2=size=3840x2160:rate=30 -t 8 \
+  -pix_fmt yuv420p10le -c:v libx265 -preset ultrafast -crf 30 \
+  -x265-params 'keyint=180:min-keyint=180:scenecut=0:bframes=4:pools=4:frame-threads=2:log-level=error' \
+  "$fixtures/hevc-4k.mp4"
+ffmpeg -v error -f lavfi -i testsrc2=size=960x540:rate=60 -t 7 \
+  -vf "select='eq(mod(n,7),0)+eq(mod(n,7),2)+eq(mod(n,7),3)'" -fps_mode vfr \
+  -c:v libx264 -preset ultrafast -crf 28 -g 90 -bf 3 -sc_threshold 0 -threads 2 "$fixtures/vfr.mkv"
+ffmpeg -v error -f lavfi -i testsrc2=size=640x360:rate=48 -frames:v 289 \
+  -c:v libx264 -preset ultrafast -crf 28 -g 97 -bf 3 -sc_threshold 0 -threads 2 "$fixtures/pairs.mp4"
+ffmpeg -v error -f lavfi -i testsrc2=size=640x360:rate=30 -t 24 \
+  -c:v libx264 -preset ultrafast -crf 28 -g 660 -bf 3 -sc_threshold 0 -threads 2 "$fixtures/long-660.mp4"
+ffmpeg -v error -f lavfi -i testsrc2=size=480x272:rate=30 \
+  -f lavfi -i sine=sample_rate=48000 -t 10 \
+  -c:v libx264 -preset ultrafast -crf 28 -g 90 -bf 3 -sc_threshold 0 -threads 2 \
+  -c:a aac -f mpegts "$fixtures/b-frames.ts"
+ffmpeg -v error -f lavfi -i testsrc2=size=320x180:rate=30 -frames:v 150 \
+  -vf 'setpts=2*floor(N/2)' -fps_mode passthrough -c:v ffv1 "$fixtures/repeated-pts.mkv"
+
+export PIXELVR_FORCE_SW=1
+build-pool/bin/frame_step_test "$fixtures/h264-1080.mp4" 8 8 --edges
+build-pool/bin/frame_step_test "$fixtures/hevc-4k.mp4" 6 8 --edges
+build-pool/bin/frame_step_test "$fixtures/vfr.mkv" 3.64 8 --edges
+build-pool/bin/frame_step_test "$fixtures/pairs.mp4" 4.05 8 --fs3d --edges
+build-pool/bin/frame_step_test "$fixtures/long-660.mp4" 22 4 --edges
+build-pool/bin/frame_step_test "$fixtures/b-frames.ts" 2.8 4
+build-pool/bin/frame_step_test "$fixtures/repeated-pts.mkv" 2 4 --edges
+```
+
+The Debian pool VM used four x86-64 Xeon vCPUs and FFmpeg 7.1.6. All five
+fixtures passed, for 72 round-trip timestamp checks. The latency runs used
+eight steps per direction at the next keyframe, 8 s for H.264 and 6 s for
+HEVC. Timings end when the engine returns the presentation, before GPU upload.
+The MPEG-TS regression checks Play from 4.433 s, one picture before a keyframe.
+The Matroska regression has 75 distinct timestamps shared by 150 decoded frames.
+
+| Software fixture | Backward median (min–max), ms | Forward on software step decoder, ms | Forward on playback decoder, ms |
+| --- | ---: | ---: | ---: |
+| 1080p H.264, 240-frame GOP | 183.7 (171.8–244.6) | 1.1 (1.1–1.8) | 1.8 (1.1–2.5) |
+| 4K Main10 HEVC, 180-frame GOP | 1,080.3 (981.3–1,336.3) | 8.2 (6.4–12.8) | 14.5 (8.5–25.6) |
+
+## Steam Frame checks
+
+With the switch enabled, try the dock in flat and 180°/360° playback. On an 8K
+Iris clip, pause, click back repeatedly, click forward, then press Play. Check that
+the image stays visible while busy, the step readout and picture agree, sound
+stays quiet until Play and resumes in sync, and repeated stepping produces no
+hardware reopen in the log. Try a paused timeline seek near the end and check
+that a frame-sequential clip keeps both eyes together. Launch once without the
+switch to verify the default dock.

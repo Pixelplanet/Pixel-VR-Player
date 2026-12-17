@@ -203,6 +203,16 @@ float wrapAngle(float a) { return std::atan2(std::sin(a), std::cos(a)); }
 // (maybe_unused: both users are FreeType-only code.)
 [[maybe_unused]] constexpr const char* kBrowserSortNames[6] = {"Name A-Z", "Name Z-A", "Newest", "Oldest", "Largest", "Smallest"};
 
+#ifdef PIXELVR_HAVE_MEDIA
+bool testFrameStepEnabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("PIXELVR_FRAME_STEP");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    return enabled;
+}
+#endif
+
 } // namespace
 
 #ifdef PIXELVR_ENABLE_DEPTH3D
@@ -11265,6 +11275,12 @@ int App::run() {
                     else if ((cur().open || cur().musicNetworkPaused) &&
                              cb == VulkanRenderer::CtrlButton::PlayPause) {
                         curTogglePause();
+                    } else if (cb == VulkanRenderer::CtrlButton::FrameBack ||
+                               cb == VulkanRenderer::CtrlButton::FrameForward) {
+                        if (testFrameStepEnabled() && cur().open && !cur().opening && !cur().web && !cur().picture) {
+                            if (cb == VulkanRenderer::CtrlButton::FrameBack) cur().engine.stepBackward();
+                            else cur().engine.stepForward();
+                        }
                     } else if (isMusicScreen(selectedScreen_) &&
                                cb == VulkanRenderer::CtrlButton::SeekBack) {
                         musicPrevious(selectedScreen_);
@@ -11941,6 +11957,24 @@ int App::run() {
             }
 
 #ifdef PIXELVR_HAVE_MEDIA
+            if (testFrameStepEnabled()) {
+                std::string readout;
+                bool busy = false;
+                if (cur().open && !cur().opening && !cur().web && !cur().picture) {
+                    const auto step = cur().engine.frameStepState();
+                    if (step.available) {
+                        busy = step.status == MediaEngine::FrameStepStatus::Busy;
+                        const char* suffix = busy ? " ..." :
+                            step.status == MediaEngine::FrameStepStatus::ResumeFailed ? " - can't resume" :
+                            step.status == MediaEngine::FrameStepStatus::Failed ? " - can't step" : "";
+                        const char* direction = step.direction < 0 ? " (-1)" : step.direction > 0 ? " (+1)" : "";
+                        char label[80];
+                        std::snprintf(label, sizeof(label), "frame step: %.3f s%s%s", step.position, direction, suffix);
+                        readout = label;
+                    }
+                }
+                renderer_.setFrameStepDock(std::move(readout), busy);
+            }
             if (settings_.showStats()) {
                 updateStats();
             }
