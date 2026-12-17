@@ -5150,7 +5150,7 @@ void VulkanRenderer::renderLayersBefore(XrContext& xr, const XrView* views, uint
     modelsInView_ = controllerModelsInView(views, viewCount);
     layoutButtonLabels(views, viewCount);
     updateSphereSubtitle(views, viewCount);
-    if (!uiLayerLive() || viewCount == 0) {
+    if (!panelPassOwnsUi(true) || viewCount == 0) {
         return;
     }
     // Closing animation: when the hub / a dialog or the dock goes away, keep
@@ -7019,7 +7019,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
     const bool layerPass = (layer != nullptr);
     // Eye passes leave the panel UI to the layer while it is live; the layer
     // pass draws only the panel UI.
-    const bool drawPanelUi = layerPass || !uiLayerLive();
+    const bool drawPanelUi = panelPassOwnsUi(layerPass);
     const bool drawWorld = !layerPass;
     const ViewTargets& vt = layerPass ? uiLayerTargets_ : viewTargets_[viewIndex];
 
@@ -7701,7 +7701,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
     // This pass draws the closing state it started with: the frame that takes
     // closeAnim_ to 0 is still the ghost's last (nearly invisible) frame.
     const float closeNow = layerPass ? closeAnim_ : 0.0f;
-    if (layerPass || (!uiLayerLive() && viewIndex == 0)) {
+    if (drawPanelUi && (layerPass || viewIndex == 0)) {
         const auto nowT = std::chrono::steady_clock::now();
         float dt = animLastT_.time_since_epoch().count() == 0
                        ? 0.016f
@@ -8657,7 +8657,8 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                     const float gx = r.cx + r.hw - 0.034f;
                     const float divider[4] = {1.0f, 1.0f, 1.0f, 0.22f};
                     drawUiElement(vpPanel, gx - 0.032f, r.cy, 0.0010f, r.hh * 0.55f, UiShape::RoundedBox, divider, 0.0f);
-                    if (depth3dGearHovered_) {
+                    // The lit pill already has an accent rim and centred hover glow.
+                    if (depth3dGearHovered_ && !fmtLit) {
                         drawGlow(vpPanel, gx, r.cy, 0.022f, 0.022f, tok::kGlowSpread, hoverGlow);
                     }
                     drawUiElement(vpPanel, gx, r.cy, tok::kIconM, tok::kIconM, UiShape::Settings,
@@ -9300,7 +9301,6 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
         if (depth3dTuningVisible_) {
             const bool stripOn = filmstrip_.active && !filmstrip_.items.empty();
             const Depth3DTuningLayout tl = depth3dTuningLayout(stripOn);
-            flushText();
             bindPipe(uiPipeline_);
             drawGlow(vpPanel, tl.panel.cx, tl.panel.cy - 0.008f, tl.panel.hw, tl.panel.hh, 0.05f, dockShadow, 0.14f, true);
             drawGlass(tl.panel.cx, tl.panel.cy, tl.panel.hw, tl.panel.hh, glassPanelT.data(),
@@ -9365,6 +9365,19 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                     resetHov ? tok::kBorderStrong : tok::kBorderRest,
                     resetHov ? btnBorderHover : kGlassRim);
 
+            // Text batching can bind the glyph pipeline. Finish the panel shapes first.
+            const bool closeHov = depth3dTuningHit_.onClose;
+            if (closeHov) {
+                drawGlow(vpPanel, tl.closeBtn.cx, tl.closeBtn.cy, tl.closeBtn.hw, tl.closeBtn.hh,
+                         tok::kGlowSpread, hoverGlow);
+            }
+            drawBox(vpPanel, tl.closeBtn.cx, tl.closeBtn.cy, tl.closeBtn.hw, tl.closeBtn.hh,
+                    closeHov ? glassCardHoverT.data() : glassControlT.data(), tok::kRadiusPill,
+                    closeHov ? tok::kBorderStrong : tok::kBorderRest,
+                    closeHov ? btnBorderHover : kGlassRim);
+            drawUiElement(vpPanel, tl.closeBtn.cx, tl.closeBtn.cy, 0.014f, 0.014f, UiShape::Close,
+                          closeHov ? themeTextCol : textSecondaryCol);
+
             if (textReady_) {
                 const float captionLineH = tok::kTextCaption * tScale;
                 for (int i = 0; i < kDepth3DSliderCount; ++i) {
@@ -9396,16 +9409,6 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                         "Takes effect immediately. If your eyes feel strained, lower Depth or Pop-out limit.");
                 drawFitCentered(tl.resetBtn.cx, tl.resetBtn.cy, tl.resetBtn.hw * 1.80f, scCaption, themeTextCol,
                                 "Reset");
-                if (depth3dTuningHit_.onClose) {
-                    drawGlow(vpPanel, tl.closeBtn.cx, tl.closeBtn.cy, tl.closeBtn.hw, tl.closeBtn.hh,
-                             tok::kGlowSpread, hoverGlow);
-                }
-                drawBox(vpPanel, tl.closeBtn.cx, tl.closeBtn.cy, tl.closeBtn.hw, tl.closeBtn.hh,
-                        depth3dTuningHit_.onClose ? glassCardHoverT.data() : glassControlT.data(),
-                        tok::kRadiusPill, depth3dTuningHit_.onClose ? tok::kBorderStrong : tok::kBorderRest,
-                        depth3dTuningHit_.onClose ? btnBorderHover : kGlassRim);
-                drawUiElement(vpPanel, tl.closeBtn.cx, tl.closeBtn.cy, 0.014f, 0.014f, UiShape::Close,
-                              depth3dTuningHit_.onClose ? themeTextCol : textSecondaryCol);
                 flushText();
             }
         }

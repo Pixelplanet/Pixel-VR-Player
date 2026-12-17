@@ -1426,6 +1426,7 @@ private:
     // Shared body of renderView (eye pass, layer == nullptr) and renderUiLayer.
     void recordView(uint32_t viewIndex, uint32_t imageIndex, const XrView& view,
                     const UiLayerPass* layer);
+    bool panelPassOwnsUi(bool layerPass) const { return layerPass == uiLayerLive(); }
     float panelBendRadius(float panelDist) const {
         const bool curved = panelCurve_ > 0.01f && !(uiLayerLive() && !uiLayerCylinder_);
         return curved ? panelDist / panelCurve_ : 0.0f;
