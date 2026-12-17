@@ -601,6 +601,7 @@ private:
         std::vector<PlaylistEntry> savedEntries;
         std::optional<uint64_t> checkedRevision;
         bool edited = false;
+        PlaylistFileMetadata metadata{};
     };
     struct PlaylistSaveFallback {
         PlaylistQueueTarget target;
@@ -632,6 +633,7 @@ private:
         std::string sourcePath;
         std::string sourceKey;
         bool canWriteBack = false;
+        PlaylistFileMetadata metadata;
     };
     struct ScreenState {
 #ifdef PIXELVR_HAVE_MEDIA

@@ -123,7 +123,7 @@ void MusicQueue::set(const std::vector<std::string>& paths, int current, const A
         ++state_->generation;
         ++state_->editRevision;
         state_->tracks.clear();
-        for (const std::string& p : paths) state_->tracks.push_back({p, fileTitle(p), {}, 0.0, false});
+        for (const std::string& p : paths) state_->tracks.push_back({{p, fileTitle(p), {}, 0.0, false, {}, {}}});
         state_->current = state_->tracks.empty() ? -1 : std::clamp(current, 0, static_cast<int>(state_->tracks.size()) - 1);
         if (currentTags != nullptr && state_->current >= 0) {
             Track& t = state_->tracks[static_cast<size_t>(state_->current)];
@@ -144,9 +144,10 @@ void MusicQueue::setPlaylist(const std::vector<PlaylistEntry>& entries) {
     set(paths, 0, nullptr, Probe::Defer);
     std::lock_guard<std::mutex> lock(state_->mutex);
     for (size_t i = 0; i < entries.size(); ++i) {
-        Track& track = state_->tracks[i];
+        QueuedTrack& track = state_->tracks[i];
         track.playlistTitle = entries[i].title;
         track.playlistLength = entries[i].length;
+        track.metadata = entries[i].metadata;
         if (!track.playlistTitle.empty()) track.title = track.playlistTitle;
     }
 }
@@ -315,10 +316,10 @@ void MusicQueue::addTracks(const std::vector<std::string>& paths, bool playNext)
             }
         }
         for (int& item : state_->order) if (item >= trackInsert) item += static_cast<int>(paths.size());
-        state_->tracks.insert(state_->tracks.begin() + trackInsert, paths.size(), Track{});
+        state_->tracks.insert(state_->tracks.begin() + trackInsert, paths.size(), QueuedTrack{});
         for (size_t n = 0; n < paths.size(); ++n) {
             const auto& p = paths[n];
-            state_->tracks[static_cast<size_t>(trackInsert) + n] = {p, fileTitle(p), {}, 0.0, false};
+            state_->tracks[static_cast<size_t>(trackInsert) + n] = {{p, fileTitle(p), {}, 0.0, false, {}, {}}};
         }
         for (size_t n = 0; n < paths.size(); ++n)
             state_->order.insert(state_->order.begin() + std::min(orderInsert + static_cast<int>(n), static_cast<int>(state_->order.size())),
@@ -398,16 +399,23 @@ std::vector<PlaylistEntry> MusicQueue::playlistEntries() const {
     std::vector<PlaylistEntry> entries;
     entries.reserve(state_->tracks.size());
     for (const auto& track : state_->tracks)
-        entries.push_back({track.path, track.playlistTitle, track.playlistLength});
+        entries.push_back({track.path, track.playlistTitle, track.playlistLength, track.metadata});
     return entries;
 }
 
 bool MusicQueue::matchesPlaylist(const std::vector<PlaylistEntry>& entries) const {
     std::lock_guard<std::mutex> lock(state_->mutex);
     return std::equal(state_->tracks.begin(), state_->tracks.end(), entries.begin(), entries.end(),
-                      [](const Track& track, const PlaylistEntry& entry) {
-        return track.path == entry.path && track.playlistTitle == entry.title && track.playlistLength == entry.length;
+                      [](const QueuedTrack& track, const PlaylistEntry& entry) {
+        return track.path == entry.path && track.playlistTitle == entry.title &&
+               track.playlistLength == entry.length && track.metadata == entry.metadata;
     });
+}
+
+void MusicQueue::clearPlsFields() {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    for (auto& track : state_->tracks) track.metadata.plsFields.clear();
+    ++state_->editRevision;
 }
 
 uint64_t MusicQueue::editRevision() const {
@@ -422,9 +430,9 @@ uint64_t MusicQueue::generation() const {
 
 MusicQueue::Track MusicQueue::track(int index) const {
     std::lock_guard<std::mutex> lock(state_->mutex);
-    return (index >= 0 && index < static_cast<int>(state_->tracks.size()))
-               ? state_->tracks[static_cast<size_t>(index)]
-               : Track{};
+    if (index >= 0 && index < static_cast<int>(state_->tracks.size()))
+        return state_->tracks[static_cast<size_t>(index)];
+    return {};
 }
 
 double MusicQueue::totalDuration() const {

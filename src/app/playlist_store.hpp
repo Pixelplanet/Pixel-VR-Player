@@ -1,21 +1,46 @@
 #pragma once
 
+#include <cstddef>
 #include <functional>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace pixelvr {
+
+struct PlaylistEntryMetadata {
+    std::vector<std::string> m3uDirectives;
+    std::size_t directivesBeforeExtInf = 0;
+    // Keep the key's spelling and value, and supply the current row number when writing.
+    std::vector<std::pair<std::string, std::string>> plsFields;
+
+    bool operator==(const PlaylistEntryMetadata&) const = default;
+};
 
 struct PlaylistEntry {
     std::string path;
     std::string title;
     // The value from EXTINF (before the comma) or LengthN, if present.
     std::optional<std::string> length;
+    PlaylistEntryMetadata metadata{};
 
     bool operator==(const PlaylistEntry&) const = default;
 };
-struct ParsedPlaylist { bool ok = false; bool hls = false; std::vector<PlaylistEntry> entries; };
+
+struct PlaylistFileMetadata {
+    std::string m3uHeader;
+    std::vector<std::string> m3uPreamble;
+    std::vector<std::string> m3uTrailer;
+    std::vector<std::string> plsFields;
+};
+
+struct ParsedPlaylist {
+    bool ok = false;
+    bool hls = false;
+    std::vector<PlaylistEntry> entries;
+    PlaylistFileMetadata metadata;
+};
 
 // Parses UTF-8 M3U/M3U8 and PLS text, resolving relative entries against base (a
 // directory path or URI). HLS manifests are identified by #EXT-X- tags.
@@ -64,7 +89,8 @@ public:
     SaveResult save(const std::string& name, const std::vector<std::string>& tracks, bool append = false) const;
     SaveResult saveNew(const std::string& name, const std::vector<PlaylistEntry>& entries) const;
     // Replace an opened local or share playlist in its original format.
-    SaveResult saveFile(const std::string& path, const std::vector<PlaylistEntry>& entries) const;
+    SaveResult saveFile(const std::string& path, const std::vector<PlaylistEntry>& entries,
+                        const PlaylistFileMetadata& metadata = {}) const;
     SaveResult appendFile(const std::string& path, const std::vector<std::string>& tracks,
                           std::vector<PlaylistEntry>* saved = nullptr) const;
     ParsedPlaylist load(const std::string& name) const;
