@@ -166,6 +166,13 @@ int main(int argc, char** argv) {
         expectInt("reserve: after both", g.reserve(1000 + 3 * kMinHardwareOpenGapMs), 0);
         expectInt("reserve counts as an open", g.waitMs(1000 + 3 * kMinHardwareOpenGapMs + 100), kMinHardwareOpenGapMs - 100);
     }
+    {
+        HwOpenGate g;
+        g.noteOpen(1000);
+        expect("step resume waits for the hardware gap", g.tryReserve(1001), false);
+        expect("step resume can reserve once the gap expires", g.tryReserve(1000 + kMinHardwareOpenGapMs), true);
+        expect("another step resume cannot reserve at the same time", g.tryReserve(1000 + kMinHardwareOpenGapMs), false);
+    }
     // ---- a seek starts a new stretch (what the decode loop does after every seek) -------------------
     {
         HwErrorFallback f;

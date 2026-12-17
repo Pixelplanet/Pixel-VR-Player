@@ -1,6 +1,6 @@
-// A second, light reader on the file that is playing: used to fetch the subtitles around a seek
-// target without touching playback's own reader. Opens local files and web addresses directly,
-// vault files through the decrypting reader and files on a network share over their own connection.
+// Subtitle catch-up and frame stepping use a separate reader on the playing file.
+// Local files and web addresses open directly, vault files use a decrypting reader,
+// and network shares get their own connection.
 #pragma once
 
 #include "media/media_engine.hpp"
@@ -16,7 +16,7 @@ extern "C" {
 
 namespace pixelvr {
 
-struct SubtitleCatchUpSource {
+struct SideMediaSource {
     AVFormatContext* fmt = nullptr;
     std::unique_ptr<VaultAvio> vaultIo;  // (outlives fmt)
     // A file on a share: read straight from its connection (a few seeks and short reads).
@@ -24,7 +24,7 @@ struct SubtitleCatchUpSource {
     int64_t remotePos = 0;
     AVIOContext* remoteCtx = nullptr;
 
-    ~SubtitleCatchUpSource() { close(); }
+    ~SideMediaSource() { close(); }
 
     void close() {
         if (fmt != nullptr) avformat_close_input(&fmt);
@@ -37,7 +37,8 @@ struct SubtitleCatchUpSource {
     }
 
     static int remoteRead(void* opaque, uint8_t* buf, int size) {
-        auto* s = static_cast<SubtitleCatchUpSource*>(opaque);
+        auto* s = static_cast<SideMediaSource*>(opaque);
+        if (s->interrupted()) return AVERROR_EXIT;
         const int n = s->remote->read(buf, size);
         if (n < 0) return AVERROR(EIO);
         if (n == 0) return AVERROR_EOF;
@@ -46,7 +47,8 @@ struct SubtitleCatchUpSource {
     }
 
     static int64_t remoteSeek(void* opaque, int64_t offset, int whence) {
-        auto* s = static_cast<SubtitleCatchUpSource*>(opaque);
+        auto* s = static_cast<SideMediaSource*>(opaque);
+        if (s->interrupted()) return AVERROR_EXIT;
         const int64_t size = s->remote->size();
         if (whence & AVSEEK_SIZE) return size >= 0 ? size : AVERROR(ENOSYS);
         int64_t p;
@@ -61,9 +63,16 @@ struct SubtitleCatchUpSource {
         return p;
     }
 
+    AVIOInterruptCB interruptCallback{};
+    bool interrupted() const {
+        return interruptCallback.callback && interruptCallback.callback(interruptCallback.opaque);
+    }
+
     // `interrupt` (with `opaque`) lets the owner break off a read that is under way.
     bool open(const std::string& path, int (*interrupt)(void*), void* opaque) {
         close();
+        interruptCallback = {interrupt, opaque};
+        remotePos = 0;
         if (vaultcrypto::isEncrypted(path)) {
             if (!openVaultFormat(path, fmt, vaultIo)) {
                 fmt = nullptr;
@@ -71,7 +80,7 @@ struct SubtitleCatchUpSource {
             }
         } else if (isRemotePath(path)) {
             std::string err;
-            remote = openRemoteMedia(path, err);
+            remote = openRemoteMedia(path, err, false, [this] { return interrupted(); });
             constexpr int kBuf = 1 << 16;
             auto* buf = remote ? static_cast<unsigned char*>(av_malloc(kBuf)) : nullptr;
             remoteCtx = buf ? avio_alloc_context(buf, kBuf, 0, this, &remoteRead, nullptr, &remoteSeek) : nullptr;

@@ -252,6 +252,7 @@ if(PIXELVR_ENABLE_MEDIA)
     pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET
         libavcodec libavformat libavutil libswscale libswresample)
     target_sources(pixelvr_core PRIVATE src/media/media_engine.cpp src/media/scrub_preview.cpp
+                                        src/media/frame_step.cpp
                                         src/media/cover_art.cpp src/media/stereo_detect.cpp src/media/letterbox.cpp
                                         src/media/subtitle_sources.cpp
                                         src/app/music_queue.cpp src/app/playlist_store.cpp)
@@ -455,6 +456,10 @@ if(PIXELVR_BUILD_TOOLS)
     target_link_libraries(power_monitor_test PRIVATE pixelvr_core)
     add_executable(decoder_policy_test tools/decoder_policy_test.cpp)
     target_link_libraries(decoder_policy_test PRIVATE pixelvr_core)
+    if(PIXELVR_ENABLE_MEDIA)
+        add_executable(frame_step_test tools/frame_step_test.cpp)
+        target_link_libraries(frame_step_test PRIVATE pixelvr_core)
+    endif()
     # Network test harness: needs the servers of tools/nettest (see tools/nettest/README.md).
     add_executable(net_test tools/nettest/net_test.cpp)
     target_link_libraries(net_test PRIVATE pixelvr_core)

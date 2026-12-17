@@ -167,6 +167,14 @@ public:
         last_ = nowMs + wait;
         return wait;
     }
+    // Reserve only when the gap has elapsed. A cancelled request never books a future open.
+    bool tryReserve(int64_t nowMs) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (any_ && last_ + kMinHardwareOpenGapMs > nowMs) return false;
+        any_ = true;
+        last_ = nowMs;
+        return true;
+    }
     void noteOpen(int64_t nowMs) {
         std::lock_guard<std::mutex> lock(mutex_);
         any_ = true;

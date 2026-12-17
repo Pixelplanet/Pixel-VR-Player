@@ -3,7 +3,8 @@
 #include "media/vault_avio.hpp"
 #include "media/cover_art.hpp"
 #include "media/decoder_policy.hpp"
-#include "media/subtitle_source.hpp"
+#include "media/frame_step.hpp"
+#include "media/side_media_source.hpp"
 #include "media/subtitle_text.hpp"
 
 #include "util/edit_fs.hpp"
@@ -1506,6 +1507,7 @@ struct MediaEngine::Impl {
     // `mutex`, together with the two serials that tell whether the frame being
     // shown comes from the newest requested seek.
     std::atomic<double> displayPos{-1.0};
+    std::atomic<int64_t> stepResumeTicks{AV_NOPTS_VALUE};  // exact anchor for Play after a step
     uint64_t seekSerial = 0;     // guarded by mutex; seek() requests so far
     uint64_t appliedSerial = 0;  // guarded by mutex; requests the decode thread applied
     std::atomic<bool> releaseReq{false};   // ask the consumer to free held frames
@@ -1522,6 +1524,18 @@ struct MediaEngine::Impl {
     std::deque<DrmVideoFrame> drmQueue;  // dma-buf frames, guarded by mutex
     uint64_t serial = 0;                 // guarded by mutex; last frame id
     bool primed = false;                 // guarded by mutex; first frame shown?
+    // The shown frame, independent of how far decode/audio ran ahead of the renderer.
+    std::atomic<double> shownPts{NAN};
+    int64_t shownTicks = AV_NOPTS_VALUE;  // mutex; paired video uses its first eye's timestamp
+    AVCodecID stepCodec = AV_CODEC_ID_NONE;  // set at open, immutable while playing
+    bool stepSupported = false;
+    FrameStepStatus stepStatus = FrameStepStatus::Idle;  // remaining step state guarded by mutex
+    int stepDirection = 0;
+    bool stepped = false;
+    bool shownOnStepDecoder = false;
+    std::atomic<bool> stepUsesSoftware{false};  // select the CPU presentation path during a software step
+    std::chrono::steady_clock::time_point stepDeadline;
+    std::unique_ptr<FrameStepWorker> stepWorker;
     static constexpr std::size_t kMaxQueue = 6;
     std::size_t maxQueue = kMaxQueue;    // effective cap; reduced for huge frames
     std::atomic<bool> usingDrm{false};
@@ -1687,8 +1701,64 @@ struct MediaEngine::Impl {
         return playClock.now();
     }
 
-    void pushFrame(int w, int h, std::vector<uint8_t>&& y, std::vector<uint8_t>&& uv,
-                   int colorspace, bool fullRange, double pts) {
+    bool takingMainStepLocked() const {
+        return stepStatus == FrameStepStatus::Busy && !stepUsesSoftware.load();
+    }
+
+    bool needsPausedVideoLocked() const {
+        return !audioOnly && swQueue.empty() && drmQueue.empty() && (!primed || takingMainStepLocked());
+    }
+
+    void resetStepLocked() {
+        stepWorker.reset();  // interrupts the separate decoder without joining its thread
+        stepUsesSoftware.store(false);
+        stepStatus = FrameStepStatus::Idle;
+        stepDirection = 0;
+        stepped = shownOnStepDecoder = false;
+    }
+
+    void failStepLocked() {
+        stepStatus = FrameStepStatus::Failed;
+        stepUsesSoftware.store(shownOnStepDecoder);
+    }
+
+    void finishEmptySeekLocked() {
+        if (swQueue.empty() && drmQueue.empty() && appliedSerial == seekSerial && displayPos.load() >= 0.0) {
+            const double last = shownPts.load();
+            if (std::isfinite(last)) masterClock.store(last);
+            settleDisplayLocked();
+        }
+    }
+
+    void recordShownLocked(double pts, int64_t ticks) {
+        shownPts.store(pts, std::memory_order_relaxed);
+        shownTicks = ticks;
+        masterClock.store(pts, std::memory_order_relaxed);
+    }
+
+    void finishStepLocked(double pts, int64_t ticks, bool software) {
+        recordShownLocked(pts, ticks);
+        stepStatus = FrameStepStatus::Stepped;
+        stepped = true;
+        shownOnStepDecoder = software;
+    }
+
+    void queueSeekLocked(double seconds, int64_t resumeTicks = AV_NOPTS_VALUE) {
+        resetStepLocked();
+        seekTarget.store(seconds);
+        displayPos.store(seconds);  // report the target until it is shown
+        stepResumeTicks.store(resumeTicks);
+        ++seekSerial;
+        queueCv.notify_all();  // wake a back-pressured decoder
+    }
+
+    bool stepResumePending() const {
+        return stepResumeTicks.load() != AV_NOPTS_VALUE && displayPos.load() >= 0.0;
+    }
+
+    void refreshSeekSubtitles(double seconds);
+
+    void pushFrame(VideoFrame&& f) {
         std::unique_lock<std::mutex> lock(mutex);
         // Back-pressure: wait for the consumer to free a slot rather than dropping
         // frames, so the decoder is paced by presentation and cannot race ahead of
@@ -1700,14 +1770,6 @@ struct MediaEngine::Impl {
         if (!running.load() || seekTarget.load() >= 0.0) {
             return;  // a stop/seek is pending: drop this stale frame
         }
-        VideoFrame f;
-        f.width = w;
-        f.height = h;
-        f.y = std::move(y);
-        f.uv = std::move(uv);
-        f.colorspace = colorspace;
-        f.fullRange = fullRange;
-        f.pts = pts;
         f.serial = ++serial;
         swQueue.push_back(std::move(f));
     }
@@ -2090,7 +2152,7 @@ void MediaEngine::Impl::stopSubtitleCatchUp() {
 
 void MediaEngine::Impl::subtitleCatchUpLoop(std::shared_ptr<SubCatchUp> st) {
     makeThreadBackground();     // (its own thread: it only reads ahead for subtitles)
-    SubtitleCatchUpSource src;  // opened at the first request, kept for the next seeks
+    SideMediaSource src;  // opened at the first request, kept for the next seeks
     int failures = 0;
     std::map<int, bool> indexed;  // per subtitle stream: the file lists where its entries are
     AVPacket* pk = av_packet_alloc();
@@ -2476,10 +2538,10 @@ void MediaEngine::Impl::decodeLoop() {
     // dropped (-1 = not discarding). The caps bound the frozen wait on a very
     // long GOP at 8K, where the hardware decoder is only about real time.
     double videoDiscardUntil = -1.0;
+    int64_t exactResumeTicks = AV_NOPTS_VALUE;
     // FS3D: the first view of the current pair, waiting for its partner (index -10 = none).
-    std::vector<uint8_t> fsY, fsUV;
+    VideoFrame fsFirst;
     long long fsIdx = -10;
-    double fsPts = 0.0;
     [[maybe_unused]] double audioDiscardUntil = -1.0;  // read by process_audio (Pulse builds)
     int discardCount = 0;
     constexpr int kMaxDiscardFrames = 600;
@@ -2551,18 +2613,16 @@ void MediaEngine::Impl::decodeLoop() {
             ? (frame->color_range == AVCOL_RANGE_JPEG)
             : (resolvedFullRange == 1);
 
-        int64_t ts = frame->best_effort_timestamp;
-        if (ts == AV_NOPTS_VALUE) {
-            ts = frame->pts;
-        }
+        const int64_t ts = videoTimestamp(*frame);
         const double pts = (ts == AV_NOPTS_VALUE) ? 0.0 : ts * av_q2d(timeBase);
 
-        // After a seek, drop the frames before the target. This runs before the
-        // dma-buf dup, the frame hold, the copy / repack, the pacing and the
-        // queue push, so a dropped frame costs only its decode (the decoder's
-        // buffer is recycled on the next receive). Past the caps the frame
-        // reached so far is shown instead.
-        if (videoDiscardUntil >= 0.0) {
+        // Ordinary seeks keep their existing discard cap. A resume after a step uses the
+        // stepped frame's exact timestamp and runs through the whole preroll if needed.
+        if (exactResumeTicks != AV_NOPTS_VALUE) {
+            if (ts == AV_NOPTS_VALUE || ts < exactResumeTicks) return;
+            exactResumeTicks = AV_NOPTS_VALUE;
+            videoDiscardUntil = -1.0;
+        } else if (videoDiscardUntil >= 0.0) {
             const bool early = ts != AV_NOPTS_VALUE && pts < videoDiscardUntil - halfFrame;
             if (early && discardCount < kMaxDiscardFrames &&
                 std::chrono::duration<double>(clock::now() - lastSeekWall).count() < kMaxDiscardSec) {
@@ -2577,7 +2637,7 @@ void MediaEngine::Impl::decodeLoop() {
         const bool isDrm =
             srcFmt == AV_PIX_FMT_DRM_PRIME && frame->data[0] != nullptr;
         DrmVideoFrame drm;
-        std::vector<uint8_t> y, uv;
+        VideoFrame cpu;
 
         if (isDrm) {
             const auto* desc =
@@ -2603,6 +2663,7 @@ void MediaEngine::Impl::decodeLoop() {
             drm.colorspace = colorspace;
             drm.fullRange = fullRange;
             drm.pts = pts;
+            drm.ptsTicks = ts;
             // Keep the decoder's frame referenced until the GPU is done with
             // this dma-buf; otherwise the V4L2 buffer is re-queued and the
             // decoder overwrites it mid-import (stale handle / GPU fault).
@@ -2627,91 +2688,32 @@ void MediaEngine::Impl::decodeLoop() {
                     drm.pitch[0], drm.offset[1], drm.pitch[1]);
             }
         } else {
-            y.assign(static_cast<std::size_t>(w) * h, 0);
-            uv.assign(static_cast<std::size_t>(w) * (h / 2), 0);
-            if (srcFmt == AV_PIX_FMT_NV12) {
-                // Already NV12 (V4L2 hardware, line-padded to an aligned height).
-                // Repack tightly: libswscale's NV12->NV12 drops chroma here.
-                const uint8_t* srcY = frame->data[0];
-                const uint8_t* srcUV = frame->data[1];
-                const std::size_t lsY = static_cast<std::size_t>(frame->linesize[0]);
-                const std::size_t lsUV = static_cast<std::size_t>(frame->linesize[1]);
-                for (int row = 0; row < h; ++row) {
-                    std::memcpy(y.data() + static_cast<std::size_t>(row) * w,
-                                srcY + static_cast<std::size_t>(row) * lsY, w);
-                }
-                for (int row = 0; row < h / 2; ++row) {
-                    std::memcpy(uv.data() + static_cast<std::size_t>(row) * w,
-                                srcUV + static_cast<std::size_t>(row) * lsUV, w);
-                }
-            } else {
-                // Convert other outputs (e.g. software yuv420p) to NV12.
-                sws = sws_getCachedContext(sws, w, h, srcFmt, w, h, AV_PIX_FMT_NV12,
-                                           SWS_BILINEAR, nullptr, nullptr, nullptr);
-                if (sws == nullptr) {
-                    PIXELVR_LOG_ERROR("MediaEngine: sws_getCachedContext failed");
-                    return;
-                }
-                // NV12's chroma plane of an odd-sized frame is (w + 1) & ~1 bytes wide and (h + 1) / 2
-                // rows tall: more than the tight w x h/2 frame keeps. libswscale writes all of it, so an
-                // odd size (e.g. a 700x933 slideshow clip) is converted into a padded plane and repacked;
-                // writing it straight into uv ran past its end and corrupted the heap.
-                const int uvLs = (w + 1) & ~1;
-                const int uvRows = (h + 1) / 2;
-                const bool padded = uvLs != w || uvRows != h / 2;
-                if (padded) uvPad.resize(static_cast<std::size_t>(uvLs) * uvRows);
-                uint8_t* dstData[4] = {y.data(), padded ? uvPad.data() : uv.data(), nullptr, nullptr};
-                int dstLinesize[4] = {w, padded ? uvLs : w, 0, 0};
-                sws_scale(sws, frame->data, frame->linesize, 0, h, dstData,
-                          dstLinesize);
-                if (padded) {
-                    for (int row = 0; row < h / 2; ++row) {
-                        std::memcpy(uv.data() + static_cast<std::size_t>(row) * w,
-                                    uvPad.data() + static_cast<std::size_t>(row) * uvLs, static_cast<std::size_t>(w));
-                    }
-                }
-            }
-        }
-
-        int outW = w;
-        double outPts = pts;
-        if (frameSeq && !isDrm) {
-            // FS3D: frames alternate views. Even frames (counted from the stream start) are the first
-            // view of a pair, odd ones the second; a complete pair becomes one 2w x h SBS frame (left
-            // view left) shown at the first frame's time. A lone second view (after a seek) is dropped.
-            long long idx = std::llround((pts - frameSeqStart) * frameSeqFps);
-            const bool firstOfPair = ((idx % 2) + 2) % 2 == 0;
-            if (firstOfPair) {
-                fsY = std::move(y);
-                fsUV = std::move(uv);
-                fsIdx = idx;
-                fsPts = pts;
+            if (!copyVideoToNv12(*frame, sws, uvPad, cpu)) {
+                PIXELVR_LOG_ERROR("MediaEngine: NV12 conversion failed");
                 return;
             }
-            if (fsIdx != idx - 1 || fsY.size() != static_cast<std::size_t>(w) * h) return;
-            const std::vector<uint8_t>& lY = frameSeqRightFirst ? y : fsY;
-            const std::vector<uint8_t>& rY = frameSeqRightFirst ? fsY : y;
-            const std::vector<uint8_t>& lUV = frameSeqRightFirst ? uv : fsUV;
-            const std::vector<uint8_t>& rUV = frameSeqRightFirst ? fsUV : uv;
-            std::vector<uint8_t> sy(static_cast<std::size_t>(w) * 2 * h), suv(static_cast<std::size_t>(w) * 2 * (h / 2));
-            for (int row = 0; row < h; ++row) {
-                std::memcpy(sy.data() + static_cast<std::size_t>(row) * 2 * w, lY.data() + static_cast<std::size_t>(row) * w, w);
-                std::memcpy(sy.data() + static_cast<std::size_t>(row) * 2 * w + w, rY.data() + static_cast<std::size_t>(row) * w, w);
+            cpu.colorspace = colorspace;
+            cpu.fullRange = fullRange;
+            cpu.pts = pts;
+            cpu.ptsTicks = ts;
+            if (frameSeq) {
+                // Pair adjacent views into one SBS presentation. A lone second eye after a seek is dropped.
+                const long long idx = frameSequentialIndex(pts, frameSeqStart, frameSeqFps);
+                if (idx % 2 == 0) {
+                    fsFirst = std::move(cpu);
+                    fsIdx = idx;
+                    return;
+                }
+                if (fsIdx != idx - 1 || fsFirst.width != w || fsFirst.height != h) return;
+                joinFrameSequentialPair(fsFirst, cpu, frameSeqRightFirst);
+                fsIdx = -10;
             }
-            for (int row = 0; row < h / 2; ++row) {
-                std::memcpy(suv.data() + static_cast<std::size_t>(row) * 2 * w, lUV.data() + static_cast<std::size_t>(row) * w, w);
-                std::memcpy(suv.data() + static_cast<std::size_t>(row) * 2 * w + w, rUV.data() + static_cast<std::size_t>(row) * w, w);
-            }
-            y = std::move(sy);
-            uv = std::move(suv);
-            outW = 2 * w;
-            outPts = fsPts;
-            fsIdx = -10;
         }
 
         // With audio, the blocking audio writes pace the loop and provide the
         // master clock; without audio, pace video to its own PTS via wall clock.
-        if (!audioEnabled) {
+        const double outPts = isDrm ? drm.pts : cpu.pts;
+        if (!audioEnabled && !paused.load()) {
             if (!haveClock) {
                 startTime = clock::now();
                 startPts = outPts;
@@ -2720,7 +2722,8 @@ void MediaEngine::Impl::decodeLoop() {
                 const auto target =
                     startTime + std::chrono::duration_cast<clock::duration>(
                                     std::chrono::duration<double>(outPts - startPts));
-                std::this_thread::sleep_until(target);
+                std::unique_lock<std::mutex> lock(mutex);
+                queueCv.wait_until(lock, target, [&] { return paused.load() || !running.load() || seekTarget.load() >= 0.0; });
             }
             masterClock.store(outPts);
         }
@@ -2734,7 +2737,7 @@ void MediaEngine::Impl::decodeLoop() {
         if (isDrm) {
             pushDrm(drm);
         } else {
-            pushFrame(outW, h, std::move(y), std::move(uv), colorspace, fullRange, outPts);
+            pushFrame(std::move(cpu));
         }
     };
 
@@ -3285,6 +3288,12 @@ void MediaEngine::Impl::decodeLoop() {
     };
 #endif
 
+    const char* deferredDecoderTrip = nullptr;
+    auto handleDecoderTrip = [&](const char* why) {
+        // A paused forward step may feed the existing decoder, but never restarts it.
+        if (paused.load()) deferredDecoderTrip = why;
+        else tripDecoder(why);
+    };
     while (running.load()) {
 #ifdef PIXELVR_HAVE_PULSE
         if (uncommitReq.exchange(false)) uncommit();
@@ -3301,7 +3310,11 @@ void MediaEngine::Impl::decodeLoop() {
         // Given up on the decoder (tripDecoder): nothing is read or fed, so a session the firmware
         // refuses is not started again and again. A seek tries once more, when the back-off has
         // passed (it waits until then); after kMaxDecoderTrips seeks only move the position.
-        if (hwFallbackPending) fallBackToSoftware();  // (also from a given-up decoder: it is the rescue)
+        if (!paused.load() || seekTarget.load() >= 0.0) {
+            if (hwFallbackPending) fallBackToSoftware();  // (also from a given-up decoder: it is the rescue)
+            if (deferredDecoderTrip && seekTarget.load() < 0.0) tripDecoder(deferredDecoderTrip);
+            deferredDecoderTrip = nullptr;
+        }
         if (failedIdle) {
             if (seekTarget.load() >= 0.0) {
                 if (hwTrips < kMaxDecoderTrips && clock::now() >= nextDecoderRetry) {
@@ -3317,7 +3330,8 @@ void MediaEngine::Impl::decodeLoop() {
                 } else if (hwTrips >= kMaxDecoderTrips) {
                     std::lock_guard<std::mutex> lock(mutex);
                     masterClock.store(seekTarget.exchange(-1.0));
-                    appliedSerial = seekSerial;  // (position() keeps the target: nothing is shown)
+                    appliedSerial = seekSerial;
+                    if (paused.load() || stepResumePending()) finishEmptySeekLocked();
                 }
             }
             if (failedIdle) {
@@ -3330,6 +3344,7 @@ void MediaEngine::Impl::decodeLoop() {
         // picture freezes; a deferred seek stays in seekTarget, so the latest
         // still wins.
         double seekTo = -1.0;
+        int64_t resumeTicks = AV_NOPTS_VALUE;
 #ifdef PIXELVR_HAVE_PULSE
         std::shared_ptr<AudioSource> seekBack;  // a change the app had not taken when it asked for this seek
 #endif
@@ -3341,6 +3356,7 @@ void MediaEngine::Impl::decodeLoop() {
             // buffers otherwise and wedges ("can't request capture buffers").
             {
                 std::unique_lock<std::mutex> lock(mutex);
+                resumeTicks = stepResumeTicks.load();
                 // Taken under the lock with the request's serial, so a frame shown
                 // later is known to belong to this seek (see settleDisplayLocked).
                 seekTo = seekTarget.exchange(-1.0);
@@ -3357,11 +3373,23 @@ void MediaEngine::Impl::decodeLoop() {
 #ifdef PIXELVR_HAVE_PULSE
             swapBack(std::move(seekBack));
 #endif
-            const int64_t ts = static_cast<int64_t>(seekTo * AV_TIME_BASE);
+            const int stream = resumeTicks == AV_NOPTS_VALUE ? -1 : videoStream;
+            // Give an exact resume preroll even if the demuxer indexes a keyframe by DTS.
+            const int64_t ts = stream < 0 ? static_cast<int64_t>(seekTo * AV_TIME_BASE)
+                : av_sat_sub64(resumeTicks, av_rescale_q(1, AVRational{1, 1}, timeBase));
             // Never land on a keyframe after the target (demuxers with their own
             // seek2); fall back to the open bound when nothing lies before it.
-            if (avformat_seek_file(format, -1, INT64_MIN, ts, ts, 0) < 0) {
-                avformat_seek_file(format, -1, INT64_MIN, ts, INT64_MAX, 0);
+            if (avformat_seek_file(format, stream, INT64_MIN, ts, ts, 0) < 0) {
+                avformat_seek_file(format, stream, INT64_MIN, ts, INT64_MAX, 0);
+            }
+            if (resumeTicks != AV_NOPTS_VALUE && hwDecoder()) {
+                // Reserve just before reopening, after any slow I/O. The renderer holds
+                // the stepped picture while this thread waits for the Iris open gap.
+                while (running.load() && seekTarget.load() < 0.0 && !hwOpenGate().tryReserve(steadyNowMs())) {
+                    std::unique_lock<std::mutex> lock(mutex);
+                    queueCv.wait_for(lock, std::chrono::milliseconds(20));
+                }
+                if (!running.load() || seekTarget.load() >= 0.0) continue;
             }
             const bool reopened = audioOnly || reopenDecoder();  // fresh decoder avoids HW wedge
             if (!reopened) {
@@ -3389,6 +3417,7 @@ void MediaEngine::Impl::decodeLoop() {
             masterClock.store(seekTo);
             playClock.reset();  // the next presented frame re-anchors the clock
             videoDiscardUntil = audioOnly ? -1.0 : seekTo;
+            exactResumeTicks = resumeTicks;
             fsIdx = -10;  // FS3D: a pair never spans a seek
             audioDiscardUntil = seekTo;
 #ifdef PIXELVR_HAVE_PULSE
@@ -3409,7 +3438,13 @@ void MediaEngine::Impl::decodeLoop() {
                 continue;
             }
         }
-        if (paused.load()) {
+        if (seekTarget.load() >= 0.0 && stepResumePending()) {
+            std::unique_lock<std::mutex> lock(mutex);
+            queueCv.wait_for(lock, std::chrono::milliseconds(10));
+            continue;  // the stepped picture stays up through the ordinary seek throttle
+        }
+        const bool pausedNow = paused.load();
+        if (pausedNow) {
             if (!wasPaused) {
 #ifdef PIXELVR_HAVE_PULSE
                 if (pa) {
@@ -3423,16 +3458,24 @@ void MediaEngine::Impl::decodeLoop() {
             haveClock = false;  // re-establish the wall clock on resume
             playClock.freeze();  // hold the clock so video doesn't advance
             lastVideoOut = clock::now();  // (a pause is no time without a picture)
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
-            continue;
+            std::unique_lock<std::mutex> lock(mutex);
+            const bool canDecode = !eofFlushed && !hwFallbackPending && !deferredDecoderTrip;
+            if (!canDecode) {
+                finishEmptySeekLocked();
+                if (takingMainStepLocked() && swQueue.empty() && drmQueue.empty()) failStepLocked();
+            }
+            if (seekTarget.load() >= 0.0 || !canDecode || !needsPausedVideoLocked()) {
+                queueCv.wait_for(lock, std::chrono::milliseconds(10));
+                continue;
+            }
         }
-        if (wasPaused) {
+        if (!pausedNow && wasPaused) {
             wasPaused = false;
 #ifdef PIXELVR_HAVE_PULSE
             audioCv.notify_all();
 #endif
         }
-        playClock.resume();  // no-op unless resuming from pause
+        if (!pausedNow) playClock.resume();  // no-op unless resuming from pause
         if (eofFlushed) {
             // The end: the decoders are drained, so nothing more would be taken. Wait for a seek.
 #ifdef PIXELVR_HAVE_PULSE
@@ -3456,7 +3499,7 @@ void MediaEngine::Impl::decodeLoop() {
                 if (seekTarget.load() >= 0.0) {
                     std::this_thread::sleep_for(std::chrono::milliseconds(10));
                 } else {
-                    tripDecoder("there is no decoder");
+                    handleDecoderTrip("there is no decoder");
                 }
                 continue;
             }
@@ -3469,7 +3512,7 @@ void MediaEngine::Impl::decodeLoop() {
                 if (pktsSinceFrame >= kMaxPacketsInFlight) {
                     const char* why = nullptr;
                     if (decoderDead(why)) {
-                        tripDecoder(why);
+                        handleDecoderTrip(why);
                         continue;
                     }
                     std::this_thread::sleep_for(std::chrono::milliseconds(hwDecoder() ? 10 : 2));
@@ -3555,8 +3598,9 @@ void MediaEngine::Impl::decodeLoop() {
             }
         }
         if (readResult < 0) {
-            // A seek at the very end: show the last frames rather than none.
-            videoDiscardUntil = -1.0;
+            // Delayed B-frames may include the target of a paused seek. Apply the
+            // discard rule through the drain so an earlier tail frame cannot prime it.
+            if (!paused.load()) videoDiscardUntil = -1.0;
             audioDiscardUntil = -1.0;
             if (codec != nullptr) {
                 avcodec_send_packet(codec, nullptr);  // flush video
@@ -3572,7 +3616,13 @@ void MediaEngine::Impl::decodeLoop() {
             }
 #endif
             eofFlushed = true;
-            if (!audioOnly) eof.store(true);
+            if (!audioOnly) {
+                if (stepResumePending()) {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    finishEmptySeekLocked();
+                }
+                eof.store(true);
+            }
             // Stay alive so a seek can resume instead of ending the thread.
             continue;
         }
@@ -3614,7 +3664,7 @@ void MediaEngine::Impl::decodeLoop() {
                 }
                 dead = decoderDead(why);
             }
-            if (dead) tripDecoder(why);
+            if (dead) handleDecoderTrip(why);
         }
 #ifdef PIXELVR_HAVE_PULSE
         else if (audioEnabled && packet->stream_index == audioStream) {
@@ -3724,7 +3774,7 @@ void MediaEngine::Impl::audioThreadLoop() {
                 settleDisplayLocked();
             }
         }
-        if (paused.load() || !playClock.running.load(std::memory_order_relaxed)) {
+        if (paused.load() || stepResumePending() || !playClock.running.load(std::memory_order_relaxed)) {
             std::unique_lock<std::mutex> lk(audioMutex);
             audioCv.wait_for(lk, std::chrono::milliseconds(10));
             continue;
@@ -4659,6 +4709,15 @@ bool MediaEngine::open(const std::string& path) {
     impl_->setLastError(std::string());
     impl_->eof.store(false);
     impl_->paused.store(false);
+    impl_->shownPts.store(NAN);
+    impl_->shownTicks = AV_NOPTS_VALUE;
+    impl_->stepResumeTicks = AV_NOPTS_VALUE;
+    impl_->stepCodec = impl_->videoStream >= 0 ? impl_->format->streams[impl_->videoStream]->codecpar->codec_id
+                                              : AV_CODEC_ID_NONE;
+    const char* demuxer = impl_->format->iformat->name;
+    impl_->stepSupported = impl_->videoStream >= 0 && !impl_->audioOnly && impl_->format->pb &&
+                           (impl_->format->pb->seekable & AVIO_SEEKABLE_NORMAL) &&
+                           !std::strstr(demuxer, "hls") && !std::strstr(demuxer, "dash");
     // A fresh file starts at its beginning, with no seek carried over.
     impl_->seekTarget.store(-1.0);
     impl_->displayPos.store(-1.0);
@@ -4692,6 +4751,8 @@ void MediaEngine::close() {
     }
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);
+        impl_->resetStepLocked();
+        impl_->stepSupported = false;
         impl_->releaseReq.store(false);  // wake a decode thread in the seek handshake
         impl_->releaseCv.notify_all();
         impl_->queueCv.notify_all();     // wake a back-pressured decoder to exit
@@ -4915,14 +4976,67 @@ bool MediaEngine::frameSequential() const { return impl_ && impl_->frameSeq; }
 double MediaEngine::frameRate() const {
     return impl_ ? (impl_->frameSeq ? impl_->frameRate / 2.0 : impl_->frameRate) : 0.0;  // FS3D: per eye
 }
-bool MediaEngine::eof() const { return impl_->eof.load(); }
+bool MediaEngine::eof() const { return impl_->eof.load() && !impl_->stepResumePending(); }
 
 void MediaEngine::setPaused(bool paused) {
-    if (impl_) impl_->paused.store(paused);
+    if (!impl_) return;
+    double resumeAt = -1.0;
+    {
+        std::lock_guard<std::mutex> lock(impl_->mutex);
+        if (impl_->paused.load() == paused) return;
+        if (!paused) {
+            if (impl_->stepped) {
+                resumeAt = std::max(0.0, impl_->shownPts.load());
+                impl_->queueSeekLocked(resumeAt, impl_->shownTicks);
+                impl_->eof.store(false);  // the old demux position no longer applies
+            } else {
+                impl_->resetStepLocked();
+            }
+        }
+        impl_->paused.store(paused);
+    }
+    impl_->queueCv.notify_all();
+    if (resumeAt >= 0.0) impl_->refreshSeekSubtitles(resumeAt);
 }
 
 void MediaEngine::togglePause() {
-    if (impl_) impl_->paused.store(!impl_->paused.load());
+    setPaused(!paused());
+}
+
+bool MediaEngine::stepForward() { return requestFrameStep(1); }
+bool MediaEngine::stepBackward() { return requestFrameStep(-1); }
+
+bool MediaEngine::requestFrameStep(int direction) {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    if (!impl_->running.load() || !impl_->paused.load() || !impl_->stepSupported ||
+        impl_->displayPos.load() >= 0.0 || impl_->stepStatus == FrameStepStatus::Busy) return false;
+    impl_->stepDirection = direction;
+    if (impl_->shownTicks == AV_NOPTS_VALUE) {
+        impl_->failStepLocked();
+        return false;
+    }
+    const bool software = direction < 0 || impl_->shownOnStepDecoder;
+    impl_->stepStatus = FrameStepStatus::Busy;
+    impl_->stepDeadline = std::chrono::steady_clock::now() + kFrameStepTimeout;
+    if (software) {
+        if (!impl_->stepWorker) {
+            const FrameStepWorker::Source source{impl_->sourcePath, impl_->videoStream, impl_->timeBase,
+                impl_->stepCodec, impl_->frameSeq ? impl_->frameSeqFps : 0.0,
+                impl_->frameSeqStart, impl_->frameSeqRightFirst};
+            impl_->stepWorker = std::make_unique<FrameStepWorker>(source);
+        }
+        impl_->stepUsesSoftware.store(true);
+        impl_->stepWorker->request(impl_->shownTicks, direction, impl_->stepDeadline);
+    } else {
+        impl_->queueCv.notify_all();
+    }
+    return true;
+}
+
+MediaEngine::FrameStepState MediaEngine::frameStepState() const {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    return {impl_->running.load() && impl_->paused.load() && impl_->stepSupported,
+            impl_->stepStatus, position(), impl_->stepDirection};
 }
 
 void MediaEngine::setMuted(bool muted) {
@@ -4954,18 +5068,19 @@ void MediaEngine::seek(double seconds) {
     if (seconds < 0.0) seconds = 0.0;
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);
-        impl_->seekTarget.store(seconds);
-        impl_->displayPos.store(seconds);  // report the target until it is shown
-        ++impl_->seekSerial;
+        impl_->queueSeekLocked(seconds);
     }
-    impl_->queueCv.notify_all();  // wake a back-pressured decoder to handle the seek
+    impl_->refreshSeekSubtitles(seconds);
+}
+
+void MediaEngine::Impl::refreshSeekSubtitles(double seconds) {
     {
-        std::lock_guard<std::mutex> lock(impl_->subMutex);  // lines of the old position
-        impl_->subCues.clear();
-        impl_->subMarks.clear();
-        ++impl_->subGen;
+        std::lock_guard<std::mutex> lock(subMutex);
+        subCues.clear();
+        subMarks.clear();
+        ++subGen;
     }
-    impl_->requestSubtitleCatchUp(seconds, 0.0);  // what began before the target and is still on
+    requestSubtitleCatchUp(seconds, 0.0);  // what began before the target and is still on
 }
 
 void MediaEngine::seekRelative(double delta) {
@@ -4975,7 +5090,12 @@ void MediaEngine::seekRelative(double delta) {
 double MediaEngine::position() const {
     if (!impl_) return 0.0;
     const double pending = impl_->displayPos.load();
-    return pending >= 0.0 ? pending : impl_->masterClock.load();
+    if (pending >= 0.0) return pending;
+    if (impl_->paused.load()) {
+        const double shown = impl_->shownPts.load();
+        if (std::isfinite(shown)) return shown;
+    }
+    return impl_->masterClock.load();
 }
 
 bool MediaEngine::seekPending() const {
@@ -5237,26 +5357,55 @@ bool MediaEngine::latestFrame(VideoFrame& out) {
         out = impl_->card;
         return true;
     }
+    if (impl_->appliedSerial != impl_->seekSerial) return false;
+    const bool paused = impl_->paused.load();
+    if (paused && impl_->stepUsesSoftware.load()) {
+        if (impl_->stepStatus != FrameStepStatus::Busy) return false;
+        if (std::chrono::steady_clock::now() >= impl_->stepDeadline) {
+            impl_->stepWorker.reset();
+            impl_->failStepLocked();
+            return false;
+        }
+        VideoFrame candidate;
+        if (!impl_->stepWorker->take(candidate)) return false;
+        if (candidate.width == 0) {
+            impl_->failStepLocked();
+            return false;
+        }
+        candidate.serial = ++impl_->serial;
+        out = std::move(candidate);
+        impl_->finishStepLocked(out.pts, out.ptsTicks, true);
+        return true;
+    }
+
+    const bool step = paused && impl_->takingMainStepLocked();
+    if (paused && impl_->primed && !step) return false;
     auto& q = impl_->swQueue;
     if (q.empty()) {
+        if (step && (impl_->eof.load() || impl_->decoderFailed.load() ||
+                     std::chrono::steady_clock::now() >= impl_->stepDeadline)) impl_->failStepLocked();
+        return false;
+    }
+    if (step && (q.front().ptsTicks == AV_NOPTS_VALUE || q.front().ptsTicks <= impl_->shownTicks)) {
+        impl_->failStepLocked();
         return false;
     }
     double clock = impl_->currentClock();
     // Safety net: re-anchor if the clock has fallen behind the queued frames,
     // so the picture can never freeze "early forever" while decoding continues.
-    if (impl_->primed && q.front().pts > clock + 0.25) {
+    if (!paused && impl_->primed && q.front().pts > clock + 0.25) {
         impl_->playClock.start(q.front().pts);
         clock = q.front().pts;
     }
     // Decoding slower than real time: let the clock wait for the video (a
     // hitch) instead of running away from it. Audio is read in the same loop,
     // so it would fall behind too and be dropped as late, for good.
-    if (impl_->primed && q.back().pts < clock - 0.5) {
+    if (!paused && impl_->primed && q.back().pts < clock - 0.5) {
         impl_->playClock.start(q.front().pts);
         clock = q.front().pts;
         impl_->clockWaitCount.fetch_add(1, std::memory_order_relaxed);
     }
-    const std::size_t due = selectDueIndex(
+    const std::size_t due = paused ? 0 : selectDueIndex(
         clock, impl_->primed,
         [&](std::size_t i) { return q[i].pts; }, q.size());
     if (due == static_cast<std::size_t>(-1)) {
@@ -5270,9 +5419,11 @@ bool MediaEngine::latestFrame(VideoFrame& out) {
     out = std::move(q.front());
     q.pop_front();
     impl_->primed = true;
-    impl_->masterClock.store(out.pts, std::memory_order_relaxed);
+    if (step) impl_->finishStepLocked(out.pts, out.ptsTicks, false);
+    else impl_->recordShownLocked(out.pts, out.ptsTicks);
     if (firstFrame) {
         impl_->playClock.start(out.pts);  // anchor to the first frame
+        if (paused) impl_->playClock.freeze();
         impl_->settleDisplayLocked();     // the seek's frame is up: report its time
 #ifdef PIXELVR_HAVE_PULSE
         impl_->audioCv.notify_all();
@@ -5283,19 +5434,29 @@ bool MediaEngine::latestFrame(VideoFrame& out) {
 }
 
 bool MediaEngine::drmActive() const {
-    return impl_->usingDrm.load();
+    return impl_->usingDrm.load() && !impl_->stepUsesSoftware.load();
 }
 
 bool MediaEngine::latestDrmFrame(DrmVideoFrame& out) {
     std::lock_guard<std::mutex> lock(impl_->mutex);
+    if (impl_->appliedSerial != impl_->seekSerial || impl_->stepUsesSoftware.load()) return false;
+    const bool paused = impl_->paused.load();
+    const bool step = paused && impl_->takingMainStepLocked();
+    if (paused && impl_->primed && !step) return false;
     auto& q = impl_->drmQueue;
     if (q.empty()) {
+        if (step && (impl_->eof.load() || impl_->decoderFailed.load() ||
+                     std::chrono::steady_clock::now() >= impl_->stepDeadline)) impl_->failStepLocked();
+        return false;
+    }
+    if (step && (q.front().ptsTicks == AV_NOPTS_VALUE || q.front().ptsTicks <= impl_->shownTicks)) {
+        impl_->failStepLocked();
         return false;
     }
     double clock = impl_->currentClock();
     // Safety net: re-anchor if the clock has fallen behind the queued frames,
     // so the picture can never freeze "early forever" while decoding continues.
-    if (impl_->primed && q.front().pts > clock + 0.25) {
+    if (!paused && impl_->primed && q.front().pts > clock + 0.25) {
         PIXELVR_LOG_INFO("MediaEngine: clock resync %.2f -> %.2f", clock,
                          q.front().pts);
         impl_->playClock.start(q.front().pts);
@@ -5303,12 +5464,12 @@ bool MediaEngine::latestDrmFrame(DrmVideoFrame& out) {
     }
     // Decoding slower than real time: the clock waits for the video (see
     // latestFrame) so audio is not dropped as late for good.
-    if (impl_->primed && q.back().pts < clock - 0.5) {
+    if (!paused && impl_->primed && q.back().pts < clock - 0.5) {
         impl_->playClock.start(q.front().pts);
         clock = q.front().pts;
         impl_->clockWaitCount.fetch_add(1, std::memory_order_relaxed);
     }
-    const std::size_t due = selectDueIndex(
+    const std::size_t due = paused ? 0 : selectDueIndex(
         clock, impl_->primed,
         [&](std::size_t i) { return q[i].pts; }, q.size());
     if (due == static_cast<std::size_t>(-1)) {
@@ -5326,9 +5487,11 @@ bool MediaEngine::latestDrmFrame(DrmVideoFrame& out) {
     out = std::move(q.front());  // transfers fd + keepAlive ownership to caller
     q.pop_front();
     impl_->primed = true;
-    impl_->masterClock.store(out.pts, std::memory_order_relaxed);
+    if (step) impl_->finishStepLocked(out.pts, out.ptsTicks, false);
+    else impl_->recordShownLocked(out.pts, out.ptsTicks);
     if (firstFrame) {
         impl_->playClock.start(out.pts);  // anchor to the first frame
+        if (paused) impl_->playClock.freeze();
         impl_->settleDisplayLocked();     // the seek's frame is up: report its time
 #ifdef PIXELVR_HAVE_PULSE
         impl_->audioCv.notify_all();

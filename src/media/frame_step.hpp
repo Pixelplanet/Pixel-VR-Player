@@ -1,0 +1,51 @@
+#pragma once
+
+#include "media/media_engine.hpp"
+
+#include <chrono>
+
+extern "C" {
+#include <libavutil/rational.h>
+}
+
+struct AVFrame;
+struct SwsContext;
+
+namespace pixelvr {
+
+int64_t videoTimestamp(const AVFrame& frame);
+bool copyVideoToNv12(const AVFrame& frame, SwsContext*& sws, std::vector<uint8_t>& uvPad, VideoFrame& out);
+long long frameSequentialIndex(double pts, double start, double fps);
+void joinFrameSequentialPair(const VideoFrame& first, VideoFrame& second, bool rightFirst);
+
+inline constexpr auto kFrameStepTimeout = std::chrono::seconds(20);
+
+// Owns a separate demuxer and software decoder. All their operations, including cleanup,
+// run on a worker that owns its own state and never calls into the engine.
+class FrameStepWorker {
+public:
+    struct Source {
+        std::string path;
+        int stream;
+        AVRational timeBase;
+        AVCodecID codec;
+        double pairFps;  // 0 for ordinary video
+        double pairStart;
+        bool rightFirst;
+    };
+
+    explicit FrameStepWorker(Source source);
+    ~FrameStepWorker();
+    FrameStepWorker(const FrameStepWorker&) = delete;
+    FrameStepWorker& operator=(const FrameStepWorker&) = delete;
+
+    // Only one request in flight. A completed request with width == 0 could not find a frame.
+    void request(int64_t anchor, int direction, std::chrono::steady_clock::time_point deadline);
+    bool take(VideoFrame& out);
+
+private:
+    struct State;
+    std::shared_ptr<State> state_;
+};
+
+} // namespace pixelvr
