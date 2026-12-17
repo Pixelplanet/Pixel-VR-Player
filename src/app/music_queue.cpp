@@ -71,6 +71,56 @@ MusicOpenFailure classifyMusicOpenFailure(const std::string& path, const std::st
     return MusicOpenFailure::PauseNetwork;
 }
 
+bool musicCanMinimize(const std::vector<std::string>& paths) {
+    if (paths.empty()) return false;
+    for (const std::string& path : paths) {
+        if (path.empty() || VaultManager::isPrivatePath(path) || path.find(".pvrv") != std::string::npos) return false;
+    }
+    return true;
+}
+
+bool musicVideoPausesBackground(BackgroundVideoKind kind) {
+    return kind == BackgroundVideoKind::SoundVideo || kind == BackgroundVideoKind::VrVideo;
+}
+
+BackgroundMusicPolicyState updateBackgroundMusicPolicy(BackgroundMusicPolicyState state,
+                                                        BackgroundPlaybackEvent event,
+                                                        bool soundVideoPlaying) {
+    switch (event) {
+        case BackgroundPlaybackEvent::HeadsetOff:
+            state.paused = true;
+            state.pausedForHeadset = true;
+            state.pausedForVideo = false;
+            break;
+        case BackgroundPlaybackEvent::HeadsetOn:
+            // Deliberately stay paused, matching video playback after removal.
+            state.paused = true;
+            break;
+        case BackgroundPlaybackEvent::VideoPaused:
+        case BackgroundPlaybackEvent::VideoClosed:
+        case BackgroundPlaybackEvent::Tick:
+            if (state.pausedForHeadset) {
+                state.paused = true;
+            } else if (soundVideoPlaying && !state.paused) {
+                state.paused = true;
+                state.pausedForVideo = true;
+            } else if (!soundVideoPlaying && state.pausedForVideo) {
+                state.paused = false;
+                state.pausedForVideo = false;
+            }
+            break;
+    }
+    return state;
+}
+
+int musicRestoreSlot(int preferredSlot, const std::vector<bool>& occupied) {
+    if (preferredSlot >= 0 && preferredSlot < static_cast<int>(occupied.size()) && !occupied[preferredSlot]) {
+        return preferredSlot;
+    }
+    for (int i = 0; i < static_cast<int>(occupied.size()); ++i) if (!occupied[i]) return i;
+    return -1;
+}
+
 MusicOpenQueuePlan planMusicOpenQueue(const std::string& path, bool fromQueue, int existingIndex,
                                       bool openMusicFolder, const std::vector<std::string>& openMusicList) {
     MusicOpenQueuePlan plan;

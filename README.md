@@ -315,6 +315,12 @@ while Shuffle is enabled. If opening a playlist filters out entries, the queue o
 Both **This playlist** and the matching library row append each new track path once.
 Player playlists and links reject credentials and vault paths. HLS `.m3u8` manifests remain video streams.
 
+Select **Minimize** on the music dock to keep a public queue playing without using one of the three
+screen slots. A compact mini-player appears above the dock or Hub with available cover artwork, track
+info, playback controls, restore, and close. Music pauses for an audible video and resumes when that video pauses or closes; muted and
+silent videos, pictures, slideshows, and 360 photos leave it playing. Taking the headset off pauses
+music, which stays paused when you put it back on. Vault queues cannot be minimized.
+
 ## Pictures and Play Folder
 
 Pictures (JPEG, PNG, GIF, WebP, AVIF, HEIC / HEIF) open on a screen like a video, from local

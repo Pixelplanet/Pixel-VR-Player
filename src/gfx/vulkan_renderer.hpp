@@ -453,7 +453,7 @@ public:
     void setPictureDock(const PictureDock& d);
     // The dock for a music screen: SeekBack/SeekFwd become Previous/Next track,
     // Recenter becomes Repeat (Off/All/One), FormatToggle becomes Shuffle, and
-    // AudioToggle is hidden until stage 5's Minimize pill.
+    // AudioToggle is the Minimize pill when the selected music queue is eligible.
     struct MusicDock {
         bool active = false;
         bool repeatLit = false;
@@ -465,6 +465,23 @@ public:
         std::string seekFwdTip;
     };
     void setMusicDock(const MusicDock& d);
+    struct MiniPlayer {
+        bool active = false;
+        bool paused = false;
+        std::string title;
+        std::string artist;
+        std::string cover;
+    };
+    static constexpr int kMiniPlayerPrevious = 100;
+    static constexpr int kMiniPlayerPlayPause = 101;
+    static constexpr int kMiniPlayerNext = 102;
+    static constexpr int kMiniPlayerRestore = 103;
+    static constexpr int kMiniPlayerClose = 104;
+    void setMiniPlayer(const MiniPlayer& player) { miniPlayer_ = player; }
+    void updateMiniPlayerCover(const std::string& path, const uint8_t* rgba, int width, int height,
+                               uint64_t version);
+    void clearMiniPlayerCover();
+    bool miniPlayerFocused() const { return pointerButton_ >= kMiniPlayerPrevious && pointerButton_ <= kMiniPlayerClose; }
     // The free left pill (where Recenter was) on a video screen's dock: "Loop: Off" / "Loop: On".
     // `available` false hides it (no video, a web page, music, a picture screen).
     void setLoopPill(bool available, bool on);
@@ -1867,7 +1884,8 @@ private:
     static constexpr int kCardThumbSlots = 12;
     static constexpr int kScrubThumbSlot = 12;
     static constexpr int kSubPicThumbSlot = 13;  // + screen slot: that screen's subtitle picture
-    CardThumbnail cardThumbs_[13 + kMaxVideoSlots];
+    static constexpr int kMiniPlayerThumbSlot = kSubPicThumbSlot + kMaxVideoSlots;
+    CardThumbnail cardThumbs_[kMiniPlayerThumbSlot + 1];
     struct SubPicture {
         uint64_t id = 0;  // 0 = none
         int canvasW = 0, canvasH = 0, x = 0, y = 0, w = 0, h = 0;
@@ -1934,6 +1952,7 @@ private:
     float screenProgress_[kMaxVideoSlots] = {-1.0f, -1.0f, -1.0f};  // (setScreenProgress)  // (also set in webSlots_: they share the texture path)
     PictureDock pictureDock_;
     MusicDock musicDock_;
+    MiniPlayer miniPlayer_;
     bool loopPillOn_ = false;           // the video screen's Loop is on (setLoopPill)
     Filmstrip filmstrip_;
     CardThumbnail stripThumbs_[kStripThumbSlots];

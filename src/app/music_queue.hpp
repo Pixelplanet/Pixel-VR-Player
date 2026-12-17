@@ -31,6 +31,20 @@ bool musicRemoteProbeShouldWait(const std::string& uri);
 enum class MusicOpenFailure { Skip, PauseNetwork, PauseLogin, Cancelled };
 MusicOpenFailure classifyMusicOpenFailure(const std::string& path, const std::string& error);
 
+enum class BackgroundVideoKind { Picture, Slideshow, MutedVideo, SilentVideo, SoundVideo, VrPhoto, VrVideo };
+enum class BackgroundPlaybackEvent { Tick, VideoPaused, VideoClosed, HeadsetOff, HeadsetOn };
+struct BackgroundMusicPolicyState {
+    bool paused = false;
+    bool pausedForVideo = false;
+    bool pausedForHeadset = false;
+};
+bool musicCanMinimize(const std::vector<std::string>& paths);
+bool musicVideoPausesBackground(BackgroundVideoKind kind);
+BackgroundMusicPolicyState updateBackgroundMusicPolicy(BackgroundMusicPolicyState state,
+                                                        BackgroundPlaybackEvent event,
+                                                        bool soundVideoPlaying);
+int musicRestoreSlot(int preferredSlot, const std::vector<bool>& occupied);
+
 // Queue update decision when an audio file finishes opening in App::finishLoadMedia (headless-tested).
 struct MusicOpenQueuePlan {
     enum class Action { UpdateExisting, SetList, BuildFromFolder };

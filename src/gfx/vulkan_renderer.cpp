@@ -359,7 +359,7 @@ inline CtrlButtonRect get_ctrl_button_rect(int b) {
                     (g_pictureDockPills || g_loopPill || g_musicDock) ? tok::kCtlM : 0.0f};
         case Btn::Volume:       return {-0.62f, kBarY - 0.128f, 0.185f, tok::kCtlM};
 
-        // Right flank pills: Projection/Format (or Shuffle on music), Audio (hidden on music for now), Screen
+        // Right flank pills: Projection/Format (or Shuffle on music), Audio/Minimize, Screen
         case Btn::FormatToggle: return { 0.62f, kBarY + 0.040f, 0.210f, tok::kCtlM};
         case Btn::AudioToggle:
             return { 0.62f, kBarY - 0.044f, (g_musicDock && !g_musicMiddleRight) ? 0.0f : 0.210f,
@@ -2702,6 +2702,7 @@ void VulkanRenderer::clearCardThumbnails() {
     // The filmstrip's thumbnails too: a vault lock (and a moved/deleted folder) must leave no
     // picture of a private file behind.
     for (int c = 0; c < kStripThumbSlots; ++c) releaseStripThumb(c);
+    releaseThumbSlot(kMiniPlayerThumbSlot);
 }
 
 void VulkanRenderer::updateScrubPreview(const uint8_t* rgba, int width, int height,
@@ -2907,12 +2908,21 @@ bool VulkanRenderer::uploadThumbTexture(CardThumbnail& t, const std::string& pat
 
 void VulkanRenderer::updateCardThumbnail(int slot, const std::string& path,
                                          const uint8_t* rgba, int width, int height, uint64_t version) {
-    if (slot < 0 || slot >= kSubPicThumbSlot + kMaxVideoSlots) return;
+    if (slot < 0 || slot > kMiniPlayerThumbSlot) return;
     // The app feeds every visible card every frame; only a real upload (a new picture) is worth a line
     // (the log's budget is small and this used to print ~6-12 lines a frame while the browser was open).
     if (uploadThumbTexture(cardThumbs_[slot], path, rgba, width, height, version) && slot < kSubPicThumbSlot) {
         PIXELVR_LOG_INFO("VulkanRenderer: uploaded card thumbnail slot %d -> %s", slot, log::shown(path).c_str());
     }
+}
+
+void VulkanRenderer::updateMiniPlayerCover(const std::string& path, const uint8_t* rgba, int width,
+                                           int height, uint64_t version) {
+    updateCardThumbnail(kMiniPlayerThumbSlot, path, rgba, width, height, version);
+}
+
+void VulkanRenderer::clearMiniPlayerCover() {
+    releaseThumbSlot(kMiniPlayerThumbSlot);
 }
 
 void VulkanRenderer::destroyWebUpload(WebTexture& t) {
@@ -4262,6 +4272,18 @@ void VulkanRenderer::updatePointer() {
         // 2. Unified Spatial Hub
         if (hubOpen && inPanel) {
             hitHere(world.x, world.y, world.z);
+            if (miniPlayer_.active && hx >= -0.32f && hx <= 0.88f && hyy >= 0.415f && hyy <= 0.495f) {
+                const struct { int id; float x; } targets[] = {
+                    {kMiniPlayerPrevious, 0.36f}, {kMiniPlayerPlayPause, 0.46f},
+                    {kMiniPlayerNext, 0.56f}, {kMiniPlayerRestore, 0.70f}, {kMiniPlayerClose, 0.82f}};
+                for (const auto& t : targets) {
+                    if (std::fabs(hx - t.x) <= 0.040f) {
+                        pointerButton_ = t.id;
+                        break;
+                    }
+                }
+                if (pointerButton_ >= kMiniPlayerPrevious && pointerButton_ <= kMiniPlayerClose) break;
+            }
             const int page = settingsVisible_ ? 2 : (downloadsVisible_ ? 1 : 0);
             if (settingsVisible_) colorPickerHitTest(hx, hyy);  // (anywhere on the panel: a drag may slide onto the rail)
             if (browserVisible_) {  // along the file list's scrollbar (anywhere on the panel: a drag goes on)
@@ -4642,6 +4664,24 @@ void VulkanRenderer::updatePointer() {
         // Control dock buttons: the drawn shape first; a laser just beside one still takes the
         // nearest (pills by half the gap between their rows, round buttons by 1 cm), so a shaky beam
         // between two targets does not land on the plate.
+        if (miniPlayer_.active && hx >= -0.73f && hx <= 0.73f &&
+            hyy >= kBarY + 0.265f && hyy <= kBarY + 0.405f) {
+            const struct { int id; float x; } targets[] = {
+                {kMiniPlayerPrevious, 0.12f}, {kMiniPlayerPlayPause, 0.23f},
+                {kMiniPlayerNext, 0.34f}, {kMiniPlayerRestore, 0.52f}, {kMiniPlayerClose, 0.64f}};
+            int best = -1;
+            float dist = 1e9f;
+            for (const auto& t : targets) {
+                const float d = std::fabs(hx - t.x);
+                if (d <= 0.048f && d < dist) { best = t.id; dist = d; }
+            }
+            if (best >= 0) {
+                hitHere(world.x, world.y, world.z);
+                pointerButton_ = best;
+                pointerOnDock_ = true;
+                break;
+            }
+        }
         {
             int best = -1;
             float bestOut = 1e9f;
@@ -9196,6 +9236,56 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                 }
             });
 
+            if (miniPlayer_.active) {
+                const float cy = kBarY + 0.335f;
+                drawGlow(vpPanel, 0.0f, cy - 0.006f, 0.72f, 0.070f, 0.035f, dockShadow, 0.12f, true);
+                drawGlass(0.0f, cy, 0.72f, 0.070f, glassPanelT.data(), tok::kRadiusM,
+                          tok::kBorderRest, kGlassRim);
+                const float coverBg[4] = {themeAccentCol[0] * 0.35f, themeAccentCol[1] * 0.35f,
+                                           themeAccentCol[2] * 0.35f, 0.98f};
+                drawBox(vpPanel, -0.615f, cy, 0.050f, 0.050f, coverBg, tok::kRadiusS,
+                        tok::kBorderRest, kGlassRimFaint);
+                drawUiElement(vpPanel, -0.615f, cy, 0.028f, 0.028f, UiShape::Play, accentTextCol);
+                const CardThumbnail& miniArt = cardThumbs_[kMiniPlayerThumbSlot];
+                if (miniArt.ready && miniArt.path == miniPlayer_.cover && miniArt.set != VK_NULL_HANDLE &&
+                    thumbPipeline_ != VK_NULL_HANDLE) {
+                    bindPipe(thumbPipeline_);
+                    vkCmdBindDescriptorSets(commandBuffer_, VK_PIPELINE_BIND_POINT_GRAPHICS, textPipelineLayout_,
+                                            0, 1, &miniArt.set, 0, nullptr);
+                    TextPush push{};
+                    std::memcpy(push.mvp, vpPanel.m, sizeof(push.mvp));
+                    const float white[4] = {1, 1, 1, 1};
+                    std::memcpy(push.color, white, sizeof(push.color));
+                    push.rect[0] = -0.665f; push.rect[1] = cy - 0.050f;
+                    push.rect[2] = 0.100f; push.rect[3] = 0.100f;
+                    push.uv[2] = 0.40f; push.uv[3] = 1.0f;
+                    push.bend[0] = bendR; push.bend[1] = static_cast<float>(kThumbBendSegments);
+                    vkCmdPushConstants(commandBuffer_, textPipelineLayout_,
+                                       VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                                       0, sizeof(TextPush), &push);
+                    vkCmdDraw(commandBuffer_, bendR > 0.0f ? 6 * kThumbBendSegments : 6, 1, 0, 0);
+                    bindPipe(uiPipeline_);
+                }
+                const float miniTextScale = std::clamp(uiTextScale_, 0.85f, 1.75f);
+                drawFit(-0.54f, cy + 0.014f, 0.54f, 0.018f * miniTextScale, themeTextCol, miniPlayer_.title);
+                drawFit(-0.54f, cy - 0.020f, 0.54f, 0.014f * miniTextScale, textSecondaryCol, miniPlayer_.artist);
+                const struct { int id; float x; UiShape shape; } controls[] = {
+                    {kMiniPlayerPrevious, 0.12f, UiShape::SkipBack},
+                    {kMiniPlayerPlayPause, 0.23f, miniPlayer_.paused ? UiShape::Play : UiShape::Pause},
+                    {kMiniPlayerNext, 0.34f, UiShape::SkipFwd},
+                    {kMiniPlayerRestore, 0.52f, UiShape::Move},
+                    {kMiniPlayerClose, 0.64f, UiShape::Close}};
+                for (const auto& c : controls) {
+                    const bool hovered = pointerButton_ == c.id;
+                    const float bg[4] = {glassControlT[0], glassControlT[1], glassControlT[2], glassControlT[3]};
+                    drawBox(vpPanel, c.x, cy, 0.043f, 0.043f, hovered ? glassCardHoverT.data() : bg,
+                            tok::kRadiusPill, hovered ? tok::kBorderStrong : tok::kBorderRest,
+                            hovered ? btnBorderHover : kGlassRimFaint);
+                    drawUiElement(vpPanel, c.x, cy, 0.021f, 0.021f, c.shape,
+                                  c.id == kMiniPlayerPlayPause ? accentTextCol : themeTextCol);
+                }
+            }
+
         // ---------------------------------------------------------------------
         // Thumbnail filmstrip above the dock (docs/PICTURE_VIEWER.md section 10). Only the visible
         // cells are drawn: a 600-item folder costs the same as a 9-item one.
@@ -11231,6 +11321,50 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                     drawFit(-0.45f, -0.440f, kStatusW, scSub, col, first);
                     drawFit(-0.45f, -0.474f, kStatusW, scSub, col, second);
                 }
+            }
+        }
+        if (miniPlayer_.active) {
+            const float cy = 0.455f;
+            drawGlow(vpPanel, 0.28f, cy - 0.003f, 0.60f, 0.041f, 0.025f,
+                     panelShadow, 0.08f, true);
+            drawGlass(0.28f, cy, 0.60f, 0.041f, glassPanelT.data(), tok::kRadiusS,
+                      tok::kBorderRest, kGlassRim);
+            const float coverBg[4] = {themeAccentCol[0] * 0.35f, themeAccentCol[1] * 0.35f,
+                                       themeAccentCol[2] * 0.35f, 0.98f};
+            drawBox(vpPanel, -0.245f, cy, 0.028f, 0.028f, coverBg, tok::kRadiusS,
+                    tok::kBorderRest, kGlassRimFaint);
+            drawUiElement(vpPanel, -0.245f, cy, 0.017f, 0.017f, UiShape::Play, accentTextCol);
+            const CardThumbnail& miniArt = cardThumbs_[kMiniPlayerThumbSlot];
+            if (miniArt.ready && miniArt.path == miniPlayer_.cover && miniArt.set != VK_NULL_HANDLE &&
+                thumbPipeline_ != VK_NULL_HANDLE) {
+                bindPipe(thumbPipeline_);
+                vkCmdBindDescriptorSets(commandBuffer_, VK_PIPELINE_BIND_POINT_GRAPHICS, textPipelineLayout_,
+                                        0, 1, &miniArt.set, 0, nullptr);
+                TextPush push{};
+                std::memcpy(push.mvp, vpPanel.m, sizeof(push.mvp));
+                const float white[4] = {1, 1, 1, 1};
+                std::memcpy(push.color, white, sizeof(push.color));
+                push.rect[0] = -0.273f; push.rect[1] = cy - 0.028f;
+                push.rect[2] = 0.056f; push.rect[3] = 0.056f;
+                push.uv[2] = 0.40f; push.uv[3] = 1.0f;
+                push.bend[0] = bendR; push.bend[1] = static_cast<float>(kThumbBendSegments);
+                vkCmdPushConstants(commandBuffer_, textPipelineLayout_,
+                                   VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                                   0, sizeof(TextPush), &push);
+                vkCmdDraw(commandBuffer_, bendR > 0.0f ? 6 * kThumbBendSegments : 6, 1, 0, 0);
+                bindPipe(uiPipeline_);
+            }
+            drawFit(-0.205f, cy + 0.010f, 0.54f, 0.014f * std::clamp(uiTextScale_, 0.85f, 1.75f),
+                    themeTextCol, miniPlayer_.title);
+            drawFit(-0.205f, cy - 0.015f, 0.54f, 0.011f * std::clamp(uiTextScale_, 0.85f, 1.75f),
+                    textSecondaryCol, miniPlayer_.artist);
+            const struct { float x; UiShape shape; } controls[] = {
+                {0.36f, UiShape::SkipBack}, {0.46f, miniPlayer_.paused ? UiShape::Play : UiShape::Pause},
+                {0.56f, UiShape::SkipFwd}, {0.70f, UiShape::Move}, {0.82f, UiShape::Close}};
+            for (const auto& c : controls) {
+                drawBox(vpPanel, c.x, cy, 0.031f, 0.031f, glassControlT.data(), tok::kRadiusPill,
+                        tok::kBorderRest, kGlassRimFaint);
+                drawUiElement(vpPanel, c.x, cy, 0.016f, 0.016f, c.shape, themeTextCol);
             }
         }
     }
@@ -16859,6 +16993,7 @@ std::string VulkanRenderer::dockTooltip(int button) const {
             case CtrlButton::SeekFwd: return musicDock_.seekFwdTip;
             case CtrlButton::Recenter: return musicDock_.repeatTip;
             case CtrlButton::Stop: return "Stop";
+            case CtrlButton::AudioToggle: return "Minimize to background";
             case CtrlButton::HideHud: return "Hide UI";
             case CtrlButton::Volume: break;  // falls through to volume tooltip below
             default: return std::string();

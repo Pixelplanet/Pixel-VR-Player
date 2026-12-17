@@ -542,6 +542,11 @@ private:
     void musicPrevious(int slot);   // previous track / restart track (< 3 s vs > 3 s)
     void musicNext(int slot);
     bool isMusicScreen(int slot) const;
+    bool minimizeMusic();
+    bool restoreBackgroundMusic();
+    void stopBackgroundMusic();
+    bool playBackgroundTrack(int queueIndex);
+    void updateBackgroundMusicPolicy();
     void cycleAudioTrack();         // the dock's Audio button
     void openFormatMenu();          // the dock's Format button (page 5)
     // The dock's Audio button: a list of the file's audio tracks (and video tracks when it has
@@ -703,6 +708,8 @@ private:
         bool musicScreen = false;         // keeps music view and cover frame across queued track opens
         bool musicNetworkPaused = false;  // paused on a share network/login error instead of skipping
         bool musicHeldPaused = false;     // cached paused state while the next track opens
+        std::atomic<bool> musicPausedForVideo{false};
+        std::atomic<bool> musicPausedForHeadset{false};
         // Gapless playback (stage 4): the queue row whose track the engine opens ahead
         // (MediaEngine::prepareNext), by index and path (rows are renumbered by edits).
         struct GaplessArm {
@@ -791,11 +798,37 @@ private:
         bool deferredAfterClipOpen = false;  // a video load waiting for a clip's open (pollMediaOpens starts it)
 #endif
     };
-    ScreenState screens_[VulkanRenderer::kMaxVideoSlots];
+    // The final slot is a non-rendered home for a minimized music session. Keeping
+    // ScreenState intact preserves its decoder, queue, and gapless preparation.
+    static constexpr int kBackgroundMusicSlot = VulkanRenderer::kMaxVideoSlots;
+    struct ScreenSlots {
+        struct Iterator {
+            std::unique_ptr<ScreenState>* p = nullptr;
+            ScreenState& operator*() const { return **p; }
+            Iterator& operator++() { ++p; return *this; }
+            bool operator!=(const Iterator& o) const { return p != o.p; }
+        };
+        std::unique_ptr<ScreenState> items[VulkanRenderer::kMaxVideoSlots + 1];
+        ScreenSlots() {
+            for (auto& item : items) item = std::make_unique<ScreenState>();
+        }
+        ScreenState& operator[](int i) { return *items[i]; }
+        const ScreenState& operator[](int i) const { return *items[i]; }
+        std::unique_ptr<ScreenState> take(int i) { return std::move(items[i]); }
+        void put(int i, std::unique_ptr<ScreenState> state) { items[i] = std::move(state); }
+        Iterator begin() { return {items}; }
+        Iterator end() { return {items + VulkanRenderer::kMaxVideoSlots}; }
+    };
+    ScreenSlots screens_;
+    std::atomic<int> backgroundRestoreSlot_{-1};
+    std::string miniCoverPath_;
+    uint64_t miniCoverRevision_ = 0;
+    std::chrono::steady_clock::time_point nextMiniCoverPoll_{};
     int selectedScreen_ = 0;
     ScreenState& cur() { return screens_[selectedScreen_]; }
     bool multiScreenEnabled() const;
     bool slotActive(int slot) const {
+        if (slot == kBackgroundMusicSlot) return false;
         return screens_[slot].open || screens_[slot].opening || screens_[slot].musicNetworkPaused;
     }
     int openScreenCount() const;
@@ -1206,7 +1239,7 @@ private:
     std::atomic<bool> pauseOnRemoval_{true};  // settings mirrors for the watchdog thread
     // What each screen shows, for the watchdog thread: 0 none, 1 media, 2 web, 3 picture slideshow clip
     // (a playing .webm has sound, so headset removal must pause its engine like a video's).
-    std::atomic<int> screenKind_[VulkanRenderer::kMaxVideoSlots] = {};
+    std::atomic<int> screenKind_[VulkanRenderer::kMaxVideoSlots + 1] = {};
     // The watchdog paused playback because the headset was removed (pause-on-removal): the picture
     // slideshow holds its advance until the headset is worn again and the engines start again.
     std::atomic<bool> playbackPausedForAbsence_{false};

@@ -657,6 +657,39 @@ static void testMusicDock() {
     }
 }
 
+static void testBackgroundMusicPolicy() {
+    std::printf("== Background music policy\n");
+    check(!musicCanMinimize({}), "empty queue cannot minimize");
+    check(musicCanMinimize({"/music/a.flac", "smb://nas/music/b.flac"}),
+          "local and network tracks can minimize");
+    check(!musicCanMinimize({"/music/a.flac", "/vault/secret.pvrv"}),
+          "vault queue cannot minimize");
+    for (const auto kind : {BackgroundVideoKind::Picture, BackgroundVideoKind::Slideshow,
+                            BackgroundVideoKind::MutedVideo, BackgroundVideoKind::SilentVideo,
+                            BackgroundVideoKind::VrPhoto}) {
+        check(!musicVideoPausesBackground(kind), "non-audible media leaves background music playing");
+    }
+    check(musicVideoPausesBackground(BackgroundVideoKind::SoundVideo) &&
+              musicVideoPausesBackground(BackgroundVideoKind::VrVideo),
+          "flat and VR videos with sound pause background music");
+    auto state = updateBackgroundMusicPolicy({}, BackgroundPlaybackEvent::Tick, true);
+    check(state.paused && state.pausedForVideo && !state.pausedForHeadset,
+          "sound video pauses music and records the pause reason");
+    state = updateBackgroundMusicPolicy(state, BackgroundPlaybackEvent::VideoPaused, false);
+    check(!state.paused && !state.pausedForVideo, "video pause or close resumes music paused for video");
+    state.paused = true;  // user-initiated pause before a video starts
+    state = updateBackgroundMusicPolicy(state, BackgroundPlaybackEvent::Tick, true);
+    state = updateBackgroundMusicPolicy(state, BackgroundPlaybackEvent::VideoClosed, false);
+    check(state.paused && !state.pausedForVideo, "closing a video does not undo a user's music pause");
+    state.paused = false;
+    state = updateBackgroundMusicPolicy(state, BackgroundPlaybackEvent::HeadsetOff, false);
+    state = updateBackgroundMusicPolicy(state, BackgroundPlaybackEvent::HeadsetOn, false);
+    check(state.paused && state.pausedForHeadset, "headset return leaves music paused");
+    check(musicRestoreSlot(1, {true, false, false}) == 1, "restore prefers the original free slot");
+    check(musicRestoreSlot(1, {false, true, false}) == 0, "restore chooses another free slot when needed");
+    check(musicRestoreSlot(1, {true, true, true}) == -1, "restore waits until a screen slot is free");
+}
+
 static void testPreviousTrackRule() {
     std::printf("== Previous-track rule\n");
     auto p = planMusicPrevious(0.0, 2, 1);
@@ -2344,6 +2377,7 @@ int main(int argc, char** argv) {
     testBrowserMusicVisibility(home);
     testStalledServerNonBlocking();
     testMusicDock();
+    testBackgroundMusicPolicy();
     testPreviousTrackRule();
     testBumperTapGate();
     testMusicQueueScrollGate();
