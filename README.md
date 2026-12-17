@@ -515,6 +515,7 @@ Requirements and tips:
   (default: CPU up to 1080p; with both set, software wins). Whatever the codec, a hardware session that
   reports repeated decode errors (3 within 2 s) is replaced by software (where software keeps up) at the current position, once,
   and that file stays in software until the player restarts (log: `reopening the video in software`).
+- `PIXELVR_FRAME_STEP=1` shows test-only frame-back and frame-forward controls on the paused video dock. [Frame stepping](docs/FRAME_STEP.md)
 - `PIXELVR_LOG=debug` raises log verbosity.
 - The log names no files, folders, addresses or titles, and says nothing about the vault. To include
   names for debugging, turn on Settings > Playback & Tracks > Detailed Logs, or set
