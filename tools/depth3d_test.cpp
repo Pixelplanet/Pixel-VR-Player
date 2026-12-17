@@ -271,6 +271,44 @@ static bool selfTestDisparityAndFade() {
 #ifdef PIXELVR_HAVE_MEDIA
 namespace pixelvr {
 struct Depth3DAppTest {
+    static bool panelPasses() {
+        VulkanRenderer renderer;
+        const auto check = [&](bool layerExpected, const char* label) {
+            const int layerDraws = renderer.panelPassOwnsUi(true);
+            const int eyeDraws = renderer.panelPassOwnsUi(false);
+            if (layerDraws == static_cast<int>(layerExpected) && layerDraws + eyeDraws == 1) return true;
+            std::fprintf(stderr, "self-test FAILED (dock pass routing: %s, layer %d, per eye %d)\n",
+                         label, layerDraws, eyeDraws);
+            return false;
+        };
+
+        if (!check(false, "no UI layer")) return false;
+        renderer.uiLayerReady_ = true;
+        if (!check(true, "2D video")) return false;
+
+        constexpr int slot = 1;
+        renderer.setVideoDepthConfig(slot, true, Depth3DParams{});
+        if (!check(true, "waiting for first depth map")) return false;
+        // Simulate an uploaded map on a secondary screen without creating GPU resources.
+        auto& video = renderer.videoSlots_[slot];
+        video.depthViews[0] = reinterpret_cast<VkImageView>(uintptr_t{1});
+        video.depthState.onMapUploaded(true, -1.0f);
+        renderer.advanceVideoDepth(slot, kDepth3DFadeSeconds);
+        if (!renderer.depth3dActive(slot)) {
+            std::fprintf(stderr, "self-test FAILED (dock pass routing: synthetic depth inactive)\n");
+            return false;
+        }
+        if (!check(true, "stereo video with UI layer")) return false;
+        renderer.setUiLayerEnabled(false);
+        if (!check(false, "stereo video in eye buffers")) return false;
+        renderer.setUiLayerEnabled(true);
+        renderer.setVideoDepthConfig(slot, false, Depth3DParams{});
+        if (!check(true, "depth fading out")) return false;
+
+        std::printf("SELFTEST dock_pass_routing=OK (6 cases)\n");
+        return true;
+    }
+
     static bool run(const std::filesystem::path& scratch) {
         using Clock = std::chrono::steady_clock;
         using namespace std::chrono_literals;
@@ -1482,6 +1520,9 @@ int main(int argc, char** argv) {
         if (!selfTestWorkerResetEpoch()) return 6;
         if (!selfTestShaderParity()) return 6;
         if (!selfTestTuningPanel()) return 6;
+#ifdef PIXELVR_HAVE_MEDIA
+        if (!Depth3DAppTest::panelPasses()) return 6;
+#endif
         std::printf("ALL DEPTH3D SELF-TESTS OK\n");
         return 0;
     }
