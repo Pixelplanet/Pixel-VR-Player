@@ -46,7 +46,8 @@ seeks through `MediaEngine`, checks N backward and N forward steps against a
 separate linear decode in native timestamp ticks, and prints latency for every
 step. It also checks repeat presses, cancellation, Play from a stepped picture,
 forward steps on the playback decoder and paused audio. Use `--edges` to check
-failure at both boundaries. `--fs3d` treats each pair as one presentation.
+failure at both boundaries and picture retention when a paused seek reaches an
+endpoint beyond the last timestamp. `--fs3d` treats each pair as one presentation.
 
 Generate fixtures outside the checkout with the FFmpeg CLI.
 

@@ -229,6 +229,20 @@ bool run(const char* path, double at, int n, bool pairs, bool edges) {
                 !check(!consumer.wait(media) && media.frameStepState().status == Status::Failed && consumer.stamp == edge,
                        "boundary step did not fail cleanly")) return false;
         }
+        // When the container ends beyond the last timestamp and the seek tolerance,
+        // a paused seek to that endpoint must settle while holding the old picture.
+        const double end = media.duration();
+        if (media.frameRate() > 0.0 && end - reference.stamps.back() * reference.tick > 0.5 / media.frameRate()) {
+            const uint64_t serial = consumer.serial;
+            media.seek(end);
+            const auto deadline = Clock::now() + 25s;
+            while (media.seekPending() && Clock::now() < deadline) {
+                if (!check(!consumer.poll(media), "an earlier frame primed an empty paused seek")) return false;
+                std::this_thread::sleep_for(1ms);
+            }
+            if (!check(!media.seekPending() && media.paused() && consumer.serial == serial,
+                       "an empty paused seek did not settle on the held picture")) return false;
+        }
     }
     std::cout << "PASS: " << 2 * n << " round-trip steps matched straight decode\n";
     return true;

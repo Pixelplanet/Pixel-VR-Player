@@ -190,7 +190,8 @@ public:
     // render frame with the same VideoFrame instance.
     bool latestFrame(VideoFrame& out);
 
-    // True when the decoder is emitting zero-copy DMA-BUF frames (drm_prime).
+    // True when presentation takes the zero-copy DMA-BUF path. A paused software
+    // step uses latestFrame() while the hardware playback session stays open.
     bool drmActive() const;
 
     // Moves the newest DMA-BUF frame into `out` (transferring `fd` ownership)
