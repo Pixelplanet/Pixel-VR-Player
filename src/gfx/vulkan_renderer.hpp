@@ -996,6 +996,9 @@ public:
         SatValSquare = 44,  // colour picker: rounded box, saturation left to right, brightness bottom to top
         RotateCw = 45,      // turn a picture clockwise (open ring with an arrow head)
         RotateCcw = 46,     // ... anticlockwise
+        ChevronUp = 47,     // queue row: move up
+        ChevronDown = 48,   // queue row: move down
+        Minus = 49,         // queue row: remove
         GlassPanel = 25, // rounded box with bevel + eye-dependent reflection sheen
     };
 

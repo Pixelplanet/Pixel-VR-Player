@@ -250,6 +250,13 @@ constexpr int kMusicHitSavePlaylist = 100001;
 constexpr int kMusicHitSaveNewPlaylist = 100002;
 constexpr int kMusicHitEditBase = 200000;  // 3 ids per absolute queue row: move up, move down, remove
 inline int musicQueueEditHit(int row, int action) { return kMusicHitEditBase + row * 3 + action; }
+// Row edit buttons (Full layout): up, down, remove at the row's right end, shown on the row under the laser.
+constexpr float kMusicRowEditHalfW = 0.046f;
+constexpr float kMusicRowEditPitch = 0.100f;
+constexpr float kMusicRowEditReserve = 3.0f * kMusicRowEditPitch + 0.030f;  // room the title gives up on that row
+inline float musicRowEditButtonX(float rowCx, float rowHw, int action) {
+    return rowCx + rowHw - 0.020f - kMusicRowEditHalfW - static_cast<float>(2 - action) * kMusicRowEditPitch;
+}
 inline bool decodeMusicQueueEditHit(int hit, int& row, int& action) {
     if (hit < kMusicHitEditBase) return false;
     const int v = hit - kMusicHitEditBase;
@@ -692,9 +699,8 @@ inline int hitTestMusicView(const MusicViewLayout& ml, float mx, float my, int f
         float cx = 0.0f, cy = 0.0f, hw = 0.0f, hh = 0.0f;
         if (!ml.rowRect(i, cx, cy, hw, hh) || std::fabs(mx - cx) > hw + 0.003f ||
             std::fabs(my - cy) > hh + 0.003f) continue;
-        if (ml.mode == MusicViewMode::Full && mx >= cx + hw - 0.29f) {
-            const float bx[3] = {cx + hw - 0.235f, cx + hw - 0.155f, cx + hw - 0.075f};
-            for (int a = 0; a < 3; ++a) if (std::fabs(mx - bx[a]) <= 0.032f)
+        if (ml.mode == MusicViewMode::Full && mx >= cx + hw - kMusicRowEditReserve) {
+            for (int a = 0; a < 3; ++a) if (std::fabs(mx - musicRowEditButtonX(cx, hw, a)) <= kMusicRowEditHalfW)
                 return musicQueueEditHit(first + i, a);
         }
             return first + i;

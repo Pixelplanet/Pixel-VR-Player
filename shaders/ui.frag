@@ -345,6 +345,15 @@ void main() {
         float wedge = sdTriangle(q, vec2(0.0, 0.0), vec2(1.0, 0.0), vec2(0.64, 0.77));  // 0..50 degrees open
         float head = sdTriangle(q, vec2(0.40, 0.23), vec2(0.33, 0.62), vec2(0.10, 0.20)) - 0.02;
         d = min(max(ring, -wedge), head);
+    } else if (shape == 47 || shape == 48) {
+        // Shapes 47 / 48: chevron up / down (queue row move up / down)
+        float s = (shape == 47) ? 1.0 : -1.0;
+        float c1 = sdSegment(p, vec2(-0.40, -0.20 * s), vec2(0.0, 0.22 * s)) - kStroke;
+        float c2 = sdSegment(p, vec2(0.0, 0.22 * s), vec2(0.40, -0.20 * s)) - kStroke;
+        d = min(c1, c2);
+    } else if (shape == 49) {
+        // Shape 49: minus (queue row remove)
+        d = sdSegment(p, vec2(-0.40, 0.0), vec2(0.40, 0.0)) - kStroke;
     } else if (shape == 42) {
         // Shape 42: Update available (an arrow pointing up)
         float shaft = sdRoundedBox(p - vec2(0.0, -0.16), vec2(0.10, 0.40), 0.05);

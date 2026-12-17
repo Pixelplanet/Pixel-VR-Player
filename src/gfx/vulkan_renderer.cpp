@@ -8237,6 +8237,12 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                         ml.showQueuePanel ? std::min<int>(ml.visibleRows, static_cast<int>(mv.rows.size())) : 0;
                     const bool linked = !mv.playlistName.empty();
                     const float newCx = ml.saveNewLeft() + 0.5f * ml.saveNewWidth();
+                    // The edit buttons show on the row under the laser (row or one of its buttons) only.
+                    auto musicRowEditShown = [&](int i) {
+                        if (!hovHere) return false;
+                        int er = -1, ea = -1;
+                        return hov == mv.first + i || (decodeMusicQueueEditHit(hov, er, ea) && er == mv.first + i);
+                    };
                     const float saveCx = ml.saveLeft() + 0.5f * ml.saveWidth();
                     if (ml.showQueuePanel) {
                         drawUiElement(mvpUi, ml.panelCx, ml.panelCy, ml.panelHw, ml.panelHh,
@@ -8260,23 +8266,21 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                             } else if (hovHere && hov == mv.first + i) {
                                 drawUiElement(mvpUi, rcx, rcy, rhw, rhh, UiShape::RoundedBox, rowHov, rowRadius);
                             }
-                            if (ml.mode == MusicViewMode::Full) {
-                                const float bx[3] = {rcx + rhw - 0.235f, rcx + rhw - 0.155f, rcx + rhw - 0.075f};
+                            if (ml.mode == MusicViewMode::Full && musicRowEditShown(i)) {
+                                const float bh = std::min(0.044f, rhh * 0.80f);
+                                const float ic = std::min(0.026f, bh * 0.62f);
                                 for (int a = 0; a < 3; ++a) {
+                                    const float bx = musicRowEditButtonX(rcx, rhw, a);
                                     const bool buttonHov = hovHere && hov == musicQueueEditHit(mv.first + i, a);
-                                    const float fill[4] = {buttonHov ? themeAccentCol[0] : 1.0f,
-                                                           buttonHov ? themeAccentCol[1] : 1.0f,
-                                                           buttonHov ? themeAccentCol[2] : 1.0f,
-                                                           buttonHov ? 0.38f : 0.10f};
-                                    drawUiElement(mvpUi, bx[a], rcy, 0.034f, std::min(0.038f, rhh * 0.72f),
-                                                  UiShape::RoundedBox, fill, 0.35f,
-                                                  buttonHov ? 0.010f : 0.002f,
-                                                  buttonHov ? themeAccentCol : kGlassRimFaint);
-                                    const UiShape icon = a == 0 ? UiShape::UpArrow
-                                                       : a == 1 ? UiShape::SwapV
-                                                                : UiShape::Close;
-                                    drawUiElement(mvpUi, bx[a], rcy, 0.018f, 0.018f, icon,
-                                                  buttonHov ? themeTextCol : textSecondaryCol);
+                                    if (buttonHov) {
+                                        const float fill[4] = {themeAccentCol[0], themeAccentCol[1], themeAccentCol[2], 0.30f};
+                                        drawUiElement(mvpUi, bx, rcy, kMusicRowEditHalfW, bh, UiShape::RoundedBox, fill,
+                                                      1.0f, 0.010f, themeAccentCol);
+                                    }
+                                    const UiShape icon = a == 0 ? UiShape::ChevronUp
+                                                       : a == 1 ? UiShape::ChevronDown
+                                                                : UiShape::Minus;
+                                    drawUiElement(mvpUi, bx, rcy, ic, ic, icon, buttonHov ? themeTextCol : textSecondaryCol);
                                 }
                             }
                             if (mv.rows[static_cast<size_t>(i)].current) {
@@ -8346,11 +8350,12 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                             auto drawSaveLabel = [&](float cx, float width, const std::string& label) {
                                 const float available = width - 0.04f;
                                 const float measured = measureString(headerScale, label);
-                                const float scale = headerScale * std::min(1.0f, available / std::max(0.01f, measured));
+                                // 0.92: drawFit's own margin, so the label is never cut to "...".
+                                const float scale = headerScale * std::min(1.0f, 0.92f * available / std::max(0.01f, measured));
                                 drawFitCentered(cx, ml.headerY, available, scale, themeTextCol, label);
                             };
                             if (linked) drawSaveLabel(saveCx, ml.saveWidth(), "Save");
-                            drawSaveLabel(newCx, ml.saveNewWidth(), "Save as new...");
+                            drawSaveLabel(newCx, ml.saveNewWidth(), "Save as new");
                         }
                     });
                     if (!mv.artist.empty()) {
@@ -8384,7 +8389,8 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                                                    ? std::min(ml.rowMaxDurW, measureString(durSc, row.duration))
                                                    : 0.0f;
                             const float durGap = durW > 0.0f ? 0.04f : 0.0f;
-                            const float editReserve = ml.mode == MusicViewMode::Full ? 0.31f : 0.0f;
+                            const bool editShown = ml.mode == MusicViewMode::Full && musicRowEditShown(i);
+                            const float editReserve = editShown ? kMusicRowEditReserve : 0.0f;
                             const float maxW =
                                 std::max(0.20f, 2.0f * rhw - ml.rowTextLeftOff - 0.035f - durW - durGap - editReserve);
                             if (!ml.showRowArtist || row.artist.empty()) {
@@ -8396,8 +8402,8 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                                 drawFit(left, rcy + ml.rowArtistOffY, maxW, ml.rowArtistH / lh, dim,
                                         row.artist);
                             }
-                            if (durW > 0.0f) {
-                                drawFit(rcx + rhw - editReserve - 0.035f - durW, rcy, ml.rowMaxDurW, durSc, dim,
+                            if (durW > 0.0f && !editShown) {
+                                drawFit(rcx + rhw - 0.035f - durW, rcy, ml.rowMaxDurW, durSc, dim,
                                         row.duration);
                             }
                         }

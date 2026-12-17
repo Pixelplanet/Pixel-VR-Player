@@ -1364,7 +1364,7 @@ static void testPlaylistStage3(const std::string& home) {
     float rowCx = 0.0f, rowCy = 0.0f, rowHw = 0.0f, rowHh = 0.0f;
     editLayout.rowRect(0, rowCx, rowCy, rowHw, rowHh);
     int decodedRow = -1, decodedAction = -1;
-    check(hitTestMusicView(editLayout, rowCx + rowHw - 0.235f, rowCy, 0, 3) == musicQueueEditHit(0, 0) &&
+    check(hitTestMusicView(editLayout, musicRowEditButtonX(rowCx, rowHw, 0), rowCy, 0, 3) == musicQueueEditHit(0, 0) &&
               decodeMusicQueueEditHit(musicQueueEditHit(4, 2), decodedRow, decodedAction) && decodedRow == 4 && decodedAction == 2,
           "music queue row edit controls hit-test and decode to stable row/action ids");
     const float saveX = editLayout.saveLeft() + 0.5f * editLayout.saveWidth();
@@ -1377,7 +1377,7 @@ static void testPlaylistStage3(const std::string& home) {
           "unlinked queues show only the Save as new target");
     MusicViewAdaptiveState compactPrev; compactPrev.valid = true; compactPrev.mode = MusicViewMode::CoverOnly;
     const MusicViewLayout coverOnly = computeMusicViewLayout(0.55f, 4.0f, 1.0f, &compactPrev);
-    check(hitTestMusicView(coverOnly, rowCx + rowHw - 0.235f, rowCy, 0, 3) == kMusicHitNone,
+    check(hitTestMusicView(coverOnly, musicRowEditButtonX(rowCx, rowHw, 0), rowCy, 0, 3) == kMusicHitNone,
           "music row controls stay hidden when the adaptive layout hides the queue");
     (void)next;
 }
