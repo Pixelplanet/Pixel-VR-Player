@@ -2986,6 +2986,8 @@ bool App::playBackgroundTrack(int queueIndex) {
     if (bg.openThread.joinable()) bg.openThread.join();  // finished worker only
     const std::string path = bg.queue.track(queueIndex).path;
     if (path.empty() || VaultManager::isPrivatePath(path)) return false;
+    // A skip while the user has paused (not a video / headset pause) opens the next track paused too.
+    bg.musicKeepUserPause = bg.open && bg.engine.paused() && !bg.musicPausedForVideo && !bg.musicPausedForHeadset;
     bg.queue.setCurrent(queueIndex);
     bg.musicNetworkPaused = false;
     bg.musicPauseMessage.clear();
@@ -3093,7 +3095,9 @@ void App::updateBackgroundMusicPolicy() {
             break;
         }
         auto applyPolicy = [&](ScreenState& music, bool starting) {
-            BackgroundMusicPolicyState state{!starting && music.engine.paused(),
+            const bool keepUserPause = starting && music.musicKeepUserPause;
+            music.musicKeepUserPause = false;
+            BackgroundMusicPolicyState state{keepUserPause || (!starting && music.engine.paused()),
                                              !starting && music.musicPausedForVideo, music.musicPausedForHeadset};
             state = pixelvr::updateBackgroundMusicPolicy(state, BackgroundPlaybackEvent::Tick, soundVideoPlaying);
             music.musicPausedForVideo = state.pausedForVideo;

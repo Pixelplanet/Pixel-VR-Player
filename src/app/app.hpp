@@ -714,6 +714,7 @@ private:
         bool musicHeldPaused = false;     // cached paused state while the next track opens
         // Pause reasons shared with the watchdog, guarded by screenPlaybackMutex_.
         bool musicPausedForVideo = false;
+        bool musicKeepUserPause = false;  // background track opened by Next / Previous while the user had paused
         bool musicPausedForHeadset = false;
         std::string musicPauseMessage;    // share error shown beside the failed row
         // Gapless playback (stage 4): the queue row whose track the engine opens ahead
