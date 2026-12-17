@@ -7774,7 +7774,9 @@ int App::run() {
                     if (!depth3dWorker_) {
                         depth3dWorker_ = std::make_unique<Depth3DWorker>(depth3dModelParam_, depth3dPreferVulkan_);
                     }
-                    depth3dWorker_->setTemporalSmoothing(depth3dParams.smoothing);
+                    // Paused (incl. frame stepping): each new picture gets its own full depth map instead of
+                    // a blend with the previous frame's, which would never settle without further frames.
+                    depth3dWorker_->setTemporalSmoothing(sc.engine.paused() ? 0.0f : depth3dParams.smoothing);
                     if (!depth3dWorker_->modelReady() && !depth3dWorker_->modelError().empty()) {
                         if (!depth3dLoadFailed_) {
                             depth3dLoadFailed_ = true;
