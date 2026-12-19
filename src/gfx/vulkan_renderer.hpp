@@ -316,6 +316,7 @@ public:
         std::string title;
         std::string artist;
         std::string album;
+        std::string formatLine;  // MU1 stage 6: "FLAC · 24-bit / 96 kHz · Stereo" (empty: hidden)
         std::string playlistName;
         bool playlistEdited = false;
         std::string queueInfo;  // e.g. "12 tracks  ·  48 min"
@@ -329,6 +330,15 @@ public:
         int first = 0;   // queue index of rows[0]
         int count = 0;   // whole queue
         bool paused = false;
+        // MU1 stage 6 (decision 4): the Lyrics tab in the queue panel.
+        bool lyricsTab = false;
+        bool lyricsAvailable = false;
+        bool lyricsSynced = false;
+        std::vector<std::string> lyricRows;  // the visible window of lines
+        int lyricFirst = 0;                  // absolute line index of lyricRows[0]
+        int lyricCount = 0;                  // all lines
+        int lyricActive = -1;                // absolute index of the line sounding now
+        int lyricScroll = 0;                 // manual offset in lines (synced: from the centre)
     };
     static constexpr int kMusicRows = kMusicMaxQueueRows;
     // musicHover() ids besides queue indices (0..count-1).
@@ -336,7 +346,9 @@ public:
         kMusicNone = kMusicHitNone,
         kMusicList = kMusicHitList,
         kMusicSavePlaylist = pixelvr::kMusicHitSavePlaylist,
-        kMusicSaveNewPlaylist = pixelvr::kMusicHitSaveNewPlaylist
+        kMusicSaveNewPlaylist = pixelvr::kMusicHitSaveNewPlaylist,
+        kMusicTabQueue = pixelvr::kMusicHitTabQueue,
+        kMusicTabLyrics = pixelvr::kMusicHitTabLyrics
     };
     void setMusicView(int slot, const MusicView& view) {
         if (slot >= 0 && slot < kMaxVideoSlots) {

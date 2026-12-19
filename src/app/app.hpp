@@ -733,6 +733,13 @@ private:
         } gapless;
 #ifdef PIXELVR_HAVE_MEDIA
         AudioTags musicTags;              // cached tags of the active/last track while opening or paused
+        // MU1 stage 6 (now playing): the format line, the lyrics and the Queue / Lyrics tab.
+        std::string musicFormatLine;      // cached format line while the next track opens
+        LyricsData musicLyrics;           // frame-thread copy of the engine's lyrics
+        uint64_t musicLyricsSerial = 0;   // last engine lyrics serial taken
+        std::vector<std::string> musicLyricLines;  // plain lyrics pre-split into lines
+        bool musicLyricsTab = false;      // the queue panel shows the Lyrics tab
+        int musicLyricsScroll = 0;        // manual offset (plain: top line; synced: from the centre)
 #endif
         // "Play Folder" on music: carried from loadMedia into finishLoadMedia once open() finishes.
         bool openMusicFolder = false;
