@@ -207,7 +207,8 @@ float wrapAngle(float a) { return std::atan2(std::sin(a), std::cos(a)); }
 bool testFrameStepEnabled() {
     static const bool enabled = [] {
         const char* value = std::getenv("PIXELVR_FRAME_STEP");
-        return value && std::strcmp(value, "1") == 0;
+        // LOCAL TEST BUILD ONLY - revert before any release: on by default (no env vars on the headset); =0 hides it.
+        return !(value && std::strcmp(value, "0") == 0);
     }();
     return enabled;
 }
