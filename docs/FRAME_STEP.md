@@ -1,9 +1,9 @@
 # Frame stepping
 
 The test dock controls are gated by the `PIXELVR_FRAME_STEP` environment variable
-(`=0` hides them). Note: current local test builds default to **shown** — a
-temporary change marked "revert before release" — so launch with
-`PIXELVR_FRAME_STEP=0` to see the dock without them. Pause a
+(`=0` hides them). Note: local test builds currently default to **shown** because of the
+temporary commit `48ec394` (marked "revert before release") — revert this note together with
+that commit — so launch with `PIXELVR_FRAME_STEP=0` to see the dock without them. Pause a
 seekable video and use **|<** or **>|** below the transport. Each press advances
 one presentation. The readout shows the time and direction, with an ellipsis
 while the request is busy. A press during a step is ignored. The controls use

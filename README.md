@@ -553,9 +553,10 @@ Requirements and tips:
 
 **Developer note — frame stepping (test-only, not a shipped feature):** a frame-back /
 frame-forward control for paused video exists behind the `PIXELVR_FRAME_STEP` environment
-variable (`=0` hides the test dock buttons; current development builds show them by default —
-a temporary local test change marked for revert before release). The feature is unfinished and
-its controls are not decided yet. See [docs/FRAME_STEP.md](docs/FRAME_STEP.md).
+variable (`=0` hides the test dock buttons). Development builds currently show them by default
+because of the temporary local test commit `48ec394` (marked "revert before release") — revert
+this note together with that commit. The feature is unfinished and its controls are not decided
+yet. See [docs/FRAME_STEP.md](docs/FRAME_STEP.md).
 
 ## License & Acknowledgements
 
