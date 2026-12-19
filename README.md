@@ -19,10 +19,11 @@ pictures and slideshows, music, YouTube and a full web browser on floating scree
 > SBS (including half-SBS) / TB stereo, auto-detected from the filename; spatial
 > audio with a master clock. In-headset UI: file browser (with file type and
 > size), transport bar, settings menu, downloads manager, bookmarks overview,
-> protected SMB network share manager with a built-in keyboard, multi-screen
+> protected network share manager (SMB, SFTP, WebDAV) with a built-in keyboard
+> and automatic discovery of servers on the local network (mDNS), multi-screen
 > playback (up to three videos arranged around you) with per-screen volume,
-> YouTube and web browser screens, a music player with playlists, and an
-> encrypted hidden vault. Native Valve
+> YouTube and web browser screens, a music player with playlists, gapless
+> playback and background play, and an encrypted hidden vault. Native Valve
 > Steam Frame controller support (`XR_VALVE_frame_controller_interaction`) using
 > the runtime's own render model, with per-button animation on the model and
 > press-to-bind remapping.
@@ -232,7 +233,9 @@ The controls are SteamOS controller bindings: open **SteamVR Settings › Contro
 Show Binding On Controllers in VR** to see what every button does in the player, and
 **Manage Controller Bindings** to change them (chords, long-press and double-press work
 too). **Settings › Controls & Input › Controller Buttons** in the player lists the buttons
-as they are currently bound.
+as they are currently bound. Settings rows whose choices do not fit their card — more than
+four options, options with their own explanations, or names too long for the current
+Text Size — open a picker dialog that lists every option with its full explanation.
 
 Default buttons on the Steam Frame controllers:
 
@@ -257,7 +260,10 @@ Stop, Bookmarks, Next Screen, Previous Screen, Back 30 s, Forward 30 s, Lock Scr
 Audio Track and 3D Format.
 
 Builds with `-DPIXELVR_ENABLE_DEPTH3D=ON` can turn eligible flat mono video into
-stereo 3D. While playing, the dock's **3D: Off / On** pill toggles the effect;
+stereo 3D. This is optional and experimental: the flag is off by default, and the
+ZipDepth model files must be installed separately (see
+[docs/2D_TO_3D_PROTOTYPE.md](docs/2D_TO_3D_PROTOTYPE.md)). While playing, the
+dock's **3D: Off / On** pill toggles the effect;
 point at its gear to open the six live comfort sliders. The same controls are in
 **Settings > Display & Cinema > 2D to 3D**. The gear panel and Settings share
 saved values; lower **Depth** or **Pop-out limit** if your eyes feel strained.
@@ -294,7 +300,7 @@ queue shown on the screen, controlled from the dock (play/pause, previous/next t
 shuffle — remembered across sessions) and controller (bumpers tap for previous/next track or hold
 + stick to resize; A pauses; D-pad seeks ±10 s and adjusts volume; left stick skips ±30 s; trigger
 brings the dock back). Opening a single track plays that track; **Play Folder** (Options menu on a
-track or folder card, or `~/Music` in Files) queues the whole folder.
+track or folder card) queues the whole folder. The **Music** quick location in Files opens `~/Music`.
 
 Tracks of a queue play **gaplessly**: the next track opens in the background during the last 15 s
 of the current one and starts on the exact sample after it (local files and SMB, SFTP and WebDAV
@@ -318,8 +324,9 @@ Player playlists and links reject credentials and vault paths. HLS `.m3u8` manif
 Select **Minimize** on the music dock to keep a public queue playing without using one of the three
 screen slots. A compact mini-player appears above the dock or Hub with available cover artwork, track
 info, playback controls, restore, and close. Music pauses for an audible video and resumes when that video pauses or closes.
-Muted and silent videos, pictures, slideshows, and 360 photos leave it playing. With **Pause on Removal** enabled,
-music stays paused after you put the headset back on. Vault queues cannot be minimized.
+Muted and silent videos, pictures, slideshows, and 360 photos leave it playing. With **Pause When
+Headset Is Removed** enabled (Settings > Playback & Tracks), music stays paused after you put the
+headset back on. Vault queues cannot be minimized.
 
 ## Pictures and Play Folder
 
@@ -333,6 +340,13 @@ bumpers or the thumbsticks, or press **A** for a slideshow (Settings > Files & W
 - **Play Folder** (Options menu of a picture, a video or a folder card) plays a folder's
   pictures as a slideshow or its videos as a playlist, flat and 180° / 360° mixed, with a
   thumbnail filmstrip above the dock. A folder holding one movie counts as that movie.
+
+## Network shares
+
+Files › **Network** lists the SMB servers found on the local network next to the shares you added
+by hand (**+ Add Network Share**: SMB, SFTP or WebDAV). Discovery is automatic: the player asks
+mDNS (DNS-SD) directly, with NetBIOS browsing and avahi as additional sources, so servers still
+appear after the headset's Wi-Fi has slept. Discovery runs in the background while you browse.
 
 
 ## Discreet Media Vault
@@ -467,6 +481,15 @@ To package a local build by hand:
 ./tools/package-release.sh build-aarch64 pixelvr-linux-arm64.tar.gz
 ```
 
+Optional features are compiled in with CMake flags passed straight through `build.sh`.
+The experimental 2D-to-3D conversion (off by default, needs the ZipDepth model files at
+runtime — see [docs/2D_TO_3D_PROTOTYPE.md](docs/2D_TO_3D_PROTOTYPE.md)):
+
+```bash
+./tools/build.sh -DPIXELVR_ENABLE_DEPTH3D=ON        # host build with 2D-to-3D
+./tools/build.sh --aarch64 -DPIXELVR_ENABLE_DEPTH3D=ON   # the same for the Steam Frame
+```
+
 ## Deploy to Steam Frame
 
 See the full walkthrough in
@@ -521,13 +544,18 @@ Requirements and tips:
   (default: CPU up to 1080p; with both set, software wins). Whatever the codec, a hardware session that
   reports repeated decode errors (3 within 2 s) is replaced by software (where software keeps up) at the current position, once,
   and that file stays in software until the player restarts (log: `reopening the video in software`).
-- `PIXELVR_FRAME_STEP=1` shows test-only frame-back and frame-forward controls on the paused video dock. [Frame stepping](docs/FRAME_STEP.md)
 - `PIXELVR_LOG=debug` raises log verbosity.
 - The log names no files, folders, addresses or titles, and says nothing about the vault. To include
   names for debugging, turn on Settings > Playback & Tracks > Detailed Logs, or set
   `PIXELVR_LOG_DETAILED=1`. Turn it off again before sharing a log.
 - `PIXELVR_FLAT_MSAA=1` brings back edge smoothing in flat mode, and `PIXELVR_RESOLVE_HALF=0` always
   converts videos at full size. Power Saving (both off) is the default.
+
+**Developer note — frame stepping (test-only, not a shipped feature):** a frame-back /
+frame-forward control for paused video exists behind the `PIXELVR_FRAME_STEP` environment
+variable (`=0` hides the test dock buttons; current development builds show them by default —
+a temporary local test change marked for revert before release). The feature is unfinished and
+its controls are not decided yet. See [docs/FRAME_STEP.md](docs/FRAME_STEP.md).
 
 ## License & Acknowledgements
 
