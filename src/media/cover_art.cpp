@@ -484,7 +484,8 @@ bool decodeImageFile(const std::string& path, std::vector<uint8_t>& rgba, int& w
 }
 
 void composeAudioCard(const std::vector<uint8_t>& cover, int coverW, int coverH, int w, int h,
-                      std::vector<uint8_t>& out, bool musicLayout) {    out.assign(static_cast<size_t>(w) * h * 4, 255);
+                      std::vector<uint8_t>& out, bool musicLayout) {
+    out.assign(static_cast<size_t>(w) * h * 4, 255);
     // Music view: a square box in the left column (screen model units -> px).
     const float boxCx = musicLayout ? (music::kCoverCx + 1.6f) / 3.2f * w : 0.5f * w;
     const float boxCy = musicLayout ? (0.9f - music::kCoverCy) / 1.8f * h : 0.5f * h;

@@ -49,6 +49,7 @@ extern "C" {
 #include <poll.h>
 #include <string>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -327,6 +328,23 @@ static void testQueueOrderAndProbing() {
               musicRemoteProbeShouldWait("sftp://nas/a/1.mp3", true, 1) &&
               musicRemoteProbeShouldWait("dav://nas/a/1.mp3", true, 1),
           "musicRemoteProbeShouldWait yields all share protocols when busy");
+
+    // netplay::backgroundShareLookupShouldWait (the late folder-cover / sidecar-.lrc lookup):
+    // busy yields everywhere; on smb:// only streams that are not the lookup's own track count.
+    using netplay::backgroundShareLookupShouldWait;
+    check(!backgroundShareLookupShouldWait("smb://nas/a/1.mp3", false, 1, 1) &&
+              !backgroundShareLookupShouldWait("sftp://nas/a/1.mp3", false, 1, 1),
+          "late lookup: the track's own stream does not block its own extras");
+    check(backgroundShareLookupShouldWait("smb://nas/a/1.mp3", false, 2, 1) &&
+              backgroundShareLookupShouldWait("smb://nas/a/1.mp3", false, 1, 0),
+          "late lookup: another stream (or none of its own) still yields on smb://");
+    check(!backgroundShareLookupShouldWait("sftp://nas/a/1.mp3", false, 5, 1) &&
+              !backgroundShareLookupShouldWait("dav://nas/a/1.mp3", false, 5, 1),
+          "late lookup: open streams alone never yield on sftp/dav");
+    check(backgroundShareLookupShouldWait("smb://nas/a/1.mp3", true, 1, 1) &&
+              backgroundShareLookupShouldWait("sftp://nas/a/1.mp3", true, 0, 0) &&
+              backgroundShareLookupShouldWait("dav://nas/a/1.mp3", true, 0, 0),
+          "late lookup: busy yields every protocol");
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2673,10 +2691,10 @@ static void testLrcParser() {
     check(d.synced && d.lines.size() == 2 && d.lines[0].text == "Repeated" && d.lines[1].time == 5.0,
           "LRC: several stamps on one line");
     d = parseLrc("[offset:+500]\n[00:01.00]A\n");
-    check(d.synced && d.lines.size() == 1 && std::fabs(d.lines[0].time - 1.5) < 1e-9,
-          "LRC: positive [offset:] shifts the stamps");
+    check(d.synced && d.lines.size() == 1 && std::fabs(d.lines[0].time - 0.5) < 1e-9,
+          "LRC: positive [offset:] shows the lines earlier (display = stamp - offset)");
     d = parseLrc("[offset:-1000]\n[00:01.00]A\n");
-    check(d.synced && std::fabs(d.lines[0].time - 0.0) < 1e-9, "LRC: negative [offset:]");
+    check(d.synced && std::fabs(d.lines[0].time - 2.0) < 1e-9, "LRC: negative [offset:] shows them later");
     d = parseLrc("[ti:Title]\n[ar:Artist]\n[al:Album]\n[00:01.00]A\n");
     check(d.synced && d.lines.size() == 1, "LRC: metadata tags are ignored");
     d = parseLrc("[01:02]No fraction\n");
@@ -2701,6 +2719,24 @@ static void testLrcParser() {
     d = parseLrc("[00:05.00]Late\n[00:01.00]Early\n");
     check(d.synced && d.lines.size() == 2 && d.lines[0].time == 1.0, "LRC: lines are sorted by time");
 
+    // BOM and line endings (sidecar files come from many editors).
+    d = parseLrc("\xEF\xBB\xBF" "[00:01.00]BOM line\n[00:02.00]Next\n");
+    check(d.synced && d.lines.size() == 2 && d.lines[0].text == "BOM line" && d.lines[0].time == 1.0,
+          "LRC: a UTF-8 BOM before the first stamp is stripped");
+    d = parseLrc("[00:01.00]One\r[00:02.00]Two\r");
+    check(d.synced && d.lines.size() == 2 && d.lines[0].text == "One" && d.lines[1].text == "Two",
+          "LRC: CR-only line endings are normalised");
+    d = parseLrc("[00:01.00]One\r\n[00:02.00]Two\r\n");
+    check(d.synced && d.lines.size() == 2 && d.lines[0].text == "One" && d.lines[1].text == "Two",
+          "LRC: CRLF line endings are normalised");
+    check(lyricsFromText("\xEF\xBB\xBF" "[00:01.00]hi").synced,
+          "lyricsFromText: a BOM does not hide the first stamp");
+    {
+        const LyricsData pb = lyricsFromText("\xEF\xBB\xBF" "hello\rworld\r\n");
+        check(pb.available && !pb.synced && pb.plain == "hello\nworld",
+              "lyricsFromText: a BOM is stripped and CR endings normalised in plain text");
+    }
+
     // lyricsFromText: embedded tag text with or without stamps.
     check(lyricsFromText("plain text\nmore").available && !lyricsFromText("plain text").synced,
           "lyricsFromText: plain embedded text is unsynced");
@@ -2716,6 +2752,38 @@ static void testLrcParser() {
     plain.available = true;
     plain.plain = "x";
     check(activeLyricLine(plain, 1.0) == -1, "activeLyricLine: unsynced lyrics have no active line");
+
+    // The synced-lyrics window sent to the renderer (built around the focused line, so a
+    // manual scroll can never push the sent rows out of the panel).
+    {
+        int first = 0, last = 0, focus = 0;
+        syncedLyricWindow(100, 50, 0, first, last, focus);
+        check(focus == 50 && first == 38 && last == 78, "syncedLyricWindow centres the sounding line");
+        syncedLyricWindow(100, 50, -20, first, last, focus);
+        check(focus == 30 && first == 18 && last == 58, "syncedLyricWindow: stick up = earlier lines");
+        syncedLyricWindow(100, 50, 20, first, last, focus);
+        check(focus == 70 && first == 58 && last == 98, "syncedLyricWindow: stick down = later lines");
+        syncedLyricWindow(100, 50, -1000, first, last, focus);
+        check(focus == 0 && first == 0 && last == 40, "syncedLyricWindow reaches the first line");
+        syncedLyricWindow(100, 50, 1000, first, last, focus);
+        check(focus == 99 && first == 87 && last == 100, "syncedLyricWindow reaches the last line");
+        syncedLyricWindow(100, -1, 0, first, last, focus);
+        check(focus == 0 && first == 0, "syncedLyricWindow before the first stamp starts at the top");
+        syncedLyricWindow(5, 2, 0, first, last, focus);
+        check(focus == 2 && first == 0 && last == 5, "syncedLyricWindow on a short song");
+        syncedLyricWindow(0, -1, 0, first, last, focus);
+        check(first == 0 && last == 0 && focus == 0, "syncedLyricWindow with no lines");
+        bool ok = true;
+        for (int total : {1, 7, 40, 41, 100, 500}) {
+            for (int active = -1; active < total; ++active) {
+                for (int scroll = -600; scroll <= 600; scroll += 7) {
+                    syncedLyricWindow(total, active, scroll, first, last, focus);
+                    if (focus < first || focus >= last || first < 0 || last > total || last - first > 40) ok = false;
+                }
+            }
+        }
+        check(ok, "syncedLyricWindow keeps the focus inside the sent window at every scroll");
+    }
 }
 
 static void testSidecarLyrics() {
@@ -2756,6 +2824,22 @@ static void testSidecarLyrics() {
           "readSmallTextFile reads a local .lrc");
     check(!readSmallTextFile(dir + "/missing.lrc", text), "readSmallTextFile fails on a missing file");
     check(!readSmallTextFile(g_dir + "/lrc/song.pvrv", text), "readSmallTextFile refuses vault paths");
+    // Capped at maxBytes (a huge file must not be slurped whole on the worker).
+    {
+        std::ofstream f(dir + "/big.lrc", std::ios::binary);
+        for (int i = 0; i < 300; ++i) f << "[00:01.00]line number " << i << " with some padding text\n";
+    }
+    check(readSmallTextFile(dir + "/big.lrc", text, 1000) && text.size() == 1000,
+          "readSmallTextFile caps the read at maxBytes");
+    check(readSmallTextFile(dir + "/big.lrc", text) && text.find("line number 299") != std::string::npos,
+          "readSmallTextFile reads a whole file that fits the cap");
+    // A FIFO must be refused, not opened (it would block the worker until a writer appears).
+    {
+        const std::string fifo = dir + "/pipe.lrc";
+        mkfifo(fifo.c_str(), 0600);
+        check(!readSmallTextFile(fifo, text), "readSmallTextFile refuses a FIFO");
+        fs::remove(fifo);
+    }
 
 #ifdef PIXELVR_HAVE_MEDIA
     if (!haveTool("ffmpeg")) {

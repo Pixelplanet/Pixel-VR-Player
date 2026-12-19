@@ -8611,28 +8611,40 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                                 }
                                 if (out.empty()) out.push_back("");
                             };
-                            std::vector<std::pair<int, std::string>> visual;  // (absolute line, text)
-                            for (std::size_t i = 0; i < mv.lyricRows.size(); ++i) {
-                                std::vector<std::string> wrapped;
-                                wrapText(mv.lyricRows[i], wrapped);
-                                for (std::string& w : wrapped) {
-                                    visual.push_back({mv.lyricFirst + static_cast<int>(i), std::move(w)});
-                                }
-                            }
-                            const float centerY = 0.5f * (areaTop + areaBot);
-                            float startY = areaTop;  // top edge of the first visual line
-                            if (mv.lyricsSynced && mv.lyricActive >= mv.lyricFirst &&
-                                mv.lyricActive < mv.lyricFirst + static_cast<int>(mv.lyricRows.size())) {
-                                int aIdx = -1, aCount = 0;
-                                for (int v = 0; v < static_cast<int>(visual.size()); ++v) {
-                                    if (visual[static_cast<std::size_t>(v)].first == mv.lyricActive) {
-                                        if (aIdx < 0) aIdx = v;
-                                        ++aCount;
+                            // Wrapped once per (window, width, scale) and cached: the wrap is a
+                            // binary search with a substring per step, too much for every frame
+                            // of both eyes.
+                            LyricWrapCache& wrap = lyricWrapCache_[slot];
+                            if (wrap.serial != mv.lyricSerial || wrap.maxW != maxW || wrap.scale != lyricSc) {
+                                wrap.lines.clear();
+                                for (std::size_t i = 0; i < mv.lyricRows.size(); ++i) {
+                                    std::vector<std::string> wrapped;
+                                    wrapText(mv.lyricRows[i], wrapped);
+                                    for (std::string& w : wrapped) {
+                                        wrap.lines.push_back({mv.lyricFirst + static_cast<int>(i), std::move(w)});
                                     }
                                 }
-                                if (aIdx >= 0) {
-                                    startY = centerY + (static_cast<float>(aIdx) + 0.5f * static_cast<float>(aCount)) * lineH -
-                                             static_cast<float>(mv.lyricScroll) * lineH;
+                                wrap.serial = mv.lyricSerial;
+                                wrap.maxW = maxW;
+                                wrap.scale = lyricSc;
+                            }
+                            const std::vector<std::pair<int, std::string>>& visual = wrap.lines;  // (absolute line, text)
+                            const float centerY = 0.5f * (areaTop + areaBot);
+                            float startY = areaTop;  // top edge of the first visual line
+                            // Synced: the line the manual scroll holds at the panel centre (the
+                            // sounding line plus the offset) stays centred; the sounding line
+                            // itself is only highlighted, wherever it is in the window.
+                            if (mv.lyricsSynced && mv.lyricFocus >= mv.lyricFirst &&
+                                mv.lyricFocus < mv.lyricFirst + static_cast<int>(mv.lyricRows.size())) {
+                                int fIdx = -1, fCount = 0;
+                                for (int v = 0; v < static_cast<int>(visual.size()); ++v) {
+                                    if (visual[static_cast<std::size_t>(v)].first == mv.lyricFocus) {
+                                        if (fIdx < 0) fIdx = v;
+                                        ++fCount;
+                                    }
+                                }
+                                if (fIdx >= 0) {
+                                    startY = centerY + (static_cast<float>(fIdx) + 0.5f * static_cast<float>(fCount)) * lineH;
                                 }
                             }
                             for (int v = 0; v < static_cast<int>(visual.size()); ++v) {

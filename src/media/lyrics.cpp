@@ -81,22 +81,46 @@ bool isMetadataTag(const std::string& tagLower) {
     return false;
 }
 
+// Strips a leading UTF-8 BOM and normalises line endings ("\r\n" and a lone "\r" become "\n"):
+// sidecar files come from many editors and players, and a BOM before the first stamp or
+// CR-only endings would otherwise hide the first line / merge the whole file into one line.
+std::string normalizeLyricText(const std::string& text) {
+    std::size_t start = 0;
+    if (text.size() >= 3 && static_cast<unsigned char>(text[0]) == 0xEF &&
+        static_cast<unsigned char>(text[1]) == 0xBB && static_cast<unsigned char>(text[2]) == 0xBF) {
+        start = 3;
+    }
+    std::string out;
+    out.reserve(text.size() - start);
+    for (std::size_t i = start; i < text.size(); ++i) {
+        if (text[i] == '\r') {
+            if (i + 1 < text.size() && text[i + 1] == '\n') ++i;
+            out.push_back('\n');
+        } else {
+            out.push_back(text[i]);
+        }
+    }
+    return out;
+}
+
 }  // namespace
 
 LyricsData parseLrc(const std::string& text) {
+    const std::string norm = normalizeLyricText(text);
     LyricsData out;
-    const double offsetSec = parseOffsetMs(text) / 1000.0;
+    // Display time = stamp - offset: a positive [offset:] shows the lines earlier, the common
+    // LRC convention (e.g. kfstorm/LrcParser, used by several desktop players, subtracts it).
+    const double offsetSec = parseOffsetMs(norm) / 1000.0;
     std::vector<LyricLine> lines;
     std::string plain;
     bool anyStamp = false;
 
     std::size_t pos = 0;
-    while (pos < text.size()) {
-        const std::size_t nl = text.find('\n', pos);
-        const std::string raw = text.substr(pos, nl == std::string::npos ? std::string::npos : nl - pos);
-        pos = nl == std::string::npos ? text.size() : nl + 1;
+    while (pos < norm.size()) {
+        const std::size_t nl = norm.find('\n', pos);
+        const std::string raw = norm.substr(pos, nl == std::string::npos ? std::string::npos : nl - pos);
+        pos = nl == std::string::npos ? norm.size() : nl + 1;
         std::string line = raw;
-        if (!line.empty() && line.back() == '\r') line.pop_back();
 
         // Collect the stamps at the start of the line.
         std::vector<double> stamps;
@@ -110,7 +134,7 @@ LyricsData parseLrc(const std::string& text) {
             std::size_t sp = p;
             double sec = 0.0;
             if (parseStamp(line, sp, sec) && sp == close + 1) {
-                stamps.push_back(sec + offsetSec);
+                stamps.push_back(sec - offsetSec);
                 anyStamp = true;
                 p = sp;
                 continue;
@@ -145,7 +169,7 @@ LyricsData parseLrc(const std::string& text) {
 }
 
 LyricsData lyricsFromText(const std::string& text) {
-    const std::string t = trim(text);
+    const std::string t = trim(normalizeLyricText(text));
     if (t.empty()) return {};
     // LRC when a timestamp bracket appears at a line start.
     std::size_t pos = 0;
@@ -216,10 +240,24 @@ bool readSmallTextFile(const std::string& path, std::string& out, size_t maxByte
         return !out.empty();
     }
     if (path.empty() || path[0] != '/') return false;
+    // A regular file only: a FIFO (or a device) named *.lrc would block this worker on open.
+    std::error_code ec;
+    const bool regular = std::filesystem::is_regular_file(std::filesystem::path(path), ec);
+    if (ec || !regular) return false;
     std::ifstream in(path, std::ios::binary);
     if (!in) return false;
-    std::string data((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    if (data.size() > maxBytes) data.resize(maxBytes);
+    // At most maxBytes, read as it comes: slurping the whole file first let a huge .lrc eat
+    // memory and time on the open worker.
+    std::string data;
+    char buf[8192];
+    while (data.size() < maxBytes) {
+        if (cancelled && cancelled()) return false;
+        const std::size_t want = std::min(sizeof(buf), maxBytes - data.size());
+        in.read(buf, static_cast<std::streamsize>(want));
+        const std::streamsize got = in.gcount();
+        if (got <= 0) break;
+        data.append(buf, static_cast<std::size_t>(got));
+    }
     out = std::move(data);
     return !out.empty();
 }

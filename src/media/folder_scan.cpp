@@ -97,12 +97,14 @@ std::string findInFolder(const std::string& folderUri,
             cacheable = true;
         }
     } else if (folderUri[0] == '/') {
+        // Explicit increment(ec): the range-for ++ throws filesystem_error on an entry that
+        // fails mid-iteration (unplugged USB, permission), which would escape the worker.
         std::error_code ec;
-        for (const auto& entry : std::filesystem::directory_iterator(folderUri, ec)) {
-            if (ec) break;
+        for (std::filesystem::directory_iterator it(folderUri, ec), end; !ec && it != end;
+             it.increment(ec)) {
             std::error_code ec2;
-            if (entry.is_directory(ec2)) continue;
-            names.push_back(entry.path().filename().string());
+            if (it->is_directory(ec2)) continue;
+            names.push_back(it->path().filename().string());
         }
         cacheable = !ec;
     }

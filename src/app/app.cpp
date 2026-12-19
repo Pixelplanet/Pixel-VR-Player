@@ -3533,18 +3533,23 @@ void App::updateMusicView(int slot) {
     if (v.lyricsTab) {
         v.lyricsAvailable = sc.musicLyrics.available;
         v.lyricsSynced = sc.musicLyrics.synced;
+        int keyFocus = -1, keyActive = -2;  // plain lyrics have no focus / sounding line
         if (sc.musicLyrics.synced) {
             const int total = static_cast<int>(sc.musicLyrics.lines.size());
             const double pos = audioHere ? sc.engine.position() : 0.0;
             const int active = activeLyricLine(sc.musicLyrics, pos);
             v.lyricCount = total;
             v.lyricActive = active;
-            v.lyricScroll = sc.musicLyricsScroll;
-            const int center = active >= 0 ? active : 0;
-            const int first = std::clamp(center - 12, 0, std::max(0, total - 1));
-            const int last = std::min(total, first + 40);
+            // The window is built around the line the scroll holds at the panel centre (the
+            // sounding line plus the offset), so a scroll can never push the sent rows out of
+            // the panel and reaches the start / end of a long song.
+            int first = 0, last = 0, focus = 0;
+            syncedLyricWindow(total, active, sc.musicLyricsScroll, first, last, focus);
             for (int i = first; i < last; ++i) v.lyricRows.push_back(sc.musicLyrics.lines[static_cast<std::size_t>(i)].text);
             v.lyricFirst = first;
+            v.lyricFocus = focus;
+            keyFocus = focus;
+            keyActive = active;
         } else {
             const int total = static_cast<int>(sc.musicLyricLines.size());
             v.lyricCount = total;
@@ -3553,6 +3558,17 @@ void App::updateMusicView(int slot) {
             for (int i = first; i < last; ++i) v.lyricRows.push_back(sc.musicLyricLines[static_cast<std::size_t>(i)]);
             v.lyricFirst = first;
         }
+        // Bump the view serial only when the sent window actually changes: the renderer caches
+        // the word wrap keyed by it (with the panel width and the text scale).
+        if (sc.musicLyricKeyContent != sc.musicLyricsSerial || sc.musicLyricKeyFirst != v.lyricFirst ||
+            sc.musicLyricKeyFocus != keyFocus || sc.musicLyricKeyActive != keyActive) {
+            sc.musicLyricKeyContent = sc.musicLyricsSerial;
+            sc.musicLyricKeyFirst = v.lyricFirst;
+            sc.musicLyricKeyFocus = keyFocus;
+            sc.musicLyricKeyActive = keyActive;
+            ++sc.musicLyricViewSerial;
+        }
+        v.lyricSerial = sc.musicLyricViewSerial;
     }
     v.count = count;
     if (sc.linkedPlaylist) {

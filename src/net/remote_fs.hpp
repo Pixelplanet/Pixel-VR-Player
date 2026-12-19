@@ -142,6 +142,16 @@ struct Waiting {
     Waiting(const Waiting&) = delete;
     Waiting& operator=(const Waiting&) = delete;
 };
+// Whether a background share lookup (the late folder-cover / sidecar-.lrc fetch, MU1 stage 6)
+// must yield right now. As for the music tag probe: never while a network read is in progress
+// or just ended (busy). On smb:// it also yields while a stream is open — except the streams of
+// the lookup's own track (ownStreams): the SMB lock is taken per call, so the lookup and the
+// playback get in between each other (as the folder browser does), and a lookup that yielded to
+// its own track's stream would never run at all. Pure: tested headless.
+inline bool backgroundShareLookupShouldWait(const std::string& uri, bool isBusy, int openStreamCount,
+                                            int ownStreams) {
+    return isBusy || (uri.rfind("smb://", 0) == 0 && openStreamCount > ownStreams);
+}
 }  // namespace netplay
 
 }  // namespace pixelvr

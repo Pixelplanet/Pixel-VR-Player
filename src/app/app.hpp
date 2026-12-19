@@ -739,7 +739,17 @@ private:
         uint64_t musicLyricsSerial = 0;   // last engine lyrics serial taken
         std::vector<std::string> musicLyricLines;  // plain lyrics pre-split into lines
         bool musicLyricsTab = false;      // the queue panel shows the Lyrics tab
-        int musicLyricsScroll = 0;        // manual offset (plain: top line; synced: from the centre)
+        // Manual lyric scroll in lines. Plain: the top line. Synced: the offset from the
+        // sounding line to the line held at the panel centre (negative = earlier lines;
+        // stick up scrolls back, as in the queue and the plain tab).
+        int musicLyricsScroll = 0;
+        // The sent lyric window's key and serial: the serial is bumped only when the window
+        // changes, and keys the renderer's word-wrap cache (with the panel width and scale).
+        uint64_t musicLyricViewSerial = 0;
+        uint64_t musicLyricKeyContent = 0;
+        int musicLyricKeyFirst = -1;
+        int musicLyricKeyFocus = -1;
+        int musicLyricKeyActive = -2;
 #endif
         // "Play Folder" on music: carried from loadMedia into finishLoadMedia once open() finishes.
         bool openMusicFolder = false;

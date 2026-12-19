@@ -12,7 +12,7 @@ namespace pixelvr {
 
 // One timed lyric line (an LRC [mm:ss.xx] stamp).
 struct LyricLine {
-    double time = 0.0;  // seconds, after the [offset:] tag is applied
+    double time = 0.0;  // seconds, display time (stamp - [offset:])
     std::string text;
 };
 
@@ -25,9 +25,13 @@ struct LyricsData {
 };
 
 // Parses LRC text: [mm:ss.xx] / [mm:ss.xxx] / [mm:ss] stamps (several per line
-// give the same text several times), a global [offset:+/-ms] tag, and [ti:]/[ar:]
-// style metadata tags (ignored). Lines without a stamp are unsynced text: kept
-// whole when no stamped line exists, else appended to the previous line.
+// give the same text several times), a global [offset:+/-ms] tag (display time =
+// stamp - offset: a positive offset shows the lines earlier, the common LRC
+// convention), and [ti:]/[ar:] style metadata tags (ignored). A leading UTF-8 BOM
+// is stripped and CR / CRLF line endings normalised. Lines without a stamp are
+// unsynced text: kept whole when no stamped line exists, else dropped (they do
+// not ride along with the synced lines). Not parsed, left in the displayed text:
+// enhanced-LRC inline <mm:ss.xx> word tags and [mm:ss:xx] / hour-long stamps.
 LyricsData parseLrc(const std::string& text);
 
 // Embedded tag text: parsed as LRC when it carries timestamps, else an unsynced
@@ -47,8 +51,9 @@ int activeLyricLine(const LyricsData& d, double posSec);
 std::string sidecarLrcPath(const std::string& trackPath,
                            const std::function<bool()>& cancelled = {});
 
-// Reads a small text file whole (local, or a share through the remote layer with
-// small reads). False on failure or when refused (private / vault / http(s)).
+// Reads up to maxBytes of a small text file (local: a regular file only, so a
+// FIFO cannot block the worker; or a share through the remote layer with small
+// reads). False on failure or when refused (private / vault / http(s)).
 // Worker thread only.
 bool readSmallTextFile(const std::string& path, std::string& out,
                        size_t maxBytes = 256 * 1024,

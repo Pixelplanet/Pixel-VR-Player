@@ -1176,11 +1176,14 @@ struct AudioExtras {
 };
 
 // The wait rule for share lookups, mirroring the music tag probe
-// (musicRemoteProbeShouldWait): never while a network read is in progress or just ended, and on
-// smb:// never while any stream is open (an SMB connect would make the playing stream's next seek
-// wait for the SMB lock).
-static bool lateExtrasShouldWait(const std::string& uri) {
-    return netplay::busy() || (uri.rfind("smb://", 0) == 0 && netplay::openStreams() > 0);
+// (musicRemoteProbeShouldWait): never while a network read is in progress or just ended. On
+// smb:// it also yields while a stream is open — except the current track's own stream (the job
+// carries how many the engine holds): the SMB lock is taken per call, so the lookup and the
+// playback get in between each other (as the folder browser does), and a lookup that yielded to
+// its own track's stream would never run while that track is loaded.
+static bool lateExtrasShouldWait(const std::string& uri, int ownStreams) {
+    return netplay::backgroundShareLookupShouldWait(uri, netplay::busy(), netplay::openStreams(),
+                                                    ownStreams);
 }
 
 struct LateExtrasWorker {
@@ -1188,6 +1191,9 @@ struct LateExtrasWorker {
         std::weak_ptr<AudioExtras> extras;
         uint64_t generation = 0;
         std::string path;
+        // Streams of this track itself that count in netplay::openStreams() (one: the engine
+        // counts its remote stream from open() to close()). The lookup does not yield to these.
+        int ownStreams = 0;
         bool needCover = false;
         bool needLyrics = false;
     };
@@ -1216,13 +1222,14 @@ struct LateExtrasWorker {
             return x->stop || x->generation != job.generation;
         };
         if (stale()) return;
-        // Wait for the network to be idle (bounded: a share that never goes idle
-        // simply gets no late extras this time).
-        for (int i = 0; i < 75 && lateExtrasShouldWait(job.path); ++i) {  // ~15 s
-            if (stale()) return;
+        // Wait for the network to be idle. As with the tag probe the wait has no deadline: the
+        // job dies on its own when the track changes or the engine goes away (stale()), and a
+        // share that stays busy for the whole track gets its extras at the first idle moment (a
+        // pause with a full buffer), however late — a one-shot wait gave up before that ever came.
+        while (!stale() && lateExtrasShouldWait(job.path, job.ownStreams)) {
             std::this_thread::sleep_for(std::chrono::milliseconds(200));
         }
-        if (stale() || lateExtrasShouldWait(job.path)) return;
+        if (stale()) return;
         auto cancelled = [&]() { return stale(); };
         if (job.needCover) {
             const std::string coverPath = folderCoverPath(job.path, cancelled);
@@ -1692,6 +1699,10 @@ struct MediaEngine::Impl {
     void postLateExtras(const std::string& path, bool needCover, bool needLyrics) {
         if (path.empty() || !isRemotePath(path) || mediaPathPrivate(path)) return;
         if (!needCover && !needLyrics) return;
+        // The engine counts this track's own remote stream in netplay from open() to close()
+        // (one stream; a gapless next-track prep adds another only while it lasts), so the
+        // lookup does not yield to it — otherwise it could never run while the track is loaded.
+        const int ownStreams = 1;
         uint64_t gen = 0;
         {
             std::lock_guard<std::mutex> lk(extras->mutex);
@@ -1710,6 +1721,7 @@ struct MediaEngine::Impl {
         job.extras = extras;
         job.generation = gen;
         job.path = path;
+        job.ownStreams = ownStreams;
         job.needCover = needCover;
         job.needLyrics = needLyrics;
         {

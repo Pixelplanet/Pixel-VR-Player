@@ -338,7 +338,9 @@ public:
         int lyricFirst = 0;                  // absolute line index of lyricRows[0]
         int lyricCount = 0;                  // all lines
         int lyricActive = -1;                // absolute index of the line sounding now
-        int lyricScroll = 0;                 // manual offset in lines (synced: from the centre)
+        int lyricFocus = -1;                 // synced: absolute line held at the panel centre
+                                             // (the sounding line plus the manual scroll offset)
+        uint64_t lyricSerial = 0;            // bumped when the window above changes (wrap cache key)
     };
     static constexpr int kMusicRows = kMusicMaxQueueRows;
     // musicHover() ids besides queue indices (0..count-1).
@@ -1813,6 +1815,16 @@ private:
     MusicView musicViews_[kMaxVideoSlots];
     MusicViewLayout musicLayouts_[kMaxVideoSlots];
     MusicViewAdaptiveState musicAdaptive_[kMaxVideoSlots];
+    // MU1 stage 6: the word-wrapped lyric lines, cached per slot keyed by (serial, width, scale)
+    // so the wrap (a binary search with a substring per step) runs only when the window or the
+    // layout changes, not per eye per frame.
+    struct LyricWrapCache {
+        uint64_t serial = 0;
+        float maxW = 0.0f;
+        float scale = 0.0f;
+        std::vector<std::pair<int, std::string>> lines;  // (absolute line, wrapped text)
+    };
+    LyricWrapCache lyricWrapCache_[kMaxVideoSlots];
     float headPos_[3] = {0.0f, 0.0f, 0.0f};
     bool headPosValid_ = false;
     int musicHoverSlot_ = -1;

@@ -843,6 +843,21 @@ inline int followMusicQueueTrack(int first, int current, int count, int visibleR
     return clampMusicQueueScroll(first, count, visibleRows);
 }
 
+// MU1 stage 6: the synced-lyrics window sent to the renderer. `scroll` is the manual offset in
+// lines from the sounding line (stick up = earlier lines, as in the queue and the plain tab);
+// the line held at the panel centre is `focus` (the sounding line plus the offset, clamped to
+// the song), and the window is built around it — so a scroll can never move the sent rows out
+// of the panel, and the start / end of a long song are reachable. Pure: tested headless.
+inline void syncedLyricWindow(int total, int active, int scroll, int& first, int& last, int& focus) {
+    if (total <= 0) {
+        first = last = focus = 0;
+        return;
+    }
+    focus = std::clamp((active >= 0 ? active : 0) + scroll, 0, total - 1);
+    first = std::clamp(focus - 12, 0, total - 1);
+    last = std::min(total, first + 40);
+}
+
 struct MusicQueueScrollState {
     int first = 0;
     int lastVisibleRows = -1;     // -1 = no valid adaptive layout observed yet
