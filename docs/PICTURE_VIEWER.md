@@ -16,7 +16,7 @@ This document specifies the design of the Picture Viewer for Pixel VR Player (Gi
 - **Explicit "Play Folder"** (section 10.1): pictures / GIFs / `.webm` in the slideshow, videos as a playlist (flat and 180° / 360° mixed) (a folder holding exactly one video, a "movie folder", counts as that movie); single-file open stays as it was.
 - **Thumbnail filmstrip** (section 10.3) above the dock for a slideshow or a Play Folder playlist: jump anywhere in a 600+ item folder, each item as wide as its picture, following the current one until moved, only the items in view drawn.
 - **No frame-thread waits** (section 10.4): a picture decode, turn, folder scan, upload and clip open never stall the XR frame; `PERF:` lines name any step over 50 ms.
-- **Out of scope for PV1**: 3D side-by-side / top-bottom photos (pictures default to `Mono`; manual format override remains available via Format) and background music during a slideshow (deferred to the music player rework).
+- **Out of scope for PV1**: 3D side-by-side / top-bottom photos (pictures default to `Mono`; manual format override remains available via Format). Background music during a slideshow, listed here as deferred to the music player rework, now exists: a minimized music queue keeps playing alongside pictures and slideshows (music player stage 5, `docs/MUSIC_PLAYER.md`).
 
 ---
 

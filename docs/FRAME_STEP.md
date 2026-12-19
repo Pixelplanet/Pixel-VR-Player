@@ -1,10 +1,14 @@
 # Frame stepping
 
-Launch with `PIXELVR_FRAME_STEP=1` to enable the test dock controls. Pause a
+The test dock controls are gated by the `PIXELVR_FRAME_STEP` environment variable
+(`=0` hides them). Note: current local test builds default to **shown** — a
+temporary change marked "revert before release" — so launch with
+`PIXELVR_FRAME_STEP=0` to see the dock without them. Pause a
 seekable video and use **|<** or **>|** below the transport. Each press advances
 one presentation. The readout shows the time and direction, with an ellipsis
-while the request is busy. A press during a step is ignored. The controls are
-opt-in and use the dock's existing point-and-click input.
+while the request is busy. A press during a step is ignored. The controls use
+the dock's existing point-and-click input; whether they stay opt-in, and in
+what form, is not decided yet.
 
 ## Engine behavior
 
@@ -110,5 +114,5 @@ Iris clip, pause, click back repeatedly, click forward, then press Play. Check t
 the image stays visible while busy, the step readout and picture agree, sound
 stays quiet until Play and resumes in sync, and repeated stepping produces no
 hardware reopen in the log. Try a paused timeline seek near the end and check
-that a frame-sequential clip keeps both eyes together. Launch once without the
-switch to verify the default dock.
+that a frame-sequential clip keeps both eyes together. Launch once with
+`PIXELVR_FRAME_STEP=0` to verify the dock without the test controls.
