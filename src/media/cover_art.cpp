@@ -6,8 +6,10 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cctype>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <memory>
 #include <mutex>
 
@@ -251,9 +253,238 @@ bool probeRemoteAudioTags(const std::string& uri, AudioTags& out, const std::fun
     return ok;
 }
 
+namespace {
+
+std::string lowerAscii(std::string s) {
+    for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    return s;
+}
+
+std::string formatSampleRate(int rate) {
+    if (rate <= 0) return {};
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "%.2f", rate / 1000.0);
+    std::string s = buf;
+    while (s.size() > 1 && s.back() == '0') s.pop_back();
+    if (!s.empty() && s.back() == '.') s.pop_back();
+    return s + " kHz";
+}
+
+std::string channelName(int channels) {
+    switch (channels) {
+        case 1: return "Mono";
+        case 2: return "Stereo";
+        case 3: return "2.1";
+        case 4: return "4.0";
+        case 5: return "5.0";
+        case 6: return "5.1";
+        case 7: return "6.1";
+        case 8: return "7.1";
+        default: return channels > 0 ? std::to_string(channels) + " ch" : std::string();
+    }
+}
+
+std::string codecDisplayName(AVCodecID id) {
+    switch (id) {
+        case AV_CODEC_ID_FLAC: return "FLAC";
+        case AV_CODEC_ID_MP3: return "MP3";
+        case AV_CODEC_ID_MP2: return "MP2";
+        case AV_CODEC_ID_AAC: return "AAC";
+        case AV_CODEC_ID_ALAC: return "ALAC";
+        case AV_CODEC_ID_VORBIS: return "Vorbis";
+        case AV_CODEC_ID_OPUS: return "Opus";
+        case AV_CODEC_ID_WMAV1:
+        case AV_CODEC_ID_WMAV2:
+        case AV_CODEC_ID_WMAPRO:
+        case AV_CODEC_ID_WMALOSSLESS: return "WMA";
+        case AV_CODEC_ID_AC3: return "AC-3";
+        case AV_CODEC_ID_EAC3: return "E-AC-3";
+        case AV_CODEC_ID_DTS: return "DTS";
+        case AV_CODEC_ID_TRUEHD: return "TrueHD";
+        case AV_CODEC_ID_MLP: return "MLP";
+        case AV_CODEC_ID_WAVPACK: return "WavPack";
+        case AV_CODEC_ID_APE: return "APE";
+        case AV_CODEC_ID_MUSEPACK7:
+        case AV_CODEC_ID_MUSEPACK8: return "MPC";
+        case AV_CODEC_ID_TTA: return "TTA";
+        case AV_CODEC_ID_TAK: return "TAK";
+        case AV_CODEC_ID_SHORTEN: return "Shorten";
+        default: break;
+    }
+    std::string s = avcodec_get_name(id);
+    if (s.rfind("pcm_", 0) == 0) return "PCM";
+    if (s.rfind("adpcm_", 0) == 0) return "ADPCM";
+    if (!s.empty()) s[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(s[0])));
+    return s;
+}
+
+}  // namespace
+
+std::string formatAudioStreamLine(const AudioStreamFormat& f) {
+    std::string out = f.codec;
+    auto add = [&](const std::string& part) {
+        if (part.empty()) return;
+        if (!out.empty()) out += " \xB7 ";
+        out += part;
+    };
+    if (f.lossless) {
+        // Lossless: bit depth / sample rate say more than the bitrate.
+        std::string detail;
+        if (f.bitsPerSample > 0) detail = std::to_string(f.bitsPerSample) + "-bit";
+        if (f.sampleRate > 0) {
+            if (!detail.empty()) detail += " / ";
+            detail += formatSampleRate(f.sampleRate);
+        }
+        add(detail);
+    } else if (f.bitRate > 0) {
+        add(std::to_string((f.bitRate + 500) / 1000) + " kbps");
+    } else if (f.sampleRate > 0) {
+        add(formatSampleRate(f.sampleRate));
+    }
+    add(channelName(f.channels));
+    return out;
+}
+
+AudioStreamFormat audioStreamFormatFromCodecpar(const AVCodecParameters* par) {
+    AudioStreamFormat f;
+    if (!par || par->codec_type != AVMEDIA_TYPE_AUDIO) return f;
+    f.codec = codecDisplayName(par->codec_id);
+    if (const AVCodecDescriptor* desc = avcodec_descriptor_get(par->codec_id)) {
+        f.lossless = (desc->props & AV_CODEC_PROP_LOSSLESS) != 0;
+    }
+    f.sampleRate = par->sample_rate > 0 ? par->sample_rate : 0;
+    f.channels = par->ch_layout.nb_channels > 0 ? par->ch_layout.nb_channels : 0;
+    std::string name = avcodec_get_name(par->codec_id);
+    const bool pcm = name.rfind("pcm_", 0) == 0;
+    if (par->bits_per_raw_sample > 0) f.bitsPerSample = par->bits_per_raw_sample;
+    else if (pcm && par->bits_per_coded_sample > 0) f.bitsPerSample = par->bits_per_coded_sample;
+    f.bitRate = par->bit_rate > 0 ? par->bit_rate : 0;
+    return f;
+}
+
+bool readEmbeddedLyrics(AVFormatContext* fmt, std::string& out) {
+    out.clear();
+    if (!fmt) return false;
+    auto keyMatch = [](const char* key) {
+        const std::string k = lowerAscii(key ? key : "");
+        if (k == "lyrics" || k == "unsyncedlyrics" || k == "unsynced_lyrics" || k == "unsynced lyrics") {
+            return true;
+        }
+        return k.rfind("lyrics-", 0) == 0;  // ID3 USLT: "lyrics-<lang>"
+    };
+    const AVDictionaryEntry* e = nullptr;
+    while ((e = av_dict_iterate(fmt->metadata, e)) != nullptr) {
+        if (keyMatch(e->key) && e->value && *e->value) {
+            out = e->value;
+            return true;
+        }
+    }
+    for (unsigned i = 0; i < fmt->nb_streams; ++i) {
+        e = nullptr;
+        while ((e = av_dict_iterate(fmt->streams[i]->metadata, e)) != nullptr) {
+            if (keyMatch(e->key) && e->value && *e->value) {
+                out = e->value;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool decodeImageFile(const std::string& path, std::vector<uint8_t>& rgba, int& width, int& height,
+                     const std::function<bool()>& cancelled) {
+    rgba.clear();
+    width = height = 0;
+    if (path.empty()) return false;
+
+    AVFormatContext* fmt = nullptr;
+    AVIOContext* avio = nullptr;
+    RemoteTagRead reader;  // remote reads only (below)
+    std::unique_ptr<netplay::Waiting> netWait;  // remote: our reads count as network activity
+    if (isRemotePath(path)) {
+        if (SmbCredentialsManager::instance().loginBlocked(path)) return false;
+        reader.cancelled = cancelled;
+        reader.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        if (reader.checkCancelled()) return false;
+        std::string err;
+        reader.file = openRemoteMedia(path, err, /*smallReads=*/true,
+                                      [&reader] { return reader.checkCancelled(); });
+        if (!reader.file) return false;
+        netWait = std::make_unique<netplay::Waiting>();  // other background work yields meanwhile
+        constexpr int kBuf = 32 << 10;
+        auto* buffer = static_cast<unsigned char*>(av_malloc(kBuf));
+        avio = buffer ? avio_alloc_context(buffer, kBuf, 0, &reader, &RemoteTagRead::readCb, nullptr,
+                                           &RemoteTagRead::seekCb)
+                      : nullptr;
+        if (!avio) {
+            av_free(buffer);
+            return false;
+        }
+        fmt = avformat_alloc_context();
+        if (!fmt) {
+            av_freep(&avio->buffer);
+            avio_context_free(&avio);
+            return false;
+        }
+        fmt->pb = avio;
+        fmt->flags |= AVFMT_FLAG_CUSTOM_IO;
+        fmt->probesize = 256 * 1024;
+        fmt->max_analyze_duration = 1 * AV_TIME_BASE;
+        fmt->interrupt_callback.callback = &RemoteTagRead::interruptCb;
+        fmt->interrupt_callback.opaque = &reader;
+        // Never pass the share URI into FFmpeg so av_log cannot print server/file names.
+        if (avformat_open_input(&fmt, nullptr, nullptr, nullptr) < 0 || !fmt) {
+            av_freep(&avio->buffer);
+            avio_context_free(&avio);
+            return false;
+        }
+    } else {
+        if (path[0] != '/') return false;
+        if (avformat_open_input(&fmt, path.c_str(), nullptr, nullptr) < 0 || !fmt) return false;
+    }
+
+    bool ok = false;
+    const int si = av_find_best_stream(fmt, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
+    if (si >= 0) {
+        AVStream* st = fmt->streams[si];
+        const AVCodec* dec = avcodec_find_decoder(st->codecpar->codec_id);
+        AVCodecContext* ctx = dec ? avcodec_alloc_context3(dec) : nullptr;
+        AVFrame* frame = av_frame_alloc();
+        AVPacket* pkt = av_packet_alloc();
+        if (ctx && frame && pkt && avcodec_parameters_to_context(ctx, st->codecpar) >= 0 &&
+            avcodec_open2(ctx, dec, nullptr) >= 0) {
+            auto decodeOne = [&](const AVPacket* p) {
+                if (avcodec_send_packet(ctx, p) < 0) return false;
+                return avcodec_receive_frame(ctx, frame) == 0 && frame->width > 0 && frame->height > 0;
+            };
+            if (st->attached_pic.size > 0) {
+                ok = decodeOne(&st->attached_pic);
+            }
+            while (!ok && av_read_frame(fmt, pkt) >= 0) {
+                if (pkt->stream_index == si) ok = decodeOne(pkt);
+                av_packet_unref(pkt);
+            }
+            if (ok) {
+                width = std::min(frame->width, 1024);
+                height = std::max(1, frame->height * width / frame->width);
+                ok = scaleTo(frame->data, frame->linesize, frame->width, frame->height,
+                             static_cast<AVPixelFormat>(frame->format), width, height, rgba);
+            }
+        }
+        av_packet_free(&pkt);
+        av_frame_free(&frame);
+        avcodec_free_context(&ctx);
+    }
+    avformat_close_input(&fmt);
+    if (avio) {
+        av_freep(&avio->buffer);
+        avio_context_free(&avio);
+    }
+    return ok;
+}
+
 void composeAudioCard(const std::vector<uint8_t>& cover, int coverW, int coverH, int w, int h,
-                      std::vector<uint8_t>& out, bool musicLayout) {
-    out.assign(static_cast<size_t>(w) * h * 4, 255);
+                      std::vector<uint8_t>& out, bool musicLayout) {    out.assign(static_cast<size_t>(w) * h * 4, 255);
     // Music view: a square box in the left column (screen model units -> px).
     const float boxCx = musicLayout ? (music::kCoverCx + 1.6f) / 3.2f * w : 0.5f * w;
     const float boxCy = musicLayout ? (0.9f - music::kCoverCy) / 1.8f * h : 0.5f * h;

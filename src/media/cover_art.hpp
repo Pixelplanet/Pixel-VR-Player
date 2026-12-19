@@ -8,6 +8,7 @@
 #include <vector>
 
 struct AVFormatContext;
+struct AVCodecParameters;
 
 namespace pixelvr {
 
@@ -39,6 +40,38 @@ bool probeRemoteAudioTags(const std::string& uri, AudioTags& out,
 // True for a stream that is only a still image attached to the file (MP3 /
 // FLAC / M4A cover art), which FFmpeg lists as a video stream.
 bool isAttachedPicture(const AVFormatContext* fmt, int streamIndex);
+
+// Technical format of an audio stream, read from its codec parameters (MU1
+// stage 6 "now playing" format line).
+struct AudioStreamFormat {
+    std::string codec;      // display name ("FLAC", "MP3", "AAC", ...)
+    bool lossless = false;
+    int sampleRate = 0;     // Hz, 0 = unknown
+    int channels = 0;       // 0 = unknown
+    int bitsPerSample = 0;  // 0 = unknown
+    long long bitRate = 0;  // bit/s, 0 = unknown
+};
+
+// The format line under the track title: "FLAC · 24-bit / 96 kHz · Stereo",
+// "MP3 · 320 kbps · Stereo". Lossless streams show bit depth / sample rate,
+// lossy ones the bitrate; unknown values are left out, and the line is empty
+// when nothing is known. Pure (headless-tested).
+std::string formatAudioStreamLine(const AudioStreamFormat& f);
+
+// Fills the format from an audio stream's codec parameters (FFmpeg side).
+AudioStreamFormat audioStreamFormatFromCodecpar(const AVCodecParameters* par);
+
+// Embedded lyrics text (ID3 USLT -> "lyrics-<lang>", Vorbis LYRICS /
+// UNSYNCEDLYRICS, ...): FFmpeg's metadata keys, matched case-insensitively on
+// the format and its streams. False when the file carries none. SYLT is not
+// exposed by FFmpeg and cannot be read this way.
+bool readEmbeddedLyrics(AVFormatContext* fmt, std::string& out);
+
+// Decodes an image file (a folder cover.jpg ...) to RGBA, at most 1024 px wide.
+// Local paths directly; smb:// sftp:// dav(s):// through the remote layer with
+// small reads (`cancelled` is asked while reading). Worker thread only.
+bool decodeImageFile(const std::string& path, std::vector<uint8_t>& rgba, int& width, int& height,
+                     const std::function<bool()>& cancelled = {});
 
 // Index of the real video stream (cover art excluded), or -1 for audio files.
 int findVideoStream(AVFormatContext* fmt);

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "media/cover_art.hpp"
+#include "media/lyrics.hpp"
 #include "media/stereo_detect.hpp"
 #include "util/chapter.hpp"
 
@@ -234,6 +235,14 @@ public:
     // The file's chapters (MKV / MP4), sorted by start; empty when it has none.
     const ChapterList& chapters() const;
     const AudioTags& audioTags() const;  // title / artist / album (audio files)
+    // The "now playing" format line of the open audio stream ("FLAC · 24-bit / 96 kHz ·
+    // Stereo", "MP3 · 320 kbps · Stereo"); empty when unknown (MU1 stage 6).
+    std::string audioFormatLine() const;
+    // Lyrics of the open audio track (embedded tags, a sidecar .lrc, or a share
+    // lookup that finished late). Frame thread: when they changed since `seen`
+    // was last updated, copies them into `out`, updates `seen`, and returns true.
+    // Empty when the track has none (MU1 stage 6).
+    bool takeLyrics(uint64_t& seen, LyricsData& out);
 
     // Seeking (thread-safe; applied on the decode thread). Seeks are frame
     // accurate: the decoder runs from the keyframe before the target and drops
