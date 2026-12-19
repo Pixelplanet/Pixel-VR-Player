@@ -141,6 +141,7 @@ add_library(pixelvr_core STATIC
     src/xr/vr_app_manifest.cpp
     src/net/smb_credentials.cpp
     src/net/remote_fs.cpp
+    src/net/mdns_discovery.cpp
     src/gfx/vulkan_renderer.cpp
     src/gfx/gltf_mesh.cpp
     src/ui/settings_menu.cpp
@@ -446,10 +447,13 @@ if(PIXELVR_BUILD_TOOLS)
     target_link_libraries(subtitle_pick_test PRIVATE pixelvr_core)
     add_executable(ui_color_test tools/ui_color_test.cpp)
     target_link_libraries(ui_color_test PRIVATE pixelvr_core)
+    target_compile_definitions(ui_color_test PRIVATE PVR_TEST_FONT_DIR="${CMAKE_SOURCE_DIR}/assets/fonts")
     add_executable(subtitle_sources_test tools/subtitle_sources_test.cpp)
     target_link_libraries(subtitle_sources_test PRIVATE pixelvr_core)
     add_executable(smb_login_test tools/smb_login_test.cpp)
     target_link_libraries(smb_login_test PRIVATE pixelvr_core)
+    add_executable(mdns_test tools/mdns_test.cpp)
+    target_link_libraries(mdns_test PRIVATE pixelvr_core)
     add_executable(log_redact_test tools/log_redact_test.cpp)
     target_link_libraries(log_redact_test PRIVATE pixelvr_core)
     add_executable(power_monitor_test tools/power_monitor_test.cpp)

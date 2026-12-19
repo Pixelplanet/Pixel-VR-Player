@@ -2,11 +2,17 @@
 // guard rails against too dark colours) and what the Settings menu does with the two colours
 // (old saved choices become their colour, the picker pages, saving). Development tool, never
 // released. It works in a temporary HOME, so the real settings are not touched.
+// Also: which Settings choices open the picker dialog at each Text Size (measured with the bundled
+// UI font), that explanations wrap in full on the status line and in the picker, and the picker's
+// answer reaching the setting.
 //
-//   ui_color_test
+//   ui_color_test [font dir]   (default: the source tree's assets/fonts)
 
+#include "gfx/text_atlas.hpp"
+#include "gfx/ui_text_measure.hpp"
 #include "gfx/ui_tokens.hpp"
 #include "ui/settings_menu.hpp"
+#include "ui/settings_picker.hpp"
 #include "ui/ui_colors.hpp"
 
 #include <cmath>
@@ -56,7 +62,64 @@ bool openPicker(SettingsMenu& m, const char* rowLabel) {
 
 }  // namespace
 
-int main() {
+namespace sp = settings_picker;
+
+// Wrapping keeps every word, in order.
+bool sameWords(const std::string& text, const std::vector<std::string>& lines) {
+    auto words = [](const std::string& t) {
+        std::vector<std::string> w;
+        std::istringstream in(t);
+        for (std::string x; in >> x;) w.push_back(x);
+        return w;
+    };
+    std::string joined;
+    for (const std::string& l : lines) joined += l + " ";
+    return words(text) == words(joined);
+}
+
+// The pure parts with a stand-in measure (1 cm per character).
+void pickerLogicChecks() {
+    const sp::Measure cm = [](const std::string& t) { return 0.01f * static_cast<float>(t.size()); };
+    const auto lines = sp::wrapWords("aaa bbb ccc ddd", 0.075f, cm);
+    check(lines.size() == 2 && lines[0] == "aaa bbb" && lines[1] == "ccc ddd", "words wrap at the width");
+    const auto lone = sp::wrapWords("x averyveryverylongword y", 0.05f, cm);
+    check(lone.size() == 3 && lone[1] == "averyveryverylongword", "a word wider than the line keeps a line of its own");
+    const auto bars = sp::wrapWords("Up / Down: Select  |  A: Change", 0.18f, cm);
+    check(!bars.empty() && bars[0].back() != '|' && bars.back().front() != '|', "a break at a | separator drops the bar");
+    check(sameWords("one two\nthree", sp::wrapWords("one two\nthree", 1.0f, cm)) &&
+              sp::wrapWords("one two\nthree", 1.0f, cm).size() == 2,
+          "a line break starts a new line");
+
+    check(sp::segmentedNeedsPicker({"a", "b", "c", "d", "e"}, false, cm) == sp::Reason::TooMany, "5 options: picker");
+    check(sp::segmentedNeedsPicker({"Off", "On"}, false, cm) == sp::Reason::None, "2 short options: pills");
+    check(sp::segmentedNeedsPicker({"Off", "On"}, true, cm) == sp::Reason::Explained, "explained options: picker");
+    check(sp::segmentedNeedsPicker({"A really very long option name", "B"}, false, cm) == sp::Reason::TooWide,
+          "an option wider than its pill: picker");
+    check(sp::segmentedNeedsPicker({"a", "b"}, false, nullptr) == sp::Reason::None, "no font yet: nothing is too wide");
+
+    // A long list scrolls and keeps the selected option in view.
+    std::vector<std::string> opts, notes;
+    for (int i = 0; i < 12; ++i) {
+        opts.push_back("Option " + std::to_string(i));
+        notes.push_back("A long explanation of this option that needs more than one line of the dialog to be read in full.");
+    }
+    int scroll = 0;
+    sp::PickerLayout L = sp::layoutPicker(opts, notes, "Intro", 0, scroll, 0.036f, 0.031f, cm);
+    check(L.first == 0 && L.last < 11 && L.moreBelow && !L.moreAbove, "a long picker scrolls (top)");
+    L = sp::layoutPicker(opts, notes, "Intro", 11, scroll, 0.036f, 0.031f, cm);
+    check(L.visible(11) && L.last == 11 && L.moreAbove && !L.moreBelow && scroll == L.first, "... to the last option");
+    bool inside = L.halfH <= sp::kPickerMaxHalfH + 1e-4f;
+    for (int i = L.first; i <= L.last; ++i) {
+        const sp::PickerRow& r = L.rows[static_cast<std::size_t>(i)];
+        inside = inside && r.cy + r.halfH <= L.halfH - 0.09f && r.cy - r.halfH >= -L.halfH + sp::kPickerFooterH - 0.001f;
+    }
+    check(inside, "the rows shown stay inside the dialog, under the title, above the footer");
+    int scroll2 = 0;
+    const sp::PickerLayout S = sp::layoutPicker({"a", "b"}, {}, "", 1, scroll2, 0.036f, 0.031f, cm);
+    check(S.first == 0 && S.last == 1 && !S.moreAbove && !S.moreBelow, "a short picker shows every option");
+}
+
+int main(int argc, char** argv) {
     char tmpl[] = "/tmp/pvr-colour-test-XXXXXX";
     const char* home = mkdtemp(tmpl);
     if (!home) {
@@ -246,6 +309,145 @@ int main() {
         check(lum(m.uiTextRgb()) >= uicolor::kMinTextLuminance - 0.006f, "black text from the file is brightened");
         check(m.uiAccentRgb() == uicolor::kAccentSwatches[2].rgb, "a broken RGB value falls back to the old choice");
     }
+
+    // --- Settings choices that do not fit their card: the picker dialog ---
+    pickerLogicChecks();
+    {
+        std::ofstream f(conf);
+        f << "ui_text_scale=2\n";
+    }
+    {
+        SettingsMenu m;  // the answer of the picker reaches the setting (no measure: 5 options are enough)
+        m.setSection(3);
+        int row = -1;
+        for (int i = 0; i < static_cast<int>(m.rows().size()); ++i) {
+            if (m.rows()[static_cast<std::size_t>(i)].action == SettingsMenu::Action::CycleKeyboardLayout) row = i;
+        }
+        check(row >= 0 && m.rows()[static_cast<std::size_t>(row)].picker, "Keyboard Layout opens the picker");
+        if (row >= 0) {
+            m.setSelected(row);
+            check(m.press() == SettingsMenu::Action::OpenSettingPicker && m.keyboardLayout() == 0,
+                  "A on it asks for the dialog and changes nothing");
+            check(m.pickOption(SettingsMenu::Action::CycleKeyboardLayout, 3) == SettingsMenu::Action::CycleKeyboardLayout &&
+                      m.keyboardLayout() == 3 && slurp(conf).find("keyboard_layout=3") != std::string::npos,
+                  "the picked option is set and saved");
+            check(m.pickOption(SettingsMenu::Action::CycleKeyboardLayout, 1) == SettingsMenu::Action::CycleKeyboardLayout &&
+                      m.keyboardLayout() == 1, "... also one before it (it cycles round)");
+            bool changed = false;
+            m.setSelected(row);
+            m.navLeftRight(1, changed);
+            check(changed && m.keyboardLayout() == 2, "Right still steps a picker row");
+            check(m.pickOption(SettingsMenu::Action::CycleKeyboardLayout, 9) == SettingsMenu::Action::None &&
+                      m.keyboardLayout() == 2, "an option out of range changes nothing");
+        }
+    }
+#ifdef PIXELVR_HAVE_FREETYPE
+    {
+        std::string dir = argc > 1 ? argv[1] : "";
+#ifdef PVR_TEST_FONT_DIR
+        if (dir.empty()) dir = PVR_TEST_FONT_DIR;
+#endif
+        for (const char* d : {"assets/fonts", "../assets/fonts", "../../assets/fonts"}) {  // (run from the source tree)
+            std::error_code fe;
+            if ((dir.empty() || !std::filesystem::exists(dir + "/Inter-Medium.ttf", fe)) &&
+                std::filesystem::exists(std::string(d) + "/Inter-Medium.ttf", fe)) {
+                dir = d;
+            }
+        }
+        const FontAtlas reg = buildFontAtlas((dir + "/Inter-Medium.ttf").c_str(), 96);
+        const FontAtlas bold = buildFontAtlas((dir + "/Inter-SemiBold.ttf").c_str(), 96);
+        check(reg.ok && bold.ok, "the UI fonts load (assets/fonts)");
+        if (reg.ok) {
+            const char* const kSizes[] = {"90%", "105%", "120%", "140%", "160%"};
+            const int kSections[] = {0, 1, 5, 2, 3, 4};
+            bool kbAlways = true, comboAlways = true, kbSeen = false, comboSeen = false, pillsFit = true, slidersFit = true, notesFit = true, hintsFit = true;
+            bool pickerWrap = true, pickerNoScroll = true, pickerValueFits = true;
+            for (int ti = 0; ti < 5; ++ti) {
+                {
+                    std::ofstream f(conf);
+                    f << "ui_text_scale=" << ti << "\n";
+                }
+                SettingsMenu m;
+                const float ts = m.uiTextScale();
+                m.setTextMeasure([&](int role, float t, const std::string& s) {
+                    return uiTextWidth(reg, &bold, role == SettingsMenu::kMeasureCaption ? uitok::kTextCaption : uitok::kTextSecondary, t, s);
+                });
+                const sp::Measure sec = [&](const std::string& s) { return uiTextWidth(reg, &bold, uitok::kTextSecondary, ts, s); };
+                const sp::Measure cap = [&](const std::string& s) { return uiTextWidth(reg, &bold, uitok::kTextCaption, ts, s); };
+                std::string list, smallStatus;
+                for (int section : kSections) {
+                    m.setSection(section);
+                    const sp::StatusFit hf = sp::fitStatus(m.status(), sec, cap);
+                    if (!hf.fits) {
+                        hintsFit = false;
+                        std::printf("      page %d hint does not fit at %s\n", section, kSizes[ti]);
+                    }
+                    for (const SettingsMenu::Row& r : m.rows()) {
+                        const bool kb = r.action == SettingsMenu::Action::CycleKeyboardLayout;
+                        const bool combo = r.action == SettingsMenu::Action::CycleVaultComboFeedback;
+                        if (kb) { kbSeen = true; kbAlways = kbAlways && r.picker; }
+                        if (combo) { comboSeen = true; comboAlways = comboAlways && r.picker; }
+                        if (!r.note.empty()) {
+                            const sp::StatusFit nf = sp::fitStatus(r.note, sec, cap);
+                            if (!nf.fits) {
+                                notesFit = false;
+                                std::printf("      \"%s\" explanation: %d lines at %s\n", r.label.c_str(),
+                                            static_cast<int>(nf.lines.size()), kSizes[ti]);
+                            }
+                            if (nf.caption) smallStatus += " " + r.label + ";";
+                        }
+                        if (r.picker) {
+                            const bool seg = r.kind == SettingsMenu::Kind::Segmented;
+                            const sp::Reason why = seg ? sp::segmentedNeedsPicker(r.options, !r.optionNotes.empty(), sec)
+                                                       : sp::sliderNeedsPicker(r.options, cap);
+                            list += " " + r.label + " (" + sp::reasonName(why) + ");";
+                            // (The card's value text: the renderer's action-row room, 0.48 m.)
+                            for (const std::string& o : r.options) pickerValueFits = pickerValueFits && sec(o) <= 0.48f;
+                            int scroll = 0;
+                            const sp::PickerLayout L = sp::layoutPicker(r.options, r.optionNotes, r.note, r.stepIdx, scroll,
+                                                                        uitok::kTextBody * ts, uitok::kTextSecondary * ts, sec);
+                            if (L.moreAbove || L.moreBelow) {
+                                pickerNoScroll = false;
+                                std::printf("      %s picker scrolls at %s\n", r.label.c_str(), kSizes[ti]);
+                            }
+                            for (std::size_t o = 0; o < r.optionNotes.size(); ++o) {
+                                const auto& lines = L.rows[o].noteLines;
+                                bool ok = sameWords(r.optionNotes[o], lines);
+                                for (const std::string& l : lines) {
+                                    ok = ok && (sec(l) <= sp::pickerNoteWidth() + 1e-4f || l.find(' ') == std::string::npos);
+                                }
+                                pickerWrap = pickerWrap && ok;
+                            }
+                            pickerWrap = pickerWrap && sameWords(r.note, L.introLines);
+                        } else if (r.kind == SettingsMenu::Kind::Segmented) {
+                            for (const std::string& o : r.options) {
+                                if (sec(o) > sp::segmentTextRoom(static_cast<int>(r.options.size())) + 1e-4f) pillsFit = false;
+                            }
+                        } else if (r.kind == SettingsMenu::Kind::Choice && static_cast<int>(r.options.size()) == r.steps) {
+                            for (const std::string& o : r.options) {
+                                if (cap(o) > sp::sliderValueRoom() + 1e-4f) slidersFit = false;
+                            }
+                        }
+                    }
+                }
+                std::printf("      Text Size %s pickers:%s\n", kSizes[ti], list.c_str());
+                if (!smallStatus.empty()) std::printf("      Text Size %s explanations at Caption:%s\n", kSizes[ti], smallStatus.c_str());
+            }
+            check(kbSeen && kbAlways, "Keyboard Layout is a picker at every Text Size");
+            check(comboSeen && comboAlways, "Combo Feedback (vault rumble) is a picker at every Text Size");
+            check(pillsFit, "every choice left as pills fits its pills");
+            check(slidersFit, "every slider left in its card fits its step names");
+            check(notesFit, "every row explanation fits the status line in full (4 Caption lines at most)");
+            check(hintsFit, "every page hint fits the status line in full");
+            check(pickerWrap, "picker explanations wrap in full inside the row (no word lost)");
+            check(pickerNoScroll, "every settings picker shows all its options without scrolling");
+            check(pickerValueFits, "a picker row shows the option in use in full on its card");
+        }
+    }
+#else
+    (void)argc;
+    (void)argv;
+#endif
 
     std::error_code ec;
     std::filesystem::remove_all(home, ec);

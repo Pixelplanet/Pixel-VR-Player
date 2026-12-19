@@ -135,6 +135,11 @@ private:
                     std::function<void()> onYes, const std::string& noLabel = "Cancel");
     std::function<void()> confirmYes_;
     void askShortcutDelete(int idx);  // Settings > Shortcuts: asks, then deletes
+    // Settings: a choice whose options do not fit its card opens this dialog (menupage::SettingPicker);
+    // the pick is applied like a click on that option (settingsPickedAct_, the settings input block).
+    void openSettingPicker();
+    SettingsMenu::Action settingPickerRowAction_ = SettingsMenu::Action::None;
+    SettingsMenu::Action settingsPickedAct_ = SettingsMenu::Action::None;
     void askPluginDelete(int idx);    // Settings > Plugins: asks, then removes the plugin
     std::string folderDlPath_;
     bool downloadsWindow_ = false;  // downloads list window toggled from the bar

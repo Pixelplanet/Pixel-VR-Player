@@ -608,6 +608,10 @@ bool App::init(const std::string& mediaPath) {
     browser_.setDownloadDir(settings_.downloadDir());
     plugins_.init();
     settings_.setPluginHost(&plugins_);
+    // What fits a settings card is measured with the UI's own font (0 until the fonts are loaded).
+    settings_.setTextMeasure([this](int role, float textScale, const std::string& t) {
+        return renderer_.settingsTextWidth(role == SettingsMenu::kMeasureCaption ? 1 : 0, textScale, t);
+    });
     settings_.setPluginRepo(&pluginRepo_);
     // No clip requested: open the file browser instead of a test video.
     if (mediaPath.empty()) {
@@ -6117,6 +6121,27 @@ void App::askPluginDelete(int idx) {
                });
 }
 
+void App::openSettingPicker() {
+    const auto& rows = settings_.rows();
+    const int sel = settings_.selected();
+    if (sel < 0 || sel >= static_cast<int>(rows.size())) return;
+    const SettingsMenu::Row& r = rows[static_cast<std::size_t>(sel)];
+    if (!r.picker || !r.enabled || r.options.empty()) return;
+    settingPickerRowAction_ = r.action;
+    actionMenu_ = {};
+    actionMenu_.visible = true;
+    actionMenu_.page = menupage::SettingPicker;
+    actionMenu_.title = r.label;
+    actionMenu_.subtitle = r.note;
+    actionMenu_.options = r.options;
+    actionMenu_.optionNotes = r.optionNotes;
+    const int inUse = std::clamp(r.stepIdx, 0, static_cast<int>(r.options.size()) - 1);
+    for (int i = 0; i < static_cast<int>(r.options.size()); ++i) actionMenu_.optionKinds.push_back(i == inUse ? 16 : 0);
+    actionMenu_.selectedOption = inUse;  // A at once keeps it
+    actionMenu_.footer = buttonName(InputAction::Back) + ": Cancel";
+    menuStack_.clear();
+}
+
 void App::askShortcutDelete(int idx) {
     const auto& list = settings_.shortcuts();
     if (idx < 0 || idx >= static_cast<int>(list.size())) return;
@@ -9726,6 +9751,13 @@ int App::run() {
                     v.stepIdx = r.stepIdx;
                     v.enabled = r.enabled;
                     v.options = r.options;
+                    if (r.picker) {
+                        // Too many / too long options for the card: "Name / value >", a press opens the picker.
+                        v.kind = static_cast<int>(SettingsMenu::Kind::Action);
+                        v.steps = 0;
+                        v.stepIdx = 0;
+                        v.options.clear();
+                    }
                     if (!r.enabled) v.reason = r.reason;
                     sRows.push_back(std::move(v));
                 }
@@ -10074,7 +10106,8 @@ int App::run() {
                 // (A question asked with askConfirm() belongs to whatever page asked it, Settings included.)
                 // (A download's Options menu belongs to the Downloads tab: it stays while that is shown.)
                 if (!confirmYes_ &&
-                    (actionMenu_.page == menupage::DownloadJob ? !dlWin :
+                    (actionMenu_.page == menupage::SettingPicker ? !settings_.isOpen() :
+                     actionMenu_.page == menupage::DownloadJob ? !dlWin :
                     ((!browser_.isOpen() && actionMenu_.page != menupage::Format && actionMenu_.page != menupage::Arrange && actionMenu_.page != menupage::Chromium &&
                       actionMenu_.page != menupage::Tracks && actionMenu_.page != menupage::FolderPlay &&
                       actionMenu_.page != menupage::PlaylistPicker && actionMenu_.page != menupage::PlaylistSaveFailed &&
@@ -10108,7 +10141,8 @@ int App::run() {
                             stepListSelection(dy, freshY);
                         }
                         const int hov = renderer_.actionMenuBtnHovered();
-                        if (hov >= 0 && laserFocus_.laserOwns()) actionMenu_.selectedOption = hov;
+                        const bool pickerBar = actionMenu_.page == menupage::SettingPicker && hov >= VulkanRenderer::kPickerScrollUp;
+                        if (hov >= 0 && laserFocus_.laserOwns() && !pickerBar) actionMenu_.selectedOption = hov;
                         if (actionMenu_.page == menupage::Tracks) {  // what the selected row is, in a sentence
                             const int selRow = actionMenu_.selectedOption;
                             actionMenu_.subtitle = (selRow >= 0 && selRow < static_cast<int>(trackRows_.size()))
@@ -10129,6 +10163,12 @@ int App::run() {
                         if (in.select || in.togglePlay) {
                             // The trigger answers with the row under the beam, A with the highlighted row.
                             int chosen = (hov >= 0 && (in.select || laserFocus_.laserOwns())) ? hov : actionMenu_.selectedOption;
+                            if (pickerBar && chosen == hov) {
+                                // "More above / below": one option further (the list scrolls with it).
+                                stepListSelection(hov == VulkanRenderer::kPickerScrollUp ? -1 : 1, false);
+                                xr_.triggerHaptic(renderer_.pointerHand() == 0 ? 0 : 1, 0.015f, 0.0f, 0.4f);
+                                chosen = -1;
+                            }
                             if (actionMenu_.page == menupage::Arrange && chosen >= 100) {
                                 // Swap arrow between two screens in the preview.
                                 const int sa = (chosen - 100) / 3;
@@ -10461,6 +10501,13 @@ int App::run() {
                                         startFolderMusic(groups.audio);
                                     }
                                     (void)dir;
+                                } else if (actionMenu_.page == menupage::SettingPicker) {
+                                    // The pick: applied by the settings input block like a click on that option.
+                                    actionMenu_.visible = false;
+                                    settingsPickedAct_ = settings_.pickOption(settingPickerRowAction_, chosen);
+                                    xr_.triggerHaptic(renderer_.pointerHand() == 0 ? 0 : 1, 0.020f, 0.0f, 0.4f);
+                                    in.select = in.togglePlay = false;
+                                    interacted = true;
                                 } else if (actionMenu_.page == menupage::PlaylistPicker) {
                                     choosePlaylistPicker(chosen, in);
                                 } else if (actionMenu_.page == menupage::PlaylistSaveFailed) {
@@ -11071,10 +11118,18 @@ int App::run() {
                     }
                 }
 #endif
-                if (stepped || (((in.select && (hovered >= 0 || std::fabs(in.thumbstickY) > 0.25f)) || in.togglePlay) &&
-                                (!listPage || laserRow >= 0 || listA))) {
+                // (An option picked in the picker dialog: applied here like a click on it.)
+                const SettingsMenu::Action pickedAct = std::exchange(settingsPickedAct_, SettingsMenu::Action::None);
+                if (pickedAct != SettingsMenu::Action::None || stepped ||
+                    (((in.select && (hovered >= 0 || std::fabs(in.thumbstickY) > 0.25f)) || in.togglePlay) &&
+                     (!listPage || laserRow >= 0 || listA))) {
                     const int seg = (!stepped && laserRow >= 0) ? renderer_.settingsSegmentHovered() : -1;
-                    auto act = stepped ? stepAct : (seg >= 0) ? settings_.activateSegment(seg) : settings_.press();
+                    auto act = pickedAct != SettingsMenu::Action::None ? pickedAct
+                             : stepped ? stepAct : (seg >= 0) ? settings_.activateSegment(seg) : settings_.press();
+                    if (act == SettingsMenu::Action::OpenSettingPicker) {
+                        openSettingPicker();
+                        in.select = in.togglePlay = false;
+                    }
 #ifdef PIXELVR_ENABLE_DEPTH3D
                         if (act == SettingsMenu::Action::ToggleDepth3D) syncDepth3DPreference();
                         if (act == SettingsMenu::Action::EnterDepth3D) {

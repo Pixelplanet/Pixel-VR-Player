@@ -6,6 +6,7 @@
 #include "app/vault_manager.hpp"
 #include "app/vault_crypto.hpp"
 #include "app/playlist_store.hpp"
+#include "net/mdns_discovery.hpp"
 #include "net/remote_fs.hpp"
 #include "net/smb_credentials.hpp"
 
@@ -22,9 +23,11 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <mutex>
 #include <map>
 #include <set>
+#include <system_error>
 #include <fcntl.h>
 #include <signal.h>
 #include <spawn.h>
@@ -716,6 +719,16 @@ void Browser::scanSmbInto(const std::string& uri, ScanResult& out) {
     bool browsed = false;
     int openErr = 0;  // errno of a failed smbc_opendir
     SmbCredentialsManager& creds = SmbCredentialsManager::instance();
+    // The network list: SMB servers that advertise themselves by mDNS, asked by our own unicast-answered
+    // query (mdns_discovery.hpp) while libsmbclient browses NetBIOS below, so it adds no time. (The future
+    // waits for it on every way out of here.)
+    std::future<std::vector<mdns::Service>> mdnsScan;
+    if (uri == "smb://") {
+        try {
+            mdnsScan = std::async(std::launch::async, [] { return mdns::browse("_smb._tcp.local", 1200); });
+        } catch (const std::system_error&) {  // (no thread to be had: the list goes without it)
+        }
+    }
     if (uri != "smb://") {
         // A password that is not saved (asked at the first access), or a login refused here before:
         // ask for it without sending anything to the server.
@@ -849,6 +862,16 @@ void Browser::scanSmbInto(const std::string& uri, ScanResult& out) {
             }
         }
         for (const auto& d : dirs) seen.insert(d.path);
+        // mDNS first: avahi only knows what its cache holds within about a second, and on Wi-Fi the
+        // multicast answers it waits for mostly never arrive (a NAS vanished from this list after the
+        // headset slept). Its names are also the plain ones (avahi-browse -p escapes spaces as "\032").
+        int byMdns = 0, byAvahi = 0;
+        for (const mdns::Service& sv : mdnsScan.valid() ? mdnsScan.get() : std::vector<mdns::Service>{}) {
+            const std::string child = "smb://" + sv.address;
+            if (!seen.insert(child).second) continue;
+            dirs.push_back({sv.instance + "  (" + sv.address + ")", child, true, false, false, false});
+            ++byMdns;
+        }
         // (Not popen: its shell would inherit every descriptor of ours, a playing video's decoder too.)
         std::string avahi;
         if (spawnutil::runCapture({"timeout", "4", "avahi-browse", "-trp", "_smb._tcp"}, avahi)) {
@@ -876,8 +899,10 @@ void Browser::scanSmbInto(const std::string& uri, ScanResult& out) {
                 const std::string label = (f[3].empty() ? f[7] : f[3]);
                 dirs.push_back({label + "  (" + f[7] + ")", child, true, false,
                                 false, false});
+                ++byAvahi;
             }
         }
+        PIXELVR_LOG_INFO("Network list: %d server(s) by mDNS, %d more by avahi", byMdns, byAvahi);
         browsed = browsed || !dirs.empty();
     }
 

@@ -4,6 +4,7 @@
 #include "media/cover_art.hpp"
 
 #include "gfx/gltf_mesh.hpp"
+#include "gfx/ui_text_measure.hpp"
 #include "gfx/ui_tokens.hpp"
 #include "media/depth3d.hpp"
 #include "media/media_engine.hpp"
@@ -1131,9 +1132,38 @@ std::vector<char> read_file(const std::string& path) {
 } // namespace
 
 void VulkanRenderer::setActionMenu(const ActionMenuData& data) {
+    // A new picker starts its list at the top (layoutPicker then scrolls the option in use into view).
+    if (data.page == menupage::SettingPicker &&
+        (actionMenu_.page != menupage::SettingPicker || actionMenu_.title != data.title || !actionMenu_.visible))
+        pickerScroll_ = 0;
     actionMenu_ = data;
     // The share form's layout: with the "Vault share" row (option 12 not empty) or without.
     hub::smbVaultRow = data.page == menupage::ShareEditor && data.options.size() > 12 && !data.options[12].empty();
+}
+
+// (Mirrors measureString / faceFor in the draw code: sizes under 2.8 cm at the default Text Size are
+// set in the SemiBold face, scaled by the regular face's line height.)
+float uiTextWidth(const FontAtlas& regular, const FontAtlas* bold, float sizeM, float textScale, const std::string& s) {
+    if (regular.lineHeight <= 0.0f) return 0.0f;
+    const float ts = std::clamp(textScale, 0.85f, 1.75f);
+    const float scale = sizeM * ts / regular.lineHeight;
+    const FontAtlas& f = (bold && bold->ok && sizeM * 1.2f < 0.028f) ? *bold : regular;
+    float w = 0.0f;
+    std::size_t idx = 0;
+    while (idx < s.size()) w += f.glyphs[nextGlyphIndexUtf8(s, idx)].advance * scale;
+    return w;
+}
+
+float VulkanRenderer::settingsTextWidth(int role, float textScale, const std::string& s) const {
+    return uiTextWidth(fontAtlas_, &fontAtlasBold_, role == 1 ? tok::kTextCaption : tok::kTextSecondary, textScale, s);
+}
+
+settings_picker::PickerLayout VulkanRenderer::settingPickerLayout() const {
+    const float ts = std::clamp(uiTextScale_, 0.85f, 1.75f);
+    const settings_picker::Measure secondary = [&](const std::string& t) { return settingsTextWidth(0, ts, t); };
+    return settings_picker::layoutPicker(actionMenu_.options, actionMenu_.optionNotes, actionMenu_.subtitle,
+                                         actionMenu_.selectedOption, pickerScroll_, tok::kTextBody * ts,
+                                         tok::kTextSecondary * ts, secondary);
 }
 
 VulkanRenderer::~VulkanRenderer() {
@@ -3831,6 +3861,12 @@ bool VulkanRenderer::focusedElementCentre(float& x, float& y) const {
         const int n = static_cast<int>(actionMenu_.options.size());
         if (sel < 0) return false;
         const int page = actionMenu_.page;
+        if (page == menupage::SettingPicker) {
+            const settings_picker::PickerLayout pl = settingPickerLayout();
+            if (sel >= n || !pl.visible(sel)) return false;
+            return at({0.0f, pl.rows[static_cast<std::size_t>(sel)].cy, settings_picker::kPickerRowHalfW,
+                       pl.rows[static_cast<std::size_t>(sel)].halfH});
+        }
         if (menupage::isPlainList(page)) {
             if (sel >= n) return false;
             return at(hub::actionMenuOption(sel, n, page == menupage::Tracks ? hub::kTracksRowHalfW : 0.38f));
@@ -4168,6 +4204,11 @@ void VulkanRenderer::updatePointer() {
                     // click beside it closes it), and its close X (the share editor has its own).
                     float mhw = 0.0f, mhh = 0.0f;
                     hub::actionMenuHalfSize(actionMenu_.page, optCount, mhw, mhh);
+                    if (actionMenu_.page == menupage::SettingPicker) {
+                        const settings_picker::PickerLayout pl = settingPickerLayout();
+                        mhw = pl.halfW;
+                        mhh = pl.halfH;
+                    }
                     actionMenuInside_ = std::fabs(hx) <= mhw && std::fabs(hyy) <= mhh;
                     actionMenuCloseHovered_ = actionMenu_.page != menupage::ShareEditor &&
                                               actionMenu_.page != menupage::ShareLogin &&
@@ -4175,6 +4216,22 @@ void VulkanRenderer::updatePointer() {
                 }
                 if (actionMenuCloseHovered_) {
                     // (nothing else under the X)
+                } else if (actionMenu_.page == menupage::SettingPicker) {
+                    // One row per option (with its explanation), the "more" bars while it scrolls.
+                    const settings_picker::PickerLayout pl = settingPickerLayout();
+                    for (int i = pl.first; i <= pl.last && i < optCount; ++i) {
+                        const settings_picker::PickerRow& pr = pl.rows[static_cast<std::size_t>(i)];
+                        if (UiRect{0.0f, pr.cy, settings_picker::kPickerRowHalfW, pr.halfH}.contains(hx, hyy, 0.002f)) {
+                            actionMenuBtnHovered_ = i;
+                        }
+                    }
+                    const float barHalfH = 0.5f * settings_picker::kPickerArrowH - 0.003f;
+                    if (pl.moreAbove && UiRect{0.0f, pl.arrowUpY, 0.20f, barHalfH}.contains(hx, hyy, 0.002f)) {
+                        actionMenuBtnHovered_ = kPickerScrollUp;
+                    }
+                    if (pl.moreBelow && UiRect{0.0f, pl.arrowDownY, 0.20f, barHalfH}.contains(hx, hyy, 0.002f)) {
+                        actionMenuBtnHovered_ = kPickerScrollDown;
+                    }
                 } else if (menupage::isPlainList(actionMenu_.page)) {
                     for (int i = 0; i < optCount; ++i) {
                         if (hub::actionMenuOption(i, optCount, actionMenu_.page == menupage::Tracks ? hub::kTracksRowHalfW : 0.38f)
@@ -7121,14 +7178,22 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
     area.extent = {static_cast<uint32_t>(layerPass ? layer->pw : eyeW),
                    static_cast<uint32_t>(layerPass ? layer->ph : eyeH)};
 
-    // An eye pass clears one more column / row past the submitted rect (when
+    // Both passes clear one more column / row past the submitted rect (when
     // the image has it): the compositor's bilinear sample at the rect's edge
     // reads half of it, and it would otherwise hold undefined data or an
     // older frame. The viewport stays on the rect, so nothing draws there.
+    // The UI layer's rect changes size from frame to frame (the dock's window
+    // grows while the timeline is pointed at, the hub's is larger still), so
+    // the row below a smaller rect held the dock / hub body of an earlier,
+    // taller frame: a faint dark dashed line a few cm under the dock (its
+    // kMargin), seen only over a bright frame.
     VkRect2D clearArea = area;
-    if (!layerPass) {
-        clearArea.extent = {static_cast<uint32_t>(std::min(eyeW + 1, std::max(vt.width, 1))),
-                            static_cast<uint32_t>(std::min(eyeH + 1, std::max(vt.height, 1)))};
+    {
+        const int32_t w = layerPass ? layer->px + layer->pw : eyeW;
+        const int32_t h = layerPass ? layer->py + layer->ph : eyeH;
+        clearArea.extent = {
+            static_cast<uint32_t>(std::min(w + 1, std::max(vt.width, 1)) - area.offset.x),
+            static_cast<uint32_t>(std::min(h + 1, std::max(vt.height, 1)) - area.offset.y)};
     }
 
     VkRenderPassBeginInfo rpBegin{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
@@ -11316,28 +11381,32 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                 // (Above the panel's lower edge, below the last card / list line at about -0.40.)
                 const float* stCol = textSecondaryCol;
                 const float* col = settingsStatusWarn_ ? warnCol : stCol;
-                constexpr float kStatusW = 1.30f;
-                std::string first = settingsStatus_, second;
-                if (measureString(scSub, first) > kStatusW) {
-                    // Break at the last space that keeps the first line within the width.
-                    std::size_t cut = std::string::npos;
-                    for (std::size_t p = first.find(' '); p != std::string::npos; p = first.find(' ', p + 1)) {
-                        if (measureString(scSub, first.substr(0, p)) > kStatusW) break;
-                        cut = p;
-                    }
-                    if (cut != std::string::npos) {
-                        second = first.substr(cut + 1);
-                        first.resize(cut);
-                        // A break at a " | " separator: neither line keeps the bar.
-                        while (!first.empty() && (first.back() == ' ' || first.back() == '|')) first.pop_back();
-                        while (!second.empty() && (second.front() == ' ' || second.front() == '|')) second.erase(0, 1);
-                    }
+                // Wrapped at words onto up to three lines; a longer text drops to Caption with up to four
+                // (settings_picker::fitStatus): nothing is cut off. Kept while text and size stay.
+                constexpr float kStatusW = settings_picker::kStatusW;
+                if (statusFitText_ != settingsStatus_ || statusFitScale_ != tScale) {
+                    statusFitText_ = settingsStatus_;
+                    statusFitScale_ = tScale;
+                    statusFit_ = settings_picker::fitStatus(
+                        settingsStatus_, [&](const std::string& t) { return measureString(scSub, t); },
+                        [&](const std::string& t) { return measureString(scCaption, t); });
                 }
-                if (second.empty()) {
-                    drawFit(-0.45f, -0.455f, kStatusW, scSub, col, first);
-                } else {
-                    drawFit(-0.45f, -0.440f, kStatusW, scSub, col, first);
-                    drawFit(-0.45f, -0.474f, kStatusW, scSub, col, second);
+                const std::vector<std::string>& sl = statusFit_.lines;
+                const int nl = static_cast<int>(sl.size());
+                float stSc = statusFit_.caption ? scCaption : scSub;
+                if (!statusFit_.fits) stSc *= static_cast<float>(settings_picker::kStatusLinesCaption) / static_cast<float>(nl);
+                if (nl == 1) {
+                    drawFit(-0.45f, -0.455f, kStatusW, stSc, col, sl[0]);
+                } else if (nl == 2) {
+                    drawFit(-0.45f, -0.440f, kStatusW, stSc, col, sl[0]);
+                    drawFit(-0.45f, -0.474f, kStatusW, stSc, col, sl[1]);
+                } else if (nl > 2) {
+                    // From just under the last card row (about -0.40) to above the panel's lower edge.
+                    const float pitch = std::min(0.040f, (0.530f - 0.425f) / static_cast<float>(nl - 1));
+                    for (int k = 0; k < nl; ++k) {
+                        drawFit(-0.45f, -0.425f - pitch * static_cast<float>(k), kStatusW + 0.01f, stSc, col,
+                                sl[static_cast<std::size_t>(k)]);
+                    }
                 }
             }
         }
@@ -11400,12 +11469,16 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
         const float menuSpanY = static_cast<float>(std::max(0, menuOptCount - 1)) * menuStepY;
         const float menuDynHalfH = std::max(0.22f, 0.5f * menuSpanY + 0.125f);
 
-        const float mHalfW = (actionMenu_.page == menupage::ShareEditor) ? hub::kSmbHalfW
+        const bool settingPicker = actionMenu_.page == menupage::SettingPicker;
+        const settings_picker::PickerLayout pickL = settingPicker ? settingPickerLayout() : settings_picker::PickerLayout{};
+        const float mHalfW = settingPicker ? pickL.halfW
+                           : (actionMenu_.page == menupage::ShareEditor) ? hub::kSmbHalfW
                            : (actionMenu_.page == menupage::ShareLogin) ? hub::kLoginHalfW
                            : (actionMenu_.page == menupage::ScreenPicker) ? hub::kPickHalfW
                            : (actionMenu_.page == menupage::Arrange) ? hub::kArrHalfW
                            : (actionMenu_.page == menupage::Tracks) ? hub::kTracksHalfW : 0.44f;
-        const float mHalfH = (actionMenu_.page == menupage::ShareEditor) ? hub::kSmbHalfH
+        const float mHalfH = settingPicker ? pickL.halfH
+                           : (actionMenu_.page == menupage::ShareEditor) ? hub::kSmbHalfH
                            : (actionMenu_.page == menupage::ShareLogin) ? hub::kLoginHalfH
                            : (actionMenu_.page == menupage::ScreenPicker) ? hub::kPickHalfH
                            : (actionMenu_.page == menupage::Arrange) ? hub::kArrHalfH
@@ -11671,6 +11744,36 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                       [&](int a, int b) { return arrTiles[a].depth < arrTiles[b].depth; });
         }
 
+        if (settingPicker) {
+            // One large row per option: the focus look on the row A picks, the hover fill under a resting
+            // beam, the accent tint and a tick on the option in use.
+            for (int i = pickL.first; i <= pickL.last && i < menuOptCount; ++i) {
+                const settings_picker::PickerRow& pr = pickL.rows[static_cast<std::size_t>(i)];
+                const UiRect rowR{0.0f, pr.cy, settings_picker::kPickerRowHalfW, pr.halfH};
+                const bool inUse = static_cast<std::size_t>(i) < actionMenu_.optionKinds.size() &&
+                                   (actionMenu_.optionKinds[static_cast<std::size_t>(i)] & 16) != 0;
+                tok::State st;
+                st.focus = actionMenu_.selectedOption == i;
+                st.hover = !st.focus && actionMenuBtnHovered_ == i;
+                st.selected = inUse;
+                drawControl(vpPanel, rowR, st, tok::kRadiusM);
+                if (inUse) {
+                    drawUiElement(vpPanel, settings_picker::kPickerRowHalfW - 0.040f, pr.labelY, tok::kIconS, tok::kIconS,
+                                  UiShape::Checkmark, accentTextCol);
+                }
+            }
+            const float barHalfH = 0.5f * settings_picker::kPickerArrowH - 0.003f;
+            if (pickL.moreAbove) {
+                tok::State st;
+                st.hover = actionMenuBtnHovered_ == kPickerScrollUp;
+                drawControl(vpPanel, {0.0f, pickL.arrowUpY, 0.20f, barHalfH}, st);
+            }
+            if (pickL.moreBelow) {
+                tok::State st;
+                st.hover = actionMenuBtnHovered_ == kPickerScrollDown;
+                drawControl(vpPanel, {0.0f, pickL.arrowDownY, 0.20f, barHalfH}, st);
+            }
+        }
         if (menupage::isPlainList(actionMenu_.page)) {
             const float btnHalfW = actionMenu_.page == menupage::Tracks ? hub::kTracksRowHalfW : 0.38f;
             const float btnHalfH = tok::kCtlS;
@@ -12097,6 +12200,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
             });
         }
         if (!actionMenu_.subtitle.empty() && actionMenu_.page != menupage::Confirm && actionMenu_.page != menupage::ShareEditor && actionMenu_.page != menupage::ShareLogin &&
+            !settingPicker &&
             actionMenu_.page != menupage::ScreenPicker && actionMenu_.page != menupage::Arrange) {
             // Too long for one line: break at the space nearest the middle and
             // use a second line (then cut, if even that is too long).
@@ -12118,6 +12222,37 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
             }
         }
 
+        if (settingPicker) {
+            // The setting's explanation under the title, then each option's name (Body, heading face)
+            // with its explanation wrapped in full under it (Secondary): nothing is cut.
+            const float textL = -settings_picker::kPickerRowHalfW + settings_picker::kPickerTextInset;
+            const float introW = settings_picker::pickerIntroWidth();
+            for (std::size_t k = 0; k < pickL.introLines.size(); ++k) {
+                drawFitCentered(0.0f, pickL.introTopY - pickL.pitch * static_cast<float>(k), introW + 0.01f, scSecondary,
+                                slateCol, pickL.introLines[k]);
+            }
+            const float labelW = 2.0f * settings_picker::kPickerRowHalfW - settings_picker::kPickerTextInset -
+                                 settings_picker::kPickerCheckRoom;
+            for (int i = pickL.first; i <= pickL.last && i < menuOptCount; ++i) {
+                const settings_picker::PickerRow& pr = pickL.rows[static_cast<std::size_t>(i)];
+                const bool inUse = static_cast<std::size_t>(i) < actionMenu_.optionKinds.size() &&
+                                   (actionMenu_.optionKinds[static_cast<std::size_t>(i)] & 16) != 0;
+                const bool lit = inUse || actionMenu_.selectedOption == i;
+                withHeadingFont([&] {
+                    drawFit(textL, pr.labelY, labelW, fitStep(sc, labelW, actionMenu_.options[static_cast<std::size_t>(i)]),
+                            lit ? themeTextCol : slateCol, actionMenu_.options[static_cast<std::size_t>(i)]);
+                });
+                for (std::size_t k = 0; k < pr.noteLines.size(); ++k) {
+                    drawFit(textL, pr.noteTopY - pickL.pitch * static_cast<float>(k), settings_picker::pickerNoteWidth() + 0.01f,
+                            scSecondary, lit ? themeTextCol : slateCol, pr.noteLines[k]);
+                }
+            }
+            if (pickL.moreAbove) drawFitCentered(0.0f, pickL.arrowUpY, 0.38f, scCaption, slateCol, "More above");
+            if (pickL.moreBelow) drawFitCentered(0.0f, pickL.arrowDownY, 0.38f, scCaption, slateCol, "More below");
+            if (!actionMenu_.footer.empty()) {
+                drawFitCentered(0.0f, pickL.footerY, mHalfW * 1.8f, scCaption, slateCol, actionMenu_.footer);
+            }
+        }
         if (menupage::isPlainList(actionMenu_.page)) {
             if (actionMenu_.page == menupage::Main && !actionMenu_.footer.empty()) {  // "B: Close" under the rows
                 drawFitCentered(0.0f, -mHalfH + 0.034f, mHalfW * 1.8f, scCaption, slateCol, actionMenu_.footer);

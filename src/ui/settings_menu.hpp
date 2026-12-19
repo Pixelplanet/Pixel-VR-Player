@@ -5,6 +5,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <thread>
 #include <algorithm>
 #include <string>
@@ -116,6 +117,9 @@ public:
         CycleSlideshowInterval,  // Files & Web: how long a picture stays in a slideshow
         CycleSlideshowGif,       // Files & Web: a GIF in a slideshow plays once / loops
         ToggleSlideshowProgress, // Files & Web: the thin bar under a picture until the next one
+        // A choice whose options do not fit its card (row.picker): the app opens the picker dialog
+        // for the selected row; the user's pick comes back through pickOption().
+        OpenSettingPicker,
 #ifdef PIXELVR_ENABLE_DEPTH3D
         EnterDepth3D,            // Display & Cinema > 2D to 3D tuning page
         ToggleDepth3D,           // 2D-to-3D on / off (also on the dock's Format pill)
@@ -150,7 +154,24 @@ public:
         std::vector<std::string> options;  // Segmented: short label per option; Choice: each step's name
         std::string reason;  // a disabled row: why it is off (shown instead of its value)
         std::string note;    // shown on the status line while the row is selected
+        // Segmented / Choice: the options do not fit the card (measured at the Text Size in use) or
+        // there are more than 4 or each one is explained. The card shows "Name / value >" and a
+        // press opens the picker dialog (Action::OpenSettingPicker); Left / Right still step it.
+        bool picker = false;
+        std::vector<std::string> optionNotes;  // per option: what it does (shown in the picker)
     };
+    // Text width on the panel (metres) for the settings' value text (kMeasureSecondary) or the
+    // Caption size (kMeasureCaption) at a Text Size (1.20 = 120%). Set by the app (the renderer's
+    // font); without one nothing counts as too wide.
+    static constexpr int kMeasureSecondary = 0, kMeasureCaption = 1;
+    using TextMeasure = std::function<float(int role, float textScale, const std::string& text)>;
+    void setTextMeasure(TextMeasure m) {
+        measure_ = std::move(m);
+        if (open_) refresh();
+    }
+    // The picker dialog's answer: option `option` of the row with `rowAction` on the page shown
+    // (the action the change makes, like a click on that pill; None if the row is gone).
+    Action pickOption(Action rowAction, int option);
 
     SettingsMenu();
 
@@ -528,6 +549,9 @@ public:
     void submitPluginText(const std::string& text);
 
 private:
+    TextMeasure measure_;
+    bool stepping_ = false;  // activateSegment() steps a picker row: activate() changes it, no dialog
+    void applyPickers();     // end of refresh(): marks the rows that open the picker
     PluginHost* plugins_ = nullptr;
     PluginRepo* repo_ = nullptr;
     int repoEntryToInstall_ = -1;

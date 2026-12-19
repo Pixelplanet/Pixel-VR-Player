@@ -4,6 +4,7 @@
 #include "gfx/text_atlas.hpp"
 #include "media/depth3d.hpp"
 #include "ui/button_labels.hpp"
+#include "ui/settings_picker.hpp"
 #include "ui/ui_colors.hpp"
 #include "util/chapter.hpp"
 #include "util/math.hpp"
@@ -42,6 +43,7 @@ enum : int {
     FolderPlay = 12,   // "Play Folder" on a folder: pictures & clips, or videos? (a plain list page)
     PlaylistPicker = 13, // Add to Playlist
     PlaylistSaveFailed = 14,
+    SettingPicker = 15,  // a Settings choice whose options do not fit its card: one row per option + its explanation
 };
 // The pages drawn and pointed at as a plain list of rows (every new list page belongs here, or it
 // opens as an empty box).
@@ -899,8 +901,19 @@ public:
         std::string footer;
         std::string error;    // share editor / sign-in: why Save / Sign In did not work (footer line), "" = none
         int errorField = -1;  // the field it is about (red rim), -1 = none
+        // SettingPicker: per option its explanation (wrapped in full under the option's name); the
+        // option in use has optionKinds[i] & 16. The subtitle is the setting's own explanation.
+        std::vector<std::string> optionNotes;
     };
+    // SettingPicker: the "more above / below" bars while its options scroll (actionMenuBtnHovered).
+    static constexpr int kPickerScrollUp = 900, kPickerScrollDown = 901;
+    // Text width on the panel (metres) at the Settings value size (role 0, Secondary) or Caption
+    // (role 1) for a Text Size, in the face the UI draws that size with; 0 before the fonts load.
+    float settingsTextWidth(int role, float textScale, const std::string& s) const;
+
     void setActionMenu(const ActionMenuData& data);
+    // The SettingPicker dialog's layout at the Text Size in use (keeps the selected row in view).
+    settings_picker::PickerLayout settingPickerLayout() const;
     const ActionMenuData& actionMenu() const { return actionMenu_; }
     int actionMenuBtnHovered() const { return actionMenuBtnHovered_; }
     // The laser is on the dialog's panel (a click there, off its rows / buttons, does nothing).
@@ -2125,6 +2138,11 @@ private:
     bool paragraphLine(int r, int layoutN, float& y, float& top, float& bottom) const;
     void advanceListAnim(int total, int layoutN);
     int settingsSelected_ = 0;
+    mutable int pickerScroll_ = 0;  // SettingPicker: first option shown
+    // Status line wrap (settings_picker::fitStatus), kept while text and Text Size stay the same.
+    std::string statusFitText_;
+    float statusFitScale_ = 0.0f;
+    settings_picker::StatusFit statusFit_;
     int settingsHovered_ = -1;
     int settingsSegmentHovered_ = -1;
     int settingsRow_ = -1;

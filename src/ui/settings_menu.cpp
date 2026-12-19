@@ -1,4 +1,5 @@
 #include "ui/settings_menu.hpp"
+#include "ui/settings_picker.hpp"
 #include "ui/ui_colors.hpp"
 #include "util/sdcard.hpp"
 #include "app/vault_manager.hpp"
@@ -528,9 +529,12 @@ void SettingsMenu::refresh() {
                   Action::CycleSlideshowInterval);
         rows_.back().note = "Time each picture stays on screen while a slideshow is playing.";
         segmented("GIFs & Clips", {"Play Once", "Loop"}, slideshowGifLoop_ ? 1 : 0, Action::CycleSlideshowGif);
-        rows_.back().note = "In a running slideshow: move on after one full play of a GIF or a .webm clip, or loop it until the slideshow interval has passed. A paused slideshow never advances: a GIF keeps playing, a clip pauses with it. Also on the dock's Loop pill.";
+        rows_.back().note = "What a running slideshow does with a GIF or a .webm clip (also the dock's Loop pill). "
+                            "A paused slideshow never moves on: a GIF keeps playing, a clip pauses with it.";
+        rows_.back().optionNotes = {"The slideshow moves on after one full play of the GIF or clip.",
+                                    "The GIF or clip loops until the slideshow interval has passed."};
         toggle("Slideshow Progress Bar", slideshowProgress_, Action::ToggleSlideshowProgress);
-        rows_.back().note = "A thin bar under a picture of a running slideshow fills up until the next picture. Not for clips and videos: they move on when they end.";
+        rows_.back().note = "A thin bar under a picture fills up until the slideshow's next one (not under clips and videos: they move on when they end).";
     } else if (section_ == 2) {
         title_ = "Settings > Playback & Tracks";
         Row v{"Video Track",
@@ -558,13 +562,17 @@ void SettingsMenu::refresh() {
                          Action::EnterLangList});
         // What a file starts with when no subtitle track was picked for it by hand.
         segmented("Subtitles", {"Off", "Foreign Parts Only", "Always"}, subtitleMode_ % 3, Action::CycleSubtitleMode);
+        rows_.back().note = "What a file starts with when no subtitle track was picked for it (the dock's Tracks button changes it for one file).";
+        rows_.back().optionNotes = {"No subtitles.",
+                                    "Only a \"forced\" track: the lines for the parts spoken in another language.",
+                                    "A full subtitle track in the Subtitle Language."};
         rows_.push_back({"Subtitle Language", kSubtitleLanguages[subLangIdx_ % kSubtitleLanguageCount].name,
                          Action::EnterSubLangList});
         toggle("Pause When Headset Is Removed", pauseOnRemoval_, Action::TogglePauseOnRemoval);
         toggle("Pause Livestreams Too", pauseLivestreams_, Action::TogglePauseLivestreams, pauseOnRemoval_);
         offBecause("Needs Pause When Headset Is Removed");
         toggle("Soften Highlights", softHighlights_, Action::ToggleSoftHighlights);
-        rows_.back().note = "Very bright spots end a little below white with a soft edge. For videos whose highlights are clipped to pure white.";
+        rows_.back().note = "Very bright spots end a little below white with a soft edge: for videos whose highlights are clipped to pure white.";
         // Diagnostics.
         toggle("Debug Statistics", showStats_, Action::ToggleStats);
         toggle("Power Log", powerLog_, Action::TogglePowerLog);
@@ -576,8 +584,14 @@ void SettingsMenu::refresh() {
         hint(kButtonsStatus);
         rows_.push_back({"Controller Buttons", "Assigned in SteamVR", Action::EnterButtons});
         toggle("Button Labels", buttonLabels_, Action::ToggleButtonLabels);
-        segmented("Keyboard Layout", {"US", "Deutsch", "UK", "Français", "Nordic"}, keyboardLayout_ % 5,
-                  Action::CycleKeyboardLayout);
+        segmented("Keyboard Layout", {"English (US)", "Deutsch", "English (UK)", "Fran\xC3\xA7" "ais", "Nordic"},
+                  keyboardLayout_ % 5, Action::CycleKeyboardLayout);
+        rows_.back().note = "The keys of the in-app keyboard (names, addresses, search). The symbols page is the same on every layout.";
+        rows_.back().optionNotes = {"QWERTY, US English.",
+                                    "QWERTZ with \xC3\xA4 \xC3\xB6 \xC3\xBC \xC3\x9F.",
+                                    "QWERTY with \xC2\xA3 on Shift+3 and # next to Enter.",
+                                    "AZERTY with \xC3\xA9 \xC3\xA8 \xC3\xA7 \xC3\xA0 \xC3\xB9 on the keys.",
+                                    "Swedish / Finnish QWERTY with \xC3\xA5 \xC3\xA4 \xC3\xB6 (\xC3\xA6 \xC3\xB8 on the symbols page)."};
         segmented("Laser Smoothing", {"Off", "Low", "Medium", "High"}, laserSmoothing_ % 4,
                   Action::CycleLaserSmoothing);
         toggle("Controller Models", drawModels_, Action::ToggleModels);
@@ -966,9 +980,12 @@ void SettingsMenu::refresh() {
         binding("Unlock Combination", comboLabel, Action::RecordVaultCombo);
         segmented("Combo Feedback", {"Every Press", "Correct Steps", "Unlock Only", "Off"},
                   static_cast<int>(VaultManager::instance().comboFeedback()) % 4, Action::CycleVaultComboFeedback);
-        rows_.back().note = "How entering the combination feels. Every Press: the same tick for every button, right or "
-                            "wrong. Correct Steps: a tick for right buttons only (easier to enter, but someone could "
-                            "find the combination by trying). Unlock Only: only opening and locking rumble.";
+        rows_.back().note = "How entering the unlock combination feels in the controllers.";
+        rows_.back().optionNotes = {
+            "The same tick for every button, right or wrong: nobody can tell from it how far you got.",
+            "A tick for right buttons only. Easier to enter, but someone could find the combination by trying.",
+            "No tick while you enter it: only opening and locking the vault rumble.",
+            "No rumble at all."};
 
         VaultManager& vm = VaultManager::instance();
         {
@@ -1167,6 +1184,7 @@ void SettingsMenu::refresh() {
         rows_.push_back({"Back to Playback & Tracks", "", Action::Back});
     }
     paginateList();  // (every branch above falls through to here)
+    applyPickers();
     // A card page shows at most 12 cards (6 rows of 2; a 7th row would sit on the status line):
     // more rows than that would be invisible and still selectable. Pages longer than that must be
     // shortened or paged.
@@ -1228,6 +1246,9 @@ SettingsMenu::Action SettingsMenu::activate() {
     if (!rows_[static_cast<size_t>(selected_)].enabled) {
         // (status() shows the row's reason while it is selected.)
         return Action::None;
+    }
+    if (rows_[static_cast<size_t>(selected_)].picker && !stepping_) {
+        return Action::OpenSettingPicker;  // the app opens the picker dialog for this row
     }
     const Action act = rows_[selected_].action;
     switch (act) {
@@ -1755,13 +1776,48 @@ SettingsMenu::Action SettingsMenu::activateSegment(int segment) {
     // Each activation advances by one option; stop on the requested one.
     const int steps = row.steps;
     holdSaves_ = true;  // one write for the whole jump, not one per step
+    stepping_ = true;   // (a picker row: change it, no dialog)
     for (int guard = 0; guard < steps + 1; ++guard) {
+        if (selected_ < 0 || selected_ >= static_cast<int>(rows_.size())) break;
         if (rows_[static_cast<std::size_t>(selected_)].stepIdx == segment) break;
         act = activate();
     }
+    stepping_ = false;
     holdSaves_ = false;
     saveConfig();
     return act;
+}
+
+// Which choices open the picker dialog (settings_picker.hpp): more than 4 options, options that each
+// have an explanation, or option names wider than their pill at the Text Size in use (a slider: a
+// step name wider than the value's room even at Caption). The list pages have their own layout.
+void SettingsMenu::applyPickers() {
+    if (compactPage()) return;
+    const float ts = uiTextScale();
+    settings_picker::Measure value, caption;
+    if (measure_) {
+        value = [&](const std::string& t) { return measure_(kMeasureSecondary, ts, t); };
+        caption = [&](const std::string& t) { return measure_(kMeasureCaption, ts, t); };
+    }
+    for (Row& r : rows_) {
+        if (r.kind == Kind::Segmented && !r.options.empty()) {
+            r.picker = settings_picker::segmentedNeedsPicker(r.options, !r.optionNotes.empty(), value) !=
+                       settings_picker::Reason::None;
+        } else if (r.kind == Kind::Choice && r.steps > 1 && static_cast<int>(r.options.size()) == r.steps) {
+            r.picker = settings_picker::sliderNeedsPicker(r.options, caption) != settings_picker::Reason::None;
+        }
+    }
+}
+
+SettingsMenu::Action SettingsMenu::pickOption(Action rowAction, int option) {
+    for (int i = 0; i < static_cast<int>(rows_.size()); ++i) {
+        const Row& r = rows_[static_cast<std::size_t>(i)];
+        if (r.action != rowAction || !r.enabled || option < 0 || option >= r.steps) continue;
+        selected_ = i;
+        if (r.stepIdx == option) return Action::None;  // already the one in use
+        return activateSegment(option);
+    }
+    return Action::None;
 }
 
 float SettingsMenu::uiOpacity() const {
@@ -2733,6 +2789,7 @@ SettingsMenu::Action SettingsMenu::navLeftRight(int d, bool& changed) {
 SettingsMenu::Action SettingsMenu::press() {
     if (selected_ >= 0 && selected_ < static_cast<int>(rows_.size())) {
         const Row& r = rows_[static_cast<std::size_t>(selected_)];
+        if (r.picker) return activate();  // the dialog, whatever step it is on
         if (r.enabled && r.kind == Kind::Choice && r.steps > 1 && r.stepIdx >= r.steps - 1) {
             return Action::None;  // the top step: no jump back to the first (Left lowers it)
         }
