@@ -1,0 +1,77 @@
+# Release notes draft — next version
+
+*Draft: the version number and date are added when the release is cut. Frame stepping is still
+test-only (developer builds only) and is intentionally not listed here.*
+
+## New
+
+- **Music player rework.**
+  - Opening a single track plays just that track; **Play Folder** (Options menu on a track or
+    folder card) queues the whole folder. `~/Music` now shows in Home and as a **Music** quick
+    location in Files.
+  - The music screen's own transport buttons are gone: the dock carries play/pause,
+    previous/next, **Repeat** and **Shuffle** (remembered across sessions). A bumper tap steps
+    tracks; holding a bumper + stick resizes the screen.
+  - **Playlists:** `.m3u`, `.m3u8` and `.pls` files open as music queues. Files › **Playlists**
+    lists player playlists (`~/Music/Playlists`) alongside linked external files (**Add to
+    Playlists** on a playlist file). Queues can be edited (move / remove rows, **Play Next**,
+    **Add to Queue**, **This playlist**); **Save** writes back in the original format and
+    **Save as new...** creates a player playlist. Existing playlists in
+    `~/.config/pixelvr/playlists` migrate on first use.
+  - **Gapless playback:** the next track opens during the last 15 s and starts on the exact
+    sample after the current one (local files and SMB, SFTP and WebDAV shares; FLAC, WAV, MP3,
+    Opus, Vorbis and M4A). Vault tracks, web streams, videos in the queue and tracks of
+    20 minutes or more keep the normal track change.
+  - **Background music:** **Minimize** on the music dock keeps the queue playing in a compact
+    mini-player without using one of the three screen slots. Music pauses for an audible video
+    and resumes when that video pauses or closes; with **Pause When Headset Is Removed**
+    enabled it stays paused after you put the headset back on.
+- **2D-to-3D (optional, experimental).** Only in builds made with `-DPIXELVR_ENABLE_DEPTH3D=ON`
+  and with the ZipDepth model files installed. Turns eligible flat mono video into stereo 3D:
+  the dock's **3D: Off / On** pill toggles it, its gear opens six live comfort sliders, and the
+  same values are in Settings › Display & Cinema › 2D to 3D. Works on any video screen, one
+  screen at a time; a paused picture keeps its own depth map.
+- **Network discovery.** Files › **Network** finds SMB servers on the local network
+  automatically (mDNS, with NetBIOS browsing and avahi as additional sources), including
+  servers that vanished from the list after the headset's Wi-Fi slept.
+- **Settings picker dialog.** Settings rows whose choices do not fit their card — more than
+  four options, options with their own explanations, or names too long for the current
+  Text Size — open a dialog that lists every option with its full explanation.
+
+## Improved
+
+- **VP9 up to 1080p is decoded on the CPU by default.** The Frame's VP9 hardware session
+  reported decode errors and made short `.webm` clips jump back on the timeline; bigger VP9
+  stays on the hardware decoder. For every codec, a hardware session that reports repeated
+  decode errors (3 within 2 s) is replaced by software once, at the current position, and that
+  file stays in software until the player restarts.
+- **The music view adapts** to screen size, distance and Text Size (full queue → compact queue →
+  cover only) and keeps the active track visible when rows shrink.
+- **Track changes no longer flicker** to black. Share tracks show their tags and durations; a
+  network or sign-in error pauses the queue on the affected row (Play retries it) instead of
+  skipping through the queue; missing tracks are skipped consistently on every share type.
+- **Playlist write-back preserves** the original format, row order, entry titles, durations and
+  directives (`#EXTVLCOPT` / `#EXTGRP`, numbered PLS fields). PLS sections and keys are parsed
+  case-insensitively, playlist file I/O no longer runs on the frame thread, and text playlists
+  stay out of folder preview mosaics.
+- **Play Folder:** album folders whose only images are cover artwork play as music directly, and
+  share folders keep the browser's track order.
+- **Dock polish:** the remaining/total time hover highlight is centred on the readout; the 3D
+  settings gear is visible and its panel sized for the Text Size, with slider explanations
+  wrapped instead of cut.
+- **Files rail:** the PLACES/Home overlap is cleared and the Lock Vault spacing aligned.
+
+## Fixed
+
+- A faint dark line under the dock and hub (the compositor sampled a stale UI row just past the
+  drawn area).
+- The 3D panel's close button drew with the wrong pipeline bound, leaving ghost shapes on the
+  dock.
+- Background music hand-offs: Next / Previous while paused keeps the track paused, music resumes
+  only when the video that paused it pauses or closes, and the mini-player follows track changes
+  and queue edits.
+- Playlist and queue edge cases: a playlist that lost entries when opened can only be saved as
+  new, linked appends add each track once, playlist identity survives migration and queue edits,
+  and removing the playing row advances to the next one.
+- Failed local thumbnails are retried on the cache worker.
+- A paused seek to an empty position keeps the current picture instead of dropping it.
