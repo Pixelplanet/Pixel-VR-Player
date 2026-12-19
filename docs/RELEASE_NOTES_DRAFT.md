@@ -1,7 +1,10 @@
 # Release notes draft — next version
 
-*Draft: the version number and date are added when the release is cut. Frame stepping is still
-test-only (developer builds only) and is intentionally not listed here.*
+*Draft: the version number and date are added when the release is cut.*
+
+<!-- Internal note, not for publication: frame stepping is still test-only
+(developer builds only) and is intentionally not listed here. Delete this
+comment when the notes are published. -->
 
 ## New
 
