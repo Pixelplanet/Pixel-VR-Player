@@ -29,7 +29,7 @@ This document describes the reworked music player in Pixel VR Player as built, t
 1. **Stage 1 (built):** Single file vs Play Folder for music, `~/Music` visible in Home and Files quick locations, network tag probing + immediate playing-track tag sync, pause queue on network/login error instead of skipping, flicker-free track changes, skip letterbox detection on audio.
 2. **Stage 2 (built):** Music dock (decision 1), remove on-screen transport buttons, `uiTextScale_` in the music view, `kMusicList` haptic fix, bumper hold + stick resize vs tap track-skip, remembered Shuffle / Repeat in `settings.conf`.
    - **Stage 2b (built):** Adaptive readable music view on small / far / multi-screen layouts (`kMusicMinBodyAngleDeg`, fewer taller rows -> drop row artist & album -> cover-only layout, with 8% hysteresis and matched hit-test / scroll / haptics).
-3. **Stage 3:** Playlists + queue editing (`.m3u` / `.m3u8` / `.pls`, HLS `.m3u8` stays video, *Add to Playlist* / *Play Next* / *Add to Queue*).
+3. **Stage 3 (built):** Playlists + queue editing (`.m3u` / `.m3u8` / `.pls`, HLS `.m3u8` stays video, *Add to Playlist* / *Play Next* / *Add to Queue*).
 4. **Stage 4 (built):** Gapless playback (crossfade left out: it needs two decoders mixing into one buffer).
 5. **Stage 5 (built):** Background music / mini-player.
 6. **Stage 6:** Reworked Now Playing (format line, folder `cover.jpg` fallback, embedded / `.lrc` lyrics).
@@ -104,7 +104,7 @@ The owner's priority: no silent gap between album tracks, and no compute spike a
 - **Retained session:** Minimize moves the complete music `ScreenState` into a dedicated slot outside the renderer's three screen slots. Queue order, selected row, decoder, audio output, and any prepared gapless track remain live. Restoring moves the same state back and re-requests its held cover frame; no file is reopened.
 - **Mini-player:** When the dock or Hub is visible, a compact glass strip shows track title / artist, a square crop of the cached audio-card artwork when available, previous, play/pause, next, restore, and close controls. Local art is requested through `ThumbnailCache` on its worker; remote queues use the generic cover tile. Text follows the Text Size setting. Previous / next and bumpers aimed at the mini-player advance the background queue directly. Close retires the engine on the existing worker reaper and clears its queue.
 - **Audio policy:** An audible, unmuted, playing video pauses background music. A paused or closed video resumes music only when the video caused that pause. Flat silent or muted video, pictures, slideshow clips, and VR photos do not pause it. VR video with an audio stream does. Audio Follow does not mute background music. Tracks that cannot play gaplessly open on a worker. Broken files are skipped, with at most one pass through the queue. A share login or connection error keeps the attempted row selected so Play can retry it.
-- **Headset removal:** With **Pause on Removal** enabled, the watchdog pauses background playback while the headset is absent. The pause carries through track changes and stays in effect until Play is pressed.
+- **Headset removal:** With **Pause When Headset Is Removed** enabled, the watchdog pauses background playback while the headset is absent. The pause carries through track changes and stays in effect until Play is pressed.
 - **Privacy:** Queues containing private vault paths are not eligible for minimize. Background open errors follow the player's Detailed Logs setting, and vault paths stay private.
 
 #### Stage 5 headset checklist
@@ -112,7 +112,7 @@ The owner's priority: no silent gap between album tracks, and no compute spike a
 1. Play a local multi-track queue and choose **Minimize**. Confirm the full music screen disappears, the mini-player appears above the dock, and another screen can use the freed slot.
 2. Use the mini-player's previous / next and play/pause controls. Restore the screen and confirm the same queue row, shuffle / repeat settings, and playback position are shown. Close with **X** and confirm playback stops.
 3. Minimize music, start a flat video with sound, and confirm music pauses. Pause and resume the video, then close it; confirm music resumes only when the video is paused or closed. Repeat with a muted video, a silent video, a picture slideshow, and a 360 photo; music should continue. Repeat with an audible 180° / 360° video; music should pause and resume as above.
-4. With **Pause on Removal** enabled, minimize music and take off the headset until playback pauses. Put it back on and confirm playback stays paused until Play is pressed. Repeat with the setting disabled and confirm playback continues.
+4. With **Pause When Headset Is Removed** enabled, minimize music and take off the headset until playback pauses. Put it back on and confirm playback stays paused until Play is pressed. Repeat with the setting disabled and confirm playback continues.
 5. Open a vault music screen and confirm **Minimize** is hidden. Lock the vault and confirm its screen closes as it does today.
 6. Skip to a corrupt local track and confirm the mini-player moves to the next playable track. Skip to a share track that needs sign-in, confirm the mini-player shows the error on that row, then sign in through Files and press Play to retry it.
 
@@ -130,7 +130,7 @@ The owner's priority: no silent gap between album tracks, and no compute spike a
 
 ### 3.2 `~/Music` in Home and Files (`src/ui/browser.*`, `src/gfx/vulkan_renderer.*`, `src/app/hub_nav.cpp`)
 - Removed `"Music"` from the hidden `$HOME` directory list in `Browser::scanLocalInto()`.
-- Added `Browser::openMusic()` and a **Music** quick-location row right below **Videos** in the Files rail (`0=Home, 1=Videos, 2=Music, 3=Network, 4=Download folder, 5=Bookmarks, 6=Vault`), using a tightened 7-row layout below `"PLACES"` (`kFilesSubY`, `subHalfH(0.025f)`) and shifting the 7th item (Vault when unlocked) onto `kSettingsRail7HoverId` so it does not collide with Lock Vault (`9`).
+- Added `Browser::openMusic()` and a **Music** quick-location row right below **Videos** in the Files rail. The rail now reads `0=Home, 1=Videos, 2=Music, 3=Playlists, 4=Network, 5=Download folder, 6=Bookmarks, 7=Vault` (**Playlists** joined with stage 3), on a tightened 8-row layout below `"PLACES"` (`kFilesSubY`, `subHalfH(0.025f)`); the last two rows (Bookmarks, Vault when unlocked) sit on `kSettingsRail7HoverId` / `+1` so they do not collide with Lock Vault (`9`).
 
 ### 3.3 Share Tag Probing & Immediate Tag Sync (`src/media/cover_art.*`, `src/app/music_queue.*`)
 - **Immediate sync:** When `MediaEngine::open()` finishes for an audio track, `App::finishLoadMedia()` copies `sc.engine.audioTags()` (with `duration` fallback) into `MusicQueue` at once (`planMusicOpenQueue` -> `set(..., &tags)` / `updateTrackTags()`), so the active track always has real tags without waiting on background probing.
@@ -162,7 +162,7 @@ The owner's priority: no silent gap between album tracks, and no compute spike a
   - `SeekBack` / `SeekFwd` show `UiShape::SkipBack` / `UiShape::SkipFwd` (without `"10"`), tooltips `"Previous track"` / `"Next track"`, and run `musicPrevious()` / `musicNext()` (`planMusicPrevious`: within the first `3.0 s` steps to the previous track, past `3.0 s` restarts at `0.0`).
   - Left-middle pill (`CtrlButton::Recenter`) shows `Repeat: Off` / `Repeat: All` / `Repeat: One` with a `Repeat` icon and accent rim when active.
   - Right-top pill (`CtrlButton::FormatToggle`) shows `Shuffle: Off` / `Shuffle: On` with an accent rim when active (replacing 3D Format).
-  - Right-middle pill (`CtrlButton::AudioToggle`) is hidden on music screens until stage 5 (`Minimize`).
+  - Right-middle pill (`CtrlButton::AudioToggle`) is hidden on music screens in this stage (stage 5 later puts `Minimize` there).
   - D-pad keeps `±10 s` / volume and left stick keeps `±30 s` / distance.
 - **Persisted Shuffle & Repeat (`src/ui/settings_menu.*`):** `music_shuffle` and `music_repeat` (`0=Off, 1=All, 2=One`) are saved in `settings.conf` and restored when opening a new music queue.
 
