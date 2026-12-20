@@ -354,6 +354,16 @@ void main() {
     } else if (shape == 49) {
         // Shape 49: minus (queue row remove)
         d = sdSegment(p, vec2(-0.40, 0.0), vec2(0.40, 0.0)) - kStroke;
+    } else if (shape == 50 || shape == 51) {
+        // Shapes 50 / 51: frame step back / forward. One film frame (an outlined frame with a
+        // perforation dot at its top and bottom) and a solid triangle pointing the way of the step:
+        // unlike << / >> (seek 10 s) and |< / >| (previous / next track).
+        vec2 q = (shape == 50) ? vec2(-p.x, p.y) : p;
+        vec2 f = q - vec2(-0.30, 0.0);
+        float frame = abs(sdRoundedBox(f, vec2(0.30, 0.50), 0.07)) - kStroke;
+        float holes = min(length(f - vec2(0.0, 0.31)), length(f + vec2(0.0, 0.31))) - 0.085;
+        float tri = sdTriangle(q, vec2(0.16, 0.40), vec2(0.70, 0.0), vec2(0.16, -0.40)) - 0.04;
+        d = min(min(frame, holes), tri);
     } else if (shape == 42) {
         // Shape 42: Update available (an arrow pointing up)
         float shaft = sdRoundedBox(p - vec2(0.0, -0.16), vec2(0.10, 0.40), 0.05);

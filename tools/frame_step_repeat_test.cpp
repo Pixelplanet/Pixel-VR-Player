@@ -1,0 +1,201 @@
+// The dock's frame-step press / hold controller and timecode text (app/frame_step_repeat.hpp), with a
+// fake clock and a fake engine: no media, no XR. Exit code 0 = all checks passed.
+#include "app/frame_step_repeat.hpp"
+
+#include <chrono>
+#include <cstdio>
+#include <string>
+
+namespace {
+using pixelvr::FrameStepRepeat;
+using Engine = FrameStepRepeat::Engine;
+using namespace std::chrono_literals;
+
+int g_failures = 0;
+void check(bool ok, const char* what) {
+    std::printf("  [%s] %s\n", ok ? "ok" : "FAIL", what);
+    if (!ok) ++g_failures;
+}
+
+// A fake engine: a step takes `cost` from its request; Failed when `failAt` steps have been made.
+struct Sim {
+    FrameStepRepeat r;
+    FrameStepRepeat::TP now{};
+    std::chrono::milliseconds cost{50};
+    FrameStepRepeat::TP busyUntil{};
+    bool busy = false;
+    bool failNext = false;
+    bool lastFailed = false;
+    int steps = 0;
+    int back = 0;
+    int fwd = 0;
+    int repeats = 0;  // steps the controller reported as a held repeat (the tick / dip)
+
+    Engine engine() {
+        if (busy && now >= busyUntil) busy = false;
+        return busy ? Engine::Busy : lastFailed ? Engine::Failed : Engine::Ready;
+    }
+    // One frame of `dt` with the trigger held (or not) on the button.
+    void frame(bool held, std::chrono::milliseconds dt = 11ms) {
+        const int d = r.update(now, held, engine());
+        if (d != 0) {
+            if (r.lastWasRepeat()) ++repeats;
+            busy = true;
+            busyUntil = now + cost;
+            lastFailed = failNext;
+            if (!failNext) {
+                ++steps;
+                (d < 0 ? back : fwd)++;
+            }
+        }
+        now += dt;
+    }
+    void run(bool held, std::chrono::milliseconds total) {
+        const auto end = now + total;
+        while (now < end) frame(held);
+    }
+};
+}  // namespace
+
+int main() {
+    std::printf("frame step press / hold:\n");
+    {
+        Sim s;
+        s.r.press(1, 0, s.now);
+        s.frame(true);
+        s.run(false, 2s);
+        check(s.steps == 1 && s.fwd == 1, "a tap gives exactly one step");
+        check(s.r.dir() == 0, "and the controller goes idle");
+    }
+    {
+        Sim s;
+        s.cost = 300ms;
+        s.r.press(-1, 0, s.now);
+        s.frame(true);
+        s.frame(false);
+        s.r.press(-1, 0, s.now);  // second tap while the first step runs
+        s.frame(true);
+        s.frame(false);
+        s.r.press(-1, 0, s.now);  // a third, still during the first
+        s.frame(true);
+        s.run(false, 3s);
+        check(s.steps == 2 && s.back == 2, "taps during a running step latch one more step, no more");
+    }
+    {
+        Sim s;
+        s.cost = 20ms;  // a cheap clip
+        s.r.press(1, 0, s.now);
+        s.frame(true);
+        s.run(true, 389ms);
+        check(s.steps == 1, "holding: nothing more before 400 ms");
+        s.run(true, 1000ms);
+        // 400..1400 ms: one step per 100 ms at most (frames are 11 ms: the first lands at ~407 ms).
+        check(s.steps >= 9 && s.steps <= 11, "holding: then at most 10 steps per second");
+        std::printf("      (%d steps in 1.4 s)\n", s.steps);
+        const int before = s.steps;
+        s.run(false, 1s);
+        check(s.steps == before && s.r.dir() == 0, "releasing stops the repeat");
+    }
+    {
+        Sim s;
+        s.cost = 1800ms;  // 8K HEVC hardware backward
+        s.r.press(-1, 0, s.now);
+        s.frame(true);
+        s.run(true, 1790ms);
+        check(s.steps == 1, "a step that takes 1.8 s is never joined by a second one");
+        s.run(true, 30ms);
+        check(s.steps == 2, "and the next one comes right when it is shown");
+        s.run(true, 1000ms);
+        s.run(false, 5s);
+        check(s.steps == 2, "letting go leaves nothing queued");
+    }
+    {
+        Sim s;
+        s.cost = 200ms;
+        s.r.press(1, 0, s.now);
+        s.frame(true);
+        s.frame(false);
+        s.r.press(1, 0, s.now);  // tapped again, released at once
+        s.frame(false);
+        s.run(false, 1s);
+        check(s.steps == 2, "a latched tap still fires after release");
+        check(s.repeats == 0, "and neither tap's step counts as a repeat (no extra tick / dip)");
+    }
+    {
+        Sim s;
+        s.busy = true;  // a paused seek still pending when the button is tapped
+        s.busyUntil = s.now + 150ms;
+        s.r.press(1, 0, s.now);
+        s.frame(true);
+        s.run(false, 1s);
+        check(s.steps == 1 && s.repeats == 0, "a tap's step sent late (engine busy) is no repeat");
+    }
+    {
+        Sim s;
+        s.cost = 20ms;
+        s.r.press(1, 0, s.now);
+        s.frame(true);
+        s.run(true, 1000ms);
+        check(s.steps > 2 && s.repeats == s.steps - 1, "holding: every step after the first is a repeat");
+    }
+    {
+        Sim s;
+        s.cost = 20ms;
+        s.r.press(1, 0, s.now);
+        s.frame(true);
+        s.run(true, 200ms);
+        s.run(false, 50ms);  // the laser left the button (held = false) ...
+        s.run(true, 1s);     // ... and came back: no repeat without a new press
+        check(s.steps == 1, "pointer off the button stops the repeat");
+    }
+    {
+        Sim s;
+        s.cost = 20ms;
+        s.r.press(1, 3, s.now);
+        check(s.r.slot() == 3, "the controller remembers its screen");
+        s.frame(true);
+        s.r.cancel();
+        s.run(true, 1s);
+        check(s.steps == 1 && s.r.dir() == 0, "cancel() (Play, screen change, dock hidden) stops it");
+    }
+    {
+        Sim s;
+        s.cost = 30ms;
+        s.failNext = true;  // at the first frame: back fails
+        s.r.press(-1, 0, s.now);
+        s.frame(true);
+        s.run(true, 2s);
+        check(s.r.dir() == 0 && s.r.takeFailed(), "a Failed step stops a hold (no retry every 100 ms)");
+        check(!s.r.takeFailed(), "the failure is reported once");
+        // A new press tries again (the stale Failed does not block it).
+        s.failNext = false;
+        s.r.press(-1, 0, s.now);
+        s.frame(true);
+        s.run(false, 1s);
+        check(s.steps == 1, "a new press after a failure steps again");
+    }
+    {
+        Sim s;
+        s.r.press(1, 0, s.now);
+        s.r.refused();
+        check(s.r.dir() == 0 && s.r.takeFailed(), "a refused request stops and reports");
+    }
+
+    std::printf("timecode:\n");
+    using pixelvr::formatTimecode;
+    using pixelvr::frameLabel;
+    check(formatTimecode(0.0) == "0:00.000", "0 -> 0:00.000");
+    check(formatTimecode(59.9996) == "1:00.000", "59.9996 -> 1:00.000 (rounded once)");
+    check(formatTimecode(3725.0416) == "1:02:05.042", "3725.0416 -> 1:02:05.042");
+    check(formatTimecode(-3.0) == "0:00.000", "negative -> 0:00.000");
+    check(formatTimecode(599.5) == "9:59.500", "599.5 -> 9:59.500");
+    check(formatTimecode(3599.9999) == "1:00:00.000", "3599.9999 -> 1:00:00.000");
+    check(frameLabel(10.0, 24000.0 / 1001.0) == "F 240", "10 s at 23.976 -> F 240");
+    check(frameLabel(1.001, 30000.0 / 1001.0) == "F 30", "1.001 s at 29.97 -> F 30");
+    check(frameLabel(2.5, 60.0) == "F 150", "2.5 s at 60 -> F 150");
+    check(frameLabel(0.0, 60.0) == "F 0", "0 s -> F 0 (0-based)");
+    check(frameLabel(5.0, 0.0).empty(), "unknown rate -> no frame number");
+
+    std::printf(g_failures == 0 ? "PASS\n" : "FAILED: %d\n", g_failures);
+    return g_failures == 0 ? 0 : 1;
+}

@@ -8,6 +8,7 @@
 //
 //   ui_color_test [font dir]   (default: the source tree's assets/fonts)
 
+#include "gfx/frame_step_plate.hpp"
 #include "gfx/text_atlas.hpp"
 #include "gfx/ui_text_measure.hpp"
 #include "gfx/ui_tokens.hpp"
@@ -15,6 +16,7 @@
 #include "ui/settings_picker.hpp"
 #include "ui/ui_colors.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -442,6 +444,56 @@ int main(int argc, char** argv) {
             check(pickerWrap, "picker explanations wrap in full inside the row (no word lost)");
             check(pickerNoScroll, "every settings picker shows all its options without scrolling");
             check(pickerValueFits, "a picker row shows the option in use in full on its card");
+
+            // The frame-step timecode plate (gfx/frame_step_plate.hpp), in the heading face as drawn:
+            // the widest readout fits the plate at every Text Size, a usual one keeps its full size, and
+            // the digits stay inside the plate's height.
+            namespace fsp = pixelvr::frame_step_plate;
+            const auto headingWidth = [&](float size, const std::string& run) {
+                const float sc = size / reg.lineHeight;
+                float w = 0.0f;
+                for (std::size_t i = 0; i < run.size(); ++i) {
+                    unsigned c = static_cast<unsigned char>(run[i]);
+                    if ((c & 0xE0) == 0xC0 && i + 1 < run.size()) {
+                        c = ((c & 0x1F) << 6) | (static_cast<unsigned char>(run[++i]) & 0x3F);
+                    }
+                    w += bold.glyphs[c < 256 ? c : '?'].advance * sc;
+                }
+                return w;
+            };
+            const auto readoutWidth = [&](float size, const std::string& s) {
+                float digitW = 0.0f;
+                for (char c = '0'; c <= '9'; ++c) digitW = std::max(digitW, headingWidth(size, std::string(1, c)));
+                return fsp::tabularWidth(s, digitW, [&](const std::string& run) { return headingWidth(size, run); });
+            };
+            check(bold.glyphs[0xB7].advance > 0.0f, "the plate's separator (middle dot) is in the heading face");
+            bool widestFits = true, usualFull = true, digitsInside = true, plateInDock = true;
+            const std::string widest = "88:88:88.888  \xC2\xB7  F 888888";
+            const std::string usual = "1:23:45.678  \xC2\xB7  F 150000";
+            for (int ti = 0; ti < 5; ++ti) {
+                {
+                    std::ofstream f(conf);
+                    f << "ui_text_scale=" << ti << "\n";
+                }
+                SettingsMenu m;
+                const float ts = m.uiTextScale();
+                const float nominal = fsp::nominalTextSize(ts);
+                const float fitted = fsp::fittedTextSize(nominal, readoutWidth(nominal, widest));
+                const float wWidest = readoutWidth(fitted, widest);
+                widestFits = widestFits && wWidest <= fsp::maxTextWidth() + 1e-4f;
+                const float wUsual = readoutWidth(nominal, usual);
+                usualFull = usualFull && fsp::fittedTextSize(nominal, wUsual) == nominal;
+                const float digitH = bold.glyphs['8'].height * nominal / reg.lineHeight;
+                digitsInside = digitsInside && digitH <= 2.0f * fsp::kHalfH - 0.010f;
+                plateInDock = plateInDock && fsp::halfWidth(wWidest) <= fsp::kMaxHalfW;
+                std::printf("      Text Size %s plate: size %.4f (dock time %.4f), widest %.3f m at %.4f, usual %.3f m, "
+                            "digits %.4f m of %.4f\n", kSizes[ti], nominal, uitok::kTextTitle * ts, wWidest, fitted,
+                            wUsual, digitH, 2.0f * fsp::kHalfH);
+            }
+            check(widestFits, "frame step: the widest timecode readout fits its plate at every Text Size");
+            check(usualFull, "frame step: an H:MM:SS.mmm readout with a 6-digit frame keeps its full size");
+            check(digitsInside, "frame step: the readout's digits stay inside the plate (5 mm margins)");
+            check(plateInDock, "frame step: the plate stays between the flank pills");
         }
     }
 #else

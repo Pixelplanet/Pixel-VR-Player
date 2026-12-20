@@ -1450,6 +1450,7 @@ struct MediaEngine::Impl {
     float pixelAspect = 1.0f;
     double duration = 0.0;
     double frameRate = 0.0;
+    double videoStartTime = 0.0;  // the video stream's start_time in seconds (frame numbers count from it)
     bool httpSource = false;  // http(s): FFmpeg reconnects; read errors are retried here too
     int readRetries = 0;
     AVRational timeBase{1, 1};
@@ -4658,6 +4659,7 @@ bool MediaEngine::open(const std::string& path, bool startPaused) {
         impl_->width = kCardW;
         impl_->height = kCardH;
         impl_->frameRate = 0.0;
+        impl_->videoStartTime = 0.0;
         impl_->duration = (impl_->format->duration > 0)
                               ? impl_->format->duration / static_cast<double>(AV_TIME_BASE)
                               : 0.0;
@@ -4671,6 +4673,7 @@ bool MediaEngine::open(const std::string& path, bool startPaused) {
         impl_->formatHint = formatFromMetadata(stream);
         impl_->timeBase = stream->time_base;
         impl_->frameRate = av_q2d(av_guess_frame_rate(impl_->format, stream, nullptr));
+        impl_->videoStartTime = stream->start_time != AV_NOPTS_VALUE ? stream->start_time * av_q2d(stream->time_base) : 0.0;
         PIXELVR_LOG_INFO("MediaEngine: source frame rate %.3f fps", impl_->frameRate);
         {
             // FS3D: the Matroska StereoMode (block_lr / block_rl), FFmpeg's stereo side data, or the name.
@@ -5340,6 +5343,7 @@ bool MediaEngine::frameSequential() const { return impl_ && impl_->frameSeq; }
 double MediaEngine::frameRate() const {
     return impl_ ? (impl_->frameSeq ? impl_->frameRate / 2.0 : impl_->frameRate) : 0.0;  // FS3D: per eye
 }
+double MediaEngine::videoStartTime() const { return impl_ ? impl_->videoStartTime : 0.0; }
 bool MediaEngine::eof() const { return impl_->eof.load() && !impl_->stepResumePending(); }
 
 void MediaEngine::setPaused(bool paused) {

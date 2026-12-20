@@ -3,6 +3,7 @@
 #include "app/music_queue.hpp"
 #include "media/cover_art.hpp"
 
+#include "gfx/frame_step_plate.hpp"
 #include "gfx/gltf_mesh.hpp"
 #include "gfx/ui_text_measure.hpp"
 #include "gfx/ui_tokens.hpp"
@@ -280,7 +281,6 @@ struct CtrlButtonRect {
 constexpr float kBarY = -0.95f;
 constexpr float kDockHalfW = 0.92f;
 constexpr float kDockHalfH = 0.23f;
-constexpr float kFrameStepY = kBarY - 0.151f;
 constexpr int kBtnCount = static_cast<int>(VulkanRenderer::CtrlButton::Count);
 
 // The multi-screen row extends the dock downward by this much when shown.
@@ -320,14 +320,27 @@ constexpr float kFilmstripReturnR = 0.030f;    // "back to the current one": a r
 constexpr float kFilmstripReturnGap = 0.014f;  // (right of the strip)
 // The row above the dock that the return hint, a pill's tooltip and the plugin gauge use (their centre
 // 4 cm above the dock's top edge): moves up for the filmstrip and/or 3D settings panel.
-inline float dockOverlayY(bool stripOn, bool tuningOn = false) {
+// The minimized music player above the dock (docs/MUSIC_PLAYER.md Stage 5): the top of the stack the
+// filmstrip and the 3D panel make, so it never covers a cell; the hint / tooltip / gauge row moves up
+// over it. (It sat at a fixed kBarY + 0.335 before: across the filmstrip and outside the dock's UI
+// layer window, so on the headset it was cut away and its buttons were invisible.)
+constexpr float kMiniDockHalfH = 0.070f;
+inline float miniDockRoomY() { return 2.0f * kMiniDockHalfH + kStripGapY; }
+inline float dockStackTuningRoom(bool tuningOn) {
 #ifdef PIXELVR_ENABLE_DEPTH3D
-    const float tuningRoom = tuningOn ? depth3dTuningRoomY() : 0.0f;
+    return tuningOn ? depth3dTuningRoomY() : 0.0f;
 #else
     (void)tuningOn;
-    const float tuningRoom = 0.0f;
+    return 0.0f;
 #endif
-    return kBarY + kDockHalfH + 0.040f + (stripOn ? stripRoomY() : 0.0f) + tuningRoom;
+}
+inline float miniDockCentreY(bool stripOn, bool tuningOn) {
+    return kBarY + kDockHalfH + (stripOn ? stripRoomY() : kStripGapY) + dockStackTuningRoom(tuningOn) +
+           kMiniDockHalfH;
+}
+inline float dockOverlayY(bool stripOn, bool tuningOn = false, bool miniOn = false) {
+    return kBarY + kDockHalfH + 0.040f + (stripOn ? stripRoomY() : 0.0f) + dockStackTuningRoom(tuningOn) +
+           (miniOn ? miniDockRoomY() : 0.0f);
 }
 constexpr float kScreenPillCx = -0.325f;  // the "Screen N" pill, left of the row's buttons
 inline bool is_screen_row_button(int b) {
@@ -335,11 +348,6 @@ inline bool is_screen_row_button(int b) {
     const auto cb = static_cast<Btn>(b);
     return cb == Btn::ScreenAudioFollow || cb == Btn::ScreenLock || cb == Btn::ScreenNumbers ||
            cb == Btn::ScreenLayout || cb == Btn::ScreenClose;
-}
-
-inline bool is_frame_step_button(VulkanRenderer::CtrlButton button) {
-    using Btn = VulkanRenderer::CtrlButton;
-    return button == Btn::FrameBack || button == Btn::FrameForward;
 }
 
 // The free left pill (where Recenter was) is "Loop": a video's own repeat, or on a picture screen's dock
@@ -358,8 +366,6 @@ inline CtrlButtonRect get_ctrl_button_rect(int b) {
         case Btn::PlayPause:    return { 0.00f, kBarY - 0.045f, 0.076f, 0.076f}; // Hero button!
         case Btn::SeekFwd:      return { 0.130f, kBarY - 0.045f, 0.050f, 0.050f};
         case Btn::HideHud:      return { 0.26f, kBarY - 0.045f, 0.046f, 0.046f};
-        case Btn::FrameBack:    return {-0.33f, kFrameStepY, 0.030f, 0.026f};
-        case Btn::FrameForward: return { 0.33f, kFrameStepY, 0.030f, 0.026f};
 
         // Left flank pills: HUB, RECENTER, VOLUME (rows match the right flank)
         case Btn::Files:        return {-0.62f, kBarY + 0.040f, 0.185f, tok::kCtlM};
@@ -385,6 +391,18 @@ inline CtrlButtonRect get_ctrl_button_rect(int b) {
         default: return {0.0f, 0.0f, 0.0f, 0.0f};
     }
 }
+// The frame-step timecode plate (gfx/frame_step_plate.hpp) sits in the free middle under Play: below the
+// transport well (bottom 0.143 under kBarY), above the multi-screen row (top 0.204 under it) and between
+// the flank pills (inner edges at |x| 0.41).
+static_assert(frame_step_plate::kBelowBar - frame_step_plate::kHalfH > 0.143f, "plate overlaps the transport well");
+static_assert(frame_step_plate::kBelowBar + frame_step_plate::kHalfH < 0.250f - 0.046f, "plate overlaps the screen row");
+static_assert(frame_step_plate::kMaxHalfW < 0.62f - 0.210f, "plate overlaps the flank pills");
+// The divider above the multi-screen row runs through the plate's band: while the plate shows, the
+// divider is drawn in two pieces either side of it (the plate is translucent glass).
+constexpr float kScreenRowDividerBelowBar = 0.188f;
+static_assert(frame_step_plate::kBelowBar - frame_step_plate::kHalfH < kScreenRowDividerBelowBar &&
+                  frame_step_plate::kBelowBar + frame_step_plate::kHalfH > kScreenRowDividerBelowBar,
+              "the divider no longer crosses the plate: drop the split divider");
 
 // The level bar of the VOLUME pill: everything right of the speaker icon (drawing and hit test).
 // About 25 cm for 0..100 %, so the laser can set a level; the percentage shows as a tooltip.
@@ -4729,8 +4747,14 @@ void VulkanRenderer::updatePointer() {
         // Control dock buttons: the drawn shape first; a laser just beside one still takes the
         // nearest (pills by half the gap between their rows, round buttons by 1 cm), so a shaky beam
         // between two targets does not land on the plate.
+#ifdef PIXELVR_ENABLE_DEPTH3D
+        const bool miniHitTuningOn = depth3dTuningVisible_;
+#else
+        const bool miniHitTuningOn = false;
+#endif
+        const float miniHitCy = miniDockCentreY(filmstrip_.active && !filmstrip_.items.empty(), miniHitTuningOn);
         if (miniPlayer_.active && hx >= -0.73f && hx <= 0.73f &&
-            hyy >= kBarY + 0.265f && hyy <= kBarY + 0.405f) {
+            hyy >= miniHitCy - kMiniDockHalfH && hyy <= miniHitCy + kMiniDockHalfH) {
             const struct { int id; float x; } targets[] = {
                 {kMiniPlayerPrevious, 0.12f}, {kMiniPlayerPlayPause, 0.23f},
                 {kMiniPlayerNext, 0.34f}, {kMiniPlayerRestore, 0.52f}, {kMiniPlayerClose, 0.64f}};
@@ -4752,7 +4776,6 @@ void VulkanRenderer::updatePointer() {
             float bestOut = 1e9f;
             for (int b = 0; b < kBtnCount; ++b) {
                 const auto cb = static_cast<CtrlButton>(b);
-                if (is_frame_step_button(cb) && frameStepReadout_.empty()) continue;
                 if (cb == CtrlButton::AudioToggle && !audioPillEnabled()) continue;
                 if (is_screen_row_button(b) && !screenControlsVisible_) continue;
                 if (cb == CtrlButton::FormatToggle && !hudFormatEnabled_) continue;
@@ -5340,7 +5363,10 @@ void VulkanRenderer::renderLayersBefore(XrContext& xr, const XrView* views, uint
 #else
         const float tuningRoom = 0.0f;
 #endif
-        const float stackRoom = stripRoom + tuningRoom;
+        // The minimized music player sits on top of that stack (miniDockCentreY): its strip widens the
+        // window too, else it was cut away on the headset and could not be restored.
+        const float miniRoom = miniPlayer_.active ? miniDockRoomY() : 0.0f;
+        const float stackRoom = stripRoom + tuningRoom + miniRoom;
         const float bottom = kBarY - kDockHalfH - rowExtra - kMargin;
         // The return-hint pill (top edge kBarY + kDockHalfH + 0.066) widens the window only while it shows.
         const bool hintOn = !dockHintText_.empty() && (dockHintLeft_ > 0.0f || dockHintAlpha_ > 0.0f);
@@ -8860,9 +8886,15 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                   relM(tok::kBorderStrong, kDockHalfW, dockHh), kGlassRim);
         if (screenControlsVisible_) {
             // Divider above the multi-screen row + "SCREEN n" label pill (which screen is selected:
-            // the selected look, an accent tint)
-            drawUiElement(vpPanel, 0.0f, kBarY - 0.188f, kDockHalfW - 0.06f, 0.0012f,
-                          UiShape::RoundedBox, kGlassDivider, 1.0f);
+            // the selected look, an accent tint). The frame-step timecode plate (kBarY-0.147..-0.201)
+            // sits across the divider's line: then the divider is drawn later, in two pieces either side
+            // of the plate (see the plate below).
+            const bool plateOverDivider = textReady_ && frameStepDock_.active && !pictureDock_.active &&
+                                          !musicDock_.active && !frameStepDock_.timecode.empty();
+            if (!plateOverDivider) {
+                drawUiElement(vpPanel, 0.0f, kBarY - kScreenRowDividerBelowBar, kDockHalfW - 0.06f, 0.0012f,
+                              UiShape::RoundedBox, kGlassDivider, 1.0f);
+            }
             const auto labelBg = tok::accentTint(themeAccentCol, false);
             const float labelRim[4] = {themeAccentCol[0], themeAccentCol[1], themeAccentCol[2], 0.70f};
             drawBox(vpPanel, kScreenPillCx, kBarY - 0.250f, 0.125f, tok::kCtlM, labelBg.data(), tok::kRadiusPill,
@@ -8889,8 +8921,6 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
 
         for (int b = 0; b < kBtnCount; ++b) {
             const auto cb = static_cast<CtrlButton>(b);
-            const bool frameStep = is_frame_step_button(cb);
-            if (frameStep && frameStepReadout_.empty()) continue;
             if (is_screen_row_button(b) && !screenControlsVisible_) continue;
             CtrlButtonRect r = get_ctrl_button_rect(b);
             if (r.hw <= 0.0f) continue;  // a place without a button
@@ -9013,8 +9043,12 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                 drawBox(vpPanel, r.cx, r.cy, r.hw, r.hh, bg, tok::kRadiusPill, borderM, border);
                 UiShape iconShape = UiShape::RoundedBox;
                 const bool skipIcons = pictureDock_.active || musicDock_.active;
-                if (cb == CtrlButton::SeekBack) iconShape = skipIcons ? UiShape::SkipBack : UiShape::SeekBack;
-                else if (cb == CtrlButton::SeekFwd) iconShape = skipIcons ? UiShape::SkipFwd : UiShape::SeekFwd;
+                // A paused video in frame-step mode: the seek buttons step one frame (docs/FRAME_STEP.md).
+                const bool frameIcons = !skipIcons && frameStepDock_.active;
+                if (cb == CtrlButton::SeekBack)
+                    iconShape = skipIcons ? UiShape::SkipBack : frameIcons ? UiShape::FrameBack : UiShape::SeekBack;
+                else if (cb == CtrlButton::SeekFwd)
+                    iconShape = skipIcons ? UiShape::SkipFwd : frameIcons ? UiShape::FrameFwd : UiShape::SeekFwd;
                 else if (cb == CtrlButton::Stop) iconShape = UiShape::Stop;
                 else if (cb == CtrlButton::HideHud) iconShape = UiShape::HideDock;  // not Close's X
                 else if (cb == CtrlButton::ScreenAudioFollow) iconShape = UiShape::AudioFollow;
@@ -9023,13 +9057,15 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                 else if (cb == CtrlButton::ScreenNumbers) iconShape = UiShape::ScreenNumber;
                 else if (cb == CtrlButton::ScreenLayout) iconShape = UiShape::Layout;
                 else if (cb == CtrlButton::ScreenClose) iconShape = UiShape::Close;
-                else if (cb == CtrlButton::FrameBack) iconShape = UiShape::SkipBack;
-                else if (cb == CtrlButton::FrameForward) iconShape = UiShape::SkipFwd;
                 // One icon size on every round button of both rows (it grows with the button's hover).
-                const float iconK = frameStep ? 0.52f : tok::kIconL / get_ctrl_button_rect(b).hh;
-                // The seek buttons carry their step ("10") under the icon: the icon moves up a little.
+                const float iconK = tok::kIconL / get_ctrl_button_rect(b).hh;
+                // The seek buttons carry their step ("10", or "1" frame) under the icon: the icon moves up a little.
                 if ((cb == CtrlButton::SeekBack || cb == CtrlButton::SeekFwd) && !skipIcons) r.cy += 0.009f;
-                const float* iconCol = (frameStep && frameStepBusy_) ? textDisabledCol
+                // A step that has been running for a while dims its button (not every cheap step: no flicker).
+                const bool stepBusy = frameIcons && frameStepDock_.busy &&
+                                      ((cb == CtrlButton::SeekBack && frameStepDock_.busyDir < 0) ||
+                                       (cb == CtrlButton::SeekFwd && frameStepDock_.busyDir > 0));
+                const float* iconCol = stepBusy ? textDisabledCol
                                      : (cb == CtrlButton::ScreenAudioFollow && audioFollow_) ? accentTextCol
                                      : (cb == CtrlButton::ScreenAudioFollow) ? textDisabledCol
                                      : (cb == CtrlButton::ScreenLock && screensUnlocked_) ? accentTextCol
@@ -9189,6 +9225,19 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                                    : std::clamp(0.5f * measureString(scSecondary, hoverChapter) + 0.024f, 0.086f, 0.26f);
         const float bubbleHh = hoverChapter.empty() ? 0.028f : 0.046f;
         const float bubbleY = trackY + 0.034f + bubbleHh;
+        // The minimized music player (on top of the filmstrip / 3D panel stack, drawn later). A chapter's
+        // scrub bubble (two lines, top kBarY + 0.276) reaches into its band when it sits right on the
+        // dock: then the mini player steps aside while the timeline is pointed at (the laser is on the
+        // timeline, not on the mini player).
+#ifdef PIXELVR_ENABLE_DEPTH3D
+        const bool miniTuningOn = depth3dTuningVisible_;
+#else
+        const bool miniTuningOn = false;
+#endif
+        const float miniCy = miniDockCentreY(filmstrip_.active && !filmstrip_.items.empty(), miniTuningOn);
+        const bool miniUnderBubble = pointerOnTimeline_ && transportDuration_ > 0.0 &&
+                                     bubbleY + bubbleHh > miniCy - kMiniDockHalfH;
+        const bool miniShown = miniPlayer_.active && !miniUnderBubble;
 
         const float thumbX = -trackHalfW + 2.0f * trackHalfW * p;
         if (!picInfo) {
@@ -9228,7 +9277,11 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
 #else
                 const float tuningRoom = 0.0f;
 #endif
-                const float pvY = bubbleY + bubbleHh + 0.012f + pvHalfH + (stripOn ? stripRoomY() : 0.0f) + tuningRoom;
+                // ... and over the minimized music player on top of that stack (drawn later, its glass
+                // hid the preview completely); the dock's layer window already includes its room.
+                const float miniRoom = miniShown ? miniDockRoomY() : 0.0f;
+                const float pvY = bubbleY + bubbleHh + 0.012f + pvHalfH + (stripOn ? stripRoomY() : 0.0f) + tuningRoom +
+                                  miniRoom;
                 drawBox(vpPanel, pvX, pvY, pvHalfW + 0.006f, pvHalfH + 0.006f, glassControlT.data(), tok::kRadiusM,
                         tok::kBorderStrong, kGlassRim);
                 bindPipe(thumbPipeline_);
@@ -9302,7 +9355,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
 #else
                 const bool tuningOn = false;
 #endif
-                dockTipY = above ? dockOverlayY(stripOn, tuningOn) + 0.062f * rowsBelow : rT.cy + 0.075f;
+                dockTipY = above ? dockOverlayY(stripOn, tuningOn, miniPlayer_.active) + 0.062f * rowsBelow : rT.cy + 0.075f;
             }
             // The time readout is clickable: it lights up like a button under the laser.
             if (pointerOnTimeToggle_ && transportDuration_ > 0.0) {
@@ -9333,9 +9386,10 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
         // kBarY + kDockHalfH + 0.040, half-height 0.026), same style as the scrub bubble.
         const float hintHh = 0.026f;
 #ifdef PIXELVR_ENABLE_DEPTH3D
-        const float hintY = dockOverlayY(filmstrip_.active && !filmstrip_.items.empty(), depth3dTuningVisible_);
+        const float hintY = dockOverlayY(filmstrip_.active && !filmstrip_.items.empty(), depth3dTuningVisible_,
+                                         miniPlayer_.active);
 #else
-        const float hintY = dockOverlayY(filmstrip_.active && !filmstrip_.items.empty());
+        const float hintY = dockOverlayY(filmstrip_.active && !filmstrip_.items.empty(), false, miniPlayer_.active);
 #endif
         const float hintHw = dockHintText_.empty()
                                  ? 0.0f
@@ -9365,6 +9419,62 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
             }
         }
 
+        // Frame step on a paused video: the timecode plate under Play ("1:02:05.042  ·  F 89297"), in the
+        // heading font at 1.25x the dock's time, with tabular digits so held steps do not make it shimmer.
+        const bool stepPlate = frameStepDock_.active && !picDock && !musicDock_.active &&
+                               !frameStepDock_.timecode.empty();
+        std::string plateRest;  // after the timecode: the frame number, or a note
+        float plateSc = 0.0f, plateDigitW = 0.0f, plateTextW = 0.0f, plateHw = 0.0f;
+        const float plateY = kBarY - frame_step_plate::kBelowBar;
+        auto plateWidth = [&](float sc, float digitW, const std::string& str) {
+            return frame_step_plate::tabularWidth(str, digitW, [&](const std::string& run) { return measureString(sc, run); });
+        };
+        auto widestDigit = [&](float sc) {
+            float w = 0.0f;
+            for (char c = '0'; c <= '9'; ++c) w = std::max(w, measureString(sc, std::string(1, c)));
+            return w;
+        };
+        if (stepPlate && textReady_) {
+            const std::string& rest = !frameStepDock_.note.empty() ? frameStepDock_.note : frameStepDock_.frameLabel;
+            if (!rest.empty()) plateRest = "  \xC2\xB7  " + rest;
+            withHeadingFont([&] {
+                const float size = frame_step_plate::nominalTextSize(tScale);
+                plateSc = size / lineH;
+                const std::string all = frameStepDock_.timecode + plateRest;
+                plateTextW = plateWidth(plateSc, widestDigit(plateSc), all);
+                const float fitted = frame_step_plate::fittedTextSize(size, plateTextW);
+                if (fitted < size) {
+                    plateSc = fitted / lineH;
+                    plateTextW = plateWidth(plateSc, widestDigit(plateSc), all);
+                }
+                plateDigitW = widestDigit(plateSc);
+            });
+            plateHw = frame_step_plate::halfWidth(plateTextW);
+            if (screenControlsVisible_) {
+                // The multi-screen row's divider, left out above: either side of the plate, with a gap.
+                const float dividerHw = kDockHalfW - 0.06f;
+                const float inner = plateHw + 0.020f;
+                if (inner < dividerHw) {
+                    const float segHw = 0.5f * (dividerHw - inner);
+                    for (const float side : {-1.0f, 1.0f}) {
+                        drawUiElement(vpPanel, side * (inner + segHw), kBarY - kScreenRowDividerBelowBar, segHw,
+                                      0.0012f, UiShape::RoundedBox, kGlassDivider, 1.0f);
+                    }
+                }
+            }
+            const bool noted = !frameStepDock_.note.empty();
+            const float warnRim[4] = {tok::kWarning.rim[0], tok::kWarning.rim[1], tok::kWarning.rim[2], 0.85f};
+            drawBox(vpPanel, 0.0f, plateY, plateHw, frame_step_plate::kHalfH, glassControlT.data(), tok::kRadiusPill,
+                    noted ? tok::kBorderStrong : tok::kBorderRest, noted ? warnRim : kGlassRim);
+            if (frameStepDock_.busy) {  // a step that takes a while: a small pulsing dot at the right end
+                const double t = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+                const float pulse = 0.5f + 0.5f * static_cast<float>(std::sin(t * 6.0));
+                const float dotCol[4] = {themeAccentCol[0], themeAccentCol[1], themeAccentCol[2], 0.35f + 0.60f * pulse};
+                drawUiElement(vpPanel, plateHw - 0.5f * frame_step_plate::kPadX, plateY, 0.007f, 0.007f,
+                              UiShape::RoundedBox, dotCol, 1.0f);
+            }
+        }
+
         if (textReady_) {
             bindPipe(textPipeline_);
             vkCmdBindDescriptorSets(commandBuffer_, VK_PIPELINE_BIND_POINT_GRAPHICS,
@@ -9373,9 +9483,31 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
             const float pillSc = scBody;
             const float* pillDisabledCol = textDisabledCol;
 
-            if (!frameStepReadout_.empty()) {
-                drawFitCentered(0.0f, kFrameStepY, 0.50f, scSecondary, themeTextCol, frameStepReadout_);
-            }
+            if (stepPlate && plateSc > 0.0f) withHeadingFont([&] {
+                // Tabular: each digit centred in a cell of the widest digit's advance.
+                float x = -0.5f * plateTextW;
+                const float baseline = plateY - 0.35f * curFont->ascent * plateSc;
+                auto drawTabular = [&](const std::string& str, const float col[4]) {
+                    std::size_t i = 0;
+                    while (i < str.size()) {
+                        if (str[i] >= '0' && str[i] <= '9') {
+                            const std::string d(1, str[i]);
+                            drawString(x + 0.5f * (plateDigitW - measureString(plateSc, d)), baseline, plateSc, col, d);
+                            x += plateDigitW;
+                            ++i;
+                            continue;
+                        }
+                        std::size_t j = i;
+                        while (j < str.size() && !(str[j] >= '0' && str[j] <= '9')) ++j;
+                        const std::string run = str.substr(i, j - i);
+                        drawString(x, baseline, plateSc, col, run);
+                        x += measureString(plateSc, run);
+                        i = j;
+                    }
+                };
+                drawTabular(frameStepDock_.timecode, frameStepDock_.busy ? textSecondaryCol : themeTextCol);
+                drawTabular(plateRest, frameStepDock_.note.empty() ? textSecondaryCol : themeTextCol);
+            });
             if (transportDuration_ > 0.0) {
                 const std::string leftStr = format_time(transportElapsed_);
                 withHeadingFont([&] {
@@ -9491,14 +9623,15 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
             if (!picDock && !musicDock_.active) withHeadingFont([&] {
                 for (const CtrlButton sb : {CtrlButton::SeekBack, CtrlButton::SeekFwd}) {
                     const CtrlButtonRect rk = get_ctrl_button_rect(static_cast<int>(sb));
-                    drawFitCentered(rk.cx, rk.cy - 0.026f, 0.05f, scCaption, themeTextCol, "10");
+                    drawFitCentered(rk.cx, rk.cy - 0.026f, 0.05f, scCaption, themeTextCol,
+                                    frameStepDock_.active ? "1" : "10");
                 }
             });
 
-            if (miniPlayer_.active) {
-                const float cy = kBarY + 0.335f;
-                drawGlow(vpPanel, 0.0f, cy - 0.006f, 0.72f, 0.070f, 0.035f, dockShadow, 0.12f, true);
-                drawGlass(0.0f, cy, 0.72f, 0.070f, glassPanelT.data(), tok::kRadiusM,
+            if (miniShown) {
+                const float cy = miniCy;
+                drawGlow(vpPanel, 0.0f, cy - 0.006f, 0.72f, kMiniDockHalfH, 0.035f, dockShadow, 0.12f, true);
+                drawGlass(0.0f, cy, 0.72f, kMiniDockHalfH, glassPanelT.data(), tok::kRadiusM,
                           tok::kBorderRest, kGlassRim);
                 const float coverBg[4] = {themeAccentCol[0] * 0.35f, themeAccentCol[1] * 0.35f,
                                            themeAccentCol[2] * 0.35f, 0.98f};
@@ -9525,9 +9658,10 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                     vkCmdDraw(commandBuffer_, bendR > 0.0f ? 6 * kThumbBendSegments : 6, 1, 0, 0);
                     bindPipe(uiPipeline_);
                 }
-                const float miniTextScale = std::clamp(uiTextScale_, 0.85f, 1.75f);
-                drawFit(-0.54f, cy + 0.014f, 0.54f, 0.018f * miniTextScale, themeTextCol, miniPlayer_.title);
-                drawFit(-0.54f, cy - 0.020f, 0.54f, 0.014f * miniTextScale, textSecondaryCol, miniPlayer_.artist);
+                // Glyph scales per atlas pixel (as everywhere else): a height in metres passed straight
+                // in drew the title's first letter about 1.5 m tall across the whole dock.
+                drawFit(-0.54f, cy + 0.020f, 0.58f, scSecondary, themeTextCol, miniPlayer_.title);
+                drawFit(-0.54f, cy - 0.022f, 0.58f, scCaption, textSecondaryCol, miniPlayer_.artist);
                 const struct { int id; float x; UiShape shape; } controls[] = {
                     {kMiniPlayerPrevious, 0.12f, UiShape::SkipBack},
                     {kMiniPlayerPlayPause, 0.23f, miniPlayer_.paused ? UiShape::Play : UiShape::Pause},
@@ -11617,10 +11751,8 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                 vkCmdDraw(commandBuffer_, bendR > 0.0f ? 6 * kThumbBendSegments : 6, 1, 0, 0);
                 bindPipe(uiPipeline_);
             }
-            drawFit(-0.205f, cy + 0.010f, 0.54f, 0.014f * std::clamp(uiTextScale_, 0.85f, 1.75f),
-                    themeTextCol, miniPlayer_.title);
-            drawFit(-0.205f, cy - 0.015f, 0.54f, 0.011f * std::clamp(uiTextScale_, 0.85f, 1.75f),
-                    textSecondaryCol, miniPlayer_.artist);
+            drawFit(-0.205f, cy + 0.012f, 0.52f, scCaption, themeTextCol, miniPlayer_.title);
+            drawFit(-0.205f, cy - 0.016f, 0.52f, scCaption, textSecondaryCol, miniPlayer_.artist);
             const struct { float x; UiShape shape; } controls[] = {
                 {0.36f, UiShape::SkipBack}, {0.46f, miniPlayer_.paused ? UiShape::Play : UiShape::Pause},
                 {0.56f, UiShape::SkipFwd}, {0.70f, UiShape::Move}, {0.82f, UiShape::Close}};
@@ -17345,10 +17477,10 @@ std::string VulkanRenderer::dockTooltip(int button) const {
     switch (static_cast<CtrlButton>(button)) {
         case CtrlButton::Recenter:
             return loopPillOn_ ? "Stop repeating this video" : "Repeat this video until turned off";
-        case CtrlButton::SeekBack: return "Back 10 s";
-        case CtrlButton::SeekFwd: return "Forward 10 s";
-        case CtrlButton::FrameBack: return "Frame back";
-        case CtrlButton::FrameForward: return "Frame forward";
+        case CtrlButton::SeekBack:
+            return frameStepDock_.active ? "Frame back \xC2\xB7 hold to repeat" : "Back 10 s";
+        case CtrlButton::SeekFwd:
+            return frameStepDock_.active ? "Frame forward \xC2\xB7 hold to repeat" : "Forward 10 s";
         case CtrlButton::Stop: return "Stop";
         case CtrlButton::HideHud: return "Hide UI";
         // (The flank pills normally say what they do on themselves; in 2D-to-3D mode their
@@ -17379,7 +17511,6 @@ bool VulkanRenderer::dockTipAbove() const {
         return true;
     }
     if (pointerButton_ < 0 || dockTooltip(pointerButton_).empty()) return false;
-    if (is_frame_step_button(static_cast<CtrlButton>(pointerButton_))) return true;
     const CtrlButtonRect r = get_ctrl_button_rect(pointerButton_);
     return r.hw > r.hh * 1.5f;  // pills; round buttons have theirs right above themselves, inside the dock
 }

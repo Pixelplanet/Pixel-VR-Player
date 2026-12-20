@@ -29,6 +29,7 @@
 #include "app/playlist_store.hpp"
 #include "app/filmstrip.hpp"
 #include "app/folder_media.hpp"
+#include "app/frame_step_repeat.hpp"
 #include "app/picture_job.hpp"
 #include "app/picture_orientation.hpp"
 #include "app/slideshow.hpp"
@@ -590,6 +591,21 @@ private:
     // Playback D-pad hold-to-repeat: 1 up, 2 down, 3 left, 4 right, 0 none.
     int dpadRepeatDir_ = 0;
     std::chrono::steady_clock::time_point dpadNextRepeat_{};
+    // Frame step on a paused video (docs/FRAME_STEP.md): the dock's seek buttons step one frame, a hold
+    // repeats (one step pending at most). frameStepMode_: what the dock shows, set with it once a frame;
+    // a click follows what was shown. Notes ("can't step") show on the timecode plate for 2 s.
+    FrameStepRepeat frameStepRepeat_;
+    bool frameStepMode_ = false;
+    bool frameStepWasBusy_ = false;
+    std::chrono::steady_clock::time_point frameStepBusySince_{};
+    int frameStepLastStatus_ = 0;
+    int frameStepNoteSlot_ = -1;
+    std::string frameStepNote_;
+    std::chrono::steady_clock::time_point frameStepNoteUntil_{};
+    bool frameStepDockActive();
+    // Issues the latched / held steps; dockUp: the dock is shown and takes the laser.
+    void updateFrameStepHold(const XrInputState& in, std::chrono::steady_clock::time_point nowT, bool dockUp);
+    void updateFrameStepDock(std::chrono::steady_clock::time_point nowT);
 
     SettingsMenu settings_;
     PlaybackMemory playbackMemory_;  // resume position + format override per file

@@ -50,6 +50,13 @@ inline bool isPlaylistFile(const std::string& name) {
     return hasExtension(name, {".m3u", ".m3u8", ".pls"});
 }
 
+// A video of a folder's Play Folder playlist: isVideoFile without the playlist files. isVideoFile keeps
+// .m3u8 (HLS streams, the browser), but an album folder's "Album.m3u8" is a list of its own tracks: as
+// a "video" it made a music-only folder ask "Play Videos" / "Play Music" (both played the music).
+inline bool isFolderVideoFile(const std::string& name) {
+    return isVideoFile(name) && !isPlaylistFile(name);
+}
+
 // Anything the player opens: videos, pictures, and audio files (shown with cover art).
 inline bool isPlayableFile(const std::string& name) {
     return isAudioFile(name) || isPictureFile(name) || isVideoFile(name) || isPlaylistFile(name);
@@ -59,9 +66,10 @@ inline bool isPlayableFile(const std::string& name) {
 // and .webm clips join the picture slideshow; other videos join a video playlist (flat and 180 / 360 alike);
 // audio files join a music queue.
 enum class FolderPlayKind { None, Pictures, Videos, Audio };
+// A playlist file (.m3u / .m3u8 / .pls) is no group of its folder: opening it plays its list.
 inline FolderPlayKind folderPlayKind(const std::string& name) {
     if (isPictureFile(name) || isWebClipFile(name)) return FolderPlayKind::Pictures;
-    if (isVideoFile(name)) return FolderPlayKind::Videos;
+    if (isFolderVideoFile(name)) return FolderPlayKind::Videos;
     if (isAudioFile(name)) return FolderPlayKind::Audio;
     return FolderPlayKind::None;
 }

@@ -1043,6 +1043,8 @@ public:
         ChevronUp = 47,     // queue row: move up
         ChevronDown = 48,   // queue row: move down
         Minus = 49,         // queue row: remove
+        FrameBack = 50,     // frame step back (a film frame with a triangle pointing left)
+        FrameFwd = 51,      // frame step forward
         GlassPanel = 25, // rounded box with bevel + eye-dependent reflection sheen
     };
 
@@ -1071,8 +1073,6 @@ public:
         ScreenLayout,  // multi-screen row: arrange screens with a preset
         ScreenClose,   // multi-screen row: close the selected screen
         Volume,        // left pill: this screen's volume (bar = click / drag / stick, icon = mute)
-        FrameBack,
-        FrameForward,
         Count
     };
     // Multi-screen row under the dock (shown while Multiple Screens is on and a
@@ -1106,10 +1106,18 @@ public:
     void setSkipTag(const std::string& tag) { skipTag_ = tag; }
     // The selected screen is waiting for data: the dock's Play button pulses.
     void setTransportStalled(bool stalled) { transportStalled_ = stalled; }
-    void setFrameStepDock(std::string readout, bool busy) {
-        frameStepReadout_ = std::move(readout);
-        frameStepBusy_ = busy;
-    }
+    // Frame step on a paused video (docs/FRAME_STEP.md): `active` turns the seek buttons into frame
+    // back / forward and shows the timecode plate under Play. `busy`: a step has been running for a
+    // while (its button's icon dims); `note`: "can't step" for a moment (replaces the frame number).
+    struct FrameStepDockView {
+        bool active = false;
+        std::string timecode;
+        std::string frameLabel;
+        std::string note;
+        bool busy = false;
+        int busyDir = 0;
+    };
+    void setFrameStepDock(FrameStepDockView v) { frameStepDock_ = std::move(v); }
     // Hover tooltips for the three right-hand dock pills (what a click does).
     void setHudTips(const std::string& format, const std::string& audio, const std::string& screen) {
         hudTipFormat_ = format;
@@ -1839,8 +1847,7 @@ private:
     };
     std::string skipTag_ = "RB";  // the button named on the skip pill (empty: none)
     bool transportStalled_ = false;  // the selected screen waits for data (the Play button pulses)
-    std::string frameStepReadout_;
-    bool frameStepBusy_ = false;
+    FrameStepDockView frameStepDock_;
     bool pointerOnDock_ = false;     // the laser is on the dock (a button, the timeline, the plate)
     // Hover tooltips of the three right-hand dock pills (format, tracks, screen); empty = none.
     std::string hudTipFormat_, hudTipAudio_, hudTipScreen_;

@@ -95,6 +95,11 @@ FolderPlayGroups folderPlayGroups(std::vector<FolderMediaEntry> entries, int sor
 // playable gets a notice. `hasStart`: the playlist starts at a chosen video (a movie folder's card), which
 // plays without a question. Headless-tested.
 enum class FolderPlayChoice { Nothing, Pictures, Videos, Audio, AskBoth };
+// Whether the pictures are a group of their own: an album's artwork (cover.jpg, folder.jpg, disc.png ...)
+// beside its music is part of the album, never a "Play Pictures & Clips" row.
+inline bool folderPlayOffersPictures(const FolderPlayGroups& groups) {
+    return !groups.pictures.empty() && !(!groups.audio.empty() && groups.picturesAreArtworkOnly);
+}
 inline FolderPlayChoice folderPlayChoice(const FolderPlayGroups& groups, bool hasStart = false) {
     const bool hasPic = !groups.pictures.empty();
     const bool hasVid = !groups.videos.empty();
@@ -102,8 +107,9 @@ inline FolderPlayChoice folderPlayChoice(const FolderPlayGroups& groups, bool ha
     if (!hasPic && !hasVid && !hasAud) return FolderPlayChoice::Nothing;
     if (hasStart && hasVid) return FolderPlayChoice::Videos;
     // A music album folder with cover artwork (cover.jpg, folder.jpg, ...) plays music directly
-    // rather than prompting for a slideshow of the cover image.
-    const bool effectivePic = hasPic && !(hasAud && !hasVid && groups.picturesAreArtworkOnly);
+    // rather than prompting for a slideshow of the cover image (and with videos too, the question
+    // has no pictures row: folderPlayRows uses the same rule).
+    const bool effectivePic = folderPlayOffersPictures(groups);
     if ((effectivePic ? 1 : 0) + (hasVid ? 1 : 0) + (hasAud ? 1 : 0) > 1) return FolderPlayChoice::AskBoth;
     if (effectivePic) return FolderPlayChoice::Pictures;
     if (hasVid) return groups.mixedVideos() ? FolderPlayChoice::AskBoth : FolderPlayChoice::Videos;

@@ -171,6 +171,59 @@ static void testPlayFolderMusic() {
               rowsOf(folderPlayRows(vidAndMusic)) == "Play Videos|Play Music|Cancel|",
           "videos + music: asks with Play Videos and Play Music");
 
+    // An album's playlist file is no video (isVideoFile keeps .m3u8 for HLS): a music-only folder with
+    // "Album.m3u8" asked "Play Videos" / "Play Music", and both played the same tracks.
+    check(folderPlayKind("Album.m3u8") == FolderPlayKind::None && folderPlayKind("mix.m3u") == FolderPlayKind::None &&
+              folderPlayKind("radio.pls") == FolderPlayKind::None && isVideoFile("hls.m3u8") &&
+              !isFolderVideoFile("Album.m3u8") && isFolderVideoFile("vid.mp4"),
+          "playlist files: no Play Folder group of their own; .m3u8 stays a video for HLS");
+    const FolderPlayGroups albumWithPlaylist = folderPlayGroups(
+        {fme("01 a.flac"), fme("02 b.flac"), fme("Album.m3u8"), fme("Album.m3u"), fme("cover.jpg")}, 0, false);
+    check(albumWithPlaylist.videos.empty() && albumWithPlaylist.audio.size() == 2 &&
+              folderPlayChoice(albumWithPlaylist) == FolderPlayChoice::Audio,
+          "album + .m3u8 / .m3u + cover.jpg: plays music directly (no Play Videos)");
+    {
+        FolderMediaEntry movie;
+        check(!movieFolderVideo({fme("01 a.flac"), fme("Album.m3u8"), fme("cover.jpg")}, movie),
+              "album folder with one .m3u8: not a movie folder");
+    }
+    const FolderPlayGroups albumScans = folderPlayGroups(
+        {fme("01.mp3"), fme("02.mp3"), fme("cd.jpg"), fme("Disc 2.png"), fme("cover (1).jpg"), fme("inlay.jpg"),
+         fme("Booklet 03.jpg"), fme("AlbumArt_{1234-ABCD}_Large.jpg")},
+        0, false);
+    check(albumScans.picturesAreArtworkOnly && folderPlayChoice(albumScans) == FolderPlayChoice::Audio,
+          "album scans (cd, disc 2, cover (1), inlay, booklet, AlbumArt_{GUID}_Large) + music: plays music");
+    const FolderPlayGroups photoScans = folderPlayGroups(
+        {fme("scan0001.jpg"), fme("Scan 12.jpg"), fme("scan_0042.jpg"), fme("track.mp3")}, 0, false);
+    check(!photoScans.picturesAreArtworkOnly && folderPlayChoice(photoScans) == FolderPlayChoice::AskBoth,
+          "scanned photos (scan0001, Scan 12, scan_0042) + music: the slideshow stays a choice");
+    const FolderPlayGroups vidMusicCover =
+        folderPlayGroups({fme("cover.jpg"), fme("vid.mp4"), fme("track.mp3")}, 0, false);
+    check(folderPlayChoice(vidMusicCover) == FolderPlayChoice::AskBoth &&
+              rowsOf(folderPlayRows(vidMusicCover)) == "Play Videos|Play Music|Cancel|",
+          "videos + music + cover.jpg: asks Videos / Music, no row for the cover");
+    const FolderPlayGroups vidCover = folderPlayGroups({fme("cover.jpg"), fme("vid.mp4")}, 0, false);
+    check(rowsOf(folderPlayRows(vidCover)) == "Play Pictures & Clips|Play Videos|Cancel|",
+          "videos + a picture without music: the picture stays a choice");
+    const FolderPlayGroups clipAndMusic = folderPlayGroups({fme("intro.webm"), fme("track.mp3")}, 0, false);
+    check(folderPlayChoice(clipAndMusic) == FolderPlayChoice::AskBoth &&
+              rowsOf(folderPlayRows(clipAndMusic)) == "Play Pictures & Clips|Play Music|Cancel|",
+          "a clip + music: asks (a clip is never artwork)");
+    // Every row the question offers matches a group that is there, and the choice asks only with 2+ rows.
+    for (const auto& gr : {albumWithPlaylist, albumScans, photoScans, vidMusicCover, vidCover, clipAndMusic, picAndMusic,
+                           vidAndMusic, coverPhotoAndMusic, albumWithCover}) {
+        const std::vector<std::string> rows = folderPlayRows(gr);
+        bool rowsMatch = true;
+        for (const std::string& r : rows) {
+            if (r == "Play Pictures & Clips") rowsMatch = rowsMatch && !gr.pictures.empty();
+            if (r == "Play Videos" || r == "Play All Videos") rowsMatch = rowsMatch && !gr.videos.empty();
+            if (r == "Play Music") rowsMatch = rowsMatch && !gr.audio.empty();
+        }
+        const bool asks = folderPlayChoice(gr) == FolderPlayChoice::AskBoth;
+        check(rowsMatch && asks == (rows.size() > 2),
+              "Play Folder rows match the folder's groups and the question comes only with a real choice");
+    }
+
     // Share folder card Play Folder uses browser order in Name mode (matching collectFolderMedia),
     // while local folders keep natural track order.
     std::vector<FolderMediaEntry> shareTracks = {
@@ -1584,6 +1637,12 @@ struct MusicAppTest {
         check(!app.slotActive(0) && &app.screens_[App::kBackgroundMusicSlot] == music &&
                   app.renderer_.miniPlayer_.title == "First song",
               "Minimize frees the screen and publishes the same session in the mini-player");
+        app.updateMusicDock();
+        check(!app.renderer_.musicDock_.active && app.selectedScreen_ == 0,
+              "Minimize with no other screen: no music dock on the empty screen");
+#ifdef PIXELVR_HAVE_FREETYPE
+        check(app.browser_.isOpen(), "Minimize with no other screen opens the hub (its mini-player has the controls)");
+#endif
         app.pauseOnRemoval_.store(false);
         app.pauseMediaForAbsence();
         update();

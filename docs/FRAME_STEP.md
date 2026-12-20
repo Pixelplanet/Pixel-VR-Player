@@ -7,11 +7,32 @@ Frame stepping is a test-only control, not a shipped feature. Launch with
 > `PIXELVR_FRAME_STEP=0` hides them (see the marked comment in `testFrameStepEnabled()`,
 > `src/app/app.cpp`). This goes away before any release.
 
-Pause a seekable video and use **|<** or **>|** below the transport. Each press advances
-one presentation. The readout shows the time and direction, with an ellipsis
-while the request is busy. A press during a step is ignored. The controls use
-the dock's existing point-and-click input; whether they stay opt-in, and in
-what form, is not decided yet.
+Pause a seekable video and the dock's two seek buttons beside Play become
+**frame back** and **frame forward**: a film-frame icon with a triangle, and "1"
+under it instead of "10". While the video plays they are the usual 10-second seek
+buttons again. Each tap steps one presentation (an FS3D pair is one). Holding the
+trigger on the button repeats after 0.4 s, at most 10 steps a second, and the next
+step is asked for only once the previous one is shown, so a slow backward step on a
+big clip just repeats more slowly and nothing is left queued when you let go. A tap
+during a running step is kept (one at most) and runs when that step is shown. A
+failed step (at the first or last frame) stops a hold; press again to retry.
+
+While paused, a timecode plate under Play shows the position as `M:SS.mmm` (or
+`H:MM:SS.mmm`) and the estimated frame number (`F 1234`, 0-based: (position - the video's start time) x frame
+rate, so only an estimate on a variable frame rate clip; hidden when the rate is
+unknown). A step that runs longer than 0.2 s dims the timecode and its button and
+shows a pulsing dot; **can't step** or **can't resume here** replaces the frame number
+for 2 s, with an amber rim. Music (Previous / Next track), pictures and slideshow
+clips (previous / next picture), web pages and live, HLS or DASH streams keep their
+buttons unchanged. The D-pad and the thumbstick still seek by 10 / 30 seconds while
+paused. With 2D-to-3D on, a paused picture gets its own full depth map (no temporal
+smoothing), so every stepped frame is converted on its own; while holding, the depth
+may trail the picture by one inference.
+
+The press / hold controller and the timecode text are in
+`src/app/frame_step_repeat.hpp` (checked by `frame_step_repeat_test`), the plate's
+sizes in `src/gfx/frame_step_plate.hpp` (checked against the UI font at every Text
+Size by `ui_color_test`).
 
 ## Engine behavior
 
@@ -60,7 +81,11 @@ step. It also checks repeat presses, cancellation, Play from a stepped picture,
 forward steps on the playback decoder and paused audio. Use `--edges` to check
 failure at both boundaries, exact Play from the first presentation, and picture
 retention when a paused seek reaches an endpoint beyond the last timestamp.
-`--fs3d` treats each pair as one presentation.
+`--fs3d` treats each pair as one presentation. `--hold <ms>` then holds each
+direction for that long with the dock's own controller (`FrameStepRepeat`, real
+clock): it checks that every held step is the exact neighbour, that a busy engine
+refuses a second request, that nothing arrives after the hold except the step still
+running, and prints the steps per second reached.
 
 Generate fixtures outside the checkout with the FFmpeg CLI.
 
@@ -96,6 +121,9 @@ build-pool/bin/frame_step_test "$fixtures/pairs.mp4" 4.05 8 --fs3d --edges
 build-pool/bin/frame_step_test "$fixtures/long-660.mp4" 22 4 --edges
 build-pool/bin/frame_step_test "$fixtures/b-frames.ts" 2.8 4
 build-pool/bin/frame_step_test "$fixtures/repeated-pts.mkv" 2 4 --edges
+build-pool/bin/frame_step_test "$fixtures/h264-1080.mp4" 5 2 --hold 2000
+build-pool/bin/frame_step_test "$fixtures/hevc-4k.mp4" 5 2 --hold 3000
+build-pool/bin/frame_step_test "$fixtures/pairs.mp4" 3 2 --fs3d --hold 1500
 ```
 
 The Debian pool VM used four x86-64 Xeon vCPUs and FFmpeg 7.1.6. All five
@@ -112,10 +140,19 @@ The Matroska regression has 75 distinct timestamps shared by 150 decoded frames.
 
 ## Steam Frame checks
 
-With the switch enabled, try the dock in flat and 180°/360° playback. On an 8K
-Iris clip, pause, click back repeatedly, click forward, then press Play. Check that
-the image stays visible while busy, the step readout and picture agree, sound
-stays quiet until Play and resumes in sync, and repeated stepping produces no
-hardware reopen in the log. Try a paused timeline seek near the end and check
-that a frame-sequential clip keeps both eyes together. Launch once without
-`PIXELVR_FRAME_STEP=1` to verify the dock without the test controls.
+With the switch enabled, try the dock in flat and 180°/360° playback.
+
+1. Pause each test clip, hold frame forward and frame back: about 10 steps a second
+   on cheap clips, slower but steady on 8K HEVC (hardware), nothing more after
+   letting go, and no hardware reopen in the log.
+2. Double-tap during a slow 8K back step: exactly one more step.
+3. Hold back at the first frame: one **can't step**, then it stops.
+4. The plate is readable at the default Menu Distance and the largest Text Size and
+   does not touch the multi-screen row.
+5. The music dock (Previous / Next track), the picture dock (previous / next
+   picture) and a playing video (10-second seek) are unchanged.
+6. With 2D-to-3D on, step and hold: the depth catches up without blending frames.
+7. Press Play after steps: the image stays visible while busy, sound resumes in
+   sync, and a frame-sequential clip keeps both eyes together.
+8. Launch with `PIXELVR_FRAME_STEP=0`: the seek buttons always seek and there is
+   no plate.

@@ -1,0 +1,130 @@
+#pragma once
+
+// The dock's frame step while a video is paused (docs/FRAME_STEP.md): the press / hold controller of the
+// two frame buttons and the timecode readout's text. Pure (no engine, XR or renderer), so
+// tools/frame_step_repeat_test.cpp checks it with a fake clock.
+
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <string>
+
+namespace pixelvr {
+
+// One tap is one step; holding repeats after kFirstRepeat, no faster than one step per kInterval, and
+// never with more than one step pending: the next one is asked for only once the engine has shown the
+// previous one, so a costly clip (a backward step on 8K HEVC takes ~1.8 s) just steps more slowly and
+// nothing is left queued when the trigger is let go.
+class FrameStepRepeat {
+public:
+    using Clock = std::chrono::steady_clock;
+    using TP = Clock::time_point;
+    static constexpr auto kFirstRepeat = std::chrono::milliseconds(400);
+    static constexpr auto kInterval = std::chrono::milliseconds(100);  // 10 steps/s at most
+
+    // The engine as the controller sees it: Ready (idle, stepped or failed, no seek pending),
+    // Busy (a step or a paused seek is still running), Failed (the last step could not be made).
+    enum class Engine { Ready, Busy, Failed };
+
+    // A rising edge on a frame button. Latches one step (at most one: a third tap while one is still
+    // waiting adds nothing); another direction replaces the latched one.
+    void press(int dir, int slot, TP now) {
+        dir_ = dir < 0 ? -1 : 1;
+        slot_ = slot;
+        latched_ = true;
+        holding_ = true;
+        holdStart_ = now;
+        failed_ = false;
+    }
+    // Play, a screen change, the dock hidden, the mode off: nothing more is asked for.
+    void cancel() {
+        dir_ = 0;
+        latched_ = holding_ = waiting_ = false;
+        failed_ = false;
+    }
+    // Once per frame. `held`: the trigger is still held with the laser on the same button.
+    // Returns -1 / +1 when a step should be requested now, else 0.
+    int update(TP now, bool held, Engine engine) {
+        if (dir_ == 0) return 0;
+        if (!held) holding_ = false;
+        if (waiting_) {
+            if (engine == Engine::Busy) return 0;
+            waiting_ = false;
+            if (engine == Engine::Failed) {  // (e.g. back at the first frame: no retry every 100 ms)
+                cancel();
+                failed_ = true;
+                return 0;
+            }
+        }
+        if (engine == Engine::Busy) return idleCheck();
+        if (latched_) return issue(now, false);
+        if (holding_ && now - holdStart_ >= kFirstRepeat && now - lastIssue_ >= kInterval) return issue(now, true);
+        return idleCheck();
+    }
+    // The engine refused the request update() asked for: stop (and report it like a failed step).
+    void refused() {
+        cancel();
+        failed_ = true;
+    }
+    int dir() const { return dir_; }
+    int slot() const { return slot_; }
+    bool holding() const { return holding_; }
+    // The step update() asked for last came from holding the button (a repeat), not from a tap (even a
+    // tap's step that went out frames later, after a running step): only a repeat gets the light tick.
+    bool lastWasRepeat() const { return lastRepeat_; }
+    // The step asked for last ended in Failed or was refused; true once, then cleared.
+    bool takeFailed() {
+        const bool f = failed_;
+        failed_ = false;
+        return f;
+    }
+
+private:
+    int issue(TP now, bool repeat) {
+        lastRepeat_ = repeat;
+        latched_ = false;
+        waiting_ = true;
+        lastIssue_ = now;
+        return dir_;
+    }
+    int idleCheck() {
+        if (!holding_ && !latched_ && !waiting_) dir_ = 0;
+        return 0;
+    }
+
+    int dir_ = 0;
+    int slot_ = -1;
+    bool latched_ = false;
+    bool holding_ = false;
+    bool waiting_ = false;
+    bool failed_ = false;
+    bool lastRepeat_ = false;
+    TP holdStart_{};
+    TP lastIssue_{};
+};
+
+// "M:SS.mmm" under an hour, else "H:MM:SS.mmm"; rounded once to the millisecond, so 59.9996 s is
+// "1:00.000" and never "0:60.000". Negative and non-finite times show 0.
+inline std::string formatTimecode(double seconds) {
+    if (!std::isfinite(seconds) || seconds < 0.0) seconds = 0.0;
+    const long long ms = std::llround(seconds * 1000.0);
+    const long long s = ms / 1000;
+    char buf[40];
+    if (s >= 3600) {
+        std::snprintf(buf, sizeof(buf), "%lld:%02lld:%02lld.%03lld", s / 3600, (s / 60) % 60, s % 60, ms % 1000);
+    } else {
+        std::snprintf(buf, sizeof(buf), "%lld:%02lld.%03lld", s / 60, s % 60, ms % 1000);
+    }
+    return buf;
+}
+
+// The estimated frame number (0-based) at `seconds` after the video's first frame (the caller subtracts
+// the stream's start time): "F 1234". An estimate on a variable frame rate
+// clip; empty when the rate is unknown. FS3D: the rate is per eye, so a pair counts as one frame.
+inline std::string frameLabel(double seconds, double fps) {
+    if (!(fps > 0.0) || !std::isfinite(fps) || !std::isfinite(seconds)) return std::string();
+    if (seconds < 0.0) seconds = 0.0;
+    return "F " + std::to_string(std::llround(seconds * fps));
+}
+
+}  // namespace pixelvr

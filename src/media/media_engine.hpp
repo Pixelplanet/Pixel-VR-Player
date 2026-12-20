@@ -155,6 +155,9 @@ public:
     float pixelAspect() const;
     double duration() const;  // seconds; 0 if unknown
     double frameRate() const;  // source frames per second; 0 if unknown (FS3D: per eye)
+    // The video stream's first timestamp in seconds (MPEG-TS / camera .MTS often start ~1.4 s in);
+    // position() is the raw stream time, so frame numbers subtract this. 0 if unknown or audio only.
+    double videoStartTime() const;
     // Frame-sequential 3D: -1 = detect (default), 0 = never, 1 = always (needs >= 40 fps); applies at
     // the next open(). frameSequential(): the open file is paired into SBS frames.
     void setFrameSequentialMode(int mode);

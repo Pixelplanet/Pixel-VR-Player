@@ -1,4 +1,5 @@
 // Exercise the real pause / presentation APIs without OpenXR, against a separate straight decode.
+#include "app/frame_step_repeat.hpp"
 #include "media/media_engine.hpp"
 
 #include <algorithm>
@@ -144,7 +145,7 @@ void reportLatencies(const char* name, const std::vector<double>& values) {
               << median << " / " << sorted.back() << '\n';
 }
 
-bool run(const char* path, double at, int n, bool pairs, bool edges) {
+bool run(const char* path, double at, int n, bool pairs, bool edges, int holdMs) {
     std::atomic<uint64_t> audioSamples{0};
     MediaEngine media;
 #ifdef PIXELVR_HAVE_PULSE
@@ -258,6 +259,62 @@ bool run(const char* path, double at, int n, bool pairs, bool edges) {
                        "an empty paused seek did not settle on the held picture")) return false;
         }
     }
+    // A held frame button (the dock's controller, app/frame_step_repeat.hpp, on the real clock): the next
+    // step is asked for only once the last one is shown, never faster than 10 per second. Every picture
+    // must be the exact neighbour, a busy engine must refuse a second request, and nothing may arrive
+    // after the hold ends except the one step still running.
+    if (holdMs > 0) {
+        for (const int direction : {-1, 1}) {
+            media.seek(at);
+            if (!check(consumer.wait(media, true) && consumer.stamp == *anchor, "could not seek back for the hold")) {
+                return false;
+            }
+            auto at_ = anchor;
+            pixelvr::FrameStepRepeat repeat;
+            const auto t0 = Clock::now();
+            repeat.press(direction, 0, t0);
+            int shown = 0;
+            bool boundary = false;
+            const auto onFrame = [&] {
+                const bool past = direction < 0 ? at_ == reference.stamps.begin()
+                                                : std::next(at_) == reference.stamps.end();
+                if (!check(!past, "a held step went past the clip's edge")) return false;
+                at_ = direction < 0 ? std::prev(at_) : std::next(at_);
+                ++shown;
+                return check(consumer.stamp == *at_, "a held step skipped or repeated a frame");
+            };
+            while (Clock::now() - t0 < std::chrono::milliseconds(holdMs)) {
+                if (consumer.poll(media) && !onFrame()) return false;
+                const auto status = media.frameStepState().status;
+                if (status == Status::Busy && !check(!request(direction), "a busy engine accepted a held step")) {
+                    return false;
+                }
+                const auto engine = (status == Status::Busy || media.seekPending()) ? pixelvr::FrameStepRepeat::Engine::Busy
+                                  : status == Status::Failed ? pixelvr::FrameStepRepeat::Engine::Failed
+                                                             : pixelvr::FrameStepRepeat::Engine::Ready;
+                const int d = repeat.update(Clock::now(), true, engine);
+                if (d != 0 && !check(request(d), "a held step was refused while the engine was idle")) return false;
+                if (repeat.dir() == 0) {  // Failed: the clip's edge
+                    boundary = repeat.takeFailed();
+                    break;
+                }
+                std::this_thread::sleep_for(1ms);
+            }
+            const double secs = std::chrono::duration<double>(Clock::now() - t0).count();
+            // Released: only the step already running may still arrive.
+            const auto until = Clock::now() + 25s;
+            while (media.frameStepState().status == Status::Busy && Clock::now() < until) {
+                if (consumer.poll(media) && !onFrame()) return false;
+                std::this_thread::sleep_for(1ms);
+            }
+            if (consumer.poll(media) && !onFrame()) return false;
+            if (!check(held(media, consumer, 150ms), "pictures kept coming after the hold ended")) return false;
+            std::cout << "Hold " << (direction < 0 ? "back" : "forward") << ": " << shown << " steps in " << secs
+                      << " s = " << shown / secs << " steps/s" << (boundary ? " (stopped at the clip's edge)" : "")
+                      << '\n';
+            if (!check(shown / secs <= 10.5 + 1.0 / secs, "a hold stepped faster than 10 per second")) return false;
+        }
+    }
     std::cout << "PASS: " << 2 * n << " round-trip steps matched straight decode\n";
     return true;
 }
@@ -265,14 +322,19 @@ bool run(const char* path, double at, int n, bool pairs, bool edges) {
 
 int main(int argc, char** argv) {
     bool pairs = false, edges = false;
+    long holdMs = 0;
     for (int i = 4; i < argc; ++i) {
         const std::string_view flag(argv[i]);
         if (flag == "--fs3d") pairs = true;
         else if (flag == "--edges") edges = true;
-        else argc = 0;
+        else if (flag == "--hold" && i + 1 < argc) {
+            char* e = nullptr;
+            holdMs = std::strtol(argv[++i], &e, 10);
+            if (e == argv[i] || *e != '\0' || holdMs < 1 || holdMs > 600000) argc = 0;
+        } else argc = 0;
     }
     if (argc < 4) {
-        std::cerr << "usage: frame_step_test <video> <pause-seconds> <steps> [--fs3d] [--edges]\n";
+        std::cerr << "usage: frame_step_test <video> <pause-seconds> <steps> [--fs3d] [--edges] [--hold <ms>]\n";
         return 2;
     }
     char* end = nullptr;
@@ -280,5 +342,5 @@ int main(int argc, char** argv) {
     if (end == argv[2] || *end != '\0' || !std::isfinite(seconds) || seconds < 0.0) return 2;
     const long steps = std::strtol(argv[3], &end, 10);
     if (end == argv[3] || *end != '\0' || steps < 1 || steps > 10000) return 2;
-    return run(argv[1], seconds, static_cast<int>(steps), pairs, edges) ? 0 : 1;
+    return run(argv[1], seconds, static_cast<int>(steps), pairs, edges, static_cast<int>(holdMs)) ? 0 : 1;
 }

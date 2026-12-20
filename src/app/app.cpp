@@ -2920,7 +2920,17 @@ bool App::minimizeMusic() {
     renderer_.setScreenTitle(oldSlot, std::string(), 0.0f);
     renderer_.releaseVideoFrame(oldSlot);
     renderer_.clearVideo(oldSlot);
-    selectScreen(0);
+    // The dock follows the selected screen: select one that still plays, so the dock shows its controls
+    // with the mini-player above it. With no screen left the dock would be an empty video dock (2D Flat,
+    // Tracks, +-10 s for nothing): open the hub, which shows the mini-player (as Stop does).
+    int next = -1;
+    for (int i = 0; i < VulkanRenderer::kMaxVideoSlots && next < 0; ++i) {
+        if (slotActive(i)) next = i;
+    }
+    selectScreen(next >= 0 ? next : 0);
+#ifdef PIXELVR_HAVE_FREETYPE
+    if (next < 0 && !browser_.isOpen()) browser_.open();  // (as Stop does)
+#endif
     updateBackgroundMusicPolicy();
     return true;
 #else
@@ -5282,6 +5292,7 @@ void App::curTogglePause() {
         return;
     }
 #ifdef PIXELVR_HAVE_MEDIA
+    frameStepRepeat_.cancel();  // Play ends a held frame step (and the buttons seek again)
     std::lock_guard<std::mutex> lock(screenPlaybackMutex_);
     if (cur().musicScreen) {
         cur().musicPausedForHeadset = false;
@@ -5342,6 +5353,88 @@ void App::curSeekRelative(double d) {
     cur().engine.seekRelative(d);
 #endif
 }
+
+#ifdef PIXELVR_HAVE_MEDIA
+// Frame-step mode (docs/FRAME_STEP.md): a paused, seekable video file on the selected screen. Never music
+// (Previous / Next track), a picture or slideshow clip (previous / next picture), a web page, or a live /
+// HLS / DASH stream (the engine's step support needs a seekable file with a video stream).
+bool App::frameStepDockActive() {
+    if (!testFrameStepEnabled()) return false;
+    ScreenState& sc = cur();
+    if (!sc.open || sc.opening || sc.web || sc.picture || sc.musicScreen || isMusicScreen(selectedScreen_) ||
+        sc.engine.audioOnly()) {
+        return false;
+    }
+    return sc.engine.frameStepState().available;
+}
+
+// The frame buttons' press / hold: one step per tap, a hold repeats after 0.4 s at up to 10 steps/s, and
+// the next step is asked for only once the previous one is shown (a slow backward step on a big clip
+// just repeats more slowly; nothing queues up).
+void App::updateFrameStepHold(const XrInputState& in, std::chrono::steady_clock::time_point nowT, bool dockUp) {
+    if (frameStepRepeat_.dir() == 0) return;
+    if (!dockUp || frameStepRepeat_.slot() != selectedScreen_ || !frameStepDockActive()) {
+        frameStepRepeat_.cancel();
+        return;
+    }
+    MediaEngine& engine = cur().engine;
+    using Status = MediaEngine::FrameStepStatus;
+    const auto st = engine.frameStepState();
+    const FrameStepRepeat::Engine es =
+        (st.status == Status::Busy || engine.seekPending()) ? FrameStepRepeat::Engine::Busy
+        : (st.status == Status::Failed || st.status == Status::ResumeFailed) ? FrameStepRepeat::Engine::Failed
+                                                                             : FrameStepRepeat::Engine::Ready;
+    const int want = static_cast<int>(frameStepRepeat_.dir() < 0 ? VulkanRenderer::CtrlButton::SeekBack
+                                                                 : VulkanRenderer::CtrlButton::SeekFwd);
+    const bool held = in.selectHeld && renderer_.pointerButton() == want;
+    const int d = frameStepRepeat_.update(nowT, held, es);
+    if (d == 0) return;
+    if (!(d < 0 ? engine.stepBackward() : engine.stepForward())) {
+        frameStepRepeat_.refused();  // (the frame step is not possible here: the plate says so)
+        return;
+    }
+    if (frameStepRepeat_.lastWasRepeat()) {  // a held repeat: a light tick and the button dips, like a held key
+        xr_.triggerHaptic(renderer_.pointerHand() == 0 ? 0 : 1, 0.006f, 0.0f, 0.25f);
+        renderer_.notifyPress();
+    }
+}
+
+// The dock's frame-step look, once a frame: the seek buttons as frame buttons and the timecode plate.
+void App::updateFrameStepDock(std::chrono::steady_clock::time_point nowT) {
+    using namespace std::chrono_literals;
+    using Status = MediaEngine::FrameStepStatus;
+    VulkanRenderer::FrameStepDockView view;
+    frameStepMode_ = frameStepDockActive();
+    if (frameStepMode_) {
+        const auto st = cur().engine.frameStepState();
+        const int status = static_cast<int>(st.status);
+        const bool busy = st.status == Status::Busy;
+        if (busy && !frameStepWasBusy_) frameStepBusySince_ = nowT;
+        frameStepWasBusy_ = busy;
+        const bool failed = st.status == Status::Failed || st.status == Status::ResumeFailed;
+        const bool refused = frameStepRepeat_.takeFailed();
+        if (frameStepNoteSlot_ != selectedScreen_) {  // another screen: its old result is no news
+            frameStepNoteSlot_ = selectedScreen_;
+            frameStepNote_.clear();
+        } else if ((failed && status != frameStepLastStatus_) || refused) {
+            frameStepNote_ = st.status == Status::ResumeFailed ? "can't resume here" : "can't step";
+            frameStepNoteUntil_ = nowT + 2s;
+        }
+        frameStepLastStatus_ = status;
+        view.active = true;
+        view.timecode = formatTimecode(st.position);
+        // (Counted from the video's first frame: position is the raw stream time, which on MPEG-TS
+        // and some MKV / MP4 starts well after 0.)
+        view.frameLabel = frameLabel(st.position - cur().engine.videoStartTime(), cur().engine.frameRate());
+        if (!frameStepNote_.empty() && nowT < frameStepNoteUntil_) view.note = frameStepNote_;
+        view.busy = busy && nowT - frameStepBusySince_ >= 200ms;  // (cheap steps do not flicker)
+        view.busyDir = st.direction;
+    } else {
+        frameStepWasBusy_ = false;
+    }
+    renderer_.setFrameStepDock(std::move(view));
+}
+#endif
 
 // ---------------------------------------------------------------------------
 // Multi-screen helpers
@@ -5482,7 +5575,10 @@ void App::applyAudioFollow() {
 
 void App::selectScreen(int slot) {
     if (slot < 0 || slot >= VulkanRenderer::kMaxVideoSlots) slot = 0;
-    if (slot != selectedScreen_) renderer_.clearScrubPreview();
+    if (slot != selectedScreen_) {
+        renderer_.clearScrubPreview();
+        frameStepRepeat_.cancel();
+    }
     selectedScreen_ = slot;
     applyAudioFollow();
     ScreenState& sc = cur();
@@ -11388,7 +11484,12 @@ int App::run() {
             if (in.select && backgroundRestoreSlot_ >= 0 &&
                 miniButton >= VulkanRenderer::kMiniPlayerPrevious && miniButton <= VulkanRenderer::kMiniPlayerClose) {
                 if (miniButton == VulkanRenderer::kMiniPlayerRestore) {
+#ifdef PIXELVR_HAVE_FREETYPE
+                    // From the hub's mini-player: the hub steps aside for the music view it brought back.
+                    if (restoreBackgroundMusic() && browser_.isOpen()) browser_.setOpen(false);
+#else
                     restoreBackgroundMusic();
+#endif
                 } else if (miniButton == VulkanRenderer::kMiniPlayerClose) {
                     stopBackgroundMusic();
                 } else if (miniButton == VulkanRenderer::kMiniPlayerPlayPause) {
@@ -11447,12 +11548,12 @@ int App::run() {
                     else if ((cur().open || cur().musicNetworkPaused) &&
                              cb == VulkanRenderer::CtrlButton::PlayPause) {
                         curTogglePause();
-                    } else if (cb == VulkanRenderer::CtrlButton::FrameBack ||
-                               cb == VulkanRenderer::CtrlButton::FrameForward) {
-                        if (testFrameStepEnabled() && cur().open && !cur().opening && !cur().web && !cur().picture) {
-                            if (cb == VulkanRenderer::CtrlButton::FrameBack) cur().engine.stepBackward();
-                            else cur().engine.stepForward();
-                        }
+                    } else if (frameStepMode_ && (cb == VulkanRenderer::CtrlButton::SeekBack ||
+                                                  cb == VulkanRenderer::CtrlButton::SeekFwd)) {
+                        // Paused video: the seek buttons step one frame (issued by updateFrameStepHold below,
+                        // which also repeats while the trigger stays held).
+                        frameStepRepeat_.press(cb == VulkanRenderer::CtrlButton::SeekBack ? -1 : 1, selectedScreen_,
+                                               nowT);
                     } else if (isMusicScreen(selectedScreen_) &&
                                cb == VulkanRenderer::CtrlButton::SeekBack) {
                         musicPrevious(selectedScreen_);
@@ -11608,6 +11709,9 @@ int App::run() {
                 }
 #endif
             }
+#ifdef PIXELVR_HAVE_MEDIA
+            updateFrameStepHold(in, nowT, barOk && renderer_.controlBarVisible() && !wasHudDismissed);
+#endif
 #ifdef PIXELVR_ENABLE_DEPTH3D
             // Continue or finish an active 3D tuning slider drag (saves once on release).
             if (depth3dTuningDragSlider_ >= 0) {
@@ -12129,24 +12233,7 @@ int App::run() {
             }
 
 #ifdef PIXELVR_HAVE_MEDIA
-            if (testFrameStepEnabled()) {
-                std::string readout;
-                bool busy = false;
-                if (cur().open && !cur().opening && !cur().web && !cur().picture) {
-                    const auto step = cur().engine.frameStepState();
-                    if (step.available) {
-                        busy = step.status == MediaEngine::FrameStepStatus::Busy;
-                        const char* suffix = busy ? " ..." :
-                            step.status == MediaEngine::FrameStepStatus::ResumeFailed ? " - can't resume" :
-                            step.status == MediaEngine::FrameStepStatus::Failed ? " - can't step" : "";
-                        const char* direction = step.direction < 0 ? " (-1)" : step.direction > 0 ? " (+1)" : "";
-                        char label[80];
-                        std::snprintf(label, sizeof(label), "frame step: %.3f s%s%s", step.position, direction, suffix);
-                        readout = label;
-                    }
-                }
-                renderer_.setFrameStepDock(std::move(readout), busy);
-            }
+            updateFrameStepDock(nowT);
             if (settings_.showStats()) {
                 updateStats();
             }

@@ -76,12 +76,22 @@ bool isAlbumArtworkName(const std::string& name) {
     for (std::size_t i = 0; i < dot; ++i) {
         stem += static_cast<char>(std::tolower(static_cast<unsigned char>(name[i])));
     }
+    // "cover (1)", "cover 2", "cover-1", "front_2": a copy's number after the stem is still the stem.
+    while (!stem.empty() && (std::isdigit(static_cast<unsigned char>(stem.back())) || stem.back() == ' ' ||
+                             stem.back() == '(' || stem.back() == ')' || stem.back() == '-' || stem.back() == '_')) {
+        stem.pop_back();
+    }
     static const char* const kArtworkStems[] = {
         "cover", "folder", "front", "back", "album", "artwork", "albumart", "albumartsmall", "thumb",
+        "cd", "disc", "disk", "inlay", "inside", "booklet", "insert", "tray",
     };
+    // (Never "scan": "scan0001.jpg", "Scan 12.jpg" are a folder of scanned photos far more often than an
+    // album's artwork, and as artwork their slideshow could not be played with Play Folder any more.)
     for (const char* s : kArtworkStems) {
         if (stem == s) return true;
     }
+    // Windows Media Player's "AlbumArt_{GUID}_Large.jpg" / "_Small.jpg", "booklet 01.jpg" ... "booklet-12.jpg".
+    if (stem.rfind("albumart_", 0) == 0 || stem.rfind("booklet", 0) == 0) return true;
     return false;
 }
 
@@ -119,7 +129,7 @@ FolderPlayGroups folderPlayGroups(std::vector<FolderMediaEntry> entries, int sor
         if (isPictureFile(e.name) || isWebClipFile(e.name)) {
             if (!isAlbumArtworkName(e.name)) allPicsArtwork = false;
             out.pictures.push_back(std::move(e.path));
-        } else if (isVideoFile(e.name)) {  // (flat and 180 / 360 alike: one playlist)
+        } else if (isFolderVideoFile(e.name)) {  // (flat and 180 / 360 alike: one playlist; never a .m3u8)
             out.videoVr.push_back(vrNameIsImmersive(e.name) ? 1 : 0);
             out.videos.push_back(std::move(e.path));
         } else if (isAudioFile(e.name)) {
@@ -141,7 +151,7 @@ FolderPlayGroups folderPlayGroups(std::vector<FolderMediaEntry> entries, int sor
 
 std::vector<std::string> folderPlayRows(const FolderPlayGroups& groups) {
     std::vector<std::string> rows;
-    if (!groups.pictures.empty()) rows.emplace_back("Play Pictures & Clips");
+    if (folderPlayOffersPictures(groups)) rows.emplace_back("Play Pictures & Clips");
     if (groups.mixedVideos()) {
         rows.emplace_back("Play All Videos");
         rows.emplace_back("Only Flat Videos");
@@ -251,7 +261,7 @@ bool movieFolderVideo(const std::vector<FolderMediaEntry>& files, FolderMediaEnt
             continue;
         }
         if (isWebClipFile(e.name)) return false;  // a .webm is a slideshow clip: an ordinary folder
-        if (isVideoFile(e.name)) {  // (a 180 / 360 one too: the playlist switches to immersive for it)
+        if (isFolderVideoFile(e.name)) {  // (a 180 / 360 one too; an album's .m3u8 is no movie)
             if (++videos > 1) return false;
             found = &e;
         } else if (isPictureFile(e.name)) {
@@ -361,13 +371,13 @@ namespace {
 
 // A card's video: a .webm is a slideshow clip (the pictures' group), never a video of the playlist.
 bool isCardVideo(const std::string& name) {
-    return isVideoFile(name) && !isWebClipFile(name);
+    return isFolderVideoFile(name) && !isWebClipFile(name);
 }
 
 void keepRowsForPlaylist(const std::vector<FolderMediaEntry>& in, bool cardOnly, std::vector<FolderMediaEntry>& out) {
     for (const FolderMediaEntry& r : in) {
         if (r.dir) out.push_back(r);
-        else if (cardOnly ? isCardVideo(r.name) : isVideoFile(r.name)) out.push_back(r);
+        else if (cardOnly ? isCardVideo(r.name) : isFolderVideoFile(r.name)) out.push_back(r);
     }
 }
 
@@ -548,7 +558,7 @@ bool matchesFolderMediaKind(FolderMediaKind kind, const std::string& name) {
         case FolderMediaKind::Pictures: return isPictureFile(name);
         case FolderMediaKind::PicturesAndClips: return isPictureFile(name) || isWebClipFile(name);
         case FolderMediaKind::Audio: return isAudioFile(name);
-        case FolderMediaKind::Videos: return isVideoFile(name);
+        case FolderMediaKind::Videos: return isFolderVideoFile(name);
     }
     return false;
 }
