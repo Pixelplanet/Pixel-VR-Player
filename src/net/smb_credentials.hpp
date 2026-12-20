@@ -147,10 +147,6 @@ public:
     // there opens the whole server). Holds for the vault shares known since the player started,
     // also after locking. Thread-safe, no file access, cheap for local paths.
     static bool isVaultShareUri(const std::string& uri);
-    // `uri` is an SMB server's own address (smb://host, no share) and that server holds a vault share
-    // known since the player started (also one that covers only a single share). The Network list
-    // hides such a server row while the vault is locked (owner 2026-12-20). Thread-safe, no file access.
-    static bool isVaultServerUri(const std::string& uri);
     // `text` with every address in a vault share replaced by "(private)" (to the closing quote when
     // the address is quoted, else to the end of the text). Used as the log filter.
     static std::string redactForLog(std::string_view text);

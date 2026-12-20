@@ -88,9 +88,6 @@ public:
         std::vector<std::string> previewMembers;
         bool playlistLink = false;
         bool playlistUnavailable = false;
-        // A discovered server row (smb://<address>): its other names (advertised name, host name), so a
-        // server holding a vault share is hidden while the vault is locked whichever name the share used.
-        std::vector<std::string> serverAliases;
     };
     // Listing order within folders and files: 0 = name, 1 = newest first,
     // 2 = largest first; reversed gives Z-A, oldest first, smallest first.
