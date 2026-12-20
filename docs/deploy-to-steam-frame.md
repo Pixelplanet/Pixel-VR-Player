@@ -244,7 +244,8 @@ Projection and stereo layout are auto-detected from the **filename**:
 Example: `nature_360_tb.mp4` → 360° top/bottom stereo.
 
 Requirements:
-- **H.264, HEVC, VP9 or AV1**, even width/height (4:2:0), on the hardware decoder.
+- **H.264, HEVC, VP9 or AV1**, even width/height (4:2:0), on the hardware decoder
+  (VP9 up to 1080p excepted: decoded on the CPU by default, see below).
   AV1 (8- and 10-bit) and 10-bit HEVC Main10 need the bundled FFmpeg (zero-copy,
   10-bit as P010 + UBWC); without it AV1 is decoded by dav1d. 4:4:4, 4:2:2, 12-bit,
   H.264 High 10 and 10-bit VP9 are decoded on the CPU. If the hardware session does

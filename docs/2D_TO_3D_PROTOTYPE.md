@@ -142,13 +142,13 @@ tools/depth3d/prepare_zipdepth_model.sh "$HOME/.local/share/pixelvr/depth3d"
 
 ## Build and test on the Steam Frame headset
 
-Build natively on SteamOS in `~/pvr-d1` (model already in
-`~/.local/share/pixelvr/depth3d/`):
+Build natively on SteamOS in your source checkout (model already in
+`~/.local/share/pixelvr/depth3d/`), on the branch that carries the 2D-to-3D work:
 
 ```sh
-cd ~/pvr-d1
+cd ~/Pixel-VR-Player
 git fetch origin
-git checkout agent/j-20261215-144756-5d4a
+git checkout <branch-with-the-2D-to-3D-work>
 git pull --ff-only
 tools/build.sh -DPIXELVR_ENABLE_DEPTH3D=ON -DPIXELVR_BUILD_TOOLS=ON
 ```
