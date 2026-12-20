@@ -122,9 +122,10 @@ LyricsData parseLrc(const std::string& text) {
         pos = nl == std::string::npos ? norm.size() : nl + 1;
         std::string line = raw;
 
-        // Collect the stamps at the start of the line.
+        // Collect the stamps at the start of the line (after any indent: hand-edited files).
         std::vector<double> stamps;
         std::size_t p = 0;
+        while (p < line.size() && (line[p] == ' ' || line[p] == '\t')) ++p;
         while (p < line.size() && line[p] == '[') {
             const std::size_t close = line.find(']', p);
             if (close == std::string::npos) break;
@@ -174,7 +175,8 @@ LyricsData lyricsFromText(const std::string& text) {
     // LRC when a timestamp bracket appears at a line start.
     std::size_t pos = 0;
     while (pos < t.size()) {
-        if (t[pos] == '[') {
+        while (pos < t.size() && (t[pos] == ' ' || t[pos] == '\t')) ++pos;  // (an indented line)
+        if (pos < t.size() && t[pos] == '[') {
             std::size_t sp = pos;
             double sec = 0.0;
             if (parseStamp(t, sp, sec)) return parseLrc(t);

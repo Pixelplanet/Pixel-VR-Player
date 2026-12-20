@@ -8422,11 +8422,21 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                                       ml.rowsTop - 0.5f * trackH, 0.005f, 0.5f * trackH, mv.first,
                                       ml.visibleRows, mv.count);
                         } else if (mv.lyricsAvailable && !mv.lyricsSynced && mv.lyricCount > 0) {
-                            // Plain lyrics scroll like the queue (MU1 stage 6).
-                            const float trackH = static_cast<float>(std::max(1, static_cast<int>(mv.lyricRows.size()))) * ml.rowH;
-                            drawScrollbar(mvpUi, ml.panelCx + ml.panelHw - 0.022f,
-                                          ml.rowsTop - 0.5f * trackH, 0.005f, 0.5f * trackH, mv.lyricFirst,
-                                          static_cast<int>(mv.lyricRows.size()), mv.lyricCount);
+                            // Plain lyrics scroll like the queue (MU1 stage 6). The track covers the
+                            // lyric area only (areaTop..areaBot of the lyric text below) and `visible`
+                            // is the number of lines that fit there (lineH as below: lyricSc * lh *
+                            // 1.45, where lyricSc * lh is this height), not the sent window.
+                            const float lyrAreaTop = ml.rowsTop;
+                            const float lyrAreaBot = ml.panelCy - ml.panelHh + 0.04f;
+                            const float lyrLineH = std::max(ml.headerInfoH * 1.15f, 0.95f * ml.effectiveBodyH) * 1.45f;
+                            const float trackH = std::max(0.0f, lyrAreaTop - lyrAreaBot);
+                            const int fitLines =
+                                std::max(1, static_cast<int>(std::floor(trackH / std::max(lyrLineH, 0.001f))));
+                            if (trackH > 0.0f) {
+                                drawScrollbar(mvpUi, ml.panelCx + ml.panelHw - 0.022f,
+                                              lyrAreaTop - 0.5f * trackH, 0.005f, 0.5f * trackH, mv.lyricFirst,
+                                              fitLines, mv.lyricCount);
+                            }
                         }
                     }
                     // Adaptive text, scaled to keep >= kMusicMinBodyAngleDeg * uiTextScale.
@@ -8441,10 +8451,18 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                     const float queueInfoRight = (linked ? ml.saveLeft() : ml.saveNewLeft()) - 0.035f;
                     const std::string queueInfo = mv.playlistEdited ? "Edited  ·  " + mv.queueInfo : mv.queueInfo;
                     const float headerScale = ml.headerInfoH / lh;
-                    const float queueInfoMax = std::max(0.20f, queueInfoRight - queueHeaderLeft - 0.36f);
+                    // The header text runs from the tabs to the Save buttons (the layout keeps at least
+                    // MusicViewLayout::kHeaderTextMinW for it). The playlist title keeps 0.36 of it, or
+                    // 60 % when it is narrow; the queue info gets the rest and is left out when that
+                    // is too little to read (never drawn over the tabs).
+                    const float headerSpan = std::max(0.0f, queueInfoRight - queueHeaderLeft);
+                    float queueInfoMax = headerSpan - std::min(0.36f, 0.60f * headerSpan);
+                    if (queueInfoMax < 0.15f) queueInfoMax = 0.0f;
                     const float editedWidth = mv.playlistEdited ? measureString(headerScale, "Edited...") : 0.0f;
-                    const float queueInfoScale = headerScale * (editedWidth > queueInfoMax ? queueInfoMax / editedWidth : 1.0f);
-                    const float queueInfoWidth = std::min(queueInfoMax, measureString(queueInfoScale, queueInfo));
+                    const float queueInfoScale =
+                        headerScale * (queueInfoMax > 0.0f && editedWidth > queueInfoMax ? queueInfoMax / editedWidth : 1.0f);
+                    const float queueInfoWidth =
+                        queueInfoMax > 0.0f ? std::min(queueInfoMax, measureString(queueInfoScale, queueInfo)) : 0.0f;
                     bool drewWrappedTitle = false;
                     withHeadingFont([&] {
                         const float titleSc = ml.infoTitleH / lh;
@@ -8481,11 +8499,17 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                         }
                         if (ml.showQueuePanel) {
                             // MU1 stage 6: the Queue / Lyrics tab labels.
+                            // Shrunk to fit (the layout narrows the tabs at large Text Sizes so the
+                            // header text keeps its room), never cut; 0.92 = drawFit's margin.
                             const float tabLabelSc = ml.headerInfoH / lh;
-                            drawFitCentered(ml.tabQueueCx, ml.tabY, ml.tabW - 0.03f, tabLabelSc,
-                                            mv.lyricsTab ? dim : themeTextCol, "Queue");
-                            drawFitCentered(ml.tabLyricsCx, ml.tabY, ml.tabW - 0.03f, tabLabelSc,
-                                            mv.lyricsTab ? themeTextCol : dim, "Lyrics");
+                            auto drawTabLabel = [&](float cx, const float* col, const std::string& label) {
+                                const float available = ml.tabW - 0.03f;
+                                const float measured = measureString(tabLabelSc, label);
+                                const float sc = tabLabelSc * std::min(1.0f, 0.92f * available / std::max(0.01f, measured));
+                                drawFitCentered(cx, ml.tabY, available, sc, col, label);
+                            };
+                            drawTabLabel(ml.tabQueueCx, mv.lyricsTab ? dim : themeTextCol, "Queue");
+                            drawTabLabel(ml.tabLyricsCx, mv.lyricsTab ? themeTextCol : dim, "Lyrics");
                             if (!mv.lyricsTab) {
                             const float titleWidth = queueInfoRight - queueInfoWidth - queueHeaderLeft - 0.04f;
                             drawFit(queueHeaderLeft, ml.headerY, titleWidth, ml.headerTitleH / lh,
@@ -8518,9 +8542,14 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                     }
                     // MU1 stage 6: the format line, shrunk to fit (measured) rather than cut.
                     if (ml.showFormat && !mv.formatLine.empty()) {
+                        // 0.92: drawFit's margin (as drawSaveLabel), then re-measured at the final scale
+                        // (rounding, or another face at a smaller scale) so it is never cut to "...".
                         float fsc = ml.infoFormatH / lh;
-                        const float measured = measureString(fsc, mv.formatLine);
-                        if (measured > ml.infoMaxW && measured > 0.0f) fsc *= ml.infoMaxW / measured;
+                        for (int pass = 0; pass < 2; ++pass) {
+                            const float measured = measureString(fsc, mv.formatLine);
+                            if (measured <= ml.infoMaxW || measured <= 0.0f) break;
+                            fsc *= 0.92f * ml.infoMaxW / measured;
+                        }
                         if (ml.infoCentered) {
                             drawFitCentered(ml.infoCx, ml.infoFormatY, ml.infoMaxW, fsc, dim, mv.formatLine);
                         } else {
@@ -8528,8 +8557,10 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                         }
                     }
                     if (ml.showQueuePanel && !mv.lyricsTab) {
-                        drawFit(queueInfoRight - queueInfoWidth, ml.headerY, queueInfoMax, queueInfoScale,
-                                mv.playlistEdited ? accentTextCol : dim, queueInfo);
+                        if (queueInfoMax > 0.0f) {
+                            drawFit(queueInfoRight - queueInfoWidth, ml.headerY, queueInfoMax, queueInfoScale,
+                                    mv.playlistEdited ? accentTextCol : dim, queueInfo);
+                        }
                         for (int i = 0; i < rows; ++i) {
                             float rcx = 0.0f, rcy = 0.0f, rhw = 0.0f, rhh = 0.0f;
                             if (!ml.rowRect(i, rcx, rcy, rhw, rhh)) continue;
@@ -8568,8 +8599,16 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                         // block. Long lines are word-wrapped to the panel width.
                         const char* lyricStatus = !mv.lyricsAvailable ? "No lyrics"
                                                  : mv.lyricsSynced ? "Synced lyrics" : "Plain lyrics";
-                        drawFit(queueInfoRight - measureString(headerScale, lyricStatus), ml.headerY,
-                                queueInfoMax, headerScale, dim, lyricStatus);
+                        // Right-aligned to the panel edge (the Save buttons are hidden on this tab),
+                        // shrunk to fit and never starting left of the header text's start.
+                        const float statusRight = ml.saveRight();
+                        const float statusMax = std::max(0.0f, statusRight - queueHeaderLeft);
+                        const float statusMeasured = measureString(headerScale, lyricStatus);
+                        const float statusSc =
+                            headerScale * std::min(1.0f, 0.92f * statusMax / std::max(0.01f, statusMeasured));
+                        const float statusX =
+                            std::max(queueHeaderLeft, statusRight - measureString(statusSc, lyricStatus));
+                        drawFit(statusX, ml.headerY, statusMax, statusSc, dim, lyricStatus);
                         const float areaTop = ml.rowsTop;
                         const float areaBot = ml.panelCy - ml.panelHh + 0.04f;
                         const float maxW = 2.0f * (ml.panelHw - 0.08f);
@@ -8649,7 +8688,9 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                             }
                             for (int v = 0; v < static_cast<int>(visual.size()); ++v) {
                                 const float top = startY - static_cast<float>(v) * lineH;
-                                if (top - lineH > areaTop || top < areaBot) continue;  // clipped out
+                                // Only lines wholly inside the area: a part-visible line would run up
+                                // into the tabs or down past the panel rim.
+                                if (top > areaTop + 1e-4f || top - lineH < areaBot - 1e-4f) continue;
                                 const bool activeLine = visual[static_cast<std::size_t>(v)].first == mv.lyricActive;
                                 drawFit(leftX, top - 0.5f * lineH, maxW, lyricSc,
                                         activeLine ? accentTextCol : (mv.lyricsSynced ? dim : themeTextCol),

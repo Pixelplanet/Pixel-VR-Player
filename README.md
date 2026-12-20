@@ -302,6 +302,14 @@ shuffle — remembered across sessions) and controller (bumpers tap for previous
 brings the dock back). Opening a single track plays that track; **Play Folder** (Options menu on a
 track or folder card) queues the whole folder. The **Music** quick location in Files opens `~/Music`.
 
+**Now Playing** shows a format line under the title, artist and album (codec, bit depth / sample
+rate for lossless or bitrate for lossy, channels). A track without embedded art uses a `cover.jpg`,
+`folder.jpg`, `front.jpg`, `cover.png` or `album.jpg` from its folder; on SFTP and WebDAV shares
+that folder cover loads once the share is idle. Lyrics come from the track's tags or a `.lrc` file
+with the same name next to it, in a **Lyrics** tab next to the **Queue** in the queue panel: synced
+lyrics highlight the current line and keep it centred, and the stick scrolls back or ahead while
+pointing at the panel. Not for vault tracks.
+
 Tracks of a queue play **gaplessly**: the next track opens in the background during the last 15 s
 of the current one and starts on the exact sample after it (local files and SMB, SFTP and WebDAV
 shares; FLAC, WAV, MP3, Opus, Vorbis and M4A). Vault tracks, web streams, videos in the queue and
@@ -552,11 +560,9 @@ Requirements and tips:
   converts videos at full size. Power Saving (both off) is the default.
 
 **Developer note — frame stepping (test-only, not a shipped feature):** a frame-back /
-frame-forward control for paused video exists behind the `PIXELVR_FRAME_STEP` environment
-variable (`=0` hides the test dock buttons). Development builds currently show them by default
-because of the temporary local test commit `48ec394` (marked "revert before release") — revert
-this note together with that commit. The feature is unfinished and its controls are not decided
-yet. See [docs/FRAME_STEP.md](docs/FRAME_STEP.md).
+frame-forward control for paused video exists for testing. Launch with `PIXELVR_FRAME_STEP=1`
+to show its dock buttons; they are hidden otherwise. The feature is unfinished and its controls
+are not decided yet. See [docs/FRAME_STEP.md](docs/FRAME_STEP.md).
 
 ## License & Acknowledgements
 

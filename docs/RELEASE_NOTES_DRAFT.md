@@ -25,6 +25,11 @@ comment when the notes are published. -->
     sample after the current one (local files and SMB, SFTP and WebDAV shares; FLAC, WAV, MP3,
     Opus, Vorbis and M4A). Vault tracks, web streams, videos in the queue and tracks of
     20 minutes or more keep the normal track change.
+  - **Now Playing:** a format line under the title / artist / album (codec, bit depth and
+    sample rate or bitrate, channels). Tracks without embedded art use a `cover.jpg` /
+    `folder.jpg` (and similar) from their folder, on SFTP and WebDAV shares once the share is
+    idle. Embedded lyrics and `.lrc` files next to the track show in a **Lyrics** tab next to
+    the **Queue**, with the current line highlighted and stick scrolling. Not for vault tracks.
   - **Background music:** **Minimize** on the music dock keeps the queue playing in a compact
     mini-player without using one of the three screen slots. Music pauses for an audible video
     and resumes when that video pauses or closes; with **Pause When Headset Is Removed**

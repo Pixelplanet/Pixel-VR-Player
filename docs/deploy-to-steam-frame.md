@@ -273,11 +273,14 @@ view size for primary stereo, every environment blend mode offered for primary
 stereo (`OPAQUE` / `ADDITIVE` / `ALPHA_BLEND`), and whether the passthrough
 extensions (`XR_FB_passthrough`, `XR_HTC_passthrough`, `XR_META_passthrough_*`,
 `XR_EXT_composition_layer_inverted_alpha`, `XR_FB_composition_layer_alpha_blend`)
-are offered. The last line is the verdict — `passthrough: possible (ALPHA_BLEND
-offered)` or `passthrough: not offered by this runtime`. The exit code is 0 when
-an instance could be created and non-zero when no runtime answered; every
-failure is printed with its `XrResult` name and the report continues where it
-can. Run it on the headset with SteamVR up (launch it once from the Steam
+are offered. Once an instance exists, the last line is the verdict —
+`passthrough: possible (ALPHA_BLEND offered)`, `passthrough: not offered by this
+runtime`, or `passthrough: unknown (blend modes not reported)` when the runtime
+could not be asked (no HMD system, e.g. the headset asleep, or a failed blend-mode
+enumeration). The exit code is 0 when the blend modes were reported, 2 for the
+unknown verdict, and 1 when no instance could be created (no runtime answered;
+then no verdict line is printed). Every failure is printed with its `XrResult`
+name and the report continues where it can. Run it on the headset with SteamVR up (launch it once from the Steam
 library first if a plain SSH run finds no runtime):
 
 ```bash

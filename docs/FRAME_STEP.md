@@ -1,10 +1,13 @@
 # Frame stepping
 
-The test dock controls are gated by the `PIXELVR_FRAME_STEP` environment variable
-(`=0` hides them). Note: local test builds currently default to **shown** because of the
-temporary commit `48ec394` (marked "revert before release") — revert this note together with
-that commit — so launch with `PIXELVR_FRAME_STEP=0` to see the dock without them. Pause a
-seekable video and use **|<** or **>|** below the transport. Each press advances
+Frame stepping is a test-only control, not a shipped feature. Launch with
+`PIXELVR_FRAME_STEP=1` to show the test dock controls; without it they are hidden.
+
+> **Temporary (local test builds only):** the controls currently show by default and
+> `PIXELVR_FRAME_STEP=0` hides them (see the marked comment in `testFrameStepEnabled()`,
+> `src/app/app.cpp`). This goes away before any release.
+
+Pause a seekable video and use **|<** or **>|** below the transport. Each press advances
 one presentation. The readout shows the time and direction, with an ellipsis
 while the request is busy. A press during a step is ignored. The controls use
 the dock's existing point-and-click input; whether they stay opt-in, and in
@@ -114,5 +117,5 @@ Iris clip, pause, click back repeatedly, click forward, then press Play. Check t
 the image stays visible while busy, the step readout and picture agree, sound
 stays quiet until Play and resumes in sync, and repeated stepping produces no
 hardware reopen in the log. Try a paused timeline seek near the end and check
-that a frame-sequential clip keeps both eyes together. Launch once with
-`PIXELVR_FRAME_STEP=0` to verify the dock without the test controls.
+that a frame-sequential clip keeps both eyes together. Launch once without
+`PIXELVR_FRAME_STEP=1` to verify the dock without the test controls.

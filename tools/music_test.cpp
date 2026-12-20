@@ -330,21 +330,30 @@ static void testQueueOrderAndProbing() {
           "musicRemoteProbeShouldWait yields all share protocols when busy");
 
     // netplay::backgroundShareLookupShouldWait (the late folder-cover / sidecar-.lrc lookup):
-    // busy yields everywhere; on smb:// only streams that are not the lookup's own track count.
+    // the same rule as the tag probe: busy yields everywhere; on smb:// any open stream yields,
+    // the lookup's own track's included (an SMB lookup connects under the SMB lock).
     using netplay::backgroundShareLookupShouldWait;
-    check(!backgroundShareLookupShouldWait("smb://nas/a/1.mp3", false, 1, 1) &&
-              !backgroundShareLookupShouldWait("sftp://nas/a/1.mp3", false, 1, 1),
-          "late lookup: the track's own stream does not block its own extras");
-    check(backgroundShareLookupShouldWait("smb://nas/a/1.mp3", false, 2, 1) &&
-              backgroundShareLookupShouldWait("smb://nas/a/1.mp3", false, 1, 0),
-          "late lookup: another stream (or none of its own) still yields on smb://");
-    check(!backgroundShareLookupShouldWait("sftp://nas/a/1.mp3", false, 5, 1) &&
-              !backgroundShareLookupShouldWait("dav://nas/a/1.mp3", false, 5, 1),
+    check(!backgroundShareLookupShouldWait("smb://nas/a/1.mp3", false, 0) &&
+              !backgroundShareLookupShouldWait("sftp://nas/a/1.mp3", false, 0),
+          "late lookup: runs when idle with no open streams");
+    check(backgroundShareLookupShouldWait("smb://nas/a/1.mp3", false, 1) &&
+              backgroundShareLookupShouldWait("smb://nas/a/1.mp3", false, 2),
+          "late lookup: any open stream (the track's own included) yields on smb://");
+    check(!backgroundShareLookupShouldWait("sftp://nas/a/1.mp3", false, 5) &&
+              !backgroundShareLookupShouldWait("dav://nas/a/1.mp3", false, 5),
           "late lookup: open streams alone never yield on sftp/dav");
-    check(backgroundShareLookupShouldWait("smb://nas/a/1.mp3", true, 1, 1) &&
-              backgroundShareLookupShouldWait("sftp://nas/a/1.mp3", true, 0, 0) &&
-              backgroundShareLookupShouldWait("dav://nas/a/1.mp3", true, 0, 0),
+    check(backgroundShareLookupShouldWait("smb://nas/a/1.mp3", true, 1) &&
+              backgroundShareLookupShouldWait("sftp://nas/a/1.mp3", true, 0) &&
+              backgroundShareLookupShouldWait("dav://nas/a/1.mp3", true, 0),
           "late lookup: busy yields every protocol");
+    for (const char* uri : {"smb://nas/a/1.mp3", "sftp://nas/a/1.mp3", "dav://nas/a/1.mp3"}) {
+        for (bool b : {false, true}) {
+            for (int n : {0, 1, 3}) {
+                check(backgroundShareLookupShouldWait(uri, b, n) == musicRemoteProbeShouldWait(uri, b, n),
+                      "late lookup: same wait rule as the tag probe");
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2594,6 +2603,18 @@ static void testFormatLine() {
     const std::string mp3Line = formatAudioStreamLine(audioStreamFormatFromCodecpar(par));
     check(mp3Line == "MP3" + dot + "320 kbps" + dot + "Stereo",
           "format line from codecpar: MP3 · 320 kbps · Stereo (no sample rate for lossy)");
+    // DTS carries both the LOSSY and the LOSSLESS codec flags: a DTS core shows its bitrate.
+    par->codec_id = AV_CODEC_ID_DTS;
+    par->bits_per_raw_sample = 24;
+    par->bit_rate = 1536000;
+    par->sample_rate = 48000;
+    av_channel_layout_uninit(&par->ch_layout);
+    av_channel_layout_default(&par->ch_layout, 6);
+    const AudioStreamFormat dts = audioStreamFormatFromCodecpar(par);
+    check(!dts.lossless, "audioStreamFormatFromCodecpar: DTS (lossy and lossless flags) is not lossless");
+    check(formatAudioStreamLine(dts).find("1536 kbps") != std::string::npos &&
+              formatAudioStreamLine(dts).find("24-bit") == std::string::npos,
+          "format line from codecpar: DTS shows its bitrate, not a bit depth");
     avcodec_parameters_free(&par);
 #endif
 }
@@ -2655,6 +2676,13 @@ static void testFolderCover() {
     check(decodeImageFile(cover, rgba, w, h) && !rgba.empty() && w > 0 && h > 0 &&
               rgba.size() == static_cast<size_t>(w) * h * 4,
           "decodeImageFile decodes a folder cover to RGBA");
+    // A FIFO named like a cover is refused, not opened (open(2) would block the worker).
+    {
+        const std::string fifo = g_dir + "/cover/fifo-cover.jpg";
+        mkfifo(fifo.c_str(), 0600);
+        check(!decodeImageFile(fifo, rgba, w, h), "decodeImageFile refuses a FIFO");
+        fs::remove(fifo);
+    }
 
 #ifdef PIXELVR_HAVE_PULSE
     // The opened track's card uses the folder cover (and differs from the placeholder).
@@ -2718,6 +2746,16 @@ static void testLrcParser() {
           "LRC: empty input is not available");
     d = parseLrc("[00:05.00]Late\n[00:01.00]Early\n");
     check(d.synced && d.lines.size() == 2 && d.lines[0].time == 1.0, "LRC: lines are sorted by time");
+    // Indented stamped lines (hand-edited files) keep their stamps.
+    d = lyricsFromText("  [00:01.00]One\n\t[00:02.00]Two\n    [00:03.00]Three\n");
+    check(d.synced && d.lines.size() == 3 && d.lines[0].text == "One" && d.lines[1].text == "Two" &&
+              d.lines[2].time == 3.0,
+          "LRC: indented stamped lines are all kept");
+    d = parseLrc("[00:01.00]One\n  [00:02.00]Two\n");
+    check(d.synced && d.lines.size() == 2 && d.lines[1].text == "Two",
+          "LRC: an indented line among others is kept");
+    d = lyricsFromText("plain\n  [00:02.00]Stamped later\n");
+    check(d.synced && d.lines.size() == 1, "lyricsFromText: an indented stamp marks the text as LRC");
 
     // BOM and line endings (sidecar files come from many editors).
     d = parseLrc("\xEF\xBB\xBF" "[00:01.00]BOM line\n[00:02.00]Next\n");
@@ -2761,6 +2799,17 @@ static void testLrcParser() {
         check(focus == 50 && first == 38 && last == 78, "syncedLyricWindow centres the sounding line");
         syncedLyricWindow(100, 50, -20, first, last, focus);
         check(focus == 30 && first == 18 && last == 58, "syncedLyricWindow: stick up = earlier lines");
+        // The scroll offset stops where the focus stops (no dead zone on the stick).
+        int sc = 0;
+        for (int i = 0; i < 80; ++i) sc = syncedLyricScrollAfter(60, 50, sc, 1);  // stick up
+        check(sc == -50, "syncedLyricScrollAfter: stick up stops at the first line");
+        check(syncedLyricScrollAfter(60, 50, sc, -1) == -49,
+              "syncedLyricScrollAfter: the first step back down moves the focus at once");
+        sc = 0;
+        for (int i = 0; i < 80; ++i) sc = syncedLyricScrollAfter(60, 5, sc, -1);  // stick down
+        check(sc == 54, "syncedLyricScrollAfter: stick down stops at the last line");
+        check(syncedLyricScrollAfter(60, -1, 0, 3) == 0 && syncedLyricScrollAfter(0, 3, 7, 1) == 0,
+              "syncedLyricScrollAfter: before the first stamp / no lines");
         syncedLyricWindow(100, 50, 20, first, last, focus);
         check(focus == 70 && first == 58 && last == 98, "syncedLyricWindow: stick down = later lines");
         syncedLyricWindow(100, 50, -1000, first, last, focus);
@@ -2983,7 +3032,11 @@ static void testLyricsTabLayout() {
                             std::fabs(l.tabY - l.headerY) < 1e-4f;
         // The tabs never overlap the save buttons on the right.
         const bool noOverlap = l.tabLyricsCx + 0.5f * l.tabW < l.saveLeft() - 0.01f;
-        if (!tabsOk || !noOverlap) {
+        // The header text (playlist title, queue info, lyrics status) keeps its room between the
+        // tabs and both Save buttons (renderer: tab right + 0.03 .. saveLeft - 0.035).
+        const float headerSpan = (l.saveLeft() - 0.035f) - (l.tabLyricsCx + 0.5f * l.tabW + 0.03f);
+        const bool headerRoom = headerSpan >= MusicViewLayout::kHeaderTextMinW - 1e-4f;
+        if (!tabsOk || !noOverlap || !headerRoom) {
             check(false, "stage 6: tab geometry at Text Size " + std::to_string(scale));
             return;
         }
@@ -3002,6 +3055,19 @@ static void testLyricsTabLayout() {
         }
     }
     check(true, "stage 6: tabs and format line fit at every Text Size");
+    // The same on a small, far screen (the angular floor makes the text large).
+    for (float scale : {0.85f, 1.20f, 1.75f}) {
+        for (float dist : {3.0f, 6.0f, 12.0f}) {
+            const MusicViewLayout l = computeMusicViewLayout(1.0f, dist, scale, nullptr);
+            if (l.mode == MusicViewMode::CoverOnly) continue;
+            const float headerSpan = (l.saveLeft() - 0.035f) - (l.tabLyricsCx + 0.5f * l.tabW + 0.03f);
+            if (headerSpan < MusicViewLayout::kHeaderTextMinW - 1e-4f || l.tabW < MusicViewLayout::kTabMinW - 1e-4f) {
+                check(false, "stage 6: header text room on a far screen at Text Size " + std::to_string(scale));
+                return;
+            }
+        }
+    }
+    check(true, "stage 6: the header text keeps its room next to the tabs at large text");
 
     // Hit tests: the tabs, and the lyricsTab mode disabling queue rows and save buttons.
     const MusicViewLayout l = computeMusicViewLayout(1.20f);

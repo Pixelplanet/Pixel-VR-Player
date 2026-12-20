@@ -743,8 +743,14 @@ private:
         // sounding line to the line held at the panel centre (negative = earlier lines;
         // stick up scrolls back, as in the queue and the plain tab).
         int musicLyricsScroll = 0;
-        // The sent lyric window's key and serial: the serial is bumped only when the window
-        // changes, and keys the renderer's word-wrap cache (with the panel width and scale).
+        // The playback position the synced lyrics follow: the engine's while it holds the track,
+        // kept while the next track opens (the cached lyrics stay where they were).
+        double musicLyricsPos = 0.0;
+        // The sent lyric window's key and serial: the serial changes only when the window
+        // changes, and keys the renderer's word-wrap cache (with the panel width and scale). It
+        // is taken from one app-wide counter (nextMusicLyricViewSerial), never per state: the
+        // cache is per screen slot and states move between slots (minimize / restore), so a
+        // per-state count could repeat another track's serial in that slot.
         uint64_t musicLyricViewSerial = 0;
         uint64_t musicLyricKeyContent = 0;
         int musicLyricKeyFirst = -1;

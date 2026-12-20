@@ -228,12 +228,16 @@ int run_xrext() {
     }
 
     // The verdict line, printed once at the end of every run that got an
-    // instance (also on the paths below that cannot report blend modes).
+    // instance. "not offered" only when the runtime actually reported its blend
+    // modes; when it could not be asked (no HMD system, a failed enumeration)
+    // the verdict is "unknown" and the exit code 2.
+    bool blendModesKnown = false;
     bool alphaBlendOffered = false;
     auto printVerdict = [&]() {
-        std::fprintf(stderr, "%s\n", alphaBlendOffered
-                         ? "passthrough: possible (ALPHA_BLEND offered)"
-                         : "passthrough: not offered by this runtime");
+        std::fprintf(stderr, "%s\n", !blendModesKnown   ? "passthrough: unknown (blend modes not reported)"
+                                     : alphaBlendOffered ? "passthrough: possible (ALPHA_BLEND offered)"
+                                                         : "passthrough: not offered by this runtime");
+        return blendModesKnown ? 0 : 2;
     };
 
     XrInstanceProperties instanceProps{XR_TYPE_INSTANCE_PROPERTIES};
@@ -256,8 +260,7 @@ int run_xrext() {
     if (XR_FAILED(res)) {
         PIXELVR_LOG_ERROR("xrext: xrGetSystem (head-mounted display) failed: %s",
                           xrResultName(instance.handle, res, resultBuf));
-        printVerdict();
-        return 0;  // the instance worked; there is just no HMD system to report
+        return printVerdict();  // (unknown: there is no HMD system to ask)
     }
 
     XrSystemProperties systemProps{XR_TYPE_SYSTEM_PROPERTIES};
@@ -314,6 +317,7 @@ int run_xrext() {
             PIXELVR_LOG_ERROR("xrext: xrEnumerateEnvironmentBlendModes(2) failed: %s",
                               xrResultName(instance.handle, res, resultBuf));
         } else {
+            blendModesKnown = true;
             for (uint32_t i = 0; i < blendCount; ++i) {
                 char nameBuf[32];
                 PIXELVR_LOG_INFO("xrext: environment blend mode: %s",
@@ -325,8 +329,7 @@ int run_xrext() {
         }
     }
 
-    printVerdict();
-    return 0;
+    return printVerdict();
 }
 
 #ifdef PIXELVR_HAVE_MEDIA

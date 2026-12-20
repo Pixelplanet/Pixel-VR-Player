@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
 #include <memory>
 #include <mutex>
 
@@ -350,7 +351,9 @@ AudioStreamFormat audioStreamFormatFromCodecpar(const AVCodecParameters* par) {
     if (!par || par->codec_type != AVMEDIA_TYPE_AUDIO) return f;
     f.codec = codecDisplayName(par->codec_id);
     if (const AVCodecDescriptor* desc = avcodec_descriptor_get(par->codec_id)) {
-        f.lossless = (desc->props & AV_CODEC_PROP_LOSSLESS) != 0;
+        // Lossless only when the codec cannot be lossy: DTS and WavPack carry both flags (a lossy
+        // DTS core, a lossy / hybrid WavPack), and those show their bitrate.
+        f.lossless = (desc->props & AV_CODEC_PROP_LOSSLESS) != 0 && (desc->props & AV_CODEC_PROP_LOSSY) == 0;
     }
     f.sampleRate = par->sample_rate > 0 ? par->sample_rate : 0;
     f.channels = par->ch_layout.nb_channels > 0 ? par->ch_layout.nb_channels : 0;
@@ -440,6 +443,10 @@ bool decodeImageFile(const std::string& path, std::vector<uint8_t>& rgba, int& w
         }
     } else {
         if (path[0] != '/') return false;
+        // Regular files only: open(2) on a FIFO (or a link to one) named cover.jpg would block the
+        // open worker until a writer appears, and nothing can cancel it.
+        std::error_code ec;
+        if (!std::filesystem::is_regular_file(path, ec) || ec) return false;
         if (avformat_open_input(&fmt, path.c_str(), nullptr, nullptr) < 0 || !fmt) return false;
     }
 

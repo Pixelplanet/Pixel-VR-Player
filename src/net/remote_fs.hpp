@@ -143,14 +143,15 @@ struct Waiting {
     Waiting& operator=(const Waiting&) = delete;
 };
 // Whether a background share lookup (the late folder-cover / sidecar-.lrc fetch, MU1 stage 6)
-// must yield right now. As for the music tag probe: never while a network read is in progress
-// or just ended (busy). On smb:// it also yields while a stream is open — except the streams of
-// the lookup's own track (ownStreams): the SMB lock is taken per call, so the lookup and the
-// playback get in between each other (as the folder browser does), and a lookup that yielded to
-// its own track's stream would never run at all. Pure: tested headless.
-inline bool backgroundShareLookupShouldWait(const std::string& uri, bool isBusy, int openStreamCount,
-                                            int ownStreams) {
-    return isBusy || (uri.rfind("smb://", 0) == 0 && openStreamCount > ownStreams);
+// must yield right now. The same rule as the music tag probe: never while a network read is in
+// progress or just ended (busy); on smb:// also never while any stream is open, the lookup's own
+// track's included. Each lookup on a share makes a fresh SMB context, and its connect, session
+// setup, tree connect and open all run inside one hold of the SMB lock (up to the 5 s background
+// timeout per wait), so the playing stream's next read or seek, a skip and a gapless prepare would
+// wait behind it. On SMB the lookup therefore runs only when no SMB stream is open. Pure: tested
+// headless.
+inline bool backgroundShareLookupShouldWait(const std::string& uri, bool isBusy, int openStreamCount) {
+    return isBusy || (uri.rfind("smb://", 0) == 0 && openStreamCount > 0);
 }
 }  // namespace netplay
 

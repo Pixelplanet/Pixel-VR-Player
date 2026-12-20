@@ -1157,6 +1157,14 @@ void App::pollSubtitleLookups() {
     }
 }
 
+// MU1 stage 6: one app-wide counter for the lyric view serial (ScreenState::musicLyricViewSerial),
+// so a serial never repeats in a screen slot when states move between slots. Starts at 1: the
+// renderer's empty wrap cache holds 0.
+[[maybe_unused]] static uint64_t nextMusicLyricViewSerial() {
+    static std::atomic<uint64_t> counter{0};
+    return counter.fetch_add(1, std::memory_order_relaxed) + 1;
+}
+
 static const char* musicQueuePauseMessage(MusicOpenFailure failure, const std::string& why) {
     if (failure == MusicOpenFailure::PauseLogin) {
         return why.find("not accepted") != std::string::npos
@@ -3529,6 +3537,9 @@ void App::updateMusicView(int slot) {
             }
         }
     }
+    // While the next track opens the cached lyrics stay at the last position heard (not 0,
+    // which would jump the view back to the start of the old song).
+    if (audioHere && sc.musicLyrics.synced) sc.musicLyricsPos = sc.engine.position();
     v.lyricsTab = sc.musicLyricsTab;
     if (v.lyricsTab) {
         v.lyricsAvailable = sc.musicLyrics.available;
@@ -3536,8 +3547,7 @@ void App::updateMusicView(int slot) {
         int keyFocus = -1, keyActive = -2;  // plain lyrics have no focus / sounding line
         if (sc.musicLyrics.synced) {
             const int total = static_cast<int>(sc.musicLyrics.lines.size());
-            const double pos = audioHere ? sc.engine.position() : 0.0;
-            const int active = activeLyricLine(sc.musicLyrics, pos);
+            const int active = activeLyricLine(sc.musicLyrics, sc.musicLyricsPos);
             v.lyricCount = total;
             v.lyricActive = active;
             // The window is built around the line the scroll holds at the panel centre (the
@@ -3566,7 +3576,7 @@ void App::updateMusicView(int slot) {
             sc.musicLyricKeyFirst = v.lyricFirst;
             sc.musicLyricKeyFocus = keyFocus;
             sc.musicLyricKeyActive = keyActive;
-            ++sc.musicLyricViewSerial;
+            sc.musicLyricViewSerial = nextMusicLyricViewSerial();
         }
         v.lyricSerial = sc.musicLyricViewSerial;
     }
@@ -8698,12 +8708,17 @@ int App::run() {
                             if (sc.musicLyricsTab) {
                                 // MU1 stage 6: scroll the lyrics (plain: the top line; synced: an
                                 // offset from the centred sounding line).
-                                const int total = sc.musicLyrics.synced
-                                                      ? static_cast<int>(sc.musicLyrics.lines.size())
-                                                      : static_cast<int>(sc.musicLyricLines.size());
-                                const int lo = sc.musicLyrics.synced ? -total : 0;
-                                const int hi = sc.musicLyrics.synced ? total : std::max(0, total - 1);
-                                sc.musicLyricsScroll = std::clamp(sc.musicLyricsScroll - steps, lo, hi);
+                                if (sc.musicLyrics.synced) {
+                                    // Only offsets that still move the focused line (no dead zone).
+                                    const int total = static_cast<int>(sc.musicLyrics.lines.size());
+                                    const int active = activeLyricLine(sc.musicLyrics, sc.musicLyricsPos);
+                                    sc.musicLyricsScroll =
+                                        syncedLyricScrollAfter(total, active, sc.musicLyricsScroll, steps);
+                                } else {
+                                    const int total = static_cast<int>(sc.musicLyricLines.size());
+                                    sc.musicLyricsScroll =
+                                        std::clamp(sc.musicLyricsScroll - steps, 0, std::max(0, total - 1));
+                                }
                             } else {
                                 sc.musicScroll.first = clampMusicQueueScroll(
                                     sc.musicScroll.first - steps, sc.queue.size(), renderer_.musicVisibleRows(ms));

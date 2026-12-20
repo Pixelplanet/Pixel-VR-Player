@@ -383,6 +383,10 @@ struct MusicViewLayout {
     static constexpr float kRowHalfH = kRowH * 0.5f - 0.006f;
     static constexpr float kInfoCx = music::kCoverCx;
     static constexpr float kInfoMaxW = 1.28f;
+    // MU1 stage 6: the panel header keeps at least this much width for its text between the
+    // Queue / Lyrics tabs and the Save buttons; the tabs never get narrower than kTabMinW.
+    static constexpr float kHeaderTextMinW = 0.30f;
+    static constexpr float kTabMinW = 0.15f;
 
     MusicViewMode mode = MusicViewMode::Full;
     bool showQueuePanel = true;
@@ -509,6 +513,22 @@ inline MusicViewLayout computeMusicViewLayout(float screenHeightM, float distanc
     };
     auto minCompactRowFor = [&](float b) {
         return std::max(0.150f, 2.05f * b);
+    };
+    // MU1 stage 6 (decision 4): the Queue / Lyrics tabs at the left of the panel header (after
+    // headerY / headerTitleH / headerInfoH are set). The header text (playlist title, queue info,
+    // lyrics status) runs from the tabs to the Save buttons; the tabs narrow so that at least
+    // kHeaderTextMinW stays for it with both Save buttons shown, at every Text Size.
+    auto placeTabs = [&]() {
+        l.tabY = l.headerY;
+        l.tabHalfH = l.saveHalfHeight();
+        const float tabLeft = l.panelCx - l.panelHw + 0.06f;
+        const float textRight = l.saveLeft() - 0.035f;  // the header text's right end (linked)
+        // tabLeft + 2 * tabW + 0.02 (gap) + 0.03 (text inset) + kHeaderTextMinW <= textRight
+        const float roomW = 0.5f * (textRight - MusicViewLayout::kHeaderTextMinW - 0.05f - tabLeft);
+        l.tabW = std::max(MusicViewLayout::kTabMinW,
+                          std::min(std::clamp(2.9f * l.headerTitleH, 0.22f, 0.34f), roomW));
+        l.tabQueueCx = tabLeft + 0.5f * l.tabW;
+        l.tabLyricsCx = l.tabQueueCx + l.tabW + 0.02f;
     };
 
     auto fullFits = [&](float b) {
@@ -637,12 +657,7 @@ inline MusicViewLayout computeMusicViewLayout(float screenHeightM, float distanc
             l.infoFormatY = stackBottom - gap - 0.5f * l.infoFormatH;
         }
         // MU1 stage 6 (decision 4): the Queue / Lyrics tabs in the panel header.
-        l.tabY = l.headerY;
-        l.tabHalfH = l.saveHalfHeight();
-        l.tabW = std::clamp(2.9f * l.headerTitleH, 0.22f, 0.34f);
-        const float tabLeft = l.panelCx - l.panelHw + 0.06f;
-        l.tabQueueCx = tabLeft + 0.5f * l.tabW;
-        l.tabLyricsCx = l.tabQueueCx + l.tabW + 0.02f;
+        placeTabs();
     } else if (l.mode == MusicViewMode::CompactQueue) {
         l.showQueuePanel = true;
         l.showAlbum = false;
@@ -718,12 +733,7 @@ inline MusicViewLayout computeMusicViewLayout(float screenHeightM, float distanc
             l.infoFormatY = l.infoArtistY - 0.5f * artistH - gap - 0.5f * formatH;
         }
         // MU1 stage 6 (decision 4): the Queue / Lyrics tabs in the panel header.
-        l.tabY = l.headerY;
-        l.tabHalfH = l.saveHalfHeight();
-        l.tabW = std::clamp(2.9f * l.headerTitleH, 0.22f, 0.34f);
-        const float tabLeft = l.panelCx - l.panelHw + 0.06f;
-        l.tabQueueCx = tabLeft + 0.5f * l.tabW;
-        l.tabLyricsCx = l.tabQueueCx + l.tabW + 0.02f;
+        placeTabs();
     } else {
         l.showQueuePanel = false;
         l.showAlbum = false;
@@ -856,6 +866,16 @@ inline void syncedLyricWindow(int total, int active, int scroll, int& first, int
     focus = std::clamp((active >= 0 ? active : 0) + scroll, 0, total - 1);
     first = std::clamp(focus - 12, 0, total - 1);
     last = std::min(total, first + 40);
+}
+
+// MU1 stage 6: the synced-lyrics scroll offset after `steps` stick steps (positive = stick up =
+// earlier lines), clamped to the offsets that still move the focused line (focus = active +
+// scroll stays in 0..total-1), so the offset cannot build up past the first / last line and
+// leave a dead zone on the stick. Pure: tested headless.
+inline int syncedLyricScrollAfter(int total, int active, int scroll, int steps) {
+    if (total <= 0) return 0;
+    const int a = std::clamp(active, 0, total - 1);
+    return std::clamp(scroll - steps, -a, total - 1 - a);
 }
 
 struct MusicQueueScrollState {
