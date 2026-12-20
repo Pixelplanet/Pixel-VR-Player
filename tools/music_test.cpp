@@ -12,6 +12,7 @@
 #include "app/app.hpp"
 #include "app/folder_media.hpp"
 #include "app/music_queue.hpp"
+#include "gfx/dock_layout.hpp"
 #include "app/playlist_store.hpp"
 #include "media/cover_art.hpp"
 #include "media/folder_cover.hpp"
@@ -747,6 +748,22 @@ static void testMusicDock() {
     }
 }
 
+static void testMusicStripMode() {
+    std::printf("== Now Playing strip / music-only dock\n");
+    const MusicStripMode none = musicStripMode(false, 0);
+    check(!none.strip && !none.musicOnlyDock && !none.stripTransport, "no background music: no strip, a normal dock");
+    const MusicStripMode none2 = musicStripMode(false, 2);
+    check(!none2.strip && !none2.musicOnlyDock && !none2.stripTransport, "screens without background music: no strip");
+    const MusicStripMode alone = musicStripMode(true, 0);
+    check(alone.strip && alone.musicOnlyDock && !alone.stripTransport,
+          "background music alone: the dock plays it, the strip has no |< || >| of its own");
+    for (int n = 1; n <= 3; ++n) {
+        const MusicStripMode withScreen = musicStripMode(true, n);
+        check(withScreen.strip && !withScreen.musicOnlyDock && withScreen.stripTransport,
+              "background music with " + std::to_string(n) + " screen(s): the dock is the screen's, the strip has |< || >|");
+    }
+}
+
 static void testBackgroundMusicPolicy() {
     std::printf("== Background music policy\n");
     check(!musicCanMinimize({}), "empty queue cannot minimize");
@@ -754,30 +771,123 @@ static void testBackgroundMusicPolicy() {
           "local and network tracks can minimize");
     check(!musicCanMinimize({"/music/a.flac", "/vault/secret.pvrv"}),
           "vault queue cannot minimize");
-    for (const auto kind : {BackgroundVideoKind::Picture, BackgroundVideoKind::Slideshow,
-                            BackgroundVideoKind::MutedVideo, BackgroundVideoKind::SilentVideo,
-                            BackgroundVideoKind::VrPhoto}) {
-        check(!musicVideoPausesBackground(kind), "non-audible media leaves background music playing");
+    // D4 (owner 2026-12-20): a video with sound no longer pauses the music; only the user does.
+    BackgroundMusicPolicyState state;
+    for (const auto ev : {BackgroundPlaybackEvent::Tick, BackgroundPlaybackEvent::VideoPaused,
+                          BackgroundPlaybackEvent::VideoClosed}) {
+        state = updateBackgroundMusicPolicy(state, ev);
+        check(!state.paused && !state.pausedForVideo, "a video starting / pausing / closing leaves the music playing");
     }
-    check(musicVideoPausesBackground(BackgroundVideoKind::SoundVideo) &&
-              musicVideoPausesBackground(BackgroundVideoKind::VrVideo),
-          "flat and VR videos with sound pause background music");
-    auto state = updateBackgroundMusicPolicy({}, BackgroundPlaybackEvent::Tick, true);
-    check(state.paused && state.pausedForVideo && !state.pausedForHeadset,
-          "sound video pauses music and records the pause reason");
-    state = updateBackgroundMusicPolicy(state, BackgroundPlaybackEvent::VideoPaused, false);
-    check(!state.paused && !state.pausedForVideo, "video pause or close resumes music paused for video");
-    state.paused = true;  // user-initiated pause before a video starts
-    state = updateBackgroundMusicPolicy(state, BackgroundPlaybackEvent::Tick, true);
-    state = updateBackgroundMusicPolicy(state, BackgroundPlaybackEvent::VideoClosed, false);
-    check(state.paused && !state.pausedForVideo, "closing a video does not undo a user's music pause");
-    state.paused = false;
-    state = updateBackgroundMusicPolicy(state, BackgroundPlaybackEvent::HeadsetOff, false);
-    state = updateBackgroundMusicPolicy(state, BackgroundPlaybackEvent::HeadsetOn, false);
+    state.paused = true;  // the user pauses the music, then a video starts and stops
+    state = updateBackgroundMusicPolicy(state, BackgroundPlaybackEvent::Tick);
+    state = updateBackgroundMusicPolicy(state, BackgroundPlaybackEvent::VideoClosed);
+    check(state.paused && !state.pausedForVideo, "a user's music pause survives a video starting and stopping");
+    state = {true, true, false};  // a pause for a video left from before (a restored session)
+    state = updateBackgroundMusicPolicy(state, BackgroundPlaybackEvent::Tick);
+    check(!state.paused && !state.pausedForVideo, "a leftover pause for a video is resumed");
+    state = {};
+    state = updateBackgroundMusicPolicy(state, BackgroundPlaybackEvent::HeadsetOff);
+    check(state.paused && state.pausedForHeadset, "headset off still pauses the music");
+    state = updateBackgroundMusicPolicy(state, BackgroundPlaybackEvent::HeadsetOn);
+    state = updateBackgroundMusicPolicy(state, BackgroundPlaybackEvent::Tick);
     check(state.paused && state.pausedForHeadset, "headset return leaves music paused");
+    check(musicBackgroundQueueAccepts({"/music/a.flac", "smb://nas/music/b.flac"}) &&
+              !musicBackgroundQueueAccepts({}) && !musicBackgroundQueueAccepts({"/music/a.flac", "/vault/x.pvrv"}),
+          "the side panel's queue takes public tracks only (Add to Queue / Play Next)");
     check(musicRestoreSlot(1, {true, false, false}) == 1, "restore prefers the original free slot");
     check(musicRestoreSlot(1, {false, true, false}) == 0, "restore chooses another free slot when needed");
     check(musicRestoreSlot(1, {true, true, true}) == -1, "restore waits until a screen slot is free");
+}
+
+static void testMusicUiTransitions() {
+    std::printf("== Music UI states and transitions (stage S3)\n");
+    using S = MusicUiState;
+    using E = MusicUiEvent;
+    const S states[] = {S::None, S::Strip, S::Panel, S::Screen};
+    const char* const names[] = {"None", "Strip", "Panel", "Screen"};
+    struct Row {
+        E event;
+        S expect[4];  // from None, Strip, Panel, Screen
+        const char* what;
+    };
+    const Row rows[] = {
+        {E::OpenMusic, {S::Panel, S::Panel, S::Panel, S::Screen}, "OpenMusic"},
+        {E::OpenVaultMusic, {S::Screen, S::Screen, S::Screen, S::Screen}, "OpenVaultMusic"},
+        {E::ArrowTab, {S::None, S::Panel, S::Strip, S::Screen}, "ArrowTab"},
+        {E::Maximize, {S::None, S::Screen, S::Screen, S::Screen}, "Maximize"},
+        {E::Minimize, {S::None, S::Strip, S::Panel, S::Panel}, "Minimize"},
+        {E::Close, {S::None, S::None, S::None, S::None}, "Close"},
+        {E::HubOpened, {S::None, S::Strip, S::Panel, S::Screen}, "HubOpened"},
+        {E::HubClosed, {S::None, S::Strip, S::Panel, S::Screen}, "HubClosed"},
+        {E::VideoStarted, {S::None, S::Strip, S::Panel, S::Screen}, "VideoStarted"},
+        {E::VideoStopped, {S::None, S::Strip, S::Panel, S::Screen}, "VideoStopped"},
+        {E::DockFaded, {S::None, S::Strip, S::Panel, S::Screen}, "DockFaded"},
+        {E::DockShown, {S::None, S::Strip, S::Panel, S::Screen}, "DockShown"},
+    };
+    for (const Row& r : rows) {
+        for (int pin = 0; pin < 2; ++pin) {
+            for (int i = 0; i < 4; ++i) {
+                const MusicUiTransition t = planMusicUiTransition(states[i], r.event, pin != 0);
+                bool visible = t.state == S::Panel;
+                if (r.event == E::HubOpened) visible = false;
+                if (r.event == E::DockFaded) visible = visible && pin != 0;
+                const bool animate = t.state != states[i] &&
+                                     ((t.state == S::Panel && states[i] != S::Screen) ||
+                                      (t.state == S::Strip && states[i] == S::Panel) ||
+                                      (r.event == E::Minimize && t.state == S::Panel));
+                check(t.state == r.expect[i] && t.panelVisible == visible && t.animate == animate,
+                      std::string(r.what) + " from " + names[i] + (pin ? " (pinned)" : "") + " -> " +
+                          names[static_cast<int>(r.expect[i])]);
+            }
+        }
+    }
+    // The D4 promise in the model: a video never changes the music UI.
+    for (int i = 0; i < 4; ++i) {
+        check(planMusicUiTransition(states[i], E::VideoStarted, false).state == states[i] &&
+                  !planMusicUiTransition(states[i], E::VideoStarted, false).animate,
+              std::string("a video starting leaves ") + names[i] + " as it is");
+    }
+    // Where an opened file goes.
+    using K = MusicOpenRoute::Kind;
+    check(musicOpenRoute(true, false, false, false, -1).kind == K::Panel, "a music file opens in the side panel");
+    check(musicOpenRoute(false, true, false, false, -1).kind == K::PanelPlaylist,
+          "a playlist file opens in the side panel (read on a worker)");
+    check(musicOpenRoute(true, false, true, false, -1).kind == K::Normal &&
+              musicOpenRoute(false, true, true, false, -1).kind == K::Normal,
+          "vault music / playlists open on a screen the usual way");
+    check(musicOpenRoute(false, true, false, true, -1).kind == K::Normal, "a playlist URL (a stream) opens as media");
+    check(musicOpenRoute(false, false, false, false, -1).kind == K::Normal, "a video is not music");
+    const MusicOpenRoute onScreen = musicOpenRoute(true, false, false, false, 2);
+    check(onScreen.kind == K::Screen && onScreen.slot == 2,
+          "music while a music screen plays replaces that screen's queue (concept 11.2)");
+    check(std::string(musicPanelTabKey(0)) == "now" && std::string(musicPanelTabKey(1)) == "queue" &&
+              std::string(musicPanelTabKey(2)) == "lyrics" && musicPanelTabFromKey("lyrics") == 2 &&
+              musicPanelTabFromKey("queue") == 1 && musicPanelTabFromKey("bogus") == 0,
+          "panel tab keys round-trip");
+}
+
+// Background (side panel) opens: the queue plan for a file / a folder / a Play Folder list / a playlist.
+static void testBackgroundOpenQueuePlans() {
+    std::printf("== Side panel open queue plans (stage S3)\n");
+    const std::vector<std::string> list = {"/m/01.mp3", "/m/02.mp3", "/m/03.mp3"};
+    const MusicOpenQueuePlan file = planMusicOpenQueue("/m/02.mp3", false, -1, false, {});
+    check(file.action == MusicOpenQueuePlan::Action::SetList && file.tracks == std::vector<std::string>{"/m/02.mp3"} &&
+              file.current == 0 && musicBackgroundQueueAccepts(file.tracks),
+          "a file opened for the panel queues only that file");
+    const MusicOpenQueuePlan folder = planMusicOpenQueue("/m/02.mp3", false, -1, true, list);
+    check(folder.action == MusicOpenQueuePlan::Action::SetList && folder.tracks == list && folder.current == 1 &&
+              musicBackgroundQueueAccepts(folder.tracks),
+          "Play Folder for the panel queues the folder's list from the chosen track");
+    const MusicOpenQueuePlan scan = planMusicOpenQueue("/m/09.mp3", false, -1, true, list);
+    check(scan.action == MusicOpenQueuePlan::Action::BuildFromFolder,
+          "a Play Folder start the list lacks lists the folder itself");
+    // A playlist: MusicQueue::setPlaylist with its entries; the queue's paths are what the panel accepts.
+    MusicQueue q;
+    std::vector<PlaylistEntry> entries(2);
+    entries[0].path = "/m/01.mp3";
+    entries[1].path = "smb://nas/m/02.mp3";
+    q.setPlaylist(entries);
+    check(q.size() == 2 && musicBackgroundQueueAccepts(q.paths()), "a playlist's public tracks fill the panel's queue");
 }
 
 static void testPreviousTrackRule() {
@@ -1293,6 +1403,41 @@ static void testSettingsRoundTrip(const std::string& home) {
               "malformed music_repeat is ignored safely");
     }
 
+    // The music side panel's tab and pin (stage S3).
+    {
+        SettingsMenu s;
+        check(s.musicPanelTab() == 0 && !s.musicPanelPin(), "the side panel defaults to Now Playing, not pinned");
+        s.setMusicPanelTab(2);
+        s.setMusicPanelPin(true);
+    }
+    {
+        std::ifstream f(conf);
+        std::string contents((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        check(contents.find("music_panel_tab=lyrics") != std::string::npos &&
+                  contents.find("music_panel_pin=1") != std::string::npos,
+              "settings.conf writes music_panel_tab=lyrics and music_panel_pin=1");
+    }
+    {
+        SettingsMenu s;
+        check(s.musicPanelTab() == 2 && s.musicPanelPin(), "reloading restores the panel's Lyrics tab and pin");
+        s.setMusicPanelTab(1);
+        s.setMusicPanelPin(false);
+    }
+    {
+        SettingsMenu s;
+        check(s.musicPanelTab() == 1 && !s.musicPanelPin(), "reloading restores the Queue tab, unpinned");
+    }
+    {
+        std::ofstream f(conf);
+        f << "music_panel_tab=whatever\nmusic_panel_pin=true\n";
+    }
+    {
+        SettingsMenu s;
+        check(s.musicPanelTab() == 0 && s.musicPanelPin(), "an unknown music_panel_tab falls back to Now Playing");
+        s.setMusicPanelTab(0);
+        s.setMusicPanelPin(false);
+    }
+
     MusicQueue q;
     q.setRepeat(musicRepeatFromInt(1));
     check(q.repeat() == MusicQueue::Repeat::All, "musicRepeatFromInt(1) + setRepeat sets Repeat::All");
@@ -1638,11 +1783,19 @@ struct MusicAppTest {
                   app.renderer_.miniPlayer_.title == "First song",
               "Minimize frees the screen and publishes the same session in the mini-player");
         app.updateMusicDock();
-        check(!app.renderer_.musicDock_.active && app.selectedScreen_ == 0,
-              "Minimize with no other screen: no music dock on the empty screen");
+        // (Music panel stage S1: with no screen left the whole dock plays the background music, the hub stays
+        // closed; stage S2: the side panel pops out.)
+        check(app.renderer_.musicDock_.active && app.renderer_.musicDock_.background && app.selectedScreen_ == 0,
+              "Minimize with no other screen: the dock plays the background music (music-only dock)");
 #ifdef PIXELVR_HAVE_FREETYPE
-        check(app.browser_.isOpen(), "Minimize with no other screen opens the hub (its mini-player has the controls)");
+        check(!app.browser_.isOpen(), "Minimize with no other screen keeps the hub closed");
 #endif
+        check(app.musicPanelOpen_ && app.renderer_.miniPlayer_.panelOpen,
+              "Minimize pops the music side panel out (the strip's chevron follows)");
+        app.updateMusicPanel();
+        check(app.renderer_.musicPanel_.open && app.renderer_.musicPanel_.tab == 0 &&
+                  app.renderer_.musicViews_[VulkanRenderer::kMusicPanelViewSlot].active,
+              "the side panel gets the background music's view (Now Playing tab)");
         app.pauseOnRemoval_.store(false);
         app.pauseMediaForAbsence();
         update();
@@ -1725,11 +1878,125 @@ struct MusicAppTest {
                   !app.renderer_.miniPlayer_.active &&
                   app.hubNotice_.find("None of the remaining tracks can be played") != std::string::npos,
               "an all-broken background queue stops after one pass even with Repeat All");
+        panelOpens(app, home, first, last, pump);
 #else
         (void)home;
         skip("capture sink unavailable for the background music checks");
 #endif
     }
+
+#ifdef PIXELVR_HAVE_PULSE
+    // Stage S3: music the user opens plays in the side panel (B), a video with sound leaves it playing
+    // (D4), and the arrow / Maximize / Minimize / Close move between the states.
+    template <typename Pump>
+    static void panelOpens(App& app, const std::string& home, const std::string& first, const std::string& last,
+                           const Pump& pump) {
+        std::printf("== Music opens in the side panel, videos leave it playing (stage S3)\n");
+        using Clock = std::chrono::steady_clock;
+        const auto update = [&] { app.updateBackgroundMusicPolicy(); };
+        const auto silent = [](const int16_t*, size_t) {};
+        // (Stop and Maximize leave a fresh, unused state in the background slot: it is the one used.)
+        App::ScreenState* panel = &app.screens_[App::kBackgroundMusicSlot];
+        panel->engine.setAudioSinkForTest(silent);
+        app.screens_[0].engine.setAudioSinkForTest(silent);
+        // A video with sound plays on the main screen first.
+        const std::string video = home + "/panel-video.mkv";
+        if (!runCmd("ffmpeg -v error -y -f lavfi -i testsrc=size=160x120:rate=25:duration=6 -f lavfi "
+                    "-i sine=frequency=330:duration=6 -c:v mpeg4 -c:a pcm_s16le '" + video + "'")) {
+            check(false, "create a small video with sound for the side panel checks");
+            return;
+        }
+        app.loadMedia(video, 0);
+        const bool videoOpen = pump([&] { app.pollMediaOpens(Clock::now()); }, [&] { return app.screens_[0].open; });
+        check(videoOpen && !app.isMusicScreen(0) && !app.screens_[0].engine.audioStreams().empty(),
+              "a video with sound opens on the main screen");
+        app.settings_.setMusicPanelTab(1);
+        app.settings_.setMusicPanelPin(true);
+        app.musicPanelOpen_ = false;
+        check(app.musicUiState() == MusicUiState::None, "no music: the music UI state is None");
+        App::ScreenState* const videoState = &app.screens_[0];
+        if (!app.openMusicRouted(first)) {
+            check(false, "a music file the user opens is taken by the side panel route");
+            return;
+        }
+        check(app.backgroundRestoreSlot_ >= 0 && &app.screens_[App::kBackgroundMusicSlot] == panel &&
+                  &app.screens_[0] == videoState && videoState->open && app.musicPanelOpen_ &&
+                  app.musicPanelTab_ == 1 && app.musicPanelPinned_ && app.musicUiState() == MusicUiState::Panel,
+              "opening music plays it in the side panel, popped out with the saved tab and pin; the video stays");
+        const auto opened = [&] { return app.backgroundRestoreSlot_ < 0 || !panel->opening; };
+        if (!pump(update, opened) || app.backgroundRestoreSlot_ < 0 || !panel->open) {
+            check(false, "the side panel's track opens");
+            return;
+        }
+        if (videoState->engine.paused()) videoState->engine.setPaused(false);  // (the video plays on)
+        update();
+        check(!panel->engine.paused() && !panel->musicPausedForVideo && !videoState->engine.paused() &&
+                  app.renderer_.miniPlayer_.active && app.renderer_.miniPlayer_.title == "First song" &&
+                  app.renderer_.miniPlayer_.panelOpen && app.renderer_.miniPlayer_.showTransport,
+              "D4: the music and the video with sound both play (strip with |< || >|, panel out)");
+        check(panel->queue.size() == 1 && musicCanMinimize(panel->queue.paths()),
+              "a single file opened for the panel queues just that file");
+        // The user pauses; the video stopping does not resume it.
+        app.toggleBackgroundMusicPause();
+        app.closeMedia(0);
+        update();
+        check(panel->engine.paused() && app.backgroundRestoreSlot_ >= 0,
+              "a user's pause survives the video closing; the music stays in the panel");
+        app.toggleBackgroundMusicPause();
+        update();
+        check(!panel->engine.paused(), "Play resumes the side panel's music");
+        // The arrow: Panel <-> Strip.
+        app.applyMusicUiEvent(MusicUiEvent::ArrowTab);
+        check(!app.musicPanelOpen_ && app.musicUiState() == MusicUiState::Strip, "the arrow pushes the panel back (A)");
+        app.applyMusicUiEvent(MusicUiEvent::ArrowTab);
+        check(app.musicPanelOpen_ && app.musicUiState() == MusicUiState::Panel, "the arrow pops it out again (B)");
+        // Add to Queue / Play Next go to the panel's queue; the vault is refused.
+        check(app.musicQueueTargetSlot() == App::kBackgroundMusicSlot,
+              "with no music screen, Add to Queue targets the side panel's queue");
+        check(app.addTracksToMusicQueue(App::kBackgroundMusicSlot, {last}, false, false) && panel->queue.size() == 2,
+              "Add to Queue appends to the side panel's queue");
+        check(!app.addTracksToMusicQueue(App::kBackgroundMusicSlot, {home + "/secret.pvrv"}, true, false) &&
+                  panel->queue.size() == 2 && musicCanMinimize(panel->queue.paths()),
+              "the side panel's queue refuses a vault track");
+        // Maximize (C) and Minimize (B again).
+        if (!app.restoreBackgroundMusic()) {
+            check(false, "Maximize puts the side panel's music on a screen");
+            return;
+        }
+        check(app.musicUiState() == MusicUiState::Screen && app.backgroundRestoreSlot_ < 0, "Maximize: on a screen (C)");
+        app.musicPanelOpen_ = false;
+        check(app.minimizeMusic() && app.musicPanelOpen_ && app.musicUiState() == MusicUiState::Panel,
+              "Minimize from the screen pops the panel out again (B)");
+        // Opening another file replaces the panel's queue (one music at a time).
+        app.stopBackgroundMusic();
+        check(app.musicUiState() == MusicUiState::None && !app.renderer_.miniPlayer_.active, "Close: no music UI");
+        panel = &app.screens_[App::kBackgroundMusicSlot];
+        panel->engine.setAudioSinkForTest(silent);
+        check(app.openMusicInPanel(last, {first, last}, true) && panel->queue.size() == 2 &&
+                  panel->queue.current() == 1,
+              "Play Folder music opens in the panel with the folder's list from the chosen track");
+        pump(update, opened);
+        app.stopBackgroundMusic();
+        // A playlist file: read on a worker, then the panel plays it.
+        panel = &app.screens_[App::kBackgroundMusicSlot];
+        panel->engine.setAudioSinkForTest(silent);
+        const std::string m3u = home + "/panel-list.m3u";
+        std::ofstream(m3u) << "#EXTM3U\n" << first << "\n" << last << "\n";
+        if (!app.openMusicRouted(m3u)) {
+            check(false, "a playlist file the user opens is taken by the side panel route");
+            return;
+        }
+        const bool listed = pump([&] { app.pollPanelPlaylistOpen(); },
+                                 [&] { return !app.panelPlaylistOpen_ && app.backgroundRestoreSlot_ >= 0; });
+        check(listed && panel->queue.size() == 2 && panel->linkedPlaylist != nullptr && app.musicPanelOpen_ &&
+                  !app.slotActive(0),
+              "a playlist file opens in the side panel (its queue, linked for saving), no screen");
+        pump(update, opened);
+        app.stopBackgroundMusic();
+        app.settings_.setMusicPanelTab(0);
+        app.settings_.setMusicPanelPin(false);
+    }
+#endif
 
     static void run(const std::string& home) {
         std::printf("== Playlist open and library actions in App\n");
@@ -3153,6 +3420,119 @@ static void testLyricsTabLayout() {
           "stage 6: the tabs stay active on the Lyrics tab");
 }
 
+// Stage S2: the music side panel's layout (panel-local metres) and its hit test.
+static void testMusicPanelLayout() {
+    std::printf("== Music side panel layout / hit test\n");
+    namespace dl = pixelvr::dock;
+    const float tsList[] = {0.85f, 1.0f, 1.2f, 1.5f, 1.75f};
+    const float distList[] = {1.2f, 1.9f, 3.5f};
+    for (float ts : tsList) {
+        for (float dist : distList) {
+            char tag[64];
+            std::snprintf(tag, sizeof(tag), " (ts %.2f, %.1f m)", ts, dist);
+            const MusicPanelLayout p = computeMusicPanelLayout(dist, ts);
+            const float eps = 1e-4f;
+            // Header: tabs and buttons inside the panel, side by side, no overlaps.
+            bool headerOk = p.headerY + p.tabHh <= p.hh + eps && p.headerY - p.tabHh > 0.0f;
+            for (int i = 0; i < 3; ++i) {
+                headerOk = headerOk && p.tabL[i] >= -p.hw && p.tabR[i] <= p.headerBtnX[0] - p.headerBtnR;
+                if (i > 0) headerOk = headerOk && p.tabL[i] >= p.tabR[i - 1] - eps;
+            }
+            for (int i = 0; i < 3; ++i) {
+                headerOk = headerOk && p.headerBtnX[i] + p.headerBtnR <= p.hw + eps;
+                if (i > 0) headerOk = headerOk && p.headerBtnX[i] - p.headerBtnR >= p.headerBtnX[i - 1] + p.headerBtnR;
+            }
+            check(headerOk, std::string("panel header: tabs and Pin / Maximize / Close fit without overlaps") + tag);
+            // Now Playing: cover, text lines, progress, times, transport, volume stacked top to bottom.
+            const float headerBottom = p.headerY - p.tabHh;
+            float y = p.coverCy + p.coverHalf;
+            bool stackOk = y <= headerBottom - 0.010f && p.coverHalf >= 0.090f - eps && p.coverHalf <= p.hw;
+            y = p.coverBottom();
+            auto line = [&](float cy, float h) {
+                if (h <= 0.0f) return;
+                stackOk = stackOk && cy + 0.5f * h <= y + eps;
+                y = cy - 0.5f * h;
+            };
+            line(p.titleY, p.titleH);
+            line(p.artistY, p.artistH);
+            line(p.albumY, p.albumH);
+            line(p.formatY, p.formatH);
+            stackOk = stackOk && p.progressY + p.progressHitHh <= y + eps;
+            stackOk = stackOk && p.timesY + 0.5f * p.timesH <= p.progressY - p.progressHh + eps;
+            stackOk = stackOk && p.transportY + p.playR <= p.timesY - 0.5f * p.timesH + 0.012f;
+            stackOk = stackOk && p.volumeY + p.volumeHh <= p.transportY - p.playR + 0.012f;
+            stackOk = stackOk && p.volumeY - p.volumeHh >= -p.hh;
+            check(stackOk, std::string("Now Playing: cover, title, artist, progress, times, transport, volume stacked inside") + tag);
+            check(p.titleH > 0.0f && p.artistH > 0.0f, std::string("Now Playing: title and artist always shown") + tag);
+            // Targets: at least the dock's minimum (3.6 cm buttons, 5 mm bars with a wide hit band).
+            check(p.transportHitR >= 0.036f && p.playHitR >= p.transportHitR && p.headerBtnHitR >= 0.030f &&
+                      p.progressHitHh >= 0.020f && p.volumeHh >= 0.020f && p.tabHh + p.tabHitPad >= 0.030f,
+                  std::string("panel targets keep their minimum size") + tag);
+            // Queue / Lyrics: the music view's queue body at half scale, inside the panel, under the header.
+            const MusicViewLayout& l = p.list;
+            const float u = kMusicPanelUnit;
+            const bool listInside = l.showQueuePanel && l.tabW <= 0.0f &&
+                                    (l.panelCy + l.panelHh) * u <= headerBottom + eps &&
+                                    (l.panelCy - l.panelHh) * u >= -p.hh - eps && (l.panelCx + l.panelHw) * u <= p.hw + eps &&
+                                    (l.panelCx - l.panelHw) * u >= -p.hw - eps;
+            check(listInside, std::string("Queue / Lyrics body inside the panel, below its header (no tabs of its own)") + tag);
+            check(l.visibleRows >= 4, std::string("Queue tab shows at least 4 rows") + tag);
+            // Hit ids at the centres of every control, per tab.
+            bool hitsOk = true;
+            const int tabIds[3] = {kMusicHitPanelTabNow, kMusicHitPanelTabQueue, kMusicHitPanelTabLyrics};
+            const int headIds[3] = {kMusicHitPanelPin, kMusicHitPanelMaximize, kMusicHitPanelClose};
+            for (int t = 0; t < 3; ++t) {
+                const MusicPanelTab tab = static_cast<MusicPanelTab>(t);
+                for (int i = 0; i < 3; ++i) {
+                    hitsOk = hitsOk && hitTestMusicPanel(p, tab, p.tabCx(i), p.headerY, 0, 10, false) == tabIds[i];
+                    hitsOk = hitsOk && hitTestMusicPanel(p, tab, p.headerBtnX[i], p.headerY, 0, 10, false) == headIds[i];
+                    // (the tab edges touch: either neighbour, never the bare panel)
+                    hitsOk = hitsOk && hitTestMusicPanel(p, tab, p.tabL[i] + 0.001f, p.headerY + p.tabHh, 0, 10, false) == tabIds[i];
+                }
+                hitsOk = hitsOk && hitTestMusicPanel(p, tab, p.hw + 0.01f, 0.0f, 0, 10, false) == kMusicHitNone;
+                hitsOk = hitsOk && hitTestMusicPanel(p, tab, 0.0f, p.hh + 0.01f, 0, 10, false) == kMusicHitNone;
+                hitsOk = hitsOk && hitTestMusicPanel(p, tab, p.hw - 0.002f, -p.hh + 0.002f, 0, 10, false) == kMusicHitPanelBody;
+            }
+            const MusicPanelTab now = MusicPanelTab::Now;
+            const int trIds[5] = {kMusicHitPanelRepeat, kMusicHitPanelPrevious, kMusicHitPanelPlay, kMusicHitPanelNext,
+                                  kMusicHitPanelShuffle};
+            for (int i = 0; i < 5; ++i) {
+                hitsOk = hitsOk && hitTestMusicPanel(p, now, p.transportX[i], p.transportY, 0, 10, false) == trIds[i];
+            }
+            hitsOk = hitsOk && hitTestMusicPanel(p, now, 0.0f, p.progressY, 0, 10, false) == kMusicHitPanelProgress;
+            hitsOk = hitsOk && hitTestMusicPanel(p, now, -p.progressHw, p.progressY + 0.015f, 0, 10, false) == kMusicHitPanelProgress;
+            hitsOk = hitsOk && hitTestMusicPanel(p, now, 0.5f * (p.volumeBarL() + p.volumeBarR()), p.volumeY, 0, 10, false) ==
+                                   kMusicHitPanelVolume;
+            hitsOk = hitsOk && hitTestMusicPanel(p, now, -p.volumeHw + 0.5f * p.muteW, p.volumeY, 0, 10, false) ==
+                                   kMusicHitPanelMute;
+            hitsOk = hitsOk && hitTestMusicPanel(p, now, 0.0f, p.coverCy, 0, 10, false) == kMusicHitPanelBody;
+            // Queue: the first row's centre is that row (in panel metres); Lyrics: the body is the list.
+            float rcx = 0, rcy = 0, rhw = 0, rhh = 0;
+            if (l.rowRect(0, rcx, rcy, rhw, rhh)) {
+                hitsOk = hitsOk && hitTestMusicPanel(p, MusicPanelTab::Queue, (rcx - 0.5f * rhw) * u, rcy * u, 5, 10, false) == 5;
+                hitsOk = hitsOk && hitTestMusicPanel(p, MusicPanelTab::Lyrics, rcx * u, rcy * u, 5, 10, false) == kMusicHitList;
+            } else {
+                hitsOk = false;
+            }
+            check(hitsOk, std::string("panel hit ids: header per tab, transport / bars on Now Playing, rows on Queue") + tag);
+            check(std::fabs(musicPanelProgressAt(p, -p.progressHw)) < 1e-4f &&
+                      std::fabs(musicPanelProgressAt(p, p.progressHw) - 1.0f) < 1e-4f &&
+                      std::fabs(musicPanelVolumeAt(p, p.volumeBarR()) - 1.0f) < 1e-4f &&
+                      musicPanelVolumeAt(p, p.volumeBarL() - 0.05f) == 0.0f,
+                  std::string("progress / volume bars map their ends to 0 and 1") + tag);
+        }
+    }
+    // The panel's size is the layout's, its bottom the dock outline's (with and without the screen row).
+    for (int row = 0; row < 2; ++row) {
+        const dl::Rect r = dl::musicPanelRect(row != 0);
+        check(std::fabs(r.bottom() - dl::dockOutlineBottom(row != 0, true)) < 1e-5f &&
+                  std::fabs(r.hw - kMusicPanelHalfW) < 1e-5f && std::fabs(r.hh - kMusicPanelHalfH) < 1e-5f &&
+                  r.left() >= dl::kDockHalfW + dl::kMusicPanelGap - 1e-5f,
+              std::string("panel rect: right of the dock, its bottom on the dock outline's") +
+                  (row ? " (screen row on)" : " (no screen row)"));
+    }
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) {
         std::printf("usage: music_test <scratch dir>\n");
@@ -3178,7 +3558,10 @@ int main(int argc, char** argv) {
     testBrowserMusicVisibility(home);
     testStalledServerNonBlocking();
     testMusicDock();
+    testMusicStripMode();
     testBackgroundMusicPolicy();
+    testMusicUiTransitions();
+    testBackgroundOpenQueuePlans();
     testPreviousTrackRule();
     testBumperTapGate();
     testMusicQueueScrollGate();
@@ -3199,6 +3582,7 @@ int main(int argc, char** argv) {
     testLrcParser();
     testSidecarLyrics();
     testLyricsTabLayout();
+    testMusicPanelLayout();
 
     std::printf("\n%d checks, %d failed, %d skipped\n", checks, failures, skips);
     return failures == 0 ? 0 : 1;

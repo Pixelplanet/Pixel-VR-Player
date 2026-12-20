@@ -5,9 +5,12 @@
 // Also: which Settings choices open the picker dialog at each Text Size (measured with the bundled
 // UI font), that explanations wrap in full on the status line and in the picker, and the picker's
 // answer reaching the setting.
+// Also: the dock's Now Playing strip (gfx/dock_layout.hpp): its rows, targets and text room.
 //
 //   ui_color_test [font dir]   (default: the source tree's assets/fonts)
 
+#include "app/music_queue.hpp"
+#include "gfx/dock_layout.hpp"
 #include "gfx/frame_step_plate.hpp"
 #include "gfx/text_atlas.hpp"
 #include "gfx/ui_text_measure.hpp"
@@ -121,7 +124,72 @@ void pickerLogicChecks() {
     check(S.first == 0 && S.last == 1 && !S.moreAbove && !S.moreBelow, "a short picker shows every option");
 }
 
+// The dock's geometry (gfx/dock_layout.hpp): the Now Playing strip at its bottom, and nothing above the
+// dock moved for it.
+void dockLayoutChecks() {
+    namespace dl = pixelvr::dock;
+    namespace fsp = pixelvr::frame_step_plate;
+    const auto near = [](float a, float b) { return std::fabs(a - b) < 1e-5f; };
+    // Unchanged from before the strip (HEAD ad5bcc1): the filmstrip band and the hint / tooltip row.
+    check(near(dl::stripCentreY(), -0.644f) && near(dl::stripRoomY(), 0.152f), "dock: the filmstrip band is where it was");
+    check(near(dl::dockOverlayY(false), -0.680f) && near(dl::dockOverlayY(true), -0.528f) &&
+              near(dl::dockOverlayY(true, 0.25f), -0.278f) && near(dl::dockOverlayY(false, 0.25f), -0.430f),
+          "dock: the hint / tooltip / gauge row is where it was (with the filmstrip and the 3D panel)");
+    check(near(dl::dockOutlineBottom(false, false), -1.18f) && near(dl::dockOutlineBottom(true, false), -1.28f) &&
+              near(dl::dockOutlineBottom(false, true), -1.28f) && near(dl::dockOutlineBottom(true, true), -1.38f),
+          "dock: the outline grows 10 cm down for the strip (and the multi-screen row)");
+    const dl::Rect o = dl::dockOutline(true, true);
+    check(near(o.top(), dl::kBarY + dl::kDockHalfH) && near(o.bottom(), -1.38f) && near(o.hw, dl::kDockHalfW),
+          "dock: its top edge and width never change");
+
+    bool targets = true, between = true, outside = true, rows = true, panel = true;
+    for (const bool rowOn : {false, true}) {
+        const float cy = dl::musicStripCentreY(rowOn);
+        const float top = dl::musicStripTopY(rowOn);
+        // The strip lies under the dock body (and its multi-screen row), the plate and the row's buttons.
+        rows = rows && near(top, dl::kBarY - dl::kDockHalfH - (rowOn ? dl::kDockScreenRowExtra : 0.0f));
+        rows = rows && top < dl::kBarY - (fsp::kBelowBar + fsp::kHalfH);
+        if (rowOn) rows = rows && top < dl::kBarY - (dl::kScreenRowBelowBar + dl::kScreenRowButtonHalf);
+        rows = rows && near(top - dl::kMusicStripH, dl::dockOutlineBottom(rowOn, true));
+        for (const bool transport : {false, true}) {
+            auto id = [&](float x, float y) { return dl::hitTestMusicStrip(x, y, rowOn, transport).id; };
+            auto on = [&](float x, float y) { return dl::hitTestMusicStrip(x, y, rowOn, transport).onStrip; };
+            const int ids[3] = {dl::kStripPrevious, dl::kStripPlayPause, dl::kStripNext};
+            for (int i = 0; i < 3; ++i) {
+                const float bx = dl::kMusicStripBtnX[i];
+                const int want = transport ? ids[i] : -1;
+                targets = targets && id(bx, cy) == want && id(bx + 0.039f, cy) == want && id(bx - 0.039f, cy) == want &&
+                          id(bx, cy + 0.039f) == want && id(bx, cy - 0.039f) == want;
+                between = between && on(bx + 0.045f, cy) && id(bx + 0.045f, cy) == -1;
+            }
+            targets = targets && id(dl::kMusicStripArrowX, cy) == dl::kStripArrow &&
+                      id(dl::kMusicStripArrowX + 0.036f, cy) == dl::kStripArrow &&
+                      id(dl::kMusicStripArrowX - 0.036f, cy + 0.049f) == dl::kStripArrow;
+            targets = targets && id(dl::kMusicStripCoverX, cy) == dl::kStripArrow && id(-0.50f, cy - 0.03f) == dl::kStripArrow &&
+                      id(-0.335f, cy) == dl::kStripArrow;
+            between = between && on(-0.32f, cy) && id(-0.32f, cy) == -1 && id(0.0f, cy) == -1 && id(0.80f, cy) == -1 &&
+                      on(-0.915f, cy) && id(-0.915f, cy) == -1;
+            outside = outside && !on(0.0f, cy + 0.0505f) && !on(0.0f, cy - 0.0505f) && !on(-0.93f, cy) &&
+                      !on(dl::kMusicStripArrowX + 0.038f, cy) && !on(dl::kMusicStripArrowX, cy + 0.0505f) &&
+                      !on(0.48f, dl::kBarY - dl::kDockHalfH + 0.01f);
+        }
+        const dl::Rect pr = dl::musicPanelRect(rowOn);
+        panel = panel && near(pr.bottom(), dl::dockOutlineBottom(rowOn, true)) && near(pr.left(), 0.96f) &&
+                near(pr.right(), 1.60f) && near(pr.top() - pr.bottom(), 0.92f);
+    }
+    check(targets, "strip: |< || >| (only with a screen open), the arrow tab and the cover / title zone at centres and edges");
+    check(between, "strip: between its targets the band catches the laser with no target");
+    check(outside, "strip: nothing outside its band (or the arrow tab) is taken");
+    check(rows, "strip: under the dock body, the frame-step plate and the multi-screen row, never on them");
+    check(panel, "side panel: right of the dock, bottom-aligned with the dock and its strip");
+    const float panelWindowLeft = dl::kDockHalfW + dl::kMusicPanelGap - dl::kMusicPanelMargin;
+    check(dl::kMusicStripArrowX + dl::kMusicStripArrowHw < panelWindowLeft &&
+              dl::kFilmstripHalfW + dl::kFilmstripReturnGap + 2.0f * dl::kFilmstripReturnR < panelWindowLeft,
+          "the arrow tab and the filmstrip's return button stay left of the side panel's window");
+}
+
 int main(int argc, char** argv) {
+    dockLayoutChecks();
     char tmpl[] = "/tmp/pvr-colour-test-XXXXXX";
     const char* home = mkdtemp(tmpl);
     if (!home) {
@@ -494,6 +562,59 @@ int main(int argc, char** argv) {
             check(usualFull, "frame step: an H:MM:SS.mmm readout with a 6-digit frame keeps its full size");
             check(digitsInside, "frame step: the readout's digits stay inside the plate (5 mm margins)");
             check(plateInDock, "frame step: the plate stays between the flank pills");
+
+            // The dock's Now Playing strip: its two lines fit the 10 cm row, the time fits its room (or
+            // shrinks a little, never below 70 %), and a usual title shows in full.
+            namespace dl = pixelvr::dock;
+            bool linesFit = true, timeFits = true, titleFull = true;
+            for (int ti = 0; ti < 5; ++ti) {
+                {
+                    std::ofstream f(conf);
+                    f << "ui_text_scale=" << ti << "\n";
+                }
+                SettingsMenu m;
+                const float ts = m.uiTextScale();
+                const float tSize = dl::musicStripTitleSize(ts), aSize = dl::musicStripArtistSize(ts);
+                linesFit = linesFit && tSize + aSize + 0.012f <= 0.090f &&
+                           dl::kMusicStripTitleDy + 0.5f * tSize <= 0.5f * dl::kMusicStripH &&
+                           dl::kMusicStripArtistDy - 0.5f * aSize >= -0.5f * dl::kMusicStripH &&
+                           tSize >= uitok::kTextCaption * 0.85f && aSize >= uitok::kTextCaption * 0.85f;
+                const float timeW = uiTextWidth(reg, &bold, uitok::kTextCaption, ts, "59:59 / 59:59");
+                const float k = dl::musicStripTimeScale(timeW);
+                timeFits = timeFits && k >= 0.70f && timeW * k <= dl::kMusicStripTimeMaxW + 1e-5f;
+                // (Sizes in metres at this Text Size: measured as the renderer draws them.)
+                const float titleW = uiTextWidth(reg, &bold, tSize / ts, ts, "Midnight City (Live)");
+                titleFull = titleFull && titleW <= dl::kMusicStripTextR - dl::kMusicStripTextL;
+                std::printf("      Text Size %s strip: title %.4f, artist %.4f, time %.3f m (x%.2f), title %.3f m of %.3f\n",
+                            kSizes[ti], tSize, aSize, timeW, k, titleW, dl::kMusicStripTextR - dl::kMusicStripTextL);
+            }
+            check(linesFit, "strip: title and artist fit the 10 cm row at every Text Size");
+            check(timeFits, "strip: \"59:59 / 59:59\" fits its room (shrunk at most to 70 %) at every Text Size");
+            check(titleFull, "strip: a 20-character title shows in full at every Text Size (longer ones end in ...)");
+
+            // The music side panel's header tabs (stage S2): each label fits its tab, shrunk at most to 75 %.
+            bool tabsFit = true;
+            const pixelvr::MusicPanelLayout pl0 = pixelvr::computeMusicPanelLayout(1.9f, 1.2f);
+            const char* tabNames[3] = {"Now Playing", "Queue", "Lyrics"};
+            for (int ti = 0; ti < 5; ++ti) {
+                {
+                    std::ofstream f(conf);
+                    f << "ui_text_scale=" << ti << "\n";
+                }
+                SettingsMenu m;
+                const float ts = m.uiTextScale();
+                const pixelvr::MusicPanelLayout pl = pixelvr::computeMusicPanelLayout(1.9f, ts);
+                float worst = 1.0f;
+                for (int i = 0; i < 3; ++i) {
+                    const float avail = 2.0f * pl0.tabHw(i) - 0.016f;  // (as the renderer: inset 8 mm a side)
+                    const float w = uiTextWidth(reg, &bold, pl.tabLabelH / ts, ts, tabNames[i]);
+                    const float k = std::min(1.0f, 0.92f * avail / std::max(0.001f, w));
+                    worst = std::min(worst, k);
+                }
+                tabsFit = tabsFit && worst >= 0.75f;
+                std::printf("      Text Size %s side panel tabs: smallest label scale x%.2f\n", kSizes[ti], worst);
+            }
+            check(tabsFit, "side panel: Now Playing / Queue / Lyrics fit their tabs (shrunk at most to 75 %) at every Text Size");
         }
     }
 #else

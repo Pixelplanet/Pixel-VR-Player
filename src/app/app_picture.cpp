@@ -1389,12 +1389,12 @@ void App::pollFolderPlay() {
         }
         if (job->purpose == FolderPlayJob::Purpose::AddToPlaylist) {
             openPlaylistPicker(tracks);
-        } else if (job->queueSlot >= 0 && job->queueSlot < VulkanRenderer::kMaxVideoSlots &&
-                   isMusicScreen(job->queueSlot)) {
-            const bool playNext = job->purpose == FolderPlayJob::Purpose::PlayNext;
-            screens_[job->queueSlot].queue.addTracks(tracks, playNext);
-            updateMusicView(job->queueSlot);
-            showNotice(playNext ? "Added folder tracks to play next" : "Added folder tracks to queue");
+        } else if ((job->queueSlot >= 0 && job->queueSlot < VulkanRenderer::kMaxVideoSlots &&
+                    isMusicScreen(job->queueSlot)) ||
+                   (job->queueSlot == kBackgroundMusicSlot && backgroundRestoreSlot_ >= 0 &&
+                    !screens_[kBackgroundMusicSlot].queue.empty())) {
+            // (A music screen's queue, or the side panel's: that one refuses the vault's tracks.)
+            addTracksToMusicQueue(job->queueSlot, tracks, job->purpose == FolderPlayJob::Purpose::PlayNext, true);
         } else {
             showNotice("The music queue closed before the folder finished scanning", true);
         }

@@ -352,24 +352,57 @@ public:
         kMusicTabQueue = pixelvr::kMusicHitTabQueue,
         kMusicTabLyrics = pixelvr::kMusicHitTabLyrics
     };
+    // The background music's side panel (docs/concepts/MUSIC_PANEL_CONCEPT.md stage S2) takes the view
+    // slot after the screens: setMusicView(kMusicPanelViewSlot, ...) fills its Queue / Lyrics body and its
+    // Now Playing text, musicHover() reports this slot while the laser is on the panel.
+    static constexpr int kMusicPanelViewSlot = kMaxVideoSlots;
     void setMusicView(int slot, const MusicView& view) {
-        if (slot >= 0 && slot < kMaxVideoSlots) {
+        if (slot >= 0 && slot <= kMusicPanelViewSlot) {
             musicViews_[slot] = view;
             if (!view.active) musicAdaptive_[slot] = {};
         }
     }
     int musicVisibleRows(int slot) const {
-        if (slot < 0 || slot >= kMaxVideoSlots || !musicAdaptive_[slot].valid) return kMusicRows;
+        if (slot < 0 || slot > kMusicPanelViewSlot || !musicAdaptive_[slot].valid) return kMusicRows;
         return musicLayouts_[slot].visibleRows;
     }
     bool musicLayoutValid(int slot) const {
-        return slot >= 0 && slot < kMaxVideoSlots && musicAdaptive_[slot].valid;
+        return slot >= 0 && slot <= kMusicPanelViewSlot && musicAdaptive_[slot].valid;
     }
-    // What the laser points at on a music view (and on which screen).
+    // What the laser points at on a music view (and on which screen, or kMusicPanelViewSlot: the panel).
     int musicHover(int& slot) const {
         slot = musicHoverSlot_;
         return musicHoverId_;
     }
+    // The side panel's state (the App owns it; the text and the queue come with setMusicView above).
+    struct MusicPanel {
+        bool open = false;     // popped out (the strip's arrow reads "<")
+        bool visible = false;  // the App lets it show now (background music, no hub / dialog / move)
+        bool pinned = false;   // stays while the dock fades
+        int tab = 0;           // MusicPanelTab
+        bool paused = false;
+        double elapsed = 0.0;  // seconds; duration 0 = not known
+        double duration = 0.0;
+        float volume = 1.0f;
+        bool muted = false;
+        int repeat = 0;        // MusicQueue::Repeat as int (0 Off, 1 All, 2 One)
+        bool shuffle = false;
+        std::string cover;     // the track's path (the cover thumbnail's key)
+        std::string status;    // a network pause's message (replaces the times)
+    };
+    void setMusicPanel(const MusicPanel& p);
+    // True while the panel is on screen (its layer or the eye-pass fallback draws it).
+    bool musicPanelShown() const { return musicPanelDrawn_; }
+    // The laser is on the panel (it takes the ray); x across it in panel-local metres for a bar drag.
+    bool musicPanelFocused() const { return musicHoverSlot_ == kMusicPanelViewSlot; }
+    float musicPanelPointerX() const { return musicPanelPointerX_; }
+    // The panel's layout as last drawn (the App maps a bar drag with it).
+    const MusicPanelLayout& musicPanelLayout() const { return musicPanelLayout_; }
+    // The panel's big cover (a square RGBA picture of the playing track, from MediaEngine::takeCoverRgba);
+    // until one is there the strip's thumbnail is used.
+    void updateMusicPanelCover(const std::string& path, const uint8_t* rgba, int width, int height,
+                               uint64_t serial);
+    void clearMusicPanelCover();
 
     // Livestream: 0 = no, 1 = live but behind, 2 = at the live edge. The
     // timeline's right end is then live and the readout shows "LIVE".
@@ -475,29 +508,42 @@ public:
         bool repeatLit = false;
         bool shuffleLit = false;
         bool middleRightVisible = false;
+        // Background music with no screen open (the music-only dock): the dock plays the background
+        // queue and its middle-right pill is "Maximize" (brings the music screen back), always shown.
+        bool background = false;
         std::string repeatLabel;
         std::string repeatTip;
         std::string seekBackTip;
         std::string seekFwdTip;
     };
     void setMusicDock(const MusicDock& d);
+    // Background music: the hub's mini-player and the dock's Now Playing strip (its bottom row,
+    // gfx/dock_layout.hpp).
     struct MiniPlayer {
         bool active = false;
         bool paused = false;
         std::string title;
         std::string artist;
         std::string cover;
+        double elapsed = 0.0;        // seconds (the strip's progress line and "1:48 / 4:12")
+        double duration = 0.0;       // 0 = not known (no line, no time)
+        bool showTransport = false;  // |< || >| on the strip: a screen is open (the dock is that screen's)
+        bool panelOpen = false;      // the side panel is popped out (the arrow reads "<"); stage S2
+        std::string status;          // replaces the artist line (a network pause's message)
     };
     static constexpr int kMiniPlayerPrevious = 100;
     static constexpr int kMiniPlayerPlayPause = 101;
     static constexpr int kMiniPlayerNext = 102;
     static constexpr int kMiniPlayerRestore = 103;
     static constexpr int kMiniPlayerClose = 104;
+    // The dock strip's arrow tab (and its cover / title zone): pops the side panel out / in (S2; until
+    // then it brings the music screen back). 100..102 are the strip's |< || >| as well.
+    static constexpr int kMusicStripArrow = 105;
     void setMiniPlayer(const MiniPlayer& player) { miniPlayer_ = player; }
     void updateMiniPlayerCover(const std::string& path, const uint8_t* rgba, int width, int height,
                                uint64_t version);
     void clearMiniPlayerCover();
-    bool miniPlayerFocused() const { return pointerButton_ >= kMiniPlayerPrevious && pointerButton_ <= kMiniPlayerClose; }
+    bool miniPlayerFocused() const { return pointerButton_ >= kMiniPlayerPrevious && pointerButton_ <= kMusicStripArrow; }
     // The free left pill (where Recenter was) on a video screen's dock: "Loop: Off" / "Loop: On".
     // `available` false hides it (no video, a web page, music, a picture screen).
     void setLoopPill(bool available, bool on);
@@ -1045,6 +1091,7 @@ public:
         Minus = 49,         // queue row: remove
         FrameBack = 50,     // frame step back (a film frame with a triangle pointing left)
         FrameFwd = 51,      // frame step forward
+        Pin = 52,           // a push pin (the music panel stays while the dock fades)
         GlassPanel = 25, // rounded box with bevel + eye-dependent reflection sheen
     };
 
@@ -1127,6 +1174,10 @@ public:
     // What the laser is on in the dock, for keeping it up while aimed at: -2 = not the dock, -1 = its
     // plate, a CtrlButton, 100 + a twentieth of the timeline, or 200 = the time readout.
     int dockHoverKey() const {
+        // The music side panel keeps the dock up like the dock itself (it fades with it).
+        if (pointerActive_ && musicHoverSlot_ == kMusicPanelViewSlot) {
+            return 1000 + (musicHoverId_ >= kMusicHitList ? musicHoverId_ - kMusicHitList : 500 + musicHoverId_ % 100);
+        }
         if (!pointerActive_ || !pointerOnDock_) return -2;
         if (pointerOnTimeline_) return 100 + static_cast<int>(pointerScrub_ * 20.0f);
         if (pointerOnTimeToggle_) return 200;
@@ -1483,6 +1534,10 @@ private:
         int32_t px = 0, py = 0, pw = 0, ph = 0;
         float cx = 0.0f, cy = 0.0f, hw = 1.0f, hh = 1.0f;
         float headPos[3] = {0.0f, 0.0f, 0.0f};
+        // The music side panel's own layer (musicPanelSwapchain_): the window is in panel-local metres
+        // (origin = the panel's centre) and the pass draws only the panel.
+        bool musicPanel = false;
+        float fade = 1.0f;  // its content's opacity (fade in / out with the dock)
     };
     // Shared body of renderView (eye pass, layer == nullptr) and renderUiLayer.
     void recordView(uint32_t viewIndex, uint32_t imageIndex, const XrView& view,
@@ -1686,6 +1741,37 @@ private:
     // the screen layers (see renderLayersBefore).
     CompositionLayer uiLayer_{};
     bool uiLayerPending_ = false;
+    // The music side panel's own layer (stage S2): right of the dock, recorded in renderLayersBefore
+    // and submitted right after uiLayer_. Redrawn only when its content changes (musicPanelKey_);
+    // otherwise the last released image is shown again. Without it (no layers, or its swapchain
+    // failed) the eye passes draw the panel.
+    static constexpr int kMusicPanelLayerW = 1024;
+    static constexpr int kMusicPanelLayerH = 1280;
+    ViewSwapchain musicPanelSwapchain_;
+    ViewTargets musicPanelTargets_;
+    bool musicPanelLayerReady_ = false;
+    CompositionLayer musicPanelLayer_{};
+    bool musicPanelLayerPending_ = false;
+    bool musicPanelImageValid_ = false;  // an image was released since the swapchain was made
+    std::string musicPanelKey_;          // what the last released image shows (empty: nothing)
+    MusicPanel musicPanel_;
+    MusicPanelLayout musicPanelLayout_ = computeMusicPanelLayout(1.9f, 1.2f);
+    float musicPanelAnim_ = 0.0f;     // 0 = pushed in, 1 = popped out (the drawer slides from the dock)
+    float musicPanelAlpha_ = 0.0f;    // fades with the dock (pinned: stays)
+    bool musicPanelDrawn_ = false;    // on screen this frame (hit tests)
+    bool musicPanelOnEye_ = false;    // the eye passes draw it this frame (no layer)
+    float musicPanelPointerX_ = 0.0f;
+    float musicPanelPointerY_ = 0.0f;
+    std::chrono::steady_clock::time_point musicPanelAnimT_{};
+    // The panel's visible window this frame (panel-local metres, the drawer's reveal applied) and its
+    // centre in panel space; set by updateMusicPanelState().
+    float musicPanelCx_ = 0.0f, musicPanelCy_ = 0.0f;
+    float musicPanelVisL_ = 0.0f;  // left edge of the revealed part, panel-local
+    void updateMusicPanelState();
+    std::string musicPanelContentKey() const;
+    void renderMusicPanelLayer(XrContext& xr, const XrView* views, uint32_t viewCount);
+    // The panel pose (flat quad at its centre) for the eye-pass fallback / the layer.
+    math::Mat4 musicPanelPose(const math::Mat4& base, float bendR, float cx, float cy) const;
 
     VkInstance instance_ = VK_NULL_HANDLE;
     VkPhysicalDevice physicalDevice_ = VK_NULL_HANDLE;
@@ -1820,9 +1906,9 @@ private:
     ChapterList transportChapters_;
     float volumeDisplay_ = 1.0f;
     bool volumeMuted_ = false;
-    MusicView musicViews_[kMaxVideoSlots];
-    MusicViewLayout musicLayouts_[kMaxVideoSlots];
-    MusicViewAdaptiveState musicAdaptive_[kMaxVideoSlots];
+    MusicView musicViews_[kMaxVideoSlots + 1];         // + the side panel (kMusicPanelViewSlot)
+    MusicViewLayout musicLayouts_[kMaxVideoSlots + 1];
+    MusicViewAdaptiveState musicAdaptive_[kMaxVideoSlots + 1];
     // MU1 stage 6: the word-wrapped lyric lines, cached per slot keyed by (serial, width, scale)
     // so the wrap (a binary search with a substring per step) runs only when the window or the
     // layout changes, not per eye per frame.
@@ -1832,7 +1918,7 @@ private:
         float scale = 0.0f;
         std::vector<std::pair<int, std::string>> lines;  // (absolute line, wrapped text)
     };
-    LyricWrapCache lyricWrapCache_[kMaxVideoSlots];
+    LyricWrapCache lyricWrapCache_[kMaxVideoSlots + 1];  // per window: the screens, then the panel
     float headPos_[3] = {0.0f, 0.0f, 0.0f};
     bool headPosValid_ = false;
     int musicHoverSlot_ = -1;
@@ -1940,7 +2026,8 @@ private:
     static constexpr int kScrubThumbSlot = 12;
     static constexpr int kSubPicThumbSlot = 13;  // + screen slot: that screen's subtitle picture
     static constexpr int kMiniPlayerThumbSlot = kSubPicThumbSlot + kMaxVideoSlots;
-    CardThumbnail cardThumbs_[kMiniPlayerThumbSlot + 1];
+    static constexpr int kMusicPanelCoverSlot = kMiniPlayerThumbSlot + 1;  // the side panel's big cover
+    CardThumbnail cardThumbs_[kMusicPanelCoverSlot + 1];
     struct SubPicture {
         uint64_t id = 0;  // 0 = none
         int canvasW = 0, canvasH = 0, x = 0, y = 0, w = 0, h = 0;
@@ -2108,7 +2195,7 @@ private:
     // Per-pass glyph instance buffers (host-visible, persistently mapped): text
     // is appended during renderView and drawn in a few instanced batches.
     // [0], [1] = eyes, [2] = UI layer pass.
-    static constexpr int kRenderPasses = 4;   // + [3] = screen / cursor layer copies
+    static constexpr int kRenderPasses = 5;   // + [3] = screen / cursor layer copies, [4] = the music panel layer
     VkBuffer glyphBuffer_[kRenderPasses] = {};
     VkDeviceMemory glyphMemory_[kRenderPasses] = {};
     void* glyphMapped_[kRenderPasses] = {};
@@ -2492,7 +2579,7 @@ private:
     // end pairs (see the pair ids in vulkan_renderer.cpp); a frame's slot is
     // read (no wait) just before it is reused, kTsFrames frames later.
     static constexpr int kTsFrames = 4;
-    static constexpr int kTsPairs = 10;
+    static constexpr int kTsPairs = 11;
     VkQueryPool tsPool_ = VK_NULL_HANDLE;
     double tsPeriodNs_ = 1.0;
     uint64_t tsMask_ = ~0ull;

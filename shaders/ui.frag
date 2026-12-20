@@ -364,6 +364,13 @@ void main() {
         float holes = min(length(f - vec2(0.0, 0.31)), length(f + vec2(0.0, 0.31))) - 0.085;
         float tri = sdTriangle(q, vec2(0.16, 0.40), vec2(0.70, 0.0), vec2(0.16, -0.40)) - 0.04;
         d = min(min(frame, holes), tri);
+    } else if (shape == 52) {
+        // Shape 52: a push pin, tilted (head up right): the music panel stays while the dock fades
+        vec2 q = vec2(0.70710678 * (p.x - p.y), 0.70710678 * (p.x + p.y));
+        float head = sdRoundedBox(q - vec2(0.0, 0.34), vec2(0.24, 0.20), 0.08);
+        float collar = sdRoundedBox(q - vec2(0.0, 0.08), vec2(0.40, 0.07), 0.04);
+        float needle = sdSegment(q, vec2(0.0, 0.02), vec2(0.0, -0.66)) - kStroke;
+        d = min(min(head, collar), needle);
     } else if (shape == 42) {
         // Shape 42: Update available (an arrow pointing up)
         float shaft = sdRoundedBox(p - vec2(0.0, -0.16), vec2(0.10, 0.40), 0.05);

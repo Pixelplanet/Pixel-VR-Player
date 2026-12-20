@@ -450,6 +450,21 @@ public:
     void setMusicShuffle(bool on) { musicShuffle_ = on; saveConfig(); }
     int musicRepeat() const { return musicRepeat_; }  // 0=Off, 1=All, 2=One
     void setMusicRepeat(int mode) { musicRepeat_ = std::clamp(mode, 0, 2); saveConfig(); }
+    // The music side panel: its tab (0 Now Playing, 1 Queue, 2 Lyrics) and its pin (stays visible
+    // while the dock fades). Saved as music_panel_tab = now|queue|lyrics, music_panel_pin = 0|1.
+    int musicPanelTab() const { return musicPanelTab_; }
+    void setMusicPanelTab(int tab) {
+        tab = std::clamp(tab, 0, 2);
+        if (tab == musicPanelTab_) return;
+        musicPanelTab_ = tab;
+        saveConfig();
+    }
+    bool musicPanelPin() const { return musicPanelPin_; }
+    void setMusicPanelPin(bool on) {
+        if (on == musicPanelPin_) return;
+        musicPanelPin_ = on;
+        saveConfig();
+    }
 
     int section() const { return section_; }
     void setSection(int s) {
@@ -673,6 +688,8 @@ private:
     std::string quickPath_;
     bool musicShuffle_ = false;
     int musicRepeat_ = 0;  // 0=Off, 1=All, 2=One
+    int musicPanelTab_ = 0;  // 0=Now Playing, 1=Queue, 2=Lyrics
+    bool musicPanelPin_ = false;
     bool hoverHapticsEnabled_ = true;
     int hoverHapticsStrengthIdx_ = 1;
     int ambilightIdx_ = 2;     // 0=Off, 1=Subtle, 2=Medium (default), 3=Strong

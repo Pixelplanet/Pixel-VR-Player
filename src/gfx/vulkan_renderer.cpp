@@ -3,6 +3,7 @@
 #include "app/music_queue.hpp"
 #include "media/cover_art.hpp"
 
+#include "gfx/dock_layout.hpp"
 #include "gfx/frame_step_plate.hpp"
 #include "gfx/gltf_mesh.hpp"
 #include "gfx/ui_text_measure.hpp"
@@ -277,24 +278,28 @@ struct CtrlButtonRect {
 // The dock's centre, in panel metres below the panel's own centre (the panel is pitched -0.22 rad, so a
 // point this low also comes ~21 % of its height nearer). At the default Menu Distance (1.9 m) this puts
 // the dock's centre about 29 deg below the eyes: a comfortable down-glance, and low enough that the
-// player's HUD clears a picture's lower edge. (It was -0.86, about 26 deg.)
-constexpr float kBarY = -0.95f;
-constexpr float kDockHalfW = 0.92f;
-constexpr float kDockHalfH = 0.23f;
+// player's HUD clears a picture's lower edge. (It was -0.86, about 26 deg.) The dock's geometry lives in
+// gfx/dock_layout.hpp (shared with the headless check).
+constexpr float kBarY = dock::kBarY;
+constexpr float kDockHalfW = dock::kDockHalfW;
+constexpr float kDockHalfH = dock::kDockHalfH;
 constexpr int kBtnCount = static_cast<int>(VulkanRenderer::CtrlButton::Count);
 
 // The multi-screen row extends the dock downward by this much when shown.
-constexpr float kDockScreenRowExtra = 0.100f;
+constexpr float kDockScreenRowExtra = dock::kDockScreenRowExtra;
 // The thumbnail filmstrip sits ABOVE the dock, with the dock's visibility (docs/PICTURE_VIEWER.md 10.3):
 // under the dock it was another 9 cm further down than the dock's own bottom edge, near the hips. Above
 // the dock its cells sit about 20 deg below the eyes, in the same glance as the dock. The return hint, a
 // pill's tooltip and the plugin gauge keep their rows above the dock, now one strip higher (see
 // dockOverlayY below), so no cell is ever covered.
-constexpr float kStripGapY = 0.024f;  // dock top -> strip bottom, and strip top -> the hint row
+constexpr float kStripGapY = dock::kStripGapY;  // dock top -> strip bottom, and strip top -> the hint row
+static_assert(dock::kFilmstripCellH == VulkanRenderer::kFilmstripCellH &&
+                  dock::kFilmstripHalfW == 0.5f * VulkanRenderer::kFilmstripStripW,
+              "gfx/dock_layout.hpp's filmstrip mirror is out of date");
 
 // Where the filmstrip's cells are (panel y), when it shows, and how much room above the dock it needs.
-inline float stripCentreY() { return kBarY + kDockHalfH + kStripGapY + 0.5f * VulkanRenderer::kFilmstripCellH; }
-inline float stripRoomY() { return kStripGapY + VulkanRenderer::kFilmstripCellH + kStripGapY; }
+inline float stripCentreY() { return dock::stripCentreY(); }
+inline float stripRoomY() { return dock::stripRoomY(); }
 #ifdef PIXELVR_ENABLE_DEPTH3D
 // 3D settings panel: sits above the dock, or stacks above the filmstrip.
 // Its height follows the Text Size (VulkanRenderer::noteDepth3dTextScale).
@@ -316,16 +321,11 @@ constexpr float kTurnBtnInset = 0.19f;  // from the side edge, as the arrows
 constexpr float kProgressBarHalfH = 0.0055f;
 constexpr float kProgressBarGap = 0.035f;  // picture bottom edge -> bar
 constexpr float kBarFill = 0.4f;           // the bar layer: the bar's share of its height (the rest: AA margin)
-constexpr float kFilmstripReturnR = 0.030f;    // "back to the current one": a round button
-constexpr float kFilmstripReturnGap = 0.014f;  // (right of the strip)
+constexpr float kFilmstripReturnR = dock::kFilmstripReturnR;      // "back to the current one": a round button
+constexpr float kFilmstripReturnGap = dock::kFilmstripReturnGap;  // (right of the strip)
 // The row above the dock that the return hint, a pill's tooltip and the plugin gauge use (their centre
-// 4 cm above the dock's top edge): moves up for the filmstrip and/or 3D settings panel.
-// The minimized music player above the dock (docs/MUSIC_PLAYER.md Stage 5): the top of the stack the
-// filmstrip and the 3D panel make, so it never covers a cell; the hint / tooltip / gauge row moves up
-// over it. (It sat at a fixed kBarY + 0.335 before: across the filmstrip and outside the dock's UI
-// layer window, so on the headset it was cut away and its buttons were invisible.)
-constexpr float kMiniDockHalfH = 0.070f;
-inline float miniDockRoomY() { return 2.0f * kMiniDockHalfH + kStripGapY; }
+// 4 cm above the dock's top edge): moves up for the filmstrip and/or 3D settings panel. (The minimized
+// music player no longer stacks here: its Now Playing strip is the dock's bottom row, dock_layout.hpp.)
 inline float dockStackTuningRoom(bool tuningOn) {
 #ifdef PIXELVR_ENABLE_DEPTH3D
     return tuningOn ? depth3dTuningRoomY() : 0.0f;
@@ -334,14 +334,14 @@ inline float dockStackTuningRoom(bool tuningOn) {
     return 0.0f;
 #endif
 }
-inline float miniDockCentreY(bool stripOn, bool tuningOn) {
-    return kBarY + kDockHalfH + (stripOn ? stripRoomY() : kStripGapY) + dockStackTuningRoom(tuningOn) +
-           kMiniDockHalfH;
+inline float dockOverlayY(bool stripOn, bool tuningOn = false) {
+    return dock::dockOverlayY(stripOn, dockStackTuningRoom(tuningOn));
 }
-inline float dockOverlayY(bool stripOn, bool tuningOn = false, bool miniOn = false) {
-    return kBarY + kDockHalfH + 0.040f + (stripOn ? stripRoomY() : 0.0f) + dockStackTuningRoom(tuningOn) +
-           (miniOn ? miniDockRoomY() : 0.0f);
-}
+static_assert(VulkanRenderer::kMiniPlayerPrevious == dock::kStripPrevious &&
+                  VulkanRenderer::kMiniPlayerPlayPause == dock::kStripPlayPause &&
+                  VulkanRenderer::kMiniPlayerNext == dock::kStripNext &&
+                  VulkanRenderer::kMusicStripArrow == dock::kStripArrow,
+              "the Now Playing strip's ids differ between the renderer and dock_layout.hpp");
 constexpr float kScreenPillCx = -0.325f;  // the "Screen N" pill, left of the row's buttons
 inline bool is_screen_row_button(int b) {
     using Btn = VulkanRenderer::CtrlButton;
@@ -399,7 +399,7 @@ static_assert(frame_step_plate::kBelowBar + frame_step_plate::kHalfH < 0.250f - 
 static_assert(frame_step_plate::kMaxHalfW < 0.62f - 0.210f, "plate overlaps the flank pills");
 // The divider above the multi-screen row runs through the plate's band: while the plate shows, the
 // divider is drawn in two pieces either side of it (the plate is translucent glass).
-constexpr float kScreenRowDividerBelowBar = 0.188f;
+constexpr float kScreenRowDividerBelowBar = dock::kScreenRowDividerBelowBar;
 static_assert(frame_step_plate::kBelowBar - frame_step_plate::kHalfH < kScreenRowDividerBelowBar &&
                   frame_step_plate::kBelowBar + frame_step_plate::kHalfH > kScreenRowDividerBelowBar,
               "the divider no longer crosses the plate: drop the split divider");
@@ -1092,7 +1092,8 @@ constexpr int kTsUi = 2;
 constexpr int kTsCopies = 3;
 constexpr int kTsModels = 4;
 constexpr int kTsCursor = 5;
-constexpr int kTsVideo0 = 6;
+constexpr int kTsPanel = 6;   // the music side panel's layer pass (stage S2)
+constexpr int kTsVideo0 = 7;
 constexpr int kTsVideoPairs = 4;
 
 // Depth test of the pipelines the visibility mask should cut: the mask is
@@ -1328,6 +1329,7 @@ VulkanRenderer::~VulkanRenderer() {
         }
         // UI composition layer resources.
         destroyLayerTargets(uiLayerTargets_);
+        destroyLayerTargets(musicPanelTargets_);
         destroyLayerTargets(cursorTargets_);
         destroyLayerTargets(beamTargets_);
         for (BarLayer& b : barLayers_) destroyLayerTargets(b.targets);
@@ -2443,6 +2445,19 @@ bool VulkanRenderer::createLayerResources(XrContext& xr, int64_t colorFormat) {
         !createLayerTargets(uiSwapchain_, uiLayerTargets_)) {
         PIXELVR_LOG_WARN("UI layer swapchain unavailable; drawing the UI in the eye buffers");
         return false;
+    }
+    // The music side panel's own image (stage S2): 0.64 x 0.92 m plus a margin at up to ~1400 px/m.
+    musicPanelLayerReady_ = false;
+    musicPanelImageValid_ = false;
+    musicPanelKey_.clear();
+    destroyLayerTargets(musicPanelTargets_);
+    if (xr.createLayerSwapchain(colorFormat, kMusicPanelLayerW, kMusicPanelLayerH, musicPanelSwapchain_) &&
+        createLayerTargets(musicPanelSwapchain_, musicPanelTargets_)) {
+        musicPanelLayerReady_ = true;
+    } else {
+        PIXELVR_LOG_WARN("Music panel layer unavailable; the eye buffers draw the panel");
+        xr.destroyLayerSwapchain(musicPanelSwapchain_);
+        destroyLayerTargets(musicPanelTargets_);
     }
     if (!xr.createLayerSwapchain(colorFormat, 128, 128, cursorSwapchain_) ||
         !createLayerTargets(cursorSwapchain_, cursorTargets_)) {
@@ -4085,7 +4100,7 @@ void VulkanRenderer::updatePointer() {
     const bool controlBar = controlBarVisible_ && !hubOpen && !actionMenuOpen && !kbOpen;
     bool anyWeb = false;
     for (int i = 0; i < kMaxVideoSlots; ++i) anyWeb = anyWeb || (webSlots_[i] && !pictureSlots_[i]);
-    for (const MusicView& mv : musicViews_) anyWeb = anyWeb || mv.active;  // laser targets too
+    for (int i = 0; i < kMaxVideoSlots; ++i) anyWeb = anyWeb || musicViews_[i].active;  // laser targets too
     for (const ScreenOverlay& so : screenOverlay_) anyWeb = anyWeb || so.nav || so.rotate;  // arrows, turn buttons
     musicHoverSlot_ = -1;
     musicHoverId_ = kMusicNone;
@@ -4106,8 +4121,10 @@ void VulkanRenderer::updatePointer() {
     // (A single flat screen too: it can be dragged with the trigger.)
     const bool screensPointable = (multiScreenActive_ || anyWeb || projectionMode_ == ProjectionMode::Flat) && !hubOpen &&
                                   !actionMenuOpen && !kbOpen;
+    // The music side panel (stage S2) can show while the dock is faded (pinned).
+    const bool musicPanelPointable = musicPanelDrawn_ && !hubOpen && !actionMenuOpen && !kbOpen;
     if (!kbOpen && !hubOpen && !controlBar && !actionMenuOpen &&
-        !screensPointable) {
+        !screensPointable && !musicPanelPointable) {
         return;  // No UI surface to point at.
     }
 
@@ -4702,6 +4719,27 @@ void VulkanRenderer::updatePointer() {
             return true;
         };
 
+        // 4b. The music side panel right of the dock (its own layer, over the screens): it takes the ray
+        // anywhere on its shown part (the bare surface catches it).
+        if (musicPanelPointable && panelHit) {
+            const float px = hx - musicPanelCx_;
+            const float py = hyy - musicPanelCy_;
+            const MusicPanelLayout& pl = musicPanelLayout_;
+            if (px >= musicPanelVisL_ && px <= pl.hw && std::fabs(py) <= pl.hh) {
+                hitHere(world.x, world.y, world.z);
+                const MusicView& mv = musicViews_[kMusicPanelViewSlot];
+                const MusicPanelTab tab = static_cast<MusicPanelTab>(std::clamp(musicPanel_.tab, 0, 2));
+                int id = hitTestMusicPanel(pl, tab, px, py, mv.first, static_cast<int>(mv.rows.size()),
+                                           !mv.playlistName.empty());
+                if (id == kMusicHitNone) id = kMusicHitPanelBody;
+                musicHoverSlot_ = kMusicPanelViewSlot;
+                musicHoverId_ = id;
+                musicPanelPointerX_ = px;
+                musicPanelPointerY_ = py;
+                break;
+            }
+        }
+
         // 5. In-Playback Floating Cinema Transport Dock (only when Hub is closed)
         if (!controlBar || !panelHit) {
             if (takeScreenHit()) break;
@@ -4744,33 +4782,20 @@ void VulkanRenderer::updatePointer() {
             break;
         }
 
-        // Control dock buttons: the drawn shape first; a laser just beside one still takes the
-        // nearest (pills by half the gap between their rows, round buttons by 1 cm), so a shaky beam
-        // between two targets does not land on the plate.
-#ifdef PIXELVR_ENABLE_DEPTH3D
-        const bool miniHitTuningOn = depth3dTuningVisible_;
-#else
-        const bool miniHitTuningOn = false;
-#endif
-        const float miniHitCy = miniDockCentreY(filmstrip_.active && !filmstrip_.items.empty(), miniHitTuningOn);
-        if (miniPlayer_.active && hx >= -0.73f && hx <= 0.73f &&
-            hyy >= miniHitCy - kMiniDockHalfH && hyy <= miniHitCy + kMiniDockHalfH) {
-            const struct { int id; float x; } targets[] = {
-                {kMiniPlayerPrevious, 0.12f}, {kMiniPlayerPlayPause, 0.23f},
-                {kMiniPlayerNext, 0.34f}, {kMiniPlayerRestore, 0.52f}, {kMiniPlayerClose, 0.64f}};
-            int best = -1;
-            float dist = 1e9f;
-            for (const auto& t : targets) {
-                const float d = std::fabs(hx - t.x);
-                if (d <= 0.048f && d < dist) { best = t.id; dist = d; }
-            }
-            if (best >= 0) {
+        // The Now Playing strip at the dock's bottom (background music): its |< || >| (while a screen is
+        // open), the arrow tab and the cover / title zone; the bare band catches the laser.
+        if (miniPlayer_.active) {
+            const dock::StripHit sh = dock::hitTestMusicStrip(hx, hyy, screenControlsVisible_, miniPlayer_.showTransport);
+            if (sh.onStrip) {
                 hitHere(world.x, world.y, world.z);
-                pointerButton_ = best;
+                pointerButton_ = sh.id;
                 pointerOnDock_ = true;
                 break;
             }
         }
+        // Control dock buttons: the drawn shape first; a laser just beside one still takes the
+        // nearest (pills by half the gap between their rows, round buttons by 1 cm), so a shaky beam
+        // between two targets does not land on the plate.
         {
             int best = -1;
             float bestOut = 1e9f;
@@ -4866,8 +4891,7 @@ void VulkanRenderer::updatePointer() {
 #endif
 
         // Catch the laser on the dock background plate so the beam never shoots to infinity
-        const float dockBottom = kBarY - kDockHalfH -
-                                 (screenControlsVisible_ ? kDockScreenRowExtra : 0.0f);
+        const float dockBottom = dock::dockOutlineBottom(screenControlsVisible_, miniPlayer_.active);
         if (hx >= -kDockHalfW && hx <= kDockHalfW &&
             hyy >= dockBottom && hyy <= kBarY + kDockHalfH) {
             hitHere(world.x, world.y, world.z);
@@ -5279,6 +5303,16 @@ void VulkanRenderer::renderLayersBefore(XrContext& xr, const XrView* views, uint
     modelsInView_ = controllerModelsInView(views, viewCount);
     layoutButtonLabels(views, viewCount);
     updateSphereSubtitle(views, viewCount);
+    // The music side panel: its state now (hit tests and the eye passes use it), its own layer once
+    // this function is done (whichever way it leaves: the panel may show while the dock is hidden).
+    updateMusicPanelState();
+    struct MusicPanelAfter {
+        VulkanRenderer* r;
+        XrContext& xr;
+        const XrView* views;
+        uint32_t viewCount;
+        ~MusicPanelAfter() { r->renderMusicPanelLayer(xr, views, viewCount); }
+    } musicPanelAfter{this, xr, views, viewCount};
     if (!panelPassOwnsUi(true) || viewCount == 0) {
         return;
     }
@@ -5353,9 +5387,9 @@ void VulkanRenderer::renderLayersBefore(XrContext& xr, const XrView* views, uint
         // they show: SteamVR hides the layers behind a layer's whole rectangle,
         // transparent texels included, so an always-reserved bubble area cut a
         // band out of the screen above the dock.
-        const float rowExtra = screenControlsVisible_ ? kDockScreenRowExtra : 0.0f;
         // The filmstrip is above the dock now: its band (plus the hint rows above it) widens the window
-        // upward; nothing of the dock's window reaches below the dock and its screen row any more.
+        // upward; below, the window ends at the dock's outline (its screen row and the Now Playing strip
+        // of background music, gfx/dock_layout.hpp).
         const bool stripOn = filmstrip_.active && !filmstrip_.items.empty();
         const float stripRoom = stripOn ? stripRoomY() : 0.0f;
 #ifdef PIXELVR_ENABLE_DEPTH3D
@@ -5363,11 +5397,8 @@ void VulkanRenderer::renderLayersBefore(XrContext& xr, const XrView* views, uint
 #else
         const float tuningRoom = 0.0f;
 #endif
-        // The minimized music player sits on top of that stack (miniDockCentreY): its strip widens the
-        // window too, else it was cut away on the headset and could not be restored.
-        const float miniRoom = miniPlayer_.active ? miniDockRoomY() : 0.0f;
-        const float stackRoom = stripRoom + tuningRoom + miniRoom;
-        const float bottom = kBarY - kDockHalfH - rowExtra - kMargin;
+        const float stackRoom = stripRoom + tuningRoom;
+        const float bottom = pixelvr::dock::dockOutlineBottom(screenControlsVisible_, miniPlayer_.active) - kMargin;
         // The return-hint pill (top edge kBarY + kDockHalfH + 0.066) widens the window only while it shows.
         const bool hintOn = !dockHintText_.empty() && (dockHintLeft_ > 0.0f || dockHintAlpha_ > 0.0f);
         // A plugin gauge pill sits in the same row (or one row higher while the hint shows).
@@ -5449,6 +5480,241 @@ void VulkanRenderer::renderLayersBefore(XrContext& xr, const XrView* views, uint
     uiLayerPending_ = true;
 }
 
+// ---- The music side panel (docs/concepts/MUSIC_PANEL_CONCEPT.md stage S2) ----
+
+void VulkanRenderer::setMusicPanel(const MusicPanel& p) { musicPanel_ = p; }
+
+void VulkanRenderer::updateMusicPanelCover(const std::string& path, const uint8_t* rgba, int width, int height,
+                                           uint64_t serial) {
+    // (updateCardThumbnail takes slots up to kMiniPlayerThumbSlot: the panel's cover has its own.)
+    uploadThumbTexture(cardThumbs_[kMusicPanelCoverSlot], path, rgba, width, height, serial);
+}
+
+void VulkanRenderer::clearMusicPanelCover() {
+    if (device_ != VK_NULL_HANDLE) releaseThumbSlot(kMusicPanelCoverSlot);
+}
+
+math::Mat4 VulkanRenderer::musicPanelPose(const math::Mat4& base, float bendR, float cx, float cy) const {
+    using namespace math;
+    // Panel-space (cx, cy) on the plane, or on the cylinder whose axis sits bendR in front of the panel
+    // (as the UI layer and ui.vert): a flat quad tangent there.
+    if (bendR > 0.0f) {
+        return multiply(base, multiply(translation(Vec3{0.0f, cy, bendR}),
+                                       multiply(rotationY(-cx / bendR), translation(Vec3{0.0f, 0.0f, -bendR}))));
+    }
+    return multiply(base, translation(Vec3{cx, cy, 0.0f}));
+}
+
+// Once per frame (renderLayersBefore): the drawer / fade animation, where the panel is, its layout.
+void VulkanRenderer::updateMusicPanelState() {
+    namespace dl = dock;
+    const auto now = std::chrono::steady_clock::now();
+    float dt = musicPanelAnimT_.time_since_epoch().count() == 0
+                   ? 0.016f
+                   : std::chrono::duration<float>(now - musicPanelAnimT_).count();
+    musicPanelAnimT_ = now;
+    if (dt <= 0.0f || dt > 0.1f) dt = 0.016f;
+    const bool hubOpen = browserVisible_ || settingsVisible_ || downloadsVisible_;
+    const bool overlay = actionMenu_.visible || keyboardModal_.visible;
+    const bool dockShown = controlBarVisible_ && !hubOpen && !overlay;
+    const MusicPanel& p = musicPanel_;
+    // The hub / a dialog hides the panel at once (its open flag is kept: it comes back with the dock).
+    const bool gate = p.visible && miniPlayer_.active && musicViews_[kMusicPanelViewSlot].active && !hubOpen &&
+                      !overlay;
+    if (!gate) {
+        musicPanelAnim_ = p.open ? 1.0f : 0.0f;
+        musicPanelAlpha_ = 0.0f;
+    } else {
+        // The drawer: out in 220 ms, back in 180 ms (behind the dock: only the part right of the gap shows).
+        const float target = p.open ? 1.0f : 0.0f;
+        if (musicPanelAnim_ < target) musicPanelAnim_ = std::min(target, musicPanelAnim_ + dt / 0.22f);
+        else musicPanelAnim_ = std::max(target, musicPanelAnim_ - dt / 0.18f);
+        // Fades with the dock (in ~200 ms, out ~150 ms as the dock's ghost); pinned, it stays.
+        const float aTarget = (dockShown || p.pinned) ? 1.0f : 0.0f;
+        if (musicPanelAlpha_ < aTarget) musicPanelAlpha_ = std::min(aTarget, musicPanelAlpha_ + dt / 0.20f);
+        else musicPanelAlpha_ = std::max(aTarget, musicPanelAlpha_ - dt / 0.15f);
+    }
+    const float t = std::clamp(musicPanelAnim_, 0.0f, 1.0f);
+    // One symmetric curve for both directions (smoothstep): the drawer never jumps when it is turned
+    // round mid-slide (a curve chosen by the target state would map the same t to another position).
+    const float e = t * t * (3.0f - 2.0f * t);
+    musicPanelDrawn_ = gate && e > 0.002f && musicPanelAlpha_ > 0.002f;
+    musicPanelOnEye_ = musicPanelDrawn_ && !(uiLayerLive() && musicPanelLayerReady_);
+    if (musicPanelOnEye_ && e < 0.5f) musicPanelDrawn_ = musicPanelOnEye_ = false;  // (no drawer in the eye passes)
+    const bool rowOn = screenControlsVisible_;
+    const dl::Rect r = dl::musicPanelRect(rowOn);
+    const float m = dl::kMusicPanelMargin;
+    const float w = musicPanelOnEye_ ? dl::kMusicPanelW + 2.0f * m : dl::kMusicPanelW * e + 2.0f * m;
+    const float x0 = dl::kDockHalfW + dl::kMusicPanelGap - m;  // the drawer's left edge (panel space)
+    musicPanelCx_ = x0 - r.hw - m + w;
+    musicPanelCy_ = r.cy;
+    musicPanelVisL_ = r.hw + m - w;
+    // The layout at this Menu Distance / Text Size; its queue body is the view slot's layout.
+    const PanelPlacement placement = computePanelPlacement(
+        uiDistance_, projectionMode_ == ProjectionMode::Flat, uiFollowMode_, screenPivot_, screenForward_, screenYaw_,
+        recenterPitch_, sphereFollowInit_ ? sphereFollowYaw_ : screenYaw_);
+    musicPanelLayout_ = computeMusicPanelLayout(placement.dist, uiTextScale_, &musicAdaptive_[kMusicPanelViewSlot]);
+    musicLayouts_[kMusicPanelViewSlot] = musicPanelLayout_.list;
+    musicAdaptive_[kMusicPanelViewSlot] = musicPanelLayout_.list.adaptiveState();
+    if (!musicPanelDrawn_ && musicHoverSlot_ == kMusicPanelViewSlot) {
+        musicHoverSlot_ = -1;
+        musicHoverId_ = kMusicNone;
+    }
+}
+
+// Everything the panel's image shows: a new image is drawn only when this changes.
+std::string VulkanRenderer::musicPanelContentKey() const {
+    const MusicView& mv = musicViews_[kMusicPanelViewSlot];
+    const MusicPanel& p = musicPanel_;
+    std::string k;
+    k.reserve(512);
+    auto add = [&](const std::string& s) {
+        k += s;
+        k += '\x1f';
+    };
+    auto num = [&](long long v) { add(std::to_string(v)); };
+    num(p.tab);
+    num(p.pinned);
+    num(p.paused);
+    num(p.repeat);
+    num(p.shuffle);
+    num(p.muted);
+    num(std::lround(p.volume * 200.0f));
+    num(static_cast<long long>(std::floor(std::max(0.0, p.elapsed))));
+    num(static_cast<long long>(std::floor(std::max(0.0, p.duration))));
+    add(p.status);
+    add(p.cover);
+    const CardThumbnail& big = cardThumbs_[kMusicPanelCoverSlot];
+    const CardThumbnail& small = cardThumbs_[kMiniPlayerThumbSlot];
+    num(big.ready ? static_cast<long long>(big.version) + 1 : 0);
+    add(big.ready ? big.path : std::string());
+    num(small.ready ? static_cast<long long>(small.version) + 1 : 0);
+    add(small.ready ? small.path : std::string());
+    add(mv.title);
+    add(mv.artist);
+    add(mv.album);
+    add(mv.formatLine);
+    if (p.tab != static_cast<int>(MusicPanelTab::Now)) {
+        add(mv.playlistName);
+        num(mv.playlistEdited);
+        add(mv.queueInfo);
+        num(mv.first);
+        num(mv.count);
+        num(mv.lyricsTab);
+        num(mv.lyricsAvailable);
+        num(mv.lyricsSynced);
+        num(static_cast<long long>(mv.lyricSerial));
+        num(mv.lyricCount);
+        for (const MusicView::Row& row : mv.rows) {
+            add(row.title);
+            add(row.artist);
+            add(row.duration);
+            num(row.current);
+        }
+        num(mv.paused);
+    }
+    // The laser (hover looks, the cursor), the drag, the fade.
+    num(musicHoverSlot_ == kMusicPanelViewSlot ? musicHoverId_ : -1);
+    if (musicHoverSlot_ == kMusicPanelViewSlot && pointerActive_) {
+        num(std::lround(musicPanelPointerX_ * 1000.0f));
+        num(std::lround(musicPanelPointerY_ * 1000.0f));
+    }
+    num(std::lround(musicPanelAlpha_ * 64.0f));
+    // The look: Text Size, theme, transparency, style, the layout (Menu Distance).
+    num(std::lround(uiTextScale_ * 100.0f));
+    num(std::lround(uiOpacity_ * 100.0f));
+    num(panelStyle_);
+    for (int i = 0; i < 3; ++i) {
+        num(std::lround(themeAccentRgb_[i] * 255.0f));
+        num(std::lround(themeTextRgb_[i] * 255.0f));
+    }
+    num(musicPanelLayout_.list.visibleRows);
+    num(static_cast<int>(musicPanelLayout_.list.mode));
+    num(std::lround(musicPanelLayout_.list.effectiveBodyH * 1000.0f));
+    return k;
+}
+
+// The panel's own layer: drawn when its content changed, else the last image is shown again (no GPU
+// work while it sits still). The drawer animation only moves the layer's sub-rect and pose.
+void VulkanRenderer::renderMusicPanelLayer(XrContext& xr, const XrView* views, uint32_t viewCount) {
+    musicPanelLayerPending_ = false;
+    if (!musicPanelDrawn_ || musicPanelOnEye_ || !musicPanelLayerReady_ || viewCount == 0 ||
+        musicPanelTargets_.framebuffers.empty()) {
+        return;
+    }
+    namespace dl = dock;
+    using namespace math;
+    const PanelPlacement placement = computePanelPlacement(
+        uiDistance_, projectionMode_ == ProjectionMode::Flat, uiFollowMode_, screenPivot_, screenForward_, screenYaw_,
+        recenterPitch_, sphereFollowInit_ ? sphereFollowYaw_ : screenYaw_);
+    const float bendR = panelBendRadius(placement.dist);
+    const float m = dl::kMusicPanelMargin;
+    UiLayerPass pass;
+    pass.musicPanel = true;
+    pass.cx = 0.0f;
+    pass.cy = 0.0f;
+    pass.hw = musicPanelLayout_.hw + m;
+    pass.hh = musicPanelLayout_.hh + m;
+    pass.fade = std::clamp(musicPanelAlpha_, 0.0f, 1.0f);
+    // The UI layer's density (~28 texels per degree), clamped to the image.
+    constexpr float kTexelsPerDegree = 28.0f;
+    float pxPerMetre = kTexelsPerDegree * 57.2958f / std::max(placement.dist, 0.5f);
+    pxPerMetre = std::min(pxPerMetre, static_cast<float>(musicPanelTargets_.width) / (2.0f * pass.hw));
+    pxPerMetre = std::min(pxPerMetre, static_cast<float>(musicPanelTargets_.height) / (2.0f * pass.hh));
+    pass.pw = std::clamp(static_cast<int32_t>(std::lround(2.0f * pass.hw * pxPerMetre)) & ~1, 2, musicPanelTargets_.width);
+    pass.ph = std::clamp(static_cast<int32_t>(std::lround(2.0f * pass.hh * pxPerMetre)) & ~1, 2, musicPanelTargets_.height);
+    const XrView& v0 = views[0];
+    const XrView& v1 = views[viewCount > 1 ? 1 : 0];
+    pass.headPos[0] = 0.5f * (v0.pose.position.x + v1.pose.position.x);
+    pass.headPos[1] = 0.5f * (v0.pose.position.y + v1.pose.position.y);
+    pass.headPos[2] = 0.5f * (v0.pose.position.z + v1.pose.position.z);
+
+    std::string key = musicPanelContentKey();
+    key += std::to_string(pass.pw) + "x" + std::to_string(pass.ph);
+    if (!musicPanelImageValid_ || key != musicPanelKey_) {
+        uint32_t imageIndex = 0;
+        if (!xr.acquireLayerImage(musicPanelSwapchain_, imageIndex)) return;
+        if (imageIndex >= musicPanelTargets_.framebuffers.size()) {
+            xr.releaseLayerImage(musicPanelSwapchain_);
+            return;
+        }
+        pass.imageIndex = imageIndex;
+        recordView(2, imageIndex, v0, &pass);
+        xr.releaseLayerImage(musicPanelSwapchain_);
+        musicPanelKey_ = std::move(key);
+        musicPanelImageValid_ = true;
+    }
+
+    // The drawer: the image's right part, as wide as the panel is out, its left edge in the dock's gap.
+    const float fullW = 2.0f * pass.hw;
+    const float w = std::clamp(pass.hw - musicPanelVisL_, 0.0f, fullW);
+    const int32_t wPx = std::clamp(static_cast<int32_t>(std::lround(w / fullW * static_cast<float>(pass.pw))), 2, pass.pw);
+    const float wVis = fullW * static_cast<float>(wPx) / static_cast<float>(pass.pw);
+    const float visCx = musicPanelCx_ + pass.hw - 0.5f * wVis;  // panel-space centre of the shown part
+    CompositionLayer cl;
+    cl.swapchain = musicPanelSwapchain_.handle;
+    cl.blend = true;
+    Mat4 poseMat;
+    if (bendR > 0.0f) {
+        poseMat = multiply(placement.base, multiply(translation(Vec3{0.0f, musicPanelCy_, bendR}), rotationY(-visCx / bendR)));
+        cl.cylinder = true;
+        cl.radius = bendR;
+        cl.centralAngle = wVis / bendR;
+        cl.aspectRatio = wVis / (2.0f * pass.hh);
+    } else {
+        poseMat = multiply(placement.base, translation(Vec3{visCx, musicPanelCy_, 0.0f}));
+    }
+    cl.width = wVis;
+    cl.height = 2.0f * pass.hh;
+    const Quat q = quatFromMat(poseMat);
+    cl.pose.orientation = {q.x, q.y, q.z, q.w};
+    cl.pose.position = {poseMat.m[12], poseMat.m[13], poseMat.m[14]};
+    cl.imageRect.offset = {pass.pw - wPx, 0};
+    cl.imageRect.extent = {wPx, pass.ph};
+    musicPanelLayer_ = cl;
+    musicPanelLayerPending_ = true;
+}
+
 VulkanRenderer::PanelFlags VulkanRenderer::currentPanelFlags() const {
     PanelFlags f;
     f.browser = browserVisible_;
@@ -5481,6 +5747,9 @@ void VulkanRenderer::renderLayersAfter(XrContext& xr, const XrView* views, uint3
     auto submitUiLayer = [&]() {
         if (uiLayerPending_) out.push_back(uiLayer_);
         uiLayerPending_ = false;
+        // The music side panel right over the UI layer (it sits beside the dock, never under it).
+        if (musicPanelLayerPending_) out.push_back(musicPanelLayer_);
+        musicPanelLayerPending_ = false;
     };
     if (!uiLayerLive() || viewCount == 0 || device_ == VK_NULL_HANDLE) {
         submitUiLayer();
@@ -7149,15 +7418,17 @@ void VulkanRenderer::drawSphereSubtitlePicture(const math::Mat4& viewProj) {
 void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                                 const XrView& view, const UiLayerPass* layer) {
     const bool layerPass = (layer != nullptr);
+    // The music side panel's own layer (stage S2): draws only the panel, into its own image.
+    const bool panelLayerPass = layerPass && layer->musicPanel;
     // Eye passes leave the panel UI to the layer while it is live; the layer
     // pass draws only the panel UI.
     const bool drawPanelUi = panelPassOwnsUi(layerPass);
     const bool drawWorld = !layerPass;
-    const ViewTargets& vt = layerPass ? uiLayerTargets_ : viewTargets_[viewIndex];
+    const ViewTargets& vt = panelLayerPass ? musicPanelTargets_ : layerPass ? uiLayerTargets_ : viewTargets_[viewIndex];
 
     // Per-pass command buffer; its previous submission was waited for at the end
     // of the last frame, but guard anyway in case a frame was cut short.
-    const uint32_t slot = layerPass ? 2u : viewIndex % 2;
+    const uint32_t slot = panelLayerPass ? 4u : layerPass ? 2u : viewIndex % 2;
     if (viewFenceInFlight_[slot]) {
         const auto fenceT0 = std::chrono::steady_clock::now();
         vkWaitForFences(device_, 1, &viewFences_[slot], VK_TRUE, UINT64_MAX);
@@ -7175,7 +7446,9 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
         return;
     }
     // GPU time of this pass (outside the render pass).
-    const int tsPair = gpuTimerBegin(commandBuffer_, layerPass ? kTsUi : kTsEye0 + static_cast<int>(viewIndex % 2));
+    const int tsPair = gpuTimerBegin(commandBuffer_, panelLayerPass ? kTsPanel
+                                                     : layerPass    ? kTsUi
+                                                                    : kTsEye0 + static_cast<int>(viewIndex % 2));
 
     // eyeSingleSample_ (360/180): renderPass1x_, the swapchain image as the
     // 1x colour target, the 1x pipelines (eyePipeline).
@@ -7324,6 +7597,9 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
         ? orthographicVulkan(layer->cx - layer->hw, layer->cx + layer->hw,
                              layer->cy - layer->hh, layer->cy + layer->hh)
         : multiply(multiply(proj, viewMat), panelBase);
+    // The music panel's layer pass draws in panel-local metres straight through this (the dock's open
+    // animation below must not move it).
+    const Mat4 vpLayerWindow = vpPanel;
     // Glass sheen phase for this eye: the reflection band follows the eye's
     // horizontal position in panel space (encoded into borderColor.a, 4 m range).
     float glassPhase = 0.5f;
@@ -7336,12 +7612,20 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
     }
 
     float uiBendOverride = -1.0f;  // >= 0: bend radius for elements on a video screen
+    // < 1: every UI element / glyph drawn is this much more transparent (the music panel fading with
+    // the dock in the eye passes, where there is no layer-wide fade).
+    float uiAlphaMul = 1.0f;
     auto drawUiElement = [&](const Mat4& vp, float cx, float cy, float hw, float hh,
                              UiShape shape, const float col[4], float radius = 0.0f,
                              float borderWidth = 0.0f, const float borderCol[4] = nullptr) {
         UiPush push{};
         std::memcpy(push.mvp, vp.m, sizeof(push.mvp));
         std::memcpy(push.color, col, sizeof(push.color));
+        if (uiAlphaMul < 1.0f) {
+            push.color[3] *= uiAlphaMul;
+            // (The glass panel's rim alpha is fixed in the shader: its rim is left out while fading.)
+            if (shape == UiShape::GlassPanel) borderWidth = 0.0f;
+        }
         // Radius and border are in units of the shorter half-extent (the shader
         // corrects for aspect), so radius 1.0 is a full capsule / circle.
         push.params[0] = static_cast<float>(shape);
@@ -7355,6 +7639,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
         push.rect[3] = hh;
         if (borderCol) {
             std::memcpy(push.borderColor, borderCol, sizeof(push.borderColor));
+            if (uiAlphaMul < 1.0f && shape != UiShape::GlassPanel) push.borderColor[3] *= uiAlphaMul;
         } else {
             std::memset(push.borderColor, 0, sizeof(push.borderColor));
         }
@@ -7630,6 +7915,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                 gi.uv[2] = g.u1;
                 gi.uv[3] = g.v1;
                 std::memcpy(gi.color, col, sizeof(gi.color));
+                gi.color[3] *= uiAlphaMul;
             }
             penX += g.advance * scale;
         }
@@ -7840,8 +8126,8 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
     // being drawn); the eased value drives a scale-in / slide-in below.
     // This pass draws the closing state it started with: the frame that takes
     // closeAnim_ to 0 is still the ghost's last (nearly invisible) frame.
-    const float closeNow = layerPass ? closeAnim_ : 0.0f;
-    if (drawPanelUi && (layerPass || viewIndex == 0)) {
+    const float closeNow = (layerPass && !panelLayerPass) ? closeAnim_ : 0.0f;
+    if (drawPanelUi && (layerPass || viewIndex == 0) && !panelLayerPass) {
         const auto nowT = std::chrono::steady_clock::now();
         float dt = animLastT_.time_since_epoch().count() == 0
                        ? 0.016f
@@ -8012,6 +8298,657 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
         const float thumbCol[4] = {themeAccentCol[0], themeAccentCol[1], themeAccentCol[2], 0.85f};
         drawUiElement(mvp, cx, thumbCy, halfW * 1.4f, thumbHalfH, UiShape::RoundedBox, thumbCol, 1.0f);
     };
+
+    // Ends the pass and submits it (the panel layer pass leaves early through here too).
+    auto finishPass = [&]() {
+        flushText();
+        vkCmdEndRenderPass(commandBuffer_);
+        gpuTimerEnd(commandBuffer_, tsPair);
+        if (vkEndCommandBuffer(commandBuffer_) != VK_SUCCESS) {
+            PIXELVR_LOG_WARN("vkEndCommandBuffer failed");
+            return;
+        }
+
+        VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        submit.commandBufferCount = 1;
+        submit.pCommandBuffers = &commandBuffer_;
+        if (vkQueueSubmit(queue_, 1, &submit, viewFences_[slot]) != VK_SUCCESS) {
+            PIXELVR_LOG_WARN("vkQueueSubmit failed");
+            return;
+        }
+        viewFenceInFlight_[slot] = true;
+        // Only the last eye waits: until then the UI layer's and first eye's GPU
+        // work overlaps the later recording. Everything the app mutates between
+        // frames (video textures, dma-buf frames, thumbnails, glyph buffers) is
+        // idle afterwards.
+        if (!layerPass && viewIndex + 1 >= viewTargets_.size()) {
+            for (uint32_t i = 0; i < kRenderPasses; ++i) {
+                if (!viewFenceInFlight_[i]) continue;
+                vkWaitForFences(device_, 1, &viewFences_[i], VK_TRUE, UINT64_MAX);
+                vkResetFences(device_, 1, &viewFences_[i]);
+                viewFenceInFlight_[i] = false;
+            }
+        }
+    };
+
+    // The music screen's queue panel and track info (MusicViewLayout units through mvpUi), shared by the
+    // screens and the music side panel (panelMode: only the queue / lyrics body: no backdrop, no
+    // Queue / Lyrics tabs of its own, no track info). wrapKey: the lyric wrap cache of this window
+    // (0..2 the screens, kMusicPanelViewSlot the panel).
+    auto drawMusicViewBody = [&](const Mat4& mvpUi, float bend, const MusicViewLayout& ml, const MusicView& mv,
+                                 bool hovHere, int hov, int wrapKey, bool panelMode) {
+        const float panelBg[4] = {0.025f, 0.03f, 0.05f, 0.62f};
+        // The shared states: the track playing = selected (accent tint), the row under the
+        // laser = lighter fill.
+        const auto rowCurC = tok::accentTint(themeAccentCol, false);
+        const float* rowCur = rowCurC.data();
+        const float* rowHov = kGlassVeil;
+        const float* dim = textSecondaryCol;
+        const int rows =
+            ml.showQueuePanel ? std::min<int>(ml.visibleRows, static_cast<int>(mv.rows.size())) : 0;
+        const bool linked = !mv.playlistName.empty();
+        const float newCx = ml.saveNewLeft() + 0.5f * ml.saveNewWidth();
+        // The edit buttons show on the row under the laser (row or one of its buttons) only.
+        auto musicRowEditShown = [&](int i) {
+            if (!hovHere) return false;
+            int er = -1, ea = -1;
+            return hov == mv.first + i || (decodeMusicQueueEditHit(hov, er, ea) && er == mv.first + i);
+        };
+        const float saveCx = ml.saveLeft() + 0.5f * ml.saveWidth();
+        if (ml.showQueuePanel) {
+            if (!panelMode) {
+                drawUiElement(mvpUi, ml.panelCx, ml.panelCy, ml.panelHw, ml.panelHh,
+                              UiShape::RoundedBox, panelBg, 0.05f, 0.004f, kGlassRimFaint);
+            }
+            // MU1 stage 6 (decision 4): Queue / Lyrics tabs at the header's left.
+            auto drawTab = [&](float cx, int hit, bool activeTab) {
+                const bool hovered = hovHere && hov == hit;
+                const float fill[4] = {themeAccentCol[0], themeAccentCol[1], themeAccentCol[2],
+                                       activeTab ? (hovered ? 0.36f : 0.20f)
+                                                 : (hovered ? 0.14f : 0.05f)};
+                drawUiElement(mvpUi, cx, ml.tabY, 0.5f * ml.tabW, ml.tabHalfH,
+                              UiShape::RoundedBox, fill, 0.28f, hovered ? 0.012f : 0.004f,
+                              (activeTab || hovered) ? themeAccentCol : kGlassRimFaint);
+            };
+            if (ml.tabW > 0.0f) {  // (the side panel's header has its own tabs)
+                drawTab(ml.tabQueueCx, kMusicHitTabQueue, !mv.lyricsTab);
+                drawTab(ml.tabLyricsCx, kMusicHitTabLyrics, mv.lyricsTab);
+            }
+            if (!mv.lyricsTab) {
+            auto drawSaveButton = [&](float cx, float width, int hit) {
+                const bool hovered = hovHere && hov == hit;
+                const float fill[4] = {themeAccentCol[0], themeAccentCol[1], themeAccentCol[2],
+                                       hovered ? 0.36f : 0.18f};
+                drawUiElement(mvpUi, cx, ml.headerY, 0.5f * width, ml.saveHalfHeight(),
+                              UiShape::RoundedBox, fill, 0.28f, hovered ? 0.012f : 0.004f,
+                              hovered ? themeAccentCol : kGlassRimFaint);
+            };
+            if (linked) drawSaveButton(saveCx, ml.saveWidth(), kMusicHitSavePlaylist);
+            drawSaveButton(newCx, ml.saveNewWidth(), kMusicHitSaveNewPlaylist);
+            for (int i = 0; i < rows; ++i) {
+                float rcx = 0.0f, rcy = 0.0f, rhw = 0.0f, rhh = 0.0f;
+                if (!ml.rowRect(i, rcx, rcy, rhw, rhh)) continue;
+                const float rowRadius = std::min(0.25f, 0.024f / std::max(rhh, 0.01f));
+                if (mv.rows[static_cast<size_t>(i)].current) {
+                    drawUiElement(mvpUi, rcx, rcy, rhw, rhh, UiShape::RoundedBox, rowCur, rowRadius);
+                } else if (hovHere && hov == mv.first + i) {
+                    drawUiElement(mvpUi, rcx, rcy, rhw, rhh, UiShape::RoundedBox, rowHov, rowRadius);
+                }
+                if (ml.mode == MusicViewMode::Full && musicRowEditShown(i)) {
+                    const float bh = std::min(0.044f, rhh * 0.80f);
+                    const float ic = std::min(0.026f, bh * 0.62f);
+                    for (int a = 0; a < 3; ++a) {
+                        const float bx = musicRowEditButtonX(rcx, rhw, a);
+                        const bool buttonHov = hovHere && hov == musicQueueEditHit(mv.first + i, a);
+                        if (buttonHov) {
+                            const float fill[4] = {themeAccentCol[0], themeAccentCol[1], themeAccentCol[2], 0.30f};
+                            drawUiElement(mvpUi, bx, rcy, kMusicRowEditHalfW, bh, UiShape::RoundedBox, fill,
+                                          1.0f, 0.010f, themeAccentCol);
+                        }
+                        const UiShape icon = a == 0 ? UiShape::ChevronUp
+                                           : a == 1 ? UiShape::ChevronDown
+                                                    : UiShape::Minus;
+                        drawUiElement(mvpUi, bx, rcy, ic, ic, icon, buttonHov ? themeTextCol : textSecondaryCol);
+                    }
+                }
+                if (mv.rows[static_cast<size_t>(i)].current) {
+                    drawUiElement(mvpUi, rcx - rhw + ml.rowNumOffX, rcy, ml.rowIconHalf,
+                                  ml.rowIconHalf, mv.paused ? UiShape::Pause : UiShape::Play,
+                                  accentTextCol);
+                }
+            }
+            // Scroll position when the queue is longer than the visible rows.
+            const float trackH = static_cast<float>(ml.visibleRows) * ml.rowH;
+            drawScrollbar(mvpUi, ml.panelCx + ml.panelHw - 0.022f,
+                          ml.rowsTop - 0.5f * trackH, 0.005f, 0.5f * trackH, mv.first,
+                          ml.visibleRows, mv.count);
+            } else if (mv.lyricsAvailable && !mv.lyricsSynced && mv.lyricCount > 0) {
+                // Plain lyrics scroll like the queue (MU1 stage 6). The track covers the
+                // lyric area only (areaTop..areaBot of the lyric text below) and `visible`
+                // is the number of lines that fit there (lineH as below: lyricSc * lh *
+                // 1.45, where lyricSc * lh is this height), not the sent window.
+                const float lyrAreaTop = ml.rowsTop;
+                const float lyrAreaBot = ml.panelCy - ml.panelHh + 0.04f;
+                const float lyrLineH = std::max(ml.headerInfoH * 1.15f, 0.95f * ml.effectiveBodyH) * 1.45f;
+                const float trackH = std::max(0.0f, lyrAreaTop - lyrAreaBot);
+                const int fitLines =
+                    std::max(1, static_cast<int>(std::floor(trackH / std::max(lyrLineH, 0.001f))));
+                if (trackH > 0.0f) {
+                    drawScrollbar(mvpUi, ml.panelCx + ml.panelHw - 0.022f,
+                                  lyrAreaTop - 0.5f * trackH, 0.005f, 0.5f * trackH, mv.lyricFirst,
+                                  fitLines, mv.lyricCount);
+                }
+            }
+        }
+        // Adaptive text, scaled to keep >= kMusicMinBodyAngleDeg * uiTextScale.
+        const Mat4* prevVp = curTextVp;
+        const float prevBend = curTextBend;
+        curTextVp = &mvpUi;
+        curTextBend = bend;
+        const float lh = fontAtlas_.lineHeight > 0.0f ? fontAtlas_.lineHeight : 1.0f;
+        // MU1 stage 6: the header text starts after the Queue / Lyrics tabs.
+        const float queueHeaderLeft = ml.tabW > 0.0f ? ml.tabLyricsCx + 0.5f * ml.tabW + 0.03f
+                                                     : ml.panelCx - ml.panelHw + 0.06f;
+        const float queueInfoRight = (linked ? ml.saveLeft() : ml.saveNewLeft()) - 0.035f;
+        const std::string queueInfo = mv.playlistEdited ? "Edited  ·  " + mv.queueInfo : mv.queueInfo;
+        const float headerScale = ml.headerInfoH / lh;
+        // The header text runs from the tabs to the Save buttons (the layout keeps at least
+        // MusicViewLayout::kHeaderTextMinW for it). The playlist title keeps 0.36 of it, or
+        // 60 % when it is narrow; the queue info gets the rest and is left out when that
+        // is too little to read (never drawn over the tabs).
+        const float headerSpan = std::max(0.0f, queueInfoRight - queueHeaderLeft);
+        float queueInfoMax = headerSpan - std::min(0.36f, 0.60f * headerSpan);
+        if (queueInfoMax < 0.15f) queueInfoMax = 0.0f;
+        const float editedWidth = mv.playlistEdited ? measureString(headerScale, "Edited...") : 0.0f;
+        const float queueInfoScale =
+            headerScale * (queueInfoMax > 0.0f && editedWidth > queueInfoMax ? queueInfoMax / editedWidth : 1.0f);
+        const float queueInfoWidth =
+            queueInfoMax > 0.0f ? std::min(queueInfoMax, measureString(queueInfoScale, queueInfo)) : 0.0f;
+        bool drewWrappedTitle = false;
+        withHeadingFont([&] {
+            const float titleSc = ml.infoTitleH / lh;
+            if (panelMode) {
+                // (the side panel's Now Playing tab shows the track)
+            } else if (ml.infoCentered) {
+                drawFitCentered(ml.infoCx, ml.infoTitleY, ml.infoMaxW, titleSc, themeTextCol,
+                                mv.title);
+            } else if (ml.allowTitleWrap && measureString(titleSc, mv.title) > ml.infoMaxW) {
+                std::string line1 = mv.title, line2;
+                std::size_t cut = std::string::npos;
+                for (std::size_t p = line1.find(' '); p != std::string::npos;
+                     p = line1.find(' ', p + 1)) {
+                    if (measureString(titleSc, line1.substr(0, p)) > ml.infoMaxW) break;
+                    cut = p;
+                }
+                if (cut != std::string::npos) {
+                    line2 = line1.substr(cut + 1);
+                    line1.resize(cut);
+                    while (!line1.empty() && line1.back() == ' ') line1.pop_back();
+                    while (!line2.empty() && line2.front() == ' ') line2.erase(0, 1);
+                }
+                if (!line2.empty()) {
+                    drewWrappedTitle = true;
+                    const float y1 = mv.artist.empty() ? ml.infoSingleLine1Y : ml.infoTitleLine1Y;
+                    const float y2 = mv.artist.empty() ? ml.infoSingleLine2Y : ml.infoTitleLine2Y;
+                    drawFit(ml.infoCx, y1, ml.infoMaxW, titleSc, themeTextCol, line1);
+                    drawFit(ml.infoCx, y2, ml.infoMaxW, titleSc, themeTextCol, line2);
+                } else {
+                    drawFit(ml.infoCx, mv.artist.empty() ? ml.infoSingleTitleY : ml.infoTitleY,
+                            ml.infoMaxW, titleSc, themeTextCol, mv.title);
+                }
+            } else {
+                drawFit(ml.infoCx, mv.artist.empty() ? ml.infoSingleTitleY : ml.infoTitleY,
+                        ml.infoMaxW, titleSc, themeTextCol, mv.title);
+            }
+            if (ml.showQueuePanel) {
+                // MU1 stage 6: the Queue / Lyrics tab labels.
+                // Shrunk to fit (the layout narrows the tabs at large Text Sizes so the
+                // header text keeps its room), never cut; 0.92 = drawFit's margin.
+                const float tabLabelSc = ml.headerInfoH / lh;
+                auto drawTabLabel = [&](float cx, const float* col, const std::string& label) {
+                    const float available = ml.tabW - 0.03f;
+                    const float measured = measureString(tabLabelSc, label);
+                    const float sc = tabLabelSc * std::min(1.0f, 0.92f * available / std::max(0.01f, measured));
+                    drawFitCentered(cx, ml.tabY, available, sc, col, label);
+                };
+                if (ml.tabW > 0.0f) {
+                    drawTabLabel(ml.tabQueueCx, mv.lyricsTab ? dim : themeTextCol, "Queue");
+                    drawTabLabel(ml.tabLyricsCx, mv.lyricsTab ? themeTextCol : dim, "Lyrics");
+                }
+                if (!mv.lyricsTab) {
+                const float titleWidth = queueInfoRight - queueInfoWidth - queueHeaderLeft - 0.04f;
+                drawFit(queueHeaderLeft, ml.headerY, titleWidth, ml.headerTitleH / lh,
+                        themeTextCol, mv.playlistName.empty() ? "Queue" : mv.playlistName);
+                auto drawSaveLabel = [&](float cx, float width, const std::string& label) {
+                    const float available = width - 0.04f;
+                    const float measured = measureString(headerScale, label);
+                    // 0.92: drawFit's own margin, so the label is never cut to "...".
+                    const float scale = headerScale * std::min(1.0f, 0.92f * available / std::max(0.01f, measured));
+                    drawFitCentered(cx, ml.headerY, available, scale, themeTextCol, label);
+                };
+                if (linked) drawSaveLabel(saveCx, ml.saveWidth(), "Save");
+                drawSaveLabel(newCx, ml.saveNewWidth(), "Save as new");
+                }
+            }
+        });
+        if (!panelMode && !mv.artist.empty()) {
+            if (ml.infoCentered) {
+                drawFitCentered(ml.infoCx, ml.infoArtistY, ml.infoMaxW, ml.infoArtistH / lh,
+                                themeTextCol, mv.artist);
+            } else {
+                const float artistY = drewWrappedTitle ? ml.infoArtistWrapY : ml.infoArtistY;
+                drawFit(ml.infoCx, artistY, ml.infoMaxW, ml.infoArtistH / lh, themeTextCol,
+                        mv.artist);
+            }
+        }
+        if (!panelMode && ml.showAlbum && !mv.album.empty()) {
+            drawFitCentered(ml.infoCx, mv.artist.empty() ? ml.infoArtistY : ml.infoAlbumY,
+                            ml.infoMaxW, ml.infoAlbumH / lh, dim, mv.album);
+        }
+        // MU1 stage 6: the format line, shrunk to fit (measured) rather than cut.
+        if (!panelMode && ml.showFormat && !mv.formatLine.empty()) {
+            // 0.92: drawFit's margin (as drawSaveLabel), then re-measured at the final scale
+            // (rounding, or another face at a smaller scale) so it is never cut to "...".
+            float fsc = ml.infoFormatH / lh;
+            for (int pass = 0; pass < 2; ++pass) {
+                const float measured = measureString(fsc, mv.formatLine);
+                if (measured <= ml.infoMaxW || measured <= 0.0f) break;
+                fsc *= 0.92f * ml.infoMaxW / measured;
+            }
+            if (ml.infoCentered) {
+                drawFitCentered(ml.infoCx, ml.infoFormatY, ml.infoMaxW, fsc, dim, mv.formatLine);
+            } else {
+                drawFit(ml.infoCx, ml.infoFormatY, ml.infoMaxW, fsc, dim, mv.formatLine);
+            }
+        }
+        if (ml.showQueuePanel && !mv.lyricsTab) {
+            if (queueInfoMax > 0.0f) {
+                drawFit(queueInfoRight - queueInfoWidth, ml.headerY, queueInfoMax, queueInfoScale,
+                        mv.playlistEdited ? accentTextCol : dim, queueInfo);
+            }
+            for (int i = 0; i < rows; ++i) {
+                float rcx = 0.0f, rcy = 0.0f, rhw = 0.0f, rhh = 0.0f;
+                if (!ml.rowRect(i, rcx, rcy, rhw, rhh)) continue;
+                const MusicView::Row& row = mv.rows[static_cast<size_t>(i)];
+                const float left = rcx - rhw + ml.rowTextLeftOff;
+                if (ml.showRowNumber && !row.current) {
+                    drawFitCentered(rcx - rhw + ml.rowNumOffX, rcy, ml.rowNumMaxW, ml.rowNumH / lh,
+                                    dim, std::to_string(mv.first + i + 1));
+                }
+                const float durSc = ml.rowDurH / lh;
+                const float durW = (ml.showRowDuration && !row.duration.empty())
+                                       ? std::min(ml.rowMaxDurW, measureString(durSc, row.duration))
+                                       : 0.0f;
+                const float durGap = durW > 0.0f ? 0.04f : 0.0f;
+                const bool editShown = ml.mode == MusicViewMode::Full && musicRowEditShown(i);
+                const float editReserve = editShown ? kMusicRowEditReserve : 0.0f;
+                const float maxW =
+                    std::max(0.20f, 2.0f * rhw - ml.rowTextLeftOff - 0.035f - durW - durGap - editReserve);
+                if (!ml.showRowArtist || row.artist.empty()) {
+                    drawFit(left, rcy, maxW, ml.rowSingleTitleH / lh,
+                            row.current ? accentTextCol : themeTextCol, row.title);
+                } else {
+                    drawFit(left, rcy + ml.rowTitleOffY, maxW, ml.rowTitleH / lh,
+                            row.current ? accentTextCol : themeTextCol, row.title);
+                    drawFit(left, rcy + ml.rowArtistOffY, maxW, ml.rowArtistH / lh, dim,
+                            row.artist);
+                }
+                if (durW > 0.0f && !editShown) {
+                    drawFit(rcx + rhw - 0.035f - durW, rcy, ml.rowMaxDurW, durSc, dim,
+                            row.duration);
+                }
+            }
+        } else if (ml.showQueuePanel && mv.lyricsTab) {
+            // MU1 stage 6: the Lyrics tab. Synced lines highlight the sounding one and
+            // keep it centred (plus the manual scroll offset); plain lyrics scroll as a
+            // block. Long lines are word-wrapped to the panel width.
+            const char* lyricStatus = !mv.lyricsAvailable ? "No lyrics"
+                                     : mv.lyricsSynced ? "Synced lyrics" : "Plain lyrics";
+            // Right-aligned to the panel edge (the Save buttons are hidden on this tab),
+            // shrunk to fit and never starting left of the header text's start.
+            const float statusRight = ml.saveRight();
+            const float statusMax = std::max(0.0f, statusRight - queueHeaderLeft);
+            const float statusMeasured = measureString(headerScale, lyricStatus);
+            const float statusSc =
+                headerScale * std::min(1.0f, 0.92f * statusMax / std::max(0.01f, statusMeasured));
+            const float statusX =
+                std::max(queueHeaderLeft, statusRight - measureString(statusSc, lyricStatus));
+            drawFit(statusX, ml.headerY, statusMax, statusSc, dim, lyricStatus);
+            const float areaTop = ml.rowsTop;
+            const float areaBot = ml.panelCy - ml.panelHh + 0.04f;
+            const float maxW = 2.0f * (ml.panelHw - 0.08f);
+            const float leftX = ml.panelCx - ml.panelHw + 0.06f;
+            const float lyricSc = std::max(ml.headerInfoH * 1.15f, 0.95f * ml.effectiveBodyH) / lh;
+            const float lineH = lyricSc * lh * 1.45f;
+            if (!mv.lyricsAvailable) {
+                drawFitCentered(ml.panelCx, 0.5f * (areaTop + areaBot), maxW, lyricSc, dim,
+                                "No lyrics found for this track");
+            } else {
+                auto wrapText = [&](const std::string& text, std::vector<std::string>& out) {
+                    std::size_t pos = 0;
+                    const std::size_t n = text.size();
+                    while (pos < n) {
+                        while (pos < n && text[pos] == ' ') ++pos;
+                        if (pos >= n) break;
+                        // Longest prefix that fits (binary search on the byte range).
+                        std::size_t lo = pos + 1, hi = n, best = pos + 1;
+                        while (lo <= hi) {
+                            const std::size_t mid = lo + (hi - lo) / 2;
+                            if (measureString(lyricSc, text.substr(pos, mid - pos)) <= maxW) {
+                                best = mid;
+                                lo = mid + 1;
+                            } else {
+                                hi = mid - 1;
+                            }
+                        }
+                        std::size_t end = best;
+                        if (end < n) {
+                            const std::size_t sp = text.rfind(' ', end);
+                            if (sp != std::string::npos && sp > pos) end = sp;
+                        }
+                        while (end > pos + 1 && end < n &&
+                               (static_cast<unsigned char>(text[end]) & 0xC0) == 0x80) {
+                            --end;  // never split a UTF-8 sequence
+                        }
+                        out.push_back(text.substr(pos, end - pos));
+                        pos = end;
+                    }
+                    if (out.empty()) out.push_back("");
+                };
+                // Wrapped once per (window, width, scale) and cached: the wrap is a
+                // binary search with a substring per step, too much for every frame
+                // of both eyes.
+                LyricWrapCache& wrap = lyricWrapCache_[wrapKey];
+                if (wrap.serial != mv.lyricSerial || wrap.maxW != maxW || wrap.scale != lyricSc) {
+                    wrap.lines.clear();
+                    for (std::size_t i = 0; i < mv.lyricRows.size(); ++i) {
+                        std::vector<std::string> wrapped;
+                        wrapText(mv.lyricRows[i], wrapped);
+                        for (std::string& w : wrapped) {
+                            wrap.lines.push_back({mv.lyricFirst + static_cast<int>(i), std::move(w)});
+                        }
+                    }
+                    wrap.serial = mv.lyricSerial;
+                    wrap.maxW = maxW;
+                    wrap.scale = lyricSc;
+                }
+                const std::vector<std::pair<int, std::string>>& visual = wrap.lines;  // (absolute line, text)
+                const float centerY = 0.5f * (areaTop + areaBot);
+                float startY = areaTop;  // top edge of the first visual line
+                // Synced: the line the manual scroll holds at the panel centre (the
+                // sounding line plus the offset) stays centred; the sounding line
+                // itself is only highlighted, wherever it is in the window.
+                if (mv.lyricsSynced && mv.lyricFocus >= mv.lyricFirst &&
+                    mv.lyricFocus < mv.lyricFirst + static_cast<int>(mv.lyricRows.size())) {
+                    int fIdx = -1, fCount = 0;
+                    for (int v = 0; v < static_cast<int>(visual.size()); ++v) {
+                        if (visual[static_cast<std::size_t>(v)].first == mv.lyricFocus) {
+                            if (fIdx < 0) fIdx = v;
+                            ++fCount;
+                        }
+                    }
+                    if (fIdx >= 0) {
+                        startY = centerY + (static_cast<float>(fIdx) + 0.5f * static_cast<float>(fCount)) * lineH;
+                    }
+                }
+                for (int v = 0; v < static_cast<int>(visual.size()); ++v) {
+                    const float top = startY - static_cast<float>(v) * lineH;
+                    // Only lines wholly inside the area: a part-visible line would run up
+                    // into the tabs or down past the panel rim.
+                    if (top > areaTop + 1e-4f || top - lineH < areaBot - 1e-4f) continue;
+                    const bool activeLine = visual[static_cast<std::size_t>(v)].first == mv.lyricActive;
+                    drawFit(leftX, top - 0.5f * lineH, maxW, lyricSc,
+                            activeLine ? accentTextCol : (mv.lyricsSynced ? dim : themeTextCol),
+                            visual[static_cast<std::size_t>(v)].second);
+                }
+            }
+        }
+        flushText();
+        curTextVp = prevVp;
+        curTextBend = prevBend;
+    };
+    // The music side panel (docs/concepts/MUSIC_PANEL_CONCEPT.md stage S2) in panel-local metres through
+    // vpL (origin = its centre): the header (Now Playing / Queue / Lyrics, Pin / Maximize / Close) and
+    // the tab's body. Drawn flat: by its own layer (inLayer) or, without one, by the eye passes.
+    auto drawMusicPanelContent = [&](const Mat4& vpL, bool inLayer) {
+        const MusicPanelLayout& pl = musicPanelLayout_;
+        const MusicView& mv = musicViews_[kMusicPanelViewSlot];
+        const MusicPanel& mp = musicPanel_;
+        const MusicPanelTab tab = static_cast<MusicPanelTab>(std::clamp(mp.tab, 0, 2));
+        int hovSlot = -1;
+        const int hovId = musicHover(hovSlot);
+        const bool hovHere = hovSlot == kMusicPanelViewSlot;
+        auto hovered = [&](int id) { return hovHere && hovId == id; };
+        const float prevOverride = uiBendOverride;
+        const Mat4* prevVp = curTextVp;
+        const float prevBend = curTextBend;
+        const float prevAlphaMul = uiAlphaMul;
+        uiBendOverride = 0.0f;
+        // In the eye passes there is no layer-wide fade: every colour drawn for the panel takes the
+        // fade instead (owner decision 3: the unpinned panel fades with the dock).
+        if (!inLayer) uiAlphaMul = std::clamp(musicPanelAlpha_, 0.0f, 1.0f);
+        const float accentRim[4] = {themeAccentCol[0], themeAccentCol[1], themeAccentCol[2], 1.0f};
+        const float accentGlow[4] = {themeAccentCol[0], themeAccentCol[1], themeAccentCol[2], tok::kGlowAlpha};
+        const auto litFillC = tok::accentTint(themeAccentCol, false);
+        bindPipe(uiPipeline_);
+        // The glass body (as the dock: Solid stamps it opaque in the layer).
+        {
+            const float rad = relM(tok::kRadiusL, pl.hw, pl.hh);
+            const float rim[4] = {kGlassRim[0], kGlassRim[1], kGlassRim[2], glassPhase};
+            drawUiElement(vpL, 0.0f, 0.0f, pl.hw, pl.hh, UiShape::GlassPanel, glassPanelT.data(), rad,
+                          relM(tok::kBorderStrong, pl.hw, pl.hh), rim);
+            if (inLayer && panelStyle_ == 0 && uiPipelineLayerAlpha_ != VK_NULL_HANDLE) {
+                flushText();
+                vkCmdBindPipeline(commandBuffer_, VK_PIPELINE_BIND_POINT_GRAPHICS, uiPipelineLayerAlpha_);
+                const float solid[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+                drawUiElement(vpL, 0.0f, 0.0f, pl.hw, pl.hh, UiShape::RoundedBox, solid, rad);
+                bindPipe(uiPipeline_);
+            }
+        }
+        // Header: the tabs (the open one in the selected look), then Pin / Maximize / Close.
+        const int tabIds[3] = {kMusicHitPanelTabNow, kMusicHitPanelTabQueue, kMusicHitPanelTabLyrics};
+        for (int i = 0; i < 3; ++i) {
+            const bool activeTab = static_cast<int>(tab) == i;
+            const bool hov = hovered(tabIds[i]);
+            const float fill[4] = {themeAccentCol[0], themeAccentCol[1], themeAccentCol[2],
+                                   activeTab ? (hov ? 0.36f : 0.20f) : (hov ? 0.14f : 0.05f)};
+            drawBox(vpL, pl.tabCx(i), pl.headerY, pl.tabHw(i), pl.tabHh, fill, tok::kRadiusS,
+                    hov ? tok::kBorderStrong : tok::kBorderRest, (activeTab || hov) ? themeAccentCol : kGlassRimFaint);
+        }
+        const int headIds[3] = {kMusicHitPanelPin, kMusicHitPanelMaximize, kMusicHitPanelClose};
+        const UiShape headIcons[3] = {UiShape::Pin, UiShape::Move, UiShape::Close};
+        for (int i = 0; i < 3; ++i) {
+            const bool hov = hovered(headIds[i]);
+            const bool lit = i == 0 && mp.pinned;
+            const float x = pl.headerBtnX[i], r = pl.headerBtnR;
+            if (hov) drawGlow(vpL, x, pl.headerY, r, r, tok::kGlowSpread, accentGlow);
+            drawBox(vpL, x, pl.headerY, r, r, lit ? litFillC.data() : hov ? glassCardHoverT.data() : glassControlT.data(),
+                    tok::kRadiusPill, (hov || lit) ? tok::kBorderStrong : tok::kBorderRest,
+                    (hov || lit) ? accentRim : kGlassRimFaint);
+            drawUiElement(vpL, x, pl.headerY, tok::kIconS, tok::kIconS, headIcons[i],
+                          lit ? accentTextCol : themeTextCol);
+        }
+        const float lh = lineH;
+        const bool linked = !mv.playlistName.empty();
+        (void)linked;
+        if (tab == MusicPanelTab::Now) {
+            // Cover: a tinted tile with a note, the big cover (or the strip's thumbnail) over it.
+            const float ch = pl.coverHalf;
+            const float coverBg[4] = {themeAccentCol[0] * 0.35f, themeAccentCol[1] * 0.35f, themeAccentCol[2] * 0.35f,
+                                      0.98f};
+            drawBox(vpL, 0.0f, pl.coverCy, ch, ch, coverBg, tok::kRadiusM, tok::kBorderRest, kGlassRimFaint);
+            drawUiElement(vpL, 0.0f, pl.coverCy, 0.05f, 0.05f, UiShape::Play, accentTextCol);
+            const CardThumbnail& big = cardThumbs_[kMusicPanelCoverSlot];
+            const CardThumbnail& small = cardThumbs_[kMiniPlayerThumbSlot];
+            const bool bigOk = big.ready && big.set != VK_NULL_HANDLE && !mp.cover.empty() && big.path == mp.cover;
+            const bool smallOk = !bigOk && small.ready && small.set != VK_NULL_HANDLE && small.path == miniPlayer_.cover;
+            if ((bigOk || smallOk) && thumbPipeline_ != VK_NULL_HANDLE) {
+                bindPipe(thumbPipeline_);
+                vkCmdBindDescriptorSets(commandBuffer_, VK_PIPELINE_BIND_POINT_GRAPHICS, textPipelineLayout_, 0, 1,
+                                        bigOk ? &big.set : &small.set, 0, nullptr);
+                TextPush push{};
+                std::memcpy(push.mvp, vpL.m, sizeof(push.mvp));
+                const float white[4] = {1, 1, 1, uiAlphaMul};
+                std::memcpy(push.color, white, sizeof(push.color));
+                push.rect[0] = -ch;
+                push.rect[1] = pl.coverCy - ch;
+                push.rect[2] = 2.0f * ch;
+                push.rect[3] = 2.0f * ch;
+                push.uv[2] = bigOk ? 1.0f : 0.40f;  // (the thumbnail's cover part, as the strip)
+                push.uv[3] = 1.0f;
+                push.bend[0] = 0.0f;
+                push.bend[1] = 1.0f;
+                push.bend[2] = bigOk ? 1.0f : 0.0f;  // the cover as it is
+                vkCmdPushConstants(commandBuffer_, textPipelineLayout_,
+                                   VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(TextPush), &push);
+                vkCmdDraw(commandBuffer_, 6, 1, 0, 0);
+                bindPipe(uiPipeline_);
+            }
+            // Progress bar (a timeline: pointed at, it shows its knob; a drag seeks on release).
+            const bool progHov = hovered(kMusicHitPanelProgress);
+            const float f = mp.duration > 0.0
+                                ? static_cast<float>(std::clamp(mp.elapsed / mp.duration, 0.0, 1.0)) : 0.0f;
+            drawUiElement(vpL, 0.0f, pl.progressY, pl.progressHw, progHov ? pl.progressHh * 1.6f : pl.progressHh,
+                          UiShape::RoundedBox, tok::kTrack.data(), 1.0f);
+            if (f > 0.002f) {
+                const float fw = pl.progressHw * f;
+                drawUiElement(vpL, -pl.progressHw + fw, pl.progressY, fw, progHov ? pl.progressHh * 1.6f : pl.progressHh,
+                              UiShape::RoundedBox, themeAccentCol, 1.0f);
+            }
+            if (progHov && mp.duration > 0.0) {
+                const float kx = -pl.progressHw + 2.0f * pl.progressHw * f;
+                drawUiElement(vpL, kx, pl.progressY, 0.012f, 0.012f, UiShape::RoundedBox, themeTextCol, 1.0f);
+            }
+            // Repeat, |<, Play / Pause (the primary), >|, Shuffle.
+            const int trIds[5] = {kMusicHitPanelRepeat, kMusicHitPanelPrevious, kMusicHitPanelPlay, kMusicHitPanelNext,
+                                  kMusicHitPanelShuffle};
+            const UiShape trIcons[5] = {UiShape::Repeat, UiShape::SkipBack, mp.paused ? UiShape::Play : UiShape::Pause,
+                                        UiShape::SkipFwd, UiShape::Shuffle};
+            for (int i = 0; i < 5; ++i) {
+                const bool hov = hovered(trIds[i]);
+                const float x = pl.transportX[i];
+                if (i == 2) {
+                    const tok::Rgba label = drawPrimary(vpL, UiRect{x, pl.transportY, pl.playR, pl.playR}, hov, false);
+                    drawUiElement(vpL, x, pl.transportY, tok::kIconL, tok::kIconL, trIcons[i], label.data());
+                    continue;
+                }
+                const bool lit = (i == 0 && mp.repeat != 0) || (i == 4 && mp.shuffle);
+                const float r = pl.transportR;
+                if (hov) drawGlow(vpL, x, pl.transportY, r, r, tok::kGlowSpread, accentGlow);
+                drawBox(vpL, x, pl.transportY, r, r, lit ? litFillC.data() : hov ? glassCardHoverT.data() : glassControlT.data(),
+                        tok::kRadiusPill, (hov || lit) ? tok::kBorderStrong : tok::kBorderRest,
+                        (hov || lit) ? accentRim : kGlassRimFaint);
+                drawUiElement(vpL, x, pl.transportY, tok::kIconM, tok::kIconM, trIcons[i],
+                              lit ? accentTextCol : themeTextCol);
+            }
+            // Volume: the speaker (mute) and the bar.
+            {
+                const bool muteHov = hovered(kMusicHitPanelMute);
+                const bool volHov = hovered(kMusicHitPanelVolume);
+                const float sx = -pl.volumeHw + 0.5f * pl.muteW;
+                const float sr = 0.026f;
+                if (muteHov) {
+                    drawGlow(vpL, sx, pl.volumeY, sr, sr, tok::kGlowSpread, accentGlow);
+                    drawBox(vpL, sx, pl.volumeY, sr, sr, glassCardHoverT.data(), tok::kRadiusPill, tok::kBorderStrong, accentRim);
+                }
+                drawUiElement(vpL, sx, pl.volumeY, tok::kIconM, tok::kIconM,
+                              mp.muted ? UiShape::SpeakerMuted : UiShape::Speaker, mp.muted ? textSecondaryCol : themeTextCol);
+                const float bl = pl.volumeBarL(), br = pl.volumeBarR();
+                const float th = volHov ? pl.volumeTrackHh * 1.6f : pl.volumeTrackHh;
+                drawUiElement(vpL, 0.5f * (bl + br), pl.volumeY, 0.5f * (br - bl), th, UiShape::RoundedBox,
+                              tok::kTrack.data(), 1.0f);
+                const float v = std::clamp(mp.volume, 0.0f, 1.0f);
+                if (v > 0.002f) {
+                    const float fw = 0.5f * (br - bl) * v;
+                    drawUiElement(vpL, bl + fw, pl.volumeY, fw, th, UiShape::RoundedBox,
+                                  mp.muted ? textDisabledCol : themeAccentCol, 1.0f);
+                }
+                if (volHov) {
+                    drawUiElement(vpL, bl + (br - bl) * v, pl.volumeY, 0.012f, 0.012f, UiShape::RoundedBox, themeTextCol,
+                                  1.0f);
+                }
+            }
+            // Text: title / artist / album / format under the cover, the times under the bar.
+            curTextVp = &vpL;
+            curTextBend = 0.0f;
+            withHeadingFont([&] {
+                drawFitCentered(0.0f, pl.titleY, pl.infoW, pl.titleH / lh, themeTextCol, mv.title);
+            });
+            drawFitCentered(0.0f, pl.artistY, pl.infoW, pl.artistH / lh, themeTextCol, mv.artist);
+            if (pl.albumH > 0.0f) drawFitCentered(0.0f, pl.albumY, pl.infoW, pl.albumH / lh, textSecondaryCol, mv.album);
+            if (pl.formatH > 0.0f && !mv.formatLine.empty()) {
+                float fsc = pl.formatH / lh;  // shrunk to fit rather than cut (as the screen's)
+                for (int pass = 0; pass < 2; ++pass) {
+                    const float measured = measureString(fsc, mv.formatLine);
+                    if (measured <= pl.infoW || measured <= 0.0f) break;
+                    fsc *= 0.92f * pl.infoW / measured;
+                }
+                drawFitCentered(0.0f, pl.formatY, pl.infoW, fsc, textSecondaryCol, mv.formatLine);
+            }
+            const float tsc = pl.timesH / lh;
+            if (!mp.status.empty()) {
+                drawFitCentered(0.0f, pl.timesY, 2.0f * pl.progressHw, tsc, themeTextCol, mp.status);
+            } else if (mp.duration > 0.0) {
+                drawFit(-pl.progressHw, pl.timesY, pl.progressHw, tsc, textSecondaryCol,
+                        format_time(std::clamp(mp.elapsed, 0.0, mp.duration)));
+                const std::string total = format_time(mp.duration);
+                drawFit(pl.progressHw - measureString(tsc, total), pl.timesY, pl.progressHw, tsc, textSecondaryCol, total);
+            }
+            if (mp.repeat == 2) {  // Repeat One: a small "1" on its button
+                withHeadingFont([&] {
+                    drawFitCentered(pl.transportX[0] + 0.020f, pl.transportY - 0.020f, 0.03f, 0.75f * tsc, accentTextCol, "1");
+                });
+            }
+        } else {
+            // Queue / Lyrics: the music screen's queue panel at half scale (its model units).
+            const Mat4 vpList = multiply(vpL, scaling(Vec3{kMusicPanelUnit, kMusicPanelUnit, 1.0f}));
+            drawMusicViewBody(vpList, 0.0f, pl.list, mv, hovHere, hovId, kMusicPanelViewSlot, true);
+            bindPipe(uiPipeline_);
+        }
+        // Header labels (over the shapes): shrunk to fit their tab, never cut.
+        curTextVp = &vpL;
+        curTextBend = 0.0f;
+        {
+            const char* names[3] = {"Now Playing", "Queue", "Lyrics"};
+            for (int i = 0; i < 3; ++i) {
+                const float avail = 2.0f * pl.tabHw(i) - 0.016f;
+                const float sc0 = pl.tabLabelH / lh;
+                const float measured = measureString(sc0, names[i]);
+                const float sc = sc0 * std::min(1.0f, 0.92f * avail / std::max(0.01f, measured));
+                drawFitCentered(pl.tabCx(i), pl.headerY, avail, sc,
+                                static_cast<int>(tab) == i ? themeTextCol : textSecondaryCol, names[i]);
+            }
+        }
+        flushText();
+        // The cursor while the laser is on the panel (the layer is over the dock's, which draws none here).
+        if (hovHere && pointerActive_ && (inLayer || uiLayerLive())) {
+            bindPipe(uiPipeline_);
+            const float cursorGlow[4] = {themeAccentCol[0], themeAccentCol[1], themeAccentCol[2], 0.45f};
+            const float cursorCol[4] = {1.0f, 1.0f, 1.0f, 0.95f};
+            drawUiElement(vpL, musicPanelPointerX_, musicPanelPointerY_, 0.040f, 0.040f, UiShape::SoftGlow, cursorGlow,
+                          1.0f, 0.75f);
+            drawUiElement(vpL, musicPanelPointerX_, musicPanelPointerY_, 0.020f, 0.020f, UiShape::Cursor, cursorCol,
+                          1.0f);
+        }
+        // Fading with the dock: the whole image's opacity (premultiplied).
+        if (inLayer && layer != nullptr && layer->fade < 0.999f && uiPipelineLayerFade_ != VK_NULL_HANDLE) {
+            flushText();
+            vkCmdBindPipeline(commandBuffer_, VK_PIPELINE_BIND_POINT_GRAPHICS, uiPipelineLayerFade_);
+            const float keep[4] = {0.0f, 0.0f, 0.0f, std::clamp(layer->fade, 0.0f, 1.0f)};
+            drawUiElement(vpL, 0.0f, 0.0f, layer->hw * 1.2f, layer->hh * 1.2f, UiShape::RoundedBox, keep, 0.0f);
+            bindPipe(uiPipeline_);
+        }
+        curTextVp = prevVp;
+        curTextBend = prevBend;
+        uiBendOverride = prevOverride;
+        uiAlphaMul = prevAlphaMul;
+    };
+    // The music panel's own layer pass draws the panel and nothing else.
+    if (panelLayerPass) {
+        if (textReady_ && uiPipeline_ != VK_NULL_HANDLE && glyphOut != nullptr) drawMusicPanelContent(vpLayerWindow, true);
+        finishPass();
+        return;
+    }
 
     // Video screens (drawn here so each one's frame can follow it far-to-near).
     // Draw each video slot that has a frame; otherwise the render pass just
@@ -8366,367 +9303,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                     int hovSlot = -1;
                     const int hov = musicHover(hovSlot);
                     const bool hovHere = hovSlot == slot;
-                    const float panelBg[4] = {0.025f, 0.03f, 0.05f, 0.62f};
-                    // The shared states: the track playing = selected (accent tint), the row under the
-                    // laser = lighter fill.
-                    const auto rowCurC = tok::accentTint(themeAccentCol, false);
-                    const float* rowCur = rowCurC.data();
-                    const float* rowHov = kGlassVeil;
-                    const float* dim = textSecondaryCol;
-                    const int rows =
-                        ml.showQueuePanel ? std::min<int>(ml.visibleRows, static_cast<int>(mv.rows.size())) : 0;
-                    const bool linked = !mv.playlistName.empty();
-                    const float newCx = ml.saveNewLeft() + 0.5f * ml.saveNewWidth();
-                    // The edit buttons show on the row under the laser (row or one of its buttons) only.
-                    auto musicRowEditShown = [&](int i) {
-                        if (!hovHere) return false;
-                        int er = -1, ea = -1;
-                        return hov == mv.first + i || (decodeMusicQueueEditHit(hov, er, ea) && er == mv.first + i);
-                    };
-                    const float saveCx = ml.saveLeft() + 0.5f * ml.saveWidth();
-                    if (ml.showQueuePanel) {
-                        drawUiElement(mvpUi, ml.panelCx, ml.panelCy, ml.panelHw, ml.panelHh,
-                                      UiShape::RoundedBox, panelBg, 0.05f, 0.004f, kGlassRimFaint);
-                        // MU1 stage 6 (decision 4): Queue / Lyrics tabs at the header's left.
-                        auto drawTab = [&](float cx, int hit, bool activeTab) {
-                            const bool hovered = hovHere && hov == hit;
-                            const float fill[4] = {themeAccentCol[0], themeAccentCol[1], themeAccentCol[2],
-                                                   activeTab ? (hovered ? 0.36f : 0.20f)
-                                                             : (hovered ? 0.14f : 0.05f)};
-                            drawUiElement(mvpUi, cx, ml.tabY, 0.5f * ml.tabW, ml.tabHalfH,
-                                          UiShape::RoundedBox, fill, 0.28f, hovered ? 0.012f : 0.004f,
-                                          (activeTab || hovered) ? themeAccentCol : kGlassRimFaint);
-                        };
-                        drawTab(ml.tabQueueCx, kMusicHitTabQueue, !mv.lyricsTab);
-                        drawTab(ml.tabLyricsCx, kMusicHitTabLyrics, mv.lyricsTab);
-                        if (!mv.lyricsTab) {
-                        auto drawSaveButton = [&](float cx, float width, int hit) {
-                            const bool hovered = hovHere && hov == hit;
-                            const float fill[4] = {themeAccentCol[0], themeAccentCol[1], themeAccentCol[2],
-                                                   hovered ? 0.36f : 0.18f};
-                            drawUiElement(mvpUi, cx, ml.headerY, 0.5f * width, ml.saveHalfHeight(),
-                                          UiShape::RoundedBox, fill, 0.28f, hovered ? 0.012f : 0.004f,
-                                          hovered ? themeAccentCol : kGlassRimFaint);
-                        };
-                        if (linked) drawSaveButton(saveCx, ml.saveWidth(), kMusicHitSavePlaylist);
-                        drawSaveButton(newCx, ml.saveNewWidth(), kMusicHitSaveNewPlaylist);
-                        for (int i = 0; i < rows; ++i) {
-                            float rcx = 0.0f, rcy = 0.0f, rhw = 0.0f, rhh = 0.0f;
-                            if (!ml.rowRect(i, rcx, rcy, rhw, rhh)) continue;
-                            const float rowRadius = std::min(0.25f, 0.024f / std::max(rhh, 0.01f));
-                            if (mv.rows[static_cast<size_t>(i)].current) {
-                                drawUiElement(mvpUi, rcx, rcy, rhw, rhh, UiShape::RoundedBox, rowCur, rowRadius);
-                            } else if (hovHere && hov == mv.first + i) {
-                                drawUiElement(mvpUi, rcx, rcy, rhw, rhh, UiShape::RoundedBox, rowHov, rowRadius);
-                            }
-                            if (ml.mode == MusicViewMode::Full && musicRowEditShown(i)) {
-                                const float bh = std::min(0.044f, rhh * 0.80f);
-                                const float ic = std::min(0.026f, bh * 0.62f);
-                                for (int a = 0; a < 3; ++a) {
-                                    const float bx = musicRowEditButtonX(rcx, rhw, a);
-                                    const bool buttonHov = hovHere && hov == musicQueueEditHit(mv.first + i, a);
-                                    if (buttonHov) {
-                                        const float fill[4] = {themeAccentCol[0], themeAccentCol[1], themeAccentCol[2], 0.30f};
-                                        drawUiElement(mvpUi, bx, rcy, kMusicRowEditHalfW, bh, UiShape::RoundedBox, fill,
-                                                      1.0f, 0.010f, themeAccentCol);
-                                    }
-                                    const UiShape icon = a == 0 ? UiShape::ChevronUp
-                                                       : a == 1 ? UiShape::ChevronDown
-                                                                : UiShape::Minus;
-                                    drawUiElement(mvpUi, bx, rcy, ic, ic, icon, buttonHov ? themeTextCol : textSecondaryCol);
-                                }
-                            }
-                            if (mv.rows[static_cast<size_t>(i)].current) {
-                                drawUiElement(mvpUi, rcx - rhw + ml.rowNumOffX, rcy, ml.rowIconHalf,
-                                              ml.rowIconHalf, mv.paused ? UiShape::Pause : UiShape::Play,
-                                              accentTextCol);
-                            }
-                        }
-                        // Scroll position when the queue is longer than the visible rows.
-                        const float trackH = static_cast<float>(ml.visibleRows) * ml.rowH;
-                        drawScrollbar(mvpUi, ml.panelCx + ml.panelHw - 0.022f,
-                                      ml.rowsTop - 0.5f * trackH, 0.005f, 0.5f * trackH, mv.first,
-                                      ml.visibleRows, mv.count);
-                        } else if (mv.lyricsAvailable && !mv.lyricsSynced && mv.lyricCount > 0) {
-                            // Plain lyrics scroll like the queue (MU1 stage 6). The track covers the
-                            // lyric area only (areaTop..areaBot of the lyric text below) and `visible`
-                            // is the number of lines that fit there (lineH as below: lyricSc * lh *
-                            // 1.45, where lyricSc * lh is this height), not the sent window.
-                            const float lyrAreaTop = ml.rowsTop;
-                            const float lyrAreaBot = ml.panelCy - ml.panelHh + 0.04f;
-                            const float lyrLineH = std::max(ml.headerInfoH * 1.15f, 0.95f * ml.effectiveBodyH) * 1.45f;
-                            const float trackH = std::max(0.0f, lyrAreaTop - lyrAreaBot);
-                            const int fitLines =
-                                std::max(1, static_cast<int>(std::floor(trackH / std::max(lyrLineH, 0.001f))));
-                            if (trackH > 0.0f) {
-                                drawScrollbar(mvpUi, ml.panelCx + ml.panelHw - 0.022f,
-                                              lyrAreaTop - 0.5f * trackH, 0.005f, 0.5f * trackH, mv.lyricFirst,
-                                              fitLines, mv.lyricCount);
-                            }
-                        }
-                    }
-                    // Adaptive text, scaled to keep >= kMusicMinBodyAngleDeg * uiTextScale.
-                    const Mat4* prevVp = curTextVp;
-                    const float prevBend = curTextBend;
-                    curTextVp = &mvpUi;
-                    curTextBend = screenBend[slot];
-                    const float lh = fontAtlas_.lineHeight > 0.0f ? fontAtlas_.lineHeight : 1.0f;
-                    // MU1 stage 6: the header text starts after the Queue / Lyrics tabs.
-                    const float queueHeaderLeft = ml.tabW > 0.0f ? ml.tabLyricsCx + 0.5f * ml.tabW + 0.03f
-                                                                 : ml.panelCx - ml.panelHw + 0.06f;
-                    const float queueInfoRight = (linked ? ml.saveLeft() : ml.saveNewLeft()) - 0.035f;
-                    const std::string queueInfo = mv.playlistEdited ? "Edited  ·  " + mv.queueInfo : mv.queueInfo;
-                    const float headerScale = ml.headerInfoH / lh;
-                    // The header text runs from the tabs to the Save buttons (the layout keeps at least
-                    // MusicViewLayout::kHeaderTextMinW for it). The playlist title keeps 0.36 of it, or
-                    // 60 % when it is narrow; the queue info gets the rest and is left out when that
-                    // is too little to read (never drawn over the tabs).
-                    const float headerSpan = std::max(0.0f, queueInfoRight - queueHeaderLeft);
-                    float queueInfoMax = headerSpan - std::min(0.36f, 0.60f * headerSpan);
-                    if (queueInfoMax < 0.15f) queueInfoMax = 0.0f;
-                    const float editedWidth = mv.playlistEdited ? measureString(headerScale, "Edited...") : 0.0f;
-                    const float queueInfoScale =
-                        headerScale * (queueInfoMax > 0.0f && editedWidth > queueInfoMax ? queueInfoMax / editedWidth : 1.0f);
-                    const float queueInfoWidth =
-                        queueInfoMax > 0.0f ? std::min(queueInfoMax, measureString(queueInfoScale, queueInfo)) : 0.0f;
-                    bool drewWrappedTitle = false;
-                    withHeadingFont([&] {
-                        const float titleSc = ml.infoTitleH / lh;
-                        if (ml.infoCentered) {
-                            drawFitCentered(ml.infoCx, ml.infoTitleY, ml.infoMaxW, titleSc, themeTextCol,
-                                            mv.title);
-                        } else if (ml.allowTitleWrap && measureString(titleSc, mv.title) > ml.infoMaxW) {
-                            std::string line1 = mv.title, line2;
-                            std::size_t cut = std::string::npos;
-                            for (std::size_t p = line1.find(' '); p != std::string::npos;
-                                 p = line1.find(' ', p + 1)) {
-                                if (measureString(titleSc, line1.substr(0, p)) > ml.infoMaxW) break;
-                                cut = p;
-                            }
-                            if (cut != std::string::npos) {
-                                line2 = line1.substr(cut + 1);
-                                line1.resize(cut);
-                                while (!line1.empty() && line1.back() == ' ') line1.pop_back();
-                                while (!line2.empty() && line2.front() == ' ') line2.erase(0, 1);
-                            }
-                            if (!line2.empty()) {
-                                drewWrappedTitle = true;
-                                const float y1 = mv.artist.empty() ? ml.infoSingleLine1Y : ml.infoTitleLine1Y;
-                                const float y2 = mv.artist.empty() ? ml.infoSingleLine2Y : ml.infoTitleLine2Y;
-                                drawFit(ml.infoCx, y1, ml.infoMaxW, titleSc, themeTextCol, line1);
-                                drawFit(ml.infoCx, y2, ml.infoMaxW, titleSc, themeTextCol, line2);
-                            } else {
-                                drawFit(ml.infoCx, mv.artist.empty() ? ml.infoSingleTitleY : ml.infoTitleY,
-                                        ml.infoMaxW, titleSc, themeTextCol, mv.title);
-                            }
-                        } else {
-                            drawFit(ml.infoCx, mv.artist.empty() ? ml.infoSingleTitleY : ml.infoTitleY,
-                                    ml.infoMaxW, titleSc, themeTextCol, mv.title);
-                        }
-                        if (ml.showQueuePanel) {
-                            // MU1 stage 6: the Queue / Lyrics tab labels.
-                            // Shrunk to fit (the layout narrows the tabs at large Text Sizes so the
-                            // header text keeps its room), never cut; 0.92 = drawFit's margin.
-                            const float tabLabelSc = ml.headerInfoH / lh;
-                            auto drawTabLabel = [&](float cx, const float* col, const std::string& label) {
-                                const float available = ml.tabW - 0.03f;
-                                const float measured = measureString(tabLabelSc, label);
-                                const float sc = tabLabelSc * std::min(1.0f, 0.92f * available / std::max(0.01f, measured));
-                                drawFitCentered(cx, ml.tabY, available, sc, col, label);
-                            };
-                            drawTabLabel(ml.tabQueueCx, mv.lyricsTab ? dim : themeTextCol, "Queue");
-                            drawTabLabel(ml.tabLyricsCx, mv.lyricsTab ? themeTextCol : dim, "Lyrics");
-                            if (!mv.lyricsTab) {
-                            const float titleWidth = queueInfoRight - queueInfoWidth - queueHeaderLeft - 0.04f;
-                            drawFit(queueHeaderLeft, ml.headerY, titleWidth, ml.headerTitleH / lh,
-                                    themeTextCol, mv.playlistName.empty() ? "Queue" : mv.playlistName);
-                            auto drawSaveLabel = [&](float cx, float width, const std::string& label) {
-                                const float available = width - 0.04f;
-                                const float measured = measureString(headerScale, label);
-                                // 0.92: drawFit's own margin, so the label is never cut to "...".
-                                const float scale = headerScale * std::min(1.0f, 0.92f * available / std::max(0.01f, measured));
-                                drawFitCentered(cx, ml.headerY, available, scale, themeTextCol, label);
-                            };
-                            if (linked) drawSaveLabel(saveCx, ml.saveWidth(), "Save");
-                            drawSaveLabel(newCx, ml.saveNewWidth(), "Save as new");
-                            }
-                        }
-                    });
-                    if (!mv.artist.empty()) {
-                        if (ml.infoCentered) {
-                            drawFitCentered(ml.infoCx, ml.infoArtistY, ml.infoMaxW, ml.infoArtistH / lh,
-                                            themeTextCol, mv.artist);
-                        } else {
-                            const float artistY = drewWrappedTitle ? ml.infoArtistWrapY : ml.infoArtistY;
-                            drawFit(ml.infoCx, artistY, ml.infoMaxW, ml.infoArtistH / lh, themeTextCol,
-                                    mv.artist);
-                        }
-                    }
-                    if (ml.showAlbum && !mv.album.empty()) {
-                        drawFitCentered(ml.infoCx, mv.artist.empty() ? ml.infoArtistY : ml.infoAlbumY,
-                                        ml.infoMaxW, ml.infoAlbumH / lh, dim, mv.album);
-                    }
-                    // MU1 stage 6: the format line, shrunk to fit (measured) rather than cut.
-                    if (ml.showFormat && !mv.formatLine.empty()) {
-                        // 0.92: drawFit's margin (as drawSaveLabel), then re-measured at the final scale
-                        // (rounding, or another face at a smaller scale) so it is never cut to "...".
-                        float fsc = ml.infoFormatH / lh;
-                        for (int pass = 0; pass < 2; ++pass) {
-                            const float measured = measureString(fsc, mv.formatLine);
-                            if (measured <= ml.infoMaxW || measured <= 0.0f) break;
-                            fsc *= 0.92f * ml.infoMaxW / measured;
-                        }
-                        if (ml.infoCentered) {
-                            drawFitCentered(ml.infoCx, ml.infoFormatY, ml.infoMaxW, fsc, dim, mv.formatLine);
-                        } else {
-                            drawFit(ml.infoCx, ml.infoFormatY, ml.infoMaxW, fsc, dim, mv.formatLine);
-                        }
-                    }
-                    if (ml.showQueuePanel && !mv.lyricsTab) {
-                        if (queueInfoMax > 0.0f) {
-                            drawFit(queueInfoRight - queueInfoWidth, ml.headerY, queueInfoMax, queueInfoScale,
-                                    mv.playlistEdited ? accentTextCol : dim, queueInfo);
-                        }
-                        for (int i = 0; i < rows; ++i) {
-                            float rcx = 0.0f, rcy = 0.0f, rhw = 0.0f, rhh = 0.0f;
-                            if (!ml.rowRect(i, rcx, rcy, rhw, rhh)) continue;
-                            const MusicView::Row& row = mv.rows[static_cast<size_t>(i)];
-                            const float left = rcx - rhw + ml.rowTextLeftOff;
-                            if (ml.showRowNumber && !row.current) {
-                                drawFitCentered(rcx - rhw + ml.rowNumOffX, rcy, ml.rowNumMaxW, ml.rowNumH / lh,
-                                                dim, std::to_string(mv.first + i + 1));
-                            }
-                            const float durSc = ml.rowDurH / lh;
-                            const float durW = (ml.showRowDuration && !row.duration.empty())
-                                                   ? std::min(ml.rowMaxDurW, measureString(durSc, row.duration))
-                                                   : 0.0f;
-                            const float durGap = durW > 0.0f ? 0.04f : 0.0f;
-                            const bool editShown = ml.mode == MusicViewMode::Full && musicRowEditShown(i);
-                            const float editReserve = editShown ? kMusicRowEditReserve : 0.0f;
-                            const float maxW =
-                                std::max(0.20f, 2.0f * rhw - ml.rowTextLeftOff - 0.035f - durW - durGap - editReserve);
-                            if (!ml.showRowArtist || row.artist.empty()) {
-                                drawFit(left, rcy, maxW, ml.rowSingleTitleH / lh,
-                                        row.current ? accentTextCol : themeTextCol, row.title);
-                            } else {
-                                drawFit(left, rcy + ml.rowTitleOffY, maxW, ml.rowTitleH / lh,
-                                        row.current ? accentTextCol : themeTextCol, row.title);
-                                drawFit(left, rcy + ml.rowArtistOffY, maxW, ml.rowArtistH / lh, dim,
-                                        row.artist);
-                            }
-                            if (durW > 0.0f && !editShown) {
-                                drawFit(rcx + rhw - 0.035f - durW, rcy, ml.rowMaxDurW, durSc, dim,
-                                        row.duration);
-                            }
-                        }
-                    } else if (ml.showQueuePanel && mv.lyricsTab) {
-                        // MU1 stage 6: the Lyrics tab. Synced lines highlight the sounding one and
-                        // keep it centred (plus the manual scroll offset); plain lyrics scroll as a
-                        // block. Long lines are word-wrapped to the panel width.
-                        const char* lyricStatus = !mv.lyricsAvailable ? "No lyrics"
-                                                 : mv.lyricsSynced ? "Synced lyrics" : "Plain lyrics";
-                        // Right-aligned to the panel edge (the Save buttons are hidden on this tab),
-                        // shrunk to fit and never starting left of the header text's start.
-                        const float statusRight = ml.saveRight();
-                        const float statusMax = std::max(0.0f, statusRight - queueHeaderLeft);
-                        const float statusMeasured = measureString(headerScale, lyricStatus);
-                        const float statusSc =
-                            headerScale * std::min(1.0f, 0.92f * statusMax / std::max(0.01f, statusMeasured));
-                        const float statusX =
-                            std::max(queueHeaderLeft, statusRight - measureString(statusSc, lyricStatus));
-                        drawFit(statusX, ml.headerY, statusMax, statusSc, dim, lyricStatus);
-                        const float areaTop = ml.rowsTop;
-                        const float areaBot = ml.panelCy - ml.panelHh + 0.04f;
-                        const float maxW = 2.0f * (ml.panelHw - 0.08f);
-                        const float leftX = ml.panelCx - ml.panelHw + 0.06f;
-                        const float lyricSc = std::max(ml.headerInfoH * 1.15f, 0.95f * ml.effectiveBodyH) / lh;
-                        const float lineH = lyricSc * lh * 1.45f;
-                        if (!mv.lyricsAvailable) {
-                            drawFitCentered(ml.panelCx, 0.5f * (areaTop + areaBot), maxW, lyricSc, dim,
-                                            "No lyrics found for this track");
-                        } else {
-                            auto wrapText = [&](const std::string& text, std::vector<std::string>& out) {
-                                std::size_t pos = 0;
-                                const std::size_t n = text.size();
-                                while (pos < n) {
-                                    while (pos < n && text[pos] == ' ') ++pos;
-                                    if (pos >= n) break;
-                                    // Longest prefix that fits (binary search on the byte range).
-                                    std::size_t lo = pos + 1, hi = n, best = pos + 1;
-                                    while (lo <= hi) {
-                                        const std::size_t mid = lo + (hi - lo) / 2;
-                                        if (measureString(lyricSc, text.substr(pos, mid - pos)) <= maxW) {
-                                            best = mid;
-                                            lo = mid + 1;
-                                        } else {
-                                            hi = mid - 1;
-                                        }
-                                    }
-                                    std::size_t end = best;
-                                    if (end < n) {
-                                        const std::size_t sp = text.rfind(' ', end);
-                                        if (sp != std::string::npos && sp > pos) end = sp;
-                                    }
-                                    while (end > pos + 1 && end < n &&
-                                           (static_cast<unsigned char>(text[end]) & 0xC0) == 0x80) {
-                                        --end;  // never split a UTF-8 sequence
-                                    }
-                                    out.push_back(text.substr(pos, end - pos));
-                                    pos = end;
-                                }
-                                if (out.empty()) out.push_back("");
-                            };
-                            // Wrapped once per (window, width, scale) and cached: the wrap is a
-                            // binary search with a substring per step, too much for every frame
-                            // of both eyes.
-                            LyricWrapCache& wrap = lyricWrapCache_[slot];
-                            if (wrap.serial != mv.lyricSerial || wrap.maxW != maxW || wrap.scale != lyricSc) {
-                                wrap.lines.clear();
-                                for (std::size_t i = 0; i < mv.lyricRows.size(); ++i) {
-                                    std::vector<std::string> wrapped;
-                                    wrapText(mv.lyricRows[i], wrapped);
-                                    for (std::string& w : wrapped) {
-                                        wrap.lines.push_back({mv.lyricFirst + static_cast<int>(i), std::move(w)});
-                                    }
-                                }
-                                wrap.serial = mv.lyricSerial;
-                                wrap.maxW = maxW;
-                                wrap.scale = lyricSc;
-                            }
-                            const std::vector<std::pair<int, std::string>>& visual = wrap.lines;  // (absolute line, text)
-                            const float centerY = 0.5f * (areaTop + areaBot);
-                            float startY = areaTop;  // top edge of the first visual line
-                            // Synced: the line the manual scroll holds at the panel centre (the
-                            // sounding line plus the offset) stays centred; the sounding line
-                            // itself is only highlighted, wherever it is in the window.
-                            if (mv.lyricsSynced && mv.lyricFocus >= mv.lyricFirst &&
-                                mv.lyricFocus < mv.lyricFirst + static_cast<int>(mv.lyricRows.size())) {
-                                int fIdx = -1, fCount = 0;
-                                for (int v = 0; v < static_cast<int>(visual.size()); ++v) {
-                                    if (visual[static_cast<std::size_t>(v)].first == mv.lyricFocus) {
-                                        if (fIdx < 0) fIdx = v;
-                                        ++fCount;
-                                    }
-                                }
-                                if (fIdx >= 0) {
-                                    startY = centerY + (static_cast<float>(fIdx) + 0.5f * static_cast<float>(fCount)) * lineH;
-                                }
-                            }
-                            for (int v = 0; v < static_cast<int>(visual.size()); ++v) {
-                                const float top = startY - static_cast<float>(v) * lineH;
-                                // Only lines wholly inside the area: a part-visible line would run up
-                                // into the tabs or down past the panel rim.
-                                if (top > areaTop + 1e-4f || top - lineH < areaBot - 1e-4f) continue;
-                                const bool activeLine = visual[static_cast<std::size_t>(v)].first == mv.lyricActive;
-                                drawFit(leftX, top - 0.5f * lineH, maxW, lyricSc,
-                                        activeLine ? accentTextCol : (mv.lyricsSynced ? dim : themeTextCol),
-                                        visual[static_cast<std::size_t>(v)].second);
-                            }
-                        }
-                    }
-                    flushText();
-                    curTextVp = prevVp;
-                    curTextBend = prevBend;
+                    drawMusicViewBody(mvpUi, screenBend[slot], ml, mv, hovHere, hov, slot, false);
                     uiBendOverride = -1.0f;
                 }
                 // Screen number on a screen drawn in-scene (layer screens get it
@@ -8877,9 +9454,10 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
     if (drawPanelUi && controlBarVisible_ && !hubOpen && uiPipeline_ != VK_NULL_HANDLE) {
         bindPipe(uiPipeline_);
         const float dockShadow[4] = {0.0f, 0.0f, 0.0f, 0.55f};
-        const float rowExtra = screenControlsVisible_ ? kDockScreenRowExtra : 0.0f;
-        const float dockCy = kBarY - 0.5f * rowExtra;
-        const float dockHh = kDockHalfH + 0.5f * rowExtra;
+        // The outline takes in the multi-screen row and the Now Playing strip (background music).
+        const dock::Rect outline = dock::dockOutline(screenControlsVisible_, miniPlayer_.active);
+        const float dockCy = outline.cy;
+        const float dockHh = outline.hh;
         drawGlow(vpPanel, 0.0f, dockCy - 0.01f, kDockHalfW, dockHh, 0.06f, dockShadow, 0.14f, true);
         // Corners and rim in metres: the same whether or not the multi-screen row makes the dock taller.
         drawGlass(0.0f, dockCy, kDockHalfW, dockHh, glassPanelT.data(), relM(tok::kRadiusL, kDockHalfW, dockHh),
@@ -8899,6 +9477,89 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
             const float labelRim[4] = {themeAccentCol[0], themeAccentCol[1], themeAccentCol[2], 0.70f};
             drawBox(vpPanel, kScreenPillCx, kBarY - 0.250f, 0.125f, tok::kCtlM, labelBg.data(), tok::kRadiusPill,
                     tok::kBorderRest, labelRim);
+        }
+
+        // The Now Playing strip (background music): the dock's last row, under the multi-screen row
+        // (gfx/dock_layout.hpp). Nothing above the dock moves for it. Shapes here, its text in the text pass.
+        if (miniPlayer_.active) {
+            namespace dl = dock;
+            const bool rowOn = screenControlsVisible_;
+            const float sCy = dl::musicStripCentreY(rowOn);
+            const float stripHoverRim[4] = {themeAccentCol[0], themeAccentCol[1], themeAccentCol[2], 1.0f};
+            const float stripHoverGlow[4] = {themeAccentCol[0], themeAccentCol[1], themeAccentCol[2], tok::kGlowAlpha};
+            drawUiElement(vpPanel, 0.0f, dl::musicStripTopY(rowOn), dl::kMusicStripDividerHw, dl::kMusicStripDividerHh,
+                          UiShape::RoundedBox, kGlassDivider, 1.0f);
+            // Cover: a tinted tile with a note, the track's thumbnail over it once there.
+            const float coverBg[4] = {themeAccentCol[0] * 0.35f, themeAccentCol[1] * 0.35f, themeAccentCol[2] * 0.35f,
+                                      0.98f};
+            const float ch = dl::kMusicStripCoverHalf;
+            drawBox(vpPanel, dl::kMusicStripCoverX, sCy, ch, ch, coverBg, tok::kRadiusS, tok::kBorderRest,
+                    kGlassRimFaint);
+            drawUiElement(vpPanel, dl::kMusicStripCoverX, sCy, 0.018f, 0.018f, UiShape::Play, accentTextCol);
+            const CardThumbnail& stripArt = cardThumbs_[kMiniPlayerThumbSlot];
+            if (stripArt.ready && stripArt.path == miniPlayer_.cover && stripArt.set != VK_NULL_HANDLE &&
+                thumbPipeline_ != VK_NULL_HANDLE) {
+                bindPipe(thumbPipeline_);
+                vkCmdBindDescriptorSets(commandBuffer_, VK_PIPELINE_BIND_POINT_GRAPHICS, textPipelineLayout_, 0, 1,
+                                        &stripArt.set, 0, nullptr);
+                TextPush push{};
+                std::memcpy(push.mvp, vpPanel.m, sizeof(push.mvp));
+                const float white[4] = {1, 1, 1, 1};
+                std::memcpy(push.color, white, sizeof(push.color));
+                push.rect[0] = dl::kMusicStripCoverX - ch;
+                push.rect[1] = sCy - ch;
+                push.rect[2] = 2.0f * ch;
+                push.rect[3] = 2.0f * ch;
+                push.uv[2] = 0.40f;  // (the thumbnail's cover part, as the hub's mini-player)
+                push.uv[3] = 1.0f;
+                push.bend[0] = bendR;
+                push.bend[1] = static_cast<float>(kThumbBendSegments);
+                vkCmdPushConstants(commandBuffer_, textPipelineLayout_,
+                                   VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(TextPush), &push);
+                vkCmdDraw(commandBuffer_, bendR > 0.0f ? 6 * kThumbBendSegments : 6, 1, 0, 0);
+                bindPipe(uiPipeline_);
+            }
+            // Progress line (display only: the strip is not a timeline).
+            if (miniPlayer_.duration > 0.0) {
+                const float tl = dl::kMusicStripTrackL, tr = dl::musicStripTrackR(miniPlayer_.showTransport);
+                drawUiElement(vpPanel, 0.5f * (tl + tr), sCy, 0.5f * (tr - tl), dl::kMusicStripTrackHh,
+                              UiShape::RoundedBox, tok::kTrack.data(), 1.0f);
+                const float f = static_cast<float>(std::clamp(miniPlayer_.elapsed / miniPlayer_.duration, 0.0, 1.0));
+                if (f > 0.002f) {
+                    const float fw = 0.5f * (tr - tl) * f;
+                    drawUiElement(vpPanel, tl + fw, sCy, fw, dl::kMusicStripTrackHh, UiShape::RoundedBox, themeAccentCol,
+                                  1.0f);
+                }
+            }
+            // |< || >| while a screen is open (the dock above is that screen's).
+            if (miniPlayer_.showTransport) {
+                const struct { int id; UiShape shape; } ctl[3] = {
+                    {kMiniPlayerPrevious, UiShape::SkipBack},
+                    {kMiniPlayerPlayPause, miniPlayer_.paused ? UiShape::Play : UiShape::Pause},
+                    {kMiniPlayerNext, UiShape::SkipFwd}};
+                for (int i = 0; i < 3; ++i) {
+                    const float bx = dl::kMusicStripBtnX[i];
+                    const float r = dl::kMusicStripBtnR;
+                    const bool hov = pointerButton_ == ctl[i].id;
+                    if (hov) drawGlow(vpPanel, bx, sCy, r, r, tok::kGlowSpread, stripHoverGlow);
+                    drawBox(vpPanel, bx, sCy, r, r, hov ? glassCardHoverT.data() : glassControlT.data(), tok::kRadiusPill,
+                            hov ? tok::kBorderStrong : tok::kBorderRest, hov ? stripHoverRim : kGlassRimFaint);
+                    drawUiElement(vpPanel, bx, sCy, tok::kIconM, tok::kIconM, ctl[i].shape,
+                                  ctl[i].id == kMiniPlayerPlayPause ? accentTextCol : themeTextCol);
+                }
+            }
+            // The arrow tab on the dock's right edge: ">" pops the panel out, "<" (panel open) pushes it back.
+            {
+                const bool hov = pointerButton_ == kMusicStripArrow;
+                const float ax = dl::kMusicStripArrowX, ahw = dl::kMusicStripArrowHw, ahh = dl::kMusicStripArrowHh;
+                const float restRim[4] = {themeAccentCol[0], themeAccentCol[1], themeAccentCol[2], 0.55f};
+                if (hov) drawGlow(vpPanel, ax, sCy, ahw, ahh, tok::kGlowSpread, stripHoverGlow, relM(tok::kRadiusS, ahw, ahh));
+                drawBox(vpPanel, ax, sCy, ahw, ahh, glassCardHoverT.data(), tok::kRadiusS, tok::kBorderStrong,
+                        hov ? stripHoverRim : restRim);
+                const float chev = 0.011f;
+                drawUiElement(vpPanel, ax, sCy, miniPlayer_.panelOpen ? -chev : chev, chev, UiShape::Chevron,
+                              hov ? themeTextCol : accentTextCol);
+            }
         }
 
         // Top scrubber groove
@@ -8978,6 +9639,10 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                 drawBox(vpPanel, r.cx, r.cy, r.hw, r.hh, enabled ? bg : disabledBg, tok::kRadiusPill,
                         !enabled ? tok::kBorderRest : ((toggleLit || fmtLit) ? tok::kBorderStrong : borderM),
                         !enabled ? kGlassRimFaint : ((toggleLit || fmtLit) ? btnBorderHover : border));
+                if (cb == CtrlButton::AudioToggle && musicDock_.active && musicDock_.background) {
+                    drawUiElement(vpPanel, r.cx - r.hw + 0.034f, r.cy, tok::kIconM, tok::kIconM, UiShape::Move,
+                                  accentTextCol);
+                }
 #ifdef PIXELVR_ENABLE_DEPTH3D
                 // The 3D pill's gear: drawn here with the pill (the label pass draws text only),
                 // behind a thin divider so it reads as its own target.
@@ -9225,20 +9890,6 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                                    : std::clamp(0.5f * measureString(scSecondary, hoverChapter) + 0.024f, 0.086f, 0.26f);
         const float bubbleHh = hoverChapter.empty() ? 0.028f : 0.046f;
         const float bubbleY = trackY + 0.034f + bubbleHh;
-        // The minimized music player (on top of the filmstrip / 3D panel stack, drawn later). A chapter's
-        // scrub bubble (two lines, top kBarY + 0.276) reaches into its band when it sits right on the
-        // dock: then the mini player steps aside while the timeline is pointed at (the laser is on the
-        // timeline, not on the mini player).
-#ifdef PIXELVR_ENABLE_DEPTH3D
-        const bool miniTuningOn = depth3dTuningVisible_;
-#else
-        const bool miniTuningOn = false;
-#endif
-        const float miniCy = miniDockCentreY(filmstrip_.active && !filmstrip_.items.empty(), miniTuningOn);
-        const bool miniUnderBubble = pointerOnTimeline_ && transportDuration_ > 0.0 &&
-                                     bubbleY + bubbleHh > miniCy - kMiniDockHalfH;
-        const bool miniShown = miniPlayer_.active && !miniUnderBubble;
-
         const float thumbX = -trackHalfW + 2.0f * trackHalfW * p;
         if (!picInfo) {
             drawBox(vpPanel, thumbX, trackY, 0.011f, 0.024f, thumbCol, tok::kRadiusPill, tok::kBorderRest, kGlassRim);
@@ -9277,11 +9928,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
 #else
                 const float tuningRoom = 0.0f;
 #endif
-                // ... and over the minimized music player on top of that stack (drawn later, its glass
-                // hid the preview completely); the dock's layer window already includes its room.
-                const float miniRoom = miniShown ? miniDockRoomY() : 0.0f;
-                const float pvY = bubbleY + bubbleHh + 0.012f + pvHalfH + (stripOn ? stripRoomY() : 0.0f) + tuningRoom +
-                                  miniRoom;
+                const float pvY = bubbleY + bubbleHh + 0.012f + pvHalfH + (stripOn ? stripRoomY() : 0.0f) + tuningRoom;
                 drawBox(vpPanel, pvX, pvY, pvHalfW + 0.006f, pvHalfH + 0.006f, glassControlT.data(), tok::kRadiusM,
                         tok::kBorderStrong, kGlassRim);
                 bindPipe(thumbPipeline_);
@@ -9355,7 +10002,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
 #else
                 const bool tuningOn = false;
 #endif
-                dockTipY = above ? dockOverlayY(stripOn, tuningOn, miniPlayer_.active) + 0.062f * rowsBelow : rT.cy + 0.075f;
+                dockTipY = above ? dockOverlayY(stripOn, tuningOn) + 0.062f * rowsBelow : rT.cy + 0.075f;
             }
             // The time readout is clickable: it lights up like a button under the laser.
             if (pointerOnTimeToggle_ && transportDuration_ > 0.0) {
@@ -9386,10 +10033,9 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
         // kBarY + kDockHalfH + 0.040, half-height 0.026), same style as the scrub bubble.
         const float hintHh = 0.026f;
 #ifdef PIXELVR_ENABLE_DEPTH3D
-        const float hintY = dockOverlayY(filmstrip_.active && !filmstrip_.items.empty(), depth3dTuningVisible_,
-                                         miniPlayer_.active);
+        const float hintY = dockOverlayY(filmstrip_.active && !filmstrip_.items.empty(), depth3dTuningVisible_);
 #else
-        const float hintY = dockOverlayY(filmstrip_.active && !filmstrip_.items.empty(), false, miniPlayer_.active);
+        const float hintY = dockOverlayY(filmstrip_.active && !filmstrip_.items.empty(), false);
 #endif
         const float hintHw = dockHintText_.empty()
                                  ? 0.0f
@@ -9595,9 +10241,11 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
 
             const CtrlButtonRect rA = get_ctrl_button_rect(static_cast<int>(CtrlButton::AudioToggle));
             if (rA.hw > 0.0f) {
-                drawFitCentered(rA.cx, rA.cy, rA.hw * 1.88f, pillSc,
+                // The music-only dock: "Maximize" with its icon (brings the music screen back).
+                const bool maximize = musicDock_.active && musicDock_.background;
+                drawFitCentered(rA.cx + (maximize ? 0.014f : 0.0f), rA.cy, rA.hw * (maximize ? 1.6f : 1.88f), pillSc,
                                 audioPillEnabled() ? themeTextCol : pillDisabledCol,
-                                musicDock_.active ? "Minimize" : hudAudio_);
+                                maximize ? "Maximize" : musicDock_.active ? "Minimize" : hudAudio_);
             }
 
             const CtrlButtonRect rS = get_ctrl_button_rect(static_cast<int>(CtrlButton::ScreenToggle));
@@ -9628,54 +10276,25 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                 }
             });
 
-            if (miniShown) {
-                const float cy = miniCy;
-                drawGlow(vpPanel, 0.0f, cy - 0.006f, 0.72f, kMiniDockHalfH, 0.035f, dockShadow, 0.12f, true);
-                drawGlass(0.0f, cy, 0.72f, kMiniDockHalfH, glassPanelT.data(), tok::kRadiusM,
-                          tok::kBorderRest, kGlassRim);
-                const float coverBg[4] = {themeAccentCol[0] * 0.35f, themeAccentCol[1] * 0.35f,
-                                           themeAccentCol[2] * 0.35f, 0.98f};
-                drawBox(vpPanel, -0.615f, cy, 0.050f, 0.050f, coverBg, tok::kRadiusS,
-                        tok::kBorderRest, kGlassRimFaint);
-                drawUiElement(vpPanel, -0.615f, cy, 0.028f, 0.028f, UiShape::Play, accentTextCol);
-                const CardThumbnail& miniArt = cardThumbs_[kMiniPlayerThumbSlot];
-                if (miniArt.ready && miniArt.path == miniPlayer_.cover && miniArt.set != VK_NULL_HANDLE &&
-                    thumbPipeline_ != VK_NULL_HANDLE) {
-                    bindPipe(thumbPipeline_);
-                    vkCmdBindDescriptorSets(commandBuffer_, VK_PIPELINE_BIND_POINT_GRAPHICS, textPipelineLayout_,
-                                            0, 1, &miniArt.set, 0, nullptr);
-                    TextPush push{};
-                    std::memcpy(push.mvp, vpPanel.m, sizeof(push.mvp));
-                    const float white[4] = {1, 1, 1, 1};
-                    std::memcpy(push.color, white, sizeof(push.color));
-                    push.rect[0] = -0.665f; push.rect[1] = cy - 0.050f;
-                    push.rect[2] = 0.100f; push.rect[3] = 0.100f;
-                    push.uv[2] = 0.40f; push.uv[3] = 1.0f;
-                    push.bend[0] = bendR; push.bend[1] = static_cast<float>(kThumbBendSegments);
-                    vkCmdPushConstants(commandBuffer_, textPipelineLayout_,
-                                       VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-                                       0, sizeof(TextPush), &push);
-                    vkCmdDraw(commandBuffer_, bendR > 0.0f ? 6 * kThumbBendSegments : 6, 1, 0, 0);
-                    bindPipe(uiPipeline_);
-                }
-                // Glyph scales per atlas pixel (as everywhere else): a height in metres passed straight
-                // in drew the title's first letter about 1.5 m tall across the whole dock.
-                drawFit(-0.54f, cy + 0.020f, 0.58f, scSecondary, themeTextCol, miniPlayer_.title);
-                drawFit(-0.54f, cy - 0.022f, 0.58f, scCaption, textSecondaryCol, miniPlayer_.artist);
-                const struct { int id; float x; UiShape shape; } controls[] = {
-                    {kMiniPlayerPrevious, 0.12f, UiShape::SkipBack},
-                    {kMiniPlayerPlayPause, 0.23f, miniPlayer_.paused ? UiShape::Play : UiShape::Pause},
-                    {kMiniPlayerNext, 0.34f, UiShape::SkipFwd},
-                    {kMiniPlayerRestore, 0.52f, UiShape::Move},
-                    {kMiniPlayerClose, 0.64f, UiShape::Close}};
-                for (const auto& c : controls) {
-                    const bool hovered = pointerButton_ == c.id;
-                    const float bg[4] = {glassControlT[0], glassControlT[1], glassControlT[2], glassControlT[3]};
-                    drawBox(vpPanel, c.x, cy, 0.043f, 0.043f, hovered ? glassCardHoverT.data() : bg,
-                            tok::kRadiusPill, hovered ? tok::kBorderStrong : tok::kBorderRest,
-                            hovered ? btnBorderHover : kGlassRimFaint);
-                    drawUiElement(vpPanel, c.x, cy, 0.021f, 0.021f, c.shape,
-                                  c.id == kMiniPlayerPlayPause ? accentTextCol : themeTextCol);
+            // The Now Playing strip's text (its shapes are drawn with the dock's): title / artist beside
+            // the cover, the time right of its progress line ("1:48 / 4:12", shrunk rather than cut).
+            if (miniPlayer_.active) {
+                namespace dl = dock;
+                const float sCy = dl::musicStripCentreY(screenControlsVisible_);
+                const float titleSc = dl::musicStripTitleSize(tScale) / lineH;
+                const float artistSc = dl::musicStripArtistSize(tScale) / lineH;
+                const float textW = dl::kMusicStripTextR - dl::kMusicStripTextL;
+                drawFit(dl::kMusicStripTextL, sCy + dl::kMusicStripTitleDy, textW, titleSc, themeTextCol,
+                        miniPlayer_.title);
+                const bool showStatus = !miniPlayer_.status.empty();
+                drawFit(dl::kMusicStripTextL, sCy + dl::kMusicStripArtistDy, textW, artistSc,
+                        showStatus ? themeTextCol : textSecondaryCol, showStatus ? miniPlayer_.status : miniPlayer_.artist);
+                if (miniPlayer_.duration > 0.0) {
+                    const std::string t = format_time(std::clamp(miniPlayer_.elapsed, 0.0, miniPlayer_.duration)) +
+                                          " / " + format_time(miniPlayer_.duration);
+                    const float tSc = scCaption * dl::musicStripTimeScale(measureString(scCaption, t));
+                    drawFit(dl::musicStripTrackR(miniPlayer_.showTransport) + dl::kMusicStripTimeGap, sCy,
+                            dl::kMusicStripTimeMaxW + 0.002f, tSc, textSecondaryCol, t);
                 }
             }
 
@@ -9908,6 +10527,14 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
     // 2. Unified Spatial Hub Window (1.80m x 1.12m)
     // Shared shell for Files (Mockup #1), Downloads (Mockup #2), Settings (Mockup #3)
     // =========================================================================
+    // The music side panel without its own layer: drawn here, flat at the panel's place.
+    if (drawWorld && musicPanelOnEye_ && textReady_ && uiPipeline_ != VK_NULL_HANDLE && glyphOut != nullptr) {
+        const Mat4 vpEyePanel = multiply(multiply(proj, viewMat),
+                                         musicPanelPose(panelBase, panelBendRadius(placement.dist), musicPanelCx_,
+                                                        musicPanelCy_));
+        drawMusicPanelContent(vpEyePanel, false);
+    }
+
     if (drawPanelUi && hubOpen && textReady_ && uiPipeline_ != VK_NULL_HANDLE) {
         bindPipe(uiPipeline_);
 
@@ -13180,7 +13807,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                                      pointerScreen_ >= 0 && pointerScreen_ < kMaxVideoSlots &&
                                      screenLayerLive_[pointerScreen_];
     const bool cursorInLayer = uiLayerLive() && pointerOnPanel_;
-    if (layerPass && pointerActive_ && cursorInLayer && uiPipeline_ != VK_NULL_HANDLE) {
+    if (layerPass && pointerActive_ && cursorInLayer && !musicPanelFocused() && uiPipeline_ != VK_NULL_HANDLE) {
         bindPipe(uiPipeline_);
         const float cursorGlow[4] = {themeAccentCol[0], themeAccentCol[1], themeAccentCol[2], 0.45f};
         const float cursorCol[4] = {1.0f, 1.0f, 1.0f, 0.95f};
@@ -13354,34 +13981,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
         flushText();  // statMvp goes out of scope
     }
 
-    flushText();
-    vkCmdEndRenderPass(commandBuffer_);
-    gpuTimerEnd(commandBuffer_, tsPair);
-    if (vkEndCommandBuffer(commandBuffer_) != VK_SUCCESS) {
-        PIXELVR_LOG_WARN("vkEndCommandBuffer failed");
-        return;
-    }
-
-    VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-    submit.commandBufferCount = 1;
-    submit.pCommandBuffers = &commandBuffer_;
-    if (vkQueueSubmit(queue_, 1, &submit, viewFences_[slot]) != VK_SUCCESS) {
-        PIXELVR_LOG_WARN("vkQueueSubmit failed");
-        return;
-    }
-    viewFenceInFlight_[slot] = true;
-    // Only the last eye waits: until then the UI layer's and first eye's GPU
-    // work overlaps the later recording. Everything the app mutates between
-    // frames (video textures, dma-buf frames, thumbnails, glyph buffers) is
-    // idle afterwards.
-    if (!layerPass && viewIndex + 1 >= viewTargets_.size()) {
-        for (uint32_t i = 0; i < kRenderPasses; ++i) {
-            if (!viewFenceInFlight_[i]) continue;
-            vkWaitForFences(device_, 1, &viewFences_[i], VK_TRUE, UINT64_MAX);
-            vkResetFences(device_, 1, &viewFences_[i]);
-            viewFenceInFlight_[i] = false;
-        }
-    }
+    finishPass();
 }
 
 bool VulkanRenderer::controllerModelsInView(const XrView* views, uint32_t viewCount) const {
@@ -15728,7 +16328,7 @@ void VulkanRenderer::gpuTimerNewFrame() {
         for (GpuTimes* g : {&tsAccum_, &tsRecentAccum_}) {
             g->eye += ms[kTsEye0] + ms[kTsEye0 + 1];
             g->models += ms[kTsModels];
-            g->ui += ms[kTsUi] + ms[kTsCursor];
+            g->ui += ms[kTsUi] + ms[kTsCursor] + ms[kTsPanel];
             g->video += video;
             g->frames += 1;
         }
@@ -17453,8 +18053,8 @@ std::string VulkanRenderer::dockTooltip(int button) const {
             case CtrlButton::SeekBack: return musicDock_.seekBackTip;
             case CtrlButton::SeekFwd: return musicDock_.seekFwdTip;
             case CtrlButton::Recenter: return musicDock_.repeatTip;
-            case CtrlButton::Stop: return "Stop";
-            case CtrlButton::AudioToggle: return "Minimize to background";
+            case CtrlButton::Stop: return musicDock_.background ? "Stop music" : "Stop";
+            case CtrlButton::AudioToggle: return musicDock_.background ? "Show the music screen" : "Minimize to background";
             case CtrlButton::HideHud: return "Hide UI";
             case CtrlButton::Volume: break;  // falls through to volume tooltip below
             default: return std::string();

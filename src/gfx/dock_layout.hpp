@@ -1,0 +1,192 @@
+#pragma once
+
+// The dock's geometry in panel metres (the panel is pitched -0.22 rad; y grows upward, the dock's centre
+// is kBarY below the panel's own centre). Pure: the renderer draws and hit-tests with it and the headless
+// check (tools/ui_color_test.cpp) proves the rows never overlap.
+//
+// The Now Playing strip (docs/concepts/MUSIC_PANEL_CONCEPT.md section 5.2) is a 10 cm row fused to the
+// dock's BOTTOM edge while background music plays: everything above the dock (the filmstrip, the hint /
+// gauge / tooltip row, the 3D settings panel) and every row inside it stay where they were. The dock
+// itself never moves sideways; the side panel (stage S2) sits to its right.
+
+#include "gfx/frame_step_plate.hpp"
+#include "gfx/ui_tokens.hpp"
+
+#include <algorithm>
+#include <cmath>
+
+namespace pixelvr::dock {
+
+// ---- The dock ----
+constexpr float kBarY = -0.95f;
+constexpr float kDockHalfW = 0.92f;
+constexpr float kDockHalfH = 0.23f;
+// The multi-screen row extends the dock downward by this much when shown.
+constexpr float kDockScreenRowExtra = 0.100f;
+// Dock top -> filmstrip bottom, and filmstrip top -> the hint row.
+constexpr float kStripGapY = 0.024f;
+// The divider above the multi-screen row (under kBarY).
+constexpr float kScreenRowDividerBelowBar = 0.188f;
+// The multi-screen row's round buttons: centre 0.250 under kBarY, half-size 0.046.
+constexpr float kScreenRowBelowBar = 0.250f;
+constexpr float kScreenRowButtonHalf = 0.046f;
+
+// ---- The filmstrip (mirrors VulkanRenderer::kFilmstrip*, static_asserted there) ----
+constexpr float kFilmstripCellH = 0.104f;
+constexpr float kFilmstripHalfW = 0.5f * (9 * 0.196f - (0.196f - 0.184f));  // half of kFilmstripStripW
+constexpr float kFilmstripReturnR = 0.030f;    // "back to the current one": a round button
+constexpr float kFilmstripReturnGap = 0.014f;  // (right of the strip)
+
+// Where the filmstrip's cells are (panel y) and how much room above the dock it needs.
+constexpr float stripCentreY() { return kBarY + kDockHalfH + kStripGapY + 0.5f * kFilmstripCellH; }
+constexpr float stripRoomY() { return kStripGapY + kFilmstripCellH + kStripGapY; }
+// The row above the dock the return hint, a pill's tooltip and the plugin gauge use (centre 4 cm above
+// the dock's top edge): moves up for the filmstrip and the 3D settings panel (its room, in metres).
+constexpr float dockOverlayY(bool stripOn, float tuningRoom = 0.0f) {
+    return kBarY + kDockHalfH + 0.040f + (stripOn ? stripRoomY() : 0.0f) + tuningRoom;
+}
+
+// ---- The Now Playing strip at the dock's bottom ----
+constexpr float kMusicStripH = 0.100f;
+// Its top edge, under kBarY, without the multi-screen row (with it: kDockScreenRowExtra lower).
+constexpr float kMusicStripTopBelowBar = kDockHalfH;
+// Arrow tab on the dock's right edge (toggles the side panel; until stage S2 it maximizes the music).
+constexpr float kMusicStripArrowX = 0.922f;
+constexpr float kMusicStripArrowHw = 0.027f;
+constexpr float kMusicStripArrowHh = 0.045f;
+constexpr float kMusicStripArrowHitHw = 0.037f;
+constexpr float kMusicStripArrowHitHh = 0.050f;
+// Cover, title / artist.
+constexpr float kMusicStripCoverX = -0.845f;
+constexpr float kMusicStripCoverHalf = 0.034f;
+constexpr float kMusicStripTextL = -0.795f;
+constexpr float kMusicStripTextR = -0.330f;
+constexpr float kMusicStripTitleDy = 0.018f;   // title centre above the strip's centre
+constexpr float kMusicStripArtistDy = -0.020f;  // artist centre
+// The cover + title zone is a second (bigger) target for the arrow's action.
+constexpr float kMusicStripInfoL = -0.880f;
+// Progress line (display only) and the time "1:48 / 4:12" right of it.
+constexpr float kMusicStripTrackL = -0.300f;
+constexpr float kMusicStripTrackRTransport = 0.180f;  // with |< || >| (a screen is open)
+constexpr float kMusicStripTrackRAlone = 0.420f;      // music only
+constexpr float kMusicStripTrackHh = 0.004f;
+constexpr float kMusicStripTimeGap = 0.020f;
+constexpr float kMusicStripTimeMaxW = 0.200f;
+// |< || >| (only while a screen is open: then the dock belongs to that screen).
+constexpr float kMusicStripBtnX[3] = {0.480f, 0.590f, 0.700f};
+constexpr float kMusicStripBtnR = 0.034f;
+constexpr float kMusicStripBtnHitR = 0.040f;
+// The divider on the strip's top edge.
+constexpr float kMusicStripDividerHw = kDockHalfW - 0.06f;
+constexpr float kMusicStripDividerHh = 0.0012f;
+
+// Hit ids (the renderer's pointer button ids; 103 / 104 stay the hub mini-player's Restore / Close).
+constexpr int kStripPrevious = 100;
+constexpr int kStripPlayPause = 101;
+constexpr int kStripNext = 102;
+constexpr int kStripArrow = 105;
+
+// ---- The side panel (stage S2), to the dock's right ----
+constexpr float kMusicPanelGap = 0.040f;
+constexpr float kMusicPanelW = 0.64f;
+constexpr float kMusicPanelH = 0.92f;
+constexpr float kMusicPanelMargin = 0.008f;  // its own layer's window margin
+
+struct Rect {
+    float cx = 0.0f, cy = 0.0f, hw = 0.0f, hh = 0.0f;
+    constexpr float left() const { return cx - hw; }
+    constexpr float right() const { return cx + hw; }
+    constexpr float bottom() const { return cy - hh; }
+    constexpr float top() const { return cy + hh; }
+};
+
+constexpr float rowExtra(bool rowOn) { return rowOn ? kDockScreenRowExtra : 0.0f; }
+// The dock outline's bottom edge: the body, the multi-screen row and the Now Playing strip.
+constexpr float dockOutlineBottom(bool rowOn, bool stripOn) {
+    return kBarY - kDockHalfH - rowExtra(rowOn) - (stripOn ? kMusicStripH : 0.0f);
+}
+// The dock outline (glass slab) as a rect.
+constexpr Rect dockOutline(bool rowOn, bool stripOn) {
+    const float extra = rowExtra(rowOn) + (stripOn ? kMusicStripH : 0.0f);
+    return Rect{0.0f, kBarY - 0.5f * extra, kDockHalfW, kDockHalfH + 0.5f * extra};
+}
+constexpr float musicStripTopY(bool rowOn) { return kBarY - kMusicStripTopBelowBar - rowExtra(rowOn); }
+constexpr float musicStripCentreY(bool rowOn) { return musicStripTopY(rowOn) - 0.5f * kMusicStripH; }
+constexpr float musicStripTrackR(bool transport) {
+    return transport ? kMusicStripTrackRTransport : kMusicStripTrackRAlone;
+}
+
+// Line heights (metres) of the strip's title and artist at a Text Size: their text steps, capped so
+// the two lines stay inside the 10 cm row at 175 %.
+inline float musicStripTitleSize(float textScale) {
+    return std::min(uitok::kTextSecondary * std::clamp(textScale, 0.85f, 1.75f), 0.040f);
+}
+inline float musicStripArtistSize(float textScale) {
+    return std::min(uitok::kTextCaption * std::clamp(textScale, 0.85f, 1.75f), 0.032f);
+}
+// How much the time readout shrinks to fit its room (1 = full size; it is never cut).
+inline float musicStripTimeScale(float widthAtFullSize) {
+    return widthAtFullSize > kMusicStripTimeMaxW ? kMusicStripTimeMaxW / widthAtFullSize : 1.0f;
+}
+
+struct StripHit {
+    bool onStrip = false;  // the laser is on the strip (or its arrow tab): the strip takes the ray
+    int id = -1;           // kStripPrevious / PlayPause / Next / Arrow, or -1 (the bare band)
+};
+// What the laser at panel point (hx, hyy) is on. `transport`: the |< || >| buttons show.
+inline StripHit hitTestMusicStrip(float hx, float hyy, bool rowOn, bool transport) {
+    StripHit h;
+    const float cy = musicStripCentreY(rowOn);
+    const float dy = std::fabs(hyy - cy);
+    // The arrow tab reaches a little past the dock's right edge: tested first.
+    if (std::fabs(hx - kMusicStripArrowX) <= kMusicStripArrowHitHw && dy <= kMusicStripArrowHitHh) {
+        h.onStrip = true;
+        h.id = kStripArrow;
+        return h;
+    }
+    if (hx < -kDockHalfW || hx > kDockHalfW || dy > 0.5f * kMusicStripH) return h;
+    h.onStrip = true;
+    if (transport) {
+        const int ids[3] = {kStripPrevious, kStripPlayPause, kStripNext};
+        for (int i = 0; i < 3; ++i) {
+            if (std::fabs(hx - kMusicStripBtnX[i]) <= kMusicStripBtnHitR && dy <= kMusicStripBtnHitR) {
+                h.id = ids[i];
+                return h;
+            }
+        }
+    }
+    if (hx >= kMusicStripInfoL && hx <= kMusicStripTextR) h.id = kStripArrow;
+    return h;
+}
+
+// The side panel (stage S2): right of the dock, bottom-aligned with the dock and its strip.
+constexpr Rect musicPanelRect(bool rowOn) {
+    const float bottom = dockOutlineBottom(rowOn, true);
+    const float left = kDockHalfW + kMusicPanelGap;
+    return Rect{left + 0.5f * kMusicPanelW, bottom + 0.5f * kMusicPanelH, 0.5f * kMusicPanelW, 0.5f * kMusicPanelH};
+}
+
+// ---- Invariants (section 5.2) ----
+// The strip starts below the frame-step plate (the plate is never on it) ...
+static_assert(kMusicStripTopBelowBar > frame_step_plate::kBelowBar + frame_step_plate::kHalfH,
+              "the strip overlaps the frame-step plate");
+// ... and with the multi-screen row, below that row's buttons.
+static_assert(kMusicStripTopBelowBar + kDockScreenRowExtra > kScreenRowBelowBar + kScreenRowButtonHalf,
+              "the strip overlaps the multi-screen row");
+// Its last button's target ends before the arrow tab's.
+static_assert(kMusicStripBtnX[2] + kMusicStripBtnHitR < kMusicStripArrowX - kMusicStripArrowHitHw,
+              "the strip's Next button reaches the arrow tab");
+// The time readout ends before the first button's target (with transport) / the arrow (alone).
+static_assert(kMusicStripTrackRTransport + kMusicStripTimeGap + kMusicStripTimeMaxW < kMusicStripBtnX[0] - kMusicStripBtnHitR,
+              "the strip's time reaches its Previous button");
+static_assert(kMusicStripTrackRAlone + kMusicStripTimeGap + kMusicStripTimeMaxW < kMusicStripArrowX - kMusicStripArrowHitHw,
+              "the strip's time reaches the arrow tab");
+// The title zone ends before the progress line.
+static_assert(kMusicStripTextR < kMusicStripTrackL, "the strip's title runs into its progress line");
+// The arrow tab and the filmstrip's return button stay left of the side panel's layer window.
+static_assert(kMusicStripArrowX + kMusicStripArrowHw < kDockHalfW + kMusicPanelGap - kMusicPanelMargin,
+              "the arrow tab reaches the side panel");
+static_assert(kFilmstripHalfW + kFilmstripReturnGap + 2.0f * kFilmstripReturnR < kDockHalfW + kMusicPanelGap - kMusicPanelMargin,
+              "the filmstrip's return button reaches the side panel");
+
+}  // namespace pixelvr::dock

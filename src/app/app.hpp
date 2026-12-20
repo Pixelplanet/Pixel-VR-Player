@@ -432,6 +432,7 @@ private:
         unsigned waitSerial = 0;    // the browser's scan count when it was pressed
         std::string message;        // the header line (which share, and why it asks)
         std::string playAfter;      // asked by a video that could not open: played once signed in
+        bool resumeBackgroundMusic = false;  // asked by the side panel's music: retried once signed in
         enum class Field { None, User, Pass } editingField = Field::None;
     } shareLogin_{};
     void openShareLogin(const std::string& uri, bool refused);
@@ -551,12 +552,37 @@ private:
     bool isMusicScreen(int slot) const;
     bool canMinimizeMusic(int slot) const;
     void updateMusicDock();
+    // Background music plays and no screen is open: the dock plays the background queue (its Stop,
+    // |< >|, Play, Repeat, Shuffle, volume and timeline act on it; the middle-right pill is "Maximize").
+    bool musicOnlyDock() const;
+    // A dock click in the music-only dock (Stop, |< >|, Play, Repeat, Shuffle, Maximize, volume): true
+    // when handled; Main Menu, Hide UI and Curve go the usual way.
+    bool musicOnlyDockClick(VulkanRenderer::CtrlButton cb);
     bool minimizeMusic();
     bool restoreBackgroundMusic();
     void stopBackgroundMusic();
     void toggleBackgroundMusicPause();
     bool playBackgroundTrack(int queueIndex);
     void updateBackgroundMusicPolicy();
+    void updateMusicPanel();        // the music side panel's view / state / cover (every frame)
+    // Stage S3: music the user opens plays as background music with the side panel popped out (D1). No
+    // screen is touched (a video keeps playing, nothing flashes). `list` / `playFolder`: a Play Folder
+    // queue (planMusicOpenQueue); empty: just that file. False: nothing playable (a notice says why).
+    bool openMusicInPanel(const std::string& path, const std::vector<std::string>& list, bool playFolder);
+    // Routes a music file / folder / playlist the user opened (musicOpenRoute): true when it was taken
+    // (into the side panel, or onto the music screen that plays); false: open it the usual way.
+    bool openMusicRouted(const std::string& path);
+    void pollPanelPlaylistOpen();   // the frame loop: a playlist read for the panel is back
+    // The music UI state (MusicUiState) and its transitions (planMusicUiTransition).
+    MusicUiState musicUiState() const;
+    void applyMusicUiEvent(MusicUiEvent event);
+    // The queue Add to Queue / Play Next go to: the selected music screen's, else the background
+    // music's (kBackgroundMusicSlot), else -1.
+    int musicQueueTargetSlot() const;
+    // Adds tracks to a music queue (a screen's or the background's); the background refuses private
+    // tracks. True when added.
+    bool addTracksToMusicQueue(int slot, const std::vector<std::string>& tracks, bool playNext, bool folder);
+    bool handleMusicPanelClick(int hitId, const XrInputState& in);
     void cycleAudioTrack();         // the dock's Audio button
     void openFormatMenu();          // the dock's Format button (page 5)
     // The dock's Audio button: a list of the file's audio tracks (and video tracks when it has
@@ -880,8 +906,37 @@ private:
     std::string miniCoverPath_;
     uint64_t miniCoverRevision_ = 0;
     std::chrono::steady_clock::time_point nextMiniCoverPoll_{};
+    // The music side panel (stage S2) for the background music, right of the dock: open by default
+    // (a Minimize opens it; the strip's arrow and the panel's Close / Maximize change it), fades with
+    // the dock unless pinned. Its tab and pin are saved (music_panel_tab / music_panel_pin, stage S3).
+    bool musicPanelOpen_ = true;
+    bool musicPanelPinned_ = false;
+    int musicPanelTab_ = 0;  // MusicPanelTab
+    bool musicPanelSeeking_ = false;   // trigger held on its progress bar (seeks on release)
+    float musicPanelSeekFrac_ = 0.0f;
+    bool musicPanelVolumeDrag_ = false;  // trigger held on its volume bar
+    // A playlist file opened for the side panel, read on a worker (pollPanelPlaylistOpen takes it).
+    struct PanelPlaylistOpen {
+        std::shared_ptr<PlaylistOpen> playlist;
+        std::atomic<bool> done{false};
+        bool hls = false;  // an HLS stream after all: it opens on a screen
+        std::string path;  // as the user opened it
+    };
+    std::shared_ptr<PanelPlaylistOpen> panelPlaylistOpen_;
+    static bool readMusicPlaylist(const std::string& path, PlaylistOpen& playlist);  // (on a worker)
+    // A playlist file's tracks (read on a worker by openMusicRouted) as the background queue.
+    bool openPlaylistInPanel(const std::shared_ptr<PlaylistOpen>& playlist);
+    // The background queue's first open came from the user (a share login missing then asks for it).
+    bool backgroundFirstOpen_ = false;
+    uint64_t backgroundQueueCheckedGen_ = 0;  // the queue's editRevision last checked for private tracks
+    // Its big cover (MediaEngine::takeCoverRgba of the background engine).
+    uint64_t musicPanelCoverSerial_ = 0;
+    std::string musicPanelCoverPath_;
     int selectedScreen_ = 0;
     ScreenState& cur() { return screens_[selectedScreen_]; }
+    // The screen state the dock's transport acts on: the background music's in a music-only dock, else
+    // the selected screen's. Only for the dock paths (cur() stays the selected screen everywhere else).
+    ScreenState& dockState();
     bool multiScreenEnabled() const;
     bool slotActive(int slot) const {
         if (slot == kBackgroundMusicSlot) return false;
@@ -969,6 +1024,9 @@ private:
     float screenEyeAspect(int slot) const;  // per-eye width / height of a screen's video
     // Browser 'play' entry point: asks where to play when screens are in use.
     void playFromBrowser(const std::string& path);
+    void playOnScreenFromBrowser(const std::string& path);  // (playFromBrowser past the music routing)
+    ScreenState& freshBackgroundMusic();  // stage S3: the background slot ready for a new queue
+    bool startBackgroundQueue(int index);       // ... and its first track playing, the panel popped out
     bool looksImmersive(const std::string& path);  // 180/360, judged before opening it
     // The file browser's "Play Folder": every file of the entry's kind group in this folder, in the
     // browser's sort order, starting at this one (pictures / GIFs / .webm in the slideshow, flat videos

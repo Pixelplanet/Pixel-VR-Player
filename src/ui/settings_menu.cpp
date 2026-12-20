@@ -2519,6 +2519,8 @@ void SettingsMenu::loadConfig() {
             else if (key == "browser_sort_rev") browserSortRev_ = (val == "1");
             else if (key == "music_shuffle") musicShuffle_ = (val == "1" || val == "true");
             else if (key == "music_repeat") musicRepeat_ = std::clamp(std::stoi(val), 0, 2);
+            else if (key == "music_panel_tab") musicPanelTab_ = val == "queue" ? 1 : val == "lyrics" ? 2 : 0;
+            else if (key == "music_panel_pin") musicPanelPin_ = (val == "1" || val == "true");
 #ifdef PIXELVR_ENABLE_DEPTH3D
             else if (key == "depth3d_enabled") depth3dEnabled_ = (val == "1" || val == "true");
             else if (key == "depth3d_strength") depth3dParams_.strength = std::stof(val);
@@ -2617,6 +2619,9 @@ void SettingsMenu::saveConfig() const {
             file << "browser_sort_rev=" << (browserSortRev_ ? 1 : 0) << "\n";
             file << "music_shuffle=" << (musicShuffle_ ? 1 : 0) << "\n";
             file << "music_repeat=" << musicRepeat_ << "\n";
+            file << "music_panel_tab=" << (musicPanelTab_ == 1 ? "queue" : musicPanelTab_ == 2 ? "lyrics" : "now")
+                 << "\n";
+            file << "music_panel_pin=" << (musicPanelPin_ ? 1 : 0) << "\n";
 #ifdef PIXELVR_ENABLE_DEPTH3D
             file << "depth3d_enabled=" << (depth3dEnabled_ ? 1 : 0) << "\n";
             file << "depth3d_strength=" << depth3dParams_.strength << "\n";

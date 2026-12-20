@@ -31,7 +31,9 @@ bool musicRemoteProbeShouldWait(const std::string& uri);
 enum class MusicOpenFailure { Skip, PauseNetwork, PauseLogin, Cancelled };
 MusicOpenFailure classifyMusicOpenFailure(const std::string& path, const std::string& error);
 
-enum class BackgroundVideoKind { Picture, Slideshow, MutedVideo, SilentVideo, SoundVideo, VrPhoto, VrVideo };
+// Background music and videos (owner decision D4, 2026-12-20): a video with sound no longer pauses the
+// music; only the user pauses or stops it. Headset removal still pauses (Pause on Removal). A
+// `pausedForVideo` left over from an older pause (a restored session) is simply resumed.
 enum class BackgroundPlaybackEvent { Tick, VideoPaused, VideoClosed, HeadsetOff, HeadsetOn };
 struct BackgroundMusicPolicyState {
     bool paused = false;
@@ -39,10 +41,11 @@ struct BackgroundMusicPolicyState {
     bool pausedForHeadset = false;
 };
 bool musicCanMinimize(const std::vector<std::string>& paths);
-bool musicVideoPausesBackground(BackgroundVideoKind kind);
+// Tracks the background (side panel) queue takes through Add to Queue / Play Next: none private
+// (the vault never reaches the strip or the panel), and at least one.
+bool musicBackgroundQueueAccepts(const std::vector<std::string>& paths);
 BackgroundMusicPolicyState updateBackgroundMusicPolicy(BackgroundMusicPolicyState state,
-                                                        BackgroundPlaybackEvent event,
-                                                        bool soundVideoPlaying);
+                                                        BackgroundPlaybackEvent event);
 int musicRestoreSlot(int preferredSlot, const std::vector<bool>& occupied);
 
 // Queue update decision when an audio file finishes opening in App::finishLoadMedia (headless-tested).
@@ -189,6 +192,117 @@ inline MusicDockInfo describeMusicDock(bool active, bool shuffle, MusicQueue::Re
     info.shuffleLit = shuffle;
     info.shuffleLabel = shuffle ? "Shuffle: On" : "Shuffle: Off";
     return info;
+}
+
+// Background music and the dock (docs/concepts/MUSIC_PANEL_CONCEPT.md, stage S1). With no screen open
+// the whole dock plays the background queue (the music-only dock: Repeat, |< || >|, Shuffle, volume,
+// timeline, "Maximize"); with a screen open the dock is that screen's and the Now Playing strip at its
+// bottom carries the music's own |< || >|.
+struct MusicStripMode {
+    bool strip = false;           // the strip shows at the dock's bottom
+    bool musicOnlyDock = false;   // the dock's transport is the background music's
+    bool stripTransport = false;  // the strip shows |< || >|
+};
+inline MusicStripMode musicStripMode(bool backgroundQueued, int activeScreens) {
+    MusicStripMode m;
+    if (!backgroundQueued) return m;
+    m.strip = true;
+    m.musicOnlyDock = activeScreens <= 0;
+    m.stripTransport = !m.musicOnlyDock;
+    return m;
+}
+
+// Music UI states and transitions (docs/concepts/MUSIC_PANEL_CONCEPT.md, stage S3). None: no music.
+// Strip: background music, the panel pushed back into the dock's Now Playing strip (A). Panel: the
+// side panel popped out (B, how background music always opens: D1). Screen: the music on a screen
+// (C; vault music only ever plays there). Pure, headless-tested.
+enum class MusicUiState { None, Strip, Panel, Screen };
+enum class MusicUiEvent {
+    OpenMusic,       // a music file / folder / playlist opened (not private)
+    OpenVaultMusic,  // vault music: always on a screen
+    ArrowTab,        // the strip's arrow tab (or its cover / title)
+    Maximize,        // the panel's / dock's Maximize: onto a screen
+    Minimize,        // the music screen's Minimize
+    Close,           // Stop / Close: the music ends
+    HubOpened,
+    HubClosed,
+    VideoStarted,    // (D4: the music and the panel stay as they are)
+    VideoStopped,
+    DockFaded,
+    DockShown,
+};
+struct MusicUiTransition {
+    MusicUiState state = MusicUiState::None;
+    bool panelVisible = false;  // the side panel shows after the event
+    bool animate = false;       // the drawer slides (out or back in); else it snaps
+};
+inline MusicUiTransition planMusicUiTransition(MusicUiState state, MusicUiEvent event, bool pinned) {
+    using S = MusicUiState;
+    using E = MusicUiEvent;
+    MusicUiTransition t;
+    t.state = state;
+    bool shown = true;  // (the hub / the dock fading hide a panel that is out)
+    switch (event) {
+        case E::OpenMusic:
+            // Music on a screen keeps its screen (the screen's queue is replaced); else the panel.
+            t.state = state == S::Screen ? S::Screen : S::Panel;
+            t.animate = state == S::None || state == S::Strip;
+            break;
+        case E::OpenVaultMusic: t.state = S::Screen; break;
+        case E::ArrowTab:
+            if (state == S::Strip) t.state = S::Panel;
+            else if (state == S::Panel) t.state = S::Strip;
+            t.animate = t.state != state;
+            break;
+        case E::Maximize:
+            if (state == S::Strip || state == S::Panel) t.state = S::Screen;
+            break;
+        case E::Minimize:
+            if (state == S::Screen) {
+                t.state = S::Panel;
+                t.animate = true;
+            }
+            break;
+        case E::Close: t.state = S::None; break;
+        case E::HubOpened: shown = false; break;
+        case E::HubClosed:
+        case E::DockShown:
+        case E::VideoStarted:
+        case E::VideoStopped: break;
+        case E::DockFaded: shown = pinned; break;
+    }
+    t.panelVisible = t.state == S::Panel && shown;
+    return t;
+}
+
+// Where a music file / folder / playlist opened by the user goes (stage S3). Panel: the background
+// queue with the side panel popped out (no screen is touched). Screen: onto the music screen that
+// already plays (`musicScreenSlot`, its queue is replaced: concept 11.2). Normal: the usual screen
+// open (not music, a vault file, or a stream URL).
+struct MusicOpenRoute {
+    enum class Kind { Normal, Panel, PanelPlaylist, Screen };
+    Kind kind = Kind::Normal;
+    int slot = -1;  // Screen: the music screen
+};
+inline MusicOpenRoute musicOpenRoute(bool audioFile, bool playlistFile, bool privatePath, bool httpUrl,
+                                     int musicScreenSlot) {
+    MusicOpenRoute r;
+    if ((!audioFile && !playlistFile) || privatePath || (playlistFile && httpUrl)) return r;
+    if (musicScreenSlot >= 0) {
+        r.kind = MusicOpenRoute::Kind::Screen;
+        r.slot = musicScreenSlot;
+        return r;
+    }
+    r.kind = audioFile ? MusicOpenRoute::Kind::Panel : MusicOpenRoute::Kind::PanelPlaylist;
+    return r;
+}
+
+// The side panel's saved tab (settings.conf music_panel_tab = now | queue | lyrics).
+inline const char* musicPanelTabKey(int tab) {
+    return tab == 1 ? "queue" : tab == 2 ? "lyrics" : "now";
+}
+inline int musicPanelTabFromKey(const std::string& key) {
+    return key == "queue" ? 1 : key == "lyrics" ? 2 : 0;
 }
 
 // Previous-track rule shared by dock |< and bumper tap: back within the first 3 s goes to the
@@ -836,6 +950,286 @@ inline int hitTestMusicView(const MusicViewLayout& ml, float mx, float my, int f
             return first + i;
     }
     return kMusicHitList;
+}
+
+// ---- The music side panel (docs/concepts/MUSIC_PANEL_CONCEPT.md stage S2) ----
+// Background music's panel right of the dock, in its own UI layer: a header with three tabs (Now
+// Playing, Queue, Lyrics) and Pin / Maximize / Close, then the tab's body. Sizes are panel-local metres
+// (origin = the panel's centre, y up); the Queue / Lyrics body reuses the music screen's queue panel
+// (MusicViewLayout, hitTestMusicView) in its model units, kMusicPanelUnit metres each.
+enum class MusicPanelTab { Now = 0, Queue = 1, Lyrics = 2 };
+
+constexpr int kMusicHitPanelTabNow = 100010;
+constexpr int kMusicHitPanelTabQueue = kMusicHitTabQueue;    // (the screen's own tab ids)
+constexpr int kMusicHitPanelTabLyrics = kMusicHitTabLyrics;
+constexpr int kMusicHitPanelPin = 100011;
+constexpr int kMusicHitPanelMaximize = 100012;
+constexpr int kMusicHitPanelClose = 100013;
+constexpr int kMusicHitPanelRepeat = 100014;
+constexpr int kMusicHitPanelPrevious = 100015;
+constexpr int kMusicHitPanelPlay = 100016;
+constexpr int kMusicHitPanelNext = 100017;
+constexpr int kMusicHitPanelShuffle = 100018;
+constexpr int kMusicHitPanelProgress = 100019;
+constexpr int kMusicHitPanelVolume = 100020;
+constexpr int kMusicHitPanelMute = 100021;
+constexpr int kMusicHitPanelBody = 100022;  // the panel's surface (catches the laser, does nothing)
+inline bool musicPanelHitIsControl(int id) { return id >= kMusicHitPanelTabNow && id < kMusicHitPanelBody; }
+
+constexpr float kMusicPanelUnit = 0.5f;          // metres per music-view model unit (Queue / Lyrics body)
+constexpr float kMusicPanelHalfW = 0.32f;        // (gfx/dock_layout.hpp: kMusicPanelW / 2)
+constexpr float kMusicPanelHalfH = 0.46f;        // (kMusicPanelH / 2)
+constexpr float kMusicPanelScreenH = kMusicScreenModelH * kMusicPanelUnit;  // 0.90 m: "screen" height of the body
+
+struct MusicPanelLayout {
+    float hw = kMusicPanelHalfW;
+    float hh = kMusicPanelHalfH;
+    // Header: the three tabs (left to right: Now Playing, Queue, Lyrics) and Pin / Maximize / Close.
+    float headerY = 0.410f;
+    float tabHh = 0.028f;
+    float tabHitPad = 0.006f;
+    float tabL[3] = {-0.300f, -0.135f, -0.015f};
+    float tabR[3] = {-0.135f, -0.015f, 0.105f};
+    float tabGap = 0.004f;        // drawn inset on each side (the hit areas touch)
+    float tabLabelH = 0.0f;       // line height of the tab labels (shrunk to fit by the renderer)
+    float headerBtnX[3] = {0.145f, 0.209f, 0.273f};  // Pin, Maximize, Close
+    float headerBtnR = 0.027f;
+    float headerBtnHitR = 0.032f;
+    // Now Playing: cover, then title / artist / album / format centred under it.
+    float coverCy = 0.205f;
+    float coverHalf = 0.150f;
+    float infoW = 0.56f;
+    float titleY = 0.0f, artistY = 0.0f, albumY = 0.0f, formatY = 0.0f;
+    float titleH = 0.0f, artistH = 0.0f, albumH = 0.0f, formatH = 0.0f;  // 0 = the line is left out
+    // Progress bar (draggable) and the times under it.
+    float progressY = -0.150f;
+    float progressHw = 0.270f;
+    float progressHh = 0.005f;
+    float progressHitHh = 0.025f;
+    float timesY = -0.180f;
+    float timesH = 0.0f;
+    // Repeat, |<, Play, >|, Shuffle.
+    float transportY = -0.262f;
+    float transportX[5] = {-0.220f, -0.110f, 0.0f, 0.110f, 0.220f};
+    float transportR = 0.036f;
+    float transportHitR = 0.042f;
+    float playR = 0.056f;
+    float playHitR = 0.062f;
+    // Volume: the speaker (mute) at the left end, then the bar.
+    float volumeY = -0.385f;
+    float volumeHw = 0.270f;
+    float volumeHh = 0.030f;     // hit band half-height
+    float volumeTrackHh = 0.005f;
+    float muteW = 0.065f;
+    float volumeBarL() const { return -volumeHw + muteW + 0.010f; }
+    float volumeBarR() const { return volumeHw; }
+    // Queue / Lyrics body in model units (x 0 at the panel centre): computeMusicPanelLayout.
+    MusicViewLayout list;
+
+    float tabCx(int i) const { return 0.5f * (tabL[i] + tabR[i]); }
+    float tabHw(int i) const { return 0.5f * (tabR[i] - tabL[i]) - tabGap; }
+    float coverBottom() const { return coverCy - coverHalf; }
+};
+
+// Model units of the panel's queue body (x 0 = the panel's centre).
+constexpr float kMusicPanelListCx = 0.0f;
+constexpr float kMusicPanelListHw = 0.60f;
+constexpr float kMusicPanelListCy = -0.07f;
+constexpr float kMusicPanelListHh = 0.82f;
+constexpr float kMusicPanelListHeaderY = 0.68f;
+constexpr float kMusicPanelListRowsTop = 0.62f;
+
+// The queue body: the music screen's row look (two-line rows while they fit, else one line) at the
+// panel's size, body text at least kMusicMinBodyAngleDeg x Text Size from `distanceM`. Never CoverOnly
+// (the Now Playing tab is the panel's "cover" view): at least kMusicMinCompactRows rows.
+inline MusicViewLayout computeMusicPanelList(float distanceM, float uiTextScale,
+                                             const MusicViewAdaptiveState* prev = nullptr) {
+    MusicViewLayout l;
+    const float tScale = std::clamp(uiTextScale, 0.85f, 1.75f);
+    const float s = tScale / 1.20f;
+    const float minBodyDeg = kMusicMinBodyAngleDeg * tScale;
+    const float bodyH = std::max(2.0f * uitok::kTextBody * s,
+                                 musicAngleDegToModelHeight(minBodyDeg, kMusicPanelScreenH, distanceM));
+    l.minBodyAngleDeg = minBodyDeg;
+    l.effectiveBodyH = bodyH;
+    l.panelCx = kMusicPanelListCx;
+    l.panelHw = kMusicPanelListHw;
+    l.panelCy = kMusicPanelListCy;
+    l.panelHh = kMusicPanelListHh;
+    l.headerY = kMusicPanelListHeaderY;
+    l.rowsTop = kMusicPanelListRowsTop;
+    l.tabW = 0.0f;  // the panel header has the tabs
+    l.showQueuePanel = true;
+    l.showAlbum = false;
+    l.infoCentered = true;
+    l.showFormat = false;
+    l.headerTitleH = std::min(bodyH, 0.085f);
+    // The Save buttons' height follows headerInfoH (saveHalfHeight caps at 0.055): the header row fits
+    // between the panel header (0.764) and the rows (0.62) at every Text Size.
+    l.headerInfoH = std::min(std::max(2.0f * uitok::kTextSecondary * s, 0.82f * bodyH), 0.085f);
+    l.headerTitleMaxW = 0.50f;
+    l.headerInfoMaxW = 0.50f;
+    const float avail = l.rowsTop - (l.panelCy - l.panelHh) - 0.04f;  // 1.47
+    const float fullRow = bodyH + 0.75f * bodyH + std::max(0.008f, 0.13f * bodyH) + std::max(0.024f, 0.35f * bodyH);
+    const float compactRow = std::max(0.150f, 2.05f * bodyH);
+    auto fullRowsAt = [&](float b) {
+        const float r = b + 0.75f * b + std::max(0.008f, 0.13f * b) + std::max(0.024f, 0.35f * b);
+        return static_cast<int>(std::floor(avail / r));
+    };
+    const bool wasCompact = prev && prev->valid && prev->mode != MusicViewMode::Full;
+    const bool full = fullRowsAt(wasCompact ? bodyH * (1.0f + kMusicLayoutHysteresis) : bodyH) >= kMusicMinFullRows;
+    l.mode = full ? MusicViewMode::Full : MusicViewMode::CompactQueue;
+    const float minRow = full ? fullRow : compactRow;
+    const int maxRows = full ? kMusicMaxQueueRows : kMusicMaxCompactRows;
+    const int minRows = full ? kMusicMinFullRows : kMusicMinCompactRows;
+    l.visibleRows = std::clamp(static_cast<int>(std::floor(avail / minRow)), minRows, maxRows);
+    if (prev && prev->valid && prev->mode == l.mode && prev->visibleRows > l.visibleRows) {
+        // Growing back needs the hysteresis margin; shrinking happens at once.
+    } else if (prev && prev->valid && prev->mode == l.mode && prev->visibleRows < l.visibleRows) {
+        const int growFit = std::clamp(static_cast<int>(std::floor(avail / (minRow * (1.0f + kMusicLayoutHysteresis)))),
+                                       minRows, maxRows);
+        l.visibleRows = std::max(prev->visibleRows, growFit);
+    }
+    l.rowH = avail / static_cast<float>(l.visibleRows);
+    if (full) {
+        const float rowGap = std::clamp(0.08f * l.rowH, 0.012f, 0.024f);
+        l.rowHalfH = 0.5f * (l.rowH - rowGap);
+        const float lineGap = std::max(0.008f, 0.13f * bodyH);
+        const float maxTwoLineH = std::max(0.04f, 2.0f * l.rowHalfH - 0.012f - lineGap);
+        const float fit = std::min(1.0f, maxTwoLineH / (1.75f * bodyH));
+        l.rowTitleH = bodyH * fit;
+        l.rowArtistH = 0.75f * bodyH * fit;
+        l.rowSingleTitleH = std::min(l.rowHalfH * 1.6f, bodyH);
+        l.rowTitleOffY = 0.5f * (l.rowArtistH + lineGap);
+        l.rowArtistOffY = -0.5f * (l.rowTitleH + lineGap);
+        l.showRowArtist = true;
+        l.rowDurH = std::min(l.rowHalfH * 1.6f, std::max(2.0f * uitok::kTextSecondary * s, 0.85f * bodyH));
+        l.rowNumH = std::min(l.rowHalfH * 1.5f, std::max(2.0f * uitok::kTextCaption * s, 0.75f * bodyH));
+        l.rowIconHalf = std::clamp(0.36f * l.rowTitleH, 0.022f, std::min(0.044f, l.rowHalfH * 0.65f));
+        l.rowNumMaxW = std::clamp(1.75f * l.rowNumH, 0.08f, 0.17f);
+        l.rowMaxDurW = std::clamp(4.4f * l.rowDurH, 0.24f, 0.36f);
+    } else {
+        const float rowGap = std::clamp(0.08f * l.rowH, 0.014f, 0.028f);
+        l.rowHalfH = 0.5f * (l.rowH - rowGap);
+        l.rowSingleTitleH = std::min(l.rowHalfH * 1.65f, bodyH);
+        l.rowTitleH = l.rowSingleTitleH;
+        l.rowArtistH = 0.0f;
+        l.rowTitleOffY = 0.0f;
+        l.rowArtistOffY = 0.0f;
+        l.showRowArtist = false;
+        l.rowDurH = std::min(l.rowHalfH * 1.55f, std::max(2.0f * uitok::kTextSecondary * s, 0.82f * bodyH));
+        l.rowNumH = std::min(l.rowHalfH * 1.45f, std::max(2.0f * uitok::kTextCaption * s, 0.72f * bodyH));
+        l.rowIconHalf = std::clamp(0.35f * bodyH, 0.024f, std::min(0.048f, l.rowHalfH * 0.65f));
+        l.rowNumMaxW = std::clamp(1.70f * l.rowNumH, 0.09f, 0.19f);
+        l.rowMaxDurW = std::clamp(4.2f * l.rowDurH, 0.26f, 0.36f);
+    }
+    l.showRowNumber = true;
+    const float leadSpan = std::max(2.0f * l.rowIconHalf, l.rowNumMaxW);
+    l.rowNumOffX = 0.020f + 0.5f * leadSpan;
+    l.rowTextLeftOff = l.rowNumOffX + 0.5f * leadSpan + 0.022f;
+    // The panel is narrow: the duration goes when it would leave the title less than 0.40 units.
+    const float rowInnerW = 2.0f * (l.panelHw - 0.04f);
+    l.showRowDuration = rowInnerW - l.rowTextLeftOff - l.rowMaxDurW - 0.075f >= 0.40f;
+    return l;
+}
+
+// The whole panel at a Menu Distance and Text Size. `prev`: the queue body's last state (hysteresis).
+inline MusicPanelLayout computeMusicPanelLayout(float distanceM, float uiTextScale,
+                                                const MusicViewAdaptiveState* prev = nullptr) {
+    MusicPanelLayout p;
+    const float ts = std::clamp(uiTextScale, 0.85f, 1.75f);
+    // (Capped at the 140 % size: the three tabs share 0.40 m beside Pin / Maximize / Close.)
+    p.tabLabelH = uitok::kTextCaption * std::min(ts, 1.40f);
+    // Now Playing: the text stack is fixed above the progress bar; the cover takes the room left
+    // between it and the header (at most 0.30 m; it shrinks at large Text Sizes, never the text).
+    p.titleH = uitok::kTextTitle * ts;
+    p.artistH = uitok::kTextBody * ts;
+    p.albumH = uitok::kTextSecondary * ts;
+    p.formatH = uitok::kTextCaption * ts;
+    p.timesH = uitok::kTextCaption * ts;
+    const float gap = 0.006f * ts;
+    const float coverTop = p.headerY - p.tabHh - 0.022f;               // 0.360
+    const float textBottom = p.progressY + p.progressHitHh + 0.008f;  // -0.117
+    constexpr float kCoverMin = 0.090f;                                  // half-size
+    auto stackH = [&]() {
+        float h = p.titleH + p.artistH;
+        int lines = 2;
+        if (p.albumH > 0.0f) { h += p.albumH; ++lines; }
+        if (p.formatH > 0.0f) { h += p.formatH; ++lines; }
+        return h + gap * static_cast<float>(lines - 1);
+    };
+    // Lines leave in this order when even the smallest cover would not fit: format, then album.
+    if (coverTop - (textBottom + stackH() + 0.012f) < 2.0f * kCoverMin) p.formatH = 0.0f;
+    if (coverTop - (textBottom + stackH() + 0.012f) < 2.0f * kCoverMin) p.albumH = 0.0f;
+    const float textTopMax = coverTop - 2.0f * kCoverMin - 0.012f;
+    const float coverRoom = coverTop - (textBottom + stackH()) - 0.012f;
+    p.coverHalf = std::clamp(0.5f * coverRoom, kCoverMin, 0.150f);
+    p.coverCy = coverTop - p.coverHalf;
+    float y = std::min(p.coverBottom() - 0.012f, textTopMax);
+    y = std::max(y, textBottom + stackH());  // (never into the progress bar)
+    p.titleY = y - 0.5f * p.titleH;
+    y -= p.titleH + gap;
+    p.artistY = y - 0.5f * p.artistH;
+    y -= p.artistH + gap;
+    if (p.albumH > 0.0f) {
+        p.albumY = y - 0.5f * p.albumH;
+        y -= p.albumH + gap;
+    }
+    if (p.formatH > 0.0f) p.formatY = y - 0.5f * p.formatH;
+    p.list = computeMusicPanelList(distanceM, ts, prev);
+    return p;
+}
+
+// What the laser at panel-local (px, py) metres is on. Queue / Lyrics hit the queue body in model units
+// (hitTestMusicView); `first` / `rowCount`: the rows sent; `linked`: the queue is a saved playlist.
+// Returns kMusicHitNone outside the panel, kMusicHitPanelBody on its bare surface.
+inline int hitTestMusicPanel(const MusicPanelLayout& p, MusicPanelTab tab, float px, float py, int first,
+                             int rowCount, bool linked) {
+    if (std::fabs(px) > p.hw || std::fabs(py) > p.hh) return kMusicHitNone;
+    // Header: tabs (their hit areas touch), then the round buttons.
+    if (std::fabs(py - p.headerY) <= p.tabHh + p.tabHitPad) {
+        const int ids[3] = {kMusicHitPanelTabNow, kMusicHitPanelTabQueue, kMusicHitPanelTabLyrics};
+        for (int i = 0; i < 3; ++i) {
+            if (px >= p.tabL[i] && px <= p.tabR[i]) return ids[i];
+        }
+    }
+    {
+        const int ids[3] = {kMusicHitPanelPin, kMusicHitPanelMaximize, kMusicHitPanelClose};
+        for (int i = 0; i < 3; ++i) {
+            if (std::fabs(px - p.headerBtnX[i]) <= p.headerBtnHitR && std::fabs(py - p.headerY) <= p.headerBtnHitR) {
+                return ids[i];
+            }
+        }
+    }
+    if (tab != MusicPanelTab::Now) {
+        const int id = hitTestMusicView(p.list, px / kMusicPanelUnit, py / kMusicPanelUnit, first, rowCount, linked,
+                                        tab == MusicPanelTab::Lyrics);
+        return id == kMusicHitNone ? kMusicHitPanelBody : id;
+    }
+    {
+        const int ids[5] = {kMusicHitPanelRepeat, kMusicHitPanelPrevious, kMusicHitPanelPlay, kMusicHitPanelNext,
+                            kMusicHitPanelShuffle};
+        for (int i = 0; i < 5; ++i) {
+            const float r = i == 2 ? p.playHitR : p.transportHitR;
+            if (std::fabs(px - p.transportX[i]) <= r && std::fabs(py - p.transportY) <= r) return ids[i];
+        }
+    }
+    if (std::fabs(py - p.progressY) <= p.progressHitHh && std::fabs(px) <= p.progressHw + 0.010f) {
+        return kMusicHitPanelProgress;
+    }
+    if (std::fabs(py - p.volumeY) <= p.volumeHh) {
+        if (px >= -p.volumeHw - 0.010f && px < p.volumeBarL() - 0.005f) return kMusicHitPanelMute;
+        if (px >= p.volumeBarL() - 0.005f && px <= p.volumeBarR() + 0.010f) return kMusicHitPanelVolume;
+    }
+    return kMusicHitPanelBody;
+}
+
+// 0..1 along the progress bar / the volume bar at panel-local x.
+inline float musicPanelProgressAt(const MusicPanelLayout& p, float px) {
+    return std::clamp((px + p.progressHw) / (2.0f * p.progressHw), 0.0f, 1.0f);
+}
+inline float musicPanelVolumeAt(const MusicPanelLayout& p, float px) {
+    return std::clamp((px - p.volumeBarL()) / (p.volumeBarR() - p.volumeBarL()), 0.0f, 1.0f);
 }
 
 inline int clampMusicQueueScroll(int first, int count, int visibleRows) {

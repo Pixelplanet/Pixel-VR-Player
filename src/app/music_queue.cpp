@@ -79,13 +79,10 @@ bool musicCanMinimize(const std::vector<std::string>& paths) {
     return true;
 }
 
-bool musicVideoPausesBackground(BackgroundVideoKind kind) {
-    return kind == BackgroundVideoKind::SoundVideo || kind == BackgroundVideoKind::VrVideo;
-}
+bool musicBackgroundQueueAccepts(const std::vector<std::string>& paths) { return musicCanMinimize(paths); }
 
 BackgroundMusicPolicyState updateBackgroundMusicPolicy(BackgroundMusicPolicyState state,
-                                                        BackgroundPlaybackEvent event,
-                                                        bool soundVideoPlaying) {
+                                                        BackgroundPlaybackEvent event) {
     switch (event) {
         case BackgroundPlaybackEvent::HeadsetOff:
             state.paused = true;
@@ -99,12 +96,10 @@ BackgroundMusicPolicyState updateBackgroundMusicPolicy(BackgroundMusicPolicyStat
         case BackgroundPlaybackEvent::VideoPaused:
         case BackgroundPlaybackEvent::VideoClosed:
         case BackgroundPlaybackEvent::Tick:
+            // (D4: a video never pauses the music; only a pause left over from before is resumed.)
             if (state.pausedForHeadset) {
                 state.paused = true;
-            } else if (soundVideoPlaying && !state.paused) {
-                state.paused = true;
-                state.pausedForVideo = true;
-            } else if (!soundVideoPlaying && state.pausedForVideo) {
+            } else if (state.pausedForVideo) {
                 state.paused = false;
                 state.pausedForVideo = false;
             }

@@ -20,6 +20,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cassert>
 #include <random>
 #include <cctype>
 #include <chrono>
@@ -599,7 +600,7 @@ bool App::init(const std::string& mediaPath) {
 #ifdef PIXELVR_HAVE_FREETYPE
             browser_.openPath(mediaPath);
 #endif
-        } else {
+        } else if (!openMusicRouted(mediaPath)) {  // (music: the side panel)
             loadMedia(mediaPath);
         }
     }
@@ -924,41 +925,11 @@ void App::loadMedia(const std::string& path, int slot, bool fromQueue) {
     }
     sc.openThread = std::thread([&sc, path, previousClipClose, playlist = sc.playlistOpen] {
         if (previousClipClose.valid()) previousClipClose.wait_for(std::chrono::milliseconds(8000));
-        if (playlist) {
-            const auto cancelled = [&] { return playlist->cancelled.load(std::memory_order_acquire); };
-            if (path.find("://") == std::string::npos && std::filesystem::path(path).is_relative()) {
-                std::error_code ec;
-                const auto absolute = std::filesystem::absolute(path, ec);
-                if (!ec) playlist->sourcePath = absolute.lexically_normal().string();
-            }
-            ParsedPlaylist parsed = cancelled() ? ParsedPlaylist{}
-                : readPlaylistFile(playlist->sourcePath, cancelled, &playlist->error);
-            if (!parsed.hls) {
-                if (cancelled()) {
-                    playlist->error = "cancelled";
-                } else if (parsed.ok) {
-                    for (PlaylistEntry& entry : parsed.entries) {
-                        if (!playlistContainsVaultPath({entry.path}) && isAudioFile(formatName(entry.path))) {
-                            playlist->entries.push_back(std::move(entry));
-                        }
-                    }
-                    if (playlist->entries.empty()) {
-                        playlist->error = "playlist contains no playable music";
-                    } else if (playlist->entries.size() == parsed.entries.size() &&
-                               !playlistContainsVaultPath({playlist->sourcePath})) {
-                        // Queue saves replace the entire file, so a filtered queue cannot write back.
-                        playlist->canWriteBack = true;
-                        playlist->sourceKey = playlistSourceKey(playlist->sourcePath);
-                        playlist->metadata = std::move(parsed.metadata);
-                    }
-                } else if (playlist->error.empty()) {
-                    playlist->error = "playlist is empty or invalid";
-                }
-                sc.openState.store(playlist->entries.empty() ? MediaOpenResult::Failed : MediaOpenResult::PlaylistReady,
-                                   std::memory_order_release);
-                sc.openThreadDone.store(true, std::memory_order_release);
-                return;
-            }
+        if (playlist && readMusicPlaylist(path, *playlist)) {  // (false: an HLS stream, opened as media)
+            sc.openState.store(playlist->entries.empty() ? MediaOpenResult::Failed : MediaOpenResult::PlaylistReady,
+                               std::memory_order_release);
+            sc.openThreadDone.store(true, std::memory_order_release);
+            return;
         }
         const bool ok = sc.engine.open(path);
         sc.openState.store(ok ? MediaOpenResult::Opened : MediaOpenResult::Failed, std::memory_order_release);
@@ -1070,6 +1041,42 @@ void App::pollMediaOpens(std::chrono::steady_clock::time_point now) {
         renderer_.setScreenTitle(slot, std::string(), 0.0f);
         finishLoadMedia(slot, playlist ? playlist->error : std::string());
     }
+}
+
+// A playlist file's music for a queue (on a worker: the file may be on a share). False: it is an HLS
+// stream after all (opened as media). Vault tracks are left out; a playlist that lost none of its
+// entries can be saved back.
+bool App::readMusicPlaylist(const std::string& path, PlaylistOpen& playlist) {
+    const auto cancelled = [&] { return playlist.cancelled.load(std::memory_order_acquire); };
+    if (path.find("://") == std::string::npos && std::filesystem::path(path).is_relative()) {
+        std::error_code ec;
+        const auto absolute = std::filesystem::absolute(path, ec);
+        if (!ec) playlist.sourcePath = absolute.lexically_normal().string();
+    }
+    ParsedPlaylist parsed = cancelled() ? ParsedPlaylist{}
+        : readPlaylistFile(playlist.sourcePath, cancelled, &playlist.error);
+    if (parsed.hls) return false;
+    if (cancelled()) {
+        playlist.error = "cancelled";
+    } else if (parsed.ok) {
+        for (PlaylistEntry& entry : parsed.entries) {
+            if (!playlistContainsVaultPath({entry.path}) && isAudioFile(formatName(entry.path))) {
+                playlist.entries.push_back(std::move(entry));
+            }
+        }
+        if (playlist.entries.empty()) {
+            playlist.error = "playlist contains no playable music";
+        } else if (playlist.entries.size() == parsed.entries.size() &&
+                   !playlistContainsVaultPath({playlist.sourcePath})) {
+            // Queue saves replace the entire file, so a filtered queue cannot write back.
+            playlist.canWriteBack = true;
+            playlist.sourceKey = playlistSourceKey(playlist.sourcePath);
+            playlist.metadata = std::move(parsed.metadata);
+        }
+    } else if (playlist.error.empty()) {
+        playlist.error = "playlist is empty or invalid";
+    }
+    return true;
 }
 
 // A file has opened on `slot`: look for its subtitle files on the worker. `play`: the Plex / Jellyfin
@@ -2325,7 +2332,8 @@ void App::buildMusicQueue(int slot, const std::string& path, const AudioTags* cu
     if (std::find(paths.begin(), paths.end(), path) == paths.end()) paths = {path};
     const int at = static_cast<int>(std::find(paths.begin(), paths.end(), path) - paths.begin());
     screens_[slot].queue.set(paths, at, currentTags);
-    PIXELVR_LOG_INFO("Music: %d tracks queued on screen %d", static_cast<int>(paths.size()), slot + 1);
+    if (slot == kBackgroundMusicSlot) PIXELVR_LOG_INFO("Music: %d tracks queued in the side panel", static_cast<int>(paths.size()));
+    else PIXELVR_LOG_INFO("Music: %d tracks queued on screen %d", static_cast<int>(paths.size()), slot + 1);
 #else
     (void)slot;
     (void)path;
@@ -2347,7 +2355,11 @@ bool App::canStartPlaylistSave() {
 
 bool App::playlistQueueStillOpen(PlaylistQueueTarget target) const {
 #ifdef PIXELVR_HAVE_MEDIA
-    return isMusicScreen(target.slot) && screens_[target.slot].queue.generation() == target.generation;
+    // (The background music's queue counts: the side panel saves it.)
+    const bool open = isMusicScreen(target.slot) ||
+                      (target.slot == kBackgroundMusicSlot && backgroundRestoreSlot_ >= 0 &&
+                       !screens_[kBackgroundMusicSlot].queue.empty());
+    return open && screens_[target.slot].queue.generation() == target.generation;
 #else
     (void)target;
     return false;
@@ -2392,7 +2404,9 @@ void App::saveLinkedPlaylist(int slot, const std::shared_ptr<LinkedPlaylist>& li
 #ifdef PIXELVR_HAVE_MEDIA
     // Replacing a live std::async future can block while its worker finishes.
     if (!canStartPlaylistSave()) return;
-    if (!link || !isMusicScreen(slot) || screens_[slot].linkedPlaylist != link) {
+    const bool queueOpen = isMusicScreen(slot) || (slot == kBackgroundMusicSlot && backgroundRestoreSlot_ >= 0 &&
+                                                   !screens_[kBackgroundMusicSlot].queue.empty());
+    if (!link || !queueOpen || screens_[slot].linkedPlaylist != link) {
         showNotice("That playlist is no longer open", true);
         return;
     }
@@ -2887,16 +2901,85 @@ bool App::canMinimizeMusic(int slot) const {
 #endif
 }
 
+bool App::musicOnlyDock() const {
+#ifdef PIXELVR_HAVE_MEDIA
+    int active = 0;
+    for (int i = 0; i < VulkanRenderer::kMaxVideoSlots; ++i) {
+        if (slotActive(i)) ++active;
+    }
+    return musicStripMode(backgroundRestoreSlot_ >= 0 && !screens_[kBackgroundMusicSlot].queue.empty(), active)
+        .musicOnlyDock;
+#else
+    return false;
+#endif
+}
+
+App::ScreenState& App::dockState() { return musicOnlyDock() ? screens_[kBackgroundMusicSlot] : cur(); }
+
+bool App::musicOnlyDockClick(VulkanRenderer::CtrlButton cb) {
+#ifdef PIXELVR_HAVE_MEDIA
+    if (!musicOnlyDock()) return false;
+    using Btn = VulkanRenderer::CtrlButton;
+    ScreenState& bg = screens_[kBackgroundMusicSlot];
+    switch (cb) {
+        case Btn::Stop:
+            stopBackgroundMusic();
+#ifdef PIXELVR_HAVE_FREETYPE
+            if (openScreenCount() == 0) browser_.open();  // (as Stop on a screen does)
+#endif
+            return true;
+        case Btn::SeekBack: musicPrevious(kBackgroundMusicSlot); return true;
+        case Btn::SeekFwd: musicNext(kBackgroundMusicSlot); return true;
+        case Btn::PlayPause: toggleBackgroundMusicPause(); return true;
+        case Btn::Recenter: {
+            bg.queue.cycleRepeat();
+            settings_.setMusicRepeat(static_cast<int>(bg.queue.repeat()));
+            const MusicDockInfo md = describeMusicDock(true, bg.queue.shuffle(), bg.queue.repeat());
+            renderer_.setDockHint(md.repeatLabel, 2.0f);
+            updateMusicDock();
+            return true;
+        }
+        case Btn::FormatToggle: {
+            const bool on = !bg.queue.shuffle();
+            bg.queue.setShuffle(on);
+            settings_.setMusicShuffle(on);
+            renderer_.setDockHint(on ? "Shuffle: On" : "Shuffle: Off", 2.0f);
+            updateMusicDock();
+            return true;
+        }
+        case Btn::AudioToggle: restoreBackgroundMusic(); return true;
+        case Btn::Volume: {
+            // On the bar: jump there and follow while the trigger is held; on the speaker: mute / unmute.
+            const float lv = renderer_.volumeLevelAtPointer(false);
+            if (lv >= 0.0f) {
+                bg.volume = lv;
+                if (lv > 0.0f) bg.muted = false;
+                volumeDragging_ = true;
+            } else {
+                bg.muted = !bg.muted;
+            }
+            return true;
+        }
+        default: return false;  // Main Menu, Hide UI and Curve work as on any dock
+    }
+#else
+    (void)cb;
+    return false;
+#endif
+}
+
 void App::updateMusicDock() {
     VulkanRenderer::MusicDock dock;
 #ifdef PIXELVR_HAVE_MEDIA
-    if (isMusicScreen(selectedScreen_)) {
-        const MusicQueue& queue = cur().queue;
+    const bool background = musicOnlyDock();
+    if (background || isMusicScreen(selectedScreen_)) {
+        const MusicQueue& queue = dockState().queue;
         const MusicDockInfo info = describeMusicDock(true, queue.shuffle(), queue.repeat());
         dock.active = info.active;
         dock.repeatLit = info.repeatLit;
         dock.shuffleLit = info.shuffleLit;
-        dock.middleRightVisible = canMinimizeMusic(selectedScreen_);
+        dock.background = background;
+        dock.middleRightVisible = background || canMinimizeMusic(selectedScreen_);
         dock.repeatLabel = info.repeatLabel;
         dock.repeatTip = info.repeatTip;
         dock.seekBackTip = info.seekBackTip;
@@ -2910,6 +2993,10 @@ bool App::minimizeMusic() {
 #ifdef PIXELVR_HAVE_MEDIA
     const int oldSlot = selectedScreen_;
     if (!canMinimizeMusic(oldSlot)) return false;
+    // C -> B: the side panel pops out (D1), with the saved tab and pin.
+    musicPanelTab_ = std::clamp(settings_.musicPanelTab(), 0, 2);
+    musicPanelPinned_ = settings_.musicPanelPin();
+    applyMusicUiEvent(MusicUiEvent::Minimize);
     {
         std::lock_guard<std::mutex> lock(screenPlaybackMutex_);
         screens_.swap(oldSlot, kBackgroundMusicSlot);
@@ -2921,17 +3008,19 @@ bool App::minimizeMusic() {
     renderer_.releaseVideoFrame(oldSlot);
     renderer_.clearVideo(oldSlot);
     // The dock follows the selected screen: select one that still plays, so the dock shows its controls
-    // with the mini-player above it. With no screen left the dock would be an empty video dock (2D Flat,
-    // Tracks, +-10 s for nothing): open the hub, which shows the mini-player (as Stop does).
+    // with the Now Playing strip at its bottom. With no screen left the dock plays the background music
+    // itself (musicOnlyDock: Repeat, |< || >|, Shuffle, the volume, "Maximize"); the hub stays closed.
     int next = -1;
     for (int i = 0; i < VulkanRenderer::kMaxVideoSlots && next < 0; ++i) {
         if (slotActive(i)) next = i;
     }
     selectScreen(next >= 0 ? next : 0);
-#ifdef PIXELVR_HAVE_FREETYPE
-    if (next < 0 && !browser_.isOpen()) browser_.open();  // (as Stop does)
-#endif
+    // (The side panel popped out above: owner 2026-12-20, popped out by default.)
+    backgroundQueueCheckedGen_ = screens_[kBackgroundMusicSlot].queue.editRevision();
+    musicPanelSeeking_ = false;
+    musicPanelVolumeDrag_ = false;
     updateBackgroundMusicPolicy();
+    updateMusicDock();
     return true;
 #else
     return false;
@@ -3007,6 +3096,7 @@ void App::stopBackgroundMusic() {
     renderer_.clearMiniPlayerCover();
     miniCoverPath_.clear();
     miniCoverRevision_ = 0;
+    backgroundFirstOpen_ = false;
 #endif
 }
 
@@ -3072,9 +3162,14 @@ void App::updateBackgroundMusicPolicy() {
         if (bg->openThread.joinable()) bg->openThread.join();
         justOpened = bg->openState.load(std::memory_order_acquire) == MediaOpenResult::Opened;
         bg->opening = false;
+        // The first open of a queue the user just opened (openMusicInPanel): a failure there is
+        // answered as a screen's would be (the reason, a share login asked for).
+        const bool firstOpen = backgroundFirstOpen_;
+        backgroundFirstOpen_ = false;
         if (justOpened) {
             bg->open = true;
-            bg->engine.setMuted(false);
+            // Keep the user's mute across tracks (freshBackgroundMusic clears it for a new queue).
+            bg->engine.setMuted(bg->muted);
             bg->engine.setVolume(bg->volume);
             bg->openQueueTries = 0;
             applyMusicTrackInfo(kBackgroundMusicSlot, bg->path, bg->queue.current());
@@ -3100,15 +3195,35 @@ void App::updateBackgroundMusicPolicy() {
                 const int next = bg->queue.next(false);
                 const int tries = bg->openQueueTries + 1;
                 if (next < 0 || tries >= bg->queue.size() || !playBackgroundTrack(next)) {
+                    const bool single = bg->queue.size() == 1;
+                    const std::string name = std::filesystem::path(formatName(bg->path)).filename().string();
                     stopBackgroundMusic();
-                    showNotice("None of the remaining tracks can be played: " + why, true);
+                    showNotice(firstOpen && single ? "Can't play " + name + ": " + why
+                                                   : "None of the remaining tracks can be played: " + why,
+                               true);
+#ifdef PIXELVR_HAVE_FREETYPE
+                    if (firstOpen && openScreenCount() == 0) browser_.open();  // (back where it was chosen)
+#endif
                     return;
                 }
                 bg->openQueueTries = tries;
+                backgroundFirstOpen_ = firstOpen;  // (still the user's open: the next track is tried)
             } else {
                 bg->musicNetworkPaused = true;
                 bg->musicPauseMessage = musicQueuePauseMessage(failure, why);
                 bg->openQueueTries = 0;
+#ifdef PIXELVR_HAVE_FREETYPE
+                // The share's login is missing or refused on the user's own open: ask for it right here
+                // (as for a screen), and retry the track once it works. (A track change later on only
+                // pauses the queue with the reason in the strip / panel.)
+                const std::size_t cut = bg->path.find_last_of('/');
+                if (firstOpen && failure == MusicOpenFailure::PauseLogin && isRemotePath(bg->path) &&
+                    cut != std::string::npos && !shareLogin_.active && !actionMenu_.visible && !textEntry_.active) {
+                    browser_.setOpen(true);
+                    openShareLogin(bg->path.substr(0, cut), why.find("not accepted") != std::string::npos);
+                    if (shareLogin_.active) shareLogin_.resumeBackgroundMusic = true;
+                }
+#endif
             }
         }
     }
@@ -3119,19 +3234,14 @@ void App::updateBackgroundMusicPolicy() {
             reconcileRestored |= sc.musicScreen && (sc.musicPausedForVideo || sc.musicPausedForHeadset);
         }
         if (!bg && !reconcileRestored) return;
-        bool soundVideoPlaying = false;
-        for (const ScreenState& sc : screens_) {
-            if (!sc.open || sc.opening || sc.openAbandoned || sc.picture || sc.web || sc.engine.audioOnly() ||
-                sc.engine.paused() || sc.muted || sc.engine.audioStreams().empty()) continue;
-            soundVideoPlaying = true;
-            break;
-        }
+        // (Owner decision D4, 2026-12-20: a video with sound no longer pauses the music; it plays on until
+        // the user pauses or stops it. Headset removal still pauses it.)
         auto applyPolicy = [&](ScreenState& music, bool starting) {
             const bool keepUserPause = starting && music.musicKeepUserPause;
             music.musicKeepUserPause = false;
             BackgroundMusicPolicyState state{keepUserPause || (!starting && music.engine.paused()),
                                              !starting && music.musicPausedForVideo, music.musicPausedForHeadset};
-            state = pixelvr::updateBackgroundMusicPolicy(state, BackgroundPlaybackEvent::Tick, soundVideoPlaying);
+            state = pixelvr::updateBackgroundMusicPolicy(state, BackgroundPlaybackEvent::Tick);
             music.musicPausedForVideo = state.pausedForVideo;
             music.engine.setPaused(state.paused);
         };
@@ -3140,6 +3250,17 @@ void App::updateBackgroundMusicPolicy() {
             if (sc.open && sc.musicScreen && (sc.musicPausedForVideo || sc.musicPausedForHeadset)) {
                 applyPolicy(sc, false);
             }
+        }
+    }
+    if (bg && bg->queue.editRevision() != backgroundQueueCheckedGen_) {
+        // The vault never shows in the strip or the panel: a queue that took a private track anyway (a
+        // bug) is stopped rather than shown. (Checked once per queue edit.)
+        backgroundQueueCheckedGen_ = bg->queue.editRevision();
+        if (!bg->queue.empty() && !musicCanMinimize(bg->queue.paths())) {
+            PIXELVR_LOG_WARN("Background music: its queue holds a private track; stopped");
+            assert(false && "a private track in the background music queue");
+            stopBackgroundMusic();
+            bg = nullptr;
         }
     }
     if (bg) {
@@ -3153,6 +3274,15 @@ void App::updateBackgroundMusicPolicy() {
         mini.artist = bg->musicNetworkPaused ? bg->musicPauseMessage
                     : bg->open && !bg->musicTags.artist.empty() ? bg->musicTags.artist : track.artist;
         mini.cover = track.path;
+        // The dock's Now Playing strip: its progress line / time, and |< || >| only while a screen is open
+        // (with none, the whole dock plays the background music: musicOnlyDock).
+        if (bg->open && !bg->opening && !bg->musicNetworkPaused) {
+            mini.duration = std::max(bg->engine.duration(), 0.0);
+            mini.elapsed = mini.duration > 0.0 ? std::clamp(bg->engine.position(), 0.0, mini.duration) : 0.0;
+        }
+        mini.showTransport = !musicOnlyDock();
+        mini.panelOpen = musicPanelOpen_;
+        if (bg->musicNetworkPaused) mini.status = bg->musicPauseMessage;
         if (miniCoverPath_ != track.path) {
             renderer_.clearMiniPlayerCover();
             miniCoverPath_ = track.path;
@@ -3178,6 +3308,416 @@ void App::updateBackgroundMusicPolicy() {
     } else {
         renderer_.setMiniPlayer({});
     }
+#endif
+}
+
+void App::updateMusicPanel() {
+#ifdef PIXELVR_HAVE_MEDIA
+    VulkanRenderer::MusicPanel p;
+    const bool bgOn = backgroundRestoreSlot_ >= 0 && !screens_[kBackgroundMusicSlot].queue.empty();
+    if (!bgOn) {
+        musicPanelSeeking_ = false;
+        musicPanelVolumeDrag_ = false;
+        renderer_.setMusicView(VulkanRenderer::kMusicPanelViewSlot, {});
+        renderer_.setMusicPanel(p);
+        return;
+    }
+    ScreenState& bg = screens_[kBackgroundMusicSlot];
+    // The Queue / Lyrics tabs are the music view's own (its lyrics are polled on that tab).
+    musicPanelTab_ = std::clamp(musicPanelTab_, 0, 2);
+    const bool lyricsTab = musicPanelTab_ == static_cast<int>(MusicPanelTab::Lyrics);
+    if (bg.musicLyricsTab != lyricsTab) {
+        bg.musicLyricsTab = lyricsTab;
+        bg.musicLyricsScroll = 0;
+    }
+    updateMusicView(kBackgroundMusicSlot);
+    p.open = musicPanelOpen_;
+    // Shown with the dock (the renderer fades it with the dock, or keeps it when pinned); never while
+    // the UI is hidden by hand, a screen is moved / arranged, or a dialog / the keyboard is up.
+    p.visible = !hudDismissed_ && movingScreen_ < 0 && !screensUnlocked_ && !textEntry_.active &&
+                !actionMenu_.visible;
+    p.pinned = musicPanelPinned_;
+    p.tab = musicPanelTab_;
+    p.paused = bg.opening || bg.musicNetworkPaused || bg.engine.paused();
+    if (bg.open && !bg.opening && !bg.musicNetworkPaused) {
+        p.duration = std::max(bg.engine.duration(), 0.0);
+        p.elapsed = p.duration > 0.0 ? std::clamp(bg.engine.position(), 0.0, p.duration) : 0.0;
+        if (musicPanelSeeking_ && p.duration > 0.0) p.elapsed = musicPanelSeekFrac_ * p.duration;
+    }
+    p.volume = bg.volume;
+    p.muted = bg.muted;
+    p.repeat = static_cast<int>(bg.queue.repeat());
+    p.shuffle = bg.queue.shuffle();
+    p.cover = bg.queue.track(bg.queue.current()).path;  // (the strip's cover thumbnail's key)
+    if (bg.musicNetworkPaused) p.status = bg.musicPauseMessage;
+    renderer_.setMusicPanel(p);
+#endif
+}
+
+// A click on one of the side panel's own controls (header, Now Playing). False: not one of them (the
+// queue / lyrics body goes through the music view's click handling).
+bool App::handleMusicPanelClick(int hitId, const XrInputState& in) {
+#ifdef PIXELVR_HAVE_MEDIA
+    (void)in;
+    if (backgroundRestoreSlot_ < 0) return false;
+    ScreenState& bg = screens_[kBackgroundMusicSlot];
+    const MusicPanelLayout& pl = renderer_.musicPanelLayout();
+    const int hand = renderer_.pointerHand() == 0 ? 0 : 1;
+    auto tick = [&] { xr_.triggerHaptic(hand, 0.015f, 0.0f, 0.4f); };
+    switch (hitId) {
+        case kMusicHitPanelTabNow:
+        case kMusicHitPanelTabQueue:
+        case kMusicHitPanelTabLyrics:
+            musicPanelTab_ = hitId == kMusicHitPanelTabNow     ? static_cast<int>(MusicPanelTab::Now)
+                             : hitId == kMusicHitPanelTabQueue ? static_cast<int>(MusicPanelTab::Queue)
+                                                               : static_cast<int>(MusicPanelTab::Lyrics);
+            bg.musicLyricsScroll = 0;
+            settings_.setMusicPanelTab(musicPanelTab_);  // (saved: music_panel_tab)
+            break;
+        case kMusicHitPanelPin:
+            musicPanelPinned_ = !musicPanelPinned_;
+            settings_.setMusicPanelPin(musicPanelPinned_);  // (saved: music_panel_pin)
+            break;
+        case kMusicHitPanelMaximize:
+            // Back on a screen (as the dock's Maximize); the panel folds away with it.
+            if (restoreBackgroundMusic()) {
+                musicPanelOpen_ = false;
+            } else if (bg.opening) {
+                showNotice("The track is still opening", true);
+            } else if (!multiScreenEnabled()) {
+                showNotice("Close the video first to show the music on a screen", true);
+            } else {
+                showNotice("No free screen for the music", true);
+            }
+            break;
+        case kMusicHitPanelClose:
+            stopBackgroundMusic();
+#ifdef PIXELVR_HAVE_FREETYPE
+            if (openScreenCount() == 0) browser_.open();  // (as the dock's Stop does)
+#endif
+            break;
+        case kMusicHitPanelRepeat:
+            bg.queue.cycleRepeat();
+            settings_.setMusicRepeat(static_cast<int>(bg.queue.repeat()));
+            updateMusicDock();
+            break;
+        case kMusicHitPanelShuffle: {
+            const bool on = !bg.queue.shuffle();
+            bg.queue.setShuffle(on);
+            settings_.setMusicShuffle(on);
+            updateMusicDock();
+            break;
+        }
+        case kMusicHitPanelPrevious: musicPrevious(kBackgroundMusicSlot); break;
+        case kMusicHitPanelNext: musicNext(kBackgroundMusicSlot); break;
+        case kMusicHitPanelPlay: toggleBackgroundMusicPause(); break;
+        case kMusicHitPanelProgress:
+            // Seeks on release (the bar follows the laser while the trigger is held).
+            if (bg.open && !bg.opening && !bg.musicNetworkPaused && bg.engine.duration() > 0.0) {
+                musicPanelSeeking_ = true;
+                musicPanelSeekFrac_ = musicPanelProgressAt(pl, renderer_.musicPanelPointerX());
+            }
+            break;
+        case kMusicHitPanelVolume:
+            bg.volume = musicPanelVolumeAt(pl, renderer_.musicPanelPointerX());
+            if (bg.volume > 0.0f) bg.muted = false;
+            musicPanelVolumeDrag_ = true;
+            break;
+        case kMusicHitPanelMute: bg.muted = !bg.muted; break;
+        default: return false;
+    }
+    tick();
+    updateMusicPanel();
+    return true;
+#else
+    (void)hitId;
+    (void)in;
+    return false;
+#endif
+}
+
+MusicUiState App::musicUiState() const {
+#ifdef PIXELVR_HAVE_MEDIA
+    if (backgroundRestoreSlot_ >= 0 && !screens_[kBackgroundMusicSlot].queue.empty()) {
+        return musicPanelOpen_ ? MusicUiState::Panel : MusicUiState::Strip;
+    }
+    for (int i = 0; i < VulkanRenderer::kMaxVideoSlots; ++i) {
+        if (isMusicScreen(i)) return MusicUiState::Screen;
+    }
+#endif
+    return MusicUiState::None;
+}
+
+void App::applyMusicUiEvent(MusicUiEvent event) {
+    const MusicUiTransition t = planMusicUiTransition(musicUiState(), event, musicPanelPinned_);
+    // (The renderer slides the drawer whenever the open flag changes while the panel shows; the hub /
+    // the dock fade are its own gates. Screen / None leave the flag: there is no panel then.)
+    if (t.state == MusicUiState::Panel) musicPanelOpen_ = true;
+    else if (t.state == MusicUiState::Strip) musicPanelOpen_ = false;
+}
+
+int App::musicQueueTargetSlot() const {
+#ifdef PIXELVR_HAVE_MEDIA
+    if (isMusicScreen(selectedScreen_)) return selectedScreen_;
+    if (backgroundRestoreSlot_ >= 0 && !screens_[kBackgroundMusicSlot].queue.empty()) return kBackgroundMusicSlot;
+#endif
+    return -1;
+}
+
+bool App::addTracksToMusicQueue(int slot, const std::vector<std::string>& tracks, bool playNext, bool folder) {
+#ifdef PIXELVR_HAVE_MEDIA
+    if (tracks.empty()) return false;
+    if (slot == kBackgroundMusicSlot) {
+        if (backgroundRestoreSlot_ < 0 || screens_[kBackgroundMusicSlot].queue.empty()) {
+            showNotice("The music queue closed before the tracks were added", true);
+            return false;
+        }
+        // The vault never reaches the strip or the panel: its music plays on a screen only. (The notice
+        // goes when the vault locks.)
+        if (!musicBackgroundQueueAccepts(tracks)) {
+            showNotice("Vault music plays on a screen: open it from the vault", true, true);
+            return false;
+        }
+        screens_[kBackgroundMusicSlot].queue.addTracks(tracks, playNext);
+        updateMusicPanel();
+    } else {
+        if (slot < 0 || slot >= VulkanRenderer::kMaxVideoSlots || !isMusicScreen(slot)) {
+            showNotice("The music queue closed before the tracks were added", true);
+            return false;
+        }
+        screens_[slot].queue.addTracks(tracks, playNext);
+        updateMusicView(slot);
+    }
+    if (folder) showNotice(playNext ? "Added folder tracks to play next" : "Added folder tracks to queue");
+    else showNotice(playNext ? "Added track to play next" : "Added track to queue");
+    return true;
+#else
+    (void)slot;
+    (void)tracks;
+    (void)playNext;
+    (void)folder;
+    return false;
+#endif
+}
+
+App::ScreenState& App::freshBackgroundMusic() {
+#ifdef PIXELVR_HAVE_MEDIA
+    if (backgroundRestoreSlot_ >= 0) stopBackgroundMusic();  // one music at a time
+    if (panelPlaylistOpen_) {  // (a playlist still being read for the panel is superseded)
+        panelPlaylistOpen_->playlist->cancelled.store(true, std::memory_order_release);
+        panelPlaylistOpen_.reset();
+    }
+    // (Stop and Maximize leave a fresh state in the background slot: nothing of a screen is in it.)
+    ScreenState& bg = screens_[kBackgroundMusicSlot];
+    bg.musicScreen = true;
+    bg.musicNetworkPaused = false;
+    bg.musicPauseMessage.clear();
+    bg.musicKeepUserPause = false;
+    bg.skippedTracks = 0;
+    bg.skippedNote.clear();
+    bg.openQueueTries = 0;
+    bg.muted = false;
+    bg.musicLyricsTab = false;
+    bg.musicLyricsScroll = 0;
+    bg.linkedPlaylist.reset();
+    bg.queue.setRepeat(musicRepeatFromInt(settings_.musicRepeat()));
+    bg.queue.setShuffle(settings_.musicShuffle());
+    return bg;
+#else
+    return screens_[kBackgroundMusicSlot];
+#endif
+}
+
+bool App::startBackgroundQueue(int index) {
+#ifdef PIXELVR_HAVE_MEDIA
+    ScreenState& bg = screens_[kBackgroundMusicSlot];
+    // Never the vault (it would show in the strip / panel): checked once more here.
+    if (bg.queue.empty() || !musicBackgroundQueueAccepts(bg.queue.paths())) {
+        bg.queue.clear();
+        bg.musicScreen = false;
+        bg.linkedPlaylist.reset();
+        return false;
+    }
+    // Where Maximize puts it back: the first free screen (restoreBackgroundMusic picks again then).
+    int restore = 0;
+    for (int i = 0; i < VulkanRenderer::kMaxVideoSlots; ++i) {
+        if (!slotActive(i)) {
+            restore = i;
+            break;
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(screenPlaybackMutex_);
+        backgroundRestoreSlot_ = restore;
+    }
+    backgroundQueueCheckedGen_ = bg.queue.editRevision();
+    if (!playBackgroundTrack(index)) {
+        stopBackgroundMusic();
+        return false;
+    }
+    backgroundFirstOpen_ = true;
+    // The panel pops out (D1) with the saved tab and pin.
+    musicPanelTab_ = std::clamp(settings_.musicPanelTab(), 0, 2);
+    musicPanelPinned_ = settings_.musicPanelPin();
+    musicPanelSeeking_ = false;
+    musicPanelVolumeDrag_ = false;
+    applyMusicUiEvent(MusicUiEvent::OpenMusic);
+    // What a normal open does to the UI: the hub steps aside for the dock and the panel.
+    hudDismissed_ = false;
+    lastControllerActivity_ = std::chrono::steady_clock::now();
+    if (textEntry_.active) cancelKeyboard();
+    actionMenu_.visible = false;
+    smbModal_.active = false;
+    smbModal_.editingField = SmbModalState::Field::None;
+#ifdef PIXELVR_HAVE_FREETYPE
+    browser_.setOpen(false);
+#endif
+    downloadsWindow_ = false;
+    updateBackgroundMusicPolicy();
+    updateMusicDock();
+    updateMusicPanel();
+    // (A count only: no names.)
+    PIXELVR_LOG_INFO("Music: %d tracks queued in the side panel", bg.queue.size());
+    return true;
+#else
+    (void)index;
+    return false;
+#endif
+}
+
+bool App::openMusicInPanel(const std::string& path, const std::vector<std::string>& list, bool playFolder) {
+#ifdef PIXELVR_HAVE_MEDIA
+    if (path.empty() || VaultManager::isPrivatePath(path)) return false;
+    const MusicOpenQueuePlan plan = planMusicOpenQueue(path, false, -1, playFolder, list);
+    std::vector<std::string> tracks;
+    int at = 0;
+    if (plan.action == MusicOpenQueuePlan::Action::BuildFromFolder) {
+        // The audio files next to it, as the file browser lists them (as buildMusicQueue).
+        tracks = collectFolderMedia(path, FolderMediaKind::Audio, browser_);
+        const auto it = std::find(tracks.begin(), tracks.end(), path);
+        if (it == tracks.end()) tracks = {path};
+        else at = static_cast<int>(it - tracks.begin());
+    } else {
+        tracks = plan.tracks;
+        at = plan.current;
+    }
+    // (A list never holds the vault's tracks for a public file; left out all the same.)
+    if (!musicBackgroundQueueAccepts(tracks)) {
+        std::vector<std::string> kept;
+        int keptAt = 0;
+        for (int i = 0; i < static_cast<int>(tracks.size()); ++i) {
+            if (!musicBackgroundQueueAccepts({tracks[static_cast<std::size_t>(i)]})) continue;
+            if (i == at) keptAt = static_cast<int>(kept.size());
+            kept.push_back(tracks[static_cast<std::size_t>(i)]);
+        }
+        tracks = std::move(kept);
+        at = keptAt;
+    }
+    if (tracks.empty()) return false;
+    ScreenState& bg = freshBackgroundMusic();
+    bg.queue.set(tracks, std::clamp(at, 0, static_cast<int>(tracks.size()) - 1), nullptr, MusicQueue::Probe::Defer);
+    return startBackgroundQueue(bg.queue.current());
+#else
+    (void)path;
+    (void)list;
+    (void)playFolder;
+    return false;
+#endif
+}
+
+bool App::openPlaylistInPanel(const std::shared_ptr<PlaylistOpen>& playlist) {
+#ifdef PIXELVR_HAVE_MEDIA
+    if (!playlist || playlist->entries.empty()) return false;
+    ScreenState& bg = freshBackgroundMusic();
+    bg.queue.setPlaylist(playlist->entries);
+    if (playlist->canWriteBack) {
+        bg.linkedPlaylist = std::make_shared<LinkedPlaylist>(LinkedPlaylist{
+            playlist->sourcePath, std::filesystem::path(playlist->sourcePath).stem().string(),
+            playlist->sourceKey, playlist->entries, bg.queue.editRevision(), false, playlist->metadata
+        });
+    }
+    return startBackgroundQueue(0);
+#else
+    (void)playlist;
+    return false;
+#endif
+}
+
+bool App::openMusicRouted(const std::string& path) {
+#ifdef PIXELVR_HAVE_MEDIA
+    const std::string name = formatName(path);
+    int musicSlot = isMusicScreen(selectedScreen_) ? selectedScreen_ : -1;
+    for (int i = 0; i < VulkanRenderer::kMaxVideoSlots && musicSlot < 0; ++i) {
+        if (isMusicScreen(i)) musicSlot = i;
+    }
+    const MusicOpenRoute route = musicOpenRoute(isAudioFile(name), isPlaylistFile(name),
+                                                VaultManager::isPrivatePath(path), isHttpUrl(path), musicSlot);
+    switch (route.kind) {
+        case MusicOpenRoute::Kind::Normal: return false;
+        case MusicOpenRoute::Kind::Screen:
+            // Music while a music screen plays: that screen's queue is replaced, it stays on the screen.
+            loadMedia(path, route.slot);
+#ifdef PIXELVR_HAVE_FREETYPE
+            if (!lastLoadFailed_) browser_.setOpen(false);
+#endif
+            return true;
+        case MusicOpenRoute::Kind::Panel: {
+            const bool playFolder = path == pendingPlayFolderPath_;
+            const std::vector<std::string> list = playFolder ? pendingPlayFolderList_ : std::vector<std::string>{};
+            if (playFolder) clearPendingPlayFolder();
+            lastLoadFailed_ = !openMusicInPanel(path, list, playFolder);
+            if (lastLoadFailed_) showNotice("Can't play " + std::filesystem::path(name).filename().string(), true);
+            return true;
+        }
+        case MusicOpenRoute::Kind::PanelPlaylist: {
+            // Read on a worker (it may be on a share); pollPanelPlaylistOpen starts it. The hub stays
+            // until then (an HLS stream after all opens on a screen the usual way).
+            if (panelPlaylistOpen_) panelPlaylistOpen_->playlist->cancelled.store(true, std::memory_order_release);
+            auto job = std::make_shared<PanelPlaylistOpen>();
+            job->playlist = std::make_shared<PlaylistOpen>();
+            job->playlist->sourcePath = path;
+            job->path = path;
+            panelPlaylistOpen_ = job;
+            lastLoadFailed_ = false;
+            showNotice("Opening the playlist...", false, false, 4.0);
+            std::thread([job] {
+                job->hls = !readMusicPlaylist(job->path, *job->playlist);
+                job->done.store(true, std::memory_order_release);
+            }).detach();
+            return true;
+        }
+    }
+    return false;
+#else
+    (void)path;
+    return false;
+#endif
+}
+
+void App::pollPanelPlaylistOpen() {
+#ifdef PIXELVR_HAVE_MEDIA
+    if (!panelPlaylistOpen_ || !panelPlaylistOpen_->done.load(std::memory_order_acquire)) return;
+    const std::shared_ptr<PanelPlaylistOpen> job = std::move(panelPlaylistOpen_);
+    panelPlaylistOpen_.reset();
+    if (job->playlist->cancelled.load(std::memory_order_acquire)) return;
+    // The user went on to type something meanwhile (keyboard / a share form): starting the panel now
+    // would close it under their hands. The playlist is dropped with a word instead.
+    if (textEntry_.active || smbModal_.active) {
+        showNotice("The playlist was not opened (a form is open)", true);
+        return;
+    }
+    if (job->hls) {  // a stream: a screen plays it
+        playOnScreenFromBrowser(job->path);
+        return;
+    }
+    const std::string fileName = std::filesystem::path(formatName(job->path)).filename().string();
+    if (job->playlist->entries.empty()) {
+        PIXELVR_LOG_WARN("Failed to open playlist (%s): %s", log::shown(job->playlist->error).c_str(),
+                         log::shown(VaultManager::forLog(job->path)).c_str());
+        showNotice("Can't play " + fileName + ": " + job->playlist->error, true);
+        return;
+    }
+    if (!openPlaylistInPanel(job->playlist)) showNotice("Can't play " + fileName, true);
 #endif
 }
 
@@ -3506,7 +4046,14 @@ void App::updateStalls(std::chrono::steady_clock::time_point now) {
 
 void App::updateMusicView(int slot) {
 #ifdef PIXELVR_HAVE_MEDIA
-    if (slot < 0 || slot >= VulkanRenderer::kMaxVideoSlots) return;
+    // The background music's state (kBackgroundMusicSlot) fills the side panel's view (its index too).
+    static_assert(kBackgroundMusicSlot == VulkanRenderer::kMusicPanelViewSlot,
+                  "the background music's view is the side panel's");
+    if (slot < 0 || slot > kBackgroundMusicSlot) return;
+    if (slot == kBackgroundMusicSlot && backgroundRestoreSlot_ < 0) {
+        renderer_.setMusicView(slot, {});
+        return;
+    }
     ScreenState& sc = screens_[slot];
     VulkanRenderer::MusicView v;
     const bool engineReady = sc.open && !sc.opening && !sc.openAbandoned && !sc.web && !sc.picture;
@@ -4996,10 +5543,18 @@ void App::pollShareLogin() {
             const std::string label = shareLogin_.target.label;
             const bool priv = VaultManager::isPrivatePath(shareLogin_.uri);
             const std::string playAfter = shareLogin_.playAfter;
+            const bool resumeBackground = shareLogin_.resumeBackgroundMusic;
             closeShareLogin(false);
             showNotice(kept ? "Signed in to " + label : "Signed in to " + label + ", but the password could not be saved",
                        !kept, priv);
             if (!playAfter.empty()) playFromBrowser(playAfter);  // the video that asked for it
+#ifdef PIXELVR_HAVE_MEDIA
+            // The side panel's music that asked for it: its track again (the queue stays as it was).
+            if (resumeBackground && backgroundRestoreSlot_ >= 0 && screens_[kBackgroundMusicSlot].musicNetworkPaused) {
+                toggleBackgroundMusicPause();
+                browser_.setOpen(false);
+            }
+#endif
             return;
         }
         creds.dropSessionLogin(shareLogin_.target);
@@ -5884,6 +6439,14 @@ void App::playFromBrowser(const std::string& path) {
         clearPendingPlayFolder();    // (refused: no playlist is waiting for this file)
         return;
     }
+#ifdef PIXELVR_HAVE_MEDIA
+    // A playlist still being read for the side panel gives way to anything else the user opens: when
+    // its read ends it must not start the music and close the dialogs / hub of this newer open.
+    if (panelPlaylistOpen_ && panelPlaylistOpen_->path != path) {
+        panelPlaylistOpen_->playlist->cancelled.store(true, std::memory_order_release);
+        panelPlaylistOpen_.reset();
+    }
+#endif
     if (path != pendingPlayFolderPath_) {
         // A file opened on its own is not part of a "Play Folder" playlist (any screen's old one ends).
         clearPendingPlayFolder();
@@ -5894,6 +6457,14 @@ void App::playFromBrowser(const std::string& path) {
             folderPlayJob_.reset();
         }
     }
+    // Music opens as background music with the side panel popped out (stage S3, owner decision D1): no
+    // screen picker, no screen touched. (Vault music, and music while a music screen plays, go on here
+    // or onto that screen.)
+    if (openMusicRouted(path)) return;
+    playOnScreenFromBrowser(path);
+}
+
+void App::playOnScreenFromBrowser(const std::string& path) {
     // With several screens available and something already playing, ask where.
     // While a 180/360 video plays it is alone, so a new file replaces it.
     const bool immersiveMain = screens_[0].open && screens_[0].projection != 0;
@@ -7179,7 +7750,7 @@ void App::openActionMenu() {
         actionMenu_.options.push_back("Add to Playlists");
     if (musicFile || folderCard) {
         actionMenu_.options.push_back("Add to Playlist");
-        if (isMusicScreen(selectedScreen_)) {
+        if (musicQueueTargetSlot() >= 0) {  // a music screen's queue, else the side panel's
             actionMenu_.options.push_back("Play Next");
             actionMenu_.options.push_back("Add to Queue");
         }
@@ -7940,6 +8511,7 @@ int App::run() {
             lastFrameTime_ = now;
 
             pollFolderPlay();  // ("Play Folder" on a folder card: its listing came back from the worker)
+            pollPanelPlaylistOpen();  // (a playlist file opened for the music side panel was read)
             pollPlaylistOperations();
             pictureOrientationUpdate();  // (turned pictures: the vault's store, finished writes)
 #ifdef PIXELVR_HAVE_MEDIA
@@ -8745,11 +9317,46 @@ int App::run() {
             if (!hubShown && !actionMenu_.visible && !textEntry_.active && !screensUnlocked_ && movingScreen_ < 0) {
                 int ms = -1;
                 const int mh = renderer_.musicHover(ms);
-                if (isMusicScreen(ms)) {
+                // The side panel's bars follow the laser while the trigger is held (a seek lands on release).
+                if (musicPanelSeeking_ || musicPanelVolumeDrag_) {
+                    ScreenState& bgd = screens_[kBackgroundMusicSlot];
+                    const MusicPanelLayout& pl = renderer_.musicPanelLayout();
+                    const bool onPanel = renderer_.musicPanelFocused();
+                    if (in.selectHeld && backgroundRestoreSlot_ >= 0) {
+                        if (onPanel && musicPanelSeeking_) {
+                            musicPanelSeekFrac_ = musicPanelProgressAt(pl, renderer_.musicPanelPointerX());
+                        }
+                        if (onPanel && musicPanelVolumeDrag_) {
+                            bgd.volume = musicPanelVolumeAt(pl, renderer_.musicPanelPointerX());
+                            if (bgd.volume > 0.0f) bgd.muted = false;
+                        }
+                    } else {
+                        if (musicPanelSeeking_ && backgroundRestoreSlot_ >= 0 && bgd.open && !bgd.opening) {
+                            const double dur = bgd.engine.duration();
+                            if (dur > 0.0) bgd.engine.seek(std::clamp<double>(musicPanelSeekFrac_, 0.0, 1.0) * dur);
+                        }
+                        musicPanelSeeking_ = false;
+                        musicPanelVolumeDrag_ = false;
+                    }
+                }
+                // The music side panel (stage S2): the background music's queue / lyrics, its own controls.
+                const bool panelHere = ms == VulkanRenderer::kMusicPanelViewSlot && backgroundRestoreSlot_ >= 0 &&
+                                       !screens_[kBackgroundMusicSlot].queue.empty() && renderer_.musicPanelShown();
+                if (panelHere && in.select && handleMusicPanelClick(mh, in)) {
+                    in.select = false;
+                    in.togglePlay = false;
+                }
+                if (isMusicScreen(ms) || panelHere) {
                     ScreenState& sc = screens_[ms];
                     using VR = VulkanRenderer;
                     int editRow = -1, editAction = -1;
-                    if (in.select && (mh == VR::kMusicTabQueue || mh == VR::kMusicTabLyrics)) {
+                    // Set when the panel's queue was emptied: stopBackgroundMusic() retired the
+                    // ScreenState `sc` refers to, so nothing below may touch it this frame.
+                    bool panelMusicStopped = false;
+                    if (panelHere && in.select && mh == kMusicHitPanelBody) {
+                        in.select = false;  // (the bare panel: nothing behind it gets the click)
+                        in.togglePlay = false;
+                    } else if (in.select && (mh == VR::kMusicTabQueue || mh == VR::kMusicTabLyrics)) {
                         // MU1 stage 6 (decision 4): the Queue / Lyrics tabs in the panel header.
                         if (ms != selectedScreen_) selectScreen(ms);
                         sc.musicLyricsTab = (mh == VR::kMusicTabLyrics);
@@ -8759,7 +9366,7 @@ int App::run() {
                         in.select = false;
                         in.togglePlay = false;
                     } else if (in.select && (mh == VR::kMusicSavePlaylist || mh == VR::kMusicSaveNewPlaylist)) {
-                        if (ms != selectedScreen_) selectScreen(ms);
+                        if (!panelHere && ms != selectedScreen_) selectScreen(ms);
                         if (mh == VR::kMusicSavePlaylist) {
                             saveLinkedPlaylist(ms, sc.linkedPlaylist);
                         } else {
@@ -8768,14 +9375,21 @@ int App::run() {
                         in.select = false;
                         in.togglePlay = false;
                     } else if (in.select && decodeMusicQueueEditHit(mh, editRow, editAction)) {
-                        if (ms != selectedScreen_) selectScreen(ms);
+                        if (!panelHere && ms != selectedScreen_) selectScreen(ms);
                         if (editAction == 0 || editAction == 1) {
                             const bool moved = sc.queue.moveTrack(editRow, editAction == 0 ? -1 : 1);
                             if (!moved) showNotice("That queue row cannot move further", true);
                         } else {
                             const bool removedCurrent = editRow == sc.queue.current();
                             if (sc.queue.removeTrack(editRow)) {
-                                if (removedCurrent) {
+                                if (removedCurrent && panelHere) {
+                                    if (sc.queue.empty()) {
+                                        stopBackgroundMusic();
+                                        panelMusicStopped = true;
+                                    } else {
+                                        playBackgroundTrack(sc.queue.current());
+                                    }
+                                } else if (removedCurrent) {
                                     if (sc.queue.empty()) closeMedia(ms);
                                     else playQueueTrack(ms, sc.queue.current());
                                 }
@@ -8786,9 +9400,17 @@ int App::run() {
                         in.select = false;
                         in.togglePlay = false;
                     } else if (in.select && mh >= 0 && mh < VR::kMusicList) {
-                        if (ms != selectedScreen_) selectScreen(ms);
-                        playQueueTrack(ms, mh);  // a queue row
+                        if (panelHere) {
+                            playBackgroundTrack(mh);  // a row of the side panel's queue
+                        } else {
+                            if (ms != selectedScreen_) selectScreen(ms);
+                            playQueueTrack(ms, mh);  // a queue row
+                        }
                         xr_.triggerHaptic(renderer_.pointerHand() == 0 ? 0 : 1, 0.015f, 0.0f, 0.4f);
+                        in.select = false;
+                        in.togglePlay = false;
+                    }
+                    if (panelHere && in.select) {  // (the rest of the panel: nothing behind it gets the click)
                         in.select = false;
                         in.togglePlay = false;
                     }
@@ -8796,7 +9418,8 @@ int App::run() {
                     if (in.previousHeld || in.nextHeld || panShiftLatched_) {
                         musicScrollAccum_ = 0.0f;
                     }
-                    if (musicQueueScrollTakesStick(hoveringQueue, in.thumbstickY, in.previousHeld,
+                    if (!panelMusicStopped &&
+                        musicQueueScrollTakesStick(hoveringQueue, in.thumbstickY, in.previousHeld,
                                                    in.nextHeld, panShiftLatched_)) {
                         musicScrollAccum_ += in.thumbstickY * dt * 9.0f;  // rows per second at full tilt
                         const int steps = static_cast<int>(musicScrollAccum_);
@@ -9073,7 +9696,16 @@ int App::run() {
                 if (!sc.picture && sc.engine.audioOnly() && !sc.queue.empty()) updateGapless(slot);
             }
             updateBackgroundMusicPolicy();
+            updateMusicPanel();
             if (backgroundRestoreSlot_ >= 0) {
+                {
+                    // The background music's volume / mute (set from the music-only dock).
+                    ScreenState& bgv = screens_[kBackgroundMusicSlot];
+                    if (bgv.open && !bgv.opening) {
+                        bgv.engine.setMuted(bgv.muted);
+                        bgv.engine.setVolume(bgv.volume);
+                    }
+                }
                 updateGapless(kBackgroundMusicSlot);
             }
             for (int slot = 0; slot < VulkanRenderer::kMaxVideoSlots; ++slot) {
@@ -9108,7 +9740,7 @@ int App::run() {
                     }
                 }
             }
-            renderer_.setVolumeDisplay(cur().volume, cur().muted);
+            renderer_.setVolumeDisplay(dockState().volume, dockState().muted);
             renderer_.setAudioFollow(settings_.audioFollow());
 #endif
             renderer_.setMultiScreen(multiScreenEnabled() && openScreenCount() > 0, selectedScreen_);
@@ -9456,7 +10088,7 @@ int App::run() {
                 if (browser_.poll(donePath) == Browser::Result::Play &&
                     !donePath.empty()) {
 #ifdef PIXELVR_HAVE_MEDIA
-                    loadMedia(donePath);
+                    if (!openMusicRouted(donePath)) loadMedia(donePath);  // (music: the side panel)
 #endif
                     browser_.setOpen(false);
                 }
@@ -10127,7 +10759,8 @@ int App::run() {
                 if (!target && renderer_.settingsHeaderButtonHovered()) target = 11900;
                 if (!target && curSettingsHov >= 0) target = id(12, renderer_.settingsSegmentHovered());
                 if (!target) target = id(19, renderer_.colorPickerZone());
-                if (!target && musicSlot >= 0 && music >= 0 && music != VulkanRenderer::kMusicList) {
+                if (!target && musicSlot >= 0 && music >= 0 && music != VulkanRenderer::kMusicList &&
+                    music != kMusicHitPanelBody) {
                     target = id(13 + musicSlot, music);
                 }
 #ifdef PIXELVR_ENABLE_DEPTH3D
@@ -10430,16 +11063,13 @@ int App::run() {
                                             const auto purpose = opt == "Add to Playlist" ? FolderPlayJob::Purpose::AddToPlaylist
                                                                : opt == "Play Next" ? FolderPlayJob::Purpose::PlayNext
                                                                                     : FolderPlayJob::Purpose::AddToQueue;
-                                            const int targetSlot = isMusicScreen(selectedScreen_) ? selectedScreen_ : -1;
-                                            playFolderCard(fe->path, purpose, targetSlot);
+                                            playFolderCard(fe->path, purpose, musicQueueTargetSlot());
                                         } else if (isAudioFile(fe->label)) {
                                             if (opt == "Add to Playlist") {
                                                 openPlaylistPicker({fe->path});
-                                            } else if (isMusicScreen(selectedScreen_)) {
-                                                ScreenState& music = screens_[selectedScreen_];
-                                                music.queue.addTracks({fe->path}, opt == "Play Next");
-                                                updateMusicView(selectedScreen_);
-                                                showNotice(opt == "Play Next" ? "Added track to play next" : "Added track to queue");
+                                            } else if (const int qs = musicQueueTargetSlot(); qs >= 0) {
+                                                // (The side panel's queue refuses vault tracks.)
+                                                addTracksToMusicQueue(qs, {fe->path}, opt == "Play Next", false);
                                             }
                                         }
                                     } else if (pickMenu && (opt == "Move here" || opt == "Copy here" || opt == "Use this folder")) {
@@ -11482,14 +12112,22 @@ int App::run() {
             }
             const int miniButton = renderer_.pointerButton();
             if (in.select && backgroundRestoreSlot_ >= 0 &&
-                miniButton >= VulkanRenderer::kMiniPlayerPrevious && miniButton <= VulkanRenderer::kMiniPlayerClose) {
-                if (miniButton == VulkanRenderer::kMiniPlayerRestore) {
+                miniButton >= VulkanRenderer::kMiniPlayerPrevious && miniButton <= VulkanRenderer::kMusicStripArrow) {
+                if (miniButton == VulkanRenderer::kMusicStripArrow) {
+                    // The dock strip's arrow tab / cover / title: pops the music side panel out or back in.
+                    applyMusicUiEvent(MusicUiEvent::ArrowTab);
+                    updateMusicPanel();
+                } else if (miniButton == VulkanRenderer::kMiniPlayerRestore) {
+                    // From the hub's mini-player (stage S3): the hub steps aside and the side panel pops
+                    // out next to the dock (B); its Maximize puts the music on a screen.
+                    musicPanelOpen_ = true;
+                    hudDismissed_ = false;
+                    lastControllerActivity_ = std::chrono::steady_clock::now();
+                    downloadsWindow_ = false;
 #ifdef PIXELVR_HAVE_FREETYPE
-                    // From the hub's mini-player: the hub steps aside for the music view it brought back.
-                    if (restoreBackgroundMusic() && browser_.isOpen()) browser_.setOpen(false);
-#else
-                    restoreBackgroundMusic();
+                    if (browser_.isOpen()) browser_.setOpen(false);
 #endif
+                    updateMusicPanel();
                 } else if (miniButton == VulkanRenderer::kMiniPlayerClose) {
                     stopBackgroundMusic();
                 } else if (miniButton == VulkanRenderer::kMiniPlayerPlayPause) {
@@ -11510,7 +12148,9 @@ int App::run() {
                 if (in.select && btn >= 0) {
                     PIXELVR_LOG_INFO("control bar click: button=%d", btn);
                     const auto cb = static_cast<VulkanRenderer::CtrlButton>(btn);
-                    if (cb == VulkanRenderer::CtrlButton::Stop) {
+                    if (musicOnlyDockClick(cb)) {
+                        // The music-only dock: its transport is the background music's.
+                    } else if (cb == VulkanRenderer::CtrlButton::Stop) {
 #ifdef PIXELVR_HAVE_MEDIA
                         if (!returnFromPlex(selectedScreen_)) closeMedia();
 #endif
@@ -11785,17 +12425,19 @@ int App::run() {
                     if (lv < 0.0f) {
                         volumeDragging_ = false;
                     } else {
-                        cur().volume = lv;
-                        if (lv > 0.0f) cur().muted = false;
+                        dockState().volume = lv;
+                        if (lv > 0.0f) dockState().muted = false;
                         interacted = true;
                     }
                 }
-                // Pointing at the VOLUME pill, the stick sets this screen's volume.
+                // Pointing at the VOLUME pill, the stick sets this screen's volume (the background
+                // music's in a music-only dock).
                 if (hudShown &&
                     renderer_.pointerButton() == static_cast<int>(VulkanRenderer::CtrlButton::Volume) &&
                     std::fabs(in.thumbstickX) > 0.15f && dt > 0.0f) {
-                    cur().volume = std::clamp(cur().volume + in.thumbstickX * dt * 0.6f, 0.0f, 1.0f);
-                    if (cur().volume > 0.0f) cur().muted = false;
+                    ScreenState& vs = dockState();
+                    vs.volume = std::clamp(vs.volume + in.thumbstickX * dt * 0.6f, 0.0f, 1.0f);
+                    if (vs.volume > 0.0f) vs.muted = false;
                     // The stick is taken: no screen push, scrubbing or seeking meanwhile.
                     in.thumbstickY = 0.0f;
                     in.thumbstickX = in.thumbstickLX = in.thumbstickRX = 0.0f;
@@ -11891,6 +12533,9 @@ int App::run() {
 #ifdef PIXELVR_HAVE_MEDIA
                 if (in.togglePlay && (cur().open || cur().musicNetworkPaused)) {
                     curTogglePause();
+                    interacted = true;
+                } else if (in.togglePlay && musicOnlyDock()) {
+                    toggleBackgroundMusicPause();  // (the music-only dock's Play)
                     interacted = true;
                 }
                 // D-pad: Up / Down = volume of the selected screen, Left / Right =
@@ -12039,6 +12684,22 @@ int App::run() {
                         }
                         scrubClipSlot_ = -1;
                     }
+                } else if (musicOnlyDock()) {
+                    // The music-only dock's timeline is the background music's: a laser drag, one seek on
+                    // release (as on a screen).
+                    ScreenState& bgs = screens_[kBackgroundMusicSlot];
+                    const double bgDur = bgs.open && !bgs.opening && !bgs.musicNetworkPaused ? bgs.engine.duration() : 0.0;
+                    const bool timelineDrag = !wasHudDismissed && renderer_.pointerOnTimeline() && in.selectHeld;
+                    if (timelineDrag && bgDur > 0.0) {
+                        scrubTarget_ = renderer_.pointerScrub() * bgDur;
+                        scrubbing_ = true;
+                        scrubClipSlot_ = -1;
+                        interacted = true;
+                    } else if (scrubbing_) {
+                        if (bgDur > 0.0) bgs.engine.seek(std::clamp(scrubTarget_, 0.0, bgDur));
+                        scrubbing_ = false;
+                    }
+                    pluginScrubbing_ = false;
                 } else if (scrubbing_) {
                     // The clip under a drag went away (it ended, failed, or the slide changed): no seek.
                     scrubbing_ = false;
@@ -12048,14 +12709,26 @@ int App::run() {
                 if (interacted) {
                     lastControllerActivity_ = nowT;
                 }
-                const bool paused = (cur().open && curPaused()) || cur().opening || cur().musicNetworkPaused;
+                // The music-only dock (background music, no screen): its transport is the music's.
+                ScreenState* bgDock = musicOnlyDock() ? &screens_[kBackgroundMusicSlot] : nullptr;
+                const bool paused = bgDock ? (!bgDock->open || bgDock->opening || bgDock->musicNetworkPaused ||
+                                              bgDock->engine.paused())
+                                           : (cur().open && curPaused()) || cur().opening || cur().musicNetworkPaused;
                 const bool controlsUp =
-                    slotActive(selectedScreen_) && !hudDismissed_ &&
+                    (slotActive(selectedScreen_) || bgDock != nullptr) && !hudDismissed_ &&
                     (paused || (controllersEngaged && (in.controllers[0].active ||
                                                        in.controllers[1].active)));
                 float progress = 0.0f;
                 double elapsed = 0.0, total = 0.0;
-                if (cur().open && curDuration() > 0.0) {
+                if (bgDock) {
+                    const double d = bgDock->open && !bgDock->opening && !bgDock->musicNetworkPaused
+                                         ? bgDock->engine.duration() : 0.0;
+                    if (d > 0.0) {
+                        total = d;
+                        elapsed = scrubbing_ ? scrubTarget_ : bgDock->engine.position();
+                        progress = static_cast<float>(std::clamp(elapsed / total, 0.0, 1.0));
+                    }
+                } else if (cur().open && curDuration() > 0.0) {
                     // Livestreams: the rewind window, live edge on the right.
                     const double start = curTimelineStart();
                     total = std::max(curDuration() - start, 0.001);
@@ -12203,9 +12876,9 @@ int App::run() {
                     fActive = false;
                     fDepth3d = false;
                 }
-                if (isMusicScreen(selectedScreen_)) {  // music dock supplies its own Minimize pill
-                    const MusicDockInfo md =
-                        describeMusicDock(true, cur().queue.shuffle(), cur().queue.repeat());
+                if (bgDock || isMusicScreen(selectedScreen_)) {  // music dock supplies its own Minimize pill
+                    const MusicQueue& dq = bgDock ? bgDock->queue : cur().queue;
+                    const MusicDockInfo md = describeMusicDock(true, dq.shuffle(), dq.repeat());
                     fLabel = md.shuffleLabel;
                     fTip = "";
                     fActive = false;
