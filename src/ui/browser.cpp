@@ -870,6 +870,12 @@ void Browser::scanSmbInto(const std::string& uri, ScanResult& out) {
             const std::string child = "smb://" + sv.address;
             if (!seen.insert(child).second) continue;
             dirs.push_back({sv.instance + "  (" + sv.address + ")", child, true, false, false, false});
+            dirs.back().serverAliases = {sv.instance};
+            if (!sv.host.empty()) {
+                dirs.back().serverAliases.push_back(sv.host);
+                const std::size_t dot = sv.host.find('.');
+                if (dot != std::string::npos && dot > 0) dirs.back().serverAliases.push_back(sv.host.substr(0, dot));
+            }
             ++byMdns;
         }
         // (Not popen: its shell would inherit every descriptor of ours, a playing video's decoder too.)
@@ -899,6 +905,12 @@ void Browser::scanSmbInto(const std::string& uri, ScanResult& out) {
                 const std::string label = (f[3].empty() ? f[7] : f[3]);
                 dirs.push_back({label + "  (" + f[7] + ")", child, true, false,
                                 false, false});
+                dirs.back().serverAliases = {label};
+                if (f.size() > 6 && !f[6].empty()) {
+                    dirs.back().serverAliases.push_back(f[6]);
+                    const std::size_t dot = f[6].find('.');
+                    if (dot != std::string::npos && dot > 0) dirs.back().serverAliases.push_back(f[6].substr(0, dot));
+                }
                 ++byAvahi;
             }
         }
@@ -3296,7 +3308,14 @@ Browser::Result Browser::poll(std::string& playPath) {
                 auto& es = scanResult_.entries;
                 es.erase(std::remove_if(es.begin(), es.end(),
                                         [](const Entry& e) {
-                                            return isRemotePath(e.path) && SmbCredentialsManager::isVaultShareUri(e.path);
+                                            if (!isRemotePath(e.path)) return false;
+                                            if (SmbCredentialsManager::isVaultShareUri(e.path)) return true;
+                                            // The bare row of a server holding a vault share (by address or any name).
+                                            if (SmbCredentialsManager::isVaultServerUri(e.path)) return true;
+                                            for (const std::string& n : e.serverAliases) {
+                                                if (SmbCredentialsManager::isVaultServerUri("smb://" + n)) return true;
+                                            }
+                                            return false;
                                         }),
                          es.end());
             }

@@ -692,6 +692,16 @@ bool SmbCredentialsManager::isVaultShareUri(const std::string& uri) {
     return std::any_of(p.list.begin(), p.list.end(), [&](const VaultScope& v) { return addressIn(a, v); });
 }
 
+bool SmbCredentialsManager::isVaultServerUri(const std::string& uri) {
+    PrivateScopes& p = privateScopes();
+    if (!p.any.load() || uri.find("://") == std::string::npos) return false;
+    Address a;
+    if (!parseAddress(uri, a) || a.protocol != "smb" || !a.share.empty()) return false;
+    std::lock_guard<std::mutex> g(p.mu);
+    return std::any_of(p.list.begin(), p.list.end(),
+                       [&](const VaultScope& v) { return v.protocol == "smb" && sameName(a.host, v.host); });
+}
+
 std::string SmbCredentialsManager::redactForLog(std::string_view text) {
     std::string s(text);
     if (!privateScopes().any.load()) return s;

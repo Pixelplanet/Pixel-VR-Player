@@ -4623,12 +4623,23 @@ bool MediaEngine::open(const std::string& path, bool startPaused) {
         // single NV12 frame; playback runs on the audio clock.
         impl_->audioOnly = true;
         VideoFrame& card = impl_->card;
+        // Owner 2026-12-20: on a share, the folder cover and the sidecar .lrc load right here, just
+        // before the track starts (a short delay is fine). Nothing plays on this engine yet and its own
+        // stream is idle; only when no OTHER network stream is open (an SMB connect would make that
+        // stream's reads wait for the SMB lock), and bounded to ~2.5 s (checked between steps). What is
+        // still missing then goes to the late-extras worker as before. Never for private / vault paths.
+        const bool shareNow = isRemotePath(path) && !mediaPathPrivate(path) && netplay::openStreams() <= 1;
+        Impl* const im = impl_.get();
+        const auto extrasDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2500);
+        const std::function<bool()> extrasCancelled = [im, extrasDeadline] {
+            return im->openAborted.load(std::memory_order_acquire) ||
+                   std::chrono::steady_clock::now() > extrasDeadline;
+        };
         const bool hasCover = buildAudioCard(impl_->format, card, impl_->tags, path,
-                                             /*allowRemoteFallback=*/false);
+                                             /*allowRemoteFallback=*/shareNow, extrasCancelled);
         impl_->cardHasCover = hasCover;
-        // MU1 stage 6: lyrics of the opened track (embedded tags, a local sidecar .lrc). A share
-        // sidecar and a share folder cover are fetched late, once the network is idle.
-        LyricsData trackLyrics = loadTrackLyrics(impl_->format, path, /*remoteAllowed=*/false);
+        // MU1 stage 6: lyrics of the opened track (embedded tags, a sidecar .lrc; on a share see above).
+        LyricsData trackLyrics = loadTrackLyrics(impl_->format, path, /*remoteAllowed=*/shareNow, extrasCancelled);
         const bool hasLyrics = trackLyrics.available;
         {
             std::lock_guard<std::mutex> lock(impl_->mutex);
