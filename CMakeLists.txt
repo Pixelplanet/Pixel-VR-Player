@@ -256,6 +256,7 @@ if(PIXELVR_ENABLE_MEDIA)
                                         src/media/frame_step.cpp
                                         src/media/cover_art.cpp src/media/stereo_detect.cpp src/media/letterbox.cpp
                                         src/media/subtitle_sources.cpp
+                                        src/media/folder_scan.cpp src/media/folder_cover.cpp src/media/lyrics.cpp
                                         src/app/music_queue.cpp src/app/playlist_store.cpp)
     target_link_libraries(pixelvr_core PUBLIC PkgConfig::FFMPEG)
     target_compile_definitions(pixelvr_core PUBLIC PIXELVR_HAVE_MEDIA=1)

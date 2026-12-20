@@ -316,6 +316,7 @@ public:
         std::string title;
         std::string artist;
         std::string album;
+        std::string formatLine;  // MU1 stage 6: "FLAC · 24-bit / 96 kHz · Stereo" (empty: hidden)
         std::string playlistName;
         bool playlistEdited = false;
         std::string queueInfo;  // e.g. "12 tracks  ·  48 min"
@@ -329,6 +330,17 @@ public:
         int first = 0;   // queue index of rows[0]
         int count = 0;   // whole queue
         bool paused = false;
+        // MU1 stage 6 (decision 4): the Lyrics tab in the queue panel.
+        bool lyricsTab = false;
+        bool lyricsAvailable = false;
+        bool lyricsSynced = false;
+        std::vector<std::string> lyricRows;  // the visible window of lines
+        int lyricFirst = 0;                  // absolute line index of lyricRows[0]
+        int lyricCount = 0;                  // all lines
+        int lyricActive = -1;                // absolute index of the line sounding now
+        int lyricFocus = -1;                 // synced: absolute line held at the panel centre
+                                             // (the sounding line plus the manual scroll offset)
+        uint64_t lyricSerial = 0;            // bumped when the window above changes (wrap cache key)
     };
     static constexpr int kMusicRows = kMusicMaxQueueRows;
     // musicHover() ids besides queue indices (0..count-1).
@@ -336,7 +348,9 @@ public:
         kMusicNone = kMusicHitNone,
         kMusicList = kMusicHitList,
         kMusicSavePlaylist = pixelvr::kMusicHitSavePlaylist,
-        kMusicSaveNewPlaylist = pixelvr::kMusicHitSaveNewPlaylist
+        kMusicSaveNewPlaylist = pixelvr::kMusicHitSaveNewPlaylist,
+        kMusicTabQueue = pixelvr::kMusicHitTabQueue,
+        kMusicTabLyrics = pixelvr::kMusicHitTabLyrics
     };
     void setMusicView(int slot, const MusicView& view) {
         if (slot >= 0 && slot < kMaxVideoSlots) {
@@ -1801,6 +1815,16 @@ private:
     MusicView musicViews_[kMaxVideoSlots];
     MusicViewLayout musicLayouts_[kMaxVideoSlots];
     MusicViewAdaptiveState musicAdaptive_[kMaxVideoSlots];
+    // MU1 stage 6: the word-wrapped lyric lines, cached per slot keyed by (serial, width, scale)
+    // so the wrap (a binary search with a substring per step) runs only when the window or the
+    // layout changes, not per eye per frame.
+    struct LyricWrapCache {
+        uint64_t serial = 0;
+        float maxW = 0.0f;
+        float scale = 0.0f;
+        std::vector<std::pair<int, std::string>> lines;  // (absolute line, wrapped text)
+    };
+    LyricWrapCache lyricWrapCache_[kMaxVideoSlots];
     float headPos_[3] = {0.0f, 0.0f, 0.0f};
     bool headPosValid_ = false;
     int musicHoverSlot_ = -1;

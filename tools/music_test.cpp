@@ -14,6 +14,9 @@
 #include "app/music_queue.hpp"
 #include "app/playlist_store.hpp"
 #include "media/cover_art.hpp"
+#include "media/folder_cover.hpp"
+#include "media/folder_scan.hpp"
+#include "media/lyrics.hpp"
 #include "media/media_engine.hpp"
 #include "util/logging.hpp"
 #include "net/remote_fs.hpp"
@@ -21,6 +24,13 @@
 #include "ui/button_labels.hpp"
 #include "ui/settings_menu.hpp"
 #include "util/media_files.hpp"
+
+#ifdef PIXELVR_HAVE_MEDIA
+extern "C" {
+#include <libavcodec/avcodec.h>
+#include <libavformat/avformat.h>
+}
+#endif
 
 #include <algorithm>
 #include <arpa/inet.h>
@@ -39,6 +49,7 @@
 #include <poll.h>
 #include <string>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -317,6 +328,23 @@ static void testQueueOrderAndProbing() {
               musicRemoteProbeShouldWait("sftp://nas/a/1.mp3", true, 1) &&
               musicRemoteProbeShouldWait("dav://nas/a/1.mp3", true, 1),
           "musicRemoteProbeShouldWait yields all share protocols when busy");
+
+    // netplay::backgroundShareLookupShouldWait (the late folder-cover / sidecar-.lrc lookup):
+    // busy yields everywhere; on smb:// only streams that are not the lookup's own track count.
+    using netplay::backgroundShareLookupShouldWait;
+    check(!backgroundShareLookupShouldWait("smb://nas/a/1.mp3", false, 1, 1) &&
+              !backgroundShareLookupShouldWait("sftp://nas/a/1.mp3", false, 1, 1),
+          "late lookup: the track's own stream does not block its own extras");
+    check(backgroundShareLookupShouldWait("smb://nas/a/1.mp3", false, 2, 1) &&
+              backgroundShareLookupShouldWait("smb://nas/a/1.mp3", false, 1, 0),
+          "late lookup: another stream (or none of its own) still yields on smb://");
+    check(!backgroundShareLookupShouldWait("sftp://nas/a/1.mp3", false, 5, 1) &&
+              !backgroundShareLookupShouldWait("dav://nas/a/1.mp3", false, 5, 1),
+          "late lookup: open streams alone never yield on sftp/dav");
+    check(backgroundShareLookupShouldWait("smb://nas/a/1.mp3", true, 1, 1) &&
+              backgroundShareLookupShouldWait("sftp://nas/a/1.mp3", true, 0, 0) &&
+              backgroundShareLookupShouldWait("dav://nas/a/1.mp3", true, 0, 0),
+          "late lookup: busy yields every protocol");
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2498,6 +2526,508 @@ static void testGaplessSplice() {
 }
 #endif
 
+// ---------------------------------------------------------------------------------------------
+// Stage 6: now playing — format line, folder cover fallback, lyrics
+// ---------------------------------------------------------------------------------------------
+
+static void testFormatLine() {
+    std::printf("== Stage 6: the now-playing format line\n");
+    const std::string dot = " \xB7 ";
+    AudioStreamFormat f;
+    f.codec = "FLAC";
+    f.lossless = true;
+    f.sampleRate = 96000;
+    f.channels = 2;
+    f.bitsPerSample = 24;
+    check(formatAudioStreamLine(f) == "FLAC" + dot + "24-bit / 96 kHz" + dot + "Stereo",
+          "format line: FLAC · 24-bit / 96 kHz · Stereo");
+    f = AudioStreamFormat{};
+    f.codec = "MP3";
+    f.bitRate = 320000;
+    f.channels = 2;
+    check(formatAudioStreamLine(f) == "MP3" + dot + "320 kbps" + dot + "Stereo",
+          "format line: MP3 · 320 kbps · Stereo");
+    f = AudioStreamFormat{};
+    f.codec = "AAC";
+    f.sampleRate = 44100;
+    f.channels = 2;
+    check(formatAudioStreamLine(f) == "AAC" + dot + "44.1 kHz" + dot + "Stereo",
+          "format line: lossy without a bitrate falls back to the sample rate");
+    f = AudioStreamFormat{};
+    f.codec = "FLAC";
+    f.lossless = true;
+    f.sampleRate = 44100;
+    f.channels = 1;
+    check(formatAudioStreamLine(f) == "FLAC" + dot + "44.1 kHz" + dot + "Mono",
+          "format line: lossless without a bit depth, mono");
+    f = AudioStreamFormat{};
+    f.codec = "Opus";
+    f.channels = 6;
+    check(formatAudioStreamLine(f) == "Opus" + dot + "5.1", "format line: 5.1 channels, codec only otherwise");
+    f = AudioStreamFormat{};
+    f.codec = "X";
+    f.sampleRate = 22050;
+    check(formatAudioStreamLine(f) == "X" + dot + "22.05 kHz", "format line: 22.05 kHz keeps two decimals");
+    f = AudioStreamFormat{};
+    f.sampleRate = 48000;
+    check(formatAudioStreamLine(f) == "48 kHz", "format line: 48 kHz without decimals");
+    check(formatAudioStreamLine(AudioStreamFormat{}).empty(), "format line: empty when nothing is known");
+
+#ifdef PIXELVR_HAVE_MEDIA
+    // From real codec parameters.
+    AVCodecParameters* par = avcodec_parameters_alloc();
+    par->codec_type = AVMEDIA_TYPE_AUDIO;
+    par->codec_id = AV_CODEC_ID_FLAC;
+    par->sample_rate = 96000;
+    av_channel_layout_default(&par->ch_layout, 2);
+    par->bits_per_raw_sample = 24;
+    const AudioStreamFormat fromPar = audioStreamFormatFromCodecpar(par);
+    check(fromPar.codec == "FLAC" && fromPar.lossless && fromPar.sampleRate == 96000 && fromPar.channels == 2 &&
+              fromPar.bitsPerSample == 24,
+          "audioStreamFormatFromCodecpar reads a FLAC stream");
+    check(formatAudioStreamLine(fromPar) == "FLAC" + dot + "24-bit / 96 kHz" + dot + "Stereo",
+          "format line from codecpar: FLAC · 24-bit / 96 kHz · Stereo");
+    par->codec_id = AV_CODEC_ID_MP3;
+    par->bits_per_raw_sample = 0;
+    par->bit_rate = 320000;
+    par->sample_rate = 44100;
+    const std::string mp3Line = formatAudioStreamLine(audioStreamFormatFromCodecpar(par));
+    check(mp3Line == "MP3" + dot + "320 kbps" + dot + "Stereo",
+          "format line from codecpar: MP3 · 320 kbps · Stereo (no sample rate for lossy)");
+    avcodec_parameters_free(&par);
+#endif
+}
+
+static void testFolderCover() {
+    std::printf("== Stage 6: folder cover fallback\n");
+    const std::string dir = g_dir + "/cover";
+    fs::create_directories(dir);
+    // Private / vault / http paths are refused outright.
+    check(mediaPathPrivate(g_dir + "/cover/track.pvrv"), "mediaPathPrivate refuses .pvrv paths");
+    check(mediaPathPrivate("https://example.com/t.mp3"), "mediaPathPrivate refuses http(s)");
+    check(!mediaPathPrivate(dir + "/track.flac"), "mediaPathPrivate accepts a local track");
+    check(folderCoverPath(g_dir + "/cover/track.pvrv").empty(), "folder cover: vault path refused");
+    check(folderOfPath("/a/b/t.mp3") == "/a/b" && folderOfPath("/t.mp3") == "/" &&
+              folderOfPath("smb://host/share/a/t.mp3") == "smb://host/share/a" &&
+              folderOfPath("smb://host/t.mp3") == "smb://host",
+          "folderOfPath: local, root and share URIs");
+
+    if (!haveTool("ffmpeg")) {
+        skip("ffmpeg CLI not available: skipping generated cover image checks");
+        return;
+    }
+    // A track and a cover image (uppercase name: matched case-insensitively).
+    const std::string track = dir + "/track.flac";
+    if (!runCmd("ffmpeg -v error -y -f lavfi -i \"sine=frequency=440:duration=2\" -c:a flac \"" + track + "\"")) {
+        skip("ffmpeg failed to encode the cover test track");
+        return;
+    }
+    const std::string cover = dir + "/Cover.JPG";
+    runCmd("ffmpeg -v error -y -f lavfi -i \"color=c=red:s=64x64\" -frames:v 1 \"" + cover + "\"");
+    check(fs::exists(cover), "cover fixture image written");
+    check(folderCoverPath(track) == cover, "folder cover found case-insensitively (Cover.JPG)");
+
+    // Candidate priority: folder.jpg wins over album.jpg.
+    const std::string dir2 = g_dir + "/cover2";
+    fs::create_directories(dir2);
+    fs::copy_file(track, dir2 + "/track.flac");
+    runCmd("ffmpeg -v error -y -f lavfi -i \"color=c=blue:s=64x64\" -frames:v 1 \"" + dir2 + "/album.jpg\"");
+    runCmd("ffmpeg -v error -y -f lavfi -i \"color=c=green:s=64x64\" -frames:v 1 \"" + dir2 + "/folder.jpg\"");
+    check(folderCoverPath(dir2 + "/track.flac") == dir2 + "/folder.jpg",
+          "folder cover: candidate priority (folder.jpg before album.jpg)");
+
+    // A missing cover is looked up once per folder per session (negative cache).
+    const std::string dir3 = g_dir + "/cover3";
+    fs::create_directories(dir3);
+    fs::copy_file(track, dir3 + "/track.flac");
+    clearFolderCoverCache();
+    check(folderCoverPath(dir3 + "/track.flac").empty(), "folder cover: none in an empty folder");
+    runCmd("ffmpeg -v error -y -f lavfi -i \"color=c=red:s=64x64\" -frames:v 1 \"" + dir3 + "/cover.jpg\"");
+    check(folderCoverPath(dir3 + "/track.flac").empty(),
+          "folder cover: a missing file is not re-looked-up every track (session cache)");
+    clearFolderCoverCache();
+    check(folderCoverPath(dir3 + "/track.flac") == dir3 + "/cover.jpg",
+          "folder cover: found again after the cache is cleared");
+
+    // The image decodes off the frame thread.
+    std::vector<uint8_t> rgba;
+    int w = 0, h = 0;
+    check(decodeImageFile(cover, rgba, w, h) && !rgba.empty() && w > 0 && h > 0 &&
+              rgba.size() == static_cast<size_t>(w) * h * 4,
+          "decodeImageFile decodes a folder cover to RGBA");
+
+#ifdef PIXELVR_HAVE_PULSE
+    // The opened track's card uses the folder cover (and differs from the placeholder).
+    auto cardOf = [&](const std::string& path) {
+        MediaEngine e;
+        e.setAudioSinkForTest([](const int16_t*, size_t) {});
+        if (!e.open(path)) return std::vector<uint8_t>();
+        VideoFrame frame;
+        std::vector<uint8_t> bytes;
+        if (e.latestFrame(frame)) {
+            bytes = frame.y;
+            bytes.insert(bytes.end(), frame.uv.begin(), frame.uv.end());
+        }
+        e.close();
+        return bytes;
+    };
+    const std::string dir4 = g_dir + "/cover4";
+    fs::create_directories(dir4);
+    fs::copy_file(track, dir4 + "/track.flac");  // no cover in this folder
+    const std::vector<uint8_t> withCover = cardOf(track);
+    const std::vector<uint8_t> withoutCover = cardOf(dir4 + "/track.flac");
+    check(!withCover.empty() && !withoutCover.empty(), "stage 6: audio cards open headless");
+    check(withCover != withoutCover, "stage 6: the folder cover changes the now-playing card");
+#endif
+}
+
+static void testLrcParser() {
+    std::printf("== Stage 6: LRC parser and lyric following\n");
+    LyricsData d = parseLrc("[00:01.00]First line\n[00:02.50]Second line\n");
+    check(d.available && d.synced && d.lines.size() == 2 && d.lines[0].time == 1.0 &&
+              d.lines[0].text == "First line" && d.lines[1].time == 2.5,
+          "LRC: basic stamped lines");
+    d = parseLrc("[00:01.00][00:05.00]Repeated\n");
+    check(d.synced && d.lines.size() == 2 && d.lines[0].text == "Repeated" && d.lines[1].time == 5.0,
+          "LRC: several stamps on one line");
+    d = parseLrc("[offset:+500]\n[00:01.00]A\n");
+    check(d.synced && d.lines.size() == 1 && std::fabs(d.lines[0].time - 0.5) < 1e-9,
+          "LRC: positive [offset:] shows the lines earlier (display = stamp - offset)");
+    d = parseLrc("[offset:-1000]\n[00:01.00]A\n");
+    check(d.synced && std::fabs(d.lines[0].time - 2.0) < 1e-9, "LRC: negative [offset:] shows them later");
+    d = parseLrc("[ti:Title]\n[ar:Artist]\n[al:Album]\n[00:01.00]A\n");
+    check(d.synced && d.lines.size() == 1, "LRC: metadata tags are ignored");
+    d = parseLrc("[01:02]No fraction\n");
+    check(d.synced && d.lines.size() == 1 && d.lines[0].time == 62.0, "LRC: [mm:ss] without a fraction");
+    d = parseLrc("[00:01.5]Tenth\n[00:02.500]Millis\n");
+    check(d.synced && d.lines.size() == 2 && std::fabs(d.lines[0].time - 1.5) < 1e-9 &&
+              std::fabs(d.lines[1].time - 2.5) < 1e-9,
+          "LRC: one digit is deciseconds, three are milliseconds");
+    d = parseLrc("line one\nline two\n");
+    check(d.available && !d.synced && d.plain.find("line one") != std::string::npos &&
+              d.plain.find("line two") != std::string::npos,
+          "LRC: no stamps at all is an unsynced block");
+    d = parseLrc("[00:01.00]Synced\nunstamped tail\n");
+    check(d.synced && d.lines.size() == 1, "LRC: unstamped lines are dropped when stamps exist");
+    d = parseLrc("[aa:bb]not a stamp\n");
+    check(d.available && !d.synced && d.plain.find("not a stamp") != std::string::npos,
+          "LRC: a malformed bracket stays plain text");
+    d = parseLrc("[00:01.00]Utf-8: \xC3\xA9\xC3\xA8\n");
+    check(d.synced && d.lines[0].text.find("\xC3\xA9") != std::string::npos, "LRC: UTF-8 text survives");
+    check(!parseLrc("").available && !parseLrc("[ti:Only metadata]\n").available,
+          "LRC: empty input is not available");
+    d = parseLrc("[00:05.00]Late\n[00:01.00]Early\n");
+    check(d.synced && d.lines.size() == 2 && d.lines[0].time == 1.0, "LRC: lines are sorted by time");
+
+    // BOM and line endings (sidecar files come from many editors).
+    d = parseLrc("\xEF\xBB\xBF" "[00:01.00]BOM line\n[00:02.00]Next\n");
+    check(d.synced && d.lines.size() == 2 && d.lines[0].text == "BOM line" && d.lines[0].time == 1.0,
+          "LRC: a UTF-8 BOM before the first stamp is stripped");
+    d = parseLrc("[00:01.00]One\r[00:02.00]Two\r");
+    check(d.synced && d.lines.size() == 2 && d.lines[0].text == "One" && d.lines[1].text == "Two",
+          "LRC: CR-only line endings are normalised");
+    d = parseLrc("[00:01.00]One\r\n[00:02.00]Two\r\n");
+    check(d.synced && d.lines.size() == 2 && d.lines[0].text == "One" && d.lines[1].text == "Two",
+          "LRC: CRLF line endings are normalised");
+    check(lyricsFromText("\xEF\xBB\xBF" "[00:01.00]hi").synced,
+          "lyricsFromText: a BOM does not hide the first stamp");
+    {
+        const LyricsData pb = lyricsFromText("\xEF\xBB\xBF" "hello\rworld\r\n");
+        check(pb.available && !pb.synced && pb.plain == "hello\nworld",
+              "lyricsFromText: a BOM is stripped and CR endings normalised in plain text");
+    }
+
+    // lyricsFromText: embedded tag text with or without stamps.
+    check(lyricsFromText("plain text\nmore").available && !lyricsFromText("plain text").synced,
+          "lyricsFromText: plain embedded text is unsynced");
+    check(lyricsFromText("[00:01.00]hi").synced, "lyricsFromText: stamped embedded text is synced");
+    check(!lyricsFromText("  ").available, "lyricsFromText: blank text is not available");
+
+    // Following the audio clock.
+    d = parseLrc("[00:01.00]A\n[00:02.50]B\n[00:04.00]C\n");
+    check(activeLyricLine(d, 0.5) == -1 && activeLyricLine(d, 1.0) == 0 && activeLyricLine(d, 2.0) == 0 &&
+              activeLyricLine(d, 2.5) == 1 && activeLyricLine(d, 99.0) == 2,
+          "activeLyricLine follows the position across the stamps");
+    LyricsData plain;
+    plain.available = true;
+    plain.plain = "x";
+    check(activeLyricLine(plain, 1.0) == -1, "activeLyricLine: unsynced lyrics have no active line");
+
+    // The synced-lyrics window sent to the renderer (built around the focused line, so a
+    // manual scroll can never push the sent rows out of the panel).
+    {
+        int first = 0, last = 0, focus = 0;
+        syncedLyricWindow(100, 50, 0, first, last, focus);
+        check(focus == 50 && first == 38 && last == 78, "syncedLyricWindow centres the sounding line");
+        syncedLyricWindow(100, 50, -20, first, last, focus);
+        check(focus == 30 && first == 18 && last == 58, "syncedLyricWindow: stick up = earlier lines");
+        syncedLyricWindow(100, 50, 20, first, last, focus);
+        check(focus == 70 && first == 58 && last == 98, "syncedLyricWindow: stick down = later lines");
+        syncedLyricWindow(100, 50, -1000, first, last, focus);
+        check(focus == 0 && first == 0 && last == 40, "syncedLyricWindow reaches the first line");
+        syncedLyricWindow(100, 50, 1000, first, last, focus);
+        check(focus == 99 && first == 87 && last == 100, "syncedLyricWindow reaches the last line");
+        syncedLyricWindow(100, -1, 0, first, last, focus);
+        check(focus == 0 && first == 0, "syncedLyricWindow before the first stamp starts at the top");
+        syncedLyricWindow(5, 2, 0, first, last, focus);
+        check(focus == 2 && first == 0 && last == 5, "syncedLyricWindow on a short song");
+        syncedLyricWindow(0, -1, 0, first, last, focus);
+        check(first == 0 && last == 0 && focus == 0, "syncedLyricWindow with no lines");
+        bool ok = true;
+        for (int total : {1, 7, 40, 41, 100, 500}) {
+            for (int active = -1; active < total; ++active) {
+                for (int scroll = -600; scroll <= 600; scroll += 7) {
+                    syncedLyricWindow(total, active, scroll, first, last, focus);
+                    if (focus < first || focus >= last || first < 0 || last > total || last - first > 40) ok = false;
+                }
+            }
+        }
+        check(ok, "syncedLyricWindow keeps the focus inside the sent window at every scroll");
+    }
+}
+
+static void testSidecarLyrics() {
+    std::printf("== Stage 6: sidecar .lrc and embedded lyrics\n");
+    const std::string dir = g_dir + "/lrc";
+    fs::create_directories(dir);
+    const std::string track = dir + "/song.flac";
+    {
+        std::ofstream f(track);
+        f << "not really audio";
+    }
+    check(sidecarLrcPath(track).empty(), "sidecar .lrc: none next to the track");
+    {
+        std::ofstream f(dir + "/song.lrc");
+        f << "[00:01.00]First\n[00:02.00]Second\n";
+    }
+    check(sidecarLrcPath(track).empty(),
+          "sidecar .lrc: a missing file is not re-looked-up (folder listing cache)");
+    clearLyricsCaches();
+    check(sidecarLrcPath(track) == dir + "/song.lrc", "sidecar .lrc found after the cache is cleared");
+    // Case-insensitive base name match.
+    const std::string track2 = dir + "/Song2.flac";
+    {
+        std::ofstream f(track2);
+        f << "x";
+    }
+    {
+        std::ofstream f(dir + "/SONG2.LRC");
+        f << "[00:01.00]Hi\n";
+    }
+    clearLyricsCaches();
+    check(sidecarLrcPath(track2) == dir + "/SONG2.LRC", "sidecar .lrc: case-insensitive match");
+    check(sidecarLrcPath(g_dir + "/lrc/song.pvrv").empty(), "sidecar .lrc: vault path refused");
+    check(sidecarLrcPath("https://example.com/s.mp3").empty(), "sidecar .lrc: http(s) refused");
+
+    std::string text;
+    check(readSmallTextFile(dir + "/song.lrc", text) && text.find("First") != std::string::npos,
+          "readSmallTextFile reads a local .lrc");
+    check(!readSmallTextFile(dir + "/missing.lrc", text), "readSmallTextFile fails on a missing file");
+    check(!readSmallTextFile(g_dir + "/lrc/song.pvrv", text), "readSmallTextFile refuses vault paths");
+    // Capped at maxBytes (a huge file must not be slurped whole on the worker).
+    {
+        std::ofstream f(dir + "/big.lrc", std::ios::binary);
+        for (int i = 0; i < 300; ++i) f << "[00:01.00]line number " << i << " with some padding text\n";
+    }
+    check(readSmallTextFile(dir + "/big.lrc", text, 1000) && text.size() == 1000,
+          "readSmallTextFile caps the read at maxBytes");
+    check(readSmallTextFile(dir + "/big.lrc", text) && text.find("line number 299") != std::string::npos,
+          "readSmallTextFile reads a whole file that fits the cap");
+    // A FIFO must be refused, not opened (it would block the worker until a writer appears).
+    {
+        const std::string fifo = dir + "/pipe.lrc";
+        mkfifo(fifo.c_str(), 0600);
+        check(!readSmallTextFile(fifo, text), "readSmallTextFile refuses a FIFO");
+        fs::remove(fifo);
+    }
+
+#ifdef PIXELVR_HAVE_MEDIA
+    if (!haveTool("ffmpeg")) {
+        skip("ffmpeg CLI not available: skipping embedded-lyrics and engine checks");
+        return;
+    }
+    // Embedded lyrics: a Vorbis comment (FLAC) and an ID3 USLT frame (MP3).
+    const std::string flac = dir + "/embedded.flac";
+    if (!runCmd("ffmpeg -v error -y -f lavfi -i \"sine=frequency=440:duration=2\" -c:a flac "
+                "-metadata lyrics=\"[00:01.00]Embedded line\" \"" +
+                flac + "\"")) {
+        skip("ffmpeg failed to encode the embedded-lyrics fixture");
+        return;
+    }
+    {
+        AVFormatContext* fmt = nullptr;
+        check(avformat_open_input(&fmt, flac.c_str(), nullptr, nullptr) >= 0 && fmt,
+              "embedded lyrics: fixture opens");
+        std::string embedded;
+        if (fmt) {
+            check(readEmbeddedLyrics(fmt, embedded) && embedded.find("Embedded line") != std::string::npos,
+                  "embedded lyrics: Vorbis LYRICS read through FFmpeg metadata");
+            avformat_close_input(&fmt);
+        }
+    }
+    // ID3 USLT: craft the tag in front of a generated MP3 (FFmpeg exposes it as lyrics-<lang>).
+    const std::string mp3 = dir + "/uslt.mp3";
+    runCmd("ffmpeg -v error -y -f lavfi -i \"sine=frequency=440:duration=2\" -c:a libmp3lame \"" + mp3 + "\"");
+    {
+        std::ifstream in(mp3, std::ios::binary);
+        std::vector<char> body((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        std::size_t at = 0;
+        if (body.size() > 10 && std::memcmp(body.data(), "ID3", 3) == 0) {
+            const std::size_t size = ((body[6] & 0x7f) << 21) | ((body[7] & 0x7f) << 14) |
+                                     ((body[8] & 0x7f) << 7) | (body[9] & 0x7f);
+            at = 10 + size;
+        }
+        const std::string usltText = "USLT line one\nUSLT line two";
+        std::string payload;
+        payload.push_back('\0');  // encoding: ISO-8859-1
+        payload += "eng";
+        payload.push_back('\0');  // empty descriptor
+        payload += usltText;
+        std::string frame = "USLT";
+        const uint32_t sz = static_cast<uint32_t>(payload.size());
+        frame.push_back(static_cast<char>((sz >> 24) & 0xff));
+        frame.push_back(static_cast<char>((sz >> 16) & 0xff));
+        frame.push_back(static_cast<char>((sz >> 8) & 0xff));
+        frame.push_back(static_cast<char>(sz & 0xff));
+        frame.push_back('\0');
+        frame.push_back('\0');
+        frame += payload;
+        const uint32_t tagSize = static_cast<uint32_t>(frame.size());
+        std::string tag = "ID3";
+        tag.push_back('\x03');
+        tag.push_back('\0');
+        tag.push_back('\0');
+        tag.push_back(static_cast<char>((tagSize >> 21) & 0x7f));
+        tag.push_back(static_cast<char>((tagSize >> 14) & 0x7f));
+        tag.push_back(static_cast<char>((tagSize >> 7) & 0x7f));
+        tag.push_back(static_cast<char>(tagSize & 0x7f));
+        tag += frame;
+        const std::string usltFile = dir + "/uslt_tagged.mp3";
+        std::ofstream out(usltFile, std::ios::binary);
+        out.write(tag.data(), static_cast<std::streamsize>(tag.size()));
+        out.write(body.data() + at, static_cast<std::streamsize>(body.size() - at));
+        out.close();
+        AVFormatContext* fmt = nullptr;
+        if (avformat_open_input(&fmt, usltFile.c_str(), nullptr, nullptr) >= 0 && fmt) {
+            std::string embedded;
+            check(readEmbeddedLyrics(fmt, embedded) && embedded.find("USLT line one") != std::string::npos &&
+                      embedded.find("USLT line two") != std::string::npos,
+                  "embedded lyrics: ID3 USLT read as lyrics-<lang>");
+            avformat_close_input(&fmt);
+        } else {
+            check(false, "embedded lyrics: USLT fixture opens");
+        }
+    }
+
+#ifdef PIXELVR_HAVE_PULSE
+    // The engine surfaces sidecar lyrics and carries them to the app (takeLyrics).
+    {
+        MediaEngine e;
+        e.setAudioSinkForTest([](const int16_t*, size_t) {});
+        check(e.open(flac), "stage 6: engine opens the embedded-lyrics track");
+        uint64_t seen = 0;
+        LyricsData out;
+        check(e.takeLyrics(seen, out) && out.available && out.synced && out.lines.size() == 1 &&
+                  out.lines[0].text.find("Embedded line") != std::string::npos,
+              "stage 6: takeLyrics returns the embedded synced lyrics");
+        check(!e.takeLyrics(seen, out), "stage 6: takeLyrics is quiet when nothing changed");
+        e.close();
+    }
+    {
+        // A local sidecar .lrc next to a track without embedded lyrics.
+        const std::string plain = dir + "/sidecar.flac";
+        runCmd("ffmpeg -v error -y -f lavfi -i \"sine=frequency=440:duration=2\" -c:a flac \"" + plain + "\"");
+        {
+            std::ofstream f(dir + "/sidecar.lrc");
+            f << "[00:01.00]Side line\n";
+        }
+        clearLyricsCaches();
+        MediaEngine e;
+        e.setAudioSinkForTest([](const int16_t*, size_t) {});
+        check(e.open(plain), "stage 6: engine opens the sidecar track");
+        uint64_t seen = 0;
+        LyricsData out;
+        check(e.takeLyrics(seen, out) && out.available && out.synced && !out.lines.empty() &&
+                  out.lines[0].text == "Side line",
+              "stage 6: takeLyrics returns the sidecar .lrc lyrics");
+        e.close();
+    }
+    {
+        // No lyrics anywhere: one empty update, then quiet.
+        const std::string bare = dir + "/bare.flac";
+        runCmd("ffmpeg -v error -y -f lavfi -i \"sine=frequency=440:duration=2\" -c:a flac \"" + bare + "\"");
+        clearLyricsCaches();
+        MediaEngine e;
+        e.setAudioSinkForTest([](const int16_t*, size_t) {});
+        check(e.open(bare), "stage 6: engine opens the bare track");
+        uint64_t seen = 0;
+        LyricsData out;
+        check(e.takeLyrics(seen, out) && !out.available, "stage 6: a track without lyrics reports none once");
+        check(!e.takeLyrics(seen, out), "stage 6: no repeated empty lyric updates");
+        e.close();
+    }
+#endif
+#endif
+}
+
+static void testLyricsTabLayout() {
+    std::printf("== Stage 6: Queue / Lyrics tabs and format line layout\n");
+    for (float scale : {0.85f, 0.90f, 1.05f, 1.20f, 1.40f, 1.60f, 1.75f}) {
+        const MusicViewLayout l = computeMusicViewLayout(scale);
+        if (l.mode == MusicViewMode::CoverOnly) continue;
+        const float panelLeft = l.panelCx - l.panelHw;
+        const float panelRight = l.panelCx + l.panelHw;
+        const bool tabsOk = l.tabW > 0.0f && l.tabQueueCx - 0.5f * l.tabW >= panelLeft &&
+                            l.tabLyricsCx + 0.5f * l.tabW <= panelRight &&
+                            l.tabQueueCx < l.tabLyricsCx &&
+                            std::fabs(l.tabY - l.headerY) < 1e-4f;
+        // The tabs never overlap the save buttons on the right.
+        const bool noOverlap = l.tabLyricsCx + 0.5f * l.tabW < l.saveLeft() - 0.01f;
+        if (!tabsOk || !noOverlap) {
+            check(false, "stage 6: tab geometry at Text Size " + std::to_string(scale));
+            return;
+        }
+        // The format line, when shown, sits inside the left column under the album / artist.
+        if (l.showFormat) {
+            const float top = l.infoFormatY + 0.5f * l.infoFormatH;
+            const float bot = l.infoFormatY - 0.5f * l.infoFormatH;
+            const float coverBottom = music::kCoverCy - music::kCoverHalf;
+            const bool fits = l.infoFormatH > 0.0f && bot >= -0.85f && top <= coverBottom - 0.01f;
+            const bool below = l.mode != MusicViewMode::Full ||
+                               top < l.infoAlbumY - 0.5f * l.infoAlbumH + 1e-4f;
+            if (!fits || !below) {
+                check(false, "stage 6: format line bounds at Text Size " + std::to_string(scale));
+                return;
+            }
+        }
+    }
+    check(true, "stage 6: tabs and format line fit at every Text Size");
+
+    // Hit tests: the tabs, and the lyricsTab mode disabling queue rows and save buttons.
+    const MusicViewLayout l = computeMusicViewLayout(1.20f);
+    if (l.mode == MusicViewMode::CoverOnly) {
+        skip("stage 6: default layout is CoverOnly here, tab hit test skipped");
+        return;
+    }
+    check(hitTestMusicView(l, l.tabQueueCx, l.tabY, 0, 5, false, false) == kMusicHitTabQueue,
+          "stage 6: the Queue tab is hit");
+    check(hitTestMusicView(l, l.tabLyricsCx, l.tabY, 0, 5, false, false) == kMusicHitTabLyrics,
+          "stage 6: the Lyrics tab is hit");
+    float rcx = 0.0f, rcy = 0.0f, rhw = 0.0f, rhh = 0.0f;
+    l.rowRect(0, rcx, rcy, rhw, rhh);
+    check(hitTestMusicView(l, rcx, rcy, 0, 5, false, false) == 0, "stage 6: a queue row is hit on the Queue tab");
+    check(hitTestMusicView(l, rcx, rcy, 0, 5, false, true) == kMusicHitList,
+          "stage 6: rows are not hit on the Lyrics tab");
+    check(hitTestMusicView(l, l.saveNewLeft() + 0.5f * l.saveNewWidth(), l.headerY, 0, 5, false, false) ==
+              kMusicHitSaveNewPlaylist,
+          "stage 6: the save button is hit on the Queue tab");
+    check(hitTestMusicView(l, l.saveNewLeft() + 0.5f * l.saveNewWidth(), l.headerY, 0, 5, false, true) ==
+              kMusicHitList,
+          "stage 6: the save button is not hit on the Lyrics tab");
+    check(hitTestMusicView(l, l.tabLyricsCx, l.tabY, 0, 5, false, true) == kMusicHitTabLyrics,
+          "stage 6: the tabs stay active on the Lyrics tab");
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) {
         std::printf("usage: music_test <scratch dir>\n");
@@ -2539,6 +3069,11 @@ int main(int argc, char** argv) {
 #ifdef PIXELVR_HAVE_PULSE
     testGaplessSplice();
 #endif
+    testFormatLine();
+    testFolderCover();
+    testLrcParser();
+    testSidecarLyrics();
+    testLyricsTabLayout();
 
     std::printf("\n%d checks, %d failed, %d skipped\n", checks, failures, skips);
     return failures == 0 ? 0 : 1;

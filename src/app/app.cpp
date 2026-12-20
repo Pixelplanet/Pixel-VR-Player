@@ -1458,6 +1458,8 @@ void App::finishLoadMedia(int slot, const std::string& playlistError) {
         sc.musicNetworkPaused = false;
         sc.musicHeldPaused = startPaused;
         sc.musicTags = tags;
+        sc.musicFormatLine = sc.engine.audioFormatLine();  // MU1 stage 6
+        sc.musicLyricsScroll = 0;
         // playQueueTrack selects a row before starting its open. Queue edits keep that
         // row current even when its index changes or other rows have the same path.
         const int existing = fromQueue ? sc.queue.current() : -1;
@@ -1484,6 +1486,11 @@ void App::finishLoadMedia(int slot, const std::string& playlistError) {
         sc.musicHeldPaused = false;
         sc.musicScroll = {};
         sc.musicTags = {};
+        sc.musicFormatLine.clear();  // MU1 stage 6
+        sc.musicLyrics = {};
+        sc.musicLyricsSerial = 0;
+        sc.musicLyricLines.clear();
+        sc.musicLyricsScroll = 0;
         if (!sc.queue.empty()) sc.queue.clear();
     }
     // The loaded screen becomes the selected one (publishes its track lists and
@@ -2786,6 +2793,8 @@ void App::applyMusicTrackInfo(int slot, const std::string& path, int queueIndex)
     AudioTags tags = sc.engine.audioTags();
     if (tags.duration <= 0.0 && sc.engine.duration() > 0.0) tags.duration = sc.engine.duration();
     sc.musicTags = tags;
+    sc.musicFormatLine = sc.engine.audioFormatLine();  // MU1 stage 6
+    sc.musicLyricsScroll = 0;
     sc.queue.updateTrackTags(queueIndex, path, tags);
     sc.queue.startProbe();
     sc.musicScroll.revealPending = true;
@@ -3500,6 +3509,67 @@ void App::updateMusicView(int slot) {
     v.title = !tags.title.empty() ? tags.title : playing.title;
     v.artist = !tags.artist.empty() ? tags.artist : playing.artist;
     v.album = tags.album;
+    // MU1 stage 6: the format line (cached while the next track opens, like the tags).
+    v.formatLine = audioHere ? sc.engine.audioFormatLine() : sc.musicFormatLine;
+    // MU1 stage 6: lyrics. Polled only when the engine holds the open track; while the next
+    // track opens, the cached ones stay visible (like the tags above).
+    if (audioHere && sc.engine.takeLyrics(sc.musicLyricsSerial, sc.musicLyrics)) {
+        sc.musicLyricsScroll = 0;
+        sc.musicLyricLines.clear();
+        if (sc.musicLyrics.available && !sc.musicLyrics.synced) {
+            // Plain lyrics: pre-split into lines once (updateMusicView runs every frame).
+            const std::string& plain = sc.musicLyrics.plain;
+            std::size_t pos = 0;
+            while (pos <= plain.size()) {
+                const std::size_t nl = plain.find('\n', pos);
+                sc.musicLyricLines.push_back(
+                    plain.substr(pos, nl == std::string::npos ? std::string::npos : nl - pos));
+                if (nl == std::string::npos) break;
+                pos = nl + 1;
+            }
+        }
+    }
+    v.lyricsTab = sc.musicLyricsTab;
+    if (v.lyricsTab) {
+        v.lyricsAvailable = sc.musicLyrics.available;
+        v.lyricsSynced = sc.musicLyrics.synced;
+        int keyFocus = -1, keyActive = -2;  // plain lyrics have no focus / sounding line
+        if (sc.musicLyrics.synced) {
+            const int total = static_cast<int>(sc.musicLyrics.lines.size());
+            const double pos = audioHere ? sc.engine.position() : 0.0;
+            const int active = activeLyricLine(sc.musicLyrics, pos);
+            v.lyricCount = total;
+            v.lyricActive = active;
+            // The window is built around the line the scroll holds at the panel centre (the
+            // sounding line plus the offset), so a scroll can never push the sent rows out of
+            // the panel and reaches the start / end of a long song.
+            int first = 0, last = 0, focus = 0;
+            syncedLyricWindow(total, active, sc.musicLyricsScroll, first, last, focus);
+            for (int i = first; i < last; ++i) v.lyricRows.push_back(sc.musicLyrics.lines[static_cast<std::size_t>(i)].text);
+            v.lyricFirst = first;
+            v.lyricFocus = focus;
+            keyFocus = focus;
+            keyActive = active;
+        } else {
+            const int total = static_cast<int>(sc.musicLyricLines.size());
+            v.lyricCount = total;
+            const int first = std::clamp(sc.musicLyricsScroll, 0, std::max(0, total - 1));
+            const int last = std::min(total, first + 40);
+            for (int i = first; i < last; ++i) v.lyricRows.push_back(sc.musicLyricLines[static_cast<std::size_t>(i)]);
+            v.lyricFirst = first;
+        }
+        // Bump the view serial only when the sent window actually changes: the renderer caches
+        // the word wrap keyed by it (with the panel width and the text scale).
+        if (sc.musicLyricKeyContent != sc.musicLyricsSerial || sc.musicLyricKeyFirst != v.lyricFirst ||
+            sc.musicLyricKeyFocus != keyFocus || sc.musicLyricKeyActive != keyActive) {
+            sc.musicLyricKeyContent = sc.musicLyricsSerial;
+            sc.musicLyricKeyFirst = v.lyricFirst;
+            sc.musicLyricKeyFocus = keyFocus;
+            sc.musicLyricKeyActive = keyActive;
+            ++sc.musicLyricViewSerial;
+        }
+        v.lyricSerial = sc.musicLyricViewSerial;
+    }
     v.count = count;
     if (sc.linkedPlaylist) {
         LinkedPlaylist& link = *sc.linkedPlaylist;
@@ -3605,6 +3675,11 @@ void App::closeMedia(int slot) {
 #ifdef PIXELVR_HAVE_MEDIA
     sc.queue.clear();
     sc.musicTags = {};
+    sc.musicFormatLine.clear();  // MU1 stage 6
+    sc.musicLyrics = {};
+    sc.musicLyricsSerial = 0;
+    sc.musicLyricLines.clear();
+    sc.musicLyricsScroll = 0;
 #endif
     sc.linkedPlaylist.reset();
     sc.musicScroll = {};
@@ -8568,7 +8643,16 @@ int App::run() {
                     ScreenState& sc = screens_[ms];
                     using VR = VulkanRenderer;
                     int editRow = -1, editAction = -1;
-                    if (in.select && (mh == VR::kMusicSavePlaylist || mh == VR::kMusicSaveNewPlaylist)) {
+                    if (in.select && (mh == VR::kMusicTabQueue || mh == VR::kMusicTabLyrics)) {
+                        // MU1 stage 6 (decision 4): the Queue / Lyrics tabs in the panel header.
+                        if (ms != selectedScreen_) selectScreen(ms);
+                        sc.musicLyricsTab = (mh == VR::kMusicTabLyrics);
+                        sc.musicLyricsScroll = 0;
+                        updateMusicView(ms);
+                        xr_.triggerHaptic(renderer_.pointerHand() == 0 ? 0 : 1, 0.015f, 0.0f, 0.4f);
+                        in.select = false;
+                        in.togglePlay = false;
+                    } else if (in.select && (mh == VR::kMusicSavePlaylist || mh == VR::kMusicSaveNewPlaylist)) {
                         if (ms != selectedScreen_) selectScreen(ms);
                         if (mh == VR::kMusicSavePlaylist) {
                             saveLinkedPlaylist(ms, sc.linkedPlaylist);
@@ -8611,9 +8695,20 @@ int App::run() {
                         musicScrollAccum_ += in.thumbstickY * dt * 9.0f;  // rows per second at full tilt
                         const int steps = static_cast<int>(musicScrollAccum_);
                         if (steps != 0) {
-                            sc.musicScroll.first = clampMusicQueueScroll(
-                                sc.musicScroll.first - steps, sc.queue.size(), renderer_.musicVisibleRows(ms));
-                            sc.musicScroll.revealPending = false;
+                            if (sc.musicLyricsTab) {
+                                // MU1 stage 6: scroll the lyrics (plain: the top line; synced: an
+                                // offset from the centred sounding line).
+                                const int total = sc.musicLyrics.synced
+                                                      ? static_cast<int>(sc.musicLyrics.lines.size())
+                                                      : static_cast<int>(sc.musicLyricLines.size());
+                                const int lo = sc.musicLyrics.synced ? -total : 0;
+                                const int hi = sc.musicLyrics.synced ? total : std::max(0, total - 1);
+                                sc.musicLyricsScroll = std::clamp(sc.musicLyricsScroll - steps, lo, hi);
+                            } else {
+                                sc.musicScroll.first = clampMusicQueueScroll(
+                                    sc.musicScroll.first - steps, sc.queue.size(), renderer_.musicVisibleRows(ms));
+                                sc.musicScroll.revealPending = false;
+                            }
                             musicScrollAccum_ -= static_cast<float>(steps);
                         }
                         in.thumbstickY = 0.0f;

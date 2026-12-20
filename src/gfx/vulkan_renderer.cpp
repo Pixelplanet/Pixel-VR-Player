@@ -4679,7 +4679,7 @@ void VulkanRenderer::updatePointer() {
                                                ? musicLayouts_[screenHitSlot]
                                                : computeMusicViewLayout(std::clamp(uiTextScale_, 0.85f, 1.75f));
                 musicHoverId_ = hitTestMusicView(ml, mx, my, mv.first, static_cast<int>(mv.rows.size()),
-                                                 !mv.playlistName.empty());
+                                                 !mv.playlistName.empty(), mv.lyricsTab);
             }
             return true;
         };
@@ -8361,6 +8361,19 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                     if (ml.showQueuePanel) {
                         drawUiElement(mvpUi, ml.panelCx, ml.panelCy, ml.panelHw, ml.panelHh,
                                       UiShape::RoundedBox, panelBg, 0.05f, 0.004f, kGlassRimFaint);
+                        // MU1 stage 6 (decision 4): Queue / Lyrics tabs at the header's left.
+                        auto drawTab = [&](float cx, int hit, bool activeTab) {
+                            const bool hovered = hovHere && hov == hit;
+                            const float fill[4] = {themeAccentCol[0], themeAccentCol[1], themeAccentCol[2],
+                                                   activeTab ? (hovered ? 0.36f : 0.20f)
+                                                             : (hovered ? 0.14f : 0.05f)};
+                            drawUiElement(mvpUi, cx, ml.tabY, 0.5f * ml.tabW, ml.tabHalfH,
+                                          UiShape::RoundedBox, fill, 0.28f, hovered ? 0.012f : 0.004f,
+                                          (activeTab || hovered) ? themeAccentCol : kGlassRimFaint);
+                        };
+                        drawTab(ml.tabQueueCx, kMusicHitTabQueue, !mv.lyricsTab);
+                        drawTab(ml.tabLyricsCx, kMusicHitTabLyrics, mv.lyricsTab);
+                        if (!mv.lyricsTab) {
                         auto drawSaveButton = [&](float cx, float width, int hit) {
                             const bool hovered = hovHere && hov == hit;
                             const float fill[4] = {themeAccentCol[0], themeAccentCol[1], themeAccentCol[2],
@@ -8408,6 +8421,13 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                         drawScrollbar(mvpUi, ml.panelCx + ml.panelHw - 0.022f,
                                       ml.rowsTop - 0.5f * trackH, 0.005f, 0.5f * trackH, mv.first,
                                       ml.visibleRows, mv.count);
+                        } else if (mv.lyricsAvailable && !mv.lyricsSynced && mv.lyricCount > 0) {
+                            // Plain lyrics scroll like the queue (MU1 stage 6).
+                            const float trackH = static_cast<float>(std::max(1, static_cast<int>(mv.lyricRows.size()))) * ml.rowH;
+                            drawScrollbar(mvpUi, ml.panelCx + ml.panelHw - 0.022f,
+                                          ml.rowsTop - 0.5f * trackH, 0.005f, 0.5f * trackH, mv.lyricFirst,
+                                          static_cast<int>(mv.lyricRows.size()), mv.lyricCount);
+                        }
                     }
                     // Adaptive text, scaled to keep >= kMusicMinBodyAngleDeg * uiTextScale.
                     const Mat4* prevVp = curTextVp;
@@ -8415,7 +8435,9 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                     curTextVp = &mvpUi;
                     curTextBend = screenBend[slot];
                     const float lh = fontAtlas_.lineHeight > 0.0f ? fontAtlas_.lineHeight : 1.0f;
-                    const float queueHeaderLeft = ml.panelCx - ml.panelHw + 0.06f;
+                    // MU1 stage 6: the header text starts after the Queue / Lyrics tabs.
+                    const float queueHeaderLeft = ml.tabW > 0.0f ? ml.tabLyricsCx + 0.5f * ml.tabW + 0.03f
+                                                                 : ml.panelCx - ml.panelHw + 0.06f;
                     const float queueInfoRight = (linked ? ml.saveLeft() : ml.saveNewLeft()) - 0.035f;
                     const std::string queueInfo = mv.playlistEdited ? "Edited  ·  " + mv.queueInfo : mv.queueInfo;
                     const float headerScale = ml.headerInfoH / lh;
@@ -8458,6 +8480,13 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                                     ml.infoMaxW, titleSc, themeTextCol, mv.title);
                         }
                         if (ml.showQueuePanel) {
+                            // MU1 stage 6: the Queue / Lyrics tab labels.
+                            const float tabLabelSc = ml.headerInfoH / lh;
+                            drawFitCentered(ml.tabQueueCx, ml.tabY, ml.tabW - 0.03f, tabLabelSc,
+                                            mv.lyricsTab ? dim : themeTextCol, "Queue");
+                            drawFitCentered(ml.tabLyricsCx, ml.tabY, ml.tabW - 0.03f, tabLabelSc,
+                                            mv.lyricsTab ? themeTextCol : dim, "Lyrics");
+                            if (!mv.lyricsTab) {
                             const float titleWidth = queueInfoRight - queueInfoWidth - queueHeaderLeft - 0.04f;
                             drawFit(queueHeaderLeft, ml.headerY, titleWidth, ml.headerTitleH / lh,
                                     themeTextCol, mv.playlistName.empty() ? "Queue" : mv.playlistName);
@@ -8470,6 +8499,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                             };
                             if (linked) drawSaveLabel(saveCx, ml.saveWidth(), "Save");
                             drawSaveLabel(newCx, ml.saveNewWidth(), "Save as new");
+                            }
                         }
                     });
                     if (!mv.artist.empty()) {
@@ -8486,7 +8516,18 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                         drawFitCentered(ml.infoCx, mv.artist.empty() ? ml.infoArtistY : ml.infoAlbumY,
                                         ml.infoMaxW, ml.infoAlbumH / lh, dim, mv.album);
                     }
-                    if (ml.showQueuePanel) {
+                    // MU1 stage 6: the format line, shrunk to fit (measured) rather than cut.
+                    if (ml.showFormat && !mv.formatLine.empty()) {
+                        float fsc = ml.infoFormatH / lh;
+                        const float measured = measureString(fsc, mv.formatLine);
+                        if (measured > ml.infoMaxW && measured > 0.0f) fsc *= ml.infoMaxW / measured;
+                        if (ml.infoCentered) {
+                            drawFitCentered(ml.infoCx, ml.infoFormatY, ml.infoMaxW, fsc, dim, mv.formatLine);
+                        } else {
+                            drawFit(ml.infoCx, ml.infoFormatY, ml.infoMaxW, fsc, dim, mv.formatLine);
+                        }
+                    }
+                    if (ml.showQueuePanel && !mv.lyricsTab) {
                         drawFit(queueInfoRight - queueInfoWidth, ml.headerY, queueInfoMax, queueInfoScale,
                                 mv.playlistEdited ? accentTextCol : dim, queueInfo);
                         for (int i = 0; i < rows; ++i) {
@@ -8519,6 +8560,100 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                             if (durW > 0.0f && !editShown) {
                                 drawFit(rcx + rhw - 0.035f - durW, rcy, ml.rowMaxDurW, durSc, dim,
                                         row.duration);
+                            }
+                        }
+                    } else if (ml.showQueuePanel && mv.lyricsTab) {
+                        // MU1 stage 6: the Lyrics tab. Synced lines highlight the sounding one and
+                        // keep it centred (plus the manual scroll offset); plain lyrics scroll as a
+                        // block. Long lines are word-wrapped to the panel width.
+                        const char* lyricStatus = !mv.lyricsAvailable ? "No lyrics"
+                                                 : mv.lyricsSynced ? "Synced lyrics" : "Plain lyrics";
+                        drawFit(queueInfoRight - measureString(headerScale, lyricStatus), ml.headerY,
+                                queueInfoMax, headerScale, dim, lyricStatus);
+                        const float areaTop = ml.rowsTop;
+                        const float areaBot = ml.panelCy - ml.panelHh + 0.04f;
+                        const float maxW = 2.0f * (ml.panelHw - 0.08f);
+                        const float leftX = ml.panelCx - ml.panelHw + 0.06f;
+                        const float lyricSc = std::max(ml.headerInfoH * 1.15f, 0.95f * ml.effectiveBodyH) / lh;
+                        const float lineH = lyricSc * lh * 1.45f;
+                        if (!mv.lyricsAvailable) {
+                            drawFitCentered(ml.panelCx, 0.5f * (areaTop + areaBot), maxW, lyricSc, dim,
+                                            "No lyrics found for this track");
+                        } else {
+                            auto wrapText = [&](const std::string& text, std::vector<std::string>& out) {
+                                std::size_t pos = 0;
+                                const std::size_t n = text.size();
+                                while (pos < n) {
+                                    while (pos < n && text[pos] == ' ') ++pos;
+                                    if (pos >= n) break;
+                                    // Longest prefix that fits (binary search on the byte range).
+                                    std::size_t lo = pos + 1, hi = n, best = pos + 1;
+                                    while (lo <= hi) {
+                                        const std::size_t mid = lo + (hi - lo) / 2;
+                                        if (measureString(lyricSc, text.substr(pos, mid - pos)) <= maxW) {
+                                            best = mid;
+                                            lo = mid + 1;
+                                        } else {
+                                            hi = mid - 1;
+                                        }
+                                    }
+                                    std::size_t end = best;
+                                    if (end < n) {
+                                        const std::size_t sp = text.rfind(' ', end);
+                                        if (sp != std::string::npos && sp > pos) end = sp;
+                                    }
+                                    while (end > pos + 1 && end < n &&
+                                           (static_cast<unsigned char>(text[end]) & 0xC0) == 0x80) {
+                                        --end;  // never split a UTF-8 sequence
+                                    }
+                                    out.push_back(text.substr(pos, end - pos));
+                                    pos = end;
+                                }
+                                if (out.empty()) out.push_back("");
+                            };
+                            // Wrapped once per (window, width, scale) and cached: the wrap is a
+                            // binary search with a substring per step, too much for every frame
+                            // of both eyes.
+                            LyricWrapCache& wrap = lyricWrapCache_[slot];
+                            if (wrap.serial != mv.lyricSerial || wrap.maxW != maxW || wrap.scale != lyricSc) {
+                                wrap.lines.clear();
+                                for (std::size_t i = 0; i < mv.lyricRows.size(); ++i) {
+                                    std::vector<std::string> wrapped;
+                                    wrapText(mv.lyricRows[i], wrapped);
+                                    for (std::string& w : wrapped) {
+                                        wrap.lines.push_back({mv.lyricFirst + static_cast<int>(i), std::move(w)});
+                                    }
+                                }
+                                wrap.serial = mv.lyricSerial;
+                                wrap.maxW = maxW;
+                                wrap.scale = lyricSc;
+                            }
+                            const std::vector<std::pair<int, std::string>>& visual = wrap.lines;  // (absolute line, text)
+                            const float centerY = 0.5f * (areaTop + areaBot);
+                            float startY = areaTop;  // top edge of the first visual line
+                            // Synced: the line the manual scroll holds at the panel centre (the
+                            // sounding line plus the offset) stays centred; the sounding line
+                            // itself is only highlighted, wherever it is in the window.
+                            if (mv.lyricsSynced && mv.lyricFocus >= mv.lyricFirst &&
+                                mv.lyricFocus < mv.lyricFirst + static_cast<int>(mv.lyricRows.size())) {
+                                int fIdx = -1, fCount = 0;
+                                for (int v = 0; v < static_cast<int>(visual.size()); ++v) {
+                                    if (visual[static_cast<std::size_t>(v)].first == mv.lyricFocus) {
+                                        if (fIdx < 0) fIdx = v;
+                                        ++fCount;
+                                    }
+                                }
+                                if (fIdx >= 0) {
+                                    startY = centerY + (static_cast<float>(fIdx) + 0.5f * static_cast<float>(fCount)) * lineH;
+                                }
+                            }
+                            for (int v = 0; v < static_cast<int>(visual.size()); ++v) {
+                                const float top = startY - static_cast<float>(v) * lineH;
+                                if (top - lineH > areaTop || top < areaBot) continue;  // clipped out
+                                const bool activeLine = visual[static_cast<std::size_t>(v)].first == mv.lyricActive;
+                                drawFit(leftX, top - 0.5f * lineH, maxW, lyricSc,
+                                        activeLine ? accentTextCol : (mv.lyricsSynced ? dim : themeTextCol),
+                                        visual[static_cast<std::size_t>(v)].second);
                             }
                         }
                     }

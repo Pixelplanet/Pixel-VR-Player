@@ -305,6 +305,9 @@ constexpr int kMusicHitNone = -1;
 constexpr int kMusicHitList = 100000;
 constexpr int kMusicHitSavePlaylist = 100001;
 constexpr int kMusicHitSaveNewPlaylist = 100002;
+// MU1 stage 6 (decision 4): Queue / Lyrics are tabs in the screen's queue panel.
+constexpr int kMusicHitTabQueue = 100003;
+constexpr int kMusicHitTabLyrics = 100004;
 constexpr int kMusicHitEditBase = 200000;  // 3 ids per absolute queue row: move up, move down, remove
 inline int musicQueueEditHit(int row, int action) { return kMusicHitEditBase + row * 3 + action; }
 // Row edit buttons (Full layout): up, down, remove at the row's right end, shown on the row under the laser.
@@ -417,6 +420,17 @@ struct MusicViewLayout {
     float infoTitleH = 0.0f;
     float infoArtistH = 0.0f;
     float infoAlbumH = 0.0f;
+    // MU1 stage 6: the format line under the track info (showFormat: it fits; the text itself is
+    // hidden when unknown).
+    bool showFormat = false;
+    float infoFormatY = 0.0f;
+    float infoFormatH = 0.0f;
+    // MU1 stage 6 (decision 4): the Queue / Lyrics tabs in the panel header.
+    float tabY = 0.0f;
+    float tabHalfH = 0.0f;
+    float tabW = 0.0f;
+    float tabQueueCx = 0.0f;
+    float tabLyricsCx = 0.0f;
 
     float headerY = kHeaderY;
     float headerTitleH = 0.0f;
@@ -613,6 +627,22 @@ inline MusicViewLayout computeMusicViewLayout(float screenHeightM, float distanc
         l.infoTitleY = topY - 0.5f * titleH;
         l.infoArtistY = l.infoTitleY - 0.5f * titleH - gap - 0.5f * artistH;
         l.infoAlbumY = l.infoArtistY - 0.5f * artistH - gap - 0.5f * albumH;
+        // MU1 stage 6: the format line under the album, in the space the stack leaves.
+        const float desiredFormatH = std::max(0.052f * s, 0.85f * bodyH);
+        const float stackBottom = l.infoAlbumY - 0.5f * albumH;
+        const float room = stackBottom - kLeftBottom;
+        if (room >= gap + 0.6f * desiredFormatH) {
+            l.showFormat = true;
+            l.infoFormatH = std::min(desiredFormatH, room - gap);
+            l.infoFormatY = stackBottom - gap - 0.5f * l.infoFormatH;
+        }
+        // MU1 stage 6 (decision 4): the Queue / Lyrics tabs in the panel header.
+        l.tabY = l.headerY;
+        l.tabHalfH = l.saveHalfHeight();
+        l.tabW = std::clamp(2.9f * l.headerTitleH, 0.22f, 0.34f);
+        const float tabLeft = l.panelCx - l.panelHw + 0.06f;
+        l.tabQueueCx = tabLeft + 0.5f * l.tabW;
+        l.tabLyricsCx = l.tabQueueCx + l.tabW + 0.02f;
     } else if (l.mode == MusicViewMode::CompactQueue) {
         l.showQueuePanel = true;
         l.showAlbum = false;
@@ -672,12 +702,28 @@ inline MusicViewLayout computeMusicViewLayout(float screenHeightM, float distanc
         l.infoTitleH = titleH;
         l.infoArtistH = artistH;
         l.infoAlbumH = 0.0f;
+        // MU1 stage 6: the format line joins the centred block when it fits.
+        const float desiredFormatH = std::max(0.052f * s, 0.85f * bodyH);
+        float formatH = 0.0f;
+        if (titleH + artistH + 2.0f * gap + desiredFormatH <= kLeftAvailH) formatH = desiredFormatH;
         const float centerY = 0.5f * (kLeftTop + kLeftBottom);
-        const float usedH = titleH + artistH + gap;
+        const float usedH = titleH + artistH + gap + (formatH > 0.0f ? gap + formatH : 0.0f);
         const float topY = centerY + 0.5f * usedH;
         l.infoTitleY = topY - 0.5f * titleH;
         l.infoArtistY = l.infoTitleY - 0.5f * titleH - gap - 0.5f * artistH;
         l.infoAlbumY = l.infoArtistY;
+        if (formatH > 0.0f) {
+            l.showFormat = true;
+            l.infoFormatH = formatH;
+            l.infoFormatY = l.infoArtistY - 0.5f * artistH - gap - 0.5f * formatH;
+        }
+        // MU1 stage 6 (decision 4): the Queue / Lyrics tabs in the panel header.
+        l.tabY = l.headerY;
+        l.tabHalfH = l.saveHalfHeight();
+        l.tabW = std::clamp(2.9f * l.headerTitleH, 0.22f, 0.34f);
+        const float tabLeft = l.panelCx - l.panelHw + 0.06f;
+        l.tabQueueCx = tabLeft + 0.5f * l.tabW;
+        l.tabLyricsCx = l.tabQueueCx + l.tabW + 0.02f;
     } else {
         l.showQueuePanel = false;
         l.showAlbum = false;
@@ -733,6 +779,15 @@ inline MusicViewLayout computeMusicViewLayout(float screenHeightM, float distanc
         } else {
             l.allowTitleWrap = false;
         }
+        // MU1 stage 6: the format line under the artist, when the area leaves room.
+        const float desiredFormatH = std::max(0.060f * s, 0.90f * bodyH);
+        const float artistY = l.allowTitleWrap ? l.infoArtistWrapY : l.infoArtistY;
+        const float artistBottom = artistY - 0.5f * l.infoArtistH;
+        if (artistBottom - 0.03f - desiredFormatH >= kAreaBot) {
+            l.showFormat = true;
+            l.infoFormatH = desiredFormatH;
+            l.infoFormatY = artistBottom - 0.03f - 0.5f * desiredFormatH;
+        }
     }
     return l;
 }
@@ -742,11 +797,19 @@ inline MusicViewLayout computeMusicViewLayout(float uiTextScale) {
 }
 
 // Hit test in screen model coordinates (x -1.6..1.6, y -0.9..0.9) matching the layout drawn.
-inline int hitTestMusicView(const MusicViewLayout& ml, float mx, float my, int first, int rowCount, bool linked = false) {
+// `lyricsTab`: the panel shows the Lyrics tab (MU1 stage 6) — the queue rows and the save
+// buttons belong to the Queue tab and are not hit then; the tabs stay active.
+inline int hitTestMusicView(const MusicViewLayout& ml, float mx, float my, int first, int rowCount,
+                            bool linked = false, bool lyricsTab = false) {
     if (!ml.showQueuePanel || ml.visibleRows <= 0) return kMusicHitNone;
     if (std::fabs(mx - ml.panelCx) > ml.panelHw || std::fabs(my - ml.panelCy) > ml.panelHh) {
         return kMusicHitNone;
     }
+    if (ml.tabW > 0.0f && std::fabs(my - ml.tabY) <= ml.tabHalfH) {
+        if (std::fabs(mx - ml.tabQueueCx) <= 0.5f * ml.tabW) return kMusicHitTabQueue;
+        if (std::fabs(mx - ml.tabLyricsCx) <= 0.5f * ml.tabW) return kMusicHitTabLyrics;
+    }
+    if (lyricsTab) return kMusicHitList;
     if (std::fabs(my - ml.headerY) <= ml.saveHalfHeight()) {
         if (mx >= ml.saveNewLeft() && mx <= ml.saveRight()) return kMusicHitSaveNewPlaylist;
         if (linked && mx >= ml.saveLeft() && mx <= ml.saveLeft() + ml.saveWidth()) return kMusicHitSavePlaylist;
@@ -778,6 +841,21 @@ inline int followMusicQueueTrack(int first, int current, int count, int visibleR
         first = std::max(0, current - std::min(2, visibleRows / 2));
     }
     return clampMusicQueueScroll(first, count, visibleRows);
+}
+
+// MU1 stage 6: the synced-lyrics window sent to the renderer. `scroll` is the manual offset in
+// lines from the sounding line (stick up = earlier lines, as in the queue and the plain tab);
+// the line held at the panel centre is `focus` (the sounding line plus the offset, clamped to
+// the song), and the window is built around it — so a scroll can never move the sent rows out
+// of the panel, and the start / end of a long song are reachable. Pure: tested headless.
+inline void syncedLyricWindow(int total, int active, int scroll, int& first, int& last, int& focus) {
+    if (total <= 0) {
+        first = last = focus = 0;
+        return;
+    }
+    focus = std::clamp((active >= 0 ? active : 0) + scroll, 0, total - 1);
+    first = std::clamp(focus - 12, 0, total - 1);
+    last = std::min(total, first + 40);
 }
 
 struct MusicQueueScrollState {
