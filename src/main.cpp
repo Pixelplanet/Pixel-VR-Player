@@ -5,8 +5,11 @@
 #include "util/logging.hpp"
 #include "xr/vr_app_manifest.hpp"
 #include "xr/openxr_headers.hpp"
+#include "xr/xr_result.hpp"
 
 #include <csignal>
+#include <cstdio>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -36,26 +39,293 @@ void on_signal(int) {
     }
 }
 
-// Headless: lists the OpenXR runtime's instance extensions (no session needed),
-// so we can see which controller render-model extensions are available.
+// Name of an XrResult for the xrext report. With a live instance the runtime
+// names the result (xrResultToString); without one (loader-level failures,
+// e.g. no active runtime at all) a table covers the codes the loader itself
+// returns, falling back to the numeric value.
+const char* xrResultName(XrInstance instance, XrResult result, char* buffer) {
+    if (instance != XR_NULL_HANDLE) {
+        return pixelvr::xr_result_string(instance, result, buffer);
+    }
+    switch (result) {
+        case XR_SUCCESS: return "XR_SUCCESS";
+        case XR_TIMEOUT_EXPIRED: return "XR_TIMEOUT_EXPIRED";
+        case XR_SESSION_LOSS_PENDING: return "XR_SESSION_LOSS_PENDING";
+        case XR_EVENT_UNAVAILABLE: return "XR_EVENT_UNAVAILABLE";
+        case XR_SPACE_BOUNDS_UNAVAILABLE: return "XR_SPACE_BOUNDS_UNAVAILABLE";
+        case XR_SESSION_NOT_FOCUSED: return "XR_SESSION_NOT_FOCUSED";
+        case XR_FRAME_DISCARDED: return "XR_FRAME_DISCARDED";
+        case XR_ERROR_VALIDATION_FAILURE: return "XR_ERROR_VALIDATION_FAILURE";
+        case XR_ERROR_RUNTIME_FAILURE: return "XR_ERROR_RUNTIME_FAILURE";
+        case XR_ERROR_OUT_OF_MEMORY: return "XR_ERROR_OUT_OF_MEMORY";
+        case XR_ERROR_API_VERSION_UNSUPPORTED: return "XR_ERROR_API_VERSION_UNSUPPORTED";
+        case XR_ERROR_INITIALIZATION_FAILED: return "XR_ERROR_INITIALIZATION_FAILED";
+        case XR_ERROR_FUNCTION_UNSUPPORTED: return "XR_ERROR_FUNCTION_UNSUPPORTED";
+        case XR_ERROR_FEATURE_UNSUPPORTED: return "XR_ERROR_FEATURE_UNSUPPORTED";
+        case XR_ERROR_EXTENSION_NOT_PRESENT: return "XR_ERROR_EXTENSION_NOT_PRESENT";
+        case XR_ERROR_LIMIT_REACHED: return "XR_ERROR_LIMIT_REACHED";
+        case XR_ERROR_SIZE_INSUFFICIENT: return "XR_ERROR_SIZE_INSUFFICIENT";
+        case XR_ERROR_HANDLE_INVALID: return "XR_ERROR_HANDLE_INVALID";
+        case XR_ERROR_INSTANCE_LOST: return "XR_ERROR_INSTANCE_LOST";
+        case XR_ERROR_SESSION_RUNNING: return "XR_ERROR_SESSION_RUNNING";
+        case XR_ERROR_SESSION_NOT_RUNNING: return "XR_ERROR_SESSION_NOT_RUNNING";
+        case XR_ERROR_SESSION_LOST: return "XR_ERROR_SESSION_LOST";
+        case XR_ERROR_SYSTEM_INVALID: return "XR_ERROR_SYSTEM_INVALID";
+        case XR_ERROR_PATH_INVALID: return "XR_ERROR_PATH_INVALID";
+        case XR_ERROR_PATH_COUNT_EXCEEDED: return "XR_ERROR_PATH_COUNT_EXCEEDED";
+        case XR_ERROR_PATH_FORMAT_INVALID: return "XR_ERROR_PATH_FORMAT_INVALID";
+        case XR_ERROR_PATH_UNSUPPORTED: return "XR_ERROR_PATH_UNSUPPORTED";
+        case XR_ERROR_LAYER_INVALID: return "XR_ERROR_LAYER_INVALID";
+        case XR_ERROR_LAYER_LIMIT_EXCEEDED: return "XR_ERROR_LAYER_LIMIT_EXCEEDED";
+        case XR_ERROR_SWAPCHAIN_RECT_INVALID: return "XR_ERROR_SWAPCHAIN_RECT_INVALID";
+        case XR_ERROR_SWAPCHAIN_FORMAT_UNSUPPORTED: return "XR_ERROR_SWAPCHAIN_FORMAT_UNSUPPORTED";
+        case XR_ERROR_ACTION_TYPE_MISMATCH: return "XR_ERROR_ACTION_TYPE_MISMATCH";
+        case XR_ERROR_SESSION_NOT_READY: return "XR_ERROR_SESSION_NOT_READY";
+        case XR_ERROR_SESSION_NOT_STOPPING: return "XR_ERROR_SESSION_NOT_STOPPING";
+        case XR_ERROR_TIME_INVALID: return "XR_ERROR_TIME_INVALID";
+        case XR_ERROR_REFERENCE_SPACE_UNSUPPORTED: return "XR_ERROR_REFERENCE_SPACE_UNSUPPORTED";
+        case XR_ERROR_FILE_ACCESS_ERROR: return "XR_ERROR_FILE_ACCESS_ERROR";
+        case XR_ERROR_FILE_CONTENTS_INVALID: return "XR_ERROR_FILE_CONTENTS_INVALID";
+        case XR_ERROR_FORM_FACTOR_UNSUPPORTED: return "XR_ERROR_FORM_FACTOR_UNSUPPORTED";
+        case XR_ERROR_FORM_FACTOR_UNAVAILABLE: return "XR_ERROR_FORM_FACTOR_UNAVAILABLE";
+        case XR_ERROR_API_LAYER_NOT_PRESENT: return "XR_ERROR_API_LAYER_NOT_PRESENT";
+        case XR_ERROR_CALL_ORDER_INVALID: return "XR_ERROR_CALL_ORDER_INVALID";
+        case XR_ERROR_GRAPHICS_DEVICE_INVALID: return "XR_ERROR_GRAPHICS_DEVICE_INVALID";
+        case XR_ERROR_POSE_INVALID: return "XR_ERROR_POSE_INVALID";
+        case XR_ERROR_INDEX_OUT_OF_RANGE: return "XR_ERROR_INDEX_OUT_OF_RANGE";
+        case XR_ERROR_VIEW_CONFIGURATION_TYPE_UNSUPPORTED: return "XR_ERROR_VIEW_CONFIGURATION_TYPE_UNSUPPORTED";
+        case XR_ERROR_ENVIRONMENT_BLEND_MODE_UNSUPPORTED: return "XR_ERROR_ENVIRONMENT_BLEND_MODE_UNSUPPORTED";
+        case XR_ERROR_NAME_DUPLICATED: return "XR_ERROR_NAME_DUPLICATED";
+        case XR_ERROR_NAME_INVALID: return "XR_ERROR_NAME_INVALID";
+        case XR_ERROR_ACTIONSET_NOT_ATTACHED: return "XR_ERROR_ACTIONSET_NOT_ATTACHED";
+        case XR_ERROR_ACTIONSETS_ALREADY_ATTACHED: return "XR_ERROR_ACTIONSETS_ALREADY_ATTACHED";
+        case XR_ERROR_LOCALIZED_NAME_DUPLICATED: return "XR_ERROR_LOCALIZED_NAME_DUPLICATED";
+        case XR_ERROR_LOCALIZED_NAME_INVALID: return "XR_ERROR_LOCALIZED_NAME_INVALID";
+        case XR_ERROR_GRAPHICS_REQUIREMENTS_CALL_MISSING: return "XR_ERROR_GRAPHICS_REQUIREMENTS_CALL_MISSING";
+        case XR_ERROR_RUNTIME_UNAVAILABLE: return "XR_ERROR_RUNTIME_UNAVAILABLE";
+        default:
+            std::snprintf(buffer, XR_MAX_RESULT_STRING_SIZE, "XrResult(%d)",
+                          static_cast<int>(result));
+            return buffer;
+    }
+}
+
+// Name of an environment blend mode for the xrext report: "OPAQUE",
+// "ADDITIVE", "ALPHA_BLEND", or the numeric value for anything unknown.
+const char* blendModeName(XrEnvironmentBlendMode mode, char* buffer, std::size_t size) {
+    switch (mode) {
+        case XR_ENVIRONMENT_BLEND_MODE_OPAQUE: return "OPAQUE";
+        case XR_ENVIRONMENT_BLEND_MODE_ADDITIVE: return "ADDITIVE";
+        case XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND: return "ALPHA_BLEND";
+        default:
+            std::snprintf(buffer, size, "unknown value %d", static_cast<int>(mode));
+            return buffer;
+    }
+}
+
+// Destroys the OpenXR instance when the scope ends, so every return path of
+// run_xrext releases it.
+struct XrInstanceGuard {
+    XrInstance handle = XR_NULL_HANDLE;
+    XrInstanceGuard() = default;
+    ~XrInstanceGuard() {
+        if (handle != XR_NULL_HANDLE) xrDestroyInstance(handle);
+    }
+    XrInstanceGuard(const XrInstanceGuard&) = delete;
+    XrInstanceGuard& operator=(const XrInstanceGuard&) = delete;
+};
+
+// Headless: lists the OpenXR runtime's instance extensions and reports what
+// the runtime offers for passthrough — the environment blend modes of the
+// primary stereo view, the passthrough-related extensions, and the stereo
+// view sizes. No session, no swapchains, no rendering: a minimal instance
+// without any graphics binding extension is enough to enumerate all of this.
+//
+// Every failure is logged with its XrResult name and the report continues
+// where it can. Exit code 0 when the instance could be created, non-zero
+// otherwise (e.g. no active OpenXR runtime). The instance is destroyed on
+// every path. The last line of a run that got an instance is the verdict:
+// "passthrough: possible (ALPHA_BLEND offered)" when the runtime offers the
+// ALPHA_BLEND environment blend mode, else "passthrough: not offered by this
+// runtime" (passthrough extensions, if any, are reported in their own lines).
 int run_xrext() {
+    char resultBuf[XR_MAX_RESULT_STRING_SIZE];
+
+    // --- Instance extensions (no instance needed for this) ------------------
     uint32_t count = 0;
-    if (XR_FAILED(xrEnumerateInstanceExtensionProperties(nullptr, 0, &count,
-                                                         nullptr))) {
-        PIXELVR_LOG_ERROR("xrext: enumerate failed");
+    XrResult res = xrEnumerateInstanceExtensionProperties(nullptr, 0, &count, nullptr);
+    if (XR_FAILED(res)) {
+        PIXELVR_LOG_ERROR("xrext: xrEnumerateInstanceExtensionProperties failed: %s"
+                          " (no active OpenXR runtime? Start SteamVR once, or point"
+                          " XR_RUNTIME_JSON at the runtime's JSON)",
+                          xrResultName(XR_NULL_HANDLE, res, resultBuf));
         return 1;
     }
-    std::vector<XrExtensionProperties> props(count,
-                                             {XR_TYPE_EXTENSION_PROPERTIES});
-    if (XR_FAILED(xrEnumerateInstanceExtensionProperties(nullptr, count, &count,
-                                                         props.data()))) {
-        PIXELVR_LOG_ERROR("xrext: enumerate(2) failed");
+    std::vector<XrExtensionProperties> props(count, {XR_TYPE_EXTENSION_PROPERTIES});
+    res = xrEnumerateInstanceExtensionProperties(nullptr, count, &count, props.data());
+    if (XR_FAILED(res)) {
+        PIXELVR_LOG_ERROR("xrext: xrEnumerateInstanceExtensionProperties(2) failed: %s",
+                          xrResultName(XR_NULL_HANDLE, res, resultBuf));
         return 1;
     }
     PIXELVR_LOG_INFO("xrext: %u extensions", count);
     for (const auto& p : props) {
         PIXELVR_LOG_INFO("xrext: %s v%u", p.extensionName, p.extensionVersion);
     }
+
+    auto hasExt = [&](const char* name) {
+        for (const auto& p : props) {
+            if (std::strcmp(p.extensionName, name) == 0) return true;
+        }
+        return false;
+    };
+
+    // --- Passthrough-related extensions offered (public names only) ---------
+    // XR_META_passthrough_* is matched by prefix so new Meta passthrough
+    // extensions show up without a code change.
+    PIXELVR_LOG_INFO("xrext: passthrough-related extensions:");
+    for (const char* name : {"XR_FB_passthrough", "XR_HTC_passthrough",
+                             "XR_EXT_composition_layer_inverted_alpha",
+                             "XR_FB_composition_layer_alpha_blend"}) {
+        PIXELVR_LOG_INFO("xrext:   %s: %s", name, hasExt(name) ? "yes" : "no");
+    }
+    static constexpr char kMetaPassthroughPrefix[] = "XR_META_passthrough_";
+    bool anyMetaPassthrough = false;
+    for (const auto& p : props) {
+        if (std::strncmp(p.extensionName, kMetaPassthroughPrefix,
+                         sizeof(kMetaPassthroughPrefix) - 1) == 0) {
+            anyMetaPassthrough = true;
+            PIXELVR_LOG_INFO("xrext:   %s: yes", p.extensionName);
+        }
+    }
+    if (!anyMetaPassthrough) {
+        PIXELVR_LOG_INFO("xrext:   XR_META_passthrough_*: no");
+    }
+
+    // --- Minimal instance: enumerating systems, views and blend modes needs
+    // no extension, so none (in particular no graphics binding) is enabled. --
+    XrInstanceCreateInfo createInfo{XR_TYPE_INSTANCE_CREATE_INFO};
+    std::strncpy(createInfo.applicationInfo.applicationName, "pixelvr-xrext",
+                 XR_MAX_APPLICATION_NAME_SIZE - 1);
+    createInfo.applicationInfo.applicationVersion = 1;
+    std::strncpy(createInfo.applicationInfo.engineName, "PixelVR",
+                 XR_MAX_ENGINE_NAME_SIZE - 1);
+    createInfo.applicationInfo.engineVersion = 1;
+    // SteamVR rejects a 1.1 apiVersion with XR_ERROR_INITIALIZATION_FAILED
+    // (see XrContext::createInstanceAndSystem), so request 1.0.
+    createInfo.applicationInfo.apiVersion = XR_MAKE_VERSION(1, 0, 0);
+    createInfo.enabledExtensionCount = 0;
+    createInfo.enabledExtensionNames = nullptr;
+
+    XrInstanceGuard instance;
+    res = xrCreateInstance(&createInfo, &instance.handle);
+    if (XR_FAILED(res)) {
+        PIXELVR_LOG_ERROR("xrext: xrCreateInstance failed: %s"
+                          " (no active OpenXR runtime? Start SteamVR once, or point"
+                          " XR_RUNTIME_JSON at the runtime's JSON)",
+                          xrResultName(XR_NULL_HANDLE, res, resultBuf));
+        return 1;
+    }
+
+    // The verdict line, printed once at the end of every run that got an
+    // instance (also on the paths below that cannot report blend modes).
+    bool alphaBlendOffered = false;
+    auto printVerdict = [&]() {
+        std::fprintf(stderr, "%s\n", alphaBlendOffered
+                         ? "passthrough: possible (ALPHA_BLEND offered)"
+                         : "passthrough: not offered by this runtime");
+    };
+
+    XrInstanceProperties instanceProps{XR_TYPE_INSTANCE_PROPERTIES};
+    res = xrGetInstanceProperties(instance.handle, &instanceProps);
+    if (XR_FAILED(res)) {
+        PIXELVR_LOG_ERROR("xrext: xrGetInstanceProperties failed: %s",
+                          xrResultName(instance.handle, res, resultBuf));
+    } else {
+        PIXELVR_LOG_INFO("xrext: runtime: %s %u.%u.%u", instanceProps.runtimeName,
+                         XR_VERSION_MAJOR(instanceProps.runtimeVersion),
+                         XR_VERSION_MINOR(instanceProps.runtimeVersion),
+                         XR_VERSION_PATCH(instanceProps.runtimeVersion));
+    }
+
+    // --- HMD system -----------------------------------------------------------
+    XrSystemGetInfo systemInfo{XR_TYPE_SYSTEM_GET_INFO};
+    systemInfo.formFactor = XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY;
+    XrSystemId systemId = XR_NULL_SYSTEM_ID;
+    res = xrGetSystem(instance.handle, &systemInfo, &systemId);
+    if (XR_FAILED(res)) {
+        PIXELVR_LOG_ERROR("xrext: xrGetSystem (head-mounted display) failed: %s",
+                          xrResultName(instance.handle, res, resultBuf));
+        printVerdict();
+        return 0;  // the instance worked; there is just no HMD system to report
+    }
+
+    XrSystemProperties systemProps{XR_TYPE_SYSTEM_PROPERTIES};
+    res = xrGetSystemProperties(instance.handle, systemId, &systemProps);
+    if (XR_FAILED(res)) {
+        PIXELVR_LOG_ERROR("xrext: xrGetSystemProperties failed: %s",
+                          xrResultName(instance.handle, res, resultBuf));
+    } else {
+        PIXELVR_LOG_INFO("xrext: system: %s (vendor id 0x%04X)", systemProps.systemName,
+                         systemProps.vendorId);
+    }
+
+    // --- View configuration views for primary stereo (recommended size) ------
+    uint32_t viewCount = 0;
+    res = xrEnumerateViewConfigurationViews(instance.handle, systemId,
+                                            XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO,
+                                            0, &viewCount, nullptr);
+    if (XR_FAILED(res)) {
+        PIXELVR_LOG_ERROR("xrext: xrEnumerateViewConfigurationViews failed: %s",
+                          xrResultName(instance.handle, res, resultBuf));
+    } else {
+        std::vector<XrViewConfigurationView> views(viewCount,
+                                                   {XR_TYPE_VIEW_CONFIGURATION_VIEW});
+        res = xrEnumerateViewConfigurationViews(instance.handle, systemId,
+                                                XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO,
+                                                viewCount, &viewCount, views.data());
+        if (XR_FAILED(res)) {
+            PIXELVR_LOG_ERROR("xrext: xrEnumerateViewConfigurationViews(2) failed: %s",
+                              xrResultName(instance.handle, res, resultBuf));
+        } else {
+            for (uint32_t i = 0; i < viewCount; ++i) {
+                PIXELVR_LOG_INFO("xrext: view %u: recommended %ux%u, max %ux%u", i,
+                                 views[i].recommendedImageRectWidth,
+                                 views[i].recommendedImageRectHeight,
+                                 views[i].maxImageRectWidth, views[i].maxImageRectHeight);
+            }
+        }
+    }
+
+    // --- Environment blend modes for primary stereo ---------------------------
+    uint32_t blendCount = 0;
+    res = xrEnumerateEnvironmentBlendModes(instance.handle, systemId,
+                                           XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO,
+                                           0, &blendCount, nullptr);
+    if (XR_FAILED(res)) {
+        PIXELVR_LOG_ERROR("xrext: xrEnumerateEnvironmentBlendModes failed: %s",
+                          xrResultName(instance.handle, res, resultBuf));
+    } else {
+        std::vector<XrEnvironmentBlendMode> modes(blendCount);
+        res = xrEnumerateEnvironmentBlendModes(instance.handle, systemId,
+                                               XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO,
+                                               blendCount, &blendCount, modes.data());
+        if (XR_FAILED(res)) {
+            PIXELVR_LOG_ERROR("xrext: xrEnumerateEnvironmentBlendModes(2) failed: %s",
+                              xrResultName(instance.handle, res, resultBuf));
+        } else {
+            for (uint32_t i = 0; i < blendCount; ++i) {
+                char nameBuf[32];
+                PIXELVR_LOG_INFO("xrext: environment blend mode: %s",
+                                 blendModeName(modes[i], nameBuf, sizeof(nameBuf)));
+                if (modes[i] == XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND) {
+                    alphaBlendOffered = true;
+                }
+            }
+        }
+    }
+
+    printVerdict();
     return 0;
 }
 

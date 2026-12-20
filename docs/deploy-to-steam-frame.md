@@ -262,6 +262,31 @@ Requirements:
 
 ---
 
+## Checking what the runtime offers
+
+`pixelvr --xrext` prints the active OpenXR runtime's instance extensions and,
+without starting a session or rendering anything, what the runtime offers for
+**passthrough**: it creates a minimal instance (no graphics binding extension
+needed), then prints the HMD system name and vendor id, the recommended per-eye
+view size for primary stereo, every environment blend mode offered for primary
+stereo (`OPAQUE` / `ADDITIVE` / `ALPHA_BLEND`), and whether the passthrough
+extensions (`XR_FB_passthrough`, `XR_HTC_passthrough`, `XR_META_passthrough_*`,
+`XR_EXT_composition_layer_inverted_alpha`, `XR_FB_composition_layer_alpha_blend`)
+are offered. The last line is the verdict — `passthrough: possible (ALPHA_BLEND
+offered)` or `passthrough: not offered by this runtime`. The exit code is 0 when
+an instance could be created and non-zero when no runtime answered; every
+failure is printed with its `XrResult` name and the report continues where it
+can. Run it on the headset with SteamVR up (launch it once from the Steam
+library first if a plain SSH run finds no runtime):
+
+```bash
+ssh steamos@frame '~/PixelVRPlayer/launch.sh --xrext'
+# or the deploy.sh staging folder:
+ssh steamos@frame '~/devkit-game/PixelVRPlayer/launch.sh --xrext'
+```
+
+---
+
 ## Taking in-headset screenshots
 
 To capture real in-headset screenshots directly from the SteamVR compositor while the app is running:
