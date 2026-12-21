@@ -40,10 +40,11 @@ public:
     FrameStepWorker& operator=(const FrameStepWorker&) = delete;
 
     // Only one request in flight. A completed request with width == 0 could not find a frame.
-    // direction 0 (live scrub): a picture at or before `anchor`: its keyframe's first picture, decoded on
-    // towards the anchor for up to 120 ms (a later request in the same GOP continues without a seek).
-    // Nothing new to show: the result is empty with `*same` set.
-    void request(int64_t anchor, int direction, std::chrono::steady_clock::time_point deadline);
+    // direction 0 (live scrub): a picture at or before `anchor`: its keyframe's first picture; with
+    // `creep` (the position rests) decoded on towards the anchor for up to 120 ms (a later request in
+    // the same GOP continues without a seek). Nothing new to show: the result is empty with `*same` set.
+    // Previews decode on four threads, frame steps on every core.
+    void request(int64_t anchor, int direction, std::chrono::steady_clock::time_point deadline, bool creep = false);
     bool take(VideoFrame& out, bool* same = nullptr);
 
 private:

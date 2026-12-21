@@ -375,6 +375,23 @@ public:
         // lyrics came from LRCLIB (the "Lyrics from LRCLIB" source line).
         int lyricsOnline = 0;
         bool lyricsFromOnline = false;
+        // Smooth synced lyrics (lyrics plan 2026-12-21): the fractional absolute line held at the eye position
+        // (it glides between lines), each sent row's emphasis (0..1, parallel to lyricRows: size, face, glow
+        // and brightness cross-fade with it), the block's fade-in, the lyrics' identity (the per-line wrap
+        // cache's key), an instrumental break's dots (its absolute line, fill 0..1). lyricsOnline 8: online
+        // lookups need an artist tag; 9: "Try another match" found no other.
+        float lyricDisplayed = 0.0f;
+        std::vector<float> lyricEmph;
+        float lyricAlpha = 1.0f;
+        uint64_t lyricContent = 0;
+        int lyricGapLine = -1;
+        float lyricGapFill = 0.0f;
+        // The tools button and row (pixelvr::kLyricsTools* mask) and the timing nudge they show.
+        int lyricsTools = 0;
+        int lyricsNudgeMs = 0;
+        // A maximized screen's Now Playing volume row: this screen's volume / mute.
+        float volume = 1.0f;
+        bool muted = false;
     };
     // Whether an empty Lyrics tab shows its "Search online" button (hit tests and drawing agree on it).
     static bool musicLyricsOnlineShown(const MusicView& mv) {
@@ -395,6 +412,12 @@ public:
         kMusicLyricsFollow = pixelvr::kMusicHitLyricsFollow,
         kMusicLyricsSeek = pixelvr::kMusicHitLyricsSeek,
         kMusicLyricsOnline = pixelvr::kMusicHitLyricsOnline,
+        kMusicLyricsTools = pixelvr::kMusicHitLyricsTools,
+        kMusicLyricsNudgeMinus = pixelvr::kMusicHitLyricsNudgeMinus,
+        kMusicLyricsNudgePlus = pixelvr::kMusicHitLyricsNudgePlus,
+        kMusicLyricsNudgeReset = pixelvr::kMusicHitLyricsNudgeReset,
+        kMusicLyricsAnother = pixelvr::kMusicHitLyricsAnother,
+        kMusicLyricsRemove = pixelvr::kMusicHitLyricsRemove,
         kMusicTabUnavailable = pixelvr::kMusicHitTabUnavailable,
         kMusicPlayedBar = pixelvr::kMusicHitPlayedBar
     };
@@ -407,10 +430,6 @@ public:
             musicViews_[slot] = view;
             if (!view.active) musicAdaptive_[slot] = {};
         }
-    }
-    int musicVisibleRows(int slot) const {
-        if (slot < 0 || slot > kMusicPanelViewSlot || !musicAdaptive_[slot].valid) return kMusicRows;
-        return musicLayouts_[slot].visibleRows;
     }
     // A screen's music layout as last drawn (valid with musicLayoutValid).
     const MusicViewLayout& musicLayout(int slot) const {
@@ -467,6 +486,10 @@ public:
         bool shuffle = false;
         std::string cover;     // the track's path (the cover thumbnail's key)
         std::string status;    // a network pause's message (replaces the times)
+        // A refusal / result for a click on the panel (e.g. why Maximize did nothing) as a pill under the
+        // header: the hub's toast is not on screen while the panel is (the hub is closed then).
+        std::string notice;
+        bool noticeWarn = false;
     };
     void setMusicPanel(const MusicPanel& p);
     // True while the panel is on screen (its layer or the eye-pass fallback draws it).
@@ -706,6 +729,8 @@ public:
     }
     // Timeline hover preview image (RGBA), shown above the scrub time bubble.
     void updateScrubPreview(const uint8_t* rgba, int width, int height, double seconds);
+    // Hides the timeline thumbnail (kept for later) while a live scrub shows the pictures on the screen.
+    void setScrubPreviewHidden(bool hidden) { scrubPreviewHidden_ = hidden; }
     void clearScrubPreview();
     int browserFirst() const { return browserFirst_; }
     void setBrowserFirst(int first) { browserFirst_ = first < 0 ? 0 : first; }
@@ -2017,14 +2042,16 @@ private:
     static std::string musicRowCoverThumbKey(const std::string& key) { return "mrc:" + key; }
     MusicViewLayout musicLayouts_[kMaxVideoSlots + 1];
     MusicViewAdaptiveState musicAdaptive_[kMaxVideoSlots + 1];
-    // MU1 stage 6: the word-wrapped lyric lines, cached per slot keyed by (serial, width, scale)
-    // so the wrap (a binary search with a substring per step) runs only when the window or the
-    // layout changes, not per eye per frame.
+    // MU1 stage 6: the word-wrapped lyric lines, cached per slot and per line keyed by (content, width,
+    // scale) so the wrap (a binary search with a substring per step) runs once per line, not per eye per
+    // frame or per window move.
     struct LyricWrapCache {
-        uint64_t serial = 0;
+        uint64_t content = 0;  // MusicView::lyricContent
         float maxW = 0.0f;
         float scale = 0.0f;
-        std::vector<std::pair<int, std::string>> lines;  // (absolute line, wrapped text)
+        bool synced = false;
+        std::vector<std::vector<std::string>> lines;  // per absolute line: its wrapped rows (once `done`)
+        std::vector<char> done;
     };
     LyricWrapCache lyricWrapCache_[kMaxVideoSlots + 1];  // per window: the screens, then the panel
     float headPos_[3] = {0.0f, 0.0f, 0.0f};
@@ -2416,6 +2443,7 @@ private:
     bool pointerSuppressed_ = false;
     int pointerButton_ = -1;
     bool pointerOnTimeline_ = false;
+    bool scrubPreviewHidden_ = false;  // setScrubPreviewHidden
     float pointerScrub_ = 0.0f;
 
     VkCommandPool commandPool_ = VK_NULL_HANDLE;

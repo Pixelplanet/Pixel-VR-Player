@@ -6,6 +6,7 @@
 #include "media/folder_cover.hpp"
 #include "media/folder_scan.hpp"
 #include "media/frame_step.hpp"
+#include "media/keyframe_feed.hpp"
 #include "media/lyrics.hpp"
 #include "media/side_media_source.hpp"
 #include "media/subtitle_text.hpp"
@@ -98,6 +99,12 @@ namespace {
 // Process-wide: files whose hardware session reported decode errors (they open in software from then
 // on), and when the last hardware session was opened (a minimum gap between two: see decoder_policy.hpp).
 decoder_policy::HwBanList& hwBanList() {
+    static decoder_policy::HwBanList* b = new decoder_policy::HwBanList;
+    return *b;
+}
+// Files whose hardware scrub previews went wrong in this run: their later gestures use the software
+// step decoder (playback keeps the hardware; that is hwBanList's decision).
+decoder_policy::HwBanList& scrubHwBanList() {
     static decoder_policy::HwBanList* b = new decoder_policy::HwBanList;
     return *b;
 }
@@ -1610,6 +1617,10 @@ struct MediaEngine::Impl {
     static constexpr int kOutSampleRate = 48000;
     static constexpr int kOutChannels = 2;
     std::atomic<double> masterClock{0.0};
+    // Audio files: old-track time = playClock + this while a gapless change is pending (heardPosition), and
+    // the measured output latency the clock does not cover (audioThreadLoop, every 2 s).
+    std::atomic<double> audioClockShift{0.0};
+    std::atomic<double> audioOutputSkew{0.0};
 #ifdef PIXELVR_HAVE_PULSE
     pa_simple* pa = nullptr;
     struct AudioChunk {
@@ -1677,6 +1688,85 @@ struct MediaEngine::Impl {
     std::atomic<bool> scrubWasPlaying{false};
     double scrubStartPos = 0.0;      // guarded by mutex
     bool stepIsPreview = false;      // guarded by mutex
+    // Hardware scrub previews (decoder_policy.hpp section 5): the gesture's path (ScrubPath, chosen in
+    // beginScrub, Software again after any trouble), the request the decode thread serves next, and why
+    // the session cannot take previews right now (kept current by the decode thread; nullptr: it can).
+    std::atomic<int> scrubPath{0};
+    std::atomic<const char*> scrubHwRefusalNow{"no picture yet"};
+    int scrubPathMode = 0;           // setScrubPathMode (tests)
+    struct HwScrubRequest {
+        int64_t anchor = 0;
+        bool rest = false;
+        uint64_t gesture = 0;        // scrubGesture it belongs to
+        bool pending = false;        // not yet taken by the decode thread
+        bool inFlight = false;       // taken, not answered yet
+        bool sameReady = false;      // answered "nothing new": the screen's next poll finishes the step
+        uint64_t id = 0;             // scrubPreview() counts them (hwScrubSeq): an answer is for this one only
+        std::chrono::steady_clock::time_point askedAt{};
+    };
+    HwScrubRequest hwScrubReq;       // guarded by mutex
+    uint64_t hwScrubSeq = 0;         // guarded by mutex
+    uint64_t scrubGesture = 0;       // guarded by mutex; beginScrub() counts them
+    MediaEngine::ScrubStats scrubStatsNow;  // guarded by mutex
+    bool hwPreviewPushing = false;   // decode thread: the frame being queued is a preview (kept by pushDrm)
+    uint64_t hwPreviewPushId = 0;    // decode thread: the request that preview answers
+    // The screen still waits for the answer to hardware request `id` (mutex held). A request that ran
+    // past the screen's deadline (failed), or one a newer request replaced, is answered by nobody: its
+    // picture would otherwise answer the next request and leave that one's picture stuck in the queue.
+    bool hwPreviewCurrentLocked(uint64_t id) const {
+        return id != 0 && hwScrubReq.id == id && hwScrubReq.inFlight && !hwScrubReq.pending && stepIsPreview &&
+               stepStatus == FrameStepStatus::Busy;
+    }
+    bool dropStalePreview() const { return hwPreviewPushing && !hwPreviewCurrentLocked(hwPreviewPushId); }
+    // Playback frames are not queued while hardware previews own the session (their capture buffers
+    // would stay out of the decoder); the release seek starts playback again from scratch.
+    bool dropPlaybackFrames() const {
+        return scrubActive.load() && scrubPath.load() == static_cast<int>(decoder_policy::ScrubPath::Hardware) &&
+               !hwPreviewPushing;
+    }
+    // A preview reached the screen: the gesture's numbers.
+    void notePreviewShownLocked() {
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - hwScrubReq.askedAt).count();
+        ++scrubStatsNow.previews;
+        scrubStatsNow.sumMs += ms;
+        scrubStatsNow.maxMs = std::max(scrubStatsNow.maxMs, ms);
+    }
+    // A preview that cannot be made: failed, without switching the screen to the CPU path.
+    void failPreviewLocked() {
+        stepStatus = FrameStepStatus::Failed;
+        hwScrubReq.inFlight = false;  // (a hardware answer still coming is dropped: hwPreviewCurrentLocked)
+        hwScrubReq.sameReady = false;
+        ++scrubStatsNow.failed;
+    }
+    // Hands the preview in flight (if any) to the software step decoder.
+    void previewOnSoftwareLocked(int64_t anchor, bool rest) {
+        if (!stepWorker) {
+            const FrameStepWorker::Source source{sourcePath, videoStream, timeBase, stepCodec,
+                                                 frameSeq ? frameSeqFps : 0.0, frameSeqStart, frameSeqRightFirst};
+            stepWorker = std::make_unique<FrameStepWorker>(source);
+        }
+        stepUsesSoftware.store(true);
+        stepDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        stepWorker->request(anchor, 0, stepDeadline, rest);
+    }
+    // The gesture goes on with the software decoder (decode thread or beginScrub; mutex held). A request
+    // the session has not answered goes there too, so no preview is lost.
+    void scrubToSoftwareLocked(const char* why) {
+        scrubPath.store(static_cast<int>(decoder_policy::ScrubPath::Software));
+        scrubStatsNow.hardware = false;
+        scrubStatsNow.why = why;
+        if (hwScrubReq.pending || hwScrubReq.inFlight) {
+            hwScrubReq.pending = hwScrubReq.inFlight = false;
+            if (stepIsPreview && stepStatus == FrameStepStatus::Busy) {
+                if (scrubPathMode == 1) {
+                    failPreviewLocked();  // (hardware only: no fallback)
+                } else {
+                    ++scrubStatsNow.handedOver;
+                    previewOnSoftwareLocked(hwScrubReq.anchor, hwScrubReq.rest);
+                }
+            }
+        }
+    }
     static constexpr std::size_t kMaxQueue = 6;
     std::size_t maxQueue = kMaxQueue;    // effective cap; reduced for huge frames
     std::atomic<bool> usingDrm{false};
@@ -2005,11 +2095,11 @@ struct MediaEngine::Impl {
         // frames, so the decoder is paced by presentation and cannot race ahead of
         // the playback clock.
         while (swQueue.size() >= maxQueue && running.load() &&
-               seekTarget.load() < 0.0) {
+               seekTarget.load() < 0.0 && !dropPlaybackFrames() && !dropStalePreview()) {
             queueCv.wait_for(lock, std::chrono::milliseconds(50));
         }
-        if (!running.load() || seekTarget.load() >= 0.0) {
-            return;  // a stop/seek is pending: drop this stale frame
+        if (!running.load() || seekTarget.load() >= 0.0 || dropPlaybackFrames() || dropStalePreview()) {
+            return;  // a stop/seek is pending (or a hardware scrub holds the session): drop this stale frame
         }
         f.serial = ++serial;
         swQueue.push_back(std::move(f));
@@ -2021,11 +2111,11 @@ struct MediaEngine::Impl {
         // post-seek or startup decode burst can't outrun the playback clock and
         // we never drop decoded hardware frames from the queue.
         while (drmQueue.size() >= maxQueue && running.load() &&
-               seekTarget.load() < 0.0) {
+               seekTarget.load() < 0.0 && !dropPlaybackFrames() && !dropStalePreview()) {
             queueCv.wait_for(lock, std::chrono::milliseconds(50));
         }
-        if (!running.load() || seekTarget.load() >= 0.0) {
-            if (f.fd >= 0) ::close(f.fd);  // stop/seek pending: drop; we own the fd
+        if (!running.load() || seekTarget.load() >= 0.0 || dropPlaybackFrames() || dropStalePreview()) {
+            if (f.fd >= 0) ::close(f.fd);  // stop/seek pending (or a hardware scrub): drop; we own the fd
             return;
         }
         DrmVideoFrame queued = f;
@@ -3553,7 +3643,314 @@ void MediaEngine::Impl::decodeLoop() {
         if (paused.load() && !stepResumePending()) deferredDecoderTrip = why;
         else tripDecoder(why);
     };
+
+    // ---- Live scrub previews on this session (decoder_policy.hpp section 5, SCRUB_HW_PLAN.md b4) ----
+    // While a scrub holds playback, each preview is one keyframe packet fed to the open session: no
+    // flush, no reopen, no new session. The demuxer seeks to the keyframe (index entry), the packet goes
+    // in (H.264 / HEVC: with an end-of-sequence NAL unit after it, so the decoder outputs it at once and
+    // the next keyframe starts a new sequence), and pictures come out until the one with the keyframe's
+    // timestamp: older ones (decoded before the scrub, or pushed out late) are dropped, which hands their
+    // capture buffers straight back. If the picture does not come, the same packet is sent again (at most
+    // kScrubHwMaxPushes) to push it out of a decoder that holds it. Any error, POLLERR, or no picture
+    // within kScrubHwNoFrameMs ends hardware previews for the file (scrubHwBanList); the gesture goes on
+    // with the software step decoder, the session is left alone until the release seek reopens it.
+    const char* demuxerName = (format != nullptr && format->iformat != nullptr) ? format->iformat->name : "";
+    // (A complete keyframe index from the header: MP4 / MOV and Matroska / WebM. MPEG-TS builds its
+    // index while reading, so a lookup ahead of what was played would find a keyframe far behind.)
+    const bool fullIndex = std::strstr(demuxerName, "mov") != nullptr || std::strstr(demuxerName, "matroska") != nullptr;
+    const keyframe_feed::Codec feedCodec = vStream == nullptr ? keyframe_feed::Codec::Other
+                                           : vStream->codecpar->codec_id == AV_CODEC_ID_H264 ? keyframe_feed::Codec::H264
+                                           : vStream->codecpar->codec_id == AV_CODEC_ID_HEVC ? keyframe_feed::Codec::Hevc
+                                                                                            : keyframe_feed::Codec::Other;
+    const int feedNalLength = vStream == nullptr ? -1
+                              : keyframe_feed::nalLengthSize(feedCodec, vStream->codecpar->extradata,
+                                                             static_cast<size_t>(std::max(0, vStream->codecpar->extradata_size)));
+    // (PIXELVR_SCRUB_HW_EOS=0: no end-of-sequence unit; PIXELVR_SCRUB_HW_PUSHES=n: re-sends. Testing.)
+    const char* eosEnv = std::getenv("PIXELVR_SCRUB_HW_EOS");
+    const bool feedEos = eosEnv == nullptr || std::strcmp(eosEnv, "0") != 0;
+    const char* pushEnv = std::getenv("PIXELVR_SCRUB_HW_PUSHES");
+    const int feedMaxPushes = pushEnv != nullptr ? std::clamp(std::atoi(pushEnv), 0, 8) : decoder_policy::kScrubHwMaxPushes;
+    const int64_t halfTicks = std::max<int64_t>(1, std::llround(halfFrame / std::max(1e-9, av_q2d(timeBase))));
+    const long long videoPixels = vStream != nullptr ? static_cast<long long>(vStream->codecpar->width) * vStream->codecpar->height : 0;
+    // A stream with reordering (B-frames): the Iris firmware keeps the keyframe's picture until the next
+    // IRAP picture comes, end-of-sequence unit or not (measured 2026-12-21, HEVC 4K: one re-send each
+    // time). So the copy that pushes it out goes in right after it instead of after the wait.
+    const bool eagerPush = vStream != nullptr && feedCodec != keyframe_feed::Codec::Other && vStream->codecpar->video_delay > 0;
+    AVPacket* keyPacket = av_packet_alloc();
+    AVPacket* feedPacket = av_packet_alloc();
+    std::vector<uint8_t> feedBytes;
+    uint64_t servedGesture = 0;
+    // (The index's last entry is trusted only near the stream's end: keyframe_feed::indexEntryTrusted.)
+    const auto indexTrusted = [&](const AVIndexEntry* e) {
+        if (vStream == nullptr || e == nullptr) return false;
+        const int n = avformat_index_get_entries_count(vStream);
+        const AVIndexEntry* last = n > 0 ? avformat_index_get_entry(vStream, n - 1) : nullptr;
+        if (last == nullptr) return false;
+        const AVRational tb = vStream->time_base;
+        const int64_t start = vStream->start_time != AV_NOPTS_VALUE ? vStream->start_time : 0;
+        const int64_t length = vStream->duration != AV_NOPTS_VALUE && vStream->duration > 0 ? vStream->duration
+                               : format != nullptr && format->duration > 0 ? av_rescale_q(format->duration, AV_TIME_BASE_Q, tb)
+                                                                           : 0;
+        const int64_t slack = av_rescale_q(10, AVRational{1, 1}, tb);  // (a long GOP before the end)
+        return keyframe_feed::indexEntryTrusted(e == last, last->timestamp, length > 0 ? start + length : 0, slack);
+    };
+    int64_t hwShownKeyPos = -1;              // index position of the keyframe whose GOP is on the screen
+    int64_t hwShownTicks = AV_NOPTS_VALUE;   // and that picture's timestamp
+    int hwPreviewLogs = 0;
+    auto updateScrubRefusal = [&] {
+        decoder_policy::ScrubHwConditions c;
+        c.hardwareSession = !audioOnly && codec != nullptr && hwDecoder();
+        c.frameSequential = frameSeq;
+        c.drainedAtEnd = eofFlushed;
+        c.failing = hwFallbackPending || deferredDecoderTrip != nullptr || failedIdle;
+        c.resumePending = resume.anchor != AV_NOPTS_VALUE;
+        c.httpStream = httpSource;
+        c.indexed = fullIndex && vStream != nullptr && avformat_index_get_entries_count(vStream) > 0 &&
+                    keyPacket != nullptr && feedPacket != nullptr;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            c.primed = primed && shownTicks != AV_NOPTS_VALUE;
+        }
+        // (seek() sets displayPos at once and it stays until the target's picture is up: a gesture on the
+        // session then goes to the software decoder, which decodes that picture as playback does.)
+        c.seekPending = seekTarget.load() >= 0.0 || displayPos.load() >= 0.0;
+        scrubHwRefusalNow.store(decoder_policy::scrubHwRefusal(c));
+    };
+    const auto hwScrubActive = [&] {
+        return scrubActive.load() && scrubPath.load() == static_cast<int>(decoder_policy::ScrubPath::Hardware);
+    };
+    // One request from scrubPreview(): answered here (same keyframe, or its picture queued for the screen),
+    // or handed to the software decoder.
+    auto serveHwScrub = [&] {
+        HwScrubRequest req;
+        int64_t shownNow = AV_NOPTS_VALUE;
+        {
+            std::unique_lock<std::mutex> lock(mutex);
+            if (!hwScrubReq.pending || !hwScrubActive()) {
+                queueCv.wait_for(lock, std::chrono::milliseconds(10));
+                return;
+            }
+            hwScrubReq.pending = false;
+            hwScrubReq.inFlight = true;
+            req = hwScrubReq;
+            shownNow = shownTicks;
+        }
+        const auto stillWanted = [&] {
+            return running.load() && seekTarget.load() < 0.0 && hwScrubActive();
+        };
+        // Gives up on the hardware for this gesture (and with `ban`, for the file in this run).
+        const auto toSoftware = [&](const char* why, bool ban) {
+            if (ban) scrubHwBanList().ban(hwBanKey);
+            std::lock_guard<std::mutex> lock(mutex);
+            if (req.gesture != scrubGesture || !scrubActive.load()) return;
+            if (scrubPath.load() == static_cast<int>(decoder_policy::ScrubPath::Hardware)) scrubToSoftwareLocked(why);
+        };
+        if (req.gesture != servedGesture) {
+            // The gesture's first request: what is on the screen now (a playback picture mid-GOP).
+            servedGesture = req.gesture;
+            hwPreviewLogs = 0;
+            hwShownTicks = shownNow;
+            const AVIndexEntry* e = shownNow != AV_NOPTS_VALUE
+                                        ? avformat_index_get_entry_from_timestamp(vStream, shownNow, AVSEEK_FLAG_BACKWARD)
+                                        : nullptr;
+            hwShownKeyPos = e != nullptr ? e->pos : -1;
+        }
+        const auto t0 = clock::now();
+        const AVIndexEntry* key = avformat_index_get_entry_from_timestamp(vStream, req.anchor, AVSEEK_FLAG_BACKWARD);
+        if (key == nullptr) key = avformat_index_get_entry_from_timestamp(vStream, req.anchor, 0);  // (before the first)
+        if (key == nullptr) {
+            toSoftware("no keyframe in the index", false);
+            return;
+        }
+        // The picture on the screen is in this GOP and not after the target: nothing better without
+        // decoding on (keyframes only here).
+        const auto sameAsShown = [&](int64_t pos) {
+            return pos >= 0 && pos == hwShownKeyPos && hwShownTicks != AV_NOPTS_VALUE && req.anchor >= hwShownTicks - halfTicks;
+        };
+        const auto answerSame = [&] {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (req.gesture == scrubGesture && hwPreviewCurrentLocked(req.id)) {
+                hwScrubReq.inFlight = false;
+                hwScrubReq.sameReady = true;  // (as the software decoder's answer: taken by the screen's poll)
+            }
+        };
+        // (The index is by decode time: near a GOP's start it may name the next keyframe; the seek below,
+        // by presentation time, finds the right one, and the packet's position is checked again.)
+        if (sameAsShown(key->pos) && indexTrusted(key)) {
+            answerSame();
+            return;
+        }
+        // The keyframe's packet: a seek to the target itself (MP4 + HEVC: the demuxer only lands on an
+        // open-GOP keyframe that is not after the requested time).
+        if (avformat_seek_file(format, videoStream, INT64_MIN, req.anchor, req.anchor, 0) < 0 &&
+            avformat_seek_file(format, videoStream, INT64_MIN, req.anchor, INT64_MAX, 0) < 0) {
+            toSoftware("the keyframe could not be read", false);
+            return;
+        }
+        bool haveKey = false;
+        while (stillWanted() && clock::now() - t0 < std::chrono::milliseconds(decoder_policy::kScrubHwReadMs)) {
+            av_packet_unref(keyPacket);
+            if (av_read_frame(format, keyPacket) < 0) break;
+            if (keyPacket->stream_index != videoStream) continue;  // (sound, subtitles: not now)
+            if ((keyPacket->flags & AV_PKT_FLAG_KEY) != 0) {
+                haveKey = true;
+                break;
+            }
+        }
+        if (!stillWanted()) {
+            av_packet_unref(keyPacket);
+            return;  // (released or dropped meanwhile: the seek path takes over)
+        }
+        if (!haveKey) {
+            av_packet_unref(keyPacket);
+            toSoftware("the keyframe could not be read", false);
+            return;
+        }
+        const int64_t keyPts = keyPacket->pts != AV_NOPTS_VALUE ? keyPacket->pts : keyPacket->dts;
+        const int64_t keyPos = keyPacket->pos >= 0 ? keyPacket->pos : key->pos;
+        if (sameAsShown(keyPos)) {
+            av_packet_unref(keyPacket);
+            answerSame();
+            return;
+        }
+        AVPacket* feed = keyPacket;
+        if (feedEos && keyframe_feed::withEndOfSequence(feedCodec, feedNalLength, keyPacket->data,
+                                                        static_cast<size_t>(keyPacket->size), feedBytes)) {
+            av_packet_unref(feedPacket);
+            if (av_new_packet(feedPacket, static_cast<int>(feedBytes.size())) == 0 &&
+                av_packet_copy_props(feedPacket, keyPacket) == 0) {
+                std::memcpy(feedPacket->data, feedBytes.data(), feedBytes.size());
+                feed = feedPacket;
+            }
+        }
+        // Feed it and take pictures until its own comes out.
+        const uint32_t pollErrs0 = pollErrs.load(std::memory_order_relaxed);
+        const int64_t pushWaitMs = decoder_policy::scrubHwPushWaitMs(videoPixels);
+        int errors = 0, stale = 0, pushes = 0;
+        bool sent = false, shown = false, lost = false, superseded = false;
+        const auto feedStart = clock::now();
+        auto sentAt = feedStart;
+        auto pushedAt = sentAt;
+        const auto sendFeed = [&]() -> int {
+            const int rc = avcodec_send_packet(codec, feed);
+            if (rc != 0 && rc != AVERROR(EAGAIN)) ++errors;
+            return rc;
+        };
+        if (sendFeed() == 0) {
+            sent = true;
+            sentAt = pushedAt = clock::now();
+        }
+        while (errors == 0 && stillWanted()) {
+            const int rc = avcodec_receive_frame(codec, frame);
+            if (rc == 0) {
+                const int64_t ts = videoTimestamp(*frame);
+                const bool flagged = frame->decode_error_flags != 0 || (frame->flags & AV_FRAME_FLAG_CORRUPT) != 0;
+                if (flagged) ++errors;
+                const bool match = sent && ts != AV_NOPTS_VALUE && std::llabs(ts - keyPts) <= halfTicks;
+                if (match && !flagged) {
+                    uint64_t before = 0;
+                    {
+                        std::lock_guard<std::mutex> lock(mutex);
+                        before = serial;
+                    }
+                    videoDiscardUntil = -1.0;
+                    hwPreviewPushing = true;
+                    hwPreviewPushId = req.id;  // (pushDrm / pushFrame drop it if the screen gave up on it)
+                    process_video();  // (packs it as playback does: dma-buf or NV12 copy, queued for the screen)
+                    hwPreviewPushing = false;
+                    std::lock_guard<std::mutex> lock(mutex);
+                    shown = serial != before;
+                    superseded = !shown && !hwPreviewCurrentLocked(req.id);
+                    lost = !shown && !superseded;
+                }
+                av_frame_unref(frame);
+                if (match) break;
+                ++stale;
+                continue;
+            }
+            if (rc == AVERROR_EOF || (rc != AVERROR(EAGAIN))) {
+                ++errors;  // (a drained or failing session)
+                break;
+            }
+            const auto now = clock::now();
+            if (!sent) {
+                // (A session that never takes the packet: the same limit as one that never answers it.)
+                if (now - feedStart > std::chrono::milliseconds(decoder_policy::kScrubHwNoFrameMs)) break;
+                if (sendFeed() == 0) {
+                    sent = true;
+                    sentAt = pushedAt = now;
+                }
+            } else if (now - sentAt > std::chrono::milliseconds(decoder_policy::kScrubHwNoFrameMs)) {
+                break;
+            } else if (pushes < feedMaxPushes &&
+                       ((eagerPush && pushes == 0) || now - pushedAt >= std::chrono::milliseconds(pushWaitMs))) {
+                if (sendFeed() == 0) {
+                    ++pushes;
+                    pushedAt = now;
+                }
+            }
+            if (pollErrs.load(std::memory_order_relaxed) != pollErrs0) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        av_packet_unref(keyPacket);
+        if (feed == feedPacket) av_packet_unref(feedPacket);
+        if (!stillWanted()) return;
+        decoder_policy::ScrubHwOutcome out;
+        out.frame = shown || superseded;  // (the session answered; the screen had stopped waiting)
+        out.errors = errors;
+        out.pollErrs = pollErrs.load(std::memory_order_relaxed) - pollErrs0;
+        out.waitMs = std::chrono::duration_cast<std::chrono::milliseconds>(clock::now() - sentAt).count();
+        const double ms = std::chrono::duration<double, std::milli>(clock::now() - req.askedAt).count();
+        if (lost) {
+            toSoftware("the picture could not be packed", false);
+            return;
+        }
+        if (decoder_policy::scrubHwTrips(out)) {
+            // (Codec and size only, no name.)
+            PIXELVR_LOG_WARN("MediaEngine: live scrub: hardware preview %s after %lld ms (%d errors, %u POLLERR, %d stale, "
+                             "%d pushes): software previews for this file",
+                             out.frame ? "too slow" : "gave no picture", static_cast<long long>(out.waitMs), out.errors,
+                             out.pollErrs, stale, pushes);
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                scrubStatsNow.stale += stale;
+                scrubStatsNow.pushes += pushes;
+                // (A picture that came, only late, is still shown: only the next ones go to the CPU.)
+                if (out.frame && hwScrubReq.id == req.id) hwScrubReq.inFlight = false;
+            }
+            toSoftware("hardware previews failed for this file", true);
+            return;
+        }
+        if (superseded) {
+            // Not on the screen: what is shown there stays the reference for "same keyframe".
+            std::lock_guard<std::mutex> lock(mutex);
+            scrubStatsNow.stale += stale;
+            scrubStatsNow.pushes += pushes;
+            return;
+        }
+        hwShownKeyPos = keyPos;
+        hwShownTicks = keyPts;
+        if (hwPreviewLogs < 2) {
+            ++hwPreviewLogs;
+            PIXELVR_LOG_INFO("MediaEngine: live scrub: hardware keyframe preview %s %lldx%lld %.0f ms (%lld ms decode, "
+                             "%d stale, %d pushes%s)",
+                             avcodec_get_name(vStream->codecpar->codec_id), static_cast<long long>(vStream->codecpar->width),
+                             static_cast<long long>(vStream->codecpar->height), ms, static_cast<long long>(out.waitMs),
+                             stale, pushes, feed == feedPacket ? ", end of sequence" : "");
+        }
+        std::lock_guard<std::mutex> lock(mutex);
+        scrubStatsNow.stale += stale;
+        scrubStatsNow.pushes += pushes;
+        if (hwScrubReq.id == req.id) hwScrubReq.inFlight = false;
+        // (The screen takes it through latestDrmFrame / latestFrame, which finishes the step.)
+    };
+
     while (running.load()) {
+        updateScrubRefusal();
+        if (hwScrubActive() && scrubHwRefusalNow.load() != nullptr) {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (hwScrubActive()) scrubToSoftwareLocked(scrubHwRefusalNow.load());
+        }
 #ifdef PIXELVR_HAVE_PULSE
         if (uncommitReq.exchange(false)) uncommit();
         if (retired) {
@@ -3735,6 +4132,10 @@ void MediaEngine::Impl::decodeLoop() {
             std::unique_lock<std::mutex> lock(mutex);
             queueCv.wait_for(lock, std::chrono::milliseconds(10));
             continue;  // the stepped picture stays up through the ordinary seek throttle
+        }
+        if (seekTarget.load() < 0.0 && hwScrubActive()) {
+            serveHwScrub();  // (nothing else is read or fed while the scrub owns the session)
+            continue;
         }
         const bool pausedNow = paused.load();
         if (pausedNow) {
@@ -3980,6 +4381,8 @@ void MediaEngine::Impl::decodeLoop() {
     }
 
     fflog::t_pollErrs = nullptr;
+    av_packet_free(&keyPacket);
+    av_packet_free(&feedPacket);
     av_packet_free(&packet);
     av_frame_free(&frame);
 }
@@ -4002,11 +4405,24 @@ void MediaEngine::Impl::audioThreadLoop() {
     auto publishBoundary = [&] {
         boundaryPending = false;
         shift = 0.0;
+        // (Audible first, then the clock moves: an app frame in between sees trackChangeAudible() and
+        // holds its lyrics instead of showing the old track's lyrics at the new track's time.)
+        {
+            std::lock_guard<std::mutex> lk(mutex);
+            if (announced && announced->serial == boundaryTrack) announced->audible = true;
+            settleDisplayLocked();
+        }
+        audioClockShift.store(0.0, std::memory_order_relaxed);
         masterClock.store(playClock.now(), std::memory_order_relaxed);
-        std::lock_guard<std::mutex> lk(mutex);
-        if (announced && announced->serial == boundaryTrack) announced->audible = true;
-        settleDisplayLocked();
     };
+    // Output latency (synced lyrics): what pa_simple_get_latency says is still to be played, against what
+    // playClock assumes (kAudioLeadSec). The median of the last 5 readings, clamped.
+    double skewReadings[5] = {0, 0, 0, 0, 0};
+    int skewCount = 0;
+    bool skewLogged = false;
+    std::chrono::steady_clock::time_point nextSkewProbe = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    audioOutputSkew.store(0.0, std::memory_order_relaxed);
+    audioClockShift.store(0.0, std::memory_order_relaxed);
 
     while (running.load()) {
         if (audioOnly && !paused.load()) {
@@ -4023,6 +4439,7 @@ void MediaEngine::Impl::audioThreadLoop() {
                         writtenTrack = f.track;
                         boundaryPending = false;
                         shift = 0.0;
+                        audioClockShift.store(0.0, std::memory_order_relaxed);
                     } else if (f.track != writtenTrack) {
                         const double fp = std::max(f.pts, 0.0);
                         writtenTrack = f.track;
@@ -4034,9 +4451,11 @@ void MediaEngine::Impl::audioThreadLoop() {
                             // that is past already (the new track's sound came late: a gap, but
                             // nothing of its start is dropped as late below).
                             shift = std::max(lastWrittenEnd, playClock.now()) - fp;
+                            audioClockShift.store(shift, std::memory_order_relaxed);
                             playClock.start(playClock.now() - shift);
                         } else {
                             shift = 0.0;  // (nothing of the old track written: anchored below)
+                            audioClockShift.store(0.0, std::memory_order_relaxed);
                         }
                     }
                 }
@@ -4127,6 +4546,33 @@ void MediaEngine::Impl::audioThreadLoop() {
             if (chunk.pts >= 0.0) lastWrittenEnd = chunk.pts + chunk.duration;
             if (audioOnly) {
                 masterClock.store(playClock.now() + (boundaryPending ? shift : 0.0), std::memory_order_relaxed);
+            }
+            // Every 2 s (audio files, the real sink): how far behind the clock the sound really is.
+            if (audioOnly && pa != nullptr && !boundaryPending && chunk.pts >= 0.0) {
+                const auto nowT = std::chrono::steady_clock::now();
+                if (nowT >= nextSkewProbe) {
+                    nextSkewProbe = nowT + std::chrono::seconds(2);
+                    int lerr = 0;
+                    const pa_usec_t lat = pa_simple_get_latency(pa, &lerr);
+                    if (lat != static_cast<pa_usec_t>(-1) && lerr == 0 && lat < 5000000) {
+                        // The sample heard now is the last written one less the latency still queued.
+                        const double heard = lastWrittenEnd - static_cast<double>(lat) / 1e6;
+                        const double reading = playClock.now() - heard;
+                        skewReadings[skewCount % 5] = reading;
+                        ++skewCount;
+                        const int n = std::min(skewCount, 5);
+                        double sorted[5];
+                        std::copy(skewReadings, skewReadings + n, sorted);
+                        std::sort(sorted, sorted + n);
+                        const double med = std::clamp(sorted[n / 2], -0.1, 0.6);
+                        if (n >= 3) audioOutputSkew.store(med, std::memory_order_relaxed);
+                        if (n >= 3 && !skewLogged) {
+                            skewLogged = true;
+                            PIXELVR_LOG_INFO("Audio: output latency ~%d ms (lyrics offset %+d ms)",
+                                             static_cast<int>(lat / 1000), static_cast<int>(std::lround(med * 1000.0)));
+                        }
+                    }
+                }
             }
         }
     }
@@ -5130,6 +5576,9 @@ void MediaEngine::close() {
         impl_->resetStepLocked();
         impl_->stepSupported = false;
         impl_->scrubActive.store(false);
+        impl_->scrubPath.store(static_cast<int>(decoder_policy::ScrubPath::Undecided));
+        impl_->scrubHwRefusalNow.store("no picture yet");
+        impl_->hwScrubReq = {};
         impl_->releaseReq.store(false);  // wake a decode thread in the seek handshake
         impl_->releaseCv.notify_all();
         impl_->queueCv.notify_all();     // wake a back-pressured decoder to exit
@@ -5463,14 +5912,54 @@ bool MediaEngine::beginScrub() {
         impl_->scrubWasPlaying.store(!impl_->paused.load());
         impl_->paused.store(true);  // (paused() still reports the state from before)
         impl_->scrubActive.store(true);
+        ++impl_->scrubGesture;
+        impl_->hwScrubReq = {};
+        impl_->scrubStatsNow = {};
+        // Where this gesture's previews are decoded (decoder_policy::scrubHwRefusal; the decode thread
+        // keeps scrubHwRefusalNow current for what only it knows).
+        const char* why = impl_->scrubPathMode == 2                       ? "software forced"
+                          : impl_->frameSeq                               ? "frame-sequential 3D"
+                          : scrubHwBanList().banned(impl_->hwBanKey)      ? "hardware previews failed for this file"
+                          : !impl_->primed || impl_->shownTicks == AV_NOPTS_VALUE ? "no picture yet"
+                          : impl_->seekTarget.load() >= 0.0 || impl_->displayPos.load() >= 0.0 ? "a seek is pending"
+                                                                          : impl_->scrubHwRefusalNow.load();
+        if (why == nullptr) {
+            impl_->scrubPath.store(static_cast<int>(decoder_policy::ScrubPath::Hardware));
+            impl_->scrubStatsNow.hardware = true;
+            // The frames decoded ahead go back to the decoder now (their capture buffers); the picture
+            // on the screen stays (the renderer holds it).
+            impl_->clearQueues();
+            impl_->primed = true;
+            impl_->stepNeedsSoftware = false;
+        } else {
+            impl_->scrubPath.store(static_cast<int>(decoder_policy::ScrubPath::Software));
+            impl_->scrubStatsNow.why = why;
+        }
     }
     impl_->queueCv.notify_all();
     return true;
 }
 
+bool MediaEngine::scrubUsesHardware() const {
+    return impl_ && impl_->scrubActive.load() &&
+           impl_->scrubPath.load() == static_cast<int>(decoder_policy::ScrubPath::Hardware);
+}
+
+void MediaEngine::setScrubPathMode(int mode) {
+    if (!impl_) return;
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    impl_->scrubPathMode = std::clamp(mode, 0, 2);
+}
+
+MediaEngine::ScrubStats MediaEngine::scrubStats() const {
+    if (!impl_) return {};
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    return impl_->scrubStatsNow;
+}
+
 bool MediaEngine::scrubbing() const { return impl_ && impl_->scrubActive.load(); }
 
-bool MediaEngine::scrubPreview(double seconds) {
+bool MediaEngine::scrubPreview(double seconds, bool rest) {
     if (!impl_ || !std::isfinite(seconds)) return false;
     std::lock_guard<std::mutex> lock(impl_->mutex);
     if (!impl_->scrubActive.load() || !impl_->running.load() || impl_->stepStatus == FrameStepStatus::Busy ||
@@ -5479,18 +5968,31 @@ bool MediaEngine::scrubPreview(double seconds) {
     seconds = std::max(seconds, 0.0);
     const double tb = av_q2d(impl_->timeBase);
     if (!(tb > 0.0)) return false;
+    const int64_t anchor = static_cast<int64_t>(std::llround(seconds / tb));
+    const auto now = std::chrono::steady_clock::now();
     impl_->stepDirection = 0;
     impl_->stepIsPreview = true;
     impl_->stepStatus = FrameStepStatus::Busy;
-    impl_->stepDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    if (!impl_->stepWorker) {
-        const FrameStepWorker::Source source{impl_->sourcePath, impl_->videoStream, impl_->timeBase,
-            impl_->stepCodec, impl_->frameSeq ? impl_->frameSeqFps : 0.0,
-            impl_->frameSeqStart, impl_->frameSeqRightFirst};
-        impl_->stepWorker = std::make_unique<FrameStepWorker>(source);
+    impl_->hwScrubReq.askedAt = now;
+    impl_->hwScrubReq.anchor = anchor;
+    impl_->hwScrubReq.rest = rest;
+    if (impl_->scrubPath.load() == static_cast<int>(decoder_policy::ScrubPath::Hardware)) {
+        // The decode thread feeds the keyframe to the session (serveHwScrub); its picture comes through the
+        // dma-buf path like playback, and only that one: nothing else is left in the queue.
+        impl_->stepUsesSoftware.store(false);
+        impl_->stepDeadline = now + std::chrono::milliseconds(decoder_policy::kScrubHwReadMs + 1000);
+        const bool wasPrimed = impl_->primed;
+        impl_->clearQueues();
+        impl_->primed = wasPrimed;
+        impl_->hwScrubReq.gesture = impl_->scrubGesture;
+        impl_->hwScrubReq.id = ++impl_->hwScrubSeq;
+        impl_->hwScrubReq.pending = true;
+        impl_->hwScrubReq.inFlight = false;
+        impl_->hwScrubReq.sameReady = false;
+        impl_->queueCv.notify_all();
+        return true;
     }
-    impl_->stepUsesSoftware.store(true);
-    impl_->stepWorker->request(static_cast<int64_t>(std::llround(seconds / tb)), 0, impl_->stepDeadline);
+    impl_->previewOnSoftwareLocked(anchor, rest);
     return true;
 }
 
@@ -5509,15 +6011,27 @@ bool MediaEngine::scrubPreviewFailed() const {
 void MediaEngine::endScrub(double seconds) {
     if (!impl_) return;
     bool play = false;
+    ScrubStats stats;
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);
         if (impl_->scrubActive.load()) {
             impl_->scrubActive.store(false);
             play = impl_->scrubWasPlaying.load();
             if (seconds < 0.0) seconds = impl_->scrubStartPos;
+            impl_->scrubPath.store(static_cast<int>(decoder_policy::ScrubPath::Undecided));
+            impl_->hwScrubReq.pending = impl_->hwScrubReq.inFlight = false;
+            stats = impl_->scrubStatsNow;
         } else if (seconds < 0.0) {
             return;  // (no scrub to undo)
         }
+    }
+    if (stats.previews + stats.same + stats.failed > 0) {
+        // One line per gesture (codec-free: nothing about the file).
+        PIXELVR_LOG_INFO("MediaEngine: live scrub on the %s: %d previews (%d same, %d failed), mean %.0f ms, max %.0f ms; "
+                         "%d stale, %d pushes, %d handed to software%s%s",
+                         stats.why.empty() ? "hardware session" : "software decoder", stats.previews, stats.same,
+                         stats.failed, stats.previews > 0 ? stats.sumMs / stats.previews : 0.0, stats.maxMs, stats.stale,
+                         stats.pushes, stats.handedOver, stats.why.empty() ? "" : " (", stats.why.empty() ? "" : (stats.why + ")").c_str());
     }
     seek(seconds);  // exact; drops a running preview and keeps the shown picture until the target is up
     if (play) setPaused(false);
@@ -5614,6 +6128,32 @@ double MediaEngine::position() const {
 
 bool MediaEngine::seekPending() const {
     return impl_ && impl_->displayPos.load() >= 0.0;
+}
+
+double MediaEngine::audioOutputSkew() const {
+    return impl_ && impl_->audioOnly ? impl_->audioOutputSkew.load(std::memory_order_relaxed) : 0.0;
+}
+
+double MediaEngine::heardPosition() const {
+    const double pos = position();
+    if (!impl_ || !impl_->audioOnly) return pos;
+    const double skew = impl_->audioOutputSkew.load(std::memory_order_relaxed);
+    if (impl_->paused.load() || impl_->displayPos.load() >= 0.0 || !impl_->playClock.running.load()) {
+        return pos - skew;
+    }
+    // Continuous between the chunks: the clock itself, kept within a chunk of what the audio thread last
+    // reported (up to ~0.2 s: a FLAC block at 32 kHz is 128 ms; a moment of a gapless change or a stall
+    // falls back to that).
+    const double master = impl_->masterClock.load();
+    const double clock = impl_->playClock.now() + impl_->audioClockShift.load(std::memory_order_relaxed);
+    const double base = std::fabs(clock - master) < 0.5 ? std::clamp(clock, master, master + 0.25) : master;
+    return base - skew;
+}
+
+bool MediaEngine::trackChangeAudible() const {
+    if (!impl_) return false;
+    std::lock_guard<std::mutex> lk(impl_->mutex);
+    return impl_->announced && impl_->announced->audible && !impl_->announced->consumed;
 }
 
 std::vector<MediaEngine::StreamInfo> MediaEngine::videoStreams() const {
@@ -5884,38 +6424,51 @@ bool MediaEngine::latestFrame(VideoFrame& out) {
         if (std::chrono::steady_clock::now() >= impl_->stepDeadline) {
             impl_->stepWorker.reset();
             impl_->failStepLocked();
+            if (impl_->stepIsPreview) ++impl_->scrubStatsNow.failed;
             return false;
         }
         VideoFrame candidate;
         bool same = false;
-        if (!impl_->stepWorker->take(candidate, &same)) return false;
+        if (!impl_->stepWorker || !impl_->stepWorker->take(candidate, &same)) return false;
         if (same && impl_->stepIsPreview) {
             impl_->stepStatus = FrameStepStatus::Stepped;  // (the keyframe already on the screen)
+            ++impl_->scrubStatsNow.same;
             return false;
         }
         if (candidate.width == 0) {
             impl_->failStepLocked();
+            if (impl_->stepIsPreview) ++impl_->scrubStatsNow.failed;
             return false;
         }
         candidate.serial = ++impl_->serial;
         out = std::move(candidate);
         impl_->finishStepLocked(out.pts, out.ptsTicks, true);
+        if (impl_->stepIsPreview) impl_->notePreviewShownLocked();
         return true;
     }
 
     const bool step = paused && impl_->takingMainStepLocked();
+    // (A hardware scrub preview: the queue holds only its picture, wherever it lies.)
+    const bool preview = step && impl_->stepIsPreview;
     if (paused && impl_->primed && !step) return false;
     auto& q = impl_->swQueue;
-    while (step && !q.empty() && q.front().ptsTicks == impl_->shownTicks) {
+    while (step && !preview && !q.empty() && q.front().ptsTicks == impl_->shownTicks) {
         q.pop_front();
         impl_->queueCv.notify_one();
     }
     if (q.empty()) {
-        if (step && (impl_->eof.load() || impl_->decoderFailed.load() ||
-                     std::chrono::steady_clock::now() >= impl_->stepDeadline)) impl_->failStepLocked();
+        if (preview && impl_->hwScrubReq.sameReady) {
+            impl_->hwScrubReq.sameReady = false;
+            impl_->stepStatus = FrameStepStatus::Stepped;  // (the keyframe already on the screen)
+            ++impl_->scrubStatsNow.same;
+        } else if (step && (impl_->eof.load() || impl_->decoderFailed.load() ||
+                            std::chrono::steady_clock::now() >= impl_->stepDeadline)) {
+            if (preview) impl_->failPreviewLocked();
+            else impl_->failStepLocked();
+        }
         return false;
     }
-    if (step && (q.front().ptsTicks == AV_NOPTS_VALUE || q.front().ptsTicks < impl_->shownTicks)) {
+    if (step && !preview && (q.front().ptsTicks == AV_NOPTS_VALUE || q.front().ptsTicks < impl_->shownTicks)) {
         impl_->failStepLocked();
         return false;
     }
@@ -5950,6 +6503,7 @@ bool MediaEngine::latestFrame(VideoFrame& out) {
     impl_->primed = true;
     if (step) impl_->finishStepLocked(out.pts, out.ptsTicks, false);
     else impl_->recordShownLocked(out.pts, out.ptsTicks);
+    if (preview) impl_->notePreviewShownLocked();
     if (firstFrame) {
         impl_->playClock.start(out.pts);  // anchor to the first frame
         if (paused) impl_->playClock.freeze();
@@ -5971,19 +6525,27 @@ bool MediaEngine::latestDrmFrame(DrmVideoFrame& out) {
     if (impl_->appliedSerial != impl_->seekSerial || impl_->stepUsesSoftware.load()) return false;
     const bool paused = impl_->paused.load();
     const bool step = paused && impl_->takingMainStepLocked();
+    const bool preview = step && impl_->stepIsPreview;  // (see latestFrame)
     if (paused && impl_->primed && !step) return false;
     auto& q = impl_->drmQueue;
-    while (step && !q.empty() && q.front().ptsTicks == impl_->shownTicks) {
+    while (step && !preview && !q.empty() && q.front().ptsTicks == impl_->shownTicks) {
         if (q.front().fd >= 0) ::close(q.front().fd);
         q.pop_front();
         impl_->queueCv.notify_one();
     }
     if (q.empty()) {
-        if (step && (impl_->eof.load() || impl_->decoderFailed.load() ||
-                     std::chrono::steady_clock::now() >= impl_->stepDeadline)) impl_->failStepLocked();
+        if (preview && impl_->hwScrubReq.sameReady) {
+            impl_->hwScrubReq.sameReady = false;
+            impl_->stepStatus = FrameStepStatus::Stepped;  // (the keyframe already on the screen)
+            ++impl_->scrubStatsNow.same;
+        } else if (step && (impl_->eof.load() || impl_->decoderFailed.load() ||
+                            std::chrono::steady_clock::now() >= impl_->stepDeadline)) {
+            if (preview) impl_->failPreviewLocked();
+            else impl_->failStepLocked();
+        }
         return false;
     }
-    if (step && (q.front().ptsTicks == AV_NOPTS_VALUE || q.front().ptsTicks < impl_->shownTicks)) {
+    if (step && !preview && (q.front().ptsTicks == AV_NOPTS_VALUE || q.front().ptsTicks < impl_->shownTicks)) {
         impl_->failStepLocked();
         return false;
     }
@@ -6023,6 +6585,7 @@ bool MediaEngine::latestDrmFrame(DrmVideoFrame& out) {
     impl_->primed = true;
     if (step) impl_->finishStepLocked(out.pts, out.ptsTicks, false);
     else impl_->recordShownLocked(out.pts, out.ptsTicks);
+    if (preview) impl_->notePreviewShownLocked();
     if (firstFrame) {
         impl_->playClock.start(out.pts);  // anchor to the first frame
         if (paused) impl_->playClock.freeze();

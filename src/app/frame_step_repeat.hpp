@@ -105,51 +105,119 @@ private:
 
 // Live scrub (docs/FRAME_STEP.md "Live scrub"): while the timeline is dragged or the stick scrubs, the
 // screen shows the keyframe at or before the scrub position. A new preview is asked for only when the
-// position has moved at least kMinStep of media time from the last one asked for, no sooner than
-// kMinInterval after it, and only once the engine is no longer busy with the previous one (shown or
-// failed): a heavy clip just updates less often and nothing queues up.
+// position has moved at least `minStep` of media time from the last one asked for, no sooner than
+// `minInterval` after it, and only once the engine is no longer busy with the previous one (shown or
+// failed): a heavy clip just updates less often and nothing queues up. The parameters depend on where
+// the engine decodes the previews (MediaEngine::scrubUsesHardware()):
+//  - hardware (the screen's own Iris session, one keyframe per preview): small steps, 40 ms apart;
+//  - software (the step decoder on the CPU): 1 s steps, and after a preview that took T the next one
+//    waits another idleRatio x T, so the CPU is busy at most about half the time (8K HEVC: about one
+//    preview per 1.6 s instead of every core busy all the time). Once the position has rested for
+//    `restAfter`, one more preview there may decode on from the keyframe to the position (restDue()).
 class LiveScrubThrottle {
 public:
     using Clock = std::chrono::steady_clock;
     using TP = Clock::time_point;
-    static constexpr double kMinStep = 1.0;  // seconds of media time
-    static constexpr auto kMinInterval = std::chrono::milliseconds(90);
+    struct Params {
+        double minStep;                         // seconds of media time
+        std::chrono::milliseconds minInterval;  // between two requests
+        double idleRatio;                       // idle after a preview, as a share of what it took
+        std::chrono::milliseconds restAfter;    // a resting position gets one more (0: never)
+    };
+    static constexpr Params kHardware{0.25, std::chrono::milliseconds(40), 0.0, std::chrono::milliseconds(0)};
+    static constexpr Params kSoftware{1.0, std::chrono::milliseconds(90), 1.0, std::chrono::milliseconds(200)};
+    static constexpr double kMinStep = kSoftware.minStep;
+    static constexpr auto kMinInterval = kSoftware.minInterval;
     // No preview in a gesture's first kMinHold: a tap on the timeline (released a few frames later)
     // stays one plain seek instead of starting a preview decode that the release throws away.
     static constexpr auto kMinHold = std::chrono::milliseconds(130);
 
-    // A gesture starts at `position` (what the screen shows) at `now`: the first preview needs 1 s of
+    // A gesture starts at `position` (what the screen shows) at `now`: the first preview needs minStep of
     // movement and the gesture to have lasted kMinHold.
     void begin(double position, TP now) {
         active_ = true;
         last_ = position;
         asked_ = false;
         startedAt_ = now;
+        moveTarget_ = position;
+        movedAt_ = now;
+        restDone_ = true;  // (nothing to refine before the first preview)
+        costKnown_ = true;
+        lastCost_ = Clock::duration::zero();
     }
     void end() { active_ = false; }
     bool active() const { return active_; }
+    // Where the engine decodes this gesture's previews; may change in a gesture (hardware trouble).
+    void setParams(const Params& p) { params_ = p; }
+    const Params& params() const { return params_; }
     // Once per frame: true when a preview at `target` should be requested now. `busy`: the previous
     // preview is still running (neither shown nor failed).
-    bool due(double target, TP now, bool busy) const {
-        if (!active_ || busy || !std::isfinite(target)) return false;
-        if (std::fabs(target - last_) < kMinStep) return false;
-        if (now - startedAt_ < kMinHold) return false;
-        return !asked_ || now - lastAt_ >= kMinInterval;
+    bool due(double target, TP now, bool busy) {
+        track(target, now, busy);
+        if (!ready(now, busy) || !std::isfinite(target)) return false;
+        return std::fabs(target - last_) >= params_.minStep;
+    }
+    // When due() said no: true when the position has rested for restAfter since it last moved and one
+    // more preview there may decode on to it (MediaEngine::scrubPreview(target, true)). Once per rest.
+    bool restDue(double target, TP now, bool busy) {
+        track(target, now, busy);
+        if (params_.restAfter.count() <= 0 || restDone_ || !asked_ || !ready(now, busy) || !std::isfinite(target)) {
+            return false;
+        }
+        return now - movedAt_ >= params_.restAfter;
     }
     // The engine took the request (a refused one is not noted: it is asked for again next frame).
-    void requested(double target, TP now) {
+    void requested(double target, TP now, bool rest = false) {
         last_ = target;
         lastAt_ = now;
         asked_ = true;
+        costKnown_ = false;
+        sawBusy_ = false;
+        restDone_ = rest;  // (a moving preview showed a keyframe: a rest may still refine it)
     }
     double lastRequested() const { return last_; }
+    // What the last preview took (request to shown); zero until one finished.
+    Clock::duration lastCost() const { return lastCost_; }
 
 private:
+    void track(double target, TP now, bool busy) {
+        if (std::isfinite(target) && std::fabs(target - moveTarget_) > 1e-6) {
+            moveTarget_ = target;
+            movedAt_ = now;
+            if (asked_) restDone_ = false;
+        }
+        if (asked_ && !costKnown_) {
+            if (busy) {
+                sawBusy_ = true;
+            } else {
+                lastCost_ = sawBusy_ ? now - lastAt_ : Clock::duration::zero();
+                doneAt_ = now;
+                costKnown_ = true;
+            }
+        }
+    }
+    bool ready(TP now, bool busy) const {
+        if (!active_ || busy) return false;
+        if (now - startedAt_ < kMinHold) return false;
+        if (!asked_) return true;
+        if (now - lastAt_ < params_.minInterval) return false;
+        if (!costKnown_) return true;  // (finished within the frame it was asked in)
+        return now - doneAt_ >= std::chrono::duration_cast<Clock::duration>(lastCost_ * params_.idleRatio);
+    }
+
+    Params params_ = kSoftware;
     bool active_ = false;
     bool asked_ = false;  // a preview was asked for in this gesture (lastAt_ is set)
     double last_ = 0.0;
     TP lastAt_{};
     TP startedAt_{};
+    double moveTarget_ = 0.0;  // the position as last seen, and when it last changed
+    TP movedAt_{};
+    bool restDone_ = true;
+    bool costKnown_ = true;    // the last request finished and lastCost_ / doneAt_ say so
+    bool sawBusy_ = false;
+    Clock::duration lastCost_{};
+    TP doneAt_{};
 };
 
 // "M:SS.mmm" under an hour, else "H:MM:SS.mmm"; rounded once to the millisecond, so 59.9996 s is

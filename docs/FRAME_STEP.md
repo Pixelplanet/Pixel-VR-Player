@@ -37,37 +37,63 @@ Size by `ui_color_test`).
 ## Live scrub
 
 While the timeline is dragged with the trigger, or the right stick scrubs, a local
-video's screen shows real pictures instead of freezing until release. Entering a new
-GOP seeks to its keyframe and always shows its first picture; from there the decode
-goes on towards the scrub position for up to 120 ms, and a later position in the same
-GOP continues from where it stopped, without a seek. A cheap clip shows the position
-itself; a heavy one shows the keyframe and then creeps forward. A new one is asked for only
-when the position has moved at least 1 s of media time from the last one asked for,
-no sooner than 90 ms after it, and only once the previous one is shown or has failed;
-none comes in a gesture's first 130 ms, so a tap on the timeline stays one plain seek
-(`LiveScrubThrottle` in `src/app/frame_step_repeat.hpp`, checked by
-`frame_step_repeat_test`). A heavy clip just updates less often; nothing queues. The
-sound stops for the gesture, and the screen shows no "Buffering..." while it is held. On release the exact seek runs
-as before and a video that was playing plays on; a gesture dropped without a commit
-(a panel opened over it, another screen selected) goes back to where it began.
-
-The previews are decoded on the frame step's separate software decoder (one per
-gesture, flushed between previews). The playback decoder, hardware or not, is neither
-flushed nor reopened during the gesture: the playback seek path reopens its decoder
-on every seek, which on the Iris hardware decoder must not happen several times a
-second. Only the screen being scrubbed gets previews. Web pages, pictures and
+video's screen shows real pictures instead of freezing until release. None comes in a
+gesture's first 130 ms, so a tap on the timeline stays one plain seek. On release the
+exact seek runs as before and a video that was playing plays on; a gesture dropped
+without a commit (a panel opened over it, another screen selected) goes back to where
+it began. The sound stops for the gesture, and the screen shows no "Buffering..." while
+it is held. Only the screen being scrubbed gets previews. Web pages, pictures and
 slideshow clips, music, audio-only files and live, HLS or DASH streams keep the old
-behaviour (one seek on release). The thumbnail above the timeline is unchanged; it is
-still the only preview while the laser just hovers. With 2D-to-3D on, each preview
-gets its own depth map (no temporal smoothing), at the depth worker's normal pace.
+behaviour (one seek on release). The hover thumbnail above the timeline is hidden
+while the screen itself shows the drag (it is still the preview while the laser just
+hovers). With 2D-to-3D on, each preview gets its own depth map (no temporal smoothing),
+at the depth worker's normal pace.
+
+There are two preview paths, chosen once per gesture in `MediaEngine::beginScrub()`:
+
+- **Hardware keyframes** (the screen already decodes on the Iris hardware decoder).
+  The screen's own playback session decodes the previews: it opens no session and is
+  neither flushed nor reopened during the gesture (on Iris that must never happen
+  several times a second). Per preview the decode thread seeks the demuxer to the
+  target, reads the keyframe's packet (H.264 IDR / HEVC IRAP get an end-of-sequence
+  unit in the packet's own framing, `src/media/keyframe_feed.hpp`) and sends it; the
+  picture with the keyframe's timestamp is shown, any other is dropped as stale. For a
+  stream with B-frames the firmware keeps the keyframe until the next one comes, so the
+  same packet goes in once more right after it (at most 3 copies,
+  `PIXELVR_SCRUB_HW_PUSHES`). A preview in the GOP already shown is answered "same"
+  without decoding. The previews are keyframes only (no decoding on towards the
+  position). Any error, POLLERR or no picture within 600 ms hands the rest of the
+  gesture to the software path and keeps that file off hardware previews for the run
+  (`scrubHwBanList`, not the playback ban). The release seek reopens the session as
+  every seek does. The policy is `scrubHwRefusal()` in `src/media/decoder_policy.hpp`.
+- **Software** (software playback, frame-sequential 3D, a banned file, no picture yet, a seek still pending).
+  The frame step's separate software decoder, with 4 threads: entering a new GOP seeks
+  to its keyframe and shows its first picture. When the drag rests (no movement for
+  200 ms) it decodes on towards the position (up to 120 ms per request); while it
+  moves only a cheap clip does (its keyframe came within 25 ms, e.g. 1080p H.264: up
+  to 40 ms per request), a 4K or 8K one stays on keyframes.
+
+`LiveScrubThrottle` (`src/app/frame_step_repeat.hpp`, checked by
+`frame_step_repeat_test`) asks for a new preview once the previous one is shown or has
+failed, and once the position has moved far enough. Hardware: 0.25 s of media time,
+40 ms apart. Software: 1 s, 90 ms apart, and after a preview that took T the next waits
+another T, so the decoder is busy at most about half the time (power). A heavy clip
+just updates less often; nothing queues.
 
 `MediaEngine::beginScrub()`, `scrubPreview()` and `endScrub()` hold playback while
 `paused()` keeps reporting the state from before, so the dock does not switch to the
 frame buttons during a drag. `frame_step_test <clip> <release-s> <N> --scrub` asks for
-N previews across the clip, then 10 one-second steps (each must lie between its target's keyframe and the target),
-drags 2 s on the real clock through the throttle, and checks the release seek is
-exact, plays on with sound, that a dropped scrub goes back and that a paused scrub
-stays paused. It prints each preview's latency.
+N previews across the clip, then 10 one-second steps (each must lie between its
+target's keyframe and the target), drags 2 s on the real clock through the throttle,
+and checks the release seek is exact, plays on with sound, that a dropped scrub goes
+back and that a paused scrub stays paused. It prints each preview's latency (median,
+p95), the pictures per drag, stale pictures and handovers. Options: `--hw` / `--cpu`
+force and check the path, `--pace <ms>` spaces the scripted previews,
+`--drag-seconds <s>`, `--speed <media s per s>`, `--power` (rail power while
+dragging against a paused baseline, from `src/util/power_monitor.hpp`), `--quick`
+(no dropped or paused scrub: 3 decoder opens instead of 6), `--legacy` (with `--cpu`:
+the software previews as before 2026-12-21, for comparison). Every seek in the test
+waits 1.6 s after the previous one (the Iris reopen gap).
 
 ## Engine behavior
 

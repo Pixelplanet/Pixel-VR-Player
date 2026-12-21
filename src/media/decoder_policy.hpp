@@ -187,4 +187,73 @@ private:
     int64_t last_ = 0;
 };
 
+// ---- 5. Live scrub previews on the screen's own hardware session ------------------------------------
+//
+// docs/FRAME_STEP.md "Live scrub", docs/concepts/SCRUB_HW_PLAN.md (b4). While a scrub is held, playback
+// is paused and the screen's Iris session sits idle, so the previews are decoded on it: one keyframe
+// packet per preview, no flush, no reopen. No hardware session is opened for the previews at all, so
+// no capacity a visible screen needs is taken (three screens on hardware each keep theirs) and the
+// open/close rate stays one reopen per gesture, at the release seek. The software step decoder serves
+// what the session cannot: a software-decoded file, FS3D pairs, a session drained at the end, one that
+// is failing, a network stream, and every file whose hardware previews went wrong once in this run.
+
+enum class ScrubPath { Undecided = 0, Hardware = 1, Software = 2 };
+
+struct ScrubHwConditions {
+    bool forcedSoftware = false;   // setScrubPathMode (tests)
+    bool hardwareSession = false;  // the screen decodes on a V4L2 session that is open
+    bool frameSequential = false;  // FS3D: pairs are joined on the CPU
+    bool drainedAtEnd = false;     // the session was drained at the end of the file (takes nothing more)
+    bool failing = false;          // a software fallback or a decoder trip is pending, or it was given up
+    bool resumePending = false;    // a frame-step resume is still running on the session
+    bool bannedForFile = false;    // hardware previews failed for this file earlier in this run
+    bool httpStream = false;       // http(s): every preview would be a new request
+    bool indexed = true;           // the demuxer has a keyframe index (else every preview reads a GOP)
+    bool primed = true;            // a picture is on the screen
+    bool seekPending = false;      // a seek is queued or its first picture is not up yet (the session is
+                                   // reopened by it, and its picture would never be decoded on this path)
+};
+
+// Why the previews of this gesture go to the software decoder, or nullptr: on the hardware session.
+inline const char* scrubHwRefusal(const ScrubHwConditions& c) {
+    if (c.forcedSoftware) return "software forced";
+    if (!c.hardwareSession) return "the screen decodes in software";
+    if (c.frameSequential) return "frame-sequential 3D";
+    if (c.bannedForFile) return "hardware previews failed for this file";
+    if (c.drainedAtEnd) return "the hardware session is at the end";
+    if (c.failing) return "the hardware session is failing";
+    if (c.resumePending) return "a resume is still running";
+    if (c.httpStream) return "a network stream";
+    if (!c.indexed) return "no keyframe index";
+    if (!c.primed) return "no picture yet";
+    if (c.seekPending) return "a seek is pending";
+    return nullptr;
+}
+
+// One gesture's hardware previews: any sign of trouble ends them (the rest of the gesture, and every
+// later gesture on this file, go to the software decoder; HwBanList keyed like the playback ban, but its
+// own list: a preview failure never takes the hardware away from playback). Never a reopen: the release
+// seek's reopen is the recovery.
+inline constexpr int64_t kScrubHwNoFrameMs = 600;   // a keyframe not out by then: the session holds it
+inline constexpr int64_t kScrubHwReadMs = 2000;     // reading the keyframe packet (a slow share)
+inline constexpr int kScrubHwMaxPushes = 3;         // re-sends of the keyframe that push it out
+
+struct ScrubHwOutcome {
+    bool frame = false;        // the keyframe's picture came out
+    int errors = 0;            // flagged pictures, refused packets, decode errors
+    uint32_t pollErrs = 0;     // POLLERR lines logged during the preview
+    int64_t waitMs = 0;        // from the send to the picture (or to giving up)
+};
+
+// True when this preview ends hardware previews for the file.
+inline bool scrubHwTrips(const ScrubHwOutcome& o) {
+    return !o.frame || o.errors > 0 || o.pollErrs > 0 || o.waitMs > kScrubHwNoFrameMs;
+}
+
+// How long to wait for the keyframe's picture before the keyframe is sent again to push it out of a
+// decoder that holds pictures for reordering: about twice an Iris I-frame decode at that size.
+inline int64_t scrubHwPushWaitMs(long long pixels) {
+    return pixels > 3840ll * 2160ll ? 90 : pixels > 1920ll * 1088ll ? 50 : 30;
+}
+
 }  // namespace pixelvr::decoder_policy

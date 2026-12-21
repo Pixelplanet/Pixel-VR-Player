@@ -233,12 +233,39 @@ public:
     // not) is neither flushed nor reopened. One at a time: false while one runs (scrubPreviewBusy()),
     // while a seek is pending or outside a scrub. endScrub() seeks exactly to `seconds` (negative:
     // back to where the scrub began) and plays on if it was playing before beginScrub().
+    //
+    // Where the previews are decoded is chosen per gesture (decoder_policy::scrubHwRefusal): on the
+    // screen's own hardware session when it has one (keyframes only, no flush, no reopen: the session
+    // idles while the scrub holds playback, and the release seek reopens it as before), otherwise on
+    // the software step decoder. Any trouble on the hardware session (an error, POLLERR, a keyframe
+    // that does not come out) hands the rest of the gesture, and the file's later gestures in this run,
+    // to the software decoder. `rest`: the position has stopped moving; the software decoder may
+    // then decode on from the keyframe towards it (a moving request shows the keyframe only).
     bool beginScrub();
     bool scrubbing() const;
-    bool scrubPreview(double seconds);
+    bool scrubPreview(double seconds, bool rest = false);
     bool scrubPreviewBusy() const;
     bool scrubPreviewFailed() const;  // the last preview found no picture (the same keyframe is no failure)
     void endScrub(double seconds);
+    // This gesture's previews come from the hardware session (false: the software decoder, or no scrub).
+    bool scrubUsesHardware() const;
+    // Tests (tools/frame_step_test): 0 = choose (default), 1 = hardware only (no software fallback: a
+    // preview the session cannot make fails), 2 = software only. Applies from the next beginScrub().
+    void setScrubPathMode(int mode);
+    // The current (or last) gesture's previews, for the test tool and the log.
+    struct ScrubStats {
+        bool hardware = false;
+        int previews = 0;       // pictures delivered
+        int same = 0;           // nothing new (the same keyframe)
+        int failed = 0;
+        int stale = 0;          // hardware: pictures from before the request, dropped
+        int pushes = 0;         // hardware: keyframes sent again to push the picture out
+        int handedOver = 0;     // hardware: previews handed to the software decoder
+        double sumMs = 0.0;     // request to picture, summed over `previews`
+        double maxMs = 0.0;
+        std::string why;        // why the software decoder serves this gesture (empty: hardware)
+    };
+    ScrubStats scrubStats() const;
     // Mute keeps decoding and the audio clock running but outputs silence
     // (multi-screen: only one screen is usually audible).
     void setMuted(bool muted);
@@ -278,6 +305,15 @@ public:
     double position() const;
     // A seek has not shown its first frame at the target yet (the picture is still the old one).
     bool seekPending() const;
+    // Synced lyrics (lyrics plan 2026-12-21): the time heard now. Audio files while they play: continuous
+    // between audio chunks (no per-chunk stairs) and less the measured output latency the clock does not
+    // cover (Bluetooth: ~0.15-0.3 s); else position() (less that latency for audio files). Video A/V sync
+    // does not use it.
+    double heardPosition() const;
+    // The measured output latency the audio clock does not cover, seconds (0: unknown / not measured).
+    double audioOutputSkew() const;
+    // A gapless change is heard but not taken yet (takeTrackChange): position() is in the next track's time.
+    bool trackChangeAudible() const;
 
     // Seek/close release handshake: before flushing, the decode thread asks the
     // renderer to free held dma-buf frames so the V4L2 decoder can reclaim its

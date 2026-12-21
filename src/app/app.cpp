@@ -2957,7 +2957,7 @@ bool App::musicOnlyDockClick(VulkanRenderer::CtrlButton cb) {
             updateMusicDock();
             return true;
         }
-        case Btn::AudioToggle: restoreBackgroundMusic(); return true;
+        case Btn::AudioToggle: maximizeBackgroundMusic(); return true;
         case Btn::Volume: {
             // On the bar: jump there and follow while the trigger is held; on the speaker: mute / unmute.
             const float lv = renderer_.volumeLevelAtPointer(false);
@@ -3079,6 +3079,45 @@ bool App::restoreBackgroundMusic() {
     updateMusicView(slot);
     selectScreen(slot);
     return true;
+#else
+    return false;
+#endif
+}
+
+std::string App::musicMaximizeRefusal() const {
+#ifdef PIXELVR_HAVE_MEDIA
+    if (backgroundRestoreSlot_ < 0 || screens_[kBackgroundMusicSlot].queue.empty()) return std::string();
+    const bool opening = screens_[kBackgroundMusicSlot].opening;
+    if (opening) return musicMaximizeRefusedText(true, multiScreenEnabled(), VulkanRenderer::kMaxVideoSlots);
+    std::vector<bool> occupied(VulkanRenderer::kMaxVideoSlots, false);
+    for (int i = 0; i < VulkanRenderer::kMaxVideoSlots; ++i) {
+        const ScreenState& sc = screens_[i];
+        occupied[i] = slotActive(i) || sc.openAbandoned || sc.clip.abandoned();
+    }
+    const bool refused = multiScreenEnabled() ? musicRestoreSlot(backgroundRestoreSlot_, occupied) < 0 : occupied[0];
+    return refused ? musicMaximizeRefusedText(false, multiScreenEnabled(), VulkanRenderer::kMaxVideoSlots)
+                   : std::string();
+#else
+    return std::string();
+#endif
+}
+
+bool App::maximizeBackgroundMusic() {
+#ifdef PIXELVR_HAVE_MEDIA
+    if (backgroundRestoreSlot_ < 0 || screens_[kBackgroundMusicSlot].queue.empty()) return false;
+    const std::string why = musicMaximizeRefusal();
+    if (why.empty() && restoreBackgroundMusic()) {
+        musicPanelNotice_.clear();
+        return true;
+    }
+    const std::string text = why.empty() ? std::string("The music could not be shown on a screen") : why;
+    musicPanelNotice_ = text;
+    musicPanelNoticeUntil_ = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    if (!renderer_.musicPanelShown()) renderer_.setDockHint(text, 5.0f);  // (the panel shows it itself)
+    lastControllerActivity_ = std::chrono::steady_clock::now();  // (the dock and the panel stay up to show it)
+    showNotice(text, true);  // (also the hub's toast, for when the hub opens meanwhile; buzzes once)
+    updateMusicPanel();
+    return false;
 #else
     return false;
 #endif
@@ -3287,7 +3326,8 @@ void App::updateBackgroundMusicPolicy() {
         const MusicQueue::Track track = bg->queue.track(bg->queue.current());
         // During an open, use the requested row's cached metadata. Engine tags are
         // copied to musicTags on the frame thread only after the open has finished.
-        mini.title = bg->open && !bg->musicTags.title.empty() ? bg->musicTags.title : track.title;
+        mini.title = bg->open && !bg->musicTags.title.empty() ? bg->musicTags.title
+                                                               : musicTrackDisplayTitle(track.title, track.path);
         mini.artist = bg->musicNetworkPaused ? bg->musicPauseMessage
                     : bg->open && !bg->musicTags.artist.empty() ? bg->musicTags.artist : track.artist;
         mini.cover = track.path;
@@ -3376,6 +3416,11 @@ void App::updateMusicPanel() {
     p.shuffle = bg.queue.shuffle();
     p.cover = bg.queue.track(bg.queue.current()).path;  // (the strip's cover thumbnail's key)
     if (bg.musicNetworkPaused) p.status = bg.musicPauseMessage;
+    if (!musicPanelNotice_.empty() && std::chrono::steady_clock::now() >= musicPanelNoticeUntil_) {
+        musicPanelNotice_.clear();
+    }
+    p.notice = musicPanelNotice_;
+    p.noticeWarn = !musicPanelNotice_.empty();
     renderer_.setMusicPanel(p);
 #endif
 }
@@ -3407,12 +3452,9 @@ bool App::handleMusicPanelClick(int hitId, const XrInputState& in) {
         case kMusicHitPanelMaximize:
             // Back on a screen (as the dock's Maximize); the panel folds away with it.
             // With every screen in use the music stays in the panel, playing; no screen is touched.
-            if (restoreBackgroundMusic()) {
-                musicPanelOpen_ = false;
-            } else {
-                showNotice(musicMaximizeRefusedText(bg.opening, multiScreenEnabled(), VulkanRenderer::kMaxVideoSlots),
-                           true);
-            }
+            // (Owner 2026-12-21: the refusal went to the hub's toast, which is not drawn while the hub is
+            // closed, so with 3 screens open nothing showed. maximizeBackgroundMusic shows it on the panel.)
+            if (maximizeBackgroundMusic()) musicPanelOpen_ = false;
             break;
         case kMusicHitPanelClose:
             stopBackgroundMusic();
@@ -3446,9 +3488,16 @@ bool App::handleMusicPanelClick(int hitId, const XrInputState& in) {
             }
             break;
         case kMusicHitLyricsFollow:
-            bg.musicLyricsScroll = 0;  // R4 "Current line": back to the sounding line
+            bg.musicLyricsScroll = 0;  // R4 "Current line": back to the sounding line (one short slide)
+            bg.musicLyricFollowReq = true;
             break;
         case kMusicHitLyricsOnline: searchLyricsOnline(kBackgroundMusicSlot); break;
+        case kMusicHitLyricsTools:
+        case kMusicHitLyricsNudgeMinus:
+        case kMusicHitLyricsNudgePlus:
+        case kMusicHitLyricsNudgeReset:
+        case kMusicHitLyricsAnother:
+        case kMusicHitLyricsRemove: lyricsToolAction(kBackgroundMusicSlot, hitId); break;
         case kMusicHitPanelVolume:
             bg.volume = musicPanelVolumeAt(pl, renderer_.musicPanelPointerX());
             if (bg.volume > 0.0f) bg.muted = false;
@@ -3484,16 +3533,27 @@ bool App::handleMusicScreenClick(int slot, int hitId) {
         case kMusicHitUpNext: setTab(MusicPanelTab::Queue); break;
         case kMusicHitTabLyrics: setTab(MusicPanelTab::Lyrics); break;
         case kMusicHitTabUnavailable: return true;  // (its tooltip says why; the click does nothing)
-        case kMusicHitLyricsFollow: sc.musicLyricsScroll = 0; break;
+        case kMusicHitLyricsFollow:
+            sc.musicLyricsScroll = 0;
+            sc.musicLyricFollowReq = true;
+            break;
         case kMusicHitLyricsOnline: searchLyricsOnline(slot); break;
+        case kMusicHitLyricsTools:
+        case kMusicHitLyricsNudgeMinus:
+        case kMusicHitLyricsNudgePlus:
+        case kMusicHitLyricsNudgeReset:
+        case kMusicHitLyricsAnother:
+        case kMusicHitLyricsRemove: lyricsToolAction(slot, hitId); break;
         case kMusicHitPanelRepeat:
         case kMusicHitPanelShuffle:
         case kMusicHitPanelPrevious:
         case kMusicHitPanelNext:
         case kMusicHitPanelPlay:
         case kMusicHitPanelProgress:
-            // Owner decision 3 (2026-12-21): the maximized player has its own transport; it acts on this
-            // screen (selected first, as the dock would).
+        case kMusicHitPanelVolume:
+        case kMusicHitPanelMute:
+            // Owner decision 3 (2026-12-21): the maximized player has its own transport (and, on Now Playing,
+            // volume); it acts on this screen (selected first, as the dock would).
             if (slot != selectedScreen_) selectScreen(slot);
             if (hitId == kMusicHitPanelRepeat) {
                 sc.queue.cycleRepeat();
@@ -3512,6 +3572,13 @@ bool App::handleMusicScreenClick(int slot, int hitId) {
                 musicNext(slot);
             } else if (hitId == kMusicHitPanelPlay) {
                 curTogglePause();
+            } else if (hitId == kMusicHitPanelMute) {
+                sc.muted = !sc.muted;
+            } else if (hitId == kMusicHitPanelVolume) {
+                // The bar jumps to the laser and follows it while the trigger is held (as the dock's).
+                sc.volume = musicScreenVolumeAt(renderer_.musicLayout(slot), renderer_.musicScreenPointerX());
+                if (sc.volume > 0.0f) sc.muted = false;
+                musicScreenVolumeSlot_ = slot;
             } else if (sc.open && !sc.opening && !sc.musicNetworkPaused && sc.engine.duration() > 0.0) {
                 musicScreenSeekSlot_ = slot;  // seeks on release
                 musicScreenSeekFrac_ = musicScreenProgressAt(renderer_.musicLayout(slot),
@@ -4176,65 +4243,143 @@ void App::updateOnlineLyrics(int slot, const std::string& path, const std::strin
         sc.musicOnlineToken = 0;
         sc.musicOnlineLyrics = {};
         sc.musicOnlineSince = now;
+        sc.musicOnlineNudgeMs = 0;
+        sc.musicOnlineRecheck = false;
+        sc.musicOnlineAnother = false;
+        sc.musicOnlinePrevLyrics = {};
+        sc.musicOnlinePrevNudgeMs = 0;
         if (sc.musicLyricsFromOnline) {
             // The last track's online lyrics leave with it.
             sc.musicLyrics = {};
             sc.musicLyricLines.clear();
             sc.musicLyricsFromOnline = false;
             sc.musicLyricsScroll = 0;
+            sc.musicLyricsNudgeMs = 0;
+            sc.musicLyricsToolsOpen = false;
             ++sc.musicLyricsOnlineGen;
         }
     }
-    bool hasTitle = false;
-    for (char c : title) hasTitle = hasTitle || static_cast<unsigned char>(c) > ' ';
+    auto blankText = [](const std::string& v) {
+        for (char c : v) {
+            if (static_cast<unsigned char>(c) > ' ') return false;
+        }
+        return true;
+    };
+    const bool hasTitle = !blankText(title);
     const bool allowed = hasTitle && onlineLyricsAllowed(path, VaultManager::instance().isVaultPath(path));
-    if (!allowed) {
-        if (sc.musicOnlineState != 0) onlineLyrics_.cancel(slot);
-        sc.musicOnlineState = 0;
+    // Lyrics plan 2.1: a title alone matches too many songs, so a track without an artist tag is not
+    // looked up (state 8: the empty tab says why).
+    const bool hasArtist = !blankText(artist);
+    if (!allowed || !hasArtist) {
+        if (sc.musicOnlineState != 0 && sc.musicOnlineState != 8) onlineLyrics_.cancel(slot);
+        sc.musicOnlineState = allowed ? 8 : 0;
         if (sc.musicLyricsFromOnline) {
             sc.musicLyrics = {};
             sc.musicLyricLines.clear();
             sc.musicLyricsFromOnline = false;
+            sc.musicLyricsNudgeMs = 0;
             ++sc.musicLyricsOnlineGen;
         }
         return;
     }
-    if (sc.musicOnlineState == 0) sc.musicOnlineState = 1;
+    if (sc.musicOnlineState == 0 || sc.musicOnlineState == 8) sc.musicOnlineState = 1;
     // A finished lookup.
     uint64_t token = 0;
     OnlineLyricsResult r;
     if (onlineLyrics_.take(slot, token, r) && token == sc.musicOnlineToken &&
-        (sc.musicOnlineState == 2 || sc.musicOnlineState == 7)) {
-        switch (r.status) {
-            case OnlineLyricsStatus::Found:
-                sc.musicOnlineLyrics = std::move(r.lyrics);
-                sc.musicOnlineState = 6;
-                break;
-            case OnlineLyricsStatus::Instrumental: sc.musicOnlineState = 4; break;
-            case OnlineLyricsStatus::NotFound: sc.musicOnlineState = 3; break;
-            case OnlineLyricsStatus::Failed: sc.musicOnlineState = 5; break;
-            case OnlineLyricsStatus::None: sc.musicOnlineState = 1; break;
+        (sc.musicOnlineState == 2 || sc.musicOnlineState == 7 || sc.musicOnlineState == 10)) {
+        if (sc.musicOnlineState == 10) {
+            // An older matcher's entry checked again (its lyrics show meanwhile): replaced when the new
+            // matcher picks another record, removed when it rejects it, kept on a failure.
+            sc.musicOnlineState = 6;
+            sc.musicOnlineRecheck = false;
+            if (r.status == OnlineLyricsStatus::Found) {
+                const bool changed = sc.musicOnlineLyrics.lines.size() != r.lyrics.lines.size() ||
+                                     sc.musicOnlineLyrics.plain != r.lyrics.plain ||
+                                     sc.musicOnlineLyrics.synced != r.lyrics.synced ||
+                                     !std::equal(sc.musicOnlineLyrics.lines.begin(), sc.musicOnlineLyrics.lines.end(),
+                                                 r.lyrics.lines.begin(), [](const LyricLine& a, const LyricLine& b) {
+                                                     return a.text == b.text && std::fabs(a.time - b.time) < 0.006;
+                                                 });
+                if (changed && sc.musicLyricsFromOnline) {
+                    sc.musicOnlineLyrics = std::move(r.lyrics);
+                    sc.musicOnlineNudgeMs = r.nudgeMs;
+                    sc.musicLyrics = sc.musicOnlineLyrics;
+                    sc.musicLyricsNudgeMs = r.nudgeMs;
+                    splitMusicLyricLines(sc.musicLyrics, sc.musicLyricLines);
+                    ++sc.musicLyricsOnlineGen;
+                }
+            } else if (r.status == OnlineLyricsStatus::NotFound || r.status == OnlineLyricsStatus::Instrumental) {
+                sc.musicOnlineState = r.status == OnlineLyricsStatus::NotFound ? 3 : 4;
+                sc.musicOnlineLyrics = {};
+                if (sc.musicLyricsFromOnline) {
+                    sc.musicLyrics = {};
+                    sc.musicLyricLines.clear();
+                    sc.musicLyricsFromOnline = false;
+                    sc.musicLyricsNudgeMs = 0;
+                    sc.musicLyricsToolsOpen = false;
+                    ++sc.musicLyricsOnlineGen;
+                }
+            }
+            return;
         }
+        const bool restore = sc.musicOnlineAnother && sc.musicOnlinePrevLyrics.available &&
+                             (r.status == OnlineLyricsStatus::NotFound || r.status == OnlineLyricsStatus::Failed ||
+                              r.status == OnlineLyricsStatus::None);
+        if (restore) {
+            // Try another match found nothing better: the lyrics shown before come back (their cache entry
+            // was left as it was), with a word why.
+            sc.musicOnlineLyrics = std::move(sc.musicOnlinePrevLyrics);
+            sc.musicOnlineNudgeMs = sc.musicOnlinePrevNudgeMs;
+            sc.musicOnlineState = 6;
+            showNotice(r.status == OnlineLyricsStatus::NotFound ? "LRCLIB has no other match: the lyrics stay"
+                                                                : "lrclib.net could not be reached: the lyrics stay",
+                       r.status != OnlineLyricsStatus::NotFound);
+        } else {
+            switch (r.status) {
+                case OnlineLyricsStatus::Found:
+                    sc.musicOnlineLyrics = std::move(r.lyrics);
+                    sc.musicOnlineNudgeMs = r.nudgeMs;
+                    sc.musicOnlineRecheck = r.recheck;
+                    sc.musicOnlineState = 6;
+                    break;
+                case OnlineLyricsStatus::Instrumental: sc.musicOnlineState = 4; break;
+                case OnlineLyricsStatus::NotFound: sc.musicOnlineState = sc.musicOnlineAnother ? 9 : 3; break;
+                case OnlineLyricsStatus::Failed: sc.musicOnlineState = 5; break;
+                case OnlineLyricsStatus::None: sc.musicOnlineState = 1; break;
+            }
+        }
+        sc.musicOnlinePrevLyrics = {};
+        sc.musicOnlinePrevNudgeMs = 0;
         sc.musicOnlineManual = false;
+        sc.musicOnlineAnother = false;
     }
     const bool ownLyrics = sc.musicLyrics.available && !sc.musicLyricsFromOnline;
     if (ownLyrics) {
         // The track's own lyrics win: a running lookup is not needed any more.
-        if (sc.musicOnlineState == 2 || sc.musicOnlineState == 7) {
+        if (sc.musicOnlineState == 2 || sc.musicOnlineState == 7 || sc.musicOnlineState == 10) {
             onlineLyrics_.cancel(slot);
             sc.musicOnlineState = 1;
         }
         return;
     }
+    const bool autoOn = settings_.lyricsOnline();
     if (sc.musicOnlineState == 6 && !sc.musicLyrics.available && sc.musicOnlineLyrics.available) {
         sc.musicLyrics = sc.musicOnlineLyrics;
         splitMusicLyricLines(sc.musicLyrics, sc.musicLyricLines);
         sc.musicLyricsFromOnline = true;
         sc.musicLyricsScroll = 0;
+        sc.musicLyricsNudgeMs = sc.musicOnlineNudgeMs;
+        sc.musicLyricsToolsOpen = false;
         ++sc.musicLyricsOnlineGen;
+        if (sc.musicOnlineRecheck && autoOn) {
+            // (Lyrics plan 2.3: an entry of an older matcher is checked once while network lookups are on.)
+            sc.musicOnlineToken = ++onlineLyricsTokens_;
+            sc.musicOnlineState = 10;
+            onlineLyrics_.request(slot, sc.musicOnlineToken, sc.musicOnlineQuery, /*cacheOnly=*/false, /*force=*/false);
+        }
         return;
     }
-    const bool autoOn = settings_.lyricsOnline();
     if (sc.musicOnlineState == 2 && !sc.musicOnlineManual && !autoOn) {
         // The setting went off while an automatic lookup ran: drop it.
         onlineLyrics_.cancel(slot);
@@ -4247,6 +4392,7 @@ void App::updateOnlineLyrics(int slot, const std::string& path, const std::strin
     q.title = title;
     q.album = album;
     q.duration = duration;
+    sc.musicOnlineQuery = q;
     if (!sc.musicOnlineCacheChecked) {
         sc.musicOnlineCacheChecked = true;
         sc.musicOnlineToken = ++onlineLyricsTokens_;
@@ -4273,10 +4419,22 @@ void App::onlineLyricsSlotsSwapped(int a, int b) {
             sc.musicOnlineCacheChecked = false;  // the cache check is asked again on this slot's channel
         } else if (sc.musicOnlineState == 2) {
             sc.musicOnlineState = 1;
-            // An automatic lookup is asked again; a manual one leaves the Search online button.
+            // An automatic lookup is asked again; a manual one leaves the Search online button (a Try
+            // another match puts the lyrics it was replacing back: their entry is unchanged).
             if (!sc.musicOnlineManual) sc.musicOnlineAutoTried = false;
+            if (sc.musicOnlineAnother && sc.musicOnlinePrevLyrics.available) {
+                sc.musicOnlineLyrics = std::move(sc.musicOnlinePrevLyrics);
+                sc.musicOnlineNudgeMs = sc.musicOnlinePrevNudgeMs;
+                sc.musicOnlineState = 6;
+            }
+            sc.musicOnlinePrevLyrics = {};
+            sc.musicOnlinePrevNudgeMs = 0;
             sc.musicOnlineManual = false;
+            sc.musicOnlineAnother = false;
+        } else if (sc.musicOnlineState == 10) {
+            sc.musicOnlineState = 6;  // (the recheck is dropped: the lyrics shown stay; asked next time)
         }
+        sc.musicOwnNudgeToken = 0;  // (an own nudge being loaded is asked again on this slot's channel)
     }
 }
 
@@ -4284,7 +4442,10 @@ void App::searchLyricsOnline(int slot) {
     if (slot < 0 || slot > kBackgroundMusicSlot) return;
     ScreenState& sc = screens_[slot];
     // Only for the track the view's state was made for, while a lookup is allowed and none runs.
-    if (sc.musicOnlineState == 0 || sc.musicOnlineState == 2 || sc.musicOnlinePath.empty()) return;
+    if (sc.musicOnlineState == 0 || sc.musicOnlineState == 2 || sc.musicOnlineState == 8 ||
+        sc.musicOnlineState == 10 || sc.musicOnlinePath.empty()) {
+        return;
+    }
     if (sc.musicLyrics.available) return;
     const bool engineReady = sc.open && !sc.opening && !sc.openAbandoned && !sc.web && !sc.picture;
     if (!engineReady || !sc.engine.audioOnly()) return;
@@ -4297,11 +4458,81 @@ void App::searchLyricsOnline(int slot) {
     q.artist = !tags.artist.empty() ? tags.artist : playing.artist;
     q.album = tags.album;
     q.duration = sc.engine.duration();
+    if (!onlineLyricsQueryUsable(q)) return;
+    sc.musicOnlineQuery = q;
     sc.musicOnlineToken = ++onlineLyricsTokens_;
     sc.musicOnlineState = 2;
     sc.musicOnlineManual = true;
+    sc.musicOnlineAnother = false;
     sc.musicOnlineCacheChecked = true;
     onlineLyrics_.request(slot, sc.musicOnlineToken, q, /*cacheOnly=*/false, /*force=*/true);
+}
+
+void App::lyricsToolAction(int slot, int hitId) {
+    if (slot < 0 || slot > kBackgroundMusicSlot) return;
+    ScreenState& sc = screens_[slot];
+    if (!sc.musicLyrics.available) return;
+    switch (hitId) {
+        case kMusicHitLyricsTools: sc.musicLyricsToolsOpen = !sc.musicLyricsToolsOpen; return;
+        case kMusicHitLyricsNudgeMinus:
+        case kMusicHitLyricsNudgePlus:
+        case kMusicHitLyricsNudgeReset: {
+            if (!sc.musicLyrics.synced) return;
+            const int ms = hitId == kMusicHitLyricsNudgeReset ? 0
+                                                               : lyricNudgeAfter(sc.musicLyricsNudgeMs,
+                                                                                 hitId == kMusicHitLyricsNudgePlus ? 1 : -1);
+            if (ms == sc.musicLyricsNudgeMs) return;
+            sc.musicLyricsNudgeMs = ms;
+            // Remembered per track: online lyrics in their cache entry, the track's own in a nudge file
+            // (named by a hash of the path; never for private / vault tracks: musicOwnNudgePath stays empty).
+            if (sc.musicLyricsFromOnline) {
+                sc.musicOnlineNudgeMs = ms;
+                onlineLyrics_.saveOnlineNudge(sc.musicOnlineQuery, ms);
+            } else if (!sc.musicOwnNudgePath.empty()) {
+                sc.musicOwnNudgeWanted = false;  // (the press wins over a load still running)
+                onlineLyrics_.saveOwnNudge(sc.musicOwnNudgePath, ms);
+            }
+            return;
+        }
+        case kMusicHitLyricsAnother:
+        case kMusicHitLyricsRemove: {
+            // "Wrong lyrics" (lyrics from LRCLIB only): the record is rejected for this track, then the next
+            // best match is looked up (one or two requests, as Search online), or the lyrics go.
+            if (!sc.musicLyricsFromOnline || !onlineLyricsQueryUsable(sc.musicOnlineQuery)) return;
+            const bool another = hitId == kMusicHitLyricsAnother;
+            // (Try another: kept until the answer; put back when there is no other match.)
+            sc.musicOnlinePrevLyrics = another ? sc.musicOnlineLyrics : LyricsData{};
+            sc.musicOnlinePrevNudgeMs = another ? sc.musicOnlineNudgeMs : 0;
+            sc.musicLyrics = {};
+            sc.musicLyricLines.clear();
+            sc.musicLyricsFromOnline = false;
+            sc.musicLyricsNudgeMs = 0;
+            sc.musicLyricsToolsOpen = false;
+            sc.musicOnlineLyrics = {};
+            sc.musicOnlineNudgeMs = 0;
+            sc.musicOnlineRecheck = false;
+            ++sc.musicLyricsOnlineGen;
+            if (another) {
+                sc.musicOnlineToken = ++onlineLyricsTokens_;
+                sc.musicOnlineState = 2;
+                sc.musicOnlineManual = true;
+                sc.musicOnlineAnother = true;
+                onlineLyrics_.request(slot, sc.musicOnlineToken, sc.musicOnlineQuery, /*cacheOnly=*/false,
+                                      /*force=*/true, /*another=*/true);
+            } else {
+                onlineLyrics_.cancel(slot);
+                onlineLyrics_.removeOnline(sc.musicOnlineQuery);
+                // The Search online button, and nothing else: no automatic lookup or cache check follows
+                // (it would read the entry being removed, or bring the removed lyrics straight back).
+                sc.musicOnlineState = 1;
+                sc.musicOnlineAutoTried = true;
+                sc.musicOnlineCacheChecked = true;
+                sc.musicOnlineAnother = false;
+            }
+            return;
+        }
+        default: return;
+    }
 }
 #endif  // PIXELVR_HAVE_MEDIA
 
@@ -4337,7 +4568,7 @@ void App::updateMusicView(int slot) {
     const AudioTags tags = audioHere ? sc.engine.audioTags() : sc.musicTags;
     const MusicQueue::Track playing = q.track(current);
     v.active = true;
-    v.title = !tags.title.empty() ? tags.title : playing.title;
+    v.title = !tags.title.empty() ? tags.title : musicTrackDisplayTitle(playing.title, playing.path);
     v.artist = !tags.artist.empty() ? tags.artist : playing.artist;
     v.album = tags.album;
     // MU1 stage 6: the format line (cached while the next track opens, like the tags).
@@ -4348,6 +4579,30 @@ void App::updateMusicView(int slot) {
         sc.musicLyricsScroll = 0;
         sc.musicLyricsFromOnline = false;  // the track's own (or none: online ones go back in below)
         splitMusicLyricLines(sc.musicLyrics, sc.musicLyricLines);
+        // The timing nudge of the track's own synced lyrics: loaded from its nudge file (lyrics plan 2.3;
+        // never for private / vault tracks, which keep a nudge for the session only).
+        sc.musicLyricsNudgeMs = 0;
+        sc.musicLyricsToolsOpen = false;
+        sc.musicOwnNudgePath.clear();
+        sc.musicOwnNudgeWanted = false;
+        sc.musicOwnNudgeToken = 0;
+        if (sc.musicLyrics.available && sc.musicLyrics.synced &&
+            onlineLyricsAllowed(playing.path, VaultManager::instance().isVaultPath(playing.path))) {
+            sc.musicOwnNudgePath = playing.path;
+            sc.musicOwnNudgeWanted = true;
+        }
+    }
+    if (audioHere && sc.musicOwnNudgeWanted) {
+        if (sc.musicOwnNudgeToken == 0) {
+            sc.musicOwnNudgeToken = ++onlineLyricsTokens_;
+            onlineLyrics_.loadOwnNudge(slot, sc.musicOwnNudgeToken, sc.musicOwnNudgePath);
+        }
+        uint64_t tok = 0;
+        int ms = 0;
+        if (onlineLyrics_.takeOwnNudge(slot, tok, ms) && tok == sc.musicOwnNudgeToken) {
+            sc.musicOwnNudgeWanted = false;
+            if (!sc.musicLyricsFromOnline) sc.musicLyricsNudgeMs = ms;
+        }
     }
     // Online lyrics (LRCLIB, opt-in) for a track without its own: looked up, put in when found.
     if (audioHere) {
@@ -4356,8 +4611,13 @@ void App::updateMusicView(int slot) {
                            v.album, sc.engine.duration(), true);
     }
     // While the next track opens the cached lyrics stay at the last position heard (not 0,
-    // which would jump the view back to the start of the old song).
-    if (audioHere && sc.musicLyrics.synced) sc.musicLyricsPos = sc.engine.position();
+    // which would jump the view back to the start of the old song). Lyrics plan 2.2: the time heard now
+    // (continuous between audio chunks, less the measured output latency); for the frame a gapless change is
+    // heard but not taken yet, the last one (the old lyrics are never shown at the new track's time).
+    if (audioHere && sc.musicLyrics.synced) {
+        if (!sc.engine.trackChangeAudible()) sc.musicLyricLastHeard = sc.engine.heardPosition();
+        sc.musicLyricsPos = sc.musicLyricLastHeard;
+    }
     // R5: the tab (a screen's own; the panel's is musicPanelTab_), Lyrics follows it.
     if (slot != kBackgroundMusicSlot) {
         sc.musicTab = std::clamp(sc.musicTab, 0, 2);
@@ -4371,22 +4631,79 @@ void App::updateMusicView(int slot) {
         v.lyricsAvailable = sc.musicLyrics.available;
         v.lyricsSynced = sc.musicLyrics.synced;
         v.lyricsFromOnline = sc.musicLyrics.available && sc.musicLyricsFromOnline;
-        v.lyricsOnline = sc.musicOnlineState == 7 ? 1 : (sc.musicOnlineState == 6 ? 0 : sc.musicOnlineState);
+        v.lyricsOnline = sc.musicOnlineState == 7 ? 1
+                         : (sc.musicOnlineState == 6 || sc.musicOnlineState == 10) ? 0
+                                                                                    : sc.musicOnlineState;
         int keyFocus = -1, keyActive = -2;  // plain lyrics have no focus / sounding line
+        // (The content: the engine's lyrics serial and the online lyrics put in since.)
+        const uint64_t contentKey = sc.musicLyricsSerial * 0x9E3779B97F4A7C15ull + sc.musicLyricsOnlineGen;
+        const std::size_t lineCount = sc.musicLyrics.synced ? sc.musicLyrics.lines.size() : sc.musicLyricLines.size();
+        if (sc.musicLyricTimesKey != contentKey || sc.musicLyricTimes.size() != lineCount) {
+            // Once per lyrics: the lines' start times and empty lines (instrumental breaks), and a new content
+            // serial (the renderer's per-line wrap cache and the smooth view key on it).
+            sc.musicLyricTimesKey = contentKey;
+            sc.musicLyricTimes.clear();
+            sc.musicLyricEmpty.clear();
+            if (sc.musicLyrics.synced) {
+                for (const LyricLine& l : sc.musicLyrics.lines) {
+                    sc.musicLyricTimes.push_back(l.time);
+                    bool blank = true;
+                    for (char c : l.text) blank = blank && static_cast<unsigned char>(c) <= ' ';
+                    sc.musicLyricEmpty.push_back(blank ? 1 : 0);
+                }
+            } else {
+                sc.musicLyricTimes.assign(lineCount, 0.0);
+            }
+            sc.musicLyricContentSerial = nextMusicLyricViewSerial();
+        }
+        v.lyricContent = sc.musicLyricContentSerial;
+        v.lyricsNudgeMs = sc.musicLyricsNudgeMs;
+        if (sc.musicLyrics.available && (sc.musicLyrics.synced || sc.musicLyricsFromOnline)) {
+            v.lyricsTools = kLyricsToolsButton | (sc.musicLyricsToolsOpen ? kLyricsToolsOpen : 0) |
+                            (sc.musicLyrics.synced ? kLyricsToolsNudge : 0) |
+                            (sc.musicLyricsFromOnline ? kLyricsToolsWrong : 0);
+        }
         if (sc.musicLyrics.synced) {
             const int total = static_cast<int>(sc.musicLyrics.lines.size());
-            const int active = activeLyricLine(sc.musicLyrics, sc.musicLyricsPos);
+            // Lyrics plan 3: the lyric time (heard now, less the timing nudge: + = the lines come later), the
+            // smooth view (a pure function of it, a spring after jumps, the stick's free view), each sent
+            // line's emphasis (tied to its singing, not to the scroll).
+            const double tLyr = sc.musicLyricsPos - 0.001 * static_cast<double>(sc.musicLyricsNudgeMs);
+            const auto nowT = std::chrono::steady_clock::now();
+            const double dt = sc.musicLyricLastFrame.time_since_epoch().count() == 0
+                                  ? 0.0
+                                  : std::chrono::duration<double>(nowT - sc.musicLyricLastFrame).count();
+            sc.musicLyricLastFrame = nowT;
+            const LyricScrollFrame fr = stepLyricScroll(sc.musicLyricScrollState, sc.musicLyricTimes, tLyr, dt,
+                                                        sc.musicLyricContentSerial, sc.musicLyricStick,
+                                                        sc.musicLyricFollowReq);
+            sc.musicLyricStick = 0.0f;
+            sc.musicLyricFollowReq = false;
+            const int active = activeLyricLine(sc.musicLyrics, tLyr);
             v.lyricCount = total;
             v.lyricActive = active;
-            // The window is built around the line the scroll holds at the panel centre (the
-            // sounding line plus the offset), so a scroll can never push the sent rows out of
-            // the panel and reaches the start / end of a long song.
+            // The window is built around the line held at the eye position, so a scroll can never push the
+            // sent rows out of the panel and reaches the start / end of a long song.
             int first = 0, last = 0, focus = 0;
-            syncedLyricWindow(total, active, sc.musicLyricsScroll, first, last, focus);
-            for (int i = first; i < last; ++i) v.lyricRows.push_back(sc.musicLyrics.lines[static_cast<std::size_t>(i)].text);
+            syncedLyricWindow(total, static_cast<int>(std::lround(fr.displayed)), 0, first, last, focus);
+            for (int i = first; i < last; ++i) {
+                v.lyricRows.push_back(sc.musicLyrics.lines[static_cast<std::size_t>(i)].text);
+                v.lyricEmph.push_back(lyricEmphasis(sc.musicLyricTimes, i, tLyr, &sc.musicLyricEmpty));
+            }
             v.lyricFirst = first;
             v.lyricFocus = focus;
-            v.lyricScrolled = sc.musicLyricsScroll != 0 && focus != active;  // R4: the "Current line" pill
+            v.lyricScrolled = fr.pill;  // R4: the "Current line" pill
+            v.lyricDisplayed = fr.displayed;
+            v.lyricAlpha = fr.alpha;
+            // An instrumental break (an empty timed line) of 4 s or more shows its dots filling.
+            if (active >= 0 && active + 1 < total && sc.musicLyricEmpty[static_cast<std::size_t>(active)]) {
+                const double t0 = sc.musicLyricTimes[static_cast<std::size_t>(active)];
+                const double len = sc.musicLyricTimes[static_cast<std::size_t>(active) + 1] - t0;
+                if (len >= kLyricGapDotsSec) {
+                    v.lyricGapLine = active;
+                    v.lyricGapFill = static_cast<float>(std::clamp((tLyr - t0) / len, 0.0, 1.0));
+                }
+            }
             keyFocus = focus;
             keyActive = active;
         } else {
@@ -4397,10 +4714,7 @@ void App::updateMusicView(int slot) {
             for (int i = first; i < last; ++i) v.lyricRows.push_back(sc.musicLyricLines[static_cast<std::size_t>(i)]);
             v.lyricFirst = first;
         }
-        // Bump the view serial only when the sent window actually changes: the renderer caches
-        // the word wrap keyed by it (with the panel width and the text scale).
-        // (The content: the engine's lyrics serial and the online lyrics put in since.)
-        const uint64_t contentKey = sc.musicLyricsSerial * 0x9E3779B97F4A7C15ull + sc.musicLyricsOnlineGen;
+        // Bump the view serial only when the sent window actually changes (the panel's content key).
         if (sc.musicLyricKeyContent != contentKey || sc.musicLyricKeyFirst != v.lyricFirst ||
             sc.musicLyricKeyFocus != keyFocus || sc.musicLyricKeyActive != keyActive) {
             sc.musicLyricKeyContent = contentKey;
@@ -4410,6 +4724,12 @@ void App::updateMusicView(int slot) {
             sc.musicLyricViewSerial = nextMusicLyricViewSerial();
         }
         v.lyricSerial = sc.musicLyricViewSerial;
+    }
+    if (!v.lyricsTab || !sc.musicLyrics.synced) {
+        // (Shown again: the view starts with its fade-in at the sounding line, no slide across the song.)
+        sc.musicLyricScrollState.init = false;
+        sc.musicLyricLastFrame = {};
+        sc.musicLyricStick = 0.0f;
     }
     v.count = count;
     if (sc.linkedPlaylist) {
@@ -4477,7 +4797,8 @@ void App::updateMusicView(int slot) {
     };
     for (int i = v.first; i < std::min(count, v.first + kRowWindow); ++i) {
         const MusicQueue::Track t = q.track(i);
-        VulkanRenderer::MusicView::Row row{t.title, t.artist, formatClock(t.duration), i == current};
+        VulkanRenderer::MusicView::Row row{musicTrackDisplayTitle(t.title, t.path), t.artist, formatClock(t.duration),
+                                           i == current};
         row.coverKey = privateView ? std::string() : musicRowCovers_.keyFor(t.path);
         // The rows on view first, from the top (the row above the top item and the rest of the window after).
         coverRow(row.coverKey, t.path, i >= firstRow ? 1 + (i - firstRow) : 1 + kRowWindow);
@@ -4494,12 +4815,14 @@ void App::updateMusicView(int slot) {
     }
     v.repeat = static_cast<int>(q.repeat());
     if (sc.musicNetworkPaused) v.status = sc.musicPauseMessage;
+    v.volume = sc.volume;
+    v.muted = sc.muted;
     {
         const int nx = q.next(false);
         if (nx >= 0 && nx < count && nx != current) {
             const MusicQueue::Track t = q.track(nx);
             v.hasUpNext = true;
-            v.upNext = {t.title, t.artist, formatClock(t.duration), false};
+            v.upNext = {musicTrackDisplayTitle(t.title, t.path), t.artist, formatClock(t.duration), false};
             v.upNext.coverKey = privateView ? std::string() : musicRowCovers_.keyFor(t.path);
             coverRow(v.upNext.coverKey, t.path, 0);  // (shown on Now Playing: as urgent as the top row)
         }
@@ -4533,7 +4856,7 @@ void App::updateMusicView(int slot) {
             endMusicDrag();  // the queue changed under the drag
         } else {
             v.dragRow = musicDragRow_;
-            v.dragData = {t.title, t.artist, formatClock(t.duration), musicDragRow_ == current};
+            v.dragData = {musicTrackDisplayTitle(t.title, t.path), t.artist, formatClock(t.duration), musicDragRow_ == current};
             v.dragData.coverKey = privateView ? std::string() : musicRowCoverKey(t.path);
         }
     }
@@ -9775,6 +10098,17 @@ int App::run() {
                         updateMusicView(ss);
                     }
                 }
+                // A maximized screen's volume bar follows the laser while the trigger is held (on that screen).
+                if (musicScreenVolumeSlot_ >= 0) {
+                    const int vs = musicScreenVolumeSlot_;
+                    if (!isMusicScreen(vs) || !renderer_.musicLayoutValid(vs) || !in.selectHeld) {
+                        musicScreenVolumeSlot_ = -1;
+                    } else if (ms == vs) {
+                        ScreenState& vsc = screens_[vs];
+                        vsc.volume = musicScreenVolumeAt(renderer_.musicLayout(vs), renderer_.musicScreenPointerX());
+                        if (vsc.volume > 0.0f) vsc.muted = false;
+                    }
+                }
                 // R3: a lifted queue row follows the laser while the trigger is held; on release it lands in the
                 // gap the renderer worked out (off the list or B: nothing moves). Near the list's top / bottom
                 // edge the list scrolls a row every 0.25 s.
@@ -9926,24 +10260,24 @@ int App::run() {
                     }
                     if (!panelMusicStopped &&
                         musicQueueScrollTakesStick(hoveringQueue, in.thumbstickY, in.previousHeld,
+                                                   in.nextHeld, panShiftLatched_) &&
+                        sc.musicLyricsTab && sc.musicLyrics.synced) {
+                        // Lyrics plan 3.5: synced lyrics glide with the stick (a free view; the song no
+                        // longer moves it until Current line or 8 s without the stick). Stick up = earlier.
+                        sc.musicLyricStick -= in.thumbstickY * dt * kLyricStickLinesPerSec;
+                        musicScrollAccum_ = 0.0f;
+                        in.thumbstickY = 0.0f;
+                    } else if (!panelMusicStopped &&
+                        musicQueueScrollTakesStick(hoveringQueue, in.thumbstickY, in.previousHeld,
                                                    in.nextHeld, panShiftLatched_)) {
                         musicScrollAccum_ += in.thumbstickY * dt * 9.0f;  // rows per second at full tilt
                         const int steps = static_cast<int>(musicScrollAccum_);
                         if (steps != 0) {
                             if (sc.musicLyricsTab) {
-                                // MU1 stage 6: scroll the lyrics (plain: the top line; synced: an
-                                // offset from the centred sounding line).
-                                if (sc.musicLyrics.synced) {
-                                    // Only offsets that still move the focused line (no dead zone).
-                                    const int total = static_cast<int>(sc.musicLyrics.lines.size());
-                                    const int active = activeLyricLine(sc.musicLyrics, sc.musicLyricsPos);
-                                    sc.musicLyricsScroll =
-                                        syncedLyricScrollAfter(total, active, sc.musicLyricsScroll, steps);
-                                } else {
-                                    const int total = static_cast<int>(sc.musicLyricLines.size());
-                                    sc.musicLyricsScroll =
-                                        std::clamp(sc.musicLyricsScroll - steps, 0, std::max(0, total - 1));
-                                }
+                                // MU1 stage 6: scroll plain lyrics by their top line (synced ones glide above).
+                                const int total = static_cast<int>(sc.musicLyricLines.size());
+                                sc.musicLyricsScroll =
+                                    std::clamp(sc.musicLyricsScroll - steps, 0, std::max(0, total - 1));
                             } else {
                                 // R2: the queue list scrolls by items (bar, rows, header).
                                 MusicQueueState st{sc.queue.size(), sc.queue.current(), sc.musicPlayedFolded,
@@ -13218,11 +13552,17 @@ int App::run() {
 #endif
                     }
 #ifdef PIXELVR_HAVE_MEDIA
-                    // At most one preview running, >= 1 s of media apart, ~90 ms apart (LiveScrubThrottle).
+                    // At most one preview running (LiveScrubThrottle): on the screen's hardware session 0.25 s of
+                    // media and 40 ms apart; on the CPU 1 s apart, ~90 ms apart and the CPU idle at least as
+                    // long as the last one took, plus one that decodes on to a position held still.
                     if (scrubInput && liveScrubSlot_ == selectedScreen_) {
                         MediaEngine& le = cur().engine;
-                        if (liveScrub_.due(scrubTarget_, nowT, le.scrubPreviewBusy()) && le.scrubPreview(scrubTarget_)) {
-                            liveScrub_.requested(scrubTarget_, nowT);
+                        liveScrub_.setParams(le.scrubUsesHardware() ? LiveScrubThrottle::kHardware : LiveScrubThrottle::kSoftware);
+                        const bool busy = le.scrubPreviewBusy();
+                        if (liveScrub_.due(scrubTarget_, nowT, busy)) {
+                            if (le.scrubPreview(scrubTarget_)) liveScrub_.requested(scrubTarget_, nowT);
+                        } else if (liveScrub_.restDue(scrubTarget_, nowT, busy) && le.scrubPreview(scrubTarget_, true)) {
+                            liveScrub_.requested(scrubTarget_, nowT, true);
                         }
                     }
 #endif
@@ -13482,7 +13822,11 @@ int App::run() {
                                             : std::string(),
                                         cur().picture ? 0 : (settings_.stereoMode() == 3 ? 0 : settings_.stereoMode()));  // FS3D: one full view
                 const double tlDur = cur().picture ? (clipTl ? curDuration() : 0.0) : cur().engine.duration();
-                if (cur().open && renderer_.pointerOnTimeline() && tlDur > 0.0) {
+                // During a live scrub the screen itself is the preview: no second decode of the same
+                // keyframes for the thumbnail (it is hidden; the time stays), until the release.
+                const bool liveDrag = liveScrubSlot_ == selectedScreen_ && !cur().picture && cur().engine.scrubbing();
+                renderer_.setScrubPreviewHidden(liveDrag);
+                if (cur().open && renderer_.pointerOnTimeline() && tlDur > 0.0 && !liveDrag) {
                     scrubPreview_.request(renderer_.pointerScrub() * tlDur);
                 }
             }

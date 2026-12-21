@@ -1,10 +1,12 @@
 #include "media/frame_step.hpp"
 
+#include "media/keyframe_feed.hpp"
 #include "media/side_media_source.hpp"
 
 #include <atomic>
 #include <cmath>
 #include <condition_variable>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <optional>
@@ -83,10 +85,38 @@ void joinFrameSequentialPair(const VideoFrame& first, VideoFrame& second, bool r
 namespace {
 
 using Clock = std::chrono::steady_clock;
+
+// PIXELVR_SCRUB_CPU_LEGACY=1 (tools/frame_step_test --legacy only): previews as before 2026-12-21, on
+// every core and decoding on towards the anchor with every request, to measure the difference.
+bool legacyPreviews() {
+    static const bool on = [] {
+        const char* v = std::getenv("PIXELVR_SCRUB_CPU_LEGACY");
+        return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
+    }();
+    return on;
+}
+
+// The index entry a lookup found names the keyframe at or before the time only inside the part of the
+// file the index covers (keyframe_feed::indexEntryTrusted: its last entry may be where reading stopped).
+bool indexEntryTrusted(const AVFormatContext* fmt, const AVStream* stream, const AVIndexEntry* e) {
+    if (stream == nullptr || e == nullptr) return false;
+    const int n = avformat_index_get_entries_count(stream);
+    const AVIndexEntry* last = n > 0 ? avformat_index_get_entry(const_cast<AVStream*>(stream), n - 1) : nullptr;
+    if (last == nullptr) return false;
+    const AVRational tb = stream->time_base;
+    const int64_t start = stream->start_time != AV_NOPTS_VALUE ? stream->start_time : 0;
+    const int64_t length = stream->duration != AV_NOPTS_VALUE && stream->duration > 0 ? stream->duration
+                           : fmt != nullptr && fmt->duration > 0 ? av_rescale_q(fmt->duration, AV_TIME_BASE_Q, tb)
+                                                                 : 0;
+    const int64_t slack = av_rescale_q(10, AVRational{1, 1}, tb);
+    return keyframe_feed::indexEntryTrusted(e == last, last->timestamp, length > 0 ? start + length : 0, slack);
+}
+
 struct Request {
     int64_t anchor;
     int direction;
     Clock::time_point deadline;
+    bool creep = false;  // live scrub at rest: decode on from the keyframe towards the anchor
 };
 
 void freeFrame(AVFrame* frame) { av_frame_free(&frame); }
@@ -119,6 +149,18 @@ struct Decoder {
     int64_t previewKeyPos = -1;
     int64_t previewLast = AV_NOPTS_VALUE;
     static constexpr auto kPreviewBudget = std::chrono::milliseconds(120);
+    // A moving request on a cheap clip (its keyframe came within kCheapKey) creeps too, for kMovingBudget:
+    // 1080p H.264 with long GOPs then still follows the position (19 previews per 2 s before, 6 keyframes
+    // only without it); a heavy clip (4K / 8K) stays keyframes only while it moves.
+    static constexpr auto kCheapKey = std::chrono::milliseconds(25);
+    static constexpr auto kMovingBudget = std::chrono::milliseconds(40);
+    std::chrono::nanoseconds previewKeyCost = std::chrono::hours(1);  // (the last GOP entry; unknown: heavy)
+    // Threads of the open codec: a frame step is one-off and takes every core (FFmpeg auto); a live scrub
+    // asks for picture after picture, so it gets four (power: SCRUB_HW_PLAN.md 2.3, "every core always busy").
+    static constexpr int kStepThreads = 0;
+    static constexpr int kPreviewThreads = 4;
+    int codecThreads = -1;
+    bool inputOk = false, inputFailed = false;
 
     Decoder(const FrameStepWorker::Source& source, const std::atomic<bool>& stop) : source(source), stop(stop) {}
     ~Decoder() {
@@ -130,7 +172,46 @@ struct Decoder {
 
     bool interrupted() const { return stop.load(std::memory_order_relaxed) || Clock::now() >= deadline; }
 
-    bool open() {
+    // The demuxer once, the codec again whenever the thread count it needs changes.
+    bool open(int threads) {
+        if (!inputOk) {
+            if (inputFailed) return false;
+            inputOk = openInput();
+            if (!inputOk) {
+                // (Cut short by the deadline or a stop: tried again with the next request; else for good.)
+                inputFailed = !interrupted();
+                input.close();
+                return false;
+            }
+        }
+        if (codec && codecThreads == threads) return true;
+        avcodec_free_context(&codec);
+        codecThreads = -1;
+        lookahead = {};
+        cursor = AV_NOPTS_VALUE;
+        previewKeyPos = -1;
+        previewLast = AV_NOPTS_VALUE;
+        draining = false;
+        const AVStream* stream = input.fmt->streams[source.stream];
+        const AVCodec* dec = softwareDecoderFor(source.codec);
+        if (!dec) return false;
+        codec = avcodec_alloc_context3(dec);
+        if (!codec || avcodec_parameters_to_context(codec, stream->codecpar) < 0) {
+            avcodec_free_context(&codec);
+            return false;
+        }
+        codec->pkt_timebase = stream->time_base;
+        codec->thread_count = threads;
+        codec->thread_type = FF_THREAD_FRAME | FF_THREAD_SLICE;
+        if (avcodec_open2(codec, dec, nullptr) >= 0) {
+            codecThreads = threads;
+            return true;
+        }
+        avcodec_free_context(&codec);
+        return false;
+    }
+
+    bool openInput() {
         const auto interrupt = [](void* opaque) -> int { return static_cast<Decoder*>(opaque)->interrupted(); };
         // Read container headers only. Stream-info probing can pick a decoder from the global registry.
         if (!packet || !frame || !input.open(source.path, interrupt, this) || !input.fmt->pb ||
@@ -140,21 +221,8 @@ struct Decoder {
             if (static_cast<int>(i) != source.stream) input.fmt->streams[i]->discard = AVDISCARD_ALL;
         }
         const AVStream* stream = input.fmt->streams[source.stream];
-        if (stream->codecpar->codec_type != AVMEDIA_TYPE_VIDEO || stream->codecpar->codec_id != source.codec ||
-            av_cmp_q(stream->time_base, source.timeBase) != 0) return false;
-        const AVCodec* dec = softwareDecoderFor(source.codec);
-        if (!dec) return false;
-        codec = avcodec_alloc_context3(dec);
-        if (!codec || avcodec_parameters_to_context(codec, stream->codecpar) < 0) {
-            avcodec_free_context(&codec);
-            return false;
-        }
-        codec->pkt_timebase = stream->time_base;
-        codec->thread_count = 0;  // FFmpeg auto threads while paused
-        codec->thread_type = FF_THREAD_FRAME | FF_THREAD_SLICE;
-        if (avcodec_open2(codec, dec, nullptr) >= 0) return true;
-        avcodec_free_context(&codec);
-        return false;
+        return stream->codecpar->codec_type == AVMEDIA_TYPE_VIDEO && stream->codecpar->codec_id == source.codec &&
+               av_cmp_q(stream->time_base, source.timeBase) == 0;
     }
 
     bool receive() {
@@ -226,19 +294,25 @@ struct Decoder {
     }
 
     // Live scrub (direction 0): a picture at or before the anchor, cheaply. A new GOP is entered by a
-    // seek to its keyframe, whose first picture is always taken; then the decode goes on towards the anchor
-    // while kPreviewBudget lasts, and the next request in the same GOP further on continues from there
-    // without a seek. So a fast clip shows the anchor itself, a slow one its keyframe and creeps forward.
-    // Nothing new to show (the anchor is the picture already shown): an empty result with `same` set.
+    // seek to its keyframe, whose first picture is always taken. While the position moves that is all
+    // (the CPU only decodes keyframes); a request at rest (`creep`) goes on decoding towards the anchor
+    // while kPreviewBudget lasts (a moving one on a cheap clip: kMovingBudget), and a later one in the same GOP further on continues from there without
+    // a seek. Nothing new to show (the anchor is the picture already shown, or a moving request in the
+    // GOP already shown): an empty result with `same` set.
     VideoFrame preview(const Request& req, bool& same) {
         const auto t0 = Clock::now();
         deadline = req.deadline;
         lookahead = {};
         cursor = AV_NOPTS_VALUE;
-        if (!codec && !open()) return {};
+        if (!open(legacyPreviews() ? kStepThreads : kPreviewThreads)) return {};
+        const bool creep = req.creep || legacyPreviews();
+        const auto budget = creep ? std::chrono::nanoseconds(kPreviewBudget)
+                            : previewKeyCost <= kCheapKey ? std::chrono::nanoseconds(kMovingBudget)
+                                                          : std::chrono::nanoseconds(0);
         AVStream* stream = input.fmt->streams[source.stream];
         const AVIndexEntry* key = avformat_index_get_entry_from_timestamp(stream, req.anchor, AVSEEK_FLAG_BACKWARD);
-        const int64_t keyPos = key ? key->pos : -1;
+        // (An entry that may only be where the index stops: seek, and look the keyframe up again after.)
+        const int64_t keyPos = key != nullptr && indexEntryTrusted(input.fmt, stream, key) ? key->pos : -1;
         int64_t halfFrame = 0;
         if (stream->avg_frame_rate.num > 0 && stream->avg_frame_rate.den > 0) {
             halfFrame = av_rescale_q(1, av_inv_q(stream->avg_frame_rate), source.timeBase) / 2;
@@ -247,7 +321,7 @@ struct Decoder {
         const bool sameGop = keyPos >= 0 && keyPos == previewKeyPos && previewLast != AV_NOPTS_VALUE && !draining &&
                              req.anchor >= previewLast - halfFrame;
         if (sameGop) {
-            if (req.anchor <= previewLast + halfFrame) {
+            if (req.anchor <= previewLast + halfFrame || budget.count() == 0) {
                 same = true;
                 return {};
             }
@@ -268,10 +342,17 @@ struct Decoder {
                 av_frame_unref(frame);
                 return {};
             }
-            previewKeyPos = keyPos;  // (-1 without an index: every request seeks)
+            if (keyPos >= 0) {
+                previewKeyPos = keyPos;  // (-1 without an index: every request seeks)
+            } else {
+                // The seek read this part of the file: the index may cover it now.
+                const AVIndexEntry* read = avformat_index_get_entry_from_timestamp(stream, req.anchor, AVSEEK_FLAG_BACKWARD);
+                previewKeyPos = read != nullptr && indexEntryTrusted(input.fmt, stream, read) ? read->pos : -1;
+            }
             previewLast = picture.timestamp();
+            previewKeyCost = Clock::now() - t0;
         }
-        while (previewLast < req.anchor - halfFrame && Clock::now() - t0 < kPreviewBudget && !interrupted()) {
+        while (previewLast < req.anchor - halfFrame && Clock::now() - t0 < budget && !interrupted()) {
             Picture next = nextPicture();
             if (!next.first) {
                 previewKeyPos = -1;  // (the end, or a damaged picture: seek again next time)
@@ -300,7 +381,9 @@ struct Decoder {
         deadline = req.deadline;
         previewKeyPos = -1;  // (the stream position moved: the next preview seeks again)
         previewLast = AV_NOPTS_VALUE;
-        if (!codec && !open()) return {};
+        if (!open(kStepThreads)) return {};
+        previewKeyPos = -1;  // (open() may have reset them with a new codec)
+        previewLast = AV_NOPTS_VALUE;
         Picture picture;
         if (req.direction > 0 && cursor == req.anchor) {
             picture = lookahead.first ? std::exchange(lookahead, Picture{}) : nextAfter(req.anchor);
@@ -391,9 +474,9 @@ FrameStepWorker::~FrameStepWorker() {
     state_->cv.notify_one();
 }
 
-void FrameStepWorker::request(int64_t anchor, int direction, Clock::time_point deadline) {
+void FrameStepWorker::request(int64_t anchor, int direction, Clock::time_point deadline, bool creep) {
     std::lock_guard<std::mutex> lock(state_->mutex);
-    state_->request = Request{anchor, direction, deadline};
+    state_->request = Request{anchor, direction, deadline, creep};
     state_->cv.notify_one();
 }
 

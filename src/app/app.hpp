@@ -562,6 +562,11 @@ private:
     bool musicOnlyDockClick(VulkanRenderer::CtrlButton cb);
     bool minimizeMusic();
     bool restoreBackgroundMusic();
+    // Why restoreBackgroundMusic() would refuse now (empty: it would not), as musicMaximizeRefusedText.
+    std::string musicMaximizeRefusal() const;
+    // restoreBackgroundMusic(), or the reason it did not as a notice where the user looks (the side
+    // panel, the dock's hint and the hub toast): never silent.
+    bool maximizeBackgroundMusic();
     void stopBackgroundMusic();
     void toggleBackgroundMusicPause();
     bool playBackgroundTrack(int queueIndex);
@@ -835,6 +840,36 @@ private:
         LyricsData musicOnlineLyrics;
         bool musicLyricsFromOnline = false;
         uint64_t musicLyricsOnlineGen = 0;  // bumped when online lyrics are put in (the lyric view key)
+        // (States 7 cache check, 8 the track has no artist tag (no lookup), 9 Try another match found no
+        // other, 10 a cached entry of an older matcher is checked again while its lyrics show.)
+        OnlineLyricsQuery musicOnlineQuery;  // the last online request's query (the nudge, Wrong lyrics)
+        int musicOnlineNudgeMs = 0;          // the found lyrics' nudge (from their cache entry)
+        bool musicOnlineRecheck = false;     // ... found by an older matcher (checked again once)
+        bool musicOnlineAnother = false;     // the running lookup is "Try another match"
+        // ... and the lyrics it replaces: put back when LRCLIB has no other match (or cannot be reached).
+        LyricsData musicOnlinePrevLyrics;
+        int musicOnlinePrevNudgeMs = 0;
+        // Smooth synced lyrics (lyrics plan 2026-12-21; music_queue.hpp LyricScrollState): the view's state,
+        // the stick's pending lines (+ = later lines), a "Current line" / reset request, the frame clock, the
+        // last lyric time (held over a gapless change's frame), the lines' start times and empty lines (built
+        // once per content), the content serial (an app-wide counter: the wrap cache's key).
+        LyricScrollState musicLyricScrollState;
+        float musicLyricStick = 0.0f;
+        bool musicLyricFollowReq = false;
+        std::chrono::steady_clock::time_point musicLyricLastFrame{};
+        double musicLyricLastHeard = 0.0;
+        std::vector<double> musicLyricTimes;
+        std::vector<char> musicLyricEmpty;
+        uint64_t musicLyricTimesKey = ~0ull;
+        uint64_t musicLyricContentSerial = 0;
+        // The timing nudge of the lyrics shown (ms, + = the lines come later; online: kept in their cache
+        // entry; the track's own: a nudge file named by a hash of its path, never for private / vault
+        // tracks), the tools row, and the own lyrics' nudge load (its channel is the slot).
+        int musicLyricsNudgeMs = 0;
+        bool musicLyricsToolsOpen = false;
+        std::string musicOwnNudgePath;  // the track whose own lyrics' nudge is kept ("" = none: not stored)
+        bool musicOwnNudgeWanted = false;
+        uint64_t musicOwnNudgeToken = 0;
 #endif
         // "Play Folder" on music: carried from loadMedia into finishLoadMedia once open() finishes.
         bool openMusicFolder = false;
@@ -948,6 +983,9 @@ private:
     // the dock unless pinned. Its tab and pin are saved (music_panel_tab / music_panel_pin, stage S3).
     bool musicPanelOpen_ = true;
     bool musicPanelPinned_ = false;
+    // A refusal shown on the panel itself (why its Maximize did nothing), until musicPanelNoticeUntil_.
+    std::string musicPanelNotice_;
+    std::chrono::steady_clock::time_point musicPanelNoticeUntil_{};
     int musicPanelTab_ = 0;  // MusicPanelTab
     bool musicPanelSeeking_ = false;   // trigger held on its progress bar (seeks on release)
     float musicPanelSeekFrac_ = 0.0f;
@@ -955,6 +993,8 @@ private:
     // R5: a timeline drag on a maximized music screen (-1: none; seeks on release).
     int musicScreenSeekSlot_ = -1;
     float musicScreenSeekFrac_ = 0.0f;
+    // A volume bar drag on a maximized music screen's Now Playing tab (-1: none).
+    int musicScreenVolumeSlot_ = -1;
     bool musicPanelVolumeDrag_ = false;  // trigger held on its volume bar
     // The dock strip's seek bar (background music): trigger held on it, the seek lands on release.
     bool stripSeeking_ = false;
@@ -1374,6 +1414,9 @@ private:
     void updateOnlineLyrics(int slot, const std::string& path, const std::string& artist, const std::string& title,
                             const std::string& album, double duration, bool engineHolds);
     void searchLyricsOnline(int slot);  // the empty Lyrics tab's "Search online" button
+    // The Lyrics tab's tools (lyrics plan 2026-12-21): the round button (open / close the row), the timing
+    // nudge (- / + / back to 0) and "Wrong lyrics" (Try another match / Remove) for lyrics from LRCLIB.
+    void lyricsToolAction(int slot, int hitId);
     // A music ScreenState moved between slots `a` and `b` (Minimize / Maximize swap them): the lookups ran on
     // the old slots' channels, so they are cancelled and a lookup that was running is asked again.
     void onlineLyricsSlotsSwapped(int a, int b);

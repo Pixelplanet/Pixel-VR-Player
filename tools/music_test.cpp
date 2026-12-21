@@ -46,6 +46,7 @@ extern "C" {
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
@@ -1055,114 +1056,6 @@ static void testButtonLabelsMusic() {
           "3D Format and Audio Track labels are hidden on music screen");
 }
 
-static void testMusicViewLayout() {
-    std::printf("== MusicView text scale layout bounds\n");
-    const MusicViewLayout compact = computeMusicViewLayout(0.90f);
-    const MusicViewLayout def = computeMusicViewLayout(1.20f);
-    const MusicViewLayout big = computeMusicViewLayout(1.60f);
-    check(compact.infoTitleH < def.infoTitleH && def.infoTitleH < big.infoTitleH,
-          "MusicView title scales monotonically with uiTextScale");
-
-    const float coverBottom = music::kCoverCy - music::kCoverHalf;
-    const float panelLeft = MusicViewLayout::kPanelCx - MusicViewLayout::kPanelHw;
-    bool allFit = true;
-    for (float scale : {0.85f, 0.90f, 1.05f, 1.20f, 1.40f, 1.60f, 1.75f}) {
-        const MusicViewLayout l = computeMusicViewLayout(scale);
-        const float titleTop = l.infoTitleY + 0.5f * l.infoTitleH;
-        const float titleBot = l.infoTitleY - 0.5f * l.infoTitleH;
-        const float artistTop = l.infoArtistY + 0.5f * l.infoArtistH;
-        const float artistBot = l.infoArtistY - 0.5f * l.infoArtistH;
-        const float albumTop = l.infoAlbumY + 0.5f * l.infoAlbumH;
-        const float albumBot = l.infoAlbumY - 0.5f * l.infoAlbumH;
-        const bool leftYOk = l.mode == MusicViewMode::Full && titleTop < coverBottom - 0.01f &&
-                             titleBot > artistTop && artistBot > albumTop && albumBot >= -0.85f;
-        const bool leftXOk = (l.infoCx - 0.5f * l.infoMaxW) > -1.60f &&
-                             (l.infoCx + 0.5f * l.infoMaxW) < panelLeft;
-        const bool headerOk = (l.headerY + 0.5f * l.headerTitleH) <= (l.panelCy + l.panelHh) &&
-                              (l.headerY - 0.5f * l.headerTitleH) >= l.rowsTop &&
-                              (l.headerTitleMaxW + l.headerInfoMaxW) <= (2.0f * l.panelHw - 0.12f);
-        const float rowTitleTop = l.rowTitleOffY + 0.5f * l.rowTitleH;
-        const float rowTitleBot = l.rowTitleOffY - 0.5f * l.rowTitleH;
-        const float rowArtistTop = l.rowArtistOffY + 0.5f * l.rowArtistH;
-        const float rowArtistBot = l.rowArtistOffY - 0.5f * l.rowArtistH;
-        const bool rowOk = l.visibleRows >= kMusicMinFullRows && rowTitleTop <= l.rowHalfH &&
-                           rowArtistBot >= -l.rowHalfH && rowTitleBot > rowArtistTop &&
-                           l.rowSingleTitleH <= 2.0f * l.rowHalfH &&
-                           l.rowDurH <= 2.0f * l.rowHalfH && l.rowNumH <= 2.0f * l.rowHalfH;
-        if (!leftYOk || !leftXOk || !headerOk || !rowOk) allFit = false;
-    }
-    check(allFit, "MusicView text layout fits within cover column, panel header, and adaptive row bounds at all scales");
-}
-
-static bool checkLayoutBounds(const MusicViewLayout& l) {
-    const float coverBottom = music::kCoverCy - music::kCoverHalf;
-    const float panelLeft = l.panelCx - l.panelHw;
-    if (l.mode == MusicViewMode::CoverOnly) {
-        if (l.showQueuePanel || l.visibleRows != 0 || l.showAlbum || l.showRowArtist || l.infoCentered) {
-            return false;
-        }
-        const bool xOk = l.infoCx > (music::kCoverCx + music::kCoverHalf) && (l.infoCx + l.infoMaxW) <= 1.55f;
-        const float titleTop = l.infoTitleY + 0.5f * l.infoTitleH;
-        const float titleBot = l.infoTitleY - 0.5f * l.infoTitleH;
-        const float artistTop = l.infoArtistY + 0.5f * l.infoArtistH;
-        const float artistBot = l.infoArtistY - 0.5f * l.infoArtistH;
-        const bool y1Ok = titleTop <= 0.85f && titleBot > artistTop && artistBot >= -0.85f;
-        const float singleTop = l.infoSingleTitleY + 0.5f * l.infoTitleH;
-        const float singleBot = l.infoSingleTitleY - 0.5f * l.infoTitleH;
-        const bool singleOk = singleTop <= 0.85f && singleBot >= -0.85f;
-        bool wrapOk = true;
-        if (l.allowTitleWrap) {
-            const float l1Top = l.infoTitleLine1Y + 0.5f * l.infoTitleH;
-            const float l1Bot = l.infoTitleLine1Y - 0.5f * l.infoTitleH;
-            const float l2Top = l.infoTitleLine2Y + 0.5f * l.infoTitleH;
-            const float l2Bot = l.infoTitleLine2Y - 0.5f * l.infoTitleH;
-            const float wArtTop = l.infoArtistWrapY + 0.5f * l.infoArtistH;
-            const float wArtBot = l.infoArtistWrapY - 0.5f * l.infoArtistH;
-            const float s1Top = l.infoSingleLine1Y + 0.5f * l.infoTitleH;
-            const float s1Bot = l.infoSingleLine1Y - 0.5f * l.infoTitleH;
-            const float s2Top = l.infoSingleLine2Y + 0.5f * l.infoTitleH;
-            const float s2Bot = l.infoSingleLine2Y - 0.5f * l.infoTitleH;
-            wrapOk = l1Top <= 0.85f && l1Bot > l2Top && l2Bot > wArtTop && wArtBot >= -0.85f &&
-                     s1Top <= 0.85f && s1Bot > s2Top && s2Bot >= -0.85f;
-        }
-        return xOk && y1Ok && singleOk && wrapOk;
-    }
-
-    if (!l.showQueuePanel || l.visibleRows <= 0 || !l.infoCentered) return false;
-    const float titleTop = l.infoTitleY + 0.5f * l.infoTitleH;
-    const float titleBot = l.infoTitleY - 0.5f * l.infoTitleH;
-    const float artistTop = l.infoArtistY + 0.5f * l.infoArtistH;
-    const float artistBot = l.infoArtistY - 0.5f * l.infoArtistH;
-    bool leftYOk = titleTop < coverBottom - 0.01f && titleBot > artistTop && artistBot >= -0.85f;
-    if (l.showAlbum) {
-        const float albumTop = l.infoAlbumY + 0.5f * l.infoAlbumH;
-        const float albumBot = l.infoAlbumY - 0.5f * l.infoAlbumH;
-        leftYOk = leftYOk && artistBot > albumTop && albumBot >= -0.85f;
-    }
-    const bool leftXOk = (l.infoCx - 0.5f * l.infoMaxW) > -1.60f &&
-                         (l.infoCx + 0.5f * l.infoMaxW) < panelLeft;
-    const bool headerOk = (l.headerY + 0.5f * l.headerTitleH) <= (l.panelCy + l.panelHh) &&
-                          (l.headerY - 0.5f * l.headerTitleH) >= l.rowsTop &&
-                          (l.headerTitleMaxW + l.headerInfoMaxW) <= (2.0f * l.panelHw - 0.12f);
-    if (!leftYOk || !leftXOk || !headerOk) return false;
-
-    for (int i = 0; i < l.visibleRows; ++i) {
-        float cx = 0.0f, cy = 0.0f, hw = 0.0f, hh = 0.0f;
-        if (!l.rowRect(i, cx, cy, hw, hh)) return false;
-        if (cy + hh > l.rowsTop + 1e-4f || cy - hh < l.panelCy - l.panelHh - 1e-4f) return false;
-        if (l.rowTextLeftOff + 0.20f + (l.showRowDuration ? l.rowMaxDurW : 0.0f) > 2.0f * hw) return false;
-        if (l.showRowArtist) {
-            const float rTitleTop = l.rowTitleOffY + 0.5f * l.rowTitleH;
-            const float rTitleBot = l.rowTitleOffY - 0.5f * l.rowTitleH;
-            const float rArtTop = l.rowArtistOffY + 0.5f * l.rowArtistH;
-            const float rArtBot = l.rowArtistOffY - 0.5f * l.rowArtistH;
-            if (rTitleTop > hh || rArtBot < -hh || rTitleBot <= rArtTop) return false;
-        }
-        if (l.rowSingleTitleH > 2.0f * hh || l.rowDurH > 2.0f * hh || l.rowNumH > 2.0f * hh) return false;
-    }
-    return true;
-}
-
 static void testMusicViewAdaptive() {
     std::printf("== Adaptive readable MusicView layout (angle, simplification, hysteresis, hit-test)\n");
 
@@ -1188,144 +1081,76 @@ static void testMusicViewAdaptive() {
     check(std::fabs(flatDist - 3.0f) < 1e-4f && curvedDist < flatDist && curvedDist > 2.4f,
           "musicScreenEffectiveDistance accounts for screen curvature toward viewer");
 
-    // 2. Shrinking height progression: Full (9..5 rows) -> CompactQueue (5..4 rows) -> CoverOnly (0 rows).
-    bool sawFull9 = false, sawReducedFull = false, sawCompact = false, sawCoverOnly = false;
-    bool monotonicRows = true;
-    int prevRows = 99;
-    MusicViewAdaptiveState st;
-    for (int step = 0; step <= 50; ++step) {
-        const float hM = 1.80f - (1.80f - 0.55f) * (static_cast<float>(step) / 50.0f);
-        const MusicViewLayout l = computeMusicViewLayout(hM, 3.0f, 1.20f, &st);
-        st = l.adaptiveState();
-        if (l.visibleRows > prevRows) monotonicRows = false;
-        prevRows = l.visibleRows;
-        if (l.mode == MusicViewMode::Full && l.visibleRows == 9) sawFull9 = true;
-        if (l.mode == MusicViewMode::Full && l.visibleRows < 9 && l.visibleRows >= kMusicMinFullRows) {
-            sawReducedFull = true;
+    // 2. The class from N = 1.8 / ell: shrinking the screen (or moving away) steps Wide -> Medium -> Small ->
+    // Tiny, never back; growing it again restores Wide; the angle floor holds everywhere.
+    {
+        bool seen[4] = {false, false, false, false};
+        bool monotonic = true;
+        int prev = 0;
+        MusicViewAdaptiveState st;
+        for (int step = 0; step <= 80; ++step) {
+            const float hM = 1.80f - (1.80f - 0.40f) * (static_cast<float>(step) / 80.0f);
+            const MusicViewLayout l = computeMusicViewLayout(hM, 3.0f, 1.20f, &st);
+            st = l.adaptiveState();
+            const int c = static_cast<int>(l.cls);
+            if (c < prev) monotonic = false;
+            prev = c;
+            seen[c] = true;
         }
-        if (l.mode == MusicViewMode::CompactQueue) {
-            sawCompact = true;
+        check(seen[0] && seen[1] && seen[2] && seen[3] && monotonic,
+              "shrinking height steps Wide -> Medium -> Small -> Tiny monotonically");
+        bool farSeen[4] = {false, false, false, false};
+        MusicViewAdaptiveState stFar;
+        for (int step = 0; step <= 80; ++step) {
+            const float dM = 1.5f + (14.0f - 1.5f) * (static_cast<float>(step) / 80.0f);
+            const MusicViewLayout l = computeMusicViewLayout(1.80f, dM, 1.20f, &stFar);
+            stFar = l.adaptiveState();
+            farSeen[static_cast<int>(l.cls)] = true;
         }
-        if (l.mode == MusicViewMode::CoverOnly) sawCoverOnly = true;
-    }
-    check(sawFull9 && sawReducedFull && sawCompact && sawCoverOnly && monotonicRows,
-          "shrinking height steps Full(9) -> fewer rows -> CompactQueue -> CoverOnly monotonically");
-
-    // 3. Distance increase progression: moving far away simplifies identically.
-    bool farFull = false, farCompact = false, farCover = false;
-    MusicViewAdaptiveState stFar;
-    for (int step = 0; step <= 60; ++step) {
-        const float dM = 2.5f + (10.0f - 2.5f) * (static_cast<float>(step) / 60.0f);
-        const MusicViewLayout l = computeMusicViewLayout(1.80f, dM, 1.20f, &stFar);
-        stFar = l.adaptiveState();
-        if (l.mode == MusicViewMode::Full && l.visibleRows == 9) farFull = true;
-        if (l.mode == MusicViewMode::CompactQueue) farCompact = true;
-        if (l.mode == MusicViewMode::CoverOnly) farCover = true;
-    }
-    check(farFull && farCompact && farCover,
-          "increasing distance steps Full(9) -> CompactQueue -> CoverOnly");
-
-    // 4. Minimum visual angle guarantee & layout bounds across Text Size, screen heights, distances.
-    bool angleOk = true;
-    bool boundsOk = true;
-    for (float scale : {0.90f, 1.05f, 1.20f, 1.40f, 1.60f}) {
-        for (float hM : {0.63f, 0.80f, 0.95f, 1.20f, 1.80f, 2.70f, 3.60f}) {
-            for (float dM : {1.5f, 2.5f, 3.0f, 4.0f, 6.0f, 8.0f}) {
-                const MusicViewLayout l = computeMusicViewLayout(hM, dM, scale, nullptr);
-                if (!checkLayoutBounds(l)) boundsOk = false;
-                const float minBodyModel =
-                    l.showQueuePanel ? (l.showRowArtist ? l.rowTitleH : l.rowSingleTitleH)
-                                     : std::min(l.infoTitleH, l.infoArtistH);
-                const float deg = musicModelHeightToAngleDeg(minBodyModel, hM, dM);
-                if (deg + 0.01f < kMusicMinBodyAngleDeg * scale) angleOk = false;
+        check(farSeen[0] && farSeen[1] && farSeen[2] && farSeen[3], "increasing distance steps through all four classes");
+        MusicViewLayout up;
+        for (int step = 0; step <= 80; ++step) {
+            const float hM = 0.40f + (1.80f - 0.40f) * (static_cast<float>(step) / 80.0f);
+            up = computeMusicViewLayout(hM, 3.0f, 1.20f, &st);
+            st = up.adaptiveState();
+        }
+        check(up.cls == MusicScreenClass::Wide, "growing back to 1.80 m restores Wide");
+        const MusicViewAdaptiveState tinyState{MusicScreenClass::Tiny, true};
+        check(computeMusicViewLayout(1.80f, 3.0f, 1.20f, &tinyState).cls == MusicScreenClass::Wide,
+              "jumping from Tiny straight to full size restores Wide");
+        bool angleOk = true;
+        for (float ts : {0.85f, 1.0f, 1.2f, 1.4f, 1.6f, 1.75f}) {
+            for (float hM : {0.5f, 0.63f, 0.8f, 1.0f, 1.3f, 1.8f, 2.7f}) {
+                for (float dM : {1.5f, 2.5f, 3.0f, 4.0f, 6.0f, 8.0f}) {
+                    const MusicViewLayout l = computeMusicViewLayout(hM, dM, ts, nullptr);
+                    const float deg = musicModelHeightToAngleDeg(l.effectiveBodyH, hM, dM);
+                    const float tdeg = musicModelHeightToAngleDeg(l.minTarget, hM, dM);
+                    if (deg + 0.01f < kMusicMinBodyAngleDeg * ts || std::fabs(tdeg - 1.6f) > 0.01f) angleOk = false;
+                }
             }
         }
+        check(angleOk, "the body line stays >= kMusicMinBodyAngleDeg * Text Size; the minimum target is 1.6 degrees");
     }
-    check(angleOk, "smallest body text stays >= kMusicMinBodyAngleDeg * uiTextScale across sizes and distances");
-    check(boundsOk, "adaptive layout stays strictly inside cover/panel bounds across all modes and scales");
-
-    // 5. Hysteresis: jittering +-3% around every transition boundary never flips mode or row count.
-    auto findBoundaryHeight = [](MusicViewMode targetMode, int targetMaxRows) {
-        MusicViewAdaptiveState s;
-        for (int i = 0; i <= 250; ++i) {
-            const float h = 1.80f - (1.80f - 0.50f) * (static_cast<float>(i) / 250.0f);
-            const MusicViewLayout l = computeMusicViewLayout(h, 3.0f, 1.20f, &s);
-            s = l.adaptiveState();
-            if (l.mode == targetMode && l.visibleRows <= targetMaxRows) return h;
+    // 3. Hysteresis: +-3 % jitter around every class boundary never flips the class; a smaller class is taken at
+    // once, a roomier one needs N 8 % past its threshold.
+    {
+        bool stable = true;
+        for (float n : {kMusicClassWideN, kMusicClassMediumN, kMusicClassSmallN}) {
+            const float ell = kMusicScreenModelH / (n * 0.995f);
+            MusicScreenClass c = musicScreenClassFor(ell, nullptr);
+            for (float f : {1.00f, 0.97f, 1.03f, 0.98f, 1.02f, 0.97f, 1.0f}) {
+                const MusicScreenClass next = musicScreenClassFor(ell * f, &c);
+                if (next != c) stable = false;
+                c = next;
+            }
         }
-        return -1.0f;
-    };
-    const float bFull6 = findBoundaryHeight(MusicViewMode::Full, 6);
-    const float bCompact = findBoundaryHeight(MusicViewMode::CompactQueue, kMusicMaxCompactRows);
-    const float bCover = findBoundaryHeight(MusicViewMode::CoverOnly, 0);
-    bool jitterStable = (bFull6 > 0.0f && bCompact > 0.0f && bCover > 0.0f);
-    for (float b : {bFull6, bCompact, bCover}) {
-        if (b <= 0.0f) continue;
-        MusicViewAdaptiveState s;
-        const MusicViewLayout initial = computeMusicViewLayout(b, 3.0f, 1.20f, nullptr);
-        s = initial.adaptiveState();
-        for (float factor : {1.00f, 1.03f, 0.99f, 1.03f, 1.00f, 1.02f, 0.985f, 1.03f}) {
-            const MusicViewLayout cur = computeMusicViewLayout(b * factor, 3.0f, 1.20f, &s);
-            if (cur.mode != initial.mode || cur.visibleRows != initial.visibleRows) jitterStable = false;
-            s = cur.adaptiveState();
-        }
+        check(stable, "8 % hysteresis: +-3 % jitter at each class boundary keeps the class");
+        const MusicScreenClass medium = MusicScreenClass::Medium;
+        check(musicScreenClassFor(kMusicScreenModelH / 25.0f, &medium) == MusicScreenClass::Medium &&
+                  musicScreenClassFor(kMusicScreenModelH / 26.5f, &medium) == MusicScreenClass::Wide &&
+                  musicScreenClassFor(kMusicScreenModelH / 14.9f, &medium) == MusicScreenClass::Small,
+              "hysteresis: Medium -> Wide only past N 25.9; Medium -> Small at once below 15");
     }
-    check(jitterStable, "8% hysteresis prevents oscillation during +-3% height jitter at mode/row boundaries");
-
-    // Restoring past the hysteresis margin recovers CompactQueue -> Full(9), and large jump restores directly.
-    MusicViewAdaptiveState sRestore;
-    sRestore = computeMusicViewLayout(0.55f, 3.0f, 1.20f, nullptr).adaptiveState();
-    check(sRestore.mode == MusicViewMode::CoverOnly, "starts CoverOnly at tiny 0.55 m height");
-    MusicViewLayout steppedUp;
-    for (int i = 0; i <= 50; ++i) {
-        const float h = 0.55f + (1.80f - 0.55f) * (static_cast<float>(i) / 50.0f);
-        steppedUp = computeMusicViewLayout(h, 3.0f, 1.20f, &sRestore);
-        sRestore = steppedUp.adaptiveState();
-    }
-    check(steppedUp.mode == MusicViewMode::Full && steppedUp.visibleRows == 9,
-          "growing back to 1.80 m restores Full mode with 9 rows");
-    const MusicViewAdaptiveState coverState = {MusicViewMode::CoverOnly, 0, true};
-    const MusicViewLayout jumpUp = computeMusicViewLayout(1.80f, 3.0f, 1.20f, &coverState);
-    check(jumpUp.mode == MusicViewMode::Full && jumpUp.visibleRows == 9,
-          "jumping directly from CoverOnly to full size restores Full(9)");
-
-    // 6. Hit tests follow drawn layout and never match hidden or empty rows.
-    const MusicViewLayout lFull6 = computeMusicViewLayout(1.10f, 3.0f, 1.20f, nullptr);
-    float r0x = 0.0f, r0y = 0.0f, r0w = 0.0f, r0h = 0.0f;
-    const bool gotR0 = lFull6.rowRect(0, r0x, r0y, r0w, r0h);
-    float rLastVisX = 0.0f, rLastVisY = 0.0f, rLastVisW = 0.0f, rLastVisH = 0.0f;
-    const bool gotLastVis = lFull6.rowRect(lFull6.visibleRows - 1, rLastVisX, rLastVisY, rLastVisW, rLastVisH);
-    const float panelBottomPadY = lFull6.panelCy - lFull6.panelHh + 0.02f;
-    const float belowPanelY = lFull6.rowsTop - lFull6.rowH * (static_cast<float>(lFull6.visibleRows) + 0.5f);
-    check(gotR0 && gotLastVis && lFull6.visibleRows < 9 &&
-              hitTestMusicView(lFull6, r0x, r0y, 3, 9) == 3 &&
-              hitTestMusicView(lFull6, rLastVisX, rLastVisY, 3, 9) == 3 + lFull6.visibleRows - 1 &&
-              hitTestMusicView(lFull6, rLastVisX, rLastVisY, 3, lFull6.visibleRows - 1) == kMusicHitList &&
-              hitTestMusicView(lFull6, r0x, panelBottomPadY, 3, 9) == kMusicHitList &&
-              hitTestMusicView(lFull6, r0x, belowPanelY, 3, 9) == kMusicHitNone &&
-              hitTestMusicView(lFull6, -0.8f, 0.0f, 3, 9) == kMusicHitNone,
-          "Full reduced-row hit test hits visible rows and ignores empty/hidden rows");
-
-    const MusicViewLayout lCompact = computeMusicViewLayout(bCompact, 3.0f, 1.20f, nullptr);
-    float rLastX = 0.0f, rLastY = 0.0f, rLastW = 0.0f, rLastH = 0.0f;
-    const bool gotLast = lCompact.rowRect(lCompact.visibleRows - 1, rLastX, rLastY, rLastW, rLastH);
-    check(gotLast && lCompact.mode == MusicViewMode::CompactQueue &&
-              hitTestMusicView(lCompact, rLastX, rLastY, 2, 9) == 2 + lCompact.visibleRows - 1 &&
-              hitTestMusicView(lCompact, lCompact.panelCx, lCompact.panelCy - lCompact.panelHh + 0.01f, 2, 9) ==
-                  kMusicHitList,
-          "CompactQueue hit test hits visible single-line rows only");
-    check(hitTestMusicView(lCompact, lCompact.saveLeft() + lCompact.saveWidth() * 0.5f,
-                           lCompact.headerY, 2, 9, true) == kMusicHitSavePlaylist &&
-              hitTestMusicView(lCompact, lCompact.saveRight() - 0.025f,
-                               lCompact.headerY, 2, 9, true) == kMusicHitSaveNewPlaylist,
-          "Compact Queue keeps both linked playlist save targets");
-
-    const MusicViewLayout lCover = computeMusicViewLayout(0.55f, 3.0f, 1.20f, nullptr);
-    check(lCover.mode == MusicViewMode::CoverOnly &&
-              hitTestMusicView(lCover, 0.73f, 0.0f, 0, 9) == kMusicHitNone &&
-              hitTestMusicView(lCover, r0x, r0y, 0, 9) == kMusicHitNone &&
-              hitTestMusicView(lCover, -0.8f, 0.25f, 0, 9) == kMusicHitNone,
-          "CoverOnly hit test returns kMusicHitNone across the entire screen");
 
     // 7. Queue scroll clamping & active-track reveal with adaptive visibleRows.
     check(clampMusicQueueScroll(8, 12, 5) == 7 && clampMusicQueueScroll(8, 12, 0) == 8 &&
@@ -1669,25 +1494,37 @@ static void testPlaylistStage3(const std::string& home) {
     MusicQueue removePlaying; removePlaying.set({"a", "b", "c"}, 1); removePlaying.setShuffle(false);
     check(removePlaying.removeTrack(1) && removePlaying.track(removePlaying.current()).path == "c",
           "removing the current queue row selects the next row");
-    const MusicViewLayout editLayout = computeMusicViewLayout(1.0f);
-    float rowCx = 0.0f, rowCy = 0.0f, rowHw = 0.0f, rowHh = 0.0f;
-    editLayout.rowRect(0, rowCx, rowCy, rowHw, rowHh);
-    int decodedRow = -1, decodedAction = -1;
-    check(hitTestMusicView(editLayout, musicRowEditButtonX(rowCx, rowHw, 0), rowCy, 0, 3) == musicQueueEditHit(0, 0) &&
-              decodeMusicQueueEditHit(musicQueueEditHit(4, 2), decodedRow, decodedAction) && decodedRow == 4 && decodedAction == 2,
-          "music queue row edit controls hit-test and decode to stable row/action ids");
-    const float saveX = editLayout.saveLeft() + 0.5f * editLayout.saveWidth();
-    const float newX = editLayout.saveNewLeft() + 0.5f * editLayout.saveNewWidth();
-    check(hitTestMusicView(editLayout, saveX, editLayout.headerY, 0, 3, true) == kMusicHitSavePlaylist &&
-              hitTestMusicView(editLayout, newX, editLayout.headerY, 0, 3, true) == kMusicHitSaveNewPlaylist,
-          "linked queues show separate Save and Save as new targets");
-    check(hitTestMusicView(editLayout, saveX, editLayout.headerY, 0, 3) == kMusicHitList &&
-              hitTestMusicView(editLayout, newX, editLayout.headerY, 0, 3) == kMusicHitSaveNewPlaylist,
-          "unlinked queues show only the Save as new target");
-    MusicViewAdaptiveState compactPrev; compactPrev.valid = true; compactPrev.mode = MusicViewMode::CoverOnly;
-    const MusicViewLayout coverOnly = computeMusicViewLayout(0.55f, 4.0f, 1.0f, &compactPrev);
-    check(hitTestMusicView(coverOnly, musicRowEditButtonX(rowCx, rowHw, 0), rowCy, 0, 3) == kMusicHitNone,
-          "music row controls stay hidden when the adaptive layout hides the queue");
+    {
+        // The row edit buttons and Save / Save as new... on a maximized screen's queue (hitTestMusicQueue).
+        const MusicViewLayout ml = computeMusicViewLayout(1.0f);
+        const MusicQueueLayout& L = ml.scr.queue;
+        const MusicQueueState qs{3, 0, false, 0};
+        float rowCy = 0.0f;
+        int rowIdx = -1;
+        for (const MusicQueuePlaced& pl : placeMusicQueue(L, qs)) {
+            if (musicQueueItemIsRow(pl.kind) && rowIdx < 0) {
+                rowCy = pl.cy;
+                rowIdx = pl.index;
+            }
+        }
+        int decodedRow = -1, decodedAction = -1;
+        check(rowIdx >= 0 && hitTestMusicQueue(L, qs, L.editX[0], rowCy, false) == musicQueueEditHit(rowIdx, 0) &&
+                  decodeMusicQueueEditHit(musicQueueEditHit(4, 2), decodedRow, decodedAction) && decodedRow == 4 &&
+                  decodedAction == 2,
+              "music queue row edit controls hit-test and decode to stable row/action ids");
+        const float saveX = 0.5f * (L.saveL + L.saveR), newX = 0.5f * (L.saveNewL + L.saveNewR);
+        check(hitTestMusicQueue(L, qs, saveX, L.footerY, true) == kMusicHitSavePlaylist &&
+                  hitTestMusicQueue(L, qs, newX, L.footerY, true) == kMusicHitSaveNewPlaylist,
+              "linked queues show separate Save and Save as new targets");
+        check(hitTestMusicQueue(L, qs, saveX, L.footerY, false) == kMusicHitList &&
+                  hitTestMusicQueue(L, qs, newX, L.footerY, false) == kMusicHitSaveNewPlaylist,
+              "unlinked queues show only the Save as new target");
+        const MusicViewLayout tiny = computeMusicViewLayout(0.5f, 4.0f, 1.0f, nullptr);
+        check(tiny.cls == MusicScreenClass::Tiny &&
+                  hitTestMusicScreen(tiny, L.editX[0], rowCy, qs, false, MusicPanelTab::Queue, true, false) !=
+                      musicQueueEditHit(rowIdx, 0),
+              "music row controls stay hidden when the screen is too small for the queue");
+    }
     (void)next;
 }
 
@@ -1814,6 +1651,84 @@ struct MusicAppTest {
             m.musicOnlineState = 0;
         }
         app.onlineLyrics_.waitIdleForTest(3000);
+        // Lyrics plan 2.3 in App: the timing nudge (kept in the online lyrics' cache entry; for the track's own
+        // lyrics in a nudge file, never for a private track) and Wrong lyrics > Remove. Nothing is sent.
+        {
+            App::ScreenState& m = app.screens_[0];
+            const std::string cacheDir = defaultOnlineLyricsCacheDir();
+            std::error_code ec;
+            fs::create_directories(cacheDir, ec);
+            OnlineLyricsQuery q;
+            q.artist = "Queen";
+            q.title = "Bohemian Rhapsody";
+            q.duration = 354.0;
+            OnlineLyricsResult found = parseLrclibRecord(
+                R"({"id":104,"trackName":"Bohemian Rhapsody","artistName":"Queen","duration":354.3,"instrumental":false,)"
+                R"("plainLyrics":"x","syncedLyrics":"[00:01.00]Is this the real life\n[00:05.00]Is this just fantasy"})");
+            const std::string entry = cacheDir + "/" + onlineLyricsCacheKey(q) + ".lrcache";
+            {
+                std::ofstream f(entry, std::ios::binary);
+                f << serializeOnlineLyricsCache(found, static_cast<int64_t>(std::time(nullptr)));
+            }
+            auto readEntry = [&](OnlineLyricsResult& out) {
+                std::ifstream f(entry, std::ios::binary);
+                const std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+                return parseOnlineLyricsCache(text, static_cast<int64_t>(std::time(nullptr)), out);
+            };
+            const int fetchesBefore = app.onlineLyrics_.fetchCountForTest();
+            m.musicLyrics = found.lyrics;
+            m.musicLyricsFromOnline = true;
+            m.musicOnlineQuery = q;
+            m.musicOnlineState = 6;
+            m.musicOnlinePath = local;
+            app.lyricsToolAction(0, kMusicHitLyricsTools);
+            check(m.musicLyricsToolsOpen, "app: the tools button opens the row");
+            app.lyricsToolAction(0, kMusicHitLyricsNudgePlus);
+            app.lyricsToolAction(0, kMusicHitLyricsNudgePlus);
+            app.onlineLyrics_.waitIdleForTest(3000);
+            OnlineLyricsResult e;
+            check(m.musicLyricsNudgeMs == 1000 && readEntry(e) && e.nudgeMs == 1000,
+                  "app: the nudge (+0.5 s a press) is kept in the online lyrics' cache entry");
+            app.lyricsToolAction(0, kMusicHitLyricsNudgeReset);
+            app.onlineLyrics_.waitIdleForTest(3000);
+            check(m.musicLyricsNudgeMs == 0 && readEntry(e) && e.nudgeMs == 0, "app: the value sets it back to 0");
+            app.lyricsToolAction(0, kMusicHitLyricsRemove);
+            app.onlineLyrics_.waitIdleForTest(3000);
+            check(!m.musicLyrics.available && m.musicOnlineState == 1 && readEntry(e) &&
+                      e.status == OnlineLyricsStatus::NotFound && e.rejected.size() == 1 && e.rejected[0] == 104 &&
+                      app.onlineLyrics_.fetchCountForTest() == fetchesBefore,
+                  "app: Wrong lyrics > Remove forgets them (the record rejected, nothing sent)");
+            // The track's own lyrics: a nudge file only when the track may keep one (musicOwnNudgePath).
+            auto nudgeFiles = [&] {
+                int n = 0;
+                for (const auto& f : fs::directory_iterator(cacheDir, ec)) {
+                    n += f.path().filename().string().rfind("nudge-", 0) == 0 ? 1 : 0;
+                }
+                return n;
+            };
+            const int filesBefore = nudgeFiles();
+            m.musicLyrics = found.lyrics;
+            m.musicLyricsFromOnline = false;
+            m.musicOwnNudgePath.clear();  // (a private / vault track)
+            app.lyricsToolAction(0, kMusicHitLyricsNudgeMinus);
+            app.onlineLyrics_.waitIdleForTest(3000);
+            check(m.musicLyricsNudgeMs == -500 && nudgeFiles() == filesBefore,
+                  "app: a private track's nudge lives for the session only (no file)");
+            m.musicOwnNudgePath = local;
+            app.lyricsToolAction(0, kMusicHitLyricsNudgeMinus);
+            app.onlineLyrics_.waitIdleForTest(3000);
+            check(m.musicLyricsNudgeMs == -1000 && nudgeFiles() == filesBefore + 1 &&
+                      fs::exists(cacheDir + "/" + ownLyricsNudgeFileName(local)),
+                  "app: an own-lyrics nudge is kept in its hashed nudge file");
+            app.lyricsToolAction(0, kMusicHitLyricsAnother);
+            check(app.onlineLyrics_.fetchCountForTest() == fetchesBefore && m.musicLyrics.available,
+                  "app: Try another match is only for lyrics from LRCLIB");
+            m.musicLyrics = {};
+            m.musicOwnNudgePath.clear();
+            m.musicLyricsNudgeMs = 0;
+            m.musicOnlineState = 0;
+            m.musicOnlinePath.clear();
+        }
     }
     static void background(const std::string& home) {
 #ifdef PIXELVR_HAVE_PULSE
@@ -2075,10 +1990,32 @@ struct MusicAppTest {
                       musicMaximizeRefusedText(true, true, 3) == "The track is still opening" &&
                       musicMaximizeRefusedText(false, false, 3).find("Close the video") == 0,
                   "the refused Maximize says why (all screens in use / still opening / one screen mode)");
+            // Owner 2026-12-21: the panel's Maximize click with 3 screens showed nothing (the hub's toast is not
+            // drawn while the hub is closed). The refusal now lands on the panel itself.
+            {
+                XrInputState clickIn{};
+                app.musicPanelNotice_.clear();
+                app.handleMusicPanelClick(kMusicHitPanelMaximize, clickIn);
+                app.updateMusicPanel();
+                const std::string want = musicMaximizeRefusedText(false, true, 3);
+                check(app.backgroundRestoreSlot_ >= 0 && &app.screens_[App::kBackgroundMusicSlot] == panel &&
+                          app.musicPanelOpen_ && app.musicMaximizeRefusal() == want &&
+                          app.renderer_.musicPanel_.notice == want && app.renderer_.musicPanel_.noticeWarn,
+                      "3 screens open: the panel's Maximize click shows the refusal on the panel itself");
+                const std::vector<std::string> nl = musicPanelNoticeLines(want);
+                check(nl.size() == 2 && nl[0] == "All 3 screens are in use" &&
+                          nl[1] == "Close one to show the music on a screen" &&
+                          musicPanelNoticeLines("The track is still opening").size() == 1,
+                      "the panel's notice splits into the reason and the advice");
+                app.musicPanelNoticeUntil_ = std::chrono::steady_clock::now() - std::chrono::seconds(1);
+                app.updateMusicPanel();
+                check(app.renderer_.musicPanel_.notice.empty(), "the panel's notice goes after its time");
+            }
             // One free screen (screen 2): Maximize uses it.
             app.screens_[2].open = false;
             std::vector<bool> occ = {true, true, false};
             check(musicRestoreSlot(app.backgroundRestoreSlot_, occ) == 2, "with screen 3 free the music would go there");
+            check(app.musicMaximizeRefusal().empty(), "with screen 3 free Maximize has no refusal");
             for (int i = 0; i < VulkanRenderer::kMaxVideoSlots; ++i) app.screens_[i].open = wasOpen[i];
             app.settings_.benchSetMultiScreen(wasMulti);
         }
@@ -3516,81 +3453,6 @@ static void testSidecarLyrics() {
 #endif
 }
 
-static void testLyricsTabLayout() {
-    std::printf("== Stage 6: Queue / Lyrics tabs and format line layout\n");
-    for (float scale : {0.85f, 0.90f, 1.05f, 1.20f, 1.40f, 1.60f, 1.75f}) {
-        const MusicViewLayout l = computeMusicViewLayout(scale);
-        if (l.mode == MusicViewMode::CoverOnly) continue;
-        const float panelLeft = l.panelCx - l.panelHw;
-        const float panelRight = l.panelCx + l.panelHw;
-        const bool tabsOk = l.tabW > 0.0f && l.tabQueueCx - 0.5f * l.tabW >= panelLeft &&
-                            l.tabLyricsCx + 0.5f * l.tabW <= panelRight &&
-                            l.tabQueueCx < l.tabLyricsCx &&
-                            std::fabs(l.tabY - l.headerY) < 1e-4f;
-        // The tabs never overlap the save buttons on the right.
-        const bool noOverlap = l.tabLyricsCx + 0.5f * l.tabW < l.saveLeft() - 0.01f;
-        // The header text (playlist title, queue info, lyrics status) keeps its room between the
-        // tabs and both Save buttons (renderer: tab right + 0.03 .. saveLeft - 0.035).
-        const float headerSpan = (l.saveLeft() - 0.035f) - (l.tabLyricsCx + 0.5f * l.tabW + 0.03f);
-        const bool headerRoom = headerSpan >= MusicViewLayout::kHeaderTextMinW - 1e-4f;
-        if (!tabsOk || !noOverlap || !headerRoom) {
-            check(false, "stage 6: tab geometry at Text Size " + std::to_string(scale));
-            return;
-        }
-        // The format line, when shown, sits inside the left column under the album / artist.
-        if (l.showFormat) {
-            const float top = l.infoFormatY + 0.5f * l.infoFormatH;
-            const float bot = l.infoFormatY - 0.5f * l.infoFormatH;
-            const float coverBottom = music::kCoverCy - music::kCoverHalf;
-            const bool fits = l.infoFormatH > 0.0f && bot >= -0.85f && top <= coverBottom - 0.01f;
-            const bool below = l.mode != MusicViewMode::Full ||
-                               top < l.infoAlbumY - 0.5f * l.infoAlbumH + 1e-4f;
-            if (!fits || !below) {
-                check(false, "stage 6: format line bounds at Text Size " + std::to_string(scale));
-                return;
-            }
-        }
-    }
-    check(true, "stage 6: tabs and format line fit at every Text Size");
-    // The same on a small, far screen (the angular floor makes the text large).
-    for (float scale : {0.85f, 1.20f, 1.75f}) {
-        for (float dist : {3.0f, 6.0f, 12.0f}) {
-            const MusicViewLayout l = computeMusicViewLayout(1.0f, dist, scale, nullptr);
-            if (l.mode == MusicViewMode::CoverOnly) continue;
-            const float headerSpan = (l.saveLeft() - 0.035f) - (l.tabLyricsCx + 0.5f * l.tabW + 0.03f);
-            if (headerSpan < MusicViewLayout::kHeaderTextMinW - 1e-4f || l.tabW < MusicViewLayout::kTabMinW - 1e-4f) {
-                check(false, "stage 6: header text room on a far screen at Text Size " + std::to_string(scale));
-                return;
-            }
-        }
-    }
-    check(true, "stage 6: the header text keeps its room next to the tabs at large text");
-
-    // Hit tests: the tabs, and the lyricsTab mode disabling queue rows and save buttons.
-    const MusicViewLayout l = computeMusicViewLayout(1.20f);
-    if (l.mode == MusicViewMode::CoverOnly) {
-        skip("stage 6: default layout is CoverOnly here, tab hit test skipped");
-        return;
-    }
-    check(hitTestMusicView(l, l.tabQueueCx, l.tabY, 0, 5, false, false) == kMusicHitTabQueue,
-          "stage 6: the Queue tab is hit");
-    check(hitTestMusicView(l, l.tabLyricsCx, l.tabY, 0, 5, false, false) == kMusicHitTabLyrics,
-          "stage 6: the Lyrics tab is hit");
-    float rcx = 0.0f, rcy = 0.0f, rhw = 0.0f, rhh = 0.0f;
-    l.rowRect(0, rcx, rcy, rhw, rhh);
-    check(hitTestMusicView(l, rcx, rcy, 0, 5, false, false) == 0, "stage 6: a queue row is hit on the Queue tab");
-    check(hitTestMusicView(l, rcx, rcy, 0, 5, false, true) == kMusicHitList,
-          "stage 6: rows are not hit on the Lyrics tab");
-    check(hitTestMusicView(l, l.saveNewLeft() + 0.5f * l.saveNewWidth(), l.headerY, 0, 5, false, false) ==
-              kMusicHitSaveNewPlaylist,
-          "stage 6: the save button is hit on the Queue tab");
-    check(hitTestMusicView(l, l.saveNewLeft() + 0.5f * l.saveNewWidth(), l.headerY, 0, 5, false, true) ==
-              kMusicHitList,
-          "stage 6: the save button is not hit on the Lyrics tab");
-    check(hitTestMusicView(l, l.tabLyricsCx, l.tabY, 0, 5, false, true) == kMusicHitTabLyrics,
-          "stage 6: the tabs stay active on the Lyrics tab");
-}
-
 // Stage S2: the music side panel's layout (panel-local metres) and its hit test.
 static void testMusicPanelLayout() {
     std::printf("== Music side panel layout / hit test\n");
@@ -3752,148 +3614,314 @@ static void testMusicPanelLayout() {
 // text, timeline, its own transport row, Up next), Queue / Lyrics (the cover column, the glass card), the targets'
 // minimum size, and the hit ids where each control is drawn.
 static void testMusicScreenLayout() {
-    std::printf("== Music screen layout (R5)\n");
+    std::printf("== Maximized music screen layout (MAXIMIZED_PLAYER_REWORK)\n");
     const float eps = 1e-4f;
+    // The class and every tab across the spec's ell values (1.8 m at 3 m and 120 % .. a three-screen row from far
+    // away), each with a small and a large minimum target (Text Size 175 % .. 85 % against the angle floor).
     struct Case {
-        float screenH, dist;
+        float ell, minT;
     };
-    const Case cases[] = {{kMusicScreenModelH, 3.0f}, {1.3f, 2.0f}, {1.0f, 2.5f}, {0.8f, 3.0f}, {0.6f, 3.0f}, {0.5f, 2.5f}};
-    int modes[3] = {0, 0, 0};
-    for (const float ts : {0.85f, 1.0f, 1.2f, 1.4f, 1.6f, 1.75f}) {
-        for (const Case& c : cases) {
-            const MusicViewLayout ml = computeMusicViewLayout(c.screenH, c.dist, ts);
-            const MusicScreenLayout& S = ml.scr;
-            char tag[80];
-            std::snprintf(tag, sizeof(tag), " (ts %.2f, %.1f m high at %.1f m)", ts, c.screenH, c.dist);
-            const bool coverOnly = ml.mode == MusicViewMode::CoverOnly;
-            ++modes[static_cast<int>(ml.mode) % 3];
-            check(S.valid, std::string("screen layout valid") + tag);
-            // Top bar: inside the screen's top, tabs left to right from x -1.495, the pill after them.
-            bool bar = S.barY + S.barHh <= 0.9f && S.tabL[0] >= -1.5f - eps && S.minCx + S.minHw <= 1.5f + eps &&
-                       S.tabR[2] < S.minL() && 2.0f * S.barHh >= S.minTarget - eps && S.tabLabelH > 0.0f &&
-                       S.tabLabelH < 2.0f * S.barHh;
+    std::vector<Case> cases;
+    for (float ell : {0.0425f, 0.050f, 0.060f, 0.075f, 0.087f, 0.100f, 0.116f, 0.130f, 0.150f, 0.169f, 0.200f, 0.240f}) {
+        for (float k : {0.95f, 1.74f, 2.05f}) cases.push_back({ell, std::max(0.0425f * 1.7f, k * ell)});
+    }
+    // (Text Size 175 % on a 0.6 m screen at 4 m: about five body lines on the whole screen.)
+    cases.push_back({0.30f, 0.29f});
+    cases.push_back({0.337f, 0.32f});
+    int classes[4] = {0, 0, 0, 0};
+    bool hdrAll = true, nowAll = true, colAll = true, barAll = true, queueAll = true, lyrAll = true, hitAll = true;
+    bool itemsAll = true, tinyAll = true;
+    std::string firstFail;
+    auto fail = [&](bool& flag, const char* what, const char* tag) {
+        if (flag) firstFail += std::string("\n        ") + what + tag;
+        flag = false;
+    };
+    for (const Case& c : cases) {
+        const MusicScreenClass cls = musicScreenClassFitted(c.ell, c.minT, nullptr);
+        ++classes[static_cast<int>(cls)];
+        const MusicScreenLayout S = computeMusicScreenLayout(c.ell, c.minT, cls);
+        MusicViewLayout ml;
+        ml.cls = cls;
+        ml.effectiveBodyH = c.ell;
+        ml.minTarget = c.minT;
+        ml.scr = S;
+        ml.queue = S.queue;
+        char tag[96];
+        std::snprintf(tag, sizeof(tag), " (ell %.4f, minT %.3f, class %d)", c.ell, c.minT, static_cast<int>(cls));
+        const float sheetT = kMusicSheetHh, sheetB = -kMusicSheetHh, sheetL = -kMusicSheetHw, sheetR = kMusicSheetHw;
+        auto inSheet = [&](float l, float r, float t, float b) {
+            return l >= sheetL - eps && r <= sheetR + eps && t <= sheetT + eps && b >= sheetB - eps;
+        };
+        // ---- Header: tabs left to right, Minimize at the right end, a target tall; the body under the divider.
+        {
+            bool ok = S.valid && S.barY + S.barHh <= sheetT && 2.0f * S.barHh >= c.minT - eps &&
+                      S.tabL[0] >= kMusicBodyL - eps && S.minCx + S.minHw <= 1.50f + eps && S.tabR[2] < S.minL() &&
+                      2.0f * S.minHw >= c.minT - eps && S.divY < S.barY - S.barHh && S.bodyTop < S.divY &&
+                      S.bodyBottom >= sheetB;
             for (int i = 0; i < 3; ++i) {
-                bar = bar && S.tabR[i] > S.tabL[i] + 0.15f;
-                if (i > 0) bar = bar && S.tabL[i] >= S.tabR[i - 1] - eps;
+                ok = ok && S.tabR[i] - S.tabL[i] >= c.minT - eps;
+                if (i > 0) ok = ok && S.tabL[i] >= S.tabR[i - 1] - eps;
             }
-            check(bar, std::string("top bar: tabs then the Minimize pill, inside the screen") + tag);
-            const float contentTop = S.barY - S.barHh;
-            // Now Playing: cover left, the text column right of it, stacked above the timeline, the transport
-            // and the Up next card; everything inside the screen and under the bar.
-            bool now = S.nowCoverCx - S.nowCoverHalf >= -1.6f && S.nowCoverCy + S.nowCoverHalf <= contentTop + eps &&
-                       S.nowCoverCy - S.nowCoverHalf >= -0.9f && S.nowCoverCx + S.nowCoverHalf < S.nowL &&
-                       S.nowR <= 1.6f && S.nowTitleH > 0.0f && S.nowArtistH > 0.0f;
-            float y = contentTop;
-            auto line = [&](float cy, float hh) {
-                if (hh <= 0.0f) return;
-                now = now && cy + hh <= y + eps;
-                y = cy - hh;
-            };
-            if (S.nowCapH > 0.0f) line(S.nowCapY, 0.5f * S.nowCapH);
-            line(S.nowTitleY, 0.5f * S.nowTitleH);
-            line(S.nowArtistY, 0.5f * S.nowArtistH);
-            if (S.nowAlbumH > 0.0f) line(S.nowAlbumY, 0.5f * S.nowAlbumH);
-            if (S.nowFormatH > 0.0f) line(S.nowChipY, S.nowChipHh);
-            line(S.nowTlY, S.tlHitHh);
-            y = S.nowTlY - S.tlKnobR;  // (the times sit under the knob, inside the timeline's hit band)
-            line(S.nowTimesY, 0.5f * S.timesH);
-            line(S.trY, S.trHitR[2]);
-            if (S.upNext) line(0.5f * (S.upTop + S.upBottom), 0.5f * (S.upTop - S.upBottom));
-            now = now && y >= -0.9f;
+            if (S.fromShown) ok = ok && S.fromL > S.tabR[2] && S.fromR < S.minL() && S.fromR > S.fromL;
+            if (!ok) fail(hdrAll, "header", tag);
+        }
+        auto trOk = [&](const MusicTransportLayout& T, float l, float r, float top, float bottom) {
+            bool ok = T.valid;
+            int last = -1;
             for (int i = 0; i < 5; ++i) {
-                // (beside the cover, or on a tiny far screen a row across the screen under it)
-                now = now && 2.0f * S.trHitR[i] >= S.minTarget - eps && S.trR[i] <= S.trHitR[i] &&
-                      (S.trX[i] - S.trHitR[i] >= S.nowL - 0.06f ||
-                       S.trY + S.trHitR[2] <= S.nowCoverCy - S.nowCoverHalf + eps) &&
-                      S.trX[i] - S.trHitR[i] >= -1.6f && S.trX[i] + S.trHitR[i] <= 1.6f;
-                if (i > 0) now = now && S.trX[i] - S.trHitR[i] >= S.trX[i - 1] + S.trHitR[i - 1] - eps;
+                if (!T.shown(i)) continue;
+                ok = ok && 2.0f * T.r[i] >= c.minT - eps && T.hitR[i] >= T.r[i] && T.x[i] - T.hitR[i] >= l - eps &&
+                     T.x[i] + T.hitR[i] <= r + eps && T.y + T.hitR[i] <= top + eps && T.y - T.hitR[i] >= bottom - eps;
+                if (last >= 0) ok = ok && T.x[i] - T.hitR[i] >= T.x[last] + T.hitR[last] - eps;
+                last = i;
             }
-            now = now && S.trR[2] > S.trR[1] && S.trR[1] >= S.trR[0];  // the hero, then |< >|, then the toggles
-            now = now && 2.0f * S.tlHitHh >= S.minTarget - eps && S.tlKnobR > S.tlHh;
-            if (S.upNext) now = now && S.upTop - S.upBottom >= S.minTarget - eps && S.upTextL < S.upR - 0.2f;
-            check(now, std::string("Now Playing: cover, text, timeline, transport row, Up next stacked inside") + tag);
-            // Hits on Now Playing.
-            const MusicQueueState qs{10, 3, true, 0};
+            return ok && T.r[2] >= T.r[1];
+        };
+        auto tlOk = [&](const MusicTimelineLayout& T, float l, float r) {
+            return T.valid && T.l >= l - eps && T.r <= r + eps && T.r > T.l + 0.2f &&
+                   T.hitTop() - T.hitBottom() >= c.minT - eps && T.knobR > T.hh;
+        };
+        // ---- Now Playing: cover left; the text, timeline, transport, volume, Up next stacked in the column.
+        {
+            const float bT = S.bodyTop, bB = S.bodyBottom;
+            bool ok = S.npCoverCx - S.npCoverHalf >= kMusicBodyL - eps && S.npCoverCy + S.npCoverHalf <= bT + eps &&
+                      S.npCoverCy - S.npCoverHalf >= bB - eps &&
+                      (S.npCramped ? S.npCoverHalf == 0.0f && cls == MusicScreenClass::Tiny : S.npCoverHalf >= 0.10f);
+            const MusicNowTextLayout& T = S.npText;
+            const float cl = S.npCtlL, cr = S.npCtlR;  // the controls' column
+            ok = ok && T.top <= bT + eps && cr <= kMusicBodyR + eps && cr - cl > 0.5f &&
+                 (S.npCramped ? T.l >= kMusicBodyL - eps && T.r < cl
+                              : T.l > S.npCoverCx + S.npCoverHalf && T.l >= cl - eps && T.r <= cr + eps);
+            for (int lines = 1; lines <= 2; ++lines) {
+                const MusicNowTextPlaced P = placeMusicNowText(T, lines, true, true, true);
+                ok = ok && P.bottom >= T.limit - eps && P.titleH >= c.ell - eps;
+            }
+            const MusicTimelineLayout& tl = S.npTl;
+            const MusicTransportLayout& tr = S.npTr;
+            // (the timeline's knob under the text; its hit band too unless the screen is cramped)
+            if (S.npCramped) {
+                ok = ok && tlOk(tl, cl, cr) && tl.timesMode == 3 && tl.timesR <= T.r + eps && tl.timesL >= T.l - eps &&
+                     tl.timesY - 0.5f * tl.timesH >= bB - eps && tl.timesY + 0.5f * tl.timesH <= T.limit + eps &&
+                     tl.hitTop() <= bT + eps;
+            } else {
+                ok = ok && tlOk(tl, cl, cr) && tl.y + tl.knobR <= T.limit + eps &&
+                     (tl.hitTop() <= T.limit + eps || cls == MusicScreenClass::Small || cls == MusicScreenClass::Tiny);
+                if (tl.timesMode == 1) {
+                    // (and a status message above the track stays under the title / artist)
+                    ok = ok && tl.l - tl.timesL >= 2.0f * c.ell && tl.timesR - tl.r >= 2.0f * c.ell &&
+                         musicTimelineStatusTop(tl) <= T.limit + eps;
+                }
+            }
+            ok = ok && trOk(tr, cl, cr, tl.hitBottom(), bB);
+            float low = tr.y - tr.hitR[2];
+            if (S.npVolume) {
+                ok = ok && S.volY + S.volHitHh <= low + eps && 2.0f * S.volHitHh >= c.minT - eps &&
+                      S.muteR - S.muteL >= c.minT - eps && S.volBarL >= S.muteR - eps && S.volBarR > S.volBarL + 0.2f &&
+                      S.volPctR <= cr + eps && S.muteL >= cl - eps;
+                low = S.volY - S.volHitHh;
+            }
+            if (S.npUpNext) {
+                ok = ok && S.upTop <= low + eps && S.upBottom >= bB - eps && S.upTop - S.upBottom >= c.minT - eps &&
+                      S.upL >= cl - eps && S.upR <= cr + eps && S.upTextL < S.upChevX - 1.0f * c.ell;
+                low = S.upBottom;
+            }
+            ok = ok && low >= bB - eps && inSheet(kMusicBodyL, kMusicBodyR, bT, bB);
+            if (cls == MusicScreenClass::Wide) ok = ok && S.npVolume && S.npUpNext;
+            if (!ok) fail(nowAll, "now playing", tag);
+        }
+        // ---- Queue / Lyrics: the Now column beside the content (Wide / Medium) or the player bar (Small / Tiny).
+        const MusicBox& cb = S.content;
+        if (cls == MusicScreenClass::Tiny) {
+            // (Too small / far for the lists: only Now Playing is drawn; the header's segments say why.)
+        } else if (S.column) {
+            const MusicNowColumnLayout& C = S.col;
+            bool ok = C.l >= kMusicBodyL - eps && C.r < S.colDivX && S.colDivX < cb.l && cb.r <= kMusicBodyR + eps &&
+                      cb.top <= S.bodyTop + eps && cb.bottom >= S.bodyBottom - eps;
+            ok = ok && trOk(S.colTr, C.l, C.r, S.colTl.hitBottom(), S.bodyBottom) && tlOk(S.colTl, C.l, C.r) &&
+                 C.base >= S.colTl.hitTop() - eps && C.top <= S.bodyTop + eps;
+            for (int lines = 1; lines <= 2; ++lines) {
+                for (bool chip : {false, true}) {
+                    const MusicNowColumnPlaced P = placeMusicNowColumn(C, lines, true, chip);
+                    ok = ok && P.coverCy + P.coverHalf <= C.top + eps && P.coverCx - P.coverHalf >= C.l - eps &&
+                         P.coverCx + P.coverHalf <= C.r + eps && P.textL >= C.l - eps && P.textR <= C.r + eps;
+                    if (!C.compactHead) {
+                        ok = ok && P.coverHalf >= 0.20f - eps &&
+                             P.coverCy - P.coverHalf >= P.titleY[0] + 0.5f * C.titleH - eps &&
+                             P.artistY - 0.5f * C.artistH >= C.base - eps &&
+                             (!P.chip || P.chipY - C.chipHh >= C.base - eps);
+                    } else {
+                        ok = ok && P.artistY - 0.5f * C.artistH >= C.base - eps;
+                    }
+                }
+            }
+            if (!ok) fail(colAll, "now column", tag);
+        } else {
+            bool ok = S.playerBar && S.pbBottom >= S.bodyBottom - eps && S.pbTop > S.pbBottom &&
+                      trOk(S.pbTr, S.pbTextR, kMusicBodyR - 3.0f * c.ell, S.pbTl.hitBottom() + eps, S.pbBottom) &&
+                      tlOk(S.pbTl, kMusicBodyL, kMusicBodyR) && S.pbTl.hitBottom() >= S.pbTop - eps &&
+                      cb.bottom >= S.pbTl.hitTop() - eps && cb.top <= S.bodyTop + eps &&
+                      S.pbCoverCx - S.pbCoverHalf >= kMusicBodyL - eps && S.pbTextR > S.pbTextL + 0.15f &&
+                      S.pbTitleY + 0.5f * S.pbTitleH <= S.pbTop + eps && S.pbArtistY - 0.5f * S.pbArtistH >= S.pbBottom - eps &&
+                      S.pbTl.timesMode == 2 && S.pbTl.timesL >= S.pbTr.right() - eps &&
+                      S.pbTl.timesR - S.pbTl.timesL >= 0.7f * 3.68f * c.ell - eps;  // (the times fit, at 70 % at least)
+            for (int i = 0; i < 5; ++i) ok = ok && (S.pbTr.shown(i) == (i >= 1 && i <= 3));
+            if (!ok) fail(barAll, "player bar", tag);
+        }
+        // The queue inside the content box (with its scrollbar just right of it), every target >= minT.
+        if (cls != MusicScreenClass::Tiny) {
+            const MusicQueueLayout& Q = S.queue;
+            bool ok = Q.valid && Q.left >= cb.l - eps && Q.right <= cb.r + eps && Q.scrollX + Q.scrollHw <= sheetR &&
+                      Q.viewTop <= cb.top + eps && Q.viewBottom >= cb.bottom - eps && Q.viewTop > Q.viewBottom &&
+                      Q.footerY + Q.footerHh <= cb.top + eps && Q.footerY - Q.footerHh >= cb.bottom - eps &&
+                      2.0f * Q.footerHh >= c.minT - eps && Q.saveR > Q.saveL && Q.saveNewR > Q.saveNewL &&
+                      Q.saveR <= Q.saveNewL + eps && Q.rowH >= c.minT + Q.itemGap - eps && Q.playedH >= c.minT - eps &&
+                      2.0f * Q.editHalf >= c.minT - eps && Q.gripR - Q.gripL >= c.minT - eps &&
+                      Q.editLeft() > Q.textL;  // (the edit buttons show on the row under the laser only)
+            if (Q.iconSave) {
+                ok = ok && Q.saveNewR - Q.saveNewL >= c.minT - eps && Q.footerY - Q.footerHh >= Q.viewTop &&
+                     !Q.shuffleChip && Q.chipCx > Q.sourceTextL + 3.0f * c.ell;
+            } else {
+                ok = ok && Q.footerY + Q.footerHh <= Q.footerDivY && Q.footerDivY <= Q.viewBottom + eps &&
+                     Q.chipCx + Q.chipHw <= Q.right + eps && Q.chipCx - Q.chipHw > Q.sourceTextL + 3.0f * c.ell;
+            }
+            if (!ok) fail(queueAll, "queue", tag);
+            // Enough of the list shows (from the scroll that shows the Now row): Wide / Medium at least 4 items,
+            // Small 2; Wide at least 4 tracks.
+            MusicQueueState qs{20, 3, true, 0};
+            qs.firstItem = followMusicQueueNow(Q, qs);
+            int items = 0, rows = 0;
+            for (const MusicQueuePlaced& pl : placeMusicQueue(Q, qs)) {
+                ++items;
+                if (musicQueueItemIsRow(pl.kind)) ++rows;
+            }
+            const int need = cls == MusicScreenClass::Wide || cls == MusicScreenClass::Medium ? 4 : 2;
+            if (cls != MusicScreenClass::Tiny &&
+                (items < need || (cls == MusicScreenClass::Wide && rows < 4) || !musicScreenListsFit(S))) {
+                fail(itemsAll, "queue items", tag);
+            }
+        }
+        // The lyrics inside the content box: the status line at the top, the line held 40 % down, the pill.
+        if (cls != MusicScreenClass::Tiny) {
+            const MusicLyricsLayout& L = S.lyrics;
+            bool ok = L.valid && !L.trackLine && !L.footer && L.left >= cb.l - eps && L.right <= cb.r + eps &&
+                      L.chipY + L.chipHh <= cb.top + eps && L.chipCx + L.chipHw <= L.right + eps &&
+                      L.toolCx - L.toolHitR >= L.left && 2.0f * L.toolHitR >= c.minT - eps &&
+                      L.areaTop <= L.chipY - L.chipHh && L.areaBottom >= cb.bottom - eps && L.focusY < L.areaTop &&
+                      L.focusY > 0.5f * (L.areaTop + L.areaBottom) && L.curH > L.lineH &&
+                      2.0f * L.pillHh >= c.minT - eps && L.pillY - L.pillHh >= L.areaBottom - eps &&
+                      2.0f * L.pillHw <= L.right - L.left + eps && L.rowY - L.rowHh <= L.areaTop;
+            if (!ok) fail(lyrAll, "lyrics", tag);
+        }
+        // ---- Hit tests match the drawing.
+        {
+            const MusicQueueState qs{20, 3, true, 0};
+            const int tabIds[3] = {kMusicHitPanelTabNow, kMusicHitTabQueue, kMusicHitTabLyrics};
             const int trIds[5] = {kMusicHitPanelRepeat, kMusicHitPanelPrevious, kMusicHitPanelPlay, kMusicHitPanelNext,
                                   kMusicHitPanelShuffle};
-            bool hits = true;
-            for (int i = 0; i < 5; ++i) {
-                hits = hits && hitTestMusicScreen(ml, S.trX[i], S.trY, qs, false, MusicPanelTab::Now, true, false) ==
-                                   trIds[i];
+            const bool tiny = cls == MusicScreenClass::Tiny;
+            bool ok = true;
+            for (int t = 0; t < 3; ++t) {
+                const MusicPanelTab tab = static_cast<MusicPanelTab>(t);
+                const bool nowTab = musicScreenShownTab(ml, tab) == MusicPanelTab::Now;
+                for (int i = 0; i < 3; ++i) {
+                    const int want = (tiny && i > 0) ? kMusicHitTabUnavailable : tabIds[i];
+                    ok = ok && hitTestMusicScreen(ml, S.tabCx(i), S.barY, qs, true, tab, true, false) == want;
+                }
+                ok = ok && hitTestMusicScreen(ml, S.minCx, S.barY, qs, true, tab, true, false) == kMusicHitMinimize &&
+                     hitTestMusicScreen(ml, S.minCx, S.barY, qs, true, tab, false, false) == kMusicHitNone &&
+                     hitTestMusicScreen(ml, 1.58f, 0.0f, qs, true, tab, true, false) == kMusicHitNone;
+                const MusicTransportLayout& T = S.transport(nowTab);
+                for (int i = 0; i < 5; ++i) {
+                    if (!T.shown(i)) continue;
+                    ok = ok && hitTestMusicScreen(ml, T.x[i], T.y, qs, true, tab, true, false) == trIds[i] &&
+                         hitTestMusicScreen(ml, T.x[i], T.y + T.hitR[i] - 0.002f, qs, true, tab, true, false) == trIds[i];
+                }
+                const MusicTimelineLayout& tl = S.timeline(nowTab);
+                ok = ok && hitTestMusicScreen(ml, 0.5f * (tl.l + tl.r), tl.y, qs, true, tab, true, false) ==
+                               kMusicHitPanelProgress &&
+                     std::fabs(musicScreenProgressAt(ml, tab, tl.l)) < eps &&
+                     std::fabs(musicScreenProgressAt(ml, tab, tl.r) - 1.0f) < eps &&
+                     std::fabs(musicScreenProgressAt(ml, tab, 0.5f * (tl.l + tl.r)) - 0.5f) < 1e-3f;
+                if (nowTab) {
+                    ok = ok && hitTestMusicScreen(ml, S.npCoverCx, S.npCoverCy, qs, true, tab, true, false) == kMusicHitNone;
+                    if (S.npVolume) {
+                        ok = ok && hitTestMusicScreen(ml, 0.5f * (S.muteL + S.muteR), S.volY, qs, true, tab, true, false) ==
+                                       kMusicHitPanelMute &&
+                             hitTestMusicScreen(ml, 0.5f * (S.volBarL + S.volBarR), S.volY, qs, true, tab, true, false) ==
+                                 kMusicHitPanelVolume &&
+                             std::fabs(musicScreenVolumeAt(ml, S.volBarL)) < eps &&
+                             std::fabs(musicScreenVolumeAt(ml, S.volBarR) - 1.0f) < eps;
+                    }
+                    if (S.npUpNext) {
+                        const float ux = 0.5f * (S.upL + S.upR), uy = 0.5f * (S.upTop + S.upBottom);
+                        ok = ok && hitTestMusicScreen(ml, ux, uy, qs, true, tab, true, false) == kMusicHitUpNext &&
+                             hitTestMusicScreen(ml, ux, uy, qs, true, tab, true, false, false, false) == kMusicHitNone;
+                    }
+                } else if (tab == MusicPanelTab::Queue) {
+                    for (const MusicQueuePlaced& pl : placeMusicQueue(S.queue, qs)) {
+                        if (!musicQueueItemIsRow(pl.kind)) continue;
+                        ok = ok && hitTestMusicScreen(ml, S.queue.textL + 0.02f, pl.cy, qs, true, tab, true, false) ==
+                                       pl.index &&
+                             hitTestMusicScreen(ml, S.queue.editX[2], pl.cy, qs, true, tab, true, false) ==
+                                 musicQueueEditHit(pl.index, 2);
+                    }
+                    ok = ok && hitTestMusicScreen(ml, 0.5f * (S.queue.saveNewL + S.queue.saveNewR), S.queue.footerY, qs,
+                                                  true, tab, true, false) == kMusicHitSaveNewPlaylist &&
+                         hitTestMusicScreen(ml, 0.5f * (S.queue.saveL + S.queue.saveR), S.queue.footerY, qs, true, tab,
+                                            true, false) == kMusicHitSavePlaylist;
+                } else {
+                    const MusicLyricsLayout& L = S.lyrics;
+                    ok = ok && hitTestMusicScreen(ml, L.pillCx, L.pillY, qs, true, tab, true, true) == kMusicHitLyricsFollow &&
+                         hitTestMusicScreen(ml, L.pillCx, L.pillY, qs, true, tab, true, false) == kMusicHitList &&
+                         hitTestMusicScreen(ml, L.cx, L.focusY, qs, true, tab, true, true) == kMusicHitList &&
+                         hitTestMusicScreen(ml, L.toolCx, L.toolY, qs, true, tab, true, false, false, true,
+                                            kLyricsToolsButton) == kMusicHitLyricsTools;
+                }
             }
-            hits = hits && hitTestMusicScreen(ml, 0.5f * (S.nowL + S.nowR), S.nowTlY, qs, false, MusicPanelTab::Now, true,
-                                              false) == kMusicHitPanelProgress;
-            hits = hits && hitTestMusicScreen(ml, S.nowCoverCx, S.nowCoverCy, qs, false, MusicPanelTab::Now, true, false) ==
-                               kMusicHitNone;
-            if (S.upNext) {
-                hits = hits && hitTestMusicScreen(ml, 0.5f * (S.upL + S.upR), 0.5f * (S.upTop + S.upBottom), qs, false,
-                                                  MusicPanelTab::Now, true, false) == kMusicHitUpNext;
-                // No card drawn (the last track, Repeat off): nothing to click there.
-                hits = hits && hitTestMusicScreen(ml, 0.5f * (S.upL + S.upR), 0.5f * (S.upTop + S.upBottom), qs, false,
-                                                  MusicPanelTab::Now, true, false, false, false) == kMusicHitNone;
+            if (!ok) fail(hitAll, "hit tests", tag);
+        }
+        if (cls == MusicScreenClass::Tiny) {
+            if (musicScreenShownTab(ml, MusicPanelTab::Lyrics) != MusicPanelTab::Now ||
+                musicScreenShownTab(ml, MusicPanelTab::Queue) != MusicPanelTab::Now) {
+                fail(tinyAll, "tiny", tag);
             }
-            hits = hits && hitTestMusicScreen(ml, S.tabCx(0), S.barY, qs, false, MusicPanelTab::Queue, true, false) ==
-                               kMusicHitPanelTabNow;
-            for (int i = 1; i < 3; ++i) {
-                const int want = coverOnly ? kMusicHitTabUnavailable : (i == 1 ? kMusicHitTabQueue : kMusicHitTabLyrics);
-                hits = hits && hitTestMusicScreen(ml, S.tabCx(i), S.barY, qs, false, MusicPanelTab::Now, true, false) == want;
-            }
-            hits = hits && std::fabs(musicScreenProgressAt(ml, MusicPanelTab::Now, S.nowL)) < eps &&
-                   std::fabs(musicScreenProgressAt(ml, MusicPanelTab::Now, S.nowR) - 1.0f) < eps;
-            check(hits, std::string("Now Playing hit ids: transport, timeline, Up next, tabs") + tag);
-            if (coverOnly) {
-                // Too small / far for a list: Now Playing is forced, Queue / Lyrics answer "unavailable".
-                check(musicScreenShownTab(ml, MusicPanelTab::Lyrics) == MusicPanelTab::Now &&
-                          hitTestMusicScreen(ml, S.trX[2], S.trY, qs, false, MusicPanelTab::Queue, true, false) ==
-                              kMusicHitPanelPlay,
-                      std::string("cover-only screen: Now Playing whatever the tab") + tag);
-                continue;
-            }
-            // Queue / Lyrics: the cover column left of the card, its timeline under the text; the card under the bar.
-            bool col = S.cardTop <= contentTop + eps && S.cardBottom >= -0.9f && S.cardR <= 1.6f &&
-                       S.colCx - 0.5f * S.colW >= -1.6f && S.colCx + 0.5f * S.colW <= S.cardL + eps &&
-                       S.colCoverCy + S.colCoverHalf <= contentTop + eps && S.colTlL >= -1.6f && S.colTlR <= S.cardL &&
-                       S.colTimesY - 0.5f * S.timesH >= -0.9f && S.colTitleH > 0.0f && S.colArtistH > 0.0f;
-            y = S.colCoverCy - S.colCoverHalf;
-            auto cline = [&](float cy, float hh) {
-                if (hh <= 0.0f) return;
-                col = col && cy + hh <= y + eps;
-                y = cy - hh;
-            };
-            cline(S.colTitleY, 0.5f * S.colTitleH);
-            cline(S.colArtistY, 0.5f * S.colArtistH);
-            if (S.colAlbumH > 0.0f) cline(S.colAlbumY, 0.5f * S.colAlbumH);
-            if (S.colFormatH > 0.0f) cline(S.colChipY, S.colChipHh);
-            cline(S.colTlY, S.tlHitHh);
-            y = S.colTlY - S.tlKnobR;
-            cline(S.colTimesY, 0.5f * S.timesH);
-            check(col, std::string("Queue / Lyrics: the cover column beside the glass card, its timeline under the text") +
-                           tag);
-            const MusicLyricsLayout& L = S.lyrics;
-            check(L.valid && !L.footer && L.left >= S.cardL && L.right <= S.cardR && L.titleY + 0.5f * L.titleH <= S.cardTop &&
-                      L.areaBottom >= S.cardBottom && L.areaTop > L.focusY && L.focusY > L.areaBottom &&
-                      L.focusY > 0.5f * (L.areaTop + L.areaBottom) - eps && L.curH > L.lineH &&
-                      2.0f * L.pillHh >= S.minTarget - eps && L.pillY - L.pillHh >= S.cardBottom - eps,
-                  std::string("screen lyrics: on the card, the line held above the centre, the pill inside") + tag);
-            bool qh = hitTestMusicScreen(ml, 0.5f * (S.colTlL + S.colTlR), S.colTlY, qs, false, MusicPanelTab::Queue, true,
-                                         false) == kMusicHitPanelProgress &&
-                      hitTestMusicScreen(ml, 0.5f * (S.colTlL + S.colTlR), S.colTlY, qs, false, MusicPanelTab::Lyrics, true,
-                                         false) == kMusicHitPanelProgress &&
-                      hitTestMusicScreen(ml, L.pillCx, L.pillY, qs, false, MusicPanelTab::Lyrics, true, true) ==
-                          kMusicHitLyricsFollow &&
-                      hitTestMusicScreen(ml, L.cx, L.focusY, qs, false, MusicPanelTab::Lyrics, true, true) == kMusicHitList &&
-                      hitTestMusicScreen(ml, S.trX[2], S.trY, qs, false, MusicPanelTab::Queue, true, false) !=
-                          kMusicHitPanelPlay &&
-                      std::fabs(musicScreenProgressAt(ml, MusicPanelTab::Queue, S.colTlR) - 1.0f) < eps;
-            for (const MusicQueuePlaced& pl : placeMusicQueue(S.queue, qs)) {
-                if (pl.kind != MusicQueueItemKind::Row) continue;
-                qh = qh && hitTestMusicScreen(ml, S.queue.textL + 0.02f, pl.cy, qs, false,
-                                              MusicPanelTab::Queue, true, false) == pl.index;
-            }
-            check(qh, std::string("Queue / Lyrics hit ids: column timeline, rows, Current line, lines") + tag);
         }
     }
-    check(modes[0] > 0 && modes[1] + modes[2] > 0, "screen layout cases cover the full and the smaller modes");
+    check(hdrAll, "header: tabs, then Minimize at the right end, targets >= 1.6 degrees, inside the sheet");
+    check(nowAll, "Now Playing: cover, text, timeline, transport, volume, Up next stacked without overlap");
+    check(colAll, "Queue / Lyrics: the Now column (cover, text, timeline, transport) beside the content");
+    check(barAll, "Small: the player bar (cover, title, |< Play >|, times) under the content, the timeline over it");
+    check(queueAll, "queue: inside the content box, rows / grips / edit / Save targets >= 1.6 degrees");
+    check(itemsAll, "queue: at least 4 items show on Wide / Medium (4 tracks on Wide), 2 on Small");
+    check(lyrAll, "lyrics: status line, the line held 40 % down, the Current line pill inside the content");
+    check(hitAll, "hit tests match the drawn layout on every tab (tabs, Minimize, transport, timeline, volume, "
+                  "Up next, rows, Save, lyrics)");
+    check(tinyAll, "Tiny: Now Playing whatever the tab");
+    if (!firstFail.empty()) std::printf("      first failing cases:%s\n", firstFail.c_str());
+    std::printf("      classes: Wide %d, Medium %d, Small %d, Tiny %d\n", classes[0], classes[1], classes[2], classes[3]);
+    check(classes[0] > 0 && classes[1] > 0 && classes[2] > 0 && classes[3] > 0, "the cases cover all four classes");
+
+    // Real screens: the default 1.8 m at 3 m is Wide at every Text Size up to 140 %; a three-screen row from 3 m
+    // (1.0 m high) is Medium or Small, never Tiny, at 120 %.
+    bool wideDefault = true;
+    for (float ts : {0.85f, 1.0f, 1.2f, 1.4f}) {
+        wideDefault = wideDefault && computeMusicViewLayout(ts).cls == MusicScreenClass::Wide;
+    }
+    check(wideDefault, "the default screen (1.8 m at 3 m) is Wide up to Text Size 140 %");
+    const MusicViewLayout three = computeMusicViewLayout(1.0f, 3.0f, 1.2f, nullptr);
+    check(three.cls == MusicScreenClass::Medium || three.cls == MusicScreenClass::Small,
+          "a 1.0 m screen at 3 m keeps its lists (Medium / Small)");
+
+    // The display title of an untagged file.
+    check(musicDisplayTitle("01_Midnight_City.mp3") == "01 Midnight City" &&
+              musicDisplayTitle("A  B__C .flac") == "A B C" && musicDisplayTitle("Wait....MP3") == "Wait..." &&
+              musicDisplayTitle("Live.at.Wembley") == "Live.at.Wembley" && musicDisplayTitle("___") == "___" &&
+              musicDisplayTitle("song.mp3.txt") == "song.mp3.txt",
+          "musicDisplayTitle: underscores to spaces, runs collapsed, the audio extension dropped");
+    check(musicTrackDisplayTitle("01_Intro", "/m/a/01_Intro.flac") == "01 Intro" &&
+              musicTrackDisplayTitle("My_Tag_Title", "/m/a/01_Intro.flac") == "My_Tag_Title" &&
+              musicTrackDisplayTitle("", "/m/a/x.mp3").empty(),
+          "musicTrackDisplayTitle: only a title that is the file name is tidied (tags stay as they are)");
 }
 
 // R2 / R3 (docs/concepts/MUSIC_PLAYER_REDESIGN.md): MusicQueue::moveTrackTo (drag and drop moves, never swaps).
@@ -3996,9 +4024,11 @@ static void testMusicQueueList() {
                   L.editX[0] + L.editHalf <= L.editX[1] - L.editHalf + eps &&
                   L.editX[1] + L.editHalf <= L.editX[2] - L.editHalf + eps && L.timeR <= L.right + eps,
               "row columns: grip, cover, text, edit buttons side by side" + tag);
-        check(L.footerY + L.footerHh <= L.footerDivY + eps && L.footerDivY <= L.viewBottom + eps &&
+        // (a maximized screen's one-row source line: the round Save buttons are in it, there is no footer)
+        check((L.iconSave ? L.footerY - L.footerHh >= L.viewTop - eps
+                          : L.footerY + L.footerHh <= L.footerDivY + eps && L.footerDivY <= L.viewBottom + eps) &&
                   L.saveR <= L.saveNewL + eps && L.sourceInfoY > L.viewTop,
-              "source line above the list, Save footer below it" + tag);
+              "source line above the list, Save footer below it (or in it)" + tag);
         // Placement and hits.
         const MusicQueueState s{40, 12, true, 0};
         const std::vector<MusicQueuePlaced> placed = placeMusicQueue(L, s);
@@ -4066,14 +4096,14 @@ static void testMusicQueueList() {
               std::string("panel queue inside the panel under its header") + tag);
         const MusicViewLayout ml = computeMusicViewLayout(ts);
         std::snprintf(tag, sizeof(tag), " (screen, ts %.2f)", ts);
-        if (ml.showQueuePanel) {
+        if (ml.cls != MusicScreenClass::Tiny) {
             const MusicScreenLayout& S = ml.scr;
+            const MusicBox& c = S.content;
             checkLayout(ml.queue, tag);
-            check(ml.queue.left >= S.cardL && ml.queue.right <= S.cardR &&
-                      ml.queue.footerY - ml.queue.footerHh >= S.cardBottom - 1e-4f &&
-                      ml.queue.sourceNameY + 0.5f * ml.queue.nameH <= S.cardTop + 1e-4f &&
-                      S.cardTop <= S.barY - S.barHh,
-                  std::string("screen queue inside its glass card under the top bar") + tag);
+            check(ml.queue.left >= c.l && ml.queue.right <= c.r &&
+                      ml.queue.footerY - ml.queue.footerHh >= c.bottom - 1e-4f &&
+                      ml.queue.sourceNameY + 0.5f * ml.queue.nameH <= c.top + 1e-4f && c.top <= S.barY - S.barHh,
+                  std::string("screen queue inside its content box under the header") + tag);
             check(hitTestMusicScreen(ml, S.tabCx(1), S.barY, {10, 0, true, 0}, false, MusicPanelTab::Now, true, false) ==
                           kMusicHitTabQueue &&
                       hitTestMusicScreen(ml, S.tabCx(2), S.barY, {10, 0, true, 0}, false, MusicPanelTab::Queue, true,
@@ -4313,25 +4343,34 @@ static void testOnlineLyricsParse() {
               parseLrclibRecord("[1,2]").status == OnlineLyricsStatus::Failed,
           "lrclib: a body that is not a record fails");
     const std::string search =
-        R"([{"id":10,"duration":200,"instrumental":false,"plainLyrics":"far","syncedLyrics":null},)"
-        R"({"id":11,"duration":241.0,"instrumental":false,"plainLyrics":"plain near","syncedLyrics":null},)"
-        R"({"id":12,"duration":243,"instrumental":false,"plainLyrics":"p","syncedLyrics":"[00:01.00]synced near"},)"
-        R"({"id":13,"duration":242,"instrumental":false,"plainLyrics":null,"syncedLyrics":null}])";
-    r = parseLrclibSearch(search, 242.0);
+        R"([{"id":10,"trackName":"Near","artistName":"Someone","duration":200,"instrumental":false,"plainLyrics":"far","syncedLyrics":null},)"
+        R"({"id":11,"trackName":"Near","artistName":"Someone","duration":241.0,"instrumental":false,"plainLyrics":"plain near","syncedLyrics":null},)"
+        R"({"id":12,"trackName":"Near","artistName":"Someone","duration":243,"instrumental":false,"plainLyrics":"p","syncedLyrics":"[00:01.00]synced near"},)"
+        R"({"id":13,"trackName":"Near","artistName":"Someone","duration":242,"instrumental":false,"plainLyrics":null,"syncedLyrics":null}])";
+    OnlineLyricsQuery sq;
+    sq.artist = "Someone";
+    sq.title = "Near";
+    auto at = [&](double d) {
+        OnlineLyricsQuery x = sq;
+        x.duration = d;
+        return x;
+    };
+    r = parseLrclibSearch(search, at(242.0));
     check(r.status == OnlineLyricsStatus::Found && r.lyrics.synced && r.lyrics.lines.size() == 1 &&
-              r.lyrics.lines[0].text == "synced near",
+              r.lyrics.lines[0].text == "synced near" && r.id == 12,
           "lrclib search: within +-2 s, a synced record beats a plain one at the same distance; empty ones skipped");
-    r = parseLrclibSearch(search, 241.2);
+    r = parseLrclibSearch(search, at(241.2));
     check(r.status == OnlineLyricsStatus::Found && !r.lyrics.synced && r.lyrics.plain == "plain near",
           "lrclib search: the closest length wins");
-    check(parseLrclibSearch(search, 300.0).status == OnlineLyricsStatus::NotFound,
+    check(parseLrclibSearch(search, at(300.0)).status == OnlineLyricsStatus::NotFound,
           "lrclib search: nothing within +-2 s is not found");
-    check(parseLrclibSearch("[]", 100.0).status == OnlineLyricsStatus::NotFound &&
-              parseLrclibSearch("{\"a\":1}", 100.0).status == OnlineLyricsStatus::Failed &&
-              parseLrclibSearch("Failed to deserialize query string", 100.0).status == OnlineLyricsStatus::Failed,
+    check(parseLrclibSearch("[]", at(100.0)).status == OnlineLyricsStatus::NotFound &&
+              parseLrclibSearch("{\"a\":1}", at(100.0)).status == OnlineLyricsStatus::Failed &&
+              parseLrclibSearch("Failed to deserialize query string", at(100.0)).status == OnlineLyricsStatus::Failed,
           "lrclib search: an empty array is not found, a non-array (plain-text error) fails");
-    check(parseLrclibSearch(search, 0.0).status == OnlineLyricsStatus::Found,
-          "lrclib search: an unknown length takes any record with lyrics");
+    check(parseLrclibSearch(search, at(0.0)).status == OnlineLyricsStatus::Found,
+          "lrclib search: an unknown length takes a record whose title and artist match");
+    check(parseLrclibSearch(search, at(242.0), {12}).id == 11, "lrclib search: an excluded record is skipped");
 
     // Requests.
     OnlineLyricsQuery q;
@@ -4458,6 +4497,28 @@ static void testOnlineLyricsWorker(const std::string& home) {
         fake->urls.clear();
     };
     OnlineLyrics ol(dir, fetcher);
+    // A search answer naming the asked title and artist (the matcher checks them).
+    auto echoRecord = [](const std::string& url, int id, double dur, const char* lyrics) {
+        auto param = [&](const char* key) {
+            const std::string k = std::string(key) + "=";
+            std::size_t p = url.find(k);
+            if (p == std::string::npos) return std::string();
+            p += k.size();
+            std::string out;
+            for (; p < url.size() && url[p] != '&'; ++p) {
+                if (url[p] == '%' && p + 2 < url.size()) {
+                    out += static_cast<char>(std::stoi(url.substr(p + 1, 2), nullptr, 16));
+                    p += 2;
+                } else {
+                    out += url[p];
+                }
+            }
+            return out;
+        };
+        return std::string("{\"id\":") + std::to_string(id) + ",\"trackName\":\"" + param("track_name") +
+               "\",\"artistName\":\"" + param("artist_name") + "\",\"duration\":" + std::to_string(dur) +
+               ",\"instrumental\":false,\"plainLyrics\":\"x\",\"syncedLyrics\":\"" + lyrics + "\"}";
+    };
     OnlineLyricsQuery q;
     q.artist = "Borislav Slavov";
     q.title = "I Want to Live";
@@ -4503,12 +4564,12 @@ static void testOnlineLyricsWorker(const std::string& home) {
     q2.duration = 242.0;
     {
         std::lock_guard<std::mutex> lk(fake->m);
-        fake->answer = [](const std::string& url, std::string& body) {
+        fake->answer = [echoRecord](const std::string& url, std::string& body) {
             if (url.find("/api/get?") != std::string::npos) {
                 body = R"({"message":"Failed to find specified track","name":"TrackNotFound","statusCode":404})";
                 return 404;
             }
-            body = R"([{"id":1,"duration":243,"instrumental":false,"plainLyrics":"x","syncedLyrics":"[00:02.00]near"}])";
+            body = "[" + echoRecord(url, 1, 243, "[00:02.00]near") + "]";
             return 200;
         };
     }
@@ -4517,12 +4578,13 @@ static void testOnlineLyricsWorker(const std::string& home) {
               urls().size() == 2 && urls()[1].find("/api/search?") != std::string::npos,
           "worker: a 404 from /api/get falls back to /api/search");
 
-    // A blank artist goes straight to the search; a 400 from /api/get falls back to it too.
+    // A blank artist: no lookup at all (lyrics plan 2.1: a title alone matches too many songs); a 400 from
+    // /api/get falls back to the search.
     {
         std::lock_guard<std::mutex> lk(fake->m);
-        fake->answer = [](const std::string& url, std::string& body) {
+        fake->answer = [echoRecord](const std::string& url, std::string& body) {
             if (url.find("/api/get?") != std::string::npos) return 400;
-            body = R"([{"id":1,"duration":243,"instrumental":false,"plainLyrics":"x","syncedLyrics":"[00:02.00]near"}])";
+            body = "[" + echoRecord(url, 1, 243, "[00:02.00]near") + "]";
             return 200;
         };
     }
@@ -4530,9 +4592,8 @@ static void testOnlineLyricsWorker(const std::string& home) {
     q2b.title = "Blank Artist";
     q2b.artist = "   ";
     resetUrls();
-    check(run(41, q2b, false, false, r) && r.status == OnlineLyricsStatus::Found && urls().size() == 1 &&
-              urls()[0].find("/api/search?") != std::string::npos,
-          "worker: a blank artist skips /api/get (no empty artist_name)");
+    check(run(41, q2b, false, true, r) && r.status == OnlineLyricsStatus::None && urls().empty(),
+          "worker: a blank artist sends nothing (not even the search)");
     OnlineLyricsQuery q2c = q2;
     q2c.title = "Bad Request";
     resetUrls();
@@ -4669,7 +4730,7 @@ static void testOnlineLyricsLayout() {
     }
     for (const float ts : {0.85f, 1.2f, 1.75f}) {
         const MusicViewLayout ml = computeMusicViewLayout(kMusicScreenModelH, 3.0f, ts);
-        if (ml.mode == MusicViewMode::CoverOnly || !ml.scr.lyrics.valid) continue;
+        if (ml.cls == MusicScreenClass::Tiny || !ml.scr.lyrics.valid) continue;
         char tag[48];
         std::snprintf(tag, sizeof(tag), " (screen, ts %.2f)", ts);
         checkL(ml.scr.lyrics, tag);
@@ -4679,6 +4740,633 @@ static void testOnlineLyricsLayout() {
               std::string("online button: the screen routes it") + tag);
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Lyrics plan 2026-12-21: the matcher (public, well-known songs only), the cache v2, the timing nudge,
+// "Wrong lyrics", the smooth view's maths and the tools' layout. No network: LRCLIB answers are canned.
+// ---------------------------------------------------------------------------------------------
+static std::string lrcRec(int id, const char* track, const char* artist, double dur, bool synced = true,
+                          const char* album = "") {
+    const std::string lyr = synced ? "\"[00:01.00]line " + std::to_string(id) + "\"" : std::string("null");
+    char buf[1024];
+    std::snprintf(buf, sizeof(buf),
+                  R"({"id":%d,"trackName":"%s","artistName":"%s","albumName":"%s","duration":%.1f,"instrumental":false,)"
+                  R"("plainLyrics":"line %d","syncedLyrics":%s})",
+                  id, track, artist, album, dur, id, lyr.c_str());
+    return buf;
+}
+
+static void testLyricsMatcher() {
+    std::printf("== Lyrics: the LRCLIB matcher\n");
+    check(lyricsFoldText("Beyonc\xC3\xA9 & Jay-Z") == "beyonce and jay z" && lyricsFoldText("Don't Stop") == "dont stop" &&
+              lyricsFoldText("Stra\xC3\x9F" "e \xC5\x81\xC3\xB3" "d\xC5\xBA") == "strasse lodz",
+          "matcher: fold (accents, &, apostrophes, punctuation)");
+    std::vector<std::string> vw;
+    check(lyricsNormTitle("Smells Like Teen Spirit (2021 Remaster)") == "smells like teen spirit" &&
+              lyricsNormTitle("Yesterday - Remastered 2009") == "yesterday" &&
+              lyricsNormTitle("Song (feat. Someone)") == "song" && lyricsNormTitle("Song [Single Version]") == "song",
+          "matcher: noise parts are dropped (remaster, feat., single version)");
+    check(lyricsNormTitle("Hotel California (Live)", &vw) == "hotel california live" && vw.size() == 1 && vw[0] == "live",
+          "matcher: a version part is kept and named");
+    vw.clear();
+    check(lyricsNormTitle("Live Forever", &vw) == "live forever" && vw.empty(),
+          "matcher: a version word in the main title is just a word (Live Forever)");
+    check(lyricsNormTitle("(Don't Fear) The Reaper") == "dont fear the reaper",
+          "matcher: a leading bracket that is not noise stays");
+    check(lyricsCleanTitle("Smells Like Teen Spirit (2021 Remaster)") == "Smells Like Teen Spirit" &&
+              lyricsCleanTitle("Hotel California - Live") == "Hotel California (Live)" &&
+              lyricsCleanTitle("Yesterday") == "Yesterday",
+          "matcher: the title sent keeps its casing, loses the noise");
+    check(lyricsPrimaryArtist("Queen feat. David Bowie") == "Queen" && lyricsPrimaryArtist("Simon & Garfunkel") == "Simon" &&
+              lyricsPrimaryArtist("The Beatles") == "The Beatles" && lyricsPrimaryArtist("A, B") == "A",
+          "matcher: the primary artist of a credit");
+    const std::vector<std::string> names = lyricsArtistNames("The Weeknd feat. Daft Punk");
+    check(names.size() == 2 && names[0] == "weeknd" && names[1] == "daft punk", "matcher: artist names split, 'the' dropped");
+    check(std::fabs(lyricsTokenDice("a b c", "a b d") - 2.0 / 3.0) < 1e-9 && lyricsTokenDice("", "") == 1.0,
+          "matcher: token dice");
+
+    OnlineLyricsQuery bo;
+    bo.artist = "Queen";
+    bo.title = "Bohemian Rhapsody";
+    bo.album = "A Night at the Opera";
+    bo.duration = 354.0;
+    const std::string bohemian = "[" + lrcRec(101, "Bohemian Rhapsody (Live Aid)", "Queen", 355.0) + "," +
+                                 lrcRec(102, "Bohemian Rhapsody", "Queen Karaoke Band", 354.0) + "," +
+                                 lrcRec(103, "Bohemian Rhapsody", "Panic! At The Disco", 355.0) + "," +
+                                 lrcRec(104, "Bohemian Rhapsody", "Queen", 354.3, true, "A Night at the Opera") + "]";
+    std::vector<int64_t> ranked;
+    OnlineLyricsResult r = parseLrclibSearch(bohemian, bo, {}, &ranked);
+    check(r.status == OnlineLyricsStatus::Found && r.id == 104 && ranked.size() == 1,
+          "matcher: Bohemian Rhapsody: only the original wins (not Live Aid, a karaoke band or a cover)");
+    check(parseLrclibSearch(bohemian, bo, {104}).status == OnlineLyricsStatus::NotFound,
+          "matcher: with the original rejected nothing else is taken");
+    OnlineLyricsQuery ye;
+    ye.artist = "The Beatles";
+    ye.title = "Yesterday - Remastered 2009";
+    ye.duration = 125.0;
+    const std::string yesterday = "[" + lrcRec(201, "Yesterday", "Boyz II Men", 125.5) + "," +
+                                  lrcRec(202, "Yesterday", "Ray Charles", 124.0) + "," +
+                                  lrcRec(203, "Yesterday", "The Beatles", 125.8) + "]";
+    r = parseLrclibSearch(yesterday, ye);
+    check(r.id == 203, "matcher: Yesterday: the Beatles, not the covers at +-1 s (and the remaster tag matches)");
+    OnlineLyricsQuery hc;
+    hc.artist = "Eagles";
+    hc.title = "Hotel California";
+    hc.duration = 391.0;
+    check(parseLrclibSearch("[" + lrcRec(301, "Hotel California (Live)", "Eagles", 391.0) + "]", hc).status ==
+              OnlineLyricsStatus::NotFound,
+          "matcher: Hotel California vs Hotel California (Live) is rejected");
+    OnlineLyricsQuery hcl = hc;
+    hcl.title = "Hotel California (Live)";
+    check(parseLrclibSearch("[" + lrcRec(301, "Hotel California (Live)", "Eagles", 391.0) + "]", hcl).id == 301,
+          "matcher: ... but a live tag takes the live record");
+    OnlineLyricsQuery ts;
+    ts.artist = "Nirvana";
+    ts.title = "Smells Like Teen Spirit (2021 Remaster)";
+    ts.duration = 301.0;
+    check(parseLrclibSearch("[" + lrcRec(401, "Smells Like Teen Spirit", "Nirvana", 301.5) + "]", ts).id == 401,
+          "matcher: a remaster tag title matches the plain record");
+    OnlineLyricsQuery weak = ye;
+    weak.duration = 0.0;
+    weak.title = "Yesterday Once More";
+    check(parseLrclibSearch(yesterday, weak).status == OnlineLyricsStatus::NotFound,
+          "matcher: an unknown length and a weak title are rejected");
+    weak.title = "Yesterday";
+    check(parseLrclibSearch(yesterday, weak).id == 203, "matcher: an unknown length with an exact title and artist matches");
+    // Ties: the exact distance decides (0.6 s and 1.4 s used to round to the same second).
+    OnlineLyricsQuery tie = bo;
+    tie.album = "";
+    const std::string ties = "[" + lrcRec(501, "Bohemian Rhapsody", "Queen", 355.4) + "," +
+                             lrcRec(502, "Bohemian Rhapsody", "Queen", 354.6) + "]";
+    check(parseLrclibSearch(ties, tie).id == 502, "matcher: the closer length wins, exactly (not rounded)");
+    LrclibRecordInfo far;
+    far.id = 9;
+    far.track = "Bohemian Rhapsody";
+    far.artist = "Queen";
+    far.duration = 357.0;
+    far.synced = true;
+    check(!lrclibMatchScore(bo, far).ok, "matcher: more than 2 s off is rejected");
+    // /api/get answers are checked too.
+    check(parseLrclibRecord(lrcRec(601, "Bohemian Rhapsody (Live Aid)", "Queen", 355.0), bo).status ==
+                  OnlineLyricsStatus::NotFound &&
+              parseLrclibRecord(lrcRec(602, "Bohemian Rhapsody", "Queen", 354.0), bo).id == 602 &&
+              parseLrclibRecord(lrcRec(602, "Bohemian Rhapsody", "Queen", 354.0), bo, {602}).status ==
+                  OnlineLyricsStatus::NotFound,
+          "matcher: an /api/get answer for another version (or a rejected one) is not taken");
+    // A Radio Edit / Extended Mix tag matches the plain record of the same length; a remix tag does not.
+    OnlineLyricsQuery re;
+    re.artist = "Some Artist";
+    re.title = "Song (Radio Edit)";
+    re.duration = 200.0;
+    check(parseLrclibSearch("[" + lrcRec(701, "Song", "Some Artist", 200.5) + "]", re).id == 701,
+          "matcher: 'Song (Radio Edit)' takes the plain 'Song' at the same length");
+    re.title = "Blinding Lights (Extended Mix)";
+    check(parseLrclibSearch("[" + lrcRec(702, "Blinding Lights", "Some Artist", 200.0) + "]", re).id == 702,
+          "matcher: 'Blinding Lights (Extended Mix)' takes the plain record");
+    re.title = "Song (Club Remix)";
+    check(parseLrclibSearch("[" + lrcRec(703, "Song", "Some Artist", 200.0) + "]", re).status == OnlineLyricsStatus::NotFound,
+          "matcher: a remix tag still never takes the plain record");
+    check(lyricsMainTitle("Song (Radio Edit)") == "Song" && lyricsMainTitle("Song (Live) [Radio Edit]") == "Song (Live)" &&
+              lyricsMainTitle("Song (2011 Remaster)") == "Song",
+          "matcher: the main title drops edit / mix parts (the fallback search)");
+    // Artists: one shared first name, or a name inside another act, is not the same artist.
+    OnlineLyricsQuery ar;
+    ar.title = "Same Title";
+    ar.duration = 180.0;
+    const auto artistOk = [&](const char* q, const char* rec) {
+        ar.artist = q;
+        return parseLrclibSearch("[" + lrcRec(801, "Same Title", rec, 180.0) + "]", ar).status == OnlineLyricsStatus::Found;
+    };
+    check(!artistOk("Paul Simon", "Paul McCartney") && !artistOk("John Legend", "John Mayer") &&
+              !artistOk("Earth, Wind & Fire", "Arcade Fire") && !artistOk("Tyler, The Creator", "Tyler Childers"),
+          "matcher: a shared given name or one word of another act is another artist");
+    check(artistOk("Simon & Garfunkel", "Simon and Garfunkel") && artistOk("Earth, Wind & Fire", "Earth Wind and Fire") &&
+              artistOk("Calvin Harris", "Calvin Harris, Dua Lipa, Young Thug") && artistOk("Bob Marley", "Bob Marley & The Wailers") &&
+              artistOk("Florence + The Machine", "Florence and the Machine") && artistOk("Queen feat. David Bowie", "David Bowie"),
+          "matcher: the same act written another way still matches");
+    OnlineLyricsQuery noArtist = bo;
+    noArtist.artist = " ";
+    check(!onlineLyricsQueryUsable(noArtist) && onlineLyricsQueryUsable(bo), "matcher: no artist, no lookup");
+}
+
+static void testLyricsCacheV2(const std::string& home) {
+    std::printf("== Lyrics: cache v2, nudge, Wrong lyrics (worker with a fake fetcher)\n");
+    const int64_t now = 1'800'000'000;
+    OnlineLyricsResult a = parseLrclibRecord(kLrcSyncedRecord);
+    a.nudgeMs = 1500;
+    a.rejected = {7, 9};
+    const std::string text = serializeOnlineLyricsCache(a, now);
+    OnlineLyricsResult back;
+    check(text.rfind("PVRLYRICS 2\n", 0) == 0 && parseOnlineLyricsCache(text, now, back) && back.id == 3396226 &&
+              back.nudgeMs == 1500 && back.rejected.size() == 2 && back.rejected[1] == 9 && !back.recheck,
+          "cache v2: id, nudge and rejected records round-trip");
+    a.rejectedText = {0x0123456789abcdefull, 42};
+    check(parseOnlineLyricsCache(serializeOnlineLyricsCache(a, now), now, back) && back.rejectedText.size() == 2 &&
+              back.rejectedText[0] == 0x0123456789abcdefull && back.rejectedText[1] == 42,
+          "cache v2: rejected texts (records without an id) round-trip");
+    const std::string v1 = "PVRLYRICS 1\nstatus found\ntime " + std::to_string(now) + "\nsynced 1\n---\n[00:01.00]old\n";
+    check(parseOnlineLyricsCache(v1, now, back) && back.status == OnlineLyricsStatus::Found && back.recheck &&
+              back.id == 0 && back.lyrics.lines.size() == 1,
+          "cache v2: a v1 entry is still read (and marked for one recheck)");
+    const std::string nn = ownLyricsNudgeFileName(home + "/Music/My Song.flac");
+    check(nn.rfind("nudge-", 0) == 0 && nn.size() == 6 + 16 + 4 && nn.find("Song") == std::string::npos,
+          "own nudge: the file is named by a hash of the path only");
+
+    const std::string dir = home + "/lyrics-cache-v2";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    struct Fake {
+        std::mutex m;
+        std::vector<std::string> urls;
+        std::string search;
+        int getStatus = 404;
+        std::string getBody;
+    };
+    auto fake = std::make_shared<Fake>();
+    auto fetcher = [fake](const std::string& url, std::string& body, const std::function<bool()>&, int& retry) {
+        retry = 0;
+        std::lock_guard<std::mutex> lk(fake->m);
+        fake->urls.push_back(url);
+        if (url.find("/api/get?") != std::string::npos) {
+            body = fake->getBody;
+            return fake->getStatus;
+        }
+        body = fake->search;
+        return 200;
+    };
+    auto urls = [&] {
+        std::lock_guard<std::mutex> lk(fake->m);
+        return fake->urls;
+    };
+    auto resetUrls = [&] {
+        std::lock_guard<std::mutex> lk(fake->m);
+        fake->urls.clear();
+    };
+    OnlineLyrics ol(dir, fetcher);
+    auto run = [&](uint64_t token, const OnlineLyricsQuery& qq, bool cacheOnly, bool force, OnlineLyricsResult& out,
+                   bool another = false) {
+        ol.request(0, token, qq, cacheOnly, force, another);
+        if (!ol.waitIdleForTest(5000)) return false;
+        uint64_t t = 0;
+        return ol.take(0, t, out) && t == token;
+    };
+    OnlineLyricsQuery bo;
+    bo.artist = "Queen feat. Someone";
+    bo.title = "Bohemian Rhapsody (2011 Remaster)";
+    bo.album = "A Night at the Opera";
+    bo.duration = 354.0;
+    {
+        std::lock_guard<std::mutex> lk(fake->m);
+        fake->search = "[" + lrcRec(11, "Bohemian Rhapsody", "Queen", 354.2) + "," +
+                       lrcRec(12, "Bohemian Rhapsody", "Queen", 355.5) + "," +
+                       lrcRec(13, "Bohemian Rhapsody", "Queen Karaoke Band", 354.0) + "]";
+    }
+    OnlineLyricsResult r;
+    check(run(1, bo, false, false, r) && r.status == OnlineLyricsStatus::Found && r.id == 11 && urls().size() == 2 &&
+              urls()[1].find("track_name=Bohemian%20Rhapsody&") != std::string::npos &&
+              urls()[1].find("artist_name=Queen") != std::string::npos && urls()[1].find("Someone") == std::string::npos &&
+              urls()[1].find("Remaster") == std::string::npos,
+          "worker: the search sent is cleaned (no remaster suffix, the primary artist only); the best match wins");
+    check(urls().size() == 2 && urls()[0].find("/api/get?") != std::string::npos &&
+              urls()[0].find("artist_name=Queen%20feat.%20Someone&") != std::string::npos &&
+              urls()[0].find("Remaster") != std::string::npos,
+          "worker: the exact lookup (/api/get) sends the tag's own artist and title");
+    // The nudge is remembered in the entry.
+    ol.saveOnlineNudge(bo, 500);
+    ol.waitIdleForTest(3000);
+    resetUrls();
+    check(run(2, bo, true, false, r) && r.status == OnlineLyricsStatus::Found && r.nudgeMs == 500 && urls().empty(),
+          "nudge: kept in the cache entry (online lyrics)");
+    ol.saveOnlineNudge(bo, -1000);
+    ol.saveOnlineNudge(bo, -1500);
+    ol.waitIdleForTest(3000);
+    check(run(3, bo, true, false, r) && r.nudgeMs == -1500, "nudge: the last of quick presses is kept");
+    // Wrong lyrics > Try another match: the next best one, the shown one rejected; then none left.
+    resetUrls();
+    check(run(4, bo, false, true, r, true) && r.status == OnlineLyricsStatus::Found && r.id == 12 && r.nudgeMs == 0 &&
+              !urls().empty(),
+          "wrong lyrics: Try another match takes the next candidate (nudge reset)");
+    check(run(5, bo, true, false, r) && r.id == 12 && r.rejected.size() == 1 && r.rejected[0] == 11,
+          "wrong lyrics: the rejected record is kept in the entry");
+    check(run(6, bo, false, true, r, true) && r.status == OnlineLyricsStatus::NotFound,
+          "wrong lyrics: with no candidate left, no other match");
+    check(run(7, bo, true, false, r) && r.status == OnlineLyricsStatus::Found && r.id == 12 && r.rejected.size() == 1 &&
+              r.rejected[0] == 11,
+          "wrong lyrics: no other match leaves the entry as it was (the lyrics shown stay, nothing more rejected)");
+    // Remove: the entry becomes not found with the record rejected.
+    OnlineLyricsQuery hc;
+    hc.artist = "Eagles";
+    hc.title = "Hotel California";
+    hc.duration = 391.0;
+    {
+        std::lock_guard<std::mutex> lk(fake->m);
+        fake->search = "[" + lrcRec(21, "Hotel California", "Eagles", 391.0) + "]";
+    }
+    check(run(8, hc, false, false, r) && r.id == 21, "worker: found");
+    ol.removeOnline(hc);
+    ol.waitIdleForTest(3000);
+    check(run(9, hc, true, false, r) && r.status == OnlineLyricsStatus::NotFound && r.rejected.size() == 1 &&
+              r.rejected[0] == 21,
+          "wrong lyrics: Remove leaves 'not found' with the record rejected");
+    check(run(10, hc, false, true, r) && r.status == OnlineLyricsStatus::NotFound,
+          "wrong lyrics: Search online after Remove does not bring the same record back");
+    // Remove on a v1 entry (no id): its text is kept as rejected, so Search online does not bring it back.
+    OnlineLyricsQuery v1q;
+    v1q.artist = "Eagles";
+    v1q.title = "Take It Easy";
+    v1q.duration = 211.0;
+    fs::create_directories(dir, ec);
+    {
+        std::ofstream f(dir + "/" + onlineLyricsCacheKey(v1q) + ".lrcache", std::ios::binary);
+        f << "PVRLYRICS 1\nstatus found\ntime " << static_cast<long long>(std::time(nullptr))
+          << "\nsynced 1\n---\n[00:01.00]line 41\n";
+    }
+    {
+        std::lock_guard<std::mutex> lk(fake->m);
+        fake->search = "[" + lrcRec(41, "Take It Easy", "Eagles", 211.0) + "]";
+    }
+    ol.removeOnline(v1q);
+    ol.waitIdleForTest(3000);
+    check(run(40, v1q, true, false, r) && r.status == OnlineLyricsStatus::NotFound && r.rejected.empty() &&
+              r.rejectedText.size() == 1,
+          "wrong lyrics: Remove on an entry without an id keeps its text as rejected");
+    check(run(41, v1q, false, true, r) && r.status == OnlineLyricsStatus::NotFound,
+          "wrong lyrics: ... and Search online does not bring that record back (matched by its text)");
+    // Try another on a v1 entry with a replacement: the shown text is kept as rejected.
+    {
+        std::ofstream f(dir + "/" + onlineLyricsCacheKey(v1q) + ".lrcache", std::ios::binary);
+        f << "PVRLYRICS 1\nstatus found\ntime " << static_cast<long long>(std::time(nullptr))
+          << "\nsynced 1\n---\n[00:01.00]line 41\n";
+    }
+    {
+        std::lock_guard<std::mutex> lk(fake->m);
+        fake->search = "[" + lrcRec(41, "Take It Easy", "Eagles", 211.0) + "," + lrcRec(42, "Take It Easy", "Eagles", 211.5) + "]";
+    }
+    check(run(42, v1q, false, true, r, true) && r.status == OnlineLyricsStatus::Found && r.id == 42 &&
+              r.rejectedText.size() == 1 && run(43, v1q, true, false, r) && r.rejectedText.size() == 1,
+          "wrong lyrics: Try another on an entry without an id takes the next one and keeps the old text rejected");
+    // A v1 entry: shown from the cache at once, checked again once a network lookup is allowed.
+    OnlineLyricsQuery ye;
+    ye.artist = "The Beatles";
+    ye.title = "Yesterday";
+    ye.duration = 125.0;
+    fs::create_directories(dir, ec);
+    {
+        std::ofstream f(dir + "/" + onlineLyricsCacheKey(ye) + ".lrcache", std::ios::binary);
+        f << "PVRLYRICS 1\nstatus found\ntime " << static_cast<long long>(std::time(nullptr))
+          << "\nsynced 1\n---\n[00:01.00]old\n";
+    }
+    {
+        std::lock_guard<std::mutex> lk(fake->m);
+        fake->search = "[" + lrcRec(31, "Yesterday", "Boyz II Men", 125.0) + "," +
+                       lrcRec(32, "Yesterday", "The Beatles", 125.4) + "]";
+    }
+    resetUrls();
+    check(run(11, ye, true, false, r) && r.status == OnlineLyricsStatus::Found && r.recheck && urls().empty(),
+          "recheck: a v1 entry shows from the cache (cache-only, nothing sent)");
+    check(run(12, ye, false, false, r) && r.status == OnlineLyricsStatus::Found && r.id == 32 && !r.recheck &&
+              !urls().empty(),
+          "recheck: the next network lookup checks it with the new matcher");
+    resetUrls();
+    check(run(13, ye, false, false, r) && r.id == 32 && r.fromCache && urls().empty(),
+          "recheck: once (the new entry is v2)");
+    // A query whose cleaned title finds nothing: one more search with the full tag title.
+    OnlineLyricsQuery dash;
+    dash.artist = "Eagles";
+    dash.title = "Hotel California (Live) [Remastered]";
+    dash.duration = 391.0;
+    {
+        std::lock_guard<std::mutex> lk(fake->m);
+        fake->search = "[]";
+    }
+    resetUrls();
+    check(run(14, dash, false, false, r) && r.status == OnlineLyricsStatus::NotFound && urls().size() == 3 &&
+              urls()[2].find("Remastered") != std::string::npos,
+          "worker: nothing for the cleaned title -> one more search with the full tag title");
+    // The own lyrics' nudge file.
+    const std::string track = home + "/Music/own-track.flac";
+    ol.saveOwnNudge(track, 1000);
+    ol.waitIdleForTest(3000);
+    ol.loadOwnNudge(1, 77, track);
+    ol.waitIdleForTest(3000);
+    uint64_t tok = 0;
+    int ms = 0;
+    const bool got = ol.takeOwnNudge(1, tok, ms);
+    bool readable = false;
+    for (const auto& e : fs::directory_iterator(dir, ec)) {
+        readable = readable || e.path().filename().string().find("own-track") != std::string::npos;
+    }
+    check(got && tok == 77 && ms == 1000 && !readable, "own nudge: saved and loaded (a hashed file name)");
+    ol.saveOwnNudge(track, 0);
+    ol.waitIdleForTest(3000);
+    check(!fs::exists(dir + "/" + ownLyricsNudgeFileName(track)), "own nudge: back to 0 removes the file");
+    ol.loadOwnNudge(1, 78, home + "/Music/never-saved.flac");
+    ol.waitIdleForTest(3000);
+    check(ol.takeOwnNudge(1, tok, ms) && tok == 78 && ms == 0, "own nudge: none saved -> 0");
+    fs::remove_all(dir, ec);
+}
+
+static void testSmoothLyricsMath() {
+    std::printf("== Lyrics: smooth scroll, emphasis, spring, free view\n");
+    // A song: normal lines, a fast run, a long gap followed by a short one, an instrumental break.
+    const std::vector<double> t = {5.0, 8.0, 11.5, 12.3, 12.9, 13.4, 20.0, 20.35, 24.0, 31.0, 34.0};
+    const int n = static_cast<int>(t.size());
+    check(lyricScrollTarget(t, 0.0) == 0.0 && lyricScrollTarget(t, 4.9) == 0.0, "scroll: line 0 before the first move");
+    check(std::fabs(lyricScrollTarget(t, 999.0) - (n - 1)) < 1e-9, "scroll: the last line after the song");
+    bool centred = true;
+    for (int k = 1; k < n; ++k) {
+        const double d = lyricMoveDuration(t, k);
+        centred = centred && std::fabs(lyricScrollTarget(t, t[static_cast<std::size_t>(k)] + 0.5 * d) - k) < 1e-9 &&
+                  d >= 1e-3 && d <= kLyricMoveMax;
+    }
+    check(centred, "scroll: P(t_k + D_k / 2) == k for every line");
+    double prev = lyricScrollTarget(t, 0.0), maxStep = 0.0;
+    bool mono = true;
+    for (double x = 0.0; x <= 40.0; x += 0.001) {
+        const double p = lyricScrollTarget(t, x);
+        mono = mono && p >= prev - 1e-12;
+        maxStep = std::max(maxStep, p - prev);
+        prev = p;
+    }
+    check(mono, "scroll: never goes back while the song plays");
+    check(maxStep < 0.05, "scroll: continuous, no jump at a line change (largest step over 1 ms: " +
+                              std::to_string(maxStep) + " lines)");
+    check(std::fabs(lyricMoveDuration(t, 1) - kLyricMoveMax) < 1e-9 && lyricMoveDuration(t, 3) < 0.55 &&
+              lyricMoveDuration(t, 7) <= 0.35 + 1e-9 && lyricMoveDuration(t, 6) <= 0.35 + 1e-9,
+          "scroll: short lines move faster; a long gap before a short one never overlaps the next move");
+    // The 90 Hz frame-to-frame step stays small on a 3 s line (smooth pursuit).
+    double maxFrame = 0.0;
+    for (double x = 7.0; x < 9.0; x += 1.0 / 90.0) {
+        maxFrame = std::max(maxFrame, lyricScrollTarget(t, x + 1.0 / 90.0) - lyricScrollTarget(t, x));
+    }
+    check(maxFrame < 0.06, "scroll: a 3 s line glides (largest step per 90 Hz frame " + std::to_string(maxFrame) + ")");
+    // Emphasis: tied to the singing; at most one line lit; hand-over.
+    bool sumOk = true, oneLit = true;
+    for (double x = 0.0; x <= 40.0; x += 0.005) {
+        double sum = 0.0;
+        int lit = 0;
+        for (int k = 0; k < n; ++k) {
+            const float e = lyricEmphasis(t, k, x);
+            sum += e;
+            lit += e > 0.999f ? 1 : 0;
+        }
+        sumOk = sumOk && sum <= 1.0 + 1e-6;
+        oneLit = oneLit && lit <= 1;
+    }
+    check(sumOk && oneLit, "emphasis: the lines' sum <= 1, never two lines fully lit");
+    check(lyricEmphasis(t, 1, 8.0 - 0.09) == 0.0f && lyricEmphasis(t, 1, 8.0 + 0.15) > 0.999f &&
+              lyricEmphasis(t, 1, 9.5) > 0.999f && lyricEmphasis(t, 0, 9.5) == 0.0f,
+          "emphasis: a line lights from 80 ms before its start, fully 140 ms after; the one before goes out");
+    const float mid0 = lyricEmphasis(t, 0, 8.0 + 0.03), mid1 = lyricEmphasis(t, 1, 8.0 + 0.03);
+    check(mid0 > 0.0f && mid1 > 0.0f && std::fabs(mid0 + mid1 - 1.0f) < 1e-4f, "emphasis: a cross-fade, not a switch");
+    std::vector<char> empty(static_cast<std::size_t>(n), 0);
+    empty[8] = 1;  // 24 s: an instrumental break until 31 s
+    check(std::fabs(lyricEmphasis(t, 7, 27.0, &empty) - 0.5f) < 1e-4f && lyricEmphasis(t, 8, 27.0, &empty) == 0.0f,
+          "emphasis: an empty timed line leaves the line before it at half emphasis");
+    check(lyricFadeAt(0.0f) == 1.0f && std::fabs(lyricFadeAt(0.5f) - 0.86f) < 1e-4f && lyricFadeAt(9.0f) == 0.16f,
+          "emphasis: the distance fade is interpolated");
+    // Spring: settles within 0.4 s, no overshoot, the jump cap, a huge dt is clamped.
+    LyricSpring sp;
+    sp.kick(10.0f, 0.0f);
+    check(sp.o == kLyricJumpCap, "spring: a jump is capped at 3 lines");
+    bool over = false;
+    float settleAt = -1.0f;
+    for (int i = 0; i < 90; ++i) {
+        sp.step(1.0f / 90.0f);
+        over = over || sp.o < -1e-4f;
+        if (settleAt < 0.0f && std::fabs(sp.o) < 0.02f) settleAt = (i + 1) / 90.0f;
+    }
+    check(!over && settleAt > 0.0f && settleAt < 0.41f && sp.settled(),
+          "spring: critically damped (no overshoot), within 0.02 line after " + std::to_string(settleAt) + " s, then at rest");
+    LyricSpring big;
+    big.kick(3.0f, 0.0f);
+    big.step(5.0f);
+    check(std::isfinite(big.o) && big.o >= 0.0f && big.o < 3.0f, "spring: a long hitch (dt clamped) does not explode it");
+    // The view: steady playback follows P(t), a seek slides <= 3 lines, a pause freezes, the stick's free view.
+    LyricScrollState st;
+    LyricScrollFrame f = stepLyricScroll(st, t, 7.5, 0.0, 1, 0.0f, false);
+    check(f.alpha == 0.0f && f.displayed == static_cast<float>(lyricScrollTarget(t, 7.5)), "view: new lyrics fade in, no slide");
+    double x = 7.5;
+    float last = f.displayed, maxJump = 0.0f;
+    for (int i = 0; i < 400; ++i) {
+        x += 1.0 / 90.0;
+        f = stepLyricScroll(st, t, x, 1.0 / 90.0, 1, 0.0f, false);
+        maxJump = std::max(maxJump, std::fabs(f.displayed - last));
+        last = f.displayed;
+    }
+    check(f.alpha == 1.0f && maxJump < 0.06f && std::fabs(f.displayed - lyricScrollTarget(t, x)) < 1e-5,
+          "view: playback follows the song smoothly");
+    f = stepLyricScroll(st, t, 32.0, 1.0 / 90.0, 1, 0.0f, false);  // seek forward across 7 lines
+    check(std::fabs(f.displayed - lyricScrollTarget(t, 32.0)) <= kLyricJumpCap + 1e-4f && f.animating,
+          "view: a seek slides in over at most 3 lines");
+    last = f.displayed;
+    maxJump = 0.0f;
+    for (int i = 0; i < 60; ++i) {
+        f = stepLyricScroll(st, t, 32.0, 1.0 / 90.0, 1, 0.0f, false);  // (paused at 32 s)
+        maxJump = std::max(maxJump, std::fabs(f.displayed - last));
+        last = f.displayed;
+    }
+    check(maxJump < 0.25f && std::fabs(f.displayed - lyricScrollTarget(t, 32.0)) < 1e-4f && !f.animating,
+          "view: the slide is smooth and settles; paused, nothing animates (no panel redraws)");
+    // Free view: the stick moves it, the song does not; the pill; back with Current line, or after 8 s.
+    f = stepLyricScroll(st, t, 32.0, 1.0 / 90.0, 1, -2.0f, false);
+    const float anchor = f.displayed;
+    check(std::fabs(anchor - (lyricScrollTarget(t, 32.0) - 2.0)) < 1e-4f && f.pill && f.animating,
+          "free view: the stick glides the view (up = earlier), the Current line pill shows");
+    for (int i = 0; i < 90; ++i) f = stepLyricScroll(st, t, 32.0 + i * 0.02, 1.0 / 90.0, 1, 0.0f, false);
+    check(f.displayed == anchor && st.free, "free view: holds while the song plays on");
+    f = stepLyricScroll(st, t, 34.0, 1.0 / 90.0, 1, 0.0f, true);
+    check(!st.free && std::fabs(f.displayed - anchor) < 0.2f && !f.pill, "free view: Current line returns with a slide");
+    for (int i = 0; i < 60; ++i) f = stepLyricScroll(st, t, 34.0, 1.0 / 90.0, 1, 0.0f, false);
+    check(std::fabs(f.displayed - lyricScrollTarget(t, 34.0)) < 1e-4f, "free view: ... and lands on the sounding line");
+    f = stepLyricScroll(st, t, 34.0, 1.0 / 90.0, 1, 1.5f, false);
+    for (int i = 0; i < 10 * 90; ++i) f = stepLyricScroll(st, t, 34.0, 1.0 / 90.0, 1, 0.0f, false);
+    check(st.free, "free view: paused, it stays (10 s without the stick: the song is not moving)");
+    for (int i = 0; i < 8 * 90 + 10; ++i) f = stepLyricScroll(st, t, 34.0 + (i + 1) / 90.0, 1.0 / 90.0, 1, 0.0f, false);
+    check(!st.free, "free view: goes back by itself after 8 s of playback without the stick");
+    f = stepLyricScroll(st, t, 34.0, 1.0 / 90.0, 1, -1.0f, false);
+    f = stepLyricScroll(st, t, 1.0, 1.0 / 90.0, 2, 0.0f, false);
+    check(!st.free && f.alpha < 0.05f && f.displayed == 0.0f, "free view: new lyrics (a track change) leave it, with a fade-in");
+    f = stepLyricScroll(st, t, 1.0, 1.0 / 90.0, 2, -50.0f, false);
+    check(f.displayed == 0.0f, "free view: clamped to the first line");
+    // A small step of the lyric time (a 0.5 s timing nudge just before a line's move) slides too: no
+    // frame moves the view by more than a spring step, though P itself moves almost a whole line.
+    {
+        LyricScrollState ns;
+        const double tk = t[1] - 0.5 * lyricMoveDuration(t, 1) - 0.05;  // just before line 1's move
+        stepLyricScroll(ns, t, tk - 1.0, 0.0, 9, 0.0f, false);
+        for (double y = tk - 1.0; y < tk; y += 1.0 / 90.0) stepLyricScroll(ns, t, y, 1.0 / 90.0, 9, 0.0f, false);
+        const float before = ns.displayed;
+        const double nudged = tk + 0.5;  // (+0.5 s: P moves almost the whole line at once)
+        const float pJump = static_cast<float>(lyricScrollTarget(t, nudged)) - before;
+        LyricScrollFrame nf = stepLyricScroll(ns, t, nudged, 1.0 / 90.0, 9, 0.0f, false);
+        float worst = std::fabs(nf.displayed - before), lastD = nf.displayed;
+        for (int i = 1; i < 90; ++i) {
+            nf = stepLyricScroll(ns, t, nudged + i / 90.0, 1.0 / 90.0, 9, 0.0f, false);
+            worst = std::max(worst, std::fabs(nf.displayed - lastD));
+            lastD = nf.displayed;
+        }
+        check(pJump > 0.9f && pJump <= kLyricJumpLines && worst < 0.25f &&
+                  std::fabs(nf.displayed - static_cast<float>(lyricScrollTarget(t, nudged + 89 / 90.0))) < 1e-3f,
+              "view: a nudge's one-line step slides (largest frame step " + std::to_string(worst) + " of " +
+                  std::to_string(pJump) + " lines) and lands");
+    }
+    // Nudge.
+    check(lyricNudgeAfter(0, 1) == 500 && lyricNudgeAfter(9800, 1) == 10000 && lyricNudgeAfter(-10000, -1) == -10000,
+          "nudge: 0.5 s a press, +-10 s at most");
+    check(lyricNudgeLabel(500) == "+0.5 s" && lyricNudgeLabel(-1500) == "-1.5 s" && lyricNudgeLabel(0) == "0.0 s",
+          "nudge: its label");
+}
+
+static void testLyricsToolsLayout() {
+    std::printf("== Lyrics: the tools button and row at every Text Size\n");
+    const float eps = 1e-4f;
+    const int all = kLyricsToolsButton | kLyricsToolsOpen | kLyricsToolsNudge | kLyricsToolsWrong;
+    auto checkL = [&](const MusicLyricsLayout& L, const std::string& tag) {
+        const float chipL = L.chipCx - L.chipHw;
+        bool ok = L.toolCx + L.toolHitR <= chipL + eps && L.toolCx - L.toolHitR > L.left + 0.1f * (L.right - L.left) &&
+                  2.0f * L.toolHitR >= L.minTarget - eps;
+        check(ok, "tools button: left of the chip, a full target" + tag);
+        ok = 2.0f * L.rowHh >= L.minTarget - eps && L.minusCx - L.stepHw >= L.left - eps &&
+             L.minusCx + L.stepHw <= L.valueCx - L.valueHw + eps && L.valueCx + L.valueHw <= L.plusCx - L.stepHw + eps &&
+             L.anotherCx + L.anotherHw <= L.removeCx - L.removeHw + eps && L.removeCx + L.removeHw <= L.right + eps &&
+             L.anotherCx - L.anotherHw >= L.left - eps && L.rowY + L.rowHh <= L.areaTop + eps;
+        if (!L.wrongOwnRow) ok = ok && L.plusCx + L.stepHw <= L.anotherCx - L.anotherHw + eps;
+        else ok = ok && L.wrongY + L.rowHh <= L.rowY - L.rowHh + eps;
+        check(ok, "tools row: targets inside, nothing overlaps" + tag);
+        const MusicLyricsLayout o = musicLyricsWithTools(L, all);
+        const float rowBottom = (L.wrongOwnRow ? L.wrongY : L.rowY) - L.rowHh;
+        ok = o.areaTop <= rowBottom + eps && o.focusY < o.areaTop && o.focusY > o.areaBottom &&
+             (o.areaTop - o.areaBottom) > 3.0f * L.pitch && musicLyricsWithTools(L, kLyricsToolsButton).areaTop == L.areaTop;
+        check(ok, "tools row: the lines start under it, still room for 3+ lines" + tag);
+        ok = hitTestMusicLyrics(L, L.toolCx, L.toolY, false, false, kLyricsToolsButton) == kMusicHitLyricsTools &&
+             hitTestMusicLyrics(L, L.toolCx, L.toolY, false, false, 0) != kMusicHitLyricsTools &&
+             hitTestMusicLyrics(L, L.minusCx, L.rowY, false, false, all) == kMusicHitLyricsNudgeMinus &&
+             hitTestMusicLyrics(L, L.plusCx, L.rowY, false, false, all) == kMusicHitLyricsNudgePlus &&
+             hitTestMusicLyrics(L, L.valueCx, L.rowY, false, false, all) == kMusicHitLyricsNudgeReset &&
+             hitTestMusicLyrics(L, L.anotherCx, L.wrongY, false, false, all) == kMusicHitLyricsAnother &&
+             hitTestMusicLyrics(L, L.removeCx, L.wrongY, false, false, all) == kMusicHitLyricsRemove &&
+             hitTestMusicLyrics(L, L.anotherCx, L.wrongY, false, false, all & ~kLyricsToolsWrong) != kMusicHitLyricsAnother &&
+             hitTestMusicLyrics(L, L.minusCx, L.rowY, false, false, kLyricsToolsButton | kLyricsToolsNudge) == kMusicHitList &&
+             hitTestMusicLyrics(L, L.cx, o.focusY, false, false, all) == kMusicHitList;
+        check(ok, "tools: hits only while shown; the open row is not the list body" + tag);
+    };
+    for (const float ts : {0.85f, 1.0f, 1.2f, 1.4f, 1.6f, 1.75f}) {
+        const MusicPanelLayout p = computeMusicPanelLayout(1.9f, ts);
+        char tag[48];
+        std::snprintf(tag, sizeof(tag), " (panel, ts %.2f)", ts);
+        checkL(p.lyrics, tag);
+        const MusicQueueState qs{3, 0, false, 0};
+        check(hitTestMusicPanel(p, MusicPanelTab::Lyrics, p.lyrics.toolCx, p.lyrics.toolY, qs, false, false, false,
+                                kLyricsToolsButton) == kMusicHitLyricsTools,
+              std::string("tools: the panel routes the button") + tag);
+    }
+    for (const float ts : {0.85f, 1.2f, 1.75f}) {
+        const MusicViewLayout ml = computeMusicViewLayout(kMusicScreenModelH, 3.0f, ts);
+        if (ml.cls == MusicScreenClass::Tiny || !ml.scr.lyrics.valid) continue;
+        char tag[48];
+        std::snprintf(tag, sizeof(tag), " (screen, ts %.2f)", ts);
+        checkL(ml.scr.lyrics, tag);
+        const MusicQueueState qs{3, 0, false, 0};
+        check(hitTestMusicScreen(ml, ml.scr.lyrics.toolCx, ml.scr.lyrics.toolY, qs, false, MusicPanelTab::Lyrics, true,
+                                 false, false, true, kLyricsToolsButton) == kMusicHitLyricsTools,
+              std::string("tools: the screen routes the button") + tag);
+    }
+}
+
+#ifdef PIXELVR_HAVE_PULSE
+// The heard clock (lyrics plan 2.2) with the capture sink: no output latency, continuous, frozen while paused.
+static void testHeardClock() {
+    std::printf("== Lyrics: the heard clock (MediaEngine, capture sink)\n");
+    if (!haveTool("ffmpeg")) {
+        skip("ffmpeg CLI not available: skipping the heard clock checks");
+        return;
+    }
+    const std::string fixture = g_dir + "/heard-clock.flac";
+    if (!runCmd("ffmpeg -v error -y -f lavfi -i \"sine=frequency=440:sample_rate=44100:duration=4\" -ac 2 -c:a flac \"" +
+                fixture + "\"")) {
+        skip("ffmpeg failed to make the heard clock fixture");
+        return;
+    }
+    MediaEngine e;
+    e.setAudioSinkForTest([](const int16_t*, size_t) {});
+    if (!e.open(fixture)) {
+        check(false, "heard clock: the fixture opens");
+        return;
+    }
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (std::chrono::steady_clock::now() < until && e.position() < 0.3) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    double prev = e.heardPosition(), maxStep = 0.0, maxDiff = 0.0;
+    bool mono = true;
+    int distinct = 0, posDistinct = 0;
+    double prevPos = e.position();
+    for (int i = 0; i < 400; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        const double h = e.heardPosition(), p = e.position();
+        mono = mono && h >= prev - 1e-6;
+        maxStep = std::max(maxStep, h - prev);
+        maxDiff = std::max(maxDiff, std::fabs(h - p));
+        distinct += h != prev ? 1 : 0;
+        posDistinct += p != prevPos ? 1 : 0;
+        prev = h;
+        prevPos = p;
+    }
+    check(e.audioOutputSkew() == 0.0, "heard clock: no output latency with the capture sink");
+    check(mono && maxDiff < 0.26, "heard clock: monotone and within a chunk of position() (" + std::to_string(maxDiff) + " s)");
+    check(distinct > posDistinct && maxStep < 0.06,
+          "heard clock: continuous between audio chunks (" + std::to_string(distinct) + " vs " +
+              std::to_string(posDistinct) + " changes, largest step " + std::to_string(maxStep) + " s)");
+    check(!e.trackChangeAudible(), "heard clock: no gapless change pending");
+    e.setPaused(true);
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    const double a = e.heardPosition();
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    check(e.heardPosition() == a && e.paused(), "heard clock: frozen while paused");
+    e.close();
+}
+#endif
 
 // --online: one real request to lrclib.net (opt-in; never part of the normal run).
 static void testOnlineLyricsReal(const std::string& home) {
@@ -4734,7 +5422,6 @@ int main(int argc, char** argv) {
     testBumperTapGate();
     testMusicQueueScrollGate();
     testButtonLabelsMusic();
-    testMusicViewLayout();
     testMusicViewAdaptive();
     testSettingsRoundTrip(home);
     testPlaylistStage3(home);
@@ -4749,7 +5436,6 @@ int main(int argc, char** argv) {
     testFolderCover();
     testLrcParser();
     testSidecarLyrics();
-    testLyricsTabLayout();
     testMusicPanelLayout();
     testMusicScreenLayout();
     testMoveTrackTo();
@@ -4760,6 +5446,13 @@ int main(int argc, char** argv) {
     testOnlineLyricsWorker(home);
     testOnlineLyricsPrivacy(home);
     testOnlineLyricsLayout();
+    testLyricsMatcher();
+    testLyricsCacheV2(home);
+    testSmoothLyricsMath();
+    testLyricsToolsLayout();
+#ifdef PIXELVR_HAVE_PULSE
+    testHeardClock();
+#endif
     bool online = false;
     for (int i = 2; i < argc; ++i) online = online || std::string(argv[i]) == "--online";
     if (online) testOnlineLyricsReal(home);

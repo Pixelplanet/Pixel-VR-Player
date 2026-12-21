@@ -563,13 +563,17 @@ void composeAudioCard(const std::vector<uint8_t>& cover, int coverW, int coverH,
         }
         return;
     }
-    // No cover: a dark gradient with a large beamed music note (a music screen: the gradient only).
+    // No cover: a dark gradient with a large beamed music note (a music screen: a neutral dark only).
     const float u = std::min(boxW, boxH) / 80.0f;  // drawing unit
     const float cx = boxCx, cy = boxCy;
     for (int y = 0; y < h; ++y) {
         for (int x = 0; x < w; ++x) {
             const float t = (static_cast<float>(x) / w + static_cast<float>(y) / h) * 0.5f;
-            float r = 22 + 30 * t, g = 26 + 14 * t, b = 48 + 40 * t;
+            // (A music screen: a neutral dark, the screen's glass and the cover's accent glow go over it;
+            // the purple gradient read as a theme of its own: MAXIMIZED_PLAYER_REWORK 3.)
+            float r = musicLayout ? 16 + 8 * t : 22 + 30 * t;
+            float g = musicLayout ? 18 + 8 * t : 26 + 14 * t;
+            float b = musicLayout ? 24 + 10 * t : 48 + 40 * t;
             const float px = x - cx, py = y - cy;
             // Two heads, two stems, a beam (all relative to the centre).
             float d = std::min(noteHead(px, py, -13 * u, 17 * u, 7 * u), noteHead(px, py, 13 * u, 11 * u, 7 * u));

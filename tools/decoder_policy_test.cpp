@@ -12,6 +12,7 @@
 // in docs/deploy-to-steam-frame.md; the policy it relies on is covered above.)
 
 #include "media/decoder_policy.hpp"
+#include "media/keyframe_feed.hpp"
 
 #ifdef PIXELVR_HAVE_MEDIA
 #include "media/media_engine.hpp"
@@ -21,6 +22,7 @@
 
 #include <cstdio>
 #include <string>
+#include <vector>
 
 using namespace pixelvr;
 using namespace pixelvr::decoder_policy;
@@ -185,6 +187,108 @@ int main(int argc, char** argv) {
         expect("seek: third of the new stretch trips", f.onDecodeError(true, 700), true);
         f.resetWindow();  // after the fallback's own seek
         expect("seek: once per open still", f.onDecodeError(true, 800) || f.onDecodeError(true, 810) || f.onDecodeError(true, 820), false);
+    }
+
+    // ---- live scrub: which path, when the hardware session gives up --------------------------------
+    {
+        ScrubHwConditions ok;
+        ok.hardwareSession = true;
+        expect("scrub: a hardware session takes previews", scrubHwRefusal(ok) == nullptr, true);
+        const auto refused = [&](void (*set)(ScrubHwConditions&)) {
+            ScrubHwConditions c = ok;
+            set(c);
+            return scrubHwRefusal(c) != nullptr;
+        };
+        expect("scrub: software decode -> cpu", refused([](ScrubHwConditions& c) { c.hardwareSession = false; }), true);
+        expect("scrub: forced software", refused([](ScrubHwConditions& c) { c.forcedSoftware = true; }), true);
+        expect("scrub: FS3D -> cpu", refused([](ScrubHwConditions& c) { c.frameSequential = true; }), true);
+        expect("scrub: drained at the end -> cpu", refused([](ScrubHwConditions& c) { c.drainedAtEnd = true; }), true);
+        expect("scrub: failing session -> cpu", refused([](ScrubHwConditions& c) { c.failing = true; }), true);
+        expect("scrub: resume running -> cpu", refused([](ScrubHwConditions& c) { c.resumePending = true; }), true);
+        expect("scrub: banned file -> cpu", refused([](ScrubHwConditions& c) { c.bannedForFile = true; }), true);
+        expect("scrub: http -> cpu", refused([](ScrubHwConditions& c) { c.httpStream = true; }), true);
+        expect("scrub: no index -> cpu", refused([](ScrubHwConditions& c) { c.indexed = false; }), true);
+        expect("scrub: no picture -> cpu", refused([](ScrubHwConditions& c) { c.primed = false; }), true);
+        expect("scrub: seek pending -> cpu", refused([](ScrubHwConditions& c) { c.seekPending = true; }), true);
+
+        ScrubHwOutcome good;
+        good.frame = true;
+        good.waitMs = 40;
+        expect("scrub: a picture in 40 ms keeps the hardware", scrubHwTrips(good), false);
+        ScrubHwOutcome o = good;
+        o.frame = false;
+        expect("scrub: no picture trips", scrubHwTrips(o), true);
+        o = good;
+        o.errors = 1;
+        expect("scrub: one error trips (any hardware error)", scrubHwTrips(o), true);
+        o = good;
+        o.pollErrs = 1;
+        expect("scrub: a POLLERR trips", scrubHwTrips(o), true);
+        o = good;
+        o.waitMs = kScrubHwNoFrameMs + 1;
+        expect("scrub: a late picture trips", scrubHwTrips(o), true);
+        expect("scrub: push wait 1080p < 4K < 8K",
+               scrubHwPushWaitMs(1920ll * 1080) < scrubHwPushWaitMs(3840ll * 2160) &&
+                   scrubHwPushWaitMs(3840ll * 2160) < scrubHwPushWaitMs(8192ll * 4096),
+               true);
+        expect("scrub: push wait below the give-up time", scrubHwPushWaitMs(8192ll * 4096) * (kScrubHwMaxPushes + 1) < kScrubHwNoFrameMs, true);
+    }
+
+    // ---- live scrub: the keyframe packet with an end-of-sequence NAL unit ---------------------------
+    {
+        using namespace pixelvr::keyframe_feed;
+        const uint8_t avcC[] = {1, 0x64, 0, 0x28, 0xff, 0xe1, 0, 0};
+        const uint8_t avcC2[] = {1, 0x64, 0, 0x28, 0xfd, 0xe1, 0, 0};
+        std::vector<uint8_t> hvcC(23, 0);
+        hvcC[0] = 1;
+        hvcC[21] = 0x0f;
+        const uint8_t annexB[] = {0, 0, 0, 1, 0x67, 0x64};
+        expectInt("feed: avcC length 4", nalLengthSize(Codec::H264, avcC, sizeof(avcC)), 4);
+        expectInt("feed: avcC length 2", nalLengthSize(Codec::H264, avcC2, sizeof(avcC2)), 2);
+        expectInt("feed: hvcC length 4", nalLengthSize(Codec::Hevc, hvcC.data(), hvcC.size()), 4);
+        expectInt("feed: Annex B extradata", nalLengthSize(Codec::H264, annexB, sizeof(annexB)), 0);
+        expectInt("feed: no extradata", nalLengthSize(Codec::Hevc, nullptr, 0), 0);
+        expectInt("feed: short hvcC", nalLengthSize(Codec::Hevc, hvcC.data(), 10), -1);
+        expectInt("feed: other codec", nalLengthSize(Codec::Other, avcC, sizeof(avcC)), -1);
+
+        // H.264, 4-byte lengths: SEI (6) + IDR slice (5).
+        const std::vector<uint8_t> idr = {0, 0, 0, 2, 0x06, 0x05, 0, 0, 0, 3, 0x65, 0x88, 0x84};
+        const std::vector<uint8_t> pSlice = {0, 0, 0, 3, 0x41, 0x9a, 0x00};
+        std::vector<uint8_t> out;
+        expect("feed: H.264 IDR starts a sequence", startsSequence(Codec::H264, 4, idr.data(), idr.size()), true);
+        expect("feed: H.264 P slice does not", startsSequence(Codec::H264, 4, pSlice.data(), pSlice.size()), false);
+        expect("feed: EOS appended to the IDR", withEndOfSequence(Codec::H264, 4, idr.data(), idr.size(), out), true);
+        std::vector<uint8_t> want = idr;
+        want.insert(want.end(), {0, 0, 0, 1, 0x0a});
+        expect("feed: H.264 EOS bytes (length 1, type 10)", out == want, true);
+        out.clear();
+        expect("feed: no EOS after a P slice", withEndOfSequence(Codec::H264, 4, pSlice.data(), pSlice.size(), out) || !out.empty(), false);
+        const std::vector<uint8_t> broken = {0, 0, 0, 9, 0x65, 0x88};
+        expect("feed: a malformed packet gets nothing", withEndOfSequence(Codec::H264, 4, broken.data(), broken.size(), out), false);
+
+        // HEVC, 4-byte lengths: CRA (21) keyframe; a TRAIL_R (1) picture.
+        const std::vector<uint8_t> cra = {0, 0, 0, 3, 0x2a, 0x01, 0xaf};
+        const std::vector<uint8_t> trail = {0, 0, 0, 3, 0x02, 0x01, 0xd0};
+        expect("feed: HEVC CRA starts a sequence", startsSequence(Codec::Hevc, 4, cra.data(), cra.size()), true);
+        expect("feed: HEVC TRAIL does not", startsSequence(Codec::Hevc, 4, trail.data(), trail.size()), false);
+        expect("feed: EOS appended to the CRA", withEndOfSequence(Codec::Hevc, 4, cra.data(), cra.size(), out), true);
+        want = cra;
+        want.insert(want.end(), {0, 0, 0, 2, 0x48, 0x01});
+        expect("feed: HEVC EOS bytes (length 2, type 36)", out == want, true);
+
+        // Annex B (MPEG-TS style): IDR (type 19) with VPS before it.
+        const std::vector<uint8_t> annexIdr = {0, 0, 0, 1, 0x40, 0x01, 0x0c, 0, 0, 1, 0x26, 0x01, 0xaf};
+        expect("feed: Annex B HEVC IDR", withEndOfSequence(Codec::Hevc, 0, annexIdr.data(), annexIdr.size(), out), true);
+        want = annexIdr;
+        want.insert(want.end(), {0, 0, 0, 1, 0x48, 0x01});
+        expect("feed: Annex B EOS with a start code", out == want, true);
+        expect("feed: never for other codecs", withEndOfSequence(Codec::Other, 4, cra.data(), cra.size(), out), false);
+
+        // The index's last entry: only near the end (a fragmented MP4 indexes fragments as they are read).
+        expect("index: an inner entry is trusted", indexEntryTrusted(false, 0, 0, 0), true);
+        expect("index: last entry near the end is trusted", indexEntryTrusted(true, 395, 400, 10), true);
+        expect("index: last entry far from the end is not", indexEntryTrusted(true, 50, 400, 10), false);
+        expect("index: last entry, unknown length: not", indexEntryTrusted(true, 50, 0, 10), false);
     }
 
 #ifdef PIXELVR_HAVE_MEDIA

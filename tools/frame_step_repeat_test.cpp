@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdio>
 #include <string>
+#include <utility>
 
 namespace {
 using pixelvr::FrameStepRepeat;
@@ -209,15 +210,17 @@ int main() {
         check(!t.due(40.0, now + 2s, false), "ended: none");
 
         // A drag across a 60 s clip in 2 s (11 ms frames), the engine taking `cost` per preview: the
-        // number asked for follows the cost, never more than one runs, and each is >= 1 s apart.
-        const auto drag = [&](std::chrono::milliseconds cost) {
+        // number asked for follows the cost, never more than one runs, and each is >= minStep apart.
+        const auto drag = [&](std::chrono::milliseconds cost, const LiveScrubThrottle::Params& p) {
             LiveScrubThrottle d;
+            d.setParams(p);
             TP clk{};
             d.begin(0.0, clk);
             TP busyUntil{};
             int n = 0;
             double prev = 0.0, minGap = 1e9;
             bool overlap = false;
+            std::chrono::nanoseconds busyTotal{0};
             for (int f = 0; f <= 182; ++f) {
                 const double target = 60.0 * f / 182.0;
                 const bool busy = clk < busyUntil;
@@ -227,18 +230,63 @@ int main() {
                     prev = target;
                     d.requested(target, clk);
                     busyUntil = clk + cost;
+                    busyTotal += std::min<std::chrono::nanoseconds>(cost, TP{} + 183 * 11ms - clk);  // (within the drag)
                     ++n;
                 }
                 clk += 11ms;
             }
-            std::printf("    cost %3lld ms: %d previews\n", static_cast<long long>(cost.count()), n);
-            check(!overlap && minGap >= 1.0, "  one at a time, >= 1 s apart");
-            return n;
+            const double duty = std::chrono::duration<double>(busyTotal).count() / std::chrono::duration<double>(clk - TP{}).count();
+            std::printf("    %s cost %3lld ms: %d previews, decoder busy %.0f %%\n", p.idleRatio > 0.0 ? "software" : "hardware",
+                        static_cast<long long>(cost.count()), n, 100.0 * duty);
+            check(!overlap && minGap >= p.minStep - 1e-9, "  one at a time, >= minStep apart");
+            return std::make_pair(n, duty);
         };
-        const int cheap = drag(10ms), mid = drag(150ms), heavy = drag(600ms);
-        check(cheap >= 18 && cheap <= 23, "cheap clip: about one per 90 ms (~20 in 2 s after the 130 ms hold)");
-        check(mid >= 10 && mid <= 14, "150 ms clip: about one per 160 ms");
-        check(heavy >= 3 && heavy <= 5, "600 ms clip: about one per 600 ms");
+        const auto cheap = drag(10ms, LiveScrubThrottle::kSoftware);
+        const auto mid = drag(150ms, LiveScrubThrottle::kSoftware);
+        const auto heavy = drag(600ms, LiveScrubThrottle::kSoftware);
+        const auto huge = drag(900ms, LiveScrubThrottle::kSoftware);
+        check(cheap.first >= 18 && cheap.first <= 23, "software, cheap clip: about one per 90 ms (~20 in 2 s after the 130 ms hold)");
+        check(mid.first >= 5 && mid.first <= 8, "software, 150 ms clip: about one per 300 ms (busy at most half the time)");
+        check(mid.second <= 0.55, "software, 150 ms clip: decoder busy at most ~half the time");
+        check(heavy.first >= 2 && heavy.first <= 3, "software, 600 ms clip: about one per 1.2 s");
+        check(huge.second <= 0.6, "software, 8K HEVC (900 ms): decoder busy at most ~half the time");
+        const auto hwCheap = drag(25ms, LiveScrubThrottle::kHardware);
+        const auto hwMid = drag(60ms, LiveScrubThrottle::kHardware);
+        check(hwCheap.first >= 35, "hardware, 25 ms keyframe: one about every 44 ms (>= 35 in 2 s)");
+        check(hwMid.first >= 22, "hardware, 60 ms keyframe: one about every 66 ms (>= 22 in 2 s)");
+        check(hwCheap.first > 2 * cheap.first - 5, "hardware gives about twice the software rate or more");
+
+        // A resting position (software): one more preview that may decode on to it, after restAfter,
+        // once per rest; none on the hardware path; moving again re-arms it.
+        {
+            LiveScrubThrottle r;
+            TP clk{};
+            r.begin(0.0, clk);
+            clk += LiveScrubThrottle::kMinHold;
+            check(!r.restDue(0.0, clk, false), "rest: nothing before the first preview");
+            check(r.due(5.0, clk, false), "rest: a moving preview first");
+            r.requested(5.0, clk);
+            clk += 50ms;
+            check(!r.restDue(5.0, clk, false), "rest: not before restAfter (200 ms)");
+            clk += 150ms;
+            check(r.restDue(5.0, clk, false), "rest: 200 ms still: one rest preview");
+            check(!r.restDue(5.0, clk, true), "rest: never while busy");
+            r.requested(5.0, clk, true);
+            clk += 500ms;
+            check(!r.restDue(5.0, clk, false), "rest: once per rest");
+            check(!r.due(5.5, clk, false), "rest: a small move is no moving preview");
+            clk += 300ms;
+            check(r.restDue(5.5, clk, false), "rest: but rests again after it");
+            LiveScrubThrottle h;
+            h.setParams(LiveScrubThrottle::kHardware);
+            TP hc{};
+            h.begin(0.0, hc);
+            hc += LiveScrubThrottle::kMinHold;
+            check(h.due(0.3, hc, false), "hardware: 0.3 s of movement is enough");
+            h.requested(0.3, hc);
+            hc += 1s;
+            check(!h.restDue(0.3, hc, false), "hardware: no rest preview");
+        }
     }
 
     std::printf("timecode:\n");

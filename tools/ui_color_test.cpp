@@ -12,6 +12,7 @@
 #include "app/music_queue.hpp"
 #include "gfx/dock_layout.hpp"
 #include "gfx/frame_step_plate.hpp"
+#include "gfx/screen_picker_layout.hpp"
 #include "gfx/text_atlas.hpp"
 #include "gfx/ui_text_measure.hpp"
 #include "gfx/ui_tokens.hpp"
@@ -627,7 +628,7 @@ int main(int argc, char** argv) {
             // The dock's Now Playing strip: its two lines fit the 10 cm row, the time fits its room (or
             // shrinks a little, never below 70 %), and a usual title shows in full.
             namespace dl = pixelvr::dock;
-            bool linesFit = true, timeFits = true, titleFull = true;
+            bool linesFit = true, timeFits = true, titleFull = true, pickerCaptionClear = true;
             for (int ti = 0; ti < 5; ++ti) {
                 {
                     std::ofstream f(conf);
@@ -648,7 +649,31 @@ int main(int argc, char** argv) {
                 titleFull = titleFull && titleW <= dl::kMusicStripTextR - dl::kMusicStripTextL;
                 std::printf("      Text Size %s strip: title %.4f, artist %.4f, time %.3f m (x%.2f), title %.3f m of %.3f\n",
                             kSizes[ti], tSize, aSize, timeW, k, titleW, dl::kMusicStripTextR - dl::kMusicStripTextL);
+                // "Play on which screen?" (owner 2026-12-21: "Add as screen 3" sat on Cancel): the caption line
+                // under the screens clears the preview / tiles above and Cancel below (>= 8 mm), Cancel stays
+                // inside the dialog, and the widest caption fits its room.
+                // (Also the Text Size range's ends, 0.85 and 1.75, which the layout clamps to.)
+                for (const float tsP : {ts, 0.85f, 1.75f}) {
+                    if (tsP != ts && ti != 0) continue;  // (the ends once)
+                    namespace spl = pixelvr::screen_picker;
+                    const spl::Rect cancel = spl::cancel(tsP);
+                    const float capH = spl::captionH(tsP);
+                    bool ok = cancel.bottom() >= -spl::kHalfH + 0.005f;
+                    for (int mode = 0; mode < 3; ++mode) {
+                        const bool spatial = mode > 0, addCard = mode == 1;
+                        const float y = spl::captionY(spatial, addCard, tsP);
+                        const float above = spatial ? spl::preview(addCard).bottom() : spl::tileFrame(0).bottom();
+                        ok = ok && y + 0.5f * capH <= above - 0.005f && y - 0.5f * capH >= cancel.top() + 0.008f;
+                    }
+                    const float capW = uiTextWidth(reg, &bold, uitok::kTextSecondary, tsP, "Point at a screen to replace it");
+                    ok = ok && capW <= 2.0f * spl::preview(true).hw;
+                    pickerCaptionClear = pickerCaptionClear && ok;
+                    std::printf("      Text Size %s (x%.2f) screen picker: caption %.4f m at %.3f / %.3f, Cancel %.3f..%.3f (dialog %.3f)\n",
+                                kSizes[ti], tsP, capH, spl::captionY(true, true, tsP), spl::captionY(false, false, tsP),
+                                cancel.top(), cancel.bottom(), -spl::kHalfH);
+                }
             }
+            check(pickerCaptionClear, "screen picker: the caption under the screens never touches Cancel at any Text Size");
             // The narrow dock (DOCK_WIDTH_PROPOSAL.md): the flank pill labels fit their pills, shrunk at most to
             // 85 % (as the renderer's drawPillLabel), and the timeline's times fit their 25 cm rooms (shrunk
             // at most a little: the renderer's floor is 80 %).
@@ -720,6 +745,90 @@ int main(int argc, char** argv) {
                 std::printf("      Text Size %s side panel tabs: smallest label scale x%.2f\n", kSizes[ti], worst);
             }
             check(tabsFit, "side panel: Now Playing / Queue / Lyrics fit their tabs (shrunk at most to 75 %) at every Text Size");
+
+            // The maximized music screen (MAXIMIZED_PLAYER_REWORK): on a big near, a small far and a tall screen,
+            // its tab labels, "Minimize" and "Save as new..." fit as drawn (shrunk at most to 85 %), every
+            // transport button stays >= 1.6 degrees.
+            {
+                struct Scr {
+                    float h, d;
+                    const char* name;
+                };
+                const Scr scrs[] = {{1.8f, 3.0f, "1.8 m at 3 m"}, {1.0f, 3.0f, "1.0 m at 3 m"}, {0.6f, 4.0f, "0.6 m at 4 m"},
+                                    {2.7f, 2.0f, "2.7 m at 2 m"}, {1.3f, 6.0f, "1.3 m at 6 m"}};
+                bool labelsFit = true, targetsOk = true;
+                float tinyWorst = 1.0f;
+                const float lh = reg.lineHeight > 0.0f ? reg.lineHeight : 1.0f;
+                (void)lh;
+                for (int ti = 0; ti < 6; ++ti) {
+                    float ts = 1.75f;
+                    if (ti < 5) {
+                        {
+                            std::ofstream f(conf);
+                            f << "ui_text_scale=" << ti << "\n";
+                        }
+                        SettingsMenu m;
+                        ts = m.uiTextScale();
+                    }
+                    float worst = 1.0f;
+                    std::string worstWhat;
+                    for (const Scr& sc : scrs) {
+                        const pixelvr::MusicViewLayout ml = pixelvr::computeMusicViewLayout(sc.h, sc.d, ts, nullptr);
+                        const pixelvr::MusicScreenLayout& S = ml.scr;
+                        const float e = S.ell;
+                        auto k = [](float room, float w) { return w <= room ? 1.0f : 0.96f * room / std::max(1e-4f, w); };
+                        auto note = [&](float v, const char* what) {
+                            if (v < worst) {
+                                worst = v;
+                                worstWhat = std::string(what) + " on " + sc.name;
+                            }
+                        };
+                        // (Tiny, below 8.5 body lines: the labels may shrink to drawSegTabs' floor of 55 %, never
+                        // cut off; Queue / Lyrics are off there.)
+                        const bool tiny = ml.cls == pixelvr::MusicScreenClass::Tiny;
+                        for (int i = 0; i < 3; ++i) {
+                            const char* name = (i == 0 && S.tabShort) ? "Now" : tabNames[i];
+                            const float room = S.tabR[i] - S.tabL[i] - 2.0f * S.tabInset - S.tabLabelPad;
+                            const float v = k(room, headingWidth(S.tabLabelH, name));
+                            if (tiny) {
+                                tinyWorst = std::min(tinyWorst, v);
+                            } else {
+                                note(v, name);
+                            }
+                        }
+                        if (!S.minIconOnly) {
+                            const float ic = 0.5f * S.minIconH;
+                            const float textL = S.minL() + S.minPad + 2.0f * ic + 0.45f * e;
+                            const float room = S.minCx + S.minHw - 0.8f * S.minPad - textL;
+                            note(k(room, headingWidth(S.minLabelH, "Minimize")), "Minimize");
+                        }
+                        const pixelvr::MusicQueueLayout& Q = S.queue;
+                        if (ml.cls != pixelvr::MusicScreenClass::Tiny && !Q.iconSave) {
+                            const float l = Q.saveNewL + 1.9f * Q.footerHh;
+                            const float room = Q.saveNewR - 0.4f * Q.footerHh - l;
+                            note(k(room, headingWidth(Q.labelH, "Save as new...")), "Save as new...");
+                            const float sl = Q.saveL + 1.9f * Q.footerHh;
+                            note(k(Q.saveR - 0.4f * Q.footerHh - sl, headingWidth(Q.labelH, "Save")), "Save");
+                        }
+                        for (bool nowTab : {true, false}) {
+                            const pixelvr::MusicTransportLayout& T = S.transport(nowTab);
+                            for (int i = 0; i < 5; ++i) {
+                                if (T.shown(i) && 2.0f * T.r[i] < ml.minTarget - 1e-4f) targetsOk = false;
+                            }
+                        }
+                        if (2.0f * S.barHh < ml.minTarget - 1e-4f) targetsOk = false;
+                    }
+                    labelsFit = labelsFit && worst >= 0.85f;
+                    std::printf("      Text Size %s maximized music screen: smallest label scale x%.2f%s%s\n",
+                                ti < 5 ? kSizes[ti] : "175% (clamp)", worst, worstWhat.empty() ? "" : " - ",
+                                worstWhat.c_str());
+                }
+                check(labelsFit, "music screen: tabs, Minimize, Save / Save as new... fit as drawn (>= 85 %) on every "
+                                 "screen and Text Size");
+                std::printf("      Tiny screens: smallest tab label scale x%.2f\n", tinyWorst);
+                check(tinyWorst >= 0.55f, "music screen (Tiny): the tab labels shrink at most to 55 % (never cut off)");
+                check(targetsOk, "music screen: transport buttons and the header row stay >= 1.6 degrees");
+            }
         }
     }
 #else

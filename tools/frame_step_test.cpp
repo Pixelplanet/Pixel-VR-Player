@@ -1,6 +1,7 @@
 // Exercise the real pause / presentation APIs without OpenXR, against a separate straight decode.
 #include "app/frame_step_repeat.hpp"
 #include "media/media_engine.hpp"
+#include "util/power_monitor.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -140,21 +141,71 @@ bool held(MediaEngine& media, Consumer& consumer, std::chrono::milliseconds dura
 }
 
 void reportLatencies(const char* name, const std::vector<double>& values) {
+    if (values.empty()) {
+        std::cout << name << ": none\n";
+        return;
+    }
     auto sorted = values;
     std::sort(sorted.begin(), sorted.end());
     const double median = (sorted[(sorted.size() - 1) / 2] + sorted[sorted.size() / 2]) * 0.5;
-    std::cout << name << " min/median/max (ms) " << sorted.front() << " / "
-              << median << " / " << sorted.back() << '\n';
+    const double p95 = sorted[std::min(sorted.size() - 1, static_cast<size_t>(std::ceil(0.95 * sorted.size())) - 1)];
+    std::cout << name << " min/median/p95/max (ms) " << sorted.front() << " / "
+              << median << " / " << p95 << " / " << sorted.back() << '\n';
 }
+
+// --scrub options: where the engine decodes the previews (--hw: the screen's own hardware session only,
+// a preview it cannot make fails; --cpu: the software step decoder), a pause between the N scripted
+// previews (--pace ms), the drag's length and media speed (--drag-seconds, --speed: media seconds per
+// second, back and forth over the clip; default one pass in 2 s), and --power: the system's power
+// (PowerMonitor, in this process, nothing written) while paused before the scrub and during the drag.
+struct ScrubOptions {
+    int mode = 0;
+    int paceMs = 0;
+    double dragSeconds = 2.0;
+    double speed = 0.0;
+    bool power = false;
+    bool legacy = false;  // --legacy: the software previews as before 2026-12-21 (with --cpu)
+    bool quick = false;  // --quick: no dropped and no paused scrub (3 decoder opens per run instead of 6)
+};
+
+// Means of PowerMonitor's one-second samples.
+struct PowerAverage {
+    int n = 0;
+    double vph = 0, cpu = 0, gpu = 0, other = 0, cores = 0, app = 0, battery = 0;
+    void add(const pixelvr::PowerMonitor::Sample& s) {
+        if (!s.valid) return;
+        ++n;
+        vph += s.vph;
+        cpu += s.cpu;
+        gpu += s.gpu;
+        other += s.other;
+        cores += s.cpuCores;
+        app += s.appCores;
+        battery += s.batteryW;
+    }
+    void print(const char* what) const {
+        if (n == 0) {
+            std::cout << "Power " << what << ": no samples (no power rails?)\n";
+            return;
+        }
+        std::cout << std::setprecision(2) << "Power " << what << " (" << n << " s): system " << vph / n << " W, cpu "
+                  << cpu / n << " W, gpu " << gpu / n << " W, other (decoder, memory...) " << other / n
+                  << " W, battery " << battery / n << " W, busy cores " << cores / n << " (this process " << app / n
+                  << ")\n" << std::setprecision(3);
+    }
+};
 
 // --scrub: the live scrub (MediaEngine::beginScrub / scrubPreview / endScrub) as the dock's timeline drag
 // uses it. N previews across the clip and 10 one-second steps, one at a time, each a picture between its
 // target's keyframe and the target (nothing new is allowed in the same GOP); then a drag on the real clock
 // through LiveScrubThrottle; release with an exact seek that must match the straight decode and play on;
 // a dropped scrub that goes back; and a scrub of a paused video that stays paused.
-bool runScrub(const char* path, double at, int n, bool pairs) {
+bool runScrub(const char* path, double at, int n, bool pairs, const ScrubOptions& opt) {
     std::atomic<uint64_t> audioSamples{0};
     MediaEngine media;
+    media.setScrubPathMode(opt.mode);
+    pixelvr::PowerMonitor power;
+    if (opt.power) power.start(std::string(), std::string());
 #ifdef PIXELVR_HAVE_PULSE
     media.setAudioSinkForTest([&](const int16_t*, size_t frames) { audioSamples.fetch_add(frames); });
 #endif
@@ -170,7 +221,16 @@ bool runScrub(const char* path, double at, int n, bool pairs) {
               << " | " << reference.stamps.size() << " frames, " << reference.keys.size() << " keyframes | "
               << first << " - " << last << " s | audio " << (hasAudio ? "yes" : "no") << '\n';
     Consumer consumer;
-    // The exact picture a seek to t must show: the first one not before t (the engine's half-frame rule).
+    // Every seek reopens the playback decoder: on the Iris hardware decoder never sooner than 1.6 s after
+    // the last one (the engine's own gap is 1.5 s; SCRUB_HW_PLAN.md section 8). The screen keeps polling.
+    auto lastOpen = Clock::now();
+    const auto openGap = [&] {
+        while (Clock::now() - lastOpen < 1600ms) {
+            consumer.poll(media);
+            std::this_thread::sleep_for(1ms);
+        }
+        lastOpen = Clock::now();
+    };
     const auto exactAt = [&](double t) {
         const auto it = std::find_if(reference.stamps.begin(), reference.stamps.end(),
                                      [&](int64_t s) { return s * reference.tick >= t - 0.5 * frameDur; });
@@ -198,6 +258,7 @@ bool runScrub(const char* path, double at, int n, bool pairs) {
     };
 
     // Playing, then a drag.
+    openGap();
     media.seek(at);
     if (!check(consumer.wait(media, true), "the start seek produced no picture")) return false;
     // A clip the playback decoder cannot preroll in time (the ordinary seek's 3 s cap, e.g. 10-bit 7200p60 on
@@ -205,8 +266,34 @@ bool runScrub(const char* path, double at, int n, bool pairs) {
     const bool seekCapped = consumer.stamp < exactAt(at);
     if (seekCapped) std::cout << "NOTE: an ordinary seek to " << at << " s lands early on this clip (preroll cap)\n";
     if (!waitPlaying("playback did not start")) return false;
+    std::cout << "Decoder: " << media.codecName() << (media.drmActive() ? " (zero-copy)" : "") << '\n';
+    PowerAverage pausedPower;
+    if (opt.power) {
+        // The baseline: the same picture held, paused, nothing decoded.
+        media.setPaused(true);
+        const auto p0 = Clock::now();
+        int sec = 2;
+        while (Clock::now() - p0 < 6s) {
+            consumer.poll(media);
+            if (Clock::now() - p0 >= std::chrono::seconds(sec)) {
+                pausedPower.add(power.latest());
+                ++sec;
+            }
+            std::this_thread::sleep_for(11ms);
+        }
+        pausedPower.print("paused");
+        media.setPaused(false);
+        if (!waitPlaying("playback did not start again after the power baseline")) return false;
+    }
     if (!check(media.beginScrub() && media.scrubbing() && !media.paused(), "beginScrub refused or reported a pause") ||
         !check(!media.stepForward() && !media.stepBackward(), "a frame step was accepted during a scrub")) return false;
+    {
+        const auto st = media.scrubStats();
+        std::cout << "Scrub previews on the " << (media.scrubUsesHardware() ? "hardware session" : "software decoder")
+                  << (st.why.empty() ? "" : " (" + st.why + ")") << '\n';
+        if (opt.mode == 1 && !check(media.scrubUsesHardware(), "--hw: the hardware path was not chosen")) return false;
+        if (opt.mode == 2 && !check(!media.scrubUsesHardware(), "--cpu: the hardware path was chosen")) return false;
+    }
     // (What was decoded before the hold may still be presented; nothing after the first preview.)
     std::vector<double> lat;
     int shown = 0, same = 0, failed = 0;
@@ -221,6 +308,13 @@ bool runScrub(const char* path, double at, int n, bool pairs) {
         while (media.scrubPreviewBusy()) {
             consumer.poll(media);
             std::this_thread::sleep_for(1ms);
+        }
+        if (opt.paceMs > 0 && i > 0) {
+            const auto until = Clock::now() + std::chrono::milliseconds(opt.paceMs);
+            while (Clock::now() < until) {
+                consumer.poll(media);
+                std::this_thread::sleep_for(1ms);
+            }
         }
         consumer.poll(media);  // (anything still due from playback)
         const uint64_t serial = consumer.serial;
@@ -263,30 +357,74 @@ bool runScrub(const char* path, double at, int n, bool pairs) {
               << lagSum / shown << " s behind the target\n";
     reportLatencies("Preview", lat);
 
-    // A drag on the real clock, 2 s from the start to the end, through the app's throttle.
+    // A drag on the real clock through the app's throttle (with the path's parameters), polled once per
+    // display frame (90 Hz) as the screen does: back and forth over the clip at `speed` media seconds per
+    // second, for dragSeconds. Latency is request to the picture taken by the screen.
     {
+        const double span = last - first;
+        const double speed = opt.speed > 0.0 ? opt.speed : span / 2.0;
+        const auto dragFor = std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(opt.dragSeconds));
+        const auto before = media.scrubStats();
         pixelvr::LiveScrubThrottle throttle;
-        int asked = 0, frames = 0;
+        int asked = 0, frames = 0, answered = 0;
+        std::vector<double> dragLat;
+        bool waiting = false;
+        Clock::time_point askedAt{};
+        PowerAverage dragPower;
+        int sec = 1;
+        bool hw = media.scrubUsesHardware();
         const auto t0 = Clock::now();
         throttle.begin(media.position(), t0);
-        for (auto now = t0; now - t0 < 2s; now = Clock::now()) {
-            if (consumer.poll(media)) ++frames;
-            const double f = std::chrono::duration<double>(now - t0).count() / 2.0;
-            const double target = first + (last - first) * f;
-            if (throttle.due(target, now, media.scrubPreviewBusy()) && media.scrubPreview(target)) {
+        for (auto now = t0; now - t0 < dragFor; now = Clock::now()) {
+            if (consumer.poll(media)) {
+                ++frames;
+                if (waiting) dragLat.push_back(std::chrono::duration<double, std::milli>(now - askedAt).count());
+                waiting = false;
+            }
+            const bool busy = media.scrubPreviewBusy();
+            if (waiting && !busy) {
+                waiting = false;  // (nothing new, or failed)
+                ++answered;
+            }
+            const double el = std::chrono::duration<double>(now - t0).count();
+            double pos = std::fmod(el * speed, 2.0 * span);
+            if (pos > span) pos = 2.0 * span - pos;
+            const double target = first + pos;
+            hw = media.scrubUsesHardware();
+            throttle.setParams(hw ? pixelvr::LiveScrubThrottle::kHardware
+                               : opt.legacy ? pixelvr::LiveScrubThrottle::Params{1.0, 90ms, 0.0, 0ms}
+                                            : pixelvr::LiveScrubThrottle::kSoftware);
+            if (throttle.due(target, now, busy) && media.scrubPreview(target)) {
                 throttle.requested(target, now);
                 ++asked;
+                waiting = true;
+                askedAt = now;
             }
-            std::this_thread::sleep_for(11ms);  // (one display frame)
+            if (opt.power && now - t0 >= std::chrono::seconds(sec)) {
+                dragPower.add(power.latest());
+                ++sec;
+            }
+            std::this_thread::sleep_for(11ms);
         }
         while (media.scrubPreviewBusy()) {
             if (consumer.poll(media)) ++frames;
             std::this_thread::sleep_for(1ms);
         }
         if (consumer.poll(media)) ++frames;
-        std::cout << "Drag over " << (last - first) << " s in 2 s: " << asked << " previews asked, " << frames
-                  << " pictures shown\n";
+        const auto after = media.scrubStats();
+        std::cout << "Drag " << opt.dragSeconds << " s at " << speed << " s/s over " << span << " s on the "
+                  << (hw ? "hardware session" : "software decoder") << ": " << asked << " previews asked, " << frames
+                  << " pictures shown = " << frames * 2.0 / opt.dragSeconds << " per 2 s, " << answered
+                  << " nothing new; " << (after.stale - before.stale) << " stale, " << (after.pushes - before.pushes)
+                  << " pushes, " << (after.handedOver - before.handedOver) << " handed to software"
+                  << (after.why.empty() ? "" : " (" + after.why + ")") << '\n';
+        reportLatencies("Drag preview", dragLat);
+        if (opt.power) {
+            pausedPower.print("paused (baseline)");
+            dragPower.print("while scrubbing");
+        }
         if (!check(frames >= 1, "the drag showed no picture")) return false;
+        if (opt.mode == 1 && !check(after.handedOver == 0 && hw, "--hw: previews left the hardware session")) return false;
     }
     if (hasAudio && !check(audioSamples.load() - samplesAtFirst <= 48000 / 5, "sound played during the scrub")) {
         return false;
@@ -295,6 +433,7 @@ bool runScrub(const char* path, double at, int n, bool pairs) {
     // Release: the exact seek, then playback goes on (sound too).
     const double release = std::min(at, last);
     const int64_t want = exactAt(release);
+    openGap();
     const auto r0 = Clock::now();
     media.endScrub(release);
     if (!check(!media.scrubbing() && !media.paused(), "endScrub left the engine held or paused") ||
@@ -311,6 +450,10 @@ bool runScrub(const char* path, double at, int n, bool pairs) {
         if (!check(audioSamples.load() > samplesAtRelease, "no sound after the release")) return false;
     }
 
+    if (opt.quick) {
+        std::cout << "PASS: live scrub (quick)\n";
+        return true;
+    }
     // A dropped scrub (a panel opened over it): back to where it began, playing.
     const double before = media.position();
     if (!check(media.beginScrub(), "second beginScrub refused")) return false;
@@ -321,6 +464,7 @@ bool runScrub(const char* path, double at, int n, bool pairs) {
         }
         consumer.poll(media);
     }
+    openGap();
     media.endScrub(-1.0);
     if (!check(consumer.wait(media, true) &&
                    (std::abs(consumer.stamp * reference.tick - before) <= 3 * frameDur + 0.05 ||
@@ -331,6 +475,7 @@ bool runScrub(const char* path, double at, int n, bool pairs) {
 
     // Paused: the scrub keeps it paused, the release is exact and still paused.
     media.setPaused(true);
+    openGap();
     media.seek(at);
     if (!check(consumer.wait(media, true), "paused seek produced no picture")) return false;
     if (!check(media.beginScrub() && media.paused(), "a paused scrub did not report paused")) return false;
@@ -343,6 +488,7 @@ bool runScrub(const char* path, double at, int n, bool pairs) {
         consumer.poll(media);
     }
     const double release2 = first + (last - first) * 0.5;
+    openGap();
     media.endScrub(release2);
     if (!check(consumer.wait(media, true) &&
                    (consumer.stamp == exactAt(release2) || (seekCapped && consumer.stamp >= keyAt(release2))) &&
@@ -532,12 +678,37 @@ bool run(const char* path, double at, int n, bool pairs, bool edges, int holdMs)
 int main(int argc, char** argv) {
     bool pairs = false, edges = false, scrub = false;
     long holdMs = 0;
+    ScrubOptions scrubOpt;
+    const auto number = [&](int& i, double lo, double hi, double& out) {
+        if (i + 1 >= argc) return false;
+        char* e = nullptr;
+        out = std::strtod(argv[++i], &e);
+        return e != argv[i] && *e == '\0' && std::isfinite(out) && out >= lo && out <= hi;
+    };
     for (int i = 4; i < argc; ++i) {
         const std::string_view flag(argv[i]);
+        double v = 0.0;
         if (flag == "--fs3d") pairs = true;
         else if (flag == "--edges") edges = true;
         else if (flag == "--scrub") scrub = true;
-        else if (flag == "--hold" && i + 1 < argc) {
+        else if (flag == "--hw") scrubOpt.mode = 1;
+        else if (flag == "--cpu") scrubOpt.mode = 2;
+        else if (flag == "--power") scrubOpt.power = true;
+        else if (flag == "--quick") scrubOpt.quick = true;
+        else if (flag == "--legacy") {
+            scrubOpt.legacy = true;
+            setenv("PIXELVR_SCRUB_CPU_LEGACY", "1", 1);
+        }
+        else if (flag == "--drag-seconds") {
+            if (number(i, 0.5, 600.0, v)) scrubOpt.dragSeconds = v;
+            else argc = 0;
+        } else if (flag == "--speed") {
+            if (number(i, 0.1, 1000.0, v)) scrubOpt.speed = v;
+            else argc = 0;
+        } else if (flag == "--pace") {
+            if (number(i, 0.0, 60000.0, v)) scrubOpt.paceMs = static_cast<int>(v);
+            else argc = 0;
+        } else if (flag == "--hold" && i + 1 < argc) {
             char* e = nullptr;
             holdMs = std::strtol(argv[++i], &e, 10);
             if (e == argv[i] || *e != '\0' || holdMs < 1 || holdMs > 600000) argc = 0;
@@ -545,7 +716,8 @@ int main(int argc, char** argv) {
     }
     if (argc < 4) {
         std::cerr << "usage: frame_step_test <video> <pause-seconds> <steps> [--fs3d] [--edges] [--hold <ms>]\n"
-                     "       frame_step_test <video> <release-seconds> <previews> --scrub [--fs3d]\n";
+                     "       frame_step_test <video> <release-seconds> <previews> --scrub [--fs3d] [--hw | --cpu]\n"
+                     "                       [--pace <ms>] [--drag-seconds <s>] [--speed <media s per s>] [--power] [--quick] [--legacy]\n";
         return 2;
     }
     char* end = nullptr;
@@ -553,6 +725,6 @@ int main(int argc, char** argv) {
     if (end == argv[2] || *end != '\0' || !std::isfinite(seconds) || seconds < 0.0) return 2;
     const long steps = std::strtol(argv[3], &end, 10);
     if (end == argv[3] || *end != '\0' || steps < 1 || steps > 10000) return 2;
-    if (scrub) return runScrub(argv[1], seconds, static_cast<int>(steps), pairs) ? 0 : 1;
+    if (scrub) return runScrub(argv[1], seconds, static_cast<int>(steps), pairs, scrubOpt) ? 0 : 1;
     return run(argv[1], seconds, static_cast<int>(steps), pairs, edges, static_cast<int>(holdMs)) ? 0 : 1;
 }
