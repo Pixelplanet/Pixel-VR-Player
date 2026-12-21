@@ -422,6 +422,8 @@ constexpr int kMusicHitSaveNewPlaylist = 100002;
 // MU1 stage 6 (decision 4): Queue / Lyrics are tabs in the screen's queue panel.
 constexpr int kMusicHitTabQueue = 100003;
 constexpr int kMusicHitTabLyrics = 100004;
+// A music screen's "Minimize" button (back to the side panel): top-left, above the cover.
+constexpr int kMusicHitMinimize = 100005;
 constexpr int kMusicHitEditBase = 200000;  // 3 ids per absolute queue row: move up, move down, remove
 inline int musicQueueEditHit(int row, int action) { return kMusicHitEditBase + row * 3 + action; }
 // Row edit buttons (Full layout): up, down, remove at the row's right end, shown on the row under the laser.
@@ -920,6 +922,29 @@ inline MusicViewLayout computeMusicViewLayout(float uiTextScale) {
     return computeMusicViewLayout(kMusicScreenModelH, 3.0f, uiTextScale, nullptr);
 }
 
+// The music screen's Minimize button (model units): a pill with the Minimize icon and its label in the
+// free band above the cover (the cover spans y -0.23..0.73), left of the queue panel and of the big title
+// of the cover-only layout. Shown while the music may go back to the side panel (App::canMinimizeMusic).
+constexpr float kMusicMinimizeCx = -1.36f;
+constexpr float kMusicMinimizeCy = 0.815f;
+constexpr float kMusicMinimizeHw = 0.20f;
+constexpr float kMusicMinimizeHh = 0.052f;
+constexpr float kMusicMinimizeHitPad = 0.010f;
+inline bool musicMinimizeButtonHit(float mx, float my) {
+    return std::fabs(mx - kMusicMinimizeCx) <= kMusicMinimizeHw + kMusicMinimizeHitPad &&
+           std::fabs(my - kMusicMinimizeCy) <= kMusicMinimizeHh + kMusicMinimizeHitPad;
+}
+static_assert(kMusicMinimizeCy - kMusicMinimizeHh - kMusicMinimizeHitPad > music::kCoverCy + music::kCoverHalf,
+              "the music screen's Minimize button reaches the cover");
+static_assert(kMusicMinimizeCy + kMusicMinimizeHh + kMusicMinimizeHitPad < 0.5f * kMusicScreenModelH &&
+                  kMusicMinimizeCx - kMusicMinimizeHw - kMusicMinimizeHitPad > -0.5f * kMusicScreenModelW,
+              "the music screen's Minimize button leaves the screen");
+static_assert(kMusicMinimizeCx + kMusicMinimizeHw + kMusicMinimizeHitPad <
+                  MusicViewLayout::kPanelCx - MusicViewLayout::kPanelHw,
+              "the music screen's Minimize button reaches the queue panel");
+static_assert(kMusicMinimizeCx + kMusicMinimizeHw + kMusicMinimizeHitPad < -0.20f - 0.5f * 1.70f,
+              "the music screen's Minimize button reaches the cover-only title");
+
 // Hit test in screen model coordinates (x -1.6..1.6, y -0.9..0.9) matching the layout drawn.
 // `lyricsTab`: the panel shows the Lyrics tab (MU1 stage 6) — the queue rows and the save
 // buttons belong to the Queue tab and are not hit then; the tabs stay active.
@@ -1030,6 +1055,19 @@ struct MusicPanelLayout {
     float tabHw(int i) const { return 0.5f * (tabR[i] - tabL[i]) - tabGap; }
     float coverBottom() const { return coverCy - coverHalf; }
 };
+
+// Why the side panel's Maximize could not put the music on a screen (App::restoreBackgroundMusic said
+// no): the music stays in the panel, playing, and every open screen stays as it is.
+inline std::string musicMaximizeRefusedText(bool opening, bool multiScreen, int screens) {
+    if (opening) return "The track is still opening";
+    if (!multiScreen) return "Close the video first to show the music on a screen";
+    return "All " + std::to_string(screens) + " screens are in use: close one to show the music on a screen";
+}
+
+// Line height (metres) of the side panel's header tooltips ("Keep visible", "Show the music on a screen").
+inline float musicPanelTipSize(float uiTextScale) {
+    return uitok::kTextCaption * std::clamp(uiTextScale, 0.85f, 1.40f);
+}
 
 // Model units of the panel's queue body (x 0 = the panel's centre).
 constexpr float kMusicPanelListCx = 0.0f;

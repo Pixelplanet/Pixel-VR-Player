@@ -1664,6 +1664,53 @@ static void testMediaFiles() {
     check(isVideoFile("x.mkv") && !isVideoFile("x.jpg") && !isVideoFile("x.flac"), "isVideoFile excludes pictures and audio");
     check(isWebClipFile("clip.webm") && isWebClipFile("CLIP.WebM") && !isWebClipFile("clip.mp4") && !isWebClipFile("clip.webm.txt"),
           "isWebClipFile: .webm only (any case), and a .webm is still a video file");
+    // Folder card summaries (the browser's "3 videos, 1 playlist"): a playlist file is never a video.
+    check(folderCardCount("Album.m3u8") == FolderCardCount::Playlist && folderCardCount("mix.M3U") == FolderCardCount::Playlist &&
+              folderCardCount("radio.pls") == FolderCardCount::Playlist && folderCardCount("movie.mkv") == FolderCardCount::Video &&
+              folderCardCount("clip.webm") == FolderCardCount::Video && folderCardCount("a.jpg") == FolderCardCount::Picture &&
+              folderCardCount("b.gif") == FolderCardCount::Picture && folderCardCount("song.flac") == FolderCardCount::Track &&
+              folderCardCount("notes.txt") == FolderCardCount::None,
+          "folder card: playlists, videos, pictures and tracks are each their own count");
+    {
+        FolderCardCounts only;
+        only.add(folderCardCount("Favourites.m3u8"));
+        FolderCardCounts two;
+        two.add(folderCardCount("a.m3u"));
+        two.add(folderCardCount("b.m3u8"));
+        FolderCardCounts mixed;
+        for (const char* n : {"a.mp4", "b.mkv", "c.jpg", "d.mp3", "e.m3u8", "f.txt"}) mixed.add(folderCardCount(n));
+        check(folderCardSummary(only) == "1 playlist" && folderCardSummary(two) == "2 playlists" &&
+                  folderCardSummary(mixed) == "2 videos, 1 picture, 1 track, 1 playlist" &&
+                  folderCardSummary(FolderCardCounts{}).empty(),
+              "folder card summary: a Playlists folder reads \"1 playlist\", not \"1 video\"");
+    }
+    {
+        // The browser's own folder card, on disk: a folder holding only playlist files.
+        const std::string root = g_dir + "/cardsum";
+        fs::create_directories(root + "/Playlists");
+        std::ofstream(root + "/Playlists/Favourites.m3u8") << "#EXTM3U\n";
+        fs::create_directories(root + "/Album");
+        std::ofstream(root + "/Album/01.mp3") << "x";
+        std::ofstream(root + "/Album/Album.m3u8") << "#EXTM3U\n";
+        Browser b;
+        b.openPath(root);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        do {
+            std::string play;
+            b.poll(play);
+            if (!b.isScanning()) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        } while (std::chrono::steady_clock::now() < deadline);
+        std::string plDetail, alDetail;
+        for (const Browser::Entry& e : b.entries()) {
+            if (e.isDir && e.label == "Playlists/") plDetail = e.detail;
+            if (e.isDir && e.label == "Album/") alDetail = e.detail;
+        }
+        check(plDetail.rfind("1 playlist", 0) == 0 && plDetail.find("video") == std::string::npos,
+              "browser: the Playlists folder's card says 1 playlist (was \"1 video\")");
+        check(alDetail.rfind("1 track, 1 playlist", 0) == 0, "browser: an album folder's card counts its .m3u8 as a playlist");
+        std::printf("   (cards: \"%s\" / \"%s\")\n", plDetail.c_str(), alDetail.c_str());
+    }
 }
 
 // ===========================================================================================================

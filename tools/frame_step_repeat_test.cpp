@@ -2,7 +2,9 @@
 // fake clock and a fake engine: no media, no XR. Exit code 0 = all checks passed.
 #include "app/frame_step_repeat.hpp"
 
+#include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <string>
 
@@ -179,6 +181,64 @@ int main() {
         s.r.press(1, 0, s.now);
         s.r.refused();
         check(s.r.dir() == 0 && s.r.takeFailed(), "a refused request stops and reports");
+    }
+
+    std::printf("live scrub throttle:\n");
+    {
+        using pixelvr::LiveScrubThrottle;
+        using TP = LiveScrubThrottle::TP;
+        LiveScrubThrottle t;
+        const TP start{};
+        check(!t.due(50.0, start, false), "not active: no preview");
+        t.begin(10.0, start);
+        check(!t.due(40.0, start, false), "gesture's first frame (a tap): none, however far");
+        check(!t.due(40.0, start + 100ms, false), "100 ms into the gesture: still none");
+        const TP now = start + LiveScrubThrottle::kMinHold;
+        check(!t.due(10.9, now, false), "0.9 s from the start: none");
+        check(t.due(11.0, now, false), "1.0 s from the start: one at once");
+        check(t.due(9.0, now, false), "1.0 s back: one too");
+        check(!t.due(11.0, now, true), "busy: none");
+        t.requested(11.0, now);
+        check(!t.due(12.5, now + 50ms, false), "50 ms later: none (interval)");
+        check(t.due(12.5, now + 90ms, false), "90 ms later and 1.5 s on: one");
+        check(!t.due(11.5, now + 1s, false), "0.5 s from the last asked for: none, however long");
+        check(!t.due(std::nan(""), now + 1s, false), "no position: none");
+        t.requested(12.5, now + 90ms);
+        check(t.lastRequested() == 12.5, "remembers the last request");
+        t.end();
+        check(!t.due(40.0, now + 2s, false), "ended: none");
+
+        // A drag across a 60 s clip in 2 s (11 ms frames), the engine taking `cost` per preview: the
+        // number asked for follows the cost, never more than one runs, and each is >= 1 s apart.
+        const auto drag = [&](std::chrono::milliseconds cost) {
+            LiveScrubThrottle d;
+            TP clk{};
+            d.begin(0.0, clk);
+            TP busyUntil{};
+            int n = 0;
+            double prev = 0.0, minGap = 1e9;
+            bool overlap = false;
+            for (int f = 0; f <= 182; ++f) {
+                const double target = 60.0 * f / 182.0;
+                const bool busy = clk < busyUntil;
+                if (d.due(target, clk, busy)) {
+                    overlap = overlap || busy;
+                    minGap = std::min(minGap, std::fabs(target - prev));
+                    prev = target;
+                    d.requested(target, clk);
+                    busyUntil = clk + cost;
+                    ++n;
+                }
+                clk += 11ms;
+            }
+            std::printf("    cost %3lld ms: %d previews\n", static_cast<long long>(cost.count()), n);
+            check(!overlap && minGap >= 1.0, "  one at a time, >= 1 s apart");
+            return n;
+        };
+        const int cheap = drag(10ms), mid = drag(150ms), heavy = drag(600ms);
+        check(cheap >= 18 && cheap <= 23, "cheap clip: about one per 90 ms (~20 in 2 s after the 130 ms hold)");
+        check(mid >= 10 && mid <= 14, "150 ms clip: about one per 160 ms");
+        check(heavy >= 3 && heavy <= 5, "600 ms clip: about one per 600 ms");
     }
 
     std::printf("timecode:\n");

@@ -3093,6 +3093,7 @@ void App::stopBackgroundMusic() {
         retired->engine.close();
     });
     renderer_.setMiniPlayer({});
+    stripSeeking_ = false;
     renderer_.clearMiniPlayerCover();
     miniCoverPath_.clear();
     miniCoverRevision_ = 0;
@@ -3279,6 +3280,13 @@ void App::updateBackgroundMusicPolicy() {
         if (bg->open && !bg->opening && !bg->musicNetworkPaused) {
             mini.duration = std::max(bg->engine.duration(), 0.0);
             mini.elapsed = mini.duration > 0.0 ? std::clamp(bg->engine.position(), 0.0, mini.duration) : 0.0;
+            // The strip's seek bar is dragged: it (and the time) shows the dragged place.
+            if (stripSeeking_ && mini.duration > 0.0) {
+                mini.elapsed = std::clamp<double>(stripSeekFrac_, 0.0, 1.0) * mini.duration;
+                mini.seeking = true;
+            }
+        } else {
+            stripSeeking_ = false;  // (the track went: nothing to seek in)
         }
         mini.showTransport = !musicOnlyDock();
         mini.panelOpen = musicPanelOpen_;
@@ -3318,6 +3326,7 @@ void App::updateMusicPanel() {
     if (!bgOn) {
         musicPanelSeeking_ = false;
         musicPanelVolumeDrag_ = false;
+        stripSeeking_ = false;
         renderer_.setMusicView(VulkanRenderer::kMusicPanelViewSlot, {});
         renderer_.setMusicPanel(p);
         return;
@@ -3380,14 +3389,12 @@ bool App::handleMusicPanelClick(int hitId, const XrInputState& in) {
             break;
         case kMusicHitPanelMaximize:
             // Back on a screen (as the dock's Maximize); the panel folds away with it.
+            // With every screen in use the music stays in the panel, playing; no screen is touched.
             if (restoreBackgroundMusic()) {
                 musicPanelOpen_ = false;
-            } else if (bg.opening) {
-                showNotice("The track is still opening", true);
-            } else if (!multiScreenEnabled()) {
-                showNotice("Close the video first to show the music on a screen", true);
             } else {
-                showNotice("No free screen for the music", true);
+                showNotice(musicMaximizeRefusedText(bg.opening, multiScreenEnabled(), VulkanRenderer::kMaxVideoSlots),
+                           true);
             }
             break;
         case kMusicHitPanelClose:
@@ -3939,7 +3946,7 @@ void App::updateStalls(std::chrono::steady_clock::time_point now) {
         ScreenState& sc = screens_[slot];
         // Loop: at its end the video starts again (a playlist moves on only once Loop is off again).
         if (sc.loop && sc.open && !sc.web && !sc.picture && !sc.opening && !sc.openAbandoned &&
-            !sc.webSuspended && !sc.engine.audioOnly() && !sc.engine.paused() && sc.engine.eof()) {
+            !sc.webSuspended && !sc.engine.audioOnly() && !sc.engine.paused() && !sc.engine.scrubbing() && sc.engine.eof()) {
             sc.engine.seek(0.0);
             continue;
         }
@@ -3962,7 +3969,7 @@ void App::updateStalls(std::chrono::steady_clock::time_point now) {
         // A "Play Folder" video playlist: at a video's end the next one of the folder starts (the
         // same list / order the bumpers step through; flat and 180 / 360 mixed).
         if (sc.videoPlaylist && sc.open && !sc.web && !sc.picture && !sc.opening && !sc.openAbandoned &&
-            !sc.webSuspended && !sc.engine.audioOnly() && !sc.engine.paused() && sc.engine.eof() && sc.stepPath.empty()) {
+            !sc.webSuspended && !sc.engine.audioOnly() && !sc.engine.paused() && !sc.engine.scrubbing() && sc.engine.eof() && sc.stepPath.empty()) {
             // A 180 / 360 video plays alone: with other screens open it would close them, so then the
             // playlist steps over it (nobody is asked at a video's end) and a flat video after it plays.
             const bool others = otherScreensOpen(slot);
@@ -4015,8 +4022,10 @@ void App::updateStalls(std::chrono::steady_clock::time_point now) {
                 continue;
             }
         }
+        // A live scrub holds the decoder (paused() still reports the state from before it): not playing,
+        // so no "Buffering..." over the previews; the stall clock starts again after the release.
         const bool playing = sc.open && !sc.web && !sc.picture && !sc.opening && !sc.openAbandoned && !sc.engine.paused() &&
-                             !sc.engine.eof() && !sc.plexAwaitingNext;
+                             !sc.engine.scrubbing() && !sc.engine.eof() && !sc.plexAwaitingNext;
         const uint64_t frames = playing ? sc.engine.decodedFrames() : 0;
         const double pos = playing ? sc.engine.position() : -1.0;
         // Moving on: a new frame (video) or a clock that runs (music has no frames).
@@ -4149,6 +4158,7 @@ void App::updateMusicView(int slot) {
         v.playlistEdited = link.edited;
     }
     v.paused = audioHere ? sc.engine.paused() : (sc.musicNetworkPaused ? true : sc.musicHeldPaused);
+    v.canMinimize = slot != kBackgroundMusicSlot && canMinimizeMusic(slot);  // the screen's "Minimize" button
     const double total = q.totalDuration();
     v.queueInfo = std::to_string(count) + (count == 1 ? " track" : " tracks");
     if (total > 0.0) v.queueInfo += "  \xB7  " + formatClock(total);
@@ -5865,6 +5875,24 @@ bool App::webSeekBlocked() const {
     const BrowserHost::Media& m = host.media();
     return host.kiosk() && m.present && !m.live && m.duration > 0.0 && m.duration < 180.0 &&
            host.startUrl().find("youtube.com") == std::string::npos;
+}
+
+bool App::finishLiveScrub(double target) {
+    const int slot = liveScrubSlot_;
+    liveScrubSlot_ = -1;
+    liveScrub_.end();
+#ifdef PIXELVR_HAVE_MEDIA
+    if (slot < 0 || slot >= VulkanRenderer::kMaxVideoSlots) return false;
+    ScreenState& sc = screens_[slot];
+    if (!sc.engine.scrubbing()) return false;  // (closed or reopened meanwhile: nothing held)
+    if (target >= 0.0 && slot != selectedScreen_) target = -1.0;  // (another screen took the gesture)
+    sc.engine.endScrub(target);
+    return target >= 0.0;
+#else
+    (void)slot;
+    (void)target;
+    return false;
+#endif
 }
 
 void App::curSeek(double t) {
@@ -8555,7 +8583,9 @@ int App::run() {
                     }
                     // Paused (incl. frame stepping): each new picture gets its own full depth map instead of
                     // a blend with the previous frame's, which would never settle without further frames.
-                    depth3dWorker_->setTemporalSmoothing(sc.engine.paused() ? 0.0f : depth3dParams.smoothing);
+                    // (A live scrub's previews too: each is a different scene, every second or more apart.)
+                    depth3dWorker_->setTemporalSmoothing(sc.engine.paused() || sc.engine.scrubbing() ? 0.0f
+                                                                                                   : depth3dParams.smoothing);
                     if (!depth3dWorker_->modelReady() && !depth3dWorker_->modelError().empty()) {
                         if (!depth3dLoadFailed_) {
                             depth3dLoadFailed_ = true;
@@ -9356,6 +9386,14 @@ int App::run() {
                     if (panelHere && in.select && mh == kMusicHitPanelBody) {
                         in.select = false;  // (the bare panel: nothing behind it gets the click)
                         in.togglePlay = false;
+                    } else if (!panelHere && in.select && mh == VR::kMusicMinimize) {
+                        // The music screen's "Minimize": back to the side panel (as the dock's Minimize pill).
+                        if (ms != selectedScreen_) selectScreen(ms);
+                        xr_.triggerHaptic(renderer_.pointerHand() == 0 ? 0 : 1, 0.015f, 0.0f, 0.4f);
+                        in.select = false;
+                        in.togglePlay = false;
+                        if (!minimizeMusic()) showNotice("This music can't go to the side panel", true);
+                        panelMusicStopped = true;  // (the screen's state moved: nothing below touches `sc`)
                     } else if (in.select && (mh == VR::kMusicTabQueue || mh == VR::kMusicTabLyrics)) {
                         // MU1 stage 6 (decision 4): the Queue / Lyrics tabs in the panel header.
                         if (ms != selectedScreen_) selectScreen(ms);
@@ -12110,10 +12148,36 @@ int App::run() {
                     }
                 }
             }
+            // The dock strip's seek bar follows the laser while the trigger is held; the seek lands on
+            // release (one seek per drag, as on the dock's timeline).
+            if (stripSeeking_) {
+                ScreenState& bgs = screens_[kBackgroundMusicSlot];
+                const bool live = backgroundRestoreSlot_ >= 0 && bgs.open && !bgs.opening && !bgs.musicNetworkPaused;
+                if (live && in.selectHeld) {
+                    float f = 0.0f;
+                    if (renderer_.musicStripSeekFracAtPointer(f)) stripSeekFrac_ = f;
+                    lastControllerActivity_ = std::chrono::steady_clock::now();  // (the dock stays while dragged)
+                } else {
+                    if (live) {
+                        const double dur = bgs.engine.duration();
+                        if (dur > 0.0) bgs.engine.seek(std::clamp<double>(stripSeekFrac_, 0.0, 1.0) * dur);
+                    }
+                    stripSeeking_ = false;
+                }
+            }
             const int miniButton = renderer_.pointerButton();
             if (in.select && backgroundRestoreSlot_ >= 0 &&
-                miniButton >= VulkanRenderer::kMiniPlayerPrevious && miniButton <= VulkanRenderer::kMusicStripArrow) {
-                if (miniButton == VulkanRenderer::kMusicStripArrow) {
+                miniButton >= VulkanRenderer::kMiniPlayerPrevious && miniButton <= VulkanRenderer::kMusicStripSeek) {
+                if (miniButton == VulkanRenderer::kMusicStripSeek) {
+                    ScreenState& bgs = screens_[kBackgroundMusicSlot];
+                    float f = 0.0f;
+                    if (bgs.open && !bgs.opening && !bgs.musicNetworkPaused && bgs.engine.duration() > 0.0 &&
+                        renderer_.musicStripSeekFracAtPointer(f)) {
+                        stripSeeking_ = true;
+                        stripSeekFrac_ = f;
+                        xr_.triggerHaptic(renderer_.pointerHand() == 0 ? 0 : 1, 0.015f, 0.0f, 0.4f);
+                    }
+                } else if (miniButton == VulkanRenderer::kMusicStripArrow) {
                     // The dock strip's arrow tab / cover / title: pops the music side panel out or back in.
                     applyMusicUiEvent(MusicUiEvent::ArrowTab);
                     updateMusicPanel();
@@ -12669,13 +12733,32 @@ int App::run() {
                         scrubClipSlot_ = cur().picture ? selectedScreen_ : -1;
 #ifdef PIXELVR_HAVE_MEDIA
                         scrubClipSerial_ = cur().picClipSerial;
+                        // Live scrub: a local video's own pictures while scrubbing (not a web page, a
+                        // picture's clip, music, or a live / HLS / DASH stream: the engine refuses those).
+                        finishLiveScrub(-1.0);  // (an older one still held: back where it began)
+                        ScreenState& ls = cur();
+                        if (!ls.picture && !ls.web && !ls.opening && !ls.musicScreen && !ls.musicNetworkPaused &&
+                            !isMusicScreen(selectedScreen_) && !ls.engine.audioOnly() && ls.engine.beginScrub()) {
+                            liveScrubSlot_ = selectedScreen_;
+                            liveScrub_.begin(ls.engine.position(), nowT);
+                        }
 #endif
                     }
+#ifdef PIXELVR_HAVE_MEDIA
+                    // At most one preview running, >= 1 s of media apart, ~90 ms apart (LiveScrubThrottle).
+                    if (scrubInput && liveScrubSlot_ == selectedScreen_) {
+                        MediaEngine& le = cur().engine;
+                        if (liveScrub_.due(scrubTarget_, nowT, le.scrubPreviewBusy()) && le.scrubPreview(scrubTarget_)) {
+                            liveScrub_.requested(scrubTarget_, nowT);
+                        }
+                    }
+#endif
                     if (scrubInput) {
                         scrubbing_ = true;
                         if (hudShown || timelineDrag) interacted = true;
                     } else if (scrubbing_) {
-                        curSeek(scrubTarget_);  // commit the scrub with one seek
+                        // Commit the scrub with one exact seek (a live scrub plays on if it played before).
+                        if (!finishLiveScrub(scrubTarget_)) curSeek(scrubTarget_);
                         scrubbing_ = false;
                         if (cur().web && !webSeekBlocked()) {  // only when the seek was sent
                             scrubHoldPos_ = scrubTarget_;
@@ -12906,6 +12989,9 @@ int App::run() {
             }
 
 #ifdef PIXELVR_HAVE_MEDIA
+            // A live scrub whose gesture went away without a commit (a panel opened over it, the screen
+            // changed or closed): back to where it began, playing again if it played.
+            if (liveScrubSlot_ >= 0 && !scrubbing_) finishLiveScrub(-1.0);
             updateFrameStepDock(nowT);
             if (settings_.showStats()) {
                 updateStats();

@@ -51,10 +51,10 @@ namespace {
 // A download refused because a name (a file in it, for a folder) cannot be handed to smbclient safely.
 const char* const kBadNameText = "a file name holds a character the SMB download cannot pass on safely (\" or !, or it is too long)";
 
-bool is_audio(const std::string& name) { return isAudioFile(name); }
 bool is_video(const std::string& name) { return isPlayableFile(name); }  // anything playable
+// (Not a playlist file: an .m3u8 has no picture of its own.)
 bool isPreviewMedia(const std::string& name) {
-    return isPictureFile(name) || isVideoFile(name) || isAudioFile(name);
+    return isPictureFile(name) || isFolderVideoFile(name) || isAudioFile(name);
 }
 
 #ifdef PIXELVR_HAVE_SMB
@@ -568,8 +568,7 @@ void Browser::scanLocalInto(const std::string& dir, ScanResult& out) {
             }
             std::string preview;
             long long bestPreviewSize = -1;
-            int videoCount = 0;
-            int audioCount = 0;
+            FolderCardCounts cardCounts;  // the card's "3 videos, 1 playlist" (util/media_files.hpp)
             // The folder card's mosaic: pictures and videos directly in it, in name order (audio only
             // when there is nothing else). A fallback picture (one level deeper, or audio) is a single
             // member so the card looks as it did before.
@@ -580,7 +579,9 @@ void Browser::scanLocalInto(const std::string& dir, ScanResult& out) {
                 const std::string subName = subIt->path().filename().string();
                 if (subName.empty() || subName[0] == '.') continue;
                 std::error_code sdec;
-                if (!subIt->is_directory(sdec) && isPreviewMedia(subName)) {
+                const bool subDir = subIt->is_directory(sdec);
+                if (!subDir) cardCounts.add(folderCardCount(subName));
+                if (!subDir && isPreviewMedia(subName)) {
                     std::error_code fsec;
                     const long long vsz = static_cast<long long>(fs::file_size(subIt->path(), fsec));
                     const long long score = (!fsec ? vsz : 1);
@@ -588,20 +589,21 @@ void Browser::scanLocalInto(const std::string& dir, ScanResult& out) {
                         bestPreviewSize = score;
                         preview = subIt->path().string();
                     }
-                    ++(is_audio(subName) ? audioCount : videoCount);
                     if (isPictureFile(subName) || isVideoFile(subName)) {
                         mosaicMedia.emplace_back(subName, subIt->path().string());
                     } else if (isAudioFile(subName)) {
                         mosaicSound.emplace_back(subName, subIt->path().string());
                     }
-                } else if (subIt->is_directory(sdec)) {
+                } else if (subDir) {
                     // Check one level deeper (e.g. ~/Videos/MovieFolder/movie.mp4)
                     std::error_code ssec2;
                     for (fs::directory_iterator subIt2(subIt->path(), ssec2), subEnd2;
                          !ssec2 && subIt2 != subEnd2; subIt2.increment(ssec2)) {
                         const std::string subName2 = subIt2->path().filename().string();
                         if (subName2.empty() || subName2[0] == '.') continue;
-                        if (!subIt2->is_directory(ssec2) && isPreviewMedia(subName2)) {
+                        const bool subDir2 = subIt2->is_directory(ssec2);
+                        if (!subDir2) cardCounts.add(folderCardCount(subName2));
+                        if (!subDir2 && isPreviewMedia(subName2)) {
                             std::error_code fsec2;
                             const long long vsz2 = static_cast<long long>(fs::file_size(subIt2->path(), fsec2));
                             const long long score2 = (!fsec2 ? vsz2 : 1);
@@ -609,17 +611,11 @@ void Browser::scanLocalInto(const std::string& dir, ScanResult& out) {
                                 bestPreviewSize = score2;
                                 preview = subIt2->path().string();
                             }
-                            ++(is_audio(subName2) ? audioCount : videoCount);
                         }
                     }
                 }
             }
-            std::string counts;
-            if (videoCount > 0) counts = std::to_string(videoCount) + (videoCount == 1 ? " video" : " videos");
-            if (audioCount > 0) {
-                if (!counts.empty()) counts += ", ";
-                counts += std::to_string(audioCount) + (audioCount == 1 ? " track" : " tracks");
-            }
+            const std::string counts = folderCardSummary(cardCounts);
             std::string detail = !counts.empty()
                 ? (counts + (bestPreviewSize > 0 ? "  \xB7  " + format_size(bestPreviewSize) : ""))
                 : "Folder";

@@ -365,12 +365,26 @@ void main() {
         float tri = sdTriangle(q, vec2(0.16, 0.40), vec2(0.70, 0.0), vec2(0.16, -0.40)) - 0.04;
         d = min(min(frame, holes), tri);
     } else if (shape == 52) {
-        // Shape 52: a push pin, tilted (head up right): the music panel stays while the dock fades
-        vec2 q = vec2(0.70710678 * (p.x - p.y), 0.70710678 * (p.x + p.y));
-        float head = sdRoundedBox(q - vec2(0.0, 0.34), vec2(0.24, 0.20), 0.08);
-        float collar = sdRoundedBox(q - vec2(0.0, 0.08), vec2(0.40, 0.07), 0.04);
-        float needle = sdSegment(q, vec2(0.0, 0.02), vec2(0.0, -0.66)) - kStroke;
-        d = min(min(head, collar), needle);
+        // Shape 52: a push pin, upright (round-cornered cap, the body, a wide collar, the needle): the
+        // music panel stays while the dock fades. The classic thumbtack, read at a glance.
+        float cap = sdRoundedBox(p - vec2(0.0, 0.62), vec2(0.30, 0.11), 0.06);
+        float body = sdRoundedBox(p - vec2(0.0, 0.33), vec2(0.17, 0.22), 0.03);
+        float collar = sdRoundedBox(p - vec2(0.0, 0.06), vec2(0.44, 0.085), 0.06);
+        float needle = sdSegment(p, vec2(0.0, -0.02), vec2(0.0, -0.84)) - 0.075;
+        d = min(min(cap, body), min(collar, needle));
+    } else if (shape == 53 || shape == 54) {
+        // Shapes 53 / 54: maximize / minimize (the "full screen" corners pointing out, and in): the music
+        // panel's "show on a screen" and the music screen's "back to the panel".
+        vec2 q = abs(p);
+        float c1, c2;
+        if (shape == 53) {
+            c1 = sdSegment(q, vec2(0.66, 0.24), vec2(0.66, 0.66));
+            c2 = sdSegment(q, vec2(0.66, 0.66), vec2(0.24, 0.66));
+        } else {
+            c1 = sdSegment(q, vec2(0.24, 0.66), vec2(0.24, 0.24));
+            c2 = sdSegment(q, vec2(0.24, 0.24), vec2(0.66, 0.24));
+        }
+        d = min(c1, c2) - kStroke * 1.15;
     } else if (shape == 42) {
         // Shape 42: Update available (an arrow pointing up)
         float shaft = sdRoundedBox(p - vec2(0.0, -0.16), vec2(0.10, 0.40), 0.05);

@@ -103,6 +103,55 @@ private:
     TP lastIssue_{};
 };
 
+// Live scrub (docs/FRAME_STEP.md "Live scrub"): while the timeline is dragged or the stick scrubs, the
+// screen shows the keyframe at or before the scrub position. A new preview is asked for only when the
+// position has moved at least kMinStep of media time from the last one asked for, no sooner than
+// kMinInterval after it, and only once the engine is no longer busy with the previous one (shown or
+// failed): a heavy clip just updates less often and nothing queues up.
+class LiveScrubThrottle {
+public:
+    using Clock = std::chrono::steady_clock;
+    using TP = Clock::time_point;
+    static constexpr double kMinStep = 1.0;  // seconds of media time
+    static constexpr auto kMinInterval = std::chrono::milliseconds(90);
+    // No preview in a gesture's first kMinHold: a tap on the timeline (released a few frames later)
+    // stays one plain seek instead of starting a preview decode that the release throws away.
+    static constexpr auto kMinHold = std::chrono::milliseconds(130);
+
+    // A gesture starts at `position` (what the screen shows) at `now`: the first preview needs 1 s of
+    // movement and the gesture to have lasted kMinHold.
+    void begin(double position, TP now) {
+        active_ = true;
+        last_ = position;
+        asked_ = false;
+        startedAt_ = now;
+    }
+    void end() { active_ = false; }
+    bool active() const { return active_; }
+    // Once per frame: true when a preview at `target` should be requested now. `busy`: the previous
+    // preview is still running (neither shown nor failed).
+    bool due(double target, TP now, bool busy) const {
+        if (!active_ || busy || !std::isfinite(target)) return false;
+        if (std::fabs(target - last_) < kMinStep) return false;
+        if (now - startedAt_ < kMinHold) return false;
+        return !asked_ || now - lastAt_ >= kMinInterval;
+    }
+    // The engine took the request (a refused one is not noted: it is asked for again next frame).
+    void requested(double target, TP now) {
+        last_ = target;
+        lastAt_ = now;
+        asked_ = true;
+    }
+    double lastRequested() const { return last_; }
+
+private:
+    bool active_ = false;
+    bool asked_ = false;  // a preview was asked for in this gesture (lastAt_ is set)
+    double last_ = 0.0;
+    TP lastAt_{};
+    TP startedAt_{};
+};
+
 // "M:SS.mmm" under an hour, else "H:MM:SS.mmm"; rounded once to the millisecond, so 59.9996 s is
 // "1:00.000" and never "0:60.000". Negative and non-finite times show 0.
 inline std::string formatTimecode(double seconds) {

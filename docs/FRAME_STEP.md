@@ -34,6 +34,41 @@ The press / hold controller and the timecode text are in
 sizes in `src/gfx/frame_step_plate.hpp` (checked against the UI font at every Text
 Size by `ui_color_test`).
 
+## Live scrub
+
+While the timeline is dragged with the trigger, or the right stick scrubs, a local
+video's screen shows real pictures instead of freezing until release. Entering a new
+GOP seeks to its keyframe and always shows its first picture; from there the decode
+goes on towards the scrub position for up to 120 ms, and a later position in the same
+GOP continues from where it stopped, without a seek. A cheap clip shows the position
+itself; a heavy one shows the keyframe and then creeps forward. A new one is asked for only
+when the position has moved at least 1 s of media time from the last one asked for,
+no sooner than 90 ms after it, and only once the previous one is shown or has failed;
+none comes in a gesture's first 130 ms, so a tap on the timeline stays one plain seek
+(`LiveScrubThrottle` in `src/app/frame_step_repeat.hpp`, checked by
+`frame_step_repeat_test`). A heavy clip just updates less often; nothing queues. The
+sound stops for the gesture, and the screen shows no "Buffering..." while it is held. On release the exact seek runs
+as before and a video that was playing plays on; a gesture dropped without a commit
+(a panel opened over it, another screen selected) goes back to where it began.
+
+The previews are decoded on the frame step's separate software decoder (one per
+gesture, flushed between previews). The playback decoder, hardware or not, is neither
+flushed nor reopened during the gesture: the playback seek path reopens its decoder
+on every seek, which on the Iris hardware decoder must not happen several times a
+second. Only the screen being scrubbed gets previews. Web pages, pictures and
+slideshow clips, music, audio-only files and live, HLS or DASH streams keep the old
+behaviour (one seek on release). The thumbnail above the timeline is unchanged; it is
+still the only preview while the laser just hovers. With 2D-to-3D on, each preview
+gets its own depth map (no temporal smoothing), at the depth worker's normal pace.
+
+`MediaEngine::beginScrub()`, `scrubPreview()` and `endScrub()` hold playback while
+`paused()` keeps reporting the state from before, so the dock does not switch to the
+frame buttons during a drag. `frame_step_test <clip> <release-s> <N> --scrub` asks for
+N previews across the clip, then 10 one-second steps (each must lie between its target's keyframe and the target),
+drags 2 s on the real clock through the throttle, and checks the release seek is
+exact, plays on with sound, that a dropped scrub goes back and that a paused scrub
+stays paused. It prints each preview's latency.
+
 ## Engine behavior
 
 - **Forward from playback** takes the next queued presentation without consulting

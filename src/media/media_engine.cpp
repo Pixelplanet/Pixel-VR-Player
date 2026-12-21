@@ -1660,6 +1660,12 @@ struct MediaEngine::Impl {
     std::atomic<bool> stepUsesSoftware{false};  // select the CPU presentation path during a software step
     std::chrono::steady_clock::time_point stepDeadline;
     std::unique_ptr<FrameStepWorker> stepWorker;
+    // Live scrub: playback is held (paused) from beginScrub() to endScrub(); paused() reports the
+    // state from before. Previews run on stepWorker as a step with direction 0 (stepIsPreview).
+    std::atomic<bool> scrubActive{false};
+    std::atomic<bool> scrubWasPlaying{false};
+    double scrubStartPos = 0.0;      // guarded by mutex
+    bool stepIsPreview = false;      // guarded by mutex
     static constexpr std::size_t kMaxQueue = 6;
     std::size_t maxQueue = kMaxQueue;    // effective cap; reduced for huge frames
     std::atomic<bool> usingDrm{false};
@@ -1920,6 +1926,7 @@ struct MediaEngine::Impl {
         stepUsesSoftware.store(false);
         stepStatus = FrameStepStatus::Idle;
         stepDirection = 0;
+        stepIsPreview = false;
         stepped = stepNeedsSoftware = false;
     }
 
@@ -5052,6 +5059,7 @@ bool MediaEngine::open(const std::string& path, bool startPaused) {
     impl_->setLastError(std::string());
     impl_->eof.store(false);
     impl_->paused.store(startPaused);
+    impl_->scrubActive.store(false);
     impl_->shownPts.store(NAN);
     impl_->shownTicks = AV_NOPTS_VALUE;
     impl_->stepResumeTicks = AV_NOPTS_VALUE;
@@ -5096,6 +5104,7 @@ void MediaEngine::close() {
         std::lock_guard<std::mutex> lock(impl_->mutex);
         impl_->resetStepLocked();
         impl_->stepSupported = false;
+        impl_->scrubActive.store(false);
         impl_->releaseReq.store(false);  // wake a decode thread in the seek handshake
         impl_->releaseCv.notify_all();
         impl_->queueCv.notify_all();     // wake a back-pressured decoder to exit
@@ -5351,6 +5360,10 @@ void MediaEngine::setPaused(bool paused) {
     double resumeAt = -1.0;
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);
+        if (impl_->scrubActive.load()) {  // (held for the scrub: applied by endScrub)
+            impl_->scrubWasPlaying.store(!paused);
+            return;
+        }
         if (impl_->paused.load() == paused) return;
         if (!paused) {
             if (impl_->stepped) {
@@ -5376,7 +5389,7 @@ bool MediaEngine::stepBackward() { return requestFrameStep(-1); }
 
 bool MediaEngine::requestFrameStep(int direction) {
     std::lock_guard<std::mutex> lock(impl_->mutex);
-    if (!impl_->running.load() || !impl_->paused.load() || !impl_->stepSupported ||
+    if (!impl_->running.load() || !impl_->paused.load() || !impl_->stepSupported || impl_->scrubActive.load() ||
         impl_->displayPos.load() >= 0.0 || impl_->stepStatus == FrameStepStatus::Busy) return false;
     impl_->stepDirection = direction;
     if (impl_->shownTicks == AV_NOPTS_VALUE) {
@@ -5403,8 +5416,81 @@ bool MediaEngine::requestFrameStep(int direction) {
 
 MediaEngine::FrameStepState MediaEngine::frameStepState() const {
     std::lock_guard<std::mutex> lock(impl_->mutex);
-    return {impl_->running.load() && impl_->paused.load() && impl_->stepSupported,
-            impl_->stepStatus, position(), impl_->stepDirection};
+    // (A scrub preview is no step: the dock shows neither a busy step nor "can't step" for it.)
+    return {impl_->running.load() && paused() && impl_->stepSupported,
+            impl_->stepIsPreview ? FrameStepStatus::Idle : impl_->stepStatus, position(),
+            impl_->stepIsPreview ? 0 : impl_->stepDirection};
+}
+
+bool MediaEngine::beginScrub() {
+    if (!impl_) return false;
+    {
+        std::lock_guard<std::mutex> lock(impl_->mutex);
+        if (!impl_->running.load() || !impl_->stepSupported || impl_->audioOnly) return false;
+        if (impl_->scrubActive.load()) return true;
+        if (impl_->stepStatus == FrameStepStatus::Busy && !impl_->stepIsPreview) impl_->resetStepLocked();
+        impl_->scrubStartPos = position();
+        impl_->scrubWasPlaying.store(!impl_->paused.load());
+        impl_->paused.store(true);  // (paused() still reports the state from before)
+        impl_->scrubActive.store(true);
+    }
+    impl_->queueCv.notify_all();
+    return true;
+}
+
+bool MediaEngine::scrubbing() const { return impl_ && impl_->scrubActive.load(); }
+
+bool MediaEngine::scrubPreview(double seconds) {
+    if (!impl_ || !std::isfinite(seconds)) return false;
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    if (!impl_->scrubActive.load() || !impl_->running.load() || impl_->stepStatus == FrameStepStatus::Busy ||
+        impl_->displayPos.load() >= 0.0) return false;
+    if (impl_->duration > 0.0) seconds = std::min(seconds, impl_->duration);
+    seconds = std::max(seconds, 0.0);
+    const double tb = av_q2d(impl_->timeBase);
+    if (!(tb > 0.0)) return false;
+    impl_->stepDirection = 0;
+    impl_->stepIsPreview = true;
+    impl_->stepStatus = FrameStepStatus::Busy;
+    impl_->stepDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    if (!impl_->stepWorker) {
+        const FrameStepWorker::Source source{impl_->sourcePath, impl_->videoStream, impl_->timeBase,
+            impl_->stepCodec, impl_->frameSeq ? impl_->frameSeqFps : 0.0,
+            impl_->frameSeqStart, impl_->frameSeqRightFirst};
+        impl_->stepWorker = std::make_unique<FrameStepWorker>(source);
+    }
+    impl_->stepUsesSoftware.store(true);
+    impl_->stepWorker->request(static_cast<int64_t>(std::llround(seconds / tb)), 0, impl_->stepDeadline);
+    return true;
+}
+
+bool MediaEngine::scrubPreviewBusy() const {
+    if (!impl_) return false;
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    return impl_->stepIsPreview && impl_->stepStatus == FrameStepStatus::Busy;
+}
+
+bool MediaEngine::scrubPreviewFailed() const {
+    if (!impl_) return false;
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    return impl_->stepIsPreview && impl_->stepStatus == FrameStepStatus::Failed;
+}
+
+void MediaEngine::endScrub(double seconds) {
+    if (!impl_) return;
+    bool play = false;
+    {
+        std::lock_guard<std::mutex> lock(impl_->mutex);
+        if (impl_->scrubActive.load()) {
+            impl_->scrubActive.store(false);
+            play = impl_->scrubWasPlaying.load();
+            if (seconds < 0.0) seconds = impl_->scrubStartPos;
+        } else if (seconds < 0.0) {
+            return;  // (no scrub to undo)
+        }
+    }
+    seek(seconds);  // exact; drops a running preview and keeps the shown picture until the target is up
+    if (play) setPaused(false);
 }
 
 void MediaEngine::setMuted(bool muted) {
@@ -5441,7 +5527,9 @@ bool MediaEngine::muted() const {
 }
 
 bool MediaEngine::paused() const {
-    return impl_ && impl_->paused.load();
+    if (!impl_) return false;
+    if (impl_->scrubActive.load()) return !impl_->scrubWasPlaying.load();  // (held for a scrub)
+    return impl_->paused.load();
 }
 
 void MediaEngine::seek(double seconds) {
@@ -5757,7 +5845,12 @@ bool MediaEngine::latestFrame(VideoFrame& out) {
             return false;
         }
         VideoFrame candidate;
-        if (!impl_->stepWorker->take(candidate)) return false;
+        bool same = false;
+        if (!impl_->stepWorker->take(candidate, &same)) return false;
+        if (same && impl_->stepIsPreview) {
+            impl_->stepStatus = FrameStepStatus::Stepped;  // (the keyframe already on the screen)
+            return false;
+        }
         if (candidate.width == 0) {
             impl_->failStepLocked();
             return false;

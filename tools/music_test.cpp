@@ -764,6 +764,31 @@ static void testMusicStripMode() {
     }
 }
 
+// The music screen's "Minimize" button (back to the side panel): above the cover, on no other target.
+static void testMusicMinimizeButton() {
+    std::printf("== Music screen Minimize button\n");
+    check(musicMinimizeButtonHit(kMusicMinimizeCx, kMusicMinimizeCy) &&
+              musicMinimizeButtonHit(kMusicMinimizeCx - kMusicMinimizeHw, kMusicMinimizeCy + kMusicMinimizeHh) &&
+              musicMinimizeButtonHit(kMusicMinimizeCx + kMusicMinimizeHw + 0.009f, kMusicMinimizeCy),
+          "Minimize: its pill (plus 1 cm) takes the laser");
+    check(!musicMinimizeButtonHit(music::kCoverCx, music::kCoverCy) &&
+              !musicMinimizeButtonHit(music::kCoverCx, music::kCoverCy + music::kCoverHalf) &&
+              !musicMinimizeButtonHit(kMusicMinimizeCx + kMusicMinimizeHw + 0.012f, kMusicMinimizeCy),
+          "Minimize: never on the cover or beside the pill");
+    bool clear = true;
+    for (const float ts : {0.85f, 1.0f, 1.2f, 1.4f, 1.75f}) {
+        const MusicViewLayout full = computeMusicViewLayout(ts);
+        const MusicViewLayout small = computeMusicViewLayout(0.6f, 3.0f, ts);
+        for (const MusicViewLayout* l : {&full, &small}) {
+            // No queue row, tab or Save button under it, at any Text Size or layout.
+            clear = clear && hitTestMusicView(*l, kMusicMinimizeCx, kMusicMinimizeCy, 0, 9, true) == kMusicHitNone &&
+                    hitTestMusicView(*l, kMusicMinimizeCx + kMusicMinimizeHw, kMusicMinimizeCy, 0, 9, true) ==
+                        kMusicHitNone;
+        }
+    }
+    check(clear, "Minimize: no queue row, tab or Save button shares its place at any Text Size");
+}
+
 static void testBackgroundMusicPolicy() {
     std::printf("== Background music policy\n");
     check(!musicCanMinimize({}), "empty queue cannot minimize");
@@ -1958,12 +1983,60 @@ struct MusicAppTest {
         check(!app.addTracksToMusicQueue(App::kBackgroundMusicSlot, {home + "/secret.pvrv"}, true, false) &&
                   panel->queue.size() == 2 && musicCanMinimize(panel->queue.paths()),
               "the side panel's queue refuses a vault track");
+        // Maximize with every screen in use (3 screens open): it is refused with a clear notice; the music
+        // keeps playing in the panel and no screen changes.
+        {
+            const bool wasMulti = app.settings_.multiScreen();
+            app.settings_.benchSetMultiScreen(true);
+            bool wasOpen[VulkanRenderer::kMaxVideoSlots];
+            App::ScreenState* states[VulkanRenderer::kMaxVideoSlots];
+            for (int i = 0; i < VulkanRenderer::kMaxVideoSlots; ++i) {
+                wasOpen[i] = app.screens_[i].open;
+                states[i] = &app.screens_[i];
+                app.screens_[i].open = true;  // (occupied: restoreBackgroundMusic refuses before touching them)
+            }
+            const bool refused = !app.restoreBackgroundMusic();
+            bool screensKept = true;
+            for (int i = 0; i < VulkanRenderer::kMaxVideoSlots; ++i) {
+                screensKept = screensKept && &app.screens_[i] == states[i] && app.screens_[i].open;
+            }
+            check(refused && screensKept && app.backgroundRestoreSlot_ >= 0 &&
+                      &app.screens_[App::kBackgroundMusicSlot] == panel && app.musicPanelOpen_ &&
+                      app.musicUiState() == MusicUiState::Panel && !panel->engine.paused(),
+                  "3 screens open: Maximize is refused, the music plays on in the panel, every screen stays");
+            check(musicMaximizeRefusedText(false, true, 3) ==
+                          "All 3 screens are in use: close one to show the music on a screen" &&
+                      musicMaximizeRefusedText(true, true, 3) == "The track is still opening" &&
+                      musicMaximizeRefusedText(false, false, 3).find("Close the video") == 0,
+                  "the refused Maximize says why (all screens in use / still opening / one screen mode)");
+            // One free screen (screen 2): Maximize uses it.
+            app.screens_[2].open = false;
+            std::vector<bool> occ = {true, true, false};
+            check(musicRestoreSlot(app.backgroundRestoreSlot_, occ) == 2, "with screen 3 free the music would go there");
+            for (int i = 0; i < VulkanRenderer::kMaxVideoSlots; ++i) app.screens_[i].open = wasOpen[i];
+            app.settings_.benchSetMultiScreen(wasMulti);
+        }
         // Maximize (C) and Minimize (B again).
         if (!app.restoreBackgroundMusic()) {
             check(false, "Maximize puts the side panel's music on a screen");
             return;
         }
         check(app.musicUiState() == MusicUiState::Screen && app.backgroundRestoreSlot_ < 0, "Maximize: on a screen (C)");
+        {
+            // C offers its way back to the panel: the screen's own "Minimize" button and the dock's pill.
+            int cSlot = -1;
+            for (int i = 0; i < VulkanRenderer::kMaxVideoSlots; ++i) {
+                if (app.isMusicScreen(i)) cSlot = i;
+            }
+            if (cSlot >= 0) {
+                app.selectedScreen_ = cSlot;
+                app.updateMusicView(cSlot);
+                app.updateMusicDock();
+            }
+            check(cSlot >= 0 && app.renderer_.musicViews_[cSlot].canMinimize && app.renderer_.audioPillEnabled() &&
+                      app.renderer_.musicDock_.active && !app.renderer_.musicDock_.background,
+                  "Maximize (C): the music screen shows its Minimize button and the dock its Minimize pill");
+        }
         app.musicPanelOpen_ = false;
         check(app.minimizeMusic() && app.musicPanelOpen_ && app.musicUiState() == MusicUiState::Panel,
               "Minimize from the screen pops the panel out again (B)");
@@ -3559,6 +3632,7 @@ int main(int argc, char** argv) {
     testStalledServerNonBlocking();
     testMusicDock();
     testMusicStripMode();
+    testMusicMinimizeButton();
     testBackgroundMusicPolicy();
     testMusicUiTransitions();
     testBackgroundOpenQueuePlans();

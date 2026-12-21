@@ -115,6 +115,10 @@ struct Decoder {
     // a forward step can use it and then continue decoding along the same GOP.
     int64_t cursor = AV_NOPTS_VALUE;
     Picture lookahead;
+    // Live scrub: the index entry (byte position) of the GOP the decoder is in, and its newest picture.
+    int64_t previewKeyPos = -1;
+    int64_t previewLast = AV_NOPTS_VALUE;
+    static constexpr auto kPreviewBudget = std::chrono::milliseconds(120);
 
     Decoder(const FrameStepWorker::Source& source, const std::atomic<bool>& stop) : source(source), stop(stop) {}
     ~Decoder() {
@@ -221,8 +225,81 @@ struct Decoder {
         }
     }
 
+    // Live scrub (direction 0): a picture at or before the anchor, cheaply. A new GOP is entered by a
+    // seek to its keyframe, whose first picture is always taken; then the decode goes on towards the anchor
+    // while kPreviewBudget lasts, and the next request in the same GOP further on continues from there
+    // without a seek. So a fast clip shows the anchor itself, a slow one its keyframe and creeps forward.
+    // Nothing new to show (the anchor is the picture already shown): an empty result with `same` set.
+    VideoFrame preview(const Request& req, bool& same) {
+        const auto t0 = Clock::now();
+        deadline = req.deadline;
+        lookahead = {};
+        cursor = AV_NOPTS_VALUE;
+        if (!codec && !open()) return {};
+        AVStream* stream = input.fmt->streams[source.stream];
+        const AVIndexEntry* key = avformat_index_get_entry_from_timestamp(stream, req.anchor, AVSEEK_FLAG_BACKWARD);
+        const int64_t keyPos = key ? key->pos : -1;
+        int64_t halfFrame = 0;
+        if (stream->avg_frame_rate.num > 0 && stream->avg_frame_rate.den > 0) {
+            halfFrame = av_rescale_q(1, av_inv_q(stream->avg_frame_rate), source.timeBase) / 2;
+        }
+        Picture picture;
+        const bool sameGop = keyPos >= 0 && keyPos == previewKeyPos && previewLast != AV_NOPTS_VALUE && !draining &&
+                             req.anchor >= previewLast - halfFrame;
+        if (sameGop) {
+            if (req.anchor <= previewLast + halfFrame) {
+                same = true;
+                return {};
+            }
+        } else {
+            previewKeyPos = -1;
+            previewLast = AV_NOPTS_VALUE;
+            if (avformat_seek_file(input.fmt, source.stream, INT64_MIN, req.anchor, req.anchor, 0) < 0 &&
+                avformat_seek_file(input.fmt, source.stream, INT64_MIN, req.anchor, INT64_MAX, 0) < 0) return {};
+            avcodec_flush_buffers(codec);
+            draining = false;
+            // (A damaged or undecodable leading picture, e.g. after an open-GOP keyframe: take the next one.)
+            for (int tries = 0; tries < 8 && !picture.first && !interrupted(); ++tries) {
+                lastDecoded = AV_NOPTS_VALUE;
+                picture = nextPicture();
+                if (draining) break;
+            }
+            if (!picture.first || interrupted()) {
+                av_frame_unref(frame);
+                return {};
+            }
+            previewKeyPos = keyPos;  // (-1 without an index: every request seeks)
+            previewLast = picture.timestamp();
+        }
+        while (previewLast < req.anchor - halfFrame && Clock::now() - t0 < kPreviewBudget && !interrupted()) {
+            Picture next = nextPicture();
+            if (!next.first) {
+                previewKeyPos = -1;  // (the end, or a damaged picture: seek again next time)
+                break;
+            }
+            previewLast = next.timestamp();
+            picture = std::move(next);
+        }
+        av_frame_unref(frame);
+        if (!picture.first) {
+            same = !interrupted();  // (no time left for one more picture: the shown one stays)
+            return {};
+        }
+        if (interrupted()) return {};
+        VideoFrame out = convert(*picture.first);
+        if (picture.second) {
+            VideoFrame second = convert(*picture.second);
+            if (out.width == 0 || second.width == 0) return {};
+            joinFrameSequentialPair(out, second, source.rightFirst);
+            out = std::move(second);
+        }
+        return out;
+    }
+
     VideoFrame decode(const Request& req) {
         deadline = req.deadline;
+        previewKeyPos = -1;  // (the stream position moved: the next preview seeks again)
+        previewLast = AV_NOPTS_VALUE;
         if (!codec && !open()) return {};
         Picture picture;
         if (req.direction > 0 && cursor == req.anchor) {
@@ -282,6 +359,7 @@ struct FrameStepWorker::State {
     std::atomic<bool> stop{false};
     std::optional<Request> request;
     std::optional<VideoFrame> result;
+    bool resultSame = false;
 };
 
 FrameStepWorker::FrameStepWorker(Source source) : state_(std::make_shared<State>()) {
@@ -294,9 +372,13 @@ FrameStepWorker::FrameStepWorker(Source source) : state_(std::make_shared<State>
             const Request req = *state->request;
             state->request.reset();
             lock.unlock();
-            VideoFrame result = decoder.decode(req);
+            bool same = false;
+            VideoFrame result = req.direction == 0 ? decoder.preview(req, same) : decoder.decode(req);
             lock.lock();
-            if (!state->stop.load()) state->result = std::move(result);
+            if (!state->stop.load()) {
+                state->result = std::move(result);
+                state->resultSame = same;
+            }
         }
     }).detach();
 }
@@ -315,11 +397,12 @@ void FrameStepWorker::request(int64_t anchor, int direction, Clock::time_point d
     state_->cv.notify_one();
 }
 
-bool FrameStepWorker::take(VideoFrame& out) {
+bool FrameStepWorker::take(VideoFrame& out, bool* same) {
     std::lock_guard<std::mutex> lock(state_->mutex);
     if (!state_->result) return false;
     out = std::move(*state_->result);
     state_->result.reset();
+    if (same) *same = state_->resultSame;
     return true;
 }
 

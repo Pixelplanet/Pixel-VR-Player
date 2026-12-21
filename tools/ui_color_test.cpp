@@ -142,7 +142,7 @@ void dockLayoutChecks() {
     check(near(o.top(), dl::kBarY + dl::kDockHalfH) && near(o.bottom(), -1.38f) && near(o.hw, dl::kDockHalfW),
           "dock: its top edge and width never change");
 
-    bool targets = true, between = true, outside = true, rows = true, panel = true;
+    bool targets = true, between = true, outside = true, rows = true, panel = true, seek = true;
     for (const bool rowOn : {false, true}) {
         const float cy = dl::musicStripCentreY(rowOn);
         const float top = dl::musicStripTopY(rowOn);
@@ -167,8 +167,31 @@ void dockLayoutChecks() {
                       id(dl::kMusicStripArrowX - 0.036f, cy + 0.049f) == dl::kStripArrow;
             targets = targets && id(dl::kMusicStripCoverX, cy) == dl::kStripArrow && id(-0.50f, cy - 0.03f) == dl::kStripArrow &&
                       id(-0.335f, cy) == dl::kStripArrow;
-            between = between && on(-0.32f, cy) && id(-0.32f, cy) == -1 && id(0.0f, cy) == -1 && id(0.80f, cy) == -1 &&
+            between = between && on(-0.32f, cy) && id(-0.32f, cy) == -1 && id(0.80f, cy) == -1 &&
                       on(-0.915f, cy) && id(-0.915f, cy) == -1;
+            // The seek bar: its whole length (plus 1 cm at each end) in a band at least the VR minimum target
+            // tall; the place along it is the fraction; with no known length it is the bare band.
+            {
+                const float tl = dl::kMusicStripTrackL, tr = dl::musicStripTrackR(transport);
+                auto sh = [&](float x, float y) { return dl::hitTestMusicStrip(x, y, rowOn, transport, true); };
+                const float hh = dl::kMusicStripSeekHitHh - 0.001f;
+                seek = seek && sh(tl, cy).id == dl::kStripSeek && sh(tr, cy).id == dl::kStripSeek &&
+                       sh(0.5f * (tl + tr), cy + hh).id == dl::kStripSeek && sh(0.5f * (tl + tr), cy - hh).id == dl::kStripSeek &&
+                       sh(tl - 0.009f, cy).id == dl::kStripSeek && sh(tr + 0.009f, cy).id == dl::kStripSeek &&
+                       sh(tl - 0.012f, cy).id != dl::kStripSeek && sh(tr + 0.012f, cy).id != dl::kStripSeek &&
+                       sh(0.0f, cy + dl::kMusicStripSeekHitHh + 0.002f).id == -1;
+                seek = seek && near(sh(tl, cy).seekFrac, 0.0f) && near(sh(tr, cy).seekFrac, 1.0f) &&
+                       near(sh(0.5f * (tl + tr), cy).seekFrac, 0.5f) && near(sh(tl - 0.009f, cy).seekFrac, 0.0f) &&
+                       near(sh(tr + 0.009f, cy).seekFrac, 1.0f);
+                seek = seek && near(dl::musicStripSeekFrac(tl - 0.5f, transport), 0.0f) &&
+                       near(dl::musicStripSeekFrac(tr + 0.5f, transport), 1.0f);
+                seek = seek && dl::hitTestMusicStrip(0.0f, cy, rowOn, transport, false).id == -1 &&
+                       dl::hitTestMusicStrip(0.0f, cy, rowOn, transport, false).onStrip;
+                // Its target never takes the title zone, the time readout, a button or the arrow.
+                seek = seek && sh(dl::kMusicStripTextR, cy).id == dl::kStripArrow &&
+                       sh(tr + dl::kMusicStripTimeGap + 0.001f, cy).id == -1;
+                seek = seek && 2.0f * dl::kMusicStripSeekHitHh >= dl::kVrMinTargetH;
+            }
             outside = outside && !on(0.0f, cy + 0.0505f) && !on(0.0f, cy - 0.0505f) && !on(-0.93f, cy) &&
                       !on(dl::kMusicStripArrowX + 0.038f, cy) && !on(dl::kMusicStripArrowX, cy + 0.0505f) &&
                       !on(0.48f, dl::kBarY - dl::kDockHalfH + 0.01f);
@@ -179,6 +202,7 @@ void dockLayoutChecks() {
     }
     check(targets, "strip: |< || >| (only with a screen open), the arrow tab and the cover / title zone at centres and edges");
     check(between, "strip: between its targets the band catches the laser with no target");
+    check(seek, "strip: the seek bar is a VR-sized target along the whole line (click / drag place 0..1), never on its neighbours");
     check(outside, "strip: nothing outside its band (or the arrow tab) is taken");
     check(rows, "strip: under the dock body, the frame-step plate and the multi-screen row, never on them");
     check(panel, "side panel: right of the dock, bottom-aligned with the dock and its strip");

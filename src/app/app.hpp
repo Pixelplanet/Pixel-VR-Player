@@ -632,6 +632,15 @@ private:
     // Issues the latched / held steps; dockUp: the dock is shown and takes the laser.
     void updateFrameStepHold(const XrInputState& in, std::chrono::steady_clock::time_point nowT, bool dockUp);
     void updateFrameStepDock(std::chrono::steady_clock::time_point nowT);
+    // Live scrub (docs/FRAME_STEP.md): while the timeline is dragged or the stick scrubs a local video,
+    // its screen shows the keyframe near the scrub position, one preview per second scrubbed at most.
+    // liveScrubSlot_: the screen whose engine holds the scrub (-1: none).
+    int liveScrubSlot_ = -1;
+    LiveScrubThrottle liveScrub_;
+    // Ends the live scrub: an exact seek to `target` on its screen (still the selected one) and play
+    // on if it played before; a negative target (dropped scrub) goes back to where it began. False
+    // when no live scrub ran (the caller seeks as usual).
+    bool finishLiveScrub(double target);
 
     SettingsMenu settings_;
     PlaybackMemory playbackMemory_;  // resume position + format override per file
@@ -915,6 +924,9 @@ private:
     bool musicPanelSeeking_ = false;   // trigger held on its progress bar (seeks on release)
     float musicPanelSeekFrac_ = 0.0f;
     bool musicPanelVolumeDrag_ = false;  // trigger held on its volume bar
+    // The dock strip's seek bar (background music): trigger held on it, the seek lands on release.
+    bool stripSeeking_ = false;
+    float stripSeekFrac_ = 0.0f;
     // A playlist file opened for the side panel, read on a worker (pollPanelPlaylistOpen takes it).
     struct PanelPlaylistOpen {
         std::shared_ptr<PlaylistOpen> playlist;

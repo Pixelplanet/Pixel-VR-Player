@@ -65,11 +65,19 @@ constexpr float kMusicStripTitleDy = 0.018f;   // title centre above the strip's
 constexpr float kMusicStripArtistDy = -0.020f;  // artist centre
 // The cover + title zone is a second (bigger) target for the arrow's action.
 constexpr float kMusicStripInfoL = -0.880f;
-// Progress line (display only) and the time "1:48 / 4:12" right of it.
+// The seek bar (a timeline like the dock's: click to seek, drag and the seek lands on release) and the
+// time "1:48 / 4:12" right of it.
 constexpr float kMusicStripTrackL = -0.300f;
 constexpr float kMusicStripTrackRTransport = 0.180f;  // with |< || >| (a screen is open)
 constexpr float kMusicStripTrackRAlone = 0.420f;      // music only
 constexpr float kMusicStripTrackHh = 0.004f;
+constexpr float kMusicStripTrackHoverHh = 0.007f;  // drawn thicker under the laser / while dragged
+constexpr float kMusicStripKnobR = 0.014f;         // the knob at the play position (hover / drag)
+// Its target: the line's length plus a little at each end, and a band far taller than the line. A laser
+// target in VR is at least kVrMinTargetH tall (6 cm: about 2.3 degrees at the dock's 1.5 m).
+constexpr float kVrMinTargetH = 0.060f;
+constexpr float kMusicStripSeekPadX = 0.010f;
+constexpr float kMusicStripSeekHitHh = 0.040f;
 constexpr float kMusicStripTimeGap = 0.020f;
 constexpr float kMusicStripTimeMaxW = 0.200f;
 // |< || >| (only while a screen is open: then the dock belongs to that screen).
@@ -85,6 +93,7 @@ constexpr int kStripPrevious = 100;
 constexpr int kStripPlayPause = 101;
 constexpr int kStripNext = 102;
 constexpr int kStripArrow = 105;
+constexpr int kStripSeek = 106;  // the seek bar (StripHit::seekFrac says where)
 
 // ---- The side panel (stage S2), to the dock's right ----
 constexpr float kMusicPanelGap = 0.040f;
@@ -129,12 +138,21 @@ inline float musicStripTimeScale(float widthAtFullSize) {
     return widthAtFullSize > kMusicStripTimeMaxW ? kMusicStripTimeMaxW / widthAtFullSize : 1.0f;
 }
 
+// Where along the seek bar panel x `hx` is (0 = its left end, 1 = its right end; clamped: a drag that
+// leaves the bar sideways holds its end).
+inline float musicStripSeekFrac(float hx, bool transport) {
+    const float l = kMusicStripTrackL, r = musicStripTrackR(transport);
+    return std::clamp((hx - l) / (r - l), 0.0f, 1.0f);
+}
+
 struct StripHit {
     bool onStrip = false;  // the laser is on the strip (or its arrow tab): the strip takes the ray
-    int id = -1;           // kStripPrevious / PlayPause / Next / Arrow, or -1 (the bare band)
+    int id = -1;           // kStripPrevious / PlayPause / Next / Arrow / Seek, or -1 (the bare band)
+    float seekFrac = 0.0f; // kStripSeek: where on the bar (0..1)
 };
-// What the laser at panel point (hx, hyy) is on. `transport`: the |< || >| buttons show.
-inline StripHit hitTestMusicStrip(float hx, float hyy, bool rowOn, bool transport) {
+// What the laser at panel point (hx, hyy) is on. `transport`: the |< || >| buttons show; `seekable`: the
+// track's length is known (the seek bar shows and takes the laser).
+inline StripHit hitTestMusicStrip(float hx, float hyy, bool rowOn, bool transport, bool seekable = true) {
     StripHit h;
     const float cy = musicStripCentreY(rowOn);
     const float dy = std::fabs(hyy - cy);
@@ -154,6 +172,12 @@ inline StripHit hitTestMusicStrip(float hx, float hyy, bool rowOn, bool transpor
                 return h;
             }
         }
+    }
+    if (seekable && dy <= kMusicStripSeekHitHh && hx >= kMusicStripTrackL - kMusicStripSeekPadX &&
+        hx <= musicStripTrackR(transport) + kMusicStripSeekPadX) {
+        h.id = kStripSeek;
+        h.seekFrac = musicStripSeekFrac(hx, transport);
+        return h;
     }
     if (hx >= kMusicStripInfoL && hx <= kMusicStripTextR) h.id = kStripArrow;
     return h;
@@ -181,8 +205,12 @@ static_assert(kMusicStripTrackRTransport + kMusicStripTimeGap + kMusicStripTimeM
               "the strip's time reaches its Previous button");
 static_assert(kMusicStripTrackRAlone + kMusicStripTimeGap + kMusicStripTimeMaxW < kMusicStripArrowX - kMusicStripArrowHitHw,
               "the strip's time reaches the arrow tab");
-// The title zone ends before the progress line.
-static_assert(kMusicStripTextR < kMusicStripTrackL, "the strip's title runs into its progress line");
+// The title zone ends before the seek bar's target, which ends before the time readout.
+static_assert(kMusicStripTextR < kMusicStripTrackL - kMusicStripSeekPadX, "the strip's title runs into its seek bar");
+static_assert(kMusicStripSeekPadX < kMusicStripTimeGap, "the seek bar's target reaches the time readout");
+// The seek bar is a VR-sized target inside the strip's band.
+static_assert(2.0f * kMusicStripSeekHitHh >= kVrMinTargetH, "the strip's seek bar is too thin a target");
+static_assert(kMusicStripSeekHitHh <= 0.5f * kMusicStripH, "the strip's seek bar reaches out of the strip");
 // The arrow tab and the filmstrip's return button stay left of the side panel's layer window.
 static_assert(kMusicStripArrowX + kMusicStripArrowHw < kDockHalfW + kMusicPanelGap - kMusicPanelMargin,
               "the arrow tab reaches the side panel");

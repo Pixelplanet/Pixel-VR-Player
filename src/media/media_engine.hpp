@@ -224,6 +224,21 @@ public:
         int direction = 0;
     };
     FrameStepState frameStepState() const;
+
+    // Live scrub (docs/FRAME_STEP.md): real pictures on the screen while the timeline is dragged or
+    // the stick scrubs. Seekable video only (not audio-only, not live / HLS / DASH). beginScrub()
+    // holds playback (the sound stops) and remembers whether it was playing; paused() keeps reporting
+    // the state from before. scrubPreview() asks for the first picture of the keyframe at or before
+    // `seconds`, decoded on the separate software step decoder: the playback decoder (hardware or
+    // not) is neither flushed nor reopened. One at a time: false while one runs (scrubPreviewBusy()),
+    // while a seek is pending or outside a scrub. endScrub() seeks exactly to `seconds` (negative:
+    // back to where the scrub began) and plays on if it was playing before beginScrub().
+    bool beginScrub();
+    bool scrubbing() const;
+    bool scrubPreview(double seconds);
+    bool scrubPreviewBusy() const;
+    bool scrubPreviewFailed() const;  // the last preview found no picture (the same keyframe is no failure)
+    void endScrub(double seconds);
     // Mute keeps decoding and the audio clock running but outputs silence
     // (multi-screen: only one screen is usually audible).
     void setMuted(bool muted);

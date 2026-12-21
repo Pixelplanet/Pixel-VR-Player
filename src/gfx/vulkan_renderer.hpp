@@ -341,6 +341,8 @@ public:
         int lyricFocus = -1;                 // synced: absolute line held at the panel centre
                                              // (the sounding line plus the manual scroll offset)
         uint64_t lyricSerial = 0;            // bumped when the window above changes (wrap cache key)
+        // A music screen: its "Minimize" button (back to the side panel) shows (kMusicHitMinimize).
+        bool canMinimize = false;
     };
     static constexpr int kMusicRows = kMusicMaxQueueRows;
     // musicHover() ids besides queue indices (0..count-1).
@@ -350,7 +352,8 @@ public:
         kMusicSavePlaylist = pixelvr::kMusicHitSavePlaylist,
         kMusicSaveNewPlaylist = pixelvr::kMusicHitSaveNewPlaylist,
         kMusicTabQueue = pixelvr::kMusicHitTabQueue,
-        kMusicTabLyrics = pixelvr::kMusicHitTabLyrics
+        kMusicTabLyrics = pixelvr::kMusicHitTabLyrics,
+        kMusicMinimize = pixelvr::kMusicHitMinimize
     };
     // The background music's side panel (docs/concepts/MUSIC_PANEL_CONCEPT.md stage S2) takes the view
     // slot after the screens: setMusicView(kMusicPanelViewSlot, ...) fills its Queue / Lyrics body and its
@@ -529,6 +532,7 @@ public:
         double duration = 0.0;       // 0 = not known (no line, no time)
         bool showTransport = false;  // |< || >| on the strip: a screen is open (the dock is that screen's)
         bool panelOpen = false;      // the side panel is popped out (the arrow reads "<"); stage S2
+        bool seeking = false;        // the strip's seek bar is dragged (elapsed is the dragged place)
         std::string status;          // replaces the artist line (a network pause's message)
     };
     static constexpr int kMiniPlayerPrevious = 100;
@@ -539,11 +543,16 @@ public:
     // The dock strip's arrow tab (and its cover / title zone): pops the side panel out / in (S2; until
     // then it brings the music screen back). 100..102 are the strip's |< || >| as well.
     static constexpr int kMusicStripArrow = 105;
+    // The strip's seek bar (gfx/dock_layout.hpp kStripSeek): a click seeks there, a drag on release.
+    static constexpr int kMusicStripSeek = 106;
+    // Where the laser is along the strip's seek bar (0..1, clamped), while it is anywhere on the dock's
+    // plane (a drag may leave the bar). False: the laser is not on the panel plane.
+    bool musicStripSeekFracAtPointer(float& frac) const;
     void setMiniPlayer(const MiniPlayer& player) { miniPlayer_ = player; }
     void updateMiniPlayerCover(const std::string& path, const uint8_t* rgba, int width, int height,
                                uint64_t version);
     void clearMiniPlayerCover();
-    bool miniPlayerFocused() const { return pointerButton_ >= kMiniPlayerPrevious && pointerButton_ <= kMusicStripArrow; }
+    bool miniPlayerFocused() const { return pointerButton_ >= kMiniPlayerPrevious && pointerButton_ <= kMusicStripSeek; }
     // The free left pill (where Recenter was) on a video screen's dock: "Loop: Off" / "Loop: On".
     // `available` false hides it (no video, a web page, music, a picture screen).
     void setLoopPill(bool available, bool on);
@@ -1091,7 +1100,9 @@ public:
         Minus = 49,         // queue row: remove
         FrameBack = 50,     // frame step back (a film frame with a triangle pointing left)
         FrameFwd = 51,      // frame step forward
-        Pin = 52,           // a push pin (the music panel stays while the dock fades)
+        Pin = 52,           // a push pin, upright (the music panel stays while the dock fades)
+        Maximize = 53,      // four corners pointing out (music: show on a screen)
+        Minimize = 54,      // four corners pointing in (music screen: back to the side panel)
         GlassPanel = 25, // rounded box with bevel + eye-dependent reflection sheen
     };
 

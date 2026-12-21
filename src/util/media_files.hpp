@@ -57,6 +57,44 @@ inline bool isFolderVideoFile(const std::string& name) {
     return isVideoFile(name) && !isPlaylistFile(name);
 }
 
+// A folder card's summary ("3 videos, 12 pictures, 1 playlist"): what each file directly in the folder
+// (or one level under it) counts as. A playlist file (.m3u / .m3u8 / .pls) is a playlist, never a video
+// (an album folder's "Album.m3u8" read "1 video"); pictures are pictures (they read "videos" too).
+enum class FolderCardCount { None, Video, Picture, Track, Playlist };
+inline FolderCardCount folderCardCount(const std::string& name) {
+    if (isPlaylistFile(name)) return FolderCardCount::Playlist;
+    if (isAudioFile(name)) return FolderCardCount::Track;
+    if (isPictureFile(name)) return FolderCardCount::Picture;
+    if (isFolderVideoFile(name)) return FolderCardCount::Video;
+    return FolderCardCount::None;
+}
+struct FolderCardCounts {
+    int videos = 0, pictures = 0, tracks = 0, playlists = 0;
+    void add(FolderCardCount k) {
+        switch (k) {
+            case FolderCardCount::Video: ++videos; break;
+            case FolderCardCount::Picture: ++pictures; break;
+            case FolderCardCount::Track: ++tracks; break;
+            case FolderCardCount::Playlist: ++playlists; break;
+            case FolderCardCount::None: break;
+        }
+    }
+};
+// Empty when the folder holds none of them (the card then says "Folder").
+inline std::string folderCardSummary(const FolderCardCounts& c) {
+    std::string out;
+    auto part = [&](int n, const char* one, const char* many) {
+        if (n <= 0) return;
+        if (!out.empty()) out += ", ";
+        out += std::to_string(n) + (n == 1 ? one : many);
+    };
+    part(c.videos, " video", " videos");
+    part(c.pictures, " picture", " pictures");
+    part(c.tracks, " track", " tracks");
+    part(c.playlists, " playlist", " playlists");
+    return out;
+}
+
 // Anything the player opens: videos, pictures, and audio files (shown with cover art).
 inline bool isPlayableFile(const std::string& name) {
     return isAudioFile(name) || isPictureFile(name) || isVideoFile(name) || isPlaylistFile(name);
