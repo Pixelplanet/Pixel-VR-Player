@@ -325,6 +325,30 @@ bool MusicQueue::moveTrack(int index, int delta) {
     return true;
 }
 
+// Drag and drop (R3): the row at `from` is lifted out and put back at `to` (its index afterwards); the rows
+// between shift by one. Unlike moveTrack (a swap with the neighbour) a long move keeps the order of the
+// rows it passes. The play order follows the rows when Shuffle is off; with Shuffle on the shuffled play
+// order is kept (only the row numbers it refers to change). `current` stays on the same track.
+bool MusicQueue::moveTrackTo(int from, int to) {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    const int n = static_cast<int>(state_->tracks.size());
+    if (from < 0 || to < 0 || from >= n || to >= n || from == to) return false;
+    auto remap = [from, to](int i) {
+        if (i == from) return to;
+        if (from < to && i > from && i <= to) return i - 1;
+        if (to < from && i >= to && i < from) return i + 1;
+        return i;
+    };
+    QueuedTrack moving = std::move(state_->tracks[static_cast<size_t>(from)]);
+    state_->tracks.erase(state_->tracks.begin() + from);
+    state_->tracks.insert(state_->tracks.begin() + to, std::move(moving));
+    for (int& item : state_->order) item = remap(item);
+    if (!state_->shuffle) std::iota(state_->order.begin(), state_->order.end(), 0);
+    if (state_->current >= 0) state_->current = remap(state_->current);
+    ++state_->editRevision;
+    return true;
+}
+
 bool MusicQueue::removeTrack(int index) {
     std::lock_guard<std::mutex> lock(state_->mutex);
     if (index < 0 || index >= static_cast<int>(state_->tracks.size())) return false;

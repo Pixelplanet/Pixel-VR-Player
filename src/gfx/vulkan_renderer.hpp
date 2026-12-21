@@ -325,10 +325,21 @@ public:
             std::string artist;
             std::string duration;
             bool current = false;
+            std::string coverKey;  // R2: the row cover's key (musicRowCoverKey; empty: the note tile)
         };
         std::vector<Row> rows;
         int first = 0;   // queue index of rows[0]
         int count = 0;   // whole queue
+        // R2 / R3 (docs/concepts/MUSIC_PLAYER_REDESIGN.md): the queue list's state (MusicQueueState).
+        int current = -1;          // the track playing (the Now Playing row)
+        bool playedFolded = true;  // the rows before it fold into the "Played" bar
+        bool shuffle = false;      // display only (the Shuffle chip, "NEXT UP - SHUFFLED")
+        int nextIndex = -1;        // the row that plays next (its NEXT badge with Shuffle on)
+        int firstItem = 0;         // the item at the top of the list (scroll)
+        std::string nowTimes;      // "1:48 / 4:12" on the Now Playing row
+        bool saving = false;       // a Save is running (its button shows a busy dot)
+        int dragRow = -1;          // R3: the row lifted by the laser (-1: no drag)
+        Row dragData;              // its text and cover (it may be scrolled out of `rows`)
         bool paused = false;
         // MU1 stage 6 (decision 4): the Lyrics tab in the queue panel.
         bool lyricsTab = false;
@@ -343,7 +354,32 @@ public:
         uint64_t lyricSerial = 0;            // bumped when the window above changes (wrap cache key)
         // A music screen: its "Minimize" button (back to the side panel) shows (kMusicHitMinimize).
         bool canMinimize = false;
+        // R4 / R5 (docs/concepts/MUSIC_PLAYER_REDESIGN.md): the tab a screen shows (MusicPanelTab; the side
+        // panel's comes with MusicPanel::tab), the position for its timelines (seconds; duration 0: unknown;
+        // `seeking`: elapsed is where a timeline drag is), Repeat (0 Off, 1 All, 2 One), the scrolled-away
+        // lyrics (their "Current line" pill), a network pause's message, and the "Up next" card's track.
+        int tab = 1;
+        double elapsed = 0.0;
+        double duration = 0.0;
+        bool seeking = false;
+        int repeat = 0;
+        bool lyricScrolled = false;
+        std::string status;
+        bool hasUpNext = false;
+        Row upNext;
+        // The big cover's key (the track's path; updateMusicCover uploads its picture under it).
+        std::string coverKey;
+        // Online lyrics (LRCLIB, owner request 2026-12-21) for a track without lyrics of its own: 0 nothing
+        // (no lookup allowed: vault / private / no title), 1 the "Search online" button, 2 searching, 3 none
+        // found online, 4 instrumental, 5 the lookup failed (the button again). `lyricsFromOnline`: the shown
+        // lyrics came from LRCLIB (the "Lyrics from LRCLIB" source line).
+        int lyricsOnline = 0;
+        bool lyricsFromOnline = false;
     };
+    // Whether an empty Lyrics tab shows its "Search online" button (hit tests and drawing agree on it).
+    static bool musicLyricsOnlineShown(const MusicView& mv) {
+        return mv.active && !mv.lyricsAvailable && (mv.lyricsOnline == 1 || mv.lyricsOnline == 5);
+    }
     static constexpr int kMusicRows = kMusicMaxQueueRows;
     // musicHover() ids besides queue indices (0..count-1).
     enum MusicHit {
@@ -353,7 +389,14 @@ public:
         kMusicSaveNewPlaylist = pixelvr::kMusicHitSaveNewPlaylist,
         kMusicTabQueue = pixelvr::kMusicHitTabQueue,
         kMusicTabLyrics = pixelvr::kMusicHitTabLyrics,
-        kMusicMinimize = pixelvr::kMusicHitMinimize
+        kMusicMinimize = pixelvr::kMusicHitMinimize,
+        kMusicTabNow = pixelvr::kMusicHitPanelTabNow,
+        kMusicUpNext = pixelvr::kMusicHitUpNext,
+        kMusicLyricsFollow = pixelvr::kMusicHitLyricsFollow,
+        kMusicLyricsSeek = pixelvr::kMusicHitLyricsSeek,
+        kMusicLyricsOnline = pixelvr::kMusicHitLyricsOnline,
+        kMusicTabUnavailable = pixelvr::kMusicHitTabUnavailable,
+        kMusicPlayedBar = pixelvr::kMusicHitPlayedBar
     };
     // The background music's side panel (docs/concepts/MUSIC_PANEL_CONCEPT.md stage S2) takes the view
     // slot after the screens: setMusicView(kMusicPanelViewSlot, ...) fills its Queue / Lyrics body and its
@@ -369,8 +412,40 @@ public:
         if (slot < 0 || slot > kMusicPanelViewSlot || !musicAdaptive_[slot].valid) return kMusicRows;
         return musicLayouts_[slot].visibleRows;
     }
+    // A screen's music layout as last drawn (valid with musicLayoutValid).
+    const MusicViewLayout& musicLayout(int slot) const {
+        return musicLayouts_[std::clamp(slot, 0, static_cast<int>(kMusicPanelViewSlot))];
+    }
     bool musicLayoutValid(int slot) const {
         return slot >= 0 && slot <= kMusicPanelViewSlot && musicAdaptive_[slot].valid;
+    }
+    // R2: the queue list's layout on a screen / the panel as last drawn (nullptr: none yet, or hidden).
+    const MusicQueueLayout* musicQueueLayout(int slot) const {
+        if (slot < 0 || slot > kMusicPanelViewSlot || !musicQueueLayouts_[slot].valid) return nullptr;
+        if (slot < kMaxVideoSlots && !musicAdaptive_[slot].valid) return nullptr;
+        return &musicQueueLayouts_[slot];
+    }
+    // R2: a queue row's cover thumbnail (MusicRowCovers' square RGBA), kept with the filmstrip's thumbnails
+    // (same slots, same deferred freeing); `key` is MusicView::Row::coverKey.
+    // False when no slot was free (every slot is on view now, or still copying): the App waits a moment.
+    bool updateMusicRowCover(const std::string& key, const uint8_t* rgba, int width, int height);
+    bool musicRowCoverReady(const std::string& key) const { return stripThumbFind(musicRowCoverThumbKey(key)) >= 0; }
+    // R3: drag and drop in the queue. The App lifts row `row` of the view `slot` (-1: none); while it is set
+    // the laser's place on that list is turned into a drop gap (before queue row `gap`) and an edge-scroll
+    // direction (-1 up, +1 down); `inside` is false while the laser is off that list.
+    void setMusicDrag(int slot, int row) {
+        musicDragSlot_ = row >= 0 ? slot : -1;
+        musicDragRow_ = row;
+        if (row < 0) {
+            musicDragGap_ = -1;
+            musicDragEdge_ = 0;
+            musicDragInside_ = false;
+        }
+    }
+    bool musicDragTarget(int slot, int& gap, int& edge) const {
+        gap = musicDragGap_;
+        edge = musicDragEdge_;
+        return musicDragSlot_ == slot && musicDragInside_;
     }
     // What the laser points at on a music view (and on which screen, or kMusicPanelViewSlot: the panel).
     int musicHover(int& slot) const {
@@ -401,11 +476,18 @@ public:
     float musicPanelPointerX() const { return musicPanelPointerX_; }
     // The panel's layout as last drawn (the App maps a bar drag with it).
     const MusicPanelLayout& musicPanelLayout() const { return musicPanelLayout_; }
-    // The panel's big cover (a square RGBA picture of the playing track, from MediaEngine::takeCoverRgba);
-    // until one is there the strip's thumbnail is used.
-    void updateMusicPanelCover(const std::string& path, const uint8_t* rgba, int width, int height,
-                               uint64_t serial);
-    void clearMusicPanelCover();
+    // R5: a music view's big cover (the playing track's picture from MediaEngine::takeCoverPicture, any
+    // shape: drawn centre-cropped to a square), for a screen (0..kMaxVideoSlots-1) or the side panel
+    // (kMusicPanelViewSlot). `key`: MusicView::coverKey; until it matches, the note tile shows.
+    void updateMusicCover(int viewSlot, const std::string& key, const uint8_t* rgba, int width, int height,
+                          uint64_t serial);
+    void clearMusicCover(int viewSlot);
+    bool musicCoverReady(int viewSlot, const std::string& key) const {
+        const int ts = musicCoverThumbSlot(viewSlot);
+        return ts >= 0 && cardThumbs_[ts].ready && cardThumbs_[ts].path == key;
+    }
+    // Where the laser is across a music screen (model units, x -1.6..1.6) for a timeline drag.
+    float musicScreenPointerX() const { return musicScreenPointerX_; }
 
     // Livestream: 0 = no, 1 = live but behind, 2 = at the live edge. The
     // timeline's right end is then live and the readout shows "LIVE".
@@ -561,16 +643,18 @@ public:
     // item as wide as its picture, the same gap between all) and hands over the items in view with their
     // places; the renderer draws them cut at the strip's edges and says what the laser is on.
     static constexpr int kFilmstripCells = 9;            // the strip is as wide as this many 16:9 cells
-    static constexpr float kFilmstripPitch = 0.196f;    // a 16:9 cell plus the gap
-    static constexpr float kFilmstripCellW = 0.184f;    // a 16:9 cell (the widest any item is)
-    static constexpr float kFilmstripCellH = 0.104f;    // (the tallest)
+    static constexpr float kFilmstripPitch = 0.160f;    // a 16:9 cell plus the gap
+    static constexpr float kFilmstripCellW = 0.150f;    // a 16:9 cell (the widest any item is)
+    static constexpr float kFilmstripCellH = 0.084f;    // (the tallest)
     static constexpr float kFilmstripGap = kFilmstripPitch - kFilmstripCellW;
     static constexpr float kFilmstripStripW = kFilmstripCells * kFilmstripPitch - kFilmstripGap;
     // Items handed over at most (the strip full of the narrowest ones, plus one beyond each edge).
     static constexpr int kFilmstripMaxItems = 36;
     // Thumbnails are kept per item (by key), not per cell: when the strip slides, an item shows the
     // texture it already has, so nothing is uploaded again (a laser drag stays steady, no flicker).
-    static constexpr int kStripThumbSlots = kFilmstripMaxItems + 4;
+    // (+ R2: the music queue's row covers share these slots, keys "mrc:...")
+    static constexpr int kMusicRowCoverSlots = 20;
+    static constexpr int kStripThumbSlots = kFilmstripMaxItems + 4 + kMusicRowCoverSlots;
     // The size an item takes for its picture's shape (width / height; 0 = not known yet: a 16:9 cell).
     static void filmstripCellHalfSize(float aspect, float& hw, float& hh) {
         hw = 0.5f * kFilmstripCellW;
@@ -1103,6 +1187,10 @@ public:
         Pin = 52,           // a push pin, upright (the music panel stays while the dock fades)
         Maximize = 53,      // four corners pointing out (music: show on a screen)
         Minimize = 54,      // four corners pointing in (music screen: back to the side panel)
+        Grip = 55,          // queue row drag handle: two columns of three dots
+        Save = 56,          // a floppy disk (Save / Save as new...)
+        QueueAdd = 57,      // three lines with a plus (the empty queue's hint)
+        Note = 58,          // two beamed music notes (a queue cover without a picture)
         GlassPanel = 25, // rounded box with bevel + eye-dependent reflection sheen
     };
 
@@ -1918,6 +2006,15 @@ private:
     float volumeDisplay_ = 1.0f;
     bool volumeMuted_ = false;
     MusicView musicViews_[kMaxVideoSlots + 1];         // + the side panel (kMusicPanelViewSlot)
+    MusicQueueLayout musicQueueLayouts_[kMaxVideoSlots + 1];  // R2: the queue list as last drawn
+    // R3: the queue drag (setMusicDrag) and where the laser puts it (worked out by the hit test).
+    int musicDragSlot_ = -1;
+    int musicDragRow_ = -1;
+    int musicDragGap_ = -1;
+    int musicDragEdge_ = 0;
+    bool musicDragInside_ = false;
+    float musicDragY_ = 0.0f;  // the laser's height on that list (its units)
+    static std::string musicRowCoverThumbKey(const std::string& key) { return "mrc:" + key; }
     MusicViewLayout musicLayouts_[kMaxVideoSlots + 1];
     MusicViewAdaptiveState musicAdaptive_[kMaxVideoSlots + 1];
     // MU1 stage 6: the word-wrapped lyric lines, cached per slot keyed by (serial, width, scale)
@@ -2022,6 +2119,9 @@ private:
         float content[4] = {0.0f, 0.0f, 1.0f, 1.0f};
         float contentAspect = 0.0f;  // its width / height in pixels (0: unknown, the plain cell shape)
         uint64_t lastUse = 0;
+        // R2 row covers ("mrc:" keys): when a music view last drew it. Drawn within kRowCoverDrawnHold: on
+        // view, never evicted (only the rows actually drawn count, not the whole window the App sends).
+        std::chrono::steady_clock::time_point drawnAt{};
         // Filmstrip cells only: each cell owns its upload command buffer, fence and staging buffer, so
         // its thumbnail is submitted and not waited for (the frame thread never stalls on the GPU; a
         // cell still copying is simply retried on a later frame). The card path leaves these empty.
@@ -2038,7 +2138,17 @@ private:
     static constexpr int kSubPicThumbSlot = 13;  // + screen slot: that screen's subtitle picture
     static constexpr int kMiniPlayerThumbSlot = kSubPicThumbSlot + kMaxVideoSlots;
     static constexpr int kMusicPanelCoverSlot = kMiniPlayerThumbSlot + 1;  // the side panel's big cover
-    CardThumbnail cardThumbs_[kMusicPanelCoverSlot + 1];
+    static constexpr int kMusicScreenCoverSlot = kMusicPanelCoverSlot + 1;  // + screen: a music screen's cover
+    CardThumbnail cardThumbs_[kMusicScreenCoverSlot + kMaxVideoSlots];
+    int musicCoverThumbSlot(int viewSlot) const {
+        if (viewSlot == kMusicPanelViewSlot) return kMusicPanelCoverSlot;
+        return viewSlot >= 0 && viewSlot < kMaxVideoSlots ? kMusicScreenCoverSlot + viewSlot : -1;
+    }
+    // Each big cover's size (for the square crop) and its mean colour (the glow behind it).
+    int musicCoverW_[kMaxVideoSlots + 1] = {};
+    int musicCoverH_[kMaxVideoSlots + 1] = {};
+    float musicCoverTint_[kMaxVideoSlots + 1][3] = {};
+    float musicScreenPointerX_ = 0.0f;
     struct SubPicture {
         uint64_t id = 0;  // 0 = none
         int canvasW = 0, canvasH = 0, x = 0, y = 0, w = 0, h = 0;

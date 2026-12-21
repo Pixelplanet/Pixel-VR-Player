@@ -261,6 +261,12 @@ public:
     // was last updated, copies them into `out`, updates `seen`, and returns true.
     // Empty when the track has none (MU1 stage 6).
     bool takeLyrics(uint64_t& seen, LyricsData& out);
+    // The open audio track's cover as RGBA (its own shape, the longer side at most kCoverPictureMax px; the
+    // same picture the "now playing" card is composed from: embedded art or the folder's cover file). Frame
+    // thread: when it changed since `seen`, copies it into `rgba` / `width` / `height` (empty: no cover),
+    // updates `seen` and returns true (R5: the music views draw the cover as their own image).
+    static constexpr int kCoverPictureMax = 640;
+    bool takeCoverPicture(uint64_t& seen, std::vector<uint8_t>& rgba, int& width, int& height);
 
     // Seeking (thread-safe; applied on the decode thread). Seeks are frame
     // accurate: the decoder runs from the keyframe before the target and drops

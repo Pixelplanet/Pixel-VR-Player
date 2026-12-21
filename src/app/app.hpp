@@ -6,6 +6,8 @@
 
 #ifdef PIXELVR_HAVE_MEDIA
 #include "app/clip_engine.hpp"
+#include "app/music_row_covers.hpp"
+#include "media/lyrics_online.hpp"
 #include "media/media_engine.hpp"
 #ifdef PIXELVR_ENABLE_DEPTH3D
 #include "media/depth3d.hpp"
@@ -583,6 +585,9 @@ private:
     // tracks. True when added.
     bool addTracksToMusicQueue(int slot, const std::vector<std::string>& tracks, bool playNext, bool folder);
     bool handleMusicPanelClick(int hitId, const XrInputState& in);
+    // R5: a click on a maximized music screen's own controls (top bar, Now Playing, the timelines, Up next,
+    // Current line). False: not one of them (the queue list goes through the music view's click handling).
+    bool handleMusicScreenClick(int slot, int hitId);
     void cycleAudioTrack();         // the dock's Audio button
     void openFormatMenu();          // the dock's Format button (page 5)
     // The dock's Audio button: a list of the file's audio tracks (and video tracks when it has
@@ -764,7 +769,8 @@ private:
 #ifdef PIXELVR_HAVE_MEDIA
         MusicQueue queue;    // audio files: single track or Play Folder queue
 #endif
-        MusicQueueScrollState musicScroll;
+        MusicQueueScrollState musicScroll;  // (R2: `first` is the queue list's top item)
+        bool musicPlayedFolded = true;      // R2: the played rows fold into one bar (decision 4; not saved)
         bool musicScreen = false;         // keeps music view and cover frame across queued track opens
         bool musicNetworkPaused = false;  // paused on a share network/login error instead of skipping
         bool musicHeldPaused = false;     // cached paused state while the next track opens
@@ -790,6 +796,12 @@ private:
         uint64_t musicLyricsSerial = 0;   // last engine lyrics serial taken
         std::vector<std::string> musicLyricLines;  // plain lyrics pre-split into lines
         bool musicLyricsTab = false;      // the queue panel shows the Lyrics tab
+        // R5: the tab a maximized music screen shows (MusicPanelTab; musicLyricsTab follows it) and its
+        // big cover (the engine's picture, kept to upload again after the view moved slot).
+        int musicTab = 1;
+        uint64_t musicCoverSerial = 0;
+        std::vector<uint8_t> musicCoverRgba;
+        int musicCoverW = 0, musicCoverH = 0;
         // Manual lyric scroll in lines. Plain: the top line. Synced: the offset from the
         // sounding line to the line held at the panel centre (negative = earlier lines;
         // stick up scrolls back, as in the queue and the plain tab).
@@ -807,6 +819,22 @@ private:
         int musicLyricKeyFirst = -1;
         int musicLyricKeyFocus = -1;
         int musicLyricKeyActive = -2;
+        // Online lyrics (LRCLIB, owner request 2026-12-21) for the track the engine holds when it has
+        // none of its own: the track it is for (its path; a change cancels the lookup), the state shown
+        // (MusicView::lyricsOnline: 0 not allowed, 1 offer, 2 searching, 3 none, 4 instrumental, 5 failed,
+        // 6 found), whether the running lookup was the user's (Search online) and when the track was first
+        // seen (an automatic lookup waits a few seconds: a late .lrc on a share comes first, and skipping
+        // through tracks sends nothing). musicLyricsFromOnline: sc.musicLyrics holds musicOnlineLyrics.
+        std::string musicOnlinePath;
+        int musicOnlineState = 0;
+        bool musicOnlineManual = false;
+        bool musicOnlineCacheChecked = false;
+        bool musicOnlineAutoTried = false;
+        uint64_t musicOnlineToken = 0;
+        std::chrono::steady_clock::time_point musicOnlineSince{};
+        LyricsData musicOnlineLyrics;
+        bool musicLyricsFromOnline = false;
+        uint64_t musicLyricsOnlineGen = 0;  // bumped when online lyrics are put in (the lyric view key)
 #endif
         // "Play Folder" on music: carried from loadMedia into finishLoadMedia once open() finishes.
         bool openMusicFolder = false;
@@ -923,6 +951,10 @@ private:
     int musicPanelTab_ = 0;  // MusicPanelTab
     bool musicPanelSeeking_ = false;   // trigger held on its progress bar (seeks on release)
     float musicPanelSeekFrac_ = 0.0f;
+    bool musicPanelSeekLyrics_ = false;  // ... on the Lyrics tab's footer bar
+    // R5: a timeline drag on a maximized music screen (-1: none; seeks on release).
+    int musicScreenSeekSlot_ = -1;
+    float musicScreenSeekFrac_ = 0.0f;
     bool musicPanelVolumeDrag_ = false;  // trigger held on its volume bar
     // The dock strip's seek bar (background music): trigger held on it, the seek lands on release.
     bool stripSeeking_ = false;
@@ -942,8 +974,6 @@ private:
     bool backgroundFirstOpen_ = false;
     uint64_t backgroundQueueCheckedGen_ = 0;  // the queue's editRevision last checked for private tracks
     // Its big cover (MediaEngine::takeCoverRgba of the background engine).
-    uint64_t musicPanelCoverSerial_ = 0;
-    std::string musicPanelCoverPath_;
     int selectedScreen_ = 0;
     ScreenState& cur() { return screens_[selectedScreen_]; }
     // The screen state the dock's transport acts on: the background music's in a music-only dock, else
@@ -1335,6 +1365,25 @@ private:
 #endif
     void updateMusicView(int slot);
     float musicScrollAccum_ = 0.0f;
+    MusicRowCovers musicRowCovers_;  // R2: the queue rows' cover thumbnails (worker; shares paced)
+    // R2: the renderer had no thumbnail slot free for a row cover: no copy / upload is tried before this.
+    std::chrono::steady_clock::time_point musicRowCoverRefusedUntil_{};
+    // Online lyrics (LRCLIB): one worker for every music view (a channel per view slot), opt-in.
+    OnlineLyrics onlineLyrics_{defaultOnlineLyricsCacheDir()};
+    uint64_t onlineLyricsTokens_ = 0;
+    void updateOnlineLyrics(int slot, const std::string& path, const std::string& artist, const std::string& title,
+                            const std::string& album, double duration, bool engineHolds);
+    void searchLyricsOnline(int slot);  // the empty Lyrics tab's "Search online" button
+    // A music ScreenState moved between slots `a` and `b` (Minimize / Maximize swap them): the lookups ran on
+    // the old slots' channels, so they are cancelled and a lookup that was running is asked again.
+    void onlineLyricsSlotsSwapped(int a, int b);
+    // R3: a queue row lifted by the laser (drag and drop): the view's slot (a screen or the panel's),
+    // the row, its track (a queue change under the drag ends it) and the edge scroll's pace.
+    int musicDragSlot_ = -1;
+    int musicDragRow_ = -1;
+    std::string musicDragPath_;
+    std::chrono::steady_clock::time_point musicDragNextScroll_{};
+    void endMusicDrag();
     void switchTracks(bool byLanguage);  // reload current media at its position
     // Preferred subtitles (Settings > Audio & Video Tracks): the track the setting picks for what is open
     // on `slot` (-1: none), and the note shown on the screen when it switched one on.

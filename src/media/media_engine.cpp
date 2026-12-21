@@ -866,7 +866,14 @@ int RemoteFolderLister::listings() const { return impl_->listings; }
 
 // MU1 stage 6: composes the 1280x720 NV12 "now playing" card from an RGBA cover (defined below,
 // near buildAudioCard; declared here for the late-extras worker).
-static bool composeCardFrame(const std::vector<uint8_t>& cover, int cw, int ch, VideoFrame& card);
+// R5: the cover picture the card was composed from (MediaEngine::takeCoverPicture), at most
+// MediaEngine::kCoverPictureMax px on its longer side; empty: none.
+struct CoverPic {
+    std::vector<uint8_t> rgba;
+    int w = 0, h = 0;
+};
+static bool composeCardFrame(const std::vector<uint8_t>& cover, int cw, int ch, VideoFrame& card,
+                             CoverPic* pic = nullptr);
 
 namespace {
 
@@ -1092,6 +1099,7 @@ struct AudioSource {
     double formatStart = 0.0;
     AudioTags tags;
     VideoFrame card;
+    CoverPic cover;  // R5: the picture the card was composed from
     std::string codecName;
     // MU1 stage 6: the format line, the lyrics, and whether the card already carries a cover.
     std::string audioFormatLine;
@@ -1170,6 +1178,7 @@ struct AudioExtras {
     bool coverReady = false;
     uint64_t coverGeneration = 0;
     VideoFrame card;
+    CoverPic cover;
     bool lyricsReady = false;
     uint64_t lyricsGeneration = 0;
     LyricsData lyrics;
@@ -1239,10 +1248,12 @@ struct LateExtrasWorker {
                 int w = 0, h = 0;
                 if (decodeImageFile(coverPath, rgba, w, h, cancelled) && !rgba.empty() && !stale()) {
                     VideoFrame card;
-                    if (composeCardFrame(rgba, w, h, card)) {
+                    CoverPic pic;
+                    if (composeCardFrame(rgba, w, h, card, &pic)) {
                         std::lock_guard<std::mutex> lk(x->mutex);
                         if (!x->stop && x->generation == job.generation) {
                             x->card = std::move(card);
+                            x->cover = std::move(pic);
                             x->coverGeneration = job.generation;
                             x->coverReady = true;
                         }
@@ -1686,6 +1697,13 @@ struct MediaEngine::Impl {
     std::atomic<float> volume{1.0f};
     VideoFrame card;
     bool cardPending = false;  // guarded by mutex
+    // R5: the cover picture of the open audio track and its serial (mutex; takeCoverPicture).
+    CoverPic coverPic;
+    uint64_t coverPicSerial = 0;
+    void setCoverPicLocked(CoverPic pic) {
+        coverPic = std::move(pic);
+        ++coverPicSerial;
+    }
     // MU1 stage 6 (now playing): the format line (statusMutex, like codecName), the lyrics and
     // whether the card carries a cover (mutex), and the late share lookups (folder cover, sidecar
     // .lrc) whose results the frame thread drains from `extras` while the generation matches.
@@ -1743,6 +1761,7 @@ struct MediaEngine::Impl {
         card.serial = ++serial;
         cardPending = true;
         cardHasCover = true;
+        setCoverPicLocked(std::move(extras->cover));
     }
     // Frame thread, impl_->mutex held: takes late lyrics.
     void drainLateLyricsLocked() {
@@ -4149,8 +4168,12 @@ void MediaEngine::abortOpen() {
 
 // Composes the 1280x720 NV12 "now playing" card from an RGBA cover (empty: the placeholder).
 // True when a cover was drawn. (open(), the gapless worker, the late-extras worker.)
-static bool composeCardFrame(const std::vector<uint8_t>& cover, int cw, int ch, VideoFrame& card) {
+static bool composeCardFrame(const std::vector<uint8_t>& cover, int cw, int ch, VideoFrame& card, CoverPic* pic) {
     constexpr int kCardW = 1280, kCardH = 720;
+    if (pic) {
+        *pic = {};
+        scaleCoverPicture(cover, cw, ch, MediaEngine::kCoverPictureMax, pic->rgba, pic->w, pic->h);
+    }
     std::vector<uint8_t> rgba;
     composeAudioCard(cover, cw, ch, kCardW, kCardH, rgba, true);
     card.width = kCardW;
@@ -4179,7 +4202,7 @@ static bool composeCardFrame(const std::vector<uint8_t>& cover, int cw, int ch, 
 // the late-extras worker, which waits for the network to be idle). Never for private / vault paths.
 static bool buildAudioCard(AVFormatContext* format, VideoFrame& card, AudioTags& tags,
                            const std::string& path, bool allowRemoteFallback,
-                           const std::function<bool()>& cancelled = {}) {
+                           const std::function<bool()>& cancelled = {}, CoverPic* pic = nullptr) {
     std::vector<uint8_t> cover;
     int cw = 0, ch = 0;
     bool hasCover = decodeCoverArt(format, cover, cw, ch);
@@ -4199,7 +4222,7 @@ static bool buildAudioCard(AVFormatContext* format, VideoFrame& card, AudioTags&
             }
         }
     }
-    const bool composed = composeCardFrame(cover, cw, ch, card);
+    const bool composed = composeCardFrame(cover, cw, ch, card, pic);
     readAudioTags(format, tags);
     return composed && hasCover;
 }
@@ -4304,7 +4327,7 @@ static void prepareAudioSource(AudioSource& s, const NextTrackOptions& opts) {
         return finish(NS::Declined, "long or of unknown length");
     }
     if (s.abort.load()) return finish(NS::Failed, "cancelled");
-    s.cardHasCover = buildAudioCard(s.format, s.card, s.tags, s.path, /*allowRemoteFallback=*/false);
+    s.cardHasCover = buildAudioCard(s.format, s.card, s.tags, s.path, /*allowRemoteFallback=*/false, {}, &s.cover);
     s.audioFormatLine = formatAudioStreamLine(audioStreamFormatFromCodecpar(as->codecpar));
     s.lyrics = loadTrackLyrics(s.format, s.path, /*remoteAllowed=*/false);
     s.codecName = std::string(dec->name) + " (audio)";
@@ -4643,8 +4666,9 @@ bool MediaEngine::open(const std::string& path, bool startPaused) {
             return im->openAborted.load(std::memory_order_acquire) ||
                    std::chrono::steady_clock::now() > extrasDeadline;
         };
+        CoverPic coverPic;
         const bool hasCover = buildAudioCard(impl_->format, card, impl_->tags, path,
-                                             /*allowRemoteFallback=*/shareNow, extrasCancelled);
+                                             /*allowRemoteFallback=*/shareNow, extrasCancelled, &coverPic);
         impl_->cardHasCover = hasCover;
         // MU1 stage 6: lyrics of the opened track (embedded tags, a sidecar .lrc; on a share see above).
         LyricsData trackLyrics = loadTrackLyrics(impl_->format, path, /*remoteAllowed=*/shareNow, extrasCancelled);
@@ -4662,6 +4686,7 @@ bool MediaEngine::open(const std::string& path, bool startPaused) {
             std::lock_guard<std::mutex> lock(impl_->mutex);
             card.serial = ++impl_->serial;
             impl_->cardPending = true;
+            impl_->setCoverPicLocked(std::move(coverPic));
         }
         impl_->width = kCardW;
         impl_->height = kCardH;
@@ -5141,6 +5166,10 @@ void MediaEngine::close() {
     }
     impl_->cardPending = false;
     impl_->card = {};
+    {
+        std::lock_guard<std::mutex> lock(impl_->mutex);
+        impl_->setCoverPicLocked({});
+    }
     impl_->videoStream = -1;
     impl_->width = impl_->height = 0;
     impl_->pixelAspect = 1.0f;
@@ -5221,6 +5250,7 @@ bool MediaEngine::takeTrackChange(TrackChange& out) {
         impl_->card.serial = ++impl_->serial;
         impl_->cardPending = true;
         impl_->cardHasCover = src->cardHasCover;
+        impl_->setCoverPicLocked(std::move(src->cover));
         impl_->lyrics = std::move(src->lyrics);
         impl_->lyricsSerial.fetch_add(1);
         hasLyrics = impl_->lyrics.available;
@@ -5519,6 +5549,18 @@ bool MediaEngine::takeLyrics(uint64_t& seen, LyricsData& out) {
     if (s == seen) return false;
     seen = s;
     out = impl_->lyrics;
+    return true;
+}
+
+bool MediaEngine::takeCoverPicture(uint64_t& seen, std::vector<uint8_t>& rgba, int& width, int& height) {
+    if (!impl_) return false;
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    impl_->drainLateCoverLocked();
+    if (impl_->coverPicSerial == seen) return false;
+    seen = impl_->coverPicSerial;
+    rgba = impl_->coverPic.rgba;
+    width = impl_->coverPic.w;
+    height = impl_->coverPic.h;
     return true;
 }
 

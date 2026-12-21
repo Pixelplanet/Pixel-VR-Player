@@ -37,6 +37,12 @@ bool probeRemoteAudioTags(const std::string& uri, AudioTags& out,
                           const std::function<bool()>& cancelled = {},
                           bool* interrupted = nullptr);
 
+// The embedded cover of a track (queue row covers, R2): a local file directly, a share URI with small
+// reads like probeRemoteAudioTags (serialized with it; `cancelled` is asked while reading, and
+// `*interrupted` says it stopped it). False when the file has none or could not be read. Worker only.
+bool probeTrackCoverArt(const std::string& path, std::vector<uint8_t>& rgba, int& width, int& height,
+                        const std::function<bool()>& cancelled = {}, bool* interrupted = nullptr);
+
 // True for a stream that is only a still image attached to the file (MP3 /
 // FLAC / M4A cover art), which FFmpeg lists as a video stream.
 bool isAttachedPicture(const AVFormatContext* fmt, int streamIndex);
@@ -81,8 +87,15 @@ bool decodeCoverArt(AVFormatContext* fmt, std::vector<uint8_t>& rgba, int& width
 
 // Renders the card: the cover over a blurred, darkened copy of itself, or a
 // music-note placeholder when `cover` is empty. RGBA, w x h. `musicLayout`
-// puts the cover where the music view expects it (else centred: thumbnails).
+// (a music screen's backdrop, R5): only the blurred, darkened cover (or a plain
+// dark gradient without a note): the music view draws the cover itself, as its
+// own image (MediaEngine::takeCoverPicture). Else centred: thumbnails.
 void composeAudioCard(const std::vector<uint8_t>& cover, int coverW, int coverH, int w, int h,
                       std::vector<uint8_t>& out, bool musicLayout = false);
+
+// The cover scaled down (never up) so its longer side is at most maxSide px, its own shape kept. False
+// (and `out` empty) when `cover` is empty.
+bool scaleCoverPicture(const std::vector<uint8_t>& cover, int coverW, int coverH, int maxSide,
+                       std::vector<uint8_t>& out, int& w, int& h);
 
 }  // namespace pixelvr

@@ -191,8 +191,12 @@ struct RemoteTagRead {
 };
 }  // namespace
 
-bool probeRemoteAudioTags(const std::string& uri, AudioTags& out, const std::function<bool()>& cancelled,
-                          bool* interrupted) {
+namespace {
+// Opens a share URI with small reads (serialized with every other remote probe) and hands the opened
+// format context to `use`; false when it could not be opened or `use` said no. `*interrupted`: the caller's
+// `cancelled` stopped it (worth trying again later), not a failure of the file.
+bool withRemoteFormat(const std::string& uri, const std::function<bool()>& cancelled, bool* interrupted,
+                      const std::function<bool(AVFormatContext*, RemoteTagRead&)>& use) {
     if (interrupted) *interrupted = false;
     if (!isRemotePath(uri)) return false;
 
@@ -243,15 +247,41 @@ bool probeRemoteAudioTags(const std::string& uri, AudioTags& out, const std::fun
         if (interrupted) *interrupted = reader.abortedByCaller;
         return false;
     }
-    if (fmt->duration <= 0) avformat_find_stream_info(fmt, nullptr);
-    const bool haveAudio = av_find_best_stream(fmt, AVMEDIA_TYPE_AUDIO, -1, -1, nullptr, 0) >= 0;
-    const bool ok = haveAudio && !reader.checkCancelled();
-    if (ok) readAudioTags(fmt, out);
+    const bool ok = use(fmt, reader);
     avformat_close_input(&fmt);
     av_freep(&avio->buffer);
     avio_context_free(&avio);
     if (!ok && interrupted) *interrupted = reader.abortedByCaller;
     return ok;
+}
+}  // namespace
+
+bool probeRemoteAudioTags(const std::string& uri, AudioTags& out, const std::function<bool()>& cancelled,
+                          bool* interrupted) {
+    return withRemoteFormat(uri, cancelled, interrupted, [&out](AVFormatContext* fmt, RemoteTagRead& reader) {
+        if (fmt->duration <= 0) avformat_find_stream_info(fmt, nullptr);
+        const bool haveAudio = av_find_best_stream(fmt, AVMEDIA_TYPE_AUDIO, -1, -1, nullptr, 0) >= 0;
+        const bool ok = haveAudio && !reader.checkCancelled();
+        if (ok) readAudioTags(fmt, out);
+        return ok;
+    });
+}
+
+bool probeTrackCoverArt(const std::string& path, std::vector<uint8_t>& rgba, int& width, int& height,
+                        const std::function<bool()>& cancelled, bool* interrupted) {
+    if (interrupted) *interrupted = false;
+    if (path.empty()) return false;
+    if (path[0] == '/') {
+        AVFormatContext* fmt = nullptr;
+        if (avformat_open_input(&fmt, path.c_str(), nullptr, nullptr) < 0 || !fmt) return false;
+        const bool ok = decodeCoverArt(fmt, rgba, width, height);
+        avformat_close_input(&fmt);
+        return ok;
+    }
+    // (The attached picture is read with the header: no stream info, no audio packets.)
+    return withRemoteFormat(path, cancelled, interrupted, [&](AVFormatContext* fmt, RemoteTagRead& reader) {
+        return !reader.checkCancelled() && decodeCoverArt(fmt, rgba, width, height);
+    });
 }
 
 namespace {
@@ -506,6 +536,7 @@ void composeAudioCard(const std::vector<uint8_t>& cover, int coverW, int coverH,
                 for (int c = 0; c < 3; ++c) out[i + c] = static_cast<uint8_t>(bg[i + c] * 0.42f);
             }
         }
+        if (musicLayout) return;  // (R5: the music view draws the cover as its own image)
         // Foreground: the cover itself, as large as fits its box.
         const float fit = std::min(boxH / coverH, boxW / coverW);
         const int fw = std::max(1, static_cast<int>(coverW * fit));
@@ -532,7 +563,7 @@ void composeAudioCard(const std::vector<uint8_t>& cover, int coverW, int coverH,
         }
         return;
     }
-    // No cover: a dark gradient with a large beamed music note.
+    // No cover: a dark gradient with a large beamed music note (a music screen: the gradient only).
     const float u = std::min(boxW, boxH) / 80.0f;  // drawing unit
     const float cx = boxCx, cy = boxCy;
     for (int y = 0; y < h; ++y) {
@@ -548,7 +579,7 @@ void composeAudioCard(const std::vector<uint8_t>& cover, int coverW, int coverH,
             const float beamY = -23 * u + (px + 5.5f * u) * (-6.0f / 26.0f);
             const float beam = std::max(std::abs(py - beamY) - 3.2f * u, std::abs(px - 7.5f * u) - 14.6f * u);
             d = std::min({d, stem1, stem2, beam});
-            const float a = 1.0f - smooth(-0.8f, 0.8f, d);
+            const float a = musicLayout ? 0.0f : 1.0f - smooth(-0.8f, 0.8f, d);
             r += (225 - r) * a;
             g += (230 - g) * a;
             b += (245 - b) * a;
@@ -559,6 +590,29 @@ void composeAudioCard(const std::vector<uint8_t>& cover, int coverW, int coverH,
             p[3] = 255;
         }
     }
+}
+
+bool scaleCoverPicture(const std::vector<uint8_t>& cover, int coverW, int coverH, int maxSide,
+                       std::vector<uint8_t>& out, int& w, int& h) {
+    out.clear();
+    w = h = 0;
+    if (cover.empty() || coverW <= 0 || coverH <= 0 || maxSide <= 0 ||
+        cover.size() < static_cast<size_t>(coverW) * coverH * 4) {
+        return false;
+    }
+    const float k = std::min(1.0f, static_cast<float>(maxSide) / static_cast<float>(std::max(coverW, coverH)));
+    w = std::max(1, static_cast<int>(std::lround(coverW * k)));
+    h = std::max(1, static_cast<int>(std::lround(coverH * k)));
+    if (w == coverW && h == coverH) {
+        out.assign(cover.begin(), cover.begin() + static_cast<std::ptrdiff_t>(static_cast<size_t>(w) * h * 4));
+        return true;
+    }
+    if (!scaleRgba(cover, coverW, coverH, w, h, out)) {
+        out.clear();
+        w = h = 0;
+        return false;
+    }
+    return true;
 }
 
 }  // namespace pixelvr

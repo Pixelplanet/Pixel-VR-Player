@@ -568,6 +568,12 @@ void SettingsMenu::refresh() {
                                     "A full subtitle track in the Subtitle Language."};
         rows_.push_back({"Subtitle Language", kSubtitleLanguages[subLangIdx_ % kSubtitleLanguageCount].name,
                          Action::EnterSubLangList});
+        // Online lyrics (owner request 2026-12-21): opt-in, nothing is sent while it is off.
+        toggle("Look Up Lyrics Online", lyricsOnline_, Action::ToggleLyricsOnline);
+        rows_.back().note = "On: a track without lyrics of its own (in the file or a .lrc next to it) is looked up "
+                            "on lrclib.net automatically, which sends its artist, title, album and length there. "
+                            "Never for vault or private files. Off: nothing is sent unless you press Search "
+                            "online in an empty Lyrics tab.";
         toggle("Pause When Headset Is Removed", pauseOnRemoval_, Action::TogglePauseOnRemoval);
         toggle("Pause Livestreams Too", pauseLivestreams_, Action::TogglePauseLivestreams, pauseOnRemoval_);
         offBecause("Needs Pause When Headset Is Removed");
@@ -1673,6 +1679,11 @@ SettingsMenu::Action SettingsMenu::activate() {
             saveConfig();
             refresh();
             break;
+        case Action::ToggleLyricsOnline:
+            lyricsOnline_ = !lyricsOnline_;
+            saveConfig();
+            refresh();
+            break;
         case Action::TogglePauseLivestreams:
             pauseLivestreams_ = !pauseLivestreams_;
             saveConfig();
@@ -2506,6 +2517,7 @@ void SettingsMenu::loadConfig() {
             else if (key == "keyboard_layout") keyboardLayout_ = std::clamp(std::stoi(val), 0, 4);
             else if (key == "pause_livestreams") pauseLivestreams_ = (val == "1" || val == "true");
             else if (key == "soften_highlights") softHighlights_ = (val == "1");
+            else if (key == "lyrics_online") lyricsOnline_ = (val == "1");
             else if (key == "private_browsing") privateBrowsing_ = (val == "1" || val == "true");
             else if (key == "vault_force_incognito") vaultForceIncognito_ = (val == "1" || val == "true");
             else if (key == "screen_numbers") screenNumbers_ = (val == "1");
@@ -2611,6 +2623,7 @@ void SettingsMenu::saveConfig() const {
             file << "keyboard_layout=" << keyboardLayout_ << "\n";
             file << "pause_livestreams=" << (pauseLivestreams_ ? 1 : 0) << "\n";
             file << "soften_highlights=" << (softHighlights_ ? 1 : 0) << "\n";
+            file << "lyrics_online=" << (lyricsOnline_ ? 1 : 0) << "\n";
             file << "private_browsing=" << (privateBrowsing_ ? 1 : 0) << "\n";
             file << "vault_force_incognito=" << (vaultForceIncognito_ ? 1 : 0) << "\n";
             file << "screen_numbers=" << (screenNumbers_ ? 1 : 0) << "\n";

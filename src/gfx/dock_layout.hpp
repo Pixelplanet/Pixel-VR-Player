@@ -19,7 +19,26 @@ namespace pixelvr::dock {
 
 // ---- The dock ----
 constexpr float kBarY = -0.95f;
-constexpr float kDockHalfW = 0.92f;
+// 1.60 m (was 1.84 m before 2026-12-21, docs/concepts/DOCK_WIDTH_PROPOSAL.md): the dead bands beside the
+// flank pills are gone, so the side panel (placed from this edge) sits 12 cm (3 degrees) closer.
+constexpr float kDockHalfW = 0.80f;
+// The flank pills (Main Menu / Loop / Volume left, Format / Audio / Screen right): one width both sides,
+// 6.9 cm from the transport cluster and 7.5 cm from the dock's edge.
+constexpr float kFlankPillCx = 0.55f;
+constexpr float kFlankPillHw = 0.175f;
+// The timeline track (the top row): +-kTimelineHalfW; its laser band reaches a little past each end; the
+// clickable total / remaining time right of it ends at kTimelineTimeHitR (the groove's inner edge).
+constexpr float kTimelineHalfW = 0.46f;
+constexpr float kTimelineHitHalfW = 0.48f;
+constexpr float kTimelineTimeGap = 0.026f;      // track end -> the time readouts
+constexpr float kTimelineTimeMaxW = 0.25f;      // the readouts' room (they shrink to fit, never cut)
+constexpr float kTimelineTimeHitR = 0.73f;
+constexpr float kTimelineTimeTipCx = 0.60f;     // the "Show time left" tooltip's anchor
+// Where along the timeline panel x `hx` is (0..1, clamped).
+constexpr float timelineFrac(float hx) {
+    const float f = (hx + kTimelineHalfW) / (2.0f * kTimelineHalfW);
+    return f < 0.0f ? 0.0f : (f > 1.0f ? 1.0f : f);
+}
 constexpr float kDockHalfH = 0.23f;
 // The multi-screen row extends the dock downward by this much when shown.
 constexpr float kDockScreenRowExtra = 0.100f;
@@ -32,8 +51,10 @@ constexpr float kScreenRowBelowBar = 0.250f;
 constexpr float kScreenRowButtonHalf = 0.046f;
 
 // ---- The filmstrip (mirrors VulkanRenderer::kFilmstrip*, static_asserted there) ----
-constexpr float kFilmstripCellH = 0.104f;
-constexpr float kFilmstripHalfW = 0.5f * (9 * 0.196f - (0.196f - 0.184f));  // half of kFilmstripStripW
+constexpr float kFilmstripPitch = 0.160f;
+constexpr float kFilmstripCellW = 0.150f;
+constexpr float kFilmstripCellH = 0.084f;
+constexpr float kFilmstripHalfW = 0.5f * (9 * kFilmstripPitch - (kFilmstripPitch - kFilmstripCellW));  // half of kFilmstripStripW
 constexpr float kFilmstripReturnR = 0.030f;    // "back to the current one": a round button
 constexpr float kFilmstripReturnGap = 0.014f;  // (right of the strip)
 
@@ -51,25 +72,25 @@ constexpr float kMusicStripH = 0.100f;
 // Its top edge, under kBarY, without the multi-screen row (with it: kDockScreenRowExtra lower).
 constexpr float kMusicStripTopBelowBar = kDockHalfH;
 // Arrow tab on the dock's right edge (toggles the side panel; until stage S2 it maximizes the music).
-constexpr float kMusicStripArrowX = 0.922f;
+constexpr float kMusicStripArrowX = 0.802f;
 constexpr float kMusicStripArrowHw = 0.027f;
 constexpr float kMusicStripArrowHh = 0.045f;
 constexpr float kMusicStripArrowHitHw = 0.037f;
 constexpr float kMusicStripArrowHitHh = 0.050f;
 // Cover, title / artist.
-constexpr float kMusicStripCoverX = -0.845f;
+constexpr float kMusicStripCoverX = -0.725f;
 constexpr float kMusicStripCoverHalf = 0.034f;
-constexpr float kMusicStripTextL = -0.795f;
-constexpr float kMusicStripTextR = -0.330f;
+constexpr float kMusicStripTextL = -0.675f;
+constexpr float kMusicStripTextR = -0.270f;
 constexpr float kMusicStripTitleDy = 0.018f;   // title centre above the strip's centre
 constexpr float kMusicStripArtistDy = -0.020f;  // artist centre
 // The cover + title zone is a second (bigger) target for the arrow's action.
-constexpr float kMusicStripInfoL = -0.880f;
+constexpr float kMusicStripInfoL = -0.760f;
 // The seek bar (a timeline like the dock's: click to seek, drag and the seek lands on release) and the
 // time "1:48 / 4:12" right of it.
-constexpr float kMusicStripTrackL = -0.300f;
-constexpr float kMusicStripTrackRTransport = 0.180f;  // with |< || >| (a screen is open)
-constexpr float kMusicStripTrackRAlone = 0.420f;      // music only
+constexpr float kMusicStripTrackL = -0.240f;
+constexpr float kMusicStripTrackRTransport = 0.100f;  // with |< || >| (a screen is open)
+constexpr float kMusicStripTrackRAlone = 0.360f;      // music only
 constexpr float kMusicStripTrackHh = 0.004f;
 constexpr float kMusicStripTrackHoverHh = 0.007f;  // drawn thicker under the laser / while dragged
 constexpr float kMusicStripKnobR = 0.014f;         // the knob at the play position (hover / drag)
@@ -79,9 +100,9 @@ constexpr float kVrMinTargetH = 0.060f;
 constexpr float kMusicStripSeekPadX = 0.010f;
 constexpr float kMusicStripSeekHitHh = 0.040f;
 constexpr float kMusicStripTimeGap = 0.020f;
-constexpr float kMusicStripTimeMaxW = 0.200f;
+constexpr float kMusicStripTimeMaxW = 0.170f;
 // |< || >| (only while a screen is open: then the dock belongs to that screen).
-constexpr float kMusicStripBtnX[3] = {0.480f, 0.590f, 0.700f};
+constexpr float kMusicStripBtnX[3] = {0.400f, 0.505f, 0.610f};
 constexpr float kMusicStripBtnR = 0.034f;
 constexpr float kMusicStripBtnHitR = 0.040f;
 // The divider on the strip's top edge.
@@ -216,5 +237,18 @@ static_assert(kMusicStripArrowX + kMusicStripArrowHw < kDockHalfW + kMusicPanelG
               "the arrow tab reaches the side panel");
 static_assert(kFilmstripHalfW + kFilmstripReturnGap + 2.0f * kFilmstripReturnR < kDockHalfW + kMusicPanelGap - kMusicPanelMargin,
               "the filmstrip's return button reaches the side panel");
+
+// ---- The narrow dock's rows (DOCK_WIDTH_PROPOSAL.md) ----
+// The flank pills stay inside the dock with a margin, clear of the transport cluster (+-0.306) and its
+// well (+-0.34).
+static_assert(kFlankPillCx + kFlankPillHw <= kDockHalfW - 0.07f, "the flank pills reach the dock's edge");
+static_assert(kFlankPillCx - kFlankPillHw >= 0.34f + 0.03f, "the flank pills reach the transport well");
+// The frame-step plate stays between the flank pills' inner edges.
+static_assert(frame_step_plate::kMaxHalfW < kFlankPillCx - kFlankPillHw, "the frame-step plate overlaps the flank pills");
+// The timeline's target, the time readouts and their target stay inside the groove (kDockHalfW - 0.045).
+static_assert(kTimelineHitHalfW < kTimelineHalfW + kTimelineTimeGap, "the timeline's target takes the time readout");
+static_assert(kTimelineHalfW + kTimelineTimeGap + kTimelineTimeMaxW <= kDockHalfW - 0.045f + 1e-4f,
+              "the time readout runs out of the groove");
+static_assert(kTimelineTimeHitR <= kDockHalfW - 0.045f + 1e-4f, "the time readout's target leaves the groove");
 
 }  // namespace pixelvr::dock

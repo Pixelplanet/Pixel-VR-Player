@@ -365,13 +365,16 @@ void main() {
         float tri = sdTriangle(q, vec2(0.16, 0.40), vec2(0.70, 0.0), vec2(0.16, -0.40)) - 0.04;
         d = min(min(frame, holes), tri);
     } else if (shape == 52) {
-        // Shape 52: a push pin, upright (round-cornered cap, the body, a wide collar, the needle): the
-        // music panel stays while the dock fades. The classic thumbtack, read at a glance.
-        float cap = sdRoundedBox(p - vec2(0.0, 0.62), vec2(0.30, 0.11), 0.06);
-        float body = sdRoundedBox(p - vec2(0.0, 0.33), vec2(0.17, 0.22), 0.03);
-        float collar = sdRoundedBox(p - vec2(0.0, 0.06), vec2(0.44, 0.085), 0.06);
-        float needle = sdSegment(p, vec2(0.0, -0.02), vec2(0.0, -0.84)) - 0.075;
-        d = min(min(cap, body), min(collar, needle));
+        // Shape 52: a push pin (thumbtack), tilted 45 degrees as on a pin board: a domed head at the top
+        // right, a narrower neck, a wide flat flange and a tapering needle to the bottom left. The music
+        // panel stays while the dock fades. Built upright in q (y along the pin) and turned.
+        const float c45 = 0.70710678;
+        vec2 q = vec2(c45 * (p.x - p.y), c45 * (p.x + p.y) + 0.06);
+        float head = sdRoundedBox(q - vec2(0.0, 0.56), vec2(0.30, 0.16), 0.13);
+        float neck = sdRoundedBox(q - vec2(0.0, 0.30), vec2(0.15, 0.14), 0.02);
+        float flange = sdRoundedBox(q - vec2(0.0, 0.10), vec2(0.38, 0.065), 0.06);
+        float needle = sdTriangle(q, vec2(-0.075, 0.06), vec2(0.075, 0.06), vec2(0.0, -0.86)) - 0.012;
+        d = min(min(head, neck), min(flange, needle));
     } else if (shape == 53 || shape == 54) {
         // Shapes 53 / 54: maximize / minimize (the "full screen" corners pointing out, and in): the music
         // panel's "show on a screen" and the music screen's "back to the panel".
@@ -385,6 +388,38 @@ void main() {
             c2 = sdSegment(q, vec2(0.24, 0.24), vec2(0.66, 0.24));
         }
         d = min(c1, c2) - kStroke * 1.15;
+    } else if (shape == 55) {
+        // Shape 55: a drag grip (queue rows): two columns of three dots.
+        vec2 q = vec2(abs(p.x) - 0.22, p.y);
+        q.y = q.y - clamp(floor(q.y / 0.42 + 0.5), -1.0, 1.0) * 0.42;
+        d = length(q) - 0.12;
+    } else if (shape == 56) {
+        // Shape 56: Save (a floppy disk): the outlined body with a cut corner, the shutter at the top and
+        // the label at the bottom.
+        float body = abs(sdRoundedBox(p, vec2(0.52, 0.52), 0.08)) - kStroke;
+        float corner = dot(p - vec2(0.52, 0.52), normalize(vec2(1.0, 1.0))) + 0.17;
+        body = max(body, corner);
+        float cut = abs(dot(p - vec2(0.52, 0.52), normalize(vec2(1.0, 1.0))) + 0.17) - kStroke;
+        cut = max(cut, sdRoundedBox(p, vec2(0.52 + kStroke), 0.0));
+        float shutter = sdRoundedBox(p - vec2(-0.04, 0.36), vec2(0.24, 0.12), 0.03);
+        float label = abs(sdRoundedBox(p - vec2(0.0, -0.26), vec2(0.30, 0.16), 0.04)) - kStroke * 0.8;
+        d = min(min(body, cut), min(shutter, label));
+    } else if (shape == 57) {
+        // Shape 57: add to the queue (three lines of a list, a plus at the bottom right).
+        float l1 = sdSegment(p, vec2(-0.55, 0.42), vec2(0.40, 0.42)) - kStroke;
+        float l2 = sdSegment(p, vec2(-0.55, 0.08), vec2(0.40, 0.08)) - kStroke;
+        float l3 = sdSegment(p, vec2(-0.55, -0.26), vec2(-0.05, -0.26)) - kStroke;
+        float ph = sdSegment(p, vec2(0.12, -0.32), vec2(0.62, -0.32)) - kStroke;
+        float pv = sdSegment(p, vec2(0.37, -0.07), vec2(0.37, -0.57)) - kStroke;
+        d = min(min(min(l1, l2), l3), min(ph, pv));
+    } else if (shape == 58) {
+        // Shape 58: a beamed pair of music notes (a queue row / cover without a picture).
+        float h1 = length((p - vec2(-0.30, -0.38)) * vec2(1.0, 1.35)) - 0.21;
+        float h2 = length((p - vec2(0.34, -0.26)) * vec2(1.0, 1.35)) - 0.21;
+        float s1 = sdRoundedBox(p - vec2(-0.12, 0.04), vec2(0.05, 0.42), 0.02);
+        float s2 = sdRoundedBox(p - vec2(0.52, 0.16), vec2(0.05, 0.42), 0.02);
+        float beam = sdSegment(p, vec2(-0.12, 0.42), vec2(0.52, 0.54)) - 0.09;
+        d = min(min(min(h1, h2), min(s1, s2)), beam);
     } else if (shape == 42) {
         // Shape 42: Update available (an arrow pointing up)
         float shaft = sdRoundedBox(p - vec2(0.0, -0.16), vec2(0.10, 0.40), 0.05);

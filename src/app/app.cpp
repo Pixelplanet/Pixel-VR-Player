@@ -789,6 +789,7 @@ void App::loadMedia(const std::string& path, int slot, bool fromQueue) {
         sc.musicPauseMessage.clear();
         sc.musicHeldPaused = false;
         sc.musicScroll = {};
+        sc.musicPlayedFolded = true;
         sc.musicTags = {};
     }
     if (!fromQueue) {
@@ -1475,6 +1476,7 @@ void App::finishLoadMedia(int slot, const std::string& playlistError) {
         sc.musicTags = tags;
         sc.musicFormatLine = sc.engine.audioFormatLine();  // MU1 stage 6
         sc.musicLyricsScroll = 0;
+        if (!fromQueue) sc.musicTab = std::clamp(settings_.musicPanelTab(), 0, 2);  // R5: the saved tab
         // playQueueTrack selects a row before starting its open. Queue edits keep that
         // row current even when its index changes or other rows have the same path.
         const int existing = fromQueue ? sc.queue.current() : -1;
@@ -1487,10 +1489,12 @@ void App::finishLoadMedia(int slot, const std::string& playlistError) {
             sc.queue.setRepeat(musicRepeatFromInt(settings_.musicRepeat()));
             sc.queue.setShuffle(settings_.musicShuffle());
             sc.queue.set(qPlan.tracks, qPlan.current, &tags);
+            sc.musicPlayedFolded = true;  // (decision 4: a new queue starts with its played rows folded)
         } else {
             sc.queue.setRepeat(musicRepeatFromInt(settings_.musicRepeat()));
             sc.queue.setShuffle(settings_.musicShuffle());
             buildMusicQueue(slot, path, &tags);
+            sc.musicPlayedFolded = true;
         }
         sc.musicScroll.revealPending = true;
         updateMusicView(slot);
@@ -1500,12 +1504,18 @@ void App::finishLoadMedia(int slot, const std::string& playlistError) {
         sc.musicNetworkPaused = false;
         sc.musicHeldPaused = false;
         sc.musicScroll = {};
+        sc.musicPlayedFolded = true;
         sc.musicTags = {};
         sc.musicFormatLine.clear();  // MU1 stage 6
         sc.musicLyrics = {};
         sc.musicLyricsSerial = 0;
         sc.musicLyricLines.clear();
         sc.musicLyricsScroll = 0;
+        // Online lyrics: forgotten with the music (the next update cancels a running lookup).
+        sc.musicOnlinePath.clear();
+        sc.musicOnlineState = 0;
+        sc.musicOnlineLyrics = {};
+        sc.musicLyricsFromOnline = false;
         if (!sc.queue.empty()) sc.queue.clear();
     }
     // The loaded screen becomes the selected one (publishes its track lists and
@@ -2993,8 +3003,10 @@ bool App::minimizeMusic() {
 #ifdef PIXELVR_HAVE_MEDIA
     const int oldSlot = selectedScreen_;
     if (!canMinimizeMusic(oldSlot)) return false;
-    // C -> B: the side panel pops out (D1), with the saved tab and pin.
-    musicPanelTab_ = std::clamp(settings_.musicPanelTab(), 0, 2);
+    // C -> B: the side panel pops out (D1) on the tab the screen showed (R5: one tab for both), with the
+    // saved pin.
+    musicPanelTab_ = std::clamp(screens_[oldSlot].musicTab, 0, 2);
+    settings_.setMusicPanelTab(musicPanelTab_);
     musicPanelPinned_ = settings_.musicPanelPin();
     applyMusicUiEvent(MusicUiEvent::Minimize);
     {
@@ -3003,6 +3015,7 @@ bool App::minimizeMusic() {
         backgroundRestoreSlot_ = oldSlot;
         screenKind_[oldSlot].store(0, std::memory_order_release);
     }
+    onlineLyricsSlotsSwapped(oldSlot, kBackgroundMusicSlot);
     renderer_.setMusicView(oldSlot, {});
     renderer_.setScreenTitle(oldSlot, std::string(), 0.0f);
     renderer_.releaseVideoFrame(oldSlot);
@@ -3048,7 +3061,10 @@ bool App::restoreBackgroundMusic() {
         screenKind_[slot].store(screens_[slot].open ? 1 : 0, std::memory_order_release);
         backgroundRestoreSlot_ = -1;
     }
+    onlineLyricsSlotsSwapped(slot, kBackgroundMusicSlot);
     ScreenState& music = screens_[slot];
+    music.musicTab = std::clamp(musicPanelTab_, 0, 2);  // R5: the screen opens on the panel's tab
+    renderer_.clearMusicCover(kBackgroundMusicSlot);
     if (music.open) music.engine.requestAudioCard();
     if (music.musicNetworkPaused) renderer_.setScreenTitle(slot, music.musicPauseMessage, 8.0f, true);
     if (slot > 0 && !renderer_.screenPlacement(slot).active) {
@@ -3328,6 +3344,7 @@ void App::updateMusicPanel() {
         musicPanelVolumeDrag_ = false;
         stripSeeking_ = false;
         renderer_.setMusicView(VulkanRenderer::kMusicPanelViewSlot, {});
+        renderer_.clearMusicCover(VulkanRenderer::kMusicPanelViewSlot);
         renderer_.setMusicPanel(p);
         return;
     }
@@ -3419,12 +3436,19 @@ bool App::handleMusicPanelClick(int hitId, const XrInputState& in) {
         case kMusicHitPanelNext: musicNext(kBackgroundMusicSlot); break;
         case kMusicHitPanelPlay: toggleBackgroundMusicPause(); break;
         case kMusicHitPanelProgress:
-            // Seeks on release (the bar follows the laser while the trigger is held).
+        case kMusicHitLyricsSeek:
+            // Seeks on release (the bar follows the laser while the trigger is held). R4: the Lyrics tab's
+            // footer has its own bar.
             if (bg.open && !bg.opening && !bg.musicNetworkPaused && bg.engine.duration() > 0.0) {
                 musicPanelSeeking_ = true;
-                musicPanelSeekFrac_ = musicPanelProgressAt(pl, renderer_.musicPanelPointerX());
+                musicPanelSeekLyrics_ = hitId == kMusicHitLyricsSeek;
+                musicPanelSeekFrac_ = musicPanelProgressAt(pl, renderer_.musicPanelPointerX(), musicPanelSeekLyrics_);
             }
             break;
+        case kMusicHitLyricsFollow:
+            bg.musicLyricsScroll = 0;  // R4 "Current line": back to the sounding line
+            break;
+        case kMusicHitLyricsOnline: searchLyricsOnline(kBackgroundMusicSlot); break;
         case kMusicHitPanelVolume:
             bg.volume = musicPanelVolumeAt(pl, renderer_.musicPanelPointerX());
             if (bg.volume > 0.0f) bg.muted = false;
@@ -3439,6 +3463,69 @@ bool App::handleMusicPanelClick(int hitId, const XrInputState& in) {
 #else
     (void)hitId;
     (void)in;
+    return false;
+#endif
+}
+
+bool App::handleMusicScreenClick(int slot, int hitId) {
+#ifdef PIXELVR_HAVE_MEDIA
+    if (!isMusicScreen(slot)) return false;
+    ScreenState& sc = screens_[slot];
+    auto setTab = [&](MusicPanelTab tab) {
+        sc.musicTab = static_cast<int>(tab);
+        sc.musicLyricsTab = tab == MusicPanelTab::Lyrics;
+        sc.musicLyricsScroll = 0;
+        if (tab == MusicPanelTab::Queue) sc.musicScroll.revealPending = true;
+        settings_.setMusicPanelTab(sc.musicTab);  // (one saved tab for the panel and the screens)
+    };
+    switch (hitId) {
+        case kMusicHitPanelTabNow: setTab(MusicPanelTab::Now); break;
+        case kMusicHitTabQueue:
+        case kMusicHitUpNext: setTab(MusicPanelTab::Queue); break;
+        case kMusicHitTabLyrics: setTab(MusicPanelTab::Lyrics); break;
+        case kMusicHitTabUnavailable: return true;  // (its tooltip says why; the click does nothing)
+        case kMusicHitLyricsFollow: sc.musicLyricsScroll = 0; break;
+        case kMusicHitLyricsOnline: searchLyricsOnline(slot); break;
+        case kMusicHitPanelRepeat:
+        case kMusicHitPanelShuffle:
+        case kMusicHitPanelPrevious:
+        case kMusicHitPanelNext:
+        case kMusicHitPanelPlay:
+        case kMusicHitPanelProgress:
+            // Owner decision 3 (2026-12-21): the maximized player has its own transport; it acts on this
+            // screen (selected first, as the dock would).
+            if (slot != selectedScreen_) selectScreen(slot);
+            if (hitId == kMusicHitPanelRepeat) {
+                sc.queue.cycleRepeat();
+                settings_.setMusicRepeat(static_cast<int>(sc.queue.repeat()));
+                const MusicDockInfo md = describeMusicDock(true, sc.queue.shuffle(), sc.queue.repeat());
+                renderer_.setScreenTitle(slot, md.repeatLabel, 2.0f);
+            } else if (hitId == kMusicHitPanelShuffle) {
+                const bool on = !sc.queue.shuffle();
+                sc.queue.setShuffle(on);
+                settings_.setMusicShuffle(on);
+                const MusicDockInfo md = describeMusicDock(true, on, sc.queue.repeat());
+                renderer_.setScreenTitle(slot, md.shuffleLabel, 2.0f);
+            } else if (hitId == kMusicHitPanelPrevious) {
+                musicPrevious(slot);
+            } else if (hitId == kMusicHitPanelNext) {
+                musicNext(slot);
+            } else if (hitId == kMusicHitPanelPlay) {
+                curTogglePause();
+            } else if (sc.open && !sc.opening && !sc.musicNetworkPaused && sc.engine.duration() > 0.0) {
+                musicScreenSeekSlot_ = slot;  // seeks on release
+                musicScreenSeekFrac_ = musicScreenProgressAt(renderer_.musicLayout(slot),
+                                                             static_cast<MusicPanelTab>(sc.musicTab),
+                                                             renderer_.musicScreenPointerX());
+            }
+            break;
+        default: return false;
+    }
+    if (isMusicScreen(slot)) updateMusicView(slot);
+    return true;
+#else
+    (void)slot;
+    (void)hitId;
     return false;
 #endif
 }
@@ -4053,6 +4140,171 @@ void App::updateStalls(std::chrono::steady_clock::time_point now) {
 #endif
 }
 
+#ifdef PIXELVR_HAVE_MEDIA
+// Plain lyrics pre-split into lines once (updateMusicView runs every frame); synced ones need none.
+static void splitMusicLyricLines(const LyricsData& d, std::vector<std::string>& lines) {
+    lines.clear();
+    if (!d.available || d.synced) return;
+    const std::string& plain = d.plain;
+    std::size_t pos = 0;
+    while (pos <= plain.size()) {
+        const std::size_t nl = plain.find('\n', pos);
+        lines.push_back(plain.substr(pos, nl == std::string::npos ? std::string::npos : nl - pos));
+        if (nl == std::string::npos) break;
+        pos = nl + 1;
+    }
+}
+
+// Online lyrics (LRCLIB, owner request 2026-12-21; src/media/lyrics_online.hpp). Per music view, for the
+// track its engine holds: nothing for vault / private tracks or a track without a title; lyrics of the
+// track's own always win (they replace online ones the moment they arrive). First a cache-only check (no
+// network: answers from an earlier lookup show at once), then, only with Settings > "Look Up Lyrics
+// Online" on, one lookup a few seconds into the track; else the empty tab's "Search online" button.
+// Nothing here names the track in the log.
+void App::updateOnlineLyrics(int slot, const std::string& path, const std::string& artist, const std::string& title,
+                             const std::string& album, double duration, bool engineHolds) {
+    if (slot < 0 || slot > kBackgroundMusicSlot || !engineHolds) return;
+    ScreenState& sc = screens_[slot];
+    const auto now = std::chrono::steady_clock::now();
+    if (path != sc.musicOnlinePath) {
+        onlineLyrics_.cancel(slot);
+        sc.musicOnlinePath = path;
+        sc.musicOnlineState = 0;
+        sc.musicOnlineManual = false;
+        sc.musicOnlineCacheChecked = false;
+        sc.musicOnlineAutoTried = false;
+        sc.musicOnlineToken = 0;
+        sc.musicOnlineLyrics = {};
+        sc.musicOnlineSince = now;
+        if (sc.musicLyricsFromOnline) {
+            // The last track's online lyrics leave with it.
+            sc.musicLyrics = {};
+            sc.musicLyricLines.clear();
+            sc.musicLyricsFromOnline = false;
+            sc.musicLyricsScroll = 0;
+            ++sc.musicLyricsOnlineGen;
+        }
+    }
+    bool hasTitle = false;
+    for (char c : title) hasTitle = hasTitle || static_cast<unsigned char>(c) > ' ';
+    const bool allowed = hasTitle && onlineLyricsAllowed(path, VaultManager::instance().isVaultPath(path));
+    if (!allowed) {
+        if (sc.musicOnlineState != 0) onlineLyrics_.cancel(slot);
+        sc.musicOnlineState = 0;
+        if (sc.musicLyricsFromOnline) {
+            sc.musicLyrics = {};
+            sc.musicLyricLines.clear();
+            sc.musicLyricsFromOnline = false;
+            ++sc.musicLyricsOnlineGen;
+        }
+        return;
+    }
+    if (sc.musicOnlineState == 0) sc.musicOnlineState = 1;
+    // A finished lookup.
+    uint64_t token = 0;
+    OnlineLyricsResult r;
+    if (onlineLyrics_.take(slot, token, r) && token == sc.musicOnlineToken &&
+        (sc.musicOnlineState == 2 || sc.musicOnlineState == 7)) {
+        switch (r.status) {
+            case OnlineLyricsStatus::Found:
+                sc.musicOnlineLyrics = std::move(r.lyrics);
+                sc.musicOnlineState = 6;
+                break;
+            case OnlineLyricsStatus::Instrumental: sc.musicOnlineState = 4; break;
+            case OnlineLyricsStatus::NotFound: sc.musicOnlineState = 3; break;
+            case OnlineLyricsStatus::Failed: sc.musicOnlineState = 5; break;
+            case OnlineLyricsStatus::None: sc.musicOnlineState = 1; break;
+        }
+        sc.musicOnlineManual = false;
+    }
+    const bool ownLyrics = sc.musicLyrics.available && !sc.musicLyricsFromOnline;
+    if (ownLyrics) {
+        // The track's own lyrics win: a running lookup is not needed any more.
+        if (sc.musicOnlineState == 2 || sc.musicOnlineState == 7) {
+            onlineLyrics_.cancel(slot);
+            sc.musicOnlineState = 1;
+        }
+        return;
+    }
+    if (sc.musicOnlineState == 6 && !sc.musicLyrics.available && sc.musicOnlineLyrics.available) {
+        sc.musicLyrics = sc.musicOnlineLyrics;
+        splitMusicLyricLines(sc.musicLyrics, sc.musicLyricLines);
+        sc.musicLyricsFromOnline = true;
+        sc.musicLyricsScroll = 0;
+        ++sc.musicLyricsOnlineGen;
+        return;
+    }
+    const bool autoOn = settings_.lyricsOnline();
+    if (sc.musicOnlineState == 2 && !sc.musicOnlineManual && !autoOn) {
+        // The setting went off while an automatic lookup ran: drop it.
+        onlineLyrics_.cancel(slot);
+        sc.musicOnlineState = 1;
+        return;
+    }
+    if (sc.musicOnlineState != 1) return;
+    OnlineLyricsQuery q;
+    q.artist = artist;
+    q.title = title;
+    q.album = album;
+    q.duration = duration;
+    if (!sc.musicOnlineCacheChecked) {
+        sc.musicOnlineCacheChecked = true;
+        sc.musicOnlineToken = ++onlineLyricsTokens_;
+        sc.musicOnlineState = 7;
+        onlineLyrics_.request(slot, sc.musicOnlineToken, q, /*cacheOnly=*/true, /*force=*/false);
+        return;
+    }
+    if (autoOn && !sc.musicOnlineAutoTried && now - sc.musicOnlineSince >= std::chrono::seconds(4)) {
+        sc.musicOnlineAutoTried = true;
+        sc.musicOnlineToken = ++onlineLyricsTokens_;
+        sc.musicOnlineState = 2;
+        sc.musicOnlineManual = false;
+        onlineLyrics_.request(slot, sc.musicOnlineToken, q, /*cacheOnly=*/false, /*force=*/false);
+    }
+}
+
+void App::onlineLyricsSlotsSwapped(int a, int b) {
+    for (int slot : {a, b}) {
+        if (slot < 0 || slot > kBackgroundMusicSlot) continue;
+        onlineLyrics_.cancel(slot);  // (the channel is the slot: its lookup belongs to the state that left)
+        ScreenState& sc = screens_[slot];
+        if (sc.musicOnlineState == 7) {
+            sc.musicOnlineState = 1;
+            sc.musicOnlineCacheChecked = false;  // the cache check is asked again on this slot's channel
+        } else if (sc.musicOnlineState == 2) {
+            sc.musicOnlineState = 1;
+            // An automatic lookup is asked again; a manual one leaves the Search online button.
+            if (!sc.musicOnlineManual) sc.musicOnlineAutoTried = false;
+            sc.musicOnlineManual = false;
+        }
+    }
+}
+
+void App::searchLyricsOnline(int slot) {
+    if (slot < 0 || slot > kBackgroundMusicSlot) return;
+    ScreenState& sc = screens_[slot];
+    // Only for the track the view's state was made for, while a lookup is allowed and none runs.
+    if (sc.musicOnlineState == 0 || sc.musicOnlineState == 2 || sc.musicOnlinePath.empty()) return;
+    if (sc.musicLyrics.available) return;
+    const bool engineReady = sc.open && !sc.opening && !sc.openAbandoned && !sc.web && !sc.picture;
+    if (!engineReady || !sc.engine.audioOnly()) return;
+    const MusicQueue::Track playing = sc.queue.track(sc.queue.current());
+    if (playing.path != sc.musicOnlinePath) return;
+    const AudioTags tags = sc.engine.audioTags();
+    OnlineLyricsQuery q;
+    q.title = musicOnlineLyricsTitle(tags.title, playing.playlistTitle);  // (never the file name)
+    if (q.title.empty()) return;
+    q.artist = !tags.artist.empty() ? tags.artist : playing.artist;
+    q.album = tags.album;
+    q.duration = sc.engine.duration();
+    sc.musicOnlineToken = ++onlineLyricsTokens_;
+    sc.musicOnlineState = 2;
+    sc.musicOnlineManual = true;
+    sc.musicOnlineCacheChecked = true;
+    onlineLyrics_.request(slot, sc.musicOnlineToken, q, /*cacheOnly=*/false, /*force=*/true);
+}
+#endif  // PIXELVR_HAVE_MEDIA
+
 void App::updateMusicView(int slot) {
 #ifdef PIXELVR_HAVE_MEDIA
     // The background music's state (kBackgroundMusicSlot) fills the side panel's view (its index too).
@@ -4061,6 +4313,7 @@ void App::updateMusicView(int slot) {
     if (slot < 0 || slot > kBackgroundMusicSlot) return;
     if (slot == kBackgroundMusicSlot && backgroundRestoreSlot_ < 0) {
         renderer_.setMusicView(slot, {});
+        renderer_.clearMusicCover(slot);
         return;
     }
     ScreenState& sc = screens_[slot];
@@ -4072,6 +4325,10 @@ void App::updateMusicView(int slot) {
     if (!audioHere && !keepView) {
         sc.musicScroll.lastVisibleRows = -1;
         renderer_.setMusicView(slot, v);
+        renderer_.clearMusicCover(slot);  // (nothing of a closed music view stays on the GPU)
+        sc.musicCoverRgba.clear();
+        sc.musicCoverW = sc.musicCoverH = 0;
+        sc.musicCoverSerial = 0;  // (taken again when the view comes back)
         return;
     }
     const MusicQueue& q = sc.queue;
@@ -4089,27 +4346,32 @@ void App::updateMusicView(int slot) {
     // track opens, the cached ones stay visible (like the tags above).
     if (audioHere && sc.engine.takeLyrics(sc.musicLyricsSerial, sc.musicLyrics)) {
         sc.musicLyricsScroll = 0;
-        sc.musicLyricLines.clear();
-        if (sc.musicLyrics.available && !sc.musicLyrics.synced) {
-            // Plain lyrics: pre-split into lines once (updateMusicView runs every frame).
-            const std::string& plain = sc.musicLyrics.plain;
-            std::size_t pos = 0;
-            while (pos <= plain.size()) {
-                const std::size_t nl = plain.find('\n', pos);
-                sc.musicLyricLines.push_back(
-                    plain.substr(pos, nl == std::string::npos ? std::string::npos : nl - pos));
-                if (nl == std::string::npos) break;
-                pos = nl + 1;
-            }
-        }
+        sc.musicLyricsFromOnline = false;  // the track's own (or none: online ones go back in below)
+        splitMusicLyricLines(sc.musicLyrics, sc.musicLyricLines);
+    }
+    // Online lyrics (LRCLIB, opt-in) for a track without its own: looked up, put in when found.
+    if (audioHere) {
+        // (The query: tags or a playlist's own title only, never the file name v.title falls back to.)
+        updateOnlineLyrics(slot, playing.path, v.artist, musicOnlineLyricsTitle(tags.title, playing.playlistTitle),
+                           v.album, sc.engine.duration(), true);
     }
     // While the next track opens the cached lyrics stay at the last position heard (not 0,
     // which would jump the view back to the start of the old song).
     if (audioHere && sc.musicLyrics.synced) sc.musicLyricsPos = sc.engine.position();
+    // R5: the tab (a screen's own; the panel's is musicPanelTab_), Lyrics follows it.
+    if (slot != kBackgroundMusicSlot) {
+        sc.musicTab = std::clamp(sc.musicTab, 0, 2);
+        sc.musicLyricsTab = sc.musicTab == static_cast<int>(MusicPanelTab::Lyrics);
+        v.tab = sc.musicTab;
+    } else {
+        v.tab = std::clamp(musicPanelTab_, 0, 2);
+    }
     v.lyricsTab = sc.musicLyricsTab;
     if (v.lyricsTab) {
         v.lyricsAvailable = sc.musicLyrics.available;
         v.lyricsSynced = sc.musicLyrics.synced;
+        v.lyricsFromOnline = sc.musicLyrics.available && sc.musicLyricsFromOnline;
+        v.lyricsOnline = sc.musicOnlineState == 7 ? 1 : (sc.musicOnlineState == 6 ? 0 : sc.musicOnlineState);
         int keyFocus = -1, keyActive = -2;  // plain lyrics have no focus / sounding line
         if (sc.musicLyrics.synced) {
             const int total = static_cast<int>(sc.musicLyrics.lines.size());
@@ -4124,6 +4386,7 @@ void App::updateMusicView(int slot) {
             for (int i = first; i < last; ++i) v.lyricRows.push_back(sc.musicLyrics.lines[static_cast<std::size_t>(i)].text);
             v.lyricFirst = first;
             v.lyricFocus = focus;
+            v.lyricScrolled = sc.musicLyricsScroll != 0 && focus != active;  // R4: the "Current line" pill
             keyFocus = focus;
             keyActive = active;
         } else {
@@ -4136,9 +4399,11 @@ void App::updateMusicView(int slot) {
         }
         // Bump the view serial only when the sent window actually changes: the renderer caches
         // the word wrap keyed by it (with the panel width and the text scale).
-        if (sc.musicLyricKeyContent != sc.musicLyricsSerial || sc.musicLyricKeyFirst != v.lyricFirst ||
+        // (The content: the engine's lyrics serial and the online lyrics put in since.)
+        const uint64_t contentKey = sc.musicLyricsSerial * 0x9E3779B97F4A7C15ull + sc.musicLyricsOnlineGen;
+        if (sc.musicLyricKeyContent != contentKey || sc.musicLyricKeyFirst != v.lyricFirst ||
             sc.musicLyricKeyFocus != keyFocus || sc.musicLyricKeyActive != keyActive) {
-            sc.musicLyricKeyContent = sc.musicLyricsSerial;
+            sc.musicLyricKeyContent = contentKey;
             sc.musicLyricKeyFirst = v.lyricFirst;
             sc.musicLyricKeyFocus = keyFocus;
             sc.musicLyricKeyActive = keyActive;
@@ -4162,18 +4427,130 @@ void App::updateMusicView(int slot) {
     const double total = q.totalDuration();
     v.queueInfo = std::to_string(count) + (count == 1 ? " track" : " tracks");
     if (total > 0.0) v.queueInfo += "  \xB7  " + formatClock(total);
-    const int visRows = renderer_.musicVisibleRows(slot);
-    const bool layoutValid = renderer_.musicLayoutValid(slot);
-    v.first = syncMusicQueueScroll(sc.musicScroll, current, count, visRows, layoutValid);
-    for (int i = v.first; i < std::min(count, v.first + VulkanRenderer::kMusicRows); ++i) {
+    // R2: the queue list scrolls by items (the Played bar / rows, Now Playing, "Next up", rows); the rows
+    // sent are a window around the items in view (the renderer places them with the same layout).
+    v.current = current;
+    v.shuffle = q.shuffle();
+    v.nextIndex = q.shuffle() ? q.next(false) : -1;
+    v.playedFolded = sc.musicPlayedFolded;
+    v.saving = false;
+    if (audioHere) {
+        const double pos = sc.engine.position();
+        const double dur = sc.engine.duration();
+        v.nowTimes = (pos < 0.5 ? std::string("0:00") : formatClock(pos)) +
+                     (dur > 0.0 ? " / " + formatClock(dur) : std::string());
+    }
+    MusicQueueState qs{count, current, sc.musicPlayedFolded, 0};
+    v.firstItem = syncMusicQueueItemScroll(sc.musicScroll, renderer_.musicQueueLayout(slot), qs);
+    qs.firstItem = v.firstItem;
+    sc.musicScroll.lastVisibleRows = -1;
+    // The first queue row at or after the top item (the folded Played bar stands for rows 0..current-1).
+    int firstRow = count;
+    for (int item = v.firstItem; item < musicQueueItemCount(qs); ++item) {
+        const MusicQueueItem it = musicQueueItemAt(qs, item);
+        if (musicQueueItemIsRow(it.kind)) {
+            firstRow = it.index;
+            break;
+        }
+    }
+    constexpr int kRowWindow = 24;  // more than any list shows (the panel's at 90 % Text Size: ~9)
+    v.first = std::max(0, std::min(firstRow, count) - 1);
+    const bool privateView = VaultManager::isPrivatePath(q.track(current).path);
+    // Row covers: never for vault / private files (musicRowCoverKey gives none), local read and share fetch
+    // on MusicRowCovers' worker, at most two uploads a frame. When the renderer had no slot free (every one
+    // drawn now), nothing is copied or uploaded for a moment (no per-frame retry storm).
+    const auto coverNow = std::chrono::steady_clock::now();
+    int coverUploads = 0;
+    auto coverRow = [&](const std::string& key, const std::string& path, int priority) {
+        if (key.empty() || renderer_.musicRowCoverReady(key)) return;
+        const bool mayUpload = coverNow >= musicRowCoverRefusedUntil_ && coverUploads < 2 &&
+                               musicRowCovers_.state(key) == 1;
+        std::vector<uint8_t> rgba;
+        if (mayUpload && musicRowCovers_.get(key, rgba)) {
+            ++coverUploads;
+            if (!renderer_.updateMusicRowCover(key, rgba.data(), MusicRowCovers::kSize, MusicRowCovers::kSize)) {
+                musicRowCoverRefusedUntil_ = coverNow + std::chrono::milliseconds(250);
+            }
+            return;
+        }
+        musicRowCovers_.request(key, path, priority);
+    };
+    for (int i = v.first; i < std::min(count, v.first + kRowWindow); ++i) {
         const MusicQueue::Track t = q.track(i);
-        v.rows.push_back({t.title, t.artist, formatClock(t.duration), i == current});
+        VulkanRenderer::MusicView::Row row{t.title, t.artist, formatClock(t.duration), i == current};
+        row.coverKey = privateView ? std::string() : musicRowCovers_.keyFor(t.path);
+        // The rows on view first, from the top (the row above the top item and the rest of the window after).
+        coverRow(row.coverKey, t.path, i >= firstRow ? 1 + (i - firstRow) : 1 + kRowWindow);
+        v.rows.push_back(std::move(row));
+    }
+    // R1 / R5: the timelines, Repeat, a network pause's message, the "Up next" card, the big cover.
+    if (audioHere && !sc.musicNetworkPaused) {
+        v.duration = std::max(sc.engine.duration(), 0.0);
+        v.elapsed = v.duration > 0.0 ? std::clamp(sc.engine.position(), 0.0, v.duration) : 0.0;
+        if (musicScreenSeekSlot_ == slot && v.duration > 0.0) {
+            v.elapsed = std::clamp<double>(musicScreenSeekFrac_, 0.0, 1.0) * v.duration;
+            v.seeking = true;
+        }
+    }
+    v.repeat = static_cast<int>(q.repeat());
+    if (sc.musicNetworkPaused) v.status = sc.musicPauseMessage;
+    {
+        const int nx = q.next(false);
+        if (nx >= 0 && nx < count && nx != current) {
+            const MusicQueue::Track t = q.track(nx);
+            v.hasUpNext = true;
+            v.upNext = {t.title, t.artist, formatClock(t.duration), false};
+            v.upNext.coverKey = privateView ? std::string() : musicRowCovers_.keyFor(t.path);
+            coverRow(v.upNext.coverKey, t.path, 0);  // (shown on Now Playing: as urgent as the top row)
+        }
+    }
+    {
+        // The engine's cover picture of the open track (embedded art or the folder's cover file); kept here
+        // to upload again when the renderer dropped it or the view moved to another slot. Keyed by its
+        // serial (no names in the key).
+        if (audioHere) {
+            std::vector<uint8_t> rgba;
+            int w = 0, h = 0;
+            if (sc.engine.takeCoverPicture(sc.musicCoverSerial, rgba, w, h)) {
+                sc.musicCoverRgba = std::move(rgba);
+                sc.musicCoverW = w;
+                sc.musicCoverH = h;
+                renderer_.clearMusicCover(slot);
+            }
+        }
+        if (!sc.musicCoverRgba.empty() && sc.musicCoverW > 0 && sc.musicCoverH > 0) {
+            v.coverKey = "cover:" + std::to_string(sc.musicCoverSerial);
+            if (!renderer_.musicCoverReady(slot, v.coverKey)) {
+                renderer_.updateMusicCover(slot, v.coverKey, sc.musicCoverRgba.data(), sc.musicCoverW, sc.musicCoverH,
+                                           sc.musicCoverSerial);
+            }
+        }
+    }
+    // R3: the dragged row (drawn under the laser while the list scrolls under it).
+    if (musicDragSlot_ == slot && musicDragRow_ >= 0 && musicDragRow_ < count) {
+        const MusicQueue::Track t = q.track(musicDragRow_);
+        if (t.path != musicDragPath_) {
+            endMusicDrag();  // the queue changed under the drag
+        } else {
+            v.dragRow = musicDragRow_;
+            v.dragData = {t.title, t.artist, formatClock(t.duration), musicDragRow_ == current};
+            v.dragData.coverKey = privateView ? std::string() : musicRowCoverKey(t.path);
+        }
     }
     renderer_.setMusicView(slot, v);
 #else
     (void)slot;
 #endif
 }
+
+#ifdef PIXELVR_HAVE_MEDIA
+void App::endMusicDrag() {
+    musicDragSlot_ = -1;
+    musicDragRow_ = -1;
+    musicDragPath_.clear();
+    renderer_.setMusicDrag(-1, -1);
+}
+#endif
 
 void App::rememberPlaybackPosition(int slot) {
 #ifdef PIXELVR_HAVE_MEDIA
@@ -4257,9 +4634,14 @@ void App::closeMedia(int slot) {
     sc.musicLyricsSerial = 0;
     sc.musicLyricLines.clear();
     sc.musicLyricsScroll = 0;
+    sc.musicOnlinePath.clear();  // online lyrics: the next update cancels a running lookup
+    sc.musicOnlineState = 0;
+    sc.musicOnlineLyrics = {};
+    sc.musicLyricsFromOnline = false;
 #endif
     sc.linkedPlaylist.reset();
     sc.musicScroll = {};
+    sc.musicPlayedFolded = true;  // (decision 4: a new queue starts folded)
     sc.musicScreen = false;
     sc.musicNetworkPaused = false;
     sc.musicPauseMessage.clear();
@@ -9354,7 +9736,8 @@ int App::run() {
                     const bool onPanel = renderer_.musicPanelFocused();
                     if (in.selectHeld && backgroundRestoreSlot_ >= 0) {
                         if (onPanel && musicPanelSeeking_) {
-                            musicPanelSeekFrac_ = musicPanelProgressAt(pl, renderer_.musicPanelPointerX());
+                            musicPanelSeekFrac_ =
+                                musicPanelProgressAt(pl, renderer_.musicPanelPointerX(), musicPanelSeekLyrics_);
                         }
                         if (onPanel && musicPanelVolumeDrag_) {
                             bgd.volume = musicPanelVolumeAt(pl, renderer_.musicPanelPointerX());
@@ -9366,7 +9749,68 @@ int App::run() {
                             if (dur > 0.0) bgd.engine.seek(std::clamp<double>(musicPanelSeekFrac_, 0.0, 1.0) * dur);
                         }
                         musicPanelSeeking_ = false;
+                        musicPanelSeekLyrics_ = false;
                         musicPanelVolumeDrag_ = false;
+                    }
+                }
+                // R5: a maximized music screen's timeline follows the laser while the trigger is held (on that
+                // screen); the seek lands on release.
+                if (musicScreenSeekSlot_ >= 0) {
+                    const int ss = musicScreenSeekSlot_;
+                    if (!isMusicScreen(ss) || !renderer_.musicLayoutValid(ss)) {
+                        musicScreenSeekSlot_ = -1;
+                    } else if (in.selectHeld) {
+                        if (ms == ss) {
+                            musicScreenSeekFrac_ = musicScreenProgressAt(
+                                renderer_.musicLayout(ss), static_cast<MusicPanelTab>(screens_[ss].musicTab),
+                                renderer_.musicScreenPointerX());
+                        }
+                    } else {
+                        ScreenState& ssc = screens_[ss];
+                        if (ssc.open && !ssc.opening && !ssc.musicNetworkPaused) {
+                            const double dur = ssc.engine.duration();
+                            if (dur > 0.0) ssc.engine.seek(std::clamp<double>(musicScreenSeekFrac_, 0.0, 1.0) * dur);
+                        }
+                        musicScreenSeekSlot_ = -1;
+                        updateMusicView(ss);
+                    }
+                }
+                // R3: a lifted queue row follows the laser while the trigger is held; on release it lands in the
+                // gap the renderer worked out (off the list or B: nothing moves). Near the list's top / bottom
+                // edge the list scrolls a row every 0.25 s.
+                if (musicDragSlot_ >= 0) {
+                    const int ds = musicDragSlot_;
+                    const bool dragPanel = ds == VulkanRenderer::kMusicPanelViewSlot;
+                    const bool viewOk = dragPanel ? (backgroundRestoreSlot_ >= 0 && renderer_.musicPanelShown() &&
+                                                     musicPanelTab_ == static_cast<int>(MusicPanelTab::Queue))
+                                                  : (isMusicScreen(ds) &&
+                                                     screens_[ds].musicTab == static_cast<int>(MusicPanelTab::Queue));
+                    const MusicQueueLayout* dl = renderer_.musicQueueLayout(ds);
+                    ScreenState& dsc = screens_[ds];
+                    int gap = -1, edge = 0;
+                    const bool inside = renderer_.musicDragTarget(ds, gap, edge);
+                    if (!viewOk || !dl || dsc.queue.empty() || in.back) {
+                        if (in.back) in.back = false;  // (B cancels the drag only)
+                        endMusicDrag();
+                    } else if (in.selectHeld) {
+                        const auto nowD = std::chrono::steady_clock::now();
+                        if (inside && edge != 0 && nowD >= musicDragNextScroll_) {
+                            MusicQueueState st{dsc.queue.size(), dsc.queue.current(), dsc.musicPlayedFolded,
+                                               dsc.musicScroll.first + edge};
+                            dsc.musicScroll.first = clampMusicQueueFirstItem(*dl, st);
+                            dsc.musicScroll.revealPending = false;
+                            musicDragNextScroll_ = nowD + std::chrono::milliseconds(250);
+                        }
+                        in.thumbstickY = 0.0f;
+                    } else {
+                        const int count = dsc.queue.size();
+                        const int from = musicDragRow_;
+                        const int to = inside && gap >= 0 ? musicQueueDropTarget(from, gap, count) : from;
+                        endMusicDrag();
+                        if (to != from && dsc.queue.moveTrackTo(from, to)) {
+                            xr_.triggerHaptic(renderer_.pointerHand() == 0 ? 0 : 1, 0.020f, 0.0f, 0.5f);
+                        }
+                        updateMusicView(ds);
                     }
                 }
                 // The music side panel (stage S2): the background music's queue / lyrics, its own controls.
@@ -9379,7 +9823,7 @@ int App::run() {
                 if (isMusicScreen(ms) || panelHere) {
                     ScreenState& sc = screens_[ms];
                     using VR = VulkanRenderer;
-                    int editRow = -1, editAction = -1;
+                    int editRow = -1, editAction = -1, gripRow = -1;
                     // Set when the panel's queue was emptied: stopBackgroundMusic() retired the
                     // ScreenState `sc` refers to, so nothing below may touch it this frame.
                     bool panelMusicStopped = false;
@@ -9394,12 +9838,8 @@ int App::run() {
                         in.togglePlay = false;
                         if (!minimizeMusic()) showNotice("This music can't go to the side panel", true);
                         panelMusicStopped = true;  // (the screen's state moved: nothing below touches `sc`)
-                    } else if (in.select && (mh == VR::kMusicTabQueue || mh == VR::kMusicTabLyrics)) {
-                        // MU1 stage 6 (decision 4): the Queue / Lyrics tabs in the panel header.
-                        if (ms != selectedScreen_) selectScreen(ms);
-                        sc.musicLyricsTab = (mh == VR::kMusicTabLyrics);
-                        sc.musicLyricsScroll = 0;
-                        updateMusicView(ms);
+                    } else if (!panelHere && in.select && handleMusicScreenClick(ms, mh)) {
+                        // R5: the screen's tabs, transport, timeline, Up next, Current line.
                         xr_.triggerHaptic(renderer_.pointerHand() == 0 ? 0 : 1, 0.015f, 0.0f, 0.4f);
                         in.select = false;
                         in.togglePlay = false;
@@ -9409,6 +9849,31 @@ int App::run() {
                             saveLinkedPlaylist(ms, sc.linkedPlaylist);
                         } else {
                             openSavePlaylistAsNew({ms, sc.queue.generation()}, in);
+                        }
+                        in.select = false;
+                        in.togglePlay = false;
+                    } else if (in.select && mh == VR::kMusicPlayedBar) {
+                        // R2 (decision 4): the played rows fold into one bar; the list keeps its place.
+                        const MusicQueueState before{sc.queue.size(), sc.queue.current(), sc.musicPlayedFolded,
+                                                     sc.musicScroll.first};
+                        sc.musicPlayedFolded = !sc.musicPlayedFolded;
+                        sc.musicScroll.first = musicQueueFirstAfterFold(before, sc.musicPlayedFolded);
+                        sc.musicScroll.revealPending = false;
+                        updateMusicView(ms);
+                        xr_.triggerHaptic(renderer_.pointerHand() == 0 ? 0 : 1, 0.015f, 0.0f, 0.4f);
+                        in.select = false;
+                        in.togglePlay = false;
+                    } else if (in.select && decodeMusicQueueGripHit(mh, gripRow)) {
+                        // R3: the grip lifts the row (drag and drop; the trigger stays held).
+                        if (!panelHere && ms != selectedScreen_) selectScreen(ms);
+                        if (sc.queue.size() > 1 && gripRow >= 0 && gripRow < sc.queue.size()) {
+                            musicDragSlot_ = ms;
+                            musicDragRow_ = gripRow;
+                            musicDragPath_ = sc.queue.track(gripRow).path;
+                            musicDragNextScroll_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(400);
+                            renderer_.setMusicDrag(ms, gripRow);
+                            updateMusicView(ms);
+                            xr_.triggerHaptic(renderer_.pointerHand() == 0 ? 0 : 1, 0.015f, 0.0f, 0.4f);
                         }
                         in.select = false;
                         in.togglePlay = false;
@@ -9452,7 +9917,10 @@ int App::run() {
                         in.select = false;
                         in.togglePlay = false;
                     }
-                    const bool hoveringQueue = (mh == VR::kMusicList || (mh >= 0 && mh < VR::kMusicList));
+                    int hoverRow = -1, hoverAction = -1;
+                    const bool hoveringQueue = mh == VR::kMusicList || (mh >= 0 && mh < VR::kMusicList) ||
+                                               mh == VR::kMusicPlayedBar || decodeMusicQueueGripHit(mh, hoverRow) ||
+                                               decodeMusicQueueEditHit(mh, hoverRow, hoverAction);
                     if (in.previousHeld || in.nextHeld || panShiftLatched_) {
                         musicScrollAccum_ = 0.0f;
                     }
@@ -9477,8 +9945,13 @@ int App::run() {
                                         std::clamp(sc.musicLyricsScroll - steps, 0, std::max(0, total - 1));
                                 }
                             } else {
-                                sc.musicScroll.first = clampMusicQueueScroll(
-                                    sc.musicScroll.first - steps, sc.queue.size(), renderer_.musicVisibleRows(ms));
+                                // R2: the queue list scrolls by items (bar, rows, header).
+                                MusicQueueState st{sc.queue.size(), sc.queue.current(), sc.musicPlayedFolded,
+                                                   sc.musicScroll.first - steps};
+                                const MusicQueueLayout* ql = renderer_.musicQueueLayout(ms);
+                                sc.musicScroll.first =
+                                    ql ? clampMusicQueueFirstItem(*ql, st)
+                                       : std::clamp(st.firstItem, 0, std::max(0, musicQueueItemCount(st) - 1));
                                 sc.musicScroll.revealPending = false;
                             }
                             musicScrollAccum_ -= static_cast<float>(steps);

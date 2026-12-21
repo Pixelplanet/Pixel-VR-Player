@@ -130,11 +130,13 @@ void dockLayoutChecks() {
     namespace dl = pixelvr::dock;
     namespace fsp = pixelvr::frame_step_plate;
     const auto near = [](float a, float b) { return std::fabs(a - b) < 1e-5f; };
-    // Unchanged from before the strip (HEAD ad5bcc1): the filmstrip band and the hint / tooltip row.
-    check(near(dl::stripCentreY(), -0.644f) && near(dl::stripRoomY(), 0.152f), "dock: the filmstrip band is where it was");
-    check(near(dl::dockOverlayY(false), -0.680f) && near(dl::dockOverlayY(true), -0.528f) &&
-              near(dl::dockOverlayY(true, 0.25f), -0.278f) && near(dl::dockOverlayY(false, 0.25f), -0.430f),
-          "dock: the hint / tooltip / gauge row is where it was (with the filmstrip and the 3D panel)");
+    // The narrow dock (2026-12-21, DOCK_WIDTH_PROPOSAL.md): 1.60 m, the filmstrip's cells 15 x 8.4 cm (the
+    // band 2 cm lower than before, the hint / tooltip row above it follows).
+    check(near(dl::kDockHalfW, 0.80f), "dock: 1.60 m wide (the narrow dock)");
+    check(near(dl::stripCentreY(), -0.654f) && near(dl::stripRoomY(), 0.132f), "dock: the filmstrip band sits on the dock");
+    check(near(dl::dockOverlayY(false), -0.680f) && near(dl::dockOverlayY(true), -0.548f) &&
+              near(dl::dockOverlayY(true, 0.25f), -0.298f) && near(dl::dockOverlayY(false, 0.25f), -0.430f),
+          "dock: the hint / tooltip / gauge row sits above the filmstrip and the 3D panel");
     check(near(dl::dockOutlineBottom(false, false), -1.18f) && near(dl::dockOutlineBottom(true, false), -1.28f) &&
               near(dl::dockOutlineBottom(false, true), -1.28f) && near(dl::dockOutlineBottom(true, true), -1.38f),
           "dock: the outline grows 10 cm down for the strip (and the multi-screen row)");
@@ -157,18 +159,30 @@ void dockLayoutChecks() {
             const int ids[3] = {dl::kStripPrevious, dl::kStripPlayPause, dl::kStripNext};
             for (int i = 0; i < 3; ++i) {
                 const float bx = dl::kMusicStripBtnX[i];
-                const int want = transport ? ids[i] : -1;
-                targets = targets && id(bx, cy) == want && id(bx + 0.039f, cy) == want && id(bx - 0.039f, cy) == want &&
-                          id(bx, cy + 0.039f) == want && id(bx, cy - 0.039f) == want;
-                between = between && on(bx + 0.045f, cy) && id(bx + 0.045f, cy) == -1;
+                if (transport) {
+                    const int want = ids[i];
+                    targets = targets && id(bx, cy) == want && id(bx + 0.039f, cy) == want && id(bx - 0.039f, cy) == want &&
+                              id(bx, cy + 0.039f) == want && id(bx, cy - 0.039f) == want;
+                    between = between && on(bx + 0.045f, cy) && id(bx + 0.045f, cy) == -1;
+                } else {
+                    // Music only: no buttons (the seek bar runs on, the time readout sits where they were).
+                    for (const float dx : {-0.039f, 0.0f, 0.039f}) {
+                        const int got = id(bx + dx, cy);
+                        targets = targets && got != dl::kStripPrevious && got != dl::kStripPlayPause && got != dl::kStripNext;
+                    }
+                }
             }
             targets = targets && id(dl::kMusicStripArrowX, cy) == dl::kStripArrow &&
                       id(dl::kMusicStripArrowX + 0.036f, cy) == dl::kStripArrow &&
                       id(dl::kMusicStripArrowX - 0.036f, cy + 0.049f) == dl::kStripArrow;
             targets = targets && id(dl::kMusicStripCoverX, cy) == dl::kStripArrow && id(-0.50f, cy - 0.03f) == dl::kStripArrow &&
-                      id(-0.335f, cy) == dl::kStripArrow;
-            between = between && on(-0.32f, cy) && id(-0.32f, cy) == -1 && id(0.80f, cy) == -1 &&
-                      on(-0.915f, cy) && id(-0.915f, cy) == -1;
+                      id(dl::kMusicStripTextR - 0.005f, cy) == dl::kStripArrow;
+            // Between the title zone and the seek bar, between Next (or the time) and the arrow tab, and
+            // left of the cover: the bare band.
+            const float gapX = 0.5f * (dl::kMusicStripTextR + dl::kMusicStripTrackL - dl::kMusicStripSeekPadX);
+            const float rightGapX = dl::kMusicStripArrowX - dl::kMusicStripArrowHitHw - 0.005f;
+            between = between && on(gapX, cy) && id(gapX, cy) == -1 && id(rightGapX, cy) == -1 &&
+                      on(-dl::kDockHalfW + 0.005f, cy) && id(-dl::kDockHalfW + 0.005f, cy) == -1;
             // The seek bar: its whole length (plus 1 cm at each end) in a band at least the VR minimum target
             // tall; the place along it is the fraction; with no known length it is the bare band.
             {
@@ -192,13 +206,13 @@ void dockLayoutChecks() {
                        sh(tr + dl::kMusicStripTimeGap + 0.001f, cy).id == -1;
                 seek = seek && 2.0f * dl::kMusicStripSeekHitHh >= dl::kVrMinTargetH;
             }
-            outside = outside && !on(0.0f, cy + 0.0505f) && !on(0.0f, cy - 0.0505f) && !on(-0.93f, cy) &&
+            outside = outside && !on(0.0f, cy + 0.0505f) && !on(0.0f, cy - 0.0505f) && !on(-dl::kDockHalfW - 0.01f, cy) &&
                       !on(dl::kMusicStripArrowX + 0.038f, cy) && !on(dl::kMusicStripArrowX, cy + 0.0505f) &&
                       !on(0.48f, dl::kBarY - dl::kDockHalfH + 0.01f);
         }
         const dl::Rect pr = dl::musicPanelRect(rowOn);
-        panel = panel && near(pr.bottom(), dl::dockOutlineBottom(rowOn, true)) && near(pr.left(), 0.96f) &&
-                near(pr.right(), 1.60f) && near(pr.top() - pr.bottom(), 0.92f);
+        panel = panel && near(pr.bottom(), dl::dockOutlineBottom(rowOn, true)) && near(pr.left(), 0.84f) &&
+                near(pr.right(), 1.48f) && near(pr.top() - pr.bottom(), 0.92f);
     }
     check(targets, "strip: |< || >| (only with a screen open), the arrow tab and the cover / title zone at centres and edges");
     check(between, "strip: between its targets the band catches the laser with no target");
@@ -210,6 +224,29 @@ void dockLayoutChecks() {
     check(dl::kMusicStripArrowX + dl::kMusicStripArrowHw < panelWindowLeft &&
               dl::kFilmstripHalfW + dl::kFilmstripReturnGap + 2.0f * dl::kFilmstripReturnR < panelWindowLeft,
           "the arrow tab and the filmstrip's return button stay left of the side panel's window");
+
+    // The narrow dock's rows (DOCK_WIDTH_PROPOSAL.md): one pill width both sides, margins to the edge and
+    // to the transport well; the frame-step plate between the pills' inner edges; the timeline, its time
+    // readouts and their target inside the groove; the filmstrip inside the dock with its return button
+    // left of the side panel.
+    const float pillL = dl::kFlankPillCx - dl::kFlankPillHw, pillR = dl::kFlankPillCx + dl::kFlankPillHw;
+    const float groove = dl::kDockHalfW - 0.045f;
+    check(near(pillL, 0.375f) && near(pillR, 0.725f) && dl::kDockHalfW - pillR >= 0.074f && pillL - 0.306f >= 0.068f,
+          "dock: flank pills 35 cm wide at +-0.55, 7.5 cm from the edge and 6.9 cm from Stop / Hide");
+    check(fsp::kMaxHalfW < pillL, "dock: the frame-step plate (widest) stays between the flank pills' inner edges");
+    check(dl::kTimelineHalfW + dl::kTimelineTimeGap + dl::kTimelineTimeMaxW <= groove + 1e-5f &&
+              dl::kTimelineTimeHitR <= groove + 1e-5f && dl::kTimelineHitHalfW < dl::kTimelineHalfW + dl::kTimelineTimeGap,
+          "dock: the timeline, its time readouts and the time's target stay inside the groove");
+    check(near(dl::timelineFrac(-dl::kTimelineHalfW), 0.0f) && near(dl::timelineFrac(dl::kTimelineHalfW), 1.0f) &&
+              near(dl::timelineFrac(0.0f), 0.5f) && near(dl::timelineFrac(-dl::kTimelineHitHalfW), 0.0f) &&
+              near(dl::timelineFrac(dl::kTimelineHitHalfW), 1.0f),
+          "dock: the timeline maps its ends to 0 and 1 (its target's ends hold them)");
+    check(dl::kFilmstripHalfW + dl::kFilmstripReturnGap + 2.0f * dl::kFilmstripReturnR <= dl::kDockHalfW &&
+              dl::kFilmstripHalfW < groove,
+          "dock: the filmstrip and its return button stay over the dock");
+    check(dl::kMusicStripCoverX - dl::kMusicStripCoverHalf > -dl::kDockHalfW && dl::kMusicStripInfoL > -dl::kDockHalfW &&
+              dl::kMusicStripBtnX[2] + dl::kMusicStripBtnHitR < dl::kDockHalfW,
+          "strip: its cover, title zone and buttons stay inside the narrow dock");
 }
 
 int main(int argc, char** argv) {
@@ -612,6 +649,50 @@ int main(int argc, char** argv) {
                 std::printf("      Text Size %s strip: title %.4f, artist %.4f, time %.3f m (x%.2f), title %.3f m of %.3f\n",
                             kSizes[ti], tSize, aSize, timeW, k, titleW, dl::kMusicStripTextR - dl::kMusicStripTextL);
             }
+            // The narrow dock (DOCK_WIDTH_PROPOSAL.md): the flank pill labels fit their pills, shrunk at most to
+            // 85 % (as the renderer's drawPillLabel), and the timeline's times fit their 25 cm rooms (shrunk
+            // at most a little: the renderer's floor is 80 %).
+            bool pillsLabelFit = true, timesFit = true;
+            {
+                const float pillHw = dl::kFlankPillHw;
+                struct PillLabel { const char* text; float room; };
+                const PillLabel labels[] = {
+                    {"Main Menu", pillHw * 1.6f}, {"Repeat: All", pillHw * 1.55f}, {"Repeat: One", pillHw * 1.55f},
+                    {"Loop: Off", pillHw * 1.7f}, {"Shuffle: On", pillHw * 1.88f}, {"Shuffle: Off", pillHw * 1.88f},
+                    {"Maximize", pillHw * 1.6f}, {"Minimize", pillHw * 1.6f}, {"Reset Horizon", pillHw * 1.88f},
+                    {"Curve: 55 %", pillHw * 1.88f}, {"Audio: English", pillHw * 1.88f}, {"Every 20 s", pillHw * 1.88f},
+                    {"3D: Off", (2.0f * pillHw - 0.080f) * 0.9f}};
+                // Every preset, and the renderer's clamp (175 %).
+                for (int ti = 0; ti < 6; ++ti) {
+                    float ts = 1.75f;
+                    if (ti < 5) {
+                        {
+                            std::ofstream f(conf);
+                            f << "ui_text_scale=" << ti << "\n";
+                        }
+                        SettingsMenu m;
+                        ts = m.uiTextScale();
+                    }
+                    float worst = 1.0f;
+                    for (const PillLabel& l : labels) {
+                        const float w = uiTextWidth(reg, &bold, uitok::kTextBody, ts, l.text);
+                        const float k = w <= l.room ? 1.0f : 0.92f * l.room / w;
+                        worst = std::min(worst, k);
+                    }
+                    pillsLabelFit = pillsLabelFit && worst >= 0.85f;
+                    const float tSize = uitok::kTextTitle * std::clamp(ts, 0.85f, 1.75f);
+                    const float wl = headingWidth(tSize, "1:58:03");
+                    const float wr = uiTextWidth(reg, &bold, uitok::kTextTitle, ts, "-1:58:03");
+                    const float kl = wl <= dl::kTimelineTimeMaxW ? 1.0f : 0.92f * dl::kTimelineTimeMaxW / wl;
+                    const float kr = wr <= dl::kTimelineTimeMaxW ? 1.0f : 0.92f * dl::kTimelineTimeMaxW / wr;
+                    timesFit = timesFit && kl >= 0.80f && kr >= 0.80f && wl <= dl::kTimelineTimeMaxW + 1e-4f;
+                    std::printf("      Text Size %s dock: smallest pill label x%.2f, times %.3f / %.3f m of %.3f\n",
+                                ti < 5 ? kSizes[ti] : "175% (clamp)", worst, wl, wr, dl::kTimelineTimeMaxW);
+                }
+            }
+            check(pillsLabelFit, "dock: every flank pill label fits its 35 cm pill (shrunk at most to 85 %) at every Text Size");
+            check(timesFit, "dock: an H:MM:SS elapsed time fits its room in full, -H:MM:SS shrinks at most to 80 %");
+
             check(linesFit, "strip: title and artist fit the 10 cm row at every Text Size");
             check(timeFits, "strip: \"59:59 / 59:59\" fits its room (shrunk at most to 70 %) at every Text Size");
             check(titleFull, "strip: a 20-character title shows in full at every Text Size (longer ones end in ...)");

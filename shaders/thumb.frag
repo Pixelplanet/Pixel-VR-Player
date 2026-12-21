@@ -15,6 +15,22 @@ layout(location = 0) out vec4 outColor;
 
 void main() {
     vec4 col = texture(thumbTex, vUV);
+    if (pc.bend.z > 1.5) {
+        // A music view's big cover (R5): rounded corners of radius bend.w (rect units), no scrims. vUV runs
+        // over the cropped uv range, so the corner is measured on the quad (its 0..1 position).
+        vec2 t = (vUV - pc.uv.xy) / max(pc.uv.zw - pc.uv.xy, vec2(1e-5));
+        vec2 p = abs(t - 0.5) * pc.rect.zw;
+        float r = min(pc.bend.w, 0.5 * min(pc.rect.z, pc.rect.w));
+        vec2 q = max(p - (0.5 * pc.rect.zw - vec2(r)), 0.0);
+        float dist = length(q) - r;
+        vec2 dpx = dFdx(p);
+        vec2 dpy = dFdy(p);
+        float aa = max(0.70710678 * sqrt(dot(dpx, dpx) + dot(dpy, dpy)) * 1.4, 0.0005);
+        float alpha = 1.0 - smoothstep(-aa, aa, dist);
+        if (alpha <= 0.002) discard;
+        outColor = vec4(pow(max(col.rgb, vec3(0.0)), vec3(2.2)) * pc.color.rgb, col.a * pc.color.a * alpha);
+        return;
+    }
     if (pc.bend.z > 0.5) {  // a plain picture (subtitle pictures): as it is
         outColor = vec4(pow(max(col.rgb, vec3(0.0)), vec3(2.2)) * pc.color.rgb, col.a * pc.color.a);
         return;

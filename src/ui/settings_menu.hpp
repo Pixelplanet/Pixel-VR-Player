@@ -83,6 +83,7 @@ public:
         CycleKeyboardLayout,
         TogglePauseLivestreams,
         ToggleSoftHighlights,  // a shoulder on the brightest values of the video
+        ToggleLyricsOnline,    // look up lyrics on lrclib.net for tracks without their own (opt-in)
         TogglePrivateBrowsing,
         ToggleVaultForceIncognito,
         StartVaultMoveLock,
@@ -411,6 +412,14 @@ public:
     // ...including livestreams on browser screens (off: they keep running).
     bool pauseLivestreams() const { return pauseLivestreams_; }
     bool softHighlights() const { return softHighlights_; }
+    // Look Up Lyrics Online (default off): a track without lyrics of its own asks lrclib.net (artist,
+    // title, album, length). Saved as lyrics_online=0|1.
+    bool lyricsOnline() const { return lyricsOnline_; }
+    void setLyricsOnline(bool on) {
+        if (on == lyricsOnline_) return;
+        lyricsOnline_ = on;
+        saveConfig();
+    }
     // New browser screens open in a private (incognito) browser context.
     bool privateBrowsing() const { return privateBrowsing_; }
     // Force non-kiosk browser windows to open in incognito while the vault is unlocked.
@@ -669,6 +678,7 @@ private:
     int roomIdx_ = 0;
     bool pauseLivestreams_ = false;
     bool softHighlights_ = false;   // Soften Highlights
+    bool lyricsOnline_ = false;     // Look Up Lyrics Online (opt-in: sends track details to lrclib.net)
     bool privateBrowsing_ = false;
     bool vaultForceIncognito_ = true;
     bool screenNumbers_ = false;

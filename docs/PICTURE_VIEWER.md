@@ -51,7 +51,7 @@ Picture screens reuse `webTex_[slot]` via a parallel `pictureSlots_[kMaxVideoSlo
 
 ### 3.1 Picture Dock Layout (ASCII)
 
-When the selected screen is a picture screen (`renderer_.setPictureDock(...)`), the floating cinema dock keeps its exact spatial envelope (`1.84 m × 0.46 m`, plus the multi-screen row when 2+ screens are open) so muscle memory and target sizes match video playback, while replacing the timeline scrubber and audio controls with picture-specific controls:
+When the selected screen is a picture screen (`renderer_.setPictureDock(...)`), the floating cinema dock keeps its exact spatial envelope (`1.60 m × 0.46 m` since the narrow dock of 2026-12-21, was 1.84 m; plus the multi-screen row when 2+ screens are open) so muscle memory and target sizes match video playback, while replacing the timeline scrubber and audio controls with picture-specific controls:
 
 ```text
 +----------------------------------------------------------------------------------+
@@ -727,7 +727,7 @@ section 3.1):
         ^            ^                    ^
         |            |                    +-- current item: accent rim + glow, centred when possible
         |            +-- a cell with no thumbnail (yet): an icon and the item number
-        +-- 9 cells, 18.4 x 10.4 cm each, 19.6 cm pitch: big VR targets
+        +-- 9 cells, 15.0 x 8.4 cm each, 16.0 cm pitch (narrow dock, 2026-12-21): big VR targets
                        +----------------------------------------------+
                        |  IMG_2048.HEIC   12 / 48   PAUSED · 4032x3024 |
                        |  (Main Menu)  (|)  (|<)  (||)  (>|)  (v)      |   <- the dock (unchanged)

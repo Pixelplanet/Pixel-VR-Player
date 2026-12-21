@@ -16,7 +16,7 @@ namespace pixelvr::frame_step_plate {
 constexpr float kBelowBar = 0.174f;
 constexpr float kHalfH = 0.027f;
 constexpr float kMinHalfW = 0.16f;
-constexpr float kMaxHalfW = 0.40f;   // the flank pills' inner edges are at |x| 0.41 / 0.435
+constexpr float kMaxHalfW = 0.36f;   // the flank pills' inner edges are at |x| 0.375 (dock_layout.hpp)
 constexpr float kPadX = 0.040f;      // each side; the right one holds the busy dot
 constexpr float kMaxTextSize = 0.058f;  // line height: the digits stay inside the plate at any Text Size
 

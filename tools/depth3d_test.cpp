@@ -1,4 +1,5 @@
 #include "app/app.hpp"
+#include "gfx/dock_layout.hpp"
 #include "gfx/text_atlas.hpp"
 #include "gfx/ui_tokens.hpp"
 #include "media/depth3d.hpp"
@@ -1310,10 +1311,10 @@ static bool selfTestTuningPanel() {
 
     // 2. Layout geometry without and with filmstrip: non-overlapping cards, contained inside panel,
     //    readable track widths, and filmstrip stacking clearance.
-    constexpr float kDockTop = -0.95f + 0.23f;  // matches kBarY + kDockHalfH
-    constexpr float kDockHw = 0.92f;
-    constexpr float kGap = 0.024f;
-    constexpr float kFilmstripH = 0.104f;
+    constexpr float kDockTop = pixelvr::dock::kBarY + pixelvr::dock::kDockHalfH;
+    constexpr float kDockHw = pixelvr::dock::kDockHalfW;  // (the narrow dock: 0.80 since 2026-12-21)
+    constexpr float kGap = pixelvr::dock::kStripGapY;
+    constexpr float kFilmstripH = pixelvr::dock::kFilmstripCellH;
     constexpr float kStripRoom = kGap + kFilmstripH + kGap;
 
     const Depth3DTuningLayout layNoStrip = depth3dComputeTuningLayout(kDockTop + kGap, kDockHw, kGap);
