@@ -1,5 +1,6 @@
 #include "app/app.hpp"
 #include "app/file_ops.hpp"
+#include "gfx/screen_picker_layout.hpp"
 #include "app/folder_media.hpp"
 #include "app/vault_crypto.hpp"
 #include "app/vault_manager.hpp"
@@ -6677,6 +6678,7 @@ void App::updateFrameStepHold(const XrInputState& in, std::chrono::steady_clock:
     const bool held = in.selectHeld && renderer_.pointerButton() == want;
     const int d = frameStepRepeat_.update(nowT, held, es);
     if (d == 0) return;
+    engine.setStepDecodeBudget(stepDecodeBudget(selectedScreen_));  // (paces a scan while other screens play)
     if (!(d < 0 ? engine.stepBackward() : engine.stepForward())) {
         frameStepRepeat_.refused();  // (the frame step is not possible here: the plate says so)
         return;
@@ -7063,20 +7065,50 @@ bool App::decoderBudgetAllows(const std::string& path) const {
     return used + add <= kBudget;
 }
 
+double App::stepDecodeBudget(int slot) const {
+    constexpr double kBudget = 1.0e9;  // (decoderBudgetAllows)
+    constexpr double kMinBudget = 0.25e9;
+    double used = 0.0;
+    bool others = false;
+#ifdef PIXELVR_HAVE_MEDIA
+    for (int i = 0; i < VulkanRenderer::kMaxVideoSlots; ++i) {
+        const ScreenState& sc = screens_[i];
+        if (i == slot || !sc.open || sc.opening || sc.web || sc.picture || sc.engine.audioOnly() || sc.engine.paused()) continue;
+        if (sc.engine.codecName().find("(hw)") == std::string::npos) continue;  // (software: not the Iris core)
+        const double fps = sc.engine.frameRate() > 0.0 ? sc.engine.frameRate() : 30.0;
+        used += static_cast<double>(sc.engine.width()) * sc.engine.height() * fps;
+        others = true;
+    }
+#else
+    (void)slot;
+#endif
+    return others ? std::max(kMinBudget, kBudget - used) : 0.0;
+}
+
 void App::openPlayTargetMenu(const std::string& path) {
+    constexpr int kSlots = VulkanRenderer::kMaxVideoSlots;
     pendingPlayPath_ = path;
     actionMenu_.visible = true;
     actionMenu_.page = menupage::ScreenPicker;
     actionMenu_.title = "Play on which screen?";
     actionMenu_.subtitle = std::filesystem::path(path).filename().string();
-    // One entry per screen slot ("Replace" = playing now, "Add" = empty), then
+    // One entry per screen slot ("Replace" = playing now, "Add" = empty, "-" = not offered), then
     // Cancel; the renderer draws them as live preview tiles.
     actionMenu_.options.clear();
-    for (int slot = 0; slot < VulkanRenderer::kMaxVideoSlots; ++slot) {
+    for (int slot = 0; slot < kSlots; ++slot) {
         actionMenu_.options.push_back(slotActive(slot) ? "Replace" : "Add");
     }
     actionMenu_.options.push_back("Cancel");
-    actionMenu_.selectedOption = selectedScreen_;
+    actionMenu_.pickerWhere.assign(kSlots, std::string());
+    actionMenu_.pickerWhereBrief.assign(kSlots, std::string());
+    // The new screen: the first free slot (the same test as the "Add" entries). It is focused first, so
+    // A adds a screen and never replaces one by accident; without a free slot the selected screen is.
+    int newSlot = -1;
+    for (int slot = 0; slot < kSlots && newSlot < 0; ++slot) {
+        if (!slotActive(slot)) newSlot = slot;
+    }
+    actionMenu_.selectedOption = newSlot >= 0 ? newSlot : selectedScreen_;
+    actionMenu_.pickerAddBlocked = newSlot >= 0 && !decoderBudgetAllows(path);
     // Show the screens where they are (arranged or freely placed), seen from
     // the view. Only while all of them are reasonably in front: a screen far
     // to the side or behind would squeeze the preview, so the plain row of
@@ -7084,25 +7116,30 @@ void App::openPlayTargetMenu(const std::string& path) {
     constexpr float kMaxYawOff = 1.22f;    // ~70 degrees
     constexpr float kMaxPitchOff = 0.87f;  // ~50 degrees
     const float* pivot = renderer_.screenPivot();
+    // (A layout that starts with the new screen is built around the view, as joinArrangement does.)
     const float anchorYaw = arrangementActive_ ? arrangement_.yaw : renderer_.screenYaw();
     const float anchorPitch = arrangementActive_ ? arrangement_.pitch : renderer_.recenterPitch();
     bool spatial = !(screens_[0].open && screens_[0].projection != 0);
-    VulkanRenderer::ScreenPlacement pls[VulkanRenderer::kMaxVideoSlots];
-    for (int slot = 0; slot < VulkanRenderer::kMaxVideoSlots && spatial; ++slot) {
+    VulkanRenderer::ScreenPlacement pls[kSlots];
+    auto mainPose = [&]() {  // the main screen on its recenter-anchored pose
+        VulkanRenderer::ScreenPlacement pl;
+        const float* fw = renderer_.screenForward();
+        const float d = renderer_.screenDistance();
+        for (int k = 0; k < 3; ++k) pl.center[k] = pivot[k] + fw[k] * d;
+        pl.yaw = renderer_.screenYaw();
+        pl.pitch = renderer_.recenterPitch();
+        pl.scale = 1.0f;
+        pl.curvature = renderer_.screenCurvature();
+        pl.stereo = rendererStereo(screens_[0].stereo);
+        pl.active = true;
+        return pl;
+    };
+    for (int slot = 0; slot < kSlots && spatial; ++slot) {
         if (!screens_[slot].open && !screens_[slot].opening) continue;  // a loading screen has its place
         VulkanRenderer::ScreenPlacement pl = renderer_.screenPlacement(slot);
         if (!pl.active) {
             if (slot > 0) continue;  // not placed (should not happen for an open screen)
-            // Main screen on its recenter-anchored pose.
-            const float* fw = renderer_.screenForward();
-            const float d = renderer_.screenDistance();
-            for (int k = 0; k < 3; ++k) pl.center[k] = pivot[k] + fw[k] * d;
-            pl.yaw = renderer_.screenYaw();
-            pl.pitch = renderer_.recenterPitch();
-            pl.scale = 1.0f;
-            pl.curvature = renderer_.screenCurvature();
-            pl.stereo = rendererStereo(screens_[slot].stereo);
-            pl.active = true;
+            pl = mainPose();
         }
         const float dx = pl.center[0] - pivot[0];
         const float dy = pl.center[1] - pivot[1];
@@ -7113,31 +7150,96 @@ void App::openPlayTargetMenu(const std::string& path) {
         if (std::fabs(yawOff) > kMaxYawOff || std::fabs(pitchOff) > kMaxPitchOff) spatial = false;
         pls[slot] = pl;
     }
-    if (spatial && !arrangementActive_) {
-        // Free placement: empty slots appear as "+" tiles where a new screen
-        // would open (screen 2 left of the others, screen 3 right).
-        for (int slot = 1; slot < VulkanRenderer::kMaxVideoSlots; ++slot) {
-            if (!screens_[slot].open) pls[slot] = newScreenPlacement(slot);
+    const screen_join::JoinInput join = joinInput(newSlot);
+    screen_join::JoinPlan plan;
+    const char* mode = !spatial ? "tiles" : (arrangementActive_ ? "layout" : "free");
+    if (spatial && newSlot >= 0) {
+        plan = screen_join::planJoin(join);
+        if (!plan.layout) {
+            // Free placement (a screen was moved out of the layout): every free slot where a new screen
+            // would open (screen 2 left of the others, screen 3 right, the main screen in front). A slot
+            // that still has its own place (a minimized music screen) opens there (loadMedia, openPicture
+            // and loadWeb keep an active placement), so its tile and caption show that place.
+            const auto spotOf = [&](int slot, const VulkanRenderer::ScreenPlacement& pl) {
+                const float dx = pl.center[0] - pivot[0];
+                const float dy = pl.center[1] - pivot[1];
+                const float dz = pl.center[2] - pivot[2];
+                const float len = std::max(std::sqrt(dx * dx + dy * dy + dz * dz), 1e-3f);
+                screen_join::Spot s;
+                s.slot = slot;
+                s.x = -wrapAngle(std::atan2(-dx, -dz) - anchorYaw);  // (yaw grows to the left)
+                s.y = std::asin(std::clamp(dy / len, -1.0f, 1.0f)) - anchorPitch;
+                return s;
+            };
+            for (int slot = 0; slot < kSlots; ++slot) {
+                if (slotActive(slot)) continue;
+                const bool ownPlace = slot > 0 && renderer_.screenPlacement(slot).active;
+                pls[slot] = slot == 0 ? (renderer_.screenPlacement(0).active ? renderer_.screenPlacement(0) : mainPose())
+                            : ownPlace ? renderer_.screenPlacement(slot)
+                                       : newScreenPlacement(slot);
+                screen_join::Where w;
+                if (ownPlace) {
+                    std::vector<screen_join::Spot> others;
+                    for (int s : join.busyLeftToRight) {
+                        if (s != slot && pls[s].active) others.push_back(spotOf(s, pls[s]));
+                    }
+                    w = screen_join::describeFreeAt(spotOf(slot, pls[slot]), others);
+                } else {
+                    w = screen_join::describeFree(slot, join.busyLeftToRight);
+                }
+                actionMenu_.pickerWhere[static_cast<std::size_t>(slot)] = w.full;
+                actionMenu_.pickerWhereBrief[static_cast<std::size_t>(slot)] = w.brief;
+            }
+        } else {
+            // A layout (in use, or starting with this screen): every screen where it will sit once the
+            // new one is added (nothing moves under the laser), the new one in the spot it joins. The
+            // other free slots are not offered, so the preview always matches the result.
+            mode = arrangementActive_ ? "layout" : "new layout";
+            VulkanRenderer::ScreenPlacement live[kSlots];
+            for (int slot = 0; slot < kSlots; ++slot) live[slot] = pls[slot];
+            computeArrangement(plannedArrangement(plan), pls);
+            for (int slot = 0; slot < kSlots; ++slot) {
+                // (A screen on show outside the layout stays where it is.)
+                if (!pls[slot].active && slotActive(slot)) pls[slot] = live[slot];
+                if (slot != newSlot && !slotActive(slot)) actionMenu_.options[static_cast<std::size_t>(slot)] = "-";
+            }
+            const screen_join::Where w = screen_join::describe(plan, newSlot);
+            actionMenu_.pickerWhere[static_cast<std::size_t>(newSlot)] = w.full;
+            actionMenu_.pickerWhereBrief[static_cast<std::size_t>(newSlot)] = w.brief;
+        }
+        // Every offered "Add" must have its tile: otherwise the plain row of tiles (never a card beside
+        // the preview again).
+        for (int slot = 0; slot < kSlots && spatial; ++slot) {
+            const VulkanRenderer::ScreenPlacement& pl = pls[slot];
+            if (actionMenu_.options[static_cast<std::size_t>(slot)] != "Add") continue;
+            if (!pl.active || !std::isfinite(pl.center[0]) || !std::isfinite(pl.center[1]) ||
+                !std::isfinite(pl.center[2]) || !(pl.scale > 0.0f)) {
+                PIXELVR_LOG_WARN("Screen picker: new screen %d has no place in the preview; row of tiles", slot + 1);
+                spatial = false;
+                mode = "tiles";
+                for (int s = 0; s < kSlots; ++s) {
+                    if (!slotActive(s)) actionMenu_.options[static_cast<std::size_t>(s)] = "Add";
+                }
+            }
         }
     }
-    if (spatial && arrangementActive_) {
-        // Layout in use: show it as it will be once a screen is added, with
-        // the next free slot as a "+" tile in the spot it will join (other free
-        // slots are left out so the preview always matches the result).
-        int freeSlot = -1;
-        for (int slot = 0; slot < VulkanRenderer::kMaxVideoSlots; ++slot) {
-            if (screens_[slot].open) continue;
-            if (freeSlot < 0) freeSlot = slot;
-            else actionMenu_.options[static_cast<std::size_t>(slot)] = "-";
-        }
-        if (freeSlot >= 0 && !inArrangement(freeSlot)) {
-            Arrangement joined = arrangement_;
-            addToArrangement(joined, freeSlot);  // as joinArrangement will: the preview matches
-            computeArrangement(joined, pls);
-        }
+    {
+        // What the picker shows (no names): which state led to it, for a report from the headset.
+        auto list = [](const std::vector<int>& v) {
+            std::string out = "{";
+            for (std::size_t i = 0; i < v.size(); ++i) out += (i ? "," : "") + std::to_string(v[i] + 1);
+            return out + "}";
+        };
+        const auto at = std::find(plan.order.begin(), plan.order.end(), newSlot);
+        const int pos = at != plan.order.end() ? static_cast<int>(at - plan.order.begin()) : -1;
+        PIXELVR_LOG_INFO("Screen picker: %s, open %s, layout %s (preset %d), new screen %d at position %d of %s, stale %s%s",
+                         mode, list(join.busyLeftToRight).c_str(), list(arrangement_.order).c_str(),
+                         static_cast<int>(arrangement_.preset), newSlot + 1, pos, list(plan.order).c_str(),
+                         list(plan.pruned).c_str(), actionMenu_.pickerAddBlocked ? ", no decoder capacity" : "");
     }
     if (spatial) {
-        renderer_.setArrangePreview(pls, pivot, anchorYaw, anchorPitch, -1, arrangementActive_ && arrangement_.snap);
+        const bool snap = arrangementActive_ ? arrangement_.snap : (plan.layout && arrangement_.snap);
+        renderer_.setArrangePreview(pls, pivot, anchorYaw, anchorPitch, -1, snap);
     }
     renderer_.setPickerSpatial(spatial);
 }
@@ -7978,7 +8080,9 @@ void App::stepListSelection(int dy, bool fresh) {
 }
 
 void App::navigatePicker(int dx, int dy, bool fresh) {
-    // "Play on which screen?": the tiles left to right as drawn, Cancel (option 3) below them.
+    // "Play on which screen?": Left / Right walk the tiles in reading order (rows top first, each left to
+    // right, as drawn), Up / Down go to the nearest tile in the row above / below, Down from the bottom
+    // row to Cancel (option 3) and Up from Cancel back to the tile it came from.
     constexpr int kCancel = VulkanRenderer::kMaxVideoSlots;
     const std::vector<int> tiles = renderer_.pickerChoicesLeftToRight();
     int& sel = actionMenu_.selectedOption;
@@ -7989,9 +8093,14 @@ void App::navigatePicker(int dx, int dy, bool fresh) {
         }
         return;
     }
-    if (dy > 0) {
-        pickerLastTile_ = sel;
-        sel = kCancel;
+    if (dy != 0) {
+        const int to = renderer_.pickerVerticalStep(sel, dy);
+        if (to == screen_picker::kBelow) {
+            pickerLastTile_ = sel;
+            sel = kCancel;
+        } else if (to >= 0) {
+            sel = to;
+        }
         return;
     }
     if (dx != 0 && !tiles.empty()) {
@@ -8120,40 +8229,54 @@ bool App::inArrangement(int slot) const {
     return std::find(arrangement_.order.begin(), arrangement_.order.end(), slot) != arrangement_.order.end();
 }
 
+screen_join::JoinInput App::joinInput(int slot) const {
+    screen_join::JoinInput in;
+    in.order = arrangement_.order;
+    in.preset = static_cast<int>(arrangement_.preset);
+    in.layoutActive = arrangementActive_;
+    in.layoutBroken = arrangementBroken_;
+    in.rowOfThreeChosen = rowOfThreeChosen_;
+    int order[VulkanRenderer::kMaxVideoSlots];
+    renderer_.screenOrderLeftToRight(order);
+    for (int s : order) {
+        if (slotActive(s)) in.busyLeftToRight.push_back(s);
+    }
+    in.slot = slot;
+    return in;
+}
+
+App::Arrangement App::plannedArrangement(const screen_join::JoinPlan& plan) const {
+    Arrangement a = arrangement_;
+    if (!arrangementActive_) {
+        // A new layout starts in front of the view (as joinArrangement does).
+        a.yaw = renderer_.screenYaw();
+        a.pitch = renderer_.recenterPitch();
+        a.dist = renderer_.screenDistance();
+        a.scale = 1.0f;
+        a.curvature = renderer_.screenCurvature();
+    }
+    a.order = plan.order;
+    a.preset = static_cast<ArrangePreset>(plan.preset);
+    return a;
+}
+
 void App::joinArrangement(int slot) {
     if (!multiScreenEnabled()) return;
     if (screens_[0].open && screens_[0].projection != 0) return;  // immersive plays alone
-    if (!arrangementActive_) {
-        if (arrangementBroken_) return;  // free placement until all screens close
-        // Start the layout (side by side, edge to edge unless the user picked
-        // another one) in front of the view with the screens already open.
-        arrangement_.order.clear();
-        int order[VulkanRenderer::kMaxVideoSlots];
-        renderer_.screenOrderLeftToRight(order);
-        for (int s : order) {
-            if (s != slot && screens_[s].open) arrangement_.order.push_back(s);
-        }
-        arrangement_.yaw = renderer_.screenYaw();
-        arrangement_.pitch = renderer_.recenterPitch();
-        arrangement_.dist = renderer_.screenDistance();
-        arrangement_.scale = 1.0f;
-        arrangement_.curvature = renderer_.screenCurvature();
+    // The same plan the screen picker previewed (screen_join.hpp): a layout starts (side by side, edge to
+    // edge unless the user picked another one) in front of the view with the screens already open, or the
+    // new screen joins the one in use; free placement after a screen was moved out of the layout.
+    const screen_join::JoinPlan plan = screen_join::planJoin(joinInput(slot));
+    if (!plan.layout) return;
+    for (int stale : plan.pruned) {
+        // A slot with nothing on it any more (a minimized music screen's old place): out of the layout,
+        // and its old place is no longer reserved (a later screen there gets a new one).
+        VulkanRenderer::ScreenPlacement pl = renderer_.screenPlacement(stale);
+        pl.active = false;
+        renderer_.setScreenPlacement(stale, pl);
     }
-    if (!inArrangement(slot)) addToArrangement(arrangement_, slot);
-    applyArrangement(arrangement_);
-}
-
-void App::addToArrangement(Arrangement& a, int slot) const {
-    // A third screen: two below, one above is the standard (three in a row is wide and small).
-    if (a.order.size() == 2 && a.preset == ArrangePreset::SideBySide && !rowOfThreeChosen_) {
-        a.preset = ArrangePreset::TwoBelowOneAbove;
-    }
-    if (a.preset == ArrangePreset::TwoBelowOneAbove && a.order.size() == 2) {
-        // On top (position 0): the two playing screens stay side by side at {1, 2}.
-        a.order.insert(a.order.begin(), slot);
-    } else {
-        a.order.push_back(slot);
-    }
+    if (!plan.pruned.empty()) PIXELVR_LOG_INFO("Layout: %zu stale position(s) dropped", plan.pruned.size());
+    applyArrangement(plannedArrangement(plan));
 }
 
 void App::leaveArrangement(int slot) {

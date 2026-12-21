@@ -1,6 +1,7 @@
 #pragma once
 
 #include "app/music_queue.hpp"
+#include "gfx/screen_picker_layout.hpp"
 #include "gfx/text_atlas.hpp"
 #include "media/depth3d.hpp"
 #include "ui/button_labels.hpp"
@@ -218,16 +219,6 @@ public:
     // "Play on which screen?" (page 6): true = show the screens as arranged
     // (preview set with setArrangePreview) instead of a row of tiles.
     void setPickerSpatial(bool spatial) { pickerSpatial_ = spatial; }
-    // Picker: an empty slot with no preview tile of its own gets the "Add" card.
-    bool pickerAddCardShown() const {
-        for (int slot = 0; slot < kMaxVideoSlots; ++slot) {
-            if (slot < static_cast<int>(actionMenu_.options.size()) &&
-                actionMenu_.options[static_cast<std::size_t>(slot)] == "Add" && !arrangePreview_[slot].active) {
-                return true;
-            }
-        }
-        return false;
-    }
     // Multi-screen mode: outlines + "selected" highlight; ambilight follows the
     // selected screen.
     // Video screen under the laser (multi-screen mode, no UI in the way), or -1.
@@ -665,10 +656,11 @@ public:
     // slideshow and for a "Play Folder" video playlist. The app keeps the row (app/filmstrip.hpp: each
     // item as wide as its picture, the same gap between all) and hands over the items in view with their
     // places; the renderer draws them cut at the strip's edges and says what the laser is on.
-    static constexpr int kFilmstripCells = 9;            // the strip is as wide as this many 16:9 cells
-    static constexpr float kFilmstripPitch = 0.160f;    // a 16:9 cell plus the gap
-    static constexpr float kFilmstripCellW = 0.150f;    // a 16:9 cell (the widest any item is)
-    static constexpr float kFilmstripCellH = 0.084f;    // (the tallest)
+    // (Mirrored in gfx/dock_layout.hpp, static_asserted in vulkan_renderer.cpp.)
+    static constexpr int kFilmstripCells = 7;            // the strip is as wide as this many 16:9 cells
+    static constexpr float kFilmstripPitch = 0.206f;    // a 16:9 cell plus the gap
+    static constexpr float kFilmstripCellW = 0.194f;    // a 16:9 cell (the widest any item is)
+    static constexpr float kFilmstripCellH = 0.109f;    // (the tallest)
     static constexpr float kFilmstripGap = kFilmstripPitch - kFilmstripCellW;
     static constexpr float kFilmstripStripW = kFilmstripCells * kFilmstripPitch - kFilmstripGap;
     // Items handed over at most (the strip full of the narrowest ones, plus one beyond each edge).
@@ -1082,6 +1074,12 @@ public:
         // SettingPicker: per option its explanation (wrapped in full under the option's name); the
         // option in use has optionKinds[i] & 16. The subtitle is the setting's own explanation.
         std::vector<std::string> optionNotes;
+        // ScreenPicker: per screen slot, where "Add" opens it ("(opens above screens 1 and 2)") and the
+        // short form for when that does not fit ("(on top)"); pickerAddBlocked: no decoder capacity is
+        // left (the new screen's tile is dimmed and its caption says so).
+        std::vector<std::string> pickerWhere;
+        std::vector<std::string> pickerWhereBrief;
+        bool pickerAddBlocked = false;
     };
     // SettingPicker: the "more above / below" bars while its options scroll (actionMenuBtnHovered).
     static constexpr int kPickerScrollUp = 900, kPickerScrollDown = 901;
@@ -1098,8 +1096,14 @@ public:
     bool actionMenuInside() const { return actionMenuInside_; }
     // The laser is on the dialog's close X (top-right corner; the share editor reports its own as 8).
     bool actionMenuCloseHovered() const { return actionMenuCloseHovered_; }
-    // "Play on which screen?": the slots shown as choices, left to right as drawn.
+    // "Play on which screen?": the slots shown as choices in reading order as drawn (rows top first, each
+    // left to right).
     std::vector<int> pickerChoicesLeftToRight() const;
+    // Up (dy < 0) / Down (dy > 0) from screen tile `slot`: the nearest tile in the row above / below,
+    // screen_picker::kBelow past the bottom row (Cancel), screen_picker::kNone where there is none.
+    int pickerVerticalStep(int slot, int dy) const;
+    // The spatial picker's fitted tiles (slot ids and panel rects) as last drawn.
+    void pickerTileRects(std::vector<int>& ids, std::vector<screen_picker::Rect>& rects) const;
     // Arrange Screens: the swap arrows drawn in the preview (hover ids, kSwapIdBase + a * 3 + b).
     int arrangeSwapCount() const { return arrangeArrowCount_; }
     int arrangeSwapId(int k) const {

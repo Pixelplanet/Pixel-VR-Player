@@ -11,6 +11,9 @@
 #include <iomanip>
 #include <iostream>
 #include <iterator>
+#include <map>
+#include <random>
+#include <string>
 #include <string_view>
 #include <thread>
 #include <unistd.h>
@@ -28,6 +31,44 @@ using Status = MediaEngine::FrameStepStatus;
 using Clock = std::chrono::steady_clock;
 using namespace std::chrono_literals;
 
+// A 64-bit FNV-1a hash of a picture's visible 8-bit Y, U and V samples (in that order, row by row), the same
+// for a planar 4:2:0 frame and the engine's NV12 copy, so a stepped picture is compared pixel for pixel
+// with the straight software decode (--checksum).
+struct PlaneHash {
+    uint64_t h = 1469598103934665603ull;
+    void add(const uint8_t* p, size_t n) {
+        for (size_t i = 0; i < n; ++i) {
+            h ^= p[i];
+            h *= 1099511628211ull;
+        }
+    }
+    void add(uint8_t v) {
+        h ^= v;
+        h *= 1099511628211ull;
+    }
+};
+uint64_t hashPlanar(const AVFrame& f) {
+    PlaneHash ph;
+    for (int y = 0; y < f.height; ++y) ph.add(f.data[0] + static_cast<ptrdiff_t>(y) * f.linesize[0], static_cast<size_t>(f.width));
+    for (int plane = 1; plane <= 2; ++plane) {
+        for (int y = 0; y < f.height / 2; ++y) {
+            ph.add(f.data[plane] + static_cast<ptrdiff_t>(y) * f.linesize[plane], static_cast<size_t>(f.width / 2));
+        }
+    }
+    return ph.h;
+}
+uint64_t hashNv12(const pixelvr::VideoFrame& f) {
+    PlaneHash ph;
+    ph.add(f.y.data(), f.y.size());
+    for (int k = 0; k < 2; ++k) {
+        for (int y = 0; y < f.height / 2; ++y) {
+            const uint8_t* row = f.uv.data() + static_cast<size_t>(y) * f.width;
+            for (int x = 0; x < f.width / 2; ++x) ph.add(row[2 * x + k]);
+        }
+    }
+    return ph.h;
+}
+
 struct Reference {
     AVFormatContext* format = nullptr;
     AVCodecContext* codec = nullptr;
@@ -37,6 +78,9 @@ struct Reference {
     std::vector<int64_t> keys;  // keyframe timestamps (decode order = presentation order for these)
     size_t repeatedStamps = 0;
     double tick = 0.0;
+    bool hashing = false;                  // --checksum: hashes of every distinct timestamp (its first picture)
+    bool hashable = true;                  // 8-bit planar 4:2:0 output (else no hashes)
+    std::map<int64_t, uint64_t> hashes;
 
     ~Reference() {
         av_frame_free(&frame);
@@ -67,6 +111,10 @@ struct Reference {
                     ? frame->best_effort_timestamp : frame->pts;
                 if (pts == AV_NOPTS_VALUE || (!raw.empty() && pts < raw.back())) return false;
                 raw.push_back(pts);
+                if (hashing) {
+                    if (frame->format != AV_PIX_FMT_YUV420P && frame->format != AV_PIX_FMT_YUVJ420P) hashable = false;
+                    else if (hashes.find(pts) == hashes.end()) hashes[pts] = hashPlanar(*frame);
+                }
                 if (frame->flags & AV_FRAME_FLAG_KEY) keys.push_back(pts);
                 av_frame_unref(frame);
             }
@@ -95,6 +143,9 @@ struct Consumer {
     int64_t stamp = AV_NOPTS_VALUE;
     int width = 0;
     uint64_t serial = 0;
+    bool hashing = false;  // --checksum: hash every CPU picture taken
+    bool hashed = false;   // the last picture was hashed (a CPU copy)
+    uint64_t hash = 0;
 
     bool poll(MediaEngine& media) {
         if (media.needsFrameRelease()) media.confirmFrameRelease();
@@ -105,11 +156,14 @@ struct Consumer {
             stamp = gpu.ptsTicks;
             width = gpu.width - gpu.crop[0] - gpu.crop[2];
             serial = gpu.serial;
+            hashed = false;
         } else {
             if (!media.latestFrame(cpu)) return false;
             stamp = cpu.ptsTicks;
             width = cpu.width;
             serial = cpu.serial;
+            hashed = hashing && !cpu.y.empty();
+            if (hashed) hash = hashNv12(cpu);
         }
         return true;
     }
@@ -500,9 +554,35 @@ bool runScrub(const char* path, double at, int n, bool pairs, const ScrubOptions
     return true;
 }
 
-bool run(const char* path, double at, int n, bool pairs, bool edges, int holdMs) {
+// Step mode options (FRAME_STEP_HW_PLAN.md section 10.2): where the engine steps (--hw: the screen's own
+// hardware session only, a step it cannot make fails; --cpu: the software step decoder as before), pixel
+// checks against the straight decode (--checksum: the engine copies 8-bit pictures to the CPU instead of
+// handing dma-bufs, so they can be hashed), --mixed <seed> (200 random steps, each checked), --probe (one
+// back and one forward step with the session's numbers, nothing else), --power (rail power while holding).
+struct StepOptions {
+    int mode = 0;
+    bool checksum = false;
+    long mixedSeed = -1;
+    bool probe = false;
+    bool power = false;
+};
+
+void printStepStats(const char* when, const MediaEngine& media) {
+    const auto st = media.stepStats();
+    std::cout << "Step stats " << when << ": " << (st.hardware ? "hardware session" : "software") << ", " << st.steps
+              << " hw steps (" << st.windowHits << " from the window, " << st.scans << " scans, slowest " << st.maxScanMs
+              << " ms), fed " << st.fed << ", stale " << st.stale << ", pushes " << st.pushes << ", edges " << st.edges
+              << ", handed to software " << st.handedOver << ", hw opens " << media.decoderOpenCount()
+              << (st.why.empty() ? "" : " (" + st.why + ")") << '\n';
+}
+
+bool run(const char* path, double at, int n, bool pairs, bool edges, int holdMs, const StepOptions& opt) {
     std::atomic<uint64_t> audioSamples{0};
+    if (opt.checksum) unsetenv("PIXELVR_DRM_PRIME");  // (8-bit hardware pictures come as NV12 copies)
     MediaEngine media;
+    media.setStepPathMode(opt.mode);
+    pixelvr::PowerMonitor power;
+    if (opt.power) power.start(std::string(), std::string());
 #ifdef PIXELVR_HAVE_PULSE
     media.setAudioSinkForTest([&](const int16_t*, size_t frames) { audioSamples.fetch_add(frames); });
 #endif
@@ -511,9 +591,26 @@ bool run(const char* path, double at, int n, bool pairs, bool edges, int holdMs)
         !check(media.frameSequential() == pairs, "unexpected frame-sequential mode")) return false;
     media.setPaused(true);
     Reference reference;
+    reference.hashing = opt.checksum && !pairs;
     if (!check(reference.decode(path, media.currentVideoStream(), pairs), "straight decode failed")) return false;
+    if (opt.checksum) {
+        if (!check(reference.hashable && !reference.hashes.empty(), "--checksum: the straight decode is not 8-bit 4:2:0")) return false;
+        size_t distinct = 0;
+        uint64_t prev = 0;
+        for (size_t i = 0; i < reference.stamps.size(); ++i) {
+            const uint64_t h = reference.hashes[reference.stamps[i]];
+            if (i == 0 || h != prev) ++distinct;
+            prev = h;
+        }
+        std::cout << "Checksums: " << distinct << " of " << reference.stamps.size()
+                  << " neighbouring pictures differ (the hash tells them apart)\n";
+        if (!check(distinct * 10 >= reference.stamps.size() * 9, "--checksum: too many neighbours look alike for the hash to tell")) {
+            return false;
+        }
+    }
 
     Consumer consumer;
+    consumer.hashing = opt.checksum;
     media.seek(at);
     if (!check(consumer.wait(media, true), "paused seek produced no picture") ||
         !check(held(media, consumer, 70ms), "paused seek delivered extra pictures")) return false;
@@ -524,39 +621,104 @@ bool run(const char* path, double at, int n, bool pairs, bool edges, int holdMs)
     if (pairs && !check(consumer.width == 2 * reference.codec->width, "a single eye was presented")) return false;
     std::cout << std::fixed << std::setprecision(3) << reference.codec->width << 'x' << reference.codec->height
               << " | distinct reference timestamps " << reference.stamps.size()
-              << " | repeated " << reference.repeatedStamps << " | anchor "
+              << " | repeated " << reference.repeatedStamps << " | keyframes " << reference.keys.size() << " | anchor "
               << *anchor * reference.tick << " s | requested " << at << " s\n";
+    std::cout << "Decoder: " << media.codecName() << (media.drmActive() ? " (zero-copy)" : "") << '\n';
+    if (opt.checksum && !check(media.codecName().find("(hw)") != std::string::npos || opt.mode == 2,
+                               "--checksum: the engine does not decode on the hardware")) return false;
+    // The hardware session is opened once for the file and once per seek; stepping opens nothing.
+    uint32_t opens = media.decoderOpenCount();
+    const auto noNewOpens = [&](const char* what) {
+        if (opt.mode != 1) return true;
+        const auto st = media.stepStats();
+        return check(media.decoderOpenCount() == opens && st.handedOver == 0, what);
+    };
 
     const auto request = [&](int direction) { return direction < 0 ? media.stepBackward() : media.stepForward(); };
+    const auto pictureMatches = [&](int64_t expected) {
+        if (!opt.checksum) return true;
+        if (!check(consumer.hashed, "--checksum: a stepped picture came as a dma-buf (no CPU copy to compare)")) return false;
+        const auto it = reference.hashes.find(expected);
+        return check(it != reference.hashes.end() && it->second == consumer.hash,
+                     "a stepped picture differs from the straight decode's picture at its timestamp");
+    };
+    bool quiet = false;  // (--mixed: one line per 20 steps)
     const auto step = [&](int direction, int64_t expected, std::vector<double>& latencies) {
         const auto t0 = Clock::now();
         const int64_t before = consumer.stamp;
         const uint64_t serial = consumer.serial;
-        if (!check(request(direction), "step request was refused") ||
+        if (!request(direction)) printStepStats("at the refusal", media);
+        else if (!check(media.frameStepState().status == Status::Busy, "a step request did not start")) return false;
+        if (!check(media.frameStepState().status == Status::Busy, "step request was refused") ||
             !check(media.frameStepState().status == Status::Busy && !request(-direction), "busy presses were not ignored") ||
             !check(consumer.wait(media), "step did not deliver a frame")) return false;
         const auto state = media.frameStepState();
         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
-        std::cout << (direction < 0 ? "back " : "forward ") << consumer.stamp * reference.tick << " s ("
-                  << consumer.stamp << " ticks), expected " << expected << ", " << ms << " ms\n";
+        if (!quiet) {
+            std::cout << (direction < 0 ? "back " : "forward ") << consumer.stamp * reference.tick << " s ("
+                      << consumer.stamp << " ticks), expected " << expected << ", " << ms << " ms"
+                      << (media.stepUsesHardware() ? " [hw]" : media.drmActive() ? "" : " [cpu]") << '\n';
+        }
         if (!check(consumer.stamp == expected && (direction < 0 ? consumer.stamp < before : consumer.stamp > before),
                    "step skipped, repeated or reversed a reference timestamp") ||
             !check(consumer.serial > serial && state.status == Status::Stepped && state.direction == direction &&
                    media.paused() && std::abs(state.position - expected * reference.tick) <= reference.tick * 0.01,
                    "step state disagrees with presentation") ||
-            !check(!pairs || consumer.width == 2 * reference.codec->width, "step presented a single eye")) return false;
+            !check(!pairs || consumer.width == 2 * reference.codec->width, "step presented a single eye") ||
+            !pictureMatches(expected)) return false;
         latencies.push_back(ms);
         return true;
     };
 
     std::vector<double> back, forward;
     auto expected = anchor;
+    if (opt.probe) {
+        // Stage 0 (FRAME_STEP_HW_PLAN.md section 11): one jump back and one step forward, with the numbers.
+        printStepStats("before", media);
+        if (!step(-1, *--expected, back)) return false;
+        printStepStats("after one back step", media);
+        if (!step(1, *++expected, forward)) return false;
+        printStepStats("after one forward step", media);
+        if (!noNewOpens("--probe: the steps opened a decoder or went to software")) return false;
+        std::cout << "PASS: probe\n";
+        return true;
+    }
     for (int i = 0; i < n; ++i) if (!step(-1, *--expected, back)) return false;
     for (int i = 0; i < n; ++i) if (!step(1, *++expected, forward)) return false;
     reportLatencies("Backward", back);
     reportLatencies("Forward after backward", forward);
+    printStepStats("after the round trip", media);
+    if (opt.mode == 1 && !check(media.stepUsesHardware(), "--hw: the pause did not step on the hardware session")) return false;
+    if (opt.mode == 2 && !check(!media.stepUsesHardware() && media.stepStats().steps == 0, "--cpu: a step went to the hardware")) {
+        return false;
+    }
+    if (!noNewOpens("--hw: the steps opened a decoder or went to software")) return false;
     if (!check(held(media, consumer, 70ms) && audioSamples.load() == pausedSamples,
                "picture or audio advanced without a step")) return false;
+
+    if (opt.mixedSeed >= 0) {
+        // 200 random steps (60 % back), every one checked; the clip's edges turn the step around.
+        std::mt19937 rng(static_cast<uint32_t>(opt.mixedSeed));
+        std::vector<double> mixBack, mixForward;
+        quiet = true;
+        for (int i = 0; i < 200; ++i) {
+            int d = static_cast<int>(rng() % 100) < 60 ? -1 : 1;
+            if (d < 0 && expected == reference.stamps.begin()) d = 1;
+            if (d > 0 && std::next(expected) == reference.stamps.end()) d = -1;
+            const int64_t want = d < 0 ? *std::prev(expected) : *std::next(expected);
+            if (!step(d, want, d < 0 ? mixBack : mixForward)) {
+                std::cout << "(mixed step " << i << " " << (d < 0 ? "back" : "forward") << " from " << consumer.stamp << ")\n";
+                return false;
+            }
+            expected = d < 0 ? std::prev(expected) : std::next(expected);
+            if (i % 20 == 19) std::cout << "mixed: " << (i + 1) << " steps, at " << consumer.stamp * reference.tick << " s\n";
+        }
+        quiet = false;
+        reportLatencies("Mixed back", mixBack);
+        reportLatencies("Mixed forward", mixForward);
+        printStepStats("after the mixed steps", media);
+        if (!noNewOpens("--mixed: the steps opened a decoder or went to software")) return false;
+    }
 
     const auto playAt = [&](int64_t stamp) {
         media.setPaused(false);
@@ -564,11 +726,15 @@ bool run(const char* path, double at, int n, bool pairs, bool edges, int holdMs)
                    "Play did not complete its seek on the first presented frame")) return false;
         std::cout << "Play at " << consumer.stamp << " ticks, expected " << stamp << '\n';
         media.setPaused(true);
-        return check(consumer.stamp == stamp, "Play did not resume at the stepped frame");
+        const bool ok = check(consumer.stamp == stamp, "Play did not resume at the stepped frame") &&
+                        pictureMatches(stamp);
+        opens = media.decoderOpenCount();  // (Play's seek reopens the session)
+        return ok;
     };
 
     // Play supersedes a busy request and rejoins at the last frame actually shown.
-    const auto resume = std::prev(anchor);
+    expected = std::lower_bound(reference.stamps.begin(), reference.stamps.end(), consumer.stamp);
+    const auto resume = std::prev(expected);
     std::vector<double> transition;
     if (!step(-1, *resume, transition) || !check(media.stepBackward(), "could not start a step before Play")) {
         return false;
@@ -579,25 +745,71 @@ bool run(const char* path, double at, int n, bool pairs, bool edges, int holdMs)
     for (int i = 0; i < n && std::next(expected) != reference.stamps.end(); ++i) {
         if (!step(1, *++expected, mainForward)) return false;
     }
-    reportLatencies("Forward on playback decoder", mainForward);
+    reportLatencies("Forward after Play (a new pause)", mainForward);
+    if (!noNewOpens("--hw: forward steps after Play opened a decoder or went to software")) return false;
 
     // An ordinary seek supersedes a busy backward step and stays paused.
     if (!check(media.stepBackward(), "could not start the cancellation check")) return false;
     media.seek(at);
-    if (!check(consumer.wait(media, true) && consumer.stamp == *anchor &&
-               media.frameStepState().status == Status::Idle && held(media, consumer, 70ms),
-               "a cancelled step replaced the paused seek's picture")) return false;
+    {
+        const bool got = consumer.wait(media, true);
+        const auto st = media.frameStepState().status;
+        const bool still = held(media, consumer, 70ms);
+        if (!got || consumer.stamp != *anchor || st != Status::Idle || !still) {
+            std::cout << "(cancel check: picture " << got << " at " << consumer.stamp << ", anchor " << *anchor
+                      << ", status " << static_cast<int>(st) << ", held " << still << ")\n";
+            printStepStats("at the cancel check", media);
+        }
+        if (!check(got && consumer.stamp == *anchor && st == Status::Idle && still,
+                   "a cancelled step replaced the paused seek's picture")) return false;
+    }
+    opens = media.decoderOpenCount();
 
     if (edges) {
-        for (const int direction : {-1, 1}) {
-            const int64_t edge = direction < 0 ? reference.stamps.front() : reference.stamps.back();
+        // The first picture: back fails cleanly ("can't step"), forward and back again, Play from it.
+        {
+            const int64_t edge = reference.stamps.front();
             media.seek(edge * reference.tick);
             if (!check(consumer.wait(media, true) && consumer.stamp == edge, "could not seek to boundary") ||
-                !check(request(direction), "boundary step was not accepted") ||
+                !check(request(-1), "boundary step was not accepted") ||
                 !check(!consumer.wait(media) && media.frameStepState().status == Status::Failed && consumer.stamp == edge,
                        "boundary step did not fail cleanly")) return false;
-            if (direction < 0 && (!step(1, reference.stamps[1], transition) ||
-                                  !step(-1, edge, transition) || !playAt(edge))) return false;
+            opens = media.decoderOpenCount();
+            if (!step(1, reference.stamps[1], transition) || !step(-1, edge, transition)) return false;
+            if (!noNewOpens("--hw: steps at the first picture opened a decoder or went to software")) return false;
+            if (!playAt(edge)) return false;
+        }
+        // The last picture, reached by stepping (so the session is not drained at the end): forward fails
+        // cleanly, back works on the same session, forward again to the last.
+        {
+            const size_t count = reference.stamps.size();
+            const size_t k = std::min<size_t>(count - 1, 8);
+            const int64_t near = reference.stamps[count - 1 - k];
+            media.seek(near * reference.tick);
+            if (!check(consumer.wait(media, true) && consumer.stamp == near, "could not seek near the end")) return false;
+            opens = media.decoderOpenCount();
+            auto it = std::lower_bound(reference.stamps.begin(), reference.stamps.end(), near);
+            for (size_t i = 0; i < k; ++i) if (!step(1, *++it, transition)) return false;
+            const auto before = media.stepStats();
+            if (!check(request(1), "the last picture's forward step was not accepted") ||
+                !check(!consumer.wait(media) && media.frameStepState().status == Status::Failed &&
+                           consumer.stamp == reference.stamps.back(),
+                       "the forward step at the last picture did not fail cleanly")) return false;
+            const auto after = media.stepStats();
+            std::cout << "Last picture: forward failed cleanly (" << (after.pushes - before.pushes) << " keyframe copies pushed)\n";
+            if (!step(-1, reference.stamps[count - 2], transition) || !step(1, reference.stamps.back(), transition)) return false;
+            if (!noNewOpens("--hw: steps at the last picture opened a decoder or went to software")) return false;
+            printStepStats("at the end", media);
+            if (!playAt(reference.stamps.back())) return false;
+        }
+        if (opt.mode != 1) {
+            // A paused seek to the last picture drains the session at the end: forward fails cleanly.
+            const int64_t edge = reference.stamps.back();
+            media.seek(edge * reference.tick);
+            if (!check(consumer.wait(media, true) && consumer.stamp == edge, "could not seek to boundary") ||
+                !check(request(1), "boundary step was not accepted") ||
+                !check(!consumer.wait(media) && media.frameStepState().status == Status::Failed && consumer.stamp == edge,
+                       "boundary step did not fail cleanly")) return false;
         }
         // When the container ends beyond the last timestamp and the seek tolerance,
         // a paused seek to that endpoint must settle while holding the old picture.
@@ -619,24 +831,49 @@ bool run(const char* path, double at, int n, bool pairs, bool edges, int holdMs)
     // must be the exact neighbour, a busy engine must refuse a second request, and nothing may arrive
     // after the hold ends except the one step still running.
     if (holdMs > 0) {
+        PowerAverage pausedPower;
+        if (opt.power) {
+            media.seek(at);
+            if (!check(consumer.wait(media, true), "could not seek for the power baseline")) return false;
+            const auto p0 = Clock::now();
+            int sec = 2;
+            while (Clock::now() - p0 < 6s) {
+                consumer.poll(media);
+                if (Clock::now() - p0 >= std::chrono::seconds(sec)) {
+                    pausedPower.add(power.latest());
+                    ++sec;
+                }
+                std::this_thread::sleep_for(11ms);
+            }
+            pausedPower.print("paused (baseline)");
+        }
         for (const int direction : {-1, 1}) {
             media.seek(at);
             if (!check(consumer.wait(media, true) && consumer.stamp == *anchor, "could not seek back for the hold")) {
                 return false;
             }
+            opens = media.decoderOpenCount();
+            const auto statsBefore = media.stepStats();
             auto at_ = anchor;
             pixelvr::FrameStepRepeat repeat;
             const auto t0 = Clock::now();
             repeat.press(direction, 0, t0);
             int shown = 0;
             bool boundary = false;
+            std::vector<double> gaps;
+            auto lastShown = t0;
+            PowerAverage holdPower;
+            int sec = 1;
             const auto onFrame = [&] {
                 const bool past = direction < 0 ? at_ == reference.stamps.begin()
                                                 : std::next(at_) == reference.stamps.end();
                 if (!check(!past, "a held step went past the clip's edge")) return false;
                 at_ = direction < 0 ? std::prev(at_) : std::next(at_);
                 ++shown;
-                return check(consumer.stamp == *at_, "a held step skipped or repeated a frame");
+                const auto now = Clock::now();
+                gaps.push_back(std::chrono::duration<double, std::milli>(now - lastShown).count());
+                lastShown = now;
+                return check(consumer.stamp == *at_, "a held step skipped or repeated a frame") && pictureMatches(*at_);
             };
             while (Clock::now() - t0 < std::chrono::milliseconds(holdMs)) {
                 if (consumer.poll(media) && !onFrame()) return false;
@@ -653,6 +890,10 @@ bool run(const char* path, double at, int n, bool pairs, bool edges, int holdMs)
                     boundary = repeat.takeFailed();
                     break;
                 }
+                if (opt.power && Clock::now() - t0 >= std::chrono::seconds(sec)) {
+                    holdPower.add(power.latest());
+                    ++sec;
+                }
                 std::this_thread::sleep_for(1ms);
             }
             const double secs = std::chrono::duration<double>(Clock::now() - t0).count();
@@ -664,12 +905,64 @@ bool run(const char* path, double at, int n, bool pairs, bool edges, int holdMs)
             }
             if (consumer.poll(media) && !onFrame()) return false;
             if (!check(held(media, consumer, 150ms), "pictures kept coming after the hold ended")) return false;
+            const auto statsAfter = media.stepStats();
             std::cout << "Hold " << (direction < 0 ? "back" : "forward") << ": " << shown << " steps in " << secs
                       << " s = " << shown / secs << " steps/s" << (boundary ? " (stopped at the clip's edge)" : "")
-                      << '\n';
+                      << "; " << (statsAfter.windowHits - statsBefore.windowHits) << " from the window, "
+                      << (statsAfter.scans - statsBefore.scans) << " scans\n";
+            if (gaps.size() > 1) {
+                gaps.erase(gaps.begin());  // (the first waits for the repeat delay)
+                reportLatencies(direction < 0 ? "Hold back, picture to picture" : "Hold forward, picture to picture", gaps);
+            }
+            if (opt.power) holdPower.print(direction < 0 ? "while holding back" : "while holding forward");
             if (!check(shown / secs <= 10.5 + 1.0 / secs, "a hold stepped faster than 10 per second")) return false;
+            if (!noNewOpens("--hw: the hold opened a decoder or went to software")) return false;
         }
     }
+    // A pause's first hardware step handed over after its jump read the keyframe (as an open-GOP keyframe
+    // or trouble on the session would): Play while that step still runs in software, or after it failed,
+    // resumes at the shown picture, not where the jump left the demuxer. (Last: it counts as handed over.)
+    if (opt.mode != 2 && !pairs) {
+        for (const bool failing : {false, true}) {
+            if (!failing && opt.mode == 1) continue;  // (--hw: a handed-over step always fails)
+            media.seek(at);
+            if (!check(consumer.wait(media, true) && consumer.stamp == *anchor, "could not seek for the handover check")) {
+                return false;
+            }
+            if (failing) media.setStepPathMode(1);  // (the handed-over step fails instead of going to software)
+            media.forceStepHandOverForTest(true);
+            const int before = media.stepStats().handedOver;
+            if (!check(request(-1), "the handover check's step was not accepted")) return false;
+            const bool hw = media.stepUsesHardware();
+            const auto until = Clock::now() + 25s;
+            while (hw && media.stepStats().handedOver == before && media.frameStepState().status == Status::Busy &&
+                   Clock::now() < until) {
+                std::this_thread::sleep_for(1ms);
+            }
+            media.forceStepHandOverForTest(false);
+            media.setStepPathMode(opt.mode);
+            const auto status = media.frameStepState().status;
+            const bool handed = media.stepStats().handedOver > before;
+            if (!hw || !handed) {
+                std::cout << "Handover check skipped: the step " << (hw ? "did not jump on the session" : "went to software at once")
+                          << '\n';
+                consumer.wait(media);
+                break;
+            }
+            int64_t shown = *anchor;
+            if (status == Status::Stepped) {  // (the software step was already done: its picture is the shown one)
+                if (!check(consumer.wait(media), "the handed-over step did not deliver its picture")) return false;
+                shown = consumer.stamp;
+            } else if (!check(status == (failing ? Status::Failed : Status::Busy), "the handed-over step is in an unexpected state")) {
+                return false;
+            }
+            std::cout << "Handover check (" << (failing ? "the step failed" : status == Status::Busy ? "the software step still runs"
+                                                                                                    : "the software step was done")
+                      << "): Play\n";
+            if (!playAt(shown)) return false;
+        }
+    }
+    printStepStats("at the end of the run", media);
     std::cout << "PASS: " << 2 * n << " round-trip steps matched straight decode\n";
     return true;
 }
@@ -679,6 +972,7 @@ int main(int argc, char** argv) {
     bool pairs = false, edges = false, scrub = false;
     long holdMs = 0;
     ScrubOptions scrubOpt;
+    StepOptions stepOpt;
     const auto number = [&](int& i, double lo, double hi, double& out) {
         if (i + 1 >= argc) return false;
         char* e = nullptr;
@@ -691,9 +985,16 @@ int main(int argc, char** argv) {
         if (flag == "--fs3d") pairs = true;
         else if (flag == "--edges") edges = true;
         else if (flag == "--scrub") scrub = true;
-        else if (flag == "--hw") scrubOpt.mode = 1;
-        else if (flag == "--cpu") scrubOpt.mode = 2;
-        else if (flag == "--power") scrubOpt.power = true;
+        else if (flag == "--hw") scrubOpt.mode = stepOpt.mode = 1;
+        else if (flag == "--cpu") scrubOpt.mode = stepOpt.mode = 2;
+        else if (flag == "--power") scrubOpt.power = stepOpt.power = true;
+        else if (flag == "--checksum") stepOpt.checksum = true;
+        else if (flag == "--probe") stepOpt.probe = true;
+        else if (flag == "--mixed" && i + 1 < argc) {
+            char* e = nullptr;
+            stepOpt.mixedSeed = std::strtol(argv[++i], &e, 10);
+            if (e == argv[i] || *e != '\0' || stepOpt.mixedSeed < 0) argc = 0;
+        }
         else if (flag == "--quick") scrubOpt.quick = true;
         else if (flag == "--legacy") {
             scrubOpt.legacy = true;
@@ -716,6 +1017,7 @@ int main(int argc, char** argv) {
     }
     if (argc < 4) {
         std::cerr << "usage: frame_step_test <video> <pause-seconds> <steps> [--fs3d] [--edges] [--hold <ms>]\n"
+                     "                       [--hw | --cpu] [--checksum] [--mixed <seed>] [--probe] [--power]\n"
                      "       frame_step_test <video> <release-seconds> <previews> --scrub [--fs3d] [--hw | --cpu]\n"
                      "                       [--pace <ms>] [--drag-seconds <s>] [--speed <media s per s>] [--power] [--quick] [--legacy]\n";
         return 2;
@@ -726,5 +1028,5 @@ int main(int argc, char** argv) {
     const long steps = std::strtol(argv[3], &end, 10);
     if (end == argv[3] || *end != '\0' || steps < 1 || steps > 10000) return 2;
     if (scrub) return runScrub(argv[1], seconds, static_cast<int>(steps), pairs, scrubOpt) ? 0 : 1;
-    return run(argv[1], seconds, static_cast<int>(steps), pairs, edges, static_cast<int>(holdMs)) ? 0 : 1;
+    return run(argv[1], seconds, static_cast<int>(steps), pairs, edges, static_cast<int>(holdMs), stepOpt) ? 0 : 1;
 }

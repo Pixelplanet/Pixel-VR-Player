@@ -18,6 +18,7 @@
 #include "app/slideshow.hpp"
 #include "app/vault_crypto.hpp"
 #include "app/vault_manager.hpp"
+#include "gfx/dock_layout.hpp"
 #include "media/jpeg_orientation.hpp"
 #include "media/media_engine.hpp"
 #include "media/picture_decoder.hpp"
@@ -1783,8 +1784,11 @@ static void testFilmstripAndSteps() {
     check(s.step(3) == 3 && s.currentPath() == "d", "a queued +3 lands three items ahead");
     check(s.step(2) == 1 && s.currentPath() == "b", "and wraps around the folder");
 
-    // The filmstrip row: 16:9 cells 0.184 wide, gap 0.012, a 1.752 m strip (9 cells).
-    const float W = 0.184f, G = 0.012f, S = 9 * 0.196f - G;
+    // The filmstrip row as the renderer has it (gfx/dock_layout.hpp): 7 16:9 cells 0.194 wide, gap 0.012,
+    // a 1.430 m strip.
+    namespace dl = pixelvr::dock;
+    const float W = dl::kFilmstripCellW, G = dl::kFilmstripPitch - dl::kFilmstripCellW,
+                S = dl::kFilmstripCells * dl::kFilmstripPitch - G;
     auto near = [](float a, float b) { return std::fabs(a - b) < 0.002f; };
     FilmstripRow r;
     r.reset(600, S, G, W);
@@ -1792,7 +1796,7 @@ static void testFilmstripAndSteps() {
     check(near(r.scroll(), 0.5f * S) && r.itemAtX(-0.5f * S + 0.05f) == 0, "600 items: the strip starts at the first");
     int first = 0, last = -1;
     r.range(0.0f, first, last);
-    check(first == 0 && last == 8, "only the items in view are handed over (9 cells)");
+    check(first == 0 && last == dl::kFilmstripCells - 1, "only the items in view are handed over (7 cells)");
     r.setCurrent(12);
     r.tick(0.05f, false);
     check(r.scroll() > 0.5f * S && r.scroll() < r.itemCentre(12), "following: the strip glides toward the new current");

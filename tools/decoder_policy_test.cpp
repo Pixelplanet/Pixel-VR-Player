@@ -13,6 +13,7 @@
 
 #include "media/decoder_policy.hpp"
 #include "media/keyframe_feed.hpp"
+#include "media/step_window.hpp"
 
 #ifdef PIXELVR_HAVE_MEDIA
 #include "media/media_engine.hpp"
@@ -289,6 +290,186 @@ int main(int argc, char** argv) {
         expect("index: last entry near the end is trusted", indexEntryTrusted(true, 395, 400, 10), true);
         expect("index: last entry far from the end is not", indexEntryTrusted(true, 50, 400, 10), false);
         expect("index: last entry, unknown length: not", indexEntryTrusted(true, 50, 0, 10), false);
+    }
+
+    // ---- frame steps on the hardware session: which pause steps there, the breaker, deadlines, pacing ----
+    {
+        StepHwConditions ok;
+        ok.hardwareSession = true;
+        expect("step: a plain hardware session steps there", stepHwRefusal(ok) == nullptr, true);
+        const auto refused = [&](void (*set)(StepHwConditions&)) {
+            StepHwConditions c = ok;
+            set(c);
+            return stepHwRefusal(c) != nullptr;
+        };
+        expect("step: software decode -> cpu", refused([](StepHwConditions& c) { c.hardwareSession = false; }), true);
+        expect("step: forced software", refused([](StepHwConditions& c) { c.forcedSoftware = true; }), true);
+        expect("step: FS3D -> cpu", refused([](StepHwConditions& c) { c.frameSequential = true; }), true);
+        expect("step: VP9 -> cpu", refused([](StepHwConditions& c) { c.codecSupported = false; }), true);
+        expect("step: pause already in software", refused([](StepHwConditions& c) { c.needsSoftware = true; }), true);
+        expect("step: banned file -> cpu", refused([](StepHwConditions& c) { c.bannedForFile = true; }), true);
+        expect("step: drained at the end -> cpu", refused([](StepHwConditions& c) { c.drainedAtEnd = true; }), true);
+        expect("step: failing session -> cpu", refused([](StepHwConditions& c) { c.failing = true; }), true);
+        expect("step: resume running -> cpu", refused([](StepHwConditions& c) { c.resumePending = true; }), true);
+        expect("step: http -> cpu", refused([](StepHwConditions& c) { c.httpStream = true; }), true);
+        expect("step: no index (MPEG-TS) -> cpu", refused([](StepHwConditions& c) { c.indexed = false; }), true);
+        expect("step: no picture -> cpu", refused([](StepHwConditions& c) { c.primed = false; }), true);
+        expect("step: seek pending -> cpu", refused([](StepHwConditions& c) { c.seekPending = true; }), true);
+
+        StepHwOutcome good;
+        good.answered = true;
+        good.elapsedMs = 100;
+        good.deadlineMs = 600;
+        expect("step: an answer in time keeps the hardware", stepHwTrips(good), false);
+        StepHwOutcome o = good;
+        o.answered = false;
+        o.edge = true;
+        expect("step: the clip's edge is no trip", stepHwTrips(o), false);
+        o.edge = false;
+        expect("step: no answer trips", stepHwTrips(o), true);
+        o = good;
+        o.errors = 1;
+        expect("step: one error trips", stepHwTrips(o), true);
+        o = good;
+        o.pollErrs = 1;
+        expect("step: a POLLERR trips", stepHwTrips(o), true);
+        o = good;
+        o.outOfOrder = true;
+        expect("step: out of order trips", stepHwTrips(o), true);
+        o = good;
+        o.elapsedMs = 601;
+        expect("step: late trips", stepHwTrips(o), true);
+        expect("step: deadline grows with packets", stepHwDeadlineMs(3840ll * 2160, 100) > stepHwDeadlineMs(3840ll * 2160, 10), true);
+        expect("step: deadline 1080p < 4K < 8K per packet",
+               stepHwDeadlineMs(1920ll * 1080, 50) < stepHwDeadlineMs(3840ll * 2160, 50) &&
+                   stepHwDeadlineMs(3840ll * 2160, 50) < stepHwDeadlineMs(8192ll * 4096, 50),
+               true);
+        expectInt("step: deadline capped at 20 s", static_cast<int>(stepHwDeadlineMs(8192ll * 4096, 100000)), 20000);
+        expectInt("step: no packets: the base", static_cast<int>(stepHwDeadlineMs(1920ll * 1080, 0)), 600);
+        expect("step: pacing counts in the deadline", stepHwDeadlineMs(3840ll * 2160, 10, 500) == stepHwDeadlineMs(3840ll * 2160, 10) + 500, true);
+        expectInt("step: no budget, no pacing", static_cast<int>(stepHwSendIntervalUs(3840ll * 2160, 0.0)), 0);
+        expectInt("step: 4K at 0.5 Gpx/s: 16.6 ms apart", static_cast<int>(stepHwSendIntervalUs(3840ll * 2160, 0.5e9)), 16588);
+        expect("step: a tiny budget is raised to the minimum",
+               stepHwSendIntervalUs(3840ll * 2160, 1.0) == stepHwSendIntervalUs(3840ll * 2160, kStepHwMinBudget), true);
+    }
+
+    // ---- frame steps: keyframe kinds a jump may land on ----------------------------------------------
+    {
+        using namespace pixelvr::keyframe_feed;
+        // H.264, 4-byte lengths: SPS (7) + PPS (8) + IDR slice (5); a non-IDR I slice (1) with SEI (6).
+        const std::vector<uint8_t> idr = {0, 0, 0, 2, 0x67, 0x64, 0, 0, 0, 2, 0x68, 0xee, 0, 0, 0, 3, 0x65, 0x88, 0x84};
+        const std::vector<uint8_t> rp = {0, 0, 0, 2, 0x06, 0x06, 0, 0, 0, 3, 0x41, 0x9a, 0x00};
+        expect("kind: H.264 IDR", keyframeKind(Codec::H264, 4, idr.data(), idr.size()) == KeyframeKind::Idr, true);
+        expect("kind: H.264 recovery-point I", keyframeKind(Codec::H264, 4, rp.data(), rp.size()) == KeyframeKind::NonIdrI, true);
+        expect("kind: H.264 IDR jumpable", hwJumpable(KeyframeKind::Idr), true);
+        expect("kind: H.264 non-IDR I not jumpable", hwJumpable(KeyframeKind::NonIdrI), false);
+        // HEVC, 4-byte lengths: VPS (32) + IDR_N_LP (20); IDR_W_RADL (19); CRA (21); BLA_W_LP (16); BLA_N_LP (18).
+        const auto hevc = [](uint8_t type) {
+            return std::vector<uint8_t>{0, 0, 0, 2, 0x40, 0x01, 0, 0, 0, 3, static_cast<uint8_t>(type << 1), 0x01, 0xaf};
+        };
+        const auto kindOf = [](const std::vector<uint8_t>& v) { return keyframeKind(Codec::Hevc, 4, v.data(), v.size()); };
+        expect("kind: HEVC IDR_N_LP", kindOf(hevc(20)) == KeyframeKind::Idr, true);
+        expect("kind: HEVC IDR_W_RADL", kindOf(hevc(19)) == KeyframeKind::Idr, true);
+        expect("kind: HEVC CRA", kindOf(hevc(21)) == KeyframeKind::Cra, true);
+        expect("kind: HEVC BLA_W_LP counts as CRA (RASL)", kindOf(hevc(16)) == KeyframeKind::Cra, true);
+        expect("kind: HEVC BLA_N_LP", kindOf(hevc(18)) == KeyframeKind::Bla, true);
+        expect("kind: HEVC TRAIL is unknown", kindOf(hevc(1)) == KeyframeKind::Unknown, true);
+        expect("kind: CRA not jumpable", hwJumpable(KeyframeKind::Cra), false);
+        expect("kind: BLA jumpable", hwJumpable(KeyframeKind::Bla), true);
+        expect("kind: AV1 key jumpable", hwJumpable(KeyframeKind::Av1Key), true);
+        expect("kind: unknown not jumpable", hwJumpable(KeyframeKind::Unknown), false);
+        // Annex B framing (MPEG-TS style): VPS + CRA.
+        const std::vector<uint8_t> annexCra = {0, 0, 0, 1, 0x40, 0x01, 0x0c, 0, 0, 1, 0x2a, 0x01, 0xaf};
+        expect("kind: Annex B HEVC CRA", keyframeKind(Codec::Hevc, 0, annexCra.data(), annexCra.size()) == KeyframeKind::Cra, true);
+        const std::vector<uint8_t> annexIdr = {0, 0, 0, 1, 0x67, 0x64, 0, 0, 1, 0x65, 0x88};
+        expect("kind: Annex B H.264 IDR", keyframeKind(Codec::H264, 0, annexIdr.data(), annexIdr.size()) == KeyframeKind::Idr, true);
+        const std::vector<uint8_t> broken = {0, 0, 0, 9, 0x65, 0x88};
+        expect("kind: malformed is unknown", keyframeKind(Codec::H264, 4, broken.data(), broken.size()) == KeyframeKind::Unknown, true);
+        expect("kind: other codec is unknown", keyframeKind(Codec::Other, 4, idr.data(), idr.size()) == KeyframeKind::Unknown, true);
+        expect("rasl: RASL_N", isRasl(Codec::Hevc, 4, hevc(8).data(), hevc(8).size()), true);
+        expect("rasl: RASL_R", isRasl(Codec::Hevc, 4, hevc(9).data(), hevc(9).size()), true);
+        expect("rasl: RADL is not", isRasl(Codec::Hevc, 4, hevc(7).data(), hevc(7).size()), false);
+        expect("rasl: malformed is not", isRasl(Codec::Hevc, 4, broken.data(), broken.size()), false);
+        // Phase 1b: an end-of-sequence unit before a CRA, in its own framing.
+        std::vector<uint8_t> out;
+        const auto cra = hevc(21);
+        expect("leading EOS before a CRA", withLeadingEndOfSequence(Codec::Hevc, 4, cra.data(), cra.size(), out), true);
+        std::vector<uint8_t> want = {0, 0, 0, 2, 0x48, 0x01};
+        want.insert(want.end(), cra.begin(), cra.end());
+        expect("leading EOS bytes (length 2, type 36) then the CRA", out == want, true);
+        expect("leading EOS Annex B", withLeadingEndOfSequence(Codec::Hevc, 0, annexCra.data(), annexCra.size(), out), true);
+        want = {0, 0, 0, 1, 0x48, 0x01};
+        want.insert(want.end(), annexCra.begin(), annexCra.end());
+        expect("leading EOS Annex B bytes", out == want, true);
+        out = {7};
+        expect("no leading EOS before a TRAIL", withLeadingEndOfSequence(Codec::Hevc, 4, hevc(1).data(), hevc(1).size(), out), false);
+        expect("(out untouched)", out.size() == 1 && out[0] == 7, true);
+    }
+
+    // ---- frame steps: the window of decoded pictures ---------------------------------------------------
+    {
+        using W = StepWindow<int>;
+        const int64_t none = W::kNone;
+        W w(4);
+        // A run 10, 11, 12, 13 (each linked to the one before), cursor 12.
+        expect("window: insert", w.insert(10, none, 100, 12), true);
+        expect("window: insert linked", w.insert(11, 10, 110, 12) && w.insert(12, 11, 120, 12) && w.insert(13, 12, 130, 12), true);
+        expectInt("window: four", static_cast<int>(w.size()), 4);
+        expect("window: before(12) = 11", w.neighbourBefore(12) != nullptr && w.neighbourBefore(12)->pts == 11, true);
+        expect("window: after(12) = 13", w.neighbourAfter(12) != nullptr && w.neighbourAfter(12)->value == 130, true);
+        expect("window: the run's first has no neighbour before", w.neighbourBefore(10) == nullptr, true);
+        expect("window: nothing after the newest", w.neighbourAfter(13) == nullptr, true);
+        expect("window: a picture not held has no neighbour before", w.neighbourBefore(14) == nullptr, true);
+        // Duplicate timestamp: the first stays (and takes a link it lacked).
+        expect("window: duplicate refused", w.insert(12, 11, 999, 12), false);
+        expectInt("window: the first stays", w.find(12)->value, 120);
+        expect("window: link taken over", w.insert(10, 9, 0, 12) == false && w.find(10)->prev == 9, true);
+        // Full: the one farthest from the cursor goes (10, distance 2; 13 is 1 away).
+        expect("window: a fifth evicts the farthest", w.insert(14, 13, 140, 12), false);  // (14 is as far as 10, later: it goes)
+        expect("window: 10 stays on a tie with the later one", w.find(10) != nullptr && w.find(14) == nullptr, true);
+        expect("window: a nearer one evicts", w.insert(14, 13, 140, 13), true);
+        expect("window: 10 went", w.find(10) == nullptr && w.find(14) != nullptr, true);
+        expect("window: wouldKeep matches", w.wouldKeep(9, 13) == false && w.wouldKeep(15, 14) == true, true);
+        // A gap: 20 not linked to 14, so no step across it.
+        W g(8);
+        g.insert(14, 13, 1, 20);
+        g.insert(20, none, 2, 20);
+        g.insert(21, 20, 3, 20);
+        expect("window: no answer across a gap (back)", g.neighbourBefore(20) == nullptr, true);
+        expect("window: no answer across a gap (forward)", g.neighbourAfter(14) == nullptr, true);
+        expect("window: inside a run", g.neighbourBefore(21) != nullptr && g.neighbourBefore(21)->pts == 20, true);
+        // Out-of-order inserts end up sorted.
+        W s(14);
+        for (const int64_t t : {50, 30, 40, 10, 20}) s.insert(t, none, static_cast<int>(t), 30);
+        bool sorted = true;
+        for (size_t i = 1; i < s.entries().size(); ++i) sorted = sorted && s.entries()[i - 1].pts < s.entries()[i].pts;
+        expect("window: sorted", sorted && s.size() == 5, true);
+        expect("window: before / after", s.before(30)->pts == 20 && s.after(30)->pts == 40 && s.before(10) == nullptr && s.after(50) == nullptr, true);
+        // Capacity 1 (AV1 8K 10-bit): the newest nearest picture.
+        W one(1);
+        one.insert(5, none, 5, 9);
+        expect("window(1): a nearer one replaces", one.insert(8, 5, 8, 9) && one.size() == 1 && one.find(8) != nullptr, true);
+        expect("window(1): a farther one is not kept", one.insert(6, 5, 6, 9), false);
+        // Shrinking evicts around the cursor; capacity 0 means 1.
+        W shrink(14);
+        for (int64_t t = 0; t < 14; ++t) shrink.insert(t, t == 0 ? none : t - 1, 0, 13);
+        shrink.setCapacity(3, 13);
+        expect("window: shrink keeps the nearest", shrink.size() == 3 && shrink.find(11) && shrink.find(12) && shrink.find(13), true);
+        W zero(0);
+        expectInt("window: capacity at least 1", static_cast<int>(zero.capacity()), 1);
+        // A backward scan with the cursor on the answer keeps the pictures before it (a hold back hits).
+        W back(3);
+        int64_t prev = none;
+        for (int64_t t = 100; t <= 109; ++t) {
+            back.insert(t, prev, 0, 109);
+            prev = t;
+        }
+        expect("window: backward scan keeps the answer and two before",
+               back.find(107) && back.find(108) && back.find(109) && back.find(106) == nullptr, true);
+        // (A later picture would push out the earliest: the engine does not keep pictures after a backward
+        // step's answer once the window is full, so a hold back keeps hitting.)
+        expect("window: a later picture is nearer than the earliest", back.wouldKeep(110, 109), true);
+        expect("window: the hold's next back step is a hit", back.neighbourBefore(109) && back.neighbourBefore(108), true);
     }
 
 #ifdef PIXELVR_HAVE_MEDIA

@@ -51,10 +51,15 @@ constexpr float kScreenRowBelowBar = 0.250f;
 constexpr float kScreenRowButtonHalf = 0.046f;
 
 // ---- The filmstrip (mirrors VulkanRenderer::kFilmstrip*, static_asserted there) ----
-constexpr float kFilmstripPitch = 0.160f;
-constexpr float kFilmstripCellW = 0.150f;
-constexpr float kFilmstripCellH = 0.084f;
-constexpr float kFilmstripHalfW = 0.5f * (9 * kFilmstripPitch - (kFilmstripPitch - kFilmstripCellW));  // half of kFilmstripStripW
+// 7 cells of 19.4 x 10.9 cm (2026-12-21, docs/concepts/PICKER_FILMSTRIP_PLAN.md part B): the narrow dock
+// had shrunk 9 cells to 15 x 8.4 cm; 7 keep the strip's 1.43 m and make each cell 29 % wider (an odd
+// count: the current item has 3 neighbours each side).
+constexpr int kFilmstripCells = 7;
+constexpr float kFilmstripPitch = 0.206f;
+constexpr float kFilmstripCellW = 0.194f;
+constexpr float kFilmstripCellH = 0.109f;
+constexpr float kFilmstripHalfW =
+    0.5f * (kFilmstripCells * kFilmstripPitch - (kFilmstripPitch - kFilmstripCellW));  // half of kFilmstripStripW
 constexpr float kFilmstripReturnR = 0.030f;    // "back to the current one": a round button
 constexpr float kFilmstripReturnGap = 0.014f;  // (right of the strip)
 

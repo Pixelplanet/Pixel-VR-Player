@@ -97,6 +97,51 @@ waits 1.6 s after the previous one (the Iris reopen gap).
 
 ## Engine behavior
 
+### Steps on the hardware session (2026-12-21)
+
+A paused screen that decodes on the Iris hardware steps on its own playback session: no
+second decoder, no CPU decode, no new hardware session. The pause's first step decides
+(`decoder_policy::stepHwRefusal`); the software path below stays for everything else and
+as the fallback.
+
+- **Where**: H.264, HEVC and AV1 files with a keyframe index (MP4, MKV, ...), decoded
+  on the hardware, not frame-sequential 3D, not a network stream. MPEG-TS, VP9, software
+  decode and `PIXELVR_FORCE_SW` step in software as before.
+- **Step mode**: from the first hardware step of a pause until Play, a seek, a scrub or
+  close, the decode thread serves steps (`serveHwStep`) and nothing else reads or feeds
+  the session. Nothing is opened, closed, flushed or drained.
+- **Window**: the decoded pictures near the shown one stay in their capture buffers
+  (`StepWindow`, as many as playback queues: 14 at 1080p/4K, 5 at 7200 8-bit, 3 at
+  8K HEVC / AV1 8-bit, 1 at AV1 8K 10-bit). Each picture remembers the one decoded right
+  before it in the same run, so a step is answered from the window only when the window
+  holds the true neighbour. The screen gets a second handle on the same buffer.
+- **Forward** answers from the window, else feeds the session on from where it stands
+  (one packet at a time, the pictures beyond the answer stay in the session for the next
+  step), else jumps like a backward step.
+- **Backward** seeks the demuxer to the keyframe before the picture and feeds its GOP
+  again into the same session. Pictures still inside from before come out first and are
+  dropped until the new run's first picture; the target is the newest timestamp before
+  the shown one, known once a packet decoded at or after it was read. Only IDR, BLA and
+  AV1 key frames are jumped to: an open-GOP CRA (HEVC) or an H.264 keyframe without IDR
+  hands the step to software and keeps the file in software for the run.
+- **The file's end**: the last pictures are pushed out of the session with a copy of the
+  GOP's keyframe (with an end-of-sequence unit for H.264 / HEVC; at most two per step).
+  If nothing comes after the shown picture the readout says **can't step**. In an
+  open GOP no copy is pushed: the step goes to software.
+- **Breaker**: a decode error, POLLERR, a picture out of order, a missed deadline
+  (600 ms plus 6 / 16 / 50 ms per packet at 1080p / 4K / 8K, at most 20 s) or a step
+  without answer hands the step to the software decoder and keeps hardware steps off for
+  that file for the run. The session is left alone; Play's seek reopens it.
+- **Other screens playing**: the scan is paced to what is left of the decoder budget
+  (`setStepDecodeBudget`, from the app's budget of the other playing hardware screens;
+  `PIXELVR_STEP_HW_PACE=0` turns pacing off).
+- **Play** after hardware steps always seeks to the shown picture (the session ran on).
+  At the end of step mode the session is left idle (what it still decodes is taken out
+  and dropped, at most 300 ms): an Iris session closed while still decoding made the next
+  session ignore the GOP it was given.
+
+### Software path
+
 - **Forward from playback** takes the next queued presentation without consulting
   the frozen clock. If the queue is empty, the normal decoder feeds it while
   audio remains paused. In frame-sequential 3D (FS3D), a complete left/right pair
@@ -142,7 +187,13 @@ step. It also checks repeat presses, cancellation, Play from a stepped picture,
 forward steps on the playback decoder and paused audio. Use `--edges` to check
 failure at both boundaries, exact Play from the first presentation, and picture
 retention when a paused seek reaches an endpoint beyond the last timestamp.
-`--fs3d` treats each pair as one presentation. `--hold <ms>` then holds each
+`--fs3d` treats each pair as one presentation. `--hw` steps only on the hardware
+session (a step it cannot make fails, and any decoder open or hand-over to software
+fails the run); `--cpu` only in software. `--checksum` compares every stepped picture's
+pixels with the straight decode (8-bit; the engine then copies pictures to the CPU
+instead of handing dma-bufs). `--mixed <seed>` adds 200 random steps (60 % back).
+`--probe` makes one back and one forward step and prints the session's numbers.
+`--power` prints rail power while paused and while holding. `--hold <ms>` then holds each
 direction for that long with the dock's own controller (`FrameStepRepeat`, real
 clock): it checks that every held step is the exact neighbour, that a busy engine
 refuses a second request, that nothing arrives after the hold except the step still
@@ -199,13 +250,33 @@ The Matroska regression has 75 distinct timestamps shared by 150 decoded frames.
 | 1080p H.264, 240-frame GOP | 183.7 (171.8–244.6) | 1.1 (1.1–1.8) | 1.8 (1.1–2.5) |
 | 4K Main10 HEVC, 180-frame GOP | 1,080.3 (981.3–1,336.3) | 8.2 (6.4–12.8) | 14.5 (8.5–25.6) |
 
+### Steam Frame measurements (2026-12-21, hardware vs software steps)
+
+`frame_step_test <clip> <t> <n> --hw|--cpu --hold 4000 --power`, zero-copy, kernel log
+unchanged throughout. Latency from the request to the picture in the queue; "busy cores"
+is the CPU while holding back (the software path decodes on the CPU).
+
+| Clip | Back median / p95, ms (hw · sw) | Forward median, ms (hw · sw) | Hold back, steps/s (hw · sw) | Busy cores holding back (hw · sw) |
+| --- | --- | --- | --- | --- |
+| 1080p H.264, 4 s GOP, B-frames | 1.1 / 69 · 107 / 131 | 1.1 · 1.1 | 9.2 · 8.5 | 0.45 · 3.7 |
+| 4K HEVC, 4 s closed GOP | 1.1 / 366 · 884 / 1,038 | 1.1 · 2.2 | 7.7 · 1.5 | 0.44 · 4.1 |
+| 8K HEVC (8192×4096), one GOP | 424 / 874 · 2,301 / 2,496 | 8.2 · 21 | 2.5 · 0.5 | 0.43 · 4.5 |
+| AV1 8K 8-bit, one GOP | 414 / 839 · 1,249 / 1,431 | 7.5 · 6.8 | 2.7 · 1.0 | (not measured) · 4.4 |
+| AV1 8K 10-bit, one GOP (window 1) | 791 / 817 · (not run) | 7.0 · – | 1.3 · – | 0.45 · – |
+
 ## Steam Frame checks
 
 With the switch enabled, try the dock in flat and 180°/360° playback.
 
 1. Pause each test clip, hold frame forward and frame back: about 10 steps a second
    on cheap clips, slower but steady on 8K HEVC (hardware), nothing more after
-   letting go, and no hardware reopen in the log.
+   letting go, and no hardware reopen in the log. The log shows "frame steps on the
+   hardware session" when the pause ends; CPU use stays near idle while holding.
+1. Hardware steps: the stepped picture is sharp and identical to the one Play starts
+   from (no flash of another picture, no green or garbled frame), in flat, 180° and 360°;
+   after many back steps Play resumes in sync. Step at the very end of a clip: the
+   last picture, then **can't step**.
+1. With two other screens playing, step on the third: the other screens do not stutter.
 2. Double-tap during a slow 8K back step: exactly one more step.
 3. Hold back at the first frame: one **can't step**, then it stops.
 4. The plate is readable at the default Menu Distance and the largest Text Size and

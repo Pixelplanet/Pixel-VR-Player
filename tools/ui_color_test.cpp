@@ -6,10 +6,14 @@
 // UI font), that explanations wrap in full on the status line and in the picker, and the picker's
 // answer reaching the setting.
 // Also: the dock's Now Playing strip (gfx/dock_layout.hpp): its rows, targets and text room.
+// Also: "Play on which screen?" (app/screen_join.hpp, gfx/screen_picker_layout.hpp): where a new screen
+// joins (the plan the picker previews and joinArrangement applies), the fitted tiles of every layout,
+// the controller's reading order and the new screen's dashed tile.
 //
 //   ui_color_test [font dir]   (default: the source tree's assets/fonts)
 
 #include "app/music_queue.hpp"
+#include "app/screen_join.hpp"
 #include "gfx/dock_layout.hpp"
 #include "gfx/frame_step_plate.hpp"
 #include "gfx/screen_picker_layout.hpp"
@@ -131,13 +135,25 @@ void dockLayoutChecks() {
     namespace dl = pixelvr::dock;
     namespace fsp = pixelvr::frame_step_plate;
     const auto near = [](float a, float b) { return std::fabs(a - b) < 1e-5f; };
-    // The narrow dock (2026-12-21, DOCK_WIDTH_PROPOSAL.md): 1.60 m, the filmstrip's cells 15 x 8.4 cm (the
-    // band 2 cm lower than before, the hint / tooltip row above it follows).
+    // The narrow dock (2026-12-21, DOCK_WIDTH_PROPOSAL.md): 1.60 m. The filmstrip (PICKER_FILMSTRIP_PLAN.md
+    // part B): 7 cells of 19.4 x 10.9 cm in the same 1.43 m (the band 2.5 cm taller than with 9 cells of
+    // 15 x 8.4 cm, the hint / tooltip row and the 3D panel above it follow).
     check(near(dl::kDockHalfW, 0.80f), "dock: 1.60 m wide (the narrow dock)");
-    check(near(dl::stripCentreY(), -0.654f) && near(dl::stripRoomY(), 0.132f), "dock: the filmstrip band sits on the dock");
-    check(near(dl::dockOverlayY(false), -0.680f) && near(dl::dockOverlayY(true), -0.548f) &&
-              near(dl::dockOverlayY(true, 0.25f), -0.298f) && near(dl::dockOverlayY(false, 0.25f), -0.430f),
+    check(near(dl::stripCentreY(), -0.6415f) && near(dl::stripRoomY(), 0.157f), "dock: the filmstrip band sits on the dock");
+    check(near(dl::dockOverlayY(false), -0.680f) && near(dl::dockOverlayY(true), -0.523f) &&
+              near(dl::dockOverlayY(true, 0.25f), -0.273f) && near(dl::dockOverlayY(false, 0.25f), -0.430f),
           "dock: the hint / tooltip / gauge row sits above the filmstrip and the 3D panel");
+    check(dl::kFilmstripCells == 7 && dl::kFilmstripCells % 2 == 1 && dl::kFilmstripCellW >= 0.18f &&
+              near(dl::kFilmstripCellW / dl::kFilmstripCellH, 0.194f / 0.109f) &&
+              near(dl::kFilmstripPitch - dl::kFilmstripCellW, 0.012f),
+          "filmstrip: 7 cells (odd: the current one has as many neighbours each side), each at least 18 cm wide, 16:9, 1.2 cm apart");
+    check(near(dl::kFilmstripHalfW, 0.715f) &&
+              2.0f * dl::kFilmstripHalfW <= 2.0f * (dl::kDockHalfW - dl::kFilmstripReturnGap - 2.0f * dl::kFilmstripReturnR) + 1e-5f,
+          "filmstrip: the strip keeps its 1.43 m, room for the return button on both sides inside the dock");
+    check(dl::stripCentreY() - 0.5f * dl::kFilmstripCellH - 0.010f > dl::kBarY + dl::kDockHalfH &&
+              dl::stripCentreY() + 0.5f * dl::kFilmstripCellH + 0.010f < dl::dockOverlayY(true) &&
+              near(dl::stripCentreY() - 0.5f * dl::kFilmstripCellH, dl::kBarY + dl::kDockHalfH + dl::kStripGapY),
+          "filmstrip: its laser band (cells + 1 cm) never reaches the dock body or the hint row above");
     check(near(dl::dockOutlineBottom(false, false), -1.18f) && near(dl::dockOutlineBottom(true, false), -1.28f) &&
               near(dl::dockOutlineBottom(false, true), -1.28f) && near(dl::dockOutlineBottom(true, true), -1.38f),
           "dock: the outline grows 10 cm down for the strip (and the multi-screen row)");
@@ -659,18 +675,28 @@ int main(int argc, char** argv) {
                     const spl::Rect cancel = spl::cancel(tsP);
                     const float capH = spl::captionH(tsP);
                     bool ok = cancel.bottom() >= -spl::kHalfH + 0.005f;
-                    for (int mode = 0; mode < 3; ++mode) {
-                        const bool spatial = mode > 0, addCard = mode == 1;
-                        const float y = spl::captionY(spatial, addCard, tsP);
-                        const float above = spatial ? spl::preview(addCard).bottom() : spl::tileFrame(0).bottom();
+                    for (const bool spatial : {false, true}) {
+                        const float y = spl::captionY(spatial, tsP);
+                        const float above = spatial ? spl::preview().bottom() : spl::tileFrame(0).bottom();
                         ok = ok && y + 0.5f * capH <= above - 0.005f && y - 0.5f * capH >= cancel.top() + 0.008f;
                     }
-                    const float capW = uiTextWidth(reg, &bold, uitok::kTextSecondary, tsP, "Point at a screen to replace it");
-                    ok = ok && capW <= 2.0f * spl::preview(true).hw;
+                    // The spatial captions (the renderer falls back to the short "where" when the long one
+                    // does not fit, see below; these must fit as they are).
+                    float capW = 0.0f;
+                    for (const char* c : {"Point at a screen", "Replace screen 3",
+                                          "No decoder capacity left: close a screen first", "Add as screen 3 (on top)",
+                                          "Add as screen 2 (at the bottom)", "Add as screen 2 (in the middle)"}) {
+                        capW = std::max(capW, uiTextWidth(reg, &bold, uitok::kTextSecondary, tsP, c));
+                    }
+                    ok = ok && capW <= 2.0f * spl::preview().hw;
                     pickerCaptionClear = pickerCaptionClear && ok;
-                    std::printf("      Text Size %s (x%.2f) screen picker: caption %.4f m at %.3f / %.3f, Cancel %.3f..%.3f (dialog %.3f)\n",
-                                kSizes[ti], tsP, capH, spl::captionY(true, true, tsP), spl::captionY(false, false, tsP),
-                                cancel.top(), cancel.bottom(), -spl::kHalfH);
+                    const float longW = uiTextWidth(reg, &bold, uitok::kTextSecondary, tsP,
+                                                    "Add as screen 3 (opens above screens 1 and 2)");
+                    std::printf("      Text Size %s (x%.2f) screen picker: caption %.4f m at %.3f / %.3f, Cancel %.3f..%.3f (dialog %.3f), "
+                                "widest short caption %.3f m, long \"where\" %.3f m of %.3f (%s)\n",
+                                kSizes[ti], tsP, capH, spl::captionY(true, tsP), spl::captionY(false, tsP),
+                                cancel.top(), cancel.bottom(), -spl::kHalfH, capW, longW, 2.0f * spl::preview().hw,
+                                longW <= 2.0f * spl::preview().hw ? "fits" : "short form");
                 }
             }
             check(pickerCaptionClear, "screen picker: the caption under the screens never touches Cancel at any Text Size");
@@ -835,6 +861,162 @@ int main(int argc, char** argv) {
     (void)argc;
     (void)argv;
 #endif
+
+    // "Play on which screen?": the new screen shows where it will be opened (owner 2026-12-21).
+    {
+        namespace sj = pixelvr::screen_join;
+        namespace spl = pixelvr::screen_picker;
+        auto plan = [](std::vector<int> order, int preset, bool active, bool broken, bool row3, std::vector<int> busy,
+                       int slot) {
+            sj::JoinInput in;
+            in.order = std::move(order);
+            in.preset = preset;
+            in.layoutActive = active;
+            in.layoutBroken = broken;
+            in.rowOfThreeChosen = row3;
+            in.busyLeftToRight = std::move(busy);
+            in.slot = slot;
+            return sj::planJoin(in);
+        };
+        auto is = [](const std::vector<int>& a, std::vector<int> b) { return a == b; };
+        // Two side by side + a new one: "two below, one above", the new screen on top.
+        sj::JoinPlan p = plan({0, 1}, sj::kSideBySide, true, false, false, {0, 1}, 2);
+        check(p.layout && p.preset == sj::kTwoBelowOneAbove && is(p.order, {2, 0, 1}) && p.pruned.empty() &&
+                  sj::describe(p, 2).full == "(opens above screens 1 and 2)" && sj::describe(p, 2).brief == "(on top)",
+              "screen join: 2 side by side + new = two below, one above, new on top (\"opens above screens 1 and 2\")");
+        // After Stop on screen 3 the preset is still "two below, one above" (shown as side by side with two).
+        p = plan({0, 1}, sj::kTwoBelowOneAbove, true, false, false, {0, 1}, 2);
+        check(p.preset == sj::kTwoBelowOneAbove && is(p.order, {2, 0, 1}),
+              "screen join: after Stop on screen 3 the new screen goes on top again");
+        p = plan({0, 1}, sj::kSideBySide, true, false, true, {0, 1}, 2);
+        check(p.preset == sj::kSideBySide && is(p.order, {0, 1, 2}) && sj::describe(p, 2).full == "(opens right of screen 2)",
+              "screen join: \"three in a row\" chosen = appended on the right");
+        p = plan({1, 0}, sj::kStacked, true, false, false, {0, 1}, 2);
+        check(p.preset == sj::kStacked && is(p.order, {1, 0, 2}) && sj::describe(p, 2).full == "(opens below screen 1)",
+              "screen join: stacked = appended below");
+        p = plan({0, 1}, sj::kCinema, true, false, false, {0, 1}, 2);
+        check(p.preset == sj::kCinema && is(p.order, {0, 1, 2}) && sj::describe(p, 2).full == "(opens right of screen 1)" &&
+                  sj::describe(p, 1).full == "(opens left of screen 1)",
+              "screen join: cinema = beside the main screen");
+        // No layout yet: one starts with the screens on show, left to right, the new one on the right.
+        p = plan({}, sj::kSideBySide, false, false, false, {0}, 1);
+        check(p.layout && is(p.order, {0, 1}) && sj::describe(p, 1).full == "(opens right of screen 1)",
+              "screen join: no layout yet = side by side starts, new screen on the right");
+        p = plan({2}, sj::kSideBySide, false, false, false, {1, 0}, 2);
+        check(p.layout && p.preset == sj::kTwoBelowOneAbove && is(p.order, {2, 1, 0}),
+              "screen join: no layout yet with two screens = the old order is ignored, new on top");
+        p = plan({0, 1}, sj::kSideBySide, false, true, false, {0, 1}, 2);
+        check(!p.layout && sj::describeFree(2, {1, 0}).full == "(opens right of the others)" &&
+                  sj::describeFree(1, {0}).full == "(opens left of screen 1)" && sj::describeFree(0, {1}).brief == "(in front)",
+              "screen join: a moved screen = free placement (screen 2 left, screen 3 right)");
+        // Free placement, a slot with its own place still (a moved music screen, minimized): described from there.
+        {
+            const std::vector<sj::Spot> two = {{0, -0.3f, 0.0f}, {1, 0.3f, 0.0f}};
+            const bool ok = sj::describeFreeAt({2, 0.0f, 0.6f}, two).full == "(opens above the others)" &&
+                            sj::describeFreeAt({2, 0.0f, 0.6f}, two).brief == "(on top)" &&
+                            sj::describeFreeAt({2, -0.9f, 0.1f}, two).full == "(opens left of the others)" &&
+                            sj::describeFreeAt({2, 0.0f, 0.05f}, two).full == "(opens between screens 1 and 2)" &&
+                            sj::describeFreeAt({2, 0.1f, -0.7f}, {{0, 0.0f, 0.0f}}).full == "(opens below screen 1)" &&
+                            sj::describeFreeAt({2, 0.8f, 0.2f}, {{0, 0.0f, 0.0f}}).full == "(opens right of screen 1)" &&
+                            sj::describeFreeAt({2, 0.0f, 0.0f}, {}).full.empty();
+            check(ok, "screen join: free placement, a minimized music screen's own place is described from where it is");
+        }
+        // A stale entry (a minimized music screen kept its place): the new screen takes it, others drop.
+        p = plan({2, 0, 1}, sj::kTwoBelowOneAbove, true, false, false, {0, 1}, 2);
+        check(is(p.order, {2, 0, 1}) && p.pruned.empty(), "screen join: the new screen's own old place is kept");
+        p = plan({0, 2}, sj::kSideBySide, true, false, false, {0}, 1);
+        check(is(p.order, {0, 1}) && is(p.pruned, {2}) && sj::describe(p, 1).full == "(opens right of screen 1)",
+              "screen join: a stale entry of another slot is dropped when a screen joins");
+        // A reopen of a screen already in the layout (Play Folder's next video, a Replace, an audio-track
+        // reopen; busy, or in loadMedia momentarily not) leaves the layout and the music's place alone.
+        p = plan({2, 0, 1}, sj::kTwoBelowOneAbove, true, false, false, {0, 1}, 0);
+        check(p.layout && p.preset == sj::kTwoBelowOneAbove && is(p.order, {2, 0, 1}) && p.pruned.empty(),
+              "screen join: a reopen keeps a minimized music screen's place (two below, one above stays)");
+        p = plan({2, 0, 1}, sj::kTwoBelowOneAbove, true, false, false, {1}, 0);
+        check(is(p.order, {2, 0, 1}) && p.pruned.empty(), "screen join: a reopen while its screen is closed for it keeps the layout");
+        p = plan({0, 1}, sj::kSideBySide, true, false, false, {0}, 0);
+        check(p.preset == sj::kSideBySide && is(p.order, {0, 1}) && p.pruned.empty(),
+              "screen join: side by side with a minimized music screen: the other screen's reopen keeps both places");
+        p = plan({0, 1}, sj::kSideBySide, true, false, false, {0, 1}, 2);  // 1 still loading = busy
+        check(p.pruned.empty() && is(p.order, {2, 0, 1}), "screen join: a loading screen keeps its place");
+        p = plan({0, 2}, sj::kSideBySide, true, false, false, {2, 0}, 1);
+        sj::JoinPlan p3 = plan({1, 0, 2}, sj::kStacked, true, false, false, {1, 0, 2}, 0);
+        check(sj::describe(p, 1).full == "(opens above screens 1 and 3)" && sj::describe(p3, 0).full == "(opens between screens 2 and 3)",
+              "screen join: the caption names the right neighbours");
+
+        // Every layout fits the preview: inside it, no overlaps, every screen at least 6 cm tall; the
+        // controller walks them in reading order; the new screen's "+" and "New screen" stay in its tile.
+        struct Case { const char* name; std::vector<spl::Rect> view; };
+        const float u = 1.6f, v = 0.9f;
+        auto sbs = [&](int n, float k) {
+            std::vector<spl::Rect> r;
+            for (int i = 0; i < n; ++i) r.push_back({(2.0f * i - (n - 1)) * u * k, 0.0f, u * k, v * k});
+            return r;
+        };
+        const float t = 0.66f, st = 0.58f, ci = 0.62f;
+        const std::vector<Case> cases = {
+            {"side by side 2", sbs(2, 0.90f)},
+            {"side by side 3", sbs(3, 0.72f)},
+            {"two below one above", {{0.0f, v * t, u * t, v * t}, {-u * t, -v * t, u * t, v * t}, {u * t, -v * t, u * t, v * t}}},
+            {"stacked 3", {{0.0f, 2.0f * v * st, u * st, v * st}, {0.0f, 0.0f, u * st, v * st}, {0.0f, -2.0f * v * st, u * st, v * st}}},
+            {"cinema 3", {{-(u + u * ci), 0.0f, u * ci, v * ci}, {0.0f, 0.0f, u, v}, {u + u * ci, 0.0f, u * ci, v * ci}}},
+        };
+        const spl::Rect box = spl::preview();
+        bool inside = true, apart = true, tall = true, labelOk = true;
+        for (const Case& c : cases) {
+            std::vector<spl::Rect> out(c.view.size());
+            spl::fitTiles(c.view.data(), static_cast<int>(c.view.size()), box, out.data());
+            float minH = 1.0f;
+            for (std::size_t i = 0; i < out.size(); ++i) {
+                const spl::Rect& r = out[i];
+                inside = inside && r.left() >= box.left() - 1e-4f && r.right() <= box.right() + 1e-4f &&
+                         r.bottom() >= box.bottom() - 1e-4f && r.top() <= box.top() + 1e-4f;
+                tall = tall && 2.0f * r.hh >= pixelvr::dock::kVrMinTargetH;
+                minH = std::min(minH, 2.0f * r.hh);
+                for (std::size_t j = i + 1; j < out.size(); ++j) {
+                    const float ox = std::min(r.right(), out[j].right()) - std::max(r.left(), out[j].left());
+                    const float oy = std::min(r.top(), out[j].top()) - std::max(r.bottom(), out[j].bottom());
+                    apart = apart && (ox <= 1e-4f || oy <= 1e-4f);  // (snapped edges touch)
+                }
+                for (const float ts : {0.85f, 1.0f, 1.4f, 1.75f}) {
+                    const float h = 2.0f * r.hh;
+                    const float arm = std::min(0.026f, 0.30f * h);
+                    if (!spl::ghostLabelFits(h, ts)) {
+                        labelOk = labelOk && arm <= r.hh;  // the "+" alone, centred
+                        continue;
+                    }
+                    const float plusTop = spl::kGhostPlusLift + arm, plusBottom = spl::kGhostPlusLift - arm;
+                    const float labTop = spl::ghostLabelDy(ts) + 0.5f * spl::ghostLabelH(ts);
+                    const float labBottom = spl::ghostLabelDy(ts) - 0.5f * spl::ghostLabelH(ts);
+                    labelOk = labelOk && plusTop <= r.hh && plusBottom >= labTop + 0.004f && labBottom >= -r.hh + 0.004f;
+                }
+            }
+            std::printf("      screen picker %s: smallest screen %.3f m tall in the %.2f x %.2f m preview\n", c.name, minH,
+                        2.0f * box.hw, 2.0f * box.hh);
+        }
+        check(inside, "screen picker: every layout's screens fit inside the preview");
+        check(apart, "screen picker: no two screens overlap in the preview");
+        check(tall, "screen picker: every screen tile is at least 6 cm tall (a laser target)");
+        check(labelOk, "screen picker: the new screen's \"+\" and \"New screen\" stay inside its tile at every Text Size");
+        // Reading order and Up / Down: two below, one above (top = 2, below 0 | 1) and cinema (1 | 0 | 2).
+        {
+            std::vector<spl::Rect> out(3);
+            spl::fitTiles(cases[2].view.data(), 3, box, out.data());
+            const std::vector<int> ids = {2, 0, 1};
+            const auto rows = spl::readingRows(ids, out);
+            const bool order = rows.size() == 2 && rows[0] == std::vector<int>{2} && rows[1] == std::vector<int>{0, 1};
+            const bool steps = spl::verticalStep(ids, out, 2, 1) == 0 && spl::verticalStep(ids, out, 1, -1) == 2 &&
+                               spl::verticalStep(ids, out, 0, 1) == spl::kBelow && spl::verticalStep(ids, out, 2, -1) == spl::kNone &&
+                               spl::verticalStep(ids, out, 7, 1) == spl::kNone;
+            std::vector<spl::Rect> cin(3);
+            spl::fitTiles(cases[4].view.data(), 3, box, cin.data());
+            const auto crow = spl::readingRows({1, 0, 2}, cin);
+            const bool cinema = crow.size() == 1 && crow[0] == std::vector<int>{1, 0, 2} &&
+                                spl::verticalStep({1, 0, 2}, cin, 0, 1) == spl::kBelow;
+            check(order && steps && cinema, "screen picker: the controller walks the tiles in reading order, Up / Down "
+                                            "between rows, Down from the bottom row to Cancel");
+        }
+    }
 
     std::error_code ec;
     std::filesystem::remove_all(home, ec);

@@ -34,6 +34,7 @@
 #include "app/frame_step_repeat.hpp"
 #include "app/picture_job.hpp"
 #include "app/picture_orientation.hpp"
+#include "app/screen_join.hpp"
 #include "app/slideshow.hpp"
 #include "plugins/plugin_host.hpp"
 #include "plugins/plugin_repo.hpp"
@@ -1038,6 +1039,9 @@ private:
     void recenterView(const XrInputState& in);
     // Rough check that another stream fits the hardware decoder budget.
     bool decoderBudgetAllows(const std::string& path) const;
+    // What is left of that budget for a paused screen's hardware frame steps while other screens decode on
+    // the hardware (MediaEngine::setStepDecodeBudget); 0 when none does (no pacing).
+    double stepDecodeBudget(int slot) const;
     // "Play on which screen?" picker with live preview tiles.
     void openPlayTargetMenu(const std::string& path);
     // Gives a screen an explicit placement (the main screen starts from its
@@ -1084,9 +1088,11 @@ private:
     void joinArrangement(int slot);
     // Settings > Screen Size for the single main screen (`resetDistance`: also its distance).
     void applyScreenSize(bool resetDistance);
-    // Adds `slot` to `a` the way a new screen joins: a third screen makes the standard
-    // "two below, one above" (the new one on top) unless the user chose three in a row.
-    void addToArrangement(Arrangement& a, int slot) const;
+    // How `slot` would join the screens on show (app/screen_join.hpp: a third screen makes the standard
+    // "two below, one above", the new one on top, unless the user chose three in a row), and that plan
+    // as a layout. joinArrangement applies it; the screen picker previews the very same one.
+    screen_join::JoinInput joinInput(int slot) const;
+    Arrangement plannedArrangement(const screen_join::JoinPlan& plan) const;
     bool rowOfThreeChosen_ = false;  // Side by side was applied with three screens
     void leaveArrangement(int slot);
     // Re-anchors the whole (snapped) arrangement so `slot` lands on `target`.

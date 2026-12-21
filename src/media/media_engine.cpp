@@ -9,6 +9,7 @@
 #include "media/keyframe_feed.hpp"
 #include "media/lyrics.hpp"
 #include "media/side_media_source.hpp"
+#include "media/step_window.hpp"
 #include "media/subtitle_text.hpp"
 
 #include "util/edit_fs.hpp"
@@ -108,6 +109,25 @@ decoder_policy::HwBanList& scrubHwBanList() {
     static decoder_policy::HwBanList* b = new decoder_policy::HwBanList;
     return *b;
 }
+// Files whose hardware frame steps went wrong in this run: their later pauses step on the software step
+// decoder (playback and scrub previews keep their own lists).
+decoder_policy::HwBanList& stepHwBanList() {
+    static decoder_policy::HwBanList* b = new decoder_policy::HwBanList;
+    return *b;
+}
+// A picture in the hardware step window: the dma-buf (its own fd and the decoder frame reference that
+// keeps the capture buffer out of the decoder) or, without drm_prime, the NV12 copy. The fd closes with it.
+struct StepPic {
+    bool isDrm = false;
+    DrmVideoFrame drm;
+    VideoFrame cpu;
+    StepPic() = default;
+    StepPic(const StepPic&) = delete;
+    StepPic& operator=(const StepPic&) = delete;
+    ~StepPic() {
+        if (drm.fd >= 0) ::close(drm.fd);
+    }
+};
 decoder_policy::HwOpenGate& hwOpenGate() {
     static decoder_policy::HwOpenGate* g = new decoder_policy::HwOpenGate;
     return *g;
@@ -1767,6 +1787,86 @@ struct MediaEngine::Impl {
             }
         }
     }
+    // Frame steps on the hardware session (decoder_policy.hpp section 6). From a pause's first step on that
+    // is decided for the hardware, the decode thread owns the session ("step mode", serveHwStep) until
+    // Play, a seek, a scrub or close; it answers each request with one picture in the queue (any
+    // timestamp: latestFrame / latestDrmFrame take it as the answer). stepHwRefusalNow: why the session
+    // cannot take steps right now (kept current by the decode thread; nullptr: it can).
+    std::atomic<bool> hwStepMode{false};
+    std::atomic<const char*> stepHwRefusalNow{"no picture yet"};
+    // Decode thread: refreshes stepHwRefusalNow (set by decodeLoop; called at the loop's top and before every
+    // queued picture, so a decode thread waiting for room in the queue keeps it current; takes no lock).
+    std::function<void()> refreshStepRefusal;
+    int stepPathMode = 0;            // mutex; setStepPathMode (tests)
+    std::atomic<bool> stepForceHandOver{false};  // forceStepHandOverForTest (tests): the next jump hands over
+    uint64_t hwStepEpoch = 0;        // mutex; step-mode entries (the decode thread starts each one afresh)
+    struct HwStepRequest {
+        int direction = 0;
+        int64_t from = AV_NOPTS_VALUE;  // the shown picture's timestamp when asked
+        bool pending = false;           // not yet taken by the decode thread
+        bool inFlight = false;          // taken, not answered yet
+        uint64_t id = 0;
+        std::chrono::steady_clock::time_point askedAt{};
+    };
+    HwStepRequest hwStepReq;         // mutex
+    uint64_t hwStepSeq = 0;          // mutex
+    // Playback frames decoded after the shown one when step mode began: they go into the step window
+    // (mutex; the decode thread takes them; pushDrm / pushFrame put frames here while step mode runs).
+    std::deque<DrmVideoFrame> stepCarryDrm;
+    std::deque<VideoFrame> stepCarrySw;
+    MediaEngine::StepStats stepStatsNow;  // mutex
+    std::atomic<double> stepBudget{0.0};  // setStepDecodeBudget
+    std::atomic<uint32_t> hwOpens{0};     // decoderOpenCount
+    // Decode thread: while stepPacking, process_video's packed picture lands here instead of the queue.
+    bool stepPacking = false;
+    bool stepPackedDrmOk = false;
+    bool stepPackedCpuOk = false;
+    DrmVideoFrame stepPackedDrm;
+    VideoFrame stepPackedCpu;
+    // The step request `id` is still waited for (mutex held).
+    bool hwStepCurrentLocked(uint64_t id) const {
+        return id != 0 && hwStepReq.id == id && hwStepReq.inFlight && !hwStepReq.pending && hwStepMode.load() &&
+               stepStatus == FrameStepStatus::Busy && !stepIsPreview && !stepUsesSoftware.load();
+    }
+    void dropStepCarryLocked() {
+        for (DrmVideoFrame& f : stepCarryDrm) {
+            if (f.fd >= 0) ::close(f.fd);
+        }
+        stepCarryDrm.clear();
+        stepCarrySw.clear();
+    }
+    // A pause's first hardware step: the frames decoded ahead go to the step window, the picture on the
+    // screen stays (the renderer holds it).
+    void enterHwStepModeLocked() {
+        hwStepMode.store(true);
+        ++hwStepEpoch;
+        hwStepReq = {};
+        stepStatsNow.hardware = true;
+        stepStatsNow.why.clear();
+        dropStepCarryLocked();
+        for (DrmVideoFrame& f : drmQueue) stepCarryDrm.push_back(std::move(f));
+        for (VideoFrame& f : swQueue) stepCarrySw.push_back(std::move(f));
+        drmQueue.clear();
+        swQueue.clear();
+        queueCv.notify_all();  // (a decoder waiting for a slot puts its frame into the carry instead)
+    }
+    // Step mode ends (the decode thread releases the window before anything else).
+    void endHwStepModeLocked() {
+        hwStepMode.store(false);
+        hwStepReq = {};
+        dropStepCarryLocked();
+    }
+    // The step in flight goes to the software step decoder (backward, and forward from a picture the
+    // playback decoder cannot continue from), as before 2026-12-21.
+    void stepOnSoftwareLocked(int64_t from, int direction) {
+        if (!stepWorker) {
+            const FrameStepWorker::Source source{sourcePath, videoStream, timeBase, stepCodec,
+                                                 frameSeq ? frameSeqFps : 0.0, frameSeqStart, frameSeqRightFirst};
+            stepWorker = std::make_unique<FrameStepWorker>(source);
+        }
+        stepUsesSoftware.store(true);
+        stepWorker->request(from, direction, stepDeadline);
+    }
     static constexpr std::size_t kMaxQueue = 6;
     std::size_t maxQueue = kMaxQueue;    // effective cap; reduced for huge frames
     std::atomic<bool> usingDrm{false};
@@ -2004,6 +2104,7 @@ struct MediaEngine::Impl {
         }
         drmQueue.clear();
         swQueue.clear();
+        dropStepCarryLocked();
         primed = false;
     }
 
@@ -2027,10 +2128,13 @@ struct MediaEngine::Impl {
     }
 
     bool needsPausedVideoLocked() const {
-        return !audioOnly && swQueue.empty() && drmQueue.empty() && (!primed || takingMainStepLocked());
+        // (Step mode: serveHwStep feeds the session, the paused loop reads nothing.)
+        return !audioOnly && !hwStepMode.load() && swQueue.empty() && drmQueue.empty() &&
+               (!primed || takingMainStepLocked());
     }
 
     void resetStepLocked() {
+        endHwStepModeLocked();
         stepWorker.reset();  // interrupts the separate decoder without joining its thread
         stepUsesSoftware.store(false);
         stepStatus = FrameStepStatus::Idle;
@@ -2090,32 +2194,54 @@ struct MediaEngine::Impl {
     void refreshSeekSubtitles(double seconds);
 
     void pushFrame(VideoFrame&& f) {
+        if (stepPacking) {  // (serveHwStep packs a picture for its window: not queued)
+            stepPackedCpu = std::move(f);
+            stepPackedCpuOk = true;
+            return;
+        }
+        if (refreshStepRefusal) refreshStepRefusal();  // (a resume that just finished, before a wait for room)
         std::unique_lock<std::mutex> lock(mutex);
         // Back-pressure: wait for the consumer to free a slot rather than dropping
         // frames, so the decoder is paced by presentation and cannot race ahead of
         // the playback clock.
-        while (swQueue.size() >= maxQueue && running.load() &&
+        while (swQueue.size() >= maxQueue && running.load() && !hwStepMode.load() &&
                seekTarget.load() < 0.0 && !dropPlaybackFrames() && !dropStalePreview()) {
             queueCv.wait_for(lock, std::chrono::milliseconds(50));
         }
         if (!running.load() || seekTarget.load() >= 0.0 || dropPlaybackFrames() || dropStalePreview()) {
             return;  // a stop/seek is pending (or a hardware scrub holds the session): drop this stale frame
         }
+        if (hwStepMode.load()) {  // (decoded while step mode began: the step window takes it)
+            stepCarrySw.push_back(std::move(f));
+            return;
+        }
         f.serial = ++serial;
         swQueue.push_back(std::move(f));
     }
 
     void pushDrm(const DrmVideoFrame& f) {
+        if (stepPacking) {  // (see pushFrame; the fd is the packed picture's now)
+            if (stepPackedDrmOk && stepPackedDrm.fd >= 0) ::close(stepPackedDrm.fd);
+            stepPackedDrm = f;
+            stepPackedDrmOk = true;
+            return;
+        }
+        if (refreshStepRefusal) refreshStepRefusal();  // (see pushFrame)
         std::unique_lock<std::mutex> lock(mutex);
         // Back-pressure (see pushFrame): pace the decoder to the consumer so a
         // post-seek or startup decode burst can't outrun the playback clock and
         // we never drop decoded hardware frames from the queue.
-        while (drmQueue.size() >= maxQueue && running.load() &&
+        while (drmQueue.size() >= maxQueue && running.load() && !hwStepMode.load() &&
                seekTarget.load() < 0.0 && !dropPlaybackFrames() && !dropStalePreview()) {
             queueCv.wait_for(lock, std::chrono::milliseconds(50));
         }
         if (!running.load() || seekTarget.load() >= 0.0 || dropPlaybackFrames() || dropStalePreview()) {
             if (f.fd >= 0) ::close(f.fd);  // stop/seek pending (or a hardware scrub): drop; we own the fd
+            return;
+        }
+        if (hwStepMode.load()) {
+            stepCarryDrm.push_back(f);
+            usingDrm.store(true);
             return;
         }
         DrmVideoFrame queued = f;
@@ -2150,7 +2276,10 @@ struct MediaEngine::Impl {
             codec->apply_cropping = 0;
         }
         // (Not waited for, so scrubbing is not stalled, but counted: the next open() keeps its distance.)
-        if (std::strstr(videoDecoder->name, "v4l2m2m") != nullptr) hwOpenGate().noteOpen(steadyNowMs());
+        if (std::strstr(videoDecoder->name, "v4l2m2m") != nullptr) {
+            hwOpenGate().noteOpen(steadyNowMs());
+            hwOpens.fetch_add(1, std::memory_order_relaxed);
+        }
         if (avcodec_open2(codec, videoDecoder, nullptr) < 0) {
             avcodec_free_context(&codec);  // (null, not allocated but unopened: nothing is fed to it)
             return false;
@@ -3945,8 +4074,739 @@ void MediaEngine::Impl::decodeLoop() {
         // (The screen takes it through latestDrmFrame / latestFrame, which finishes the step.)
     };
 
+    // ---- Frame steps on this session (decoder_policy.hpp section 6, FRAME_STEP_HW_PLAN.md) -------------
+    // Step mode: from a pause's first hardware step until Play / seek / scrub / close, every step is served
+    // here and nothing else reads or feeds. Nothing is opened, closed, flushed or drained:
+    //  - the window (StepWindow, at most playback's queue length) answers a step whose neighbour it holds;
+    //  - forward otherwise feeds on from where the demuxer is (the session's output is one continuous run);
+    //  - backward (and forward past what the window lost) jumps: the demuxer seeks to the keyframe before
+    //    the picture, and that GOP is fed again. The session is not reset: pictures from before the jump
+    //    still come out first (an IDR / BLA / AV1 key frame starts a new sequence, so they never interleave)
+    //    and are dropped until the new run's first picture (the smallest timestamp fed since the jump)
+    //    comes. The target of a backward step is known from packet timestamps once a packet with a decode
+    //    time at or after the shown picture was read (no later one can be shown before it);
+    //  - at the file's end, where nothing pushes the held pictures out, a copy of the GOP's keyframe does
+    //    (with an end-of-sequence unit for H.264 / HEVC; at most kStepHwMaxPushes per step); its own
+    //    picture comes out later and is dropped by its timestamp.
+    // Any error, POLLERR, out-of-order picture or missed deadline hands the step to the software decoder
+    // and keeps the file off hardware steps for the run (stepHwBanList); the session is left alone until
+    // Play's seek reopens it. CRA (open GOP) and H.264 non-IDR keyframes are not jumped to (phase 1).
+    const bool stepAv1 = vStream != nullptr && vStream->codecpar->codec_id == AV_CODEC_ID_AV1;
+    const bool stepCodecOk = stepAv1 || feedCodec != keyframe_feed::Codec::Other;
+    const char* paceEnv = std::getenv("PIXELVR_STEP_HW_PACE");
+    const bool stepPacing = paceEnv == nullptr || std::strcmp(paceEnv, "0") != 0;
+    StepWindow<std::shared_ptr<StepPic>> stepWin(1);
+    struct StepSession {
+        bool active = false;           // a step mode is being served (its window and numbers are held)
+        uint64_t epoch = 0;            // the step-mode entry being served (hwStepEpoch)
+        bool continuous = false;       // the session's output is one run up to lastOut, nothing skipped
+        int64_t lastOut = AV_NOPTS_VALUE;
+        bool demuxEnd = false;         // the demuxer has nothing more (no drain: a keyframe copy pushes)
+        std::vector<int64_t> copies;   // keyframe copies inside the session, not out yet (their timestamps)
+        int steps = 0, hits = 0, scans = 0, fed = 0, stale = 0, pushes = 0, logs = 0;
+        double maxMs = 0.0;
+    } ss;
+    bool stepSessionDirty = false;  // steps fed the session since it was (re)opened
+    bool stepDemuxEndMain = false;  // the main loop met the file's end after step mode began (no drain)
+    AVPacket* stepKey = av_packet_alloc();  // the newest keyframe fed: the copy that pushes at the end
+    AVPacket* stepPkt = av_packet_alloc();
+    AVPacket* stepHeld = av_packet_alloc();  // forward: a packet read but not sent when the answer came out
+    bool stepHeldValid = false;
+    const char* stepCodecLabel = vStream != nullptr ? avcodec_get_name(vStream->codecpar->codec_id) : "";
+    const int stepW = vStream != nullptr ? vStream->codecpar->width : 0;
+    const int stepH = vStream != nullptr ? vStream->codecpar->height : 0;
+    // The end of a step mode: the window's pictures go back to the decoder (before any reopen or a scrub).
+    auto releaseStepWindow = [&] {
+        if (!ss.active) return;
+        ss.active = false;
+        // The session is given back idle, as playback leaves it: what it still decodes (a cancelled jump fed
+        // a GOP moments ago; a forward step left pictures in it, see StepScan::stopAbove) is taken out and
+        // dropped until nothing came for a while. Closed while still decoding, an Iris session made the next
+        // session on the same file ignore that GOP's keyframe (paused seek after a cancelled step: no
+        // picture until the next keyframe; once the resume after Play never came).
+        if (codec != nullptr && !eofFlushed && stepSessionDirty) {
+            const auto start = clock::now();
+            auto lastOut = start;
+            while (clock::now() - lastOut < std::chrono::milliseconds(40) &&
+                   clock::now() - start < std::chrono::milliseconds(300)) {
+                const int rc = avcodec_receive_frame(codec, frame);
+                if (rc == 0) {
+                    av_frame_unref(frame);
+                    lastOut = clock::now();
+                } else if (rc == AVERROR(EAGAIN)) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                } else {
+                    break;
+                }
+            }
+        }
+        stepWin.clear();
+        av_packet_unref(stepKey);
+        av_packet_unref(stepHeld);
+        stepHeldValid = false;
+        if (ss.steps > 0) {
+            // (Codec and size only, no name.)
+            PIXELVR_LOG_INFO("MediaEngine: frame steps on the hardware session: %d steps (%d from the window, %d scans, "
+                             "slowest %.0f ms), %d packets fed, %d stale, %d pushes",
+                             ss.steps, ss.hits, ss.scans, ss.maxMs, ss.fed, ss.stale, ss.pushes);
+        }
+    };
+    auto updateStepRefusal = [&] {
+        decoder_policy::StepHwConditions c;
+        c.hardwareSession = !audioOnly && codec != nullptr && hwDecoder();
+        c.frameSequential = frameSeq;
+        c.codecSupported = stepCodecOk;
+        c.drainedAtEnd = eofFlushed;
+        c.failing = hwFallbackPending || deferredDecoderTrip != nullptr || failedIdle;
+        c.resumePending = resume.anchor != AV_NOPTS_VALUE;
+        c.httpStream = httpSource;
+        c.indexed = fullIndex && vStream != nullptr && avformat_index_get_entries_count(vStream) > 0 &&
+                    stepKey != nullptr && stepPkt != nullptr && feedPacket != nullptr;
+        // (A picture and no seek pending: requestFrameStep checks those itself, under the lock.)
+        c.primed = true;
+        c.seekPending = false;
+        stepHwRefusalNow.store(decoder_policy::stepHwRefusal(c));
+    };
+    refreshStepRefusal = updateStepRefusal;
+    struct ClearRefresh {  // (the hook refers to this thread's locals: gone with them)
+        std::function<void()>& hook;
+        ~ClearRefresh() { hook = nullptr; }
+    } clearRefresh{refreshStepRefusal};
+    // Packs the decoder's current picture for the window, as playback packs it (dma-buf or NV12 copy).
+    auto packStepPicture = [&]() -> std::shared_ptr<StepPic> {
+        stepPackedDrmOk = stepPackedCpuOk = false;
+        stepPacking = true;
+        videoDiscardUntil = -1.0;
+        process_video();
+        stepPacking = false;
+        auto pic = std::make_shared<StepPic>();
+        if (stepPackedDrmOk) {
+            pic->isDrm = true;
+            pic->drm = stepPackedDrm;
+            stepPackedDrm = {};
+        } else if (stepPackedCpuOk) {
+            pic->cpu = std::move(stepPackedCpu);
+            stepPackedCpu = {};
+        } else {
+            return nullptr;
+        }
+        stepPackedDrmOk = stepPackedCpuOk = false;
+        return pic;
+    };
+    struct StepScan {
+        bool jump = false;                    // a jump: pictures before the new run's first are stale
+        bool started = false;                 // the new run's first picture came
+        int64_t firstNew = AV_NOPTS_VALUE;    // the smallest timestamp fed since the jump
+        int64_t from = 0;                     // the shown picture
+        int64_t cursor = 0;                   // the window keeps what is nearest to this
+        int64_t firstAbove = AV_NOPTS_VALUE;  // the run's first picture after `from`
+        int64_t lastBelow = AV_NOPTS_VALUE;   // the run's newest picture before `from`
+        bool keepBelow = false;               // backward: a full window keeps what lies before the cursor
+        bool stopAbove = false;               // forward: nothing more is taken out once the answer is out
+        bool forward = false;
+        int errors = 0, stale = 0, got = 0;
+        bool outOfOrder = false;
+    };
+    // Takes what the session gives out now and sorts it: stale (from before a jump, a keyframe copy, the
+    // same timestamp again), the run's next picture (into the window), or trouble (errors, out of order).
+    auto stepReceive = [&](StepScan& sc) {
+        for (;;) {
+            // (Forward: what the session decoded beyond the answer stays in it for the next step, so the
+            // run is never ahead of what the window holds.)
+            if (sc.stopAbove && sc.firstAbove != AV_NOPTS_VALUE) return;
+            const int rc = avcodec_receive_frame(codec, frame);
+            if (rc == AVERROR(EAGAIN)) return;
+            if (rc != 0) {
+                ++sc.errors;  // (a drained or failing session)
+                return;
+            }
+            ++sc.got;
+            const int64_t ts = videoTimestamp(*frame);
+            if (frame->decode_error_flags != 0 || (frame->flags & AV_FRAME_FLAG_CORRUPT) != 0 || ts == AV_NOPTS_VALUE) {
+                ++sc.errors;
+                av_frame_unref(frame);
+                return;
+            }
+            const auto copy = std::find(ss.copies.begin(), ss.copies.end(), ts);
+            if (sc.jump && !sc.started) {
+                if (copy != ss.copies.end()) ss.copies.erase(copy);
+                if (ts != sc.firstNew) {
+                    ++sc.stale;
+                    av_frame_unref(frame);
+                    continue;
+                }
+                // (A keyframe copy with this timestamp is the same picture: the real one is a repeat then.)
+                sc.started = true;
+            } else if (ss.lastOut != AV_NOPTS_VALUE && ts <= ss.lastOut) {
+                if (copy != ss.copies.end() && ts != ss.lastOut) {
+                    ss.copies.erase(copy);
+                    ++sc.stale;
+                } else if (ts != ss.lastOut) {
+                    sc.outOfOrder = true;
+                    av_frame_unref(frame);
+                    return;
+                }
+                av_frame_unref(frame);  // (the same timestamp again: the first one stays)
+                continue;
+            }
+            const int64_t link = ss.continuous && ss.lastOut != AV_NOPTS_VALUE ? ss.lastOut
+                                                                              : StepWindow<std::shared_ptr<StepPic>>::kNone;
+            ss.lastOut = ts;
+            ss.continuous = true;
+            if (ts > sc.from && sc.firstAbove == AV_NOPTS_VALUE) {
+                sc.firstAbove = ts;
+                if (sc.forward) sc.cursor = ts;  // (the answer is kept, even in a window of one)
+            }
+            if (ts < sc.from) sc.lastBelow = ts;
+            const bool room = !sc.keepBelow || ts <= sc.cursor || stepWin.size() < stepWin.capacity();
+            if (room && stepWin.wouldKeep(ts, sc.cursor)) {
+                if (auto pic = packStepPicture()) stepWin.insert(ts, link, std::move(pic), sc.cursor);
+            } else if (stepWin.find(ts) != nullptr) {
+                stepWin.insert(ts, link, nullptr, sc.cursor);  // (only the link it may lack)
+            }
+            av_frame_unref(frame);
+        }
+    };
+    const int64_t stepPushWaitMs = decoder_policy::scrubHwPushWaitMs(videoPixels);
+    auto serveHwStep = [&] {
+        HwStepRequest req;
+        {
+            std::unique_lock<std::mutex> lock(mutex);
+            if (!hwStepMode.load()) return;
+            if (!ss.active || hwStepEpoch != ss.epoch) {
+                // A new step mode: the session as playback left it, and the frames it had decoded ahead.
+                releaseStepWindow();
+                ss = StepSession{};
+                ss.active = true;
+                ss.epoch = hwStepEpoch;
+                const size_t frameBytes = static_cast<size_t>(std::max(1, stepW)) * static_cast<size_t>(std::max(1, stepH)) * 3 / 2;
+                const size_t cap = decoderDrm ? maxQueue
+                                              : std::clamp<size_t>((256u << 20) / std::max<size_t>(1, frameBytes), 1, kMaxQueue);
+                // (The pictures playback had queued hold their capture buffers already: all of them stay, or
+                // a forward step past the farthest would have to jump although the session ran on.)
+                stepWin.setCapacity(std::max(cap, stepCarryDrm.size() + stepCarrySw.size()), shownTicks);
+                ss.demuxEnd = stepDemuxEndMain;
+                ss.continuous = !stepSessionDirty && shownTicks != AV_NOPTS_VALUE;
+                ss.lastOut = ss.continuous ? shownTicks : AV_NOPTS_VALUE;
+                int64_t prev = ss.lastOut;
+                for (DrmVideoFrame& f : stepCarryDrm) {
+                    auto pic = std::make_shared<StepPic>();
+                    pic->isDrm = true;
+                    pic->drm = f;
+                    f.fd = -1;  // (the picture owns it now)
+                    const int64_t ts = pic->drm.ptsTicks;
+                    if (!ss.continuous || ts == AV_NOPTS_VALUE || ts <= prev) continue;
+                    stepWin.insert(ts, prev, std::move(pic), shownTicks);
+                    prev = ss.lastOut = ts;
+                }
+                for (VideoFrame& f : stepCarrySw) {
+                    const int64_t ts = f.ptsTicks;
+                    if (!ss.continuous || ts == AV_NOPTS_VALUE || ts <= prev) continue;
+                    auto pic = std::make_shared<StepPic>();
+                    pic->cpu = std::move(f);
+                    stepWin.insert(ts, prev, std::move(pic), shownTicks);
+                    prev = ss.lastOut = ts;
+                }
+                stepCarryDrm.clear();
+                stepCarrySw.clear();
+            } else if (!stepCarryDrm.empty() || !stepCarrySw.empty()) {
+                dropStepCarryLocked();  // (nothing decodes for playback in step mode)
+            }
+            if (!hwStepReq.pending) {
+                queueCv.wait_for(lock, std::chrono::milliseconds(10));
+                return;
+            }
+            hwStepReq.pending = false;
+            hwStepReq.inFlight = true;
+            req = hwStepReq;
+        }
+        const auto t0 = clock::now();
+        const int64_t from = req.from;
+        const int dir = req.direction < 0 ? -1 : 1;
+        const uint32_t pollErrs0 = pollErrs.load(std::memory_order_relaxed);
+        StepScan sc;
+        sc.from = from;
+        sc.cursor = from;
+        sc.forward = dir > 0;
+        int fed = 0, pushes = 0;
+        int64_t pacingMs = 0;
+        bool scanned = false;
+        const auto stillWanted = [&] {
+            return running.load() && seekTarget.load() < 0.0 && hwStepMode.load();
+        };
+        // The step goes to the software step decoder (or fails: setStepPathMode(1)); step mode ends.
+        const auto handOver = [&](const char* why, bool ban) {
+            if (ban) stepHwBanList().ban(hwBanKey);
+            ss.continuous = false;
+            std::lock_guard<std::mutex> lock(mutex);
+            if (!hwStepCurrentLocked(req.id)) return;
+            ++stepStatsNow.handedOver;
+            stepStatsNow.hardware = false;
+            stepStatsNow.why = why;
+            stepStatsNow.fed += fed;
+            stepStatsNow.stale += sc.stale;
+            stepStatsNow.pushes += pushes;
+            endHwStepModeLocked();
+            stepNeedsSoftware = true;
+            // The session and the demuxer have moved (a jump may have read the keyframe, the feed may have
+            // fed and dropped pictures): Play must seek back to the shown picture even when this step is
+            // still running in software or fails, so it counts as stepped (setPaused).
+            stepped = true;
+            if (stepPathMode == 1) failStepLocked();
+            else stepOnSoftwareLocked(req.from, req.direction);
+            // (Codec and size only, no name.)
+            PIXELVR_LOG_WARN("MediaEngine: frame step on the hardware session %s after %lld ms (%d fed, %d stale, %d pushes, "
+                             "%d errors): %s%s",
+                             dir < 0 ? "back" : "forward",
+                             static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(clock::now() - t0).count()),
+                             fed, sc.stale, pushes, sc.errors, why,
+                             ban ? "; software steps for this file" : "");
+        };
+        const auto finishNumbers = [&](bool hit, bool edge) {
+            const double ms = std::chrono::duration<double, std::milli>(clock::now() - t0).count();
+            ss.fed += fed;
+            ss.stale += sc.stale;
+            ss.pushes += pushes;
+            if (!edge) ++ss.steps;
+            if (hit) ++ss.hits;
+            if (scanned) ++ss.scans;
+            if (!hit) ss.maxMs = std::max(ss.maxMs, ms);
+            std::lock_guard<std::mutex> lock(mutex);
+            if (!edge) ++stepStatsNow.steps;
+            if (hit) ++stepStatsNow.windowHits;
+            if (scanned) ++stepStatsNow.scans;
+            if (edge) ++stepStatsNow.edges;
+            stepStatsNow.fed += fed;
+            stepStatsNow.stale += sc.stale;
+            stepStatsNow.pushes += pushes;
+            if (!hit) stepStatsNow.maxScanMs = std::max(stepStatsNow.maxScanMs, ms);
+            if (scanned && (ss.logs < 3 || ms > 1500.0) && ss.logs < 12) {
+                ++ss.logs;
+                PIXELVR_LOG_INFO("MediaEngine: frame step: hardware %s step %s %dx%d %.0f ms (%d fed, %d stale, %d pushes, window %zu)",
+                                 dir < 0 ? "back" : "forward", stepCodecLabel, stepW, stepH, ms, fed, sc.stale, pushes,
+                                 stepWin.size());
+            }
+        };
+        // The answer: a second handle on the window's picture (the same buffer), queued for the screen.
+        const auto answer = [&](int64_t pts, bool hit) {
+            const auto* e = stepWin.find(pts);
+            if (e == nullptr || !e->value) {
+                handOver("the picture was not kept", true);
+                return;
+            }
+            const StepPic& p = *e->value;
+            bool queued = false;
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                if (!hwStepCurrentLocked(req.id)) return;
+                if (p.isDrm) {
+                    DrmVideoFrame out = p.drm;
+                    out.fd = ::fcntl(p.drm.fd, F_DUPFD_CLOEXEC, 0);
+                    if (out.fd >= 0) {
+                        for (DrmVideoFrame& old : drmQueue) {
+                            if (old.fd >= 0) ::close(old.fd);
+                        }
+                        drmQueue.clear();
+                        out.serial = ++serial;
+                        drmQueue.push_back(std::move(out));
+                        usingDrm.store(true);
+                        queued = true;
+                    }
+                } else {
+                    VideoFrame out = p.cpu;
+                    swQueue.clear();
+                    out.serial = ++serial;
+                    swQueue.push_back(std::move(out));
+                    queued = true;
+                }
+                if (queued) hwStepReq.inFlight = false;
+            }
+            if (!queued) {
+                handOver("the picture could not be handed on", false);
+                return;
+            }
+            finishNumbers(hit, false);
+            // (The screen takes it through latestDrmFrame / latestFrame, which finishes the step.)
+        };
+        const auto edge = [&] {
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                if (!hwStepCurrentLocked(req.id)) return;
+                hwStepReq.inFlight = false;
+                failStepLocked();  // ("can't step": the first or last picture is shown)
+            }
+            finishNumbers(false, true);
+        };
+        // Trouble that is no fault of the file: software for this step, no ban.
+        if (codec == nullptr || eofFlushed || hwFallbackPending || deferredDecoderTrip != nullptr || failedIdle) {
+            handOver("the hardware session cannot go on", false);
+            return;
+        }
+        // 1. The window.
+        if (const auto* e = dir < 0 ? stepWin.neighbourBefore(from) : stepWin.neighbourAfter(from)) {
+            answer(e->pts, true);
+            return;
+        }
+        // Sends one packet (paced while other screens play); while the session is full, takes its pictures
+        // out first. False: refused, the session stuck past the deadline, or the step is no longer wanted.
+        const int64_t paceUs = stepPacing ? decoder_policy::stepHwSendIntervalUs(videoPixels, stepBudget.load()) : 0;
+        auto lastSend = clock::now() - std::chrono::seconds(1);
+        const auto deadlineAt = [&] {
+            return t0 + std::chrono::milliseconds(decoder_policy::stepHwDeadlineMs(videoPixels, fed + pushes, pacingMs));
+        };
+        bool deferred = false;  // send() returned false because the answer came out first (not trouble)
+        const auto send = [&](AVPacket* pkt) -> bool {
+            deferred = false;
+            if (paceUs > 0) {
+                const auto due = lastSend + std::chrono::microseconds(paceUs);
+                if (clock::now() < due) {
+                    pacingMs += std::chrono::duration_cast<std::chrono::milliseconds>(due - clock::now()).count() + 1;
+                    while (clock::now() < due && stillWanted()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+            }
+            int spins = 0;
+            for (;;) {
+                const int rc = avcodec_send_packet(codec, pkt);
+                if (rc == 0) {
+                    lastSend = clock::now();
+                    return true;
+                }
+                if (rc != AVERROR(EAGAIN)) {
+                    ++sc.errors;
+                    return false;
+                }
+                const int before = sc.got;
+                stepReceive(sc);
+                if (sc.stopAbove && sc.firstAbove != AV_NOPTS_VALUE) {
+                    deferred = true;  // (the answer is out; the packet waits for the next step)
+                    return false;
+                }
+                if (sc.errors > 0 || sc.outOfOrder || !stillWanted() || clock::now() > deadlineAt()) return false;
+                if (sc.got == before) std::this_thread::sleep_for(std::chrono::milliseconds(++spins < 10 ? 1 : 2));
+            }
+        };
+        // Reads the next video packet into stepPkt. 1: one; 0: the end; -1: a read error.
+        const auto readVideo = [&]() -> int {
+            for (;;) {
+                av_packet_unref(stepPkt);
+                const int rc = av_read_frame(format, stepPkt);
+                if (rc == AVERROR_EOF) return 0;
+                if (rc < 0) {
+                    if (format->pb != nullptr && avio_feof(format->pb) && format->pb->error == 0) return 0;
+                    return -1;
+                }
+                if (stepPkt->stream_index == videoStream) return 1;
+            }
+        };
+        const auto noteKey = [&](const AVPacket* pkt) {
+            if ((pkt->flags & AV_PKT_FLAG_KEY) == 0) return;
+            av_packet_unref(stepKey);
+            if (av_packet_ref(stepKey, pkt) < 0) av_packet_unref(stepKey);
+        };
+        // A copy of the GOP's keyframe (H.264 / HEVC: with an end-of-sequence unit after it): pushes what the
+        // session holds at the file's end. Its own picture comes out later and is dropped by its timestamp.
+        bool pushRefused = false;  // (the GOP's keyframe is no IDR / BLA / AV1 key frame: no copy pushes)
+        const auto pushCopy = [&]() -> bool {
+            if (stepKey->size <= 0) {
+                // (Step mode began at the end, with no keyframe fed since: read the one before the last picture.)
+                const int64_t at = ss.lastOut != AV_NOPTS_VALUE ? ss.lastOut : from;
+                if (avformat_seek_file(format, videoStream, INT64_MIN, at, at, 0) < 0 || readVideo() != 1 ||
+                    (stepPkt->flags & AV_PKT_FLAG_KEY) == 0) {
+                    return false;
+                }
+                noteKey(stepPkt);
+                ss.demuxEnd = true;  // (the demuxer moved: nothing more is read in this GOP)
+            }
+            const int64_t keyPts = stepKey->pts != AV_NOPTS_VALUE ? stepKey->pts : stepKey->dts;
+            if (!stepAv1 && !keyframe_feed::hwJumpable(keyframe_feed::keyframeKind(
+                                 feedCodec, feedNalLength, stepKey->data, static_cast<size_t>(stepKey->size)))) {
+                // (A copy of an open-GOP CRA or an H.264 recovery-point keyframe made the Iris firmware report
+                // a decode error on the second push: such GOPs end their steps in software.)
+                pushRefused = true;
+                return false;
+            }
+            AVPacket* feed = stepKey;
+            if (!stepAv1 && keyframe_feed::withEndOfSequence(feedCodec, feedNalLength, stepKey->data,
+                                                             static_cast<size_t>(stepKey->size), feedBytes)) {
+                av_packet_unref(feedPacket);
+                if (av_new_packet(feedPacket, static_cast<int>(feedBytes.size())) == 0 &&
+                    av_packet_copy_props(feedPacket, stepKey) == 0) {
+                    std::memcpy(feedPacket->data, feedBytes.data(), feedBytes.size());
+                    feed = feedPacket;
+                }
+            }
+            const bool ok = send(feed);
+            if (feed == feedPacket) av_packet_unref(feedPacket);
+            if (!ok && deferred) return true;  // (not sent: the answer came out meanwhile)
+            if (!ok) return false;
+            ++pushes;
+            ss.copies.push_back(keyPts);
+            return true;
+        };
+        const auto trouble = [&]() -> const char* {
+            if (sc.errors > 0) return "decode errors";
+            if (sc.outOfOrder) return "a picture out of order";
+            if (pollErrs.load(std::memory_order_relaxed) != pollErrs0) return "POLLERR";
+            if (clock::now() > deadlineAt()) return "too slow";
+            return nullptr;
+        };
+
+        // 2. Forward from the end of the session's run: feed on.
+        bool jump = true;
+        if (dir > 0 && ss.continuous && ss.lastOut != AV_NOPTS_VALUE && ss.lastOut <= from) {
+            jump = false;
+            if (ss.lastOut < from && !ss.demuxEnd) {
+                // (The run is behind the shown picture, which came from the window: feed on only within its GOP.)
+                const AVIndexEntry* a = avformat_index_get_entry_from_timestamp(vStream, ss.lastOut, AVSEEK_FLAG_BACKWARD);
+                const AVIndexEntry* b = avformat_index_get_entry_from_timestamp(vStream, from, AVSEEK_FLAG_BACKWARD);
+                jump = a == nullptr || b == nullptr || a->pos != b->pos;
+            }
+        }
+        if (!jump) {
+            sc.stopAbove = true;
+            auto progressAt = clock::now();
+            int gotSeen = sc.got;
+            stepReceive(sc);  // (pictures the last step left in the session)
+            for (;;) {
+                if (sc.firstAbove != AV_NOPTS_VALUE) {
+                    answer(sc.firstAbove, false);
+                    return;
+                }
+                if (!stillWanted()) return;
+                if (const char* why = trouble()) {
+                    handOver(why, true);
+                    return;
+                }
+                if (stepHeldValid || !ss.demuxEnd) {
+                    if (stepHeldValid) {
+                        av_packet_unref(stepPkt);
+                        av_packet_move_ref(stepPkt, stepHeld);
+                        stepHeldValid = false;
+                    } else {
+                        const int r = readVideo();
+                        if (r < 0) {
+                            handOver("a read error", false);
+                            return;
+                        }
+                        if (r == 0) {
+                            ss.demuxEnd = true;
+                            continue;
+                        }
+                        noteKey(stepPkt);
+                    }
+                    stepSessionDirty = true;
+                    if (!send(stepPkt)) {
+                        if (deferred) {
+                            av_packet_move_ref(stepHeld, stepPkt);
+                            stepHeldValid = true;
+                        }
+                        continue;  // (the answer, or trouble() says why)
+                    }
+                    ++fed;
+                    progressAt = clock::now();
+                    stepReceive(sc);
+                    continue;
+                }
+                stepReceive(sc);
+                if (sc.got != gotSeen) {
+                    gotSeen = sc.got;
+                    progressAt = clock::now();
+                }
+                if (sc.firstAbove != AV_NOPTS_VALUE) continue;
+                if (clock::now() - progressAt > std::chrono::milliseconds(stepPushWaitMs)) {
+                    if (pushes >= decoder_policy::kStepHwMaxPushes) {
+                        edge();  // (the last picture is shown)
+                        return;
+                    }
+                    stepSessionDirty = true;
+                    if (!pushCopy()) {
+                        if (pushRefused) handOver("the file's end in an open GOP", false);
+                        else handOver("the keyframe copy could not be sent", true);
+                        return;
+                    }
+                    progressAt = clock::now();
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        }
+
+        // 3. A jump: the keyframe at or before the target, its GOP fed again.
+        scanned = true;
+        ss.continuous = false;  // (the demuxer moves: the run cannot simply be fed on any more)
+        ss.lastOut = AV_NOPTS_VALUE;
+        av_packet_unref(stepHeld);  // (a held packet belongs to the old run)
+        stepHeldValid = false;
+        const int64_t bound = dir < 0 ? from - 1 : from;
+        bool landed = false;
+        bool seekable = false;
+        for (int backoff = 0; backoff <= 64 && stillWanted(); backoff = backoff == 0 ? 1 : backoff * 2) {
+            const int64_t b = backoff == 0 ? bound : av_sat_sub64(bound, av_rescale_q(backoff, AVRational{1, 1}, timeBase));
+            if (avformat_seek_file(format, videoStream, INT64_MIN, b, b, 0) < 0) continue;
+            seekable = true;
+            const int r = readVideo();
+            if (r < 0) {
+                handOver("a read error", false);
+                return;
+            }
+            if (r == 0) continue;
+            const int64_t kpts = stepPkt->pts != AV_NOPTS_VALUE ? stepPkt->pts : stepPkt->dts;
+            if ((stepPkt->flags & AV_PKT_FLAG_KEY) == 0 || kpts == AV_NOPTS_VALUE) {
+                handOver("no keyframe where the demuxer landed", true);
+                return;
+            }
+            if (kpts <= bound) {
+                landed = true;
+                break;
+            }
+            // (A decode-time index can land on a keyframe shown after the bound: earlier.)
+        }
+        if (!stillWanted()) return;
+        ss.demuxEnd = false;
+        if (!landed) {
+            if (dir < 0) {
+                edge();  // (nothing before the first keyframe: the first picture is shown)
+            } else {
+                handOver(seekable ? "no keyframe before the picture" : "the demuxer cannot seek", false);
+            }
+            return;
+        }
+        const keyframe_feed::KeyframeKind kind =
+            stepAv1 ? keyframe_feed::KeyframeKind::Av1Key
+                    : keyframe_feed::keyframeKind(feedCodec, feedNalLength, stepPkt->data, static_cast<size_t>(stepPkt->size));
+        if (stepForceHandOver.exchange(false)) {  // (tests: as an open-GOP keyframe would, after the read)
+            handOver("forced by the test", false);
+            return;
+        }
+        if (!keyframe_feed::hwJumpable(kind)) {
+            handOver(kind == keyframe_feed::KeyframeKind::Cra       ? "an open-GOP (CRA) keyframe"
+                     : kind == keyframe_feed::KeyframeKind::NonIdrI ? "an H.264 keyframe without IDR"
+                                                                    : "an unknown keyframe",
+                     true);
+            return;
+        }
+        // Feed the GOP. Pictures still inside from before are stale until the new run's first one comes.
+        sc.stopAbove = dir > 0;
+        ss.copies.clear();
+        ss.continuous = false;
+        ss.lastOut = AV_NOPTS_VALUE;
+        stepSessionDirty = true;
+        sc.jump = true;
+        sc.firstNew = stepPkt->pts != AV_NOPTS_VALUE ? stepPkt->pts : stepPkt->dts;
+        bool targetKnown = false;                // backward: the picture before `from` is known
+        int64_t target = AV_NOPTS_VALUE;         // its timestamp
+        int64_t maxBelow = AV_NOPTS_VALUE;       // the newest packet timestamp before `from` so far
+        int extra = 0;                           // packets fed after the target was known
+        bool havePacket = true;                  // stepPkt holds the keyframe, not fed yet
+        auto progressAt = clock::now();
+        int gotSeen = sc.got;
+        const auto notePacket = [&](const AVPacket* pkt) -> bool {
+            const int64_t pts = pkt->pts;
+            if (pts == AV_NOPTS_VALUE) return false;
+            if (!sc.started && (sc.firstNew == AV_NOPTS_VALUE || pts < sc.firstNew)) sc.firstNew = pts;
+            if (dir < 0 && !targetKnown) {
+                if (pts < from && (maxBelow == AV_NOPTS_VALUE || pts > maxBelow)) maxBelow = pts;
+                if (pkt->dts != AV_NOPTS_VALUE && pkt->dts >= from) targetKnown = true;  // (pts >= dts after it)
+            }
+            return true;
+        };
+        for (;;) {
+            if (dir < 0) {
+                // (The run's first picture at or after `from` also proves its newest one before it.)
+                if (!targetKnown && sc.started && sc.firstAbove != AV_NOPTS_VALUE) {
+                    targetKnown = true;
+                    if (sc.lastBelow != AV_NOPTS_VALUE && (maxBelow == AV_NOPTS_VALUE || sc.lastBelow > maxBelow)) {
+                        maxBelow = sc.lastBelow;
+                    }
+                }
+                if (targetKnown && target == AV_NOPTS_VALUE) {
+                    target = maxBelow;
+                    if (target == AV_NOPTS_VALUE) {
+                        handOver("no picture before this one in its GOP", true);
+                        return;
+                    }
+                    sc.cursor = target;  // (the window keeps what is just before the answer)
+                    sc.keepBelow = true;
+                }
+                if (target != AV_NOPTS_VALUE && stepWin.find(target) != nullptr) {
+                    answer(target, false);
+                    return;
+                }
+            } else if (sc.started && sc.firstAbove != AV_NOPTS_VALUE) {
+                answer(sc.firstAbove, false);
+                return;
+            }
+            if (!stillWanted()) return;
+            if (const char* why = trouble()) {
+                handOver(why, true);
+                return;
+            }
+            if (targetKnown && extra > decoder_policy::kStepHwMaxExtraFeed) {
+                handOver("the picture did not come out", true);
+                return;
+            }
+            if (!havePacket && !ss.demuxEnd) {
+                const int r = readVideo();
+                if (r < 0) {
+                    handOver("a read error", false);
+                    return;
+                }
+                if (r == 0) {
+                    ss.demuxEnd = true;
+                    if (dir < 0) targetKnown = true;  // (every packet was read)
+                    continue;
+                }
+                havePacket = true;
+            }
+            if (havePacket) {
+                havePacket = false;
+                if (!notePacket(stepPkt)) {
+                    handOver("a packet without a timestamp", true);
+                    return;
+                }
+                noteKey(stepPkt);
+                if (!send(stepPkt)) {
+                    if (deferred) {
+                        av_packet_move_ref(stepHeld, stepPkt);
+                        stepHeldValid = true;
+                    }
+                    continue;  // (the answer, or trouble() says why)
+                }
+                ++fed;
+                if (targetKnown) ++extra;
+                progressAt = clock::now();
+                stepReceive(sc);
+                continue;
+            }
+            // The end of the file: wait, then push what the session holds.
+            stepReceive(sc);
+            if (sc.got != gotSeen) {
+                gotSeen = sc.got;
+                progressAt = clock::now();
+            }
+            if (clock::now() - progressAt > std::chrono::milliseconds(stepPushWaitMs)) {
+                if (pushes >= decoder_policy::kStepHwMaxPushes) {
+                    if (dir > 0 && sc.started) {
+                        edge();  // (nothing after the shown picture)
+                        return;
+                    }
+                    handOver("the picture did not come out", true);
+                    return;
+                }
+                if (!pushCopy()) {
+                    if (pushRefused) handOver("the file's end in an open GOP", false);
+                    else handOver("the keyframe copy could not be sent", true);
+                    return;
+                }
+                progressAt = clock::now();
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    };
+
     while (running.load()) {
         updateScrubRefusal();
+        updateStepRefusal();
+        if (!hwStepMode.load()) releaseStepWindow();  // (step mode ended: its pictures go back first)
         if (hwScrubActive() && scrubHwRefusalNow.load() != nullptr) {
             std::lock_guard<std::mutex> lock(mutex);
             if (hwScrubActive()) scrubToSoftwareLocked(scrubHwRefusalNow.load());
@@ -4026,6 +4886,7 @@ void MediaEngine::Impl::decodeLoop() {
         if (seekTarget.load() >= 0.0 &&
             std::chrono::duration<double>(clock::now() - lastSeekWall).count() >= 0.12) {
             lastSeekWall = clock::now();
+            releaseStepWindow();  // (a step mode's pictures go back before the decoder is reopened)
             // Release every held dma-buf (queued frames + the renderer's live
             // frame) before flushing; the V4L2 decoder cannot reclaim its capture
             // buffers otherwise and wedges ("can't request capture buffers").
@@ -4083,6 +4944,8 @@ void MediaEngine::Impl::decodeLoop() {
                 if (!running.load() || seekTarget.load() >= 0.0 || clock::now() >= resume.deadline) continue;
             }
             const bool reopened = audioOnly || reopenDecoder();  // fresh decoder avoids HW wedge
+            stepSessionDirty = false;
+            stepDemuxEndMain = false;
             if (!reopened) {
                 PIXELVR_LOG_ERROR("MediaEngine: video decoder reopen failed on seek");
             }
@@ -4137,6 +5000,10 @@ void MediaEngine::Impl::decodeLoop() {
             serveHwScrub();  // (nothing else is read or fed while the scrub owns the session)
             continue;
         }
+        if (seekTarget.load() < 0.0 && hwStepMode.load()) {
+            serveHwStep();  // (nothing else is read or fed while the steps own the session)
+            continue;
+        }
         const bool pausedNow = paused.load();
         if (pausedNow) {
             if (!wasPaused) {
@@ -4156,7 +5023,7 @@ void MediaEngine::Impl::decodeLoop() {
             const bool canDecode = !eofFlushed && !hwFallbackPending && !deferredDecoderTrip;
             if (!canDecode) {
                 if (!stepResumePending()) finishEmptySeekLocked();
-                if (takingMainStepLocked() && swQueue.empty() && drmQueue.empty()) failStepLocked();
+                if (takingMainStepLocked() && !hwStepMode.load() && swQueue.empty() && drmQueue.empty()) failStepLocked();
             }
             if (seekTarget.load() >= 0.0 || !canDecode || !needsPausedVideoLocked()) {
                 queueCv.wait_for(lock, std::chrono::milliseconds(10));
@@ -4291,6 +5158,11 @@ void MediaEngine::Impl::decodeLoop() {
                 lastError = "the file ends early (it may be incomplete or still downloading)";
             }
         }
+        if (readResult < 0 && hwStepMode.load() && !audioOnly) {
+            // Step mode began while this read was under way: no drain (the steps push with keyframe copies).
+            stepDemuxEndMain = true;
+            continue;
+        }
         if (readResult < 0) {
             // Delayed B-frames may include the target of a paused seek. Apply the
             // discard rule through the drain so an earlier tail frame cannot prime it.
@@ -4381,6 +5253,10 @@ void MediaEngine::Impl::decodeLoop() {
     }
 
     fflog::t_pollErrs = nullptr;
+    releaseStepWindow();
+    av_packet_free(&stepKey);
+    av_packet_free(&stepPkt);
+    av_packet_free(&stepHeld);
     av_packet_free(&keyPacket);
     av_packet_free(&feedPacket);
     av_packet_free(&packet);
@@ -5329,7 +6205,10 @@ bool MediaEngine::open(const std::string& path, bool startPaused) {
                 av_opt_set_int(impl_->codec->priv_data, "drm_prime", 1, 0);
                 impl_->codec->apply_cropping = 0;
             }
-            if (v4l2) hwOpenGate().noteOpen(steadyNowMs());
+            if (v4l2) {
+                hwOpenGate().noteOpen(steadyNowMs());
+                impl_->hwOpens.fetch_add(1, std::memory_order_relaxed);
+            }
             if (avcodec_open2(impl_->codec, dec, nullptr) < 0) return false;
             if (v4l2) keepDecoderFdsFromChildren();
             return true;
@@ -5534,6 +6413,9 @@ bool MediaEngine::open(const std::string& path, bool startPaused) {
     impl_->shownPts.store(NAN);
     impl_->shownTicks = AV_NOPTS_VALUE;
     impl_->stepResumeTicks = AV_NOPTS_VALUE;
+    impl_->hwStepMode.store(false);
+    impl_->stepHwRefusalNow.store("no picture yet");
+    impl_->stepStatsNow = {};
     impl_->stepCodec = impl_->videoStream >= 0 ? impl_->format->streams[impl_->videoStream]->codecpar->codec_id
                                               : AV_CODEC_ID_NONE;
     const char* demuxer = impl_->format->iformat->name;
@@ -5579,6 +6461,7 @@ void MediaEngine::close() {
         impl_->scrubPath.store(static_cast<int>(decoder_policy::ScrubPath::Undecided));
         impl_->scrubHwRefusalNow.store("no picture yet");
         impl_->hwScrubReq = {};
+        impl_->stepHwRefusalNow.store("no picture yet");
         impl_->releaseReq.store(false);  // wake a decode thread in the seek handshake
         impl_->releaseCv.notify_all();
         impl_->queueCv.notify_all();     // wake a back-pressured decoder to exit
@@ -5845,7 +6728,9 @@ void MediaEngine::setPaused(bool paused) {
         }
         if (impl_->paused.load() == paused) return;
         if (!paused) {
-            if (impl_->stepped) {
+            // (After hardware steps the session no longer continues from the shown picture, even when the
+            // first step has not been shown yet: Play seeks to it exactly, as after any step.)
+            if (impl_->stepped || impl_->hwStepMode.load()) {
                 resumeAt = std::max(0.0, impl_->shownPts.load());
                 impl_->queueSeekLocked(resumeAt, impl_->shownTicks);
                 impl_->eof.store(false);  // the old demux position no longer applies
@@ -5875,9 +6760,43 @@ bool MediaEngine::requestFrameStep(int direction) {
         impl_->failStepLocked();
         return false;
     }
-    const bool software = direction < 0 || impl_->stepNeedsSoftware;
+    const auto now = std::chrono::steady_clock::now();
     impl_->stepStatus = FrameStepStatus::Busy;
-    impl_->stepDeadline = std::chrono::steady_clock::now() + kFrameStepTimeout;
+    impl_->stepDeadline = now + kFrameStepTimeout;
+    if (!impl_->hwStepMode.load()) {
+        // A pause's first step: where this pause steps (decoder_policy::stepHwRefusal; the decode thread keeps
+        // stepHwRefusalNow current for what only it knows).
+        const char* why = impl_->stepPathMode == 2                       ? "software forced"
+                          : impl_->frameSeq                              ? "frame-sequential 3D"
+                          : impl_->stepNeedsSoftware                     ? "this pause steps in software"
+                          : stepHwBanList().banned(impl_->hwBanKey)      ? "hardware steps failed for this file"
+                          : !impl_->primed                               ? "no picture yet"
+                          : impl_->seekTarget.load() >= 0.0              ? "a seek is pending"
+                                                                         : impl_->stepHwRefusalNow.load();
+        if (why == nullptr) {
+            impl_->enterHwStepModeLocked();
+        } else {
+            impl_->stepStatsNow.hardware = false;
+            impl_->stepStatsNow.why = why;
+        }
+    }
+    if (impl_->hwStepMode.load()) {
+        // The decode thread serves it on the session (serveHwStep); the answer comes through the queue.
+        impl_->stepUsesSoftware.store(false);
+        impl_->hwStepReq.direction = direction;
+        impl_->hwStepReq.from = impl_->shownTicks;
+        impl_->hwStepReq.pending = true;
+        impl_->hwStepReq.inFlight = false;
+        impl_->hwStepReq.id = ++impl_->hwStepSeq;
+        impl_->hwStepReq.askedAt = now;
+        impl_->queueCv.notify_all();
+        return true;
+    }
+    if (impl_->stepPathMode == 1) {  // (tests: hardware only)
+        impl_->failStepLocked();
+        return false;
+    }
+    const bool software = direction < 0 || impl_->stepNeedsSoftware;
     if (software) {
         if (!impl_->stepWorker) {
             const FrameStepWorker::Source source{impl_->sourcePath, impl_->videoStream, impl_->timeBase,
@@ -5908,6 +6827,7 @@ bool MediaEngine::beginScrub() {
         if (!impl_->running.load() || !impl_->stepSupported || impl_->audioOnly) return false;
         if (impl_->scrubActive.load()) return true;
         if (impl_->stepStatus == FrameStepStatus::Busy && !impl_->stepIsPreview) impl_->resetStepLocked();
+        impl_->endHwStepModeLocked();  // (the scrub owns the session now; its release seek reopens it)
         impl_->scrubStartPos = position();
         impl_->scrubWasPlaying.store(!impl_->paused.load());
         impl_->paused.store(true);  // (paused() still reports the state from before)
@@ -5950,6 +6870,30 @@ void MediaEngine::setScrubPathMode(int mode) {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     impl_->scrubPathMode = std::clamp(mode, 0, 2);
 }
+
+bool MediaEngine::stepUsesHardware() const { return impl_ && impl_->hwStepMode.load(); }
+
+void MediaEngine::setStepPathMode(int mode) {
+    if (!impl_) return;
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    impl_->stepPathMode = std::clamp(mode, 0, 2);
+}
+
+void MediaEngine::forceStepHandOverForTest(bool on) {
+    if (impl_) impl_->stepForceHandOver.store(on);
+}
+
+MediaEngine::StepStats MediaEngine::stepStats() const {
+    if (!impl_) return {};
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    return impl_->stepStatsNow;
+}
+
+void MediaEngine::setStepDecodeBudget(double pxPerSec) {
+    if (impl_) impl_->stepBudget.store(std::isfinite(pxPerSec) && pxPerSec > 0.0 ? pxPerSec : 0.0);
+}
+
+uint32_t MediaEngine::decoderOpenCount() const { return impl_ ? impl_->hwOpens.load() : 0; }
 
 MediaEngine::ScrubStats MediaEngine::scrubStats() const {
     if (!impl_) return {};
@@ -6448,11 +7392,13 @@ bool MediaEngine::latestFrame(VideoFrame& out) {
     }
 
     const bool step = paused && impl_->takingMainStepLocked();
-    // (A hardware scrub preview: the queue holds only its picture, wherever it lies.)
+    // (A hardware scrub preview, or a step served on the hardware session: the queue holds only its
+    // picture, wherever it lies.)
     const bool preview = step && impl_->stepIsPreview;
+    const bool answer = preview || (step && impl_->hwStepMode.load());
     if (paused && impl_->primed && !step) return false;
     auto& q = impl_->swQueue;
-    while (step && !preview && !q.empty() && q.front().ptsTicks == impl_->shownTicks) {
+    while (step && !answer && !q.empty() && q.front().ptsTicks == impl_->shownTicks) {
         q.pop_front();
         impl_->queueCv.notify_one();
     }
@@ -6461,14 +7407,14 @@ bool MediaEngine::latestFrame(VideoFrame& out) {
             impl_->hwScrubReq.sameReady = false;
             impl_->stepStatus = FrameStepStatus::Stepped;  // (the keyframe already on the screen)
             ++impl_->scrubStatsNow.same;
-        } else if (step && (impl_->eof.load() || impl_->decoderFailed.load() ||
+        } else if (step && ((impl_->eof.load() && !impl_->hwStepMode.load()) || impl_->decoderFailed.load() ||
                             std::chrono::steady_clock::now() >= impl_->stepDeadline)) {
             if (preview) impl_->failPreviewLocked();
             else impl_->failStepLocked();
         }
         return false;
     }
-    if (step && !preview && (q.front().ptsTicks == AV_NOPTS_VALUE || q.front().ptsTicks < impl_->shownTicks)) {
+    if (step && !answer && (q.front().ptsTicks == AV_NOPTS_VALUE || q.front().ptsTicks < impl_->shownTicks)) {
         impl_->failStepLocked();
         return false;
     }
@@ -6526,9 +7472,10 @@ bool MediaEngine::latestDrmFrame(DrmVideoFrame& out) {
     const bool paused = impl_->paused.load();
     const bool step = paused && impl_->takingMainStepLocked();
     const bool preview = step && impl_->stepIsPreview;  // (see latestFrame)
+    const bool answer = preview || (step && impl_->hwStepMode.load());
     if (paused && impl_->primed && !step) return false;
     auto& q = impl_->drmQueue;
-    while (step && !preview && !q.empty() && q.front().ptsTicks == impl_->shownTicks) {
+    while (step && !answer && !q.empty() && q.front().ptsTicks == impl_->shownTicks) {
         if (q.front().fd >= 0) ::close(q.front().fd);
         q.pop_front();
         impl_->queueCv.notify_one();
@@ -6538,14 +7485,14 @@ bool MediaEngine::latestDrmFrame(DrmVideoFrame& out) {
             impl_->hwScrubReq.sameReady = false;
             impl_->stepStatus = FrameStepStatus::Stepped;  // (the keyframe already on the screen)
             ++impl_->scrubStatsNow.same;
-        } else if (step && (impl_->eof.load() || impl_->decoderFailed.load() ||
+        } else if (step && ((impl_->eof.load() && !impl_->hwStepMode.load()) || impl_->decoderFailed.load() ||
                             std::chrono::steady_clock::now() >= impl_->stepDeadline)) {
             if (preview) impl_->failPreviewLocked();
             else impl_->failStepLocked();
         }
         return false;
     }
-    if (step && !preview && (q.front().ptsTicks == AV_NOPTS_VALUE || q.front().ptsTicks < impl_->shownTicks)) {
+    if (step && !answer && (q.front().ptsTicks == AV_NOPTS_VALUE || q.front().ptsTicks < impl_->shownTicks)) {
         impl_->failStepLocked();
         return false;
     }

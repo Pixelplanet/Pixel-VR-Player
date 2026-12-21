@@ -256,4 +256,90 @@ inline int64_t scrubHwPushWaitMs(long long pixels) {
     return pixels > 3840ll * 2160ll ? 90 : pixels > 1920ll * 1088ll ? 50 : 30;
 }
 
+// ---- 6. Frame steps on the screen's own hardware session --------------------------------------------
+//
+// docs/FRAME_STEP.md "Engine behavior", docs/concepts/FRAME_STEP_HW_PLAN.md. From a pause's first step on,
+// the decode thread serves every step of that pause on the screen's Iris session ("step mode"): forward
+// by feeding on, backward by jumping the demuxer back to the keyframe and feeding that GOP up to the
+// wanted picture. Nothing is opened, closed, flushed or drained while stepping; old pictures still inside
+// the session are told apart by timestamp. A window of decoded pictures (StepWindow, at most playback's
+// own queue length) answers most steps of a hold without decoding. The software step decoder serves what
+// the session cannot, and every step after any trouble (for that file, for the rest of the run).
+
+struct StepHwConditions {
+    bool forcedSoftware = false;   // setStepPathMode (tests)
+    bool hardwareSession = false;  // the screen decodes on a V4L2 session that is open
+    bool frameSequential = false;  // FS3D: pairs are joined on the CPU
+    bool codecSupported = true;    // H.264, HEVC, AV1 (VP9 stays in software: Iris VP9 flags errors)
+    bool needsSoftware = false;    // this pause's steps already went to the software decoder
+    bool bannedForFile = false;    // hardware steps failed for this file earlier in this run
+    bool drainedAtEnd = false;     // the session was drained at the end of the file (takes nothing more)
+    bool failing = false;          // a software fallback or a decoder trip is pending, or it was given up
+    bool resumePending = false;    // a frame-step resume is still running on the session
+    bool httpStream = false;       // http(s): every jump would be a new request
+    bool indexed = true;           // the demuxer has a full keyframe index (MP4 / MKV; MPEG-TS has not)
+    bool primed = true;            // a picture is on the screen
+    bool seekPending = false;      // a seek is queued or its first picture is not up yet
+};
+
+// Why this pause's steps go to the software decoder (or the playback decoder's old forward path), or
+// nullptr: on the hardware session.
+inline const char* stepHwRefusal(const StepHwConditions& c) {
+    if (c.forcedSoftware) return "software forced";
+    if (!c.hardwareSession) return "the screen decodes in software";
+    if (c.frameSequential) return "frame-sequential 3D";
+    if (!c.codecSupported) return "codec";
+    if (c.needsSoftware) return "this pause steps in software";
+    if (c.bannedForFile) return "hardware steps failed for this file";
+    if (c.drainedAtEnd) return "the hardware session is at the end";
+    if (c.failing) return "the hardware session is failing";
+    if (c.resumePending) return "a resume is still running";
+    if (c.httpStream) return "a network stream";
+    if (!c.indexed) return "no keyframe index";
+    if (!c.primed) return "no picture yet";
+    if (c.seekPending) return "a seek is pending";
+    return nullptr;
+}
+
+// Per step: any sign of trouble hands that step to the software decoder and keeps the file off hardware
+// steps for the run (its own ban list: playback keeps the hardware). Never a reopen, flush or drain: the
+// seek that Play makes is the recovery, as before.
+inline constexpr int kStepHwMaxPushes = 2;       // keyframe copies sent at the file's end per step
+inline constexpr int kStepHwMaxExtraFeed = 32;   // packets fed after the target is known, waiting for it
+inline constexpr int kStepHwMaxKeyframesBack = 8;  // keyframes tried further back for one backward step
+
+struct StepHwOutcome {
+    bool answered = false;   // the wanted picture came out (or was in the window)
+    bool edge = false;       // there is no such picture: the first / last one is shown ("can't step")
+    int errors = 0;          // flagged pictures, refused packets, decode errors
+    uint32_t pollErrs = 0;   // POLLERR lines logged during the step
+    bool outOfOrder = false; // a picture came out of order (not a stale one, not a keyframe copy)
+    int64_t elapsedMs = 0;
+    int64_t deadlineMs = 0;  // stepHwDeadlineMs for what was fed
+};
+
+// True when this step goes to the software decoder and the file off hardware steps.
+inline bool stepHwTrips(const StepHwOutcome& o) {
+    return o.errors > 0 || o.pollErrs > 0 || o.outOfOrder || (!o.answered && !o.edge) || o.elapsedMs > o.deadlineMs;
+}
+
+// How long a step may take on the session: a base for the reads and the output delay, plus time per packet
+// fed (an Iris decode takes about 2 ms at 1080p, 7 ms at 4K; 8K estimated 25-35 ms), plus any pacing
+// (stepHwSendIntervalUs). Capped at the software step's own 20 s.
+inline int64_t stepHwDeadlineMs(long long pixels, int packetsFed, int64_t pacingMs = 0) {
+    const int64_t perPacket = pixels > 3840ll * 2160ll ? 50 : pixels > 1920ll * 1088ll ? 16 : 6;
+    const int64_t ms = 600 + perPacket * (packetsFed > 0 ? packetsFed : 0) + (pacingMs > 0 ? pacingMs : 0);
+    return ms < 20000 ? ms : 20000;
+}
+
+// Multi-screen pacing: while other screens play on the hardware, a scan spaces its packets so it takes at
+// most what is left of the decode budget (the app's, about 1 Gpx/s), never less than kStepHwMinBudget.
+// budgetPxPerSec <= 0: this screen is the only one decoding, no pacing.
+inline constexpr double kStepHwMinBudget = 0.25e9;
+inline int64_t stepHwSendIntervalUs(long long pixels, double budgetPxPerSec) {
+    if (budgetPxPerSec <= 0.0 || pixels <= 0) return 0;
+    const double budget = budgetPxPerSec > kStepHwMinBudget ? budgetPxPerSec : kStepHwMinBudget;
+    return static_cast<int64_t>(static_cast<double>(pixels) * 1e6 / budget);
+}
+
 }  // namespace pixelvr::decoder_policy

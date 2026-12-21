@@ -87,7 +87,7 @@ working) that is
 
 | Part of the dock | Panel y | Below the eyes | Distance |
 |---|---|---|---|
-| filmstrip centre | `-0.644 m` | ≈ 20° | ≈ 1.76 m |
+| filmstrip centre | `-0.642 m` | ≈ 20° | ≈ 1.76 m |
 | dock top edge | `-0.72 m` | ≈ 22° | ≈ 1.74 m |
 | dock centre | `-0.95 m` | ≈ 29° | ≈ 1.69 m |
 | dock bottom edge | `-1.18 m` | ≈ 35° | ≈ 1.64 m |
@@ -727,13 +727,15 @@ section 3.1):
         ^            ^                    ^
         |            |                    +-- current item: accent rim + glow, centred when possible
         |            +-- a cell with no thumbnail (yet): an icon and the item number
-        +-- 9 cells, 15.0 x 8.4 cm each, 16.0 cm pitch (narrow dock, 2026-12-21): big VR targets
+        +-- 7 cells, 19.4 x 10.9 cm each, 20.6 cm pitch (2026-12-21): big VR targets
                        +----------------------------------------------+
                        |  IMG_2048.HEIC   12 / 48   PAUSED · 4032x3024 |
                        |  (Main Menu)  (|)  (|<)  (||)  (>|)  (v)      |   <- the dock (unchanged)
                        +----------------------------------------------+
 ```
 
+Since 2026-12-21 the strip has **7 cells** (it had 9 of 15 × 8.4 cm after the dock was narrowed to
+1.60 m): the same 1.43 m width, each cell 29 % wider, the band 2.5 cm taller (the rows above it follow).
 The strip is centred on the dock's X; the return hint, a flank pill's tooltip and the plugin gauge
 keep their rows above the dock and move one strip higher while it shows (`dockOverlayY()`), so a cell
 never covers them. The scrub bubble's **keyframe preview** does the same: in a Play Folder video
@@ -747,9 +749,9 @@ reaches down only to the dock's screen row.
   gets lower) with the **same 1.2 cm gap** between any two, so a portrait never sits in a 16:9 slot. An
   item is a 16:9 cell until its thumbnail's shape is known; when one left of the centre changes, the
   row moves under the strip by as much, so the centred item stays put. The strip is a fixed window
-  (9 × 19.6 cm − the gap, or the whole row centred when it is shorter) at a continuous scroll position;
+  (7 × 20.6 cm − the gap = 1.43 m, or the whole row centred when it is shorter) at a continuous scroll position;
   only the items in view and 30 cm beyond each edge are built and handed over (≤ 36), so 600 items cost
-  the same as 9. An item crossing an edge is **cut there** (box narrowed, the thumbnail's u range cut),
+  the same as 7. An item crossing an edge is **cut there** (box narrowed, the thumbnail's u range cut),
   never popped in or out, and the ones about to come in already have their thumbnails.
 - **Following and the "back to the current one" button**: at the start the strip follows the item on
   the screen: each step or automatic advance glides it to the centre (~0.25 s; a jump of more than 3 m,

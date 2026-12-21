@@ -214,6 +214,7 @@ public:
 
     // Paused, seekable video only. Accept one step at a time and complete it when
     // the consumer takes the requested frame. An FS3D pair counts as one frame.
+    // (Where it is decoded: see stepUsesHardware below.)
     bool stepForward();
     bool stepBackward();
     enum class FrameStepStatus { Idle, Busy, Stepped, Failed, ResumeFailed };
@@ -224,6 +225,40 @@ public:
         int direction = 0;
     };
     FrameStepState frameStepState() const;
+    // Where the steps are decoded (decoder_policy::stepHwRefusal, chosen at a pause's first step): on the
+    // screen's own hardware session when it has one ("step mode": forward by feeding on, backward by
+    // feeding the GOP again from its keyframe, a window of decoded pictures kept in the session's own
+    // capture buffers; nothing opened, closed, flushed or drained), otherwise on the software step decoder
+    // (backward) and the playback decoder (forward), as before. Any trouble on the session hands the step
+    // to the software decoder and keeps the file off hardware steps for the run. Step mode ends with Play
+    // (which seeks to the stepped picture), a seek, a scrub or close.
+    bool stepUsesHardware() const;  // the current pause steps on the hardware session
+    // Tests (tools/frame_step_test): 0 = choose (default), 1 = hardware only (a step the session cannot
+    // make fails instead of going to software), 2 = software only (as before 2026-12-21). From the next pause.
+    void setStepPathMode(int mode);
+    // Tests: the next hardware step that jumps to a keyframe hands the step over right after reading it
+    // (as an open-GOP keyframe does), so tools/frame_step_test can check Play after a handover.
+    void forceStepHandOverForTest(bool on);
+    // Hardware steps since open(), for the test tool and the log.
+    struct StepStats {
+        bool hardware = false;  // the current (or last) pause stepped on the hardware session
+        int steps = 0;          // hardware steps answered
+        int windowHits = 0;     // answered from the window, no decoding
+        int scans = 0;          // jumps back to a keyframe (backward, or forward past the window)
+        int fed = 0;            // packets fed to the session by the steps
+        int stale = 0;          // pictures from before a jump, dropped
+        int pushes = 0;         // keyframe copies sent at the file's end
+        int edges = 0;          // no picture there (first / last): "can't step"
+        int handedOver = 0;     // steps handed to the software decoder
+        double maxScanMs = 0.0; // the slowest step that decoded
+        std::string why;        // why the last pause did not step on the session (empty: it did)
+    };
+    StepStats stepStats() const;
+    // Multi-screen pacing: what is left of the hardware decode budget (pixels per second) while other
+    // screens play; 0 = no other screen decodes (no pacing). The app sets it before each step.
+    void setStepDecodeBudget(double pxPerSec);
+    // Hardware decoder sessions this engine opened (open and every reopen), for tests.
+    uint32_t decoderOpenCount() const;
 
     // Live scrub (docs/FRAME_STEP.md): real pictures on the screen while the timeline is dragged or
     // the stick scrubs. Seekable video only (not audio-only, not live / HLS / DASH). beginScrub()

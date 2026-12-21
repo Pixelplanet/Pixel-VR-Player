@@ -294,7 +294,8 @@ constexpr float kDockScreenRowExtra = dock::kDockScreenRowExtra;
 // pill's tooltip and the plugin gauge keep their rows above the dock, now one strip higher (see
 // dockOverlayY below), so no cell is ever covered.
 constexpr float kStripGapY = dock::kStripGapY;  // dock top -> strip bottom, and strip top -> the hint row
-static_assert(dock::kFilmstripCellH == VulkanRenderer::kFilmstripCellH &&
+static_assert(dock::kFilmstripCells == VulkanRenderer::kFilmstripCells &&
+                  dock::kFilmstripCellH == VulkanRenderer::kFilmstripCellH &&
                   dock::kFilmstripCellW == VulkanRenderer::kFilmstripCellW &&
                   dock::kFilmstripPitch == VulkanRenderer::kFilmstripPitch &&
                   dock::kFilmstripHalfW == 0.5f * VulkanRenderer::kFilmstripStripW,
@@ -1005,9 +1006,8 @@ inline UiRect toUiRect(const screen_picker::Rect& r) { return {r.cx, r.cy, r.hw,
 inline UiRect pickerTile(int i) { return toUiRect(screen_picker::tile(i)); }
 // Cancel sits under the caption line, which grows with the Text Size.
 inline UiRect pickerCancel(float uiTextScale) { return toUiRect(screen_picker::cancel(uiTextScale)); }
-// Picker while a layout is in use: arranged-screens preview + "Add" card.
-inline UiRect pickerPreview(bool withAddCard) { return toUiRect(screen_picker::preview(withAddCard)); }
-inline UiRect pickerAddCard() { return toUiRect(screen_picker::addCard()); }
+// Spatial picker: the screens as they sit (the new one as a dashed tile where it opens).
+inline UiRect pickerPreview() { return toUiRect(screen_picker::preview()); }
 
 // Arrange screens modal (action menu page 8): preset list (left), live preview
 // (right) with swap arrows, buttons: 0 Snap edges, 1 Style, 2 Apply, 3 Cancel.
@@ -3760,24 +3760,31 @@ std::vector<int> VulkanRenderer::pickerChoicesLeftToRight() const {
         }
         return out;
     }
-    // A layout in use: the tiles as drawn, then the "Add" card at the right.
-    std::vector<std::pair<float, int>> xs;
-    for (int slot = 0; slot < kMaxVideoSlots && slot < optCount; ++slot) {
-        if (arrangeTileValid_[slot]) {
-            xs.emplace_back(0.5f * (arrangeTileRect_[slot][0] + arrangeTileRect_[slot][1]), slot);
-        }
-    }
-    std::sort(xs.begin(), xs.end());
-    for (const auto& x : xs) out.push_back(x.second);
-    if (pickerAddCardShown()) {
-        for (int slot = 0; slot < kMaxVideoSlots && slot < optCount; ++slot) {
-            if (actionMenu_.options[static_cast<std::size_t>(slot)] == "Add" && !arrangeTileValid_[slot]) {
-                out.push_back(slot);  // the card stands for the first such slot (as its hit test)
-                break;
-            }
-        }
-    }
+    // The tiles as drawn (the new screen's dashed tile among them), in reading order.
+    std::vector<int> ids;
+    std::vector<screen_picker::Rect> rects;
+    pickerTileRects(ids, rects);
+    for (const std::vector<int>& row : screen_picker::readingRows(ids, rects)) out.insert(out.end(), row.begin(), row.end());
     return out;
+}
+
+void VulkanRenderer::pickerTileRects(std::vector<int>& ids, std::vector<screen_picker::Rect>& rects) const {
+    const int optCount = static_cast<int>(actionMenu_.options.size());
+    for (int slot = 0; slot < kMaxVideoSlots && slot < optCount; ++slot) {
+        if (!arrangeTileValid_[slot]) continue;
+        const float* tr = arrangeTileRect_[slot];
+        ids.push_back(slot);
+        rects.push_back({0.5f * (tr[0] + tr[1]), 0.5f * (tr[2] + tr[3]), 0.5f * (tr[1] - tr[0]), 0.5f * (tr[3] - tr[2])});
+    }
+}
+
+int VulkanRenderer::pickerVerticalStep(int slot, int dy) const {
+    if (!pickerSpatial_) return dy > 0 ? screen_picker::kBelow : screen_picker::kNone;  // one row of tiles
+    std::vector<int> ids;
+    std::vector<screen_picker::Rect> rects;
+    pickerTileRects(ids, rects);
+    if (std::find(ids.begin(), ids.end(), slot) == ids.end()) return dy > 0 ? screen_picker::kBelow : screen_picker::kNone;
+    return screen_picker::verticalStep(ids, rects, slot, dy);
 }
 
 bool VulkanRenderer::paragraphLine(int r, int layoutN, float& y, float& top, float& bottom) const {
@@ -4325,14 +4332,6 @@ void VulkanRenderer::updatePointer() {
                         if (arrangeTileValid_[slot] && hx >= tr[0] - 0.006f && hx <= tr[1] + 0.006f &&
                             hyy >= tr[2] - 0.006f && hyy <= tr[3] + 0.006f) {
                             actionMenuBtnHovered_ = slot;
-                        }
-                    }
-                    if (pickerAddCardShown() && hub::pickerAddCard().contains(hx, hyy, 0.010f)) {
-                        for (int slot = kMaxVideoSlots - 1; slot >= 0; --slot) {
-                            if (slot < optCount && actionMenu_.options[static_cast<std::size_t>(slot)] == "Add" &&
-                                !arrangeTileValid_[slot]) {
-                                actionMenuBtnHovered_ = slot;
-                            }
                         }
                     }
                     if (hub::pickerCancel(uiTextScale_).contains(hx, hyy, 0.004f)) actionMenuBtnHovered_ = 3;
@@ -11645,7 +11644,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
 
         // ---------------------------------------------------------------------
         // Thumbnail filmstrip above the dock (docs/PICTURE_VIEWER.md section 10). Only the visible
-        // cells are drawn: a 600-item folder costs the same as a 9-item one.
+        // cells are drawn: a 600-item folder costs the same as a 7-item one.
         // ---------------------------------------------------------------------
         if (filmstrip_.active && !filmstrip_.items.empty() && uiPipeline_ != VK_NULL_HANDLE) {
             const float stripCy = stripCentreY();
@@ -11728,11 +11727,13 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                 const FilmstripItem& it = filmstrip_.items[static_cast<std::size_t>(i)];
                 if (thumbOf[i] >= 0) continue;
                 if (it.x - it.hw < stripL - 0.001f || it.x + it.hw > stripR + 0.001f) continue;
-                drawUiElement(vpPanel, it.x, stripCy + 0.008f, 0.020f, 0.020f,
+                // (Placed and sized with the cell: icon centre +0.10, the number -0.33 cell heights.)
+                drawUiElement(vpPanel, it.x, stripCy + 0.10f * kFilmstripCellH, 0.024f, 0.024f,
                               it.clip ? UiShape::Play : UiShape::Files, textSecondaryCol);
                 char num[16];
                 std::snprintf(num, sizeof(num), "%d", it.index + 1);
-                drawFitCentered(it.x, stripCy - 0.030f, 2.0f * it.hw - 0.016f, scCaption, textSecondaryCol, num);
+                drawFitCentered(it.x, stripCy - 0.33f * kFilmstripCellH, 2.0f * it.hw - 0.016f, scCaption,
+                                textSecondaryCol, num);
             }
             // "Back to the current one" (the strip was moved away from the item on the screen).
             if (filmstrip_.showReturn) {
@@ -13908,7 +13909,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
         ArrangeTile arrTiles[kMaxVideoSlots];
         int arrOrder[kMaxVideoSlots] = {0, 1, 2};
         if (actionMenu_.page == menupage::Arrange || (actionMenu_.page == menupage::ScreenPicker && pickerSpatial_)) {
-            const UiRect box = (actionMenu_.page == menupage::Arrange) ? hub::arrangePreview() : hub::pickerPreview(pickerAddCardShown());
+            const UiRect box = (actionMenu_.page == menupage::Arrange) ? hub::arrangePreview() : hub::pickerPreview();
             const float hy = 0.5f * arrangeYaw_;
             const float hp = 0.5f * arrangePitch_;
             const Mat4 toView = multiply(
@@ -13980,7 +13981,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                 t.depth = transformPoint(local[slot], Vec3{0.0f, 0.0f, 0.0f}).z;
             }
             if (maxX > minX && maxY > minY) {
-                const float k = std::min(1.84f * box.hw / (maxX - minX), 1.84f * box.hh / (maxY - minY));
+                const float k = screen_picker::fitScale(maxX - minX, maxY - minY, screen_picker::Rect{box.cx, box.cy, box.hw, box.hh});
                 const Mat4 fit = multiply(scaling(Vec3{k, k, 0.0f}),
                                           translation(Vec3{-0.5f * (minX + maxX), -0.5f * (minY + maxY), 0.0f}));
                 for (int slot = 0; slot < kMaxVideoSlots; ++slot) {
@@ -14164,19 +14165,22 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
             noSt.focus = noFocus;
             drawControl(vpPanel, noR, noSt);
         } else if (actionMenu_.page == menupage::ScreenPicker && pickerSpatial_) {
-            // "Play on which screen?" while a layout is in use: the screens as
-            // they are arranged (point at one to replace it) plus an "Add" card.
+            // "Play on which screen?" with the screens as they sit (point at one to replace it) and the new
+            // screen as a dashed tile where it will open (owner 2026-12-21: no card beside the preview).
             const float* tileGlow = menuFocusGlow;
-            const float* plusCol = textSecondaryCol;
-            const UiRect box = hub::pickerPreview(pickerAddCardShown());
+            const UiRect box = hub::pickerPreview();
             drawBox(vpPanel, box.cx, box.cy, box.hw, box.hh, glassWellT.data(), tok::kRadiusM, tok::kBorderRest,
                     kGlassRimFaint);
             auto pickHov = [&](int slot) {
                 return actionMenuBtnHovered_ == slot || actionMenu_.selectedOption == slot;
             };
+            auto isGhost = [&](int slot) {
+                return slot < menuOptCount && actionMenu_.options[static_cast<std::size_t>(slot)] == "Add";
+            };
+            const bool blocked = actionMenu_.pickerAddBlocked;  // no decoder capacity left: dimmed
             for (int slot = 0; slot < kMaxVideoSlots; ++slot) {
                 const ArrangeTile& t = arrTiles[slot];
-                if (!t.valid || !pickHov(slot)) continue;
+                if (!t.valid || !pickHov(slot) || (blocked && isGhost(slot))) continue;
                 const float* tr = arrangeTileRect_[slot];
                 drawGlow(vpPanel, 0.5f * (tr[0] + tr[1]), 0.5f * (tr[2] + tr[3]), 0.5f * (tr[1] - tr[0]),
                          0.5f * (tr[3] - tr[2]), tok::kGlowSpread, tileGlow, 0.10f);
@@ -14188,55 +14192,77 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                 const ArrangeTile& t = arrTiles[slot];
                 if (!t.valid) continue;
                 const Mat4 mvp = multiply(boxVp, t.model);
-                const bool ghost = slot < menuOptCount && actionMenu_.options[static_cast<std::size_t>(slot)] == "Add";
+                const bool ghost = isGhost(slot);
+                const bool hov = pickHov(slot);
                 uiBendOverride = t.bend;
                 if (ghost) {
-                    // Empty slot: where a new screen would open.
-                    drawUiElement(mvp, 0.0f, 0.0f, 1.6f, 0.9f, UiShape::RoundedBox, glassWellT.data(), 0.0f);
-                } else if (videoSlots_[slot].hasVideo || webSlots_[slot]) {
-                    drawLivePreview(slot, mvp, t.curvature);
+                    // The new screen: a faint well with a dashed outline (accent; slate while it cannot be
+                    // added), drawn in the tile's own space so a curved wall bends it like the others.
+                    auto fill = glassWellT;
+                    fill[3] *= 0.60f;
+                    drawUiElement(mvp, 0.0f, 0.0f, 1.6f, 0.9f, UiShape::RoundedBox, fill.data(), 0.0f);
+                    const Vec3 o = transformPoint(t.model, Vec3{0.0f, 0.0f, 0.0f});
+                    const Vec3 ex = transformPoint(t.model, Vec3{1.0f, 0.0f, 0.0f});
+                    const Vec3 ey = transformPoint(t.model, Vec3{0.0f, 1.0f, 0.0f});
+                    const float mx = std::max(std::hypot(ex.x - o.x, ex.y - o.y), 1e-4f);  // panel m per unit
+                    const float my = std::max(std::hypot(ey.x - o.x, ey.y - o.y), 1e-4f);
+                    float dashCol[4];
+                    std::memcpy(dashCol, blocked ? textSecondaryCol : themeAccentCol, sizeof(dashCol));
+                    dashCol[3] *= blocked ? 0.45f : (hov ? 1.0f : 0.55f);
+                    constexpr float kDash = 0.018f, kGap = 0.012f, kLine = 0.003f;  // panel metres
+                    auto dashes = [&](bool horizontal) {
+                        const float len = horizontal ? 3.2f : 1.8f;               // edge length (units)
+                        const float per = horizontal ? mx : my;                   // metres per unit along it
+                        const int n = std::max(1, static_cast<int>(std::lround(len * per / (kDash + kGap))));
+                        const float step = len / static_cast<float>(n);
+                        const float dashU = step * kDash / (kDash + kGap);
+                        for (int i = 0; i < n; ++i) {
+                            const float a = -0.5f * len + step * (static_cast<float>(i) + 0.5f);
+                            for (float side : {-1.0f, 1.0f}) {
+                                if (horizontal) {
+                                    drawUiElement(mvp, a, side * 0.9f, 0.5f * dashU, 0.5f * kLine / my,
+                                                  UiShape::RoundedBox, dashCol, 1.0f);
+                                } else {
+                                    drawUiElement(mvp, side * 1.6f, a, 0.5f * kLine / mx, 0.5f * dashU,
+                                                  UiShape::RoundedBox, dashCol, 1.0f);
+                                }
+                            }
+                        }
+                    };
+                    dashes(true);
+                    dashes(false);
                 } else {
-                    drawUiElement(mvp, 0.0f, 0.0f, 1.6f, 0.9f, UiShape::RoundedBox, glassControlT.data(), 0.0f);
+                    if (videoSlots_[slot].hasVideo || webSlots_[slot]) {
+                        drawLivePreview(slot, mvp, t.curvature);
+                    } else {
+                        drawUiElement(mvp, 0.0f, 0.0f, 1.6f, 0.9f, UiShape::RoundedBox, glassControlT.data(), 0.0f);
+                    }
+                    drawUiElement(mvp, 0.0f, 0.0f, 1.6f, 0.9f, UiShape::RoundedBox, noFill, 0.02f, hov ? 0.08f : 0.04f,
+                                  hov ? themeAccentCol : kGlassRim);
                 }
-                const bool hov = pickHov(slot);
-                drawUiElement(mvp, 0.0f, 0.0f, 1.6f, 0.9f, UiShape::RoundedBox, noFill, 0.02f, hov ? 0.08f : 0.04f,
-                              hov ? themeAccentCol : (ghost ? kGlassRimFaint : kGlassRim));
                 uiBendOverride = -1.0f;
                 if (ghost) {
+                    // "+" (raised a little when "New screen" fits under it, see the text pass).
                     const Vec3 c = transformPoint(t.model, Vec3{0.0f, 0.0f, 0.0f});
                     const float* tr = arrangeTileRect_[slot];
-                    const float arm = std::min(0.026f, 0.30f * (tr[3] - tr[2]));
-                    drawUiElement(vpPanel, box.cx + c.x, box.cy + c.y, arm, arm * 0.20f, UiShape::RoundedBox,
-                                  plusCol, 1.0f);
-                    drawUiElement(vpPanel, box.cx + c.x, box.cy + c.y, arm * 0.20f, arm, UiShape::RoundedBox,
-                                  plusCol, 1.0f);
+                    const float tileH = tr[3] - tr[2];
+                    const float arm = std::min(0.026f, 0.30f * tileH);
+                    const float py = box.cy + c.y +
+                                     (screen_picker::ghostLabelFits(tileH, uiTextScale_) ? screen_picker::kGhostPlusLift : 0.0f);
+                    const float* plusCol = blocked ? textSecondaryCol : (hov ? themeTextCol : textSecondaryCol);
+                    drawUiElement(vpPanel, box.cx + c.x, py, arm, arm * 0.20f, UiShape::RoundedBox, plusCol, 1.0f);
+                    drawUiElement(vpPanel, box.cx + c.x, py, arm * 0.20f, arm, UiShape::RoundedBox, plusCol, 1.0f);
                 }
             }
             const float* badgeBg = tok::kBadgeBg.data();
             for (int slot = 0; slot < kMaxVideoSlots; ++slot) {
                 const ArrangeTile& t = arrTiles[slot];
                 if (!t.valid) continue;
-                const bool ghost = slot < menuOptCount && actionMenu_.options[static_cast<std::size_t>(slot)] == "Add";
+                const bool ghost = isGhost(slot);
+                // The new screen's number: glass with an accent rim instead of the dark badge.
                 drawBox(vpPanel, t.badgeX + 0.026f, t.badgeY - 0.026f, 0.019f, 0.019f,
-                        ghost ? glassControlT.data() : badgeBg, tok::kRadiusPill, tok::kBorderRest,
-                        ghost ? kGlassRimFaint : kGlassRim);
-            }
-            // "Add" card only for an empty slot without a tile of its own (a
-            // layout is in use, so where it goes depends on the re-layout).
-            int freeSlot = -1;
-            for (int slot = kMaxVideoSlots - 1; slot >= 0; --slot) {
-                if (slot < menuOptCount && actionMenu_.options[static_cast<std::size_t>(slot)] == "Add" &&
-                    !arrTiles[slot].valid) {
-                    freeSlot = slot;
-                }
-            }
-            if (freeSlot >= 0) {
-                const UiRect r = hub::pickerAddCard();
-                tok::State st;
-                st.focus = pickHov(freeSlot);
-                drawControl(vpPanel, r, st, tok::kRadiusM, glassWellT.data(), glassWellT.data());
-                drawUiElement(vpPanel, r.cx, r.cy + 0.012f, 0.030f, 0.006f, UiShape::RoundedBox, plusCol, 1.0f);
-                drawUiElement(vpPanel, r.cx, r.cy + 0.012f, 0.006f, 0.030f, UiShape::RoundedBox, plusCol, 1.0f);
+                        ghost ? glassControlT.data() : badgeBg, tok::kRadiusPill, ghost ? 0.003f : tok::kBorderRest,
+                        ghost ? (blocked ? kGlassRimFaint : themeAccentCol) : kGlassRim);
             }
             {
                 tok::State st;
@@ -14662,28 +14688,48 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                                     std::to_string(slot + 1));
                 });
             }
-            // Caption: what the highlighted choice does.
+            // "New screen" under the dashed tile's "+" (where it is tall enough).
+            const bool blocked = actionMenu_.pickerAddBlocked;
+            for (int slot = 0; slot < kMaxVideoSlots && slot < menuOptCount; ++slot) {
+                const ArrangeTile& t = arrTiles[slot];
+                if (!t.valid || actionMenu_.options[static_cast<std::size_t>(slot)] != "Add") continue;
+                const float* tr = arrangeTileRect_[slot];
+                if (!screen_picker::ghostLabelFits(tr[3] - tr[2], uiTextScale_)) continue;
+                const Vec3 c = transformPoint(t.model, Vec3{0.0f, 0.0f, 0.0f});
+                const UiRect box = hub::pickerPreview();
+                drawFitCentered(box.cx + c.x, box.cy + c.y + screen_picker::ghostLabelDy(uiTextScale_),
+                                (tr[1] - tr[0]) * 0.9f, scCaption, slateCol, "New screen");
+            }
+            // Caption: what the highlighted choice does, and for the new screen where it opens.
             int hovSlot = -1;
             if (actionMenuBtnHovered_ >= 0 && actionMenuBtnHovered_ < kMaxVideoSlots) hovSlot = actionMenuBtnHovered_;
             else if (actionMenu_.selectedOption >= 0 && actionMenu_.selectedOption < kMaxVideoSlots)
                 hovSlot = actionMenu_.selectedOption;
             const bool hovAdd = hovSlot >= 0 && hovSlot < menuOptCount &&
                                 actionMenu_.options[static_cast<std::size_t>(hovSlot)] == "Add";
-            const UiRect box = hub::pickerPreview(pickerAddCardShown());
-            const std::string caption = hovSlot < 0 ? std::string("Point at a screen to replace it")
-                                      : hovAdd ? ("Add as screen " + std::to_string(hovSlot + 1))
-                                               : ("Replace screen " + std::to_string(hovSlot + 1));
-            drawFitCentered(box.cx, screen_picker::captionY(true, pickerAddCardShown(), uiTextScale_), box.hw * 2.0f,
-                            scCap, hovSlot >= 0 ? themeTextCol : slateCol, caption);
-            bool anyFree = false;
-            for (int slot = 0; slot < kMaxVideoSlots && slot < menuOptCount; ++slot) {
-                anyFree = anyFree || (actionMenu_.options[static_cast<std::size_t>(slot)] == "Add" && !arrTiles[slot].valid);
+            const UiRect box = hub::pickerPreview();
+            std::string caption;
+            if (hovSlot < 0 || (hovSlot < menuOptCount && actionMenu_.options[static_cast<std::size_t>(hovSlot)] == "-")) {
+                caption = "Point at a screen";
+            } else if (hovAdd && blocked) {
+                caption = "No decoder capacity left: close a screen first";
+            } else if (hovAdd) {
+                const std::string base = "Add as screen " + std::to_string(hovSlot + 1);
+                const auto& where = actionMenu_.pickerWhere;
+                const auto& brief = actionMenu_.pickerWhereBrief;
+                const std::size_t i = static_cast<std::size_t>(hovSlot);
+                caption = base;
+                if (i < where.size() && !where[i].empty()) {
+                    caption = base + " " + where[i];
+                    if (measureString(scCap, caption) > box.hw * 2.0f && i < brief.size() && !brief[i].empty()) {
+                        caption = base + " " + brief[i];
+                    }
+                }
+            } else {
+                caption = "Replace screen " + std::to_string(hovSlot + 1);
             }
-            if (anyFree) {
-                const UiRect r = hub::pickerAddCard();
-                drawFitCentered(r.cx, r.cy - 0.060f, r.hw * 2.0f - 0.02f, scCaption,
-                                hovAdd ? themeTextCol : slateCol, "Add a screen");
-            }
+            drawFitCentered(box.cx, screen_picker::captionY(true, uiTextScale_), box.hw * 2.0f, scCap,
+                            hovSlot >= 0 ? (hovAdd && blocked ? slateCol : themeTextCol) : slateCol, caption);
             const UiRect cr = hub::pickerCancel(uiTextScale_);
             drawFitCentered(cr.cx, cr.cy, cr.hw * 2.0f - 0.02f, sc, themeTextCol, "Cancel");
         } else if (actionMenu_.page == menupage::ScreenPicker) {
@@ -14706,7 +14752,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                     drawFitCentered(r.cx - r.hw + 0.030f, r.cy + r.hh - 0.030f, 0.04f, scCap, themeTextCol,
                                     std::to_string(slot + 1));
                 });
-                drawFitCentered(r.cx, screen_picker::captionY(false, false, uiTextScale_), r.hw * 2.0f, scCap,
+                drawFitCentered(r.cx, screen_picker::captionY(false, uiTextScale_), r.hw * 2.0f, scCap,
                                 hov ? themeTextCol : slateCol,
                                 occupied ? ("Replace screen " + std::to_string(slot + 1)) : std::string("Add a screen"));
             }
