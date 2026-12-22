@@ -247,7 +247,7 @@ One queue list for the side panel's **Queue** tab (panel metres) and the maximiz
 
 ### Stage 7 - library index (backend)
 
-`src/app/music_index.{hpp,cpp}`, no UI yet and not wired into the App. Every `MusicIndex` call is non-blocking and safe on the XR frame thread.
+`src/app/music_index.{hpp,cpp}`, no UI in it (the Music tab below uses it). Every `MusicIndex` call is non-blocking and safe on the XR frame thread.
 
 - **Threads:** one worker (nice 10) for disks, tags, files and the library tables; a second one, started with the first share, for everything that may wait for a server. The worker asks it and goes on, so commands, local folders and the exit never wait for a share. A step on a share changes nothing before it has all its answers.
 - **Library folders:** `~/Music` until the user adds or removes one; then the list in `~/.config/pixelvr/music-roots.txt` (one per line). Local folders and `smb://host/share/...`, `sftp://host/folder/...`, `dav(s)://host/...`. A share is only ever read when it, or a folder of it, is in this list. `addRoot` refuses `/`, system folders, a bare SMB or SFTP server, private paths and addresses with a login, and says `AlreadyIncluded` (with the covering folder, nothing is stored) for a folder a library folder already reads. A folder around an existing one may be added: the inner one stays in the list with 0 tracks. `rootCovering(path)` answers for the Files Options.
@@ -271,3 +271,27 @@ One queue list for the side panel's **Queue** tab (panel metres) and the maximiz
 **Use by the App:** one `MusicIndex` member, `start()` once after the settings are loaded. Per frame compare `revision()` and take `snapshot()` only when it changed; hold that one snapshot while drawing from it. `rescan()` when the library view opens, `rescan(folder)` for "Check for New Music" and "Try Again" and after a share sign-in; `notePlayed(path, title, artist, source)` when a track has started (also on a gapless change); `forget(paths)` where files are deleted or moved into the vault (the place that calls `PlaylistStore::pruneLinks`), also for a deleted playlist; `purgePrivate()` when a share becomes a vault share. A click on a track plays `album.tracks` as the queue from that track (decision 2). Covers go through `MusicRowCovers` / `ThumbnailCache` with `MusicAlbum::cover`.
 
 **Tests:** `tools/music_index_test.cpp` (`music_index_test <scratch dir> [text albums files shares trouble links mounts safety roots big]`, also `ctest`); the groups are independent, so they can run side by side in separate scratch folders. `mounts` mounts real drives and needs `unshare -rm`, else it is skipped. `tools/nettest/run.sh --only music` reads the test share's Music folder through the index on SMB, SFTP and WebDAV.
+
+### Stage 7a / 7b - the Music tab (as built)
+
+Design: `docs/concepts/MUSIC_LIBRARY_UI.md`. The hub has a **Music** tab between Files and Downloads with the sections **Albums** and **Artists**, album and artist pages, playing from them and Options. **Settings > Files & Web > Music Library** (`music_library`, on by default) turns all of it off: no tab, no scan, nothing noted about what was played; music files still open from Files.
+
+- **State and layout** (`src/app/music_library_view.{hpp,cpp}`, pure): `musiclib::View` holds section, sort, open pages, focus and scroll position; `View::frame()` turns the index's snapshot into a `Frame`, the list of everything on view with its rectangle and hit id. The renderer draws that Frame and tests the laser against the same one (`Frame::hitAt`), so drawing and targets cannot differ. The smallest target is 5.3 cm (`kMinTarget`) at every Text Size. The rail's geometry is in `src/gfx/hub_rail.hpp` in the same way.
+- **App** (`src/app/app_music_library.cpp`): `publishMusicLibrary()` takes the snapshot once a frame, feeds at most one new cover a frame to the renderer and sets the button hints. `updateMusicLibraryNav()` handles stick, laser and scroll bar as the file list does (held stick: a page per step). The tab lies over Files, which stays open under it; another tab, a closed hub or the setting ends it (`musicTabShown()`).
+- **Order:** a section is sorted when it is opened. What a scan finds meanwhile is added at the end during a folder's first scan, else on the next visit, so nothing moves under the laser. A page whose album or artist is gone closes.
+- **Playing:** a song plays its list (album, or an artist's guest songs) from there and leaves Shuffle alone; **Play** goes in order and turns Shuffle off, **Shuffle** turns it on. The music starts in the side panel, or on the music screen if one is open, and the hub stays open. Songs that cannot be reached are left out; private paths are refused again here (`planStart`).
+- **Options (Y):** Open, Play, Shuffle, Play Next, Add to Queue (the last two while music is open), Add to Playlist, Go to Album / Artist, Show in Files; with nothing chosen the sort order and Check for New Music.
+- **Covers:** `MusicRowCovers` in 256 px with a disk cache (`~/.cache/pixelvr/music-covers`, hashed names, 600 files). Files that move into the vault, or a share that becomes a vault share, empty it completely.
+- **What the index is told:** `start()` after the settings are loaded; `notePlayed()` on every track start, gapless changes too, with the album or playlist it was started from; `forget()` for files moved into the vault or deleted; `purgePrivate()` when a share becomes a vault share or the vault moves; `rescan()` when the tab is opened (at most every 30 s, at once after file operations), after a share sign-in, and by Check for New Music. With the setting off, `forget()` and `purgePrivate()` still reach the files of earlier sessions.
+- **Not yet there** (stages 7c to 7f): Playlists and Recent, Folders and adding shares, the side panel's Library tab, search. **Playlists** stays in the Files rail until its Music section exists.
+- **Headless coverage:** `tools/music_library_test.cpp` (ctest `music_library_test`): layout and targets of every page at 85 to 175 % with and without music, pages, focus, back, new snapshots under an open page, texts, start plans, Options, Show in Files, the rail with 0 to 7 shortcuts, the cover cache, the settings, and the App with a real index over made-up songs. `music_shimmer_test --library <dir>` draws the pages offscreen (any Vulkan device, e.g. lavapipe) for a look at them.
+
+#### Stage 7a / 7b headset checklist
+
+- Album covers and texts at Text Size 85, 100 and 175 %: sharp and readable, nothing cut off that should not be.
+- The rail with four fixed tabs and all shortcuts: easy to hit, and the section list below it.
+- Click the middle of covers many times: the Play button at the cover's corner must not be hit by accident.
+- Start a song, Play and Shuffle: the hub stays open; the strip at its bottom shows the music.
+- Bumpers through the tabs, stick to the rail, the header row and back; B up the path, then closed.
+- Turn Music Library off and on in the settings while music plays.
+

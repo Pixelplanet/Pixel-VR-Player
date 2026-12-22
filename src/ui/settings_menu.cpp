@@ -553,7 +553,7 @@ void SettingsMenu::refresh() {
         rows_.back().note = "A thin bar under a picture fills up until the slideshow's next one (not under clips and videos: they move on when they end).";
         toggle("Music Library", musicLibrary_, Action::ToggleMusicLibrary);
         rows_.back().note = "On: the Music tab shows the albums and artists of your Music folder. Off: no Music tab, "
-                            "no scanning and no list of what was played. Music files still open from Files.";
+                            "no scanning, and nothing is noted about what you play. Music files still open from Files.";
     } else if (section_ == 2) {
         title_ = "Settings > Playback & Tracks";
         Row v{"Video Track",

@@ -138,6 +138,14 @@ void View::update(const std::shared_ptr<const MusicSnapshot>& snap, const MusicS
     roots_ = roots;
     if (!snap || snap == snap_) return;
     const bool first = !snap_ || !snap_->loaded;
+    // The focus stays on its album, artist or song, whatever comes or goes above it.
+    const int columns = section_ == Section::Artists ? 1 : kCardColumns;
+    const uint64_t rootId = rootFocusId();
+    const int rootAbove = pages_.front().focus / columns - pages_.front().firstLine;
+    const Page top = pages_.back();
+    const int focusedAlbum = albumAt(top.focus), focusedTrack = trackAt(top.focus);
+    const uint64_t topAlbum = focusedAlbum >= 0 ? snap_->library->albums()[static_cast<std::size_t>(focusedAlbum)].id : 0;
+    const std::string topSong = focusedTrack >= 0 ? snap_->library->track(static_cast<uint32_t>(focusedTrack)).path : std::string();
     snap_ = snap;
     indexIds();
     if (first || order_.empty()) {
@@ -168,7 +176,32 @@ void View::update(const std::shared_ptr<const MusicSnapshot>& snap, const MusicS
                                     return (p.kind == Page::Kind::Album ? albumIndex(p.id) : artistIndex(p.id)) < 0;
                                 }),
                  pages_.end());
+    restoreRootFocus(rootId, rootAbove);
     rebuild();
+    Page& p = pages_.back();
+    if (pages_.size() < 2 || p.kind != top.kind || p.id != top.id) return;
+    for (int i = 0; i < items_; ++i) {
+        const int a = albumAt(i), t = trackAt(i);
+        if (a >= 0 ? (topAlbum == 0 || snap_->library->albums()[static_cast<std::size_t>(a)].id != topAlbum)
+                   : (t < 0 || topSong.empty() || snap_->library->track(static_cast<uint32_t>(t)).path != topSong)) {
+            continue;
+        }
+        p.focus = i;
+        break;
+    }
+}
+
+uint64_t View::rootFocusId() const {
+    const int f = pages_.front().focus;
+    return f >= 0 && f < static_cast<int>(order_.size()) ? order_[static_cast<std::size_t>(f)] : 0;
+}
+
+void View::restoreRootFocus(uint64_t id, int above) {
+    const auto it = std::find(order_.begin(), order_.end(), id);
+    if (id == 0 || it == order_.end()) return;  // (gone: what took its place)
+    Page& root = pages_.front();
+    root.focus = static_cast<int>(it - order_.begin());
+    root.firstLine = std::max(0, root.focus / (section_ == Section::Artists ? 1 : kCardColumns) - std::max(0, above));
 }
 
 // (MusicLibrary::albumById walks the list: too slow for every entry of a big library.)
@@ -279,13 +312,11 @@ void View::openSection(Section s) {
 
 void View::refresh() {
     Page& root = pages_.front();
-    const int columns = section_ == Section::Artists ? 1 : kCardColumns;
-    const uint64_t id = root.focus >= 0 && root.focus < static_cast<int>(order_.size()) ? order_[static_cast<std::size_t>(root.focus)] : 0;
-    const int above = root.focus / columns - root.firstLine;
+    const uint64_t id = rootFocusId();
+    const int above = root.focus / (section_ == Section::Artists ? 1 : kCardColumns) - root.firstLine;
     sortSection();
-    const auto it = std::find(order_.begin(), order_.end(), id);
-    root.focus = it == order_.end() ? 0 : static_cast<int>(it - order_.begin());
-    root.firstLine = std::max(0, root.focus / columns - std::max(0, above));
+    if (std::find(order_.begin(), order_.end(), id) == order_.end()) root.focus = root.firstLine = 0;
+    restoreRootFocus(id, above);
     rebuild();
 }
 

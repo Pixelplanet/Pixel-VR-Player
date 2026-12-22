@@ -2,7 +2,7 @@
 // The hub's Music tab (docs/concepts/MUSIC_LIBRARY_UI.md): its pages, focus, scrolling and layout. Pure: no
 // disk, no Vulkan, no App. It turns the index's snapshot into a Frame, the list of everything on view with
 // its place, and the renderer draws that Frame and tests the laser against that same Frame, so a target is
-// always where it is drawn. Checked headlessly by music_test.
+// always where it is drawn. Checked headlessly by music_library_test.
 //
 // Positions are hub panel metres (x right, y up), as in the renderer's hub layout.
 
@@ -188,6 +188,8 @@ private:
     int albumIndex(uint64_t id) const;
     int artistIndex(uint64_t id) const;
     void rebuild();       // the page's items and lines from the library
+    uint64_t rootFocusId() const;             // what the section's own page has in focus, 0 when nothing
+    void restoreRootFocus(uint64_t id, int above);  // `above`: lines between the top and the focus
     void sortSection();
     void enter(Page p);
     bool albumOffline(uint32_t album) const;

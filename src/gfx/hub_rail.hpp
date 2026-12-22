@@ -1,7 +1,7 @@
 #pragma once
 // The hub's left rail: which tab stands where, and how the sections below them share what is left. Pure
 // (panel metres, y up), used by the drawing, the laser test and the button navigation alike, so they can
-// not disagree. Checked headlessly by music_test.
+// not disagree. Checked headlessly by music_library_test.
 //
 // Tabs from the top: Files, Music (Settings > Files & Web > Music Library), Downloads, Settings, then the
 // user's web shortcuts. A tab's position changes with the Music tab; its hover id never does.
@@ -9,6 +9,10 @@
 #include <algorithm>
 
 namespace pixelvr::hub_rail {
+
+// The Music tab's sections (Playlists, Recent, Albums, Artists, Folders) at rest, under "LIBRARY".
+constexpr float kMusicSubTop = -0.040f, kMusicSubPitch = 0.066f, kMusicSubHalfH = 0.030f;
+constexpr float musicSubResting(int sub) { return kMusicSubTop - kMusicSubPitch * static_cast<float>(sub); }
 
 constexpr int kMaxShortcuts = 7;
 constexpr int kMaxFixedTabs = 4;
@@ -60,10 +64,8 @@ struct Rail {
     }
     float subY(float resting) const { return (-0.01f + subShift()) + (resting - (-0.01f)) * subSqueeze(); }
     float subHalfH(float resting) const { return resting * std::min(1.0f, subSqueeze() + 0.15f); }
+    // The Music sections': as high as their (compressed) pitch allows, never into the next one.
+    float musicSubHalfH() const { return std::min(kMusicSubHalfH, 0.5f * kMusicSubPitch * subSqueeze() - 0.001f); }
 };
-
-// The Music tab's sections (Playlists, Recent, Albums, Artists, Folders) at rest, under "LIBRARY".
-constexpr float kMusicSubTop = -0.040f, kMusicSubPitch = 0.066f, kMusicSubHalfH = 0.030f;
-constexpr float musicSubResting(int sub) { return kMusicSubTop - kMusicSubPitch * static_cast<float>(sub); }
 
 }  // namespace pixelvr::hub_rail

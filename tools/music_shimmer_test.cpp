@@ -633,6 +633,7 @@ void writePicture(const std::string& path, const std::vector<float>& px, int w, 
     }
 }
 // What the eye should see, from the CPU version of the shader, at w x h.
+#ifdef PIXELVR_ENABLE_DEPTH3D
 std::vector<float> referenceEye(const Still& s, const Depth3DParams& p, int eye, int w, int h) {
     RgbImage src{s.w, s.h, std::vector<uint8_t>(static_cast<std::size_t>(s.w) * s.h * 3)}, warped;
     for (std::size_t i = 0; i < src.pixels.size() / 3; ++i) std::copy_n(&s.rgba[i * 4], 3, &src.pixels[i * 3]);
@@ -812,6 +813,9 @@ void pictures3d(Rig& rig, const std::string& dir, const Still* given) {
     settle(2);
     check(!r.pictureDepthShown(0), "closed: the map is gone");
 }
+#else
+void pictures3d(Rig&, const std::string&, const Still*) { std::printf("SKIP  built without 2D to 3D (PIXELVR_ENABLE_DEPTH3D)\n"); }
+#endif
 
 void setContent(VulkanRenderer& r, int slot, int tab) {
     // The backdrop: a dim, soft picture (NV12), as the app gives a track without video.

@@ -540,7 +540,7 @@ inline UiRect mainTab(int s) { return {kRailCx, mainTabY(s), kRailItemHalfW, mai
 inline UiRect mainTabIncogBtn(int s) { return {-0.574f, mainTabY(s), 0.044f, mainTabHalfH() * 0.74f}; }
 inline UiRect subTab(int page, int sub) {
     if (page == kMusicPage) {
-        return {kRailCx, subY(hub_rail::musicSubResting(sub)), kRailItemHalfW, subHalfH(hub_rail::kMusicSubHalfH)};
+        return {kRailCx, subY(hub_rail::musicSubResting(sub)), kRailItemHalfW, gRail.musicSubHalfH()};
     }
     if (page == 2) return {kRailCx, subY(kSettingsSubY[sub]), kRailItemHalfW, subHalfH(0.030f)};
     if (page == 1) return {kRailCx, subY(kDownloadsSubY[sub]), kRailItemHalfW, subHalfH(0.032f)};
