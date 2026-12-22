@@ -1080,6 +1080,21 @@ struct MusicAppTest {
         check(!app.panelPlaylistOpen_ && !bg().open, "the missing song starts nothing");
         app.activateMusicHit(kHitPlay);
         check(pump([&] { return bg().open && !bg().opening && bg().path == music + "/One/1.flac"; }) && !app.settings_.musicShuffle() && bg().queue.current() == 0, "Play: in order", bg().path);
+        // On a music screen that is open: it plays there.
+        quiet();
+        app.loadMedia(home + "/Music/Playlists/Mix.m3u8", 0);
+        const auto& screen = app.screens_[0];
+        check(pump([&] { return app.isMusicScreen(0) && screen.open && !screen.opening && screen.path == music + "/One/1.flac"; }), "a playlist on a music screen", screen.path);
+        app.openMusicTab();
+        frame();
+        app.activateMusicHit(kHitItem + 1);
+        check(pump([&] { return screen.open && !screen.opening && screen.path == music + "/Two/2.flac"; }) && screen.queue.current() == 1 && !bg().open && app.musicTabShown(),
+              "the chosen song plays on that screen", screen.path);
+        app.closeMedia(0);
+        for (int i = 0; i <= App::kBackgroundMusicSlot; ++i) app.screens_[i].engine.setAudioSinkForTest(silent);
+        app.openMusicTab();
+        app.activateMusicHit(kHitPlay);
+        pump([&] { return bg().open && !bg().opening; });
         app.openLibraryMenu(app.librarySubjectOfPage());
         check(join(app.actionMenu_.options) == "Play|Shuffle|Play Next|Add to Queue|Rename|Delete", "Options of a playlist", join(app.actionMenu_.options));
         app.changePlaylistLibrary(App::PlaylistLibraryAction::RenameFile, home + "/Music/Playlists/Mix.m3u8", "Mix 2");
