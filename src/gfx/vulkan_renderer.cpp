@@ -13534,6 +13534,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
             if (viewIndex == 0 || layerPass) {
                 browserCrumbHits_.clear();
                 for (std::size_t i = 0; i + 1 < crumbs.parts.size(); ++i) {
+                    if (!mf.crumbTarget(shownStart + static_cast<int>(i))) continue;
                     browserCrumbHits_.push_back({crumbs.partX[i], crumbs.partX[i] + measureString(breadSc, crumbs.parts[i]),
                                                  shownStart + static_cast<int>(i)});
                 }

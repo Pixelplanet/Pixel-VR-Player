@@ -3,6 +3,7 @@
 #include "app/music_row_covers.hpp"
 #include "app/vault_manager.hpp"
 #include "gfx/ui_tokens.hpp"
+#include "net/remote_fs.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -212,6 +213,10 @@ void View::update(const std::shared_ptr<const MusicSnapshot>& snap, const MusicS
             if (const auto it = renamed_.find(p.id); p.kind == Page::Kind::Playlist && it != renamed_.end() && known(it->second)) p.id = it->second;
             if (const auto it = renamed_.find(p.key); it != renamed_.end() && known(it->second)) p.key = it->second;
         }
+        for (Ref& r : order_) {  // (Recent keeps its order: the card stays where it is, under the new name)
+            const auto it = r.playlist ? renamed_.find(r.id) : renamed_.end();
+            if (it != renamed_.end() && playlistIndex(it->second) >= 0 && std::find(order_.begin(), order_.end(), Ref{true, it->second}) == order_.end()) r.id = it->second;
+        }
         std::erase_if(renamed_, [&](const auto& r) { return playlistIndex(r.second) >= 0; });
     }
     if (first || section_ == Section::Playlists || (order_.empty() && added_.empty())) {
@@ -245,12 +250,14 @@ void View::update(const std::shared_ptr<const MusicSnapshot>& snap, const MusicS
         if (section_ == Section::Recent && newLists) {
             // Playlists that could not be shown before (their files had not been read yet): in their place.
             std::vector<Ref> now;
+            bool any = false;
             for (const Ref& r : sortedOrder()) {
                 const bool fresh = r.playlist && (!before || !before->find(r.id));
+                any = any || fresh;
                 if (fresh || std::find(order_.begin(), order_.end(), r) != order_.end()) now.push_back(r);
             }
             merge(now, order_);
-            order_ = std::move(now);
+            if (any) order_ = std::move(now);  // (else everything stays where it is)
         }
     }
     if (searching()) find(/*again=*/true);
@@ -258,6 +265,12 @@ void View::update(const std::shared_ptr<const MusicSnapshot>& snap, const MusicS
     // up the path.
     pages_.erase(std::remove_if(pages_.begin() + 1, pages_.end(), [&](const Page& p) { return gone(p); }), pages_.end());
     rebuild();
+}
+
+void View::playlistDeleted(uint64_t id) {
+    remember();
+    const auto is = [&](const Page& p) { return p.kind == Page::Kind::Playlist && p.id == id; };
+    if (std::erase_if(pages_, is) > 0) rebuild();
 }
 
 bool View::filling() const {
@@ -596,7 +609,9 @@ void View::openAt(View& other) {
     section_ = other.section_;
     pages_ = other.pages_;
     for (Page& p : pages_) {
-        p.above = 0;
+        // (Its lines are not these: the panel has one entry in each, the hub five cards.)
+        p.firstLine = p.above = 0;
+        p.scale = 0.0f;
         p.button = kHitNone;
     }
     sortSection();
@@ -704,7 +719,11 @@ bool View::back() {
 }
 
 void View::openCrumb(int level) {
-    // "Music" and the section: its own page. (Search stands in the section's place: "Music" leaves it.)
+    if (level <= 0 && !searching() && section_ != kSections.front()) {
+        openSection(kSections.front());
+        return;
+    }
+    // The section: its own page. (Search stands in the section's place: "Music" leaves it.)
     const std::size_t keep = static_cast<std::size_t>(level <= 0 ? 1 : level + (searching() ? 1 : 0));
     if (keep >= pages_.size()) return;
     pages_.resize(keep);
@@ -777,6 +796,13 @@ void View::ensureVisible(float textScale) {
         if (line > 0 && lines_[static_cast<std::size_t>(line - 1)].kind == LineKind::Heading) p.firstLine = line - 1;
     }
     while (p.firstLine < line && p.firstLine + shownLines(p.firstLine, textScale) <= line) ++p.firstLine;
+}
+
+void View::fitToScale(float textScale) {
+    Page& p = pages_.back();
+    if (p.scale == textScale) return;
+    ensureVisible(textScale);
+    p.scale = textScale;
 }
 
 // The page's own buttons, as rows from top to bottom (the same as addPageColumn and addEmptyPage).
@@ -1109,20 +1135,21 @@ void View::addPlaylistElement(Frame& f, const Rect& r, int item, const FrameInpu
     e.offline = e.dimmed = !p.available && !p.pending;
     const std::string songs = countText(p.songs.size(), "song", "songs");
     if (e.offline) e.line2 = p.path[0] == '/' ? "File not found" : "Not reachable";
+    else if (p.hls) e.line2 = "Stream";
     else if (p.pending) e.line2 = "Not read yet";
     else e.line2 = pages_.back().kind == Page::Kind::Playlists ? joinDot({songs, totalText(facts.length)}) : joinDot({"Playlist", songs});
     e.tag = e.offline ? "Unavailable" : (p.linked ? "Linked" : "");
     setPlaylistCover(e, facts);
     e.coverSlot = item % kCoverSlots;
     e.focused = focusedItem() == item;
-    if (!e.offline && !p.pending && !p.songs.empty()) {
+    if (!e.offline && !p.pending && (p.hls || !p.songs.empty())) {
         const float h = 0.5f * kPlayButton;
         e.action = {e.picture.right() - 0.010f - h, e.picture.bottom() + 0.010f + h, h, h};
         e.actionHit = kHitItemPlay + item;
     }
     if (e.focused) {
         f.focusedName = p.name;
-        f.enterLabel = "Open";
+        f.enterLabel = p.hls ? "Play" : "Open";  // (a stream has no songs to show)
     }
     f.elements.push_back(std::move(e));
 }
@@ -1281,10 +1308,10 @@ void View::addPanelRow(Frame& f, const Rect& r, int item) const {
         e.title = p->name;
         e.offline = e.dimmed = !p->available && !p->pending;
         const std::string songs = countText(p->songs.size(), "song", "songs");
-        e.line2 = e.offline ? (p->path[0] == '/' ? "File not found" : "Not reachable") : p->pending ? "Not read yet"
+        e.line2 = e.offline ? (p->path[0] == '/' ? "File not found" : "Not reachable") : p->hls ? "Stream" : p->pending ? "Not read yet"
                   : pages_.back().kind == Page::Kind::Recent ? joinDot({"Playlist", songs}) : joinDot({songs, totalText(facts.length)});
         setPlaylistCover(e, facts);
-        plays = !e.offline && !p->pending && !p->songs.empty();
+        plays = !e.offline && !p->pending && (p->hls || !p->songs.empty());
     } else if (artistAt(item) >= 0) {
         const MusicArtist& a = lib.artists()[i];
         e.title = artistName(a.name);
@@ -1387,13 +1414,14 @@ void View::addPageColumn(Frame& f, const FrameInput& in) const {
     };
     const bool blocked = pageBlocked();
     bool offline = blocked || (a && albumOffline(static_cast<uint32_t>(ai)));
-    if (list && !offline) offline = std::none_of(list->songs.begin(), list->songs.end(), [&](const PlaylistSong& s) { return playlistSongAvailable(s); });
+    const bool stream = list && list->hls;
+    if (list && !offline && !stream) offline = std::none_of(list->songs.begin(), list->songs.end(), [&](const PlaylistSong& s) { return playlistSongAvailable(s); });
     // From the bottom: the buttons.
     float y = kBottom + hh;
     if (in.musicOpen) {
         const float w = 2.0f * kColHw - 2.0f * hh - tok::kRowGap;
         add(Element::Kind::Button, {kColCx - kColHw + 0.5f * w, y, 0.5f * w, hh}, kHitAddQueue, "Add to Queue",
-            Element::Icon::QueueAdd).dimmed = offline;
+            Element::Icon::QueueAdd).dimmed = offline || stream;
         add(Element::Kind::IconButton, {kColCx + kColHw - hh, y, hh, hh}, kHitMore, "", Element::Icon::More);
     } else {
         add(Element::Kind::Button, {kColCx, y, kColHw, hh}, kHitMore, "Options", Element::Icon::More);
@@ -1417,7 +1445,7 @@ void View::addPageColumn(Frame& f, const FrameInput& in) const {
         add(Element::Kind::Info, {kColCx, y + hh + 0.006f + 0.5f * lineH, kColHw, 0.5f * lineH}, kHitNone, why).warn = true;
         buttonsTop = y + hh + 0.006f + lineH;
     } else if (ts > 1.4f) {
-        add(Element::Kind::Button, {kColCx, y, kColHw, hh}, kHitShuffle, "Shuffle", Element::Icon::Shuffle).dimmed = offline;
+        add(Element::Kind::Button, {kColCx, y, kColHw, hh}, kHitShuffle, "Shuffle", Element::Icon::Shuffle).dimmed = offline || stream;
         y += 2.0f * hh + tok::kRowGap;
         Element& play = add(Element::Kind::Button, {kColCx, y, kColHw, hh}, kHitPlay, "Play", Element::Icon::Play);
         play.primary = true;
@@ -1428,7 +1456,7 @@ void View::addPageColumn(Frame& f, const FrameInput& in) const {
         Element& play = add(Element::Kind::Button, {kColCx - kColHw + hw, y, hw, hh}, kHitPlay, "Play", Element::Icon::Play);
         play.primary = true;
         play.dimmed = offline;
-        add(Element::Kind::Button, {kColCx + kColHw - hw, y, hw, hh}, kHitShuffle, "Shuffle", Element::Icon::Shuffle).dimmed = offline;
+        add(Element::Kind::Button, {kColCx + kColHw - hw, y, hw, hh}, kHitShuffle, "Shuffle", Element::Icon::Shuffle).dimmed = offline || stream;
         buttonsTop = y + hh;
     }
     // The texts want their height; the cover takes what is left.
@@ -1460,7 +1488,7 @@ void View::addPageColumn(Frame& f, const FrameInput& in) const {
     y -= 0.5f * (artistH + infoH);
     add(Element::Kind::Info, {kColCx, y, kColHw, 0.5f * infoH}, kHitNone,
         a ? joinDot({yearText(a->year), countText(a->tracks.size(), "song", "songs"), totalText(a->duration)})
-          : joinDot({countText(list->songs.size(), "song", "songs"), totalText(factsOf(*list).length)}));
+          : stream ? std::string("Stream") : joinDot({countText(list->songs.size(), "song", "songs"), totalText(factsOf(*list).length)}));
 }
 
 void View::addHeader(Frame& f, const FrameInput& in) const {
@@ -1668,7 +1696,7 @@ void View::addPanelHead(Frame& f, const FrameInput& in) const {
     c.r = c.picture = {kPanelL + 0.5f * cover, kPanelHeadTop - 0.5f * cover, 0.5f * cover, 0.5f * cover};
     c.coverSlot = 0;
     std::string info;
-    bool playable = false;
+    bool playable = false, stream = false;
     const MusicLibrary& lib = *snap_->library;
     if (const int a = pageAlbum(); a >= 0) {
         const MusicAlbum& album = lib.albums()[static_cast<std::size_t>(a)];
@@ -1685,8 +1713,9 @@ void View::addPanelHead(Frame& f, const FrameInput& in) const {
     } else if (const PlaylistInfo* list = pagePlaylist()) {
         const PlaylistFacts& facts = factsOf(*list);
         setPlaylistCover(c, facts);
-        info = joinDot({countText(list->songs.size(), "song", "songs"), totalText(facts.length)});
-        playable = std::any_of(list->songs.begin(), list->songs.end(), [&](const PlaylistSong& s) { return playlistSongAvailable(s); });
+        stream = list->hls;
+        info = stream ? "Stream" : joinDot({countText(list->songs.size(), "song", "songs"), totalText(facts.length)});
+        playable = stream || std::any_of(list->songs.begin(), list->songs.end(), [&](const PlaylistSong& s) { return playlistSongAvailable(s); });
     }
     const bool blocked = pageBlocked();
     bool signIn = false;
@@ -1716,8 +1745,8 @@ void View::addPanelHead(Frame& f, const FrameInput& in) const {
     play.primary = true;
     play.dimmed = !playable;
     add(Element::Kind::Button, {left + playW + gap + 0.5f * shuffleW, y, 0.5f * shuffleW, bh}, kHitShuffle, "Shuffle",
-        icon(Element::Icon::Shuffle)).dimmed = !playable;
-    add(Element::Kind::IconButton, {right - 0.5f * addW, y, 0.5f * addW, bh}, kHitAddQueue, "", Element::Icon::QueueAdd).dimmed = !playable;
+        icon(Element::Icon::Shuffle)).dimmed = !playable || stream;
+    add(Element::Kind::IconButton, {right - 0.5f * addW, y, 0.5f * addW, bh}, kHitAddQueue, "", Element::Icon::QueueAdd).dimmed = !playable || stream;
 }
 
 Frame View::panelFrame(const FrameInput& in) {
@@ -1732,7 +1761,7 @@ Frame View::panelFrame(const FrameInput& in) {
     if (items_.empty()) {
         const PlaylistInfo* list = pagePlaylist();
         if (list) {
-            f.message = list->pending ? "Reading the playlist" : list->available ? "No songs in this playlist" : "The playlist can't be read";
+            f.message = list->hls && list->available ? "This is a stream" : list->pending ? "Reading the playlist" : list->available ? "No songs in this playlist" : "The playlist can't be read";
         } else if (p.kind == Page::Kind::Playlists) {
             const bool loaded = playlists_ && playlists_->loaded;
             f.message = loaded ? "No playlists yet" : "Reading your playlists";
@@ -1745,6 +1774,7 @@ Frame View::panelFrame(const FrameInput& in) {
         }
         return f;
     }
+    fitToScale(in.textScale);
     p.firstLine = std::clamp(p.firstLine, 0, lastFirst(in.textScale));
     f.first = p.firstLine;
     f.perPage = shownLines(p.firstLine, in.textScale);
@@ -1784,6 +1814,7 @@ Frame View::frame(const FrameInput& in) {
     if (!snap_) return f;
     const MusicLibrary& lib = *snap_->library;
     for (std::size_t i = 1; i < pages_.size(); ++i) f.crumbs.push_back(pageName(pages_[i]));
+    f.musicHere = pages_.size() <= 1 && section_ == kSections.front();
 
     Page& p = pages_.back();
     const int count = static_cast<int>(items_.size());
@@ -1816,6 +1847,7 @@ Frame View::frame(const FrameInput& in) {
     if (items_.empty() && p.button == kHitNone) p.button = pageBlocked() ? kHitRetry : kHitMore;  // (a playlist without songs)
     addHeader(f, in);
 
+    fitToScale(in.textScale);
     p.firstLine = std::clamp(p.firstLine, 0, lastFirst(in.textScale));
     const int shown = shownLines(p.firstLine, in.textScale);
     f.first = p.firstLine;
@@ -1832,7 +1864,7 @@ Frame View::frame(const FrameInput& in) {
         Element e;
         e.kind = Element::Kind::Info;
         e.r = {0.5f * (kSongL + kSongR), kTop - 0.060f, 0.5f * (kSongR - kSongL), 0.030f};
-        e.title = list->pending ? "Reading the playlist..." : (list->available ? "There are no songs in this playlist." : "The playlist file can't be read right now.");
+        e.title = list->hls && list->available ? "This is a stream: Play opens it on a screen." : list->pending ? "Reading the playlist..." : (list->available ? "There are no songs in this playlist." : "The playlist file can't be read right now.");
         f.elements.push_back(std::move(e));
     }
     int firstItem = -1, endItem = 0;
@@ -2066,6 +2098,7 @@ FilesPlace filesPlace(const std::vector<std::string>& paths) {
     FilesPlace out;
     if (paths.empty()) return out;
     const std::string& first = paths.front();
+    if (first.empty() || (first[0] != '/' && !isRemotePath(first))) return out;
     // (An address keeps its "smb://host".)
     const std::size_t scheme = first.find("://");
     const std::size_t root = scheme == std::string::npos ? 0 : first.find('/', scheme + 3);
@@ -2131,6 +2164,7 @@ const char* commandName(Command c) {
         case Command::SortNewest: return "Sort by Newest";
         case Command::Rename: return "Rename";
         case Command::Delete: return "Delete";
+        case Command::AddToPlaylists: return "Add to Playlists";
         case Command::RemoveFromPlaylists: return "Remove from Playlists";
         case Command::RemoveFromLibrary: return "Remove from Library";
         case Command::CheckForNew: return "Check for New Music";
@@ -2160,7 +2194,9 @@ std::vector<Command> optionsFor(const OptionsInput& in) {
     if (in.subject == Subject::Folder) return {C::ShowInFiles, C::CheckForNew, C::RemoveFromLibrary};
     const bool song = in.subject == Subject::Song || in.subject == Subject::PlaylistSong;
     if (!song && !in.onOwnPage) out.push_back(C::Open);
-    if (in.playable) {
+    if (in.stream) {
+        out = {C::Play};
+    } else if (in.playable) {
         out.push_back(C::Play);
         if (!song) out.push_back(C::Shuffle);
         if (in.musicOpen) {
@@ -2172,16 +2208,18 @@ std::vector<Command> optionsFor(const OptionsInput& in) {
     if (in.subject == Subject::Playlist) {
         if (in.linked) {
             out.push_back(C::RemoveFromPlaylists);
-        } else {
+        } else if (in.listed) {
             out.push_back(C::Rename);
             out.push_back(C::Delete);
+        } else {  // (a file from anywhere that was played: only the user's own are renamed and deleted here)
+            out.push_back(C::AddToPlaylists);
         }
         return out;
     }
     if (song && in.hasAlbum && in.page != Page::Kind::Album) out.push_back(C::GoToAlbum);
     if (in.subject != Subject::Artist && in.hasArtist && !in.ownArtistPage) out.push_back(C::GoToArtist);
-    if (in.subject != Subject::Artist) out.push_back(C::ShowInFiles);
-    if (out.empty()) out.push_back(C::CheckForNew);  // (an artist's own page while their share is away)
+    if (in.subject != Subject::Artist && in.inFiles) out.push_back(C::ShowInFiles);
+    if (out.empty()) out.push_back(C::CheckForNew);  // (an artist's own page while their share is away, a web address)
     return out;
 }
 

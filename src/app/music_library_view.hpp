@@ -115,6 +115,7 @@ struct Page {
     int firstLine = 0;
     uint64_t key = 0;  // what was in focus (View::remember), and how many lines below the top
     int above = 0;
+    float scale = 0.0f;  // the Text Size firstLine was last shown with; another one now: the focus comes into view
 };
 
 // One thing on view.
@@ -154,6 +155,7 @@ struct Element {
 struct Frame {
     bool visible = false;
     std::vector<std::string> crumbs;
+    bool musicHere = false;  // the first section's own page: "Music" leads to it
     int sectionPos = 0;      // -1: search results
     std::vector<Element> elements;
     std::string readout;     // "1-10 of 46"
@@ -173,6 +175,8 @@ struct Frame {
     int hitAt(float x, float y) const;   // the laser
     std::vector<int> headerHits() const;  // left to right: the header row's buttons
     bool inHeader(int hit) const;
+    // Whether that part of the path leads anywhere: not the last one, nor "Music" where it is already.
+    bool crumbTarget(int level) const { return level >= (musicHere ? 1 : 0) && level + 1 < static_cast<int>(crumbs.size()); }
 };
 
 struct FrameInput {
@@ -213,6 +217,8 @@ public:
     bool openShowAll(int item);   // that item is a "Show all": its list
     // The playlist file was renamed: its page and the focus go along once the table knows it.
     void playlistRenamed(uint64_t from, uint64_t to) { renamed_[from] = to; }
+    // ... was deleted here: its page closes (the history can still know the file for a moment).
+    void playlistDeleted(uint64_t id);
     // The pages `other` has open, at the same place in the list ("Full Library").
     void openAt(View& other);
     // The library's artists, albums, playlists and songs with every word of `query`; a blank one ends the
@@ -222,7 +228,8 @@ public:
     std::string query() const { return searching() ? query_ : std::string(); }
     static constexpr std::size_t kMaxFound = 300;  // of a kind
     bool back();                  // false: on the section's own page already
-    void openCrumb(int level);    // 0 the first section, 1 the section, 2.. the pages
+    // 0 the first section (from the search: back to the section under it), 1 the section, 2.. the pages
+    void openCrumb(int level);
     const Page& page() const { return pages_.back(); }
 
     // dx / dy: +1 = right / down. Edge: the step leaves the page (rail, header row).
@@ -290,6 +297,7 @@ private:
     int shownLines(int first, float textScale) const;
     int lastFirst(float textScale) const;
     void ensureVisible(float textScale);
+    void fitToScale(float textScale);      // the page is shown with another Text Size, or here for the first time
     void takeFocusAlong(float textScale);  // the list was scrolled: the focus stays on view
     void indexIds();      // after a new snapshot
     int albumIndex(uint64_t id) const;
@@ -382,7 +390,8 @@ int artistOfAlbum(const MusicLibrary& lib, int album);
 int artistOfTrack(const MusicLibrary& lib, int track);
 
 // "Show in Files": the folder all of `paths` lie in and the entry of it to focus (the song itself, else the
-// sub-folder with the first one, e.g. "CD 1"). Empty for an empty list or paths without a common folder.
+// sub-folder with the first one, e.g. "CD 1"). Empty for an empty list, paths without a common folder and
+// what Files cannot show (web addresses).
 struct FilesPlace {
     std::string folder, entry;
 };
@@ -400,7 +409,7 @@ StartPlan planPlaylist(const View& view, const PlaylistInfo& playlist, int click
 
 // Options (Y). (B closes the menu, as in Files: no Cancel row. Command::Cancel: not a command.)
 enum class Command { Open, Play, Shuffle, PlayNext, AddToQueue, AddToPlaylist, GoToAlbum, GoToArtist, ShowInFiles,
-                     SortName, SortArtist, SortNewest, Rename, Delete, RemoveFromPlaylists, RemoveFromLibrary,
+                     SortName, SortArtist, SortNewest, Rename, Delete, AddToPlaylists, RemoveFromPlaylists, RemoveFromLibrary,
                      CheckForNew, AddFolder, Cancel };
 const char* commandName(Command c);
 Command commandFromName(std::string_view name);
@@ -414,6 +423,9 @@ struct OptionsInput {
     bool hasArtist = true;
     bool hasAlbum = true;       // PlaylistSong: it is in the library
     bool linked = false;        // Playlist: a file kept elsewhere
+    bool listed = true;         // Playlist: one of the user's own; false: only known from the history
+    bool stream = false;        // Playlist: a stream, there is only Play
+    bool inFiles = true;        // Song: Files can show where it is (not a web address)
     bool ownArtistPage = false; // the artist's page is the one that is open
 };
 std::vector<Command> optionsFor(const OptionsInput& in);
