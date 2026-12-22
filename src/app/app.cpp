@@ -3138,7 +3138,7 @@ bool App::isMusicScreen(int slot) const {
 
 bool App::canMinimizeMusic(int slot) const {
 #ifdef PIXELVR_HAVE_MEDIA
-    if (backgroundRestoreSlot_ >= 0 || !isMusicScreen(slot)) return false;
+    if (backgroundRestoreSlot_ >= 0 || !isMusicScreen(slot) || !settings_.musicOn()) return false;
     const ScreenState& music = screens_[slot];
     return !music.opening && !music.openAbandoned && musicCanMinimize(music.queue.paths());
 #else
@@ -3658,7 +3658,7 @@ void App::updateBackgroundMusicPolicy() {
                 thumbnailCache_.request(track.path, true);
             }
         }
-        renderer_.setMiniPlayer(mini);
+        renderer_.setMiniPlayer(settings_.musicOn() ? mini : VulkanRenderer::MiniPlayer{});
     } else {
         renderer_.setMiniPlayer({});
     }
@@ -3668,7 +3668,7 @@ void App::updateBackgroundMusicPolicy() {
 void App::updateMusicPanel() {
 #ifdef PIXELVR_HAVE_MEDIA
     VulkanRenderer::MusicPanel p;
-    const bool bgOn = backgroundRestoreSlot_ >= 0 && !screens_[kBackgroundMusicSlot].queue.empty();
+    const bool bgOn = backgroundRestoreSlot_ >= 0 && !screens_[kBackgroundMusicSlot].queue.empty() && settings_.musicOn();
     if (!bgOn) {
         musicPanelSeeking_ = false;
         musicPanelVolumeDrag_ = false;
@@ -4121,6 +4121,14 @@ bool App::openMusicRouted(const std::string& path) {
                                                 VaultManager::isPrivatePath(path), isHttpUrl(path), musicSlot);
     switch (route.kind) {
         case MusicOpenRoute::Kind::Normal: return false;
+        case MusicOpenRoute::Kind::Panel:
+        case MusicOpenRoute::Kind::PanelPlaylist:
+            if (!settings_.musicOn()) return false;  // (no side panel then: a screen plays it, as any file)
+            break;
+        case MusicOpenRoute::Kind::Screen: break;
+    }
+    switch (route.kind) {
+        case MusicOpenRoute::Kind::Normal: return false;
         case MusicOpenRoute::Kind::Screen:
             // Music while a music screen plays: that screen's queue is replaced, it stays on the screen.
             loadMedia(path, route.slot);
@@ -4186,7 +4194,7 @@ void App::pollPanelPlaylistOpen() {
         showNotice("The playlist was not opened (a form is open)", true);
         return;
     }
-    if (job->hls) {  // a stream: a screen plays it
+    if (job->hls || !settings_.musicOn()) {  // a stream, or Music was turned off meanwhile: a screen plays it
         playOnScreenFromBrowser(job->path);
         return;
     }
@@ -4590,13 +4598,14 @@ void App::updateOnlineLyrics(int slot, const std::string& path, const std::strin
         return true;
     };
     const bool hasTitle = !blankText(title);
-    const bool allowed = hasTitle && onlineLyricsAllowed(path, VaultManager::instance().isVaultPath(path));
+    const bool allowed = settings_.musicOn() && hasTitle && onlineLyricsAllowed(path, VaultManager::instance().isVaultPath(path));
     // Lyrics plan 2.1: a title alone matches too many songs, so a track without an artist tag is not
     // looked up (state 8: the empty tab says why).
     const bool hasArtist = !blankText(artist);
     if (!allowed || !hasArtist) {
         if (sc.musicOnlineState != 0 && sc.musicOnlineState != 8) onlineLyrics_.cancel(slot);
         sc.musicOnlineState = allowed ? 8 : 0;
+        if (!settings_.musicOn()) sc.musicOnlineCacheChecked = sc.musicOnlineAutoTried = false;  // (on again: asked anew)
         if (sc.musicLyricsFromOnline) {
             sc.musicLyrics = {};
             sc.musicLyricLines.clear();
@@ -4763,7 +4772,7 @@ void App::onlineLyricsSlotsSwapped(int a, int b) {
 }
 
 void App::searchLyricsOnline(int slot) {
-    if (slot < 0 || slot > kBackgroundMusicSlot) return;
+    if (slot < 0 || slot > kBackgroundMusicSlot || !settings_.musicOn()) return;
     ScreenState& sc = screens_[slot];
     // Only for the track the view's state was made for, while a lookup is allowed and none runs.
     if (sc.musicOnlineState == 0 || sc.musicOnlineState == 2 || sc.musicOnlineState == 8 ||
@@ -4824,6 +4833,7 @@ void App::lyricsToolAction(int slot, int hitId) {
             // best match is looked up (one or two requests, as Search online), or the lyrics go.
             if (!sc.musicLyricsFromOnline || !onlineLyricsQueryUsable(sc.musicOnlineQuery)) return;
             const bool another = hitId == kMusicHitLyricsAnother;
+            if (another && !settings_.musicOn()) return;
             // (Try another: kept until the answer; put back when there is no other match.)
             sc.musicOnlinePrevLyrics = another ? sc.musicOnlineLyrics : LyricsData{};
             sc.musicOnlinePrevNudgeMs = another ? sc.musicOnlineNudgeMs : 0;
@@ -5732,7 +5742,7 @@ void App::cycleHubTab(int dir) {
 #ifdef PIXELVR_HAVE_FREETYPE
     // Files, Music, Downloads, Settings. Not the web shortcuts: landing on one would
     // open a page on every press. (Never Lock Vault or anything the vault hides.)
-    const hub_rail::Rail rail{settings_.musicLibrary(), 0};
+    const hub_rail::Rail rail{settings_.musicOn(), 0};
     const int n = rail.fixedTabs();
     const int curTab = rail.posOf(settings_.isOpen()  ? hub_rail::kSettingsId
                                   : downloadsWindow_  ? hub_rail::kDownloadsId
@@ -6617,7 +6627,7 @@ void App::pollShareLogin() {
             closeShareLogin(false);
             showNotice(kept ? "Signed in to " + label : "Signed in to " + label + ", but the password could not be saved",
                        !kept, priv);
-            if (settings_.musicLibrary() && !priv) {  // (a library folder or a playlist on that share)
+            if (settings_.musicOn() && !priv) {  // (a library folder or a playlist on that share)
                 musicIndex_.rescan();
                 refreshMusicPlaylists();
             }
@@ -8969,7 +8979,7 @@ void App::openActionMenu() {
             actionMenu_.options.push_back("Add to Queue");
         }
     }
-    if (settings_.musicLibrary() && (folderCard || (isSmbRoot && isSmbEntry))) {
+    if (settings_.musicOn() && (folderCard || (isSmbRoot && isSmbEntry))) {
         // (Nothing for vault folders and what cannot be a library folder; inside one that is one: nothing to do.)
         std::string root;
         if (checkMusicRoot(fe->path, &root) == MusicRootCheck::Ok) {
@@ -9784,6 +9794,7 @@ int App::run() {
             pollPanelPlaylistOpen();  // (a playlist file opened for the music side panel was read)
             pollPlaylistOperations();
             updateMusicIndex();
+            updateMusicSwitch();
             pictureOrientationUpdate();  // (turned pictures: the vault's store, finished writes)
 #ifdef PIXELVR_HAVE_MEDIA
             pollMediaOpens(now);
@@ -12253,7 +12264,7 @@ int App::run() {
                     } else if (musicTabShown()) {
                         if (sub < musiclib::kSectionCount) openMusicSection(musiclib::kSections[static_cast<std::size_t>(sub)]);
                     } else if (browser_.isOpen()) {
-                        const int place = hub_rail::filesPlaceAt(sub, settings_.musicLibrary());
+                        const int place = hub_rail::filesPlaceAt(sub, settings_.musicOn());
                         if (place == 0) browser_.openHome();
                         else if (place == 1) browser_.openVideos();
                         else if (place == 2) browser_.openMusic();

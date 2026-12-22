@@ -84,7 +84,7 @@ public:
         CycleKeyboardLayout,
         TogglePauseLivestreams,
         ToggleSoftHighlights,  // a shoulder on the brightest values of the video
-        ToggleMusicLibrary,    // Files & Web: the Music tab and its library on / off
+        ToggleMusic,           // Files & Web: every music feature on / off
         ToggleLyricsOnline,    // look up lyrics on lrclib.net for tracks without their own (opt-in)
         TogglePrivateBrowsing,
         ToggleVaultForceIncognito,
@@ -466,12 +466,12 @@ public:
     void setMusicShuffle(bool on) { musicShuffle_ = on; saveConfig(); }
     int musicRepeat() const { return musicRepeat_; }  // 0=Off, 1=All, 2=One
     void setMusicRepeat(int mode) { musicRepeat_ = std::clamp(mode, 0, 2); saveConfig(); }
-    // The music library (the hub's Music tab), saved as music_library = 0|1. Off: no tab, no scan, no
-    // history; music files still open from Files.
-    bool musicLibrary() const { return musicLibrary_; }
-    void setMusicLibrary(bool on) {
-        if (on == musicLibrary_) return;
-        musicLibrary_ = on;
+    // "Music", saved as music = 0|1. Off: no Music tab, side panel or strip, no scan, no history, no online
+    // lyrics; music files still open from Files, on a screen. What the library kept on disk stays.
+    bool musicOn() const { return musicOn_; }
+    void setMusicOn(bool on) {
+        if (on == musicOn_) return;
+        musicOn_ = on;
         saveConfig();
         refresh();
     }
@@ -740,7 +740,7 @@ private:
     bool musicShuffle_ = false;
     int musicRepeat_ = 0;  // 0=Off, 1=All, 2=One
     bool musicPanelPin_ = false;
-    bool musicLibrary_ = true;
+    bool musicOn_ = true;
     int musicLibrarySection_ = -1;
     int musicAlbumSort_ = 0;  // 0=Name, 1=Artist, 2=Newest
     int musicPlaylistSort_ = 0;

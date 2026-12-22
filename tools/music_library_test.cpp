@@ -1061,7 +1061,7 @@ static void testSettings(const std::string& home) {
     const std::string conf = home + "/.config/pixelvr/settings.conf";
     {
         SettingsMenu s;
-        check(s.musicLibrary() && s.musicLibrarySection() < 0 && sectionFromSetting(s.musicLibrarySection()) == Section::Playlists && s.musicAlbumSort() == 0 &&
+        check(s.musicOn() && s.musicLibrarySection() < 0 && sectionFromSetting(s.musicLibrarySection()) == Section::Playlists && s.musicAlbumSort() == 0 &&
                   s.musicPlaylistSort() == 0, "on by default, Playlists first, by name");
         s.setMusicLibrarySection(static_cast<int>(Section::Artists));
         s.setMusicAlbumSort(2);
@@ -1071,10 +1071,20 @@ static void testSettings(const std::string& home) {
         SettingsMenu s;
         check(sectionFromSetting(s.musicLibrarySection()) == Section::Artists && s.musicAlbumSort() == 2 && s.musicPlaylistSort() == 2, "section and sort are remembered");
     }
-    std::ofstream(conf) << "music_library=0\nmusic_library_section=99\nmusic_album_sort=-7\nmusic_playlist_sort=1\n";
+    for (const auto& [text, on] : {std::pair<const char*, bool>{"0", false}, {"false", false}, {"1", true}, {"", true}, {"banana", true}, {"-3", true}}) {
+        std::ofstream(conf) << "music=" << text << "\n";
+        SettingsMenu s;
+        check(s.musicOn() == on, std::string("music=") + text + (on ? ": on" : ": off"));
+    }
     {
         SettingsMenu s;
-        check(!s.musicLibrary() && sectionPos(sectionFromSetting(s.musicLibrarySection())) >= 0 && s.musicAlbumSort() >= 0 && s.musicAlbumSort() <= 2 && s.musicPlaylistSort() == 0,
+        s.setMusicOn(false);
+    }
+    check(!SettingsMenu().musicOn(), "off is saved");
+    std::ofstream(conf) << "music=0\nmusic_library_section=99\nmusic_album_sort=-7\nmusic_playlist_sort=1\n";
+    {
+        SettingsMenu s;
+        check(!s.musicOn() && sectionPos(sectionFromSetting(s.musicLibrarySection())) >= 0 && s.musicAlbumSort() >= 0 && s.musicAlbumSort() <= 2 && s.musicPlaylistSort() == 0,
               "off is remembered, damaged values are harmless");
     }
     fs::remove(conf);
@@ -1122,6 +1132,7 @@ struct MusicAppTest {
         const auto quiet = [&] { app.stopBackgroundMusic(); };
         const auto frame = [&] {
             app.updateMusicIndex();
+            app.updateMusicSwitch();
             app.pollPlaylistOperations();
             app.pollPanelPlaylistOpen();
             std::string played;
@@ -1304,10 +1315,10 @@ struct MusicAppTest {
         fs::create_directories(home + "/Other");
         opts = optionsAt(home, "Other");
         check(opts.find("Add to Music Library") != std::string::npos, "any other folder: Add", opts);
-        app.settings_.setMusicLibrary(false);
+        app.settings_.setMusicOn(false);
         opts = optionsAt(home, "Other");
         check(opts.find("Music Library") == std::string::npos, "not while the library is off", opts);
-        app.settings_.setMusicLibrary(true);
+        app.settings_.setMusicOn(true);
         app.openMusicTab();
         app.openMusicSection(Section::Folders);
         frame();
@@ -1378,7 +1389,46 @@ struct MusicAppTest {
         const std::string heard = app.screens_[0].path;
         check(app.minimizeMusic() && app.musicPanelTab_ == queue && bg().path == heard, "and back to the panel");
 
+        // The Music setting: off while music plays in the panel, on again.
+        const auto cacheFiles = [&] {
+            std::size_t n = 0;
+            for (const auto& f : fs::recursive_directory_iterator(home + "/.cache")) n += f.is_regular_file() ? 1 : 0;
+            return n;
+        };
+        const std::size_t playedBefore = app.musicIndex_.snapshot()->played.size(), filesBefore = cacheFiles();
+        app.settings_.setMusicOn(false);
+        frame();
+        check(app.isMusicScreen(0) && app.backgroundRestoreSlot_ < 0 && app.screens_[0].path == heard && app.screens_[0].open, "off, no screen open: the music goes on, on a screen");
+        check(!app.canMinimizeMusic(0) && !app.minimizeMusic() && !app.musicPanelFrame_.visible, "without the side panel");
         app.closeMedia(0);
+        app.playFromBrowser(music + "/Two/1.flac");
+        check(pump([&] { return app.isMusicScreen(0) && app.screens_[0].open && !app.screens_[0].opening; }) && app.backgroundRestoreSlot_ < 0 && app.screens_[0].path == music + "/Two/1.flac",
+              "a music file from Files plays on a screen", app.screens_[0].path);
+        app.closeMedia(0);
+        app.browser_.setOpen(true);
+        app.browser_.openPlaylists(app.playlistStore_.root());
+        frame();
+        app.openMusicTab();
+        check(app.browser_.onPlaylists() && !app.musicTabShown(), "Playlists are back in Files, no Music tab");
+        app.playFromBrowser(app.playlistStore_.root() + "/Mix.m3u8");
+        check(pump([&] { return app.isMusicScreen(0) && app.screens_[0].open && !app.screens_[0].opening; }) && app.backgroundRestoreSlot_ < 0, "a playlist plays on a screen too");
+        check(app.musicIndex_.snapshot()->played.size() == playedBefore && cacheFiles() >= filesBefore, "nothing is noted, the library's files stay");
+        app.closeMedia(0);
+        app.settings_.setMusicOn(true);
+        app.browser_.setOpen(true);
+        frame();
+        check(!app.browser_.onPlaylists(), "on again: Files gives the playlists back");
+        app.openMusicTab();
+        app.openMusicSection(Section::Albums);
+        check(pump([&] { return app.musicTabShown() && app.musicLibraryFrame_.readout == "1-2 of 2"; }), "and the tab is as before", app.musicLibraryFrame_.readout);
+        app.playFromBrowser(music + "/Two/1.flac");
+        check(pump([&] { return bg().open && !bg().opening; }) && app.backgroundRestoreSlot_ >= 0, "music opens in the side panel again");
+        app.settings_.setMusicOn(false);
+        app.playFromBrowser(music + "/Two/2.flac");  // (a screen opens in the same frame)
+        pump([&] { return app.backgroundRestoreSlot_ < 0 && app.screens_[0].open && !app.screens_[0].opening; });
+        check(app.backgroundRestoreSlot_ < 0 && app.screens_[0].path == music + "/Two/2.flac" && app.openScreenCount() == 1, "off with a screen open: the side panel's music stops", app.screens_[0].path);
+        app.closeMedia(0);
+        app.settings_.setMusicOn(true);
         app.openMusicTab();
         app.openMusicSection(Section::Albums);
         frame();
@@ -1388,7 +1438,7 @@ struct MusicAppTest {
         app.musicForget({music + "/One"}, true);
         check(pump([&] { return app.musicLibraryFrame_.readout == "1-1 of 1"; }), "a folder that moved into the vault is gone at once", app.musicLibraryFrame_.readout);
         app.settings_.close();
-        app.settings_.setMusicLibrary(false);
+        app.settings_.setMusicOn(false);
         frame();
         check(!app.musicTabShown() && !app.musicLibraryOpen_ && !app.musicLibraryFrame_.visible && app.browser_.isOpen(), "Music Library off: the tab is gone, Files stays");
         app.openMusicTab();

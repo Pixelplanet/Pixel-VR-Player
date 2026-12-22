@@ -3,7 +3,7 @@
 // (panel metres, y up), used by the drawing, the laser test and the button navigation alike, so they can
 // not disagree. Checked headlessly by music_library_test.
 //
-// Tabs from the top: Files, Music (Settings > Files & Web > Music Library), Downloads, Settings, then the
+// Tabs from the top: Files, Music (Settings > Files & Web > Music), Downloads, Settings, then the
 // user's web shortcuts. A tab's position changes with the Music tab; its hover id never does.
 
 #include <algorithm>

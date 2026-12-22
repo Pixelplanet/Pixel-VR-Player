@@ -539,6 +539,10 @@ void SettingsMenu::refresh() {
             for (const RailShortcut& r : railShortcuts()) on += (on.empty() ? "" : ", ") + r.name;
             rows_.push_back({"Shortcuts", on.empty() ? "None on the rail" : on, Action::EnterRailShortcuts});
         }
+        toggle("Music", musicOn_, Action::ToggleMusic);
+        rows_.back().note = "On: the Music tab with your albums, artists and playlists, and the side panel and strip "
+                            "for music in the background. Off: none of these, no scanning, no list of what you played "
+                            "and no online lyrics. Music files still open from Files and play on a screen.";
         toggle("Private Browsing", privateBrowsing_, Action::TogglePrivateBrowsing);
         rows_.back().note = "Private Browsing: the full browser opens incognito (page-only shortcuts are not affected).";
         segmented("Slideshow Interval", {"3 s", "5 s", "10 s", "20 s"}, slideshowIntervalIdx_ % 4,
@@ -551,9 +555,6 @@ void SettingsMenu::refresh() {
                                     "The GIF or clip loops until the slideshow interval has passed."};
         toggle("Slideshow Progress Bar", slideshowProgress_, Action::ToggleSlideshowProgress);
         rows_.back().note = "A thin bar under a picture fills up until the slideshow's next one (not under clips and videos: they move on when they end).";
-        toggle("Music Library", musicLibrary_, Action::ToggleMusicLibrary);
-        rows_.back().note = "On: the Music tab shows the albums and artists of your Music folder. Off: no Music tab, "
-                            "no scanning, and nothing is noted about what you play. Music files still open from Files.";
     } else if (section_ == 2) {
         title_ = "Settings > Playback & Tracks";
         Row v{"Video Track",
@@ -588,7 +589,8 @@ void SettingsMenu::refresh() {
         rows_.push_back({"Subtitle Language", kSubtitleLanguages[subLangIdx_ % kSubtitleLanguageCount].name,
                          Action::EnterSubLangList});
         // Online lyrics (owner request 2026-12-21): opt-in, nothing is sent while it is off.
-        toggle("Look Up Lyrics Online", lyricsOnline_, Action::ToggleLyricsOnline);
+        toggle("Look Up Lyrics Online", lyricsOnline_, Action::ToggleLyricsOnline, musicOn_);
+        offBecause("Needs Music");
         rows_.back().note = "On: a track without lyrics of its own (in the file or a .lrc next to it) is looked up "
                             "on lrclib.net automatically, which sends its artist, title, album and length there. "
                             "Never for vault or private files. Off: nothing is sent unless you press Search "
@@ -1714,8 +1716,8 @@ SettingsMenu::Action SettingsMenu::activate() {
             saveConfig();
             refresh();
             break;
-        case Action::ToggleMusicLibrary:
-            musicLibrary_ = !musicLibrary_;
+        case Action::ToggleMusic:
+            musicOn_ = !musicOn_;
             saveConfig();
             refresh();
             break;
@@ -2587,7 +2589,7 @@ void SettingsMenu::loadConfig() {
             else if (key == "browser_sort_rev") browserSortRev_ = (val == "1");
             else if (key == "music_shuffle") musicShuffle_ = (val == "1" || val == "true");
             else if (key == "music_repeat") musicRepeat_ = std::clamp(std::stoi(val), 0, 2);
-            else if (key == "music_library") musicLibrary_ = (val == "1" || val == "true");
+            else if (key == "music") musicOn_ = !(val == "0" || val == "false");  // (damaged: on)
             else if (key == "music_library_section") musicLibrarySection_ = std::clamp(std::stoi(val), -1, 4);
             else if (key == "music_album_sort") musicAlbumSort_ = std::clamp(std::stoi(val), 0, 2);
             else if (key == "music_playlist_sort") musicPlaylistSort_ = std::stoi(val) == 2 ? 2 : 0;
@@ -2694,7 +2696,7 @@ void SettingsMenu::saveConfig() const {
             file << "browser_sort_rev=" << (browserSortRev_ ? 1 : 0) << "\n";
             file << "music_shuffle=" << (musicShuffle_ ? 1 : 0) << "\n";
             file << "music_repeat=" << musicRepeat_ << "\n";
-            file << "music_library=" << (musicLibrary_ ? 1 : 0) << "\n";
+            file << "music=" << (musicOn_ ? 1 : 0) << "\n";
             file << "music_library_section=" << musicLibrarySection_ << "\n";
             file << "music_album_sort=" << musicAlbumSort_ << "\n";
             file << "music_playlist_sort=" << musicPlaylistSort_ << "\n";

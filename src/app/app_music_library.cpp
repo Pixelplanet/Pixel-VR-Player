@@ -40,10 +40,10 @@ void App::updateMusicIndex() {
     // back to the hub later finds Files (or its own tab), not the music on top of it.
     if (musicLibraryOpen_ && !musicTabShown()) musicLibraryOpen_ = false;
     // Files has no Playlists while they are on the Music tab: where it stood on them it shows the Music folder.
-    if (settings_.musicLibrary() && browser_.isOpen() && browser_.onPlaylists()) browser_.openMusic();
+    if (settings_.musicOn() && browser_.isOpen() && browser_.onPlaylists()) browser_.openMusic();
 #endif
     // (A bench run neither reads nor changes what the user has played; it needs no library either.)
-    const bool on = settings_.musicLibrary() && benchScriptPath_.empty();
+    const bool on = settings_.musicOn() && benchScriptPath_.empty();
     if (on && !musicPlaylistsHistory_ && musicIndexOn_ && musicIndex_.revision() != 0 && musicIndex_.snapshot()->loaded) {
         musicPlaylistsHistory_ = true;  // (what was played in the last session is known now)
         refreshMusicPlaylists();
@@ -62,7 +62,7 @@ void App::updateMusicIndex() {
 }
 
 void App::refreshMusicPlaylists(bool forgetAll) {
-    if (!benchScriptPath_.empty() || (!forgetAll && !settings_.musicLibrary())) return;
+    if (!benchScriptPath_.empty() || (!forgetAll && !settings_.musicOn())) return;
     // The history's playlists that are not in the user's list too: Recently played shows them.
     std::vector<std::string> played;
     for (const MusicPlayedList& p : musicIndex_.snapshot()->playedLists) {
@@ -114,7 +114,7 @@ void App::noteMusicPlayed(int slot) {
 
 bool App::musicTabShown() const {
 #ifdef PIXELVR_HAVE_FREETYPE
-    return musicLibraryOpen_ && browser_.isOpen() && !downloadsWindow_ && !settings_.isOpen() && settings_.musicLibrary();
+    return musicLibraryOpen_ && browser_.isOpen() && !downloadsWindow_ && !settings_.isOpen() && settings_.musicOn();
 #else
     return false;
 #endif
@@ -122,7 +122,7 @@ bool App::musicTabShown() const {
 
 void App::openMusicTab() {
 #ifdef PIXELVR_HAVE_FREETYPE
-    if (!settings_.musicLibrary() || musicTabShown()) return;
+    if (!settings_.musicOn() || musicTabShown()) return;
     if (picking()) cancelPick(false);
     settings_.close();
     downloadsWindow_ = false;
@@ -178,6 +178,20 @@ void App::openFullLibrary() {
 #endif
 }
 
+void App::updateMusicSwitch() {
+#ifdef PIXELVR_HAVE_MEDIA
+    if (settings_.musicOn() || backgroundRestoreSlot_ < 0) return;
+    ScreenState& bg = screens_[kBackgroundMusicSlot];
+    if (bg.queue.empty() || bg.opening) return;  // (a track being opened: once it is there)
+    // Music was turned off with music in the side panel or the strip. With no screen open it goes on, on a
+    // screen with the ordinary controls. Next to a video there is no quiet place left for it: it stops.
+    if (openScreenCount() == 0 && restoreBackgroundMusic()) return;
+    stopBackgroundMusic();
+    updateMusicDock();
+    showNotice("Music was turned off: the music stopped");
+#endif
+}
+
 // What a page starts goes to the music screen, if one is open (as openMusicRouted), else to the side panel.
 int App::libraryStartScreen() const {
 #ifdef PIXELVR_HAVE_MEDIA
@@ -201,7 +215,7 @@ bool App::musicLibraryBack() { return musicLibraryView_.back(); }
 
 void App::publishMusicLibrary() {
 #ifdef PIXELVR_HAVE_FREETYPE
-    renderer_.setMusicTab(settings_.musicLibrary());
+    renderer_.setMusicTab(settings_.musicOn());
     if (!musicTabShown()) {
         if (musicLibraryFrame_.visible) {
             musicLibraryFrame_ = {};
@@ -279,7 +293,7 @@ void App::feedLibraryCovers(const musiclib::Frame& frame) {
 
 void App::publishPanelLibrary() {
 #ifdef PIXELVR_HAVE_FREETYPE
-    const bool on = settings_.musicLibrary() && backgroundRestoreSlot_ >= 0 && musicPanelOpen_ &&
+    const bool on = settings_.musicOn() && backgroundRestoreSlot_ >= 0 && musicPanelOpen_ &&
                     musicPanelTab_ == static_cast<int>(MusicPanelTab::Library);
     if (!on) {
         if (musicPanelFrame_.visible) {

@@ -139,7 +139,7 @@ std::vector<int> App::railNavItems() const {
     // Top to bottom as drawn: Files, Music, Downloads, Settings, the web shortcuts, the page's sections
     // (the same count the rail draws), Lock Vault.
     std::vector<int> items;
-    const hub_rail::Rail rail{settings_.musicLibrary(), renderer_.railShortcutCount()};
+    const hub_rail::Rail rail{settings_.musicOn(), renderer_.railShortcutCount()};
     for (int p = 0; p < rail.tabs(); ++p) items.push_back(rail.idAt(p));
     for (int s = 0; s < renderer_.railSubCount(); ++s) items.push_back(railSubId(settings_.isOpen(), s));
     if (renderer_.vaultUnlocked()) items.push_back(9);

@@ -1481,7 +1481,7 @@ private:
     void updateMusicView(int slot);
     float musicScrollAccum_ = 0.0f;
     // The music library (docs/MUSIC_PLAYER.md stage 7; app_music_library.cpp). The index runs while Settings >
-    // Files & Web > Music Library is on.
+    // Files & Web > Music is on.
     MusicIndex musicIndex_;
     bool musicIndexStarted_ = false;
     bool musicIndexOn_ = false;  // the setting as last applied
@@ -1519,6 +1519,7 @@ private:
     musiclib::FrameInput libraryFrameInput(int musicSlot) const;
     void feedLibraryCovers(const musiclib::Frame& frame);
     int libraryStartScreen() const;  // the music screen whose queue a start replaces, -1: the side panel
+    void updateMusicSwitch();      // every frame: with Music off no background music is left
     bool musicTabShown() const;    // the hub shows the Music tab
     void openMusicTab();
     void rescanMusicSometimes();
