@@ -131,7 +131,7 @@ enum class MusicRootState {
 struct MusicRoot {
     std::string path;
     MusicRootState state = MusicRootState::Pending;
-    int tracks = 0;
+    int tracks = 0;  // (0 for a folder inside another one of the list: they count there)
 };
 
 struct MusicPlayed {

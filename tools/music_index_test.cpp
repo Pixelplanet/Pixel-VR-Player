@@ -696,8 +696,13 @@ static void testRoots() {
         check(r.index->addRoot("smb://u:p@h/s") == MusicRootCheck::HasLogin, "an address with a login is refused");
         r.wait();
         check(r.lib()->size() == 4 && r.at(b + "/4.mp3") && r.index->snapshot()->roots.size() == 4, "folders inside or linked to each other: every file once", paths(*r.lib()));
+        check(r.rescan() == 0 && r.lib()->size() == 4, "and their scans leave each other's files alone", paths(*r.lib()));
         const std::string text = slurp(rootsFile);
         check(text.find(a + "\n" + b + "\n") != std::string::npos && text.find("u:p") == std::string::npos, "the list is saved, no login in it", text);
+        r.index->removeRoot(a + "/in/.own");
+        r.wait();
+        check(r.lib()->size() == 3 && !r.at(a + "/in/.own/3.mp3"), "a folder removed that only its own scan reached", paths(*r.lib()));
+        r.index->addRoot(a + "/in/.own");
         r.index->removeRoot(a);
         r.wait();
         // (Its top file is still met, through the link in b; "in" is a library folder of its own.)

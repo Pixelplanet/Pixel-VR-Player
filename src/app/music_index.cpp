@@ -740,6 +740,17 @@ bool skippedFolder(std::string_view name) {
            name == "System Volume Information" || name == "lost+found";
 }
 
+// `path` is the library folder `root` or something its scan gets to (no skipped folder on the way).
+bool reachedFrom(std::string_view path, std::string_view root) {
+    if (!inside(path, root)) return false;
+    for (std::size_t i = root.size(); i < path.size();) {
+        const std::size_t e = std::min(path.find('/', i + 1), path.size());
+        if (skippedFolder(path.substr(i + 1, e - i - 1))) return false;
+        i = e;
+    }
+    return true;
+}
+
 // The names media/folder_cover.cpp looks for, best first (-1: not one of them).
 int coverRank(std::string_view name) {
     static constexpr std::string_view kNames[] = {"cover.jpg", "folder.jpg", "front.jpg", "cover.png", "album.jpg"};
@@ -951,6 +962,7 @@ private:
         std::string path;
         std::string mount;  // local: the mount point it was on (a drive that is not there now)
         bool scanned = false;  // read completely once: files that turn up later are "added" now
+        bool effective = true;  // has a scan of its own (else it is read with the folder around it)
         MusicRootState state = MusicRootState::Pending;
     };
     // The listings above a share folder: a link back to one of them shows the same listing again.
@@ -1022,8 +1034,8 @@ private:
     }
 
     // roots
-    const Root* covering(const std::string& path) const;
-    bool effective(std::size_t i) const;
+    const Root* owner(const std::string& path) const;
+    void updateRoots();
     void loadRoots();
     void saveRoots() const;
 
@@ -1059,25 +1071,23 @@ private:
     void setProgress();
 };
 
-const MusicIndex::Worker::Root* MusicIndex::Worker::covering(const std::string& path) const {
+// The library folder whose scan finds `path`: the innermost one with a scan of its own. Null: in none.
+const MusicIndex::Worker::Root* MusicIndex::Worker::owner(const std::string& path) const {
     const Root* best = nullptr;
     for (const Root& r : roots_) {
-        if (inside(path, r.path) && (best == nullptr || r.path.size() < best->path.size())) best = &r;
+        if (r.effective && reachedFrom(path, r.path) && (best == nullptr || r.path.size() > best->path.size())) best = &r;
     }
     return best;
 }
 
-// A library folder inside another one is read with it, unless the outer walk would not go there.
-bool MusicIndex::Worker::effective(std::size_t i) const {
-    for (std::size_t k = 0; k < roots_.size(); ++k) {
-        if (k == i || !inside(roots_[i].path, roots_[k].path) || roots_[i].path == roots_[k].path) continue;
-        bool reached = true;
-        for (const fs::path& part : fs::path(roots_[i].path.substr(roots_[k].path.size() + 1))) {
-            reached = reached && !skippedFolder(part.string());
-        }
-        if (reached) return false;
+// After every change of the list. A library folder inside another one is read with it, unless the outer
+// walk would not go there.
+void MusicIndex::Worker::updateRoots() {
+    for (Root& r : roots_) {
+        r.effective = std::none_of(roots_.begin(), roots_.end(), [&](const Root& outer) {
+            return &outer != &r && reachedFrom(r.path, outer.path);
+        });
     }
-    return true;
 }
 
 void MusicIndex::Worker::loadRoots() {
@@ -1098,6 +1108,7 @@ void MusicIndex::Worker::loadRoots() {
         r.path = norm;
         roots_.push_back(std::move(r));
     }
+    updateRoots();
 }
 
 void MusicIndex::Worker::saveRoots() const {
@@ -1125,9 +1136,9 @@ void MusicIndex::Worker::loadCache() {
                 r.scanned = f[3] == "1";
             }
         } else if (f[0] == "C" && f.size() == 3) {
-            if (covering(f[1]) != nullptr) covers_[f[1]].name = f[2];
+            if (owner(f[1]) != nullptr) covers_[f[1]].name = f[2];
         } else if (f[0] == "T" && f.size() == 15) {
-            if (!isAudioFile(f[1]) || covering(f[1]) == nullptr || entries_.size() >= opt_.maxTracks) return;
+            if (!isAudioFile(f[1]) || owner(f[1]) == nullptr || entries_.size() >= opt_.maxTracks) return;
             Entry e;
             e.size = toInt(f[2]);
             e.mtime = toInt(f[3]);
@@ -1230,6 +1241,7 @@ void MusicIndex::Worker::purge() {
     if (std::any_of(roots_.begin(), roots_.end(), [](const Root& r) { return privatePath(r.path); })) {
         std::erase_if(jobs_, [](const auto& j) { return privatePath(j->root); });
         std::erase_if(roots_, [](const Root& r) { return privatePath(r.path); });
+        updateRoots();
         saveRoots();
         libraryDirty_ = cacheDirty_ = true;
     }
@@ -1248,6 +1260,7 @@ void MusicIndex::Worker::handle(Command& c) {
             Root r;
             r.path = c.path;
             roots_.push_back(std::move(r));
+            updateRoots();
             saveRoots();
             libraryDirty_ = cacheDirty_ = true;
             startScan();
@@ -1255,10 +1268,11 @@ void MusicIndex::Worker::handle(Command& c) {
         }
         case Command::Kind::RemoveRoot: {
             if (std::erase_if(roots_, [&](const Root& r) { return r.path == c.path; }) == 0) break;
+            updateRoots();
             saveRoots();
             std::erase_if(jobs_, [&](const auto& j) { return j->root == c.path; });
-            std::erase_if(entries_, [&](const auto& kv) { return covering(kv.first) == nullptr; });
-            std::erase_if(covers_, [&](const auto& kv) { return covering(kv.first) == nullptr; });
+            std::erase_if(entries_, [&](const auto& kv) { return owner(kv.first) == nullptr; });
+            std::erase_if(covers_, [&](const auto& kv) { return owner(kv.first) == nullptr; });
             libraryDirty_ = cacheDirty_ = true;
             // (A library folder that was read with the removed one is on its own now.)
             if (std::any_of(roots_.begin(), roots_.end(), [&](const Root& r) { return inside(r.path, c.path); })) startScan();
@@ -1295,6 +1309,7 @@ void MusicIndex::Worker::handle(Command& c) {
                 roots = std::erase_if(roots_, [&](const Root& r) { return inside(r.path, p); }) > 0 || roots;
             }
             if (history) saveHistory();
+            if (roots) updateRoots();
             if (roots) saveRoots();
             if (roots) libraryDirty_ = cacheDirty_ = true;
             viewDirty_ = viewDirty_ || history;
@@ -1321,11 +1336,11 @@ void MusicIndex::Worker::startScan() {
         skippedOverLimit_ = 0;
     }
     std::erase_if(jobs_, [&](const auto& j) {  // (its folder is read with another one now)
-        for (std::size_t i = 0; i < roots_.size(); ++i) if (roots_[i].path == j->root) return !effective(i);
+        for (std::size_t i = 0; i < roots_.size(); ++i) if (roots_[i].path == j->root) return !roots_[i].effective;
         return true;
     });
     for (std::size_t i = 0; i < roots_.size(); ++i) {
-        if (!effective(i)) continue;
+        if (!roots_[i].effective) continue;
         const auto running = std::find_if(jobs_.begin(), jobs_.end(), [&](const auto& j) { return j->root == roots_[i].path; });
         if (running != jobs_.end()) {
             (*running)->again = (*running)->started;  // (once more when it is done; one not begun sees everything)
@@ -1372,7 +1387,7 @@ void MusicIndex::Worker::step(Job& job) {
         if (job.remote) {
             // What the index has in each folder: a listing that lacks some of it is asked for twice.
             for (const auto& [path, e] : entries_) {
-                if (!inside(path, job.root)) continue;
+                if (owner(path) != root) continue;
                 for (std::string_view p = path; p.size() > job.root.size(); p = folderPart(p)) {
                     if (!job.expected[std::string(folderPart(p))].insert(std::string(namePart(p))).second) break;
                 }
@@ -1380,7 +1395,7 @@ void MusicIndex::Worker::step(Job& job) {
         } else {
             if (!rootPresent(job, *root)) return finish(job, MusicRootState::Unavailable);
             for (std::size_t i = 0; i < roots_.size(); ++i) {
-                if (roots_[i].path == job.root || roots_[i].path[0] != '/' || !effective(i)) continue;
+                if (roots_[i].path == job.root || roots_[i].path[0] != '/' || !roots_[i].effective) continue;
                 char real[PATH_MAX];
                 struct stat st {};
                 if (::realpath(roots_[i].path.c_str(), real) == nullptr || ::stat(real, &st) != 0) continue;
@@ -1648,12 +1663,13 @@ void MusicIndex::Worker::endWalk(Job& job) {
     Root* root = rootOf(job);
     if (!job.remote && !rootPresent(job, *root)) return finish(job, MusicRootState::Unavailable);
     if (job.partial) return;
-    auto gone = [&](const std::string& path, uint32_t seen, const std::string& folder) {
-        return seen != job.gen && inside(path, job.root) &&
-               std::none_of(job.unlisted.begin(), job.unlisted.end(), [&](const std::string& d) { return inside(folder, d); });
+    // (Its own entries only: a library folder in a hidden folder below this one has its own scan.)
+    auto gone = [&](const std::string& path, uint32_t seen) {
+        return seen != job.gen && owner(path) == root &&
+               std::none_of(job.unlisted.begin(), job.unlisted.end(), [&](const std::string& d) { return inside(path, d); });
     };
-    const auto a = std::erase_if(entries_, [&](const auto& kv) { return gone(kv.first, kv.second.seen, kv.first); });
-    const auto b = std::erase_if(covers_, [&](const auto& kv) { return gone(kv.first, kv.second.seen, kv.first); });
+    const auto a = std::erase_if(entries_, [&](const auto& kv) { return gone(kv.first, kv.second.seen); });
+    const auto b = std::erase_if(covers_, [&](const auto& kv) { return gone(kv.first, kv.second.seen); });
     if (a + b > 0) libraryDirty_ = cacheDirty_ = true;
 }
 
@@ -1761,7 +1777,7 @@ void MusicIndex::Worker::publish() {
         std::vector<MusicLibrary::Item> items;
         items.reserve(entries_.size());
         for (const auto& [path, e] : entries_) {
-            const Root* r = e.track ? covering(path) : nullptr;
+            const Root* r = e.track ? owner(path) : nullptr;
             if (r != nullptr) items.push_back({e.track, static_cast<uint32_t>(r - roots_.data())});
         }
         MusicLibrary::FolderCovers covers;
@@ -1781,7 +1797,7 @@ void MusicIndex::Worker::publish() {
     for (std::size_t i = 0; i < roots_.size(); ++i) {
         MusicRoot r;
         r.path = roots_[i].path;
-        r.state = effective(i) ? roots_[i].state : covering(roots_[i].path)->state;
+        r.state = owner(roots_[i].path)->state;
         r.tracks = counts[i];
         snap->roots.push_back(std::move(r));
     }
