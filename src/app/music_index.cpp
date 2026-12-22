@@ -984,9 +984,9 @@ MusicRootCheck checkMusicRoot(const std::string& path, std::string* normalized) 
 
 struct MusicIndex::Shared {
     struct Command {
-        enum class Kind { Rescan, Cancel, AddRoot, RemoveRoot, Played, ClearHistory, Forget, Purge } kind;
+        enum class Kind { Rescan, Cancel, AddRoot, RemoveRoot, Played, RenamePlaylist, ClearHistory, Forget, Purge } kind;
         std::string path, title, artist;
-        std::vector<std::string> paths;
+        std::vector<std::string> paths;  // (RenamePlaylist: from, to)
         MusicSource source;
     };
     Options options;
@@ -1364,6 +1364,7 @@ private:
     // commands
     void handle(Command& c);
     void notePlayed(const Command& c);
+    void renamePlaylist(const std::string& from, const std::string& to);
     std::string realOf(const std::string& path) const;
     using Hit = std::function<bool(const std::string& path, const std::string& real)>;
     void drop(const Hit& hit);
@@ -1866,6 +1867,37 @@ void MusicIndex::Worker::notePlayed(const Command& c) {
     historySave_.dirty = viewDirty_ = true;
 }
 
+void MusicIndex::Worker::renamePlaylist(const std::string& from, const std::string& to) {
+    readPlaces();
+    const std::string real = resolved(to), fromReal = resolved(from);
+    if (from.empty() || to.empty() || from == to || places_.contains(to) || places_.contains(real) || hasLogin(to)) return;
+    const auto is = [&](const MusicSource& s, const std::string& path) { return s.kind == MusicSource::Kind::Playlist && s.playlist == path; };
+    const auto was = [&](const MusicSource& s) {  // (by whatever path the history knows it)
+        return is(s, from) || (s.kind == MusicSource::Kind::Playlist && from[0] == '/' && resolved(s.playlist) == fromReal);
+    };
+    const auto move = [&](MusicSource& s) {
+        s.playlist = to;
+        s.title = cleanText(stemPart(to));
+    };
+    bool any = false;
+    for (std::size_t i = 0; i < lists_.size(); ++i) {
+        if (!was(lists_[i].item.source)) continue;
+        move(lists_[i].item.source);
+        lists_[i].real = real;
+        any = true;
+    }
+    if (any) {  // (one entry a playlist: the latest)
+        bool seen = false;
+        std::erase_if(lists_, [&](const PlayedList& p) { return is(p.item.source, to) && std::exchange(seen, true); });
+    }
+    for (Played& p : played_) {
+        if (!was(p.item.source)) continue;
+        move(p.item.source);
+        any = true;
+    }
+    if (any) historySave_.dirty = viewDirty_ = publishNow_ = true;
+}
+
 void MusicIndex::Worker::handle(Command& c) {
     if (!writer_ && c.kind != Command::Kind::Rescan && c.kind != Command::Kind::Cancel) {
         replay_.push_back(c);
@@ -1917,6 +1949,9 @@ void MusicIndex::Worker::handle(Command& c) {
         }
         case Command::Kind::Played:
             notePlayed(c);
+            break;
+        case Command::Kind::RenamePlaylist:
+            if (c.paths.size() == 2) renamePlaylist(c.paths[0], c.paths[1]);
             break;
         case Command::Kind::ClearHistory:
             played_.clear();
@@ -2889,6 +2924,9 @@ std::string MusicIndex::rootCovering(const std::string& path) const {
 }
 void MusicIndex::notePlayed(const std::string& path, const std::string& title, const std::string& artist, const MusicSource& source) {
     shared_->send({.kind = Shared::Command::Kind::Played, .path = path, .title = title, .artist = artist, .source = source});
+}
+void MusicIndex::renamePlaylist(const std::string& from, const std::string& to) {
+    shared_->send({.kind = Shared::Command::Kind::RenamePlaylist, .paths = {from, to}});
 }
 void MusicIndex::clearHistory() { shared_->send({.kind = Shared::Command::Kind::ClearHistory}); }
 void MusicIndex::forget(const std::vector<std::string>& paths) {

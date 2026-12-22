@@ -1219,6 +1219,21 @@ static void testRoots() {
             check(now->playedLists.size() == 2 && now->playedLists[0].source.title == "Evening" && now->playedLists[0].album == -1 &&
                       now->playedLists[1].source.kind == MusicSource::Kind::Album && now->playedLists[1].source.title == "in" && now->playedLists[1].artist == "x" &&
                       now->playedLists[1].album >= 0 && now->played[0].source.playlist == list.playlist, "albums and playlists that were started, latest first, once each");
+            // Its file gets another name.
+            const std::string night = a + "/lists/Night.m3u8";
+            r.index->renamePlaylist(list.playlist, night);
+            r.wait();
+            now = r.index->snapshot();
+            check(now->playedLists.size() == 2 && now->playedLists[0].source.playlist == night && now->playedLists[0].source.title == "Night" &&
+                      now->played[0].source.playlist == night && now->played[0].source.title == "Night" && slurp(historyFile).find("Evening") == std::string::npos,
+                  "a renamed playlist keeps its place in the history", now->playedLists[0].source.playlist);
+            r.index->notePlayed(b + "/4.mp3", "Four", "x", list);
+            r.index->renamePlaylist(list.playlist, night);
+            r.index->renamePlaylist("/lists/never played.m3u", "/lists/x.m3u");
+            r.wait();
+            now = r.index->snapshot();
+            check(now->playedLists.size() == 2 && now->playedLists[0].source.playlist == night && now->playedLists[1].source.kind == MusicSource::Kind::Album,
+                  "one entry each, also when both names were in it");
             for (int i = 0; i < 80; ++i) {
                 MusicSource more = list;
                 more.playlist = "/lists/" + std::to_string(i) + ".m3u";

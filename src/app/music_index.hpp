@@ -288,6 +288,8 @@ public:
     // playedLists. Private paths and web addresses are ignored, also when a link hides them.
     void notePlayed(const std::string& path, const std::string& title = {}, const std::string& artist = {},
                     const MusicSource& source = {});
+    // A playlist file got another name: the history follows it (else it would point to a file that is gone).
+    void renamePlaylist(const std::string& from, const std::string& to);
     void clearHistory();
     static constexpr std::size_t kMaxPlayed = 100;
     static constexpr std::size_t kMaxPlayedLists = 50;
