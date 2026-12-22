@@ -34,8 +34,8 @@ comment when the notes are published. -->
     mini-player without using one of the three screen slots. Music pauses for an audible video
     and resumes when that video pauses or closes; with **Pause When Headset Is Removed**
     enabled it stays paused after you put the headset back on.
-- **2D-to-3D (optional, experimental).** Only in builds made with `-DPIXELVR_ENABLE_DEPTH3D=ON`
-  and with the ZipDepth model files installed. Turns eligible flat mono video into stereo 3D:
+- **2D-to-3D (experimental).** Off until you turn it on; the depth model is included (the
+  download is about 12 MB larger). Turns eligible flat mono video into stereo 3D:
   the dock's **3D: Off / On** pill toggles it, its gear opens six live comfort sliders, and the
   same values are in Settings › Display & Cinema › 2D to 3D. Works on any video screen, one
   screen at a time; a paused picture keeps its own depth map.

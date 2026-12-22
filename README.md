@@ -259,9 +259,8 @@ More actions have no default button, so you can put them on chords in SteamVR: M
 Stop, Bookmarks, Next Screen, Previous Screen, Back 30 s, Forward 30 s, Lock Screens,
 Audio Track and 3D Format.
 
-Builds with `-DPIXELVR_ENABLE_DEPTH3D=ON` can turn eligible flat mono video into
-stereo 3D. This is optional and experimental: the flag is off by default, and the
-ZipDepth model files must be installed separately (see
+The player can turn eligible flat mono video into stereo 3D. This is experimental and
+off until you turn it on; releases include the depth model it needs (details in
 [docs/2D_TO_3D_PROTOTYPE.md](docs/2D_TO_3D_PROTOTYPE.md)). While playing, the
 dock's **3D: Off / On** pill toggles the effect;
 point at its gear to open the six live comfort sliders. The same controls are in
@@ -490,8 +489,8 @@ To package a local build by hand:
 ```
 
 Optional features are compiled in with CMake flags passed straight through `build.sh`.
-The experimental 2D-to-3D conversion (off by default, needs the ZipDepth model files at
-runtime — see [docs/2D_TO_3D_PROTOTYPE.md](docs/2D_TO_3D_PROTOTYPE.md)):
+The experimental 2D-to-3D conversion (on in releases, off by default in your own builds,
+needs the ZipDepth model files at runtime — see [docs/2D_TO_3D_PROTOTYPE.md](docs/2D_TO_3D_PROTOTYPE.md)):
 
 ```bash
 ./tools/build.sh -DPIXELVR_ENABLE_DEPTH3D=ON        # host build with 2D-to-3D
