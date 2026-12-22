@@ -575,6 +575,28 @@ struct MusicAppTest {
         check(pump([&] { return app.musicLibraryFrame_.readout == "1-2 of 2"; }), "the index fills it", app.musicLibraryFrame_.readout + app.musicLibraryFrame_.message);
         check(app.musicLibraryFrame_.enterLabel == "Open" && !app.musicLibraryFrame_.find(kHitItem)->offline, "two albums");
 
+        // The buttons, as a frame of the hub hands them over.
+        const auto press = [&](float x, float y, bool a) {
+            XrInputState in{};
+            in.thumbstickX = x;
+            in.thumbstickY = y;
+            in.togglePlay = a;
+            bool interacted = false;
+            app.updateMusicLibraryNav(in, std::chrono::steady_clock::now(), -1, false, interacted);
+            XrInputState rest{};
+            app.updateMusicLibraryNav(rest, std::chrono::steady_clock::now(), -1, false, interacted);
+            frame();
+            return interacted && !in.togglePlay;
+        };
+        press(1.0f, 0.0f, false);
+        check(app.musicLibraryView_.focusedItem() == 1, "the stick moves to the second card", std::to_string(app.musicLibraryView_.focusedItem()));
+        check(press(0.0f, 0.0f, true) && app.musicLibraryView_.page().kind == Page::Kind::Album && join(app.musicLibraryFrame_.crumbs) == "Music|Albums|Two",
+              "A opens it and is used up", join(app.musicLibraryFrame_.crumbs));
+        app.musicLibraryBack();
+        press(-1.0f, 0.0f, false);
+        press(-1.0f, 0.0f, false);
+        check(app.hubNavZone_ == VulkanRenderer::kNavRail && app.hubNavId_ == app.railEntryId(), "left of the first card: the rail");
+        app.hubNavZone_ = VulkanRenderer::kNavContent;
         app.activateMusicHit(kHitItem);
         check(app.musicLibraryView_.page().kind == Page::Kind::Album, "a card opens its album");
         frame();
