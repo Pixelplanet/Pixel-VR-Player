@@ -468,6 +468,14 @@ if(PIXELVR_BUILD_TOOLS)
     if(PIXELVR_ENABLE_MEDIA)
         add_executable(frame_step_test tools/frame_step_test.cpp)
         target_link_libraries(frame_step_test PRIVATE pixelvr_core)
+        if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SIZEOF_VOID_P EQUAL 8)
+            # LD_PRELOAD: a hardware video decoder without a headset, with faults to order
+            # (tools/fake_v4l2_test.sh).
+            add_library(fake_v4l2 SHARED tools/fake_v4l2.cpp)
+            target_compile_options(fake_v4l2 PRIVATE -fvisibility=hidden -U_FORTIFY_SOURCE)
+            target_link_libraries(fake_v4l2 PRIVATE PkgConfig::FFMPEG ${CMAKE_DL_LIBS})
+            set_target_properties(fake_v4l2 PROPERTIES LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+        endif()
     endif()
     # Network test harness: needs the servers of tools/nettest (see tools/nettest/README.md).
     add_executable(net_test tools/nettest/net_test.cpp)

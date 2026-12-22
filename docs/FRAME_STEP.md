@@ -140,6 +140,45 @@ as the fallback.
   and dropped, at most 300 ms): an Iris session closed while still decoding made the next
   session ignore the GOP it was given.
 
+### When the decoder stops answering (2026-12-22)
+
+Two faults of the hardware session right after a reopen, both intermittent:
+
+1. **It finishes no packet at all.** FFmpeg's V4L2 wrapper waits for the driver without a
+   time limit (`poll(fd, -1)` after every packet it hands over, and while draining), so
+   `avcodec_send_packet` never returned: the decode thread hung, none of the engine's
+   checks ran, and close() waited for the thread for good. Every other wait on the path
+   (queue room, the paused loop, the Iris open gap, the step window) already had a limit.
+   `third_party/ffmpeg/wait-8.0.patch` bounds it (option `max_wait`, 100 ms per call, then
+   `EAGAIN`; 2 s of silence while draining is the end). The engine cannot do this for an
+   FFmpeg without the patch; it says so once in the log.
+2. **It finishes every packet but gives no picture** until a later keyframe. In CPU-copy
+   mode the session's first picture was the *next* keyframe; in a file with one keyframe
+   there was none. Idling the session at the end of step mode removed the case after
+   steps, but it was also seen without steps. Seen again on 2026-12-22 (1080p H.264,
+   CPU-copy, a paused seek 0.37 s after the previous reopen): 86 packets taken, no picture.
+   The cause is not known (no error, no POLLERR, nothing in the kernel log); the next
+   session was fine each time. Sending the packets again to the silent session did not
+   help: it took ten and then no more, which is fault 1.
+
+The decode thread's **start guard** (`decoder_policy::StartGuard`) handles both, for Play,
+a seek (also while paused) and open:
+
+- It asks for one fresh session through the normal seek path when, after a start, 32
+  packets were taken in 0.6 s (1.2 s above 4K) without any picture; when the session is
+  full and gave none for 1.5 s (2.4 s); or when its first picture is later than the
+  keyframe it was started with (that picture is not shown). In the middle of playback: when
+  it takes no packet for 4 s.
+- The fresh session is opened never less than 1.5 s after the last open (`HwOpenGate`),
+  with the same number of capture buffers. On the headset a silent start (1080p H.264, the
+  same seek as above) had its exact picture 1.64 s after the seek.
+- After that the breaker decides as before (3 s without a picture: fewer capture buffers,
+  then software where it keeps up). At most once per seek, 12 times per file, and not any
+  more for a file where it changed nothing twice.
+
+It logs one line without a name: "the hardware decoder gives no picture (…): starting it
+again".
+
 ### Software path
 
 - **Forward from playback** takes the next queued presentation without consulting
@@ -249,6 +288,20 @@ The Matroska regression has 75 distinct timestamps shared by 150 decoded frames.
 | --- | ---: | ---: | ---: |
 | 1080p H.264, 240-frame GOP | 183.7 (171.8–244.6) | 1.1 (1.1–1.8) | 1.8 (1.1–2.5) |
 | 4K Main10 HEVC, 180-frame GOP | 1,080.3 (981.3–1,336.3) | 8.2 (6.4–12.8) | 14.5 (8.5–25.6) |
+
+### The hardware paths without a headset
+
+`tools/fake_v4l2.cpp` is a stand-in for the hardware decoder (`LD_PRELOAD`, for one test
+process): real pictures through FFmpeg's V4L2 wrapper, and faults to order.
+`tools/pool/fake_decoder_check.sh` builds the patched FFmpeg and runs all cases of
+`tools/fake_v4l2_test.sh`: hardware steps with checksums, and sessions that finish no
+packet, give no picture, or never end a drain. The case `hang_stock` runs with stock
+FFmpeg's unlimited wait and must hang; that is the proof of fault 1.
+
+`frame_step_test <clip> 0 <rounds> --cancel <seed> [--limit <ms>] [--loose-seek]` cuts random steps short
+with Play or a seek, checks the picture each time and that close() returns. It may run for
+as long as wanted in software or on the stand-in; on a real hardware decoder it does at
+most 8 rounds with 5 s between two opens.
 
 ### Steam Frame measurements (2026-12-21, hardware vs software steps)
 

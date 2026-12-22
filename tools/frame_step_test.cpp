@@ -12,6 +12,7 @@
 #include <iostream>
 #include <iterator>
 #include <map>
+#include <memory>
 #include <random>
 #include <string>
 #include <string_view>
@@ -966,6 +967,134 @@ bool run(const char* path, double at, int n, bool pairs, bool edges, int holdMs,
     std::cout << "PASS: " << 2 * n << " round-trip steps matched straight decode\n";
     return true;
 }
+
+// --cancel: random steps cut short by Play or a seek, for the ways the decode thread could stop answering.
+// Every Play must show the picture that was up, every paused seek an exact picture, each within `limitMs`,
+// and close() must return. In software, or with tools/fake_v4l2.cpp in the decoder's place, it may run for as
+// long as wanted; on a real hardware decoder the rounds are few and 5 s apart (each opens a session or two).
+// (--loose-seek: an ordinary seek may land on another picture, as in a stream without a keyframe index or with
+// keyframes more than 600 pictures apart; Play must still resume at the shown one.)
+bool runCancel(const char* path, long seed, int rounds, int limitMs, bool looseSeek, const StepOptions& opt) {
+    if (opt.checksum) unsetenv("PIXELVR_DRM_PRIME");
+    auto media = std::make_unique<MediaEngine>();
+    std::atomic<uint64_t> audioSamples{0};
+#ifdef PIXELVR_HAVE_PULSE
+    media->setAudioSinkForTest([&](const int16_t*, size_t frames) { audioSamples.fetch_add(frames); });
+#endif
+    media->setStepPathMode(opt.mode);
+    if (!check(media->open(path), "could not open video")) return false;
+    media->setPaused(true);
+    Reference reference;
+    reference.hashing = opt.checksum;
+    if (!check(reference.decode(path, media->currentVideoStream(), false), "straight decode failed")) return false;
+    const char* preload = std::getenv("LD_PRELOAD");
+    const bool realHw = media->codecName().find("(hw)") != std::string::npos &&
+                        (preload == nullptr || std::string_view(preload).find("fake_v4l2") == std::string_view::npos);
+    if (realHw) rounds = std::min(rounds, 8);
+    const auto space = [&] { if (realHw) std::this_thread::sleep_for(5s); };
+    std::cout << "Decoder: " << media->codecName() << (media->drmActive() ? " (zero-copy)" : "") << ", " << rounds << " rounds\n";
+
+    std::mt19937 rng(static_cast<uint32_t>(seed));
+    const auto roll = [&](int n) { return static_cast<int>(rng() % static_cast<uint32_t>(n)); };
+    Consumer consumer;
+    consumer.hashing = opt.checksum;
+    // Until the first picture of the seek or Play that is pending.
+    const auto settle = [&](std::vector<double>& times, const char* what) {
+        const auto t0 = Clock::now();
+        for (;;) {
+            if (consumer.poll(*media) && !media->seekPending()) break;
+            const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+            if (ms > limitMs || media->frameStepState().status == Status::ResumeFailed) {
+                std::cout << "(" << what << ": no picture after " << ms << " ms)\n";
+                return check(false, "no picture in time");
+            }
+            std::this_thread::sleep_for(1ms);
+        }
+        times.push_back(std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+        if (!opt.checksum) return true;
+        const auto it = reference.hashes.find(consumer.stamp);
+        return check(consumer.hashed && it != reference.hashes.end() && it->second == consumer.hash,
+                     "a picture differs from the straight decode's");
+    };
+    const auto body = [&] {
+        std::vector<double> seeks, plays;
+        int cancelled = 0;
+        for (int r = 0; r < rounds; ++r) {
+            const int64_t target = reference.stamps[static_cast<size_t>(roll(static_cast<int>(reference.stamps.size())))];
+            if (r % 3 == 0) {
+                space();
+                media->seek(target * reference.tick);
+                if (!settle(seeks, "paused seek")) return false;
+                if (!check(looseSeek || consumer.stamp == target, "a paused seek showed another picture")) return false;
+            }
+            const int steps = 1 + roll(3);
+            for (int s = 0; s < steps; ++s) {
+                (void)(roll(10) < 7 ? media->stepBackward() : media->stepForward());  // (refused while busy: fine)
+                const auto until = Clock::now() + std::chrono::microseconds(roll(3) == 0 ? 0 : roll(60000));
+                while (Clock::now() < until) {
+                    consumer.poll(*media);
+                    std::this_thread::sleep_for(500us);
+                }
+            }
+            if (media->frameStepState().status == Status::Busy) ++cancelled;
+            space();
+            if (roll(5) == 0) {  // a seek in the middle, then Play
+                media->seek(target * reference.tick);
+                if (roll(2) == 0) {
+                    if (!settle(seeks, "paused seek over a step")) return false;
+                    if (!check(looseSeek || consumer.stamp == target, "a seek over a step showed another picture")) return false;
+                }
+                space();
+                media->setPaused(false);
+                if (media->seekPending() && !settle(plays, "Play during a seek")) return false;
+            } else {
+                const int64_t shown = consumer.stamp;
+                media->setPaused(false);
+                if (media->seekPending()) {  // (no step had begun: nothing to seek for)
+                    if (!settle(plays, "Play")) return false;
+                    if (!check(consumer.stamp == shown, "Play did not resume at the shown picture")) {
+                        std::cout << "(round " << r << ": at " << consumer.stamp << ", shown before " << shown << ")\n";
+                        return false;
+                    }
+                }
+            }
+            const auto until = Clock::now() + std::chrono::milliseconds(roll(150));
+            int64_t last = consumer.stamp;
+            while (Clock::now() < until) {
+                if (consumer.poll(*media)) {
+                    if (!check(consumer.stamp >= last, "playback went backward")) return false;
+                    last = consumer.stamp;
+                }
+                std::this_thread::sleep_for(1ms);
+            }
+            media->setPaused(true);
+            if (media->eof()) media->seek(0.0);
+            if (media->seekPending() && !settle(seeks, "back to the start")) return false;
+        }
+        reportLatencies("Paused seek to picture", seeks);
+        reportLatencies("Play to picture", plays);
+        printStepStats("at the end", *media);
+        std::cout << cancelled << " steps were still busy when they were cut short\n";
+        return true;
+    };
+    const bool ok = body();
+    // (close() joins the decode thread: a thread that never comes back shows here.)
+    std::atomic<bool> closed{false};
+    std::thread watch([&] {
+        for (int i = 0; i < 1000 && !closed.load(); ++i) std::this_thread::sleep_for(10ms);
+        if (!closed.load()) {
+            std::cerr << "FAIL: close() did not return within 10 s\n";
+            std::_Exit(3);
+        }
+    });
+    const auto t0 = Clock::now();
+    media->close();
+    closed.store(true);
+    watch.join();
+    std::cout << "close(): " << std::chrono::duration<double, std::milli>(Clock::now() - t0).count() << " ms\n";
+    if (ok) std::cout << "PASS: " << rounds << " rounds of cancelled steps\n";
+    return ok;
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -973,6 +1102,9 @@ int main(int argc, char** argv) {
     long holdMs = 0;
     ScrubOptions scrubOpt;
     StepOptions stepOpt;
+    long cancelSeed = -1;
+    int limitMs = 5000;
+    bool looseSeek = false;
     const auto number = [&](int& i, double lo, double hi, double& out) {
         if (i + 1 >= argc) return false;
         char* e = nullptr;
@@ -994,6 +1126,14 @@ int main(int argc, char** argv) {
             char* e = nullptr;
             stepOpt.mixedSeed = std::strtol(argv[++i], &e, 10);
             if (e == argv[i] || *e != '\0' || stepOpt.mixedSeed < 0) argc = 0;
+        }
+        else if (flag == "--loose-seek") looseSeek = true;
+        else if (flag == "--cancel") {
+            if (number(i, 0.0, 2e9, v)) cancelSeed = static_cast<long>(v);
+            else argc = 0;
+        } else if (flag == "--limit") {
+            if (number(i, 100.0, 60000.0, v)) limitMs = static_cast<int>(v);
+            else argc = 0;
         }
         else if (flag == "--quick") scrubOpt.quick = true;
         else if (flag == "--legacy") {
@@ -1018,6 +1158,8 @@ int main(int argc, char** argv) {
     if (argc < 4) {
         std::cerr << "usage: frame_step_test <video> <pause-seconds> <steps> [--fs3d] [--edges] [--hold <ms>]\n"
                      "                       [--hw | --cpu] [--checksum] [--mixed <seed>] [--probe] [--power]\n"
+                     "       frame_step_test <video> 0 <rounds> --cancel <seed> [--limit <ms>] [--loose-seek]\n"
+                     "                       [--hw | --cpu] [--checksum]\n"
                      "       frame_step_test <video> <release-seconds> <previews> --scrub [--fs3d] [--hw | --cpu]\n"
                      "                       [--pace <ms>] [--drag-seconds <s>] [--speed <media s per s>] [--power] [--quick] [--legacy]\n";
         return 2;
@@ -1027,6 +1169,7 @@ int main(int argc, char** argv) {
     if (end == argv[2] || *end != '\0' || !std::isfinite(seconds) || seconds < 0.0) return 2;
     const long steps = std::strtol(argv[3], &end, 10);
     if (end == argv[3] || *end != '\0' || steps < 1 || steps > 10000) return 2;
+    if (cancelSeed >= 0) return runCancel(argv[1], cancelSeed, static_cast<int>(steps), limitMs, looseSeek, stepOpt) ? 0 : 1;
     if (scrub) return runScrub(argv[1], seconds, static_cast<int>(steps), pairs, scrubOpt) ? 0 : 1;
     return run(argv[1], seconds, static_cast<int>(steps), pairs, edges, static_cast<int>(holdMs), stepOpt) ? 0 : 1;
 }
