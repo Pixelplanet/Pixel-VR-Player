@@ -21,12 +21,15 @@ Passthrough: you always see the one that does something.
 | Flat videos, pictures, browser, music, the empty hub | Your room, dimmed |
 | 180 and 360 videos and pictures | Solid black, also behind you in a 180 video |
 | Opening or closing 180 / 360, switching on or off | A fade of a quarter of a second |
+| The next file while 180 / 360 plays | Black until it is open; only a flat one brings the room back |
 | Screens, controllers, Solid menus | Opaque, as always |
-| Frosted and Glass menus | A darker backing, more of it the less the room is dimmed |
+| Frosted and Glass menus, the dock's tooltips and hints | A darker backing, more of it the less the room is dimmed |
 | Screen Glow | The same halo, over the room |
 
 If the headset's software does not offer passthrough, the row is greyed out with the reason and the Room colors stay. If it offers
 passthrough but then refuses it, the app goes back to solid for that run and writes one log line. Your choice stays saved.
+Only a real refusal counts: the blend mode's own error, or a frame that fails with it and works without. A frame that fails for
+another reason does not switch passthrough off.
 
 With the setting off, nothing changes: the same background color, the same mode, no extra drawing.
 
@@ -53,7 +56,8 @@ With the setting off, nothing changes: the same background color, the same mode,
 ## Tests without a headset
 
 - `passthrough_test`: all combinations of setting, headset support, content, dimming and Room; off gives exactly the old values;
-  fades; premultiplied math; text contrast on Frosted and Glass; the alpha written by the eye-pass shaders (read from the sources).
+  fades; opening one file after another; what counts as a refusal; premultiplied math; text contrast on Frosted and Glass, also
+  on the pills outside the dock; the alpha written by the eye-pass shaders (read from the sources).
 - `ui_color_test`: the two rows, saving, damaged values, the greyed-out row, 12 cards and label widths at every Text Size.
 
 ## Checklist for the headset
@@ -65,6 +69,7 @@ First: `pixelvr --xrext` ends with `passthrough: possible (ALPHA_BLEND offered)`
 3. Video, pictures, browser and Solid menus: nothing of the room shines through.
 4. Frosted and Glass menus and the music panel in a bright room: is all text easy to read? Too dark?
 5. Open a 180 and a 360 video and close them again: a short clean change, no flash of the bright room, black behind you in 180.
+   Also step through a folder of 180 videos whose names do not say so: black during every "Loading...".
 6. SteamVR's own camera view (double press on the Steam button) while Passthrough is on, and back.
 7. Steam menu open and closed; headset off and on again.
 8. Switch it off: everything exactly as before.

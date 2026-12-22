@@ -130,6 +130,103 @@ void helperChecks() {
     check(dims, "dimming: 0..90 in steps of 10, everything else is corrected");
 }
 
+// Opening files on the main screen: `content` says Flat until the format is known.
+void openingChecks() {
+    std::printf("Opening files:\n");
+    constexpr float dt = 1.0f / 72.0f;
+    auto opening = [&](pt::Content c, bool expectImmersive) {
+        pt::Input in = input(true, true, c, 30, kRooms[0]);
+        in.opening = true;
+        in.expectImmersive = expectImmersive;
+        return in;
+    };
+    const auto playing = [&](pt::Content c) { return input(true, true, c, 30, kRooms[0]); };
+    auto isBlack = [](const pt::Output& o) { return !o.alphaBlend && o.clear[0] == 0.0f && o.clear[2] == 0.0f && o.clear[3] == 1.0f; };
+    auto isRoom = [](const pt::Output& o) { return o.alphaBlend && near(o.clear[3], 0.3f); };
+
+    bool stays = true, thenRoom = true, closed = true;
+    for (pt::Content before : {pt::Content::Sphere180, pt::Content::Sphere360}) {
+        for (pt::Content after : {pt::Content::Sphere180, pt::Content::Sphere360}) {
+            pt::Blend b;
+            settle(b, playing(before));
+            for (int clip = 0; clip < 3; ++clip) {  // (seconds of "Loading..." between the clips of a folder)
+                for (int i = 0; i < 300; ++i) stays = stays && isBlack(b.update(opening(pt::Content::Flat, false), dt));
+                for (int i = 0; i < 30; ++i) stays = stays && isBlack(b.update(playing(after), dt));
+            }
+        }
+        pt::Blend flat;
+        settle(flat, playing(before));
+        for (int i = 0; i < 300; ++i) flat.update(opening(pt::Content::Flat, false), dt);
+        const pt::Output first = flat.update(playing(pt::Content::Flat), dt);
+        thenRoom = thenRoom && first.alphaBlend && first.clear[3] > 0.9f && isRoom(settle(flat, playing(pt::Content::Flat)));
+        pt::Blend shut;  // (Stop, or a failed open: nothing is opening any more)
+        settle(shut, playing(before));
+        settle(shut, opening(pt::Content::Flat, false));
+        closed = closed && isRoom(settle(shut, playing(pt::Content::Flat)));
+    }
+    check(stays, "from one 180 / 360 clip to the next: black all the time, whatever is known while it opens");
+    check(thenRoom, "a flat file after a 180 / 360 one: the room fades in once it is open");
+    check(closed, "an open that was cancelled or failed: the room fades in");
+
+    pt::Blend flat;
+    settle(flat, playing(pt::Content::Flat));
+    check(isRoom(settle(flat, opening(pt::Content::Flat, false))), "flat to a file of unknown format: the room stays");
+    check(isBlack(settle(flat, opening(pt::Content::Flat, true))), "a file known to be 180 / 360: black already while it opens");
+    check(isRoom(settle(flat, playing(pt::Content::Flat))), "... and the room again if it turned out flat");
+    pt::Blend off;
+    pt::Input in = opening(pt::Content::Flat, true);
+    in.on = false;
+    check(isToday(settle(off, in), kRooms[0]), "off: opening changes nothing");
+}
+
+void refusalChecks() {
+    std::printf("Refused by the runtime:\n");
+    using E = pt::EndFrame;
+    {
+        pt::Refusal r;
+        const bool again = r.alphaEnded(E::BlendUnsupported);
+        check(again && r.refused(), "the blend mode's own error: refused, and the frame goes out again as solid");
+        pt::Refusal late;
+        late.alphaEnded(E::Ok);
+        check(late.alphaEnded(E::BlendUnsupported) && late.refused(), "... also after frames that worked");
+    }
+    {
+        pt::Refusal r;
+        const bool again = r.alphaEnded(E::OtherError);
+        r.opaqueEnded(true);
+        check(again && r.refused(), "another error, but the same frame works as solid: refused");
+    }
+    {
+        pt::Refusal r;  // (a bad time or pose in the first frames of a session)
+        bool again = true;
+        for (int i = 0; i < 3; ++i) {
+            again = again && r.alphaEnded(E::OtherError);
+            r.opaqueEnded(false);
+        }
+        const bool kept = !r.refused() && !r.probeDue();
+        r.alphaEnded(E::Ok);
+        check(again && kept && !r.refused(), "an error that solid frames have too: not refused, the next frame tries again");
+        check(!r.alphaEnded(E::OtherError) && !r.refused(), "an ordinary error once it has worked: no second try, not refused");
+    }
+    {
+        pt::Refusal r;
+        check(!r.alphaEnded(E::SessionGone) && !r.refused(), "the session is gone: no second try, not refused");
+    }
+    // A runtime that counts the failed frame as ended: the second try always fails.
+    pt::Refusal r;
+    int frames = 0;
+    while (!r.probeDue() && frames < 1000) {
+        r.alphaEnded(E::OtherError);
+        r.opaqueEnded(false);
+        ++frames;
+    }
+    pt::Refusal broken = r;
+    r.opaqueEnded(true);
+    broken.opaqueEnded(false);
+    check(frames == pt::Refusal::kProbeAfter && r.refused(), "failing both ways ten times: one solid frame settles it");
+    check(!broken.refused() && !broken.probeDue(), "... and if that fails too, the blend mode is not blamed");
+}
+
 // What the eye passes do on the target (buildPipeline's blend state) and the compositor on top of it.
 struct Px {
     float c, a;
@@ -167,7 +264,8 @@ void menuChecks() {
     const auto second = tok::textSecondary(white);
     // Everything blends in linear light (the shaders decode the sRGB colours, the target is sRGB).
     const float slabLight = pixelvr::uicolor::luminance(tok::kGlassPanel.data());
-    bool secondary = true;
+    const float pillLight = pixelvr::uicolor::luminance(tok::kGlassControl.data());
+    bool secondary = true, pills = true;
     for (int style = 0; style < 3; ++style) {
         const float slab = tok::kGlassPanel[3] * opacity[style];
         off = off && pt::menuBacking(style, slab, 1.0f) == 0.0f;
@@ -191,12 +289,23 @@ void menuChecks() {
                             style == 1 ? "Frosted" : "Glass", dim, b, c, 1.05f / (slabLight * slab + room + 0.05f), cs);
             }
             readable = readable && c >= 4.5f;
+            // The pills outside the slabs (dock tooltips, hint, gauge, time bubble): the renderer's glassControlT.
+            const float pill = tok::kGlassControl[3] * (0.60f + 0.40f * opacity[style]);
+            const float pillBack = pt::menuBacking(style, pill, clear);
+            const float pillRoom = (1.0f - clear) * (1.0f - pill);
+            const float cp = 1.05f / (pillLight * pill + pillRoom * (1.0f - pillBack) + 0.05f);
+            if (dim % 30 == 0) {
+                std::printf("        pills outside: backing %.2f, white text %.1f:1 (without backing %.1f:1)\n", pillBack, cp,
+                            1.05f / (pillLight * pill + pillRoom + 0.05f));
+            }
+            pills = pills && cp >= 4.5f;
             secondary = secondary && cs >= 3.0f;
         }
     }
     check(off, "no backing while the background is solid (passthrough off, 180 / 360)");
     check(solid, "Solid menus are left alone");
     check(readable, "Frosted / Glass: white text keeps 4.5:1 before a white wall at every dimming");
+    check(pills, "... also on the pills that float outside the dock");
     check(secondary, "... and secondary text 3:1");
     check(order, "the more dimming, the less backing");
 }
@@ -304,6 +413,8 @@ int main(int argc, char** argv) {
     if (root.empty()) root = PVR_TEST_SOURCE_DIR;
 #endif
     helperChecks();
+    openingChecks();
+    refusalChecks();
     alphaChecks();
     menuChecks();
     shaderChecks(root.empty() ? "." : root);
