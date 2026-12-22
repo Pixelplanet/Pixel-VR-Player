@@ -135,10 +135,66 @@ as the fallback.
 - **Other screens playing**: the scan is paced to what is left of the decoder budget
   (`setStepDecodeBudget`, from the app's budget of the other playing hardware screens;
   `PIXELVR_STEP_HW_PACE=0` turns pacing off).
-- **Play** after hardware steps always seeks to the shown picture (the session ran on).
-  At the end of step mode the session is left idle (what it still decodes is taken out
-  and dropped, at most 300 ms): an Iris session closed while still decoding made the next
-  session ignore the GOP it was given.
+- **Play** goes on with the same session where it can (next section), else it seeks to the
+  shown picture. A seek, scrub or close at the end of step mode first leaves the session idle
+  (what it still decodes is taken out and dropped, at most 300 ms): an Iris session closed
+  while still decoding made the next session ignore the GOP it was given.
+
+### Play after hardware steps (2026-12-22)
+
+Play continues on the session the steps ran on: no seek, no decoder open. The decode thread
+decides when Play is pressed (`playAfterSteps`, `decoder_policy::stepResumeRefusal`):
+
+- **Pictures**: the window's unbroken run after the shown picture is queued, and the session is
+  fed on from where it stands. The first picture after Play is the next one, one frame time
+  later. Pictures up to the queued ones that the session gives out again are dropped.
+- **Sound**: steps keep the audio and subtitle packets they read past; Play decodes from those
+  and discards sound before the shown picture. The clock starts at the shown picture, or waits
+  for the first queued one if none is ready yet.
+- **Play, then Pause before the decision**: step mode simply goes on.
+- **It seeks as before** when the session cannot go on (a software step, the breaker, the
+  file's end was read or pushed out), when a picture after the shown one is gone, when the
+  sound was not kept, or when the session is too far away. The reason is in the log:
+  "Play after frame steps seeks to the shown picture (…)". Frame-sequential 3D steps in
+  software and so always seeks.
+
+To keep the session near the window, a backward scan stops taking pictures out once it has its
+answer, and a step feeds on instead of jumping when the session is at most 24 pictures behind.
+`kStepResumeInPlace` in `decoder_policy.hpp` is the switch; `PIXELVR_STEP_RESUME=0` / `1`
+overrides it for a test.
+
+`frame_step_test <clip> <t> <n> --resume` checks it on a clip with noise for sound and one
+subtitle "line <second>" per second: Play after forward steps, back steps, both, and back over a
+keyframe; 40 quick rounds of Play / Pause / step; a scrub right after Play; the end and the loop
+to the start. It compares the pictures with the straight decode, finds the sound's place by
+correlation, and fails on any decoder open. `--expect-seek` with `PIXELVR_STEP_RESUME=0` runs the
+same against the seek.
+
+Steam Frame, real decoder, one run each, kernel log unchanged. Five measured Plays per run. "First
+picture" is the next picture in place (it cannot be sooner than one frame, 33.3 ms) and the
+stepped picture again with the seek:
+
+| Clip | Play | First picture, ms (min / median / max) | Decoder opens per Play |
+| --- | --- | --- | --- |
+| 1080p H.264, B-frames, CPU copy | in place | 33.4 / 33.8 / 35.3 | 0 |
+| 1080p H.264, B-frames, CPU copy | seek (as before) | 142.8 / 185.5 / 242.2 | 1 |
+| 4K HEVC, closed GOP, zero-copy | in place | 33.5 / 33.7 / 39.0 | 0 |
+
+In all three the sound began within 0.03 ms of the shown picture and no picture was skipped. In
+the 1080p run every picture was compared by checksum; the zero-copy run by timestamp only. 4K
+H.264, 7200 and 8K clips and 10-bit / AV1 were not run with Play in place.
+
+### Open-GOP HEVC keyframes (CRA): tried, off
+
+Most x265 encodes start their later GOPs with a CRA. The way in would be an end-of-sequence unit
+before the CRA, without its RASL pictures. It is written (`kStepHwCra`, `PIXELVR_STEP_HW_CRA=1`)
+and gives the exact pictures on the stand-in decoder, which decodes with libavcodec.
+
+**The Iris decoder refuses it** (4K, 2026-12-22): both jumps to a real CRA, from 5.0 s and 6.5 s to
+the one at 4.0 s, ended in "driver decode error" on the first packet. The breaker then stepped in
+software and the kernel log stayed unchanged. (A probe from 3.0 s in the same file passes, but it
+jumps to the IDR at the start.) So it stays off and these steps run in software. Not tried: the
+end-of-sequence unit as a packet of its own, and rewriting the CRA as a BLA.
 
 ### When the decoder stops answering (2026-12-22)
 
@@ -232,6 +288,7 @@ fails the run); `--cpu` only in software. `--checksum` compares every stepped pi
 pixels with the straight decode (8-bit; the engine then copies pictures to the CPU
 instead of handing dma-bufs). `--mixed <seed>` adds 200 random steps (60 % back).
 `--probe` makes one back and one forward step and prints the session's numbers.
+`--resume` checks Play after hardware steps (see there).
 `--power` prints rail power while paused and while holding. `--hold <ms>` then holds each
 direction for that long with the dock's own controller (`FrameStepRepeat`, real
 clock): it checks that every held step is the exact neighbour, that a busy engine
@@ -294,8 +351,9 @@ The Matroska regression has 75 distinct timestamps shared by 150 decoded frames.
 `tools/fake_v4l2.cpp` is a stand-in for the hardware decoder (`LD_PRELOAD`, for one test
 process): real pictures through FFmpeg's V4L2 wrapper, and faults to order.
 `tools/pool/fake_decoder_check.sh` builds the patched FFmpeg and runs all cases of
-`tools/fake_v4l2_test.sh`: hardware steps with checksums, and sessions that finish no
-packet, give no picture, or never end a drain. The case `hang_stock` runs with stock
+`tools/fake_v4l2_test.sh`: hardware steps with checksums, Play in place and by seek, jumps to
+CRA keyframes, and sessions that finish no packet, give no picture, or never end a drain. It
+follows the standard, not the Iris firmware: a pass there does not show that Iris accepts a stream. The case `hang_stock` runs with stock
 FFmpeg's unlimited wait and must hang; that is the proof of fault 1.
 
 `frame_step_test <clip> 0 <rounds> --cancel <seed> [--limit <ms>] [--loose-seek]` cuts random steps short
@@ -337,7 +395,10 @@ With the switch enabled, try the dock in flat and 180°/360° playback.
 5. The music dock (Previous / Next track), the picture dock (previous / next
    picture) and a playing video (10-second seek) are unchanged.
 6. With 2D-to-3D on, step and hold: the depth catches up without blending frames.
-7. Press Play after steps: the image stays visible while busy, sound resumes in
-   sync, and a frame-sequential clip keeps both eyes together.
+7. Press Play after steps, forward and back: playback goes on at once from the shown
+   picture, without a flash, a repeat or a jump, and the sound is in sync, also with
+   2D-to-3D on and with other screens playing. The log says "goes on with the same decoder
+   session". A frame-sequential clip and an open-GOP HEVC file still seek: the image stays
+   visible while busy, and both eyes stay together.
 8. Launch with `PIXELVR_FRAME_STEP=0`: the seek buttons always seek and there is
    no plate.

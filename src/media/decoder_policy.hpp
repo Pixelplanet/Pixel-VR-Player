@@ -307,6 +307,7 @@ inline const char* stepHwRefusal(const StepHwConditions& c) {
 inline constexpr int kStepHwMaxPushes = 2;       // keyframe copies sent at the file's end per step
 inline constexpr int kStepHwMaxExtraFeed = 32;   // packets fed after the target is known, waiting for it
 // Jumps to open-GOP HEVC keyframes (CRA), behind an end-of-sequence unit and without their RASL pictures.
+// Off: Iris answered both tries (4K, 2026-12-22) with a decode error on the first packet; docs/FRAME_STEP.md.
 inline constexpr bool kStepHwCra = false;
 inline constexpr int kStepHwMaxKeyframesBack = 8;  // keyframes tried further back for one backward step
 
