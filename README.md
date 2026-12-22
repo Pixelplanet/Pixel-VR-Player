@@ -319,8 +319,11 @@ Music playlists use `.m3u`, `.m3u8` and `.pls` files; player playlists are UTF-8
 under `~/Music/Playlists`. Existing playlists in `~/.config/pixelvr/playlists` migrate on the first
 library scan. Migrated tracks keep their original locations, and a name clash imports the old file
 with an `(imported N)` suffix. Use **Add to Playlists** in Files to keep a link to a local, SMB, SFTP,
-or WebDAV playlist. The Playlists section shows linked files alongside player playlists and marks
-missing or offline links as **unavailable**.
+or WebDAV playlist. **Playlists** is on the hub's **Music** tab, with your albums, artists and what you
+played last (in Files when **Settings > Files & Web > Music Library** is off). It shows linked files
+alongside player playlists and marks missing or offline links as **unavailable**; open a playlist to
+start it at any song. **Music > Folders** lists the folders the library reads: add folders of the
+headset, a drive or a network share there or with Options in Files. Removing one deletes no file.
 
 The linked queue header shows the playlist name and marks unsaved changes as **Edited**. **Save**
 writes the open playlist in its original format, preserving row order, entry titles, and durations
