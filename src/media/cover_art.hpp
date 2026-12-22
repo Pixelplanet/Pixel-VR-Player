@@ -26,6 +26,13 @@ struct AudioTags {
     std::string artist;
     std::string album;
     double duration = 0.0;  // seconds, 0 if unknown
+    // For the library index (app/music_index); 0 / empty / false when the file does not say.
+    std::string albumArtist;
+    int track = 0;
+    int disc = 0;
+    int year = 0;
+    bool compilation = false;    // the "part of a compilation" flag (TCMP / cpil / COMPILATION)
+    bool embeddedCover = false;  // the file carries a cover picture
 };
 // Tags of an opened file (format metadata, else the audio stream's: Ogg/Opus).
 void readAudioTags(AVFormatContext* fmt, AudioTags& out);

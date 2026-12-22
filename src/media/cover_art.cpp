@@ -10,7 +10,9 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
+#include <initializer_list>
 #include <memory>
 #include <mutex>
 
@@ -126,6 +128,37 @@ void readAudioTags(AVFormatContext* fmt, AudioTags& out) {
                 out.duration = static_cast<double>(st->duration) * av_q2d(st->time_base);
                 break;
             }
+        }
+    }
+    // Library fields. "3/12" (number of total) reads as 3.
+    auto number = [](const std::string& s) {
+        const long v = std::strtol(s.c_str(), nullptr, 10);
+        return v > 0 && v < 100000 ? static_cast<int>(v) : 0;
+    };
+    auto firstOf = [&](std::initializer_list<const char*> keys) {
+        for (const char* key : keys) {
+            std::string v = tag(key);
+            if (!v.empty()) return v;
+        }
+        return std::string();
+    };
+    out.albumArtist = firstOf({"album_artist", "album artist", "albumartist"});
+    out.track = number(firstOf({"track", "tracknumber"}));
+    out.disc = number(firstOf({"disc", "discnumber"}));
+    out.compilation = number(tag("compilation")) != 0;
+    // The first four-digit year in the date ("2004", "2004-05-01", "01.05.2004").
+    const std::string date = firstOf({"date", "year"});
+    out.year = 0;
+    for (size_t i = 0; i < date.size() && out.year == 0;) {
+        size_t e = i;
+        while (e < date.size() && date[e] >= '0' && date[e] <= '9') ++e;
+        if ((e - i == 4 || e - i == 8) && date[i] != '0') out.year = number(date.substr(i, 4));  // (or 20040501)
+        i = e + 1;
+    }
+    out.embeddedCover = false;
+    for (unsigned i = 0; i < fmt->nb_streams; ++i) {
+        if (isAttachedPicture(fmt, static_cast<int>(i)) && fmt->streams[i]->attached_pic.size > 0) {
+            out.embeddedCover = true;
         }
     }
 }
