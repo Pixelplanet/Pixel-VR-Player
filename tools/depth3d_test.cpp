@@ -1511,6 +1511,131 @@ static bool selfTestTuningPanel() {
     return true;
 }
 
+// The order of depth3dFindModel: PIXELVR_2D3D_MODEL, the user's folder, depth3d/ next to the binary.
+static bool selfTestModelSearch() {
+    namespace fs = std::filesystem;
+    const fs::path scratch = fs::temp_directory_path() /
+                             ("pixelvr-depth3d-search-" + std::to_string(static_cast<long>(::getpid())));
+    std::error_code ec;
+    fs::remove_all(scratch, ec);
+    const fs::path home = scratch / "home", exe = scratch / "app";
+    const fs::path user = home / ".local/share/pixelvr/depth3d" / kDepth3DModelFile;
+    const fs::path shipped = exe / "depth3d" / kDepth3DModelFile;
+    const auto bin = [](fs::path p) { return p.replace_extension(".bin"); };
+    const auto put = [](const fs::path& p) {
+        fs::create_directories(p.parent_path());
+        std::ofstream(p) << "x";
+    };
+    bool ok = true;
+    const auto expect = [&](const char* label, const std::string& got, const fs::path& want) {
+        if (got == want.string()) return;
+        std::fprintf(stderr, "self-test FAILED (model search: %s): %s\n", label, got.c_str());
+        ok = false;
+    };
+    const auto find = [&](const char* env = "") { return depth3dFindModel(env, home.string(), exe.string()); };
+
+    expect("no model anywhere", find(), user);
+    put(shipped);
+    expect("shipped .param without its .bin", find(), user);
+    put(bin(shipped));
+    expect("shipped", find(), shipped);
+    put(user);
+    expect("user .param without its .bin", find(), shipped);
+    put(bin(user));
+    expect("user over shipped", find(), user);
+    expect("variable over both", find("/some/other.param"), "/some/other.param");
+    expect("no folder of the binary", depth3dFindModel("", home.string(), ""), user);
+    expect("no HOME", depth3dFindModel("", "", exe.string()), shipped);
+    fs::remove(user, ec);
+    expect("user model gone", find(), shipped);
+
+    // The whole step main() does. (No model is expected next to the test binary, but one may be there.)
+    const char* oldHome = std::getenv("HOME");
+    const char* oldModel = std::getenv("PIXELVR_2D3D_MODEL");
+    const std::string savedHome = oldHome ? oldHome : "", savedModel = oldModel ? oldModel : "";
+    const fs::path here = fs::read_symlink("/proc/self/exe", ec).parent_path();
+    const bool haveShipped = depth3dModelFilesPresent((here / "depth3d" / kDepth3DModelFile).string());
+    ::setenv("HOME", home.c_str(), 1);
+    ::setenv("PIXELVR_2D3D_MODEL", "", 1);  // (empty counts as unset, as in the App)
+    if (depth3dUseShippedModel() != haveShipped) ok = false;
+    ::setenv("PIXELVR_2D3D_MODEL", "/some/other.param", 1);
+    if (depth3dUseShippedModel() || std::string(std::getenv("PIXELVR_2D3D_MODEL")) != "/some/other.param") ok = false;
+    if (oldHome) ::setenv("HOME", savedHome.c_str(), 1); else ::unsetenv("HOME");
+    if (oldModel) ::setenv("PIXELVR_2D3D_MODEL", savedModel.c_str(), 1); else ::unsetenv("PIXELVR_2D3D_MODEL");
+    fs::remove_all(scratch, ec);
+    if (!ok) {
+        std::fprintf(stderr, "self-test FAILED (model search)\n");
+        return false;
+    }
+    std::printf("SELFTEST model_search=OK\n");
+    return true;
+}
+
+// Waits until the worker has either accepted the model or given up; false when it was given up.
+static bool workerAccepts(const std::string& param, std::string& error) {
+    Depth3DWorker worker(param, false);
+    while (!worker.modelReady()) {
+        error = worker.modelError();
+        if (!error.empty()) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    return true;
+}
+
+// Model files that are missing, cut off or garbage: an error, never a crash. With `goodParam` (a real model)
+// also damaged copies of that one.
+static bool testBrokenModels(const std::string& goodParam) {
+    namespace fs = std::filesystem;
+    const fs::path scratch = fs::temp_directory_path() /
+                             ("pixelvr-depth3d-broken-" + std::to_string(static_cast<long>(::getpid())));
+    std::error_code ec;
+    fs::remove_all(scratch, ec);
+    fs::create_directories(scratch);
+    const fs::path param = scratch / kDepth3DModelFile;
+    fs::path bin = param;
+    bin.replace_extension(".bin");
+    const auto slurp = [](const fs::path& p) {
+        std::ifstream in(p, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(in), {});
+    };
+    bool ok = true;
+    int cases = 0;
+    const auto refuse = [&](const char* label, const std::string& p, const std::string& b) {
+        std::ofstream(param, std::ios::binary | std::ios::trunc) << p;
+        std::ofstream(bin, std::ios::binary | std::ios::trunc) << b;
+        std::string error;
+        ++cases;
+        if (workerAccepts(param.string(), error)) {
+            std::fprintf(stderr, "self-test FAILED (broken model accepted: %s)\n", label);
+            ok = false;
+        }
+    };
+    std::string error;
+    if (workerAccepts((scratch / "missing.param").string(), error)) ok = false;
+    refuse("empty files", "", "");
+    refuse("not a model", "<html>404</html>", "x");
+    refuse("huge counts", "7767517\n2147483647 2147483647\n", "x");
+    refuse("no layers", "7767517\n0 0\n", "");
+    refuse("unknown layer", "7767517\n1 1\nNoSuchLayer a 0 1 in0\n", "");
+    refuse("wrong shape", "7767517\n2 2\nInput in0 0 1 in0\nPooling p 1 1 in0 out0 0=1 1=2 2=2\n", "");
+    refuse("other blob names", "7767517\n2 2\nInput a 0 1 a\nReLU b 1 1 a b\n", "");
+    if (!goodParam.empty()) {
+        fs::path goodBin = goodParam;
+        goodBin.replace_extension(".bin");
+        const std::string p = slurp(goodParam), b = slurp(goodBin);
+        refuse("weights missing", p, "");
+        refuse("weights cut in half", p, b.substr(0, b.size() / 2));
+        refuse("weights a few bytes short", p, b.substr(0, b.size() - 16));
+        refuse("weights all NaN", p, std::string(b.size(), '\xff'));
+        refuse("weights all 0x7e", p, std::string(b.size(), '\x7e'));
+        refuse("layers cut in half", p.substr(0, p.size() / 2), b);
+    }
+    fs::remove_all(scratch, ec);
+    if (!ok) return false;
+    std::printf("SELFTEST broken_models=OK cases=%d\n", cases + 1);
+    return true;
+}
+
 int main(int argc, char** argv) {
     if (argc == 2 && std::string(argv[1]) == "--self-test") {
         if (!selfTestDisparityAndFade()) return 6;
@@ -1519,6 +1644,8 @@ int main(int argc, char** argv) {
         if (!selfTestRendererSlotState()) return 6;
         if (!selfTestScreenOwnership()) return 6;
         if (!selfTestWorkerResetEpoch()) return 6;
+        if (!selfTestModelSearch()) return 6;
+        if (!testBrokenModels("")) return 6;
         if (!selfTestShaderParity()) return 6;
         if (!selfTestTuningPanel()) return 6;
 #ifdef PIXELVR_HAVE_MEDIA
@@ -1527,11 +1654,13 @@ int main(int argc, char** argv) {
         std::printf("ALL DEPTH3D SELF-TESTS OK\n");
         return 0;
     }
+    if (argc == 3 && std::string(argv[1]) == "--broken-model") return testBrokenModels(argv[2]) ? 0 : 6;
     if (argc < 4) {
         std::fprintf(stderr,
                      "usage: %s --self-test\n"
+                     "   or: %s --broken-model <model.ncnn.param>   (damaged copies of it must be refused)\n"
                      "   or: %s <model.ncnn.param> <input.ppm> <output-dir> [strength 0..2] [--cpu|--gpu] [--rgba] [more-input.ppm ...]\n",
-                     argv[0], argv[0]);
+                     argv[0], argv[0], argv[0]);
         return 2;
     }
     if (!selfTestDisparityAndFade()) return 6;

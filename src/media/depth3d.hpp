@@ -164,6 +164,19 @@ inline bool depth3dModelFilesPresent(const std::string& paramPath) {
     return depth3dStatModelFiles(paramPath).present;
 }
 
+// File name of the converted model (the weights are next to it, .bin instead of .param).
+inline constexpr const char* kDepth3DModelFile = "zipdepth-512x288.ncnn.param";
+
+// Which model the player uses (the .param path): `envPath` (PIXELVR_2D3D_MODEL) when set, whether or not it
+// exists; then the user's own ~/.local/share/pixelvr/depth3d under `home`; then the one shipped in depth3d/
+// next to the binary (`exeDir`). A folder counts only with both files in it. With none of them: the user's
+// folder, where a model that is added later is picked up. Any argument may be empty.
+std::string depth3dFindModel(const std::string& envPath, const std::string& home, const std::string& exeDir);
+
+// Call before the App is created (it reads PIXELVR_2D3D_MODEL, else the user's folder): when the search ends
+// at the shipped model, that variable is set to it. Returns true in that case.
+bool depth3dUseShippedModel();
+
 // Renderer-side per-slot 2D-to-3D playback state machine (ping-pong depth blend,
 // smooth 0.3 s on/off fade, post-fade map drop, and shader push-constant packing).
 // Embedded directly in VulkanRenderer::VideoSlot so headless tests exercise the
