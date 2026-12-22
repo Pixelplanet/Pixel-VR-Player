@@ -950,8 +950,8 @@ fi
 # Licence texts of everything that is in the player.
 for doc in LICENSE THIRD_PARTY_LICENSES.md third_party/licenses; do
     if [ -e "$srcdir/$doc" ]; then
-        mkdir -p "$(dirname "$INSTALL_DIR/$doc")"
-        cp -R "$srcdir/$doc" "$(dirname "$INSTALL_DIR/$doc")/"
+        doc_dir=$(dirname "$INSTALL_DIR/$doc")
+        { mkdir -p "$doc_dir" && cp -R "$srcdir/$doc" "$doc_dir/"; } || warn "could not copy $doc"
     fi
 done
 # Scripts are replaced via a new file + rename, never overwritten in place: an update runs
