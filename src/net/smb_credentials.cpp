@@ -161,8 +161,9 @@ static bool sameEntry(const SmbShare& a, const SmbShare& b) {
 static constexpr const char* kVaultListMagic = "PVRSHARES1\n";
 
 SmbCredentialsManager& SmbCredentialsManager::instance() {
-    static SmbCredentialsManager sInstance;
-    return sInstance;
+    // Never destroyed: a detached worker that comes back from a slow share may still ask during exit.
+    static SmbCredentialsManager* sInstance = new SmbCredentialsManager;
+    return *sInstance;
 }
 
 SmbCredentialsManager::SmbCredentialsManager() {
@@ -647,16 +648,20 @@ struct PrivateScopes {
     std::mutex mu;
     std::vector<VaultScope> list;
     std::atomic<bool> any{false};
+    std::atomic<uint64_t> revision{1};  // counts the changes of `list`
 };
 PrivateScopes& privateScopes() {
-    static PrivateScopes p;
-    return p;
+    static PrivateScopes* p = new PrivateScopes;  // (never destroyed, as the manager)
+    return *p;
 }
 
 void addPrivateScope(const VaultScope& v) {
     PrivateScopes& p = privateScopes();
     std::lock_guard<std::mutex> g(p.mu);
-    if (std::find(p.list.begin(), p.list.end(), v) == p.list.end()) p.list.push_back(v);
+    if (std::find(p.list.begin(), p.list.end(), v) == p.list.end()) {
+        p.list.push_back(v);
+        ++p.revision;
+    }
     p.any = !p.list.empty();
 }
 
@@ -665,6 +670,7 @@ void dropPrivateScope(const VaultScope& v) {
     std::lock_guard<std::mutex> g(p.mu);
     p.list.erase(std::remove(p.list.begin(), p.list.end(), v), p.list.end());
     p.any = !p.list.empty();
+    ++p.revision;
 }
 
 // The private scopes as they are, and put back (a change of shares that could not be saved).
@@ -679,6 +685,7 @@ void restorePrivateScopes(std::vector<VaultScope> list) {
     std::lock_guard<std::mutex> g(p.mu);
     p.list = std::move(list);
     p.any = !p.list.empty();
+    ++p.revision;
 }
 
 }  // namespace
@@ -691,6 +698,16 @@ bool SmbCredentialsManager::isVaultShareUri(const std::string& uri) {
     std::lock_guard<std::mutex> g(p.mu);
     return std::any_of(p.list.begin(), p.list.end(), [&](const VaultScope& v) { return addressIn(a, v); });
 }
+
+std::function<bool(const std::string&)> SmbCredentialsManager::vaultShareTest() {
+    return [list = privateScopesNow()](const std::string& uri) {
+        Address a;
+        if (list.empty() || uri.find("://") == std::string::npos || !parseAddress(uri, a)) return false;
+        return std::any_of(list.begin(), list.end(), [&](const VaultScope& v) { return addressIn(a, v); });
+    };
+}
+
+uint64_t SmbCredentialsManager::vaultSharesRevision() { return privateScopes().revision.load(); }
 
 std::string SmbCredentialsManager::redactForLog(std::string_view text) {
     std::string s(text);

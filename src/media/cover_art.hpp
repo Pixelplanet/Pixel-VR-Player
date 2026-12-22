@@ -38,6 +38,11 @@ struct AudioTags {
 void readAudioTags(AVFormatContext* fmt, AudioTags& out);
 // Opens `path` just for its tags; false if it can't be read.
 bool probeAudioTags(const std::string& path, AudioTags& out);
+// The same for the library index, which remembers the answer: says why there are none. Only a file that
+// was read and holds no sound is NoAudio; a disk that fails, or no memory or file handles left, is
+// ReadError (nothing is known about the file then).
+enum class AudioProbe { Ok, NoAudio, ReadError };
+AudioProbe probeAudioFile(const std::string& path, AudioTags& out);
 // Opens a remote share URI (`smb://`, `sftp://`, `dav://`, `davs://`) with small reads just for its tags.
 // Serialized across callers; aborts early when `cancelled()` returns true (setting `*interrupted = true`).
 bool probeRemoteAudioTags(const std::string& uri, AudioTags& out,

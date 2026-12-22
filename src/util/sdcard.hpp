@@ -42,25 +42,32 @@ struct Mounts {
     std::vector<std::pair<std::string, std::string>> list;  // device, mount point
 };
 
-// fresh = read /proc/mounts now (a card pulled within the last two seconds).
+// fresh = read /proc/mounts now (a card pulled within the last two seconds). Read outside the lock: the
+// frame thread asks too, and must not wait for a background thread that reads the file.
 inline Mounts mounts(bool fresh = false) {
     static std::mutex mu;
-    static Mounts cached;
+    static Mounts& cached = *new Mounts;  // (never destroyed: a detached worker may ask during exit)
     static std::chrono::steady_clock::time_point at{};
-    std::lock_guard<std::mutex> lk(mu);
     const auto now = std::chrono::steady_clock::now();
-    if (!fresh && at != std::chrono::steady_clock::time_point{} && now - at < std::chrono::seconds(2)) return cached;
-    at = now;
-    cached.list.clear();
+    if (!fresh) {
+        std::lock_guard<std::mutex> lk(mu);
+        if (at != std::chrono::steady_clock::time_point{} && now - at < std::chrono::seconds(2)) return cached;
+    }
+    Mounts read;
     std::ifstream in("/proc/mounts");
     std::string line;
     while (std::getline(in, line)) {
         std::istringstream ls(line);
         std::string dev, dir;
         ls >> dev >> dir;
-        if (!dir.empty()) cached.list.emplace_back(dev, unescapeMount(dir));
+        if (!dir.empty()) read.list.emplace_back(dev, unescapeMount(dir));
     }
-    return cached;
+    std::lock_guard<std::mutex> lk(mu);
+    if (now >= at) {  // (not over a newer one)
+        at = now;
+        cached = read;
+    }
+    return read;
 }
 
 inline bool under(const std::string& path, const std::string& dir) {
@@ -78,12 +85,15 @@ inline std::string sdCardMount() {
 }
 
 // The mount point holding `path` (longest match; "/" if nothing else).
-inline std::string mountPointOf(const std::string& path, bool fresh = false) {
+inline std::string mountPointIn(const sdcard_detail::Mounts& mounts, const std::string& path) {
     std::string best = "/";
-    for (const auto& m : sdcard_detail::mounts(fresh).list) {
+    for (const auto& m : mounts.list) {
         if (m.second.size() > best.size() && sdcard_detail::under(path, m.second)) best = m.second;
     }
     return best;
+}
+inline std::string mountPointOf(const std::string& path, bool fresh = false) {
+    return mountPointIn(sdcard_detail::mounts(fresh), path);
 }
 
 // `path` is on a removable drive (under /run/media) that is no longer mounted: an SD card or USB drive

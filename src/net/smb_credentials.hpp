@@ -1,10 +1,12 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
+#include <functional>
 #include <mutex>
 
 namespace pixelvr {
@@ -147,6 +149,10 @@ public:
     // there opens the whole server). Holds for the vault shares known since the player started,
     // also after locking. Thread-safe, no file access, cheap for local paths.
     static bool isVaultShareUri(const std::string& uri);
+    // The same check with the vault shares known now, without a lock per call: for a worker that asks
+    // about many addresses. It is out of date once vaultSharesRevision() has changed.
+    static std::function<bool(const std::string& uri)> vaultShareTest();
+    static uint64_t vaultSharesRevision();
     // `text` with every address in a vault share replaced by "(private)" (to the closing quote when
     // the address is quoted, else to the end of the text). Used as the log filter.
     static std::string redactForLog(std::string_view text);

@@ -120,10 +120,15 @@ std::string VaultManager::internalVaultDir() const {
 }
 
 std::string VaultManager::vaultDir() const {
-    std::lock_guard<std::mutex> l(dirMu_);
-    if (location_ == Location::Internal) return internalDir_;
+    std::string card;
+    {
+        std::lock_guard<std::mutex> l(dirMu_);
+        if (location_ == Location::Internal) return internalDir_;
+        card = cardDir_;
+    }
+    // (The mount list may have to be read: not under the lock, the frame thread takes it too.)
     const std::string now = cardVaultDirFor(sdCardMount());
-    return now.empty() ? cardDir_ : now;
+    return now.empty() ? card : now;
 }
 
 std::string VaultManager::thumbsDir() const {

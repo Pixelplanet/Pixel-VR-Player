@@ -173,6 +173,41 @@ bool probeAudioTags(const std::string& path, AudioTags& out) {
     return true;
 }
 
+AudioProbe probeAudioFile(const std::string& path, AudioTags& out) {
+    auto trouble = [](int rc) {  // the system's errors, not the demuxer's (which also uses EINVAL)
+        for (const int e : {EIO, ENXIO, ENODEV, ENOMEM, EMFILE, ENFILE, EACCES, EPERM, ENOENT, ENOTDIR, ESTALE, ETIMEDOUT,
+                            EREMOTEIO, EINTR, EAGAIN, ENOTCONN, EHOSTDOWN, EHOSTUNREACH, ECONNRESET, ECONNABORTED, ESHUTDOWN,
+                            EUCLEAN, ENOMEDIUM, ELOOP}) {
+            if (rc == AVERROR(e)) return true;
+        }
+        return false;
+    };
+    // Opened here, so that a read error is seen whatever the demuxer makes of it.
+    AVIOContext* io = nullptr;
+    if (const int rc = avio_open(&io, path.c_str(), AVIO_FLAG_READ); rc < 0) {
+        return trouble(rc) ? AudioProbe::ReadError : AudioProbe::NoAudio;
+    }
+    AVFormatContext* fmt = avformat_alloc_context();
+    if (fmt == nullptr) {
+        avio_closep(&io);
+        return AudioProbe::ReadError;
+    }
+    fmt->pb = io;
+    fmt->flags |= AVFMT_FLAG_CUSTOM_IO;
+    const int rc = avformat_open_input(&fmt, path.c_str(), nullptr, nullptr);  // (frees fmt when it fails)
+    bool audio = false;
+    if (rc >= 0) {
+        auto haveAudio = [&] { return av_find_best_stream(fmt, AVMEDIA_TYPE_AUDIO, -1, -1, nullptr, 0) >= 0; };
+        if (fmt->duration <= 0 || !haveAudio()) avformat_find_stream_info(fmt, nullptr);
+        audio = haveAudio();
+        if (audio) readAudioTags(fmt, out);
+        avformat_close_input(&fmt);
+    }
+    const bool failed = trouble(rc) || trouble(io->error);
+    avio_closep(&io);
+    return failed ? AudioProbe::ReadError : audio ? AudioProbe::Ok : AudioProbe::NoAudio;
+}
+
 namespace {
 std::mutex gRemoteTagProbeMutex;
 
