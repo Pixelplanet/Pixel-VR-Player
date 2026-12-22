@@ -82,6 +82,16 @@ public:
     // The same for an album of the library index: `cover` / `coverIsTrack` as in MusicAlbum, `key` from
     // albumCoverKey. Asks nothing for a private path (the index has none; checked here once more).
     void requestAlbum(const std::string& key, const std::string& cover, bool coverIsTrack, int priority = 0);
+    // One picture made of four covers (a playlist's card): top left, top right, bottom left, bottom right. A
+    // quarter whose cover cannot be read stays dark. Nothing is asked when one of them is private.
+    struct Part {
+        std::string cover;
+        bool coverIsTrack = false;
+        bool operator==(const Part&) const = default;
+    };
+    void requestMosaic(const std::string& key, const std::vector<Part>& parts, int priority = 0);
+    // The key of such a picture, of its parts' keys (albumCoverKey). Pure.
+    static std::string mosaicKey(const std::vector<std::string>& keys);
     // Cover file and its stamp: another picture (or an edited one) is another key. Empty: no cover. Pure.
     static std::string albumCoverKey(const std::string& cover, uint64_t stamp);
     // The thumbnail (kSize x kSize RGBA) once made. False while pending, or when the track has no cover.

@@ -129,6 +129,7 @@ struct MusicRowCovers::Shared {
     struct Entry {
         std::string path;
         int source = -1;            // the Source to read (-1: by the key, a queue row's)
+        std::vector<Part> parts;    // requestMosaic: these instead of `path`
         bool diskTried = false;
         int state = 0;              // 0 pending, 1 ready, 2 none, 3 share folder without a cover file
         std::vector<uint8_t> rgba;  // kSize x kSize when ready
@@ -148,7 +149,7 @@ struct MusicRowCovers::Shared {
     bool wipeDisk = false;  // clearAll(): the worker removes the files
     bool quit = false;
 
-    void ask(const std::string& key, const std::string& path, int priority, int source);
+    void ask(const std::string& key, const std::string& path, int priority, int source, const std::vector<Part>& parts = {});
     void pruneLocked();
     static void run(const std::shared_ptr<Shared>& self);
 };
@@ -205,7 +206,22 @@ void MusicRowCovers::request(const std::string& key, const std::string& path, in
     shared_->ask(key, path, priority, -1);
 }
 
-void MusicRowCovers::Shared::ask(const std::string& key, const std::string& path, int priority, int source) {
+std::string MusicRowCovers::mosaicKey(const std::vector<std::string>& keys) {
+    std::string out = "mosaic";
+    for (const std::string& k : keys) out += "\n" + k;
+    return out;
+}
+
+void MusicRowCovers::requestMosaic(const std::string& key, const std::vector<Part>& parts, int priority) {
+    if (key.empty() || parts.empty() || parts.size() > 4) return;
+    for (const Part& p : parts) {
+        if (musicRowCoverKey(p.cover).empty()) return;
+    }
+    shared_->ask(key, parts.front().cover, priority, -1, parts);
+}
+
+void MusicRowCovers::Shared::ask(const std::string& key, const std::string& path, int priority, int source,
+                                 const std::vector<Part>& parts) {
     Shared& s = *this;
     std::lock_guard<std::mutex> lk(s.mutex);
     Shared::Entry& e = s.entries[key];
@@ -214,6 +230,7 @@ void MusicRowCovers::Shared::ask(const std::string& key, const std::string& path
     if (e.path.empty()) {
         e.path = path;
         e.source = source;
+        e.parts = parts;
     }
     const auto now = std::chrono::steady_clock::now();
     // Every view asks each frame: the most urgent of the recent asks counts (a row on view in one view and
@@ -388,10 +405,12 @@ void MusicRowCovers::Shared::run(const std::shared_ptr<Shared>& self) {
             s.cv.wait_until(lk, nextWake);
             continue;
         }
+        // (One picture, or the four of a mosaic: read one after the other, each by the rules for its address.)
+        std::vector<Part> parts = pick->parts;
+        const bool mosaic = !parts.empty();
         const std::string path = pick->path;
         const uint64_t gen = s.clearGen;
         const bool remote = isRemotePath(path);
-        const bool smb = path.rfind("smb://", 0) == 0;
         const Source source = pick->source >= 0 ? static_cast<Source>(pick->source) : !remote ? Source::Any : (key == path ? Source::Embedded : Source::FolderFile);
         const Loader loader = s.loader;
         const WaitRule wait = s.wait;
@@ -411,7 +430,8 @@ void MusicRowCovers::Shared::run(const std::shared_ptr<Shared>& self) {
         }
         // A share busy with playback: put back for a moment, never waited on here (the other requests, local
         // covers among them, are served meanwhile).
-        if (remote && wait && wait(path)) {
+        if (!mosaic) parts.push_back({path, false});
+        if (wait && std::any_of(parts.begin(), parts.end(), [&](const Part& p) { return isRemotePath(p.cover) && wait(p.cover); })) {
             s.entries[key].retryAfter = now + std::chrono::milliseconds(1500);
             continue;
         }
@@ -423,24 +443,57 @@ void MusicRowCovers::Shared::run(const std::shared_ptr<Shared>& self) {
             return s.quit || s.clearGen != gen || it == s.entries.end() ||
                    std::chrono::steady_clock::now() - it->second.asked > kFresh;
         };
-        bool gaveUp = remote && SmbCredentialsManager::instance().loginBlocked(path);
-        std::vector<uint8_t> rgba, thumb;
-        int w = 0, h = 0;
+        bool gaveUp = false;
+        std::vector<uint8_t> thumb;
         bool ok = false, interrupted = false;
-        if (!gaveUp) {
+        const int edge = mosaic ? size / 2 : size;
+        if (mosaic) {
+            // (A quarter without a picture: the panels' dark.)
+            thumb.resize(static_cast<std::size_t>(size) * size * 4);
+            for (std::size_t i = 0; i < thumb.size(); i += 4) {
+                thumb[i] = 26;
+                thumb[i + 1] = 30;
+                thumb[i + 2] = 38;
+                thumb[i + 3] = 255;
+            }
+        }
+        for (std::size_t n = 0; n < parts.size() && !gaveUp && !interrupted; ++n) {
+            const std::string& file = parts[n].cover;
+            const bool onShare = isRemotePath(file);
+            const bool smb = file.rfind("smb://", 0) == 0;
+            gaveUp = onShare && SmbCredentialsManager::instance().loginBlocked(file);
+            if (gaveUp) break;
             // Asked from inside the lookup's own reads: never the wait rule there (those reads count as
             // network activity themselves, so the lookup would cancel itself forever). Only an SMB stream
             // opening meanwhile (playback needs the SMB lock) cuts it short.
             auto cancelled = [&]() { return stale() || (smb && netplay::openStreams() > 0); };
             // Between the steps: the full wait rule.
-            auto mayUseNetwork = [&]() { return !stale() && !(remote && wait && wait(path)); };
-            ok = loader && loader(path, source, rgba, w, h, cancelled, mayUseNetwork, &interrupted) && w > 0 &&
-                 h > 0 && rgba.size() >= static_cast<std::size_t>(w) * h * 4;
-            if (ok) squareCoverThumb(rgba.data(), w, h, size, s.opt.radius, thumb);
-            if (ok && !diskDir.empty()) {
-                if (++written % 64 == 0) pruneCoverFiles(diskDir, s.opt.maxDiskFiles);
-                writeCoverFile(coverFile(diskDir, key), thumb);
+            auto mayUseNetwork = [&]() { return !stale() && !(onShare && wait && wait(file)); };
+            std::vector<uint8_t> rgba;
+            int w = 0, h = 0;
+            const Source from = mosaic ? (parts[n].coverIsTrack ? Source::Embedded : Source::Picture) : source;
+            if (!(loader && loader(file, from, rgba, w, h, cancelled, mayUseNetwork, &interrupted) && w > 0 && h > 0 &&
+                  rgba.size() >= static_cast<std::size_t>(w) * h * 4)) {
+                continue;
             }
+            ok = true;
+            if (!mosaic) {
+                squareCoverThumb(rgba.data(), w, h, size, s.opt.radius, thumb);
+                continue;
+            }
+            std::vector<uint8_t> quarter;
+            squareCoverThumb(rgba.data(), w, h, edge, 0.0f, quarter);
+            const std::size_t x0 = n % 2 ? static_cast<std::size_t>(size - edge) : 0;
+            const std::size_t y0 = n / 2 ? static_cast<std::size_t>(size - edge) : 0;
+            for (std::size_t y = 0; y < static_cast<std::size_t>(edge); ++y) {
+                std::memcpy(&thumb[((y0 + y) * static_cast<std::size_t>(size) + x0) * 4], &quarter[y * static_cast<std::size_t>(edge) * 4],
+                            static_cast<std::size_t>(edge) * 4);
+            }
+        }
+        if (gaveUp || interrupted) ok = false;  // (a mosaic is kept complete or not at all)
+        if (ok && !diskDir.empty()) {
+            if (++written % 64 == 0) pruneCoverFiles(diskDir, s.opt.maxDiskFiles);
+            writeCoverFile(coverFile(diskDir, key), thumb);
         }
 
         lk.lock();
