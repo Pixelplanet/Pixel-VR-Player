@@ -10,7 +10,9 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
+#include <initializer_list>
 #include <memory>
 #include <mutex>
 
@@ -128,6 +130,37 @@ void readAudioTags(AVFormatContext* fmt, AudioTags& out) {
             }
         }
     }
+    // Library fields. "3/12" (number of total) reads as 3.
+    auto number = [](const std::string& s) {
+        const long v = std::strtol(s.c_str(), nullptr, 10);
+        return v > 0 && v < 100000 ? static_cast<int>(v) : 0;
+    };
+    auto firstOf = [&](std::initializer_list<const char*> keys) {
+        for (const char* key : keys) {
+            std::string v = tag(key);
+            if (!v.empty()) return v;
+        }
+        return std::string();
+    };
+    out.albumArtist = firstOf({"album_artist", "album artist", "albumartist"});
+    out.track = number(firstOf({"track", "tracknumber"}));
+    out.disc = number(firstOf({"disc", "discnumber"}));
+    out.compilation = number(tag("compilation")) != 0;
+    // The first four-digit year in the date ("2004", "2004-05-01", "01.05.2004").
+    const std::string date = firstOf({"date", "year"});
+    out.year = 0;
+    for (size_t i = 0; i < date.size() && out.year == 0;) {
+        size_t e = i;
+        while (e < date.size() && date[e] >= '0' && date[e] <= '9') ++e;
+        if ((e - i == 4 || e - i == 8) && date[i] != '0') out.year = number(date.substr(i, 4));  // (or 20040501)
+        i = e + 1;
+    }
+    out.embeddedCover = false;
+    for (unsigned i = 0; i < fmt->nb_streams; ++i) {
+        if (isAttachedPicture(fmt, static_cast<int>(i)) && fmt->streams[i]->attached_pic.size > 0) {
+            out.embeddedCover = true;
+        }
+    }
 }
 
 bool probeAudioTags(const std::string& path, AudioTags& out) {
@@ -138,6 +171,41 @@ bool probeAudioTags(const std::string& path, AudioTags& out) {
     readAudioTags(fmt, out);
     avformat_close_input(&fmt);
     return true;
+}
+
+AudioProbe probeAudioFile(const std::string& path, AudioTags& out) {
+    auto trouble = [](int rc) {  // the system's errors, not the demuxer's (which also uses EINVAL)
+        for (const int e : {EIO, ENXIO, ENODEV, ENOMEM, EMFILE, ENFILE, EACCES, EPERM, ENOENT, ENOTDIR, ESTALE, ETIMEDOUT,
+                            EREMOTEIO, EINTR, EAGAIN, ENOTCONN, EHOSTDOWN, EHOSTUNREACH, ECONNRESET, ECONNABORTED, ESHUTDOWN,
+                            EUCLEAN, ENOMEDIUM, ELOOP}) {
+            if (rc == AVERROR(e)) return true;
+        }
+        return false;
+    };
+    // Opened here, so that a read error is seen whatever the demuxer makes of it.
+    AVIOContext* io = nullptr;
+    if (const int rc = avio_open(&io, path.c_str(), AVIO_FLAG_READ); rc < 0) {
+        return trouble(rc) ? AudioProbe::ReadError : AudioProbe::NoAudio;
+    }
+    AVFormatContext* fmt = avformat_alloc_context();
+    if (fmt == nullptr) {
+        avio_closep(&io);
+        return AudioProbe::ReadError;
+    }
+    fmt->pb = io;
+    fmt->flags |= AVFMT_FLAG_CUSTOM_IO;
+    const int rc = avformat_open_input(&fmt, path.c_str(), nullptr, nullptr);  // (frees fmt when it fails)
+    bool audio = false;
+    if (rc >= 0) {
+        auto haveAudio = [&] { return av_find_best_stream(fmt, AVMEDIA_TYPE_AUDIO, -1, -1, nullptr, 0) >= 0; };
+        if (fmt->duration <= 0 || !haveAudio()) avformat_find_stream_info(fmt, nullptr);
+        audio = haveAudio();
+        if (audio) readAudioTags(fmt, out);
+        avformat_close_input(&fmt);
+    }
+    const bool failed = trouble(rc) || trouble(io->error);
+    avio_closep(&io);
+    return failed ? AudioProbe::ReadError : audio ? AudioProbe::Ok : AudioProbe::NoAudio;
 }
 
 namespace {

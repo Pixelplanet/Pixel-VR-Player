@@ -51,6 +51,8 @@ void set_private_roots(const std::vector<std::string>& roots);
 void add_private_root(const std::string& root);
 // True when `path` lies in (or is) one of those folders.
 bool is_private_path(std::string_view path);
+// Those folders as they are now: for a worker that compares many paths without taking the lock each time.
+std::vector<std::string> private_roots();
 
 // printf-style convenience. Kept out of the header hot path via a single vararg
 // sink in the .cpp.

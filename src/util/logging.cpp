@@ -309,6 +309,11 @@ void add_private_root(const std::string& root) {
     store_roots(std::move(list));
 }
 
+std::vector<std::string> private_roots() {
+    const auto roots = roots_snapshot();
+    return roots ? *roots : std::vector<std::string>();
+}
+
 bool is_private_path(std::string_view path) {
     const auto roots = roots_snapshot();
     if (!roots) return false;
