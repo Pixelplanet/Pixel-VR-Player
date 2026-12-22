@@ -715,6 +715,13 @@ void pictures3d(Rig& rig, const std::string& dir, const Still* given) {
         std::printf("      eyes against the CPU warp: %.2f / %.2f (swapped %.2f / %.2f), against each other %.2f\n", ll, rr, lr, rl,
                     meanDiff(left, right));
         check(ll < 0.5 * lr && rr < 0.5 * rl, n + "each eye gets its own view");
+        r.setSwapEyes(true);  // (for files with swapped views: not for these)
+        settle(1);
+        rig.readBack();
+        check(meanDiff(eyeImage(rig, *layerFor(rig, XR_EYE_VISIBILITY_LEFT), w, h), left) < 0.3 &&
+                  meanDiff(eyeImage(rig, *layerFor(rig, XR_EYE_VISIBILITY_RIGHT), w, h), right) < 0.3,
+              n + "Swap Left/Right Eye leaves it alone");
+        r.setSwapEyes(false);
         writePicture(dir + "/" + k.name + "_flat.ppm", flat, w, h);
         writePicture(dir + "/" + k.name + "_left.ppm", left, w, h);
         writePicture(dir + "/" + k.name + "_right.ppm", right, w, h);
@@ -737,6 +744,13 @@ void pictures3d(Rig& rig, const std::string& dir, const Still* given) {
         r.waitIdle();
         const Image a = readImage(*chainOf(rig.eyes[0].handle), 0), b = readImage(*chainOf(rig.eyes[1].handle), 0);
         check(rig.layers.empty() && meanDiff(a.px, b.px) > 1e-4, n + "no layers: 3D in the eye buffers");
+        r.setSwapEyes(true);
+        settle(3);
+        r.waitIdle();
+        const Image sa = readImage(*chainOf(rig.eyes[0].handle), 0), sb = readImage(*chainOf(rig.eyes[1].handle), 0);
+        check(meanDiff(sa.px, a.px) < 0.1 * meanDiff(a.px, b.px) && meanDiff(sb.px, b.px) < 0.1 * meanDiff(a.px, b.px),
+              n + "... not swapped there either");
+        r.setSwapEyes(false);
         r.setUiLayerEnabled(true);
         r.setPictureDepthConfig(0, false, p);
         settle(12);
@@ -774,6 +788,16 @@ void pictures3d(Rig& rig, const std::string& dir, const Still* given) {
     const CompositionLayer* cl = layerFor(rig, XR_EYE_VISIBILITY_LEFT);
     const CompositionLayer* cr = layerFor(rig, XR_EYE_VISIBILITY_RIGHT);
     check(cl && cr && meanDiff(eyeImage(rig, *cl, 640, 360), eyeImage(rig, *cr, 640, 360)) > 1.0, "a clip in 3D on a picture screen");
+    if (cl && cr) {
+        const auto clipL = eyeImage(rig, *cl, 640, 360), clipR = eyeImage(rig, *cr, 640, 360);
+        r.setSwapEyes(true);
+        settle(1);
+        rig.readBack();
+        check(meanDiff(eyeImage(rig, *layerFor(rig, XR_EYE_VISIBILITY_LEFT), 640, 360), clipL) < 0.3 &&
+                  meanDiff(eyeImage(rig, *layerFor(rig, XR_EYE_VISIBILITY_RIGHT), 640, 360), clipR) < 0.3,
+              "Swap Left/Right Eye leaves a converted clip alone");
+        r.setSwapEyes(false);
+    }
     r.clearVideoDepth(0);
     r.clearVideo(0);
     show(wide);

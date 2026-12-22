@@ -341,6 +341,11 @@ bool App::depth3dHeldBySlideshow(int slot) const {
     return sc.open && sc.picture && sc.picDepthClipShown && depth3dModelUsable();
 }
 
+bool App::depth3dClipFrameHeld(int slot) const {
+    return depth3dHeldBySlideshow(slot) && screens_[slot].picDepth == Depth3DSlide::Clip &&
+           !depth3dEligibleForScreen(slot);
+}
+
 Depth3DSlide App::depth3dDockMode(int slot) const {
     if (slot < 0 || slot >= VulkanRenderer::kMaxVideoSlots) return Depth3DSlide::None;
     const ScreenState& sc = screens_[slot];
@@ -380,16 +385,10 @@ void App::depth3dNoteSeek(int slot, const MediaEngine& engine) {
     sc.depth3dWasSeekPending = seekNow;
 }
 
-// The owner's part of a frame before its new picture is shown: a finished map goes up, and for zero-copy
-// video the next small copy is asked for.
-void App::depth3dFeedEngine(int slot, MediaEngine& engine, const Depth3DParams& params,
-                            std::chrono::steady_clock::time_point now) {
-    ScreenState& sc = screens_[slot];
+// A finished map goes up.
+void App::depth3dTakeMap(int slot, float smoothing) {
     ensureDepth3DWorker();
-    // Paused (incl. frame stepping): each new picture gets its own full depth map instead of
-    // a blend with the previous frame's, which would never settle without further frames.
-    // (A live scrub's previews too: each is a different scene, every second or more apart.)
-    depth3dWorker_->setTemporalSmoothing(engine.paused() || engine.scrubbing() ? 0.0f : params.smoothing);
+    depth3dWorker_->setTemporalSmoothing(smoothing);
     DepthMap dmap;
     if (depth3dWorker_->take(dmap)) {
         double uploadMs = 0.0;
@@ -399,6 +398,17 @@ void App::depth3dFeedEngine(int slot, MediaEngine& engine, const Depth3DParams& 
             depth3dPerfUploadMs_ += uploadMs;
         }
     }
+}
+
+// The owner's part of a frame before its new picture is shown: a finished map goes up, and for zero-copy
+// video the next small copy is asked for.
+void App::depth3dFeedEngine(int slot, MediaEngine& engine, const Depth3DParams& params,
+                            std::chrono::steady_clock::time_point now) {
+    ScreenState& sc = screens_[slot];
+    // Paused (incl. frame stepping): each new picture gets its own full depth map instead of
+    // a blend with the previous frame's, which would never settle without further frames.
+    // (A live scrub's previews too: each is a different scene, every second or more apart.)
+    depth3dTakeMap(slot, engine.paused() || engine.scrubbing() ? 0.0f : params.smoothing);
     if (engine.drmActive()) {
         uint64_t grabSerial = 0;
         if (depth3dWorker_->canAccept() && renderer_.takeDepthGrab(slot, sc.depth3dGrabRgba, grabSerial)) {
@@ -414,30 +424,49 @@ void App::depth3dFeedEngine(int slot, MediaEngine& engine, const Depth3DParams& 
     }
 }
 
-// Software frames: hands sc.frame's pixels (already on the GPU) to the worker when it is free.
-void App::depth3dSubmitFrame(int slot, std::chrono::steady_clock::time_point now) {
+// The software frame on show, unless the worker had it already (since the last resetDepth3DInput). Its pixels
+// (already on the GPU) move out of sc.frame and are kept, so that the same frame can be sent again.
+std::shared_ptr<const Nv12Frame> App::depth3dNextInput(int slot) {
     ScreenState& sc = screens_[slot];
     VideoFrame& f = sc.frame;
-    if (!depth3dWorker_ || !depth3dWorker_->canAccept() || f.width < 2 || f.height < 2 || (f.width & 1) != 0 ||
-        (f.height & 1) != 0 || f.y.empty() || f.serial == sc.depth3dLastSubmittedSerial) {
-        return;
+    if (f.width < 2 || f.height < 2 || (f.width & 1) != 0 || (f.height & 1) != 0 ||
+        f.serial == sc.depth3dLastSubmittedSerial) {
+        return nullptr;
     }
+    if (!f.y.empty()) {
+        auto input = std::make_shared<Nv12Frame>();
+        input->width = f.width;
+        input->height = f.height;
+        input->y = std::move(f.y);
+        input->uv = std::move(f.uv);
+        f.y.clear();  // (a moved-from buffer)
+        f.uv.clear();
+        input->colorspace = f.colorspace;
+        input->fullRange = f.fullRange;
+        input->pts = f.pts;
+        input->serial = f.serial;
+        sc.depth3dHeldFrame = std::move(input);
+    }
+    return sc.depth3dHeldFrame && sc.depth3dHeldFrame->serial == f.serial ? sc.depth3dHeldFrame : nullptr;
+}
+
+void App::depth3dDropHeldFrame(int slot) {
+    ScreenState& sc = screens_[slot];
+    if (!sc.depth3dHeldFrame) return;
+    const bool video = sc.open && !sc.web && (!sc.picture || sc.picDepth == Depth3DSlide::Clip);
+    if (!video || sc.depth3dHeldFrame->serial != sc.frame.serial) sc.depth3dHeldFrame.reset();
+}
+
+// Software frames: hands the frame on show to the worker when it is free.
+void App::depth3dSubmitFrame(int slot, std::chrono::steady_clock::time_point now) {
+    ScreenState& sc = screens_[slot];
+    if (!depth3dWorker_ || !depth3dWorker_->canAccept()) return;
     const bool paceOk = sc.depth3dLastSubmitAt.time_since_epoch().count() == 0 ||
                         (now - sc.depth3dLastSubmitAt) >= std::chrono::milliseconds(45);
     if (!paceOk) return;
-    Nv12Frame input;
-    input.width = f.width;
-    input.height = f.height;
-    input.y = std::move(f.y);
-    input.uv = std::move(f.uv);
-    f.y.clear();  // (a moved-from buffer: nothing to send twice)
-    f.uv.clear();
-    input.colorspace = f.colorspace;
-    input.fullRange = f.fullRange;
-    input.pts = f.pts;
-    input.serial = f.serial;
-    if (depth3dWorker_->submitNv12(std::move(input))) {
-        sc.depth3dLastSubmittedSerial = f.serial;
+    const std::shared_ptr<const Nv12Frame> input = depth3dNextInput(slot);
+    if (input && depth3dWorker_->submitNv12(input)) {
+        sc.depth3dLastSubmittedSerial = input->serial;
         sc.depth3dLastSubmitAt = now;
     }
 }
@@ -464,7 +493,7 @@ void App::releaseIneligibleDepth3DOwner() {
 bool App::updateDepth3DScreen(int slot, float dt, const Depth3DParams& params) {
     const bool eligible = depth3dEligibleForScreen(slot);
     const bool enabled = depth3dEffectiveEnabled() && depth3dOwnership_.activeScreen == slot;
-    if (eligible || depth3dReopeningScreen(slot)) {
+    if (eligible || depth3dReopeningScreen(slot) || depth3dClipFrameHeld(slot)) {
         renderer_.setVideoDepthConfig(slot, enabled, params);
         renderer_.advanceVideoDepth(slot, dt);
     } else {
@@ -487,7 +516,8 @@ void App::toggleDepth3DPictures() {
 }
 
 void App::toggleDepth3D() {
-    if (!depth3dEligibleForScreen(selectedScreen_)) return;
+    // (Whenever the pill shows: also over a clip's last frame. The slideshow then holds the worker for its next clip.)
+    if (depth3dDockMode(selectedScreen_) != Depth3DSlide::Clip) return;
     const int oldOwner = depth3dOwnership_.activeScreen;
     const int newOwner = depth3dOwnership_.toggle(selectedScreen_, true);
     const bool next = newOwner >= 0;
@@ -515,7 +545,7 @@ void App::syncDepth3DPreference() {
         depth3dOwnership_.activeScreen = -1;
         return;
     }
-    if (depth3dOwnership_.onOpen(selectedScreen_, true, depth3dEligibleForScreen(selectedScreen_))) {
+    if (depth3dOwnership_.onOpen(selectedScreen_, true, depth3dDockMode(selectedScreen_) == Depth3DSlide::Clip)) {
         resetDepth3DInput(selectedScreen_);
     }
 }
@@ -966,6 +996,10 @@ void App::loadMedia(const std::string& path, int slot, bool fromQueue) {
     renderer_.releaseVideoFrame(slot, keepMusic);  // free the previous clip's dma-buf before reopening
     if (!sameFile && !keepMusic) renderer_.clearVideo(slot);
 #ifdef PIXELVR_ENABLE_DEPTH3D
+    if (!sameFile) {  // (a paused open must not make depth from the old file's last frame)
+        sc.frame = {};
+        sc.depth3dHeldFrame.reset();
+    }
     // Both new media and track reopens start a fresh decoder frame sequence.
     // A same-file reopen keeps the owner and its last displayed depth map.
     if (depth3dOwnership_.activeScreen == slot) resetDepth3DInput(slot);
@@ -5017,27 +5051,41 @@ void App::updateMusicView(int slot) {
     // drawn now), nothing is copied or uploaded for a moment (no per-frame retry storm).
     const auto coverNow = std::chrono::steady_clock::now();
     int coverUploads = 0;
-    auto coverRow = [&](const std::string& key, const std::string& path, int priority) {
-        if (key.empty() || renderer_.musicRowCoverReady(key)) return;
-        const bool mayUpload = coverNow >= musicRowCoverRefusedUntil_ && coverUploads < 2 &&
+    auto coverRow = [&](const std::string& key, const std::string& path, int priority, bool onView) {
+        if (key.empty()) return;
+        if (renderer_.musicRowCoverReady(key)) {
+            renderer_.keepMusicRowCover(key);
+            return;
+        }
+        auto& refusedUntil = onView ? musicRowCoverRefusedUntil_ : musicRowCoverAheadRefusedUntil_;
+        const bool mayUpload = coverNow >= refusedUntil && coverUploads < 2 &&
                                musicRowCovers_.state(key) == 1;
         std::vector<uint8_t> rgba;
         if (mayUpload && musicRowCovers_.get(key, rgba)) {
             ++coverUploads;
-            if (!renderer_.updateMusicRowCover(key, rgba.data(), MusicRowCovers::kSize, MusicRowCovers::kSize)) {
-                musicRowCoverRefusedUntil_ = coverNow + std::chrono::milliseconds(250);
+            if (!renderer_.updateMusicRowCover(key, rgba.data(), MusicRowCovers::kSize, MusicRowCovers::kSize, onView)) {
+                refusedUntil = coverNow + std::chrono::milliseconds(250);
             }
             return;
         }
         musicRowCovers_.request(key, path, priority);
     };
+    std::vector<int> rowsOnView;
+    if (v.tab == static_cast<int>(MusicPanelTab::Queue)) {
+        if (const MusicQueueLayout* ql = renderer_.musicQueueLayout(slot)) {
+            for (const MusicQueuePlaced& p : placeMusicQueue(*ql, qs)) {
+                if (musicQueueItemIsRow(p.kind)) rowsOnView.push_back(p.index);
+            }
+        }
+    }
     for (int i = v.first; i < std::min(count, v.first + kRowWindow); ++i) {
         const MusicQueue::Track t = q.track(i);
         VulkanRenderer::MusicView::Row row{musicTrackDisplayTitle(t.title, t.path), t.artist, formatClock(t.duration),
                                            i == current};
         row.coverKey = privateView ? std::string() : musicRowCovers_.keyFor(t.path);
         // The rows on view first, from the top (the row above the top item and the rest of the window after).
-        coverRow(row.coverKey, t.path, i >= firstRow ? 1 + (i - firstRow) : 1 + kRowWindow);
+        coverRow(row.coverKey, t.path, i >= firstRow ? 1 + (i - firstRow) : 1 + kRowWindow,
+                 std::find(rowsOnView.begin(), rowsOnView.end(), i) != rowsOnView.end());
         v.rows.push_back(std::move(row));
     }
     // R1 / R5: the timelines, Repeat, a network pause's message, the "Up next" card, the big cover.
@@ -5060,7 +5108,8 @@ void App::updateMusicView(int slot) {
             v.hasUpNext = true;
             v.upNext = {musicTrackDisplayTitle(t.title, t.path), t.artist, formatClock(t.duration), false};
             v.upNext.coverKey = privateView ? std::string() : musicRowCovers_.keyFor(t.path);
-            coverRow(v.upNext.coverKey, t.path, 0);  // (shown on Now Playing: as urgent as the top row)
+            coverRow(v.upNext.coverKey, t.path, 0,  // (shown on a screen's Now Playing: as urgent as the top row)
+                     slot != kBackgroundMusicSlot && v.tab == static_cast<int>(MusicPanelTab::Now));
         }
     }
     {
@@ -9640,6 +9689,7 @@ int App::run() {
                 ScreenState& sc = screens_[slot];
 #ifdef PIXELVR_ENABLE_DEPTH3D
                 const bool depth3dEligible = updateDepth3DScreen(slot, dt, depth3dParams);
+                depth3dDropHeldFrame(slot);
 #endif
 #ifdef PIXELVR_ENABLE_DEPTH3D
                 if (sc.open && sc.picture && sc.picClip && sc.picClipReady && !sc.clip.busy()) {
@@ -9651,6 +9701,10 @@ int App::run() {
                             if (!clip->drmActive()) depth3dSubmitFrame(slot, now);
                         }
                     }
+                } else if (depth3dOwnership_.activeScreen == slot && depth3dEffectiveEnabled() &&
+                           depth3dClipFrameHeld(slot)) {
+                    depth3dTakeMap(slot, 0.0f);  // the clip's last frame, held: 3D may be switched on over it
+                    depth3dSubmitFrame(slot, now);
                 }
 #endif
                 if (!sc.open || sc.web || sc.picture) continue;
@@ -9683,6 +9737,11 @@ int App::run() {
                     if (depth3dEligible) depth3dSubmitFrame(slot, now);
 #endif
                 }
+#ifdef PIXELVR_ENABLE_DEPTH3D
+                else if (depth3dEligible && sc.engine.paused()) {
+                    depth3dSubmitFrame(slot, now);  // (no new frame will come: 3D switched on over a paused video)
+                }
+#endif
             }
             frameFeedMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - feedT0).count();
             perfFeedMs_ += frameFeedMs;

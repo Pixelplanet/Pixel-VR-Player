@@ -1874,6 +1874,24 @@ inline MusicPanelTab musicScreenShownTab(const MusicViewLayout& ml, MusicPanelTa
     return ml.cls == MusicScreenClass::Tiny ? MusicPanelTab::Now : tab;
 }
 
+// The small covers a maximized music screen draws on the tab it shows: the queue rows in view on Queue, the
+// Up next card's on Now Playing, none on Lyrics.
+struct MusicScreenRowCovers {
+    std::vector<int> rows;  // queue rows
+    bool upNext = false;
+};
+inline MusicScreenRowCovers musicScreenRowCovers(const MusicViewLayout& ml, MusicPanelTab tab, const MusicQueueState& s,
+                                                 bool hasUpNext) {
+    MusicScreenRowCovers out;
+    const MusicPanelTab shown = musicScreenShownTab(ml, tab);
+    if (shown == MusicPanelTab::Now) out.upNext = hasUpNext && ml.scr.npUpNext;
+    if (shown != MusicPanelTab::Queue) return out;
+    for (const MusicQueuePlaced& p : placeMusicQueue(ml.scr.queue, s)) {
+        if (musicQueueItemIsRow(p.kind)) out.rows.push_back(p.index);
+    }
+    return out;
+}
+
 // What the laser at (mx, my) (model units) is on on a maximized music screen showing `tab`: the header's tabs
 // (kMusicHitPanelTabNow / kMusicHitTabQueue / kMusicHitTabLyrics; kMusicHitTabUnavailable for a segment that
 // cannot open) and its Minimize button (only when `canMinimize`); the tab's transport (kMusicHitPanelRepeat ..

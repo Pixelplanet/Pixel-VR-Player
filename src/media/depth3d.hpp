@@ -290,6 +290,12 @@ struct Depth3DSlotState {
     }
 };
 
+// Which half of a side-by-side (or top / bottom) image an eye sees. "Swap Left/Right Eye" is for files that hold
+// their views the wrong way round; views generated from a depth map are always in order.
+inline int depth3dEyeHalf(int eye, bool swapEyes, bool generated) {
+    return ((eye == 0) != (swapEyes && !generated)) ? 0 : 1;
+}
+
 // Pure screen ownership policy shared by the app and headless tests. A saved
 // enabled setting is a request; at most one eligible screen owns the worker.
 struct Depth3DScreenOwnership {
@@ -733,7 +739,8 @@ public:
     // Submit a pre-downscaled 512x288 tightly-packed RGBA8 frame (HW decode GPU readback).
     bool submitRgba512x288(std::vector<uint8_t> rgba, uint64_t serial);
     // Submit an NV12 frame (SW decode); downscaled directly to 512x288 on the worker.
-    bool submitNv12(Nv12Frame frame);
+    bool submitNv12(std::shared_ptr<const Nv12Frame> frame);
+    bool submitNv12(Nv12Frame frame) { return submitNv12(std::make_shared<const Nv12Frame>(std::move(frame))); }
     // Non-blocking take of the newest completed depth map.
     bool take(DepthMap& result);
     // Reset temporal smoothing & percentile range (e.g. on seek or clip change).
@@ -757,7 +764,7 @@ private:
     struct InputJob {
         enum class Kind { None, Rgba512, Nv12 } kind = Kind::None;
         std::vector<uint8_t> rgba;
-        Nv12Frame nv12;
+        std::shared_ptr<const Nv12Frame> nv12;  // shared with the App (a held frame may be sent again)
         uint64_t serial = 0;
         uint64_t resetEpoch = 0;
     };
