@@ -178,11 +178,12 @@ stepped picture again with the seek:
 | --- | --- | --- | --- |
 | 1080p H.264, B-frames, CPU copy | in place | 33.4 / 33.8 / 35.3 | 0 |
 | 1080p H.264, B-frames, CPU copy | seek (as before) | 142.8 / 185.5 / 242.2 | 1 |
+| 4K H.264, B-frames, CPU copy | in place | 34.2 / 34.4 / 42.6 | 0 |
 | 4K HEVC, closed GOP, zero-copy | in place | 33.5 / 33.7 / 39.0 | 0 |
 
-In all three the sound began within 0.03 ms of the shown picture and no picture was skipped. In
-the 1080p run every picture was compared by checksum; the zero-copy run by timestamp only. 4K
-H.264, 7200 and 8K clips and 10-bit / AV1 were not run with Play in place.
+In all four the sound began within 0.7 ms of the shown picture and no picture was skipped. In
+the CPU-copy runs every picture was compared by checksum; the zero-copy run by timestamp only.
+7200 and 8K clips and 10-bit / AV1 were not run with Play in place.
 
 ### Open-GOP HEVC keyframes (CRA): tried, off
 
@@ -195,6 +196,15 @@ the one at 4.0 s, ended in "driver decode error" on the first packet. The breake
 software and the kernel log stayed unchanged. (A probe from 3.0 s in the same file passes, but it
 jumps to the IDR at the start.) So it stays off and these steps run in software. Not tried: the
 end-of-sequence unit as a packet of its own, and rewriting the CRA as a BLA.
+
+### Known: H.264 files with one IDR, after a seek
+
+Not from frame steps, and older than them (the same on c7f4bb5): in an H.264 MP4 / MKV whose later
+keyframes are recovery points without IDR, a paused seek past the first GOP gives no picture on the
+hardware decoder, and the start guard's fresh session does not help. On the stand-in decoder the
+reason is that the session never gets the SPS / PPS: `h264_mp4toannexb` puts them before IDR pictures
+only, and a seek opens a new session. Iris shows the same symptom; that it is the same cause is likely
+but not checked. Not fixed yet. Seen with `h264_rp_1080.mkv` (x264 `open-gop=1`).
 
 ### When the decoder stops answering (2026-12-22)
 
