@@ -30,6 +30,7 @@ struct PlaylistInfo {
     bool linked = false;     // a file kept elsewhere (Add to Playlists)
     bool listed = true;      // false: not one of the user's playlists, only known from the history
     bool available = true;   // false: not found, not reachable or not readable now
+    bool hls = false;        // a stream, not a list of songs: it plays on a screen, as a video
     bool pending = false;    // on a share and not read yet
     int64_t modified = 0;    // Unix seconds, 0 = unknown (shares)
     // The songs the player would queue, in order (the rows of readMusicPlaylist).
@@ -63,6 +64,8 @@ public:
     void refresh(std::vector<std::string> alsoRead = {});
     // Something became private: the table is emptied at once and read anew.
     void reset(std::vector<std::string> alsoRead = {});
+    // Music was turned off: what still runs or waits for a share ends, nothing more is read until refresh().
+    void cancel();
     std::shared_ptr<const PlaylistTable> table() const;  // never null
 
     // Tests: true once nothing is left to do.

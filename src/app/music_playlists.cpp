@@ -64,7 +64,7 @@ const PlaylistInfo* PlaylistTable::find(uint64_t id) const {
 struct MusicPlaylists::Shared {
     struct Known {  // what was read before, by path
         long long size = -1, mtimeNs = 0;
-        bool ok = false;
+        bool ok = false, hls = false;
         std::vector<PlaylistSong> songs;
     };
     Options opt;
@@ -129,6 +129,13 @@ void MusicPlaylists::reset(std::vector<std::string> alsoRead) {
     if (started) shared_->ask(std::move(alsoRead), true);  // (else nothing has been read: nothing to drop)
 }
 
+void MusicPlaylists::cancel() {
+    std::lock_guard<std::mutex> lk(shared_->mutex);
+    shared_->wanted = false;
+    ++shared_->generation;
+    shared_->cv.notify_all();
+}
+
 std::shared_ptr<const PlaylistTable> MusicPlaylists::table() const {
     std::lock_guard<std::mutex> lk(shared_->mutex);
     return shared_->table;
@@ -172,9 +179,11 @@ void MusicPlaylists::Shared::look(uint64_t gen, const std::vector<std::string>& 
         table = std::move(next);
     };
     // The rows the player would queue, as App::readMusicPlaylist filters them.
-    const auto read = [&](const std::string& path, std::vector<PlaylistSong>& songs) {
+    const auto read = [&](const std::string& path, std::vector<PlaylistSong>& songs, bool& hls) {
         const ParsedPlaylist parsed = readPlaylistFile(path, stop);
-        if (!parsed.ok || parsed.hls) return false;
+        hls = parsed.hls;
+        if (hls) return true;
+        if (!parsed.ok) return false;
         for (const PlaylistEntry& e : parsed.entries) {
             const std::string name = e.path.substr(0, isHttpUrl(e.path) ? e.path.find_first_of("?#") : std::string::npos);
             if (playlistContainsVaultPath({e.path}) || VaultManager::isPrivatePath(e.path) || !isAudioFile(name)) continue;
@@ -211,6 +220,7 @@ void MusicPlaylists::Shared::look(uint64_t gen, const std::vector<std::string>& 
             p.pending = it == known.end();
             if (!p.pending) {
                 p.available = it->second.ok;
+                p.hls = it->second.hls;
                 p.songs = it->second.songs;
             }
             continue;
@@ -226,7 +236,7 @@ void MusicPlaylists::Shared::look(uint64_t gen, const std::vector<std::string>& 
         Known& k = known[p.path];
         if (!k.ok || k.size != static_cast<long long>(st.st_size) || k.mtimeNs != stamp) {
             k.songs.clear();
-            k.ok = read(p.path, k.songs);
+            k.ok = read(p.path, k.songs, k.hls);
             if (stop()) {
                 known.erase(p.path);
                 return;
@@ -236,6 +246,7 @@ void MusicPlaylists::Shared::look(uint64_t gen, const std::vector<std::string>& 
         }
         checkSongs(k.songs, stop);
         p.available = k.ok;
+        p.hls = k.hls;
         p.songs = k.songs;
     }
     if (stop()) return;
@@ -248,14 +259,19 @@ void MusicPlaylists::Shared::look(uint64_t gen, const std::vector<std::string>& 
             if (cv.wait_for(lk, std::chrono::milliseconds(700), stop)) return;
         }
         std::vector<PlaylistSong> songs;
-        const bool ok = read(p.path, songs);
+        bool hls = false;
+        const bool ok = read(p.path, songs, hls);
         if (stop()) return;
         checkSongs(songs, stop);
         Known& k = known[p.path];
         k.ok = ok;
-        if (ok) k.songs = std::move(songs);  // (not reachable now: what was in it stays known)
+        if (ok) {  // (not reachable now: what was in it stays known)
+            k.songs = std::move(songs);
+            k.hls = hls;
+        }
         p.pending = false;
         p.available = ok;
+        p.hls = k.hls;
         p.songs = k.songs;
         publish(lists);
     }
