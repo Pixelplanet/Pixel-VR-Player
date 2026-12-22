@@ -13,6 +13,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace pixelvr::musiclib {
@@ -165,6 +166,7 @@ public:
     int trackAt(int item) const;
     int pageAlbum() const;        // of an album page
     int pageArtist() const;
+    int linkArtist() const { return linkArtist_; }  // the page behind an album's artist line, -1 when there is none
     const MusicSnapshot* snapshot() const { return snap_.get(); }
 
     // The songs a song row belongs to, in play order, and where it stands in them.
@@ -182,6 +184,9 @@ private:
     int shownLines(int first, float textScale) const;
     int lastFirst(float textScale) const;
     void ensureVisible(float textScale);
+    void indexIds();      // after a new snapshot
+    int albumIndex(uint64_t id) const;
+    int artistIndex(uint64_t id) const;
     void rebuild();       // the page's items and lines from the library
     void sortSection();
     void enter(Page p);
@@ -204,6 +209,10 @@ private:
     std::vector<uint32_t> albums_, artists_, songs_;
     std::vector<Line> lines_;
     int items_ = 0;
+    int linkArtist_ = -1;
+    bool anyReachable_ = false;  // artist page: some song of theirs can be played now
+    std::shared_ptr<const MusicLibrary> indexed_;
+    std::unordered_map<uint64_t, uint32_t> albumIds_, artistIds_;
 };
 
 // ---------------------------------------------------------------------------
@@ -221,6 +230,17 @@ std::vector<uint32_t> albumTracks(const MusicLibrary& lib, int album);
 // Everything by an artist: their albums, newest first, then their songs on other people's.
 std::vector<uint32_t> artistTracks(const MusicLibrary& lib, int artist);
 std::vector<uint32_t> alsoOn(const MusicLibrary& lib, int artist);
+// The artist whose page "Go to Artist" opens: an album's own (none for Various Artists), a song's (a guest on
+// somebody's album before the album's). Index into artists(), -1 when there is none.
+int artistOfAlbum(const MusicLibrary& lib, int album);
+int artistOfTrack(const MusicLibrary& lib, int track);
+
+// "Show in Files": the folder all of `paths` lie in and the entry of it to focus (the song itself, else the
+// sub-folder with the first one, e.g. "CD 1"). Empty for an empty list or paths without a common folder.
+struct FilesPlace {
+    std::string folder, entry;
+};
+FilesPlace filesPlace(const std::vector<std::string>& paths);
 
 // What starts playing. Private paths and songs that cannot be reached are left out; `at` is where the
 // clicked song ends up. Nothing left, or the clicked song itself is gone: no paths.
@@ -230,7 +250,7 @@ struct StartPlan {
 };
 StartPlan planStart(const MusicSnapshot& snap, const std::vector<uint32_t>& tracks, int clicked);
 
-// Options (Y).
+// Options (Y). (B closes the menu, as in Files: no Cancel row. Command::Cancel: not a command.)
 enum class Command { Open, Play, Shuffle, PlayNext, AddToQueue, AddToPlaylist, GoToAlbum, GoToArtist, ShowInFiles,
                      SortName, SortArtist, SortNewest, CheckForNew, Cancel };
 const char* commandName(Command c);

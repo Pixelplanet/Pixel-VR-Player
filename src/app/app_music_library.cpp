@@ -33,6 +33,11 @@ MusicRowCovers::Options App::albumCoverOptions() {
 }
 
 void App::updateMusicIndex() {
+#ifdef PIXELVR_HAVE_FREETYPE
+    // The tab lies over Files: another tab, a closed hub or the setting turned off ends it, so whatever comes
+    // back to the hub later finds Files (or its own tab), not the music on top of it.
+    if (musicLibraryOpen_ && !musicTabShown()) musicLibraryOpen_ = false;
+#endif
     // (A bench run neither reads nor changes what the user has played; it needs no library either.)
     const bool on = settings_.musicLibrary() && benchScriptPath_.empty();
     if (on == musicIndexOn_) return;
@@ -79,6 +84,468 @@ void App::noteMusicPlayed(int slot) {
     musicIndex_.notePlayed(sc.path, sc.musicTags.title, sc.musicTags.artist, sc.musicSource);
 #else
     (void)slot;
+#endif
+}
+
+// ---------------------------------------------------------------------------
+// The Music tab
+
+bool App::musicTabShown() const {
+#ifdef PIXELVR_HAVE_FREETYPE
+    return musicLibraryOpen_ && browser_.isOpen() && !downloadsWindow_ && !settings_.isOpen() && settings_.musicLibrary();
+#else
+    return false;
+#endif
+}
+
+void App::openMusicTab() {
+#ifdef PIXELVR_HAVE_FREETYPE
+    if (!settings_.musicLibrary() || musicTabShown()) return;
+    if (picking()) cancelPick(false);
+    settings_.close();
+    downloadsWindow_ = false;
+    browser_.setOpen(true);
+    musicLibraryOpen_ = true;
+    musicLibraryView_.update(musicIndex_.snapshot(), musicIndex_.progress(), musicIndex_.rootProgress());
+    if (!musicLibraryVisited_) {
+        musicLibraryVisited_ = true;
+        musicLibraryView_.setSort(static_cast<musiclib::AlbumSort>(settings_.musicAlbumSort()));
+        musicLibraryView_.openSection(musiclib::sectionFromSetting(settings_.musicLibrarySection()));
+    } else {
+        musicLibraryView_.refresh();
+    }
+    // (Not on every step of the bumpers across the tabs.)
+    if (const auto now = std::chrono::steady_clock::now(); musicIndexOn_ && now >= musicRescanAt_) {
+        musicRescanAt_ = now + std::chrono::seconds(30);
+        musicIndex_.rescan();
+    }
+#endif
+}
+
+void App::openMusicSection(musiclib::Section s) {
+    musicLibraryView_.openSection(s);
+    settings_.setMusicLibrarySection(static_cast<int>(musicLibraryView_.section()));
+}
+
+bool App::musicLibraryBack() { return musicLibraryView_.back(); }
+
+void App::publishMusicLibrary() {
+#ifdef PIXELVR_HAVE_FREETYPE
+    renderer_.setMusicTab(settings_.musicLibrary());
+    if (!musicTabShown()) {
+        if (musicLibraryFrame_.visible) {
+            musicLibraryFrame_ = {};
+            renderer_.setMusicLibrary({});
+        }
+        return;
+    }
+    musicLibraryView_.update(musicIndex_.snapshot(), musicIndex_.progress(), musicIndex_.rootProgress());
+
+    musiclib::FrameInput in;
+    in.textScale = settings_.uiTextScale();
+    const int music = musicQueueTargetSlot();
+    in.musicOpen = music >= 0;
+    if (music >= 0) {
+        const ScreenState& sc = screens_[music];
+        in.playing = sc.path;  // (a vault file matches nothing in the library)
+        in.playingPaused = sc.open && !sc.opening ? sc.engine.paused() : (sc.musicNetworkPaused || sc.musicHeldPaused);
+    }
+    musicLibraryFrame_ = musicLibraryView_.frame(in);
+
+    // The covers on view: made on the worker, one upload a frame.
+    bool uploaded = false;
+    int order = 0;
+    for (const musiclib::Element& e : musicLibraryFrame_.elements) {
+        if (e.coverKey.empty() || e.coverSlot < 0 || renderer_.libraryCoverShown(e.coverSlot, e.coverKey)) continue;
+        std::vector<uint8_t> rgba;
+        if (!uploaded && musicCovers_.state(e.coverKey) == 1 && musicCovers_.get(e.coverKey, rgba)) {
+            renderer_.updateLibraryCover(e.coverSlot, e.coverKey, rgba.data(), kMusicCoverPx);
+            uploaded = true;
+        } else {
+            musicCovers_.requestAlbum(e.coverKey, e.cover, e.coverIsTrack, order++);
+        }
+    }
+
+    // What the buttons do here (as publishBrowserGuide for Files).
+    std::vector<VulkanRenderer::BrowserHint> hints;
+    const std::string ok = buttonName(InputAction::PlayOk);
+    const std::string back = buttonName(InputAction::Back);
+    if (hubNavZone_ != VulkanRenderer::kNavContent) {
+        hints.push_back({ok, "Press"});
+        hints.push_back({back, "Back to the music"});
+    } else {
+        if (!musicLibraryFrame_.enterLabel.empty()) hints.push_back({ok, musicLibraryFrame_.enterLabel});
+        hints.push_back({back, musicLibraryFrame_.crumbs.size() > 2 ? "Up" : "Close"});
+        hints.push_back({buttonName(InputAction::Options), "Options"});
+        const std::string prev = buttonName(InputAction::Previous);
+        if (prev == buttonName(InputAction::Next) && prev != XrContext::actionLabel(InputAction::Previous)) {
+            hints.push_back({prev + "s", "Tab"});
+        }
+    }
+    renderer_.setBrowserHints(std::move(hints));
+    renderer_.setMusicLibrary(musicLibraryFrame_);
+#endif
+}
+
+void App::updateMusicLibraryNav(XrInputState& in, std::chrono::steady_clock::time_point now, int sbHover, bool laserActs,
+                                bool& interacted) {
+#ifdef PIXELVR_HAVE_FREETYPE
+    const float ts = settings_.uiTextScale();
+    const bool musicOpen = musicQueueTargetSlot() >= 0;
+    auto tick = [&](float amplitude) { xr_.triggerHaptic(navHand(), 0.020f, 0.0f, amplitude); };
+    // Stick / D-pad, as in Files: held for a while a page per step; a fresh press past the edge goes on to the
+    // rail or the header row.
+    if (const int dy = navStep(in.thumbstickY, now)) {
+        const bool fresh = navLastFresh_;
+        const int steps = navHeldLong(now) ? std::max(1, musicLibraryFrame_.perPage) : 1;
+        for (int k = 0; k < steps; ++k) {
+            const musiclib::Edge edge = musicLibraryView_.moveFocus(0, dy, ts, musicOpen);
+            if (edge == musiclib::Edge::None) continue;
+            if (fresh && edge == musiclib::Edge::Up) hubNavLeaveContent(kNavEdgeUp);
+            break;
+        }
+    }
+    if (const int dx = navStepX(in.thumbstickX, now)) {
+        if (musicLibraryView_.moveFocus(dx, 0, ts, musicOpen) == musiclib::Edge::Left && navLastFresh_) {
+            hubNavLeaveContent(kNavEdgeLeft);
+        }
+    }
+
+    if (in.select && renderer_.browserScrollbarHovered() && sbHover < 0) {
+        browserScrollDrag_ = true;
+        in.select = in.togglePlay = false;
+        tick(0.4f);
+    }
+    if (browserScrollDrag_ && !in.selectHeld) browserScrollDrag_ = false;
+    if (float frac = 0.0f; browserScrollDrag_ && renderer_.browserScrollbarPointer(frac)) {
+        musicLibraryView_.scrollTo(frac, ts);
+        interacted = true;
+        return;
+    }
+
+    const int hovered = sbHover < 0 ? renderer_.musicLibraryHovered() : -1;
+    if (hovered >= 0 && laserFocus_.laserOwns()) musicLibraryView_.focusHit(hovered);
+    if ((!in.togglePlay && !in.select) || sbHover >= 0) return;
+
+    // The path, then the header row's buttons: the one under the laser, or the one the button focus is on.
+    const int crumb = crumbPress_ >= 0 ? crumbPress_
+                      : (headerPress_ >= 0 || !laserActs) ? -1 : renderer_.browserCrumbHovered();
+    int hit = headerPress_ >= 0 ? headerPress_ : (laserActs ? renderer_.browserPageBtnHovered() : -1);
+    if (crumb >= 0) {
+        musicLibraryView_.openCrumb(crumb);
+        tick(0.5f);
+    } else if (renderer_.pointerButton() < 0 || hit >= 0) {
+        // (The strip at the hub's bottom takes its own clicks.)
+        if (hit < 0) {
+            if (in.select || laserActs) hit = hovered;
+            if (hit < 0 && in.togglePlay) {  // A: the focus, wherever the beam is
+                const int item = musicLibraryView_.focusedItem();
+                hit = item >= 0 ? musiclib::kHitItem + item : musicLibraryView_.page().button;
+            }
+        }
+        if (hit < 0) return;
+        if (in.togglePlay) laserFocus_.hold();  // (a page opened by A keeps the focus it starts with)
+        activateMusicHit(hit);
+        tick(0.45f);
+    } else {
+        return;
+    }
+    in.select = in.togglePlay = false;  // (a menu or page it opened must not take this press too)
+    interacted = true;
+#else
+    (void)in;
+    (void)now;
+    (void)sbHover;
+    (void)laserActs;
+    (void)interacted;
+#endif
+}
+
+void App::activateMusicHit(int hit) {
+    musiclib::View& view = musicLibraryView_;
+    if (view.snapshot() == nullptr) return;
+    const MusicLibrary& lib = *view.snapshot()->library;
+    if (hit >= musiclib::kHitSortFirst && hit < musiclib::kHitSortFirst + 3) {
+        view.setSort(static_cast<musiclib::AlbumSort>(hit - musiclib::kHitSortFirst));
+        settings_.setMusicAlbumSort(hit - musiclib::kHitSortFirst);
+        return;
+    }
+    if (const int item = musiclib::itemOfHit(hit); item >= 0) {
+        const LibrarySubject s = librarySubjectOfItem(item);
+        if (hit >= musiclib::kHitItemQueue) {
+            addLibraryTracksToQueue(librarySubjectTracks(s), false);
+        } else if (hit >= musiclib::kHitItemPlay) {
+            playLibrarySubject(s, LibraryStart::Play);
+        } else if (s.kind == musiclib::Subject::Album) {
+            view.openAlbum(s.id);
+        } else if (s.kind == musiclib::Subject::Artist) {
+            view.openArtist(s.id);
+        } else if (s.kind == musiclib::Subject::Song) {
+            int at = 0;
+            const std::vector<uint32_t> songs = view.songsAround(item, at);
+            playLibraryTracks(songs, at, LibraryStart::Song, librarySubjectSource(librarySubjectOfPage()));
+        }
+        return;
+    }
+    const LibrarySubject page = librarySubjectOfPage();
+    switch (hit) {
+        case musiclib::kHitPlay: playLibrarySubject(page, LibraryStart::Play); break;
+        case musiclib::kHitShuffle: playLibrarySubject(page, LibraryStart::Shuffle); break;
+        case musiclib::kHitAddQueue: addLibraryTracksToQueue(librarySubjectTracks(page), false); break;
+        case musiclib::kHitMore: openLibraryMenu(page); break;
+        case musiclib::kHitArtistLink:
+            if (const int a = view.linkArtist(); a >= 0) view.openArtist(lib.artists()[static_cast<std::size_t>(a)].id);
+            break;
+        case musiclib::kHitCheckAgain:
+            musicIndex_.rescan();
+            showNotice("Checking for new music");
+            break;
+        default: break;
+    }
+}
+
+App::LibrarySubject App::librarySubjectOfPage() const {
+    LibrarySubject s;
+    s.ownPage = true;
+    const musiclib::Page& p = musicLibraryView_.page();
+    if (p.kind == musiclib::Page::Kind::Album) s.kind = musiclib::Subject::Album;
+    else if (p.kind == musiclib::Page::Kind::Artist) s.kind = musiclib::Subject::Artist;
+    s.id = p.id;
+    return s;
+}
+
+App::LibrarySubject App::librarySubjectOfItem(int item) const {
+    LibrarySubject s;
+    if (musicLibraryView_.snapshot() == nullptr) return s;
+    const MusicLibrary& lib = *musicLibraryView_.snapshot()->library;
+    if (const int a = musicLibraryView_.albumAt(item); a >= 0) {
+        s.kind = musiclib::Subject::Album;
+        s.id = lib.albums()[static_cast<std::size_t>(a)].id;
+    } else if (const int r = musicLibraryView_.artistAt(item); r >= 0) {
+        s.kind = musiclib::Subject::Artist;
+        s.id = lib.artists()[static_cast<std::size_t>(r)].id;
+    } else if (const int t = musicLibraryView_.trackAt(item); t >= 0) {
+        s.kind = musiclib::Subject::Song;
+        s.path = lib.track(static_cast<uint32_t>(t)).path;
+    }
+    return s;
+}
+
+std::vector<uint32_t> App::librarySubjectTracks(const LibrarySubject& s) const {
+    if (musicLibraryView_.snapshot() == nullptr) return {};
+    const MusicLibrary& lib = *musicLibraryView_.snapshot()->library;
+    switch (s.kind) {
+        case musiclib::Subject::Album: return musiclib::albumTracks(lib, lib.albumById(s.id));
+        case musiclib::Subject::Artist: return musiclib::artistTracks(lib, lib.artistById(s.id));
+        case musiclib::Subject::Song:
+            if (const int t = lib.find(s.path); t >= 0) return {static_cast<uint32_t>(t)};
+            break;
+        case musiclib::Subject::Nothing: break;
+    }
+    return {};
+}
+
+MusicSource App::librarySubjectSource(const LibrarySubject& s) const {
+    MusicSource src;
+    if (s.kind == musiclib::Subject::Album) {
+        src.kind = MusicSource::Kind::Album;
+        src.album = s.id;
+    }
+    return src;
+}
+
+void App::playLibrarySubject(const LibrarySubject& s, LibraryStart how) {
+    playLibraryTracks(librarySubjectTracks(s), -1, how, librarySubjectSource(s));
+}
+
+bool App::playLibraryTracks(const std::vector<uint32_t>& tracks, int clicked, LibraryStart how, const MusicSource& source) {
+#ifdef PIXELVR_HAVE_MEDIA
+    if (musicLibraryView_.snapshot() == nullptr) return false;
+    musiclib::StartPlan plan = musiclib::planStart(*musicLibraryView_.snapshot(), tracks, clicked);
+    if (plan.paths.empty()) {
+        showNotice("This music can't be reached right now", true);
+        return false;
+    }
+    if (how != LibraryStart::Song) {  // (a clicked song leaves the setting alone)
+        const bool shuffle = how == LibraryStart::Shuffle;
+        if (settings_.musicShuffle() != shuffle) settings_.setMusicShuffle(shuffle);
+        plan.at = 0;
+        if (shuffle) {
+            static std::mt19937 rng{std::random_device{}()};
+            plan.at = std::uniform_int_distribution<int>(0, static_cast<int>(plan.paths.size()) - 1)(rng);
+        }
+    }
+    const std::string path = plan.paths[static_cast<std::size_t>(plan.at)];
+    // As playFromBrowser: this is the newest thing the user opened; nothing still being read replaces it.
+    clearPendingPlayFolder();
+    if (panelPlaylistOpen_) {
+        panelPlaylistOpen_->playlist->cancelled.store(true, std::memory_order_release);
+        panelPlaylistOpen_.reset();
+    }
+    if (folderPlayJob_) {
+        folderPlayJob_->cancelled.store(true);
+        folderPlayJob_.reset();
+    }
+    int slot = isMusicScreen(selectedScreen_) ? selectedScreen_ : -1;
+    for (int i = 0; i < VulkanRenderer::kMaxVideoSlots && slot < 0; ++i) {
+        if (isMusicScreen(i)) slot = i;
+    }
+    if (slot < 0) {
+        if (openMusicInPanel(path, plan.paths, true, /*keepHub=*/true, source)) return true;
+        showNotice("This music can't be played", true);
+        return false;
+    }
+    // A music screen plays: its queue is replaced, the music stays on that screen (as openMusicRouted).
+    pendingPlayFolderPath_ = path;
+    pendingPlayFolderList_ = plan.paths;
+    pendingMusicSourcePath_ = path;
+    pendingMusicSource_ = source;
+    loadMedia(path, slot);
+    if (!lastLoadFailed_) return true;
+    clearPendingPlayFolder();
+    pendingMusicSourcePath_.clear();
+    pendingMusicSource_ = {};
+    return false;
+#else
+    (void)tracks;
+    (void)clicked;
+    (void)how;
+    (void)source;
+    return false;
+#endif
+}
+
+bool App::addLibraryTracksToQueue(const std::vector<uint32_t>& tracks, bool playNext) {
+    const int slot = musicQueueTargetSlot();
+    if (slot < 0 || musicLibraryView_.snapshot() == nullptr) return false;
+    const std::vector<std::string> paths = musiclib::planStart(*musicLibraryView_.snapshot(), tracks, -1).paths;
+    if (paths.empty()) {
+        showNotice("This music can't be reached right now", true);
+        return false;
+    }
+    if (!addTracksToMusicQueue(slot, paths, playNext, false)) return false;
+    if (paths.size() > 1) {
+        showNotice(musiclib::countText(paths.size(), "song", "songs") + (playNext ? " play next" : " added to the queue"));
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Options
+
+void App::openLibraryMenu(const LibrarySubject& s) {
+#ifdef PIXELVR_HAVE_FREETYPE
+    if (musicLibraryView_.snapshot() == nullptr) return;
+    const MusicSnapshot& snap = *musicLibraryView_.snapshot();
+    const MusicLibrary& lib = *snap.library;
+    const std::vector<uint32_t> tracks = librarySubjectTracks(s);
+    musiclib::OptionsInput in;
+    in.subject = tracks.empty() ? musiclib::Subject::Nothing : s.kind;  // (gone meanwhile)
+    in.page = musicLibraryView_.page().kind;
+    in.onOwnPage = s.ownPage;
+    in.musicOpen = musicQueueTargetSlot() >= 0;
+    in.playable = std::any_of(tracks.begin(), tracks.end(), [&](uint32_t t) { return snap.available(t); });
+    int artist = -1;
+    std::string name = "Music";
+    if (in.subject == musiclib::Subject::Album) {
+        const int a = lib.albumById(s.id);
+        artist = musiclib::artistOfAlbum(lib, a);
+        name = lib.albums()[static_cast<std::size_t>(a)].title;
+    } else if (in.subject == musiclib::Subject::Song) {
+        artist = musiclib::artistOfTrack(lib, static_cast<int>(tracks.front()));
+        name = lib.track(tracks.front()).title;
+    } else if (in.subject == musiclib::Subject::Artist) {
+        name = lib.artists()[static_cast<std::size_t>(lib.artistById(s.id))].name;
+        if (name.empty()) name = "Unknown Artist";
+    }
+    in.hasArtist = artist >= 0;
+    in.ownArtistPage = artist >= 0 && artist == musicLibraryView_.pageArtist();
+    musicMenuSubject_ = s;
+    actionMenu_.visible = true;
+    actionMenu_.page = menupage::Library;
+    actionMenu_.title = "Options";
+    actionMenu_.subtitle = name;
+    actionMenu_.options.clear();
+    actionMenu_.optionKinds.clear();
+    for (const musiclib::Command c : musiclib::optionsFor(in)) actionMenu_.options.push_back(musiclib::commandName(c));
+    actionMenu_.selectedOption = 0;
+    actionMenu_.dividerBefore = -1;
+    actionMenu_.editingRow = -1;
+    actionMenu_.footer = buttonName(InputAction::Back) + ": Close";
+    menuStack_.clear();
+#else
+    (void)s;
+#endif
+}
+
+void App::chooseLibraryMenu(const std::string& opt, XrInputState& in) {
+    using C = musiclib::Command;
+    actionMenu_.visible = false;
+    in.select = in.togglePlay = false;  // (a page or picker it opens must not take this press)
+    if (musicLibraryView_.snapshot() == nullptr) return;
+    const MusicSnapshot& snap = *musicLibraryView_.snapshot();
+    const MusicLibrary& lib = *snap.library;
+    const LibrarySubject s = musicMenuSubject_;
+    const std::vector<uint32_t> tracks = librarySubjectTracks(s);
+    const C c = musiclib::commandFromName(opt);
+    const bool general = c == C::SortName || c == C::SortArtist || c == C::SortNewest || c == C::CheckForNew;
+    if (!general && tracks.empty()) {
+        showNotice("The library changed meanwhile: choose it again", true);
+        return;
+    }
+    switch (c) {
+        case C::Open:
+            if (s.kind == musiclib::Subject::Album) musicLibraryView_.openAlbum(s.id);
+            else if (s.kind == musiclib::Subject::Artist) musicLibraryView_.openArtist(s.id);
+            break;
+        case C::Play: {
+            const int item = musicLibraryView_.focusedItem();
+            if (s.kind != musiclib::Subject::Song) {
+                playLibrarySubject(s, LibraryStart::Play);
+            } else if (musicLibraryView_.trackAt(item) == static_cast<int>(tracks.front())) {
+                activateMusicHit(musiclib::kHitItem + item);  // what A does on its row: the list from here
+            } else {
+                playLibraryTracks(tracks, 0, LibraryStart::Song, {});
+            }
+            break;
+        }
+        case C::Shuffle: playLibrarySubject(s, LibraryStart::Shuffle); break;
+        case C::PlayNext: addLibraryTracksToQueue(tracks, true); break;
+        case C::AddToQueue: addLibraryTracksToQueue(tracks, false); break;
+        case C::AddToPlaylist: openPlaylistPicker(musiclib::planStart(snap, tracks, -1).paths); break;
+        case C::GoToAlbum: musicLibraryView_.openAlbum(lib.albums()[lib.albumOf(tracks.front())].id); break;
+        case C::GoToArtist: {
+            const int a = s.kind == musiclib::Subject::Song ? musiclib::artistOfTrack(lib, static_cast<int>(tracks.front()))
+                                                            : musiclib::artistOfAlbum(lib, lib.albumById(s.id));
+            if (a >= 0) musicLibraryView_.openArtist(lib.artists()[static_cast<std::size_t>(a)].id);
+            break;
+        }
+        case C::ShowInFiles: {
+            std::vector<std::string> paths;
+            for (const uint32_t t : tracks) paths.push_back(lib.track(t).path);
+            showInFiles(musiclib::filesPlace(paths));
+            break;
+        }
+        case C::SortName:
+        case C::SortArtist:
+        case C::SortNewest: activateMusicHit(musiclib::kHitSortFirst + static_cast<int>(c) - static_cast<int>(C::SortName)); break;
+        case C::CheckForNew:
+            musicIndex_.rescan();
+            showNotice("Checking for new music");
+            break;
+        case C::Cancel: break;
+    }
+    xr_.triggerHaptic(navHand(), 0.020f, 0.0f, 0.4f);
+}
+
+void App::showInFiles(const musiclib::FilesPlace& place) {
+#ifdef PIXELVR_HAVE_FREETYPE
+    if (place.folder.empty()) return;
+    musicLibraryOpen_ = false;
+    hubNavZone_ = VulkanRenderer::kNavContent;
+    browser_.openFolderAt(place.folder, place.entry);
+#else
+    (void)place;
 #endif
 }
 

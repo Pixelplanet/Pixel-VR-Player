@@ -1115,6 +1115,11 @@ void App::loadMedia(const std::string& path, int slot, bool fromQueue) {
     });
 }
 
+// Recently played: music started from a playlist file.
+[[maybe_unused]] static MusicSource playlistMusicSource(const std::string& path) {
+    return {MusicSource::Kind::Playlist, 0, path, std::filesystem::path(path).stem().string()};
+}
+
 void App::pollMediaOpens(std::chrono::steady_clock::time_point now) {
     for (int slot = 0; slot < VulkanRenderer::kMaxVideoSlots; ++slot) {
         ScreenState& sc = screens_[slot];
@@ -1350,11 +1355,6 @@ void App::pollSubtitleLookups() {
 [[maybe_unused]] static uint64_t nextMusicLyricViewSerial() {
     static std::atomic<uint64_t> counter{0};
     return counter.fetch_add(1, std::memory_order_relaxed) + 1;
-}
-
-// Recently played: music started from a playlist file.
-[[maybe_unused]] static MusicSource playlistMusicSource(const std::string& path) {
-    return {MusicSource::Kind::Playlist, 0, path, std::filesystem::path(path).stem().string()};
 }
 
 static const char* musicQueuePauseMessage(MusicOpenFailure failure, const std::string& why) {
@@ -6563,7 +6563,7 @@ void App::pollShareLogin() {
             // The side panel's music that asked for it: its track again (the queue stays as it was).
             if (resumeBackground && backgroundRestoreSlot_ >= 0 && screens_[kBackgroundMusicSlot].musicNetworkPaused) {
                 toggleBackgroundMusicPause();
-                browser_.setOpen(false);
+                if (!musicTabShown()) browser_.setOpen(false);  // (started from the Music tab: that stays)
             }
 #endif
             return;
@@ -9503,6 +9503,7 @@ void App::drainFileOps() {
         }
     }
     if (any && browser_.isOpen()) browser_.rescan();  // moved files appear / disappear
+    if (any) musicRescanAt_ = {};  // (the Music tab looks again when it is opened)
 #endif
 }
 

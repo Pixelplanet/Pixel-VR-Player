@@ -11,6 +11,8 @@
 
 namespace pixelvr::musiclib {
 
+namespace tok = uitok;
+
 namespace {
 // Song rows: the add-to-queue button's column at the right end (while music is open).
 constexpr float kSongL = -0.026f, kSongR = 0.858f;
@@ -137,14 +139,14 @@ void View::update(const std::shared_ptr<const MusicSnapshot>& snap, const MusicS
     if (!snap || snap == snap_) return;
     const bool first = !snap_ || !snap_->loaded;
     snap_ = snap;
-    const MusicLibrary& lib = *snap_->library;
+    indexIds();
     if (first || order_.empty()) {
         sortSection();
     } else {
         // What is there keeps its place; what went away goes; what is new waits for the next visit, except
         // while a folder is read for the first time (then it comes at the end).
         const bool artists = section_ == Section::Artists;
-        std::erase_if(order_, [&](uint64_t id) { return (artists ? lib.artistById(id) : lib.albumById(id)) < 0; });
+        std::erase_if(order_, [&](uint64_t id) { return (artists ? artistIndex(id) : albumIndex(id)) < 0; });
         const bool filling = roots_ && std::any_of(roots_->begin(), roots_->end(), [](const MusicRootProgress& r) {
             return r.firstScan && (r.scanning || r.waiting);
         });
@@ -160,13 +162,35 @@ void View::update(const std::shared_ptr<const MusicSnapshot>& snap, const MusicS
             order_.insert(order_.end(), fresh.begin(), fresh.end());
         }
     }
-    // A page whose album or artist is gone (deleted, moved into the vault) closes.
-    while (pages_.size() > 1) {
-        const Page& p = pages_.back();
-        if ((p.kind == Page::Kind::Album ? lib.albumById(p.id) : lib.artistById(p.id)) >= 0) break;
-        pages_.pop_back();
-    }
+    // A page whose album or artist is gone (deleted, moved into the vault) closes, also one further up the path.
+    pages_.erase(std::remove_if(pages_.begin() + 1, pages_.end(),
+                                [&](const Page& p) {
+                                    return (p.kind == Page::Kind::Album ? albumIndex(p.id) : artistIndex(p.id)) < 0;
+                                }),
+                 pages_.end());
     rebuild();
+}
+
+// (MusicLibrary::albumById walks the list: too slow for every entry of a big library.)
+void View::indexIds() {
+    if (indexed_ == snap_->library) return;
+    indexed_ = snap_->library;
+    albumIds_.clear();
+    artistIds_.clear();
+    const auto& albums = indexed_->albums();
+    const auto& artists = indexed_->artists();
+    for (std::size_t i = 0; i < albums.size(); ++i) albumIds_.emplace(albums[i].id, static_cast<uint32_t>(i));
+    for (std::size_t i = 0; i < artists.size(); ++i) artistIds_.emplace(artists[i].id, static_cast<uint32_t>(i));
+}
+
+int View::albumIndex(uint64_t id) const {
+    const auto it = albumIds_.find(id);
+    return it == albumIds_.end() ? -1 : static_cast<int>(it->second);
+}
+
+int View::artistIndex(uint64_t id) const {
+    const auto it = artistIds_.find(id);
+    return it == artistIds_.end() ? -1 : static_cast<int>(it->second);
 }
 
 void View::sortSection() {
@@ -190,6 +214,8 @@ void View::rebuild() {
     songs_.clear();
     lines_.clear();
     items_ = 0;
+    linkArtist_ = -1;
+    anyReachable_ = false;
     if (!snap_) return;
     const MusicLibrary& lib = *snap_->library;
     auto cards = [&] {
@@ -200,20 +226,21 @@ void View::rebuild() {
     switch (p.kind) {
         case Page::Kind::Albums:
             for (uint64_t id : order_) {
-                if (const int i = lib.albumById(id); i >= 0) albums_.push_back(static_cast<uint32_t>(i));
+                if (const int i = albumIndex(id); i >= 0) albums_.push_back(static_cast<uint32_t>(i));
             }
             cards();
             break;
         case Page::Kind::Artists:
             for (uint64_t id : order_) {
-                if (const int i = lib.artistById(id); i >= 0) artists_.push_back(static_cast<uint32_t>(i));
+                if (const int i = artistIndex(id); i >= 0) artists_.push_back(static_cast<uint32_t>(i));
             }
             for (int i = 0; i < static_cast<int>(artists_.size()); ++i) lines_.push_back({LineKind::Artist, i, 1, {}});
             break;
         case Page::Kind::Album: {
-            const int a = lib.albumById(p.id);
+            const int a = albumIndex(p.id);
             if (a < 0) break;
             songs_ = lib.albums()[static_cast<std::size_t>(a)].tracks;
+            linkArtist_ = artistOfAlbum(lib, a);
             int disc = songs_.empty() ? 1 : lib.discOf(songs_.front());
             const bool startsLate = disc > 1;  // (only the second disc is there: it says so)
             for (int i = 0; i < static_cast<int>(songs_.size()); ++i) {
@@ -225,10 +252,12 @@ void View::rebuild() {
             break;
         }
         case Page::Kind::Artist: {
-            const int a = lib.artistById(p.id);
+            const int a = artistIndex(p.id);
             if (a < 0) break;
             albums_ = lib.artists()[static_cast<std::size_t>(a)].albums;
             songs_ = alsoOn(lib, a);
+            const std::vector<uint32_t> all = artistTracks(lib, a);
+            anyReachable_ = std::any_of(all.begin(), all.end(), [&](uint32_t t) { return snap_->available(t); });
             cards();
             const int n = static_cast<int>(albums_.size());
             if (!songs_.empty()) lines_.push_back({LineKind::Heading, n, 0, n > 0 ? "Also on" : "Songs"});
@@ -282,13 +311,13 @@ void View::enter(Page p) {
 }
 
 bool View::openAlbum(uint64_t id) {
-    if (!snap_ || snap_->library->albumById(id) < 0) return false;
+    if (!snap_ || albumIndex(id) < 0) return false;
     enter({Page::Kind::Album, id, 0, kHitNone, 0});
     return true;
 }
 
 bool View::openArtist(uint64_t id) {
-    if (!snap_ || snap_->library->artistById(id) < 0) return false;
+    if (!snap_ || artistIndex(id) < 0) return false;
     enter({Page::Kind::Artist, id, 0, kHitNone, 0});
     return true;
 }
@@ -366,7 +395,7 @@ Edge View::moveFocus(int dx, int dy, float textScale, bool musicOpen) {
     // The album page's own buttons, as rows from top to bottom (the same as addAlbumColumn).
     std::vector<std::vector<int>> rows;
     if (p.kind == Page::Kind::Album) {
-        rows.push_back({kHitArtistLink});
+        if (linkArtist_ >= 0) rows.push_back({kHitArtistLink});
         if (textScale > 1.4f) {
             rows.push_back({kHitPlay});
             rows.push_back({kHitShuffle});
@@ -392,7 +421,7 @@ Edge View::moveFocus(int dx, int dy, float textScale, bool musicOpen) {
             p.button = kHitNone;
             return Edge::None;
         }
-        if (row < 0) row = std::min(1, static_cast<int>(rows.size()) - 1);  // (gone meanwhile: the Play row)
+        if (row < 0) row = linkArtist_ >= 0 && rows.size() > 1 ? 1 : 0;  // (gone meanwhile: the Play row)
         if (dy != 0) {
             if (dy < 0 && row == 0) return Edge::Up;
             row = std::clamp(row + dy, 0, static_cast<int>(rows.size()) - 1);
@@ -494,11 +523,11 @@ int View::trackAt(int item) const {
 }
 
 int View::pageAlbum() const {
-    return snap_ && page().kind == Page::Kind::Album ? snap_->library->albumById(page().id) : -1;
+    return snap_ && page().kind == Page::Kind::Album ? albumIndex(page().id) : -1;
 }
 
 int View::pageArtist() const {
-    return snap_ && page().kind == Page::Kind::Artist ? snap_->library->artistById(page().id) : -1;
+    return snap_ && page().kind == Page::Kind::Artist ? artistIndex(page().id) : -1;
 }
 
 std::vector<uint32_t> View::songsAround(int item, int& at) const {
@@ -635,7 +664,9 @@ void View::addAlbumColumn(Frame& f, const FrameInput& in) const {
     y = kTop - cover - gap - 0.5f * titleH;
     add(Element::Kind::Title, {kColCx, y, kColHw, 0.5f * titleH}, kHitNone, a.title);
     y -= 0.5f * (titleH + artistH);
-    add(Element::Kind::Link, {kColCx, y, kColHw, 0.5f * artistH - kHitPad}, kHitArtistLink, artistName(a.artist));
+    const bool link = linkArtist_ >= 0;  // (Various Artists have no page)
+    add(link ? Element::Kind::Link : Element::Kind::Info, {kColCx, y, kColHw, 0.5f * artistH - kHitPad},
+        link ? kHitArtistLink : kHitNone, artistName(a.artist));
     y -= 0.5f * (artistH + infoH);
     add(Element::Kind::Info, {kColCx, y, kColHw, 0.5f * infoH}, kHitNone,
         joinDot({yearText(a.year), countText(a.tracks.size(), "song", "songs"), totalText(a.duration)}));
@@ -656,8 +687,6 @@ void View::addHeader(Frame& f, const FrameInput& in) const {
         }
     } else if (p.kind == Page::Kind::Artist) {
         const float k = std::clamp(in.textScale, 1.0f, 1.35f);
-        const std::vector<uint32_t> all = pageArtist() >= 0 ? artistTracks(*snap_->library, pageArtist()) : std::vector<uint32_t>{};
-        const bool any = std::any_of(all.begin(), all.end(), [&](uint32_t t) { return snap_->available(t); });
         float x = kHeaderBtnL;
         auto add = [&](float w, int hit, const char* text, Element::Icon icon) -> Element& {
             Element e;
@@ -666,7 +695,7 @@ void View::addHeader(Frame& f, const FrameInput& in) const {
             e.hit = hit;
             e.title = text;
             e.icon = icon;
-            e.dimmed = !any && hit != kHitMore;
+            e.dimmed = !anyReachable_ && hit != kHitMore;
             x += w + tok::kRowGap;
             f.elements.push_back(std::move(e));
             return f.elements.back();
@@ -688,10 +717,10 @@ Frame View::frame(const FrameInput& in) {
     for (std::size_t i = 1; i < pages_.size(); ++i) {
         const Page& pg = pages_[i];
         if (pg.kind == Page::Kind::Album) {
-            const int a = lib.albumById(pg.id);
+            const int a = albumIndex(pg.id);
             f.crumbs.push_back(a >= 0 ? lib.albums()[static_cast<std::size_t>(a)].title : std::string());
         } else {
-            const int a = lib.artistById(pg.id);
+            const int a = artistIndex(pg.id);
             f.crumbs.push_back(artistName(a >= 0 ? lib.artists()[static_cast<std::size_t>(a)].name : std::string()));
         }
     }
@@ -724,6 +753,7 @@ Frame View::frame(const FrameInput& in) {
     }
     if (p.button == kHitCheckAgain) p.button = kHitNone;
     if (p.button == kHitAddQueue && !in.musicOpen) p.button = kHitMore;  // (the music was closed)
+    if (p.button == kHitArtistLink && linkArtist_ < 0) p.button = kHitPlay;
     addHeader(f, in);
 
     p.firstLine = std::clamp(p.firstLine, 0, lastFirst(in.textScale));
@@ -897,6 +927,49 @@ std::vector<uint32_t> artistTracks(const MusicLibrary& lib, int artist) {
     return out;
 }
 
+int artistOfAlbum(const MusicLibrary& lib, int album) {
+    if (album < 0) return -1;
+    const auto& artists = lib.artists();
+    for (std::size_t i = 0; i < artists.size(); ++i) {
+        const std::vector<uint32_t>& own = artists[i].albums;
+        if (artists[i].name.empty()) continue;  // (songs without any artist: no page worth a link)
+        if (std::find(own.begin(), own.end(), static_cast<uint32_t>(album)) != own.end()) return static_cast<int>(i);
+    }
+    return -1;
+}
+
+int artistOfTrack(const MusicLibrary& lib, int track) {
+    if (track < 0 || track >= static_cast<int>(lib.size())) return -1;
+    const int album = artistOfAlbum(lib, static_cast<int>(lib.albumOf(static_cast<uint32_t>(track))));
+    const auto& artists = lib.artists();
+    for (std::size_t i = 0; i < artists.size(); ++i) {
+        if (static_cast<int>(i) == album || artists[i].name.empty()) continue;
+        const std::vector<uint32_t>& own = artists[i].tracks;
+        if (std::find(own.begin(), own.end(), static_cast<uint32_t>(track)) != own.end()) return static_cast<int>(i);
+    }
+    return album;
+}
+
+FilesPlace filesPlace(const std::vector<std::string>& paths) {
+    FilesPlace out;
+    if (paths.empty()) return out;
+    const std::string& first = paths.front();
+    // (An address keeps its "smb://host".)
+    const std::size_t scheme = first.find("://");
+    const std::size_t root = scheme == std::string::npos ? 0 : first.find('/', scheme + 3);
+    std::size_t cut = first.find_last_of('/');
+    if (root == std::string::npos || cut == std::string::npos || cut < root) return out;
+    for (const std::string& p : paths) {
+        while (p.compare(0, cut + 1, first, 0, cut + 1) != 0) {
+            if (cut <= root) return out;
+            cut = first.find_last_of('/', cut - 1);
+        }
+    }
+    out.folder = cut == 0 ? "/" : first.substr(0, cut);
+    out.entry = first.substr(0, first.find('/', cut + 1));
+    return out;
+}
+
 StartPlan planStart(const MusicSnapshot& snap, const std::vector<uint32_t>& tracks, int clicked) {
     StartPlan plan;
     bool found = false;
@@ -947,7 +1020,6 @@ std::vector<Command> optionsFor(const OptionsInput& in) {
     if (in.subject == Subject::Nothing) {
         if (in.page == Page::Kind::Albums) out = {C::SortName, C::SortArtist, C::SortNewest};
         out.push_back(C::CheckForNew);
-        out.push_back(C::Cancel);
         return out;
     }
     if (in.subject != Subject::Song && !in.onOwnPage) out.push_back(C::Open);
@@ -963,7 +1035,7 @@ std::vector<Command> optionsFor(const OptionsInput& in) {
     if (in.subject == Subject::Song && in.page != Page::Kind::Album) out.push_back(C::GoToAlbum);
     if (in.subject != Subject::Artist && in.hasArtist && !in.ownArtistPage) out.push_back(C::GoToArtist);
     if (in.subject != Subject::Artist) out.push_back(C::ShowInFiles);
-    out.push_back(C::Cancel);
+    if (out.empty()) out.push_back(C::CheckForNew);  // (an artist's own page while their share is away)
     return out;
 }
 

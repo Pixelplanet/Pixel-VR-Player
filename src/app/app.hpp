@@ -1491,10 +1491,6 @@ private:
                                bool& interacted);
     bool musicLibraryBack();       // B: false on a section's own page
     void activateMusicHit(int hit);
-    enum class LibraryStart { Song, Play, Shuffle };
-    // Songs of the library as the new queue. `clicked`: the song to start with (Song).
-    bool playLibraryTracks(const std::vector<uint32_t>& tracks, int clicked, LibraryStart how, const MusicSource& source);
-    bool addLibraryTracksToQueue(const std::vector<uint32_t>& tracks, bool playNext);
     // What Options and the page's own buttons are about: ids and paths, they outlive a new snapshot.
     struct LibrarySubject {
         musiclib::Subject kind = musiclib::Subject::Nothing;
@@ -1502,6 +1498,11 @@ private:
         std::string path;   // song
         bool ownPage = false;
     };
+    enum class LibraryStart { Song, Play, Shuffle };
+    // Songs of the library as the new queue. `clicked`: the song to start with (Song).
+    bool playLibraryTracks(const std::vector<uint32_t>& tracks, int clicked, LibraryStart how, const MusicSource& source);
+    void playLibrarySubject(const LibrarySubject& s, LibraryStart how);  // all of an album / artist, or one song
+    bool addLibraryTracksToQueue(const std::vector<uint32_t>& tracks, bool playNext);
     LibrarySubject musicMenuSubject_;
     LibrarySubject librarySubjectOfPage() const;
     LibrarySubject librarySubjectOfItem(int item) const;
@@ -1509,7 +1510,8 @@ private:
     MusicSource librarySubjectSource(const LibrarySubject& s) const;
     void openLibraryMenu(const LibrarySubject& s);
     void chooseLibraryMenu(const std::string& opt, XrInputState& in);
-    void showInFiles(const std::string& path, bool folderOnly);
+    void showInFiles(const musiclib::FilesPlace& place);
+    std::chrono::steady_clock::time_point musicRescanAt_{};  // the Music tab looks for new files again from here on
     static MusicRowCovers::Options albumCoverOptions();
     MusicSource pendingMusicSource_;      // what the next loadMedia(pendingMusicSourcePath_) was started from
     std::string pendingMusicSourcePath_;
