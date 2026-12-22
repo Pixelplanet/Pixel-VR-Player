@@ -258,7 +258,8 @@ if(PIXELVR_ENABLE_MEDIA)
                                         src/media/subtitle_sources.cpp
                                         src/media/folder_scan.cpp src/media/folder_cover.cpp src/media/lyrics.cpp
                                         src/media/lyrics_online.cpp
-                                        src/app/music_queue.cpp src/app/music_row_covers.cpp src/app/playlist_store.cpp)
+                                        src/app/music_queue.cpp src/app/music_row_covers.cpp src/app/playlist_store.cpp
+                                        src/app/music_index.cpp)
     target_link_libraries(pixelvr_core PUBLIC PkgConfig::FFMPEG)
     target_compile_definitions(pixelvr_core PUBLIC PIXELVR_HAVE_MEDIA=1)
 
@@ -443,6 +444,9 @@ if(PIXELVR_BUILD_TOOLS)
     add_executable(music_test tools/music_test.cpp)
     target_link_libraries(music_test PRIVATE pixelvr_core)
     add_test(NAME music_test COMMAND music_test ${CMAKE_BINARY_DIR}/music_test_scratch)
+    add_executable(music_index_test tools/music_index_test.cpp)
+    target_link_libraries(music_index_test PRIVATE pixelvr_core)
+    add_test(NAME music_index_test COMMAND music_index_test ${CMAKE_BINARY_DIR}/music_index_test_scratch)
     add_executable(fileops_test tools/fileops_test.cpp)
     target_link_libraries(fileops_test PRIVATE pixelvr_core)
     add_executable(subtitle_pick_test tools/subtitle_pick_test.cpp)
