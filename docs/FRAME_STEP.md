@@ -1,11 +1,7 @@
 # Frame stepping
 
-Frame stepping is a test-only control, not a shipped feature. Launch with
-`PIXELVR_FRAME_STEP=1` to show the test dock controls; without it they are hidden.
-
-> **Temporary (local test builds only):** the controls currently show by default and
-> `PIXELVR_FRAME_STEP=0` hides them (see the marked comment in `testFrameStepEnabled()`,
-> `src/app/app.cpp`). This goes away before any release.
+The frame-step controls are on for everyone. Launch with `PIXELVR_FRAME_STEP=0` to
+hide them.
 
 Pause a seekable video and the dock's two seek buttons beside Play become
 **frame back** and **frame forward**: a film-frame icon with a triangle, and "1"

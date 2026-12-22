@@ -206,10 +206,10 @@ float wrapAngle(float a) { return std::atan2(std::sin(a), std::cos(a)); }
 [[maybe_unused]] constexpr const char* kBrowserSortNames[6] = {"Name A-Z", "Name Z-A", "Newest", "Oldest", "Largest", "Smallest"};
 
 #ifdef PIXELVR_HAVE_MEDIA
-bool testFrameStepEnabled() {
+bool frameStepEnabled() {
     static const bool enabled = [] {
         const char* value = std::getenv("PIXELVR_FRAME_STEP");
-        // LOCAL TEST BUILD ONLY - revert before any release: on by default (no env vars on the headset); =0 hides it.
+        // On by default; PIXELVR_FRAME_STEP=0 hides the controls.
         return !(value && std::strcmp(value, "0") == 0);
     }();
     return enabled;
@@ -7014,7 +7014,7 @@ void App::curSeekRelative(double d) {
 // (Previous / Next track), a picture or slideshow clip (previous / next picture), a web page, or a live /
 // HLS / DASH stream (the engine's step support needs a seekable file with a video stream).
 bool App::frameStepDockActive() {
-    if (!testFrameStepEnabled()) return false;
+    if (!frameStepEnabled()) return false;
     ScreenState& sc = cur();
     if (!sc.open || sc.opening || sc.web || sc.picture || sc.musicScreen || isMusicScreen(selectedScreen_) ||
         sc.engine.audioOnly()) {

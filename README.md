@@ -571,10 +571,9 @@ Requirements and tips:
 - `PIXELVR_FLAT_MSAA=1` brings back edge smoothing in flat mode, and `PIXELVR_RESOLVE_HALF=0` always
   converts videos at full size. Power Saving (both off) is the default.
 
-**Developer note — frame stepping (test-only, not a shipped feature):** a frame-back /
-frame-forward control for paused video exists for testing. Launch with `PIXELVR_FRAME_STEP=1`
-to show its dock buttons; they are hidden otherwise. The feature is unfinished and its controls
-are not decided yet. See [docs/FRAME_STEP.md](docs/FRAME_STEP.md).
+**Frame stepping:** while a video is paused, the two seek buttons step one frame back or
+forward; hold one to keep stepping. Launch with `PIXELVR_FRAME_STEP=0` to hide the
+frame-step controls. See [docs/FRAME_STEP.md](docs/FRAME_STEP.md).
 
 ## License & Acknowledgements
 
