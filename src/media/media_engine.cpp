@@ -4232,7 +4232,7 @@ void MediaEngine::Impl::decodeLoop() {
     bool stepDemuxEndMain = false;  // the main loop met the file's end after step mode began (no drain)
     AVPacket* stepKey = av_packet_alloc();  // the newest keyframe fed: the copy that pushes at the end
     AVPacket* stepPkt = av_packet_alloc();
-    AVPacket* stepHeld = av_packet_alloc();  // forward: a packet read but not sent when the answer came out
+    AVPacket* stepHeld = av_packet_alloc();  // a packet read but not sent when the answer came out or Play was pressed
     bool stepHeldValid = false;
     // Sound and subtitles read while stepping, for Play on this session: decoded then as if just read. They
     // start where the demuxer last jumped to (or where playback stopped reading).
@@ -4380,12 +4380,14 @@ void MediaEngine::Impl::decodeLoop() {
             if (rc == AVERROR(EAGAIN)) return;
             if (rc != 0) {
                 ++sc.errors;  // (a drained or failing session)
+                ss.continuous = false;
                 return;
             }
             ++sc.got;
             const int64_t ts = videoTimestamp(*frame);
             if (frame->decode_error_flags != 0 || (frame->flags & AV_FRAME_FLAG_CORRUPT) != 0 || ts == AV_NOPTS_VALUE) {
                 ++sc.errors;
+                ss.continuous = false;  // (a picture is missing from the run: Play must not go on from it)
                 av_frame_unref(frame);
                 return;
             }
@@ -4409,6 +4411,7 @@ void MediaEngine::Impl::decodeLoop() {
                     ++sc.stale;
                 } else if (ts != ss.lastOut) {
                     sc.outOfOrder = true;
+                    ss.continuous = false;
                     av_frame_unref(frame);
                     return;
                 }
@@ -4622,13 +4625,14 @@ void MediaEngine::Impl::decodeLoop() {
             return;
         }
         // Sends one packet (paced while other screens play); while the session is full, takes its pictures
-        // out first. False: refused, the session stuck past the deadline, or the step is no longer wanted.
+        // out first. False: refused, or the session stuck past the deadline (the packet is lost, and with it the
+        // run); or `deferred`: the packet was not sent and nothing is wrong, the caller keeps it (stepHeld).
         const int64_t paceUs = stepPacing ? decoder_policy::stepHwSendIntervalUs(videoPixels, stepBudget.load()) : 0;
         auto lastSend = clock::now() - std::chrono::seconds(1);
         const auto deadlineAt = [&] {
             return t0 + std::chrono::milliseconds(decoder_policy::stepHwDeadlineMs(videoPixels, fed + pushes, pacingMs));
         };
-        bool deferred = false;  // send() returned false because the answer came out first (not trouble)
+        bool deferred = false;  // the answer came out first, or the step is no longer wanted (Play, a seek)
         const auto send = [&](AVPacket* pkt) -> bool {
             deferred = false;
             if (paceUs > 0) {
@@ -4647,6 +4651,7 @@ void MediaEngine::Impl::decodeLoop() {
                 }
                 if (rc != AVERROR(EAGAIN)) {
                     ++sc.errors;
+                    ss.continuous = false;
                     return false;
                 }
                 const int before = sc.got;
@@ -4655,7 +4660,14 @@ void MediaEngine::Impl::decodeLoop() {
                     deferred = true;  // (the answer is out; the packet waits for the next step)
                     return false;
                 }
-                if (sc.errors > 0 || sc.outOfOrder || !stillWanted() || clock::now() > deadlineAt()) return false;
+                if (sc.errors > 0 || sc.outOfOrder || clock::now() > deadlineAt()) {
+                    ss.continuous = false;
+                    return false;
+                }
+                if (!stillWanted()) {
+                    deferred = true;  // (Play goes on with this session: the packet comes first then)
+                    return false;
+                }
                 if (sc.got == before) std::this_thread::sleep_for(std::chrono::milliseconds(++spins < 10 ? 1 : 2));
             }
         };
@@ -4761,7 +4773,7 @@ void MediaEngine::Impl::decodeLoop() {
             }
             const bool ok = send(feed);
             if (feed == feedPacket) av_packet_unref(feedPacket);
-            if (!ok && deferred) return true;  // (not sent: the answer came out meanwhile)
+            if (!ok && deferred) return true;  // (not sent: the answer came out, or the step is not wanted any more)
             if (!ok) return false;
             ++pushes;
             ss.copies.push_back(keyPts);
@@ -4773,6 +4785,13 @@ void MediaEngine::Impl::decodeLoop() {
             if (pollErrs.load(std::memory_order_relaxed) != pollErrs0) return "POLLERR";
             if (clock::now() > deadlineAt()) return "too slow";
             return nullptr;
+        };
+        // The step is not wanted any more (Play, a seek, close): what it fed stays in the session, for Play to go on
+        // from, unless something was wrong with it.
+        const auto cancelled = [&] {
+            if (stillWanted()) return false;
+            if (trouble() != nullptr) ss.continuous = false;
+            return true;
         };
 
         // 2. Forward from the end of the session's run: feed on.
@@ -4798,7 +4817,7 @@ void MediaEngine::Impl::decodeLoop() {
                     answer(sc.firstAbove, false);
                     return;
                 }
-                if (!stillWanted()) return;
+                if (cancelled()) return;
                 if (const char* why = trouble()) {
                     handOver(why, true);
                     return;
@@ -4967,7 +4986,7 @@ void MediaEngine::Impl::decodeLoop() {
                 answer(sc.firstAbove, false);
                 return;
             }
-            if (!stillWanted()) return;
+            if (cancelled()) return;
             if (const char* why = trouble()) {
                 handOver(why, true);
                 return;
@@ -4975,6 +4994,13 @@ void MediaEngine::Impl::decodeLoop() {
             if (targetKnown && extra > decoder_policy::kStepHwMaxExtraFeed) {
                 handOver("the picture did not come out", true);
                 return;
+            }
+            if (stepHeldValid) {
+                // (Play and Pause at once while it could not be sent: the scan goes on, with this packet first.)
+                av_packet_unref(stepPkt);
+                av_packet_move_ref(stepPkt, stepHeld);
+                stepHeldValid = false;
+                havePacket = true;
             }
             if (!havePacket && !ss.demuxEnd) {
                 const int r = readVideo();
