@@ -459,6 +459,14 @@ private:
             if (av_new_packet(pkt, static_cast<int>(bytes->size())) < 0) return;
             std::memcpy(pkt->data, bytes->data(), bytes->size());
             pkt->pts = pts;
+            // HEVC, an end-of-sequence unit first and a CRA behind it: a new sequence, and what was not given out
+            // yet is discarded (H.265 C.5.2.2). libavcodec keeps the old pictures as references there and then
+            // refuses the new ones with the same numbers, so it is emptied by hand.
+            const uint8_t* b = bytes->data();
+            if (coded_ == V4L2_PIX_FMT_HEVC && bytes->size() > 5 && b[0] == 0 && b[1] == 0 &&
+                ((b[2] == 1 && (b[3] >> 1) == 36) || (b[2] == 0 && b[3] == 1 && (b[4] >> 1) == 36))) {
+                avcodec_flush_buffers(dec_);
+            }
         }
         avcodec_send_packet(dec_, pkt);
         av_packet_free(&pkt);

@@ -306,6 +306,8 @@ inline const char* stepHwRefusal(const StepHwConditions& c) {
 // seek that Play makes is the recovery, as before.
 inline constexpr int kStepHwMaxPushes = 2;       // keyframe copies sent at the file's end per step
 inline constexpr int kStepHwMaxExtraFeed = 32;   // packets fed after the target is known, waiting for it
+// Jumps to open-GOP HEVC keyframes (CRA), behind an end-of-sequence unit and without their RASL pictures.
+inline constexpr bool kStepHwCra = false;
 inline constexpr int kStepHwMaxKeyframesBack = 8;  // keyframes tried further back for one backward step
 
 struct StepHwOutcome {
@@ -340,6 +342,42 @@ inline int64_t stepHwSendIntervalUs(long long pixels, double budgetPxPerSec) {
     if (budgetPxPerSec <= 0.0 || pixels <= 0) return 0;
     const double budget = budgetPxPerSec > kStepHwMinBudget ? budgetPxPerSec : kStepHwMinBudget;
     return static_cast<int64_t>(static_cast<double>(pixels) * 1e6 / budget);
+}
+
+// ---- 6b. Play after hardware steps, on the same session ----------------------------------------------
+//
+// docs/FRAME_STEP.md "Play after hardware steps". The session ran on only as far as the steps fed it, so Play
+// can go on from there: the window's pictures after the shown one are shown next, the session gives the
+// ones after those, and nothing is opened. Only when that joins up exactly; else Play seeks to the shown
+// picture (which reopens the session), as before 2026-12-22. PIXELVR_STEP_RESUME=0 turns it off.
+inline constexpr bool kStepResumeInPlace = true;
+// A session that stands this many pictures before the shown one is fed on to it (no jump, no reopen): cheaper
+// than decoding a GOP again, and never a jump to a keyframe the session may still hold a picture of.
+inline constexpr int kStepFeedOnPictures = 24;
+
+struct StepResumeConditions {
+    bool enabled = kStepResumeInPlace;
+    bool sessionUsable = false;     // a session is open, not drained, nothing is failing
+    bool continuous = false;        // what it gives out next follows lastOut, nothing skipped
+    bool demuxAtEnd = false;        // the file's end was read (or a keyframe copy sent to push it out)
+    bool soundKept = true;          // the sound read while stepping is still there
+    int64_t shown = 0;              // the picture on the screen (all three in stream ticks)
+    int64_t lastOut = 0;            // the newest picture the session gave out
+    int64_t chainEnd = 0;           // the window's unbroken run of pictures from `shown` on ends here (or `shown`)
+    int64_t maxBehind = 0;          // kStepFeedOnPictures in ticks
+};
+
+// Why Play has to seek, or nullptr: it goes on where the session stands. Pictures the session still gives
+// out up to `chainEnd` are then repeats of the window's and are left out.
+inline const char* stepResumeRefusal(const StepResumeConditions& c) {
+    if (!c.enabled) return "switched off";
+    if (!c.sessionUsable) return "the hardware session cannot go on";
+    if (!c.continuous) return "the session stands elsewhere";
+    if (c.demuxAtEnd) return "the file's end was reached";
+    if (!c.soundKept) return "the sound was not kept";
+    if (c.lastOut > c.chainEnd) return "a picture after the shown one is gone";
+    if (c.lastOut < c.shown && c.shown - c.lastOut > c.maxBehind) return "the session is too far behind";
+    return nullptr;
 }
 
 // ---- 7. A hardware session that starts but gives no picture -----------------------------------------

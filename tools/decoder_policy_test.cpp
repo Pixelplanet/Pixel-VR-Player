@@ -353,6 +353,33 @@ int main(int argc, char** argv) {
                stepHwSendIntervalUs(3840ll * 2160, 1.0) == stepHwSendIntervalUs(3840ll * 2160, kStepHwMinBudget), true);
     }
 
+    // ---- Play after hardware steps: on the same session, or by a seek ---------------------------------
+    {
+        StepResumeConditions ok;  // 100 shown, 101..104 in the window, the session gave out up to 104
+        ok.enabled = true;
+        ok.sessionUsable = ok.continuous = true;
+        ok.shown = 100;
+        ok.chainEnd = ok.lastOut = 104;
+        ok.maxBehind = 24;
+        const auto with = [&](auto set) {
+            StepResumeConditions c = ok;
+            set(c);
+            return stepResumeRefusal(c) == nullptr;
+        };
+        using C = StepResumeConditions;
+        expect("play: goes on", with([](C&) {}), true);
+        expect("play: nothing after the shown one yet", with([](C& c) { c.chainEnd = c.lastOut = c.shown; }), true);
+        expect("play: the session is behind the window", with([](C& c) { c.lastOut = 101; }), true);
+        expect("play: a little behind the shown picture", with([](C& c) { c.lastOut = 80; }), true);
+        expect("play: too far behind", with([](C& c) { c.lastOut = 75; }), false);
+        expect("play: a picture after the shown one was let go", with([](C& c) { c.chainEnd = 102; }), false);
+        expect("play: switched off", with([](C& c) { c.enabled = false; }), false);
+        expect("play: the session was given up or drained", with([](C& c) { c.sessionUsable = false; }), false);
+        expect("play: a jump that was cut short", with([](C& c) { c.continuous = false; }), false);
+        expect("play: the file's end was read", with([](C& c) { c.demuxAtEnd = true; }), false);
+        expect("play: sound not kept", with([](C& c) { c.soundKept = false; }), false);
+    }
+
     // ---- frame steps: keyframe kinds a jump may land on ----------------------------------------------
     {
         using namespace pixelvr::keyframe_feed;
@@ -375,6 +402,8 @@ int main(int argc, char** argv) {
         expect("kind: HEVC BLA_N_LP", kindOf(hevc(18)) == KeyframeKind::Bla, true);
         expect("kind: HEVC TRAIL is unknown", kindOf(hevc(1)) == KeyframeKind::Unknown, true);
         expect("kind: CRA not jumpable", hwJumpable(KeyframeKind::Cra), false);
+        expect("kind: CRA jumpable when open GOPs are on", hwJumpable(KeyframeKind::Cra, true), true);
+        expect("kind: H.264 recovery point never", hwJumpable(KeyframeKind::NonIdrI, true), false);
         expect("kind: BLA jumpable", hwJumpable(KeyframeKind::Bla), true);
         expect("kind: AV1 key jumpable", hwJumpable(KeyframeKind::Av1Key), true);
         expect("kind: unknown not jumpable", hwJumpable(KeyframeKind::Unknown), false);

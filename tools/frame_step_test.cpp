@@ -13,6 +13,7 @@
 #include <iterator>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <random>
 #include <string>
 #include <string_view>
@@ -24,6 +25,7 @@
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
+#include <libswresample/swresample.h>
 }
 
 namespace {
@@ -573,8 +575,28 @@ void printStepStats(const char* when, const MediaEngine& media) {
     std::cout << "Step stats " << when << ": " << (st.hardware ? "hardware session" : "software") << ", " << st.steps
               << " hw steps (" << st.windowHits << " from the window, " << st.scans << " scans, slowest " << st.maxScanMs
               << " ms), fed " << st.fed << ", stale " << st.stale << ", pushes " << st.pushes << ", edges " << st.edges
-              << ", handed to software " << st.handedOver << ", hw opens " << media.decoderOpenCount()
+              << ", handed to software " << st.handedOver << ", Play in place " << st.playsInPlace << " / by seek "
+              << st.playsBySeek << (st.playWhy.empty() ? "" : " (" + st.playWhy + ")") << ", hw opens " << media.decoderOpenCount()
               << (st.why.empty() ? "" : " (" + st.why + ")") << '\n';
+}
+
+// Play, and what it did (docs/FRAME_STEP.md "Play after hardware steps"). Plain: no step came before it.
+enum class PlayKind { Plain, InPlace, Seek };
+PlayKind pressPlay(MediaEngine& media) {
+    const bool hw = media.stepUsesHardware();
+    const auto before = media.stepStats();
+    media.setPaused(false);
+    if (!hw) return media.seekPending() ? PlayKind::Seek : PlayKind::Plain;
+    // (The decode thread decides, within a packet's time.)
+    const auto until = Clock::now() + 5s;
+    while (Clock::now() < until) {
+        const auto st = media.stepStats();
+        if (st.playsInPlace > before.playsInPlace) return PlayKind::InPlace;
+        if (st.playsBySeek > before.playsBySeek) return PlayKind::Seek;
+        std::this_thread::sleep_for(200us);
+    }
+    std::cout << "(Play after hardware steps: no decision)\n";
+    return PlayKind::Plain;
 }
 
 bool run(const char* path, double at, int n, bool pairs, bool edges, int holdMs, const StepOptions& opt) {
@@ -721,8 +743,23 @@ bool run(const char* path, double at, int n, bool pairs, bool edges, int holdMs,
         if (!noNewOpens("--mixed: the steps opened a decoder or went to software")) return false;
     }
 
+    // Play from the shown picture `stamp`: on the same session the next picture comes first and nothing is
+    // opened; after a seek `stamp` itself. Paused again on that picture.
     const auto playAt = [&](int64_t stamp) {
-        media.setPaused(false);
+        const uint32_t opensBefore = media.decoderOpenCount();
+        const auto t0 = Clock::now();
+        const PlayKind kind = pressPlay(media);
+        if (kind == PlayKind::InPlace) {
+            const auto next = std::upper_bound(reference.stamps.begin(), reference.stamps.end(), stamp);
+            if (!check(next != reference.stamps.end(), "Play went on in place from the last picture") ||
+                !check(!media.seekPending() && consumer.wait(media), "Play in place showed no picture")) return false;
+            media.setPaused(true);
+            std::cout << "Play in place at " << stamp << " ticks: next " << consumer.stamp << ", expected " << *next << ", "
+                      << std::chrono::duration<double, std::milli>(Clock::now() - t0).count() << " ms\n";
+            return check(consumer.stamp == *next, "Play in place did not go on with the next picture") && pictureMatches(*next) &&
+                   check(media.decoderOpenCount() == opensBefore, "Play in place opened a decoder session");
+        }
+        if (opt.mode == 1) std::cout << "(Play seeks: " << media.stepStats().playWhy << ")\n";
         if (!check(media.seekPending() && consumer.wait(media) && !media.seekPending(),
                    "Play did not complete its seek on the first presented frame")) return false;
         std::cout << "Play at " << consumer.stamp << " ticks, expected " << stamp << '\n';
@@ -742,7 +779,7 @@ bool run(const char* path, double at, int n, bool pairs, bool edges, int holdMs,
     }
     if (!playAt(*resume)) return false;
     std::vector<double> mainForward;
-    expected = resume;
+    expected = std::lower_bound(reference.stamps.begin(), reference.stamps.end(), consumer.stamp);
     for (int i = 0; i < n && std::next(expected) != reference.stamps.end(); ++i) {
         if (!step(1, *++expected, mainForward)) return false;
     }
@@ -1017,7 +1054,7 @@ bool runCancel(const char* path, long seed, int rounds, int limitMs, bool looseS
                      "a picture differs from the straight decode's");
     };
     const auto body = [&] {
-        std::vector<double> seeks, plays;
+        std::vector<double> seeks, plays, placed;
         int cancelled = 0;
         for (int r = 0; r < rounds; ++r) {
             const int64_t target = reference.stamps[static_cast<size_t>(roll(static_cast<int>(reference.stamps.size())))];
@@ -1049,8 +1086,17 @@ bool runCancel(const char* path, long seed, int rounds, int limitMs, bool looseS
                 if (media->seekPending() && !settle(plays, "Play during a seek")) return false;
             } else {
                 const int64_t shown = consumer.stamp;
-                media->setPaused(false);
-                if (media->seekPending()) {  // (no step had begun: nothing to seek for)
+                const uint32_t opens = media->decoderOpenCount();
+                const PlayKind kind = pressPlay(*media);
+                const auto next = std::upper_bound(reference.stamps.begin(), reference.stamps.end(), shown);
+                if (kind == PlayKind::InPlace && next != reference.stamps.end()) {
+                    if (!settle(placed, "Play in place")) return false;
+                    if (!check(consumer.stamp == *next, "Play in place did not go on with the next picture") ||
+                        !check(media->decoderOpenCount() == opens, "Play in place opened a decoder session")) {
+                        std::cout << "(round " << r << ": at " << consumer.stamp << ", shown before " << shown << ")\n";
+                        return false;
+                    }
+                } else if (media->seekPending()) {  // (no step had begun: nothing to seek for)
                     if (!settle(plays, "Play")) return false;
                     if (!check(consumer.stamp == shown, "Play did not resume at the shown picture")) {
                         std::cout << "(round " << r << ": at " << consumer.stamp << ", shown before " << shown << ")\n";
@@ -1073,6 +1119,7 @@ bool runCancel(const char* path, long seed, int rounds, int limitMs, bool looseS
         }
         reportLatencies("Paused seek to picture", seeks);
         reportLatencies("Play to picture", plays);
+        reportLatencies("Play in place to the next picture", placed);
         printStepStats("at the end", *media);
         std::cout << cancelled << " steps were still busy when they were cut short\n";
         return true;
@@ -1095,6 +1142,387 @@ bool runCancel(const char* path, long seed, int rounds, int limitMs, bool looseS
     if (ok) std::cout << "PASS: " << rounds << " rounds of cancelled steps\n";
     return ok;
 }
+
+// The file's first audio track, decoded straight through as the engine converts it (48 kHz, 16 bit): left channel.
+struct SoundReference {
+    std::vector<int16_t> pcm;
+    double start = 0.0;  // the time of pcm[0]
+
+    bool decode(const char* path, int streamIndex) {
+        AVFormatContext* format = nullptr;
+        AVCodecContext* codec = nullptr;
+        SwrContext* swr = nullptr;
+        AVPacket* packet = av_packet_alloc();
+        AVFrame* frame = av_frame_alloc();
+        bool ok = false;
+        do {
+            if (avformat_open_input(&format, path, nullptr, nullptr) < 0 || avformat_find_stream_info(format, nullptr) < 0) break;
+            if (streamIndex < 0 || streamIndex >= static_cast<int>(format->nb_streams)) break;
+            const AVStream* s = format->streams[streamIndex];
+            const AVCodec* dec = avcodec_find_decoder(s->codecpar->codec_id);
+            codec = dec ? avcodec_alloc_context3(dec) : nullptr;
+            if (!codec || avcodec_parameters_to_context(codec, s->codecpar) < 0) break;
+            codec->pkt_timebase = s->time_base;
+            if (avcodec_open2(codec, dec, nullptr) < 0) break;
+            AVChannelLayout stereo;
+            av_channel_layout_default(&stereo, 2);
+            bool first = true;
+            const auto take = [&] {
+                while (avcodec_receive_frame(codec, frame) == 0) {
+                    if (swr == nullptr && (swr_alloc_set_opts2(&swr, &stereo, AV_SAMPLE_FMT_S16, 48000, &frame->ch_layout,
+                                                               static_cast<AVSampleFormat>(frame->format), frame->sample_rate, 0, nullptr) != 0 ||
+                                           swr_init(swr) < 0)) return;
+                    if (first && frame->pts != AV_NOPTS_VALUE) start = frame->pts * av_q2d(s->time_base);
+                    first = false;
+                    std::vector<int16_t> out(static_cast<size_t>(std::max(0, swr_get_out_samples(swr, frame->nb_samples))) * 2);
+                    uint8_t* planes[1] = {reinterpret_cast<uint8_t*>(out.data())};
+                    const int got = swr_convert(swr, planes, static_cast<int>(out.size() / 2),
+                                                const_cast<const uint8_t**>(frame->extended_data), frame->nb_samples);
+                    for (int i = 0; i < got; ++i) pcm.push_back(out[static_cast<size_t>(i) * 2]);
+                }
+            };
+            while (av_read_frame(format, packet) >= 0) {
+                if (packet->stream_index == streamIndex && avcodec_send_packet(codec, packet) >= 0) take();
+                av_packet_unref(packet);
+            }
+            avcodec_send_packet(codec, nullptr);
+            take();
+            ok = !pcm.empty();
+        } while (false);
+        swr_free(&swr);
+        av_frame_free(&frame);
+        av_packet_free(&packet);
+        avcodec_free_context(&codec);
+        avformat_close_input(&format);
+        return ok;
+    }
+    // Where in the file `n` samples of sound are from, looked for between t0 and t1 (normalised correlation; NAN
+    // when nothing there is alike enough).
+    double find(const int16_t* x, size_t n, double t0, double t1, double& match) const {
+        double xx = 0.0;
+        for (size_t i = 0; i < n; ++i) xx += static_cast<double>(x[i]) * x[i];
+        match = 0.0;
+        double at = NAN;
+        const long lo = std::max(0L, std::lround((t0 - start) * 48000.0));
+        const long hi = std::min(static_cast<long>(pcm.size()) - static_cast<long>(n), std::lround((t1 - start) * 48000.0));
+        for (long k = lo; k <= hi; ++k) {
+            double xy = 0.0, yy = 0.0;
+            const int16_t* y = pcm.data() + k;
+            for (size_t i = 0; i < n; ++i) {
+                xy += static_cast<double>(x[i]) * y[i];
+                yy += static_cast<double>(y[i]) * y[i];
+            }
+            const double c = xx > 0.0 && yy > 0.0 ? xy / std::sqrt(xx * yy) : 0.0;
+            if (c > match) {
+                match = c;
+                at = start + k / 48000.0;
+            }
+        }
+        return match >= 0.8 ? at : NAN;
+    }
+};
+
+// --resume: Play after frame steps on the hardware session goes on with that session. Each case steps, presses
+// Play and checks: the first new picture is exactly the next one (pixels too with --checksum), playback goes on
+// without a gap, no decoder is opened, the sound begins at the shown picture and stays in step with the
+// pictures (needs a file with a noise-like sound track: the tool finds the samples it hears in the file), the
+// subtitles are the ones of the moment (a track with one line per second, "line <second>"). Then the ways out
+// of it: steps, Play and Pause in quick succession, Play over a running step, a scrub right after Play, the
+// file's end and a loop to the start. --expect-seek: with PIXELVR_STEP_RESUME=0, the same through the seek (for
+// comparison; one decoder open per Play).
+bool runResume(const char* path, double at, int n, bool expectSeek, const StepOptions& opt) {
+    if (opt.checksum) unsetenv("PIXELVR_DRM_PRIME");
+    struct Heard {
+        Clock::time_point when;
+        size_t at;  // index into `sound`
+    };
+    std::mutex soundMutex;
+    std::vector<int16_t> sound;  // left channel
+    std::vector<Heard> chunks;
+    MediaEngine media;
+    media.setStepPathMode(opt.mode);
+#ifdef PIXELVR_HAVE_PULSE
+    media.setAudioSinkForTest([&](const int16_t* s, size_t frames) {
+        std::lock_guard<std::mutex> lock(soundMutex);
+        chunks.push_back({Clock::now(), sound.size()});
+        for (size_t i = 0; i < frames; ++i) sound.push_back(s[2 * i]);
+    });
+#endif
+    if (!check(media.open(path), "could not open video")) return false;
+    media.setPaused(true);
+    Reference reference;
+    reference.hashing = opt.checksum;
+    if (!check(reference.decode(path, media.currentVideoStream(), false), "straight decode failed")) return false;
+    if (opt.checksum && !check(reference.hashable, "--checksum: the straight decode is not 8-bit 4:2:0")) return false;
+    SoundReference file;
+    const bool haveSound = !media.audioStreams().empty() && file.decode(path, media.currentAudioStream());
+    const bool haveLines = !media.subtitleStreams().empty();
+    if (haveLines) media.setSubtitleStream(media.subtitleStreams().front().index);
+    const double frameDur = 1.0 / std::max(1.0, media.frameRate());
+    std::cout << std::fixed << std::setprecision(3) << "Decoder: " << media.codecName() << (media.drmActive() ? " (zero-copy)" : "")
+              << " | " << reference.stamps.size() << " pictures | sound " << (haveSound ? "yes" : "no") << " | subtitles "
+              << (haveLines ? "yes" : "no") << '\n';
+    Consumer consumer;
+    consumer.hashing = opt.checksum;
+    const auto indexOf = [&](int64_t stamp) {
+        return static_cast<size_t>(std::lower_bound(reference.stamps.begin(), reference.stamps.end(), stamp) - reference.stamps.begin());
+    };
+    const auto pictureMatches = [&] {
+        if (!opt.checksum) return true;
+        const auto it = reference.hashes.find(consumer.stamp);
+        return check(consumer.hashed && it != reference.hashes.end() && it->second == consumer.hash,
+                     "a picture differs from the straight decode's");
+    };
+    auto lastOpen = Clock::now();
+    uint32_t opensSeen = media.decoderOpenCount();
+    // (Every seek opens a session: on the hardware never sooner than 1.6 s after the last one.)
+    const auto openGap = [&] {
+        if (media.decoderOpenCount() != opensSeen) {
+            opensSeen = media.decoderOpenCount();
+            lastOpen = Clock::now();
+        }
+        while (Clock::now() - lastOpen < 1600ms) {
+            consumer.poll(media);
+            std::this_thread::sleep_for(1ms);
+        }
+    };
+    const auto seekTo = [&](double t) {
+        media.setPaused(true);
+        openGap();
+        media.seek(t);
+        const bool ok = consumer.wait(media, true);
+        openGap();
+        return check(ok, "a paused seek showed no picture") && pictureMatches();
+    };
+    const auto steps = [&](int direction, int count) {
+        for (int i = 0; i < count; ++i) {
+            const size_t k = indexOf(consumer.stamp);
+            if (!check(direction < 0 ? media.stepBackward() : media.stepForward(), "a step was refused") ||
+                !check(consumer.wait(media), "a step showed no picture") ||
+                !check(consumer.stamp == reference.stamps[direction < 0 ? k - 1 : k + 1], "a step showed another picture") ||
+                !pictureMatches()) return false;
+        }
+        return true;
+    };
+    // The picture on the screen is reference.stamps[k]: Play, then `watch` seconds of playback.
+    std::vector<double> firstMs, firstSound, avOffsets;
+    const auto playFrom = [&](const char* what, double watch) {
+        const size_t k = indexOf(consumer.stamp);
+        const double shown = consumer.stamp * reference.tick;
+        const uint32_t opens = media.decoderOpenCount();
+        const uint64_t late = media.lateFrames();
+        size_t soundFrom = 0, chunksFrom = 0;
+        {
+            std::lock_guard<std::mutex> lock(soundMutex);
+            soundFrom = sound.size();
+            chunksFrom = chunks.size();
+        }
+        if (expectSeek) openGap();
+        const auto t0 = Clock::now();
+        const PlayKind kind = pressPlay(media);
+        if (!check(kind == (expectSeek ? PlayKind::Seek : PlayKind::InPlace), expectSeek ? "Play did not seek" : "Play did not go on in place")) {
+            std::cout << "(" << what << ": " << media.stepStats().playWhy << ")\n";
+            return false;
+        }
+        size_t want = expectSeek ? k : k + 1;
+        size_t skipped = 0;
+        int pictures = 0;
+        double ms = 0.0;
+        Clock::time_point firstAt{};
+        double firstPts = 0.0;
+        int wrongLines = 0, lines = 0;
+        const auto limit = t0 + 10s;
+        for (;;) {
+            const auto now = Clock::now();
+            if (consumer.poll(media)) {
+                const size_t got = indexOf(consumer.stamp);
+                if (pictures == 0) {
+                    ms = std::chrono::duration<double, std::milli>(now - t0).count();
+                    firstAt = now;
+                    firstPts = consumer.stamp * reference.tick;
+                    if (!check(got == want && reference.stamps[got] == consumer.stamp, "the first picture after Play is not the expected one")) {
+                        std::cout << "(" << what << ": shown " << shown << ", then " << firstPts << ")\n";
+                        return false;
+                    }
+                } else {
+                    if (!check(got >= want, "playback repeated a picture or went back")) return false;
+                    skipped += got - want;
+                }
+                want = got + 1;
+                ++pictures;
+                if (!pictureMatches()) return false;
+                if (haveLines && consumer.stamp * reference.tick < media.duration() - 1.0) {
+                    // (A moment for the reader that fetches what began before.)
+                    const double t = consumer.stamp * reference.tick;
+                    if (std::chrono::duration<double>(now - firstAt).count() > 0.35 && std::fmod(t, 1.0) > 0.1 && std::fmod(t, 1.0) < 0.9) {
+                        std::string line;
+                        media.subtitleAt(t, line, true);
+                        ++lines;
+                        if (line != "line " + std::to_string(static_cast<int>(t))) ++wrongLines;
+                    }
+                }
+            }
+            if (pictures > 0 && std::chrono::duration<double>(now - firstAt).count() >= watch) break;
+            if (media.eof() || now > limit) break;
+            std::this_thread::sleep_for(500us);
+        }
+        if (!check(pictures > 0, "no picture after Play")) return false;
+        opensSeen = expectSeek ? opensSeen : opens;
+        if (!check(media.decoderOpenCount() == opens + (expectSeek ? 1 : 0), "Play opened a decoder session")) return false;
+        firstMs.push_back(ms);
+        std::cout << what << ": shown " << shown << ", first picture " << firstPts << " after " << ms << " ms, " << pictures
+                  << " pictures, " << skipped << " skipped (" << (media.lateFrames() - late) << " late)";
+        bool ok = check(skipped <= static_cast<size_t>(std::max(1.0, 0.04 * pictures)), "playback after Play skipped pictures");
+        if (haveSound && watch >= 0.4) {
+            std::lock_guard<std::mutex> lock(soundMutex);
+            const size_t have = sound.size() - soundFrom;
+            if (!check(have >= 9600 && chunks.size() > chunksFrom, "no sound after Play")) return false;
+            // The first sound heard, and one about 60 % on: where in the file they are from, against the picture clock
+            // (the engine writes a sample 45 ms before it is due).
+            double match = 0.0;
+            const double begins = file.find(sound.data() + soundFrom + 480, 2048, shown - 0.7, shown + 1.0, match) - 480 / 48000.0;
+            firstSound.push_back((begins - shown) * 1000.0);
+            const Heard& c = chunks[chunksFrom + (chunks.size() - chunksFrom) * 6 / 10];
+            const double clockThere = firstPts + std::chrono::duration<double>(c.when - firstAt).count() + 0.045;
+            double match2 = 0.0;
+            const double heard = sound.size() - c.at >= 2048 ? file.find(sound.data() + c.at, 2048, clockThere - 0.7, clockThere + 0.7, match2) : NAN;
+            avOffsets.push_back((heard - clockThere) * 1000.0);
+            std::cout << "; sound begins " << firstSound.back() << " ms from the shown picture (match " << match << "), later "
+                      << avOffsets.back() << " ms ahead of the pictures (match " << match2 << ")";
+            ok = check(std::abs(begins - shown) <= frameDur, "the sound does not begin at the shown picture") && ok;
+            ok = check(std::abs(heard - clockThere) <= frameDur + 0.015, "sound and pictures are apart") && ok;
+        }
+        if (haveLines) {
+            std::cout << "; " << lines << " subtitle checks, " << wrongLines << " wrong";
+            ok = check(wrongLines == 0, "the wrong subtitle was shown after Play") && ok;
+        }
+        std::cout << '\n';
+        return ok;
+    };
+    const auto pause = [&] {
+        media.setPaused(true);
+        while (consumer.poll(media)) {}
+    };
+
+    // 1. Steps on, back, back and on, and back over a keyframe; Play each time, on the one session.
+    if (!seekTo(at)) return false;
+    if (!steps(1, n) || !playFrom("Forward steps", 1.0)) return false;
+    pause();
+    if (!steps(-1, n) || !playFrom("Back steps", 1.0)) return false;
+    pause();
+    if (!steps(-1, n) || !steps(1, std::max(1, n / 2)) || !playFrom("Back and forward", 1.0)) return false;
+    pause();
+    {
+        // (To the picture two before the keyframe at or before here, and Play over it.)
+        const auto key = std::upper_bound(reference.keys.begin(), reference.keys.end(), consumer.stamp);
+        if (key != reference.keys.begin()) {
+            const size_t to = indexOf(*std::prev(key));
+            const size_t from = indexOf(consumer.stamp);
+            if (to >= 3 && from > to) {
+                if (from - to > 60) {
+                    if (!seekTo(reference.stamps[to + 3] * reference.tick)) return false;
+                }
+                if (!steps(-1, static_cast<int>(indexOf(consumer.stamp) - (to - 2))) || !playFrom("Back over a keyframe", 1.0)) return false;
+                pause();
+            }
+        }
+    }
+    // 2. Play, Pause and a step in quick succession: never another picture than the neighbour.
+    if (!expectSeek) {
+        const uint32_t opens = media.decoderOpenCount();
+        std::mt19937 rng(7);
+        for (int i = 0; i < 40; ++i) {
+            const size_t k = indexOf(consumer.stamp);
+            const int d = rng() % 2 ? 1 : -1;
+            if (k < 2 || k + 40 > reference.stamps.size()) break;
+            if (media.decoderOpenCount() - opens >= 3) {  // (Plays that had to seek; the engine keeps 1.5 s between them)
+                std::cout << "(stopped after " << i << " rounds: 3 sessions opened)\n";
+                break;
+            }
+            if (!check(d < 0 ? media.stepBackward() : media.stepForward(), "a step after Play and Pause was refused")) return false;
+            if (rng() % 3 != 0) {  // (else Play over the running step)
+                if (!check(consumer.wait(media) && consumer.stamp == reference.stamps[d < 0 ? k - 1 : k + 1], "a step after Play and Pause showed another picture")) {
+                    std::cout << "(round " << i << ", " << (d < 0 ? "back" : "forward") << " from " << reference.stamps[k] << " to " << consumer.stamp << ")\n";
+                    printStepStats("there", media);
+                    return false;
+                }
+                if (!pictureMatches()) return false;
+            }
+            media.setPaused(false);
+            const auto until = Clock::now() + std::chrono::milliseconds(rng() % 4 == 0 ? 0 : rng() % 90);
+            size_t last = indexOf(consumer.stamp);
+            while (Clock::now() < until) {
+                if (consumer.poll(media)) {
+                    const size_t got = indexOf(consumer.stamp);
+                    if (!check(got == last + 1 || (got > last && got <= last + 3), "Play in quick succession did not go on with the next picture")) {
+                        std::cout << "(round " << i << ": " << reference.stamps[last] << " then " << consumer.stamp << ")\n";
+                        return false;
+                    }
+                    last = got;
+                }
+                std::this_thread::sleep_for(1ms);
+            }
+            media.setPaused(true);
+            // (A seek of Play's own, over a cancelled scan, first shows the picture that was up.)
+            const auto settle = Clock::now() + 5s;
+            std::this_thread::sleep_for(5ms);
+            while (media.seekPending() && Clock::now() < settle) {
+                consumer.poll(media);
+                std::this_thread::sleep_for(1ms);
+            }
+        }
+        std::cout << "Quick Play / Pause / step: " << (media.decoderOpenCount() - opens) << " sessions opened\n";
+        printStepStats("after the quick succession", media);
+        if (!steps(-1, 2) || !playFrom("After the quick succession", 1.0)) return false;
+        pause();
+    }
+    // 3. A scrub right after Play.
+    if (!steps(-1, 2)) return false;
+    media.setPaused(false);
+    if (!check(media.beginScrub() && !media.paused(), "beginScrub right after Play was refused")) return false;
+    if (media.scrubPreview(at * 0.5)) {
+        const auto until = Clock::now() + 5s;
+        while (media.scrubPreviewBusy() && Clock::now() < until) {
+            consumer.poll(media);
+            std::this_thread::sleep_for(1ms);
+        }
+    }
+    while (consumer.poll(media)) {}
+    openGap();
+    {
+        const double release = reference.stamps[indexOf(static_cast<int64_t>(at / reference.tick))] * reference.tick;
+        media.endScrub(release);
+        if (!check(consumer.wait(media, true) && std::abs(consumer.stamp * reference.tick - release) < 0.5 * frameDur && !media.paused(),
+                   "the scrub's release after Play is not exact")) return false;
+        std::cout << "Scrub right after Play: released at " << consumer.stamp * reference.tick << '\n';
+    }
+    // 4. On to the end of the file, and from the start again.
+    {
+        const size_t count = reference.stamps.size();
+        if (!seekTo(reference.stamps[count - 1 - static_cast<size_t>(1.2 / frameDur)] * reference.tick)) return false;
+        if (!steps(-1, 3)) return false;
+        const uint32_t opens = media.decoderOpenCount();
+        if (expectSeek) openGap();
+        const PlayKind kind = pressPlay(media);
+        if (!check(kind == (expectSeek ? PlayKind::Seek : PlayKind::InPlace), "Play near the end")) return false;
+        const auto until = Clock::now() + 12s;
+        while (Clock::now() < until && !(media.eof() && consumer.stamp == reference.stamps.back())) {
+            consumer.poll(media);
+            std::this_thread::sleep_for(1ms);
+        }
+        if (!check(media.eof() && consumer.stamp == reference.stamps.back(), "playback in place did not reach the last picture and the end")) return false;
+        if (!check(expectSeek || media.decoderOpenCount() == opens, "a session was opened on the way to the end")) return false;
+        openGap();
+        media.seek(0.0);  // (as the loop does)
+        if (!check(consumer.wait(media, true) && consumer.stamp == reference.stamps.front() && !media.eof(), "the loop did not start at the first picture")) return false;
+        std::cout << "To the end and around: fine\n";
+        pause();
+    }
+    reportLatencies("Play to the first picture", firstMs);
+    printStepStats("at the end of the run", media);
+    std::cout << "PASS: Play after frame steps\n";
+    return true;
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1105,6 +1533,7 @@ int main(int argc, char** argv) {
     long cancelSeed = -1;
     int limitMs = 5000;
     bool looseSeek = false;
+    bool resume = false, expectSeek = false;
     const auto number = [&](int& i, double lo, double hi, double& out) {
         if (i + 1 >= argc) return false;
         char* e = nullptr;
@@ -1128,6 +1557,8 @@ int main(int argc, char** argv) {
             if (e == argv[i] || *e != '\0' || stepOpt.mixedSeed < 0) argc = 0;
         }
         else if (flag == "--loose-seek") looseSeek = true;
+        else if (flag == "--resume") resume = true;
+        else if (flag == "--expect-seek") expectSeek = true;
         else if (flag == "--cancel") {
             if (number(i, 0.0, 2e9, v)) cancelSeed = static_cast<long>(v);
             else argc = 0;
@@ -1158,6 +1589,7 @@ int main(int argc, char** argv) {
     if (argc < 4) {
         std::cerr << "usage: frame_step_test <video> <pause-seconds> <steps> [--fs3d] [--edges] [--hold <ms>]\n"
                      "                       [--hw | --cpu] [--checksum] [--mixed <seed>] [--probe] [--power]\n"
+                     "       frame_step_test <video> <pause-seconds> <steps> --resume [--expect-seek] [--hw] [--checksum]\n"
                      "       frame_step_test <video> 0 <rounds> --cancel <seed> [--limit <ms>] [--loose-seek]\n"
                      "                       [--hw | --cpu] [--checksum]\n"
                      "       frame_step_test <video> <release-seconds> <previews> --scrub [--fs3d] [--hw | --cpu]\n"
@@ -1170,6 +1602,7 @@ int main(int argc, char** argv) {
     const long steps = std::strtol(argv[3], &end, 10);
     if (end == argv[3] || *end != '\0' || steps < 1 || steps > 10000) return 2;
     if (cancelSeed >= 0) return runCancel(argv[1], cancelSeed, static_cast<int>(steps), limitMs, looseSeek, stepOpt) ? 0 : 1;
+    if (resume) return runResume(argv[1], seconds, static_cast<int>(steps), expectSeek, stepOpt) ? 0 : 1;
     if (scrub) return runScrub(argv[1], seconds, static_cast<int>(steps), pairs, scrubOpt) ? 0 : 1;
     return run(argv[1], seconds, static_cast<int>(steps), pairs, edges, static_cast<int>(holdMs), stepOpt) ? 0 : 1;
 }
