@@ -77,6 +77,13 @@ start cra_zerocopy 0 "" "PIXELVR_STEP_HW_CRA=1 PIXELVR_DRM_PRIME=1" "$work/hevc_
 start cra_cancel 0 "" "PIXELVR_STEP_HW_CRA=1" "$work/hevc_cra.mp4" 0 40 --cancel 31 --hw --checksum --loose-seek
 start cra_off 0 "" "PIXELVR_STEP_HW_CRA=0" "$work/hevc_cra.mp4" 8 8 --checksum --edges --mixed 23
 finish
+# Play (or Play and Pause at once) over a running backward scan: every picture after it, whatever was read and not sent at that moment.
+start over 0 "" "A=1" "$work/h264.mp4" 0 20 --play-over 41 --checksum
+start over_stall 0 "*:stall@45" "PIXELVR_V4L2_MAX_WAIT=10" "$work/h264.mp4" 0 24 --play-over 42 --checksum
+start over_stall2 0 "*:stall@40" "PIXELVR_V4L2_MAX_WAIT=10" "$work/h264.mp4" 0 24 --play-over 43 --checksum
+start over_stall_zerocopy 0 "*:stall@45" "PIXELVR_V4L2_MAX_WAIT=10 PIXELVR_DRM_PRIME=1" "$work/h264.mp4" 0 24 --play-over 44
+start cancel_stall 0 "*:stall@30" "PIXELVR_V4L2_MAX_WAIT=10" "$work/h264.mp4" 0 40 --cancel 45 --checksum
+finish
 if [[ -n "${HAVE_MAX_WAIT:-}" ]]; then
     # Stock behaviour: the thread never comes back.
     start hang_stock 3 "2:deaf" "PIXELVR_V4L2_MAX_WAIT=0" "$work/h264.mp4" 0 1 --cancel 5 --limit 8000

@@ -15,6 +15,8 @@
 //   once    as silent, but only until the next *different* IDR (the first one sent again stays ignored)
 //   mute    finishes every packet and never gives a picture
 //   nodrain a drain (V4L2_DEC_CMD_STOP) never ends
+//   stall   only slow: the packet <packets> after each IDR takes 350 ms. The input queue is full meanwhile, and
+//           with the bounded wait (third_party/ffmpeg/wait-8.0.patch) avcodec_send_packet says EAGAIN
 // FAKE_V4L2_LOG=1: a line per session on stderr, with the time since the last one was closed / opened.
 
 #include <algorithm>
@@ -85,7 +87,7 @@ constexpr unsigned kMinCapture = 4;
 constexpr size_t kInputSize = 4u << 20;
 constexpr size_t kReadyMax = 4;  // decoded pictures waiting for a capture buffer before input stops
 
-enum class Fault { None, Deaf, Silent, Once, Mute, NoDrain };
+enum class Fault { None, Deaf, Silent, Once, Mute, NoDrain, Stall };
 struct FaultSpec {
     Fault fault = Fault::None;
     int after = 0;
@@ -112,7 +114,7 @@ FaultSpec faultFor(int session) {
             what.resize(at);
         }
         s.fault = what == "deaf" ? Fault::Deaf : what == "silent" ? Fault::Silent : what == "once" ? Fault::Once
-                : what == "mute" ? Fault::Mute : what == "nodrain" ? Fault::NoDrain : Fault::None;
+                : what == "mute" ? Fault::Mute : what == "nodrain" ? Fault::NoDrain : what == "stall" ? Fault::Stall : Fault::None;
         return s;
     }
     return {};
@@ -549,14 +551,17 @@ private:
                 uint64_t id = 0;
                 if (isIdr(bytes.data(), bytes.size(), id)) {
                     ++idrs_;
+                    sinceIdr_ = 0;
                     if (idrs_ == 1) firstIdr_ = id;
                     else if (id != firstIdr_) otherIdr_ = true;
                 }
                 const bool drop = fault_.fault == Fault::Mute || (fault_.fault == Fault::Silent && idrs_ < 2) ||
                                   (fault_.fault == Fault::Once && !otherIdr_);
+                const bool stall = fault_.fault == Fault::Stall && sinceIdr_++ == fault_.after;
                 std::vector<AVFrame*> got;
                 if (!drop) {
                     lk.unlock();
+                    if (stall) std::this_thread::sleep_for(std::chrono::milliseconds(350));
                     decode(&bytes, pts, got);
                     lk.lock();
                     if (stop_ || !in_.streaming || in_.pending.empty()) {
@@ -592,7 +597,7 @@ private:
     uint32_t width_ = 640, height_ = 352;
     bool decodedSize_ = false;
     bool stop_ = false, stopAsked_ = false, flushed_ = false, ended_ = false;
-    int session_ = 0, taken_ = 0, given_ = 0, idrs_ = 0;
+    int session_ = 0, taken_ = 0, given_ = 0, idrs_ = 0, sinceIdr_ = 0;
     uint64_t firstIdr_ = 0;
     bool otherIdr_ = false;
 };

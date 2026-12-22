@@ -152,6 +152,9 @@ decides when Play is pressed (`playAfterSteps`, `decoder_policy::stepResumeRefus
   and discards sound before the shown picture. The clock starts at the shown picture, or waits
   for the first queued one if none is ready yet.
 - **Play, then Pause before the decision**: step mode simply goes on.
+- **Play over a running step**: the scan stops where it is. A packet it had read but could not send
+  yet (the session was full) is kept and sent first. If the scan had met an error, POLLERR, a picture
+  out of order or its deadline, the run does not count as unbroken and Play seeks.
 - **It seeks as before** when the session cannot go on (a software step, the breaker, the
   file's end was read or pushed out), when a picture after the shown one is gone, when the
   sound was not kept, or when the session is too far away. The reason is in the log:
@@ -167,8 +170,16 @@ overrides it for a test.
 subtitle "line <second>" per second: Play after forward steps, back steps, both, and back over a
 keyframe; 40 quick rounds of Play / Pause / step; a scrub right after Play; the end and the loop
 to the start. It compares the pictures with the straight decode, finds the sound's place by
-correlation, and fails on any decoder open. `--expect-seek` with `PIXELVR_STEP_RESUME=0` runs the
-same against the seek.
+correlation, and fails when a measured Play opens a decoder. The 40 quick rounds are different: they
+may open sessions (a Play over a running scan often has to seek), and they end early, with a note,
+once 3 were opened. `--expect-seek` with `PIXELVR_STEP_RESUME=0` runs the same against the seek.
+
+`frame_step_test <clip> 0 <rounds> --play-over <seed>` presses Play at any moment of a backward scan
+that starts late in a GOP and follows playback for 1.2 s. It, `--cancel` and the quick rounds check
+every picture they take: exact pixels with `--checksum`, and none missing but those the engine counted
+as late. `tools/fake_v4l2_test.sh` runs it on a stand-in decoder that stops for 350 ms in each GOP
+(`stall`) with a 10 ms driver wait, so that packets are refused during the scan. Before 2026-12-22 Play
+lost the refused packet there and went on in place over the hole.
 
 Steam Frame, real decoder, one run each, kernel log unchanged. Five measured Plays per run. "First
 picture" is the next picture in place (it cannot be sooner than one frame, 33.3 ms) and the
