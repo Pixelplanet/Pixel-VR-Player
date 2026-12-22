@@ -127,11 +127,13 @@ model, tests it, and packs it as `depth3d/` next to the binary. The installer an
 updater copy that folder as a whole (also over an install that has none); uninstalling
 removes it.
 
+Measured on the same source, arm64, built and packed as in the release:
+
 | | without | with 2D-to-3D |
 | --- | --- | --- |
-| Player binary (arm64, with debug info, FFmpeg not embedded) | 94,018,576 bytes | 96,592,016 bytes (+2.6 MB; +1.4 MB of it code and data) |
+| Player binary (with FFmpeg and debug info) | 111.5 MB | 113.9 MB (+2.5 MB; 1.4 MB of it is code and data) |
 | Model files | - | 12.3 MB (11.4 MB compressed) |
-| Release archive | 38.7 MB (v1.24.0) | about 12.5 MB more |
+| Release archive | 44.8 MB | 57.3 MB (+12.5 MB) |
 
 **Why the model is in the archive** and not a separate download: it adds 11.4 MB, one
 file is downloaded and checked (the archive's sha256), installing from an unpacked
