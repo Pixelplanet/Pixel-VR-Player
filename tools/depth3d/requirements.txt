@@ -6,7 +6,8 @@
 # default (no onnxscript), and its aarch64 wheel is CPU-only (~100 MB). pnnx matches the pinned ncnn
 # (cmake/Depth3DNcnn.cmake). On x86_64, torch also pulls in several GB of CUDA libraries.
 #
-# Regenerate (uv >= 0.8), then run the conversion and tools/depth3d/check_model.sh again:
+# Regenerate (uv >= 0.8), then run the conversion and
+# tools/depth3d/check_model.py <model.param> <depth3d_test> again:
 #   printf 'torch==2.8.0\nnumpy\nonnx\nonnxsim\npnnx==20261020\n' > req.in
 #   uv pip compile --universal --python-version 3.13 --only-binary :all: --generate-hashes --no-header \
 #      req.in -o requirements.txt

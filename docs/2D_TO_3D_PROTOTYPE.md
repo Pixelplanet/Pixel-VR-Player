@@ -263,7 +263,8 @@ refused.
 
 A missing, cut off or damaged model never stops the player: videos and pictures stay flat,
 the pill goes, Settings shows **Model unavailable** and how to repair it (install the player
-again, which brings the shipped model back), and the log has the reason
+again, which brings the shipped model back; for your own model, delete
+`~/.local/share/pixelvr/depth3d/` and restart, because it is used first), and the log has the reason
 (`2D3D: model load failed: ...`). Files that change while the player runs are tried again.
 
 ## Model and licenses
@@ -333,7 +334,8 @@ release installed:
    crash, 3D becomes unavailable. The same with a picture and **2D to 3D for Pictures** on.
    Run `install.sh` again to repair it.
 7. Own model: move the folder of step 1 back, restart. The `using the shipped` line is gone;
-   if 3D is unavailable now, that model does not fit this build: delete it.
+   if 3D is unavailable now, that model does not fit this build: Settings says to delete the
+   folder and restart.
 8. `~/PixelVRPlayer/uninstall.sh` removes `depth3d/` and keeps `~/.local/share/pixelvr`.
 
 ### In-headset test plan (1080p & 4K flat videos)

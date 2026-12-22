@@ -482,6 +482,19 @@ struct Depth3DAppTest {
         ok = ok && check(!flat.settings_.depth3dModelPresent() &&
                              flat.settings_.status().find("install the player again") != std::string::npos,
                          "Settings says what to do");
+        // The user's own damaged model: installing again would not help, the folder has to go. Also once it is gone.
+        const auto advice = [&] {
+            flat.refreshDepth3dModelStatus(std::chrono::steady_clock::now(), true);
+            flat.settings_.selectRowWithAction(SettingsMenu::Action::EnterDepth3D);
+            const std::string& s = flat.settings_.status();
+            return !flat.settings_.depth3dModelPresent() && s.find("Delete that folder") != std::string::npos &&
+                   s.find("install the player again") == std::string::npos;
+        };
+        flat.depth3dUserModelParam_ = model;
+        ok = ok && check(advice(), "a damaged model of the user's own: Settings says to delete it");
+        fs::rename(model, model + ".off");
+        ok = ok && check(advice(), "the same once its files are gone");
+        fs::rename(model + ".off", model);
         flat.closePicture(0);
         flat.screens_[0].open = false;
         flat.settings_.setDepth3dPicturesEnabled(false);

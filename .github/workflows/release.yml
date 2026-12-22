@@ -109,9 +109,11 @@ jobs:
           set -eux
           tag="${{ inputs.tag || github.ref_name }}"
           bash tools/package-release.sh build pixelvr-linux-arm64.tar.gz "${tag}"
-          cp pixelvr-linux-arm64.tar.gz "pixelvr-linux-arm64-${tag}.tar.gz"
+          # (A build-only run has the branch name here: no slashes in a file name.)
+          name="$(printf '%s' "${tag}" | tr '/' '-')"
+          cp pixelvr-linux-arm64.tar.gz "pixelvr-linux-arm64-${name}.tar.gz"
           sha256sum pixelvr-linux-arm64.tar.gz > pixelvr-linux-arm64.tar.gz.sha256
-          sha256sum "pixelvr-linux-arm64-${tag}.tar.gz" > "pixelvr-linux-arm64-${tag}.tar.gz.sha256"
+          sha256sum "pixelvr-linux-arm64-${name}.tar.gz" > "pixelvr-linux-arm64-${name}.tar.gz.sha256"
 
       # First-party plugins are separate downloads, never inside the player
       # package (docs/concepts/PLUGIN_SYSTEM_SPEC.md).

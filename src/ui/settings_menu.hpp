@@ -516,7 +516,8 @@ public:
     void resetDepth3DDefaults();
     bool onResettableDepth3DRow() const;
     bool resetSelectedDepth3DRow();
-    void setDepth3dModelPresent(bool present);
+    // `userModel`: the model in use is the one in the user's folder, not the player's own (for the repair advice).
+    void setDepth3dModelPresent(bool present, bool userModel);
     bool depth3dModelPresent() const { return depth3dModelPresent_; }
 #endif
 
@@ -733,6 +734,8 @@ private:
     bool depth3dSessionForceOn_ = false;
     float depth3dSessionStrength_ = -1.0f;
     bool depth3dModelPresent_ = true;
+    bool depth3dUserModel_ = false;
+    const char* depth3dNoModelNote() const;
     Depth3DParams depth3dParams_{};
 #endif
 };

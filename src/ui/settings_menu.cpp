@@ -35,6 +35,10 @@ const char* const kButtonsPagesStatus = "Bumpers or < >: Page";
 const char* const kDepth3DNoModel =
     "The depth model is missing or damaged: install the player again to restore it. A model in "
     "~/.local/share/pixelvr/depth3d/ is used instead of the player's own.";
+// (Installing again does not touch that folder, and which model is used is decided at start.)
+const char* const kDepth3DUserModelBad =
+    "The depth model in ~/.local/share/pixelvr/depth3d/ is missing or damaged. Delete that folder and "
+    "restart the player to use the model that comes with it.";
 #endif
 const char* kDownloadDirs[] = {"~/media", "~/Downloads", "~/Videos", "SD card"};  // SD card: <card>/Downloads
 constexpr int kDownloadDirCount = 4;
@@ -477,7 +481,7 @@ void SettingsMenu::refresh() {
             }
             rows_.push_back({"2D to 3D", d3dVal, Action::EnterDepth3D});
             rows_.back().note = depth3dModelPresent_ ? "Show flat 2D videos and pictures in 3D and tune the depth live."
-                                                     : kDepth3DNoModel;
+                                                     : depth3dNoModelNote();
         }
 #endif
     } else if (section_ == 1) {
@@ -1161,15 +1165,15 @@ void SettingsMenu::refresh() {
         title_ = "Settings > Display & Cinema > 2D to 3D";
         hint(depth3dModelPresent_
                  ? "Changes apply live while playing. Click a step, use Left / Right, or press Y to reset a row."
-                 : kDepth3DNoModel);
+                 : depth3dNoModelNote());
         toggle("2D to 3D", depth3dEnabled(), Action::ToggleDepth3D);
         rows_.back().note = depth3dModelPresent_ ? "Turn 2D-to-3D on or off for flat videos (default Off; also on the dock)."
-                                                 : kDepth3DNoModel;
+                                                 : depth3dNoModelNote();
         toggle("2D to 3D for Pictures", depth3dPicturesEnabled(), Action::ToggleDepth3DPictures);
         rows_.back().note =
             depth3dModelPresent_
                 ? "The same for flat pictures, remembered on its own (default Off; also on the picture dock). Uses the tuning below."
-                : kDepth3DNoModel;
+                : depth3dNoModelNote();
 
         static constexpr Action kSliderActions[kDepth3DSliderCount] = {
             Action::CycleDepth3DStrength,
@@ -2069,9 +2073,14 @@ bool SettingsMenu::resetSelectedDepth3DRow() {
     return true;
 }
 
-void SettingsMenu::setDepth3dModelPresent(bool present) {
-    if (depth3dModelPresent_ == present) return;
+const char* SettingsMenu::depth3dNoModelNote() const {
+    return depth3dUserModel_ ? kDepth3DUserModelBad : kDepth3DNoModel;
+}
+
+void SettingsMenu::setDepth3dModelPresent(bool present, bool userModel) {
+    if (depth3dModelPresent_ == present && depth3dUserModel_ == userModel) return;
     depth3dModelPresent_ = present;
+    depth3dUserModel_ = userModel;
     if (isOpen() && (section_ == 0 || section_ == kDepth3DSection)) refresh();
 }
 #endif
