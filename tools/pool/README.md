@@ -23,6 +23,10 @@
 | `fileops_test <scratch dir under ~>` | pass (0 failures) |
 | `vault_crypto_test <video> <scratch>` | pass (0 failures), with a 5 s clip made by `ffmpeg -f lavfi -i testsrc` |
 | `subtitle_sources_test <video folder> <empty work folder>` | pass, via `tools/pool/subtitle_check.sh` (see below) |
+| `depth3d_test --self-test` | pass (configure with `-DPIXELVR_ENABLE_DEPTH3D=ON`) |
+| `tools/pool/install_check.sh` (script, no build needed) | pass: the 2D-to-3D files through package / install / update / uninstall |
+
+`music_test` has timing checks ("... are cheap", under 1 ms) that fail when something else loads the CPU: run it alone.
 
 Not run (need real files, servers or hardware): `remote_fs_test`, `smb_login_test` (network shares),
 `letterbox_test`, `fs3d_test` (media files), `plugin_host_test`, `plugin_pentest`.

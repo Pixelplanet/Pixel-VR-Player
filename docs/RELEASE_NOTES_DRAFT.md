@@ -34,11 +34,16 @@ comment when the notes are published. -->
     mini-player without using one of the three screen slots. Music pauses for an audible video
     and resumes when that video pauses or closes; with **Pause When Headset Is Removed**
     enabled it stays paused after you put the headset back on.
-- **2D-to-3D (optional, experimental).** Only in builds made with `-DPIXELVR_ENABLE_DEPTH3D=ON`
-  and with the ZipDepth model files installed. Turns eligible flat mono video into stereo 3D:
-  the dock's **3D: Off / On** pill toggles it, its gear opens six live comfort sliders, and the
-  same values are in Settings › Display & Cinema › 2D to 3D. Works on any video screen, one
-  screen at a time; a paused picture keeps its own depth map.
+- **2D-to-3D (experimental).** Off until you turn it on; the depth model is included (the
+  download is about 12 MB larger). Turns eligible flat mono videos and flat pictures into
+  stereo 3D: the dock's **3D: Off / On** pill toggles it, its gear opens six live comfort
+  sliders, and the same values are in Settings › Display & Cinema › 2D to 3D.
+  - **Videos:** on any video screen, one screen at a time; a paused video keeps its own depth
+    map.
+  - **Pictures** have their own switch, also off by default (**2D to 3D for Pictures**, or the
+    pill while a picture is shown). A picture shows flat at once and turns 3D a moment later;
+    a running slideshow prepares the next one ahead. Animated, 180° / 360° and already stereo
+    pictures stay as they are.
 - **Network discovery.** Files › **Network** finds SMB servers on the local network
   automatically (mDNS, with NetBIOS browsing and avahi as additional sources), including
   servers that vanished from the list after the headset's Wi-Fi slept.
