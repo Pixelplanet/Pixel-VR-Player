@@ -476,6 +476,7 @@ private:
         std::string message;        // the header line (which share, and why it asks)
         std::string playAfter;      // asked by a video that could not open: played once signed in
         bool resumeBackgroundMusic = false;  // asked by the side panel's music: retried once signed in
+        int resumeMusicScreen = -1;  // ... by the music screen the library started music on
         bool fromMusic = false;     // asked on the Music tab: Files goes back to `filesWere` afterwards
         std::string filesWere;
         enum class Field { None, User, Pass } editingField = Field::None;
@@ -803,6 +804,7 @@ private:
         std::shared_ptr<PlaylistOpen> playlistOpen;
         std::shared_ptr<LinkedPlaylist> linkedPlaylist;
         MusicSource musicSource;  // the album / playlist its queue was started from (Recently played)
+        bool musicLibraryStart = false;  // just started from the Music tab: that tab says what goes wrong
         bool muted = false;  // user mute (the audio mode may mute it as well)
         int projection = 0;  // 0 flat, 1 360, 2 180 (extra screens: always 0)
         int stereo = 0;      // 0 mono, 1 SBS, 2 TB
@@ -1544,6 +1546,7 @@ private:
     enum class LibraryStart { Song, Play, Shuffle };
     // Songs of the library as the new queue. `clicked`: the song to start with (Song).
     bool playLibraryTracks(const std::vector<uint32_t>& tracks, int clicked, LibraryStart how, const MusicSource& source);
+    bool startScreenQueue(int slot, const std::vector<std::string>& paths, int at, const MusicSource& source);  // on a music screen
     void playLibrarySubject(const LibrarySubject& s, LibraryStart how);  // all of an album / artist, or one song
     // A playlist file, from song `clicked` (Song). Its file is read again, so the queue can be saved back.
     bool playLibraryPlaylist(uint64_t id, int clicked, LibraryStart how);
@@ -1570,6 +1573,11 @@ private:
     MusicSource pendingMusicSource_;      // what the next loadMedia(pendingMusicSourcePath_) was started from
     PlaylistStart pendingPlaylistStart_;  // and for a playlist: where it starts
     std::string pendingMusicSourcePath_;
+    void clearPendingMusicSource() {
+        pendingMusicSourcePath_.clear();
+        pendingMusicSource_ = {};
+        pendingPlaylistStart_ = {};
+    }
     MusicRowCovers musicRowCovers_;  // R2: the queue rows' cover thumbnails (worker; shares paced)
     // R2: the renderer had no thumbnail slot free for a row cover: no copy / upload is tried before this.
     std::chrono::steady_clock::time_point musicRowCoverRefusedUntil_{};

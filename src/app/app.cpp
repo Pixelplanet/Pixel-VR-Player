@@ -1092,8 +1092,10 @@ void App::loadMedia(const std::string& path, int slot, bool fromQueue) {
     if (!pendingMusicSourcePath_.empty() && path == pendingMusicSourcePath_) {
         sc.musicSource = std::exchange(pendingMusicSource_, {});
         pendingMusicSourcePath_.clear();
-    } else if (!fromQueue && !sameFile) {
-        sc.musicSource = {};
+        sc.musicLibraryStart = true;
+    } else if (!fromQueue) {
+        if (!sameFile) sc.musicSource = {};
+        sc.musicLibraryStart = false;
     }
     if (playlistCandidate) {
         sc.playlistOpen = std::make_shared<PlaylistOpen>();
@@ -1401,6 +1403,9 @@ void App::finishLoadMedia(int slot, const std::string& playlistError) {
     sc.openMusicFolder = false;
     sc.openMusicList.clear();
     sc.openedAt = std::chrono::steady_clock::now();  // (a playlist step waits a moment after this)
+    // Started from the Music tab, which is still there: what goes wrong is said on it, not only on the screen
+    // behind it. (Until a track plays, or the queue pauses.)
+    const bool libraryStart = std::exchange(sc.musicLibraryStart, false);
 
     if (!sc.open) {
         // Clear stale video from the previous clip so the renderer shows black
@@ -1418,6 +1423,19 @@ void App::finishLoadMedia(int slot, const std::string& playlistError) {
                 sc.musicPauseMessage = musicQueuePauseMessage(fail, why);
                 renderer_.setScreenTitle(slot, sc.musicPauseMessage, 8.0f, true);
                 updateMusicView(slot);
+#ifdef PIXELVR_HAVE_FREETYPE
+                if (libraryStart && musicTabShown()) {
+                    // (As for the side panel: a missing login is asked for, the queue goes on once it works.)
+                    const std::size_t cut = path.find_last_of('/');
+                    if (fail == MusicOpenFailure::PauseLogin && isRemotePath(path) && cut != std::string::npos &&
+                        !shareLogin_.active && !actionMenu_.visible && !textEntry_.active) {
+                        openShareLogin(path.substr(0, cut), why.find("not accepted") != std::string::npos);
+                        if (shareLogin_.active) shareLogin_.resumeMusicScreen = slot;
+                    } else {
+                        showNotice(sc.musicPauseMessage, true, VaultManager::isPrivatePath(path));
+                    }
+                }
+#endif
                 return;
             }
             // Broken/missing file: skip to the next track and say so once that plays.
@@ -1428,6 +1446,7 @@ void App::finishLoadMedia(int slot, const std::string& playlistError) {
             const int next = sc.queue.next(false);
             if (next >= 0 && sc.openQueueTries + 1 < sc.queue.size()) {
                 ++sc.openQueueTries;
+                sc.musicLibraryStart = libraryStart;  // (still that start: the next track is tried)
                 playQueueTrack(slot, next);
             } else {
                 closeMedia(slot);
@@ -1460,7 +1479,9 @@ void App::finishLoadMedia(int slot, const std::string& playlistError) {
 #ifdef PIXELVR_HAVE_FREETYPE
         if (why != "cancelled") {
             // Say so in the file browser instead of silently doing nothing.
-            browser_.setStatus("Can't play " + std::filesystem::path(path).filename().string() + ": " + why);
+            const std::string text = "Can't play " + std::filesystem::path(path).filename().string() + ": " + why;
+            if (libraryStart && musicTabShown()) showNotice(text, true, VaultManager::isPrivatePath(path));
+            else browser_.setStatus(text);
             if (!fromQueue) browser_.setOpen(true);
             // The share's login is missing or was refused (a password changed on the server, say):
             // ask for it right here, and play the video once it works.
@@ -1479,6 +1500,7 @@ void App::finishLoadMedia(int slot, const std::string& playlistError) {
     sc.engine.setPaused(startPaused);
     if (!sc.skippedNote.empty()) {  // tracks of the queue skipped on the way here
         renderer_.setScreenTitle(slot, sc.skippedNote, 5.0f, true);
+        if (libraryStart && musicTabShown()) showNotice(sc.skippedNote, true, VaultManager::isPrivatePath(path));
         sc.skippedNote.clear();
     }
     sc.skippedTracks = 0;
@@ -1663,7 +1685,8 @@ void App::finishLoadMedia(int slot, const std::string& playlistError) {
     // Explicit seek (track switch / FS3D toggle) or resume where this file was left.
     if (explicitSeek > 0.5 && (sc.engine.duration() <= 0.0 || explicitSeek < sc.engine.duration())) {
         sc.engine.seek(explicitSeek);
-    } else if (!sameFile && !fromQueue && remembered != nullptr && remembered->position > 0.0 &&
+    } else if (!sameFile && (!fromQueue || (libraryStart && sc.musicSource.kind != MusicSource::Kind::Playlist)) &&
+               remembered != nullptr && remembered->position > 0.0 &&
                (sc.engine.duration() <= 0.0 || remembered->position < sc.engine.duration())) {
         sc.engine.seek(remembered->position);
         PIXELVR_LOG_INFO("Resuming %s at %.1fs", log::shown(VaultManager::forLog(path)).c_str(), remembered->position);
@@ -2876,19 +2899,28 @@ void App::pollPlaylistOperations() {
                 case PlaylistLibraryAction::AddLink: showNotice("Added to Playlists"); break;
                 case PlaylistLibraryAction::RemoveLink: showNotice("Removed from Playlists"); break;
                 case PlaylistLibraryAction::RenameFile:
-                    for (auto& sc : screens_) {
+                    for (int i = 0; i <= kBackgroundMusicSlot; ++i) {  // (the side panel's music too)
+                        ScreenState& sc = screens_[i];
                         if (sc.linkedPlaylist && playlistPathKey(sc.linkedPlaylist->path) == playlistPathKey(change.path)) {
                             sc.linkedPlaylist->path = change.newPath;
                             sc.linkedPlaylist->name = std::filesystem::path(change.newPath).stem().string();
                             sc.linkedPlaylist->sourceKey = change.newKey;
                         }
+                        // (What plays from it is still that playlist: the next track is noted under its new name.)
+                        if (sc.musicSource.kind == MusicSource::Kind::Playlist &&
+                            playlistPathKey(sc.musicSource.playlist) == playlistPathKey(change.path)) {
+                            sc.musicSource = playlistMusicSource(change.newPath);
+                        }
                     }
+                    musicIndex_.renamePlaylist(change.path, change.newPath);
                     musicLibraryView_.playlistRenamed(playlistId(change.path), playlistId(change.newPath));
                     musicPanelView_.playlistRenamed(playlistId(change.path), playlistId(change.newPath));
                     showNotice("Playlist renamed");
                     break;
                 case PlaylistLibraryAction::DeleteFile:
                     showNotice("Playlist deleted");
+                    musicLibraryView_.playlistDeleted(playlistId(change.path));
+                    musicPanelView_.playlistDeleted(playlistId(change.path));
                     musicForget({change.path}, false);
                     break;
                 case PlaylistLibraryAction::PruneLinks: break;
@@ -3422,6 +3454,7 @@ void App::stopBackgroundMusic() {
         backgroundRestoreSlot_ = -1;
     }
     auto retired = std::shared_ptr<ScreenState>(std::move(music));
+    onlineLyrics_.cancel(kBackgroundMusicSlot);  // (nothing else would end a lookup for a music that is gone)
     retired->engine.setPaused(true);
     retired->gapless = {};
     retired->queue.clear();
@@ -4024,7 +4057,8 @@ bool App::startBackgroundQueue(int index, bool keepHub) {
     hudDismissed_ = false;
     lastControllerActivity_ = std::chrono::steady_clock::now();
     if (textEntry_.active) cancelKeyboard();
-    actionMenu_.visible = false;
+    // (A hub that stays keeps its menu too: a playlist from a slow share may start only now.)
+    if (!keepHub) actionMenu_.visible = false;
     smbModal_.active = false;
     smbModal_.editingField = SmbModalState::Field::None;
 #ifdef PIXELVR_HAVE_FREETYPE
@@ -4193,7 +4227,20 @@ void App::pollPanelPlaylistOpen() {
         return;
     }
     if (job->hls || !settings_.musicOn()) {  // a stream, or Music was turned off meanwhile: a screen plays it
+        const bool asks = multiScreenEnabled() && openScreenCount() > 0 && !(screens_[0].open && screens_[0].projection != 0);
+        if (asks && (settings_.isOpen() || downloadsWindow_ || !browser_.isOpen())) {
+            // ("Play on which screen?" is asked over Files or Music only: here it would vanish unanswered.)
+            showNotice("The playlist was not opened: something else is playing", true);
+            return;
+        }
+        if (!job->hls) {  // (from the song that was chosen)
+            pendingMusicSourcePath_ = job->path;
+            pendingMusicSource_ = playlistMusicSource(job->path);
+            pendingPlaylistStart_ = job->playlist->start;
+        }
+        lastLoadFailed_ = false;
         playOnScreenFromBrowser(job->path);
+        if (lastLoadFailed_) clearPendingMusicSource();
         return;
     }
     const std::string fileName = std::filesystem::path(formatName(job->path)).filename().string();
@@ -4206,7 +4253,7 @@ void App::pollPanelPlaylistOpen() {
         return;
     }
     libraryInPanel_ = job->panelLibrary && musicPanelTab_ == static_cast<int>(MusicPanelTab::Library);
-    const bool opened = openPlaylistInPanel(job->playlist, job->panelLibrary || (job->keepHub && musicTabShown()));
+    const bool opened = openPlaylistInPanel(job->playlist, job->panelLibrary || job->keepHub);
     if (!opened) showNotice("Can't play " + fileName, true);
     libraryInPanel_ = false;
 #endif
@@ -6622,6 +6669,7 @@ void App::pollShareLogin() {
             const bool priv = VaultManager::isPrivatePath(shareLogin_.uri);
             const std::string playAfter = shareLogin_.playAfter;
             const bool resumeBackground = shareLogin_.resumeBackgroundMusic;
+            const int resumeScreen = shareLogin_.resumeMusicScreen;
             closeShareLogin(false);
             showNotice(kept ? "Signed in to " + label : "Signed in to " + label + ", but the password could not be saved",
                        !kept, priv);
@@ -6635,6 +6683,11 @@ void App::pollShareLogin() {
             if (resumeBackground && backgroundRestoreSlot_ >= 0 && screens_[kBackgroundMusicSlot].musicNetworkPaused) {
                 toggleBackgroundMusicPause();
                 if (!musicTabShown()) browser_.setOpen(false);  // (started from the Music tab: that stays)
+            }
+            if (resumeScreen >= 0 && isMusicScreen(resumeScreen) && screens_[resumeScreen].musicNetworkPaused) {
+                screens_[resumeScreen].musicLibraryStart = true;
+                playQueueTrack(resumeScreen, screens_[resumeScreen].queue.current());
+                if (!musicTabShown()) browser_.setOpen(false);
             }
 #endif
             return;
@@ -7636,6 +7689,7 @@ bool App::looksImmersive(const std::string& path) {
 }
 
 void App::playFromBrowser(const std::string& path) {
+    clearPendingMusicSource();  // (a start from the Music tab that never got a screen: this is a new one)
     if (refuseUnfinishedDownload(path)) {  // (before a screen picker or VR question)
         clearPendingPlayFolder();    // (refused: no playlist is waiting for this file)
         return;

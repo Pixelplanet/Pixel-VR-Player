@@ -52,6 +52,7 @@ void App::updateMusicIndex() {
     musicIndexOn_ = on;
     if (!on) {
         if (musicIndexStarted_) musicIndex_.cancelScan();
+        musicPlaylists_.cancel();
     } else if (musicIndexStarted_) {
         musicIndex_.rescan();
     } else {
@@ -68,8 +69,10 @@ void App::refreshMusicPlaylists(bool forgetAll) {
     for (const MusicPlayedList& p : musicIndex_.snapshot()->playedLists) {
         if (p.source.kind == MusicSource::Kind::Playlist) played.push_back(p.source.playlist);
     }
-    if (forgetAll) musicPlaylists_.reset(std::move(played));
-    else musicPlaylists_.refresh(std::move(played));
+    if (forgetAll) {
+        musicPlaylists_.reset(std::move(played));
+        if (!settings_.musicOn()) musicPlaylists_.cancel();  // (forgotten all the same; nothing is read while Music is off)
+    } else musicPlaylists_.refresh(std::move(played));
 }
 
 void App::musicForget(const std::vector<std::string>& paths, bool intoVault) {
@@ -181,6 +184,8 @@ void App::openFullLibrary() {
 void App::updateMusicSwitch() {
 #ifdef PIXELVR_HAVE_MEDIA
     if (settings_.musicOn() || backgroundRestoreSlot_ < 0) return;
+    // (Its view is not updated any more, so nothing else would stop a lookup of its lyrics.)
+    onlineLyricsSlotsSwapped(kBackgroundMusicSlot, -1);
     ScreenState& bg = screens_[kBackgroundMusicSlot];
     if (bg.queue.empty() || bg.opening) return;  // (a track being opened: once it is there)
     // Music was turned off with music in the side panel or the strip. With no screen open it goes on, on a
@@ -361,7 +366,13 @@ void App::updateMusicLibraryNav(XrInputState& in, std::chrono::steady_clock::tim
                       : (headerPress_ >= 0 || !laserActs) ? -1 : renderer_.browserCrumbHovered();
     int hit = headerPress_ >= 0 ? headerPress_ : (laserActs ? renderer_.browserPageBtnHovered() : -1);
     if (crumb >= 0) {
+        const musiclib::Section was = musicLibraryView_.section();
         musicLibraryView_.openCrumb(crumb);
+        if (musicLibraryView_.section() != was) {  // ("Music": the first section)
+            musicSectionUndecided_ = false;
+            refreshMusicPlaylists();
+            settings_.setMusicLibrarySection(static_cast<int>(musicLibraryView_.section()));
+        }
         tick(0.5f);
     } else if (renderer_.pointerButton() < 0 || hit >= 0) {
         // (The strip at the hub's bottom takes its own clicks.)
@@ -429,7 +440,9 @@ void App::activateMusicHit(int hit) {
         } else if (s.kind == musiclib::Subject::Artist) {
             view.openArtist(s.id);
         } else if (s.kind == musiclib::Subject::Playlist) {
-            view.openPlaylist(s.id);
+            const PlaylistInfo* p = view.playlist(s.id);
+            if (p != nullptr && p->hls && p->available) playLibraryPlaylist(s.id, -1, LibraryStart::Play);  // (no songs to show)
+            else view.openPlaylist(s.id);
         } else if (s.kind == musiclib::Subject::PlaylistSong) {
             playLibraryPlaylist(s.id, s.at, LibraryStart::Song);
         } else if (s.kind == musiclib::Subject::Folder) {
@@ -574,6 +587,16 @@ bool App::playLibraryPlaylist(uint64_t id, int clicked, LibraryStart how) {
 #ifdef PIXELVR_HAVE_MEDIA
     const PlaylistInfo* p = libraryView().playlist(id);
     if (p == nullptr) return false;
+    if (p->hls && p->available) {
+        // A stream: a screen plays it, as from Files (with something open it asks which one, in the hub).
+        const std::string stream = p->path;
+        supersedeMusicOpens();
+        for (ScreenState& s : screens_) s.videoPlaylist = false;
+        if (libraryInPanel_ && multiScreenEnabled() && openScreenCount() > 0) openMusicTab();
+        lastLoadFailed_ = false;
+        playOnScreenFromBrowser(stream);
+        return !lastLoadFailed_;
+    }
     std::vector<int> rows;  // that can be played now
     for (int i = 0; i < static_cast<int>(p->songs.size()); ++i) {
         if (libraryView().playlistSongAvailable(p->songs[static_cast<std::size_t>(i)])) rows.push_back(i);
@@ -605,9 +628,7 @@ bool App::playLibraryPlaylist(uint64_t id, int clicked, LibraryStart how) {
     pendingPlaylistStart_ = start;
     loadMedia(path, slot);
     if (!lastLoadFailed_) return true;
-    pendingMusicSourcePath_.clear();
-    pendingMusicSource_ = {};
-    pendingPlaylistStart_ = {};
+    clearPendingMusicSource();
     return false;
 #else
     (void)id;
@@ -644,20 +665,54 @@ bool App::playLibraryTracks(const std::vector<uint32_t>& tracks, int clicked, Li
         return false;
     }
     // A music screen plays: its queue is replaced, the music stays on that screen (as openMusicRouted).
-    pendingPlayFolderPath_ = path;
-    pendingPlayFolderList_ = plan.paths;
-    pendingMusicSourcePath_ = path;
-    pendingMusicSource_ = source;
-    loadMedia(path, slot);
-    if (!lastLoadFailed_) return true;
-    clearPendingPlayFolder();
-    pendingMusicSourcePath_.clear();
-    pendingMusicSource_ = {};
-    return false;
+    return startScreenQueue(slot, plan.paths, plan.at, source);
 #else
     (void)tracks;
     (void)clicked;
     (void)how;
+    (void)source;
+    return false;
+#endif
+}
+
+// The queue is there before its first track is opened (as for a playlist), so that one which cannot be opened
+// is skipped, or pauses the queue, like any other.
+bool App::startScreenQueue(int slot, const std::vector<std::string>& paths, int at, const MusicSource& source) {
+#ifdef PIXELVR_HAVE_MEDIA
+    if (refuseUnfinishedDownload(paths[static_cast<std::size_t>(at)])) {  // (what plays goes on)
+        lastLoadFailed_ = true;
+        return false;
+    }
+    ScreenState& sc = screens_[slot];
+    {
+        std::lock_guard<std::mutex> lock(screenPlaybackMutex_);
+        sc.musicPausedForHeadset = false;
+        sc.musicPausedForVideo = false;
+    }
+    sc.linkedPlaylist.reset();
+    sc.musicSource = source;
+    sc.musicLibraryStart = true;
+    sc.folderVideos.clear();
+    sc.videoPlaylist = false;
+    sc.skippedTracks = sc.openQueueTries = 0;
+    sc.skippedNote.clear();
+    sc.queue.setRepeat(musicRepeatFromInt(settings_.musicRepeat()));
+    sc.queue.setShuffle(settings_.musicShuffle());
+    sc.queue.set(paths, at, nullptr, MusicQueue::Probe::Defer);
+    sc.musicScroll = {};
+    sc.musicPlayedFolded = true;
+    sc.musicScreen = true;
+    sc.musicTab = kMusicOpenTab;
+    hudDismissed_ = false;
+    lastControllerActivity_ = std::chrono::steady_clock::now();
+    playQueueTrack(slot, at);
+    sc.musicHeldPaused = false;  // (it plays, whatever the music before it did)
+    selectScreen(slot);
+    return !lastLoadFailed_;
+#else
+    (void)slot;
+    (void)paths;
+    (void)at;
     (void)source;
     return false;
 #endif
@@ -790,6 +845,8 @@ void App::openLibraryMenu(const LibrarySubject& s) {
     } else if (playlist != nullptr) {
         name = playlist->name;
         in.linked = playlist->linked;
+        in.listed = playlist->listed;
+        in.stream = playlist->hls && playlist->available;
         in.playable = in.playable && playlist->available;
     } else if (in.subject == musiclib::Subject::PlaylistSong) {
         if (!tracks.empty()) artist = musiclib::artistOfTrack(lib, static_cast<int>(tracks.front()));
@@ -799,6 +856,7 @@ void App::openLibraryMenu(const LibrarySubject& s) {
     } else if (in.subject == musiclib::Subject::Folder) {
         name = musiclib::folderName(s.path);
     }
+    if (s.kind == musiclib::Subject::PlaylistSong) in.inFiles = !musiclib::filesPlace({s.path}).folder.empty();
     in.hasArtist = artist >= 0;
     in.ownArtistPage = artist >= 0 && artist == musicLibraryView_.pageArtist();
     musicMenuSubject_ = s;
@@ -891,6 +949,7 @@ void App::chooseLibraryMenu(const std::string& opt, XrInputState& in) {
             break;
         case C::AddFolder: startMusicFolderPick(); break;
         case C::RemoveFromLibrary: removeMusicFolder(s.path); break;
+        case C::AddToPlaylists: changePlaylistLibrary(PlaylistLibraryAction::AddLink, playlist->path); break;
         case C::RemoveFromPlaylists: changePlaylistLibrary(PlaylistLibraryAction::RemoveLink, playlist->path); break;
         case C::Rename:
             openKeyboard("Rename Playlist", playlist->name, false, in, [this, path = playlist->path](const std::string& name) {
