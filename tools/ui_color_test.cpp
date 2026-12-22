@@ -131,6 +131,83 @@ void pickerLogicChecks() {
 
 // The dock's geometry (gfx/dock_layout.hpp): the Now Playing strip at its bottom, and nothing above the
 // dock moved for it.
+// Passthrough and Passthrough Dimming: the rows, the saved values, a headset without it.
+void passthroughChecks(const std::string& conf) {
+    using A = SettingsMenu::Action;
+    auto write = [&](const char* text) {
+        std::ofstream f(conf);
+        f << text;
+    };
+    auto row = [](const SettingsMenu& m, A a) {
+        for (int i = 0; i < static_cast<int>(m.rows().size()); ++i) {
+            if (m.rows()[static_cast<std::size_t>(i)].action == a) return i;
+        }
+        return -1;
+    };
+    write("ui_text_scale=2\nroom=3\n");  // a file from before the setting
+    {
+        SettingsMenu m;
+        check(!m.passthrough() && m.passthroughDimming() == 30, "passthrough: off by default, dimming 30 %");
+        const float rooms[4][3] = {{0.020f, 0.020f, 0.050f}, {0.0f, 0.0f, 0.0f}, {0.036f, 0.040f, 0.046f}, {0.052f, 0.033f, 0.022f}};
+        bool colours = m.roomIdx() == 3;
+        m.setSection(0);
+        const std::size_t cards = m.rows().size();
+        const int pt = row(m, A::TogglePassthrough), room = row(m, A::CycleRoom);
+        check(pt >= 0 && room == pt + 1 && row(m, A::CyclePassthroughDimming) < 0 && m.rows()[pt].value == "Off" &&
+                  m.rows()[room].options.size() == 4 && cards <= 12,
+              "passthrough off: its row, then Room with its four colours; the page has at most 12 cards");
+        for (int i = 0; i < 4; ++i) {
+            m.pickOption(A::CycleRoom, i);
+            for (int k = 0; k < 3; ++k) colours = colours && m.roomIdx() == i && m.roomColor()[k] == rooms[i][k];
+        }
+        check(colours, "the four Room colours are the ones from before");
+        m.setSelected(pt);
+        m.press();
+        const int dim = row(m, A::CyclePassthroughDimming);
+        check(m.passthrough() && m.selected() == pt && dim == room && row(m, A::CycleRoom) < 0 && m.rows().size() == cards &&
+                  m.rows()[dim].steps == 10 && m.rows()[dim].value == "30%",
+              "passthrough on: Passthrough Dimming takes Room's card, nothing else moves");
+        check(m.pickOption(A::CyclePassthroughDimming, 9) == A::CyclePassthroughDimming && m.passthroughDimming() == 90 &&
+                  m.pickOption(A::CyclePassthroughDimming, 0) == A::CyclePassthroughDimming && m.passthroughDimming() == 0 &&
+                  m.pickOption(A::CyclePassthroughDimming, 6) == A::CyclePassthroughDimming && m.passthroughDimming() == 60,
+              "dimming: every step from 0 to 90 % can be picked");
+    }
+    {
+        SettingsMenu m;
+        check(m.passthrough() && m.passthroughDimming() == 60 && m.roomIdx() == 3, "both are read back, and Room is kept");
+        m.open();
+        m.setSection(0);
+        m.setPassthroughOffered(false, false);
+        const int pt = row(m, A::TogglePassthrough);
+        const std::string missing = m.rows()[pt].reason;
+        m.setSelected(pt);
+        m.press();
+        check(!m.rows()[pt].enabled && !missing.empty() && m.rows()[pt].value == "Off" && row(m, A::CycleRoom) == pt + 1 &&
+                  m.passthrough() && m.status() == missing,
+              "not offered: greyed out with the reason, Room is back, pressing it does nothing, the choice is kept");
+        m.setPassthroughOffered(false, true);
+        check(!m.rows()[pt].reason.empty() && m.rows()[pt].reason != missing, "refused by the runtime: another reason");
+        m.setPassthroughOffered(true, false);
+        check(m.rows()[pt].enabled && m.rows()[pt].value == "On" && m.rows()[pt].reason.empty(), "offered again: as it was");
+    }
+    struct Bad { const char* text; bool on; int dim; };
+    bool corrected = true;
+    for (const Bad& b : {Bad{"passthrough=1\npassthrough_dimming=-5\n", true, 0}, Bad{"passthrough=1\npassthrough_dimming=250\n", true, 90},
+                         Bad{"passthrough=7\npassthrough_dimming=34\n", false, 30}, Bad{"passthrough=\npassthrough_dimming=\n", false, 30},
+                         Bad{"passthrough=yes\npassthrough_dimming=dark\n", false, 30},
+                         Bad{"passthrough=true\npassthrough_dimming=99999999999999999999\n", true, 30}}) {
+        write(b.text);
+        SettingsMenu m;
+        corrected = corrected && m.passthrough() == b.on && m.passthroughDimming() == b.dim;
+        m.saveConfig();
+        const std::string s = slurp(conf);
+        corrected = corrected && s.find("passthrough_dimming=" + std::to_string(b.dim) + "\n") != std::string::npos &&
+                    s.find(std::string("passthrough=") + (b.on ? "1" : "0") + "\n") != std::string::npos;
+    }
+    check(corrected, "damaged values in the file are corrected (and saved corrected)");
+    write("ui_text_scale=2\n");
+}
+
 void dockLayoutChecks() {
     namespace dl = pixelvr::dock;
     namespace fsp = pixelvr::frame_step_plate;
@@ -458,6 +535,9 @@ int main(int argc, char** argv) {
         check(m.uiAccentRgb() == uicolor::kAccentSwatches[2].rgb, "a broken RGB value falls back to the old choice");
     }
 
+    // --- Passthrough and its dimming (Display & Cinema) ---
+    passthroughChecks(conf);
+
     // --- Settings choices that do not fit their card: the picker dialog ---
     pickerLogicChecks();
     {
@@ -509,6 +589,7 @@ int main(int argc, char** argv) {
             const char* const kSizes[] = {"90%", "105%", "120%", "140%", "160%"};
             const int kSections[] = {0, 1, 5, 2, 3, 4};
             bool kbAlways = true, comboAlways = true, kbSeen = false, comboSeen = false, pillsFit = true, slidersFit = true, notesFit = true, hintsFit = true;
+            bool cardsFit = true, reasonsFit = true;
             bool pickerWrap = true, pickerNoScroll = true, pickerValueFits = true;
             for (int ti = 0; ti < 5; ++ti) {
                 {
@@ -523,8 +604,21 @@ int main(int argc, char** argv) {
                 const sp::Measure sec = [&](const std::string& s) { return uiTextWidth(reg, &bold, uitok::kTextSecondary, ts, s); };
                 const sp::Measure cap = [&](const std::string& s) { return uiTextWidth(reg, &bold, uitok::kTextCaption, ts, s); };
                 std::string list, smallStatus;
-                for (int section : kSections) {
+                // Display & Cinema three times: passthrough off, on, and not offered by the headset.
+                for (int pass = 0; pass < static_cast<int>(std::size(kSections)) + 2; ++pass) {
+                    const int section = pass < 2 ? 0 : kSections[pass - 2];
+                    m.setPassthroughOffered(pass != 1, false);
+                    m.benchSetPassthrough(pass == 0);
                     m.setSection(section);
+                    if (section == 0) {
+                        cardsFit = cardsFit && m.rows().size() <= 12;
+                        for (const SettingsMenu::Row& r : m.rows()) {
+                            // (On the card the value text is Secondary size and cut at the well's width.)
+                            if (r.label.rfind("Passthrough", 0) != 0) continue;
+                            cardsFit = cardsFit && sec(r.label) <= 0.55f;
+                            reasonsFit = reasonsFit && (r.enabled || sec(r.reason) <= 0.51f);
+                        }
+                    }
                     const sp::StatusFit hf = sp::fitStatus(m.status(), sec, cap);
                     if (!hf.fits) {
                         hintsFit = false;
@@ -581,6 +675,8 @@ int main(int argc, char** argv) {
                 std::printf("      Text Size %s pickers:%s\n", kSizes[ti], list.c_str());
                 if (!smallStatus.empty()) std::printf("      Text Size %s explanations at Caption:%s\n", kSizes[ti], smallStatus.c_str());
             }
+            check(cardsFit, "Display & Cinema: 12 cards at most, the passthrough labels fit their card at every Text Size");
+            check(reasonsFit, "... and so does the reason why passthrough is off");
             check(kbSeen && kbAlways, "Keyboard Layout is a picker at every Text Size");
             check(comboSeen && comboAlways, "Combo Feedback (vault rumble) is a picker at every Text Size");
             check(pillsFit, "every choice left as pills fits its pills");
