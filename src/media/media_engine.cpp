@@ -97,6 +97,22 @@ bool decoderHasDrmPrime(const AVCodec* dec) {
 
 namespace {
 
+// The longest one FFmpeg call may wait for the hardware decoder (third_party/ffmpeg/wait-8.0.patch: then it
+// returns EAGAIN and the decode thread's own checks go on). Stock FFmpeg has no such option and waits without
+// a limit: a driver that stops answering then keeps the decode thread, and close(), for good.
+// (PIXELVR_V4L2_MAX_WAIT=ms, 0 = as stock FFmpeg: testing.)
+void limitDecoderWait(AVCodecContext* ctx) {
+    static const int ms = [] {
+        const char* env = std::getenv("PIXELVR_V4L2_MAX_WAIT");
+        return env != nullptr ? std::clamp(std::atoi(env), 0, 10000) : 100;
+    }();
+    if (av_opt_set_int(ctx->priv_data, "max_wait", ms, 0) >= 0) return;
+    static std::atomic<bool> said{false};
+    if (!said.exchange(true)) {
+        PIXELVR_LOG_INFO("MediaEngine: this FFmpeg waits for the hardware decoder without a limit (no max_wait option)");
+    }
+}
+
 // Process-wide: files whose hardware session reported decode errors (they open in software from then
 // on), and when the last hardware session was opened (a minimum gap between two: see decoder_policy.hpp).
 decoder_policy::HwBanList& hwBanList() {
@@ -2269,6 +2285,7 @@ struct MediaEngine::Impl {
         codec->thread_type = FF_THREAD_FRAME | FF_THREAD_SLICE;
         if (std::strstr(videoDecoder->name, "v4l2m2m") != nullptr) {
             av_opt_set_int(codec->priv_data, "num_output_buffers", 4, 0);
+            limitDecoderWait(codec);
             if (captureBuffers > 0) av_opt_set_int(codec->priv_data, "num_capture_buffers", captureBuffers, 0);
         }
         if (decoderDrm) {
@@ -3010,6 +3027,18 @@ void MediaEngine::Impl::decodeLoop() {
     VideoFrame fsFirst;
     long long fsIdx = -10;
     [[maybe_unused]] double audioDiscardUntil = -1.0;  // read by process_audio (Pulse builds)
+    // A hardware session that starts without giving a picture (decoder_policy.hpp section 7): the seek the
+    // guard queued for a fresh one (recoverStart), and the first keyframe the session was sent.
+    decoder_policy::StartGuard startGuard(static_cast<long long>(width) * height);
+    startGuard.started(false);
+    struct {
+        bool queued = false;
+        uint64_t serial = 0;
+        double at = -1.0;
+    } startRetry;
+    bool startKeySent = false;
+    int64_t startKeyPts = AV_NOPTS_VALUE;
+    bool startSkipped = false;  // its first picture was not of the keyframe it was started with
     int discardCount = 0;
     constexpr int kMaxDiscardFrames = 600;
     constexpr double kMaxDiscardSec = 3.0;
@@ -3200,8 +3229,13 @@ void MediaEngine::Impl::decodeLoop() {
                 const auto target =
                     startTime + std::chrono::duration_cast<clock::duration>(
                                     std::chrono::duration<double>(outPts - startPts));
+                // (In slices: close() clears `running` without the lock, so its wake-up can be missed, and
+                // after a jump in the timestamps the target can be far away.)
+                const auto wanted = [&] { return paused.load() || !running.load() || seekTarget.load() >= 0.0; };
                 std::unique_lock<std::mutex> lock(mutex);
-                queueCv.wait_until(lock, target, [&] { return paused.load() || !running.load() || seekTarget.load() >= 0.0; });
+                while (!wanted() && clock::now() < target) {
+                    queueCv.wait_until(lock, std::min(target, clock::now() + std::chrono::milliseconds(50)));
+                }
             }
             masterClock.store(outPts);
         }
@@ -3408,6 +3442,7 @@ void MediaEngine::Impl::decodeLoop() {
     auto hwDecoder = [&] {
         return videoDecoder != nullptr && std::strstr(videoDecoder->name, "v4l2m2m") != nullptr;
     };
+    const int64_t startHalfTicks = std::max<int64_t>(1, std::llround(halfFrame / std::max(1e-9, av_q2d(timeBase))));
     // Decode errors of the hardware decoder, counted from what libavcodec reports, not from its log: a
     // picture the driver flagged (V4L2_BUF_FLAG_ERROR: "capture: driver decode error") comes out with
     // FF_DECODE_ERROR_INVALID_BITSTREAM in decode_error_flags, and a call can return AVERROR_INVALIDDATA.
@@ -3434,12 +3469,24 @@ void MediaEngine::Impl::decodeLoop() {
                 const bool trip = noteHwDecodeError();
                 av_frame_unref(frame);
                 progressReset();
+                startGuard.picture();
                 if (trip || !running.load()) break;  // (tripped: the software decoder takes over)
                 continue;
+            }
+            if (video && startGuard.watching() && hwDecoder()) {
+                const int64_t ts = videoTimestamp(*frame);
+                if (ts != AV_NOPTS_VALUE && startKeyPts != AV_NOPTS_VALUE &&
+                    decoder_policy::startSkippedHead(ts, startKeyPts, startHalfTicks)) {
+                    // Not the picture this start was for: left out, and recoverStart() decides.
+                    startSkipped = true;
+                    av_frame_unref(frame);
+                    break;
+                }
             }
             ++got;
             if (video) {
                 progressReset();  // (frames dropped after a seek count: the decoder works)
+                startGuard.picture();
                 process_video();
                 lastVideoOut = clock::now();  // (process_video may have waited for a queue slot)
             }
@@ -3488,6 +3535,39 @@ void MediaEngine::Impl::decodeLoop() {
     auto internalSeek = [&](double at) {
         double none = -1.0;
         seekTarget.compare_exchange_strong(none, at);
+    };
+    // Asked while packets are fed and nothing came out: the start guard's one fresh session, through the seek
+    // path, before the breaker (tripDecoder) gives this one up. fullMs: how long the session has refused a
+    // packet as full; dead: decoderDead() said so. True when a new start is on its way.
+    auto recoverStart = [&](int64_t fullMs, bool dead) -> bool {
+        // (A skipped start that gets no retry goes on from the picture it gives.)
+        const bool skipped = std::exchange(startSkipped, false);
+        struct Accept {
+            decoder_policy::StartGuard& guard;
+            bool on;
+            ~Accept() { if (on) guard.picture(); }
+        } accept{startGuard, skipped};
+        if (audioOnly || codec == nullptr || !hwDecoder() || hardErrors > 0 || hwStepMode.load() || scrubActive.load() ||
+            pollErrs.load(std::memory_order_relaxed) - pollErrsAtFrame >= 16) return false;  // (a refused session: the breaker's)
+        // (A paused forward step feeds this session but never restarts it; a paused seek just did.)
+        if (paused.load() && !stepResumePending() && displayPos.load() < 0.0) {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (primed) return false;
+        }
+        const int packets = startGuard.packets();
+        if (!startGuard.ask(steadyNowMs(), fullMs, dead, skipped)) return false;
+        accept.on = false;
+        const double quiet = std::chrono::duration<double>(clock::now() - lastVideoOut).count();
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (seekTarget.load() >= 0.0) return true;  // (a newer seek starts a session of its own)
+            const double at = resumePoint();
+            startRetry = {true, seekSerial, at};
+            seekTarget.store(at);  // (not a user seek: the serial, the step's anchor and position() stay)
+        }
+        PIXELVR_LOG_WARN("MediaEngine: the hardware decoder gives no picture (%d packets, %.1f s%s): starting it again", packets, quiet,
+                         skipped ? ", only later ones" : fullMs > 0 ? ", it takes no more" : "");
+        return true;
     };
     constexpr int kMaxDecoderTrips = 5;  // failing sessions per file, retries included
     // Stops a dead hardware session: first once more with fewer capture buffers (the firmware
@@ -3550,6 +3630,10 @@ void MediaEngine::Impl::decodeLoop() {
         }
         // Given up. A later seek may try again, after a wait that grows with each failure.
         failedIdle = true;
+        if (paused.load() && !stepResumePending()) {
+            std::lock_guard<std::mutex> lock(mutex);
+            finishEmptySeekLocked();  // (a paused seek ends on the picture that is up)
+        }
         nextDecoderRetry = clock::now() + std::chrono::seconds(2 << std::min(hwTrips, 4));
         {
             std::lock_guard<std::mutex> lock(statusMutex);
@@ -3768,8 +3852,9 @@ void MediaEngine::Impl::decodeLoop() {
 
     const char* deferredDecoderTrip = nullptr;
     auto handleDecoderTrip = [&](const char* why) {
-        // A paused forward step may feed the existing decoder, but never restarts it.
-        if (paused.load() && !stepResumePending()) deferredDecoderTrip = why;
+        // A paused forward step may feed the existing decoder, but never restarts it. (A paused seek has just
+        // restarted it, and waits for its picture: it goes on as while playing.)
+        if (paused.load() && !stepResumePending() && displayPos.load() < 0.0) deferredDecoderTrip = why;
         else tripDecoder(why);
     };
 
@@ -4880,6 +4965,7 @@ void MediaEngine::Impl::decodeLoop() {
         // still wins.
         double seekTo = -1.0;
         int64_t resumeTicks = AV_NOPTS_VALUE;
+        bool startAgain = false;  // the start guard's own seek
 #ifdef PIXELVR_HAVE_PULSE
         std::shared_ptr<AudioSource> seekBack;  // a change the app had not taken when it asked for this seek
 #endif
@@ -4897,6 +4983,8 @@ void MediaEngine::Impl::decodeLoop() {
                 // later is known to belong to this seek (see settleDisplayLocked).
                 seekTo = seekTarget.exchange(-1.0);
                 appliedSerial = seekSerial;
+                startAgain = startRetry.queued && startRetry.serial == seekSerial && startRetry.at == seekTo;
+                startRetry = {};
                 if (resumeTicks == AV_NOPTS_VALUE || resume.serial != seekSerial) {
                     resume = {};
                     resume.serial = seekSerial;
@@ -4931,6 +5019,18 @@ void MediaEngine::Impl::decodeLoop() {
                     continue;
                 }
             }
+            startKeySent = false;
+            startKeyPts = AV_NOPTS_VALUE;
+            startSkipped = false;
+            if (startAgain && resumeTicks == AV_NOPTS_VALUE) {
+                // (An ordinary seek's reopen does not wait for the gap; this one follows it closely, so it does.)
+                const auto until = clock::now() + std::chrono::seconds(5);
+                while (running.load() && seekTarget.load() < 0.0 && clock::now() < until && !hwOpenGate().tryReserve(steadyNowMs())) {
+                    std::unique_lock<std::mutex> lock(mutex);
+                    queueCv.wait_for(lock, std::chrono::milliseconds(20));
+                }
+                if (!running.load() || seekTarget.load() >= 0.0) continue;
+            }
             if (resumeTicks != AV_NOPTS_VALUE) {
                 if (hwDecoder()) {
                     // Reserve just before reopening, after any slow I/O. The renderer holds
@@ -4944,6 +5044,7 @@ void MediaEngine::Impl::decodeLoop() {
                 if (!running.load() || seekTarget.load() >= 0.0 || clock::now() >= resume.deadline) continue;
             }
             const bool reopened = audioOnly || reopenDecoder();  // fresh decoder avoids HW wedge
+            startGuard.started(startAgain);
             stepSessionDirty = false;
             stepDemuxEndMain = false;
             if (!reopened) {
@@ -5018,7 +5119,6 @@ void MediaEngine::Impl::decodeLoop() {
             }
             haveClock = false;  // re-establish the wall clock on resume
             playClock.freeze();  // hold the clock so video doesn't advance
-            lastVideoOut = clock::now();  // (a pause is no time without a picture)
             std::unique_lock<std::mutex> lock(mutex);
             const bool canDecode = !eofFlushed && !hwFallbackPending && !deferredDecoderTrip;
             if (!canDecode) {
@@ -5027,6 +5127,7 @@ void MediaEngine::Impl::decodeLoop() {
             }
             if (seekTarget.load() >= 0.0 || !canDecode || !needsPausedVideoLocked()) {
                 queueCv.wait_for(lock, std::chrono::milliseconds(10));
+                lastVideoOut = clock::now();  // (a pause is no time without a picture; decoding for one is)
                 continue;
             }
         }
@@ -5072,7 +5173,9 @@ void MediaEngine::Impl::decodeLoop() {
                 drain(codec, true);
                 if (pktsSinceFrame >= kMaxPacketsInFlight) {
                     const char* why = nullptr;
-                    if (decoderDead(why)) {
+                    const bool dead = decoderDead(why);
+                    if (recoverStart(0, dead)) continue;
+                    if (dead) {
                         handleDecoderTrip(why);
                         continue;
                     }
@@ -5171,6 +5274,8 @@ void MediaEngine::Impl::decodeLoop() {
             if (codec != nullptr) {
                 avcodec_send_packet(codec, nullptr);  // flush video
                 drain(codec, true);
+                // (The rest of the file went in from a keyframe on and not one picture came out.)
+                if (!audioOnly && startGuard.watching() && startKeySent && recoverStart(0, true)) continue;
             }
 #ifdef PIXELVR_HAVE_PULSE
             if (audioEnabled) {
@@ -5191,25 +5296,42 @@ void MediaEngine::Impl::decodeLoop() {
             int rc = avcodec_send_packet(codec, packet);
             const char* why = nullptr;
             bool dead = false;
+            bool recovering = false;
             int spins = 0;
+            auto fullSince = clock::now();  // (by the clock: each call may wait for the driver, limitDecoderWait)
+            int64_t fullMs = 0;
             while (rc == AVERROR(EAGAIN) && running.load() && seekTarget.load() < 0.0 && !hwFallbackPending) {
                 // Full: take its pictures out, then hand in the same packet again (dropping it broke
                 // the picture until the next key frame).
                 const int got = drain(codec, true);
                 rc = avcodec_send_packet(codec, packet);
-                if (rc != AVERROR(EAGAIN) || got > 0) continue;
+                if (rc != AVERROR(EAGAIN) || got > 0) {
+                    fullSince = clock::now();
+                    continue;
+                }
+                fullMs = std::chrono::duration_cast<std::chrono::milliseconds>(clock::now() - fullSince).count();
                 dead = decoderDead(why);
-                if (dead || ++spins > 200) break;  // (about 4 s)
+                recovering = recoverStart(fullMs, dead);
+                if (recovering || dead || fullMs > decoder_policy::kPlayStuckMs) break;
+                ++spins;
                 std::this_thread::sleep_for(std::chrono::milliseconds(std::min(2 * spins, 20)));
             }
-            if (!dead && rc == AVERROR(EAGAIN) && spins > 200 && hwDecoder()) {
+            if (!dead && !recovering && rc == AVERROR(EAGAIN) && fullMs > decoder_policy::kPlayStuckMs && hwDecoder()) {
                 dead = true;  // 4 s full with nothing coming out: the session is stuck
                 why = "it takes no more packets";
             }
-            if (!dead) {
+            if (recovering) {
+                dead = false;
+            } else if (!dead) {
                 if (rc == 0) {
                     ++pktsSinceFrame;
-                    if ((packet->flags & AV_PKT_FLAG_KEY) != 0) ++keysSinceFrame;
+                    const bool key = (packet->flags & AV_PKT_FLAG_KEY) != 0;
+                    if (key) {
+                        ++keysSinceFrame;
+                        if (!startKeySent) startKeyPts = packet->pts;
+                        startKeySent = true;
+                    }
+                    startGuard.packet(steadyNowMs(), key);
                     hardErrors = 0;
                     drain(codec, true);
                 } else if (rc != AVERROR(EAGAIN)) {
@@ -5223,6 +5345,7 @@ void MediaEngine::Impl::decodeLoop() {
                     std::this_thread::sleep_for(std::chrono::milliseconds(std::min(5 * hardErrors, 100)));
                 }
                 dead = decoderDead(why);
+                if (recoverStart(0, dead)) dead = false;
             }
             if (dead) handleDecoderTrip(why);
         }
@@ -6197,6 +6320,7 @@ bool MediaEngine::open(const std::string& path, bool startPaused) {
             impl_->chooseCaptureBuffers(stream->codecpar);
             if (v4l2) {
                 av_opt_set_int(impl_->codec->priv_data, "num_output_buffers", 4, 0);
+                limitDecoderWait(impl_->codec);
                 if (impl_->captureBuffers > 0) {
                     av_opt_set_int(impl_->codec->priv_data, "num_capture_buffers", impl_->captureBuffers, 0);
                 }

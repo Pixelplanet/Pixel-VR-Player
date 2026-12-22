@@ -342,4 +342,91 @@ inline int64_t stepHwSendIntervalUs(long long pixels, double budgetPxPerSec) {
     return static_cast<int64_t>(static_cast<double>(pixels) * 1e6 / budget);
 }
 
+// ---- 7. A hardware session that starts but gives no picture -----------------------------------------
+//
+// docs/FRAME_STEP.md "When the decoder stops answering". Seen on Iris right after a reopen: the new session
+// takes every packet and gives no picture until some later keyframe (its first picture is then past the one
+// that was asked for: "skipped"), or it takes no more packets at all ("stuck"). Both are intermittent: the same
+// seek on the next session is fine. The breaker (3 s without a picture) would recover, but late, and as for a
+// session the firmware refuses: with fewer capture buffers from then on.
+//
+// StartGuard asks for one fresh session before that, at most once per seek (or Play, or open), through the
+// normal seek path; the caller waits for HwOpenGate first. Then it is the breaker's. Budgeted per file, and off
+// for a file where it did not help twice. (Sending the packets again to the silent session was tried: it took
+// ten of them and got stuck, so there is no such step.)
+// Times are the caller's milliseconds; not thread-safe (the decode thread's own).
+inline constexpr int kStartSilentPackets = 32;   // taken without a picture (a working session holds up to ~20)
+inline constexpr int64_t kPlayStuckMs = 4000;    // takes no packet later on
+inline constexpr int kStartMaxRetries = 12;      // per file
+inline constexpr int kStartMaxUseless = 2;       // per file: seeks where the fresh session changed nothing
+inline constexpr int kStartRearmPictures = 300;  // pictures after a retry until the next one without a seek
+
+// The least time from the first keyframe sent until a session that takes packets counts as silent, and until
+// one that is full counts as stuck.
+inline int64_t startSilentMs(long long pixels) { return pixels > 4096ll * 2304ll ? 1200 : 600; }
+inline int64_t startStuckMs(long long pixels) { return pixels > 4096ll * 2304ll ? 2400 : 1500; }
+
+// The first picture of a session is the first keyframe it was sent, or one shown before it; a later one means
+// the session ignored that keyframe and what followed (all in stream ticks).
+inline bool startSkippedHead(int64_t firstPicture, int64_t firstKey, int64_t halfFrame) {
+    return firstPicture > firstKey + halfFrame;
+}
+
+class StartGuard {
+public:
+    explicit StartGuard(long long pixels = 0) : silentMs_(startSilentMs(pixels)), stuckMs_(startStuckMs(pixels)) {}
+
+    // Feeding begins on a fresh session: `retry` when it is the one this guard asked for.
+    void started(bool retry) {
+        watching_ = true;
+        packets_ = 0;
+        firstKeyMs_ = -1;
+        pictures_ = 0;
+        if (!retry) used_ = exhausted_ = false;
+    }
+    void packet(int64_t nowMs, bool key) {
+        ++packets_;
+        if (key && firstKeyMs_ < 0) firstKeyMs_ = nowMs;
+    }
+    void picture() {
+        watching_ = false;
+        exhausted_ = false;
+        if (used_ && ++pictures_ >= kStartRearmPictures) used_ = false;
+    }
+    // True: start a fresh session.
+    // fullMs: how long the session has refused the next packet as full, with no picture taken out (0: it takes
+    // them). dead: the caller's breaker is about to give the session up (no picture for 3 s).
+    // skipped: its first picture came, but from after the first keyframe it was sent (startSkippedHead).
+    bool ask(int64_t nowMs, int64_t fullMs, bool dead, bool skipped = false) {
+        const int64_t since = firstKeyMs_ >= 0 ? nowMs - firstKeyMs_ : 0;
+        const bool silent = watching_ && (skipped || (packets_ >= kStartSilentPackets && since >= silentMs_));
+        const bool stuck = watching_ && since > 0 ? fullMs > 0 && since >= stuckMs_ : fullMs >= kPlayStuckMs;
+        if (!silent && !stuck && !dead) return false;
+        if (retries_ >= kStartMaxRetries || useless_ >= kStartMaxUseless) return false;
+        if (!used_) {
+            used_ = true;
+            ++retries_;
+            return true;
+        }
+        if (!exhausted_ && watching_) {
+            exhausted_ = true;
+            ++useless_;
+        }
+        return false;
+    }
+    int packets() const { return packets_; }
+    bool watching() const { return watching_; }
+
+private:
+    int64_t silentMs_;
+    int64_t stuckMs_;
+    bool watching_ = false;
+    int packets_ = 0;
+    int64_t firstKeyMs_ = -1;
+    int pictures_ = 0;
+    bool used_ = false, exhausted_ = false;
+    int retries_ = 0;
+    int useless_ = 0;
+};
+
 }  // namespace pixelvr::decoder_policy

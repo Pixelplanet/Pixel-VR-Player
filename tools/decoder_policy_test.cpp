@@ -472,6 +472,105 @@ int main(int argc, char** argv) {
         expect("window: the hold's next back step is a hit", back.neighbourBefore(109) && back.neighbourBefore(108), true);
     }
 
+    // 7. A hardware session that starts but gives no picture.
+    {
+        const auto feed = [](decoder_policy::StartGuard& g, int n, int64_t from) {
+            for (int i = 0; i < n; ++i) g.packet(from + i, i == 0);
+        };
+        constexpr long long k1080 = 1920ll * 1080, k8k = 7680ll * 3840;
+        {
+            decoder_policy::StartGuard g(k1080);
+            g.started(false);
+            feed(g, 40, 1000);
+            expect("start guard: not before the time is up", g.ask(1500, 0, false), false);
+            expect("start guard: silent: a fresh session", g.ask(1600, 0, false), true);
+            g.started(true);
+            feed(g, 40, 3000);
+            expect("start guard: silent again: the breaker's", g.ask(4000, 0, false), false);
+            expect("start guard: also when it trips", g.ask(6000, 0, true), false);
+        }
+        {
+            decoder_policy::StartGuard g(k1080);
+            g.started(false);
+            feed(g, 20, 0);
+            expect("start guard: 20 packets without a picture are normal", g.ask(3000, 0, false), false);
+            g.picture();
+            feed(g, 100, 3000);
+            expect("start guard: a session that gave a picture is not silent", g.ask(9000, 0, false), false);
+            expect("start guard: playing, a short full spell is normal", g.ask(9000, 2000, false), false);
+            expect("start guard: playing, stuck: a fresh session", g.ask(9000, 4000, false), true);
+            g.started(true);
+            g.picture();
+            expect("start guard: once, not again right after", g.ask(20000, 5000, false), false);
+            for (int i = 0; i < decoder_policy::kStartRearmPictures; ++i) g.picture();
+            expect("start guard: armed again after a stretch of pictures", g.ask(40000, 5000, false), true);
+        }
+        {
+            decoder_policy::StartGuard g(k1080);
+            g.started(false);
+            feed(g, 6, 0);
+            expect("start guard: full right after the start is normal", g.ask(1400, 300, false), false);
+            expect("start guard: full and no picture for 1.5 s: a fresh session", g.ask(1500, 100, false), true);
+        }
+        {
+            decoder_policy::StartGuard g(k1080);
+            g.started(false);
+            feed(g, 6, 0);
+            expect("start guard: waiting for data is not the decoder's fault", g.ask(20000, 0, false), false);
+        }
+        {
+            decoder_policy::StartGuard g(k1080);
+            g.started(false);
+            feed(g, 8, 0);
+            expect("start guard: the first picture is past the keyframe: at once", g.ask(20, 0, false, true), true);
+            g.started(true);
+            g.picture();
+            expect("start guard: not asked of a session that gave its picture", g.ask(800, 0, false, true), false);
+            expect("start guard: the keyframe itself", decoder_policy::startSkippedHead(1000, 1000, 5), false);
+            expect("start guard: rounded by a tick", decoder_policy::startSkippedHead(1001, 1000, 5), false);
+            expect("start guard: a leading picture", decoder_policy::startSkippedHead(980, 1000, 5), false);
+            expect("start guard: a later picture", decoder_policy::startSkippedHead(1010, 1000, 5), true);
+        }
+        {
+            decoder_policy::StartGuard g(k8k);
+            g.started(false);
+            for (int i = 0; i < 40; ++i) g.packet(i, false);
+            expect("start guard: no keyframe sent yet", g.ask(5000, 0, false), false);
+            g.packet(5000, true);
+            expect("start guard: 8K gets longer", g.ask(6100, 0, false), false);
+            expect("start guard: 8K full gets longer", g.ask(6100, 900, false), false);
+            expect("start guard: 8K silent", g.ask(6200, 0, false), true);
+        }
+        {
+            decoder_policy::StartGuard g(k1080);
+            int retries = 0;
+            int64_t t = 0;
+            for (int seek = 0; seek < 5; ++seek) {  // (a file whose sessions never give a picture)
+                g.started(false);
+                for (int i = 0; i < 4; ++i) {
+                    feed(g, 40, t);
+                    t += 1000;
+                    if (!g.ask(t, 0, true)) break;
+                    ++retries;
+                    g.started(true);
+                }
+            }
+            expectInt("start guard: a file it cannot help is left alone after two seeks", retries, 2);
+        }
+        {
+            decoder_policy::StartGuard g(k1080);
+            int retries = 0;
+            for (int seek = 0; seek < 100; ++seek) {
+                g.started(false);
+                feed(g, 40, seek * 1000);
+                if (g.ask(seek * 1000 + 700, 0, false)) ++retries;
+                g.started(true);
+                g.picture();
+            }
+            expectInt("start guard: at most 12 retries for a file", retries, decoder_policy::kStartMaxRetries);
+        }
+    }
+
 #ifdef PIXELVR_HAVE_MEDIA
     if (argc > 1) {
         MediaEngine e;
