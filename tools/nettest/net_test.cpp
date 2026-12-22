@@ -14,6 +14,7 @@
 // keepSessionLogin / dropSessionLogin), Browser::poll() is driven in a loop, a folder is entered with
 // activate(). HOME points at a scratch folder: nothing of a real user's configuration is read or written.
 #include "app/folder_media.hpp"
+#include "app/music_index.hpp"
 #include "app/music_queue.hpp"
 #include "app/playlist_store.hpp"
 #include "app/picture_orientation.hpp"
@@ -4141,6 +4142,44 @@ void musicTests(const Target& t) {
     }
 }
 
+// The library index over a real share (app/music_index): added, read, unchanged, waiting for playback.
+void musicIndexTests(const Target& t) {
+    const std::string tag = "music/" + t.id + ": index: ";
+    const std::string dir = C.dir + "/music-index-" + t.id;
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    int reads = 0;  // (written by the worker, read here only while it is idle)
+    MusicIndex::Options o;
+    o.configDir = dir + "/config";
+    o.cacheDir = dir + "/cache";
+    o.defaultRoots = {dir + "/none"};
+    o.readTags = [&reads](const std::string& p, AudioTags& out, const std::function<bool()>& cancelled, bool* interrupted) {
+        ++reads;
+        return probeRemoteAudioTags(p, out, cancelled, interrupted);
+    };
+    MusicIndex index(std::move(o));
+    index.start();
+    netplay::streamOpened();
+    netplay::waitBegin();
+    const bool added = index.addRoot(t.base + "/Music") == MusicRootCheck::Ok;
+    nap(700);
+    const bool waited = added && index.progress().waiting && index.progress().folders == 0;
+    netplay::waitEnd();
+    netplay::streamClosed();
+    const bool done = index.waitIdleForTest(std::chrono::seconds(30));
+    auto snap = index.snapshot();
+    check(waited && done, tag + "the scan waits while playback uses the network, then runs");
+    const MusicLibrary& lib = *snap->library;
+    check(lib.size() == 3 && lib.albums().size() == 1 && lib.albums()[0].title == "Share Album" && lib.albums()[0].artist == "Share Artist" &&
+              lib.search("track two").tracks.size() == 1 && snap->roots.size() == 2 && snap->roots[1].state == MusicRootState::Ready,
+          tag + "3 tracks in one album, broken.mp3 left out", std::to_string(lib.size()));
+    const int first = reads;
+    index.rescan();
+    index.waitIdleForTest(std::chrono::seconds(30));
+    check(first == 4 && reads - first == 1 && index.snapshot()->library->size() == 3, tag + "a rescan opens only broken.mp3 again",
+          std::to_string(first) + " then " + std::to_string(reads - first));
+}
+
 void pictureTests(const Target& t) {
     const std::string tag = "pictures/" + t.id + ": ";
     Browser b;
@@ -5039,6 +5078,7 @@ int main(int argc, char** argv) {
     });
     section("music", "music playlists and tags on shares", [&] {
         for (const char* id : four) musicTests(target(id));
+        for (const char* id : four) musicIndexTests(target(id));
         for (const char* id : four) playlistWriteTests(target(id));
         if (have("dav")) playlistDavFallbackTest();
     });

@@ -909,10 +909,13 @@ struct MusicIndex::Shared {
     std::atomic<bool> interrupt{false};  // a command or the end waits: a share request in progress stops
     bool started = false, quit = false, idle = false, exited = false;
 
-    mutable std::mutex viewMutex;  // the two below; only ever held to copy or swap them
+    // (The worker runs at a low priority: it takes a lock the frame thread also takes only when there is
+    // something to hand over, never once per file, so it is hardly ever preempted while holding one.)
+    mutable std::mutex viewMutex;  // snapshot; only ever held to copy or swap it
     std::shared_ptr<const MusicSnapshot> snapshot;
-    MusicScanProgress progress;
     std::atomic<uint64_t> revision{0};
+    std::atomic<bool> scanning{false}, waiting{false};  // MusicScanProgress
+    std::atomic<int> folders{0}, found{0}, toRead{0}, read{0}, unreadable{0};
 
     void send(Command c) {
         {
@@ -1038,7 +1041,7 @@ private:
     // scan
     void startScan();
     void step(Job& job);
-    bool rootPresent(Job& job, Root& root) const;
+    bool rootPresent(Job& job, Root& root);
     void listLocal(Job& job, const Dir& dir, bool isRoot);
     void takeFileLinks(Job& job);
     void listShare(Job& job, Dir dir);
@@ -1413,7 +1416,7 @@ void MusicIndex::Worker::step(Job& job) {
 
 // The folder is there, on the drive it was on before (an SD card or a network mount that is not mounted
 // leaves an empty folder: that is not "all files deleted").
-bool MusicIndex::Worker::rootPresent(Job& job, Root& root) const {
+bool MusicIndex::Worker::rootPresent(Job& job, Root& root) {
     char real[PATH_MAX];
     struct stat st {};
     if (::stat(job.root.c_str(), &st) != 0 || !S_ISDIR(st.st_mode) || ::realpath(job.root.c_str(), real) == nullptr) return false;
@@ -1421,6 +1424,7 @@ bool MusicIndex::Worker::rootPresent(Job& job, Root& root) const {
     const std::string mount = mountPointOf(real, true);
     if (removableMissing(real, true)) return false;
     if (!root.mount.empty() && mount != root.mount && mount.size() < root.mount.size() && inside(root.mount, mount)) return false;
+    if (root.mount != mount) cacheDirty_ = true;
     root.mount = mount;
     return true;
 }
@@ -1798,8 +1802,13 @@ void MusicIndex::Worker::setProgress() {
     progress_.waiting = progress_.scanning && std::all_of(jobs_.begin(), jobs_.end(), [&](const auto& j) {
         return j->remote && j->retryAfter > now && mustWait(j->root);
     });
-    std::lock_guard<std::mutex> lk(s_->viewMutex);
-    s_->progress = progress_;
+    s_->scanning = progress_.scanning;
+    s_->waiting = progress_.waiting;
+    s_->folders = progress_.folders;
+    s_->found = progress_.found;
+    s_->toRead = progress_.toRead;
+    s_->read = progress_.read;
+    s_->unreadable = progress_.unreadable;
 }
 
 void MusicIndex::Worker::run() {
@@ -1817,8 +1826,8 @@ void MusicIndex::Worker::run() {
     bool scanning = true;
     for (;;) {
         std::deque<Command> commands;
-        bool quit;
-        {
+        bool quit = false;
+        if (s_->interrupt.load()) {
             std::lock_guard<std::mutex> lk(s_->mutex);
             commands.swap(s_->commands);
             s_->interrupt.store(s_->quit);
@@ -1915,8 +1924,15 @@ std::shared_ptr<const MusicSnapshot> MusicIndex::snapshot() const {
 }
 uint64_t MusicIndex::revision() const { return shared_->revision.load(); }
 MusicScanProgress MusicIndex::progress() const {
-    std::lock_guard<std::mutex> lk(shared_->viewMutex);
-    return shared_->progress;
+    MusicScanProgress p;
+    p.scanning = shared_->scanning;
+    p.waiting = shared_->waiting;
+    p.folders = shared_->folders;
+    p.found = shared_->found;
+    p.toRead = shared_->toRead;
+    p.read = shared_->read;
+    p.unreadable = shared_->unreadable;
+    return p;
 }
 
 MusicRootCheck MusicIndex::addRoot(const std::string& path) {
