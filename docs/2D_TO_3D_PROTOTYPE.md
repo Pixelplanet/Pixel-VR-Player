@@ -75,7 +75,13 @@ No environment variable is needed once built with `-DPIXELVR_ENABLE_DEPTH3D=ON`
 - **Mixed Play Folder:** the slideshow's `.webm` clips and the videos of a mixed folder use
   this same switch and the same worker. A picture in between does not turn it off and
   does not free the worker for another screen; the next clip is in 3D again. Pictures
-  have a switch of their own ([Pictures](#pictures)).
+  have a switch of their own ([Pictures](#pictures)). A clip's last frame keeps its depth
+  while the next slide loads (or after its decoder gave up), and the pill works over it.
+- **Held frame:** the last software frame given to the depth worker is kept while it is on
+  show, so switching 3D off and on (or to another screen and back) over a paused video or
+  clip makes its map again.
+- **Swap Left/Right Eye** is for files with their two views stored the wrong way round. It
+  does not touch views the player generates (converted videos and pictures).
 - Because a side-by-side or VR file misdetected as flat 2D must still be
   fixable, the **Tracks** pill menu adds a **`Video Format...`** row on every
   video screen (even single-track videos with no subtitles) that opens the

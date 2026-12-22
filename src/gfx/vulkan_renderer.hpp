@@ -451,7 +451,11 @@ public:
     // R2: a queue row's cover thumbnail (MusicRowCovers' square RGBA), kept with the filmstrip's thumbnails
     // (same slots, same deferred freeing); `key` is MusicView::Row::coverKey.
     // False when no slot was free (every slot is on view now, or still copying): the App waits a moment.
-    bool updateMusicRowCover(const std::string& key, const uint8_t* rgba, int width, int height);
+    // `onView` false: a cover made ready ahead (a row outside the list's view). It never takes the slot of
+    // another cover that a view still wants, so more wanted covers than slots do not push each other out.
+    bool updateMusicRowCover(const std::string& key, const uint8_t* rgba, int width, int height, bool onView = true);
+    // A view still wants this cover (each frame, for every row it sends).
+    void keepMusicRowCover(const std::string& key);
     bool musicRowCoverReady(const std::string& key) const { return stripThumbFind(musicRowCoverThumbKey(key)) >= 0; }
     // R3: drag and drop in the queue. The App lifts row `row` of the view `slot` (-1: none); while it is set
     // the laser's place on that list is turned into a drop gap (before queue row `gap`) and an edge-scroll
@@ -710,8 +714,9 @@ public:
     void setFilmstrip(const Filmstrip& f);
     bool filmstripActive() const { return filmstrip_.active && !filmstrip_.items.empty(); }
     // `mips`: with a mip chain, for pictures drawn far smaller than they are.
+    // `ahead`: see updateMusicRowCover (onView false).
     void updateFilmstripThumbnail(const std::string& key, const uint8_t* rgba, int width, int height,
-                                  bool mips = false);
+                                  bool mips = false, bool ahead = false);
     bool filmstripThumbnailReady(const std::string& key) const { return stripThumbFind(key) >= 0; }
     // The cell's thumbnail goes (the picture was turned: the next updateFilmstrip asks for and uploads the
     // new one). Never waits: the image is retired like any other (releaseStripThumb).
@@ -1930,7 +1935,7 @@ private:
     // The maximized player of a music screen into its own layer image (redrawn only when it changed); false:
     // nothing to show. The pass is submitted, not waited for.
     bool renderMusicScreenLayer(XrContext& xr, int slot, const XrView* views, uint32_t viewCount);
-    void touchMusicRowCovers(const MusicView& mv);
+    void touchMusicRowCovers(int slot);
     void renderMusicPanelLayer(XrContext& xr, const XrView* views, uint32_t viewCount);
     // The performance overlay's own layers (gfx/stats_layer.hpp): its image, redrawn only when the text
     // changes, shown by one head-locked quad per eye over everything else. Nothing of it exists while the
@@ -2212,6 +2217,7 @@ private:
         // R2 row covers ("mrc:" keys): when a music view last drew it. Drawn within kRowCoverDrawnHold: on
         // view, never evicted (only the rows actually drawn count, not the whole window the App sends).
         std::chrono::steady_clock::time_point drawnAt{};
+        std::chrono::steady_clock::time_point wantedAt{};  // ... and when a view last asked for it, drawn or not
         // Filmstrip cells only: each cell owns its upload command buffer, fence and staging buffer, so
         // its thumbnail is submitted and not waited for (the frame thread never stalls on the GPU; a
         // cell still copying is simply retried on a later frame). The card path leaves these empty.
@@ -2316,7 +2322,7 @@ private:
     VkPipeline picture3dPipeline1x_ = VK_NULL_HANDLE;
     bool picture3dTried_ = false;
     bool createPicture3dPipelines();     // on the first use
-    void drawPicture3d(int slot, VkPipeline pipeline, const math::Mat4& mvp, int eye, bool swapEyes, float curvature);
+    void drawPicture3d(int slot, VkPipeline pipeline, const math::Mat4& mvp, int eye, float curvature);
     void retirePictureDepth(int slot);   // the GPU objects go once the GPU is done with them
     bool pictureStereo(int slot) const;  // the screen layer of this picture has a view per eye
     void retireWebImage(int slot);   // moves the image + view out of the slot (the staging stays)
@@ -2334,6 +2340,7 @@ private:
     CardThumbnail stripThumbs_[kStripThumbSlots];
     uint64_t stripThumbTick_ = 0;  // counts drawn frames (CardThumbnail::lastUse)
     int stripThumbFind(const std::string& key) const;
+    int pickStripThumbSlot(bool ahead);
     int filmstripHoverItem_ = -1;      // the item under the laser (folder index)
     bool filmstripReturnHover_ = false;  // the laser is on the "back to the current one" button
     float filmstripPointerX_ = 0.0f;   // the laser's panel x on the strip

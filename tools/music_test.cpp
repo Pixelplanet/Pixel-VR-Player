@@ -1610,6 +1610,94 @@ static void testPlaylistLinks(const std::string& home) {
 
 namespace pixelvr {
 struct MusicAppTest {
+    // The thumbnail slots shared by the filmstrip and the queue rows' covers: only covers on view hold theirs.
+    static void rowCoverSlots() {
+        std::printf("== Row cover slots in the renderer\n");
+        using Clock = std::chrono::steady_clock;
+        constexpr int kSlots = VulkanRenderer::kStripThumbSlots;
+        const auto renderer = std::make_unique<VulkanRenderer>();
+        VulkanRenderer& r = *renderer;
+        constexpr int kRows = 24;
+        const auto fill = [&] {  // every slot holds the cover of one track, none of them wanted
+            for (int i = 0; i < kSlots; ++i) {
+                auto& t = r.stripThumbs_[i];
+                t.ready = true;
+                t.path = VulkanRenderer::musicRowCoverThumbKey(std::to_string(i));
+                t.lastUse = static_cast<uint64_t>(i + 1);
+                t.drawnAt = {};
+                t.wantedAt = {};
+            }
+        };
+        const auto view = [&](int slot, MusicPanelTab tab) {
+            auto& mv = r.musicViews_[slot];
+            mv = {};
+            mv.active = true;
+            mv.tab = static_cast<int>(tab);
+            mv.count = 40;
+            mv.current = 0;
+            mv.rows.resize(kRows);
+            for (int i = 0; i < kRows; ++i) mv.rows[static_cast<std::size_t>(i)].coverKey = std::to_string(slot * kRows + i);
+            mv.hasUpNext = true;
+            mv.upNext.coverKey = std::to_string(slot * kRows + 1);
+            r.musicLayouts_[slot] = computeMusicViewLayout(1.0f);
+        };
+        const auto held = [&] {
+            int n = 0;
+            for (const auto& t : r.stripThumbs_) n += t.drawnAt != Clock::time_point{} ? 1 : 0;
+            return n;
+        };
+        int counts[3] = {};
+        for (int tab = 0; tab < 3; ++tab) {
+            fill();
+            view(0, static_cast<MusicPanelTab>(tab));
+            r.touchMusicRowCovers(0);
+            counts[tab] = held();
+        }
+        const int now = static_cast<int>(MusicPanelTab::Now), queue = static_cast<int>(MusicPanelTab::Queue),
+                  lyrics = static_cast<int>(MusicPanelTab::Lyrics);
+        int placed = 0;
+        for (const MusicQueuePlaced& p : placeMusicQueue(r.musicLayouts_[0].scr.queue, MusicQueueState{40, 0, true, 0})) {
+            placed += musicQueueItemIsRow(p.kind) ? 1 : 0;
+        }
+        check(counts[now] == 1 && counts[lyrics] == 0 && counts[queue] == placed && placed >= 4 && placed < kRows,
+              "a maximized player holds only the covers its tab draws (Now " + std::to_string(counts[now]) + ", Queue " +
+                  std::to_string(counts[queue]) + ", Lyrics " + std::to_string(counts[lyrics]) + ")");
+        // Two maximized players with long queues, both windows wanted, and a filmstrip of 19 cells.
+        fill();
+        for (int s = 0; s < 2; ++s) {
+            view(s, MusicPanelTab::Queue);
+            for (const auto& row : r.musicViews_[s].rows) r.keepMusicRowCover(row.coverKey);
+            r.touchMusicRowCovers(s);
+        }
+        const auto place = [&](const std::string& path, bool ahead) {
+            const int s = r.pickStripThumbSlot(ahead);
+            if (s < 0) return false;
+            auto& t = r.stripThumbs_[s];
+            const bool onView = t.drawnAt != Clock::time_point{};
+            t.path = path;
+            t.lastUse = 1000;
+            t.drawnAt = t.wantedAt = {};
+            return !onView;
+        };
+        bool all = true;
+        for (int i = 0; i < 19; ++i) {
+            VulkanRenderer::FilmstripItem it;
+            it.key = "cell" + std::to_string(i);
+            r.filmstrip_.items.push_back(it);
+            all = place(it.key, false) && all;
+        }
+        check(all, "... so a filmstrip next to two of them gets a slot for every cell, and no cover on view goes");
+        // Covers made ready ahead stop at the slots nothing wants (they never push each other out in turns).
+        int ahead = 0;
+        while (ahead < kSlots && place(VulkanRenderer::musicRowCoverThumbKey("ahead" + std::to_string(ahead)), true)) {
+            r.keepMusicRowCover("ahead" + std::to_string(ahead));
+            ++ahead;
+        }
+        check(ahead < kSlots && r.pickStripThumbSlot(true) == -1 && r.pickStripThumbSlot(false) >= 0,
+              "covers fetched ahead take unwanted slots only; one on view still finds a slot");
+        for (auto& t : r.stripThumbs_) t.ready = false;
+    }
+
     // Online lyrics in App (privacy gating; never the network: the setting stays off, private tracks).
     static void onlineLyrics(const std::string& home, const std::string& local) {
         // In App: with the setting off nothing goes to the network, even long after the track started; a
@@ -5551,6 +5639,7 @@ int main(int argc, char** argv) {
     testSettingsRoundTrip(home);
     testPlaylistStage3(home);
     testPlaylistLinks(home);
+    MusicAppTest::rowCoverSlots();
     MusicAppTest::run(home);
     MusicAppTest::background(home);
     testGaplessPlan();

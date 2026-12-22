@@ -3238,48 +3238,47 @@ void VulkanRenderer::releaseStripThumb(int slot) {
     t.contentAspect = 0.0f;
     t.lastUse = 0;
     t.drawnAt = {};
+    t.wantedAt = {};
+}
+
+// A slot for a new thumbnail: an empty one, else the one drawn longest ago that no visible cell shows now and
+// whose previous copy is finished (never waited for: all busy means "try again next frame", -1).
+int VulkanRenderer::pickStripThumbSlot(bool ahead) {
+    constexpr auto kRowCoverHold = std::chrono::milliseconds(400);
+    const auto now = std::chrono::steady_clock::now();
+    const auto recent = [&](std::chrono::steady_clock::time_point at) {
+        return at != std::chrono::steady_clock::time_point{} && now - at < kRowCoverHold;
+    };
+    int slot = -1;
+    for (int i = 0; i < kStripThumbSlots; ++i) {
+        CardThumbnail& c = stripThumbs_[i];
+        reapStripUpload(c);  // (no wait: it only clears the flag once the fence signalled)
+        if (c.uploadPending) continue;
+        if (!c.ready) return i;
+        // R2: a music queue row's cover on view (shown just now by a screen's queue, its Up next card or the
+        // side panel's queue; rows of the sent window that are not drawn do not count).
+        bool visible = c.path.rfind("mrc:", 0) == 0 && (recent(c.drawnAt) || (ahead && recent(c.wantedAt)));
+        for (const FilmstripItem& it : filmstrip_.items) {
+            if (visible) break;
+            visible = it.key == c.path;
+        }
+        if (visible) continue;
+        if (slot < 0 || c.lastUse < stripThumbs_[slot].lastUse) slot = i;
+    }
+    return slot;
 }
 
 // A filmstrip cell does what the picture path does: the frame thread records and submits the copy and
 // goes on drawing (the upload is on the same queue, so this frame's render already sees the image); it
 // never waits for it. A cell whose previous copy is still running is simply retried on a later frame.
 void VulkanRenderer::updateFilmstripThumbnail(const std::string& key, const uint8_t* rgba, int width, int height,
-                                              bool mips) {
+                                              bool mips, bool ahead) {
     if (key.empty() || !rgba || width <= 0 || height <= 0 || device_ == VK_NULL_HANDLE ||
         textPool_ == VK_NULL_HANDLE || textSetLayout_ == VK_NULL_HANDLE) {
         return;
     }
     if (stripThumbFind(key) >= 0) return;  // already there (in whichever slot)
-    // A slot for it: an empty one, else the one drawn longest ago that no visible cell shows now and
-    // whose previous copy is finished (never waited for: all busy means "try again next frame").
-    int slot = -1;
-    for (int i = 0; i < kStripThumbSlots; ++i) {
-        CardThumbnail& c = stripThumbs_[i];
-        reapStripUpload(c);  // (no wait: it only clears the flag once the fence signalled)
-        if (c.uploadPending) continue;
-        bool visible = false;
-        if (c.ready) {
-            for (const FilmstripItem& it : filmstrip_.items) {
-                if (it.key == c.path) {
-                    visible = true;
-                    break;
-                }
-            }
-            // R2: a music queue row's cover on view (drawn just now by a screen's queue, its Up next card or
-            // the side panel's queue; rows of the sent window that are not drawn do not count).
-            if (!visible && c.path.rfind("mrc:", 0) == 0) {
-                constexpr auto kRowCoverDrawnHold = std::chrono::milliseconds(400);
-                visible = c.drawnAt != std::chrono::steady_clock::time_point{} &&
-                          std::chrono::steady_clock::now() - c.drawnAt < kRowCoverDrawnHold;
-            }
-        }
-        if (visible) continue;
-        if (!c.ready) {
-            slot = i;
-            break;
-        }
-        if (slot < 0 || c.lastUse < stripThumbs_[slot].lastUse) slot = i;
-    }
+    const int slot = pickStripThumbSlot(ahead);
     if (slot < 0) return;
     CardThumbnail& t = stripThumbs_[slot];
     releaseStripThumb(slot);  // (its old image is retired: earlier frames may still sample it)
@@ -3453,11 +3452,19 @@ void VulkanRenderer::updateFilmstripThumbnail(const std::string& key, const uint
     t.ready = true;
 }
 
-bool VulkanRenderer::updateMusicRowCover(const std::string& key, const uint8_t* rgba, int width, int height) {
+bool VulkanRenderer::updateMusicRowCover(const std::string& key, const uint8_t* rgba, int width, int height,
+                                         bool onView) {
     if (key.empty()) return false;
     const std::string thumbKey = musicRowCoverThumbKey(key);
-    updateFilmstripThumbnail(thumbKey, rgba, width, height, /*mips=*/true);  // (shown at a fraction of its size)
+    updateFilmstripThumbnail(thumbKey, rgba, width, height, /*mips=*/true, !onView);  // (shown at a fraction of its size)
+    keepMusicRowCover(key);
     return stripThumbFind(thumbKey) >= 0;
+}
+
+void VulkanRenderer::keepMusicRowCover(const std::string& key) {
+    if (key.empty()) return;
+    const int ti = stripThumbFind(musicRowCoverThumbKey(key));
+    if (ti >= 0) stripThumbs_[ti].wantedAt = std::chrono::steady_clock::now();
 }
 
 void VulkanRenderer::releasePictureTexture(int slot) {
@@ -6273,16 +6280,23 @@ std::string VulkanRenderer::musicScreenContentKey(int slot) const {
 }
 
 // Row covers on view stay "drawn now" while the image that shows them is only shown again (else their slots
-// could go to other pictures).
-void VulkanRenderer::touchMusicRowCovers(const MusicView& mv) {
+// could go to other pictures). Only those the shown tab draws: the others' slots are free for the filmstrip.
+void VulkanRenderer::touchMusicRowCovers(int slot) {
+    const MusicView& mv = musicViews_[slot];
     const auto now = std::chrono::steady_clock::now();
     auto touch = [&](const std::string& key) {
         if (key.empty()) return;
         const int ti = stripThumbFind(musicRowCoverThumbKey(key));
         if (ti >= 0) stripThumbs_[ti].drawnAt = now;
     };
-    for (const MusicView::Row& r : mv.rows) touch(r.coverKey);
-    if (mv.hasUpNext) touch(mv.upNext.coverKey);
+    const MusicScreenRowCovers shown =
+        musicScreenRowCovers(musicLayouts_[slot], static_cast<MusicPanelTab>(std::clamp(mv.tab, 0, 2)),
+                             MusicQueueState{mv.count, mv.current, mv.playedFolded, mv.firstItem}, mv.hasUpNext);
+    for (const int row : shown.rows) {
+        const int i = row - mv.first;
+        if (i >= 0 && i < static_cast<int>(mv.rows.size())) touch(mv.rows[static_cast<std::size_t>(i)].coverKey);
+    }
+    if (shown.upNext) touch(mv.upNext.coverKey);
 }
 
 bool VulkanRenderer::renderMusicScreenLayer(XrContext& xr, int slot, const XrView* views, uint32_t viewCount) {
@@ -6356,7 +6370,7 @@ bool VulkanRenderer::renderMusicScreenLayer(XrContext& xr, int slot, const XrVie
     L.musicH = newH;
     L.drawnSerial = 0;  // (a video or page in this slot later copies its frame again)
     L.web = false;
-    touchMusicRowCovers(musicViews_[slot]);
+    touchMusicRowCovers(slot);
 
     std::string key = musicScreenContentKey(slot);
     if (key == L.musicKey) return true;
@@ -6684,7 +6698,8 @@ void VulkanRenderer::renderLayersAfter(XrContext& xr, const XrView* views, uint3
             addProgressBar();
         } else {
             for (int eye = 0; eye < 2; ++eye) {
-                const int half = ((eye == 0) != swapEyes_) ? 0 : 1;
+                // (Swap Left/Right Eye is for files with their views stored swapped, not for views made here.)
+                const int half = depth3dEyeHalf(eye, swapEyes_, depth3d);
                 CompositionLayer e = cl;
                 e.eye = (eye == 0) ? XR_EYE_VISIBILITY_LEFT : XR_EYE_VISIBILITY_RIGHT;
                 // A little is left out along the seam between the two views, and the same at the view's
@@ -7255,7 +7270,7 @@ void VulkanRenderer::recordScreenCopy(int slot, const ScreenLayer& L, uint32_t i
             vkCmdSetViewport(commandBuffer_, 0, 1, &eyeVp);
             vkCmdSetScissor(commandBuffer_, 0, 1, &eyeSc);
             if (deep) {
-                drawPicture3d(slot, picture3dPipelineLayer_, ortho, eye, false, 0.0f);
+                drawPicture3d(slot, picture3dPipelineLayer_, ortho, eye, 0.0f);
             } else {
                 vkCmdBindPipeline(commandBuffer_, VK_PIPELINE_BIND_POINT_GRAPHICS, thumbPipelineLayer_);
                 vkCmdBindDescriptorSets(commandBuffer_, VK_PIPELINE_BIND_POINT_GRAPHICS, textPipelineLayout_, 0, 1,
@@ -7340,7 +7355,7 @@ void VulkanRenderer::recordScreenCopy(int slot, const ScreenLayer& L, uint32_t i
                     vkCmdSetViewport(commandBuffer_, 0, 1, &eyeVp);
                     vkCmdSetScissor(commandBuffer_, 0, 1, &eyeSc);
                     push.stereo[1] = static_cast<float>(eye);
-                    push.stereo[2] = 0.0f;  // renderLayersAfter applies swapEyes_ when choosing the half
+                    push.stereo[2] = 0.0f;  // (generated views are never swapped)
                     vkCmdPushConstants(commandBuffer_, layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                                        0, sizeof(PushConstants), &push);
                     vkCmdDraw(commandBuffer_, 64 * 6, 1, 0, 0);
@@ -11171,7 +11186,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                 } else if (webHere && pictureStereo(slot) && pictureDepth_[slot].state.isActive() &&
                            (eyeSingleSample_ ? picture3dPipeline1x_ : picture3dPipeline_) != VK_NULL_HANDLE) {
                     drawPicture3d(slot, eyeSingleSample_ ? picture3dPipeline1x_ : picture3dPipeline_, mvp,
-                                  static_cast<int>(viewIndex), swapEyes_, curvature);
+                                  static_cast<int>(viewIndex), curvature);
                 } else if (webHere) {
                     // Page texture over the same 3.2 x 1.8 model quad, bent like
                     // quad.vert (arc of radius 3.2 / (curvature * 1.75)).
@@ -11204,7 +11219,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                     fillCommon(push.conversion, push.range);
                     push.stereo[0] = static_cast<float>(static_cast<int>(stereo));
                     push.stereo[1] = static_cast<float>(viewIndex);
-                    push.stereo[2] = swapEyes_ ? 1.0f : 0.0f;
+                    push.stereo[2] = swapEyes_ && !depth3dActive(slot) ? 1.0f : 0.0f;  // (as renderLayersAfter)
                     push.stereo[3] = curvature;
                     fillDepthPush(slot, push.extra, push.range[3]);
                     vkCmdPushConstants(commandBuffer_, layout,
@@ -20165,7 +20180,7 @@ bool VulkanRenderer::createPicture3dPipelines() {
     return true;
 }
 
-void VulkanRenderer::drawPicture3d(int slot, VkPipeline pipeline, const math::Mat4& mvp, int eye, bool swapEyes,
+void VulkanRenderer::drawPicture3d(int slot, VkPipeline pipeline, const math::Mat4& mvp, int eye,
                                    float curvature) {
     const PictureDepth& d = pictureDepth_[slot];
     vkCmdBindPipeline(commandBuffer_, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
@@ -20176,7 +20191,6 @@ void VulkanRenderer::drawPicture3d(int slot, VkPipeline pipeline, const math::Ma
     push.conversion[1] = 1.0f;
     push.range[2] = 1.0f;
     push.stereo[1] = static_cast<float>(eye);
-    push.stereo[2] = swapEyes ? 1.0f : 0.0f;
     push.stereo[3] = curvature;
     d.state.fillPush(true, push.extra, push.range[3]);
     vkCmdPushConstants(commandBuffer_, picture3dLayout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,

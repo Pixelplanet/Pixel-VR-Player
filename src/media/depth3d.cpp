@@ -601,7 +601,7 @@ bool Depth3DWorker::submitRgba512x288(std::vector<uint8_t> rgba, uint64_t serial
     if (!lock.owns_lock() || pending_) return false;
     input_.kind = InputJob::Kind::Rgba512;
     input_.rgba = std::move(rgba);
-    input_.nv12 = Nv12Frame{};
+    input_.nv12.reset();
     input_.serial = serial;
     input_.resetEpoch = resetEpoch_.load(std::memory_order_acquire);
     pending_ = true;
@@ -609,12 +609,13 @@ bool Depth3DWorker::submitRgba512x288(std::vector<uint8_t> rgba, uint64_t serial
     return true;
 }
 
-bool Depth3DWorker::submitNv12(Nv12Frame frame) {
+bool Depth3DWorker::submitNv12(std::shared_ptr<const Nv12Frame> frame) {
+    if (!frame) return false;
     std::unique_lock lock(mutex_, std::try_to_lock);
     if (!lock.owns_lock() || pending_) return false;
     input_.kind = InputJob::Kind::Nv12;
     input_.rgba.clear();
-    input_.serial = frame.serial;
+    input_.serial = frame->serial;
     input_.resetEpoch = resetEpoch_.load(std::memory_order_acquire);
     input_.nv12 = std::move(frame);
     pending_ = true;
@@ -779,7 +780,7 @@ void Depth3DWorker::run() {
         if (job.kind == InputJob::Kind::Rgba512) {
             inputOk = rgba512ToModelInput(job.rgba, modelIn, curLuma);
         } else if (job.kind == InputJob::Kind::Nv12) {
-            inputOk = nv12ToModelInput(job.nv12, modelIn, curLuma);
+            inputOk = job.nv12 && nv12ToModelInput(*job.nv12, modelIn, curLuma);
         }
 
         std::string error;

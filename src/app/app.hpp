@@ -222,6 +222,9 @@ private:
     bool depth3dReopeningScreen(int slot) const;
     // A slideshow that showed a clip in 3D keeps the worker while a picture is up or the next slide loads.
     bool depth3dHeldBySlideshow(int slot) const;
+    // The last frame of a slideshow's clip is still on show, its engine is gone (the next slide loads, or the
+    // clip's decoder gave up): the frame stays as it is, in 3D or not.
+    bool depth3dClipFrameHeld(int slot) const;
     void resetDepth3DInput(int slot);
     void releaseIneligibleDepth3DOwner();
     bool updateDepth3DScreen(int slot, float dt, const Depth3DParams& params);
@@ -238,7 +241,10 @@ private:
     void depth3dNoteSeek(int slot, const MediaEngine& engine);
     void depth3dFeedEngine(int slot, MediaEngine& engine, const Depth3DParams& params,
                            std::chrono::steady_clock::time_point now);
+    void depth3dTakeMap(int slot, float smoothing);
     void depth3dSubmitFrame(int slot, std::chrono::steady_clock::time_point now);
+    std::shared_ptr<const Nv12Frame> depth3dNextInput(int slot);  // null: the frame on show was sent already
+    void depth3dDropHeldFrame(int slot);                          // once it cannot be shown again
 #endif
     // Still pictures (docs/2D_TO_3D_PROTOTYPE.md, "Pictures"): one map each, made on the depth worker.
     Depth3DStillCache pictureDepthMaps_;
@@ -744,6 +750,9 @@ private:
         uint64_t depth3dLastSubmittedSerial = 0;
         std::chrono::steady_clock::time_point depth3dLastSubmitAt{};
         std::vector<uint8_t> depth3dGrabRgba;
+        // The last software frame handed to the depth worker: while it is still the one on show it can be sent
+        // again (3D switched off and on over a held picture).
+        std::shared_ptr<const Nv12Frame> depth3dHeldFrame;
         bool depth3dWasSeekPending = false;
 #endif
 #endif
@@ -1450,6 +1459,7 @@ private:
     MusicRowCovers musicRowCovers_;  // R2: the queue rows' cover thumbnails (worker; shares paced)
     // R2: the renderer had no thumbnail slot free for a row cover: no copy / upload is tried before this.
     std::chrono::steady_clock::time_point musicRowCoverRefusedUntil_{};
+    std::chrono::steady_clock::time_point musicRowCoverAheadRefusedUntil_{};  // the same, for rows not on view
     // Online lyrics (LRCLIB): one worker for every music view (a channel per view slot), opt-in.
     OnlineLyrics onlineLyrics_{defaultOnlineLyricsCacheDir()};
     uint64_t onlineLyricsTokens_ = 0;

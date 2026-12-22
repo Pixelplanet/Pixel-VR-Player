@@ -383,10 +383,46 @@ struct Depth3DAppTest {
         app.pictureStep(0, 1);
         if (!check(shown(1) && app.depth3dDockMode(0) == Depth3DSlide::Clip && app.depth3dEligibleForScreen(0) && owner == 0,
                    "a clip claims 3D like an opened video")) return false;
-        app.pictureStep(0, 1);
+        // The clip's frame on show goes to the depth worker once, and again after 3D was switched off and on over it.
+        app.resetDepth3DInput(0);
+        const auto sent = app.depth3dNextInput(0);
+        if (!check(sent && sent->width == 64 && sent->y.size() == 64u * 36u && sent->uv.size() == 32u * 36u && sc.frame.y.empty(),
+                   "the clip's frame goes to the worker")) return false;
+        sc.depth3dLastSubmittedSerial = sent->serial;
+        app.depth3dDropHeldFrame(0);
+        if (!check(!app.depth3dNextInput(0) && sc.depth3dHeldFrame == sent, "once, and it is kept while it is on show")) return false;
+        app.toggleDepth3D();
+        const bool wentOff = owner == -1;
+        app.toggleDepth3D();
+        if (!check(wentOff && owner == 0 && app.depth3dNextInput(0) == sent,
+                   "3D off and on over a held clip sends the same frame again")) return false;
+        // The next slide loads: the clip's last frame stays up, in 3D, and the pill still works.
+        auto& depth = app.renderer_.videoSlots_[0].depthState;
+        const Depth3DParams params = app.depth3dEffectiveParams();
+        app.updateDepth3DScreen(0, 0.01f, params);
+        depth.onMapUploaded(true, -1.0f);
+        app.updateDepth3DScreen(0, kDepth3DFadeSeconds, params);
+        sc.show.step(1);
+        app.startPictureLoad(0);
+        app.releaseIneligibleDepth3DOwner();
+        if (!check(!sc.picClip && app.depth3dClipFrameHeld(0) && !app.updateDepth3DScreen(0, 0.01f, params) &&
+                       depth.isActive() && depth.fade == 1.0f && owner == 0,
+                   "a clip's last frame keeps its depth while the next slide loads")) return false;
+        app.toggleDepth3D();
+        app.updateDepth3DScreen(0, 0.1f, params);
+        if (!check(owner == -1 && !app.settings_.depth3dEnabled() && depth.isActive() && depth.fade < 1.0f,
+                   "the pill works over that frame: off eases out")) return false;
+        app.toggleDepth3D();
+        app.releaseIneligibleDepth3DOwner();
+        app.updateDepth3DScreen(0, 0.05f, params);
+        if (!check(owner == 0 && app.settings_.depth3dEnabled() && depth.fade > 0.7f && app.depth3dNextInput(0) != nullptr,
+                   "and on again")) return false;
         if (!check(shown(2) && app.depth3dDockMode(0) == Depth3DSlide::Still && owner == 0 && app.depth3dEffectiveEnabled() &&
                        !app.updateDepth3DScreen(0, 0.01f, app.depth3dEffectiveParams()),
                    "a picture in between keeps the worker but gets no video depth")) return false;
+        app.depth3dDropHeldFrame(0);
+        if (!check(!depth.hasDepth() && !sc.depth3dHeldFrame && !app.depth3dClipFrameHeld(0),
+                   "the clip's depth and pixels go when the picture is up")) return false;
         if (!check(!app.depth3dOwnership_.onOpen(1, true, true) && owner == 0,
                    "another screen does not take it meanwhile")) return false;
         app.pictureStep(0, 1);
@@ -399,7 +435,11 @@ struct Depth3DAppTest {
         if (!check(shown(2), "back to a picture")) return false;
         app.pictureStep(0, 1);
         if (!check(shown(3) && owner == -1, "and stays off for the next clip")) return false;
+        app.pictureClipFailed(0, false);  // (its decoder gives up: the slideshow is paused, the last frame stays)
         app.toggleDepth3D();
+        app.releaseIneligibleDepth3DOwner();
+        if (!check(!sc.picClip && app.depth3dDockMode(0) == Depth3DSlide::Clip && owner == 0 && app.depth3dNextInput(0) != nullptr,
+                   "a clip that gave up still switches")) return false;
         app.pictureStep(0, 1);
         if (!check(shown(4) && owner == 0 && app.depth3dDockMode(0) == Depth3DSlide::None,
                    "a side-by-side picture has no pill")) return false;
@@ -1121,6 +1161,12 @@ static bool selfTestScreenOwnership() {
     ok &= check(!Depth3DScreenOwnership::eligible(true, false, true, false, 0, 0, true), "picture ineligible");
     ok &= check(!Depth3DScreenOwnership::eligible(true, false, false, true, 0, 0, true), "music ineligible");
     ok &= check(!Depth3DScreenOwnership::eligible(false, false, false, false, 0, 0, true), "closed screen ineligible");
+    ok &= check(depth3dEyeHalf(0, false, false) == 0 && depth3dEyeHalf(1, false, false) == 1 &&
+                    depth3dEyeHalf(0, true, false) == 1 && depth3dEyeHalf(1, true, false) == 0,
+                "Swap Left/Right Eye swaps a file's own views");
+    ok &= check(depth3dEyeHalf(0, true, true) == 0 && depth3dEyeHalf(1, true, true) == 1 &&
+                    depth3dEyeHalf(0, false, true) == 0 && depth3dEyeHalf(1, false, true) == 1,
+                "but never generated views");
     ok &= check(own.onOpen(0, true, true), "open before a track switch");
     ok &= check(!own.releaseIfIneligible(false, true) && own.activeScreen == 0,
                 "owner survives frames during a same-file reopen");
