@@ -230,8 +230,10 @@ public:
     // feeding the GOP again from its keyframe, a window of decoded pictures kept in the session's own
     // capture buffers; nothing opened, closed, flushed or drained), otherwise on the software step decoder
     // (backward) and the playback decoder (forward), as before. Any trouble on the session hands the step
-    // to the software decoder and keeps the file off hardware steps for the run. Step mode ends with Play
-    // (which seeks to the stepped picture), a seek, a scrub or close.
+    // to the software decoder and keeps the file off hardware steps for the run. Step mode ends with Play,
+    // a seek, a scrub or close. Play goes on with the same session from the stepped picture when the
+    // session stands there (decoder_policy::stepResumeRefusal): no seek, no new session, the first new
+    // picture is the next one. Otherwise it seeks to the stepped picture, as after software steps.
     bool stepUsesHardware() const;  // the current pause steps on the hardware session
     // Tests (tools/frame_step_test): 0 = choose (default), 1 = hardware only (a step the session cannot
     // make fails instead of going to software), 2 = software only (as before 2026-12-21). From the next pause.
@@ -251,6 +253,9 @@ public:
         int edges = 0;          // no picture there (first / last): "can't step"
         int handedOver = 0;     // steps handed to the software decoder
         double maxScanMs = 0.0; // the slowest step that decoded
+        int playsInPlace = 0;   // Play after hardware steps that went on with the same session
+        int playsBySeek = 0;    // ... and that had to seek to the shown picture (a new session)
+        std::string playWhy;    // why the last one had to
         std::string why;        // why the last pause did not step on the session (empty: it did)
     };
     StepStats stepStats() const;

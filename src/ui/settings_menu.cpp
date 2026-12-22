@@ -30,6 +30,12 @@ const char* const kDefaultStatus = "Up / Down: Select  |  Left / Right or A: Cha
 // so above their table.
 const char* const kButtonsStatus = "Hold a bumper: the buttons act as the other hand's.";
 const char* const kButtonsPagesStatus = "Bumpers or < >: Page";
+#ifdef PIXELVR_ENABLE_DEPTH3D
+// (The model comes with the player; the one in the user's folder is for own builds and own models.)
+const char* const kDepth3DNoModel =
+    "The depth model is missing or damaged: install the player again to restore it. A model in "
+    "~/.local/share/pixelvr/depth3d/ is used instead of the player's own.";
+#endif
 const char* kDownloadDirs[] = {"~/media", "~/Downloads", "~/Videos", "SD card"};  // SD card: <card>/Downloads
 constexpr int kDownloadDirCount = 4;
 
@@ -409,7 +415,6 @@ void SettingsMenu::refresh() {
         const bool glowOn = ambilightIdx_ % kAmbilightCount > 0;
         choice("Screen Curve", kCurvatureNames[curvatureIdx_ % kCurvatureCount],
                kCurvatureCount, curvatureIdx_ % kCurvatureCount, Action::CycleCurvature, true, kCurvatureNames);
-        segmented("Room", {"Midnight", "Black", "Slate", "Warm"}, roomIdx_ % 4, Action::CycleRoom);
         choice("Screen Glow", kAmbilightNames[ambilightIdx_ % kAmbilightCount],
                kAmbilightCount, ambilightIdx_ % kAmbilightCount, Action::CycleAmbilight,
                flat, kAmbilightNames);
@@ -420,6 +425,23 @@ void SettingsMenu::refresh() {
         segmented("Glow Around", {"Selected Screen", "All Screens"}, ambilightAllScreens_ ? 1 : 0,
                   Action::CycleAmbilightScope, flat && multiScreen_ && glowOn);
         offBecause(!flat ? "Flat screens only" : (!glowOn ? "Turn on Screen Glow" : "Needs Multiple Screens"));
+        // Passthrough and, beside it, what it uses: its dimming while it is on, else the Room colour
+        // (which shows only without it). One card for the two keeps the page at 12.
+        const bool roomVisible = passthrough_ && passthroughOffered_;
+        toggle("Passthrough", roomVisible, Action::TogglePassthrough, passthroughOffered_);
+        offBecause(passthroughRefused_ ? "Refused by the headset" : "Not offered by the headset");
+        rows_.back().note = "Shows your real room around flat screens, through the headset's cameras. "
+                            "180 and 360 videos stay black.";
+        if (roomVisible) {
+            static const char* const kDimNames[passthrough::kDimSteps] = {"0%",  "10%", "20%", "30%", "40%",
+                                                                          "50%", "60%", "70%", "80%", "90%"};
+            const int step = passthrough::correctedDim(passthroughDim_) / passthrough::kDimStep;
+            choice("Passthrough Dimming", kDimNames[step], passthrough::kDimSteps, step,
+                   Action::CyclePassthroughDimming, true, kDimNames);
+            rows_.back().note = "How much darker your room looks than it is. The Room colors come back when Passthrough is off.";
+        } else {
+            segmented("Room", {"Midnight", "Black", "Slate", "Warm"}, roomIdx_ % 4, Action::CycleRoom);
+        }
         std::ostringstream distStream;
         distStream << std::fixed;
         distStream.precision(1);
@@ -446,7 +468,7 @@ void SettingsMenu::refresh() {
         {
             char d3dVal[64];
             if (!depth3dModelPresent_) {
-                std::snprintf(d3dVal, sizeof(d3dVal), "Model missing");
+                std::snprintf(d3dVal, sizeof(d3dVal), "Model unavailable");
             } else if (depth3dEnabled()) {
                 std::snprintf(d3dVal, sizeof(d3dVal), "On  \xC2\xB7  Strength %.2f",
                               static_cast<double>(depth3dParams().strength));
@@ -454,7 +476,8 @@ void SettingsMenu::refresh() {
                 std::snprintf(d3dVal, sizeof(d3dVal), "Off  \xC2\xB7  Tune settings");
             }
             rows_.push_back({"2D to 3D", d3dVal, Action::EnterDepth3D});
-            rows_.back().note = "Convert flat 2D mono videos to 3D on the main screen and tune depth live.";
+            rows_.back().note = depth3dModelPresent_ ? "Show flat 2D videos and pictures in 3D and tune the depth live."
+                                                     : kDepth3DNoModel;
         }
 #endif
     } else if (section_ == 1) {
@@ -1138,9 +1161,15 @@ void SettingsMenu::refresh() {
         title_ = "Settings > Display & Cinema > 2D to 3D";
         hint(depth3dModelPresent_
                  ? "Changes apply live while playing. Click a step, use Left / Right, or press Y to reset a row."
-                 : "ZipDepth model not found in ~/.local/share/pixelvr/depth3d/.");
+                 : kDepth3DNoModel);
         toggle("2D to 3D", depth3dEnabled(), Action::ToggleDepth3D);
-        rows_.back().note = "Turn 2D-to-3D on or off for flat mono video on the main screen (default Off; also on the dock).";
+        rows_.back().note = depth3dModelPresent_ ? "Turn 2D-to-3D on or off for flat videos (default Off; also on the dock)."
+                                                 : kDepth3DNoModel;
+        toggle("2D to 3D for Pictures", depth3dPicturesEnabled(), Action::ToggleDepth3DPictures);
+        rows_.back().note =
+            depth3dModelPresent_
+                ? "The same for flat pictures, remembered on its own (default Off; also on the picture dock). Uses the tuning below."
+                : kDepth3DNoModel;
 
         static constexpr Action kSliderActions[kDepth3DSliderCount] = {
             Action::CycleDepth3DStrength,
@@ -1285,6 +1314,9 @@ SettingsMenu::Action SettingsMenu::activate() {
             depth3dSessionForceOn_ = false;
             saveConfig();
             refresh();
+            break;
+        case Action::ToggleDepth3DPictures:
+            setDepth3dPicturesEnabled(!depth3dPicturesEnabled_);
             break;
         case Action::CycleDepth3DStrength:
         case Action::CycleDepth3DPlane:
@@ -1531,6 +1563,17 @@ SettingsMenu::Action SettingsMenu::activate() {
             break;
         case Action::CycleRoom:
             roomIdx_ = (roomIdx_ + 1) % 4;
+            saveConfig();
+            refresh();
+            break;
+        case Action::TogglePassthrough:
+            passthrough_ = !passthrough_;
+            saveConfig();
+            refresh();
+            break;
+        case Action::CyclePassthroughDimming:
+            passthroughDim_ = (passthrough::correctedDim(passthroughDim_) + passthrough::kDimStep) %
+                              (passthrough::kDimMax + passthrough::kDimStep);
             saveConfig();
             refresh();
             break;
@@ -1912,6 +1955,13 @@ void SettingsMenu::setDepth3dEnabled(bool on) {
     depth3dSessionForceOn_ = false;
     depth3dEnabled_ = on;
     if (!changed) return;
+    saveConfig();
+    if (isOpen()) refresh();
+}
+
+void SettingsMenu::setDepth3dPicturesEnabled(bool on) {
+    if (on == depth3dPicturesEnabled_) return;
+    depth3dPicturesEnabled_ = on;
     saveConfig();
     if (isOpen()) refresh();
 }
@@ -2392,6 +2442,13 @@ const char* SettingsMenu::hoverHapticsStrengthStr() const {
     return kHoverHapticsStrengthNames[hoverHapticsStrengthIdx_ % kHoverHapticsStrengthCount];
 }
 
+void SettingsMenu::setPassthroughOffered(bool offered, bool refused) {
+    if (offered == passthroughOffered_ && refused == passthroughRefused_) return;
+    passthroughOffered_ = offered;
+    passthroughRefused_ = refused;
+    if (open_) refresh();
+}
+
 float SettingsMenu::glowReach() const { return kGlowReachValues[glowReachIdx_ % kGlowReachCount]; }
 
 float SettingsMenu::ambilightIntensity() const {
@@ -2508,6 +2565,8 @@ void SettingsMenu::loadConfig() {
             else if (key == "screen_size") screenSizeIdx_ = std::clamp(std::stoi(val), 0, kScreenSizeCount - 1);
             else if (key == "laser_smoothing") laserSmoothing_ = std::clamp(std::stoi(val), 0, 3);
             else if (key == "room") roomIdx_ = std::clamp(std::stoi(val), 0, 3);
+            else if (key == "passthrough") passthrough_ = (val == "1" || val == "true");
+            else if (key == "passthrough_dimming") passthroughDim_ = passthrough::correctedDim(std::stoi(val));
             else if (key == "multi_screen") multiScreen_ = (val == "1" || val == "true");
             else if (key == "pause_on_removal") pauseOnRemoval_ = (val == "1" || val == "true");
             else if (key == "silent_scrub") silentScrub_ = (val == "1");
@@ -2531,10 +2590,10 @@ void SettingsMenu::loadConfig() {
             else if (key == "browser_sort_rev") browserSortRev_ = (val == "1");
             else if (key == "music_shuffle") musicShuffle_ = (val == "1" || val == "true");
             else if (key == "music_repeat") musicRepeat_ = std::clamp(std::stoi(val), 0, 2);
-            else if (key == "music_panel_tab") musicPanelTab_ = val == "queue" ? 1 : val == "lyrics" ? 2 : 0;
             else if (key == "music_panel_pin") musicPanelPin_ = (val == "1" || val == "true");
 #ifdef PIXELVR_ENABLE_DEPTH3D
             else if (key == "depth3d_enabled") depth3dEnabled_ = (val == "1" || val == "true");
+            else if (key == "depth3d_pictures_enabled") depth3dPicturesEnabled_ = (val == "1" || val == "true");
             else if (key == "depth3d_strength") depth3dParams_.strength = std::stof(val);
             else if (key == "depth3d_zero_plane") depth3dParams_.zeroPlane = std::stof(val);
             else if (key == "depth3d_near_cap") depth3dParams_.maxNearUv = std::stof(val);
@@ -2612,6 +2671,8 @@ void SettingsMenu::saveConfig() const {
             file << "screen_size=" << screenSizeIdx_ << "\n";
             file << "laser_smoothing=" << laserSmoothing_ << "\n";
             file << "room=" << roomIdx_ << "\n";
+            file << "passthrough=" << (passthrough_ ? 1 : 0) << "\n";
+            file << "passthrough_dimming=" << passthroughDim_ << "\n";
             file << "panel_curve=" << panelCurveIdx_ << "\n";
             file << "panel_style=" << uiOpacityIdx_ << "\n";
             file << "multi_screen=" << (multiScreen_ ? 1 : 0) << "\n";
@@ -2632,11 +2693,10 @@ void SettingsMenu::saveConfig() const {
             file << "browser_sort_rev=" << (browserSortRev_ ? 1 : 0) << "\n";
             file << "music_shuffle=" << (musicShuffle_ ? 1 : 0) << "\n";
             file << "music_repeat=" << musicRepeat_ << "\n";
-            file << "music_panel_tab=" << (musicPanelTab_ == 1 ? "queue" : musicPanelTab_ == 2 ? "lyrics" : "now")
-                 << "\n";
             file << "music_panel_pin=" << (musicPanelPin_ ? 1 : 0) << "\n";
 #ifdef PIXELVR_ENABLE_DEPTH3D
             file << "depth3d_enabled=" << (depth3dEnabled_ ? 1 : 0) << "\n";
+            file << "depth3d_pictures_enabled=" << (depth3dPicturesEnabled_ ? 1 : 0) << "\n";
             file << "depth3d_strength=" << depth3dParams_.strength << "\n";
             file << "depth3d_zero_plane=" << depth3dParams_.zeroPlane << "\n";
             file << "depth3d_near_cap=" << depth3dParams_.maxNearUv << "\n";

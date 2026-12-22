@@ -2,6 +2,7 @@
 
 #include "app/music_queue.hpp"
 #include "gfx/screen_picker_layout.hpp"
+#include "gfx/stats_layer.hpp"
 #include "gfx/text_atlas.hpp"
 #include "media/depth3d.hpp"
 #include "ui/button_labels.hpp"
@@ -149,6 +150,17 @@ public:
                           bool sceneCut, double* uploadMsOut = nullptr);
     void advanceVideoDepth(int slot, float dt);
     void clearVideoDepth(int slot);
+    // The same for a still picture (setPictureSlot): one map per picture, in the picture's own shape. While it is
+    // on the screen layer holds a view per eye, also before the map is there (both flat then), so nothing is
+    // rebuilt when the depth eases in. A new picture (updateWebFrame) drops the map of the one before.
+    // `atOnce`: no ease-in (the map was ready before the picture was shown).
+    void setPictureDepthConfig(int slot, bool enabled, const Depth3DParams& params);
+    bool updatePictureDepth(int slot, int width, int height, const uint16_t* depth16, bool atOnce);
+    void advancePictureDepth(int slot, float dt);
+    void clearPictureDepth(int slot);
+    bool pictureDepthShown(int slot) const {
+        return slot >= 0 && slot < kMaxVideoSlots && pictureDepth_[slot].state.hasMap;
+    }
     // Async 512x288 RGBA readback from the hardware-decoded resolve target for
     // the depth worker, keeping zero-copy hardware decode active.
     void setDepthGrabWanted(int slot, bool wanted);
@@ -158,6 +170,7 @@ public:
     enum class ProjectionMode { Flat, Equirect360, Equirect180 };
     enum class StereoMode { Mono, SideBySide, TopBottom };
     void setProjectionMode(ProjectionMode mode) { projectionMode_ = mode; }
+    ProjectionMode projectionMode() const { return projectionMode_; }
     void setStereoMode(StereoMode mode) { stereoMode_ = mode; }
     // 360/180 viewpoint: zoom (>1 = content farther) and vertical tilt (radians).
     void adjustSphereZoom(float delta) {
@@ -234,7 +247,8 @@ public:
     }
     void setDrawModels(bool on) { drawModels_ = on; }
 
-    // Debug statistics overlay (FPS, decode, system load). Drawn head-locked.
+    // Debug statistics overlay (FPS, decode, system load). Drawn head-locked: as its own layers over the
+    // screens while a screen is a layer (renderStatsLayer), else in the eye buffers.
     void setStats(bool visible, const std::vector<std::string>& lines);
 
     // Background download status line, drawn head-locked near the bottom edge so
@@ -438,7 +452,11 @@ public:
     // R2: a queue row's cover thumbnail (MusicRowCovers' square RGBA), kept with the filmstrip's thumbnails
     // (same slots, same deferred freeing); `key` is MusicView::Row::coverKey.
     // False when no slot was free (every slot is on view now, or still copying): the App waits a moment.
-    bool updateMusicRowCover(const std::string& key, const uint8_t* rgba, int width, int height);
+    // `onView` false: a cover made ready ahead (a row outside the list's view). It never takes the slot of
+    // another cover that a view still wants, so more wanted covers than slots do not push each other out.
+    bool updateMusicRowCover(const std::string& key, const uint8_t* rgba, int width, int height, bool onView = true);
+    // A view still wants this cover (each frame, for every row it sends).
+    void keepMusicRowCover(const std::string& key);
     bool musicRowCoverReady(const std::string& key) const { return stripThumbFind(musicRowCoverThumbKey(key)) >= 0; }
     // R3: drag and drop in the queue. The App lifts row `row` of the view `slot` (-1: none); while it is set
     // the laser's place on that list is turned into a drop gap (before queue row `gap`) and an edge-scroll
@@ -464,7 +482,7 @@ public:
     }
     // The side panel's state (the App owns it; the text and the queue come with setMusicView above).
     struct MusicPanel {
-        bool open = false;     // popped out (the strip's arrow reads "<")
+        bool open = false;     // popped out (the strip's panel button is lit)
         bool visible = false;  // the App lets it show now (background music, no hub / dialog / move)
         bool pinned = false;   // stays while the dock fades
         int tab = 0;           // MusicPanelTab
@@ -627,7 +645,7 @@ public:
         double elapsed = 0.0;        // seconds (the strip's progress line and "1:48 / 4:12")
         double duration = 0.0;       // 0 = not known (no line, no time)
         bool showTransport = false;  // |< || >| on the strip: a screen is open (the dock is that screen's)
-        bool panelOpen = false;      // the side panel is popped out (the arrow reads "<"); stage S2
+        bool panelOpen = false;      // the side panel is popped out (the strip's panel button is lit)
         bool seeking = false;        // the strip's seek bar is dragged (elapsed is the dragged place)
         std::string status;          // replaces the artist line (a network pause's message)
     };
@@ -636,8 +654,7 @@ public:
     static constexpr int kMiniPlayerNext = 102;
     static constexpr int kMiniPlayerRestore = 103;
     static constexpr int kMiniPlayerClose = 104;
-    // The dock strip's arrow tab (and its cover / title zone): pops the side panel out / in (S2; until
-    // then it brings the music screen back). 100..102 are the strip's |< || >| as well.
+    // The dock strip's panel button (and its cover / title zone): pops the side panel out / in. 100..102 are the strip's |< || >| as well.
     static constexpr int kMusicStripArrow = 105;
     // The strip's seek bar (gfx/dock_layout.hpp kStripSeek): a click seeks there, a drag on release.
     static constexpr int kMusicStripSeek = 106;
@@ -697,7 +714,10 @@ public:
     };
     void setFilmstrip(const Filmstrip& f);
     bool filmstripActive() const { return filmstrip_.active && !filmstrip_.items.empty(); }
-    void updateFilmstripThumbnail(const std::string& key, const uint8_t* rgba, int width, int height);
+    // `mips`: with a mip chain, for pictures drawn far smaller than they are.
+    // `ahead`: see updateMusicRowCover (onView false).
+    void updateFilmstripThumbnail(const std::string& key, const uint8_t* rgba, int width, int height,
+                                  bool mips = false, bool ahead = false);
     bool filmstripThumbnailReady(const std::string& key) const { return stripThumbFind(key) >= 0; }
     // The cell's thumbnail goes (the picture was turned: the next updateFilmstrip asks for and uploads the
     // new one). Never waits: the image is retired like any other (releaseStripThumb).
@@ -860,9 +880,11 @@ public:
     void setRailShortcuts(const std::vector<RailShortcut>& shortcuts);
     // Multi-screen: glow around every screen, else only around the selected one.
     void setAmbilightAllScreens(bool all) { ambilightAllScreens_ = all; }
-    // The room around the screens: the scene's clear colour (RGB).
-    void setRoomColor(const float rgb[3]) {
-        for (int k = 0; k < 3; ++k) clearColor_[k] = rgb[k];
+    // The room around the screens: the scene's clear colour (premultiplied RGBA). Alpha 1 = solid; below
+    // it the runtime shows the camera picture there (xr/passthrough_blend.hpp), and Frosted / Glass
+    // menus get a darker backing.
+    void setRoomColor(const float rgba[4]) {
+        for (int k = 0; k < 4; ++k) clearColor_[k] = rgba[k];
     }
     void setAmbilightIntensity(float intensity) {
         ambilightIntensity_ = intensity < 0.0f ? 0.0f : (intensity > 1.0f ? 1.0f : intensity);
@@ -1665,6 +1687,9 @@ private:
         // The music side panel's own layer (musicPanelSwapchain_): the window is in panel-local metres
         // (origin = the panel's centre) and the pass draws only the panel.
         bool musicPanel = false;
+        // >= 0: a maximized music player into that screen's own layer image (renderMusicScreenLayer): the
+        // window is the screen in its model units (3.2 x 1.8), the pass draws its backdrop and the player.
+        int musicScreen = -1;
         float fade = 1.0f;  // its content's opacity (fade in / out with the dock)
     };
     // Shared body of renderView (eye pass, layer == nullptr) and renderUiLayer.
@@ -1692,8 +1717,15 @@ private:
         int drawnBadge = -1;        // screen number drawn into it (0 = none)
         int drawnOverlay = -1;      // on-screen title / episode arrows drawn into it
         bool web = false;
+        bool picture3d = false;     // a still picture with a view per eye, side by side
         int wantW = 0;              // texels wanted across ONE view (angular size), for the resolve size
         bool halfResolve = false;   // the video is converted at half size for this layer
+        // A maximized music player's image: what it shows (musicScreenContentKey), the part of the image
+        // it fills. The compositor filters without mips, so the image follows the screen's angular size
+        // (a UI drawn straight into the eye buffers, or minified far, shimmers).
+        std::string musicKey;
+        int32_t musicW = 0, musicH = 0;
+        bool musicFailed = false;   // no swapchain: the player stays in the eye passes
     };
     ScreenLayer screenLayers_[kMaxVideoSlots];
     bool screenLayerLive_[kMaxVideoSlots] = {};   // eye passes skip these screens
@@ -1805,6 +1837,8 @@ private:
     // into the supersampled models layer (1 elsewhere): scales the text's stem
     // thickening (kLabelTextStemPx, eye pixels) so its weight is unchanged.
     float labelPxScale_ = 1.0f;
+    // The viewport (pixels) of the pass drawButtonLabels / drawScreenOverlay record into (uiShapeParam).
+    float uiViewportW_ = 1024.0f, uiViewportH_ = 1024.0f;
     std::chrono::steady_clock::time_point buttonLabelFadeT_{};
     std::vector<LabelCardDraw> labelDraws_;
     // Button positions in the model's space, by component key (labelComponentKey):
@@ -1885,6 +1919,8 @@ private:
     MusicPanel musicPanel_;
     MusicPanelLayout musicPanelLayout_ = computeMusicPanelLayout(1.9f, 1.2f);
     float musicPanelAnim_ = 0.0f;     // 0 = pushed in, 1 = popped out (the drawer slides from the dock)
+    float musicPanelEase_ = 0.0f;     // ... eased: how far the drawer is out (the strip button's icon follows it)
+    bool musicPanelSlideIn_ = true;   // the next time it may show it slides out (after the hub / a dialog / no music)
     float musicPanelAlpha_ = 0.0f;    // fades with the dock (pinned: stays)
     bool musicPanelDrawn_ = false;    // on screen this frame (hit tests)
     bool musicPanelOnEye_ = false;    // the eye passes draw it this frame (no layer)
@@ -1897,7 +1933,35 @@ private:
     float musicPanelVisL_ = 0.0f;  // left edge of the revealed part, panel-local
     void updateMusicPanelState();
     std::string musicPanelContentKey() const;
+    void appendMusicBodyKey(std::string& k, const MusicView& mv) const;
+    std::string musicScreenContentKey(int slot) const;
+    // The maximized player of a music screen into its own layer image (redrawn only when it changed); false:
+    // nothing to show. The pass is submitted, not waited for.
+    bool renderMusicScreenLayer(XrContext& xr, int slot, const XrView* views, uint32_t viewCount);
+    void touchMusicRowCovers(int slot);
     void renderMusicPanelLayer(XrContext& xr, const XrView* views, uint32_t viewCount);
+    // The performance overlay's own layers (gfx/stats_layer.hpp): its image, redrawn only when the text
+    // changes, shown by one head-locked quad per eye over everything else. Nothing of it exists while the
+    // overlay is off. Not used (the eye passes draw the text, as before) without a layer screen, while the
+    // hub / a dialog is up (it covers the text), or when the frame has no two layers to spare.
+    void renderStatsLayer(XrContext& xr);
+    void submitStatsLayer(std::vector<CompositionLayer>& out);
+    bool statsLayerWanted();
+    bool hubOrDialogUp() const;
+    int layersThisFrame() const;  // at most, the projection layer included (after the first eye pass)
+    bool statsTextBold() const;
+    ViewSwapchain statsSwapchain_;
+    ViewTargets statsTargets_;
+    stats::Window statsWindow_;           // what the last released image shows
+    std::vector<std::string> statsDrawn_; // ... its text (empty: no image yet)
+    bool statsDrawnBold_ = false;
+    XrPosef statsEyes_[2]{};              // the eyes in head space, this frame
+    bool statsLayerReady_ = false;        // image and eye poses are there this frame
+    bool statsOnLayer_ = false;           // decided by the first eye pass
+    bool statsLayerFailed_ = false;       // no swapchain: tried again when the overlay is switched on again
+    bool statsNoRoomLogged_ = false;
+    uint32_t maxLayers_ = 0;              // the runtime's limit
+    int statsOthers_ = 0;                 // the frame's other layers, as counted for it (log, test)
     // The panel pose (flat quad at its centre) for the eye-pass fallback / the layer.
     math::Mat4 musicPanelPose(const math::Mat4& base, float bendR, float cx, float cy) const;
 
@@ -2046,6 +2110,9 @@ private:
     static std::string musicRowCoverThumbKey(const std::string& key) { return "mrc:" + key; }
     MusicViewLayout musicLayouts_[kMaxVideoSlots + 1];
     MusicViewAdaptiveState musicAdaptive_[kMaxVideoSlots + 1];
+    // The head distance each screen's layout was made for: held until it has changed by a few percent, or the
+    // layout (and with it the layer's image) would change with every small head movement.
+    float musicLayoutDist_[kMaxVideoSlots] = {};
     // MU1 stage 6: the word-wrapped lyric lines, cached per slot and per line keyed by (content, width,
     // scale) so the wrap (a binary search with a substring per step) runs once per line, not per eye per
     // frame or per window move.
@@ -2153,6 +2220,7 @@ private:
         // R2 row covers ("mrc:" keys): when a music view last drew it. Drawn within kRowCoverDrawnHold: on
         // view, never evicted (only the rows actually drawn count, not the whole window the App sends).
         std::chrono::steady_clock::time_point drawnAt{};
+        std::chrono::steady_clock::time_point wantedAt{};  // ... and when a view last asked for it, drawn or not
         // Filmstrip cells only: each cell owns its upload command buffer, fence and staging buffer, so
         // its thumbnail is submitted and not waited for (the frame thread never stalls on the GPU; a
         // cell still copying is simply retried on a later frame). The card path leaves these empty.
@@ -2191,7 +2259,7 @@ private:
     SubPicture subPictures_[kMaxVideoSlots];
     void releaseThumbSlot(int slot);
     bool uploadThumbTexture(CardThumbnail& t, const std::string& path, const uint8_t* rgba, int width, int height,
-                            uint64_t version = 0);
+                            uint64_t version = 0, bool mips = false);
     void releaseWebTexture(int slot);
     struct WebTexture {
         VkImage image = VK_NULL_HANDLE;
@@ -2237,6 +2305,29 @@ private:
         VkFence fence = VK_NULL_HANDLE;
     };
     std::vector<RetiredThumb> retiredThumbs_;
+    // 2D to 3D of a still picture: its depth map and the descriptor set that pairs it with the picture.
+    struct PictureDepth {
+        VkImage image = VK_NULL_HANDLE;
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        VkImageView view = VK_NULL_HANDLE;
+        VkDescriptorSet set = VK_NULL_HANDLE;
+        VkBuffer staging = VK_NULL_HANDLE;
+        VkDeviceMemory stagingMemory = VK_NULL_HANDLE;
+        VkCommandBuffer cmd = VK_NULL_HANDLE;
+        VkFence fence = VK_NULL_HANDLE;
+        Depth3DSlotState state;
+    };
+    PictureDepth pictureDepth_[kMaxVideoSlots];
+    VkDescriptorSetLayout picture3dSetLayout_ = VK_NULL_HANDLE;
+    VkPipelineLayout picture3dLayout_ = VK_NULL_HANDLE;
+    VkPipeline picture3dPipelineLayer_ = VK_NULL_HANDLE;
+    VkPipeline picture3dPipeline_ = VK_NULL_HANDLE;    // eye buffers (no screen layer)
+    VkPipeline picture3dPipeline1x_ = VK_NULL_HANDLE;
+    bool picture3dTried_ = false;
+    bool createPicture3dPipelines();     // on the first use
+    void drawPicture3d(int slot, VkPipeline pipeline, const math::Mat4& mvp, int eye, float curvature);
+    void retirePictureDepth(int slot);   // the GPU objects go once the GPU is done with them
+    bool pictureStereo(int slot) const;  // the screen layer of this picture has a view per eye
     void retireWebImage(int slot);   // moves the image + view out of the slot (the staging stays)
     void reapRetiredWeb();           // destroys retired images once all views are done
     void reapStripUpload(CardThumbnail& t);  // clears a filmstrip cell's upload flag once its fence signals
@@ -2252,6 +2343,7 @@ private:
     CardThumbnail stripThumbs_[kStripThumbSlots];
     uint64_t stripThumbTick_ = 0;  // counts drawn frames (CardThumbnail::lastUse)
     int stripThumbFind(const std::string& key) const;
+    int pickStripThumbSlot(bool ahead);
     int filmstripHoverItem_ = -1;      // the item under the laser (folder index)
     bool filmstripReturnHover_ = false;  // the laser is on the "back to the current one" button
     float filmstripPointerX_ = 0.0f;   // the laser's panel x on the strip
@@ -2347,7 +2439,8 @@ private:
     // Per-pass glyph instance buffers (host-visible, persistently mapped): text
     // is appended during renderView and drawn in a few instanced batches.
     // [0], [1] = eyes, [2] = UI layer pass.
-    static constexpr int kRenderPasses = 5;   // + [3] = screen / cursor layer copies, [4] = the music panel layer
+    static constexpr int kRenderPasses = 6;   // + [3] = screen / cursor layer copies, [4] = the music panel layer,
+                                              //   [5] = a maximized music player's layer
     VkBuffer glyphBuffer_[kRenderPasses] = {};
     VkDeviceMemory glyphMemory_[kRenderPasses] = {};
     void* glyphMapped_[kRenderPasses] = {};
@@ -2732,7 +2825,7 @@ private:
     // end pairs (see the pair ids in vulkan_renderer.cpp); a frame's slot is
     // read (no wait) just before it is reused, kTsFrames frames later.
     static constexpr int kTsFrames = 4;
-    static constexpr int kTsPairs = 11;
+    static constexpr int kTsPairs = 13;
     VkQueryPool tsPool_ = VK_NULL_HANDLE;
     double tsPeriodNs_ = 1.0;
     uint64_t tsMask_ = ~0ull;

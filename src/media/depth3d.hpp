@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -68,6 +69,17 @@ inline float depth3dEvalDisparityUv(float d, const Depth3DParams& params, float 
     const float f = std::clamp(fade, 0.0f, 1.0f);
     const float range = kDepth3DRangePerStrength * c.strength * f;
     return depth3dComfortShift(d, range, c.zeroPlane, c.maxFarUv * f, c.maxNearUv * f);
+}
+
+// Linear for far-to-midground [0, 0.70]; smooth C1 shoulder above 0.70
+// asymptotically approaching 1.0 so extreme near outliers are damped instead
+// of causing uncomfortable pop-out.
+inline float depth3dDampNear(float x) {
+    if (x <= 0.0f) return 0.0f;
+    constexpr float kKnee = 0.70f;
+    if (x <= kKnee) return x;
+    constexpr float kSpan = 1.0f - kKnee;
+    return kKnee + kSpan * (1.0f - std::exp(-(x - kKnee) / kSpan));
 }
 
 // Advances the 0..1 on/off fade linearly toward targetOn over durationSec (~0.3 s).
@@ -291,11 +303,18 @@ struct Depth3DSlotState {
     }
 };
 
+// Which half of a side-by-side (or top / bottom) image an eye sees. "Swap Left/Right Eye" is for files that hold
+// their views the wrong way round; views generated from a depth map are always in order.
+inline int depth3dEyeHalf(int eye, bool swapEyes, bool generated) {
+    return ((eye == 0) != (swapEyes && !generated)) ? 0 : 1;
+}
+
 // Pure screen ownership policy shared by the app and headless tests. A saved
 // enabled setting is a request; at most one eligible screen owns the worker.
 struct Depth3DScreenOwnership {
     int activeScreen = -1;
 
+    // `picture`: a still is on show (a slideshow's clip counts as the video it is).
     static bool eligible(bool open, bool web, bool picture, bool audioOnly,
                          int projection, int stereo, bool modelUsable) {
         return open && modelUsable && !web && !picture && !audioOnly &&
@@ -316,8 +335,10 @@ struct Depth3DScreenOwnership {
         return activeScreen;
     }
 
-    bool releaseIfIneligible(bool canOwn, bool reopening = false) {
-        if (activeScreen < 0 || canOwn || reopening) return false;
+    // `keep`: the screen shows no flat video right now but will again (the same file reopens; a picture between
+    // two clips of a slideshow), so the worker is not free for another screen meanwhile.
+    bool releaseIfIneligible(bool canOwn, bool keep = false) {
+        if (activeScreen < 0 || canOwn || keep) return false;
         activeScreen = -1;
         return true;
     }
@@ -684,8 +705,9 @@ struct Nv12Frame {
     uint64_t serial = 0;
 };
 
-// Output of Depth3DWorker: a normalized, comfort-shaped 512x288 depth map ready
-// for direct R16_UNORM / R8_UNORM GPU upload (0 = far, 65535 = near).
+// Output of Depth3DWorker: a normalized, comfort-shaped depth map ready for direct
+// R16_UNORM / R8_UNORM GPU upload (0 = far, 65535 = near). 512x288 for video; about
+// four times the pixels, in the picture's own shape, for a still.
 struct DepthMap {
     int width = kDepth3DWidth;
     int height = kDepth3DHeight;
@@ -707,6 +729,14 @@ inline void depth3dReferenceWarp(const RgbImage& src, const uint16_t* depthPrev,
     depth3dReferenceWarp(src, depthPrev, depthCurr, depthW, depthH, blend, params, 1.0f, eye, out);
 }
 
+// One picture for the still path. The pixels are shared with the decoded picture (no copy on the frame thread).
+struct Depth3DStillInput {
+    std::shared_ptr<const std::vector<uint8_t>> rgba;  // tightly packed RGBA8, width * height * 4
+    int width = 0;
+    int height = 0;
+    uint64_t id = 0;  // comes back as DepthMap::serial
+};
+
 // ZipDepth ncnn inference runs on a dedicated worker thread. Input/output
 // handoffs only hold the mutex long enough to move buffers; the XR frame thread
 // never blocks.
@@ -722,11 +752,20 @@ public:
     // Submit a pre-downscaled 512x288 tightly-packed RGBA8 frame (HW decode GPU readback).
     bool submitRgba512x288(std::vector<uint8_t> rgba, uint64_t serial);
     // Submit an NV12 frame (SW decode); downscaled directly to 512x288 on the worker.
-    bool submitNv12(Nv12Frame frame);
+    bool submitNv12(std::shared_ptr<const Nv12Frame> frame);
+    bool submitNv12(Nv12Frame frame) { return submitNv12(std::make_shared<const Nv12Frame>(std::move(frame))); }
     // Non-blocking take of the newest completed depth map.
     bool take(DepthMap& result);
     // Reset temporal smoothing & percentile range (e.g. on seek or clip change).
     void reset();
+    // Still pictures (media/depth3d_still.hpp): one job at a time plus one waiting; a new one replaces the
+    // waiting one. Video frames go first: a still is worked on in steps between them. Nothing runs once the
+    // map is made. dropStills() forgets both, and a map that was not taken yet. When the model could not be
+    // loaded (modelError() without modelReady()) pictures are let go at once: no map, not busy.
+    void submitStill(Depth3DStillInput input);
+    bool takeStill(DepthMap& result);
+    void dropStills();
+    bool stillBusy() const;
     // Live temporal smoothing adjustment (0..1, lock-free).
     void setTemporalSmoothing(float smoothing);
 
@@ -739,13 +778,14 @@ private:
     struct InputJob {
         enum class Kind { None, Rgba512, Nv12 } kind = Kind::None;
         std::vector<uint8_t> rgba;
-        Nv12Frame nv12;
+        std::shared_ptr<const Nv12Frame> nv12;  // shared with the App (a held frame may be sent again)
         uint64_t serial = 0;
         uint64_t resetEpoch = 0;
     };
 
     void run();
     void setModelError(std::string error);
+    void failLoad(const std::string& error);
 
     std::string modelParam_;
     bool preferVulkan_;
@@ -763,6 +803,13 @@ private:
     DepthMap result_;
     bool resultReady_ = false;
     uint64_t resultEpoch_ = 0;
+    // Stills, all under mutex_.
+    Depth3DStillInput stillInput_;
+    bool stillPending_ = false;
+    bool stillActive_ = false;       // the worker holds one between its steps
+    bool stillsRefused_ = false;     // the model could not be loaded
+    uint64_t stillEpoch_ = 0;        // changed by dropStills()
+    std::vector<DepthMap> stillResults_;
     std::string modelError_;
     std::thread thread_;
 };

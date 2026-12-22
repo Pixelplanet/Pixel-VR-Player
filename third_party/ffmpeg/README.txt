@@ -3,8 +3,8 @@ third_party/ffmpeg — the player's own FFmpeg 8.0 with zero-copy V4L2 decode
 
 What this is
 ------------
-Two patches applied to FFmpeg 8.0 (dmabuf-8.0.patch, then av1-8.0.patch) to
-build the FFmpeg libraries the player ships
+Three patches applied to FFmpeg 8.0 (dmabuf-8.0.patch, av1-8.0.patch, then
+wait-8.0.patch) to build the FFmpeg libraries the player ships
 (libavcodec.so.62, libavformat.so.62, libavutil.so.60, libswscale.so.9,
 libswresample.so.6) for the Steam Frame (Qualcomm "Iris" V4L2-M2M decoder):
 
@@ -49,6 +49,20 @@ libswresample.so.6) for the Steam Frame (Qualcomm "Iris" V4L2-M2M decoder):
                       decoder ("capture: N buffers (driver minimum M)"), so
                       it shows in the player's log; without drm_prime the
                       minimum is read from V4L2_CID_MIN_BUFFERS_FOR_CAPTURE.
+
+  wait-8.0.patch    Bounds every wait of the V4L2-M2M decoders for the driver.
+                    Stock FFmpeg polls the device without a timeout after each
+                    packet and while draining: when the driver neither takes
+                    the input nor gives a picture, avcodec_send_packet() /
+                    avcodec_receive_frame() never return, and the player's
+                    decode thread, Play and closing the file hung with them.
+                    New decoder option `max_wait` (ms per call, default 100,
+                    0 = stock behaviour): after it the call returns EAGAIN and
+                    the player's own checks decide. While draining, a driver
+                    silent for 2 s counts as at its end. A reinit waits at
+                    most 2 s for pictures the caller still holds. Also fixes a
+                    busy loop when poll() returned 0 with an old EINTR in
+                    errno. Encoders are unchanged.
 
   dmabuf.patch      The same patch against FFmpeg 7.0 (kept for reference; the
   compat.patch      7.0 series also needed compiler-compat fixes). SteamOS moved

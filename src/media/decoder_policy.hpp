@@ -306,6 +306,9 @@ inline const char* stepHwRefusal(const StepHwConditions& c) {
 // seek that Play makes is the recovery, as before.
 inline constexpr int kStepHwMaxPushes = 2;       // keyframe copies sent at the file's end per step
 inline constexpr int kStepHwMaxExtraFeed = 32;   // packets fed after the target is known, waiting for it
+// Jumps to open-GOP HEVC keyframes (CRA), behind an end-of-sequence unit and without their RASL pictures.
+// Off: Iris answered both tries (4K, 2026-12-22) with a decode error on the first packet; docs/FRAME_STEP.md.
+inline constexpr bool kStepHwCra = false;
 inline constexpr int kStepHwMaxKeyframesBack = 8;  // keyframes tried further back for one backward step
 
 struct StepHwOutcome {
@@ -341,5 +344,128 @@ inline int64_t stepHwSendIntervalUs(long long pixels, double budgetPxPerSec) {
     const double budget = budgetPxPerSec > kStepHwMinBudget ? budgetPxPerSec : kStepHwMinBudget;
     return static_cast<int64_t>(static_cast<double>(pixels) * 1e6 / budget);
 }
+
+// ---- 6b. Play after hardware steps, on the same session ----------------------------------------------
+//
+// docs/FRAME_STEP.md "Play after hardware steps". The session ran on only as far as the steps fed it, so Play
+// can go on from there: the window's pictures after the shown one are shown next, the session gives the
+// ones after those, and nothing is opened. Only when that joins up exactly; else Play seeks to the shown
+// picture (which reopens the session), as before 2026-12-22. PIXELVR_STEP_RESUME=0 turns it off.
+inline constexpr bool kStepResumeInPlace = true;
+// A session that stands this many pictures before the shown one is fed on to it (no jump, no reopen): cheaper
+// than decoding a GOP again, and never a jump to a keyframe the session may still hold a picture of.
+inline constexpr int kStepFeedOnPictures = 24;
+
+struct StepResumeConditions {
+    bool enabled = kStepResumeInPlace;
+    bool sessionUsable = false;     // a session is open, not drained, nothing is failing
+    bool continuous = false;        // what it gives out next follows lastOut, nothing skipped
+    bool demuxAtEnd = false;        // the file's end was read (or a keyframe copy sent to push it out)
+    bool soundKept = true;          // the sound read while stepping is still there
+    int64_t shown = 0;              // the picture on the screen (all three in stream ticks)
+    int64_t lastOut = 0;            // the newest picture the session gave out
+    int64_t chainEnd = 0;           // the window's unbroken run of pictures from `shown` on ends here (or `shown`)
+    int64_t maxBehind = 0;          // kStepFeedOnPictures in ticks
+};
+
+// Why Play has to seek, or nullptr: it goes on where the session stands. Pictures the session still gives
+// out up to `chainEnd` are then repeats of the window's and are left out.
+inline const char* stepResumeRefusal(const StepResumeConditions& c) {
+    if (!c.enabled) return "switched off";
+    if (!c.sessionUsable) return "the hardware session cannot go on";
+    if (!c.continuous) return "the session stands elsewhere";
+    if (c.demuxAtEnd) return "the file's end was reached";
+    if (!c.soundKept) return "the sound was not kept";
+    if (c.lastOut > c.chainEnd) return "a picture after the shown one is gone";
+    if (c.lastOut < c.shown && c.shown - c.lastOut > c.maxBehind) return "the session is too far behind";
+    return nullptr;
+}
+
+// ---- 7. A hardware session that starts but gives no picture -----------------------------------------
+//
+// docs/FRAME_STEP.md "When the decoder stops answering". Seen on Iris right after a reopen: the new session
+// takes every packet and gives no picture until some later keyframe (its first picture is then past the one
+// that was asked for: "skipped"), or it takes no more packets at all ("stuck"). Both are intermittent: the same
+// seek on the next session is fine. The breaker (3 s without a picture) would recover, but late, and as for a
+// session the firmware refuses: with fewer capture buffers from then on.
+//
+// StartGuard asks for one fresh session before that, at most once per seek (or Play, or open), through the
+// normal seek path; the caller waits for HwOpenGate first. Then it is the breaker's. Budgeted per file, and off
+// for a file where it did not help twice. (Sending the packets again to the silent session was tried: it took
+// ten of them and got stuck, so there is no such step.)
+// Times are the caller's milliseconds; not thread-safe (the decode thread's own).
+inline constexpr int kStartSilentPackets = 32;   // taken without a picture (a working session holds up to ~20)
+inline constexpr int64_t kPlayStuckMs = 4000;    // takes no packet later on
+inline constexpr int kStartMaxRetries = 12;      // per file
+inline constexpr int kStartMaxUseless = 2;       // per file: seeks where the fresh session changed nothing
+inline constexpr int kStartRearmPictures = 300;  // pictures after a retry until the next one without a seek
+
+// The least time from the first keyframe sent until a session that takes packets counts as silent, and until
+// one that is full counts as stuck.
+inline int64_t startSilentMs(long long pixels) { return pixels > 4096ll * 2304ll ? 1200 : 600; }
+inline int64_t startStuckMs(long long pixels) { return pixels > 4096ll * 2304ll ? 2400 : 1500; }
+
+// The first picture of a session is the first keyframe it was sent, or one shown before it; a later one means
+// the session ignored that keyframe and what followed (all in stream ticks).
+inline bool startSkippedHead(int64_t firstPicture, int64_t firstKey, int64_t halfFrame) {
+    return firstPicture > firstKey + halfFrame;
+}
+
+class StartGuard {
+public:
+    explicit StartGuard(long long pixels = 0) : silentMs_(startSilentMs(pixels)), stuckMs_(startStuckMs(pixels)) {}
+
+    // Feeding begins on a fresh session: `retry` when it is the one this guard asked for.
+    void started(bool retry) {
+        watching_ = true;
+        packets_ = 0;
+        firstKeyMs_ = -1;
+        pictures_ = 0;
+        if (!retry) used_ = exhausted_ = false;
+    }
+    void packet(int64_t nowMs, bool key) {
+        ++packets_;
+        if (key && firstKeyMs_ < 0) firstKeyMs_ = nowMs;
+    }
+    void picture() {
+        watching_ = false;
+        exhausted_ = false;
+        if (used_ && ++pictures_ >= kStartRearmPictures) used_ = false;
+    }
+    // True: start a fresh session.
+    // fullMs: how long the session has refused the next packet as full, with no picture taken out (0: it takes
+    // them). dead: the caller's breaker is about to give the session up (no picture for 3 s).
+    // skipped: its first picture came, but from after the first keyframe it was sent (startSkippedHead).
+    bool ask(int64_t nowMs, int64_t fullMs, bool dead, bool skipped = false) {
+        const int64_t since = firstKeyMs_ >= 0 ? nowMs - firstKeyMs_ : 0;
+        const bool silent = watching_ && (skipped || (packets_ >= kStartSilentPackets && since >= silentMs_));
+        const bool stuck = watching_ && since > 0 ? fullMs > 0 && since >= stuckMs_ : fullMs >= kPlayStuckMs;
+        if (!silent && !stuck && !dead) return false;
+        if (retries_ >= kStartMaxRetries || useless_ >= kStartMaxUseless) return false;
+        if (!used_) {
+            used_ = true;
+            ++retries_;
+            return true;
+        }
+        if (!exhausted_ && watching_) {
+            exhausted_ = true;
+            ++useless_;
+        }
+        return false;
+    }
+    int packets() const { return packets_; }
+    bool watching() const { return watching_; }
+
+private:
+    int64_t silentMs_;
+    int64_t stuckMs_;
+    bool watching_ = false;
+    int packets_ = 0;
+    int64_t firstKeyMs_ = -1;
+    int pictures_ = 0;
+    bool used_ = false, exhausted_ = false;
+    int retries_ = 0;
+    int useless_ = 0;
+};
 
 }  // namespace pixelvr::decoder_policy

@@ -116,7 +116,7 @@ UI layer's window grows upward over the strip.
 | Left row 2 | `Recenter` slot | `"Loop: Off"` / `"Loop: On"` (accent rim when on) | GIFs & Clips: play once, or loop until the slideshow interval has passed (the setting, saved) |
 | Left row 3 | `Volume` | speaker + level bar | The screen's volume / mute (a clip's sound), as on a video |
 | Picture, lower corners | turn buttons | Rotate icons, while the laser is on the picture | Turn the current picture 90° anticlockwise (left) / clockwise (right), kept for good (section 6.5); not on a clip |
-| Right row 1 | `FormatToggle` | `"2D Flat"` (disabled) | Not active yet: pictures always show flat (see 8) |
+| Right row 1 | `FormatToggle` | `"3D: Off"` / `"3D: On"` + gear, or `"2D Flat"` (disabled) | 2D to 3D (3.4), when its model is installed. `"2D Flat"`: this slide cannot be shown in 3D, or 2D to 3D is not available; 360° / 180° pictures show flat (see 8) |
 | Right row 2 | `AudioToggle` | `"Every 3 s"` / `"Every 5 s"` / `"Every 10 s"` / `"Every 20 s"` | Cycle slideshow interval (`3 → 5 → 10 → 20 s`) and persist setting |
 | Right row 3 | `ScreenToggle` | `"Curve: …"` (flat) / `"Reset Horizon"` (180°/360°) | Cycle screen curvature (flat) or reset horizon tilt & yaw (sphere) |
 | Bottom row | `Screen*` | Multi-screen controls | Identical to video/web when 2+ screens are open |
@@ -135,6 +135,17 @@ UI layer's window grows upward over the strip.
 | **Left / Right Bumper (`L1` / `R1`)** or **`SkipBack` / `SkipForward`** | Previous / Next picture | — |
 | **Right Stick** in **180° / 360° sphere mode** | Horizontal pan / horizon tilt (same as 180°/360° video; use **Left Stick Left/Right**, **Bumpers**, or dock for Prev/Next in sphere mode!) | `"Pan / Tilt"`, Left Stick `"Prev / Next"` |
 | **Grip + Trigger / Stick** | Grab, move, and distance/scale flat screen (or sphere zoom) — unchanged | — |
+
+### 3.4 2D to 3D
+
+Details, numbers and limits: [2D_TO_3D_PROTOTYPE.md, "Pictures"](2D_TO_3D_PROTOTYPE.md#pictures).
+
+- **Pictures are flat unless asked otherwise.** The pill on a still picture sets **2D to 3D for Pictures** (saved, default off). It is separate from the videos' switch: neither changes the other.
+- **On a `.webm` clip** the pill is the videos' switch, and a clip is in 3D exactly like an opened video. Picture → clip → picture changes neither the choice nor the screen that has the 3D worker.
+- **Not eligible**: animated GIF / WebP / AVIF, 360° / 180° pictures, and stereo pictures by name (whole words `SBS`, `TB`, `OU`, `3D`, ..., `.mpo`, `.jps`).
+- The picture shows flat at once; the depth eases in when its map is ready (about 0.12 s later), or is there from the start when the slideshow prepared it. Turning, screen size, curve, portrait and big pictures work as in 2D.
+- Code: `App::updatePictureDepth`, `media/depth3d_still.*`, `VulkanRenderer::updatePictureDepth`. The turn job copies the pixels first if the depth worker still reads them.
+- Tests: `depth3d_test --self-test` (mixed folder, separate settings, eligibility, the map cache), `music_shimmer_test --pictures` (what each eye gets).
 
 ---
 

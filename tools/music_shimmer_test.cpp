@@ -1,0 +1,1614 @@
+// Shimmer of the maximized music player (headless, no OpenXR runtime, no headset): the real VulkanRenderer
+// draws synthetic music views (no real titles, no files) through a stand-in XrContext on any Vulkan device
+// (a software one will do: mesa's lavapipe), a small software compositor puts the eye image and the layers
+// on a display grid as the headset does (one bilinear sample per display pixel), and the head turns by
+// fractions of a pixel between frames. What should look the same in every frame then differs only by
+// aliasing: the temporal standard deviation of each surface point's brightness (seen through the eye's own
+// blur, a Gaussian of 0.9 display pixels) is the shimmer.
+// Development tool, never released.
+//
+//   music_shimmer_test [--out <dir>] [--check] [--in-scene]
+//   music_shimmer_test --dock <dir>
+//   music_shimmer_test --stats <dir>
+//   music_shimmer_test --pictures <dir> [<picture.ppm> <map.u16> <map width> <map height>]
+//
+// --pictures checks 2D to 3D on picture screens (the two eyes' images against the CPU reference warp, what is
+// drawn when, portrait and big pictures, a clip in between) and writes both eyes of each case (.ppm); with a
+// picture and its map (depth3d_test --still) also of that one.
+// --stats checks the performance overlay over three screens (its own layers: in the same place as in the eye
+// buffers for both eyes, on top, drawn only when the text changes, the fallbacks, the frame's layer count) and
+// writes both eyes (.ppm).
+// --dock writes pictures of the dock's Now Playing strip and the side panel in their states (.ppm) and
+// checks that the panel button is drawn where the layout says, and the drawer after the hub's closing animation.
+// --in-scene: composition layers off, everything is drawn into the eye buffers (the fallback).
+// --out writes a crop of each case (.ppm). --check also tests how the player gets to the eyes (its own
+// layer, redrawn only when something changed, one per screen, the in-scene fallback); without it the tool
+// only measures, so the same file also builds against older sources for a comparison.
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <map>
+#include <memory>
+#include <string>
+#include <thread>
+#include <vector>
+
+// (The stand-in below fills in private members of XrContext.)
+#define private public
+#include "xr/xr_context.hpp"
+#undef private
+#include "app/music_queue.hpp"
+#include "gfx/dock_layout.hpp"
+#include "gfx/vulkan_renderer.hpp"
+
+// (The renderer's friend for tests: the button under the laser, set by hand.)
+namespace pixelvr {
+struct MusicAppTest {
+    static void hover(VulkanRenderer& r, int id) { r.pointerButton_ = id; }
+    static void textScale(VulkanRenderer& r, float s) { r.uiTextScale_ = s; }
+    static void screenRow(VulkanRenderer& r, bool on) { r.screenControlsVisible_ = on; }
+    static void hub(VulkanRenderer& r, bool on) { r.browserVisible_ = on; }
+    static bool hubClosing(const VulkanRenderer& r) { return r.closingHub_ && r.closeAnim_ > 0.0f; }
+    static float alpha(const VulkanRenderer& r) { return r.musicPanelAlpha_; }
+    static int layersCounted(const VulkanRenderer& r) { return r.statsOthers_; }
+    static float drawer(const VulkanRenderer& r) { return r.musicPanelEase_; }
+};
+}  // namespace pixelvr
+using namespace pixelvr;
+
+namespace {
+constexpr float kPi = 3.14159265f;
+constexpr int kEyePx = 2160;          // Steam Frame, per eye
+constexpr float kEyeHalfFovDeg = 55.0f;
+constexpr float kDisplayPxPerDeg = 22.0f;  // the panel's density in the middle of the view
+
+int g_failures = 0, g_checks = 0;
+void check(bool ok, const std::string& what) {
+    ++g_checks;
+    std::printf("%s  %s\n", ok ? "PASS" : "FAIL", what.c_str());
+    if (!ok) ++g_failures;
+}
+
+struct Device {
+    VkInstance instance = VK_NULL_HANDLE;
+    VkPhysicalDevice phys = VK_NULL_HANDLE;
+    VkDevice dev = VK_NULL_HANDLE;
+    VkQueue queue = VK_NULL_HANDLE;
+    uint32_t family = 0;
+    VkCommandPool pool = VK_NULL_HANDLE;
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+} g;
+
+struct FakeSwapchain {
+    int w = 0, h = 0;
+    std::vector<VkImage> images;
+    std::vector<VkDeviceMemory> mem;
+    uint32_t next = 0;
+    int shown = -1;     // last released image
+    int acquired = 0;   // images drawn so far
+};
+std::map<uint64_t, FakeSwapchain> g_chains;
+uint64_t g_nextHandle = 1;
+bool g_refuseChains = false;
+uint32_t g_maxLayers = 16;            // (SteamVR's limit)
+bool g_viewSpace = true;
+XrPosef g_eyeInHead[2] = {{{0, 0, 0, 1}, {0, 0, 0}}, {{0, 0, 0, 1}, {0, 0, 0}}};
+
+uint32_t memoryType(uint32_t bits, VkMemoryPropertyFlags want) {
+    VkPhysicalDeviceMemoryProperties mp{};
+    vkGetPhysicalDeviceMemoryProperties(g.phys, &mp);
+    for (uint32_t i = 0; i < mp.memoryTypeCount; ++i) {
+        if ((bits & (1u << i)) && (mp.memoryTypes[i].propertyFlags & want) == want) return i;
+    }
+    return 0;
+}
+
+bool makeChain(int64_t format, uint32_t w, uint32_t h, int count, ViewSwapchain& out) {
+    FakeSwapchain c;
+    c.w = static_cast<int>(w);
+    c.h = static_cast<int>(h);
+    for (int i = 0; i < count; ++i) {
+        VkImageCreateInfo ii{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+        ii.imageType = VK_IMAGE_TYPE_2D;
+        ii.format = static_cast<VkFormat>(format);
+        ii.extent = {w, h, 1};
+        ii.mipLevels = 1;
+        ii.arrayLayers = 1;
+        ii.samples = VK_SAMPLE_COUNT_1_BIT;
+        ii.tiling = VK_IMAGE_TILING_OPTIMAL;
+        ii.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        VkImage img = VK_NULL_HANDLE;
+        if (vkCreateImage(g.dev, &ii, nullptr, &img) != VK_SUCCESS) return false;
+        VkMemoryRequirements rq{};
+        vkGetImageMemoryRequirements(g.dev, img, &rq);
+        VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        ai.allocationSize = rq.size;
+        ai.memoryTypeIndex = memoryType(rq.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        VkDeviceMemory m = VK_NULL_HANDLE;
+        if (vkAllocateMemory(g.dev, &ai, nullptr, &m) != VK_SUCCESS) return false;
+        vkBindImageMemory(g.dev, img, m, 0);
+        c.images.push_back(img);
+        c.mem.push_back(m);
+    }
+    out = ViewSwapchain{};
+    const uint64_t handle = g_nextHandle++;
+    out.handle = reinterpret_cast<XrSwapchain>(handle);
+    out.width = c.w;
+    out.height = c.h;
+    out.format = format;
+    for (VkImage img : c.images) {
+        XrSwapchainImageVulkan2KHR xi{XR_TYPE_SWAPCHAIN_IMAGE_VULKAN2_KHR};
+        xi.image = img;
+        out.images.push_back(xi);
+    }
+    g_chains[handle] = std::move(c);
+    return true;
+}
+FakeSwapchain* chainOf(XrSwapchain h) {
+    const auto it = g_chains.find(reinterpret_cast<uint64_t>(h));
+    return it == g_chains.end() ? nullptr : &it->second;
+}
+}  // namespace
+
+// ---- The stand-in XrContext: Vulkan straight from the loader, swapchains of plain images ----
+namespace pixelvr {
+XrContext::~XrContext() = default;
+bool XrContext::vulkanGraphicsRequirements(XrGraphicsRequirementsVulkan2KHR&) { return true; }
+bool XrContext::createVulkanInstance(const VkInstanceCreateInfo& ci, VkInstance& out, VkResult& r) {
+    r = vkCreateInstance(&ci, nullptr, &out);
+    g.instance = out;
+    return r == VK_SUCCESS;
+}
+bool XrContext::vulkanPhysicalDevice(VkInstance instance, VkPhysicalDevice& out) {
+    uint32_t n = 1;
+    const VkResult r = vkEnumeratePhysicalDevices(instance, &n, &out);
+    g.phys = out;
+    return (r == VK_SUCCESS || r == VK_INCOMPLETE) && n > 0;
+}
+bool XrContext::createVulkanDevice(VkPhysicalDevice phys, const VkDeviceCreateInfo& ci, VkDevice& out, VkResult& r) {
+    r = vkCreateDevice(phys, &ci, nullptr, &out);
+    g.dev = out;
+    return r == VK_SUCCESS;
+}
+bool XrContext::createLayerSwapchain(int64_t format, uint32_t w, uint32_t h, ViewSwapchain& out) {
+    destroyLayerSwapchain(out);
+    if (g_refuseChains) return false;
+    return makeChain(format, w, h, 3, out);
+}
+void XrContext::destroyLayerSwapchain(ViewSwapchain& sc) {
+    if (FakeSwapchain* c = chainOf(sc.handle)) {
+        for (VkImage i : c->images) vkDestroyImage(g.dev, i, nullptr);
+        for (VkDeviceMemory m : c->mem) vkFreeMemory(g.dev, m, nullptr);
+        g_chains.erase(reinterpret_cast<uint64_t>(sc.handle));
+    }
+    sc = ViewSwapchain{};
+}
+bool XrContext::acquireLayerImage(const ViewSwapchain& sc, uint32_t& index) {
+    FakeSwapchain* c = chainOf(sc.handle);
+    if (!c) return false;
+    index = c->next;
+    c->next = (c->next + 1) % static_cast<uint32_t>(c->images.size());
+    ++c->acquired;
+    return true;
+}
+uint32_t XrContext::maxLayerCount() { return g_maxLayers; }
+bool XrContext::locateEyesInHead(XrPosef out[2]) {
+    out[0] = g_eyeInHead[0];
+    out[1] = g_eyeInHead[1];
+    return g_viewSpace;
+}
+void XrContext::releaseLayerImage(const ViewSwapchain& sc) {
+    if (FakeSwapchain* c = chainOf(sc.handle)) {
+        c->shown = static_cast<int>((c->next + c->images.size() - 1) % c->images.size());
+    }
+}
+const std::vector<XrVector2f>& XrContext::visibilityMaskVertices(uint32_t) const {
+    static const std::vector<XrVector2f> none;
+    return none;
+}
+const std::vector<uint32_t>& XrContext::visibilityMaskIndices(uint32_t) const {
+    static const std::vector<uint32_t> none;
+    return none;
+}
+}  // namespace pixelvr
+
+namespace {
+// ---- Image readback (linear light, premultiplied as the compositor takes it) ----
+struct Image {
+    int w = 0, h = 0;
+    std::vector<float> px;  // rgba
+    void sample(float x, float y, float out[4]) const {  // texel coordinates, clamped
+        x = std::clamp(x - 0.5f, 0.0f, static_cast<float>(w - 1));
+        y = std::clamp(y - 0.5f, 0.0f, static_cast<float>(h - 1));
+        const int x0 = static_cast<int>(x), y0 = static_cast<int>(y);
+        const int x1 = std::min(x0 + 1, w - 1), y1 = std::min(y0 + 1, h - 1);
+        const float fx = x - x0, fy = y - y0;
+        const float* a = &px[(static_cast<std::size_t>(y0) * w + x0) * 4];
+        const float* b = &px[(static_cast<std::size_t>(y0) * w + x1) * 4];
+        const float* c = &px[(static_cast<std::size_t>(y1) * w + x0) * 4];
+        const float* d = &px[(static_cast<std::size_t>(y1) * w + x1) * 4];
+        for (int i = 0; i < 4; ++i) {
+            out[i] = (a[i] * (1 - fx) + b[i] * fx) * (1 - fy) + (c[i] * (1 - fx) + d[i] * fx) * fy;
+        }
+    }
+};
+
+float srgbToLinear(int v) {
+    static const std::array<float, 256> t = [] {
+        std::array<float, 256> r{};
+        for (int i = 0; i < 256; ++i) {
+            const float c = i / 255.0f;
+            r[i] = c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f);
+        }
+        return r;
+    }();
+    return t[v];
+}
+
+Image readImage(const FakeSwapchain& c, int index) {
+    Image out;
+    out.w = c.w;
+    out.h = c.h;
+    const VkDeviceSize size = static_cast<VkDeviceSize>(c.w) * c.h * 4;
+    static VkBuffer buf = VK_NULL_HANDLE;
+    static VkDeviceMemory mem = VK_NULL_HANDLE;
+    static VkDeviceSize have = 0;
+    if (have < size) {
+        if (buf != VK_NULL_HANDLE) {
+            vkDestroyBuffer(g.dev, buf, nullptr);
+            vkFreeMemory(g.dev, mem, nullptr);
+        }
+        VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        bi.size = size;
+        bi.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        vkCreateBuffer(g.dev, &bi, nullptr, &buf);
+        VkMemoryRequirements rq{};
+        vkGetBufferMemoryRequirements(g.dev, buf, &rq);
+        VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        ai.allocationSize = rq.size;
+        ai.memoryTypeIndex =
+            memoryType(rq.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        vkAllocateMemory(g.dev, &ai, nullptr, &mem);
+        vkBindBufferMemory(g.dev, buf, mem, 0);
+        have = size;
+    }
+    vkResetCommandBuffer(g.cmd, 0);
+    VkCommandBufferBeginInfo cb{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    vkBeginCommandBuffer(g.cmd, &cb);
+    VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.image = c.images[index];
+    b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    b.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    b.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    b.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    vkCmdPipelineBarrier(g.cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0,
+                         nullptr, 1, &b);
+    VkBufferImageCopy r{};
+    r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    r.imageExtent = {static_cast<uint32_t>(c.w), static_cast<uint32_t>(c.h), 1};
+    vkCmdCopyImageToBuffer(g.cmd, c.images[index], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buf, 1, &r);
+    std::swap(b.oldLayout, b.newLayout);
+    std::swap(b.srcAccessMask, b.dstAccessMask);
+    vkCmdPipelineBarrier(g.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0,
+                         nullptr, 1, &b);
+    vkEndCommandBuffer(g.cmd);
+    VkSubmitInfo su{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    su.commandBufferCount = 1;
+    su.pCommandBuffers = &g.cmd;
+    vkQueueSubmit(g.queue, 1, &su, VK_NULL_HANDLE);
+    vkQueueWaitIdle(g.queue);
+    out.px.resize(static_cast<std::size_t>(size));
+    void* p = nullptr;
+    vkMapMemory(g.dev, mem, 0, size, 0, &p);
+    const auto* s = static_cast<const uint8_t*>(p);
+    for (std::size_t i = 0; i < static_cast<std::size_t>(size); i += 4) {
+        for (int k = 0; k < 3; ++k) out.px[i + k] = srgbToLinear(s[i + k]);
+        out.px[i + 3] = s[i + 3] / 255.0f;
+    }
+    vkUnmapMemory(g.dev, mem);
+    return out;
+}
+
+// ---- Vectors ----
+struct V3 {
+    float x = 0, y = 0, z = 0;
+};
+V3 operator+(V3 a, V3 b) { return {a.x + b.x, a.y + b.y, a.z + b.z}; }
+V3 operator-(V3 a, V3 b) { return {a.x - b.x, a.y - b.y, a.z - b.z}; }
+V3 operator*(V3 a, float s) { return {a.x * s, a.y * s, a.z * s}; }
+float dot3(V3 a, V3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+V3 cross3(V3 a, V3 b) { return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x}; }
+V3 rot(const XrQuaternionf& q, V3 v) {
+    const V3 u{q.x, q.y, q.z};
+    return u * (2.0f * dot3(u, v)) + v * (q.w * q.w - dot3(u, u)) + cross3(u, v) * (2.0f * q.w);
+}
+V3 unrot(const XrQuaternionf& q, V3 v) { return rot({-q.x, -q.y, -q.z, q.w}, v); }
+XrQuaternionf mulQ(const XrQuaternionf& a, const XrQuaternionf& b) {
+    return {a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y, a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+            a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w, a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z};
+}
+XrQuaternionf yawPitch(float yaw, float pitch) {
+    const float cy = std::cos(yaw / 2), sy = std::sin(yaw / 2), cp = std::cos(pitch / 2), sp = std::sin(pitch / 2);
+    return {cy * sp, sy * cp, -sy * sp, cy * cp};
+}
+
+// A layer sampled along a ray (head space origin `o`, direction `d`): false when it misses.
+bool sampleLayer(const CompositionLayer& cl, const Image& img, V3 o, V3 d, float out[4]) {
+    const V3 pos{cl.pose.position.x, cl.pose.position.y, cl.pose.position.z};
+    const V3 lo = unrot(cl.pose.orientation, o - pos), ld = unrot(cl.pose.orientation, d);
+    float u, v;
+    if (cl.cylinder) {
+        const float a = ld.x * ld.x + ld.z * ld.z, b = 2 * (lo.x * ld.x + lo.z * ld.z);
+        const float c = lo.x * lo.x + lo.z * lo.z - cl.radius * cl.radius;
+        const float q = b * b - 4 * a * c;
+        if (q < 0 || a < 1e-9f) return false;
+        const float t = (-b + std::sqrt(q)) / (2 * a);  // the far wall, seen from inside
+        if (t <= 0) return false;
+        const V3 p = lo + ld * t;
+        const float ang = std::atan2(p.x, -p.z);
+        const float h = cl.radius * cl.centralAngle / cl.aspectRatio;
+        u = ang / cl.centralAngle + 0.5f;
+        v = 0.5f - p.y / h;
+    } else {
+        if (ld.z > -1e-6f) return false;
+        const float t = -lo.z / ld.z;
+        if (t <= 0) return false;
+        const V3 p = lo + ld * t;
+        u = p.x / cl.width + 0.5f;
+        v = 0.5f - p.y / cl.height;
+    }
+    if (u < 0 || u > 1 || v < 0 || v > 1) return false;
+    img.sample(cl.imageRect.offset.x + u * cl.imageRect.extent.width, cl.imageRect.offset.y + v * cl.imageRect.extent.height,
+               out);
+    return true;
+}
+
+struct Rig {
+    XrContext xr;
+    VulkanRenderer r;
+    std::vector<ViewSwapchain> eyes;
+    std::vector<CompositionLayer> layers;  // of the last frame
+    std::map<uint64_t, std::pair<int, std::shared_ptr<Image>>> cache;  // layer images (by draws so far)
+    Image eye;
+
+    bool init() {
+        r.prebuildFonts();
+        if (!r.createDevice(xr)) return false;
+        g.family = r.graphicsBinding().queueFamilyIndex;
+        vkGetDeviceQueue(g.dev, g.family, 0, &g.queue);
+        VkCommandPoolCreateInfo pi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+        pi.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+        pi.queueFamilyIndex = g.family;
+        vkCreateCommandPool(g.dev, &pi, nullptr, &g.pool);
+        VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        ai.commandPool = g.pool;
+        ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        ai.commandBufferCount = 1;
+        vkAllocateCommandBuffers(g.dev, &ai, &g.cmd);
+        const int64_t format = r.chooseColorFormat({VK_FORMAT_R8G8B8A8_SRGB});
+        eyes.resize(2);
+        for (ViewSwapchain& e : eyes) {
+            if (!makeChain(format, kEyePx, kEyePx, 1, e)) return false;
+        }
+        xr.swapchains_ = eyes;
+        xr.cylinderLayerEnabled_ = true;
+        return r.createRenderResources(eyes) && r.createLayerResources(xr, format);
+    }
+    XrView views[2];                       // of the last frame
+    // One frame with the head at the origin (plus `head`), turned by yaw / pitch. Both eyes sit together
+    // (unless g_eyeInHead says otherwise).
+    void frame(float yaw, float pitch, V3 head = {}) {
+        XrView (&v)[2] = views;
+        const XrQuaternionf hq = yawPitch(yaw, pitch);
+        const float a = kEyeHalfFovDeg * kPi / 180.0f;
+        const auto toApp = [&](const XrPosef& p) {
+            const V3 at = head + rot(hq, {p.position.x, p.position.y, p.position.z});
+            return XrPosef{mulQ(hq, p.orientation), {at.x, at.y, at.z}};
+        };
+        for (int i = 0; i < 2; ++i) {
+            v[i] = XrView{XR_TYPE_VIEW};
+            v[i].pose = toApp(g_eyeInHead[i]);
+            v[i].fov = {-a, a, a, -a};
+        }
+        layers.clear();
+        r.renderLayersBefore(xr, v, 2, layers);
+        for (uint32_t i = 0; i < 2; ++i) r.renderView(i, 0, v[i], eyes[i]);
+        r.renderLayersAfter(xr, v, 2, layers);
+        for (CompositionLayer& cl : layers) {
+            if (cl.headLocked) cl.pose = toApp(cl.pose);
+        }
+    }
+    // What one eye sees along a direction of its own space: the scene (`img`, its eye buffer; null: black) and
+    // the layers `pick` lets through, in their order.
+    void eyeLook(int e, const Image* img, V3 dirEye, const std::function<bool(const CompositionLayer&)>& pick,
+                 float out[3]) const {
+        const float span = std::tan(kEyeHalfFovDeg * kPi / 180.0f);
+        float c[4] = {0, 0, 0, 0};
+        if (img) img->sample((dirEye.x / -dirEye.z / span * 0.5f + 0.5f) * img->w, (0.5f - dirEye.y / -dirEye.z / span * 0.5f) * img->h, c);
+        for (int k = 0; k < 3; ++k) out[k] = c[k];
+        const XrPosef& p = views[e].pose;
+        const V3 o{p.position.x, p.position.y, p.position.z}, d = rot(p.orientation, dirEye);
+        for (const CompositionLayer& cl : layers) {
+            if (cl.eye == (e == 0 ? XR_EYE_VISIBILITY_RIGHT : XR_EYE_VISIBILITY_LEFT) || !pick(cl)) continue;
+            const auto it = cache.find(reinterpret_cast<uint64_t>(cl.swapchain));
+            if (it == cache.end() || !it->second.second || !sampleLayer(cl, *it->second.second, o, d, c)) continue;
+            for (int k = 0; k < 3; ++k) out[k] = c[k] + out[k] * (cl.blend ? 1.0f - c[3] : 0.0f);
+        }
+    }
+    void readBack() {
+        r.waitIdle();
+        eye = readImage(*chainOf(eyes[0].handle), 0);
+        for (const CompositionLayer& cl : layers) {
+            FakeSwapchain* c = chainOf(cl.swapchain);
+            if (!c || c->shown < 0) continue;
+            auto& e = cache[reinterpret_cast<uint64_t>(cl.swapchain)];
+            if (!e.second || e.first != c->acquired) {
+                e.first = c->acquired;
+                e.second = std::make_shared<Image>(readImage(*c, c->shown));
+            }
+        }
+    }
+    // What the compositor shows along a head-space direction (linear rgb).
+    void look(const XrQuaternionf& q, V3 head, V3 dirHead, float out[3]) const {
+        const float span = std::tan(kEyeHalfFovDeg * kPi / 180.0f);
+        const float tx = dirHead.x / -dirHead.z, ty = dirHead.y / -dirHead.z;
+        float c[4];
+        eye.sample((tx / span * 0.5f + 0.5f) * eye.w, (0.5f - ty / span * 0.5f) * eye.h, c);
+        for (int k = 0; k < 3; ++k) out[k] = c[k];
+        const V3 dw = rot(q, dirHead);
+        for (const CompositionLayer& cl : layers) {
+            if (cl.eye == XR_EYE_VISIBILITY_RIGHT) continue;
+            const auto it = cache.find(reinterpret_cast<uint64_t>(cl.swapchain));
+            if (it == cache.end() || !it->second.second) continue;
+            if (!sampleLayer(cl, *it->second.second, head, dw, c)) continue;
+            const float keep = cl.blend ? 1.0f - c[3] : 0.0f;
+            for (int k = 0; k < 3; ++k) out[k] = c[k] + out[k] * keep;
+        }
+    }
+};
+
+// ---- Synthetic content ----
+std::vector<uint8_t> coverPicture(int size, int seed) {
+    std::vector<uint8_t> px(static_cast<std::size_t>(size) * size * 4);
+    for (int y = 0; y < size; ++y) {
+        for (int x = 0; x < size; ++x) {
+            uint8_t* p = &px[(static_cast<std::size_t>(y) * size + x) * 4];
+            const float u = static_cast<float>(x) / size, v = static_cast<float>(y) / size;
+            const float ring = 0.5f + 0.5f * std::sin(40.0f * std::hypot(u - 0.5f, v - 0.4f) + seed);
+            p[0] = static_cast<uint8_t>(40 + 170 * ring * u);
+            p[1] = static_cast<uint8_t>(50 + 140 * (1 - v) * ring);
+            p[2] = static_cast<uint8_t>(90 + 120 * v);
+            if ((x * 64 / size + y * 64 / size) % 16 == 0) p[0] = p[1] = p[2] = 235;  // fine bright lines
+            p[3] = 255;
+        }
+    }
+    return px;
+}
+
+VulkanRenderer::MusicView musicView(int tab) {
+    VulkanRenderer::MusicView v;
+    v.active = true;
+    v.title = "Sample Title Number Five";
+    v.artist = "Example Artist";
+    v.album = "Synthetic Album";
+    v.formatLine = "FLAC \xC2\xB7 24-bit / 96 kHz \xC2\xB7 Stereo";
+    v.queueInfo = "24 tracks  \xC2\xB7  1 h 32 min";
+    v.count = 24;
+    v.current = 4;
+    v.nextIndex = 5;
+    v.first = 0;
+    for (int i = 0; i < 24; ++i) {
+        VulkanRenderer::MusicView::Row row;
+        row.title = "Sample Title Number " + std::to_string(i + 1);
+        row.artist = i % 3 ? "Example Artist" : "Another Example Artist";
+        row.duration = std::to_string(3 + i % 3) + ":" + std::to_string(10 + i);
+        row.current = i == 4;
+        row.coverKey = "cover" + std::to_string(i % 4);
+        v.rows.push_back(row);
+    }
+    v.playedFolded = true;
+    v.nowTimes = "1:48 / 4:12";
+    v.canMinimize = true;
+    v.paused = true;  // (still: only the head moves)
+    v.tab = tab;
+    v.elapsed = 108.0;
+    v.duration = 252.0;
+    v.hasUpNext = true;
+    v.upNext = v.rows[5];
+    v.coverKey = "big";
+    v.volume = 0.7f;
+    if (tab == 2) {
+        v.lyricsTab = v.lyricsAvailable = v.lyricsSynced = true;
+        const char* const words[] = {"First made up line of words", "Second line, a little longer than that",
+                                     "Third", "The fourth line sits in the middle", "Fifth line after it",
+                                     "Sixth and nearly done", "Seventh line, the end"};
+        for (const char* w : words) v.lyricRows.push_back(w);
+        v.lyricCount = 7;
+        v.lyricActive = v.lyricFocus = 3;
+        v.lyricDisplayed = 3.0f;
+        v.lyricEmph = {0, 0, 0, 1, 0, 0, 0};
+        v.lyricSerial = v.lyricContent = 1;
+    }
+    return v;
+}
+
+void parallel(int rows, const std::function<void(int)>& row) {
+    constexpr int kThreads = 4;
+    std::vector<std::thread> t;
+    for (int k = 0; k < kThreads; ++k) {
+        t.emplace_back([&, k] {
+            for (int j = k; j < rows; j += kThreads) row(j);
+        });
+    }
+    for (std::thread& x : t) x.join();
+}
+
+// ---- Pictures in 3D ----
+struct Still {
+    int w = 0, h = 0, dw = 0, dh = 0;
+    std::vector<uint8_t> rgba;
+    std::vector<uint16_t> depth;
+};
+// A chequered background far away, and a near box with a fine grid on it.
+Still makeStill(int w, int h, int seed) {
+    Still s;
+    s.w = w, s.h = h;
+    s.dw = w >= h ? 256 : 144, s.dh = w >= h ? 144 : 256;
+    s.rgba.resize(static_cast<std::size_t>(w) * h * 4, 255);
+    s.depth.resize(static_cast<std::size_t>(s.dw) * s.dh);
+    const auto box = [](float u, float v) { return u > 0.30f && u < 0.62f && v > 0.25f && v < 0.80f; };
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            uint8_t* p = &s.rgba[(static_cast<std::size_t>(y) * w + x) * 4];
+            const float u = (x + 0.5f) / w, v = (y + 0.5f) / h;
+            const bool c = ((x * 24 / w) + (y * 14 / h) + seed) % 2 != 0;
+            p[0] = c ? 60 : 110, p[1] = c ? 90 : 140, p[2] = c ? 150 : 90;
+            if (box(u, v)) {
+                const bool line = (x * 96 / w) % 8 == 0 || (y * 54 / h) % 8 == 0;
+                p[0] = line ? 250 : 205, p[1] = line ? 240 : 80, p[2] = line ? 220 : 50;
+            }
+        }
+    }
+    for (int y = 0; y < s.dh; ++y) {
+        for (int x = 0; x < s.dw; ++x) {
+            const float u = (x + 0.5f) / s.dw, v = (y + 0.5f) / s.dh;
+            s.depth[static_cast<std::size_t>(y) * s.dw + x] = static_cast<uint16_t>(65535.0f * (box(u, v) ? 0.95f : 0.10f + 0.2f * v));
+        }
+    }
+    return s;
+}
+
+int layerDraws() {
+    int n = 0;
+    for (const auto& [h, c] : g_chains) n += c.acquired;
+    return n;
+}
+
+const CompositionLayer* layerFor(const Rig& rig, XrEyeVisibility eye) {
+    for (const CompositionLayer& cl : rig.layers) {
+        if (cl.eye == eye) return &cl;
+    }
+    return nullptr;
+}
+
+// One eye's view of the screen (or the flat one), at w x h, as 0..255 sRGB.
+std::vector<float> eyeImage(const Rig& rig, const CompositionLayer& cl, int w, int h) {
+    const Image& img = *rig.cache.at(reinterpret_cast<uint64_t>(cl.swapchain)).second;
+    std::vector<float> out(static_cast<std::size_t>(w) * h * 3);
+    parallel(h, [&](int y) {
+        for (int x = 0; x < w; ++x) {
+            float c[4];
+            // (The image has a transparent texel round each view.)
+            img.sample(cl.imageRect.offset.x + 1 + (x + 0.5f) / w * (cl.imageRect.extent.width - 2),
+                       cl.imageRect.offset.y + 1 + (y + 0.5f) / h * (cl.imageRect.extent.height - 2), c);
+            for (int k = 0; k < 3; ++k) out[(static_cast<std::size_t>(y) * w + x) * 3 + k] = 255.0f * std::pow(std::max(c[k], 0.0f), 1.0f / 2.2f);
+        }
+    });
+    return out;
+}
+double meanDiff(const std::vector<float>& a, const std::vector<float>& b) {
+    double s = 0.0;
+    for (std::size_t i = 0; i < a.size(); ++i) s += std::fabs(a[i] - b[i]);
+    return s / static_cast<double>(std::max<std::size_t>(a.size(), 1));
+}
+void writePicture(const std::string& path, const std::vector<float>& px, int w, int h) {
+    std::vector<uint8_t> b(px.size());
+    for (std::size_t i = 0; i < b.size(); ++i) b[i] = static_cast<uint8_t>(std::clamp(px[i], 0.0f, 255.0f) + 0.5f);
+    if (FILE* fp = std::fopen(path.c_str(), "wb")) {
+        std::fprintf(fp, "P6\n%d %d\n255\n", w, h);
+        std::fwrite(b.data(), 1, b.size(), fp);
+        std::fclose(fp);
+    }
+}
+// What the eye should see, from the CPU version of the shader, at w x h.
+std::vector<float> referenceEye(const Still& s, const Depth3DParams& p, int eye, int w, int h) {
+    RgbImage src{s.w, s.h, std::vector<uint8_t>(static_cast<std::size_t>(s.w) * s.h * 3)}, warped;
+    for (std::size_t i = 0; i < src.pixels.size() / 3; ++i) std::copy_n(&s.rgba[i * 4], 3, &src.pixels[i * 3]);
+    depth3dReferenceWarp(src, s.depth.data(), s.depth.data(), s.dw, s.dh, 1.0f, p, 1.0f, eye, warped);
+    std::vector<float> out(static_cast<std::size_t>(w) * h * 3);
+    parallel(h, [&](int y) {
+        for (int x = 0; x < w; ++x) {
+            const int x0 = x * s.w / w, x1 = std::max(x0 + 1, (x + 1) * s.w / w), y0 = y * s.h / h, y1 = std::max(y0 + 1, (y + 1) * s.h / h);
+            for (int k = 0; k < 3; ++k) {
+                double sum = 0.0;
+                for (int j = y0; j < y1; ++j) for (int i = x0; i < x1; ++i) sum += warped.pixels[(static_cast<std::size_t>(j) * s.w + i) * 3 + k];
+                out[(static_cast<std::size_t>(y) * w + x) * 3 + k] = static_cast<float>(sum / ((x1 - x0) * (y1 - y0)));
+            }
+        }
+    });
+    return out;
+}
+
+void pictures3d(Rig& rig, const std::string& dir, const Still* given) {
+    VulkanRenderer& r = rig.r;
+    r.setControlBar(false);
+    VulkanRenderer::ScreenPlacement place;
+    place.active = true;
+    place.center[2] = -3.0f;
+    r.setScreenPlacement(0, place);
+    Depth3DParams p;
+    p.strength = 1.0f;  // (large shifts: easy to measure)
+    const auto settle = [&](int n) {
+        for (int i = 0; i < n; ++i) {
+            r.advancePictureDepth(0, 0.05f);
+            r.advanceVideoDepth(0, 0.05f);
+            rig.frame(0, 0);
+        }
+    };
+    const auto show = [&](const Still& s) { r.updateWebFrame(0, s.rgba.data(), s.w, s.h); };
+    const auto map = [&](const Still& s, bool atOnce) { return r.updatePictureDepth(0, s.dw, s.dh, s.depth.data(), atOnce); };
+    r.setPictureSlot(0, true);
+
+    const Still wide = makeStill(1920, 1080, 0), tall = makeStill(1080, 1920, 1), big = makeStill(2560, 2560, 0);
+    struct Kind {
+        const char* name;
+        const Still* s;
+        float curvature;
+    };
+    std::vector<Kind> kinds = {{"wide", &wide, 0.0f}, {"portrait", &tall, 0.0f}, {"big_square_curved", &big, 0.6f}};
+    if (given) kinds.push_back({"given", given, 0.0f});
+    for (const Kind& k : kinds) {
+        const std::string n = std::string(k.name) + ": ";
+        const Still& s = *k.s;
+        const int w = s.w >= s.h ? 960 : 960 * s.w / s.h, h = w * s.h / s.w;
+        place.curvature = k.curvature;
+        r.setScreenPlacement(0, place);
+        r.setPictureDepthConfig(0, false, p);
+        show(s);
+        settle(3);
+        rig.readBack();
+        check(rig.layers.size() == 1 && rig.layers[0].eye == XR_EYE_VISIBILITY_BOTH, n + "flat: one layer for both eyes");
+        const auto flat = eyeImage(rig, rig.layers[0], w, h);
+        const float flatWidth = rig.layers[0].width, flatHeight = rig.layers[0].height;
+        r.setPictureDepthConfig(0, true, p);
+        settle(2);
+        rig.readBack();
+        const CompositionLayer* l = layerFor(rig, XR_EYE_VISIBILITY_LEFT);
+        const CompositionLayer* e = layerFor(rig, XR_EYE_VISIBILITY_RIGHT);
+        if (!l || !e || rig.layers.size() != 2) {
+            check(false, n + "3D on: a layer per eye");
+            continue;
+        }
+        check(std::fabs(l->width - flatWidth) < 1e-4f && std::fabs(l->height - flatHeight) < 1e-4f, n + "the screen keeps its size");
+        const double waitL = meanDiff(eyeImage(rig, *l, w, h), flat), waitR = meanDiff(eyeImage(rig, *e, w, h), flat);
+        check(waitL < 0.6 && waitR < 0.6, n + "before the map: both eyes flat (" + std::to_string(waitL) + ")");
+        check(map(s, false), n + "map uploaded");
+        settle(1);
+        rig.readBack();
+        const auto easeL = eyeImage(rig, *layerFor(rig, XR_EYE_VISIBILITY_LEFT), w, h);
+        settle(10);
+        rig.readBack();
+        const auto left = eyeImage(rig, *layerFor(rig, XR_EYE_VISIBILITY_LEFT), w, h);
+        const auto right = eyeImage(rig, *layerFor(rig, XR_EYE_VISIBILITY_RIGHT), w, h);
+        check(meanDiff(easeL, flat) < meanDiff(left, flat) * 0.6, n + "it eases in");
+        const auto refL = referenceEye(s, p, 0, w, h), refR = referenceEye(s, p, 1, w, h);
+        const double ll = meanDiff(left, refL), rr = meanDiff(right, refR), lr = meanDiff(left, refR), rl = meanDiff(right, refL);
+        std::printf("      eyes against the CPU warp: %.2f / %.2f (swapped %.2f / %.2f), against each other %.2f\n", ll, rr, lr, rl,
+                    meanDiff(left, right));
+        check(ll < 0.5 * lr && rr < 0.5 * rl, n + "each eye gets its own view");
+        r.setSwapEyes(true);  // (for files with swapped views: not for these)
+        settle(1);
+        rig.readBack();
+        check(meanDiff(eyeImage(rig, *layerFor(rig, XR_EYE_VISIBILITY_LEFT), w, h), left) < 0.3 &&
+                  meanDiff(eyeImage(rig, *layerFor(rig, XR_EYE_VISIBILITY_RIGHT), w, h), right) < 0.3,
+              n + "Swap Left/Right Eye leaves it alone");
+        r.setSwapEyes(false);
+        writePicture(dir + "/" + k.name + "_flat.ppm", flat, w, h);
+        writePicture(dir + "/" + k.name + "_left.ppm", left, w, h);
+        writePicture(dir + "/" + k.name + "_right.ppm", right, w, h);
+        writePicture(dir + "/" + k.name + "_reference_left.ppm", refL, w, h);
+        const int before = layerDraws();
+        settle(6);
+        check(layerDraws() == before, n + "at rest nothing is drawn");
+        show(s);
+        settle(1);
+        rig.readBack();
+        check(rig.layers.size() == 2 && meanDiff(eyeImage(rig, *layerFor(rig, XR_EYE_VISIBILITY_LEFT), w, h), flat) < 0.6,
+              n + "the next picture starts flat");
+        check(map(s, true), n + "map again");
+        settle(1);
+        rig.readBack();
+        check(meanDiff(eyeImage(rig, *layerFor(rig, XR_EYE_VISIBILITY_LEFT), w, h), left) < 0.3, n + "a map made ahead shows at once");
+        // Drawn into the scene (no layers): both eye buffers sit at one point, so only the depth sets them apart.
+        r.setUiLayerEnabled(false);
+        settle(3);
+        r.waitIdle();
+        const Image a = readImage(*chainOf(rig.eyes[0].handle), 0), b = readImage(*chainOf(rig.eyes[1].handle), 0);
+        check(rig.layers.empty() && meanDiff(a.px, b.px) > 1e-4, n + "no layers: 3D in the eye buffers");
+        r.setSwapEyes(true);
+        settle(3);
+        r.waitIdle();
+        const Image sa = readImage(*chainOf(rig.eyes[0].handle), 0), sb = readImage(*chainOf(rig.eyes[1].handle), 0);
+        check(meanDiff(sa.px, a.px) < 0.1 * meanDiff(a.px, b.px) && meanDiff(sb.px, b.px) < 0.1 * meanDiff(a.px, b.px),
+              n + "... not swapped there either");
+        r.setSwapEyes(false);
+        r.setUiLayerEnabled(true);
+        r.setPictureDepthConfig(0, false, p);
+        settle(12);
+        rig.readBack();
+        check(rig.layers.size() == 1 && !r.pictureDepthShown(0) && meanDiff(eyeImage(rig, rig.layers[0], w, h), flat) < 0.3,
+              n + "off: one flat layer again");
+    }
+
+    // The slideshow's progress bar is there in 3D too.
+    r.setPictureDepthConfig(0, true, p);
+    show(wide);
+    map(wide, true);
+    r.setScreenProgress(0, 0.5f);
+    settle(3);
+    check(rig.layers.size() == 3 && rig.layers[2].eye == XR_EYE_VISIBILITY_BOTH, "the progress bar: one more layer, for both eyes");
+    r.setScreenProgress(0, -1.0f);
+
+    // A clip of the slideshow: the still goes, the video path draws, with the video's own depth.
+    std::vector<uint8_t> y(1280 * 720), uv(1280 * 360, 128);
+    for (int i = 0; i < 1280 * 720; ++i) y[i] = static_cast<uint8_t>(((i % 1280) / 40 + i / 1280 / 40) % 2 ? 180 : 70);
+    std::vector<uint16_t> ramp(kDepth3DWidth * kDepth3DHeight);
+    for (std::size_t i = 0; i < ramp.size(); ++i) ramp[i] = static_cast<uint16_t>((i % kDepth3DWidth) < 256 ? 6000 : 60000);
+    r.setVideoDepthConfig(0, true, p);
+    check(!r.updateVideoDepth(0, kDepth3DWidth, kDepth3DHeight, ramp.data(), true) || (settle(2), rig.layers.size() == 2),
+          "a video map does not reach a picture");
+    r.clearVideoDepth(0);
+    r.updateVideoTexture(1280, 720, y.data(), uv.data(), 1, false, 0);
+    r.releasePictureTexture(0);
+    settle(2);
+    check(rig.layers.size() == 1, "a clip: flat until its own map");
+    r.setVideoDepthConfig(0, true, p);
+    r.updateVideoDepth(0, kDepth3DWidth, kDepth3DHeight, ramp.data(), true);
+    settle(10);
+    rig.readBack();
+    const CompositionLayer* cl = layerFor(rig, XR_EYE_VISIBILITY_LEFT);
+    const CompositionLayer* cr = layerFor(rig, XR_EYE_VISIBILITY_RIGHT);
+    check(cl && cr && meanDiff(eyeImage(rig, *cl, 640, 360), eyeImage(rig, *cr, 640, 360)) > 1.0, "a clip in 3D on a picture screen");
+    if (cl && cr) {
+        const auto clipL = eyeImage(rig, *cl, 640, 360), clipR = eyeImage(rig, *cr, 640, 360);
+        r.setSwapEyes(true);
+        settle(1);
+        rig.readBack();
+        check(meanDiff(eyeImage(rig, *layerFor(rig, XR_EYE_VISIBILITY_LEFT), 640, 360), clipL) < 0.3 &&
+                  meanDiff(eyeImage(rig, *layerFor(rig, XR_EYE_VISIBILITY_RIGHT), 640, 360), clipR) < 0.3,
+              "Swap Left/Right Eye leaves a converted clip alone");
+        r.setSwapEyes(false);
+    }
+    r.clearVideoDepth(0);
+    r.clearVideo(0);
+    show(wide);
+    settle(3);
+    rig.readBack();
+    check(rig.layers.size() == 2 && meanDiff(eyeImage(rig, rig.layers[0], 960, 540), eyeImage(rig, rig.layers[1], 960, 540)) < 0.3,
+          "a picture again: flat, waiting for its map");
+    r.setPictureSlot(0, false);
+    settle(2);
+    check(!r.pictureDepthShown(0), "closed: the map is gone");
+}
+
+void setContent(VulkanRenderer& r, int slot, int tab) {
+    // The backdrop: a dim, soft picture (NV12), as the app gives a track without video.
+    const int w = 1280, h = 720;
+    std::vector<uint8_t> y(static_cast<std::size_t>(w) * h), uv(static_cast<std::size_t>(w) * h / 2, 128);
+    for (int j = 0; j < h; ++j) {
+        for (int i = 0; i < w; ++i) y[static_cast<std::size_t>(j) * w + i] = static_cast<uint8_t>(22 + 24 * i / w + 12 * j / h);
+    }
+    r.updateVideoTexture(w, h, y.data(), uv.data(), 1, false, slot);
+    r.setMusicView(slot, musicView(tab));
+    const auto big = coverPicture(1000, 1);
+    r.updateMusicCover(slot, "big", big.data(), 1000, 1000, 1);
+    for (int i = 0; i < 4; ++i) {
+        const auto c = coverPicture(160, 2 + i);
+        r.updateMusicRowCover("cover" + std::to_string(i), c.data(), 160, 160);
+    }
+}
+
+// ---- The measurement ----
+struct Case {
+    const char* name;
+    int tab;
+    float scale;      // 1 = 3.2 m wide
+    float dist;       // metres
+    float yaw;        // turned against the viewer (radians)
+    float curvature;
+    bool dock = false;  // measure the dock instead of the screen
+    float roll = 0.0f;
+};
+struct Result {
+    double mean = 0, p99 = 0, bad = 0;  // brightness steps of 255; share of points above 8
+    double ideal = 0;                   // the same image without aliasing in the display step (4x4 samples)
+    double detail = 0;                  // spatial contrast kept (rms of neighbouring points' differences)
+    int draws = 0;                      // layer images drawn during the head movement
+};
+
+void placeScreen(VulkanRenderer& r, int slot, const Case& c, float x = 0.0f) {
+    VulkanRenderer::ScreenPlacement p;
+    p.active = true;
+    p.center[0] = x;
+    p.center[2] = -c.dist;
+    p.yaw = c.yaw;
+    p.roll = c.roll;
+    p.scale = c.scale;
+    p.curvature = c.curvature;
+    r.setScreenPlacement(slot, p);
+}
+
+Result measure(Rig& rig, const Case& c, const std::string& outDir) {
+    VulkanRenderer& r = rig.r;
+    setContent(r, 0, c.tab);
+    placeScreen(r, 0, c);
+    r.setControlBar(c.dock);
+    for (int i = 0; i < (c.dock ? 60 : 3); ++i) {  // settle (uploads, layout, sizes; the dock fades in)
+        rig.frame(0.0f, c.dock ? -0.45f : 0.0f);
+        if (c.dock) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+
+    // The measured surface points: a grid at the display's density over the middle of the screen.
+    const float half = std::min(14.0f, 0.55f * std::atan(1.6f * c.scale / c.dist) * 2.0f * 180.0f / kPi);
+    const float halfV = c.dock ? 5.0f : std::min(12.0f, 0.56f * half * 1.05f);
+    const int n = static_cast<int>(2 * half * kDisplayPxPerDeg), m = static_cast<int>(2 * halfV * kDisplayPxPerDeg);
+    const float basePitch = c.dock ? -0.45f : 0.0f;
+    const XrQuaternionf baseQ = yawPitch(0.0f, basePitch);
+    const float pxPerTan = kDisplayPxPerDeg * 180.0f / kPi;
+    auto brightness = [](const float rgb[3]) {
+        const float l = std::clamp(0.2126f * rgb[0] + 0.7152f * rgb[1] + 0.0722f * rgb[2], 0.0f, 1.0f);
+        return 255.0f * std::pow(l, 1.0f / 2.2f);
+    };
+    std::vector<double> sum(n * m), sum2(n * m), isum(n * m), isum2(n * m);
+    int drawsBefore = 0;
+    for (const auto& [h, ch] : g_chains) drawsBefore += ch.acquired;
+    constexpr int kFrames = 12;
+    Result res;
+    for (int f = 0; f < kFrames; ++f) {
+        // Sub-pixel head turns spread over a few display pixels (golden-ratio steps). (No sideways movement:
+        // its parallax would move the content itself.)
+        const float px = 1.0f / pxPerTan;
+        const float yaw = px * (3.0f * std::fmod(0.618034f * (f + 1), 1.0f) - 1.5f);
+        const float pitch = basePitch + px * (3.0f * std::fmod(0.754878f * (f + 1), 1.0f) - 1.5f);
+        const V3 head{};
+        const XrQuaternionf q = yawPitch(yaw, pitch);
+        rig.frame(yaw, pitch, head);
+        rig.readBack();
+        // The display: one bilinear sample per pixel (and 4x4 of them for the alias-free reference).
+        const int dw = n + 16, dh = m + 16;
+        std::vector<float> disp(static_cast<std::size_t>(dw) * dh * 3), ideal(disp.size());
+        parallel(dh, [&](int j) {
+            for (int i = 0; i < dw; ++i) {
+                const float tx = (i - dw * 0.5f) / pxPerTan, ty = (dh * 0.5f - j) / pxPerTan;
+                rig.look(q, head, {tx, ty, -1.0f}, &disp[(static_cast<std::size_t>(j) * dw + i) * 3]);
+                float s[3] = {0, 0, 0};
+                for (int k = 0; k < 16; ++k) {
+                    float t[3];
+                    rig.look(q, head, {tx + ((k % 4) - 1.5f) * 0.25f / pxPerTan, ty + ((k / 4) - 1.5f) * 0.25f / pxPerTan, -1.0f},
+                             t);
+                    for (int e = 0; e < 3; ++e) s[e] += t[e] / 16.0f;
+                }
+                std::memcpy(&ideal[(static_cast<std::size_t>(j) * dw + i) * 3], s, sizeof(s));
+            }
+        });
+        if (f == 0 && !outDir.empty()) {
+            if (FILE* fp = std::fopen((outDir + "/" + c.name + ".ppm").c_str(), "wb")) {
+                std::fprintf(fp, "P6\n%d %d\n255\n", dw, dh);
+                for (float v : disp) {
+                    const float l = std::clamp(v, 0.0f, 1.0f);
+                    std::fputc(static_cast<int>(255.0f * (l <= 0.0031308f ? 12.92f * l : 1.055f * std::pow(l, 1 / 2.4f) - 0.055f) + 0.5f), fp);
+                }
+                std::fclose(fp);
+            }
+        }
+        // Each surface point's brightness where it is on this frame's display.
+        auto at = [&](const std::vector<float>& img, float x, float y, float out[3]) {
+            const int x0 = static_cast<int>(std::lround(x)), y0 = static_cast<int>(std::lround(y));
+            float wx[7], wy[7], sw = 0.0f, sh = 0.0f;
+            for (int k = -3; k <= 3; ++k) {
+                sw += wx[k + 3] = std::exp(-0.5f * (x0 + k - x) * (x0 + k - x) / 0.81f);
+                sh += wy[k + 3] = std::exp(-0.5f * (y0 + k - y) * (y0 + k - y) / 0.81f);
+            }
+            out[0] = out[1] = out[2] = 0.0f;
+            for (int j = 0; j < 7; ++j) {
+                const int yy = std::clamp(y0 + j - 3, 0, dh - 1);
+                for (int i = 0; i < 7; ++i) {
+                    const float w = wx[i] * wy[j] / (sw * sh);
+                    const float* p = &img[(static_cast<std::size_t>(yy) * dw + std::clamp(x0 + i - 3, 0, dw - 1)) * 3];
+                    for (int k = 0; k < 3; ++k) out[k] += w * p[k];
+                }
+            }
+        };
+        parallel(m, [&](int j) {
+            for (int i = 0; i < n; ++i) {
+                const V3 base = rot(baseQ, {(i - n * 0.5f) / pxPerTan, (m * 0.5f - j) / pxPerTan, -1.0f});
+                const V3 d = unrot(q, base);
+                const float x = d.x / -d.z * pxPerTan + dw * 0.5f, y = dh * 0.5f - d.y / -d.z * pxPerTan;
+                float rgb[3];
+                at(disp, x, y, rgb);
+                const double b = brightness(rgb);
+                sum[j * n + i] += b;
+                sum2[j * n + i] += b * b;
+                at(ideal, x, y, rgb);
+                const double e = brightness(rgb);
+                isum[j * n + i] += e;
+                isum2[j * n + i] += e * e;
+            }
+        });
+    }
+    std::vector<double> sd(sum.size());
+    double contrast = 0;
+    for (std::size_t i = 0; i < sum.size(); ++i) {
+        const double mu = sum[i] / kFrames;
+        sd[i] = std::sqrt(std::max(0.0, sum2[i] / kFrames - mu * mu));
+        res.mean += sd[i];
+        res.bad += sd[i] > 8.0;
+        const double im = isum[i] / kFrames;
+        res.ideal += std::sqrt(std::max(0.0, isum2[i] / kFrames - im * im));
+        if ((i + 1) % n != 0) contrast += std::pow(sum[i + 1] / kFrames - mu, 2);
+    }
+    const double count = static_cast<double>(sum.size());
+    res.mean /= count;
+    res.ideal /= count;
+    res.bad = 100.0 * res.bad / count;
+    res.detail = std::sqrt(contrast / count);
+    std::nth_element(sd.begin(), sd.begin() + static_cast<long>(sd.size() * 99 / 100), sd.end());
+    res.p99 = sd[sd.size() * 99 / 100];
+    for (const auto& [h, ch] : g_chains) res.draws += ch.acquired;
+    res.draws -= drawsBefore;
+    return res;
+}
+
+int totalDraws() {
+    int n = 0;
+    for (const auto& [h, ch] : g_chains) n += ch.acquired;
+    return n;
+}
+
+void functionalChecks(Rig& rig) {
+    VulkanRenderer& r = rig.r;
+    r.setControlBar(false);
+    const Case c{"checks", 1, 1.0f, 3.0f, 0.0f, 0.0f};
+    setContent(r, 0, 1);
+    placeScreen(r, 0, c);
+    for (int i = 0; i < 4; ++i) rig.frame(0, 0);
+    check(rig.layers.size() == 1, "the maximized player is one composition layer (" + std::to_string(rig.layers.size()) + ")");
+    if (rig.layers.empty()) return;
+    const CompositionLayer cl = rig.layers[0];
+    check(std::fabs(cl.width - 3.2f) < 0.01f && std::fabs(cl.height - 1.8f) < 0.01f && !cl.cylinder,
+          "the layer is as large as the screen (3.2 x 1.8 m, flat)");
+    const float deg = 2.0f * std::atan(1.6f / 3.0f) * 180.0f / kPi;
+    std::printf("      image %dx%d for %.1f degrees across\n", cl.imageRect.extent.width, cl.imageRect.extent.height, deg);
+    check(cl.imageRect.extent.width / deg >= 25.0f, "at least 25 texels per degree");
+
+    int before = totalDraws();
+    for (int i = 0; i < 20; ++i) rig.frame(0.002f * i, 0.001f * i, {0.002f * i, 0.0f, 0.001f * i});
+    check(totalDraws() == before, "paused, the head moving 4 cm: the image is not drawn again (" +
+                                      std::to_string(totalDraws() - before) + ")");
+    before = totalDraws();
+    auto mv = musicView(1);
+    mv.elapsed += 1.0;
+    mv.nowTimes = "1:49 / 4:12";
+    r.setMusicView(0, mv);
+    rig.frame(0, 0);
+    rig.frame(0, 0);
+    check(totalDraws() == before + 1, "a second later: drawn once");
+    before = totalDraws();
+    mv.title = "Another Title";
+    r.setMusicView(0, mv);
+    rig.frame(0, 0);
+    mv.tab = 0;
+    r.setMusicView(0, mv);
+    rig.frame(0, 0);
+    mv.volume = 0.3f;
+    r.setMusicView(0, mv);
+    rig.frame(0, 0);
+    check(totalDraws() == before + 3, "title, tab, volume: drawn once each");
+
+    Case curved = c;
+    curved.curvature = 0.5f;
+    placeScreen(r, 0, curved);
+    for (int i = 0; i < 2; ++i) rig.frame(0, 0);
+    check(rig.layers.size() == 1 && rig.layers[0].cylinder, "a curved screen: a cylinder layer");
+
+    Case far = c;
+    far.dist = 9.0f;
+    placeScreen(r, 0, far);
+    for (int i = 0; i < 2; ++i) rig.frame(0, 0);
+    check(rig.layers.size() == 1 && rig.layers[0].imageRect.extent.width < cl.imageRect.extent.width / 2,
+          "farther away: a smaller image, so the compositor never minifies it");
+
+    placeScreen(r, 0, c, -3.3f);
+    r.setMultiScreen(true, 0);
+    for (int s = 1; s < 3; ++s) {
+        setContent(r, s, s == 1 ? 2 : 0);
+        placeScreen(r, s, c, s == 1 ? 0.0f : 3.3f);
+    }
+    for (int i = 0; i < 3; ++i) rig.frame(0, 0);
+    check(rig.layers.size() == 3, "three music screens: three layers (" + std::to_string(rig.layers.size()) + ")");
+    before = totalDraws();
+    for (int i = 0; i < 5; ++i) rig.frame(0.001f * i, 0);
+    check(totalDraws() == before, "three music screens at rest: nothing drawn");
+    for (int s = 1; s < 3; ++s) {
+        r.setScreenPlacement(s, {});
+        r.setMusicView(s, {});
+        r.clearVideo(s);
+    }
+    r.setMultiScreen(false, 0);
+
+    // Music off: the same slot is a plain video layer again; and back.
+    placeScreen(r, 0, c);
+    r.setMusicView(0, {});
+    for (int i = 0; i < 2; ++i) rig.frame(0, 0);
+    check(rig.layers.size() == 1 && rig.layers[0].imageRect.extent.width == 1280, "music closed: the slot shows its video frame");
+    setContent(r, 0, 1);
+    g_refuseChains = true;
+    Case near = c;
+    near.dist = 2.0f;  // (needs a larger image than the swapchain the video had)
+    placeScreen(r, 0, near);
+    for (int i = 0; i < 3; ++i) rig.frame(0, 0);
+    rig.readBack();
+    float mid[3] = {0, 0, 0}, sumLuma = 0;
+    for (int i = -40; i <= 40; ++i) {
+        rig.look(yawPitch(0, 0), {}, {i * 0.004f, 0.02f, -1.0f}, mid);
+        sumLuma += mid[0] + mid[1] + mid[2];
+    }
+    std::printf("      (no swapchain: %zu layers, the scene's brightness %.2f)\n", rig.layers.size(), sumLuma);
+    check(rig.layers.empty() && sumLuma > 0.1f, "no swapchain: the player is drawn in the scene");
+    // (A failed layer is tried again once the music view was closed.)
+    g_refuseChains = false;
+    r.setMusicView(0, {});
+    for (int i = 0; i < 2; ++i) rig.frame(0, 0);
+    r.setMusicView(0, musicView(1));
+    for (int i = 0; i < 2; ++i) rig.frame(0, 0);
+    check(rig.layers.size() == 1, "swapchains back: the player is a layer again");
+}
+
+// ---- The performance overlay ----
+void statsOverlay(Rig& rig, const std::string& dir) {
+    VulkanRenderer& r = rig.r;
+    r.setControlBar(false);
+    // Eyes 64 mm apart and turned outward by 4 degrees: each eye must still find the text at its own place.
+    g_eyeInHead[0] = {yawPitch(0.07f, 0.01f), {-0.032f, 0.0f, 0.0f}};
+    g_eyeInHead[1] = {yawPitch(-0.07f, 0.01f), {0.032f, 0.0f, 0.0f}};
+    std::vector<std::string> lines = {"FPS 72.0   (13.9 ms)", "Eye 2160x2160 (native)", "CPU 31 %   GPU 545 / 800 MHz",
+                                      "Power 10.88 W  (CPU 0.90  GPU 1.90  other 8.09)",
+                                      "GPU eye 1.10  mdl 0.33  ui 0.83  vid 1.72 = 3.98 ms", "RAM 5210 / 15600 MB"};
+    const int w = 900, h = 560;  // the part of the view the text is in, at the eye buffer's density
+    const float px = 2.0f * std::tan(kEyeHalfFovDeg * kPi / 180.0f) / kEyePx;
+    const auto dirAt = [&](int i, int j) { return V3{(i - 300 + 0.5f) * px, (260 - j + 0.5f) * px, -1.0f}; };
+    const auto isStats = [](const CompositionLayer& cl) { return cl.headLocked; };
+    const auto shot = [&](int e, const Image* img, const std::function<bool(const CompositionLayer&)>& pick) {
+        std::vector<float> out(static_cast<std::size_t>(w) * h * 3);
+        parallel(h, [&](int j) {
+            for (int i = 0; i < w; ++i) {
+                float c[3];
+                rig.eyeLook(e, img, dirAt(i, j), pick, c);
+                for (int k = 0; k < 3; ++k) out[(static_cast<std::size_t>(j) * w + i) * 3 + k] = c[k];
+            }
+        });
+        return out;
+    };
+    // How much green text a view holds and its outline (pixels).
+    struct Ink {
+        double sum = 0;
+        int l = 9999, r = -1, t = 9999, b = -1;
+    };
+    const auto ink = [&](const std::vector<float>& a) {
+        Ink k;
+        for (int j = 0; j < h; ++j) {
+            for (int i = 0; i < w; ++i) {
+                const float* c = &a[(static_cast<std::size_t>(j) * w + i) * 3];
+                const float g2 = c[1] - 0.5f * (c[0] + c[2]);  // (the scene behind is grey)
+                if (g2 < 0.08f) continue;
+                k.sum += g2;
+                k.l = std::min(k.l, i), k.r = std::max(k.r, i), k.t = std::min(k.t, j), k.b = std::max(k.b, j);
+            }
+        }
+        return k;
+    };
+    // How far `b` is shifted against `a` (pixels; least squares over the brightness slopes, both a little blurred).
+    const auto shift = [&](const std::vector<float>& a, const std::vector<float>& b, double& dx, double& dy) {
+        const auto blur = [&](const std::vector<float>& s) {
+            std::vector<double> o(static_cast<std::size_t>(w) * h);
+            for (int j = 2; j < h - 2; ++j) {
+                for (int i = 2; i < w - 2; ++i) {
+                    double v = 0;
+                    for (int y = -2; y <= 2; ++y) for (int x = -2; x <= 2; ++x) v += s[(static_cast<std::size_t>(j + y) * w + i + x) * 3 + 1];
+                    o[static_cast<std::size_t>(j) * w + i] = v / 25;
+                }
+            }
+            return o;
+        };
+        const auto p = blur(a), q = blur(b);
+        double xx = 0, xy = 0, yy = 0, xt = 0, yt = 0;
+        for (int j = 3; j < h - 3; ++j) {
+            for (int i = 3; i < w - 3; ++i) {
+                const std::size_t k = static_cast<std::size_t>(j) * w + i;
+                const double gx = 0.5 * (p[k + 1] - p[k - 1]), gy = 0.5 * (p[k + w] - p[k - w]), t = p[k] - q[k];
+                xx += gx * gx, xy += gx * gy, yy += gy * gy, xt += gx * t, yt += gy * t;
+            }
+        }
+        const double det = xx * yy - xy * xy;
+        dx = det > 0 ? (yy * xt - xy * yt) / det : 99;
+        dy = det > 0 ? (xx * yt - xy * xt) / det : 99;
+    };
+    const auto save = [&](const std::string& name, std::vector<float> a) {
+        for (float& v : a) v = 255.0f * std::pow(std::clamp(v, 0.0f, 1.0f), 1.0f / 2.2f);
+        writePicture(dir + "/" + name + ".ppm", a, w, h);
+    };
+    const auto eyeImg = [&](int e) {
+        r.waitIdle();
+        return readImage(*chainOf(rig.eyes[e].handle), 0);
+    };
+    const auto statsCount = [&] {
+        return static_cast<int>(std::count_if(rig.layers.begin(), rig.layers.end(), isStats));
+    };
+
+    // Where the eye buffers show it: no screen open.
+    const std::size_t chainsOff = g_chains.size();
+    r.setStats(true, lines);
+    for (int i = 0; i < 3; ++i) rig.frame(0.2f, 0.1f);
+    check(rig.layers.empty() && g_chains.size() == chainsOff, "no screen: the text stays in the eye buffers, nothing is made");
+    Ink ref[2];
+    std::vector<float> refImg[2];
+    for (int e = 0; e < 2; ++e) {
+        const Image img = eyeImg(e);
+        refImg[e] = shot(e, &img, isStats);
+        ref[e] = ink(refImg[e]);
+    }
+    save("stats_reference_left", refImg[0]);
+    r.setStats(false, {});
+
+    // Three bright screens over the whole view, the third in front of the text.
+    const auto screens = [&](int n) {
+        std::vector<uint8_t> y(640 * 360), uv(640 * 180, 128);
+        for (int i = 0; i < 640 * 360; ++i) y[i] = static_cast<uint8_t>(((i % 640) / 40 + i / 640 / 40) % 2 ? 150 : 110);
+        const Case at[3] = {{"", 0, 2.0f, 3.0f, 0, 0}, {"", 0, 1.0f, 2.6f, 0, 0}, {"", 0, 0.8f, 2.0f, 0, 0}};
+        r.setMultiScreen(n > 1, 0);
+        for (int s = 0; s < 3; ++s) {
+            if (s < n) {
+                r.updateVideoTexture(640, 360, y.data(), uv.data(), 1, false, s);
+                placeScreen(r, s, at[s], s == 1 ? 1.0f : -0.3f);
+            } else {
+                r.setScreenPlacement(s, {});
+                r.clearVideo(s);
+            }
+        }
+    };
+    screens(3);
+    for (int i = 0; i < 3; ++i) rig.frame(0.0f, 0.0f);
+    const std::size_t plain = rig.layers.size();
+    const std::size_t chainsScreens = g_chains.size();
+    check(plain == 3 && statsCount() == 0, "overlay off, three screens: three layers");
+    int before = totalDraws();
+    for (int i = 0; i < 10; ++i) rig.frame(0.001f * i, 0.0f);
+    check(totalDraws() == before && g_chains.size() == chainsScreens, "overlay off: no image, nothing drawn");
+
+    r.setStats(true, lines);
+    rig.frame(0.0f, 0.0f);
+    check(rig.layers.size() == plain + 2 && g_chains.size() == chainsScreens + 1, "overlay on: two more layers at once, one image");
+    if (statsCount() != 2) return;
+    rig.readBack();
+    const CompositionLayer &la = rig.layers[plain], &lb = rig.layers[plain + 1];
+    check(la.headLocked && lb.headLocked && la.eye == XR_EYE_VISIBILITY_LEFT && lb.eye == XR_EYE_VISIBILITY_RIGHT &&
+              la.swapchain == lb.swapchain,
+          "the topmost layers, head-locked, one per eye, the same image");
+    std::printf("      image %dx%d texels shown\n", la.imageRect.extent.width, la.imageRect.extent.height);
+    for (int e = 0; e < 2; ++e) {
+        const char* const name = e == 0 ? "left" : "right";
+        const Image img = eyeImg(e);
+        check(ink(shot(e, &img, isStats)).sum > 0 && ink(shot(e, &img, [](const CompositionLayer&) { return false; })).sum == 0,
+              std::string(name) + " eye: the text is no longer in the eye buffer");
+        const auto layer = shot(e, nullptr, isStats);
+        const Ink k = ink(layer);
+        double dx = 0, dy = 0;
+        shift(refImg[e], layer, dx, dy);
+        std::printf("      %s eye: moved by %.3f, %.3f pixels; outline %d..%d x %d..%d (%d..%d x %d..%d), ink %.0f (%.0f)\n",
+                    name, dx, dy, k.l, k.r, k.t, k.b, ref[e].l, ref[e].r, ref[e].t, ref[e].b, k.sum, ref[e].sum);
+        check(ref[e].sum > 0 && std::fabs(dx) < 0.1 && std::fabs(dy) < 0.1 && std::abs(k.l - ref[e].l) <= 1 &&
+                  std::abs(k.r - ref[e].r) <= 1 && std::abs(k.t - ref[e].t) <= 1 && std::abs(k.b - ref[e].b) <= 1,
+              std::string(name) + " eye: in the same place and size as in the eye buffer");
+        const Ink all = ink(shot(e, &img, [](const CompositionLayer&) { return true; }));
+        check(all.sum > 0.75 * k.sum && std::abs(all.l - k.l) <= 2 && std::abs(all.r - k.r) <= 2, std::string(name) + " eye: readable over the screens");
+        save(std::string("stats_three_screens_") + name, shot(e, &img, [](const CompositionLayer&) { return true; }));
+        // Nearer than every other layer along the text (SteamVR's depth test between layers).
+        const float d = std::fabs(dot3(V3{(e ? lb : la).pose.position.x, (e ? lb : la).pose.position.y, (e ? lb : la).pose.position.z} -
+                                           V3{rig.views[e].pose.position.x, rig.views[e].pose.position.y, rig.views[e].pose.position.z},
+                                       rot(rig.views[e].pose.orientation, {0, 0, -1})));
+        check(d < 0.2f && d > 0.1f, std::string(name) + " eye: nearer than any other layer can be (0.2 m)");
+    }
+
+    before = totalDraws();
+    for (int i = 0; i < 20; ++i) rig.frame(0.02f * i, 0.01f * i, {0.01f * i, 0.0f, 0.0f});
+    check(totalDraws() == before && statsCount() == 2, "the same text while the head moves: not drawn again");
+    lines[0] = "FPS 71.6   (14.0 ms)";
+    r.setStats(true, lines);
+    for (int i = 0; i < 5; ++i) rig.frame(0.0f, 0.0f);
+    check(totalDraws() == before + 1, "a new text: drawn once");
+
+    // The fallbacks: the text is in the eye buffers, no layer of it.
+    const auto inEye = [&] {
+        for (int i = 0; i < 2; ++i) rig.frame(0.0f, 0.0f);
+        const Image img = eyeImg(0);
+        return statsCount() == 0 && ink(shot(0, &img, isStats)).sum > 0.5 * ref[0].sum;
+    };
+    g_maxLayers = 5;  // the eye buffers, three screens: one left
+    check(inEye(), "one layer free: drawn as before");
+    rig.readBack();
+    {
+        const Image img = eyeImg(0);
+        save("stats_no_layer_left", shot(0, &img, [](const CompositionLayer&) { return true; }));
+    }
+    g_maxLayers = 6;
+    rig.frame(0.0f, 0.0f);
+    check(statsCount() == 2 && rig.layers.size() + 1 == 6, "two layers free: on top, the limit just reached");
+    g_maxLayers = 16;
+    g_viewSpace = false;
+    check(inEye(), "no head space: drawn as before");
+    g_viewSpace = true;
+    MusicAppTest::hub(r, true);
+    before = totalDraws();
+    check(inEye(), "the hub open: under it, as before");
+    MusicAppTest::hub(r, false);
+    for (int i = 0; i < 40; ++i) {
+        rig.frame(0.0f, 0.0f);
+        std::this_thread::sleep_for(std::chrono::milliseconds(12));
+    }
+    check(statsCount() == 2, "the hub closed: over the screens again");
+    screens(0);
+    check(inEye(), "the screens closed: back in the eye buffers");
+    screens(3);
+    for (int i = 0; i < 3; ++i) rig.frame(0.0f, 0.0f);
+    check(statsCount() == 2, "screens again: over them");
+    r.setStats(false, {});
+    rig.frame(0.0f, 0.0f);
+    check(rig.layers.size() == plain && g_chains.size() == chainsScreens, "switched off: the image is released");
+    g_refuseChains = true;
+    r.setStats(true, lines);
+    check(inEye(), "no swapchain: drawn as before");
+    g_refuseChains = false;
+    r.setStats(false, {});
+    rig.frame(0.0f, 0.0f);
+
+    // Everything at once: three 3D slideshows with their progress bars, the dock, the pinned music panel, a hand
+    // with its laser on a screen.
+    screens(0);
+    r.setMultiScreen(true, 0);
+    const Still s = makeStill(640, 360, 0);
+    const Case at[3] = {{"", 0, 0.6f, 3.0f, 0, 0}, {"", 0, 0.6f, 3.0f, 0, 0}, {"", 0, 0.6f, 3.0f, 0, 0}};
+    const auto slideshow = [&](int n3d, int bars) {
+        for (int k = 0; k < 3; ++k) {
+            r.setPictureSlot(k, true);
+            r.updateWebFrame(k, s.rgba.data(), s.w, s.h);
+            r.setPictureDepthConfig(k, k < n3d, Depth3DParams{});
+            r.setScreenProgress(k, k < bars ? 0.4f : -1.0f);
+            placeScreen(r, k, at[k], (k - 1) * 2.0f);
+        }
+    };
+    slideshow(3, 3);
+    VulkanRenderer::MiniPlayer mini;
+    mini.active = true;
+    mini.title = "Sample Title Number Five";
+    r.setMiniPlayer(mini);
+    r.setMusicView(VulkanRenderer::kMusicPanelViewSlot, musicView(1));
+    VulkanRenderer::MusicPanel p;
+    p.visible = p.open = p.pinned = true;
+    p.tab = 1;
+    r.setMusicPanel(p);
+    r.setControlBar(true);
+    r.setDrawModels(true);
+    VulkanRenderer::ControllerVis hand, off;
+    hand.active = true;
+    hand.position[0] = 0.1f, hand.position[1] = -0.1f, hand.position[2] = -0.4f;
+    const auto settle = [&] {
+        for (int i = 0; i < 40; ++i) {
+            r.setControllers(off, hand);
+            rig.frame(0.0f, 0.0f);
+            std::this_thread::sleep_for(std::chrono::milliseconds(12));
+        }
+    };
+    settle();
+    const int most = static_cast<int>(rig.layers.size()) + 1;
+    r.setStats(true, lines);
+    settle();
+    const int counted = MusicAppTest::layersCounted(r);
+    std::printf("      everything at once without the overlay: %d layers (counted as %d) of %u\n", most, counted, g_maxLayers);
+    check(most <= counted && most <= static_cast<int>(g_maxLayers), "the count is never too low");
+    std::printf("      ... with it: %zu layers\n", rig.layers.size() + 1);
+    check(statsCount() == 0 && static_cast<int>(rig.layers.size()) + 1 == most, "no layer free there: the text stays under the screens");
+    slideshow(3, 0);  // three 3D screens (videos or pictures) without bars
+    settle();
+    std::printf("      three 3D screens, dock, music panel, hand, laser, cursor and overlay: %zu layers\n", rig.layers.size() + 1);
+    check(statsCount() == 2 && rig.layers.size() + 1 <= g_maxLayers, "three 3D screens and everything else: the overlay still fits");
+    r.setStats(false, {});
+}
+
+// The dock layer's own image (its texels: what the compositor gets), sampled in panel metres.
+struct DockShot {
+    std::shared_ptr<Image> img;
+    CompositionLayer cl{};
+    float cx = 0.0f, cy = 0.0f;  // the layer's centre in panel metres
+    void at(float x, float y, float out[4]) const {
+        img->sample(cl.imageRect.offset.x + (0.5f + (x - cx) / cl.width) * cl.imageRect.extent.width,
+                    cl.imageRect.offset.y + (0.5f - (y - cy) / cl.height) * cl.imageRect.extent.height, out);
+    }
+};
+
+void dockPictures(Rig& rig, const std::string& dir) {
+    namespace dl = dock;
+    VulkanRenderer& r = rig.r;
+    r.setMusicView(0, {});
+    r.setPanelCurve(0.0f);
+    r.setControlBar(true);
+    struct State {
+        const char* name;
+        bool open, transport, row;
+        int hover;
+        float textScale;
+    };
+    const State states[] = {{"closed", false, true, false, -1, 1.2f},
+                            {"closed_hover", false, true, false, dl::kStripArrow, 1.2f},
+                            {"open", true, true, false, -1, 1.2f},
+                            {"open_hover", true, true, false, dl::kStripArrow, 1.2f},
+                            {"music_only_closed", false, false, false, -1, 1.2f},
+                            {"music_only_open_big_text", true, false, false, dl::kStripArrow, 1.75f},
+                            {"row_open", true, true, true, -1, 1.2f},
+                            {"row_closed_hover", false, true, true, dl::kStripArrow, 1.2f}};
+    std::map<std::string, DockShot> shots;
+    for (const State& s : states) {
+        MusicAppTest::textScale(r, s.textScale);
+        VulkanRenderer::MiniPlayer mini;
+        mini.active = true;
+        mini.title = "Sample Title Number Five";
+        mini.artist = "Example Artist";
+        mini.elapsed = 108.0;
+        mini.duration = 252.0;
+        mini.showTransport = s.transport;
+        mini.panelOpen = s.open;
+        r.setMiniPlayer(mini);
+        r.setMusicView(VulkanRenderer::kMusicPanelViewSlot, musicView(1));
+        VulkanRenderer::MusicPanel p;
+        p.visible = true;
+        p.open = s.open;
+        p.tab = 1;
+        p.elapsed = 108.0;
+        p.duration = 252.0;
+        p.volume = 0.7f;
+        r.setMusicPanel(p);
+        MusicAppTest::screenRow(r, s.row);
+        MusicAppTest::hover(r, s.hover);
+        for (int i = 0; i < 60; ++i) {
+            rig.frame(0.3f, -0.45f);
+            std::this_thread::sleep_for(std::chrono::milliseconds(12));
+        }
+        check(std::fabs(MusicAppTest::drawer(r) - (s.open ? 1.0f : 0.0f)) < 1e-3f, std::string(s.name) + ": the drawer is where it belongs");
+        rig.readBack();
+        // The whole view (dock and panel), 74 degrees across.
+        const int w = 1600, h = 760;
+        const float span = std::tan(37.0f * kPi / 180.0f);
+        std::vector<uint8_t> px(static_cast<std::size_t>(w) * h * 3);
+        const XrQuaternionf q = yawPitch(-0.24f, -0.50f);
+        parallel(h, [&](int j) {
+            for (int i = 0; i < w; ++i) {
+                const float k = 2.0f * span / w;
+                float c[3];
+                rig.look(q, {}, {(i - w * 0.5f) * k, (h * 0.5f - j) * k, -1.0f}, c);
+                for (int e = 0; e < 3; ++e) {
+                    const float l = std::clamp(c[e], 0.0f, 1.0f);
+                    px[(static_cast<std::size_t>(j) * w + i) * 3 + e] = static_cast<uint8_t>(
+                        255.0f * (l <= 0.0031308f ? 12.92f * l : 1.055f * std::pow(l, 1 / 2.4f) - 0.055f) + 0.5f);
+                }
+            }
+        });
+        if (FILE* fp = std::fopen((dir + "/dock_" + s.name + ".ppm").c_str(), "wb")) {
+            std::fprintf(fp, "P6\n%d %d\n255\n", w, h);
+            std::fwrite(px.data(), 1, px.size(), fp);
+            std::fclose(fp);
+        }
+        // The dock's layer: the widest one.
+        const CompositionLayer* best = nullptr;
+        for (const CompositionLayer& cl : rig.layers) {
+            if (cl.width > 1.6f && cl.width < 1.8f && (!best || cl.width > best->width)) best = &cl;
+        }
+        if (!best) {
+            check(false, std::string(s.name) + ": the dock has its layer");
+            continue;
+        }
+        const auto it = rig.cache.find(reinterpret_cast<uint64_t>(best->swapchain));
+        DockShot d;
+        d.img = it->second.second;
+        d.cl = *best;
+        // (The window ends 3 cm under the dock's outline.)
+        d.cy = dl::dockOutlineBottom(s.row, true) - 0.03f + 0.5f * best->height;
+        shots[s.name] = d;
+    }
+    // The hub over the popped-out panel, then closed: the drawer waits for the hub's closing animation and slides
+    // out beside the dock at full strength.
+    {
+        VulkanRenderer::MusicPanel p;
+        p.visible = p.open = true;
+        r.setMusicPanel(p);
+        MusicAppTest::hover(r, -1);
+        MusicAppTest::hub(r, true);
+        for (int i = 0; i < 25; ++i) {
+            rig.frame(0.3f, -0.45f);
+            std::this_thread::sleep_for(std::chrono::milliseconds(12));
+        }
+        check(MusicAppTest::drawer(r) == 0.0f, "the hub open: the panel is away");
+        MusicAppTest::hub(r, false);
+        int ghost = 0, slide = 0;
+        bool waits = true, solid = true;
+        for (int i = 0; i < 80 && MusicAppTest::drawer(r) < 1.0f; ++i) {
+            rig.frame(0.3f, -0.45f);
+            const float e = MusicAppTest::drawer(r);
+            if (MusicAppTest::hubClosing(r)) {
+                ++ghost;
+                waits = waits && e == 0.0f;
+            } else if (e > 0.0f) {
+                ++slide;
+                solid = solid && MusicAppTest::alpha(r) == 1.0f;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(12));
+        }
+        std::printf("      (%d frames of the hub closing, %d of the drawer)\n", ghost, slide);
+        check(ghost > 2 && waits, "the hub closing: the panel waits, pushed in");
+        check(slide > 4 && solid && MusicAppTest::drawer(r) == 1.0f, "then it slides out beside the dock (no fade)");
+    }
+    // Where the image changes between the button at rest and lit (closed -> open): inside the drawn pill, inside
+    // its target, nowhere else on the strip.
+    auto changed = [&](const char* a, const char* b, float x, float y) {
+        float ca[4], cb[4];
+        shots[a].at(x, y, ca);
+        shots[b].at(x, y, cb);
+        float d = 0.0f;
+        for (int k = 0; k < 4; ++k) d = std::max(d, std::fabs(ca[k] - cb[k]));
+        return d > 0.004f;
+    };
+    if (shots.count("closed") && shots.count("open")) {
+        const float cy = dl::musicStripCentreY(false);
+        float x0 = 9, x1 = -9, y0 = 9, y1 = -9;
+        for (float y = cy - 0.049f; y <= cy + 0.049f; y += 0.001f) {
+            for (float x = -0.79f; x <= 0.795f; x += 0.001f) {
+                if (!changed("closed", "open", x, y)) continue;
+                x0 = std::min(x0, x), x1 = std::max(x1, x), y0 = std::min(y0, y), y1 = std::max(y1, y);
+            }
+        }
+        std::printf("      the button's pixels: x %.3f .. %.3f, y %+.3f .. %+.3f from the strip's centre\n", x0, x1, y0 - cy, y1 - cy);
+        const float l = dl::kMusicStripPanelBtnX - dl::kMusicStripPanelBtnHw, rr = dl::kMusicStripPanelBtnX + dl::kMusicStripPanelBtnHw;
+        check(std::fabs(x0 - l) < 0.003f && std::fabs(x1 - rr) < 0.003f && std::fabs(y0 - (cy - dl::kMusicStripPanelBtnHh)) < 0.003f &&
+                  std::fabs(y1 - (cy + dl::kMusicStripPanelBtnHh)) < 0.003f,
+              "the drawn pill is where the layout (and its target) says");
+    }
+}
+}  // namespace
+
+int main(int argc, char** argv) {
+    std::string outDir, dockDir, pictureDir, statsDir;
+    Still given;
+    bool checks = false, inScene = false;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--out") == 0 && i + 1 < argc) outDir = argv[++i];
+        else if (std::strcmp(argv[i], "--dock") == 0 && i + 1 < argc) dockDir = argv[++i];
+        else if (std::strcmp(argv[i], "--stats") == 0 && i + 1 < argc) statsDir = argv[++i];
+        else if (std::strcmp(argv[i], "--pictures") == 0 && i + 1 < argc) {
+            pictureDir = argv[++i];
+            if (i + 4 < argc) {
+                FILE* fp = std::fopen(argv[i + 1], "rb");
+                std::vector<uint8_t> rgb;
+                if (fp && std::fscanf(fp, "P6 %d %d 255", &given.w, &given.h) == 2 && std::fgetc(fp) != EOF) {
+                    rgb.resize(static_cast<std::size_t>(given.w) * given.h * 3);
+                    if (std::fread(rgb.data(), 1, rgb.size(), fp) != rgb.size()) given.w = 0;
+                }
+                if (fp) std::fclose(fp);
+                given.rgba.assign(rgb.size() / 3 * 4, 255);
+                for (std::size_t k = 0; k < rgb.size() / 3; ++k) std::copy_n(&rgb[k * 3], 3, &given.rgba[k * 4]);
+                given.dw = std::atoi(argv[i + 3]), given.dh = std::atoi(argv[i + 4]);
+                given.depth.resize(static_cast<std::size_t>(given.dw) * given.dh);
+                if (FILE* dp = std::fopen(argv[i + 2], "rb")) {
+                    if (std::fread(given.depth.data(), 2, given.depth.size(), dp) != given.depth.size()) given.w = 0;
+                    std::fclose(dp);
+                } else given.w = 0;
+                i += 4;
+            }
+        }
+        else if (std::strcmp(argv[i], "--check") == 0) checks = true;
+        else if (std::strcmp(argv[i], "--in-scene") == 0) inScene = true;
+    }
+    static Rig rig;
+    if (!rig.init()) {
+        std::printf("SKIP  no usable Vulkan device\n");
+        return 77;
+    }
+    VkPhysicalDeviceProperties props{};
+    vkGetPhysicalDeviceProperties(g.phys, &props);
+    std::printf("device: %s\n", props.deviceName);
+    VulkanRenderer& r = rig.r;
+    const float origin[3] = {0, 0, 0}, ahead[3] = {0, 0, -1};
+    r.recenterScreen(origin, ahead);
+    r.setAmbilightIntensity(0.0f);
+    r.setDrawModels(false);
+    if (inScene) r.setUiLayerEnabled(false);
+
+    if (!pictureDir.empty()) {
+        pictures3d(rig, pictureDir, given.w > 0 ? &given : nullptr);
+        std::printf("%d checks, %d failed\n", g_checks, g_failures);
+        std::fflush(stdout);
+        rig.r.waitIdle();
+        std::_Exit(g_failures ? 1 : 0);
+    }
+    if (!statsDir.empty()) {
+        statsOverlay(rig, statsDir);
+        std::printf("%d checks, %d failed\n", g_checks, g_failures);
+        std::fflush(stdout);
+        rig.r.waitIdle();
+        std::_Exit(g_failures ? 1 : 0);
+    }
+    if (!dockDir.empty()) {
+        dockPictures(rig, dockDir);
+        std::printf("%d checks, %d failed\n", g_checks, g_failures);
+        std::fflush(stdout);
+        rig.r.waitIdle();
+        std::_Exit(g_failures ? 1 : 0);
+    }
+    if (checks) functionalChecks(rig);
+    const Case cases[] = {
+        {"queue_3.2m_at_2m", 1, 1.0f, 2.0f, 0.0f, 0.0f},      {"queue_3.2m_at_3m", 1, 1.0f, 3.0f, 0.0f, 0.0f},
+        {"queue_3.2m_at_5m", 1, 1.0f, 5.0f, 0.0f, 0.0f},      {"queue_1.9m_at_3m", 1, 0.6f, 3.0f, 0.0f, 0.0f},
+        {"queue_1.9m_at_5m", 1, 0.6f, 5.0f, 0.0f, 0.0f},      {"queue_3.2m_at_3m_turned", 1, 1.0f, 3.0f, 0.6f, 0.0f},
+        {"queue_3.2m_at_3m_curved", 1, 1.0f, 3.0f, 0.0f, 0.5f}, {"now_3.2m_at_3m", 0, 1.0f, 3.0f, 0.0f, 0.0f},
+        {"now_1.9m_at_5m", 0, 0.6f, 5.0f, 0.0f, 0.0f},        {"lyrics_3.2m_at_3m", 2, 1.0f, 3.0f, 0.0f, 0.0f},
+        {"queue_3.2m_at_4m_tilted", 1, 1.0f, 4.0f, 0.35f, 0.5f, false, 0.2f},
+        {"dock", 1, 1.0f, 3.0f, 0.0f, 0.0f, true},
+    };
+    std::printf("%-26s %9s %7s %8s %9s %8s %6s\n", "case", "shimmer", "p99", ">8 (%)", "ideal", "detail", "draws");
+    for (const Case& c : cases) {
+        const Result m = measure(rig, c, outDir);
+        std::printf("%-26s %9.2f %7.1f %8.2f %9.2f %8.2f %6d\n", c.name, m.mean, m.p99, m.bad, m.ideal, m.detail, m.draws);
+        std::fflush(stdout);
+        if (checks && !c.dock) check(m.draws == 0, std::string(c.name) + ": no image drawn while only the head moves");
+    }
+    // GPU time per frame (both eyes, the layers), the player at rest and with a new image every frame.
+    r.setControlBar(false);
+    setContent(r, 0, 1);
+    placeScreen(r, 0, cases[1]);
+    for (int i = 0; i < 40; ++i) {
+        rig.frame(0, 0);
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    for (int moving = 0; moving < 2; ++moving) {
+        (void)r.takeGpuTimes();
+        auto mv = musicView(1);
+        for (int i = 0; i < 90; ++i) {
+            if (moving) mv.nowTimes = "1:" + std::to_string(10 + i % 50) + " / 4:12";
+            r.setMusicView(0, mv);
+            rig.frame(0, 0);
+        }
+        const auto t = r.takeGpuTimes();
+        std::printf("GPU ms per frame, %s: eyes %.2f, UI layers %.2f, screen copies %.2f, total %.2f\n",
+                    moving ? "a new image every frame" : "at rest", t.eye, t.ui, t.video, t.total);
+    }
+    if (checks) std::printf("%d checks, %d failed\n", g_checks, g_failures);
+    std::fflush(stdout);
+    rig.r.waitIdle();
+    std::_Exit(g_failures ? 1 : 0);  // (no teardown: the stand-in's swapchains have no runtime behind them)
+}

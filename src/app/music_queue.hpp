@@ -277,7 +277,7 @@ enum class MusicUiState { None, Strip, Panel, Screen };
 enum class MusicUiEvent {
     OpenMusic,       // a music file / folder / playlist opened (not private)
     OpenVaultMusic,  // vault music: always on a screen
-    ArrowTab,        // the strip's arrow tab (or its cover / title)
+    ArrowTab,        // the strip's panel button (or its cover / title)
     Maximize,        // the panel's / dock's Maximize: onto a screen
     Minimize,        // the music screen's Minimize
     Close,           // Stop / Close: the music ends
@@ -322,7 +322,7 @@ inline MusicUiTransition planMusicUiTransition(MusicUiState state, MusicUiEvent 
             break;
         case E::Close: t.state = S::None; break;
         case E::HubOpened: shown = false; break;
-        case E::HubClosed:
+        case E::HubClosed: t.animate = state == S::Panel; break;  // (it slides out again beside the dock)
         case E::DockShown:
         case E::VideoStarted:
         case E::VideoStopped: break;
@@ -352,14 +352,6 @@ inline MusicOpenRoute musicOpenRoute(bool audioFile, bool playlistFile, bool pri
     }
     r.kind = audioFile ? MusicOpenRoute::Kind::Panel : MusicOpenRoute::Kind::PanelPlaylist;
     return r;
-}
-
-// The side panel's saved tab (settings.conf music_panel_tab = now | queue | lyrics).
-inline const char* musicPanelTabKey(int tab) {
-    return tab == 1 ? "queue" : tab == 2 ? "lyrics" : "now";
-}
-inline int musicPanelTabFromKey(const std::string& key) {
-    return key == "queue" ? 1 : key == "lyrics" ? 2 : 0;
 }
 
 // Previous-track rule shared by dock |< and bumper tap: back within the first 3 s goes to the
@@ -494,6 +486,10 @@ constexpr int kLyricsToolsNudge = 4;   // the nudge controls (synced lyrics)
 constexpr int kLyricsToolsWrong = 8;   // Try another / Remove (lyrics from LRCLIB)
 // The side panel's tabs and controls; a maximized screen's Now Playing view uses the same transport / timeline ids.
 enum class MusicPanelTab { Now = 0, Queue = 1, Lyrics = 2 };
+// Music the user opens starts on this tab, in the panel and on a screen (owner 2026-12-22: the lyrics left open
+// for the last music were the first thing seen again). The tab then stays for that music: track changes,
+// Minimize / Maximize and pushing the panel in and out keep it. Not saved.
+constexpr int kMusicOpenTab = static_cast<int>(MusicPanelTab::Queue);
 
 constexpr int kMusicHitPanelTabNow = 100010;
 constexpr int kMusicHitPanelTabQueue = kMusicHitTabQueue;    // (the screen's own tab ids)
@@ -1876,6 +1872,24 @@ inline MusicViewLayout computeMusicViewLayout(float uiTextScale) {
 // The tab a music screen shows: the chosen one, or Now Playing while the screen is too small / far (Tiny).
 inline MusicPanelTab musicScreenShownTab(const MusicViewLayout& ml, MusicPanelTab tab) {
     return ml.cls == MusicScreenClass::Tiny ? MusicPanelTab::Now : tab;
+}
+
+// The small covers a maximized music screen draws on the tab it shows: the queue rows in view on Queue, the
+// Up next card's on Now Playing, none on Lyrics.
+struct MusicScreenRowCovers {
+    std::vector<int> rows;  // queue rows
+    bool upNext = false;
+};
+inline MusicScreenRowCovers musicScreenRowCovers(const MusicViewLayout& ml, MusicPanelTab tab, const MusicQueueState& s,
+                                                 bool hasUpNext) {
+    MusicScreenRowCovers out;
+    const MusicPanelTab shown = musicScreenShownTab(ml, tab);
+    if (shown == MusicPanelTab::Now) out.upNext = hasUpNext && ml.scr.npUpNext;
+    if (shown != MusicPanelTab::Queue) return out;
+    for (const MusicQueuePlaced& p : placeMusicQueue(ml.scr.queue, s)) {
+        if (musicQueueItemIsRow(p.kind)) out.rows.push_back(p.index);
+    }
+    return out;
 }
 
 // What the laser at (mx, my) (model units) is on on a maximized music screen showing `tab`: the header's tabs

@@ -49,6 +49,7 @@ tar xf "$tarball"
 cd "ffmpeg-${version}"
 patch -p1 < "$here/dmabuf-8.0.patch"   # V4L2 dmabuf (AV_PIX_FMT_DRM_PRIME) export
 patch -p1 < "$here/av1-8.0.patch"      # av1_v4l2m2m (stateful AV1 on Iris)
+patch -p1 < "$here/wait-8.0.patch"     # no unlimited wait for the driver (max_wait)
 
 cd "$work"
 rm -rf build prefix && mkdir build && cd build

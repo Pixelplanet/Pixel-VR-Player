@@ -35,6 +35,7 @@ struct ButtonLabelState {
     bool mediaOpen = false;        // the selected screen has something open
     bool web = false;              // ... and it is a web page (the D-pad leaves pages alone)
     bool music = false;            // ... and it is music (Previous / Next = tracks)
+    bool musicOnly = false;        // ... in the background with no screen open (the music-only dock: no size, no distance)
     bool sphere = false;           // 360 / 180 projection
     bool panShift = false;         // a bumper held: 360 / 180 pans and tilts the view, flat video changes size
     bool controlsVisible = false;  // the player controls are shown (Back hides them)

@@ -124,12 +124,14 @@ inline KeyframeKind keyframeKind(Codec c, int lengthSize, const uint8_t* p, size
     return KeyframeKind::Unknown;
 }
 
-// A jump to this keyframe on the session needs nothing from before it (phase 1: no CRA, no H.264 open GOP).
-inline bool hwJumpable(KeyframeKind k) {
-    return k == KeyframeKind::Idr || k == KeyframeKind::Bla || k == KeyframeKind::Av1Key;
+// A jump to this keyframe on the session needs nothing from before it. openGop: also an HEVC CRA / BLA_W_LP,
+// which is then sent behind an end-of-sequence unit (withLeadingEndOfSequence) and without its RASL pictures
+// (isRasl). An H.264 open GOP (recovery point) has no clean way in.
+inline bool hwJumpable(KeyframeKind k, bool openGop = false) {
+    return k == KeyframeKind::Idr || k == KeyframeKind::Bla || k == KeyframeKind::Av1Key || (openGop && k == KeyframeKind::Cra);
 }
 
-// HEVC RASL picture (8, 9): skipped after a jump to its CRA (phase 1b, not enabled).
+// HEVC RASL picture (8, 9): it refers to pictures from before its CRA, so after a jump to that CRA it is not fed.
 inline bool isRasl(Codec c, int lengthSize, const uint8_t* p, size_t n) {
     if (c != Codec::Hevc || lengthSize < 0) return false;
     int first = -1;
@@ -140,8 +142,8 @@ inline bool isRasl(Codec c, int lengthSize, const uint8_t* p, size_t n) {
     return ok && (first == 8 || first == 9);
 }
 
-// An end-of-sequence NAL unit before the packet, in its own framing (phase 1b: a mid-stream CRA then
-// starts a new sequence). False (and `out` untouched) for anything but an HEVC CRA / BLA or H.264 IDR.
+// An end-of-sequence NAL unit before the packet, in its own framing: a mid-stream CRA then starts a
+// new sequence. False (and `out` untouched) for anything but an HEVC CRA / BLA or H.264 IDR.
 inline bool withLeadingEndOfSequence(Codec c, int lengthSize, const uint8_t* p, size_t n, std::vector<uint8_t>& out) {
     if (!startsSequence(c, lengthSize, p, n)) return false;
     const uint8_t h264[] = {0x0a};

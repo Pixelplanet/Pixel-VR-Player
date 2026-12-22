@@ -1,6 +1,7 @@
 #pragma once
 
 #include "xr/openxr_headers.hpp"
+#include "xr/passthrough_blend.hpp"
 #include "xr/render_scale.hpp"
 
 #include <chrono>
@@ -33,6 +34,7 @@ struct CompositionLayer {
     XrSwapchain swapchain = XR_NULL_HANDLE;
     bool cylinder = false;
     bool blend = false;         // composite with the texture's alpha (else opaque)
+    bool headLocked = false;    // `pose` is in head (VIEW) space: the quad moves with the head
     XrEyeVisibility eye = XR_EYE_VISIBILITY_BOTH;
     XrPosef pose{{0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 0.0f}};
     float width = 1.0f;         // quad size (metres)
@@ -175,6 +177,18 @@ public:
     bool acquireLayerImage(const ViewSwapchain& sc, uint32_t& imageIndex);
     void releaseLayerImage(const ViewSwapchain& sc);
     bool cylinderLayerSupported() const { return cylinderLayerEnabled_; }
+    // How many layers the runtime composites in one frame (the projection layer included).
+    uint32_t maxLayerCount();
+    // Where each eye sits in head (VIEW) space, for head-locked layers. False when the runtime has no
+    // such space or cannot say. Call within a frame (its display time is used).
+    bool locateEyesInHead(XrPosef out[2]);
+
+    // Passthrough (see passthrough_blend.hpp). Offered = the runtime lists the ALPHA_BLEND environment
+    // blend mode (asked once, at start) and has not refused it in this run.
+    bool alphaBlendOffered() const { return alphaBlendOffered_ && !blendRefusal_.refused(); }
+    bool alphaBlendRefused() const { return blendRefusal_.refused(); }
+    // The next frames' eye picture is transparent (premultiplied): submit it with ALPHA_BLEND.
+    void setAlphaBlend(bool on) { alphaBlendWanted_ = on; }
 
     // XR_KHR_visibility_mask: per view, the hidden triangle mesh (the parts of
     // the eye image the lenses never show), as 2D points on the z = -1 plane
@@ -281,6 +295,8 @@ private:
     XrSession session_ = XR_NULL_HANDLE;
     XrSpace appSpace_ = XR_NULL_HANDLE;
     XrSpace stageSpace_ = XR_NULL_HANDLE;
+    XrSpace viewSpace_ = XR_NULL_HANDLE;  // made when the first head-locked layer needs it
+    bool viewSpaceFailed_ = false;
     XrTime lastDisplayTime_ = 0;
 
     XrSessionState sessionState_ = XR_SESSION_STATE_UNKNOWN;
@@ -291,6 +307,10 @@ private:
     bool profileLoggedHand_[2] = {false, false};  // each hand logged once
 
     bool cylinderLayerEnabled_ = false;   // XR_KHR_composition_layer_cylinder
+
+    bool alphaBlendOffered_ = false;
+    passthrough::Refusal blendRefusal_;  // xrEndFrame said no to it: OPAQUE for the rest of this run
+    bool alphaBlendWanted_ = false;
 
     // XR_KHR_visibility_mask (see visibilityMaskVertices).
     void refreshVisibilityMasks();
