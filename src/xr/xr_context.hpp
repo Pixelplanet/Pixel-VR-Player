@@ -1,6 +1,7 @@
 #pragma once
 
 #include "xr/openxr_headers.hpp"
+#include "xr/passthrough_blend.hpp"
 #include "xr/render_scale.hpp"
 
 #include <chrono>
@@ -182,6 +183,13 @@ public:
     // such space or cannot say. Call within a frame (its display time is used).
     bool locateEyesInHead(XrPosef out[2]);
 
+    // Passthrough (see passthrough_blend.hpp). Offered = the runtime lists the ALPHA_BLEND environment
+    // blend mode (asked once, at start) and has not refused it in this run.
+    bool alphaBlendOffered() const { return alphaBlendOffered_ && !blendRefusal_.refused(); }
+    bool alphaBlendRefused() const { return blendRefusal_.refused(); }
+    // The next frames' eye picture is transparent (premultiplied): submit it with ALPHA_BLEND.
+    void setAlphaBlend(bool on) { alphaBlendWanted_ = on; }
+
     // XR_KHR_visibility_mask: per view, the hidden triangle mesh (the parts of
     // the eye image the lenses never show), as 2D points on the z = -1 plane
     // of that view (tangent space; project with the view's FOV) and a
@@ -299,6 +307,10 @@ private:
     bool profileLoggedHand_[2] = {false, false};  // each hand logged once
 
     bool cylinderLayerEnabled_ = false;   // XR_KHR_composition_layer_cylinder
+
+    bool alphaBlendOffered_ = false;
+    passthrough::Refusal blendRefusal_;  // xrEndFrame said no to it: OPAQUE for the rest of this run
+    bool alphaBlendWanted_ = false;
 
     // XR_KHR_visibility_mask (see visibilityMaskVertices).
     void refreshVisibilityMasks();

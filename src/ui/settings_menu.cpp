@@ -409,7 +409,6 @@ void SettingsMenu::refresh() {
         const bool glowOn = ambilightIdx_ % kAmbilightCount > 0;
         choice("Screen Curve", kCurvatureNames[curvatureIdx_ % kCurvatureCount],
                kCurvatureCount, curvatureIdx_ % kCurvatureCount, Action::CycleCurvature, true, kCurvatureNames);
-        segmented("Room", {"Midnight", "Black", "Slate", "Warm"}, roomIdx_ % 4, Action::CycleRoom);
         choice("Screen Glow", kAmbilightNames[ambilightIdx_ % kAmbilightCount],
                kAmbilightCount, ambilightIdx_ % kAmbilightCount, Action::CycleAmbilight,
                flat, kAmbilightNames);
@@ -420,6 +419,23 @@ void SettingsMenu::refresh() {
         segmented("Glow Around", {"Selected Screen", "All Screens"}, ambilightAllScreens_ ? 1 : 0,
                   Action::CycleAmbilightScope, flat && multiScreen_ && glowOn);
         offBecause(!flat ? "Flat screens only" : (!glowOn ? "Turn on Screen Glow" : "Needs Multiple Screens"));
+        // Passthrough and, beside it, what it uses: its dimming while it is on, else the Room colour
+        // (which shows only without it). One card for the two keeps the page at 12.
+        const bool roomVisible = passthrough_ && passthroughOffered_;
+        toggle("Passthrough", roomVisible, Action::TogglePassthrough, passthroughOffered_);
+        offBecause(passthroughRefused_ ? "Refused by the headset" : "Not offered by the headset");
+        rows_.back().note = "Shows your real room around flat screens, through the headset's cameras. "
+                            "180 and 360 videos stay black.";
+        if (roomVisible) {
+            static const char* const kDimNames[passthrough::kDimSteps] = {"0%",  "10%", "20%", "30%", "40%",
+                                                                          "50%", "60%", "70%", "80%", "90%"};
+            const int step = passthrough::correctedDim(passthroughDim_) / passthrough::kDimStep;
+            choice("Passthrough Dimming", kDimNames[step], passthrough::kDimSteps, step,
+                   Action::CyclePassthroughDimming, true, kDimNames);
+            rows_.back().note = "How much darker your room looks than it is. The Room colors come back when Passthrough is off.";
+        } else {
+            segmented("Room", {"Midnight", "Black", "Slate", "Warm"}, roomIdx_ % 4, Action::CycleRoom);
+        }
         std::ostringstream distStream;
         distStream << std::fixed;
         distStream.precision(1);
@@ -1539,6 +1555,17 @@ SettingsMenu::Action SettingsMenu::activate() {
             saveConfig();
             refresh();
             break;
+        case Action::TogglePassthrough:
+            passthrough_ = !passthrough_;
+            saveConfig();
+            refresh();
+            break;
+        case Action::CyclePassthroughDimming:
+            passthroughDim_ = (passthrough::correctedDim(passthroughDim_) + passthrough::kDimStep) %
+                              (passthrough::kDimMax + passthrough::kDimStep);
+            saveConfig();
+            refresh();
+            break;
         case Action::PickVideoStream:
             videoSel_ = rows_[selected_].data;
             section_ = 2;
@@ -2404,6 +2431,13 @@ const char* SettingsMenu::hoverHapticsStrengthStr() const {
     return kHoverHapticsStrengthNames[hoverHapticsStrengthIdx_ % kHoverHapticsStrengthCount];
 }
 
+void SettingsMenu::setPassthroughOffered(bool offered, bool refused) {
+    if (offered == passthroughOffered_ && refused == passthroughRefused_) return;
+    passthroughOffered_ = offered;
+    passthroughRefused_ = refused;
+    if (open_) refresh();
+}
+
 float SettingsMenu::glowReach() const { return kGlowReachValues[glowReachIdx_ % kGlowReachCount]; }
 
 float SettingsMenu::ambilightIntensity() const {
@@ -2520,6 +2554,8 @@ void SettingsMenu::loadConfig() {
             else if (key == "screen_size") screenSizeIdx_ = std::clamp(std::stoi(val), 0, kScreenSizeCount - 1);
             else if (key == "laser_smoothing") laserSmoothing_ = std::clamp(std::stoi(val), 0, 3);
             else if (key == "room") roomIdx_ = std::clamp(std::stoi(val), 0, 3);
+            else if (key == "passthrough") passthrough_ = (val == "1" || val == "true");
+            else if (key == "passthrough_dimming") passthroughDim_ = passthrough::correctedDim(std::stoi(val));
             else if (key == "multi_screen") multiScreen_ = (val == "1" || val == "true");
             else if (key == "pause_on_removal") pauseOnRemoval_ = (val == "1" || val == "true");
             else if (key == "silent_scrub") silentScrub_ = (val == "1");
@@ -2624,6 +2660,8 @@ void SettingsMenu::saveConfig() const {
             file << "screen_size=" << screenSizeIdx_ << "\n";
             file << "laser_smoothing=" << laserSmoothing_ << "\n";
             file << "room=" << roomIdx_ << "\n";
+            file << "passthrough=" << (passthrough_ ? 1 : 0) << "\n";
+            file << "passthrough_dimming=" << passthroughDim_ << "\n";
             file << "panel_curve=" << panelCurveIdx_ << "\n";
             file << "panel_style=" << uiOpacityIdx_ << "\n";
             file << "multi_screen=" << (multiScreen_ ? 1 : 0) << "\n";

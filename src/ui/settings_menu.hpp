@@ -1,6 +1,7 @@
 #pragma once
 
 #include "media/depth3d.hpp"
+#include "xr/passthrough_blend.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -96,6 +97,8 @@ public:
         CycleGlowReach,
         CycleLaserSmoothing,
         CycleRoom,
+        TogglePassthrough,        // the real room around flat screens (headset cameras)
+        CyclePassthroughDimming,  // 0..90 % in steps of 10
         EnterButtons,       // Controls & Input > Buttons (read-only binding pages)
         ToggleButtonLabels, // Controls & Input > Button Labels (floating labels at the controllers)
         // Plugins (Controls & Input > Plugins); row.data carries the setting index.
@@ -273,6 +276,8 @@ public:
     // of settings.conf for the rest of the run, so a bench never changes the user's settings.
     void benchNoSave() { benchNoSave_ = true; }
     void benchSetAmbilight(int idx) { ambilightIdx_ = std::clamp(idx, 0, 3); }
+    void benchSetPassthrough(bool on) { passthrough_ = on; }
+    void benchSetPassthroughDimming(int percent) { passthroughDim_ = passthrough::correctedDim(percent); }
     void benchSetMultiScreen(bool on) { multiScreen_ = on; }
     void benchSetPowerLog(bool on) { powerLog_ = on; }
     void benchSetShowStats(bool on) { showStats_ = on; }
@@ -536,6 +541,11 @@ public:
     // Room around the screens (the projection layer's clear colour), RGB.
     const float* roomColor() const;
     int roomIdx() const { return roomIdx_; }  // 0 Midnight, 1 Black, 2 Slate, 3 Warm
+    // Passthrough: the user's choice, whatever the headset offers (the app combines the two).
+    bool passthrough() const { return passthrough_; }
+    int passthroughDimming() const { return passthroughDim_; }  // percent
+    // What the runtime offers: without it the row is greyed out with the reason (the choice is kept).
+    void setPassthroughOffered(bool offered, bool refused);
     bool ambilightAllScreens() const { return ambilightAllScreens_; }  // else only the selected screen
 
     // OpenXR swapchain supersampling / render resolution scale.
@@ -672,6 +682,9 @@ private:
     int keyboardLayout_ = 0;
     int laserSmoothing_ = 2;
     int roomIdx_ = 0;
+    bool passthrough_ = false;
+    int passthroughDim_ = passthrough::kDimDefault;
+    bool passthroughOffered_ = true, passthroughRefused_ = false;
     bool pauseLivestreams_ = false;
     bool softHighlights_ = false;   // Soften Highlights
     bool lyricsOnline_ = false;     // Look Up Lyrics Online (opt-in: sends track details to lrclib.net)

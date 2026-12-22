@@ -191,6 +191,20 @@ bool XrContext::createInstanceAndSystem(const char* appName) {
     views_.assign(viewCount, XrView{XR_TYPE_VIEW});
     visibilityMasks_.assign(viewCount, VisibilityMask{});
 
+    // Passthrough needs the ALPHA_BLEND environment blend mode. Not being able to ask is no reason to
+    // stop: the setting is greyed out then.
+    uint32_t blendCount = 0;
+    if (XR_SUCCEEDED(xrEnumerateEnvironmentBlendModes(instance_, systemId_, kViewConfigType, 0, &blendCount, nullptr)) &&
+        blendCount > 0) {
+        std::vector<XrEnvironmentBlendMode> modes(blendCount);
+        if (XR_SUCCEEDED(xrEnumerateEnvironmentBlendModes(instance_, systemId_, kViewConfigType, blendCount, &blendCount,
+                                                          modes.data()))) {
+            modes.resize(blendCount);
+            alphaBlendOffered_ = std::find(modes.begin(), modes.end(), XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND) != modes.end();
+        }
+    }
+    PIXELVR_LOG_INFO("Passthrough: %s", alphaBlendOffered_ ? "offered (ALPHA_BLEND)" : "not offered by the runtime");
+
     PIXELVR_LOG_INFO("System ready: %u views, %ux%u per eye", viewCount,
                      configViews_[0].recommendedImageRectWidth,
                      configViews_[0].recommendedImageRectHeight);
@@ -1557,6 +1571,9 @@ bool XrContext::renderFrame(const RenderViewFn& renderView, const RenderLayersFn
     // renderer: `beforeViews` first so its GPU work overlaps the eye
     // recording, `afterViews` once the eye passes have refreshed screen poses.
     std::vector<CompositionLayer> extra;
+    const bool alphaWanted = viewsValid && alphaBlendWanted_ && alphaBlendOffered();
+    const bool alphaProbe = alphaWanted && blendRefusal_.probeDue();  // (OPAQUE, to see whether that works)
+    const bool alphaBlend = alphaWanted && !alphaProbe;
     if (viewsValid && beforeViews) {
         beforeViews(*this, views_.data(), static_cast<uint32_t>(views_.size()), extra);
     }
@@ -1592,6 +1609,8 @@ bool XrContext::renderFrame(const RenderViewFn& renderView, const RenderLayersFn
             projectionViews[i].subImage.imageArrayIndex = 0;
         }
 
+        // (Without the flag the compositor takes the eye picture as solid, whatever its alpha.)
+        if (alphaBlend) layer.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
         layer.space = appSpace_;
         layer.viewCount = static_cast<uint32_t>(projectionViews.size());
         layer.views = projectionViews.data();
@@ -1670,7 +1689,9 @@ bool XrContext::renderFrame(const RenderViewFn& renderView, const RenderLayersFn
 
     XrFrameEndInfo endInfo{XR_TYPE_FRAME_END_INFO};
     endInfo.displayTime = frameState.predictedDisplayTime;
-    endInfo.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
+    // (A frame without views has no layers: OPAQUE keeps it black instead of an undimmed room.)
+    endInfo.environmentBlendMode =
+        alphaBlend ? XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND : XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
     endInfo.layerCount = viewsValid ? static_cast<uint32_t>(layers.size()) : 0u;
     endInfo.layers = viewsValid ? layers.data() : nullptr;
 
@@ -1678,7 +1699,31 @@ bool XrContext::renderFrame(const RenderViewFn& renderView, const RenderLayersFn
         ++viewFallbackStats_.zeroLayerFrames;
     }
 
-    const XrResult endRes = xrEndFrame(session_, &endInfo);
+    XrResult endRes = xrEndFrame(session_, &endInfo);
+    if (alphaWanted) {
+        using passthrough::EndFrame;
+        const XrResult firstRes = endRes;
+        if (alphaProbe) {
+            blendRefusal_.opaqueEnded(XR_SUCCEEDED(endRes));
+        } else if (blendRefusal_.alphaEnded(
+                       XR_SUCCEEDED(endRes)                                      ? EndFrame::Ok
+                       : endRes == XR_ERROR_ENVIRONMENT_BLEND_MODE_UNSUPPORTED   ? EndFrame::BlendUnsupported
+                       : endRes == XR_ERROR_SESSION_LOST || endRes == XR_ERROR_INSTANCE_LOST ||
+                               endRes == XR_ERROR_SESSION_NOT_RUNNING            ? EndFrame::SessionGone
+                                                                                 : EndFrame::OtherError)) {
+            // This frame again as a solid one. If that works, the blend mode was the reason.
+            layer.layerFlags = 0;
+            endInfo.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
+            const XrResult solidRes = xrEndFrame(session_, &endInfo);
+            blendRefusal_.opaqueEnded(XR_SUCCEEDED(solidRes));
+            if (XR_SUCCEEDED(solidRes)) endRes = solidRes;  // (else the first error is the one to log)
+        }
+        if (blendRefusal_.refused()) {
+            char why[XR_MAX_RESULT_STRING_SIZE];
+            PIXELVR_LOG_WARN("Passthrough: the runtime refused ALPHA_BLEND (%s); off for this run",
+                             alphaProbe ? "only solid frames work" : xr_result_string(instance_, firstRes, why));
+        }
+    }
     if (XR_FAILED(endRes)) {
         char buf[XR_MAX_RESULT_STRING_SIZE];
         PIXELVR_LOG_ERROR("xrEndFrame failed: %s", xr_result_string(instance_, endRes, buf));
