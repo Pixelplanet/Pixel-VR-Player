@@ -396,8 +396,15 @@ static void testPages() {
     v.openAlbum(albumId(*s, "Hits"));
     f = v.frame(in);
     check(v.linkArtist() == -1 && !f.find(kHitArtistLink), "Various Artists have no page");
+    check(f.crumbTarget(0) && f.crumbTarget(1) && !f.crumbTarget(2), "every part of the path but the last can be clicked");
     v.openCrumb(1);
     check(v.page().kind == Page::Kind::Albums, "the path leads back");
+    check(v.frame(in).crumbTarget(0) && !v.frame(in).crumbTarget(1), "on a section's own page: Music");
+    v.openCrumb(0);
+    f = v.frame(in);
+    check(v.section() == Section::Playlists && join(f.crumbs) == "Music|Playlists" && !f.crumbTarget(0) && !f.crumbTarget(1),
+          "it opens the first section, where nothing pretends to be clickable", join(f.crumbs));
+    v.openSection(Section::Albums);
 
     v.openAlbum(albumId(*s, "Discs"));
     check(titles(v.frame(in), Element::Kind::Heading) == "Disc 2", "a second disc has its heading", titles(v.frame(in), Element::Kind::Heading));
@@ -544,11 +551,22 @@ static void testPlaying() {
     o.playable = false;
     check(names(o) == "Remove from Playlists", "a linked one that is gone", names(o));
     o = {};
+    o.subject = Subject::Playlist;
+    o.listed = false;
+    check(names(o) == "Open|Play|Shuffle|Add to Playlists", "one from anywhere that was only played: no Rename, no Delete", names(o));
+    o.listed = o.stream = true;
+    o.playable = false;
+    check(names(o) == "Play|Rename|Delete", "a stream", names(o));
+    o = {};
     o.page = Page::Kind::Playlist;
     o.subject = Subject::PlaylistSong;
     check(names(o) == "Play|Add to Playlist|Go to Album|Go to Artist|Show in Files", "a playlist's song", names(o));
     o.hasAlbum = o.hasArtist = false;
     check(names(o) == "Play|Add to Playlist|Show in Files", "one that is not in the library", names(o));
+    o.inFiles = false;
+    check(names(o) == "Play|Add to Playlist", "a web address: not in Files", names(o));
+    o.playable = false;
+    check(names(o) == "Check for New Music", "never an empty menu", names(o));
     o.subject = Subject::Folder;
     check(names(o) == "Show in Files|Check for New Music|Remove from Library", "a library folder", names(o));
 
@@ -559,7 +577,8 @@ static void testPlaying() {
     check(place({"/m/a/1.mp3"}) == "/m/a > /m/a/1.mp3" && place({"/m/a/1.mp3", "/m/a/2.mp3"}) == "/m/a > /m/a/1.mp3", "Show in Files: the song in its folder");
     check(place({"/m/a/CD 1/1.mp3", "/m/a/CD 2/1.mp3"}) == "/m/a > /m/a/CD 1" && place({"/m/ab/1.mp3", "/m/a/1.mp3"}) == "/m > /m/ab", "folders side by side: the one above",
           place({"/m/ab/1.mp3", "/m/a/1.mp3"}));
-    check(place({"smb://nas/m/x/1.mp3"}) == "smb://nas/m/x > smb://nas/m/x/1.mp3" && filesPlace({"smb://nas/m/1.mp3", "/m/1.mp3"}).folder.empty() && filesPlace({}).folder.empty(),
+    check(place({"smb://nas/m/x/1.mp3"}) == "smb://nas/m/x > smb://nas/m/x/1.mp3" && filesPlace({"smb://nas/m/1.mp3", "/m/1.mp3"}).folder.empty() && filesPlace({}).folder.empty() &&
+              filesPlace({"https://host/radio/show.mp3"}).folder.empty() && filesPlace({"http://host/x.mp3"}).folder.empty() && place({"sftp://h/m/1.mp3"}) == "sftp://h/m > sftp://h/m/1.mp3",
           "a share's address; nothing in common");
 }
 
@@ -636,6 +655,46 @@ static void testPlaylists() {
     v.moveFocus(-1, 0, 1, true);
     check(v.page().button == kHitRetry, "left of its songs: Try Again");
 
+    // A stream among the playlists.
+    auto withStream = std::make_shared<PlaylistTable>(*lists);
+    PlaylistInfo live;
+    live.path = "/p/Live.m3u8";
+    live.id = playlistId(live.path);
+    live.name = "Live";
+    live.hls = true;
+    withStream->lists.push_back(live);
+    for (const auto place : {View::Hub, View::Panel}) {
+        View t(place);
+        t.update(s, {}, kNoRoots, withStream);
+        t.openSection(Section::Playlists);
+        f = t.frame({});
+        const Element* card = nullptr;
+        for (const Element& e : f.elements) if (e.title == "Live") card = &e;
+        check(card && card->line2 == "Stream" && !card->offline && card->tag.empty() && card->actionHit != kHitNone, "a stream: there, with Play", card ? card->line2 : "");
+        if (!card) continue;
+        t.focusHit(card->hit);
+        check(place == View::Panel || t.frame({}).enterLabel == "Play", "A plays it");
+        t.openPlaylist(live.id);
+        f = t.frame({});
+        check(f.find(kHitPlay) && !f.find(kHitPlay)->dimmed && f.find(kHitShuffle)->dimmed && !f.find(kHitRetry), "its page too");
+    }
+
+    // Deleted while the history still knows it: its page closes.
+    {
+        auto kept = std::make_shared<PlaylistTable>(*lists);
+        PlaylistInfo& last = kept->lists.back();
+        View t;
+        t.update(s, {}, kNoRoots, kept);
+        t.openSection(Section::Playlists);
+        t.openPlaylist(last.id);
+        t.playlistDeleted(last.id + 1);
+        check(t.page().kind == Page::Kind::Playlist, "another playlist deleted: the page stays");
+        t.playlistDeleted(last.id);
+        last.listed = last.available = false;
+        t.update(s, {}, kNoRoots, std::make_shared<PlaylistTable>(*kept));
+        check(t.page().kind == Page::Kind::Playlists && join(t.frame({}).crumbs) == "Music|Playlists", "a deleted playlist's page closes");
+    }
+
     // Four different covers.
     std::vector<MusicLibrary::Item> items;
     MusicLibrary::FolderCovers covers;
@@ -703,6 +762,83 @@ static void testRecent() {
     v.openSection(Section::Recent);
     f = v.frame(in);
     check(titles(f, Element::Kind::Heading) == "RECENTLY ADDED" && v.focusedItem() == 1, "nothing played yet: only what was added", titles(f, Element::Kind::Heading) + std::to_string(v.focusedItem()));
+}
+
+// The focus stays on view when the lines change under it: the panel's place in the hub, another Text Size.
+static void testPlaces() {
+    std::printf("== the focus stays on view\n");
+    std::vector<MusicLibrary::Item> items;
+    for (int i = 0; i < 200; ++i) {
+        const std::string n = std::to_string(i);
+        items.push_back(song("/m/" + n + "/1.mp3", "x", "One Artist", "Album " + n, "One Artist", 1));
+    }
+    const auto s = snapshot(items);
+    auto lists = std::make_shared<PlaylistTable>();
+    lists->loaded = true;
+    for (int i = 0; i < 80; ++i) {
+        PlaylistInfo p;
+        p.path = "/p/List " + std::to_string(i) + ".m3u8";
+        p.id = playlistId(p.path);
+        p.name = "List " + std::to_string(i);
+        lists->lists.push_back(p);
+    }
+    const FrameInput in;
+    const auto onView = [&](View& v) {
+        const Frame f = v.frame(in);
+        const Element* e = f.find(kHitItem + v.focusedItem());
+        return e != nullptr && e->focused;
+    };
+    const auto at = [](const View& v) { return "item " + std::to_string(v.focusedItem()) + ", line " + std::to_string(v.page().firstLine); };
+    for (const int far : {3, 31, 190}) {
+        View panel(View::Panel);
+        panel.update(s, {}, kNoRoots, lists);
+        panel.openSection(Section::Albums);
+        panel.frame(in);
+        panel.scrollLines(std::max(0, far - 1), 1.0f);
+        panel.focusHit(kHitItem + far);
+        View hub;
+        hub.update(s, {}, kNoRoots, lists);
+        hub.openAt(panel);
+        check(hub.focusedItem() == far && onView(hub), "Full Library: the focused album is on view", at(hub));
+        panel.openAlbum(s->library->albums()[static_cast<std::size_t>(panel.albumAt(far))].id);
+        hub.openAt(panel);
+        hub.frame(in);
+        check(hub.back() && hub.focusedItem() == far && onView(hub), "also in the list below an open album", at(hub));
+    }
+    View panel(View::Panel);
+    panel.update(s, {}, kNoRoots, lists);
+    panel.openSection(Section::Playlists);
+    panel.scrollLines(60, 1.0f);
+    panel.focusHit(kHitItem + 61);
+    View hub;
+    hub.update(s, {}, kNoRoots, lists);
+    hub.openAt(panel);
+    check(hub.section() == Section::Playlists && hub.focusedItem() == 61 && onView(hub), "Playlists", at(hub));
+    panel.openArtist(artistId(*s, "One Artist"));
+    panel.scrollLines(120, 1.0f);
+    panel.focusHit(kHitItem + 121);
+    hub.openAt(panel);
+    check(hub.page().kind == Page::Kind::Artist && hub.focusedItem() == 121 && onView(hub), "an artist's albums", at(hub));
+
+    // Text Size raised in Settings.
+    items.clear();
+    for (int t = 1; t <= 30; ++t) items.push_back(song("/m/long/" + std::to_string(t) + ".mp3", "S" + std::to_string(t), "A", "Long", "A", t));
+    const auto one = snapshot(items);
+    for (const auto place : {View::Hub, View::Panel}) {
+        View v(place);
+        v.update(one, {}, kNoRoots, lists);
+        v.openAlbum(albumId(*one, "Long"));
+        FrameInput small, large;
+        small.textScale = 0.85f;
+        large.textScale = 1.6f;
+        Frame f = v.frame(small);
+        const int last = f.first + f.perPage - 1;
+        v.focusHit(kHitItem + last);
+        f = v.frame(large);
+        check(f.perPage <= last && f.find(kHitItem + last), "larger text: fewer rows, the focused one is among them", std::to_string(f.perPage) + " rows from " + std::to_string(f.first));
+        v.scrollTo(0.0f, large.textScale);
+        check(v.frame(large).first == 0 && v.frame(large).first == 0, "and it scrolls as before");
+    }
 }
 
 static void testFolders() {
@@ -896,6 +1032,7 @@ static void testPanelLibrary() {
     hub.openAt(v);
     check(hub.section() == Section::Albums && hub.page().kind == Page::Kind::Album && hub.page().id == v.page().id, "Full Library opens the same album");
     hub.back();
+    check(hub.frame(in).find(kHitItem + 5) != nullptr, "with its place in the list on view");
     check(hub.focusedItem() == 5 && hub.albumAt(5) == [&] { v.back(); return v.albumAt(5); }(), "and Back there leads to the same place", std::to_string(hub.focusedItem()));
     v.openAlbum(albumId(*s, "Album 3"));
     f = v.frame(in);
@@ -945,11 +1082,29 @@ static void testPlaylistReader(const std::string& dir) {
     mine = p.table()->find(playlistId(root + "/Mine.m3u8"));
     other = p.table()->find(playlistId(dir + "/elsewhere.m3u"));
     check(mine && mine->songs[0].missing && other && !other->available, "a deleted song, a deleted playlist");
+    write(root + "/Live.m3u8", "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6,\nseg0.ts\n");
+    p.refresh();
+    p.waitIdleForTest(10s);
+    const PlaylistInfo* live = p.table()->find(playlistId(root + "/Live.m3u8"));
+    check(live && live->available && live->hls && live->songs.empty(), "a stream: there, not a list of songs");
+    p.refresh();
+    p.waitIdleForTest(10s);
+    live = p.table()->find(playlistId(root + "/Live.m3u8"));
+    check(live && live->available && live->hls, "also when it is not read again");
+    fs::remove(root + "/Live.m3u8");
     // One on a share waits, the local ones do not.
     wait = true;
     p.refresh({"smb://127.0.0.1:1/x/far.m3u8"});
     const auto far = [&] { return p.table()->find(playlistId("smb://127.0.0.1:1/x/far.m3u8")); };
     check(until([&] { return far() != nullptr; }) && far()->pending && p.table()->find(playlistId(root + "/Mine.m3u8")), "a share's waits for playback");
+    p.cancel();
+    check(p.waitIdleForTest(3s), "Music turned off: the reader stops waiting for the share");
+    wait = false;
+    std::this_thread::sleep_for(50ms);
+    check(far() && far()->pending, "and does not read it later");
+    wait = true;
+    p.refresh({"smb://127.0.0.1:1/x/far.m3u8"});
+    check(until([&] { return !p.waitIdleForTest(0ms); }, 3s), "turned on again: it is asked for again");
     p.reset();
     check(!p.table()->find(playlistId("smb://127.0.0.1:1/x/far.m3u8")) && p.waitIdleForTest(10s) && p.table()->lists.size() == 1, "reset: forgotten at once, then read anew");
 }
@@ -1213,8 +1368,26 @@ struct MusicAppTest {
         app.openLibraryMenu(app.librarySubjectOfItem(1));
         app.chooseLibraryMenu("Show in Files", in);
         check(!app.musicTabShown() && app.browser_.isOpen() && app.browser_.currentPath() == music + "/Two", "Show in Files", app.browser_.currentPath());
+        app.showInFiles({"smb://127.0.0.1/nothing/x", "smb://127.0.0.1/nothing/x/1.mp3"});
+        check(app.browser_.onNetwork() && app.browser_.activeFilter() == 4 && app.browser_.currentLocation() == "smb://127.0.0.1/nothing/x", "a folder of an SMB share: Network");
+        check(pump([&] { return !app.browser_.isScanning(); }) && !app.browser_.lastScanOk() && app.browser_.onNetwork(), "it is read as a share (this one is not there)");
+        app.browser_.openPath(music);
+        pump([&] { return !app.browser_.isScanning() && app.browser_.currentLocation() == music; });
         app.openMusicTab();
         check(app.musicTabShown(), "and back to the tab");
+        // The path's first part.
+        const auto crumb = [&](int level) {
+            XrInputState a{};
+            a.togglePlay = true;
+            bool interacted = false;
+            app.crumbPress_ = level;
+            app.updateMusicLibraryNav(a, std::chrono::steady_clock::now(), -1, false, interacted);
+            app.crumbPress_ = -1;
+            frame();
+        };
+        app.openMusicSection(Section::Albums);
+        crumb(0);
+        check(app.musicLibraryView_.section() == Section::Playlists && app.settings_.musicLibrarySection() == 0, "Music in the path: the first section, remembered");
 
         // Playlists: save one, start it at a song, rename, delete.
         app.openMusicSection(Section::Playlists);
@@ -1250,17 +1423,91 @@ struct MusicAppTest {
         app.activateMusicHit(kHitItem + 1);
         check(pump([&] { return screen.open && !screen.opening && screen.path == music + "/Two/2.flac"; }) && screen.queue.current() == 1 && !bg().open && app.musicTabShown(),
               "the chosen song plays on that screen", screen.path);
+        // An album there: its queue is there before the first song is opened.
+        app.activateMusicHit(kHitItem);
+        check(pump([&] { return screen.open && !screen.opening && screen.path == music + "/One/1.flac"; }), "back at the first song");
+        app.openMusicSection(Section::Albums);
+        frame();
+        app.activateMusicHit(kHitItemPlay + 1);
+        check(screen.queue.size() == 3 && !screen.linkedPlaylist && screen.musicSource.kind == MusicSource::Kind::Album && app.selectedScreen_ == 0, "an album replaces the queue of that screen");
+        check(pump([&] { return screen.open && !screen.opening && screen.path == music + "/Two/1.flac"; }) && !screen.engine.paused() && app.musicTabShown() && !bg().open,
+              "and plays there", screen.path);
+        std::ofstream(home + "/broken.flac") << "not music";
+        app.hubNotice_.clear();
+        app.startScreenQueue(0, {home + "/broken.flac", music + "/Two/2.flac", music + "/Two/3.flac"}, 0, {});
+        check(pump([&] { return screen.open && !screen.opening && screen.path == music + "/Two/2.flac"; }) && screen.queue.size() == 3 && app.musicTabShown() &&
+                  app.hubNotice_.rfind("Skipped broken.flac", 0) == 0, "a damaged first song is skipped, the tab says so", app.hubNotice_);
+        app.hubNotice_.clear();
+        app.startScreenQueue(0, {"smb://127.0.0.1/nothing/a.flac", "smb://127.0.0.1/nothing/b.flac"}, 0, {});
+        check(pump([&] { return screen.musicNetworkPaused; }) && app.isMusicScreen(0) && screen.queue.size() == 2 && app.musicTabShown() &&
+                  (app.hubNotice_.find("queue paused") != std::string::npos || app.shareLogin_.active), "a share that is gone: the queue waits, the tab says why", app.hubNotice_);
+        app.closeShareLogin(false);
+        app.actionMenu_.visible = false;
+        app.hubNotice_.clear();
+        app.startScreenQueue(0, {home + "/broken.flac"}, 0, {});
+        check(pump([&] { return !app.isMusicScreen(0); }) && app.hubNotice_.find("can be played") != std::string::npos && app.browser_.isOpen(), "nothing that plays: said too", app.hubNotice_);
+        fs::remove(home + "/broken.flac");
         app.closeMedia(0);
         app.openMusicTab();
+        app.openMusicSection(Section::Playlists);
+        frame();
+        app.musicLibraryView_.openPlaylist(playlistId(home + "/Music/Playlists/Mix.m3u8"));
+        frame();
+        // The user goes on in the hub while the playlist is still being read.
         app.activateMusicHit(kHitPlay);
-        pump([&] { return bg().open && !bg().opening; });
+        app.musicLibraryOpen_ = false;
+        app.actionMenu_.visible = true;
+        app.actionMenu_.page = menupage::Main;
+        check(pump([&] { return bg().open && !bg().opening; }) && app.browser_.isOpen() && app.actionMenu_.visible, "a playlist that starts late leaves the hub and its menu alone");
+        app.actionMenu_.visible = false;
+        app.openMusicTab();
         app.openLibraryMenu(app.librarySubjectOfPage());
         check(join(app.actionMenu_.options) == "Play|Shuffle|Play Next|Add to Queue|Rename|Delete", "Options of a playlist", join(app.actionMenu_.options));
         app.changePlaylistLibrary(App::PlaylistLibraryAction::RenameFile, home + "/Music/Playlists/Mix.m3u8", "Mix 2");
         check(pump([&] { return join(app.musicLibraryFrame_.crumbs) == "Music|Playlists|Mix 2"; }), "renamed, its page stays", join(app.musicLibraryFrame_.crumbs));
+        const std::string mix2 = home + "/Music/Playlists/Mix 2.m3u8";
+        check(bg().musicSource.playlist == mix2 && bg().linkedPlaylist && bg().linkedPlaylist->path == mix2 && pump([&] {
+                  const auto now = app.musicIndex_.snapshot();
+                  return !now->playedLists.empty() && now->playedLists.front().source.playlist == mix2;
+              }), "what plays from it and the history know the new name", bg().musicSource.playlist);
+        app.musicNext(App::kBackgroundMusicSlot);
+        check(pump([&] {
+                  const auto now = app.musicIndex_.snapshot();
+                  return bg().open && !bg().opening && bg().path == music + "/Two/2.flac" && now->played.front().path == bg().path;
+              }), "the next song", bg().path);
         app.openMusicSection(Section::Recent);
         frame();
-        check(app.musicLibraryFrame_.find(kHitItem) != nullptr, "Recent");
+        const std::string recent = "|" + titles(app.musicLibraryFrame_, Element::Kind::Card) + "|";
+        check(recent.find("|Mix 2|") != std::string::npos && recent.find("|Mix|") == std::string::npos, "Recent has it once, under its new name", recent);
+        // Played from somewhere else: not one of the user's own.
+        fs::create_directories(home + "/Downloads");
+        const std::string other = home + "/Downloads/Other.m3u8";
+        std::ofstream(other) << music << "/One/2.flac\n";
+        app.playFromBrowser(other);
+        check(pump([&] {
+                  const auto now = app.musicIndex_.snapshot();
+                  return bg().open && !bg().opening && now->playedLists.front().source.playlist == other;
+              }), "a playlist from Downloads");
+        app.openMusicTab();
+        app.openMusicSection(Section::Recent);
+        check(pump([&] { return ("|" + titles(app.musicLibraryFrame_, Element::Kind::Card) + "|").find("|Other|") != std::string::npos; }), "Recent has it",
+              titles(app.musicLibraryFrame_, Element::Kind::Card));
+        App::LibrarySubject subject;
+        subject.kind = Subject::Playlist;
+        subject.id = playlistId(other);
+        app.openLibraryMenu(subject);
+        check(join(app.actionMenu_.options) == "Open|Play|Shuffle|Play Next|Add to Queue|Add to Playlists", "neither Rename nor Delete there", join(app.actionMenu_.options));
+        app.chooseLibraryMenu("Add to Playlists", in);
+        const auto otherIs = [&](bool listed) {
+            return pump([&] {
+                const PlaylistInfo* p = app.musicPlaylists_.table()->find(playlistId(other));
+                return !app.playlistLibraryChange_.valid() && p && p->listed == listed;
+            });
+        };
+        check(otherIs(true), "Add to Playlists");
+        app.changePlaylistLibrary(App::PlaylistLibraryAction::RemoveLink, other);
+        check(otherIs(false) && fs::exists(other), "and out again");
+        fs::remove(other);
         app.openMusicSection(Section::Playlists);
         frame();
         app.musicLibraryView_.openPlaylist(playlistId(home + "/Music/Playlists/Mix 2.m3u8"));
@@ -1271,6 +1518,18 @@ struct MusicAppTest {
         app.actionMenu_.visible = false;
         check(pump([&] { return app.musicLibraryFrame_.message == "No playlists yet"; }), "deleted: gone here too", join(app.musicLibraryFrame_.crumbs));
         quiet();
+        // A stream among them opens on a screen.
+        const std::string live = home + "/Music/Playlists/Live.m3u8";
+        std::ofstream(live) << "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6,\nseg0.ts\n#EXT-X-ENDLIST\n";
+        app.refreshMusicPlaylists();
+        check(pump([&] { return app.musicLibraryFrame_.find(kHitItemPlay) != nullptr; }) && app.musicLibraryFrame_.find(kHitItem)->line2 == "Stream", "a stream shows up");
+        app.activateMusicHit(kHitItem);
+        check(app.screens_[0].path == live && app.screens_[0].opening && !app.browser_.isOpen() && app.backgroundRestoreSlot_ < 0, "it opens as a video", app.screens_[0].path);
+        pump([&] { return !app.screens_[0].opening; });
+        app.closeMedia(0);
+        fs::remove(live);
+        app.openMusicTab();
+        check(pump([&] { return app.musicLibraryFrame_.message == "No playlists yet"; }), "and is gone with its file");
 
         // Files: no Playlists there while the tab has them.
         app.browser_.openPlaylists(app.playlistStore_.root());
@@ -1412,6 +1671,17 @@ struct MusicAppTest {
         check(app.browser_.onPlaylists() && !app.musicTabShown(), "Playlists are back in Files, no Music tab");
         app.playFromBrowser(app.playlistStore_.root() + "/Mix.m3u8");
         check(pump([&] { return app.isMusicScreen(0) && app.screens_[0].open && !app.screens_[0].opening; }) && app.backgroundRestoreSlot_ < 0, "a playlist plays on a screen too");
+        // Read for the side panel when Music was turned off.
+        const std::string mix = app.playlistStore_.root() + "/Mix.m3u8", stays = app.screens_[0].path;
+        app.settings_.open();
+        app.readPlaylistForPanel(mix, {1, music + "/Two/1.flac"}, true);
+        check(pump([&] { return !app.panelPlaylistOpen_; }) && !app.actionMenu_.visible && app.screens_[0].path == stays && app.hubNotice_.find("was not opened") != std::string::npos,
+              "one that was still being read, with a screen open and Settings up: dropped with a word", app.hubNotice_);
+        app.settings_.close();
+        app.closeMedia(0);
+        app.readPlaylistForPanel(mix, {1, music + "/Two/1.flac"}, true);
+        check(pump([&] { return app.isMusicScreen(0) && app.screens_[0].open && !app.screens_[0].opening; }) && app.screens_[0].path == music + "/Two/1.flac" && app.backgroundRestoreSlot_ < 0,
+              "with none open it starts at the chosen song", app.screens_[0].path);
         check(app.musicIndex_.snapshot()->played.size() == playedBefore && cacheFiles() >= filesBefore, "nothing is noted, the library's files stay");
         app.closeMedia(0);
         app.settings_.setMusicOn(true);
@@ -1423,6 +1693,20 @@ struct MusicAppTest {
         check(pump([&] { return app.musicTabShown() && app.musicLibraryFrame_.readout == "1-2 of 2"; }), "and the tab is as before", app.musicLibraryFrame_.readout);
         app.playFromBrowser(music + "/Two/1.flac");
         check(pump([&] { return bg().open && !bg().opening; }) && app.backgroundRestoreSlot_ >= 0, "music opens in the side panel again");
+        // A lookup of its lyrics (in the cache only, so that no test asks the network) ends with it.
+        OnlineLyricsQuery query;
+        query.artist = "Tester";
+        query.title = "Two 1";
+        app.onlineLyrics_.request(App::kBackgroundMusicSlot, 987654, query, /*cacheOnly=*/true, /*force=*/false);
+        check(app.onlineLyrics_.waitIdleForTest(5000), "a lookup of lyrics");
+        app.settings_.setMusicOn(false);
+        app.updateMusicSwitch();
+        uint64_t token = 0;
+        OnlineLyricsResult lyrics;
+        check(!app.onlineLyrics_.take(App::kBackgroundMusicSlot, token, lyrics), "is dropped when Music is turned off");
+        app.settings_.setMusicOn(true);
+        app.playFromBrowser(music + "/Two/1.flac");
+        pump([&] { return bg().open && !bg().opening; });
         app.settings_.setMusicOn(false);
         app.playFromBrowser(music + "/Two/2.flac");  // (a screen opens in the same frame)
         pump([&] { return app.backgroundRestoreSlot_ < 0 && app.screens_[0].open && !app.screens_[0].opening; });
@@ -1473,6 +1757,7 @@ int main(int argc, char** argv) {
     testPlaying();
     testPlaylists();
     testRecent();
+    testPlaces();
     testFolders();
     testSearch();
     testPanelLibrary();
