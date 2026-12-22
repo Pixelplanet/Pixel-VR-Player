@@ -1552,7 +1552,56 @@ std::shared_ptr<const MusicSnapshot> madeUpLibrary(bool empty) {
         const bool away = a.roots == std::vector<uint32_t>{1};
         s->albumStates.push_back({away ? MusicAvailability::None : MusicAvailability::All, away ? 1 : -1});
     }
+    if (empty) return s;
+    s->roots = {{"/home/x/Music", MusicRootState::Ready, 1250},
+                {"smb://nas/Albums", MusicRootState::Unavailable, 5118},
+                {"/run/media/card/Music", MusicRootState::Ready, 634},
+                {"sftp://attic/tapes/Old Recordings and Other Things", MusicRootState::NeedsLogin, 112}};
+    const auto played = [&](int album, const char* list) {
+        MusicPlayedList p;
+        p.album = album;
+        p.source.kind = list ? MusicSource::Kind::Playlist : MusicSource::Kind::Album;
+        if (list) p.source.playlist = list;
+        s->playedLists.push_back(std::move(p));
+    };
+    played(4, nullptr);
+    played(-1, "/p/Evening Walk.m3u8");
+    played(1, nullptr);
+    played(9, nullptr);
+    played(-1, "/p/Songs for the Long Way Home.m3u8");
+    played(12, nullptr);
     return s;
+}
+
+std::shared_ptr<const PlaylistTable> madeUpPlaylists(const MusicLibrary& lib) {
+    auto t = std::make_shared<PlaylistTable>();
+    t->loaded = true;
+    const auto add = [&](const std::string& path, int songs, int step) -> PlaylistInfo& {
+        PlaylistInfo p;
+        p.path = path;
+        p.id = playlistId(path);
+        p.name = path.substr(path.rfind('/') + 1, path.rfind('.') - path.rfind('/') - 1);
+        for (int i = 0; i < songs; ++i) {
+            const MusicTrack& m = lib.track(static_cast<uint32_t>(i * step) % static_cast<uint32_t>(lib.size()));
+            p.songs.push_back({m.path, m.title, m.duration, false});
+        }
+        t->lists.push_back(std::move(p));
+        return t->lists.back();
+    };
+    PlaylistInfo& walk = add("/p/Evening Walk.m3u8", 24, 29);
+    walk.songs[2] = {"/gone/a.flac", "Deleted Song", 201.0, true};
+    walk.songs[4] = {"/elsewhere/b.flac", "Not in the library", 0.0, false};
+    add("/p/Songs for the Long Way Home.m3u8", 112, 13);
+    add("/q/Workout.m3u", 31, 1).linked = true;
+    PlaylistInfo& gone = add("/q/Old Favourites.m3u", 0, 1);
+    gone.linked = true;
+    gone.available = false;
+    PlaylistInfo& away = add("smb://nas/lists/Party.m3u8", 18, 17);
+    away.linked = true;
+    away.available = false;
+    add("/p/Quiet.m3u8", 9, 31);
+    add("/p/Empty.m3u8", 0, 1);
+    return t;
 }
 
 void libraryPictures(Rig& rig, const std::string& dir) {
@@ -1562,7 +1611,19 @@ void libraryPictures(Rig& rig, const std::string& dir) {
     r.setPanelCurve(0.0f);
     r.setMusicTab(true);
     const auto full = madeUpLibrary(false), none = madeUpLibrary(true);
-    const auto progress = std::make_shared<const std::vector<MusicRootProgress>>();
+    const auto lists = madeUpPlaylists(*full->library);
+    auto checked = std::make_shared<std::vector<MusicRootProgress>>();
+    for (const MusicRoot& root : full->roots) {
+        MusicRootProgress p;
+        p.path = root.path;
+        p.lastChecked = 1700000000;
+        checked->push_back(p);
+    }
+    checked->back().firstScan = checked->back().scanning = false;
+    (*checked)[2].scanning = true;
+    (*checked)[2].toRead = 634;
+    (*checked)[2].read = 420;
+    const std::shared_ptr<const std::vector<MusicRootProgress>> progress = checked;
     const auto idOf = [&](const char* title) {
         const auto& albums = full->library->albums();
         for (uint32_t i = 0; i < albums.size(); ++i) {
@@ -1578,6 +1639,13 @@ void libraryPictures(Rig& rig, const std::string& dir) {
         bool music, scan;
     };
     const uint64_t artist = full->library->artists()[2].id;  // (one with several albums)
+    const auto section = [](ml::Section to) { return [to](ml::View& v) { v.openSection(to); }; };
+    const auto list = [](const char* path) { return [path](ml::View& v) { v.openPlaylist(playlistId(path)); }; };
+    const auto awayAlbum = [&](ml::View& v) {
+        for (uint32_t i = 0; i < full->library->albums().size(); ++i) {
+            if (full->albumState(i).available == MusicAvailability::None) { v.openAlbum(full->library->albums()[i].id); return; }
+        }
+    };
     const auto nothing = [](ml::View&) {};
     const Shot shots[] = {
         {"albums_120", full, nothing, 1.2f, true, false},
@@ -1594,6 +1662,22 @@ void libraryPictures(Rig& rig, const std::string& dir) {
         {"empty_120", none, nothing, 1.2f, false, false},
         {"empty_175", none, nothing, 1.75f, false, false},
         {"reading_120", none, nothing, 1.2f, false, true},
+        {"playlists_120", full, section(ml::Section::Playlists), 1.2f, true, false},
+        {"playlists_085", full, section(ml::Section::Playlists), 0.85f, true, false},
+        {"playlists_175", full, section(ml::Section::Playlists), 1.75f, true, false},
+        {"playlist_120", full, list("/p/Evening Walk.m3u8"), 1.2f, true, false},
+        {"playlist_100", full, list("/p/Evening Walk.m3u8"), 1.0f, false, false},
+        {"playlist_175", full, list("/p/Songs for the Long Way Home.m3u8"), 1.75f, true, false},
+        {"playlist_away_120", full, list("smb://nas/lists/Party.m3u8"), 1.2f, false, false},
+        {"recent_120", full, section(ml::Section::Recent), 1.2f, true, false},
+        {"recent_085", full, section(ml::Section::Recent), 0.85f, true, false},
+        {"recent_175", full, section(ml::Section::Recent), 1.75f, true, false},
+        {"folders_120", full, section(ml::Section::Folders), 1.2f, true, false},
+        {"folders_085", full, section(ml::Section::Folders), 0.85f, true, false},
+        {"folders_175", full, section(ml::Section::Folders), 1.75f, true, false},
+        {"album_away_120", full, awayAlbum, 1.2f, true, false},
+        {"album_away_175", full, awayAlbum, 1.75f, true, false},
+        {"no_playlists_120", none, section(ml::Section::Playlists), 1.2f, true, false},
     };
     for (const Shot& s : shots) {
         MusicAppTest::textScale(r, s.textScale);
@@ -1610,11 +1694,15 @@ void libraryPictures(Rig& rig, const std::string& dir) {
             scan.scanning = true;
             roots = std::make_shared<const std::vector<MusicRootProgress>>(1, p);
         }
-        view.update(s.snap, scan, roots);
+        view.update(s.snap, scan, roots, s.snap == full ? lists : std::make_shared<const PlaylistTable>(PlaylistTable{true, {}}));
         s.go(view);
         ml::FrameInput in;
         in.textScale = s.textScale;
         in.musicOpen = s.music;
+        in.now = 1700000000 + 3600;
+        in.placeName = [](const std::string& p) {
+            return std::string(p.rfind("smb://nas", 0) == 0 ? "Shelf Server" : p.rfind("/run/media", 0) == 0 ? "SD card" : "");
+        };
         if (s.snap->library->size() > 0) {
             const int a = view.pageAlbum();
             if (a >= 0) in.playing = full->library->track(full->library->albums()[static_cast<std::size_t>(a)].tracks[3]).path;

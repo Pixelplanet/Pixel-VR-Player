@@ -6,6 +6,7 @@
 
 #include "app/app.hpp"
 #include "app/music_library_view.hpp"
+#include "app/music_playlists.hpp"
 #include "app/music_row_covers.hpp"
 #include "gfx/hub_rail.hpp"
 #include "media/scrub_preview.hpp"
@@ -107,6 +108,73 @@ static uint64_t artistId(const MusicSnapshot& s, const std::string& name) {
     for (const MusicArtist& a : s.library->artists()) if (a.name == name) return a.id;
     return 0;
 }
+// Playlists: two of the library's songs (one with 30, with a missing song and one the library does not know), a
+// linked one, one whose file is gone, one on a share that is away, an empty one and one only the history knows.
+static std::shared_ptr<const PlaylistTable> playlists() {
+    auto t = std::make_shared<PlaylistTable>();
+    t->loaded = true;
+    const auto add = [&](const std::string& path, int songs, int64_t modified) -> PlaylistInfo& {
+        PlaylistInfo p;
+        p.path = path;
+        p.id = playlistId(path);
+        p.name = fs::path(path).stem().string();
+        p.modified = modified;
+        for (int i = 0; i < songs; ++i) {
+            p.songs.push_back({"/m/a" + std::to_string(i % 23) + "/" + std::to_string(1 + i / 23) + ".mp3", "entry " + std::to_string(i), 100.0, false});
+        }
+        t->lists.push_back(p);
+        return t->lists.back();
+    };
+    PlaylistInfo& big = add("/p/Evening Walk.m3u8", 30, 50);
+    big.songs[3] = {"/m/gone.mp3", "Not there", 60.0, true};
+    big.songs[4] = {"/elsewhere/new.mp3", "Unknown song", 0.0, false};
+    add("/p/A short one.m3u8", 3, 90);
+    add("/q/Linked with quite a long name.m3u", 12, 10).linked = true;
+    PlaylistInfo& gone = add("/q/Gone.m3u", 0, 0);
+    gone.linked = true;
+    gone.available = false;
+    PlaylistInfo& away = add("smb://nas/lists/Far away.m3u8", 4, 0);
+    away.linked = true;
+    away.available = false;
+    add("/p/Nothing in it.m3u8", 0, 20);
+    add("/p/Zz.m3u8", 2, 5);
+    add("/elsewhere/Only played.m3u8", 6, 1).listed = false;
+    return t;
+}
+static std::shared_ptr<const MusicSnapshot> withHistory(const std::shared_ptr<const MusicSnapshot>& from) {
+    auto s = std::make_shared<MusicSnapshot>(*from);
+    const auto album = [&](const std::string& title) {
+        for (std::size_t i = 0; i < s->library->albums().size(); ++i) {
+            if (s->library->albums()[i].title == title) s->playedLists.push_back({{MusicSource::Kind::Album, s->library->albums()[i].id, "", title}, "", 0, static_cast<int>(i)});
+        }
+    };
+    const auto list = [&](const std::string& path) { s->playedLists.push_back({{MusicSource::Kind::Playlist, 0, path, ""}, "", 0, -1}); };
+    album("Album 3");
+    list("/p/Evening Walk.m3u8");
+    list("/elsewhere/Only played.m3u8");
+    list("/nowhere/never read.m3u8");
+    album("Far");
+    s->playedLists.push_back({{MusicSource::Kind::Album, 12345, "", "Not in the library"}, "", 0, -1});
+    album("Album 9");
+    album("Album 10");
+    album("Album 11");
+    return s;
+}
+static std::shared_ptr<const std::vector<MusicRootProgress>> rootsNow(const std::shared_ptr<const MusicSnapshot>& s, bool scanning = false) {
+    auto v = std::make_shared<std::vector<MusicRootProgress>>();
+    for (const MusicRoot& r : s->roots) {
+        MusicRootProgress p;
+        p.path = r.path;
+        p.lastChecked = 1700000000;
+        v->push_back(p);
+    }
+    if (scanning) {
+        v->front().scanning = v->front().firstScan = true;
+        v->front().toRead = 1250;
+        v->front().read = 420;
+    }
+    return v;
+}
 static const auto kNoRoots = std::make_shared<const std::vector<MusicRootProgress>>();
 static std::string join(const std::vector<std::string>& v) {
     std::string out;
@@ -118,6 +186,8 @@ static std::string titles(const Frame& f, Element::Kind kind) {
     for (const Element& e : f.elements) if (e.kind == kind) v.push_back(e.title);
     return join(v);
 }
+
+static std::string joinForTest(const std::string& a, const std::string& b) { return a + " \xC2\xB7 " + b; }
 
 // ---- layout and targets --------------------------------------------------------------------------------
 
@@ -143,6 +213,11 @@ static void layoutOf(const Frame& f, const std::string& name) {
             worst += " out:" + e.title;
         }
         for (std::size_t k = i + 1; k < f.elements.size(); ++k) {
+            const auto onRow = [](const Element& row, const Element& b) {  // (a folder's buttons lie on its row)
+                return row.kind == Element::Kind::FolderRow && b.kind == Element::Kind::Button && row.r.contains(b.r.left(), b.r.top()) &&
+                       row.r.contains(b.r.right(), b.r.bottom());
+            };
+            if (onRow(e, f.elements[k])) continue;
             if (overlap(e.r, f.elements[k].r)) {
                 ++overlaps;
                 worst += " over:" + e.title + "/" + f.elements[k].title;
@@ -186,8 +261,10 @@ static void layoutOf(const Frame& f, const std::string& name) {
 
 static void testLayout() {
     std::printf("== pages: layout and targets\n");
-    const auto s = snapshot(bigLibrary());
+    const auto s = withHistory(snapshot(bigLibrary()));
     const auto none = snapshot({});
+    const auto lists = playlists();
+    const auto list = [&](const char* path) { return playlistId(path); };
     const std::pair<const char*, std::function<void(View&)>> pages[] = {
         {"albums", [](View&) {}},
         {"albums, scrolled", [](View& v) { v.scrollTo(1.0f, 1.0f); }},
@@ -199,6 +276,15 @@ static void testLayout() {
         {"artist", [&](View& v) { v.openArtist(artistId(*s, "Artist 1")); }},
         {"artist, the end", [&](View& v) { v.openArtist(artistId(*s, "Artist 1")); v.scrollTo(1.0f, 1.0f); }},
         {"artist without albums", [&](View& v) { v.openArtist(artistId(*s, "Only Here")); }},
+        {"playlists", [](View& v) { v.openSection(Section::Playlists); }},
+        {"playlist", [&](View& v) { v.openPlaylist(list("/p/Evening Walk.m3u8")); }},
+        {"playlist, the end", [&](View& v) { v.openPlaylist(list("/p/Evening Walk.m3u8")); v.scrollTo(1.0f, 1.0f); }},
+        {"playlist that is gone", [&](View& v) { v.openPlaylist(list("/q/Gone.m3u")); }},
+        {"playlist that is away", [&](View& v) { v.openPlaylist(list("smb://nas/lists/Far away.m3u8")); }},
+        {"playlist without songs", [&](View& v) { v.openPlaylist(list("/p/Nothing in it.m3u8")); }},
+        {"recent", [](View& v) { v.openSection(Section::Recent); }},
+        {"recently played", [](View& v) { v.openSection(Section::Recent); v.openShowAll(0); }},
+        {"folders", [](View& v) { v.openSection(Section::Folders); }},
     };
     for (const float ts : {0.85f, 1.0f, 1.2f, 1.4f, 1.45f, 1.75f}) {
         for (const bool music : {false, true}) {
@@ -208,13 +294,17 @@ static void testLayout() {
             const std::string at = " at " + std::to_string(static_cast<int>(std::lround(ts * 100))) + " %" + (music ? ", music open" : "");
             for (const auto& [name, go] : pages) {
                 View v;
-                v.update(s, {}, kNoRoots);
+                v.update(s, {}, rootsNow(s, true), lists);
                 go(v);
                 layoutOf(v.frame(in), name + at);
             }
             View v;
             v.update(none, {}, kNoRoots);
             layoutOf(v.frame(in), "no music" + at);
+            for (const Section sec : {Section::Playlists, Section::Recent}) {
+                v.openSection(sec);
+                layoutOf(v.frame(in), std::string("no ") + sectionName(sec) + at);
+            }
         }
     }
 }
@@ -333,8 +423,11 @@ static void testTexts() {
     MusicScanProgress scan;
     v.update(none, scan, kNoRoots);
     Frame f = v.frame(in);
-    check(f.message == "No music yet" && f.find(kHitCheckAgain) && f.enterLabel == "Check Again" && v.page().button == kHitCheckAgain, "no music: Check Again");
+    check(f.message == "No music yet" && f.find(kHitCheckAgain) && f.find(kHitAddFolder)->focused && f.enterLabel == "Add Folder", "no music: Add Folder, Check Again");
     check(v.moveFocus(0, -1, 1, false) == Edge::Up && v.moveFocus(-1, 0, 1, false) == Edge::Left, "its edges");
+    v.moveFocus(1, 0, 1, false);
+    check(v.frame(in).enterLabel == "Check Again" && v.page().button == kHitCheckAgain, "right: Check Again");
+    v.moveFocus(-1, 0, 1, false);
     scan.scanning = true;
     MusicRootProgress r;
     r.path = "/home/x/Music";
@@ -401,7 +494,7 @@ static void testPlaying() {
         return join(v);
     };
     OptionsInput o;
-    check(names(o) == "Sort by Name|Sort by Artist|Sort by Newest|Check for New Music", "Options: nothing chosen", names(o));
+    check(names(o) == "Sort by Name|Sort by Artist|Sort by Newest|Check for New Music|Add Folder", "Options: nothing chosen", names(o));
     o.subject = Subject::Album;
     check(names(o) == "Open|Play|Shuffle|Add to Playlist|Go to Artist|Show in Files", "an album", names(o));
     o.musicOpen = o.onOwnPage = true;
@@ -414,6 +507,24 @@ static void testPlaying() {
     o.playable = false;
     check(names(o) == "Go to Album|Show in Files", "a song that is away", names(o));
 
+    o = {};
+    o.page = Page::Kind::Playlists;
+    check(names(o) == "Sort by Name|Sort by Newest|Check for New Music|Add Folder", "nothing chosen among the playlists", names(o));
+    o.subject = Subject::Playlist;
+    check(names(o) == "Open|Play|Shuffle|Rename|Delete", "a playlist", names(o));
+    o.linked = o.musicOpen = o.onOwnPage = true;
+    check(names(o) == "Play|Shuffle|Play Next|Add to Queue|Remove from Playlists", "a linked one's page while music is open", names(o));
+    o.playable = false;
+    check(names(o) == "Remove from Playlists", "a linked one that is gone", names(o));
+    o = {};
+    o.page = Page::Kind::Playlist;
+    o.subject = Subject::PlaylistSong;
+    check(names(o) == "Play|Add to Playlist|Go to Album|Go to Artist|Show in Files", "a playlist's song", names(o));
+    o.hasAlbum = o.hasArtist = false;
+    check(names(o) == "Play|Add to Playlist|Show in Files", "one that is not in the library", names(o));
+    o.subject = Subject::Folder;
+    check(names(o) == "Show in Files|Check for New Music|Remove from Library", "a library folder", names(o));
+
     auto place = [](const std::vector<std::string>& paths) {
         const FilesPlace f = filesPlace(paths);
         return f.folder + " > " + f.entry;
@@ -423,6 +534,273 @@ static void testPlaying() {
           place({"/m/ab/1.mp3", "/m/a/1.mp3"}));
     check(place({"smb://nas/m/x/1.mp3"}) == "smb://nas/m/x > smb://nas/m/x/1.mp3" && filesPlace({"smb://nas/m/1.mp3", "/m/1.mp3"}).folder.empty() && filesPlace({}).folder.empty(),
           "a share's address; nothing in common");
+}
+
+// ---- playlists, Recent, Folders ----------------------------------------------------------------------------
+
+static void testPlaylists() {
+    std::printf("== playlists\n");
+    const auto s = snapshot(bigLibrary());
+    auto lists = playlists();
+    View v;
+    FrameInput in;
+    v.update(s, {}, kNoRoots, nullptr);
+    v.openSection(Section::Playlists);
+    check(v.frame(in).message == "Reading your playlists", "before they are read");
+    v.update(s, {}, kNoRoots, lists);
+    Frame f = v.frame(in);
+    check(titles(f, Element::Kind::Card) == "A short one|Evening Walk|Far away|Gone|Linked with quite a long name|Nothing in it|Zz" && f.readout == "1-7 of 7",
+          "by name; not the ones only the history knows", titles(f, Element::Kind::Card));
+    check(f.headerHits() == std::vector<int>({10, 12}) && f.find(10)->selected, "sorted by name or newest");
+    const Element* walk = f.find(kHitItem + 1);
+    check(walk->line2 == "30 songs" && walk->line3.empty() && walk->parts.empty() && !walk->coverKey.empty(), "songs, no length while one is not known; one cover: that one",
+          walk->line2);
+    check(f.find(kHitItem)->line2 == joinForTest("3 songs", "10 min"), "songs and length", f.find(kHitItem)->line2);
+    const Element* gone = f.find(kHitItem + 3);
+    check(gone->tag == "Unavailable" && gone->line2 == "File not found" && gone->dimmed && gone->actionHit == kHitNone, "a file that is gone");
+    check(f.find(kHitItem + 2)->line2 == "Not reachable" && f.find(kHitItem + 4)->tag == "Linked" && f.find(kHitItem + 5)->actionHit == kHitNone, "one on a share that is away; a linked one; an empty one");
+    v.setPlaylistSort(AlbumSort::Newest);
+    f = v.frame(in);
+    check(titles(f, Element::Kind::Card).rfind("A short one|Evening Walk|Nothing in it|Linked", 0) == 0 && f.find(12)->selected && v.sort() == AlbumSort::Name,
+          "newest first, Albums keep their own order", titles(f, Element::Kind::Card));
+
+    v.focusHit(kHitItem + 1);
+    check(v.playlistAt(1) && v.openPlaylist(v.playlistAt(1)->id), "a playlist opens");
+    in.musicOpen = true;
+    in.playing = "/m/a5/1.mp3";
+    f = v.frame(in);
+    check(join(f.crumbs) == "Music|Playlists|Evening Walk" && f.total == 30 && f.find(kHitItem)->title == "Song 1" && f.find(kHitItem)->line2 == "Artist 0" &&
+              f.find(kHitItem)->number == "1" && f.find(kHitItem)->picture.hw > 0.0f, "its page: each song with artist and place for a cover", join(f.crumbs));
+    check(f.find(kHitItem + 3)->dimmed && f.find(kHitItem + 3)->actionHit == kHitNone && f.find(kHitItem + 4)->title == "Unknown song" && !f.find(kHitItem + 4)->dimmed,
+          "a missing song is grey, one the library does not know plays");
+    check(f.find(kHitItem + 5)->playing && !f.find(kHitItem)->playing, "the song that plays");
+    check(!f.find(kHitArtistLink) && f.find(kHitPlay) && f.find(kHitShuffle), "Play and Shuffle, no artist link");
+    const PlaylistInfo& p = *v.pagePlaylist();
+    StartPlan plan = planPlaylist(v, p, 5);
+    check(plan.paths.size() == 29 && plan.at == 4 && plan.paths[4] == "/m/a5/1.mp3" && planPlaylist(v, p, 3).paths.empty(), "from a song; the missing one is left out");
+
+    // Changes while it is open.
+    v.focusHit(kHitItem + 7);
+    auto changed = std::make_shared<PlaylistTable>(*lists);
+    changed->lists[0].songs.erase(changed->lists[0].songs.begin() + 1);
+    v.update(s, {}, kNoRoots, changed);
+    check(v.focusedItem() == 6 && v.frame(in).total == 29, "a song taken out: the focus stays on its song", std::to_string(v.focusedItem()));
+    auto renamed = std::make_shared<PlaylistTable>(*changed);
+    renamed->lists[0].path = "/p/Night Walk.m3u8";
+    renamed->lists[0].name = "Night Walk";
+    renamed->lists[0].id = playlistId("/p/Night Walk.m3u8");
+    v.playlistRenamed(playlistId("/p/Evening Walk.m3u8"), renamed->lists[0].id);
+    v.update(s, {}, kNoRoots, renamed);
+    check(join(v.frame(in).crumbs) == "Music|Playlists|Night Walk", "renamed: its page stays open", join(v.frame(in).crumbs));
+    v.back();
+    check(v.playlistAt(v.focusedItem()) && v.playlistAt(v.focusedItem())->name == "Night Walk", "and it keeps the focus below");
+    v.openPlaylist(renamed->lists[0].id);
+    auto deleted = std::make_shared<PlaylistTable>(*renamed);
+    deleted->lists.erase(deleted->lists.begin());
+    v.update(s, {}, kNoRoots, deleted);
+    check(v.page().kind == Page::Kind::Playlists && v.frame(in).readout == "1-6 of 6", "deleted: its page closes");
+
+    v.openPlaylist(playlistId("smb://nas/lists/Far away.m3u8"));
+    in.placeName = [](const std::string&) { return std::string("Shelf Server"); };
+    f = v.frame(in);
+    bool said = false;
+    for (const Element& e : f.elements) said = said || (e.warn && e.title == "Shelf Server is not reachable");
+    check(said && f.find(kHitRetry) && !f.find(kHitPlay) && v.pageBlocked(), "one that is away: why, and Try Again");
+    v.moveFocus(-1, 0, 1, true);
+    check(v.page().button == kHitRetry, "left of its songs: Try Again");
+
+    // Four different covers.
+    std::vector<MusicLibrary::Item> items;
+    MusicLibrary::FolderCovers covers;
+    auto four = std::make_shared<PlaylistTable>();
+    four->loaded = true;
+    PlaylistInfo q;
+    q.path = "/p/four.m3u8";
+    q.id = playlistId(q.path);
+    q.name = "four";
+    for (int i = 0; i < 6; ++i) {
+        const std::string dir = "/m/c" + std::to_string(i / 2 * 2 + i % 2);
+        items.push_back(song(dir + "/1.mp3", "x", "A", "C" + std::to_string(i), "A", 1));
+        covers[dir] = {"cover.jpg", static_cast<uint64_t>(i + 1)};
+        q.songs.push_back({dir + "/1.mp3", "x", 0.0, false});
+    }
+    four->lists.push_back(q);
+    auto fs4 = std::make_shared<MusicSnapshot>();
+    fs4->loaded = true;
+    fs4->library = MusicLibrary::build(std::move(items), covers);
+    View w;
+    w.update(fs4, {}, kNoRoots, four);
+    w.openSection(Section::Playlists);
+    f = w.frame({});
+    check(f.find(kHitItem)->parts.size() == 4 && f.find(kHitItem)->parts[0].cover == "/m/c0/cover.jpg" && f.find(kHitItem)->line2 == joinForTest("6 songs", "20 min"), "four covers make its picture");
+    View none;
+    none.update(s, {}, kNoRoots, std::make_shared<const PlaylistTable>(PlaylistTable{true, {}}));
+    none.openSection(Section::Playlists);
+    f = none.frame({});
+    check(f.message == "No playlists yet" && !f.messageLine.empty() && f.headerHits().empty(), "no playlists: how to make one");
+    check(none.moveFocus(-1, 0, 1, false) == Edge::Left && none.moveFocus(0, -1, 1, false) == Edge::Up, "its edges");
+}
+
+static void testRecent() {
+    std::printf("== Recent\n");
+    const auto s = withHistory(snapshot(bigLibrary()));
+    const auto lists = playlists();
+    View v;
+    FrameInput in;
+    v.update(s, {}, kNoRoots, lists);
+    v.openSection(Section::Recent);
+    Frame f = v.frame(in);
+    check(titles(f, Element::Kind::Heading) == "RECENTLY PLAYED|RECENTLY ADDED" && f.total == 4 && f.perPage == 4 && f.readout.empty(), "two rows, all on view",
+          titles(f, Element::Kind::Heading) + std::to_string(f.perPage));
+    check(titles(f, Element::Kind::Card) == "Album 3|Evening Walk|Only played|Far|Album 9|Far|Album 22|Album 21|Album 20|Album 19",
+          "played: albums and playlists, without what is not there; added: the newest", titles(f, Element::Kind::Card));
+    check(v.focusedItem() == 1 && f.find(kHitItem + 2)->line2 == joinForTest("Playlist", "30 songs") && f.find(kHitItem + 1)->line3.empty(), "starts on the first cover");
+    check(titles(f, Element::Kind::Button) == "Show all|Show all", "both rows have more");
+    v.moveFocus(0, 1, 1, false);
+    check(v.focusedItem() == 7, "down: from cover to cover", std::to_string(v.focusedItem()));
+    v.moveFocus(0, -1, 1, false);
+    check(v.focusedItem() == 6 && v.frame(in).enterLabel == "Open", "up: Show all in between", std::to_string(v.focusedItem()));
+    v.moveFocus(0, -1, 1, false);
+    check(v.focusedItem() == 5, "then the row above it", std::to_string(v.focusedItem()));
+    v.moveFocus(0, -1, 1, false);
+    check(v.focusedItem() == 0 && v.moveFocus(0, -1, 1, false) == Edge::Up && v.moveFocus(-1, 0, 1, false) == Edge::Left, "and its Show all, the last thing up there");
+    check(!v.openShowAll(1) && v.openShowAll(0), "it opens the whole list");
+    f = v.frame(in);
+    check(join(f.crumbs) == "Music|Recent|Recently played" && f.readout == "1-7 of 7", "with a page of its own", join(f.crumbs) + f.readout);
+    v.back();
+    check(v.focusedItem() == 0 && v.openShowAll(6) && v.frame(in).readout == "1-10 of 27", "recently added", v.frame(in).readout + " " + std::to_string(v.focusedItem()));
+    v.back();
+    const auto plain = snapshot(bigLibrary());
+    v.update(plain, {}, kNoRoots, lists);
+    check(titles(v.frame(in), Element::Kind::Heading) == "RECENTLY PLAYED|RECENTLY ADDED", "nothing moves while it is open");
+    v.openSection(Section::Recent);
+    f = v.frame(in);
+    check(titles(f, Element::Kind::Heading) == "RECENTLY ADDED" && v.focusedItem() == 1, "nothing played yet: only what was added", titles(f, Element::Kind::Heading) + std::to_string(v.focusedItem()));
+}
+
+static void testFolders() {
+    std::printf("== Folders, and albums that are away\n");
+    auto snap = std::make_shared<MusicSnapshot>(*snapshot(bigLibrary()));
+    snap->roots = {{"/home/x/Music", MusicRootState::Ready, 1250}, {"smb://nas/Albums", MusicRootState::Ready, 5118}, {"smb://attic/old/Old Recordings", MusicRootState::Unavailable, 112},
+                   {"sftp://host/x/Tapes", MusicRootState::NeedsLogin, 1}, {"/run/media/card/Music", MusicRootState::Unavailable, 0}};
+    auto roots = std::make_shared<std::vector<MusicRootProgress>>(*rootsNow(snap, true));
+    const int64_t now = 1700000000 + 60;
+    View v;
+    FrameInput in;
+    in.now = now;
+    in.placeName = [](const std::string& p) { return p.rfind("smb://nas", 0) == 0 ? std::string("Shelf Server") : std::string(); };
+    v.update(snap, {}, roots, playlists());
+    v.openSection(Section::Folders);
+    Frame f = v.frame(in);
+    std::vector<const Element*> rows;
+    for (const Element& e : f.elements) if (e.kind == Element::Kind::FolderRow) rows.push_back(&e);
+    check(rows.size() == 5 && f.headerHits() == std::vector<int>{kHitAddFolder} && f.readout.empty(), "a row for each, Add Folder above");
+    if (rows.size() != 5) return;
+    check(rows[0]->title == "Music" && rows[0]->line2 == "This headset" && rows[0]->line3 == "1,250 songs" && rows[0]->status == "Reading: 420 of 1,250" &&
+              std::fabs(rows[0]->progress - 0.336f) < 0.001f, "one that is being read", rows[0]->status);
+    check(rows[1]->title == "Albums" && rows[1]->line2 == joinForTest("Shelf Server", "network share") && rows[1]->status.rfind("Checked today, ", 0) == 0 && !rows[1]->warn,
+          "one that was read", rows[1]->line2 + " " + rows[1]->status);
+    check(rows[2]->title == "Old Recordings" && rows[2]->line2 == joinForTest("attic", "network share") && rows[2]->status == "Not reachable" && rows[2]->warn, "one that is away",
+          rows[2]->line2);
+    check(rows[3]->status == "Sign-in needed" && rows[4]->status == "Not connected" && rows[4]->line2 == "Removable drive", "one that needs a sign-in; a drive that is not there");
+    check(!f.find(kHitItemRetry + 1) && f.find(kHitItemRetry + 2)->title == "Try Again" && f.find(kHitItemRetry + 3)->title == "Sign In" && f.find(kHitItemRemove)->title == "Remove",
+          "Remove on each, Try Again or Sign In where it helps");
+    check(f.focusedName == joinForTest("5 folders", "290 songs") && f.enterLabel == "Open", "the bottom line", f.focusedName);
+    check(checkedText(0, now) == "Not checked yet" && checkedText(now - 86400, now).rfind("Checked yesterday, ", 0) == 0 && checkedText(now - 20 * 86400, now).rfind("Checked 2", 0) == 0,
+          "when it was read", checkedText(now - 20 * 86400, now));
+    // Focus: the row, then its buttons.
+    v.moveFocus(1, 0, 1, false);
+    check(v.page().button == kHitItemRemove && v.focusedItem() == -1 && v.subjectItem() == 0, "right: its Remove");
+    v.moveFocus(0, 1, 1, false);
+    v.moveFocus(0, 1, 1, false);
+    check(v.page().button == kHitItemRemove + 2 && v.frame(in).find(kHitItemRemove + 2)->focused, "down stays in the column");
+    v.moveFocus(-1, 0, 1, false);
+    check(v.page().button == kHitItemRetry + 2, "left: Try Again");
+    v.moveFocus(-1, 0, 1, false);
+    check(v.focusedItem() == 2 && v.moveFocus(-1, 0, 1, false) == Edge::Left, "then the row, then the rail");
+    for (int i = 0; i < 9; ++i) v.moveFocus(0, 1, 1, false);
+    check(v.focusedItem() == 4, "down to the last one");
+    for (int i = 0; i < 4; ++i) v.moveFocus(0, -1, 1, false);
+    check(v.focusedItem() == 0 && v.moveFocus(0, -1, 1, false) == Edge::Up, "up: Add Folder");
+    v.focusHit(kHitItemRetry + 2);
+    auto back = std::make_shared<MusicSnapshot>(*snap);
+    back->roots[2].state = MusicRootState::Ready;
+    v.update(back, {}, roots, playlists());
+    v.frame(in);
+    check(v.page().button == kHitNone && v.focusedItem() == 2, "it can be reached again: the button goes, the focus stays on the row");
+    v.focusHit(kHitItemRemove + 2);
+    back = std::make_shared<MusicSnapshot>(*back);
+    back->roots.erase(back->roots.begin());
+    v.update(back, {}, roots, playlists());
+    check(v.page().button == kHitItemRemove + 1 && v.folderAt(v.subjectItem()) == 1, "a folder removed above: the focus goes along", std::to_string(v.page().button));
+
+    // An album on a share that is away.
+    auto away = std::make_shared<MusicSnapshot>(*snapshot(bigLibrary()));
+    View a;
+    a.update(away, {}, kNoRoots, playlists());
+    a.openAlbum(albumId(*away, "Far"));
+    auto said = [&] {
+        std::string out;
+        for (const Element& e : a.frame(in).elements) if (e.warn) out += e.title;
+        return out;
+    };
+    f = a.frame(in);
+    check(said() == "Shelf Server is not reachable" && f.find(kHitRetry)->title == "Try Again" && !f.find(kHitPlay) && f.find(kHitItem + 1)->dimmed && a.blockedRoot() == 1,
+          "it still lists its songs, says why and offers Try Again", said());
+    a.moveFocus(-1, 0, 1, false);
+    a.moveFocus(0, 1, 1, false);
+    check(a.page().button == kHitMore && a.moveFocus(0, -1, 1, false) == Edge::None && a.page().button == kHitRetry, "Try Again is where Play was");
+    away = std::make_shared<MusicSnapshot>(*away);
+    away->roots[1].state = MusicRootState::NeedsLogin;
+    a.update(away, {}, kNoRoots, playlists());
+    check(said() == "Shelf Server needs a sign-in" && a.frame(in).find(kHitRetry)->title == "Sign In", "or Sign In", said());
+    a.update(snapshot(bigLibrary(), false), {}, kNoRoots, playlists());
+    f = a.frame(in);
+    check(f.find(kHitPlay) && !f.find(kHitRetry) && a.page().button == kHitPlay, "back again: Play, with the focus on it");
+}
+
+static void testPlaylistReader(const std::string& dir) {
+    std::printf("== the playlists' reader\n");
+    const std::string root = dir + "/lists", music = dir + "/songs";
+    fs::create_directories(root);
+    fs::create_directories(music);
+    for (const char* n : {"one.mp3", "two.mp3"}) std::ofstream(music + "/" + n) << "x";
+    const auto write = [&](const std::string& path, const std::string& text) { std::ofstream(path) << text; };
+    write(root + "/Mine.m3u8", "#EXTM3U\n#EXTINF:120,Artist - First\n" + music + "/one.mp3\n" + music + "/missing.mp3\n" + music + "/film.mkv\n" + music +
+                                   "/secret.pvrv\nhttp://radio/x.mp3?token=1\n");
+    write(dir + "/elsewhere.m3u", music + "/two.mp3\n");
+    std::atomic<bool> wait{false};
+    MusicPlaylists::Options o;
+    o.root = root;
+    o.mustWait = [&](const std::string&) { return wait.load(); };
+    MusicPlaylists p(o);
+    check(!p.table()->loaded, "nothing before it is asked");
+    p.refresh({dir + "/elsewhere.m3u", root + "/Mine.m3u8", "/x/private.m3u8.pvrv"});
+    check(p.waitIdleForTest(10s) && p.table()->loaded && p.table()->lists.size() == 2, "the user's own and the history's, nothing private", std::to_string(p.table()->lists.size()));
+    const PlaylistInfo* mine = p.table()->find(playlistId(root + "/Mine.m3u8"));
+    check(mine && mine->name == "Mine" && mine->listed && !mine->linked && mine->available && mine->modified > 0 && mine->songs.size() == 2, "songs only: no film, no vault file, no address with a password in it",
+          mine ? std::to_string(mine->songs.size()) : "");
+    if (!mine || mine->songs.size() != 2) return;
+    check(mine->songs[0].length == 120.0 && !mine->songs[0].missing && mine->songs[1].missing && mine->songs[1].title == "missing", "lengths, titles, what is missing");
+    const PlaylistInfo* other = p.table()->find(playlistId(dir + "/elsewhere.m3u"));
+    check(other && !other->listed && other->songs.size() == 1, "one that was only played");
+    const auto before = p.table();
+    p.refresh({dir + "/elsewhere.m3u"});
+    check(p.waitIdleForTest(10s) && p.table() == before, "nothing changed: the same table");
+    fs::remove(music + "/one.mp3");
+    fs::remove(dir + "/elsewhere.m3u");
+    p.refresh({dir + "/elsewhere.m3u"});
+    p.waitIdleForTest(10s);
+    mine = p.table()->find(playlistId(root + "/Mine.m3u8"));
+    other = p.table()->find(playlistId(dir + "/elsewhere.m3u"));
+    check(mine && mine->songs[0].missing && other && !other->available, "a deleted song, a deleted playlist");
+    // One on a share waits, the local ones do not.
+    wait = true;
+    p.refresh({"smb://127.0.0.1:1/x/far.m3u8"});
+    const auto far = [&] { return p.table()->find(playlistId("smb://127.0.0.1:1/x/far.m3u8")); };
+    check(until([&] { return far() != nullptr; }) && far()->pending && p.table()->find(playlistId(root + "/Mine.m3u8")), "a share's waits for playback");
+    p.reset();
+    check(!p.table()->find(playlistId("smb://127.0.0.1:1/x/far.m3u8")) && p.waitIdleForTest(10s) && p.table()->lists.size() == 1, "reset: forgotten at once, then read anew");
 }
 
 // ---- the rail ---------------------------------------------------------------------------------------------
@@ -457,6 +835,11 @@ static void testRail() {
     check(apart, "their targets never overlap");
     check(down, "the sections stay below the tabs and on the panel");
     check(same, "without Music and with two shortcuts it is the rail as it was");
+    bool places = filesPosOf(kPlaylistsPlace, true) == -1 && filesPosOf(kPlaylistsPlace, false) == kPlaylistsPlace && filesPlaceAt(3, true) == 4 && filesPosOf(-1, true) == -1;
+    for (const bool music : {false, true}) {
+        for (int i = 0; i < (music ? 7 : 8); ++i) places = places && filesPosOf(filesPlaceAt(i, music), music) == i;
+    }
+    check(places, "the places of Files: Playlists only while there is no Music tab");
 }
 
 // ---- covers, settings ---------------------------------------------------------------------------------------
@@ -507,6 +890,16 @@ static void testCovers(const std::string& dir) {
                   return c.state(key) == 1;
               }) && loads == 1 && c.get(key, px) && px.size() == 64u * 64u * 4u,
               "the next session takes it from the disk");
+        const std::vector<MusicRowCovers::Part> four = {{"/m/1/cover.jpg", false}, {"/m/2/cover.jpg", false}, {"/m/3.mp3", true}, {"/m/4/cover.jpg", false}};
+        const std::string mosaic = MusicRowCovers::mosaicKey({"a", "b", "c", "d"});
+        check(until([&] {
+                  c.requestMosaic(mosaic, four);
+                  return c.state(mosaic) == 1;
+              }) && loads == 5 && c.get(mosaic, px) && px.size() == 64u * 64u * 4u && px[0] == 180 && px[(63 * 64 + 63) * 4] == 180 && until([&] { return files() == 2; }),
+              "four covers in one picture, kept on disk too", std::to_string(loads));
+        c.requestMosaic("private", {{"/m/1/cover.jpg", false}, {"/m/x.pvrv", true}});
+        std::this_thread::sleep_for(100ms);
+        check(c.state("private") != 1 && loads == 5, "never with an encrypted file");
         c.clearAll();
         check(c.state(key) == 0 && until([&] { return files() == 0; }), "clearAll: gone from memory and disk");
     }
@@ -517,18 +910,20 @@ static void testSettings(const std::string& home) {
     const std::string conf = home + "/.config/pixelvr/settings.conf";
     {
         SettingsMenu s;
-        check(s.musicLibrary() && sectionFromSetting(s.musicLibrarySection()) == Section::Albums && s.musicAlbumSort() == 0, "on by default, Albums by name");
+        check(s.musicLibrary() && s.musicLibrarySection() < 0 && sectionFromSetting(s.musicLibrarySection()) == Section::Playlists && s.musicAlbumSort() == 0 &&
+                  s.musicPlaylistSort() == 0, "on by default, Playlists first, by name");
         s.setMusicLibrarySection(static_cast<int>(Section::Artists));
         s.setMusicAlbumSort(2);
+        s.setMusicPlaylistSort(2);
     }
     {
         SettingsMenu s;
-        check(sectionFromSetting(s.musicLibrarySection()) == Section::Artists && s.musicAlbumSort() == 2, "section and sort are remembered");
+        check(sectionFromSetting(s.musicLibrarySection()) == Section::Artists && s.musicAlbumSort() == 2 && s.musicPlaylistSort() == 2, "section and sort are remembered");
     }
-    std::ofstream(conf) << "music_library=0\nmusic_library_section=99\nmusic_album_sort=-7\n";
+    std::ofstream(conf) << "music_library=0\nmusic_library_section=99\nmusic_album_sort=-7\nmusic_playlist_sort=1\n";
     {
         SettingsMenu s;
-        check(!s.musicLibrary() && sectionPos(sectionFromSetting(s.musicLibrarySection())) >= 0 && s.musicAlbumSort() >= 0 && s.musicAlbumSort() <= 2,
+        check(!s.musicLibrary() && sectionPos(sectionFromSetting(s.musicLibrarySection())) >= 0 && s.musicAlbumSort() >= 0 && s.musicAlbumSort() <= 2 && s.musicPlaylistSort() == 0,
               "off is remembered, damaged values are harmless");
     }
     fs::remove(conf);
@@ -580,6 +975,10 @@ struct MusicAppTest {
         quiet();
         const auto frame = [&] {
             app.updateMusicIndex();
+            app.pollPlaylistOperations();
+            app.pollPanelPlaylistOpen();
+            std::string played;
+            app.browser_.poll(played);
             app.updateBackgroundMusicPolicy();
             app.pollMediaOpens(std::chrono::steady_clock::now());
             app.publishMusicLibrary();
@@ -592,6 +991,9 @@ struct MusicAppTest {
         };
         app.openMusicTab();
         check(app.musicTabShown() && app.browser_.isOpen(), "the Music tab opens over Files");
+        check(app.musicLibraryView_.section() == Section::Playlists && pump([&] { return app.musicLibraryView_.section() == Section::Recent; }),
+              "the first time without playlists: Recent");
+        app.openMusicSection(Section::Albums);
         check(pump([&] { return app.musicLibraryFrame_.readout == "1-2 of 2"; }), "the index fills it", app.musicLibraryFrame_.readout + app.musicLibraryFrame_.message);
         check(app.musicLibraryFrame_.enterLabel == "Open" && !app.musicLibraryFrame_.find(kHitItem)->offline, "two albums");
 
@@ -631,7 +1033,7 @@ struct MusicAppTest {
                   !app.musicLibraryFrame_.find(kHitItem)->playing, "its row shows that it plays");
         check(pump([&] { return !app.musicIndex_.snapshot()->playedLists.empty() && app.musicIndex_.snapshot()->played.size() == 1; }), "it is in the history");
 
-        check(app.addLibraryTracksToQueue(app.librarySubjectTracks(app.librarySubjectOfItem(0)), false) && bg().queue.size() == 4, "a song joins the queue");
+        check(app.addLibraryPathsToQueue(app.librarySubjectPaths(app.librarySubjectOfItem(0)), false) && bg().queue.size() == 4, "a song joins the queue");
         quiet();
         app.activateMusicHit(kHitShuffle);
         check(app.settings_.musicShuffle() && pump([&] { return bg().open && !bg().opening && bg().queue.size() == 3; }), "Shuffle turns Shuffle on");
@@ -653,6 +1055,113 @@ struct MusicAppTest {
         check(!app.musicTabShown() && app.browser_.isOpen() && app.browser_.currentPath() == music + "/Two", "Show in Files", app.browser_.currentPath());
         app.openMusicTab();
         check(app.musicTabShown(), "and back to the tab");
+
+        // Playlists: save one, start it at a song, rename, delete.
+        app.openMusicSection(Section::Playlists);
+        frame();
+        app.savePlaylistAsNew("Mix", {{music + "/One/1.flac", {}}, {music + "/Two/2.flac", {}}, {music + "/gone.flac", {}}, {music + "/One/3.flac", {}}}, {});
+        check(pump([&] { return app.musicLibraryFrame_.readout == "1-1 of 1" && app.musicLibraryFrame_.find(kHitItem)->title == "Mix"; }), "a saved playlist shows up",
+              app.musicLibraryFrame_.readout);
+        app.activateMusicHit(kHitItem);
+        frame();
+        check(app.musicLibraryView_.page().kind == Page::Kind::Playlist && app.musicLibraryFrame_.find(kHitItem + 1)->title == "Two 2" && app.musicLibraryFrame_.find(kHitItem + 2)->dimmed,
+              "its page, a missing song in grey");
+        quiet();
+        app.settings_.setMusicShuffle(true);
+        app.activateMusicHit(kHitItem + 3);
+        check(pump([&] { return bg().open && !bg().opening && bg().path == music + "/One/3.flac"; }) && bg().queue.size() == 4 && bg().queue.current() == 3 && app.settings_.musicShuffle(),
+              "a song plays the playlist from there; Shuffle stays as it is", bg().path);
+        check(bg().linkedPlaylist && bg().linkedPlaylist->name == "Mix" && app.musicTabShown() && bg().queue.next(false) != 3, "it can be saved back, the hub stays open");
+        check(pump([&] { return !app.musicIndex_.snapshot()->playedLists.empty() && app.musicIndex_.snapshot()->playedLists.front().source.kind == MusicSource::Kind::Playlist; }),
+              "Recently played knows the playlist");
+        quiet();
+        app.activateMusicHit(kHitItem + 2);
+        frame();
+        check(!app.panelPlaylistOpen_ && !bg().open, "the missing song starts nothing");
+        app.activateMusicHit(kHitPlay);
+        check(pump([&] { return bg().open && !bg().opening && bg().path == music + "/One/1.flac"; }) && !app.settings_.musicShuffle() && bg().queue.current() == 0, "Play: in order", bg().path);
+        app.openLibraryMenu(app.librarySubjectOfPage());
+        check(join(app.actionMenu_.options) == "Play|Shuffle|Play Next|Add to Queue|Rename|Delete", "Options of a playlist", join(app.actionMenu_.options));
+        app.changePlaylistLibrary(App::PlaylistLibraryAction::RenameFile, home + "/Music/Playlists/Mix.m3u8", "Mix 2");
+        check(pump([&] { return join(app.musicLibraryFrame_.crumbs) == "Music|Playlists|Mix 2"; }), "renamed, its page stays", join(app.musicLibraryFrame_.crumbs));
+        app.openMusicSection(Section::Recent);
+        frame();
+        check(app.musicLibraryFrame_.find(kHitItem) != nullptr, "Recent");
+        app.openMusicSection(Section::Playlists);
+        frame();
+        app.musicLibraryView_.openPlaylist(playlistId(home + "/Music/Playlists/Mix 2.m3u8"));
+        app.openLibraryMenu(app.librarySubjectOfPage());
+        app.chooseLibraryMenu("Delete", in);
+        check(app.actionMenu_.visible && app.actionMenu_.page == menupage::Confirm && app.actionMenu_.selectedOption == 1, "Delete asks first");
+        if (app.confirmYes_) app.confirmYes_();
+        app.actionMenu_.visible = false;
+        check(pump([&] { return app.musicLibraryFrame_.message == "No playlists yet"; }), "deleted: gone here too", join(app.musicLibraryFrame_.crumbs));
+        quiet();
+
+        // Files: no Playlists there while the tab has them.
+        app.browser_.openPlaylists(app.playlistStore_.root());
+        frame();
+        check(!app.browser_.onPlaylists(), "Files does not stand on Playlists");
+
+        // Library folders: the chooser, Files' Options, Remove.
+        fs::create_directories(home + "/Extra");
+        fs::copy(music + "/One/1.flac", home + "/Extra/extra.flac");
+        app.openMusicSection(Section::Folders);
+        frame();
+        check(app.musicLibraryFrame_.find(kHitItem)->title == "Music" && app.musicLibraryFrame_.headerHits() == std::vector<int>{kHitAddFolder}, "Folders: Music");
+        app.activateMusicHit(kHitAddFolder);
+        check(app.picking() && !app.musicTabShown() && app.browser_.isOpen(), "Add Folder: choose it in Files");
+        const auto at = [&](const std::string& path) {
+            app.browser_.openPath(path);
+            return pump([&] { return !app.browser_.isScanning() && app.browser_.currentLocation() == path; });
+        };
+        check(at(music + "/Two") && app.pickReason().find("library already") != std::string::npos, "a folder inside one: refused", app.pickReason());
+        app.confirmPick();
+        check(app.picking() && app.musicIndex_.snapshot()->roots.size() == 1, "and nothing changes");
+        check(at(home + "/Extra") && app.pickReason().empty(), "another one can be used", app.pickReason());
+        app.confirmPick();
+        check(!app.picking() && app.musicTabShown() && app.musicLibraryView_.section() == Section::Folders &&
+                  pump([&] { return app.musicLibraryFrame_.find(kHitItem + 1) && app.musicLibraryFrame_.find(kHitItem + 1)->line3 == "1 song"; }),
+              "back to Folders, its song is read");
+        app.activateMusicHit(kHitAddFolder);
+        app.cancelPick();
+        check(app.musicTabShown() && app.musicLibraryView_.section() == Section::Folders && app.musicIndex_.snapshot()->roots.size() == 2, "stopped: back there too");
+        app.musicLibraryOpen_ = false;
+        const auto optionsAt = [&](const std::string& folder, const std::string& name) {
+            app.browser_.openFolderAt(folder, folder + "/" + name);
+            pump([&] { return !app.browser_.isScanning() && app.browser_.focused() && app.browser_.focused()->path == folder + "/" + name; });
+            app.openActionMenu();
+            app.actionMenu_.visible = false;
+            return join(app.actionMenu_.options);
+        };
+        std::string opts = optionsAt(home, "Extra");
+        check(opts.find("Remove from Music Library") != std::string::npos, "Files, Options of a library folder", opts);
+        opts = optionsAt(music, "Two");
+        check(opts.find("Music Library") == std::string::npos, "a folder inside one: nothing to add", opts);
+        fs::create_directories(home + "/Other");
+        opts = optionsAt(home, "Other");
+        check(opts.find("Add to Music Library") != std::string::npos, "any other folder: Add", opts);
+        app.settings_.setMusicLibrary(false);
+        opts = optionsAt(home, "Other");
+        check(opts.find("Music Library") == std::string::npos, "not while the library is off", opts);
+        app.settings_.setMusicLibrary(true);
+        app.openMusicTab();
+        app.openMusicSection(Section::Folders);
+        frame();
+        app.activateMusicHit(kHitItemRemove + 1);
+        check(pump([&] { return app.musicIndex_.snapshot()->roots.size() == 1 && !app.musicLibraryFrame_.find(kHitItem + 1); }) && fs::exists(home + "/Extra/extra.flac"),
+              "Remove: out of the library, the file stays");
+        check(app.addMusicFolder("smb://127.0.0.1/nothing") && pump([&] { return app.musicLibraryFrame_.find(kHitItemRetry + 1) != nullptr; }), "a share that does not answer: Try Again",
+              app.musicLibraryFrame_.find(kHitItem + 1) ? app.musicLibraryFrame_.find(kHitItem + 1)->status : "");
+        app.activateMusicHit(kHitItemRetry + 1);
+        const std::string wasAt = app.browser_.currentLocation();
+        app.openShareLogin("smb://127.0.0.1/nothing", false);
+        app.closeShareLogin(true);
+        check(app.musicTabShown() && app.browser_.currentLocation() == wasAt, "a sign-in given up here: Files stays where it was", app.browser_.currentLocation());
+        app.activateMusicHit(kHitItemRemove + 1);
+        pump([&] { return app.musicIndex_.snapshot()->roots.size() == 1; });
+        app.openMusicSection(Section::Albums);
+        frame();
 
         // Deleted and vault files, the setting.
         fs::remove_all(music + "/One");  // (really gone: a scan that still runs would find it again)
@@ -692,6 +1201,10 @@ int main(int argc, char** argv) {
     testPages();
     testTexts();
     testPlaying();
+    testPlaylists();
+    testRecent();
+    testFolders();
+    testPlaylistReader(dir);
     testRail();
     testCovers(dir);
     testSettings(home);
