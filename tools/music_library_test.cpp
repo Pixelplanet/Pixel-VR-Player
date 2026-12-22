@@ -1522,7 +1522,7 @@ struct MusicAppTest {
                   return bg().open && !bg().opening && bg().path == music + "/One/3.flac" && !now->played.empty() && now->played.front().path == bg().path;
               }), "its next song plays", bg().path);
         const auto after = app.musicIndex_.snapshot();
-        check(std::none_of(after->playedLists.begin(), after->playedLists.end(), [&](const MusicPlayed& p) { return p.source.playlist == other; }) &&
+        check(std::none_of(after->playedLists.begin(), after->playedLists.end(), [&](const auto& p) { return p.source.playlist == other; }) &&
                   after->played.front().source.playlist.empty(), "the history does not name it again");
         fs::remove(other);
         app.openMusicSection(Section::Playlists);
