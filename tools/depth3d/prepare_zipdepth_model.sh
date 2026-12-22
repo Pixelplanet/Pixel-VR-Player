@@ -45,7 +45,7 @@ test -s "$work/$name.param"
 test -s "$work/$name.bin"
 
 # The same inputs gave these files before (on aarch64). Another CPU may round a weight differently, so a
-# difference is only reported: tools/depth3d/check_model.sh decides whether the model is good.
+# difference is only reported: tools/depth3d/check_model.py decides whether the model is good.
 if ! (cd "$work" && sha256sum -c "$repo_root/tools/depth3d/$name.sha256"); then
     echo "warning: the converted model differs from the one recorded in tools/depth3d/$name.sha256" >&2
 fi

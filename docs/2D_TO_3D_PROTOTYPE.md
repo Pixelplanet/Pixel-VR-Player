@@ -242,7 +242,9 @@ handling in the installer or the player.
 only the 13 layer types of the model, `Reduction` for models converted before the recipe was
 pinned, and the ones ncnn creates internally, no int8 / bf16 / SVE variants, no Vulkan and
 glslang. GCC's OpenMP runtime is linked statically too, so the player needs no library it did
-not need before. Building with Clang, or on a system
+not need before. On the headset the maps are byte for byte those of a full ncnn build, for
+videos and pictures, at the same speed (same model, 40 video frames each, alternating, with
+other work running: median 34 ms against 37 ms; pictures 186 to 205 ms against 184 to 202 ms). Building with Clang, or on a system
 without `libgomp.a`, falls back to the shared OpenMP library (CMake warns).
 
 ### Which model is used
@@ -288,8 +290,8 @@ records them, and the script warns when its result differs. On aarch64 the packa
 about 0.8 GB; on x86_64, torch brings several GB of CUDA libraries along.
 
 `tools/depth3d/check_model.py <model.param> <depth3d_test>` then runs the model through the
-player's inference code on a rendered scene, as video frames and as a picture (both passes),
-and compares the results with the scene's true depth (needs numpy).
+player's inference code on a rendered scene and compares the result with the scene's true
+depth; then the same scene as a picture (both passes) against the video's map (needs numpy).
 
 When ncnn is updated: change the commit in `cmake/Depth3DNcnn.cmake` and `pnnx` in
 `requirements.txt` together, convert, compare the first column of the `.param` file with
