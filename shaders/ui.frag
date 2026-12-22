@@ -447,6 +447,21 @@ void main() {
     } else if (shape == 62) {
         // Shape 62: more (three dots in a row).
         d = length(vec2(abs(abs(p.x) - 0.26) - 0.26, p.y)) - 0.12;
+    } else if (shape == 63) {
+        // Shape 63: search (a magnifying glass).
+        float glassRing = abs(length(p - vec2(-0.12, 0.12)) - 0.38) - kStroke;
+        d = min(glassRing, sdSegment(p, vec2(0.17, -0.17), vec2(0.54, -0.54)) - kStroke * 1.2);
+    } else if (shape == 64) {
+        // Shape 64: lyrics (four centred lines).
+        float a = sdSegment(p, vec2(-0.56, 0.48), vec2(0.56, 0.48));
+        float b = sdSegment(p, vec2(-0.34, 0.16), vec2(0.34, 0.16));
+        float c = sdSegment(p, vec2(-0.56, -0.16), vec2(0.56, -0.16));
+        float e = sdSegment(p, vec2(-0.34, -0.48), vec2(0.34, -0.48));
+        d = min(min(a, b), min(c, e)) - kStroke;
+    } else if (shape == 65) {
+        // Shape 65: the hub (a wide window with its rail on the left).
+        float frame = abs(sdRoundedBox(p, vec2(0.68, 0.50), 0.14)) - kStroke;
+        d = min(frame, sdSegment(p, vec2(-0.24, 0.46), vec2(-0.24, -0.46)) - kStroke * 0.8);
     } else if (shape == 42) {
         // Shape 42: Update available (an arrow pointing up)
         float shaft = sdRoundedBox(p - vec2(0.0, -0.16), vec2(0.10, 0.40), 0.05);

@@ -197,7 +197,7 @@ static bool overlap(const Rect& a, const Rect& b) {
 }
 
 // Every page: nothing overlaps or leaves the panel, every target is at least kMinTarget and hit where it is drawn.
-static void layoutOf(const Frame& f, const std::string& name) {
+static void layoutOf(const Frame& f, const std::string& name, bool panel = false) {
     int outside = 0, overlaps = 0, small = 0, missed = 0, stolen = 0;
     std::string worst;
     std::set<int> hits;
@@ -206,8 +206,10 @@ static void layoutOf(const Frame& f, const std::string& name) {
     for (std::size_t i = 0; i < f.elements.size(); ++i) {
         const Element& e = f.elements[i];
         const bool header = std::fabs(e.r.cy - kHeaderY) < 0.001f;
-        const float top = header ? kHeaderY + 0.030f : kTop, right = 0.8585f;
-        if (e.r.left() < -0.4605f || e.r.right() > right || e.r.top() > top + 0.0006f || e.r.bottom() < kBottom - 0.0006f || e.r.hw <= 0.0f ||
+        // (The panel: below its header's divider, above its edge.)
+        const float top = panel ? 0.345f : header ? kHeaderY + 0.030f : kTop, right = panel ? 0.3105f : 0.8585f;
+        const float left = panel ? -0.3105f : -0.4605f, bottom = panel ? -0.450f : kBottom;
+        if (e.r.left() < left || e.r.right() > right || e.r.top() > top + 0.0006f || e.r.bottom() < bottom - 0.0006f || e.r.hw <= 0.0f ||
             e.r.hh <= 0.0f) {
             ++outside;
             worst += " out:" + e.title;
@@ -285,6 +287,24 @@ static void testLayout() {
         {"recent", [](View& v) { v.openSection(Section::Recent); }},
         {"recently played", [](View& v) { v.openSection(Section::Recent); v.openShowAll(0); }},
         {"folders", [](View& v) { v.openSection(Section::Folders); }},
+        {"search", [](View& v) { v.search("al"); }},
+        {"search, songs", [](View& v) { v.search("song 1"); v.scrollTo(0.5f, 1.0f); }},
+        {"search, all found", [](View& v) { v.search("a"); v.openShowAll(0); v.openShowAll(5); }},
+        {"search, nothing found", [](View& v) { v.search("no such thing"); }},
+    };
+    const std::pair<const char*, std::function<void(View&)>> small[] = {
+        {"panel, albums", [](View&) {}},
+        {"panel, albums, scrolled", [](View& v) { v.scrollTo(1.0f, 1.0f); }},
+        {"panel, artists", [](View& v) { v.openSection(Section::Artists); }},
+        {"panel, playlists", [](View& v) { v.openSection(Section::Playlists); }},
+        {"panel, recent", [](View& v) { v.openSection(Section::Recent); }},
+        {"panel, album", [&](View& v) { v.openAlbum(albumId(*s, "Album 3")); }},
+        {"panel, album with discs", [&](View& v) { v.openAlbum(albumId(*s, "Discs")); }},
+        {"panel, album that is away", [&](View& v) { v.openAlbum(albumId(*s, "Far")); }},
+        {"panel, artist", [&](View& v) { v.openArtist(artistId(*s, "Artist 1")); }},
+        {"panel, playlist", [&](View& v) { v.openPlaylist(list("/p/Evening Walk.m3u8")); }},
+        {"panel, playlist without songs", [&](View& v) { v.openPlaylist(list("/p/Nothing in it.m3u8")); }},
+        {"panel, playlist that is away", [&](View& v) { v.openPlaylist(list("smb://nas/lists/Far away.m3u8")); }},
     };
     for (const float ts : {0.85f, 1.0f, 1.2f, 1.4f, 1.45f, 1.75f}) {
         for (const bool music : {false, true}) {
@@ -297,6 +317,13 @@ static void testLayout() {
                 v.update(s, {}, rootsNow(s, true), lists);
                 go(v);
                 layoutOf(v.frame(in), name + at);
+            }
+            for (const auto& [name, go] : small) {
+                if (!music) continue;  // (the panel is only there while music is open)
+                View v(View::Panel);
+                v.update(s, {}, rootsNow(s, true), lists);
+                go(v);
+                layoutOf(v.frame(in), name + at, true);
             }
             View v;
             v.update(none, {}, kNoRoots);
@@ -336,9 +363,9 @@ static void testPages() {
     v.setSort(AlbumSort::Newest);
     f = v.frame(in);
     check(titles(f, Element::Kind::Card).rfind("Far|Album 22|Album 21", 0) == 0 && v.focusedItem() == 0, "newest first", titles(f, Element::Kind::Card));
-    check(f.elements.front().kind == Element::Kind::SortSegment && f.find(kHitSortFirst + 2)->selected && !f.find(kHitSortFirst)->selected &&
-              f.headerHits() == std::vector<int>({10, 11, 12}) && f.inHeader(11) && !f.inHeader(kHitItem),
-          "the sort buttons are the header row");
+    check(f.find(kHitSearch) && f.find(kHitSortFirst + 2)->selected && !f.find(kHitSortFirst)->selected &&
+              f.headerHits() == std::vector<int>({kHitSearch, 10, 11, 12}) && f.inHeader(11) && !f.inHeader(kHitItem),
+          "the search field and the sort buttons are the header row");
     const Element* far = f.find(kHitItem);
     check(far->offline && far->dimmed && far->actionHit == kHitNone, "an album whose share is away: marked, no Play button");
     v.setSort(AlbumSort::Artist);
@@ -362,7 +389,7 @@ static void testPages() {
     check(v.page().button == kHitMore, "Add to Queue goes when the music is closed: the focus moves on");
     check(v.linkArtist() >= 0 && v.openArtist(s->library->artists()[static_cast<std::size_t>(v.linkArtist())].id), "the artist link");
     f = v.frame(in);
-    check(join(f.crumbs) == "Music|Albums|Album 4|Artist 0" && f.headerHits() == std::vector<int>({kHitPlay, kHitShuffle, kHitMore}), "artist page", join(f.crumbs));
+    check(join(f.crumbs) == "Music|Albums|Album 4|Artist 0" && f.headerHits() == std::vector<int>({kHitSearch, kHitPlay, kHitShuffle, kHitMore}), "artist page", join(f.crumbs));
     v.openAlbum(albumId(*s, "Album 4"));
     check(v.frame(in).crumbs.size() == 3, "an album that is open already: back to it, the path does not grow");
     check(v.back() && !v.back() && v.focusedItem() == 1, "back to where the album was opened from");
@@ -551,7 +578,7 @@ static void testPlaylists() {
     Frame f = v.frame(in);
     check(titles(f, Element::Kind::Card) == "A short one|Evening Walk|Far away|Gone|Linked with quite a long name|Nothing in it|Zz" && f.readout == "1-7 of 7",
           "by name; not the ones only the history knows", titles(f, Element::Kind::Card));
-    check(f.headerHits() == std::vector<int>({10, 12}) && f.find(10)->selected, "sorted by name or newest");
+    check(f.headerHits() == std::vector<int>({kHitSearch, 10, 12}) && f.find(10)->selected, "sorted by name or newest");
     const Element* walk = f.find(kHitItem + 1);
     check(walk->line2 == "30 songs" && walk->line3.empty() && walk->parts.empty() && !walk->coverKey.empty(), "songs, no length while one is not known; one cover: that one",
           walk->line2);
@@ -637,7 +664,7 @@ static void testPlaylists() {
     none.update(s, {}, kNoRoots, std::make_shared<const PlaylistTable>(PlaylistTable{true, {}}));
     none.openSection(Section::Playlists);
     f = none.frame({});
-    check(f.message == "No playlists yet" && !f.messageLine.empty() && f.headerHits().empty(), "no playlists: how to make one");
+    check(f.message == "No playlists yet" && !f.messageLine.empty() && f.headerHits() == std::vector<int>{kHitSearch}, "no playlists: how to make one");
     check(none.moveFocus(-1, 0, 1, false) == Edge::Left && none.moveFocus(0, -1, 1, false) == Edge::Up, "its edges");
 }
 
@@ -694,7 +721,7 @@ static void testFolders() {
     Frame f = v.frame(in);
     std::vector<const Element*> rows;
     for (const Element& e : f.elements) if (e.kind == Element::Kind::FolderRow) rows.push_back(&e);
-    check(rows.size() == 5 && f.headerHits() == std::vector<int>{kHitAddFolder} && f.readout.empty(), "a row for each, Add Folder above");
+    check(rows.size() == 5 && f.headerHits() == std::vector<int>({kHitSearch, kHitAddFolder}) && f.readout.empty(), "a row for each, Add Folder above");
     if (rows.size() != 5) return;
     check(rows[0]->title == "Music" && rows[0]->line2 == "This headset" && rows[0]->line3 == "1,250 songs" && rows[0]->status == "Reading: 420 of 1,250" &&
               std::fabs(rows[0]->progress - 0.336f) < 0.001f, "one that is being read", rows[0]->status);
@@ -757,6 +784,130 @@ static void testFolders() {
     a.update(snapshot(bigLibrary(), false), {}, kNoRoots, playlists());
     f = a.frame(in);
     check(f.find(kHitPlay) && !f.find(kHitRetry) && a.page().button == kHitPlay, "back again: Play, with the focus on it");
+}
+
+static void testSearch() {
+    std::printf("== search and the letter bubble\n");
+    auto items = bigLibrary();
+    items.push_back(song("/m/z/1.mp3", "\xC3\x89toile du soir", "Zo\xC3\xAB", "Quiet", "Zo\xC3\xAB", 1));
+    const auto s = snapshot(items);
+    const auto lists = playlists();
+    View v;
+    FrameInput in;
+    v.update(s, {}, kNoRoots, lists);
+    v.focusHit(kHitItem + 7);
+    v.search("  zoe ETOILE ");
+    Frame f = v.frame(in);
+    check(v.searching() && v.query() == "zoe ETOILE" && join(f.crumbs) == "Music|Search" && f.sectionPos == -1 && f.backLabel == "Back" &&
+              titles(f, Element::Kind::FoundSong) == "\xC3\x89toile du soir",
+          "every word, without accents or case", titles(f, Element::Kind::FoundSong));
+    check(f.find(kHitSearch)->title == "zoe ETOILE" && f.find(kHitSearchClear) && v.trackAt(v.focusedItem()) >= 0 && f.enterLabel == "Play", "the field keeps it, its X is there; the focus is on the song");
+    int at = -1;
+    check(v.songsAround(v.focusedItem(), at).size() == 1 && at == 0, "a found song plays only itself");
+    check(!v.back() ? false : v.page().kind == Page::Kind::Albums && v.focusedItem() == 7 && !v.searching() && v.query().empty(), "Back: the section, where it was");
+
+    v.search("1");
+    f = v.frame(in);
+    const std::string cards = titles(f, Element::Kind::Card), rows = titles(f, Element::Kind::FoundSong);
+    check(cards.find("Artist 1") != std::string::npos && cards.find("Album 1") != std::string::npos && !rows.empty(), "cards of each kind on top, songs below", cards + " / " + rows);
+    check(!f.readout.empty() && f.readout.find("found") != std::string::npos, "how many were found", f.readout);
+    int all = -1;
+    for (const Element& e : f.elements) if (e.title == "Show all") all = itemOfHit(e.hit);
+    check(all >= 0 && v.openShowAll(all) && v.page().kind == Page::Kind::SearchAll, "Show all: every card that was found");
+    f = v.frame(in);
+    check(f.total > 0 && titles(f, Element::Kind::Card).rfind("Artist 1", 0) == 0, "on a page of its own", titles(f, Element::Kind::Card));
+    check(v.back() && v.page().kind == Page::Kind::Search, "back to the results");
+    v.search("evening");
+    check(titles(v.frame(in), Element::Kind::Card) == "Evening Walk", "playlists by name", titles(v.frame(in), Element::Kind::Card));
+    v.search("only played");
+    check(v.frame(in).message == "Nothing found for 'only played'", "not the ones only the history knows", v.frame(in).message);
+    v.search("album 2");
+    const std::string before = titles(v.frame(in), Element::Kind::Card);
+    items.push_back(song("/m/new/1.mp3", "n", "Aaa", "Aaa Album 2", "Aaa", 1));
+    v.update(snapshot(items), {}, kNoRoots, lists);
+    check(titles(v.frame(in), Element::Kind::Card) == before, "found while the library grows: nothing on view moves", titles(v.frame(in), Element::Kind::Card));
+    v.openAlbum(albumId(*s, "Album 2"));
+    check(join(v.frame(in).crumbs) == "Music|Search|Album 2" && v.back() && v.searching(), "an album found opens, Back leads to the results", join(v.frame(in).crumbs));
+    v.search("   ");
+    check(!v.searching() && v.page().kind == Page::Kind::Albums, "a blank search ends it");
+    v.search("album");
+    v.openSection(Section::Artists);
+    check(!v.searching() && v.page().kind == Page::Kind::Artists, "a section on the rail ends it");
+    std::vector<MusicLibrary::Item> many;
+    for (int i = 0; i < 400; ++i) many.push_back(song("/m/x/" + std::to_string(i) + ".mp3", "Same " + std::to_string(i), "A", "B", "A", i));
+    View w;
+    w.update(snapshot(many), {}, kNoRoots, lists);
+    w.search("same");
+    f = w.frame(in);
+    check(f.readout.find("300+") != std::string::npos, "at most 300 of a kind", f.readout);
+
+    // The letter.
+    std::vector<MusicLibrary::Item> az;
+    for (int i = 0; i < 26 * 5; ++i) {
+        const std::string n = std::string(1, static_cast<char>('A' + i / 5)) + "lbum " + std::to_string(i);
+        az.push_back(song("/m/" + n + "/1.mp3", "x", "Artist " + n, n, "Artist " + n, 1));
+    }
+    az.push_back(song("/m/99/1.mp3", "x", "99", "99", "99", 1));
+    View l;
+    l.update(snapshot(az), {}, kNoRoots, lists);
+    check(l.frame(in).letter.empty(), "no letter while the list stands still");
+    in.scrolling = true;
+    check(l.frame(in).letter == "#", "numbers: #", l.frame(in).letter);
+    l.scrollTo(0.5f, 1.0f);
+    const std::string mid = l.frame(in).letter;
+    check(mid.size() == 1 && mid[0] >= 'K' && mid[0] <= 'O', "in the middle", mid);
+    l.setSort(AlbumSort::Newest);
+    check(l.frame(in).letter.empty(), "not when sorted by date");
+}
+
+static void testPanelLibrary() {
+    std::printf("== the side panel's Library\n");
+    const auto s = withHistory(snapshot(bigLibrary()));
+    const auto lists = playlists();
+    View v(View::Panel);
+    FrameInput in;
+    in.musicOpen = true;
+    in.playing = "/m/a3/2.mp3";
+    v.update(s, {}, kNoRoots, lists);
+    v.openSection(Section::Albums);
+    Frame f = v.frame(in);
+    check(titles(f, Element::Kind::SortSegment) == "Playlists|Recent|Albums|Artists" && f.find(kHitSectionFirst + 2)->selected && !f.find(kHitSearch) && !f.find(kHitSortFirst) &&
+              !f.find(kHitMore),
+          "four sections; no search, sorting or Options", titles(f, Element::Kind::SortSegment));
+    check(titles(f, Element::Kind::Row).rfind("Album 0|Album 1", 0) == 0 && f.find(kHitItem)->line2.find("Artist 0") != std::string::npos && f.find(kHitItemPlay) &&
+              f.find(kHitPanelPlay) && f.find(kHitFullLibrary),
+          "one album a line, Play on it, the foot", titles(f, Element::Kind::Row));
+    const int perPage = f.perPage;
+    v.scrollLines(4, 1.0f);
+    f = v.frame(in);
+    check(f.first == 4 && f.perPage == perPage, "it scrolls by lines");
+    const int item = itemOfHit(f.hitAt(0.0f, f.listTop - 0.03f));
+    check(item == 4, "the laser finds the row it is on", std::to_string(item));
+    v.focusHit(kHitItem + 5);
+    check(v.openAlbum(s->library->albums()[static_cast<std::size_t>(v.albumAt(5))].id), "an album opens in the panel");
+    f = v.frame(in);
+    check(f.find(kHitBack)->title == "Albums" && f.find(kHitPlay) && f.find(kHitShuffle) && f.find(kHitAddQueue) && !titles(f, Element::Kind::SongRow).empty(), "its page: Back, Play, Shuffle, Add to Queue",
+          titles(f, Element::Kind::SongRow));
+
+    // Full Library: the same page, the same place.
+    View hub;
+    hub.update(s, {}, kNoRoots, lists);
+    hub.openSection(Section::Artists);
+    hub.openAt(v);
+    check(hub.section() == Section::Albums && hub.page().kind == Page::Kind::Album && hub.page().id == v.page().id, "Full Library opens the same album");
+    hub.back();
+    check(hub.focusedItem() == 5 && hub.albumAt(5) == [&] { v.back(); return v.albumAt(5); }(), "and Back there leads to the same place", std::to_string(hub.focusedItem()));
+    v.openAlbum(albumId(*s, "Album 3"));
+    f = v.frame(in);
+    check(f.find(kHitItem + 1)->playing && !f.find(kHitItem)->playing, "the song that plays");
+    v.openAlbum(albumId(*s, "Far"));
+    f = v.frame(in);
+    check(f.find(kHitRetry) && !f.find(kHitPlay) && !f.find(kHitAddQueue), "an album that is away: Try Again");
+    View empty(View::Panel);
+    empty.update(snapshot({}), {}, kNoRoots);
+    empty.openSection(Section::Albums);
+    f = empty.frame(in);
+    check(f.message == "No music yet" && f.find(kHitFullLibrary) && !f.find(kHitAddFolder), "no music: Full Library adds folders");
 }
 
 static void testPlaylistReader(const std::string& dir) {
@@ -966,13 +1117,9 @@ struct MusicAppTest {
             }
         }
         if (!check(made, "six made-up songs")) return;
+        MediaEngine::newEngineSinkForTest = [](const int16_t*, size_t) {};
         App app;
-        const auto silent = [](const int16_t*, size_t) {};
-        const auto quiet = [&] {  // (stopping music leaves a new state in its slot: it needs the sink again)
-            app.stopBackgroundMusic();
-            for (int i = 0; i <= App::kBackgroundMusicSlot; ++i) app.screens_[i].engine.setAudioSinkForTest(silent);
-        };
-        quiet();
+        const auto quiet = [&] { app.stopBackgroundMusic(); };
         const auto frame = [&] {
             app.updateMusicIndex();
             app.pollPlaylistOperations();
@@ -981,7 +1128,9 @@ struct MusicAppTest {
             app.browser_.poll(played);
             app.updateBackgroundMusicPolicy();
             app.pollMediaOpens(std::chrono::steady_clock::now());
+            app.updateMusicPanel();
             app.publishMusicLibrary();
+            app.publishPanelLibrary();
         };
         const auto pump = [&](const std::function<bool()>& done) {
             return until([&] {
@@ -1091,7 +1240,6 @@ struct MusicAppTest {
         check(pump([&] { return screen.open && !screen.opening && screen.path == music + "/Two/2.flac"; }) && screen.queue.current() == 1 && !bg().open && app.musicTabShown(),
               "the chosen song plays on that screen", screen.path);
         app.closeMedia(0);
-        for (int i = 0; i <= App::kBackgroundMusicSlot; ++i) app.screens_[i].engine.setAudioSinkForTest(silent);
         app.openMusicTab();
         app.activateMusicHit(kHitPlay);
         pump([&] { return bg().open && !bg().opening; });
@@ -1123,7 +1271,7 @@ struct MusicAppTest {
         fs::copy(music + "/One/1.flac", home + "/Extra/extra.flac");
         app.openMusicSection(Section::Folders);
         frame();
-        check(app.musicLibraryFrame_.find(kHitItem)->title == "Music" && app.musicLibraryFrame_.headerHits() == std::vector<int>{kHitAddFolder}, "Folders: Music");
+        check(app.musicLibraryFrame_.find(kHitItem)->title == "Music" && app.musicLibraryFrame_.headerHits() == std::vector<int>({kHitSearch, kHitAddFolder}), "Folders: Music");
         app.activateMusicHit(kHitAddFolder);
         check(app.picking() && !app.musicTabShown() && app.browser_.isOpen(), "Add Folder: choose it in Files");
         const auto at = [&](const std::string& path) {
@@ -1178,6 +1326,63 @@ struct MusicAppTest {
         app.openMusicSection(Section::Albums);
         frame();
 
+        // Search, through the keyboard.
+        app.activateMusicHit(kHitSearch);
+        check(app.textEntry_.active && app.textEntry_.prompt == "Search Music" && app.textEntry_.enterLabel == "Search", "the search field opens the keyboard");
+        if (app.kbOnDone_) app.kbOnDone_("two 2");
+        app.textEntry_.active = false;
+        frame();
+        check(titles(app.musicLibraryFrame_, Element::Kind::FoundSong) == "Two 2", "Search shows what was found", titles(app.musicLibraryFrame_, Element::Kind::FoundSong));
+        quiet();
+        app.activateMusicHit(kHitItem + app.musicLibraryView_.focusedItem());
+        check(pump([&] { return bg().open && !bg().opening; }) && bg().queue.size() == 1 && bg().path == music + "/Two/2.flac" && app.musicTabShown(), "a found song plays only itself", bg().path);
+        app.activateMusicHit(kHitSearchClear);
+        check(!app.musicLibraryView_.searching() && app.musicLibraryView_.section() == Section::Albums, "its X ends the search");
+
+        // The side panel's Library.
+        const int library = static_cast<int>(MusicPanelTab::Library), queue = static_cast<int>(MusicPanelTab::Queue);
+        check(app.musicPanelTab_ == queue, "music started in the hub: the panel is on its Queue");
+        app.browser_.setOpen(false);
+        app.musicLibraryOpen_ = false;
+        const auto click = [&](int hit) {
+            app.handleMusicPanelClick(hit, {});
+            frame();
+        };
+        const auto panel = [&](int hit) { click(kMusicHitLibraryBase + hit); };
+        click(kMusicHitPanelTabLibrary);
+        check(app.musicPanelTab_ == library && app.musicPanelFrame_.visible && app.musicPanelView_.section() == Section::Albums, "its Library tab opens where the hub was left");
+        panel(kHitItem + 1);
+        check(app.musicPanelView_.page().kind == Page::Kind::Album && app.musicLibraryView_.page().kind == Page::Kind::Albums, "an album opens in the panel, the hub's page stays");
+        panel(kHitItem + 2);
+        check(pump([&] { return bg().open && !bg().opening && bg().path == music + "/Two/3.flac"; }) && bg().queue.size() == 3 && app.musicPanelTab_ == library && !app.browser_.isOpen(),
+              "a song started there: the panel stays on Library", bg().path);
+        panel(kHitAddQueue);
+        check(bg().queue.size() == 6 && !app.musicPanelNotice_.empty() && !app.musicPanelNoticeWarn_, "Add to Queue, and the panel says so", app.musicPanelNotice_);
+        panel(kHitPanelPlay);
+        check(bg().engine.paused() && app.musicPanelFrame_.find(kHitPanelPlay)->icon == Element::Icon::Play, "Pause at its foot");
+        panel(kHitPanelPlay);
+        panel(kHitFullLibrary);
+        check(app.musicTabShown() && app.musicLibraryView_.page().kind == Page::Kind::Album && app.musicLibraryView_.page().id == app.musicPanelView_.page().id &&
+                  app.musicLibraryView_.focusedItem() == 2, "Full Library: the hub, at the same place");
+        app.browser_.setOpen(false);
+        app.musicLibraryOpen_ = false;
+        panel(kHitBack);
+        check(app.musicPanelView_.page().kind == Page::Kind::Albums, "Back in the panel");
+        app.savePlaylistAsNew("Mix", {{music + "/One/2.flac", {}}, {music + "/Two/1.flac", {}}}, {});
+        panel(kHitSectionFirst);
+        check(app.musicPanelView_.section() == Section::Playlists && pump([&] { return app.musicPanelFrame_.find(kHitItemPlay) != nullptr; }), "the playlists");
+        panel(kHitItemPlay);
+        check(pump([&] { return bg().open && !bg().opening && bg().path == music + "/One/2.flac"; }) && bg().queue.size() == 2 && app.musicPanelTab_ == library && bg().linkedPlaylist,
+              "a playlist started there: still on Library", bg().path);
+        check(app.maximizeBackgroundMusic() && app.isMusicScreen(0) && app.screens_[0].musicTab == queue, "Maximize from Library: the screen shows the Queue");
+        const std::string heard = app.screens_[0].path;
+        check(app.minimizeMusic() && app.musicPanelTab_ == queue && bg().path == heard, "and back to the panel");
+
+        app.closeMedia(0);
+        app.openMusicTab();
+        app.openMusicSection(Section::Albums);
+        frame();
+
         // Deleted and vault files, the setting.
         fs::remove_all(music + "/One");  // (really gone: a scan that still runs would find it again)
         app.musicForget({music + "/One"}, true);
@@ -1219,6 +1424,8 @@ int main(int argc, char** argv) {
     testPlaylists();
     testRecent();
     testFolders();
+    testSearch();
+    testPanelLibrary();
     testPlaylistReader(dir);
     testRail();
     testCovers(dir);

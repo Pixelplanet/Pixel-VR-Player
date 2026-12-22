@@ -441,6 +441,7 @@ public:
     // Tests: the sound goes to `sink` (interleaved S16 stereo, 48 kHz) instead of PulseAudio, still
     // in real time. Set before open(); applies to every open() after it.
     void setAudioSinkForTest(std::function<void(const int16_t*, size_t frames)> sink);
+    static inline std::function<void(const int16_t*, size_t frames)> newEngineSinkForTest;  // what new engines start with
 #endif
 
 private:

@@ -3678,12 +3678,19 @@ static void testMusicPanelLayout() {
             const MusicPanelLayout p = computeMusicPanelLayout(dist, ts);
             const float eps = 1e-4f;
             // Header: tabs and buttons inside the panel, side by side, no overlaps; the divider under them.
+            // Whichever tab is open: it is the wide one, the closed ones still are full targets.
             bool headerOk = p.headerY + p.tabHh <= p.hh + eps && p.headerY - p.tabHh > p.dividerY &&
-                            p.headerY - p.headerBtnR > p.dividerY && p.tabL[0] >= p.tabWellL - eps &&
-                            p.tabR[2] <= p.tabWellR + eps;
-            for (int i = 0; i < 3; ++i) {
-                headerOk = headerOk && p.tabL[i] >= -p.hw && p.tabR[i] <= p.headerBtnX[0] - p.headerBtnR;
-                if (i > 0) headerOk = headerOk && p.tabL[i] >= p.tabR[i - 1] - eps;
+                            p.headerY - p.headerBtnR > p.dividerY;
+            for (int open = 0; open < kMusicPanelTabs; ++open) {
+                const MusicPanelLayout q = computeMusicPanelLayout(dist, ts, static_cast<MusicPanelTab>(open));
+                headerOk = headerOk && std::fabs(q.tabL[0] - q.tabWellL) < eps && std::fabs(q.tabR[kMusicPanelTabs - 1] - q.tabWellR) < eps;
+                for (int i = 0; i < kMusicPanelTabs; ++i) {
+                    const float w = q.tabR[i] - q.tabL[i];
+                    headerOk = headerOk && q.tabL[i] >= -q.hw && q.tabR[i] <= q.headerBtnX[0] - q.headerBtnR && w >= 0.0525f && (i == open) == (w > 0.12f);
+                    if (i > 0) headerOk = headerOk && std::fabs(q.tabL[i] - q.tabR[i - 1]) < eps;
+                    const MusicQueueState st{10, 0, true, 0};
+                    headerOk = headerOk && hitTestMusicPanel(q, static_cast<MusicPanelTab>(open), q.tabCx(i), q.headerY, st, false) == kMusicPanelTabIds[i];
+                }
             }
             for (int i = 0; i < 3; ++i) {
                 headerOk = headerOk && p.headerBtnX[i] + p.headerBtnR <= p.hw + eps;
@@ -3762,13 +3769,24 @@ static void testMusicPanelLayout() {
             // Hit ids at the centres of every control, per tab.
             const MusicQueueState kQs10{10, 0, true, 0};
             bool hitsOk = true;
-            const int tabIds[3] = {kMusicHitPanelTabNow, kMusicHitPanelTabQueue, kMusicHitPanelTabLyrics};
+            const int* const tabIds = kMusicPanelTabIds;
+            {
+                // The Library's body is the page's own (musiclib::Frame::hitAt), the header stays the panel's.
+                const MusicPanelLayout lib = computeMusicPanelLayout(dist, ts, MusicPanelTab::Library);
+                hitsOk = hitsOk && hitTestMusicPanel(lib, MusicPanelTab::Library, 0.0f, 0.0f, kQs10, false) == kMusicHitPanelBody &&
+                         hitTestMusicPanel(lib, MusicPanelTab::Library, lib.transportX[2], lib.transportY, kQs10, false) == kMusicHitPanelBody &&
+                         hitTestMusicPanel(lib, MusicPanelTab::Library, lib.headerBtnX[2], lib.headerY, kQs10, false) == kMusicHitPanelClose;
+                int hit = 0, row = 0, action = 0;
+                hitsOk = hitsOk && decodeMusicLibraryHit(kMusicHitLibraryBase + 4000007, hit) && hit == 4000007 && !decodeMusicLibraryHit(kMusicHitPanelTabLibrary, hit) &&
+                         !decodeMusicQueueGripHit(kMusicHitLibraryBase + 5, row) && !decodeMusicQueueEditHit(kMusicHitLibraryBase + 5, row, action) &&
+                         musicScreenTabFor(3) == static_cast<int>(MusicPanelTab::Queue) && musicScreenTabFor(2) == 2 && musicScreenTabFor(99) <= 2;
+            }
             const int headIds[3] = {kMusicHitPanelPin, kMusicHitPanelMaximize, kMusicHitPanelClose};
             for (int t = 0; t < 3; ++t) {
                 const MusicPanelTab tab = static_cast<MusicPanelTab>(t);
-                for (int i = 0; i < 3; ++i) {
+                for (int i = 0; i < kMusicPanelTabs; ++i) {
+                    if (i < 3) hitsOk = hitsOk && hitTestMusicPanel(p, tab, p.headerBtnX[i], p.headerY, kQs10, false) == headIds[i];
                     hitsOk = hitsOk && hitTestMusicPanel(p, tab, p.tabCx(i), p.headerY, kQs10, false) == tabIds[i];
-                    hitsOk = hitsOk && hitTestMusicPanel(p, tab, p.headerBtnX[i], p.headerY, kQs10, false) == headIds[i];
                     // (the tab edges touch: either neighbour, never the bare panel)
                     hitsOk = hitsOk && hitTestMusicPanel(p, tab, p.tabL[i] + 0.001f, p.headerY + p.tabHh, kQs10, false) == tabIds[i];
                 }

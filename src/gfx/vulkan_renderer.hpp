@@ -585,10 +585,13 @@ public:
     // and pointed at as it is; hidden while !frame.visible. setMusicTab: whether the rail has the tab.
     void setMusicTab(bool shown);
     void setMusicLibrary(musiclib::Frame frame);
+    // The side panel's Library tab, the same way (musicHover reports kMusicHitLibraryBase + musiclib::Hit).
+    void setMusicPanelLibrary(musiclib::Frame frame) { musicPanelLib_ = std::move(frame); }
     // What the laser is on there (musiclib::Hit; -1 = nothing). Its header row and path are reported by
     // browserPageBtnHovered() / browserCrumbHovered(), its scrollbar by browserScrollbarHovered().
     int musicLibraryHovered() const { return musicLibHovered_; }
-    // An album cover (square RGBA) for a card slot (0..11), and whether it is there already.
+    // An album cover (square RGBA) for a cover slot (the Music tab's and the side panel's Library, which are
+    // never on view together), and whether it is there already.
     void updateLibraryCover(int slot, const std::string& key, const uint8_t* rgba, int size);
     bool libraryCoverShown(int slot, const std::string& key) const;
     // Web browser screens: a slot marked as web shows its pvr-browser page
@@ -1259,6 +1262,9 @@ public:
         Clock = 60,         // Recent
         Person = 61,        // Artists
         More = 62,          // three dots in a row (Options)
+        Search = 63,        // a magnifying glass
+        Lyrics = 64,        // four centred lines
+        Window = 65,        // a window with a rail (the hub: "Full Library")
         GlassPanel = 25, // rounded box with bevel + eye-dependent reflection sheen
     };
 
@@ -1934,6 +1940,7 @@ private:
     bool musicPanelImageValid_ = false;  // an image was released since the swapchain was made
     std::string musicPanelKey_;          // what the last released image shows (empty: nothing)
     MusicPanel musicPanel_;
+    musiclib::Frame musicPanelLib_;
     MusicPanelLayout musicPanelLayout_ = computeMusicPanelLayout(1.9f, 1.2f);
     float musicPanelAnim_ = 0.0f;     // 0 = pushed in, 1 = popped out (the drawer slides from the dock)
     float musicPanelEase_ = 0.0f;     // ... eased: how far the drawer is out (the strip button's icon follows it)

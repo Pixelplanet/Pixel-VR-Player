@@ -485,7 +485,14 @@ constexpr int kLyricsToolsOpen = 2;    // the row is open
 constexpr int kLyricsToolsNudge = 4;   // the nudge controls (synced lyrics)
 constexpr int kLyricsToolsWrong = 8;   // Try another / Remove (lyrics from LRCLIB)
 // The side panel's tabs and controls; a maximized screen's Now Playing view uses the same transport / timeline ids.
-enum class MusicPanelTab { Now = 0, Queue = 1, Lyrics = 2 };
+// (Library: the panel's only, a screen has the first three.)
+enum class MusicPanelTab { Now = 0, Queue = 1, Lyrics = 2, Library = 3 };
+constexpr int kMusicPanelTabs = 4;
+// The tab a screen shows for music that leaves the panel (Maximize).
+inline int musicScreenTabFor(int panelTab) {
+    return panelTab == static_cast<int>(MusicPanelTab::Library) ? static_cast<int>(MusicPanelTab::Queue)
+                                                                : std::clamp(panelTab, 0, 2);
+}
 // Music the user opens starts on this tab, in the panel and on a screen (owner 2026-12-22: the lyrics left open
 // for the last music were the first thing seen again). The tab then stays for that music: track changes,
 // Minimize / Maximize and pushing the panel in and out keep it. Not saved.
@@ -506,7 +513,17 @@ constexpr int kMusicHitPanelProgress = 100019;
 constexpr int kMusicHitPanelVolume = 100020;
 constexpr int kMusicHitPanelMute = 100021;
 constexpr int kMusicHitPanelBody = 100022;  // the panel's surface (catches the laser, does nothing)
-inline bool musicPanelHitIsControl(int id) { return id >= kMusicHitPanelTabNow && id < kMusicHitPanelBody; }
+constexpr int kMusicHitPanelTabLibrary = 100023;
+constexpr int kMusicPanelTabIds[kMusicPanelTabs] = {kMusicHitPanelTabNow, kMusicHitPanelTabQueue, kMusicHitPanelTabLyrics,
+                                                    kMusicHitPanelTabLibrary};
+constexpr const char* kMusicPanelTabNames[kMusicPanelTabs] = {"Now Playing", "Queue", "Lyrics", "Library"};
+// The Library tab's page (app/music_library_view: musiclib::Hit), above every id of the queue.
+constexpr int kMusicHitLibraryBase = 10000000;
+inline bool decodeMusicLibraryHit(int hit, int& id) {
+    if (hit < kMusicHitLibraryBase) return false;
+    id = hit - kMusicHitLibraryBase;
+    return true;
+}
 constexpr int kMusicHitEditBase = 200000;  // 3 ids per absolute queue row: move up, move down, remove
 inline int musicQueueEditHit(int row, int action) { return kMusicHitEditBase + row * 3 + action; }
 // The queue list's "Played" bar (fold / unfold) and each row's grip (trigger down there lifts the row
@@ -515,7 +532,7 @@ constexpr int kMusicHitPlayedBar = 100006;
 constexpr int kMusicHitGripBase = 1000000;
 inline int musicQueueGripHit(int row) { return kMusicHitGripBase + row; }
 inline bool decodeMusicQueueGripHit(int hit, int& row) {
-    if (hit < kMusicHitGripBase) return false;
+    if (hit < kMusicHitGripBase || hit >= kMusicHitLibraryBase) return false;
     row = hit - kMusicHitGripBase;
     return true;
 }
@@ -1959,8 +1976,8 @@ inline float musicScreenVolumeAt(const MusicViewLayout& ml, float mx) {
 }
 
 // ---- The music side panel (docs/concepts/MUSIC_PANEL_CONCEPT.md stage S2) ----
-// Background music's panel right of the dock, in its own UI layer: a header with three tabs (Now
-// Playing, Queue, Lyrics) and Pin / Maximize / Close, then the tab's body. Sizes are panel-local metres
+// Background music's panel right of the dock, in its own UI layer: a header with four tabs (Now
+// Playing, Queue, Lyrics, Library) and Pin / Maximize / Close, then the tab's body. Sizes are panel-local metres
 // (origin = the panel's centre, y up); the Queue / Lyrics tabs draw the queue list and the lyrics in the
 // screen's look (computeMusicQueuePanelLayout, computeMusicLyricsPanelLayout).
 
@@ -1970,17 +1987,21 @@ constexpr float kMusicPanelHalfH = 0.46f;        // (kMusicPanelH / 2)
 struct MusicPanelLayout {
     float hw = kMusicPanelHalfW;
     float hh = kMusicPanelHalfH;
-    // Header (R1 / R2): one segmented tab well (Now Playing, Queue, Lyrics; the hit areas touch, the
-    // segments are drawn tabGap inset), then Keep visible (the pin) / Maximize / Close, a divider under it.
+    // Header (R1 / R2): one segmented tab well (the hit areas touch, the segments are drawn tabGap inset), then
+    // Keep visible (the pin) / Maximize / Close, a divider under it. Four names do not fit beside the buttons:
+    // the open tab shows its icon and name, the closed ones their icon (the name as a tooltip).
     float headerY = 0.400f;
     float tabHh = 0.034f;
     float tabHitPad = 0.004f;
     float tabWellL = -0.300f, tabWellR = 0.080f;
-    // (The concept's split -0.296 / -0.134 / -0.027 / 0.076 left "Queue" / "Lyrics" too little room at
-    // 140 % Text Size: the well is split in the old tabs' proportions instead.)
-    float tabL[3] = {-0.296f, -0.143f, -0.0315f};
-    float tabR[3] = {-0.143f, -0.0315f, 0.080f};
+    static constexpr float kTabClosedW = 0.063f;  // (with the well's 0.380: the open one gets 0.191)
+    int openTab = 0;
+    float tabL[kMusicPanelTabs] = {};
+    float tabR[kMusicPanelTabs] = {};
     float tabGap = 0.003f;
+    bool tabIcon = true;     // the open tab: its icon beside the name (not above 135 %: the name needs the room)
+    float tabIconW = 0.036f; // the room it takes
+    float tabLabelPad = 0.014f;
     float tabLabelH = 0.0f;  // line height of the tab labels (shrunk to fit by the renderer)
     float headerBtnX[3] = {0.122f, 0.196f, 0.270f};  // Keep visible, Maximize, Close
     float headerBtnR = 0.030f;
@@ -2121,12 +2142,21 @@ inline MusicQueueLayout computeMusicQueuePanelLayout(float uiTextScale) {
 
 // The whole panel at a Text Size (the panel is a fixed physical size: `distanceM`, the Menu Distance, does not
 // change it).
-inline MusicPanelLayout computeMusicPanelLayout(float distanceM, float uiTextScale) {
+inline MusicPanelLayout computeMusicPanelLayout(float distanceM, float uiTextScale,
+                                                MusicPanelTab open = MusicPanelTab::Queue) {
     (void)distanceM;
     MusicPanelLayout p;
     const float ts = std::clamp(uiTextScale, 0.85f, 1.75f);
-    // (Caption, capped at the 140 % size: the three segments share 0.38 m beside the header buttons; at
-    // caption x 1.1 "Now Playing" had to shrink below 75 % at 140 % Text Size, ui_color_test.)
+    p.openTab = static_cast<int>(open);
+    float x = p.tabWellL;
+    for (int i = 0; i < kMusicPanelTabs; ++i) {
+        p.tabL[i] = x;
+        x = i == p.openTab ? p.tabWellR - static_cast<float>(kMusicPanelTabs - 1 - i) * MusicPanelLayout::kTabClosedW
+                           : x + MusicPanelLayout::kTabClosedW;
+        p.tabR[i] = x;
+    }
+    p.tabIcon = ts <= 1.35f;
+    // (Caption, capped at the 140 % size: "Now Playing" has to fit the open segment, ui_color_test.)
     p.tabLabelH = uitok::kTextCaption * std::min(ts, 1.40f);
     // Now Playing: the text stack is fixed above the timeline; the cover takes the room left between it
     // and the header (at most 0.30 m; it shrinks at large Text Sizes, never the text).
@@ -2180,9 +2210,8 @@ inline int hitTestMusicPanel(const MusicPanelLayout& p, MusicPanelTab tab, float
     if (std::fabs(px) > p.hw || std::fabs(py) > p.hh) return kMusicHitNone;
     // Header: tabs (their hit areas touch), then the round buttons.
     if (std::fabs(py - p.headerY) <= p.tabHh + p.tabHitPad) {
-        const int ids[3] = {kMusicHitPanelTabNow, kMusicHitPanelTabQueue, kMusicHitPanelTabLyrics};
-        for (int i = 0; i < 3; ++i) {
-            if (px >= p.tabL[i] && px <= p.tabR[i]) return ids[i];
+        for (int i = 0; i < kMusicPanelTabs; ++i) {
+            if (px >= p.tabL[i] && px <= p.tabR[i]) return kMusicPanelTabIds[i];
         }
     }
     {
@@ -2208,6 +2237,7 @@ inline int hitTestMusicPanel(const MusicPanelLayout& p, MusicPanelTab tab, float
         const int id = hitTestMusicLyrics(p.lyrics, px, py, lyricsFollow, lyricsOnline, lyricsTools);
         return id == kMusicHitNone ? kMusicHitPanelBody : id;
     }
+    if (tab == MusicPanelTab::Library) return kMusicHitPanelBody;  // (its page knows: musiclib::Frame::hitAt)
     {
         const int ids[5] = {kMusicHitPanelRepeat, kMusicHitPanelPrevious, kMusicHitPanelPlay, kMusicHitPanelNext,
                             kMusicHitPanelShuffle};

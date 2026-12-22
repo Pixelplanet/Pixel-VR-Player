@@ -60,6 +60,10 @@ struct MusicAppTest {
     static void hub(VulkanRenderer& r, bool on) { r.browserVisible_ = on; }
     static bool hubClosing(const VulkanRenderer& r) { return r.closingHub_ && r.closeAnim_ > 0.0f; }
     static float alpha(const VulkanRenderer& r) { return r.musicPanelAlpha_; }
+    static void panelHover(VulkanRenderer& r, int id) {
+        r.musicHoverSlot_ = id >= 0 ? VulkanRenderer::kMusicPanelViewSlot : -1;
+        r.musicHoverId_ = id;
+    }
     static int layersCounted(const VulkanRenderer& r) { return r.statsOthers_; }
     static float drawer(const VulkanRenderer& r) { return r.musicPanelEase_; }
 };
@@ -1604,6 +1608,22 @@ std::shared_ptr<const PlaylistTable> madeUpPlaylists(const MusicLibrary& lib) {
     return t;
 }
 
+// A layer's own image, over a dark room.
+void writeLayer(const std::string& path, const Image& img) {
+    std::vector<uint8_t> px(static_cast<std::size_t>(img.w) * img.h * 3);
+    for (std::size_t i = 0; i < static_cast<std::size_t>(img.w) * img.h; ++i) {
+        for (std::size_t c = 0; c < 3; ++c) {
+            const float l = std::clamp(img.px[i * 4 + c] + 0.02f * (1.0f - img.px[i * 4 + 3]), 0.0f, 1.0f);
+            px[i * 3 + c] = static_cast<uint8_t>(255.0f * (l <= 0.0031308f ? 12.92f * l : 1.055f * std::pow(l, 1 / 2.4f) - 0.055f) + 0.5f);
+        }
+    }
+    if (FILE* fp = std::fopen(path.c_str(), "wb")) {
+        std::fprintf(fp, "P6\n%d %d\n255\n", img.w, img.h);
+        std::fwrite(px.data(), 1, px.size(), fp);
+        std::fclose(fp);
+    }
+}
+
 void libraryPictures(Rig& rig, const std::string& dir) {
     namespace ml = musiclib;
     VulkanRenderer& r = rig.r;
@@ -1647,6 +1667,7 @@ void libraryPictures(Rig& rig, const std::string& dir) {
         }
     };
     const auto nothing = [](ml::View&) {};
+    const auto search = [](const char* text) { return [text](ml::View& v) { v.search(text); }; };
     const Shot shots[] = {
         {"albums_120", full, nothing, 1.2f, true, false},
         {"albums_085", full, nothing, 0.85f, false, true},
@@ -1678,6 +1699,11 @@ void libraryPictures(Rig& rig, const std::string& dir) {
         {"album_away_120", full, awayAlbum, 1.2f, true, false},
         {"album_away_175", full, awayAlbum, 1.75f, true, false},
         {"no_playlists_120", none, section(ml::Section::Playlists), 1.2f, true, false},
+        {"search_120", full, search("a"), 1.2f, true, false},
+        {"search_085", full, search("glass"), 0.85f, false, false},
+        {"search_175", full, search("a"), 1.75f, true, false},
+        {"search_nothing_120", full, search("no such music"), 1.2f, false, false},
+        {"letter_120", full, [](ml::View& v) { v.scrollTo(0.6f, 1.2f); }, 1.2f, true, false},
     };
     for (const Shot& s : shots) {
         MusicAppTest::textScale(r, s.textScale);
@@ -1699,6 +1725,7 @@ void libraryPictures(Rig& rig, const std::string& dir) {
         ml::FrameInput in;
         in.textScale = s.textScale;
         in.musicOpen = s.music;
+        in.scrolling = std::strncmp(s.name, "letter", 6) == 0;
         in.now = 1700000000 + 3600;
         in.placeName = [](const std::string& p) {
             return std::string(p.rfind("smb://nas", 0) == 0 ? "Shelf Server" : p.rfind("/run/media", 0) == 0 ? "SD card" : "");
@@ -1711,7 +1738,7 @@ void libraryPictures(Rig& rig, const std::string& dir) {
         for (const ml::Element& e : f.elements) {
             if (e.coverSlot >= 0 && !e.coverKey.empty()) r.updateLibraryCover(e.coverSlot, e.coverKey, coverPicture(256, e.coverSlot).data(), 256);
         }
-        r.setBrowserHints({{"A", f.enterLabel}, {"B", f.crumbs.size() > 2 ? "Up" : "Close"}, {"Y", "Options"}, {"Bumpers", "Tab"}});
+        r.setBrowserHints({{"A", f.enterLabel}, {"B", f.backLabel}, {"Y", "Options"}, {"Bumpers", "Tab"}});
         r.setMusicLibrary(f);
         for (int i = 0; i < 40; ++i) {
             rig.frame(0.0f, 0.0f);
@@ -1740,6 +1767,78 @@ void libraryPictures(Rig& rig, const std::string& dir) {
         }
         check(f.visible && !f.elements.empty() == (std::strcmp(s.name, "reading_120") != 0), std::string(s.name) + ": drawn");
     }
+    r.setMusicLibrary({});
+    r.setMusicTab(false);
+
+    // The side panel's Library tab, as its own layer shows it.
+    MusicAppTest::hub(r, false);
+    r.setControlBar(true);
+    struct Small {
+        const char* name;
+        std::function<void(ml::View&)> go;
+        float textScale;
+        int hover;
+        const char* notice;
+    };
+    const Small small[] = {
+        {"albums_120", section(ml::Section::Albums), 1.2f, ml::kHitItem + 2, ""},
+        {"albums_085", section(ml::Section::Albums), 0.85f, ml::kHitItemPlay + 1, ""},
+        {"albums_175", section(ml::Section::Albums), 1.75f, ml::kHitItem + 1, ""},
+        {"artists_120", section(ml::Section::Artists), 1.2f, -1, ""},
+        {"recent_120", section(ml::Section::Recent), 1.2f, ml::kHitSectionFirst + 1, ""},
+        {"playlists_100", section(ml::Section::Playlists), 1.0f, -1, ""},
+        {"album_120", [&](ml::View& v) { v.openAlbum(idOf("Glass Rivers")); }, 1.2f, ml::kHitItem + 1, "Added track to queue"},
+        {"album_085", [&](ml::View& v) { v.openAlbum(idOf("Glass Rivers")); }, 0.85f, ml::kHitItemQueue + 2, ""},
+        {"album_175", [&](ml::View& v) { v.openAlbum(idOf("Glass Rivers")); }, 1.75f, -1, ""},
+        {"album_away_120", awayAlbum, 1.2f, -1, ""},
+        {"artist_120", [&](ml::View& v) { v.openArtist(artist); }, 1.2f, -1, ""},
+        {"playlist_120", list("/p/Evening Walk.m3u8"), 1.2f, -1, ""},
+        {"tooltip_120", section(ml::Section::Albums), 1.2f, -2, ""},
+    };
+    for (const Small& s : small) {
+        MusicAppTest::textScale(r, s.textScale);
+        ml::View view(ml::View::Panel);
+        view.update(full, {}, progress, lists);
+        s.go(view);
+        ml::FrameInput in;
+        in.textScale = s.textScale;
+        in.musicOpen = true;
+        if (const int a = view.pageAlbum(); a >= 0) in.playing = full->library->track(full->library->albums()[static_cast<std::size_t>(a)].tracks[3]).path;
+        const ml::Frame f = view.frame(in);
+        for (const ml::Element& e : f.elements) {
+            if (e.coverSlot >= 0 && !e.coverKey.empty()) r.updateLibraryCover(e.coverSlot, e.coverKey, coverPicture(256, e.coverSlot).data(), 256);
+        }
+        r.setMusicPanelLibrary(f);
+        VulkanRenderer::MiniPlayer mini;
+        mini.active = mini.panelOpen = true;
+        mini.title = "Sample Title Number Five";
+        r.setMiniPlayer(mini);
+        r.setMusicView(VulkanRenderer::kMusicPanelViewSlot, musicView(1));
+        VulkanRenderer::MusicPanel p;
+        p.visible = p.open = p.pinned = true;
+        p.tab = static_cast<int>(MusicPanelTab::Library);
+        p.duration = 252.0;
+        p.elapsed = 108.0;
+        p.notice = s.notice;
+        r.setMusicPanel(p);
+        const int hover = s.hover == -2 ? kMusicHitPanelTabQueue : s.hover >= 0 ? kMusicHitLibraryBase + s.hover : -1;
+        for (int i = 0; i < 40; ++i) {
+            MusicAppTest::panelHover(r, hover);
+            rig.frame(0.3f, -0.45f);
+            std::this_thread::sleep_for(std::chrono::milliseconds(12));
+        }
+        rig.readBack();
+        const CompositionLayer* best = nullptr;  // the panel's layer: taller than wide
+        for (const CompositionLayer& cl : rig.layers) {
+            if (cl.height > cl.width && cl.height > 0.8f && cl.height < 1.3f) best = &cl;
+        }
+        if (!best) {
+            for (const CompositionLayer& cl : rig.layers) std::printf("      layer %.2f x %.2f\n", cl.width, cl.height);
+        }
+        check(best != nullptr, std::string("panel ") + s.name + ": it has its layer");
+        if (best) writeLayer(dir + "/panel_" + s.name + ".ppm", *rig.cache.find(reinterpret_cast<uint64_t>(best->swapchain))->second.second);
+    }
+    r.setMusicPanel({});
 }
 }  // namespace
 

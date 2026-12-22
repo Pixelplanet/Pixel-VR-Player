@@ -1043,6 +1043,7 @@ private:
     bool musicPanelPinned_ = false;
     // A refusal shown on the panel itself (why its Maximize did nothing), until musicPanelNoticeUntil_.
     std::string musicPanelNotice_;
+    bool musicPanelNoticeWarn_ = true;
     std::chrono::steady_clock::time_point musicPanelNoticeUntil_{};
     int musicPanelTab_ = kMusicOpenTab;  // MusicPanelTab
     bool musicPanelSeeking_ = false;   // trigger held on its progress bar (seeks on release)
@@ -1064,6 +1065,7 @@ private:
         bool hls = false;  // an HLS stream after all: it opens on a screen
         std::string path;  // as the user opened it
         bool keepHub = false;  // started from the Music tab
+        bool panelLibrary = false;  // ... or from the side panel's Library, which stays on it
     };
     std::shared_ptr<PanelPlaylistOpen> panelPlaylistOpen_;
     void readPlaylistForPanel(const std::string& path, const PlaylistStart& start, bool keepHub);
@@ -1501,8 +1503,25 @@ private:
     bool musicSectionUndecided_ = false;  // the very first time: Playlists, or Recent when there are none
     musiclib::View musicLibraryView_;
     musiclib::Frame musicLibraryFrame_;  // as published this frame
+    // The side panel's Library tab: the same pages, small.
+    musiclib::View musicPanelView_{musiclib::View::Panel};
+    musiclib::Frame musicPanelFrame_;
+    bool musicPanelViewVisited_ = false;
+    bool musicPanelSectionUndecided_ = false;
+    float musicPanelScrollHeld_ = 0.0f;  // seconds the stick has been scrolling it
+    // While a click on the panel's Library is handled: subjects, starts and notices are the panel's.
+    bool libraryInPanel_ = false;
+    musiclib::View& libraryView() { return libraryInPanel_ ? musicPanelView_ : musicLibraryView_; }
+    const musiclib::View& libraryView() const { return libraryInPanel_ ? musicPanelView_ : musicLibraryView_; }
+    void openPanelLibrary();       // the panel's tab was clicked
+    void publishPanelLibrary();    // every frame, after publishMusicLibrary
+    void openFullLibrary();        // the hub's Music tab, where the panel's Library is
+    musiclib::FrameInput libraryFrameInput(int musicSlot) const;
+    void feedLibraryCovers(const musiclib::Frame& frame);
+    int libraryStartScreen() const;  // the music screen whose queue a start replaces, -1: the side panel
     bool musicTabShown() const;    // the hub shows the Music tab
     void openMusicTab();
+    void rescanMusicSometimes();
     void openMusicSection(musiclib::Section s);
     void publishMusicLibrary();    // every frame: its page for the renderer, or hidden
     void updateMusicLibraryNav(XrInputState& in, std::chrono::steady_clock::time_point now, int sbHover, bool laserActs,

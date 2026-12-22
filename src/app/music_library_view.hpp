@@ -4,7 +4,9 @@
 // its place, and the renderer draws that Frame and tests the laser against that same Frame, so a target is
 // always where it is drawn. Checked headlessly by music_library_test.
 //
-// Positions are hub panel metres (x right, y up), as in the renderer's hub layout.
+// Positions are hub panel metres (x right, y up), as in the renderer's hub layout. A View made for the music
+// side panel (View::Panel) shows the same pages small, one entry per line, in that panel's own metres
+// (app/music_queue.hpp: MusicPanelLayout).
 
 #include "app/music_index.hpp"
 #include "app/music_playlists.hpp"
@@ -56,6 +58,22 @@ constexpr float kRecentCardH = 0.355f, kRecentPitch = 0.361f, kCaptionBand = 0.0
 constexpr float kFolderRowH = 0.112f, kFolderPitch = 0.1245f;
 constexpr float kMinTarget = 0.053f;       // the smallest laser target, with its invisible edge
 constexpr float kHitPad = 0.004f;
+constexpr float kSearchL = -0.460f, kSearchR = -0.060f;  // the search field in the header row
+
+// The side panel's Library tab, in panel metres.
+constexpr float kPanelL = -0.304f, kPanelR = 0.304f;
+constexpr float kPanelSectionsY = 0.306f, kPanelSectionsHh = 0.030f;  // the sections, or a page's Back button
+constexpr float kPanelListTop = 0.262f, kPanelBottom = -0.352f;
+constexpr float kPanelHeadTop = 0.268f;                               // a page's cover, title and buttons
+constexpr float kPanelScrollX = 0.312f;
+constexpr float kPanelFootLineY = -0.360f, kPanelFootY = -0.410f;
+constexpr float kPanelFootPlayX = -0.270f, kPanelFootPlayR = 0.030f;
+constexpr int kPanelSections = 4;                                     // (Folders are the hub's)
+float panelRowPitch(float textScale);
+float panelSongPitch(float textScale);
+float panelHeadHeight(float textScale);
+float panelPageTop(float textScale);       // of a page's list
+float searchRowPitch(float textScale);     // a found song: title, then artist and album
 
 float cardHeight(float textScale);
 float songNumberWidth(float textScale);    // the number's column of a song row
@@ -73,6 +91,12 @@ enum Hit : int {
     kHitCheckAgain,
     kHitAddFolder,
     kHitRetry,                 // Try Again / Sign In of an album or playlist that cannot be reached
+    kHitSearch = 40,           // the search field (header row)
+    kHitSearchClear,           // its X
+    kHitBack,                  // the side panel's: the page before, Play / Pause, the hub's Music tab
+    kHitPanelPlay,
+    kHitFullLibrary,
+    kHitSectionFirst = 50,     // + position in kSections
     kHitItem = 1000,           // + item
     kHitItemPlay = 1000000,    // + item: the Play button on its cover
     kHitItemQueue = 2000000,   // + item: the add-to-queue button of a song row
@@ -83,7 +107,8 @@ int itemOfHit(int hit);        // any of the item ids; -1
 
 struct Page {
     enum class Kind { Playlists, Recent, Albums, Artists, Folders,  // the sections' own
-                      RecentlyPlayed, RecentlyAdded, Album, Artist, Playlist } kind = Kind::Albums;
+                      RecentlyPlayed, RecentlyAdded, Album, Artist, Playlist,
+                      Search, SearchAll } kind = Kind::Albums;  // (SearchAll: every artist, album and playlist found)
     uint64_t id = 0;  // the album's / artist's / playlist's
     int focus = 0;    // item
     int button = kHitNone;  // the focused button instead (album page, empty page, a folder's row)
@@ -94,13 +119,16 @@ struct Page {
 
 // One thing on view.
 struct Element {
-    enum class Kind { Card, ArtistRow, SongRow, FolderRow, Heading, Cover, Title, Link, Info, Button, IconButton, SortSegment, EmptyIcon };
-    enum class Icon { None, Play, Shuffle, QueueAdd, More, AddFolder, Refresh, Folder, Share };
+    // (Row: the side panel's entry. FoundSong: a song of the search, in two lines. Search: the search field.)
+    enum class Kind { Card, ArtistRow, SongRow, FolderRow, Heading, Cover, Title, Link, Info, Button, IconButton, SortSegment, EmptyIcon,
+                      Row, FoundSong, Search };
+    enum class Icon { None, Play, Shuffle, QueueAdd, More, AddFolder, Refresh, Folder, Share, Search, Back, Pause, Library };
     Kind kind = Kind::Info;
     Rect r;
     int hit = kHitNone;
-    Rect picture;               // Card, ArtistRow, a playlist's SongRow
-    Rect action;                // Card: its Play button; SongRow: add to queue
+    Rect picture;               // Card, ArtistRow, Row, FoundSong, a playlist's SongRow
+    bool round = false;         // ... an artist's
+    Rect action;                // Card, Row: its Play button; SongRow, FoundSong: add to queue; Search: its X
     int actionHit = kHitNone;   // kHitNone: not there
     std::string title, line2, line3;
     std::string number, length;  // SongRow
@@ -126,7 +154,7 @@ struct Element {
 struct Frame {
     bool visible = false;
     std::vector<std::string> crumbs;
-    int sectionPos = 0;
+    int sectionPos = 0;      // -1: search results
     std::vector<Element> elements;
     std::string readout;     // "1-10 of 46"
     std::string status;      // the first scan's progress
@@ -136,6 +164,9 @@ struct Frame {
     float songDividerL = 0.0f, songDividerR = 0.0f;
     int first = 0, perPage = 0, total = 0;  // the scroll bar, in lines
     std::string enterLabel;  // what A does ("Open" / "Play"; empty: nothing)
+    std::string backLabel;   // what B does ("Close" on a section's own page)
+    std::string letter;      // while the scroll bar is dragged through a list by name: where it is
+    float listTop = kTop, listBottom = kBottom;
 
     const Element* find(int hit) const;  // the element with this hit or action
     Rect rectOf(int hit) const;
@@ -149,6 +180,7 @@ struct FrameInput {
     bool musicOpen = false;  // Play Next / Add to Queue make sense
     std::string playing;     // the path heard now
     bool playingPaused = false;
+    bool scrolling = false;  // the scroll bar is dragged
     int64_t now = 0;         // Unix seconds ("Checked today, 09:12"); 0: the clock
     // How the place of a path is called ("Shelf Server" for a share, "SD card"); empty: a name made of the path.
     std::function<std::string(const std::string& path)> placeName;
@@ -159,6 +191,9 @@ enum class Edge { None, Left, Up };
 // The tab's state. Everything here runs on the frame thread and touches memory only.
 class View {
 public:
+    enum Place { Hub, Panel };
+    explicit View(Place place = Hub) : panel_(place == Panel) {}
+
     // Once per frame while the tab shows (cheap while the snapshot and the table stay the same).
     void update(const std::shared_ptr<const MusicSnapshot>& snap, const MusicScanProgress& scan,
                 const std::shared_ptr<const std::vector<MusicRootProgress>>& roots,
@@ -178,6 +213,14 @@ public:
     bool openShowAll(int item);   // that item is a "Show all": its list
     // The playlist file was renamed: its page and the focus go along once the table knows it.
     void playlistRenamed(uint64_t from, uint64_t to) { renamed_[from] = to; }
+    // The pages `other` has open, at the same place in the list ("Full Library").
+    void openAt(View& other);
+    // The library's artists, albums, playlists and songs with every word of `query`; a blank one ends the
+    // search. The results stay where they are while the library grows, what is new comes at their end.
+    void search(const std::string& query);
+    bool searching() const { return pages_.size() > 1 && pages_[1].kind == Page::Kind::Search; }
+    std::string query() const { return searching() ? query_ : std::string(); }
+    static constexpr std::size_t kMaxFound = 300;  // of a kind
     bool back();                  // false: on the section's own page already
     void openCrumb(int level);    // 0 the first section, 1 the section, 2.. the pages
     const Page& page() const { return pages_.back(); }
@@ -186,6 +229,7 @@ public:
     Edge moveFocus(int dx, int dy, float textScale, bool musicOpen);
     void focusHit(int hit);       // the laser is on it
     void scrollTo(float frac, float textScale);
+    void scrollLines(int down, float textScale);
     bool empty() const { return items_.empty(); }
 
     // The focused item, -1: none or a button. subjectItem: also the row whose button has the focus.
@@ -210,7 +254,7 @@ public:
     int linkArtist() const { return linkArtist_; }  // the page behind an album's artist line, -1 when there is none
     const MusicSnapshot* snapshot() const { return snap_.get(); }
 
-    // The songs a song row belongs to, in play order, and where it stands in them.
+    // The songs a song row belongs to, in play order, and where it stands in them. (A found song: itself.)
     std::vector<uint32_t> songsAround(int item, int& at) const;
 
 private:
@@ -219,13 +263,14 @@ private:
         ItemKind kind = ItemKind::Album;
         uint32_t index = 0;  // in the library's, the table's, the playlist's or the folders' list
         uint64_t key = 0;    // the same from one snapshot to the next
+        bool operator==(const Item&) const = default;
     };
     struct Ref {  // an entry of a section's list
         bool playlist = false;
         uint64_t id = 0;
         bool operator==(const Ref&) const = default;
     };
-    enum class LineKind { Cards, Artist, Song, Heading, Caption, Folder, Note };
+    enum class LineKind { Cards, Artist, Song, Heading, Caption, Folder, Note, Row, FoundSong };
     struct Line {
         LineKind kind = LineKind::Cards;
         int first = 0, count = 0;  // items
@@ -237,18 +282,25 @@ private:
         std::vector<std::string> coverKeys;
     };
     int indexAt(int item, ItemKind kind) const;
+    float listTop(float textScale) const;
+    float listBottom() const { return panel_ ? kPanelBottom : kBottom; }
     float lineHeight(const Line& l, float textScale) const;
     float lineNeed(const Line& l, float textScale) const;  // without the gap below it
     int lineOf(int item) const;
     int shownLines(int first, float textScale) const;
     int lastFirst(float textScale) const;
     void ensureVisible(float textScale);
+    void takeFocusAlong(float textScale);  // the list was scrolled: the focus stays on view
     void indexIds();      // after a new snapshot
     int albumIndex(uint64_t id) const;
     int artistIndex(uint64_t id) const;
     int playlistIndex(uint64_t id) const;
     int indexOf(const Ref& r) const { return r.playlist ? playlistIndex(r.id) : (section_ == Section::Artists ? artistIndex(r.id) : albumIndex(r.id)); }
     void remember();      // the page's focus, before its items change
+    void find(bool again);  // the search; again: the library or the playlists changed under its results
+    std::string pageName(const Page& p) const;
+    std::string letterAt(int item) const;
+    bool artistReachable(uint32_t artist) const;
     void rebuild();       // the page's items and lines from the library; the focus stays on what remember() saw
     std::vector<Ref> sortedOrder() const;
     std::vector<Ref> sortedAdded() const;
@@ -266,11 +318,17 @@ private:
     void addSongElement(Frame& f, const Rect& r, int item, const FrameInput& in) const;
     void addPlaylistSongElement(Frame& f, const Rect& r, int item, const FrameInput& in) const;
     void addArtistElement(Frame& f, float top, float h, int item) const;
+    void addArtistCard(Frame& f, const Rect& r, int item) const;
+    void addFoundSong(Frame& f, const Rect& r, int item, const FrameInput& in) const;
+    void addPanelRow(Frame& f, const Rect& r, int item) const;
+    void addPanelHead(Frame& f, const FrameInput& in) const;    // the sections or the page's head, and the footer
+    Frame panelFrame(const FrameInput& in);
     void addFolderElements(Frame& f, float top, int item, const FrameInput& in) const;
     void addPageColumn(Frame& f, const FrameInput& in) const;
     void addHeader(Frame& f, const FrameInput& in) const;
     void addEmptyPage(Frame& f, const FrameInput& in);
 
+    bool panel_ = false;
     std::shared_ptr<const MusicSnapshot> snap_;
     MusicScanProgress scan_;
     std::shared_ptr<const std::vector<MusicRootProgress>> roots_;
@@ -282,6 +340,9 @@ private:
     // that nothing moves under the laser while a scan goes on (what is found meanwhile comes at its end).
     std::vector<Ref> order_, added_;
     bool wasFilling_ = false;
+    std::string query_;
+    std::vector<Item> foundCards_, foundSongs_;
+    bool foundMore_ = false;  // more than kMaxFound of a kind
     std::vector<Item> items_;
     std::vector<int> songTracks_;  // playlist page: each song's track in the library, -1
     std::vector<Line> lines_;

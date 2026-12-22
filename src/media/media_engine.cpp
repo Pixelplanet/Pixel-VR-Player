@@ -2030,7 +2030,7 @@ struct MediaEngine::Impl {
     std::atomic<uint32_t> trackSerial{0};    // written by the decode thread
     double srcDuration = 0.0;                // the decoded file's length (decode thread; `duration` is the app's)
 #ifdef PIXELVR_HAVE_PULSE
-    std::function<void(const int16_t*, size_t)> testSink;  // setAudioSinkForTest
+    std::function<void(const int16_t*, size_t)> testSink = newEngineSinkForTest;  // setAudioSinkForTest
 #endif
     static int engineInterrupt(void* opaque) {
         return static_cast<MediaEngine::Impl*>(opaque)->openAborted.load(std::memory_order_relaxed) ? 1 : 0;

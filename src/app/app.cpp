@@ -2886,6 +2886,7 @@ void App::pollPlaylistOperations() {
                         }
                     }
                     musicLibraryView_.playlistRenamed(playlistId(change.path), playlistId(change.newPath));
+                    musicPanelView_.playlistRenamed(playlistId(change.path), playlistId(change.newPath));
                     showNotice("Playlist renamed");
                     break;
                 case PlaylistLibraryAction::DeleteFile:
@@ -3351,7 +3352,7 @@ bool App::restoreBackgroundMusic() {
     }
     onlineLyricsSlotsSwapped(slot, kBackgroundMusicSlot);
     ScreenState& music = screens_[slot];
-    music.musicTab = std::clamp(musicPanelTab_, 0, 2);  // R5: the screen opens on the panel's tab
+    music.musicTab = musicScreenTabFor(musicPanelTab_);  // R5: the screen opens on the panel's tab
     renderer_.clearMusicCover(kBackgroundMusicSlot);
     if (music.open) music.engine.requestAudioCard();
     if (music.musicNetworkPaused) renderer_.setScreenTitle(slot, music.musicPauseMessage, 8.0f, true);
@@ -3400,6 +3401,7 @@ bool App::maximizeBackgroundMusic() {
     }
     const std::string text = why.empty() ? std::string("The music could not be shown on a screen") : why;
     musicPanelNotice_ = text;
+    musicPanelNoticeWarn_ = true;
     musicPanelNoticeUntil_ = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     if (!renderer_.musicPanelShown()) renderer_.setDockHint(text, 5.0f);  // (the panel shows it itself)
     lastControllerActivity_ = std::chrono::steady_clock::now();  // (the dock and the panel stay up to show it)
@@ -3678,7 +3680,7 @@ void App::updateMusicPanel() {
     }
     ScreenState& bg = screens_[kBackgroundMusicSlot];
     // The Queue / Lyrics tabs are the music view's own (its lyrics are polled on that tab).
-    musicPanelTab_ = std::clamp(musicPanelTab_, 0, 2);
+    musicPanelTab_ = std::clamp(musicPanelTab_, 0, kMusicPanelTabs - 1);
     const bool lyricsTab = musicPanelTab_ == static_cast<int>(MusicPanelTab::Lyrics);
     if (bg.musicLyricsTab != lyricsTab) {
         bg.musicLyricsTab = lyricsTab;
@@ -3708,7 +3710,7 @@ void App::updateMusicPanel() {
         musicPanelNotice_.clear();
     }
     p.notice = musicPanelNotice_;
-    p.noticeWarn = !musicPanelNotice_.empty();
+    p.noticeWarn = !musicPanelNotice_.empty() && musicPanelNoticeWarn_;
     renderer_.setMusicPanel(p);
 #endif
 }
@@ -3723,13 +3725,23 @@ bool App::handleMusicPanelClick(int hitId, const XrInputState& in) {
     const MusicPanelLayout& pl = renderer_.musicPanelLayout();
     const int hand = renderer_.pointerHand() == 0 ? 0 : 1;
     auto tick = [&] { xr_.triggerHaptic(hand, 0.015f, 0.0f, 0.4f); };
+    if (int hit = -1; decodeMusicLibraryHit(hitId, hit)) {
+        libraryInPanel_ = true;
+        activateMusicHit(hit);
+        libraryInPanel_ = false;
+        tick();
+        updateMusicPanel();
+        return true;
+    }
     switch (hitId) {
         case kMusicHitPanelTabNow:
         case kMusicHitPanelTabQueue:
         case kMusicHitPanelTabLyrics:
-            musicPanelTab_ = hitId == kMusicHitPanelTabNow     ? static_cast<int>(MusicPanelTab::Now)
-                             : hitId == kMusicHitPanelTabQueue ? static_cast<int>(MusicPanelTab::Queue)
-                                                               : static_cast<int>(MusicPanelTab::Lyrics);
+        case kMusicHitPanelTabLibrary:
+            for (int i = 0; i < kMusicPanelTabs; ++i) {
+                if (kMusicPanelTabIds[i] == hitId) musicPanelTab_ = i;
+            }
+            if (hitId == kMusicHitPanelTabLibrary) openPanelLibrary();
             bg.musicLyricsScroll = 0;
             break;
         case kMusicHitPanelPin:
@@ -4004,8 +4016,8 @@ bool App::startBackgroundQueue(int index, bool keepHub) {
         return false;
     }
     backgroundFirstOpen_ = true;
-    // The panel pops out (D1) on its Queue, with the saved pin.
-    musicPanelTab_ = kMusicOpenTab;
+    // The panel pops out (D1) on its Queue, with the saved pin. (Started from its own Library: it stays there.)
+    musicPanelTab_ = libraryInPanel_ ? static_cast<int>(MusicPanelTab::Library) : kMusicOpenTab;
     musicPanelPinned_ = settings_.musicPanelPin();
     musicPanelSeeking_ = false;
     musicPanelVolumeDrag_ = false;
@@ -4149,6 +4161,7 @@ void App::readPlaylistForPanel(const std::string& path, const PlaylistStart& sta
     job->playlist->start = start;
     job->path = path;
     job->keepHub = keepHub;
+    job->panelLibrary = libraryInPanel_;
     panelPlaylistOpen_ = job;
     std::thread([job] {
         job->hls = !readMusicPlaylist(job->path, *job->playlist);
@@ -4181,10 +4194,15 @@ void App::pollPanelPlaylistOpen() {
     if (job->playlist->entries.empty()) {
         PIXELVR_LOG_WARN("Failed to open playlist (%s): %s", log::shown(job->playlist->error).c_str(),
                          log::shown(VaultManager::forLog(job->path)).c_str());
+        libraryInPanel_ = job->panelLibrary;  // (whose notice it is)
         showNotice("Can't play " + fileName + ": " + job->playlist->error, true);
+        libraryInPanel_ = false;
         return;
     }
-    if (!openPlaylistInPanel(job->playlist, job->keepHub && musicTabShown())) showNotice("Can't play " + fileName, true);
+    libraryInPanel_ = job->panelLibrary && musicPanelTab_ == static_cast<int>(MusicPanelTab::Library);
+    const bool opened = openPlaylistInPanel(job->playlist, job->panelLibrary || (job->keepHub && musicTabShown()));
+    if (!opened) showNotice("Can't play " + fileName, true);
+    libraryInPanel_ = false;
 #endif
 }
 
@@ -4930,7 +4948,7 @@ void App::updateMusicView(int slot) {
         sc.musicLyricsTab = sc.musicTab == static_cast<int>(MusicPanelTab::Lyrics);
         v.tab = sc.musicTab;
     } else {
-        v.tab = std::clamp(musicPanelTab_, 0, 2);
+        v.tab = musicScreenTabFor(musicPanelTab_);
     }
     v.lyricsTab = sc.musicLyricsTab;
     if (v.lyricsTab) {
@@ -9015,6 +9033,13 @@ bool pathIsUnder(const std::string& p, const std::string& dir) {
 }  // namespace
 
 void App::showNotice(const std::string& text, bool warn, bool priv, double seconds) {
+    if (libraryInPanel_ && !priv) {  // (the hub, which shows notices, is closed: the panel says it)
+        musicPanelNotice_ = text;
+        musicPanelNoticeWarn_ = warn;
+        musicPanelNoticeUntil_ = std::chrono::steady_clock::now() + std::chrono::seconds(warn ? 5 : 3);
+        if (warn) xr_.triggerHaptic(renderer_.pointerHand() == 0 ? 0 : 1, 0.030f, 0.0f, 0.5f);
+        return;
+    }
     if (text != hubNotice_) {  // a new message (the same one again keeps its toast as it is)
         hubNoticeSince_ = std::chrono::steady_clock::now();
         if (warn) xr_.triggerHaptic(renderer_.pointerHand() == 0 ? 0 : 1, 0.030f, 0.0f, 0.5f);
@@ -10724,8 +10749,11 @@ int App::run() {
                         in.select = false;
                         in.togglePlay = false;
                     }
-                    int hoverRow = -1, hoverAction = -1;
-                    const bool hoveringQueue = mh == VR::kMusicList || (mh >= 0 && mh < VR::kMusicList) ||
+                    int hoverRow = -1, hoverAction = -1, hoverLib = -1;
+                    const bool overLibrary = panelHere && !panelMusicStopped &&
+                                             musicPanelTab_ == static_cast<int>(MusicPanelTab::Library) &&
+                                             (mh == kMusicHitPanelBody || decodeMusicLibraryHit(mh, hoverLib));
+                    const bool hoveringQueue = overLibrary || mh == VR::kMusicList || (mh >= 0 && mh < VR::kMusicList) ||
                                                mh == VR::kMusicPlayedBar || decodeMusicQueueGripHit(mh, hoverRow) ||
                                                decodeMusicQueueEditHit(mh, hoverRow, hoverAction);
                     if (in.previousHeld || in.nextHeld || panShiftLatched_) {
@@ -10743,10 +10771,16 @@ int App::run() {
                     } else if (!panelMusicStopped &&
                         musicQueueScrollTakesStick(hoveringQueue, in.thumbstickY, in.previousHeld,
                                                    in.nextHeld, panShiftLatched_)) {
-                        musicScrollAccum_ += in.thumbstickY * dt * 9.0f;  // rows per second at full tilt
+                        // Rows per second at full tilt; the panel's Library, a long list, three times that
+                        // once the stick is held for a second.
+                        const float speed = overLibrary && musicPanelScrollHeld_ > 1.0f ? 27.0f : 9.0f;
+                        musicPanelScrollHeld_ = overLibrary ? musicPanelScrollHeld_ + dt : 0.0f;
+                        musicScrollAccum_ += in.thumbstickY * dt * speed;
                         const int steps = static_cast<int>(musicScrollAccum_);
                         if (steps != 0) {
-                            if (sc.musicLyricsTab) {
+                            if (overLibrary) {
+                                musicPanelView_.scrollLines(-steps, settings_.uiTextScale());
+                            } else if (sc.musicLyricsTab) {
                                 // MU1 stage 6: scroll plain lyrics by their top line (synced ones glide above).
                                 const int total = static_cast<int>(sc.musicLyricLines.size());
                                 sc.musicLyricsScroll =
@@ -10764,6 +10798,8 @@ int App::run() {
                             musicScrollAccum_ -= static_cast<float>(steps);
                         }
                         in.thumbstickY = 0.0f;
+                    } else {
+                        musicPanelScrollHeld_ = 0.0f;
                     }
                 }
             }
@@ -11594,6 +11630,7 @@ int App::run() {
             }
 
             publishMusicLibrary();  // (the Music tab's page, or hidden)
+            publishPanelLibrary();
             // Publish the browser panel when Files tab is active in the Hub
             if (browser_.isOpen() && !dlWin && !settings_.isOpen() && !musicTabShown()) {
                 // Prioritize visible cards on current page so their thumbnails decode immediately
