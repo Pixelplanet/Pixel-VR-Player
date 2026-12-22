@@ -754,6 +754,9 @@ if [ "$UNINSTALL" -eq 1 ]; then
     fi
     rm -f "$HOME/Desktop/Update Pixel VR Player.desktop"
     printf '\nSettings (%s/.config/pixelvr) and cached thumbnails were kept.\n' "$HOME"
+    if [ -d "$HOME/.local/share/pixelvr/depth3d" ]; then
+        printf 'A 2D-to-3D model you installed yourself was kept in %s/.local/share/pixelvr/depth3d\n' "$HOME"
+    fi
     if [ "$VAULT_KEPT" -eq 1 ] && [ "${venc:-0}" -gt 0 ]; then
         vtty 'Your vault stays encrypted in %s.\n' "$VAULT_DIR"
         vtty 'Only %s and your unlock combination open it again\n' "$VAULT_KEY"
@@ -930,6 +933,27 @@ if [ -d "$srcdir/fonts" ]; then
     mkdir -p "$INSTALL_DIR/fonts"
     cp "$srcdir/fonts/"* "$INSTALL_DIR/fonts/"
 fi
+# The 2D-to-3D depth model (releases before it have none; the player then shows the feature as
+# unavailable). Copied to a new folder first, so a copy that fails (disk full) keeps the old model.
+rm -rf "$INSTALL_DIR/depth3d.new"
+if [ -d "$srcdir/depth3d" ]; then
+    if cp -R "$srcdir/depth3d" "$INSTALL_DIR/depth3d.new"; then
+        rm -rf "$INSTALL_DIR/depth3d"
+        mv "$INSTALL_DIR/depth3d.new" "$INSTALL_DIR/depth3d"
+    else
+        rm -rf "$INSTALL_DIR/depth3d.new"
+        warn "could not copy the 2D-to-3D model (disk full?) - the player works without it"
+    fi
+else
+    rm -rf "$INSTALL_DIR/depth3d"
+fi
+# Licence texts of everything that is in the player.
+for doc in LICENSE THIRD_PARTY_LICENSES.md third_party/licenses; do
+    if [ -e "$srcdir/$doc" ]; then
+        mkdir -p "$(dirname "$INSTALL_DIR/$doc")"
+        cp -R "$srcdir/$doc" "$(dirname "$INSTALL_DIR/$doc")/"
+    fi
+done
 # Scripts are replaced via a new file + rename, never overwritten in place: an update runs
 # the installed install.sh/update.sh, and the shell keeps reading the running script from
 # its old byte offset, so overwriting it mid-run executes garbage ("syntax error near '<'").
