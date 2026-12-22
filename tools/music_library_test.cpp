@@ -557,7 +557,11 @@ struct MusicAppTest {
         if (!check(made, "six made-up songs")) return;
         App app;
         const auto silent = [](const int16_t*, size_t) {};
-        for (int i = 0; i <= App::kBackgroundMusicSlot; ++i) app.screens_[i].engine.setAudioSinkForTest(silent);
+        const auto quiet = [&] {  // (stopping music leaves a new state in its slot: it needs the sink again)
+            app.stopBackgroundMusic();
+            for (int i = 0; i <= App::kBackgroundMusicSlot; ++i) app.screens_[i].engine.setAudioSinkForTest(silent);
+        };
+        quiet();
         const auto frame = [&] {
             app.updateMusicIndex();
             app.updateBackgroundMusicPolicy();
@@ -612,8 +616,10 @@ struct MusicAppTest {
         check(pump([&] { return !app.musicIndex_.snapshot()->playedLists.empty() && app.musicIndex_.snapshot()->played.size() == 1; }), "it is in the history");
 
         check(app.addLibraryTracksToQueue(app.librarySubjectTracks(app.librarySubjectOfItem(0)), false) && bg().queue.size() == 4, "a song joins the queue");
+        quiet();
         app.activateMusicHit(kHitShuffle);
         check(app.settings_.musicShuffle() && pump([&] { return bg().open && !bg().opening && bg().queue.size() == 3; }), "Shuffle turns Shuffle on");
+        quiet();
         app.activateMusicHit(kHitPlay);
         check(!app.settings_.musicShuffle() && pump([&] { return bg().open && !bg().opening && bg().path == music + "/One/1.flac"; }) && app.musicTabShown(),
               "Play turns it off and starts at the first", bg().path);
@@ -633,6 +639,7 @@ struct MusicAppTest {
         check(app.musicTabShown(), "and back to the tab");
 
         // Deleted and vault files, the setting.
+        fs::remove_all(music + "/One");  // (really gone: a scan that still runs would find it again)
         app.musicForget({music + "/One"}, true);
         check(pump([&] { return app.musicLibraryFrame_.readout == "1-1 of 1"; }), "a folder that moved into the vault is gone at once", app.musicLibraryFrame_.readout);
         app.settings_.close();
@@ -659,6 +666,7 @@ int main(int argc, char** argv) {
     fs::remove_all(dir);
     const std::string home = dir + "/home";
     for (const char* sub : {"/.config/pixelvr", "/.cache", "/.local/share"}) fs::create_directories(home + sub);
+    setenv("PULSE_SERVER", ("unix:" + dir + "/no-sound").c_str(), 1);  // (never a real sound, whatever a test misses)
     setenv("HOME", home.c_str(), 1);
     setenv("XDG_CONFIG_HOME", (home + "/.config").c_str(), 1);
     setenv("XDG_CACHE_HOME", (home + "/.cache").c_str(), 1);

@@ -1564,7 +1564,10 @@ void libraryPictures(Rig& rig, const std::string& dir) {
     const auto full = madeUpLibrary(false), none = madeUpLibrary(true);
     const auto progress = std::make_shared<const std::vector<MusicRootProgress>>();
     const auto idOf = [&](const char* title) {
-        for (const MusicAlbum& a : full->library->albums()) if (a.title == title) return a.id;
+        const auto& albums = full->library->albums();
+        for (uint32_t i = 0; i < albums.size(); ++i) {
+            if (albums[i].title == title && full->albumState(i).available == MusicAvailability::All) return albums[i].id;
+        }
         return uint64_t{0};
     };
     struct Shot {

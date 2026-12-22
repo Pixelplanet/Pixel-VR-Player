@@ -582,6 +582,7 @@ void View::addAlbumElement(Frame& f, const Rect& r, int item, const FrameInput& 
     e.title = a.title;
     e.line2 = artistName(a.artist);
     e.line3 = joinDot({yearText(a.year), countText(a.tracks.size(), "song", "songs")});
+    if (in.textScale > 1.4f && a.year > 0) e.line3 = yearText(a.year);  // (both do not fit in large text)
     e.offline = e.dimmed = albumOffline(ai);
     e.coverKey = MusicRowCovers::albumCoverKey(a.cover, a.coverStamp);
     e.cover = a.cover;
@@ -597,7 +598,6 @@ void View::addAlbumElement(Frame& f, const Rect& r, int item, const FrameInput& 
         f.focusedName = joinDot({a.title, e.line2});
         f.enterLabel = "Open";
     }
-    (void)in;
     f.elements.push_back(std::move(e));
 }
 
@@ -707,10 +707,11 @@ void View::addHeader(Frame& f, const FrameInput& in) const {
     const Page& p = pages_.back();
     if (p.kind == Page::Kind::Albums && items_ > 0) {
         static const char* const kNames[3] = {"Name", "Artist", "Newest"};
+        const float segW = kSortSegW * std::clamp(in.textScale / 1.2f, 1.0f, 1.40f);  // ("Newest" in large text)
         for (int s = 0; s < 3; ++s) {
             Element e;
             e.kind = Element::Kind::SortSegment;
-            e.r = {kHeaderBtnL + kSortSegW * (static_cast<float>(s) + 0.5f), kHeaderY, 0.5f * kSortSegW, tok::kCtlS};
+            e.r = {kHeaderBtnL + segW * (static_cast<float>(s) + 0.5f), kHeaderY, 0.5f * segW, tok::kCtlS};
             e.hit = kHitSortFirst + s;
             e.title = kNames[s];
             e.selected = s == static_cast<int>(sort_);
