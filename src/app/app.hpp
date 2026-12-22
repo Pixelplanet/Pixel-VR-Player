@@ -1,6 +1,7 @@
 #pragma once
 
 #include "gfx/vulkan_renderer.hpp"
+#include "xr/passthrough_blend.hpp"
 #include "xr/xr_context.hpp"
 #include "xr/render_model.hpp"
 
@@ -1488,6 +1489,7 @@ private:
     void updatePowerLog(std::chrono::steady_clock::time_point now);
     std::string powerStateRow(double renderFps);
 
+    passthrough::Blend passthroughBlend_;  // fades the room in and out (updated once a frame)
     // Benchmark mode (pixelvr --bench): the script's lines, the next one to run, the step being
     // measured (the power log's "bench" column) and what the runner waits for.
     std::string benchScriptPath_;

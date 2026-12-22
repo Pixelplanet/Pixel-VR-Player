@@ -12,6 +12,7 @@
 #include "media/depth3d.hpp"
 #include "media/media_engine.hpp"
 #include "net/remote_fs.hpp"
+#include "xr/passthrough_blend.hpp"
 #include "xr/xr_context.hpp"
 #include "util/logging.hpp"
 #include "util/math.hpp"
@@ -5776,6 +5777,7 @@ std::string VulkanRenderer::musicPanelContentKey() const {
     num(std::lround(uiTextScale_ * 100.0f));
     num(std::lround(uiOpacity_ * 100.0f));
     num(panelStyle_);
+    num(std::lround(clearColor_[3] * 100.0f));  // passthrough: the darker backing
     for (int i = 0; i < 3; ++i) {
         num(std::lround(themeAccentRgb_[i] * 255.0f));
         num(std::lround(themeTextRgb_[i] * 255.0f));
@@ -8003,6 +8005,11 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
     // the glass slab with bevel + reflection sheen. Leaves the UI pipeline bound.
     auto drawGlass = [&](float cx, float cy, float hw, float hh, const float col[4],
                          float radius, float borderWidth, const float rimCol[4]) {
+        // Passthrough: a dark sheet first, so the room behind stays darker than the text.
+        if (const float back = passthrough::menuBacking(panelStyle_, col[3], clearColor_[3]); back > 0.0f) {
+            const float sheet[4] = {0.0f, 0.0f, 0.0f, back};
+            drawUiElement(vpPanel, cx, cy, hw, hh, UiShape::RoundedBox, sheet, radius);
+        }
         // Frosted: the screens behind, blurred. Glass: nothing; SteamVR blends
         // the translucent slab over the screen layers and the room.
         if (panelStyle_ == 1 && drawGlassBackdrop(cx, cy, hw, hh, radius)) {
@@ -9997,6 +10004,10 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
         {
             const float rad = relM(tok::kRadiusL, pl.hw, pl.hh);
             const float rim[4] = {kGlassRim[0], kGlassRim[1], kGlassRim[2], glassPhase};
+            if (const float back = passthrough::menuBacking(panelStyle_, glassPanelT[3], clearColor_[3]); back > 0.0f) {
+                const float sheet[4] = {0.0f, 0.0f, 0.0f, back};  // (as drawGlass)
+                drawUiElement(vpL, 0.0f, 0.0f, pl.hw, pl.hh, UiShape::RoundedBox, sheet, rad);
+            }
             drawUiElement(vpL, 0.0f, 0.0f, pl.hw, pl.hh, UiShape::GlassPanel, glassPanelT.data(), rad,
                           relM(tok::kBorderStrong, pl.hw, pl.hh), rim);
             if (inLayer && panelStyle_ == 0 && uiPipelineLayerAlpha_ != VK_NULL_HANDLE) {
