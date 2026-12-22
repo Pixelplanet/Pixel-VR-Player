@@ -1022,7 +1022,7 @@ void Browser::openPath(const std::string& localDir) {
 }
 
 void Browser::openFolderAt(const std::string& dir, const std::string& child) {
-    const bool remote = isRemoteFsPath(dir);
+    const bool remote = isRemotePath(dir);  // (SMB too: a local listing of an address finds nothing)
     // (Its remembered place would win over `child`.)
     folderHistory_.erase(dir);
     open_ = true;
