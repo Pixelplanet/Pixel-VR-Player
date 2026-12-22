@@ -111,6 +111,7 @@ jobs:
           nm build/bin/pixelvr | grep -q pvr_ffmpeg_avcodec_start
           tar -tzf pixelvr-linux-arm64.tar.gz | grep -q '/ffmpeg-source/dmabuf.patch$'
           tar -tzf pixelvr-linux-arm64.tar.gz | grep -q '/ffmpeg-source/av1-8.0.patch$'
+          tar -tzf pixelvr-linux-arm64.tar.gz | grep -q '/ffmpeg-source/wait-8.0.patch$'
           # The hardware AV1 decoder made it into the embedded libavcodec.
           strings ffbuild/prefix/lib/libavcodec.so.62 | grep -qx av1_v4l2m2m
           tar -tzf pixelvr-linux-arm64.tar.gz | grep -q '^PixelVRPlayer/run.sh$'

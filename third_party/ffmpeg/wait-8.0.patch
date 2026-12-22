@@ -1,0 +1,116 @@
+--- a/libavcodec/v4l2_context.c
++++ b/libavcodec/v4l2_context.c
+@@ -31,10 +31,14 @@
+ #include "libavcodec/avcodec.h"
+ #include "decode.h"
+ #include "libavutil/pixdesc.h"
++#include "libavutil/time.h"
+ #include "v4l2_buffers.h"
+ #include "v4l2_fmt.h"
+ #include "v4l2_m2m.h"
+ 
++/* Draining with max_wait set: how long the driver may stay silent. */
++#define V4L2_DRAIN_WAIT_MS 2000
++
+ struct v4l2_format_update {
+     uint32_t v4l2_fmt;
+     int update_v4l2;
+@@ -300,7 +304,8 @@ static V4L2Buffer* v4l2_dequeue_v4l2buf(V4L2Context *ctx, int timeout)
+         .events =  POLLIN | POLLRDNORM | POLLPRI | POLLOUT | POLLWRNORM, /* default blocking capture */
+         .fd = ctx_to_m2mctx(ctx)->fd,
+     };
+-    int i, ret;
++    int64_t wait_until = 0;
++    int i, ret, wait;
+ 
+     if (!V4L2_TYPE_IS_OUTPUT(ctx->type) && ctx->buffers) {
+         for (i = 0; i < ctx->num_buffers; i++) {
+@@ -340,12 +345,31 @@ start:
+             pfd.events =  POLLIN | POLLRDNORM | POLLPRI;
+     }
+ 
++    /* A decoder with max_wait set never waits without limit: a driver that neither
++     * takes the queued input nor gives a picture would block the caller forever.
++     * While decoding the caller gets EAGAIN and comes back; while draining, a
++     * driver that stays silent for V4L2_DRAIN_WAIT_MS counts as at its end. */
++    wait = timeout;
++    if (timeout < 0 && ((V4L2m2mPriv *)ctx_to_m2mctx(ctx)->priv)->max_wait > 0) {
++        wait = ((V4L2m2mPriv *)ctx_to_m2mctx(ctx)->priv)->max_wait;
++        if (ctx_to_m2mctx(ctx)->draining)
++            wait = FFMAX(wait, V4L2_DRAIN_WAIT_MS);
++        wait_until = av_gettime_relative() + wait * INT64_C(1000);
++    }
++
+     for (;;) {
+-        ret = poll(&pfd, 1, timeout);
++        ret = poll(&pfd, 1, wait);
+         if (ret > 0)
+             break;
+-        if (errno == EINTR)
++        if (ret < 0 && errno == EINTR) {
++            if (wait_until)
++                wait = FFMAX(0, (wait_until - av_gettime_relative()) / 1000);
+             continue;
++        }
++        if (!ret && wait_until && ctx_to_m2mctx(ctx)->draining) {
++            av_log(logger(ctx), AV_LOG_WARNING, "%s: the driver did not finish draining\n", ctx->name);
++            ctx->done = 1;
++        }
+         return NULL;
+     }
+ 
+--- a/libavcodec/v4l2_m2m.c
++++ b/libavcodec/v4l2_m2m.c
+@@ -27,6 +27,7 @@
+ #include <unistd.h>
+ #include <dirent.h>
+ #include <fcntl.h>
++#include <time.h>
+ #include "libavcodec/avcodec.h"
+ #include "libavutil/mem.h"
+ #include "libavutil/pixdesc.h"
+@@ -222,8 +223,21 @@ int ff_v4l2_m2m_codec_reinit(V4L2m2mContext *s)
+      *    to queue new buffers.
+      */
+     av_log(log_ctx, AV_LOG_DEBUG, "waiting for user to release AVBufferRefs\n");
+-    if (atomic_load(&s->refcount))
+-        while(sem_wait(&s->refsync) == -1 && errno == EINTR);
++    if (atomic_load(&s->refcount)) {
++        if (((V4L2m2mPriv *)s->priv)->max_wait > 0) {
++            /* bounded: the caller may itself hold the pictures it is waited for */
++            struct timespec until;
++            clock_gettime(CLOCK_REALTIME, &until);
++            until.tv_sec += 2;
++            while ((ret = sem_timedwait(&s->refsync, &until)) == -1 && errno == EINTR);
++            if (ret == -1 && atomic_load(&s->refcount)) {
++                av_log(log_ctx, AV_LOG_ERROR, "capture buffers still in use, no reinit\n");
++                return AVERROR(EBUSY);
++            }
++        } else {
++            while(sem_wait(&s->refsync) == -1 && errno == EINTR);
++        }
++    }
+ 
+     ff_v4l2_context_release(&s->capture);
+ 
+--- a/libavcodec/v4l2_m2m.h
++++ b/libavcodec/v4l2_m2m.h
+@@ -83,6 +83,7 @@ typedef struct V4L2m2mPriv {
+     uint32_t drm_format;
+     int av1_seq_hdr_checked;
+     unsigned av1_empty_skipped;
++    int max_wait;              ///< decoder: longest wait for the driver in one call, ms (0: no limit)
+ } V4L2m2mPriv;
+ 
+ /**
+--- a/libavcodec/v4l2_m2m_dec.c
++++ b/libavcodec/v4l2_m2m_dec.c
+@@ -330,6 +330,8 @@ static const AVOption options[] = {
+         OFFSET(drm_prime), AV_OPT_TYPE_BOOL, {.i64 = 0}, 0, 1, FLAGS },
+     { "capture_changed", "Capture pool release (1), released (2), draining (3)",
+         OFFSET(capture_changed), AV_OPT_TYPE_INT, {.i64 = 0}, 0, 3, FLAGS },
++    { "max_wait", "Longest wait for the driver in one call, in ms, then EAGAIN (0: no limit)",
++        OFFSET(max_wait), AV_OPT_TYPE_INT, {.i64 = 100}, 0, 10000, FLAGS },
+     { NULL},
+ };
+ 

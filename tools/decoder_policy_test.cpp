@@ -353,6 +353,33 @@ int main(int argc, char** argv) {
                stepHwSendIntervalUs(3840ll * 2160, 1.0) == stepHwSendIntervalUs(3840ll * 2160, kStepHwMinBudget), true);
     }
 
+    // ---- Play after hardware steps: on the same session, or by a seek ---------------------------------
+    {
+        StepResumeConditions ok;  // 100 shown, 101..104 in the window, the session gave out up to 104
+        ok.enabled = true;
+        ok.sessionUsable = ok.continuous = true;
+        ok.shown = 100;
+        ok.chainEnd = ok.lastOut = 104;
+        ok.maxBehind = 24;
+        const auto with = [&](auto set) {
+            StepResumeConditions c = ok;
+            set(c);
+            return stepResumeRefusal(c) == nullptr;
+        };
+        using C = StepResumeConditions;
+        expect("play: goes on", with([](C&) {}), true);
+        expect("play: nothing after the shown one yet", with([](C& c) { c.chainEnd = c.lastOut = c.shown; }), true);
+        expect("play: the session is behind the window", with([](C& c) { c.lastOut = 101; }), true);
+        expect("play: a little behind the shown picture", with([](C& c) { c.lastOut = 80; }), true);
+        expect("play: too far behind", with([](C& c) { c.lastOut = 75; }), false);
+        expect("play: a picture after the shown one was let go", with([](C& c) { c.chainEnd = 102; }), false);
+        expect("play: switched off", with([](C& c) { c.enabled = false; }), false);
+        expect("play: the session was given up or drained", with([](C& c) { c.sessionUsable = false; }), false);
+        expect("play: a jump that was cut short", with([](C& c) { c.continuous = false; }), false);
+        expect("play: the file's end was read", with([](C& c) { c.demuxAtEnd = true; }), false);
+        expect("play: sound not kept", with([](C& c) { c.soundKept = false; }), false);
+    }
+
     // ---- frame steps: keyframe kinds a jump may land on ----------------------------------------------
     {
         using namespace pixelvr::keyframe_feed;
@@ -375,6 +402,8 @@ int main(int argc, char** argv) {
         expect("kind: HEVC BLA_N_LP", kindOf(hevc(18)) == KeyframeKind::Bla, true);
         expect("kind: HEVC TRAIL is unknown", kindOf(hevc(1)) == KeyframeKind::Unknown, true);
         expect("kind: CRA not jumpable", hwJumpable(KeyframeKind::Cra), false);
+        expect("kind: CRA jumpable when open GOPs are on", hwJumpable(KeyframeKind::Cra, true), true);
+        expect("kind: H.264 recovery point never", hwJumpable(KeyframeKind::NonIdrI, true), false);
         expect("kind: BLA jumpable", hwJumpable(KeyframeKind::Bla), true);
         expect("kind: AV1 key jumpable", hwJumpable(KeyframeKind::Av1Key), true);
         expect("kind: unknown not jumpable", hwJumpable(KeyframeKind::Unknown), false);
@@ -470,6 +499,105 @@ int main(int argc, char** argv) {
         // step's answer once the window is full, so a hold back keeps hitting.)
         expect("window: a later picture is nearer than the earliest", back.wouldKeep(110, 109), true);
         expect("window: the hold's next back step is a hit", back.neighbourBefore(109) && back.neighbourBefore(108), true);
+    }
+
+    // 7. A hardware session that starts but gives no picture.
+    {
+        const auto feed = [](decoder_policy::StartGuard& g, int n, int64_t from) {
+            for (int i = 0; i < n; ++i) g.packet(from + i, i == 0);
+        };
+        constexpr long long k1080 = 1920ll * 1080, k8k = 7680ll * 3840;
+        {
+            decoder_policy::StartGuard g(k1080);
+            g.started(false);
+            feed(g, 40, 1000);
+            expect("start guard: not before the time is up", g.ask(1500, 0, false), false);
+            expect("start guard: silent: a fresh session", g.ask(1600, 0, false), true);
+            g.started(true);
+            feed(g, 40, 3000);
+            expect("start guard: silent again: the breaker's", g.ask(4000, 0, false), false);
+            expect("start guard: also when it trips", g.ask(6000, 0, true), false);
+        }
+        {
+            decoder_policy::StartGuard g(k1080);
+            g.started(false);
+            feed(g, 20, 0);
+            expect("start guard: 20 packets without a picture are normal", g.ask(3000, 0, false), false);
+            g.picture();
+            feed(g, 100, 3000);
+            expect("start guard: a session that gave a picture is not silent", g.ask(9000, 0, false), false);
+            expect("start guard: playing, a short full spell is normal", g.ask(9000, 2000, false), false);
+            expect("start guard: playing, stuck: a fresh session", g.ask(9000, 4000, false), true);
+            g.started(true);
+            g.picture();
+            expect("start guard: once, not again right after", g.ask(20000, 5000, false), false);
+            for (int i = 0; i < decoder_policy::kStartRearmPictures; ++i) g.picture();
+            expect("start guard: armed again after a stretch of pictures", g.ask(40000, 5000, false), true);
+        }
+        {
+            decoder_policy::StartGuard g(k1080);
+            g.started(false);
+            feed(g, 6, 0);
+            expect("start guard: full right after the start is normal", g.ask(1400, 300, false), false);
+            expect("start guard: full and no picture for 1.5 s: a fresh session", g.ask(1500, 100, false), true);
+        }
+        {
+            decoder_policy::StartGuard g(k1080);
+            g.started(false);
+            feed(g, 6, 0);
+            expect("start guard: waiting for data is not the decoder's fault", g.ask(20000, 0, false), false);
+        }
+        {
+            decoder_policy::StartGuard g(k1080);
+            g.started(false);
+            feed(g, 8, 0);
+            expect("start guard: the first picture is past the keyframe: at once", g.ask(20, 0, false, true), true);
+            g.started(true);
+            g.picture();
+            expect("start guard: not asked of a session that gave its picture", g.ask(800, 0, false, true), false);
+            expect("start guard: the keyframe itself", decoder_policy::startSkippedHead(1000, 1000, 5), false);
+            expect("start guard: rounded by a tick", decoder_policy::startSkippedHead(1001, 1000, 5), false);
+            expect("start guard: a leading picture", decoder_policy::startSkippedHead(980, 1000, 5), false);
+            expect("start guard: a later picture", decoder_policy::startSkippedHead(1010, 1000, 5), true);
+        }
+        {
+            decoder_policy::StartGuard g(k8k);
+            g.started(false);
+            for (int i = 0; i < 40; ++i) g.packet(i, false);
+            expect("start guard: no keyframe sent yet", g.ask(5000, 0, false), false);
+            g.packet(5000, true);
+            expect("start guard: 8K gets longer", g.ask(6100, 0, false), false);
+            expect("start guard: 8K full gets longer", g.ask(6100, 900, false), false);
+            expect("start guard: 8K silent", g.ask(6200, 0, false), true);
+        }
+        {
+            decoder_policy::StartGuard g(k1080);
+            int retries = 0;
+            int64_t t = 0;
+            for (int seek = 0; seek < 5; ++seek) {  // (a file whose sessions never give a picture)
+                g.started(false);
+                for (int i = 0; i < 4; ++i) {
+                    feed(g, 40, t);
+                    t += 1000;
+                    if (!g.ask(t, 0, true)) break;
+                    ++retries;
+                    g.started(true);
+                }
+            }
+            expectInt("start guard: a file it cannot help is left alone after two seeks", retries, 2);
+        }
+        {
+            decoder_policy::StartGuard g(k1080);
+            int retries = 0;
+            for (int seek = 0; seek < 100; ++seek) {
+                g.started(false);
+                feed(g, 40, seek * 1000);
+                if (g.ask(seek * 1000 + 700, 0, false)) ++retries;
+                g.started(true);
+                g.picture();
+            }
+            expectInt("start guard: at most 12 retries for a file", retries, decoder_policy::kStartMaxRetries);
+        }
     }
 
 #ifdef PIXELVR_HAVE_MEDIA

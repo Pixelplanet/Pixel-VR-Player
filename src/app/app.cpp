@@ -841,6 +841,7 @@ void App::loadMedia(const std::string& path, int slot, bool fromQueue) {
                 pic.open = false;
                 pic.opening = true;
                 pic.openSameFile = false;
+                pic.openImmersive = false;  // (asked when the load really starts)
                 pic.path = path;
                 renderer_.setScreenTitle(slot, "Loading " + std::filesystem::path(formatName(path)).filename().string() + "...",
                                          60.0f);
@@ -853,6 +854,7 @@ void App::loadMedia(const std::string& path, int slot, bool fromQueue) {
         openPicture(path, slot);
         return;
     }
+    bool openImmersive = false;
     {
         // 360/180 is immersive: it always plays on the main screen.
         VulkanRenderer::ProjectionMode p = VulkanRenderer::ProjectionMode::Flat;
@@ -863,6 +865,7 @@ void App::loadMedia(const std::string& path, int slot, bool fromQueue) {
         // not tell opens on the main screen at once, instead of being opened, closed and opened again
         // there. A bench run reads no playback memory.)
         const bool immersive = benchScriptPath_.empty() ? looksImmersive(path) : p != VulkanRenderer::ProjectionMode::Flat;
+        openImmersive = immersive;
         if (slot > 0 && immersive) slot = 0;
         // Immersive plays alone, and its decoder must open with the hardware
         // to itself: every other screen (a 1080p clip, a browser page with a
@@ -878,6 +881,7 @@ void App::loadMedia(const std::string& path, int slot, bool fromQueue) {
     screens_[slot].stepPath.clear();  // (a playlist step that waited is replaced by this file)
     if (screens_[slot].web) clearSlotKeepLayout(slot);  // a file replaces a browser screen
     ScreenState& sc = screens_[slot];
+    sc.openImmersive = openImmersive;
     // A reload of the same file keeps its place and format; while it is still opening for the
     // first time it is not "the same file" yet (the resume position must still apply).
     const bool sameFile = (path == sc.path) && (sc.open || (sc.opening && sc.openSameFile));
@@ -2182,6 +2186,8 @@ std::string App::powerStateRow(double renderFps) {
 //   pause <slot> | play <slot>
 //   hub files | hub settings | hub off
 //   glow <0-3>                       Off / Subtle / Medium / Strong
+//   passthrough 0|1                  the room through the cameras (flat screens only)
+//   dim <0-90>                       Passthrough Dimming, percent
 //   stats on | stats off             Debug Statistics
 //   recenter                         screens in front of the headset (every step does it too)
 //   quit                             (also at the end of the script)
@@ -2206,6 +2212,7 @@ bool App::startBench() {
     settings_.benchSetPowerLog(true);
     settings_.benchSetPauseOnRemoval(false);
     settings_.benchSetMultiScreen(true);
+    settings_.benchSetPassthrough(false);  // (the script says when)
     closeHub();
     PIXELVR_LOG_INFO("Bench: %zu commands from %s", benchLines_.size(), benchScriptPath_.c_str());
     return true;
@@ -2349,6 +2356,20 @@ void App::updateBench(std::chrono::steady_clock::time_point now) {
             int idx = 2;
             is >> idx;
             settings_.benchSetAmbilight(idx);
+            continue;
+        }
+        if (cmd == "passthrough") {
+            int on = 0;
+            is >> on;
+            settings_.benchSetPassthrough(on != 0);
+            PIXELVR_LOG_INFO("Bench: passthrough %s%s", on != 0 ? "on" : "off",
+                             on == 0 || xr_.alphaBlendOffered() ? "" : " (not offered by the headset: stays black)");
+            continue;
+        }
+        if (cmd == "dim") {
+            int percent = passthrough::kDimDefault;
+            is >> percent;
+            settings_.benchSetPassthroughDimming(percent);
             continue;
         }
         if (cmd == "render") {  // render quality|power: MSAA + full-size video, or the default Power Saving
@@ -10784,7 +10805,25 @@ int App::run() {
             renderer_.setAmbilightIntensity(settings_.ambilightIntensity());
             renderer_.setAmbilightReach(settings_.glowReach());
             renderer_.setAmbilightAllScreens(settings_.ambilightAllScreens());
-            renderer_.setRoomColor(settings_.roomColor());
+            {
+                // Passthrough: what the eye picture is cleared with and how the runtime shows it.
+                passthrough::Input pt;
+                pt.on = settings_.passthrough();
+                pt.offered = xr_.alphaBlendOffered();
+                using Projection = VulkanRenderer::ProjectionMode;
+                const Projection proj = renderer_.projectionMode();
+                pt.content = proj == Projection::Flat          ? passthrough::Content::Flat
+                             : proj == Projection::Equirect180 ? passthrough::Content::Sphere180
+                                                               : passthrough::Content::Sphere360;
+                pt.opening = screens_[0].opening;
+                pt.expectImmersive = screens_[0].openImmersive;
+                pt.dimPercent = settings_.passthroughDimming();
+                for (int k = 0; k < 3; ++k) pt.room[k] = settings_.roomColor()[k];
+                const passthrough::Output out = passthroughBlend_.update(pt, dt);
+                renderer_.setRoomColor(out.clear);
+                xr_.setAlphaBlend(out.alphaBlend);
+                settings_.setPassthroughOffered(pt.offered, xr_.alphaBlendRefused());
+            }
             {
                 std::vector<VulkanRenderer::RailShortcut> rail;
                 for (const SettingsMenu::RailShortcut& sc : settings_.railShortcuts()) {

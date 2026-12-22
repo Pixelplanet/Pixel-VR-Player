@@ -1,6 +1,7 @@
 #pragma once
 
 #include "gfx/vulkan_renderer.hpp"
+#include "xr/passthrough_blend.hpp"
 #include "xr/xr_context.hpp"
 #include "xr/render_model.hpp"
 
@@ -773,6 +774,7 @@ private:
         std::chrono::steady_clock::time_point openStartedAt{};
         bool openFromQueue = false;
         bool openSameFile = false;
+        bool openImmersive = false;  // what was known before opening says 180 / 360 (looksImmersive)
         bool openPlex = false;
         BrowserHost::PlexPlay openPlexPlay{};
         double openSeekPos = -1.0;  // >= 0: explicit seek after open (switchTracks / applyFormat)
@@ -1534,6 +1536,7 @@ private:
     void updatePowerLog(std::chrono::steady_clock::time_point now);
     std::string powerStateRow(double renderFps);
 
+    passthrough::Blend passthroughBlend_;  // fades the room in and out (updated once a frame)
     // Benchmark mode (pixelvr --bench): the script's lines, the next one to run, the step being
     // measured (the power log's "bench" column) and what the runner waits for.
     std::string benchScriptPath_;

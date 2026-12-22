@@ -170,6 +170,7 @@ public:
     enum class ProjectionMode { Flat, Equirect360, Equirect180 };
     enum class StereoMode { Mono, SideBySide, TopBottom };
     void setProjectionMode(ProjectionMode mode) { projectionMode_ = mode; }
+    ProjectionMode projectionMode() const { return projectionMode_; }
     void setStereoMode(StereoMode mode) { stereoMode_ = mode; }
     // 360/180 viewpoint: zoom (>1 = content farther) and vertical tilt (radians).
     void adjustSphereZoom(float delta) {
@@ -879,9 +880,11 @@ public:
     void setRailShortcuts(const std::vector<RailShortcut>& shortcuts);
     // Multi-screen: glow around every screen, else only around the selected one.
     void setAmbilightAllScreens(bool all) { ambilightAllScreens_ = all; }
-    // The room around the screens: the scene's clear colour (RGB).
-    void setRoomColor(const float rgb[3]) {
-        for (int k = 0; k < 3; ++k) clearColor_[k] = rgb[k];
+    // The room around the screens: the scene's clear colour (premultiplied RGBA). Alpha 1 = solid; below
+    // it the runtime shows the camera picture there (xr/passthrough_blend.hpp), and Frosted / Glass
+    // menus get a darker backing.
+    void setRoomColor(const float rgba[4]) {
+        for (int k = 0; k < 4; ++k) clearColor_[k] = rgba[k];
     }
     void setAmbilightIntensity(float intensity) {
         ambilightIntensity_ = intensity < 0.0f ? 0.0f : (intensity > 1.0f ? 1.0f : intensity);
