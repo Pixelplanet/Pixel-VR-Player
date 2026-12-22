@@ -10,6 +10,7 @@
 //   music_shimmer_test [--out <dir>] [--check] [--in-scene]
 //   music_shimmer_test --dock <dir>
 //   music_shimmer_test --stats <dir>
+//   music_shimmer_test --library <dir>
 //   music_shimmer_test --pictures <dir> [<picture.ppm> <map.u16> <map width> <map height>]
 //
 // --pictures checks 2D to 3D on picture screens (the two eyes' images against the CPU reference warp, what is
@@ -18,6 +19,7 @@
 // --stats checks the performance overlay over three screens (its own layers: in the same place as in the eye
 // buffers for both eyes, on top, drawn only when the text changes, the fallbacks, the frame's layer count) and
 // writes both eyes (.ppm).
+// --library writes pictures of the hub's Music tab: its pages with a made-up library, at several text sizes (.ppm).
 // --dock writes pictures of the dock's Now Playing strip and the side panel in their states (.ppm) and
 // checks that the panel button is drawn where the layout says, and the drawer after the hub's closing animation.
 // --in-scene: composition layers off, everything is drawn into the eye buffers (the fallback).
@@ -44,6 +46,7 @@
 #define private public
 #include "xr/xr_context.hpp"
 #undef private
+#include "app/music_library_view.hpp"
 #include "app/music_queue.hpp"
 #include "gfx/dock_layout.hpp"
 #include "gfx/vulkan_renderer.hpp"
@@ -1500,16 +1503,160 @@ void dockPictures(Rig& rig, const std::string& dir) {
               "the drawn pill is where the layout (and its target) says");
     }
 }
+
+// The hub's Music tab with a made-up library.
+std::shared_ptr<const MusicSnapshot> madeUpLibrary(bool empty) {
+    std::vector<MusicLibrary::Item> items;
+    MusicLibrary::FolderCovers covers;
+    const char* const kArtists[] = {"Mira Vale", "The Paper Lanterns", "Oskar Lindqvist Quartet", "Nova Harbour", "Juno & the Long Way Home", "Ektar"};
+    const char* const kAlbums[] = {"Glass Rivers", "A Rather Long Album Title That Will Not Fit on Its Card", "Night Trains", "Tidal", "Low Sun", "Echo Park Diaries", "North"};
+    auto add = [&](const std::string& folder, const std::string& title, const std::string& artist, const std::string& album,
+                   const std::string& albumArtist, int track, int disc, int year, uint32_t root) {
+        auto t = std::make_shared<MusicTrack>();
+        t->path = folder + "/" + std::to_string(disc) + "-" + std::to_string(track) + ".flac";
+        t->title = title;
+        t->artist = artist;
+        t->album = album;
+        t->albumArtist = albumArtist;
+        t->track = track;
+        t->disc = disc;
+        t->year = year;
+        t->duration = 150.0 + 17.0 * track;
+        items.push_back({t, root, 1});
+    };
+    if (!empty) {
+        for (int a = 0; a < 6; ++a) {
+            for (int b = 0; b < 1 + (a * 3 + 2) % 7; ++b) {
+                const std::string album = kAlbums[(a + b) % 7];
+                const std::string folder = "/music/" + std::to_string(a) + "/" + std::to_string(b);
+                for (int t = 1; t <= 11; ++t) {
+                    add(folder, t == 3 ? "A Song With an Unusually Long Name, Live at the Old Harbour Hall" : "Song Number " + std::to_string(t),
+                        t == 5 ? std::string(kArtists[a]) + " feat. Mira Vale" : kArtists[a], album, kArtists[a], t > 6 ? t - 6 : t, t > 6 ? 2 : 1,
+                        b % 4 == 3 ? 0 : 1994 + 3 * b, a == 5 ? 1u : 0u);
+                }
+                if (b % 3 != 2) covers[folder] = {"cover.jpg", static_cast<uint64_t>(a * 10 + b + 1)};
+            }
+        }
+        for (int t = 1; t <= 9; ++t) add("/music/hits", "Hit " + std::to_string(t), kArtists[t % 5], "Summer Hits", "Various Artists", t, 1, 2011, 0);
+        add("/music/loose", "field recording 03", "", "", "", 0, 1, 0, 0);
+    }
+    auto s = std::make_shared<MusicSnapshot>();
+    s->loaded = true;
+    s->library = MusicLibrary::build(std::move(items), covers);
+    s->roots = {{"/music", MusicRootState::Ready, 1}, {"smb://nas/music", MusicRootState::Unavailable, 1}};
+    for (const MusicAlbum& a : s->library->albums()) {
+        const bool away = a.roots == std::vector<uint32_t>{1};
+        s->albumStates.push_back({away ? MusicAvailability::None : MusicAvailability::All, away ? 1 : -1});
+    }
+    return s;
+}
+
+void libraryPictures(Rig& rig, const std::string& dir) {
+    namespace ml = musiclib;
+    VulkanRenderer& r = rig.r;
+    r.setMusicView(0, {});
+    r.setPanelCurve(0.0f);
+    r.setMusicTab(true);
+    const auto full = madeUpLibrary(false), none = madeUpLibrary(true);
+    const auto progress = std::make_shared<const std::vector<MusicRootProgress>>();
+    const auto idOf = [&](const char* title) {
+        for (const MusicAlbum& a : full->library->albums()) if (a.title == title) return a.id;
+        return uint64_t{0};
+    };
+    struct Shot {
+        const char* name;
+        std::shared_ptr<const MusicSnapshot> snap;
+        std::function<void(ml::View&)> go;
+        float textScale;
+        bool music, scan;
+    };
+    const uint64_t artist = full->library->artists()[2].id;  // (one with several albums)
+    const auto nothing = [](ml::View&) {};
+    const Shot shots[] = {
+        {"albums_120", full, nothing, 1.2f, true, false},
+        {"albums_085", full, nothing, 0.85f, false, true},
+        {"albums_175", full, nothing, 1.75f, true, false},
+        {"artists_120", full, [](ml::View& v) { v.openSection(ml::Section::Artists); }, 1.2f, true, false},
+        {"artists_175", full, [](ml::View& v) { v.openSection(ml::Section::Artists); }, 1.75f, true, false},
+        {"album_120", full, [&](ml::View& v) { v.openAlbum(idOf("Glass Rivers")); }, 1.2f, true, false},
+        {"album_120_no_music", full, [&](ml::View& v) { v.openAlbum(idOf("Night Trains")); }, 1.2f, false, false},
+        {"album_175", full, [&](ml::View& v) { v.openAlbum(idOf("Glass Rivers")); }, 1.75f, true, false},
+        {"album_hits_120", full, [&](ml::View& v) { v.openAlbum(idOf("Summer Hits")); }, 1.2f, true, false},
+        {"artist_120", full, [&](ml::View& v) { v.openArtist(artist); }, 1.2f, true, false},
+        {"artist_175", full, [&](ml::View& v) { v.openArtist(artist); }, 1.75f, true, false},
+        {"empty_120", none, nothing, 1.2f, false, false},
+        {"empty_175", none, nothing, 1.75f, false, false},
+        {"reading_120", none, nothing, 1.2f, false, true},
+    };
+    for (const Shot& s : shots) {
+        MusicAppTest::textScale(r, s.textScale);
+        ml::View view;
+        MusicScanProgress scan;
+        auto roots = progress;
+        if (s.scan) {
+            MusicRootProgress p;
+            p.path = "/music";
+            p.scanning = p.firstScan = true;
+            p.found = p.toRead = 1250;
+            p.read = 420;
+            static_cast<MusicScanCounts&>(scan) = p;
+            scan.scanning = true;
+            roots = std::make_shared<const std::vector<MusicRootProgress>>(1, p);
+        }
+        view.update(s.snap, scan, roots);
+        s.go(view);
+        ml::FrameInput in;
+        in.textScale = s.textScale;
+        in.musicOpen = s.music;
+        if (s.snap->library->size() > 0) {
+            const int a = view.pageAlbum();
+            if (a >= 0) in.playing = full->library->track(full->library->albums()[static_cast<std::size_t>(a)].tracks[3]).path;
+        }
+        const ml::Frame f = view.frame(in);
+        for (const ml::Element& e : f.elements) {
+            if (e.coverSlot >= 0 && !e.coverKey.empty()) r.updateLibraryCover(e.coverSlot, e.coverKey, coverPicture(256, e.coverSlot).data(), 256);
+        }
+        r.setBrowserHints({{"A", f.enterLabel}, {"B", f.crumbs.size() > 2 ? "Up" : "Close"}, {"Y", "Options"}, {"Bumpers", "Tab"}});
+        r.setMusicLibrary(f);
+        for (int i = 0; i < 40; ++i) {
+            rig.frame(0.0f, 0.0f);
+            std::this_thread::sleep_for(std::chrono::milliseconds(12));
+        }
+        rig.readBack();
+        const int w = 1800, h = 1160;
+        const float span = std::tan(35.0f * kPi / 180.0f);
+        std::vector<uint8_t> px(static_cast<std::size_t>(w) * h * 3);
+        parallel(h, [&](int j) {
+            for (int i = 0; i < w; ++i) {
+                const float k = 2.0f * span / w;
+                float c[3];
+                rig.look(yawPitch(0.0f, 0.0f), {}, {(i - w * 0.5f) * k, (h * 0.5f - j) * k, -1.0f}, c);
+                for (int e = 0; e < 3; ++e) {
+                    const float l = std::clamp(c[e], 0.0f, 1.0f);
+                    px[(static_cast<std::size_t>(j) * w + i) * 3 + e] = static_cast<uint8_t>(
+                        255.0f * (l <= 0.0031308f ? 12.92f * l : 1.055f * std::pow(l, 1 / 2.4f) - 0.055f) + 0.5f);
+                }
+            }
+        });
+        if (FILE* fp = std::fopen((dir + "/library_" + s.name + ".ppm").c_str(), "wb")) {
+            std::fprintf(fp, "P6\n%d %d\n255\n", w, h);
+            std::fwrite(px.data(), 1, px.size(), fp);
+            std::fclose(fp);
+        }
+        check(f.visible && !f.elements.empty() == (std::strcmp(s.name, "reading_120") != 0), std::string(s.name) + ": drawn");
+    }
+}
 }  // namespace
 
 int main(int argc, char** argv) {
-    std::string outDir, dockDir, pictureDir, statsDir;
+    std::string outDir, dockDir, pictureDir, statsDir, libraryDir;
     Still given;
     bool checks = false, inScene = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--out") == 0 && i + 1 < argc) outDir = argv[++i];
         else if (std::strcmp(argv[i], "--dock") == 0 && i + 1 < argc) dockDir = argv[++i];
         else if (std::strcmp(argv[i], "--stats") == 0 && i + 1 < argc) statsDir = argv[++i];
+        else if (std::strcmp(argv[i], "--library") == 0 && i + 1 < argc) libraryDir = argv[++i];
         else if (std::strcmp(argv[i], "--pictures") == 0 && i + 1 < argc) {
             pictureDir = argv[++i];
             if (i + 4 < argc) {
@@ -1558,6 +1705,13 @@ int main(int argc, char** argv) {
     }
     if (!statsDir.empty()) {
         statsOverlay(rig, statsDir);
+        std::printf("%d checks, %d failed\n", g_checks, g_failures);
+        std::fflush(stdout);
+        rig.r.waitIdle();
+        std::_Exit(g_failures ? 1 : 0);
+    }
+    if (!libraryDir.empty()) {
+        libraryPictures(rig, libraryDir);
         std::printf("%d checks, %d failed\n", g_checks, g_failures);
         std::fflush(stdout);
         rig.r.waitIdle();
