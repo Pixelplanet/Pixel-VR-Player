@@ -342,11 +342,17 @@ std::vector<std::string> arguments(const std::string& s, std::size_t open) {
     out.push_back(trim(cur));
     return out;
 }
-// The last component of every "outColor = vec4(...)" in a shader (comments skipped).
+// The last component of every "outColor = vec4(...)" in a shader (comments skipped, and the PICTURE part of
+// video_quad.frag: it is only in picture_quad.frag.spv, which is drawn blended, see below).
 std::vector<std::string> writtenAlpha(const std::string& path) {
     std::string src;
     std::istringstream in(slurp(path));
-    for (std::string line; std::getline(in, line);) src += line.substr(0, line.find("//")) + "\n";
+    bool skip = false;
+    for (std::string line; std::getline(in, line);) {
+        if (line.rfind("#ifdef PICTURE", 0) == 0) skip = true;
+        if (!skip) src += line.substr(0, line.find("//")) + "\n";
+        if (line.rfind("#endif", 0) == 0) skip = false;
+    }
     std::vector<std::string> out;
     for (std::size_t p = src.find("outColor = "); p != std::string::npos; p = src.find("outColor = ", p + 1)) {
         const std::size_t v = src.find("vec4(", p);
@@ -398,7 +404,8 @@ void shaderChecks(const std::string& root) {
     std::printf("      %d blended, %d unblended pipelines\n", blended, plain);
     check(right && blended >= 15 && plain >= 8, "every shader with a soft alpha is drawn blended, every unblended one writes alpha 1");
     check(blendedShaders.count("\"ambilight.frag.spv\"") && blendedShaders.count("\"ui.frag.spv\"") &&
-              blendedShaders.count("\"text.frag.spv\"") && blendedShaders.count("\"thumb.frag.spv\""),
+              blendedShaders.count("\"text.frag.spv\"") && blendedShaders.count("\"thumb.frag.spv\"") &&
+              blendedShaders.count("\"picture_quad.frag.spv\""),
           "glow, laser and cards, text and pictures are among the blended ones");
     check(cpp.find("srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;") != std::string::npos &&
               cpp.find("srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;") != std::string::npos &&
