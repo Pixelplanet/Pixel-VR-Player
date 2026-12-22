@@ -31,7 +31,8 @@ jobs:
             libpulse-dev libfreetype-dev libsmbclient-dev libturbojpeg0-dev libass-dev \
             libssh-dev libcurl4-openssl-dev libssl-dev \
             libdav1d-dev libgnutls28-dev zlib1g-dev curl xz-utils patch \
-            libx11-dev libxrandr-dev libxxf86vm-dev libgl-dev
+            libx11-dev libxrandr-dev libxxf86vm-dev libgl-dev \
+            python3 python3-venv
 
       - uses: actions/checkout@v4
         with:
@@ -45,6 +46,8 @@ jobs:
           sh -n tools/uninstall.sh
           bash -n tools/package-release.sh
           bash -n tools/build.sh
+          sh -n tools/depth3d/prepare_zipdepth_model.sh
+          sh -n tools/depth3d/download_zipdepth_weights.sh
 
       # The player's own FFmpeg 8.0 (zero-copy dma-buf decode; AV1 in hardware
       # (av1_v4l2m2m), dav1d as fallback), built against here and embedded into
@@ -61,10 +64,33 @@ jobs:
           # project(VERSION) in CMakeLists.txt is the fallback for builds without git; keep it at the tag.
           pv="v$(sed -n 's/^ *VERSION \([0-9.]*\).*/\1/p' CMakeLists.txt | head -1)"
           [ "$pv" = "$PIXELVR_VERSION" ] || echo "::warning::CMakeLists.txt project VERSION ($pv) differs from the tag ($PIXELVR_VERSION); bump it"
-          bash tools/build.sh -DPIXELVR_EMBED_FFMPEG_DIR="$PWD/ffbuild/prefix"
+          bash tools/build.sh -DPIXELVR_EMBED_FFMPEG_DIR="$PWD/ffbuild/prefix" -DPIXELVR_ENABLE_DEPTH3D=ON
           # The binary must want exactly the SONAMEs it ships.
           readelf -d build/bin/pixelvr | grep -E 'libav|libsw'
           readelf -d build/bin/pixelvr | grep -q 'libavcodec.so.62'
+          # 2D-to-3D: ncnn and the OpenMP runtime are inside the binary, SteamOS need not have them.
+          if readelf -d build/bin/pixelvr | grep NEEDED | grep -E 'gomp|libomp|ncnn'; then exit 1; fi
+
+      # The 2D-to-3D depth model, converted from the published ZipDepth checkpoint. Every download is pinned
+      # by hash (tools/depth3d/). The test then runs it through the player's own inference code.
+      - name: Convert the 2D-to-3D model
+        env:  # (as in Build: another version string would recompile the player's library)
+          PIXELVR_VERSION: ${{ inputs.tag || github.ref_name }}
+          PKG_CONFIG_PATH: ${{ github.workspace }}/ffbuild/prefix/lib/pkgconfig
+        run: |
+          set -eux
+          python3 -m venv "$RUNNER_TEMP/depth3d-venv"
+          bin="$RUNNER_TEMP/depth3d-venv/bin"
+          "$bin/pip" install --no-cache-dir --retries 10 --require-hashes --only-binary :all: \
+            -r tools/depth3d/requirements.txt
+          PYTHON="$bin/python" PNNX="$bin/pnnx" tools/depth3d/prepare_zipdepth_model.sh build/depth3d
+          cmake -B build -DPIXELVR_BUILD_TOOLS=ON
+          cmake --build build --parallel --target depth3d_test
+          model=build/depth3d/zipdepth-512x288.ncnn.param
+          export LD_LIBRARY_PATH="$PWD/ffbuild/prefix/lib"
+          build/bin/depth3d_test --self-test
+          build/bin/depth3d_test --broken-model "$model"
+          "$bin/python" tools/depth3d/check_model.py "$model" build/bin/depth3d_test
 
       - name: Release notes
         run: |
@@ -83,9 +109,11 @@ jobs:
           set -eux
           tag="${{ inputs.tag || github.ref_name }}"
           bash tools/package-release.sh build pixelvr-linux-arm64.tar.gz "${tag}"
-          cp pixelvr-linux-arm64.tar.gz "pixelvr-linux-arm64-${tag}.tar.gz"
+          # (A build-only run has the branch name here: no slashes in a file name.)
+          name="$(printf '%s' "${tag}" | tr '/' '-')"
+          cp pixelvr-linux-arm64.tar.gz "pixelvr-linux-arm64-${name}.tar.gz"
           sha256sum pixelvr-linux-arm64.tar.gz > pixelvr-linux-arm64.tar.gz.sha256
-          sha256sum "pixelvr-linux-arm64-${tag}.tar.gz" > "pixelvr-linux-arm64-${tag}.tar.gz.sha256"
+          sha256sum "pixelvr-linux-arm64-${name}.tar.gz" > "pixelvr-linux-arm64-${name}.tar.gz.sha256"
 
       # First-party plugins are separate downloads, never inside the player
       # package (docs/concepts/PLUGIN_SYSTEM_SPEC.md).
@@ -120,6 +148,12 @@ jobs:
           tar -tzf pixelvr-linux-arm64.tar.gz | grep -q '^PixelVRPlayer/VERSION$'
           tar -tzf pixelvr-linux-arm64.tar.gz | grep -q '/shaders/thumb.frag.spv$'
           tar -tzf pixelvr-linux-arm64.tar.gz | grep -q '/fonts/Inter-Medium.ttf$'
+          # 2D-to-3D is built in, its model and the licence texts ship.
+          strings build/bin/pixelvr | grep -q 'zipdepth-512x288.ncnn.param'
+          for f in depth3d/zipdepth-512x288.ncnn.param depth3d/zipdepth-512x288.ncnn.bin \
+                   depth3d/ZipDepth-LICENSE.txt THIRD_PARTY_LICENSES.md third_party/licenses/ncnn-LICENSE.txt; do
+            tar -tzf pixelvr-linux-arm64.tar.gz | grep -qx "PixelVRPlayer/$f"
+          done
           sha256sum -c pixelvr-linux-arm64.tar.gz.sha256
 
       - name: Upload build artifact

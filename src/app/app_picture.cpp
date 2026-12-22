@@ -1002,7 +1002,9 @@ void App::forgetPictureDepth() {
 
 void App::updatePictureDepth(float dt) {
 #ifdef PIXELVR_HAVE_MEDIA
-    if (!depth3dWorker_) pictureDepthJob_ = 0;  // (the worker was dropped: its model files changed)
+    // The worker was dropped (its model files changed) or could not load the model: the picture is not marked as
+    // one that cannot be done, it gets its map once there is a usable model.
+    if (!depth3dWorker_ || (!depth3dWorker_->modelReady() && !depth3dWorker_->modelError().empty())) pictureDepthJob_ = 0;
     if (pictureDepthJob_ != 0) {
         const bool idle = !depth3dWorker_->stillBusy();
         DepthMap map;

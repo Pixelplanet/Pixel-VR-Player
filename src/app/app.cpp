@@ -237,13 +237,10 @@ App::App() {
         if (std::strcmp(gpu, "1") == 0) depth3dPreferVulkan_ = true;
         else if (std::strcmp(gpu, "0") == 0) depth3dPreferVulkan_ = false;
     }
-    if (const char* model = std::getenv("PIXELVR_2D3D_MODEL"); model != nullptr && *model != '\0') {
-        depth3dModelParam_ = model;
-    } else {
-        const char* home = std::getenv("HOME");
-        depth3dModelParam_ = (fs::path(home != nullptr ? home : ".") /
-            ".local/share/pixelvr/depth3d/zipdepth-512x288.ncnn.param").string();
-    }
+    const char* home = std::getenv("HOME");
+    depth3dUserModelParam_ = depth3dFindModel("", home != nullptr ? home : "", "");
+    const char* model = std::getenv("PIXELVR_2D3D_MODEL");
+    depth3dModelParam_ = model != nullptr && *model != '\0' ? model : depth3dUserModelParam_;
     refreshDepth3dModelStatus(std::chrono::steady_clock::now(), true);
     const Depth3DParams p = depth3dEffectiveParams();
     PIXELVR_LOG_INFO("2D3D: model %s (backend=%s, state=%s, str=%.2f, plane=%.2f, near=%.2f%%, far=%.2f%%)",
@@ -286,10 +283,11 @@ void App::refreshDepth3dModelStatus(std::chrono::steady_clock::time_point now, b
     const bool wasPresent = depth3dModelPresent_;
     depth3dModelStamp_ = st;
     depth3dModelPresent_ = st.present;
+    depth3dModelSeen_ = depth3dModelSeen_ || st.present;
     if (!firstCheck && !wasPresent && st.present && !depth3dLoadFailed_) {
         PIXELVR_LOG_INFO("2D3D: model files detected");
     }
-    settings_.setDepth3dModelPresent(depth3dModelUsable());
+    settings_.setDepth3dModelPresent(depth3dModelUsable(), depth3dUserModelInUse());
 }
 
 bool App::depth3dEffectiveEnabled() const {
@@ -369,7 +367,7 @@ bool App::ensureDepth3DWorker() {
             depth3dLoadFailed_ = true;
             depth3dFailedStamp_ = depth3dModelStamp_;
         }
-        settings_.setDepth3dModelPresent(false);
+        settings_.setDepth3dModelPresent(false, depth3dUserModelInUse());
         return false;
     }
     return true;

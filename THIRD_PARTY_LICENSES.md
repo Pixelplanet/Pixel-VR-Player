@@ -156,13 +156,45 @@ If the bundled fonts are missing, UI text falls back to fonts available on the h
 ---
 
 ## 11. ncnn
-- **Copyright:** (c) 2017 Tencent
-- **License:** BSD 3-Clause License (with bundled third-party notices)
-- **Version:** 20261020
+- **Copyright:** (c) 2017-2026 Tencent and the ncnn contributors
+- **License:** BSD 3-Clause License
+- **Version:** 20261020 (commit `7e36d25cb153092ba87a60530455c7376fedf452`)
 - **Website:** https://github.com/Tencent/ncnn
-- **License text:** [`third_party/licenses/ncnn-LICENSE.txt`](third_party/licenses/ncnn-LICENSE.txt)
+- **Upstream license file:** [`third_party/licenses/ncnn-LICENSE.txt`](third_party/licenses/ncnn-LICENSE.txt) (it also lists components that are not in the player)
 
-The optional depth feature links ncnn. The upstream license file includes the notices for ncnn's bundled components.
+Statically linked into the player to run the 2D-to-3D depth model (`cmake/Depth3DNcnn.cmake`: a subset of the
+layers, CPU only, without glslang / Vulkan).
+
+Redistribution and use in source and binary forms, with or without modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this list of conditions and the following disclaimer.
+2. Redistributions in binary form must reproduce the above copyright notice, this list of conditions and the following disclaimer in the documentation and/or other materials provided with the distribution.
+3. Neither the name of the copyright holder nor the names of its contributors may be used to endorse or promote products derived from this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+**neon_mathfun**, part of ncnn and compiled into the player (altered by Tencent; the versions of it in the x86
+builds are sse_mathfun, Copyright (C) 2007 Julien Pommier, and avx_mathfun, Copyright (C) 2012 Giovanni
+Garberoglio, under the same license). Copyright (C) 2011 Julien Pommier, zlib License:
+
+This software is provided 'as-is', without any express or implied warranty. In no event will the authors be held liable for any damages arising from the use of this software.
+
+Permission is granted to anyone to use this software for any purpose, including commercial applications, and to alter it and redistribute it freely, subject to the following restrictions:
+
+1. The origin of this software must not be misrepresented; you must not claim that you wrote the original software. If you use this software in a product, an acknowledgment in the product documentation would be appreciated but is not required.
+2. Altered source versions must be plainly marked as such, and must not be misrepresented as being the original software.
+3. This notice may not be removed or altered from any source distribution.
+
+---
+
+## 11a. GCC OpenMP runtime (libgomp)
+- **Copyright:** (c) Free Software Foundation, Inc.
+- **License:** GNU General Public License, version 3 or later, with the GCC Runtime Library Exception, version 3.1
+- **Website:** https://gcc.gnu.org/onlinedocs/libgomp/
+
+Statically linked into the player (threads of the 2D-to-3D depth model), from the unmodified GCC of the build
+system (Debian). The GCC Runtime Library Exception (https://www.gnu.org/licenses/gcc-exception-3.1.html) permits
+this for a program built with GCC, whatever the license of that program.
 
 ---
 
@@ -172,7 +204,10 @@ The optional depth feature links ncnn. The upstream license file includes the no
 - **Version:** ZipDepth v1.0 `zipdepth_base_npu.pth`
 - **Website:** https://github.com/fabiotosi92/ZipDepth
 
-Permission is hereby granted, free of charge, to any person obtaining a copy of the model weights and associated documentation files (the “Software”), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+Shipped in `depth3d/` next to the player, converted to ncnn's format at 512x288 with 16-bit weights by
+`tools/depth3d/prepare_zipdepth_model.sh`. The upstream license file is next to it (`depth3d/ZipDepth-LICENSE.txt`):
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the “Software”), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
 
 The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
 

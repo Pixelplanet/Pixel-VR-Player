@@ -15,6 +15,9 @@
 
 #ifdef PIXELVR_HAVE_MEDIA
 #include "media/media_engine.hpp"
+#ifdef PIXELVR_ENABLE_DEPTH3D
+#include "media/depth3d.hpp"
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -615,6 +618,10 @@ int main(int argc, char** argv) {
     const std::string mediaPath = bench ? std::string() : first;
     if (pixelvr::usingBundledFfmpeg()) PIXELVR_LOG_INFO("Using the bundled FFmpeg (zero-copy decode)");
 
+#ifdef PIXELVR_ENABLE_DEPTH3D
+    // The 2D-to-3D model shipped next to the binary, unless the user has their own.
+    if (pixelvr::depth3dUseShippedModel()) PIXELVR_LOG_INFO("2D3D: using the shipped depth model");
+#endif
     pixelvr::App app;
     g_app = &app;
     if (bench) app.setBenchScript(argv[2]);

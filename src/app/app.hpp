@@ -211,6 +211,8 @@ private:
     Depth3DModelStamp depth3dFailedStamp_{};
     std::chrono::steady_clock::time_point depth3dLastModelCheck_{};
     std::string depth3dModelParam_;
+    std::string depth3dUserModelParam_;    // where the user's own model would be
+    bool depth3dModelSeen_ = false;        // the files were there at some time in this run
     Depth3DScreenOwnership depth3dOwnership_{};
 #ifdef PIXELVR_HAVE_MEDIA
     std::unique_ptr<Depth3DWorker> depth3dWorker_;
@@ -222,6 +224,8 @@ private:
     bool depth3dEffectiveEnabled() const;
     Depth3DParams depth3dEffectiveParams() const;
     bool depth3dModelUsable() const;
+    // The user's own model is in use, or was until its files went away. (Never there: no model at all.)
+    bool depth3dUserModelInUse() const { return depth3dModelSeen_ && depth3dModelParam_ == depth3dUserModelParam_; }
     bool depth3dEligibleForScreen(int slot) const;
     bool depth3dReopeningScreen(int slot) const;
     // A slideshow that showed a clip in 3D keeps the worker while a picture is up or the next slide loads.

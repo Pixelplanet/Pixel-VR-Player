@@ -76,6 +76,8 @@ def render(path, frame, width=960, height=540):
     with open(path, "wb") as f:
         f.write(f"P6\n{width} {height}\n255\n".encode("ascii"))
         f.write(rgb.tobytes())
+    # Depth along the view axis, inf for the sky (for tools/depth3d/check_model.py).
+    return nearest * (dirs @ forward)
 
 
 def main():

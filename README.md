@@ -259,17 +259,16 @@ More actions have no default button, so you can put them on chords in SteamVR: M
 Stop, Bookmarks, Next Screen, Previous Screen, Back 30 s, Forward 30 s, Lock Screens,
 Audio Track and 3D Format.
 
-Builds with `-DPIXELVR_ENABLE_DEPTH3D=ON` can turn eligible flat mono video into
-stereo 3D. This is optional and experimental: the flag is off by default, and the
-ZipDepth model files must be installed separately (see
-[docs/2D_TO_3D_PROTOTYPE.md](docs/2D_TO_3D_PROTOTYPE.md)). While playing, the
-dock's **3D: Off / On** pill toggles the effect;
-point at its gear to open the six live comfort sliders. The same controls are in
-**Settings > Display & Cinema > 2D to 3D**. The gear panel and Settings share
-saved values; lower **Depth** or **Pop-out limit** if your eyes feel strained.
-The pill is available on any eligible video screen. Only one screen uses 3D at a
-time; turning it on for another screen moves the effect there, while all screens
-share the same saved On/Off preference and slider values.
+The player can turn eligible flat mono videos and flat pictures into stereo 3D. This is
+experimental; releases include the depth model it needs (details in
+[docs/2D_TO_3D_PROTOTYPE.md](docs/2D_TO_3D_PROTOTYPE.md)). Videos and pictures have a
+switch each, and both are off until you turn them on. The dock's **3D: Off / On** pill
+toggles the effect for what is on the screen, a video or a picture; point at its gear to
+open the six live comfort sliders. The same controls are in **Settings > Display &
+Cinema > 2D to 3D**. The gear panel and Settings share saved values, for videos and
+pictures alike; lower **Depth** or **Pop-out limit** if your eyes feel strained.
+Only one screen at a time plays a video in 3D; turning it on for another screen moves
+the effect there. Any number of screens can show pictures in 3D.
 
 The control bar has a **Download** button (arrow) that downloads the entry
 highlighted in the browser, and a **Downloads** button (list icon) that opens the
@@ -357,6 +356,10 @@ bumpers or the thumbsticks, or press **A** for a slideshow (Settings > Files & W
 - **Play Folder** (Options menu of a picture, a video or a folder card) plays a folder's
   pictures as a slideshow or its videos as a playlist, flat and 180° / 360° mixed, with a
   thumbnail filmstrip above the dock. A folder holding one movie counts as that movie.
+- **Pictures in 3D (experimental):** the dock's **3D: Off / On** pill turns flat pictures into
+  stereo 3D. Off by default and separate from the switch for videos; a slideshow's `.webm`
+  clips follow the videos' switch. Animated, 180° / 360° and already stereo pictures stay as
+  they are.
 
 ## Network shares
 
@@ -499,8 +502,8 @@ To package a local build by hand:
 ```
 
 Optional features are compiled in with CMake flags passed straight through `build.sh`.
-The experimental 2D-to-3D conversion (off by default, needs the ZipDepth model files at
-runtime — see [docs/2D_TO_3D_PROTOTYPE.md](docs/2D_TO_3D_PROTOTYPE.md)):
+The experimental 2D-to-3D conversion (on in releases, off by default in your own builds,
+needs the ZipDepth model files at runtime — see [docs/2D_TO_3D_PROTOTYPE.md](docs/2D_TO_3D_PROTOTYPE.md)):
 
 ```bash
 ./tools/build.sh -DPIXELVR_ENABLE_DEPTH3D=ON        # host build with 2D-to-3D

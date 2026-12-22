@@ -6,7 +6,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -25,6 +27,29 @@ bool depth3dDefaultPreferVulkan() {
 #else
     return true;
 #endif
+}
+
+std::string depth3dFindModel(const std::string& envPath, const std::string& home, const std::string& exeDir) {
+    namespace fs = std::filesystem;
+    if (!envPath.empty()) return envPath;
+    const std::string user =
+        (fs::path(home.empty() ? "." : home) / ".local/share/pixelvr/depth3d" / kDepth3DModelFile).string();
+    if (depth3dModelFilesPresent(user) || exeDir.empty()) return user;
+    const std::string shipped = (fs::path(exeDir) / "depth3d" / kDepth3DModelFile).string();
+    return depth3dModelFilesPresent(shipped) ? shipped : user;
+}
+
+bool depth3dUseShippedModel() {
+    const char* env = std::getenv("PIXELVR_2D3D_MODEL");
+    if (env != nullptr && *env != '\0') return false;
+    const char* home = std::getenv("HOME");
+    const std::string homeDir = home != nullptr ? home : "";
+    std::error_code ec;
+    const std::filesystem::path exe = std::filesystem::read_symlink("/proc/self/exe", ec);
+    if (ec) return false;
+    const std::string model = depth3dFindModel("", homeDir, exe.parent_path().string());
+    if (model == depth3dFindModel("", homeDir, "")) return false;  // the user's folder, the App's own default
+    return ::setenv("PIXELVR_2D3D_MODEL", model.c_str(), 1) == 0;
 }
 
 namespace {
@@ -273,6 +298,7 @@ struct ZipDepthRunner {
         if (w == shapeW && h == shapeH) return true;
         if (!anyShape() || w % 32 != 0 || h % 32 != 0) return false;
         const std::vector<ncnn::Layer*>& layers = net.layers();
+        shapeW = shapeH = 0;  // (until all layers have it: a half-done change must not pass for either size)
         for (const SizedLayer& s : sizedLayers) {
             if (s.index >= layers.size()) return false;
             ncnn::ParamDict pd;
@@ -319,6 +345,11 @@ struct ZipDepthRunner {
         rawOut.resize(pixels);
         const float* values = out.channel(0);
         std::copy(values, values + pixels, rawOut.begin());
+        // Damaged weights: the percentile sort in postprocessDepth must never see a NaN.
+        if (!std::all_of(rawOut.begin(), rawOut.end(), [](float v) { return std::isfinite(v); })) {
+            error = "the depth model returned invalid values";
+            return false;
+        }
         return true;
     }
 };
@@ -649,6 +680,7 @@ void Depth3DWorker::reset() {
 void Depth3DWorker::submitStill(Depth3DStillInput input) {
     {
         std::lock_guard lock(mutex_);  // (held for moves only, never during inference)
+        if (stillsRefused_) return;
         stillInput_ = std::move(input);
         stillPending_ = true;
     }
@@ -694,27 +726,44 @@ void Depth3DWorker::setModelError(std::string error) {
     modelError_ = std::move(error);
 }
 
+// The thread ends after this: a picture that waits would keep its pixels in memory for nothing.
+void Depth3DWorker::failLoad(const std::string& error) {
+    std::lock_guard lock(mutex_);
+    modelError_ = error;
+    stillsRefused_ = true;
+    stillInput_ = {};
+    stillPending_ = false;
+}
+
 void Depth3DWorker::run() {
 #ifndef PIXELVR_HAVE_NCNN_DEPTH
-    setModelError("ncnn support was not built");
+    failLoad("ncnn support was not built");
     return;
 #else
     ZipDepthRunner runner;
     std::string warmError;
-    if (!runner.ensureLoaded(modelParam_, preferVulkan_, warmError)) {
-        setModelError(warmError);
-        PIXELVR_LOG_WARN("2D3D: model load failed: %s", warmError.c_str());
-        return;
-    }
-    usingVulkan_.store(runner.usingVulkan, std::memory_order_release);
-
-    ncnn::Mat warmIn(kDepth3DWidth, kDepth3DHeight, 3);
-    warmIn.fill(0.5f);
-    std::vector<float> warmRaw;
     double warmMs = 0.0;
-    if (!runner.inferRaw(warmIn, warmRaw, warmMs, warmError)) {
-        setModelError(warmError);
-        PIXELVR_LOG_WARN("2D3D: model warm-up failed: %s", warmError.c_str());
+    // A damaged model file must only make the feature unavailable. ncnn checks most of it, but sizes read
+    // from the file can still throw (bad_alloc, length_error), and nothing above this thread catches.
+    try {
+        if (!runner.ensureLoaded(modelParam_, preferVulkan_, warmError)) {
+            failLoad(warmError);
+            PIXELVR_LOG_WARN("2D3D: model load failed: %s", warmError.c_str());
+            return;
+        }
+        usingVulkan_.store(runner.usingVulkan, std::memory_order_release);
+
+        ncnn::Mat warmIn(kDepth3DWidth, kDepth3DHeight, 3);
+        warmIn.fill(0.5f);
+        std::vector<float> warmRaw;
+        if (!runner.inferRaw(warmIn, warmRaw, warmMs, warmError)) {
+            failLoad(warmError);
+            PIXELVR_LOG_WARN("2D3D: model warm-up failed: %s", warmError.c_str());
+            return;
+        }
+    } catch (const std::exception& e) {
+        failLoad(std::string("cannot use the ncnn model: ") + e.what());
+        PIXELVR_LOG_WARN("2D3D: model load failed: %s", e.what());
         return;
     }
     modelReady_.store(true, std::memory_order_release);
@@ -758,7 +807,12 @@ void Depth3DWorker::run() {
             bool done = false;
             DepthMap map;
             std::string stillError;
-            const bool ok = still->advance(runner, done, map, stillError);
+            bool ok = false;
+            try {  // (four times the memory of a video frame, sizes from the model file: as at the load above)
+                ok = still->advance(runner, done, map, stillError);
+            } catch (const std::exception& e) {
+                stillError = e.what();
+            }
             if (!ok && !stillError.empty()) PIXELVR_LOG_WARN("2D3D: picture: %s", stillError.c_str());
             if (!ok || done) {
                 std::lock_guard lock(mutex_);

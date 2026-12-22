@@ -11,7 +11,6 @@ project(PixelVRPlayer
 option(PIXELVR_ENABLE_MEDIA "Build the FFmpeg-based media engine" ON)
 option(PIXELVR_ENABLE_VALIDATION "Enable Vulkan validation layers in debug" ON)
 option(PIXELVR_ENABLE_DEPTH3D "Build ZipDepth/ncnn 2D-to-3D playback support" OFF)
-set(PIXELVR_DEPTH3D_NCNN_TAG "20261020" CACHE STRING "ncnn release used by the depth3d feature")
 if(PIXELVR_ENABLE_DEPTH3D AND NOT PIXELVR_ENABLE_MEDIA)
     message(FATAL_ERROR "PIXELVR_ENABLE_DEPTH3D requires PIXELVR_ENABLE_MEDIA")
 endif()
@@ -171,32 +170,15 @@ add_library(pixelvr_core STATIC
     src/app/app.cpp)
 
 if(PIXELVR_ENABLE_DEPTH3D)
-    find_package(ncnn CONFIG QUIET)
-    if(NOT TARGET ncnn)
-        set(NCNN_VULKAN ON CACHE BOOL "" FORCE)
-        set(NCNN_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
-        set(NCNN_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
-        set(NCNN_BUILD_BENCHMARK OFF CACHE BOOL "" FORCE)
-        set(NCNN_BUILD_TESTS OFF CACHE BOOL "" FORCE)
-        set(NCNN_INSTALL_SDK OFF CACHE BOOL "" FORCE)
-        FetchContent_Declare(ncnn
-            GIT_REPOSITORY https://github.com/Tencent/ncnn.git
-            GIT_TAG ${PIXELVR_DEPTH3D_NCNN_TAG}
-            GIT_SHALLOW TRUE
-            GIT_SUBMODULES glslang
-            GIT_SUBMODULES_RECURSE TRUE)
-        FetchContent_MakeAvailable(ncnn)
-    endif()
+    include(cmake/Depth3DNcnn.cmake)
     target_sources(pixelvr_core PRIVATE src/media/depth3d.cpp src/media/depth3d_still.cpp)
     target_compile_definitions(pixelvr_core PUBLIC PIXELVR_ENABLE_DEPTH3D=1 PIXELVR_HAVE_NCNN_DEPTH=1)
-    find_package(OpenMP QUIET)
-    if(OpenMP_CXX_FOUND)
-        target_link_libraries(pixelvr_core PUBLIC OpenMP::OpenMP_CXX)
-    endif()
-    if(NCNN_VULKAN)
-        target_compile_definitions(pixelvr_core PUBLIC NCNN_VULKAN=1)
-    else()
-        target_compile_definitions(pixelvr_core PUBLIC NCNN_VULKAN=0)
+    # (NCNN_VULKAN itself comes from ncnn's platform.h)
+    target_link_libraries(pixelvr_core PUBLIC OpenMP::OpenMP_CXX)
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+        # The player exports its symbols (-rdynamic, below): keep the static OpenMP runtime out of that, or a
+        # system library that uses the real libgomp.so.1 would get half of its functions from the player.
+        target_link_options(pixelvr_core PUBLIC "LINKER:--exclude-libs,libgomp.a:libncnn.a")
     endif()
     target_link_libraries(pixelvr_core PUBLIC ncnn)
 endif()

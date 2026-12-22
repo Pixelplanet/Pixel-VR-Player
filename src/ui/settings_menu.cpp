@@ -30,6 +30,16 @@ const char* const kDefaultStatus = "Up / Down: Select  |  Left / Right or A: Cha
 // so above their table.
 const char* const kButtonsStatus = "Hold a bumper: the buttons act as the other hand's.";
 const char* const kButtonsPagesStatus = "Bumpers or < >: Page";
+#ifdef PIXELVR_ENABLE_DEPTH3D
+// (The model comes with the player; the one in the user's folder is for own builds and own models.)
+const char* const kDepth3DNoModel =
+    "The depth model is missing or damaged: install the player again to restore it. A model in "
+    "~/.local/share/pixelvr/depth3d/ is used instead of the player's own.";
+// (Installing again does not touch that folder, and which model is used is decided at start.)
+const char* const kDepth3DUserModelBad =
+    "The depth model in ~/.local/share/pixelvr/depth3d/ is missing or damaged. Delete that folder and "
+    "restart the player to use the model that comes with it.";
+#endif
 const char* kDownloadDirs[] = {"~/media", "~/Downloads", "~/Videos", "SD card"};  // SD card: <card>/Downloads
 constexpr int kDownloadDirCount = 4;
 
@@ -462,7 +472,7 @@ void SettingsMenu::refresh() {
         {
             char d3dVal[64];
             if (!depth3dModelPresent_) {
-                std::snprintf(d3dVal, sizeof(d3dVal), "Model missing");
+                std::snprintf(d3dVal, sizeof(d3dVal), "Model unavailable");
             } else if (depth3dEnabled()) {
                 std::snprintf(d3dVal, sizeof(d3dVal), "On  \xC2\xB7  Strength %.2f",
                               static_cast<double>(depth3dParams().strength));
@@ -470,7 +480,8 @@ void SettingsMenu::refresh() {
                 std::snprintf(d3dVal, sizeof(d3dVal), "Off  \xC2\xB7  Tune settings");
             }
             rows_.push_back({"2D to 3D", d3dVal, Action::EnterDepth3D});
-            rows_.back().note = "Convert flat 2D mono videos to 3D on the main screen and tune depth live.";
+            rows_.back().note = depth3dModelPresent_ ? "Show flat 2D videos and pictures in 3D and tune the depth live."
+                                                     : depth3dNoModelNote();
         }
 #endif
     } else if (section_ == 1) {
@@ -1159,11 +1170,15 @@ void SettingsMenu::refresh() {
         title_ = "Settings > Display & Cinema > 2D to 3D";
         hint(depth3dModelPresent_
                  ? "Changes apply live while playing. Click a step, use Left / Right, or press Y to reset a row."
-                 : "ZipDepth model not found in ~/.local/share/pixelvr/depth3d/.");
+                 : depth3dNoModelNote());
         toggle("2D to 3D", depth3dEnabled(), Action::ToggleDepth3D);
-        rows_.back().note = "Turn 2D-to-3D on or off for flat mono video on the main screen (default Off; also on the dock).";
+        rows_.back().note = depth3dModelPresent_ ? "Turn 2D-to-3D on or off for flat videos (default Off; also on the dock)."
+                                                 : depth3dNoModelNote();
         toggle("2D to 3D for Pictures", depth3dPicturesEnabled(), Action::ToggleDepth3DPictures);
-        rows_.back().note = "The same for flat pictures, remembered on its own (default Off; also on the picture dock). Uses the tuning below.";
+        rows_.back().note =
+            depth3dModelPresent_
+                ? "The same for flat pictures, remembered on its own (default Off; also on the picture dock). Uses the tuning below."
+                : depth3dNoModelNote();
 
         static constexpr Action kSliderActions[kDepth3DSliderCount] = {
             Action::CycleDepth3DStrength,
@@ -2068,9 +2083,14 @@ bool SettingsMenu::resetSelectedDepth3DRow() {
     return true;
 }
 
-void SettingsMenu::setDepth3dModelPresent(bool present) {
-    if (depth3dModelPresent_ == present) return;
+const char* SettingsMenu::depth3dNoModelNote() const {
+    return depth3dUserModel_ ? kDepth3DUserModelBad : kDepth3DNoModel;
+}
+
+void SettingsMenu::setDepth3dModelPresent(bool present, bool userModel) {
+    if (depth3dModelPresent_ == present && depth3dUserModel_ == userModel) return;
     depth3dModelPresent_ = present;
+    depth3dUserModel_ = userModel;
     if (isOpen() && (section_ == 0 || section_ == kDepth3DSection)) refresh();
 }
 #endif
