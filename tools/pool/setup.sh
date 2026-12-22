@@ -34,5 +34,7 @@ if ((${#missing[@]} == 0)); then
 fi
 echo "setup.sh: installing ${missing[*]}"
 $SUDO apt-get update
-$SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${missing[@]}"
+# (An update of a package with a changed config file must not stop and ask.)
+$SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+  -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold "${missing[@]}"
 echo "setup.sh: done"

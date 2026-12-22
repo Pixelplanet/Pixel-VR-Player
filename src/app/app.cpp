@@ -2860,7 +2860,8 @@ void App::pollPlaylistOperations() {
                     save.sourcePath, std::filesystem::path(save.sourcePath).stem().string(), save.sourceKey, {}, {}
                 });
             }
-            for (auto& sc : screens_) {
+            for (int i = 0; i <= kBackgroundMusicSlot; ++i) {  // (the side panel's music too)
+                ScreenState& sc = screens_[i];
                 if (sc.linkedPlaylist && sc.linkedPlaylist->sourceKey == save.sourceKey) {
                     // Edits can continue during a write. Compare to the rows that reached disk.
                     sc.linkedPlaylist->savedEntries = save.entries;
@@ -6416,6 +6417,15 @@ void App::saveSmbModal(bool confirmed) {
 #endif
 }
 
+void App::unlinkPlaylists(const std::function<bool(const std::string&)>& isPrivate) {
+    for (int i = 0; i <= kBackgroundMusicSlot; ++i) {  // (the side panel's music too)
+        ScreenState& sc = screens_[i];
+        if (sc.linkedPlaylist && isPrivate(sc.linkedPlaylist->path)) sc.linkedPlaylist.reset();
+        // (Else the next track would note the playlist in the history again.)
+        if (sc.musicSource.kind == MusicSource::Kind::Playlist && isPrivate(sc.musicSource.playlist)) sc.musicSource = {};
+    }
+}
+
 void App::scrubShareTraces(const SmbShare& s) {
     // The share's own address (an SFTP / WebDAV server with its port).
     std::string uri = s.protocol + "://" + s.host;
@@ -6431,9 +6441,7 @@ void App::scrubShareTraces(const SmbShare& s) {
     letterboxDetector_.forgetIf(priv);
     musicPurgePrivate();
     prunePlaylistLinks_ = true;
-    for (auto& sc : screens_) {
-        if (sc.linkedPlaylist && priv(sc.linkedPlaylist->path)) sc.linkedPlaylist.reset();
-    }
+    unlinkPlaylists(priv);
 #ifdef PIXELVR_HAVE_FREETYPE
     browser_.saveBookmarks();  // (rewritten without them)
 #endif
@@ -9640,9 +9648,7 @@ void App::drainFileOps() {
                 pathsToPruneFromPlaylistLinks_.push_back(m.from);
                 musicForget({m.from}, true);
                 prunePlaylistLinks_ = true;
-                for (auto& sc : screens_) {
-                    if (sc.linkedPlaylist && pathIsUnder(sc.linkedPlaylist->path, m.from)) sc.linkedPlaylist.reset();
-                }
+                unlinkPlaylists([&](const std::string& p) { return pathIsUnder(p, m.from); });
                 // The download folder went with it: downloads must not recreate it in plain.
                 const std::string custom = settings_.customDownloadDir();
                 if (!custom.empty() && pathIsUnder(custom, m.from)) {

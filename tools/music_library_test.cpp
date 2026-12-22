@@ -1482,7 +1482,7 @@ struct MusicAppTest {
         // Played from somewhere else: not one of the user's own.
         fs::create_directories(home + "/Downloads");
         const std::string other = home + "/Downloads/Other.m3u8";
-        std::ofstream(other) << music << "/One/2.flac\n";
+        std::ofstream(other) << music << "/One/2.flac\n" << music << "/One/3.flac\n";
         app.playFromBrowser(other);
         check(pump([&] {
                   const auto now = app.musicIndex_.snapshot();
@@ -1507,6 +1507,23 @@ struct MusicAppTest {
         check(otherIs(true), "Add to Playlists");
         app.changePlaylistLibrary(App::PlaylistLibraryAction::RemoveLink, other);
         check(otherIs(false) && fs::exists(other), "and out again");
+        // Saved from the side panel: no longer edited.
+        app.saveLinkedPlaylist(App::kBackgroundMusicSlot, bg().linkedPlaylist, {music + "/Two/1.flac"});
+        check(app.playlistSave_.valid() && pump([&] { return !app.playlistSave_.valid(); }) && bg().linkedPlaylist, "a playlist saved from the side panel");
+        app.updateMusicView(App::kBackgroundMusicSlot);
+        check(bg().queue.size() == 3 && bg().linkedPlaylist && !bg().linkedPlaylist->edited, "it is not edited any more");
+        // It goes into the vault while it plays: the music goes on, nothing notes the playlist again.
+        app.musicForget({other}, true);
+        app.unlinkPlaylists([&](const std::string& p) { return p == other; });
+        check(!bg().linkedPlaylist && bg().musicSource.kind == MusicSource::Kind::None, "a playlist that became private is unlinked in the side panel");
+        app.musicNext(App::kBackgroundMusicSlot);
+        check(pump([&] {
+                  const auto now = app.musicIndex_.snapshot();
+                  return bg().open && !bg().opening && bg().path == music + "/One/3.flac" && !now->played.empty() && now->played.front().path == bg().path;
+              }), "its next song plays", bg().path);
+        const auto after = app.musicIndex_.snapshot();
+        check(std::none_of(after->playedLists.begin(), after->playedLists.end(), [&](const MusicPlayed& p) { return p.source.playlist == other; }) &&
+                  after->played.front().source.playlist.empty(), "the history does not name it again");
         fs::remove(other);
         app.openMusicSection(Section::Playlists);
         frame();

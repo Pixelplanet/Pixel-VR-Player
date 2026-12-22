@@ -494,6 +494,8 @@ private:
     // A share became a vault share: what was remembered about it in the open goes (resume points,
     // letterbox results, bookmarks on disk, an SFTP host key).
     void scrubShareTraces(const SmbShare& s);
+    // Playlists that are private now: whatever plays from one goes on without its name and link.
+    void unlinkPlaylists(const std::function<bool(const std::string&)>& isPrivate);
     void deleteSmbModal();
 
     std::function<void(const std::string&)> kbOnDone_;
