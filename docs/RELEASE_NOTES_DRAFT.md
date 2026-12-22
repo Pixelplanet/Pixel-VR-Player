@@ -2,12 +2,24 @@
 
 *Draft: the version number and date are added when the release is cut.*
 
-<!-- Internal note, not for publication: frame stepping is still test-only
-(developer builds only) and is intentionally not listed here. Delete this
-comment when the notes are published. -->
-
 ## New
 
+- **Music library.** The hub has a new **Music** tab with **Playlists**, **Recent**, **Albums**,
+  **Artists** and **Folders**. It reads `~/Music` and the folders you add: on the headset, on a
+  drive or on a network share.
+  - **Play** plays an album, artist or playlist in order, **Shuffle** mixes it. The hub stays open
+    while the music starts.
+  - **Search music** finds artists, albums, playlists and songs; a song found this way plays only
+    itself.
+  - The music side panel has a **Library** tab with the same library in small, and **Full Library**
+    opens the hub at the same place.
+  - Vault files never show up in it.
+- **A switch for all music features:** Settings › Files & Web › **Music** (on by default). Off: no
+  Music tab, no side panel, no scanning, no list of what you played, no online lyrics. Music files
+  still open from Files, and nothing is deleted.
+- **Frame stepping.** While a video is paused, the two seek buttons beside Play step one frame back
+  or forward; hold one to keep stepping. On by default; start the player with
+  `PIXELVR_FRAME_STEP=0` to hide it.
 - **Music player rework.**
   - Opening a single track plays just that track; **Play Folder** (Options menu on a track or
     folder card) queues the whole folder. `~/Music` now shows in Home and as a **Music** quick
@@ -15,9 +27,9 @@ comment when the notes are published. -->
   - The music screen's own transport buttons are gone: the dock carries play/pause,
     previous/next, **Repeat** and **Shuffle** (remembered across sessions). A bumper tap steps
     tracks; holding a bumper + stick resizes the screen.
-  - **Playlists:** `.m3u`, `.m3u8` and `.pls` files open as music queues. Files › **Playlists**
+  - **Playlists:** `.m3u`, `.m3u8` and `.pls` files open as music queues. Music › **Playlists**
     lists player playlists (`~/Music/Playlists`) alongside linked external files (**Add to
-    Playlists** on a playlist file). Queues can be edited (move / remove rows, **Play Next**,
+    Playlists** on a playlist file); it is in Files only while Music is switched off. Queues can be edited (move / remove rows, **Play Next**,
     **Add to Queue**, **This playlist**); **Save** writes back in the original format and
     **Save as new...** creates a player playlist. Existing playlists in
     `~/.config/pixelvr/playlists` migrate on first use.
@@ -31,8 +43,8 @@ comment when the notes are published. -->
     idle. Embedded lyrics and `.lrc` files next to the track show in a **Lyrics** tab next to
     the **Queue**, with the current line highlighted and stick scrolling. Not for vault tracks.
   - **Background music:** **Minimize** on the music dock keeps the queue playing in a compact
-    mini-player without using one of the three screen slots. Music pauses for an audible video
-    and resumes when that video pauses or closes; with **Pause When Headset Is Removed**
+    mini-player without using one of the three screen slots. It plays on when you open a video,
+    until you pause or stop it; with **Pause When Headset Is Removed**
     enabled it stays paused after you put the headset back on.
 - **2D-to-3D (experimental).** Off until you turn it on; the depth model is included (the
   download is about 12 MB larger). Turns eligible flat mono videos and flat pictures into
@@ -80,9 +92,8 @@ comment when the notes are published. -->
   drawn area).
 - The 3D panel's close button drew with the wrong pipeline bound, leaving ghost shapes on the
   dock.
-- Background music hand-offs: Next / Previous while paused keeps the track paused, music resumes
-  only when the video that paused it pauses or closes, and the mini-player follows track changes
-  and queue edits.
+- Background music hand-offs: Next / Previous while paused keeps the track paused, and the
+  mini-player follows track changes and queue edits.
 - Playlist and queue edge cases: a playlist that lost entries when opened can only be saved as
   new, linked appends add each track once, playlist identity survives migration and queue edits,
   and removing the playing row advances to the next one.
