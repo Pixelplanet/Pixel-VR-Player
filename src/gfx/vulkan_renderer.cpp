@@ -8391,6 +8391,16 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
         drawUiElement(vp, cx, cy, hw, hh, UiShape::RoundedBox, fill, std::min(1.0f, relM(radiusM, hw, hh)),
                       rim ? relM(borderM, hw, hh) : 0.0f, rim);
     };
+    // A control-glass box that floats outside every slab (the dock's tooltips, hint, gauge and time bubble).
+    // Passthrough: it gets a dark sheet of its own, as drawGlass gives the slabs.
+    auto drawFloatingBox = [&](float cx, float cy, float hw, float hh, float radiusM, const float* rim, float fade = 1.0f) {
+        if (const float back = passthrough::menuBacking(panelStyle_, glassControlT[3], clearColor_[3]); back > 0.0f) {
+            const float sheet[4] = {0.0f, 0.0f, 0.0f, back * fade};
+            drawBox(vpPanel, cx, cy, hw, hh, sheet, radiusM);
+        }
+        const auto fill = tinted(glassControlT.data(), fade);
+        drawBox(vpPanel, cx, cy, hw, hh, fill.data(), radiusM, tok::kBorderRest, rim);
+    };
     // Any interactive element in one of its states (tok::look): glow first, then the box.
     auto drawControl = [&](const Mat4& vp, const UiRect& r, tok::State st, float radiusM = tok::kRadiusPill,
                            const float* rest = nullptr, const float* hoverFill = nullptr) {
@@ -11253,8 +11263,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
             drawUiElement(vpPanel, rawScrubX, trackY + 0.032f, 0.0035f, 0.010f,
                           UiShape::RoundedBox, kGlassRim, 1.0f);
             // Main bubble capsule
-            drawBox(vpPanel, bubbleX, bubbleY, bubbleHw, bubbleHh, glassControlT.data(), tok::kRadiusL, tok::kBorderRest,
-                    kGlassRim);
+            drawFloatingBox(bubbleX, bubbleY, bubbleHw, bubbleHh, tok::kRadiusL, kGlassRim);
 
             // Keyframe preview above the bubble (mockup #4), once decoded. It moves up one strip while
             // the filmstrip shows (a Play Folder video playlist): otherwise its box sat exactly on the
@@ -11364,11 +11373,9 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
         if (rowTip) {
             const CtrlButtonRect rT = get_ctrl_button_rect(pointerButton_);
             const float tipCx = std::clamp(rT.cx, -kDockHalfW + rowTipHw + 0.01f, kDockHalfW - rowTipHw - 0.01f);
-            drawBox(vpPanel, tipCx, rT.cy + 0.080f, rowTipHw, 0.026f, glassControlT.data(), tok::kRadiusPill,
-                    tok::kBorderRest, kGlassRim);
+            drawFloatingBox(tipCx, rT.cy + 0.080f, rowTipHw, 0.026f, tok::kRadiusPill, kGlassRim);
         } else if (!dockTip.empty()) {
-            drawBox(vpPanel, dockTipX, dockTipY, dockTipHw, 0.026f, glassControlT.data(), tok::kRadiusPill,
-                    tok::kBorderRest, kGlassRim);
+            drawFloatingBox(dockTipX, dockTipY, dockTipHw, 0.026f, tok::kRadiusPill, kGlassRim);
         }
 
         // Return hint: a glass pill 1.4 cm above the dock's top edge (centre
@@ -11383,17 +11390,15 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                                  ? 0.0f
                                  : std::clamp(0.5f * measureString(tipSc, dockHintText_) + 0.034f, 0.14f, 0.62f);
         if (dockHintAlpha_ > 0.005f && hintHw > 0.0f) {
-            const auto hintBg = tinted(glassControlT.data(), dockHintAlpha_);
             const float hintRim[4] = {kGlassRim[0], kGlassRim[1], kGlassRim[2], kGlassRim[3] * dockHintAlpha_};
-            drawBox(vpPanel, 0.0f, hintY, hintHw, hintHh, hintBg.data(), tok::kRadiusPill, tok::kBorderRest, hintRim);
+            drawFloatingBox(0.0f, hintY, hintHw, hintHh, tok::kRadiusPill, hintRim, dockHintAlpha_);
         }
         // Plugin gauge: label on the left, a bar on the right (one row higher while the hint shows).
         const float gaugeHw = 0.21f;
         const float gaugeY = hintY + ((dockHintAlpha_ > 0.005f && hintHw > 0.0f) ? 0.062f : 0.0f);
         if (pluginGaugeAlpha_ > 0.005f) {
-            const auto gBg = tinted(glassControlT.data(), pluginGaugeAlpha_);
             const float gRim[4] = {kGlassRim[0], kGlassRim[1], kGlassRim[2], kGlassRim[3] * pluginGaugeAlpha_};
-            drawBox(vpPanel, 0.0f, gaugeY, gaugeHw, hintHh, gBg.data(), tok::kRadiusPill, tok::kBorderRest, gRim);
+            drawFloatingBox(0.0f, gaugeY, gaugeHw, hintHh, tok::kRadiusPill, gRim, pluginGaugeAlpha_);
             const float barL = -gaugeHw + 0.125f;
             const float barR = gaugeHw - 0.024f;
             const float barTrack[4] = {tok::kTrack[0], tok::kTrack[1], tok::kTrack[2], tok::kTrack[3] * pluginGaugeAlpha_};
