@@ -1,6 +1,8 @@
 #pragma once
 
+#include "app/music_library_view.hpp"
 #include "app/music_queue.hpp"
+#include "gfx/hub_rail.hpp"
 #include "gfx/screen_picker_layout.hpp"
 #include "gfx/stats_layer.hpp"
 #include "gfx/text_atlas.hpp"
@@ -45,13 +47,14 @@ enum : int {
     FolderPlay = 12,   // "Play Folder" on a folder: pictures & clips, or videos? (a plain list page)
     PlaylistPicker = 13, // Add to Playlist
     PlaylistSaveFailed = 14,
+    Library = 16,      // Options in the Music tab
     SettingPicker = 15,  // a Settings choice whose options do not fit its card: one row per option + its explanation
 };
 // The pages drawn and pointed at as a plain list of rows (every new list page belongs here, or it
 // opens as an empty box).
 inline bool isPlainList(int page) {
     return page == Main || page == MoveTo || page == Format || page == Tracks || page == Chromium ||
-           page == VrQuestion || page == FolderPlay || page == PlaylistPicker || page == PlaylistSaveFailed;
+           page == VrQuestion || page == FolderPlay || page == PlaylistPicker || page == PlaylistSaveFailed || page == Library;
 }
 }  // namespace menupage
 
@@ -574,6 +577,16 @@ public:
     // the card draws its icon instead. A slot holding another path is left alone.
     void clearCardThumbnail(int slot, const std::string& path);
     void clearCardThumbnails();
+    // The hub's Music tab (app/music_library_view.hpp): `frame` is everything on view with its place, drawn
+    // and pointed at as it is; hidden while !frame.visible. setMusicTab: whether the rail has the tab.
+    void setMusicTab(bool shown);
+    void setMusicLibrary(musiclib::Frame frame);
+    // What the laser is on there (musiclib::Hit; -1 = nothing). Its header row and path are reported by
+    // browserPageBtnHovered() / browserCrumbHovered(), its scrollbar by browserScrollbarHovered().
+    int musicLibraryHovered() const { return musicLibHovered_; }
+    // An album cover (square RGBA) for a card slot (0..11), and whether it is there already.
+    void updateLibraryCover(int slot, const std::string& key, const uint8_t* rgba, int size);
+    bool libraryCoverShown(int slot, const std::string& key) const;
     // Web browser screens: a slot marked as web shows its pvr-browser page
     // instead of video, with the slot's usual placement.
     void setWebSlot(int slot, bool web) {
@@ -1237,6 +1250,10 @@ public:
         Save = 56,          // a floppy disk (Save / Save as new...)
         QueueAdd = 57,      // three lines with a plus (the empty queue's hint)
         Note = 58,          // two beamed music notes (a queue cover without a picture)
+        Disc = 59,          // a record (Albums)
+        Clock = 60,         // Recent
+        Person = 61,        // Artists
+        More = 62,          // three dots in a row (Options)
         GlassPanel = 25, // rounded box with bevel + eye-dependent reflection sheen
     };
 
@@ -2368,7 +2385,7 @@ private:
     // Closing animation (layer only): the panel the app just closed keeps being
     // drawn from its last visible flags while it scales and fades out.
     struct PanelFlags {
-        bool browser = false, settings = false, downloads = false;
+        bool browser = false, music = false, settings = false, downloads = false;
         bool actionMenu = false, keyboard = false, controlBar = false;
     };
     PanelFlags shownFlags_{};   // last frame's
@@ -2447,6 +2464,12 @@ private:
     std::vector<BrowserItem> browserItems_;
     int browserSidebarHovered_ = -1;
     int browserPageBtnHovered_ = -1;
+    bool musicLibVisible_ = false;
+    musiclib::Frame musicLib_;
+    int musicLibHovered_ = -1;
+    bool hubPanelVisible() const { return browserVisible_ || musicLibVisible_ || settingsVisible_ || downloadsVisible_; }
+    // 0 = Files, 1 = Downloads, 2 = Settings, 3 = Music.
+    int hubPage() const { return settingsVisible_ ? 2 : downloadsVisible_ ? 1 : musicLibVisible_ ? 3 : 0; }
     std::vector<std::string> browserCrumbs_;
     int browserCrumbHovered_ = -1;
     struct CrumbHit { float x0, x1; int index; };

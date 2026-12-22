@@ -17,8 +17,8 @@
 //     themselves); only an SMB stream opening meanwhile cuts a lookup short. A lookup cut short is tried
 //     again later instead of being remembered as "no cover".
 // Vault / private files and web addresses never get a key (no cover is ever read for them), so nothing of
-// a locked vault is touched or kept here. Results stay in memory only (a capped LRU), never on disk.
-// Nothing is logged.
+// a locked vault is touched or kept here. Results stay in memory only (a capped LRU); only with Options::diskDir (the library's album
+// covers, which are never private) they are kept on disk as well, under hashed names. Nothing is logged.
 
 #include <cstdint>
 #include <functional>
@@ -44,7 +44,16 @@ public:
     static constexpr std::size_t kMaxKept = 160;  // pictures kept in memory (LRU)
     // What a lookup reads: Any = a local track (embedded, else the folder's cover file); FolderFile = a
     // share folder's cover file only; Embedded = a share track's embedded picture only.
-    enum class Source { Any, FolderFile, Embedded };
+    // Picture = `path` is a picture file itself (an album's cover in the library index).
+    enum class Source { Any, FolderFile, Embedded, Picture };
+    // The library's album cards use the same worker for bigger pictures kept on disk too (albumCoverKey).
+    struct Options {
+        int size = kSize;                   // thumbnail edge, pixels
+        float radius = 0.10f;               // corners rounded in the picture (x size)
+        std::size_t maxKept = kMaxKept;
+        std::string diskDir;                // empty: memory only
+        std::size_t maxDiskFiles = 600;     // the oldest go first
+    };
     // Reads the cover picture of `path` (any size, RGBA). `cancelled` is asked while it reads; `mayUseNetwork`
     // before each network step (false: stop there). Sets `*interrupted` when either stopped it (tried again
     // later), else a false return means "none".
@@ -55,7 +64,9 @@ public:
     using WaitRule = std::function<bool(const std::string& uri)>;
 
     MusicRowCovers();  // the real loader (embedded / folder covers) and netplay's wait rule
+    explicit MusicRowCovers(Options options);
     MusicRowCovers(Loader loader, WaitRule wait);
+    MusicRowCovers(Loader loader, WaitRule wait, Options options);
     ~MusicRowCovers();
     MusicRowCovers(const MusicRowCovers&) = delete;
     MusicRowCovers& operator=(const MusicRowCovers&) = delete;
@@ -68,6 +79,11 @@ public:
     // (the row scrolled away), never read. `priority`: lower is made sooner (the App: 0 for the top row on
     // view); the lowest asked within the last moment counts.
     void request(const std::string& key, const std::string& path, int priority = 0);
+    // The same for an album of the library index: `cover` / `coverIsTrack` as in MusicAlbum, `key` from
+    // albumCoverKey. Asks nothing for a private path (the index has none; checked here once more).
+    void requestAlbum(const std::string& key, const std::string& cover, bool coverIsTrack, int priority = 0);
+    // Cover file and its stamp: another picture (or an edited one) is another key. Empty: no cover. Pure.
+    static std::string albumCoverKey(const std::string& cover, uint64_t stamp);
     // The thumbnail (kSize x kSize RGBA) once made. False while pending, or when the track has no cover.
     bool get(const std::string& key, std::vector<uint8_t>& out);
     // 0 = unknown / pending, 1 = ready, 2 = no cover, 3 = a share folder without a cover file (its rows
@@ -75,6 +91,10 @@ public:
     int state(const std::string& key);
     // Forgets every picture and request (a vault lock, a moved folder: nothing is kept that should not be).
     void clear();
+    // clear(), and the pictures on disk go too: files moved into the vault, or their share became private.
+    // (The names on disk are hashes: which ones belong to them is not known, and they are quickly made again.)
+    // The files are removed on the worker.
+    void clearAll();
     // Tests: requests not yet made.
     int pendingForTest();
 

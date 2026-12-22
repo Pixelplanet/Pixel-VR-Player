@@ -430,6 +430,23 @@ void main() {
         float s2 = sdRoundedBox(p - vec2(0.52, 0.16), vec2(0.05, 0.42), 0.02);
         float beam = sdSegment(p, vec2(-0.12, 0.42), vec2(0.52, 0.54)) - 0.09;
         d = min(min(min(h1, h2), min(s1, s2)), beam);
+    } else if (shape == 59) {
+        // Shape 59: a record (Albums): the outer edge, the label ring and the hole.
+        float r = length(p);
+        d = min(abs(r - 0.60) - kStroke, min(abs(r - 0.24) - kStroke * 0.8, r - 0.07));
+    } else if (shape == 60) {
+        // Shape 60: a clock (Recent).
+        float r = length(p);
+        float hands = min(sdSegment(p, vec2(0.0), vec2(0.0, 0.36)), sdSegment(p, vec2(0.0), vec2(0.26, -0.12))) - kStroke;
+        d = min(abs(r - 0.60) - kStroke, hands);
+    } else if (shape == 61) {
+        // Shape 61: a person (Artists): head and shoulders.
+        float head = length(p - vec2(0.0, 0.30)) - 0.27;
+        float body = max(length((p - vec2(0.0, -0.62)) * vec2(1.0, 1.05)) - 0.56, -0.62 - p.y);
+        d = min(head, body);
+    } else if (shape == 62) {
+        // Shape 62: more (three dots in a row).
+        d = length(vec2(abs(abs(p.x) - 0.26) - 0.26, p.y)) - 0.12;
     } else if (shape == 42) {
         // Shape 42: Update available (an arrow pointing up)
         float shaft = sdRoundedBox(p - vec2(0.0, -0.16), vec2(0.10, 0.40), 0.05);

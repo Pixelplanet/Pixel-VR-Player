@@ -11,9 +11,14 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 
 namespace pixelvr {
 
@@ -91,6 +96,12 @@ bool MusicRowCovers::loadTrackCover(const std::string& path, Source source, std:
         return false;
     };
     if (path.empty()) return false;
+    if (source == Source::Picture) {
+        if (!mayGo()) return stop();
+        if (decodeImageFile(path, rgba, width, height, cancelled) && !rgba.empty()) return true;
+        return stopped() ? stop() : false;
+    }
+    if (path[0] == '/' && source == Source::Embedded) return probeTrackCoverArt(path, rgba, width, height);
     if (path[0] == '/') {
         if (probeTrackCoverArt(path, rgba, width, height)) return true;
         const std::string cover = folderCoverPath(path, cancelled);
@@ -117,6 +128,8 @@ bool MusicRowCovers::loadTrackCover(const std::string& path, Source source, std:
 struct MusicRowCovers::Shared {
     struct Entry {
         std::string path;
+        int source = -1;            // the Source to read (-1: by the key, a queue row's)
+        bool diskTried = false;
         int state = 0;              // 0 pending, 1 ready, 2 none, 3 share folder without a cover file
         std::vector<uint8_t> rgba;  // kSize x kSize when ready
         int priority = 0;           // lower first (the lowest asked within kPriorityHold)
@@ -126,22 +139,31 @@ struct MusicRowCovers::Shared {
     };
     Loader loader;
     WaitRule wait;
+    Options opt;
     std::mutex mutex;
     std::condition_variable cv;
     std::unordered_map<std::string, Entry> entries;
     uint64_t useTick = 0;
     uint64_t clearGen = 0;  // bumped by clear(): a lookup running across it keeps nothing
+    bool wipeDisk = false;  // clearAll(): the worker removes the files
     bool quit = false;
 
+    void ask(const std::string& key, const std::string& path, int priority, int source);
     void pruneLocked();
     static void run(const std::shared_ptr<Shared>& self);
 };
 
 MusicRowCovers::MusicRowCovers() : MusicRowCovers(&MusicRowCovers::loadTrackCover, &shareLookupShouldWait) {}
 
-MusicRowCovers::MusicRowCovers(Loader loader, WaitRule wait) : shared_(std::make_shared<Shared>()) {
+MusicRowCovers::MusicRowCovers(Options options)
+    : MusicRowCovers(&MusicRowCovers::loadTrackCover, &shareLookupShouldWait, std::move(options)) {}
+
+MusicRowCovers::MusicRowCovers(Loader loader, WaitRule wait) : MusicRowCovers(std::move(loader), std::move(wait), Options{}) {}
+
+MusicRowCovers::MusicRowCovers(Loader loader, WaitRule wait, Options options) : shared_(std::make_shared<Shared>()) {
     shared_->loader = std::move(loader);
     shared_->wait = std::move(wait);
+    shared_->opt = std::move(options);
     std::thread([s = shared_] { Shared::run(s); }).detach();
 }
 
@@ -166,14 +188,33 @@ std::string MusicRowCovers::keyFor(const std::string& path) {
     return path;
 }
 
+std::string MusicRowCovers::albumCoverKey(const std::string& cover, uint64_t stamp) {
+    if (cover.empty() || stamp == 0) return {};
+    char buf[24];
+    std::snprintf(buf, sizeof(buf), "%016llx|", static_cast<unsigned long long>(stamp));
+    return buf + cover;
+}
+
+void MusicRowCovers::requestAlbum(const std::string& key, const std::string& cover, bool coverIsTrack, int priority) {
+    if (key.empty() || musicRowCoverKey(cover).empty()) return;
+    shared_->ask(key, cover, priority, static_cast<int>(coverIsTrack ? Source::Embedded : Source::Picture));
+}
+
 void MusicRowCovers::request(const std::string& key, const std::string& path, int priority) {
     if (key.empty() || path.empty()) return;
-    Shared& s = *shared_;
+    shared_->ask(key, path, priority, -1);
+}
+
+void MusicRowCovers::Shared::ask(const std::string& key, const std::string& path, int priority, int source) {
+    Shared& s = *this;
     std::lock_guard<std::mutex> lk(s.mutex);
     Shared::Entry& e = s.entries[key];
     e.lastUse = ++s.useTick;
     if (e.state != 0) return;
-    if (e.path.empty()) e.path = path;
+    if (e.path.empty()) {
+        e.path = path;
+        e.source = source;
+    }
     const auto now = std::chrono::steady_clock::now();
     // Every view asks each frame: the most urgent of the recent asks counts (a row on view in one view and
     // far down in another is made as the row on view).
@@ -208,6 +249,14 @@ void MusicRowCovers::clear() {
     ++s.clearGen;
 }
 
+void MusicRowCovers::clearAll() {
+    clear();
+    Shared& s = *shared_;
+    std::lock_guard<std::mutex> lk(s.mutex);
+    s.wipeDisk = !s.opt.diskDir.empty();
+    s.cv.notify_all();
+}
+
 int MusicRowCovers::pendingForTest() {
     Shared& s = *shared_;
     std::lock_guard<std::mutex> lk(s.mutex);
@@ -223,7 +272,7 @@ void MusicRowCovers::Shared::pruneLocked() {
         if (it->second.state == 0 && now - it->second.asked > std::chrono::seconds(10)) it = entries.erase(it);
         else ++it;
     }
-    while (entries.size() > kMaxKept) {
+    while (entries.size() > opt.maxKept) {
         auto oldest = entries.begin();
         for (auto it = entries.begin(); it != entries.end(); ++it) {
             if (it->second.lastUse < oldest->second.lastUse) oldest = it;
@@ -232,11 +281,91 @@ void MusicRowCovers::Shared::pruneLocked() {
     }
 }
 
+namespace {
+// The pictures on disk (Options::diskDir): "<hash of the key>.cover", a short header and the RGB pixels.
+constexpr char kCoverMagic[8] = {'P', 'V', 'R', 'C', 'O', 'V', '1', '\n'};
+
+std::string coverFile(const std::string& dir, const std::string& key) {
+    auto fnv = [&](uint64_t h) {
+        for (const char c : key) {
+            h ^= static_cast<uint8_t>(c);
+            h *= 1099511628211ULL;
+        }
+        return static_cast<unsigned long long>(h);
+    };
+    char buf[48];
+    std::snprintf(buf, sizeof(buf), "/%016llx%016llx.cover", fnv(14695981039346656037ULL), fnv(0x9E3779B97F4A7C15ULL));
+    return dir + buf;
+}
+
+bool readCoverFile(const std::string& file, int size, std::vector<uint8_t>& rgba) {
+    std::ifstream in(file, std::ios::binary);
+    char magic[sizeof(kCoverMagic)] = {};
+    if (!in.read(magic, sizeof(magic)) || std::memcmp(magic, kCoverMagic, sizeof(magic)) != 0) return false;
+    const std::size_t n = static_cast<std::size_t>(size) * static_cast<std::size_t>(size);
+    std::vector<uint8_t> rgb(n * 3);
+    if (!in.read(reinterpret_cast<char*>(rgb.data()), static_cast<std::streamsize>(rgb.size())) || in.get() != EOF) return false;
+    rgba.resize(n * 4);
+    for (std::size_t i = 0; i < n; ++i) {
+        rgba[i * 4] = rgb[i * 3];
+        rgba[i * 4 + 1] = rgb[i * 3 + 1];
+        rgba[i * 4 + 2] = rgb[i * 3 + 2];
+        rgba[i * 4 + 3] = 255;
+    }
+    return true;
+}
+
+void writeCoverFile(const std::string& file, const std::vector<uint8_t>& rgba) {
+    std::error_code ec;
+    std::filesystem::create_directories(std::filesystem::path(file).parent_path(), ec);
+    std::vector<uint8_t> rgb(rgba.size() / 4 * 3);
+    for (std::size_t i = 0; i < rgba.size() / 4; ++i) std::memcpy(&rgb[i * 3], &rgba[i * 4], 3);
+    const std::string part = file + ".part";
+    {
+        std::ofstream out(part, std::ios::binary | std::ios::trunc);
+        out.write(kCoverMagic, sizeof(kCoverMagic));
+        out.write(reinterpret_cast<const char*>(rgb.data()), static_cast<std::streamsize>(rgb.size()));
+        if (!out.flush()) {
+            out.close();
+            std::filesystem::remove(part, ec);
+            return;
+        }
+    }
+    std::filesystem::rename(part, file, ec);
+    if (ec) std::filesystem::remove(part, ec);
+}
+
+// Keeps the newest `keep` pictures (0 = none); only this cache's own files are touched.
+void pruneCoverFiles(const std::string& dir, std::size_t keep) {
+    std::error_code ec;
+    std::vector<std::pair<std::filesystem::file_time_type, std::filesystem::path>> files;
+    for (std::filesystem::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+        const std::string ext = it->path().extension().string();
+        if (ext != ".cover" && ext != ".part") continue;
+        std::error_code e2;
+        files.emplace_back(it->last_write_time(e2), it->path());
+    }
+    if (files.size() <= keep) return;
+    std::sort(files.begin(), files.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    for (std::size_t i = keep; i < files.size(); ++i) std::filesystem::remove(files[i].second, ec);
+}
+}  // namespace
+
 void MusicRowCovers::Shared::run(const std::shared_ptr<Shared>& self) {
     Shared& s = *self;
+    const std::string diskDir = s.opt.diskDir;
+    const int size = s.opt.size;
+    std::size_t written = 0;
+    if (!diskDir.empty()) pruneCoverFiles(diskDir, s.opt.maxDiskFiles);
     constexpr auto kFresh = std::chrono::seconds(3);  // a request older than this: the row went off view
     std::unique_lock<std::mutex> lk(s.mutex);
     while (!s.quit) {
+        if (std::exchange(s.wipeDisk, false)) {
+            lk.unlock();
+            pruneCoverFiles(diskDir, 0);
+            lk.lock();
+            continue;
+        }
         s.pruneLocked();
         // The most urgent fresh request whose retry time has come (equal priority: the newest).
         const auto now = std::chrono::steady_clock::now();
@@ -263,9 +392,23 @@ void MusicRowCovers::Shared::run(const std::shared_ptr<Shared>& self) {
         const uint64_t gen = s.clearGen;
         const bool remote = isRemotePath(path);
         const bool smb = path.rfind("smb://", 0) == 0;
-        const Source source = !remote ? Source::Any : (key == path ? Source::Embedded : Source::FolderFile);
+        const Source source = pick->source >= 0 ? static_cast<Source>(pick->source) : !remote ? Source::Any : (key == path ? Source::Embedded : Source::FolderFile);
         const Loader loader = s.loader;
         const WaitRule wait = s.wait;
+        // Made before: no reading of the music (and no waiting for a share).
+        if (!diskDir.empty() && !pick->diskTried) {
+            s.entries[key].diskTried = true;
+            lk.unlock();
+            std::vector<uint8_t> kept;
+            const bool have = readCoverFile(coverFile(diskDir, key), size, kept);
+            lk.lock();
+            const auto it = s.entries.find(key);
+            if (have && s.clearGen == gen && it != s.entries.end()) {
+                it->second.state = 1;
+                it->second.rgba = std::move(kept);
+            }
+            continue;
+        }
         // A share busy with playback: put back for a moment, never waited on here (the other requests, local
         // covers among them, are served meanwhile).
         if (remote && wait && wait(path)) {
@@ -293,7 +436,11 @@ void MusicRowCovers::Shared::run(const std::shared_ptr<Shared>& self) {
             auto mayUseNetwork = [&]() { return !stale() && !(remote && wait && wait(path)); };
             ok = loader && loader(path, source, rgba, w, h, cancelled, mayUseNetwork, &interrupted) && w > 0 &&
                  h > 0 && rgba.size() >= static_cast<std::size_t>(w) * h * 4;
-            if (ok) squareCoverThumb(rgba.data(), w, h, kSize, 0.10f, thumb);
+            if (ok) squareCoverThumb(rgba.data(), w, h, size, s.opt.radius, thumb);
+            if (ok && !diskDir.empty()) {
+                if (++written % 64 == 0) pruneCoverFiles(diskDir, s.opt.maxDiskFiles);
+                writeCoverFile(coverFile(diskDir, key), thumb);
+            }
         }
 
         lk.lock();
@@ -314,6 +461,7 @@ void MusicRowCovers::Shared::run(const std::shared_ptr<Shared>& self) {
             e.state = source == Source::FolderFile ? 3 : 2;
         }
     }
+    if (s.wipeDisk) pruneCoverFiles(diskDir, 0);
 }
 
 }  // namespace pixelvr

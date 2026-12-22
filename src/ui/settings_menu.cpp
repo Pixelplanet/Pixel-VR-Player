@@ -551,6 +551,9 @@ void SettingsMenu::refresh() {
                                     "The GIF or clip loops until the slideshow interval has passed."};
         toggle("Slideshow Progress Bar", slideshowProgress_, Action::ToggleSlideshowProgress);
         rows_.back().note = "A thin bar under a picture fills up until the slideshow's next one (not under clips and videos: they move on when they end).";
+        toggle("Music Library", musicLibrary_, Action::ToggleMusicLibrary);
+        rows_.back().note = "On: the Music tab shows the albums and artists of your Music folder. Off: no Music tab, "
+                            "no scanning and no list of what was played. Music files still open from Files.";
     } else if (section_ == 2) {
         title_ = "Settings > Playback & Tracks";
         Row v{"Video Track",
@@ -1711,6 +1714,11 @@ SettingsMenu::Action SettingsMenu::activate() {
             saveConfig();
             refresh();
             break;
+        case Action::ToggleMusicLibrary:
+            musicLibrary_ = !musicLibrary_;
+            saveConfig();
+            refresh();
+            break;
         case Action::ToggleLyricsOnline:
             lyricsOnline_ = !lyricsOnline_;
             saveConfig();
@@ -2579,6 +2587,9 @@ void SettingsMenu::loadConfig() {
             else if (key == "browser_sort_rev") browserSortRev_ = (val == "1");
             else if (key == "music_shuffle") musicShuffle_ = (val == "1" || val == "true");
             else if (key == "music_repeat") musicRepeat_ = std::clamp(std::stoi(val), 0, 2);
+            else if (key == "music_library") musicLibrary_ = (val == "1" || val == "true");
+            else if (key == "music_library_section") musicLibrarySection_ = std::clamp(std::stoi(val), -1, 4);
+            else if (key == "music_album_sort") musicAlbumSort_ = std::clamp(std::stoi(val), 0, 2);
             else if (key == "music_panel_pin") musicPanelPin_ = (val == "1" || val == "true");
 #ifdef PIXELVR_ENABLE_DEPTH3D
             else if (key == "depth3d_enabled") depth3dEnabled_ = (val == "1" || val == "true");
@@ -2682,6 +2693,9 @@ void SettingsMenu::saveConfig() const {
             file << "browser_sort_rev=" << (browserSortRev_ ? 1 : 0) << "\n";
             file << "music_shuffle=" << (musicShuffle_ ? 1 : 0) << "\n";
             file << "music_repeat=" << musicRepeat_ << "\n";
+            file << "music_library=" << (musicLibrary_ ? 1 : 0) << "\n";
+            file << "music_library_section=" << musicLibrarySection_ << "\n";
+            file << "music_album_sort=" << musicAlbumSort_ << "\n";
             file << "music_panel_pin=" << (musicPanelPin_ ? 1 : 0) << "\n";
 #ifdef PIXELVR_ENABLE_DEPTH3D
             file << "depth3d_enabled=" << (depth3dEnabled_ ? 1 : 0) << "\n";

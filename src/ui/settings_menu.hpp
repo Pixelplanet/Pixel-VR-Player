@@ -84,6 +84,7 @@ public:
         CycleKeyboardLayout,
         TogglePauseLivestreams,
         ToggleSoftHighlights,  // a shoulder on the brightest values of the video
+        ToggleMusicLibrary,    // Files & Web: the Music tab and its library on / off
         ToggleLyricsOnline,    // look up lyrics on lrclib.net for tracks without their own (opt-in)
         TogglePrivateBrowsing,
         ToggleVaultForceIncognito,
@@ -465,6 +466,30 @@ public:
     void setMusicShuffle(bool on) { musicShuffle_ = on; saveConfig(); }
     int musicRepeat() const { return musicRepeat_; }  // 0=Off, 1=All, 2=One
     void setMusicRepeat(int mode) { musicRepeat_ = std::clamp(mode, 0, 2); saveConfig(); }
+    // The music library (the hub's Music tab), saved as music_library = 0|1. Off: no tab, no scan, no
+    // history; music files still open from Files.
+    bool musicLibrary() const { return musicLibrary_; }
+    void setMusicLibrary(bool on) {
+        if (on == musicLibrary_) return;
+        musicLibrary_ = on;
+        saveConfig();
+        refresh();
+    }
+    // The section the Music tab was left on (musiclib::Section, -1 = never opened) and how Albums are
+    // sorted (musiclib::AlbumSort).
+    int musicLibrarySection() const { return musicLibrarySection_; }
+    void setMusicLibrarySection(int s) {
+        if (s == musicLibrarySection_) return;
+        musicLibrarySection_ = s;
+        saveConfig();
+    }
+    int musicAlbumSort() const { return musicAlbumSort_; }
+    void setMusicAlbumSort(int s) {
+        s = std::clamp(s, 0, 2);
+        if (s == musicAlbumSort_) return;
+        musicAlbumSort_ = s;
+        saveConfig();
+    }
     // The music side panel's pin (it stays visible while the dock fades), saved as music_panel_pin = 0|1.
     bool musicPanelPin() const { return musicPanelPin_; }
     void setMusicPanelPin(bool on) {
@@ -708,6 +733,9 @@ private:
     bool musicShuffle_ = false;
     int musicRepeat_ = 0;  // 0=Off, 1=All, 2=One
     bool musicPanelPin_ = false;
+    bool musicLibrary_ = true;
+    int musicLibrarySection_ = -1;
+    int musicAlbumSort_ = 0;  // 0=Name, 1=Artist, 2=Newest
     bool hoverHapticsEnabled_ = true;
     int hoverHapticsStrengthIdx_ = 1;
     int ambilightIdx_ = 2;     // 0=Off, 1=Subtle, 2=Medium (default), 3=Strong

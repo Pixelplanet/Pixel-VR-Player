@@ -498,46 +498,36 @@ struct UiRect {
     }
 };
 
+// (The Music tab's layout has its own plain rectangles, app/music_library_view.hpp.)
+inline UiRect toUi(const musiclib::Rect& r) { return {r.cx, r.cy, r.hw, r.hh}; }
+
 namespace hub {
 constexpr float kRailCx = -0.695f;
 constexpr float kRailItemHalfW = 0.172f;
-// Main tabs: Files, Downloads, Settings, then the user's web shortcuts (0..4,
-// Settings > UI & Appearance). Five tabs sit at the classic 7 cm pitch; more
-// compress the pitch (and the tab height) so the last tab stays above the
-// divider and the section tabs below keep their place.
-constexpr int kFixedTabCount = 3;
-constexpr int kMaxShortcuts = 7;
-constexpr int kMaxMainTabs = kFixedTabCount + kMaxShortcuts;
-inline int gShortcutCount = 2;
-inline int mainTabCount() { return kFixedTabCount + gShortcutCount; }
-constexpr float kMainTabTopY = 0.365f;
-// Five tabs keep the classic 7 cm pitch; more tabs first tighten the pitch a
-// little, then the main section grows downward and the section tabs below
-// slide down (and compress) to make room.
-inline float mainTabPitch() { return mainTabCount() <= 5 ? 0.070f : 0.060f; }
-inline float mainTabY(int s) { return kMainTabTopY - mainTabPitch() * static_cast<float>(s); }
-inline float mainTabHalfH() { return mainTabCount() <= 5 ? 0.030f : 0.026f; }
-inline float railDividerY() { return std::min(0.035f, mainTabY(mainTabCount() - 1) - 0.050f); }
-// Section tabs: their resting layout shifted by how far the divider moved,
-// then compressed so the lowest item (and the vault lock) stay on the panel.
-inline float railSubShift() { return railDividerY() - 0.035f; }
-inline float railSubSqueeze() {
-    const float lowest = -0.47f + railSubShift();         // lock button at rest + shift
-    constexpr float kFloor = -0.515f;
-    const float span = -0.47f - (-0.01f);                 // highest to lowest resting item
-    return lowest < kFloor ? (kFloor - (-0.01f + railSubShift())) / span : 1.0f;
-}
-inline float subY(float resting) { return (-0.01f + railSubShift()) + (resting - (-0.01f)) * railSubSqueeze(); }
-inline float subHalfH(float resting) { return resting * std::min(1.0f, railSubSqueeze() + 0.15f); }
-// Rail hover ids: 0..2 the fixed tabs, 3..8 section tabs, 9 lock, 10.. shortcuts.
-constexpr int kShortcutHoverBase = 10;
-constexpr int kShortcutIncogHoverBase = 20;
-inline int mainTabHoverId(int s) { return s < kFixedTabCount ? s : kShortcutHoverBase + (s - kFixedTabCount); }
+// Main tabs (gfx/hub_rail.hpp: Files, Music, Downloads, Settings, then the user's web shortcuts). `s` is a
+// tab's place from the top; its hover id is mainTabHoverId(s).
+constexpr int kMaxShortcuts = hub_rail::kMaxShortcuts;
+constexpr int kMaxMainTabs = hub_rail::kMaxTabs;
+inline hub_rail::Rail gRail;
+inline int mainTabCount() { return gRail.tabs(); }
+inline int fixedTabCount() { return gRail.fixedTabs(); }
+inline float mainTabY(int s) { return gRail.y(s); }
+inline float mainTabHalfH() { return gRail.halfH(); }
+inline float railDividerY() { return gRail.dividerY(); }
+inline float subY(float resting) { return gRail.subY(resting); }
+inline float subHalfH(float resting) { return gRail.subHalfH(resting); }
+constexpr int kShortcutHoverBase = hub_rail::kShortcutIdBase;
+constexpr int kShortcutIncogHoverBase = hub_rail::kShortcutIncogIdBase;
+inline int mainTabHoverId(int s) { return gRail.idAt(s); }
+// The hub's pages: 0 = Files, 1 = Downloads, 2 = Settings, 3 = Music.
+constexpr int kMusicPage = 3;
+inline int pageTabId(int page) { return page == kMusicPage ? hub_rail::kMusicId : page; }
 // Display, UI, Files & Web, Playback & Tracks, Controls, Plugins, Vault (when unlocked).
 constexpr float kSettingsSubY[7] = {-0.01f, -0.076f, -0.142f, -0.208f, -0.274f, -0.340f, -0.406f};
 // Rail hover id of a sub-navigation entry (the 7th entry in Files/Settings has its own: 9 is Lock Vault).
 inline int subHoverId(int page, int sub) {
     if (page == 2) return sub >= 6 ? VulkanRenderer::kSettingsRail7HoverId : 3 + sub;
+    if (page == kMusicPage) return 3 + sub;
     return sub < 6 ? 3 + sub : VulkanRenderer::kSettingsRail7HoverId + sub - 6;
 }
 constexpr float kDownloadsSubY[3] = {-0.05f, -0.14f, -0.23f};
@@ -548,8 +538,10 @@ constexpr float kHitPad = 0.004f;  // laser targets are slightly larger than dra
 
 inline UiRect mainTab(int s) { return {kRailCx, mainTabY(s), kRailItemHalfW, mainTabHalfH()}; }
 inline UiRect mainTabIncogBtn(int s) { return {-0.574f, mainTabY(s), 0.044f, mainTabHalfH() * 0.74f}; }
-// page: 0 = Files, 1 = Downloads, 2 = Settings
 inline UiRect subTab(int page, int sub) {
+    if (page == kMusicPage) {
+        return {kRailCx, subY(hub_rail::musicSubResting(sub)), kRailItemHalfW, subHalfH(hub_rail::kMusicSubHalfH)};
+    }
     if (page == 2) return {kRailCx, subY(kSettingsSubY[sub]), kRailItemHalfW, subHalfH(0.030f)};
     if (page == 1) return {kRailCx, subY(kDownloadsSubY[sub]), kRailItemHalfW, subHalfH(0.032f)};
     return {kRailCx, subY(kFilesSubY[sub]), kRailItemHalfW, subHalfH(0.025f)};
@@ -3741,7 +3733,24 @@ void VulkanRenderer::setRailShortcuts(const std::vector<RailShortcut>& shortcuts
     if (railShortcuts_.size() > static_cast<std::size_t>(hub::kMaxShortcuts)) {
         railShortcuts_.resize(hub::kMaxShortcuts);
     }
-    hub::gShortcutCount = static_cast<int>(railShortcuts_.size());
+    hub::gRail.shortcuts = static_cast<int>(railShortcuts_.size());
+}
+
+void VulkanRenderer::setMusicTab(bool shown) { hub::gRail.music = shown; }
+
+void VulkanRenderer::setMusicLibrary(musiclib::Frame frame) {
+    musicLibVisible_ = frame.visible;
+    if (!frame.visible) return;  // (the closing animation still draws the last page)
+    musicLib_ = std::move(frame);
+}
+
+void VulkanRenderer::updateLibraryCover(int slot, const std::string& key, const uint8_t* rgba, int size) {
+    if (slot < 0 || slot >= kCardThumbSlots) return;
+    uploadThumbTexture(cardThumbs_[slot], key, rgba, size, size, 1, /*mips=*/true);
+}
+
+bool VulkanRenderer::libraryCoverShown(int slot, const std::string& key) const {
+    return slot >= 0 && slot < kCardThumbSlots && cardThumbs_[slot].ready && cardThumbs_[slot].path == key;
 }
 
 std::string VulkanRenderer::keyboardKeyText(int index, bool shift, bool symbols) {
@@ -3912,22 +3921,25 @@ float VulkanRenderer::listLineY(int r, int layoutN) const {
 // Downloads focus, and where a button press lands (for the click ring).
 
 namespace {
-// A rail item's rectangle by its hover id (page: 0 Files, 1 Downloads, 2 Settings).
+// A rail item's rectangle by its hover id (page: 0 Files, 1 Downloads, 2 Settings, 3 Music).
 bool railItemRect(int page, int id, UiRect& r) {
-    if (id >= 0 && id < hub::kFixedTabCount) {
-        r = hub::mainTab(id);
+    if ((id >= 0 && id <= hub_rail::kSettingsId) || id == hub_rail::kMusicId) {
+        const int pos = hub::gRail.posOf(id);
+        if (pos < 0) return false;
+        r = hub::mainTab(pos);
     } else if (id == VulkanRenderer::kSettingsRail7HoverId) {
         if (page != 0 && page != 2) return false;  // 7th entry (Vault) in Files/Settings has its own id: 9 is Lock Vault
         r = hub::subTab(page, 6);
     } else if (id == VulkanRenderer::kSettingsRail7HoverId + 1) {
         if (page != 0) return false;
         r = hub::subTab(page, 7);
-    } else if (id >= hub::kShortcutIncogHoverBase && id - hub::kShortcutIncogHoverBase < hub::gShortcutCount) {
-        r = hub::mainTabIncogBtn(hub::kFixedTabCount + id - hub::kShortcutIncogHoverBase);
-    } else if (id >= hub::kShortcutHoverBase && id - hub::kShortcutHoverBase < hub::gShortcutCount) {
-        r = hub::mainTab(hub::kFixedTabCount + id - hub::kShortcutHoverBase);
+    } else if (id >= hub::kShortcutIncogHoverBase && id - hub::kShortcutIncogHoverBase < hub::gRail.shortcuts) {
+        r = hub::mainTabIncogBtn(hub::fixedTabCount() + id - hub::kShortcutIncogHoverBase);
+    } else if (id >= hub::kShortcutHoverBase && id - hub::kShortcutHoverBase < hub::gRail.shortcuts) {
+        r = hub::mainTab(hub::fixedTabCount() + id - hub::kShortcutHoverBase);
     } else if (id >= 3 && id <= 8) {
         if (page == 1 && id - 3 >= 3) return false;  // Downloads has three filters
+        if (page == hub::kMusicPage && id - 3 >= musiclib::kSectionCount) return false;
         r = hub::subTab(page, id - 3);
     } else if (id == 9) {
         r = hub::lockVaultButton(page);
@@ -3942,6 +3954,7 @@ int VulkanRenderer::railSubCount() const {
     // (The same counts the rail draws and the laser tests.) Files: Home, Videos, Music, Network,
     // Downloads, Bookmarks, and Vault. Settings: Display, UI, Files & Web, Playback & Tracks, Controls,
     // Plugins, and Vault.
+    if (musicLibVisible_) return musiclib::kSectionCount;
     if (downloadsVisible_) return 3;
     if (settingsVisible_) return vaultUnlocked_ ? 7 : 6;
     return vaultUnlocked_ ? 8 : 7;
@@ -3954,11 +3967,27 @@ int VulkanRenderer::railActiveSub() const {
         return (settingsRailPos_ >= 0 && settingsRailPos_ < railSubCount()) ? settingsRailPos_ : -1;
     }
     if (downloadsVisible_) return downloadsFilter_;
+    if (musicLibVisible_) return musicLib_.sectionPos;
     return (browserQuickFilter_ >= 0 && browserQuickFilter_ < railSubCount()) ? browserQuickFilter_ : -1;
 }
 
 int VulkanRenderer::headerButtonAbove(const std::vector<int>& ids) const {
     if (ids.empty()) return -1;
+    if (musicLibVisible_) {
+        float x = 0.0f, bestX = 1e9f;
+        for (const musiclib::Element& e : musicLib_.elements) {
+            if (e.focused) x = e.r.cx;
+        }
+        int nearest = ids.front();
+        for (int id : ids) {
+            const float d = std::fabs(musicLib_.rectOf(id).cx - x);
+            if (d < bestX) {
+                bestX = d;
+                nearest = id;
+            }
+        }
+        return nearest;
+    }
     const int slot = std::clamp(browserSelected_ - browserFirst_, 0, std::max(0, hub::cardsPerPage(browserViewMode_) - 1));
     const float cx = hub::browserCard(browserViewMode_, slot).cx;
     int best = ids.front();
@@ -3994,7 +4023,7 @@ void VulkanRenderer::setDownloadsFocus(int job) {
 
 bool VulkanRenderer::laserOnPanelTarget() const {
     if (!pointerActive_ || !pointerOnPanel_) return false;
-    return browserHovered_ >= 0 || browserSidebarHovered_ >= 0 || browserPageBtnHovered_ >= 0 ||
+    return browserHovered_ >= 0 || musicLibHovered_ >= 0 || browserSidebarHovered_ >= 0 || browserPageBtnHovered_ >= 0 ||
            browserCrumbHovered_ >= 0 || settingsCrumbHovered_ >= 0 || hubCloseHovered_ ||
            settingsPagerHovered_ >= 0 || settingsHeaderHovered_ || settingsHovered_ >= 0 ||
            colorPickerZone_ >= 0 || downloadsHovered_ >= 0 || downloadsBtnHovered_ >= 0 ||
@@ -4056,19 +4085,29 @@ bool VulkanRenderer::focusedElementCentre(float& x, float& y) const {
         }
         return false;
     }
-    const int page = settingsVisible_ ? 2 : (downloadsVisible_ ? 1 : 0);
-    if (!(browserVisible_ || settingsVisible_ || downloadsVisible_)) return false;
+    const int page = hubPage();
+    if (!hubPanelVisible()) return false;
     if (hubNavZone_ == kNavRail) {
         UiRect r;
         return railItemRect(page, hubNavId_, r) && at(r);
     }
+    if (page == hub::kMusicPage && hubNavZone_ == kNavHeader) {
+        if (!musicLib_.find(hubNavId_)) return false;
+        return at(toUi(musicLib_.rectOf(hubNavId_)));
+    }
     if (page == 0 && hubNavZone_ == kNavHeader) return at(hub::headerButton(hubNavId_, browserPick_.active));
-    if (page == 0 && hubNavZone_ == kNavCrumb) {
+    if ((page == 0 || page == hub::kMusicPage) && hubNavZone_ == kNavCrumb) {
         for (const CrumbHit& c : browserCrumbHits_) {
             if (c.index != hubNavId_) continue;
             x = 0.5f * (c.x0 + c.x1);
             y = hub::kBrowserPathY;
             return true;
+        }
+        return false;
+    }
+    if (page == hub::kMusicPage) {
+        for (const musiclib::Element& e : musicLib_.elements) {
+            if (e.focused) return at(toUi(e.r));
         }
         return false;
     }
@@ -4186,6 +4225,7 @@ void VulkanRenderer::updatePointer() {
     pointerOnDock_ = false;
     pointerHand_ = -1;
     browserHovered_ = -1;
+    musicLibHovered_ = -1;
     browserSidebarHovered_ = -1;
     browserPageBtnHovered_ = -1;
     browserScrollHovered_ = false;
@@ -4219,7 +4259,7 @@ void VulkanRenderer::updatePointer() {
 
     const bool actionMenuOpen = actionMenu_.visible;
     const bool kbOpen = keyboardModal_.visible;
-    const bool hubOpen = (browserVisible_ || settingsVisible_ || downloadsVisible_) && !actionMenuOpen && !kbOpen;
+    const bool hubOpen = hubPanelVisible() && !actionMenuOpen && !kbOpen;
     const bool controlBar = controlBarVisible_ && !hubOpen && !actionMenuOpen && !kbOpen;
     bool anyWeb = false;
     for (int i = 0; i < kMaxVideoSlots; ++i) anyWeb = anyWeb || (webSlots_[i] && !pictureSlots_[i]);
@@ -4505,9 +4545,9 @@ void VulkanRenderer::updatePointer() {
         // 2. Unified Spatial Hub
         if (hubOpen && inPanel) {
             hitHere(world.x, world.y, world.z);
-            const int page = settingsVisible_ ? 2 : (downloadsVisible_ ? 1 : 0);
+            const int page = hubPage();
             if (settingsVisible_) colorPickerHitTest(hx, hyy);  // (anywhere on the panel: a drag may slide onto the rail)
-            if (browserVisible_) {  // along the file list's scrollbar (anywhere on the panel: a drag goes on)
+            if (browserVisible_ || musicLibVisible_) {  // along the file list's scrollbar (anywhere on the panel: a drag goes on)
                 browserScrollFrac_ = (hub::kBrowserScrollCy + hub::kBrowserScrollHalfH - hyy) / (2.0f * hub::kBrowserScrollHalfH);
                 browserScrollFracValid_ = true;
             }
@@ -4515,22 +4555,21 @@ void VulkanRenderer::updatePointer() {
             // Left navigation rail
             if (hx <= kRailRight) {
                 for (int s = 0; s < hub::mainTabCount(); ++s) {
-                    if (s >= hub::kFixedTabCount) {
-                        const int sc = s - hub::kFixedTabCount;
+                    if (s >= hub::fixedTabCount()) {
+                        const int sc = s - hub::fixedTabCount();
                         if (sc < static_cast<int>(railShortcuts_.size()) && !railShortcuts_[sc].kiosk &&
                             hub::mainTabIncogBtn(s).contains(hx, hyy, 0.002f)) {
                             browserSidebarHovered_ = hub::kShortcutIncogHoverBase + sc;
                             break;
                         }
                     }
-                    if (hub::mainTab(s).contains(hx, hyy, hub::kHitPad)) {
+                    if (hub::mainTab(s).contains(hx, hyy, hub::gRail.hitPad(hub::kHitPad))) {
                         browserSidebarHovered_ = hub::mainTabHoverId(s);
                         break;
                     }
                 }
                 if (browserSidebarHovered_ < 0) {
-                    const int numSub = (page == 1) ? 3 : (page == 2 ? (vaultUnlocked_ ? 7 : 6)
-                                                                     : (vaultUnlocked_ ? 8 : 7));
+                    const int numSub = railSubCount();
                     for (int sub = 0; sub < numSub; ++sub) {
                         if (hub::subTab(page, sub).contains(hx, hyy, hub::kHitPad)) {
                             browserSidebarHovered_ = hub::subHoverId(page, sub);
@@ -4547,6 +4586,23 @@ void VulkanRenderer::updatePointer() {
 
             if (hub::closeButton().contains(hx, hyy, hub::kHitPad)) {
                 hubCloseHovered_ = true;
+                break;
+            }
+            if (musicLibVisible_) {
+                if (musicLib_.total > musicLib_.perPage && hub::browserScrollHit().contains(hx, hyy)) {
+                    browserScrollHovered_ = true;
+                    break;
+                }
+                if (std::fabs(hyy - hub::kBrowserPathY) <= 0.020f + hub::kHitPad) {
+                    for (const CrumbHit& c : browserCrumbHits_) {
+                        if (hx >= c.x0 - 0.006f && hx <= c.x1 + 0.006f) browserCrumbHovered_ = c.index;
+                    }
+                    if (browserCrumbHovered_ >= 0) break;
+                }
+                // (The header row's buttons are reported like the Files header's: one zone for the buttons.)
+                const int hit = musicLib_.hitAt(hx, hyy);
+                if (musicLib_.inHeader(hit)) browserPageBtnHovered_ = hit;
+                else musicLibHovered_ = hit;
                 break;
             }
             if (browserVisible_) {
@@ -5505,7 +5561,7 @@ void VulkanRenderer::renderLayersBefore(XrContext& xr, const XrView* views, uint
     if (closeAnim_ > 0.0f) applyPanelFlags(ghostFlags_);
     // What is on the panel plane this frame: the hub (and anything over it)
     // or, during playback, the transport dock. Nothing -> no layer.
-    const bool hubOpen = browserVisible_ || settingsVisible_ || downloadsVisible_;
+    const bool hubOpen = hubPanelVisible();
     const bool overlayOpen = actionMenu_.visible || keyboardModal_.visible;
     const bool dock = controlBarVisible_ && !hubOpen;
     if (!hubOpen && !overlayOpen && !dock) {
@@ -5684,7 +5740,7 @@ void VulkanRenderer::updateMusicPanelState() {
                    : std::chrono::duration<float>(now - musicPanelAnimT_).count();
     musicPanelAnimT_ = now;
     if (dt <= 0.0f || dt > 0.1f) dt = 0.016f;
-    const bool hubOpen = browserVisible_ || settingsVisible_ || downloadsVisible_;
+    const bool hubOpen = hubPanelVisible();
     const bool overlay = actionMenu_.visible || keyboardModal_.visible;
     const bool dockShown = controlBarVisible_ && !hubOpen && !overlay;
     const MusicPanel& p = musicPanel_;
@@ -6111,7 +6167,7 @@ void VulkanRenderer::renderStatsLayer(XrContext& xr) {
 
 // The hub and the dialogs keep covering the text, as before (over them it would run right across the lists).
 bool VulkanRenderer::hubOrDialogUp() const {
-    return browserVisible_ || settingsVisible_ || downloadsVisible_ || actionMenu_.visible || keyboardModal_.visible ||
+    return hubPanelVisible() || actionMenu_.visible || keyboardModal_.visible ||
            (closingHub_ && closeAnim_ > 0.0f);
 }
 
@@ -6180,6 +6236,7 @@ void VulkanRenderer::submitStatsLayer(std::vector<CompositionLayer>& out) {
 VulkanRenderer::PanelFlags VulkanRenderer::currentPanelFlags() const {
     PanelFlags f;
     f.browser = browserVisible_;
+    f.music = musicLibVisible_;
     f.settings = settingsVisible_;
     f.downloads = downloadsVisible_;
     f.actionMenu = actionMenu_.visible;
@@ -6190,6 +6247,7 @@ VulkanRenderer::PanelFlags VulkanRenderer::currentPanelFlags() const {
 
 void VulkanRenderer::applyPanelFlags(const PanelFlags& f) {
     browserVisible_ = f.browser;
+    musicLibVisible_ = f.music;
     settingsVisible_ = f.settings;
     downloadsVisible_ = f.downloads;
     actionMenu_.visible = f.actionMenu;
@@ -7944,7 +8002,7 @@ void VulkanRenderer::updateSphereSubtitle(const XrView* views, uint32_t viewCoun
     if (!picOn && !textOn) return;
     if (!videoSlots_[0].hasVideo) return;
     // The hub, a dialog, a menu or the keyboard stands where the subtitle would be.
-    if (browserVisible_ || settingsVisible_ || downloadsVisible_ || actionMenu_.visible || keyboardModal_.visible) return;
+    if (hubPanelVisible() || actionMenu_.visible || keyboardModal_.visible) return;
 
     constexpr float kDeg = 0.0174533f;
     constexpr float kDist = 2.0f;                 // metres from the head
@@ -8868,7 +8926,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
         return res.empty() ? path : res;
     };
 
-    const bool hubOpen = browserVisible_ || settingsVisible_ || downloadsVisible_;
+    const bool hubOpen = hubPanelVisible();
 
     // Motion tick: eased states move toward their targets once per frame.
     // Open states only ease in (closing is immediate, since the panels stop
@@ -12607,23 +12665,27 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                       UiShape::RoundedBox, kGlassDivider, 1.0f);
 
         // Top header horizontal separator in content area
-        drawUiElement(vpPanel, kContentCx, browserVisible_ ? hub::kBrowserDividerY : 0.39f, 0.66f, 0.0012f,
+        drawUiElement(vpPanel, kContentCx, (browserVisible_ || musicLibVisible_) ? hub::kBrowserDividerY : 0.39f, 0.66f, 0.0012f,
                       UiShape::RoundedBox, kGlassDivider, 1.0f);
 
         // Brand emblem in top-left of rail
         drawUiElement(vpPanel, -0.835f, 0.455f, 0.024f, 0.024f, UiShape::Headset, accentTextCol);
 
-        // Active primary section: 0=Files, 1=Downloads, 2=Settings
-        const int activeMainTab = settingsVisible_ ? 2 : (downloadsVisible_ ? 1 : 0);
+        // Active primary section: 0=Files, 1=Downloads, 2=Settings, 3=Music
+        const int activeMainTab = hubPage();
+        const int activeTabId = hub::pageTabId(activeMainTab);
         const int mainTabCount = hub::mainTabCount();
         float mainTabY[hub::kMaxMainTabs];
-        UiShape mainIcons[hub::kMaxMainTabs] = {UiShape::Files, UiShape::Download, UiShape::Settings};
-        for (int s = 0; s < hub::kMaxMainTabs; ++s) {
+        UiShape mainIcons[hub::kMaxMainTabs] = {};
+        for (int s = 0; s < mainTabCount; ++s) {
             mainTabY[s] = hub::mainTabY(s);
-            if (s >= hub::kFixedTabCount) {
-                const int sc = s - hub::kFixedTabCount;
-                mainIcons[s] = railShortcuts_[sc].kiosk ? UiShape::Play : UiShape::Globe;
-            }
+            const int id = hub::mainTabHoverId(s);
+            mainIcons[s] = id == hub_rail::kFilesId       ? UiShape::Files
+                           : id == hub_rail::kMusicId     ? UiShape::Note
+                           : id == hub_rail::kDownloadsId ? UiShape::Download
+                           : id == hub_rail::kSettingsId  ? UiShape::Settings
+                           : railShortcuts_[static_cast<std::size_t>(s - hub::fixedTabCount())].kiosk ? UiShape::Play
+                                                                                                      : UiShape::Globe;
         }
 
         // The open tab is "selected": accent tint and a softer accent rim (tok::look).
@@ -12634,7 +12696,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
         const float* tabHovBord = kGlassRim;
 
         for (int s = 0; s < mainTabCount; ++s) {
-            const bool act = (s == activeMainTab);
+            const bool act = hub::mainTabHoverId(s) == activeTabId;
             const bool hov = (browserSidebarHovered_ == hub::mainTabHoverId(s));
             const float tabHh = hub::mainTabHalfH();
             const float ha = (s < 16) ? railHoverAnim_[s] : (hov ? 1.0f : 0.0f);
@@ -12655,12 +12717,12 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                           act ? accentTextCol : themeTextCol);
 
             // Red notification badge on Downloads tab when downloads are active
-            if (s == 1 && activeDownloadCount_ > 0) {
+            if (hub::mainTabHoverId(s) == hub_rail::kDownloadsId && activeDownloadCount_ > 0) {
                 drawUiElement(vpPanel, -0.555f, mainTabY[s], 0.018f, 0.018f,
                               UiShape::RoundedBox, tok::kBadgeRed.data(), 1.0f);
             }
-            if (s >= hub::kFixedTabCount) {
-                const int sc = s - hub::kFixedTabCount;
+            if (s >= hub::fixedTabCount()) {
+                const int sc = s - hub::fixedTabCount();
                 if (sc < static_cast<int>(railShortcuts_.size()) && !railShortcuts_[sc].kiosk) {
                     const UiRect ib = hub::mainTabIncogBtn(s);
                     tok::State st;
@@ -12677,13 +12739,14 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
         const float* setSubY = hub::kSettingsSubY;
         const float* fileSubY = hub::kFilesSubY;
         const bool isSet = (activeMainTab == 2);
-        const bool isDl = (activeMainTab == 1);
-        const int subCount = isDl ? 3 : (isSet ? (vaultUnlocked_ ? 7 : 6) : (vaultUnlocked_ ? 8 : 7));
+        const int subCount = railSubCount();
         int activeSubTab = browserQuickFilter_;
         if (activeMainTab == 1) {
             activeSubTab = downloadsFilter_;
         } else if (activeMainTab == 2) {
             activeSubTab = settingsRailPos_;  // (the settings menu knows which entry a sub-page belongs to)
+        } else if (activeMainTab == hub::kMusicPage) {
+            activeSubTab = musicLib_.sectionPos;
         }
         const float* slateIconCol = textSecondaryCol;
         for (int sub = 0; sub < subCount; ++sub) {
@@ -12708,6 +12771,12 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                                            UiShape::List, UiShape::Globe, UiShape::Download, UiShape::Star,
                                            UiShape::Lock};
                 drawUiElement(vpPanel, -0.825f, sy, tok::kIconM, tok::kIconM, qIcons[sub],
+                              subAct ? accentTextCol : slateIconCol);
+            } else if (activeMainTab == hub::kMusicPage) {
+                // Playlists, Recent, Albums, Artists, Folders.
+                const UiShape icons[5] = {UiShape::List, UiShape::Clock, UiShape::Disc, UiShape::Person, UiShape::Files};
+                drawUiElement(vpPanel, -0.825f, sy, tok::kIconM, tok::kIconM,
+                              icons[static_cast<int>(musiclib::kSections[static_cast<std::size_t>(sub)])],
                               subAct ? accentTextCol : slateIconCol);
             }
         }
@@ -12767,19 +12836,23 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
             // Compressed pitch (more than 5 tabs): slightly smaller labels.
             const float tabSc = (mainTabCount > 5) ? scSub : scStd;
             for (int s = 0; s < mainTabCount; ++s) {
-                const bool hasIncogBtn = s >= hub::kFixedTabCount &&
-                                         (s - hub::kFixedTabCount) < static_cast<int>(railShortcuts_.size()) &&
-                                         !railShortcuts_[s - hub::kFixedTabCount].kiosk;
-                const char* label = s == 0 ? "Files" : s == 1 ? "Downloads" : s == 2 ? "Settings"
-                                    : railShortcuts_[s - hub::kFixedTabCount].name.c_str();
+                const int id = hub::mainTabHoverId(s);
+                const bool hasIncogBtn = s >= hub::fixedTabCount() &&
+                                         (s - hub::fixedTabCount()) < static_cast<int>(railShortcuts_.size()) &&
+                                         !railShortcuts_[s - hub::fixedTabCount()].kiosk;
+                const char* label = id == hub_rail::kFilesId       ? "Files"
+                                    : id == hub_rail::kMusicId     ? "Music"
+                                    : id == hub_rail::kDownloadsId ? "Downloads"
+                                    : id == hub_rail::kSettingsId  ? "Settings"
+                                                                   : railShortcuts_[s - hub::fixedTabCount()].name.c_str();
                 drawFit(-0.790f, mainTabY[s], hasIncogBtn ? 0.17f : 0.23f, tabSc,
-                        (s == activeMainTab) ? themeTextCol : slateCol, label);
-                if (s == 1 && activeDownloadCount_ > 0) {
+                        (id == activeTabId) ? themeTextCol : slateCol, label);
+                if (id == hub_rail::kDownloadsId && activeDownloadCount_ > 0) {
                     drawFitCentered(-0.555f, mainTabY[s], 0.035f, scBadge, themeTextCol,
                                     std::to_string(activeDownloadCount_));
                 }
                 if (hasIncogBtn) {
-                    const int sc = s - hub::kFixedTabCount;
+                    const int sc = s - hub::fixedTabCount();
                     const UiRect ib = hub::mainTabIncogBtn(s);
                     const bool ibHov = (browserSidebarHovered_ == hub::kShortcutIncogHoverBase + sc);
                     // (Caption, the smallest step: the pill is sized for it.)
@@ -12857,7 +12930,433 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
             }
         };
 
+        // The focused part of the path (buttons), last frame's layout.
+        auto drawCrumbFocus = [&]() {
+            if (!navFocusShown || hubNavZone_ != kNavCrumb) return;
+            for (const CrumbHit& c : browserCrumbHits_) {
+                if (c.index != hubNavId_) continue;
+                drawNavFocus({0.5f * (c.x0 + c.x1), hub::kBrowserPathY, 0.5f * (c.x1 - c.x0) + 0.012f, hub::kBrowserBtnHH});
+            }
+        };
+        // Footer key caps ("A" Play, "B" Up, ...), right-aligned on the bottom row (Files, Music): the pills in
+        // the shape pass, the words in the text pass. left: where the row's left part (status / name) must end.
+        const float hintKeySc = scDetail;
+        const float hintActSc = scSub;
+        struct HintSlot {
+            float keyX, keyW, actX;
+        };
+        struct Hints {
+            std::vector<HintSlot> slots;
+            float left = 0.855f;
+        };
+        auto layoutHints = [&]() {
+            Hints h;
+            h.slots.resize(browserHints_.size());
+            float x = 0.855f;
+            for (std::size_t k = browserHints_.size(); k-- > 0;) {
+                const float actW = measureString(hintActSc, browserHints_[k].action);
+                const float keyW = std::max(0.032f, measureString(hintKeySc, browserHints_[k].key) + 0.020f);
+                x -= actW;
+                h.slots[k].actX = x;
+                x -= 0.010f + keyW;
+                h.slots[k].keyX = x;
+                h.slots[k].keyW = keyW;
+                x -= 0.030f;
+                h.left = x;
+            }
+            // A notice too long for the row's left part takes the whole row (the hints step aside).
+            if (!browserNotice_.empty() && measureString(scDetail, browserNotice_) > h.left + 0.43f) h = Hints{};
+            return h;
+        };
+        auto drawHintPills = [&](const Hints& h) {
+            for (const HintSlot& hs : h.slots) {
+                drawBox(vpPanel, hs.keyX + hs.keyW * 0.5f, -0.490f, hs.keyW * 0.5f, 0.016f, glassControlT.data(), tok::kRadiusPill,
+                        tok::kBorderRest, kGlassRim);
+            }
+        };
+        auto drawHintText = [&](const Hints& h) {
+            for (std::size_t k = 0; k < h.slots.size(); ++k) {
+                const HintSlot& hs = h.slots[k];
+                withHeadingFont([&] {
+                    drawFitCentered(hs.keyX + hs.keyW * 0.5f, -0.490f, hs.keyW, hintKeySc, themeTextCol, browserHints_[k].key);
+                });
+                drawFit(hs.actX, -0.490f, 0.40f, hintActSc, slateCol, browserHints_[k].action);
+            }
+        };
+
         // ---------------------------------------------------------------------
+        // Page D: MUSIC (the library; layout and texts: app/music_library_view)
+        // ---------------------------------------------------------------------
+        if (musicLibVisible_) {
+            using LE = musiclib::Element;
+            const musiclib::Frame& mf = musicLib_;
+            const int hov = musicLibHovered_ >= 0 ? musicLibHovered_ : browserPageBtnHovered_;
+            auto onElement = [&](const LE& e) { return hov >= 0 && (hov == e.hit || hov == e.actionHit); };
+            auto isCard = [](const LE& e) { return e.kind == LE::Kind::Card; };
+            // Song rows: the number's column, and the add-to-queue column at the right end (all rows keep it free
+            // while music is open, so nothing moves with the focus).
+            const float numberW = std::max(0.040f, 1.9f * tok::kTextCaption * uiTextScale_);
+            const bool musicLibQueueColumn = std::any_of(mf.elements.begin(), mf.elements.end(), [](const LE& e) {
+                return e.kind == LE::Kind::SongRow && e.actionHit >= 0;
+            });
+
+            // The focused card grows a little (as in Files), eased; one step per frame, not per eye.
+            static auto sLastAnimT = std::chrono::steady_clock::now();
+            const auto animNow = std::chrono::steady_clock::now();
+            float dt = std::chrono::duration<float>(animNow - sLastAnimT).count();
+            if (dt <= 0.0f || dt > 0.1f) dt = 0.016f;
+            sLastAnimT = animNow;
+            for (const LE& e : mf.elements) {
+                if (!isCard(e) || e.coverSlot < 0 || e.coverSlot >= 12) continue;
+                float& a = cardHoverAnim_[e.coverSlot];
+                a += ((e.focused ? 1.0f : 0.0f) - a) * std::clamp(14.0f * dt, 0.0f, 1.0f);
+            }
+            auto elementVp = [&](const LE& e) -> Mat4 {
+                const float a = isCard(e) && e.coverSlot >= 0 && e.coverSlot < 12 ? cardHoverAnim_[e.coverSlot] : 0.0f;
+                if (a < 0.002f) return vpPanel;
+                const float k = 1.0f + 0.025f * a;
+                return multiply(vpPanel, multiply(translation(Vec3{e.r.cx, e.r.cy, 0.0f}),
+                                                  multiply(scaling(Vec3{k, k, 1.0f}), translation(Vec3{-e.r.cx, -e.r.cy, 0.0f}))));
+            };
+            auto iconOf = [](LE::Icon i) {
+                switch (i) {
+                    case LE::Icon::Shuffle: return UiShape::Shuffle;
+                    case LE::Icon::QueueAdd: return UiShape::QueueAdd;
+                    case LE::Icon::More: return UiShape::More;
+                    default: return UiShape::Play;
+                }
+            };
+            // A button's icon and label, centred together: where they go (the label one step smaller, then
+            // cut, when it does not fit).
+            struct ButtonText {
+                float sc = 1.0f, iconX = 0.0f, textX = 0.0f, textW = 0.0f;
+            };
+            auto buttonText = [&](const LE& e) {
+                ButtonText b;
+                const float icon = e.icon != LE::Icon::None ? 2.0f * tok::kIconS + 0.012f : 0.0f;
+                const float room = 2.0f * e.r.hw - 0.032f - icon;
+                b.sc = fitStep(scSub, room, e.title);
+                b.textW = std::min(room, measureString(b.sc, e.title));
+                const float left = e.r.cx - 0.5f * (icon + b.textW);
+                b.iconX = left + tok::kIconS;
+                b.textX = left + icon;
+                return b;
+            };
+            const float dimText[4] = {slateCol[0], slateCol[1], slateCol[2], 0.55f};
+
+            // ---- Shapes ----
+            if (mf.divider) {
+                drawUiElement(vpPanel, musiclib::kDividerX, 0.5f * (musiclib::kTop + musiclib::kBottom), 0.0008f,
+                              0.5f * (musiclib::kTop - musiclib::kBottom), UiShape::RoundedBox, kGlassDivider, 1.0f);
+            }
+            {
+                // The sort choices share one outline, as in Files.
+                float l = 1e9f, rr = -1e9f;
+                for (const LE& e : mf.elements) {
+                    if (e.kind != LE::Kind::SortSegment) continue;
+                    l = std::min(l, e.r.left());
+                    rr = std::max(rr, e.r.right());
+                }
+                if (l < rr) drawControl(vpPanel, {0.5f * (l + rr), musiclib::kHeaderY, 0.5f * (rr - l), tok::kCtlS}, tok::State{});
+            }
+            tok::Rgba primaryLabel = tok::kLabelDark;
+            bool rowAbove = false;  // a song row right above: a thin line between the two
+            for (const LE& e : mf.elements) {
+                const Mat4 vpE = elementVp(e);
+                const UiRect r = toUi(e.r), pic = toUi(e.picture);
+                tok::State st;
+                st.hover = onElement(e);
+                st.focus = e.focused;
+                const bool songRow = e.kind == LE::Kind::SongRow;
+                switch (e.kind) {
+                    case LE::Kind::Card:
+                        drawControl(vpE, r, st, tok::kRadiusM, glassCardT.data());
+                        break;
+                    case LE::Kind::ArtistRow:
+                        drawControl(vpE, r, st, tok::kRadiusM, glassCardT.data());
+                        break;
+                    case LE::Kind::SongRow: {
+                        if (rowAbove) {
+                            drawUiElement(vpPanel, r.cx, r.cy + r.hh, r.hw - 0.010f, 0.0006f, UiShape::RoundedBox, kGlassDivider, 1.0f);
+                        }
+                        const UiRect box{r.cx, r.cy, r.hw, r.hh - 0.002f};
+                        if (e.playing) {
+                            const auto tint = tok::accentTint(themeAccentCol, st.hover);
+                            drawBox(vpPanel, box.cx, box.cy, box.hw, box.hh, tint.data(), tok::kRadiusM);
+                            drawUiElement(vpPanel, box.cx - box.hw + 0.003f, box.cy, 0.003f, box.hh - 0.012f, UiShape::RoundedBox,
+                                          themeAccentCol, 1.0f);
+                        }
+                        if (st.focus || (st.hover && !e.playing)) {
+                            drawControl(vpPanel, box, st, tok::kRadiusM, e.playing ? nullptr : kGlassVeil);
+                        }
+                        break;
+                    }
+                    case LE::Kind::SortSegment:
+                        st.selected = e.selected;
+                        if (st.selected || st.hover) drawControl(vpPanel, {r.cx, r.cy, r.hw - 0.003f, r.hh - 0.004f}, st);
+                        break;
+                    case LE::Kind::Button:
+                    case LE::Kind::IconButton: {
+                        tok::Rgba label = {themeTextCol[0], themeTextCol[1], themeTextCol[2], themeTextCol[3]};
+                        if (e.primary) {
+                            label = drawPrimary(vpPanel, r, st.hover, st.focus, !e.dimmed);
+                            primaryLabel = label;
+                        } else {
+                            st.disabled = e.dimmed;
+                            drawControl(vpPanel, r, st);
+                            if (e.dimmed) label = {textDisabledCol[0], textDisabledCol[1], textDisabledCol[2], textDisabledCol[3]};
+                        }
+                        if (e.kind == LE::Kind::IconButton) {
+                            drawUiElement(vpPanel, r.cx, r.cy, tok::kIconM, tok::kIconM, iconOf(e.icon), label.data());
+                        } else if (e.icon != LE::Icon::None) {
+                            drawUiElement(vpPanel, buttonText(e).iconX, r.cy, tok::kIconS, tok::kIconS, iconOf(e.icon), label.data());
+                        }
+                        break;
+                    }
+                    case LE::Kind::Link:
+                        if (st.focus || st.hover) drawControl(vpPanel, r, st, tok::kRadiusM, kGlassVeil);
+                        break;
+                    case LE::Kind::EmptyIcon:
+                        drawUiElement(vpPanel, r.cx, r.cy, r.hw, r.hh, UiShape::Note, slateIconCol);
+                        break;
+                    default: break;
+                }
+                rowAbove = songRow;
+                // The picture's place: its cover once it is there, else a quiet note.
+                if (e.picture.hw > 0.0f) {
+                    const bool round = e.kind == LE::Kind::ArtistRow;
+                    const float radius = round ? pic.hw : (e.kind == LE::Kind::Cover ? tok::kRadiusM : tok::kRadiusS);
+                    const bool have = !e.coverKey.empty() && libraryCoverShown(e.coverSlot, e.coverKey) &&
+                                      cardThumbs_[e.coverSlot].set != VK_NULL_HANDLE && thumbPipeline_ != VK_NULL_HANDLE;
+                    if (!have) {
+                        drawBox(vpE, pic.cx, pic.cy, pic.hw, pic.hh, glassWellT.data(), radius, tok::kBorderRest, kGlassRimFaint);
+                        const float noteCol[4] = {accentTextCol[0], accentTextCol[1], accentTextCol[2], e.dimmed ? 0.25f : 0.55f};
+                        drawUiElement(vpE, pic.cx, pic.cy, 0.32f * pic.hw, 0.32f * pic.hh, round ? UiShape::Person : UiShape::Note,
+                                      noteCol);
+                    } else {
+                        bindPipe(thumbPipeline_);
+                        vkCmdBindDescriptorSets(commandBuffer_, VK_PIPELINE_BIND_POINT_GRAPHICS, textPipelineLayout_, 0, 1,
+                                                &cardThumbs_[e.coverSlot].set, 0, nullptr);
+                        TextPush push{};
+                        std::memcpy(push.mvp, vpE.m, sizeof(push.mvp));
+                        const float col[4] = {1.0f, 1.0f, 1.0f, e.dimmed ? 0.40f : 1.0f};
+                        std::memcpy(push.color, col, sizeof(push.color));
+                        push.rect[0] = pic.cx - pic.hw;
+                        push.rect[1] = pic.cy - pic.hh;
+                        push.rect[2] = 2.0f * pic.hw;
+                        push.rect[3] = 2.0f * pic.hh;
+                        push.uv[2] = push.uv[3] = 1.0f;
+                        push.bend[0] = bendR;
+                        push.bend[1] = static_cast<float>(kThumbBendSegments);
+                        push.bend[2] = 2.0f;  // rounded, no scrims (thumb.frag)
+                        push.bend[3] = radius;
+                        vkCmdPushConstants(commandBuffer_, textPipelineLayout_,
+                                           VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(TextPush), &push);
+                        vkCmdDraw(commandBuffer_, bendR > 0.0f ? 6 * kThumbBendSegments : 6, 1, 0, 0);
+                        bindPipe(uiPipeline_);
+                    }
+                }
+                if (e.offline && e.picture.hw > 0.0f) {
+                    const float hw = 0.5f * measureString(scDetail, "Offline") + 0.012f;
+                    const float hh = 0.5f * tok::kTextCaption * uiTextScale_ + 0.005f;
+                    const float rim[4] = {1.0f, 1.0f, 1.0f, 0.14f};
+                    drawBox(vpE, pic.cx - pic.hw + 0.010f + hw, pic.cy + pic.hh - 0.010f - hh, hw, hh, tok::kBadgeBg.data(),
+                            tok::kRadiusPill, tok::kBorderRest, rim);
+                }
+                // The round Play button on a cover, add to queue on a song: on the one in focus or under the laser.
+                if (e.actionHit >= 0 && (e.focused || st.hover)) {
+                    const UiRect a = toUi(e.action);
+                    const bool on = hov == e.actionHit;
+                    if (isCard(e)) {
+                        const tok::Rgba label = drawPrimary(vpE, a, on, false);
+                        drawUiElement(vpE, a.cx + 0.001f, a.cy, tok::kIconS, tok::kIconS, UiShape::Play, label.data());
+                    } else {
+                        tok::State as;
+                        as.hover = on;
+                        drawControl(vpPanel, a, as);
+                        drawUiElement(vpPanel, a.cx, a.cy, tok::kIconS, tok::kIconS, UiShape::QueueAdd,
+                                      on ? themeTextCol : slateIconCol);
+                    }
+                }
+                // The song that plays: three bars in place of its number, moving a few steps a second.
+                if (e.playing) {
+                    const double t = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+                    const double step = e.paused ? 0.0 : std::floor(t * 3.0);
+                    const float x = r.cx - r.hw + 0.012f + 0.5f * numberW, half = 0.013f;
+                    for (int b = 0; b < 3; ++b) {
+                        const float k = e.paused ? (b == 1 ? 0.55f : 0.35f)
+                                                 : 0.30f + 0.65f * static_cast<float>(0.5 + 0.5 * std::sin(step * 1.7 + b * 2.1));
+                        drawUiElement(vpPanel, x + (static_cast<float>(b) - 1.0f) * 0.009f, r.cy - half + k * half, 0.0026f, k * half,
+                                      UiShape::RoundedBox, accentTextCol, 1.0f);
+                    }
+                }
+            }
+            if (navFocusShown && hubNavZone_ == kNavHeader && mf.find(hubNavId_)) drawNavFocus(toUi(mf.rectOf(hubNavId_)));
+            drawCrumbFocus();
+            drawScrollbar(vpPanel, hub::kBrowserScrollCx, hub::kBrowserScrollCy, browserScrollHovered_ ? 0.006f : 0.0035f,
+                          hub::kBrowserScrollHalfH, mf.first, mf.perPage, mf.total);
+            const Hints hints = layoutHints();
+            drawHintPills(hints);
+            const float breadX = -0.460f, breadRight = 0.820f;
+            const float breadSc = scLarge;
+            const Crumbs crumbs = layoutCrumbs(mf.crumbs, breadX, breadRight - breadX, breadSc);
+            drawCrumbChevrons(crumbs, hub::kBrowserPathY);
+            const int shownStart = static_cast<int>(mf.crumbs.size()) - static_cast<int>(crumbs.parts.size());
+            if (viewIndex == 0 || layerPass) {
+                browserCrumbHits_.clear();
+                for (std::size_t i = 0; i + 1 < crumbs.parts.size(); ++i) {
+                    browserCrumbHits_.push_back({crumbs.partX[i], crumbs.partX[i] + measureString(breadSc, crumbs.parts[i]),
+                                                 shownStart + static_cast<int>(i)});
+                }
+            }
+
+            // ---- Text ----
+            bindPipe(textPipeline_);
+            vkCmdBindDescriptorSets(commandBuffer_, VK_PIPELINE_BIND_POINT_GRAPHICS, textPipelineLayout_, 0, 1, &textSet_, 0,
+                                    nullptr);
+            drawRailText();
+            drawFit(-0.855f, hub::railDividerY() - 0.015f, 0.34f, scDetail, slateCol, "LIBRARY");
+            for (int sub = 0; sub < musiclib::kSectionCount; ++sub) {
+                drawFit(-0.790f, hub::subTab(hub::kMusicPage, sub).cy, 0.28f, scSub, sub == mf.sectionPos ? themeTextCol : slateCol,
+                        musiclib::sectionName(musiclib::kSections[static_cast<std::size_t>(sub)]));
+            }
+            drawCrumbText(crumbs, hub::kBrowserPathY, breadSc, breadRight);
+            for (const CrumbHit& c : browserCrumbHits_) {
+                if (c.index != browserCrumbHovered_) continue;
+                const std::size_t vi = static_cast<std::size_t>(c.index - shownStart);
+                if (vi < crumbs.parts.size()) {
+                    drawFit(crumbs.partX[vi], hub::kBrowserPathY, breadRight - crumbs.partX[vi], breadSc, accentTextCol, crumbs.parts[vi]);
+                }
+            }
+            auto drawRight = [&](float right, float cy, float maxW, float sc, const float* col, const std::string& s) {
+                const std::string shown = truncateString(sc, maxW, s);
+                const float w = measureString(sc, shown);
+                drawFit(right - w, cy, w + 0.01f, sc, col, shown);
+                return w;
+            };
+            float headerRight = -0.460f;
+            for (const LE& e : mf.elements) {
+                const UiRect r = toUi(e.r);
+                const Mat4 vpE = elementVp(e);
+                curTextVp = &vpE;
+                switch (e.kind) {
+                    case LE::Kind::Card: {
+                        const float x = r.cx - r.hw + 0.010f, w = 2.0f * r.hw - 0.020f;
+                        const float capH = tok::kTextCaption * uiTextScale_, titleH = tok::kTextSecondary * uiTextScale_;
+                        const float textTop = r.cy + r.hh - 0.010f - musiclib::kCardCover;
+                        const float gap = std::max(0.0f, (textTop - (r.cy - r.hh) - titleH - 2.0f * capH) / 4.0f);
+                        const float* titleCol = e.dimmed ? dimText : themeTextCol;
+                        const float* lineCol = e.dimmed ? dimText : slateCol;
+                        // A long title takes a second line where it can be broken; the year line goes then.
+                        std::size_t cut = 0;
+                        if (measureString(scSub, e.title) > w) {
+                            for (std::size_t k = 1; k + 1 < e.title.size(); ++k) {
+                                if (e.title[k] != ' ') continue;
+                                if (measureString(scSub, e.title.substr(0, k)) > w) break;
+                                cut = k;
+                            }
+                        }
+                        if (cut > 0) {
+                            const float g2 = std::max(0.0f, (textTop - (r.cy - r.hh) - 2.0f * titleH - capH) / 4.0f);
+                            float y = textTop - g2 - 0.5f * titleH;
+                            drawFit(x, y, w, scSub, titleCol, e.title.substr(0, cut));
+                            y -= titleH + g2;
+                            drawFit(x, y, w, scSub, titleCol, truncateString(scSub, w, e.title.substr(cut + 1)));
+                            y -= 0.5f * (titleH + capH) + g2;
+                            drawFit(x, y, w, scDetail, lineCol, truncateString(scDetail, w, e.line2));
+                        } else {
+                            float y = textTop - gap - 0.5f * titleH;
+                            drawFit(x, y, w, scSub, titleCol, truncateString(scSub, w, e.title));
+                            y -= 0.5f * (titleH + capH) + gap;
+                            drawFit(x, y, w, scDetail, lineCol, truncateString(scDetail, w, e.line2));
+                            y -= capH + gap;
+                            drawFit(x, y, w, scDetail, lineCol, truncateString(scDetail, w, e.line3));
+                        }
+                        break;
+                    }
+                    case LE::Kind::ArtistRow: {
+                        const float w = drawRight(r.cx + r.hw - 0.020f, r.cy, 0.62f, scDetail, slateCol, e.line2);
+                        const float x = r.cx - r.hw + 0.105f;
+                        const float room = r.cx + r.hw - 0.020f - w - 0.030f - x;
+                        drawFit(x, r.cy, room, scStd, themeTextCol, truncateString(scStd, room, e.title));
+                        break;
+                    }
+                    case LE::Kind::SongRow: {
+                        const float* main = e.dimmed ? dimText : (e.playing ? accentTextCol : themeTextCol);
+                        const float* sub = e.dimmed ? dimText : slateCol;
+                        const float left = r.cx - r.hw + 0.012f;
+                        if (!e.playing && !e.number.empty()) {
+                            drawFitCentered(left + 0.5f * numberW, r.cy, numberW + 0.006f, scDetail, sub, e.number);
+                        }
+                        const float right = musicLibQueueColumn ? r.cx + r.hw - 0.072f : r.cx + r.hw - 0.014f;
+                        float w = e.length.empty() ? 0.0f : drawRight(right, r.cy, 0.16f, scDetail, sub, e.length);
+                        const float x = e.number.empty() ? left + (e.playing ? numberW + 0.012f : 0.004f) : left + numberW + 0.012f;
+                        const float room = std::max(0.05f, right - w - 0.018f - x);
+                        // The title first; what it adds (a guest, the album) gets what is left, if that is enough.
+                        const std::string title = truncateString(scSub, room, e.title);
+                        const float tw = measureString(scSub, title);
+                        drawFit(x, r.cy, room + 0.002f, scSub, main, title);
+                        const float rest = room - tw - 0.016f;
+                        if (!e.line2.empty() && rest > 0.10f) {
+                            drawFit(x + tw + 0.016f, r.cy, rest, scDetail, sub, truncateString(scDetail, rest, e.line2));
+                        }
+                        break;
+                    }
+                    case LE::Kind::Heading:
+                        withHeadingFont([&] { drawFit(r.cx - r.hw + 0.012f, r.cy - 0.004f, 2.0f * r.hw - 0.02f, scDetail, slateCol, e.title); });
+                        break;
+                    case LE::Kind::Title:
+                        withHeadingFont([&] { drawFitCentered(r.cx, r.cy, 2.0f * r.hw, scLarge, themeTextCol, truncateString(scLarge, 1.94f * r.hw, e.title)); });
+                        break;
+                    case LE::Kind::Link:
+                        drawFitCentered(r.cx, r.cy, 2.0f * r.hw - 0.016f, scSub, accentTextCol,
+                                        truncateString(scSub, 2.0f * r.hw - 0.020f, e.title));
+                        break;
+                    case LE::Kind::Info:
+                        drawFitCentered(r.cx, r.cy, 2.0f * r.hw, scDetail, slateCol, truncateString(scDetail, 2.0f * r.hw, e.title));
+                        break;
+                    case LE::Kind::SortSegment: {
+                        const float w = 2.0f * r.hw - 0.010f;
+                        drawFitCentered(r.cx, r.cy, w, fitStep(scSub, w, e.title), e.selected ? themeTextCol : slateCol, e.title);
+                        break;
+                    }
+                    case LE::Kind::Button: {
+                        const ButtonText b = buttonText(e);
+                        const float* col = e.dimmed ? textDisabledCol : (e.primary ? primaryLabel.data() : themeTextCol);
+                        drawFit(b.textX, r.cy, b.textW + 0.002f, b.sc, col, truncateString(b.sc, b.textW + 0.001f, e.title));
+                        break;
+                    }
+                    default: break;
+                }
+                if (e.offline && e.picture.hw > 0.0f) {
+                    const float hw = 0.5f * measureString(scDetail, "Offline") + 0.012f;
+                    const float hh = 0.5f * tok::kTextCaption * uiTextScale_ + 0.005f;
+                    drawFitCentered(e.picture.left() + 0.010f + hw, e.picture.top() - 0.010f - hh, 2.0f * hw, scDetail, themeTextCol,
+                                    "Offline");
+                }
+                curTextVp = &vpPanel;
+                if (std::fabs(e.r.cy - musiclib::kHeaderY) < 0.001f) headerRight = std::max(headerRight, e.r.right());
+            }
+            if (!mf.readout.empty()) {
+                const float room = 0.855f - headerRight - 0.020f;
+                drawRight(0.855f, musiclib::kHeaderY, room, fitStep(scSub, room, mf.readout), slateCol, mf.readout);
+            }
+            if (!mf.message.empty()) {
+                withHeadingFont([&] { drawFitCentered(kContentCx, -0.010f, 1.20f, scHeader, themeTextCol, mf.message); });
+                drawFitCentered(kContentCx, -0.080f, 1.26f, fitStep(scSub, 1.26f, mf.messageLine), slateCol, mf.messageLine);
+            }
+            // The bottom line: a notice, else the first scan's progress, else the focused item's whole name.
+            const float statusW = hints.left - 0.02f - (-0.45f);
+            if (!browserNotice_.empty()) {
+                drawFit(-0.45f, -0.490f, statusW, scDetail, browserNoticeWarn_ ? tok::kWarning.text.data() : accentTextCol, browserNotice_);
+            } else if (!mf.status.empty()) {
+                drawFit(-0.45f, -0.490f, statusW, scDetail, accentTextCol, mf.status);
+            } else if (!mf.focusedName.empty()) {
+                drawFit(-0.45f, -0.490f, statusW, scSub, themeTextCol, truncateMiddle(scSub, statusW, mf.focusedName));
+            }
+            drawHintText(hints);
+        }
+
         // ---------------------------------------------------------------------
         // Page A: FILES (Spatial Media Browser - Multi-Mode)
         // ---------------------------------------------------------------------
@@ -12979,14 +13478,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
             }  // not picking
             // The button focus on a header button or a path part (last frame's path layout).
             if (navFocusShown && hubNavZone_ == kNavHeader) drawNavFocus(hub::headerButton(hubNavId_, browserPick_.active));
-            if (navFocusShown && hubNavZone_ == kNavCrumb) {
-                for (const CrumbHit& c : browserCrumbHits_) {
-                    if (c.index == hubNavId_) {
-                        drawNavFocus({0.5f * (c.x0 + c.x1), hub::kBrowserPathY, 0.5f * (c.x1 - c.x0) + 0.012f,
-                                      hub::kBrowserBtnHH});
-                    }
-                }
-            }
+            drawCrumbFocus();
 
             const float* thumbBg = glassWellT.data();
             const float* thumbBorder = kGlassRimFaint;
@@ -13137,40 +13629,8 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
             drawScrollbar(vpPanel, hub::kBrowserScrollCx, hub::kBrowserScrollCy, browserScrollHovered_ ? 0.006f : 0.0035f,
                           hub::kBrowserScrollHalfH, first, perPage, total);
 
-            // Footer key caps ("A" Play, "B" Up, ...), right-aligned on the bottom row; their pills here,
-            // the words in the text pass. hintLeft: where the row's left part (status / name) must end.
-            const float hintKeySc = scDetail;
-            const float hintActSc = scSub;
-            struct HintSlot {
-                float keyX, keyW, actX;
-            };
-            std::vector<HintSlot> hintSlots;
-            float hintLeft = 0.855f;
-            if (!browserHints_.empty()) {
-                hintSlots.resize(browserHints_.size());
-                float x = 0.855f;
-                for (std::size_t k = browserHints_.size(); k-- > 0;) {
-                    const float actW = measureString(hintActSc, browserHints_[k].action);
-                    const float keyW = std::max(0.032f, measureString(hintKeySc, browserHints_[k].key) + 0.020f);
-                    x -= actW;
-                    hintSlots[k].actX = x;
-                    x -= 0.010f + keyW;
-                    hintSlots[k].keyX = x;
-                    hintSlots[k].keyW = keyW;
-                    x -= 0.030f;
-                }
-                hintLeft = x;
-            }
-            // A notice too long for the row's left part takes the whole row (the hint steps aside).
-            const bool hintsHidden = hintSlots.empty() ||
-                                     (!browserNotice_.empty() && measureString(scDetail, browserNotice_) > hintLeft + 0.43f);
-            if (hintsHidden) hintLeft = 0.855f;
-            if (!hintsHidden) {
-                for (const HintSlot& hs : hintSlots) {
-                    drawBox(vpPanel, hs.keyX + hs.keyW * 0.5f, -0.490f, hs.keyW * 0.5f, 0.016f, glassControlT.data(),
-                            tok::kRadiusPill, tok::kBorderRest, kGlassRim);
-                }
-            }
+            const Hints hints = layoutHints();
+            drawHintPills(hints);
 
             // Breadcrumb trail (chevrons drawn now, segment text in the text pass)
             const float breadX = -0.460f;  // the path has the whole top row
@@ -13411,7 +13871,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
             // Otherwise the focused entry's full name (cut in the middle only when even this row is too
             // short), so files that look alike on their cards can be told apart.
             const float* kWarnCol = tok::kWarning.text.data();
-            const float statusW = hintLeft - 0.02f - (-0.45f);
+            const float statusW = hints.left - 0.02f - (-0.45f);
             if (!browserNotice_.empty()) {
                 drawFit(-0.45f, -0.490f, statusW, scDetail, browserNoticeWarn_ ? kWarnCol : accentTextCol, browserNotice_);
             } else if (!browserStatus_.empty()) {
@@ -13420,15 +13880,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                 const std::string& nm = browserItems_[static_cast<std::size_t>(browserSelected_)].name;
                 drawFit(-0.45f, -0.490f, statusW, scSub, themeTextCol, truncateMiddle(scSub, statusW, nm));
             }
-            if (!hintsHidden) {
-                for (std::size_t k = 0; k < hintSlots.size(); ++k) {
-                    const HintSlot& hs = hintSlots[k];
-                    withHeadingFont([&] {
-                        drawFitCentered(hs.keyX + hs.keyW * 0.5f, -0.490f, hs.keyW, hintKeySc, themeTextCol, browserHints_[k].key);
-                    });
-                    drawFit(hs.actX, -0.490f, 0.40f, hintActSc, slateCol, browserHints_[k].action);
-                }
-            }
+            drawHintText(hints);
 
             // The middle of the content area: an empty place says so (and what to do), a folder still
             // opening says that, with three pulsing dots.

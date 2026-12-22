@@ -1021,6 +1021,17 @@ void Browser::openPath(const std::string& localDir) {
     beginScan(localDir, false);
 }
 
+void Browser::openFolderAt(const std::string& dir, const std::string& child) {
+    const bool remote = isRemoteFsPath(dir);
+    // (Its remembered place would win over `child`.)
+    folderHistory_.erase(dir);
+    open_ = true;
+    browseOpen_.store(true);
+    status_.clear();
+    beginScan(dir, remote, /*restoreView=*/true, child);
+    activeFilter_ = remote ? 4 : 0;
+}
+
 void Browser::openNetwork() {
     open_ = true;
     browseOpen_.store(true);

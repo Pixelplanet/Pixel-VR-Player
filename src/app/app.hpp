@@ -7,6 +7,8 @@
 
 #ifdef PIXELVR_HAVE_MEDIA
 #include "app/clip_engine.hpp"
+#include "app/music_index.hpp"
+#include "app/music_library_view.hpp"
 #include "app/music_row_covers.hpp"
 #include "media/lyrics_online.hpp"
 #include "media/media_engine.hpp"
@@ -419,6 +421,7 @@ private:
     // Options > Delete on a file / folder inside a network share, after its question: checked again
     // (still that row, nothing playing from it), then deleted by the browser in the background.
     void deleteNetworkEntry(const std::string& path);
+    std::string networkDeletePath_;  // the one running (its result goes to the music library too)
     std::chrono::steady_clock::time_point smbDeleteArmedUntil_{};  // share editor: Delete asks once more
     bool vaultCardSeen_ = false;     // the SD card with the vault was in while unlocked
 
@@ -601,7 +604,8 @@ private:
     // Stage S3: music the user opens plays as background music with the side panel popped out (D1). No
     // screen is touched (a video keeps playing, nothing flashes). `list` / `playFolder`: a Play Folder
     // queue (planMusicOpenQueue); empty: just that file. False: nothing playable (a notice says why).
-    bool openMusicInPanel(const std::string& path, const std::vector<std::string>& list, bool playFolder);
+    bool openMusicInPanel(const std::string& path, const std::vector<std::string>& list, bool playFolder,
+                          bool keepHub = false, const MusicSource& source = {});
     // Routes a music file / folder / playlist the user opened (musicOpenRoute): true when it was taken
     // (into the side panel, or onto the music screen that plays); false: open it the usual way.
     bool openMusicRouted(const std::string& path);
@@ -774,6 +778,7 @@ private:
         std::string path;    // for resume and reloading on a track change
         std::shared_ptr<PlaylistOpen> playlistOpen;
         std::shared_ptr<LinkedPlaylist> linkedPlaylist;
+        MusicSource musicSource;  // the album / playlist its queue was started from (Recently played)
         bool muted = false;  // user mute (the audio mode may mute it as well)
         int projection = 0;  // 0 flat, 1 360, 2 180 (extra screens: always 0)
         int stereo = 0;      // 0 mono, 1 SBS, 2 TB
@@ -1152,7 +1157,9 @@ private:
     void playFromBrowser(const std::string& path);
     void playOnScreenFromBrowser(const std::string& path);  // (playFromBrowser past the music routing)
     ScreenState& freshBackgroundMusic();  // stage S3: the background slot ready for a new queue
-    bool startBackgroundQueue(int index);       // ... and its first track playing, the panel popped out
+    // ... and its first track playing, the panel popped out. keepHub: started from the hub's Music tab, which
+    // stays open (the panel shows when the hub closes).
+    bool startBackgroundQueue(int index, bool keepHub = false);
     bool looksImmersive(const std::string& path);  // 180/360, judged before opening it
     // The file browser's "Play Folder": every file of the entry's kind group in this folder, in the
     // browser's sort order, starting at this one (pictures / GIFs / .webm in the slideshow, flat videos
@@ -1449,6 +1456,54 @@ private:
 #endif
     void updateMusicView(int slot);
     float musicScrollAccum_ = 0.0f;
+    // The music library (docs/MUSIC_PLAYER.md stage 7; app_music_library.cpp). The index runs while Settings >
+    // Files & Web > Music Library is on.
+    MusicIndex musicIndex_;
+    bool musicIndexStarted_ = false;
+    bool musicIndexOn_ = false;  // the setting as last applied
+    void updateMusicIndex();     // init and every frame: starts it, or stops its scan when it was turned off
+    // Files or folders that went into the vault or were deleted: the index (and, into the vault, the album
+    // cover cache) forgets them. Also while the library is off: what it kept from before must go.
+    void musicForget(const std::vector<std::string>& paths, bool intoVault);
+    void musicPurgePrivate();    // a share became a vault share, or the vault moved
+    void noteMusicPlayed(int slot);  // a track of `slot` started: Recently played
+    // Album covers for the library's cards: 256 px, also kept on disk (hashed names, never private paths).
+    MusicRowCovers musicCovers_{albumCoverOptions()};
+    // The hub's Music tab. It lies over the Files tab as Downloads does: the browser stays open under it.
+    bool musicLibraryOpen_ = false;
+    bool musicLibraryVisited_ = false;  // opened once already (it comes back as it was left)
+    musiclib::View musicLibraryView_;
+    musiclib::Frame musicLibraryFrame_;  // as published this frame
+    bool musicTabShown() const;    // the hub shows the Music tab
+    void openMusicTab();
+    void openMusicSection(musiclib::Section s);
+    void publishMusicLibrary();    // every frame: its page for the renderer, or hidden
+    void updateMusicLibraryNav(XrInputState& in, std::chrono::steady_clock::time_point now, int sbHover, bool laserActs,
+                               bool& interacted);
+    bool musicLibraryBack();       // B: false on a section's own page
+    void activateMusicHit(int hit);
+    enum class LibraryStart { Song, Play, Shuffle };
+    // Songs of the library as the new queue. `clicked`: the song to start with (Song).
+    bool playLibraryTracks(const std::vector<uint32_t>& tracks, int clicked, LibraryStart how, const MusicSource& source);
+    bool addLibraryTracksToQueue(const std::vector<uint32_t>& tracks, bool playNext);
+    // What Options and the page's own buttons are about: ids and paths, they outlive a new snapshot.
+    struct LibrarySubject {
+        musiclib::Subject kind = musiclib::Subject::Nothing;
+        uint64_t id = 0;    // album / artist
+        std::string path;   // song
+        bool ownPage = false;
+    };
+    LibrarySubject musicMenuSubject_;
+    LibrarySubject librarySubjectOfPage() const;
+    LibrarySubject librarySubjectOfItem(int item) const;
+    std::vector<uint32_t> librarySubjectTracks(const LibrarySubject& s) const;
+    MusicSource librarySubjectSource(const LibrarySubject& s) const;
+    void openLibraryMenu(const LibrarySubject& s);
+    void chooseLibraryMenu(const std::string& opt, XrInputState& in);
+    void showInFiles(const std::string& path, bool folderOnly);
+    static MusicRowCovers::Options albumCoverOptions();
+    MusicSource pendingMusicSource_;      // what the next loadMedia(pendingMusicSourcePath_) was started from
+    std::string pendingMusicSourcePath_;
     MusicRowCovers musicRowCovers_;  // R2: the queue rows' cover thumbnails (worker; shares paced)
     // R2: the renderer had no thumbnail slot free for a row cover: no copy / upload is tried before this.
     std::chrono::steady_clock::time_point musicRowCoverRefusedUntil_{};

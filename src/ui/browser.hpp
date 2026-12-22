@@ -107,6 +107,8 @@ public:
     void openPath(const std::string& localDir);
     // Direct shortcut navigation (for spatial browser sidebar rail)
     void openNetwork();
+    // The folder `dir` (local or on a share) with the focus on its entry `child` (Show in Files).
+    void openFolderAt(const std::string& dir, const std::string& child);
     void openHome();
     void openVideos();
     void openMusic();

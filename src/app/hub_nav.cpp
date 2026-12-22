@@ -72,6 +72,11 @@ std::vector<int> App::navFocusSnapshot() const {
     s.push_back(browser_.isOpen() ? 1 : 0);
     s.push_back(browser_.selected());
     s.push_back(renderer_.browserFirst());
+    s.push_back(musicTabShown() ? 1 : 0);
+    {
+        const musiclib::Page& p = musicLibraryView_.page();
+        s.insert(s.end(), {static_cast<int>(p.kind), p.focus, p.button, p.firstLine});
+    }
 #endif
     return s;
 }
@@ -131,10 +136,11 @@ int railSubOf(bool settingsPage, int id) {
 }  // namespace
 
 std::vector<int> App::railNavItems() const {
-    // Top to bottom as drawn: Files, Downloads, Settings, the web shortcuts, the page's sections
+    // Top to bottom as drawn: Files, Music, Downloads, Settings, the web shortcuts, the page's sections
     // (the same count the rail draws), Lock Vault.
-    std::vector<int> items = {0, 1, 2};
-    for (int k = 0; k < renderer_.railShortcutCount(); ++k) items.push_back(10 + k);
+    std::vector<int> items;
+    const hub_rail::Rail rail{settings_.musicLibrary(), renderer_.railShortcutCount()};
+    for (int p = 0; p < rail.tabs(); ++p) items.push_back(rail.idAt(p));
     for (int s = 0; s < renderer_.railSubCount(); ++s) items.push_back(railSubId(settings_.isOpen(), s));
     if (renderer_.vaultUnlocked()) items.push_back(9);
     return items;
@@ -143,6 +149,7 @@ std::vector<int> App::railNavItems() const {
 std::vector<int> App::headerNavItems() const {
     std::vector<int> items;
 #ifdef PIXELVR_HAVE_FREETYPE
+    if (musicTabShown()) return musicLibraryFrame_.headerHits();  // sort, or an artist's Play, Shuffle ...
     // Left to right as drawn, with the ids the renderer draws and hit-tests (hub::headerButton): the
     // three Sort segments (10..12), the three View segments (13..15), Bookmark, + Folder; choosing a
     // folder: Cancel (left end), + Folder, Move here (Copy here / Use this folder).
@@ -162,7 +169,7 @@ int App::railEntryId() const {
     // The place / filter / section in use, else the tab in use.
     const int sub = renderer_.railActiveSub();
     if (sub >= 0) return railSubId(settings_.isOpen(), sub);
-    return settings_.isOpen() ? 2 : (downloadsWindow_ ? 1 : 0);
+    return settings_.isOpen() ? 2 : (downloadsWindow_ ? 1 : (musicTabShown() ? hub_rail::kMusicId : 0));
 }
 
 void App::hubNavLeaveContent(int edge) {
@@ -172,9 +179,15 @@ void App::hubNavLeaveContent(int edge) {
         hubNavId_ = railEntryId();
     } else if (edge == kNavEdgeUp) {
         const std::vector<int> items = headerNavItems();
-        if (items.empty()) return;  // (no header buttons: the focus stays on the cards)
-        hubNavZone_ = VR::kNavHeader;
-        hubNavId_ = renderer_.headerButtonAbove(items);  // the button drawn above the card
+        if (!items.empty()) {
+            hubNavZone_ = VR::kNavHeader;
+            hubNavId_ = renderer_.headerButtonAbove(items);  // the button drawn above the card
+        } else {  // no header buttons (an album's page): straight to the path
+            const std::vector<int> levels = renderer_.browserCrumbLevels();
+            if (!musicTabShown() || levels.empty()) return;  // (the focus stays on the cards)
+            hubNavZone_ = VR::kNavCrumb;
+            hubNavId_ = levels.back();
+        }
     } else {
         return;
     }
@@ -225,9 +238,9 @@ int App::updateHubNav(XrInputState& in, std::chrono::steady_clock::time_point no
     // A trigger click acts where the laser points: the focus goes back to the content (a click on
     // the rail itself keeps the rail).
     if (in.select && !(hubNavZone_ == VR::kNavRail && sbHover >= 0)) hubNavZone_ = VR::kNavContent;
-    if (headerZone && (!files || browser_.isScanning())) hubNavZone_ = VR::kNavContent;
+    if (headerZone && (!files || (browser_.isScanning() && !musicTabShown()))) hubNavZone_ = VR::kNavContent;
     // Another tab came up (bumpers, a click): a focused section item meant the old tab's list.
-    const int page = settings_.isOpen() ? 2 : (downloadsWindow_ ? 1 : 0);
+    const int page = settings_.isOpen() ? 2 : (downloadsWindow_ ? 1 : (musicTabShown() ? 3 : 0));
     if (hubNavZone_ == VR::kNavRail && page != hubNavPage_ &&
         ((hubNavId_ >= 3 && hubNavId_ <= 9) || hubNavId_ == VR::kSettingsRail7HoverId ||
          hubNavId_ == VR::kSettingsRail7HoverId + 1)) {
@@ -348,8 +361,8 @@ int App::updateHubNav(XrInputState& in, std::chrono::steady_clock::time_point no
                 hubNavId_ = levels[static_cast<std::size_t>(std::clamp(pos + dx, 0, static_cast<int>(levels.size()) - 1))];
             }
             if (const int dy = navStep(in.thumbstickY, now); dy > 0) {
-                hubNavZone_ = VR::kNavHeader;  // Down: the buttons again
                 const std::vector<int> items = headerNavItems();
+                hubNavZone_ = items.empty() ? VR::kNavContent : VR::kNavHeader;  // Down: the buttons again
                 hubNavId_ = items.empty() ? -1 : items.front();
             }
             if (hubNavZone_ == VR::kNavCrumb && in.togglePlay && sbHover < 0 && !laserOnHeader()) {
