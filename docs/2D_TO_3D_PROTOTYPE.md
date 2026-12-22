@@ -1,6 +1,6 @@
 # 2D-to-3D
 
-This feature converts eligible flat mono video to stereo 3D. It is compiled out by
+This feature converts eligible flat mono video, and flat pictures, to stereo 3D. It is compiled out by
 default (`-DPIXELVR_ENABLE_DEPTH3D=ON` enables it; when compiled out, the player
 is completely unchanged). With the feature compiled in and the ZipDepth model
 installed:
@@ -45,8 +45,8 @@ installed:
   - When OpenXR screen composition layers are active, the screen layer renders
     the left and right eye views side-by-side and submits per-eye composition
     layers so video and subtitles stay crisp.
-- 360/180, native SBS/TB stereo, web screens, pictures, and music views stay on
-  the existing path untouched. Eligible flat mono MediaEngine video can use
+- 360/180, native SBS/TB stereo, web screens, and music views stay on the
+  existing path untouched. Still pictures have a path of their own ([Pictures](#pictures)). Eligible flat mono MediaEngine video can use
   2D-to-3D on any screen, with one shared worker and one active screen at a time.
 
 ## In-VR controls
@@ -70,8 +70,12 @@ No environment variable is needed once built with `-DPIXELVR_ENABLE_DEPTH3D=ON`
   automatically. Reopening the same video to switch audio tracks keeps its
   existing ownership while it loads. The saved On/Off preference and six
   slider values are shared.
-- Native 3D SBS/TB/FS, 180°/360°, pictures, web screens, music views, and videos
-  without a usable model remain ineligible.
+- Native 3D SBS/TB/FS, 180°/360°, web screens, music views, and videos without a
+  usable model remain ineligible.
+- **Mixed Play Folder:** the slideshow's `.webm` clips and the videos of a mixed folder use
+  this same switch and the same worker. A picture in between does not turn it off and
+  does not free the worker for another screen; the next clip is in 3D again. Pictures
+  have a switch of their own ([Pictures](#pictures)).
 - Because a side-by-side or VR file misdetected as flat 2D must still be
   fixable, the **Tracks** pill menu adds a **`Video Format...`** row on every
   video screen (even single-track videos with no subtitles) that opens the
@@ -109,6 +113,92 @@ and Edge softness `Strong` (`0.75`). The near and far limits cap the maximum
 per-eye offset toward and away from the screen. Lower Depth or Pop-out limit if
 the image feels uncomfortable; higher Smoothness reduces flicker but responds
 more slowly after cuts.
+
+## Pictures
+
+Still pictures are flat by default. On a picture the dock's Format pill (right row 1,
+the same place as on a video) reads **`3D: Off`** / **`3D: On`**, with the same gear. It
+switches 3D for **pictures only**: `depth3d_pictures_enabled` in `settings.conf`, default
+off, also **Settings > Display & Cinema > 2D to 3D > 2D to 3D for Pictures**. The six
+sliders are shared with video (Smoothness has no effect on a still).
+
+| Slide | Pill | Switch |
+| --- | --- | --- |
+| Still picture | `3D: Off / On` | pictures |
+| `.webm` clip | `3D: Off / On` | videos |
+| Animated GIF / WebP / AVIF | `2D Flat` | none: its frames do not come from a video engine |
+| 360° / 180° picture; SBS / TB / 3D in the name, `.mpo`, `.jps` | `2D Flat` | none |
+
+- **One map per picture**, made on the depth worker, never on the frame thread. The
+  picture shows flat until its map is ready, then the depth eases in over 0.3 s. While a
+  slideshow runs, the next picture is decoded ahead and its map is made then, so it comes
+  up in 3D at once. The last 8 maps are kept in memory (about 1.2 MB each), so going back
+  is instant as well. They are never written to disk, and are dropped when the last
+  picture screen closes and when the vault is locked. A turned picture gets a new map.
+- **Video goes first.** A still is worked on in steps between video frames; a video in
+  3D on another screen can miss a map or two meanwhile, its playback does not change.
+- **Nothing runs afterwards**: the worker sleeps, and the screen's layer is drawn once per
+  eye and then left alone.
+- **Any number of picture screens** can be in 3D; the one-screen limit is the video
+  worker's.
+- Drawing: `shaders/video_quad.frag` built a second time with `PICTURE`
+  (`picture_quad.frag.spv`): the same parallax search, on the picture's mip chain.
+
+### How a still's map is made (`src/media/depth3d_still.*`)
+
+1. A pass at the video's pixel count in the picture's own shape (a portrait picture is not
+   squeezed into 16:9). This one knows what is in front.
+2. A pass at twice the width and height (1024×576 for 16:9): sharper outlines, less
+   reliable about near and far. Left out for pictures too small to gain from it.
+3. Large shapes from 1, detail from 2.
+4. Outlines (depth steps) are moved onto the colour edges of the picture.
+
+Compared on four synthetic scenes with known depth (room, street, portrait, fence) and,
+from the second table on, the Middlebury *Motorcycle* stereo pair. `edge` = mean depth
+error within 6 px of an outline, `error` = everywhere (both 0..1); `sharp` = share of the
+true depth step the map takes at an outline (1 = all); `view` = difference of the
+left-eye image from one warped with the true depth, near outlines (0..255, Depth 0.30).
+
+| Four synthetic scenes | error | edge | sharp | view |
+| --- | --- | --- | --- | --- |
+| 512×288, as for video | 0.087 | 0.156 | 0.29 | 2.28 |
+| the same, mean with its mirror image | 0.086 | 0.155 | 0.31 | 2.30 |
+| own shape | 0.084 | 0.152 | 0.27 | 2.25 |
+| own shape, 768 wide only | 0.125 | 0.169 | 0.41 | 2.38 |
+| own shape, 1024 wide only | 0.144 | 0.176 | 0.47 | 2.37 |
+| whole picture + 9 tiles | 0.105 | 0.141 | 0.51 | 2.19 |
+| mirrored + guided filter | 0.092 | 0.147 | 0.38 | 2.20 |
+
+| With *Motorcycle* | error | edge | sharp | view |
+| --- | --- | --- | --- | --- |
+| 512×288, as for video | 0.084 | 0.150 | 0.26 | 2.20 |
+| both passes joined | 0.079 | 0.130 | 0.50 | 1.97 |
+| **both passes joined + colour edges (used)** | **0.079** | **0.121** | **0.67** | **1.88** |
+
+A larger input alone makes outlines sharper but the scene as a whole wrong; mirroring
+costs a second pass and gains nothing. The maps the headset makes score the same as these.
+
+**Cost on the Steam Frame:** about 120 ms per picture (100 to 160 ms, 1920×1080 to
+2560×1440, landscape and portrait), about 340 ms of CPU time over the cores, 0 ms CPU
+afterwards. That is with other work running on the headset; power was not measured
+reliably for the same reason.
+
+**Strength:** stills use the same Depth value as video. The mistakes grow in step with it
+(`view` 1.3 at 0.20, 1.9 at 0.30, 3.5 at 0.60, 5.4 at 1.00), so a lower value for stills
+hides mistakes only by giving less depth.
+
+**Is it good enough?** At the default Depth (0.30): yes for portraits, animals and scenes
+with a clear subject; outlines stay clean in both eyes. What can be seen when looking for
+it, more so above about 0.60:
+
+- thin things (stems, wires, handlebar levers, bench slats) are only partly in front;
+- posts and other straight edges against a busy background can get a slightly jagged side;
+- a strong shadow on the ground can be taken for an object and rise a little;
+- a tree behind a person can come out nearer than it is;
+- hair against a plain background moves partly with the head, partly with the background.
+
+These come from the model, not from the size of the input. Judged on a PC from the two
+eyes' images; how it feels in the headset still has to be tried.
 
 ## Environment variables
 
@@ -202,7 +292,8 @@ paths.
 
 ## Headless tests
 
-The headless suite requires no model or headset. It exercises same-file reopen
+The headless suite requires no model or headset (it also runs a mixed folder of pictures and
+clips through the app's slideshow, and the image steps for stills). It exercises same-file reopen
 and rapid hand-over through the app with synthetic video, plus the worker reset
 between dequeue and inference. It also checks ownership rules, settings and
 dock controls, model file stamps, disparity and fades, push constants, and GLSL
@@ -222,6 +313,15 @@ Full end-to-end ZipDepth inference on the synthetic perspective scene
 tools/depth3d/test_scene.sh \
   "$HOME/.local/share/pixelvr/depth3d/zipdepth-512x288.ncnn.param" \
   /tmp/pixelvr-depth3d-test build/bin/depth3d_test --cpu
+```
+
+Still pictures: the time per picture, CPU time while making it and afterwards, and the map
+as raw 16-bit; then both eyes' images on a headless Vulkan device against the CPU warp,
+portrait, big and curved, with and without composition layers:
+
+```sh
+build/bin/depth3d_test --still "$HOME/.local/share/pixelvr/depth3d/zipdepth-512x288.ncnn.param" <out-dir> <picture.ppm ...>
+build/bin/music_shimmer_test --pictures <out-dir>
 ```
 
 Pass `--rgba` to exercise the 512×288 RGBA input path (matching HW decode GPU

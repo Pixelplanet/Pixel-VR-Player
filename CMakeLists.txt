@@ -125,7 +125,8 @@ set(PIXELVR_SHADERS
     shaders/mask.frag)
 pixelvr_compile_shaders(pixelvr_shaders
     OUTPUT_DIR "${CMAKE_BINARY_DIR}/shaders"
-    SOURCES ${PIXELVR_SHADERS})
+    SOURCES ${PIXELVR_SHADERS}
+    VARIANTS "shaders/video_quad.frag|picture_quad.frag|PICTURE")
 
 # ---------------------------------------------------------------------------
 # Core library
@@ -185,7 +186,7 @@ if(PIXELVR_ENABLE_DEPTH3D)
             GIT_SUBMODULES_RECURSE TRUE)
         FetchContent_MakeAvailable(ncnn)
     endif()
-    target_sources(pixelvr_core PRIVATE src/media/depth3d.cpp)
+    target_sources(pixelvr_core PRIVATE src/media/depth3d.cpp src/media/depth3d_still.cpp)
     target_compile_definitions(pixelvr_core PUBLIC PIXELVR_ENABLE_DEPTH3D=1 PIXELVR_HAVE_NCNN_DEPTH=1)
     find_package(OpenMP QUIET)
     if(OpenMP_CXX_FOUND)
@@ -443,6 +444,9 @@ if(PIXELVR_BUILD_TOOLS)
     add_executable(music_test tools/music_test.cpp)
     target_link_libraries(music_test PRIVATE pixelvr_core)
     add_test(NAME music_test COMMAND music_test ${CMAKE_BINARY_DIR}/music_test_scratch)
+    # Headless render of the maximized music player (any Vulkan device, e.g. mesa's lavapipe) and its shimmer.
+    add_executable(music_shimmer_test tools/music_shimmer_test.cpp)
+    target_link_libraries(music_shimmer_test PRIVATE pixelvr_core)
     add_executable(fileops_test tools/fileops_test.cpp)
     target_link_libraries(fileops_test PRIVATE pixelvr_core)
     add_executable(subtitle_pick_test tools/subtitle_pick_test.cpp)

@@ -1,4 +1,5 @@
 #include "media/depth3d.hpp"
+#include "media/depth3d_still.hpp"
 #include "media/depth3d_temporal_state.hpp"
 
 #include "util/logging.hpp"
@@ -7,9 +8,13 @@
 #include <cmath>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <sstream>
 
 #ifdef PIXELVR_HAVE_NCNN_DEPTH
+#include <layer.h>
 #include <net.h>
+#include <paramdict.h>
 #endif
 
 namespace pixelvr {
@@ -23,17 +28,6 @@ bool depth3dDefaultPreferVulkan() {
 }
 
 namespace {
-
-// Linear for far-to-midground [0, 0.70]; smooth C1 shoulder above 0.70
-// asymptotically approaching 1.0 so extreme near outliers are damped instead
-// of causing uncomfortable pop-out.
-inline float dampNear(float x) {
-    if (x <= 0.0f) return 0.0f;
-    constexpr float kKnee = 0.70f;
-    if (x <= kKnee) return x;
-    constexpr float kSpan = 1.0f - kKnee;
-    return kKnee + kSpan * (1.0f - std::exp(-(x - kKnee) / kSpan));
-}
 
 inline float smoothstepf(float edge0, float edge1, float x) {
     const float t = std::clamp((x - edge0) / (edge1 - edge0), 0.0f, 1.0f);
@@ -170,8 +164,60 @@ bool rgba512ToModelInput(const std::vector<uint8_t>& rgba, ncnn::Mat& in, std::v
     return true;
 }
 
+// The exported graph is convolutional except for a few layers with the size of a 512x288 input written into
+// them: full-width / full-height average pools and resizes to a fixed size. Giving those layers scaled numbers
+// lets the same loaded weights take a picture at its own shape and at a larger size.
+struct SizedLayer {
+    size_t index = 0;                          // in ncnn::Net::layers(), which keeps the order of the file
+    std::vector<std::pair<int, int>> ints;     // the layer's parameters as written
+    std::vector<std::pair<int, float>> floats;
+    std::vector<int> widthIds;                 // which of them follow the input's width / height
+    std::vector<int> heightIds;
+};
+
+std::vector<SizedLayer> readSizedLayers(const std::string& paramPath) {
+    std::vector<SizedLayer> out;
+    std::ifstream file(paramPath);
+    std::string line;
+    for (int i = 0; i < 2; ++i) std::getline(file, line);  // magic, counts
+    for (size_t index = 0; std::getline(file, line); ++index) {
+        std::istringstream in(line);
+        std::string type, name, token;
+        int inputs = 0, outputs = 0;
+        if (!(in >> type >> name >> inputs >> outputs)) break;
+        const bool pool = type == "Pooling";
+        const bool resize = type == "Interp";
+        if (!pool && !resize) continue;
+        for (int i = 0; i < inputs + outputs; ++i) in >> token;
+        SizedLayer layer;
+        layer.index = index;
+        while (in >> token) {
+            const size_t eq = token.find('=');
+            if (eq == std::string::npos) continue;
+            const int id = std::atoi(token.c_str());
+            const std::string value = token.substr(eq + 1);
+            if (value.find_first_of(".e") != std::string::npos) {
+                layer.floats.emplace_back(id, static_cast<float>(std::atof(value.c_str())));
+                continue;
+            }
+            const int v = std::atoi(value.c_str());
+            layer.ints.emplace_back(id, v);
+            // Pools of 5 and less are ordinary windows; the others span the whole map.
+            if (pool && v > 5 && (id == 1 || id == 2)) layer.widthIds.push_back(id);
+            if (pool && v > 5 && (id == 11 || id == 12)) layer.heightIds.push_back(id);
+            if (resize && v > 0 && id == 4) layer.widthIds.push_back(id);
+            if (resize && v > 0 && id == 3) layer.heightIds.push_back(id);
+        }
+        if (!layer.widthIds.empty() || !layer.heightIds.empty()) out.push_back(std::move(layer));
+    }
+    return out;
+}
+
 struct ZipDepthRunner {
     ncnn::Net net;
+    std::vector<SizedLayer> sizedLayers;
+    int shapeW = kDepth3DWidth;
+    int shapeH = kDepth3DHeight;
     std::string loadedParam;
     bool loadedPreferVulkan = false;
     bool loaded = false;
@@ -214,11 +260,45 @@ struct ZipDepthRunner {
         loadedParam = paramPath;
         loadedPreferVulkan = preferVulkan;
         loaded = true;
+        sizedLayers = readSizedLayers(paramPath);
+        shapeW = kDepth3DWidth;
+        shapeH = kDepth3DHeight;
+        return true;
+    }
+
+    // Other sizes than 512x288 work on the CPU only (Vulkan pipelines are built for one shape).
+    bool anyShape() const { return !usingVulkan && !sizedLayers.empty(); }
+
+    bool setShape(int w, int h) {
+        if (w == shapeW && h == shapeH) return true;
+        if (!anyShape() || w % 32 != 0 || h % 32 != 0) return false;
+        const std::vector<ncnn::Layer*>& layers = net.layers();
+        for (const SizedLayer& s : sizedLayers) {
+            if (s.index >= layers.size()) return false;
+            ncnn::ParamDict pd;
+            for (const auto& [id, value] : s.floats) pd.set(id, value);
+            for (const auto& [id, value] : s.ints) {
+                int v = value;
+                if (std::find(s.widthIds.begin(), s.widthIds.end(), id) != s.widthIds.end()) {
+                    v = value * w / kDepth3DWidth;
+                } else if (std::find(s.heightIds.begin(), s.heightIds.end(), id) != s.heightIds.end()) {
+                    v = value * h / kDepth3DHeight;
+                }
+                pd.set(id, v);
+            }
+            if (layers[s.index]->load_param(pd) != 0) return false;
+        }
+        shapeW = w;
+        shapeH = h;
         return true;
     }
 
     bool inferRaw(const ncnn::Mat& in, std::vector<float>& rawOut, double& depthMs, std::string& error) {
         const auto t0 = std::chrono::steady_clock::now();
+        if (!setShape(in.w, in.h)) {
+            error = "unsupported depth input size";
+            return false;
+        }
         ncnn::Extractor ex = net.create_extractor();
         if (ex.input("in0", in) != 0) {
             error = "ncnn input blob in0 not found";
@@ -231,8 +311,8 @@ struct ZipDepthRunner {
         }
         const auto t1 = std::chrono::steady_clock::now();
         depthMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
-        const size_t pixels = static_cast<size_t>(kDepth3DWidth) * kDepth3DHeight;
-        if (out.w != kDepth3DWidth || out.h != kDepth3DHeight || out.total() < pixels) {
+        const size_t pixels = static_cast<size_t>(in.w) * in.h;
+        if (out.w != in.w || out.h != in.h || out.total() < pixels) {
             error = "unexpected ZipDepth output tensor shape";
             return false;
         }
@@ -272,7 +352,7 @@ void postprocessDepth(const std::vector<float>& raw, const std::vector<float>& c
         if (!sceneCut) {
             double depthDiff = 0.0;
             for (size_t i = 0; i < n; ++i) {
-                const float instantNorm = dampNear((raw[i] - pLow) / instantRange);
+                const float instantNorm = depth3dDampNear((raw[i] - pLow) / instantRange);
                 depthDiff += std::abs(instantNorm - state.prevDepth[i]);
             }
             if (depthDiff / static_cast<double>(n) > 0.22) {
@@ -296,7 +376,7 @@ void postprocessDepth(const std::vector<float>& raw, const std::vector<float>& c
 
     std::vector<float> curDepth(n);
     for (size_t i = 0; i < n; ++i) {
-        curDepth[i] = dampNear((raw[i] - state.smoothLow) / range);
+        curDepth[i] = depth3dDampNear((raw[i] - state.smoothLow) / range);
     }
 
     // IIR temporal stabilization between non-cut frames (controlled live by
@@ -317,6 +397,72 @@ void postprocessDepth(const std::vector<float>& raw, const std::vector<float>& c
         out16[i] = static_cast<uint16_t>(std::lround(d * 65535.0f));
     }
 }
+
+// A still picture between two steps of the worker (see depth3d_still.hpp for what the steps do).
+struct StillWork {
+    Depth3DStillInput input;
+    uint64_t epoch = 0;
+    Depth3DStillShape shape;
+    int step = 0;
+    double ms = 0.0;
+    std::vector<float> low, high, planar;
+
+    static bool infer(ZipDepthRunner& runner, const std::vector<float>& rgb, int w, int h, std::vector<float>& out,
+                      std::string& error) {
+        const size_t n = static_cast<size_t>(w) * h;
+        if (rgb.size() != n * 3) {
+            error = "invalid picture";
+            return false;
+        }
+        ncnn::Mat in(w, h, 3);
+        for (int c = 0; c < 3; ++c) std::copy_n(rgb.data() + n * c, n, static_cast<float*>(in.channel(c)));
+        double inferMs = 0.0;
+        return runner.inferRaw(in, out, inferMs, error);
+    }
+
+    // Runs one step; `done` = `map` is ready. False = give up on this picture.
+    bool advance(ZipDepthRunner& runner, bool& done, DepthMap& map, std::string& error) {
+        const auto t0 = std::chrono::steady_clock::now();
+        done = false;
+        bool ok = true;
+        if (step == 0) {
+            shape = depth3dStillShape(input.width, input.height);
+            if (!runner.anyShape()) shape = {kDepth3DWidth, kDepth3DHeight, 0, 0};
+            if (!input.rgba) return false;
+            depth3dStillResize(*input.rgba, input.width, input.height, shape.lowW, shape.lowH, planar);
+            ok = infer(runner, planar, shape.lowW, shape.lowH, low, error);
+            if (ok && shape.highW > 0) {
+                depth3dStillResize(*input.rgba, input.width, input.height, shape.highW, shape.highH, planar);
+            }
+            input.rgba.reset();  // the picture itself is not needed any more
+            step = shape.highW > 0 ? 1 : 2;
+        } else if (step == 1) {
+            ok = infer(runner, planar, shape.highW, shape.highH, high, error);
+            step = 2;
+        } else {
+            std::vector<float> depth;
+            if (shape.highW > 0) {
+                ok = depth3dStillFuse(low, shape.lowW, shape.lowH, high, shape.highW, shape.highH, depth);
+            } else {
+                depth = std::move(low);
+            }
+            map.width = shape.highW > 0 ? shape.highW : shape.lowW;
+            map.height = shape.highW > 0 ? shape.highH : shape.lowH;
+            depth3dStillNormalise(depth);
+            depth3dStillSnapEdges(planar, map.width, map.height, depth);
+            map.depth16.resize(depth.size());
+            for (size_t i = 0; i < depth.size(); ++i) {
+                map.depth16[i] = static_cast<uint16_t>(std::lround(std::clamp(depth[i], 0.0f, 1.0f) * 65535.0f));
+            }
+            map.serial = input.id;
+            map.sceneCut = true;
+            done = true;
+        }
+        ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        map.depthMs = ms;
+        return ok;
+    }
+};
 
 #endif // PIXELVR_HAVE_NCNN_DEPTH
 
@@ -499,6 +645,36 @@ void Depth3DWorker::reset() {
     }
 }
 
+void Depth3DWorker::submitStill(Depth3DStillInput input) {
+    {
+        std::lock_guard lock(mutex_);  // (held for moves only, never during inference)
+        stillInput_ = std::move(input);
+        stillPending_ = true;
+    }
+    cv_.notify_one();
+}
+
+bool Depth3DWorker::takeStill(DepthMap& result) {
+    std::unique_lock lock(mutex_, std::try_to_lock);
+    if (!lock.owns_lock() || stillResults_.empty()) return false;
+    result = std::move(stillResults_.front());
+    stillResults_.erase(stillResults_.begin());
+    return true;
+}
+
+void Depth3DWorker::dropStills() {
+    std::lock_guard lock(mutex_);
+    ++stillEpoch_;
+    stillInput_ = {};
+    stillPending_ = false;
+    stillResults_.clear();
+}
+
+bool Depth3DWorker::stillBusy() const {
+    std::lock_guard lock(mutex_);
+    return stillPending_ || stillActive_;
+}
+
 void Depth3DWorker::setTemporalSmoothing(float smoothing) {
     smoothing_.store(std::clamp(smoothing, 0.0f, 1.0f), std::memory_order_relaxed);
 }
@@ -548,17 +724,48 @@ void Depth3DWorker::run() {
     ncnn::Mat modelIn;
     std::vector<float> curLuma;
     std::vector<float> rawDepth;
+    std::unique_ptr<StillWork> still;
 
     while (!stop_.load()) {
         InputJob job;
+        bool stillStep = false;
         {
             std::unique_lock lock(mutex_);
-            cv_.wait(lock, [this] { return stop_.load() || pending_; });
+            if (still && still->epoch != stillEpoch_) still.reset();
+            stillActive_ = still != nullptr;
+            cv_.wait(lock, [&] { return stop_.load() || pending_ || still || stillPending_; });
             if (stop_.load()) break;
-            job = std::move(input_);
-            input_ = InputJob{};
-            pending_ = false;
-            busy_.store(true, std::memory_order_release);
+            if (pending_) {
+                job = std::move(input_);
+                input_ = InputJob{};
+                pending_ = false;
+                busy_.store(true, std::memory_order_release);
+            } else {
+                if (!still) {
+                    still = std::make_unique<StillWork>();
+                    still->input = std::move(stillInput_);
+                    still->epoch = stillEpoch_;
+                    stillInput_ = {};
+                    stillPending_ = false;
+                    stillActive_ = true;
+                }
+                stillStep = true;
+            }
+        }
+
+        if (stillStep) {
+            bool done = false;
+            DepthMap map;
+            std::string stillError;
+            const bool ok = still->advance(runner, done, map, stillError);
+            if (!ok && !stillError.empty()) PIXELVR_LOG_WARN("2D3D: picture: %s", stillError.c_str());
+            if (!ok || done) {
+                std::lock_guard lock(mutex_);
+                if (ok && still->epoch == stillEpoch_) stillResults_.push_back(std::move(map));
+                still.reset();
+                stillActive_ = false;
+            }
+            continue;
         }
 
         const uint64_t epoch = job.resetEpoch;

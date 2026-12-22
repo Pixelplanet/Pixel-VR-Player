@@ -60,6 +60,60 @@ struct UiPush {
 };
 static_assert(sizeof(UiPush) <= 128, "UiPush exceeds the guaranteed push-constant size");
 
+// UiPush::params[0]: the shape number and, for ui.vert, the viewport it is drawn into (in steps of 32
+// pixels). The quad then reaches a pixel past the element, so the outer half of the edge's anti-aliasing is
+// drawn and a line thinner than a pixel still covers pixel centres (it fades instead of breaking into
+// crawling dashes). The whole number stays below 2^23, exact in a float.
+float uiShapeParam(int shape, float viewportW, float viewportH) {
+    const int w = std::clamp(static_cast<int>(std::lround(viewportW / 32.0f)), 1, 255);
+    const int h = std::clamp(static_cast<int>(std::lround(viewportH / 32.0f)), 1, 255);
+    return static_cast<float>((shape & 127) + (w << 7) + (h << 15));
+}
+
+// Records the mip chain of an image whose level 0 was just written (every level in TRANSFER_DST), each level
+// blitted from the one above, and hands all of it to the fragment shader.
+void recordMipChain(VkCommandBuffer cb, VkImage image, int width, int height, uint32_t levels) {
+    VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.image = image;
+    int32_t mw = width, mh = height;
+    for (uint32_t level = 1; level < levels; ++level) {
+        b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        b.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, level - 1, 1, 0, 1};
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0,
+                             nullptr, 1, &b);
+        const int32_t nw = std::max(mw / 2, 1), nh = std::max(mh / 2, 1);
+        VkImageBlit blit{};
+        blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level - 1, 0, 1};
+        blit.srcOffsets[1] = {mw, mh, 1};
+        blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, 0, 1};
+        blit.dstOffsets[1] = {nw, nh, 1};
+        vkCmdBlitImage(cb, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
+                       &blit, VK_FILTER_LINEAR);
+        mw = nw;
+        mh = nh;
+    }
+    b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT;
+    b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    VkImageMemoryBarrier toRead[2] = {b, b};  // the blitted-from levels, and the last one
+    toRead[0].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    toRead[0].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, levels - 1, 0, 1};
+    toRead[1].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    toRead[1].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, levels - 1, 1, 0, 1};
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0,
+                         nullptr, levels > 1 ? 2u : 1u, levels > 1 ? toRead : &toRead[1]);
+}
+uint32_t mipLevelsFor(int width, int height) {
+    uint32_t n = 1;
+    for (int d = std::max(width, height); d > 1; d >>= 1) ++n;
+    return n;
+}
+
 struct TextPush {
     float mvp[16];
     float color[4];
@@ -85,6 +139,11 @@ struct GlassPush {
 // 144 bytes: above the guaranteed 128 (Turnip / Adreno 750 offers 256); the
 // backdrop is switched off on a device with less (see createLayerResources).
 static_assert(sizeof(GlassPush) <= 256, "GlassPush exceeds the push-constant size we rely on");
+
+// Text with a smaller line height (metres on the panel) is set in the SemiBold face (recordView).
+constexpr float kSmallTextLine = 0.028f;
+// The performance overlay's green.
+constexpr float kStatsTextCol[4] = {0.45f, 1.0f, 0.55f, 1.0f};
 
 // One batched glyph (instance data for text.vert).
 struct GlyphInstance {
@@ -1119,6 +1178,8 @@ constexpr int kTsCopies = 3;
 constexpr int kTsModels = 4;
 constexpr int kTsCursor = 5;
 constexpr int kTsPanel = 6;   // the music side panel's layer pass (stage S2)
+constexpr int kTsMusic = 11;  // a maximized music player's layer pass (after the video pairs)
+constexpr int kTsStats = 12;  // the performance overlay's image (when its text changes)
 constexpr int kTsVideo0 = 7;
 constexpr int kTsVideoPairs = 4;
 
@@ -1308,6 +1369,7 @@ VulkanRenderer::~VulkanRenderer() {
         clearCardThumbnails();
         for (int c = 0; c < kStripThumbSlots; ++c) releaseStripThumb(c);
         for (int slot = 0; slot < kMaxVideoSlots; ++slot) {
+            retirePictureDepth(slot);
             releaseWebTexture(slot);
             webTex_[slot].set = VK_NULL_HANDLE;  // freed with the pool
         }
@@ -1341,6 +1403,11 @@ VulkanRenderer::~VulkanRenderer() {
         }
         releaseThumbSlot(kScrubThumbSlot);
         for (int s = 0; s < kMaxVideoSlots; ++s) releaseThumbSlot(kSubPicThumbSlot + s);
+        for (VkPipeline p : {picture3dPipelineLayer_, picture3dPipeline_, picture3dPipeline1x_}) {
+            if (p != VK_NULL_HANDLE) vkDestroyPipeline(device_, p, nullptr);
+        }
+        if (picture3dLayout_ != VK_NULL_HANDLE) vkDestroyPipelineLayout(device_, picture3dLayout_, nullptr);
+        if (picture3dSetLayout_ != VK_NULL_HANDLE) vkDestroyDescriptorSetLayout(device_, picture3dSetLayout_, nullptr);
         if (thumbPipeline_ != VK_NULL_HANDLE)
             vkDestroyPipeline(device_, thumbPipeline_, nullptr);
         if (textPipeline_ != VK_NULL_HANDLE)
@@ -1356,6 +1423,7 @@ VulkanRenderer::~VulkanRenderer() {
         // UI composition layer resources.
         destroyLayerTargets(uiLayerTargets_);
         destroyLayerTargets(musicPanelTargets_);
+        destroyLayerTargets(statsTargets_);
         destroyLayerTargets(cursorTargets_);
         destroyLayerTargets(beamTargets_);
         for (BarLayer& b : barLayers_) destroyLayerTargets(b.targets);
@@ -2858,7 +2926,8 @@ void VulkanRenderer::setScreenSubtitlePicture(int slot, uint64_t id, const uint8
 }
 
 bool VulkanRenderer::uploadThumbTexture(CardThumbnail& t, const std::string& path,
-                                        const uint8_t* rgba, int width, int height, uint64_t version) {
+                                        const uint8_t* rgba, int width, int height, uint64_t version,
+                                        bool mips) {
     if (!rgba || width <= 0 || height <= 0 || textPool_ == VK_NULL_HANDLE || textSetLayout_ == VK_NULL_HANDLE) {
         return false;
     }
@@ -2912,11 +2981,13 @@ bool VulkanRenderer::uploadThumbTexture(CardThumbnail& t, const std::string& pat
     ii.imageType = VK_IMAGE_TYPE_2D;
     ii.format = VK_FORMAT_R8G8B8A8_UNORM;
     ii.extent = {static_cast<uint32_t>(width), static_cast<uint32_t>(height), 1};
-    ii.mipLevels = 1;
+    const uint32_t levels = mips ? mipLevelsFor(width, height) : 1u;
+    ii.mipLevels = levels;
     ii.arrayLayers = 1;
     ii.samples = VK_SAMPLE_COUNT_1_BIT;
     ii.tiling = VK_IMAGE_TILING_OPTIMAL;
-    ii.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    ii.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+               (levels > 1 ? VkImageUsageFlags{VK_IMAGE_USAGE_TRANSFER_SRC_BIT} : 0u);
     ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     if (vkCreateImage(device_, &ii, nullptr, &t.image) != VK_SUCCESS) {
@@ -2946,7 +3017,7 @@ bool VulkanRenderer::uploadThumbTexture(CardThumbnail& t, const std::string& pat
     toDst.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     toDst.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     toDst.image = t.image;
-    toDst.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    toDst.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, levels, 0, 1};
     toDst.srcAccessMask = 0;
     toDst.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
     vkCmdPipelineBarrier(uploadCmd_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
@@ -2956,13 +3027,7 @@ bool VulkanRenderer::uploadThumbTexture(CardThumbnail& t, const std::string& pat
     region.imageExtent = {static_cast<uint32_t>(width), static_cast<uint32_t>(height), 1};
     vkCmdCopyBufferToImage(uploadCmd_, staging, t.image,
                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
-    VkImageMemoryBarrier toRead = toDst;
-    toRead.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-    toRead.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    toRead.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-    toRead.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-    vkCmdPipelineBarrier(uploadCmd_, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                         VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &toRead);
+    recordMipChain(uploadCmd_, t.image, width, height, levels);
     vkEndCommandBuffer(uploadCmd_);
     VkSubmitInfo su{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     su.commandBufferCount = 1;
@@ -2977,7 +3042,7 @@ bool VulkanRenderer::uploadThumbTexture(CardThumbnail& t, const std::string& pat
     iv.image = t.image;
     iv.viewType = VK_IMAGE_VIEW_TYPE_2D;
     iv.format = VK_FORMAT_R8G8B8A8_UNORM;
-    iv.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    iv.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, levels, 0, 1};
     if (vkCreateImageView(device_, &iv, nullptr, &t.view) != VK_SUCCESS) return false;
 
     if (t.set == VK_NULL_HANDLE) {
@@ -3041,6 +3106,7 @@ void VulkanRenderer::destroyWebUpload(WebTexture& t) {
 // Moves the image / view out of the slot: it may still be sampled by submissions already queued, so
 // it is destroyed later by reapRetiredWeb(), never under the GPU and never with a device-wide wait.
 void VulkanRenderer::retireWebImage(int slot) {
+    retirePictureDepth(slot);  // (its descriptor set points at this view)
     WebTexture& t = webTex_[slot];
     if (t.image != VK_NULL_HANDLE || t.memory != VK_NULL_HANDLE || t.view != VK_NULL_HANDLE) {
         retiredWeb_.push_back({t.image, t.memory, t.view, t.set});
@@ -3177,7 +3243,8 @@ void VulkanRenderer::releaseStripThumb(int slot) {
 // A filmstrip cell does what the picture path does: the frame thread records and submits the copy and
 // goes on drawing (the upload is on the same queue, so this frame's render already sees the image); it
 // never waits for it. A cell whose previous copy is still running is simply retried on a later frame.
-void VulkanRenderer::updateFilmstripThumbnail(const std::string& key, const uint8_t* rgba, int width, int height) {
+void VulkanRenderer::updateFilmstripThumbnail(const std::string& key, const uint8_t* rgba, int width, int height,
+                                              bool mips) {
     if (key.empty() || !rgba || width <= 0 || height <= 0 || device_ == VK_NULL_HANDLE ||
         textPool_ == VK_NULL_HANDLE || textSetLayout_ == VK_NULL_HANDLE) {
         return;
@@ -3296,11 +3363,13 @@ void VulkanRenderer::updateFilmstripThumbnail(const std::string& key, const uint
     ii.imageType = VK_IMAGE_TYPE_2D;
     ii.format = VK_FORMAT_R8G8B8A8_UNORM;
     ii.extent = {static_cast<uint32_t>(width), static_cast<uint32_t>(height), 1};
-    ii.mipLevels = 1;
+    const uint32_t levels = mips ? mipLevelsFor(width, height) : 1u;
+    ii.mipLevels = levels;
     ii.arrayLayers = 1;
     ii.samples = VK_SAMPLE_COUNT_1_BIT;
     ii.tiling = VK_IMAGE_TILING_OPTIMAL;
-    ii.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    ii.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+               (levels > 1 ? VkImageUsageFlags{VK_IMAGE_USAGE_TRANSFER_SRC_BIT} : 0u);
     ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     if (vkCreateImage(device_, &ii, nullptr, &t.image) != VK_SUCCESS) {
@@ -3330,7 +3399,7 @@ void VulkanRenderer::updateFilmstripThumbnail(const std::string& key, const uint
     toDst.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     toDst.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     toDst.image = t.image;
-    toDst.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    toDst.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, levels, 0, 1};
     toDst.srcAccessMask = 0;
     toDst.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
     vkCmdPipelineBarrier(t.uploadCmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
@@ -3340,13 +3409,7 @@ void VulkanRenderer::updateFilmstripThumbnail(const std::string& key, const uint
     region.imageExtent = {static_cast<uint32_t>(width), static_cast<uint32_t>(height), 1};
     vkCmdCopyBufferToImage(t.uploadCmd, t.uploadStaging, t.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
                            &region);
-    VkImageMemoryBarrier toRead = toDst;
-    toRead.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-    toRead.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    toRead.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-    toRead.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-    vkCmdPipelineBarrier(t.uploadCmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0,
-                         0, nullptr, 0, nullptr, 1, &toRead);
+    recordMipChain(t.uploadCmd, t.image, width, height, levels);
     vkEndCommandBuffer(t.uploadCmd);
     VkSubmitInfo su{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     su.commandBufferCount = 1;
@@ -3360,7 +3423,7 @@ void VulkanRenderer::updateFilmstripThumbnail(const std::string& key, const uint
     iv.image = t.image;
     iv.viewType = VK_IMAGE_VIEW_TYPE_2D;
     iv.format = VK_FORMAT_R8G8B8A8_UNORM;
-    iv.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    iv.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, levels, 0, 1};
     if (vkCreateImageView(device_, &iv, nullptr, &t.view) != VK_SUCCESS) {
         t.view = VK_NULL_HANDLE;
         return;
@@ -3393,7 +3456,7 @@ void VulkanRenderer::updateFilmstripThumbnail(const std::string& key, const uint
 bool VulkanRenderer::updateMusicRowCover(const std::string& key, const uint8_t* rgba, int width, int height) {
     if (key.empty()) return false;
     const std::string thumbKey = musicRowCoverThumbKey(key);
-    updateFilmstripThumbnail(thumbKey, rgba, width, height);
+    updateFilmstripThumbnail(thumbKey, rgba, width, height, /*mips=*/true);  // (shown at a fraction of its size)
     return stripThumbFind(thumbKey) >= 0;
 }
 
@@ -3414,6 +3477,10 @@ void VulkanRenderer::setPictureSlot(int slot, bool on) {
     if (pictureSlots_[slot] == on) return;
     pictureSlots_[slot] = on;
     webSlots_[slot] = on;  // (the web texture path draws it)
+    if (!on) {
+        clearPictureDepth(slot);
+        pictureDepth_[slot].state.enabled = false;
+    }
     if (!on) screenProgress_[slot] = -1.0f;
     if (!on && device_ != VK_NULL_HANDLE) {
         // A picture texture and its staging memory go back, without idling the device over a close.
@@ -3625,6 +3692,7 @@ void VulkanRenderer::updateWebFrame(int slot, const uint8_t* rgba, int width, in
     }
     t.uploadPending = true;
     t.initialized = true;
+    retirePictureDepth(slot);  // (a map belongs to the picture before this one)
     ++frameSerial_[slot];
 }
 
@@ -4094,7 +4162,11 @@ void VulkanRenderer::setSettings(bool visible, const std::string& title,
 
 void VulkanRenderer::setStats(bool visible, const std::vector<std::string>& lines) {
     statsVisible_ = visible;
-    statsLines_ = lines;
+    if (!visible) {
+        statsLines_.clear();
+    } else if (statsLines_ != lines) {
+        statsLines_ = lines;
+    }
 }
 
 void VulkanRenderer::setControllers(const ControllerVis& left,
@@ -4855,7 +4927,7 @@ void VulkanRenderer::updatePointer() {
         }
 
         // The Now Playing strip at the dock's bottom (background music): its |< || >| (while a screen is
-        // open), the arrow tab and the cover / title zone; the bare band catches the laser.
+        // open), the panel button and the cover / title zone; the bare band catches the laser.
         if (miniPlayer_.active) {
             const dock::StripHit sh = dock::hitTestMusicStrip(hx, hyy, screenControlsVisible_, miniPlayer_.showTransport,
                                                               miniPlayer_.duration > 0.0);
@@ -5179,7 +5251,7 @@ bool VulkanRenderer::initText() {
     dl.pBindings = &lb;
     PIXELVR_VK_CHECK(
         vkCreateDescriptorSetLayout(device_, &dl, nullptr, &textSetLayout_));
-    VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 200};
+    VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 224};  // (a picture in 3D needs three)
     VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     dp.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
     dp.maxSets = 200;  // (text, cards, the music views' big covers and the filmstrip's kStripThumbSlots thumbnails, the queue's row covers)
@@ -5379,6 +5451,7 @@ void VulkanRenderer::renderLayersBefore(XrContext& xr, const XrView* views, uint
     // The music side panel: its state now (hit tests and the eye passes use it), its own layer once
     // this function is done (whichever way it leaves: the panel may show while the dock is hidden).
     updateMusicPanelState();
+    renderStatsLayer(xr);
     struct MusicPanelAfter {
         VulkanRenderer* r;
         XrContext& xr;
@@ -5564,7 +5637,7 @@ void VulkanRenderer::updateMusicCover(int viewSlot, const std::string& key, cons
     // (updateCardThumbnail takes slots up to kMiniPlayerThumbSlot: the big covers have their own.)
     const int ts = musicCoverThumbSlot(viewSlot);
     if (ts < 0 || !rgba || width <= 0 || height <= 0) return;
-    if (!uploadThumbTexture(cardThumbs_[ts], key, rgba, width, height, serial)) return;
+    if (!uploadThumbTexture(cardThumbs_[ts], key, rgba, width, height, serial, /*mips=*/true)) return;
     musicCoverW_[viewSlot] = width;
     musicCoverH_[viewSlot] = height;
     // Its mean colour (sampled on a coarse grid; sRGB averaged as it is): the glow behind the cover.
@@ -5615,9 +5688,25 @@ void VulkanRenderer::updateMusicPanelState() {
     const bool dockShown = controlBarVisible_ && !hubOpen && !overlay;
     const MusicPanel& p = musicPanel_;
     // The hub / a dialog hides the panel at once (its open flag is kept: it comes back with the dock).
-    const bool gate = p.visible && miniPlayer_.active && musicViews_[kMusicPanelViewSlot].active && !hubOpen &&
-                      !overlay;
-    if (!gate) {
+    // It waits, pushed in, while the hub plays its closing animation (the dock waits for that as well), then
+    // slides out from the dock as it does for its button: one way to appear after the hub, a dialog, and for
+    // music that just started or left a screen. (A dock that faded brings it back by fading.)
+    const auto panelUp = [](const PanelFlags& f) {
+        return f.browser || f.settings || f.downloads || f.actionMenu || f.keyboard;
+    };
+    const bool closing = uiLayerLive() && (panelUp(shownFlags_) || (closingHub_ && closeAnim_ > 0.0f));
+    const bool music = miniPlayer_.active && musicViews_[kMusicPanelViewSlot].active;
+    const bool gate = p.visible && music && !hubOpen && !overlay && !closing;
+    if (!music || hubOpen || overlay || closing) musicPanelSlideIn_ = true;
+    if (musicPanelSlideIn_ && gate && (dockShown || p.pinned)) {
+        musicPanelSlideIn_ = false;
+        musicPanelAnim_ = 0.0f;
+        musicPanelAlpha_ = 1.0f;
+    }
+    if (musicPanelSlideIn_) {
+        musicPanelAnim_ = 0.0f;
+        musicPanelAlpha_ = 0.0f;
+    } else if (!gate) {
         musicPanelAnim_ = p.open ? 1.0f : 0.0f;
         musicPanelAlpha_ = 0.0f;
     } else {
@@ -5634,6 +5723,7 @@ void VulkanRenderer::updateMusicPanelState() {
     // One symmetric curve for both directions (smoothstep): the drawer never jumps when it is turned
     // round mid-slide (a curve chosen by the target state would map the same t to another position).
     const float e = t * t * (3.0f - 2.0f * t);
+    musicPanelEase_ = e;
     musicPanelDrawn_ = gate && e > 0.002f && musicPanelAlpha_ > 0.002f;
     musicPanelOnEye_ = musicPanelDrawn_ && !(uiLayerLive() && musicPanelLayerReady_);
     if (musicPanelOnEye_ && e < 0.5f) musicPanelDrawn_ = musicPanelOnEye_ = false;  // (no drawer in the eye passes)
@@ -5656,6 +5746,77 @@ void VulkanRenderer::updateMusicPanelState() {
         musicHoverSlot_ = -1;
         musicHoverId_ = kMusicNone;
     }
+}
+
+// What the Queue / Lyrics bodies show (the side panel's and a maximized player's), for their content keys.
+void VulkanRenderer::appendMusicBodyKey(std::string& k, const MusicView& mv) const {
+    auto add = [&](const std::string& s) {
+        k += s;
+        k += '\x1f';
+    };
+    auto num = [&](long long v) { add(std::to_string(v)); };
+    add(mv.playlistName);
+    num(mv.playlistEdited);
+    add(mv.queueInfo);
+    num(mv.first);
+    num(mv.count);
+    num(mv.lyricsTab);
+    num(mv.lyricsAvailable);
+    num(mv.lyricsSynced);
+    num(mv.lyricsOnline);
+    num(mv.lyricsFromOnline);
+    num(static_cast<long long>(mv.lyricSerial));
+    num(mv.lyricCount);
+    for (const MusicView::Row& row : mv.rows) {
+        add(row.title);
+        add(row.artist);
+        add(row.duration);
+        num(row.current);
+        add(row.coverKey);
+        num(musicRowCoverReady(row.coverKey));
+    }
+    num(mv.paused);
+    // R2 / R3: the queue list's state, the drag.
+    num(mv.current);
+    num(mv.playedFolded);
+    num(mv.shuffle);
+    num(mv.nextIndex);
+    num(mv.firstItem);
+    add(mv.nowTimes);
+    num(mv.saving);
+    num(mv.dragRow);
+    if (mv.dragRow >= 0) {
+        add(mv.dragData.title);
+        num(musicDragGap_);
+        num(std::lround(musicDragY_ * 500.0f));
+        num(musicDragInside_);
+    }
+    // R4: the lyrics' window, the sounding / focused line, the Current line pill. Smooth lyrics (lyrics plan
+    // 2026-12-21): the held line and the emphasis fades, quantised. They change only while something
+    // moves (a line's glide, a highlight fade, a slide after a jump, the stick, the fade-in), so the panel
+    // redraws every frame then and not at all in between or while paused. (The window's text is the
+    // content serial plus the first line: no per-frame copy of every line into the key.)
+    num(static_cast<long long>(mv.lyricContent));
+    num(mv.lyricFirst);
+    num(mv.lyricActive);
+    num(mv.lyricFocus);
+    num(mv.lyricScrolled);
+    num(static_cast<long long>(mv.lyricRows.size()));
+    if (mv.lyricsSynced) {
+        num(std::lround(mv.lyricDisplayed * 512.0f));
+        for (std::size_t i = 0; i < mv.lyricEmph.size(); ++i) {
+            const long q = std::lround(mv.lyricEmph[i] * 128.0f);
+            if (q != 0) {
+                num(static_cast<long long>(i));
+                num(q);
+            }
+        }
+        num(std::lround(mv.lyricAlpha * 64.0f));
+        num(mv.lyricGapLine);
+        num(std::lround(mv.lyricGapFill * 3.0f));
+    }
+    num(mv.lyricsTools);
+    num(mv.lyricsNudgeMs);
 }
 
 // Everything the panel's image shows: a new image is drawn only when this changes.
@@ -5692,71 +5853,10 @@ std::string VulkanRenderer::musicPanelContentKey() const {
     add(mv.album);
     add(mv.formatLine);
     if (p.tab != static_cast<int>(MusicPanelTab::Now)) {
-        add(mv.playlistName);
-        num(mv.playlistEdited);
-        add(mv.queueInfo);
-        num(mv.first);
-        num(mv.count);
-        num(mv.lyricsTab);
-        num(mv.lyricsAvailable);
-        num(mv.lyricsSynced);
-        num(mv.lyricsOnline);
-        num(mv.lyricsFromOnline);
-        num(static_cast<long long>(mv.lyricSerial));
-        num(mv.lyricCount);
-        for (const MusicView::Row& row : mv.rows) {
-            add(row.title);
-            add(row.artist);
-            add(row.duration);
-            num(row.current);
-            add(row.coverKey);
-            num(musicRowCoverReady(row.coverKey));
-        }
-        num(mv.paused);
-        // R2 / R3: the queue list's state, the drag, and the playing row's equaliser (a few steps a second).
-        num(mv.current);
-        num(mv.playedFolded);
-        num(mv.shuffle);
-        num(mv.nextIndex);
-        num(mv.firstItem);
-        add(mv.nowTimes);
-        num(mv.saving);
-        num(mv.dragRow);
-        if (mv.dragRow >= 0) {
-            add(mv.dragData.title);
-            num(musicDragGap_);
-            num(std::lround(musicDragY_ * 500.0f));
-            num(musicDragInside_);
-        }
+        appendMusicBodyKey(k, mv);
         if (p.tab == static_cast<int>(MusicPanelTab::Queue) && !mv.paused) {
             num(static_cast<long long>(std::floor(std::max(0.0, p.elapsed) * 3.0)));
         }
-        // R4: the lyrics' window, the sounding / focused line, the Current line pill. Smooth lyrics (lyrics plan
-        // 2026-12-21): the held line and the emphasis fades, quantised. They change only while something
-        // moves (a line's glide, a highlight fade, a slide after a jump, the stick, the fade-in), so the panel
-        // redraws every frame then and not at all in between or while paused. (The window's text is the
-        // content serial plus the first line: no per-frame copy of every line into the key.)
-        num(static_cast<long long>(mv.lyricContent));
-        num(mv.lyricFirst);
-        num(mv.lyricActive);
-        num(mv.lyricFocus);
-        num(mv.lyricScrolled);
-        num(static_cast<long long>(mv.lyricRows.size()));
-        if (mv.lyricsSynced) {
-            num(std::lround(mv.lyricDisplayed * 512.0f));
-            for (std::size_t i = 0; i < mv.lyricEmph.size(); ++i) {
-                const long q = std::lround(mv.lyricEmph[i] * 128.0f);
-                if (q != 0) {
-                    num(static_cast<long long>(i));
-                    num(q);
-                }
-            }
-            num(std::lround(mv.lyricAlpha * 64.0f));
-            num(mv.lyricGapLine);
-            num(std::lround(mv.lyricGapFill * 3.0f));
-        }
-        num(mv.lyricsTools);
-        num(mv.lyricsNudgeMs);
     }
     // R5: the big cover (its picture as uploaded, matched by key).
     add(mv.coverKey);
@@ -5865,6 +5965,216 @@ void VulkanRenderer::renderMusicPanelLayer(XrContext& xr, const XrView* views, u
     musicPanelLayerPending_ = true;
 }
 
+// ---- The performance overlay's layers (gfx/stats_layer.hpp) ----
+
+// (drawString's rule for small text at this Text Size: the layer shows the same face as the eye buffers.)
+bool VulkanRenderer::statsTextBold() const {
+    return fontAtlasBold_.ok && stats::kLineH * (1.2f / std::clamp(uiTextScale_, 0.85f, 1.75f)) < kSmallTextLine;
+}
+
+// Once per frame, before the eye passes: makes / releases the image and draws it when the text changed.
+void VulkanRenderer::renderStatsLayer(XrContext& xr) {
+    using namespace math;
+    statsLayerReady_ = false;
+    if (!statsVisible_) {
+        if (statsSwapchain_.handle != XR_NULL_HANDLE) {
+            vkDeviceWaitIdle(device_);
+            destroyLayerTargets(statsTargets_);
+            xr.destroyLayerSwapchain(statsSwapchain_);
+        }
+        statsDrawn_.clear();
+        statsLayerFailed_ = statsNoRoomLogged_ = false;
+        return;
+    }
+    // (The last frame's screens: a first one shows the text in the eye buffers for one frame more.)
+    bool screens = false;
+    for (const bool l : screenLayerLive_) screens = screens || l;
+    if (!screens || hubOrDialogUp() || !uiLayerLive() || !textReady_ || statsLines_.empty() || statsLayerFailed_ ||
+        glyphMapped_[3] == nullptr || !xr.locateEyesInHead(statsEyes_)) {
+        return;
+    }
+    if (statsSwapchain_.handle == XR_NULL_HANDLE) {
+        statsDrawn_.clear();
+        if (!xr.createLayerSwapchain(static_cast<int64_t>(colorFormat_), stats::kImageW, stats::kImageH, statsSwapchain_) ||
+            !createLayerTargets(statsSwapchain_, statsTargets_)) {
+            destroyLayerTargets(statsTargets_);
+            xr.destroyLayerSwapchain(statsSwapchain_);
+            statsLayerFailed_ = true;
+            PIXELVR_LOG_WARN("Performance overlay layer unavailable; the eye buffers draw it");
+            return;
+        }
+    }
+    maxLayers_ = xr.maxLayerCount();
+    const bool bold = statsTextBold();
+    if (!statsDrawn_.empty() && statsDrawn_ == statsLines_ && statsDrawnBold_ == bold) {
+        statsLayerReady_ = true;
+        return;
+    }
+
+    // A new image. (Pass slot 3 and its glyph buffer: free until renderLayersAfter, which waits for this.)
+    const uint32_t slotCb = 3;
+    if (viewFenceInFlight_[slotCb]) {
+        vkWaitForFences(device_, 1, &viewFences_[slotCb], VK_TRUE, UINT64_MAX);
+        vkResetFences(device_, 1, &viewFences_[slotCb]);
+        viewFenceInFlight_[slotCb] = false;
+    }
+    const FontAtlas& font = bold ? fontAtlasBold_ : fontAtlas_;
+    auto* glyphs = static_cast<GlyphInstance*>(glyphMapped_[slotCb]);
+    const float scale = stats::kLineH / fontAtlas_.lineHeight;
+    uint32_t count = 0;
+    float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
+    float baseline = stats::kTextY;
+    for (const std::string& line : statsLines_) {
+        float pen = stats::kTextX;
+        for (std::size_t i = 0; i < line.size();) {
+            const Glyph& g = font.glyphs[nextGlyphIndexUtf8(line, i)];
+            if (g.width > 0.0f && g.height > 0.0f && count < kMaxGlyphsPerView) {
+                GlyphInstance& gi = glyphs[count++];
+                gi.rect[0] = pen + g.bearingX * scale;
+                gi.rect[1] = baseline - (g.height - g.bearingY) * scale;
+                gi.rect[2] = g.width * scale;
+                gi.rect[3] = g.height * scale;
+                gi.uv[0] = g.u0;
+                gi.uv[1] = g.v0;
+                gi.uv[2] = g.u1;
+                gi.uv[3] = g.v1;
+                std::memcpy(gi.color, kStatsTextCol, sizeof(gi.color));
+                x0 = std::min(x0, gi.rect[0]);
+                y0 = std::min(y0, gi.rect[1]);
+                x1 = std::max(x1, gi.rect[0] + gi.rect[2]);
+                y1 = std::max(y1, gi.rect[1] + gi.rect[3]);
+            }
+            pen += g.advance * scale;
+        }
+        baseline -= stats::kLineH * stats::kLineStep;
+    }
+    const stats::Window win = stats::windowFor(x0, y0, x1, y1);
+    if (count == 0 || win.pw <= 0 || win.ph <= 0) return;
+
+    statsLayerReady_ = !statsDrawn_.empty();  // (should anything fail: the last image once more)
+    uint32_t imageIndex = 0;
+    if (!xr.acquireLayerImage(statsSwapchain_, imageIndex)) return;
+    commandBuffer_ = viewCommandBuffers_[slotCb];
+    vkResetCommandBuffer(commandBuffer_, 0);
+    VkCommandBufferBeginInfo beginInfo{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    bool drawn = false;
+    if (imageIndex < statsTargets_.framebuffers.size() && vkBeginCommandBuffer(commandBuffer_, &beginInfo) == VK_SUCCESS) {
+        const int ts = gpuTimerBegin(commandBuffer_, kTsStats);
+        VkClearValue clear{};
+        VkRenderPassBeginInfo rp{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+        rp.renderPass = uiLayerPass_;
+        rp.framebuffer = statsTargets_.framebuffers[imageIndex];
+        // (One more column and row cleared than shown: the compositor's filter reads half of it.)
+        rp.renderArea = {{0, 0}, {static_cast<uint32_t>(win.pw + 1), static_cast<uint32_t>(win.ph + 1)}};
+        rp.clearValueCount = 1;
+        rp.pClearValues = &clear;
+        vkCmdBeginRenderPass(commandBuffer_, &rp, VK_SUBPASS_CONTENTS_INLINE);
+        const VkViewport vp{0.0f, 0.0f, static_cast<float>(win.pw), static_cast<float>(win.ph), 0.0f, 1.0f};
+        vkCmdSetViewport(commandBuffer_, 0, 1, &vp);
+        const VkRect2D sc{{0, 0}, {static_cast<uint32_t>(win.pw), static_cast<uint32_t>(win.ph)}};
+        vkCmdSetScissor(commandBuffer_, 0, 1, &sc);
+        vkCmdBindPipeline(commandBuffer_, VK_PIPELINE_BIND_POINT_GRAPHICS, textPipelineLayer_);
+        const VkDescriptorSet set = bold ? textSetBold_ : textSet_;
+        vkCmdBindDescriptorSets(commandBuffer_, VK_PIPELINE_BIND_POINT_GRAPHICS, textPipelineLayout_, 0, 1, &set, 0,
+                                nullptr);
+        const VkDeviceSize off = 0;
+        vkCmdBindVertexBuffers(commandBuffer_, 0, 1, &glyphBuffer_[slotCb], &off);
+        TextPush push{};
+        const Mat4 ortho = orthographicVulkan(win.cx - win.hw, win.cx + win.hw, win.cy - win.hh, win.cy + win.hh);
+        std::memcpy(push.mvp, ortho.m, sizeof(push.mvp));
+        vkCmdPushConstants(commandBuffer_, textPipelineLayout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                           0, sizeof(TextPush), &push);
+        vkCmdDraw(commandBuffer_, 6, count, 0, 0);
+        vkCmdEndRenderPass(commandBuffer_);
+        gpuTimerEnd(commandBuffer_, ts);
+        if (vkEndCommandBuffer(commandBuffer_) == VK_SUCCESS) {
+            VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+            submit.commandBufferCount = 1;
+            submit.pCommandBuffers = &commandBuffer_;
+            drawn = vkQueueSubmit(queue_, 1, &submit, viewFences_[slotCb]) == VK_SUCCESS;
+        }
+    }
+    xr.releaseLayerImage(statsSwapchain_);
+    if (drawn) {
+        viewFenceInFlight_[slotCb] = true;
+        statsDrawn_ = statsLines_;
+        statsDrawnBold_ = bold;
+        statsWindow_ = win;
+    } else {
+        statsDrawn_.clear();  // (the image just released holds nothing: drawn again next frame)
+    }
+    statsLayerReady_ = drawn;
+}
+
+// The hub and the dialogs keep covering the text, as before (over them it would run right across the lists).
+bool VulkanRenderer::hubOrDialogUp() const {
+    return browserVisible_ || settingsVisible_ || downloadsVisible_ || actionMenu_.visible || keyboardModal_.visible ||
+           (closingHub_ && closeAnim_ > 0.0f);
+}
+
+// Counted as drawn this frame, a little high rather than low (a cursor or a hand may add nothing after all).
+int VulkanRenderer::layersThisFrame() const {
+    int n = 1;  // the projection layer
+    for (int slot = 0; slot < kMaxVideoSlots; ++slot) {
+        if (!screenLayerLive_[slot]) continue;
+        if (musicViews_[slot].active) {
+            ++n;
+            continue;
+        }
+        const bool web = webSlots_[slot] && webTex_[slot].initialized;
+        const bool stereo = web ? pictureStereo(slot)
+                                : depth3dActive(slot) ||
+                                      (slot == 0 ? stereoMode_ : screenPlacements_[slot].stereo) != StereoMode::Mono;
+        n += stats::screenLayers(stereo, pictureSlots_[slot] && screenProgress_[slot] >= 0.0f);
+    }
+    n += (uiLayerPending_ ? 1 : 0) + (musicPanelLayerPending_ ? 1 : 0);
+    n += modelLayerThisFrame_ ? 2 : 0;
+    for (int h = 0; h < 2; ++h) n += (controllers_[h].active && laserOn_[h]) ? 1 : 0;  // the beam
+    n += pointerActive_ ? 1 : 0;                                                       // the cursor
+    return n;
+}
+
+bool VulkanRenderer::statsLayerWanted() {
+    if (!statsVisible_ || !statsLayerReady_ || !uiLayerLive()) return false;
+    bool screens = false;
+    for (const bool l : screenLayerLive_) screens = screens || l;
+    if (!screens) return false;  // (360 / 180, the hub alone: nothing hides the text in the eye buffers)
+    if (hubOrDialogUp()) return false;
+    const int others = layersThisFrame();
+    statsOthers_ = others;
+    if (stats::fits(others, maxLayers_)) return true;
+    if (!statsNoRoomLogged_) {
+        statsNoRoomLogged_ = true;
+        PIXELVR_LOG_INFO("Performance overlay: no layer free (%d of %u in use), drawn under the screens", others, maxLayers_);
+    }
+    return false;
+}
+
+void VulkanRenderer::submitStatsLayer(std::vector<CompositionLayer>& out) {
+    if (!statsOnLayer_) return;
+    statsOnLayer_ = false;
+    using namespace math;
+    constexpr float d = stats::kDist;
+    for (int e = 0; e < 2; ++e) {
+        const XrPosef& eye = statsEyes_[e];
+        const Quat q{eye.orientation.x, eye.orientation.y, eye.orientation.z, eye.orientation.w};
+        const Vec3 c = Vec3{eye.position.x, eye.position.y, eye.position.z} +
+                       rotate(q, Vec3{statsWindow_.cx * d, statsWindow_.cy * d, -d});
+        CompositionLayer cl;
+        cl.swapchain = statsSwapchain_.handle;
+        cl.blend = true;
+        cl.headLocked = true;
+        cl.eye = e == 0 ? XR_EYE_VISIBILITY_LEFT : XR_EYE_VISIBILITY_RIGHT;
+        cl.pose.orientation = eye.orientation;
+        cl.pose.position = {c.x, c.y, c.z};
+        cl.width = 2.0f * statsWindow_.hw * d;
+        cl.height = 2.0f * statsWindow_.hh * d;
+        cl.imageRect = {{0, 0}, {statsWindow_.pw, statsWindow_.ph}};
+        out.push_back(cl);
+    }
+}
+
 VulkanRenderer::PanelFlags VulkanRenderer::currentPanelFlags() const {
     PanelFlags f;
     f.browser = browserVisible_;
@@ -5885,6 +6195,195 @@ void VulkanRenderer::applyPanelFlags(const PanelFlags& f) {
     controlBarVisible_ = f.controlBar;
 }
 
+// Everything a maximized player's image shows: a new image is drawn only when this changes.
+std::string VulkanRenderer::musicScreenContentKey(int slot) const {
+    const MusicView& mv = musicViews_[slot];
+    const MusicViewLayout& ml = musicLayouts_[slot];
+    const ScreenLayer& L = screenLayers_[slot];
+    std::string k;
+    k.reserve(1024);
+    auto add = [&](const std::string& s) {
+        k += s;
+        k += '\x1f';
+    };
+    auto num = [&](long long v) { add(std::to_string(v)); };
+    // The image and the layout (a function of these and the Text Size), the backdrop's frame.
+    num(L.musicW);
+    num(L.musicH);
+    num(static_cast<long long>(ml.cls));
+    num(std::lround(ml.effectiveBodyH * 100000.0f));
+    num(std::lround(ml.minTarget * 100000.0f));
+    num(static_cast<long long>(frameSerial_[slot]));
+    const MusicPanelTab shown = musicScreenShownTab(ml, static_cast<MusicPanelTab>(std::clamp(mv.tab, 0, 2)));
+    num(static_cast<long long>(shown));
+    add(mv.title);
+    add(mv.artist);
+    add(mv.album);
+    add(mv.formatLine);
+    add(mv.status);
+    num(mv.paused);
+    num(mv.repeat);
+    num(mv.shuffle);
+    num(mv.canMinimize);
+    num(mv.muted);
+    num(std::lround(mv.volume * 200.0f));
+    num(mv.hasUpNext);
+    if (mv.hasUpNext) {
+        add(mv.upNext.title);
+        add(mv.upNext.artist);
+        add(mv.upNext.duration);
+        add(mv.upNext.coverKey);
+        num(musicRowCoverReady(mv.upNext.coverKey));
+    }
+    // The position: the times each second, the timeline about a texel at a time (at most ten times a second;
+    // a timeline drag follows the laser).
+    num(static_cast<long long>(std::floor(std::max(0.0, mv.elapsed))));
+    num(std::llround(mv.duration * 10.0));
+    if (mv.duration > 0.0) {
+        const double step = mv.seeking ? mv.duration / 4096.0 : std::max(0.1, mv.duration / std::max(L.musicW, 256));
+        num(static_cast<long long>(std::floor(std::max(0.0, mv.elapsed) / step)));
+    }
+    add(mv.playlistName);
+    num(mv.current);
+    num(mv.count);
+    if (shown != MusicPanelTab::Now) {
+        appendMusicBodyKey(k, mv);
+        if (shown == MusicPanelTab::Queue && !mv.paused) {  // the playing row's equaliser (the clock it is drawn by)
+            const auto now = std::chrono::steady_clock::now().time_since_epoch();
+            num(static_cast<long long>(std::floor(std::chrono::duration<double>(now).count() * 3.0)));
+        }
+    }
+    add(mv.coverKey);
+    {
+        const CardThumbnail& c = cardThumbs_[musicCoverThumbSlot(slot)];
+        num(c.ready ? static_cast<long long>(c.version) + 1 : 0);
+        add(c.ready ? c.path : std::string());
+    }
+    num(musicHoverSlot_ == slot ? musicHoverId_ : -1);
+    // The screen's number, the look.
+    num(multiScreenActive_ && screenNumbersOn_ ? 1 + (slot == selectedScreen_ ? 1 : 0) : 0);
+    num(std::lround(uiTextScale_ * 100.0f));
+    num(std::lround(uiOpacity_ * 100.0f));
+    num(panelStyle_);
+    for (int i = 0; i < 3; ++i) {
+        num(std::lround(themeAccentRgb_[i] * 255.0f));
+        num(std::lround(themeTextRgb_[i] * 255.0f));
+    }
+    return k;
+}
+
+// Row covers on view stay "drawn now" while the image that shows them is only shown again (else their slots
+// could go to other pictures).
+void VulkanRenderer::touchMusicRowCovers(const MusicView& mv) {
+    const auto now = std::chrono::steady_clock::now();
+    auto touch = [&](const std::string& key) {
+        if (key.empty()) return;
+        const int ti = stripThumbFind(musicRowCoverThumbKey(key));
+        if (ti >= 0) stripThumbs_[ti].drawnAt = now;
+    };
+    for (const MusicView::Row& r : mv.rows) touch(r.coverKey);
+    if (mv.hasUpNext) touch(mv.upNext.coverKey);
+}
+
+bool VulkanRenderer::renderMusicScreenLayer(XrContext& xr, int slot, const XrView* views, uint32_t viewCount) {
+    using namespace math;
+    ScreenLayer& L = screenLayers_[slot];
+    const ScreenHitInfo& sh = screenHit_[slot];
+    const XrView& v0 = views[0];
+    const XrView& v1 = views[viewCount > 1 ? 1 : 0];
+    const Vec3 head{0.5f * (v0.pose.position.x + v1.pose.position.x),
+                    0.5f * (v0.pose.position.y + v1.pose.position.y),
+                    0.5f * (v0.pose.position.z + v1.pose.position.z)};
+    // Texels wanted along each axis: 28 per degree (as every layer, ~1.3x the display's density) where the
+    // screen is seen at its largest. Per axis, so a screen seen from the side is not minified across.
+    constexpr float kTexelsPerDegree = 28.0f;
+    constexpr int kMaxW = 3072, kMaxH = 1728;
+    const Mat4 frame = multiply(translation(Vec3{sh.center[0], sh.center[1], sh.center[2]}),
+                                orientFromYawPitchRoll(sh.yaw, sh.pitch, sh.roll));
+    auto pointAt = [&](float x, float y) {
+        if (sh.bendR <= 0.0f) return transformPoint(frame, Vec3{x, y, 0.0f});
+        const float a = x / sh.bendR;
+        return transformPoint(frame, Vec3{sh.bendR * std::sin(a), y, sh.bendR * (1.0f - std::cos(a))});
+    };
+    auto degBetween = [&](const Vec3& a, const Vec3& b) {
+        const Vec3 da = a - head, db = b - head;
+        return std::atan2(length(cross(da, db)), dot(da, db)) * 57.2958f;
+    };
+    constexpr int kSegs = 8;
+    float degX = 0.0f, degY = 0.0f;
+    for (int i = 0; i < kSegs; ++i) {
+        const float t0 = -1.0f + 2.0f * static_cast<float>(i) / kSegs;
+        const float t1 = -1.0f + 2.0f * static_cast<float>(i + 1) / kSegs;
+        degX = std::max(degX, degBetween(pointAt(t0 * sh.halfW, 0.0f), pointAt(t1 * sh.halfW, 0.0f)));
+        degY = std::max(degY, degBetween(pointAt(0.0f, t0 * sh.halfH), pointAt(0.0f, t1 * sh.halfH)));
+    }
+    float wantW = degX * kSegs * kTexelsPerDegree;
+    float wantH = degY * kSegs * kTexelsPerDegree;
+    // (At most twice as many texels along one axis as along the other: the text's edge width is one number.)
+    const float aspect = sh.halfW / sh.halfH;
+    wantW = std::max(wantW, 0.5f * wantH * aspect);
+    wantH = std::max(wantH, 0.5f * wantW / aspect);
+    const float cap = std::min({1.0f, static_cast<float>(kMaxW) / wantW, static_cast<float>(kMaxH) / wantH});
+    wantW *= cap;
+    wantH *= cap;
+    // The size is held until it is off by a tenth, then stepped: no new image while the viewer sways.
+    auto settle = [](int32_t cur, float want) {
+        if (cur > 0 && want <= 1.08f * cur && want >= 0.86f * cur) return cur;
+        return std::max<int32_t>(64, (static_cast<int32_t>(want) + 31) / 32 * 32);
+    };
+    const int32_t newW = std::min(settle(L.musicW, wantW), kMaxW);
+    const int32_t newH = std::min(settle(L.musicH, wantH), kMaxH);
+    // The swapchain has room to grow, so a resize seldom rebuilds it (which waits for the GPU).
+    const bool fits = L.sc.handle != XR_NULL_HANDLE && L.sc.width >= newW && L.sc.height >= newH &&
+                      static_cast<int64_t>(L.sc.width) * L.sc.height <= 4LL * newW * newH + 1024LL * 1024;
+    if (!fits) {
+        auto room = [](int32_t v, int32_t top) { return std::min((v + v / 5 + 255) / 256 * 256, top); };
+        vkDeviceWaitIdle(device_);
+        destroyLayerTargets(L.targets);
+        if (!xr.createLayerSwapchain(static_cast<int64_t>(colorFormat_), static_cast<uint32_t>(room(newW, kMaxW)),
+                                     static_cast<uint32_t>(room(newH, kMaxH)), L.sc) ||
+            !createLayerTargets(L.sc, L.targets)) {
+            xr.destroyLayerSwapchain(L.sc);
+            destroyLayerTargets(L.targets);
+            L.musicFailed = true;  // (drawn in the eye passes from the next frame on)
+            L.musicKey.clear();
+            PIXELVR_LOG_WARN("Music player layer unavailable for screen %d: drawn in the scene", slot);
+            return false;
+        }
+        L.musicKey.clear();
+    }
+    L.musicW = newW;
+    L.musicH = newH;
+    L.drawnSerial = 0;  // (a video or page in this slot later copies its frame again)
+    L.web = false;
+    touchMusicRowCovers(musicViews_[slot]);
+
+    std::string key = musicScreenContentKey(slot);
+    if (key == L.musicKey) return true;
+    uint32_t imageIndex = 0;
+    if (!xr.acquireLayerImage(L.sc, imageIndex)) return !L.musicKey.empty();
+    if (imageIndex >= L.targets.framebuffers.size()) {
+        xr.releaseLayerImage(L.sc);
+        return !L.musicKey.empty();
+    }
+    UiLayerPass pass;
+    pass.musicScreen = slot;
+    pass.imageIndex = imageIndex;
+    pass.pw = newW;
+    pass.ph = newH;
+    // The screen's 3.2 x 1.8 model inside one transparent texel on every side: the compositor cuts a layer's
+    // outline hard, its bilinear filter then ramps the edge (as recordScreenCopy).
+    pass.hw = 1.6f * static_cast<float>(newW) / static_cast<float>(newW - 2);
+    pass.hh = 0.9f * static_cast<float>(newH) / static_cast<float>(newH - 2);
+    pass.headPos[0] = head.x;
+    pass.headPos[1] = head.y;
+    pass.headPos[2] = head.z;
+    recordView(2, imageIndex, v0, &pass);
+    xr.releaseLayerImage(L.sc);
+    L.musicKey = std::move(key);
+    return true;
+}
+
 // Flat video / browser screens as composition layers, back to front, then the
 // pointer cursor over them. Each screen's swapchain is sized to the screen's
 // angular size (about 1.4x the headset's pixel density, never above the
@@ -5892,6 +6391,12 @@ void VulkanRenderer::applyPanelFlags(const PanelFlags& f) {
 // and the compositor only ever samples near 1:1.
 void VulkanRenderer::renderLayersAfter(XrContext& xr, const XrView* views, uint32_t viewCount,
                                        std::vector<CompositionLayer>& out) {
+    // The performance overlay last, over everything, however this function is left.
+    struct StatsLast {
+        VulkanRenderer* r;
+        std::vector<CompositionLayer>& out;
+        ~StatsLast() { r->submitStatsLayer(out); }
+    } statsLast{this, out};
     // The UI layer (from renderLayersBefore) goes over the screens, under the
     // beam and cursor.
     auto submitUiLayer = [&]() {
@@ -5930,6 +6435,45 @@ void VulkanRenderer::renderLayersAfter(XrContext& xr, const XrView* views, uint3
     bool cursorPending = false;
     uint32_t cursorImage = 0;
 
+    // The app updates covers and texts right after this frame: a music pass submitted below must be done with
+    // them however this function is left.
+    struct MusicPassWait {
+        VulkanRenderer* r;
+        ~MusicPassWait() {
+            if (!r->viewFenceInFlight_[5]) return;
+            vkWaitForFences(r->device_, 1, &r->viewFences_[5], VK_TRUE, UINT64_MAX);
+            vkResetFences(r->device_, 1, &r->viewFences_[5]);
+            r->viewFenceInFlight_[5] = false;
+        }
+    } musicPassWait{this};
+
+    // Where a screen's layer sits: the screen's flat frame, or its cylinder (like quad.vert: axis bendR in
+    // front of the screen's centre). Overlapping screens (a tall browser above two others) would intersect in
+    // depth and the compositor's depth test between layers then flickers along the seam, so each layer sits
+    // 6 mm nearer the viewer than the one before it in the far-to-near order.
+    auto placeScreenLayer = [&](const ScreenHitInfo& sh, int oi, Mat4& frame) {
+        const Vec3 c{sh.center[0], sh.center[1], sh.center[2]};
+        const Vec3 toHead = normalize(head - c);
+        const Vec3 cNear = c + toHead * (0.006f * static_cast<float>(oi));
+        frame = multiply(translation(cNear), orientFromYawPitchRoll(sh.yaw, sh.pitch, sh.roll));
+        CompositionLayer cl;
+        cl.blend = true;   // edge alpha from the image's transparent border: anti-aliased outline
+        Mat4 poseMat = frame;
+        if (sh.bendR > 0.0f && uiLayerCylinder_) {
+            poseMat = multiply(frame, translation(Vec3{0.0f, 0.0f, sh.bendR}));
+            cl.cylinder = true;
+            cl.radius = sh.bendR;
+            cl.centralAngle = 2.0f * sh.halfW / sh.bendR;
+            cl.aspectRatio = sh.halfW / sh.halfH;
+        }
+        cl.width = 2.0f * sh.halfW;
+        cl.height = 2.0f * sh.halfH;
+        const Quat q = quatFromMat(poseMat);
+        cl.pose.orientation = {q.x, q.y, q.z, q.w};
+        cl.pose.position = {poseMat.m[12], poseMat.m[13], poseMat.m[14]};
+        return cl;
+    };
+
     constexpr float kTexelsPerDegree = 28.0f;
     for (int oi = 0; oi < kMaxVideoSlots; ++oi) {
         const int slot = screenDrawOrder_[oi];
@@ -5937,8 +6481,22 @@ void VulkanRenderer::renderLayersAfter(XrContext& xr, const XrView* views, uint3
         const ScreenHitInfo& sh = screenHit_[slot];
         if (!sh.valid || sh.halfW <= 0.0f || sh.halfH <= 0.0f) continue;
         ScreenLayer& L = screenLayers_[slot];
+        if (musicViews_[slot].active) {
+            // The maximized music player: its own image, redrawn when its content changes.
+            if (!renderMusicScreenLayer(xr, slot, views, viewCount)) {
+                screenLayerLive_[slot] = false;
+                continue;
+            }
+            Mat4 frame;
+            CompositionLayer cl = placeScreenLayer(sh, oi, frame);
+            cl.swapchain = L.sc.handle;
+            cl.imageRect = {{0, 0}, {L.musicW, L.musicH}};
+            out.push_back(cl);
+            continue;
+        }
         const bool web = webSlots_[slot] && webTex_[slot].initialized;
-        const bool depth3d = !web && depth3dActive(slot);
+        const bool picture3d = web && pictureStereo(slot);
+        const bool depth3d = picture3d || (!web && depth3dActive(slot));
         const VideoSlot& v = videoSlots_[slot];
         const bool ycbcr = !web && v.usingDmabuf && v.resolveImage != VK_NULL_HANDLE;
         // Source frame size (the whole frame: both views of 3D content).
@@ -5956,9 +6514,9 @@ void VulkanRenderer::renderLayersAfter(XrContext& xr, const XrView* views, uint3
         if (!web && letterboxFor(slot) > 0.0f) {
             srcH = std::max(2, static_cast<int>(std::lround(srcH * (1.0f - 2.0f * letterboxFor(slot)))));
         }
-        const StereoMode st = web ? StereoMode::Mono
-                                  : (depth3d ? StereoMode::SideBySide
-                                             : ((slot == 0) ? stereoMode_ : screenPlacements_[slot].stereo));
+        const StereoMode st = depth3d ? StereoMode::SideBySide
+                              : web   ? StereoMode::Mono
+                                      : ((slot == 0) ? stereoMode_ : screenPlacements_[slot].stereo);
         // Texels wanted across the frame, from the screen's angular size.
         const Vec3 c{sh.center[0], sh.center[1], sh.center[2]};
         const float dist = std::max(length(c - head), 0.3f);
@@ -5994,7 +6552,7 @@ void VulkanRenderer::renderLayersAfter(XrContext& xr, const XrView* views, uint3
         // 1536 for most screens) however small the source, or that UI is as blurry as the clip. (The
         // copy upscales the content; the compositor would have done the same.) Not for a web page (its
         // texture is already the page's size: a second resample would soften its text) nor a video.
-        const int kMinUiW = pictureSlots_[slot] ? 1536 : 0;
+        const int kMinUiW = !pictureSlots_[slot] ? 0 : (depth3d ? 3072 : 1536);  // (3D: two views side by side)
         int tw = srcW;
         for (int stp : kSteps) {
             if (stp >= wantW) {
@@ -6034,6 +6592,7 @@ void VulkanRenderer::renderLayersAfter(XrContext& xr, const XrView* views, uint3
             L.drawnSerial = 0;
         }
         L.web = web;
+        L.picture3d = picture3d;
         // Screen number (dock toggle, and while screens are unlocked to move):
         // drawn into the copy, so a change also needs one.
         const bool numbers = multiScreenActive_ && screenNumbersOn_;
@@ -6053,31 +6612,9 @@ void VulkanRenderer::renderLayersAfter(XrContext& xr, const XrView* views, uint3
             }
         }
 
-        // Placement: the screen's flat frame, or its cylinder (like quad.vert:
-        // axis bendR in front of the screen's centre). Overlapping screens
-        // (a tall browser above two others) would intersect in depth and the
-        // compositor's depth test between layers then flickers along the
-        // seam, so each layer sits 6 mm nearer the viewer than the one before
-        // it in the far-to-near order.
-        const Vec3 toHead = normalize(head - c);
-        const Vec3 cNear = c + toHead * (0.006f * static_cast<float>(oi));
-        const Mat4 frame = multiply(translation(cNear), orientFromYawPitchRoll(sh.yaw, sh.pitch, sh.roll));
-        CompositionLayer cl;
+        Mat4 frame;
+        CompositionLayer cl = placeScreenLayer(sh, oi, frame);
         cl.swapchain = L.sc.handle;
-        cl.blend = true;   // edge alpha from recordScreenCopy: anti-aliased outline
-        Mat4 poseMat = frame;
-        if (sh.bendR > 0.0f && uiLayerCylinder_) {
-            poseMat = multiply(frame, translation(Vec3{0.0f, 0.0f, sh.bendR}));
-            cl.cylinder = true;
-            cl.radius = sh.bendR;
-            cl.centralAngle = 2.0f * sh.halfW / sh.bendR;
-            cl.aspectRatio = sh.halfW / sh.halfH;
-        }
-        cl.width = 2.0f * sh.halfW;
-        cl.height = 2.0f * sh.halfH;
-        const Quat q = quatFromMat(poseMat);
-        cl.pose.orientation = {q.x, q.y, q.z, q.w};
-        cl.pose.position = {poseMat.m[12], poseMat.m[13], poseMat.m[14]};
         // One layer per eye for 3D content: each eye sees its half of the frame.
         const int32_t fullW = L.sc.width, fullH = L.sc.height;
         // Letterbox: each eye's view loses the same share of rows at its top and bottom.
@@ -6090,11 +6627,9 @@ void VulkanRenderer::renderLayersAfter(XrContext& xr, const XrView* views, uint3
             }
             return r;
         };
-        if (st == StereoMode::Mono) {
-            cl.imageRect = cropRows({{0, 0}, {fullW, fullH}});
-            out.push_back(cl);
-            // The slideshow progress bar: its own thin layer just under the picture, on the same plane
-            // or cylinder (same pose, moved down along the screen's own up axis).
+        // The slideshow progress bar: its own thin layer just under the picture, on the same plane
+        // or cylinder (same pose, moved down along the screen's own up axis), for both eyes.
+        const auto addProgressBar = [&] {
             BarLayer& B = barLayers_[slot];
             const float prog = screenProgress_[slot];
             if (prog >= 0.0f && pictureSlots_[slot] && B.sc.handle != XR_NULL_HANDLE &&
@@ -6142,6 +6677,11 @@ void VulkanRenderer::renderLayersAfter(XrContext& xr, const XrView* views, uint3
                     out.push_back(bl);
                 }
             }
+        };
+        if (st == StereoMode::Mono) {
+            cl.imageRect = cropRows({{0, 0}, {fullW, fullH}});
+            out.push_back(cl);
+            addProgressBar();
         } else {
             for (int eye = 0; eye < 2; ++eye) {
                 const int half = ((eye == 0) != swapEyes_) ? 0 : 1;
@@ -6151,7 +6691,11 @@ void VulkanRenderer::renderLayersAfter(XrContext& xr, const XrView* views, uint3
                 // other side (both eyes keep the same shape): the compositor's filtering mixes in the
                 // other view's first column there, and many 3D encodes have a black column or two at
                 // the seam - both showed as a dark line down one side of the screen.
-                if (st == StereoMode::SideBySide) {
+                if (picture3d) {
+                    // (Its copy has a transparent border round each view: nothing to leave out, and the
+                    // picture keeps its size and its soft edges when 3D is switched.)
+                    e.imageRect = {{half * (fullW / 2), 0}, {fullW / 2, fullH}};
+                } else if (st == StereoMode::SideBySide) {
                     const int32_t in = std::clamp<int32_t>(static_cast<int32_t>(std::lround(fullW * 0.0015f)), 2, 12);
                     e.imageRect = cropRows({{half * (fullW / 2) + in, 0}, {fullW / 2 - 2 * in, fullH}});
                 } else {
@@ -6160,6 +6704,7 @@ void VulkanRenderer::renderLayersAfter(XrContext& xr, const XrView* views, uint3
                 }
                 out.push_back(e);
             }
+            addProgressBar();
         }
     }
 
@@ -6408,6 +6953,8 @@ void VulkanRenderer::renderLayersAfter(XrContext& xr, const XrView* views, uint3
             drawControllerModels(views[e]);
             // The button labels over the models, in the same layer.
             labelPxScale_ = me.pxPerEyePx;
+            uiViewportW_ = static_cast<float>(me.fullW);
+            uiViewportH_ = static_cast<float>(me.fullH);
             drawButtonLabels(views[e], glyphMapped_[3], glyphBuffer_[3], glyphCursor);
             vkCmdEndRenderPass(commandBuffer_);
         }
@@ -6694,7 +7241,43 @@ void VulkanRenderer::recordScreenCopy(int slot, const ScreenLayer& L, uint32_t i
     vkCmdSetScissor(commandBuffer_, 0, 1, &sc);
     // quad.vert / thumb.vert draw the 3.2 x 1.8 screen model: map it onto the image.
     const Mat4 ortho = orthographicVulkan(-1.6f, 1.6f, -0.9f, 0.9f);
-    if (L.web) {
+    if (L.web && L.picture3d) {
+        // A picture in 3D: a view per eye, each inside its own transparent border. Flat in both until the
+        // depth map is there.
+        const int halfW = L.targets.width / 2;
+        const bool deep = pictureDepth_[slot].state.isActive();
+        for (int eye = 0; eye < 2; ++eye) {
+            const int vx = eye * halfW + 1;
+            const int vw = std::max(halfW - 2, 1);
+            const int vh = std::max(L.targets.height - 2, 1);
+            const VkViewport eyeVp{static_cast<float>(vx), 1.0f, static_cast<float>(vw), static_cast<float>(vh), 0.0f, 1.0f};
+            const VkRect2D eyeSc{{vx, 1}, {static_cast<uint32_t>(vw), static_cast<uint32_t>(vh)}};
+            vkCmdSetViewport(commandBuffer_, 0, 1, &eyeVp);
+            vkCmdSetScissor(commandBuffer_, 0, 1, &eyeSc);
+            if (deep) {
+                drawPicture3d(slot, picture3dPipelineLayer_, ortho, eye, false, 0.0f);
+            } else {
+                vkCmdBindPipeline(commandBuffer_, VK_PIPELINE_BIND_POINT_GRAPHICS, thumbPipelineLayer_);
+                vkCmdBindDescriptorSets(commandBuffer_, VK_PIPELINE_BIND_POINT_GRAPHICS, textPipelineLayout_, 0, 1,
+                                        &webTex_[slot].set, 0, nullptr);
+                TextPush tp{};
+                std::memcpy(tp.mvp, ortho.m, sizeof(tp.mvp));
+                for (float& c : tp.color) c = 1.0f;
+                tp.rect[0] = -1.6f;
+                tp.rect[1] = -0.9f;
+                tp.rect[2] = 3.2f;
+                tp.rect[3] = 1.8f;
+                tp.uv[2] = 1.0f;
+                tp.uv[3] = 1.0f;
+                tp.bend[2] = 1.0f;
+                vkCmdPushConstants(commandBuffer_, textPipelineLayout_,
+                                   VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(TextPush), &tp);
+                vkCmdDraw(commandBuffer_, 6, 1, 0, 0);
+            }
+        }
+        vkCmdSetViewport(commandBuffer_, 0, 1, &vp);
+        vkCmdSetScissor(commandBuffer_, 0, 1, &sc);
+    } else if (L.web) {
         vkCmdBindPipeline(commandBuffer_, VK_PIPELINE_BIND_POINT_GRAPHICS, thumbPipelineLayer_);
         vkCmdBindDescriptorSets(commandBuffer_, VK_PIPELINE_BIND_POINT_GRAPHICS, textPipelineLayout_, 0, 1,
                                 &webTex_[slot].set, 0, nullptr);
@@ -6778,7 +7361,7 @@ void VulkanRenderer::recordScreenCopy(int slot, const ScreenLayer& L, uint32_t i
     if (number > 0 && uiPipelineLayer_ != VK_NULL_HANDLE && textPipelineLayer_ != VK_NULL_HANDLE && textReady_ &&
         glyphMapped_[3] != nullptr) {
         const bool sel = badge >= 10;
-        const StereoMode st = L.web ? StereoMode::Mono
+        const StereoMode st = L.web ? (L.picture3d ? StereoMode::SideBySide : StereoMode::Mono)
                                     : (depth3dActive(slot) ? StereoMode::SideBySide
                                                            : ((slot == 0) ? stereoMode_ : screenPlacements_[slot].stereo));
         const int views = (st == StereoMode::Mono) ? 1 : 2;
@@ -6812,7 +7395,7 @@ void VulkanRenderer::recordScreenCopy(int slot, const ScreenLayer& L, uint32_t i
             std::memcpy(up.mvp, discMvp.m, sizeof(up.mvp));
             const float disc[4] = {0.0f, 0.0f, 0.0f, 0.55f};
             std::memcpy(up.color, disc, sizeof(up.color));
-            up.params[0] = static_cast<float>(UiShape::RoundedBox);
+            up.params[0] = uiShapeParam(static_cast<int>(UiShape::RoundedBox), hv.width, hv.height);
             up.params[1] = 1.0f;
             up.params[2] = sel ? 0.07f : 0.04f;
             up.params[3] = 0.0f;
@@ -6856,7 +7439,7 @@ void VulkanRenderer::recordScreenCopy(int slot, const ScreenLayer& L, uint32_t i
     }
     if (screenOverlayKey(slot) != 0 && uiPipelineLayer_ != VK_NULL_HANDLE && textPipelineLayer_ != VK_NULL_HANDLE &&
         textReady_ && glyphMapped_[3] != nullptr) {
-        const StereoMode st = L.web ? StereoMode::Mono
+        const StereoMode st = L.web ? (L.picture3d ? StereoMode::SideBySide : StereoMode::Mono)
                                     : (depth3dActive(slot) ? StereoMode::SideBySide
                                                            : ((slot == 0) ? stereoMode_ : screenPlacements_[slot].stereo));
         const int views = (st == StereoMode::Mono) ? 1 : 2;
@@ -6873,6 +7456,8 @@ void VulkanRenderer::recordScreenCopy(int slot, const ScreenLayer& L, uint32_t i
             }
             if (hv.width < 8.0f || hv.height < 8.0f) continue;
             vkCmdSetViewport(commandBuffer_, 0, 1, &hv);
+            uiViewportW_ = hv.width;
+            uiViewportH_ = hv.height;
             const ScreenHitInfo& shb = screenHit_[slot];
             const float dispAspect = (shb.valid && shb.halfH > 0.0f) ? shb.halfW / shb.halfH : hv.width / hv.height;
             drawScreenOverlay(slot, (16.0f / 9.0f) / dispAspect, ortho, glyphCursor, e,
@@ -7109,7 +7694,7 @@ void VulkanRenderer::drawScreenTitlePill(int slot, float ax, float alpha, const 
         UiPush up{};
         std::memcpy(up.mvp, mvp.m, sizeof(up.mvp));
         std::memcpy(up.color, bg, sizeof(up.color));
-        up.params[0] = static_cast<float>(UiShape::RoundedBox);
+        up.params[0] = uiShapeParam(static_cast<int>(UiShape::RoundedBox), uiViewportW_, uiViewportH_);
         up.params[1] = std::min(1.0f, 0.068f / pillHh);  // the same corner as a one-line pill
         up.params[2] = (so.warn ? 0.06f : 0.04f) * 0.068f / pillHh;
         up.params[3] = 0.0f;
@@ -7146,7 +7731,7 @@ void VulkanRenderer::drawScreenOverlay(int slot, float ax, const math::Mat4& ort
         UiPush up{};
         std::memcpy(up.mvp, mvp.m, sizeof(up.mvp));
         std::memcpy(up.color, col, sizeof(up.color));
-        up.params[0] = static_cast<float>(s);
+        up.params[0] = uiShapeParam(static_cast<int>(s), uiViewportW_, uiViewportH_);
         up.params[1] = radius;
         up.params[2] = border;
         up.params[3] = 0.0f;
@@ -7570,15 +8155,21 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
     const bool layerPass = (layer != nullptr);
     // The music side panel's own layer (stage S2): draws only the panel, into its own image.
     const bool panelLayerPass = layerPass && layer->musicPanel;
+    // A maximized music player's own layer: draws only that screen's backdrop and player.
+    const bool musicScreenPass = layerPass && !panelLayerPass && layer->musicScreen >= 0;
+    const bool musicPass = panelLayerPass || musicScreenPass;
     // Eye passes leave the panel UI to the layer while it is live; the layer
     // pass draws only the panel UI.
     const bool drawPanelUi = panelPassOwnsUi(layerPass);
     const bool drawWorld = !layerPass;
-    const ViewTargets& vt = panelLayerPass ? musicPanelTargets_ : layerPass ? uiLayerTargets_ : viewTargets_[viewIndex];
+    const ViewTargets& vt = panelLayerPass    ? musicPanelTargets_
+                            : musicScreenPass ? screenLayers_[layer->musicScreen].targets
+                            : layerPass       ? uiLayerTargets_
+                                              : viewTargets_[viewIndex];
 
     // Per-pass command buffer; its previous submission was waited for at the end
     // of the last frame, but guard anyway in case a frame was cut short.
-    const uint32_t slot = panelLayerPass ? 4u : layerPass ? 2u : viewIndex % 2;
+    const uint32_t slot = panelLayerPass ? 4u : musicScreenPass ? 5u : layerPass ? 2u : viewIndex % 2;
     if (viewFenceInFlight_[slot]) {
         const auto fenceT0 = std::chrono::steady_clock::now();
         vkWaitForFences(device_, 1, &viewFences_[slot], VK_TRUE, UINT64_MAX);
@@ -7596,9 +8187,10 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
         return;
     }
     // GPU time of this pass (outside the render pass).
-    const int tsPair = gpuTimerBegin(commandBuffer_, panelLayerPass ? kTsPanel
-                                                     : layerPass    ? kTsUi
-                                                                    : kTsEye0 + static_cast<int>(viewIndex % 2));
+    const int tsPair = gpuTimerBegin(commandBuffer_, panelLayerPass    ? kTsPanel
+                                                     : musicScreenPass ? kTsMusic
+                                                     : layerPass       ? kTsUi
+                                                                       : kTsEye0 + static_cast<int>(viewIndex % 2));
 
     // eyeSingleSample_ (360/180): renderPass1x_, the swapchain image as the
     // 1x colour target, the 1x pipelines (eyePipeline).
@@ -7778,7 +8370,8 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
         }
         // Radius and border are in units of the shorter half-extent (the shader
         // corrects for aspect), so radius 1.0 is a full capsule / circle.
-        push.params[0] = static_cast<float>(shape);
+        push.params[0] = uiShapeParam(static_cast<int>(shape), static_cast<float>(area.extent.width),
+                                      static_cast<float>(area.extent.height));
         push.params[1] = radius;
         push.params[2] = borderWidth;
         const float elemBend = (uiBendOverride >= 0.0f) ? uiBendOverride : bendR;
@@ -8020,10 +8613,9 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
             bindPipe(uiPipeline_);
         }
     };
-    // Small text (line height under ~2.8 cm on the panel) is set in the
+    // Small text (line height under kSmallTextLine on the panel) is set in the
     // SemiBold face: at that angular size the Medium strokes thin out and lose
     // legibility in VR. Headings already select the bold face explicitly.
-    constexpr float kSmallTextLine = 0.028f;
     struct TextFace {
         const FontAtlas* font;
         VkDescriptorSet set;
@@ -8276,8 +8868,8 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
     // being drawn); the eased value drives a scale-in / slide-in below.
     // This pass draws the closing state it started with: the frame that takes
     // closeAnim_ to 0 is still the ghost's last (nearly invisible) frame.
-    const float closeNow = (layerPass && !panelLayerPass) ? closeAnim_ : 0.0f;
-    if (drawPanelUi && (layerPass || viewIndex == 0) && !panelLayerPass) {
+    const float closeNow = (layerPass && !musicPass) ? closeAnim_ : 0.0f;
+    if (drawPanelUi && (layerPass || viewIndex == 0) && !musicPass) {
         const auto nowT = std::chrono::steady_clock::now();
         float dt = animLastT_.time_since_epoch().count() == 0
                        ? 0.016f
@@ -10253,6 +10845,80 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
         uiBendOverride = prevOverride;
         uiAlphaMul = prevAlphaMul;
     };
+    // Screen `slot`'s number in the middle of a screen drawn through `mvp` (its 3.2 x 1.8 model).
+    auto drawScreenBadge = [&](const Mat4& mvp, float widthScale, int slot) {
+        const bool sel = (slot == selectedScreen_);
+        // Undo the screen's width scale so the disc is round; a
+        // hair toward the viewer, flat (it is small).
+        const Mat4 mvpBadge = multiply(mvp, multiply(translation(Vec3{0.0f, 0.0f, 0.02f}),
+                                                     scaling(Vec3{1.0f / std::max(widthScale, 0.05f), 1.0f, 1.0f})));
+        uiBendOverride = 0.0f;
+        bindPipe(uiPipeline_);
+        const float disc[4] = {0.0f, 0.0f, 0.0f, 0.55f};
+        const float rim[4] = {sel ? themeAccentCol[0] : 1.0f, sel ? themeAccentCol[1] : 1.0f,
+                              sel ? themeAccentCol[2] : 1.0f, sel ? 1.0f : 0.75f};
+        drawUiElement(mvpBadge, 0.0f, 0.0f, 0.30f, 0.30f, UiShape::RoundedBox, disc, 1.0f,
+                      sel ? 0.07f : 0.04f, rim);
+        const Mat4* prevVpB = curTextVp;
+        const float prevBendB = curTextBend;
+        curTextVp = &mvpBadge;
+        curTextBend = 0.0f;
+        withHeadingFont([&] {
+            const Glyph& g = curFont->glyphs[static_cast<unsigned char>('1' + slot)];
+            if (g.height > 0.0f) {
+                const float sc = 0.34f / g.height;
+                const float white[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+                drawString(-g.inkCenterX * sc - g.bearingX * sc,
+                           -0.5f * g.height * sc + (g.height - g.bearingY) * sc, sc, white,
+                           std::string(1, static_cast<char>('1' + slot)));
+            }
+        });
+        flushText();
+        curTextVp = prevVpB;
+        curTextBend = prevBendB;
+        uiBendOverride = -1.0f;
+    };
+    // A maximized music player's layer pass: the slot's picture behind it, the player, the screen's number.
+    if (musicScreenPass) {
+        const int ms = layer->musicScreen;
+        const VideoSlot& v = videoSlots_[ms];
+        const bool ycbcr = videoResolved(v) && v.ycbcrQuadPipelineLayer != VK_NULL_HANDLE;
+        const VkPipeline pipe = ycbcr ? v.ycbcrQuadPipelineLayer : pipelineLayer_;
+        const VkPipelineLayout layout = ycbcr ? v.ycbcrQuadLayout : pipelineLayout_;
+        const VkDescriptorSet set = ycbcr ? v.resolveSet : v.descriptorSet;
+        if (v.hasVideo && pipe != VK_NULL_HANDLE && set != VK_NULL_HANDLE) {
+            vkCmdBindPipeline(commandBuffer_, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+            vkCmdBindDescriptorSets(commandBuffer_, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &set, 0, nullptr);
+            PushConstants push{};
+            std::memcpy(push.mvp, vpLayerWindow.m, sizeof(push.mvp));
+            std::memcpy(push.conversion, v.conversion, sizeof(push.conversion));
+            std::memcpy(push.range, v.range, sizeof(push.range));
+            if (ycbcr) {
+                push.conversion[0] = v.drmUvScaleX;
+                push.conversion[1] = v.drmUvScaleY;
+            }
+            const StereoMode st = (ms == 0) ? stereoMode_ : screenPlacements_[ms].stereo;
+            push.stereo[0] = static_cast<float>(static_cast<int>(st));  // (one view of it: the layer is for both eyes)
+            vkCmdPushConstants(commandBuffer_, layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
+                               sizeof(PushConstants), &push);
+            vkCmdDraw(commandBuffer_, 64 * 6, 1, 0, 0);
+        }
+        if (textReady_ && uiPipeline_ != VK_NULL_HANDLE && glyphOut != nullptr) {
+            uiBendOverride = 0.0f;
+            bindPipe(uiPipeline_);
+            int hovSlot = -1;
+            const int hov = musicHover(hovSlot);
+            drawMusicScreen(vpLayerWindow, 0.0f, musicLayouts_[ms], musicViews_[ms], hovSlot == ms, hov, ms);
+            uiBendOverride = -1.0f;
+            if (multiScreenActive_ && screenNumbersOn_) {
+                const ScreenHitInfo& sh = screenHit_[ms];
+                const float widthScale = sh.halfH > 0.0f ? sh.halfW / sh.halfH / (16.0f / 9.0f) : 1.0f;
+                drawScreenBadge(vpLayerWindow, widthScale, ms);
+            }
+        }
+        finishPass();
+        return;
+    }
     // The music panel's own layer pass draws the panel and nothing else.
     if (panelLayerPass) {
         if (textReady_ && uiPipeline_ != VK_NULL_HANDLE && glyphOut != nullptr) drawMusicPanelContent(vpLayerWindow, true);
@@ -10491,12 +11157,21 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                 // A plain flat video or browser screen is shown by the
                 // compositor as a layer (renderLayersAfter) while layers are
                 // live; the eye passes then draw only its glow and frame.
-                // Screens with on-surface UI (music view) stay in-scene.
+                // A maximized music player is a layer too, with its own image
+                // (renderMusicScreenLayer): thin lines and small text drawn
+                // into the eye buffers (~13 pixels per degree in the middle)
+                // shimmer with every head movement.
                 if (viewIndex == 0) {
-                    screenLayerLive_[slot] = uiLayerLive() && !musicViews_[slot].active;
+                    if (!musicViews_[slot].active) screenLayers_[slot].musicFailed = false;
+                    screenLayerLive_[slot] = uiLayerLive() && (!musicViews_[slot].active ||
+                                                               (!webHere && !screenLayers_[slot].musicFailed));
                 }
                 if (screenLayerLive_[slot]) {
                     // (fall through to the outline / hit bookkeeping below)
+                } else if (webHere && pictureStereo(slot) && pictureDepth_[slot].state.isActive() &&
+                           (eyeSingleSample_ ? picture3dPipeline1x_ : picture3dPipeline_) != VK_NULL_HANDLE) {
+                    drawPicture3d(slot, eyeSingleSample_ ? picture3dPipeline1x_ : picture3dPipeline_, mvp,
+                                  static_cast<int>(viewIndex), swapEyes_, curvature);
                 } else if (webHere) {
                     // Page texture over the same 3.2 x 1.8 model quad, bent like
                     // quad.vert (arc of radius 3.2 / (curvature * 1.75)).
@@ -10599,12 +11274,18 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                         const float halfW = 0.5f * kMusicScreenModelW * widthScale * scale;
                         const float bendR =
                             (curvature > 0.005f) ? widthScale * scale * kMusicScreenModelW / (curvature * 1.75f) : 0.0f;
-                        const float distM = musicScreenEffectiveDistance(head, ctr, xa, na, halfW, bendR);
+                        const float distNow = musicScreenEffectiveDistance(head, ctr, xa, na, halfW, bendR);
+                        float& distM = musicLayoutDist_[slot];
+                        if (!musicAdaptive_[slot].valid || std::fabs(distNow - distM) > 0.03f * distM) distM = distNow;
                         musicLayouts_[slot] =
                             computeMusicViewLayout(screenH, distM, tScale, &musicAdaptive_[slot]);
                         musicAdaptive_[slot] = musicLayouts_[slot].adaptiveState();
                         musicQueueLayouts_[slot] = musicLayouts_[slot].queue;
                     }
+                }
+                // (A layer screen's player is drawn into its image.)
+                if (mv.active && !screenLayerLive_[slot] && textReady_ && uiPipeline_ != VK_NULL_HANDLE &&
+                    glyphOut != nullptr) {
                     const MusicViewLayout& ml = musicLayouts_[slot];
 
                     // On the screen surface, lifted a hair toward the viewer.
@@ -10621,36 +11302,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                 // in their copy, recordScreenCopy).
                 if (!screenLayerLive_[slot] && multiScreenActive_ && screenNumbersOn_ &&
                     uiPipeline_ != VK_NULL_HANDLE && textReady_ && glyphOut != nullptr) {
-                    const bool sel = (slot == selectedScreen_);
-                    // Undo the screen's width scale so the disc is round; a
-                    // hair toward the viewer, flat (it is small).
-                    const Mat4 mvpBadge = multiply(mvp, multiply(translation(Vec3{0.0f, 0.0f, 0.02f}),
-                                                                 scaling(Vec3{1.0f / std::max(widthScale, 0.05f), 1.0f, 1.0f})));
-                    uiBendOverride = 0.0f;
-                    bindPipe(uiPipeline_);
-                    const float disc[4] = {0.0f, 0.0f, 0.0f, 0.55f};
-                    const float rim[4] = {sel ? themeAccentCol[0] : 1.0f, sel ? themeAccentCol[1] : 1.0f,
-                                          sel ? themeAccentCol[2] : 1.0f, sel ? 1.0f : 0.75f};
-                    drawUiElement(mvpBadge, 0.0f, 0.0f, 0.30f, 0.30f, UiShape::RoundedBox, disc, 1.0f,
-                                  sel ? 0.07f : 0.04f, rim);
-                    const Mat4* prevVpB = curTextVp;
-                    const float prevBendB = curTextBend;
-                    curTextVp = &mvpBadge;
-                    curTextBend = 0.0f;
-                    withHeadingFont([&] {
-                        const Glyph& g = curFont->glyphs[static_cast<unsigned char>('1' + slot)];
-                        if (g.height > 0.0f) {
-                            const float sc = 0.34f / g.height;
-                            const float white[4] = {1.0f, 1.0f, 1.0f, 1.0f};
-                            drawString(-g.inkCenterX * sc - g.bearingX * sc,
-                                       -0.5f * g.height * sc + (g.height - g.bearingY) * sc, sc, white,
-                                       std::string(1, static_cast<char>('1' + slot)));
-                        }
-                    });
-                    flushText();
-                    curTextVp = prevVpB;
-                    curTextBend = prevBendB;
-                    uiBendOverride = -1.0f;
+                    drawScreenBadge(mvp, widthScale, slot);
                 }
 
             } else {
@@ -10877,17 +11529,34 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                                   ctl[i].id == kMiniPlayerPlayPause ? accentTextCol : themeTextCol);
                 }
             }
-            // The arrow tab on the dock's right edge: ">" pops the panel out, "<" (panel open) pushes it back.
+            // The side panel's button at the right end: a picture of a panel on the right whose leaf fills and
+            // whose chevron turns with the drawer itself (musicPanelEase_: the same slide, also reversed midway).
             {
                 const bool hov = pointerButton_ == kMusicStripArrow;
-                const float ax = dl::kMusicStripArrowX, ahw = dl::kMusicStripArrowHw, ahh = dl::kMusicStripArrowHh;
-                const float restRim[4] = {themeAccentCol[0], themeAccentCol[1], themeAccentCol[2], 0.55f};
-                if (hov) drawGlow(vpPanel, ax, sCy, ahw, ahh, tok::kGlowSpread, stripHoverGlow, relM(tok::kRadiusS, ahw, ahh));
-                drawBox(vpPanel, ax, sCy, ahw, ahh, glassCardHoverT.data(), tok::kRadiusS, tok::kBorderStrong,
-                        hov ? stripHoverRim : restRim);
-                const float chev = 0.011f;
-                drawUiElement(vpPanel, ax, sCy, miniPlayer_.panelOpen ? -chev : chev, chev, UiShape::Chevron,
-                              hov ? themeTextCol : accentTextCol);
+                const bool open = miniPlayer_.panelOpen;
+                const float px = dl::kMusicStripPanelBtnX, phw = dl::kMusicStripPanelBtnHw, phh = dl::kMusicStripPanelBtnHh;
+                const float e = std::clamp(musicPanelEase_, 0.0f, 1.0f);
+                const auto openFill = tok::accentTint(themeAccentCol, hov);
+                const float openRim[4] = {themeAccentCol[0], themeAccentCol[1], themeAccentCol[2], 0.70f};
+                if (hov) drawGlow(vpPanel, px, sCy, phw, phh, tok::kGlowSpread, stripHoverGlow);
+                drawBox(vpPanel, px, sCy, phw, phh,
+                        open ? openFill.data() : hov ? glassCardHoverT.data() : glassControlT.data(), tok::kRadiusPill,
+                        hov ? tok::kBorderStrong : tok::kBorderRest, hov ? stripHoverRim : open ? openRim : kGlassRimFaint);
+                const float leafHw = 0.5f * dl::kPanelIconLeafW * e;
+                if (leafHw > 0.0004f) {
+                    drawBox(vpPanel, dl::kPanelIconFoldX + leafHw, sCy, leafHw, dl::kPanelIconLeafHh, themeAccentCol,
+                            dl::kPanelIconLeafRadius);
+                }
+                // (The frame's fill is the line's colour at alpha 0: a black one would darken its inner edge.)
+                const float frameFill[4] = {themeTextCol[0], themeTextCol[1], themeTextCol[2], 0.0f};
+                const float fhw = dl::kPanelIconFrameHw, fhh = dl::kPanelIconFrameHh;
+                drawUiElement(vpPanel, dl::kPanelIconFrameX, sCy, fhw, fhh, UiShape::FlatBox, frameFill,
+                              relM(dl::kPanelIconFrameRadius, fhw, fhh), relM(dl::kPanelIconLine, fhw, fhh), themeTextCol);
+                drawUiElement(vpPanel, dl::kPanelIconFoldX, sCy, 0.5f * dl::kPanelIconLine, fhh, UiShape::FlatBox,
+                              themeTextCol);
+                const float lean = hov ? (open ? -dl::kPanelIconChevronLean : dl::kPanelIconChevronLean) : 0.0f;
+                drawUiElement(vpPanel, dl::kPanelIconChevronX + lean, sCy, dl::panelIconChevronHw(e),
+                              dl::kPanelIconChevronH, UiShape::Chevron, (hov || open) ? themeTextCol : textSecondaryCol);
             }
         }
 
@@ -11334,6 +12003,14 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                 const bool tuningOn = false;
 #endif
                 dockTipY = above ? dockOverlayY(stripOn, tuningOn) + 0.062f * rowsBelow : rT.cy + 0.075f;
+            }
+            // The Now Playing strip's panel button (no dock button either: it lights up for the cover / title
+            // zone as well). "Hide", not "Close": the panel's own X stops the music.
+            if (!timeTip && miniPlayer_.active && pointerButton_ == kMusicStripArrow) {
+                dockTip = miniPlayer_.panelOpen ? "Hide the music panel" : "Open the music panel";
+                if (textReady_) dockTipHw = std::max(0.052f, 0.5f * measureString(scSecondary, dockTip) + 0.034f);
+                dockTipX = dock::musicStripTipX(dockTipHw);
+                dockTipY = dock::musicStripCentreY(screenControlsVisible_) + dock::kMusicStripTipAbove;
             }
             // The time readout is clickable: it lights up like a button under the laser.
             if (pointerOnTimeToggle_ && transportDuration_ > 0.0) {
@@ -15216,6 +15893,8 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
         drawControllerModels(view);
         // Button labels after the models (models layer off / unused this frame).
         flushText();
+        uiViewportW_ = static_cast<float>(area.extent.width);
+        uiViewportH_ = static_cast<float>(area.extent.height);
         drawButtonLabels(view, glyphOut, glyphBuf, glyphCount);
         glyphBatchStart = glyphCount;
     }
@@ -15317,7 +15996,8 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
             UiPush push{};
             std::memcpy(push.mvp, mvp.m, sizeof(push.mvp));
             std::memcpy(push.color, col, sizeof(push.color));
-            push.params[0] = static_cast<float>(shape);
+            push.params[0] = uiShapeParam(static_cast<int>(shape), static_cast<float>(area.extent.width),
+                                          static_cast<float>(area.extent.height));
             push.params[1] = 1.0f;
             push.params[2] = glowSpread;
             vkCmdPushConstants(commandBuffer_, uiPipelineLayout_,
@@ -15378,7 +16058,10 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
     }
 
     // Debug statistics overlay: head-locked text pinned to the upper-left FOV.
-    if (drawWorld && statsVisible_ && textReady_ && !statsLines_.empty()) {
+    // While a screen is a layer the text has its own layers over it (it would
+    // be hidden behind the screens here); decided by the first eye pass.
+    if (drawWorld && viewIndex == 0) statsOnLayer_ = statsLayerWanted();
+    if (drawWorld && statsVisible_ && !statsOnLayer_ && textReady_ && !statsLines_.empty()) {
         bindPipe(textPipeline_);
         vkCmdBindDescriptorSets(commandBuffer_, VK_PIPELINE_BIND_POINT_GRAPHICS,
                                 textPipelineLayout_, 0, 1, &textSet_, 0, nullptr);
@@ -15386,17 +16069,16 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
         // keeps the panel fixed relative to the eye at ~1 m depth. Kept well
         // inside both eyes' FOV (the nose side of each eye clips wide offsets).
         const Mat4 statMvp =
-            multiply(proj, translation(Vec3{-0.24f, 0.24f, -1.0f}));
-        const float scale = 0.032f / fontAtlas_.lineHeight;
-        const float col[4] = {0.45f, 1.0f, 0.55f, 1.0f};
+            multiply(proj, translation(Vec3{stats::kTextX, stats::kTextY, -1.0f}));
+        const float scale = stats::kLineH / fontAtlas_.lineHeight;
         curTextVp = &statMvp;
         curTextBend = 0.0f;
         curFont = &fontAtlas_;
         curTextSet = textSet_;
         float lineY = 0.0f;
         for (const std::string& line : statsLines_) {
-            drawString(0.0f, lineY, scale, col, line);
-            lineY -= fontAtlas_.lineHeight * scale * 1.35f;
+            drawString(0.0f, lineY, scale, kStatsTextCol, line);
+            lineY -= stats::kLineH * stats::kLineStep;
         }
         flushText();  // statMvp goes out of scope
     }
@@ -16301,7 +16983,7 @@ void VulkanRenderer::drawButtonLabels(const XrView& view, void* glyphs, VkBuffer
         const Mat4 mvp = multiply(vpWorld, model);
         std::memcpy(push.mvp, mvp.m, sizeof(push.mvp));
         std::memcpy(push.color, col, sizeof(push.color));
-        push.params[0] = static_cast<float>(shape);
+        push.params[0] = uiShapeParam(static_cast<int>(shape), uiViewportW_, uiViewportH_);
         push.params[1] = radius;
         push.params[2] = border;
         push.params[3] = 0.0f;
@@ -17748,7 +18430,7 @@ void VulkanRenderer::gpuTimerNewFrame() {
         for (GpuTimes* g : {&tsAccum_, &tsRecentAccum_}) {
             g->eye += ms[kTsEye0] + ms[kTsEye0 + 1];
             g->models += ms[kTsModels];
-            g->ui += ms[kTsUi] + ms[kTsCursor] + ms[kTsPanel];
+            g->ui += ms[kTsUi] + ms[kTsCursor] + ms[kTsPanel] + ms[kTsMusic] + ms[kTsStats];
             g->video += video;
             g->frames += 1;
         }
@@ -18724,7 +19406,7 @@ void VulkanRenderer::updateVideoTexture(int width, int height, const uint8_t* y,
                                         bool fullRange, int slot) {
     if (slot < 0 || slot >= kMaxVideoSlots) slot = 0;
     VideoSlot& v = videoSlots_[slot];
-    if (width <= 0 || height <= 0 || y == nullptr || uv == nullptr) {
+    if (width <= 0 || height <= 0 || y == nullptr || uv == nullptr || device_ == VK_NULL_HANDLE) {
         return;
     }
     if (v.lumaImage == VK_NULL_HANDLE || width != v.videoWidth ||
@@ -19286,7 +19968,9 @@ bool VulkanRenderer::depth3dActive(int slot) const {
     const ProjectionMode projection = slot == 0 ? projectionMode_ : ProjectionMode::Flat;
     const StereoMode stereo = slot == 0 ? stereoMode_ : screenPlacements_[slot].stereo;
     if (projection != ProjectionMode::Flat || stereo != StereoMode::Mono) return false;
-    if (webSlots_[slot] || pictureSlots_[slot] || musicViews_[slot].active) return false;
+    // A slideshow's screen shows video while a clip plays on it (no still over it then).
+    const bool stillOrPage = pictureSlots_[slot] ? webTex_[slot].initialized : webSlots_[slot];
+    if (stillOrPage || musicViews_[slot].active) return false;
     const VideoSlot& v = videoSlots_[slot];
     return v.depthViews[0] != VK_NULL_HANDLE && v.depthState.isActive();
 }
@@ -19427,6 +20111,244 @@ void VulkanRenderer::advanceVideoDepth(int slot, float dt) {
         v.depthLastUploadAt = {};
     }
     if (dirty) ++frameSerial_[slot];
+}
+
+// ---- 2D to 3D of still pictures (docs/2D_TO_3D_PROTOTYPE.md, "Pictures") ---------------------------------
+
+bool VulkanRenderer::pictureStereo(int slot) const {
+    if (slot < 0 || slot >= kMaxVideoSlots || !pictureSlots_[slot] || !webTex_[slot].initialized) return false;
+    const Depth3DSlotState& s = pictureDepth_[slot].state;
+    return picture3dPipelineLayer_ != VK_NULL_HANDLE && (s.enabled || s.isActive());
+}
+
+bool VulkanRenderer::createPicture3dPipelines() {
+    if (picture3dTried_) return picture3dPipelineLayer_ != VK_NULL_HANDLE;
+    if (device_ == VK_NULL_HANDLE || uiLayerPass_ == VK_NULL_HANDLE) return false;
+    picture3dTried_ = true;
+    // The bindings of video_quad.frag: the picture, then the depth map twice (video blends two maps).
+    VkDescriptorSetLayoutBinding b[3]{};
+    for (uint32_t i = 0; i < 3; ++i) {
+        b[i].binding = i;
+        b[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        b[i].descriptorCount = 1;
+        b[i].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+    }
+    VkDescriptorSetLayoutCreateInfo dl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    dl.bindingCount = 3;
+    dl.pBindings = b;
+    VkPushConstantRange range{};
+    range.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+    range.size = sizeof(PushConstants);
+    VkPipelineLayoutCreateInfo li{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    li.setLayoutCount = 1;
+    li.pSetLayouts = &picture3dSetLayout_;
+    li.pushConstantRangeCount = 1;
+    li.pPushConstantRanges = &range;
+    if (vkCreateDescriptorSetLayout(device_, &dl, nullptr, &picture3dSetLayout_) != VK_SUCCESS ||
+        vkCreatePipelineLayout(device_, &li, nullptr, &picture3dLayout_) != VK_SUCCESS ||
+        !buildPipeline("quad.vert.spv", "picture_quad.frag.spv", picture3dLayout_, picture3dPipelineLayer_, true,
+                       uiLayerPass_, VK_SAMPLE_COUNT_1_BIT)) {
+        PIXELVR_LOG_WARN("2D3D: pictures stay flat (pipeline)");
+        picture3dPipelineLayer_ = VK_NULL_HANDLE;
+        return false;
+    }
+    // Only used while the screens are drawn into the eye buffers (no composition layers): best effort.
+    if (!buildPipeline("quad.vert.spv", "picture_quad.frag.spv", picture3dLayout_, picture3dPipeline_, true,
+                       VK_NULL_HANDLE, VK_SAMPLE_COUNT_FLAG_BITS_MAX_ENUM, nullptr, kWriteRgba, false, kMaskTest)) {
+        picture3dPipeline_ = VK_NULL_HANDLE;
+    }
+    if (renderPass1x_ != VK_NULL_HANDLE &&
+        !buildPipeline("quad.vert.spv", "picture_quad.frag.spv", picture3dLayout_, picture3dPipeline1x_, true,
+                       renderPass1x_, VK_SAMPLE_COUNT_1_BIT, nullptr, kWriteRgba, false, kMaskTest)) {
+        picture3dPipeline1x_ = VK_NULL_HANDLE;
+    }
+    return true;
+}
+
+void VulkanRenderer::drawPicture3d(int slot, VkPipeline pipeline, const math::Mat4& mvp, int eye, bool swapEyes,
+                                   float curvature) {
+    const PictureDepth& d = pictureDepth_[slot];
+    vkCmdBindPipeline(commandBuffer_, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+    vkCmdBindDescriptorSets(commandBuffer_, VK_PIPELINE_BIND_POINT_GRAPHICS, picture3dLayout_, 0, 1, &d.set, 0, nullptr);
+    PushConstants push{};
+    std::memcpy(push.mvp, mvp.m, sizeof(push.mvp));
+    push.conversion[0] = 1.0f;
+    push.conversion[1] = 1.0f;
+    push.range[2] = 1.0f;
+    push.stereo[1] = static_cast<float>(eye);
+    push.stereo[2] = swapEyes ? 1.0f : 0.0f;
+    push.stereo[3] = curvature;
+    d.state.fillPush(true, push.extra, push.range[3]);
+    vkCmdPushConstants(commandBuffer_, picture3dLayout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
+                       sizeof(PushConstants), &push);
+    vkCmdDraw(commandBuffer_, 64 * 6, 1, 0, 0);
+}
+
+void VulkanRenderer::retirePictureDepth(int slot) {
+    PictureDepth& d = pictureDepth_[slot];
+    const bool enabled = d.state.enabled;
+    const Depth3DParams params = d.state.params;
+    d.state.clear();
+    if (d.image == VK_NULL_HANDLE && d.staging == VK_NULL_HANDLE && d.memory == VK_NULL_HANDLE) return;
+    retiredThumbs_.push_back({d.image, d.memory, d.view, d.set, d.staging, d.stagingMemory, d.cmd, d.fence});
+    d = PictureDepth{};
+    d.state.enabled = enabled;
+    d.state.params = params;
+}
+
+void VulkanRenderer::setPictureDepthConfig(int slot, bool enabled, const Depth3DParams& params) {
+    if (slot < 0 || slot >= kMaxVideoSlots) return;
+    if (enabled && !createPicture3dPipelines()) enabled = false;
+    if (pictureDepth_[slot].state.setConfig(enabled, params)) ++frameSerial_[slot];
+}
+
+void VulkanRenderer::clearPictureDepth(int slot) {
+    if (slot < 0 || slot >= kMaxVideoSlots) return;
+    const bool had = pictureDepth_[slot].state.hasDepth();
+    retirePictureDepth(slot);
+    if (had) ++frameSerial_[slot];
+}
+
+void VulkanRenderer::advancePictureDepth(int slot, float dt) {
+    if (slot < 0 || slot >= kMaxVideoSlots) return;
+    bool dropped = false;
+    const bool dirty = pictureDepth_[slot].state.advance(dt, &dropped);
+    if (dropped) retirePictureDepth(slot);
+    if (dirty) ++frameSerial_[slot];
+}
+
+bool VulkanRenderer::updatePictureDepth(int slot, int width, int height, const uint16_t* depth16, bool atOnce) {
+    if (slot < 0 || slot >= kMaxVideoSlots || width <= 0 || height <= 0 || depth16 == nullptr) return false;
+    if (device_ == VK_NULL_HANDLE || textPool_ == VK_NULL_HANDLE || !webTex_[slot].initialized) return false;
+    if (!createPicture3dPipelines()) return false;
+    retirePictureDepth(slot);
+    PictureDepth& d = pictureDepth_[slot];
+    const auto fail = [&] {
+        if (d.fence != VK_NULL_HANDLE) {  // (never submitted: the reaper would wait for it for ever)
+            vkDestroyFence(device_, d.fence, nullptr);
+            d.fence = VK_NULL_HANDLE;
+        }
+        retirePictureDepth(slot);
+        return false;
+    };
+    const bool r16 = depthTexFormat_ == VK_FORMAT_R16_UNORM;
+    const std::size_t pixels = static_cast<std::size_t>(width) * static_cast<std::size_t>(height);
+    const VkDeviceSize bytes = pixels * (r16 ? 2 : 1);
+
+    VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    bi.size = bytes;
+    bi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    if (vkCreateBuffer(device_, &bi, nullptr, &d.staging) != VK_SUCCESS) return fail();
+    VkMemoryRequirements req{};
+    vkGetBufferMemoryRequirements(device_, d.staging, &req);
+    VkMemoryAllocateInfo ma{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    ma.allocationSize = req.size;
+    ma.memoryTypeIndex = findMemoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                                                VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    void* mapped = nullptr;
+    if (vkAllocateMemory(device_, &ma, nullptr, &d.stagingMemory) != VK_SUCCESS ||
+        vkBindBufferMemory(device_, d.staging, d.stagingMemory, 0) != VK_SUCCESS ||
+        vkMapMemory(device_, d.stagingMemory, 0, bytes, 0, &mapped) != VK_SUCCESS) {
+        return fail();
+    }
+    if (r16) {
+        std::memcpy(mapped, depth16, static_cast<std::size_t>(bytes));
+    } else {
+        auto* dst = static_cast<uint8_t*>(mapped);
+        for (std::size_t i = 0; i < pixels; ++i) dst[i] = static_cast<uint8_t>((static_cast<uint32_t>(depth16[i]) + 128u) >> 8);
+    }
+    vkUnmapMemory(device_, d.stagingMemory);
+
+    VkImageCreateInfo ii{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    ii.imageType = VK_IMAGE_TYPE_2D;
+    ii.format = depthTexFormat_;
+    ii.extent = {static_cast<uint32_t>(width), static_cast<uint32_t>(height), 1};
+    ii.mipLevels = 1;
+    ii.arrayLayers = 1;
+    ii.samples = VK_SAMPLE_COUNT_1_BIT;
+    ii.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ii.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    if (vkCreateImage(device_, &ii, nullptr, &d.image) != VK_SUCCESS) return fail();
+    vkGetImageMemoryRequirements(device_, d.image, &req);
+    ma.allocationSize = req.size;
+    ma.memoryTypeIndex = findMemoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (vkAllocateMemory(device_, &ma, nullptr, &d.memory) != VK_SUCCESS ||
+        vkBindImageMemory(device_, d.image, d.memory, 0) != VK_SUCCESS) {
+        return fail();
+    }
+    VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    vi.image = d.image;
+    vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    vi.format = depthTexFormat_;
+    vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    VkDescriptorSetAllocateInfo da{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    da.descriptorPool = textPool_;
+    da.descriptorSetCount = 1;
+    da.pSetLayouts = &picture3dSetLayout_;
+    VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    ai.commandPool = commandPool_;
+    ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    ai.commandBufferCount = 1;
+    VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    if (vkCreateImageView(device_, &vi, nullptr, &d.view) != VK_SUCCESS ||
+        vkAllocateDescriptorSets(device_, &da, &d.set) != VK_SUCCESS ||
+        vkAllocateCommandBuffers(device_, &ai, &d.cmd) != VK_SUCCESS ||
+        vkCreateFence(device_, &fi, nullptr, &d.fence) != VK_SUCCESS) {
+        return fail();
+    }
+    VkDescriptorImageInfo infos[3]{};
+    infos[0] = {sampler_, webTex_[slot].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    infos[1] = {depthSampler_, d.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    infos[2] = infos[1];
+    VkWriteDescriptorSet wr{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    wr.dstSet = d.set;
+    wr.dstBinding = 0;
+    wr.descriptorCount = 1;
+    wr.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    VkWriteDescriptorSet writes[3] = {wr, wr, wr};
+    for (uint32_t i = 0; i < 3; ++i) {
+        writes[i].dstBinding = i;
+        writes[i].pImageInfo = &infos[i];
+    }
+    vkUpdateDescriptorSets(device_, 3, writes, 0, nullptr);
+
+    VkCommandBufferBeginInfo cb{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    cb.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vkBeginCommandBuffer(d.cmd, &cb);
+    VkImageMemoryBarrier toDst{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    toDst.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    toDst.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    toDst.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    toDst.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    toDst.image = d.image;
+    toDst.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    toDst.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    vkCmdPipelineBarrier(d.cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0,
+                         nullptr, 1, &toDst);
+    VkBufferImageCopy region{};
+    region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    region.imageExtent = {static_cast<uint32_t>(width), static_cast<uint32_t>(height), 1};
+    vkCmdCopyBufferToImage(d.cmd, d.staging, d.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+    VkImageMemoryBarrier toRead = toDst;
+    toRead.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    toRead.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    toRead.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    toRead.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    vkCmdPipelineBarrier(d.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0,
+                         nullptr, 1, &toRead);
+    vkEndCommandBuffer(d.cmd);
+    VkSubmitInfo su{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    su.commandBufferCount = 1;
+    su.pCommandBuffers = &d.cmd;
+    // On the same queue before this frame's drawing, and never waited for.
+    if (vkQueueSubmit(queue_, 1, &su, d.fence) != VK_SUCCESS) return fail();
+    d.state.onMapUploaded(true, -1.0f);
+    if (atOnce && d.state.enabled) d.state.fade = 1.0f;
+    ++frameSerial_[slot];
+    return true;
 }
 
 void VulkanRenderer::setDepthGrabWanted(int slot, bool wanted) {

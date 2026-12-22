@@ -9,6 +9,7 @@
 #include "net/remote_fs.hpp"
 #include "util/logging.hpp"
 #include "util/media_files.hpp"
+#include "util/vr_names.hpp"
 
 #include <unistd.h>
 #include <algorithm>
@@ -133,6 +134,12 @@ void App::openPicture(const std::string& path, int slot, bool startPlaying,
     sc.picFirst = true;
     sc.picFrameUp = -1;
     sc.picAspect = 16.0f / 9.0f;
+#ifdef PIXELVR_ENABLE_DEPTH3D
+    sc.picDepth = Depth3DSlide::None;
+    sc.picDepthClipShown = false;
+    sc.picDepthNew = false;
+    sc.picDepthKey.clear();
+#endif
 #ifdef PIXELVR_HAVE_MEDIA
     sc.picClip = false;
     sc.picClipReady = false;
@@ -218,6 +225,11 @@ void App::closePicture(int slot) {
     sc.picFrameUp = -1;
     sc.picName.clear();  // (no vault file name stays in memory)
     sc.picLoadingName.clear();
+#ifdef PIXELVR_ENABLE_DEPTH3D
+    sc.picDepth = Depth3DSlide::None;
+    sc.picDepthClipShown = false;
+    sc.picDepthKey.clear();
+#endif
     sc.picSteps = {};
     sc.show.reset();
     sc.picture = false;
@@ -293,6 +305,11 @@ void App::pictureShowLoaded(int slot) {
     sc.picLoaded = true;
     sc.picFirst = false;
     sc.picName = pictureDisplayName(sc.show.currentPath());
+#ifdef PIXELVR_ENABLE_DEPTH3D
+    sc.picDepth = depth3dStillSlide(p.animated, p.projectionHint != PictureProjectionHint::Flat, sc.picName);
+    sc.picDepthKey = pictureDepthKey(sc.show.currentPath(), p);
+    sc.picDepthNew = true;
+#endif
     std::vector<int> delays;
     if (p.animated) {
         for (const PictureFrame& f : p.frames) delays.push_back(f.durationMs);
@@ -483,7 +500,12 @@ void App::pictureClipFailed(int slot, bool network) {
     // A network failure pauses the slideshow (as for a picture) instead of failing through the whole
     // share; an unreadable clip (a decoder that gave up) is skipped by a running slideshow.
     PIXELVR_LOG_WARN("Picture: clip on screen %d: %s", slot + 1, log::shown(why).c_str());
-    if (!sc.pic && !hadFrame) uploadPicturePlaceholder(renderer_, slot);  // (a still that was on show stays)
+    if (!sc.pic && !hadFrame) {  // (a still that was on show stays)
+        uploadPicturePlaceholder(renderer_, slot);
+#ifdef PIXELVR_ENABLE_DEPTH3D
+        sc.picDepth = Depth3DSlide::None;
+#endif
+    }
     sc.picLoaded = sc.pic != nullptr || hadFrame;
     const SlideshowController::FailAction act = sc.show.onSlideLoadFailed(network);
     if (act.skipToNext) {
@@ -619,6 +641,9 @@ void App::pictureTurn(int slot, int quarterTurnsCw) {
 
 void App::pictureForgetPrivate() {
     orientation_.vaultLocked();  // no vault picture's turn stays in the memory
+#ifdef PIXELVR_ENABLE_DEPTH3D
+    forgetPictureDepth();        // nor any picture's depth map
+#endif
     for (auto it = writtenExif_.begin(); it != writtenExif_.end();) {  // (none should be: belt and braces)
         it = VaultManager::isPrivatePath(it->first) ? writtenExif_.erase(it) : std::next(it);
     }
@@ -807,6 +832,20 @@ void App::updatePictures(float dt) {
                 sc.picFrameUp = -1;
                 sc.pic.reset();
                 sc.picName = pictureDisplayName(sc.path);
+#ifdef PIXELVR_ENABLE_DEPTH3D
+                // For 2D to 3D the clip opens like a video: it takes the worker when that is on and free, and
+                // starts without the last clip's depth.
+                sc.picDepthKey.clear();
+                sc.picDepth = !vrNameIsImmersive(sc.picName) && depth3dFlatPictureName(sc.picName) &&
+                                      eng->width() < eng->height() * 29 / 10
+                                  ? Depth3DSlide::Clip
+                                  : Depth3DSlide::None;
+                sc.picDepthClipShown = true;
+                sc.depth3dWasSeekPending = false;
+                renderer_.clearVideoDepth(slot);
+                depth3dOwnership_.onOpen(slot, depth3dEffectiveEnabled(), depth3dEligibleForScreen(slot));
+                if (depth3dOwnership_.activeScreen == slot) resetDepth3DInput(slot);
+#endif
                 // Like an animated GIF, the clip plays also while the slideshow is paused (silent then);
                 // Pause pressed on it holds it (below). Its audio follows the screen's mute / volume.
                 eng->setMuted(sc.muted || !sc.show.playing() ||
@@ -943,6 +982,97 @@ void App::updatePictures(float dt) {
         }
     }
 }
+
+#ifdef PIXELVR_ENABLE_DEPTH3D
+// ---- 2D to 3D for still pictures (docs/2D_TO_3D_PROTOTYPE.md, "Pictures") -------------------------------
+
+std::string App::pictureDepthKey(const std::string& path, const DecodedPicture& p) {
+    return path + "|" + std::to_string(p.finalOrientation) + "|" + std::to_string(p.width) + "x" + std::to_string(p.height) +
+           "|" + std::to_string(p.fileSize) + "|" + std::to_string(p.fileMtime);
+}
+
+void App::forgetPictureDepth() {
+    pictureDepthMaps_.clear();
+    pictureDepthJob_ = 0;
+    pictureDepthJobKey_.clear();
+#ifdef PIXELVR_HAVE_MEDIA
+    if (depth3dWorker_) depth3dWorker_->dropStills();
+#endif
+}
+
+void App::updatePictureDepth(float dt) {
+#ifdef PIXELVR_HAVE_MEDIA
+    if (!depth3dWorker_) pictureDepthJob_ = 0;  // (the worker was dropped: its model files changed)
+    if (pictureDepthJob_ != 0) {
+        const bool idle = !depth3dWorker_->stillBusy();
+        DepthMap map;
+        if (depth3dWorker_->takeStill(map)) {
+            if (map.serial == pictureDepthJob_) {
+                PIXELVR_LOG_INFO("2D3D: picture depth %dx%d in %.0f ms", map.width, map.height, map.depthMs);
+                pictureDepthMaps_.put(pictureDepthJobKey_, std::move(map));
+                pictureDepthJob_ = 0;
+            }
+        } else if (idle && ++pictureDepthIdleFrames_ > 10) {  // no map will come: this picture stays flat
+            pictureDepthMaps_.put(pictureDepthJobKey_, DepthMap{});
+            pictureDepthJob_ = 0;
+        }
+    }
+    bool anyPicture = false;
+    const bool wanted = settings_.depth3dPicturesEnabled() && depth3dModelUsable();
+    const Depth3DParams params = depth3dEffectiveParams();
+    std::shared_ptr<DecodedPicture> todo;  // the next map to make: a picture on show before one that comes
+    std::string todoKey;
+    bool todoShown = false;
+    const auto want = [&](const std::shared_ptr<DecodedPicture>& pic, const std::string& key, bool shown) {
+        if (todo && (todoShown || !shown)) return;
+        todo = pic;
+        todoKey = key;
+        todoShown = shown;
+    };
+    for (int slot = 0; slot < VulkanRenderer::kMaxVideoSlots; ++slot) {
+        ScreenState& sc = screens_[slot];
+        if (!sc.open || !sc.picture) continue;
+        anyPicture = true;
+        const bool on = wanted && sc.picDepth == Depth3DSlide::Still;
+        renderer_.setPictureDepthConfig(slot, on, params);
+        renderer_.advancePictureDepth(slot, dt);
+        const bool atOnce = std::exchange(sc.picDepthNew, false);
+        if (!on) continue;
+        if (sc.pic && sc.picFrameUp == 0 && !sc.picDepthKey.empty() && !renderer_.pictureDepthShown(slot)) {
+            const std::shared_ptr<const DepthMap> map = pictureDepthMaps_.find(sc.picDepthKey);
+            if (!map) {
+                want(sc.pic, sc.picDepthKey, true);
+            } else if (!map->depth16.empty() &&
+                       !renderer_.updatePictureDepth(slot, map->width, map->height, map->depth16.data(), atOnce)) {
+                pictureDepthMaps_.put(sc.picDepthKey, DepthMap{});  // (the GPU refused it: not again every frame)
+            }
+        }
+        // The slideshow's next picture is decoded already: its map is made now, so it comes up in 3D.
+        if (sc.picNext && depth3dStillSlide(sc.picNext->animated, sc.picNext->projectionHint != PictureProjectionHint::Flat,
+                                            pictureDisplayName(sc.picNextPath)) == Depth3DSlide::Still) {
+            const std::string key = pictureDepthKey(sc.picNextPath, *sc.picNext);
+            if (!pictureDepthMaps_.find(key)) want(sc.picNext, key, false);
+        }
+    }
+    if (!anyPicture) {
+        if (pictureDepthMaps_.size() != 0 || pictureDepthJob_ != 0) forgetPictureDepth();
+        return;
+    }
+    if (!todo || pictureDepthJob_ != 0 || !ensureDepth3DWorker()) return;
+    Depth3DStillInput input;
+    input.rgba = std::shared_ptr<const std::vector<uint8_t>>(todo, &todo->frames[0].rgba);
+    input.width = todo->width;
+    input.height = todo->height;
+    input.id = ++pictureDepthJobs_;
+    pictureDepthJob_ = input.id;
+    pictureDepthJobKey_ = todoKey;
+    pictureDepthIdleFrames_ = 0;
+    depth3dWorker_->submitStill(std::move(input));
+#else
+    (void)dt;
+#endif
+}
+#endif  // PIXELVR_ENABLE_DEPTH3D
 
 // ---- The thumbnail filmstrip (docs/PICTURE_VIEWER.md section 10) --------------------------------------
 // The window model is headless (app/filmstrip.hpp); here it is filled from the slideshow's or the video

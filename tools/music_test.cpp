@@ -868,10 +868,12 @@ static void testMusicUiTransitions() {
                 bool visible = t.state == S::Panel;
                 if (r.event == E::HubOpened) visible = false;
                 if (r.event == E::DockFaded) visible = visible && pin != 0;
-                const bool animate = t.state != states[i] &&
+                // (After the hub a panel that is out slides out again.)
+                const bool animate = (r.event == E::HubClosed && t.state == S::Panel) ||
+                                     (t.state != states[i] &&
                                      ((t.state == S::Panel && states[i] != S::Screen) ||
                                       (t.state == S::Strip && states[i] == S::Panel) ||
-                                      (r.event == E::Minimize && t.state == S::Panel));
+                                      (r.event == E::Minimize && t.state == S::Panel)));
                 check(t.state == r.expect[i] && t.panelVisible == visible && t.animate == animate,
                       std::string(r.what) + " from " + names[i] + (pin ? " (pinned)" : "") + " -> " +
                           names[static_cast<int>(r.expect[i])]);
@@ -897,10 +899,9 @@ static void testMusicUiTransitions() {
     const MusicOpenRoute onScreen = musicOpenRoute(true, false, false, false, 2);
     check(onScreen.kind == K::Screen && onScreen.slot == 2,
           "music while a music screen plays replaces that screen's queue (concept 11.2)");
-    check(std::string(musicPanelTabKey(0)) == "now" && std::string(musicPanelTabKey(1)) == "queue" &&
-              std::string(musicPanelTabKey(2)) == "lyrics" && musicPanelTabFromKey("lyrics") == 2 &&
-              musicPanelTabFromKey("queue") == 1 && musicPanelTabFromKey("bogus") == 0,
-          "panel tab keys round-trip");
+    check(planMusicUiTransition(MusicUiState::Panel, MusicUiEvent::HubClosed, false).animate &&
+              !planMusicUiTransition(MusicUiState::Strip, MusicUiEvent::HubClosed, false).animate,
+          "after the hub a popped-out panel slides out again (a pushed-in one stays in)");
 }
 
 // Background (side panel) opens: the queue plan for a file / a folder / a Play Folder list / a playlist.
@@ -1054,6 +1055,22 @@ static void testButtonLabelsMusic() {
     check(buttonLabelText(InputAction::Format3d, s).empty() &&
               buttonLabelText(InputAction::AudioTrack, s).empty(),
           "3D Format and Audio Track labels are hidden on music screen");
+}
+
+// The music-only dock (background music, no screen): the same controls, without the screen's size and distance.
+static void testButtonLabelsMusicOnly() {
+    std::printf("== Floating button labels in the music-only dock\n");
+    ButtonLabelState s;
+    s.context = ButtonLabelState::Context::Watching;
+    s.mediaOpen = s.music = s.musicOnly = true;
+    check(buttonLabelText(InputAction::Previous, s) == "Previous Track" && buttonLabelText(InputAction::Next, s) == "Next Track" &&
+              buttonLabelText(InputAction::StickLeft, s) == "Skip 30 s" && buttonLabelText(InputAction::StickRight, s).empty() &&
+              buttonLabelText(InputAction::DpadLeft, s) == "\xE2\x80\x93" "10 s" && buttonLabelText(InputAction::DpadUp, s) == "Volume +" &&
+              buttonLabelText(InputAction::PlayOk, s) == "Play / Pause",
+          "bumpers: tracks, left stick: 30 s, D-pad: 10 s / volume, A: play / pause; no size or distance");
+    s.nextHeld = s.panShift = true;
+    check(buttonLabelText(InputAction::Next, s) == "Shift" && buttonLabelText(InputAction::StickLeft, s).empty(),
+          "a held bumper is only the one-hand shift there");
 }
 
 static void testMusicViewAdaptive() {
@@ -1264,38 +1281,34 @@ static void testSettingsRoundTrip(const std::string& home) {
               "malformed music_repeat is ignored safely");
     }
 
-    // The music side panel's tab and pin (stage S3).
+    // The music side panel's pin (stage S3). Its tab is no longer saved (2026-12-22: new music starts on the
+    // Queue); a file that still has it loads as any other.
     {
         SettingsMenu s;
-        check(s.musicPanelTab() == 0 && !s.musicPanelPin(), "the side panel defaults to Now Playing, not pinned");
-        s.setMusicPanelTab(2);
+        check(!s.musicPanelPin(), "the side panel defaults to not pinned");
         s.setMusicPanelPin(true);
     }
     {
         std::ifstream f(conf);
         std::string contents((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-        check(contents.find("music_panel_tab=lyrics") != std::string::npos &&
-                  contents.find("music_panel_pin=1") != std::string::npos,
-              "settings.conf writes music_panel_tab=lyrics and music_panel_pin=1");
+        check(contents.find("music_panel_tab") == std::string::npos && contents.find("music_panel_pin=1") != std::string::npos,
+              "settings.conf writes music_panel_pin=1 and no music_panel_tab");
     }
     {
         SettingsMenu s;
-        check(s.musicPanelTab() == 2 && s.musicPanelPin(), "reloading restores the panel's Lyrics tab and pin");
-        s.setMusicPanelTab(1);
+        check(s.musicPanelPin(), "reloading restores the pin");
         s.setMusicPanelPin(false);
     }
     {
-        SettingsMenu s;
-        check(s.musicPanelTab() == 1 && !s.musicPanelPin(), "reloading restores the Queue tab, unpinned");
-    }
-    {
         std::ofstream f(conf);
-        f << "music_panel_tab=whatever\nmusic_panel_pin=true\n";
+        f << "music_shuffle=1\nmusic_panel_tab=lyrics\nmusic_panel_pin=true\nmusic_repeat=2\n";
     }
     {
         SettingsMenu s;
-        check(s.musicPanelTab() == 0 && s.musicPanelPin(), "an unknown music_panel_tab falls back to Now Playing");
-        s.setMusicPanelTab(0);
+        check(s.musicShuffle() && s.musicPanelPin() && s.musicRepeat() == 2,
+              "an old settings file with music_panel_tab loads: the settings around it are taken");
+        s.setMusicShuffle(false);
+        s.setMusicRepeat(0);
         s.setMusicPanelPin(false);
     }
 
@@ -1765,11 +1778,13 @@ struct MusicAppTest {
             return false;
         };
         const auto update = [&] { app.updateBackgroundMusicPolicy(); };
+        music->musicTab = 2;  // (the lyrics were open for the last music on this screen)
         app.loadMedia(first, 0);
         if (!pump([&] { app.pollMediaOpens(Clock::now()); }, [&] { return music->open; })) {
             check(false, "open a tagged audio track through App using the capture sink");
             return;
         }
+        check(music->musicTab == kMusicOpenTab, "music opened on a screen starts on the Queue (Lyrics was open before)");
         app.renderer_.setHudLabels("2D Flat", "Audio", "Curved", true, false);
         music->queue.set({first, home + "/private.pvrv"}, 0);
         app.updateMusicDock();
@@ -1799,9 +1814,9 @@ struct MusicAppTest {
         check(app.musicPanelOpen_ && app.renderer_.miniPlayer_.panelOpen,
               "Minimize pops the music side panel out (the strip's chevron follows)");
         app.updateMusicPanel();
-        check(app.renderer_.musicPanel_.open && app.renderer_.musicPanel_.tab == 0 &&
+        check(app.renderer_.musicPanel_.open && app.renderer_.musicPanel_.tab == kMusicOpenTab &&
                   app.renderer_.musicViews_[VulkanRenderer::kMusicPanelViewSlot].active,
-              "the side panel gets the background music's view (Now Playing tab)");
+              "the side panel gets the background music's view (the Queue: the tab its screen opened on)");
         app.pauseOnRemoval_.store(false);
         app.pauseMediaForAbsence();
         update();
@@ -1894,6 +1909,99 @@ struct MusicAppTest {
 #ifdef PIXELVR_HAVE_PULSE
     // Stage S3: music the user opens plays in the side panel (B), a video with sound leaves it playing
     // (D4), and the arrow / Maximize / Minimize / Close move between the states.
+    // The music-only dock's sticks and buttons act on the music, not on the empty selected screen.
+    template <typename Pump>
+    static void musicOnlyControls(App& app, App::ScreenState& panel, const Pump& pump) {
+        const auto pos = [&] { return panel.engine.position(); };
+        const auto settle = [&](double want) {
+            return pump([] {}, [&] { return std::fabs(pos() - want) < 1.0; });
+        };
+        check(app.musicOnlyDock() && !app.cur().open, "no screen open: the music-only dock");
+        const bool wasPaused = panel.engine.paused();
+        if (!wasPaused) panel.engine.setPaused(true);
+        const double dur = panel.engine.duration();
+        panel.engine.seek(0.0);
+        settle(0.0);
+        const float screenVol = app.cur().volume;
+        panel.volume = 0.5f;
+        panel.muted = true;
+        check(app.musicOnlyDockPad(1) && std::fabs(panel.volume - 0.55f) < 1e-4f && !panel.muted && app.musicOnlyDockPad(2) &&
+                  std::fabs(panel.volume - 0.50f) < 1e-4f && app.cur().volume == screenVol,
+              "D-pad up / down: the music's volume (5 %, unmutes), not the empty screen's");
+        panel.volume = 1.0f;
+        // (The test tracks are short: a step past the end lands at the end, one back at the start.)
+        const bool fwd = app.musicOnlyDockPad(4) && settle(std::min(10.0, dur));
+        const bool back = app.musicOnlyDockPad(3) && settle(0.0);
+        check(fwd && back, "D-pad right / left: the music 10 s on and back");
+        app.seekStepArmed_ = true;
+        check(!app.musicOnlyDockStep(0.5f, 0.0f, false) && !app.musicOnlyDockStep(0.8f, 0.9f, false) &&
+                  !app.musicOnlyDockStep(0.9f, 0.0f, true),
+              "left stick: half a push, a mostly vertical one or one with a bumper held does nothing");
+        const bool step = app.musicOnlyDockStep(0.9f, 0.1f, false) && !app.musicOnlyDockStep(0.9f, 0.1f, false) &&
+                          settle(std::min(30.0, dur));
+        app.musicOnlyDockStep(0.0f, 0.0f, false);
+        const bool stepBack = app.musicOnlyDockStep(-0.9f, 0.1f, false) && settle(0.0);
+        app.musicOnlyDockStep(0.0f, 0.0f, false);
+        check(step && stepBack, "left stick right / left: 30 s on and back, one step a push");
+        if (!wasPaused) panel.engine.setPaused(false);
+        // With a screen open the dock is that screen's: nothing is taken.
+        app.screens_[1].open = true;
+        const bool none = !app.musicOnlyDockPad(1) && !app.musicOnlyDockPad(4) && !app.musicOnlyDockStep(0.9f, 0.0f, false) &&
+                          !app.musicOnlyDockTrack(1);
+        app.screens_[1].open = false;
+        app.seekStepArmed_ = true;
+        check(none && panel.volume == 1.0f, "with a screen open they leave the music alone");
+        // A bumper tap: the previous-track rule (a single track: back to its start within the dock's rules).
+        const int at = panel.queue.current();
+        check(app.musicOnlyDockTrack(-1) && panel.queue.current() == at, "a bumper tap is the music's (Previous on a single track)");
+    }
+
+    // The drawer after the hub closes: it slides out at full strength, as for its button; a faded dock brings it
+    // back by fading.
+    static void drawerAfterHub(App& app) {
+        VulkanRenderer& r = app.renderer_;
+        using Clock = std::chrono::steady_clock;
+        const auto step = [&] {
+            r.musicPanelAnimT_ = Clock::now() - std::chrono::milliseconds(20);
+            r.updateMusicPanelState();
+        };
+        app.updateMusicPanel();
+        r.musicPanel_.visible = r.musicPanel_.open = true;
+        r.musicPanel_.pinned = false;
+        r.controlBarVisible_ = true;
+        const bool browser = r.browserVisible_;
+        r.browserVisible_ = true;
+        step();
+        const bool gone = r.musicPanelAlpha_ == 0.0f && r.musicPanelEase_ == 0.0f && !r.musicPanelDrawn_;
+        r.browserVisible_ = false;
+        step();
+        const bool starts = r.musicPanelAlpha_ == 1.0f && r.musicPanelEase_ > 0.0f && r.musicPanelEase_ < 0.1f;
+        bool rises = true;
+        float last = r.musicPanelEase_;
+        for (int i = 0; i < 12; ++i) {
+            step();
+            rises = rises && r.musicPanelEase_ >= last && r.musicPanelAlpha_ == 1.0f;
+            last = r.musicPanelEase_;
+        }
+        check(gone && starts && rises && last == 1.0f, "after the hub the panel slides out of the dock (no fade)");
+        r.controlBarVisible_ = false;
+        for (int i = 0; i < 12; ++i) step();
+        const bool faded = r.musicPanelAlpha_ == 0.0f && r.musicPanelEase_ == 1.0f;
+        r.controlBarVisible_ = true;
+        step();
+        check(faded && r.musicPanelAlpha_ > 0.0f && r.musicPanelAlpha_ < 0.5f && r.musicPanelEase_ == 1.0f,
+              "a dock that faded brings the panel back in place, fading with it");
+        // Pushed in before the hub: nothing slides after it.
+        r.musicPanel_.open = false;
+        r.browserVisible_ = true;
+        step();
+        r.browserVisible_ = false;
+        for (int i = 0; i < 3; ++i) step();
+        check(r.musicPanelEase_ == 0.0f && !r.musicPanelDrawn_, "a pushed-in panel stays in after the hub");
+        r.browserVisible_ = browser;
+        app.updateMusicPanel();
+    }
+
     template <typename Pump>
     static void panelOpens(App& app, const std::string& home, const std::string& first, const std::string& last,
                            const Pump& pump) {
@@ -1916,7 +2024,7 @@ struct MusicAppTest {
         const bool videoOpen = pump([&] { app.pollMediaOpens(Clock::now()); }, [&] { return app.screens_[0].open; });
         check(videoOpen && !app.isMusicScreen(0) && !app.screens_[0].engine.audioStreams().empty(),
               "a video with sound opens on the main screen");
-        app.settings_.setMusicPanelTab(1);
+        app.musicPanelTab_ = 2;  // (the lyrics were open for the last music)
         app.settings_.setMusicPanelPin(true);
         app.musicPanelOpen_ = false;
         check(app.musicUiState() == MusicUiState::None, "no music: the music UI state is None");
@@ -1927,8 +2035,8 @@ struct MusicAppTest {
         }
         check(app.backgroundRestoreSlot_ >= 0 && &app.screens_[App::kBackgroundMusicSlot] == panel &&
                   &app.screens_[0] == videoState && videoState->open && app.musicPanelOpen_ &&
-                  app.musicPanelTab_ == 1 && app.musicPanelPinned_ && app.musicUiState() == MusicUiState::Panel,
-              "opening music plays it in the side panel, popped out with the saved tab and pin; the video stays");
+                  app.musicPanelTab_ == kMusicOpenTab && app.musicPanelPinned_ && app.musicUiState() == MusicUiState::Panel,
+              "opening music plays it in the side panel, popped out on the Queue with the saved pin; the video stays");
         const auto opened = [&] { return app.backgroundRestoreSlot_ < 0 || !panel->opening; };
         if (!pump(update, opened) || app.backgroundRestoreSlot_ < 0 || !panel->open) {
             check(false, "the side panel's track opens");
@@ -1951,11 +2059,21 @@ struct MusicAppTest {
         app.toggleBackgroundMusicPause();
         update();
         check(!panel->engine.paused(), "Play resumes the side panel's music");
+        musicOnlyControls(app, *panel, pump);
+        drawerAfterHub(app);
+        // The tab stays for this music: pushed in and out, a track change (and Maximize / Minimize below).
+        XrInputState tabIn{};
+        app.handleMusicPanelClick(kMusicHitPanelTabLyrics, tabIn);
+        check(app.musicPanelTab_ == 2, "a click on Lyrics shows the Lyrics tab");
         // The arrow: Panel <-> Strip.
         app.applyMusicUiEvent(MusicUiEvent::ArrowTab);
         check(!app.musicPanelOpen_ && app.musicUiState() == MusicUiState::Strip, "the arrow pushes the panel back (A)");
         app.applyMusicUiEvent(MusicUiEvent::ArrowTab);
         check(app.musicPanelOpen_ && app.musicUiState() == MusicUiState::Panel, "the arrow pops it out again (B)");
+        check(app.musicPanelTab_ == 2, "pushing the panel in and out keeps its tab");
+        app.playBackgroundTrack(panel->queue.current());
+        pump(update, opened);
+        check(app.musicPanelTab_ == 2 && panel->open, "a track change keeps the panel's tab");
         // Add to Queue / Play Next go to the panel's queue; the vault is refused.
         check(app.musicQueueTargetSlot() == App::kBackgroundMusicSlot,
               "with no music screen, Add to Queue targets the side panel's queue");
@@ -2025,6 +2143,9 @@ struct MusicAppTest {
             return;
         }
         check(app.musicUiState() == MusicUiState::Screen && app.backgroundRestoreSlot_ < 0, "Maximize: on a screen (C)");
+        for (int i = 0; i < VulkanRenderer::kMaxVideoSlots; ++i) {
+            if (app.isMusicScreen(i)) check(app.screens_[i].musicTab == 2, "Maximize keeps the tab (Lyrics)");
+        }
         {
             // C offers its way back to the panel: the screen's own "Minimize" button and the dock's pill.
             int cSlot = -1;
@@ -2043,6 +2164,7 @@ struct MusicAppTest {
         app.musicPanelOpen_ = false;
         check(app.minimizeMusic() && app.musicPanelOpen_ && app.musicUiState() == MusicUiState::Panel,
               "Minimize from the screen pops the panel out again (B)");
+        check(app.musicPanelTab_ == 2, "Minimize keeps the tab (Lyrics)");
         // Opening another file replaces the panel's queue (one music at a time).
         app.stopBackgroundMusic();
         check(app.musicUiState() == MusicUiState::None && !app.renderer_.miniPlayer_.active, "Close: no music UI");
@@ -2051,6 +2173,8 @@ struct MusicAppTest {
         check(app.openMusicInPanel(last, {first, last}, true) && panel->queue.size() == 2 &&
                   panel->queue.current() == 1,
               "Play Folder music opens in the panel with the folder's list from the chosen track");
+        check(app.musicPanelTab_ == kMusicOpenTab, "Play Folder music starts on the Queue (Lyrics was open before)");
+        app.musicPanelTab_ = 2;
         pump(update, opened);
         app.stopBackgroundMusic();
         // A playlist file: read on a worker, then the panel plays it.
@@ -2067,9 +2191,9 @@ struct MusicAppTest {
         check(listed && panel->queue.size() == 2 && panel->linkedPlaylist != nullptr && app.musicPanelOpen_ &&
                   !app.slotActive(0),
               "a playlist file opens in the side panel (its queue, linked for saving), no screen");
+        check(app.musicPanelTab_ == kMusicOpenTab, "a playlist starts on the Queue (Lyrics was open before)");
         pump(update, opened);
         app.stopBackgroundMusic();
-        app.settings_.setMusicPanelTab(0);
         app.settings_.setMusicPanelPin(false);
     }
 #endif
@@ -5422,6 +5546,7 @@ int main(int argc, char** argv) {
     testBumperTapGate();
     testMusicQueueScrollGate();
     testButtonLabelsMusic();
+    testButtonLabelsMusicOnly();
     testMusicViewAdaptive();
     testSettingsRoundTrip(home);
     testPlaylistStage3(home);

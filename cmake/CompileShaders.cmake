@@ -5,7 +5,8 @@
 # Usage:
 #   pixelvr_compile_shaders(<target>
 #       OUTPUT_DIR <dir>
-#       SOURCES <shader1> <shader2> ...)
+#       SOURCES <shader1> <shader2> ...
+#       VARIANTS <shader>|<output name>|<macro> ...)   # the same file again with a macro defined
 #
 # Produces "<OUTPUT_DIR>/<name>.spv" for each source and a custom target that
 # other targets can depend on.
@@ -19,7 +20,7 @@ if(NOT PIXELVR_GLSLC AND NOT PIXELVR_GLSLANG)
 endif()
 
 function(pixelvr_compile_shaders TARGET_NAME)
-    cmake_parse_arguments(ARG "" "OUTPUT_DIR" "SOURCES" ${ARGN})
+    cmake_parse_arguments(ARG "" "OUTPUT_DIR" "SOURCES;VARIANTS" ${ARGN})
 
     if(NOT ARG_OUTPUT_DIR)
         message(FATAL_ERROR "pixelvr_compile_shaders: OUTPUT_DIR is required")
@@ -28,26 +29,36 @@ function(pixelvr_compile_shaders TARGET_NAME)
     file(MAKE_DIRECTORY "${ARG_OUTPUT_DIR}")
     set(_spv_outputs "")
 
-    foreach(_src ${ARG_SOURCES})
-        get_filename_component(_name "${_src}" NAME)
+    foreach(_item ${ARG_SOURCES} ${ARG_VARIANTS})
+        string(REPLACE "|" ";" _parts "${_item}")
+        list(GET _parts 0 _src)
+        list(LENGTH _parts _count)
+        set(_define "")
+        if(_count EQUAL 3)
+            list(GET _parts 1 _name)
+            list(GET _parts 2 _macro)
+            set(_define "-D${_macro}")
+        else()
+            get_filename_component(_name "${_src}" NAME)
+        endif()
         set(_out "${ARG_OUTPUT_DIR}/${_name}.spv")
         set(_abs "${CMAKE_CURRENT_SOURCE_DIR}/${_src}")
 
         if(PIXELVR_GLSLC)
             add_custom_command(
                 OUTPUT "${_out}"
-                COMMAND "${PIXELVR_GLSLC}" -O --target-env=vulkan1.1
+                COMMAND "${PIXELVR_GLSLC}" -O --target-env=vulkan1.1 ${_define}
                         "${_abs}" -o "${_out}"
                 DEPENDS "${_abs}"
-                COMMENT "glslc ${_src}"
+                COMMENT "glslc ${_name}"
                 VERBATIM)
         else()
             add_custom_command(
                 OUTPUT "${_out}"
-                COMMAND "${PIXELVR_GLSLANG}" -V --target-env vulkan1.1
+                COMMAND "${PIXELVR_GLSLANG}" -V --target-env vulkan1.1 ${_define}
                         "${_abs}" -o "${_out}"
                 DEPENDS "${_abs}"
-                COMMENT "glslangValidator ${_src}"
+                COMMENT "glslangValidator ${_name}"
                 VERBATIM)
         endif()
 

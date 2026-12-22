@@ -6,7 +6,7 @@
 layout(push_constant) uniform Push {
     mat4 mvp;
     vec4 color;
-    vec4 params;       // x: shapeType, y: radius, z: borderWidth, w: bend radius (vertex stage)
+    vec4 params;       // x: shapeType (low 7 bits; the rest is the vertex stage's viewport), y: radius, z: borderWidth, w: bend radius (vertex stage)
     vec4 borderColor;
     vec4 rect;         // centre x, y and half-size w, h (zero size = unit quad)
 } pc;
@@ -46,8 +46,12 @@ float sdSegment(vec2 p, vec2 a, vec2 b) {
 }
 
 void main() {
-    int shape = int(pc.params.x + 0.5);
+    int shape = int(pc.params.x + 0.5) & 127;
     vec2 p = vCoord;
+    // The pixel's footprint in vCoord, from the linear varying: derivatives of the distance itself collapse
+    // where it folds (the middle of a thin line, an icon's mirror axis), which made hairlines all-or-nothing.
+    vec2 dpdx = dFdx(vCoord);
+    vec2 dpdy = dFdy(vCoord);
     float d = 0.0;
     bool hasBorder = false;
 
@@ -58,6 +62,8 @@ void main() {
     float unitScale = min(aspect, 1.0);
     vec2 pBox = vec2(p.x * aspect, p.y) / unitScale;
     vec2 boxHalf = vec2(aspect, 1.0) / unitScale;
+    vec2 boxUnit = vec2(aspect, 1.0) / unitScale;  // vCoord -> pBox
+    float boxGrad = -1.0;                          // boxes: distance per pixel along the edge's normal
 
     if (shape == 20) {
         // Shape 20: Soft glow / shadow halo. The quad is the element grown by
@@ -94,6 +100,10 @@ void main() {
         float r = clamp(pc.params.y, 0.0, 1.0);
         d = sdRoundedBox(pBox, boxHalf, r);
         hasBorder = (pc.params.z > 0.0);
+        vec2 q = abs(pBox) - boxHalf + vec2(r);
+        vec2 n = (q.x > 0.0 && q.y > 0.0) ? normalize(q) : (q.x > q.y ? vec2(1.0, 0.0) : vec2(0.0, 1.0));
+        n *= vec2(pBox.x < 0.0 ? -1.0 : 1.0, pBox.y < 0.0 ? -1.0 : 1.0) * boxUnit;
+        boxGrad = length(vec2(dot(n, dpdx), dot(n, dpdy)));
     } else if (shape == 1) {
         // Shape 1: Play icon (triangle pointing right)
         vec2 pPlay = p - vec2(0.04, 0.0);
@@ -429,11 +439,23 @@ void main() {
         d = sdRoundedBox(p, vec2(1.0), 0.0);
     }
 
-    // Exact screen-space gradient magnitude of the distance field along the contour normal.
-    // Produces a crisp, razor-sharp 1.5 screen-pixel anti-aliased outline without crawling.
-    float gradLen = length(vec2(dFdx(d), dFdy(d)));
+    // Distance per screen pixel along the contour normal, for a crisp 1.5-pixel anti-aliased edge. Boxes know
+    // it exactly; an icon's is measured on the distance, kept within what the pixel's footprint allows.
+    float gradLen = boxGrad;
+    if (boxGrad < 0.0) {
+        float sum2 = dot(dpdx, dpdx) + dot(dpdy, dpdy);
+        float det = abs(dpdx.x * dpdy.y - dpdx.y * dpdy.x);
+        float major = sqrt(0.5 * (sum2 + sqrt(max(sum2 * sum2 - 4.0 * det * det, 0.0))));
+        float minor = det / max(major, 1e-9);
+        gradLen = clamp(length(vec2(dFdx(d), dFdy(d))), minor, 1.5 * major);
+    }
     float aa = max(gradLen * 0.75, 0.0005);
     float fillAlpha = 1.0 - smoothstep(-aa, aa, d);
+    if (boxGrad >= 0.0) {
+        // Both edges of the short side (it is 2 units across): a bar thinner than the ramp keeps the coverage
+        // it really has, so it fades with distance instead of staying a bright one-pixel line.
+        fillAlpha = max(fillAlpha + smoothstep(-aa, aa, 2.0 + d) - 1.0, 0.0);
+    }
 
     if (fillAlpha <= 0.002) {
         discard;
@@ -442,14 +464,14 @@ void main() {
     vec4 fillLin = vec4(pow(max(pc.color.rgb, vec3(0.0)), vec3(2.2)), pc.color.a);
     if (shape == 43) {
         // Shape 43: hue strip, every hue at full strength from the top (red) down to the bottom (red again).
-        float hue = 0.5 * (1.0 - vCoord.y);
+        float hue = clamp(0.5 * (1.0 - vCoord.y), 0.0, 1.0);
         vec3 rgb = clamp(abs(mod(hue * 6.0 + vec3(0.0, 4.0, 2.0), 6.0) - 3.0) - 1.0, 0.0, 1.0);
         fillLin.rgb = pow(rgb, vec3(2.2));
     } else if (shape == 44) {
         // Shape 44: saturation / brightness square of one hue (color.rgb = that hue at full strength):
         // white on the left to the full hue on the right, black at the bottom.
-        float sat = 0.5 * (vCoord.x + 1.0);
-        float val = 0.5 * (vCoord.y + 1.0);
+        float sat = clamp(0.5 * (vCoord.x + 1.0), 0.0, 1.0);
+        float val = clamp(0.5 * (vCoord.y + 1.0), 0.0, 1.0);
         vec3 rgb = mix(vec3(1.0), clamp(pc.color.rgb, 0.0, 1.0), sat) * val;
         fillLin.rgb = pow(rgb, vec3(2.2));
     }
@@ -479,10 +501,11 @@ void main() {
     }
     vec4 finalColor = fillLin;
     if (hasBorder) {
-        // Hairline floor of one screen pixel keeps thin rims visible without
-        // turning every element into a heavy outline
-        float minBorder = gradLen * 1.0;
-        float borderWidth = max(pc.params.z, minBorder);
+        // A rim is never drawn narrower than one screen pixel; what it is short of that it loses in
+        // strength instead (down to a floor that still outlines the element). At full strength every
+        // sub-pixel rim was a bright one-pixel line: the white shimmer of small, far elements.
+        float borderWidth = max(pc.params.z, gradLen);
+        float rimStrength = clamp(pc.params.z / max(gradLen, 1e-6), 0.3, 1.0);
         float innerD = d + borderWidth;
         float borderAlpha = 1.0 - smoothstep(-aa, aa, innerD);
         // (The glass panel uses borderColor.a for its sheen, so its rim alpha is fixed.)
@@ -494,7 +517,7 @@ void main() {
             bordLin.rgb *= rimLight;
             bordLin.a *= mix(0.70, 1.0, smoothstep(-0.6, 0.95, vCoord.y));
         }
-        finalColor = mix(bordLin, fillLin, borderAlpha);
+        finalColor = mix(mix(fillLin, bordLin, rimStrength), fillLin, borderAlpha);
     }
 
     finalColor.a *= fillAlpha;

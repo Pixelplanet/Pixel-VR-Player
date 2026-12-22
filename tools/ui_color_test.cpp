@@ -10,6 +10,8 @@
 // joins (the plan the picker previews and joinArrangement applies), the fitted tiles of every layout,
 // the controller's reading order and the new screen's dashed tile.
 //
+// Also: the performance overlay's layers (gfx/stats_layer.hpp): the window round its text, the layer budget.
+//
 //   ui_color_test [font dir]   (default: the source tree's assets/fonts)
 
 #include "app/music_queue.hpp"
@@ -17,6 +19,7 @@
 #include "gfx/dock_layout.hpp"
 #include "gfx/frame_step_plate.hpp"
 #include "gfx/screen_picker_layout.hpp"
+#include "gfx/stats_layer.hpp"
 #include "gfx/text_atlas.hpp"
 #include "gfx/ui_text_measure.hpp"
 #include "gfx/ui_tokens.hpp"
@@ -161,7 +164,7 @@ void dockLayoutChecks() {
     check(near(o.top(), dl::kBarY + dl::kDockHalfH) && near(o.bottom(), -1.38f) && near(o.hw, dl::kDockHalfW),
           "dock: its top edge and width never change");
 
-    bool targets = true, between = true, outside = true, rows = true, panel = true, seek = true;
+    bool targets = true, button = true, between = true, outside = true, rows = true, panel = true, seek = true;
     for (const bool rowOn : {false, true}) {
         const float cy = dl::musicStripCentreY(rowOn);
         const float top = dl::musicStripTopY(rowOn);
@@ -189,15 +192,38 @@ void dockLayoutChecks() {
                     }
                 }
             }
-            targets = targets && id(dl::kMusicStripArrowX, cy) == dl::kStripArrow &&
-                      id(dl::kMusicStripArrowX + 0.036f, cy) == dl::kStripArrow &&
-                      id(dl::kMusicStripArrowX - 0.036f, cy + 0.049f) == dl::kStripArrow;
+            // The panel button: every point it is drawn on, and the strip's whole corner around it.
+            for (float x = dl::kMusicStripPanelBtnX - dl::kMusicStripPanelBtnHw;
+                 x <= dl::kMusicStripPanelBtnX + dl::kMusicStripPanelBtnHw; x += 0.004f) {
+                for (const float dy : {-dl::kMusicStripPanelBtnHh, 0.0f, dl::kMusicStripPanelBtnHh}) {
+                    button = button && id(x, cy + dy) == dl::kStripArrow;
+                }
+            }
+            for (const float dy : {-0.049f, 0.0f, 0.049f}) {
+                button = button && id(dl::kMusicStripPanelBtnHitL + 0.001f, cy + dy) == dl::kStripArrow &&
+                         id(dl::kDockHalfW - 0.001f, cy + dy) == dl::kStripArrow &&
+                         id(dl::kMusicStripPanelBtnHitL - 0.001f, cy + dy) != dl::kStripArrow &&
+                         !on(dl::kDockHalfW + 0.001f, cy + dy);
+            }
+            // Along the strip its targets come in the order they are drawn, each once.
+            {
+                std::vector<int> seen;
+                for (float x = -0.85f; x < 0.85f; x += 0.001f) {
+                    const int got = dl::hitTestMusicStrip(x, cy, rowOn, transport, true).id;
+                    if (got >= 0 && (seen.empty() || seen.back() != got)) seen.push_back(got);
+                }
+                const std::vector<int> want =
+                    transport ? std::vector<int>{dl::kStripArrow, dl::kStripSeek, dl::kStripPrevious, dl::kStripPlayPause,
+                                                 dl::kStripNext, dl::kStripArrow}
+                              : std::vector<int>{dl::kStripArrow, dl::kStripSeek, dl::kStripArrow};
+                button = button && seen == want;
+            }
             targets = targets && id(dl::kMusicStripCoverX, cy) == dl::kStripArrow && id(-0.50f, cy - 0.03f) == dl::kStripArrow &&
                       id(dl::kMusicStripTextR - 0.005f, cy) == dl::kStripArrow;
-            // Between the title zone and the seek bar, between Next (or the time) and the arrow tab, and
+            // Between the title zone and the seek bar, between Next (or the time) and the panel button, and
             // left of the cover: the bare band.
             const float gapX = 0.5f * (dl::kMusicStripTextR + dl::kMusicStripTrackL - dl::kMusicStripSeekPadX);
-            const float rightGapX = dl::kMusicStripArrowX - dl::kMusicStripArrowHitHw - 0.005f;
+            const float rightGapX = dl::kMusicStripPanelBtnHitL - 0.005f;
             between = between && on(gapX, cy) && id(gapX, cy) == -1 && id(rightGapX, cy) == -1 &&
                       on(-dl::kDockHalfW + 0.005f, cy) && id(-dl::kDockHalfW + 0.005f, cy) == -1;
             // The seek bar: its whole length (plus 1 cm at each end) in a band at least the VR minimum target
@@ -218,29 +244,47 @@ void dockLayoutChecks() {
                        near(dl::musicStripSeekFrac(tr + 0.5f, transport), 1.0f);
                 seek = seek && dl::hitTestMusicStrip(0.0f, cy, rowOn, transport, false).id == -1 &&
                        dl::hitTestMusicStrip(0.0f, cy, rowOn, transport, false).onStrip;
-                // Its target never takes the title zone, the time readout, a button or the arrow.
+                // Its target never takes the title zone, the time readout, a button or the panel button.
                 seek = seek && sh(dl::kMusicStripTextR, cy).id == dl::kStripArrow &&
                        sh(tr + dl::kMusicStripTimeGap + 0.001f, cy).id == -1;
                 seek = seek && 2.0f * dl::kMusicStripSeekHitHh >= dl::kVrMinTargetH;
             }
             outside = outside && !on(0.0f, cy + 0.0505f) && !on(0.0f, cy - 0.0505f) && !on(-dl::kDockHalfW - 0.01f, cy) &&
-                      !on(dl::kMusicStripArrowX + 0.038f, cy) && !on(dl::kMusicStripArrowX, cy + 0.0505f) &&
+                      !on(dl::kDockHalfW + 0.002f, cy) && !on(dl::kMusicStripPanelBtnX, cy + 0.0505f) &&
                       !on(0.48f, dl::kBarY - dl::kDockHalfH + 0.01f);
         }
         const dl::Rect pr = dl::musicPanelRect(rowOn);
-        panel = panel && near(pr.bottom(), dl::dockOutlineBottom(rowOn, true)) && near(pr.left(), 0.84f) &&
-                near(pr.right(), 1.48f) && near(pr.top() - pr.bottom(), 0.92f);
+        panel = panel && near(pr.bottom(), dl::dockOutlineBottom(rowOn, true)) && near(pr.left(), 0.816f) &&
+                near(pr.right(), 1.456f) && near(pr.top() - pr.bottom(), 0.92f);
     }
-    check(targets, "strip: |< || >| (only with a screen open), the arrow tab and the cover / title zone at centres and edges");
+    check(targets, "strip: |< || >| (only with a screen open), the cover / title zone at centres and edges");
+    check(button, "strip: the panel button takes the laser wherever it is drawn and in the strip's whole right corner, nothing past the dock");
     check(between, "strip: between its targets the band catches the laser with no target");
     check(seek, "strip: the seek bar is a VR-sized target along the whole line (click / drag place 0..1), never on its neighbours");
-    check(outside, "strip: nothing outside its band (or the arrow tab) is taken");
+    check(outside, "strip: nothing outside its band is taken");
     check(rows, "strip: under the dock body, the frame-step plate and the multi-screen row, never on them");
     check(panel, "side panel: right of the dock, bottom-aligned with the dock and its strip");
     const float panelWindowLeft = dl::kDockHalfW + dl::kMusicPanelGap - dl::kMusicPanelMargin;
-    check(dl::kMusicStripArrowX + dl::kMusicStripArrowHw < panelWindowLeft &&
-              dl::kFilmstripHalfW + dl::kFilmstripReturnGap + 2.0f * dl::kFilmstripReturnR < panelWindowLeft,
-          "the arrow tab and the filmstrip's return button stay left of the side panel's window");
+    check(dl::kDockHalfW < panelWindowLeft &&
+              dl::kFilmstripHalfW + dl::kFilmstripReturnGap + 2.0f * dl::kFilmstripReturnR + uitok::kGlowSpread < panelWindowLeft,
+          "the dock and the filmstrip's return button (glow included) stay left of the side panel's window");
+    const float btnL = dl::kMusicStripPanelBtnX - dl::kMusicStripPanelBtnHw, btnR = dl::kMusicStripPanelBtnX + dl::kMusicStripPanelBtnHw;
+    check(near(btnR, dl::kDockHalfW - 0.045f) && near(dl::kMusicStripPanelBtnHh, uitok::kCtlM) &&
+              dl::kDockHalfW - dl::kMusicStripPanelBtnHitL >= 0.053f && dl::kMusicStripH >= 0.053f &&
+              btnL - (dl::kMusicStripBtnX[2] + dl::kMusicStripBtnR) > dl::kMusicStripBtnX[1] - dl::kMusicStripBtnX[0] - 2.0f * dl::kMusicStripBtnR,
+          "panel button: a dock pill ending on the groove's right edge, its target over 1.6 degrees both ways, a group of its own");
+    bool tip = true;
+    for (const float hw : {0.052f, 0.15f, 0.30f}) {  // (up to Text Size 175 %)
+        tip = tip && dl::musicStripTipX(hw) + hw <= dl::kDockHalfW - 0.01f + 1e-5f && dl::musicStripTipX(hw) - hw >= -dl::kDockHalfW;
+    }
+    // (Under the lowest flank pill, 0.128 + kCtlM below kBarY, and above the button.)
+    const float tipY = dl::musicStripCentreY(false) + dl::kMusicStripTipAbove;
+    tip = tip && tipY + dl::kMusicStripTipHh < dl::kBarY - 0.128f - uitok::kCtlM - 0.010f &&
+          tipY - dl::kMusicStripTipHh > dl::musicStripCentreY(false) + dl::kMusicStripPanelBtnHh + uitok::kGlowSpread;
+    check(tip, "panel button: its tooltip stays inside the dock, between the lowest flank pill and the button");
+    check(near(dl::panelIconChevronHw(0.0f), dl::kPanelIconChevronH) && near(dl::panelIconChevronHw(1.0f), -dl::kPanelIconChevronH) &&
+              std::fabs(dl::panelIconChevronHw(0.5f)) >= 0.0032f && dl::panelIconChevronHw(0.4f) > 0.0f && dl::panelIconChevronHw(0.6f) < 0.0f,
+          "panel button: the chevron turns from > to < with the drawer and is never a zero-width quad");
 
     // The narrow dock's rows (DOCK_WIDTH_PROPOSAL.md): one pill width both sides, margins to the edge and
     // to the transport well; the frame-step plate between the pills' inner edges; the timeline, its time
@@ -1016,6 +1060,33 @@ int main(int argc, char** argv) {
             check(order && steps && cinema, "screen picker: the controller walks the tiles in reading order, Up / Down "
                                             "between rows, Down from the bottom row to Cancel");
         }
+    }
+
+    // The performance overlay's image and layers.
+    {
+        namespace st = pixelvr::stats;
+        bool holds = true, inImage = true, square = true;
+        for (const float tw : {0.05f, 0.4f, 0.72f, 1.6f, 4.0f}) {
+            for (const float th : {0.03f, 0.3f, 0.62f, 1.5f}) {
+                const float x0 = st::kTextX, y1 = st::kTextY + 0.025f, x1 = x0 + tw, y0 = y1 - th;
+                const st::Window w = st::windowFor(x0, y0, x1, y1);
+                const float tx = 2.0f * w.hw / static_cast<float>(w.pw);  // one texel, metres
+                holds = holds && w.cx - w.hw <= x0 - 1.5f * tx && w.cx + w.hw >= x1 + 1.5f * tx &&
+                        w.cy - w.hh <= y0 - 1.5f * tx && w.cy + w.hh >= y1 + 1.5f * tx;
+                inImage = inImage && w.pw > 0 && w.ph > 0 && w.pw < st::kImageW && w.ph < st::kImageH;
+                square = square && std::fabs(tx - 2.0f * w.hh / static_cast<float>(w.ph)) < 1e-6f;
+            }
+        }
+        check(holds, "performance overlay: the window holds the text and a transparent rim");
+        check(inImage, "performance overlay: the window fits the image, however long the text");
+        check(square, "performance overlay: square texels (the text keeps its shape)");
+        check(st::windowFor(0.0f, 0.0f, 0.0f, 0.0f).pw == 0, "performance overlay: no text, no window");
+        // The eye buffers, the UI, the music panel, the two model layers, a laser, the cursor.
+        constexpr int kRest = 1 + 1 + 1 + 2 + 1 + 1;
+        check(st::fits(kRest + 3 * st::screenLayers(false, false), 16) && st::fits(kRest + 3 * st::screenLayers(true, false), 16) &&
+                  st::fits(kRest + 3 * st::screenLayers(false, true), 16) && !st::fits(kRest + 3 * st::screenLayers(true, true), 16) &&
+                  kRest + 3 * st::screenLayers(true, true) == 16,
+              "performance overlay: fits SteamVR's 16 layers beside three screens (not beside three 3D slideshows)");
     }
 
     std::error_code ec;

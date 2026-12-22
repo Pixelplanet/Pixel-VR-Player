@@ -1141,6 +1141,8 @@ void SettingsMenu::refresh() {
                  : "ZipDepth model not found in ~/.local/share/pixelvr/depth3d/.");
         toggle("2D to 3D", depth3dEnabled(), Action::ToggleDepth3D);
         rows_.back().note = "Turn 2D-to-3D on or off for flat mono video on the main screen (default Off; also on the dock).";
+        toggle("2D to 3D for Pictures", depth3dPicturesEnabled(), Action::ToggleDepth3DPictures);
+        rows_.back().note = "The same for flat pictures, remembered on its own (default Off; also on the picture dock). Uses the tuning below.";
 
         static constexpr Action kSliderActions[kDepth3DSliderCount] = {
             Action::CycleDepth3DStrength,
@@ -1285,6 +1287,9 @@ SettingsMenu::Action SettingsMenu::activate() {
             depth3dSessionForceOn_ = false;
             saveConfig();
             refresh();
+            break;
+        case Action::ToggleDepth3DPictures:
+            setDepth3dPicturesEnabled(!depth3dPicturesEnabled_);
             break;
         case Action::CycleDepth3DStrength:
         case Action::CycleDepth3DPlane:
@@ -1916,6 +1921,13 @@ void SettingsMenu::setDepth3dEnabled(bool on) {
     if (isOpen()) refresh();
 }
 
+void SettingsMenu::setDepth3dPicturesEnabled(bool on) {
+    if (on == depth3dPicturesEnabled_) return;
+    depth3dPicturesEnabled_ = on;
+    saveConfig();
+    if (isOpen()) refresh();
+}
+
 Depth3DParams SettingsMenu::depth3dParams() const {
     Depth3DParams p = depth3dParams_;
     if (depth3dSessionStrength_ >= 0.0f) {
@@ -2531,10 +2543,10 @@ void SettingsMenu::loadConfig() {
             else if (key == "browser_sort_rev") browserSortRev_ = (val == "1");
             else if (key == "music_shuffle") musicShuffle_ = (val == "1" || val == "true");
             else if (key == "music_repeat") musicRepeat_ = std::clamp(std::stoi(val), 0, 2);
-            else if (key == "music_panel_tab") musicPanelTab_ = val == "queue" ? 1 : val == "lyrics" ? 2 : 0;
             else if (key == "music_panel_pin") musicPanelPin_ = (val == "1" || val == "true");
 #ifdef PIXELVR_ENABLE_DEPTH3D
             else if (key == "depth3d_enabled") depth3dEnabled_ = (val == "1" || val == "true");
+            else if (key == "depth3d_pictures_enabled") depth3dPicturesEnabled_ = (val == "1" || val == "true");
             else if (key == "depth3d_strength") depth3dParams_.strength = std::stof(val);
             else if (key == "depth3d_zero_plane") depth3dParams_.zeroPlane = std::stof(val);
             else if (key == "depth3d_near_cap") depth3dParams_.maxNearUv = std::stof(val);
@@ -2632,11 +2644,10 @@ void SettingsMenu::saveConfig() const {
             file << "browser_sort_rev=" << (browserSortRev_ ? 1 : 0) << "\n";
             file << "music_shuffle=" << (musicShuffle_ ? 1 : 0) << "\n";
             file << "music_repeat=" << musicRepeat_ << "\n";
-            file << "music_panel_tab=" << (musicPanelTab_ == 1 ? "queue" : musicPanelTab_ == 2 ? "lyrics" : "now")
-                 << "\n";
             file << "music_panel_pin=" << (musicPanelPin_ ? 1 : 0) << "\n";
 #ifdef PIXELVR_ENABLE_DEPTH3D
             file << "depth3d_enabled=" << (depth3dEnabled_ ? 1 : 0) << "\n";
+            file << "depth3d_pictures_enabled=" << (depth3dPicturesEnabled_ ? 1 : 0) << "\n";
             file << "depth3d_strength=" << depth3dParams_.strength << "\n";
             file << "depth3d_zero_plane=" << depth3dParams_.zeroPlane << "\n";
             file << "depth3d_near_cap=" << depth3dParams_.maxNearUv << "\n";

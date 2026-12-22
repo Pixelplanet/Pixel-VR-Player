@@ -124,6 +124,7 @@ public:
 #ifdef PIXELVR_ENABLE_DEPTH3D
         EnterDepth3D,            // Display & Cinema > 2D to 3D tuning page
         ToggleDepth3D,           // 2D-to-3D on / off (also on the dock's Format pill)
+        ToggleDepth3DPictures,   // the same for still pictures (own setting; on the picture dock's pill)
         CycleDepth3DStrength,    // overall disparity strength 0..2
         CycleDepth3DPlane,       // zero-disparity screen plane (more = more pop-out)
         CycleDepth3DNearCap,     // max near disparity (% of screen width per eye)
@@ -459,15 +460,7 @@ public:
     void setMusicShuffle(bool on) { musicShuffle_ = on; saveConfig(); }
     int musicRepeat() const { return musicRepeat_; }  // 0=Off, 1=All, 2=One
     void setMusicRepeat(int mode) { musicRepeat_ = std::clamp(mode, 0, 2); saveConfig(); }
-    // The music side panel: its tab (0 Now Playing, 1 Queue, 2 Lyrics) and its pin (stays visible
-    // while the dock fades). Saved as music_panel_tab = now|queue|lyrics, music_panel_pin = 0|1.
-    int musicPanelTab() const { return musicPanelTab_; }
-    void setMusicPanelTab(int tab) {
-        tab = std::clamp(tab, 0, 2);
-        if (tab == musicPanelTab_) return;
-        musicPanelTab_ = tab;
-        saveConfig();
-    }
+    // The music side panel's pin (it stays visible while the dock fades), saved as music_panel_pin = 0|1.
     bool musicPanelPin() const { return musicPanelPin_; }
     void setMusicPanelPin(bool on) {
         if (on == musicPanelPin_) return;
@@ -508,6 +501,9 @@ public:
     static constexpr int kDepth3DSection = 14;
     bool depth3dEnabled() const { return depth3dSessionForceOn_ || depth3dEnabled_; }
     void setDepth3dEnabled(bool on);
+    // Still pictures have their own remembered choice (default off).
+    bool depth3dPicturesEnabled() const { return depth3dPicturesEnabled_; }
+    void setDepth3dPicturesEnabled(bool on);
     Depth3DParams depth3dParams() const;
     void setDepth3dParams(const Depth3DParams& p);
     bool setDepth3dSliderStep(int sliderIdx, int stepIdx, bool saveNow = true);
@@ -698,7 +694,6 @@ private:
     std::string quickPath_;
     bool musicShuffle_ = false;
     int musicRepeat_ = 0;  // 0=Off, 1=All, 2=One
-    int musicPanelTab_ = 0;  // 0=Now Playing, 1=Queue, 2=Lyrics
     bool musicPanelPin_ = false;
     bool hoverHapticsEnabled_ = true;
     int hoverHapticsStrengthIdx_ = 1;
@@ -721,6 +716,7 @@ private:
     bool subLangList_ = false;  // the language list page (12) shows the subtitle languages
 #ifdef PIXELVR_ENABLE_DEPTH3D
     bool depth3dEnabled_ = false;
+    bool depth3dPicturesEnabled_ = false;
     bool depth3dSessionForceOn_ = false;
     float depth3dSessionStrength_ = -1.0f;
     bool depth3dModelPresent_ = true;

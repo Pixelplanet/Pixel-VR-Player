@@ -33,6 +33,7 @@ struct CompositionLayer {
     XrSwapchain swapchain = XR_NULL_HANDLE;
     bool cylinder = false;
     bool blend = false;         // composite with the texture's alpha (else opaque)
+    bool headLocked = false;    // `pose` is in head (VIEW) space: the quad moves with the head
     XrEyeVisibility eye = XR_EYE_VISIBILITY_BOTH;
     XrPosef pose{{0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 0.0f}};
     float width = 1.0f;         // quad size (metres)
@@ -175,6 +176,11 @@ public:
     bool acquireLayerImage(const ViewSwapchain& sc, uint32_t& imageIndex);
     void releaseLayerImage(const ViewSwapchain& sc);
     bool cylinderLayerSupported() const { return cylinderLayerEnabled_; }
+    // How many layers the runtime composites in one frame (the projection layer included).
+    uint32_t maxLayerCount();
+    // Where each eye sits in head (VIEW) space, for head-locked layers. False when the runtime has no
+    // such space or cannot say. Call within a frame (its display time is used).
+    bool locateEyesInHead(XrPosef out[2]);
 
     // XR_KHR_visibility_mask: per view, the hidden triangle mesh (the parts of
     // the eye image the lenses never show), as 2D points on the z = -1 plane
@@ -281,6 +287,8 @@ private:
     XrSession session_ = XR_NULL_HANDLE;
     XrSpace appSpace_ = XR_NULL_HANDLE;
     XrSpace stageSpace_ = XR_NULL_HANDLE;
+    XrSpace viewSpace_ = XR_NULL_HANDLE;  // made when the first head-locked layer needs it
+    bool viewSpaceFailed_ = false;
     XrTime lastDisplayTime_ = 0;
 
     XrSessionState sessionState_ = XR_SESSION_STATE_UNKNOWN;

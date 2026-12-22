@@ -11,6 +11,7 @@
 #include "media/media_engine.hpp"
 #ifdef PIXELVR_ENABLE_DEPTH3D
 #include "media/depth3d.hpp"
+#include "media/depth3d_still.hpp"
 #endif
 #include "media/scrub_preview.hpp"
 #include "media/subtitle_sources.hpp"
@@ -219,12 +220,35 @@ private:
     bool depth3dModelUsable() const;
     bool depth3dEligibleForScreen(int slot) const;
     bool depth3dReopeningScreen(int slot) const;
+    // A slideshow that showed a clip in 3D keeps the worker while a picture is up or the next slide loads.
+    bool depth3dHeldBySlideshow(int slot) const;
     void resetDepth3DInput(int slot);
     void releaseIneligibleDepth3DOwner();
     bool updateDepth3DScreen(int slot, float dt, const Depth3DParams& params);
     bool depth3dDockToggleActive() const;
     void toggleDepth3D();
     void syncDepth3DPreference();
+    // What the dock's 3D pill works on: None = no pill, Still = this picture (its own setting), Clip = a video.
+    Depth3DSlide depth3dDockMode(int slot) const;
+    void toggleDepth3DPictures();
+    void toggleDepth3DPanel();
+    std::string depth3dPanelMedia() const;  // what the tuning panel was opened for (it closes with it)
+#ifdef PIXELVR_HAVE_MEDIA
+    bool ensureDepth3DWorker();             // false: the model does not load
+    void depth3dNoteSeek(int slot, const MediaEngine& engine);
+    void depth3dFeedEngine(int slot, MediaEngine& engine, const Depth3DParams& params,
+                           std::chrono::steady_clock::time_point now);
+    void depth3dSubmitFrame(int slot, std::chrono::steady_clock::time_point now);
+#endif
+    // Still pictures (docs/2D_TO_3D_PROTOTYPE.md, "Pictures"): one map each, made on the depth worker.
+    Depth3DStillCache pictureDepthMaps_;
+    uint64_t pictureDepthJob_ = 0;       // id of the map being made (0 = none)
+    uint64_t pictureDepthJobs_ = 0;
+    std::string pictureDepthJobKey_;
+    int pictureDepthIdleFrames_ = 0;     // frames since the worker went idle without a map for that job
+    static std::string pictureDepthKey(const std::string& path, const DecodedPicture& picture);
+    void updatePictureDepth(float dt);
+    void forgetPictureDepth();
 #endif
     // Menu nav stick auto-repeat: -1/+1 to step (initial press + hold), else 0.
     int navStep(float axisY, std::chrono::steady_clock::time_point now);
@@ -804,7 +828,7 @@ private:
         bool musicLyricsTab = false;      // the queue panel shows the Lyrics tab
         // R5: the tab a maximized music screen shows (MusicPanelTab; musicLyricsTab follows it) and its
         // big cover (the engine's picture, kept to upload again after the view moved slot).
-        int musicTab = 1;
+        int musicTab = kMusicOpenTab;
         uint64_t musicCoverSerial = 0;
         std::vector<uint8_t> musicCoverRgba;
         int musicCoverW = 0, musicCoverH = 0;
@@ -929,6 +953,12 @@ private:
         bool picFirst = true;                     // nothing has been shown on this screen yet
         std::chrono::steady_clock::time_point picShownAt{};
         float picAspect = 16.0f / 9.0f;
+#ifdef PIXELVR_ENABLE_DEPTH3D
+        Depth3DSlide picDepth = Depth3DSlide::None;  // the slide on show (it stays while the next one loads)
+        bool picDepthClipShown = false;           // a clip was on show since the slideshow opened
+        bool picDepthNew = false;                 // the picture was uploaded this frame: a ready map shows at once
+        std::string picDepthKey;                  // names the map of the picture on show
+#endif
         int picFileExif = 1;                      // what the picture's file itself reads as (a written turn is then the file's)
 #ifdef PIXELVR_HAVE_MEDIA
         // A .webm clip in the slideshow plays on its own MediaEngine (app_picture.cpp, docs/PICTURE_VIEWER.md
@@ -980,14 +1010,14 @@ private:
     uint64_t miniCoverRevision_ = 0;
     std::chrono::steady_clock::time_point nextMiniCoverPoll_{};
     // The music side panel (stage S2) for the background music, right of the dock: open by default
-    // (a Minimize opens it; the strip's arrow and the panel's Close / Maximize change it), fades with
-    // the dock unless pinned. Its tab and pin are saved (music_panel_tab / music_panel_pin, stage S3).
+    // (a Minimize opens it; the strip's panel button and the panel's Close / Maximize change it), fades with
+    // the dock unless pinned. Its pin is saved (music_panel_pin); new music starts on the Queue tab.
     bool musicPanelOpen_ = true;
     bool musicPanelPinned_ = false;
     // A refusal shown on the panel itself (why its Maximize did nothing), until musicPanelNoticeUntil_.
     std::string musicPanelNotice_;
     std::chrono::steady_clock::time_point musicPanelNoticeUntil_{};
-    int musicPanelTab_ = 0;  // MusicPanelTab
+    int musicPanelTab_ = kMusicOpenTab;  // MusicPanelTab
     bool musicPanelSeeking_ = false;   // trigger held on its progress bar (seeks on release)
     float musicPanelSeekFrac_ = 0.0f;
     bool musicPanelSeekLyrics_ = false;  // ... on the Lyrics tab's footer bar
@@ -1020,6 +1050,12 @@ private:
     // The screen state the dock's transport acts on: the background music's in a music-only dock, else
     // the selected screen's. Only for the dock paths (cur() stays the selected screen everywhere else).
     ScreenState& dockState();
+    // The music-only dock's buttons and sticks (false: there is a screen, or nothing to do). Pad: 1 up, 2 down
+    // (volume), 3 left, 4 right (10 s). Step: the left stick, 30 s a push. Track: a bumper tap.
+    bool musicOnlyDockSeek(double seconds);
+    bool musicOnlyDockPad(int dir);
+    bool musicOnlyDockStep(float lx, float ly, bool bumperShift);
+    bool musicOnlyDockTrack(int dir);
     bool multiScreenEnabled() const;
     bool slotActive(int slot) const {
         if (slot == kBackgroundMusicSlot) return false;

@@ -45,6 +45,10 @@ XrContext::~XrContext() {
         xrDestroySpace(stageSpace_);
         stageSpace_ = XR_NULL_HANDLE;
     }
+    if (viewSpace_ != XR_NULL_HANDLE) {
+        xrDestroySpace(viewSpace_);
+        viewSpace_ = XR_NULL_HANDLE;
+    }
     if (actionSet_ != XR_NULL_HANDLE) {
         xrDestroyActionSet(actionSet_);
     }
@@ -1355,6 +1359,48 @@ bool XrContext::locateViews(XrTime displayTime, std::vector<XrView>& views,
     return true;
 }
 
+uint32_t XrContext::maxLayerCount() {
+    if (maxLayerCount_ == 0) {
+        XrSystemProperties props{XR_TYPE_SYSTEM_PROPERTIES};
+        if (XR_SUCCEEDED(xrGetSystemProperties(instance_, systemId_, &props)) &&
+            props.graphicsProperties.maxLayerCount > 0) {
+            maxLayerCount_ = props.graphicsProperties.maxLayerCount;
+        } else {
+            maxLayerCount_ = XR_MIN_COMPOSITION_LAYERS_SUPPORTED;
+        }
+        PIXELVR_LOG_INFO("Runtime composites up to %u layers", maxLayerCount_);
+    }
+    return maxLayerCount_;
+}
+
+bool XrContext::locateEyesInHead(XrPosef out[2]) {
+    if (viewSpace_ == XR_NULL_HANDLE) {
+        if (viewSpaceFailed_) return false;
+        XrReferenceSpaceCreateInfo info{XR_TYPE_REFERENCE_SPACE_CREATE_INFO};
+        info.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_VIEW;
+        info.poseInReferenceSpace.orientation.w = 1.0f;
+        if (XR_FAILED(xrCreateReferenceSpace(session_, &info, &viewSpace_))) {
+            viewSpace_ = XR_NULL_HANDLE;
+            viewSpaceFailed_ = true;
+            PIXELVR_LOG_WARN("No VIEW reference space: head-locked layers unavailable");
+            return false;
+        }
+    }
+    XrViewLocateInfo li{XR_TYPE_VIEW_LOCATE_INFO};
+    li.viewConfigurationType = kViewConfigType;
+    li.displayTime = lastDisplayTime_;
+    li.space = viewSpace_;
+    XrViewState state{XR_TYPE_VIEW_STATE};
+    XrView v[2] = {{XR_TYPE_VIEW}, {XR_TYPE_VIEW}};
+    uint32_t count = 0;
+    if (XR_FAILED(xrLocateViews(session_, &li, &state, 2, &count, v)) || count != 2) return false;
+    constexpr XrViewStateFlags need = XR_VIEW_STATE_ORIENTATION_VALID_BIT | XR_VIEW_STATE_POSITION_VALID_BIT;
+    if ((state.viewStateFlags & need) != need) return false;
+    out[0] = v[0].pose;
+    out[1] = v[1].pose;
+    return true;
+}
+
 bool XrContext::renderFrame(const RenderViewFn& renderView, const RenderLayersFn& beforeViews,
                             const RenderLayersFn& afterViews) {
     XrFrameWaitInfo waitInfo{XR_TYPE_FRAME_WAIT_INFO};
@@ -1576,23 +1622,15 @@ bool XrContext::renderFrame(const RenderViewFn& renderView, const RenderLayersFn
     std::vector<XrCompositionLayerBaseHeader*> layers;
     layers.reserve(extra.size() + 1);
     layers.push_back(reinterpret_cast<XrCompositionLayerBaseHeader*>(&layer));
-    if (maxLayerCount_ == 0) {
-        XrSystemProperties props{XR_TYPE_SYSTEM_PROPERTIES};
-        if (XR_SUCCEEDED(xrGetSystemProperties(instance_, systemId_, &props)) &&
-            props.graphicsProperties.maxLayerCount > 0) {
-            maxLayerCount_ = props.graphicsProperties.maxLayerCount;
-        } else {
-            maxLayerCount_ = XR_MIN_COMPOSITION_LAYERS_SUPPORTED;
-        }
-        PIXELVR_LOG_INFO("Runtime composites up to %u layers", maxLayerCount_);
-    }
+    const uint32_t maxLayers = maxLayerCount();
     for (const CompositionLayer& cl : extra) {
         if (cl.swapchain == XR_NULL_HANDLE) continue;
+        if (cl.headLocked && viewSpace_ == XR_NULL_HANDLE) continue;
         // Past the runtime's limit the frame would be rejected: leave the
         // last layers out (the list is ordered bottom to top) instead.
-        if (layers.size() >= maxLayerCount_) {
+        if (layers.size() >= maxLayers) {
             if (!layerLimitLogged_) {
-                PIXELVR_LOG_WARN("Layer limit (%u) reached: the topmost layers are left out", maxLayerCount_);
+                PIXELVR_LOG_WARN("Layer limit (%u) reached: the topmost layers are left out", maxLayers);
                 layerLimitLogged_ = true;
             }
             break;
@@ -1609,7 +1647,7 @@ bool XrContext::renderFrame(const RenderViewFn& renderView, const RenderLayersFn
             XrCompositionLayerCylinderKHR& c = cylinders.emplace_back();
             c = XrCompositionLayerCylinderKHR{XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR};
             c.layerFlags = flags;
-            c.space = appSpace_;
+            c.space = cl.headLocked ? viewSpace_ : appSpace_;
             c.eyeVisibility = cl.eye;
             c.subImage = sub;
             c.pose = cl.pose;
@@ -1621,7 +1659,7 @@ bool XrContext::renderFrame(const RenderViewFn& renderView, const RenderLayersFn
             XrCompositionLayerQuad& q = quads.emplace_back();
             q = XrCompositionLayerQuad{XR_TYPE_COMPOSITION_LAYER_QUAD};
             q.layerFlags = flags;
-            q.space = appSpace_;
+            q.space = cl.headLocked ? viewSpace_ : appSpace_;
             q.eyeVisibility = cl.eye;
             q.subImage = sub;
             q.pose = cl.pose;

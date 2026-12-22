@@ -163,6 +163,18 @@ std::string buttonLabelText(InputAction a, const ButtonLabelState& s) {
         return t->menus ? t->menus : "";
     }
     if ((t->flags & kNeedsMedia) && !s.mediaOpen) return std::string();
+    if (s.musicOnly) {  // the music-only dock: the music screen's controls without the screen's own
+        switch (a) {
+            case InputAction::Previous:
+            case InputAction::Next:
+                return shiftBumper ? "Shift" : a == InputAction::Previous ? "Previous Track" : "Next Track";
+            case InputAction::StickLeft: return s.panShift ? "" : "Skip 30 s";
+            case InputAction::StickRight:
+            case InputAction::Stop:
+            case InputAction::LockScreens: return std::string();
+            default: break;
+        }
+    }
     // Flat video / picture / music: a held bumper turns the sticks' up / down into the screen's size;
     // a tap does what the app says (skip, previous / next track, episode, picture or video), above.
     const bool flatShift = !s.sphere && s.mediaOpen && !s.web;

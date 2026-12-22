@@ -314,8 +314,15 @@ bool App::depth3dEligibleForScreen(int slot) const {
     if (slot < 0 || slot >= VulkanRenderer::kMaxVideoSlots) return false;
     const ScreenState& sc = screens_[slot];
     if (!sc.open || sc.opening || sc.openAbandoned) return false;
+    if (sc.picture) {
+        // A slideshow: its clips (software decoded, on their own engine) are videos like any other.
+        const MediaEngine* clip = sc.picClip && sc.picClipReady && !sc.clip.busy() ? sc.clip.engine() : nullptr;
+        return sc.picDepth == Depth3DSlide::Clip &&
+               Depth3DScreenOwnership::eligible(true, false, clip == nullptr, clip != nullptr && clip->audioOnly(), 0, 0,
+                                                depth3dModelUsable());
+    }
     return Depth3DScreenOwnership::eligible(
-        true, sc.web, sc.picture, !sc.picture && !sc.web && sc.engine.audioOnly(),
+        true, sc.web, false, !sc.web && sc.engine.audioOnly(),
         sc.projection, sc.stereo, depth3dModelUsable());
 #else
     (void)slot;
@@ -329,6 +336,113 @@ bool App::depth3dReopeningScreen(int slot) const {
            depth3dModelUsable();
 }
 
+bool App::depth3dHeldBySlideshow(int slot) const {
+    const ScreenState& sc = screens_[slot];
+    return sc.open && sc.picture && sc.picDepthClipShown && depth3dModelUsable();
+}
+
+Depth3DSlide App::depth3dDockMode(int slot) const {
+    if (slot < 0 || slot >= VulkanRenderer::kMaxVideoSlots) return Depth3DSlide::None;
+    const ScreenState& sc = screens_[slot];
+    if (!sc.picture) return depth3dEligibleForScreen(slot) ? Depth3DSlide::Clip : Depth3DSlide::None;
+    return sc.open && depth3dModelUsable() ? sc.picDepth : Depth3DSlide::None;
+}
+
+std::string App::depth3dPanelMedia() const {
+    // (Tuning goes on over a slideshow's pictures; for a video it closes with the video.)
+    const ScreenState& sc = screens_[selectedScreen_];
+    return sc.picture ? "picture " + std::to_string(selectedScreen_) : sc.path;
+}
+
+#ifdef PIXELVR_HAVE_MEDIA
+bool App::ensureDepth3DWorker() {
+    if (!depth3dWorker_) {
+        depth3dWorker_ = std::make_unique<Depth3DWorker>(depth3dModelParam_, depth3dPreferVulkan_);
+    }
+    if (!depth3dWorker_->modelReady() && !depth3dWorker_->modelError().empty()) {
+        if (!depth3dLoadFailed_) {
+            depth3dLoadFailed_ = true;
+            depth3dFailedStamp_ = depth3dModelStamp_;
+        }
+        settings_.setDepth3dModelPresent(false);
+        return false;
+    }
+    return true;
+}
+
+void App::depth3dNoteSeek(int slot, const MediaEngine& engine) {
+    ScreenState& sc = screens_[slot];
+    const bool seekNow = engine.seekPending();
+    if (seekNow && !sc.depth3dWasSeekPending) {
+        if (depth3dOwnership_.activeScreen == slot && depth3dWorker_) depth3dWorker_->reset();
+        sc.depth3dLastSubmitAt = {};
+    }
+    sc.depth3dWasSeekPending = seekNow;
+}
+
+// The owner's part of a frame before its new picture is shown: a finished map goes up, and for zero-copy
+// video the next small copy is asked for.
+void App::depth3dFeedEngine(int slot, MediaEngine& engine, const Depth3DParams& params,
+                            std::chrono::steady_clock::time_point now) {
+    ScreenState& sc = screens_[slot];
+    ensureDepth3DWorker();
+    // Paused (incl. frame stepping): each new picture gets its own full depth map instead of
+    // a blend with the previous frame's, which would never settle without further frames.
+    // (A live scrub's previews too: each is a different scene, every second or more apart.)
+    depth3dWorker_->setTemporalSmoothing(engine.paused() || engine.scrubbing() ? 0.0f : params.smoothing);
+    DepthMap dmap;
+    if (depth3dWorker_->take(dmap)) {
+        double uploadMs = 0.0;
+        if (renderer_.updateVideoDepth(slot, dmap.width, dmap.height, dmap.depth16.data(), dmap.sceneCut, &uploadMs)) {
+            ++depth3dPerfCount_;
+            depth3dPerfDepthMs_ += dmap.depthMs;
+            depth3dPerfUploadMs_ += uploadMs;
+        }
+    }
+    if (engine.drmActive()) {
+        uint64_t grabSerial = 0;
+        if (depth3dWorker_->canAccept() && renderer_.takeDepthGrab(slot, sc.depth3dGrabRgba, grabSerial)) {
+            if (depth3dWorker_->submitRgba512x288(std::move(sc.depth3dGrabRgba), grabSerial)) {
+                sc.depth3dLastSubmitAt = now;
+            }
+        }
+        const bool paceOk = sc.depth3dLastSubmitAt.time_since_epoch().count() == 0 ||
+                            (now - sc.depth3dLastSubmitAt) >= std::chrono::milliseconds(45);
+        renderer_.setDepthGrabWanted(slot, paceOk && depth3dWorker_->canAccept());
+    } else {
+        renderer_.setDepthGrabWanted(slot, false);
+    }
+}
+
+// Software frames: hands sc.frame's pixels (already on the GPU) to the worker when it is free.
+void App::depth3dSubmitFrame(int slot, std::chrono::steady_clock::time_point now) {
+    ScreenState& sc = screens_[slot];
+    VideoFrame& f = sc.frame;
+    if (!depth3dWorker_ || !depth3dWorker_->canAccept() || f.width < 2 || f.height < 2 || (f.width & 1) != 0 ||
+        (f.height & 1) != 0 || f.y.empty() || f.serial == sc.depth3dLastSubmittedSerial) {
+        return;
+    }
+    const bool paceOk = sc.depth3dLastSubmitAt.time_since_epoch().count() == 0 ||
+                        (now - sc.depth3dLastSubmitAt) >= std::chrono::milliseconds(45);
+    if (!paceOk) return;
+    Nv12Frame input;
+    input.width = f.width;
+    input.height = f.height;
+    input.y = std::move(f.y);
+    input.uv = std::move(f.uv);
+    f.y.clear();  // (a moved-from buffer: nothing to send twice)
+    f.uv.clear();
+    input.colorspace = f.colorspace;
+    input.fullRange = f.fullRange;
+    input.pts = f.pts;
+    input.serial = f.serial;
+    if (depth3dWorker_->submitNv12(std::move(input))) {
+        sc.depth3dLastSubmittedSerial = f.serial;
+        sc.depth3dLastSubmitAt = now;
+    }
+}
+#endif
+
 void App::resetDepth3DInput(int slot) {
 #ifdef PIXELVR_HAVE_MEDIA
     if (depth3dWorker_) depth3dWorker_->reset();
@@ -341,7 +455,7 @@ void App::resetDepth3DInput(int slot) {
 void App::releaseIneligibleDepth3DOwner() {
     const int owner = depth3dOwnership_.activeScreen;
     if (owner >= 0 && depth3dOwnership_.releaseIfIneligible(
-            depth3dEligibleForScreen(owner), depth3dReopeningScreen(owner))) {
+            depth3dEligibleForScreen(owner), depth3dReopeningScreen(owner) || depth3dHeldBySlideshow(owner))) {
         resetDepth3DInput(owner);
         renderer_.clearVideoDepth(owner);
     }
@@ -360,7 +474,16 @@ bool App::updateDepth3DScreen(int slot, float dt, const Depth3DParams& params) {
 }
 
 bool App::depth3dDockToggleActive() const {
-    return depth3dEligibleForScreen(selectedScreen_);
+    return depth3dDockMode(selectedScreen_) != Depth3DSlide::None;
+}
+
+void App::toggleDepth3DPictures() {
+    const bool next = !settings_.depth3dPicturesEnabled();
+    settings_.setDepth3dPicturesEnabled(next);
+    renderer_.setScreenTitle(selectedScreen_, next ? "2D to 3D for pictures on" : "2D to 3D for pictures off", 2.0f);
+    const int pH = renderer_.pointerHand();
+    xr_.triggerHaptic((pH >= 0 && pH <= 1) ? pH : 1, 0.020f, 0.0f, 0.45f);
+    PIXELVR_LOG_INFO("2D3D: pictures %s", next ? "on" : "off");
 }
 
 void App::toggleDepth3D() {
@@ -380,13 +503,19 @@ void App::toggleDepth3D() {
     }
 }
 
+void App::toggleDepth3DPanel() {
+    depth3dPanelOpen_ = !depth3dPanelOpen_;
+    if (depth3dPanelOpen_) depth3dPanelMediaPath_ = depth3dPanelMedia();
+    depth3dTuningDragSlider_ = -1;
+}
+
 void App::syncDepth3DPreference() {
     if (!depth3dEffectiveEnabled()) {
         if (depth3dOwnership_.activeScreen >= 0) resetDepth3DInput(depth3dOwnership_.activeScreen);
         depth3dOwnership_.activeScreen = -1;
         return;
     }
-    if (depth3dOwnership_.onOpen(selectedScreen_, true, depth3dDockToggleActive())) {
+    if (depth3dOwnership_.onOpen(selectedScreen_, true, depth3dEligibleForScreen(selectedScreen_))) {
         resetDepth3DInput(selectedScreen_);
     }
 }
@@ -1037,6 +1166,7 @@ void App::pollMediaOpens(std::chrono::steady_clock::time_point now) {
                 });
             }
             sc.musicScreen = true;
+            sc.musicTab = kMusicOpenTab;
             playQueueTrack(slot, 0);
             continue;
         }
@@ -1477,7 +1607,8 @@ void App::finishLoadMedia(int slot, const std::string& playlistError) {
         sc.musicTags = tags;
         sc.musicFormatLine = sc.engine.audioFormatLine();  // MU1 stage 6
         sc.musicLyricsScroll = 0;
-        if (!fromQueue) sc.musicTab = std::clamp(settings_.musicPanelTab(), 0, 2);  // R5: the saved tab
+        // (Not for the same music opened again where it was: another audio track.)
+        if (!fromQueue && !(sameFile && explicitSeek >= 0.0)) sc.musicTab = kMusicOpenTab;
         // playQueueTrack selects a row before starting its open. Queue edits keep that
         // row current even when its index changes or other rows have the same path.
         const int existing = fromQueue ? sc.queue.current() : -1;
@@ -2979,6 +3110,60 @@ bool App::musicOnlyDockClick(VulkanRenderer::CtrlButton cb) {
 #endif
 }
 
+// The music-only dock's sticks and buttons: the music screen's controls (docs/MUSIC_PLAYER.md, owner decision
+// 1), aimed at the background music. cur() is an empty screen then.
+bool App::musicOnlyDockSeek(double seconds) {
+#ifdef PIXELVR_HAVE_MEDIA
+    if (!musicOnlyDock()) return false;
+    ScreenState& bg = screens_[kBackgroundMusicSlot];
+    if (!bg.open || bg.opening || bg.musicNetworkPaused) return false;
+    bg.engine.seekRelative(seconds);
+    return true;
+#else
+    (void)seconds;
+    return false;
+#endif
+}
+
+bool App::musicOnlyDockPad(int dir) {
+#ifdef PIXELVR_HAVE_MEDIA
+    if (!musicOnlyDock()) return false;
+    if (dir == 1 || dir == 2) {
+        ScreenState& bg = screens_[kBackgroundMusicSlot];
+        bg.volume = std::clamp(bg.volume + (dir == 1 ? 0.05f : -0.05f), 0.0f, 1.0f);
+        if (bg.volume > 0.0f) bg.muted = false;
+        return true;
+    }
+    return (dir == 3 || dir == 4) && musicOnlyDockSeek(dir == 3 ? -10.0 : 10.0);
+#else
+    (void)dir;
+    return false;
+#endif
+}
+
+bool App::musicOnlyDockStep(float lx, float ly, bool bumperShift) {
+    if (std::fabs(lx) < 0.3f) {
+        if (!bumperShift) seekStepArmed_ = true;
+        return false;
+    }
+    if (bumperShift || !seekStepArmed_ || std::fabs(lx) <= 0.6f || std::fabs(lx) < std::fabs(ly)) return false;
+    seekStepArmed_ = false;
+    return musicOnlyDockSeek(lx > 0.0f ? 30.0 : -30.0);
+}
+
+bool App::musicOnlyDockTrack(int dir) {
+#ifdef PIXELVR_HAVE_MEDIA
+    if (!musicOnlyDock()) return false;
+    if (dir < 0) musicPrevious(kBackgroundMusicSlot);
+    else musicNext(kBackgroundMusicSlot);
+    xr_.triggerHaptic(renderer_.pointerHand() == 0 ? 0 : 1, 0.02f, 0.0f, 0.4f);
+    return true;
+#else
+    (void)dir;
+    return false;
+#endif
+}
+
 void App::updateMusicDock() {
     VulkanRenderer::MusicDock dock;
 #ifdef PIXELVR_HAVE_MEDIA
@@ -3007,7 +3192,6 @@ bool App::minimizeMusic() {
     // C -> B: the side panel pops out (D1) on the tab the screen showed (R5: one tab for both), with the
     // saved pin.
     musicPanelTab_ = std::clamp(screens_[oldSlot].musicTab, 0, 2);
-    settings_.setMusicPanelTab(musicPanelTab_);
     musicPanelPinned_ = settings_.musicPanelPin();
     applyMusicUiEvent(MusicUiEvent::Minimize);
     {
@@ -3444,7 +3628,6 @@ bool App::handleMusicPanelClick(int hitId, const XrInputState& in) {
                              : hitId == kMusicHitPanelTabQueue ? static_cast<int>(MusicPanelTab::Queue)
                                                                : static_cast<int>(MusicPanelTab::Lyrics);
             bg.musicLyricsScroll = 0;
-            settings_.setMusicPanelTab(musicPanelTab_);  // (saved: music_panel_tab)
             break;
         case kMusicHitPanelPin:
             musicPanelPinned_ = !musicPanelPinned_;
@@ -3526,7 +3709,6 @@ bool App::handleMusicScreenClick(int slot, int hitId) {
         sc.musicLyricsTab = tab == MusicPanelTab::Lyrics;
         sc.musicLyricsScroll = 0;
         if (tab == MusicPanelTab::Queue) sc.musicScroll.revealPending = true;
-        settings_.setMusicPanelTab(sc.musicTab);  // (one saved tab for the panel and the screens)
     };
     switch (hitId) {
         case kMusicHitPanelTabNow: setTab(MusicPanelTab::Now); break;
@@ -3718,8 +3900,8 @@ bool App::startBackgroundQueue(int index) {
         return false;
     }
     backgroundFirstOpen_ = true;
-    // The panel pops out (D1) with the saved tab and pin.
-    musicPanelTab_ = std::clamp(settings_.musicPanelTab(), 0, 2);
+    // The panel pops out (D1) on its Queue, with the saved pin.
+    musicPanelTab_ = kMusicOpenTab;
     musicPanelPinned_ = settings_.musicPanelPin();
     musicPanelSeeking_ = false;
     musicPanelVolumeDrag_ = false;
@@ -5742,10 +5924,11 @@ void App::updateButtonLabels(std::chrono::steady_clock::time_point nowT, bool la
 #endif
     st.laserOnWeb = laserOnWeb;
     const bool musicNow = isMusicScreen(selectedScreen_);
-    st.mediaOpen = cur().open || musicNow;
+    st.musicOnly = musicOnlyDock();
+    st.mediaOpen = cur().open || musicNow || st.musicOnly;
     st.web = cur().open && cur().web;
-    st.music = musicNow;
-    st.sphere = settings_.projectionMode() != 0;
+    st.music = musicNow || st.musicOnly;
+    st.sphere = settings_.projectionMode() != 0 && !st.musicOnly;
     st.panShift = panShiftLatched_;  // 360 / 180: pan and tilt; flat video: size
     st.controlsVisible = cur().open && !hudDismissed_ && renderer_.controlBarVisible();
     st.previousHeld = xr_.input().previousHeld;  // (as read, before anything consumed them)
@@ -9373,6 +9556,9 @@ int App::run() {
 #ifdef PIXELVR_HAVE_MEDIA
             pollMediaOpens(now);
             updatePictures(dt);
+#ifdef PIXELVR_ENABLE_DEPTH3D
+            updatePictureDepth(dt);
+#endif
             pollSubtitleLookups();
             updateStalls(now);
             // Feed every open screen's newest frame into its renderer slot. Held
@@ -9388,6 +9574,18 @@ int App::run() {
 #ifdef PIXELVR_ENABLE_DEPTH3D
                 const bool depth3dEligible = updateDepth3DScreen(slot, dt, depth3dParams);
 #endif
+#ifdef PIXELVR_ENABLE_DEPTH3D
+                if (sc.open && sc.picture && sc.picClip && sc.picClipReady && !sc.clip.busy()) {
+                    // A slideshow's clip: updatePictures() took and showed its newest frame.
+                    if (MediaEngine* clip = sc.clip.engine()) {
+                        depth3dNoteSeek(slot, *clip);
+                        if (depth3dEligible) {
+                            depth3dFeedEngine(slot, *clip, depth3dParams, now);
+                            if (!clip->drmActive()) depth3dSubmitFrame(slot, now);
+                        }
+                    }
+                }
+#endif
                 if (!sc.open || sc.web || sc.picture) continue;
                 if (sc.engine.needsFrameRelease()) {
                     renderer_.releaseVideoFrame(slot, true);  // seeking: keep the picture up
@@ -9398,54 +9596,8 @@ int App::run() {
 #endif
                 }
 #ifdef PIXELVR_ENABLE_DEPTH3D
-                const bool seekNow = sc.engine.seekPending();
-                if (seekNow && !sc.depth3dWasSeekPending) {
-                    if (depth3dOwnership_.activeScreen == slot && depth3dWorker_) depth3dWorker_->reset();
-                    sc.depth3dLastSubmitAt = {};
-                }
-                sc.depth3dWasSeekPending = seekNow;
-
-                if (depth3dEligible) {
-                    if (!depth3dWorker_) {
-                        depth3dWorker_ = std::make_unique<Depth3DWorker>(depth3dModelParam_, depth3dPreferVulkan_);
-                    }
-                    // Paused (incl. frame stepping): each new picture gets its own full depth map instead of
-                    // a blend with the previous frame's, which would never settle without further frames.
-                    // (A live scrub's previews too: each is a different scene, every second or more apart.)
-                    depth3dWorker_->setTemporalSmoothing(sc.engine.paused() || sc.engine.scrubbing() ? 0.0f
-                                                                                                   : depth3dParams.smoothing);
-                    if (!depth3dWorker_->modelReady() && !depth3dWorker_->modelError().empty()) {
-                        if (!depth3dLoadFailed_) {
-                            depth3dLoadFailed_ = true;
-                            depth3dFailedStamp_ = depth3dModelStamp_;
-                        }
-                        settings_.setDepth3dModelPresent(false);
-                    }
-                    DepthMap dmap;
-                    if (depth3dWorker_->take(dmap)) {
-                        double uploadMs = 0.0;
-                        if (renderer_.updateVideoDepth(slot, dmap.width, dmap.height,
-                                                       dmap.depth16.data(), dmap.sceneCut, &uploadMs)) {
-                            ++depth3dPerfCount_;
-                            depth3dPerfDepthMs_ += dmap.depthMs;
-                            depth3dPerfUploadMs_ += uploadMs;
-                        }
-                    }
-                    if (sc.engine.drmActive()) {
-                        uint64_t grabSerial = 0;
-                        if (depth3dWorker_->canAccept() &&
-                            renderer_.takeDepthGrab(slot, sc.depth3dGrabRgba, grabSerial)) {
-                            if (depth3dWorker_->submitRgba512x288(std::move(sc.depth3dGrabRgba), grabSerial)) {
-                                sc.depth3dLastSubmitAt = now;
-                            }
-                        }
-                        const bool paceOk = sc.depth3dLastSubmitAt.time_since_epoch().count() == 0 ||
-                                            (now - sc.depth3dLastSubmitAt) >= std::chrono::milliseconds(45);
-                        renderer_.setDepthGrabWanted(slot, paceOk && depth3dWorker_->canAccept());
-                    } else {
-                        renderer_.setDepthGrabWanted(slot, false);
-                    }
-                }
+                depth3dNoteSeek(slot, sc.engine);
+                if (depth3dEligible) depth3dFeedEngine(slot, sc.engine, depth3dParams, now);
 #endif
                 // Video always takes the normal path unchanged so playback runs at its
                 // native frame rate regardless of depth inference cadence.
@@ -9461,28 +9613,7 @@ int App::run() {
                                                  sc.frame.colorspace, sc.frame.fullRange, slot);
                     if (slot == selectedScreen_) ++perf5sPresented_;
 #ifdef PIXELVR_ENABLE_DEPTH3D
-                    if (depth3dEligible && depth3dWorker_ && depth3dWorker_->canAccept() &&
-                        sc.frame.width >= 2 && sc.frame.height >= 2 &&
-                        (sc.frame.width & 1) == 0 && (sc.frame.height & 1) == 0 &&
-                        sc.frame.serial != sc.depth3dLastSubmittedSerial) {
-                        const bool paceOk = sc.depth3dLastSubmitAt.time_since_epoch().count() == 0 ||
-                                            (now - sc.depth3dLastSubmitAt) >= std::chrono::milliseconds(45);
-                        if (paceOk) {
-                            Nv12Frame input;
-                            input.width = sc.frame.width;
-                            input.height = sc.frame.height;
-                            input.y = std::move(sc.frame.y);
-                            input.uv = std::move(sc.frame.uv);
-                            input.colorspace = sc.frame.colorspace;
-                            input.fullRange = sc.frame.fullRange;
-                            input.pts = sc.frame.pts;
-                            input.serial = sc.frame.serial;
-                            if (depth3dWorker_->submitNv12(std::move(input))) {
-                                sc.depth3dLastSubmittedSerial = sc.frame.serial;
-                                sc.depth3dLastSubmitAt = now;
-                            }
-                        }
-                    }
+                    if (depth3dEligible) depth3dSubmitFrame(slot, now);
 #endif
                 }
             }
@@ -9627,6 +9758,7 @@ int App::run() {
                         musicNext(kBackgroundMusicSlot);
                         done = true;
                     }
+                    if (!done && !textEntry_.active) done = musicOnlyDockTrack(1);
                     if (!done && !textEntry_.active) done = stepVideo(selectedScreen_, 1);
                     if (done) in.next = false;  // the skip took the tap
                 }
@@ -9639,6 +9771,7 @@ int App::run() {
                         musicPrevious(kBackgroundMusicSlot);
                         done = true;
                     }
+                    if (!done) done = musicOnlyDockTrack(-1);
                     if (!done) done = stepVideo(selectedScreen_, -1);
                     if (done) in.previous = false;
                 }
@@ -10871,7 +11004,7 @@ int App::run() {
             const bool skipFwdPressed = in.skipForward;
             const bool prevPressed = in.previous;
             const bool nextPressed = in.next;
-            const bool musicActive = isMusicScreen(selectedScreen_);
+            const bool musicActive = isMusicScreen(selectedScreen_) || musicOnlyDock();
             const bool quietRecenter = watching && settings_.silentRecenter();
             const bool quietSkip = watching && settings_.silentScrub();
             // The bumper as a shift: 360 / 180 pans and tilts (never wakes the controls); flat video /
@@ -11616,7 +11749,7 @@ int App::run() {
                                          in.controllers[1].active));
 #ifdef PIXELVR_ENABLE_DEPTH3D
                 if (depth3dPanelShouldClose(depth3dPanelOpen_, renderer_.controlBarVisible(),
-                                            depth3dDockToggleActive(), depth3dPanelMediaPath_ == cur().path)) {
+                                            depth3dDockToggleActive(), depth3dPanelMediaPath_ == depth3dPanelMedia())) {
                     depth3dPanelOpen_ = false;
                 }
                 renderer_.setDepth3dTuningPanel(depth3dPanelOpen_ && depth3dDockToggleActive(),
@@ -13108,7 +13241,7 @@ int App::run() {
                         xr_.triggerHaptic(renderer_.pointerHand() == 0 ? 0 : 1, 0.015f, 0.0f, 0.4f);
                     }
                 } else if (miniButton == VulkanRenderer::kMusicStripArrow) {
-                    // The dock strip's arrow tab / cover / title: pops the music side panel out or back in.
+                    // The dock strip's panel button / cover / title: pops the music side panel out or back in.
                     applyMusicUiEvent(MusicUiEvent::ArrowTab);
                     updateMusicPanel();
                 } else if (miniButton == VulkanRenderer::kMiniPlayerRestore) {
@@ -13157,6 +13290,16 @@ int App::run() {
                         pictureCycleInterval();  // "Every 5 s": 3 -> 5 -> 10 -> 20 -> 3
                     } else if (cur().picture && cb == VulkanRenderer::CtrlButton::FormatToggle) {
                         // (2D Flat: the immersive 180 / 360 view of a picture is the next step)
+#ifdef PIXELVR_ENABLE_DEPTH3D
+                        const Depth3DSlide slide = depth3dDockMode(selectedScreen_);
+                        if (slide != Depth3DSlide::None && renderer_.depth3dGearHovered()) {
+                            toggleDepth3DPanel();
+                        } else if (slide == Depth3DSlide::Still) {
+                            toggleDepth3DPictures();
+                        } else if (slide == Depth3DSlide::Clip) {
+                            toggleDepth3D();
+                        }
+#endif
                     } else if (isMusicScreen(selectedScreen_) && cb == VulkanRenderer::CtrlButton::Recenter) {
 #ifdef PIXELVR_HAVE_MEDIA
                         cur().queue.cycleRepeat();
@@ -13219,9 +13362,7 @@ int App::run() {
 #ifdef PIXELVR_ENABLE_DEPTH3D
                         if (depth3dDockToggleActive()) {
                             if (renderer_.depth3dGearHovered()) {
-                                depth3dPanelOpen_ = !depth3dPanelOpen_;
-                                if (depth3dPanelOpen_) depth3dPanelMediaPath_ = cur().path;
-                                depth3dTuningDragSlider_ = -1;
+                                toggleDepth3DPanel();
                             } else {
                                 toggleDepth3D();
                             }
@@ -13399,11 +13540,14 @@ int App::run() {
                 }
                 // Flat video / picture / music: the bumper turns the stick's up / down from distance into size
                 // (a web page keeps its own keys).
-                const bool flatShiftOk = !sphereMode && (cur().open || cur().musicNetworkPaused) && !cur().web
+                // With background music and no screen open the sticks are the music's (musicOnlyDockStep): a
+                // held bumper stops them there too, and up / down moves no (invisible) screen.
+                const bool musicOnly = musicOnlyDock();
+                const bool flatShiftOk = musicOnly || (!sphereMode && (cur().open || cur().musicNetworkPaused) && !cur().web
 #ifdef PIXELVR_HAVE_MEDIA
                                          && !clipEngineOpening(cur())
 #endif
-                    ;
+                                                      );
                 const bool bumperHeldNow = (sphereMode || flatShiftOk) && (in.previousHeld || in.nextHeld);
                 if (bumperHeldNow) panShiftLatched_ = true;
                 else if (sticksCentred || !(sphereMode || flatShiftOk)) panShiftLatched_ = false;
@@ -13441,7 +13585,9 @@ int App::run() {
                 // immersive 360/180 uses thumbstick Y to zoom by default, and
                 // holding Bumper (Previous/Next) + thumbstick X/Y pans yaw and tilts pitch.
                 if (!sphereMode) {
-                    if (bumperShift && std::fabs(in.thumbstickY) > 0.15f && dt > 0.0f) {
+                    if (musicOnly) {
+                        // (no screen to move or resize)
+                    } else if (bumperShift && std::fabs(in.thumbstickY) > 0.15f && dt > 0.0f) {
                         // Size, at the distance it has: snapped screens grow together (their relative
                         // sizes stay), a free screen or the single one on its own.
                         const float k = 1.0f + in.thumbstickY * dt * 0.8f;
@@ -13487,7 +13633,7 @@ int App::run() {
                         in.thumbstickX = in.thumbstickLX = in.thumbstickRX = 0.0f;  // no scrubbing too
                         interacted = true;
                     }
-                } else if (dt > 0.0f) {
+                } else if (dt > 0.0f && !musicOnly) {
                     // 360/180: unshifted Stick Y zooms (consistent with Flat screen distance);
                     // holding Bumper + Stick X/Y pans yaw and tilts pitch. Silent when HUD is hidden.
                     bool viewChanged = false;
@@ -13553,7 +13699,10 @@ int App::run() {
                     } else {
                         dpadRepeatDir_ = 0;
                     }
-                    if ((dir == 1 || dir == 2) && cur().open) {
+                    if (dir != 0 && musicOnlyDockPad(dir)) {
+                        hudDismissed_ = false;  // the dock shows the level / the time
+                        interacted = true;
+                    } else if ((dir == 1 || dir == 2) && cur().open) {
                         cur().volume = std::clamp(cur().volume + (dir == 1 ? 0.05f : -0.05f), 0.0f, 1.0f);
                         if (cur().volume > 0.0f) cur().muted = false;
                         hudDismissed_ = false;  // the dock shows the level
@@ -13567,7 +13716,7 @@ int App::run() {
                 // Actions with no default binding (SteamVR chords / long presses):
                 // each runs what its dock button or menu entry does.
                 if (in.mute) {
-                    cur().muted = !cur().muted;
+                    dockState().muted = !dockState().muted;
                     interacted = true;
                 }
                 if (in.stop && slotActive(selectedScreen_)) {
@@ -13583,6 +13732,8 @@ int App::run() {
                 }
                 if ((in.skipBack || in.skipForward) && cur().open) {
                     curSeekRelative(in.skipForward ? 30.0 : -30.0);
+                    if (hudShown) interacted = true;
+                } else if ((in.skipBack || in.skipForward) && musicOnlyDockSeek(in.skipForward ? 30.0 : -30.0)) {
                     if (hudShown) interacted = true;
                 }
                 if (in.lockScreens && multiScreenEnabled() && cur().open) {
@@ -13718,6 +13869,7 @@ int App::run() {
                         if (bgDur > 0.0) bgs.engine.seek(std::clamp(scrubTarget_, 0.0, bgDur));
                         scrubbing_ = false;
                     }
+                    if (musicOnlyDockStep(in.thumbstickLX, in.thumbstickLY, bumperShift) && hudShown) interacted = true;
                     pluginScrubbing_ = false;
                 } else if (scrubbing_) {
                     // The clip under a drag went away (it ended, failed, or the slide changed): no seek.
@@ -13868,6 +14020,14 @@ int App::run() {
                                  : "Turn 2D-to-3D on (Format is in Tracks)";
                     fActive = d3dOn;
                     fDepth3d = true;
+                    if (cur().picture) {  // pictures have their own switch; a clip in between uses the videos' one
+                        const bool still = depth3dDockMode(selectedScreen_) == Depth3DSlide::Still;
+                        const bool on = still ? settings_.depth3dPicturesEnabled() : d3dOn;
+                        fLabel = on ? "3D: On" : "3D: Off";
+                        fTip = still ? (on ? "Show pictures flat" : "Show pictures in 3D")
+                                     : (on ? "Show clips and videos flat" : "Show clips and videos in 3D");
+                        fActive = on;
+                    }
                 }
 #endif
                 if (settings_.projectionMode() == 0) {
@@ -13878,13 +14038,14 @@ int App::run() {
                 if (cur().picture) {  // picture screens: the slideshow's pace instead of audio and subtitles
                     char ibuf[24];
                     std::snprintf(ibuf, sizeof(ibuf), "Every %d s", settings_.slideshowIntervalSec());
-                    fLabel = "2D Flat";
+                    if (!fDepth3d) {
+                        fLabel = "2D Flat";
+                        fTip = "";
+                        fActive = false;
+                    }
                     aLabel = ibuf;
                     aEnabled = true;
-                    fTip = "";
                     aTip = "Slideshow pace (3, 5, 10, 20 s)";
-                    fActive = false;
-                    fDepth3d = false;
                 }
                 if (cur().web) {  // browser screens: F11 and the keyboard instead
                     fLabel = "Fullscreen";
@@ -13903,7 +14064,7 @@ int App::run() {
                     fActive = false;
                     fDepth3d = false;
                 }
-                renderer_.setHudLabels(fLabel, aLabel, sLabel, !cur().picture, aEnabled, fActive, fDepth3d);
+                renderer_.setHudLabels(fLabel, aLabel, sLabel, !cur().picture || fDepth3d, aEnabled, fActive, fDepth3d);
                 renderer_.setHudTips(fTip, aTip, sTip);
 #ifdef PIXELVR_ENABLE_DEPTH3D
                 renderer_.setDepth3dTuningPanel(depth3dPanelOpen_ && depth3dDockToggleActive(),

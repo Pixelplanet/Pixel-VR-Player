@@ -3,6 +3,7 @@
 #include "gfx/text_atlas.hpp"
 #include "gfx/ui_tokens.hpp"
 #include "media/depth3d.hpp"
+#include "media/depth3d_still.hpp"
 #include "media/depth3d_temporal_state.hpp"
 #include "ui/button_labels.hpp"
 #include "ui/settings_menu.hpp"
@@ -18,6 +19,7 @@
 #include <iostream>
 #include <string>
 #include <thread>
+#include <ctime>
 #include <unistd.h>
 #include <vector>
 
@@ -310,6 +312,108 @@ struct Depth3DAppTest {
         return true;
     }
 
+    // A real slideshow over a folder with pictures and clips (the App's own code, no GPU): the videos' 3D stays
+    // with the slideshow, pictures have their own switch, and neither touches the other's.
+    static bool mixedFolder(const std::filesystem::path& scratch, const std::string& model) {
+        using namespace std::chrono_literals;
+        namespace fs = std::filesystem;
+        int cases = 0;
+        const auto check = [&](bool ok, const char* label) {
+            ++cases;
+            if (!ok) std::fprintf(stderr, "self-test FAILED (mixed folder: %s)\n", label);
+            return ok;
+        };
+        const fs::path dir = scratch / "mixed";
+        fs::create_directories(dir);
+        const auto bmp = [&](const char* name) {
+            constexpr int w = 48, h = 32;
+            std::vector<uint8_t> f(54 + w * h * 3, 90);
+            const auto le = [&](size_t at, uint32_t v) { for (int i = 0; i < 4; ++i) f[at + i] = static_cast<uint8_t>(v >> (8 * i)); };
+            std::fill(f.begin(), f.begin() + 54, uint8_t{0});
+            f[0] = 'B'; f[1] = 'M';
+            le(2, static_cast<uint32_t>(f.size())); le(10, 54); le(14, 40); le(18, w); le(22, h);
+            f[26] = 1; f[28] = 24;
+            std::ofstream(dir / name, std::ios::binary).write(reinterpret_cast<const char*>(f.data()), static_cast<std::streamsize>(f.size()));
+        };
+        const auto clip = [&](const char* name) {
+            std::ofstream out(dir / name, std::ios::binary);
+            out << "YUV4MPEG2 W64 H36 F25:1 Ip A1:1 C420jpeg\n";
+            const std::string pixels(64 * 36 * 3 / 2, static_cast<char>(128));
+            for (int i = 0; i < 50; ++i) out << "FRAME\n" << pixels;
+        };
+        bmp("1 photo.png");
+        clip("2 clip.webm");
+        bmp("3 photo.png");
+        clip("4 clip.webm");
+        bmp("5 view_sbs.png");
+        clip("6 clip_sbs.webm");
+        std::vector<std::string> list;
+        for (const auto& e : fs::directory_iterator(dir)) list.push_back(e.path().string());
+        std::sort(list.begin(), list.end());
+
+        App app;
+        app.depth3dModelParam_ = model;
+        app.refreshDepth3dModelStatus(std::chrono::steady_clock::now(), true);
+        app.settings_.setDepth3dSessionOverrides(false, -1.0f);
+        app.settings_.setDepth3dEnabled(true);
+        app.settings_.setDepth3dPicturesEnabled(false);
+        auto& owner = app.depth3dOwnership_.activeScreen;
+        App::ScreenState& sc = app.screens_[0];
+        const auto frame = [&] {
+            app.updatePictures(0.01f);
+            app.releaseIneligibleDepth3DOwner();
+        };
+        const auto shown = [&](int index) {  // waits for that slide
+            const auto deadline = std::chrono::steady_clock::now() + 8s;
+            while (std::chrono::steady_clock::now() < deadline) {
+                frame();
+                if (sc.show.index() == index && sc.picLoaded) return true;
+                std::this_thread::sleep_for(2ms);
+            }
+            return false;
+        };
+        app.openPicture(list[0], 0, false, &list);
+        if (!check(shown(0) && app.depth3dDockMode(0) == Depth3DSlide::Still && owner == -1 &&
+                       !app.depth3dEligibleForScreen(0),
+                   "a picture has the pill and never takes the videos' worker")) return false;
+        app.toggleDepth3DPictures();
+        if (!check(app.settings_.depth3dPicturesEnabled() && app.settings_.depth3dEnabled() && owner == -1,
+                   "the picture switch leaves the video one alone")) return false;
+        app.toggleDepth3DPictures();
+        app.pictureStep(0, 1);
+        if (!check(shown(1) && app.depth3dDockMode(0) == Depth3DSlide::Clip && app.depth3dEligibleForScreen(0) && owner == 0,
+                   "a clip claims 3D like an opened video")) return false;
+        app.pictureStep(0, 1);
+        if (!check(shown(2) && app.depth3dDockMode(0) == Depth3DSlide::Still && owner == 0 && app.depth3dEffectiveEnabled() &&
+                       !app.updateDepth3DScreen(0, 0.01f, app.depth3dEffectiveParams()),
+                   "a picture in between keeps the worker but gets no video depth")) return false;
+        if (!check(!app.depth3dOwnership_.onOpen(1, true, true) && owner == 0,
+                   "another screen does not take it meanwhile")) return false;
+        app.pictureStep(0, 1);
+        if (!check(shown(3) && owner == 0 && app.updateDepth3DScreen(0, 0.01f, app.depth3dEffectiveParams()),
+                   "the next clip is in 3D again")) return false;
+        app.toggleDepth3D();
+        if (!check(owner == -1 && !app.settings_.depth3dEnabled() && !app.settings_.depth3dPicturesEnabled(),
+                   "off on a clip is the videos' off")) return false;
+        app.pictureStep(0, -1);
+        if (!check(shown(2), "back to a picture")) return false;
+        app.pictureStep(0, 1);
+        if (!check(shown(3) && owner == -1, "and stays off for the next clip")) return false;
+        app.toggleDepth3D();
+        app.pictureStep(0, 1);
+        if (!check(shown(4) && owner == 0 && app.depth3dDockMode(0) == Depth3DSlide::None,
+                   "a side-by-side picture has no pill")) return false;
+        app.pictureStep(0, 1);
+        if (!check(shown(5) && owner == 0 && app.depth3dDockMode(0) == Depth3DSlide::None && !app.depth3dEligibleForScreen(0),
+                   "nor a side-by-side clip")) return false;
+        app.closePicture(0);
+        sc.open = false;
+        app.releaseIneligibleDepth3DOwner();
+        if (!check(owner == -1, "closing the slideshow frees the worker")) return false;
+        std::printf("SELFTEST mixed_folder=OK cases=%d\n", cases);
+        return true;
+    }
+
     static bool run(const std::filesystem::path& scratch) {
         using Clock = std::chrono::steady_clock;
         using namespace std::chrono_literals;
@@ -411,7 +515,7 @@ struct Depth3DAppTest {
         if (!check(owner == 1 && !b.hasDepth() && b.nextUploadTargetIndex() == 0,
                    "expired fade waits for a new map")) return false;
         std::printf("SELFTEST app_depth_transitions=OK\n");
-        return true;
+        return mixedFolder(scratch, model.string());
     }
 };
 } // namespace pixelvr
@@ -653,6 +757,25 @@ static bool selfTestSettingsRoundTrip() {
             std::fprintf(stderr, "self-test FAILED: setDepth3dEnabled(false) should clear env force-on\n");
             ok = false;
         }
+    }
+
+    // Pictures have a switch of their own: off by default, saved apart from the videos'.
+    {
+        SettingsMenu m;
+        m.setDepth3dEnabled(false);
+        if (m.depth3dPicturesEnabled()) ok = false;
+        m.open();
+        m.setSection(SettingsMenu::kDepth3DSection);
+        m.selectRowWithAction(SettingsMenu::Action::ToggleDepth3DPictures);
+        m.activate();
+        if (!m.depth3dPicturesEnabled() || m.depth3dEnabled()) ok = false;
+        SettingsMenu saved;
+        if (!saved.depth3dPicturesEnabled() || saved.depth3dEnabled()) ok = false;
+        saved.setDepth3dEnabled(true);
+        saved.setDepth3dPicturesEnabled(false);
+        SettingsMenu again;
+        if (again.depth3dPicturesEnabled() || !again.depth3dEnabled()) ok = false;
+        if (!ok) std::fprintf(stderr, "self-test FAILED: the picture switch is not separate from the video one\n");
     }
 
     if (ok) {
@@ -1011,6 +1134,150 @@ static bool selfTestScreenOwnership() {
                 "non-owner's same-file reopen leaves worker free");
     if (ok) std::printf("SELFTEST screen_ownership=OK cases=%d\n", cases);
     return ok;
+}
+
+// The image work of the still path, on made-up depth (the model itself needs its files: --still).
+static bool selfTestStills() {
+    int cases = 0;
+    const auto check = [&](bool ok, const char* label) {
+        ++cases;
+        if (!ok) std::fprintf(stderr, "self-test FAILED (stills: %s)\n", label);
+        return ok;
+    };
+    bool ok = true;
+    for (const auto& [w, h] : {std::pair{1920, 1080}, {1080, 1920}, {2560, 2560}, {2560, 400}, {400, 2560}, {640, 480}, {40, 30}, {7, 900}}) {
+        const Depth3DStillShape s = depth3dStillShape(w, h);
+        ok &= check(s.lowW >= 32 && s.lowH >= 32 && s.lowW % 32 == 0 && s.lowH % 32 == 0 && s.lowW * s.lowH <= 512 * 288 * 5 / 4,
+                    "low pass size");
+        ok &= check((s.highW == 0 && s.highH == 0) || (s.highW == 2 * s.lowW && s.highH == 2 * s.lowH), "high pass size");
+        ok &= check((w >= h) == (s.lowW >= s.lowH) || w == h, "the picture's own shape");
+    }
+    ok &= check(depth3dStillShape(1920, 1080).highW > 0 && depth3dStillShape(320, 200).highW == 0, "small pictures: one pass");
+
+    // A near square before a far background; its outline in the depth is soft and one pixel off.
+    constexpr int w = 128, h = 96;
+    std::vector<uint8_t> rgba(static_cast<size_t>(w) * h * 4 * 4, 255);
+    const auto inside = [](int x, int y) { return x >= 40 && x < 88 && y >= 24 && y < 72; };
+    for (int y = 0; y < h * 2; ++y) {
+        for (int x = 0; x < w * 2; ++x) {
+            const size_t i = (static_cast<size_t>(y) * w * 2 + x) * 4;
+            for (int c = 0; c < 3; ++c) rgba[i + c] = inside(x / 2, y / 2) ? 200 : 40;
+        }
+    }
+    std::vector<float> planar;
+    depth3dStillResize(rgba, w * 2, h * 2, w, h, planar);
+    const size_t n = static_cast<size_t>(w) * h;
+    ok &= check(planar.size() == n * 3 && std::fabs(planar[0] - 40.0f / 255.0f) < 1e-3f &&
+                    std::fabs(planar[n + 48 * w + 64] - 200.0f / 255.0f) < 1e-3f,
+                "area average");
+    depth3dStillResize(rgba, w * 2 + 1, h * 2, w, h, planar);
+    ok &= check(planar.empty(), "a wrong buffer is refused");
+    depth3dStillResize(rgba, w * 2, h * 2, w, h, planar);
+    std::vector<float> depth(n), truth(n);
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            const int dx = std::max(40 - x, x - 87), dy = std::max(24 - y, y - 71);
+            depth[static_cast<size_t>(y) * w + x] = 0.2f + 0.6f * std::clamp(0.5f - static_cast<float>(std::max(dx, dy)) / 5.0f, 0.0f, 1.0f);
+            truth[static_cast<size_t>(y) * w + x] = inside(x, y) ? 0.8f : 0.2f;
+        }
+    }
+    const auto error = [&](const std::vector<float>& d) {
+        double e = 0.0;
+        for (size_t i = 0; i < n; ++i) e += std::fabs(d[i] - truth[i]);
+        return e / static_cast<double>(n);
+    };
+    const double before = error(depth);
+    std::vector<float> flat(n * 3, 0.5f), untouched = depth;
+    depth3dStillSnapEdges(flat, w, h, untouched);
+    ok &= check(std::fabs(error(untouched) - before) < before * 0.05, "no colour step: the ramp stays");
+    depth3dStillSnapEdges(planar, w, h, depth);
+    ok &= check(error(depth) < before * 0.35, "a soft outline moves onto the colour edge");
+
+    // Large shapes from the low pass, detail from the high one, whatever scale the high one came out in.
+    std::vector<float> low(static_cast<size_t>(w / 2) * (h / 2)), high(n), fused;
+    for (int y = 0; y < h / 2; ++y) for (int x = 0; x < w / 2; ++x) low[static_cast<size_t>(y) * (w / 2) + x] = truth[static_cast<size_t>(y) * 2 * w + x * 2];
+    for (size_t i = 0; i < n; ++i) high[i] = truth[i] * 1.7f + 3.0f;
+    ok &= check(depth3dStillFuse(low, w / 2, h / 2, high, w, h, fused) && fused.size() == n && error(fused) < 0.06, "fuse");
+    ok &= check(!depth3dStillFuse(low, w / 2, h, high, w, h, fused), "fuse refuses a wrong size");
+    depth3dStillNormalise(high);
+    const auto [mn, mx] = std::minmax_element(high.begin(), high.end());
+    ok &= check(*mn >= 0.0f && *mn < 0.05f && *mx > 0.8f && *mx <= 1.0f, "normalised to 0..1");
+
+    for (const char* name : {"IMG_2041.HEIC", "_our_trip.jpg", "stable.png", "PXL_20260703_101010.jpg", "all-right.webp", ""}) {
+        ok &= check(depth3dStillSlide(false, false, name) == Depth3DSlide::Still, "flat name");
+    }
+    for (const char* name : {"view_SBS.jpg", "a-hsbs.png", "x TB.png", "scan_ou.jpg", "cave 3D.jpg", "DSC1.mpo", "z.jps"}) {
+        ok &= check(depth3dStillSlide(false, false, name) == Depth3DSlide::None, "stereo name");
+    }
+    ok &= check(depth3dStillSlide(true, false, "a.gif") == Depth3DSlide::None && depth3dStillSlide(false, true, "a.jpg") == Depth3DSlide::None,
+                "animations and 180 / 360 pictures stay as they are");
+
+    Depth3DStillCache cache;
+    for (int i = 0; i < 9; ++i) {
+        DepthMap m;
+        m.serial = static_cast<uint64_t>(i);
+        if (i == 8) ok &= check(cache.find("0") != nullptr, "cached");  // (used again: now the newest)
+        cache.put(std::to_string(i), std::move(m));
+    }
+    ok &= check(cache.size() == Depth3DStillCache::kCapacity && cache.find("0") && !cache.find("1") && cache.find("8")->serial == 8,
+                "the least recently used map goes");
+    cache.clear();
+    ok &= check(cache.size() == 0 && !cache.find("0"), "cache cleared");
+    if (ok) std::printf("SELFTEST stills=OK cases=%d\n", cases);
+    return ok;
+}
+
+// --still <model.ncnn.param> <output-dir> <input.ppm ...>: what a picture costs, and its map as raw 16-bit.
+static int runStills(int argc, char** argv) {
+    std::filesystem::create_directories(argv[3]);
+    Depth3DWorker worker(argv[2], false);
+    while (!worker.modelReady()) {
+        if (!worker.modelError().empty()) {
+            std::fprintf(stderr, "depth worker: %s\n", worker.modelError().c_str());
+            return 4;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    const auto cpuMs = [] { return 1000.0 * static_cast<double>(std::clock()) / CLOCKS_PER_SEC; };
+    uint64_t id = 0;
+    for (int a = 4; a < argc; ++a) {
+        RgbImage rgb;
+        if (!readPpm(argv[a], rgb)) return 2;
+        auto rgba = std::make_shared<std::vector<uint8_t>>(static_cast<size_t>(rgb.width) * rgb.height * 4, 255);
+        for (size_t i = 0; i < rgba->size() / 4; ++i) std::copy_n(rgb.pixels.data() + i * 3, 3, rgba->data() + i * 4);
+        std::vector<double> ms;
+        DepthMap map;
+        const double cpu0 = cpuMs();
+        constexpr int kRuns = 7;
+        for (int run = 0; run < kRuns; ++run) {
+            worker.submitStill({rgba, rgb.width, rgb.height, ++id});
+            while (!worker.takeStill(map)) {
+                if (!worker.modelError().empty()) return 4;
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            if (map.serial != id) return 5;
+            ms.push_back(map.depthMs);
+        }
+        const double cpu = (cpuMs() - cpu0) / kRuns;
+        std::sort(ms.begin(), ms.end());
+        const auto file = std::filesystem::path(argv[3]) / (std::filesystem::path(argv[a]).stem().string() + "_" +
+                                                            std::to_string(map.width) + "x" + std::to_string(map.height) + ".u16");
+        std::ofstream(file, std::ios::binary).write(reinterpret_cast<const char*>(map.depth16.data()), static_cast<std::streamsize>(map.depth16.size() * 2));
+        std::printf("STILL %dx%d -> %dx%d: median %.1f ms (min %.1f, max %.1f), %.0f ms CPU\n", rgb.width, rgb.height, map.width,
+                    map.height, ms[kRuns / 2], ms.front(), ms.back(), cpu);
+    }
+    // A video frame after a still: the net is back in its video shape.
+    if (!worker.submitRgba512x288(std::vector<uint8_t>(static_cast<size_t>(kDepth3DWidth) * kDepth3DHeight * 4, 128), 1)) return 3;
+    DepthMap video;
+    while (!worker.take(video)) {
+        if (!worker.modelError().empty()) return 4;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    const double idle0 = cpuMs();
+    std::this_thread::sleep_for(std::chrono::seconds(3));
+    std::printf("STILL then video: %dx%d in %.1f ms; idle worker: %.1f ms CPU in 3 s\n", video.width, video.height, video.depthMs,
+                cpuMs() - idle0);
+    return video.width == kDepth3DWidth ? 0 : 6;
 }
 
 static bool selfTestWorkerResetEpoch() {
@@ -1512,6 +1779,7 @@ static bool selfTestTuningPanel() {
 }
 
 int main(int argc, char** argv) {
+    if (argc >= 5 && std::string(argv[1]) == "--still") return runStills(argc, argv);
     if (argc == 2 && std::string(argv[1]) == "--self-test") {
         if (!selfTestDisparityAndFade()) return 6;
         if (!selfTestSettingsRoundTrip()) return 6;
@@ -1519,6 +1787,7 @@ int main(int argc, char** argv) {
         if (!selfTestRendererSlotState()) return 6;
         if (!selfTestScreenOwnership()) return 6;
         if (!selfTestWorkerResetEpoch()) return 6;
+        if (!selfTestStills()) return 6;
         if (!selfTestShaderParity()) return 6;
         if (!selfTestTuningPanel()) return 6;
 #ifdef PIXELVR_HAVE_MEDIA
@@ -1530,8 +1799,9 @@ int main(int argc, char** argv) {
     if (argc < 4) {
         std::fprintf(stderr,
                      "usage: %s --self-test\n"
-                     "   or: %s <model.ncnn.param> <input.ppm> <output-dir> [strength 0..2] [--cpu|--gpu] [--rgba] [more-input.ppm ...]\n",
-                     argv[0], argv[0]);
+                     "   or: %s <model.ncnn.param> <input.ppm> <output-dir> [strength 0..2] [--cpu|--gpu] [--rgba] [more-input.ppm ...]\n"
+                     "   or: %s --still <model.ncnn.param> <output-dir> <input.ppm ...>\n",
+                     argv[0], argv[0], argv[0]);
         return 2;
     }
     if (!selfTestDisparityAndFade()) return 6;

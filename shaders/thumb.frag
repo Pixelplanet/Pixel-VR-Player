@@ -26,7 +26,7 @@ void main() {
         vec2 dpx = dFdx(p);
         vec2 dpy = dFdy(p);
         float aa = max(0.70710678 * sqrt(dot(dpx, dpx) + dot(dpy, dpy)) * 1.4, 0.0005);
-        float alpha = 1.0 - smoothstep(-aa, aa, dist);
+        float alpha = 1.0 - smoothstep(-2.0 * aa, 0.0, dist);  // (all of the ramp inside the quad)
         if (alpha <= 0.002) discard;
         outColor = vec4(pow(max(col.rgb, vec3(0.0)), vec3(2.2)) * pc.color.rgb, col.a * pc.color.a * alpha);
         return;
@@ -45,7 +45,7 @@ void main() {
     vec2 dpy = dFdy(p);
     float pixSize = 0.70710678 * sqrt(dot(dpx, dpx) + dot(dpy, dpy));
     float aa = max(pixSize * 1.4, 0.001);
-    float alpha = 1.0 - smoothstep(-aa, aa, dist);
+    float alpha = 1.0 - smoothstep(-2.0 * aa, 0.0, dist);  // (all of the ramp inside the quad: no cut edge)
     if (alpha <= 0.002) {
         discard;
     }

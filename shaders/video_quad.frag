@@ -98,6 +98,15 @@ vec2 applyDepthParallax(vec2 uv, float eye) {
 // END_DEPTH3D_PARALLAX
 
 void main() {
+#ifdef PICTURE
+    // Built a second time as picture_quad.frag.spv: a still picture (an RGBA texture with a mip chain) in 2D to
+    // 3D. The mip level comes from the unshifted position: at an outline the shift jumps, and an implicit level
+    // would draw a blurred line there. Tone and transparency as thumb.frag shows the picture in 2D.
+    vec4 col = textureGrad(video, applyDepthParallax(vUV, pc.stereo.z > 0.5 ? 1.0 - pc.stereo.y : pc.stereo.y),
+                           dFdx(vUV), dFdy(vUV));
+    outColor = vec4(pow(max(col.rgb, vec3(0.0)), vec3(2.2)), col.a);
+    return;
+#endif
     vec2 uv = vUV;
     float eye = pc.stereo.y;
     if (pc.stereo.z > 0.5) eye = 1.0 - eye;
