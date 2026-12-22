@@ -4148,14 +4148,16 @@ void musicIndexTests(const Target& t) {
     const std::string dir = C.dir + "/music-index-" + t.id;
     std::error_code ec;
     fs::remove_all(dir, ec);
-    int reads = 0;  // (written by the worker, read here only while it is idle)
+    std::atomic<int> reads{0};
     MusicIndex::Options o;
     o.configDir = dir + "/config";
     o.cacheDir = dir + "/cache";
     o.defaultRoots = {dir + "/none"};
-    o.readTags = [&reads](const std::string& p, AudioTags& out, const std::function<bool()>& cancelled, bool* interrupted) {
+    o.readTags = [&reads](const std::string& p, AudioTags& out, const std::function<bool()>& cancelled) {
         ++reads;
-        return probeRemoteAudioTags(p, out, cancelled, interrupted);
+        bool interrupted = false;
+        if (probeRemoteAudioTags(p, out, cancelled, &interrupted)) return MusicRead::Ok;
+        return interrupted ? MusicRead::Interrupted : MusicRead::NoAudio;
     };
     MusicIndex index(std::move(o));
     index.start();

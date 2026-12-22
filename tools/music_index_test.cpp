@@ -2,7 +2,8 @@
 // rescans, album grouping, cache damage, cancelling, privacy, shares (a fake server), search, sorting,
 // history, and a 10 000-track library with timings. Development tool, never released.
 //
-//   music_index_test <scratch dir> [group ...]     groups: text albums files shares roots big (default: all)
+//   music_index_test <scratch dir> [group ...]     groups: text albums files shares trouble
+//                                                  links mounts safety roots big (default: all)
 //
 // The groups do not depend on each other: give each its own scratch directory to run them side by side.
 // HOME and XDG_* point into the scratch directory, so the user's library, settings and vault are never
@@ -16,12 +17,16 @@
 
 #include <fcntl.h>
 #include <malloc.h>
+#include <sys/mount.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -189,7 +194,7 @@ static void testAlbums() {
         const auto lib = MusicLibrary::build({
             item("/m/X/CD1/02.mp3", "b", "X", "Big", "", 2), item("/m/X/CD1/01.mp3", "a", "X", "Big", "", 1),
             item("/m/X/CD 2/01.mp3", "c", "X feat. Y", "Big", "", 1), item("/m/X/CD 2/02.mp3", "d", "X", "BIG", "", 2),
-        }, {{"/m/X", "cover.jpg"}});
+        }, {{"/m/X", {"cover.jpg", 1}}});
         const MusicAlbum* a = album(*lib, "Big");
         check(lib->albums().size() == 1 && a && titles(*lib, a->tracks) == "a|b|c|d", "disc folders: one album, disc then track order", albumNames(*lib));
         check(a && a->artist == "X" && !a->compilation && a->cover == "/m/X/cover.jpg" && !a->coverIsTrack, "its artist, and the cover of the folder above");
@@ -244,7 +249,7 @@ static void testAlbums() {
         check(!lib->search("demo tape").tracks.empty(), "untagged tracks are found by their folder");
     }
     {
-        const MusicLibrary::FolderCovers covers = {{"/m/singles", "folder.jpg"}};
+        const MusicLibrary::FolderCovers covers = {{"/m/singles", {"folder.jpg", 1}}};
         const auto lib = MusicLibrary::build({
             item("/m/singles/a.mp3", "a", "A", "First", "", 0, 0, 0, 50, true), item("/m/singles/b.mp3", "b", "B", "Second", "", 0, 0, 0, 90),
             item("/m/old/c.mp3", "c", "A", "Older", "", 1, 0, 1990, 10), item("/m/old2/c.mp3", "c", "A", "Middle", "", 1, 0, 2000, 20),
@@ -254,10 +259,50 @@ static void testAlbums() {
         for (const uint32_t a : lib->recentAlbums()) recent += lib->albums()[a].title + " ";
         check(recent == "Second First Middle Older " && titles(*lib, lib->recentTracks()).substr(0, 1) == "b", "recently added, newest first", recent);
         for (const uint32_t a : lib->artists()[0].albums) by += lib->albums()[a].title + " ";
-        check(by == "Older Middle First ", "an artist's albums by year, unknown last", by);
+        check(by == "Middle Older First ", "an artist's albums, newest first, unknown years last", by);
         const auto more = MusicLibrary::build({item("/m/old/c.mp3", "c", "A", "Older", "", 1), item("/m/0/0.mp3", "0", "0", "0", "", 1)}, {});
         check(more->albumById(album(*lib, "Older")->id) >= 0 && more->artistById(lib->artists()[0].id) >= 0 && more->albumById(1) == -1,
               "album and artist ids survive a rebuild");
+    }
+    {
+        const auto lib = MusicLibrary::build({
+            item("/m/W/Weezer (1994)/1.mp3", "My Name", "W", "W", "W", 1, 0, 1994), item("/m/W/Weezer (1994)/2.mp3", "No One", "W", "W", "W", 2, 0, 1994),
+            item("/m/W/Weezer (2001)/1.mp3", "Dont Let", "W", "W", "W", 1, 0, 2001), item("/m/W/Weezer (2001)/2.mp3", "Photograph", "W", "W", "W", 2, 0, 2001),
+        }, {{"/m/W/Weezer (1994)", {"cover.jpg", 5}}, {"/m/W/Weezer (2001)", {"cover.jpg", 6}}});
+        const auto& all = lib->albums();
+        check(all.size() == 2 && titles(*lib, all[0].tracks) == "My Name|No One" && titles(*lib, all[1].tracks) == "Dont Let|Photograph" &&
+                  all[0].year == 1994 && all[1].year == 2001 && all[0].coverStamp == 5 && all[1].coverStamp == 6 && all[0].id != all[1].id,
+              "two albums of one name by one artist stay apart, each with its year and cover", albumNames(*lib));
+    }
+    {
+        const auto lib = MusicLibrary::build({
+            item("/m/Live (CD 1)/1.mp3", "a", "X", "Live", "X", 1), item("/m/Live (CD 1)/2.mp3", "b", "X", "Live", "X", 2),
+            item("/m/Live (CD 2)/1.mp3", "c", "X", "Live", "X", 1), item("/m/Live (CD 2)/2.mp3", "d", "X", "Live", "X", 2),
+            item("/m/Raw - Disc 1/1.mp3", "e"), item("/m/Raw - Disc 2/1.mp3", "f"), item("/m/Raw [disk 03]/1.mp3", "g"),
+            item("/m/ACDC 1/1.mp3", "h"), item("/m/ACDC 2/1.mp3", "i"),
+        }, {});
+        const MusicAlbum *live = album(*lib, "Live"), *raw = album(*lib, "Raw");
+        check(live && titles(*lib, live->tracks) == "a|b|c|d" && lib->discOf(live->tracks[1]) == 1 && lib->discOf(live->tracks[2]) == 2,
+              "sibling folders \"(CD 1)\" and \"(CD 2)\": one album, and discOf() for its disc lines", albumNames(*lib));
+        check(raw && titles(*lib, raw->tracks) == "e|f|g" && lib->discOf(raw->tracks[2]) == 3, "the same without any tags", albumNames(*lib));
+        check(album(*lib, "ACDC 1") && album(*lib, "ACDC 2"), "a name that only ends in \"cd\" is no disc", albumNames(*lib));
+    }
+    {
+        auto at = [](MusicLibrary::Item i, uint32_t root, uint64_t stamp) {
+            i.root = root;
+            i.stamp = stamp;
+            return i;
+        };
+        const auto lib = MusicLibrary::build({
+            at(item("/m/a/1.mp3", "1", "Zed", "Old", "Zed", 1, 0, 1980, 0, true), 2, 77), at(item("/n/a/2.mp3", "2", "Zed", "Old", "Zed", 2, 0, 1980), 0, 78),
+            item("/m/b/1.mp3", "3", "Zed", "New", "Zed", 1, 0, 1999), item("/m/c/1.mp3", "4", "Zed", "Any", "Zed", 1),
+            item("/m/d/1.mp3", "5", "Abe", "Zz", "Abe", 1), item("/m/e/1.mp3", "6", "", "Nobody"), item("/m/f/1.mp3", "7", "Q", "Hits", "Various Artists", 1),
+        }, {});
+        std::string by;
+        for (const uint32_t a : lib->albumsByArtist()) by += lib->albums()[a].title + " ";
+        check(by == "Zz Old New Any Hits Nobody ", "albums by artist, then year; various and unknown last", by);
+        const MusicAlbum* old = album(*lib, "Old");
+        check(old && old->roots == std::vector<uint32_t>({0, 2}) && old->coverIsTrack && old->coverStamp == 77, "an album knows its library folders and its cover's stamp");
     }
 }
 
@@ -269,9 +314,10 @@ struct Run {  // an index over real files that counts what it opens
     explicit Run(const std::string& root, const std::function<void(MusicIndex::Options&)>& more = {}) {
         MusicIndex::Options o;
         o.defaultRoots = {root};
-        o.readTags = [this](const std::string& p, AudioTags& t, const std::function<bool()>&, bool*) {
+        o.readTags = [this](const std::string& p, AudioTags& t, const std::function<bool()>&) {
             ++reads;
-            return probeAudioTags(p, t);
+            const AudioProbe got = probeAudioFile(p, t);
+            return got == AudioProbe::Ok ? MusicRead::Ok : got == AudioProbe::NoAudio ? MusicRead::NoAudio : MusicRead::Failed;
         };
         if (more) more(o);
         index = std::make_unique<MusicIndex>(std::move(o));
@@ -331,7 +377,11 @@ static void testFiles() {
               tone + meta("compilation=1") + meta("title=H3") + meta("artist=Zq C") + meta("album=Zq Hits") + meta("track=3") + q(m + "/Zq Hits/3.mp3"),
               tone + "-map_metadata -1 " + q(m + "/Zq Untagged/10 Zq.wav"), tone + "-map_metadata -1 " + q(m + "/Zq Untagged/2 Zq.wav"),
               tone + q(m + "/Zq Loop/deep/x.mp3"),
+              "-f lavfi -i color=red:s=64x64:d=1 -map 0:v -c:v ffv1 " + q(tmp + "/silent.mka"),
           }), "test files generated");
+    AudioTags silent;
+    check(probeAudioTags(tmp + "/silent.mka", silent) && probeAudioFile(tmp + "/silent.mka", silent) == AudioProbe::NoAudio &&
+              probeAudioFile(m + "/Zq Album/b.ogg", silent) == AudioProbe::Ok, "a file with a picture only is no song for the index");
     spit(m + "/Zq Hits/cover.jpg", "x");
     spit(m + "/Zq Hits/broken.mp3", "this is no music file");
     spit(m + "/Zq Hits/notes.txt", "x");
@@ -388,6 +438,7 @@ static void testFiles() {
         check(!p.scanning && p.found == 13 && p.toRead == 13 && p.read == 13 && p.unreadable == 1 && p.folders > 5, "progress counts",
               std::to_string(p.found) + " " + std::to_string(p.toRead) + " " + std::to_string(p.read) + " " + std::to_string(p.unreadable));
         for (uint32_t i = 0; i < lib->size(); ++i) added[lib->track(i).path] = lib->track(i).added;
+        check(r.rescan() == 1 && r.rescan() == 1, "only the broken file is looked at again, by two more scans");
         const auto when = fs::last_write_time(cacheFile);
         const uint64_t rev = r.index->revision();
         check(r.rescan() == 0 && fs::last_write_time(cacheFile) == when, "rescan: nothing opened, nothing written");
@@ -430,7 +481,7 @@ static void testFiles() {
         r.index->forget({m + "/Zq Hits", m + "/Zq Loop/deep/x.mp3"});
         r.wait();
         check(r.lib()->size() == 5 && slurp(cacheFile).find("/Zq Hits") == std::string::npos, "forget(): a folder and a file leave index and cache at once", paths(*r.lib()));
-        r.rescan();
+        for (int i = 0; i < 3; ++i) r.rescan();  // (the broken file is settled then)
     }
     {   // A damaged cache.
         const std::string good = slurp(cacheFile);
@@ -521,27 +572,24 @@ struct FakeShare {
             }
             return true;
         };
-        o.readTags = [this](const std::string& uri, AudioTags& t, const std::function<bool()>& cancelled, bool* interrupted) {
+        o.readTags = [this](const std::string& uri, AudioTags& t, const std::function<bool()>& cancelled) {
             if (uri[0] == '/') {
                 t.title = "local";
-                return true;
+                return MusicRead::Ok;
             }
             ++reads;
             if (busy) ++whileBusy;
             const auto t0 = Clock::now();
             do {
-                if (cancelled()) {
-                    *interrupted = true;
-                    return false;
-                }
+                if (cancelled()) return MusicRead::Interrupted;
                 if (readDelayMs > 0) std::this_thread::sleep_for(1ms);
             } while (ms(t0) < readDelayMs);
             std::lock_guard<std::mutex> lk(mutex);
-            if (down || badFiles.contains(uri)) return false;
+            if (down || badFiles.contains(uri)) return MusicRead::NoAudio;
             t.title = "T" + uri.substr(uri.rfind('/') + 1);
             t.artist = "Zq Net";
             t.album = "Zq Net Album";
-            return true;
+            return MusicRead::Ok;
         };
         o.mustWait = [this](const std::string&) { return busy.load(); };
     }
@@ -657,6 +705,424 @@ static void testShares() {
     }
 }
 
+// Folders of a share that look empty, loops, and a server that hangs.
+static void testShareTrouble() {
+    std::printf("== shares: trouble\n");
+    resetConfig();
+    const std::string root = "smb://zqnas/zqmedia", local = g_dir + "/trouble";
+    spit(local + "/one.mp3", "x");
+    spit(local + "/two.mp3", "x");
+    FakeShare net;
+    for (int i = 0; i < 3; ++i) net.file(root + "/Music/A/" + std::to_string(i) + ".mp3");
+    net.file(root + "/Films/f.mp3");
+    net.file(root + "/Artist/Album/Album/song.mp3");
+    int64_t clock = 2000000000;
+    {
+        Run r(local, [&](MusicIndex::Options& o) {
+            net.connect(o);
+            o.now = [&] { return clock; };
+        });
+        r.index->addRoot(root);
+        r.wait();
+        check(r.lib()->size() == 7 && r.at(root + "/Artist/Album/Album/song.mp3"), "a folder in a folder of the same name is no loop", paths(*r.lib()));
+        const int64_t added = r.at(root + "/Music/A/1.mp3")->added;
+        const int reads = net.reads;
+        std::vector<RemoteEntry> music, top;
+        {
+            std::lock_guard<std::mutex> lk(net.mutex);
+            music = std::exchange(net.folders[root + "/Music"], {});
+        }
+        clock += 10000;
+        for (int i = 0; i < 5; ++i) r.rescan();
+        check(r.lib()->size() == 7, "a folder of a share suddenly empty: its songs stay", paths(*r.lib()));
+        {
+            std::lock_guard<std::mutex> lk(net.mutex);
+            net.folders[root + "/Music"] = music;
+        }
+        r.rescan();
+        check(r.lib()->size() == 7 && net.reads == reads && r.at(root + "/Music/A/1.mp3")->added == added, "its disk back: nothing read again");
+        {   // An SFTP link whose target is not there is listed as a file.
+            std::lock_guard<std::mutex> lk(net.mutex);
+            top = net.folders[root];
+            for (RemoteEntry& e : net.folders[root]) if (e.name == "Music") e.dir = false;
+        }
+        r.rescan();
+        check(r.lib()->size() == 7, "a folder that is listed as a file: the same");
+        {
+            std::lock_guard<std::mutex> lk(net.mutex);
+            net.folders[root] = top;
+            net.folders[root + "/Music"].clear();
+        }
+        r.rescan();  // (fine again in between? no: empty, but counted anew from here)
+        r.rescan();
+        r.rescan();
+        clock += 7200;
+        r.rescan();
+        check(r.lib()->size() == 4 && !r.at(root + "/Music/A/1.mp3"), "empty in several scans over a longer time: they are gone", paths(*r.lib()));
+
+        // One folder checked alone, and what the folder list shows.
+        const int lists = net.lists;
+        r.index->rescan(local);
+        r.wait();
+        check(net.lists == lists, "rescan(folder) leaves the others alone");
+        r.index->rescan(root);
+        r.wait();
+        const auto p = r.index->rootProgress();
+        check(net.lists > lists && p->size() == 2 && (*p)[1].path == root && !(*p)[1].scanning && !(*p)[1].firstScan && (*p)[1].lastChecked == clock &&
+                  (*p)[1].found == 2 && (*p)[0].found == 2, "progress per library folder");
+        net.busy = true;
+        r.index->rescan();
+        check(until([&] {
+                  const auto now = r.index->rootProgress();
+                  return (*now)[1].waiting && (*now)[1].scanning && !(*now)[0].scanning;
+              }), "one folder waits for playback, the other is done");
+        net.busy = false;
+        r.wait();
+        const std::string slow = "smb://zqnas/zqslow";
+        for (int i = 0; i < 30; ++i) net.file(slow + "/" + std::to_string(i) + ".mp3");
+        net.readDelayMs = 20;
+        r.index->addRoot(slow);
+        check(until([&] {
+                  const auto now = r.index->rootProgress();
+                  return now->size() == 3 && (*now)[2].firstScan && (*now)[2].scanning && (*now)[2].toRead == 30 && (*now)[2].read > 3 && !(*now)[1].scanning;
+              }), "a new folder is read alone, with its own counts");
+
+        // Forgotten while a scan runs: out of the views at once, not with the next results.
+        const auto t0 = Clock::now();
+        r.index->forget({local + "/one.mp3"});
+        check(until([&] { return !r.at(local + "/one.mp3"); }) && ms(t0) < 1000 && r.index->progress().scanning, "forget() during a scan shows at once", std::to_string(ms(t0)));
+        net.readDelayMs = 0;
+        r.wait();
+    }
+    // A server that does not answer at all, whatever it is told.
+    std::mutex gate;
+    std::condition_variable open;
+    bool hang = true;
+    std::atomic<int> inside{0};
+    {
+        auto index = std::make_unique<Run>(local, [&](MusicIndex::Options& o) {
+            net.connect(o);
+            o.listShare = [&](const std::string&, std::vector<RemoteEntry>&, std::string&, const std::function<bool()>&) {
+                ++inside;
+                std::unique_lock<std::mutex> lk(gate);
+                open.wait(lk, [&] { return !hang; });
+                --inside;
+                return false;
+            };
+            fs::remove_all(g_home + "/.config/pixelvr");
+        });
+        index->index->addRoot(root);
+        check(until([&] { return inside == 1; }), "a request that hangs");
+        auto t0 = Clock::now();
+        index->index->notePlayed(local + "/two.mp3", "Zq two");
+        check(until([&] { return index->index->snapshot()->played.size() == 1; }) && ms(t0) < 500, "the index goes on meanwhile", std::to_string(ms(t0)));
+        spit(local + "/new.mp3", "x");
+        index->index->rescan(local);
+        check(until([&] { return index->at(local + "/new.mp3") != nullptr; }), "local files too");
+        index->index->forget({local + "/two.mp3"});
+        t0 = Clock::now();
+        index->index.reset();
+        check(ms(t0) < 1500, "the end does not wait for it", std::to_string(ms(t0)));
+        const std::string text = slurp(g_home + "/.cache/pixelvr/music_index.tsv") + slurp(g_home + "/.config/pixelvr/music_history.tsv");
+        check(text.find("two") == std::string::npos && text.find("new.mp3") != std::string::npos, "what was forgotten right before the end is not on disk");
+        check(slurp(g_home + "/.config/pixelvr/music-roots.txt").find(root) != std::string::npos, "and the library folder is");
+        {
+            std::lock_guard<std::mutex> lk(gate);
+            hang = false;
+        }
+        open.notify_all();
+        until([&] { return inside == 0; });
+        std::this_thread::sleep_for(50ms);
+    }
+}
+
+// ---- links, drives and what is forgotten ---------------------------------------------------------------------
+
+// Tags without files: the title is the file name. (The mount table can be faked too.)
+static void fakeTags(MusicIndex::Options& o) {
+    o.readTags = [](const std::string& p, AudioTags& t, const std::function<bool()>&) {
+        t.title = "Zq " + fs::path(p).stem().string();
+        t.artist = "Zq Artist";
+        t.album = "Zq " + fs::path(p).parent_path().filename().string();
+        return MusicRead::Ok;
+    };
+}
+static bool onDisk(const std::string& name) {
+    return slurp(g_home + "/.cache/pixelvr/music_index.tsv").find(name) != std::string::npos ||
+           slurp(g_home + "/.config/pixelvr/music_history.tsv").find(name) != std::string::npos;
+}
+
+static void testLinks() {
+    std::printf("== links, drives, forgetting\n");
+    resetConfig();
+    const std::string m = g_dir + "/links/Music", card = g_dir + "/links/card", away = g_dir + "/links/away", other = g_dir + "/links/other";
+    spit(m + "/own/one.mp3", "x");
+    spit(card + "/Music/Deep/two.mp3", "x");
+    spit(card + "/Music/Deep/three.mp3", "x");
+    spit(card + "/Loose/four.mp3", "x");
+    spit(other + "/five.mp3", "x");
+    fs::create_directory_symlink(card + "/Music", m + "/Card");
+    fs::create_symlink(card + "/Loose/four.mp3", m + "/own/link4.mp3");
+    fs::create_directory_symlink(other, m + "/Other");
+    fs::create_directory_symlink("/", m + "/z:");
+    fs::create_directory_symlink("/proc", m + "/system");
+    fs::create_directory_symlink(g_dir, m + "/around");
+    fs::create_directories(m + "/dosdevices");
+    fs::create_directory_symlink(other, m + "/dosdevices/d:");
+    std::atomic<bool> mounted{true};
+    std::atomic<int> reads{0};
+    int64_t clock = 2000000000;
+    auto options = [&](MusicIndex::Options& o) {
+        fakeTags(o);
+        o.readTags = [&, inner = o.readTags](const std::string& p, AudioTags& t, const std::function<bool()>& c) {
+            ++reads;
+            return inner(p, t, c);
+        };
+        o.mountOf = [&](const std::string& p) { return mounted && p.rfind(card, 0) == 0 ? card : std::string("/"); };
+        o.now = [&] { return clock; };
+    };
+    const std::string two = m + "/Card/Deep/two.mp3";
+    {
+        Run r(m, options);
+        check(r.lib()->size() == 5 && r.at(two) && r.at(m + "/own/link4.mp3") && r.at(m + "/Other/five.mp3"), "links to a card, a file and a folder elsewhere", paths(*r.lib()));
+        check(r.index->progress().folders < 12, "a link to \"/\", /proc or a folder around the library is not followed", std::to_string(r.index->progress().folders));
+        const int64_t added = r.at(two)->added;
+        const int before = reads;
+
+        fs::rename(card, away);
+        mounted = false;
+        r.rescan();
+        auto s = r.index->snapshot();
+        const int t = s->library->find(two), one = s->library->find(m + "/own/one.mp3");
+        check(s->library->size() == 5 && t >= 0 && !s->available(static_cast<uint32_t>(t)) && one >= 0 && s->available(static_cast<uint32_t>(one)) &&
+                  s->roots[0].state == MusicRootState::Ready, "the linked card pulled: its songs stay, not available; the others are", paths(*s->library));
+        const MusicAlbumState deep = s->albumState(s->library->albumOf(static_cast<uint32_t>(t))), own = s->albumState(s->library->albumOf(static_cast<uint32_t>(one)));
+        check(deep.available == MusicAvailability::None && deep.root == 0 && own.available == MusicAvailability::Some, "and what that means for the albums");
+        fs::create_directories(card + "/Music");  // (the mount folder is still there, empty)
+        r.rescan();
+        check(r.lib()->size() == 5 && !r.index->snapshot()->available(static_cast<uint32_t>(r.lib()->find(two))), "also when an empty mount folder is left");
+        fs::remove_all(card);
+        clock += 100000;
+    }
+    {
+        Run r(m, options);
+        check(r.lib()->size() == 5, "also after a restart without the card", paths(*r.lib()));
+        const int before = reads;
+        fs::rename(away, card);
+        mounted = true;
+        r.rescan();
+        check(r.lib()->size() == 5 && reads == before && r.at(two)->added < clock - 1000 && r.index->snapshot()->available(static_cast<uint32_t>(r.lib()->find(two))),
+              "the card back: nothing read again, nothing \"recently added\"", std::to_string(reads - before));
+
+        // Forgetting through the link and past it, in the library and the history.
+        r.index->notePlayed(m + "/Card/Deep/three.mp3", "Zq three");
+        r.index->notePlayed(card + "/Music/Deep/two.mp3", "Zq two");
+        r.index->notePlayed(m + "/own/link4.mp3", "Zq link4");
+        r.wait();
+        check(r.index->snapshot()->played.size() == 3 && onDisk("three") && onDisk("two"), "played through a link and past it");
+        fs::rename(card + "/Music/Deep/three.mp3", g_dir + "/links/moved.mp3");
+        r.index->forget({card + "/Music/Deep/three.mp3"});  // (the library has it as ~/Music/Card/Deep/three.mp3)
+        r.wait();
+        check(!r.at(m + "/Card/Deep/three.mp3") && r.index->snapshot()->played.size() == 2 && !onDisk("three"), "forget() by the real path of a linked file");
+        r.index->forget({two});
+        r.wait();
+        check(!r.at(two) && r.index->snapshot()->played.size() == 1 && !onDisk("two"), "forget() through the link of a file played by its real path");
+        fs::remove(card + "/Music/Deep/two.mp3");
+        r.index->forget({card + "/Loose"});
+        r.wait();
+        check(r.index->snapshot()->played.empty() && !onDisk("link4"), "forget() of the folder a linked file lies in");
+        fs::remove(m + "/own/link4.mp3");
+
+        fs::remove(m + "/Other");
+        r.rescan();
+        check(r.lib()->size() == 1, "a link that was removed: its songs are gone", paths(*r.lib()));
+        spit(other + "/six.mp3", "x");
+        spit(m + "/real/seven.mp3", "x");
+        fs::create_directory_symlink(other, m + "/Other");
+        fs::create_directory_symlink(m + "/real", m + "/own/shortcut");
+        r.rescan();
+        check(r.at(m + "/Other/six.mp3") && r.at(m + "/real/seven.mp3"), "new links");
+        fs::remove(m + "/real/seven.mp3");
+        r.index->forget({m + "/own/shortcut/seven.mp3"});
+        r.wait();
+        check(!r.at(m + "/real/seven.mp3") && !onDisk("seven"), "forget() through a link of a file the library has by its real path");
+        fs::remove_all(other);
+        r.rescan();
+        check(r.lib()->size() == 1, "the target of a link deleted, its drive there: gone", paths(*r.lib()));
+
+        // Links into the vault, in the history.
+        const std::string vault = VaultManager::instance().vaultDir();
+        spit(vault + "/Zqhidden.mp3", "x");
+        fs::create_directory_symlink(vault, m + "/In");
+        fs::create_symlink(vault + "/Zqhidden.mp3", m + "/Zqplain.mp3");
+        r.index->notePlayed(m + "/In/Zqhidden.mp3", "Zqhidden");
+        r.index->notePlayed(m + "/Zqplain.mp3", "Zqhidden");
+        MusicSource list;
+        list.kind = MusicSource::Kind::Playlist;
+        list.playlist = m + "/In/Zqhidden.m3u";
+        r.index->notePlayed(m + "/own/one.mp3", "Zq one", {}, list);
+        r.wait();
+        const auto s = r.index->snapshot();
+        check(s->played.size() == 1 && s->playedLists.empty() && s->played[0].source.kind == MusicSource::Kind::None && !onDisk("Zqhidden") && !onDisk("Zqplain"),
+              "a vault file played through a link is not remembered, a playlist in the vault neither");
+        r.rescan();
+        check(!r.at(m + "/Zqplain.mp3") && !onDisk("Zqhidden"), "nor indexed");
+    }
+}
+
+// Real mounts below a library folder. Needs a mount namespace of its own: unshare -rm music_index_test <dir> mounts
+static void testMounts() {
+    std::printf("== mounted drives below a library folder\n");
+    resetConfig();
+    const std::string m = g_dir + "/mounts/Music", drive = g_dir + "/mounts/drive";
+    fs::create_directories(m + "/usb");
+    fs::create_directories(m + "/sys");
+    fs::create_directories(drive);
+    if (::mount("none", drive.c_str(), "tmpfs", 0, "size=1m") != 0) {
+        ++skips;
+        std::printf("SKIP  may not mount here (run it with unshare -rm)\n");
+        return;
+    }
+    spit(m + "/one.mp3", "x");
+    spit(drive + "/Album/two.mp3", "x");
+    spit(drive + "/Album/cover.jpg", "x");
+    check(::mount(drive.c_str(), (m + "/usb").c_str(), nullptr, MS_BIND, nullptr) == 0, "drive mounted");
+    const bool proc = ::mount("/proc", (m + "/sys").c_str(), nullptr, MS_BIND | MS_REC, nullptr) == 0;
+    Run r(m, fakeTags);
+    check(r.lib()->size() == 2 && r.at(m + "/usb/Album/two.mp3"), "a drive mounted in the library is read", paths(*r.lib()));
+    if (proc) check(r.index->progress().folders < 8, "/proc mounted in it is not", std::to_string(r.index->progress().folders));
+    check(::umount(((m + "/usb").c_str())) == 0, "drive unmounted");
+    r.rescan();
+    const auto s = r.index->snapshot();
+    check(s->library->size() == 2 && s->offlineFolders.size() == 1 && !s->available(static_cast<uint32_t>(s->library->find(m + "/usb/Album/two.mp3"))) &&
+              album(*s->library, "Zq Album")->cover == m + "/usb/Album/cover.jpg", "its songs and covers stay, offline", paths(*s->library));
+    const int before = r.reads;
+    ::mount(drive.c_str(), (m + "/usb").c_str(), nullptr, MS_BIND, nullptr);
+    r.rescan();
+    check(r.lib()->size() == 2 && r.reads == before && r.index->snapshot()->offlineFolders.empty(), "mounted again: as before");
+    ::umount((m + "/usb").c_str());
+    ::umount2((m + "/sys").c_str(), MNT_DETACH);
+    ::umount(drive.c_str());
+}
+
+// ---- files that fail, files on disk --------------------------------------------------------------------------
+
+static void testSafety() {
+    std::printf("== read errors, saving, two players\n");
+    resetConfig();
+    const std::string config = g_home + "/.config/pixelvr", cache = g_home + "/.cache/pixelvr", cacheFile = cache + "/music_index.tsv";
+    AudioTags none;
+    check(probeAudioFile("/proc/self/mem", none) == AudioProbe::ReadError && probeAudioFile(g_dir + "/nothing.mp3", none) == AudioProbe::ReadError,
+          "a file that cannot be read is told apart");
+    const std::string m = g_dir + "/safe/Music";
+    for (int i = 0; i < 4; ++i) spit(m + "/A/" + std::to_string(i) + ".mp3", "x");
+    std::atomic<int> answer{static_cast<int>(MusicRead::Failed)}, reads{0};
+    std::atomic<bool> drive{true};
+    auto options = [&](MusicIndex::Options& o) {
+        fakeTags(o);
+        o.readTags = [&, inner = o.readTags](const std::string& p, AudioTags& t, const std::function<bool()>& c) {
+            ++reads;
+            const auto a = static_cast<MusicRead>(answer.load());
+            return a == MusicRead::Ok ? inner(p, t, c) : a;
+        };
+        o.mountOf = [&](const std::string&) { return drive ? g_dir + "/safe" : std::string("/"); };
+    };
+    {
+        Run r(m, options);
+        check(r.lib()->size() == 0 && reads == 4 && r.index->progress().unreadable == 4, "every read fails");
+        r.rescan();
+        r.rescan();
+        r.rescan();
+        answer = static_cast<int>(MusicRead::Ok);
+        r.rescan();
+        check(r.lib()->size() == 4, "the disk works again: they are all there", std::to_string(r.lib()->size()));
+
+        // The card is pulled while files are read: the first one tells.
+        for (int i = 0; i < 4; ++i) spit(m + "/A/" + std::to_string(i) + ".mp3", "changed");
+        answer = static_cast<int>(MusicRead::NoAudio);
+        drive = false;
+        const int before = reads;
+        r.rescan();
+        check(r.lib()->size() == 4 && reads == before && r.index->snapshot()->roots[0].state == MusicRootState::Unavailable, "the drive is gone: nothing is judged");
+        drive = true;
+        r.rescan();
+        r.rescan();
+        check(r.lib()->size() == 4 && reads == before + 8, "changed files without sound: the old tags stay for two scans", std::to_string(reads - before));
+        r.rescan();
+        check(r.lib()->size() == 0, "the third scan believes it");
+        r.rescan();
+        check(reads == before + 12, "and they are left alone", std::to_string(reads - before));
+        spit(m + "/A/1.mp3", "changed again");
+        answer = static_cast<int>(MusicRead::Ok);
+        r.rescan();
+        check(r.lib()->size() == 1 && reads == before + 13, "until one changes");
+    }
+    {   // A cover that is replaced under the same name.
+        spit(m + "/A/cover.jpg", "one");
+        Run r(m, options);
+        const uint64_t stamp = r.lib()->albums()[0].coverStamp;
+        spit(m + "/A/cover.jpg", "another");
+        r.rescan();
+        check(stamp != 0 && r.lib()->albums()[0].coverStamp != 0 && r.lib()->albums()[0].coverStamp != stamp, "a replaced cover has another stamp");
+    }
+    {   // Half-written files of a player that was killed.
+        spit(cache + "/.music_index.tsv.1a2b.pvtmp", "Zqleft");
+        spit(config + "/.music_history.tsv.1a2b.pvtmp", "Zqleft");
+        spit(config + "/.other.1a2b.pvtmp", "not ours");
+        Run r(m, options);
+        check(!fs::exists(cache + "/.music_index.tsv.1a2b.pvtmp") && !fs::exists(config + "/.music_history.tsv.1a2b.pvtmp") &&
+                  fs::exists(config + "/.other.1a2b.pvtmp"), "left-over temporary files are removed, only ours");
+    }
+    {   // No room for the file (a size limit stands in for a full disk).
+        resetConfig();
+        const std::string big = g_dir + "/safe/Big";
+        for (int i = 0; i < 3000; ++i) spit(big + "/Zqbig " + std::to_string(i) + ".mp3", "x");
+        ::signal(SIGXFSZ, SIG_IGN);
+        rlimit old {};
+        ::getrlimit(RLIMIT_FSIZE, &old);
+        {
+            Run r(big, [](MusicIndex::Options& o) {
+                o.readTags = [](const std::string& p, AudioTags& t, const std::function<bool()>&) {
+                    t.title = fs::path(p).stem().string() + std::string(400, 'x');
+                    return MusicRead::Ok;
+                };
+            });
+            check(fs::file_size(cacheFile) > (1u << 20) && onDisk("Zqbig 7.mp3"), "a cache of more than a megabyte");
+            const rlimit small{1u << 20, old.rlim_max};
+            ::setrlimit(RLIMIT_FSIZE, &small);
+            fs::remove(big + "/Zqbig 7.mp3");
+            r.index->forget({big + "/Zqbig 7.mp3"});
+            r.wait();
+            check(!onDisk("Zqbig 7.mp3"), "a file that cannot be written again does not keep what was forgotten");
+            ::setrlimit(RLIMIT_FSIZE, &old);
+        }
+        check(onDisk("Zqbig 8.mp3") && !onDisk("Zqbig 7.mp3"), "the failed save is made up for");
+    }
+    {   // Two players.
+        resetConfig();
+        const std::string b = g_dir + "/safe/B", c = g_dir + "/safe/C";
+        spit(b + "/b.mp3", "x");
+        spit(c + "/c.mp3", "x");
+        const std::string rootsFile = config + "/music-roots.txt";
+        auto first = std::make_unique<Run>(m, options);
+        Run second(m, options);
+        second.index->addRoot(b);
+        second.index->notePlayed(b + "/b.mp3", "Zq b");
+        second.wait();
+        check(second.lib()->size() == 5 && !fs::exists(rootsFile) && !onDisk("b.mp3"), "the second player works, and writes nothing", paths(*second.lib()));
+        first->index->addRoot(c);
+        first->index->notePlayed(c + "/c.mp3", "Zq c");
+        first->wait();
+        check(slurp(rootsFile).find(c + "\n") != std::string::npos, "the first one does");
+        first.reset();
+        check(until([&] { return slurp(rootsFile).find(b + "\n") != std::string::npos; }), "the first has ended: the second one's changes are saved");
+        second.wait();
+        const auto s = second.index->snapshot();
+        check(slurp(rootsFile).find(c + "\n") != std::string::npos && s->roots.size() == 3 && s->played.size() == 2 && second.lib()->size() == 6 && onDisk("b.mp3") && onDisk("c.mp3"),
+              "next to the first one's", slurp(rootsFile));
+    }
+}
+
 // ---- library folders, history, privacy of both -----------------------------------------------------------
 
 static void testRoots() {
@@ -680,22 +1146,24 @@ static void testRoots() {
     fs::create_directory_symlink(b, a + "/to b");
     fs::create_directory_symlink(a, b + "/to a");
     auto fake = [](MusicIndex::Options& o) {
-        o.readTags = [](const std::string&, AudioTags& t, const std::function<bool()>&, bool*) {
+        o.readTags = [](const std::string&, AudioTags& t, const std::function<bool()>&) {
             t.artist = "x";
-            return true;
+            return MusicRead::Ok;
         };
     };
     const std::string rootsFile = g_home + "/.config/pixelvr/music-roots.txt", historyFile = g_home + "/.config/pixelvr/music_history.tsv";
     {
         Run r(a, fake);
         check(r.lib()->size() == 3 && !fs::exists(rootsFile), "the default folder; no list is written for it", paths(*r.lib()));
-        r.index->addRoot(b);
-        r.index->addRoot(a + "/in");
-        r.index->addRoot(a + "/in/.own");
-        r.index->addRoot(b);
+        std::string there;
+        check(r.index->addRoot(b) == MusicRootCheck::Ok && r.index->addRoot(a + "/in/.own") == MusicRootCheck::Ok, "folders added");
+        check(r.index->addRoot(a + "/in", &there) == MusicRootCheck::AlreadyIncluded && there == a && r.index->addRoot(b + "/", &there) == MusicRootCheck::AlreadyIncluded && there == b,
+              "one inside another, or added twice: says so");
         check(r.index->addRoot("smb://u:p@h/s") == MusicRootCheck::HasLogin, "an address with a login is refused");
         r.wait();
-        check(r.lib()->size() == 4 && r.at(b + "/4.mp3") && r.index->snapshot()->roots.size() == 4, "folders inside or linked to each other: every file once", paths(*r.lib()));
+        check(r.index->rootCovering(a + "/in/x") == a && r.index->rootCovering(b) == b && r.index->rootCovering(a + "/in/.own/y") == a + "/in/.own" &&
+                  r.index->rootCovering(a + "/.hid").empty() && r.index->rootCovering(a + "x").empty(), "which library folder reads a folder");
+        check(r.lib()->size() == 4 && r.at(b + "/4.mp3") && r.index->snapshot()->roots.size() == 3, "folders inside or linked to each other: every file once", paths(*r.lib()));
         check(r.rescan() == 0 && r.lib()->size() == 4, "and their scans leave each other's files alone", paths(*r.lib()));
         const std::string text = slurp(rootsFile);
         check(text.find(a + "\n" + b + "\n") != std::string::npos && text.find("u:p") == std::string::npos, "the list is saved, no login in it", text);
@@ -703,6 +1171,12 @@ static void testRoots() {
         r.wait();
         check(r.lib()->size() == 3 && !r.at(a + "/in/.own/3.mp3"), "a folder removed that only its own scan reached", paths(*r.lib()));
         r.index->addRoot(a + "/in/.own");
+        r.index->removeRoot(a);
+        r.wait();
+        check(r.lib()->size() == 4 && r.at(b + "/to a/in/2.mp3"), "a folder removed: a link in another one leads to its files now", paths(*r.lib()));
+        check(r.index->addRoot(a + "/in") == MusicRootCheck::Ok && r.index->addRoot(a) == MusicRootCheck::Ok, "one around another may be added");
+        r.wait();
+        check(r.lib()->size() == 4 && r.index->snapshot()->roots.size() == 4 && r.index->snapshot()->roots[2].tracks == 0 && r.at(a + "/1.mp3"), "and reads it too", paths(*r.lib()));
         r.index->removeRoot(a);
         r.wait();
         // (Its top file is still met, through the link in b; "in" is a library folder of its own.)
@@ -730,21 +1204,58 @@ static void testRoots() {
         r.index->notePlayed(a + "/in/2.mp3");
         r.wait();
         check(r.lib() == lib && r.index->revision() > s->revision, "a played track does not rebuild the library");
+        // Started from an album or a playlist.
+        {
+            MusicSource al, list;
+            al.kind = MusicSource::Kind::Album;
+            al.album = lib->albums()[lib->albumOf(static_cast<uint32_t>(lib->find(a + "/in/2.mp3")))].id;
+            list.kind = MusicSource::Kind::Playlist;
+            list.playlist = a + "/lists/Evening.m3u8";
+            r.index->notePlayed(a + "/in/2.mp3", "2", "x", al);
+            r.index->notePlayed(b + "/4.mp3", "Four", "x", list);
+            r.index->notePlayed(a + "/in/2.mp3", "2", "x", list);
+            r.wait();
+            auto now = r.index->snapshot();
+            check(now->playedLists.size() == 2 && now->playedLists[0].source.title == "Evening" && now->playedLists[0].album == -1 &&
+                      now->playedLists[1].source.kind == MusicSource::Kind::Album && now->playedLists[1].source.title == "in" && now->playedLists[1].artist == "x" &&
+                      now->playedLists[1].album >= 0 && now->played[0].source.playlist == list.playlist, "albums and playlists that were started, latest first, once each");
+            for (int i = 0; i < 80; ++i) {
+                MusicSource more = list;
+                more.playlist = "/lists/" + std::to_string(i) + ".m3u";
+                r.index->notePlayed(b + "/4.mp3", "Four", "x", more);
+            }
+            r.wait();
+            check(r.index->snapshot()->playedLists.size() == MusicIndex::kMaxPlayedLists, "their number is bounded");
+            r.index->forget({"/lists"});
+            r.index->notePlayed(b + "/4.mp3", "Four", "x", list);
+            r.index->notePlayed(a + "/in/2.mp3", "2", "x", al);
+            r.wait();
+            now = r.index->snapshot();
+            check(now->playedLists.size() == 2 && slurp(historyFile).find("/lists/7") == std::string::npos, "deleted playlists leave it");
+        }
         for (int i = 0; i < 150; ++i) r.index->notePlayed("/many/" + std::to_string(i) + ".mp3");
         r.wait();
         check(r.index->snapshot()->played.size() == MusicIndex::kMaxPlayed && r.index->snapshot()->played[0].title == "149", "the history is bounded");
     }
     {
         Run r(a, fake);
-        check(r.index->snapshot()->played.size() == MusicIndex::kMaxPlayed && r.index->snapshot()->played[0].title == "149", "the history after a restart");
+        check(r.index->snapshot()->played.size() == MusicIndex::kMaxPlayed && r.index->snapshot()->played[0].title == "149" &&
+                  r.index->snapshot()->playedLists.size() == 2 && r.index->snapshot()->playedLists[0].album >= 0, "the history after a restart");
         r.index->forget({"/many", b});
         r.wait();
         check(r.index->snapshot()->played.empty() && r.index->snapshot()->roots.size() == 2 && slurp(historyFile).find("many") == std::string::npos,
               "forget(): history and library folders too");
+        check(r.index->snapshot()->playedLists.size() == 2, "the lists stay as long as something of them does");
+        fs::rename(a + "/in/2.mp3", a + "/2.away");
+        r.index->forget({a + "/in/2.mp3"});
+        r.wait();
+        check(r.index->snapshot()->playedLists.size() == 1 && slurp(historyFile).find("\t1\t") == std::string::npos, "an album without its last track does not", slurp(historyFile));
+        fs::rename(a + "/2.away", a + "/in/2.mp3");
+        r.rescan();
         r.index->notePlayed("/x/1.mp3");
         r.index->clearHistory();
         r.wait();
-        check(r.index->snapshot()->played.empty(), "clearHistory()");
+        check(r.index->snapshot()->played.empty() && r.index->snapshot()->playedLists.empty(), "clearHistory()");
         // A folder becomes private while its files are indexed.
         log::add_private_root(a + "/in/.own");
         r.index->purgePrivate();
@@ -769,7 +1280,7 @@ static void testBig() {
         }
     }
     auto fake = [](MusicIndex::Options& o) {
-        o.readTags = [](const std::string& p, AudioTags& t, const std::function<bool()>&, bool*) {
+        o.readTags = [](const std::string& p, AudioTags& t, const std::function<bool()>&) {
             const fs::path f(p);
             t.track = std::atoi(f.filename().c_str());
             t.artist = "Künstler " + f.parent_path().parent_path().filename().string();
@@ -777,7 +1288,7 @@ static void testBig() {
             t.title = "Song number " + std::to_string(t.track) + " with a longer title, " + t.album.substr(0, 8);
             t.year = 1990 + t.track;
             t.duration = 200;
-            return true;
+            return MusicRead::Ok;
         };
     };
     const std::string cacheFile = g_home + "/.cache/pixelvr/music_index.tsv";
@@ -855,7 +1366,7 @@ static void testBig() {
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        std::printf("usage: music_index_test <scratch dir> [text|albums|files|shares|roots|big ...]\n");
+        std::printf("usage: music_index_test <scratch dir> [text|albums|files|shares|trouble|links|mounts|safety|roots|big ...]\n");
         return 2;
     }
     std::error_code ec;
@@ -877,7 +1388,8 @@ int main(int argc, char** argv) {
 
     std::setvbuf(stdout, nullptr, _IOLBF, 0);
     const std::pair<const char*, void (*)()> groups[] = {{"text", testText}, {"albums", testAlbums}, {"files", testFiles},
-                                                         {"shares", testShares}, {"roots", testRoots}, {"big", testBig}};
+                                                         {"shares", testShares}, {"trouble", testShareTrouble}, {"links", testLinks},
+                                                         {"mounts", testMounts}, {"safety", testSafety}, {"roots", testRoots}, {"big", testBig}};
     int ran = 0;
     for (const auto& [name, test] : groups) {
         const bool wanted = argc == 2 || std::any_of(argv + 2, argv + argc, [n = std::string(name)](const char* a) { return n == a; });
@@ -886,7 +1398,7 @@ int main(int argc, char** argv) {
         test();
     }
     const std::string text = slurp(logFile);
-    if (argc == 2 || std::any_of(argv + 2, argv + argc, [](const char* a) { return std::string(a) != "text" && std::string(a) != "albums"; })) {
+    if (argc == 2 || std::any_of(argv + 2, argv + argc, [](const char* a) { return std::string(a) != "text" && std::string(a) != "albums" && std::string(a) != "mounts"; })) {
         check(text.find("Music index: scan ended") != std::string::npos, "the log has the counts");
     }
     bool clean = true;

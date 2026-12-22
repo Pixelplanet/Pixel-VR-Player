@@ -14,9 +14,11 @@
 
 #include <dirent.h>
 #include <fcntl.h>
+#include <sys/file.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/vfs.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -253,20 +255,31 @@ std::string_view stemPart(std::string_view path) {
     return dot == std::string_view::npos || dot == 0 ? name : name.substr(0, dot);
 }
 
-// "CD1", "Disc 02", "disk-3": the disc number of an album's sub-folder, 0 for any other name.
-int discFolder(std::string_view name) {
+// The disc number of a folder that holds one disc of an album, 0 for any other name: "CD1", "Disc 02",
+// "disk-3" (the album is the folder above), "Album (CD 1)", "Album - Disc 2" (its other discs lie next to
+// it). `album` gets the name in front of the disc, empty for the first kind.
+int discFolder(std::string_view name, std::string_view& album) {
+    album = {};
     std::string s;
     for (const char c : name) s += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    std::size_t i = 0;
-    for (const std::string_view word : {"cd", "disc", "disk"}) {
-        if (s.compare(0, word.size(), word) == 0) i = word.size();
+    std::size_t e = s.size();
+    if (e > 0 && (s[e - 1] == ')' || s[e - 1] == ']')) --e;
+    std::size_t i = e;
+    while (i > 0 && s[i - 1] >= '0' && s[i - 1] <= '9') --i;
+    if (i == e || e - i > 2) return 0;
+    const int n = std::atoi(s.substr(i, e - i).c_str());
+    while (i > 0 && std::strchr(" _-.#", s[i - 1]) != nullptr) --i;
+    std::size_t word = 0;
+    for (const std::string_view w : {"cd", "disc", "disk"}) {
+        if (i >= w.size() && s.compare(i - w.size(), w.size(), w) == 0) word = w.size();
     }
-    if (i == 0) return 0;
-    while (i < s.size() && std::strchr(" _-.#", s[i]) != nullptr) ++i;
-    const std::size_t digits = i;
-    int n = 0;
-    for (; i < s.size() && s[i] >= '0' && s[i] <= '9'; ++i) n = n * 10 + (s[i] - '0');
-    return i > digits && i - digits <= 2 && i == s.size() ? n : 0;
+    if (word == 0) return 0;
+    i -= word;
+    if (i == 0) return e == s.size() ? n : 0;
+    if (std::strchr(" _-.([,", s[i - 1]) == nullptr) return 0;  // (a word that only ends like that)
+    while (i > 0 && std::strchr(" _-.([,", s[i - 1]) != nullptr) --i;
+    album = name.substr(0, i);
+    return album.empty() ? 0 : n;
 }
 
 // The main artist of "A feat. B", "A ft. B", "A (featuring B)" and of a list "A; B".
@@ -410,6 +423,7 @@ std::shared_ptr<const MusicLibrary> MusicLibrary::build(std::vector<Item> items,
         std::string path;
         int disc = 0;
         std::string cover;  // the picture file
+        uint64_t stamp = 0;
     };
     std::vector<Info> info(n);
     std::vector<Folder> folders;           // by its own path
@@ -418,9 +432,11 @@ std::shared_ptr<const MusicLibrary> MusicLibrary::build(std::vector<Item> items,
     {
         std::unordered_map<std::string_view, uint32_t> folderIds;
         std::unordered_map<std::string, uint32_t> groupIds;
-        auto coverIn = [&](const std::string& dir) {
+        auto coverIn = [&](Folder& f, const std::string& dir) {
             const auto it = covers.find(dir);
-            return it == covers.end() ? std::string() : dir + "/" + it->second;
+            if (it == covers.end()) return;
+            f.cover = dir + "/" + it->second.name;
+            f.stamp = it->second.stamp;
         };
         for (std::size_t i = 0; i < n; ++i) {
             const MusicTrack& t = *all[i].track;
@@ -429,10 +445,12 @@ std::shared_ptr<const MusicLibrary> MusicLibrary::build(std::vector<Item> items,
             if (fresh) {
                 Folder f;
                 f.path = std::string(dir);
-                f.disc = discFolder(namePart(dir));
-                const std::string group = f.disc > 0 ? std::string(folderPart(dir)) : f.path;
-                f.cover = coverIn(f.path);
-                if (f.cover.empty() && f.disc > 0) f.cover = coverIn(group);
+                std::string_view name;
+                f.disc = discFolder(namePart(dir), name);
+                std::string group = f.disc > 0 ? std::string(folderPart(dir)) : f.path;
+                if (!name.empty()) group += "/" + std::string(name);  // ("Album (CD 1)": its discs share "Album")
+                coverIn(f, f.path);
+                if (f.cover.empty() && f.disc > 0) coverIn(f, group);
                 folders.push_back(std::move(f));
                 const auto g = groupIds.emplace(group, static_cast<uint32_t>(groups.size()));
                 if (g.second) groups.push_back(group);
@@ -502,8 +520,9 @@ std::shared_ptr<const MusicLibrary> MusicLibrary::build(std::vector<Item> items,
         }
         albumTracks[it->second].push_back(static_cast<uint32_t>(i));
     }
-    // The same album twice (a FLAC and an MP3 folder): the same disc, number and title in two folders. One
-    // album per folder then, instead of every track twice.
+    // Two folders that both have a track 1 of the same disc: the same album twice (FLAC and MP3), or two
+    // albums of one name (a band's two self-titled ones). One album per folder then, never both mixed.
+    // (Tracks without a number: only when the title is the same too.)
     for (std::size_t a = 0, count = albumTracks.size(); a < count; ++a) {
         std::map<uint32_t, std::vector<uint32_t>> byGroup;
         for (const uint32_t i : albumTracks[a]) byGroup[groupOf(i)].push_back(i);
@@ -512,7 +531,8 @@ std::shared_ptr<const MusicLibrary> MusicLibrary::build(std::vector<Item> items,
         bool twice = false;
         for (const uint32_t i : albumTracks[a]) {
             const MusicTrack& t = *all[i].track;
-            const auto [it, fresh] = seen.emplace(std::make_tuple(info[i].disc, t.track, musicFold(t.title)), groupOf(i));
+            const auto [it, fresh] = seen.emplace(
+                std::make_tuple(info[i].disc, t.track, t.track > 0 ? std::string() : musicFold(t.title)), groupOf(i));
             twice = twice || (!fresh && it->second != groupOf(i));
         }
         if (!twice) continue;
@@ -590,21 +610,34 @@ std::shared_ptr<const MusicLibrary> MusicLibrary::build(std::vector<Item> items,
         });
 
         std::string shared;  // a picture in a folder with other albums too: only when nothing else is there
+        uint64_t sharedStamp = 0;
         for (const uint32_t i : tracks) {
             const Folder& f = folders[info[i].folder];
             if (f.cover.empty()) continue;
             if (albumsIn[info[i].folder].size() == 1) {
                 al.cover = f.cover;
+                al.coverStamp = f.stamp;
                 break;
             }
-            if (shared.empty()) shared = f.cover;
+            if (shared.empty()) {
+                shared = f.cover;
+                sharedStamp = f.stamp;
+            }
         }
         for (std::size_t k = 0; al.cover.empty() && k < tracks.size(); ++k) {
             if (!all[tracks[k]].track->embeddedCover) continue;
             al.cover = all[tracks[k]].track->path;
+            al.coverStamp = all[tracks[k]].stamp;
             al.coverIsTrack = true;
         }
-        if (al.cover.empty()) al.cover = shared;
+        if (al.cover.empty()) {
+            al.cover = shared;
+            al.coverStamp = sharedStamp;
+        }
+        for (const uint32_t i : tracks) {
+            const auto at = std::lower_bound(al.roots.begin(), al.roots.end(), all[i].root);
+            if (at == al.roots.end() || *at != all[i].root) al.roots.insert(at, all[i].root);
+        }
         al.tracks = std::move(tracks);
     }
 
@@ -622,14 +655,25 @@ std::shared_ptr<const MusicLibrary> MusicLibrary::build(std::vector<Item> items,
             if (albums[x].year != albums[y].year) return albums[x].year < albums[y].year;
             return albums[x].tracks.front() < albums[y].tracks.front();
         });
-        std::vector<std::string> keys(albums.size());
+        std::vector<std::string> keys(albums.size()), byArtist(albums.size());
         lib->albums_.reserve(albums.size());
         for (std::size_t k = 0; k < order.size(); ++k) {
             lib->albums_.push_back(std::move(albums[order[k]]));
             keys[k] = std::move(albumArtistKey[order[k]]);
+            byArtist[k] = std::move(artistKeys[order[k]]);
         }
         albumArtistKey = std::move(keys);
+        auto last = [&](uint32_t a) { return lib->albums_[a].artist.empty() ? 2 : lib->albums_[a].compilation ? 1 : 0; };
+        lib->albumsByArtist_ = sortedOrder(lib->albums_.size(), [&](uint32_t x, uint32_t y) {
+            if (last(x) != last(y)) return last(x) < last(y);
+            if (const int c = byArtist[x].compare(byArtist[y]); c != 0) return c < 0;
+            const int a = lib->albums_[x].year, b = lib->albums_[y].year;
+            if (a != b) return (a > 0 ? a : INT_MAX) < (b > 0 ? b : INT_MAX);
+            return x < y;  // (by title)
+        });
     }
+    lib->disc_.resize(n);
+    for (std::size_t i = 0; i < n; ++i) lib->disc_[i] = info[i].disc;
     lib->albumOf_.assign(n, 0);
     for (std::size_t a = 0; a < lib->albums_.size(); ++a) {
         for (const uint32_t i : lib->albums_[a].tracks) lib->albumOf_[i] = static_cast<uint32_t>(a);
@@ -678,8 +722,7 @@ std::shared_ptr<const MusicLibrary> MusicLibrary::build(std::vector<Item> items,
             out.albums = kv->second.albums;
             out.tracks = kv->second.tracks;
             std::stable_sort(out.albums.begin(), out.albums.end(), [&](uint32_t x, uint32_t y) {
-                const int a = lib->albums_[x].year, b = lib->albums_[y].year;
-                return (a > 0 ? a : INT_MAX) < (b > 0 ? b : INT_MAX);
+                return lib->albums_[x].year > lib->albums_[y].year;  // (unknown is 0)
             });
             lib->artists_.push_back(std::move(out));
         }
@@ -721,11 +764,35 @@ bool inside(std::string_view path, std::string_view dir) {
            (path.size() == dir.size() || path[dir.size()] == '/');
 }
 
-// Vault files and folders (this vault, one on another card, vault shares), web addresses.
-bool privatePath(const std::string& path) {
-    if (VaultManager::isPrivatePath(path) || mediaPathPrivate(path)) return true;
-    return path.find("/.pixelvr_vault") != std::string::npos || path.find(".pvrv") != std::string::npos;
-}
+// What must never get into the index: vault files and folders (this vault, one on another card, vault
+// shares), other private folders, web addresses. The rules of VaultManager::isPrivatePath() and
+// mediaPathPrivate() with a copy of the places, taken once for many paths: both take locks the frame
+// thread needs too.
+class PrivatePlaces {
+public:
+    // True when they are not the same as before.
+    bool refresh() {
+        const uint64_t shares = SmbCredentialsManager::vaultSharesRevision();
+        std::vector<std::string> dirs = log::private_roots();
+        if (std::string vault = VaultManager::instance().vaultDir(); !vault.empty()) dirs.push_back(std::move(vault));
+        if (inShare_ && shares == shares_ && dirs == dirs_) return false;
+        shares_ = shares;
+        dirs_ = std::move(dirs);
+        inShare_ = SmbCredentialsManager::vaultShareTest();
+        return true;
+    }
+    bool contains(const std::string& path) const {
+        if (path.empty() || hasPrefix(path, "http://") || hasPrefix(path, "https://")) return true;
+        if (path.find("/.pixelvr_vault") != std::string::npos || path.find(".pvrv") != std::string::npos) return true;
+        if (std::any_of(dirs_.begin(), dirs_.end(), [&](const std::string& d) { return inside(path, d); })) return true;
+        return path[0] != '/' && inShare_ && inShare_(path);
+    }
+
+private:
+    std::vector<std::string> dirs_;
+    std::function<bool(const std::string&)> inShare_;
+    uint64_t shares_ = 0;
+};
 
 // A login or a token in an address (never stored).
 bool hasLogin(const std::string& uri) {
@@ -737,7 +804,8 @@ bool hasLogin(const std::string& uri) {
 // Folders servers and systems keep for themselves; hidden ones are skipped as everywhere in the player.
 bool skippedFolder(std::string_view name) {
     return name.empty() || name[0] == '.' || name == "@eaDir" || name == "#recycle" || name == "$RECYCLE.BIN" ||
-           name == "System Volume Information" || name == "lost+found";
+           name == "System Volume Information" || name == "lost+found" ||
+           name == "dosdevices";  // (Wine's drive letters: links to "/" and to every other drive)
 }
 
 // `path` is the library folder `root` or something its scan gets to (no skipped folder on the way).
@@ -842,6 +910,12 @@ std::vector<std::string> readLine(const std::string& line) {
     return out;
 }
 
+std::string hex(uint64_t v) {
+    char buf[20];
+    std::snprintf(buf, sizeof buf, "%llx", static_cast<unsigned long long>(v));
+    return buf;
+}
+
 int64_t toInt(const std::string& s) { return std::strtoll(s.c_str(), nullptr, 10); }
 
 // Calls `use` for every line after the header; false when the file is missing, not ours or of another version.
@@ -899,71 +973,224 @@ MusicRootCheck checkMusicRoot(const std::string& path, std::string* normalized) 
         if (folder == std::string::npos && !hasPrefix(p, "dav")) return MusicRootCheck::Invalid;
         if ((p + "/").find("/../") != std::string::npos) return MusicRootCheck::Invalid;
     }
-    if (privatePath(p)) return MusicRootCheck::Private;
+    PrivatePlaces places;
+    places.refresh();
+    if (places.contains(p)) return MusicRootCheck::Private;
     if (normalized) *normalized = p;
     return MusicRootCheck::Ok;
 }
 
-// ---- index: shared state and worker ---------------------------------------------------------------------
+// ---- index: shared state and the share thread -------------------------------------------------------------
 
 struct MusicIndex::Shared {
     struct Command {
         enum class Kind { Rescan, Cancel, AddRoot, RemoveRoot, Played, ClearHistory, Forget, Purge } kind;
         std::string path, title, artist;
         std::vector<std::string> paths;
+        MusicSource source;
     };
     Options options;
 
-    std::mutex mutex;  // commands, quit, idle, exited
+    std::mutex mutex;  // commands, roots, and the flags up to `sharesRunning`
     std::condition_variable cv;
     std::deque<Command> commands;
-    std::atomic<bool> interrupt{false};  // a command or the end waits: a share request in progress stops
+    std::vector<std::string> roots;  // the library folders, for addRoot() and rootCovering()
+    bool rootsKnown = false;
     bool started = false, quit = false, idle = false, exited = false;
+    bool urgent = false;         // a change that has to reach the disk is on its way
+    bool answered = false;       // a share request is done
+    bool sharesRunning = false;  // the share thread is there
+    std::atomic<bool> interrupt{false};  // a command or the end waits
+    std::atomic<bool> quitting{false};
+    std::atomic<bool> abandoned{false};  // the player did not wait any longer: nothing global may be touched
 
     // (The worker runs at a low priority: it takes a lock the frame thread also takes only when there is
     // something to hand over, never once per file, so it is hardly ever preempted while holding one.)
-    mutable std::mutex viewMutex;  // snapshot; only ever held to copy or swap it
+    mutable std::mutex viewMutex;  // snapshot, rootProgress; only ever held to copy or swap them
     std::shared_ptr<const MusicSnapshot> snapshot;
+    std::shared_ptr<const std::vector<MusicRootProgress>> rootProgress;
     std::atomic<uint64_t> revision{0};
     std::atomic<bool> scanning{false}, waiting{false};  // MusicScanProgress
     std::atomic<int> folders{0}, found{0}, toRead{0}, read{0}, unreadable{0};
 
+    void enqueue(Command c) {  // (mutex is held)
+        urgent = urgent || (c.kind != Command::Kind::Rescan && c.kind != Command::Kind::Cancel);
+        commands.push_back(std::move(c));
+        idle = false;
+        interrupt.store(true);
+    }
     void send(Command c) {
         {
             std::lock_guard<std::mutex> lk(mutex);
-            commands.push_back(std::move(c));
-            idle = false;
-            interrupt.store(true);
+            enqueue(std::move(c));
         }
         cv.notify_all();
     }
+
+    // Share requests: everything that may wait for a server happens on a thread of its own. The worker
+    // asks, goes on, and takes the answer when it is there; one nobody wants any more is only told to stop.
+    struct Reply {
+        std::atomic<bool> stop{false};
+        std::atomic<bool> done{false};  // (the rest belongs to the share thread until then)
+        bool ok = false;
+        bool yielded = false;  // stopped (playback needs the network): says nothing about the share
+        std::vector<RemoteEntry> rows;
+        AudioTags tags;
+    };
+    struct Request {
+        enum class Kind { List, Read, Close, DropIdle } kind;
+        std::string uri;
+        std::shared_ptr<RemoteFolderLister> lister;  // (made and used and closed there)
+        std::shared_ptr<Reply> reply;
+    };
+    std::mutex sharesMutex;
+    std::condition_variable sharesCv;
+    std::deque<Request> requests;
+    bool sharesQuit = false;
+
+    void ask(const std::shared_ptr<Shared>& self, Request r);
+    void run(Request& r);
+    void runShares();
 };
+
+void MusicIndex::Shared::ask(const std::shared_ptr<Shared>& self, Request r) {
+    {
+        std::lock_guard<std::mutex> lk(mutex);
+        if (!sharesRunning) {
+            if (quit) return;
+            sharesRunning = true;
+            std::thread([self] {
+                ::setpriority(PRIO_PROCESS, static_cast<id_t>(::syscall(SYS_gettid)), 10);
+                self->runShares();
+            }).detach();
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lk(sharesMutex);
+        requests.push_back(std::move(r));
+    }
+    sharesCv.notify_all();
+}
+
+void MusicIndex::Shared::runShares() {
+    for (;;) {
+        Request r;
+        {
+            std::unique_lock<std::mutex> lk(sharesMutex);
+            sharesCv.wait(lk, [&] { return sharesQuit || !requests.empty(); });
+            if (requests.empty() || sharesQuit) break;
+            r = std::move(requests.front());
+            requests.pop_front();
+        }
+        run(r);
+        if (r.reply) {
+            r.reply->done.store(true);
+            std::lock_guard<std::mutex> lk(mutex);
+            answered = true;
+        }
+        cv.notify_all();
+    }
+    {
+        std::deque<Request> rest;
+        std::lock_guard<std::mutex> lk(sharesMutex);
+        rest.swap(requests);
+    }
+    std::lock_guard<std::mutex> lk(mutex);
+    sharesRunning = false;
+    cv.notify_all();
+}
+
+void MusicIndex::Shared::run(Request& r) {
+    if (r.kind == Request::Kind::Close) {
+        r.lister.reset();
+        return;
+    }
+    if (r.kind == Request::Kind::DropIdle) {
+        if (!quitting) remoteDropIdleConns();
+        return;
+    }
+    Reply& reply = *r.reply;
+    bool stopped = false;
+    const std::function<bool()> cancelled = [&] {
+        const bool now = reply.stop || quitting || (options.mustWait ? options.mustWait(r.uri) : musicRemoteProbeShouldWait(r.uri));
+        stopped = stopped || now;
+        return now;
+    };
+    if (!cancelled()) {
+        if (r.kind == Request::Kind::List) {
+            std::string err;
+            reply.ok = options.listShare ? options.listShare(r.uri, reply.rows, err, cancelled)
+                                         : r.lister->list(r.uri, reply.rows, err, cancelled);
+        } else if (options.readTags) {
+            const MusicRead got = options.readTags(r.uri, reply.tags, cancelled);
+            reply.ok = got == MusicRead::Ok;
+            stopped = stopped || got == MusicRead::Interrupted;
+        } else {
+            bool interrupted = false;
+            reply.ok = probeRemoteAudioTags(r.uri, reply.tags, cancelled, &interrupted);
+            stopped = stopped || interrupted;
+        }
+    }
+    reply.yielded = !reply.ok && stopped;
+}
+
+// ---- worker -----------------------------------------------------------------------------------------------
 
 class MusicIndex::Worker {
 public:
     explicit Worker(std::shared_ptr<Shared> shared) : s_(std::move(shared)), opt_(s_->options) {}
+    ~Worker() {
+        if (lock_ >= 0) ::close(lock_);
+    }
     void run();
 
 private:
     using Clock = std::chrono::steady_clock;
     using Command = Shared::Command;
+    using Ask = Shared::Request::Kind;
+    using Counter = int MusicScanCounts::*;
 
     struct Entry {
         std::shared_ptr<const MusicTrack> track;  // null: could not be read (kept, so it is not opened again)
         int64_t size = 0, mtime = 0;              // local mtime in ns, a share's as it says
-        int tries = 0;                            // failed reads of a share file
+        int tries = 0;                            // scans that found nothing to play in it
         uint32_t seen = 0;                        // the last walk that met it
     };
     struct Cover {
         std::string name;
+        uint64_t stamp = 0;  // of its size and date
+        uint32_t seen = 0;
+    };
+    // A folder (or file) below a library folder that really lies elsewhere: a link, or another drive
+    // mounted there. By the path the library uses.
+    struct Link {
+        std::string real, mount;  // where it leads; the mount point that holds it
+        uint32_t seen = 0;
+    };
+    // A share folder that is suddenly empty (a disk that is not mounted on the server?): believed late.
+    struct Suspect {
+        int scans = 0;
+        int64_t since = 0;
         uint32_t seen = 0;
     };
     struct Root {
         std::string path;
+        std::string real;   // local: resolved, once it has been there
         std::string mount;  // local: the mount point it was on (a drive that is not there now)
         bool scanned = false;  // read completely once: files that turn up later are "added" now
         bool effective = true;  // has a scan of its own (else it is read with the folder around it)
         MusicRootState state = MusicRootState::Pending;
+        int64_t lastChecked = 0, savedChecked = 0;
+        MusicScanCounts counts;  // of the last scan
+    };
+    struct Played {
+        MusicPlayed item;
+        std::string real;  // the resolved path, when it is another one
+    };
+    struct PlayedList {
+        MusicPlayedList item;
+        std::string real;              // of the playlist file
+        std::string track, trackReal;  // the track it was started with (what an album is privacy-checked by)
     };
     // The listings above a share folder: a link back to one of them shows the same listing again.
     struct Above {
@@ -974,53 +1201,132 @@ private:
         std::string path;
         int depth = 0;
         std::shared_ptr<const Above> above;
+        uint64_t dev = 0;  // local: the device of the folder it is in
+        bool link = false;
     };
     struct Todo {
         std::string path;
         int64_t size = 0, mtime = 0;
     };
-    // The scan of one library folder, in small steps (one folder listed or one file read each).
+    // The scan of one library folder, in small steps (one folder listed or one file read each). A step on
+    // a share runs up to its first question that has no answer yet, and again from its start when the
+    // answer is there, so it changes nothing before it has them all.
     struct Job {
+        explicit Job(std::shared_ptr<Shared> s) : shared(std::move(s)) {}
+        ~Job() {
+            forgetAnswers();
+            if (lister) shared->ask(shared, {Ask::Close, {}, std::move(lister), nullptr});
+        }
+        std::shared_ptr<Shared> shared;
         std::string root;
         bool remote = false, started = false, again = false;
+        bool waiting = false;   // for playback that uses the network
         bool draining = false;  // reading what the walk has collected so far
         bool walked = false;
         bool partial = false;   // not everything was listed: nothing is removed at the end
         uint32_t gen = 0;
-        int folders = 0;
+        MusicScanCounts counts;
         std::vector<Dir> dirs, links;        // still to list; links after everything that is really there
         std::vector<std::string> fileLinks;
         std::set<std::pair<uint64_t, uint64_t>> dirsSeen, filesSeen;  // device, inode
         std::vector<std::string> otherRoots;                          // the other library folders, resolved
         std::set<std::pair<uint64_t, uint64_t>> otherRootIds;
-        std::vector<std::string> unlisted;                            // folders that could not be listed
+        std::vector<std::string> unlisted;                            // what could not be listed: kept
         std::unordered_map<std::string, std::set<std::string>> expected;  // share: what the index has where
         std::deque<Todo> todo;
-        std::unique_ptr<RemoteFolderLister> lister;
-        Clock::time_point retryAfter{}, checked{};
+        std::shared_ptr<RemoteFolderLister> lister;
+        Clock::time_point retryAfter{}, checked{}, loginChecked{};
+
+        struct Question {
+            Ask kind;
+            std::string uri;
+            std::shared_ptr<Shared::Reply> reply;
+        };
+        std::string subject;  // what the questions are about
+        std::vector<Question> asked;
+        std::size_t next = 0;
+
+        bool pending() const { return !asked.empty() && !asked.back().reply->done; }
+        void forgetAnswers() {
+            for (const Question& q : asked) q.reply->stop = true;
+            asked.clear();
+            next = 0;
+            subject.clear();
+        }
+        void about(const std::string& what) {  // the start of a step
+            if (subject != what) forgetAnswers();
+            subject = what;
+            next = 0;
+        }
+        // The answer to the step's next question; null: not there yet, leave the step.
+        Shared::Reply* ask(Ask kind, const std::string& uri) {
+            if (next < asked.size() && (asked[next].kind != kind || asked[next].uri != uri)) {
+                const std::string keep = subject;
+                forgetAnswers();
+                subject = keep;
+            }
+            if (next < asked.size()) {
+                Shared::Reply* r = asked[next].reply.get();
+                if (!r->done) return nullptr;
+                ++next;
+                return r;
+            }
+            if (!lister && !shared->options.listShare) lister = std::make_shared<RemoteFolderLister>();
+            asked.push_back({kind, uri, std::make_shared<Shared::Reply>()});
+            shared->ask(shared, {kind, uri, lister, asked.back().reply});
+            return nullptr;
+        }
     };
     static constexpr int kMaxDepth = 32;
     static constexpr int kMaxFolders = 50000;      // per library folder
     static constexpr std::size_t kShareBatch = 200;  // share files read before the walk goes on
-    static constexpr int kShareTries = 3;
+    static constexpr int kTries = 3;                 // scans that open a file with nothing to play in it
+    static constexpr int kEmptyScans = 3;            // a share folder is believed to be empty after so many
+    static constexpr int64_t kEmptySeconds = 3600;   // scans and so much time
+    static constexpr int64_t kCheckedSeconds = 3600;  // the time of the last check on disk is at most this old
     static constexpr auto kYield = std::chrono::milliseconds(300);
 
     std::shared_ptr<Shared> s_;
     const Options& opt_;
     std::string rootsFile_, cacheFile_, historyFile_;
+    PrivatePlaces places_;
+    bool placesChanged_ = true;
+    Clock::time_point placesRead_{};
     std::vector<Root> roots_;
     std::unordered_map<std::string, Entry> entries_;
     std::unordered_map<std::string, Cover> covers_;
-    std::vector<MusicPlayed> played_;
+    std::unordered_map<std::string, Link> links_;
+    std::unordered_map<std::string, Suspect> suspects_;
+    std::vector<std::string> offline_;  // the links whose drive is not there, sorted
+    std::vector<Played> played_;
+    std::vector<PlayedList> lists_;
     std::vector<std::unique_ptr<Job>> jobs_;
-    MusicScanProgress progress_;
+    MusicScanCounts counts_;
     std::shared_ptr<const MusicLibrary> library_ = std::make_shared<MusicLibrary>();
     std::vector<std::shared_ptr<const MusicSnapshot>> retired_;  // freed here, never on the caller's thread
-    bool libraryDirty_ = true, viewDirty_ = true, cacheDirty_ = false, usedSftp_ = false;
+    bool libraryDirty_ = true, viewDirty_ = true;
+    bool publishNow_ = false;    // something was forgotten: it leaves the views at once
+    bool rootsChanged_ = false;  // Shared::roots is behind
+    bool usedSftp_ = false;
+    std::shared_ptr<const std::vector<MusicRootProgress>> shownProgress_;
+    std::size_t shownJobs_ = 0;
+    Clock::time_point shownAt_{};
     Clock::time_point published_{}, saved_ = Clock::now();
     Clock::duration buildTime_{};
     uint32_t gen_ = 0;
     int skippedOverLimit_ = 0;
+
+    // One file on disk: what it still lacks. `hide`: it holds something that must not be there any more.
+    struct Pending {
+        bool dirty = false, hide = false;
+    };
+    Pending rootsSave_, cacheSave_, historySave_;
+    Clock::time_point saveRetry_{};
+    Clock::duration saveTime_{};
+    int lock_ = -1;        // the lock file: held by the player that writes
+    bool writer_ = false;
+    Clock::time_point lockTried_{};
+    std::vector<Command> replay_;  // changes made while another player held the lock
 
     int64_t now() const {
         if (opt_.now) return opt_.now();
@@ -1029,39 +1335,62 @@ private:
     bool mustWait(const std::string& uri) const {
         return opt_.mustWait ? opt_.mustWait(uri) : musicRemoteProbeShouldWait(uri);
     }
-    std::function<bool()> shareCancel(const std::string& uri) const {
-        return [this, uri] { return s_->interrupt.load() || mustWait(uri); };
+    std::string mountOf(const std::string& real, const sdcard_detail::Mounts& mounts) const {
+        return opt_.mountOf ? opt_.mountOf(real) : mountPointIn(mounts, real);
+    }
+    void changed() { libraryDirty_ = cacheSave_.dirty = true; }
+    void count(Job& job, Counter c, int n = 1) {
+        counts_.*c += n;
+        job.counts.*c += n;
     }
 
     // roots
     const Root* owner(const std::string& path) const;
     void updateRoots();
     void loadRoots();
-    void saveRoots() const;
+    std::string rootsText() const;
 
     // files
     void loadCache();
-    void saveCache();
+    std::string cacheText();
     void loadHistory();
-    void saveHistory() const;
+    std::string historyText() const;
+    void load();
+    bool save(const std::string& file, const std::string& text, Pending& state);
+    void saveAll(bool final);
+    bool takeLock();
+    void takeOver();
 
     // commands
     void handle(Command& c);
-    void dropPath(const std::string& p);
-    void purge();
+    void notePlayed(const Command& c);
+    std::string realOf(const std::string& path) const;
+    using Hit = std::function<bool(const std::string& path, const std::string& real)>;
+    void drop(const Hit& hit);
+    void dropLists(const Hit& hit);
+    void readPlaces();
+    void purge(bool resolveAgain = false);
 
     // scan
-    void startScan();
+    void startScan(const std::string& only = {});
+    void scanLinksInto(const std::string& real, const std::string& except);
     void step(Job& job);
-    bool rootPresent(Job& job, Root& root);
+    bool begin(Job& job, Root& root);
+    bool rootPresent(Root& root);
+    void checkLinks();
+    bool offline(const std::string& path) const;
+    void noteLink(Job& job, const std::string& path, const std::string& real);
     void listLocal(Job& job, const Dir& dir, bool isRoot);
     void takeFileLinks(Job& job);
-    void listShare(Job& job, Dir dir);
-    bool shareListing(Job& job, const std::string& uri, std::vector<RemoteEntry>& out);
+    void later(Job& job);
+    bool keepForNow(Job& job, const std::string& path);
+    void listShare(Job& job);
     void shareGone(Job& job);
     void found(Job& job, const std::string& path, int64_t size, int64_t mtime);
-    void setCover(Job& job, const std::string& dir, const std::string& name);
-    void readOne(Job& job);
+    void setCover(Job& job, const std::string& dir, const std::string& name, uint64_t stamp);
+    void readLocal(Job& job);
+    void readShare(Job& job);
+    void noAudio(Job& job, const Todo& t);
     void store(const Todo& t, const AudioTags& tags, const Root& root);
     void endWalk(Job& job);
     void finish(Job& job, MusicRootState state);
@@ -1070,6 +1399,8 @@ private:
     void publish();
     void setProgress();
 };
+
+// ---- worker: library folders and files --------------------------------------------------------------------
 
 // The library folder whose scan finds `path`: the innermost one with a scan of its own. Null: in none.
 const MusicIndex::Worker::Root* MusicIndex::Worker::owner(const std::string& path) const {
@@ -1088,6 +1419,7 @@ void MusicIndex::Worker::updateRoots() {
             return &outer != &r && reachedFrom(r.path, outer.path);
         });
     }
+    rootsChanged_ = true;
 }
 
 void MusicIndex::Worker::loadRoots() {
@@ -1111,14 +1443,16 @@ void MusicIndex::Worker::loadRoots() {
     updateRoots();
 }
 
-void MusicIndex::Worker::saveRoots() const {
+std::string MusicIndex::Worker::rootsText() const {
     std::string out = "# Music library folders, one per line (written by the player)\n";
     for (const Root& r : roots_) out += r.path + "\n";
-    if (!writeFile(rootsFile_, out)) PIXELVR_LOG_WARN("Music index: the list of library folders could not be saved");
+    return out;
 }
 
-// R <folder> <mount point> <scanned once>
-// C <folder> <cover file name>
+// R <folder> <mount point> <scanned once> <last checked>
+// C <folder> <cover file name> <stamp>
+// L <path> <where it really is> <mount point>
+// E <share folder> <scans it was empty in> <since>
 // T <path> <size> <mtime> <added> <tries> <track> <disc> <year> <ms> <flags> <title> <artist> <album artist> <album>
 //   flags: 1 embedded cover, 2 compilation, 4 not readable
 void MusicIndex::Worker::loadCache() {
@@ -1129,14 +1463,25 @@ void MusicIndex::Worker::loadCache() {
             ++damaged;
             return;
         }
-        if (f[0] == "R" && f.size() == 4) {
+        if (f[0] == "R" && f.size() == 5) {
             for (Root& r : roots_) {
                 if (r.path != f[1]) continue;
                 r.mount = f[2];
                 r.scanned = f[3] == "1";
+                r.lastChecked = r.savedChecked = toInt(f[4]);
             }
-        } else if (f[0] == "C" && f.size() == 3) {
-            if (owner(f[1]) != nullptr) covers_[f[1]].name = f[2];
+        } else if (f[0] == "C" && f.size() == 4) {
+            if (owner(f[1]) == nullptr) return;
+            covers_[f[1]].name = f[2];
+            covers_[f[1]].stamp = std::strtoull(f[3].c_str(), nullptr, 16);
+        } else if (f[0] == "L" && f.size() == 4) {
+            if (owner(f[1]) == nullptr) return;
+            links_[f[1]].real = f[2];
+            links_[f[1]].mount = f[3];
+        } else if (f[0] == "E" && f.size() == 4) {
+            if (owner(f[1]) == nullptr) return;
+            suspects_[f[1]].scans = static_cast<int>(toInt(f[2]));
+            suspects_[f[1]].since = toInt(f[3]);
         } else if (f[0] == "T" && f.size() == 15) {
             if (!isAudioFile(f[1]) || owner(f[1]) == nullptr || entries_.size() >= opt_.maxTracks) return;
             Entry e;
@@ -1164,20 +1509,24 @@ void MusicIndex::Worker::loadCache() {
         }
     });
     if (damaged > 0) {
-        cacheDirty_ = true;
+        cacheSave_.dirty = true;
         PIXELVR_LOG_WARN("Music index: %d damaged lines left out of the cache", damaged);
     }
     PIXELVR_LOG_INFO("Music index: %d files known from the last session%s", static_cast<int>(entries_.size()),
                      ours ? "" : " (no usable cache)");
 }
 
-void MusicIndex::Worker::saveCache() {
-    purge();
+std::string MusicIndex::Worker::cacheText() {
     std::string out = std::string(kCacheHeader) + "\n";
     out.reserve(entries_.size() * 256 + 1024);
     LineWriter w;
-    for (const Root& r : roots_) w.field("R").field(r.path).field(r.mount).field(int64_t{r.scanned}).end(out);
-    for (const auto& [dir, cover] : covers_) w.field("C").field(dir).field(cover.name).end(out);
+    for (Root& r : roots_) {
+        w.field("R").field(r.path).field(r.mount).field(int64_t{r.scanned}).field(r.lastChecked).end(out);
+        r.savedChecked = r.lastChecked;
+    }
+    for (const auto& [dir, cover] : covers_) w.field("C").field(dir).field(cover.name).field(hex(cover.stamp)).end(out);
+    for (const auto& [path, link] : links_) w.field("L").field(path).field(link.real).field(link.mount).end(out);
+    for (const auto& [path, s] : suspects_) w.field("E").field(path).field(int64_t{s.scans}).field(s.since).end(out);
     static const MusicTrack kNone;
     for (const auto& [path, e] : entries_) {
         const MusicTrack& t = e.track ? *e.track : kNone;
@@ -1187,167 +1536,438 @@ void MusicIndex::Worker::saveCache() {
         w.field(static_cast<int64_t>(t.duration * 1000.0 + 0.5)).field(flags);
         w.field(t.title).field(t.artist).field(t.albumArtist).field(t.album).end(out);
     }
-    if (!writeFile(cacheFile_, out)) PIXELVR_LOG_WARN("Music index: the cache could not be saved");
-    cacheDirty_ = false;
-    saved_ = Clock::now();
+    return out;
 }
 
+// P <time> <path> <real path> <title> <artist> <source kind> <album id> <playlist> <source title>
+// S <time> <kind> <album id> <playlist> <its real path> <title> <artist> <first track> <its real path>
 void MusicIndex::Worker::loadHistory() {
+    auto source = [](const std::string& kind, const std::string& album, const std::string& playlist, const std::string& title) {
+        MusicSource s;
+        s.kind = kind == "1" ? MusicSource::Kind::Album : kind == "2" ? MusicSource::Kind::Playlist : MusicSource::Kind::None;
+        s.album = std::strtoull(album.c_str(), nullptr, 16);
+        s.playlist = playlist;
+        s.title = title;
+        return s;
+    };
     readLines(historyFile_, kHistoryHeader, [&](const std::string& line) {
         const std::vector<std::string> f = readLine(line);
-        if (f.size() != 4 || played_.size() >= kMaxPlayed || privatePath(f[1]) || hasLogin(f[1])) return;
-        MusicPlayed p;
-        p.playedAt = toInt(f[0]);
-        p.path = f[1];
-        p.title = f[2];
-        p.artist = f[3];
-        played_.push_back(std::move(p));
+        if (f.size() != 10) return;
+        if (f[0] == "P" && played_.size() < kMaxPlayed && !hasLogin(f[2])) {
+            Played p;
+            p.item.playedAt = toInt(f[1]);
+            p.item.path = f[2];
+            p.real = f[3];
+            p.item.title = f[4];
+            p.item.artist = f[5];
+            p.item.source = source(f[6], f[7], f[8], f[9]);
+            played_.push_back(std::move(p));
+        } else if (f[0] == "S" && lists_.size() < kMaxPlayedLists && !hasLogin(f[4])) {
+            PlayedList p;
+            p.item.playedAt = toInt(f[1]);
+            p.item.source = source(f[2], f[3], f[4], f[6]);
+            p.real = f[5];
+            p.item.artist = f[7];
+            p.track = f[8];
+            p.trackReal = f[9];
+            if (p.item.source.kind != MusicSource::Kind::None) lists_.push_back(std::move(p));
+        }
     });
 }
 
-void MusicIndex::Worker::saveHistory() const {
+std::string MusicIndex::Worker::historyText() const {
     std::string out = std::string(kHistoryHeader) + "\n";
     LineWriter w;
-    for (const MusicPlayed& p : played_) w.field(p.playedAt).field(p.path).field(p.title).field(p.artist).end(out);
-    if (!writeFile(historyFile_, out)) PIXELVR_LOG_WARN("Music index: the history could not be saved");
+    for (const Played& p : played_) {
+        const MusicSource& s = p.item.source;
+        w.field("P").field(p.item.playedAt).field(p.item.path).field(p.real).field(p.item.title).field(p.item.artist);
+        w.field(int64_t(s.kind)).field(hex(s.album)).field(s.playlist).field(s.title).end(out);
+    }
+    for (const PlayedList& p : lists_) {
+        const MusicSource& s = p.item.source;
+        w.field("S").field(p.item.playedAt).field(int64_t(s.kind)).field(hex(s.album)).field(s.playlist).field(p.real);
+        w.field(s.title).field(p.item.artist).field(p.track).field(p.trackReal).end(out);
+    }
+    return out;
 }
 
-// ---- commands -------------------------------------------------------------------------------------------
+void MusicIndex::Worker::load() {
+    loadRoots();
+    loadCache();
+    loadHistory();
+    placesChanged_ = true;  // (all of it is checked before it is shown)
+}
 
-void MusicIndex::Worker::dropPath(const std::string& p) {
-    if (std::erase_if(entries_, [&](const auto& kv) { return inside(kv.first, p); }) > 0) libraryDirty_ = cacheDirty_ = true;
-    if (std::erase_if(covers_, [&](const auto& kv) { return inside(kv.first, p) || kv.first + "/" + kv.second.name == p; }) > 0) {
-        libraryDirty_ = cacheDirty_ = true;
+// False: not on disk, `state` says what is missing (tried again later). When the old file holds
+// something private, it does not stay either: better a library that is read again.
+bool MusicIndex::Worker::save(const std::string& file, const std::string& text, Pending& state) {
+    bool ok = writeFile(file, text);
+    if (!ok && state.hide) {
+        ::unlink(file.c_str());
+        ok = writeFile(file, text);  // (a full disk has room now)
+        state.hide = false;
     }
+    if (ok) {
+        state = {};
+        return true;
+    }
+    if (saveRetry_ <= Clock::now()) PIXELVR_LOG_WARN("Music index: a file could not be saved, trying again later");
+    saveRetry_ = Clock::now() + std::chrono::seconds(30);
+    return false;
+}
+
+// `final`: the player ends.
+void MusicIndex::Worker::saveAll(bool final) {
+    if (!writer_) return;
+    const auto start = Clock::now();
+    const bool wait = !final && start < saveRetry_;
+    auto due = [&](const Pending& p) { return p.dirty && (!wait || p.hide); };
+    auto cacheDue = [&] {
+        if (!due(cacheSave_)) return false;
+        if (cacheSave_.hide) return true;
+        if (!final) return jobs_.empty() || start - saved_ > std::chrono::seconds(30);
+        // At the end only what is done before the player stops waiting: half a file helps nobody, and the
+        // last checkpoint is there.
+        const Clock::duration guess = entries_.size() * std::chrono::microseconds(20);
+        return (saveTime_ > Clock::duration::zero() ? saveTime_ : guess) < std::chrono::milliseconds(400);
+    };
+    if (!due(rootsSave_) && !due(historySave_) && !cacheDue()) return;
+    purge();
+    if (due(rootsSave_)) save(rootsFile_, rootsText(), rootsSave_);
+    if (due(historySave_)) save(historyFile_, historyText(), historySave_);
+    if (!cacheDue()) return;
+    const auto from = Clock::now();
+    if (save(cacheFile_, cacheText(), cacheSave_)) saveTime_ = Clock::now() - from;
+    saved_ = Clock::now();
+}
+
+// The player that holds the lock writes the files; it goes with its process, however that ends.
+bool MusicIndex::Worker::takeLock() {
+    lockTried_ = Clock::now();
+    std::error_code ec;
+    fs::create_directories(opt_.configDir, ec);
+    if (lock_ < 0) lock_ = ::open((opt_.configDir + "/music_library.lock").c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+    // (No lock file, or a file system without locks: as if this were the only player.)
+    writer_ = lock_ < 0 || ::flock(lock_, LOCK_EX | LOCK_NB) == 0 || errno != EWOULDBLOCK;
+    if (!writer_) return false;
+    // Half-written files of a player that was killed, with names in them. (Nobody else writes now.)
+    for (const std::string& file : {rootsFile_, historyFile_, cacheFile_}) {
+        const fs::path p(file);
+        const std::string start = "." + p.filename().string() + ".";
+        for (auto it = fs::directory_iterator(p.parent_path(), ec); !ec && it != fs::directory_iterator(); it.increment(ec)) {
+            const std::string name = it->path().filename().string();
+            if (hasPrefix(name, start.c_str()) && name.ends_with(".pvtmp")) ::unlink(it->path().c_str());
+        }
+        ec.clear();
+    }
+    return true;
+}
+
+// The other player has ended: its files are the current ones, with this player's own changes made again.
+void MusicIndex::Worker::takeOver() {
+    {
+        std::lock_guard<std::mutex> lk(s_->mutex);
+        s_->idle = false;
+    }
+    jobs_.clear();
+    roots_.clear();
+    entries_.clear();
+    covers_.clear();
+    links_.clear();
+    suspects_.clear();
+    played_.clear();
+    lists_.clear();
+    rootsSave_ = cacheSave_ = historySave_ = {};
+    load();
+    std::vector<Command> own = std::exchange(replay_, {});
+    for (Command& c : own) handle(c);
+    libraryDirty_ = viewDirty_ = true;
+    startScan();
+}
+
+// ---- worker: commands ---------------------------------------------------------------------------------------
+
+namespace {
+// Where `path` really lies. The file itself may be gone (moved away), so what exists above it is resolved.
+std::string resolved(const std::string& path) {
+    if (path.empty() || path[0] != '/') return path;
+    char real[PATH_MAX];
+    for (std::string_view dir = folderPart(path);; dir = folderPart(dir)) {
+        const std::string there = dir.empty() ? "/" : std::string(dir);
+        if (::realpath(there.c_str(), real) != nullptr) {
+            const std::string rest = path.substr(dir.size());
+            return std::string(real) == "/" ? rest : real + rest;
+        }
+        if (dir.empty()) return path;
+    }
+}
+}  // namespace
+
+// The real place of a path of the index: the link nearest to it says.
+std::string MusicIndex::Worker::realOf(const std::string& path) const {
+    if (links_.empty() || path.empty() || path[0] != '/') return path;
+    for (std::string_view p = path; !p.empty(); p = folderPart(p)) {
+        const auto it = links_.find(std::string(p));
+        if (it != links_.end()) return it->second.real + path.substr(p.size());
+    }
+    return path;
+}
+
+// Everything `hit` says yes to leaves the index, the history and the running scans, now and on disk.
+void MusicIndex::Worker::drop(const Hit& hit) {
+    auto gone = [&](const std::string& path) { return hit(path, realOf(path)); };
+    std::size_t n = std::erase_if(entries_, [&](const auto& kv) { return gone(kv.first); });
+    n += std::erase_if(covers_, [&](const auto& kv) { return gone(kv.first) || gone(kv.first + "/" + kv.second.name); });
+    n += std::erase_if(suspects_, [&](const auto& kv) { return gone(kv.first); });
+    const std::size_t jobs = jobs_.size();
+    std::erase_if(jobs_, [&](const auto& j) { return gone(j->root); });
+    if (jobs != jobs_.size()) publishNow_ = true;
     for (auto& job : jobs_) {
-        progress_.toRead -= static_cast<int>(std::erase_if(job->todo, [&](const Todo& t) { return inside(t.path, p); }));
-        std::erase_if(job->dirs, [&](const Dir& d) { return inside(d.path, p); });
-        std::erase_if(job->links, [&](const Dir& d) { return inside(d.path, p); });
-        std::erase_if(job->fileLinks, [&](const std::string& f) { return inside(f, p); });
+        job->forgetAnswers();  // (a listing from before may still name it)
+        const int todo = static_cast<int>(std::erase_if(job->todo, [&](const Todo& t) { return gone(t.path); }));
+        count(*job, &MusicScanCounts::toRead, -todo);
+        std::erase_if(job->dirs, [&](const Dir& d) { return gone(d.path); });
+        std::erase_if(job->links, [&](const Dir& d) { return gone(d.path); });
+        std::erase_if(job->fileLinks, [&](const std::string& f) { return gone(f); });
     }
+    if (std::erase_if(roots_, [&](const Root& r) { return gone(r.path); }) > 0) {
+        updateRoots();
+        rootsSave_ = {true, true};
+        ++n;
+    }
+    n += std::erase_if(links_, [&](const auto& kv) { return hit(kv.first, kv.second.real); });  // (last: realOf needs them)
+    if (n > 0) {
+        changed();
+        cacheSave_.hide = publishNow_ = true;
+    }
+    if (std::erase_if(played_, [&](const Played& p) { return hit(p.item.path, p.real.empty() ? p.item.path : p.real); }) > 0) {
+        historySave_ = {true, true};
+        viewDirty_ = publishNow_ = true;
+    }
+    dropLists(hit);
+}
+
+// The albums and playlists of the history. An album goes when the track it was started with does and none
+// of its others is left.
+void MusicIndex::Worker::dropLists(const Hit& hit) {
+    auto at = [&](const std::string& path, const std::string& real) { return !path.empty() && hit(path, real.empty() ? path : real); };
+    std::vector<MusicSource> gone;
+    std::erase_if(lists_, [&](PlayedList& p) {
+        const bool playlist = p.item.source.kind == MusicSource::Kind::Playlist;
+        if (playlist ? !at(p.item.source.playlist, p.real) : !at(p.track, p.trackReal)) return false;
+        const int album = playlist ? -1 : library_->albumById(p.item.source.album);
+        if (album >= 0) {
+            for (const uint32_t i : library_->albums()[static_cast<std::size_t>(album)].tracks) {
+                const std::string& other = library_->track(i).path;
+                if (!entries_.contains(other)) continue;
+                p.track = other;
+                p.trackReal = realOf(other);
+                historySave_ = {true, true};
+                return false;
+            }
+        }
+        gone.push_back(p.item.source);
+        return true;
+    });
+    for (Played& p : played_) {
+        MusicSource& s = p.item.source;
+        if (std::any_of(gone.begin(), gone.end(), [&](const MusicSource& g) {
+                return g.kind == s.kind && g.album == s.album && g.playlist == s.playlist;
+            }) || (s.kind == MusicSource::Kind::Playlist && at(s.playlist, {}))) {
+            s = {};
+            historySave_ = {true, true};
+        }
+    }
+    if (!gone.empty()) {
+        historySave_ = {true, true};
+        viewDirty_ = publishNow_ = true;
+    }
+}
+
+void MusicIndex::Worker::readPlaces() {
+    placesRead_ = Clock::now();
+    if (!s_->abandoned && places_.refresh()) placesChanged_ = true;
 }
 
 // Whatever is private by now (a share became a vault share, the vault moved) leaves everything. Asked
-// before every publish and save, so nothing private can get out even when nobody said so.
-void MusicIndex::Worker::purge() {
-    const auto before = entries_.size() + covers_.size();
-    std::erase_if(entries_, [](const auto& kv) { return privatePath(kv.first); });
-    std::erase_if(covers_, [](const auto& kv) { return privatePath(kv.first); });
-    if (entries_.size() + covers_.size() != before) libraryDirty_ = cacheDirty_ = true;
-    if (std::erase_if(played_, [](const MusicPlayed& p) { return privatePath(p.path); }) > 0) {
-        saveHistory();
-        viewDirty_ = true;
+// before every publish and save, so nothing private can get out even when nobody said so; what comes in
+// between is checked as it comes, so all of it is looked at again only when the private places changed.
+void MusicIndex::Worker::purge(bool resolveAgain) {
+    readPlaces();
+    if (resolveAgain) {
+        for (Played& p : played_) p.real = resolved(p.item.path);
+        for (PlayedList& p : lists_) {
+            p.real = resolved(p.item.source.playlist);
+            p.trackReal = resolved(p.track);
+        }
+    } else if (!placesChanged_) {
+        return;
     }
-    if (std::any_of(roots_.begin(), roots_.end(), [](const Root& r) { return privatePath(r.path); })) {
-        std::erase_if(jobs_, [](const auto& j) { return privatePath(j->root); });
-        std::erase_if(roots_, [](const Root& r) { return privatePath(r.path); });
-        updateRoots();
-        saveRoots();
-        libraryDirty_ = cacheDirty_ = true;
+    placesChanged_ = false;
+    drop([&](const std::string& path, const std::string& real) { return places_.contains(path) || (real != path && places_.contains(real)); });
+}
+
+void MusicIndex::Worker::notePlayed(const Command& c) {
+    auto usable = [&](const std::string& path) {
+        return !path.empty() && !places_.contains(path) && !hasLogin(path) && (path[0] == '/' || isRemotePath(path));
+    };
+    // (What a link leads to counts as much as its name.)
+    auto realPath = [](const std::string& path) {
+        char real[PATH_MAX];
+        return path[0] == '/' && ::realpath(path.c_str(), real) != nullptr ? std::string(real) : resolved(path);
+    };
+    readPlaces();
+    if (!usable(c.path)) return;
+    Played p;
+    p.real = realPath(c.path);
+    if (places_.contains(p.real)) return;
+    p.item.path = c.path;
+    p.item.title = cleanText(c.title);
+    if (p.item.title.empty()) p.item.title = cleanText(stemPart(c.path));
+    p.item.artist = cleanText(c.artist);
+    p.item.playedAt = now();
+
+    PlayedList list;
+    MusicSource& source = list.item.source;
+    if (c.source.kind == MusicSource::Kind::Album) {
+        const int album = library_->albumById(c.source.album);
+        source.title = cleanText(c.source.title);
+        if (album >= 0) {
+            const MusicAlbum& a = library_->albums()[static_cast<std::size_t>(album)];
+            if (source.title.empty()) source.title = a.title;
+            list.item.artist = a.artist;
+        }
+        source.kind = album >= 0 || !source.title.empty() ? MusicSource::Kind::Album : MusicSource::Kind::None;
+        source.album = c.source.album;
+    } else if (c.source.kind == MusicSource::Kind::Playlist && usable(c.source.playlist)) {
+        list.real = realPath(c.source.playlist);
+        if (!places_.contains(list.real)) {
+            source.kind = MusicSource::Kind::Playlist;
+            source.playlist = c.source.playlist;
+            source.title = cleanText(c.source.title);
+            if (source.title.empty()) source.title = cleanText(stemPart(source.playlist));
+        }
     }
+    p.item.source = source;
+    if (source.kind != MusicSource::Kind::None) {
+        list.item.playedAt = p.item.playedAt;
+        list.track = p.item.path;
+        list.trackReal = p.real;
+        std::erase_if(lists_, [&](const PlayedList& x) {
+            const MusicSource& s = x.item.source;
+            return s.kind == source.kind && s.album == source.album && s.playlist == source.playlist;
+        });
+        lists_.insert(lists_.begin(), std::move(list));
+        if (lists_.size() > kMaxPlayedLists) lists_.resize(kMaxPlayedLists);
+    }
+    std::erase_if(played_, [&](const Played& x) { return x.item.path == c.path; });
+    played_.insert(played_.begin(), std::move(p));
+    if (played_.size() > kMaxPlayed) played_.resize(kMaxPlayed);
+    historySave_.dirty = viewDirty_ = true;
 }
 
 void MusicIndex::Worker::handle(Command& c) {
+    if (!writer_ && c.kind != Command::Kind::Rescan && c.kind != Command::Kind::Cancel) {
+        replay_.push_back(c);
+        if (replay_.size() > 1000) {  // (the oldest tracks played; everything else counts)
+            const auto old = std::find_if(replay_.begin(), replay_.end(), [](const Command& x) { return x.kind == Command::Kind::Played; });
+            if (old != replay_.end()) replay_.erase(old);
+        }
+    }
     switch (c.kind) {
         case Command::Kind::Rescan:
-            startScan();
+            if (c.path.empty()) startScan();
+            else if (const Root* r = owner(c.path)) startScan(std::string(r->path));
             break;
         case Command::Kind::Cancel:
             jobs_.clear();
             break;
         case Command::Kind::AddRoot: {
-            if (std::any_of(roots_.begin(), roots_.end(), [&](const Root& r) { return r.path == c.path; })) break;
+            rootsChanged_ = true;
+            if (std::any_of(roots_.begin(), roots_.end(), [&](const Root& r) { return reachedFrom(c.path, r.path); })) break;
             Root r;
             r.path = c.path;
             roots_.push_back(std::move(r));
             updateRoots();
-            saveRoots();
-            libraryDirty_ = cacheDirty_ = true;
-            startScan();
+            rootsSave_.dirty = true;
+            changed();
+            startScan(c.path);
+            scanLinksInto(resolved(c.path), c.path);  // (what they had through a link is found here now)
             break;
         }
         case Command::Kind::RemoveRoot: {
+            rootsChanged_ = true;
             if (std::erase_if(roots_, [&](const Root& r) { return r.path == c.path; }) == 0) break;
             updateRoots();
-            saveRoots();
+            rootsSave_.dirty = true;
             std::erase_if(jobs_, [&](const auto& j) { return j->root == c.path; });
-            std::erase_if(entries_, [&](const auto& kv) { return owner(kv.first) == nullptr; });
-            std::erase_if(covers_, [&](const auto& kv) { return owner(kv.first) == nullptr; });
-            libraryDirty_ = cacheDirty_ = true;
+            auto nobodys = [&](const auto& kv) { return owner(kv.first) == nullptr; };
+            std::erase_if(entries_, nobodys);
+            std::erase_if(covers_, nobodys);
+            std::erase_if(links_, nobodys);
+            std::erase_if(suspects_, nobodys);
+            changed();
+            cacheSave_.hide = publishNow_ = true;
             // (A library folder that was read with the removed one is on its own now.)
-            if (std::any_of(roots_.begin(), roots_.end(), [&](const Root& r) { return inside(r.path, c.path); })) startScan();
+            std::vector<std::string> own;
+            for (const Root& r : roots_) if (r.effective && inside(r.path, c.path)) own.push_back(r.path);
+            for (const std::string& r : own) startScan(r);
+            scanLinksInto(resolved(c.path), c.path);
             break;
         }
-        case Command::Kind::Played: {
-            if (c.path.empty() || privatePath(c.path) || hasLogin(c.path) || (c.path[0] != '/' && !isRemotePath(c.path))) break;
-            MusicPlayed p;
-            p.path = c.path;
-            p.title = cleanText(c.title);
-            if (p.title.empty()) p.title = cleanText(stemPart(c.path));
-            p.artist = cleanText(c.artist);
-            p.playedAt = now();
-            std::erase_if(played_, [&](const MusicPlayed& x) { return x.path == c.path; });
-            played_.insert(played_.begin(), std::move(p));
-            if (played_.size() > kMaxPlayed) played_.resize(kMaxPlayed);
-            saveHistory();
-            viewDirty_ = true;
+        case Command::Kind::Played:
+            notePlayed(c);
             break;
-        }
         case Command::Kind::ClearHistory:
             played_.clear();
-            saveHistory();
-            viewDirty_ = true;
+            lists_.clear();
+            historySave_ = {true, true};
+            viewDirty_ = publishNow_ = true;
             break;
-        case Command::Kind::Forget: {
-            bool history = false, roots = false;
+        case Command::Kind::Forget:
             for (std::string p : c.paths) {
                 while (p.size() > 1 && p.back() == '/') p.pop_back();
-                if (p.empty()) continue;
-                dropPath(p);
-                history = std::erase_if(played_, [&](const MusicPlayed& x) { return inside(x.path, p); }) > 0 || history;
-                std::erase_if(jobs_, [&](const auto& j) { return inside(j->root, p); });
-                roots = std::erase_if(roots_, [&](const Root& r) { return inside(r.path, p); }) > 0 || roots;
+                if (p.empty() || p == "/") continue;
+                const std::string there = resolved(p);
+                drop([&](const std::string& path, const std::string& real) {
+                    return inside(path, p) || (real[0] == '/' && (inside(real, there) || inside(real, p)));
+                });
             }
-            if (history) saveHistory();
-            if (roots) updateRoots();
-            if (roots) saveRoots();
-            if (roots) libraryDirty_ = cacheDirty_ = true;
-            viewDirty_ = viewDirty_ || history;
-            if (cacheDirty_) saveCache();  // (now, not at the next checkpoint)
+            // (A scan may have dropped it before: whatever is not on disk yet goes there now.)
+            if (cacheSave_.dirty) cacheSave_.hide = true;
             break;
-        }
         case Command::Kind::Purge:
-            purge();
-            if (cacheDirty_) saveCache();
+            purge(true);
             break;
     }
 }
 
-// ---- scan -----------------------------------------------------------------------------------------------
+// ---- worker: scan -------------------------------------------------------------------------------------------
 
 MusicIndex::Worker::Root* MusicIndex::Worker::rootOf(const Job& job) {
     for (Root& r : roots_) if (r.path == job.root) return &r;
     return nullptr;
 }
 
-void MusicIndex::Worker::startScan() {
+// Every library folder, or `only` one of them.
+void MusicIndex::Worker::startScan(const std::string& only) {
     if (jobs_.empty()) {
-        progress_ = {};
+        counts_ = {};
         skippedOverLimit_ = 0;
     }
     std::erase_if(jobs_, [&](const auto& j) {  // (its folder is read with another one now)
-        for (std::size_t i = 0; i < roots_.size(); ++i) if (roots_[i].path == j->root) return !roots_[i].effective;
-        return true;
+        const Root* r = rootOf(*j);
+        return r == nullptr || !r->effective;
     });
-    for (std::size_t i = 0; i < roots_.size(); ++i) {
-        if (!roots_[i].effective) continue;
-        const auto running = std::find_if(jobs_.begin(), jobs_.end(), [&](const auto& j) { return j->root == roots_[i].path; });
+    for (const Root& r : roots_) {
+        if (!r.effective || (!only.empty() && r.path != only)) continue;
+        const auto running = std::find_if(jobs_.begin(), jobs_.end(), [&](const auto& j) { return j->root == r.path; });
         if (running != jobs_.end()) {
             (*running)->again = (*running)->started;  // (once more when it is done; one not begun sees everything)
             continue;
         }
-        auto job = std::make_unique<Job>();
-        job->root = roots_[i].path;
+        auto job = std::make_unique<Job>(s_);
+        job->root = r.path;
         job->remote = isRemotePath(job->root);
         job->gen = ++gen_;
         job->dirs.push_back({job->root, 0, nullptr});
@@ -1355,19 +1975,35 @@ void MusicIndex::Worker::startScan() {
     }
 }
 
+// The library folders with a link to `real`, to something in it or to a folder around it.
+void MusicIndex::Worker::scanLinksInto(const std::string& real, const std::string& except) {
+    if (real.empty() || real[0] != '/') return;
+    std::set<std::string> roots;
+    for (const auto& [path, link] : links_) {
+        if (!inside(link.real, real) && !inside(real, link.real)) continue;
+        if (const Root* r = owner(path); r != nullptr && r->path != except) roots.insert(r->path);
+    }
+    for (const std::string& r : roots) startScan(r);
+}
+
 void MusicIndex::Worker::finish(Job& job, MusicRootState state) {
     if (Root* r = rootOf(job)) {
         if (r->state != state) viewDirty_ = true;
         r->state = state;
-        if (state == MusicRootState::Ready && !r->scanned && !job.partial) {
-            r->scanned = true;
-            cacheDirty_ = true;
+        r->counts = job.counts;
+        if (state == MusicRootState::Ready) {
+            r->lastChecked = now();
+            if (r->lastChecked - r->savedChecked > kCheckedSeconds) cacheSave_.dirty = true;
+            if (!r->scanned && !job.partial) {
+                r->scanned = true;
+                cacheSave_.dirty = true;
+            }
         }
     }
-    progress_.toRead -= static_cast<int>(job.todo.size());
-    const bool again = job.again;
+    counts_.toRead -= static_cast<int>(job.todo.size());
+    const std::string again = job.again ? job.root : std::string();
     std::erase_if(jobs_, [&](const auto& j) { return j.get() == &job; });
-    if (again) startScan();
+    if (!again.empty()) startScan(again);
 }
 
 // One step. (The job may be gone afterwards: finish() ends it.)
@@ -1375,77 +2011,151 @@ void MusicIndex::Worker::step(Job& job) {
     Root* root = rootOf(job);
     if (root == nullptr) return finish(job, MusicRootState::Pending);
     if (job.remote) {
-        if (SmbCredentialsManager::instance().loginBlocked(job.root)) return finish(job, MusicRootState::NeedsLogin);
-        if (mustWait(job.root)) {
+        job.waiting = mustWait(job.root);
+        if (job.waiting) {
             job.retryAfter = Clock::now() + kYield;
             return;
         }
+        if (Clock::now() - job.loginChecked > std::chrono::seconds(1)) {
+            if (SmbCredentialsManager::instance().loginBlocked(job.root)) return finish(job, MusicRootState::NeedsLogin);
+            job.loginChecked = Clock::now();
+        }
         if (hasPrefix(job.root, "sftp://")) usedSftp_ = true;
     }
-    if (!job.started) {
-        job.started = true;
-        if (job.remote) {
-            // What the index has in each folder: a listing that lacks some of it is asked for twice.
-            for (const auto& [path, e] : entries_) {
-                if (owner(path) != root) continue;
-                for (std::string_view p = path; p.size() > job.root.size(); p = folderPart(p)) {
-                    if (!job.expected[std::string(folderPart(p))].insert(std::string(namePart(p))).second) break;
-                }
-            }
-        } else {
-            if (!rootPresent(job, *root)) return finish(job, MusicRootState::Unavailable);
-            for (std::size_t i = 0; i < roots_.size(); ++i) {
-                if (roots_[i].path == job.root || roots_[i].path[0] != '/' || !roots_[i].effective) continue;
-                char real[PATH_MAX];
-                struct stat st {};
-                if (::realpath(roots_[i].path.c_str(), real) == nullptr || ::stat(real, &st) != 0) continue;
-                job.otherRoots.emplace_back(real);
-                job.otherRootIds.emplace(st.st_dev, st.st_ino);
-            }
-        }
-    }
+    if (!job.started && !begin(job, *root)) return finish(job, MusicRootState::Unavailable);
     const bool more = !job.dirs.empty() || !job.links.empty() || !job.fileLinks.empty();
     if (job.todo.empty()) job.draining = false;
     else if (!more || (job.remote && job.todo.size() >= kShareBatch)) job.draining = true;
-    if (job.draining) return readOne(job);
+    if (job.draining) return job.remote ? readShare(job) : readLocal(job);
     if (!job.dirs.empty() || !job.links.empty()) {
-        std::vector<Dir>& from = job.dirs.empty() ? job.links : job.dirs;
-        Dir dir = std::move(from.back());
-        from.pop_back();
-        if (job.folders >= kMaxFolders) {
+        if (job.counts.folders >= kMaxFolders) {
             job.partial = true;
+            job.dirs.clear();
+            job.links.clear();
             return;
         }
-        ++job.folders;
-        ++progress_.folders;
-        if (job.remote) return listShare(job, std::move(dir));
+        if (job.remote) return listShare(job);
+        std::vector<Dir>& from = job.dirs.empty() ? job.links : job.dirs;
+        const Dir dir = std::move(from.back());
+        from.pop_back();
+        count(job, &MusicScanCounts::folders);
         return listLocal(job, dir, dir.path == job.root);
     }
     if (!job.fileLinks.empty()) return takeFileLinks(job);
-    if (!job.walked) {
-        endWalk(job);
-        return;
-    }
+    if (!job.walked) return endWalk(job);
     finish(job, MusicRootState::Ready);
 }
 
-// The folder is there, on the drive it was on before (an SD card or a network mount that is not mounted
-// leaves an empty folder: that is not "all files deleted").
-bool MusicIndex::Worker::rootPresent(Job& job, Root& root) {
-    char real[PATH_MAX];
-    struct stat st {};
-    if (::stat(job.root.c_str(), &st) != 0 || !S_ISDIR(st.st_mode) || ::realpath(job.root.c_str(), real) == nullptr) return false;
-    if (privatePath(real)) return false;
-    const std::string mount = mountPointOf(real, true);
-    if (removableMissing(real, true)) return false;
-    if (!root.mount.empty() && mount != root.mount && mount.size() < root.mount.size() && inside(root.mount, mount)) return false;
-    if (root.mount != mount) cacheDirty_ = true;
-    root.mount = mount;
+// False: the folder is not there.
+bool MusicIndex::Worker::begin(Job& job, Root& root) {
+    job.started = true;
+    if (job.remote) {
+        // What the index has in each folder: a listing that lacks some of it is asked for twice.
+        for (const auto& [path, e] : entries_) {
+            if (owner(path) != &root) continue;
+            for (std::string_view p = path; p.size() > job.root.size(); p = folderPart(p)) {
+                if (!job.expected[std::string(folderPart(p))].insert(std::string(namePart(p))).second) break;
+            }
+        }
+        return true;
+    }
+    if (!rootPresent(root)) return false;
+    if (root.real != root.path) noteLink(job, root.path, root.real);
+    else links_.erase(root.path);
+    checkLinks();
+    for (const Root& r : roots_) {
+        if (&r == &root || r.path[0] != '/' || !r.effective) continue;
+        char real[PATH_MAX];
+        struct stat st {};
+        if (::realpath(r.path.c_str(), real) == nullptr || ::stat(real, &st) != 0) continue;
+        job.otherRoots.emplace_back(real);
+        job.otherRootIds.emplace(st.st_dev, st.st_ino);
+    }
     return true;
 }
 
+namespace {
+// It was on a drive of its own at `mount`, and that is not mounted now (which leaves nothing, or an
+// empty folder: not "all files deleted").
+bool driveGone(const std::string& mount, const std::string& now) {
+    return !mount.empty() && now != mount && now.size() < mount.size() && inside(mount, now);
+}
+
+// /proc, /sys and their like, wherever they are mounted.
+bool systemFolder(int fd) {
+    struct statfs fs {};
+    if (::fstatfs(fd, &fs) != 0) return false;
+    switch (static_cast<uint32_t>(fs.f_type)) {
+        case 0x9fa0: case 0x62656572: case 0x1cd1: case 0x27e0eb: case 0x63677270: case 0x64626720: case 0x74726163:
+        case 0x73636673: case 0xcafe4a11: case 0x6165676c: case 0xde5e81e4: case 0x62656570: case 0x19800202: case 0x958458f6:
+        case 0xf97cff8c: case 0x42494e4d: case 0x65735543:
+            return true;  // proc sys devpts cgroup(2) debugfs tracefs securityfs bpf pstore efivars configfs
+        default:          // mqueue hugetlbfs selinux binfmt_misc fusectl
+            return false;
+    }
+}
+
+uint64_t fileStamp(int64_t size, int64_t mtime) {
+    const uint64_t h = fnv64(std::to_string(size) + " " + std::to_string(mtime));
+    return h != 0 ? h : 1;
+}
+int64_t mtimeNs(const struct stat& st) { return st.st_mtim.tv_sec * int64_t{1000000000} + st.st_mtim.tv_nsec; }
+}  // namespace
+
+// The folder is there, on the drive it was on before.
+bool MusicIndex::Worker::rootPresent(Root& root) {
+    char real[PATH_MAX];
+    struct stat st {};
+    if (::stat(root.path.c_str(), &st) != 0 || !S_ISDIR(st.st_mode) || ::realpath(root.path.c_str(), real) == nullptr) return false;
+    if (places_.contains(real)) return false;
+    const std::string mount = mountOf(real, sdcard_detail::mounts(true));
+    if (hasPrefix(real, "/run/media/") && !hasPrefix(mount, "/run/media/")) return false;
+    if (driveGone(root.mount, mount)) return false;
+    if (root.mount != mount) cacheSave_.dirty = true;
+    root.mount = mount;
+    root.real = real;
+    return true;
+}
+
+// Which links lead to a drive that is not there now: `offline_`.
+void MusicIndex::Worker::checkLinks() {
+    std::vector<std::string> gone;
+    if (!links_.empty()) {
+        const sdcard_detail::Mounts mounts = sdcard_detail::mounts(true);
+        for (const auto& [path, link] : links_) {
+            if (!driveGone(link.mount, mountOf(link.real, mounts))) continue;
+            // (Not when the link was removed, or leads somewhere else now.)
+            char real[PATH_MAX];
+            struct stat st {};
+            if (::realpath(path.c_str(), real) != nullptr ? link.real != real
+                                                          : link.real != path && ::lstat(path.c_str(), &st) != 0 && errno == ENOENT &&
+                                                                ::stat(std::string(folderPart(path)).c_str(), &st) == 0) {
+                continue;
+            }
+            gone.push_back(path);
+        }
+        std::sort(gone.begin(), gone.end());
+    }
+    if (gone == offline_) return;
+    offline_ = std::move(gone);
+    viewDirty_ = true;
+}
+
+bool MusicIndex::Worker::offline(const std::string& path) const {
+    return std::any_of(offline_.begin(), offline_.end(), [&](const std::string& o) { return inside(path, o); });
+}
+
+void MusicIndex::Worker::noteLink(Job& job, const std::string& path, const std::string& real) {
+    const std::string mount = mountOf(real, sdcard_detail::mounts());
+    Link& l = links_[path];
+    if (l.real != real || l.mount != mount) cacheSave_.dirty = true;
+    l.real = real;
+    l.mount = mount;
+    l.seen = job.gen;
+}
+
 void MusicIndex::Worker::listLocal(Job& job, const Dir& dir, bool isRoot) {
-    if (privatePath(dir.path)) return;
+    if (places_.contains(dir.path) || offline(dir.path)) return;
     DIR* d = ::opendir(dir.path.c_str());
     if (d == nullptr) {
         if (isRoot) return finish(job, MusicRootState::Unavailable);
@@ -1453,12 +2163,22 @@ void MusicIndex::Worker::listLocal(Job& job, const Dir& dir, bool isRoot) {
         return;
     }
     struct stat st {};
+    uint64_t dev = 0;
     if (::fstat(::dirfd(d), &st) == 0) {
+        dev = st.st_dev;
         const std::pair<uint64_t, uint64_t> id(st.st_dev, st.st_ino);
         // Here already (a link back into the folder), or another library folder, met through a link.
         if (!job.dirsSeen.insert(id).second || (!isRoot && job.otherRootIds.contains(id))) {
             ::closedir(d);
             return;
+        }
+        if (!isRoot && (dir.link || dev != dir.dev)) {
+            if (systemFolder(::dirfd(d))) {
+                ::closedir(d);
+                return;
+            }
+            char real[PATH_MAX];  // (another drive is mounted here)
+            if (!dir.link && ::realpath(dir.path.c_str(), real) != nullptr) noteLink(job, dir.path, real);
         }
     }
     struct File {
@@ -1488,20 +2208,31 @@ void MusicIndex::Worker::listLocal(Job& job, const Dir& dir, bool isRoot) {
             if (::fstatat(::dirfd(d), e->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) continue;
             type = S_ISDIR(st.st_mode) ? DT_DIR : S_ISREG(st.st_mode) ? DT_REG : S_ISLNK(st.st_mode) ? DT_LNK : DT_FIFO;
         }
-        if (type == DT_LNK && ::fstatat(::dirfd(d), e->d_name, &st, 0) == 0) {
-            if (S_ISDIR(st.st_mode)) dirLinks.push_back(name);
-            else if (S_ISREG(st.st_mode) && audio) fileLinks.push_back(name);
+        bool linkedCover = false;
+        if (type == DT_LNK) {
+            if (::fstatat(::dirfd(d), e->d_name, &st, 0) == 0) {
+                if (S_ISDIR(st.st_mode)) dirLinks.push_back(name);
+                else if (S_ISREG(st.st_mode) && audio) fileLinks.push_back(name);
+                linkedCover = S_ISREG(st.st_mode) && rank >= 0;
+            } else if (errno != ENOENT && errno != ENOTDIR && errno != ELOOP) {
+                job.unlisted.push_back(dir.path + "/" + name);  // (a drive that fails; one that is not there: endWalk)
+            }
         } else if (type == DT_DIR) {
             subdirs.push_back(name);
         } else if (type == DT_REG && audio) {
-            files.push_back({name, st.st_size, st.st_mtim.tv_sec * int64_t{1000000000} + st.st_mtim.tv_nsec,
-                             {st.st_dev, st.st_ino}});
+            files.push_back({name, st.st_size, mtimeNs(st), {st.st_dev, st.st_ino}});
         }
-        if (rank >= 0 && type != DT_DIR && (cover.empty() || rank < coverRank(cover))) cover = name;
+        if (linkedCover) {
+            char real[PATH_MAX];
+            linkedCover = ::realpath((dir.path + "/" + name).c_str(), real) != nullptr && !places_.contains(real);
+        }
+        if (rank >= 0 && (type == DT_REG || linkedCover) && (cover.empty() || rank < coverRank(cover))) cover = name;
     }
+    uint64_t coverStamp = 0;
+    if (!cover.empty() && ::fstatat(::dirfd(d), cover.c_str(), &st, 0) == 0) coverStamp = fileStamp(st.st_size, mtimeNs(st));
     ::closedir(d);
     if (vault) return;  // (a vault folder of another card or an older install)
-    setCover(job, dir.path, cover);
+    setCover(job, dir.path, cover, coverStamp);
     std::sort(files.begin(), files.end(), [](const File& a, const File& b) { return a.name < b.name; });
     for (const File& f : files) {
         job.filesSeen.insert(f.id);
@@ -1514,16 +2245,24 @@ void MusicIndex::Worker::listLocal(Job& job, const Dir& dir, bool isRoot) {
     }
     std::sort(subdirs.rbegin(), subdirs.rend());  // (taken from the back)
     for (const std::string& name : subdirs) {
-        if (!skippedFolder(name)) job.dirs.push_back({dir.path + "/" + name, dir.depth + 1, nullptr});
+        if (!skippedFolder(name)) job.dirs.push_back({dir.path + "/" + name, dir.depth + 1, nullptr, dev});
     }
     std::sort(dirLinks.begin(), dirLinks.end());
+    const Root* root = rootOf(job);
     for (const std::string& name : dirLinks) {
         const std::string path = dir.path + "/" + name;
         char real[PATH_MAX];
-        if (skippedFolder(name) || ::realpath(path.c_str(), real) == nullptr || privatePath(real)) continue;
+        if (skippedFolder(name) || offline(path)) continue;
+        if (::realpath(path.c_str(), real) == nullptr) {
+            job.unlisted.push_back(path);
+            continue;
+        }
+        // Nowhere a library folder may not be either ("/", as Wine's "z:"), and not to a folder around this one.
+        if (places_.contains(real) || checkMusicRoot(real) != MusicRootCheck::Ok || inside(root->real, real)) continue;
+        noteLink(job, path, real);
         // (Another library folder has it.)
         if (std::any_of(job.otherRoots.begin(), job.otherRoots.end(), [&](const std::string& r) { return inside(real, r); })) continue;
-        job.links.insert(job.links.begin(), {path, dir.depth + 1, nullptr});
+        job.links.insert(job.links.begin(), {path, dir.depth + 1, nullptr, dev, true});
     }
 }
 
@@ -1534,20 +2273,19 @@ void MusicIndex::Worker::takeFileLinks(Job& job) {
     for (const std::string& path : links) {
         char real[PATH_MAX];
         struct stat st {};
-        if (::realpath(path.c_str(), real) == nullptr || privatePath(real) || ::stat(path.c_str(), &st) != 0) continue;
+        if (offline(path) || ::realpath(path.c_str(), real) == nullptr || places_.contains(real) || ::stat(path.c_str(), &st) != 0) continue;
+        if (!S_ISREG(st.st_mode)) continue;
+        noteLink(job, path, real);
         if (std::any_of(job.otherRoots.begin(), job.otherRoots.end(), [&](const std::string& r) { return inside(real, r); })) continue;
-        if (!S_ISREG(st.st_mode) || !job.filesSeen.emplace(st.st_dev, st.st_ino).second) continue;
-        found(job, path, st.st_size, st.st_mtim.tv_sec * int64_t{1000000000} + st.st_mtim.tv_nsec);
+        if (!job.filesSeen.emplace(st.st_dev, st.st_ino).second) continue;
+        found(job, path, st.st_size, mtimeNs(st));
     }
 }
 
-bool MusicIndex::Worker::shareListing(Job& job, const std::string& uri, std::vector<RemoteEntry>& out) {
-    std::string err;
-    out.clear();
-    const auto cancelled = shareCancel(uri);
-    if (opt_.listShare) return opt_.listShare(uri, out, err, cancelled);
-    if (!job.lister) job.lister = std::make_unique<RemoteFolderLister>();
-    return job.lister->list(uri, out, err, cancelled);
+// The step was stopped by playback: the same one again in a moment.
+void MusicIndex::Worker::later(Job& job) {
+    job.forgetAnswers();
+    job.retryAfter = Clock::now() + kYield;
 }
 
 // The share does not answer (any more), or wants a login: everything the index has of it stays.
@@ -1556,17 +2294,37 @@ void MusicIndex::Worker::shareGone(Job& job) {
                                                                          : MusicRootState::Unavailable);
 }
 
-void MusicIndex::Worker::listShare(Job& job, Dir dir) {
-    if (privatePath(dir.path)) return;
-    auto later = [&] {  // interrupted: the same folder again in a moment
-        --job.folders;
-        --progress_.folders;
-        job.dirs.push_back(dir);
-        job.retryAfter = Clock::now() + kYield;
+// `path` on a share looks as if everything in it were gone. True: not believed yet, its entries stay.
+bool MusicIndex::Worker::keepForNow(Job& job, const std::string& path) {
+    Suspect& s = suspects_[path];
+    if (s.seen != job.gen) {
+        s.seen = job.gen;
+        if (s.scans == 0) s.since = now();
+        if (s.scans < kEmptyScans) {
+            ++s.scans;
+            cacheSave_.dirty = true;
+        }
+    }
+    if (s.scans >= kEmptyScans && now() - s.since >= kEmptySeconds) return false;
+    job.unlisted.push_back(path);
+    return true;
+}
+
+void MusicIndex::Worker::listShare(Job& job) {
+    std::vector<Dir>& from = job.dirs.empty() ? job.links : job.dirs;
+    const Dir dir = from.back();
+    auto done = [&] {  // (the questions are answered: now it counts)
+        job.forgetAnswers();
+        from.pop_back();
+        count(job, &MusicScanCounts::folders);
     };
-    std::vector<RemoteEntry> rows;
-    bool ok = shareListing(job, dir.path, rows);
-    if (!ok && shareCancel(dir.path)()) return later();
+    if (places_.contains(dir.path)) return done();
+    job.about("list " + dir.path);
+    const Shared::Reply* first = job.ask(Ask::List, dir.path);
+    if (first == nullptr) return;
+    if (first->yielded) return later(job);
+    bool ok = first->ok;
+    std::vector<RemoteEntry> rows = first->rows;
     const auto want = job.expected.find(dir.path);
     if (ok && want != job.expected.end()) {
         // Something the index has is missing. A connection that breaks can cut a listing short without an
@@ -1574,10 +2332,11 @@ void MusicIndex::Worker::listShare(Job& job, Dir dir) {
         std::set<std::string> names;
         for (const RemoteEntry& e : rows) names.insert(e.name);
         if (!std::includes(names.begin(), names.end(), want->second.begin(), want->second.end())) {
-            std::vector<RemoteEntry> second;
-            ok = shareListing(job, dir.path, second);
-            if (!ok && shareCancel(dir.path)()) return later();
-            for (RemoteEntry& e : second) if (names.insert(e.name).second) rows.push_back(std::move(e));
+            const Shared::Reply* second = job.ask(Ask::List, dir.path);
+            if (second == nullptr) return;
+            if (second->yielded) return later(job);
+            ok = second->ok;
+            for (const RemoteEntry& e : second->rows) if (names.insert(e.name).second) rows.push_back(e);
         }
         // A share that is suddenly empty: a disk that is not mounted on the server, not a deleted library.
         if (ok && rows.empty() && dir.path == job.root) return shareGone(job);
@@ -1585,35 +2344,54 @@ void MusicIndex::Worker::listShare(Job& job, Dir dir) {
     if (!ok) {
         if (dir.path == job.root) return shareGone(job);
         // This folder only, or the whole share?
-        std::vector<RemoteEntry> top;
-        if (!shareListing(job, job.root, top)) return shareCancel(job.root)() ? later() : shareGone(job);
+        const Shared::Reply* top = job.ask(Ask::List, job.root);
+        if (top == nullptr) return;
+        if (top->yielded) return later(job);
+        if (!top->ok) return shareGone(job);
         job.unlisted.push_back(dir.path);
-        return;
+        return done();
     }
+    done();
+    // (The same for a folder in it: its disk may be one of its own.)
+    if (rows.empty() && want != job.expected.end() && keepForNow(job, dir.path)) return;
 
     std::sort(rows.begin(), rows.end(), [](const RemoteEntry& a, const RemoteEntry& b) { return a.name < b.name; });
     std::string sum;
-    bool subdirs = false;
+    int subdirs = 0;
     for (const RemoteEntry& e : rows) {
-        subdirs = subdirs || e.dir;
+        subdirs += e.dir;
         sum += e.name + "\n" + std::to_string(e.dir ? 0 : e.size) + "\n" + std::to_string(e.mtime) + "\n";
         if (e.name == ".pixelvr_vault_id") return;
     }
     const auto here = std::make_shared<const Above>(Above{fnv64(sum), dir.above});
-    if (subdirs) {
-        for (const Above* a = dir.above.get(); a != nullptr; a = a->up.get()) if (a->hash == here->hash) return;  // a loop
+    if (subdirs > 0) {
+        // The same listing as a folder above: a loop. With nothing but one folder in it, it may as well be
+        // "Album/Album" from an archive: only the third one counts (and up to there nothing is met twice).
+        int same = 0;
+        for (const Above* a = dir.above.get(); a != nullptr; a = a->up.get()) same += a->hash == here->hash;
+        if (same > (rows.size() == 1 ? 1 : 0)) {
+            if (want != job.expected.end()) keepForNow(job, dir.path);
+            return;
+        }
     }
 
     std::string cover;
+    uint64_t coverStamp = 0;
     for (const RemoteEntry& e : rows) {
+        const std::string path = dir.path + "/" + e.name;
+        // A folder that is none now: a link whose disk is not there (SFTP says so).
+        if (!e.dir && job.expected.contains(path) && keepForNow(job, path)) continue;
         if (e.dir || e.hidden || e.name.empty() || e.name[0] == '.' || e.name.find('/') != std::string::npos) continue;
         const int rank = coverRank(e.name);
-        if (rank >= 0 && (cover.empty() || rank < coverRank(cover))) cover = e.name;
-        if (isAudioFile(e.name)) found(job, dir.path + "/" + e.name, static_cast<int64_t>(e.size), e.mtime);
+        if (rank >= 0 && (cover.empty() || rank < coverRank(cover))) {
+            cover = e.name;
+            coverStamp = fileStamp(static_cast<int64_t>(e.size), e.mtime);
+        }
+        if (isAudioFile(e.name)) found(job, path, static_cast<int64_t>(e.size), e.mtime);
     }
-    setCover(job, dir.path, cover);
+    setCover(job, dir.path, cover, coverStamp);
     if (dir.depth + 1 >= kMaxDepth) {
-        job.partial = job.partial || subdirs;
+        job.partial = job.partial || subdirs > 0;
         return;
     }
     for (auto e = rows.rbegin(); e != rows.rend(); ++e) {
@@ -1622,46 +2400,52 @@ void MusicIndex::Worker::listShare(Job& job, Dir dir) {
     }
 }
 
-void MusicIndex::Worker::setCover(Job& job, const std::string& dir, const std::string& name) {
+void MusicIndex::Worker::setCover(Job& job, const std::string& dir, const std::string& name, uint64_t stamp) {
     const auto it = covers_.find(dir);
     if (name.empty()) {
         if (it != covers_.end()) {
             covers_.erase(it);
-            libraryDirty_ = cacheDirty_ = true;
+            changed();
         }
         return;
     }
     Cover& c = covers_[dir];
     c.seen = job.gen;
-    if (c.name != name) {
+    if (c.name != name || c.stamp != stamp) {
         c.name = name;
-        libraryDirty_ = cacheDirty_ = true;
+        c.stamp = stamp;
+        changed();
     }
 }
 
 // An audio file the walk met: nothing to do when it is known and unchanged.
 void MusicIndex::Worker::found(Job& job, const std::string& path, int64_t size, int64_t mtime) {
-    if (privatePath(path)) return;
-    ++progress_.found;
+    if (places_.contains(path)) return;
+    count(job, &MusicScanCounts::found);
     const auto it = entries_.find(path);
     if (it != entries_.end()) {
         Entry& e = it->second;
         e.seen = job.gen;
         const bool same = e.size == size && e.mtime == mtime;
-        if (same && (e.track || !job.remote || e.tries >= kShareTries)) return;
+        if (same && (e.track || e.tries >= kTries)) return;
+        if (!same && !e.track) e.tries = 0;  // (another file now)
     } else if (entries_.size() + job.todo.size() >= opt_.maxTracks) {
         ++skippedOverLimit_;
         return;
     }
     job.todo.push_back({path, size, mtime});
-    ++progress_.toRead;
+    count(job, &MusicScanCounts::toRead);
 }
 
 // Everything was listed: what was not met is gone (except where a folder could not be listed).
 void MusicIndex::Worker::endWalk(Job& job) {
     job.walked = true;
     Root* root = rootOf(job);
-    if (!job.remote && !rootPresent(job, *root)) return finish(job, MusicRootState::Unavailable);
+    if (!job.remote) {
+        if (!rootPresent(*root)) return finish(job, MusicRootState::Unavailable);
+        checkLinks();  // (what lies on a drive that is not there stays)
+        for (const std::string& path : offline_) if (inside(path, job.root)) job.unlisted.push_back(path);
+    }
     if (job.partial) return;
     // (Its own entries only: a library folder in a hidden folder below this one has its own scan.)
     auto gone = [&](const std::string& path, uint32_t seen) {
@@ -1670,76 +2454,86 @@ void MusicIndex::Worker::endWalk(Job& job) {
     };
     const auto a = std::erase_if(entries_, [&](const auto& kv) { return gone(kv.first, kv.second.seen); });
     const auto b = std::erase_if(covers_, [&](const auto& kv) { return gone(kv.first, kv.second.seen); });
-    if (a + b > 0) libraryDirty_ = cacheDirty_ = true;
+    if (a + b > 0) changed();
+    const auto c = std::erase_if(links_, [&](const auto& kv) { return gone(kv.first, kv.second.seen); });
+    const auto d = std::erase_if(suspects_, [&](const auto& kv) { return gone(kv.first, kv.second.seen); });
+    if (c + d > 0) cacheSave_.dirty = true;
 }
 
-void MusicIndex::Worker::readOne(Job& job) {
+void MusicIndex::Worker::readLocal(Job& job) {
     Todo t = std::move(job.todo.front());
     job.todo.pop_front();
-    if (!job.remote) {
-        // The file as it is now (a pipe named .mp3 would block the open).
-        struct stat st {};
-        if (::stat(t.path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
-            if (!rootPresent(job, *rootOf(job))) {
-                ++progress_.read;
-                return finish(job, MusicRootState::Unavailable);
-            }
-            ++progress_.read;
-            if (entries_.erase(t.path) > 0) libraryDirty_ = cacheDirty_ = true;
-            return;
-        }
-        t.size = st.st_size;
-        t.mtime = st.st_mtim.tv_sec * int64_t{1000000000} + st.st_mtim.tv_nsec;
+    count(job, &MusicScanCounts::read);
+    // The disk does not give the file: is it the file, or the drive? False: the scan of the folder is over.
+    auto driveThere = [&] {
+        checkLinks();
+        if (rootPresent(*rootOf(job))) return true;
+        finish(job, MusicRootState::Unavailable);
+        return false;
+    };
+    // The file as it is now (a pipe named .mp3 would block the open).
+    struct stat st {};
+    if (::stat(t.path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
+        const bool missing = errno == ENOENT || errno == ENOTDIR || st.st_mode != 0;
+        if (!driveThere() || !missing || offline(t.path)) return;
+        if (entries_.erase(t.path) > 0) changed();
+        return;
     }
+    t.size = st.st_size;
+    t.mtime = mtimeNs(st);
     AudioTags tags;
-    bool ok = false, interrupted = false;
-    const std::function<bool()> cancelled = job.remote ? shareCancel(t.path) : [this] { return s_->interrupt.load(); };
-    if (opt_.readTags) ok = opt_.readTags(t.path, tags, cancelled, &interrupted);
-    else if (job.remote) ok = probeRemoteAudioTags(t.path, tags, cancelled, &interrupted);
-    else ok = probeAudioTags(t.path, tags);
-    if (!ok && interrupted) {
+    MusicRead got;
+    if (opt_.readTags) {
+        got = opt_.readTags(t.path, tags, [this] { return s_->interrupt.load(); });
+    } else {
+        const AudioProbe p = probeAudioFile(t.path, tags);
+        got = p == AudioProbe::Ok ? MusicRead::Ok : p == AudioProbe::NoAudio ? MusicRead::NoAudio : MusicRead::Failed;
+    }
+    if (got == MusicRead::Ok) return store(t, tags, *rootOf(job));
+    if (got == MusicRead::Interrupted) {
+        count(job, &MusicScanCounts::read, -1);
         job.todo.push_front(std::move(t));
-        if (job.remote) job.retryAfter = Clock::now() + kYield;
         return;
     }
-    if (ok) {
-        ++progress_.read;
-        store(t, tags, *rootOf(job));
-        return;
-    }
-    Entry fresh;
-    fresh.size = t.size;
-    fresh.mtime = t.mtime;
-    fresh.seen = job.gen;
-    const auto old = entries_.find(t.path);
-    if (job.remote) {
+    if (!driveThere() || offline(t.path)) return;
+    if (got == MusicRead::Failed) return count(job, &MusicScanCounts::unreadable);  // (not remembered)
+    noAudio(job, t);
+}
+
+void MusicIndex::Worker::readShare(Job& job) {
+    const Todo t = job.todo.front();
+    job.about("read " + t.path);
+    const Shared::Reply* file = job.ask(Ask::Read, t.path);
+    if (file == nullptr) return;
+    if (file->yielded) return later(job);
+    if (!file->ok && Clock::now() - job.checked > std::chrono::seconds(10)) {
         // The file, or the share? (Asked at most every few seconds.)
-        if (Clock::now() - job.checked > std::chrono::seconds(10)) {
-            std::vector<RemoteEntry> top;
-            if (!shareListing(job, job.root, top)) {
-                if (!shareCancel(job.root)()) return shareGone(job);
-                job.todo.push_front(std::move(t));
-                job.retryAfter = Clock::now() + kYield;
-                return;
-            }
-            job.checked = Clock::now();
-        }
-        fresh.tries = (old != entries_.end() ? old->second.tries : 0) + 1;
-        if (old != entries_.end() && old->second.track && fresh.tries < kShareTries) {
-            old->second.tries = fresh.tries;  // (its old tags stay for now; read again with the next scan)
-            cacheDirty_ = true;
-            ++progress_.read;
-            return;
-        }
-    } else if (::access(t.path.c_str(), R_OK) != 0) {
-        ++progress_.read;
-        ++progress_.unreadable;  // (no permission: not remembered, it may change without a new date)
-        return;
+        const Shared::Reply* top = job.ask(Ask::List, job.root);
+        if (top == nullptr) return;
+        if (top->yielded) return later(job);
+        if (!top->ok) return shareGone(job);
+        job.checked = Clock::now();
     }
-    ++progress_.read;
-    ++progress_.unreadable;
-    entries_[t.path] = std::move(fresh);
-    libraryDirty_ = cacheDirty_ = true;
+    if (file->ok) store(t, file->tags, *rootOf(job));
+    else noAudio(job, t);
+    count(job, &MusicScanCounts::read);
+    job.todo.pop_front();
+    job.forgetAnswers();
+}
+
+// Nothing to play in it, as far as this scan can tell. The next ones look again, and only then it is left
+// alone until it changes; a file that was fine before keeps its old tags so long.
+void MusicIndex::Worker::noAudio(Job& job, const Todo& t) {
+    Entry& e = entries_[t.path];
+    e.seen = job.gen;
+    ++e.tries;
+    cacheSave_.dirty = true;
+    if (e.track && e.tries < kTries) return;
+    count(job, &MusicScanCounts::unreadable);
+    if (e.track) libraryDirty_ = true;
+    e.track = nullptr;
+    e.size = t.size;
+    e.mtime = t.mtime;
 }
 
 void MusicIndex::Worker::store(const Todo& t, const AudioTags& tags, const Root& root) {
@@ -1765,10 +2559,10 @@ void MusicIndex::Worker::store(const Todo& t, const AudioTags& tags, const Root&
     e.mtime = t.mtime;
     e.tries = 0;
     for (const auto& job : jobs_) if (job->root == root.path) e.seen = job->gen;
-    libraryDirty_ = cacheDirty_ = true;
+    changed();
 }
 
-// ---- results --------------------------------------------------------------------------------------------
+// ---- worker: results ------------------------------------------------------------------------------------------
 
 void MusicIndex::Worker::publish() {
     const auto start = Clock::now();
@@ -1778,28 +2572,60 @@ void MusicIndex::Worker::publish() {
         items.reserve(entries_.size());
         for (const auto& [path, e] : entries_) {
             const Root* r = e.track ? owner(path) : nullptr;
-            if (r != nullptr) items.push_back({e.track, static_cast<uint32_t>(r - roots_.data())});
+            if (r != nullptr) items.push_back({e.track, static_cast<uint32_t>(r - roots_.data()), fileStamp(e.size, e.mtime)});
         }
         MusicLibrary::FolderCovers covers;
-        for (const auto& [dir, c] : covers_) covers.emplace(dir, c.name);
+        for (const auto& [dir, c] : covers_) covers.emplace(dir, MusicLibrary::FolderCover{c.name, c.stamp});
         library_ = MusicLibrary::build(std::move(items), covers);
         libraryDirty_ = false;
         buildTime_ = Clock::now() - start;
     }
-    viewDirty_ = false;
+    viewDirty_ = publishNow_ = false;
     auto snap = std::make_shared<MusicSnapshot>();
     snap->loaded = true;
     snap->library = library_;
-    snap->played = played_;
-    for (MusicPlayed& p : snap->played) p.track = library_->find(p.path);
+    for (const Played& p : played_) {
+        snap->played.push_back(p.item);
+        snap->played.back().track = library_->find(p.item.path);
+    }
+    for (const PlayedList& p : lists_) {
+        MusicPlayedList item = p.item;
+        if (item.source.kind == MusicSource::Kind::Album) {
+            item.album = library_->albumById(item.source.album);
+            // (New tags or a split can give the album another id: then where its track is now.)
+            const int track = item.album < 0 ? library_->find(p.track) : -1;
+            if (track >= 0) {
+                item.album = static_cast<int>(library_->albumOf(static_cast<uint32_t>(track)));
+                item.source.album = library_->albums()[static_cast<std::size_t>(item.album)].id;
+            }
+        }
+        snap->playedLists.push_back(std::move(item));
+    }
     std::vector<int> counts(roots_.size(), 0);
     for (uint32_t i = 0; i < library_->size(); ++i) ++counts[library_->rootOf(i)];
+    bool allThere = offline_.empty();
     for (std::size_t i = 0; i < roots_.size(); ++i) {
         MusicRoot r;
         r.path = roots_[i].path;
         r.state = owner(roots_[i].path)->state;
         r.tracks = counts[i];
+        allThere = allThere && r.state != MusicRootState::Unavailable && r.state != MusicRootState::NeedsLogin;
         snap->roots.push_back(std::move(r));
+    }
+    snap->offlineFolders = offline_;
+    if (!allThere) {
+        for (const MusicAlbum& a : library_->albums()) {
+            MusicAlbumState state;
+            std::size_t missing = 0;
+            for (const uint32_t t : a.tracks) {
+                if (snap->available(t)) continue;
+                ++missing;
+                const int root = static_cast<int>(library_->rootOf(t));
+                state.root = state.root < 0 ? root : std::min(state.root, root);
+            }
+            if (missing > 0) state.available = missing == a.tracks.size() ? MusicAvailability::None : MusicAvailability::Some;
+            snap->albumStates.push_back(state);
+        }
     }
     std::shared_ptr<const MusicSnapshot> old;
     {
@@ -1813,18 +2639,36 @@ void MusicIndex::Worker::publish() {
 }
 
 void MusicIndex::Worker::setProgress() {
-    progress_.scanning = !jobs_.empty();
+    s_->scanning = !jobs_.empty();
+    s_->waiting = !jobs_.empty() && std::all_of(jobs_.begin(), jobs_.end(), [](const auto& j) { return j->waiting; });
+    s_->folders = counts_.folders;
+    s_->found = counts_.found;
+    s_->toRead = counts_.toRead;
+    s_->read = counts_.read;
+    s_->unreadable = counts_.unreadable;
+
+    // (One lock for all of it, a few times a second.)
     const auto now = Clock::now();
-    progress_.waiting = progress_.scanning && std::all_of(jobs_.begin(), jobs_.end(), [&](const auto& j) {
-        return j->remote && j->retryAfter > now && mustWait(j->root);
-    });
-    s_->scanning = progress_.scanning;
-    s_->waiting = progress_.waiting;
-    s_->folders = progress_.folders;
-    s_->found = progress_.found;
-    s_->toRead = progress_.toRead;
-    s_->read = progress_.read;
-    s_->unreadable = progress_.unreadable;
+    if (shownProgress_ && shownJobs_ == jobs_.size() && !jobs_.empty() && now - shownAt_ < std::chrono::milliseconds(100)) return;
+    shownAt_ = now;
+    shownJobs_ = jobs_.size();
+    std::vector<MusicRootProgress> all;
+    for (const Root& listed : roots_) {
+        const Root& r = *owner(listed.path);  // (one inside another is read with that one)
+        const auto job = std::find_if(jobs_.begin(), jobs_.end(), [&](const auto& j) { return j->root == r.path; });
+        MusicRootProgress p;
+        static_cast<MusicScanCounts&>(p) = job != jobs_.end() ? (*job)->counts : r.counts;
+        p.path = listed.path;
+        p.scanning = job != jobs_.end();
+        p.waiting = p.scanning && (*job)->waiting;
+        p.firstScan = !r.scanned;
+        p.lastChecked = r.lastChecked;
+        all.push_back(std::move(p));
+    }
+    if (shownProgress_ && *shownProgress_ == all) return;
+    shownProgress_ = std::make_shared<const std::vector<MusicRootProgress>>(std::move(all));
+    std::lock_guard<std::mutex> lk(s_->viewMutex);
+    s_->rootProgress = shownProgress_;
 }
 
 void MusicIndex::Worker::run() {
@@ -1833,9 +2677,9 @@ void MusicIndex::Worker::run() {
     rootsFile_ = opt_.configDir + "/music-roots.txt";
     historyFile_ = opt_.configDir + "/music_history.tsv";
     cacheFile_ = opt_.cacheDir + "/music_index.tsv";
-    loadRoots();
-    loadCache();
-    loadHistory();
+    readPlaces();
+    if (!takeLock()) PIXELVR_LOG_INFO("Music index: another player keeps the library files, nothing is saved for now");
+    load();
     publish();
     startScan();
 
@@ -1849,52 +2693,83 @@ void MusicIndex::Worker::run() {
             s_->interrupt.store(s_->quit);
             quit = s_->quit;
         }
+        if (s_->abandoned) return;
+        if (!writer_ && !quit && Clock::now() - lockTried_ > std::chrono::seconds(1) && takeLock()) takeOver();
         for (Command& c : commands) handle(c);
         if (quit) break;
+        if (Clock::now() - placesRead_ > std::chrono::milliseconds(250)) readPlaces();
 
-        // Local folders first, then the shares that do not have to wait: one busy or slow share never keeps
-        // the others from being read.
+        // Local folders first, then the shares that have an answer and do not have to wait: one busy or
+        // slow share never keeps the others from being read.
         const auto now = Clock::now();
         Job* next = nullptr;
+        bool asking = false;
         for (const auto& j : jobs_) {
-            if (j->retryAfter > now) continue;
+            asking = asking || j->pending();
+            if (j->pending() || j->retryAfter > now) continue;
             if (next == nullptr || (next->remote && !j->remote)) next = j.get();
         }
         if (next != nullptr) step(*next);
+        if (s_->abandoned) return;
         setProgress();
 
         if (scanning && jobs_.empty()) {
             PIXELVR_LOG_INFO("Music index: scan ended, %d files in %d folders, %d read (%d without readable tags), %d over the limit",
-                             progress_.found, progress_.folders, progress_.read, progress_.unreadable, skippedOverLimit_);
-            if (std::exchange(usedSftp_, false)) remoteDropIdleConns();
+                             counts_.found, counts_.folders, counts_.read, counts_.unreadable, skippedOverLimit_);
+            if (std::exchange(usedSftp_, false)) s_->ask(s_, {Ask::DropIdle, {}, nullptr, nullptr});
         }
         scanning = !jobs_.empty();
 
-        // Results now and then while a scan runs, at once when it is done or only waits.
-        const auto pause = next == nullptr ? Clock::duration::zero()
-                                           : std::max<Clock::duration>(std::chrono::seconds(2), buildTime_ * 20);
-        if ((libraryDirty_ && (jobs_.empty() || Clock::now() - published_ > pause)) || viewDirty_) publish();
-        if (cacheDirty_ && (jobs_.empty() || Clock::now() - saved_ > std::chrono::seconds(30))) saveCache();
+        // Results now and then while a scan runs, at once when it is done or only waits, or when something
+        // has to disappear.
+        const auto pause = next == nullptr && !asking ? Clock::duration::zero()
+                                                      : std::max<Clock::duration>(std::chrono::seconds(2), buildTime_ * 20);
+        if ((libraryDirty_ && (jobs_.empty() || Clock::now() - published_ > pause)) || viewDirty_ || publishNow_) publish();
+        saveAll(false);
         std::erase_if(retired_, [](const auto& p) { return p.use_count() == 1; });
+        if (rootsChanged_ || !commands.empty()) {
+            std::lock_guard<std::mutex> lk(s_->mutex);
+            if (!jobs_.empty()) s_->idle = false;
+            if (s_->commands.empty()) {
+                s_->urgent = false;
+                s_->roots.clear();
+                for (const Root& r : roots_) s_->roots.push_back(r.path);
+                s_->rootsKnown = true;
+                rootsChanged_ = false;
+            }
+        }
 
-        if (next != nullptr) continue;
+        if (next != nullptr || viewDirty_ || publishNow_) continue;
         std::unique_lock<std::mutex> lk(s_->mutex);
-        auto woken = [&] { return s_->quit || !s_->commands.empty(); };
-        if (woken()) continue;
+        auto woken = [&] { return s_->quit || !s_->commands.empty() || s_->answered; };
+        if (woken()) {
+            s_->answered = false;
+            continue;
+        }
         if (jobs_.empty()) {
             s_->idle = true;
             s_->cv.notify_all();
-            // (An old snapshot somebody still holds is looked at again now and then.)
-            if (retired_.empty()) s_->cv.wait(lk, woken);
+            // (An old snapshot somebody still holds is looked at again now and then, as is a file that
+            // could not be saved and the lock of another player.)
+            if (retired_.empty() && writer_ && !rootsSave_.dirty && !cacheSave_.dirty && !historySave_.dirty) s_->cv.wait(lk, woken);
             else s_->cv.wait_for(lk, std::chrono::seconds(1), woken);
         } else {
             s_->cv.wait_for(lk, std::chrono::milliseconds(100), woken);
         }
+        s_->answered = false;
     }
-    if (cacheDirty_) saveCache();
+    if (!s_->abandoned) saveAll(true);
 }
 
-// ---- MusicIndex -----------------------------------------------------------------------------------------
+// ---- MusicIndex -----------------------------------------------------------------------------------------------
+
+bool MusicSnapshot::available(uint32_t track) const {
+    const uint32_t r = library->rootOf(track);
+    if (r >= roots.size() || roots[r].state == MusicRootState::Unavailable || roots[r].state == MusicRootState::NeedsLogin) return false;
+    return offlineFolders.empty() || std::none_of(offlineFolders.begin(), offlineFolders.end(), [&](const std::string& o) {
+               return inside(library->track(track).path, o);
+           });
+}
 
 MusicIndex::MusicIndex() : MusicIndex(Options{}) {}
 
@@ -1908,16 +2783,22 @@ MusicIndex::MusicIndex(Options options) : shared_(std::make_shared<Shared>()) {
     auto empty = std::make_shared<MusicSnapshot>();
     empty->library = std::make_shared<MusicLibrary>();
     shared_->snapshot = std::move(empty);
+    shared_->rootProgress = std::make_shared<const std::vector<MusicRootProgress>>();
 }
 
 MusicIndex::~MusicIndex() {
+    const auto start = std::chrono::steady_clock::now();
     std::unique_lock<std::mutex> lk(shared_->mutex);
     shared_->quit = true;
+    shared_->quitting = true;
     shared_->interrupt.store(true);
     shared_->cv.notify_all();
-    // (Long enough to write the cache. The thread is detached and owns what it uses, so a server that does
-    // not answer cannot hold up the player's exit.)
-    if (shared_->started) shared_->cv.wait_for(lk, std::chrono::milliseconds(750), [&] { return shared_->exited; });
+    if (!shared_->started) return;
+    // (The worker never waits for a server, so this is the time to write the files. Both threads are
+    // detached and own what they use: a disk or a server that does not answer cannot hold up the exit.)
+    const auto limit = start + std::chrono::milliseconds(shared_->urgent ? 3000 : 750);
+    if (!shared_->cv.wait_until(lk, limit, [&] { return shared_->exited; })) shared_->abandoned = true;
+    shared_->cv.wait_until(lk, start + std::chrono::milliseconds(750), [&] { return !shared_->sharesRunning; });
 }
 
 void MusicIndex::start() {
@@ -1925,14 +2806,33 @@ void MusicIndex::start() {
     if (std::exchange(shared_->started, true)) return;
     std::thread([s = shared_] {
         Worker(s).run();
+        {
+            std::lock_guard<std::mutex> lk(s->sharesMutex);
+            s->sharesQuit = true;
+        }
+        s->sharesCv.notify_all();
         std::lock_guard<std::mutex> done(s->mutex);
         s->exited = true;
         s->cv.notify_all();
     }).detach();
 }
 
-void MusicIndex::rescan() { shared_->send({Shared::Command::Kind::Rescan, {}, {}, {}, {}}); }
-void MusicIndex::cancelScan() { shared_->send({Shared::Command::Kind::Cancel, {}, {}, {}, {}}); }
+namespace {
+std::string normalRoot(const std::string& path) {
+    std::string norm;
+    return checkMusicRoot(path, &norm) == MusicRootCheck::Ok ? norm : path;
+}
+// The library folder of `roots` that reads `path`: itself, else the innermost one around it.
+std::string coveringRoot(const std::vector<std::string>& roots, const std::string& path) {
+    std::string best;
+    for (const std::string& r : roots) if (reachedFrom(path, r) && r.size() > best.size()) best = r;
+    return best;
+}
+}  // namespace
+
+void MusicIndex::rescan() { shared_->send({.kind = Shared::Command::Kind::Rescan}); }
+void MusicIndex::rescan(const std::string& root) { shared_->send({.kind = Shared::Command::Kind::Rescan, .path = normalRoot(root)}); }
+void MusicIndex::cancelScan() { shared_->send({.kind = Shared::Command::Kind::Cancel}); }
 
 std::shared_ptr<const MusicSnapshot> MusicIndex::snapshot() const {
     std::lock_guard<std::mutex> lk(shared_->viewMutex);
@@ -1950,26 +2850,51 @@ MusicScanProgress MusicIndex::progress() const {
     p.unreadable = shared_->unreadable;
     return p;
 }
+std::shared_ptr<const std::vector<MusicRootProgress>> MusicIndex::rootProgress() const {
+    std::lock_guard<std::mutex> lk(shared_->viewMutex);
+    return shared_->rootProgress;
+}
 
-MusicRootCheck MusicIndex::addRoot(const std::string& path) {
+MusicRootCheck MusicIndex::addRoot(const std::string& path, std::string* covering) {
     std::string norm;
     const MusicRootCheck check = checkMusicRoot(path, &norm);
-    if (check == MusicRootCheck::Ok) shared_->send({Shared::Command::Kind::AddRoot, norm, {}, {}, {}});
-    return check;
+    if (check != MusicRootCheck::Ok) return check;
+    {
+        std::lock_guard<std::mutex> lk(shared_->mutex);
+        const std::string there = coveringRoot(shared_->roots, norm);
+        if (!there.empty()) {
+            if (covering) *covering = there;
+            return MusicRootCheck::AlreadyIncluded;
+        }
+        if (shared_->rootsKnown) shared_->roots.push_back(norm);
+        shared_->enqueue({.kind = Shared::Command::Kind::AddRoot, .path = norm});
+    }
+    shared_->cv.notify_all();
+    return MusicRootCheck::Ok;
 }
 void MusicIndex::removeRoot(const std::string& path) {
+    const std::string norm = normalRoot(path);
+    {
+        std::lock_guard<std::mutex> lk(shared_->mutex);
+        std::erase(shared_->roots, norm);
+        shared_->enqueue({.kind = Shared::Command::Kind::RemoveRoot, .path = norm});
+    }
+    shared_->cv.notify_all();
+}
+std::string MusicIndex::rootCovering(const std::string& path) const {
     std::string norm;
-    if (checkMusicRoot(path, &norm) != MusicRootCheck::Ok) norm = path;
-    shared_->send({Shared::Command::Kind::RemoveRoot, norm, {}, {}, {}});
+    if (checkMusicRoot(path, &norm) != MusicRootCheck::Ok) return {};
+    std::lock_guard<std::mutex> lk(shared_->mutex);
+    return coveringRoot(shared_->roots, norm);
 }
-void MusicIndex::notePlayed(const std::string& path, const std::string& title, const std::string& artist) {
-    shared_->send({Shared::Command::Kind::Played, path, title, artist, {}});
+void MusicIndex::notePlayed(const std::string& path, const std::string& title, const std::string& artist, const MusicSource& source) {
+    shared_->send({.kind = Shared::Command::Kind::Played, .path = path, .title = title, .artist = artist, .source = source});
 }
-void MusicIndex::clearHistory() { shared_->send({Shared::Command::Kind::ClearHistory, {}, {}, {}, {}}); }
+void MusicIndex::clearHistory() { shared_->send({.kind = Shared::Command::Kind::ClearHistory}); }
 void MusicIndex::forget(const std::vector<std::string>& paths) {
-    shared_->send({Shared::Command::Kind::Forget, {}, {}, {}, paths});
+    shared_->send({.kind = Shared::Command::Kind::Forget, .paths = paths});
 }
-void MusicIndex::purgePrivate() { shared_->send({Shared::Command::Kind::Purge, {}, {}, {}, {}}); }
+void MusicIndex::purgePrivate() { shared_->send({.kind = Shared::Command::Kind::Purge}); }
 
 bool MusicIndex::waitIdleForTest(std::chrono::milliseconds timeout) const {
     std::unique_lock<std::mutex> lk(shared_->mutex);
