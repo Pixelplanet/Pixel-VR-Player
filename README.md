@@ -320,10 +320,16 @@ under `~/Music/Playlists`. Existing playlists in `~/.config/pixelvr/playlists` m
 library scan. Migrated tracks keep their original locations, and a name clash imports the old file
 with an `(imported N)` suffix. Use **Add to Playlists** in Files to keep a link to a local, SMB, SFTP,
 or WebDAV playlist. **Playlists** is on the hub's **Music** tab, with your albums, artists and what you
-played last (in Files when **Settings > Files & Web > Music Library** is off). It shows linked files
+played last (in Files when music is switched off, see below). It shows linked files
 alongside player playlists and marks missing or offline links as **unavailable**; open a playlist to
 start it at any song. **Music > Folders** lists the folders the library reads: add folders of the
 headset, a drive or a network share there or with Options in Files. Removing one deletes no file.
+**Search music** on that tab finds artists, albums, playlists and songs. While music plays, the side
+panel's **Library** tab has the same library in small.
+
+Don't want any of this? **Settings > Files & Web > Music** turns the music features off: no Music tab,
+no side panel, no scanning, no list of what you played and no online lyrics. Music files still open
+from Files, and turning it on again brings everything back.
 
 The linked queue header shows the playlist name and marks unsaved changes as **Edited**. **Save**
 writes the open playlist in its original format, preserving row order, entry titles, and durations
