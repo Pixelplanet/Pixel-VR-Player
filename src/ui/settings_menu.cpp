@@ -2590,6 +2590,7 @@ void SettingsMenu::loadConfig() {
             else if (key == "music_library") musicLibrary_ = (val == "1" || val == "true");
             else if (key == "music_library_section") musicLibrarySection_ = std::clamp(std::stoi(val), -1, 4);
             else if (key == "music_album_sort") musicAlbumSort_ = std::clamp(std::stoi(val), 0, 2);
+            else if (key == "music_playlist_sort") musicPlaylistSort_ = std::stoi(val) == 2 ? 2 : 0;
             else if (key == "music_panel_pin") musicPanelPin_ = (val == "1" || val == "true");
 #ifdef PIXELVR_ENABLE_DEPTH3D
             else if (key == "depth3d_enabled") depth3dEnabled_ = (val == "1" || val == "true");
@@ -2696,6 +2697,7 @@ void SettingsMenu::saveConfig() const {
             file << "music_library=" << (musicLibrary_ ? 1 : 0) << "\n";
             file << "music_library_section=" << musicLibrarySection_ << "\n";
             file << "music_album_sort=" << musicAlbumSort_ << "\n";
+            file << "music_playlist_sort=" << musicPlaylistSort_ << "\n";
             file << "music_panel_pin=" << (musicPanelPin_ ? 1 : 0) << "\n";
 #ifdef PIXELVR_ENABLE_DEPTH3D
             file << "depth3d_enabled=" << (depth3dEnabled_ ? 1 : 0) << "\n";

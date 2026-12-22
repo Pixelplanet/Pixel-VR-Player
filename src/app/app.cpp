@@ -1100,6 +1100,9 @@ void App::loadMedia(const std::string& path, int slot, bool fromQueue) {
     if (playlistCandidate) {
         sc.playlistOpen = std::make_shared<PlaylistOpen>();
         sc.playlistOpen->sourcePath = path;
+        if (sc.musicSource.kind == MusicSource::Kind::Playlist && sc.musicSource.playlist == path) {
+            sc.playlistOpen->start = std::exchange(pendingPlaylistStart_, {});  // (chosen on the Music tab)
+        }
     }
     sc.openThread = std::thread([&sc, path, previousClipClose, playlist = sc.playlistOpen] {
         if (previousClipClose.valid()) previousClipClose.wait_for(std::chrono::milliseconds(8000));
@@ -1118,6 +1121,22 @@ void App::loadMedia(const std::string& path, int slot, bool fromQueue) {
 // Recently played: music started from a playlist file.
 [[maybe_unused]] static MusicSource playlistMusicSource(const std::string& path) {
     return {MusicSource::Kind::Playlist, 0, path, std::filesystem::path(path).stem().string()};
+}
+
+int App::PlaylistOpen::startRow() const {
+    const auto at = [&](std::size_t i) { return start.path.empty() || entries[i].path == start.path; };
+    if (start.row >= 0 && start.row < static_cast<int>(entries.size()) && at(static_cast<std::size_t>(start.row))) return start.row;
+    for (std::size_t i = 0; i < entries.size(); ++i) {
+        if (at(i)) return static_cast<int>(i);
+    }
+    return 0;
+}
+
+// The list with its first song (shuffled: that one first, the rest after it).
+[[maybe_unused]] static void setPlaylistQueue(MusicQueue& queue, const std::vector<PlaylistEntry>& entries, int start) {
+    queue.setPlaylist(entries);
+    queue.setCurrent(start);
+    if (queue.shuffle()) queue.setShuffle(true);
 }
 
 void App::pollMediaOpens(std::chrono::steady_clock::time_point now) {
@@ -1209,7 +1228,8 @@ void App::pollMediaOpens(std::chrono::steady_clock::time_point now) {
             sc.folderVideos.clear();
             sc.queue.setRepeat(musicRepeatFromInt(settings_.musicRepeat()));
             sc.queue.setShuffle(settings_.musicShuffle());
-            sc.queue.setPlaylist(playlist->entries);
+            const int start = playlist->startRow();
+            setPlaylistQueue(sc.queue, playlist->entries, start);
             if (playlist->canWriteBack) {
                 sc.linkedPlaylist = std::make_shared<LinkedPlaylist>(LinkedPlaylist{
                     playlist->sourcePath, std::filesystem::path(playlist->sourcePath).stem().string(),
@@ -1220,7 +1240,7 @@ void App::pollMediaOpens(std::chrono::steady_clock::time_point now) {
             sc.musicScreen = true;
             sc.musicTab = kMusicOpenTab;
             sc.musicSource = playlistMusicSource(playlist->sourcePath);
-            playQueueTrack(slot, 0);
+            playQueueTrack(slot, start);
             continue;
         }
         renderer_.setScreenTitle(slot, std::string(), 0.0f);
@@ -2865,6 +2885,7 @@ void App::pollPlaylistOperations() {
                             sc.linkedPlaylist->sourceKey = change.newKey;
                         }
                     }
+                    musicLibraryView_.playlistRenamed(playlistId(change.path), playlistId(change.newPath));
                     showNotice("Playlist renamed");
                     break;
                 case PlaylistLibraryAction::DeleteFile:
@@ -2889,6 +2910,7 @@ void App::pollPlaylistOperations() {
             });
         prunePlaylistLinks_ = false;
     }
+    if (rescanLibrary) refreshMusicPlaylists();
 #ifdef PIXELVR_HAVE_FREETYPE
     if (rescanLibrary && browser_.isOpen() &&
         (browser_.onPlaylists() || browser_.currentLocation() == playlistStore_.root())) browser_.rescan();
@@ -4055,11 +4077,12 @@ bool App::openMusicInPanel(const std::string& path, const std::vector<std::strin
 #endif
 }
 
-bool App::openPlaylistInPanel(const std::shared_ptr<PlaylistOpen>& playlist) {
+bool App::openPlaylistInPanel(const std::shared_ptr<PlaylistOpen>& playlist, bool keepHub) {
 #ifdef PIXELVR_HAVE_MEDIA
     if (!playlist || playlist->entries.empty()) return false;
     ScreenState& bg = freshBackgroundMusic();
-    bg.queue.setPlaylist(playlist->entries);
+    const int start = playlist->startRow();
+    setPlaylistQueue(bg.queue, playlist->entries, start);
     bg.musicSource = playlistMusicSource(playlist->sourcePath);
     if (playlist->canWriteBack) {
         bg.linkedPlaylist = std::make_shared<LinkedPlaylist>(LinkedPlaylist{
@@ -4067,9 +4090,10 @@ bool App::openPlaylistInPanel(const std::shared_ptr<PlaylistOpen>& playlist) {
             playlist->sourceKey, playlist->entries, bg.queue.editRevision(), false, playlist->metadata
         });
     }
-    return startBackgroundQueue(0);
+    return startBackgroundQueue(start, keepHub);
 #else
     (void)playlist;
+    (void)keepHub;
     return false;
 #endif
 }
@@ -4101,20 +4125,9 @@ bool App::openMusicRouted(const std::string& path) {
             return true;
         }
         case MusicOpenRoute::Kind::PanelPlaylist: {
-            // Read on a worker (it may be on a share); pollPanelPlaylistOpen starts it. The hub stays
-            // until then (an HLS stream after all opens on a screen the usual way).
-            if (panelPlaylistOpen_) panelPlaylistOpen_->playlist->cancelled.store(true, std::memory_order_release);
-            auto job = std::make_shared<PanelPlaylistOpen>();
-            job->playlist = std::make_shared<PlaylistOpen>();
-            job->playlist->sourcePath = path;
-            job->path = path;
-            panelPlaylistOpen_ = job;
             lastLoadFailed_ = false;
             showNotice("Opening the playlist...", false, false, 4.0);
-            std::thread([job] {
-                job->hls = !readMusicPlaylist(job->path, *job->playlist);
-                job->done.store(true, std::memory_order_release);
-            }).detach();
+            readPlaylistForPanel(path, {}, false);
             return true;
         }
     }
@@ -4122,6 +4135,29 @@ bool App::openMusicRouted(const std::string& path) {
 #else
     (void)path;
     return false;
+#endif
+}
+
+// Reads a playlist file on a worker (it may be on a share); pollPanelPlaylistOpen starts it. The hub stays
+// until then (an HLS stream after all opens on a screen the usual way).
+void App::readPlaylistForPanel(const std::string& path, const PlaylistStart& start, bool keepHub) {
+#ifdef PIXELVR_HAVE_MEDIA
+    if (panelPlaylistOpen_) panelPlaylistOpen_->playlist->cancelled.store(true, std::memory_order_release);
+    auto job = std::make_shared<PanelPlaylistOpen>();
+    job->playlist = std::make_shared<PlaylistOpen>();
+    job->playlist->sourcePath = path;
+    job->playlist->start = start;
+    job->path = path;
+    job->keepHub = keepHub;
+    panelPlaylistOpen_ = job;
+    std::thread([job] {
+        job->hls = !readMusicPlaylist(job->path, *job->playlist);
+        job->done.store(true, std::memory_order_release);
+    }).detach();
+#else
+    (void)path;
+    (void)start;
+    (void)keepHub;
 #endif
 }
 
@@ -4148,7 +4184,7 @@ void App::pollPanelPlaylistOpen() {
         showNotice("Can't play " + fileName + ": " + job->playlist->error, true);
         return;
     }
-    if (!openPlaylistInPanel(job->playlist)) showNotice("Can't play " + fileName, true);
+    if (!openPlaylistInPanel(job->playlist, job->keepHub && musicTabShown())) showNotice("Can't play " + fileName, true);
 #endif
 }
 
@@ -6371,6 +6407,8 @@ void App::openShareLogin(const std::string& uri, bool refused) {
     shareLogin_.active = true;
     shareLogin_.uri = uri;
     shareLogin_.target = t;
+    shareLogin_.fromMusic = musicTabShown();
+    shareLogin_.filesWere = browser_.currentLocation();
     shareLogin_.user = t.username;        // the saved (or this session's) user name
     shareLogin_.savePass = t.savePassword;  // the share's own setting; on for a share that is not saved
     shareLogin_.message = refused ? "The user name or password for " + t.label + " was not accepted"
@@ -6517,11 +6555,15 @@ void App::closeShareLogin(bool cancelled) {
     if (shareLogin_.busy) SmbCredentialsManager::instance().dropSessionLogin(shareLogin_.target);
     const std::string label = shareLogin_.target.label;
     const bool priv = VaultManager::isPrivatePath(shareLogin_.uri);  // (a vault share: the notice goes when it locks)
+    // Files opened the folder only to try the login, or not at all: it goes back to where it was.
+    const bool fromMusic = shareLogin_.fromMusic;
+    const bool filesMoved = browser_.currentLocation() != shareLogin_.filesWere;
     std::fill(shareLogin_.pass.begin(), shareLogin_.pass.end(), '\0');
     shareLogin_ = ShareLoginState{};
     if (actionMenu_.visible && actionMenu_.page == menupage::ShareLogin) actionMenu_.visible = false;
+    if (fromMusic && filesMoved) browser_.leaveLoginFolder();
     if (cancelled) {
-        browser_.leaveLoginFolder();  // one step back: where the browser was before
+        if (!fromMusic) browser_.leaveLoginFolder();  // one step back: where the browser was before
         showNotice("Not signed in: " + label + " was not opened", false, priv);
     }
 #else
@@ -6557,7 +6599,10 @@ void App::pollShareLogin() {
             closeShareLogin(false);
             showNotice(kept ? "Signed in to " + label : "Signed in to " + label + ", but the password could not be saved",
                        !kept, priv);
-            if (settings_.musicLibrary() && !priv) musicIndex_.rescan();  // (a library folder on that share)
+            if (settings_.musicLibrary() && !priv) {  // (a library folder or a playlist on that share)
+                musicIndex_.rescan();
+                refreshMusicPlaylists();
+            }
             if (!playAfter.empty()) playFromBrowser(playAfter);  // the video that asked for it
 #ifdef PIXELVR_HAVE_MEDIA
             // The side panel's music that asked for it: its track again (the queue stays as it was).
@@ -8906,6 +8951,15 @@ void App::openActionMenu() {
             actionMenu_.options.push_back("Add to Queue");
         }
     }
+    if (settings_.musicLibrary() && (folderCard || (isSmbRoot && isSmbEntry))) {
+        // (Nothing for vault folders and what cannot be a library folder; inside one that is one: nothing to do.)
+        std::string root;
+        if (checkMusicRoot(fe->path, &root) == MusicRootCheck::Ok) {
+            const std::string covering = musicIndex_.rootCovering(root);
+            if (covering.empty()) actionMenu_.options.push_back("Add to Music Library");
+            else if (covering == root) actionMenu_.options.push_back("Remove from Music Library");
+        }
+    }
     // Network entries download from here (this used to be the X button, which
     // is Recenter now).
     if (browser_.onNetwork() && !fe->isNetwork) {
@@ -9066,6 +9120,18 @@ void App::startDownloadDirPick() {
 #endif
 }
 
+void App::startMusicFolderPick() {
+#ifdef PIXELVR_HAVE_FREETYPE
+    pick_ = {};
+    pick_.kind = PickState::Kind::MusicLibraryRoot;
+    settings_.close();
+    downloadsWindow_ = false;
+    musicLibraryOpen_ = false;
+    hubNavZone_ = VulkanRenderer::kNavContent;
+    browser_.openHome();
+#endif
+}
+
 void App::startVaultMove(bool lockWhenDone) {
 #ifdef PIXELVR_HAVE_FREETYPE
     VaultManager& vm = VaultManager::instance();
@@ -9129,6 +9195,13 @@ void App::cancelPick(bool backToSettings) {
     // Never silently: the footer (or Settings) says that nothing was moved / changed.
     if (was == PickState::Kind::Move) showNotice("Move cancelled: nothing was moved", false, false, 3.0);
     else if (was == PickState::Kind::Copy) showNotice("Copy cancelled: nothing was copied", false, false, 3.0);
+    if (was == PickState::Kind::MusicLibraryRoot) {
+        if (!backToSettings) return;  // (another tab, a closed hub)
+        openMusicTab();
+        openMusicSection(musiclib::Section::Folders);
+        showNotice("No folder was added", false, false, 3.0);
+        return;
+    }
     if (wasDownloadDir && backToSettings) {
         settings_.open();
         settings_.setSection(SettingsMenu::kFilesWebSection);  // where the Download Folder row is
@@ -9145,6 +9218,10 @@ std::string App::pickReason() const {
     if (!picking()) return {};
     const std::string loc = browser_.currentLocation();
     if (browser_.isScanning()) return "Opening the folder...";
+    if (pick_.kind == PickState::Kind::MusicLibraryRoot) {
+        const std::string why = musicFolderReason(loc);
+        return why.empty() && !browser_.lastScanOk() ? "The folder could not be opened" : why;
+    }
     if (!browser_.canCreateFolder()) return "Open a folder on this headset";
     if (pick_.kind == PickState::Kind::DownloadDir) {
         if (browser_.inVault() || VaultManager::isPrivatePath(loc)) return "Downloads can't go into the vault";
@@ -9162,7 +9239,7 @@ std::string App::pickReason() const {
 void App::confirmPick() {
 #ifdef PIXELVR_HAVE_FREETYPE
     if (!picking()) return;
-    if (pick_.kind != PickState::Kind::DownloadDir) {
+    if (pick_.kind == PickState::Kind::Move || pick_.kind == PickState::Kind::Copy) {
         if (FileOps::instance().relocationPending()) {
             showNotice("The vault is being moved: wait until that is done", true);
             return;
@@ -9186,6 +9263,14 @@ void App::confirmPick() {
         return;
     }
     const std::string loc = browser_.currentLocation();
+    if (pick_.kind == PickState::Kind::MusicLibraryRoot) {
+        if (!addMusicFolder(loc)) return;
+        pick_ = {};
+        openMusicTab();
+        openMusicSection(musiclib::Section::Folders);
+        xr_.triggerHaptic(1, 0.040f, 0.0f, 0.7f);
+        return;
+    }
     if (pick_.kind == PickState::Kind::DownloadDir) {
         settings_.setCustomDownloadDir(loc);
         browser_.setDownloadDir(settings_.downloadDir());
@@ -9214,25 +9299,27 @@ void App::openPickMenu() {
     if (!picking()) return;
     const bool dlDir = pick_.kind == PickState::Kind::DownloadDir;
     const bool copy = pick_.kind == PickState::Kind::Copy;
+    const bool music = pick_.kind == PickState::Kind::MusicLibraryRoot;
     actionMenu_.visible = true;
     actionMenu_.page = menupage::Main;
     actionMenu_.options.clear();
     actionMenu_.dividerBefore = -1;
     actionMenu_.footer = buttonName(InputAction::Back) + ": Close";
-    actionMenu_.title = dlDir ? "Download Folder" : (copy ? "Copy" : "Move");
+    actionMenu_.title = music ? "Add Folder" : dlDir ? "Download Folder" : (copy ? "Copy" : "Move");
     pendingActionPath_.clear();
     // The confirm row first and preselected; when this folder can't take it, the reason is the
     // subtitle (choosing the row anyway shows it as a notice and the pick goes on).
     const std::string why = pickReason();
-    const std::string here = FileOps::placeName(browser_.currentLocation());
+    const std::string here = music ? musiclib::folderName(browser_.currentLocation()) : FileOps::placeName(browser_.currentLocation());
     actionMenu_.subtitle = !why.empty() ? why
+                         : music ? "Add \"" + here + "\" to the music library"
                          : dlDir ? "Downloads go to " + here
                          : std::string(copy ? "Copy " : "Move ") + "\"" + pick_.srcLabel + "\" to " + here;
-    actionMenu_.options.push_back(dlDir ? "Use this folder" : (copy ? "Copy here" : "Move here"));
-    if (browser_.canCreateFolder() && !(FileOps::instance().relocationPending() && browser_.inVault())) {
+    actionMenu_.options.push_back(dlDir || music ? "Use this folder" : (copy ? "Copy here" : "Move here"));
+    if (!music && browser_.canCreateFolder() && !(FileOps::instance().relocationPending() && browser_.inVault())) {
         actionMenu_.options.push_back("New Folder");
     }
-    actionMenu_.options.push_back(dlDir ? "Keep the Old Folder" : (copy ? "Stop Copying" : "Stop Moving"));
+    actionMenu_.options.push_back(music ? "Stop Choosing" : dlDir ? "Keep the Old Folder" : (copy ? "Stop Copying" : "Stop Moving"));
     actionMenu_.selectedOption = 0;
 #endif
 }
@@ -9380,7 +9467,7 @@ void App::publishBrowserGuide() {
         hints.push_back({ok, "Press"});
         hints.push_back({back, "Back to the files"});
     } else if (picking()) {
-        const bool dlDir = pick_.kind == PickState::Kind::DownloadDir;
+        const bool dlDir = pick_.kind == PickState::Kind::DownloadDir || pick_.kind == PickState::Kind::MusicLibraryRoot;
         hints.push_back({ok, "Open folder"});
         hints.push_back({back, hasUp || loading ? "Up" : "Stop"});
         hints.push_back({opts, dlDir ? "Use this folder..." : (pick_.kind == PickState::Kind::Copy ? "Copy here..." : "Move here...")});
@@ -9527,6 +9614,9 @@ void App::updateBrowserFooter(std::chrono::steady_clock::time_point now) {
         const bool copy = pick_.kind == PickState::Kind::Copy;
         if (pick_.kind == PickState::Kind::DownloadDir) {
             bar.text = "Download folder: open the folder to use";
+            bar.confirmLabel = "Use this folder";
+        } else if (pick_.kind == PickState::Kind::MusicLibraryRoot) {
+            bar.text = "Music library: open the folder to add";
             bar.confirmLabel = "Use this folder";
         } else {
             const int n = static_cast<int>(pick_.sidecars.size());
@@ -12126,14 +12216,15 @@ int App::run() {
                     } else if (musicTabShown()) {
                         if (sub < musiclib::kSectionCount) openMusicSection(musiclib::kSections[static_cast<std::size_t>(sub)]);
                     } else if (browser_.isOpen()) {
-                        if (sub == 0) browser_.openHome();
-                        else if (sub == 1) browser_.openVideos();
-                        else if (sub == 2) browser_.openMusic();
-                        else if (sub == 3) browser_.openPlaylists(playlistStore_.root());
-                        else if (sub == 4) browser_.openNetwork();
-                        else if (sub == 5) browser_.openDownloads();
-                        else if (sub == 6) browser_.openBookmarks();
-                        else if (sub == 7 && VaultManager::instance().isUnlocked()) browser_.openVault();
+                        const int place = hub_rail::filesPlaceAt(sub, settings_.musicLibrary());
+                        if (place == 0) browser_.openHome();
+                        else if (place == 1) browser_.openVideos();
+                        else if (place == 2) browser_.openMusic();
+                        else if (place == hub_rail::kPlaylistsPlace) browser_.openPlaylists(playlistStore_.root());
+                        else if (place == 4) browser_.openNetwork();
+                        else if (place == 5) browser_.openDownloads();
+                        else if (place == 6) browser_.openBookmarks();
+                        else if (place == 7 && VaultManager::instance().isUnlocked()) browser_.openVault();
                     }
                 } else if (sbHover == 9) {
                     // Lock Vault button
@@ -12337,11 +12428,20 @@ int App::run() {
                                                 addTracksToMusicQueue(qs, {fe->path}, opt == "Play Next", false);
                                             }
                                         }
+                                    } else if (opt == "Add to Music Library" || opt == "Remove from Music Library") {
+                                        actionMenu_.visible = false;
+                                        if (!fe || fe->path != pendingActionPath_) {
+                                            showNotice("The folder changed meanwhile: choose it again", true);
+                                        } else if (opt == "Add to Music Library") {
+                                            addMusicFolder(fe->path);
+                                        } else {
+                                            removeMusicFolder(fe->path);
+                                        }
                                     } else if (pickMenu && (opt == "Move here" || opt == "Copy here" || opt == "Use this folder")) {
                                         actionMenu_.visible = false;
                                         confirmPick();  // (refused: the reason as a notice, the pick goes on)
                                     } else if (pickMenu && (opt == "Stop Moving" || opt == "Stop Copying" ||
-                                                            opt == "Keep the Old Folder")) {
+                                                            opt == "Stop Choosing" || opt == "Keep the Old Folder")) {
                                         actionMenu_.visible = false;
                                         cancelPick();
                                     } else if (opt == "New Folder") {
@@ -12994,7 +13094,7 @@ int App::run() {
                 interacted = true;
             } else if (musicTabShown()) {
                 if (actionBtnPressed) {
-                    const int item = hubNavZone_ == VulkanRenderer::kNavContent ? musicLibraryView_.focusedItem() : -1;
+                    const int item = hubNavZone_ == VulkanRenderer::kNavContent ? musicLibraryView_.subjectItem() : -1;
                     openLibraryMenu(item >= 0 ? librarySubjectOfItem(item) : librarySubjectOfPage());
                     interacted = true;
                 } else {

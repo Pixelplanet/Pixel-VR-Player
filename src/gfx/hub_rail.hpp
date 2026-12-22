@@ -24,6 +24,14 @@ constexpr int kFilesId = 0, kDownloadsId = 1, kSettingsId = 2, kMusicId = 32;
 constexpr int kShortcutIdBase = 10;
 constexpr int kShortcutIncogIdBase = 20;
 
+// The places of Files: 0 Home, 1 Videos, 2 Music, 3 Playlists, 4 Network, 5 Downloads, 6 Bookmarks, 7 Vault
+// (Browser::activeFilter). With the Music tab, Playlists are there instead.
+constexpr int kPlaylistsPlace = 3;
+constexpr int filesPlaceAt(int pos, bool music) { return music && pos >= kPlaylistsPlace ? pos + 1 : pos; }
+constexpr int filesPosOf(int place, bool music) {
+    return !music || place < kPlaylistsPlace ? place : (place == kPlaylistsPlace ? -1 : place - 1);
+}
+
 struct Rail {
     bool music = true;  // the Music tab is there
     int shortcuts = 2;

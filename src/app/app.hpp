@@ -9,6 +9,7 @@
 #include "app/clip_engine.hpp"
 #include "app/music_index.hpp"
 #include "app/music_library_view.hpp"
+#include "app/music_playlists.hpp"
 #include "app/music_row_covers.hpp"
 #include "media/lyrics_online.hpp"
 #include "media/media_engine.hpp"
@@ -375,7 +376,7 @@ private:
     // Move / Copy: the user opens the target folder in the normal browser and confirms there ("Move
     // here"). Also used to choose the download folder from Settings ("Other...").
     struct PickState {
-        enum class Kind { None, Move, Copy, DownloadDir };
+        enum class Kind { None, Move, Copy, DownloadDir, MusicLibraryRoot };
         Kind kind = Kind::None;
         std::string srcPath, srcLabel;
         bool srcIsDir = false;
@@ -384,6 +385,7 @@ private:
     bool picking() const { return pick_.kind != PickState::Kind::None; }
     void startPick(PickState::Kind kind, const Browser::Entry& e);
     void startDownloadDirPick();
+    void startMusicFolderPick();  // Music > Folders > Add Folder
     void startVaultMove(bool lockWhenDone = false);  // Settings > Vault location: to / from the SD card (FileOps relocation)
     void cancelPick(bool backToSettings = true);
     void confirmPick();
@@ -470,6 +472,8 @@ private:
         std::string message;        // the header line (which share, and why it asks)
         std::string playAfter;      // asked by a video that could not open: played once signed in
         bool resumeBackgroundMusic = false;  // asked by the side panel's music: retried once signed in
+        bool fromMusic = false;     // asked on the Music tab: Files goes back to `filesWere` afterwards
+        std::string filesWere;
         enum class Field { None, User, Pass } editingField = Field::None;
     } shareLogin_{};
     void openShareLogin(const std::string& uri, bool refused);
@@ -737,6 +741,11 @@ private:
     // for 360/180; slots 1..2 = extra flat screens). Everything that used to act
     // on "the" video acts on the selected screen via cur().
     enum class MediaOpenResult { Pending, Opened, Failed, PlaylistReady };
+    // The song a playlist file starts with: its row when it was chosen, and its path (the file may have changed).
+    struct PlaylistStart {
+        int row = 0;
+        std::string path;
+    };
     struct PlaylistOpen {
         std::atomic<bool> cancelled{false};
         std::vector<PlaylistEntry> entries;
@@ -745,6 +754,8 @@ private:
         std::string sourceKey;
         bool canWriteBack = false;
         PlaylistFileMetadata metadata;
+        PlaylistStart start;
+        int startRow() const;  // where `start` is in the entries that were read
     };
     struct ScreenState {
 #ifdef PIXELVR_HAVE_MEDIA
@@ -1052,11 +1063,13 @@ private:
         std::atomic<bool> done{false};
         bool hls = false;  // an HLS stream after all: it opens on a screen
         std::string path;  // as the user opened it
+        bool keepHub = false;  // started from the Music tab
     };
     std::shared_ptr<PanelPlaylistOpen> panelPlaylistOpen_;
+    void readPlaylistForPanel(const std::string& path, const PlaylistStart& start, bool keepHub);
     static bool readMusicPlaylist(const std::string& path, PlaylistOpen& playlist);  // (on a worker)
     // A playlist file's tracks (read on a worker by openMusicRouted) as the background queue.
-    bool openPlaylistInPanel(const std::shared_ptr<PlaylistOpen>& playlist);
+    bool openPlaylistInPanel(const std::shared_ptr<PlaylistOpen>& playlist, bool keepHub = false);
     // The background queue's first open came from the user (a share login missing then asks for it).
     bool backgroundFirstOpen_ = false;
     uint64_t backgroundQueueCheckedGen_ = 0;  // the queue's editRevision last checked for private tracks
@@ -1478,9 +1491,14 @@ private:
     void noteMusicPlayed(int slot);  // a track of `slot` started: Recently played
     // Album covers for the library's cards: 256 px, also kept on disk (hashed names, never private paths).
     MusicRowCovers musicCovers_{albumCoverOptions()};
+    // The playlists' songs, read on a worker, for the tab's Playlists and Recent.
+    MusicPlaylists musicPlaylists_;
+    bool musicPlaylistsHistory_ = false;  // the history's playlists have been asked for
+    void refreshMusicPlaylists(bool forgetAll = false);
     // The hub's Music tab. It lies over the Files tab as Downloads does: the browser stays open under it.
     bool musicLibraryOpen_ = false;
     bool musicLibraryVisited_ = false;  // opened once already (it comes back as it was left)
+    bool musicSectionUndecided_ = false;  // the very first time: Playlists, or Recent when there are none
     musiclib::View musicLibraryView_;
     musiclib::Frame musicLibraryFrame_;  // as published this frame
     bool musicTabShown() const;    // the hub shows the Music tab
@@ -1494,26 +1512,39 @@ private:
     // What Options and the page's own buttons are about: ids and paths, they outlive a new snapshot.
     struct LibrarySubject {
         musiclib::Subject kind = musiclib::Subject::Nothing;
-        uint64_t id = 0;    // album / artist
-        std::string path;   // song
+        uint64_t id = 0;    // album / artist / playlist (also a playlist song's)
+        std::string path;   // song, library folder
+        int at = 0;         // a playlist song's row
         bool ownPage = false;
     };
     enum class LibraryStart { Song, Play, Shuffle };
     // Songs of the library as the new queue. `clicked`: the song to start with (Song).
     bool playLibraryTracks(const std::vector<uint32_t>& tracks, int clicked, LibraryStart how, const MusicSource& source);
     void playLibrarySubject(const LibrarySubject& s, LibraryStart how);  // all of an album / artist, or one song
-    bool addLibraryTracksToQueue(const std::vector<uint32_t>& tracks, bool playNext);
+    // A playlist file, from song `clicked` (Song). Its file is read again, so the queue can be saved back.
+    bool playLibraryPlaylist(uint64_t id, int clicked, LibraryStart how);
+    void supersedeMusicOpens();  // the newest thing the user opened: nothing still being read replaces it
+    bool addLibraryPathsToQueue(const std::vector<std::string>& paths, bool playNext);
     LibrarySubject musicMenuSubject_;
     LibrarySubject librarySubjectOfPage() const;
     LibrarySubject librarySubjectOfItem(int item) const;
     std::vector<uint32_t> librarySubjectTracks(const LibrarySubject& s) const;
+    std::vector<std::string> librarySubjectPaths(const LibrarySubject& s) const;  // what of it can be played now
     MusicSource librarySubjectSource(const LibrarySubject& s) const;
+    static std::string musicPlaceName(const std::string& path);  // FrameInput::placeName
+    // Library folders: Files' and the tab's Add / Remove, and Try Again / Sign In of what cannot be reached.
+    bool addMusicFolder(const std::string& path);
+    void removeMusicFolder(const std::string& path);
+    void retryMusicFolder(const std::string& path);
+    void retryMusicPage();
+    std::string musicFolderReason(const std::string& path) const;  // why it can't be one ("" = it can)
     void openLibraryMenu(const LibrarySubject& s);
     void chooseLibraryMenu(const std::string& opt, XrInputState& in);
     void showInFiles(const musiclib::FilesPlace& place);
     std::chrono::steady_clock::time_point musicRescanAt_{};  // the Music tab looks for new files again from here on
     static MusicRowCovers::Options albumCoverOptions();
     MusicSource pendingMusicSource_;      // what the next loadMedia(pendingMusicSourcePath_) was started from
+    PlaylistStart pendingPlaylistStart_;  // and for a playlist: where it starts
     std::string pendingMusicSourcePath_;
     MusicRowCovers musicRowCovers_;  // R2: the queue rows' cover thumbnails (worker; shares paced)
     // R2: the renderer had no thumbnail slot free for a row cover: no copy / upload is tried before this.

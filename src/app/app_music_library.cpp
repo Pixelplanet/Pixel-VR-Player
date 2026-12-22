@@ -4,9 +4,11 @@
 #include "app/app.hpp"
 
 #include "app/vault_manager.hpp"
+#include "net/smb_credentials.hpp"
 #include "net/remote_fs.hpp"
 #include "util/logging.hpp"
 #include "util/media_files.hpp"
+#include "util/sdcard.hpp"
 
 #include <algorithm>
 #include <cstdlib>
@@ -37,9 +39,15 @@ void App::updateMusicIndex() {
     // The tab lies over Files: another tab, a closed hub or the setting turned off ends it, so whatever comes
     // back to the hub later finds Files (or its own tab), not the music on top of it.
     if (musicLibraryOpen_ && !musicTabShown()) musicLibraryOpen_ = false;
+    // Files has no Playlists while they are on the Music tab: where it stood on them it shows the Music folder.
+    if (settings_.musicLibrary() && browser_.isOpen() && browser_.onPlaylists()) browser_.openMusic();
 #endif
     // (A bench run neither reads nor changes what the user has played; it needs no library either.)
     const bool on = settings_.musicLibrary() && benchScriptPath_.empty();
+    if (on && !musicPlaylistsHistory_ && musicIndexOn_ && musicIndex_.revision() != 0 && musicIndex_.snapshot()->loaded) {
+        musicPlaylistsHistory_ = true;  // (what was played in the last session is known now)
+        refreshMusicPlaylists();
+    }
     if (on == musicIndexOn_) return;
     musicIndexOn_ = on;
     if (!on) {
@@ -50,12 +58,25 @@ void App::updateMusicIndex() {
         musicIndexStarted_ = true;
         musicIndex_.start();
     }
+    if (on) refreshMusicPlaylists();
+}
+
+void App::refreshMusicPlaylists(bool forgetAll) {
+    if (!benchScriptPath_.empty() || (!forgetAll && !settings_.musicLibrary())) return;
+    // The history's playlists that are not in the user's list too: Recently played shows them.
+    std::vector<std::string> played;
+    for (const MusicPlayedList& p : musicIndex_.snapshot()->playedLists) {
+        if (p.source.kind == MusicSource::Kind::Playlist) played.push_back(p.source.playlist);
+    }
+    if (forgetAll) musicPlaylists_.reset(std::move(played));
+    else musicPlaylists_.refresh(std::move(played));
 }
 
 void App::musicForget(const std::vector<std::string>& paths, bool intoVault) {
     if (paths.empty()) return;
     musicIndex_.forget(paths);
     if (intoVault) musicCovers_.clearAll();
+    refreshMusicPlaylists(intoVault);
     if (!musicIndexStarted_ && benchScriptPath_.empty()) {
         // The library is off: its files from before are still there and must not keep the names. The
         // worker is started for that, without a scan.
@@ -68,6 +89,7 @@ void App::musicForget(const std::vector<std::string>& paths, bool intoVault) {
 void App::musicPurgePrivate() {
     musicIndex_.purgePrivate();
     musicCovers_.clearAll();
+    refreshMusicPlaylists(true);
     if (!musicIndexStarted_ && benchScriptPath_.empty()) {
         musicIndexStarted_ = true;
         musicIndex_.start();
@@ -106,10 +128,13 @@ void App::openMusicTab() {
     downloadsWindow_ = false;
     browser_.setOpen(true);
     musicLibraryOpen_ = true;
-    musicLibraryView_.update(musicIndex_.snapshot(), musicIndex_.progress(), musicIndex_.rootProgress());
+    refreshMusicPlaylists();
+    musicLibraryView_.update(musicIndex_.snapshot(), musicIndex_.progress(), musicIndex_.rootProgress(), musicPlaylists_.table());
     if (!musicLibraryVisited_) {
         musicLibraryVisited_ = true;
+        musicSectionUndecided_ = settings_.musicLibrarySection() < 0;
         musicLibraryView_.setSort(static_cast<musiclib::AlbumSort>(settings_.musicAlbumSort()));
+        musicLibraryView_.setPlaylistSort(static_cast<musiclib::AlbumSort>(settings_.musicPlaylistSort()));
         musicLibraryView_.openSection(musiclib::sectionFromSetting(settings_.musicLibrarySection()));
     } else {
         musicLibraryView_.refresh();
@@ -123,6 +148,8 @@ void App::openMusicTab() {
 }
 
 void App::openMusicSection(musiclib::Section s) {
+    musicSectionUndecided_ = false;
+    if (s == musiclib::Section::Playlists || s == musiclib::Section::Recent) refreshMusicPlaylists();
     musicLibraryView_.openSection(s);
     settings_.setMusicLibrarySection(static_cast<int>(musicLibraryView_.section()));
 }
@@ -139,9 +166,17 @@ void App::publishMusicLibrary() {
         }
         return;
     }
-    musicLibraryView_.update(musicIndex_.snapshot(), musicIndex_.progress(), musicIndex_.rootProgress());
+    const std::shared_ptr<const PlaylistTable> playlists = musicPlaylists_.table();
+    musicLibraryView_.update(musicIndex_.snapshot(), musicIndex_.progress(), musicIndex_.rootProgress(), playlists);
+    if (musicSectionUndecided_ && playlists->loaded) {
+        // The very first time: not an empty page.
+        musicSectionUndecided_ = false;
+        const bool any = std::any_of(playlists->lists.begin(), playlists->lists.end(), [](const PlaylistInfo& p) { return p.listed; });
+        if (!any && musicLibraryView_.section() == musiclib::Section::Playlists) musicLibraryView_.openSection(musiclib::Section::Recent);
+    }
 
     musiclib::FrameInput in;
+    in.placeName = musicPlaceName;
     in.textScale = settings_.uiTextScale();
     const int music = musicQueueTargetSlot();
     in.musicOpen = music >= 0;
@@ -161,6 +196,8 @@ void App::publishMusicLibrary() {
         if (!uploaded && musicCovers_.state(e.coverKey) == 1 && musicCovers_.get(e.coverKey, rgba)) {
             renderer_.updateLibraryCover(e.coverSlot, e.coverKey, rgba.data(), kMusicCoverPx);
             uploaded = true;
+        } else if (!e.parts.empty()) {
+            musicCovers_.requestMosaic(e.coverKey, e.parts, order++);
         } else {
             musicCovers_.requestAlbum(e.coverKey, e.cover, e.coverIsTrack, order++);
         }
@@ -266,20 +303,37 @@ void App::activateMusicHit(int hit) {
     if (view.snapshot() == nullptr) return;
     const MusicLibrary& lib = *view.snapshot()->library;
     if (hit >= musiclib::kHitSortFirst && hit < musiclib::kHitSortFirst + 3) {
-        view.setSort(static_cast<musiclib::AlbumSort>(hit - musiclib::kHitSortFirst));
-        settings_.setMusicAlbumSort(hit - musiclib::kHitSortFirst);
+        const int sort = hit - musiclib::kHitSortFirst;
+        if (view.section() == musiclib::Section::Playlists) {
+            view.setPlaylistSort(static_cast<musiclib::AlbumSort>(sort));
+            settings_.setMusicPlaylistSort(sort);
+        } else {
+            view.setSort(static_cast<musiclib::AlbumSort>(sort));
+            settings_.setMusicAlbumSort(sort);
+        }
         return;
     }
     if (const int item = musiclib::itemOfHit(hit); item >= 0) {
+        if (view.openShowAll(item)) return;
         const LibrarySubject s = librarySubjectOfItem(item);
-        if (hit >= musiclib::kHitItemQueue) {
-            addLibraryTracksToQueue(librarySubjectTracks(s), false);
+        if (hit >= musiclib::kHitItemRetry) {
+            retryMusicFolder(s.path);
+        } else if (hit >= musiclib::kHitItemRemove) {
+            removeMusicFolder(s.path);
+        } else if (hit >= musiclib::kHitItemQueue) {
+            addLibraryPathsToQueue(librarySubjectPaths(s), false);
         } else if (hit >= musiclib::kHitItemPlay) {
             playLibrarySubject(s, LibraryStart::Play);
         } else if (s.kind == musiclib::Subject::Album) {
             view.openAlbum(s.id);
         } else if (s.kind == musiclib::Subject::Artist) {
             view.openArtist(s.id);
+        } else if (s.kind == musiclib::Subject::Playlist) {
+            view.openPlaylist(s.id);
+        } else if (s.kind == musiclib::Subject::PlaylistSong) {
+            playLibraryPlaylist(s.id, s.at, LibraryStart::Song);
+        } else if (s.kind == musiclib::Subject::Folder) {
+            showInFiles({s.path, {}});
         } else if (s.kind == musiclib::Subject::Song) {
             int at = 0;
             const std::vector<uint32_t> songs = view.songsAround(item, at);
@@ -291,7 +345,7 @@ void App::activateMusicHit(int hit) {
     switch (hit) {
         case musiclib::kHitPlay: playLibrarySubject(page, LibraryStart::Play); break;
         case musiclib::kHitShuffle: playLibrarySubject(page, LibraryStart::Shuffle); break;
-        case musiclib::kHitAddQueue: addLibraryTracksToQueue(librarySubjectTracks(page), false); break;
+        case musiclib::kHitAddQueue: addLibraryPathsToQueue(librarySubjectPaths(page), false); break;
         case musiclib::kHitMore: openLibraryMenu(page); break;
         case musiclib::kHitArtistLink:
             if (const int a = view.linkArtist(); a >= 0) view.openArtist(lib.artists()[static_cast<std::size_t>(a)].id);
@@ -300,6 +354,8 @@ void App::activateMusicHit(int hit) {
             musicIndex_.rescan();
             showNotice("Checking for new music");
             break;
+        case musiclib::kHitAddFolder: startMusicFolderPick(); break;
+        case musiclib::kHitRetry: retryMusicPage(); break;
         default: break;
     }
 }
@@ -310,6 +366,7 @@ App::LibrarySubject App::librarySubjectOfPage() const {
     const musiclib::Page& p = musicLibraryView_.page();
     if (p.kind == musiclib::Page::Kind::Album) s.kind = musiclib::Subject::Album;
     else if (p.kind == musiclib::Page::Kind::Artist) s.kind = musiclib::Subject::Artist;
+    else if (p.kind == musiclib::Page::Kind::Playlist) s.kind = musiclib::Subject::Playlist;
     s.id = p.id;
     return s;
 }
@@ -327,6 +384,17 @@ App::LibrarySubject App::librarySubjectOfItem(int item) const {
     } else if (const int t = musicLibraryView_.trackAt(item); t >= 0) {
         s.kind = musiclib::Subject::Song;
         s.path = lib.track(static_cast<uint32_t>(t)).path;
+    } else if (const PlaylistInfo* p = musicLibraryView_.playlistAt(item)) {
+        s.kind = musiclib::Subject::Playlist;
+        s.id = p->id;
+    } else if (const int k = musicLibraryView_.playlistSongAt(item); k >= 0 && musicLibraryView_.pagePlaylist() != nullptr) {
+        s.kind = musiclib::Subject::PlaylistSong;
+        s.id = musicLibraryView_.page().id;
+        s.path = musicLibraryView_.pagePlaylist()->songs[static_cast<std::size_t>(k)].path;
+        s.at = k;
+    } else if (const int f = musicLibraryView_.folderAt(item); f >= 0) {
+        s.kind = musiclib::Subject::Folder;
+        s.path = musicLibraryView_.snapshot()->roots[static_cast<std::size_t>(f)].path;
     }
     return s;
 }
@@ -338,11 +406,27 @@ std::vector<uint32_t> App::librarySubjectTracks(const LibrarySubject& s) const {
         case musiclib::Subject::Album: return musiclib::albumTracks(lib, lib.albumById(s.id));
         case musiclib::Subject::Artist: return musiclib::artistTracks(lib, lib.artistById(s.id));
         case musiclib::Subject::Song:
+        case musiclib::Subject::PlaylistSong:
             if (const int t = lib.find(s.path); t >= 0) return {static_cast<uint32_t>(t)};
             break;
+        case musiclib::Subject::Playlist:
+        case musiclib::Subject::Folder:
         case musiclib::Subject::Nothing: break;
     }
     return {};
+}
+
+std::vector<std::string> App::librarySubjectPaths(const LibrarySubject& s) const {
+    if (musicLibraryView_.snapshot() == nullptr) return {};
+    if (s.kind == musiclib::Subject::Playlist || s.kind == musiclib::Subject::PlaylistSong) {
+        const PlaylistInfo* p = musicLibraryView_.playlist(s.id);
+        if (p == nullptr) return {};
+        if (s.kind == musiclib::Subject::Playlist) return musiclib::planPlaylist(musicLibraryView_, *p, -1).paths;
+        const musiclib::StartPlan plan = musiclib::planPlaylist(musicLibraryView_, *p, s.at);
+        return plan.paths.empty() || plan.paths[static_cast<std::size_t>(plan.at)] != s.path ? std::vector<std::string>{}
+                                                                                            : std::vector<std::string>{s.path};
+    }
+    return musiclib::planStart(*musicLibraryView_.snapshot(), librarySubjectTracks(s), -1).paths;
 }
 
 MusicSource App::librarySubjectSource(const LibrarySubject& s) const {
@@ -355,7 +439,72 @@ MusicSource App::librarySubjectSource(const LibrarySubject& s) const {
 }
 
 void App::playLibrarySubject(const LibrarySubject& s, LibraryStart how) {
-    playLibraryTracks(librarySubjectTracks(s), -1, how, librarySubjectSource(s));
+    if (s.kind == musiclib::Subject::Playlist) playLibraryPlaylist(s.id, -1, how);
+    else playLibraryTracks(librarySubjectTracks(s), -1, how, librarySubjectSource(s));
+}
+
+void App::supersedeMusicOpens() {
+#ifdef PIXELVR_HAVE_MEDIA
+    clearPendingPlayFolder();
+    if (panelPlaylistOpen_) {
+        panelPlaylistOpen_->playlist->cancelled.store(true, std::memory_order_release);
+        panelPlaylistOpen_.reset();
+    }
+    if (folderPlayJob_) {
+        folderPlayJob_->cancelled.store(true);
+        folderPlayJob_.reset();
+    }
+#endif
+}
+
+bool App::playLibraryPlaylist(uint64_t id, int clicked, LibraryStart how) {
+#ifdef PIXELVR_HAVE_MEDIA
+    const PlaylistInfo* p = musicLibraryView_.playlist(id);
+    if (p == nullptr) return false;
+    std::vector<int> rows;  // that can be played now
+    for (int i = 0; i < static_cast<int>(p->songs.size()); ++i) {
+        if (musicLibraryView_.playlistSongAvailable(p->songs[static_cast<std::size_t>(i)])) rows.push_back(i);
+    }
+    const bool gone = clicked >= 0 && std::find(rows.begin(), rows.end(), clicked) == rows.end();
+    if (rows.empty() || gone || !p->available) {
+        showNotice(p->pending ? "The playlist is still being read" : "This music can't be reached right now", true);
+        return false;
+    }
+    int row = clicked >= 0 ? clicked : rows.front();
+    if (how != LibraryStart::Song) {
+        const bool shuffle = how == LibraryStart::Shuffle;
+        if (settings_.musicShuffle() != shuffle) settings_.setMusicShuffle(shuffle);
+        if (shuffle) {
+            static std::mt19937 rng{std::random_device{}()};
+            row = rows[std::uniform_int_distribution<std::size_t>(0, rows.size() - 1)(rng)];
+        }
+    }
+    const PlaylistStart start{row, p->songs[static_cast<std::size_t>(row)].path};
+    const std::string path = p->path;
+    supersedeMusicOpens();
+    int slot = isMusicScreen(selectedScreen_) ? selectedScreen_ : -1;
+    for (int i = 0; i < VulkanRenderer::kMaxVideoSlots && slot < 0; ++i) {
+        if (isMusicScreen(i)) slot = i;
+    }
+    if (slot < 0) {
+        readPlaylistForPanel(path, start, /*keepHub=*/true);
+        return true;
+    }
+    pendingMusicSourcePath_ = path;
+    pendingMusicSource_ = {MusicSource::Kind::Playlist, 0, path, p->name};
+    pendingPlaylistStart_ = start;
+    loadMedia(path, slot);
+    if (!lastLoadFailed_) return true;
+    pendingMusicSourcePath_.clear();
+    pendingMusicSource_ = {};
+    pendingPlaylistStart_ = {};
+    return false;
+#else
+    (void)id;
+    (void)clicked;
+    (void)how;
+    return false;
+#endif
 }
 
 bool App::playLibraryTracks(const std::vector<uint32_t>& tracks, int clicked, LibraryStart how, const MusicSource& source) {
@@ -377,15 +526,7 @@ bool App::playLibraryTracks(const std::vector<uint32_t>& tracks, int clicked, Li
     }
     const std::string path = plan.paths[static_cast<std::size_t>(plan.at)];
     // As playFromBrowser: this is the newest thing the user opened; nothing still being read replaces it.
-    clearPendingPlayFolder();
-    if (panelPlaylistOpen_) {
-        panelPlaylistOpen_->playlist->cancelled.store(true, std::memory_order_release);
-        panelPlaylistOpen_.reset();
-    }
-    if (folderPlayJob_) {
-        folderPlayJob_->cancelled.store(true);
-        folderPlayJob_.reset();
-    }
+    supersedeMusicOpens();
     int slot = isMusicScreen(selectedScreen_) ? selectedScreen_ : -1;
     for (int i = 0; i < VulkanRenderer::kMaxVideoSlots && slot < 0; ++i) {
         if (isMusicScreen(i)) slot = i;
@@ -415,10 +556,9 @@ bool App::playLibraryTracks(const std::vector<uint32_t>& tracks, int clicked, Li
 #endif
 }
 
-bool App::addLibraryTracksToQueue(const std::vector<uint32_t>& tracks, bool playNext) {
+bool App::addLibraryPathsToQueue(const std::vector<std::string>& paths, bool playNext) {
     const int slot = musicQueueTargetSlot();
-    if (slot < 0 || musicLibraryView_.snapshot() == nullptr) return false;
-    const std::vector<std::string> paths = musiclib::planStart(*musicLibraryView_.snapshot(), tracks, -1).paths;
+    if (slot < 0) return false;
     if (paths.empty()) {
         showNotice("This music can't be reached right now", true);
         return false;
@@ -431,20 +571,101 @@ bool App::addLibraryTracksToQueue(const std::vector<uint32_t>& tracks, bool play
 }
 
 // ---------------------------------------------------------------------------
+// Library folders
+
+std::string App::musicPlaceName(const std::string& path) {
+    if (path.rfind("/run/media/", 0) == 0) {
+        const std::string card = sdCardMount();
+        if (card.empty()) return {};
+        return path == card || path.rfind(card + "/", 0) == 0 ? "SD card" : "USB drive";
+    }
+    if (path.empty() || path[0] == '/') return {};
+    SmbCredentialsManager::LoginTarget t;
+    return SmbCredentialsManager::instance().loginTargetFor(path, t) ? t.label : std::string();
+}
+
+std::string App::musicFolderReason(const std::string& path) const {
+    std::string root;
+    switch (checkMusicRoot(path, &root)) {
+        case MusicRootCheck::Ok: break;
+        case MusicRootCheck::Private: return "Vault folders can't be in the music library";
+        case MusicRootCheck::HasLogin: return "This address can't be in the music library";
+        case MusicRootCheck::Invalid:
+        case MusicRootCheck::AlreadyIncluded: return path.empty() || path[0] == '/' ? "This folder can't be added" : "Open a folder of a share";
+    }
+    const std::string covering = musicIndex_.rootCovering(root);
+    if (covering == root) return "This folder is in the music library already";
+    if (!covering.empty()) return "It is part of \"" + musiclib::folderName(covering) + "\", which is in the library already";
+    if (removableMissing(root)) return "The drive was removed";
+    return {};
+}
+
+bool App::addMusicFolder(const std::string& path) {
+    if (const std::string why = musicFolderReason(path); !why.empty()) {
+        showNotice(why, true);
+        return false;
+    }
+    if (musicIndex_.addRoot(path) != MusicRootCheck::Ok) {
+        showNotice("This folder can't be added", true);
+        return false;
+    }
+    showNotice("\"" + musiclib::folderName(path) + "\" is in the music library now");
+    PIXELVR_LOG_INFO("Music library: a folder was added");
+    return true;
+}
+
+void App::removeMusicFolder(const std::string& path) {
+    musicIndex_.removeRoot(path);
+    showNotice("\"" + musiclib::folderName(path) + "\" left the music library. No file was deleted.");
+    PIXELVR_LOG_INFO("Music library: a folder was removed");
+}
+
+void App::retryMusicFolder(const std::string& path) {
+    const auto roots = musicIndex_.snapshot();
+    const bool login = std::any_of(roots->roots.begin(), roots->roots.end(), [&](const MusicRoot& r) {
+        return r.path == path && r.state == MusicRootState::NeedsLogin;
+    });
+    if (login) {
+        openShareLogin(path, SmbCredentialsManager::instance().loginRefused(path));
+        return;
+    }
+    musicIndex_.rescan(path);
+    showNotice("Checking \"" + musiclib::folderName(path) + "\"");
+}
+
+void App::retryMusicPage() {
+    if (musicLibraryView_.snapshot() == nullptr) return;
+    if (const int root = musicLibraryView_.blockedRoot(); root >= 0) {
+        retryMusicFolder(musicLibraryView_.snapshot()->roots[static_cast<std::size_t>(root)].path);
+        return;
+    }
+    const PlaylistInfo* p = musicLibraryView_.pagePlaylist();
+    if (p == nullptr) return;
+    if (isRemotePath(p->path) && SmbCredentialsManager::instance().loginBlocked(p->path)) {
+        openShareLogin(p->path.substr(0, p->path.find_last_of('/')), SmbCredentialsManager::instance().loginRefused(p->path));
+        return;
+    }
+    refreshMusicPlaylists();
+    showNotice("Looking for the playlist again");
+}
+
+// ---------------------------------------------------------------------------
 // Options
 
 void App::openLibraryMenu(const LibrarySubject& s) {
 #ifdef PIXELVR_HAVE_FREETYPE
     if (musicLibraryView_.snapshot() == nullptr) return;
-    const MusicSnapshot& snap = *musicLibraryView_.snapshot();
-    const MusicLibrary& lib = *snap.library;
+    const MusicLibrary& lib = *musicLibraryView_.snapshot()->library;
     const std::vector<uint32_t> tracks = librarySubjectTracks(s);
+    const PlaylistInfo* playlist = s.kind == musiclib::Subject::Playlist ? musicLibraryView_.playlist(s.id) : nullptr;
+    const bool there = !tracks.empty() || playlist != nullptr || s.kind == musiclib::Subject::PlaylistSong || s.kind == musiclib::Subject::Folder;
     musiclib::OptionsInput in;
-    in.subject = tracks.empty() ? musiclib::Subject::Nothing : s.kind;  // (gone meanwhile)
+    in.subject = there ? s.kind : musiclib::Subject::Nothing;  // (gone meanwhile)
     in.page = musicLibraryView_.page().kind;
     in.onOwnPage = s.ownPage;
     in.musicOpen = musicQueueTargetSlot() >= 0;
-    in.playable = std::any_of(tracks.begin(), tracks.end(), [&](uint32_t t) { return snap.available(t); });
+    in.playable = !librarySubjectPaths(s).empty();
+    in.hasAlbum = !tracks.empty();
     int artist = -1;
     std::string name = "Music";
     if (in.subject == musiclib::Subject::Album) {
@@ -457,6 +678,17 @@ void App::openLibraryMenu(const LibrarySubject& s) {
     } else if (in.subject == musiclib::Subject::Artist) {
         name = lib.artists()[static_cast<std::size_t>(lib.artistById(s.id))].name;
         if (name.empty()) name = "Unknown Artist";
+    } else if (playlist != nullptr) {
+        name = playlist->name;
+        in.linked = playlist->linked;
+        in.playable = in.playable && playlist->available;
+    } else if (in.subject == musiclib::Subject::PlaylistSong) {
+        if (!tracks.empty()) artist = musiclib::artistOfTrack(lib, static_cast<int>(tracks.front()));
+        const PlaylistInfo* of = musicLibraryView_.playlist(s.id);
+        name = !tracks.empty() ? lib.track(tracks.front()).title
+               : of != nullptr && s.at < static_cast<int>(of->songs.size()) ? of->songs[static_cast<std::size_t>(s.at)].title : "Song";
+    } else if (in.subject == musiclib::Subject::Folder) {
+        name = musiclib::folderName(s.path);
     }
     in.hasArtist = artist >= 0;
     in.ownArtistPage = artist >= 0 && artist == musicLibraryView_.pageArtist();
@@ -483,13 +715,14 @@ void App::chooseLibraryMenu(const std::string& opt, XrInputState& in) {
     actionMenu_.visible = false;
     in.select = in.togglePlay = false;  // (a page or picker it opens must not take this press)
     if (musicLibraryView_.snapshot() == nullptr) return;
-    const MusicSnapshot& snap = *musicLibraryView_.snapshot();
-    const MusicLibrary& lib = *snap.library;
+    const MusicLibrary& lib = *musicLibraryView_.snapshot()->library;
     const LibrarySubject s = musicMenuSubject_;
     const std::vector<uint32_t> tracks = librarySubjectTracks(s);
     const C c = musiclib::commandFromName(opt);
-    const bool general = c == C::SortName || c == C::SortArtist || c == C::SortNewest || c == C::CheckForNew;
-    if (!general && tracks.empty()) {
+    const PlaylistInfo* playlist = s.kind == musiclib::Subject::Playlist || s.kind == musiclib::Subject::PlaylistSong
+                                       ? musicLibraryView_.playlist(s.id) : nullptr;
+    const bool general = c == C::SortName || c == C::SortArtist || c == C::SortNewest || c == C::CheckForNew || c == C::AddFolder;
+    if (!general && tracks.empty() && playlist == nullptr && s.kind != musiclib::Subject::Folder) {
         showNotice("The library changed meanwhile: choose it again", true);
         return;
     }
@@ -497,10 +730,13 @@ void App::chooseLibraryMenu(const std::string& opt, XrInputState& in) {
         case C::Open:
             if (s.kind == musiclib::Subject::Album) musicLibraryView_.openAlbum(s.id);
             else if (s.kind == musiclib::Subject::Artist) musicLibraryView_.openArtist(s.id);
+            else if (s.kind == musiclib::Subject::Playlist) musicLibraryView_.openPlaylist(s.id);
             break;
         case C::Play: {
             const int item = musicLibraryView_.focusedItem();
-            if (s.kind != musiclib::Subject::Song) {
+            if (s.kind == musiclib::Subject::PlaylistSong) {
+                playLibraryPlaylist(s.id, s.at, LibraryStart::Song);
+            } else if (s.kind != musiclib::Subject::Song) {
                 playLibrarySubject(s, LibraryStart::Play);
             } else if (musicLibraryView_.trackAt(item) == static_cast<int>(tracks.front())) {
                 activateMusicHit(musiclib::kHitItem + item);  // what A does on its row: the list from here
@@ -510,19 +746,26 @@ void App::chooseLibraryMenu(const std::string& opt, XrInputState& in) {
             break;
         }
         case C::Shuffle: playLibrarySubject(s, LibraryStart::Shuffle); break;
-        case C::PlayNext: addLibraryTracksToQueue(tracks, true); break;
-        case C::AddToQueue: addLibraryTracksToQueue(tracks, false); break;
-        case C::AddToPlaylist: openPlaylistPicker(musiclib::planStart(snap, tracks, -1).paths); break;
-        case C::GoToAlbum: musicLibraryView_.openAlbum(lib.albums()[lib.albumOf(tracks.front())].id); break;
+        case C::PlayNext: addLibraryPathsToQueue(librarySubjectPaths(s), true); break;
+        case C::AddToQueue: addLibraryPathsToQueue(librarySubjectPaths(s), false); break;
+        case C::AddToPlaylist: openPlaylistPicker(librarySubjectPaths(s)); break;
+        case C::GoToAlbum:
+            if (!tracks.empty()) musicLibraryView_.openAlbum(lib.albums()[lib.albumOf(tracks.front())].id);
+            break;
         case C::GoToArtist: {
-            const int a = s.kind == musiclib::Subject::Song ? musiclib::artistOfTrack(lib, static_cast<int>(tracks.front()))
+            const int a = s.kind != musiclib::Subject::Album && !tracks.empty() ? musiclib::artistOfTrack(lib, static_cast<int>(tracks.front()))
                                                             : musiclib::artistOfAlbum(lib, lib.albumById(s.id));
             if (a >= 0) musicLibraryView_.openArtist(lib.artists()[static_cast<std::size_t>(a)].id);
             break;
         }
         case C::ShowInFiles: {
+            if (s.kind == musiclib::Subject::Folder) {
+                showInFiles({s.path, {}});
+                break;
+            }
             std::vector<std::string> paths;
-            for (const uint32_t t : tracks) paths.push_back(lib.track(t).path);
+            if (s.kind == musiclib::Subject::PlaylistSong) paths.push_back(s.path);
+            else for (const uint32_t t : tracks) paths.push_back(lib.track(t).path);
             showInFiles(musiclib::filesPlace(paths));
             break;
         }
@@ -530,8 +773,25 @@ void App::chooseLibraryMenu(const std::string& opt, XrInputState& in) {
         case C::SortArtist:
         case C::SortNewest: activateMusicHit(musiclib::kHitSortFirst + static_cast<int>(c) - static_cast<int>(C::SortName)); break;
         case C::CheckForNew:
+            if (s.kind == musiclib::Subject::Folder) {
+                retryMusicFolder(s.path);
+                break;
+            }
             musicIndex_.rescan();
             showNotice("Checking for new music");
+            break;
+        case C::AddFolder: startMusicFolderPick(); break;
+        case C::RemoveFromLibrary: removeMusicFolder(s.path); break;
+        case C::RemoveFromPlaylists: changePlaylistLibrary(PlaylistLibraryAction::RemoveLink, playlist->path); break;
+        case C::Rename:
+            openKeyboard("Rename Playlist", playlist->name, false, in, [this, path = playlist->path](const std::string& name) {
+                changePlaylistLibrary(PlaylistLibraryAction::RenameFile, path, name);
+            });
+            textEntry_.enterLabel = "Rename";
+            break;
+        case C::Delete:
+            askConfirm("Delete Playlist?", "\"" + playlist->name + "\" is deleted permanently. The songs stay.", "Yes, Delete",
+                       [this, path = playlist->path] { changePlaylistLibrary(PlaylistLibraryAction::DeleteFile, path); });
             break;
         case C::Cancel: break;
     }

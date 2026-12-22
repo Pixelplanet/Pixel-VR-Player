@@ -3964,7 +3964,7 @@ int VulkanRenderer::railSubCount() const {
     if (musicLibVisible_) return musiclib::kSectionCount;
     if (downloadsVisible_) return 3;
     if (settingsVisible_) return vaultUnlocked_ ? 7 : 6;
-    return vaultUnlocked_ ? 8 : 7;
+    return (vaultUnlocked_ ? 8 : 7) - (hub::gRail.music ? 1 : 0);  // (Playlists are on the Music tab then)
 }
 
 int VulkanRenderer::railActiveSub() const {
@@ -3975,7 +3975,8 @@ int VulkanRenderer::railActiveSub() const {
     }
     if (downloadsVisible_) return downloadsFilter_;
     if (musicLibVisible_) return musicLib_.sectionPos;
-    return (browserQuickFilter_ >= 0 && browserQuickFilter_ < railSubCount()) ? browserQuickFilter_ : -1;
+    const int pos = hub_rail::filesPosOf(browserQuickFilter_, hub::gRail.music);
+    return (pos >= 0 && pos < railSubCount()) ? pos : -1;
 }
 
 int VulkanRenderer::headerButtonAbove(const std::vector<int>& ids) const {
@@ -5369,8 +5370,8 @@ bool VulkanRenderer::initText() {
         textSetBold_ = textSet_;
     }
 
-    // Pre-allocate descriptor sets for the 12 card thumbnail slots
-    for (int i = 0; i < 12; ++i) {
+    // Pre-allocate descriptor sets for the card thumbnail slots
+    for (int i = 0; i < kCardThumbSlots; ++i) {
         da.descriptorSetCount = 1;
         da.pSetLayouts = &textSetLayout_;
         if (vkAllocateDescriptorSets(device_, &da, &cardThumbs_[i].set) == VK_SUCCESS) {
@@ -12755,7 +12756,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
         const float* fileSubY = hub::kFilesSubY;
         const bool isSet = (activeMainTab == 2);
         const int subCount = railSubCount();
-        int activeSubTab = browserQuickFilter_;
+        int activeSubTab = hub_rail::filesPosOf(browserQuickFilter_, hub::gRail.music);
         if (activeMainTab == 1) {
             activeSubTab = downloadsFilter_;
         } else if (activeMainTab == 2) {
@@ -12785,7 +12786,8 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                 const UiShape qIcons[8] = {UiShape::Home, UiShape::CurvedDisplay, UiShape::Speaker,
                                            UiShape::List, UiShape::Globe, UiShape::Download, UiShape::Star,
                                            UiShape::Lock};
-                drawUiElement(vpPanel, -0.825f, sy, tok::kIconM, tok::kIconM, qIcons[sub],
+                drawUiElement(vpPanel, -0.825f, sy, tok::kIconM, tok::kIconM,
+                              qIcons[hub_rail::filesPlaceAt(sub, hub::gRail.music)],
                               subAct ? accentTextCol : slateIconCol);
             } else if (activeMainTab == hub::kMusicPage) {
                 // Playlists, Recent, Albums, Artists, Folders.
@@ -13010,7 +13012,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
             auto isCard = [](const LE& e) { return e.kind == LE::Kind::Card; };
             // Song rows: the number's column, and the add-to-queue column at the right end (all rows keep it free
             // while music is open, so nothing moves with the focus).
-            const float numberW = std::max(0.040f, 1.9f * tok::kTextCaption * uiTextScale_);
+            const float numberW = musiclib::songNumberWidth(uiTextScale_);
             const bool musicLibQueueColumn = std::any_of(mf.elements.begin(), mf.elements.end(), [](const LE& e) {
                 return e.kind == LE::Kind::SongRow && e.actionHit >= 0;
             });
@@ -13022,12 +13024,12 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
             if (dt <= 0.0f || dt > 0.1f) dt = 0.016f;
             sLastAnimT = animNow;
             for (const LE& e : mf.elements) {
-                if (!isCard(e) || e.coverSlot < 0 || e.coverSlot >= 12) continue;
+                if (!isCard(e) || e.coverSlot < 0 || e.coverSlot >= kCardThumbSlots) continue;
                 float& a = cardHoverAnim_[e.coverSlot];
                 a += ((e.focused ? 1.0f : 0.0f) - a) * std::clamp(14.0f * dt, 0.0f, 1.0f);
             }
             auto elementVp = [&](const LE& e) -> Mat4 {
-                const float a = isCard(e) && e.coverSlot >= 0 && e.coverSlot < 12 ? cardHoverAnim_[e.coverSlot] : 0.0f;
+                const float a = isCard(e) && e.coverSlot >= 0 && e.coverSlot < kCardThumbSlots ? cardHoverAnim_[e.coverSlot] : 0.0f;
                 if (a < 0.002f) return vpPanel;
                 const float k = 1.0f + 0.025f * a;
                 return multiply(vpPanel, multiply(translation(Vec3{e.r.cx, e.r.cy, 0.0f}),
@@ -13038,6 +13040,10 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                     case LE::Icon::Shuffle: return UiShape::Shuffle;
                     case LE::Icon::QueueAdd: return UiShape::QueueAdd;
                     case LE::Icon::More: return UiShape::More;
+                    case LE::Icon::AddFolder:
+                    case LE::Icon::Folder: return UiShape::Files;
+                    case LE::Icon::Refresh: return UiShape::RotateCw;
+                    case LE::Icon::Share: return UiShape::Globe;
                     default: return UiShape::Play;
                 }
             };
@@ -13058,6 +13064,22 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                 return b;
             };
             const float dimText[4] = {slateCol[0], slateCol[1], slateCol[2], 0.55f};
+            // A library folder's row: its texts from the left, the song count and state in a column of their own.
+            struct FolderColumns {
+                float textX = 0.0f, textW = 0.0f, stateX = 0.0f, stateW = 0.0f;
+            };
+            auto folderColumns = [&](const LE& e) {
+                FolderColumns c;
+                float right = e.r.right() - 0.020f;
+                for (const LE& b : mf.elements) {  // (its buttons)
+                    if (b.kind == LE::Kind::Button && std::fabs(b.r.cy - e.r.cy) < 0.001f) right = std::min(right, b.r.left() - 0.018f);
+                }
+                c.textX = e.r.left() + 0.110f;
+                c.stateX = e.r.left() + 0.600f;
+                c.textW = c.stateX - 0.024f - c.textX;
+                c.stateW = right - c.stateX;
+                return c;
+            };
 
             // ---- Shapes ----
             if (mf.divider) {
@@ -13090,6 +13112,19 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                     case LE::Kind::ArtistRow:
                         drawControl(vpE, r, st, tok::kRadiusM, glassCardT.data());
                         break;
+                    case LE::Kind::FolderRow: {
+                        drawControl(vpPanel, r, st, tok::kRadiusM, glassCardT.data());
+                        drawUiElement(vpPanel, r.cx - r.hw + 0.055f, r.cy, tok::kIconL, tok::kIconL, iconOf(e.icon),
+                                      e.warn ? tok::kWarning.text.data() : accentTextCol);
+                        if (e.progress >= 0.0f) {
+                            const FolderColumns c = folderColumns(e);
+                            const float y = r.cy - r.hh + 0.009f, hw = 0.5f * c.stateW;
+                            drawUiElement(vpPanel, c.stateX + hw, y, hw, 0.0025f, UiShape::RoundedBox, kGlassDivider, 1.0f);
+                            const float done = std::max(0.004f, hw * e.progress);
+                            drawUiElement(vpPanel, c.stateX + done, y, done, 0.0025f, UiShape::RoundedBox, themeAccentCol, 1.0f);
+                        }
+                        break;
+                    }
                     case LE::Kind::SongRow: {
                         if (rowAbove) {
                             drawUiElement(vpPanel, r.cx, r.cy + r.hh, r.hw - 0.010f, 0.0006f, UiShape::RoundedBox, kGlassDivider, 1.0f);
@@ -13171,8 +13206,8 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                         bindPipe(uiPipeline_);
                     }
                 }
-                if (e.offline && e.picture.hw > 0.0f) {
-                    const float hw = 0.5f * measureString(scDetail, "Offline") + 0.012f;
+                if (!e.tag.empty() && e.picture.hw > 0.0f) {
+                    const float hw = std::min(0.5f * measureString(scDetail, e.tag) + 0.012f, pic.hw - 0.010f);
                     const float hh = 0.5f * tok::kTextCaption * uiTextScale_ + 0.005f;
                     const float rim[4] = {1.0f, 1.0f, 1.0f, 0.14f};
                     drawBox(vpE, pic.cx - pic.hw + 0.010f + hw, pic.cy + pic.hh - 0.010f - hh, hw, hh, tok::kBadgeBg.data(),
@@ -13259,12 +13294,14 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                         const float x = r.cx - r.hw + 0.010f, w = 2.0f * r.hw - 0.020f;
                         const float capH = tok::kTextCaption * uiTextScale_, titleH = tok::kTextSecondary * uiTextScale_;
                         const float textTop = r.cy + r.hh - 0.010f - musiclib::kCardCover;
-                        const float gap = std::max(0.0f, (textTop - (r.cy - r.hh) - titleH - 2.0f * capH) / 4.0f);
+                        const float textRoom = textTop - (r.cy - r.hh);
+                        const float gap = std::clamp((textRoom - titleH - 2.0f * capH) / 4.0f, 0.004f, e.line3.empty() ? 0.008f : 1.0f);
                         const float* titleCol = e.dimmed ? dimText : themeTextCol;
                         const float* lineCol = e.dimmed ? dimText : slateCol;
-                        // A long title takes a second line where it can be broken; the year line goes then.
+                        // A long title takes a second line where it can be broken and there is room for it; the
+                        // year line goes then.
                         std::size_t cut = 0;
-                        if (measureString(scSub, e.title) > w) {
+                        if (textRoom >= 2.0f * titleH + capH + 0.012f && measureString(scSub, e.title) > w) {
                             for (std::size_t k = 1; k + 1 < e.title.size(); ++k) {
                                 if (e.title[k] != ' ') continue;
                                 if (measureString(scSub, e.title.substr(0, k)) > w) break;
@@ -13272,7 +13309,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                             }
                         }
                         if (cut > 0) {
-                            const float g2 = std::max(0.0f, (textTop - (r.cy - r.hh) - 2.0f * titleH - capH) / 4.0f);
+                            const float g2 = std::clamp((textRoom - 2.0f * titleH - capH) / 4.0f, 0.0f, e.line3.empty() ? 0.008f : 1.0f);
                             float y = textTop - g2 - 0.5f * titleH;
                             drawFit(x, y, w, scSub, titleCol, e.title.substr(0, cut));
                             y -= titleH + g2;
@@ -13305,7 +13342,8 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                         }
                         const float right = musicLibQueueColumn ? r.cx + r.hw - 0.072f : r.cx + r.hw - 0.014f;
                         float w = e.length.empty() ? 0.0f : drawRight(right, r.cy, 0.16f, scDetail, sub, e.length);
-                        const float x = e.number.empty() ? left + (e.playing ? numberW + 0.012f : 0.004f) : left + numberW + 0.012f;
+                        const float x = e.picture.hw > 0.0f ? e.picture.right() + 0.014f
+                                        : e.number.empty() ? left + (e.playing ? numberW + 0.012f : 0.004f) : left + numberW + 0.012f;
                         const float room = std::max(0.05f, right - w - 0.018f - x);
                         // The title first; what it adds (a guest, the album) gets what is left, if that is enough.
                         const std::string title = truncateString(scSub, room, e.title);
@@ -13315,6 +13353,17 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                         if (!e.line2.empty() && rest > 0.10f) {
                             drawFit(x + tw + 0.016f, r.cy, rest, scDetail, sub, truncateString(scDetail, rest, e.line2));
                         }
+                        break;
+                    }
+                    case LE::Kind::FolderRow: {
+                        const FolderColumns c = folderColumns(e);
+                        const float upper = r.cy + 0.55f * (0.5f * tok::kTextBody * uiTextScale_ + 0.009f);
+                        const float lower = r.cy - 0.75f * (0.5f * tok::kTextBody * uiTextScale_ + 0.009f);
+                        drawFit(c.textX, upper, c.textW, scStd, themeTextCol, truncateString(scStd, c.textW, e.title));
+                        drawFit(c.textX, lower, c.textW, scDetail, slateCol, truncateString(scDetail, c.textW, e.line2));
+                        drawFit(c.stateX, upper, c.stateW, scSub, themeTextCol, truncateString(scSub, c.stateW, e.line3));
+                        const float* col = e.warn ? tok::kWarning.text.data() : (e.progress >= 0.0f ? accentTextCol : slateCol);
+                        drawFit(c.stateX, lower, c.stateW, scDetail, col, truncateString(scDetail, c.stateW, e.status));
                         break;
                     }
                     case LE::Kind::Heading:
@@ -13328,7 +13377,8 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                                         truncateString(scSub, 2.0f * r.hw - 0.020f, e.title));
                         break;
                     case LE::Kind::Info:
-                        drawFitCentered(r.cx, r.cy, 2.0f * r.hw, scDetail, slateCol, truncateString(scDetail, 2.0f * r.hw, e.title));
+                        drawFitCentered(r.cx, r.cy, 2.0f * r.hw, scDetail, e.warn ? tok::kWarning.text.data() : slateCol,
+                                        truncateString(scDetail, 2.0f * r.hw, e.title));
                         break;
                     case LE::Kind::SortSegment: {
                         const float w = 2.0f * r.hw - 0.010f;
@@ -13343,11 +13393,11 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                     }
                     default: break;
                 }
-                if (e.offline && e.picture.hw > 0.0f) {
-                    const float hw = 0.5f * measureString(scDetail, "Offline") + 0.012f;
+                if (!e.tag.empty() && e.picture.hw > 0.0f) {
+                    const float hw = std::min(0.5f * measureString(scDetail, e.tag) + 0.012f, e.picture.hw - 0.010f);
                     const float hh = 0.5f * tok::kTextCaption * uiTextScale_ + 0.005f;
-                    drawFitCentered(e.picture.left() + 0.010f + hw, e.picture.top() - 0.010f - hh, 2.0f * hw, scDetail, themeTextCol,
-                                    "Offline");
+                    drawFitCentered(e.picture.left() + 0.010f + hw, e.picture.top() - 0.010f - hh, 2.0f * hw - 0.016f, scDetail,
+                                    themeTextCol, e.tag);
                 }
                 curTextVp = &vpPanel;
                 if (std::fabs(e.r.cy - musiclib::kHeaderY) < 0.001f) headerRight = std::max(headerRight, e.r.right());
@@ -13358,7 +13408,11 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
             }
             if (!mf.message.empty()) {
                 withHeadingFont([&] { drawFitCentered(kContentCx, -0.010f, 1.20f, scHeader, themeTextCol, mf.message); });
-                drawFitCentered(kContentCx, -0.080f, 1.26f, fitStep(scSub, 1.26f, mf.messageLine), slateCol, mf.messageLine);
+                const float lineSc = std::min(fitStep(scSub, 1.26f, mf.messageLine), fitStep(scSub, 1.26f, mf.messageLine2));
+                drawFitCentered(kContentCx, -0.080f, 1.26f, lineSc, slateCol, mf.messageLine);
+                if (!mf.messageLine2.empty()) {
+                    drawFitCentered(kContentCx, -0.080f - 1.12f * tok::kTextSecondary * uiTextScale_, 1.26f, lineSc, slateCol, mf.messageLine2);
+                }
             }
             // The bottom line: a notice, else the first scan's progress, else the focused item's whole name.
             const float statusW = hints.left - 0.02f - (-0.45f);
@@ -13678,10 +13732,11 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
             // Places, named like the folder path names them ("Home"); "Download folder", not a second "Downloads".
             drawFit(-0.855f, hub::railDividerY() - 0.015f, 0.34f, scDetail, slateCol, "PLACES");
             const char* qLabels[8] = {"Home", "Videos", "Music", "Playlists", "Network", "Download folder", "Bookmarks", "Vault"};
-            const int qCount = vaultUnlocked_ ? 8 : 7;
+            const int qCount = railSubCount();
             for (int sub = 0; sub < qCount; ++sub) {
-                const float* col = (browserQuickFilter_ == sub) ? themeTextCol : slateCol;
-                drawFit(-0.790f, hub::subY(fileSubY[sub]), 0.28f, scSub, col, qLabels[sub]);
+                const int place = hub_rail::filesPlaceAt(sub, hub::gRail.music);
+                const float* col = (browserQuickFilter_ == place) ? themeTextCol : slateCol;
+                drawFit(-0.790f, hub::subY(fileSubY[sub]), 0.28f, scSub, col, qLabels[place]);
             }
 
             // Content header: folder path (hovered level in the accent colour)

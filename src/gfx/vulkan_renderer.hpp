@@ -2248,10 +2248,10 @@ private:
         VkDeviceSize uploadStagingSize = 0;
         bool uploadPending = false;
     };
-    // Slots 0..11: file browser cards; slot 12: timeline scrub preview.
-    static constexpr int kCardThumbSlots = 12;
-    static constexpr int kScrubThumbSlot = 12;
-    static constexpr int kSubPicThumbSlot = 13;  // + screen slot: that screen's subtitle picture
+    // First the file browser's cards (12) or the Music tab's covers, then the timeline's scrub preview.
+    static constexpr int kCardThumbSlots = musiclib::kCoverSlots;
+    static constexpr int kScrubThumbSlot = kCardThumbSlots;
+    static constexpr int kSubPicThumbSlot = kScrubThumbSlot + 1;  // + screen slot: that screen's subtitle picture
     static constexpr int kMiniPlayerThumbSlot = kSubPicThumbSlot + kMaxVideoSlots;
     static constexpr int kMusicPanelCoverSlot = kMiniPlayerThumbSlot + 1;  // the side panel's big cover
     static constexpr int kMusicScreenCoverSlot = kMusicPanelCoverSlot + 1;  // + screen: a music screen's cover
@@ -2369,7 +2369,7 @@ private:
     int webPointerSlot_ = -1;
     float webPointerU_ = 0.0f;
     float webPointerV_ = 0.0f;
-    float cardHoverAnim_[12]{};
+    float cardHoverAnim_[musiclib::kCoverSlots]{};
     // Motion: eased 0..1 states advanced once per frame (the layer pass, or
     // the first eye when the UI is drawn in-scene).
     float hubOpenAnim_ = 0.0f;                    // hub / modal scale-in

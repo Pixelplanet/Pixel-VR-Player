@@ -7,9 +7,12 @@
 // Positions are hub panel metres (x right, y up), as in the renderer's hub layout.
 
 #include "app/music_index.hpp"
+#include "app/music_playlists.hpp"
+#include "app/music_row_covers.hpp"
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -20,14 +23,15 @@ namespace pixelvr::musiclib {
 
 // The rail's list under "LIBRARY". The numbers are saved in the settings.
 enum class Section : int { Playlists = 0, Recent = 1, Albums = 2, Artists = 3, Folders = 4 };
-// The ones that exist so far, in rail order (Playlists and Recent come with stage 7c, Folders with 7d).
-inline constexpr std::array<Section, 2> kSections = {Section::Albums, Section::Artists};
+// In rail order.
+inline constexpr std::array<Section, 5> kSections = {Section::Playlists, Section::Recent, Section::Albums, Section::Artists,
+                                                     Section::Folders};
 inline constexpr int kSectionCount = static_cast<int>(kSections.size());
 const char* sectionName(Section s);
 int sectionPos(Section s);         // in kSections, -1 when it is not there
 Section sectionFromSetting(int v);  // the saved one, else the first
 
-enum class AlbumSort : int { Name = 0, Artist = 1, Newest = 2 };
+enum class AlbumSort : int { Name = 0, Artist = 1, Newest = 2 };  // (Playlists: Name or Newest)
 
 struct Rect {
     float cx = 0.0f, cy = 0.0f, hw = 0.0f, hh = 0.0f;
@@ -47,11 +51,14 @@ constexpr float kCardW = 0.2508f, kCardGap = 0.014f, kCardCover = 0.2308f, kCard
 constexpr float kPlayButton = 0.060f;      // the round Play button on a cover
 constexpr float kArtistPitch = 0.0925f;
 constexpr float kDividerX = -0.045f;       // album page: between the album and its songs
-constexpr int kCoverSlots = 12;            // pictures on view at most (the renderer's card slots)
+constexpr int kCoverSlots = 14;            // pictures on view at most (the renderer's card slots): a playlist's page
+constexpr float kRecentCardH = 0.355f, kRecentPitch = 0.361f, kCaptionBand = 0.052f;  // Recent: two rows fit exactly
+constexpr float kFolderRowH = 0.112f, kFolderPitch = 0.1245f;
 constexpr float kMinTarget = 0.053f;       // the smallest laser target, with its invisible edge
 constexpr float kHitPad = 0.004f;
 
 float cardHeight(float textScale);
+float songNumberWidth(float textScale);    // the number's column of a song row
 float songPitch(float textScale);
 
 // What the laser or a button press can be on. Items (albums, artists, songs of the page) are numbered.
@@ -64,42 +71,54 @@ enum Hit : int {
     kHitMore,
     kHitArtistLink,
     kHitCheckAgain,
+    kHitAddFolder,
+    kHitRetry,                 // Try Again / Sign In of an album or playlist that cannot be reached
     kHitItem = 1000,           // + item
     kHitItemPlay = 1000000,    // + item: the Play button on its cover
     kHitItemQueue = 2000000,   // + item: the add-to-queue button of a song row
+    kHitItemRemove = 3000000,  // + item: Remove of a library folder
+    kHitItemRetry = 4000000,   // + item: its Try Again / Sign In
 };
 int itemOfHit(int hit);        // any of the item ids; -1
 
 struct Page {
-    enum class Kind { Albums, Artists, Album, Artist } kind = Kind::Albums;
-    uint64_t id = 0;  // the album's / artist's
+    enum class Kind { Playlists, Recent, Albums, Artists, Folders,  // the sections' own
+                      RecentlyPlayed, RecentlyAdded, Album, Artist, Playlist } kind = Kind::Albums;
+    uint64_t id = 0;  // the album's / artist's / playlist's
     int focus = 0;    // item
-    int button = kHitNone;  // the focused button instead (album page, empty page)
+    int button = kHitNone;  // the focused button instead (album page, empty page, a folder's row)
     int firstLine = 0;
+    uint64_t key = 0;  // what was in focus (View::remember), and how many lines below the top
+    int above = 0;
 };
 
 // One thing on view.
 struct Element {
-    enum class Kind { Card, ArtistRow, SongRow, Heading, Cover, Title, Link, Info, Button, IconButton, SortSegment, EmptyIcon };
-    enum class Icon { None, Play, Shuffle, QueueAdd, More };
+    enum class Kind { Card, ArtistRow, SongRow, FolderRow, Heading, Cover, Title, Link, Info, Button, IconButton, SortSegment, EmptyIcon };
+    enum class Icon { None, Play, Shuffle, QueueAdd, More, AddFolder, Refresh, Folder, Share };
     Kind kind = Kind::Info;
     Rect r;
     int hit = kHitNone;
-    Rect picture;               // Card, ArtistRow
+    Rect picture;               // Card, ArtistRow, a playlist's SongRow
     Rect action;                // Card: its Play button; SongRow: add to queue
     int actionHit = kHitNone;   // kHitNone: not there
     std::string title, line2, line3;
     std::string number, length;  // SongRow
-    // The cover (MusicRowCovers::requestAlbum); empty key: a note instead.
+    // The cover (MusicRowCovers::requestAlbum); empty key: a note instead. Four `parts`: one made of those.
     std::string coverKey, cover;
     bool coverIsTrack = false;
+    std::vector<MusicRowCovers::Part> parts;
     int coverSlot = -1;
     Icon icon = Icon::None;
     bool focused = false;
     bool selected = false;   // sort
     bool primary = false;
     bool dimmed = false;     // offline album, missing song
-    bool offline = false;    // the Offline tag
+    bool offline = false;    // cannot be reached now
+    std::string tag;         // on the cover: "Offline", "Linked", "Unavailable"
+    std::string status;      // FolderRow: what it does or when it was last read
+    bool warn = false;       // ... in the warning colour (also an Info line's title)
+    float progress = -1.0f;  // ... 0..1: with a bar
     bool playing = false;    // SongRow: heard now (moving bars)
     bool paused = false;
 };
@@ -112,7 +131,7 @@ struct Frame {
     std::string readout;     // "1-10 of 46"
     std::string status;      // the first scan's progress
     std::string focusedName;
-    std::string message, messageLine;  // the empty page
+    std::string message, messageLine, messageLine2;  // the empty page
     bool divider = false;    // album page
     float songDividerL = 0.0f, songDividerR = 0.0f;
     int first = 0, perPage = 0, total = 0;  // the scroll bar, in lines
@@ -130,6 +149,9 @@ struct FrameInput {
     bool musicOpen = false;  // Play Next / Add to Queue make sense
     std::string playing;     // the path heard now
     bool playingPaused = false;
+    int64_t now = 0;         // Unix seconds ("Checked today, 09:12"); 0: the clock
+    // How the place of a path is called ("Shelf Server" for a share, "SD card"); empty: a name made of the path.
+    std::function<std::string(const std::string& path)> placeName;
 };
 
 enum class Edge { None, Left, Up };
@@ -137,18 +159,25 @@ enum class Edge { None, Left, Up };
 // The tab's state. Everything here runs on the frame thread and touches memory only.
 class View {
 public:
-    // Once per frame while the tab shows (cheap while the snapshot stays the same).
+    // Once per frame while the tab shows (cheap while the snapshot and the table stay the same).
     void update(const std::shared_ptr<const MusicSnapshot>& snap, const MusicScanProgress& scan,
-                const std::shared_ptr<const std::vector<MusicRootProgress>>& roots);
+                const std::shared_ptr<const std::vector<MusicRootProgress>>& roots,
+                const std::shared_ptr<const PlaylistTable>& playlists = nullptr);
     Frame frame(const FrameInput& in);
 
     void openSection(Section s);  // also: sorts it anew
     void refresh();               // the tab comes up again: what is new is sorted in, the focus stays on its item
-    void setSort(AlbumSort s);
+    void setSort(AlbumSort s);    // of Albums
+    void setPlaylistSort(AlbumSort s);
     Section section() const { return section_; }
     AlbumSort sort() const { return sort_; }
+    AlbumSort playlistSort() const { return playlistSort_; }
     bool openAlbum(uint64_t id);
     bool openArtist(uint64_t id);
+    bool openPlaylist(uint64_t id);
+    bool openShowAll(int item);   // that item is a "Show all": its list
+    // The playlist file was renamed: its page and the focus go along once the table knows it.
+    void playlistRenamed(uint64_t from, uint64_t to) { renamed_[from] = to; }
     bool back();                  // false: on the section's own page already
     void openCrumb(int level);    // 0 the first section, 1 the section, 2.. the pages
     const Page& page() const { return pages_.back(); }
@@ -157,15 +186,27 @@ public:
     Edge moveFocus(int dx, int dy, float textScale, bool musicOpen);
     void focusHit(int hit);       // the laser is on it
     void scrollTo(float frac, float textScale);
-    bool empty() const { return items_ == 0; }
+    bool empty() const { return items_.empty(); }
 
-    // The focused item: its album / artist / song (-1: none, or another kind).
+    // The focused item, -1: none or a button. subjectItem: also the row whose button has the focus.
     int focusedItem() const;
-    int albumAt(int item) const;
-    int artistAt(int item) const;
-    int trackAt(int item) const;
+    int subjectItem() const;
+    // Its album / artist / song in the library (-1: another kind).
+    int albumAt(int item) const { return indexAt(item, ItemKind::Album); }
+    int artistAt(int item) const { return indexAt(item, ItemKind::Artist); }
+    int trackAt(int item) const { return indexAt(item, ItemKind::Song); }
+    const PlaylistInfo* playlistAt(int item) const;
+    int playlistSongAt(int item) const { return indexAt(item, ItemKind::PlaylistSong); }  // on a playlist's page
+    int folderAt(int item) const { return indexAt(item, ItemKind::Folder); }              // into snapshot()->roots
     int pageAlbum() const;        // of an album page
     int pageArtist() const;
+    const PlaylistInfo* pagePlaylist() const;
+    const PlaylistInfo* playlist(uint64_t id) const { return playlists_ ? playlists_->find(id) : nullptr; }
+    // Whether that song can be played now, as far as is known.
+    bool playlistSongAvailable(const PlaylistSong& s) const;
+    // The library folder that keeps the page's album from playing (into snapshot()->roots), -1 when it plays.
+    int blockedRoot() const;
+    bool pageBlocked() const;     // ... or the page's playlist cannot be read
     int linkArtist() const { return linkArtist_; }  // the page behind an album's artist line, -1 when there is none
     const MusicSnapshot* snapshot() const { return snap_.get(); }
 
@@ -173,13 +214,31 @@ public:
     std::vector<uint32_t> songsAround(int item, int& at) const;
 
 private:
-    enum class LineKind { Cards, Artist, Song, Heading };
+    enum class ItemKind : uint8_t { Album, Artist, Song, Playlist, PlaylistSong, Folder, ShowAll };
+    struct Item {
+        ItemKind kind = ItemKind::Album;
+        uint32_t index = 0;  // in the library's, the table's, the playlist's or the folders' list
+        uint64_t key = 0;    // the same from one snapshot to the next
+    };
+    struct Ref {  // an entry of a section's list
+        bool playlist = false;
+        uint64_t id = 0;
+        bool operator==(const Ref&) const = default;
+    };
+    enum class LineKind { Cards, Artist, Song, Heading, Caption, Folder, Note };
     struct Line {
         LineKind kind = LineKind::Cards;
         int first = 0, count = 0;  // items
-        std::string text;          // Heading
+        std::string text;          // Heading, Caption, Note
     };
+    struct PlaylistFacts {
+        double length = 0.0;  // 0: not known of every song
+        std::vector<MusicRowCovers::Part> covers;  // up to four different ones
+        std::vector<std::string> coverKeys;
+    };
+    int indexAt(int item, ItemKind kind) const;
     float lineHeight(const Line& l, float textScale) const;
+    float lineNeed(const Line& l, float textScale) const;  // without the gap below it
     int lineOf(int item) const;
     int shownLines(int first, float textScale) const;
     int lastFirst(float textScale) const;
@@ -187,32 +246,49 @@ private:
     void indexIds();      // after a new snapshot
     int albumIndex(uint64_t id) const;
     int artistIndex(uint64_t id) const;
-    void rebuild();       // the page's items and lines from the library
-    uint64_t rootFocusId() const;             // what the section's own page has in focus, 0 when nothing
-    void restoreRootFocus(uint64_t id, int above);  // `above`: lines between the top and the focus
+    int playlistIndex(uint64_t id) const;
+    int indexOf(const Ref& r) const { return r.playlist ? playlistIndex(r.id) : (section_ == Section::Artists ? artistIndex(r.id) : albumIndex(r.id)); }
+    void remember();      // the page's focus, before its items change
+    void rebuild();       // the page's items and lines from the library; the focus stays on what remember() saw
+    std::vector<Ref> sortedOrder() const;
+    std::vector<Ref> sortedAdded() const;
     void sortSection();
+    bool filling() const;  // a library folder is read for the first time
+    bool gone(const Page& p) const;
     void enter(Page p);
+    bool open(Page::Kind kind, uint64_t id);
     bool albumOffline(uint32_t album) const;
+    const PlaylistFacts& factsOf(const PlaylistInfo& p) const;
+    static void setPlaylistCover(Element& e, const PlaylistFacts& facts);
+    std::vector<std::vector<int>> buttonRows(float textScale, bool musicOpen) const;
     void addAlbumElement(Frame& f, const Rect& r, int item, const FrameInput& in) const;
+    void addPlaylistElement(Frame& f, const Rect& r, int item, const FrameInput& in) const;
     void addSongElement(Frame& f, const Rect& r, int item, const FrameInput& in) const;
-    void addAlbumColumn(Frame& f, const FrameInput& in) const;
+    void addPlaylistSongElement(Frame& f, const Rect& r, int item, const FrameInput& in) const;
+    void addArtistElement(Frame& f, float top, float h, int item) const;
+    void addFolderElements(Frame& f, float top, int item, const FrameInput& in) const;
+    void addPageColumn(Frame& f, const FrameInput& in) const;
     void addHeader(Frame& f, const FrameInput& in) const;
+    void addEmptyPage(Frame& f, const FrameInput& in);
 
     std::shared_ptr<const MusicSnapshot> snap_;
     MusicScanProgress scan_;
     std::shared_ptr<const std::vector<MusicRootProgress>> roots_;
+    std::shared_ptr<const PlaylistTable> playlists_;
     Section section_ = Section::Albums;
-    AlbumSort sort_ = AlbumSort::Name;
+    AlbumSort sort_ = AlbumSort::Name, playlistSort_ = AlbumSort::Name;
     std::vector<Page> pages_{Page{}};
-    // The section's list, by id: sorted when it is opened, so that nothing moves under the laser while a
-    // scan goes on (what is found meanwhile comes at its end).
-    std::vector<uint64_t> order_;
-    // The page's items: albums_ first (or artists_), then songs_.
-    std::vector<uint32_t> albums_, artists_, songs_;
+    // The section's list (Recent: what was played, and in added_ the new albums): sorted when it is opened, so
+    // that nothing moves under the laser while a scan goes on (what is found meanwhile comes at its end).
+    std::vector<Ref> order_, added_;
+    bool wasFilling_ = false;
+    std::vector<Item> items_;
+    std::vector<int> songTracks_;  // playlist page: each song's track in the library, -1
     std::vector<Line> lines_;
-    int items_ = 0;
     int linkArtist_ = -1;
     bool anyReachable_ = false;  // artist page: some song of theirs can be played now
+    std::unordered_map<uint64_t, uint64_t> renamed_;
+    mutable std::unordered_map<uint64_t, PlaylistFacts> facts_;
     std::shared_ptr<const MusicLibrary> indexed_;
     std::unordered_map<uint64_t, uint32_t> albumIds_, artistIds_;
 };
@@ -225,6 +301,13 @@ std::string lengthText(double seconds);  // "3:05", "1:02:10"; empty when unknow
 std::string totalText(double seconds);   // "47 min", "2 h 5 min"; empty when unknown
 // What a song's row adds to its title: "with Mira Vale" for a guest, the whole artist on an album of many.
 std::string guestText(const MusicTrack& t, const MusicAlbum& a);
+// A library folder's name, where it is ("This headset", "SD card", "Shelf Server (dot) network share"), when it
+// was last read ("Checked today, 09:12").
+std::string folderName(const std::string& root);
+std::string folderPlace(const std::string& root, const std::function<std::string(const std::string&)>& placeName = {});
+std::string checkedText(int64_t at, int64_t now);
+// Why a library folder's music cannot be played: "Shelf Server is not reachable".
+std::string blockedText(const MusicRoot& root, const std::function<std::string(const std::string&)>& placeName = {});
 // The bottom line during the first scan of a folder ("Reading Music: 420 of 1,250 songs"), else empty.
 std::string scanText(const MusicScanProgress& scan, const std::vector<MusicRootProgress>* roots);
 
@@ -251,13 +334,16 @@ struct StartPlan {
     int at = 0;
 };
 StartPlan planStart(const MusicSnapshot& snap, const std::vector<uint32_t>& tracks, int clicked);
+// The same for a playlist's songs that are not known to be missing.
+StartPlan planPlaylist(const View& view, const PlaylistInfo& playlist, int clicked);
 
 // Options (Y). (B closes the menu, as in Files: no Cancel row. Command::Cancel: not a command.)
 enum class Command { Open, Play, Shuffle, PlayNext, AddToQueue, AddToPlaylist, GoToAlbum, GoToArtist, ShowInFiles,
-                     SortName, SortArtist, SortNewest, CheckForNew, Cancel };
+                     SortName, SortArtist, SortNewest, Rename, Delete, RemoveFromPlaylists, RemoveFromLibrary,
+                     CheckForNew, AddFolder, Cancel };
 const char* commandName(Command c);
 Command commandFromName(std::string_view name);
-enum class Subject { Nothing, Album, Song, Artist };
+enum class Subject { Nothing, Album, Song, Artist, Playlist, PlaylistSong, Folder };
 struct OptionsInput {
     Subject subject = Subject::Nothing;
     Page::Kind page = Page::Kind::Albums;
@@ -265,6 +351,8 @@ struct OptionsInput {
     bool musicOpen = false;
     bool playable = true;       // something of it can be reached
     bool hasArtist = true;
+    bool hasAlbum = true;       // PlaylistSong: it is in the library
+    bool linked = false;        // Playlist: a file kept elsewhere
     bool ownArtistPage = false; // the artist's page is the one that is open
 };
 std::vector<Command> optionsFor(const OptionsInput& in);

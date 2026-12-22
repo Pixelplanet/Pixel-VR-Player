@@ -490,6 +490,13 @@ public:
         musicAlbumSort_ = s;
         saveConfig();
     }
+    int musicPlaylistSort() const { return musicPlaylistSort_; }  // 0 or 2, as above
+    void setMusicPlaylistSort(int s) {
+        s = s == 2 ? 2 : 0;
+        if (s == musicPlaylistSort_) return;
+        musicPlaylistSort_ = s;
+        saveConfig();
+    }
     // The music side panel's pin (it stays visible while the dock fades), saved as music_panel_pin = 0|1.
     bool musicPanelPin() const { return musicPanelPin_; }
     void setMusicPanelPin(bool on) {
@@ -736,6 +743,7 @@ private:
     bool musicLibrary_ = true;
     int musicLibrarySection_ = -1;
     int musicAlbumSort_ = 0;  // 0=Name, 1=Artist, 2=Newest
+    int musicPlaylistSort_ = 0;
     bool hoverHapticsEnabled_ = true;
     int hoverHapticsStrengthIdx_ = 1;
     int ambilightIdx_ = 2;     // 0=Off, 1=Subtle, 2=Medium (default), 3=Strong
