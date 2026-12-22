@@ -43,6 +43,13 @@ using namespace pixelvr;
 using namespace std::chrono_literals;
 using Clock = std::chrono::steady_clock;
 
+// Time limits only count in a normal build (ThreadSanitizer makes one memmem call read the whole text).
+#if defined(__SANITIZE_THREAD__) || defined(__SANITIZE_ADDRESS__)
+static constexpr bool kTimed = false;
+#else
+static constexpr bool kTimed = true;
+#endif
+
 static int failures = 0, checks = 0, skips = 0;
 static std::string g_dir, g_home;
 
@@ -790,7 +797,7 @@ static void testBig() {
         const auto built = MusicLibrary::build(items, {});
         const double build = ms(t0);
         std::printf("INFO  library tables built: %.0f ms (on the worker)\n", build);
-        check(built->size() == 10000 && build < 2000, "build time");
+        check(built->size() == 10000 && (!kTimed || build < 2000), "build time");
 
         double worst = 0;
         for (const char* q : {"kunstler", "song number 7", "artist 42 album 3", "e", "nothing like this"}) {
@@ -805,12 +812,13 @@ static void testBig() {
             const MusicTrack& t = built->track(i);
             want += musicFold(t.title + t.artist + t.album).find('7') != std::string::npos;  // (all have the words)
         }
-        check(built->search("song number 7").tracks.size() == want && worst < 50, "search results and time", std::to_string(want));
+        check(built->search("song number 7").tracks.size() == want, "search results", std::to_string(want));
+        check(!kTimed || worst < 50, "search time", std::to_string(worst));
 
         t0 = Clock::now();
         for (int i = 0; i < 100000; ++i) if (r.index->snapshot()->library->size() == 0) std::abort();
         std::printf("INFO  snapshot(): %.3f us each\n", ms(t0) / 100.0);
-        check(ms(t0) / 100.0 < 50, "taking a snapshot is cheap");
+        check(!kTimed || ms(t0) / 100.0 < 50, "taking a snapshot is cheap");
 
         // The frame thread's calls while the worker scans and rebuilds.
         double call = 0;
