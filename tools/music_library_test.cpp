@@ -8,6 +8,7 @@
 #include "app/music_library_view.hpp"
 #include "app/music_row_covers.hpp"
 #include "gfx/hub_rail.hpp"
+#include "media/scrub_preview.hpp"
 #include "ui/settings_menu.hpp"
 
 #include <atomic>
@@ -15,10 +16,12 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <functional>
 #include <iterator>
+#include <new>
 #include <set>
 #include <string>
 #include <thread>
@@ -531,6 +534,19 @@ static void testSettings(const std::string& home) {
     fs::remove(conf);
 }
 
+// Every stopped music leaves a new screen state with a scrub preview in it. Its thread once started before the
+// members it reads were made: with old bytes in their place that ended the program.
+static void testScrubWorker() {
+    std::printf("== the scrub preview's thread starts last\n");
+    alignas(ScrubPreview) static unsigned char mem[sizeof(ScrubPreview)];
+    for (int i = 0; i < 3000; ++i) {
+        std::memset(mem, 0x5a, sizeof(mem));
+        ScrubPreview* p = new (mem) ScrubPreview;
+        p->~ScrubPreview();
+    }
+    check(true, "3000 made on top of old bytes");
+}
+
 // ---- the App ----------------------------------------------------------------------------------------------
 
 namespace pixelvr {
@@ -679,6 +695,7 @@ int main(int argc, char** argv) {
     testRail();
     testCovers(dir);
     testSettings(home);
+    testScrubWorker();
     MusicAppTest::run(home);
 
     std::printf("\n%d checks, %d failed, %d skipped\n", checks, failures, skips);
