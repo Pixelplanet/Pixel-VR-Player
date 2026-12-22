@@ -29,6 +29,10 @@ struct Input {
     bool on = false;       // the setting
     bool offered = false;  // the runtime offers ALPHA_BLEND and has not refused it in this run
     Content content = Content::Flat;
+    // The main screen is opening a file: its real format is only certain once that is done, so `content`
+    // may say Flat for a 180 / 360 file until then. `expectImmersive`: what is known about it says 180 / 360.
+    bool opening = false;
+    bool expectImmersive = false;
     int dimPercent = kDimDefault;
     float room[3] = {0.0f, 0.0f, 0.0f};  // the Room colour (used while passthrough is off)
 };
@@ -46,9 +50,16 @@ constexpr float kFadeSec = 0.25f;
 class Blend {
 public:
     Output update(const Input& in, float dt) {
+        // While a file opens, a "Flat" is not believed after 180 / 360 (the next clip of a VR folder would
+        // flash the bright room), nor when the file is known to be 180 / 360 already.
+        if (!in.opening || in.content != Content::Flat) {
+            content_ = in.content;
+        } else if (in.expectImmersive && content_ == Content::Flat) {
+            content_ = Content::Sphere360;
+        }
         const bool active = in.on && in.offered;
         const float roomTarget = active ? 0.0f : 1.0f;
-        const float cameraTarget = active && in.content == Content::Flat ? 1.0f : 0.0f;
+        const float cameraTarget = active && content_ == Content::Flat ? 1.0f : 0.0f;
         if (!in.offered) {  // nothing to fade with: the runtime would not show it
             roomColour_ = 1.0f;
             camera_ = 0.0f;
@@ -72,8 +83,43 @@ private:
     static float toward(float v, float target, float step) {
         return v < target ? std::min(v + step, target) : std::max(v - step, target);
     }
+    Content content_ = Content::Flat;  // what the room was last decided by
     float roomColour_ = 1.0f;  // 1 = the Room colour, 0 = black
     float camera_ = 0.0f;      // 1 = the camera picture shows (at its dimming), 0 = solid
+};
+
+// Whether the runtime's xrEndFrame errors mean that it refuses ALPHA_BLEND although it lists it. Only the
+// blend mode's own error, or the same frame going through as OPAQUE, says so: any other error is an
+// ordinary failed frame, and the next one tries ALPHA_BLEND again.
+enum class EndFrame { Ok, BlendUnsupported, SessionGone, OtherError };
+class Refusal {
+public:
+    // After this many frames that failed both ways in a row, one goes out as OPAQUE only. (A runtime
+    // that counts a failed frame as ended fails the second try whatever the reason was: without this
+    // the picture would stay away for good.)
+    static constexpr int kProbeAfter = 10;
+
+    bool refused() const { return refused_; }
+    bool probeDue() const { return !refused_ && doubtful_ >= kProbeAfter; }
+    // A frame with ALPHA_BLEND ended. True: submit it again as OPAQUE and report that to opaqueEnded().
+    bool alphaEnded(EndFrame result) {
+        if (result == EndFrame::Ok) {
+            accepted_ = true;
+            doubtful_ = 0;
+        }
+        if (result == EndFrame::BlendUnsupported) refused_ = true;
+        return refused_ || (result == EndFrame::OtherError && !accepted_);
+    }
+    // That second try, or the OPAQUE frame that probeDue() asked for, ended.
+    void opaqueEnded(bool ok) {
+        if (ok) refused_ = true;
+        else doubtful_ = probeDue() ? 0 : doubtful_ + 1;
+    }
+
+private:
+    bool refused_ = false;   // for the rest of this run
+    bool accepted_ = false;  // a frame with ALPHA_BLEND went through
+    int doubtful_ = 0;
 };
 
 // The darker backing under a see-through menu (Frosted / Glass), as the alpha of a black sheet: with it at

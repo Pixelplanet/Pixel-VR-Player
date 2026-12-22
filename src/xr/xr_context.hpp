@@ -1,6 +1,7 @@
 #pragma once
 
 #include "xr/openxr_headers.hpp"
+#include "xr/passthrough_blend.hpp"
 #include "xr/render_scale.hpp"
 
 #include <chrono>
@@ -178,8 +179,8 @@ public:
 
     // Passthrough (see passthrough_blend.hpp). Offered = the runtime lists the ALPHA_BLEND environment
     // blend mode (asked once, at start) and has not refused it in this run.
-    bool alphaBlendOffered() const { return alphaBlendOffered_ && !alphaBlendRefused_; }
-    bool alphaBlendRefused() const { return alphaBlendRefused_; }
+    bool alphaBlendOffered() const { return alphaBlendOffered_ && !blendRefusal_.refused(); }
+    bool alphaBlendRefused() const { return blendRefusal_.refused(); }
     // The next frames' eye picture is transparent (premultiplied): submit it with ALPHA_BLEND.
     void setAlphaBlend(bool on) { alphaBlendWanted_ = on; }
 
@@ -300,8 +301,7 @@ private:
     bool cylinderLayerEnabled_ = false;   // XR_KHR_composition_layer_cylinder
 
     bool alphaBlendOffered_ = false;
-    bool alphaBlendRefused_ = false;  // xrEndFrame said no: OPAQUE for the rest of this run
-    bool alphaBlendAccepted_ = false; // a frame with it went through
+    passthrough::Refusal blendRefusal_;  // xrEndFrame said no to it: OPAQUE for the rest of this run
     bool alphaBlendWanted_ = false;
 
     // XR_KHR_visibility_mask (see visibilityMaskVertices).

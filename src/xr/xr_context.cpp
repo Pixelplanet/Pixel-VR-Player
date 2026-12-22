@@ -1525,7 +1525,9 @@ bool XrContext::renderFrame(const RenderViewFn& renderView, const RenderLayersFn
     // renderer: `beforeViews` first so its GPU work overlaps the eye
     // recording, `afterViews` once the eye passes have refreshed screen poses.
     std::vector<CompositionLayer> extra;
-    const bool alphaBlend = viewsValid && alphaBlendWanted_ && alphaBlendOffered();
+    const bool alphaWanted = viewsValid && alphaBlendWanted_ && alphaBlendOffered();
+    const bool alphaProbe = alphaWanted && blendRefusal_.probeDue();  // (OPAQUE, to see whether that works)
+    const bool alphaBlend = alphaWanted && !alphaProbe;
     if (viewsValid && beforeViews) {
         beforeViews(*this, views_.data(), static_cast<uint32_t>(views_.size()), extra);
     }
@@ -1660,19 +1662,29 @@ bool XrContext::renderFrame(const RenderViewFn& renderView, const RenderLayersFn
     }
 
     XrResult endRes = xrEndFrame(session_, &endInfo);
-    if (alphaBlend && XR_SUCCEEDED(endRes)) {
-        alphaBlendAccepted_ = true;
-    } else if (alphaBlend && (endRes == XR_ERROR_ENVIRONMENT_BLEND_MODE_UNSUPPORTED ||
-                              (!alphaBlendAccepted_ && endRes != XR_ERROR_SESSION_LOST &&
-                               endRes != XR_ERROR_INSTANCE_LOST && endRes != XR_ERROR_SESSION_NOT_RUNNING))) {
-        // Listed but refused: this frame again as a solid one, and no more tries in this run.
-        alphaBlendRefused_ = true;
-        char why[XR_MAX_RESULT_STRING_SIZE];
-        PIXELVR_LOG_WARN("Passthrough: the runtime refused ALPHA_BLEND (%s); off for this run",
-                         xr_result_string(instance_, endRes, why));
-        layer.layerFlags = 0;
-        endInfo.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
-        endRes = xrEndFrame(session_, &endInfo);
+    if (alphaWanted) {
+        using passthrough::EndFrame;
+        const XrResult firstRes = endRes;
+        if (alphaProbe) {
+            blendRefusal_.opaqueEnded(XR_SUCCEEDED(endRes));
+        } else if (blendRefusal_.alphaEnded(
+                       XR_SUCCEEDED(endRes)                                      ? EndFrame::Ok
+                       : endRes == XR_ERROR_ENVIRONMENT_BLEND_MODE_UNSUPPORTED   ? EndFrame::BlendUnsupported
+                       : endRes == XR_ERROR_SESSION_LOST || endRes == XR_ERROR_INSTANCE_LOST ||
+                               endRes == XR_ERROR_SESSION_NOT_RUNNING            ? EndFrame::SessionGone
+                                                                                 : EndFrame::OtherError)) {
+            // This frame again as a solid one. If that works, the blend mode was the reason.
+            layer.layerFlags = 0;
+            endInfo.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
+            const XrResult solidRes = xrEndFrame(session_, &endInfo);
+            blendRefusal_.opaqueEnded(XR_SUCCEEDED(solidRes));
+            if (XR_SUCCEEDED(solidRes)) endRes = solidRes;  // (else the first error is the one to log)
+        }
+        if (blendRefusal_.refused()) {
+            char why[XR_MAX_RESULT_STRING_SIZE];
+            PIXELVR_LOG_WARN("Passthrough: the runtime refused ALPHA_BLEND (%s); off for this run",
+                             alphaProbe ? "only solid frames work" : xr_result_string(instance_, firstRes, why));
+        }
     }
     if (XR_FAILED(endRes)) {
         char buf[XR_MAX_RESULT_STRING_SIZE];

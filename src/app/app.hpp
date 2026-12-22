@@ -741,6 +741,7 @@ private:
         std::chrono::steady_clock::time_point openStartedAt{};
         bool openFromQueue = false;
         bool openSameFile = false;
+        bool openImmersive = false;  // what was known before opening says 180 / 360 (looksImmersive)
         bool openPlex = false;
         BrowserHost::PlexPlay openPlexPlay{};
         double openSeekPos = -1.0;  // >= 0: explicit seek after open (switchTracks / applyFormat)

@@ -682,6 +682,7 @@ void App::loadMedia(const std::string& path, int slot, bool fromQueue) {
                 pic.open = false;
                 pic.opening = true;
                 pic.openSameFile = false;
+                pic.openImmersive = false;  // (asked when the load really starts)
                 pic.path = path;
                 renderer_.setScreenTitle(slot, "Loading " + std::filesystem::path(formatName(path)).filename().string() + "...",
                                          60.0f);
@@ -694,6 +695,7 @@ void App::loadMedia(const std::string& path, int slot, bool fromQueue) {
         openPicture(path, slot);
         return;
     }
+    bool openImmersive = false;
     {
         // 360/180 is immersive: it always plays on the main screen.
         VulkanRenderer::ProjectionMode p = VulkanRenderer::ProjectionMode::Flat;
@@ -704,6 +706,7 @@ void App::loadMedia(const std::string& path, int slot, bool fromQueue) {
         // not tell opens on the main screen at once, instead of being opened, closed and opened again
         // there. A bench run reads no playback memory.)
         const bool immersive = benchScriptPath_.empty() ? looksImmersive(path) : p != VulkanRenderer::ProjectionMode::Flat;
+        openImmersive = immersive;
         if (slot > 0 && immersive) slot = 0;
         // Immersive plays alone, and its decoder must open with the hardware
         // to itself: every other screen (a 1080p clip, a browser page with a
@@ -719,6 +722,7 @@ void App::loadMedia(const std::string& path, int slot, bool fromQueue) {
     screens_[slot].stepPath.clear();  // (a playlist step that waited is replaced by this file)
     if (screens_[slot].web) clearSlotKeepLayout(slot);  // a file replaces a browser screen
     ScreenState& sc = screens_[slot];
+    sc.openImmersive = openImmersive;
     // A reload of the same file keeps its place and format; while it is still opening for the
     // first time it is not "the same file" yet (the resume position must still apply).
     const bool sameFile = (path == sc.path) && (sc.open || (sc.opening && sc.openSameFile));
@@ -10619,6 +10623,8 @@ int App::run() {
                 pt.content = proj == Projection::Flat          ? passthrough::Content::Flat
                              : proj == Projection::Equirect180 ? passthrough::Content::Sphere180
                                                                : passthrough::Content::Sphere360;
+                pt.opening = screens_[0].opening;
+                pt.expectImmersive = screens_[0].openImmersive;
                 pt.dimPercent = settings_.passthroughDimming();
                 for (int k = 0; k < 3; ++k) pt.room[k] = settings_.roomColor()[k];
                 const passthrough::Output out = passthroughBlend_.update(pt, dt);
