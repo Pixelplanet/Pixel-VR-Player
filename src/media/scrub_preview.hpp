@@ -38,7 +38,6 @@ private:
 
     std::mutex mutex_;
     std::condition_variable cv_;
-    std::thread worker_;
     bool stop_ = false;
 
     std::string path_;
@@ -50,6 +49,8 @@ private:
     std::vector<uint8_t> result_;
     double resultSec_ = 0.0;
     bool resultNew_ = false;
+
+    std::thread worker_;  // last: it reads all of the above as soon as it is made
 };
 
 }  // namespace pixelvr
