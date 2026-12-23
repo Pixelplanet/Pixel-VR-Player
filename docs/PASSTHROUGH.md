@@ -100,6 +100,8 @@ With the room not shown, nothing changes: the same background color, the same mo
 - `music_shimmer_test --lookaround <dir>`: the real renderer on a software graphics driver. A flat, a curved, a letterboxed
   and a side-by-side video, 180, three screens, a music screen and a slideshow picture (2D to 3D too), at several opacities: every pixel of both eye pictures against the expected
   opacity, no layer left, the first and last frame without a jump. Writes pictures before a made-up room.
+- `music_test`: the button with real playback: a video, the side panel's music and a picture beside it pause and go on, also with
+  the headset off and on meanwhile, and with music that moves to the side panel while the room shows.
 - `ui_color_test`: the page and its rows, saving, damaged values, the greyed-out rows, 12 cards and label widths at every Text Size.
 
 ## Checklist for the headset
