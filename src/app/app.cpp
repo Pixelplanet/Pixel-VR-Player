@@ -3444,6 +3444,7 @@ bool App::minimizeMusic(int slot) {
         backgroundRestoreSlot_ = oldSlot;
         screenKind_[oldSlot].store(0, std::memory_order_release);
     }
+    look_.moved(oldSlot, kBackgroundMusicSlot);
     onlineLyricsSlotsSwapped(oldSlot, kBackgroundMusicSlot);
     renderer_.setMusicView(oldSlot, {});
     renderer_.setScreenTitle(oldSlot, std::string(), 0.0f);
@@ -3510,6 +3511,7 @@ bool App::restoreBackgroundMusic() {
         screenKind_[slot].store(screens_[slot].open ? 1 : 0, std::memory_order_release);
         backgroundRestoreSlot_ = -1;
     }
+    look_.moved(kBackgroundMusicSlot, slot);
     onlineLyricsSlotsSwapped(slot, kBackgroundMusicSlot);
     ScreenState& music = screens_[slot];
     music.musicTab = musicScreenTabFor(musicPanelTab_);  // R5: the screen opens on the panel's tab

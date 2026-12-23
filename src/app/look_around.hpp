@@ -54,6 +54,16 @@ public:
     bool holding() const { return active_ && pausing_; }  // slideshows stand still
     bool held(int i) const { return i >= 0 && i < kSources && held_[i]; }
 
+    // What played at `from` plays on at `to` (music that makes room for a file which finishes opening, or
+    // Maximize): it is still ours to start.
+    void moved(int from, int to) {
+        if (from == to || from < 0 || from >= kSources || to < 0 || to >= kSources) return;
+        held_[to] = held_[from];
+        key_[to] = key_[from];
+        toldAt_[to] = toldAt_[from];
+        held_[from] = false;
+    }
+
     Output update(const Input& in) {
         Output out;
         if (!active_) {

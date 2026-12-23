@@ -483,6 +483,27 @@ void lookStateChecks() {
         check(still && p.playing() == "=>..", "what was closed meanwhile (the vault locks) is forgotten; the rest goes on");
     }
     {
+        Player p;  // music on a screen, and a file that finishes opening takes that screen
+        p.open(0, true);
+        p.frame(true);
+        p.run(20);
+        std::swap(p.in.src[0], p.in.src[3]);
+        p.look.moved(0, 3);
+        p.open(0, true);
+        p.in.src[0].key = 90;
+        p.run(3);
+        const bool waits = p.playing() == "=..=";
+        p.frame(true);
+        const bool both = p.playing() == ">..>";
+        p.in.src[3].playing = false;  // the same with music the user had paused
+        p.frame(true);
+        std::swap(p.in.src[3], p.in.src[1]);
+        p.look.moved(3, 1);
+        p.run(3);
+        p.frame(true);
+        check(waits && both && p.playing() == ">=..", "music that moves to the side panel meanwhile waits there, and goes on if it played");
+    }
+    {
         Player p;  // the headset comes off; the pause-on-removal finds everything paused already
         p.open(0, true);
         p.open(1, false);

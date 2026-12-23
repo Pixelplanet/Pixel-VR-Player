@@ -21,6 +21,7 @@ headset**: see the checklist at the end.
 | Main Menu (or anything else that opens a menu, a dialog or the keyboard) | Back, playback goes on, the menu is there |
 | Any other button, the trigger, the sticks | Nothing, only the hint again |
 | A file finishes opening, the next track starts | It waits too, and starts on the way back |
+| That file takes the screen the music is on | The music moves to the side panel, waits there and goes on with the rest |
 | Headset off and on, SteamVR's own menu | Still in your room; nothing starts by itself; **Y** goes on |
 | The vault locks | What is private closes as always; the rest waits |
 | The headset's software refuses passthrough, or the setting is switched off | Back, playback goes on |

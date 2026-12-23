@@ -38,6 +38,10 @@ The section and sort order of the tab (`music_library_section`, `music_album_sor
 3. Run `music_library_test`, `music_index_test` and `music_shimmer_test --library <dir>` (they turn it on
    themselves) and look at the open points.
 
+The side panel's tab row needs nothing: with Library it has four tabs instead of three, and the first one says
+"Playing", so that all the words fit (`musicPanelTabCount`, `musicPanelTabLabel`; `music_shimmer_test --headers <dir>`
+draws both).
+
 ## Open points
 
 - **The screen flickered when the Music tab was opened** (found in the headset). The hub's closing animation did

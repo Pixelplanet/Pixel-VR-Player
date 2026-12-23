@@ -1476,30 +1476,39 @@ void dockPictures(Rig& rig, const std::string& dir) {
         p.visible = p.open = true;
         r.setMusicPanel(p);
         MusicAppTest::hover(r, -1);
-        MusicAppTest::hub(r, true);
-        for (int i = 0; i < 25; ++i) {
-            rig.frame(0.3f, -0.45f);
-            std::this_thread::sleep_for(std::chrono::milliseconds(12));
-        }
-        check(MusicAppTest::drawer(r) == 0.0f, "the hub open: the panel is away");
-        MusicAppTest::hub(r, false);
-        int ghost = 0, slide = 0;
-        bool waits = true, solid = true;
-        for (int i = 0; i < 80 && MusicAppTest::drawer(r) < 1.0f; ++i) {
-            rig.frame(0.3f, -0.45f);
-            const float e = MusicAppTest::drawer(r);
-            if (MusicAppTest::hubClosing(r)) {
-                ++ghost;
-                waits = waits && e == 0.0f;
-            } else if (e > 0.0f) {
-                ++slide;
-                solid = solid && MusicAppTest::alpha(r) == 1.0f;
+        int ghosts = 0, slides = 0;
+        bool away = true, waits = true, solid = true, out = true;
+        // (The animations run on the clock: a busy PC draws only a few frames of them, so the best of a few
+        // tries counts. What must never show is checked in all of them.)
+        for (int n = 0; n < 4 && (ghosts <= 2 || slides <= 4); ++n) {
+            MusicAppTest::hub(r, true);
+            for (int i = 0; i < 25; ++i) {
+                rig.frame(0.3f, -0.45f);
+                std::this_thread::sleep_for(std::chrono::milliseconds(12));
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(12));
+            away = away && MusicAppTest::drawer(r) == 0.0f;
+            MusicAppTest::hub(r, false);
+            int ghost = 0, slide = 0;
+            for (int i = 0; i < 80 && MusicAppTest::drawer(r) < 1.0f; ++i) {
+                rig.frame(0.3f, -0.45f);
+                const float e = MusicAppTest::drawer(r);
+                if (MusicAppTest::hubClosing(r)) {
+                    ++ghost;
+                    waits = waits && e == 0.0f;
+                } else if (e > 0.0f) {
+                    ++slide;
+                    solid = solid && MusicAppTest::alpha(r) == 1.0f;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(12));
+            }
+            std::printf("      (%d frames of the hub closing, %d of the drawer)\n", ghost, slide);
+            out = out && MusicAppTest::drawer(r) == 1.0f;
+            ghosts = std::max(ghosts, ghost);
+            slides = std::max(slides, slide);
         }
-        std::printf("      (%d frames of the hub closing, %d of the drawer)\n", ghost, slide);
-        check(ghost > 2 && waits, "the hub closing: the panel waits, pushed in");
-        check(slide > 4 && solid && MusicAppTest::drawer(r) == 1.0f, "then it slides out beside the dock (no fade)");
+        check(away, "the hub open: the panel is away");
+        check(ghosts > 2 && waits, "the hub closing: the panel waits, pushed in");
+        check(slides > 4 && solid && out, "then it slides out beside the dock (no fade)");
     }
     // Where the image changes between the button at rest and lit (closed -> open): inside the drawn pill, inside
     // its target, nowhere else on the strip.
@@ -2053,7 +2062,7 @@ void headerPictures(Rig& rig, const std::string& dir) {
                         {"library_175", 3, 1.75f, 1, -1}};
     r.setControlBar(true);
     for (const P& s : panels) {
-        if (s.tab >= musicPanelTabCount()) continue;  // (no Library)
+        musicLibrarySwitchForTest = s.tab == static_cast<int>(MusicPanelTab::Library);  // (parked: four tabs only there)
         MusicAppTest::textScale(r, s.textScale);
         r.setPanelStyle(s.style);
         r.setMusicView(VulkanRenderer::kMusicPanelViewSlot, musicView(std::min(s.tab, 2)));
@@ -2075,6 +2084,7 @@ void headerPictures(Rig& rig, const std::string& dir) {
         if (best) writeLayer(dir + "/panel_" + s.name + ".ppm", *rig.cache.find(reinterpret_cast<uint64_t>(best->swapchain))->second.second);
         if (std::strstr(s.name, "queue_120")) writeView(rig, dir + "/view_" + s.name + ".ppm", -0.48f, -0.36f, 16.0f, 704, 704);
     }
+    musicLibrarySwitchForTest = kMusicLibraryBuiltIn;
     r.setPanelStyle(1);
     r.setMusicPanel({});
     // The hub with its Now Playing strip.

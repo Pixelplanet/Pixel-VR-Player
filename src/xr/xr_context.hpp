@@ -308,6 +308,7 @@ private:
 
     bool cylinderLayerEnabled_ = false;   // XR_KHR_composition_layer_cylinder
 
+    friend struct MusicAppTest;  // (a headset that offers passthrough and is worn)
     bool alphaBlendOffered_ = false;
     passthrough::Refusal blendRefusal_;  // xrEndFrame said no to it: OPAQUE for the rest of this run
     bool alphaBlendWanted_ = false;
