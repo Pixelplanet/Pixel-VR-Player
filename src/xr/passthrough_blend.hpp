@@ -23,6 +23,18 @@ constexpr int correctedDim(int percent) {
     return (p + kDimStep / 2) / kDimStep * kDimStep;
 }
 
+// Screens in Passthrough: how much is left of the screens while looking around (look_around.hpp), in percent.
+constexpr int kScreenSteps[] = {0, 10, 20, 35, 50};
+constexpr int kScreensDefault = 20;
+constexpr int correctedScreens(int percent) {
+    int best = kScreenSteps[0];
+    for (int s : kScreenSteps) {
+        const int d = s > percent ? s - percent : percent - s, b = best > percent ? best - percent : percent - best;
+        if (d < b) best = s;
+    }
+    return best;
+}
+
 enum class Content { Flat, Sphere180, Sphere360 };
 
 struct Input {
@@ -35,12 +47,27 @@ struct Input {
     bool expectImmersive = false;
     int dimPercent = kDimDefault;
     float room[3] = {0.0f, 0.0f, 0.0f};  // the Room colour (used while passthrough is off)
+    // Looking around: over anything that is open, 180 / 360 too, and whatever `on` says.
+    bool look = false;
+    int screensPercent = kScreensDefault;
+    int lookDimPercent = 0;
 };
 
 struct Output {
     bool alphaBlend = false;  // submit with ALPHA_BLEND and the source-alpha flag on the eye layer
     float clear[4] = {0.0f, 0.0f, 0.0f, 1.0f};  // the eye picture's clear colour, premultiplied
+    // Looking around: 0 = not at all, 1 = fully there. Above 0 every screen is drawn into the eye picture,
+    // `scene` opaque, and `clear` goes behind that afterwards (see sceneOver).
+    float look = 0.0f;
+    float scene = 1.0f;
 };
+
+// The eye picture while looking around, per channel: `v` (alpha `a`) is what was drawn of the scene into a
+// fully transparent picture, `clear` the clear colour's same channel. The renderer does it in two draws over
+// the whole picture: everything times `scene`, then the clear colour under it.
+constexpr float sceneOver(float v, float a, float scene, float clear) {
+    return v * scene + (1.0f - a * scene) * clear;
+}
 
 // How long the room takes to appear and to go.
 constexpr float kFadeSec = 0.25f;
@@ -63,10 +90,12 @@ public:
         if (!in.offered) {  // nothing to fade with: the runtime would not show it
             roomColour_ = 1.0f;
             camera_ = 0.0f;
+            look_ = 0.0f;
         } else {
             const float step = std::clamp(dt, 0.0f, kFadeSec) / kFadeSec;
             roomColour_ = toward(roomColour_, roomTarget, step);
             camera_ = toward(camera_, cameraTarget, step);
+            look_ = toward(look_, in.look ? 1.0f : 0.0f, step);
         }
         Output out;
         for (int k = 0; k < 3; ++k) out.clear[k] = roomColour_ >= 1.0f ? in.room[k] : in.room[k] * roomColour_;
@@ -75,6 +104,13 @@ public:
             out.clear[3] = 1.0f - camera_ * (1.0f - 0.01f * static_cast<float>(correctedDim(in.dimPercent)));
             // (Premultiplied: a colour is never brighter than its alpha.)
             for (int k = 0; k < 3; ++k) out.clear[k] = std::min(out.clear[k], out.clear[3]);
+        }
+        if (look_ > 0.0f) {
+            out.alphaBlend = true;
+            out.look = look_;
+            out.scene = 1.0f - look_ * (1.0f - 0.01f * static_cast<float>(correctedScreens(in.screensPercent)));
+            for (int k = 0; k < 3; ++k) out.clear[k] *= 1.0f - look_;
+            out.clear[3] += look_ * (0.01f * static_cast<float>(correctedDim(in.lookDimPercent)) - out.clear[3]);
         }
         return out;
     }
@@ -86,6 +122,7 @@ private:
     Content content_ = Content::Flat;  // what the room was last decided by
     float roomColour_ = 1.0f;  // 1 = the Room colour, 0 = black
     float camera_ = 0.0f;      // 1 = the camera picture shows (at its dimming), 0 = solid
+    float look_ = 0.0f;        // 1 = looking around
 };
 
 // Whether the runtime's xrEndFrame errors mean that it refuses ALPHA_BLEND although it lists it. Only the
