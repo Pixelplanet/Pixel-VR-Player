@@ -4360,6 +4360,15 @@ void MediaEngine::Impl::decodeLoop() {
         stepWin.setCapacity(size, ss.shown);
         keepFor(ss.lastDir);
     };
+    // Between scans: down to `bytes`, the memory first and then the lease, as another screen may be waiting for it.
+    // (Copies are never left over uncounted: a window of capture buffers' size starts again without any.)
+    const auto shrinkStock = [&](int64_t bytes) {
+        const size_t n = step_stock::capacityFor(bytes, ss.pictureBytes);
+        if (n > ss.inDecoder) stepWin.evictTo(n, ss.shown);
+        else if (decoderDrm) stepWin.clear();
+        if (stepCopier) stepCopier->trim();
+        sizeStepWindow();
+    };
     // The picture into memory of our own: its capture buffer goes back to the decoder.
     const auto copyOut = [&](const std::shared_ptr<StepPic>& pic) {
         if (!pic || !pic->isDrm || pic->copied) return;
@@ -4681,8 +4690,8 @@ void MediaEngine::Impl::decodeLoop() {
     auto serveHwStep = [&](int64_t playFrom = AV_NOPTS_VALUE) {
         const bool restart = playFrom != AV_NOPTS_VALUE;
         if (!restart && (stepLease.owed() > 0 || stepLease.mayGrow())) {  // (another screen is stepped now, or gave its share back)
-            sizeStepWindow();
-            if (stepCopier) stepCopier->trim();
+            if (const int64_t owed = stepLease.owed(); owed > 0) shrinkStock(stepLease.bytes() - owed);
+            else sizeStepWindow();
             ss.look = true;
         }
         HwStepRequest req;
@@ -4710,10 +4719,8 @@ void MediaEngine::Impl::decodeLoop() {
                         // The memory is needed elsewhere: give some back.
                         stepMemoryLook = clock::now();
                         const int64_t budget = step_stock::budgetBytes();
-                        if (step_stock::allowedBytes(step_stock::memAvailable(), stockBytes(), budget) < stepLease.bytes()) {
-                            sizeStepWindow();
-                            if (stepCopier) stepCopier->trim();
-                        }
+                        const int64_t allowed = step_stock::allowedBytes(step_stock::memAvailable(), stockBytes(), budget);
+                        if (allowed < stepLease.bytes()) shrinkStock(allowed);
                     }
                     return;
                 }

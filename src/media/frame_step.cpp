@@ -558,6 +558,8 @@ struct Decoder {
     // nothing to do.
     bool workAhead() {
         if (lease.owed() > 0 || lease.mayGrow()) {  // (another screen is stepped now, or gave its share back)
+            // (The memory first, then the lease.)
+            if (const int64_t owed = lease.owed(); owed > 0) stock.evictTo(std::max<size_t>(2, step_stock::capacityFor(lease.bytes() - owed, pictureBytes)), shown);
             sizeStock();
             look = true;
         }

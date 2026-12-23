@@ -1258,7 +1258,7 @@ bool runTwo(const char* path, double at, int n, double maxWait, const StepOption
             ms.push_back(std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
             if (!check(consumer[i].stamp == *(it - 1), "a step showed another picture than the neighbour")) return false;
             if (opt.checksum && !check(consumer[i].hashed && reference.hashes[consumer[i].stamp] == consumer[i].hash, "a picture differs from the straight decode's")) return false;
-            if (!check(Lease::leased() <= budget && pixelvr::DmabufCopier::allocatedBytes() <= budget + budget / 4, "more memory than the budget")) return false;
+            if (!check(Lease::leased() <= budget && pixelvr::DmabufCopier::allocatedBytes() <= budget, "more memory than the budget")) return false;
             const auto wait = std::chrono::duration<double, std::milli>(std::max(100.0, media[i].frameStepState().holdIntervalMs));
             while (Clock::now() - t0 < wait) std::this_thread::sleep_for(1ms);
         }
