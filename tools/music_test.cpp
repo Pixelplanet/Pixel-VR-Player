@@ -1988,6 +1988,7 @@ struct MusicAppTest {
                   app.hubNotice_.find("None of the remaining tracks can be played") != std::string::npos,
               "an all-broken background queue stops after one pass even with Repeat All");
         panelOpens(app, home, first, last, pump);
+        screenYields(app, home, first, last, pump);
 #else
         (void)home;
         skip("capture sink unavailable for the background music checks");
@@ -1997,6 +1998,163 @@ struct MusicAppTest {
 #ifdef PIXELVR_HAVE_PULSE
     // Stage S3: music the user opens plays in the side panel (B), a video with sound leaves it playing
     // (D4), and the arrow / Maximize / Minimize / Close move between the states.
+    // Something else opens on the screen where the music plays: the music moves to the side panel and plays on.
+    template <typename Pump>
+    static void screenYields(App& app, const std::string& home, const std::string& first, const std::string& last,
+                             const Pump& pump) {
+        std::printf("== A video, picture or web page on the music's screen: the music moves to the side panel\n");
+        using Clock = std::chrono::steady_clock;
+        constexpr int kBg = App::kBackgroundMusicSlot;
+        const std::string video = home + "/panel-video.mkv", vrVideo = home + "/panel-video_180_sbs.mkv";
+        const std::string picture = home + "/yield-picture.png";
+        std::error_code ec;
+        std::filesystem::copy_file(video, vrVideo, std::filesystem::copy_options::overwrite_existing, ec);
+        if (ec || !runCmd("ffmpeg -v error -y -f lavfi -i testsrc=size=64x36:rate=1 -frames:v 1 '" + picture + "'")) {
+            check(false, "create a picture and a VR video for the music's screen checks");
+            return;
+        }
+        const auto silent = [](const int16_t*, size_t) {};
+        const bool wasMulti = app.settings_.multiScreen(), wasFollow = app.settings_.audioFollow();
+        const auto settle = [&](int slot) {
+            return pump([&] { app.pollMediaOpens(Clock::now()); }, [&] { return !app.screens_[slot].opening; }) &&
+                   app.screens_[slot].open;
+        };
+        const auto closeAll = [&] {
+            for (int i = 0; i < VulkanRenderer::kMaxVideoSlots; ++i) {
+                if (app.slotActive(i)) app.closeMedia(i);
+            }
+            app.stopBackgroundMusic();
+            app.selectScreen(0);
+            app.actionMenu_ = {};
+        };
+        // The two songs on a screen, the second one playing, a little way in.
+        const auto musicOn = [&](int slot) -> App::ScreenState* {
+            for (App::ScreenState& s : app.screens_) s.engine.setAudioSinkForTest(silent);
+            App::ScreenState* m = &app.screens_[slot];
+            app.loadMedia(last, slot);
+            if (!settle(slot)) return nullptr;
+            m->queue.set({first, last}, 1, &m->musicTags);
+            m->engine.seek(2.0);
+            pump([] {}, [&] { return m->engine.position() > 1.5; });
+            app.renderer_.setDockHint(std::string(), 0.0f);
+            app.musicPanelOpen_ = false;
+            return app.isMusicScreen(slot) ? m : nullptr;
+        };
+        const auto movedOn = [&](App::ScreenState* m) {
+            return m != nullptr && &app.screens_[kBg] == m && app.backgroundRestoreSlot_ >= 0 && m->open && !m->opening &&
+                   m->path == last && m->queue.size() == 2 && m->queue.current() == 1 && !m->engine.paused() && !m->muted &&
+                   m->engine.position() > 1.5 && app.musicPanelOpen_ &&
+                   app.renderer_.dockHintText_ == "Music moved to the side panel";
+        };
+        for (const bool multi : {false, true}) {
+            app.settings_.benchSetMultiScreen(multi);
+            const std::string tag = multi ? " (multi-screen)" : " (one screen)";
+            App::ScreenState* m = musicOn(0);
+            check(m != nullptr, "music plays on screen 1" + tag);
+            app.loadMedia(video, 0);
+            check(movedOn(m) && settle(0) && !app.isMusicScreen(0) && app.screens_[0].path == video && app.selectedScreen_ == 0 &&
+                      !app.renderer_.musicViews_[0].active && movedOn(m),
+                  "a video takes the music's screen: the same session plays on in the side panel, at its place" + tag);
+            closeAll();
+            m = musicOn(0);
+            app.openPicture(picture, 0);
+            check(movedOn(m) && app.screens_[0].picture && app.screens_[0].path == picture, "a picture does the same" + tag);
+            closeAll();
+            m = musicOn(0);
+            app.loadMedia(picture, 0);
+            check(movedOn(m) && app.screens_[0].picture, "a picture opened like a file does the same" + tag);
+            closeAll();
+            m = musicOn(0);
+            app.loadWeb(0, "about:blank", false, true);
+            check(movedOn(m) && !app.isMusicScreen(0), "a web page does the same" + tag);
+            closeAll();
+            // Other music replaces it; closing the screen stops it.
+            m = musicOn(0);
+            app.loadMedia(first, 0);
+            check(settle(0) && app.backgroundRestoreSlot_ < 0 && app.isMusicScreen(0) && app.screens_[0].path == first,
+                  "another song on the music's screen replaces the music" + tag);
+            app.closeMedia(0);
+            check(app.backgroundRestoreSlot_ < 0 && !app.slotActive(0), "closing the music's screen stops the music" + tag);
+            closeAll();
+        }
+        const auto caption = [&](int slot) { return app.actionMenu_.pickerReplace[static_cast<std::size_t>(slot)]; };
+        // The picker says what happens; a free screen stays the choice it starts on.
+        {
+            App::ScreenState* m = musicOn(0);
+            app.openPlayTargetMenu(video);
+            check(app.actionMenu_.selectedOption == 1 && app.actionMenu_.options[0] == "Replace" &&
+                      caption(0) == "Play on screen 1 (the music moves to the side panel)" && caption(1).empty(),
+                  "picker: the music's screen says that the music moves to the side panel");
+            app.openPlayTargetMenu(first);
+            check(caption(0) == "Replace the music on screen 1", "picker: other music replaces the music");
+            app.openPlayTargetMenu(App::kWebPath);
+            check(caption(0).find("moves to the side panel") != std::string::npos, "picker: a web page moves the music too");
+            app.actionMenu_ = {};
+            // Another screen: the music stays where it is.
+            app.loadMedia(video, 1);
+            check(settle(1) && app.isMusicScreen(0) && &app.screens_[0] == m && app.backgroundRestoreSlot_ < 0 && !m->engine.paused(),
+                  "a video on another screen leaves the music on its screen");
+            // Not the selected screen, and heard only when selected: in the panel it is heard again.
+            app.settings_.setAudioFollow(true);
+            app.selectScreen(1);
+            check(m->muted, "Audio Follows Selection mutes the music's screen");
+            app.loadMedia(video, 0);
+            check(movedOn(m) && settle(0) && app.selectedScreen_ == 0 && app.screens_[1].open,
+                  "a video on the music's screen while another one is selected: the music moves and is heard");
+            app.settings_.setAudioFollow(wasFollow);
+            closeAll();
+            // On the second screen: the video gets the music's place in the layout and that screen's volume.
+            m = musicOn(1);
+            app.screens_[1].volume = 0.4f;
+            const VulkanRenderer::ScreenPlacement before = app.renderer_.screenPlacement(1);
+            app.loadMedia(video, 1);
+            const VulkanRenderer::ScreenPlacement after = app.renderer_.screenPlacement(1);
+            check(movedOn(m) && settle(1) && app.screens_[1].path == video && app.selectedScreen_ == 1 && before.active && after.active &&
+                      after.scale == before.scale && after.center[0] == before.center[0] && after.center[1] == before.center[1] &&
+                      after.center[2] == before.center[2],
+                  "a video on screen 2, where the music plays: it takes the music's place in the layout");
+            check(app.screens_[1].volume == 0.4f && m != nullptr && m->volume == 0.4f, "the screen and the music both keep the volume");
+            closeAll();
+            app.screens_[1].volume = 1.0f;
+        }
+        // A 180 / 360 video plays alone: the music moves from any screen, the question says so.
+        for (int slot = 0; slot < 2; ++slot) {
+            const std::string tag = " (music on screen " + std::to_string(slot + 1) + ")";
+            App::ScreenState* m = musicOn(slot);
+            app.playOnScreenFromBrowser(vrVideo);
+            check(app.actionMenu_.page == menupage::VrQuestion &&
+                      app.actionMenu_.subtitle.find("the music moves to the side panel") != std::string::npos,
+                  "the VR question says that the music moves" + tag);
+            app.actionMenu_ = {};
+            app.loadMedia(vrVideo, 0);
+            check(movedOn(m) && settle(0) && app.screens_[0].projection != 0 && !app.slotActive(1) && movedOn(m),
+                  "a VR video leaves the music playing in the side panel" + tag);
+            closeAll();
+        }
+        // Where the music cannot go to the panel it is replaced, as before, and the picker says so.
+        {
+            App::ScreenState* m = musicOn(0);
+            if (m != nullptr) m->queue.set({last, home + "/private.pvrv"}, 0);
+            app.openPlayTargetMenu(video);
+            check(caption(0) == "Replace screen 1 (the music stops)" && !app.yieldMusicScreen(0),
+                  "picker: a queue with vault music never goes to the side panel");
+            app.actionMenu_ = {};
+            app.loadMedia(video, 0);
+            check(settle(0) && app.backgroundRestoreSlot_ < 0 && !app.musicPanelOpen_ && app.screens_[0].path == video &&
+                      app.renderer_.dockHintText_.empty(),
+                  "a video on a screen with vault music replaces it: nothing in the side panel, no notice");
+            closeAll();
+            m = musicOn(0);
+            app.backgroundRestoreSlot_ = 1;  // (other music is in the panel)
+            app.openPlayTargetMenu(video);
+            check(caption(0) == "Replace screen 1 (the music stops)" && !app.yieldMusicScreen(0),
+                  "picker: with other music in the side panel this one stops");
+            app.backgroundRestoreSlot_ = -1;
+            closeAll();
+        }
+        app.settings_.benchSetMultiScreen(wasMulti);
+    }
+
     // The music-only dock's sticks and buttons act on the music, not on the empty selected screen.
     template <typename Pump>
     static void musicOnlyControls(App& app, App::ScreenState& panel, const Pump& pump) {
@@ -3682,18 +3840,21 @@ static void testMusicPanelLayout(bool library) {
             const MusicPanelLayout p = computeMusicPanelLayout(dist, ts);
             const float eps = 1e-4f;
             // Header: tabs and buttons inside the panel, side by side, no overlaps; the divider under them.
-            // Whichever tab is open: it is the wide one, the closed ones still are full targets.
+            // With and without Library: the tabs fill the well, each at least a full target; icon and word inside.
             bool headerOk = p.headerY + p.tabHh <= p.hh + eps && p.headerY - p.tabHh > p.dividerY &&
                             p.headerY - p.headerBtnR > p.dividerY;
-            for (int open = 0; open < musicPanelTabCount(); ++open) {
-                const MusicPanelLayout q = computeMusicPanelLayout(dist, ts, static_cast<MusicPanelTab>(open));
-                headerOk = headerOk && std::fabs(q.tabL[0] - q.tabWellL) < eps && std::fabs(q.tabR[musicPanelTabCount() - 1] - q.tabWellR) < eps;
-                for (int i = 0; i < musicPanelTabCount(); ++i) {
-                    const float w = q.tabR[i] - q.tabL[i];
-                    headerOk = headerOk && q.tabL[i] >= -q.hw && q.tabR[i] <= q.headerBtnX[0] - q.headerBtnR && w >= 0.0525f && (i == open) == (w > 0.12f);
+            for (int tabs = kMusicPanelTabs - 1; tabs <= kMusicPanelTabs; ++tabs) {
+                const MusicPanelLayout q = computeMusicPanelLayout(dist, ts, tabs);
+                headerOk = headerOk && q.tabs == tabs && std::fabs(q.tabL[0] - q.tabWellL) < eps && std::fabs(q.tabR[tabs - 1] - q.tabWellR) < eps;
+                headerOk = headerOk && q.tabIconY + q.tabIconHs <= q.headerY + q.tabHh - q.tabGap && q.tabLabelY + 0.4f * q.tabLabelH < q.tabIconY - q.tabIconHs &&
+                           q.tabLabelY - 0.5f * q.tabLabelH >= q.headerY - q.tabHh + q.tabGap;
+                for (int i = 0; i < tabs; ++i) {
+                    headerOk = headerOk && q.tabR[i] <= q.headerBtnX[0] - q.headerBtnR && q.tabR[i] - q.tabL[i] >= 0.080f;
                     if (i > 0) headerOk = headerOk && std::fabs(q.tabL[i] - q.tabR[i - 1]) < eps;
                     const MusicQueueState st{10, 0, true, 0};
-                    headerOk = headerOk && hitTestMusicPanel(q, static_cast<MusicPanelTab>(open), q.tabCx(i), q.headerY, st, false) == kMusicPanelTabIds[i];
+                    for (int open = 0; open < tabs; ++open) {
+                        headerOk = headerOk && hitTestMusicPanel(q, static_cast<MusicPanelTab>(open), q.tabCx(i), q.headerY, st, false) == kMusicPanelTabIds[i];
+                    }
                 }
             }
             for (int i = 0; i < 3; ++i) {
@@ -3776,7 +3937,7 @@ static void testMusicPanelLayout(bool library) {
             const int* const tabIds = kMusicPanelTabIds;
             if (musicLibraryAvailable()) {
                 // The Library's body is the page's own (musiclib::Frame::hitAt), the header stays the panel's.
-                const MusicPanelLayout lib = computeMusicPanelLayout(dist, ts, MusicPanelTab::Library);
+                const MusicPanelLayout lib = computeMusicPanelLayout(dist, ts, kMusicPanelTabs);
                 hitsOk = hitsOk && hitTestMusicPanel(lib, MusicPanelTab::Library, 0.0f, 0.0f, kQs10, false) == kMusicHitPanelBody &&
                          hitTestMusicPanel(lib, MusicPanelTab::Library, lib.transportX[2], lib.transportY, kQs10, false) == kMusicHitPanelBody &&
                          hitTestMusicPanel(lib, MusicPanelTab::Library, lib.headerBtnX[2], lib.headerY, kQs10, false) == kMusicHitPanelClose;
@@ -3788,7 +3949,7 @@ static void testMusicPanelLayout(bool library) {
             const int headIds[3] = {kMusicHitPanelPin, kMusicHitPanelMaximize, kMusicHitPanelClose};
             for (int t = 0; t < 3; ++t) {
                 const MusicPanelTab tab = static_cast<MusicPanelTab>(t);
-                for (int i = 0; i < musicPanelTabCount(); ++i) {
+                for (int i = 0; i < std::max(3, p.tabs); ++i) {
                     if (i < 3) hitsOk = hitsOk && hitTestMusicPanel(p, tab, p.headerBtnX[i], p.headerY, kQs10, false) == headIds[i];
                     hitsOk = hitsOk && hitTestMusicPanel(p, tab, p.tabCx(i), p.headerY, kQs10, false) == tabIds[i];
                     // (the tab edges touch: either neighbour, never the bare panel)

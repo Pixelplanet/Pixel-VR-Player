@@ -333,9 +333,10 @@ Both **This playlist** and the matching playlist row append each new track path 
 Player playlists and links reject credentials and vault paths. HLS `.m3u8` manifests remain video streams.
 
 Select **Minimize** on the music dock to keep a public queue playing without using one of the three
-screen slots. A compact mini-player appears above the dock or Hub with available cover artwork, track
-info, playback controls, restore, and close. Music keeps playing next to videos, pictures and slideshows
-until you pause or stop it. With **Pause When Headset Is Removed** enabled (Settings > Playback & Tracks), music stays paused after you put the
+screen slots. A strip under the dock or Hub shows the cover, the track and its controls; the Hub's **Music**
+button opens the side panel. Music keeps playing next to videos, pictures and slideshows until you pause or
+stop it. A video, picture or web page opened on the screen the music is on takes that screen, and the music
+moves to the side panel by itself. With **Pause When Headset Is Removed** enabled (Settings > Playback & Tracks), music stays paused after you put the
 headset back on. Vault queues cannot be minimized.
 
 ## Pictures and Play Folder

@@ -520,6 +520,10 @@ constexpr int kMusicHitPanelTabLibrary = 100023;
 constexpr int kMusicPanelTabIds[kMusicPanelTabs] = {kMusicHitPanelTabNow, kMusicHitPanelTabQueue, kMusicHitPanelTabLyrics,
                                                     kMusicHitPanelTabLibrary};
 constexpr const char* kMusicPanelTabNames[kMusicPanelTabs] = {"Now Playing", "Queue", "Lyrics", "Library"};
+// The word under tab `i`'s icon in a row of `tabs` (next to Library the first one is short: four words fit).
+inline const char* musicPanelTabLabel(int i, int tabs) {
+    return i == 0 && tabs >= kMusicPanelTabs ? "Playing" : kMusicPanelTabNames[i];
+}
 // The Library tab's page (app/music_library_view: musiclib::Hit), above every id of the queue.
 constexpr int kMusicHitLibraryBase = 10000000;
 inline bool decodeMusicLibraryHit(int hit, int& id) {
@@ -1397,6 +1401,7 @@ struct MusicScreenLayout {
     float barY = 0.0f, barHh = 0.0f, tabLabelH = 0.0f, tabInset = 0.0f, tabLabelPad = 0.0f;
     float tabL[3] = {0.0f, 0.0f, 0.0f}, tabR[3] = {0.0f, 0.0f, 0.0f};
     bool tabShort = false;  // Small / Tiny: the first segment reads "Now" (the three fit the narrower well)
+    float tabIconH = 0.0f, tabIconW = 0.0f;  // the icon beside each word and the room it takes (0: no room for icons)
     bool minIconOnly = false;
     float minCx = 0.0f, minHw = 0.0f, minLabelH = 0.0f, minIconH = 0.0f, minPad = 0.0f;
     bool fromShown = false;
@@ -1471,12 +1476,19 @@ inline MusicScreenLayout computeMusicScreenLayout(float ell, float minTarget, Mu
         // labels.
         const float chars[3] = {small ? 2.3f : 5.6f, 2.9f, 3.0f};
         const float pad = small ? 1.3f * e : 2.0f * e;
+        const float room = (S.minL() - 0.6f * e) - kMusicBodyL;
         float w[3], sum = 0.0f;
         for (int i = 0; i < 3; ++i) {
             w[i] = chars[i] * S.tabLabelH + pad;
             sum += w[i];
         }
-        const float room = (S.minL() - 0.6f * e) - kMusicBodyL;
+        const float iconH = 1.05f * e, iconW = iconH + 0.35f * e;
+        if (sum + 3.0f * iconW <= room) {
+            S.tabIconH = iconH;
+            S.tabIconW = iconW;
+            for (float& v : w) v += iconW;
+            sum += 3.0f * iconW;
+        }
         const float k = sum > room ? room / sum : 1.0f;
         float x = kMusicBodyL;
         for (int i = 0; i < 3; ++i) {
@@ -1991,24 +2003,23 @@ struct MusicPanelLayout {
     float hw = kMusicPanelHalfW;
     float hh = kMusicPanelHalfH;
     // Header (R1 / R2): one segmented tab well (the hit areas touch, the segments are drawn tabGap inset), then
-    // Keep visible (the pin) / Maximize / Close, a divider under it. The names do not all fit beside the buttons:
-    // the open tab shows its icon and name, the closed ones their icon (the name as a tooltip).
-    float headerY = 0.400f;
-    float tabHh = 0.034f;
+    // Keep visible (the pin) / Maximize / Close, a divider under it. Every tab has its icon with its word under
+    // it (owner 2026-12-23: icons alone were hard to tell apart), as wide as its word asks for.
+    float headerY = 0.401f;
+    float tabHh = 0.043f;
     float tabHitPad = 0.004f;
-    float tabWellL = -0.300f, tabWellR = 0.080f;
-    static constexpr float kTabClosedW = 0.063f;  // (with the well's 0.380: the open one gets 0.254, of four 0.191)
-    int openTab = 0;
+    float tabWellL = -0.306f, tabWellR = 0.116f;
+    int tabs = 0;  // how many of them are used (musicPanelTabCount)
     float tabL[kMusicPanelTabs] = {};
     float tabR[kMusicPanelTabs] = {};
     float tabGap = 0.003f;
-    bool tabIcon = true;     // the open tab: its icon beside the name (not above 135 %: the name needs the room)
-    float tabIconW = 0.036f; // the room it takes
-    float tabLabelPad = 0.014f;
+    float tabIconHs = uitok::kIconM;  // half the icon's size
+    float tabIconY = 0.0f, tabLabelY = 0.0f;
+    float tabLabelPad = 0.010f;
     float tabLabelH = 0.0f;  // line height of the tab labels (shrunk to fit by the renderer)
-    float headerBtnX[3] = {0.122f, 0.196f, 0.270f};  // Keep visible, Maximize, Close
-    float headerBtnR = 0.030f;
-    float headerBtnHitR = 0.034f;
+    float headerBtnX[3] = {0.151f, 0.213f, 0.275f};  // Keep visible, Maximize, Close
+    float headerBtnR = 0.028f;
+    float headerBtnHitR = 0.031f;
     float dividerY = 0.351f;
     // Now Playing (R1): the cover (with a glow in its colour), then title / artist / album and the format chip
     // centred under it.
@@ -2099,7 +2110,7 @@ inline MusicQueueLayout computeMusicQueuePanelLayout(float uiTextScale) {
     L.right = 0.304f;
     L.scrollX = 0.312f;
     L.scrollHw = 0.0025f;
-    // The source line under the header (whose tab well ends at y 0.366, its divider at 0.351).
+    // The source line under the header (whose tab well ends at y 0.358, its divider at 0.351).
     L.sourceNameY = 0.333f - 0.5f * L.nameH;
     L.sourceInfoY = L.sourceNameY - 0.5f * L.nameH - 0.004f - 0.5f * L.infoH;
     L.sourceIconX = -0.285f;
@@ -2145,22 +2156,38 @@ inline MusicQueueLayout computeMusicQueuePanelLayout(float uiTextScale) {
 
 // The whole panel at a Text Size (the panel is a fixed physical size: `distanceM`, the Menu Distance, does not
 // change it).
-inline MusicPanelLayout computeMusicPanelLayout(float distanceM, float uiTextScale,
-                                                MusicPanelTab open = MusicPanelTab::Queue) {
+inline MusicPanelLayout computeMusicPanelLayout(float distanceM, float uiTextScale, int tabs = musicPanelTabCount()) {
     (void)distanceM;
     MusicPanelLayout p;
     const float ts = std::clamp(uiTextScale, 0.85f, 1.75f);
-    p.openTab = static_cast<int>(open);
-    float x = p.tabWellL;
-    for (int i = 0; i < musicPanelTabCount(); ++i) {
-        p.tabL[i] = x;
-        x = i == p.openTab ? p.tabWellR - static_cast<float>(musicPanelTabCount() - 1 - i) * MusicPanelLayout::kTabClosedW
-                           : x + MusicPanelLayout::kTabClosedW;
-        p.tabR[i] = x;
-    }
-    p.tabIcon = ts <= 1.35f;
-    // (Caption, capped at the 140 % size: "Now Playing" has to fit the open segment, ui_color_test.)
+    p.tabs = std::clamp(tabs, 1, kMusicPanelTabs);
+    // (Caption, capped at the 140 % size: the words have to fit their tabs, ui_color_test.)
     p.tabLabelH = uitok::kTextCaption * std::min(ts, 1.40f);
+    {
+        // The words' widths in label heights (heading face) with their padding; what is left of the well, or
+        // missing, is shared out.
+        const float chars[kMusicPanelTabs] = {p.tabs >= kMusicPanelTabs ? 3.4f : 5.6f, 2.9f, 3.0f, 3.2f};
+        const float pad = p.tabLabelPad + 2.0f * p.tabGap;
+        float words = 0.0f;
+        for (int i = 0; i < p.tabs; ++i) words += chars[i] * p.tabLabelH;
+        const float n = static_cast<float>(p.tabs);
+        const float room = p.tabWellR - p.tabWellL - n * pad;
+        const float k = std::min(1.0f, room / words);
+        const float extra = std::max(0.0f, room - words) / n;
+        float x = p.tabWellL;
+        for (int i = 0; i < p.tabs; ++i) {
+            p.tabL[i] = x;
+            x += chars[i] * p.tabLabelH * k + pad + extra;
+            p.tabR[i] = x;
+        }
+    }
+    {
+        // Icon over word, together centred in the tab (the word's letters fill some 0.8 of its line).
+        const float word = 0.8f * p.tabLabelH, gapY = 0.005f;
+        const float top = p.headerY + 0.5f * (2.0f * p.tabIconHs + gapY + word);
+        p.tabIconY = top - p.tabIconHs;
+        p.tabLabelY = top - 2.0f * p.tabIconHs - gapY - 0.5f * word;
+    }
     // Now Playing: the text stack is fixed above the timeline; the cover takes the room left between it
     // and the header (at most 0.30 m; it shrinks at large Text Sizes, never the text).
     p.titleH = uitok::kTextTitle * ts;
@@ -2213,7 +2240,7 @@ inline int hitTestMusicPanel(const MusicPanelLayout& p, MusicPanelTab tab, float
     if (std::fabs(px) > p.hw || std::fabs(py) > p.hh) return kMusicHitNone;
     // Header: tabs (their hit areas touch), then the round buttons.
     if (std::fabs(py - p.headerY) <= p.tabHh + p.tabHitPad) {
-        for (int i = 0; i < musicPanelTabCount(); ++i) {
+        for (int i = 0; i < p.tabs; ++i) {
             if (px >= p.tabL[i] && px <= p.tabR[i]) return kMusicPanelTabIds[i];
         }
     }

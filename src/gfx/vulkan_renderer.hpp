@@ -1117,6 +1117,10 @@ public:
         // left (the new screen's tile is dimmed and its caption says so).
         std::vector<std::string> pickerWhere;
         std::vector<std::string> pickerWhereBrief;
+        // Per screen slot, what choosing it does when it is not just "Replace screen N" (music on it),
+        // and the short form under a small tile.
+        std::vector<std::string> pickerReplace;
+        std::vector<std::string> pickerReplaceBrief;
         bool pickerAddBlocked = false;
     };
     // SettingPicker: the "more above / below" bars while its options scroll (actionMenuBtnHovered).
@@ -1265,6 +1269,9 @@ public:
         Search = 63,        // a magnifying glass
         Lyrics = 64,        // four centred lines
         Window = 65,        // a window with a rail (the hub: "Full Library")
+        PlayQueue = 70,     // a list whose first line plays (the music's Queue tab)
+        Microphone = 71,    // a hand microphone (the Lyrics tab)
+        Books = 72,         // books on a shelf (the Library tab)
         GlassPanel = 25, // rounded box with bevel + eye-dependent reflection sheen
     };
 

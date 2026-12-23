@@ -606,7 +606,13 @@ private:
     // A dock click in the music-only dock (Stop, |< >|, Play, Repeat, Shuffle, Maximize, volume): true
     // when handled; Main Menu, Hide UI and Curve go the usual way.
     bool musicOnlyDockClick(VulkanRenderer::CtrlButton cb);
-    bool minimizeMusic();
+    // Music on `slot` (-1: the selected screen, then another one is selected) goes to the side panel.
+    bool minimizeMusic(int slot = -1);
+    // A video, picture or web page is about to take `slot`: music there moves to the side panel and plays
+    // on, with a short notice. False (nothing done): no music there, or it cannot go there (a vault queue,
+    // other music in the panel, the Music switch off) and is replaced like anything else.
+    bool yieldMusicScreen(int slot);
+    bool opensAsMusic(const std::string& path) const;  // a song or a playlist file
     bool restoreBackgroundMusic();
     // Why restoreBackgroundMusic() would refuse now (empty: it would not), as musicMaximizeRefusedText.
     std::string musicMaximizeRefusal() const;
