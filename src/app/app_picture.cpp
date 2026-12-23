@@ -6,6 +6,7 @@
 #include "app/folder_media.hpp"
 #include "app/vault_crypto.hpp"
 #include "app/vault_manager.hpp"
+#include "media/frame_step.hpp"
 #include "net/remote_fs.hpp"
 #include "util/logging.hpp"
 #include "util/media_files.hpp"
@@ -800,6 +801,14 @@ void App::updatePictures(float dt) {
                 } else if (eng->latestFrame(sc.frame)) {
                     renderer_.updateVideoTexture(sc.frame.width, sc.frame.height, sc.frame.y.data(), sc.frame.uv.data(),
                                                  sc.frame.colorspace, sc.frame.fullRange, slot);
+                    // (For a report of a green corner: the decoder's, or something after it.)
+                    const bool empty = nv12CornerEmpty(sc.frame);
+                    if (!sc.picClipReady || (empty && sc.picClipEmptySerial != sc.picClipSerial)) {
+                        PIXELVR_LOG_INFO("Slide clip on screen %d: %s frame %dx%d, bottom right %s", slot + 1,
+                                         sc.picClipReady ? "later" : "first", sc.frame.width, sc.frame.height,
+                                         empty ? "EMPTY (shows green)" : "decoded");
+                        if (empty) sc.picClipEmptySerial = sc.picClipSerial;
+                    }
                     return true;
                 }
                 return false;

@@ -90,6 +90,8 @@
 
 - A faint dark line under the dock and hub (the compositor sampled a stale UI row just past the
   drawn area).
+- Slideshow: a short greenish flash at the bottom right when stepping to the next picture or clip
+  should be gone (the screen's old image is now kept until the new one is surely on show).
 - The 3D panel's close button drew with the wrong pipeline bound, leaving ghost shapes on the
   dock.
 - Background music hand-offs: Next / Previous while paused keeps the track paused, and the

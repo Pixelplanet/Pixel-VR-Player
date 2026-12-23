@@ -15,6 +15,9 @@ namespace pixelvr {
 
 int64_t videoTimestamp(const AVFrame& frame);
 bool copyVideoToNv12(const AVFrame& frame, SwsContext*& sws, std::vector<uint8_t>& uvPad, VideoFrame& out);
+// The bottom right corner's colour is all zero: nothing was decoded there (it would show green; black and grey
+// are 128, and real colours never have both at zero).
+bool nv12CornerEmpty(const VideoFrame& f);
 long long frameSequentialIndex(double pts, double start, double fps);
 void joinFrameSequentialPair(const VideoFrame& first, VideoFrame& second, bool rightFirst);
 

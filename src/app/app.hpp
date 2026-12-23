@@ -1002,6 +1002,7 @@ private:
         bool picClipReady = false;        // its first frame is on the screen (the slideshow's timers run)
         bool picClipEofSeen = false;      // its end was handled (no repeat while the engine still says eof)
         uint32_t picClipSerial = 0;       // changes with every clip started / stopped (timeline drags)
+        uint32_t picClipEmptySerial = 0;  // the clip whose frame with an empty corner was logged (once each)
         int picClipSeekPending = 0;       // frames left in which an end is not taken (a timeline seek in flight)
         bool picClipUserPaused = false;   // the user paused the slideshow on this clip: the clip holds too
         bool picClipHeld = false;         // ... and that pause is applied to its engine

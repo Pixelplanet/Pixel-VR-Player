@@ -2,7 +2,8 @@
 // VulkanRenderer and the real MediaEngine (software decode, as every slideshow clip) go from picture to clip,
 // clip to picture and clip to clip of other sizes, flat and in 3D, and every image the compositor would get is
 // read back. The slides hold no green, so whatever is green, or belongs to neither slide, was never drawn:
-// all device memory starts out poisoned (it is not black by chance as on a fresh boot).
+// all device memory starts out poisoned (it is not black by chance as on a fresh boot). The compositor shows a
+// frame a little after it was submitted, so no swapchain may go while one of the last frames still used it.
 // Needs any Vulkan device (mesa's lavapipe will do) and the ffmpeg CLI. Development tool, never released.
 //
 //   slide_change_test <scratch dir> [--rounds <n>] [--keep]
@@ -28,6 +29,7 @@
 #undef private
 #include "app/clip_engine.hpp"
 #include "gfx/vulkan_renderer.hpp"
+#include "media/frame_step.hpp"
 #include "media/media_engine.hpp"
 
 using namespace pixelvr;
@@ -57,7 +59,11 @@ struct Chain {
     uint32_t next = 0;
     int shown = -1;    // last released image
     int releases = 0;
+    long long submitted = -1;  // the last frame that used it
 };
+long long g_frame = 0;         // frames submitted so far
+int g_tooEarly = 0, g_destroyed = 0;
+constexpr int kCompositorBehind = 3;  // frames it may still show after a newer one was submitted
 std::map<uint64_t, Chain> g_chains;
 uint64_t g_nextHandle = 1;
 int g_poisoned = 0;
@@ -114,6 +120,16 @@ bool makeChain(int64_t format, uint32_t w, uint32_t h, int count, ViewSwapchain&
     g_chains[handle] = std::move(c);
     return true;
 }
+
+void destroyChain(XrSwapchain h) {
+    Chain* c = chainOf(h);
+    if (!c) return;
+    ++g_destroyed;
+    if (c->submitted >= 0 && g_frame - c->submitted <= kCompositorBehind) ++g_tooEarly;
+    for (VkImage i : c->images) vkDestroyImage(g.dev, i, nullptr);
+    for (VkDeviceMemory m : c->mem) vkFreeMemory(g.dev, m, nullptr);
+    g_chains.erase(reinterpret_cast<uint64_t>(h));
+}
 }  // namespace
 
 // Every allocation of the program (the renderer's too: this definition comes before the loader's) starts as
@@ -157,11 +173,7 @@ bool XrContext::createLayerSwapchain(int64_t format, uint32_t w, uint32_t h, Vie
     return makeChain(format, w, h, 3, out);
 }
 void XrContext::destroyLayerSwapchain(ViewSwapchain& sc) {
-    if (Chain* c = chainOf(sc.handle)) {
-        for (VkImage i : c->images) vkDestroyImage(g.dev, i, nullptr);
-        for (VkDeviceMemory m : c->mem) vkFreeMemory(g.dev, m, nullptr);
-        g_chains.erase(reinterpret_cast<uint64_t>(sc.handle));
-    }
+    if (sc.handle != XR_NULL_HANDLE) retiredSwapchains_.retire(sc.handle);  // (as the real one)
     sc = ViewSwapchain{};
 }
 bool XrContext::acquireLayerImage(const ViewSwapchain& sc, uint32_t& index) {
@@ -302,12 +314,19 @@ struct Rig {
             e.pose = {{0, 0, 0, 1}, {0, 0, 0}};
             e.fov = {-0.96f, 0.96f, 0.96f, -0.96f};
         }
-        r.advancePictureDepth(0, 0.014f);
-        r.advanceVideoDepth(0, 0.014f);
+        for (int s = 0; s < 2; ++s) {
+            r.advancePictureDepth(s, 0.014f);
+            r.advanceVideoDepth(s, 0.014f);
+        }
         layers.clear();
         r.renderLayersBefore(xr, v, 2, layers);
         for (uint32_t i = 0; i < 2; ++i) r.renderView(i, 0, v[i], eyes[i]);
         r.renderLayersAfter(xr, v, 2, layers);
+        ++g_frame;
+        for (const CompositionLayer& cl : layers) {
+            if (Chain* c = chainOf(cl.swapchain)) c->submitted = g_frame;
+        }
+        xr.retiredSwapchains_.frameEnded(destroyChain);
     }
 };
 
@@ -315,6 +334,7 @@ struct Rig {
 struct Show {
     Rig& rig;
     bool deep;                      // 2D to 3D on
+    int slot;                       // the screen
     std::vector<uint16_t> depth;
     std::shared_ptr<MediaEngine> engine;  // the clip on show
     VideoFrame frame;
@@ -386,6 +406,7 @@ struct Show {
             note(now.name + ": a frame of another size");
             return;
         }
+        if (nv12CornerEmpty(frame)) note(now.name + ": the decoded frame's corner is empty");
         for (int k = 0; k < 2; ++k) {
             int lo = 255, hi = 0;
             for (int row = 0; row < frame.height / 2; ++row) {
@@ -402,14 +423,14 @@ struct Show {
         if (!engine->latestFrame(frame)) return false;
         lookAtPlanes(now);
         rig.r.updateVideoTexture(frame.width, frame.height, frame.y.data(), frame.uv.data(), frame.colorspace,
-                                 frame.fullRange, 0);
+                                 frame.fullRange, slot);
         return true;
     }
 
     void show(const Slide& now) {
         VulkanRenderer& r = rig.r;
         if (engine) {  // stopPictureClip(slot, keepLastFrame)
-            r.releaseVideoFrame(0, true);
+            r.releaseVideoFrame(slot, true);
             clipEngineReaper().retire([e = engine] { e->close(); });
             engine.reset();
         }
@@ -417,10 +438,10 @@ struct Show {
         if (now.clip.empty()) {
             std::vector<uint8_t> px(static_cast<std::size_t>(now.w) * now.h * 4, 255);
             for (std::size_t i = 0; i < px.size(); i += 4) std::copy_n(now.rgb, 3, &px[i]);
-            r.updateWebFrame(0, px.data(), now.w, now.h);
-            r.clearVideo(0);
+            r.updateWebFrame(slot, px.data(), now.w, now.h);
+            r.clearVideo(slot);
             render(now, "frame 1");
-            if (deep) r.updatePictureDepth(0, 256, 144, depth.data(), false);
+            if (deep) r.updatePictureDepth(slot, 256, 144, depth.data(), false);
             render(now, "frame 2");
             render(now, "frame 3");
         } else {
@@ -433,7 +454,7 @@ struct Show {
                 return;
             }
             engine->setPaused(false);
-            r.setPixelAspect(0, engine->pixelAspect());
+            r.setPixelAspect(slot, engine->pixelAspect());
             render(now, "opened");
             const auto t0 = std::chrono::steady_clock::now();
             const auto waited = [&] { return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); };
@@ -443,10 +464,10 @@ struct Show {
                 note(now.name + ": no frame");
                 return;
             }
-            r.releasePictureTexture(0);
-            r.clearVideoDepth(0);
+            r.releasePictureTexture(slot);
+            r.clearVideoDepth(slot);
             render(now, "frame 1");
-            if (deep) r.updateVideoDepth(0, kDepth3DWidth, kDepth3DHeight, depth.data(), true);
+            if (deep) r.updateVideoDepth(slot, kDepth3DWidth, kDepth3DHeight, depth.data(), true);
             render(now, "3D comes");
             for (int i = 0; i < 2; ++i) {
                 const double until = waited() + 0.5;
@@ -523,28 +544,43 @@ int main(int argc, char** argv) {
     r.setDrawModels(false);
     r.setControlBar(false);
     VulkanRenderer::ScreenPlacement place;
-    place.active = true;
-    r.setScreenPlacement(0, place);
-    r.setPictureSlot(0, true);
     const std::vector<uint8_t> card(64 * 36 * 4, 255);  // (App's placeholder card, here white)
     for (const bool deep : {false, true}) {
-        Show s{rig, deep, std::vector<uint16_t>(static_cast<std::size_t>(kDepth3DWidth) * kDepth3DHeight)};
+        const int slot = deep ? 1 : 0;  // (screen 1, then screen 2)
+        for (int k = 0; k < 2; ++k) {
+            place.active = k == slot;
+            r.setScreenPlacement(k, place);
+            r.setPictureSlot(k, k == slot);
+        }
+        Show s{rig, deep, slot, std::vector<uint16_t>(static_cast<std::size_t>(kDepth3DWidth) * kDepth3DHeight)};
         for (std::size_t i = 0; i < s.depth.size(); ++i) s.depth[i] = static_cast<uint16_t>((i % kDepth3DWidth) * 120);
         Depth3DParams p;
-        r.setVideoDepthConfig(0, deep, p);
-        r.setPictureDepthConfig(0, deep, p);
-        r.updateWebFrame(0, card.data(), 64, 36);
+        r.setVideoDepthConfig(slot, deep, p);
+        r.setPictureDepthConfig(slot, deep, p);
+        r.updateWebFrame(slot, card.data(), 64, 36);
         rig.frame();
         for (int round = 0; round < rounds; ++round) {
             for (const Slide* c : order) s.show(*c);
         }
         if (s.engine) s.engine->close();
         s.engine.reset();
-        r.clearVideo(0);
+        r.clearVideo(slot);
+        r.releasePictureTexture(slot);
         check(s.bad == 0, std::string(deep ? "in 3D: " : "flat: ") + std::to_string(order.size() * rounds) +
                               " slide changes, " + std::to_string(s.frames) + " frames, " + std::to_string(s.planes) +
                               " decoded frames: nothing green, nothing of neither slide (" + std::to_string(s.bad) + " bad)");
     }
+    for (int i = 0; i < RetiredSwapchains<XrSwapchain>::kKeepFrames; ++i) rig.frame();
+    check(g_destroyed > 40 && rig.xr.retiredSwapchains_.size() == 0,
+          "every replaced screen image was let go in the end (" + std::to_string(g_destroyed) + ")");
+    check(g_tooEarly == 0, "none while the compositor could still show it (" + std::to_string(g_tooEarly) + " too early)");
+    VideoFrame half;
+    half.width = 64, half.height = 64;
+    half.y.assign(64 * 64, 90);
+    half.uv.assign(64 * 32, 128);
+    const bool grey = nv12CornerEmpty(half);
+    std::fill(half.uv.end() - 64 * 8, half.uv.end(), static_cast<uint8_t>(0));
+    check(!grey && nv12CornerEmpty(half), "the log's check: a frame without colour at its end is found, a grey one is fine");
     check(g_poisoned > 0, "the memory was poisoned (" + std::to_string(g_poisoned) + " allocations)");
     clipEngineReaper().drain();
     if (!keep) for (const Slide& c : clips) fs::remove(c.clip, ec);
