@@ -1476,11 +1476,14 @@ void dockPictures(Rig& rig, const std::string& dir) {
         p.visible = p.open = true;
         r.setMusicPanel(p);
         MusicAppTest::hover(r, -1);
-        int ghosts = 0, slides = 0;
+        // Both run on the clock, and a busy PC draws only a few frames of them: so how long they take counts and
+        // that a frame shows the drawer on its way (the best of a few tries), not how many frames there were.
+        using Clock = std::chrono::steady_clock;
+        const auto ms = [](Clock::time_point a, Clock::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+        int ghosts = 0, onTheWay = 0;
         bool away = true, waits = true, solid = true, out = true;
-        // (The animations run on the clock: a busy PC draws only a few frames of them, so the best of a few
-        // tries counts. What must never show is checked in all of them.)
-        for (int n = 0; n < 4 && (ghosts <= 2 || slides <= 4); ++n) {
+        double waitMs = 1e9, slideMs = 1e9;
+        for (int n = 0; n < 4 && (ghosts == 0 || onTheWay == 0); ++n) {
             MusicAppTest::hub(r, true);
             for (int i = 0; i < 25; ++i) {
                 rig.frame(0.3f, -0.45f);
@@ -1488,27 +1491,29 @@ void dockPictures(Rig& rig, const std::string& dir) {
             }
             away = away && MusicAppTest::drawer(r) == 0.0f;
             MusicAppTest::hub(r, false);
-            int ghost = 0, slide = 0;
+            const Clock::time_point closed = Clock::now();
+            Clock::time_point lastIn = closed;
             for (int i = 0; i < 80 && MusicAppTest::drawer(r) < 1.0f; ++i) {
                 rig.frame(0.3f, -0.45f);
                 const float e = MusicAppTest::drawer(r);
+                if (e == 0.0f) lastIn = Clock::now();
                 if (MusicAppTest::hubClosing(r)) {
-                    ++ghost;
+                    ++ghosts;
                     waits = waits && e == 0.0f;
                 } else if (e > 0.0f) {
-                    ++slide;
+                    onTheWay += e < 1.0f ? 1 : 0;
                     solid = solid && MusicAppTest::alpha(r) == 1.0f;
                 }
                 std::this_thread::sleep_for(std::chrono::milliseconds(12));
             }
-            std::printf("      (%d frames of the hub closing, %d of the drawer)\n", ghost, slide);
             out = out && MusicAppTest::drawer(r) == 1.0f;
-            ghosts = std::max(ghosts, ghost);
-            slides = std::max(slides, slide);
+            waitMs = std::min(waitMs, ms(closed, lastIn));
+            slideMs = std::min(slideMs, ms(lastIn, Clock::now()));
         }
+        std::printf("      (%d frames of the hub closing, the drawer after %.0f ms, out in %.0f ms, %d frames on its way)\n", ghosts, waitMs, slideMs, onTheWay);
         check(away, "the hub open: the panel is away");
-        check(ghosts > 2 && waits, "the hub closing: the panel waits, pushed in");
-        check(slides > 4 && solid && out, "then it slides out beside the dock (no fade)");
+        check(ghosts > 0 && waits && waitMs > 60.0, "the hub closing: the panel waits, pushed in");
+        check(onTheWay > 0 && slideMs > 120.0 && solid && out, "then it slides out beside the dock (no fade)");
     }
     // Where the image changes between the button at rest and lit (closed -> open): inside the drawn pill, inside
     // its target, nowhere else on the strip.

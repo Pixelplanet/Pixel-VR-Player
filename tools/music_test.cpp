@@ -2169,12 +2169,15 @@ struct MusicAppTest {
         std::printf("== The real room on a button: screens, side panel music and slideshows wait and go on\n");
         using Clock = std::chrono::steady_clock;
         const std::string video = home + "/panel-video.mkv", picture = home + "/yield-picture.png";
-        for (App::ScreenState& s : app.screens_) s.engine.setAudioSinkForTest([](const int16_t*, size_t) {});
+        const auto silent = [&] {  // (Stop leaves an engine without it)
+            for (App::ScreenState& s : app.screens_) s.engine.setAudioSinkForTest([](const int16_t*, size_t) {});
+        };
+        silent();
         app.xr_.alphaBlendOffered_ = app.xr_.sessionRunning_ = true;
         const auto state = app.xr_.sessionState_;
         app.xr_.sessionState_ = XR_SESSION_STATE_FOCUSED;
-        app.browser_.close();
-        app.actionMenu_ = {};
+        app.playbackPausedForAbsence_.store(false);  // (left by the headset checks; the watchdog clears it)
+        app.closeHub();
         const auto frame = [&](bool options, bool play = false) {
             XrInputState raw;
             raw.options = options;
@@ -2204,6 +2207,15 @@ struct MusicAppTest {
         frame(true);
         app.updateMusicPanel();
         check(!app.look_.active() && plays(0) && plays(kBg) && app.renderer_.musicPanel_.visible, "again: both go on, the panel is back");
+        frame(true);
+        app.pauseMediaForAbsence();
+        frame(false);
+        app.playbackPausedForAbsence_.store(false);
+        frame(false);
+        const bool waits = app.look_.active() && !plays(0) && !plays(kBg);
+        frame(true);
+        check(waits && plays(0) && plays(kBg) && !app.screens_[kBg].musicPausedForHeadset,
+              "the headset off and on meanwhile: nothing starts by itself, the button brings both back");
         app.screens_[kBg].engine.setPaused(true);
         frame(true);
         const bool still = !plays(0) && !plays(kBg);
@@ -2212,6 +2224,7 @@ struct MusicAppTest {
 
         // Only the music, in the side panel.
         app.closeMedia(0);
+        app.closeHub();  // (without a screen it may have opened)
         app.screens_[kBg].engine.setPaused(false);
         frame(true);
         check(app.look_.active() && !plays(kBg) && app.renderer_.lookHint_.find("Back to the music") != std::string::npos,
@@ -2230,6 +2243,8 @@ struct MusicAppTest {
 
         // The music makes room for a file only while the room shows.
         for (const bool playing : {true, false}) {
+            app.closeHub();
+            silent();
             app.loadMedia(song, 0);
             ok = settle(0);
             app.screens_[0].engine.setPaused(!playing);
@@ -2239,6 +2254,7 @@ struct MusicAppTest {
             for (int i = 0; i < 3; ++i) frame(false);
             const bool wait = app.look_.active() && !plays(0) && !plays(kBg);
             frame(true);
+            if (!ok || !wait || !plays(0)) std::printf("      opened and moved %d, waits %d, the video plays %d\n", ok, wait, plays(0));
             check(ok && wait && plays(0) && plays(kBg) == playing,
                   playing ? "music that moves to the side panel meanwhile waits too, and goes on"
                           : "... and stays paused there if the user had paused it");
