@@ -82,7 +82,66 @@ int main() {
         s.r.press(-1, 0, s.now);  // a third, still during the first
         s.frame(true);
         s.run(false, 3s);
-        check(s.steps == 2 && s.back == 2, "taps during a running step latch one more step, no more");
+        check(s.steps == 3 && s.back == 3, "every tap during a running step counts");
+        check(s.repeats == 0 && s.r.dir() == 0, "none of them as a held repeat, and then it is idle");
+    }
+    {
+        Sim s;
+        s.cost = 2000ms;
+        for (int i = 0; i < 20; ++i) {
+            s.r.press(-1, 0, s.now);
+            s.frame(true);
+            s.frame(false);
+        }
+        s.run(false, 30s);
+        check(s.steps == 1 + FrameStepRepeat::kMaxTaps, "but only so many wait");
+    }
+    {
+        Sim s;
+        s.cost = 3000ms;
+        s.r.press(-1, 0, s.now);
+        s.frame(true);
+        s.frame(false);
+        s.r.press(-1, 0, s.now);
+        s.frame(true);
+        s.frame(false);
+        s.r.press(1, 0, s.now);  // the other way
+        s.frame(true);
+        check(s.fwd == 1, "the other button takes over from a running step at once");
+        s.run(false, 10s);
+        check(s.back == 1 && s.fwd == 1, "and drops the taps that waited");
+    }
+    {
+        Sim s;
+        s.cost = 30ms;
+        s.failNext = true;
+        s.r.press(-1, 0, s.now);  // at the first frame
+        s.frame(true);
+        s.failNext = false;
+        s.r.press(1, 0, s.now);
+        s.frame(true);
+        s.run(false, 1s);
+        check(s.fwd == 1, "a turn is not lost when the step before it fails");
+    }
+    {
+        FrameStepRepeat r;
+        FrameStepRepeat::TP t{};
+        r.press(-1, 0, t);
+        r.press(-1, 0, t);
+        check(r.update(t, true, Engine::Seeking) == 0, "a paused seek: taps wait");
+        check(r.update(t + 2s, false, Engine::Ready) == -1, "and go out after it");
+        check(r.update(t + 2s, false, Engine::Ready) == -1, "both");
+        r.press(1, 0, t + 2s);
+        check(r.update(t + 2s, false, Engine::Seeking) == 0, "a seek during a step: a turn waits too");
+    }
+    {
+        FrameStepRepeat r;
+        FrameStepRepeat::TP t{};
+        r.press(-1, 0, t);
+        r.update(t, true, Engine::Ready);
+        int n = 0;
+        for (int ms = 11; ms <= 2400; ms += 11) n += r.update(t + std::chrono::milliseconds(ms), true, Engine::Ready, 250ms) != 0 ? 1 : 0;
+        check(n >= 7 && n <= 9, "a hold goes as slowly as the engine asks");
     }
     {
         Sim s;

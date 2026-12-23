@@ -12100,11 +12100,12 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                 const float iconK = tok::kIconL / get_ctrl_button_rect(b).hh;
                 // The seek buttons carry their step ("10", or "1" frame) under the icon: the icon moves up a little.
                 if ((cb == CtrlButton::SeekBack || cb == CtrlButton::SeekFwd) && !skipIcons) r.cy += 0.009f;
-                // A step that has been running for a while dims its button (not every cheap step: no flicker).
+                // A step that has been running for a while colours its button (not every cheap step: no flicker);
+                // never as disabled: it takes more taps.
                 const bool stepBusy = frameIcons && frameStepDock_.busy &&
                                       ((cb == CtrlButton::SeekBack && frameStepDock_.busyDir < 0) ||
                                        (cb == CtrlButton::SeekFwd && frameStepDock_.busyDir > 0));
-                const float* iconCol = stepBusy ? textDisabledCol
+                const float* iconCol = stepBusy ? accentTextCol
                                      : (cb == CtrlButton::ScreenAudioFollow && audioFollow_) ? accentTextCol
                                      : (cb == CtrlButton::ScreenAudioFollow) ? textDisabledCol
                                      : (cb == CtrlButton::ScreenLock && screensUnlocked_) ? accentTextCol
