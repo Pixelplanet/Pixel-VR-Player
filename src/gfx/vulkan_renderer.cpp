@@ -5536,9 +5536,8 @@ void VulkanRenderer::renderLayersBefore(XrContext& xr, const XrView* views, uint
     const PanelFlags real = currentPanelFlags();
     if (closeAnim_ <= 0.0f) closingHub_ = false;
     {
-        auto panel = [](const PanelFlags& f) {
-            return f.browser || f.settings || f.downloads || f.actionMenu || f.keyboard;
-        };
+        // (Every page of the hub counts: one left out here plays the closing animation when it is opened.)
+        auto panel = [](const PanelFlags& f) { return f.hubOrDialog(); };
         // The downloads window and the keyboard get new content as
         // they close, so they close without the animation.
         const bool contentKept = !shownFlags_.downloads && !shownFlags_.keyboard;
@@ -5759,10 +5758,7 @@ void VulkanRenderer::updateMusicPanelState() {
     // It waits, pushed in, while the hub plays its closing animation (the dock waits for that as well), then
     // slides out from the dock as it does for its button: one way to appear after the hub, a dialog, and for
     // music that just started or left a screen. (A dock that faded brings it back by fading.)
-    const auto panelUp = [](const PanelFlags& f) {
-        return f.browser || f.settings || f.downloads || f.actionMenu || f.keyboard;
-    };
-    const bool closing = uiLayerLive() && (panelUp(shownFlags_) || (closingHub_ && closeAnim_ > 0.0f));
+    const bool closing = uiLayerLive() && (shownFlags_.hubOrDialog() || (closingHub_ && closeAnim_ > 0.0f));
     const bool music = miniPlayer_.active && musicViews_[kMusicPanelViewSlot].active;
     const bool gate = p.visible && music && !hubOpen && !overlay && !closing;
     if (!music || hubOpen || overlay || closing) musicPanelSlideIn_ = true;

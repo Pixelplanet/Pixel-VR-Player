@@ -2401,6 +2401,8 @@ private:
     struct PanelFlags {
         bool browser = false, music = false, settings = false, downloads = false;
         bool actionMenu = false, keyboard = false, controlBar = false;
+        bool hub() const { return browser || music || settings || downloads; }
+        bool hubOrDialog() const { return hub() || actionMenu || keyboard; }
     };
     PanelFlags shownFlags_{};   // last frame's
     PanelFlags ghostFlags_{};   // what is closing
@@ -2481,7 +2483,7 @@ private:
     bool musicLibVisible_ = false;
     musiclib::Frame musicLib_;
     int musicLibHovered_ = -1;
-    bool hubPanelVisible() const { return browserVisible_ || musicLibVisible_ || settingsVisible_ || downloadsVisible_; }
+    bool hubPanelVisible() const { return currentPanelFlags().hub(); }
     // 0 = Files, 1 = Downloads, 2 = Settings, 3 = Music.
     int hubPage() const { return settingsVisible_ ? 2 : downloadsVisible_ ? 1 : musicLibVisible_ ? 3 : 0; }
     std::vector<std::string> browserCrumbs_;
