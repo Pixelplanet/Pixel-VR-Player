@@ -226,7 +226,8 @@ decides when Play is pressed (`playAfterSteps`, `decoder_policy::stepResumeRefus
   the shown picture's GOP is started again on it (`stepResumeRestarts`), and Play goes on from there. The
   picture stands until the session has caught up, and the sound waits with it. That is what a seek takes
   too, without its new session. When the steps have rested for 0.7 s the session goes back to the shown picture by
-  itself, once ("decoded ahead forward" in the log), so a later Play starts at once.
+  itself, once ("decoded ahead forward" in the log), so a later Play starts at once. It feeds on over a keyframe
+  that the session has been fed already, and never jumps to one: its picture would come out twice.
 - **It seeks as before** when the session cannot go on (a software step, the breaker, the
   file's end was read or pushed out) or cannot start that GOP again. The reason is in the log:
   "Play after frame steps seeks to the shown picture (…)". Frame-sequential 3D steps in
@@ -251,6 +252,11 @@ every picture they take: exact pixels with `--checksum`, and none missing but th
 as late. `tools/fake_v4l2_test.sh` runs it on a stand-in decoder that stops for 350 ms in each GOP
 (`stall`) with a 10 ms driver wait, so that packets are refused during the scan. Before 2026-12-22 Play
 lost the refused packet there and went on in place over the hole.
+
+`--park` steps back over a keyframe, rests, steps and plays, and measures that a paused video leaves the CPU
+alone; then Play, Pause and a step with room for fewer pictures. `--pause-over` presses Play, Pause and frame
+forward while Play is still starting the GOP again. On the stand-in `FAKE_V4L2_LATENCY_MS=8` lets every picture
+come out a little after its packet, as a real decoder does: only then is a keyframe still inside when a scan stops.
 
 Steam Frame, real decoder, one run each, kernel log unchanged. Five measured Plays per run. "First
 picture" is the next picture in place (it cannot be sooner than one frame, 33.3 ms) and the

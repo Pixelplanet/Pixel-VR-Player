@@ -263,10 +263,13 @@ swapchain), and with 2D to 3D on a clip gets a second one when its depth arrives
 destroyed at once, while the compositor (another process) could still be showing it; it is now kept for
 8 more submitted frames (`xr/retired_swapchains.hpp`, for every layer swapchain). This is the most likely cause
 of a short green flash in the bottom right corner on Prev / Next; it was seen on the headset only and could not
-be reproduced with a software renderer. Should it come back, the log line
+be reproduced with a software renderer, so it is a probable fix, not a proven one. Should it come back, two log
+lines help: `Slide on screen N: its layer WxH is new` (or `is the last slide's`: then a replaced image cannot be
+the cause), and
 `Slide clip on screen N: first frame WxH, bottom right decoded` (or `EMPTY (shows green)`) says whether the
 decoder's frame was already wrong. `tools/slide_change_test <scratch dir>` steps through clips and pictures of
-many sizes, flat and in 3D, and checks every image the compositor gets, and that none goes too early (needs any
+many sizes, flat and in 3D, and checks every image the compositor gets, and that none goes too early (with the
+player's own code for letting go of them, `xr/layer_swapchains.cpp`; only the runtime is a stand-in; needs any
 Vulkan device, e.g. lavapipe, and the `ffmpeg` CLI).
 
 **Software decode (2026-12-13).** Stepping back and forth through a slideshow with hardware-decoded VP9
@@ -832,7 +835,8 @@ reaches down only to the dock's screen row.
   bends with the screen. The dock and the filmstrip (their own layer) can cover it if the screen is placed
   very low.
 - **As its own layer (2026-12-21):** with composition layers the bar is a small layer of its own under the
-  screen's (`barLayers_`, 4096 texels wide), redrawn only when it moves by a texel; the eye pass is the
+  screen's (`barLayers_`, 4096 texels wide), redrawn only when it moves by a texel. Its thickness
+  follows the distance only in steps of a tenth, so a head that sways does not redraw it. The eye pass is the
   fallback. Both use the same size and colours (`progressBarHalfH`, `kProgressTrackA`, `kProgressFillA`).
 - **Thinner and calmer (2026-12-23):** 7.2 mm high on a 1.8 m high screen (it was 18, then 11), the track at
   12 % white and the elapsed part at 75 % of the accent colour (16 and 92 before). On a small or far screen it

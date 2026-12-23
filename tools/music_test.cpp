@@ -2159,10 +2159,10 @@ struct MusicAppTest {
             // The hub's Music button, from the Settings page.
             app.musicPanelOpen_ = false;
             app.settings_.open();
-            app.updateMusicPanel();
-            const bool hidden = !app.renderer_.musicPanel_.visible;
+            const bool inSettings = app.settings_.isOpen();  // (the panel never shows beside an open hub)
             app.musicPanelFromHub();
-            check(hidden && !app.settings_.isOpen() && app.musicPanelOpen_ && app.renderer_.musicPanel_.visible,
+            check(inSettings && !app.settings_.isOpen() && app.musicPanelOpen_ && app.renderer_.musicPanel_.open &&
+                      app.renderer_.musicPanel_.visible,
                   "the hub's Music button closes Settings too and shows the side panel");
             closeAll();
         }

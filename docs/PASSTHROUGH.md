@@ -10,21 +10,21 @@ headset**: see the checklist at the end.
 
 - Your room fades in within a quarter of a second. All screens turn nearly transparent, 180 and 360 videos too, with their
   subtitles, glow and slideshow bar. The dock, the side panel, the laser and the controllers go away.
-- Everything that plays pauses: all screens, music, slideshows, and videos on web pages. A livestream pauses only with **Pause
-  Livestreams Too** on, as when the headset is taken off.
+- Everything that plays pauses: all screens, music, slideshows, and everything with sound or video on web pages, in every open tab.
+  A livestream (web radio too) pauses only with **Pause Livestreams Too** on, as when the headset is taken off.
 - "Y: Back to the video" shows for four seconds, a little below where you look. It names the button you have bound.
 - **Y** again: the picture fades back, and exactly what played before goes on. What you had paused stays paused.
 
 | Meanwhile | What happens |
 |---|---|
-| Play | Back, and it plays. Had you paused it yourself, Play starts it |
+| Play | Back, and it plays. Had you paused it yourself, Play starts it. A livestream that never paused runs on |
 | Main Menu (or anything else that opens a menu, a dialog or the keyboard) | Back, playback goes on, the menu is there |
 | Any other button, the trigger, the sticks | Nothing, only the hint again |
 | A file finishes opening, the next track starts | It waits too, and starts on the way back |
 | That file takes the screen the music is on | The music moves to the side panel, waits there and goes on with the rest |
 | Headset off and on, SteamVR's own menu | Still in your room; nothing starts by itself; **Y** goes on |
 | A frame step is still being decoded | It ends unseen; taps that wait are dropped. The video stays paused at that picture |
-| The vault locks | What is private closes as always; the rest waits |
+| The vault locks | What is private closes as always; the rest waits. With nothing left open you are back |
 | The headset's software refuses passthrough, or the setting is switched off | Back, playback goes on |
 | The app closes | Nothing is saved: the next start is without it |
 
@@ -97,7 +97,8 @@ With the room not shown, nothing changes: the same background color, the same mo
 - `passthrough_test`: all combinations of setting, headset support, content, dimming and Room; off gives exactly the old values;
   fades; opening one file after another; what counts as a refusal; premultiplied math; text contrast on Frosted and Glass, also
   on the pills outside the dock; the alpha written by the eye-pass shaders (read from the sources). For the button: every mix of
-  playing and paused, all the interruptions in the table above, a web page that answers late, the fade and its math.
+  playing and paused, all the interruptions in the table above, a web page that answers late, a livestream that runs on, music that
+  changes to its next track in the frame of the press, the fade and its math.
 - `music_shimmer_test --lookaround <dir>`: the real renderer on a software graphics driver. A flat, a curved, a letterboxed
   and a side-by-side video, 180, three screens, a music screen and a slideshow picture (2D to 3D too), at several opacities: every pixel of both eye pictures against the expected
   opacity, no layer left, the first and last frame without a jump. Writes pictures before a made-up room.
