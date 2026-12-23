@@ -457,6 +457,7 @@ struct Show {
             for (std::size_t i = 0; i < px.size(); i += 4) std::copy_n(now.rgb, 3, &px[i]);
             r.updateWebFrame(slot, px.data(), now.w, now.h);
             r.clearVideo(slot);
+            r.noteSlide(slot);
             render(now, "frame 1");
             if (deep) r.updatePictureDepth(slot, 256, 144, depth.data(), false);
             render(now, "frame 2");
@@ -483,6 +484,7 @@ struct Show {
                 return;
             }
             r.releasePictureTexture(slot);
+            r.noteSlide(slot);
             r.clearVideoDepth(slot);
             render(now, "frame 1");
             if (deep) r.updateVideoDepth(slot, kDepth3DWidth, kDepth3DHeight, depth.data(), true);
@@ -494,6 +496,7 @@ struct Show {
                 render(now, i == 0 ? "frame 2" : "frame 3");
             }
         }
+        if (r.slideNoted_[slot]) note(now.name + ": the log line about its layer is missing");
         before = &now;
     }
 };
