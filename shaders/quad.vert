@@ -2,13 +2,14 @@
 
 // Textured video screen: a 16:9 screen with parametric curvature (Flat -> Curved).
 // 64 horizontal segments (384 vertices) are procedurally evaluated from gl_VertexIndex.
+// The fraction of pc.stereo.z is the share of black rows at the top and at the bottom: they are left out.
 // pc.stereo.w carries the curvature factor in [0.0, 1.0] (0 = flat, >0 = curved arc).
 
 layout(push_constant) uniform Push {
     mat4 mvp;
     vec4 conversion;
     vec4 range;
-    vec4 stereo; // x: stereoMode, y: viewIndex, z: swapEyes, w: curvature
+    vec4 stereo; // x: stereoMode, y: viewIndex, z: swapEyes + bars, w: curvature
 } pc;
 
 layout(location = 0) out vec2 vUV;
@@ -30,7 +31,8 @@ void main() {
     else if (vid == 4) { u = u1; y = -0.9; }
     else if (vid == 5) { u = u1; y =  0.9; }
 
-    vUV = vec2(u, (0.9 - y) / 1.8);
+    float bars = fract(pc.stereo.z);
+    vUV = vec2(u, mix(bars, 1.0 - bars, (0.9 - y) / 1.8));
 
     // Nominal screen width = 3.2 (-1.6 to +1.6)
     const float kWidth = 3.2;

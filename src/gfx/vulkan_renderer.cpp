@@ -1282,7 +1282,8 @@ VulkanRenderer::~VulkanRenderer() {
         }
         destroyDepthTarget(depth1xImage_, depth1xMemory_, depth1xView_);
         for (VkPipeline p : {pipeline1x_, spherePipeline1x_, uiPipeline1x_, uiPipelineDepth1x_, textPipeline1x_,
-                             thumbPipeline1x_, modelPipeline1x_, maskPipeline_, maskPipeline1x_}) {
+                             thumbPipeline1x_, modelPipeline1x_, maskPipeline_, maskPipeline1x_, lookVeilPipeline_,
+                             lookUnderPipeline_, lookVeilPipeline1x_, lookUnderPipeline1x_}) {
             if (p != VK_NULL_HANDLE) vkDestroyPipeline(device_, p, nullptr);
         }
         if (maskLayout_ != VK_NULL_HANDLE) vkDestroyPipelineLayout(device_, maskLayout_, nullptr);
@@ -1882,7 +1883,8 @@ bool VulkanRenderer::buildPipeline(const std::string& vertName,
                                    bool blend, VkRenderPass pass,
                                    VkSampleCountFlagBits samples,
                                    const VkPipelineVertexInputStateCreateInfo* vertexInputOverride,
-                                   VkColorComponentFlags writeMask, bool fade, VkCompareOp depthCompare) {
+                                   VkColorComponentFlags writeMask, bool fade, VkCompareOp depthCompare,
+                                   bool under) {
     const bool depthTest = depthCompare != VK_COMPARE_OP_MAX_ENUM;
     const VkRenderPass rp = (pass != VK_NULL_HANDLE) ? pass : renderPass_;
     const VkSampleCountFlagBits sc =
@@ -1947,6 +1949,15 @@ bool VulkanRenderer::buildPipeline(const std::string& vertName,
         blendAttachment.colorBlendOp = VK_BLEND_OP_ADD;
         blendAttachment.srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
         blendAttachment.dstAlphaBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+        blendAttachment.alphaBlendOp = VK_BLEND_OP_ADD;
+    }
+    if (under) {  // behind what is there: target += source * (1 - target alpha), the source premultiplied
+        blendAttachment.blendEnable = VK_TRUE;
+        blendAttachment.srcColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA;
+        blendAttachment.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
+        blendAttachment.colorBlendOp = VK_BLEND_OP_ADD;
+        blendAttachment.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA;
+        blendAttachment.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
         blendAttachment.alphaBlendOp = VK_BLEND_OP_ADD;
     }
 
@@ -2063,6 +2074,13 @@ bool VulkanRenderer::createPipelines() {
         uiPipelineDepth_ = VK_NULL_HANDLE;
         PIXELVR_LOG_WARN("Depth-tested UI pipeline failed; button label lines are not hidden by the models");
     }
+    // Looking around: the scene made transparent, then the clear colour behind it (lookDrawn).
+    if (ok && (!buildPipeline("ui.vert.spv", "ui.frag.spv", uiPipelineLayout_, lookVeilPipeline_, false, VK_NULL_HANDLE,
+                              dflt, nullptr, kWriteRgba, true) ||
+               !buildPipeline("ui.vert.spv", "ui.frag.spv", uiPipelineLayout_, lookUnderPipeline_, false, VK_NULL_HANDLE,
+                              dflt, nullptr, kWriteRgba, false, VK_COMPARE_OP_MAX_ENUM, true))) {
+        PIXELVR_LOG_WARN("Passthrough button: the screens can't be made transparent (pipeline)");
+    }
     return ok;
 }
 
@@ -2077,6 +2095,12 @@ bool VulkanRenderer::createSingleSamplePipelines() {
               buildPipeline("sphere.vert.spv", "sphere.frag.spv", spherePipelineLayout_, spherePipeline1x_, false,
                             renderPass1x_, one, nullptr, kWriteRgba, false, kMaskTest) &&
               buildPipeline("ui.vert.spv", "ui.frag.spv", uiPipelineLayout_, uiPipeline1x_, true, renderPass1x_, one);
+    if (ok && (!buildPipeline("ui.vert.spv", "ui.frag.spv", uiPipelineLayout_, lookVeilPipeline1x_, false, renderPass1x_,
+                              one, nullptr, kWriteRgba, true) ||
+               !buildPipeline("ui.vert.spv", "ui.frag.spv", uiPipelineLayout_, lookUnderPipeline1x_, false, renderPass1x_,
+                              one, nullptr, kWriteRgba, false, VK_COMPARE_OP_MAX_ENUM, true))) {
+        ok = false;
+    }
     if (ok && uiPipelineDepth_ != VK_NULL_HANDLE &&
         !buildPipeline("ui.vert.spv", "ui.frag.spv", uiPipelineLayout_, uiPipelineDepth1x_, true, renderPass1x_, one,
                        nullptr, kWriteRgba, false, VK_COMPARE_OP_LESS_OR_EQUAL)) {
@@ -2155,6 +2179,8 @@ VkPipeline VulkanRenderer::eyePipeline(VkPipeline p) const {
     if (p == spherePipeline_) return spherePipeline1x_;
     if (p == uiPipeline_) return uiPipeline1x_;
     if (p == uiPipelineDepth_) return uiPipelineDepth1x_;
+    if (p == lookVeilPipeline_) return lookVeilPipeline1x_;
+    if (p == lookUnderPipeline_) return lookUnderPipeline1x_;
     if (p == textPipeline_) return textPipeline1x_;
     if (p == textPipelineDepth_) return textPipelineDepth1x_ != VK_NULL_HANDLE ? textPipelineDepth1x_ : textPipeline1x_;
     if (p == thumbPipeline_) return thumbPipeline1x_;
@@ -5516,6 +5542,7 @@ void VulkanRenderer::renderLayersBefore(XrContext& xr, const XrView* views, uint
     modelsInView_ = controllerModelsInView(views, viewCount);
     layoutButtonLabels(views, viewCount);
     updateSphereSubtitle(views, viewCount);
+    placeLookHint(views, viewCount);
     // The music side panel: its state now (hit tests and the eye passes use it), its own layer once
     // this function is done (whichever way it leaves: the panel may show while the dock is hidden).
     updateMusicPanelState();
@@ -7613,6 +7640,11 @@ int VulkanRenderer::screenOverlayKey(int slot) const {
     return 1 + static_cast<int>(h & 0x3FFFFFFF);
 }
 
+VkPipeline VulkanRenderer::overlayPipe(VkPipeline p) const {
+    if (overlayGlyphs_ == 3) return p;
+    return eyePipeline(p == uiPipelineLayer_ ? uiPipeline_ : (p == textPipelineLayer_ ? textPipeline_ : thumbPipeline_));
+}
+
 void VulkanRenderer::drawCopyText(const std::string& utf8, float cx, float cy, float h, float maxW, const float color[4],
                                   float ax, const math::Mat4& ortho, uint32_t& glyphCursor) {
     const bool bold = fontAtlasBold_.ok;
@@ -7647,7 +7679,7 @@ void VulkanRenderer::drawCopyText(const std::string& utf8, float cx, float cy, f
     for (unsigned char cp : cps) {
         const Glyph& g = font.glyphs[cp];
         if (g.width > 0.0f && g.height > 0.0f && glyphCursor < kMaxGlyphsPerView) {
-            GlyphInstance& gi = static_cast<GlyphInstance*>(glyphMapped_[3])[glyphCursor++];
+            GlyphInstance& gi = static_cast<GlyphInstance*>(glyphMapped_[overlayGlyphs_])[glyphCursor++];
             gi.rect[0] = (pen + g.bearingX * scale) * ax;
             gi.rect[1] = baseline + (g.bearingY - g.height) * scale;
             gi.rect[2] = g.width * scale * ax;
@@ -7662,12 +7694,13 @@ void VulkanRenderer::drawCopyText(const std::string& utf8, float cx, float cy, f
     }
     if (glyphCursor == first) return;
     const VkDescriptorSet fontSet = bold ? textSetBold_ : textSet_;
-    vkCmdBindPipeline(commandBuffer_, VK_PIPELINE_BIND_POINT_GRAPHICS, textPipelineLayer_);
+    vkCmdBindPipeline(commandBuffer_, VK_PIPELINE_BIND_POINT_GRAPHICS, overlayPipe(textPipelineLayer_));
     vkCmdBindDescriptorSets(commandBuffer_, VK_PIPELINE_BIND_POINT_GRAPHICS, textPipelineLayout_, 0, 1, &fontSet, 0, nullptr);
     const VkDeviceSize off = 0;
-    vkCmdBindVertexBuffers(commandBuffer_, 0, 1, &glyphBuffer_[3], &off);
+    vkCmdBindVertexBuffers(commandBuffer_, 0, 1, &glyphBuffer_[overlayGlyphs_], &off);
     TextPush tp{};
     std::memcpy(tp.mvp, ortho.m, sizeof(tp.mvp));
+    tp.bend[0] = overlayBend_;
     vkCmdPushConstants(commandBuffer_, textPipelineLayout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
                        sizeof(TextPush), &tp);
     vkCmdDraw(commandBuffer_, 6, glyphCursor - first, 0, first);
@@ -7792,23 +7825,23 @@ void VulkanRenderer::drawScreenTitlePill(int slot, float ax, float alpha, const 
     const float rim[4] = {so.warn ? uitok::kWarning.rim[0] : 1.0f, so.warn ? uitok::kWarning.rim[1] : 1.0f,
                           so.warn ? uitok::kWarning.rim[2] : 1.0f, (so.warn ? 0.80f : 0.16f) * alpha};
     {
-        const Mat4 mvp = multiply(ortho, scaling(Vec3{ax, 1.0f, 1.0f}));
+        const Mat4 mvp = multiply(ortho, scaling(Vec3{ax, 1.0f, ax}));
         UiPush up{};
         std::memcpy(up.mvp, mvp.m, sizeof(up.mvp));
         std::memcpy(up.color, bg, sizeof(up.color));
         up.params[0] = uiShapeParam(static_cast<int>(UiShape::RoundedBox), uiViewportW_, uiViewportH_);
         up.params[1] = std::min(1.0f, 0.068f / pillHh);  // the same corner as a one-line pill
         up.params[2] = (so.warn ? 0.06f : 0.04f) * 0.068f / pillHh;
-        up.params[3] = 0.0f;
+        up.params[3] = overlayBend_ / ax;
         std::memcpy(up.borderColor, rim, sizeof(up.borderColor));
         up.rect[0] = 0.0f;
         up.rect[1] = pillCy;
         up.rect[2] = pillHw;
         up.rect[3] = pillHh;
-        vkCmdBindPipeline(commandBuffer_, VK_PIPELINE_BIND_POINT_GRAPHICS, uiPipelineLayer_);
+        vkCmdBindPipeline(commandBuffer_, VK_PIPELINE_BIND_POINT_GRAPHICS, overlayPipe(uiPipelineLayer_));
         vkCmdPushConstants(commandBuffer_, uiPipelineLayout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
                            sizeof(UiPush), &up);
-        vkCmdDraw(commandBuffer_, 6, 1, 0, 0);
+        vkCmdDraw(commandBuffer_, overlayBend_ > 0.0f ? 6 * kUiBendSegments : 6, 1, 0, 0);
     }
     const float white[4] = {1.0f, 1.0f, 1.0f, alpha};
     for (int i = 0; i < count; ++i) {
@@ -7827,7 +7860,7 @@ void VulkanRenderer::drawScreenOverlay(int slot, float ax, const math::Mat4& ort
                                        int stereo) {
     using namespace math;
     const float* ac = themeAccentColor();
-    const Mat4 mvp = multiply(ortho, scaling(Vec3{ax, 1.0f, 1.0f}));  // square model units stay square
+    const Mat4 mvp = multiply(ortho, scaling(Vec3{ax, 1.0f, ax}));  // square model units stay square
     auto shape = [&](float cx, float cy, float hw, float hh, UiShape s, const float col[4], float radius, float border,
                      const float bcol[4]) {
         UiPush up{};
@@ -7836,16 +7869,16 @@ void VulkanRenderer::drawScreenOverlay(int slot, float ax, const math::Mat4& ort
         up.params[0] = uiShapeParam(static_cast<int>(s), uiViewportW_, uiViewportH_);
         up.params[1] = radius;
         up.params[2] = border;
-        up.params[3] = 0.0f;
+        up.params[3] = overlayBend_ / ax;
         std::memcpy(up.borderColor, bcol, sizeof(up.borderColor));
         up.rect[0] = cx;
         up.rect[1] = cy;
         up.rect[2] = hw;
         up.rect[3] = hh;
-        vkCmdBindPipeline(commandBuffer_, VK_PIPELINE_BIND_POINT_GRAPHICS, uiPipelineLayer_);
+        vkCmdBindPipeline(commandBuffer_, VK_PIPELINE_BIND_POINT_GRAPHICS, overlayPipe(uiPipelineLayer_));
         vkCmdPushConstants(commandBuffer_, uiPipelineLayout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
                            sizeof(UiPush), &up);
-        vkCmdDraw(commandBuffer_, 6, 1, 0, 0);
+        vkCmdDraw(commandBuffer_, overlayBend_ > 0.0f ? 6 * kUiBendSegments : 6, 1, 0, 0);
     };
     // Title pill near the top: series, season / episode and name, or a short message.
     const float a = screenTitleAlpha(slot);
@@ -7899,7 +7932,7 @@ void VulkanRenderer::drawScreenOverlay(int slot, float ax, const math::Mat4& ort
             h *= k;
         }
         yTop = std::clamp(yTop, -0.9f + margin + h, 0.9f - margin);
-        vkCmdBindPipeline(commandBuffer_, VK_PIPELINE_BIND_POINT_GRAPHICS, thumbPipelineLayer_);
+        vkCmdBindPipeline(commandBuffer_, VK_PIPELINE_BIND_POINT_GRAPHICS, overlayPipe(thumbPipelineLayer_));
         vkCmdBindDescriptorSets(commandBuffer_, VK_PIPELINE_BIND_POINT_GRAPHICS, textPipelineLayout_, 0, 1,
                                 &cardThumbs_[kSubPicThumbSlot + slot].set, 0, nullptr);
         TextPush tp{};
@@ -7914,10 +7947,12 @@ void VulkanRenderer::drawScreenOverlay(int slot, float ax, const math::Mat4& ort
         tp.uv[1] = v0;
         tp.uv[2] = u1;
         tp.uv[3] = v1;
+        tp.bend[0] = overlayBend_;
+        tp.bend[1] = static_cast<float>(kThumbBendSegments);
         tp.bend[2] = 1.0f;  // plain picture: no rounded corners, no scrims
         vkCmdPushConstants(commandBuffer_, textPipelineLayout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                            0, sizeof(TextPush), &tp);
-        vkCmdDraw(commandBuffer_, 6, 1, 0, 0);
+        vkCmdDraw(commandBuffer_, overlayBend_ > 0.0f ? 6 * kThumbBendSegments : 6, 1, 0, 0);
     }
     // Subtitles: up to three lines at the bottom, each on its own dark strip.
     if (!subPicOn && !screenOverlay_[slot].subs.empty()) {
@@ -8228,6 +8263,46 @@ void VulkanRenderer::updateSphereSubtitle(const XrView* views, uint32_t viewCoun
     ss.on = true;
 }
 
+bool VulkanRenderer::lookDrawn() const {
+    return look_ > 0.0f && lookVeilPipeline_ != VK_NULL_HANDLE && lookUnderPipeline_ != VK_NULL_HANDLE;
+}
+
+void VulkanRenderer::showLookHint(const std::string& text) {
+    const auto now = std::chrono::steady_clock::now();
+    const bool up = !lookHint_.empty() && now < lookHintUntil_;
+    if (!up) lookHintPlaced_ = false;  // (one that is still up stays where it is)
+    if (!up || lookHint_ != text) lookHintFrom_ = now;
+    lookHint_ = text;
+    lookHintUntil_ = now + std::chrono::milliseconds(kLookHintMs);
+}
+
+float VulkanRenderer::lookHintAlpha() const {
+    const auto now = std::chrono::steady_clock::now();
+    if (lookHint_.empty() || now >= lookHintUntil_) return 0.0f;
+    const float in = std::chrono::duration<float>(now - lookHintFrom_).count() / 0.25f;
+    const float out = std::chrono::duration<float>(lookHintUntil_ - now).count() / 0.6f;
+    return std::clamp(std::min(in, out), 0.0f, 1.0f) * look_;
+}
+
+// Once per showing, a little below where the viewer looks; then it stays in the room like a thing.
+void VulkanRenderer::placeLookHint(const XrView* views, uint32_t viewCount) {
+    using namespace math;
+    if (lookHintPlaced_ || lookHint_.empty() || views == nullptr || viewCount == 0) return;
+    const XrPosef& a = views[0].pose;
+    const XrPosef& b = views[viewCount > 1 ? 1 : 0].pose;
+    const Vec3 head{0.5f * (a.position.x + b.position.x), 0.5f * (a.position.y + b.position.y),
+                    0.5f * (a.position.z + b.position.z)};
+    const Vec3 ahead{0.0f, 0.0f, -1.0f};
+    const Vec3 fwd = normalize(rotate(Quat{a.orientation.x, a.orientation.y, a.orientation.z, a.orientation.w}, ahead) +
+                               rotate(Quat{b.orientation.x, b.orientation.y, b.orientation.z, b.orientation.w}, ahead));
+    const bool yawKnown = fwd.x * fwd.x + fwd.z * fwd.z > 0.02f;  // (not while looking straight up / down)
+    const float yaw = yawKnown ? std::atan2(-fwd.x, -fwd.z) : screenYaw_;
+    const float elev = std::clamp(std::asin(std::clamp(fwd.y, -1.0f, 1.0f)) - 0.26f, -1.4f, 1.4f);  // 15 degrees
+    const Mat4 orient = orientFromYawPitch(yaw, elev);
+    lookHintModel_ = multiply(translation(head + transformDir(orient, ahead) * kLookHintDist), orient);
+    lookHintPlaced_ = true;
+}
+
 void VulkanRenderer::drawSphereSubtitlePicture(const math::Mat4& viewProj) {
     using namespace math;
     const SphereSubtitle& ss = sphereSub_;
@@ -8300,6 +8375,8 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
     VkClearValue clears[3]{};
     if (layerPass) {
         clears[0].color = {{0.0f, 0.0f, 0.0f, 0.0f}};  // transparent: only the UI shows
+    } else if (lookDrawn()) {
+        clears[0].color = {{0.0f, 0.0f, 0.0f, 0.0f}};  // (the clear colour goes behind the scene, below)
     } else {
         clears[0].color = {{clearColor_[0], clearColor_[1], clearColor_[2], clearColor_[3]}};
     }
@@ -11537,7 +11614,9 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                 // shimmer with every head movement.
                 if (viewIndex == 0) {
                     if (!musicViews_[slot].active) screenLayers_[slot].musicFailed = false;
-                    screenLayerLive_[slot] = uiLayerLive() && (!musicViews_[slot].active ||
+                    // (Looking around: every screen is in the eye picture, where all of it fades as one.)
+                    screenLayerLive_[slot] = uiLayerLive() && !lookDrawn() &&
+                                                              (!musicViews_[slot].active ||
                                                                (!webHere && !screenLayers_[slot].musicFailed));
                 }
                 if (screenLayerLive_[slot]) {
@@ -11578,7 +11657,8 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                     fillCommon(push.conversion, push.range);
                     push.stereo[0] = static_cast<float>(static_cast<int>(stereo));
                     push.stereo[1] = static_cast<float>(viewIndex);
-                    push.stereo[2] = swapEyes_ && !depth3dActive(slot) ? 1.0f : 0.0f;  // (as renderLayersAfter)
+                    push.stereo[2] = (swapEyes_ && !depth3dActive(slot) ? 1.0f : 0.0f) +  // (as renderLayersAfter)
+                                     std::min(letterboxFor(slot), 0.45f);  // (quad.vert: the bars are left out)
                     push.stereo[3] = curvature;
                     fillDepthPush(slot, push.extra, push.range[3]);
                     vkCmdPushConstants(commandBuffer_, layout,
@@ -11677,6 +11757,22 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                 if (!screenLayerLive_[slot] && multiScreenActive_ && screenNumbersOn_ &&
                     uiPipeline_ != VK_NULL_HANDLE && textReady_ && glyphOut != nullptr) {
                     drawScreenBadge(mvp, widthScale, slot);
+                }
+                // Looking around: what a layer screen has in its image (title, subtitle, skip pill) goes on it here.
+                if (lookDrawn() && !mv.active && textReady_ && glyphOut != nullptr && textPipe != VK_NULL_HANDLE) {
+                    flushText();
+                    overlayGlyphs_ = static_cast<int>(viewIndex % 2);
+                    overlayBend_ = screenBend[slot];
+                    uiViewportW_ = static_cast<float>(area.extent.width);
+                    uiViewportH_ = static_cast<float>(area.extent.height);
+                    const StereoMode st = webHere ? StereoMode::Mono : stereo;
+                    drawScreenOverlay(slot, 1.0f / std::max(widthScale, 0.01f),
+                                      multiply(mvp, translation(Vec3{0.0f, 0.0f, 0.004f})), glyphCount,
+                                      static_cast<int>(viewIndex),
+                                      st == StereoMode::SideBySide ? 1 : (st == StereoMode::TopBottom ? 2 : 0));
+                    overlayGlyphs_ = 3;
+                    overlayBend_ = 0.0f;
+                    glyphBatchStart = glyphCount;
                 }
 
             } else {
@@ -11782,6 +11878,52 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
             curTextSet = prevSetS;
             uiBendOverride = -1.0f;
         }
+    }
+
+    // Looking around: all of the scene drawn so far (screens, glow, 180 / 360, subtitles) at one opacity, the
+    // clear colour behind it. The hint and whatever else follows keep their own strength.
+    if (drawWorld && lookDrawn()) {
+        flushText();
+        uiBendOverride = 0.0f;
+        const Mat4 whole = scaling(Vec3{1.0f, 1.0f, 1.0f});
+        const float veil[4] = {0.0f, 0.0f, 0.0f, lookScene_};
+        bindPipe(lookVeilPipeline_);
+        drawUiElement(whole, 0.0f, 0.0f, 2.0f, 2.0f, UiShape::FlatBox, veil);
+        float behind[4] = {0.0f, 0.0f, 0.0f, clearColor_[3]};
+        for (int k = 0; k < 3; ++k) behind[k] = std::pow(std::max(clearColor_[k], 0.0f), 1.0f / 2.2f);  // (ui.frag decodes)
+        bindPipe(lookUnderPipeline_);
+        drawUiElement(whole, 0.0f, 0.0f, 2.0f, 2.0f, UiShape::FlatBox, behind);
+        const float a = lookHintAlpha();
+        const FontAtlas& hintFont = fontAtlasBold_.ok ? fontAtlasBold_ : fontAtlas_;
+        if (a > 0.01f && lookHintPlaced_ && textReady_ && hintFont.ok && hintFont.lineHeight > 0.0f) {
+            const Mat4 hintMvp = multiply(multiply(proj, viewMat), lookHintModel_);
+            const float scale = kLookHintTextH / hintFont.lineHeight;
+            float w = 0.0f;
+            for (std::size_t i = 0; i < lookHint_.size();) {
+                w += hintFont.glyphs[nextGlyphIndexUtf8(lookHint_, i)].advance * scale;
+            }
+            const float bg[4] = {uitok::kBadgeBg[0], uitok::kBadgeBg[1], uitok::kBadgeBg[2], 0.80f * a};
+            const float rim[4] = {1.0f, 1.0f, 1.0f, 0.16f * a};
+            const float ink[4] = {1.0f, 1.0f, 1.0f, a};
+            bindPipe(uiPipeline_);
+            drawUiElement(hintMvp, 0.0f, 0.0f, 0.5f * w + 0.8f * kLookHintTextH, 0.9f * kLookHintTextH,
+                          UiShape::RoundedBox, bg, 1.0f, 0.05f, rim);
+            const Mat4* prevVpH = curTextVp;
+            const float prevBendH = curTextBend;
+            const FontAtlas* prevFontH = curFont;
+            const VkDescriptorSet prevSetH = curTextSet;
+            curTextVp = &hintMvp;
+            curTextBend = 0.0f;
+            curFont = &hintFont;
+            curTextSet = fontAtlasBold_.ok ? textSetBold_ : textSet_;
+            drawString(-0.5f * w, -0.36f * kLookHintTextH, scale, ink, lookHint_);
+            flushText();  // hintMvp goes out of scope
+            curTextVp = prevVpH;
+            curTextBend = prevBendH;
+            curFont = prevFontH;
+            curTextSet = prevSetH;
+        }
+        uiBendOverride = -1.0f;
     }
 
     // =========================================================================

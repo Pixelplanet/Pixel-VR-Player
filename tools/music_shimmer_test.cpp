@@ -11,6 +11,7 @@
 //   music_shimmer_test --dock <dir>
 //   music_shimmer_test --stats <dir>
 //   music_shimmer_test --library <dir>
+//   music_shimmer_test --lookaround <dir>
 //   music_shimmer_test --pictures <dir> [<picture.ppm> <map.u16> <map width> <map height>]
 //
 // --pictures checks 2D to 3D on picture screens (the two eyes' images against the CPU reference warp, what is
@@ -19,6 +20,9 @@
 // --stats checks the performance overlay over three screens (its own layers: in the same place as in the eye
 // buffers for both eyes, on top, drawn only when the text changes, the fallbacks, the frame's layer count) and
 // writes both eyes (.ppm).
+// --lookaround checks the eye picture of the Passthrough Button (every screen in it at one opacity, over a
+// transparent background, premultiplied; nothing left in a layer; the way in and out) with a flat, a curved, a
+// letterboxed and a side-by-side video, 180, three screens, a music screen and a slideshow picture (2D to 3D too), and writes them before a made-up room (.ppm).
 // --library writes pictures of the hub's Music tab: its pages with a made-up library, at several text sizes (.ppm).
 // --dock writes pictures of the dock's Now Playing strip and the side panel in their states (.ppm) and
 // checks that the panel button is drawn where the layout says, and the drawer after the hub's closing animation.
@@ -1842,8 +1846,240 @@ void libraryPictures(Rig& rig, const std::string& dir) {
 }
 }  // namespace
 
+// ---- Looking around (the Passthrough Button) ----
+// A made-up living room behind everything, linear light, by where the eye looks.
+void roomAt(float tx, float ty, float out[3]) {
+    const auto set = [&](float r, float g2, float b) { out[0] = r, out[1] = g2, out[2] = b; };
+    set(0.42f + 0.05f * ty, 0.38f + 0.05f * ty, 0.32f + 0.04f * ty);  // the wall
+    if (ty < -0.62f) set(0.20f, 0.12f, 0.07f);                        // the floor
+    if (tx > 0.25f && tx < 0.95f && ty > 0.05f && ty < 0.75f) {        // a window
+        const bool bar = std::fabs(tx - 0.60f) < 0.02f || std::fabs(ty - 0.40f) < 0.02f || tx < 0.29f || tx > 0.91f || ty < 0.09f || ty > 0.71f;
+        bar ? set(0.75f, 0.75f, 0.72f) : set(0.55f, 0.75f, 0.95f);
+    }
+    if (tx > -0.95f && tx < 0.05f && ty > -0.70f && ty < -0.38f) set(0.10f, 0.16f, 0.24f);  // a sofa
+    if (tx > 0.35f && tx < 0.95f && ty > -0.52f && ty < -0.45f) set(0.24f, 0.13f, 0.06f);   // a table
+    if (tx > 0.55f && tx < 0.63f && ty > -0.45f && ty < -0.30f) set(0.75f, 0.10f, 0.08f);   // a mug on it
+}
+
+void lookAroundPictures(Rig& rig, const std::string& dir) {
+    namespace pt = passthrough;
+    VulkanRenderer& r = rig.r;
+    r.setControlBar(false);
+    r.setAmbilightIntensity(0.5f);
+    const float midnight[3] = {0.020f, 0.020f, 0.050f};
+    const float span = std::tan(kEyeHalfFovDeg * kPi / 180.0f);
+    const auto state = [&](float look, float scene, const float clear[4]) {
+        r.setLookAround(look, scene);
+        r.setRoomColor(clear);
+    };
+    const auto eyeNow = [&](int e) {
+        r.waitIdle();
+        return readImage(*chainOf(rig.eyes[e].handle), 0);
+    };
+    const auto save = [&](const std::string& name, const Image& eye) {
+        constexpr int w = 1080, h = 1080;
+        std::vector<float> px(static_cast<std::size_t>(w) * h * 3);
+        parallel(h, [&](int j) {
+            for (int i = 0; i < w; ++i) {
+                float c[4], room[3];
+                const float x = (i + 0.5f) / w, y = (j + 0.5f) / h;
+                eye.sample(x * eye.w, y * eye.h, c);
+                roomAt((x * 2 - 1) * span, (1 - y * 2) * span, room);
+                for (int k = 0; k < 3; ++k) {
+                    px[(static_cast<std::size_t>(j) * w + i) * 3 + k] =
+                        255.0f * std::pow(std::clamp(c[k] + (1.0f - c[3]) * room[k], 0.0f, 1.0f), 1.0f / 2.2f);
+                }
+            }
+        });
+        writePicture(dir + "/" + name + ".ppm", px, w, h);
+    };
+    // The largest and the mean difference (linear) from `scene` x the untouched scene over the clear colour.
+    const auto against = [&](const Image& got, const Image& full, float scene, const float clear[4], double& worst) {
+        double sum = 0;
+        worst = 0;
+        for (std::size_t i = 0; i < got.px.size(); i += 4) {
+            const float a = full.px[i + 3];
+            for (int k = 0; k < 4; ++k) {
+                const double d = std::fabs(got.px[i + k] - pt::sceneOver(full.px[i + k], a, scene, clear[k]));
+                sum += d;
+                worst = std::max(worst, d);
+            }
+        }
+        return sum / static_cast<double>(got.px.size());
+    };
+
+    std::vector<uint8_t> y(1280 * 720), uv(1280 * 360, 128);
+    const auto video = [&](int bars) {  // `bars`: black rows at the top and at the bottom
+        for (int j = 0; j < 720; ++j) {
+            for (int i = 0; i < 1280; ++i) {
+                const bool c = (i / 80 + j / 80) % 2 != 0;
+                y[j * 1280 + i] = j < bars || j >= 720 - bars ? 16 : static_cast<uint8_t>(c ? 190 : 90 + 60 * i / 1280);
+                uv[j / 2 * 1280 + (i & ~1)] = static_cast<uint8_t>(i < 640 ? 100 : 150);
+                uv[j / 2 * 1280 + (i | 1)] = static_cast<uint8_t>(j < 360 ? 160 : 110);
+                if (j < bars || j >= 720 - bars) uv[j / 2 * 1280 + (i & ~1)] = uv[j / 2 * 1280 + (i | 1)] = 128;
+            }
+        }
+        r.updateVideoTexture(1280, 720, y.data(), uv.data(), 1, false, 0);
+    };
+    const Still picture = makeStill(1920, 1080, 0);
+    struct Kind {
+        const char* name;
+        bool flat;
+        std::function<void()> on, off;
+    };
+    const auto flatAt = [&](float curvature) { placeScreen(r, 0, Case{"", 0, 1.0f, 2.4f, 0.0f, curvature}); };
+    std::vector<Kind> kinds = {
+        {"flat", true, [&] { video(0); flatAt(0.0f); r.setScreenSubtitle(0, "A line of made-up subtitle"); }, [] {}},
+        {"curved_msaa", true, [&] { r.setPowerSavingRender(false); flatAt(0.8f); }, [&] { r.setPowerSavingRender(true); }},
+        {"letterboxed", true, [&] { video(90); flatAt(0.0f); r.setLetterbox(0, 0.125f); },
+         [&] { r.setLetterbox(0, 0.0f); r.setScreenSubtitle(0, ""); }},
+        {"180", false, [&] { video(0); r.setProjectionMode(VulkanRenderer::ProjectionMode::Equirect180);
+                             r.setScreenSubtitle(0, "A line of made-up subtitle"); },
+         [&] { r.setProjectionMode(VulkanRenderer::ProjectionMode::Flat); r.setScreenSubtitle(0, ""); }},
+        {"sbs", true, [&] { video(0); flatAt(0.0f); r.setStereoMode(VulkanRenderer::StereoMode::SideBySide); },
+         [&] { r.setStereoMode(VulkanRenderer::StereoMode::Mono); }},
+        {"three_screens", true, [&] {
+             video(0);
+             for (int s = 1; s < 3; ++s) r.updateVideoTexture(1280, 720, y.data(), uv.data(), 1, false, s);
+             const float at[] = {0.0f, -1.7f, 1.7f};
+             for (int s = 0; s < 3; ++s) placeScreen(r, s, Case{"", 0, 0.5f, 2.4f, s == 0 ? 0.0f : (s == 1 ? 0.5f : -0.5f), 0.0f}, at[s]);
+             r.setMultiScreen(true, 0);
+         },
+         [&] {
+             r.setMultiScreen(false, 0);
+             for (int s = 1; s < 3; ++s) r.clearVideo(s), r.setScreenPlacement(s, {});
+         }},
+        {"music", true, [&] { setContent(r, 0, 1); flatAt(0.0f); }, [&] { r.setMusicView(0, {}); }},
+        {"picture", true, [&] { r.setPictureSlot(0, true); r.updateWebFrame(0, picture.rgba.data(), picture.w, picture.h);
+                                flatAt(0.0f); r.setScreenProgress(0, 0.4f); },
+         [&] { r.setScreenProgress(0, -1.0f); r.setPictureSlot(0, false); }},
+    };
+#ifdef PIXELVR_ENABLE_DEPTH3D
+    Depth3DParams depth;
+    depth.strength = 1.0f;
+    kinds.push_back({"picture_3d", true,
+                     [&] {
+                         r.setPictureSlot(0, true);
+                         r.updateWebFrame(0, picture.rgba.data(), picture.w, picture.h);
+                         flatAt(0.0f);
+                         r.setPictureDepthConfig(0, true, depth);
+                         r.updatePictureDepth(0, picture.dw, picture.dh, picture.depth.data(), true);
+                         for (int i = 0; i < 12; ++i) r.advancePictureDepth(0, 0.05f), rig.frame(0, 0);
+                         check(r.pictureDepthShown(0), "picture_3d: the picture is in 3D");
+                     },
+                     [&] { r.setPictureDepthConfig(0, false, depth); r.setPictureSlot(0, false); }});
+#endif
+    for (const Kind& k : kinds) {
+        const std::string n = std::string(k.name) + ": ";
+        k.on();
+        // As it always was: the Room colour, layers.
+        pt::Blend blend;
+        pt::Input in;
+        in.offered = true;
+        in.content = k.flat ? pt::Content::Flat : pt::Content::Sphere180;
+        for (int c = 0; c < 3; ++c) in.room[c] = midnight[c];
+        pt::Output o = blend.update(in, 0.0f);
+        state(o.look, o.scene, o.clear);
+        for (int i = 0; i < 3; ++i) rig.frame(0, 0);
+        rig.readBack();
+        const std::size_t layers = rig.layers.size();
+        bool solid = true;
+        for (std::size_t i = 3; i < rig.eye.px.size(); i += 4) solid = solid && rig.eye.px[i] == 1.0f;
+        check(solid && (layers > 0) == k.flat, n + "before: the eye picture is solid" + (k.flat ? ", the screen in its layer" : ""));
+        // What the wearer sees, for the step into the eye picture.
+        constexpr int g = 160;
+        const auto seen = [&] {
+            std::vector<float> s(static_cast<std::size_t>(g) * g * 3);
+            const XrQuaternionf q = yawPitch(0, 0);
+            parallel(g, [&](int j) {
+                for (int i = 0; i < g; ++i) {
+                    float sum[3] = {0, 0, 0}, c[3];
+                    for (int s2 = 0; s2 < 16; ++s2) {
+                        const float tx = ((i + (s2 % 4 + 0.5f) / 4) / g * 2 - 1) * 0.72f, ty = (1 - (j + (s2 / 4 + 0.5f) / 4) / g * 2) * 0.55f;
+                        rig.look(q, {}, {tx, ty, -1.0f}, c);
+                        for (int e = 0; e < 3; ++e) sum[e] += c[e] / 16;
+                    }
+                    for (int e = 0; e < 3; ++e) s[(static_cast<std::size_t>(j) * g + i) * 3 + e] = 255.0f * std::pow(std::max(sum[e], 0.0f), 1 / 2.2f);
+                }
+            });
+            return s;
+        };
+        const std::vector<float> before = seen();
+
+        // The scene alone, untouched, on nothing: what everything below is measured against.
+        const float nothing[4] = {0, 0, 0, 0};
+        state(1e-4f, 1.0f, nothing);
+        rig.frame(0, 0);
+        const Image full = eyeNow(0), fullRight = eyeNow(1);
+        // The first step in: the Room colour behind it again.
+        const float room[4] = {midnight[0], midnight[1], midnight[2], 1.0f};
+        state(1e-4f, 1.0f, room);
+        rig.frame(0, 0);
+        rig.readBack();
+        const std::vector<float> first = seen();
+        std::printf("      %s: first frame in the eye picture against the layers: mean difference %.2f of 255\n", k.name, meanDiff(before, first));
+        writePicture(dir + "/" + k.name + "_step_before.ppm", before, g, g);
+        writePicture(dir + "/" + k.name + "_step_after.ppm", first, g, g);
+        check(rig.layers.empty() && meanDiff(before, first) < 4.0, n + "the first frame looks the same, without any layer");
+
+        // On the way and there, with the settings as they come and as extreme as they get.
+        struct At { int screens, dim; float dt; const char* name; };
+        for (const At& at : {At{20, 0, 1.0f, "on"}, At{20, 0, 0.125f, "half"}, At{0, 0, 1.0f, "hidden"}, At{50, 40, 1.0f, "50_dimmed"}}) {
+            pt::Blend b;
+            in.look = true;
+            in.screensPercent = at.screens;
+            in.lookDimPercent = at.dim;
+            o = b.update(in, at.dt);
+            state(o.look, o.scene, o.clear);
+            rig.frame(0, 0);
+            const Image left = eyeNow(0), right = eyeNow(1);
+            double worst = 0, worstR = 0;
+            const double mean = std::max(against(left, full, o.scene, o.clear, worst), against(right, fullRight, o.scene, o.clear, worstR));
+            bool premult = true;
+            float aMin = 1, aMax = 0;
+            for (std::size_t i = 0; i < left.px.size(); i += 4) {
+                for (int c = 0; c < 3; ++c) premult = premult && left.px[i + c] <= left.px[i + 3] + 0.012f;
+                aMin = std::min(aMin, left.px[i + 3]), aMax = std::max(aMax, left.px[i + 3]);
+            }
+            std::printf("      %s %s: alpha %.3f .. %.3f (scene %.2f, behind %.2f), off by %.4f, at most %.4f\n", k.name, at.name, aMin, aMax,
+                        o.scene, o.clear[3], mean, std::max(worst, worstR));
+            const float top = o.scene + (1 - o.scene) * o.clear[3];
+            check(mean < 0.004 && std::max(worst, worstR) < 0.03 && premult && aMax < top + 0.01f && aMin > o.clear[3] - 0.01f && rig.layers.empty(),
+                  n + at.name + ": all of it at one opacity in both eyes, nothing solid, nothing in a layer");
+            if (at.dt < 1.0f || at.dim > 0 || at.screens == 20) save(std::string("lookaround_") + k.name + "_" + at.name, left);
+            if (at.screens == 20 && at.dt == 1.0f) {
+                r.showLookHint("Y: Back to the video");
+                rig.frame(0, 0);
+                std::this_thread::sleep_for(std::chrono::milliseconds(300));
+                rig.frame(0, 0);
+                const Image hint = eyeNow(0);
+                save(std::string("lookaround_") + k.name + "_hint", hint);
+                double changed = 0;
+                float strongest = 0;
+                for (std::size_t i = 3; i < hint.px.size(); i += 4) {
+                    changed += std::fabs(hint.px[i] - left.px[i]) > 0.1f;
+                    strongest = std::max(strongest, hint.px[i]);
+                }
+                changed = 100.0 * changed * 4 / static_cast<double>(hint.px.size());
+                std::printf("      the hint covers %.2f %% of the eye picture\n", changed);
+                check(strongest > 0.95f && changed > 0.05 && changed < 2.0, n + "the hint is there, readable and small");
+                r.showLookHint({});  // (it would stay for seconds, over what is measured next)
+            }
+        }
+        // Back: the same picture as before, from its layers, in the very next frame.
+        in.look = false;
+        pt::Blend b;
+        o = b.update(in, 1.0f);
+        state(o.look, o.scene, o.clear);
+        rig.frame(0, 0);
+        rig.readBack();
+        check(rig.layers.size() == layers && meanDiff(before, seen()) < 0.3, n + "back: exactly as before from the first frame on");
+        k.off();
+    }
+}
+
 int main(int argc, char** argv) {
-    std::string outDir, dockDir, pictureDir, statsDir, libraryDir;
+    std::string outDir, dockDir, pictureDir, statsDir, libraryDir, lookDir;
     Still given;
     bool checks = false, inScene = false;
     for (int i = 1; i < argc; ++i) {
@@ -1851,6 +2087,7 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--dock") == 0 && i + 1 < argc) dockDir = argv[++i];
         else if (std::strcmp(argv[i], "--stats") == 0 && i + 1 < argc) statsDir = argv[++i];
         else if (std::strcmp(argv[i], "--library") == 0 && i + 1 < argc) libraryDir = argv[++i];
+        else if (std::strcmp(argv[i], "--lookaround") == 0 && i + 1 < argc) lookDir = argv[++i];
         else if (std::strcmp(argv[i], "--pictures") == 0 && i + 1 < argc) {
             pictureDir = argv[++i];
             if (i + 4 < argc) {
@@ -1906,6 +2143,13 @@ int main(int argc, char** argv) {
     }
     if (!libraryDir.empty()) {
         libraryPictures(rig, libraryDir);
+        std::printf("%d checks, %d failed\n", g_checks, g_failures);
+        std::fflush(stdout);
+        rig.r.waitIdle();
+        std::_Exit(g_failures ? 1 : 0);
+    }
+    if (!lookDir.empty()) {
+        lookAroundPictures(rig, lookDir);
         std::printf("%d checks, %d failed\n", g_checks, g_failures);
         std::fflush(stdout);
         rig.r.waitIdle();
