@@ -21,4 +21,6 @@ export PKG_CONFIG_PATH="$work/ffbuild/prefix/lib/pkgconfig"
 cmake -S . -B build-pool-ff8 -G Ninja -DCMAKE_BUILD_TYPE=Release -DPIXELVR_BUILD_TOOLS=ON >"$work/cmake.log"
 cmake --build build-pool-ff8 -j"$(nproc)" --target frame_step_test decoder_policy_test fake_v4l2 | tail -n 3
 export LD_LIBRARY_PATH="$work/ffbuild/prefix/lib"
+# (The GPU copies of the frame steps' stock run where mesa's software Vulkan is installed: mesa-vulkan-drivers.)
+if compgen -G "/usr/share/vulkan/icd.d/lvp_icd*.json" >/dev/null; then export FAKE_VULKAN=1; fi
 HAVE_MAX_WAIT=1 bash tools/fake_v4l2_test.sh build-pool-ff8 "$work/run"
