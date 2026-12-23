@@ -11,6 +11,7 @@
 //   music_shimmer_test --dock <dir>
 //   music_shimmer_test --stats <dir>
 //   music_shimmer_test --library <dir>
+//   music_shimmer_test --headers <dir>
 //   music_shimmer_test --pictures <dir> [<picture.ppm> <map.u16> <map width> <map height>]
 //
 // --pictures checks 2D to 3D on picture screens (the two eyes' images against the CPU reference warp, what is
@@ -20,6 +21,8 @@
 // buffers for both eyes, on top, drawn only when the text changes, the fallbacks, the frame's layer count) and
 // writes both eyes (.ppm).
 // --library writes pictures of the hub's Music tab: its pages with a made-up library, at several text sizes (.ppm).
+// --headers writes pictures of the music controls' headers: the side panel's tabs, the maximized player's and the
+// hub's Now Playing strip, at several text sizes and in the panel styles (.ppm).
 // --dock writes pictures of the dock's Now Playing strip and the side panel in their states (.ppm) and
 // checks that the panel button is drawn where the layout says, and the drawer after the hub's closing animation.
 // --in-scene: composition layers off, everything is drawn into the eye buffers (the fallback).
@@ -1840,10 +1843,208 @@ void libraryPictures(Rig& rig, const std::string& dir) {
     }
     r.setMusicPanel({});
 }
+// What the eyes see, `spanDeg` to either side of a direction.
+// (Returns the share of bright points: text, icons, covers.)
+double writeView(Rig& rig, const std::string& path, float yaw, float pitch, float spanDeg, int w, int h) {
+    const float span = std::tan(spanDeg * kPi / 180.0f);
+    std::vector<uint8_t> px(static_cast<std::size_t>(w) * h * 3);
+    const XrQuaternionf q = yawPitch(yaw, pitch);
+    parallel(h, [&](int j) {
+        for (int i = 0; i < w; ++i) {
+            const float k = 2.0f * span / w;
+            float c[3];
+            rig.look(q, {}, {(i - w * 0.5f) * k, (h * 0.5f - j) * k, -1.0f}, c);
+            for (int e = 0; e < 3; ++e) {
+                const float l = std::clamp(c[e], 0.0f, 1.0f);
+                px[(static_cast<std::size_t>(j) * w + i) * 3 + e] =
+                    static_cast<uint8_t>(255.0f * (l <= 0.0031308f ? 12.92f * l : 1.055f * std::pow(l, 1 / 2.4f) - 0.055f) + 0.5f);
+            }
+        }
+    });
+    if (FILE* fp = path.empty() ? nullptr : std::fopen(path.c_str(), "wb")) {
+        std::fprintf(fp, "P6\n%d %d\n255\n", w, h);
+        std::fwrite(px.data(), 1, px.size(), fp);
+        std::fclose(fp);
+    }
+    std::size_t bright = 0;
+    for (std::size_t i = 0; i < px.size(); i += 3) bright += px[i] + px[i + 1] + px[i + 2] > 3 * 110 ? 1 : 0;
+    return static_cast<double>(bright) / (static_cast<double>(w) * h);
+}
+
+// The music controls' headers: the side panel's tabs, the maximized player's, the hub's strip.
+void headerPictures(Rig& rig, const std::string& dir) {
+    VulkanRenderer& r = rig.r;
+    r.setPanelCurve(0.0f);
+    const auto settle = [&](int frames, float yaw, float pitch, int panelHover = -1) {
+        for (int i = 0; i < frames; ++i) {
+            if (panelHover >= 0) MusicAppTest::panelHover(r, panelHover);
+            rig.frame(yaw, pitch);
+            std::this_thread::sleep_for(std::chrono::milliseconds(12));
+        }
+        rig.readBack();
+    };
+    const auto cover = coverPicture(1000, 1);
+    VulkanRenderer::MiniPlayer mini;
+    mini.active = mini.panelOpen = true;
+    mini.title = "Sample Title Number Five";
+    mini.artist = "Example Artist";
+    mini.cover = "small";
+    mini.elapsed = 108.0;
+    mini.duration = 252.0;
+    r.setMiniPlayer(mini);
+    r.updateMiniPlayerCover("small", coverPicture(256, 1).data(), 256, 256, 1);
+    // The side panel: every tab open, the Text Sizes, the styles, the laser on a tab.
+    struct P {
+        const char* name;
+        int tab;
+        float textScale;
+        int style, hover;
+    };
+    const P panels[] = {{"now_120", 0, 1.2f, 1, -1},   {"queue_120", 1, 1.2f, 1, -1},
+                        {"lyrics_120", 2, 1.2f, 1, -1}, {"queue_120_hover", 1, 1.2f, 1, kMusicHitPanelTabLyrics},
+                        {"now_085", 0, 0.85f, 1, -1},   {"queue_085", 1, 0.85f, 1, -1},
+                        {"now_175", 0, 1.75f, 1, -1},   {"queue_175", 1, 1.75f, 1, -1},
+                        {"lyrics_175", 2, 1.75f, 1, -1}, {"queue_120_solid", 1, 1.2f, 0, -1},
+                        {"queue_120_glass", 1, 1.2f, 2, -1}, {"library_120", 3, 1.2f, 1, -1},
+                        {"library_175", 3, 1.75f, 1, -1}};
+    r.setControlBar(true);
+    for (const P& s : panels) {
+        if (s.tab >= musicPanelTabCount()) continue;  // (no Library)
+        MusicAppTest::textScale(r, s.textScale);
+        r.setPanelStyle(s.style);
+        r.setMusicView(VulkanRenderer::kMusicPanelViewSlot, musicView(std::min(s.tab, 2)));
+        r.updateMusicCover(VulkanRenderer::kMusicPanelViewSlot, "big", cover.data(), 1000, 1000, 1);
+        for (int i = 0; i < 4; ++i) r.updateMusicRowCover("cover" + std::to_string(i), coverPicture(160, 2 + i).data(), 160, 160);
+        VulkanRenderer::MusicPanel p;
+        p.visible = p.open = p.pinned = true;
+        p.tab = s.tab;
+        p.duration = 252.0;
+        p.elapsed = 108.0;
+        p.volume = 0.7f;
+        r.setMusicPanel(p);
+        settle(40, 0.3f, -0.45f, s.hover);
+        const CompositionLayer* best = nullptr;  // the panel's layer: taller than wide
+        for (const CompositionLayer& cl : rig.layers) {
+            if (cl.height > cl.width && cl.height > 0.8f && cl.height < 1.3f) best = &cl;
+        }
+        check(best != nullptr, std::string("panel ") + s.name + ": it has its layer");
+        if (best) writeLayer(dir + "/panel_" + s.name + ".ppm", *rig.cache.find(reinterpret_cast<uint64_t>(best->swapchain))->second.second);
+        if (std::strstr(s.name, "queue_120")) writeView(rig, dir + "/view_" + s.name + ".ppm", -0.48f, -0.36f, 16.0f, 704, 704);
+    }
+    r.setPanelStyle(1);
+    r.setMusicPanel({});
+    // The hub with its Now Playing strip.
+    struct H {
+        const char* name;
+        float textScale;
+        int style, hover;
+        bool paused;
+        const char* title;
+    };
+    const char* const kLong = "A Song With an Unusually Long Name, Live at the Old Harbour Hall";
+    const H hubs[] = {{"120", 1.2f, 1, -1, false, "Sample Title Number Five"},
+                      {"120_hover", 1.2f, 1, VulkanRenderer::kMiniPlayerRestore, false, kLong},
+                      {"120_paused", 1.2f, 1, -1, true, kLong},
+                      {"085", 0.85f, 1, -1, false, kLong},
+                      {"175", 1.75f, 1, -1, false, kLong},
+                      {"120_solid", 1.2f, 0, -1, false, kLong},
+                      {"120_glass", 1.2f, 2, -1, false, kLong}};
+    MusicAppTest::hub(r, true);
+    for (const H& s : hubs) {
+        MusicAppTest::textScale(r, s.textScale);
+        r.setPanelStyle(s.style);
+        mini.title = s.title;
+        mini.paused = s.paused;
+        r.setMiniPlayer(mini);
+        MusicAppTest::hover(r, s.hover);
+        settle(40, 0.0f, -0.2f);
+        writeView(rig, dir + "/hub_" + s.name + ".ppm", 0.0f, -0.23f, 27.0f, 1200, 420);
+        if (std::strcmp(s.name, "120") == 0) writeView(rig, dir + "/hubfull_120.ppm", 0.0f, -0.03f, 32.0f, 1500, 1060);
+    }
+    MusicAppTest::hover(r, -1);
+    MusicAppTest::hub(r, false);
+    r.setPanelStyle(1);
+    r.setMiniPlayer({});
+    r.setControlBar(false);
+    // The maximized player.
+    struct S {
+        const char* name;
+        int tab;
+        float scale, dist, textScale;
+    };
+    const S screens[] = {{"now", 0, 1.0f, 3.0f, 1.2f},   {"queue", 1, 1.0f, 3.0f, 1.2f},     {"lyrics", 2, 1.0f, 3.0f, 1.2f},
+                         {"small_far", 1, 0.5f, 4.0f, 1.2f}, {"queue_175", 1, 1.0f, 3.0f, 1.75f}, {"queue_085", 1, 1.0f, 3.0f, 0.85f}};
+    for (const S& s : screens) {
+        MusicAppTest::textScale(r, s.textScale);
+        setContent(r, 0, s.tab);
+        auto mv = musicView(s.tab);
+        mv.playlistName = "Evening Walk";
+        r.setMusicView(0, mv);
+        placeScreen(r, 0, Case{s.name, s.tab, s.scale, s.dist, 0.0f, 0.0f});
+        settle(40, 0.0f, 0.0f);
+        const float half = std::atan(1.65f * s.scale / s.dist) * 180.0f / kPi;
+        writeView(rig, dir + "/screen_" + s.name + ".ppm", 0.0f, 0.0f, half, static_cast<int>(2 * half * kDisplayPxPerDeg),
+                  static_cast<int>(1.16f * half * kDisplayPxPerDeg));
+    }
+    // A video starts while music is on screen 1: the player shows on its screen whichever one is selected, and
+    // as a tile of "Play on which screen?" (it was a blank dark plane there).
+    MusicAppTest::textScale(r, 1.2f);
+    setContent(r, 1, 0);
+    r.setMusicView(1, {});  // (screen 2: a dim video)
+    setContent(r, 0, 1);
+    placeScreen(r, 0, Case{"left", 1, 0.8f, 3.0f, 0.0f, 0.0f}, -1.4f);
+    placeScreen(r, 1, Case{"right", 1, 0.8f, 3.0f, 0.0f, 0.0f}, 1.4f);
+    double seen[2] = {};
+    for (int sel = 0; sel < 2; ++sel) {
+        r.setMultiScreen(true, sel);
+        settle(20, 0.0f, 0.0f);
+        seen[sel] = writeView(rig, dir + "/two_sel" + std::to_string(sel + 1) + ".ppm", 0.0f, 0.0f, 44.0f, 1500, 700);
+    }
+    check(seen[1] > 0.008 && std::fabs(seen[1] - seen[0]) < 0.15 * seen[0], "the music player shows on its screen while another one is selected");
+    VulkanRenderer::ActionMenuData m;
+    m.visible = true;
+    m.page = menupage::ScreenPicker;
+    m.title = "Play on which screen?";
+    m.subtitle = "Sample Video.mkv";
+    m.options = {"Replace", "Replace", "Add", "Cancel"};
+    m.pickerReplace = {"Play on screen 1 (the music moves to the side panel)", "", ""};
+    m.pickerReplaceBrief = {"Music moves to panel", "", ""};
+    m.pickerWhere = {"", "", "(opens above screens 1 and 2)"};
+    m.pickerWhereBrief = {"", "", "(on top)"};
+    m.selectedOption = 0;
+    VulkanRenderer::ScreenPlacement pls[VulkanRenderer::kMaxVideoSlots];
+    for (int i = 0; i < 2; ++i) pls[i] = r.screenPlacement(i);
+    pls[2] = pls[0];
+    pls[2].center[0] = 0.0f;
+    pls[2].center[1] = 1.6f;
+    const float pivot[3] = {};
+    MusicAppTest::hub(r, true);
+    r.setMultiScreen(true, 1);
+    r.setActionMenu(m);
+    r.setArrangePreview(pls, pivot, 0.0f, 0.0f, -1, false);
+    const auto cover0 = coverPicture(1000, 1);
+    for (const bool spatial : {true, false}) {
+        for (const float curve : {0.0f, 0.4f}) {
+            r.setPickerSpatial(spatial);
+            r.setPanelCurve(curve);
+            r.setMusicView(0, musicView(1));
+            r.updateMusicCover(0, "big", cover0.data(), 1000, 1000, 1);
+            settle(30, 0.0f, 0.0f);
+            const std::string name = std::string(spatial ? "picker_spatial" : "picker_row") + (curve > 0.0f ? "_curved" : "");
+            const double with = writeView(rig, dir + "/" + name + ".ppm", 0.0f, 0.0f, 20.0f, 1200, 760);
+            r.setMusicView(0, {});
+            settle(30, 0.0f, 0.0f);
+            const double without = writeView(rig, curve > 0.0f ? "" : dir + "/" + name + "_plain.ppm", 0.0f, 0.0f, 20.0f, 1200, 760);
+            check(with > without + 0.004, name + ": the music's tile shows the player");
+        }
+    }
+    r.setActionMenu({});
+    MusicAppTest::hub(r, false);
+}
 }  // namespace
 
 int main(int argc, char** argv) {
-    std::string outDir, dockDir, pictureDir, statsDir, libraryDir;
+    std::string outDir, dockDir, pictureDir, statsDir, libraryDir, headerDir;
     Still given;
     bool checks = false, inScene = false;
     for (int i = 1; i < argc; ++i) {
@@ -1851,6 +2052,7 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--dock") == 0 && i + 1 < argc) dockDir = argv[++i];
         else if (std::strcmp(argv[i], "--stats") == 0 && i + 1 < argc) statsDir = argv[++i];
         else if (std::strcmp(argv[i], "--library") == 0 && i + 1 < argc) libraryDir = argv[++i];
+        else if (std::strcmp(argv[i], "--headers") == 0 && i + 1 < argc) headerDir = argv[++i];
         else if (std::strcmp(argv[i], "--pictures") == 0 && i + 1 < argc) {
             pictureDir = argv[++i];
             if (i + 4 < argc) {
@@ -1906,6 +2108,13 @@ int main(int argc, char** argv) {
     }
     if (!libraryDir.empty()) {
         libraryPictures(rig, libraryDir);
+        std::printf("%d checks, %d failed\n", g_checks, g_failures);
+        std::fflush(stdout);
+        rig.r.waitIdle();
+        std::_Exit(g_failures ? 1 : 0);
+    }
+    if (!headerDir.empty()) {
+        headerPictures(rig, headerDir);
         std::printf("%d checks, %d failed\n", g_checks, g_failures);
         std::fflush(stdout);
         rig.r.waitIdle();
