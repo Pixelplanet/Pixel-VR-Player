@@ -7163,6 +7163,7 @@ bool App::finishLiveScrub(double target) {
 
 void App::curSeek(double t) {
     scrubHoldPos_ = -1.0;  // a newer seek replaces any scrub display hold
+    frameStepRepeat_.cancel();  // (and the frame steps still waiting)
     if (cur().picture) {
 #ifdef PIXELVR_HAVE_MEDIA
         // A slideshow clip's timeline: one seek on release, into the clip the drag started on (the
@@ -7190,6 +7191,7 @@ void App::curSeek(double t) {
 
 void App::curSeekRelative(double d) {
     scrubHoldPos_ = -1.0;  // a newer seek replaces any scrub display hold
+    frameStepRepeat_.cancel();
     if (cur().picture) {  // skip buttons, D-pad and stick steps: the previous / next picture
         pictureStep(selectedScreen_, d < 0 ? -1 : 1);
         return;
@@ -7217,9 +7219,9 @@ bool App::frameStepDockActive() {
     return sc.engine.frameStepState().available;
 }
 
-// The frame buttons' press / hold: one step per tap, a hold repeats after 0.4 s at up to 10 steps/s, and
-// the next step is asked for only once the previous one is shown (a slow backward step on a big clip
-// just repeats more slowly; nothing queues up).
+// The frame buttons' press / hold (FrameStepRepeat): one step per tap, also for taps made while a step runs;
+// the other button takes over at once; a hold repeats after 0.4 s at up to 10 steps/s, evenly slower while the
+// engine still decodes the pictures it will need.
 void App::updateFrameStepHold(const XrInputState& in, std::chrono::steady_clock::time_point nowT, bool dockUp) {
     if (frameStepRepeat_.dir() == 0) return;
     if (!dockUp || frameStepRepeat_.slot() != selectedScreen_ || !frameStepDockActive()) {
@@ -7230,13 +7232,14 @@ void App::updateFrameStepHold(const XrInputState& in, std::chrono::steady_clock:
     using Status = MediaEngine::FrameStepStatus;
     const auto st = engine.frameStepState();
     const FrameStepRepeat::Engine es =
-        (st.status == Status::Busy || engine.seekPending()) ? FrameStepRepeat::Engine::Busy
+        st.status == Status::Busy ? FrameStepRepeat::Engine::Busy
+        : engine.seekPending()    ? FrameStepRepeat::Engine::Seeking
         : (st.status == Status::Failed || st.status == Status::ResumeFailed) ? FrameStepRepeat::Engine::Failed
                                                                              : FrameStepRepeat::Engine::Ready;
     const int want = static_cast<int>(frameStepRepeat_.dir() < 0 ? VulkanRenderer::CtrlButton::SeekBack
                                                                  : VulkanRenderer::CtrlButton::SeekFwd);
     const bool held = in.selectHeld && renderer_.pointerButton() == want;
-    const int d = frameStepRepeat_.update(nowT, held, es);
+    const int d = frameStepRepeat_.update(nowT, held, es, std::chrono::milliseconds(std::llround(st.holdIntervalMs)));
     if (d == 0) return;
     engine.setStepDecodeBudget(stepDecodeBudget(selectedScreen_));  // (paces a scan while other screens play)
     if (!(d < 0 ? engine.stepBackward() : engine.stepForward())) {
@@ -14362,6 +14365,7 @@ int App::run() {
                         // Live scrub: a local video's own pictures while scrubbing (not a web page, a
                         // picture's clip, music, or a live / HLS / DASH stream: the engine refuses those).
                         finishLiveScrub(-1.0);  // (an older one still held: back where it began)
+                        frameStepRepeat_.cancel();
                         ScreenState& ls = cur();
                         if (!ls.picture && !ls.web && !ls.opening && !ls.musicScreen && !ls.musicNetworkPaused &&
                             !isMusicScreen(selectedScreen_) && !ls.engine.audioOnly() && ls.engine.beginScrub()) {

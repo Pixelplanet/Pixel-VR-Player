@@ -17,6 +17,8 @@
 //   nodrain a drain (V4L2_DEC_CMD_STOP) never ends
 //   stall   only slow: the packet <packets> after each IDR takes 350 ms. The input queue is full meanwhile, and
 //           with the bounded wait (third_party/ffmpeg/wait-8.0.patch) avcodec_send_packet says EAGAIN
+// FAKE_UDMABUF=1: /dev/udmabuf too, where the kernel has none: a "dma-buf" is then the memfd it was asked for, which
+// can be mapped and is all mesa's software Vulkan (lavapipe) needs to export and import memory.
 // FAKE_V4L2_LOG=1: a line per session on stderr, with the time since the last one was closed / opened.
 
 #include <algorithm>
@@ -32,6 +34,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -39,6 +42,7 @@
 #include <dirent.h>
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <linux/udmabuf.h>
 #include <linux/videodev2.h>
 #include <poll.h>
 #include <sys/ioctl.h>
@@ -612,7 +616,19 @@ std::shared_ptr<Device> deviceOf(int fd) {
     const auto it = devices().find(fd);
     return it != devices().end() ? it->second : nullptr;
 }
+// (FAKE_UDMABUF: the handles of /dev/udmabuf, under gDevMutex.)
+std::set<int>& udmabufs() {
+    static auto* s = new std::set<int>;
+    return *s;
+}
+
 int openAny(const char* path, int flags, mode_t mode) {
+    if (path != nullptr && std::strcmp(path, "/dev/udmabuf") == 0 && std::getenv("FAKE_UDMABUF") != nullptr) {
+        const int fd = realOpen("/dev/null", O_RDWR | O_CLOEXEC, 0);
+        std::lock_guard<std::mutex> lk(gDevMutex);
+        if (fd >= 0) udmabufs().insert(fd);
+        return fd;
+    }
     if (path == nullptr || std::strcmp(path, "/dev/video0") != 0) return realOpen(path, flags, mode);
     const int fd = realOpen("/dev/null", O_RDWR | O_CLOEXEC, 0);
     if (fd >= 0) {
@@ -668,6 +684,7 @@ int fakeClose(int fd) {
     std::shared_ptr<Device> gone;
     {
         std::lock_guard<std::mutex> lk(gDevMutex);
+        udmabufs().erase(fd);
         const auto it = devices().find(fd);
         if (it != devices().end()) {
             gone = std::move(it->second);
@@ -684,6 +701,10 @@ int fakeIoctl(int fd, unsigned long req, ...) {
     void* arg = va_arg(ap, void*);
     va_end(ap);
     if (const auto d = deviceOf(fd)) return d->ioctl(req, arg);
+    if (req == UDMABUF_CREATE) {
+        std::lock_guard<std::mutex> lk(gDevMutex);
+        if (udmabufs().count(fd) != 0) return fcntl(static_cast<int>(static_cast<udmabuf_create*>(arg)->memfd), F_DUPFD_CLOEXEC, 0);
+    }
     return realIoctl(fd, req, arg);
 }
 

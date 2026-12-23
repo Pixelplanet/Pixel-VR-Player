@@ -4,6 +4,7 @@
 // two frame buttons and the timecode readout's text. Pure (no engine, XR or renderer), so
 // tools/frame_step_repeat_test.cpp checks it with a fake clock.
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -11,27 +12,34 @@
 
 namespace pixelvr {
 
-// One tap is one step; holding repeats after kFirstRepeat, no faster than one step per kInterval, and
-// never with more than one step pending: the next one is asked for only once the engine has shown the
-// previous one, so a costly clip (a backward step on 8K HEVC takes ~1.8 s) just steps more slowly and
-// nothing is left queued when the trigger is let go.
+// One tap is one step: taps made while a step runs wait their turn (at most kMaxTaps), a tap on the other
+// button drops them and takes over from the running step at once. Holding repeats after kFirstRepeat, no
+// faster than one step per kInterval (or the engine's own holdIntervalMs, when that is longer), and only once
+// the engine has shown the previous one, so nothing of a hold is left queued when the trigger is let go.
 class FrameStepRepeat {
 public:
     using Clock = std::chrono::steady_clock;
     using TP = Clock::time_point;
     static constexpr auto kFirstRepeat = std::chrono::milliseconds(400);
     static constexpr auto kInterval = std::chrono::milliseconds(100);  // 10 steps/s at most
+    static constexpr int kMaxTaps = 6;  // waiting ones; more are not counted
 
     // The engine as the controller sees it: Ready (idle, stepped or failed, no seek pending),
-    // Busy (a step or a paused seek is still running), Failed (the last step could not be made).
-    enum class Engine { Ready, Busy, Failed };
+    // Busy (a step is running), Seeking (a paused seek is still running: taps wait for it), Failed (the last
+    // step could not be made).
+    enum class Engine { Ready, Busy, Failed, Seeking };
 
-    // A rising edge on a frame button. Latches one step (at most one: a third tap while one is still
-    // waiting adds nothing); another direction replaces the latched one.
+    // A rising edge on a frame button.
     void press(int dir, int slot, TP now) {
-        dir_ = dir < 0 ? -1 : 1;
+        const int to = dir < 0 ? -1 : 1;
+        if (to != dir_ || slot != slot_) {
+            turned_ = waiting_ && slot == slot_;
+            waiting_ = waiting_ && slot == slot_;
+            taps_ = 0;
+        }
+        dir_ = to;
         slot_ = slot;
-        latched_ = true;
+        if (taps_ < kMaxTaps) ++taps_;
         holding_ = true;
         holdStart_ = now;
         failed_ = false;
@@ -39,26 +47,28 @@ public:
     // Play, a screen change, the dock hidden, the mode off: nothing more is asked for.
     void cancel() {
         dir_ = 0;
-        latched_ = holding_ = waiting_ = false;
+        taps_ = 0;
+        holding_ = waiting_ = turned_ = false;
         failed_ = false;
     }
     // Once per frame. `held`: the trigger is still held with the laser on the same button.
-    // Returns -1 / +1 when a step should be requested now, else 0.
-    int update(TP now, bool held, Engine engine) {
+    // Returns -1 / +1 when a step should be requested now, else 0. `slowest`: a hold's interval as the engine
+    // wants it.
+    int update(TP now, bool held, Engine engine, std::chrono::milliseconds slowest = kInterval) {
         if (dir_ == 0) return 0;
         if (!held) holding_ = false;
         if (waiting_) {
-            if (engine == Engine::Busy) return 0;
+            if (engine == Engine::Busy) return turned_ ? issue(now, false) : 0;
             waiting_ = false;
-            if (engine == Engine::Failed) {  // (e.g. back at the first frame: no retry every 100 ms)
+            if (engine == Engine::Failed && !turned_) {  // (e.g. back at the first frame: no retry every 100 ms)
                 cancel();
                 failed_ = true;
                 return 0;
             }
         }
-        if (engine == Engine::Busy) return idleCheck();
-        if (latched_) return issue(now, false);
-        if (holding_ && now - holdStart_ >= kFirstRepeat && now - lastIssue_ >= kInterval) return issue(now, true);
+        if (engine == Engine::Busy || engine == Engine::Seeking) return idleCheck();
+        if (taps_ > 0) return issue(now, false);
+        if (holding_ && now - holdStart_ >= kFirstRepeat && now - lastIssue_ >= std::max(kInterval, slowest)) return issue(now, true);
         return idleCheck();
     }
     // The engine refused the request update() asked for: stop (and report it like a failed step).
@@ -82,19 +92,21 @@ public:
 private:
     int issue(TP now, bool repeat) {
         lastRepeat_ = repeat;
-        latched_ = false;
+        turned_ = false;
+        if (taps_ > 0) --taps_;
         waiting_ = true;
         lastIssue_ = now;
         return dir_;
     }
     int idleCheck() {
-        if (!holding_ && !latched_ && !waiting_) dir_ = 0;
+        if (!holding_ && taps_ == 0 && !waiting_) dir_ = 0;
         return 0;
     }
 
     int dir_ = 0;
     int slot_ = -1;
-    bool latched_ = false;
+    int taps_ = 0;         // not asked for yet
+    bool turned_ = false;  // the running step goes the other way: the next one takes over from it
     bool holding_ = false;
     bool waiting_ = false;
     bool failed_ = false;

@@ -33,9 +33,13 @@ clip() {
 clip h264.mp4 -c:v libx264 -preset ultrafast -crf 28 -g 60 -bf 3 -sc_threshold 0 -threads 2
 clip hevc_cra.mp4 -c:v libx265 -preset ultrafast \
     -x265-params keyint=60:min-keyint=60:open-gop=1:bframes=4:scenecut=0:pools=2:log-level=error
+clip long_av.mp4 -t 19.5 -c:v libx264 -preset ultrafast -crf 28 -g 300 -bf 3 -sc_threshold 0 -threads 2
 env -u LD_LIBRARY_PATH ffmpeg -nostdin -v error -y -i "$work/h264.mp4" -an -c copy "$work/silent.mp4" || exit 1
 env -u LD_LIBRARY_PATH ffmpeg -nostdin -v error -y -f lavfi -i testsrc2=size=640x352:rate=30 -t 8 -pix_fmt yuv420p \
     -c:v libx264 -preset ultrafast -crf 28 -g 1000 -bf 2 -sc_threshold 0 -threads 2 "$work/onekey.mp4" || exit 1
+
+env -u LD_LIBRARY_PATH ffmpeg -nostdin -v error -y -f lavfi -i testsrc2=size=640x352:rate=30 -t 24 -pix_fmt yuv420p \
+    -c:v libx264 -preset ultrafast -crf 28 -g 330 -bf 3 -sc_threshold 0 -threads 2 "$work/long.mp4" || exit 1
 
 # name, expected exit code, faults, environment, arguments
 run() {
@@ -70,6 +74,27 @@ start resume 0 "" "A=1" "$work/h264.mp4" 6 8 --resume --hw --checksum
 start resume_zerocopy 0 "" "PIXELVR_DRM_PRIME=1" "$work/h264.mp4" 6 8 --resume --hw
 start resume_off 0 "" "PIXELVR_STEP_RESUME=0" "$work/h264.mp4" 6 8 --resume --hw --checksum --expect-seek
 finish
+# The same over GOPs of 300 pictures, also with a stock so small that it is refilled all the time.
+start resume_long 0 "" "A=1" "$work/long_av.mp4" 12 8 --resume --hw --checksum
+start resume_long_small 0 "" "PIXELVR_STEP_STOCK_MB=9" "$work/long_av.mp4" 12 8 --resume --hw --checksum
+finish
+# The stock over GOPs of 330 pictures: copied by the CPU; with room for as many as an 8K clip has (24); off (nothing
+# but the capture buffers, so steps wait). FAKE_VULKAN=1 (mesa-vulkan-drivers and an FFmpeg with the dma-buf patch
+# are there): zero-copy, its copies made by a software Vulkan device.
+start stock 0 "" "A=1" "$work/long.mp4" 21 120 --stock 51 --hw --checksum
+start stock_small 0 "" "PIXELVR_STEP_STOCK_MB=9" "$work/long.mp4" 21 120 --stock 52 --hw --checksum
+start stock_off 0 "" "PIXELVR_STEP_STOCK_MB=0" "$work/long.mp4" 21 40 --stock 53 --hw --checksum --max-wait 5000
+start stock_buffers 0 "" "PIXELVR_DRM_PRIME=1 PIXELVR_STEP_COPY=0" "$work/long.mp4" 21 40 --stock 54 --hw --checksum --map --max-wait 5000
+finish
+# The dock's other buttons over a running step or refill.
+start dock 0 "" "A=1" "$work/long.mp4" 0 40 --dock 61 --hw --checksum
+start dock_small 0 "" "PIXELVR_STEP_STOCK_MB=9" "$work/long.mp4" 0 40 --dock 62 --hw --checksum
+finish
+if [[ -n "${FAKE_VULKAN:-}" ]]; then
+    start stock_copies 0 "" "FAKE_UDMABUF=1 PIXELVR_DRM_PRIME=1 PIXELVR_STEP_COPY=software PIXELVR_STEP_STOCK_MB=9" "$work/long.mp4" 21 120 --stock 55 --hw --checksum --map --copies
+    start resume_copies 0 "" "FAKE_UDMABUF=1 PIXELVR_DRM_PRIME=1 PIXELVR_STEP_COPY=software PIXELVR_STEP_STOCK_MB=9" "$work/long_av.mp4" 12 8 --resume --hw
+    finish
+fi
 # Open-GOP HEVC (CRA keyframes): jumps behind an end-of-sequence unit, without the RASL pictures.
 start cra 0 "" "PIXELVR_STEP_HW_CRA=1" "$work/hevc_cra.mp4" 8 8 --hw --checksum --edges --mixed 21
 start cra_resume 0 "" "PIXELVR_STEP_HW_CRA=1" "$work/hevc_cra.mp4" 6 8 --resume --hw --checksum

@@ -5,10 +5,12 @@
 #include "media/decoder_policy.hpp"
 #include "media/folder_cover.hpp"
 #include "media/folder_scan.hpp"
+#include "media/dmabuf_copy.hpp"
 #include "media/frame_step.hpp"
 #include "media/keyframe_feed.hpp"
 #include "media/lyrics.hpp"
 #include "media/side_media_source.hpp"
+#include "media/step_stock.hpp"
 #include "media/step_window.hpp"
 #include "media/subtitle_text.hpp"
 
@@ -131,18 +133,22 @@ decoder_policy::HwBanList& stepHwBanList() {
     static decoder_policy::HwBanList* b = new decoder_policy::HwBanList;
     return *b;
 }
-// A picture in the hardware step window: the dma-buf (its own fd and the decoder frame reference that
-// keeps the capture buffer out of the decoder) or, without drm_prime, the NV12 copy. The fd closes with it.
+// A picture in the hardware step window: a dma-buf, either the decoder's (its own fd and the decoder frame
+// reference that keeps the capture buffer out of the decoder; the fd closes with it) or our copy of it
+// (`copied`: DmabufCopier's, the fd is the copy's), or, without drm_prime, the NV12 copy.
 struct StepPic {
     bool isDrm = false;
+    bool copied = false;
     DrmVideoFrame drm;
     VideoFrame cpu;
     StepPic() = default;
     StepPic(const StepPic&) = delete;
     StepPic& operator=(const StepPic&) = delete;
     ~StepPic() {
-        if (drm.fd >= 0) ::close(drm.fd);
+        if (drm.fd >= 0 && !copied) ::close(drm.fd);
     }
+    // Memory of our own (a capture buffer is the decoder's).
+    int64_t ownBytes() const { return copied ? drm.size : isDrm ? 0 : static_cast<int64_t>(cpu.y.size() + cpu.uv.size()); }
 };
 decoder_policy::HwOpenGate& hwOpenGate() {
     static decoder_policy::HwOpenGate* g = new decoder_policy::HwOpenGate;
@@ -1837,6 +1843,8 @@ struct MediaEngine::Impl {
         std::chrono::steady_clock::time_point askedAt{};
     };
     HwStepRequest hwStepReq;         // mutex
+    std::atomic<bool> hwStepWaiting{false};  // hwStepReq is pending (a scan running ahead looks between packets)
+    std::atomic<double> stepHoldMs{step_stock::kFastestStepMs};  // FrameStepState::holdIntervalMs
     uint64_t hwStepSeq = 0;          // mutex
     // Playback frames decoded after the shown one when step mode began: they go into the step window
     // (mutex; the decode thread takes them; pushDrm / pushFrame put frames here while step mode runs).
@@ -1869,6 +1877,8 @@ struct MediaEngine::Impl {
         hwStepMode.store(true);
         ++hwStepEpoch;
         hwStepReq = {};
+        hwStepWaiting.store(false);
+        stepHoldMs.store(step_stock::kFastestStepMs);
         stepStatsNow.hardware = true;
         stepStatsNow.why.clear();
         dropStepCarryLocked();
@@ -1883,6 +1893,7 @@ struct MediaEngine::Impl {
         hwStepMode.store(false);
         hwStepPlay.store(false);
         hwStepReq = {};
+        hwStepWaiting.store(false);
         dropStepCarryLocked();
     }
     // The step in flight goes to the software step decoder (backward, and forward from a picture the
@@ -2178,6 +2189,21 @@ struct MediaEngine::Impl {
         stepDirection = 0;
         stepIsPreview = false;
         stepped = stepNeedsSoftware = false;
+    }
+
+    // The step in flight is not wanted any more: its picture, if it is there already, is not shown.
+    void dropRunningStepLocked() {
+        hwStepReq = {};
+        hwStepWaiting.store(false);
+        for (DrmVideoFrame& f : drmQueue) {
+            if (f.fd >= 0 && hwStepMode.load()) ::close(f.fd);
+        }
+        if (hwStepMode.load()) {  // (else these are playback's next pictures)
+            drmQueue.clear();
+            swQueue.clear();
+        }
+        if (stepWorker) stepWorker->cancel();
+        stepStatus = FrameStepStatus::Idle;
     }
 
     void failStepLocked() {
@@ -4194,7 +4220,12 @@ void MediaEngine::Impl::decodeLoop() {
     // ---- Frame steps on this session (decoder_policy.hpp section 6, FRAME_STEP_HW_PLAN.md) -------------
     // Step mode: from a pause's first hardware step until Play / seek / scrub / close, every step is served
     // here and nothing else reads or feeds. Nothing is opened, closed, flushed or drained:
-    //  - the window (StepWindow, at most playback's queue length) answers a step whose neighbour it holds;
+    //  - the window (StepWindow) answers a step whose neighbour it holds. Its pictures are GPU copies in memory
+    //    of our own, up to a budget (step_stock.hpp); where none can be made they stay in the capture buffers,
+    //    at most playback's queue length;
+    //  - while nothing is asked for and few steps are left in the direction of the last one, the next stretch
+    //    is decoded ahead ("refill"). Steps are answered from the window meanwhile, between two packets, and
+    //    Play, a seek, a scrub or a step the refill is not for ends it there;
     //  - forward otherwise feeds on from where the demuxer is (the session's output is one continuous run);
     //  - backward (and forward past what the window lost) jumps: the demuxer seeks to the keyframe before
     //    the picture, and that GOP is fed again. The session is not reset: pictures from before the jump
@@ -4221,6 +4252,24 @@ void MediaEngine::Impl::decodeLoop() {
         int64_t lastOut = AV_NOPTS_VALUE;
         bool demuxEnd = false;         // the demuxer has nothing more (no drain: a keyframe copy pushes)
         std::vector<int64_t> copies;   // keyframe copies inside the session, not out yet (their timestamps)
+        int64_t shown = AV_NOPTS_VALUE;      // where the steps stand, and the last one's direction
+        int lastDir = 0;
+        int64_t fileStart = AV_NOPTS_VALUE;  // nothing comes before this picture
+        // The keyframes jumped to whose pictures have not come out yet, oldest first (more than one: scans that
+        // were cut short had fed theirs before).
+        std::vector<int64_t> runsInside;
+        bool look = false;             // something changed: a refill may be worth it now
+        clock::time_point lastStepAt{};
+        bool refillOff = false;        // the last refill came to nothing: none until a step has scanned
+        const char* broken = nullptr;  // a refill met trouble: the next step that needs the session is handed over
+        int64_t pictureBytes = 0;
+        size_t inDecoder = 1;          // how many pictures may stay in capture buffers
+        bool copying = false;          // the window's pictures are copied out of them
+        double scanMs = 0.0;           // the last long scan, and its time per picture
+        double pictureMs = 0.0;
+        int refills = 0, gpuCopies = 0;
+        double gpuCopyMs = 0.0;
+        int64_t peakBytes = 0;
         int64_t skipTo = AV_NOPTS_VALUE;  // what the session gives out up to here are repeats (videoSkipTo)
         bool jumped = false;           // the demuxer was moved: the sound decoded before does not join up
         bool soundLost = false;        // sound read here was not kept (kStepKeepBytes)
@@ -4228,6 +4277,13 @@ void MediaEngine::Impl::decodeLoop() {
         int steps = 0, hits = 0, scans = 0, fed = 0, stale = 0, pushes = 0, logs = 0;
         double maxMs = 0.0;
     } ss;
+    step_stock::Lease stepLease;    // the window's share of the memory for all screens' stocks
+    std::unique_ptr<DmabufCopier> stepCopier;  // made at the first step that has a picture to keep
+    // PIXELVR_STEP_COPY=0: pictures stay in the capture buffers (as before 2026-12-23); "software": also copy
+    // with a software Vulkan device (tests).
+    const char* copyEnv = std::getenv("PIXELVR_STEP_COPY");
+    bool stepCopyOk = copyEnv == nullptr || std::strcmp(copyEnv, "0") != 0;
+    clock::time_point stepMemoryLook{};
     bool stepSessionDirty = false;  // steps fed the session since it was (re)opened
     bool stepDemuxEndMain = false;  // the main loop met the file's end after step mode began (no drain)
     AVPacket* stepKey = av_packet_alloc();  // the newest keyframe fed: the copy that pushes at the end
@@ -4272,8 +4328,60 @@ void MediaEngine::Impl::decodeLoop() {
         if (ss.steps == 0) return;
         // (Codec and size only, no name.)
         PIXELVR_LOG_INFO("MediaEngine: frame steps on the hardware session: %d steps (%d from the window, %d scans, "
-                         "slowest %.0f ms), %d packets fed, %d stale, %d pushes",
-                         ss.steps, ss.hits, ss.scans, ss.maxMs, ss.fed, ss.stale, ss.pushes);
+                         "slowest %.0f ms), %d refills, %d packets fed, %d stale, %d pushes, stock up to %lld MB",
+                         ss.steps, ss.hits, ss.scans, ss.maxMs, ss.refills, ss.fed, ss.stale, ss.pushes,
+                         static_cast<long long>(ss.peakBytes / step_stock::kMiB));
+    };
+    const auto stockBytes = [&] {
+        int64_t n = 0;
+        for (const auto& e : stepWin.entries()) n += e.value ? e.value->ownBytes() : 0;
+        return n;
+    };
+    // The window's size: as much memory as it may have now, never fewer pictures than the capture buffers hold.
+    // (A window too small for refills keeps what is nearest, on both sides.)
+    const auto keepFor = [&](int direction) {
+        stepWin.setKeepAhead(stepWin.capacity() >= step_stock::kMinRefillCapacity
+                                 ? step_stock::keepAhead(stepWin.capacity(), direction)
+                                 : StepWindow<std::shared_ptr<StepPic>>::kSymmetric);
+    };
+    const auto sizeStepWindow = [&] {
+        const int64_t budget = decoderDrm && !stepCopyOk ? 0 : step_stock::budgetBytes();
+        const int64_t allowed = budget > 0 ? step_stock::allowedBytes(step_stock::memAvailable(), stockBytes(), budget) : 0;
+        const int64_t most = (static_cast<int64_t>(step_stock::kMaxPictures) + step_stock::kPicturesInHand) * ss.pictureBytes;
+        const size_t own = step_stock::capacityFor(stepLease.resize(std::min(allowed, most), budget), ss.pictureBytes);
+        ss.copying = decoderDrm && own > ss.inDecoder;
+        if (own <= ss.inDecoder) stepLease.resize(0, budget);
+        // (The policy goes by the size: the new one first with everything still in it.)
+        const size_t size = std::max(own, ss.inDecoder);
+        stepWin.setCapacity(std::max(size, stepWin.size()), ss.shown);
+        keepFor(ss.lastDir);
+        stepWin.setCapacity(size, ss.shown);
+        keepFor(ss.lastDir);
+    };
+    // The picture into memory of our own: its capture buffer goes back to the decoder.
+    const auto copyOut = [&](const std::shared_ptr<StepPic>& pic) {
+        if (!pic || !pic->isDrm || pic->copied) return;
+        if (pic->drm.size > ss.pictureBytes || (ss.gpuCopies == 0 && pic->drm.size != ss.pictureBytes)) {  // (not as estimated)
+            ss.pictureBytes = pic->drm.size;
+            sizeStepWindow();
+        }
+        if (!ss.copying) return;
+        if (!stepCopier) {
+            stepCopier = std::make_unique<DmabufCopier>();
+            stepCopier->allowSoftwareDevice(copyEnv != nullptr && std::strcmp(copyEnv, "software") == 0);
+        }
+        const auto start = clock::now();
+        DrmVideoFrame out;
+        if (!stepCopier->copy(pic->drm, out)) {
+            stepCopyOk = false;
+            sizeStepWindow();
+            return;
+        }
+        ::close(pic->drm.fd);
+        pic->drm = std::move(out);
+        pic->copied = true;
+        ++ss.gpuCopies;
+        ss.gpuCopyMs += std::chrono::duration<double, std::milli>(clock::now() - start).count();
     };
     // The end of a step mode: the window's pictures go back to the decoder (before any reopen or a scrub).
     auto releaseStepWindow = [&] {
@@ -4301,6 +4409,8 @@ void MediaEngine::Impl::decodeLoop() {
             }
         }
         stepWin.clear();
+        stepLease.resize(0, 0);
+        if (stepCopier) stepCopier->trim();
         av_packet_unref(stepKey);
         av_packet_unref(stepHeld);
         stepHeldValid = false;
@@ -4354,11 +4464,17 @@ void MediaEngine::Impl::decodeLoop() {
         bool jump = false;                    // a jump: pictures before the new run's first are stale
         bool started = false;                 // the new run's first picture came
         int64_t firstNew = AV_NOPTS_VALUE;    // the smallest timestamp fed since the jump
+        int64_t key = AV_NOPTS_VALUE;         // its keyframe
         int64_t from = 0;                     // the shown picture
-        int64_t cursor = 0;                   // the window keeps what is nearest to this
         int64_t firstAbove = AV_NOPTS_VALUE;  // the run's first picture after `from`
         int64_t lastBelow = AV_NOPTS_VALUE;   // the run's newest picture before `from`
-        bool keepBelow = false;               // backward: a full window keeps what lies before the cursor
+        bool background = false;              // a refill: the window is kept around the shown picture
+        // Backward: the newest picture before `from` when it was not worth keeping. It may turn out to be the
+        // answer (a variable frame rate).
+        int64_t spareTs = AV_NOPTS_VALUE;
+        int64_t spareLink = AV_NOPTS_VALUE;
+        std::shared_ptr<StepPic> spare;
+        bool stopAtStart = false;             // Play's own: nothing more is taken out once the new run has begun
         bool stopAbove = false;               // nothing more is taken out once `firstAbove` is out
         int64_t stopAt = AV_NOPTS_VALUE;      // backward: nor once this one, the answer, is out
         bool forward = false;
@@ -4367,7 +4483,7 @@ void MediaEngine::Impl::decodeLoop() {
         // (What the session decoded beyond the answer stays in it for the next step, or for Play: the run is
         // then never ahead of what the window holds.)
         bool done(int64_t lastOut) const {
-            return (stopAbove && firstAbove != AV_NOPTS_VALUE) ||
+            return (stopAtStart && started) || (stopAbove && firstAbove != AV_NOPTS_VALUE) ||
                    (stopAt != AV_NOPTS_VALUE && started && lastOut != AV_NOPTS_VALUE && lastOut >= stopAt);
         }
     };
@@ -4392,9 +4508,15 @@ void MediaEngine::Impl::decodeLoop() {
                 return;
             }
             const auto copy = std::find(ss.copies.begin(), ss.copies.end(), ts);
+            const bool runsWaited = !ss.runsInside.empty();
+            const auto begun = std::find(ss.runsInside.begin(), ss.runsInside.end(), ts);
+            if (begun != ss.runsInside.end()) ss.runsInside.erase(ss.runsInside.begin(), begun + 1);
             if (sc.jump && !sc.started) {
                 if (copy != ss.copies.end()) ss.copies.erase(copy);
-                if (ts != sc.firstNew) {
+                // (An earlier run from this keyframe serves as well, but not when another one's pictures follow it, nor
+                // for Play, which takes everything that comes after.)
+                const bool mine = sc.stopAtStart ? ss.runsInside.empty() : std::all_of(ss.runsInside.begin(), ss.runsInside.end(), [&](int64_t key) { return key == sc.key; });
+                if (ts != sc.firstNew || !mine) {
                     ++sc.stale;
                     av_frame_unref(frame);
                     continue;
@@ -4409,6 +4531,11 @@ void MediaEngine::Impl::decodeLoop() {
                 if (copy != ss.copies.end() && ts != ss.lastOut) {
                     ss.copies.erase(copy);
                     ++sc.stale;
+                } else if (runsWaited && ts != ss.lastOut) {
+                    // A scan cut short had fed this keyframe already: what came so far was its run (the same
+                    // pictures), here the new one begins.
+                    ss.lastOut = ts;
+                    ++sc.stale;
                 } else if (ts != ss.lastOut) {
                     sc.outOfOrder = true;
                     ss.continuous = false;
@@ -4422,16 +4549,27 @@ void MediaEngine::Impl::decodeLoop() {
                                                                               : StepWindow<std::shared_ptr<StepPic>>::kNone;
             ss.lastOut = ts;
             ss.continuous = true;
-            if (ts > sc.from && sc.firstAbove == AV_NOPTS_VALUE) {
-                sc.firstAbove = ts;
-                if (sc.forward) sc.cursor = ts;  // (the answer is kept, even in a window of one)
-            }
+            if (ts > sc.from && sc.firstAbove == AV_NOPTS_VALUE) sc.firstAbove = ts;
             if (ts < sc.from) sc.lastBelow = ts;
-            const bool room = !sc.keepBelow || ts <= sc.cursor || stepWin.size() < stepWin.capacity();
-            if (room && stepWin.wouldKeep(ts, sc.cursor)) {
-                if (auto pic = packStepPicture()) stepWin.insert(ts, link, std::move(pic), sc.cursor);
-            } else if (stepWin.find(ts) != nullptr) {
-                stepWin.insert(ts, link, nullptr, sc.cursor);  // (only the link it may lack)
+            // (Around the shown picture in a refill; else around this one, so the answer is always kept.)
+            const int64_t cursor = sc.background ? ss.shown : ts;
+            const size_t behind = stepWin.runBefore(ss.shown), ahead = stepWin.runAfter(ss.shown);
+            const size_t room = step_stock::roomBehind(stepWin.capacity(), behind, ahead,
+                                                       step_stock::keepAhead(stepWin.capacity(), ss.lastDir));
+            const bool near = ts > sc.from || step_stock::nearEnough(ts, sc.from, room, 2 * halfTicks);
+            if (stepWin.find(ts) != nullptr) {
+                stepWin.insert(ts, link, nullptr, cursor);  // (only the link it may lack)
+            } else if (near && stepWin.wouldKeep(ts, cursor)) {
+                if (auto pic = packStepPicture()) {
+                    copyOut(pic);
+                    stepWin.insert(ts, link, std::move(pic), cursor);
+                    ss.peakBytes = std::max(ss.peakBytes, stockBytes());
+                }
+                if (ts < sc.from) sc.spare.reset();
+            } else if (!sc.forward && ts < sc.from && (sc.stopAt == AV_NOPTS_VALUE || ts == sc.stopAt)) {
+                sc.spare = packStepPicture();
+                sc.spareTs = ts;
+                sc.spareLink = link;
             }
             av_frame_unref(frame);
         }
@@ -4451,7 +4589,15 @@ void MediaEngine::Impl::decodeLoop() {
                                           : std::clamp<size_t>((256u << 20) / std::max<size_t>(1, frameBytes), 1, kMaxQueue);
             // (The pictures playback had queued hold their capture buffers already: all of them stay, or
             // a forward step past the farthest would have to jump although the session ran on.)
-            stepWin.setCapacity(std::max(cap, stepCarryDrm.size() + stepCarrySw.size()), shownTicks);
+            ss.inDecoder = std::max(cap, stepCarryDrm.size() + stepCarrySw.size());
+            ss.pictureBytes = static_cast<int64_t>(frameBytes);
+            if (decoderDrm) {  // (as the decoder lays it out: captureBufferRequest)
+                ss.pictureBytes = !stepCarryDrm.empty() ? stepCarryDrm.front().size
+                                  : (static_cast<int64_t>(stepW) + 127) / 128 * 128 * ((static_cast<int64_t>(stepH) + 31) / 32 * 32) *
+                                        3 / (highBitDepth ? 1 : 2);
+            }
+            ss.shown = shownTicks;
+            sizeStepWindow();
             ss.demuxEnd = stepDemuxEndMain;
             ss.continuous = !stepSessionDirty && shownTicks != AV_NOPTS_VALUE;
             ss.lastOut = ss.continuous ? shownTicks : AV_NOPTS_VALUE;
@@ -4483,36 +4629,208 @@ void MediaEngine::Impl::decodeLoop() {
     };
     const int64_t stepFeedOnTicks = 2 * halfTicks * decoder_policy::kStepFeedOnPictures;
     const int64_t stepPushWaitMs = decoder_policy::scrubHwPushWaitMs(videoPixels);
-    auto serveHwStep = [&] {
+    // Few steps are left in the direction of the last one (step_stock::runsLow).
+    const auto stockLow = [&] {
+        int64_t at = 0;
+        const size_t left = ss.lastDir > 0 ? stepWin.runAfter(ss.shown, &at) : stepWin.runBefore(ss.shown, &at);
+        // (Backward the scan starts at the keyframe before `at`, which may be a keyframe itself.)
+        const auto keyAt = [&](int64_t t) {
+            const AVIndexEntry* e = t == step_stock::kNoKey ? nullptr : avformat_index_get_entry_from_timestamp(vStream, t, AVSEEK_FLAG_BACKWARD);
+            return e != nullptr ? e->timestamp : step_stock::kNoKey;
+        };
+        const int64_t key = keyAt(ss.lastDir > 0 ? at : at - 1);
+        const int64_t keyBefore = ss.lastDir > 0 || key == step_stock::kNoKey ? step_stock::kNoKey : keyAt(key - 1);
+        const double cost = step_stock::expectedScanMs(at, key, keyBefore, 2 * halfTicks, stepWin.capacity(), ss.pictureMs, ss.scanMs);
+        return step_stock::runsLow(stepWin.capacity(), ss.lastDir, left, cost) && (ss.lastDir > 0 || at != ss.fileStart);
+    };
+    // Nothing is asked for: is a stretch worth decoding ahead now? The direction (0: no) and the picture it
+    // joins on to.
+    const auto planRefill = [&](int64_t& at) -> int {
+        if (!std::exchange(ss.look, false) || ss.refillOff || ss.broken != nullptr || ss.lastDir == 0) return 0;
+        if (stepWin.capacity() < step_stock::kMinRefillCapacity || step_stock::budgetBytes() == 0) return 0;
+        int64_t oldest = 0, newest = 0;
+        stepWin.runBefore(ss.shown, &oldest);
+        const size_t ahead = stepWin.runAfter(ss.shown, &newest);
+        const bool sessionThere = ss.continuous && ss.lastOut == newest && ss.runsInside.empty();
+        at = ss.lastDir > 0 ? newest : oldest;
+        const bool low = stockLow();
+        // The steps rest: the session back to the newest picture held, so that Play goes on at once and in place.
+        const auto park = [&]() -> int {
+            if (sessionThere) return 0;
+            if (clock::now() - ss.lastStepAt < std::chrono::milliseconds(step_stock::kParkAfterMs)) {
+                ss.look = true;  // (asked again)
+                return 0;
+            }
+            const auto* e = stepWin.before(newest);
+            at = newest != ss.shown && e != nullptr ? e->pts : ss.shown;  // (the scan ends one after this)
+            return 1;
+        };
+        if (ss.lastDir > 0) return low && !sessionThere ? 1 : park();  // (the session to where the steps go on)
+        // (The first back step's scan stopped right before the picture it came from: that one joins up with
+        // what playback had decoded ahead.)
+        if (ahead == 0 && sessionThere && !ss.demuxEnd) {
+            at = newest;
+            return 1;
+        }
+        return low && stepWin.find(ss.shown) != nullptr ? -1 : park();
+    };
+    // `playFrom`: for Play after steps that left the session elsewhere, instead of a step: the GOP of this picture
+    // is started again on the session, up to its first picture.
+    auto serveHwStep = [&](int64_t playFrom = AV_NOPTS_VALUE) {
+        const bool restart = playFrom != AV_NOPTS_VALUE;
         HwStepRequest req;
-        {
+        bool background = false;  // nobody waits for this scan (a refill)
+        if (restart) {
+            req.direction = 1;
+            req.from = playFrom;
+            background = true;
+        } else {
             std::unique_lock<std::mutex> lock(mutex);
             if (!hwStepMode.load() || hwStepPlay.load()) return;
             takeStepModeLocked();
-            if (!hwStepReq.pending) {
-                queueCv.wait_for(lock, std::chrono::milliseconds(10));
-                return;
+            if (hwStepReq.pending) {
+                hwStepReq.pending = false;
+                hwStepReq.inFlight = true;
+                hwStepWaiting.store(false);
+                req = hwStepReq;
+            } else {
+                req.direction = planRefill(req.from);
+                background = true;
+                if (req.direction == 0) {
+                    queueCv.wait_for(lock, std::chrono::milliseconds(10));
+                    lock.unlock();
+                    if (stepLease.bytes() > 0 && clock::now() - stepMemoryLook > std::chrono::seconds(2)) {
+                        // The memory is needed elsewhere: give some back.
+                        stepMemoryLook = clock::now();
+                        const int64_t budget = step_stock::budgetBytes();
+                        if (step_stock::allowedBytes(step_stock::memAvailable(), stockBytes(), budget) < stepLease.bytes()) {
+                            sizeStepWindow();
+                            if (stepCopier) stepCopier->trim();
+                        }
+                    }
+                    return;
+                }
             }
-            hwStepReq.pending = false;
-            hwStepReq.inFlight = true;
-            req = hwStepReq;
         }
         const auto t0 = clock::now();
         const int64_t from = req.from;
         const int dir = req.direction < 0 ? -1 : 1;
         const uint32_t pollErrs0 = pollErrs.load(std::memory_order_relaxed);
+        const auto keepAheadFor = [&](int direction) {
+            ss.lastDir = direction;
+            keepFor(direction);
+        };
+        if (!background) {
+            ss.shown = from;
+            ss.lastStepAt = t0;
+            keepAheadFor(dir);
+        }
+        const int copiesBefore = ss.gpuCopies;
+        const double copyMsBefore = ss.gpuCopyMs;
         StepScan sc;
         sc.from = from;
-        sc.cursor = from;
+        sc.background = background;
         sc.forward = dir > 0;
         int fed = 0, pushes = 0;
         int64_t pacingMs = 0;
         bool scanned = false;
+        // Hands a picture of the window to the screen as the answer to request `id`: a second handle on the same
+        // memory. 1: done, 0: nobody waits for it any more, -1: no handle.
+        const auto show = [&](const StepPic& p, uint64_t id) -> int {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (!hwStepCurrentLocked(id)) return 0;
+            if (p.isDrm) {
+                DrmVideoFrame out = p.drm;
+                out.fd = ::fcntl(p.drm.fd, F_DUPFD_CLOEXEC, 0);
+                if (out.fd < 0) return -1;
+                for (DrmVideoFrame& old : drmQueue) {
+                    if (old.fd >= 0) ::close(old.fd);
+                }
+                drmQueue.clear();
+                out.serial = ++serial;
+                drmQueue.push_back(std::move(out));
+                usingDrm.store(true);
+            } else {
+                VideoFrame out = p.cpu;
+                swQueue.clear();
+                out.serial = ++serial;
+                swQueue.push_back(std::move(out));
+            }
+            hwStepReq.inFlight = false;
+            return 1;
+        };
+        const auto alive = [&] {
+            return running.load() && seekTarget.load() < 0.0 && hwStepMode.load() && (restart || !hwStepPlay.load());
+        };
+        bool superseded = false;
+        // Asked between packets: false ends the scan. A step asked for during a refill is answered here from the
+        // window; the one the refill is for makes it that step's scan.
         const auto stillWanted = [&] {
-            return running.load() && seekTarget.load() < 0.0 && hwStepMode.load() && !hwStepPlay.load();
+            if (superseded || !alive()) return false;
+            if (!hwStepWaiting.load()) return true;
+            HwStepRequest next;
+            const StepPic* hit = nullptr;
+            int64_t hitPts = 0;
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                if (!hwStepReq.pending) return true;
+                next = hwStepReq;
+                const auto* e = next.direction < 0 ? stepWin.neighbourBefore(next.from) : stepWin.neighbourAfter(next.from);
+                if (e != nullptr && e->value) {
+                    hit = e->value.get();
+                    hitPts = e->pts;
+                }
+                const bool mine = hit == nullptr && next.from == from && (next.direction < 0) == (dir < 0);
+                if (!background || (hit == nullptr && !mine)) {
+                    superseded = true;  // (the other direction, or a picture from elsewhere: served right after)
+                    return false;
+                }
+                hwStepReq.pending = false;
+                hwStepReq.inFlight = true;
+                hwStepWaiting.store(false);
+            }
+            ss.shown = next.from;
+            ss.lastStepAt = clock::now();
+            keepAheadFor(next.direction < 0 ? -1 : 1);
+            if (hit == nullptr) {
+                req = next;
+                sc.background = background = false;
+                return true;
+            }
+            if (show(*hit, next.id) == 1) {
+                ss.shown = hitPts;
+                ++ss.steps;
+                ++ss.hits;
+                std::lock_guard<std::mutex> lock(mutex);
+                ++stepStatsNow.steps;
+                ++stepStatsNow.windowHits;
+            }
+            // The steps turned round, and what they need now is running out: that comes first.
+            if (ss.lastDir != dir && stockLow()) {
+                ss.look = superseded = true;
+                return false;
+            }
+            return true;
+        };
+        // A refill that comes to nothing. `trouble`: the session cannot be trusted any more (the next step that
+        // needs it is handed over); the window goes on answering.
+        const auto endRefill = [&](const char* why, bool trouble) {
+            ss.refillOff = true;
+            if (trouble) {
+                ss.continuous = false;
+                ss.broken = why;
+            }
+            ss.fed += fed;
+            ss.stale += sc.stale;
+            stepHoldMs.store(step_stock::kFastestStepMs);
+            PIXELVR_LOG_INFO("MediaEngine: frame step: decoding ahead stopped after %d packets: %s", fed, why);
         };
         // The step goes to the software step decoder (or fails: setStepPathMode(1)); step mode ends.
         const auto handOver = [&](const char* why, bool ban) {
+            if (background) {
+                endRefill(why, ban);
+                return;
+            }
             if (ban) stepHwBanList().ban(hwBanKey);
             ss.continuous = false;
             std::lock_guard<std::mutex> lock(mutex);
@@ -4541,71 +4859,73 @@ void MediaEngine::Impl::decodeLoop() {
         };
         const auto finishNumbers = [&](bool hit, bool edge) {
             const double ms = std::chrono::duration<double, std::milli>(clock::now() - t0).count();
+            // (What the user waited: not all of the scan when the step was asked for in the middle of a refill.)
+            const double waited = background ? 0.0 : std::chrono::duration<double, std::milli>(clock::now() - req.askedAt).count();
             ss.fed += fed;
             ss.stale += sc.stale;
             ss.pushes += pushes;
-            if (!edge) ++ss.steps;
+            if (!edge && !background) ++ss.steps;
             if (hit) ++ss.hits;
-            if (scanned) ++ss.scans;
-            if (!hit) ss.maxMs = std::max(ss.maxMs, ms);
+            if (scanned && background) ++ss.refills;
+            else if (scanned) ++ss.scans;
+            if (!hit) ss.maxMs = std::max(ss.maxMs, waited);
+            if (!hit) stepHoldMs.store(step_stock::kFastestStepMs);
+            if (scanned && !edge) {
+                ss.refillOff = false;
+                ss.scanMs = ms;
+                if (sc.got > 0) ss.pictureMs = ms / sc.got;
+            }
+            ss.look = true;
+            const size_t behind = stepWin.runBefore(ss.shown), ahead = stepWin.runAfter(ss.shown);
+            const int64_t bytes = stockBytes();
             std::lock_guard<std::mutex> lock(mutex);
-            if (!edge) ++stepStatsNow.steps;
+            stepStatsNow.stock = static_cast<int>(stepWin.size());
+            stepStatsNow.stockPeak = std::max(stepStatsNow.stockPeak, stepStatsNow.stock);
+            stepStatsNow.stockPeakBytes = std::max(stepStatsNow.stockPeakBytes, ss.peakBytes);
+            if (scanned && background) ++stepStatsNow.refills;
+            else if (scanned) ++stepStatsNow.scans;
+            if (!edge && !background) ++stepStatsNow.steps;
             if (hit) ++stepStatsNow.windowHits;
-            if (scanned) ++stepStatsNow.scans;
             if (edge) ++stepStatsNow.edges;
             stepStatsNow.fed += fed;
             stepStatsNow.stale += sc.stale;
             stepStatsNow.pushes += pushes;
-            if (!hit) stepStatsNow.maxScanMs = std::max(stepStatsNow.maxScanMs, ms);
-            if (scanned && (ss.logs < 3 || ms > 1500.0) && ss.logs < 12) {
+            if (!hit) stepStatsNow.maxScanMs = std::max(stepStatsNow.maxScanMs, waited);
+            if (scanned && ss.logs < 60) {
                 ++ss.logs;
-                PIXELVR_LOG_INFO("MediaEngine: frame step: hardware %s step %s %dx%d %.0f ms (%d fed, %d stale, %d pushes, window %zu)",
-                                 dir < 0 ? "back" : "forward", stepCodecLabel, stepW, stepH, ms, fed, sc.stale, pushes,
-                                 stepWin.size());
+                // (Codec, size and numbers only, no name.)
+                PIXELVR_LOG_INFO("MediaEngine: frame step: %s %s %s %dx%d %.0f ms, waited %.0f ms (%d fed, %d stale, %d pushes), "
+                                 "stock %zu back, %zu forward of %zu, %lld MB, %d copies %.0f ms",
+                                 background ? "decoded ahead" : "scan", dir < 0 ? "back" : "forward", stepCodecLabel, stepW, stepH,
+                                 ms, waited, fed, sc.stale, pushes, behind, ahead, stepWin.capacity(),
+                                 static_cast<long long>(bytes / step_stock::kMiB), ss.gpuCopies - copiesBefore,
+                                 ss.gpuCopyMs - copyMsBefore);
             }
         };
-        // The answer: a second handle on the window's picture (the same buffer), queued for the screen.
+        // The answer, queued for the screen; a refill just ends.
         const auto answer = [&](int64_t pts, bool hit) {
+            if (background) {
+                finishNumbers(false, false);
+                return;
+            }
             const auto* e = stepWin.find(pts);
             if (e == nullptr || !e->value) {
                 handOver("the picture was not kept", true);
                 return;
             }
-            const StepPic& p = *e->value;
-            bool queued = false;
-            {
-                std::lock_guard<std::mutex> lock(mutex);
-                if (!hwStepCurrentLocked(req.id)) return;
-                if (p.isDrm) {
-                    DrmVideoFrame out = p.drm;
-                    out.fd = ::fcntl(p.drm.fd, F_DUPFD_CLOEXEC, 0);
-                    if (out.fd >= 0) {
-                        for (DrmVideoFrame& old : drmQueue) {
-                            if (old.fd >= 0) ::close(old.fd);
-                        }
-                        drmQueue.clear();
-                        out.serial = ++serial;
-                        drmQueue.push_back(std::move(out));
-                        usingDrm.store(true);
-                        queued = true;
-                    }
-                } else {
-                    VideoFrame out = p.cpu;
-                    swQueue.clear();
-                    out.serial = ++serial;
-                    swQueue.push_back(std::move(out));
-                    queued = true;
-                }
-                if (queued) hwStepReq.inFlight = false;
-            }
-            if (!queued) {
-                handOver("the picture could not be handed on", false);
-                return;
-            }
+            const int shown = show(*e->value, req.id);
+            if (shown < 0) handOver("the picture could not be handed on", false);
+            if (shown <= 0) return;
+            ss.shown = pts;
             finishNumbers(hit, false);
             // (The screen takes it through latestDrmFrame / latestFrame, which finishes the step.)
         };
         const auto edge = [&] {
+            if (dir < 0) ss.fileStart = from;
+            if (background) {
+                finishNumbers(false, true);
+                return;
+            }
             {
                 std::lock_guard<std::mutex> lock(mutex);
                 if (!hwStepCurrentLocked(req.id)) return;
@@ -4620,10 +4940,22 @@ void MediaEngine::Impl::decodeLoop() {
             return;
         }
         // 1. The window.
-        if (const auto* e = dir < 0 ? stepWin.neighbourBefore(from) : stepWin.neighbourAfter(from)) {
+        if (const auto* e = restart ? nullptr : dir < 0 ? stepWin.neighbourBefore(from) : stepWin.neighbourAfter(from)) {
             answer(e->pts, true);
             return;
         }
+        if (ss.broken != nullptr) {
+            handOver(ss.broken, true);
+            return;
+        }
+        // A held button goes no faster than the scan under way can follow.
+        const auto pace = [&] {
+            const bool started = sc.started || !sc.jump;
+            const int64_t at = started && ss.lastOut != AV_NOPTS_VALUE ? ss.lastOut : sc.firstNew;
+            if (at == AV_NOPTS_VALUE || ss.pictureMs <= 0.0) return;
+            const double left = static_cast<double>(std::max<int64_t>(0, from - at)) / static_cast<double>(2 * halfTicks) * ss.pictureMs;
+            stepHoldMs.store(step_stock::holdIntervalMs(left, dir < 0 ? stepWin.runBefore(ss.shown) : stepWin.runAfter(ss.shown)));
+        };
         // Sends one packet (paced while other screens play); while the session is full, takes its pictures
         // out first. False: refused, or the session stuck past the deadline (the packet is lost, and with it the
         // run); or `deferred`: the packet was not sent and nothing is wrong, the caller keeps it (stepHeld).
@@ -4796,7 +5128,7 @@ void MediaEngine::Impl::decodeLoop() {
 
         // 2. Forward from the end of the session's run: feed on.
         bool jump = true;
-        if (dir > 0 && ss.continuous && ss.lastOut != AV_NOPTS_VALUE && ss.lastOut <= from) {
+        if (!restart && dir > 0 && ss.continuous && ss.lastOut != AV_NOPTS_VALUE && ss.lastOut <= from) {
             jump = false;
             if (ss.lastOut < from && !ss.demuxEnd) {
                 // (The run is behind the shown picture, which came from the window: feed on within its GOP, or a few
@@ -4859,6 +5191,10 @@ void MediaEngine::Impl::decodeLoop() {
                 }
                 if (sc.firstAbove != AV_NOPTS_VALUE) continue;
                 if (clock::now() - progressAt > std::chrono::milliseconds(stepPushWaitMs)) {
+                    if (background) {  // (a refill pushes nothing)
+                        endRefill("the file's end", false);
+                        return;
+                    }
                     if (pushes >= decoder_policy::kStepHwMaxPushes) {
                         edge();  // (the last picture is shown)
                         return;
@@ -4920,11 +5256,15 @@ void MediaEngine::Impl::decodeLoop() {
         const keyframe_feed::KeyframeKind kind =
             stepAv1 ? keyframe_feed::KeyframeKind::Av1Key
                     : keyframe_feed::keyframeKind(feedCodec, feedNalLength, stepPkt->data, static_cast<size_t>(stepPkt->size));
-        if (stepForceHandOver.exchange(false)) {  // (tests: as an open-GOP keyframe would, after the read)
+        if (!background && stepForceHandOver.exchange(false)) {  // (tests: as an open-GOP keyframe would, after the read)
             handOver("forced by the test", false);
             return;
         }
         if (!keyframe_feed::hwJumpable(kind, stepOpenGop)) {
+            if (background) {  // (the step that needs it will say so)
+                endRefill("a keyframe the session cannot start from", false);
+                return;
+            }
             handOver(kind == keyframe_feed::KeyframeKind::Cra       ? "an open-GOP (CRA) keyframe"
                      : kind == keyframe_feed::KeyframeKind::NonIdrI ? "an H.264 keyframe without IDR"
                                                                     : "an unknown keyframe",
@@ -4936,12 +5276,14 @@ void MediaEngine::Impl::decodeLoop() {
         skipRasl = openGop;
         bool openGopHead = openGop;  // stepPkt is that keyframe, not fed yet
         sc.stopAbove = true;
+        sc.stopAtStart = restart;
         ss.copies.clear();
         ss.continuous = false;
         ss.lastOut = AV_NOPTS_VALUE;
         stepSessionDirty = true;
         sc.jump = true;
         sc.firstNew = stepPkt->pts != AV_NOPTS_VALUE ? stepPkt->pts : stepPkt->dts;
+        const int64_t keyPts = sc.key = sc.firstNew;
         bool targetKnown = false;                // backward: the picture before `from` is known
         int64_t target = AV_NOPTS_VALUE;         // its timestamp
         int64_t maxBelow = AV_NOPTS_VALUE;       // the newest packet timestamp before `from` so far
@@ -4960,6 +5302,11 @@ void MediaEngine::Impl::decodeLoop() {
             return true;
         };
         for (;;) {
+            if (restart && sc.started) {
+                ss.fed += fed;
+                ss.stale += sc.stale;
+                return;
+            }
             if (dir < 0) {
                 // (The run's first picture at or after `from` also proves its newest one before it.)
                 if (!targetKnown && sc.started && sc.firstAbove != AV_NOPTS_VALUE) {
@@ -4974,12 +5321,19 @@ void MediaEngine::Impl::decodeLoop() {
                         handOver("no picture before this one in its GOP", true);
                         return;
                     }
-                    sc.cursor = target;  // (the window keeps what is just before the answer)
                     sc.stopAt = target;
-                    sc.keepBelow = true;
+                }
+                if (target != AV_NOPTS_VALUE && sc.spare && sc.spareTs == target && stepWin.find(target) == nullptr) {
+                    copyOut(sc.spare);
+                    stepWin.insert(target, sc.spareLink, std::move(sc.spare), background ? ss.shown : target);
                 }
                 if (target != AV_NOPTS_VALUE && stepWin.find(target) != nullptr) {
+                    stepWin.link(from, target);  // (nothing lies between the two)
                     answer(target, false);
+                    return;
+                }
+                if (background && target != AV_NOPTS_VALUE && sc.started && ss.lastOut != AV_NOPTS_VALUE && ss.lastOut >= target) {
+                    endRefill("no room", false);
                     return;
                 }
             } else if (sc.started && sc.firstAbove != AV_NOPTS_VALUE) {
@@ -5039,7 +5393,11 @@ void MediaEngine::Impl::decodeLoop() {
                     }
                     continue;  // (the answer, or trouble() says why)
                 }
+                if (fed == 0) {  // (the jump's keyframe)
+                    ss.runsInside.push_back(keyPts);
+                }
                 ++fed;
+                if (fed % 4 == 0) pace();
                 if (targetKnown) ++extra;
                 progressAt = clock::now();
                 stepReceive(sc);
@@ -5052,6 +5410,10 @@ void MediaEngine::Impl::decodeLoop() {
                 progressAt = clock::now();
             }
             if (clock::now() - progressAt > std::chrono::milliseconds(stepPushWaitMs)) {
+                if (background) {
+                    endRefill("the file's end", false);
+                    return;
+                }
                 if (pushes >= decoder_policy::kStepHwMaxPushes) {
                     if (dir > 0 && sc.started) {
                         edge();  // (nothing after the shown picture)
@@ -5075,7 +5437,44 @@ void MediaEngine::Impl::decodeLoop() {
     // the shown picture (decoder_policy.hpp section 6b), without a seek or a new session. Shown next: the
     // window's pictures after it, then what the session gives. The sound: what was decoded before the pause, or
     // (after a jump) what was read since, cut to start at the shown picture. Else the seek of old.
+    const auto resumeConditions = [&](int64_t shown, int64_t chainEnd, bool& far) {
+        // A session far behind the shown picture goes on too when that costs no more than the seek (which
+        // decodes from the keyframe as well, after opening a session). The window's pictures are not shown
+        // first then: they would run out before it, and its sound, are there.
+        int64_t maxBehind = stepFeedOnTicks;
+        far = shown != AV_NOPTS_VALUE && ss.lastOut != AV_NOPTS_VALUE && shown - ss.lastOut > stepFeedOnTicks;
+        if (far) {
+            if (const AVIndexEntry* key = avformat_index_get_entry_from_timestamp(vStream, shown, AVSEEK_FLAG_BACKWARD)) {
+                maxBehind += std::max<int64_t>(0, shown - key->timestamp);
+            }
+        }
+        decoder_policy::StepResumeConditions c;
+        c.enabled = stepResumeOn;
+        c.sessionUsable = codec != nullptr && hwDecoder() && !eofFlushed && !hwFallbackPending && deferredDecoderTrip == nullptr &&
+                          !failedIdle && resume.anchor == AV_NOPTS_VALUE && seekTarget.load() < 0.0 && shown != AV_NOPTS_VALUE;
+        c.continuous = ss.continuous && ss.lastOut != AV_NOPTS_VALUE && ss.runsInside.empty();
+        c.demuxAtEnd = ss.demuxEnd || !ss.copies.empty();
+        c.soundKept = !ss.soundLost;
+        c.shown = shown;
+        c.lastOut = ss.lastOut;
+        c.chainEnd = far ? shown : chainEnd;
+        c.maxBehind = maxBehind;
+        return c;
+    };
     auto playAfterSteps = [&] {
+        // A refill, or a scan that Play ended, left the session in another place: the shown picture's GOP again,
+        // on the same session.
+        int64_t restartAt = AV_NOPTS_VALUE;
+        {
+            std::unique_lock<std::mutex> lock(mutex);
+            if (!hwStepPlay.load() || !hwStepMode.load()) return;
+            takeStepModeLocked();
+            int64_t chainEnd = shownTicks;
+            stepWin.runAfter(shownTicks, &chainEnd);
+            bool far = false;
+            if (ss.broken == nullptr && decoder_policy::stepResumeRestarts(resumeConditions(shownTicks, chainEnd, far))) restartAt = shownTicks;
+        }
+        if (restartAt != AV_NOPTS_VALUE) serveHwStep(restartAt);
         double at = 0.0;
         const char* why = nullptr;
         bool jumped = false;
@@ -5089,23 +5488,20 @@ void MediaEngine::Impl::decodeLoop() {
             jumped = ss.jumped;
             std::vector<std::shared_ptr<StepPic>> chain;
             int64_t chainEnd = shown;
-            for (const auto* e = stepWin.neighbourAfter(shown); e != nullptr && e->value; e = stepWin.neighbourAfter(chainEnd)) {
+            bool far = false;
+            resumeConditions(shown, shown, far);
+            for (const auto* e = far ? nullptr : stepWin.neighbourAfter(shown); e != nullptr && e->value; e = stepWin.neighbourAfter(chainEnd)) {
+                if (e->value->copied) {  // (the copy keeps its handle)
+                    const int fd = ::fcntl(e->value->drm.fd, F_DUPFD_CLOEXEC, 0);
+                    if (fd < 0) break;
+                    e->value->drm.fd = fd;
+                    e->value->copied = false;
+                }
                 chain.push_back(e->value);
                 chainEnd = e->pts;
             }
             pictures = chain.size();
-            decoder_policy::StepResumeConditions c;
-            c.enabled = stepResumeOn;
-            c.sessionUsable = codec != nullptr && hwDecoder() && !eofFlushed && !hwFallbackPending && deferredDecoderTrip == nullptr &&
-                              !failedIdle && resume.anchor == AV_NOPTS_VALUE && seekTarget.load() < 0.0 && shown != AV_NOPTS_VALUE;
-            c.continuous = ss.continuous && ss.lastOut != AV_NOPTS_VALUE;
-            c.demuxAtEnd = ss.demuxEnd || !ss.copies.empty();
-            c.soundKept = !ss.soundLost;
-            c.shown = shown;
-            c.lastOut = ss.lastOut;
-            c.chainEnd = chainEnd;
-            c.maxBehind = stepFeedOnTicks;
-            why = decoder_policy::stepResumeRefusal(c);
+            why = decoder_policy::stepResumeRefusal(resumeConditions(shown, chainEnd, far));
             if (why != nullptr) {
                 ++stepStatsNow.playsBySeek;
                 stepStatsNow.playWhy = why;
@@ -5128,6 +5524,8 @@ void MediaEngine::Impl::decodeLoop() {
                 }
                 chain.clear();
                 stepWin.clear();
+                stepLease.resize(0, 0);
+                if (stepCopier) stepCopier->trim();
                 // What was read and not used comes first again: sound and subtitles, the packet a step held back.
                 std::deque<PacketPtr> later = std::move(replay);
                 replay.clear();
@@ -7198,6 +7596,7 @@ void MediaEngine::setPaused(bool paused) {
                 // step) when the session stands elsewhere. A step still running, or answered and not shown yet,
                 // is dropped.
                 impl_->hwStepReq = {};
+                impl_->hwStepWaiting.store(false);
                 for (DrmVideoFrame& f : impl_->drmQueue) {
                     if (f.fd >= 0) ::close(f.fd);
                 }
@@ -7232,7 +7631,12 @@ bool MediaEngine::stepBackward() { return requestFrameStep(-1); }
 bool MediaEngine::requestFrameStep(int direction) {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     if (!impl_->running.load() || !impl_->paused.load() || !impl_->stepSupported || impl_->scrubActive.load() ||
-        impl_->displayPos.load() >= 0.0 || impl_->stepStatus == FrameStepStatus::Busy) return false;
+        impl_->displayPos.load() >= 0.0) return false;
+    if (impl_->stepStatus == FrameStepStatus::Busy) {
+        // The other direction takes over from a step still running; more of the same waits for it.
+        if (impl_->stepIsPreview || direction == impl_->stepDirection) return false;
+        impl_->dropRunningStepLocked();
+    }
     impl_->stepDirection = direction;
     if (impl_->shownTicks == AV_NOPTS_VALUE) {
         impl_->failStepLocked();
@@ -7267,6 +7671,7 @@ bool MediaEngine::requestFrameStep(int direction) {
         impl_->hwStepReq.inFlight = false;
         impl_->hwStepReq.id = ++impl_->hwStepSeq;
         impl_->hwStepReq.askedAt = now;
+        impl_->hwStepWaiting.store(true);
         impl_->queueCv.notify_all();
         return true;
     }
@@ -7285,6 +7690,7 @@ bool MediaEngine::requestFrameStep(int direction) {
         impl_->stepUsesSoftware.store(true);
         impl_->stepWorker->request(impl_->shownTicks, direction, impl_->stepDeadline);
     } else {
+        impl_->stepUsesSoftware.store(false);
         impl_->queueCv.notify_all();
     }
     return true;
@@ -7295,7 +7701,10 @@ MediaEngine::FrameStepState MediaEngine::frameStepState() const {
     // (A scrub preview is no step: the dock shows neither a busy step nor "can't step" for it.)
     return {impl_->running.load() && paused() && impl_->stepSupported,
             impl_->stepIsPreview ? FrameStepStatus::Idle : impl_->stepStatus, position(),
-            impl_->stepIsPreview ? 0 : impl_->stepDirection};
+            impl_->stepIsPreview ? 0 : impl_->stepDirection,
+            impl_->hwStepMode.load() ? impl_->stepHoldMs.load()
+            : impl_->stepWorker      ? impl_->stepWorker->holdIntervalMs()
+                                     : step_stock::kFastestStepMs};
 }
 
 bool MediaEngine::beginScrub() {
@@ -7364,7 +7773,12 @@ void MediaEngine::forceStepHandOverForTest(bool on) {
 MediaEngine::StepStats MediaEngine::stepStats() const {
     if (!impl_) return {};
     std::lock_guard<std::mutex> lock(impl_->mutex);
-    return impl_->stepStatsNow;
+    StepStats out = impl_->stepStatsNow;
+    if (impl_->stepWorker) {
+        const FrameStepWorker::Stats s = impl_->stepWorker->stats();
+        out.software = {s.hits, s.scans, s.refills, s.stock, s.stockPeak, s.stockPeakBytes};
+    }
+    return out;
 }
 
 void MediaEngine::setStepDecodeBudget(double pxPerSec) {

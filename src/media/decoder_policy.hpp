@@ -381,6 +381,15 @@ inline const char* stepResumeRefusal(const StepResumeConditions& c) {
     return nullptr;
 }
 
+// Only the session's place is wrong: Play starts the shown picture's GOP again on it, as a step back would, and
+// goes on from there. (The seek would open a session and decode the same pictures.)
+inline bool stepResumeRestarts(StepResumeConditions c) {
+    if (stepResumeRefusal(c) == nullptr) return false;
+    c.continuous = c.soundKept = true;
+    c.lastOut = c.chainEnd = c.shown;
+    return stepResumeRefusal(c) == nullptr;
+}
+
 // ---- 7. A hardware session that starts but gives no picture -----------------------------------------
 //
 // docs/FRAME_STEP.md "When the decoder stops answering". Seen on Iris right after a reopen: the new session

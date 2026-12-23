@@ -13,6 +13,7 @@
 
 #include "media/decoder_policy.hpp"
 #include "media/keyframe_feed.hpp"
+#include "media/step_stock.hpp"
 #include "media/step_window.hpp"
 
 #ifdef PIXELVR_HAVE_MEDIA
@@ -378,6 +379,16 @@ int main(int argc, char** argv) {
         expect("play: a jump that was cut short", with([](C& c) { c.continuous = false; }), false);
         expect("play: the file's end was read", with([](C& c) { c.demuxAtEnd = true; }), false);
         expect("play: sound not kept", with([](C& c) { c.soundKept = false; }), false);
+        const auto restarts = [&](auto set) {
+            StepResumeConditions c = ok;
+            set(c);
+            return stepResumeRestarts(c);
+        };
+        expect("play: nothing to start again", restarts([](C&) {}), false);
+        expect("play: the session elsewhere: the GOP again", restarts([](C& c) { c.lastOut = 10; }) && restarts([](C& c) { c.continuous = false; }) &&
+                                                                 restarts([](C& c) { c.lastOut = 200; }) && restarts([](C& c) { c.soundKept = false; }), true);
+        expect("play: not for a session that cannot go on", restarts([](C& c) { c.sessionUsable = c.continuous = false; }) ||
+                                                                restarts([](C& c) { c.enabled = false; }) || restarts([](C& c) { c.demuxAtEnd = true; }), false);
     }
 
     // ---- frame steps: keyframe kinds a jump may land on ----------------------------------------------
@@ -499,6 +510,123 @@ int main(int argc, char** argv) {
         // step's answer once the window is full, so a hold back keeps hitting.)
         expect("window: a later picture is nearer than the earliest", back.wouldKeep(110, 109), true);
         expect("window: the hold's next back step is a hit", back.neighbourBefore(109) && back.neighbourBefore(108), true);
+        // Runs, and a link learnt later.
+        W r(10);
+        for (int64_t t = 1; t <= 4; ++t) r.insert(t, t == 1 ? none : t - 1, 0, 6);
+        for (int64_t t = 5; t <= 8; ++t) r.insert(t, t == 5 ? none : t - 1, 0, 6);
+        int64_t end = 0;
+        expect("window: steps back end at a gap", r.runBefore(6, &end) == 1 && end == 5, true);
+        expect("window: steps forward to the newest", r.runAfter(6, &end) == 2 && end == 8, true);
+        r.link(5, 4);
+        expect("window: linked, they go on", r.runBefore(6, &end) == 5 && end == 1, true);
+        expect("window: from a picture not held", r.runBefore(9, &end) == 0 && end == 9 && r.runAfter(9) == 0, true);
+        // Keep-ahead: two after the cursor stay, the rest goes to what lies before it.
+        W k(6);
+        k.setKeepAhead(2);
+        for (int64_t t = 10; t <= 15; ++t) k.insert(t, t - 1, 0, 11);
+        expect("window(ahead): an older one pushes the newest out", k.wouldKeep(9, 11) && k.insert(9, 8, 0, 11) && !k.find(15), true);
+        k.insert(8, 7, 0, 11);
+        expect("window(ahead): two stay after the cursor", k.runAfter(11) == 2 && k.find(8) && k.size() == 6, true);
+        expect("window(ahead): then an older one is not kept", k.wouldKeep(7, 11), false);
+        expect("window(ahead): a newer one is, for the oldest", k.wouldKeep(12, 11) == false && k.wouldKeep(14, 13), true);
+        for (int64_t c = 10; c > 8; --c) k.insert(c - 3, c - 4, 0, c);
+        W cut = k;
+        cut.evictTo(4, 8);
+        expect("window(ahead): made smaller, the newest and the oldest go first", cut.size() == 4 && cut.capacity() == 6 && cut.runBefore(8) + cut.runAfter(8) == 3, true);
+        expect("window(ahead): stepping back moves it along", k.size() == 6 && k.find(6) && k.find(11) && !k.find(12), true);
+    }
+
+    // ---- frame steps: the stock's budget and refills ----------------------------------------------------
+    {
+        using namespace pixelvr::step_stock;
+        const int64_t gib = 1024 * kMiB;
+        const int64_t p8k = 8192ll * 4096 * 3 / 2, p4k = 3840ll * 2176 * 3 / 2;
+        expect("stock: free memory gives the whole budget", allowedBytes(8 * gib, 0, kMaxBytes) == kMaxBytes, true);
+        expect("stock: little memory gives half of what is over the reserve", allowedBytes(3 * gib, 0, kMaxBytes) == gib / 2, true);
+        expect("stock: none at the reserve", allowedBytes(2 * gib, 0, kMaxBytes) == 0 && allowedBytes(gib, 0, kMaxBytes) == 0, true);
+        expect("stock: its own memory does not count against it", allowedBytes(3 * gib - 200 * kMiB, 200 * kMiB, kMaxBytes) == gib / 2, true);
+        expect("stock: unknown free memory: a quarter", allowedBytes(-1, 0, kMaxBytes) == kMaxBytes / 4, true);
+        expectInt("stock: 8K pictures", static_cast<int>(capacityFor(kMaxBytes, p8k)), 23);
+        expectInt("stock: 8K 10-bit pictures", static_cast<int>(capacityFor(kMaxBytes, 2 * p8k)), 10);
+        expectInt("stock: 4K pictures", static_cast<int>(capacityFor(kMaxBytes, p4k)), 98);
+        expectInt("stock: 1080p stops at the most", static_cast<int>(capacityFor(kMaxBytes, 1920 * 1088 * 3 / 2)), 150);
+        expectInt("stock: nothing for nothing", static_cast<int>(capacityFor(0, p8k) + capacityFor(kMaxBytes, 0)), 0);
+        {
+            Lease a, b, c;
+            expect("stock: one screen may have it all", a.resize(kMaxBytes, kMaxBytes) == kMaxBytes, true);
+            expect("stock: then nothing is left", b.resize(kMaxBytes, kMaxBytes) == 0, true);
+            a.resize(kMaxBytes / 2, kMaxBytes);
+            expect("stock: two share", b.resize(kMaxBytes, kMaxBytes) == kMaxBytes / 2 && c.resize(1, kMaxBytes) == 0, true);
+            expect("stock: never more than the budget together", Lease::leased() == kMaxBytes, true);
+        }
+        expect("stock: given back", Lease::leased() == 0, true);
+        expect("stock: a refill begins early enough for a held button",
+               static_cast<double>(refillBelow(98, 1000.0)) * kFastestStepMs >= 1000.0 && refillBelow(98, 1000.0) < 30, true);
+        expect("stock: and always brings in a third", refillBelow(23, 3500.0) == 15 && refillBelow(150, 60000.0) == 100, true);
+        expect("stock: a small window is never refilled ahead", !runsLow(7, -1, 0, 100.0) && refillBelow(7, 100.0) == 0, true);
+        expect("stock: forward only while there is room ahead", !runsLow(23, 1, 11, 3500.0) && runsLow(23, 1, 10, 3500.0), true);
+        expect("stock: room", roomBehind(23, 5, 9, 3) == 14 && roomBehind(4, 9, 9, 3) == 0, true);
+        expect("stock: only the last pictures of a scan are copied",
+               nearEnough(9000, 10000, 10, 100) && !nearEnough(8900, 10000, 10, 100) && nearEnough(0, 10000, 1, 0), true);
+        expect("stock: a hold spreads what is left", holdIntervalMs(2000.0, 9) == 200.0 && holdIntervalMs(0.0, 0) == kFastestStepMs &&
+                                                         holdIntervalMs(500.0, 20) == kFastestStepMs && holdIntervalMs(9000.0, 0) == 1000.0, true);
+
+        expect("stock: the next scan's time is known from its keyframe",
+               expectedScanMs(3000, 1000, 0, 10, 20, 2.0, 5.0) == 402.0 && expectedScanMs(3000, kNoKey, kNoKey, 10, 20, 2.0, 5.0) == 5.0 &&
+                   expectedScanMs(3000, 1000, 0, 10, 20, 0.0, 5.0) == 5.0, true);
+        expect("stock: close to the keyframe with the one after it", expectedScanMs(1030, 1000, 0, 10, 20, 2.0, 5.0) == 208.0 &&
+                                                                         expectedScanMs(1030, 1000, kNoKey, 10, 20, 2.0, 5.0) == 8.0, true);
+
+        // A long hold back over long GOPs, as the engine does it: the window's rules together. 60 fps, GOPs of 300,
+        // 95 pictures/s decoded (8K): the numbers of the owner's clip.
+        StepWindow<int> w(23);
+        size_t biggest = 0;
+        const double pictureMs = 1000.0 / 95.0;
+        int64_t shown = 100000, scanFrom = 0;
+        double now = 0.0, scanEnds = -1.0, lastScanMs = 0.0, longest = 0.0, lastStep = 0.0;
+        int steps = 0;
+        const auto startScan = [&](int64_t from) {
+            scanFrom = from;
+            const double fed = static_cast<double>((from - 1) % 300 + 1);
+            lastScanMs = fed * pictureMs;
+            scanEnds = now + lastScanMs;
+        };
+        const auto endScan = [&] {
+            const size_t room = roomBehind(w.capacity(), w.runBefore(shown), w.runAfter(shown), keepAhead(w.capacity(), -1));
+            const int64_t gop = (scanFrom - 1) / 300 * 300;
+            for (int64_t t = std::max(gop, scanFrom - static_cast<int64_t>(room)); t < scanFrom; ++t) {
+                w.insert(t, t == gop ? StepWindow<int>::kNone : t - 1, 0, shown);
+                biggest = std::max(biggest, w.size());
+            }
+            w.insert(scanFrom, StepWindow<int>::kNone, 0, shown);
+            w.link(scanFrom, scanFrom - 1);
+            scanEnds = -1.0;
+        };
+        w.setKeepAhead(keepAhead(23, -1));
+        startScan(shown);
+        now = scanEnds;
+        endScan();  // (the first step waits for its scan: it is not part of the hold)
+        lastStep = now;
+        while (steps < 600) {
+            now += 1.0;
+            if (scanEnds >= 0.0 && now >= scanEnds) endScan();
+            int64_t oldest = shown;
+            const size_t left = w.runBefore(shown, &oldest);
+            const int64_t key = (oldest - 1) / 300 * 300;
+            if (scanEnds < 0.0 && runsLow(w.capacity(), -1, left, expectedScanMs(oldest, key, key - 300, 1, w.capacity(), pictureMs, lastScanMs))) {
+                startScan(oldest);
+            }
+            if (now - lastStep < (scanEnds >= 0.0 ? holdIntervalMs(scanEnds - now, left) : kFastestStepMs)) continue;
+            if (left == 0) continue;  // (the step waits for the rest of the scan: in `longest`)
+            longest = std::max(longest, now - lastStep);
+            lastStep = now;
+            --shown;
+            ++steps;
+        }
+        std::printf("      (a held back button on 8K, simulated: %d steps, %.1f a second, the longest wait %.0f ms)\n", steps,
+                    1000.0 * steps / (now - 0.0), longest);
+        expect("stock: a hold back over 8K keeps moving", longest <= 400.0, true);
+        expect("stock: within its size", biggest <= 23, true);
     }
 
     // 7. A hardware session that starts but gives no picture.
