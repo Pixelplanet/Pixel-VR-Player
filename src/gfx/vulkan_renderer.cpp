@@ -387,8 +387,11 @@ constexpr float kProgressBarGap = 0.035f;  // picture bottom edge -> bar
 constexpr float kProgressTrackA = 0.12f, kProgressFillA = 0.75f;  // (calm: it is seen in the corner of the eye)
 // The bar's half height on a screen of this half height (metres) seen from `dist`: on a small or far screen it
 // stays a little over one display pixel high (thinner it would flicker), as thick as it once was at most.
-inline float progressBarHalfH(float screenHalfH, float dist) {
-    return std::clamp(0.9f * 0.0005f * dist / std::max(screenHalfH, 0.05f), kProgressBarHalfH, 0.0055f);
+// `held`: the one it has now, kept while the head moves only a little (else it would never stand still).
+inline float progressBarHalfH(float screenHalfH, float dist, float& held) {
+    const float want = std::clamp(0.9f * 0.0005f * dist / std::max(screenHalfH, 0.05f), kProgressBarHalfH, 0.0055f);
+    if (std::fabs(want - held) > 0.1f * held) held = want;
+    return held;
 }
 constexpr float kBarFill = 0.4f;           // the bar layer: the bar's share of its height (the rest: AA margin)
 constexpr float kFilmstripReturnR = dock::kFilmstripReturnR;      // "back to the current one": a round button
@@ -6742,6 +6745,10 @@ void VulkanRenderer::renderLayersAfter(XrContext& xr, const XrView* views, uint3
             if (xr.acquireLayerImage(L.sc, idx) && idx < L.targets.framebuffers.size()) {
                 copies.push_back({slot, idx, badge});
                 L.drawnSerial = frameSerial_[slot];
+                if (std::exchange(slideNoted_[slot], false)) {
+                    PIXELVR_LOG_INFO("Slide on screen %d: its layer %dx%d %s", slot + 1, L.sc.width, L.sc.height,
+                                     L.sc.handle == slideLayerBefore_[slot] ? "is the last slide's" : "is new");
+                }
                 L.drawnBadge = badgeKey;
                 L.drawnOverlay = overlayKey;
             }
@@ -6772,7 +6779,7 @@ void VulkanRenderer::renderLayersAfter(XrContext& xr, const XrView* views, uint3
                 // The layer is the bar plus a transparent margin of (1 - kBarFill) / kBarFill of its half
                 // height on every side (for the compositor's filtering): wider than the picture by that
                 // margin, so the bar itself spans exactly the picture's width.
-                const float hhM = progressBarHalfH(sh.halfH, dist);    // the bar's half height (model)
+                const float hhM = progressBarHalfH(sh.halfH, dist, barHalfH_[slot]);    // the bar's half height (model)
                 const float hhW = sh.halfH * hhM / 0.9f;               // (world)
                 const float barH = 2.0f * hhW / kBarFill;              // the whole layer's height
                 const float marginW = hhW * (1.0f - kBarFill) / kBarFill;
@@ -7648,9 +7655,20 @@ int VulkanRenderer::screenOverlayKey(int slot) const {
     return 1 + static_cast<int>(h & 0x3FFFFFFF);
 }
 
-VkPipeline VulkanRenderer::overlayPipe(VkPipeline p) const {
-    if (overlayGlyphs_ == 3) return p;
-    return eyePipeline(p == uiPipelineLayer_ ? uiPipeline_ : (p == textPipelineLayer_ ? textPipeline_ : thumbPipeline_));
+void VulkanRenderer::noteSlide(int slot) {
+    if (slot < 0 || slot >= kMaxVideoSlots) return;
+    slideNoted_[slot] = true;
+    slideLayerBefore_[slot] = screenLayers_[slot].sc.handle;
+}
+
+VkPipeline VulkanRenderer::overlayPipe(OverlayPipe p) const {
+    const bool layer = overlayGlyphs_ == 3;  // (the layer ones may be missing: createLayerResources)
+    switch (p) {
+        case OverlayPipe::Ui: return layer ? uiPipelineLayer_ : eyePipeline(uiPipeline_);
+        case OverlayPipe::Text: return layer ? textPipelineLayer_ : eyePipeline(textPipeline_);
+        case OverlayPipe::Thumb: break;
+    }
+    return layer ? thumbPipelineLayer_ : eyePipeline(thumbPipeline_);
 }
 
 void VulkanRenderer::drawCopyText(const std::string& utf8, float cx, float cy, float h, float maxW, const float color[4],
@@ -7702,7 +7720,7 @@ void VulkanRenderer::drawCopyText(const std::string& utf8, float cx, float cy, f
     }
     if (glyphCursor == first) return;
     const VkDescriptorSet fontSet = bold ? textSetBold_ : textSet_;
-    vkCmdBindPipeline(commandBuffer_, VK_PIPELINE_BIND_POINT_GRAPHICS, overlayPipe(textPipelineLayer_));
+    vkCmdBindPipeline(commandBuffer_, VK_PIPELINE_BIND_POINT_GRAPHICS, overlayPipe(OverlayPipe::Text));
     vkCmdBindDescriptorSets(commandBuffer_, VK_PIPELINE_BIND_POINT_GRAPHICS, textPipelineLayout_, 0, 1, &fontSet, 0, nullptr);
     const VkDeviceSize off = 0;
     vkCmdBindVertexBuffers(commandBuffer_, 0, 1, &glyphBuffer_[overlayGlyphs_], &off);
@@ -7846,7 +7864,7 @@ void VulkanRenderer::drawScreenTitlePill(int slot, float ax, float alpha, const 
         up.rect[1] = pillCy;
         up.rect[2] = pillHw;
         up.rect[3] = pillHh;
-        vkCmdBindPipeline(commandBuffer_, VK_PIPELINE_BIND_POINT_GRAPHICS, overlayPipe(uiPipelineLayer_));
+        vkCmdBindPipeline(commandBuffer_, VK_PIPELINE_BIND_POINT_GRAPHICS, overlayPipe(OverlayPipe::Ui));
         vkCmdPushConstants(commandBuffer_, uiPipelineLayout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
                            sizeof(UiPush), &up);
         vkCmdDraw(commandBuffer_, overlayBend_ > 0.0f ? 6 * kUiBendSegments : 6, 1, 0, 0);
@@ -7883,7 +7901,7 @@ void VulkanRenderer::drawScreenOverlay(int slot, float ax, const math::Mat4& ort
         up.rect[1] = cy;
         up.rect[2] = hw;
         up.rect[3] = hh;
-        vkCmdBindPipeline(commandBuffer_, VK_PIPELINE_BIND_POINT_GRAPHICS, overlayPipe(uiPipelineLayer_));
+        vkCmdBindPipeline(commandBuffer_, VK_PIPELINE_BIND_POINT_GRAPHICS, overlayPipe(OverlayPipe::Ui));
         vkCmdPushConstants(commandBuffer_, uiPipelineLayout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
                            sizeof(UiPush), &up);
         vkCmdDraw(commandBuffer_, overlayBend_ > 0.0f ? 6 * kUiBendSegments : 6, 1, 0, 0);
@@ -7896,7 +7914,7 @@ void VulkanRenderer::drawScreenOverlay(int slot, float ax, const math::Mat4& ort
     // reaches into the bars); an SD canvas (DVD) covers the frame as the video does. A picture that
     // would land in bars that are cut off is moved up into the picture.
     const SubPicture& sp = subPictures_[slot];
-    const bool subPicOn = sp.id != 0 && cardThumbs_[kSubPicThumbSlot + slot].ready && thumbPipelineLayer_ != VK_NULL_HANDLE;
+    const bool subPicOn = sp.id != 0 && cardThumbs_[kSubPicThumbSlot + slot].ready && overlayPipe(OverlayPipe::Thumb) != VK_NULL_HANDLE;
     if (subPicOn) {
         const float cw = static_cast<float>(sp.canvasW), ch = static_cast<float>(sp.canvasH);
         float w = 3.2f * static_cast<float>(sp.w) / cw;
@@ -7940,7 +7958,7 @@ void VulkanRenderer::drawScreenOverlay(int slot, float ax, const math::Mat4& ort
             h *= k;
         }
         yTop = std::clamp(yTop, -0.9f + margin + h, 0.9f - margin);
-        vkCmdBindPipeline(commandBuffer_, VK_PIPELINE_BIND_POINT_GRAPHICS, overlayPipe(thumbPipelineLayer_));
+        vkCmdBindPipeline(commandBuffer_, VK_PIPELINE_BIND_POINT_GRAPHICS, overlayPipe(OverlayPipe::Thumb));
         vkCmdBindDescriptorSets(commandBuffer_, VK_PIPELINE_BIND_POINT_GRAPHICS, textPipelineLayout_, 0, 1,
                                 &cardThumbs_[kSubPicThumbSlot + slot].set, 0, nullptr);
         TextPush tp{};
@@ -11710,7 +11728,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                     const float halfW = 1.6f * ws;
                     const ScreenHitInfo& hit = screenHit_[slot];  // (this frame's: the first eye set it)
                     const Vec3 toBar{hit.center[0] - headPos_[0], hit.center[1] - headPos_[1], hit.center[2] - headPos_[2]};
-                    const float hh = progressBarHalfH(hit.halfH, headPosValid_ ? length(toBar) : 0.0f);
+                    const float hh = progressBarHalfH(hit.halfH, headPosValid_ ? length(toBar) : 0.0f, barHalfH_[slot]);
                     const float cy = -0.9f - kProgressBarGap - hh;
                     const float track[4] = {1.0f, 1.0f, 1.0f, kProgressTrackA};
                     const float fill[4] = {themeAccentCol[0], themeAccentCol[1], themeAccentCol[2], kProgressFillA};

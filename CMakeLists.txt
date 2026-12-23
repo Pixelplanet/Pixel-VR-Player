@@ -137,6 +137,7 @@ add_library(pixelvr_core STATIC
     src/util/power_monitor.cpp
     src/xr/xr_result.cpp
     src/xr/xr_context.cpp
+    src/xr/layer_swapchains.cpp
     src/xr/render_model.cpp
     src/xr/vr_keyboard.cpp
     src/xr/vr_app_manifest.cpp

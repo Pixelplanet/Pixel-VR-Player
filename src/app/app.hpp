@@ -594,6 +594,7 @@ private:
 
     // Controller actions (buttons are assigned in SteamVR, see XrContext).
     void closeHub();                // hub, its menus, dialogs and the keyboard
+    void musicPanelFromHub();
     void cycleHubTab(int dir);      // Previous / Next: the rail's main tabs, wrapping
     void selectNextScreen(int dir); // Next / Previous Screen (multi-screen)
     void musicPrevious(int slot);   // previous track / restart track (< 3 s vs > 3 s)
@@ -614,6 +615,7 @@ private:
     // other music in the panel, the Music switch off) and is replaced like anything else.
     bool yieldMusicScreen(int slot);
     bool opensAsMusic(const std::string& path) const;  // a song or a playlist file
+    std::string hlsStream_;  // the last playlist file that was read and is an HLS video after all
     bool restoreBackgroundMusic();
     // Why restoreBackgroundMusic() would refuse now (empty: it would not), as musicMaximizeRefusedText.
     std::string musicMaximizeRefusal() const;
@@ -1082,10 +1084,11 @@ private:
         bool hls = false;  // an HLS stream after all: it opens on a screen
         std::string path;  // as the user opened it
         bool keepHub = false;  // started from the Music tab
+        int slot = -1;  // the music screen it replaces the queue of (-1: the side panel)
         bool panelLibrary = false;  // ... or from the side panel's Library, which stays on it
     };
     std::shared_ptr<PanelPlaylistOpen> panelPlaylistOpen_;
-    void readPlaylistForPanel(const std::string& path, const PlaylistStart& start, bool keepHub);
+    void readPlaylistForPanel(const std::string& path, const PlaylistStart& start, bool keepHub, int slot = -1);
     static bool readMusicPlaylist(const std::string& path, PlaylistOpen& playlist);  // (on a worker)
     // A playlist file's tracks (read on a worker by openMusicRouted) as the background queue.
     bool openPlaylistInPanel(const std::shared_ptr<PlaylistOpen>& playlist, bool keepHub = false);
@@ -1327,6 +1330,7 @@ private:
     // Plays `target` of screen `slot`'s Play Folder list (the bumpers, the filmstrip, a video's end): after a
     // short wait when the current video has only just opened; a 180 / 360 one moves the playlist to the
     // main screen, and with other screens open asks first (it plays alone).
+    std::string vrQuestionText(int from = -1) const;
     void playPlaylistItem(int slot, const std::string& target);
     bool otherScreensOpen(int slot) const;  // a screen other than `slot` is open or opening
     // What that tap does right now, for the button label ("" = nothing).
@@ -1675,6 +1679,7 @@ private:
     void updateLookAround(const XrInputState& raw, bool gated, std::chrono::steady_clock::time_point now,
                           XrInputState& in);
     look::Source lookSource(int i);
+    bool lookWebHeld_[VulkanRenderer::kMaxVideoSlots] = {};  // this page was told to hold its media
     static void quietForLook(XrInputState& in);
     // Slideshows and their clips stand still: the headset is off (pause-on-removal), or looking around.
     bool picturesHeld() const {

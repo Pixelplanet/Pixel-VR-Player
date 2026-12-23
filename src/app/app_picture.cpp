@@ -298,6 +298,7 @@ void App::pictureShowLoaded(int slot) {
     const DecodedPicture& p = *sc.pic;
     const auto uploadT0 = std::chrono::steady_clock::now();
     uploadPictureFrame(slot, p.frames[0].rgba.data(), p.width, p.height);
+    renderer_.noteSlide(slot);
     const double uploadMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - uploadT0).count();
     const double shownMs =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - sc.picShownAt).count();
@@ -850,6 +851,7 @@ void App::updatePictures(float dt) {
                     continue;
                 }
                 renderer_.releasePictureTexture(slot);
+                renderer_.noteSlide(slot);
                 sc.picClipReady = true;
                 sc.picLoaded = true;
                 sc.picFrameUp = -1;

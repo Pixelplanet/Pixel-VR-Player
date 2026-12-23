@@ -360,6 +360,7 @@ bool DmabufCopier::copy(const DrmVideoFrame& in, DrmVideoFrame& out) {
     if (!copied) return impl_->fail(imported ? "a copy failed" : "the decoder's picture could not be read");
     out = in;
     out.fd = block->fd;
+    out.ownMemory = true;
     out.keepAlive = std::shared_ptr<void>(block.release(), [spare = impl_->spare](void* p) {
         std::unique_ptr<Block> b(static_cast<Block*>(p));
         std::lock_guard<std::mutex> lock(spare->mutex);

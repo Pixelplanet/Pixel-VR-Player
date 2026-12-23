@@ -462,11 +462,6 @@ bool XrContext::createLayerSwapchain(int64_t colorFormat, uint32_t width, uint32
     return true;
 }
 
-void XrContext::destroyLayerSwapchain(ViewSwapchain& sc) {
-    if (sc.handle != XR_NULL_HANDLE) retiredSwapchains_.retire(sc.handle);  // (destroyed in renderFrame)
-    sc = ViewSwapchain{};
-}
-
 bool XrContext::acquireLayerImage(const ViewSwapchain& sc, uint32_t& imageIndex) {
     XrSwapchainImageAcquireInfo acquireInfo{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
     PIXELVR_XR_CHECK(instance_, xrAcquireSwapchainImage(sc.handle, &acquireInfo, &imageIndex));
@@ -1731,10 +1726,7 @@ bool XrContext::renderFrame(const RenderViewFn& renderView, const RenderLayersFn
         PIXELVR_LOG_ERROR("xrEndFrame failed: %s", xr_result_string(instance_, endRes, buf));
         return false;
     }
-    retiredSwapchains_.frameEnded([this](XrSwapchain sc) {
-        xrDestroySwapchain(sc);
-        layerSwapchains_.erase(std::remove(layerSwapchains_.begin(), layerSwapchains_.end(), sc), layerSwapchains_.end());
-    });
+    layerFrameEnded();
     return true;
 }
 

@@ -175,6 +175,7 @@ public:
     bool createLayerSwapchain(int64_t colorFormat, uint32_t width, uint32_t height,
                               ViewSwapchain& out);
     void destroyLayerSwapchain(ViewSwapchain& sc);
+    void layerFrameEnded();  // after every submitted frame: destroys those that are due
     // Acquire (and wait for) the next image of a layer swapchain; the renderer
     // draws into it and calls releaseLayerImage once the work is submitted.
     bool acquireLayerImage(const ViewSwapchain& sc, uint32_t& imageIndex);

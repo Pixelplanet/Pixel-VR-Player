@@ -23,6 +23,7 @@
 //       nav URL | tab URL | back | forward | reload | fullscreen | eval JS
 //       media toggle|play|pause|live|seek T|seekrel D | mute 0|1
 //       volume PERCENT | pausemedia LIVE(0|1) | keyboard | quit
+//       holdmedia LIVE(0|1) FIRST(0|1) | resumemedia
 //   - stdout, one event per line: ready | url URL | title TEXT | loading 0|1
 //     | media 0 | media 1 PAUSED POS DUR LIVE SEEKSTART SEEKEND
 //     | videoinfo W H FRAMES DROPPED "CODECS"
@@ -2294,6 +2295,21 @@ int runScreen(const ScreenOptions& opt) {
                                    ";for(const m of document.querySelectorAll('video,audio')){"
                                    "if(!L&&live(m))continue;m.pause()}})()";
             for (const Tab& t : tabs) evalIn(t.session, js);
+        } else if (cmd == "holdmedia") {
+            // Looking at the real room: pause everything in every tab and mark it (FIRST: older marks go).
+            const std::string js = std::string("(()=>{const L=") + (rest.rfind("1", 0) == 0 ? "1" : "0") +
+                                   ",F=" + (rest.size() > 2 && rest[2] == '1' ? "1" : "0") + ",live=" + kIsLiveJs +
+                                   ";for(const m of document.querySelectorAll('video,audio')){"
+                                   "if(F)delete m.__pvrP;if(m.paused||(!L&&live(m)))continue;m.__pvrP=1;m.pause()}})()";
+            for (const Tab& t : tabs) evalIn(t.session, js);
+            nextPoll = Clock::now() + std::chrono::milliseconds(120);
+        } else if (cmd == "resumemedia") {
+            // Back from it: what was marked goes on.
+            for (const Tab& t : tabs) {
+                evalIn(t.session, "(()=>{for(const m of document.querySelectorAll('video,audio')){"
+                                  "if(!m.__pvrP)continue;delete m.__pvrP;const p=m.play();if(p&&p.catch)p.catch(()=>{})}})()");
+            }
+            nextPoll = Clock::now() + std::chrono::milliseconds(120);
         } else if (cmd == "plexnative") {
             plex.enabled = rest == "1";
         } else if (cmd == "plexreturn" || cmd == "plexrelease") {

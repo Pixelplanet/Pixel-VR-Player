@@ -609,6 +609,7 @@ bool App::playLibraryPlaylist(uint64_t id, int clicked, LibraryStart how) {
         for (ScreenState& s : screens_) s.videoPlaylist = false;
         if (libraryInPanel_ && multiScreenEnabled() && openScreenCount() > 0) openMusicTab();
         lastLoadFailed_ = false;
+        hlsStream_ = stream;  // (music on a screen makes room for it, as for any video)
         playOnScreenFromBrowser(stream);
         return !lastLoadFailed_;
     }

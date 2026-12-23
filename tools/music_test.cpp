@@ -2124,6 +2124,49 @@ struct MusicAppTest {
             closeAll();
             app.screens_[1].volume = 1.0f;
         }
+        // A 180 video in a Play Folder playlist, stepped to beside the music: the same words as from Files.
+        {
+            App::ScreenState* m = musicOn(1);
+            app.loadMedia(video, 0);
+            const bool both = settle(0) && m != nullptr && app.isMusicScreen(1);
+            app.screens_[0].folderVideos = {video, vrVideo};
+            app.screens_[0].videoPlaylist = true;
+            app.screens_[0].openedAt = Clock::now() - std::chrono::seconds(10);
+            app.playPlaylistItem(0, vrVideo);
+            check(both && app.actionMenu_.page == menupage::VrQuestion &&
+                      app.actionMenu_.subtitle == "180° and 360° videos play on their own, so the music moves to the side panel.",
+                  "a Play Folder video that asks for the VR question says that the music moves");
+            app.clearPendingPlayFolder();
+            closeAll();
+        }
+        // An .m3u8 that is a video after all (HLS) makes the music move; one with songs replaces the queue on its screen.
+        app.settings_.benchSetMultiScreen(false);
+        {
+            const std::string hls = home + "/stream.m3u8", songs = home + "/songs.m3u8";
+            std::ofstream(songs) << "#EXTM3U\n" << first << "\n";
+            const bool made = runCmd("ffmpeg -v error -y -f lavfi -i testsrc=size=64x36:rate=10:duration=6 -f lavfi -i sine=duration=6 "
+                                     "-c:v mpeg4 -c:a mp2 -f hls -hls_time 2 -hls_list_size 0 '" + hls + "'");
+            const auto read = [&] { return pump([&] { app.pollPanelPlaylistOpen(); }, [&] { return !app.panelPlaylistOpen_; }); };
+            App::ScreenState* m = musicOn(0);
+            const bool taken = app.openMusicRouted(songs) && read() && settle(0);
+            check(taken && app.isMusicScreen(0) && app.backgroundRestoreSlot_ < 0 && app.screens_[0].path == first,
+                  "a .m3u8 with songs replaces the queue of the music's screen");
+            closeAll();
+            m = musicOn(0);
+            const bool streams = made && app.openMusicRouted(hls) && read();
+            check(streams && movedOn(m) && settle(0) && !app.isMusicScreen(0) && app.screens_[0].path == hls && movedOn(m),
+                  "an HLS .m3u8 takes the music's screen like any video: the music plays on in the side panel");
+            // The hub's Music button, from the Settings page.
+            app.musicPanelOpen_ = false;
+            app.settings_.open();
+            app.updateMusicPanel();
+            const bool hidden = !app.renderer_.musicPanel_.visible;
+            app.musicPanelFromHub();
+            check(hidden && !app.settings_.isOpen() && app.musicPanelOpen_ && app.renderer_.musicPanel_.visible,
+                  "the hub's Music button closes Settings too and shows the side panel");
+            closeAll();
+        }
+        app.settings_.benchSetMultiScreen(true);
         // A 180 / 360 video plays alone: the music moves from any screen, the question says so.
         for (int slot = 0; slot < 2; ++slot) {
             const std::string tag = " (music on screen " + std::to_string(slot + 1) + ")";
@@ -2261,6 +2304,23 @@ struct MusicAppTest {
             app.closeMedia(0);
             app.stopBackgroundMusic();
         }
+        // The vault locks over the only video: nothing to go back to, and no word that there was something.
+        app.closeHub();
+        silent();
+        app.loadMedia(video, 0);
+        ok = settle(0);
+        frame(true);
+        ok = ok && app.look_.active() && !app.renderer_.lookHint_.empty();
+        app.closeMedia(0);
+        app.performVaultLock();
+        const bool quiet = app.renderer_.lookHint_.empty();
+        frame(false);
+        XrInputState any;
+        any.select = true;
+        XrInputState rest = any;
+        app.updateLookAround(any, false, Clock::now(), rest);
+        check(ok && quiet && !app.look_.active() && app.renderer_.lookHint_.empty(),
+              "the last screen closes with the vault: the room ends, no button says \"Back to the video\"");
         // Over a frame step (a paused video): the taps that still wait are dropped, the one step that runs ends behind
         // the room, and the video stands there, still paused, ready for the next step or Play.
         for (const bool leaveWithPlay : {false, true}) {

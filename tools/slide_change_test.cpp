@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -132,6 +133,12 @@ void destroyChain(XrSwapchain h) {
 }
 }  // namespace
 
+// (XrContext lets go of the replaced ones itself, src/xr/layer_swapchains.cpp: only the runtime is a stand-in.)
+extern "C" XRAPI_ATTR XrResult XRAPI_CALL xrDestroySwapchain(XrSwapchain h) {
+    destroyChain(h);
+    return XR_SUCCESS;
+}
+
 // Every allocation of the program (the renderer's too: this definition comes before the loader's) starts as
 // 00 ff 00 ff ...: a green opaque pixel in RGBA, nothing sensible in a luma or chroma plane.
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkAllocateMemory(VkDevice dev, const VkMemoryAllocateInfo* info,
@@ -171,10 +178,6 @@ bool XrContext::createVulkanDevice(VkPhysicalDevice phys, const VkDeviceCreateIn
 bool XrContext::createLayerSwapchain(int64_t format, uint32_t w, uint32_t h, ViewSwapchain& out) {
     destroyLayerSwapchain(out);
     return makeChain(format, w, h, 3, out);
-}
-void XrContext::destroyLayerSwapchain(ViewSwapchain& sc) {
-    if (sc.handle != XR_NULL_HANDLE) retiredSwapchains_.retire(sc.handle);  // (as the real one)
-    sc = ViewSwapchain{};
 }
 bool XrContext::acquireLayerImage(const ViewSwapchain& sc, uint32_t& index) {
     Chain* c = chainOf(sc.handle);
@@ -283,6 +286,7 @@ struct Rig {
     VulkanRenderer r;
     std::vector<ViewSwapchain> eyes;
     std::vector<CompositionLayer> layers;
+    float headX = 0.0f, headZ = 0.0f;
 
     bool init() {
         r.prebuildFonts();
@@ -311,7 +315,7 @@ struct Rig {
         XrView v[2];
         for (XrView& e : v) {
             e = XrView{XR_TYPE_VIEW};
-            e.pose = {{0, 0, 0, 1}, {0, 0, 0}};
+            e.pose = {{0, 0, 0, 1}, {headX, 0, headZ}};
             e.fov = {-0.96f, 0.96f, 0.96f, -0.96f};
         }
         for (int s = 0; s < 2; ++s) {
@@ -326,7 +330,7 @@ struct Rig {
         for (const CompositionLayer& cl : layers) {
             if (Chain* c = chainOf(cl.swapchain)) c->submitted = g_frame;
         }
-        xr.retiredSwapchains_.frameEnded(destroyChain);
+        xr.layerFrameEnded();
     }
 };
 
@@ -585,6 +589,49 @@ int main(int argc, char** argv) {
         check(s.bad == 0, std::string(deep ? "in 3D" : "flat") + (room ? ", with the real room on and off: " : ": ") + std::to_string(order.size() * rounds) +
                               " slide changes, " + std::to_string(s.frames) + " frames, " + std::to_string(s.planes) +
                               " decoded frames: nothing green, nothing of neither slide (" + std::to_string(s.bad) + " bad)");
+    }
+    // The slideshow's bar on a small screen, where its thickness follows the distance: the head sways a little, the bar's
+    // image stays; a step back makes it thicker once or twice, not in every frame.
+    {
+        for (int k = 0; k < 2; ++k) {
+            place.active = k == 1;
+            place.scale = 0.5f;
+            place.center[2] = -4.0f;
+            r.setScreenPlacement(k, place);
+            r.setPictureSlot(k, k == 1);
+        }
+        r.setPictureDepthConfig(1, false, Depth3DParams{});
+        r.setVideoDepthConfig(1, false, Depth3DParams{});
+        std::vector<uint8_t> px(1600 * 900 * 4, 200);
+        r.updateWebFrame(1, px.data(), 1600, 900);
+        r.setScreenProgress(1, 0.4f);
+        const auto drawn = [&] {  // how often the bar's own image (8 rows of it used) was drawn
+            int n = -1;
+            for (const CompositionLayer& cl : rig.layers) {
+                const Chain* c = chainOf(cl.swapchain);
+                if (c != nullptr && c->w == 4096 && c->h == 16) n = c->releases;
+            }
+            return n;
+        };
+        for (int i = 0; i < 4; ++i) rig.frame();
+        const int before = drawn();
+        for (int i = 0; i < 60; ++i) {
+            rig.headX = 0.01f * std::sin(static_cast<float>(i) * 0.4f);
+            rig.headZ = 0.02f * std::sin(static_cast<float>(i) * 0.3f);
+            rig.frame();
+        }
+        const int swayed = drawn();
+        for (int i = 0; i < 60; ++i) {
+            rig.headZ = 0.02f * static_cast<float>(i);
+            rig.frame();
+        }
+        const int walked = drawn();
+        check(before >= 1 && swayed == before && walked > swayed && walked <= swayed + 5,
+              "the slideshow's bar is not drawn again while the head sways (" + std::to_string(swayed - before) + "), and " +
+                  std::to_string(walked - swayed) + " times over a step back");
+        rig.headX = rig.headZ = 0.0f;
+        r.setScreenProgress(1, -1.0f);
+        r.releasePictureTexture(1);
     }
     for (int i = 0; i < RetiredSwapchains<XrSwapchain>::kKeepFrames; ++i) rig.frame();
     check(g_destroyed > 40 && rig.xr.retiredSwapchains_.size() == 0,

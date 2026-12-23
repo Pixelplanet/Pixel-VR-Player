@@ -609,6 +609,9 @@ public:
     // (a .webm slide): the video is drawn once no web texture covers it. The flags stay; the next still
     // makes the texture again.
     void releasePictureTexture(int slot);
+    // The slideshow shows its next slide from now on: a log line says whether its layer was replaced for it. (For a
+    // report of a flash between two slides.)
+    void noteSlide(int slot);
     bool pictureSlot(int slot) const { return slot >= 0 && slot < kMaxVideoSlots && pictureSlots_[slot]; }
     // width / height of the picture on that slot (16:9 until one has been uploaded).
     float pictureAspect(int slot) const {
@@ -1781,6 +1784,9 @@ private:
         long long drawnKey = -1;
     };
     BarLayer barLayers_[kMaxVideoSlots];
+    float barHalfH_[kMaxVideoSlots] = {};  // the bars' half height now (progressBarHalfH)
+    bool slideNoted_[kMaxVideoSlots] = {};                    // noteSlide(), and the layer from before it
+    XrSwapchain slideLayerBefore_[kMaxVideoSlots] = {};
     ViewSwapchain cursorSwapchain_;                // pointer cursor over layer screens
     ViewTargets cursorTargets_;
     // The laser beam as a thin billboard layer: the compositor depth-sorts
@@ -2205,7 +2211,8 @@ private:
     // there bent like the screen.
     int overlayGlyphs_ = 3;
     float overlayBend_ = 0.0f;
-    VkPipeline overlayPipe(VkPipeline p) const;
+    enum class OverlayPipe { Ui, Text, Thumb };
+    VkPipeline overlayPipe(OverlayPipe p) const;
     int musicHoverId_ = kMusicNone;
     std::string hudFormat_ = "2D Flat";
     std::string hudAudio_ = "Audio";

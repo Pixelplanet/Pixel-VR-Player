@@ -542,6 +542,9 @@ void BrowserHost::send(const std::string& line) {
 }
 
 void BrowserHost::pauseMedia(bool includeLive) { send(includeLive ? "pausemedia 1" : "pausemedia 0"); }
+void BrowserHost::holdMedia(bool includeLive, bool first) {
+    send(std::string("holdmedia ") + (includeLive ? "1" : "0") + (first ? " 1" : " 0"));
+}
 void BrowserHost::toggleFullscreen() { send("fullscreen"); }
 
 void BrowserHost::mediaSeek(double t) {

@@ -68,6 +68,10 @@ public:
     // `includeLive`. Safe to call from another thread (the headset-removal
     // watchdog).
     void pauseMedia(bool includeLive);
+    // The same, and the page notes what was playing (`first`: forgets what it had noted before); resumeMedia()
+    // lets exactly that go on.
+    void holdMedia(bool includeLive, bool first);
+    void resumeMedia() { send("resumemedia"); }
 
     // The page's main video (media bridge for the dock).
     struct Media {
@@ -93,7 +97,6 @@ public:
     const ChapterList& chapters() const { return chapters_; }
     unsigned chaptersVersion() const { return chaptersVersion_; }
     void mediaToggle() { send("media toggle"); }
-    void mediaPlay() { send("media play"); }
     void mediaGoLive() { send("media live"); }
     void mediaSeek(double t);
     void mediaSeekRelative(double d);

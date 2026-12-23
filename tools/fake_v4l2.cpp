@@ -15,7 +15,7 @@
 //   once    as silent, but only until the next *different* IDR (the first one sent again stays ignored)
 //   mute    finishes every packet and never gives a picture
 //   nodrain a drain (V4L2_DEC_CMD_STOP) never ends
-//   stall   only slow: the packet <packets> after each IDR takes 350 ms. The input queue is full meanwhile, and
+//   stall   only slow: the packet <packets> after each IDR takes 350 ms (FAKE_V4L2_STALL_MS). The input queue is full meanwhile, and
 //           with the bounded wait (third_party/ffmpeg/wait-8.0.patch) avcodec_send_packet says EAGAIN
 // FAKE_UDMABUF=1: /dev/udmabuf too, where the kernel has none: a "dma-buf" is then the memfd it was asked for, which
 // can be mapped and is all mesa's software Vulkan (lavapipe) needs to export and import memory.
@@ -122,6 +122,11 @@ FaultSpec faultFor(int session) {
         return s;
     }
     return {};
+}
+int stallMs() {
+    static const char* env = std::getenv("FAKE_V4L2_STALL_MS");
+    static const int ms = env != nullptr ? std::max(1, std::atoi(env)) : 350;
+    return ms;
 }
 bool logging() {
     static const bool on = std::getenv("FAKE_V4L2_LOG") != nullptr;
@@ -565,7 +570,7 @@ private:
                 std::vector<AVFrame*> got;
                 if (!drop) {
                     lk.unlock();
-                    if (stall) std::this_thread::sleep_for(std::chrono::milliseconds(350));
+                    if (stall) std::this_thread::sleep_for(std::chrono::milliseconds(stallMs()));
                     decode(&bytes, pts, got);
                     lk.lock();
                     if (stop_ || !in_.streaming || in_.pending.empty()) {

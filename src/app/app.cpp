@@ -605,6 +605,9 @@ void App::pauseMediaForAbsence() {
     playbackPausedForAbsence_.store(true, std::memory_order_release);
 }
 
+// Which file a source of the real-room button plays (look::Source::key).
+[[maybe_unused]] static std::uint64_t lookKey(const std::string& path) { return std::hash<std::string>{}(path); }
+
 look::Source App::lookSource(int i) {
     look::Source s;
 #ifdef PIXELVR_HAVE_MEDIA
@@ -616,13 +619,14 @@ look::Source App::lookSource(int i) {
         const BrowserHost::Media& m = webHosts_[i].media();
         s.present = m.present && (!m.live || settings_.pauseLivestreams());
         s.playing = s.present && !m.paused;
+        s.plays = m.present && !m.paused;
         s.late = true;
         s.key = 1;
         return s;
     }
     s.present = true;
     s.playing = !sc.engine.paused() && !sc.engine.eof();
-    s.key = std::hash<std::string>{}(sc.path);
+    s.key = lookKey(sc.path);
 #else
     (void)i;
 #endif
@@ -664,14 +668,20 @@ void App::updateLookAround(const XrInputState& raw, bool gated, std::chrono::ste
     const look::Output out = look_.update(li);
 
 #ifdef PIXELVR_HAVE_MEDIA
-    for (int i = 0; i < look::kSources; ++i) {
-        if (!out.pause[i] && !out.resume[i]) continue;
-        ScreenState& sc = screens_[i];
-        if (sc.web) {
-            if (out.resume[i]) webHosts_[i].mediaPlay();
-            else webHosts_[i].pauseMedia(settings_.pauseLivestreams());
-            continue;
+    // Web pages: every one that is open, whatever it says about its main video (sound without a video, another
+    // tab). The page notes what was playing, and exactly that goes on.
+    for (int i = 0; i < VulkanRenderer::kMaxVideoSlots; ++i) {
+        const bool web = screens_[i].open && screens_[i].web;
+        if (web && look_.holding() && (out.entered || out.pause[i])) {
+            webHosts_[i].holdMedia(settings_.pauseLivestreams(), !lookWebHeld_[i]);
+            lookWebHeld_[i] = true;
+        } else if (out.ended && std::exchange(lookWebHeld_[i], false) && web && !li.away) {
+            webHosts_[i].resumeMedia();
         }
+    }
+    for (int i = 0; i < look::kSources; ++i) {
+        ScreenState& sc = screens_[i];
+        if ((!out.pause[i] && !out.resume[i]) || sc.web) continue;
         std::lock_guard<std::mutex> lock(screenPlaybackMutex_);
         if (out.resume[i]) {  // (also when the headset was off meanwhile: this is the user's own Play)
             sc.musicPausedForHeadset = false;
@@ -695,6 +705,7 @@ void App::updateLookAround(const XrInputState& raw, bool gated, std::chrono::ste
         renderer_.showLookHint({});  // (the last one's place is not this one's)
         quietForLook(in);
     }
+    if (out.ended && !li.anything) renderer_.showLookHint({});  // (nothing to go back to)
     if (out.ended && li.play && !out.eatPlay) in.togglePlay = true;
     // How to get back: at the start, and for any button that does nothing here. (Not while the combo gate is
     // shut: nothing may answer to a combo.)
@@ -3238,6 +3249,7 @@ void App::onGaplessAdvance(int slot, const MediaEngine::TrackChange& tc) {
     }
     q.setCurrent(index);
     sc.path = tc.path;
+    look_.renamed(slot, lookKey(tc.path));
     sc.fingerprint = tc.fingerprint;
     if (slot != kBackgroundMusicSlot) pluginNamePath_[slot].clear();  // (re-read the reported name)
     applyMusicTrackInfo(slot, tc.path, index);
@@ -3476,7 +3488,7 @@ bool App::minimizeMusic(int slot) {
 bool App::opensAsMusic(const std::string& path) const {
     if (path == kWebPath) return false;
     const std::string name = formatName(path);
-    return isAudioFile(name) || (isPlaylistFile(name) && !isHttpUrl(path));
+    return isAudioFile(name) || (isPlaylistFile(name) && !isHttpUrl(path) && path != hlsStream_);
 }
 
 bool App::yieldMusicScreen(int slot) {
@@ -4294,7 +4306,14 @@ bool App::openMusicRouted(const std::string& path) {
     switch (route.kind) {
         case MusicOpenRoute::Kind::Normal: return false;
         case MusicOpenRoute::Kind::Screen:
-            // Music while a music screen plays: that screen's queue is replaced, it stays on the screen.
+            // Music while a music screen plays: that screen's queue is replaced, it stays on the screen. (A .m3u8
+            // may be an HLS video, for which the music makes room instead: read first.)
+            if (hasExtension(name, {".m3u8"})) {
+                lastLoadFailed_ = false;
+                showNotice("Opening the playlist...", false, false, 4.0);
+                readPlaylistForPanel(path, {}, false, route.slot);
+                return true;
+            }
             loadMedia(path, route.slot);
 #ifdef PIXELVR_HAVE_FREETYPE
             if (!lastLoadFailed_) browser_.setOpen(false);
@@ -4322,9 +4341,10 @@ bool App::openMusicRouted(const std::string& path) {
 #endif
 }
 
-// Reads a playlist file on a worker (it may be on a share); pollPanelPlaylistOpen starts it. The hub stays
+// Reads a playlist file on a worker (it may be on a share); pollPanelPlaylistOpen starts it, in the side panel or
+// on the music screen `slot`. The hub stays
 // until then (an HLS stream after all opens on a screen the usual way).
-void App::readPlaylistForPanel(const std::string& path, const PlaylistStart& start, bool keepHub) {
+void App::readPlaylistForPanel(const std::string& path, const PlaylistStart& start, bool keepHub, int slot) {
 #ifdef PIXELVR_HAVE_MEDIA
     if (panelPlaylistOpen_) panelPlaylistOpen_->playlist->cancelled.store(true, std::memory_order_release);
     auto job = std::make_shared<PanelPlaylistOpen>();
@@ -4333,6 +4353,7 @@ void App::readPlaylistForPanel(const std::string& path, const PlaylistStart& sta
     job->playlist->start = start;
     job->path = path;
     job->keepHub = keepHub;
+    job->slot = slot;
     job->panelLibrary = libraryInPanel_;
     panelPlaylistOpen_ = job;
     std::thread([job] {
@@ -4343,6 +4364,7 @@ void App::readPlaylistForPanel(const std::string& path, const PlaylistStart& sta
     (void)path;
     (void)start;
     (void)keepHub;
+    (void)slot;
 #endif
 }
 
@@ -4356,6 +4378,16 @@ void App::pollPanelPlaylistOpen() {
     // would close it under their hands. The playlist is dropped with a word instead.
     if (textEntry_.active || smbModal_.active) {
         showNotice("The playlist was not opened (a form is open)", true);
+        return;
+    }
+    if (job->hls) hlsStream_ = job->path;
+    else if (hlsStream_ == job->path) hlsStream_.clear();
+    if (!job->hls && isMusicScreen(job->slot)) {  // the music screen it was opened for
+        lastLoadFailed_ = false;
+        loadMedia(job->path, job->slot);
+#ifdef PIXELVR_HAVE_FREETYPE
+        if (!lastLoadFailed_) browser_.setOpen(false);
+#endif
         return;
     }
     if (job->hls || !settings_.musicOn()) {  // a stream, or Music was turned off meanwhile: a screen plays it
@@ -4468,6 +4500,23 @@ bool App::otherScreensOpen(int slot) const {
     return false;
 }
 
+// What becomes of the other screens when a 180 / 360 video plays. `from`: the screen that asks for it itself (-1: none).
+std::string App::vrQuestionText(int from) const {
+    bool moves = false;  // music on a screen plays on in the side panel
+    int others = 0;
+    for (int i = 0; i < VulkanRenderer::kMaxVideoSlots; ++i) {
+        if (i == from || !slotActive(i)) continue;
+        moves = moves || canMinimizeMusic(i);
+        ++others;
+    }
+    if (!moves) {
+        return others > 1 || from >= 0 ? "180° and 360° videos play on their own, so the other screens close."
+                                       : "180° and 360° videos play on their own, so this replaces what is playing.";
+    }
+    return others > 1 ? "180° and 360° videos play on their own: the music moves to the side panel, the other screens close."
+                      : "180° and 360° videos play on their own, so the music moves to the side panel.";
+}
+
 void App::playPlaylistItem(int slot, const std::string& target) {
 #ifdef PIXELVR_HAVE_MEDIA
     ScreenState& sc = screens_[slot];
@@ -4502,7 +4551,7 @@ void App::playPlaylistItem(int slot, const std::string& target) {
         actionMenu_.visible = true;
         actionMenu_.page = menupage::VrQuestion;
         actionMenu_.title = "Play the VR video?";
-        actionMenu_.subtitle = "180° and 360° videos play on their own, so the other screens close.";
+        actionMenu_.subtitle = vrQuestionText(slot);
         actionMenu_.options = {"Play", "Cancel"};
         actionMenu_.selectedOption = 0;
         menuStack_.clear();
@@ -5708,6 +5757,7 @@ bool App::updatePlexPlayback(int slot) {
 
 void App::performVaultLock() {
     VaultManager::instance().lock();
+    renderer_.showLookHint({});  // ("Back to the video": it may be closed below)
     pictureForgetPrivate();  // no turned vault picture is remembered
     renderer_.setVaultUnlocked(false);
     clearPendingPlayFolder();  // (a "Play Folder" waiting for a screen is over too)
@@ -5894,6 +5944,16 @@ void App::dismissHud(const XrInputState& in, std::chrono::steady_clock::time_poi
         }
     }
     PIXELVR_LOG_INFO("Player HUD dismissed");
+}
+
+// The hub's Music button: the hub steps aside, whatever page it is on, and the side panel pops out next to
+// the dock (B); its Maximize puts the music on a screen.
+void App::musicPanelFromHub() {
+    closeHub();
+    musicPanelOpen_ = true;
+    hudDismissed_ = false;
+    lastControllerActivity_ = std::chrono::steady_clock::now();
+    updateMusicPanel();
 }
 
 void App::closeHub() {
@@ -7900,14 +7960,7 @@ void App::playOnScreenFromBrowser(const std::string& path) {
         actionMenu_.visible = true;
         actionMenu_.page = menupage::VrQuestion;
         actionMenu_.title = "Play the VR video?";
-        bool moves = false;  // music on a screen plays on in the side panel
-        for (int i = 0; i < VulkanRenderer::kMaxVideoSlots; ++i) moves = moves || canMinimizeMusic(i);
-        const bool several = openScreenCount() > 1;
-        actionMenu_.subtitle = !moves ? (several ? "180° and 360° videos play on their own, so the other screens close."
-                                                 : "180° and 360° videos play on their own, so this replaces what is playing.")
-                               : several ? "180° and 360° videos play on their own: the music moves to the side panel, the "
-                                           "other screens close."
-                                         : "180° and 360° videos play on their own, so the music moves to the side panel.";
+        actionMenu_.subtitle = vrQuestionText();
         actionMenu_.options = {"Play", "Cancel"};
         actionMenu_.selectedOption = 0;
         return;
@@ -13793,16 +13846,7 @@ int App::run() {
                     applyMusicUiEvent(MusicUiEvent::ArrowTab);
                     updateMusicPanel();
                 } else if (miniButton == VulkanRenderer::kMiniPlayerRestore) {
-                    // From the hub's mini-player (stage S3): the hub steps aside and the side panel pops
-                    // out next to the dock (B); its Maximize puts the music on a screen.
-                    musicPanelOpen_ = true;
-                    hudDismissed_ = false;
-                    lastControllerActivity_ = std::chrono::steady_clock::now();
-                    downloadsWindow_ = false;
-#ifdef PIXELVR_HAVE_FREETYPE
-                    if (browser_.isOpen()) browser_.setOpen(false);
-#endif
-                    updateMusicPanel();
+                    musicPanelFromHub();
                 } else if (miniButton == VulkanRenderer::kMiniPlayerClose) {
                     stopBackgroundMusic();
                 } else if (miniButton == VulkanRenderer::kMiniPlayerPlayPause) {

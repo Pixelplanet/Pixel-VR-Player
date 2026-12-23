@@ -17,6 +17,7 @@ constexpr int kSources = 4;
 struct Source {
     bool present = false;  // open and ready (not still opening)
     bool playing = false;
+    bool plays = false;     // it plays, but is not ours to pause (a livestream that is left alone)
     std::uint64_t key = 0;  // which file it is: another one in the same place is not ours to start
     bool late = false;      // a web page: what it says about itself lags behind what it was told
 };
@@ -27,7 +28,7 @@ struct Input {
     bool wanted = false;     // the Passthrough Button setting
     bool offered = false;    // the headset can show the room
     bool pause = true;       // Pause in Passthrough
-    bool anything = false;   // there is something to look past
+    bool anything = false;   // there is something to look past; when that is gone (the vault locked), so is this
     bool menu = false;       // the hub, Settings, a dialog or the keyboard is up
     bool away = false;       // nobody wears the headset
     bool selectedPlays = false;  // the slideshow Play would act on is running (a picture screen)
@@ -64,6 +65,11 @@ public:
         held_[from] = false;
     }
 
+    // The same music went on to its next track by itself (gapless): still ours to start.
+    void renamed(int i, std::uint64_t key) {
+        if (held(i)) key_[i] = key;
+    }
+
     Output update(const Input& in) {
         Output out;
         if (!active_) {
@@ -80,12 +86,12 @@ public:
         }
         if (pausing_) hold(in, out);
         const bool play = in.play && !in.menu;
-        if (!in.press && !play && !in.menu && in.wanted && in.offered) return out;
+        if (!in.press && !play && !in.menu && in.wanted && in.offered && in.anything) return out;
         // Over. (Whatever ends it, what was paused for it goes on: nobody would know why it stands still.
         // Only an empty headset gets nothing started.)
         if (play) {
             const int s = in.selected;
-            out.eatPlay = s >= 0 && s < kSources ? held_[s] || in.src[s].playing : in.selectedPlays;
+            out.eatPlay = s >= 0 && s < kSources ? held_[s] || in.src[s].playing || in.src[s].plays : in.selectedPlays;
         }
         active_ = false;
         out.ended = true;

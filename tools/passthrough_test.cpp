@@ -421,6 +421,14 @@ void lookStateChecks() {
         s.in.selectedPlays = false;
         s.frame(true);
         check(runs && !s.frame(false, true).eatPlay, "... the same for a slideshow that ran, or did not");
+        Player w;  // (a page's livestream that Pause Livestreams Too leaves alone)
+        w.in.src[0].plays = true;
+        w.frame(true);
+        const lk::Output live = w.frame(false, true);
+        w.in.src[0].plays = false;
+        w.frame(true);
+        check(live.ended && live.eatPlay && w.pauses == 0 && !w.frame(false, true).eatPlay,
+              "a livestream that went on all the time: Play leads back and leaves it running");
     }
     {
         Player p;
@@ -481,6 +489,28 @@ void lookStateChecks() {
         const bool still = p.look.active();
         p.frame(true);
         check(still && p.playing() == "=>..", "what was closed meanwhile (the vault locks) is forgotten; the rest goes on");
+    }
+    {
+        Player p;  // the only video is closed while the room shows (the vault locks)
+        p.open(0, true);
+        p.frame(true);
+        p.in.src[0].present = false;
+        p.in.anything = false;
+        const bool over = p.frame().ended && !p.look.active();
+        p.in.anything = true;
+        p.run(3);
+        check(over && !p.look.active() && p.resumes == 0, "nothing left to go back to: over by itself");
+    }
+    {
+        Player p;  // a gapless change in the very frame of the press: the paused engine is one track on
+        p.open(0, true);
+        p.open(1, false);
+        p.frame(true);
+        p.in.src[0].key = 91, p.look.renamed(0, 91);
+        p.in.src[1].key = 92, p.look.renamed(1, 92);
+        p.run(3);
+        p.frame(true);
+        check(p.playing() == ">=..", "music that went on to its next track in the frame of the press goes on too; paused music does not");
     }
     {
         Player p;  // music on a screen, and a file that finishes opening takes that screen

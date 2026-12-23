@@ -101,6 +101,7 @@ struct DrmVideoFrame {
     double pts = 0.0;
     uint64_t serial = 0;
     int64_t ptsTicks = std::numeric_limits<int64_t>::min();
+    bool ownMemory = false;    // our copy (DmabufCopier), not one of the decoder's capture buffers
     // Holds a reference to the decoder's AVFrame so the V4L2 capture buffer is
     // not re-queued (overwritten) while the GPU still samples this dma-buf.
     std::shared_ptr<void> keepAlive;
