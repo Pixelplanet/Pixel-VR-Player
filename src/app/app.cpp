@@ -873,10 +873,13 @@ void App::loadMedia(const std::string& path, int slot, bool fromQueue) {
         // would silently fall back to software decoding. Close them first.
         if (immersive) {
             for (int i = 1; i < VulkanRenderer::kMaxVideoSlots; ++i) {
-                if (slotActive(i)) closeMedia(i);
+                if (!yieldMusicScreen(i) && slotActive(i)) closeMedia(i);
             }
         }
     }
+    // Music on this screen plays on in the side panel (other music replaces it, and a queue's own next
+    // file is its business).
+    if (!fromQueue && !opensAsMusic(path) && path != screens_[slot].path) yieldMusicScreen(slot);
     screens_[slot].stepPath.clear();  // (a playlist step that waited is replaced by this file)
     if (screens_[slot].web) clearSlotKeepLayout(slot);  // a file replaces a browser screen
     ScreenState& sc = screens_[slot];
@@ -1668,7 +1671,7 @@ void App::finishLoadMedia(int slot, const std::string& playlistError) {
             // first, see playFromBrowser; this catches a format found only
             // now, from the picture size).
             for (int i = 1; i < VulkanRenderer::kMaxVideoSlots; ++i) {
-                if (slotActive(i)) closeMedia(i);
+                if (!yieldMusicScreen(i) && slotActive(i)) closeMedia(i);
             }
         }
     } else {
@@ -3320,10 +3323,12 @@ void App::updateMusicDock() {
     renderer_.setMusicDock(dock);
 }
 
-bool App::minimizeMusic() {
+bool App::minimizeMusic(int slot) {
 #ifdef PIXELVR_HAVE_MEDIA
-    const int oldSlot = selectedScreen_;
+    const int oldSlot = slot >= 0 ? slot : selectedScreen_;
     if (!canMinimizeMusic(oldSlot)) return false;
+    // (Muted only because another screen is selected: the side panel is not one of the screens.)
+    if (settings_.audioFollow() && oldSlot != selectedScreen_) screens_[oldSlot].muted = false;
     // C -> B: the side panel pops out (D1) on the tab the screen showed (R5: one tab for both), with the
     // saved pin.
     musicPanelTab_ = std::clamp(screens_[oldSlot].musicTab, 0, 2);
@@ -3343,11 +3348,13 @@ bool App::minimizeMusic() {
     // The dock follows the selected screen: select one that still plays, so the dock shows its controls
     // with the Now Playing strip at its bottom. With no screen left the dock plays the background music
     // itself (musicOnlyDock: Repeat, |< || >|, Shuffle, the volume, "Maximize"); the hub stays closed.
-    int next = -1;
-    for (int i = 0; i < VulkanRenderer::kMaxVideoSlots && next < 0; ++i) {
-        if (slotActive(i)) next = i;
+    if (slot < 0) {  // (else what takes the screen is selected by its load)
+        int next = -1;
+        for (int i = 0; i < VulkanRenderer::kMaxVideoSlots && next < 0; ++i) {
+            if (slotActive(i)) next = i;
+        }
+        selectScreen(next >= 0 ? next : 0);
     }
-    selectScreen(next >= 0 ? next : 0);
     // (The side panel popped out above: owner 2026-12-20, popped out by default.)
     backgroundQueueCheckedGen_ = screens_[kBackgroundMusicSlot].queue.editRevision();
     musicPanelSeeking_ = false;
@@ -3356,8 +3363,26 @@ bool App::minimizeMusic() {
     updateMusicDock();
     return true;
 #else
+    (void)slot;
     return false;
 #endif
+}
+
+bool App::opensAsMusic(const std::string& path) const {
+    if (path == kWebPath) return false;
+    const std::string name = formatName(path);
+    return isAudioFile(name) || (isPlaylistFile(name) && !isHttpUrl(path));
+}
+
+bool App::yieldMusicScreen(int slot) {
+    if (!isMusicScreen(slot)) return false;
+    const float volume = screens_[slot].volume;
+    if (!minimizeMusic(slot)) return false;
+    screens_[slot].volume = volume;  // (the screen's own volume stays for what opens on it)
+    PIXELVR_LOG_INFO("Music on screen %d moved to the side panel: something else opens there", slot + 1);
+    // (Over the dock: the hub, where notices show, closes with the open.)
+    renderer_.setDockHint("Music moved to the side panel", 5.0f);
+    return true;
 }
 
 bool App::restoreBackgroundMusic() {
@@ -7528,6 +7553,24 @@ void App::openPlayTargetMenu(const std::string& path) {
     actionMenu_.options.push_back("Cancel");
     actionMenu_.pickerWhere.assign(kSlots, std::string());
     actionMenu_.pickerWhereBrief.assign(kSlots, std::string());
+    // A screen with music says what becomes of the music.
+    actionMenu_.pickerReplace.assign(kSlots, std::string());
+    actionMenu_.pickerReplaceBrief.assign(kSlots, std::string());
+    for (int slot = 0; slot < kSlots; ++slot) {
+        if (!isMusicScreen(slot)) continue;
+        const std::size_t i = static_cast<std::size_t>(slot);
+        const std::string n = std::to_string(slot + 1);
+        if (opensAsMusic(path)) {
+            actionMenu_.pickerReplace[i] = "Replace the music on screen " + n;
+            actionMenu_.pickerReplaceBrief[i] = "Replace the music";
+        } else if (canMinimizeMusic(slot)) {
+            actionMenu_.pickerReplace[i] = "Play on screen " + n + " (the music moves to the side panel)";
+            actionMenu_.pickerReplaceBrief[i] = "Music moves to panel";
+        } else {
+            actionMenu_.pickerReplace[i] = "Replace screen " + n + " (the music stops)";
+            actionMenu_.pickerReplaceBrief[i] = "Music stops";
+        }
+    }
     // The new screen: the first free slot (the same test as the "Add" entries). It is focused first, so
     // A adds a screen and never replaces one by accident; without a free slot the selected screen is.
     int newSlot = -1;
@@ -7746,9 +7789,14 @@ void App::playOnScreenFromBrowser(const std::string& path) {
         actionMenu_.visible = true;
         actionMenu_.page = menupage::VrQuestion;
         actionMenu_.title = "Play the VR video?";
-        actionMenu_.subtitle = openScreenCount() > 1
-                                   ? "180° and 360° videos play on their own, so the other screens close."
-                                   : "180° and 360° videos play on their own, so this replaces what is playing.";
+        bool moves = false;  // music on a screen plays on in the side panel
+        for (int i = 0; i < VulkanRenderer::kMaxVideoSlots; ++i) moves = moves || canMinimizeMusic(i);
+        const bool several = openScreenCount() > 1;
+        actionMenu_.subtitle = !moves ? (several ? "180° and 360° videos play on their own, so the other screens close."
+                                                 : "180° and 360° videos play on their own, so this replaces what is playing.")
+                               : several ? "180° and 360° videos play on their own: the music moves to the side panel, the "
+                                           "other screens close."
+                                         : "180° and 360° videos play on their own, so the music moves to the side panel.";
         actionMenu_.options = {"Play", "Cancel"};
         actionMenu_.selectedOption = 0;
         return;
@@ -8804,6 +8852,7 @@ void App::loadWeb(int slot, const std::string& url, bool kiosk, bool forceIncogn
         selectScreen(slot);
         return;
     }
+    yieldMusicScreen(slot);  // (music there plays on in the side panel)
     if (slotActive(slot)) clearSlotKeepLayout(slot);  // also a load in flight
     BrowserHost::Options opt;
     opt.kiosk = kiosk;
@@ -12826,7 +12875,7 @@ int App::run() {
                                     if (opt != "Play") clearPendingPlayFolder();  // (no playlist waits for it)
                                     if (opt == "Play") {
                                         for (int i = 0; i < VulkanRenderer::kMaxVideoSlots; ++i) {
-                                            if (screens_[i].open) closeMedia(i);
+                                            if (!yieldMusicScreen(i) && screens_[i].open) closeMedia(i);
                                         }
 #ifdef PIXELVR_HAVE_MEDIA
                                         loadMedia(pendingPlayPath_, 0);

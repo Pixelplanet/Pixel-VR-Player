@@ -15434,6 +15434,54 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
             bindPipe(uiPipeline_);
         };
 
+        // The music player as a preview tile. (The screen's own picture is only the player's dim backdrop: the
+        // player is drawn over it. Without this the tile was an empty dark blue plane, owner 2026-12-23.) In the
+        // 3.2 x 1.8 screen model: a big cover, the title and artist, the timeline and |< || >|.
+        auto drawMusicTile = [&](int slot, const Mat4& mvp, float curvature, float bend) {
+            const MusicView& mv = musicViews_[slot];
+            if (videoSlots_[slot].hasVideo) drawLivePreview(slot, mvp, curvature);
+            const Mat4* prevVp = curTextVp;
+            const float prevBend = curTextBend;
+            const float prevOverride = uiBendOverride;
+            curTextVp = &mvp;
+            curTextBend = bend;
+            uiBendOverride = bend;
+            bindPipe(uiPipeline_);
+            const float sheet[4] = {kGlassPanel[0], kGlassPanel[1], kGlassPanel[2], videoSlots_[slot].hasVideo ? 0.62f : 1.0f};
+            drawUiElement(mvp, 0.0f, 0.0f, 1.6f, 0.9f, UiShape::RoundedBox, sheet, 0.0f);
+            drawMusicCoverBlock(mvp, bend, slot, mv.coverKey, -0.88f, 0.16f, 0.52f, 0.06f);
+            constexpr float kL = -0.24f, kR = 1.46f;
+            const float lhT = fontAtlas_.lineHeight > 0.0f ? fontAtlas_.lineHeight : 1.0f;
+            drawUiElement(mvp, kL + 0.10f, 0.54f, 0.10f, 0.10f, UiShape::Note, accentTextCol);
+            drawPlayingBars(mvp, kL + 0.92f, 0.57f, mv.paused, 0.10f);
+            const bool artist = !mv.artist.empty();
+            withHeadingFont([&] {
+                drawFit(kL + 0.27f, 0.54f, 0.52f, 0.17f / lhT, accentTextCol, "Music");
+                drawFit(kL, artist ? 0.25f : 0.12f, kR - kL, 0.25f / lhT, themeTextCol, mv.title);
+            });
+            if (artist) drawFit(kL, -0.02f, kR - kL, 0.19f / lhT, textSecondaryCol, mv.artist);
+            flushText();
+            bindPipe(uiPipeline_);
+            const float bx = 0.5f * (kL + kR);
+            drawUiElement(mvp, bx - 0.36f, -0.28f, 0.10f, 0.10f, UiShape::SkipBack, themeTextCol);
+            drawUiElement(mvp, bx, -0.28f, 0.13f, 0.13f, mv.paused ? UiShape::Play : UiShape::Pause, accentTextCol);
+            drawUiElement(mvp, bx + 0.36f, -0.28f, 0.10f, 0.10f, UiShape::SkipFwd, themeTextCol);
+            const bool known = mv.duration > 0.0;
+            drawMusicTimeline(mvp, -1.40f, 1.40f, -0.64f, 0.022f, 0.055f,
+                              known ? static_cast<float>(std::clamp(mv.elapsed / mv.duration, 0.0, 1.0)) : 0.0f, false, known);
+            curTextVp = prevVp;
+            curTextBend = prevBend;
+            uiBendOverride = prevOverride;
+        };
+        // What choosing the occupied screen `slot` does (the app says more about one with music on it).
+        auto pickerReplaceText = [&](int slot, float scale, float room) {
+            const auto& full = actionMenu_.pickerReplace;
+            const auto& brief = actionMenu_.pickerReplaceBrief;
+            const std::size_t i = static_cast<std::size_t>(slot);
+            if (i >= full.size() || full[i].empty()) return "Replace screen " + std::to_string(slot + 1);
+            return measureString(scale, full[i]) > room && i < brief.size() && !brief[i].empty() ? brief[i] : full[i];
+        };
+
         // Arrange preview: the draft layout's screen poses seen from the view it
         // is built around, fitted orthographically into the preview well.
         struct ArrangeTile {
@@ -15771,7 +15819,9 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                     dashes(true);
                     dashes(false);
                 } else {
-                    if (videoSlots_[slot].hasVideo || webSlots_[slot]) {
+                    if (musicViews_[slot].active) {
+                        drawMusicTile(slot, mvp, t.curvature, t.bend);
+                    } else if (videoSlots_[slot].hasVideo || webSlots_[slot]) {
                         drawLivePreview(slot, mvp, t.curvature);
                     } else {
                         drawUiElement(mvp, 0.0f, 0.0f, 1.6f, 0.9f, UiShape::RoundedBox, glassControlT.data(), 0.0f);
@@ -15824,7 +15874,9 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                 st.focus = (actionMenuBtnHovered_ == slot) || (actionMenu_.selectedOption == slot);
                 drawControl(vpPanel, {r.cx, r.cy, r.hw + 0.008f, r.hh + 0.008f}, st, tok::kRadiusM, glassWellT.data(),
                             glassWellT.data());
-                if (occupied && (videoSlots_[slot].hasVideo || webSlots_[slot])) {
+                if (occupied && musicViews_[slot].active) {
+                    drawMusicTile(slot, multiply(tileVp(r), scaling(Vec3{r.hw / 1.6f, r.hh / 0.9f, 1.0f})), 0.0f, 0.0f);
+                } else if (occupied && (videoSlots_[slot].hasVideo || webSlots_[slot])) {
                     drawLivePreview(slot, multiply(tileVp(r), scaling(Vec3{r.hw / 1.6f, r.hh / 0.9f, 1.0f})),
                                     0.0f);
                 } else {
@@ -15876,7 +15928,9 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                 if (!t.valid) continue;
                 const Mat4 mvp = multiply(boxVp, t.model);
                 uiBendOverride = t.bend;
-                if (videoSlots_[slot].hasVideo || webSlots_[slot]) {
+                if (musicViews_[slot].active) {
+                    drawMusicTile(slot, mvp, t.curvature, t.bend);
+                } else if (videoSlots_[slot].hasVideo || webSlots_[slot]) {
                     drawLivePreview(slot, mvp, t.curvature);
                 } else {
                     drawUiElement(mvp, 0.0f, 0.0f, 1.6f, 0.9f, UiShape::RoundedBox, glassControlT.data(), 0.0f);
@@ -16265,7 +16319,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                     }
                 }
             } else {
-                caption = "Replace screen " + std::to_string(hovSlot + 1);
+                caption = pickerReplaceText(hovSlot, scCap, box.hw * 2.0f);
             }
             drawFitCentered(box.cx, screen_picker::captionY(true, uiTextScale_), box.hw * 2.0f, scCap,
                             hovSlot >= 0 ? (hovAdd && blocked ? slateCol : themeTextCol) : slateCol, caption);
@@ -16291,9 +16345,9 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                     drawFitCentered(r.cx - r.hw + 0.030f, r.cy + r.hh - 0.030f, 0.04f, scCap, themeTextCol,
                                     std::to_string(slot + 1));
                 });
-                drawFitCentered(r.cx, screen_picker::captionY(false, uiTextScale_), r.hw * 2.0f, scCap,
-                                hov ? themeTextCol : slateCol,
-                                occupied ? ("Replace screen " + std::to_string(slot + 1)) : std::string("Add a screen"));
+                const std::string cap = occupied ? pickerReplaceText(slot, scCap, r.hw * 2.0f) : std::string("Add a screen");
+                drawFitCentered(r.cx, screen_picker::captionY(false, uiTextScale_), r.hw * 2.0f + 0.002f,
+                                fitScale(scCap, r.hw * 2.0f, cap, 0.70f), hov ? themeTextCol : slateCol, cap);
             }
             const UiRect cr = hub::pickerCancel(uiTextScale_);
             drawFitCentered(cr.cx, cr.cy, cr.hw * 2.0f - 0.02f, sc, themeTextCol, "Cancel");

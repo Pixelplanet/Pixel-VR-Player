@@ -1117,6 +1117,10 @@ public:
         // left (the new screen's tile is dimmed and its caption says so).
         std::vector<std::string> pickerWhere;
         std::vector<std::string> pickerWhereBrief;
+        // Per screen slot, what choosing it does when it is not just "Replace screen N" (music on it),
+        // and the short form under a small tile.
+        std::vector<std::string> pickerReplace;
+        std::vector<std::string> pickerReplaceBrief;
         bool pickerAddBlocked = false;
     };
     // SettingPicker: the "more above / below" bars while its options scroll (actionMenuBtnHovered).

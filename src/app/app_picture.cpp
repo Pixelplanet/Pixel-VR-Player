@@ -78,6 +78,7 @@ void App::openPicture(const std::string& path, int slot, bool startPlaying,
                       const std::vector<std::string>* presetList) {
     if (slot < 0 || slot >= VulkanRenderer::kMaxVideoSlots) slot = multiScreenEnabled() ? selectedScreen_ : 0;
     if (!multiScreenEnabled()) slot = 0;
+    yieldMusicScreen(slot);  // (music there plays on in the side panel)
     ScreenState& sc = screens_[slot];
     // Whatever was on this screen (a video, a web page, another picture) goes; its place in the layout stays.
     if (sc.picture) {
