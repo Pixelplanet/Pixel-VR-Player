@@ -820,6 +820,14 @@ reaches down only to the dock's screen row.
   own space without the width stretch, so its round ends stay round on a portrait or a panorama, and it
   bends with the screen. The dock and the filmstrip (their own layer) can cover it if the screen is placed
   very low.
+- **As its own layer (2026-12-21):** with composition layers the bar is a small layer of its own under the
+  screen's (`barLayers_`, 4096 texels wide), redrawn only when it moves by a texel; the eye pass is the
+  fallback. Both use the same size and colours (`progressBarHalfH`, `kProgressTrackA`, `kProgressFillA`).
+- **Thinner and calmer (2026-12-23):** 7.2 mm high on a 1.8 m high screen (it was 18, then 11), the track at
+  12 % white and the elapsed part at 75 % of the accent colour (16 and 92 before). On a small or far screen it
+  gets relatively thicker, up to the 11 mm it had, to stay a little over one display pixel high. Its layer uses
+  8 rows, not 16: about one per display pixel, or it would flicker while the head moves
+  (`music_shimmer_test --bar <dir>` measures that).
 
 ### 10.4 Making it measurable: the `PERF:` lines
 

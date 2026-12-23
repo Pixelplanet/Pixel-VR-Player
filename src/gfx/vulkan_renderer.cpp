@@ -382,8 +382,14 @@ constexpr float kTurnBtnR = 0.085f;
 constexpr float kTurnBtnY = -0.73f;     // lower corners, below the arrows' band (v 0.15 .. 0.85)
 constexpr float kTurnBtnInset = 0.19f;  // from the side edge, as the arrows
 // The slideshow progress bar under a picture (same model units; the screen's scale applies).
-constexpr float kProgressBarHalfH = 0.0055f;
+constexpr float kProgressBarHalfH = 0.0036f;
 constexpr float kProgressBarGap = 0.035f;  // picture bottom edge -> bar
+constexpr float kProgressTrackA = 0.12f, kProgressFillA = 0.75f;  // (calm: it is seen in the corner of the eye)
+// The bar's half height on a screen of this half height (metres) seen from `dist`: on a small or far screen it
+// stays a little over one display pixel high (thinner it would flicker), as thick as it once was at most.
+inline float progressBarHalfH(float screenHalfH, float dist) {
+    return std::clamp(0.9f * 0.0005f * dist / std::max(screenHalfH, 0.05f), kProgressBarHalfH, 0.0055f);
+}
 constexpr float kBarFill = 0.4f;           // the bar layer: the bar's share of its height (the rest: AA margin)
 constexpr float kFilmstripReturnR = dock::kFilmstripReturnR;      // "back to the current one": a round button
 constexpr float kFilmstripReturnGap = dock::kFilmstripReturnGap;  // (right of the strip)
@@ -6734,11 +6740,12 @@ void VulkanRenderer::renderLayersAfter(XrContext& xr, const XrView* views, uint3
                 // The layer is the bar plus a transparent margin of (1 - kBarFill) / kBarFill of its half
                 // height on every side (for the compositor's filtering): wider than the picture by that
                 // margin, so the bar itself spans exactly the picture's width.
-                const float hhW = sh.halfH * kProgressBarHalfH / 0.9f;  // the bar's half height (world)
+                const float hhM = progressBarHalfH(sh.halfH, dist);    // the bar's half height (model)
+                const float hhW = sh.halfH * hhM / 0.9f;               // (world)
                 const float barH = 2.0f * hhW / kBarFill;              // the whole layer's height
                 const float marginW = hhW * (1.0f - kBarFill) / kBarFill;
                 const float layerHalfW = sh.halfW + marginW;
-                const float down = sh.halfH * (1.0f + (kProgressBarGap + kProgressBarHalfH) / 0.9f);
+                const float down = sh.halfH * (1.0f + (kProgressBarGap + hhM) / 0.9f);
                 const float aspect = 2.0f * layerHalfW / barH;
                 const long long key = std::llround(std::clamp(prog, 0.0f, 1.0f) * kBarLayerW) +
                                       (kBarLayerW + 1LL) * (std::llround(aspect * 8.0f) +
@@ -6770,7 +6777,7 @@ void VulkanRenderer::renderLayersAfter(XrContext& xr, const XrView* views, uint3
                     const Quat bq = quatFromMat(bm);
                     bl.pose.orientation = {bq.x, bq.y, bq.z, bq.w};
                     bl.pose.position = {bm.m[12], bm.m[13], bm.m[14]};
-                    bl.imageRect = {{0, 0}, {B.targets.width, B.targets.height}};
+                    bl.imageRect = {{0, 0}, {B.targets.width, kBarLayerRows}};
                     out.push_back(bl);
                 }
             }
@@ -7153,7 +7160,7 @@ void VulkanRenderer::renderLayersAfter(XrContext& xr, const XrView* views, uint3
         rp.clearValueCount = 1;
         rp.pClearValues = &clear;
         vkCmdBeginRenderPass(commandBuffer_, &rp, VK_SUBPASS_CONTENTS_INLINE);
-        VkViewport vp{0.0f, 0.0f, static_cast<float>(bt.width), static_cast<float>(bt.height), 0.0f, 1.0f};
+        VkViewport vp{0.0f, 0.0f, static_cast<float>(bt.width), static_cast<float>(kBarLayerRows), 0.0f, 1.0f};
         vkCmdSetViewport(commandBuffer_, 0, 1, &vp);
         VkRect2D sc = rp.renderArea;
         vkCmdSetScissor(commandBuffer_, 0, 1, &sc);
@@ -7176,8 +7183,8 @@ void VulkanRenderer::renderLayersAfter(XrContext& xr, const XrView* views, uint3
             vkCmdDraw(commandBuffer_, 6, 1, 0, 0);
         };
         const float* ac = themeAccentColor();
-        const float track[4] = {1.0f, 1.0f, 1.0f, 0.16f};
-        const float fill[4] = {ac[0], ac[1], ac[2], 0.92f};
+        const float track[4] = {1.0f, 1.0f, 1.0f, kProgressTrackA};
+        const float fill[4] = {ac[0], ac[1], ac[2], kProgressFillA};
         capsule(0.0f, hw, track);
         const float w = hw * b.progress;
         if (w > hh) capsule(-hw + w, w, fill);
@@ -11617,10 +11624,12 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                     uiBendOverride = screenBend[slot] * ws;
                     bindPipe(uiPipeline_);
                     const float halfW = 1.6f * ws;
-                    const float hh = kProgressBarHalfH;
+                    const ScreenHitInfo& hit = screenHit_[slot];  // (this frame's: the first eye set it)
+                    const Vec3 toBar{hit.center[0] - headPos_[0], hit.center[1] - headPos_[1], hit.center[2] - headPos_[2]};
+                    const float hh = progressBarHalfH(hit.halfH, headPosValid_ ? length(toBar) : 0.0f);
                     const float cy = -0.9f - kProgressBarGap - hh;
-                    const float track[4] = {1.0f, 1.0f, 1.0f, 0.16f};
-                    const float fill[4] = {themeAccentCol[0], themeAccentCol[1], themeAccentCol[2], 0.92f};
+                    const float track[4] = {1.0f, 1.0f, 1.0f, kProgressTrackA};
+                    const float fill[4] = {themeAccentCol[0], themeAccentCol[1], themeAccentCol[2], kProgressFillA};
                     drawUiElement(mvpBar, 0.0f, cy, halfW, hh, UiShape::RoundedBox, track, 1.0f);
                     const float w = halfW * std::clamp(prog, 0.0f, 1.0f);
                     if (w > hh) drawUiElement(mvpBar, -halfW + w, cy, w, hh, UiShape::RoundedBox, fill, 1.0f);

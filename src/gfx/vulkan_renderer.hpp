@@ -1759,6 +1759,9 @@ private:
     // when the filled length (in texels) or the colour changes. The eye-pass drawing is the fallback.
     static constexpr int kBarLayerW = 4096;  // (wide: the round ends stay crisp on a panorama)
     static constexpr int kBarLayerH = 16;
+    // The rows of it that are used: about one per display pixel. (Twice as many shimmer: the compositor takes
+    // one bilinear sample per pixel, and the bar is only some three pixels high.)
+    static constexpr int kBarLayerRows = 8;
     struct BarLayer {
         ViewSwapchain sc;
         ViewTargets targets;

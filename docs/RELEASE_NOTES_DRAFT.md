@@ -60,6 +60,7 @@
   stays on the hardware decoder. For every codec, a hardware session that reports repeated
   decode errors (3 within 2 s) is replaced by software once, at the current position, and that
   file stays in software until the player restarts.
+- **The slideshow progress bar** under a picture is thinner and dimmer, so it distracts less.
 - **The music view adapts** to screen size, distance and Text Size (full queue → compact queue →
   cover only) and keeps the active track visible when rows shrink.
 - **Track changes no longer flicker** to black. Share tracks show their tags and durations; a
