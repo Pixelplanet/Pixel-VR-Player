@@ -17,6 +17,11 @@
 - **A switch for all music features:** Settings › Files & Web › **Music** (on by default). Off: no
   Music tab, no side panel, no scanning, no list of what you played, no online lyrics. Music files
   still open from Files, and nothing is deleted.
+- **Passthrough on a button.** Press **Y** while something plays to see your real room, for example
+  to grab a drink: everything pauses and the screens turn nearly transparent, 180° and 360° videos
+  too. Press **Y** again and it all goes on where it was. Settings › Display & Cinema ›
+  **Passthrough** sets how much of the screens stays, the dimming, and whether playback pauses.
+  **Always Show Room** there (off by default) keeps the room around flat screens all the time.
 - **Frame stepping.** While a video is paused, the two seek buttons beside Play step one frame back
   or forward; hold one to keep stepping. On by default; start the player with
   `PIXELVR_FRAME_STEP=0` to hide it.

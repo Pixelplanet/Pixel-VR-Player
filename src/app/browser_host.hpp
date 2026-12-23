@@ -93,6 +93,7 @@ public:
     const ChapterList& chapters() const { return chapters_; }
     unsigned chaptersVersion() const { return chaptersVersion_; }
     void mediaToggle() { send("media toggle"); }
+    void mediaPlay() { send("media play"); }
     void mediaGoLive() { send("media live"); }
     void mediaSeek(double t);
     void mediaSeekRelative(double d);

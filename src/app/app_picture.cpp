@@ -146,6 +146,7 @@ void App::openPicture(const std::string& path, int slot, bool startPlaying,
     sc.picClipEofSeen = false;
     sc.picClipUserPaused = false;
     sc.picClipHeld = false;
+    sc.picClipLookHeld = false;
     sc.picClipDuration = 0.0;
     // (A clip open still inside its engine, and picClipPendingPath, are left alone: it is reaped in
     // updatePictures and a slide waiting for it starts there.)
@@ -383,6 +384,7 @@ void App::startPictureClip(int slot, const std::string& path) {
     sc.picClipSeekPending = 0;  // (a timeline drag on the previous clip never seeks this one)
     sc.picClipUserPaused = false;  // (a new clip plays, like a GIF, also in a paused slideshow)
     sc.picClipHeld = false;
+    sc.picClipLookHeld = false;
     if (slot == selectedScreen_) renderer_.clearScrubPreview();
     sc.picClipReady = false;
     sc.picClipEofSeen = false;
@@ -719,7 +721,8 @@ void App::updatePictures(float dt) {
     // While the headset is off (pause-on-removal) a picture's slideshow timer stands still, and when the
     // user is back (or the frame loop ran again after a long gap) the picture on screen gets a whole
     // interval again. (A clip holds with its engine, below.)
-    const bool away = playbackPausedForAbsence_.load(std::memory_order_relaxed);
+    // (Looking around holds them too, where they are.)
+    const bool away = picturesHeld();
     const uint32_t returns = absenceReturnSerial_.load(std::memory_order_acquire);
     const bool backAgain = returns != absenceReturnSeen_ || frameGapResume_;
     absenceReturnSeen_ = returns;
@@ -787,6 +790,17 @@ void App::updatePictures(float dt) {
             // controller. (Nothing here opens, closes or joins an engine: see clip_engine.hpp.)
             MediaEngine* eng = sc.clip.engine();
             if (eng == nullptr) continue;  // (its engine is on its way to the reaper)
+            if (sc.picClipLookHeld && !away) {  // looking around is over: as it was before
+                sc.picClipLookHeld = false;
+                eng->setPaused(sc.picClipUserPaused);
+                sc.picClipHeld = sc.picClipUserPaused;
+            }
+            const auto hold = [&] {
+                eng->setMuted(true);
+                if (eng->paused()) return;
+                eng->setPaused(true);
+                sc.picClipLookHeld = sc.picClipLookHeld || look_.holding();
+            };
             auto pumpFrame = [&]() -> bool {
                 if (eng->needsFrameRelease()) {
                     renderer_.releaseVideoFrame(slot, true);  // seeking: keep the picture up
@@ -812,9 +826,8 @@ void App::updatePictures(float dt) {
                         pictureClipFailed(slot, isRemotePath(sc.path));
                         continue;
                     }
-                    if (playbackPausedForAbsence_.load(std::memory_order_relaxed)) {
-                        eng->setMuted(true);
-                        if (!eng->paused()) eng->setPaused(true);
+                    if (away) {
+                        hold();
                         continue;  // (the first frame comes when the headset is worn again)
                     }
                     const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -848,8 +861,7 @@ void App::updatePictures(float dt) {
 #endif
                 // Like an animated GIF, the clip plays also while the slideshow is paused (silent then);
                 // Pause pressed on it holds it (below). Its audio follows the screen's mute / volume.
-                eng->setMuted(sc.muted || !sc.show.playing() ||
-                              playbackPausedForAbsence_.load(std::memory_order_relaxed));
+                eng->setMuted(sc.muted || !sc.show.playing() || away);
                 renderer_.setScreenTitle(slot, std::string(), 0.0f);
                 const int cw = eng->width(), ch = eng->height();
                 const float aspect = ch > 0 ? eng->pixelAspect() * static_cast<float>(cw) / static_cast<float>(ch)
@@ -869,9 +881,8 @@ void App::updatePictures(float dt) {
                 }
             }
             // The headset is off (pause-on-removal): the clip holds with the slideshow until it is back.
-            if (playbackPausedForAbsence_.load(std::memory_order_relaxed)) {
-                eng->setMuted(true);
-                if (!eng->paused()) eng->setPaused(true);
+            if (away) {
+                hold();
                 sc.picClipHeld = false;  // (the return un-pauses the engine: a user pause is applied again)
                 continue;
             }

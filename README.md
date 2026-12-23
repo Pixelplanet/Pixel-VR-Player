@@ -246,7 +246,7 @@ Default buttons on the Steam Frame controllers:
 | **B** | Back | One step back: close a dialog, go up a folder, close the menu, hide the controls |
 | **Menu** | Main Menu | Open or close the file browser and menus |
 | **View** | Show / Hide UI | Show or hide the player controls |
-| **Y** | Options | File actions for the highlighted entry, including Download |
+| **Y** | Options | In menus: file actions for the highlighted entry, including Download. While watching or listening: shows your real room through the headset's cameras and pauses; press again to go on (Settings › Display & Cinema › Passthrough) |
 | **X** | Recenter | Bring the screens and menus back in front of you |
 | **Bumpers** | Previous / Next | Switch tabs in the menu; tap for previous / next track in music (hold + stick resizes the screen) |
 | **D-pad** | Up / Vol +, Down / Vol −, Left / −10 s, Right / +10 s | Move the highlight in menus; volume and seeking while watching |

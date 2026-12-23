@@ -67,7 +67,7 @@ struct XrInputState {
     bool back = false;         // "Back": one step back
     bool mainMenu = false;     // "Main Menu": open / close the hub
     bool toggleUi = false;     // "Show / Hide UI"
-    bool options = false;      // "Options": File Actions
+    bool options = false;      // "Options": File Actions; while watching, the real room
     bool recenter = false;     // "Recenter"
     bool previous = false;     // "Previous": rail tab / track
     bool next = false;         // "Next"

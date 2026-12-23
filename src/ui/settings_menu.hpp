@@ -100,6 +100,11 @@ public:
         CycleRoom,
         TogglePassthrough,        // the real room around flat screens (headset cameras)
         CyclePassthroughDimming,  // 0..90 % in steps of 10
+        EnterPassthrough,         // its page: the button during playback, and the room all the time
+        TogglePassthroughButton,
+        TogglePassthroughPause,
+        CyclePassthroughScreens,  // passthrough::kScreenSteps
+        CyclePassthroughLookDimming,
         EnterButtons,       // Controls & Input > Buttons (read-only binding pages)
         ToggleButtonLabels, // Controls & Input > Button Labels (floating labels at the controllers)
         // Plugins (Controls & Input > Plugins); row.data carries the setting index.
@@ -579,6 +584,12 @@ public:
     int passthroughDimming() const { return passthroughDim_; }  // percent
     // What the runtime offers: without it the row is greyed out with the reason (the choice is kept).
     void setPassthroughOffered(bool offered, bool refused);
+    // The room on a button during playback (app/look_around.hpp).
+    static constexpr int kPassthroughSection = 6;
+    bool passthroughButton() const { return passthroughButton_; }
+    bool passthroughPause() const { return passthroughPause_; }
+    int passthroughScreens() const { return passthroughScreens_; }          // percent
+    int passthroughLookDimming() const { return passthroughLookDim_; }      // percent
     bool ambilightAllScreens() const { return ambilightAllScreens_; }  // else only the selected screen
 
     // OpenXR swapchain supersampling / render resolution scale.
@@ -717,6 +728,9 @@ private:
     int roomIdx_ = 0;
     bool passthrough_ = false;
     int passthroughDim_ = passthrough::kDimDefault;
+    bool passthroughButton_ = true, passthroughPause_ = true;
+    int passthroughScreens_ = passthrough::kScreensDefault;
+    int passthroughLookDim_ = 0;
     bool passthroughOffered_ = true, passthroughRefused_ = false;
     bool pauseLivestreams_ = false;
     bool softHighlights_ = false;   // Soften Highlights

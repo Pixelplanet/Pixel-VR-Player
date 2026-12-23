@@ -203,6 +203,7 @@ void SettingsMenu::open() {
     // Vault section is only reachable while the vault is unlocked.
     if (section_ == kPluginSection) section_ = kPluginsSection;  // a plugin's page reopens at the plugin list
     if (section_ == kVaultMoveSection) section_ = 4;
+    if (section_ == kPassthroughSection) section_ = 0;
 #ifdef PIXELVR_ENABLE_DEPTH3D
     if (section_ == kDepth3DSection) section_ = 0;
 #endif
@@ -263,6 +264,7 @@ int SettingsMenu::parentOf(int s) const {
     if (s == kPluginSection || s == kStoreSection) return kPluginsSection;
     if (s == kStoreItemSection) return storeUpdate_ ? kPluginsSection : kStoreSection;
     if (s == kVaultMoveSection) return 4;
+    if (s == kPassthroughSection) return 0;
 #ifdef PIXELVR_ENABLE_DEPTH3D
     if (s == kDepth3DSection) return 0;
 #endif
@@ -316,6 +318,7 @@ bool SettingsMenu::navigateBack() {
     vaultMoveArmed_ = false;
     refresh();
     if (from == kVaultMoveSection) selectRowWithAction(Action::MoveVault);
+    if (from == kPassthroughSection) selectRowWithAction(Action::EnterPassthrough);
 #ifdef PIXELVR_ENABLE_DEPTH3D
     if (from == kDepth3DSection) selectRowWithAction(Action::EnterDepth3D);
 #endif
@@ -429,23 +432,12 @@ void SettingsMenu::refresh() {
         segmented("Glow Around", {"Selected Screen", "All Screens"}, ambilightAllScreens_ ? 1 : 0,
                   Action::CycleAmbilightScope, flat && multiScreen_ && glowOn);
         offBecause(!flat ? "Flat screens only" : (!glowOn ? "Turn on Screen Glow" : "Needs Multiple Screens"));
-        // Passthrough and, beside it, what it uses: its dimming while it is on, else the Room colour
-        // (which shows only without it). One card for the two keeps the page at 12.
-        const bool roomVisible = passthrough_ && passthroughOffered_;
-        toggle("Passthrough", roomVisible, Action::TogglePassthrough, passthroughOffered_);
+        rows_.push_back({"Passthrough", passthrough_ ? "Always On" : (passthroughButton_ ? "On a Button" : "Off"),
+                         Action::EnterPassthrough, passthroughOffered_});
         offBecause(passthroughRefused_ ? "Refused by the headset" : "Not offered by the headset");
-        rows_.back().note = "Shows your real room around flat screens, through the headset's cameras. "
-                            "180 and 360 videos stay black.";
-        if (roomVisible) {
-            static const char* const kDimNames[passthrough::kDimSteps] = {"0%",  "10%", "20%", "30%", "40%",
-                                                                          "50%", "60%", "70%", "80%", "90%"};
-            const int step = passthrough::correctedDim(passthroughDim_) / passthrough::kDimStep;
-            choice("Passthrough Dimming", kDimNames[step], passthrough::kDimSteps, step,
-                   Action::CyclePassthroughDimming, true, kDimNames);
-            rows_.back().note = "How much darker your room looks than it is. The Room colors come back when Passthrough is off.";
-        } else {
-            segmented("Room", {"Midnight", "Black", "Slate", "Warm"}, roomIdx_ % 4, Action::CycleRoom);
-        }
+        rows_.back().note = "See your real room through the headset's cameras: with a button while something plays, or all the time.";
+        segmented("Room", {"Midnight", "Black", "Slate", "Warm"}, roomIdx_ % 4, Action::CycleRoom);
+        if (passthrough_ && passthroughOffered_) rows_.back().note = "Not in use: Passthrough > Always Show Room is on.";
         std::ostringstream distStream;
         distStream << std::fixed;
         distStream.precision(1);
@@ -1164,6 +1156,42 @@ void SettingsMenu::refresh() {
         rows_.push_back({"Other Folder...", "Choose in the file browser", Action::PickDownloadFolder});
         rows_.push_back({"Back to Files & Web", "", Action::BackToFilesWeb});
         hint("Downloads are saved to the checked folder.");
+    } else if (section_ == kPassthroughSection) {
+        title_ = "Settings > Display & Cinema > Passthrough";
+        const bool have = passthroughOffered_;
+        const char* const why = passthroughRefused_ ? "Refused by the headset" : "Not offered by the headset";
+        static const char* const kDimNames[passthrough::kDimSteps] = {"0%",  "10%", "20%", "30%", "40%",
+                                                                      "50%", "60%", "70%", "80%", "90%"};
+        static const char* const kScreenNames[] = {"0%", "10%", "20%", "35%", "50%"};
+        static_assert(std::size(kScreenNames) == std::size(passthrough::kScreenSteps));
+        const bool button = have && passthroughButton_, always = have && passthrough_;
+        toggle("Passthrough Button", button, Action::TogglePassthroughButton, have);
+        offBecause(why);
+        rows_.back().note = "Y while something plays shows your real room, with 180 and 360 videos too. Y again brings everything back.";
+        toggle("Pause in Passthrough", passthroughPause_, Action::TogglePassthroughPause, button);
+        offBecause(have ? "Turn on the button" : why);
+        rows_.back().note = "Everything that plays pauses while the button shows your room, and goes on afterwards.";
+        int step = 0;
+        while (passthrough::kScreenSteps[step] != passthrough::correctedScreens(passthroughScreens_)) ++step;
+        choice("Screens in Passthrough", kScreenNames[step], static_cast<int>(std::size(kScreenNames)), step,
+               Action::CyclePassthroughScreens, button, kScreenNames);
+        offBecause(have ? "Turn on the button" : why);
+        rows_.back().note = "How much of the screens is left over your room while the button shows it. 0% hides them.";
+        step = passthrough::correctedDim(passthroughLookDim_) / passthrough::kDimStep;
+        choice("Dimming in Passthrough", kDimNames[step], passthrough::kDimSteps, step, Action::CyclePassthroughLookDimming,
+               button, kDimNames);
+        offBecause(have ? "Turn on the button" : why);
+        rows_.back().note = "How much darker your room looks while the button shows it.";
+        toggle("Always Show Room", always, Action::TogglePassthrough, have);
+        offBecause(why);
+        rows_.back().note = "Your real room around flat screens all the time, in place of the Room color. "
+                            "180 and 360 videos stay black.";
+        step = passthrough::correctedDim(passthroughDim_) / passthrough::kDimStep;
+        choice("Room Dimming", kDimNames[step], passthrough::kDimSteps, step, Action::CyclePassthroughDimming, always,
+               kDimNames);
+        offBecause(have ? "Room is not shown" : why);
+        rows_.back().note = "How much darker your room looks with Always Show Room.";
+        rows_.push_back({"Back to Display & Cinema", "", Action::Back});
 #ifdef PIXELVR_ENABLE_DEPTH3D
     } else if (section_ == kDepth3DSection) {
         const Depth3DParams curP = depth3dParams();
@@ -1305,10 +1333,9 @@ SettingsMenu::Action SettingsMenu::activate() {
             section_ = (section_ >= 10 && section_ <= 12) ? 2 : 0;  // list -> Tracks; else -> Display
             selected_ = 0;
             refresh();
+            if (from == kPassthroughSection) selectRowWithAction(Action::EnterPassthrough);
 #ifdef PIXELVR_ENABLE_DEPTH3D
             if (from == kDepth3DSection) selectRowWithAction(Action::EnterDepth3D);
-#else
-            (void)from;
 #endif
             break;
         }
@@ -1583,6 +1610,36 @@ SettingsMenu::Action SettingsMenu::activate() {
         case Action::CyclePassthroughDimming:
             passthroughDim_ = (passthrough::correctedDim(passthroughDim_) + passthrough::kDimStep) %
                               (passthrough::kDimMax + passthrough::kDimStep);
+            saveConfig();
+            refresh();
+            break;
+        case Action::EnterPassthrough:
+            section_ = kPassthroughSection;
+            selected_ = 0;
+            refresh();
+            break;
+        case Action::TogglePassthroughButton:
+            passthroughButton_ = !passthroughButton_;
+            saveConfig();
+            refresh();
+            break;
+        case Action::TogglePassthroughPause:
+            passthroughPause_ = !passthroughPause_;
+            saveConfig();
+            refresh();
+            break;
+        case Action::CyclePassthroughScreens: {
+            constexpr int n = static_cast<int>(std::size(passthrough::kScreenSteps));
+            int step = 0;
+            while (step < n - 1 && passthrough::kScreenSteps[step] < passthroughScreens_) ++step;
+            passthroughScreens_ = passthrough::kScreenSteps[(step + 1) % n];
+            saveConfig();
+            refresh();
+            break;
+        }
+        case Action::CyclePassthroughLookDimming:
+            passthroughLookDim_ = (passthrough::correctedDim(passthroughLookDim_) + passthrough::kDimStep) %
+                                  (passthrough::kDimMax + passthrough::kDimStep);
             saveConfig();
             refresh();
             break;
@@ -2586,6 +2643,10 @@ void SettingsMenu::loadConfig() {
             else if (key == "room") roomIdx_ = std::clamp(std::stoi(val), 0, 3);
             else if (key == "passthrough") passthrough_ = (val == "1" || val == "true");
             else if (key == "passthrough_dimming") passthroughDim_ = passthrough::correctedDim(std::stoi(val));
+            else if (key == "passthrough_button") passthroughButton_ = val != "0" && val != "false";
+            else if (key == "passthrough_pause") passthroughPause_ = val != "0" && val != "false";
+            else if (key == "passthrough_screens") passthroughScreens_ = passthrough::correctedScreens(std::stoi(val));
+            else if (key == "passthrough_look_dimming") passthroughLookDim_ = passthrough::correctedDim(std::stoi(val));
             else if (key == "multi_screen") multiScreen_ = (val == "1" || val == "true");
             else if (key == "pause_on_removal") pauseOnRemoval_ = (val == "1" || val == "true");
             else if (key == "silent_scrub") silentScrub_ = (val == "1");
@@ -2696,6 +2757,10 @@ void SettingsMenu::saveConfig() const {
             file << "room=" << roomIdx_ << "\n";
             file << "passthrough=" << (passthrough_ ? 1 : 0) << "\n";
             file << "passthrough_dimming=" << passthroughDim_ << "\n";
+            file << "passthrough_button=" << (passthroughButton_ ? 1 : 0) << "\n";
+            file << "passthrough_pause=" << (passthroughPause_ ? 1 : 0) << "\n";
+            file << "passthrough_screens=" << passthroughScreens_ << "\n";
+            file << "passthrough_look_dimming=" << passthroughLookDim_ << "\n";
             file << "panel_curve=" << panelCurveIdx_ << "\n";
             file << "panel_style=" << uiOpacityIdx_ << "\n";
             file << "multi_screen=" << (multiScreen_ ? 1 : 0) << "\n";
