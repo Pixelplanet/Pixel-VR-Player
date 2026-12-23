@@ -462,6 +462,25 @@ void main() {
         // Shape 65: the hub (a wide window with its rail on the left).
         float frame = abs(sdRoundedBox(p, vec2(0.68, 0.50), 0.14)) - kStroke;
         d = min(frame, sdSegment(p, vec2(-0.24, 0.46), vec2(-0.24, -0.46)) - kStroke * 0.8);
+    } else if (shape == 70) {
+        // Shape 70: the play queue (three lines of a list, a play triangle before the first).
+        d = sdTriangle(p, vec2(-0.74, 0.80), vec2(-0.74, 0.20), vec2(-0.24, 0.50)) - 0.06;
+        d = min(d, sdSegment(p, vec2(0.10, 0.50), vec2(0.80, 0.50)) - kStroke);
+        d = min(d, sdSegment(p, vec2(-0.76, -0.12), vec2(0.80, -0.12)) - kStroke);
+        d = min(d, sdSegment(p, vec2(-0.76, -0.68), vec2(0.80, -0.68)) - kStroke);
+    } else if (shape == 71) {
+        // Shape 71: a hand microphone, its head up right (lyrics: something to sing).
+        vec2 q = vec2(p.x - p.y, p.x + p.y) * 0.7071068;  // q.y along the microphone
+        d = max(length(q - vec2(0.0, 0.52)) - 0.44, 0.30 - q.y);  // the head, a gap, the tapering handle
+        float w = mix(0.10, 0.29, clamp((q.y + 1.0) / 1.12, 0.0, 1.0));
+        d = min(d, max(abs(q.x) - w, abs(q.y + 0.43) - 0.55) - 0.02);
+    } else if (shape == 72) {
+        // Shape 72: books on a shelf (two upright, one leaning on them).
+        d = abs(sdRoundedBox(p - vec2(-0.66, 0.0), vec2(0.17, 0.76), 0.05)) - kStroke;
+        d = min(d, abs(sdRoundedBox(p - vec2(-0.20, -0.10), vec2(0.17, 0.66), 0.05)) - kStroke);
+        vec2 q = p - vec2(0.48, -0.03);
+        q = vec2(0.9703 * q.x + 0.2419 * q.y, -0.2419 * q.x + 0.9703 * q.y);  // (14 degrees)
+        d = min(d, abs(sdRoundedBox(q, vec2(0.17, 0.72), 0.05)) - kStroke);
     } else if (shape == 42) {
         // Shape 42: Update available (an arrow pointing up)
         float shaft = sdRoundedBox(p - vec2(0.0, -0.16), vec2(0.10, 0.40), 0.05);

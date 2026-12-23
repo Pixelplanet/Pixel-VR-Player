@@ -1265,6 +1265,9 @@ public:
         Search = 63,        // a magnifying glass
         Lyrics = 64,        // four centred lines
         Window = 65,        // a window with a rail (the hub: "Full Library")
+        PlayQueue = 70,     // a list whose first line plays (the music's Queue tab)
+        Microphone = 71,    // a hand microphone (the Lyrics tab)
+        Books = 72,         // books on a shelf (the Library tab)
         GlassPanel = 25, // rounded box with bevel + eye-dependent reflection sheen
     };
 

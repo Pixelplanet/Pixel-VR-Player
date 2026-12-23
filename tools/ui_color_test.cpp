@@ -888,7 +888,8 @@ int main(int argc, char** argv) {
             check(timeFits, "strip: \"59:59 / 59:59\" fits its room (shrunk at most to 70 %) at every Text Size");
             check(titleFull, "strip: a 20-character title shows in full at every Text Size (longer ones end in ...)");
 
-            // The music side panel's header tabs: the open tab's name fits beside its icon, shrunk at most to 75 %.
+            // The music side panel's header tabs: every word fits under its icon, with and without Library, shrunk
+            // at most to 85 %.
             bool tabsFit = true;
             for (int ti = 0; ti < 5; ++ti) {
                 {
@@ -898,16 +899,18 @@ int main(int argc, char** argv) {
                 SettingsMenu m;
                 const float ts = m.uiTextScale();
                 float worst = 1.0f;
-                for (int i = 0; i < pixelvr::kMusicPanelTabs; ++i) {
-                    const pixelvr::MusicPanelLayout pl = pixelvr::computeMusicPanelLayout(1.9f, ts, static_cast<pixelvr::MusicPanelTab>(i));
-                    const float avail = 2.0f * pl.tabHw(i) - pl.tabLabelPad - (pl.tabIcon ? pl.tabIconW : 0.0f);  // (as the renderer)
-                    const float w = uiTextWidth(reg, &bold, pl.tabLabelH / ts, ts, pixelvr::kMusicPanelTabNames[i]);
-                    worst = std::min(worst, std::min(1.0f, avail / std::max(0.001f, w)));
+                for (int tabs = pixelvr::kMusicPanelTabs - 1; tabs <= pixelvr::kMusicPanelTabs; ++tabs) {
+                    const pixelvr::MusicPanelLayout pl = pixelvr::computeMusicPanelLayout(1.9f, ts, tabs);
+                    for (int i = 0; i < tabs; ++i) {
+                        const float avail = 2.0f * pl.tabHw(i) - pl.tabLabelPad;  // (as the renderer)
+                        const float w = uiTextWidth(reg, &bold, pl.tabLabelH / ts, ts, pixelvr::musicPanelTabLabel(i, tabs));
+                        worst = std::min(worst, std::min(1.0f, avail / std::max(0.001f, w)));
+                    }
                 }
-                tabsFit = tabsFit && worst >= 0.75f;
+                tabsFit = tabsFit && worst >= 0.85f;
                 std::printf("      Text Size %s side panel tabs: smallest label scale x%.2f\n", kSizes[ti], worst);
             }
-            check(tabsFit, "side panel: Now Playing / Queue / Lyrics / Library fit as the open tab (shrunk at most to 75 %) at every Text Size");
+            check(tabsFit, "side panel: the tabs' words fit under their icons (shrunk at most to 85 %) at every Text Size");
 
             // The maximized music screen (MAXIMIZED_PLAYER_REWORK): on a big near, a small far and a tall screen,
             // its tab labels, "Minimize" and "Save as new..." fit as drawn (shrunk at most to 85 %), every
@@ -951,7 +954,7 @@ int main(int argc, char** argv) {
                         const bool tiny = ml.cls == pixelvr::MusicScreenClass::Tiny;
                         for (int i = 0; i < 3; ++i) {
                             const char* name = (i == 0 && S.tabShort) ? "Now" : pixelvr::kMusicPanelTabNames[i];
-                            const float room = S.tabR[i] - S.tabL[i] - 2.0f * S.tabInset - S.tabLabelPad;
+                            const float room = S.tabR[i] - S.tabL[i] - 2.0f * S.tabInset - S.tabLabelPad - S.tabIconW;
                             const float v = k(room, headingWidth(S.tabLabelH, name));
                             if (tiny) {
                                 tinyWorst = std::min(tinyWorst, v);

@@ -580,11 +580,17 @@ constexpr float kMiniStripCy = -kPanelTop - 0.5f * kMiniStripH;
 constexpr float kMiniStripCoverX = -0.832f;
 constexpr float kMiniStripCoverHalf = 0.028f;
 constexpr float kMiniStripTextL = -0.790f;
-constexpr float kMiniStripTextR = 0.320f;
-// |<, || / >, >|, Open the side panel, Stop the music.
-constexpr float kMiniStripBtnX[5] = {0.400f, 0.500f, 0.600f, 0.720f, 0.840f};
+constexpr float kMiniStripTextR = 0.230f;
+// |<, || / >, >|, Music (opens the side panel: a wide pill with its word), Stop the music.
+constexpr float kMiniStripBtnX[5] = {0.300f, 0.394f, 0.488f, 0.652f, 0.840f};
 constexpr float kMiniStripBtnR = 0.031f;
 constexpr float kMiniStripBtnHitR = 0.040f;
+constexpr int kMiniStripMusic = 3;
+constexpr float kMiniStripMusicHw = 0.106f;
+inline constexpr float miniStripHitHw(int i) { return i == kMiniStripMusic ? kMiniStripMusicHw + 0.009f : kMiniStripBtnHitR; }
+static_assert(kMiniStripBtnX[2] + kMiniStripBtnHitR < kMiniStripBtnX[3] - miniStripHitHw(3) &&
+                  kMiniStripBtnX[3] + miniStripHitHw(3) < kMiniStripBtnX[4] - kMiniStripBtnHitR,
+              "the hub strip's Music pill reaches its neighbours");
 static_assert(kMiniStripTextR < kMiniStripBtnX[0] - kMiniStripBtnHitR, "the hub strip's title reaches its |<");
 static_assert(kMiniStripBtnX[4] + kMiniStripBtnHitR <= kPanelW - 0.01f, "the hub strip's X leaves the hub");
 static_assert(kMiniStripBtnHitR <= 0.5f * kMiniStripH, "the hub strip's buttons reach out of it");
@@ -4541,7 +4547,7 @@ void VulkanRenderer::updatePointer() {
             const int ids[5] = {kMiniPlayerPrevious, kMiniPlayerPlayPause, kMiniPlayerNext, kMiniPlayerRestore,
                                 kMiniPlayerClose};
             for (int i = 0; i < 5; ++i) {
-                if (std::fabs(hx - hub::kMiniStripBtnX[i]) <= hub::kMiniStripBtnHitR &&
+                if (std::fabs(hx - hub::kMiniStripBtnX[i]) <= hub::miniStripHitHw(i) &&
                     std::fabs(hyy - hub::kMiniStripCy) <= hub::kMiniStripBtnHitR) {
                     pointerButton_ = ids[i];
                     break;
@@ -4927,7 +4933,7 @@ void VulkanRenderer::updatePointer() {
             if (px >= musicPanelVisL_ && px <= pl.hw && std::fabs(py) <= pl.hh) {
                 hitHere(world.x, world.y, world.z);
                 const MusicView& mv = musicViews_[kMusicPanelViewSlot];
-                const MusicPanelTab tab = static_cast<MusicPanelTab>(std::clamp(musicPanel_.tab, 0, kMusicPanelTabs - 1));
+                const MusicPanelTab tab = static_cast<MusicPanelTab>(std::clamp(musicPanel_.tab, 0, musicPanelTabCount() - 1));
                 const MusicQueueState qs{mv.count, mv.current, mv.playedFolded, mv.firstItem};
                 int id = hitTestMusicPanel(pl, tab, px, py, qs, !mv.playlistName.empty(),
                                            mv.lyricsSynced && mv.lyricScrolled, musicLyricsOnlineShown(mv),
@@ -5807,8 +5813,7 @@ void VulkanRenderer::updateMusicPanelState() {
     const PanelPlacement placement = computePanelPlacement(
         uiDistance_, projectionMode_ == ProjectionMode::Flat, uiFollowMode_, screenPivot_, screenForward_, screenYaw_,
         recenterPitch_, sphereFollowInit_ ? sphereFollowYaw_ : screenYaw_);
-    musicPanelLayout_ = computeMusicPanelLayout(placement.dist, uiTextScale_,
-                                                static_cast<MusicPanelTab>(std::clamp(musicPanel_.tab, 0, kMusicPanelTabs - 1)));
+    musicPanelLayout_ = computeMusicPanelLayout(placement.dist, uiTextScale_);
     musicAdaptive_[kMusicPanelViewSlot] = {MusicScreenClass::Wide, true};  // (the panel's layout has no class)
     musicQueueLayouts_[kMusicPanelViewSlot] = musicPanelLayout_.queue;
     if (!musicPanelDrawn_ && musicHoverSlot_ == kMusicPanelViewSlot) {
@@ -9283,13 +9288,12 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
         bindPipe(uiPipeline_);
     };
     // The song that is heard: three bars, moving a few steps a second.
-    auto drawPlayingBars = [&](const Mat4& vp, float cx, float cy, bool paused) {
+    auto drawPlayingBars = [&](const Mat4& vp, float cx, float cy, bool paused, float half = 0.013f) {
         const double t = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
         const double step = std::floor(t * 3.0);
-        constexpr float half = 0.013f;
         for (int b = 0; b < 3; ++b) {
             const float k = paused ? (b == 1 ? 0.55f : 0.35f) : 0.30f + 0.65f * static_cast<float>(0.5 + 0.5 * std::sin(step * 1.7 + b * 2.1));
-            drawUiElement(vp, cx + (static_cast<float>(b) - 1.0f) * 0.009f, cy - half + k * half, 0.0026f, k * half, UiShape::RoundedBox,
+            drawUiElement(vp, cx + (static_cast<float>(b) - 1.0f) * 0.69f * half, cy - half + k * half, 0.2f * half, k * half, UiShape::RoundedBox,
                           accentTextCol, 1.0f);
         }
     };
@@ -9334,12 +9338,20 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
     };
     // One segmented tab control (a well with the open segment lit): segments [l[i], r[i]] at cy, half height hh.
     // `disabled`: a segment that cannot open (dim label, no hover look).
+    struct MusicTabIcons {
+        float halfSize = 0.0f;  // 0: words only
+        bool stacked = false;   // the icon (centre `y`) over its word (centre `labelY`), else left of it
+        float y = 0.0f, labelY = 0.0f;
+        float room = 0.0f;      // beside the word: the width it takes
+    };
     auto drawSegTabs = [&](const Mat4& vp, const float* l, const float* r, int n, float cy, float hh, float inset,
                            const char* const* labels, int active, int hovered, unsigned disabled, float labelH,
-                           float labelPad) {
+                           float labelPad, const MusicTabIcons& icons) {
         const float hair = std::max(0.0012f, 0.035f * hh);
-        drawBox(vp, 0.5f * (l[0] + r[n - 1]), cy, 0.5f * (r[n - 1] - l[0]), hh, glassWellT.data(), tok::kRadiusPill,
-                hair, kGlassRimFaint);
+        const float wellR = icons.stacked ? 0.55f * hh : tok::kRadiusPill;  // (icon over word: no round ends)
+        const float segR = icons.stacked ? wellR - inset : tok::kRadiusPill;
+        drawBox(vp, 0.5f * (l[0] + r[n - 1]), cy, 0.5f * (r[n - 1] - l[0]), hh, glassWellT.data(), wellR, hair,
+                kGlassRimFaint);
         const auto litC = tok::accentTint(themeAccentCol, false);
         const auto litHovC = tok::accentTint(themeAccentCol, true);
         const float accentRim[4] = {themeAccentCol[0], themeAccentCol[1], themeAccentCol[2], 0.75f};
@@ -9350,23 +9362,38 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
             const float sh = hh - inset;
             const bool off = (disabled >> i) & 1u;
             if (i == active) {
-                drawGlow(vp, cx, cy, hw, sh, 0.35f * sh, glow);
-                drawBox(vp, cx, cy, hw, sh, i == hovered ? litHovC.data() : litC.data(), tok::kRadiusPill,
-                        1.5f * hair, accentRim);
+                drawGlow(vp, cx, cy, hw, sh, 0.35f * sh, glow, std::min(1.0f, relM(segR, hw, sh)));
+                drawBox(vp, cx, cy, hw, sh, i == hovered ? litHovC.data() : litC.data(), segR, 1.5f * hair, accentRim);
             } else if (i == hovered && !off) {
-                drawBox(vp, cx, cy, hw, sh, glassCardHoverT.data(), tok::kRadiusPill, hair, kGlassRimFaint);
+                drawBox(vp, cx, cy, hw, sh, glassCardHoverT.data(), segR, hair, kGlassRimFaint);
             }
         }
         const float lh = fontAtlas_.lineHeight > 0.0f ? fontAtlas_.lineHeight : 1.0f;
+        const bool beside = icons.halfSize > 0.0f && !icons.stacked;
+        float iconAt[kMusicPanelTabs] = {};
         withHeadingFont([&] {
             for (int i = 0; i < n; ++i) {
-                const float room = r[i] - l[i] - 2.0f * inset - labelPad;
+                const float iconW = beside ? icons.room : 0.0f;
+                const float room = r[i] - l[i] - 2.0f * inset - labelPad - iconW;
                 const float sc = fitScale(labelH / lh, room, labels[i], 0.55f);
                 const bool off = (disabled >> i) & 1u;
-                drawFitCentered(0.5f * (l[i] + r[i]), cy, room + 0.002f, sc,
+                const float mid = 0.5f * (l[i] + r[i]);
+                iconAt[i] = beside ? mid - 0.5f * (std::min(room, measureString(sc, labels[i])) + iconW) + icons.halfSize : mid;
+                drawFitCentered(mid + 0.5f * iconW, icons.stacked ? icons.labelY : cy, room + 0.002f, sc,
                                 off ? textDisabledCol : i == active ? themeTextCol : textSecondaryCol, labels[i]);
             }
         });
+        if (icons.halfSize > 0.0f) {
+            // One icon per tab: Now Playing, Queue, Lyrics, Library.
+            constexpr UiShape kShapes[kMusicPanelTabs] = {UiShape::Note, UiShape::PlayQueue, UiShape::Microphone, UiShape::Books};
+            flushText();
+            bindPipe(uiPipeline_);
+            for (int i = 0; i < n; ++i) {
+                const bool off = (disabled >> i) & 1u;
+                drawUiElement(vp, iconAt[i], icons.stacked ? icons.y : cy, icons.halfSize, icons.halfSize, kShapes[i],
+                              off ? textDisabledCol : i == active ? accentTextCol : i == hovered ? themeTextCol : textSecondaryCol);
+            }
+        }
     };
     // A timeline: the track, the played part in the accent, the knob always shown (it is seekable).
     auto drawMusicTimeline = [&](const Mat4& vp, float l, float r, float cy, float hh, float knobR, float frac,
@@ -10378,7 +10405,8 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
             }
             const char* const names[3] = {S.tabShort ? "Now" : "Now Playing", "Queue", "Lyrics"};
             drawSegTabs(vp, S.tabL, S.tabR, 3, S.barY, S.barHh, S.tabInset, names, static_cast<int>(shown), hovTab,
-                        tiny ? 6u : 0u, S.tabLabelH, S.tabLabelPad);
+                        tiny ? 6u : 0u, S.tabLabelH, S.tabLabelPad,
+                        MusicTabIcons{0.5f * S.tabIconH, false, 0.0f, 0.0f, S.tabIconW});
             flushText();
             bindPipe(uiPipeline_);
             if (mv.canMinimize) {
@@ -10912,7 +10940,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
         const MusicPanelLayout& pl = musicPanelLayout_;
         const MusicView& mv = musicViews_[kMusicPanelViewSlot];
         const MusicPanel& mp = musicPanel_;
-        const MusicPanelTab tab = static_cast<MusicPanelTab>(std::clamp(mp.tab, 0, kMusicPanelTabs - 1));
+        const MusicPanelTab tab = static_cast<MusicPanelTab>(std::clamp(mp.tab, 0, musicPanelTabCount() - 1));
         int hovSlot = -1;
         const int hovId = musicHover(hovSlot);
         const bool hovHere = hovSlot == kMusicPanelViewSlot;
@@ -10948,35 +10976,16 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
         }
         // Header (R1): the segmented tab well (the open tab lit), then Keep visible / Maximize / Close, a divider.
         {
-            // (The open tab shows its icon and name, the others their icon; a hovered one says its name below.)
             int hovTab = -1;
-            for (int i = 0; i < kMusicPanelTabs; ++i) {
+            const char* names[kMusicPanelTabs] = {};
+            for (int i = 0; i < pl.tabs; ++i) {
                 if (hovered(kMusicPanelTabIds[i])) hovTab = i;
+                names[i] = musicPanelTabLabel(i, pl.tabs);
             }
-            const int open = static_cast<int>(tab);
-            const char* names[kMusicPanelTabs] = {"", "", "", ""};
             curTextVp = &vpL;
             curTextBend = 0.0f;
-            drawSegTabs(vpL, pl.tabL, pl.tabR, kMusicPanelTabs, pl.headerY, pl.tabHh, pl.tabGap, names, open, hovTab, 0u,
-                        pl.tabLabelH, pl.tabLabelPad);
-            const float iconW = pl.tabIcon ? pl.tabIconW : 0.0f;
-            const float room = 2.0f * pl.tabHw(open) - pl.tabLabelPad - iconW;
-            float labelL = 0.0f;
-            withHeadingFont([&] {
-                const float sc = fitScale(pl.tabLabelH / lineH, room, kMusicPanelTabNames[open], 0.60f);
-                const float w = std::min(room, measureString(sc, kMusicPanelTabNames[open]));
-                labelL = pl.tabCx(open) - 0.5f * (w + iconW) + iconW;
-                drawFit(labelL, pl.headerY, room + 0.002f, sc, themeTextCol, kMusicPanelTabNames[open]);
-            });
-            flushText();
-            bindPipe(uiPipeline_);
-            const UiShape icons[kMusicPanelTabs] = {UiShape::Note, UiShape::List, UiShape::Lyrics, UiShape::Disc};
-            for (int i = 0; i < kMusicPanelTabs; ++i) {
-                if (i == open && !pl.tabIcon) continue;
-                const float x = i == open ? labelL - iconW + tok::kIconS : pl.tabCx(i);
-                const float hs = i == open ? tok::kIconS : tok::kIconM;
-                drawUiElement(vpL, x, pl.headerY, hs, hs, icons[i], i == open ? accentTextCol : i == hovTab ? themeTextCol : textSecondaryCol);
-            }
+            drawSegTabs(vpL, pl.tabL, pl.tabR, pl.tabs, pl.headerY, pl.tabHh, pl.tabGap, names, static_cast<int>(tab), hovTab,
+                        0u, pl.tabLabelH, pl.tabLabelPad, MusicTabIcons{pl.tabIconHs, true, pl.tabIconY, pl.tabLabelY, 0.0f});
         }
         const int headIds[3] = {kMusicHitPanelPin, kMusicHitPanelMaximize, kMusicHitPanelClose};
         const UiShape headIcons[3] = {UiShape::Pin, UiShape::Maximize, UiShape::Close};
@@ -11125,11 +11134,6 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
         {
             const char* tip = nullptr;
             float tipX = 0.0f;
-            for (int i = 0; i < kMusicPanelTabs; ++i) {
-                if (i == static_cast<int>(tab) || !hovered(kMusicPanelTabIds[i])) continue;
-                tip = kMusicPanelTabNames[i];
-                tipX = pl.tabCx(i);
-            }
             if (hovered(kMusicHitPanelPin)) {
                 tip = mp.pinned ? "Pinned \xC2\xB7 click to fade with the controls" : "Keep visible";
                 tipX = pl.headerBtnX[0];
@@ -15223,7 +15227,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                                        themeAccentCol[2] * 0.35f, 0.98f};
             const float ch = hb::kMiniStripCoverHalf;
             drawBox(vpPanel, hb::kMiniStripCoverX, cy, ch, ch, coverBg, tok::kRadiusS, tok::kBorderRest, kGlassRimFaint);
-            drawUiElement(vpPanel, hb::kMiniStripCoverX, cy, 0.017f, 0.017f, UiShape::Play, accentTextCol);
+            drawUiElement(vpPanel, hb::kMiniStripCoverX, cy, 0.017f, 0.017f, UiShape::Note, accentTextCol);
             const CardThumbnail& miniArt = cardThumbs_[kMiniPlayerThumbSlot];
             if (miniArt.ready && miniArt.path == miniPlayer_.cover && miniArt.set != VK_NULL_HANDLE &&
                 thumbPipeline_ != VK_NULL_HANDLE) {
@@ -15254,13 +15258,32 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                 {kMiniPlayerPrevious, UiShape::SkipBack},
                 {kMiniPlayerPlayPause, miniPlayer_.paused ? UiShape::Play : UiShape::Pause},
                 {kMiniPlayerNext, UiShape::SkipFwd},
-                {kMiniPlayerRestore, UiShape::List},  // (opens the side panel next to the dock)
+                {kMiniPlayerRestore, UiShape::Note},  // (Music: opens the side panel next to the dock)
                 {kMiniPlayerClose, UiShape::Stop}};       // (a square: not the hub's own X)
             const float hovRim[4] = {themeAccentCol[0], themeAccentCol[1], themeAccentCol[2], 1.0f};
             const float hovGlow[4] = {themeAccentCol[0], themeAccentCol[1], themeAccentCol[2], tok::kGlowAlpha};
             for (int i = 0; i < 5; ++i) {
                 const float x = hb::kMiniStripBtnX[i], r = hb::kMiniStripBtnR;
                 const bool hov = pointerButton_ == controls[i].id;
+                if (i == hb::kMiniStripMusic) {
+                    // Note, "Music" and the bars of what sounds (still while paused): lit like an open tab.
+                    const float hw = hb::kMiniStripMusicHw;
+                    if (hov) drawGlow(vpPanel, x, cy, hw, r, tok::kGlowSpread, hovGlow);
+                    const float litRim[4] = {themeAccentCol[0], themeAccentCol[1], themeAccentCol[2], hov ? 1.0f : 0.75f};
+                    drawBox(vpPanel, x, cy, hw, r, tok::accentTint(themeAccentCol, hov).data(), tok::kRadiusPill,
+                            hov ? tok::kBorderStrong : tok::kBorderRest, litRim);
+                    const float noteX = x - hw + 0.018f + tok::kIconM, barsX = x + hw - 0.018f - 0.012f;
+                    drawUiElement(vpPanel, noteX, cy, tok::kIconM, tok::kIconM, UiShape::Note, accentTextCol);
+                    drawPlayingBars(vpPanel, barsX, cy, miniPlayer_.paused);
+                    const float tl = noteX + tok::kIconM + 0.007f, tr = barsX - 0.012f - 0.007f;
+                    withHeadingFont([&] {
+                        drawFitCentered(0.5f * (tl + tr), cy, tr - tl + 0.002f, fitScale(scCaption, tr - tl, "Music", 0.7f),
+                                        themeTextCol, "Music");
+                    });
+                    flushText();
+                    bindPipe(uiPipeline_);
+                    continue;
+                }
                 if (hov) drawGlow(vpPanel, x, cy, r, r, tok::kGlowSpread, hovGlow);
                 drawBox(vpPanel, x, cy, r, r, hov ? glassCardHoverT.data() : glassControlT.data(), tok::kRadiusPill,
                         hov ? tok::kBorderStrong : tok::kBorderRest, hov ? hovRim : kGlassRimFaint);
