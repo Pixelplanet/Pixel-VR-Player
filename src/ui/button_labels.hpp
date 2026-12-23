@@ -38,6 +38,7 @@ struct ButtonLabelState {
     bool musicOnly = false;        // ... in the background with no screen open (the music-only dock: no size, no distance)
     bool sphere = false;           // 360 / 180 projection
     bool panShift = false;         // a bumper held: 360 / 180 pans and tilts the view, flat video changes size
+    bool lookAround = false;       // watching: Options shows the real room (Passthrough Button)
     bool controlsVisible = false;  // the player controls are shown (Back hides them)
     // The bumpers as they are held right now (Previous = left, Next = right on the defaults). While
     // one is held its hand's buttons act as the other hand's (XrContext's shift): the cards then show

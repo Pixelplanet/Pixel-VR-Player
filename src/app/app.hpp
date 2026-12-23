@@ -37,6 +37,7 @@
 #include "app/filmstrip.hpp"
 #include "app/folder_media.hpp"
 #include "app/frame_step_repeat.hpp"
+#include "app/look_around.hpp"
 #include "app/picture_job.hpp"
 #include "app/picture_orientation.hpp"
 #include "app/screen_join.hpp"
@@ -1011,6 +1012,7 @@ private:
         int picClipSeekPending = 0;       // frames left in which an end is not taken (a timeline seek in flight)
         bool picClipUserPaused = false;   // the user paused the slideshow on this clip: the clip holds too
         bool picClipHeld = false;         // ... and that pause is applied to its engine
+        bool picClipLookHeld = false;     // looking around stopped its engine (it goes on afterwards)
         // The clip's own engine (app/clip_engine.hpp): open() on a worker, close() on the reaper. The
         // frame thread never opens, closes or joins one, so a step / an end of clip cannot stall the view.
         ClipEngineSession<MediaEngine> clip;
@@ -1666,6 +1668,17 @@ private:
     std::string powerStateRow(double renderFps);
 
     passthrough::Blend passthroughBlend_;  // fades the room in and out (updated once a frame)
+    // The real room on a button (Options during playback): app/look_around.hpp decides, this carries it out.
+    // `raw`: the input as it was read; `gated`: the vault combo owns the buttons; `in`: what the rest gets.
+    look::LookAround look_;
+    void updateLookAround(const XrInputState& raw, bool gated, std::chrono::steady_clock::time_point now,
+                          XrInputState& in);
+    look::Source lookSource(int i);
+    static void quietForLook(XrInputState& in);
+    // Slideshows and their clips stand still: the headset is off (pause-on-removal), or looking around.
+    bool picturesHeld() const {
+        return playbackPausedForAbsence_.load(std::memory_order_relaxed) || look_.holding();
+    }
     // Benchmark mode (pixelvr --bench): the script's lines, the next one to run, the step being
     // measured (the power log's "bench" column) and what the runner waits for.
     std::string benchScriptPath_;

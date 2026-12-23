@@ -605,6 +605,110 @@ void App::pauseMediaForAbsence() {
     playbackPausedForAbsence_.store(true, std::memory_order_release);
 }
 
+look::Source App::lookSource(int i) {
+    look::Source s;
+#ifdef PIXELVR_HAVE_MEDIA
+    if (i == kBackgroundMusicSlot && backgroundRestoreSlot_ < 0) return s;
+    const ScreenState& sc = screens_[i];
+    if (!sc.open || sc.opening || sc.openAbandoned || sc.picture || sc.musicNetworkPaused) return s;
+    if (sc.web) {
+        // (A livestream that Pause Livestreams Too leaves alone plays on here as well.)
+        const BrowserHost::Media& m = webHosts_[i].media();
+        s.present = m.present && (!m.live || settings_.pauseLivestreams());
+        s.playing = s.present && !m.paused;
+        s.late = true;
+        s.key = 1;
+        return s;
+    }
+    s.present = true;
+    s.playing = !sc.engine.paused() && !sc.engine.eof();
+    s.key = std::hash<std::string>{}(sc.path);
+#else
+    (void)i;
+#endif
+    return s;
+}
+
+// Everything but Main Menu, the grips and the vault combo's own symbols: a press while looking around
+// must not seek, click or resize something that can hardly be seen.
+void App::quietForLook(XrInputState& in) {
+    const bool menu = in.mainMenu;
+    in.clearButtons();
+    in.mainMenu = menu;
+    in.select = in.selectHeld = false;
+    in.thumbstickX = in.thumbstickY = in.thumbstickLX = in.thumbstickLY = in.thumbstickRX = in.thumbstickRY = 0.0f;
+}
+
+void App::updateLookAround(const XrInputState& raw, bool gated, std::chrono::steady_clock::time_point now,
+                           XrInputState& in) {
+    static_assert(look::kSources == kBackgroundMusicSlot + 1);
+    const bool musicOnly = musicOnlyDock();
+    look::Input li;
+    li.press = raw.options && !gated && movingScreen_ < 0 && !screensUnlocked_;
+    li.play = raw.togglePlay && !gated;
+    li.wanted = settings_.passthroughButton();
+    li.offered = xr_.alphaBlendOffered();
+    li.pause = settings_.passthroughPause();
+    li.anything = musicOnly;
+    for (int i = 0; i < VulkanRenderer::kMaxVideoSlots; ++i) li.anything = li.anything || slotActive(i);
+    li.menu = settings_.isOpen() || downloadsWindow_ || actionMenu_.visible || smbModal_.active || shareLogin_.active ||
+              textEntry_.active;
+#ifdef PIXELVR_HAVE_FREETYPE
+    li.menu = li.menu || browser_.isOpen();
+#endif
+    li.away = playbackPausedForAbsence_.load(std::memory_order_relaxed) || !xr_.userPresent();
+    li.selected = musicOnly ? kBackgroundMusicSlot : (cur().picture ? -1 : selectedScreen_);
+    li.selectedPlays = !musicOnly && cur().picture && cur().show.playing();
+    li.now = std::chrono::duration<double>(now.time_since_epoch()).count();
+    for (int i = 0; i < look::kSources; ++i) li.src[i] = lookSource(i);
+    const look::Output out = look_.update(li);
+
+#ifdef PIXELVR_HAVE_MEDIA
+    for (int i = 0; i < look::kSources; ++i) {
+        if (!out.pause[i] && !out.resume[i]) continue;
+        ScreenState& sc = screens_[i];
+        if (sc.web) {
+            if (out.resume[i]) webHosts_[i].mediaPlay();
+            else webHosts_[i].pauseMedia(settings_.pauseLivestreams());
+            continue;
+        }
+        std::lock_guard<std::mutex> lock(screenPlaybackMutex_);
+        if (out.resume[i]) {  // (also when the headset was off meanwhile: this is the user's own Play)
+            sc.musicPausedForHeadset = false;
+            sc.musicPausedForVideo = false;
+        }
+        sc.engine.setPaused(out.pause[i]);
+    }
+#endif
+    if (out.refused || (out.ended && !li.offered)) {  // (or it was offered, and then refused)
+        renderer_.setDockHint("The headset doesn't offer passthrough", 4.0f);  // (the press shows the dock)
+    }
+    if (out.entered || out.ended) {
+        const int hand = renderer_.pointerHand() == 0 ? 0 : 1;
+        if (li.press) xr_.triggerHaptic(hand, 0.015f, 0.0f, 0.4f);
+        PIXELVR_LOG_INFO("Passthrough button: %s", out.entered ? "room shown" : "back");
+    }
+    if (out.entered) {
+#ifdef PIXELVR_HAVE_MEDIA
+        frameStepRepeat_.cancel();
+#endif
+        renderer_.showLookHint({});  // (the last one's place is not this one's)
+        quietForLook(in);
+    }
+    if (out.ended && li.play && !out.eatPlay) in.togglePlay = true;
+    // How to get back: at the start, and for any button that does nothing here. (Not while the combo gate is
+    // shut: nothing may answer to a combo.)
+    const bool pressed = !gated && (raw.anyButton() || raw.select);
+    if (look_.active() && (out.entered || pressed)) {
+        const char* what = musicOnly || isMusicScreen(selectedScreen_) ? "music"
+                           : cur().picture                             ? "pictures"
+                           : cur().web                                 ? "page"
+                                                                       : "video";
+        renderer_.showLookHint(buttonName(InputAction::Options) + ": Back to the " + what);
+    }
+    if ((look_.active() || out.ended) && pressed) VaultManager::instance().recordActivity(now);
+}
+
 void App::watchdogLoop() {
     using namespace std::chrono_literals;
     auto lastPresentTime = std::chrono::steady_clock::now();
@@ -3747,7 +3851,7 @@ void App::updateMusicPanel() {
     p.open = musicPanelOpen_;
     // Shown with the dock (the renderer fades it with the dock, or keeps it when pinned); never while
     // the UI is hidden by hand, a screen is moved / arranged, or a dialog / the keyboard is up.
-    p.visible = !hudDismissed_ && movingScreen_ < 0 && !screensUnlocked_ && !textEntry_.active &&
+    p.visible = !hudDismissed_ && !look_.active() && movingScreen_ < 0 && !screensUnlocked_ && !textEntry_.active &&
                 !actionMenu_.visible;
     p.pinned = musicPanelPinned_;
     p.tab = musicPanelTab_;
@@ -6168,6 +6272,8 @@ void App::updateButtonLabels(std::chrono::steady_clock::time_point nowT, bool la
     if (st.resetDefault) st.optionsWork = true;
 #endif
     st.laserOnWeb = laserOnWeb;
+    st.lookAround = settings_.passthroughButton() && xr_.alphaBlendOffered() && !screensUnlocked_ &&
+                    (slotActive(selectedScreen_) || openScreenCount() > 0 || musicOnlyDock());
     const bool musicNow = isMusicScreen(selectedScreen_);
     st.musicOnly = musicOnlyDock();
     st.mediaOpen = cur().open || musicNow || st.musicOnly;
@@ -10011,6 +10117,8 @@ int App::run() {
             // Apply controller input that renderFrame synced this frame.
             const auto nowT = std::chrono::steady_clock::now();
             XrInputState in = xr_.input();
+            const XrInputState rawIn = in;
+            if (look_.active()) quietForLook(in);  // (updateLookAround reads rawIn, once the combo gate is known)
 #ifdef PIXELVR_HAVE_MEDIA
             // Plex / Jellyfin episodes: previous / next arrows on the screen while the laser is on it.
             for (int s = 0; s < VulkanRenderer::kMaxVideoSlots; ++s) {
@@ -10209,6 +10317,7 @@ int App::run() {
             // While a new combo is being recorded only comboEdge (the symbols) and
             // Select (the Cancel row) act: no button may close or leave Settings.
             if (comboGate || recordingCombo) in.clearButtons();
+            updateLookAround(rawIn, comboGate || recordingCombo, nowT, in);
 
             // In-app keyboard (text entry). It owns all controller input while open:
             // the trigger presses the key under the laser; the stick / D-pad move a key focus
@@ -11112,8 +11221,12 @@ int App::run() {
                 pt.expectImmersive = screens_[0].openImmersive;
                 pt.dimPercent = settings_.passthroughDimming();
                 for (int k = 0; k < 3; ++k) pt.room[k] = settings_.roomColor()[k];
+                pt.look = look_.active();
+                pt.screensPercent = settings_.passthroughScreens();
+                pt.lookDimPercent = settings_.passthroughLookDimming();
                 const passthrough::Output out = passthroughBlend_.update(pt, dt);
                 renderer_.setRoomColor(out.clear);
+                renderer_.setLookAround(out.look, out.scene);
                 xr_.setAlphaBlend(out.alphaBlend);
                 settings_.setPassthroughOffered(pt.offered, xr_.alphaBlendRefused());
             }
@@ -11167,8 +11280,7 @@ int App::run() {
                 // animating like a GIF then, but a paused picture screen plays no sound).
                 const bool mute = sc.muted ||
                                   (sc.picture && sc.picClip &&
-                                   (!sc.picClipReady || !sc.show.playing() ||
-                                    playbackPausedForAbsence_.load(std::memory_order_relaxed)));
+                                   (!sc.picClipReady || !sc.show.playing() || picturesHeld()));
                 if (sc.web) {
                     webHosts_[slot].setMuted(mute);
                     webHosts_[slot].setVolume(sc.volume);
@@ -12146,7 +12258,7 @@ int App::run() {
                                         actionMenu_.visible || smbModal_.active;
                 // Controls (buttons + timeline) show only while a controller is
                 // actively moving; they fade after a few seconds of stillness.
-                renderer_.setControlBar(!barBlocked && controllersEngaged && !hudDismissed_ &&
+                renderer_.setControlBar(!barBlocked && controllersEngaged && !hudDismissed_ && !look_.active() &&
                                         (in.controllers[0].active ||
                                          in.controllers[1].active));
 #ifdef PIXELVR_ENABLE_DEPTH3D
@@ -12165,7 +12277,7 @@ int App::run() {
                     if (in.controllers[1].active) renderer_.setLaserOn(1, true);
                     else if (in.controllers[0].active) renderer_.setLaserOn(0, true);
                 }
-                const bool showLaser = (uiPanelActive || (controllersEngaged && !hudDismissed_) || kbActive);
+                const bool showLaser = (uiPanelActive || (controllersEngaged && !hudDismissed_ && !look_.active()) || kbActive);
                 // Build each controller's render state: corrected model pose,
                 // low-pass smoothed (the raw hand pose jitters), while the aim
                 // pose stays raw so the laser remains responsive.
@@ -14317,7 +14429,7 @@ int App::run() {
                                               bgDock->engine.paused())
                                            : (cur().open && curPaused()) || cur().opening || cur().musicNetworkPaused;
                 const bool controlsUp =
-                    (slotActive(selectedScreen_) || bgDock != nullptr) && !hudDismissed_ &&
+                    (slotActive(selectedScreen_) || bgDock != nullptr) && !hudDismissed_ && !look_.active() &&
                     (paused || (controllersEngaged && (in.controllers[0].active ||
                                                        in.controllers[1].active)));
                 float progress = 0.0f;

@@ -902,6 +902,11 @@ public:
     void setRoomColor(const float rgba[4]) {
         for (int k = 0; k < 4; ++k) clearColor_[k] = rgba[k];
     }
+    // Looking around (passthrough::Output::look / ::scene). Above 0 every screen is drawn into the eye
+    // picture instead of its own layer, all of it at `scene`'s opacity.
+    void setLookAround(float look, float scene) { look_ = look, lookScene_ = scene; }
+    // A few words in front of the viewer for a moment (only drawn while looking around).
+    void showLookHint(const std::string& text);
     void setAmbilightIntensity(float intensity) {
         ambilightIntensity_ = intensity < 0.0f ? 0.0f : (intensity > 1.0f ? 1.0f : intensity);
     }
@@ -1634,7 +1639,8 @@ private:
                                                          VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT,
                        bool fade = false,  // fade: multiplies the target by the source alpha
                        // Depth test (never write) with this compare op; MAX_ENUM = no test.
-                       VkCompareOp depthCompare = VK_COMPARE_OP_MAX_ENUM);
+                       VkCompareOp depthCompare = VK_COMPARE_OP_MAX_ENUM,
+                       bool under = false);  // under: draws behind what the target holds (premultiplied)
     struct VideoSlot;
     // --- Single-sampled eye pass (360/180) -------------------------------
     // In immersive projection the eye pass renders straight into the
@@ -2195,6 +2201,11 @@ private:
                       const math::Mat4& ortho, uint32_t& glyphCursor);
     void drawScreenOverlay(int slot, float ax, const math::Mat4& ortho, uint32_t& glyphCursor, int eye = 0,
                            int stereo = 0);  // stereo: 0 mono, 1 side by side, 2 top / bottom
+    // Where drawScreenOverlay draws: a screen's own image (3, its glyph buffer) or an eye picture (0 / 1),
+    // there bent like the screen.
+    int overlayGlyphs_ = 3;
+    float overlayBend_ = 0.0f;
+    VkPipeline overlayPipe(VkPipeline p) const;
     int musicHoverId_ = kMusicNone;
     std::string hudFormat_ = "2D Flat";
     std::string hudAudio_ = "Audio";
@@ -2879,6 +2890,19 @@ private:
     GpuTimes tsRecent_;
 
     float clearColor_[4] = {0.02f, 0.02f, 0.05f, 1.0f};
+    // Looking around (setLookAround).
+    static constexpr float kLookHintTextH = 0.045f, kLookHintDist = 1.3f;  // metres
+    static constexpr int kLookHintMs = 4000;
+    float look_ = 0.0f, lookScene_ = 1.0f;
+    std::string lookHint_;
+    std::chrono::steady_clock::time_point lookHintFrom_{}, lookHintUntil_{};
+    bool lookHintPlaced_ = false;
+    math::Mat4 lookHintModel_{};
+    VkPipeline lookVeilPipeline_ = VK_NULL_HANDLE, lookUnderPipeline_ = VK_NULL_HANDLE;
+    VkPipeline lookVeilPipeline1x_ = VK_NULL_HANDLE, lookUnderPipeline1x_ = VK_NULL_HANDLE;
+    bool lookDrawn() const;
+    float lookHintAlpha() const;
+    void placeLookHint(const XrView* views, uint32_t viewCount);
     bool dmabufCapable_ = false;
     bool queueFamilyForeign_ = false;
     PFN_vkGetMemoryFdPropertiesKHR getMemoryFdProperties_ = nullptr;

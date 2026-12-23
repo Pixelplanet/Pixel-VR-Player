@@ -1,7 +1,9 @@
 // Passthrough without a headset: the decision helper (xr/passthrough_blend.hpp) in every combination, the
 // premultiplied alpha it relies on, the menu backing's contrast, and the alpha the eye-pass shaders and
-// pipelines write (read from their sources). Exit code 0 = all checks passed.
+// pipelines write (read from their sources). And looking around, the same room on a button: how the screens
+// fade for it, and who pauses and goes on (app/look_around.hpp). Exit code 0 = all checks passed.
 // Usage: passthrough_test [source tree]
+#include "app/look_around.hpp"
 #include "gfx/ui_tokens.hpp"
 #include "ui/ui_colors.hpp"
 #include "xr/passthrough_blend.hpp"
@@ -256,6 +258,282 @@ void alphaChecks() {
     check(opaqueStays, "opaque things stay opaque, and a solid background never becomes transparent");
 }
 
+// The room on a button: over everything, 180 / 360 too, whatever the setting for the permanent room says.
+void lookChecks() {
+    std::printf("Looking around, the picture:\n");
+    bool offSame = true, inTime = true, valid = true, monotonic = true, exactAgain = true, colourGone = true;
+    for (const auto& room : kRooms) for (pt::Content c : kContents) for (bool always : {false, true})
+    for (int screens : pt::kScreenSteps) for (int dim : {0, 40, 90}) {
+        pt::Input in = input(always, true, c, 30, room);
+        in.screensPercent = screens;
+        in.lookDimPercent = dim;
+        pt::Blend b, plain;
+        const pt::Output before = settle(b, in), ref = settle(plain, input(always, true, c, 30, room));
+        offSame = offSame && before.look == 0.0f && before.scene == 1.0f && before.alphaBlend == ref.alphaBlend &&
+                  before.clear[0] == ref.clear[0] && before.clear[3] == ref.clear[3];
+        for (bool on : {true, false}) {
+            in.look = on;
+            pt::Output o, last = on ? before : settle(b, [&] { pt::Input i = in; i.look = true; return i; }());
+            float t = 0.0f;
+            while (t < pt::kFadeSec + 0.03f) {
+                o = b.update(in, 1.0f / 72.0f);
+                t += 1.0f / 72.0f;
+                monotonic = monotonic && (on ? o.look >= last.look && o.scene <= last.scene : o.look <= last.look && o.scene >= last.scene) &&
+                            std::fabs(o.scene - last.scene) < 0.07f && std::fabs(o.clear[3] - last.clear[3]) < 0.07f;
+                valid = valid && (o.alphaBlend || (o.clear[3] == 1.0f && o.look == 0.0f));
+                for (int k = 0; k < 3; ++k) valid = valid && o.clear[k] >= 0.0f && o.clear[k] <= o.clear[3] + 1e-6f;
+                last = o;
+            }
+            if (on) {
+                inTime = inTime && o.look == 1.0f && o.alphaBlend && near(o.scene, 0.01f * screens) && near(o.clear[3], 0.01f * dim);
+                colourGone = colourGone && o.clear[0] == 0.0f && o.clear[2] == 0.0f;
+            } else {
+                exactAgain = exactAgain && o.look == 0.0f && o.scene == 1.0f && o.alphaBlend == before.alphaBlend &&
+                             o.clear[0] == before.clear[0] && o.clear[3] == before.clear[3];
+            }
+        }
+    }
+    check(offSame, "not looking around: exactly what the settings alone give");
+    check(inTime, "on: within 0.28 s the screens at their setting, the room at its dimming; flat, 180 and 360");
+    check(colourGone, "... without a trace of the Room colour");
+    check(monotonic, "in and out evenly, no jump and no step back");
+    check(valid, "... premultiplied at every step, never transparent without ALPHA_BLEND");
+    check(exactAgain, "off again: bit for bit as before");
+    {
+        pt::Blend b;
+        pt::Input in = input(false, true, pt::Content::Sphere360, 30, kRooms[0]);
+        in.look = true;
+        settle(b, in);
+        in.offered = false;
+        const pt::Output o = b.update(in, 0.001f);
+        check(isToday(o, kRooms[0]) && o.look == 0.0f && o.scene == 1.0f, "refused by the runtime meanwhile: solid from the next frame on");
+    }
+    const int asked[] = {-3, 0, 4, 6, 14, 16, 27, 28, 42, 43, 50, 51, 2000000000, -2000000000};
+    const int given[] = {0, 0, 0, 10, 10, 20, 20, 35, 35, 50, 50, 50, 50, 0};
+    bool corrected = pt::correctedScreens(pt::kScreensDefault) == pt::kScreensDefault;
+    for (int i = 0; i < 14; ++i) corrected = corrected && pt::correctedScreens(asked[i]) == given[i];
+    check(corrected, "Screens in Passthrough: only its own steps, everything else to the nearest");
+
+    // What reaches the compositor, against "the scene as it always was, seen through at `scene`".
+    bool same = true, premult = true;
+    for (float scene : {0.0f, 0.2f, 0.7f, 1.0f}) for (float clearA : {0.0f, 0.3f, 1.0f})
+    for (float a : {0.0f, 0.4f, 1.0f}) for (float col : {0.0f, 0.5f, 1.0f}) for (float camera : {0.0f, 1.0f}) {
+        const float clearC = 0.05f * clearA;
+        const Px drawn = over({0.0f, 0.0f}, col, a);  // a glow (soft) or a screen (solid) on nothing
+        const Px eye{pt::sceneOver(drawn.c, drawn.a, scene, clearC), pt::sceneOver(drawn.a, drawn.a, scene, clearA)};
+        const float room = clearC + camera * (1.0f - clearA);
+        const float want = col * a * scene + room * (1.0f - a * scene);
+        same = same && near(eye.c + camera * (1.0f - eye.a), want);
+        premult = premult && eye.c <= eye.a + 1e-6f && eye.a <= 1.0f + 1e-6f;
+    }
+    check(same, "eye picture over the camera = the scene at that opacity over the dimmed room");
+    check(premult, "... premultiplied");
+}
+
+namespace lk = pixelvr::look;
+// A made-up player: four sources that do what they are told, a web page one that answers late.
+struct Player {
+    lk::LookAround look;
+    lk::Input in;
+    double late = 0.0;  // seconds until a page says what it does
+    struct Late { double at; bool playing; };
+    std::vector<Late> page;
+    int pauses = 0, resumes = 0;
+
+    Player() {
+        in.wanted = in.offered = in.anything = true;
+        in.selected = 0;
+        for (int i = 0; i < lk::kSources; ++i) in.src[i].key = static_cast<std::uint64_t>(i + 1);
+    }
+    void open(int i, bool playing) { in.src[i].present = true, in.src[i].playing = playing; }
+    lk::Output frame(bool press = false, bool play = false) {
+        in.now += 1.0 / 72.0;
+        for (std::size_t k = 0; k < page.size(); ++k) {
+            if (page[k].at <= in.now) in.src[2].playing = page[k].playing;
+        }
+        while (!page.empty() && page.front().at <= in.now) page.erase(page.begin());
+        in.press = press, in.play = play;
+        const lk::Output o = look.update(in);
+        in.press = in.play = false;
+        for (int i = 0; i < lk::kSources; ++i) {
+            if (!o.pause[i] && !o.resume[i]) continue;
+            (o.pause[i] ? pauses : resumes)++;
+            if (i == 2 && late > 0.0) page.push_back({in.now + late, o.resume[i]});
+            else in.src[i].playing = o.resume[i];
+        }
+        return o;
+    }
+    void run(int frames) { for (int i = 0; i < frames; ++i) frame(); }
+    std::string playing() const {
+        std::string s;
+        for (const lk::Source& x : in.src) s += x.present ? (x.playing ? '>' : '=') : '.';
+        return s;
+    }
+};
+
+void lookStateChecks() {
+    std::printf("Looking around, who pauses and goes on:\n");
+    {
+        bool ok = true;  // every mix of nothing / paused / playing on the four sources
+        for (int mix = 0; mix < 81; ++mix) {
+            Player p;
+            for (int i = 0, m = mix; i < 4; ++i, m /= 3) if (m % 3) p.open(i, m % 3 == 2);
+            const std::string before = p.playing();
+            const lk::Output on = p.frame(true);
+            p.run(50);
+            const std::string during = p.playing();
+            ok = ok && on.entered && p.look.active() && p.look.holding() && during.find('>') == std::string::npos;
+            const lk::Output off = p.frame(true);
+            p.run(3);
+            ok = ok && off.ended && !p.look.active() && !p.look.holding() && p.playing() == before && p.pauses == p.resumes;
+        }
+        check(ok, "Y pauses all that plays, Y again starts exactly that (81 mixes); what the user had paused stays paused");
+    }
+    {
+        Player p;
+        p.open(0, true);
+        p.in.pause = false;
+        p.frame(true);
+        const bool on = p.look.active() && !p.look.holding() && p.playing() == ">...";
+        p.in.pause = true;  // (as it was when it began)
+        p.run(5);
+        const lk::Output o = p.frame(false, true);
+        check(on && p.playing() == ">..." && p.pauses == 0 && o.ended && o.eatPlay, "Pause in Passthrough off: nothing is paused; Play only leads back");
+    }
+    {
+        Player p;
+        p.open(0, true);
+        p.open(1, false);
+        p.frame(true);
+        const lk::Output held = p.frame(false, true);
+        Player q;
+        q.open(0, false);
+        q.open(1, true);
+        q.frame(true);
+        const lk::Output other = q.frame(false, true);
+        check(held.ended && held.eatPlay && p.playing() == ">=..", "Play, the selected video was playing: back, and it plays (not paused again)");
+        check(other.ended && !other.eatPlay && other.resume[1], "Play, the user had paused it: back, and Play is Play");
+        Player s;  // (a picture screen)
+        s.in.selected = -1;
+        s.in.selectedPlays = true;
+        s.frame(true);
+        const bool runs = s.frame(false, true).eatPlay;
+        s.in.selectedPlays = false;
+        s.frame(true);
+        check(runs && !s.frame(false, true).eatPlay, "... the same for a slideshow that ran, or did not");
+    }
+    {
+        Player p;
+        p.open(0, true);
+        p.frame(true);
+        p.in.menu = true;
+        const lk::Output o = p.frame();
+        const bool ended = o.ended && p.playing() == ">...";
+        const lk::Output again = p.frame(true);
+        check(ended && !again.entered && !p.look.active(), "the hub, Settings, a dialog or the keyboard opens: over, all goes on; Y is theirs then");
+    }
+    {
+        Player p;
+        p.in.anything = false;
+        const bool empty = !p.frame(true).entered;
+        p.in.anything = true;
+        p.in.wanted = false;
+        const lk::Output off = p.frame(true);
+        p.in.wanted = true;
+        p.in.offered = false;
+        const lk::Output none = p.frame(true);
+        check(empty && !off.entered && !off.refused && !none.entered && none.refused,
+              "nothing open, or the setting off: nothing happens; not offered by the headset: only the notice");
+        p.in.offered = true;
+        p.open(0, true);
+        p.frame(true);
+        p.in.offered = false;
+        const lk::Output refused = p.frame();
+        p.in.offered = true;
+        p.frame(true);
+        p.in.wanted = false;
+        const lk::Output cut = p.frame();
+        check(refused.ended && !refused.refused && cut.ended && p.playing() == ">...", "refused by the runtime or switched off meanwhile: over, all goes on");
+    }
+    {
+        Player p;  // a file is still opening when Y is pressed
+        p.open(1, true);
+        p.frame(true);
+        p.run(40);
+        p.open(0, true);
+        p.frame();
+        const bool held = p.playing() == "==..";
+        p.in.src[0].key = 77;  // the next one in its place
+        p.in.src[0].playing = true;
+        p.run(3);
+        const bool next = p.playing() == "==..";
+        p.frame(true);
+        check(held && next && p.playing() == ">>..", "a file that finishes opening waits too, and starts on the way back");
+        p.frame(true);
+        p.in.src[0].key = 78;  // replaced by one that opened paused
+        p.run(3);
+        p.frame(true);
+        check(p.playing() == "=>..", "another file in its place that is paused is not started");
+        p.frame(true);
+        p.in.src[0].present = false;  // closed (a vault lock)
+        p.run(2);
+        p.in.src[0].present = true;
+        const bool still = p.look.active();
+        p.frame(true);
+        check(still && p.playing() == "=>..", "what was closed meanwhile (the vault locks) is forgotten; the rest goes on");
+    }
+    {
+        Player p;  // the headset comes off; the pause-on-removal finds everything paused already
+        p.open(0, true);
+        p.open(1, false);
+        p.frame(true);
+        p.in.away = true;
+        p.run(500);
+        p.in.away = false;
+        p.run(20);
+        const bool waits = p.look.active() && p.playing() == "==..";
+        p.frame(true);
+        check(waits && p.playing() == ">=..", "headset off and on: still looking around, nothing starts by itself; Y brings back what played");
+        p.frame(true);
+        p.in.src[0].playing = true;  // (the returning headset started a clip)
+        p.run(2);
+        const bool caught = p.playing() == "==..";
+        p.in.away = true;
+        p.in.offered = false;
+        p.frame();
+        check(caught && !p.look.active() && p.playing() == "==..", "... and nothing starts for an empty headset");
+    }
+    {
+        Player p;  // a web page answers 0.4 s late
+        p.late = 0.4;
+        p.open(2, true);
+        p.in.src[2].late = true;
+        p.frame(true);
+        p.run(10);
+        const bool once = p.pauses == 1;
+        p.run(60);
+        p.frame(true);
+        p.run(60);
+        const bool back = p.playing() == "..>." && p.pauses == 1 && p.resumes == 1;
+        p.frame(true);  // in and out within its delay
+        p.run(5);
+        p.frame(true);
+        p.run(80);
+        const bool quick = p.playing() == "..>.";
+        p.frame(true);
+        p.run(5);
+        p.frame(true);
+        p.run(5);
+        p.frame(true);
+        p.run(200);
+        const bool quiet = p.playing() == "..=.";
+        p.frame(true);
+        p.run(60);
+        check(once && back, "a web page is told once, and goes on afterwards");
+        check(quick && quiet && p.playing() == "..>.", "... also with quick presses inside its delay");
+    }
+}
+
 void menuChecks() {
     std::printf("Menus:\n");
     bool off = true, readable = true, solid = true, order = true;
@@ -394,8 +672,10 @@ void shaderChecks(const std::string& root) {
             continue;
         }
         ++plain;
-        // (These two only ever run in the menu layer's own pass.)
-        const bool layerOnly = a[3] == "uiPipelineLayerAlpha_" || a[3] == "uiPipelineLayerFade_";
+        // (The first two only ever run in the menu layer's own pass. The others are the two draws that make
+        // the whole eye picture transparent while looking around, with their own blend states.)
+        const bool layerOnly = a[3] == "uiPipelineLayerAlpha_" || a[3] == "uiPipelineLayerFade_" ||
+                               a[3].rfind("lookVeilPipeline", 0) == 0 || a[3].rfind("lookUnderPipeline", 0) == 0;
         if (blend != "false" || (!layerOnly && opaque.count(a[1]) == 0)) {
             right = false;
             std::printf("      %s: blend %s\n", a[1].c_str(), blend.c_str());
@@ -423,6 +703,8 @@ int main(int argc, char** argv) {
     openingChecks();
     refusalChecks();
     alphaChecks();
+    lookChecks();
+    lookStateChecks();
     menuChecks();
     shaderChecks(root.empty() ? "." : root);
     std::printf("%s (%d failed)\n", g_failures == 0 ? "PASS" : "FAIL", g_failures);

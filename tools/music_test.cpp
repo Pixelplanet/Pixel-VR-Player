@@ -1068,6 +1068,12 @@ static void testButtonLabelsMusicOnly() {
               buttonLabelText(InputAction::DpadLeft, s) == "\xE2\x80\x93" "10 s" && buttonLabelText(InputAction::DpadUp, s) == "Volume +" &&
               buttonLabelText(InputAction::PlayOk, s) == "Play / Pause",
           "bumpers: tracks, left stick: 30 s, D-pad: 10 s / volume, A: play / pause; no size or distance");
+    const bool none = buttonLabelText(InputAction::Options, s).empty();
+    s.lookAround = true;
+    ButtonLabelState menus = s;
+    menus.context = ButtonLabelState::Context::Menus;
+    check(none && buttonLabelText(InputAction::Options, s) == "Passthrough" && buttonLabelText(InputAction::Options, menus).empty(),
+          "Options: Passthrough while something plays and the button is on; in the menus its own meaning");
     s.nextHeld = s.panShift = true;
     check(buttonLabelText(InputAction::Next, s) == "Shift" && buttonLabelText(InputAction::StickLeft, s).empty(),
           "a held bumper is only the one-hand shift there");

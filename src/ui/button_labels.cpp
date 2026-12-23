@@ -44,7 +44,7 @@ const LabelTexts kLabelTexts[] = {
     {InputAction::Back, "Back", "Hide UI", nullptr, "Page Back", "Cancel", kNeedsControls},
     {InputAction::MainMenu, "Close Menu", "Main Menu", nullptr, nullptr, nullptr, 0},
     {InputAction::ToggleUi, nullptr, "Show / Hide UI", nullptr, nullptr, nullptr, 0},
-    {InputAction::Options, "Options", nullptr, nullptr, nullptr, "Done", kMenusNeedOptions},  // Stage 2: playback
+    {InputAction::Options, "Options", nullptr, nullptr, nullptr, "Done", kMenusNeedOptions},  // (watching: lookAround)
     {InputAction::Recenter, "Recenter", "Recenter", nullptr, nullptr, "Delete", kMenusNeedRecenter},
     {InputAction::Previous, "Previous Tab", "Previous Track", "Hold: Pan \xC2\xB7 Tilt", nullptr, nullptr,
      kNeedsMedia | kNeedsMusic | kNotInDialog},
@@ -162,6 +162,7 @@ std::string buttonLabelText(InputAction a, const ButtonLabelState& s) {
         if ((t->flags & kMenusLeftRight) && s.dialog && !s.dialogLeftRight) return std::string();
         return t->menus ? t->menus : "";
     }
+    if (a == InputAction::Options && s.lookAround) return "Passthrough";
     if ((t->flags & kNeedsMedia) && !s.mediaOpen) return std::string();
     if (s.musicOnly) {  // the music-only dock: the music screen's controls without the screen's own
         switch (a) {
