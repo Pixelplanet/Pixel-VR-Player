@@ -213,7 +213,8 @@ public:
     bool paused() const;
 
     // Paused, seekable video only. Accept one step at a time and complete it when
-    // the consumer takes the requested frame. An FS3D pair counts as one frame.
+    // the consumer takes the requested frame. An FS3D pair counts as one frame. While one runs, a second in the
+    // same direction is refused; one in the other direction replaces it (from the picture still shown).
     // (Where it is decoded: see stepUsesHardware below.)
     bool stepForward();
     bool stepBackward();
@@ -223,13 +224,17 @@ public:
         FrameStepStatus status = FrameStepStatus::Idle;
         double position = 0.0;
         int direction = 0;
+        // A held button should wait this long from step to step: 100 ms, more while the pictures that are left
+        // have to last until the next ones are decoded (step_stock::holdIntervalMs).
+        double holdIntervalMs = 100.0;
     };
     FrameStepState frameStepState() const;
     // Where the steps are decoded (decoder_policy::stepHwRefusal, chosen at a pause's first step): on the
     // screen's own hardware session when it has one ("step mode": forward by feeding on, backward by
-    // feeding the GOP again from its keyframe, a window of decoded pictures kept in the session's own
-    // capture buffers; nothing opened, closed, flushed or drained), otherwise on the software step decoder
-    // (backward) and the playback decoder (forward), as before. Any trouble on the session hands the step
+    // feeding the GOP again from its keyframe; nothing opened, closed, flushed or drained), otherwise on the
+    // software step decoder (backward) and the playback decoder (forward). Both keep the pictures around the
+    // shown one (step_stock.hpp: a memory budget) and decode the next stretch before they run out; all of it
+    // goes with the pause. Any trouble on the session hands the step
     // to the software decoder and keeps the file off hardware steps for the run. Step mode ends with Play,
     // a seek, a scrub or close. Play goes on with the same session from the stepped picture when the
     // session stands there (decoder_policy::stepResumeRefusal): no seek, no new session, the first new
@@ -246,17 +251,25 @@ public:
         bool hardware = false;  // the current (or last) pause stepped on the hardware session
         int steps = 0;          // hardware steps answered
         int windowHits = 0;     // answered from the window, no decoding
-        int scans = 0;          // jumps back to a keyframe (backward, or forward past the window)
+        int scans = 0;          // jumps back to a keyframe that a step waited for
+        int refills = 0;        // jumps made ahead of the steps
+        int stock = 0;          // pictures held after the last step, the most so far, and the most memory of our own
+        int stockPeak = 0;
+        int64_t stockPeakBytes = 0;
         int fed = 0;            // packets fed to the session by the steps
         int stale = 0;          // pictures from before a jump, dropped
         int pushes = 0;         // keyframe copies sent at the file's end
         int edges = 0;          // no picture there (first / last): "can't step"
         int handedOver = 0;     // steps handed to the software decoder
-        double maxScanMs = 0.0; // the slowest step that decoded
+        double maxScanMs = 0.0; // the slowest step that decoded, as waited for
         int playsInPlace = 0;   // Play after hardware steps that went on with the same session
         int playsBySeek = 0;    // ... and that had to seek to the shown picture (a new session)
         std::string playWhy;    // why the last one had to
         std::string why;        // why the last pause did not step on the session (empty: it did)
+        struct Software {       // this pause's software step decoder
+            int hits = 0, scans = 0, refills = 0, stock = 0, stockPeak = 0;
+            int64_t stockPeakBytes = 0;
+        } software;
     };
     StepStats stepStats() const;
     // Multi-screen pacing: what is left of the hardware decode budget (pixels per second) while other

@@ -44,11 +44,22 @@ public:
     // `creep` (the position rests) decoded on towards the anchor for up to 120 ms (a later request in
     // the same GOP continues without a seek). Nothing new to show: the result is empty with `*same` set.
     // Previews decode on four threads, frame steps on every core.
+    // A step's picture comes from the stock around the shown one where it can (step_stock.hpp); between requests
+    // the next stretch is decoded ahead. The stock goes with the worker, and with a preview.
     void request(int64_t anchor, int direction, std::chrono::steady_clock::time_point deadline, bool creep = false);
     bool take(VideoFrame& out, bool* same = nullptr);
+    // The request in flight is not wanted any more (its result is dropped).
+    void cancel();
+    double holdIntervalMs() const;  // MediaEngine::FrameStepState::holdIntervalMs
+    struct Stats {
+        int hits = 0, scans = 0, refills = 0, stock = 0, stockPeak = 0;
+        int64_t stockPeakBytes = 0;
+    };
+    Stats stats() const;
+
+    struct State;
 
 private:
-    struct State;
     std::shared_ptr<State> state_;
 };
 

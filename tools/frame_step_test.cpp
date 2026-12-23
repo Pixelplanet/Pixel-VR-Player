@@ -1,6 +1,8 @@
 // Exercise the real pause / presentation APIs without OpenXR, against a separate straight decode.
 #include "app/frame_step_repeat.hpp"
+#include "media/dmabuf_copy.hpp"
 #include "media/media_engine.hpp"
+#include "media/step_stock.hpp"
 #include "util/power_monitor.hpp"
 
 #include <algorithm>
@@ -17,6 +19,7 @@
 #include <random>
 #include <string>
 #include <string_view>
+#include <sys/mman.h>
 #include <thread>
 #include <unistd.h>
 #include <utility>
@@ -154,12 +157,13 @@ struct Consumer {
         if (media.needsFrameRelease()) media.confirmFrameRelease();
         if (media.drmActive()) {
             if (!media.latestDrmFrame(gpu)) return false;
+            const bool mapped = hashing && hashDmabuf();
             ::close(std::exchange(gpu.fd, -1));
             gpu.keepAlive.reset();
             stamp = gpu.ptsTicks;
             width = gpu.width - gpu.crop[0] - gpu.crop[2];
             serial = gpu.serial;
-            hashed = false;
+            hashed = mapped;
         } else {
             if (!media.latestFrame(cpu)) return false;
             stamp = cpu.ptsTicks;
@@ -168,6 +172,28 @@ struct Consumer {
             hashed = hashing && !cpu.y.empty();
             if (hashed) hash = hashNv12(cpu);
         }
+        return true;
+    }
+
+    // (--map: the dma-buf read by the CPU, NV12 only.)
+    bool hashDmabuf() {
+        if (gpu.fourcc != 0x3231564e || gpu.size <= 0) return false;
+        void* p = ::mmap(nullptr, static_cast<size_t>(gpu.size), PROT_READ, MAP_SHARED, gpu.fd, 0);
+        if (p == MAP_FAILED) return false;
+        const int w = gpu.width - gpu.crop[0] - gpu.crop[2], h = gpu.height - gpu.crop[1] - gpu.crop[3];
+        pixelvr::VideoFrame f;
+        f.width = w;
+        f.height = h;
+        for (int y = 0; y < h; ++y) {
+            const auto* row = static_cast<const uint8_t*>(p) + gpu.offset[0] + static_cast<ptrdiff_t>(y) * gpu.pitch[0];
+            f.y.insert(f.y.end(), row, row + w);
+        }
+        for (int y = 0; y < h / 2; ++y) {
+            const auto* row = static_cast<const uint8_t*>(p) + gpu.offset[1] + static_cast<ptrdiff_t>(y) * gpu.pitch[1];
+            f.uv.insert(f.uv.end(), row, row + w);
+        }
+        ::munmap(p, static_cast<size_t>(gpu.size));
+        hash = hashNv12(f);
         return true;
     }
 
@@ -568,6 +594,8 @@ struct StepOptions {
     long mixedSeed = -1;
     bool probe = false;
     bool power = false;
+    bool copies = false;   // --copies: the stock must be zero-copy pictures copied on the GPU (DmabufCopier)
+    bool map = false;      // --map: zero-copy pictures are checked too, through a CPU mapping of the dma-buf
 };
 
 void printStepStats(const char* when, const MediaEngine& media) {
@@ -577,7 +605,11 @@ void printStepStats(const char* when, const MediaEngine& media) {
               << " ms), fed " << st.fed << ", stale " << st.stale << ", pushes " << st.pushes << ", edges " << st.edges
               << ", handed to software " << st.handedOver << ", Play in place " << st.playsInPlace << " / by seek "
               << st.playsBySeek << (st.playWhy.empty() ? "" : " (" + st.playWhy + ")") << ", hw opens " << media.decoderOpenCount()
-              << (st.why.empty() ? "" : " (" + st.why + ")") << '\n';
+              << (st.why.empty() ? "" : " (" + st.why + ")") << "; refills " << st.refills << ", stock " << st.stock << " (at most "
+              << st.stockPeak << ", " << st.stockPeakBytes / pixelvr::step_stock::kMiB << " MB); software " << st.software.hits
+              << " from the stock, " << st.software.scans << " scans, " << st.software.refills << " refills, stock "
+              << st.software.stock << " (at most " << st.software.stockPeak << ", "
+              << st.software.stockPeakBytes / pixelvr::step_stock::kMiB << " MB)\n";
 }
 
 // Play, and what it did (docs/FRAME_STEP.md "Play after hardware steps"). Plain: no step came before it.
@@ -673,7 +705,7 @@ bool run(const char* path, double at, int n, bool pairs, bool edges, int holdMs,
         if (!request(direction)) printStepStats("at the refusal", media);
         else if (!check(media.frameStepState().status == Status::Busy, "a step request did not start")) return false;
         if (!check(media.frameStepState().status == Status::Busy, "step request was refused") ||
-            !check(media.frameStepState().status == Status::Busy && !request(-direction), "busy presses were not ignored") ||
+            !check(media.frameStepState().status == Status::Busy && !request(direction), "a second step was accepted while one runs") ||
             !check(consumer.wait(media), "step did not deliver a frame")) return false;
         const auto state = media.frameStepState();
         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
@@ -1038,6 +1070,276 @@ struct PlaybackCheck {
         return true;
     }
 };
+
+// --stock <seed>: the pictures kept around the shown one and decoded ahead (docs/FRAME_STEP.md "The stock"). N back
+// steps at the dock's pace of a held button, each checked: after the first few none may wait for a decode. Then
+// around and forward again; a turn over a running step; 400 random steps, with the memory watched; and Play, which
+// gives all of it back.
+long residentKb() {
+    long pages = 0, resident = 0;
+    if (std::FILE* f = std::fopen("/proc/self/statm", "re")) {
+        if (std::fscanf(f, "%ld %ld", &pages, &resident) != 2) resident = 0;
+        std::fclose(f);
+    }
+    return resident * (::sysconf(_SC_PAGESIZE) / 1024);
+}
+bool runStock(const char* path, double at, int n, long seed, bool pairs, double maxWait, const StepOptions& opt) {
+    using pixelvr::step_stock::kMiB;
+    if (opt.checksum && !opt.map) unsetenv("PIXELVR_DRM_PRIME");
+    MediaEngine media;
+    media.setStepPathMode(opt.mode);
+    media.setFrameSequentialMode(pairs ? 1 : 0);
+    if (!check(media.open(path), "could not open video")) return false;
+    media.setPaused(true);
+    Reference reference;
+    reference.hashing = opt.checksum && !pairs;
+    if (!check(reference.decode(path, media.currentVideoStream(), pairs), "straight decode failed")) return false;
+    Consumer consumer;
+    consumer.hashing = opt.checksum;
+    const auto indexOf = [&](int64_t stamp) {
+        return static_cast<size_t>(std::lower_bound(reference.stamps.begin(), reference.stamps.end(), stamp) - reference.stamps.begin());
+    };
+    const auto matches = [&] {
+        if (!opt.checksum) return true;
+        const auto it = reference.hashes.find(consumer.stamp);
+        return check(consumer.hashed && it != reference.hashes.end() && it->second == consumer.hash, "a picture differs from the straight decode's");
+    };
+    const auto ask = [&](int d) { return d < 0 ? media.stepBackward() : media.stepForward(); };
+    // One step, every picture the exact neighbour; `ms`: until the screen has it.
+    const auto step = [&](int d, double& ms) {
+        const size_t k = indexOf(consumer.stamp);
+        const auto t0 = Clock::now();
+        if (!check(ask(d), "a step was refused") || !check(consumer.wait(media), "a step gave no picture")) return false;
+        ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        return check(consumer.stamp == reference.stamps[d < 0 ? k - 1 : k + 1], "a step showed another picture than the neighbour") && matches();
+    };
+    const auto pace = [&](Clock::time_point from) {
+        const auto wait = std::chrono::duration<double, std::milli>(std::max(100.0, media.frameStepState().holdIntervalMs));
+        while (Clock::now() - from < wait) std::this_thread::sleep_for(1ms);
+    };
+    const auto walk = [&](const char* what, int d, int count, size_t settle) {
+        std::vector<double> ms;
+        const auto t0 = Clock::now();
+        for (int i = 0; i < count; ++i) {
+            const auto from = Clock::now();
+            double t = 0.0;
+            if (!step(d, t)) return false;
+            ms.push_back(t);
+            if (i + 1 < count) pace(from);
+        }
+        const double secs = std::chrono::duration<double>(Clock::now() - t0).count();
+        std::cout << what << ": the first " << ms.front() << " ms; " << count << " steps in " << secs << " s, " << count / secs << " a second\n";
+        std::vector<double> rest(ms.begin() + static_cast<std::ptrdiff_t>(std::min(settle, ms.size())), ms.end());
+        reportLatencies(what, rest);
+        return check(rest.empty() || *std::max_element(rest.begin(), rest.end()) <= maxWait, "a step waited for a decode in the middle of a hold");
+    };
+    media.seek(at);
+    if (!check(consumer.wait(media, true), "paused seek produced no picture")) return false;
+    const size_t start = indexOf(consumer.stamp);
+    if (!check(start >= static_cast<size_t>(n) + 2 && reference.stamps.size() > start + 40, "the clip is too short around the start")) return false;
+    std::cout << std::fixed << std::setprecision(1) << media.codecName() << (media.drmActive() ? " (zero-copy)" : "") << ", "
+              << reference.stamps.size() << " pictures, " << reference.keys.size() << " keyframes\n";
+    const uint32_t opens = media.decoderOpenCount();
+    if (!walk("Back", -1, n, 1) || !walk("Around and forward", 1, std::min(n, 8), 0)) return false;
+    if (!walk("Forward on", 1, std::min(n, 40), 40)) return false;
+    printStepStats("after the walks", media);
+
+    // The other direction over a running step: from the picture still shown, at once.
+    for (int i = 0; i < 6; ++i) {
+        media.seek(at);
+        if (!check(consumer.wait(media, true), "paused seek produced no picture")) return false;
+        const size_t k = indexOf(consumer.stamp);
+        const int d = i % 2 ? 1 : -1;
+        if (!check(ask(d), "a step was refused")) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(3 * i));
+        // (Taken by the screen already: then it is an ordinary step back to where it was.)
+        const bool ran = media.frameStepState().status == Status::Busy;
+        if (!check(ran && ask(-d), "a turn over a running step was refused")) return false;
+        if (!check(consumer.wait(media) && consumer.stamp == reference.stamps[d < 0 ? k + 1 : k - 1], "a turn showed another picture")) return false;
+        if (!matches() || !check(held(media, consumer, 60ms), "the dropped step came after all")) return false;
+    }
+
+    // Many steps, this way and that.
+    std::mt19937 rng(static_cast<uint32_t>(seed));
+    media.seek(at);
+    if (!check(consumer.wait(media, true), "paused seek produced no picture")) return false;
+    // (Without the stock: its size changes from step to step.)
+    const auto ownKb = [&] {
+        const auto st = media.stepStats();
+        const int64_t picture = opt.mode == 1 ? st.stockPeakBytes / std::max(1, st.stockPeak) : st.software.stockPeakBytes / std::max(1, st.software.stockPeak);
+        return residentKb() - static_cast<long>(picture * (opt.mode == 1 ? st.stock : st.software.stock) / 1024);
+    };
+    long before = 0;
+    // (Not up to the file's end: Play comes after this.)
+    const size_t lo = start > 200 ? start - 200 : 1, hi = std::min(reference.stamps.size() - 30, start + 200);
+    std::vector<double> all;
+    for (int i = 0, left = 0, d = -1; i < 400; ++i, --left) {
+        const size_t k = indexOf(consumer.stamp);
+        if (left <= 0) {
+            d = rng() % 2 ? 1 : -1;
+            left = 1 + static_cast<int>(rng() % 30);
+        }
+        if (k <= lo) d = 1;
+        if (k >= hi) d = -1;
+        double t = 0.0;
+        if (!step(d, t)) return false;
+        all.push_back(t);
+        if (i == 100) before = ownKb();
+        if (rng() % 3 == 0) std::this_thread::sleep_for(std::chrono::milliseconds(rng() % 40));
+    }
+    const long after = ownKb();
+    reportLatencies("Random steps, as fast as they go", all);
+    printStepStats("after 400 random steps", media);
+    const auto st = media.stepStats();
+    const int64_t budget = pixelvr::step_stock::budgetBytes();
+    std::cout << "Memory: " << before / 1024 << " MB after 100 steps, " << after / 1024 << " MB after 400 without the stock; " << pixelvr::step_stock::Lease::leased() / kMiB
+              << " MB lent, " << pixelvr::DmabufCopier::allocatedBytes() / kMiB << " MB in copies\n";
+    if (!check((budget == 0 || std::max(st.stockPeakBytes, st.software.stockPeakBytes) <= budget) && pixelvr::step_stock::Lease::leased() <= budget &&
+                   pixelvr::DmabufCopier::allocatedBytes() <= budget, "more memory than the budget") ||
+        !check(after - before < 128 * 1024, "the memory grows from step to step")) return false;
+    if (opt.copies && !check(media.drmActive() && pixelvr::DmabufCopier::allocatedBytes() > 0, "--copies: the stock is not made of GPU copies")) return false;
+    if (opt.mode == 1 && !check(media.decoderOpenCount() == opens + 7 && st.handedOver == 0, "--hw: steps opened a session or went to software")) return false;
+
+    // Play: the next pictures, on the same session, and the stock is gone.
+    const uint32_t opensBefore = media.decoderOpenCount();
+    const size_t from = indexOf(consumer.stamp);
+    media.setPaused(false);
+    const auto until = Clock::now() + 10s;
+    size_t last = from;
+    while (Clock::now() < until && last < from + 12) {
+        if (consumer.poll(media)) {
+            const size_t k = indexOf(consumer.stamp);
+            if (!check(k >= last && (last > from || k <= from + 3), "Play after the steps showed another picture") || !matches()) return false;
+            last = k;
+        }
+        std::this_thread::sleep_for(1ms);
+    }
+    if (!check(last >= from + 12, "Play after the steps did not go on") ||
+        !check(opt.mode != 1 || media.decoderOpenCount() == opensBefore, "Play after the steps opened a session")) return false;
+    const auto freed = Clock::now() + 2s;
+    while (Clock::now() < freed && (pixelvr::step_stock::Lease::leased() > 0 || pixelvr::DmabufCopier::allocatedBytes() > 0)) {
+        consumer.poll(media);
+        std::this_thread::sleep_for(1ms);
+    }
+    if (!check(pixelvr::step_stock::Lease::leased() == 0 && pixelvr::DmabufCopier::allocatedBytes() == 0, "the stock outlived Play")) return false;
+    std::cout << "PASS: the stock\n";
+    return true;
+}
+
+// --dock <seed>: the dock's other buttons over a running back step or refill, at any moment of it: Play, a seek, the
+// other direction, the timeline, close. The call may not hold up the caller (the frame loop), and what the
+// button does comes as if nothing had been running.
+bool runDock(const char* path, long seed, int rounds, const StepOptions& opt) {
+    if (opt.checksum) unsetenv("PIXELVR_DRM_PRIME");
+    Reference reference;
+    reference.hashing = opt.checksum;
+    std::mt19937 rng(static_cast<uint32_t>(seed));
+    const auto roll = [&](size_t n) { return static_cast<size_t>(rng() % static_cast<uint32_t>(n)); };
+    Consumer consumer;
+    consumer.hashing = opt.checksum;
+    auto media = std::make_unique<MediaEngine>();
+    const auto open = [&] {
+        media->setStepPathMode(opt.mode);
+        const bool ok = media->open(path);
+        media->setPaused(true);
+        return check(ok, "could not open video");
+    };
+    if (!open() || !check(reference.decode(path, media->currentVideoStream(), false), "straight decode failed")) return false;
+    const auto indexOf = [&](int64_t stamp) {
+        return static_cast<size_t>(std::lower_bound(reference.stamps.begin(), reference.stamps.end(), stamp) - reference.stamps.begin());
+    };
+    const auto matches = [&] {
+        if (!opt.checksum) return true;
+        const auto it = reference.hashes.find(consumer.stamp);
+        return check(consumer.hashed && it != reference.hashes.end() && it->second == consumer.hash, "a picture differs from the straight decode's");
+    };
+    // The last keyframe with a long stretch after it: the positions a back step scans long from.
+    const size_t key = reference.keys.size() > 1 ? indexOf(reference.keys[reference.keys.size() / 2]) : 0;
+    if (!check(reference.stamps.size() > key + 160, "the clip is too short")) return false;
+    const char* const names[] = {"Play", "Seek", "Other direction", "Timeline", "Close"};
+    std::vector<double> calls[5], shows[5];
+    int busy[5]{}, ahead = 0;
+    const auto timed = [&](int what, const auto& call) {
+        const auto t0 = Clock::now();
+        call();
+        calls[what].push_back(std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+    };
+    for (int r = 0; r < rounds; ++r) {
+        const int what = r % 5;
+        media->seek(reference.stamps[key + 100 + roll(60)] * reference.tick);
+        if (!check(consumer.wait(*media, true), "paused seek produced no picture")) return false;
+        // Sometimes some steps first: what runs then is a refill.
+        for (size_t i = r % 2 ? 12 + roll(12) : 0; i > 0; --i) {
+            if (!check(media->stepBackward() && consumer.wait(*media), "a step gave no picture")) return false;
+        }
+        if (r % 2) ++ahead;
+        else if (!check(media->stepBackward(), "a step was refused")) return false;
+        std::this_thread::sleep_for(std::chrono::microseconds(roll(40000)));
+        while (media->frameStepState().status != Status::Busy && consumer.poll(*media)) {}
+        const size_t shown = indexOf(consumer.stamp);
+        busy[what] += media->frameStepState().status == Status::Busy ? 1 : 0;
+        const auto t0 = Clock::now();
+        const size_t to = 30 + roll(60);
+        size_t want = shown;
+        if (what == 0) {
+            timed(what, [&] { media->setPaused(false); });
+        } else if (what == 1) {
+            want = to;
+            timed(what, [&] { media->seek(reference.stamps[to] * reference.tick); });
+        } else if (what == 2) {
+            want = shown + 1;
+            timed(what, [&] { check(media->stepForward(), "the other direction was refused"); });
+        } else if (what == 3) {
+            want = to;
+            bool scrub = false;
+            timed(what, [&] { scrub = media->beginScrub(); });
+            if (!check(scrub, "the timeline was refused")) return false;
+            timed(what, [&] { media->scrubPreview(reference.stamps[to] * reference.tick); });
+            std::this_thread::sleep_for(20ms);
+            timed(what, [&] { media->endScrub(reference.stamps[to] * reference.tick); });
+        } else {
+            timed(what, [&] { media->close(); });
+            media = std::make_unique<MediaEngine>();
+            // (The software step decoder ends on its own thread, a moment later.)
+            const auto gone = Clock::now() + 500ms;
+            while (pixelvr::step_stock::Lease::leased() > 0 && Clock::now() < gone) std::this_thread::sleep_for(1ms);
+            if (!check(pixelvr::step_stock::Lease::leased() == 0, "the stock outlived close") || !open()) return false;
+            continue;
+        }
+        const auto until = Clock::now() + 10s;
+        bool there = false;
+        while (!there && Clock::now() < until) {
+            if (consumer.poll(*media)) {
+                const size_t k = indexOf(consumer.stamp);
+                // (Play: the shown picture again after a seek, or one of the next. The timeline shows previews first.)
+                there = what == 0 ? k >= shown && k <= shown + 6 : k == want;
+                if (what == 0 && !check(there, "Play over a step showed another picture")) return false;
+                if (what == 2 && !check(there, "a turn over a step showed another picture")) return false;
+                if (there && !matches()) return false;
+            }
+            std::this_thread::sleep_for(500us);
+        }
+        if (!check(there, "the button did nothing")) {
+            std::cout << "(" << names[what] << ", round " << r << ")\n";
+            return false;
+        }
+        shows[what].push_back(std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+        media->setPaused(true);
+        while (consumer.poll(*media)) {}
+    }
+    std::cout << "Decoder: " << media->codecName() << ", " << rounds << " rounds, " << ahead << " of them after steps that decode ahead\n";
+    double worst = 0.0;
+    for (int i = 0; i < 5; ++i) {
+        std::cout << names[i] << ", " << busy[i] << " over a running step:\n";
+        reportLatencies("  the call itself", calls[i]);
+        reportLatencies("  to its picture", shows[i]);
+        for (const double ms : calls[i]) worst = i == 4 ? worst : std::max(worst, ms);
+    }
+    if (!check(worst < 50.0, "a button held up the caller") ||
+        !check(*std::max_element(calls[4].begin(), calls[4].end()) < 1000.0, "close waited for a scan")) return false;
+    std::cout << "PASS: the dock over running steps\n";
+    return true;
+}
 
 // --cancel: random steps cut short by Play or a seek, for the ways the decode thread could stop answering.
 // Every Play must show the picture that was up, every paused seek an exact picture, each within `limitMs`,
@@ -1544,6 +1846,13 @@ bool runResume(const char* path, double at, int n, bool expectSeek, const StepOp
     pause();
     if (!steps(-1, n) || !steps(1, std::max(1, n / 2)) || !playFrom("Back and forward", 1.0)) return false;
     pause();
+    if (!expectSeek) {
+        // (The session goes back to the shown picture when the steps rest: Play is as quick as after a plain pause.)
+        if (!steps(-1, n)) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(pixelvr::step_stock::kParkAfterMs) + 900ms);
+        if (!playFrom("Back steps, then a rest", 1.0) || !check(firstMs.back() < 60.0, "Play waited for the session after a rest")) return false;
+        pause();
+    }
     {
         // (To the picture two before the keyframe at or before here, and Play over it.)
         const auto key = std::upper_bound(reference.keys.begin(), reference.keys.end(), consumer.stamp);
@@ -1665,7 +1974,8 @@ int main(int argc, char** argv) {
     long holdMs = 0;
     ScrubOptions scrubOpt;
     StepOptions stepOpt;
-    long cancelSeed = -1;
+    long cancelSeed = -1, stockSeed = -1, dockSeed = -1;
+    double maxWait = 80.0;
     int limitMs = 5000;
     bool looseSeek = false, playOver = false;
     bool resume = false, expectSeek = false;
@@ -1690,6 +2000,18 @@ int main(int argc, char** argv) {
             char* e = nullptr;
             stepOpt.mixedSeed = std::strtol(argv[++i], &e, 10);
             if (e == argv[i] || *e != '\0' || stepOpt.mixedSeed < 0) argc = 0;
+        }
+        else if (flag == "--map") stepOpt.map = true;
+        else if (flag == "--copies") stepOpt.copies = true;
+        else if (flag == "--stock") {
+            if (number(i, 0.0, 2e9, v)) stockSeed = static_cast<long>(v);
+            else argc = 0;
+        } else if (flag == "--dock") {
+            if (number(i, 0.0, 2e9, v)) dockSeed = static_cast<long>(v);
+            else argc = 0;
+        } else if (flag == "--max-wait") {
+            if (number(i, 1.0, 60000.0, v)) maxWait = v;
+            else argc = 0;
         }
         else if (flag == "--loose-seek") looseSeek = true;
         else if (flag == "--resume") resume = true;
@@ -1729,6 +2051,9 @@ int main(int argc, char** argv) {
         std::cerr << "usage: frame_step_test <video> <pause-seconds> <steps> [--fs3d] [--edges] [--hold <ms>]\n"
                      "                       [--hw | --cpu] [--checksum] [--mixed <seed>] [--probe] [--power]\n"
                      "       frame_step_test <video> <pause-seconds> <steps> --resume [--expect-seek] [--hw] [--checksum]\n"
+                     "       frame_step_test <video> <pause-seconds> <steps> --stock <seed> [--max-wait <ms>] [--fs3d]\n"
+                     "                       [--hw | --cpu] [--checksum [--map]] [--copies]\n"
+                     "       frame_step_test <video> 0 <rounds> --dock <seed> [--hw | --cpu] [--checksum]\n"
                      "       frame_step_test <video> 0 <rounds> --cancel <seed> [--limit <ms>] [--loose-seek]\n"
                      "                       [--hw | --cpu] [--checksum]\n"
                      "       frame_step_test <video> 0 <rounds> --play-over <seed> [--limit <ms>] [--hw] [--checksum]\n"
@@ -1742,6 +2067,8 @@ int main(int argc, char** argv) {
     const long steps = std::strtol(argv[3], &end, 10);
     if (end == argv[3] || *end != '\0' || steps < 1 || steps > 10000) return 2;
     if (cancelSeed >= 0) return runCancel(argv[1], cancelSeed, static_cast<int>(steps), limitMs, looseSeek, playOver, stepOpt) ? 0 : 1;
+    if (dockSeed >= 0) return runDock(argv[1], dockSeed, std::max(5, static_cast<int>(steps)), stepOpt) ? 0 : 1;
+    if (stockSeed >= 0) return runStock(argv[1], seconds, static_cast<int>(steps), stockSeed, pairs, maxWait, stepOpt) ? 0 : 1;
     if (resume) return runResume(argv[1], seconds, static_cast<int>(steps), expectSeek, stepOpt) ? 0 : 1;
     if (scrub) return runScrub(argv[1], seconds, static_cast<int>(steps), pairs, scrubOpt) ? 0 : 1;
     return run(argv[1], seconds, static_cast<int>(steps), pairs, edges, static_cast<int>(holdMs), stepOpt) ? 0 : 1;

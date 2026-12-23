@@ -2,12 +2,18 @@
 
 #include "media/keyframe_feed.hpp"
 #include "media/side_media_source.hpp"
+#include "media/step_stock.hpp"
+#include "media/step_window.hpp"
+
+#include "util/logging.hpp"
 
 #include <atomic>
 #include <cmath>
 #include <condition_variable>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <thread>
@@ -117,6 +123,8 @@ struct Request {
     int direction;
     Clock::time_point deadline;
     bool creep = false;  // live scrub at rest: decode on from the keyframe towards the anchor
+    uint64_t id = 0;
+    Clock::time_point askedAt{};
 };
 
 void freeFrame(AVFrame* frame) { av_frame_free(&frame); }
@@ -127,7 +135,33 @@ struct Picture {
     FrameRef second{nullptr, freeFrame};
 
     int64_t timestamp() const { return first ? videoTimestamp(*first) : AV_NOPTS_VALUE; }
+    // The decoder's buffers it holds.
+    int64_t bytes() const {
+        int64_t n = 0;
+        for (const AVFrame* f : {first.get(), second.get()}) {
+            for (int i = 0; f != nullptr && i < AV_NUM_DATA_POINTERS; ++i) n += f->buf[i] != nullptr ? static_cast<int64_t>(f->buf[i]->size) : 0;
+        }
+        return n;
+    }
 };
+using PicturePtr = std::shared_ptr<Picture>;
+
+}  // namespace
+
+// What the engine's side and the worker thread share.
+struct FrameStepWorker::State {
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::atomic<bool> stop{false};
+    std::atomic<uint64_t> current{0};  // the newest request's id; an older one is not wanted any more
+    std::optional<Request> request;
+    std::optional<VideoFrame> result;
+    bool resultSame = false;
+    Stats stats;
+    std::atomic<double> holdMs{step_stock::kFastestStepMs};
+};
+
+namespace {
 
 struct Decoder {
     SideMediaSource input;
@@ -137,14 +171,25 @@ struct Decoder {
     SwsContext* sws = nullptr;
     std::vector<uint8_t> uvPad;
     const FrameStepWorker::Source& source;
-    const std::atomic<bool>& stop;
+    FrameStepWorker::State& state;
     Clock::time_point deadline{};
+    uint64_t serving = 0;  // the request being worked on; 0: decoding ahead, for none
     int64_t lastDecoded = AV_NOPTS_VALUE;
     bool draining = false;
-    // The scan for a predecessor also decodes the anchor. Keep that one picture so
-    // a forward step can use it and then continue decoding along the same GOP.
-    int64_t cursor = AV_NOPTS_VALUE;
-    Picture lookahead;
+    // The stock: the pictures around the shown one (references to the decoder's own buffers).
+    using Stock = StepWindow<PicturePtr>;
+    Stock stock{2};
+    step_stock::Lease lease;
+    int64_t pictureBytes = 0;
+    int64_t shown = AV_NOPTS_VALUE;
+    int lastDir = 0;
+    int64_t runEnd = AV_NOPTS_VALUE;     // the newest picture given out since the last seek: decoding goes on after it
+    int64_t fileStart = AV_NOPTS_VALUE;  // nothing comes before this one, and after that one
+    int64_t fileEnd = AV_NOPTS_VALUE;
+    bool look = false;                   // something changed: decoding ahead may be worth it
+    bool aheadOff = false;               // the last try came to nothing
+    double scanMs = 0.0, pictureMs = 0.0;
+    int logs = 0;
     // Live scrub: the index entry (byte position) of the GOP the decoder is in, and its newest picture.
     int64_t previewKeyPos = -1;
     int64_t previewLast = AV_NOPTS_VALUE;
@@ -162,7 +207,7 @@ struct Decoder {
     int codecThreads = -1;
     bool inputOk = false, inputFailed = false;
 
-    Decoder(const FrameStepWorker::Source& source, const std::atomic<bool>& stop) : source(source), stop(stop) {}
+    Decoder(const FrameStepWorker::Source& source, FrameStepWorker::State& state) : source(source), state(state) {}
     ~Decoder() {
         av_packet_free(&packet);
         av_frame_free(&frame);
@@ -170,7 +215,17 @@ struct Decoder {
         sws_freeContext(sws);
     }
 
-    bool interrupted() const { return stop.load(std::memory_order_relaxed) || Clock::now() >= deadline; }
+    bool interrupted() const {
+        return state.stop.load(std::memory_order_relaxed) || Clock::now() >= deadline ||
+               (serving != 0 && state.current.load(std::memory_order_relaxed) != serving);
+    }
+    void dropStock() {
+        stock.clear();
+        lease.resize(0, 0);
+        runEnd = shown = AV_NOPTS_VALUE;
+        lastDir = 0;
+        look = aheadOff = false;
+    }
 
     // The demuxer once, the codec again whenever the thread count it needs changes.
     bool open(int threads) {
@@ -187,8 +242,7 @@ struct Decoder {
         if (codec && codecThreads == threads) return true;
         avcodec_free_context(&codec);
         codecThreads = -1;
-        lookahead = {};
-        cursor = AV_NOPTS_VALUE;
+        dropStock();
         previewKeyPos = -1;
         previewLast = AV_NOPTS_VALUE;
         draining = false;
@@ -270,27 +324,324 @@ struct Decoder {
         return {};
     }
 
-    Picture nextAfter(int64_t anchor) {
-        for (Picture picture = nextPicture(); picture.first; picture = nextPicture()) {
-            if (picture.timestamp() > anchor) return picture;
+    // ---- Frame steps ----
+
+    int64_t stockBytes() const {
+        int64_t n = 0;
+        for (const auto& e : stock.entries()) n += e.value ? e.value->bytes() : 0;
+        return n;
+    }
+    // As much memory as the stock may have now; never fewer than the shown picture and one neighbour.
+    void sizeStock() {
+        const int64_t budget = step_stock::budgetBytes();
+        const int64_t allowed = budget > 0 ? step_stock::allowedBytes(step_stock::memAvailable(), stockBytes(), budget) : 0;
+        const int64_t most = (static_cast<int64_t>(step_stock::kMaxPictures) + step_stock::kPicturesInHand) * pictureBytes;
+        const size_t size = std::max<size_t>(2, step_stock::capacityFor(lease.resize(std::min(allowed, most), budget), pictureBytes));
+        if (size == 2) lease.resize(0, budget);
+        stock.setCapacity(std::max(size, stock.size()), shown);
+        stock.setKeepAhead(step_stock::keepAhead(size, lastDir));
+        stock.setCapacity(size, shown);
+    }
+    void turnTo(int64_t from, int direction) {
+        shown = from;
+        lastDir = direction;
+        stock.setKeepAhead(step_stock::keepAhead(stock.capacity(), direction));
+    }
+    // The run's next picture, nullptr at its end or when interrupted (the run is over then). The same timestamp
+    // again: the first one counts.
+    PicturePtr runNext() {
+        for (;;) {
+            Picture p = nextPicture();
+            if (!p.first) {
+                runEnd = AV_NOPTS_VALUE;
+                return nullptr;
+            }
+            const int64_t ts = p.timestamp();
+            if (ts == runEnd) continue;
+            runEnd = ts;
+            const int64_t bytes = p.bytes();
+            if (bytes > pictureBytes || lease.bytes() == 0) {
+                pictureBytes = std::max(pictureBytes, bytes);
+                sizeStock();
+            }
+            return std::make_shared<Picture>(std::move(p));
         }
-        return {};
+    }
+    void keep(const PicturePtr& p, int64_t prev) {
+        stock.insert(p->timestamp(), prev == AV_NOPTS_VALUE ? Stock::kNone : prev, p, shown);
     }
 
-    // Accept a result only when the scan actually reaches the anchor as a complete picture.
-    Picture scan(const Request& req) {
-        Picture previous;
-        while (true) {
-            Picture current = nextPicture();
-            const int64_t pts = current.timestamp();
-            if (!current.first || pts > req.anchor) return {};
-            if (pts == req.anchor) {
-                if (req.direction > 0) return nextAfter(req.anchor);
-                if (previous.first) lookahead = std::move(current);
-                return previous;
+    enum class Scan { Found, Nothing, Cut, Lost };  // (Lost: `from` was not decoded on the way)
+    // Decodes from the keyframe before `from` up to it (and, forward, one further): the pictures there is room for
+    // go into the stock. It must decode `from` itself on the way, or the seek starts earlier. `poll` is asked
+    // between pictures; false cuts the scan.
+    template <class Poll>
+    Scan scan(int64_t from, int direction, int& decoded, const Poll& poll) {
+        // A keyframe can be indexed by DTS rather than PTS, so even the closed upper bound
+        // can land too late. Keep widening the seek, with the last try up to 64 seconds earlier.
+        for (int backoff = 0; backoff <= 64; backoff = backoff == 0 ? 1 : backoff * 2) {
+            if (interrupted() || !poll()) return Scan::Cut;
+            const int64_t distance = backoff ? av_rescale_q(backoff, AVRational{1, 1}, source.timeBase)
+                                             : direction < 0 ? 1 : 0;
+            const int64_t bound = av_sat_sub64(from, distance);
+            runEnd = AV_NOPTS_VALUE;
+            if (avformat_seek_file(input.fmt, source.stream, INT64_MIN, bound, bound, 0) < 0) continue;
+            avcodec_flush_buffers(codec);
+            lastDecoded = AV_NOPTS_VALUE;
+            draining = false;
+            std::deque<PicturePtr> run;  // the last ones before `from`
+            PicturePtr anchor;
+            while (PicturePtr p = runNext()) {
+                ++decoded;
+                const int64_t ts = p->timestamp();
+                if (ts > from) break;
+                if (ts == from) {
+                    anchor = std::move(p);
+                    break;
+                }
+                run.push_back(std::move(p));
+                const size_t behind = stock.runBefore(shown), ahead = stock.runAfter(shown);
+                const size_t room = step_stock::roomBehind(stock.capacity(), behind, ahead, step_stock::keepAhead(stock.capacity(), lastDir));
+                while (run.size() > std::max<size_t>(1, room)) run.pop_front();
+                // (Both together stay within the stock's memory: what the run will push out goes now.)
+                stock.evictTo(stock.capacity() - std::min(run.size(), stock.capacity() - 1), shown);
+                if (pictureMs > 0.0) {
+                    const auto left = static_cast<double>(std::max<int64_t>(0, from - ts)) / static_cast<double>(frameTicks()) * pictureMs;
+                    state.holdMs.store(step_stock::holdIntervalMs(left, direction < 0 ? behind : ahead));
+                }
+                if (!poll()) return Scan::Cut;
             }
-            if (req.direction < 0 && pts != previous.timestamp()) previous = std::move(current);
+            if (interrupted()) return Scan::Cut;
+            if (anchor && direction < 0 && run.empty() && bound <= streamStart()) {
+                fileStart = from;  // (decoded from the very beginning, and it came first)
+                return Scan::Nothing;
+            }
+            if (!anchor || (direction < 0 && run.empty())) continue;
+            int64_t prev = AV_NOPTS_VALUE;
+            for (const PicturePtr& p : run) {
+                keep(p, prev);
+                prev = p->timestamp();
+            }
+            keep(anchor, prev);
+            return direction < 0 ? Scan::Found : goOn(from, decoded, poll);
         }
+        return Scan::Nothing;
+    }
+    // Decodes on to the picture after `from`; the run stands at or before it.
+    template <class Poll>
+    Scan goOn(int64_t from, int& decoded, const Poll& poll) {
+        int64_t prev = runEnd;
+        while (PicturePtr p = runNext()) {
+            ++decoded;
+            keep(p, prev);
+            if (runEnd > from) return prev == from ? Scan::Found : Scan::Lost;
+            prev = runEnd;
+            if (!poll()) return Scan::Cut;
+        }
+        if (interrupted()) return Scan::Cut;
+        if (!draining || prev != from) return Scan::Lost;
+        fileEnd = from;
+        return Scan::Nothing;
+    }
+    int64_t streamStart() const {
+        const int64_t t = input.fmt->streams[source.stream]->start_time;
+        return t != AV_NOPTS_VALUE ? t : std::numeric_limits<int64_t>::min();
+    }
+    int64_t frameTicks() const {
+        const AVRational rate = input.fmt->streams[source.stream]->avg_frame_rate;
+        const int64_t t = rate.num > 0 && rate.den > 0 ? av_rescale_q(1, av_inv_q(rate), source.timeBase) : 0;
+        return std::max<int64_t>(1, source.pairFps > 0.0 ? 2 * t : t);
+    }
+    // Decoding on gets to `from` sooner than a seek.
+    bool goesOnTo(int64_t from) const {
+        if (runEnd == AV_NOPTS_VALUE || runEnd > from) return false;
+        if (from - runEnd <= 24 * frameTicks()) return true;
+        AVStream* stream = input.fmt->streams[source.stream];
+        const AVIndexEntry* key = avformat_index_get_entry_from_timestamp(stream, from, AVSEEK_FLAG_BACKWARD);
+        return key != nullptr && indexEntryTrusted(input.fmt, stream, key) && key->timestamp <= runEnd;
+    }
+
+    void note(const char* what, int direction, double ms, double waited, int decoded, bool ahead) {
+        const size_t behind = stock.runBefore(shown), after = stock.runAfter(shown);
+        const int64_t bytes = stockBytes();
+        {
+            std::lock_guard<std::mutex> lock(state.mutex);
+            ++(ahead ? state.stats.refills : state.stats.scans);
+        }
+        noteStock();
+        if (++logs > 60) return;
+        // (Numbers only, no name.)
+        PIXELVR_LOG_INFO("Frame step in software: %s %s %.0f ms, waited %.0f ms (%d pictures), stock %zu back, %zu forward of %zu, %lld MB",
+                         what, direction < 0 ? "back" : "forward", ms, waited, decoded, behind, after, stock.capacity(),
+                         static_cast<long long>(bytes / step_stock::kMiB));
+    }
+    void noteStock() {
+        const int64_t bytes = stockBytes();
+        std::lock_guard<std::mutex> lock(state.mutex);
+        state.stats.stock = static_cast<int>(stock.size());
+        state.stats.stockPeak = std::max(state.stats.stockPeak, state.stats.stock);
+        state.stats.stockPeakBytes = std::max(state.stats.stockPeakBytes, bytes);
+    }
+
+    // The picture `req` asks for, out of the stock; false: it is not there.
+    bool fromStock(const Request& req, VideoFrame& out) {
+        const auto* e = req.direction < 0 ? stock.neighbourBefore(req.anchor) : stock.neighbourAfter(req.anchor);
+        if (e == nullptr) return false;
+        const PicturePtr p = e->value;
+        out = convertPicture(*p);
+        if (out.width > 0) turnTo(e->pts, req.direction);
+        look = true;
+        return true;
+    }
+
+    VideoFrame decode(const Request& req) {
+        deadline = req.deadline;
+        serving = req.id;
+        previewKeyPos = -1;  // (the stream position moved: the next preview seeks again)
+        previewLast = AV_NOPTS_VALUE;
+        if (!open(kStepThreads)) return {};
+        VideoFrame out;
+        if (fromStock(req, out)) {
+            std::lock_guard<std::mutex> lock(state.mutex);
+            ++state.stats.hits;
+            return out;
+        }
+        turnTo(req.anchor, req.direction);
+        if (req.anchor == (req.direction > 0 ? fileEnd : fileStart)) return {};
+        const auto t0 = Clock::now();
+        const auto always = [] { return true; };
+        int decoded = 0;
+        Scan rc = req.direction > 0 && goesOnTo(req.anchor) ? goOn(req.anchor, decoded, always) : Scan::Lost;
+        const bool scanned = rc == Scan::Lost;
+        if (scanned) rc = scan(req.anchor, req.direction, decoded, always);
+        const bool found = rc == Scan::Found;
+        finish(req, t0, decoded, scanned, found);
+        if (!found || interrupted() || !fromStock(req, out)) return {};
+        return out;
+    }
+    void finish(const Request& req, Clock::time_point t0, int decoded, bool scanned, bool found) {
+        av_frame_unref(frame);
+        av_packet_unref(packet);
+        state.holdMs.store(step_stock::kFastestStepMs);
+        const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        look = true;
+        if (!scanned) {
+            noteStock();
+            return;
+        }
+        if (!found) return;
+        if (decoded > 0) pictureMs = ms / decoded;
+        scanMs = ms;
+        aheadOff = false;
+        note("scan", req.direction, ms, std::chrono::duration<double, std::milli>(Clock::now() - req.askedAt).count(), decoded, false);
+    }
+
+    // Nothing is asked for: decodes the next stretch when few steps are left in the last one's direction. False:
+    // nothing to do.
+    bool workAhead() {
+        if (!std::exchange(look, false) || aheadOff || !codec || lastDir == 0 || stock.capacity() < step_stock::kMinRefillCapacity) return false;
+        const int direction = lastDir;
+        int64_t from = shown;
+        if (!low(&from) || stock.find(from) == nullptr) return false;
+        serving = 0;
+        deadline = Clock::now() + kFrameStepTimeout;
+        const auto t0 = Clock::now();
+        std::optional<Request> mine;  // a step that waits for exactly this
+        int decoded = 0;
+        const auto poll = [&] { return serveMeanwhile(from, direction, mine); };
+        Scan rc = direction > 0 && goesOnTo(from) ? goOn(from, decoded, poll) : Scan::Lost;
+        if (rc == Scan::Lost) rc = scan(from, direction, decoded, poll);
+        const bool found = rc == Scan::Found;
+        if (mine) {  // (it became that step's scan)
+            finish(*mine, t0, decoded, true, found);
+            VideoFrame out;
+            if (found && !interrupted()) fromStock(*mine, out);
+            publish(*mine, std::move(out), false);
+            return true;
+        }
+        av_frame_unref(frame);
+        av_packet_unref(packet);
+        state.holdMs.store(step_stock::kFastestStepMs);
+        if (rc == Scan::Cut) {
+            aheadOff = Clock::now() >= deadline;
+            return true;
+        }
+        if (!found) {
+            aheadOff = true;
+            return true;
+        }
+        scanMs = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        if (decoded > 0) pictureMs = scanMs / decoded;
+        look = true;
+        note("decoded ahead", direction, scanMs, 0.0, decoded, true);
+        return true;
+    }
+    // Few steps are left in the direction of the last one, which ends at `end`.
+    bool low(int64_t* end) const {
+        int64_t from = shown;
+        const size_t left = lastDir > 0 ? stock.runAfter(shown, &from) : stock.runBefore(shown, &from);
+        if (end != nullptr) *end = from;
+        // (Backward the scan starts at the keyframe before `from`, which may be a keyframe itself.)
+        AVStream* stream = input.fmt->streams[source.stream];
+        const auto keyAt = [&](int64_t t) {
+            const AVIndexEntry* e = avformat_index_get_entry_from_timestamp(stream, t, AVSEEK_FLAG_BACKWARD);
+            return e != nullptr && indexEntryTrusted(input.fmt, stream, e) ? e->timestamp : step_stock::kNoKey;
+        };
+        const int64_t key = keyAt(lastDir > 0 ? from : from - 1);
+        const int64_t keyBefore = lastDir > 0 || key == step_stock::kNoKey ? step_stock::kNoKey : keyAt(key - 1);
+        const double cost = step_stock::expectedScanMs(from, key, keyBefore, frameTicks(), stock.capacity(), pictureMs, scanMs);
+        return step_stock::runsLow(stock.capacity(), lastDir, left, cost) &&
+               (lastDir > 0 ? from != runEnd && from != fileEnd : from != fileStart);
+    }
+    // Between two pictures of workAhead: a step asked for meanwhile is answered from the stock. False: it needs
+    // something else, the work ahead ends.
+    bool serveMeanwhile(int64_t from, int direction, std::optional<Request>& mine) {
+        if (interrupted()) return false;
+        if (mine) return true;
+        Request req;
+        {
+            std::lock_guard<std::mutex> lock(state.mutex);
+            if (!state.request) return true;
+            req = *state.request;
+            if (req.direction == 0) return false;
+            const bool here = (req.direction < 0 ? stock.neighbourBefore(req.anchor) : stock.neighbourAfter(req.anchor)) != nullptr;
+            const bool same = req.anchor == from && (req.direction < 0) == (direction < 0);
+            if (!here && !same) return false;
+            state.request.reset();
+        }
+        VideoFrame out;
+        if (fromStock(req, out)) {
+            publish(req, std::move(out), true);
+            // The steps turned round, and what they need now is running out: that comes first.
+            return lastDir == direction || !low(nullptr);
+        }
+        mine = req;
+        serving = req.id;
+        deadline = req.deadline;
+        turnTo(req.anchor, req.direction);
+        return true;
+    }
+    void publish(const Request& req, VideoFrame&& out, bool hit) {
+        std::lock_guard<std::mutex> lock(state.mutex);
+        if (hit) ++state.stats.hits;
+        if (state.stop.load() || state.current.load() != req.id) return;
+        state.result = std::move(out);
+        state.resultSame = false;
+    }
+    // Idle with a stock: the memory may be needed elsewhere.
+    void checkMemory() {
+        if (lease.bytes() > 0 && step_stock::allowedBytes(step_stock::memAvailable(), stockBytes(), step_stock::budgetBytes()) < lease.bytes()) sizeStock();
+    }
+
+    VideoFrame convertPicture(const Picture& picture) {
+        VideoFrame out = convert(*picture.first);
+        if (picture.second) {
+            VideoFrame second = convert(*picture.second);
+            if (out.width == 0 || second.width == 0) return {};
+            joinFrameSequentialPair(out, second, source.rightFirst);
+            out = std::move(second);
+        }
+        return out;
     }
 
     // Live scrub (direction 0): a picture at or before the anchor, cheaply. A new GOP is entered by a
@@ -302,8 +653,8 @@ struct Decoder {
     VideoFrame preview(const Request& req, bool& same) {
         const auto t0 = Clock::now();
         deadline = req.deadline;
-        lookahead = {};
-        cursor = AV_NOPTS_VALUE;
+        serving = req.id;
+        dropStock();
         if (!open(legacyPreviews() ? kStepThreads : kPreviewThreads)) return {};
         const bool creep = req.creep || legacyPreviews();
         const auto budget = creep ? std::chrono::nanoseconds(kPreviewBudget)
@@ -367,55 +718,7 @@ struct Decoder {
             return {};
         }
         if (interrupted()) return {};
-        VideoFrame out = convert(*picture.first);
-        if (picture.second) {
-            VideoFrame second = convert(*picture.second);
-            if (out.width == 0 || second.width == 0) return {};
-            joinFrameSequentialPair(out, second, source.rightFirst);
-            out = std::move(second);
-        }
-        return out;
-    }
-
-    VideoFrame decode(const Request& req) {
-        deadline = req.deadline;
-        previewKeyPos = -1;  // (the stream position moved: the next preview seeks again)
-        previewLast = AV_NOPTS_VALUE;
-        if (!open(kStepThreads)) return {};
-        previewKeyPos = -1;  // (open() may have reset them with a new codec)
-        previewLast = AV_NOPTS_VALUE;
-        Picture picture;
-        if (req.direction > 0 && cursor == req.anchor) {
-            picture = lookahead.first ? std::exchange(lookahead, Picture{}) : nextAfter(req.anchor);
-        } else {
-            lookahead = {};
-            // A keyframe can be indexed by DTS rather than PTS, so even the closed upper bound
-            // can land too late. Keep widening the seek, with the last try up to 64 seconds earlier.
-            for (int backoff = 0; backoff <= 64 && !interrupted(); backoff = backoff == 0 ? 1 : backoff * 2) {
-                const int64_t distance = backoff ? av_rescale_q(backoff, AVRational{1, 1}, source.timeBase)
-                                                 : req.direction < 0 ? 1 : 0;
-                const int64_t bound = av_sat_sub64(req.anchor, distance);
-                if (avformat_seek_file(input.fmt, source.stream, INT64_MIN, bound, bound, 0) < 0) continue;
-                avcodec_flush_buffers(codec);
-                lastDecoded = AV_NOPTS_VALUE;
-                draining = false;
-                picture = scan(req);
-                if (picture.first) break;
-            }
-        }
-        av_frame_unref(frame);
-        av_packet_unref(packet);
-        cursor = AV_NOPTS_VALUE;
-        if (!picture.first || interrupted()) return {};
-        VideoFrame out = convert(*picture.first);
-        if (picture.second) {
-            VideoFrame second = convert(*picture.second);
-            if (out.width == 0 || second.width == 0) return {};
-            joinFrameSequentialPair(out, second, source.rightFirst);
-            out = std::move(second);
-        }
-        if (out.width > 0) cursor = out.ptsTicks;
-        return out;
+        return convertPicture(picture);
     }
 
     VideoFrame convert(const AVFrame& src) {
@@ -436,21 +739,24 @@ struct Decoder {
 
 } // namespace
 
-struct FrameStepWorker::State {
-    std::mutex mutex;
-    std::condition_variable cv;
-    std::atomic<bool> stop{false};
-    std::optional<Request> request;
-    std::optional<VideoFrame> result;
-    bool resultSame = false;
-};
-
 FrameStepWorker::FrameStepWorker(Source source) : state_(std::make_shared<State>()) {
     std::thread([state = state_, source = std::move(source)] {
-        Decoder decoder(source, state->stop);
+        Decoder decoder(source, *state);
         std::unique_lock<std::mutex> lock(state->mutex);
+        const auto wanted = [&] { return state->stop.load() || state->request.has_value(); };
         for (;;) {
-            state->cv.wait(lock, [&] { return state->stop.load() || state->request.has_value(); });
+            if (!wanted()) {
+                lock.unlock();
+                const bool worked = decoder.workAhead();
+                lock.lock();
+                if (worked) continue;
+                if (!state->cv.wait_for(lock, std::chrono::seconds(2), wanted)) {
+                    lock.unlock();
+                    decoder.checkMemory();
+                    lock.lock();
+                    continue;
+                }
+            }
             if (state->stop.load()) break;
             const Request req = *state->request;
             state->request.reset();
@@ -458,7 +764,7 @@ FrameStepWorker::FrameStepWorker(Source source) : state_(std::make_shared<State>
             bool same = false;
             VideoFrame result = req.direction == 0 ? decoder.preview(req, same) : decoder.decode(req);
             lock.lock();
-            if (!state->stop.load()) {
+            if (!state->stop.load() && state->current.load() == req.id) {
                 state->result = std::move(result);
                 state->resultSame = same;
             }
@@ -476,8 +782,16 @@ FrameStepWorker::~FrameStepWorker() {
 
 void FrameStepWorker::request(int64_t anchor, int direction, Clock::time_point deadline, bool creep) {
     std::lock_guard<std::mutex> lock(state_->mutex);
-    state_->request = Request{anchor, direction, deadline, creep};
+    state_->result.reset();
+    state_->request = Request{anchor, direction, deadline, creep, state_->current.fetch_add(1) + 1, Clock::now()};
     state_->cv.notify_one();
+}
+
+void FrameStepWorker::cancel() {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    state_->request.reset();
+    state_->result.reset();
+    state_->current.fetch_add(1);
 }
 
 bool FrameStepWorker::take(VideoFrame& out, bool* same) {
@@ -487,6 +801,13 @@ bool FrameStepWorker::take(VideoFrame& out, bool* same) {
     state_->result.reset();
     if (same) *same = state_->resultSame;
     return true;
+}
+
+double FrameStepWorker::holdIntervalMs() const { return state_->holdMs.load(); }
+
+FrameStepWorker::Stats FrameStepWorker::stats() const {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    return state_->stats;
 }
 
 } // namespace pixelvr
