@@ -22,6 +22,8 @@
 // --library writes pictures of the hub's Music tab: its pages with a made-up library, at several text sizes (.ppm).
 // --dock writes pictures of the dock's Now Playing strip and the side panel in their states (.ppm) and
 // checks that the panel button is drawn where the layout says, and the drawer after the hub's closing animation.
+// --bar <dir> measures the bar under a slideshow: its thickness and calm on screens of several sizes, the layer
+// and the eye-buffer version alike (.ppm).
 // --in-scene: composition layers off, everything is drawn into the eye buffers (the fallback).
 // --out writes a crop of each case (.ppm). --check also tests how the player gets to the eyes (its own
 // layer, redrawn only when something changed, one per screen, the in-scene fallback); without it the tool
@@ -58,6 +60,13 @@ struct MusicAppTest {
     static void textScale(VulkanRenderer& r, float s) { r.uiTextScale_ = s; }
     static void screenRow(VulkanRenderer& r, bool on) { r.screenControlsVisible_ = on; }
     static void hub(VulkanRenderer& r, bool on) { r.browserVisible_ = on; }
+    // One page of the hub: 0 Files, 1 Music, 2 Settings, 3 Downloads (-1: the hub is closed).
+    static void hubPage(VulkanRenderer& r, int page) {
+        r.browserVisible_ = page == 0;
+        r.musicLibVisible_ = page == 1;
+        r.settingsVisible_ = page == 2;
+        r.downloadsVisible_ = page == 3;
+    }
     static bool hubClosing(const VulkanRenderer& r) { return r.closingHub_ && r.closeAnim_ > 0.0f; }
     static float alpha(const VulkanRenderer& r) { return r.musicPanelAlpha_; }
     static void panelHover(VulkanRenderer& r, int id) {
@@ -1626,6 +1635,7 @@ void writeLayer(const std::string& path, const Image& img) {
 
 void libraryPictures(Rig& rig, const std::string& dir) {
     namespace ml = musiclib;
+    musicLibrarySwitchForTest = true;  // (it is parked: app/music_library_switch.hpp)
     VulkanRenderer& r = rig.r;
     r.setMusicView(0, {});
     r.setPanelCurve(0.0f);
@@ -1840,10 +1850,139 @@ void libraryPictures(Rig& rig, const std::string& dir) {
     }
     r.setMusicPanel({});
 }
+// From one page of the hub to another: no closing animation in between (the old page would shrink away and the new
+// one pop up: a flicker). Closing the hub from Files, Music or Settings plays it.
+void hubPages(Rig& rig) {
+    VulkanRenderer& r = rig.r;
+    const char* const names[] = {"Files", "Music", "Settings", "Downloads"};
+    const auto frames = [&](int n) {
+        bool closing = false;
+        for (int i = 0; i < n; ++i) {
+            rig.frame(0.0f, 0.0f);
+            closing = closing || MusicAppTest::hubClosing(r);
+        }
+        return closing;
+    };
+    for (int from = 0; from < 4; ++from) {
+        for (int to = 0; to < 4; ++to) {
+            if (from == to) continue;
+            MusicAppTest::hubPage(r, from);
+            frames(3);
+            MusicAppTest::hubPage(r, to);
+            check(!frames(2), std::string("the hub from ") + names[from] + " to " + names[to] + ": at once");
+        }
+    }
+    for (int from = 0; from < 3; ++from) {
+        MusicAppTest::hubPage(r, from);
+        frames(3);
+        MusicAppTest::hubPage(r, -1);
+        check(frames(1), std::string("the hub closed from ") + names[from] + ": it fades out");
+        for (int i = 0; i < 100 && frames(1); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+}
+
+// The bar under a running slideshow: seen in the corner of the eye, so thin and calm, but never flickering.
+void slideshowBar(Rig& rig, const std::string& dir) {
+    VulkanRenderer& r = rig.r;
+    r.setControlBar(false);
+    r.setPictureSlot(0, true);
+    Still s = makeStill(1920, 1080, 0);
+    r.updateWebFrame(0, s.rgba.data(), s.w, s.h);
+    r.setScreenProgress(0, 0.6f);
+    const float pxPerTan = kDisplayPxPerDeg * 180.0f / kPi;
+    struct Screen {
+        const char* name;
+        float h, dist, curvature;
+        double most;  // the brightness a still bar may change by while the head moves, share of it
+    };
+    const Screen screens[] = {{"1.8 m at 3 m", 1.8f, 3.0f, 0.0f, 0.04}, {"1.8 m at 3 m, curved", 1.8f, 3.0f, 0.5f, 0.04}, {"2.7 m at 2 m", 2.7f, 2.0f, 0.0f, 0.03},
+                              {"1.0 m at 3 m", 1.0f, 3.0f, 0.0f, 0.08}, {"0.6 m at 4 m", 0.6f, 4.0f, 0.0f, 0.25}};
+    std::printf("%-22s %9s %9s %9s %9s %9s\n", "screen", "height px", "fill", "track", "flicker", "in scene");
+    for (const Screen& c : screens) {
+        placeScreen(r, 0, {"bar", 0, c.h / 1.8f, c.dist, 0.0f, c.curvature});
+        const auto settle = [&] {
+            for (int i = 0; i < 4; ++i) rig.frame(0, 0);
+            rig.readBack();
+        };
+        r.setUiLayerEnabled(true);
+        settle();
+        bool there = false;
+        CompositionLayer bar{};
+        for (const CompositionLayer& cl : rig.layers) {
+            if ((cl.cylinder ? cl.radius * cl.centralAngle / cl.aspectRatio : cl.height) < 0.1f) bar = cl, there = true;
+        }
+        check(there, std::string(c.name) + ": the bar has its layer");
+        if (!there) continue;
+        const float layerH = bar.cylinder ? bar.radius * bar.centralAngle / bar.aspectRatio : bar.height;
+        // The bar's middle at a place of its width (-1..1), as the head sees it: x and y at one metre, and how far.
+        const auto place = [&](float along) {
+            const float ang = 0.5f * along * bar.centralAngle;
+            const V3 local = bar.cylinder ? V3{bar.radius * std::sin(ang), 0.0f, -bar.radius * std::cos(ang)} : V3{0.5f * along * bar.width, 0.0f, 0.0f};
+            const V3 w = rot(bar.pose.orientation, local) + V3{bar.pose.position.x, bar.pose.position.y, bar.pose.position.z};
+            return V3{w.x / -w.z, w.y / -w.z, -w.z};
+        };
+        const auto lum = [&](float x, float y) {
+            float rgb[3];
+            rig.look(yawPitch(0, 0), {}, {x, y, -1.0f}, rgb);
+            return 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+        };
+        // The bar's light over its height, in display pixels at full white, without the background's; with a few
+        // places next to each other averaged (the eye buffer's pixels are larger than the display's).
+        const auto light = [&](float along) {
+            double all = 0.0;
+            for (int n = 0; n < 9; ++n) {
+                const V3 m = place(along + 0.004f * n);
+                const float reach = 0.5f * c.h * (0.028f / 0.9f) / m.z;  // (not up to the picture)
+                const double dark = 0.5 * (lum(m.x, m.y - reach) + lum(m.x, m.y + reach));
+                constexpr int kSteps = 400;
+                for (int k = 0; k < kSteps; ++k) all += (lum(m.x, m.y + reach * (2.0f * (k + 0.5f) / kSteps - 1.0f)) - dark) * 2.0 * reach / kSteps * pxPerTan / 9.0;
+            }
+            return all;
+        };
+        const float heightPx = layerH * 0.4f / place(0.0f).z * pxPerTan;  // (kBarFill: the bar's share of its layer)
+        const double fill = light(-0.5f), track = light(0.7f);
+        // Its brightest line on the display (one bilinear sample per pixel, the eye's blur) in 16 steps of one pixel.
+        const V3 at = place(-0.5f);
+        const double dark = lum(at.x, at.y - 0.5f * c.h * (0.028f / 0.9f) / at.z);
+        double mean = 0.0, sq = 0.0;
+        for (int f = 0; f < 16; ++f) {
+            double sum = 0.0, wsum = 0.0;
+            for (int j = -6; j <= 6; ++j) {
+                const float off = j + f / 16.0f, w = std::exp(-0.5f * off * off / 0.81f);
+                sum += w * (lum(at.x, at.y + off / pxPerTan) - dark);
+                wsum += w;
+            }
+            mean += sum / wsum / 16.0;
+            sq += sum / wsum * (sum / wsum) / 16.0;
+        }
+        const double flicker = mean > 0.0 ? std::sqrt(std::max(0.0, sq - mean * mean)) / mean : 1.0;
+        if (!dir.empty()) {
+            const int w = 1400, h = 420;
+            const float y0 = place(0.0f).y;
+            std::vector<float> px(static_cast<std::size_t>(w) * h * 3);
+            parallel(h, [&](int y) {
+                for (int x = 0; x < w; ++x) {
+                    float rgb[3];
+                    rig.look(yawPitch(0, 0), {}, {(x + 0.5f - w * 0.5f) / pxPerTan, y0 + (h * 0.75f - y - 0.5f) / pxPerTan, -1.0f}, rgb);
+                    for (int k = 0; k < 3; ++k) px[(static_cast<std::size_t>(y) * w + x) * 3 + k] = 255.0f * std::pow(std::clamp(rgb[k], 0.0f, 1.0f), 1.0f / 2.2f);
+                }
+            });
+            writePicture(dir + "/bar_" + std::to_string(static_cast<int>(c.h * 10)) + "_at_" + std::to_string(static_cast<int>(c.dist)) + (c.curvature > 0.0f ? "_curved" : "") + ".ppm", px, w, h);
+        }
+        r.setUiLayerEnabled(false);
+        settle();
+        const double sceneFill = light(-0.5f), sceneTrack = light(0.7f);
+        r.setUiLayerEnabled(true);
+        std::printf("%-22s %9.2f %9.3f %9.3f %8.1f%% %5.2f %5.2f\n", c.name, heightPx, fill, track, 100.0 * flicker, sceneFill / fill, sceneTrack / track);
+        check(heightPx > 1.0f && track > 0.0 && fill > 2.0 * track, std::string(c.name) + ": there, the elapsed part stands out");
+        check(flicker < c.most, std::string(c.name) + ": it does not flicker");
+        check(std::fabs(sceneFill / fill - 1.0) < 0.15 && std::fabs(sceneTrack / track - 1.0) < 0.15, std::string(c.name) + ": drawn into the scene it is the same bar");
+    }
+}
 }  // namespace
 
 int main(int argc, char** argv) {
-    std::string outDir, dockDir, pictureDir, statsDir, libraryDir;
+    std::string outDir, dockDir, pictureDir, statsDir, libraryDir, barDir;
     Still given;
     bool checks = false, inScene = false;
     for (int i = 1; i < argc; ++i) {
@@ -1851,6 +1990,7 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--dock") == 0 && i + 1 < argc) dockDir = argv[++i];
         else if (std::strcmp(argv[i], "--stats") == 0 && i + 1 < argc) statsDir = argv[++i];
         else if (std::strcmp(argv[i], "--library") == 0 && i + 1 < argc) libraryDir = argv[++i];
+        else if (std::strcmp(argv[i], "--bar") == 0 && i + 1 < argc) barDir = argv[++i];
         else if (std::strcmp(argv[i], "--pictures") == 0 && i + 1 < argc) {
             pictureDir = argv[++i];
             if (i + 4 < argc) {
@@ -1911,6 +2051,13 @@ int main(int argc, char** argv) {
         rig.r.waitIdle();
         std::_Exit(g_failures ? 1 : 0);
     }
+    if (!barDir.empty()) {
+        slideshowBar(rig, barDir);
+        std::printf("%d checks, %d failed\n", g_checks, g_failures);
+        std::fflush(stdout);
+        rig.r.waitIdle();
+        std::_Exit(g_failures ? 1 : 0);
+    }
     if (!dockDir.empty()) {
         dockPictures(rig, dockDir);
         std::printf("%d checks, %d failed\n", g_checks, g_failures);
@@ -1918,7 +2065,14 @@ int main(int argc, char** argv) {
         rig.r.waitIdle();
         std::_Exit(g_failures ? 1 : 0);
     }
-    if (checks) functionalChecks(rig);
+    if (checks) {
+        hubPages(rig);
+        slideshowBar(rig, "");
+        r.setScreenProgress(0, -1.0f);
+        r.setPictureSlot(0, false);
+        r.releasePictureTexture(0);
+        functionalChecks(rig);
+    }
     const Case cases[] = {
         {"queue_3.2m_at_2m", 1, 1.0f, 2.0f, 0.0f, 0.0f},      {"queue_3.2m_at_3m", 1, 1.0f, 3.0f, 0.0f, 0.0f},
         {"queue_3.2m_at_5m", 1, 1.0f, 5.0f, 0.0f, 0.0f},      {"queue_1.9m_at_3m", 1, 0.6f, 3.0f, 0.0f, 0.0f},
