@@ -3,6 +3,7 @@
 #include "xr/openxr_headers.hpp"
 #include "xr/passthrough_blend.hpp"
 #include "xr/render_scale.hpp"
+#include "xr/retired_swapchains.hpp"
 
 #include <chrono>
 #include <cstdint>
@@ -169,6 +170,8 @@ public:
     // screens), so the compositor samples them once at display resolution
     // instead of their being rasterised into the eye buffers and resampled
     // again. Created swapchains are destroyed with the context (or explicitly).
+    // Destroying one (or creating over one) keeps its images for a few more frames: the compositor may
+    // still show them (retired_swapchains.hpp). The caller's own GPU work on them must be done.
     bool createLayerSwapchain(int64_t colorFormat, uint32_t width, uint32_t height,
                               ViewSwapchain& out);
     void destroyLayerSwapchain(ViewSwapchain& sc);
@@ -329,7 +332,8 @@ private:
 
     std::vector<XrViewConfigurationView> configViews_;
     std::vector<ViewSwapchain> swapchains_;
-    std::vector<XrSwapchain> layerSwapchains_;   // created via createLayerSwapchain
+    std::vector<XrSwapchain> layerSwapchains_;   // created via createLayerSwapchain (retired ones too)
+    RetiredSwapchains<XrSwapchain> retiredSwapchains_;
     std::vector<XrView> views_;
     std::vector<XrView> lastValidViews_;
     XrTime lastValidViewsTime_ = 0;

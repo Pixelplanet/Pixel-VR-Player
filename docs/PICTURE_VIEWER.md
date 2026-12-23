@@ -258,6 +258,17 @@ frames; web clips are routinely longer than 240 frames (12 s at 25 fps is 300), 
 would be truncated or huge, while the video path streams it with one frame of memory and the hardware
 decoder the player already uses.
 
+**The change from slide to slide (2026-12-23).** A slide of another shape gets a new screen image (an OpenXR
+swapchain), and with 2D to 3D on a clip gets a second one when its depth arrives. The replaced image used to be
+destroyed at once, while the compositor (another process) could still be showing it; it is now kept for
+8 more submitted frames (`xr/retired_swapchains.hpp`, for every layer swapchain). This is the most likely cause
+of a short green flash in the bottom right corner on Prev / Next; it was seen on the headset only and could not
+be reproduced with a software renderer. Should it come back, the log line
+`Slide clip on screen N: first frame WxH, bottom right decoded` (or `EMPTY (shows green)`) says whether the
+decoder's frame was already wrong. `tools/slide_change_test <scratch dir>` steps through clips and pictures of
+many sizes, flat and in 3D, and checks every image the compositor gets, and that none goes too early (needs any
+Vulkan device, e.g. lavapipe, and the `ffmpeg` CLI).
+
 **Software decode (2026-12-13).** Stepping back and forth through a slideshow with hardware-decoded VP9
 clips crashed the headset's kernel: `BUG: Bad page map` on a `qcom-iris-decoder` (`/dev/video22`)
 mapping, then an oops in `__zap_vma_range` inside the `munmap` of a capture buffer, while a retired clip

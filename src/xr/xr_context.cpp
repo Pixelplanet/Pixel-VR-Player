@@ -428,6 +428,7 @@ bool XrContext::createSwapchains(int64_t colorFormat, float scaleFactor) {
 
 bool XrContext::createLayerSwapchain(int64_t colorFormat, uint32_t width, uint32_t height,
                                      ViewSwapchain& out) {
+    const int32_t oldW = out.width, oldH = out.height;
     destroyLayerSwapchain(out);
     XrSwapchainCreateInfo createInfo{XR_TYPE_SWAPCHAIN_CREATE_INFO};
     createInfo.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT |
@@ -452,16 +453,17 @@ bool XrContext::createLayerSwapchain(int64_t colorFormat, uint32_t width, uint32
         instance_,
         xrEnumerateSwapchainImages(out.handle, imageCount, &imageCount,
                                    reinterpret_cast<XrSwapchainImageBaseHeader*>(out.images.data())));
-    PIXELVR_LOG_INFO("Created layer swapchain (%ux%u, %u images)", width, height, imageCount);
+    if (oldW > 0) {
+        PIXELVR_LOG_INFO("Created layer swapchain (%ux%u, %u images) in place of %dx%d (%zu kept a few frames)", width,
+                         height, imageCount, oldW, oldH, retiredSwapchains_.size());
+    } else {
+        PIXELVR_LOG_INFO("Created layer swapchain (%ux%u, %u images)", width, height, imageCount);
+    }
     return true;
 }
 
 void XrContext::destroyLayerSwapchain(ViewSwapchain& sc) {
-    if (sc.handle != XR_NULL_HANDLE) {
-        xrDestroySwapchain(sc.handle);
-        layerSwapchains_.erase(std::remove(layerSwapchains_.begin(), layerSwapchains_.end(), sc.handle),
-                               layerSwapchains_.end());
-    }
+    if (sc.handle != XR_NULL_HANDLE) retiredSwapchains_.retire(sc.handle);  // (destroyed in renderFrame)
     sc = ViewSwapchain{};
 }
 
@@ -1729,6 +1731,10 @@ bool XrContext::renderFrame(const RenderViewFn& renderView, const RenderLayersFn
         PIXELVR_LOG_ERROR("xrEndFrame failed: %s", xr_result_string(instance_, endRes, buf));
         return false;
     }
+    retiredSwapchains_.frameEnded([this](XrSwapchain sc) {
+        xrDestroySwapchain(sc);
+        layerSwapchains_.erase(std::remove(layerSwapchains_.begin(), layerSwapchains_.end(), sc), layerSwapchains_.end());
+    });
     return true;
 }
 

@@ -7,6 +7,7 @@
 
 #include "util/logging.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <condition_variable>
@@ -62,6 +63,18 @@ bool copyVideoToNv12(const AVFrame& frame, SwsContext*& sws, std::vector<uint8_t
     const int stride[4] = {w, uvWidth, 0, 0};
     if (sws_scale(sws, frame.data, frame.linesize, 0, h, dst, stride) != h) return false;
     if (padded) copyRows(out.uv.data(), uvPad.data(), h / 2, w, uvWidth);
+    return true;
+}
+
+bool nv12CornerEmpty(const VideoFrame& f) {
+    const int stride = f.width & ~1, rows = f.height / 2;
+    if (stride < 2 || rows < 1 || f.uv.size() < static_cast<std::size_t>(f.width) * rows) return false;
+    for (int row = std::max(0, rows - 8); row < rows; ++row) {
+        const uint8_t* p = f.uv.data() + static_cast<std::size_t>(row) * f.width;
+        for (int x = std::max(0, stride - 16); x < stride; ++x) {
+            if (p[x] != 0) return false;
+        }
+    }
     return true;
 }
 

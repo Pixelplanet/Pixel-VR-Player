@@ -437,6 +437,9 @@ if(PIXELVR_BUILD_TOOLS)
     # Headless render of the maximized music player (any Vulkan device, e.g. mesa's lavapipe) and its shimmer.
     add_executable(music_shimmer_test tools/music_shimmer_test.cpp)
     target_link_libraries(music_shimmer_test PRIVATE pixelvr_core)
+    # Slide changes of the slideshow, every rendered frame looked at (headless, any Vulkan device).
+    add_executable(slide_change_test tools/slide_change_test.cpp)
+    target_link_libraries(slide_change_test PRIVATE pixelvr_core ${CMAKE_DL_LIBS})
     add_executable(music_index_test tools/music_index_test.cpp)
     target_link_libraries(music_index_test PRIVATE pixelvr_core)
     add_test(NAME music_index_test COMMAND music_index_test ${CMAKE_BINARY_DIR}/music_index_test_scratch)
