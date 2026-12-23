@@ -1,5 +1,6 @@
 // The music library in the app (docs/MUSIC_PLAYER.md stage 7, docs/concepts/MUSIC_LIBRARY_UI.md): the index
-// (app/music_index), what tells it about played, moved and deleted files, and the hub's Music tab.
+// (app/music_index), what tells it about played, moved and deleted files, and the hub's Music tab. Parked:
+// without app/music_library_switch.hpp's switch none of it runs, except updateMusicSwitch (background music).
 
 #include "app/app.hpp"
 
@@ -30,20 +31,25 @@ MusicRowCovers::Options App::albumCoverOptions() {
     o.radius = 0.0f;  // (the renderer rounds them)
     o.maxKept = 96;
     const char* home = std::getenv("HOME");
-    if (home && *home) o.diskDir = std::string(home) + "/.cache/pixelvr/music-covers";
+    if (home && *home && musicLibraryAvailable()) o.diskDir = std::string(home) + "/.cache/pixelvr/music-covers";
     return o;
 }
 
 void App::updateMusicIndex() {
+    if (!musicLibraryAvailable()) {
+        // Parked: no index, no worker. An earlier build's files name songs and what was played: they go.
+        if (benchScriptPath_.empty() && !std::exchange(musicLeftoversGone_, true)) removeMusicLibraryFiles(false);
+        return;
+    }
 #ifdef PIXELVR_HAVE_FREETYPE
     // The tab lies over Files: another tab, a closed hub or the setting turned off ends it, so whatever comes
     // back to the hub later finds Files (or its own tab), not the music on top of it.
     if (musicLibraryOpen_ && !musicTabShown()) musicLibraryOpen_ = false;
     // Files has no Playlists while they are on the Music tab: where it stood on them it shows the Music folder.
-    if (settings_.musicOn() && browser_.isOpen() && browser_.onPlaylists()) browser_.openMusic();
+    if (settings_.musicLibraryOn() && browser_.isOpen() && browser_.onPlaylists()) browser_.openMusic();
 #endif
     // (A bench run neither reads nor changes what the user has played; it needs no library either.)
-    const bool on = settings_.musicOn() && benchScriptPath_.empty();
+    const bool on = settings_.musicLibraryOn() && benchScriptPath_.empty();
     if (on && !musicPlaylistsHistory_ && musicIndexOn_ && musicIndex_.revision() != 0 && musicIndex_.snapshot()->loaded) {
         musicPlaylistsHistory_ = true;  // (what was played in the last session is known now)
         refreshMusicPlaylists();
@@ -63,7 +69,7 @@ void App::updateMusicIndex() {
 }
 
 void App::refreshMusicPlaylists(bool forgetAll) {
-    if (!benchScriptPath_.empty() || (!forgetAll && !settings_.musicOn())) return;
+    if (!musicLibraryAvailable() || !benchScriptPath_.empty() || (!forgetAll && !settings_.musicOn())) return;
     // The history's playlists that are not in the user's list too: Recently played shows them.
     std::vector<std::string> played;
     for (const MusicPlayedList& p : musicIndex_.snapshot()->playedLists) {
@@ -77,6 +83,11 @@ void App::refreshMusicPlaylists(bool forgetAll) {
 
 void App::musicForget(const std::vector<std::string>& paths, bool intoVault) {
     if (paths.empty()) return;
+    if (!musicLibraryAvailable()) {
+        // (Again, with the list of folders: whatever wrote them since, nothing may name what is the vault's now.)
+        if (intoVault && benchScriptPath_.empty()) removeMusicLibraryFiles(true);
+        return;
+    }
     musicIndex_.forget(paths);
     if (intoVault) musicCovers_.clearAll();
     refreshMusicPlaylists(intoVault);
@@ -90,6 +101,10 @@ void App::musicForget(const std::vector<std::string>& paths, bool intoVault) {
 }
 
 void App::musicPurgePrivate() {
+    if (!musicLibraryAvailable()) {
+        if (benchScriptPath_.empty()) removeMusicLibraryFiles(true);
+        return;
+    }
     musicIndex_.purgePrivate();
     musicCovers_.clearAll();
     refreshMusicPlaylists(true);
@@ -117,7 +132,7 @@ void App::noteMusicPlayed(int slot) {
 
 bool App::musicTabShown() const {
 #ifdef PIXELVR_HAVE_FREETYPE
-    return musicLibraryOpen_ && browser_.isOpen() && !downloadsWindow_ && !settings_.isOpen() && settings_.musicOn();
+    return musicLibraryOpen_ && browser_.isOpen() && !downloadsWindow_ && !settings_.isOpen() && settings_.musicLibraryOn();
 #else
     return false;
 #endif
@@ -125,7 +140,7 @@ bool App::musicTabShown() const {
 
 void App::openMusicTab() {
 #ifdef PIXELVR_HAVE_FREETYPE
-    if (!settings_.musicOn() || musicTabShown()) return;
+    if (!settings_.musicLibraryOn() || musicTabShown()) return;
     if (picking()) cancelPick(false);
     settings_.close();
     downloadsWindow_ = false;
@@ -220,7 +235,7 @@ bool App::musicLibraryBack() { return musicLibraryView_.back(); }
 
 void App::publishMusicLibrary() {
 #ifdef PIXELVR_HAVE_FREETYPE
-    renderer_.setMusicTab(settings_.musicOn());
+    renderer_.setMusicTab(settings_.musicLibraryOn());
     if (!musicTabShown()) {
         if (musicLibraryFrame_.visible) {
             musicLibraryFrame_ = {};
@@ -298,7 +313,7 @@ void App::feedLibraryCovers(const musiclib::Frame& frame) {
 
 void App::publishPanelLibrary() {
 #ifdef PIXELVR_HAVE_FREETYPE
-    const bool on = settings_.musicOn() && backgroundRestoreSlot_ >= 0 && musicPanelOpen_ &&
+    const bool on = settings_.musicLibraryOn() && backgroundRestoreSlot_ >= 0 && musicPanelOpen_ &&
                     musicPanelTab_ == static_cast<int>(MusicPanelTab::Library);
     if (!on) {
         if (musicPanelFrame_.visible) {

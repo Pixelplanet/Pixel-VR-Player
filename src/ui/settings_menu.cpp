@@ -551,9 +551,13 @@ void SettingsMenu::refresh() {
             rows_.push_back({"Shortcuts", on.empty() ? "None on the rail" : on, Action::EnterRailShortcuts});
         }
         toggle("Music", musicOn_, Action::ToggleMusic);
-        rows_.back().note = "On: the Music tab with your albums, artists and playlists, and the side panel and strip "
-                            "for music in the background. Off: none of these, no scanning, no list of what you played "
-                            "and no online lyrics. Music files still open from Files and play on a screen.";
+        rows_.back().note = musicLibraryAvailable()
+                                ? "On: the Music tab with your albums, artists and playlists, and the side panel and strip "
+                                  "for music in the background. Off: none of these, no scanning, no list of what you played "
+                                  "and no online lyrics. Music files still open from Files and play on a screen."
+                                : "On: music plays in the background, with a side panel and a strip under the controls. "
+                                  "Off: none of these and no online lyrics. Music files still open from Files and play on "
+                                  "a screen.";
         toggle("Private Browsing", privateBrowsing_, Action::TogglePrivateBrowsing);
         rows_.back().note = "Private Browsing: the full browser opens incognito (page-only shortcuts are not affected).";
         segmented("Slideshow Interval", {"3 s", "5 s", "10 s", "20 s"}, slideshowIntervalIdx_ % 4,
@@ -2717,9 +2721,11 @@ void SettingsMenu::saveConfig() const {
             file << "music_shuffle=" << (musicShuffle_ ? 1 : 0) << "\n";
             file << "music_repeat=" << musicRepeat_ << "\n";
             file << "music=" << (musicOn_ ? 1 : 0) << "\n";
-            file << "music_library_section=" << musicLibrarySection_ << "\n";
-            file << "music_album_sort=" << musicAlbumSort_ << "\n";
-            file << "music_playlist_sort=" << musicPlaylistSort_ << "\n";
+            if (musicLibraryAvailable()) {
+                file << "music_library_section=" << musicLibrarySection_ << "\n";
+                file << "music_album_sort=" << musicAlbumSort_ << "\n";
+                file << "music_playlist_sort=" << musicPlaylistSort_ << "\n";
+            }
             file << "music_panel_pin=" << (musicPanelPin_ ? 1 : 0) << "\n";
 #ifdef PIXELVR_ENABLE_DEPTH3D
             file << "depth3d_enabled=" << (depth3dEnabled_ ? 1 : 0) << "\n";

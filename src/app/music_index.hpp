@@ -309,4 +309,8 @@ private:
     std::shared_ptr<Shared> shared_;
 };
 
+// What a build with the library left in ~/.config/pixelvr and ~/.cache/pixelvr: the index, the play history and
+// the covers; `folders`: the list of library folders too. For a build without it, where no MusicIndex runs.
+void removeMusicLibraryFiles(bool folders);
+
 }  // namespace pixelvr

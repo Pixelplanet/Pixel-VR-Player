@@ -3,6 +3,7 @@
 // opened from, in folder order, with shuffle / repeat and the next / previous
 // logic. Tags (title, artist, duration) are read in the background.
 
+#include "app/music_library_switch.hpp"
 #include "app/playlist_store.hpp"
 #include "gfx/ui_tokens.hpp"
 #include "media/cover_art.hpp"
@@ -488,6 +489,8 @@ constexpr int kLyricsToolsWrong = 8;   // Try another / Remove (lyrics from LRCL
 // (Library: the panel's only, a screen has the first three.)
 enum class MusicPanelTab { Now = 0, Queue = 1, Lyrics = 2, Library = 3 };
 constexpr int kMusicPanelTabs = 4;
+// The tabs the panel has: Library, the last one, only with the music library.
+inline int musicPanelTabCount() { return musicLibraryAvailable() ? kMusicPanelTabs : kMusicPanelTabs - 1; }
 // The tab a screen shows for music that leaves the panel (Maximize).
 inline int musicScreenTabFor(int panelTab) {
     return panelTab == static_cast<int>(MusicPanelTab::Library) ? static_cast<int>(MusicPanelTab::Queue)
@@ -1976,8 +1979,8 @@ inline float musicScreenVolumeAt(const MusicViewLayout& ml, float mx) {
 }
 
 // ---- The music side panel (docs/concepts/MUSIC_PANEL_CONCEPT.md stage S2) ----
-// Background music's panel right of the dock, in its own UI layer: a header with four tabs (Now
-// Playing, Queue, Lyrics, Library) and Pin / Maximize / Close, then the tab's body. Sizes are panel-local metres
+// Background music's panel right of the dock, in its own UI layer: a header with its tabs (Now
+// Playing, Queue, Lyrics and, with the music library, Library) and Pin / Maximize / Close, then the tab's body. Sizes are panel-local metres
 // (origin = the panel's centre, y up); the Queue / Lyrics tabs draw the queue list and the lyrics in the
 // screen's look (computeMusicQueuePanelLayout, computeMusicLyricsPanelLayout).
 
@@ -1988,13 +1991,13 @@ struct MusicPanelLayout {
     float hw = kMusicPanelHalfW;
     float hh = kMusicPanelHalfH;
     // Header (R1 / R2): one segmented tab well (the hit areas touch, the segments are drawn tabGap inset), then
-    // Keep visible (the pin) / Maximize / Close, a divider under it. Four names do not fit beside the buttons:
+    // Keep visible (the pin) / Maximize / Close, a divider under it. The names do not all fit beside the buttons:
     // the open tab shows its icon and name, the closed ones their icon (the name as a tooltip).
     float headerY = 0.400f;
     float tabHh = 0.034f;
     float tabHitPad = 0.004f;
     float tabWellL = -0.300f, tabWellR = 0.080f;
-    static constexpr float kTabClosedW = 0.063f;  // (with the well's 0.380: the open one gets 0.191)
+    static constexpr float kTabClosedW = 0.063f;  // (with the well's 0.380: the open one gets 0.254, of four 0.191)
     int openTab = 0;
     float tabL[kMusicPanelTabs] = {};
     float tabR[kMusicPanelTabs] = {};
@@ -2149,9 +2152,9 @@ inline MusicPanelLayout computeMusicPanelLayout(float distanceM, float uiTextSca
     const float ts = std::clamp(uiTextScale, 0.85f, 1.75f);
     p.openTab = static_cast<int>(open);
     float x = p.tabWellL;
-    for (int i = 0; i < kMusicPanelTabs; ++i) {
+    for (int i = 0; i < musicPanelTabCount(); ++i) {
         p.tabL[i] = x;
-        x = i == p.openTab ? p.tabWellR - static_cast<float>(kMusicPanelTabs - 1 - i) * MusicPanelLayout::kTabClosedW
+        x = i == p.openTab ? p.tabWellR - static_cast<float>(musicPanelTabCount() - 1 - i) * MusicPanelLayout::kTabClosedW
                            : x + MusicPanelLayout::kTabClosedW;
         p.tabR[i] = x;
     }
@@ -2210,7 +2213,7 @@ inline int hitTestMusicPanel(const MusicPanelLayout& p, MusicPanelTab tab, float
     if (std::fabs(px) > p.hw || std::fabs(py) > p.hh) return kMusicHitNone;
     // Header: tabs (their hit areas touch), then the round buttons.
     if (std::fabs(py - p.headerY) <= p.tabHh + p.tabHitPad) {
-        for (int i = 0; i < kMusicPanelTabs; ++i) {
+        for (int i = 0; i < musicPanelTabCount(); ++i) {
             if (px >= p.tabL[i] && px <= p.tabR[i]) return kMusicPanelTabIds[i];
         }
     }

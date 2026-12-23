@@ -1,5 +1,6 @@
 #pragma once
 
+#include "app/music_library_switch.hpp"
 #include "media/depth3d.hpp"
 #include "xr/passthrough_blend.hpp"
 
@@ -466,8 +467,8 @@ public:
     void setMusicShuffle(bool on) { musicShuffle_ = on; saveConfig(); }
     int musicRepeat() const { return musicRepeat_; }  // 0=Off, 1=All, 2=One
     void setMusicRepeat(int mode) { musicRepeat_ = std::clamp(mode, 0, 2); saveConfig(); }
-    // "Music", saved as music = 0|1. Off: no Music tab, side panel or strip, no scan, no history, no online
-    // lyrics; music files still open from Files, on a screen. What the library kept on disk stays.
+    // "Music", saved as music = 0|1. Off: no side panel or strip, no online lyrics (and none of the music
+    // library); music files still open from Files, on a screen. What the library kept on disk stays.
     bool musicOn() const { return musicOn_; }
     void setMusicOn(bool on) {
         if (on == musicOn_) return;
@@ -475,6 +476,8 @@ public:
         saveConfig();
         refresh();
     }
+    // The music library is in this build and Music is on: the Music tab, the index, the play history.
+    bool musicLibraryOn() const { return musicOn_ && musicLibraryAvailable(); }
     // The section the Music tab was left on (musiclib::Section, -1 = never opened) and how Albums are
     // sorted (musiclib::AlbumSort).
     int musicLibrarySection() const { return musicLibrarySection_; }

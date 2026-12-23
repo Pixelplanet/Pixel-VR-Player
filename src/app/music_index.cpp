@@ -2939,4 +2939,33 @@ bool MusicIndex::waitIdleForTest(std::chrono::milliseconds timeout) const {
     return shared_->cv.wait_for(lk, timeout, [&] { return shared_->idle && shared_->commands.empty(); });
 }
 
+void removeMusicLibraryFiles(bool folders) {
+    const char* h = std::getenv("HOME");
+    if (!h || !*h) return;
+    const fs::path config = fs::path(h) / ".config/pixelvr", cache = fs::path(h) / ".cache/pixelvr";
+    int removed = 0;
+    bool failed = false;
+    std::error_code ec;
+    const auto drop = [&](const fs::path& p) {
+        const std::uintmax_t n = fs::remove_all(p, ec);
+        if (ec) failed = true;
+        else removed += static_cast<int>(n);
+    };
+    // (With what a player that was killed left half-written, as takeLock.)
+    const auto dropWritten = [&](const fs::path& dir, const std::string& name) {
+        drop(dir / name);
+        for (auto it = fs::directory_iterator(dir, ec); !ec && it != fs::directory_iterator(); it.increment(ec)) {
+            const std::string f = it->path().filename().string();
+            if (hasPrefix(f, ("." + name + ".").c_str()) && f.ends_with(".pvtmp")) drop(it->path());
+        }
+    };
+    dropWritten(config, "music_history.tsv");
+    dropWritten(cache, "music_index.tsv");
+    drop(cache / "music-covers");
+    drop(config / "music_library.lock");
+    if (folders) dropWritten(config, "music-roots.txt");
+    if (removed > 0) PIXELVR_LOG_INFO("Music library: files of an earlier build removed");
+    if (failed) PIXELVR_LOG_WARN("Music library: a file of an earlier build could not be removed");
+}
+
 }  // namespace pixelvr

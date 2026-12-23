@@ -11,6 +11,7 @@ project(PixelVRPlayer
 option(PIXELVR_ENABLE_MEDIA "Build the FFmpeg-based media engine" ON)
 option(PIXELVR_ENABLE_VALIDATION "Enable Vulkan validation layers in debug" ON)
 option(PIXELVR_ENABLE_DEPTH3D "Build ZipDepth/ncnn 2D-to-3D playback support" OFF)
+option(PIXELVR_MUSIC_LIBRARY "The music library: Music tab, index, play history (parked, docs/MUSIC_LIBRARY_PARKED.md)" OFF)
 if(PIXELVR_ENABLE_DEPTH3D AND NOT PIXELVR_ENABLE_MEDIA)
     message(FATAL_ERROR "PIXELVR_ENABLE_DEPTH3D requires PIXELVR_ENABLE_MEDIA")
 endif()
@@ -169,6 +170,10 @@ add_library(pixelvr_core STATIC
     src/app/app_music_library.cpp
     src/app/app.cpp)
 
+# (Always compiled: the switch only sets the default in app/music_library_switch.hpp. The tests run both states.)
+if(PIXELVR_MUSIC_LIBRARY)
+    target_compile_definitions(pixelvr_core PUBLIC PIXELVR_MUSIC_LIBRARY=1)
+endif()
 if(PIXELVR_ENABLE_DEPTH3D)
     include(cmake/Depth3DNcnn.cmake)
     target_sources(pixelvr_core PRIVATE src/media/depth3d.cpp src/media/depth3d_still.cpp)

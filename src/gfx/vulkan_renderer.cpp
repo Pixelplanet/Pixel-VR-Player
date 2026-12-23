@@ -508,7 +508,7 @@ constexpr float kRailItemHalfW = 0.172f;
 // tab's place from the top; its hover id is mainTabHoverId(s).
 constexpr int kMaxShortcuts = hub_rail::kMaxShortcuts;
 constexpr int kMaxMainTabs = hub_rail::kMaxTabs;
-inline hub_rail::Rail gRail;
+inline hub_rail::Rail gRail{.music = false};  // (setMusicTab, setRailShortcuts)
 inline int mainTabCount() { return gRail.tabs(); }
 inline int fixedTabCount() { return gRail.fixedTabs(); }
 inline float mainTabY(int s) { return gRail.y(s); }
@@ -3964,7 +3964,7 @@ int VulkanRenderer::railSubCount() const {
     if (musicLibVisible_) return musiclib::kSectionCount;
     if (downloadsVisible_) return 3;
     if (settingsVisible_) return vaultUnlocked_ ? 7 : 6;
-    return (vaultUnlocked_ ? 8 : 7) - (hub::gRail.music ? 1 : 0);  // (Playlists are on the Music tab then)
+    return (vaultUnlocked_ ? 8 : 7) - (hub::gRail.music ? 1 : 0);  // (Playlists are on the Music tab, if there is one)
 }
 
 int VulkanRenderer::railActiveSub() const {
@@ -4927,7 +4927,7 @@ void VulkanRenderer::updatePointer() {
             if (px >= musicPanelVisL_ && px <= pl.hw && std::fabs(py) <= pl.hh) {
                 hitHere(world.x, world.y, world.z);
                 const MusicView& mv = musicViews_[kMusicPanelViewSlot];
-                const MusicPanelTab tab = static_cast<MusicPanelTab>(std::clamp(musicPanel_.tab, 0, kMusicPanelTabs - 1));
+                const MusicPanelTab tab = static_cast<MusicPanelTab>(std::clamp(musicPanel_.tab, 0, musicPanelTabCount() - 1));
                 const MusicQueueState qs{mv.count, mv.current, mv.playedFolded, mv.firstItem};
                 int id = hitTestMusicPanel(pl, tab, px, py, qs, !mv.playlistName.empty(),
                                            mv.lyricsSynced && mv.lyricScrolled, musicLyricsOnlineShown(mv),
@@ -5808,7 +5808,7 @@ void VulkanRenderer::updateMusicPanelState() {
         uiDistance_, projectionMode_ == ProjectionMode::Flat, uiFollowMode_, screenPivot_, screenForward_, screenYaw_,
         recenterPitch_, sphereFollowInit_ ? sphereFollowYaw_ : screenYaw_);
     musicPanelLayout_ = computeMusicPanelLayout(placement.dist, uiTextScale_,
-                                                static_cast<MusicPanelTab>(std::clamp(musicPanel_.tab, 0, kMusicPanelTabs - 1)));
+                                                static_cast<MusicPanelTab>(std::clamp(musicPanel_.tab, 0, musicPanelTabCount() - 1)));
     musicAdaptive_[kMusicPanelViewSlot] = {MusicScreenClass::Wide, true};  // (the panel's layout has no class)
     musicQueueLayouts_[kMusicPanelViewSlot] = musicPanelLayout_.queue;
     if (!musicPanelDrawn_ && musicHoverSlot_ == kMusicPanelViewSlot) {
@@ -10912,7 +10912,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
         const MusicPanelLayout& pl = musicPanelLayout_;
         const MusicView& mv = musicViews_[kMusicPanelViewSlot];
         const MusicPanel& mp = musicPanel_;
-        const MusicPanelTab tab = static_cast<MusicPanelTab>(std::clamp(mp.tab, 0, kMusicPanelTabs - 1));
+        const MusicPanelTab tab = static_cast<MusicPanelTab>(std::clamp(mp.tab, 0, musicPanelTabCount() - 1));
         int hovSlot = -1;
         const int hovId = musicHover(hovSlot);
         const bool hovHere = hovSlot == kMusicPanelViewSlot;
@@ -10950,14 +10950,14 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
         {
             // (The open tab shows its icon and name, the others their icon; a hovered one says its name below.)
             int hovTab = -1;
-            for (int i = 0; i < kMusicPanelTabs; ++i) {
+            for (int i = 0; i < musicPanelTabCount(); ++i) {
                 if (hovered(kMusicPanelTabIds[i])) hovTab = i;
             }
             const int open = static_cast<int>(tab);
             const char* names[kMusicPanelTabs] = {"", "", "", ""};
             curTextVp = &vpL;
             curTextBend = 0.0f;
-            drawSegTabs(vpL, pl.tabL, pl.tabR, kMusicPanelTabs, pl.headerY, pl.tabHh, pl.tabGap, names, open, hovTab, 0u,
+            drawSegTabs(vpL, pl.tabL, pl.tabR, musicPanelTabCount(), pl.headerY, pl.tabHh, pl.tabGap, names, open, hovTab, 0u,
                         pl.tabLabelH, pl.tabLabelPad);
             const float iconW = pl.tabIcon ? pl.tabIconW : 0.0f;
             const float room = 2.0f * pl.tabHw(open) - pl.tabLabelPad - iconW;
@@ -10971,7 +10971,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
             flushText();
             bindPipe(uiPipeline_);
             const UiShape icons[kMusicPanelTabs] = {UiShape::Note, UiShape::List, UiShape::Lyrics, UiShape::Disc};
-            for (int i = 0; i < kMusicPanelTabs; ++i) {
+            for (int i = 0; i < musicPanelTabCount(); ++i) {
                 if (i == open && !pl.tabIcon) continue;
                 const float x = i == open ? labelL - iconW + tok::kIconS : pl.tabCx(i);
                 const float hs = i == open ? tok::kIconS : tok::kIconM;
@@ -11125,7 +11125,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
         {
             const char* tip = nullptr;
             float tipX = 0.0f;
-            for (int i = 0; i < kMusicPanelTabs; ++i) {
+            for (int i = 0; i < musicPanelTabCount(); ++i) {
                 if (i == static_cast<int>(tab) || !hovered(kMusicPanelTabIds[i])) continue;
                 tip = kMusicPanelTabNames[i];
                 tipX = pl.tabCx(i);

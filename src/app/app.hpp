@@ -1489,9 +1489,10 @@ private:
     void updateMusicView(int slot);
     float musicScrollAccum_ = 0.0f;
     // The music library (docs/MUSIC_PLAYER.md stage 7; app_music_library.cpp). The index runs while Settings >
-    // Files & Web > Music is on.
+    // Files & Web > Music is on, in a build that has the library (app/music_library_switch.hpp).
     MusicIndex musicIndex_;
     bool musicIndexStarted_ = false;
+    bool musicLeftoversGone_ = false;  // without the library: an earlier build's files were looked for
     bool musicIndexOn_ = false;  // the setting as last applied
     void updateMusicIndex();     // init and every frame: starts it, or stops its scan when it was turned off
     // Files or folders that went into the vault or were deleted: the index (and, into the vault, the album

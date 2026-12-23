@@ -898,12 +898,16 @@ int main(int argc, char** argv) {
                 SettingsMenu m;
                 const float ts = m.uiTextScale();
                 float worst = 1.0f;
-                for (int i = 0; i < pixelvr::kMusicPanelTabs; ++i) {
-                    const pixelvr::MusicPanelLayout pl = pixelvr::computeMusicPanelLayout(1.9f, ts, static_cast<pixelvr::MusicPanelTab>(i));
-                    const float avail = 2.0f * pl.tabHw(i) - pl.tabLabelPad - (pl.tabIcon ? pl.tabIconW : 0.0f);  // (as the renderer)
-                    const float w = uiTextWidth(reg, &bold, pl.tabLabelH / ts, ts, pixelvr::kMusicPanelTabNames[i]);
-                    worst = std::min(worst, std::min(1.0f, avail / std::max(0.001f, w)));
+                for (const bool library : {true, false}) {
+                    pixelvr::musicLibrarySwitchForTest = library;
+                    for (int i = 0; i < pixelvr::musicPanelTabCount(); ++i) {
+                        const pixelvr::MusicPanelLayout pl = pixelvr::computeMusicPanelLayout(1.9f, ts, static_cast<pixelvr::MusicPanelTab>(i));
+                        const float avail = 2.0f * pl.tabHw(i) - pl.tabLabelPad - (pl.tabIcon ? pl.tabIconW : 0.0f);  // (as the renderer)
+                        const float w = uiTextWidth(reg, &bold, pl.tabLabelH / ts, ts, pixelvr::kMusicPanelTabNames[i]);
+                        worst = std::min(worst, std::min(1.0f, avail / std::max(0.001f, w)));
+                    }
                 }
+                pixelvr::musicLibrarySwitchForTest = pixelvr::kMusicLibraryBuiltIn;
                 tabsFit = tabsFit && worst >= 0.75f;
                 std::printf("      Text Size %s side panel tabs: smallest label scale x%.2f\n", kSizes[ti], worst);
             }

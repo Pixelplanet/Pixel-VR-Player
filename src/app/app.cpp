@@ -2913,7 +2913,7 @@ void App::pollPlaylistOperations() {
                             sc.musicSource = playlistMusicSource(change.newPath);
                         }
                     }
-                    musicIndex_.renamePlaylist(change.path, change.newPath);
+                    if (musicLibraryAvailable()) musicIndex_.renamePlaylist(change.path, change.newPath);
                     musicLibraryView_.playlistRenamed(playlistId(change.path), playlistId(change.newPath));
                     musicPanelView_.playlistRenamed(playlistId(change.path), playlistId(change.newPath));
                     showNotice("Playlist renamed");
@@ -3712,7 +3712,7 @@ void App::updateMusicPanel() {
     }
     ScreenState& bg = screens_[kBackgroundMusicSlot];
     // The Queue / Lyrics tabs are the music view's own (its lyrics are polled on that tab).
-    musicPanelTab_ = std::clamp(musicPanelTab_, 0, kMusicPanelTabs - 1);
+    musicPanelTab_ = std::clamp(musicPanelTab_, 0, musicPanelTabCount() - 1);
     const bool lyricsTab = musicPanelTab_ == static_cast<int>(MusicPanelTab::Lyrics);
     if (bg.musicLyricsTab != lyricsTab) {
         bg.musicLyricsTab = lyricsTab;
@@ -3770,7 +3770,7 @@ bool App::handleMusicPanelClick(int hitId, const XrInputState& in) {
         case kMusicHitPanelTabQueue:
         case kMusicHitPanelTabLyrics:
         case kMusicHitPanelTabLibrary:
-            for (int i = 0; i < kMusicPanelTabs; ++i) {
+            for (int i = 0; i < musicPanelTabCount(); ++i) {
                 if (kMusicPanelTabIds[i] == hitId) musicPanelTab_ = i;
             }
             if (hitId == kMusicHitPanelTabLibrary) openPanelLibrary();
@@ -5786,9 +5786,9 @@ void App::closeHub() {
 
 void App::cycleHubTab(int dir) {
 #ifdef PIXELVR_HAVE_FREETYPE
-    // Files, Music, Downloads, Settings. Not the web shortcuts: landing on one would
+    // Files, (Music,) Downloads, Settings. Not the web shortcuts: landing on one would
     // open a page on every press. (Never Lock Vault or anything the vault hides.)
-    const hub_rail::Rail rail{settings_.musicOn(), 0};
+    const hub_rail::Rail rail{settings_.musicLibraryOn(), 0};
     const int n = rail.fixedTabs();
     const int curTab = rail.posOf(settings_.isOpen()  ? hub_rail::kSettingsId
                                   : downloadsWindow_  ? hub_rail::kDownloadsId
@@ -6681,7 +6681,7 @@ void App::pollShareLogin() {
             closeShareLogin(false);
             showNotice(kept ? "Signed in to " + label : "Signed in to " + label + ", but the password could not be saved",
                        !kept, priv);
-            if (settings_.musicOn() && !priv) {  // (a library folder or a playlist on that share)
+            if (settings_.musicLibraryOn() && !priv) {  // (a library folder or a playlist on that share)
                 musicIndex_.rescan();
                 refreshMusicPlaylists();
             }
@@ -9039,7 +9039,7 @@ void App::openActionMenu() {
             actionMenu_.options.push_back("Add to Queue");
         }
     }
-    if (settings_.musicOn() && (folderCard || (isSmbRoot && isSmbEntry))) {
+    if (settings_.musicLibraryOn() && (folderCard || (isSmbRoot && isSmbEntry))) {
         // (Nothing for vault folders and what cannot be a library folder; inside one that is one: nothing to do.)
         std::string root;
         if (checkMusicRoot(fe->path, &root) == MusicRootCheck::Ok) {
@@ -12322,7 +12322,7 @@ int App::run() {
                     } else if (musicTabShown()) {
                         if (sub < musiclib::kSectionCount) openMusicSection(musiclib::kSections[static_cast<std::size_t>(sub)]);
                     } else if (browser_.isOpen()) {
-                        const int place = hub_rail::filesPlaceAt(sub, settings_.musicOn());
+                        const int place = hub_rail::filesPlaceAt(sub, settings_.musicLibraryOn());
                         if (place == 0) browser_.openHome();
                         else if (place == 1) browser_.openVideos();
                         else if (place == 2) browser_.openMusic();

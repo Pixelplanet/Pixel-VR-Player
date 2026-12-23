@@ -1,6 +1,8 @@
 // The hub's Music tab without a headset (docs/MUSIC_PLAYER.md stage 7): app/music_library_view's pages, focus
 // and layout, the rail, the album covers, and the App's wiring to the real index with made-up songs.
-// Never touches the real settings, caches or ~/Music: HOME and XDG_* point into the scratch directory.
+// The library is parked (app/music_library_switch.hpp): it is turned on here, and the last part checks the
+// player without it. Never touches the real settings, caches or ~/Music: HOME and XDG_* point into the
+// scratch directory.
 //
 //   music_library_test <scratch directory>
 
@@ -12,6 +14,7 @@
 #include "media/scrub_preview.hpp"
 #include "ui/settings_menu.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -1750,6 +1753,157 @@ struct MusicAppTest {
         std::printf("SKIP  built without audio\n");
 #endif
     }
+
+    // The player without the library: what it had is gone, what a library build left on disk too, and music,
+    // queues and playlists work. `songs`: the folder run() made its songs in.
+    static void parked(const std::string& home, const std::string& songs) {
+        std::printf("== the library parked\n");
+#if defined(PIXELVR_HAVE_PULSE) && defined(PIXELVR_HAVE_FREETYPE) && defined(PIXELVR_HAVE_MEDIA)
+        const std::string music = home + "/Music", config = home + "/.config/pixelvr", cache = home + "/.cache/pixelvr";
+        std::error_code ec;
+        fs::create_directories(music);
+        fs::copy(songs + "/Two", music + "/Two", ec);
+        if (!check(fs::exists(music + "/Two/3.flac"), "three made-up songs")) return;
+        const auto put = [](const std::string& path) {
+            fs::create_directories(fs::path(path).parent_path());
+            std::ofstream(path) << "left over\n";
+        };
+        const std::vector<std::string> naming = {config + "/music_history.tsv", config + "/.music_history.tsv.7.pvtmp", config + "/music_library.lock",
+                                                 cache + "/music_index.tsv", cache + "/.music_index.tsv.7.pvtmp", cache + "/music-covers/1a.pvc"};
+        const std::string folders = config + "/music-roots.txt";
+        const auto plant = [&] {
+            for (const std::string& p : naming) put(p);
+            put(folders);
+        };
+        const auto left = [&] {
+            std::string s;
+            for (const std::string& p : naming) {
+                if (fs::exists(p)) s += fs::path(p).filename().string() + " ";
+            }
+            return s + (fs::exists(cache + "/music-covers") ? "music-covers" : "");
+        };
+        plant();
+        put(config + "/playlists.txt");  // (not the library's)
+        std::ofstream(config + "/settings.conf") << "music=1\nmusic_library_section=2\n";
+        MediaEngine::newEngineSinkForTest = [](const int16_t*, size_t) {};
+        App app;
+        check(!musicLibraryAvailable() && app.settings_.musicOn() && !app.settings_.musicLibraryOn(), "Music is on, the library is not there");
+        const auto frame = [&] {
+            app.updateMusicIndex();
+            app.updateMusicSwitch();
+            app.pollPlaylistOperations();
+            app.pollPanelPlaylistOpen();
+            std::string played;
+            app.browser_.poll(played);
+            app.updateBackgroundMusicPolicy();
+            app.pollMediaOpens(std::chrono::steady_clock::now());
+            app.updateMusicPanel();
+            app.publishMusicLibrary();
+            app.publishPanelLibrary();
+        };
+        const auto pump = [&](const std::function<bool()>& done) {
+            return until([&] {
+                frame();
+                return done();
+            });
+        };
+        frame();
+        check(left().empty(), "an earlier build's index, history and covers are gone after the start", left());
+        check(fs::exists(folders) && fs::exists(config + "/playlists.txt"), "its list of folders and other files stay");
+
+        // The hub: no Music tab, Playlists in Files.
+        app.browser_.open();
+        app.openMusicTab();
+        frame();
+        check(!app.musicTabShown() && !app.musicLibraryFrame_.visible && app.browser_.isOpen(), "no Music tab");
+        const std::vector<int> items = app.railNavItems();
+        check(std::find(items.begin(), items.end(), hub_rail::kMusicId) == items.end() && items.size() > 2 && items[1] != hub_rail::kMusicId, "nor its icon on the rail");
+        bool never = true;
+        for (int i = 0; i < 6; ++i) {
+            app.cycleHubTab(1);
+            frame();
+            never = never && !app.musicTabShown() && !app.musicLibraryOpen_;
+        }
+        check(never && app.browser_.isOpen() && !app.settings_.isOpen() && !app.downloadsWindow_, "Bumpers go round Files, Downloads and Settings");
+        check(app.renderer_.railSubCount() == 7, "seven places in Files", std::to_string(app.renderer_.railSubCount()));
+        app.savePlaylistAsNew("Mix", {{music + "/Two/1.flac", {}}, {music + "/Two/3.flac", {}}}, {});
+        const std::string mix = home + "/Music/Playlists/Mix.m3u8";
+        check(pump([&] { return !app.playlistSave_.valid() && fs::exists(mix); }), "a playlist is saved");
+        app.browser_.openPlaylists(app.playlistStore_.root());
+        check(pump([&] {
+                  if (app.browser_.isScanning()) return false;
+                  for (const auto& e : app.browser_.entries()) {
+                      if (e.path == mix) return true;
+                  }
+                  return false;
+              }) && app.browser_.onPlaylists(),
+              "Files has Playlists, with it");
+        app.browser_.openFolderAt(music, music + "/Two");
+        pump([&] { return !app.browser_.isScanning() && app.browser_.focused() && app.browser_.focused()->path == music + "/Two"; });
+        app.openActionMenu();
+        app.actionMenu_.visible = false;
+        check(!app.actionMenu_.options.empty() && join(app.actionMenu_.options).find("Music Library") == std::string::npos, "Options of a folder: no library", join(app.actionMenu_.options));
+
+        // Music plays, with its panel.
+        const auto bg = [&]() -> App::ScreenState& { return app.screens_[App::kBackgroundMusicSlot]; };
+        app.settings_.setMusicShuffle(false);
+        check(app.openMusicRouted(music + "/Two/2.flac") && pump([&] { return bg().open && !bg().opening; }) && bg().path == music + "/Two/2.flac" && bg().queue.size() == 1,
+              "a song from Files plays in the background, itself only", bg().path);
+        check(!app.browser_.isOpen() && app.musicPanelOpen_, "as before: the hub closes, the side panel opens");
+        const XrInputState none{};
+        app.handleMusicPanelClick(kMusicHitPanelTabLyrics, none);
+        app.handleMusicPanelClick(kMusicHitPanelTabLibrary, none);
+        frame();
+        check(musicPanelTabCount() == 3 && app.musicPanelTab_ != static_cast<int>(MusicPanelTab::Library) && !app.musicPanelFrame_.visible, "the panel has three tabs, no Library");
+        app.musicPanelTab_ = static_cast<int>(MusicPanelTab::Library);
+        frame();
+        check(app.musicPanelTab_ < 3 && !app.musicPanelFrame_.visible, "and never stands on the fourth");
+        app.stopBackgroundMusic();
+        check(app.openMusicRouted(mix) && pump([&] { return bg().open && !bg().opening && bg().queue.size() == 2 && bg().path == music + "/Two/1.flac"; }) && bg().linkedPlaylist,
+              "a playlist plays and can be saved back", bg().path);
+        for (int i = 0; i < 30; ++i) {
+            frame();
+            std::this_thread::sleep_for(10ms);
+        }
+        check(!app.musicIndexStarted_ && !app.musicIndexOn_ && app.musicIndex_.revision() == 0 && app.musicIndex_.snapshot()->played.empty(), "no index runs, nothing is noted as played");
+        check(left().empty(), "and nothing was written", left());
+
+        // The Music switch still ends it, and says what is true.
+        app.settings_.setMusicOn(false);
+        frame();
+        check(backgroundOff(app), "Music off: the background music ends");
+        app.settings_.setMusicOn(true);
+        SettingsMenu& menu = app.settings_;
+        std::string note, conf;
+        menu.open();
+        for (int s = 0; s < 8 && note.empty(); ++s) {
+            menu.setSection(s);
+            for (const SettingsMenu::Row& r : menu.rows()) {
+                if (r.label == "Music") note = r.note;
+            }
+        }
+        check(note.find("background") != std::string::npos && note.find("tab") == std::string::npos && note.find("albums") == std::string::npos, "its description names no library", note);
+        std::ifstream in(config + "/settings.conf");
+        conf.assign(std::istreambuf_iterator<char>(in), {});
+        check(conf.find("music=1") != std::string::npos && conf.find("music_library") == std::string::npos && conf.find("music_album_sort") == std::string::npos,
+              "nor does the settings file");
+
+        // Into the vault: nothing on disk may name it, whoever wrote it since.
+        plant();
+        app.musicForget({music + "/Two/1.flac"}, false);
+        check(!left().empty(), "a deleted file: nothing to do");
+        app.musicForget({music + "/Two/1.flac"}, true);
+        check(left().empty() && !fs::exists(folders), "a file moved into the vault: every file that could name it goes", left());
+        plant();
+        app.musicPurgePrivate();
+        check(left().empty() && !fs::exists(folders), "the vault moved: the same", left());
+#else
+        (void)home, (void)songs;
+        ++skips;
+        std::printf("SKIP  built without audio\n");
+#endif
+    }
+    static bool backgroundOff(App& app) { return app.backgroundRestoreSlot_ < 0 && !app.screens_[App::kBackgroundMusicSlot].open; }
 };
 }  // namespace pixelvr
 
@@ -1768,6 +1922,7 @@ int main(int argc, char** argv) {
     setenv("XDG_CACHE_HOME", (home + "/.cache").c_str(), 1);
     setenv("XDG_DATA_HOME", (home + "/.local/share").c_str(), 1);
 
+    musicLibrarySwitchForTest = true;
     testLayout();
     testPages();
     testTexts();
@@ -1784,6 +1939,15 @@ int main(int argc, char** argv) {
     testSettings(home);
     testScrubWorker();
     MusicAppTest::run(home);
+
+    musicLibrarySwitchForTest = false;
+    const std::string home2 = dir + "/parked";
+    for (const char* sub : {"/.config/pixelvr", "/.cache", "/.local/share"}) fs::create_directories(home2 + sub);
+    setenv("HOME", home2.c_str(), 1);
+    setenv("XDG_CONFIG_HOME", (home2 + "/.config").c_str(), 1);
+    setenv("XDG_CACHE_HOME", (home2 + "/.cache").c_str(), 1);
+    setenv("XDG_DATA_HOME", (home2 + "/.local/share").c_str(), 1);
+    MusicAppTest::parked(home2, home + "/Music");
 
     std::printf("\n%d checks, %d failed, %d skipped\n", checks, failures, skips);
     return failures == 0 ? 0 : 1;

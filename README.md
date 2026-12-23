@@ -315,26 +315,21 @@ shares; FLAC, WAV, MP3, Opus, Vorbis and M4A). Vault tracks, web streams, videos
 tracks of 20 minutes or more keep the normal track change.
 
 Music playlists use `.m3u`, `.m3u8` and `.pls` files; player playlists are UTF-8 `.m3u8` files stored
-under `~/Music/Playlists`. Existing playlists in `~/.config/pixelvr/playlists` migrate on the first
-library scan. Migrated tracks keep their original locations, and a name clash imports the old file
-with an `(imported N)` suffix. Use **Add to Playlists** in Files to keep a link to a local, SMB, SFTP,
-or WebDAV playlist. **Playlists** is on the hub's **Music** tab, with your albums, artists and what you
-played last (in Files when music is switched off, see below). It shows linked files
-alongside player playlists and marks missing or offline links as **unavailable**; open a playlist to
-start it at any song. **Music > Folders** lists the folders the library reads: add folders of the
-headset, a drive or a network share there or with Options in Files. Removing one deletes no file.
-**Search music** on that tab finds artists, albums, playlists and songs. While music plays, the side
-panel's **Library** tab has the same library in small.
+under `~/Music/Playlists`. Existing playlists in `~/.config/pixelvr/playlists` migrate the first
+time **Playlists** is opened. Migrated tracks keep their original locations, and a name clash imports
+the old file with an `(imported N)` suffix. Use **Add to Playlists** in Files to keep a link to a local, SMB, SFTP,
+or WebDAV playlist. **Playlists** in Files shows linked files alongside player playlists and marks
+missing or offline links as **unavailable**.
 
-Don't want any of this? **Settings > Files & Web > Music** turns the music features off: no Music tab,
-no side panel, no scanning, no list of what you played and no online lyrics. Music files still open
-from Files, and turning it on again brings everything back.
+Don't want any of this? **Settings > Files & Web > Music** turns the music features off: no music in
+the background, no side panel and no online lyrics. Music files still open from Files and play on a
+screen, and turning it on again brings everything back.
 
 The linked queue header shows the playlist name and marks unsaved changes as **Edited**. **Save**
 writes the open playlist in its original format, preserving row order, entry titles, and durations
 while Shuffle is enabled. If opening a playlist filters out entries, the queue offers only
 **Save as new...**. This creates a player playlist and links the current queue to it.
-Both **This playlist** and the matching library row append each new track path once.
+Both **This playlist** and the matching playlist row append each new track path once.
 Player playlists and links reject credentials and vault paths. HLS `.m3u8` manifests remain video streams.
 
 Select **Minimize** on the music dock to keep a public queue playing without using one of the three

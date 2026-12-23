@@ -3666,8 +3666,12 @@ static void testSidecarLyrics() {
 }
 
 // Stage S2: the music side panel's layout (panel-local metres) and its hit test.
-static void testMusicPanelLayout() {
-    std::printf("== Music side panel layout / hit test\n");
+static void testMusicPanelLayout(bool library) {
+    std::printf("== Music side panel layout / hit test%s\n", library ? ", with the music library" : "");
+    musicLibrarySwitchForTest = library;
+    struct Back {
+        ~Back() { musicLibrarySwitchForTest = kMusicLibraryBuiltIn; }
+    } back;
     namespace dl = pixelvr::dock;
     const float tsList[] = {0.85f, 1.0f, 1.2f, 1.5f, 1.75f};
     const float distList[] = {1.2f, 1.9f, 3.5f};
@@ -3681,10 +3685,10 @@ static void testMusicPanelLayout() {
             // Whichever tab is open: it is the wide one, the closed ones still are full targets.
             bool headerOk = p.headerY + p.tabHh <= p.hh + eps && p.headerY - p.tabHh > p.dividerY &&
                             p.headerY - p.headerBtnR > p.dividerY;
-            for (int open = 0; open < kMusicPanelTabs; ++open) {
+            for (int open = 0; open < musicPanelTabCount(); ++open) {
                 const MusicPanelLayout q = computeMusicPanelLayout(dist, ts, static_cast<MusicPanelTab>(open));
-                headerOk = headerOk && std::fabs(q.tabL[0] - q.tabWellL) < eps && std::fabs(q.tabR[kMusicPanelTabs - 1] - q.tabWellR) < eps;
-                for (int i = 0; i < kMusicPanelTabs; ++i) {
+                headerOk = headerOk && std::fabs(q.tabL[0] - q.tabWellL) < eps && std::fabs(q.tabR[musicPanelTabCount() - 1] - q.tabWellR) < eps;
+                for (int i = 0; i < musicPanelTabCount(); ++i) {
                     const float w = q.tabR[i] - q.tabL[i];
                     headerOk = headerOk && q.tabL[i] >= -q.hw && q.tabR[i] <= q.headerBtnX[0] - q.headerBtnR && w >= 0.0525f && (i == open) == (w > 0.12f);
                     if (i > 0) headerOk = headerOk && std::fabs(q.tabL[i] - q.tabR[i - 1]) < eps;
@@ -3770,7 +3774,7 @@ static void testMusicPanelLayout() {
             const MusicQueueState kQs10{10, 0, true, 0};
             bool hitsOk = true;
             const int* const tabIds = kMusicPanelTabIds;
-            {
+            if (musicLibraryAvailable()) {
                 // The Library's body is the page's own (musiclib::Frame::hitAt), the header stays the panel's.
                 const MusicPanelLayout lib = computeMusicPanelLayout(dist, ts, MusicPanelTab::Library);
                 hitsOk = hitsOk && hitTestMusicPanel(lib, MusicPanelTab::Library, 0.0f, 0.0f, kQs10, false) == kMusicHitPanelBody &&
@@ -3784,7 +3788,7 @@ static void testMusicPanelLayout() {
             const int headIds[3] = {kMusicHitPanelPin, kMusicHitPanelMaximize, kMusicHitPanelClose};
             for (int t = 0; t < 3; ++t) {
                 const MusicPanelTab tab = static_cast<MusicPanelTab>(t);
-                for (int i = 0; i < kMusicPanelTabs; ++i) {
+                for (int i = 0; i < musicPanelTabCount(); ++i) {
                     if (i < 3) hitsOk = hitsOk && hitTestMusicPanel(p, tab, p.headerBtnX[i], p.headerY, kQs10, false) == headIds[i];
                     hitsOk = hitsOk && hitTestMusicPanel(p, tab, p.tabCx(i), p.headerY, kQs10, false) == tabIds[i];
                     // (the tab edges touch: either neighbour, never the bare panel)
@@ -5668,7 +5672,8 @@ int main(int argc, char** argv) {
     testFolderCover();
     testLrcParser();
     testSidecarLyrics();
-    testMusicPanelLayout();
+    testMusicPanelLayout(false);
+    testMusicPanelLayout(true);
     testMusicScreenLayout();
     testMoveTrackTo();
     testMusicQueueList();

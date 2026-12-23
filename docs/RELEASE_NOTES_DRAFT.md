@@ -4,19 +4,9 @@
 
 ## New
 
-- **Music library.** The hub has a new **Music** tab with **Playlists**, **Recent**, **Albums**,
-  **Artists** and **Folders**. It reads `~/Music` and the folders you add: on the headset, on a
-  drive or on a network share.
-  - **Play** plays an album, artist or playlist in order, **Shuffle** mixes it. The hub stays open
-    while the music starts.
-  - **Search music** finds artists, albums, playlists and songs; a song found this way plays only
-    itself.
-  - The music side panel has a **Library** tab with the same library in small, and **Full Library**
-    opens the hub at the same place.
-  - Vault files never show up in it.
 - **A switch for all music features:** Settings › Files & Web › **Music** (on by default). Off: no
-  Music tab, no side panel, no scanning, no list of what you played, no online lyrics. Music files
-  still open from Files, and nothing is deleted.
+  music in the background, no side panel, no online lyrics. Music files still open from Files and
+  play on a screen.
 - **Frame stepping.** While a video is paused, the two seek buttons beside Play step one frame back
   or forward; hold one to keep stepping. On by default; start the player with
   `PIXELVR_FRAME_STEP=0` to hide it.
@@ -27,9 +17,9 @@
   - The music screen's own transport buttons are gone: the dock carries play/pause,
     previous/next, **Repeat** and **Shuffle** (remembered across sessions). A bumper tap steps
     tracks; holding a bumper + stick resizes the screen.
-  - **Playlists:** `.m3u`, `.m3u8` and `.pls` files open as music queues. Music › **Playlists**
+  - **Playlists:** `.m3u`, `.m3u8` and `.pls` files open as music queues. Files › **Playlists**
     lists player playlists (`~/Music/Playlists`) alongside linked external files (**Add to
-    Playlists** on a playlist file); it is in Files only while Music is switched off. Queues can be edited (move / remove rows, **Play Next**,
+    Playlists** on a playlist file). Queues can be edited (move / remove rows, **Play Next**,
     **Add to Queue**, **This playlist**); **Save** writes back in the original format and
     **Save as new...** creates a player playlist. Existing playlists in
     `~/.config/pixelvr/playlists` migrate on first use.
