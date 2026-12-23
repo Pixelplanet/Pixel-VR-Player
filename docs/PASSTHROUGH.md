@@ -23,6 +23,7 @@ headset**: see the checklist at the end.
 | A file finishes opening, the next track starts | It waits too, and starts on the way back |
 | That file takes the screen the music is on | The music moves to the side panel, waits there and goes on with the rest |
 | Headset off and on, SteamVR's own menu | Still in your room; nothing starts by itself; **Y** goes on |
+| A frame step is still being decoded | It ends unseen; taps that wait are dropped. The video stays paused at that picture |
 | The vault locks | What is private closes as always; the rest waits |
 | The headset's software refuses passthrough, or the setting is switched off | Back, playback goes on |
 | The app closes | Nothing is saved: the next start is without it |
@@ -101,7 +102,9 @@ With the room not shown, nothing changes: the same background color, the same mo
   and a side-by-side video, 180, three screens, a music screen and a slideshow picture (2D to 3D too), at several opacities: every pixel of both eye pictures against the expected
   opacity, no layer left, the first and last frame without a jump. Writes pictures before a made-up room.
 - `music_test`: the button with real playback: a video, the side panel's music and a picture beside it pause and go on, also with
-  the headset off and on meanwhile, and with music that moves to the side panel while the room shows.
+  the headset off and on meanwhile, with music that moves to the side panel while the room shows, and over a running frame step.
+- `slide_change_test`: the slideshow's slide changes also while the room comes, shows and goes: nothing green in the eye pictures or
+  in the layer that comes back.
 - `ui_color_test`: the page and its rows, saving, damaged values, the greyed-out rows, 12 cards and label widths at every Text Size.
 
 ## Checklist for the headset

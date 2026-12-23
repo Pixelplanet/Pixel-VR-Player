@@ -334,12 +334,14 @@ struct Rig {
 struct Show {
     Rig& rig;
     bool deep;                      // 2D to 3D on
+    bool room;                      // the real room shows (Y) over every other change, and goes in the middle of it
     int slot;                       // the screen
     std::vector<uint16_t> depth;
     std::shared_ptr<MediaEngine> engine;  // the clip on show
     VideoFrame frame;
     const Slide* before = nullptr;
-    int frames = 0, bad = 0, planes = 0;
+    int frames = 0, bad = 0, planes = 0, changes = 0;
+    bool looking = false;
     int said = 0;
 
     void note(const std::string& s) {
@@ -385,7 +387,7 @@ struct Show {
                      std::to_string(hi[2]));
             }
         };
-        if (rig.layers.empty()) note(std::string(when) + ": no screen at all");
+        if (rig.layers.empty() != looking) note(std::string(when) + (looking ? ": a layer over the room" : ": no screen at all"));
         for (const CompositionLayer& cl : rig.layers) {
             const Chain* c = chainOf(cl.swapchain);
             if (!c || c->shown < 0) {
@@ -429,6 +431,17 @@ struct Show {
 
     void show(const Slide& now) {
         VulkanRenderer& r = rig.r;
+        // (The room: the old slide fades, the new one comes while only the eye pictures show it, then its layer is back.)
+        const bool looks = room && changes++ % 2 == 0;
+        if (looks) {
+            looking = true;
+            r.setLookAround(0.5f, 0.6f);
+            render(*(before ? before : &now), "the room comes");
+            r.setLookAround(1.0f, 0.2f);
+        }
+        const auto back = [&] {
+            if (looks) r.setLookAround(0.0f, 1.0f), looking = false;
+        };
         if (engine) {  // stopPictureClip(slot, keepLastFrame)
             r.releaseVideoFrame(slot, true);
             clipEngineReaper().retire([e = engine] { e->close(); });
@@ -443,6 +456,7 @@ struct Show {
             render(now, "frame 1");
             if (deep) r.updatePictureDepth(slot, 256, 144, depth.data(), false);
             render(now, "frame 2");
+            back();
             render(now, "frame 3");
         } else {
             engine = std::make_shared<MediaEngine>();
@@ -469,6 +483,7 @@ struct Show {
             render(now, "frame 1");
             if (deep) r.updateVideoDepth(slot, kDepth3DWidth, kDepth3DHeight, depth.data(), true);
             render(now, "3D comes");
+            back();
             for (int i = 0; i < 2; ++i) {
                 const double until = waited() + 0.5;
                 while (!(got = take(now)) && waited() < until) std::this_thread::sleep_for(std::chrono::milliseconds(2));
@@ -545,14 +560,15 @@ int main(int argc, char** argv) {
     r.setControlBar(false);
     VulkanRenderer::ScreenPlacement place;
     const std::vector<uint8_t> card(64 * 36 * 4, 255);  // (App's placeholder card, here white)
-    for (const bool deep : {false, true}) {
+    for (const int kind : {0, 1, 2, 3}) {
+        const bool deep = kind % 2 == 1, room = kind >= 2;
         const int slot = deep ? 1 : 0;  // (screen 1, then screen 2)
         for (int k = 0; k < 2; ++k) {
             place.active = k == slot;
             r.setScreenPlacement(k, place);
             r.setPictureSlot(k, k == slot);
         }
-        Show s{rig, deep, slot, std::vector<uint16_t>(static_cast<std::size_t>(kDepth3DWidth) * kDepth3DHeight)};
+        Show s{rig, deep, room, slot, std::vector<uint16_t>(static_cast<std::size_t>(kDepth3DWidth) * kDepth3DHeight)};
         for (std::size_t i = 0; i < s.depth.size(); ++i) s.depth[i] = static_cast<uint16_t>((i % kDepth3DWidth) * 120);
         Depth3DParams p;
         r.setVideoDepthConfig(slot, deep, p);
@@ -566,7 +582,7 @@ int main(int argc, char** argv) {
         s.engine.reset();
         r.clearVideo(slot);
         r.releasePictureTexture(slot);
-        check(s.bad == 0, std::string(deep ? "in 3D: " : "flat: ") + std::to_string(order.size() * rounds) +
+        check(s.bad == 0, std::string(deep ? "in 3D" : "flat") + (room ? ", with the real room on and off: " : ": ") + std::to_string(order.size() * rounds) +
                               " slide changes, " + std::to_string(s.frames) + " frames, " + std::to_string(s.planes) +
                               " decoded frames: nothing green, nothing of neither slide (" + std::to_string(s.bad) + " bad)");
     }

@@ -2261,6 +2261,58 @@ struct MusicAppTest {
             app.closeMedia(0);
             app.stopBackgroundMusic();
         }
+        // Over a frame step (a paused video): the taps that still wait are dropped, the one step that runs ends behind
+        // the room, and the video stands there, still paused, ready for the next step or Play.
+        for (const bool leaveWithPlay : {false, true}) {
+            app.closeHub();
+            silent();
+            app.selectScreen(0);
+            app.loadMedia(video, 0);
+            ok = settle(0);
+            MediaEngine& engine = app.screens_[0].engine;
+            VideoFrame picture0;
+            double at = -1.0;
+            const auto look = [&] {
+                while (engine.latestFrame(picture0)) at = picture0.pts;
+            };
+            const auto shown = [&] {  // the seek or the step is over and its picture taken
+                using Status = MediaEngine::FrameStepStatus;
+                return pump(look, [&] { return !engine.seekPending() && engine.frameStepState().status != Status::Busy && at >= 0.0; });
+            };
+            const auto step = [&](int dir, int taps) {
+                for (int i = 0; i < taps; ++i) app.frameStepRepeat_.press(dir, 0, Clock::now());
+                app.updateFrameStepHold(XrInputState{}, Clock::now(), true);
+                return engine.frameStepState().status == MediaEngine::FrameStepStatus::Busy;
+            };
+            engine.setPaused(true);
+            engine.seek(0.5);
+            ok = ok && shown() && app.frameStepDockActive();
+            const double from = at, tick = 1.0 / std::max(1.0, engine.frameRate());
+            const bool ran = step(-1, 3);
+            frame(true);
+            const bool dropped = app.look_.active() && app.frameStepRepeat_.dir() == 0;
+            ok = ok && shown();
+            for (int i = 0; i < 3; ++i) {
+                frame(false);
+                app.updateFrameStepHold(XrInputState{}, Clock::now(), false);
+                look();
+            }
+            const bool one = std::fabs(from - at - tick) < 0.5 * tick;
+            const bool play = leaveWithPlay ? frame(false, true).togglePlay : frame(true).togglePlay;
+            if (!ok || !ran || !dropped || !one) std::printf("      ready %d, ran %d, dropped %d, from %.3f to %.3f\n", ok, ran, dropped, from, at);
+            check(ok && ran && dropped && one && !app.look_.active() && !plays(0) && play == leaveWithPlay,
+                  leaveWithPlay ? "... and Play brings it back and is a real Play" : "over a running frame step: that one ends, the waiting ones do not come, the video stays paused");
+            if (leaveWithPlay) {
+                const double before = at;
+                app.curTogglePause();
+                check(plays(0) && pump(look, [&] { return at > before + 2.0 * tick; }), "... which goes on from the stepped picture");
+            } else {
+                const double before = at;
+                check(step(1, 1) && shown() && std::fabs(at - before - tick) < 0.5 * tick, "... and the next step goes on from there");
+            }
+            app.frameStepRepeat_.cancel();
+            app.closeMedia(0);
+        }
         app.selectScreen(0);
         app.renderer_.showLookHint({});
         app.renderer_.setDockHint(std::string(), 0.0f);
