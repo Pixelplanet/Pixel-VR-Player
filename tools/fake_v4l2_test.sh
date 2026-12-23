@@ -35,8 +35,8 @@ clip hevc_cra.mp4 -c:v libx265 -preset ultrafast \
     -x265-params keyint=60:min-keyint=60:open-gop=1:bframes=4:scenecut=0:pools=2:log-level=error
 clip long_av.mp4 -t 19.5 -c:v libx264 -preset ultrafast -crf 28 -g 300 -bf 3 -sc_threshold 0 -threads 2
 env -u LD_LIBRARY_PATH ffmpeg -nostdin -v error -y -i "$work/h264.mp4" -an -c copy "$work/silent.mp4" || exit 1
-# (Its index has presentation times: a scan ends right before a keyframe that the session has been fed already.)
-env -u LD_LIBRARY_PATH ffmpeg -nostdin -v error -y -i "$work/h264.mp4" -map 0:v -map 0:a -c copy "$work/h264.mkv" || exit 1
+# (Without B-frames: a back step over a keyframe ends right before it, with that keyframe in the session already.)
+clip nob.mp4 -c:v libx264 -preset ultrafast -crf 28 -g 60 -bf 0 -sc_threshold 0 -threads 2
 env -u LD_LIBRARY_PATH ffmpeg -nostdin -v error -y -f lavfi -i testsrc2=size=640x352:rate=30 -t 8 -pix_fmt yuv420p \
     -c:v libx264 -preset ultrafast -crf 28 -g 1000 -bf 2 -sc_threshold 0 -threads 2 "$work/onekey.mp4" || exit 1
 
@@ -92,7 +92,9 @@ finish
 start two 0 "" "PIXELVR_STEP_STOCK_MB=9" "$work/long.mp4" 21 60 --two --hw --checksum
 finish
 # Rests after steps over a keyframe, Play and Pause at once with a stock, and a step over a Play that is still starting.
-start park 0 "" "A=1" "$work/h264.mkv" 0 1 --park --hw --checksum
+start park 0 "" "A=1" "$work/nob.mp4" 0 1 --park --hw --checksum
+start park_latency 0 "" "FAKE_V4L2_LATENCY_MS=8" "$work/nob.mp4" 0 1 --park --hw --checksum
+start park_latency_b 0 "" "FAKE_V4L2_LATENCY_MS=8" "$work/h264.mp4" 0 1 --park --hw --checksum
 start park_mp4 0 "" "A=1" "$work/h264.mp4" 0 1 --park --hw --checksum
 start pause_over_zerocopy 0 "*:stall@1" "FAKE_V4L2_STALL_MS=150 PIXELVR_V4L2_MAX_WAIT=10 PIXELVR_DRM_PRIME=1 PIXELVR_STEP_COPY=0" "$work/h264.mp4" 0 1 --pause-over --hw
 start pause_over 0 "*:stall@1" "FAKE_V4L2_STALL_MS=150 PIXELVR_V4L2_MAX_WAIT=10" "$work/h264.mp4" 0 1 --pause-over --hw
@@ -104,7 +106,7 @@ finish
 if [[ -n "${FAKE_VULKAN:-}" ]]; then
     start stock_copies 0 "" "FAKE_UDMABUF=1 PIXELVR_DRM_PRIME=1 PIXELVR_STEP_COPY=software PIXELVR_STEP_STOCK_MB=9" "$work/long.mp4" 21 120 --stock 55 --hw --checksum --map --copies
     start two_copies 0 "" "FAKE_UDMABUF=1 PIXELVR_DRM_PRIME=1 PIXELVR_STEP_COPY=software PIXELVR_STEP_STOCK_MB=9" "$work/long.mp4" 21 60 --two --hw --checksum --map --copies
-    start park_copies 0 "" "FAKE_UDMABUF=1 PIXELVR_DRM_PRIME=1 PIXELVR_STEP_COPY=software" "$work/h264.mkv" 0 1 --park --hw --checksum --map --copies
+    start park_copies 0 "" "FAKE_UDMABUF=1 PIXELVR_DRM_PRIME=1 PIXELVR_STEP_COPY=software" "$work/nob.mp4" 0 1 --park --hw --checksum --map --copies
     start resume_copies 0 "" "FAKE_UDMABUF=1 PIXELVR_DRM_PRIME=1 PIXELVR_STEP_COPY=software PIXELVR_STEP_STOCK_MB=9" "$work/long_av.mp4" 12 8 --resume --hw
     finish
 fi

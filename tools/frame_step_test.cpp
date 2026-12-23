@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <ctime>
 #include <iomanip>
 #include <iostream>
 #include <iterator>
@@ -2088,10 +2089,16 @@ bool runPark(const char* path, const StepOptions& opt) {
         media.seek(reference.stamps[key + static_cast<size_t>(into)] * reference.tick);
         if (!check(consumer.wait(media, true), "paused seek produced no picture")) return false;
         const uint32_t opens = media.decoderOpenCount();
-        if (!walk(-1, into + 6, 4)) return false;
-        std::this_thread::sleep_for(1100ms);
-        if (!walk(1, 2, 4) || !walk(-1, 30, 4)) return false;
-        std::this_thread::sleep_for(1100ms);
+        // (Decoding ahead and the way back are over within a moment: then a pause costs next to nothing.)
+        const auto rest = [&] {
+            std::this_thread::sleep_for(1300ms);
+            const auto cpu = std::clock();
+            std::this_thread::sleep_for(500ms);
+            const double ms = 1000.0 * static_cast<double>(std::clock() - cpu) / CLOCKS_PER_SEC;
+            std::cout << "Rest: " << ms << " ms of CPU in 500 ms\n";
+            return check(ms < 150.0, "a paused video keeps the CPU busy");
+        };
+        if (!walk(-1, into + 6, 4) || !rest() || !walk(1, 2, 4) || !walk(-1, 30, 4) || !rest()) return false;
         if (!walk(1, 1, 4) || !play(12)) return false;
         media.setPaused(true);
         while (consumer.poll(media)) {}

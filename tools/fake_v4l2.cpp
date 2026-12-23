@@ -15,8 +15,10 @@
 //   once    as silent, but only until the next *different* IDR (the first one sent again stays ignored)
 //   mute    finishes every packet and never gives a picture
 //   nodrain a drain (V4L2_DEC_CMD_STOP) never ends
-//   stall   only slow: the packet <packets> after each IDR takes 350 ms (FAKE_V4L2_STALL_MS). The input queue is full meanwhile, and
-//           with the bounded wait (third_party/ffmpeg/wait-8.0.patch) avcodec_send_packet says EAGAIN
+//   stall   only slow: the packet <packets> after each IDR takes 350 ms (FAKE_V4L2_STALL_MS). The input
+//           queue is full meanwhile, and with the bounded wait (third_party/ffmpeg/wait-8.0.patch) avcodec_send_packet says EAGAIN
+// FAKE_V4L2_LATENCY_MS=N: every picture comes out N ms after its packet, as from a real decoder (else at once), so
+// the engine finds the last few still inside.
 // FAKE_UDMABUF=1: /dev/udmabuf too, where the kernel has none: a "dma-buf" is then the memfd it was asked for, which
 // can be mapped and is all mesa's software Vulkan (lavapipe) needs to export and import memory.
 // FAKE_V4L2_LOG=1: a line per session on stderr, with the time since the last one was closed / opened.
@@ -127,6 +129,11 @@ int stallMs() {
     static const char* env = std::getenv("FAKE_V4L2_STALL_MS");
     static const int ms = env != nullptr ? std::max(1, std::atoi(env)) : 350;
     return ms;
+}
+std::chrono::milliseconds latency() {
+    static const char* env = std::getenv("FAKE_V4L2_LATENCY_MS");
+    static const int ms = env != nullptr ? std::max(0, std::atoi(env)) : 0;
+    return std::chrono::milliseconds(ms);
 }
 bool logging() {
     static const bool on = std::getenv("FAKE_V4L2_LOG") != nullptr;
@@ -506,8 +513,9 @@ private:
         std::unique_lock<std::mutex> lk(m_);
         while (!stop_) {
             bool moved = false;
+            const auto now = Clock::now();
             // Pictures out.
-            while (!ready_.empty() && out_.streaming && !out_.pending.empty()) {
+            while (!ready_.empty() && out_.streaming && !out_.pending.empty() && due_.front() <= now) {
                 AVFrame* f = ready_.front();
                 Buffer& b = out_.buffers[out_.pending.front()];
                 const size_t w = width_, h = height_;
@@ -528,6 +536,7 @@ private:
                 b.flags = (f->flags & AV_FRAME_FLAG_KEY) != 0 ? V4L2_BUF_FLAG_KEYFRAME : 0;
                 finish(out_);
                 ready_.pop_front();
+                due_.pop_front();
                 av_frame_free(&f);
                 ++given_;
                 moved = true;
@@ -540,6 +549,7 @@ private:
                     decode(nullptr, 0, got);
                     if (!got.empty()) announceSize(*got.front());
                     ready_.insert(ready_.end(), got.begin(), got.end());
+                    due_.resize(ready_.size(), Clock::now() + latency());
                     moved = true;
                 } else if (ready_.empty() && !ended_ && out_.streaming && !out_.pending.empty()) {
                     Buffer& b = out_.buffers[out_.pending.front()];
@@ -580,11 +590,14 @@ private:
                 }
                 if (!got.empty()) announceSize(*got.front());
                 ready_.insert(ready_.end(), got.begin(), got.end());
+                due_.resize(ready_.size(), Clock::now() + latency());
                 in_.buffers[in_.pending.front()].flags = 0;
                 finish(in_);
                 moved = true;
             }
-            if (!moved) cv_.wait(lk);
+            if (moved) continue;
+            if (!due_.empty() && due_.front() > now) cv_.wait_until(lk, due_.front());
+            else cv_.wait(lk);
         }
     }
 
@@ -600,6 +613,7 @@ private:
     Queue in_, out_;
     std::deque<v4l2_event> events_;
     std::deque<AVFrame*> ready_;
+    std::deque<Clock::time_point> due_;  // when each of them may come out
     AVCodecContext* dec_ = nullptr;
     FaultSpec fault_;
     uint32_t coded_ = V4L2_PIX_FMT_H264;

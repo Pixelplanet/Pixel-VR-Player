@@ -4984,8 +4984,8 @@ void MediaEngine::Impl::decodeLoop() {
             handOver("the hardware session cannot go on", false);
             return;
         }
-        // 1. The window.
-        if (const auto* e = restart ? nullptr : dir < 0 ? stepWin.neighbourBefore(from) : stepWin.neighbourAfter(from)) {
+        // 1. The window. (Not for a refill: the session's way back ends on a picture that is in it.)
+        if (const auto* e = background ? nullptr : dir < 0 ? stepWin.neighbourBefore(from) : stepWin.neighbourAfter(from)) {
             answer(e->pts, true);
             return;
         }
