@@ -496,7 +496,7 @@ struct Show {
                 render(now, i == 0 ? "frame 2" : "frame 3");
             }
         }
-        if (r.slideNoted_[slot]) note(now.name + ": the log line about its layer is missing");
+        if (r.slideNoted(slot)) note(now.name + ": the log line about its layer is missing");
         before = &now;
     }
 };

@@ -612,6 +612,7 @@ public:
     // The slideshow shows its next slide from now on: a log line says whether its layer was replaced for it. (For a
     // report of a flash between two slides.)
     void noteSlide(int slot);
+    bool slideNoted(int slot) const { return slideNoted_[slot]; }  // not logged yet
     bool pictureSlot(int slot) const { return slot >= 0 && slot < kMaxVideoSlots && pictureSlots_[slot]; }
     // width / height of the picture on that slot (16:9 until one has been uploaded).
     float pictureAspect(int slot) const {
