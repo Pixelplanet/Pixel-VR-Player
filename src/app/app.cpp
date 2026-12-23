@@ -4342,8 +4342,7 @@ bool App::openMusicRouted(const std::string& path) {
 }
 
 // Reads a playlist file on a worker (it may be on a share); pollPanelPlaylistOpen starts it, in the side panel or
-// on the music screen `slot`. The hub stays
-// until then (an HLS stream after all opens on a screen the usual way).
+// on the music screen `slot`. The hub stays until then (an HLS stream after all opens on a screen the usual way).
 void App::readPlaylistForPanel(const std::string& path, const PlaylistStart& start, bool keepHub, int slot) {
 #ifdef PIXELVR_HAVE_MEDIA
     if (panelPlaylistOpen_) panelPlaylistOpen_->playlist->cancelled.store(true, std::memory_order_release);
