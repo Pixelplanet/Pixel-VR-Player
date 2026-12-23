@@ -20,6 +20,10 @@
 - **Frame stepping.** While a video is paused, the two seek buttons beside Play step one frame back
   or forward; hold one to keep stepping. On by default; start the player with
   `PIXELVR_FRAME_STEP=0` to hide it.
+  - Stepping back keeps going: the pictures before the shown one are kept and decoded ahead, so only
+    the first step back after a pause may take a moment on 4K and 8K videos.
+  - The dock works at once while a step is being decoded: Play, seek, the timeline, the other direction.
+    Taps made meanwhile count.
 - **Music player rework.**
   - Opening a single track plays just that track; **Play Folder** (Options menu on a track or
     folder card) queues the whole folder. `~/Music` now shows in Home and as a **Music** quick

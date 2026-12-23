@@ -8,16 +8,19 @@ Pause a seekable video and the dock's two seek buttons beside Play become
 under it instead of "10". While the video plays they are the usual 10-second seek
 buttons again. Each tap steps one presentation (an FS3D pair is one). Holding the
 trigger on the button repeats after 0.4 s, at most 10 steps a second, and the next
-step is asked for only once the previous one is shown, so a slow backward step on a
-big clip just repeats more slowly and nothing is left queued when you let go. A tap
-during a running step is kept (one at most) and runs when that step is shown. A
-failed step (at the first or last frame) stops a hold; press again to retry.
+step is asked for only once the previous one is shown, so nothing of a hold is left
+queued when you let go. While pictures are still being decoded ahead, a hold goes evenly
+slower instead of running and then standing still ("The stock" below). Every tap during
+a running step counts (six at most wait). A tap on the other button drops the waiting
+ones and takes over from the running step at once, from the picture on the screen; so do
+Play, a seek, the timeline and Close. A failed step (at the first or last frame) stops a
+hold; press again to retry.
 
 While paused, a timecode plate under Play shows the position as `M:SS.mmm` (or
 `H:MM:SS.mmm`) and the estimated frame number (`F 1234`, 0-based: (position - the video's start time) x frame
 rate, so only an estimate on a variable frame rate clip; hidden when the rate is
-unknown). A step that runs longer than 0.2 s dims the timecode and its button and
-shows a pulsing dot; **can't step** or **can't resume here** replaces the frame number
+unknown). A step that runs longer than 0.2 s dims the timecode, colours its button and
+shows a pulsing dot (every button keeps working); **can't step** or **can't resume here** replaces the frame number
 for 2 s, with an amber rim. Music (Previous / Next track), pictures and slideshow
 clips (previous / next picture), web pages and live, HLS or DASH streams keep their
 buttons unchanged. The D-pad and the thumbstick still seek by 10 / 30 seconds while
@@ -93,6 +96,66 @@ waits 1.6 s after the previous one (the Iris reopen gap).
 
 ## Engine behavior
 
+### The stock (2026-12-23)
+
+Going back one picture means decoding from the keyframe before it: up to a whole GOP, 3.5 s for
+an 8K one of 300 pictures. So one such scan has to give many steps. Before, only as many pictures
+stayed as the decoder's capture buffers allowed (4 at 8K), and every few back steps waited for the
+whole scan again. Now the pictures around the shown one are kept in memory of our own, and the
+next stretch is decoded before they run out. The rules are in `src/media/step_stock.hpp` (pure,
+checked by `decoder_policy_test`); the hardware session and the software step decoder both follow
+them.
+
+- **Memory**: at most 1,200 MB for all screens together, half of what is free beyond 2 GB when that
+  is less, and at most 150 pictures. That is 23 pictures of 8K 8-bit, 10 of 8K 10-bit, 98 of 4K, and
+  150 of 1080p. Two pictures' worth is set aside for the one being made and the one on the screen.
+  While paused, free memory is looked at every 2 s and the stock shrinks when it is needed. All of it
+  is freed with Play, a seek, a scrub or close. (In software the decoder's own few working frames come
+  on top.)
+- **Copies**: a hardware picture is a capture buffer of the decoder, which has only a few. `DmabufCopier`
+  (`src/media/dmabuf_copy.hpp`) copies it on the GPU into a buffer with the same layout, on a small Vulkan
+  device of its own with low priority; the renderer takes the copy as it takes the decoder's buffer.
+  Only the pictures of a scan that fit the stock are copied. Without such a device, or after a failed
+  copy, the pictures stay in the capture buffers as before and nothing is decoded ahead.
+- **What is kept**: while stepping back three pictures after the shown one (an eighth of a bigger stock: turning
+  round is instant) and as many as fit before it; while stepping forward half and half.
+- **Refill**: once few steps are left in the direction of the last one, the next stretch is decoded with
+  nobody waiting. "Few" is what a held button uses up in 1.5 times what that scan will take (known from its
+  keyframe; close to one the scan over the GOP before it counts too), at most two thirds of the stock. Steps are answered from the stock meanwhile, between two packets. A step that needs what is
+  being decoded waits for just the rest of it; anything else ends the refill between two packets. A
+  pause without a step decodes nothing. When the steps turn round and few are left that way, a refill (or the
+  session's way back, "Play after hardware steps") of the old direction ends at once for one of the new.
+- **Holding** back over long GOPs: the engine gives the dock the interval (`FrameStepState::holdIntervalMs`)
+  that spreads the steps left over the time the refill still needs.
+- **The first back step of a pause** still waits for its one scan. Keeping what was just played would
+  avoid it, but means copying every picture during playback (3 GB/s at 8K60).
+- **Log**: one line per scan and per refill with codec, size, time, what the step waited, and the stock:
+  "frame step: decoded ahead back hevc 8192x4096 … stock 20 back, 3 forward of 23, 1006 MB".
+
+`PIXELVR_STEP_STOCK_MB=<n>` sets another budget (0: no stock and no refills), `PIXELVR_STEP_COPY=0` leaves
+hardware pictures in the capture buffers. Both are for tests.
+
+`frame_step_test <clip> <t> <n> --stock <seed>` checks it: n back steps at the pace of a held button, where
+only the first may wait (`--max-wait <ms>`, 80); around and forward; the other direction over a running
+step; 400 random steps within the budget and without growing memory; and Play, after which nothing of the
+stock is left. `--copies` fails when the stock is not made of GPU copies, `--map` (with `--checksum`) reads zero-copy
+pictures through a mapping. `frame_step_test <clip> 0 <rounds> --dock <seed>` presses Play, a seek, the other
+direction, the timeline and close at any moment of a running step or refill: no call may hold up the caller, and each
+must show its own picture as if nothing had been running.
+
+Measured in software (a desktop PC, 6 threads; `--hold 8000 --cpu`, the same files with the version before):
+
+| Clip | First back step, ms (before · now) | The next ones, ms (before · now) | Held back, steps/s (before · now) |
+| --- | --- | --- | --- |
+| 1080p H.264, 330-picture GOP, B-frames | 434 · 415 | 434 · 1.1 | 2.6 · 9.6 |
+| 720p HEVC 10-bit, 320-picture GOP | 259 · 299 | 259 · 1.1 | 4.5 · 9.6 |
+| 4K HEVC, 300-picture GOP | 1,259 · 1,122 | 1,259 · 2.2 | 0.9 · 8.8 |
+
+Not measured on the headset yet. Expected there from the log of 2026-12-22 (8192x4096 HEVC, 95 pictures/s decoded): the
+first back step takes as long as before (up to about 3.5 s), then a hold goes on at 6 to 8 steps/s with 23 pictures in
+the stock (`decoder_policy_test` plays this through with those numbers: 8 steps/s, the longest wait 0.37 s). 8K 10-bit
+has room for 10 pictures only and stays slower.
+
 ### Steps on the hardware session (2026-12-21)
 
 A paused screen that decodes on the Iris hardware steps on its own playback session: no
@@ -106,9 +169,9 @@ as the fallback.
 - **Step mode**: from the first hardware step of a pause until Play, a seek, a scrub or
   close, the decode thread serves steps (`serveHwStep`) and nothing else reads or feeds
   the session. Nothing is opened, closed, flushed or drained.
-- **Window**: the decoded pictures near the shown one stay in their capture buffers
-  (`StepWindow`, as many as playback queues: 14 at 1080p/4K, 5 at 7200 8-bit, 3 at
-  8K HEVC / AV1 8-bit, 1 at AV1 8K 10-bit). Each picture remembers the one decoded right
+- **Window**: the decoded pictures near the shown one (`StepWindow`), as copies ("The stock" above) or,
+  where none can be made, in their capture buffers: as many as playback queues, 14 at 1080p/4K, 5 at
+  7200 8-bit, 3 at 8K HEVC / AV1 8-bit, 1 at AV1 8K 10-bit. Each picture remembers the one decoded right
   before it in the same run, so a step is answered from the window only when the window
   holds the true neighbour. The screen gets a second handle on the same buffer.
 - **Forward** answers from the window, else feeds the session on from where it stands
@@ -124,6 +187,10 @@ as the fallback.
   GOP's keyframe (with an end-of-sequence unit for H.264 / HEVC; at most two per step).
   If nothing comes after the shown picture the readout says **can't step**. In an
   open GOP no copy is pushed: the step goes to software.
+- **A scan cut short** (another step, Play, a seek) leaves its pictures in the session. A scan from the same
+  keyframe right after it gets the first one's pictures again before its own; they are the same ones.
+- **Trouble during a refill** stops the refills. The stock goes on answering; the next step that needs the
+  session is handed over.
 - **Breaker**: a decode error, POLLERR, a picture out of order, a missed deadline
   (600 ms plus 6 / 16 / 50 ms per packet at 1080p / 4K / 8K, at most 20 s) or a step
   without answer hands the step to the software decoder and keeps hardware steps off for
@@ -151,14 +218,18 @@ decides when Play is pressed (`playAfterSteps`, `decoder_policy::stepResumeRefus
 - **Play over a running step**: the scan stops where it is. A packet it had read but could not send
   yet (the session was full) is kept and sent first. If the scan had met an error, POLLERR, a picture
   out of order or its deadline, the run does not count as unbroken and Play seeks.
+- **The session stands elsewhere** (2026-12-23), because pictures were decoded ahead or a scan was cut short:
+  the shown picture's GOP is started again on it (`stepResumeRestarts`), and Play goes on from there. The
+  picture stands until the session has caught up, and the sound waits with it. That is what a seek takes
+  too, without its new session. When the steps have rested for 0.7 s the session goes back to the shown picture by
+  itself, once ("decoded ahead forward" in the log), so a later Play starts at once.
 - **It seeks as before** when the session cannot go on (a software step, the breaker, the
-  file's end was read or pushed out), when a picture after the shown one is gone, when the
-  sound was not kept, or when the session is too far away. The reason is in the log:
+  file's end was read or pushed out) or cannot start that GOP again. The reason is in the log:
   "Play after frame steps seeks to the shown picture (…)". Frame-sequential 3D steps in
   software and so always seeks.
 
 To keep the session near the window, a backward scan stops taking pictures out once it has its
-answer, and a step feeds on instead of jumping when the session is at most 24 pictures behind.
+answer, and a step feeds on instead of jumping when the session is at most 24 pictures behind (or in the same GOP).
 `kStepResumeInPlace` in `decoder_policy.hpp` is the switch; `PIXELVR_STEP_RESUME=0` / `1`
 overrides it for a test.
 
@@ -265,9 +336,10 @@ again".
   stream ticks. It must also decode the anchor to prove the result. If the seek
   lands too late, it retries with progressively earlier bounds. The Iris session
   stays open throughout.
-- **Forward after backward** first uses the anchor already decoded during the
-  backward scan. Further forward steps continue on that same software decoder.
-  The worker keeps one lookahead presentation and the codec's reference buffers.
+- **The stock** (see there) holds the decoder's own frames, so nothing is copied; a picture
+  is converted when it is asked for. The refill runs on the same worker, between requests.
+- **Forward after backward** comes from the stock. Beyond it the same software decoder
+  goes on when it stands in the same GOP, else it scans.
 - **Play after a step** cancels any in-flight work and seeks to the exact
   timestamp of the last stepped presentation. If the demuxer lands too late,
   the playback decoder retries with earlier seek bounds, up to 64 seconds before
@@ -309,7 +381,7 @@ instead of handing dma-bufs). `--mixed <seed>` adds 200 random steps (60 % back)
 `--power` prints rail power while paused and while holding. `--hold <ms>` then holds each
 direction for that long with the dock's own controller (`FrameStepRepeat`, real
 clock): it checks that every held step is the exact neighbour, that a busy engine
-refuses a second request, that nothing arrives after the hold except the step still
+refuses a second request in the same direction, that nothing arrives after the hold except the step still
 running, and prints the steps per second reached.
 
 Generate fixtures outside the checkout with the FFmpeg CLI.
@@ -368,10 +440,13 @@ The Matroska regression has 75 distinct timestamps shared by 150 decoded frames.
 `tools/fake_v4l2.cpp` is a stand-in for the hardware decoder (`LD_PRELOAD`, for one test
 process): real pictures through FFmpeg's V4L2 wrapper, and faults to order.
 `tools/pool/fake_decoder_check.sh` builds the patched FFmpeg and runs all cases of
-`tools/fake_v4l2_test.sh`: hardware steps with checksums, Play in place and by seek, jumps to
+`tools/fake_v4l2_test.sh`: hardware steps with checksums, the stock, Play in place and by seek, jumps to
 CRA keyframes, and sessions that finish no packet, give no picture, or never end a drain. It
 follows the standard, not the Iris firmware: a pass there does not show that Iris accepts a stream. The case `hang_stock` runs with stock
 FFmpeg's unlimited wait and must hang; that is the proof of fault 1.
+Where mesa's software Vulkan is installed the cases `stock_copies` and `resume_copies` run the stock's GPU copies
+(`DmabufCopier`) for real: zero-copy pictures, compared by checksum after the copy. The stand-in also plays
+`/dev/udmabuf` for that (`FAKE_UDMABUF=1`), which mesa needs to share memory.
 
 `frame_step_test <clip> 0 <rounds> --cancel <seed> [--limit <ms>] [--loose-seek]` cuts random steps short
 with Play or a seek, checks the picture each time and that close() returns. It may run for
@@ -405,7 +480,10 @@ With the switch enabled, try the dock in flat and 180°/360° playback.
    after many back steps Play resumes in sync. Step at the very end of a clip: the
    last picture, then **can't step**.
 1. With two other screens playing, step on the third: the other screens do not stutter.
-2. Double-tap during a slow 8K back step: exactly one more step.
+1. Hold back on an 8K clip late in a long GOP: one wait at the start (up to about 3.5 s), then it keeps
+   moving, slower while it decodes ahead. Turn round, press Play, seek or use the timeline at any moment of
+   it: each works at once. The log has one "decoded ahead" line per refill.
+2. Tap back three times during a slow 8K back step: exactly three more steps.
 3. Hold back at the first frame: one **can't step**, then it stops.
 4. The plate is readable at the default Menu Distance and the largest Text Size and
    does not touch the multi-screen row.
