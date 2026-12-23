@@ -49,20 +49,52 @@ inline int64_t allowedBytes(int64_t available, int64_t held, int64_t budget) {
     return std::clamp<int64_t>((available + held - kReserveBytes) / 2, 0, budget);
 }
 
-// A stock's share of the budget. The shares of all screens never add up to more than it.
+// A stock's share of the budget. The shares of all screens never add up to more than it. The screen that is
+// stepped has first claim: what it lacks, the paused screens stepped before it owe and give back when they see it.
 class Lease {
 public:
     Lease() = default;
     Lease(const Lease&) = delete;
     Lease& operator=(const Lease&) = delete;
-    ~Lease() { resize(0, 0); }
+    ~Lease() { release(); }
     // Asks for `want` bytes instead of what it has; returns what it got.
     int64_t resize(int64_t want, int64_t budget) {
         std::lock_guard<std::mutex> lock(mutex());
-        total() -= bytes_;
-        bytes_ = std::clamp<int64_t>(want, 0, std::max<int64_t>(0, budget - total()));
-        total() += bytes_;
+        if (claim().by == this) claim().want = std::min(want, budget);
+        if (budget > 0) lastBudget() = budget;
+        set(budget > 0 ? std::clamp<int64_t>(want, 0, roomLocked()) : 0);
         return bytes_;
+    }
+    // Its screen is stepped: the next resize() may ask the others for theirs.
+    void takeClaim() {
+        std::lock_guard<std::mutex> lock(mutex());
+        if (claim().by != this) claim() = {this, 0};
+    }
+    bool claims() const {
+        std::lock_guard<std::mutex> lock(mutex());
+        return claim().by == this;
+    }
+    // Too little to be of use: nothing for now. (A claim stays while others still hold some of what it asked for.)
+    void drop() {
+        std::lock_guard<std::mutex> lock(mutex());
+        set(0);
+        if (claim().by == this && total() == 0) claim().want = 0;
+    }
+    // The stock is gone, and so is its claim.
+    void release() {
+        std::lock_guard<std::mutex> lock(mutex());
+        set(0);
+        if (claim().by == this) claim() = {};
+    }
+    // What it holds of the claiming screen's share: resize() gives it back.
+    int64_t owed() const {
+        std::lock_guard<std::mutex> lock(mutex());
+        return claim().by == nullptr ? 0 : std::clamp<int64_t>(bytes_ - roomLocked(), 0, bytes_);
+    }
+    // It claimed more than there was, and now there is some: resize() again.
+    bool mayGrow() const {
+        std::lock_guard<std::mutex> lock(mutex());
+        return claim().by == this && bytes_ < std::min(claim().want, roomLocked());
     }
     int64_t bytes() const { return bytes_; }
     static int64_t leased() {
@@ -71,6 +103,28 @@ public:
     }
 
 private:
+    struct Claim {
+        const Lease* by = nullptr;
+        int64_t want = 0;
+    };
+    static Claim& claim() {
+        static Claim c;
+        return c;
+    }
+    void set(int64_t bytes) {
+        total() += bytes - bytes_;
+        bytes_ = bytes;
+    }
+    // What it may have at most: the budget without the others' shares and without what the claim still lacks.
+    int64_t roomLocked() const {
+        const Claim& c = claim();
+        const int64_t kept = c.by != nullptr && c.by != this ? std::max<int64_t>(0, c.want - c.by->bytes_) : 0;
+        return std::max<int64_t>(0, lastBudget() - (total() - bytes_) - kept);
+    }
+    static int64_t& lastBudget() {
+        static int64_t b = 0;
+        return b;
+    }
     static std::mutex& mutex() {
         static std::mutex m;
         return m;

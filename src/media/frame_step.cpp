@@ -193,6 +193,7 @@ struct Decoder {
     using Stock = StepWindow<PicturePtr>;
     Stock stock{2};
     step_stock::Lease lease;
+    Clock::time_point memoryLook{};
     int64_t pictureBytes = 0;
     int64_t shown = AV_NOPTS_VALUE;
     int lastDir = 0;
@@ -234,7 +235,7 @@ struct Decoder {
     }
     void dropStock() {
         stock.clear();
-        lease.resize(0, 0);
+        lease.release();
         runEnd = shown = AV_NOPTS_VALUE;
         lastDir = 0;
         look = aheadOff = false;
@@ -344,13 +345,15 @@ struct Decoder {
         for (const auto& e : stock.entries()) n += e.value ? e.value->bytes() : 0;
         return n;
     }
-    // As much memory as the stock may have now; never fewer than the shown picture and one neighbour.
+    // As much memory as the stock may have now; never fewer than the shown picture and one neighbour. (What the
+    // other screens hold counts as free for the one that claims it.)
     void sizeStock() {
         const int64_t budget = step_stock::budgetBytes();
-        const int64_t allowed = budget > 0 ? step_stock::allowedBytes(step_stock::memAvailable(), stockBytes(), budget) : 0;
+        const int64_t held = lease.claims() ? std::max(stockBytes(), step_stock::Lease::leased()) : stockBytes();
+        const int64_t allowed = budget > 0 ? step_stock::allowedBytes(step_stock::memAvailable(), held, budget) : 0;
         const int64_t most = (static_cast<int64_t>(step_stock::kMaxPictures) + step_stock::kPicturesInHand) * pictureBytes;
         const size_t size = std::max<size_t>(2, step_stock::capacityFor(lease.resize(std::min(allowed, most), budget), pictureBytes));
-        if (size == 2) lease.resize(0, budget);
+        if (size == 2) lease.drop();
         stock.setCapacity(std::max(size, stock.size()), shown);
         stock.setKeepAhead(step_stock::keepAhead(size, lastDir));
         stock.setCapacity(size, shown);
@@ -373,7 +376,7 @@ struct Decoder {
             if (ts == runEnd) continue;
             runEnd = ts;
             const int64_t bytes = p.bytes();
-            if (bytes > pictureBytes || lease.bytes() == 0) {
+            if (bytes > pictureBytes || lease.bytes() == 0 || lease.mayGrow()) {
                 pictureBytes = std::max(pictureBytes, bytes);
                 sizeStock();
             }
@@ -521,6 +524,8 @@ struct Decoder {
         }
         turnTo(req.anchor, req.direction);
         if (req.anchor == (req.direction > 0 ? fileEnd : fileStart)) return {};
+        lease.takeClaim();
+        if (pictureBytes > 0) sizeStock();
         const auto t0 = Clock::now();
         const auto always = [] { return true; };
         int decoded = 0;
@@ -552,6 +557,10 @@ struct Decoder {
     // Nothing is asked for: decodes the next stretch when few steps are left in the last one's direction. False:
     // nothing to do.
     bool workAhead() {
+        if (lease.owed() > 0 || lease.mayGrow()) {  // (another screen is stepped now, or gave its share back)
+            sizeStock();
+            look = true;
+        }
         if (!std::exchange(look, false) || aheadOff || !codec || lastDir == 0 || stock.capacity() < step_stock::kMinRefillCapacity) return false;
         const int direction = lastDir;
         int64_t from = shown;
@@ -611,6 +620,7 @@ struct Decoder {
     bool serveMeanwhile(int64_t from, int direction, std::optional<Request>& mine) {
         if (interrupted()) return false;
         if (mine) return true;
+        if (lease.owed() > 0) return false;  // (workAhead gives it back first)
         Request req;
         {
             std::lock_guard<std::mutex> lock(state.mutex);
@@ -641,8 +651,12 @@ struct Decoder {
         state.result = std::move(out);
         state.resultSame = false;
     }
-    // Idle with a stock: the memory may be needed elsewhere.
+    // Idle with a stock: the memory may be needed elsewhere. (How long to wait before the next look: another
+    // screen's claim is answered soon.)
+    std::chrono::milliseconds idleWait() const { return std::chrono::milliseconds(lease.bytes() > 0 || lease.claims() ? 50 : 2000); }
     void checkMemory() {
+        if (Clock::now() - memoryLook < std::chrono::seconds(2)) return;
+        memoryLook = Clock::now();
         if (lease.bytes() > 0 && step_stock::allowedBytes(step_stock::memAvailable(), stockBytes(), step_stock::budgetBytes()) < lease.bytes()) sizeStock();
     }
 
@@ -763,7 +777,7 @@ FrameStepWorker::FrameStepWorker(Source source) : state_(std::make_shared<State>
                 const bool worked = decoder.workAhead();
                 lock.lock();
                 if (worked) continue;
-                if (!state->cv.wait_for(lock, std::chrono::seconds(2), wanted)) {
+                if (!state->cv.wait_for(lock, decoder.idleWait(), wanted)) {
                     lock.unlock();
                     decoder.checkMemory();
                     lock.lock();

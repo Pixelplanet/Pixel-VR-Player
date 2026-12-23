@@ -86,12 +86,16 @@ start stock_small 0 "" "PIXELVR_STEP_STOCK_MB=9" "$work/long.mp4" 21 120 --stock
 start stock_off 0 "" "PIXELVR_STEP_STOCK_MB=0" "$work/long.mp4" 21 40 --stock 53 --hw --checksum --max-wait 5000
 start stock_buffers 0 "" "PIXELVR_DRM_PRIME=1 PIXELVR_STEP_COPY=0" "$work/long.mp4" 21 40 --stock 54 --hw --checksum --map --max-wait 5000
 finish
+# Two paused screens with memory for one stock.
+start two 0 "" "PIXELVR_STEP_STOCK_MB=9" "$work/long.mp4" 21 60 --two --hw --checksum
+finish
 # The dock's other buttons over a running step or refill.
 start dock 0 "" "A=1" "$work/long.mp4" 0 40 --dock 61 --hw --checksum
 start dock_small 0 "" "PIXELVR_STEP_STOCK_MB=9" "$work/long.mp4" 0 40 --dock 62 --hw --checksum
 finish
 if [[ -n "${FAKE_VULKAN:-}" ]]; then
     start stock_copies 0 "" "FAKE_UDMABUF=1 PIXELVR_DRM_PRIME=1 PIXELVR_STEP_COPY=software PIXELVR_STEP_STOCK_MB=9" "$work/long.mp4" 21 120 --stock 55 --hw --checksum --map --copies
+    start two_copies 0 "" "FAKE_UDMABUF=1 PIXELVR_DRM_PRIME=1 PIXELVR_STEP_COPY=software PIXELVR_STEP_STOCK_MB=9" "$work/long.mp4" 21 60 --two --hw --checksum --map --copies
     start resume_copies 0 "" "FAKE_UDMABUF=1 PIXELVR_DRM_PRIME=1 PIXELVR_STEP_COPY=software PIXELVR_STEP_STOCK_MB=9" "$work/long_av.mp4" 12 8 --resume --hw
     finish
 fi

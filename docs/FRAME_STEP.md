@@ -112,6 +112,9 @@ them.
   While paused, free memory is looked at every 2 s and the stock shrinks when it is needed. All of it
   is freed with Play, a seek, a scrub or close. (In software the decoder's own few working frames come
   on top.)
+- **Several screens**: the one you step has the memory. What it lacks, paused screens stepped before it give back
+  within a moment; going back to one of them, its next long back step waits for one scan again. (Before, the
+  first one kept everything and the next stepped as slowly as without a stock.)
 - **Copies**: a hardware picture is a capture buffer of the decoder, which has only a few. `DmabufCopier`
   (`src/media/dmabuf_copy.hpp`) copies it on the GPU into a buffer with the same layout, on a small Vulkan
   device of its own with low priority; the renderer takes the copy as it takes the decoder's buffer.
@@ -138,7 +141,8 @@ hardware pictures in the capture buffers. Both are for tests.
 `frame_step_test <clip> <t> <n> --stock <seed>` checks it: n back steps at the pace of a held button, where
 only the first may wait (`--max-wait <ms>`, 80); around and forward; the other direction over a running
 step; 400 random steps within the budget and without growing memory; and Play, after which nothing of the
-stock is left. `--copies` fails when the stock is not made of GPU copies, `--map` (with `--checksum`) reads zero-copy
+stock is left. `--two` steps two paused screens in turn with memory for one stock.
+`--copies` fails when the stock is not made of GPU copies, `--map` (with `--checksum`) reads zero-copy
 pictures through a mapping. `frame_step_test <clip> 0 <rounds> --dock <seed>` presses Play, a seek, the other
 direction, the timeline and close at any moment of a running step or refill: no call may hold up the caller, and each
 must show its own picture as if nothing had been running.

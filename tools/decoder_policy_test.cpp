@@ -560,6 +560,34 @@ int main(int argc, char** argv) {
             expect("stock: never more than the budget together", Lease::leased() == kMaxBytes, true);
         }
         expect("stock: given back", Lease::leased() == 0, true);
+        {
+            // Two paused 8K screens: the one that is stepped gets the memory, the other its own again when it is.
+            Lease a, b;
+            a.takeClaim();
+            a.resize(kMaxBytes, kMaxBytes);
+            expect("stock: nobody else, nothing owed", a.owed() == 0 && b.owed() == 0 && !a.mayGrow(), true);
+            b.takeClaim();
+            expect("stock: a claim without a size owes nothing yet", a.owed() == 0, true);
+            expect("stock: the stepped screen waits for its share", b.resize(kMaxBytes / 2, kMaxBytes) == 0 && !b.mayGrow(), true);
+            expect("stock: the other one owes just that", a.owed() == kMaxBytes / 2, true);
+            expect("stock: and gives it back, however much it asks for", a.resize(kMaxBytes, kMaxBytes) == kMaxBytes / 2 && a.owed() == 0, true);
+            expect("stock: it does not take it again", a.resize(kMaxBytes, kMaxBytes) == kMaxBytes / 2, true);
+            expect("stock: the stepped one may grow now", b.mayGrow() && b.resize(kMaxBytes / 2, kMaxBytes) == kMaxBytes / 2 && !b.mayGrow(), true);
+            b.resize(kMaxBytes, kMaxBytes);
+            expect("stock: all of it when it needs all", a.owed() == kMaxBytes / 2 && a.resize(kMaxBytes, kMaxBytes) == 0, true);
+            b.resize(kMaxBytes, kMaxBytes);
+            a.takeClaim();
+            a.resize(kMaxBytes, kMaxBytes);
+            expect("stock: the claim goes with the steps", b.owed() == kMaxBytes && a.owed() == 0, true);
+            b.drop();
+            expect("stock: too little is no share, the claim goes on", a.mayGrow() && a.resize(kMaxBytes, kMaxBytes) == kMaxBytes, true);
+            a.release();
+            expect("stock: Play ends the claim", b.owed() == 0 && b.resize(kMaxBytes, kMaxBytes) == kMaxBytes && b.owed() == 0, true);
+            a.takeClaim();
+            a.resize(0, 0);
+            expect("stock: a screen that keeps no stock asks nobody", b.owed() == 0, true);
+        }
+        expect("stock: given back again", Lease::leased() == 0, true);
         expect("stock: a refill begins early enough for a held button",
                static_cast<double>(refillBelow(98, 1000.0)) * kFastestStepMs >= 1000.0 && refillBelow(98, 1000.0) < 30, true);
         expect("stock: and always brings in a third", refillBelow(23, 3500.0) == 15 && refillBelow(150, 60000.0) == 100, true);

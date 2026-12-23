@@ -4346,11 +4346,13 @@ void MediaEngine::Impl::decodeLoop() {
     };
     const auto sizeStepWindow = [&] {
         const int64_t budget = decoderDrm && !stepCopyOk ? 0 : step_stock::budgetBytes();
-        const int64_t allowed = budget > 0 ? step_stock::allowedBytes(step_stock::memAvailable(), stockBytes(), budget) : 0;
+        // (What the other screens hold counts as free for the one that claims it.)
+        const int64_t held = stepLease.claims() ? std::max(stockBytes(), step_stock::Lease::leased()) : stockBytes();
+        const int64_t allowed = budget > 0 ? step_stock::allowedBytes(step_stock::memAvailable(), held, budget) : 0;
         const int64_t most = (static_cast<int64_t>(step_stock::kMaxPictures) + step_stock::kPicturesInHand) * ss.pictureBytes;
         const size_t own = step_stock::capacityFor(stepLease.resize(std::min(allowed, most), budget), ss.pictureBytes);
         ss.copying = decoderDrm && own > ss.inDecoder;
-        if (own <= ss.inDecoder) stepLease.resize(0, budget);
+        if (own <= ss.inDecoder) stepLease.drop();
         // (The policy goes by the size: the new one first with everything still in it.)
         const size_t size = std::max(own, ss.inDecoder);
         stepWin.setCapacity(std::max(size, stepWin.size()), ss.shown);
@@ -4409,7 +4411,7 @@ void MediaEngine::Impl::decodeLoop() {
             }
         }
         stepWin.clear();
-        stepLease.resize(0, 0);
+        stepLease.release();
         if (stepCopier) stepCopier->trim();
         av_packet_unref(stepKey);
         av_packet_unref(stepHeld);
@@ -4678,6 +4680,11 @@ void MediaEngine::Impl::decodeLoop() {
     // is started again on the session, up to its first picture.
     auto serveHwStep = [&](int64_t playFrom = AV_NOPTS_VALUE) {
         const bool restart = playFrom != AV_NOPTS_VALUE;
+        if (!restart && (stepLease.owed() > 0 || stepLease.mayGrow())) {  // (another screen is stepped now, or gave its share back)
+            sizeStepWindow();
+            if (stepCopier) stepCopier->trim();
+            ss.look = true;
+        }
         HwStepRequest req;
         bool background = false;  // nobody waits for this scan (a refill)
         if (restart) {
@@ -4767,7 +4774,11 @@ void MediaEngine::Impl::decodeLoop() {
         // window; the one the refill is for makes it that step's scan.
         const auto stillWanted = [&] {
             if (superseded || !alive()) return false;
-            if (!hwStepWaiting.load()) return true;
+            if (!hwStepWaiting.load()) {
+                if (!background || restart || stepLease.owed() == 0) return true;
+                superseded = true;  // (another screen is stepped now: its share goes back first)
+                return false;
+            }
             HwStepRequest next;
             const StepPic* hit = nullptr;
             int64_t hitPts = 0;
@@ -4947,6 +4958,11 @@ void MediaEngine::Impl::decodeLoop() {
         if (ss.broken != nullptr) {
             handOver(ss.broken, true);
             return;
+        }
+        // This screen's steps need the memory now.
+        if (!background) {
+            stepLease.takeClaim();
+            sizeStepWindow();
         }
         // A held button goes no faster than the scan under way can follow.
         const auto pace = [&] {
@@ -5397,7 +5413,10 @@ void MediaEngine::Impl::decodeLoop() {
                     ss.runsInside.push_back(keyPts);
                 }
                 ++fed;
-                if (fed % 4 == 0) pace();
+                if (fed % 4 == 0) {
+                    pace();
+                    if (stepLease.mayGrow()) sizeStepWindow();
+                }
                 if (targetKnown) ++extra;
                 progressAt = clock::now();
                 stepReceive(sc);
@@ -5524,7 +5543,7 @@ void MediaEngine::Impl::decodeLoop() {
                 }
                 chain.clear();
                 stepWin.clear();
-                stepLease.resize(0, 0);
+                stepLease.release();
                 if (stepCopier) stepCopier->trim();
                 // What was read and not used comes first again: sound and subtitles, the packet a step held back.
                 std::deque<PacketPtr> later = std::move(replay);
