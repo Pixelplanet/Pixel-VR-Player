@@ -567,6 +567,15 @@ struct Show {
 };
 }  // namespace
 
+
+// (Coverage builds: std::_Exit skips gcov's .gcda write, so dump it first. __gcov_dump is a weak
+// symbol: it is only there in a --coverage build, and the call is a no-op otherwise.)
+extern "C" void __gcov_dump() __attribute__((weak));
+static void quitNow(int rc) {
+    if (&__gcov_dump) __gcov_dump();
+    std::_Exit(rc);
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) {
         std::printf("usage: slide_change_test <scratch dir> [--rounds <n>] [--keep]\n");
@@ -1104,5 +1113,5 @@ int main(int argc, char** argv) {
     std::printf("%d checks, %d failed\n", g_checks, g_failures);
     std::fflush(stdout);
     realDeviceWaitIdle();
-    std::_Exit(g_failures ? 1 : 0);  // (no teardown: the stand-in's swapchains have no runtime behind them)
+    quitNow(g_failures ? 1 : 0);  // (no teardown: the stand-in's swapchains have no runtime behind them)
 }

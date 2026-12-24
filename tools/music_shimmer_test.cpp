@@ -2864,6 +2864,15 @@ void lookAroundPictures(Rig& rig, const std::string& dir) {
     }
 }
 
+
+// (Coverage builds: std::_Exit skips gcov's .gcda write, so dump it first. __gcov_dump is a weak
+// symbol: it is only there in a --coverage build, and the call is a no-op otherwise.)
+extern "C" void __gcov_dump() __attribute__((weak));
+static void quitNow(int rc) {
+    if (&__gcov_dump) __gcov_dump();
+    std::_Exit(rc);
+}
+
 int main(int argc, char** argv) {
     // (browser_host.cpp re-runs /proc/self/exe with "--pvr-browser" to be the browser helper; a test
     // binary is not one: exit at once instead of running the suite again with that as the scratch dir.)
@@ -2924,56 +2933,56 @@ int main(int argc, char** argv) {
         std::printf("%d checks, %d failed\n", g_checks, g_failures);
         std::fflush(stdout);
         rig.r.waitIdle();
-        std::_Exit(g_failures ? 1 : 0);
+        quitNow(g_failures ? 1 : 0);
     }
     if (!statsDir.empty()) {
         statsOverlay(rig, statsDir);
         std::printf("%d checks, %d failed\n", g_checks, g_failures);
         std::fflush(stdout);
         rig.r.waitIdle();
-        std::_Exit(g_failures ? 1 : 0);
+        quitNow(g_failures ? 1 : 0);
     }
     if (!libraryDir.empty()) {
         libraryPictures(rig, libraryDir);
         std::printf("%d checks, %d failed\n", g_checks, g_failures);
         std::fflush(stdout);
         rig.r.waitIdle();
-        std::_Exit(g_failures ? 1 : 0);
+        quitNow(g_failures ? 1 : 0);
     }
     if (!hubDir.empty()) {
         hubPanel(rig, hubDir, inScene);
         std::printf("%d checks, %d failed\n", g_checks, g_failures);
         std::fflush(stdout);
         rig.r.waitIdle();
-        std::_Exit(g_failures ? 1 : 0);
+        quitNow(g_failures ? 1 : 0);
     }
     if (!barDir.empty()) {
         slideshowBar(rig, barDir);
         std::printf("%d checks, %d failed\n", g_checks, g_failures);
         std::fflush(stdout);
         rig.r.waitIdle();
-        std::_Exit(g_failures ? 1 : 0);
+        quitNow(g_failures ? 1 : 0);
     }
     if (!headerDir.empty()) {
         headerPictures(rig, headerDir);
         std::printf("%d checks, %d failed\n", g_checks, g_failures);
         std::fflush(stdout);
         rig.r.waitIdle();
-        std::_Exit(g_failures ? 1 : 0);
+        quitNow(g_failures ? 1 : 0);
     }
     if (!lookDir.empty()) {
         lookAroundPictures(rig, lookDir);
         std::printf("%d checks, %d failed\n", g_checks, g_failures);
         std::fflush(stdout);
         rig.r.waitIdle();
-        std::_Exit(g_failures ? 1 : 0);
+        quitNow(g_failures ? 1 : 0);
     }
     if (!dockDir.empty()) {
         dockPictures(rig, dockDir);
         std::printf("%d checks, %d failed\n", g_checks, g_failures);
         std::fflush(stdout);
         rig.r.waitIdle();
-        std::_Exit(g_failures ? 1 : 0);
+        quitNow(g_failures ? 1 : 0);
     }
     if (checks) {
         hubPages(rig);
@@ -3022,5 +3031,5 @@ int main(int argc, char** argv) {
     if (checks) std::printf("%d checks, %d failed\n", g_checks, g_failures);
     std::fflush(stdout);
     rig.r.waitIdle();
-    std::_Exit(g_failures ? 1 : 0);  // (no teardown: the stand-in's swapchains have no runtime behind them)
+    quitNow(g_failures ? 1 : 0);  // (no teardown: the stand-in's swapchains have no runtime behind them)
 }
