@@ -1028,6 +1028,25 @@ int main(int argc, char** argv) {
             for (int i = 0; i < 3; ++i) look("another size");
         }
         check(bad == 0, "a screen made far smaller is whole as well (" + std::to_string(bad) + " bad" + (bad ? "; " + firstBad : "") + ")");
+        // On a small screen too the flat picture is as wide after the switch as it was before.
+        {
+            place = r.screenPlacement(0);
+            place.scale = 0.45f;
+            r.setScreenPlacement(0, place);
+            const auto width = [&] {
+                for (const CompositionLayer& cl : rig.layers) if (cl.screenSlot == 0) return static_cast<int>(cl.imageRect.extent.width);
+                return 0;
+            };
+            for (int i = 0; i < 3; ++i) look("a small screen");
+            const int before = width();
+            made = g_made;
+            set3d(0, true);
+            for (int i = 0; i < 3; ++i) look("a small screen in 3D");
+            set3d(0, false);
+            for (int i = 0; i < 30; ++i) look("a small screen, flat again");
+            check(before >= 1024 && width() == before && g_made == made && bad == 0,
+                  "a small screen is as sharp after 3D as before it (" + std::to_string(before) + " -> " + std::to_string(width()) + " px wide)");
+        }
         for (int k = 0; k < 2; ++k) r.clearVideoDepth(k), r.clearVideo(k);
         // A slideshow's picture, its own switch.
         for (int k = 0; k < 2; ++k) {

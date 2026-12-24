@@ -6879,11 +6879,13 @@ void VulkanRenderer::renderLayersAfter(XrContext& xr, const XrView* views, uint3
         // size" is the content sub-rect, not the capacity image (which is kept).
         const bool pictureScreen = pictureSlots_[slot];
         // (2D-to-3D switched since: the same size per view, in one view or two. So a switch never lands on
-        // another step just because the wanted size lies near one.)
+        // another step just because the wanted size lies near one. But not one view of a small 3D picture,
+        // 768 wide, where a flat one has 1024: never below the smallest step.)
         int32_t curW = L.contentW;
         const int32_t curH = L.contentH;
         if (L.content3d != depth3d) curW = depth3d ? curW * 2 : curW / 2;
-        if (L.sc.handle != XR_NULL_HANDLE && curW > 0 && curW <= std::max(srcW, kMinUiW)) {
+        const int maxW = std::max(srcW, kMinUiW);
+        if (L.sc.handle != XR_NULL_HANDLE && curW >= std::min(kSteps[0], maxW & ~1) && curW <= maxW) {
             const int cur = curW;
             int lower = 0;
             for (int stp : kSteps) {
