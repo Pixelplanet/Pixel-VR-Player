@@ -3655,6 +3655,7 @@ void VulkanRenderer::setPictureSlot(int slot, bool on) {
             L.contentW = L.contentH = L.shownW = L.shownH = 0;
             L.content3d = false;
             L.hasImage = false;
+            L.musicKey.clear();
             L.drawnSerial = 0;
             L.drawnBadge = L.drawnOverlay = -1;
         }
@@ -6678,6 +6679,8 @@ bool VulkanRenderer::renderMusicScreenLayer(XrContext& xr, int slot, const XrVie
     recordView(2, imageIndex, v0, &pass);
     xr.releaseLayerImage(L.sc);
     L.musicKey = std::move(key);
+    L.musicShownW = newW;
+    L.musicShownH = newH;
     return true;
 }
 
@@ -6797,7 +6800,7 @@ void VulkanRenderer::renderLayersAfter(XrContext& xr, const XrView* views, uint3
             Mat4 frame;
             CompositionLayer cl = placeScreenLayer(sh, oi, frame);
             cl.swapchain = L.sc.handle;
-            cl.imageRect = {{0, 0}, {L.musicW, L.musicH}};
+            cl.imageRect = {{0, 0}, {L.musicShownW, L.musicShownH}};
             out.push_back(cl);
             continue;
         }
@@ -6935,6 +6938,7 @@ void VulkanRenderer::renderLayersAfter(XrContext& xr, const XrView* views, uint3
             L.drawnBadge = L.drawnOverlay = -1;
             L.shownW = L.shownH = 0;
             L.hasImage = false;  // (a fresh image: not submitted until a copy has been recorded into it)
+            L.musicKey.clear();
             if (!made) {
                 xr.destroyLayerSwapchain(L.sc);
                 destroyLayerTargets(L.targets);
@@ -6986,6 +6990,7 @@ void VulkanRenderer::renderLayersAfter(XrContext& xr, const XrView* views, uint3
                 L.shownStereo = st;
                 L.shown3d = depth3d;
                 L.hasImage = true;
+                L.musicKey.clear();  // (a maximized player's image, if there was one, is not what it holds now)
             }
         }
 
@@ -15721,7 +15726,10 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
             const float titleSc = hb::titleSize(tScale) / lineH;
             const float artistSc = hb::artistSize(tScale) / lineH;
             drawFit(hb::kTextL, cy + hb::kTitleDy, textW, titleSc, themeTextCol, miniPlayer_.title);
-            drawFit(hb::kTextL, cy + hb::kArtistDy, textW, artistSc, textSecondaryCol,
+            // (Why the music waits is longer than an artist: it has the seek bar's room too, which is empty then.)
+            const float line2W = !miniPlayer_.status.empty() && miniPlayer_.duration <= 0.0
+                                     ? hb::kBtnX[0] - hb::kBtnHitR - dock::kMusicStripTimeGap - hb::kTextL : textW;
+            drawFit(hb::kTextL, cy + hb::kArtistDy, line2W, artistSc, textSecondaryCol,
                     miniPlayer_.status.empty() ? miniPlayer_.artist : miniPlayer_.status);
             if (miniPlayer_.duration > 0.0) {
                 const std::string t = musicStripTime();

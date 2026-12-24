@@ -1794,6 +1794,7 @@ private:
         // (a UI drawn straight into the eye buffers, or minified far, shimmers).
         std::string musicKey;
         int32_t musicW = 0, musicH = 0;
+        int32_t musicShownW = 0, musicShownH = 0;  // the part its last drawn image fills: what is submitted
         bool musicFailed = false;   // no swapchain: the player stays in the eye passes
     };
     ScreenLayer screenLayers_[kMaxVideoSlots];

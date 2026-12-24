@@ -3243,6 +3243,8 @@ void App::applyMusicTrackInfo(int slot, const std::string& path, int queueIndex)
 }
 
 void App::onGaplessAdvance(int slot, const MediaEngine::TrackChange& tc) {
+    // A seek bar held over the change was dragged in the track that just ended: no jump in the new one.
+    if (slot == kBackgroundMusicSlot) stripSeeking_ = musicPanelSeeking_ = false;
     ScreenState& sc = screens_[slot];
     MusicQueue& q = sc.queue;
     // The row by path, never by index alone (Play Next, moves and removals renumber rows).
@@ -13678,7 +13680,8 @@ int App::run() {
                     // The trigger opens the card under the beam; A the focused card, wherever the beam is
                     // (not on a header button, the path or the rail: those took the press above).
                     const bool byTrigger = in.select && hovered >= 0 && renderer_.pointerButton() < 0;
-                    const bool byA = in.togglePlay && renderer_.pointerButton() < 0;
+                    // (The music strip takes no A: a beam resting on its title or seek bar is no reason to do nothing.)
+                    const bool byA = in.togglePlay;
                     if (byTrigger || byA) {
                         if (byA) laserFocus_.hold();  // a folder opened by A keeps the focus it is left with
                         activateBrowserFocus();

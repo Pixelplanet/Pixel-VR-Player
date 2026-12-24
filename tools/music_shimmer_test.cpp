@@ -2434,6 +2434,13 @@ void hubPanel(Rig& rig, const std::string& dir, bool inScene) {
             step();
             view("closed_" + n);
             MusicAppTest::hover(r, -1);
+            VR::MiniPlayer waits = mini;  // (no length known: the reason has the seek bar's room)
+            waits.duration = waits.elapsed = 0.0;
+            waits.paused = true;
+            waits.status = "Network error loading track (queue paused)";
+            r.setMiniPlayer(waits);
+            step();
+            view("waits_" + n);
         }
         MusicAppTest::textScale(r, 1.05f);
         MusicAppTest::hover(r, VR::kMusicStripSeek);

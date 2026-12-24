@@ -392,8 +392,8 @@ void App::updateMusicLibraryNav(XrInputState& in, std::chrono::steady_clock::tim
             settings_.setMusicLibrarySection(static_cast<int>(musicLibraryView_.section()));
         }
         tick(0.5f);
-    } else if (renderer_.pointerButton() < 0 || hit >= 0) {
-        // (The strip at the hub's bottom takes its own clicks.)
+    } else if (in.togglePlay || renderer_.pointerButton() < 0 || hit >= 0) {
+        // (The strip at the hub's bottom takes its own clicks: the trigger's, not A.)
         if (hit < 0) {
             if (in.select || laserActs) hit = hovered;
             if (hit < 0 && in.togglePlay) {  // A: the focus, wherever the beam is
