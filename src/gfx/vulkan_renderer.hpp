@@ -1690,7 +1690,10 @@ private:
     bool createDepthGrabResources(VideoSlot& v);
     void destroyDepthGrabResources(VideoSlot& v);
     void writeDepthDescriptors(VideoSlot& v);
+    bool depth3dEligibleSlot(int slot) const;  // flat, mono, no still / page / music player
     bool depth3dActive(int slot) const;
+    bool depth3dPending(int slot) const;    // asked for, the map / fade-in not there yet
+    bool depth3dSideBySide(int slot) const;  // active or pending: the layer is cut in two
     void fillDepthPush(int slot, float extra[4], float& rangeW) const;
     bool createYcbcrPipeline(VideoSlot& v, uint32_t fourcc, int colorspace, bool fullRange);
     void destroyYcbcr(VideoSlot& v);

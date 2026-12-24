@@ -6406,7 +6406,7 @@ int VulkanRenderer::layersThisFrame() const {
         }
         const bool web = webSlots_[slot] && webTex_[slot].initialized;
         const bool stereo = web ? pictureStereo(slot)
-                                : depth3dActive(slot) ||
+                                : depth3dSideBySide(slot) ||
                                       (slot == 0 ? stereoMode_ : screenPlacements_[slot].stereo) != StereoMode::Mono;
         n += stats::screenLayers(stereo, pictureSlots_[slot] && screenProgress_[slot] >= 0.0f);
     }
@@ -6795,14 +6795,11 @@ void VulkanRenderer::renderLayersAfter(XrContext& xr, const XrView* views, uint3
         }
         const bool web = webSlots_[slot] && webTex_[slot].initialized;
         const bool picture3d = web && pictureStereo(slot);
-        // 2D-to-3D on but the new slide's depth map is not there yet (it comes ~40 ms after the
-        // slide): keep the side-by-side layout and draw both eyes flat until it is (recordScreenCopy),
-        // so the layer's size does not flip flat <-> 3D on every slide change. The old slide's map
-        // was dropped with the slide (clearVideoDepth), so no stale depth shows.
-        const bool depthPending = !web && !picture3d && !depth3dActive(slot) &&
-                                  videoSlots_[slot].depthState.enabled &&
-                                  !videoSlots_[slot].depthState.hasDepth();
-        const bool depth3d = picture3d || (!web && (depth3dActive(slot) || depthPending));
+        // 2D-to-3D on but the depth map (or the fade-in) is not there yet (the first map comes ~40 ms
+        // after the slide / the video): keep the side-by-side layout and draw both eyes flat until it
+        // is (recordScreenCopy), so the layer's size does not flip flat <-> 3D while it waits. The old
+        // slide's map was dropped with the slide (clearVideoDepth), so no stale depth shows.
+        const bool depth3d = picture3d || (!web && depth3dSideBySide(slot));
         const VideoSlot& v = videoSlots_[slot];
         const bool ycbcr = !web && v.usingDmabuf && v.resolveImage != VK_NULL_HANDLE;
         // Source frame size (the whole frame: both views of 3D content).
@@ -7746,8 +7743,7 @@ void VulkanRenderer::recordScreenCopy(int slot, const ScreenLayer& L, uint32_t i
             // submitted side by side (renderLayersAfter), so draw both eyes flat into their halves
             // until it is (fillDepthPush zeroes the parallax push while depth3dActive is false).
             const bool depthActive = depth3dActive(slot);
-            const bool depthPending = !depthActive && v.depthState.enabled && !v.depthState.hasDepth();
-            if (depthActive || depthPending) {
+            if (depthActive || depth3dPending(slot)) {
                 fillDepthPush(slot, push.extra, push.range[3]);
                 const int halfW = rw / 2;
                 const int innerH = std::max(rh - 2, 1);
@@ -7782,8 +7778,8 @@ void VulkanRenderer::recordScreenCopy(int slot, const ScreenLayer& L, uint32_t i
         glyphMapped_[3] != nullptr) {
         const bool sel = badge >= 10;
         const StereoMode st = L.web ? (L.picture3d ? StereoMode::SideBySide : StereoMode::Mono)
-                                    : (depth3dActive(slot) ? StereoMode::SideBySide
-                                                           : ((slot == 0) ? stereoMode_ : screenPlacements_[slot].stereo));
+                                    : (depth3dSideBySide(slot) ? StereoMode::SideBySide
+                                                               : ((slot == 0) ? stereoMode_ : screenPlacements_[slot].stereo));
         const int views = (st == StereoMode::Mono) ? 1 : 2;
         const float w = static_cast<float>(rw);
         const float h = static_cast<float>(rh);
@@ -7860,8 +7856,8 @@ void VulkanRenderer::recordScreenCopy(int slot, const ScreenLayer& L, uint32_t i
     if (screenOverlayKey(slot) != 0 && uiPipelineLayer_ != VK_NULL_HANDLE && textPipelineLayer_ != VK_NULL_HANDLE &&
         textReady_ && glyphMapped_[3] != nullptr) {
         const StereoMode st = L.web ? (L.picture3d ? StereoMode::SideBySide : StereoMode::Mono)
-                                    : (depth3dActive(slot) ? StereoMode::SideBySide
-                                                           : ((slot == 0) ? stereoMode_ : screenPlacements_[slot].stereo));
+                                    : (depth3dSideBySide(slot) ? StereoMode::SideBySide
+                                                               : ((slot == 0) ? stereoMode_ : screenPlacements_[slot].stereo));
         const int views = (st == StereoMode::Mono) ? 1 : 2;
         const float w = static_cast<float>(rw);
         const float h = static_cast<float>(rh);
@@ -21318,7 +21314,9 @@ void VulkanRenderer::destroyDepthGrabResources(VideoSlot& v) {
     v.depthGrabReady = false;
 }
 
-bool VulkanRenderer::depth3dActive(int slot) const {
+// The screen 2D-to-3D can run on at all: flat projection, mono stereo, and no still, page or
+// maximized music player on it.
+bool VulkanRenderer::depth3dEligibleSlot(int slot) const {
     if (slot < 0 || slot >= kMaxVideoSlots) return false;
     const ProjectionMode projection = slot == 0 ? projectionMode_ : ProjectionMode::Flat;
     const StereoMode stereo = slot == 0 ? stereoMode_ : screenPlacements_[slot].stereo;
@@ -21326,8 +21324,31 @@ bool VulkanRenderer::depth3dActive(int slot) const {
     // A slideshow's screen shows video while a clip plays on it (no still over it then).
     const bool stillOrPage = pictureSlots_[slot] ? webTex_[slot].initialized : webSlots_[slot];
     if (stillOrPage || musicViews_[slot].active) return false;
+    return true;
+}
+
+bool VulkanRenderer::depth3dActive(int slot) const {
+    if (!depth3dEligibleSlot(slot)) return false;
     const VideoSlot& v = videoSlots_[slot];
     return v.depthViews[0] != VK_NULL_HANDLE && v.depthState.isActive();
+}
+
+// 2D-to-3D asked for on this screen but the depth map (or the fade-in) is not there yet: the layer
+// stays side by side with both eyes drawn flat until it is. Only on a screen 3D can run on - an
+// ineligible screen (a side-by-side file, a still) is never cut in two, even while `enabled` is
+// still set from the video that had 3D before it (App clears the depth state on a new file but
+// leaves the config to the per-frame ownership update).
+bool VulkanRenderer::depth3dPending(int slot) const {
+    if (!depth3dEligibleSlot(slot)) return false;
+    const Depth3DSlotState& s = videoSlots_[slot].depthState;
+    return s.enabled && s.params.strength > 1e-4f && !s.isActive();
+}
+
+// The screen layer is cut side by side for 2D-to-3D: the depth is active, or asked for and on its
+// way (depth3dPending). Everything drawn into the layer - the picture, the screen number, the
+// title pill, the arrows - must use this same split.
+bool VulkanRenderer::depth3dSideBySide(int slot) const {
+    return depth3dActive(slot) || depth3dPending(slot);
 }
 
 void VulkanRenderer::fillDepthPush(int slot, float extra[4], float& rangeW) const {

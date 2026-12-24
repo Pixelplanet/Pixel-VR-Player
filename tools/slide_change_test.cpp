@@ -19,6 +19,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <memory>
 #include <string>
@@ -307,6 +308,7 @@ struct Rig {
     std::vector<ViewSwapchain> eyes;
     std::vector<CompositionLayer> layers;
     float headX = 0.0f, headZ = 0.0f;
+    std::function<void()> midFrame;  // runs after the depth advances, before the render (a map arriving, as in App)
 
     bool init() {
         r.prebuildFonts();
@@ -342,6 +344,7 @@ struct Rig {
             r.advancePictureDepth(s, 0.014f);
             r.advanceVideoDepth(s, 0.014f);
         }
+        if (midFrame) midFrame();
         layers.clear();
         r.renderLayersBefore(xr, v, 2, layers);
         for (uint32_t i = 0; i < 2; ++i) r.renderView(i, 0, v[i], eyes[i]);
@@ -703,6 +706,170 @@ int main(int argc, char** argv) {
         rig.headX = rig.headZ = 0.0f;
         r.setScreenProgress(1, -1.0f);
         r.releasePictureTexture(1);
+    }
+    // --- A video screen's 2D-to-3D layout while the depth map is on its way -------------------------
+    // (Review findings on the depth-pending state.) A screen with 2D-to-3D on keeps ONE side-by-side
+    // layer from before the first depth map to after it - no flat frame in between, no new swapchain;
+    // a side-by-side file opened on a screen that had 3D is drawn once across the image (each eye gets
+    // its own view), not doubled into both halves; and the screen number and title pill are drawn per
+    // eye while the map is pending, so the two halves of the image carry the same UI.
+    {
+        const int slot = 1;
+        for (int k = 0; k < 2; ++k) {
+            place = VulkanRenderer::ScreenPlacement{};
+            place.active = k == slot;
+            r.setScreenPlacement(k, place);
+            r.setPictureSlot(k, false);
+        }
+        r.setMultiScreen(true, slot);
+        r.setScreenControls(true, slot + 1, false, false, true);  // screen numbers on
+        Depth3DParams p;
+        r.setVideoDepthConfig(slot, true, p);  // 2D-to-3D on, as the ownership update leaves it
+        std::vector<uint16_t> depth(static_cast<std::size_t>(kDepth3DWidth) * kDepth3DHeight);
+        for (std::size_t i = 0; i < depth.size(); ++i) depth[i] = static_cast<uint16_t>((i % kDepth3DWidth) * 120);
+        // NV12 frames: one colour (red), and a side-by-side one (left view red, right view blue).
+        const int kYRed = 81, kURed = 90, kVRed = 240, kYBlue = 41, kUBlue = 240, kVBlue = 110;
+        auto solidFrame = [&](int w, int h, bool sbs, VideoFrame& f) {
+            f.width = w;
+            f.height = h;
+            f.colorspace = 1;  // BT.709, limited range
+            f.fullRange = false;
+            f.y.resize(static_cast<std::size_t>(w) * h);
+            f.uv.resize(static_cast<std::size_t>(w) * (h / 2));
+            for (int y = 0; y < h; ++y)
+                for (int x = 0; x < w; ++x) {
+                    const bool left = !sbs || x < w / 2;
+                    f.y[static_cast<std::size_t>(y) * w + x] = static_cast<uint8_t>(left ? kYRed : kYBlue);
+                }
+            for (int row = 0; row < h / 2; ++row)
+                for (int c = 0; c < w / 2; ++c) {
+                    const bool left = !sbs || c < w / 4;  // (chroma column c covers luma x = 2c, 2c+1)
+                    f.uv[(static_cast<std::size_t>(row) * (w / 2) + c) * 2] = static_cast<uint8_t>(left ? kURed : kUBlue);
+                    f.uv[(static_cast<std::size_t>(row) * (w / 2) + c) * 2 + 1] =
+                        static_cast<uint8_t>(left ? kVRed : kVBlue);
+                }
+        };
+        VideoFrame mono, sbs;
+        solidFrame(320, 180, false, mono);
+        solidFrame(640, 360, true, sbs);
+        const auto upload = [&](const VideoFrame& f) {
+            r.updateVideoTexture(f.width, f.height, f.y.data(), f.uv.data(), f.colorspace, f.fullRange, slot);
+        };
+        // The screen's layer this frame: its composition layer and the chain behind it.
+        const auto screenLayer = [&]() -> const CompositionLayer* {
+            for (const CompositionLayer& cl : rig.layers)
+                if (cl.screenSlot == slot) return &cl;
+            return nullptr;
+        };
+        const auto classify = [](const uint8_t* q) {  // 0 = red, 1 = blue, -1 = neither
+            if (q[0] > q[2] + 40 && q[0] > q[1] + 40) return 0;
+            if (q[2] > q[0] + 40 && q[2] > q[1] + 40) return 1;
+            return -1;
+        };
+        upload(mono);
+        rig.frame();  // no depth map yet: side by side, both eyes flat
+        const CompositionLayer* cl0 = screenLayer();
+        check(cl0 != nullptr, "a video screen with 2D-to-3D on shows its layer before the first depth map");
+        if (cl0 != nullptr) {
+            const XrSwapchain handle = cl0->swapchain;
+            const Chain* first = chainOf(handle);
+            const int w0 = first ? first->w : 0;
+            const int made0 = g_made;
+            // The first depth map arrives between the advance and the render, as in App (the worker
+            // delivers it while the frame is under way): the layout must not flip flat for that frame.
+            rig.midFrame = [&] { r.updateVideoDepth(slot, kDepth3DWidth, kDepth3DHeight, depth.data(), true); };
+            rig.frame();
+            rig.midFrame = nullptr;
+            const CompositionLayer* cl1 = screenLayer();
+            rig.frame();  // the fade-in advances: the depth is active now
+            const CompositionLayer* cl2 = screenLayer();
+            const Chain* c1 = cl1 ? chainOf(cl1->swapchain) : nullptr;
+            const Chain* c2 = cl2 ? chainOf(cl2->swapchain) : nullptr;
+            check(cl1 != nullptr && cl2 != nullptr && cl1->swapchain == handle && cl2->swapchain == handle && c1 && c2 &&
+                      c1->w == w0 && c2->w == w0 && g_made == made0,
+                  "the first depth map and the fade-in keep the same side-by-side layer (" + std::to_string(w0) +
+                      " px wide throughout, " + std::to_string(g_made - made0) + " new swapchains, no flat frame between)");
+            // A side-by-side file opened on this screen (which had 3D): loadMedia sets the placement's
+            // stereo and clears the depth state, and leaves `enabled` set - the screen is not eligible
+            // for 3D now, so the frame is drawn once, each eye getting its own view.
+            place = r.screenPlacement(slot);
+            place.stereo = VulkanRenderer::StereoMode::SideBySide;
+            r.setScreenPlacement(slot, place);
+            r.clearVideoDepth(slot);
+            upload(sbs);
+            rig.frame();
+            const CompositionLayer* clS = screenLayer();
+            const Chain* cS = clS ? chainOf(clS->swapchain) : nullptr;
+            int pattern[4] = {-1, -1, -1, -1};
+            if (cS != nullptr && cS->shown >= 0) {
+                const Pixels img = readImage(*cS, cS->shown);
+                for (int i = 0; i < 4; ++i) {
+                    const int x = static_cast<int>((2 * i + 1) * (img.w / 8.0));
+                    pattern[i] = classify(&img.px[(static_cast<std::size_t>(img.h / 2) * img.w + x) * 4]);
+                }
+            }
+            check(pattern[0] == 0 && pattern[1] == 0 && pattern[2] == 1 && pattern[3] == 1,
+                  "a side-by-side file on a screen that had 2D-to-3D is drawn once (left view in the left half, "
+                  "right view in the right: " +
+                      std::to_string(pattern[0]) + std::to_string(pattern[1]) + std::to_string(pattern[2]) +
+                      std::to_string(pattern[3]) + ", 0 = red, 1 = blue), not doubled into both eyes");
+            // Back to a mono file with the map still away: the screen number and the title pill are
+            // drawn per eye, so the two halves of the image carry the same UI (drawn once over the
+            // whole image, they would sit on the seam between the eyes).
+            place = r.screenPlacement(slot);
+            place.stereo = VulkanRenderer::StereoMode::Mono;
+            r.setScreenPlacement(slot, place);
+            r.clearVideoDepth(slot);
+            r.setScreenTitle(slot, "Depth map on its way", 60.0f);
+            upload(mono);
+            rig.frame();
+            const CompositionLayer* clU = screenLayer();
+            const Chain* cU = clU ? chainOf(clU->swapchain) : nullptr;
+            double meanDiff = 1e9, bigFrac = 1.0;
+            long long uiPixels = 0;
+            if (cU != nullptr && cU->shown >= 0) {
+                const Pixels img = readImage(*cU, cU->shown);
+                const int w = img.w, h = img.h, half = w / 2;
+                const uint8_t* plain = &img.px[(static_cast<std::size_t>(h / 2) * w + half / 8) * 4];
+                double sum = 0;
+                long long n = 0, big = 0;
+                for (int y = 4; y < h - 4; ++y) {
+                    for (int x = 4; x < half - 4; ++x) {
+                        const uint8_t* a = &img.px[(static_cast<std::size_t>(y) * w + x) * 4];
+                        const uint8_t* b = &img.px[(static_cast<std::size_t>(y) * w + (x + half)) * 4];
+                        for (int k = 0; k < 3; ++k) {
+                            const int d = std::abs(static_cast<int>(a[k]) - static_cast<int>(b[k]));
+                            sum += d;
+                            if (d > 24) ++big;
+                        }
+                        ++n;
+                        for (int k = 0; k < 3; ++k)
+                            if (std::abs(static_cast<int>(a[k]) - static_cast<int>(plain[k])) > 30) {
+                                ++uiPixels;  // the disc, its digit, the pill: not the plain picture
+                                break;
+                            }
+                    }
+                }
+                meanDiff = sum / (n * 3);
+                bigFrac = static_cast<double>(big) / (n * 3);
+            }
+            check(uiPixels > 50, "the screen number and title pill are drawn into the layer while the depth map is pending (" +
+                                     std::to_string(uiPixels) + " UI pixels over the plain picture)");
+            check(meanDiff < 4.0 && bigFrac < 0.01,
+                  "both eyes' halves carry the same UI while the depth map is pending (mean half-to-half difference " +
+                      std::to_string(meanDiff) + ", " + std::to_string(bigFrac * 100) + "% of samples off by more than 24)");
+            r.setScreenTitle(slot, "", 0.0f);
+        }
+        r.setScreenControls(false, 0, false, false, false);
+        r.setMultiScreen(false, 0);
+        r.setVideoDepthConfig(slot, false, Depth3DParams{});
+        r.clearVideoDepth(slot);
+        r.clearVideo(slot);
+        for (int k = 0; k < 2; ++k) {
+            place = VulkanRenderer::ScreenPlacement{};
+            place.active = false;
+            r.setScreenPlacement(k, place);
+        }
     }
     for (int i = 0; i < RetiredSwapchains<XrSwapchain>::kKeepFrames; ++i) rig.frame();
     check(g_destroyed > 0 && rig.xr.retiredSwapchains_.size() == 0,
