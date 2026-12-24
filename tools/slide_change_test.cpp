@@ -568,11 +568,16 @@ struct Show {
 }  // namespace
 
 
-// (Coverage builds: std::_Exit skips gcov's .gcda write, so dump it first. __gcov_dump is a weak
-// symbol: it is only there in a --coverage build, and the call is a no-op otherwise.)
-extern "C" void __gcov_dump() __attribute__((weak));
+// (Coverage builds: std::_Exit skips gcov's .gcda write, so dump it first. PIXELVR_COVERAGE_BUILD is
+// set by the coverage build command in tools/pool/README.md; without it there is no reference and
+// nothing changes.)
+#ifdef PIXELVR_COVERAGE_BUILD
+extern "C" void __gcov_dump();
+#endif
 static void quitNow(int rc) {
-    if (&__gcov_dump) __gcov_dump();
+#ifdef PIXELVR_COVERAGE_BUILD
+    __gcov_dump();
+#endif
     std::_Exit(rc);
 }
 
