@@ -3094,8 +3094,7 @@ void App::pollPlaylistOperations() {
 #endif
     if (playlistSaveFallback_ && playlistSaveFallback_->target.slot >= 0 &&
         !playlistQueueStillOpen(playlistSaveFallback_->target)) playlistSaveFallback_.reset();
-    if (playlistSaveFallback_ && !actionMenu_.visible && !textEntry_.active &&
-        !settings_.isOpen() && !downloadsWindow_) {
+    if (playlistSaveFallback_ && !actionMenu_.visible && !textEntry_.active) {
         actionMenu_ = {};
         actionMenu_.visible = true;
         actionMenu_.page = menupage::PlaylistSaveFailed;
@@ -10933,7 +10932,13 @@ int App::run() {
                 musicPanelSeeking_ = musicPanelSeekLyrics_ = musicPanelVolumeDrag_ = false;
                 if (musicDragSlot_ == VulkanRenderer::kMusicPanelViewSlot) endMusicDrag();
             }
-            if (!dialogUp && (hubShown || (!screensUnlocked_ && movingScreen_ < 0))) {
+            // The hub closed under a panel drag while the screens are unlocked or moving: the block below
+            // is skipped, so the release would never be seen. End the drag here (nothing lands).
+            if (!dialogUp && !comboGate && !hubShown && (screensUnlocked_ || movingScreen_ >= 0)) {
+                musicPanelSeeking_ = musicPanelSeekLyrics_ = musicPanelVolumeDrag_ = false;
+                if (musicDragSlot_ == VulkanRenderer::kMusicPanelViewSlot) endMusicDrag();
+            }
+            if (!dialogUp && !comboGate && (hubShown || (!screensUnlocked_ && movingScreen_ < 0))) {
                 int ms = -1;
                 const int mh = renderer_.musicHover(ms);
                 if (hubShown && ms != VulkanRenderer::kMusicPanelViewSlot) ms = -1;
