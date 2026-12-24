@@ -910,6 +910,7 @@ void App::cancelPendingOpen(int slot, bool wait) {
     sc.hasDeferredPlex = false;
     sc.deferredAfterClipOpen = false;
     sc.deferredPath.clear();
+    sc.deferredPlaylistStep = false;
     if (sc.openThread.joinable()) {
         sc.engine.abortOpen();
         if (wait || sc.openThreadDone.load(std::memory_order_acquire)) {
@@ -929,7 +930,7 @@ void App::cancelPendingOpen(int slot, bool wait) {
     sc.openMusicList.clear();
 }
 
-void App::loadMedia(const std::string& path, int slot, bool fromQueue) {
+void App::loadMedia(const std::string& path, int slot, bool fromQueue, bool playlistStep) {
     lastLoadFailed_ = false;
     // Every play comes through here: a file a download still writes, or a plain copy in the vault's
     // download folder, is never opened (a partial file, or vault content outside its encryption).
@@ -951,6 +952,7 @@ void App::loadMedia(const std::string& path, int slot, bool fromQueue) {
                 pic.deferredAfterClipOpen = true;
                 pic.deferredPath = path;
                 pic.deferredFromQueue = fromQueue;
+                pic.deferredPlaylistStep = playlistStep;
                 pic.openStartedAt = std::chrono::steady_clock::now();
                 pic.open = false;
                 pic.opening = true;
@@ -1002,6 +1004,10 @@ void App::loadMedia(const std::string& path, int slot, bool fromQueue) {
     // A reload of the same file keeps its place and format; while it is still opening for the
     // first time it is not "the same file" yet (the resume position must still apply).
     const bool sameFile = (path == sc.path) && (sc.open || (sc.opening && sc.openSameFile));
+    // A screen's "Play Folder" playlist ends only when something else opens on THAT screen; a step
+    // within the folder, a reload of the same file and the Play Folder start itself keep it
+    // (folder_media.hpp). Other screens keep theirs.
+    if (folderPlaylistEnds(sameFile, playlistStep, path == pendingPlayFolderPath_)) sc.videoPlaylist = false;
     // Started from the hub's Music tab: the hub stays open.
     const bool keepHub = !pendingMusicSourcePath_.empty() && path == pendingMusicSourcePath_ && musicTabShown();
     cancelPendingOpen(slot);
@@ -1011,6 +1017,7 @@ void App::loadMedia(const std::string& path, int slot, bool fromQueue) {
         sc.hasDeferredLoad = true;
         sc.deferredPath = path;
         sc.deferredFromQueue = fromQueue;
+        sc.deferredPlaylistStep = playlistStep;
         sc.openStartedAt = std::chrono::steady_clock::now();
         sc.open = false;
         sc.opening = true;
@@ -1274,13 +1281,15 @@ void App::pollMediaOpens(std::chrono::steady_clock::time_point now) {
                 } else if (sc.hasDeferredLoad) {
                     const std::string next = sc.deferredPath;
                     const bool fromQueue = sc.deferredFromQueue;
+                    const bool playlistStep = sc.deferredPlaylistStep;
                     sc.hasDeferredLoad = false;
                     sc.deferredAfterClipOpen = false;
                     sc.deferredPath.clear();
+                    sc.deferredPlaylistStep = false;
                     sc.opening = false;
                     sc.path.clear();  // a fresh load, not "the same file"
                     startingDeferredLoad_ = true;
-                    loadMedia(next, slot, fromQueue);
+                    loadMedia(next, slot, fromQueue, playlistStep);
                     startingDeferredLoad_ = false;
                 } else if (startPendingPictureClip(slot)) {
                     // A clip slide was put off because this video open still owned the engine (a picture
@@ -1309,12 +1318,14 @@ void App::pollMediaOpens(std::chrono::steady_clock::time_point now) {
                 sc.deferredAfterClipOpen = false;
                 const std::string next = sc.deferredPath;
                 const bool fromQueue = sc.deferredFromQueue;
+                const bool playlistStep = sc.deferredPlaylistStep;
                 sc.hasDeferredLoad = false;
                 sc.deferredPath.clear();
+                sc.deferredPlaylistStep = false;
                 sc.opening = false;
                 sc.path.clear();  // a fresh load, not "the same file"
                 startingDeferredLoad_ = true;
-                loadMedia(next, slot, fromQueue);
+                loadMedia(next, slot, fromQueue, playlistStep);
                 startingDeferredLoad_ = false;
                 continue;
             }
@@ -4541,7 +4552,7 @@ void App::playPlaylistItem(int slot, const std::string& target) {
     }
     sc.stepPath.clear();
     if (!looksImmersive(target)) {
-        loadMedia(target, slot);
+        loadMedia(target, slot, false, true);  // a step within the folder keeps its playlist
         return;
     }
     // 180 / 360 plays alone on the main screen. With other screens open, ask (as the browser does): a
@@ -4568,7 +4579,9 @@ void App::playPlaylistItem(int slot, const std::string& target) {
         pendingPlayFolderPath_ = target;
         pendingPlayFolderList_ = sc.folderVideos;
     }
-    loadMedia(target, slot);
+    // (Immersive moves the open to the main screen: the step keeps the playlist only when the step's
+    // own screen is that screen; a Play Folder start was set up above for the other case.)
+    loadMedia(target, slot, false, slot == 0);
     if (lastLoadFailed_) clearPendingPlayFolder();
 #else
     (void)slot;
@@ -7929,9 +7942,9 @@ void App::playFromBrowser(const std::string& path) {
     }
 #endif
     if (path != pendingPlayFolderPath_) {
-        // A file opened on its own is not part of a "Play Folder" playlist (any screen's old one ends).
+        // A file opened on its own is not part of a "Play Folder" playlist. The playlist of the screen
+        // it opens on ends there (loadMedia, folder_media.hpp); the other screens keep theirs.
         clearPendingPlayFolder();
-        for (ScreenState& s : screens_) s.videoPlaylist = false;
         // A Play Folder still looking into folders gives way too: it must not replace this file when done.
         if (folderPlayJob_) {
             folderPlayJob_->cancelled.store(true);
@@ -9021,6 +9034,7 @@ void App::loadWeb(int slot, const std::string& url, bool kiosk, bool forceIncogn
         return;
     }
     yieldMusicScreen(slot);  // (music there plays on in the side panel)
+    screens_[slot].videoPlaylist = false;  // a web page opens on this screen: its folder playlist ends
     if (slotActive(slot)) clearSlotKeepLayout(slot);  // also a load in flight
     BrowserHost::Options opt;
     opt.kiosk = kiosk;

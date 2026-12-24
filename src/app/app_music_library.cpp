@@ -609,7 +609,7 @@ bool App::playLibraryPlaylist(uint64_t id, int clicked, LibraryStart how) {
         // A stream: a screen plays it, as from Files (with something open it asks which one, in the hub).
         const std::string stream = p->path;
         supersedeMusicOpens();
-        for (ScreenState& s : screens_) s.videoPlaylist = false;
+        // (The screen it opens on ends its folder playlist there, in loadMedia; the others keep theirs.)
         if (libraryInPanel_ && multiScreenEnabled() && openScreenCount() > 0) openMusicTab();
         lastLoadFailed_ = false;
         hlsStream_ = stream;  // (music on a screen makes room for it, as for any video)

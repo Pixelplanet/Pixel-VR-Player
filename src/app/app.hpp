@@ -801,6 +801,7 @@ private:
         bool hasDeferredLoad = false;
         std::string deferredPath;
         bool deferredFromQueue = false;
+        bool deferredPlaylistStep = false;  // (a step within the screen's folder playlist)
         bool hasDeferredPlex = false;          // a Plex / Jellyfin hand-off waiting for the engine
         BrowserHost::PlexPlay deferredPlex{};
         std::chrono::steady_clock::time_point openStartedAt{};
@@ -1442,7 +1443,9 @@ private:
     ScrubPreview scrubPreview_;  // timeline hover keyframe preview (selected screen)
     // `fromQueue`: the music queue picked this track (it starts from the top,
     // keeps the queue, and leaves open menus alone).
-    void loadMedia(const std::string& path, int slot = -1, bool fromQueue = false);
+    // `playlistStep`: a step within the screen's "Play Folder" playlist (bumper, filmstrip, the end of
+    // a video: App::playPlaylistItem) - it keeps that screen's playlist (folder_media.hpp).
+    void loadMedia(const std::string& path, int slot = -1, bool fromQueue = false, bool playlistStep = false);
     void cancelPendingOpen(int slot, bool wait = false);  // wait: join even a stuck open (exit only)
     bool startingDeferredLoad_ = false;  // the UI part of loadMedia already ran when it was requested
     // Tap-vs-hold gates for the bumpers: counted on release, and only when the bumper was not

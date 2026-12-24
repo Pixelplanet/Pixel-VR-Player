@@ -273,6 +273,16 @@ inline bool keepFolderVideoList(const std::vector<std::string>& list, const std:
     return false;
 }
 
+// Does opening a file on a screen end THAT screen's "Play Folder" video playlist (App::loadMedia)?
+// The rule: a screen's playlist ends only when something else opens on that screen. A step to a video
+// of the folder (bumper, filmstrip, the end of a video: `playlistStep`), a reload of the file playing
+// (`sameFile`) and the file a Play Folder was chosen on (`playFolderStart`, which starts the playlist
+// right after) keep it; anything else opened on the screen ends it. Other screens are not asked here:
+// each screen's own open decides for that screen only. Headless-tested in tools/picture_test.
+inline bool folderPlaylistEnds(bool sameFile, bool playlistStep, bool playFolderStart) {
+    return !sameFile && !playlistStep && !playFolderStart;
+}
+
 // The next video of a "Play Folder" video playlist: the item after `current` in the folder's list, or -1
 // at the end (and when the file is not in the list). Headless-tested in tools/picture_test.
 inline int nextFolderVideoIndex(const std::vector<std::string>& paths, const std::string& current) {

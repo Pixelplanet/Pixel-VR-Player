@@ -2189,6 +2189,14 @@ static void testMovieFolders() {
               keepFolderVideoList(oneMovie, "/d/Film/Film.mkv", "/d/elsewhere.mp4"),
           "Play Folder chosen on a file the old one-item list holds: that list is not kept (it played just that movie)");
 
+    // The per-screen playlist rule (App::loadMedia asks this for the screen a file opens on; the other
+    // screens are not asked, so their playlists survive an open on this one).
+    check(!folderPlaylistEnds(false, true, false) && !folderPlaylistEnds(true, false, false) &&
+              !folderPlaylistEnds(true, true, false) && !folderPlaylistEnds(false, false, true),
+          "a step within the folder, a reload of the same file and the Play Folder start keep the screen's playlist");
+    check(folderPlaylistEnds(false, false, false),
+          "anything else opened on the screen ends its playlist: a file opened on its own inherits none");
+
     // --- the fake share --------------------------------------------------------------------------------
     std::map<std::string, std::vector<FolderMediaEntry>> tree;
     std::vector<std::string> asked;
