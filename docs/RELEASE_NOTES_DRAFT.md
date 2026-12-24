@@ -102,13 +102,24 @@
   should be gone. A picture screen now keeps one screen image across slide changes (each slide draws
   into a part of it), nothing is submitted before it is drawn, and nothing waits for the whole
   graphics device on a slide change any more. With 2D to 3D on, the picture no longer flips flat for a
-  moment until the new depth arrives: both eyes stay side by side, flat, until it does.
+  moment until the new depth arrives: both eyes stay side by side, flat, until it does - also on the
+  frame the first depth map arrives, which used to flip the layout flat for one frame and back. A
+  side-by-side or top-bottom file opened on a screen that had 2D to 3D is no longer shown doubled
+  (each eye saw both views while the depth state of the previous video was still set), and the screen
+  number and the title pill are drawn in each eye's half while the depth map is on its way instead of
+  once across the seam between the eyes.
 - Play Folder: opening something on one screen no longer ends the folder playlist of the other
-  screens - each screen's folder queue ends only when something else opens on that screen.
+  screens - each screen's folder queue ends only when something else opens on that screen. A step of
+  a screen's folder playlist (the next video at a video's end, a bumper tap) no longer takes over the
+  UI: it leaves the hub, the keyboard, an open dialog and the selected screen alone, and a step that
+  fails says so on its own screen instead of opening Files. Opening the file that is already playing
+  on its own from Files ends that screen's playlist like any other deliberate open - only a reload of
+  it (a track or format change, the decoder-free reopen) keeps the playlist.
 - The "Free the Video Decoder?" question (when something else holds the hardware decoder) can no
   longer go unseen: it shows over an open dialog, a press in the same instant does not answer it,
   and Play asks again while the video is stopped for this reason. Its text now says the video cannot
-  play until the decoder is free.
+  play until the decoder is free. Showing over an open dialog no longer breaks that dialog: the
+  question underneath keeps its own buttons and answers and comes back when this one is answered.
 - The 3D panel's close button drew with the wrong pipeline bound, leaving ghost shapes on the
   dock.
 - Background music hand-offs: Next / Previous while paused keeps the track paused, and the
