@@ -322,7 +322,6 @@ void App::publishPanelLibrary() {
         }
         return;
     }
-    if (musicTabShown()) return;  // (the panel is away or fading under the hub: it keeps its last page)
     const std::shared_ptr<const PlaylistTable> playlists = musicPlaylists_.table();
     musicPanelView_.update(musicIndex_.snapshot(), musicIndex_.progress(), musicIndex_.rootProgress(), playlists);
     if (musicPanelSectionUndecided_ && playlists->loaded) {
@@ -331,6 +330,10 @@ void App::publishPanelLibrary() {
         if (!any && musicPanelView_.section() == musiclib::Section::Playlists) musicPanelView_.openSection(musiclib::Section::Recent);
     }
     musicPanelFrame_ = musicPanelView_.frame(libraryFrameInput(kBackgroundMusicSlot));
+    // (Its covers have their own slots, after those of the hub's Music tab beside it.)
+    for (musiclib::Element& e : musicPanelFrame_.elements) {
+        if (e.coverSlot >= 0) e.coverSlot += musiclib::kCoverSlots;
+    }
     if (renderer_.musicPanelShown()) feedLibraryCovers(musicPanelFrame_);
     renderer_.setMusicPanelLibrary(musicPanelFrame_);
 #endif

@@ -12,6 +12,7 @@
 //   music_shimmer_test --stats <dir>
 //   music_shimmer_test --library <dir>
 //   music_shimmer_test --headers <dir>
+//   music_shimmer_test --hub <dir>
 //   music_shimmer_test --lookaround <dir>
 //   music_shimmer_test --pictures <dir> [<picture.ppm> <map.u16> <map width> <map height>]
 //
@@ -27,6 +28,9 @@
 // --library writes pictures of the hub's Music tab: its pages with a made-up library, at several text sizes (.ppm).
 // --headers writes pictures of the music controls' headers: the side panel's tabs, the maximized player's and the
 // hub's Now Playing strip, at several text sizes and in the panel styles (.ppm).
+// --hub checks the side panel beside the hub: where it is in every frame while the hub opens and closes, under
+// dialogs and the keyboard, when it is redrawn, what the laser hits on it, on the strip and on the hub, flat and
+// on the tightest Menu Curve; and writes pictures of the hub with the panel out, in and half way (.ppm).
 // --dock writes pictures of the dock's Now Playing strip and the side panel in their states (.ppm) and
 // checks that the panel button is drawn where the layout says, and the drawer after the hub's closing animation.
 // --bar <dir> measures the bar under a slideshow: its thickness and calm on screens of several sizes, the layer
@@ -58,6 +62,7 @@
 #include "app/music_library_view.hpp"
 #include "app/music_queue.hpp"
 #include "gfx/dock_layout.hpp"
+#include "gfx/hub_strip.hpp"
 #include "gfx/vulkan_renderer.hpp"
 
 // (The renderer's friend for tests: the button under the laser, set by hand.)
@@ -82,6 +87,11 @@ struct MusicAppTest {
     }
     static int layersCounted(const VulkanRenderer& r) { return r.statsOthers_; }
     static float drawer(const VulkanRenderer& r) { return r.musicPanelEase_; }
+    static void setDrawer(VulkanRenderer& r, float t) { r.musicPanelAnim_ = t; }
+    static XrSwapchain panelChain(const VulkanRenderer& r) { return r.musicPanelSwapchain_.handle; }
+    static XrSwapchain uiChain(const VulkanRenderer& r) { return r.uiSwapchain_.handle; }
+    static bool atPanelPoint(const VulkanRenderer& r, float& x, float& y) { return r.pointerOnPanel(x, y); }
+    static bool panelDark(const VulkanRenderer& r) { return r.musicPanelBehind_; }
 };
 }  // namespace pixelvr
 using namespace pixelvr;
@@ -1481,7 +1491,7 @@ void dockPictures(Rig& rig, const std::string& dir) {
         using Clock = std::chrono::steady_clock;
         const auto ms = [](Clock::time_point a, Clock::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
         int ghosts = 0, onTheWay = 0;
-        bool away = true, waits = true, solid = true, out = true;
+        bool beside = true, waits = true, solid = true, out = true;
         double waitMs = 1e9, slideMs = 1e9;
         for (int n = 0; n < 4 && (ghosts == 0 || onTheWay == 0); ++n) {
             MusicAppTest::hub(r, true);
@@ -1489,18 +1499,18 @@ void dockPictures(Rig& rig, const std::string& dir) {
                 rig.frame(0.3f, -0.45f);
                 std::this_thread::sleep_for(std::chrono::milliseconds(12));
             }
-            away = away && MusicAppTest::drawer(r) == 0.0f;
+            beside = beside && MusicAppTest::drawer(r) == 1.0f && r.musicPanelBesideHub();
             MusicAppTest::hub(r, false);
             const Clock::time_point closed = Clock::now();
             Clock::time_point lastIn = closed;
-            for (int i = 0; i < 80 && MusicAppTest::drawer(r) < 1.0f; ++i) {
+            for (int i = 0; i < 80 && (r.musicPanelBesideHub() || MusicAppTest::drawer(r) < 1.0f); ++i) {
                 rig.frame(0.3f, -0.45f);
                 const float e = MusicAppTest::drawer(r);
-                if (e == 0.0f) lastIn = Clock::now();
+                if (e == 0.0f || r.musicPanelBesideHub()) lastIn = Clock::now();
                 if (MusicAppTest::hubClosing(r)) {
                     ++ghosts;
-                    waits = waits && e == 0.0f;
-                } else if (e > 0.0f) {
+                    waits = waits && r.musicPanelBesideHub();
+                } else if (e > 0.0f && !r.musicPanelBesideHub()) {
                     onTheWay += e < 1.0f ? 1 : 0;
                     solid = solid && MusicAppTest::alpha(r) == 1.0f;
                 }
@@ -1511,8 +1521,8 @@ void dockPictures(Rig& rig, const std::string& dir) {
             slideMs = std::min(slideMs, ms(lastIn, Clock::now()));
         }
         std::printf("      (%d frames of the hub closing, the drawer after %.0f ms, out in %.0f ms, %d frames on its way)\n", ghosts, waitMs, slideMs, onTheWay);
-        check(away, "the hub open: the panel is away");
-        check(ghosts > 0 && waits && waitMs > 60.0, "the hub closing: the panel waits, pushed in");
+        check(beside, "the hub open: the panel is beside it");
+        check(ghosts > 0 && waits && waitMs > 60.0, "the hub closing: the panel goes with it");
         check(onTheWay > 0 && slideMs > 120.0 && solid && out, "then it slides out beside the dock (no fade)");
     }
     // Where the image changes between the button at rest and lit (closed -> open): inside the drawn pill, inside
@@ -2029,6 +2039,362 @@ double writeView(Rig& rig, const std::string& path, float yaw, float pitch, floa
     return static_cast<double>(bright) / (static_cast<double>(w) * h);
 }
 
+// The menu's surface, from the hub's own layer (its centre in panel metres is known): where a panel point is.
+struct MenuSurface {
+    CompositionLayer cl{};
+    float cy = 0.0f;
+    V3 at(float x, float y) const {
+        const V3 p = cl.cylinder ? V3{cl.radius * std::sin(x / cl.radius), y - cy, -cl.radius * std::cos(x / cl.radius)}
+                                 : V3{x, y - cy, 0.0f};
+        return V3{cl.pose.position.x, cl.pose.position.y, cl.pose.position.z} + rot(cl.pose.orientation, p);
+    }
+};
+// A corner of a layer in the world (sx, sy = -1 or 1).
+V3 layerCorner(const CompositionLayer& cl, float sx, float sy) {
+    V3 p{sx * 0.5f * cl.width, sy * 0.5f * cl.height, 0.0f};
+    if (cl.cylinder) {
+        const float a = sx * 0.5f * cl.centralAngle;
+        p = {cl.radius * std::sin(a), sy * 0.5f * cl.radius * cl.centralAngle / cl.aspectRatio, -cl.radius * std::cos(a)};
+    }
+    return V3{cl.pose.position.x, cl.pose.position.y, cl.pose.position.z} + rot(cl.pose.orientation, p);
+}
+
+// The music side panel beside the hub.
+void hubPanel(Rig& rig, const std::string& dir, bool inScene) {
+    namespace dl = dock;
+    namespace hs = hub_strip;
+    using VR = VulkanRenderer;
+    VR& r = rig.r;
+    constexpr float kYaw = -0.30f;  // (towards the panel; the menu itself does not turn with the head here)
+    r.setMusicView(0, {});
+    r.setControlBar(true);
+    // The Files page with made-up folders and files.
+    std::vector<VR::BrowserItem> items;
+    for (int i = 0; i < 9; ++i) {
+        VR::BrowserItem it;
+        it.isDir = i < 3;
+        it.name = it.isDir ? "Sample Folder " + std::to_string(i + 1) : "Sample Song Number " + std::to_string(i + 1) + ".flac";
+        it.path = "/made-up/" + it.name;
+        it.detail = it.isDir ? "12 items" : "FLAC";
+        items.push_back(it);
+    }
+    const auto files = [&](bool on) {
+        r.setBrowserItems(on, "Files", items, 4, "9 items");
+        r.setBrowserCrumbs({"Home", "Music"});
+        r.setBrowserHints({{"A", "Play"}, {"B", "Back"}, {"Y", "Options"}, {"Bumpers", "Tab"}});
+    };
+    VR::MiniPlayer mini;
+    VR::MusicPanel p;
+    const auto cover = coverPicture(1000, 1);
+    const auto music = [&](bool on, bool open) {
+        mini = {};
+        p = {};
+        if (on) {
+            mini.active = true;
+            mini.title = "A Song With an Unusually Long Name, Live at the Old Harbour Hall";
+            mini.artist = "Example Artist";
+            mini.cover = "small";
+            mini.panelOpen = p.open = open;
+            mini.elapsed = p.elapsed = 108.0;
+            mini.duration = p.duration = 252.0;
+            p.tab = 1;
+            p.volume = 0.7f;
+            p.visible = false;  // (as with the UI hidden by hand: beside the hub that does not matter)
+        }
+        r.setMiniPlayer(mini);
+        r.setMusicView(VR::kMusicPanelViewSlot, on ? musicView(1) : VR::MusicView{});
+        r.setMusicPanel(p);
+        if (!on) return;
+        r.updateMiniPlayerCover("small", coverPicture(256, 1).data(), 256, 256, 1);
+        r.updateMusicCover(VR::kMusicPanelViewSlot, "big", cover.data(), 1000, 1000, 1);
+        for (int i = 0; i < 4; ++i) r.updateMusicRowCover("cover" + std::to_string(i), coverPicture(160, 2 + i).data(), 160, 160);
+    };
+    const auto layerOf = [&](XrSwapchain h) -> const CompositionLayer* {
+        for (const CompositionLayer& cl : rig.layers) {
+            if (cl.swapchain == h && h != XR_NULL_HANDLE) return &cl;
+        }
+        return nullptr;
+    };
+    const auto panelLayer = [&] { return layerOf(MusicAppTest::panelChain(r)); };
+    const auto step = [&](int n = 1) {
+        for (int i = 0; i < n; ++i) {
+            rig.frame(kYaw, 0.0f);
+            std::this_thread::sleep_for(std::chrono::milliseconds(8));
+        }
+    };
+    const auto settle = [&] {  // until nothing moves (animations run on the clock)
+        for (int i = 0; i < 60; ++i) {
+            step();
+            if (i >= 25 && !MusicAppTest::hubClosing(r)) break;
+        }
+    };
+    const auto view = [&](const std::string& name) {
+        rig.readBack();
+        writeView(rig, dir + "/hub_panel_" + name + ".ppm", -0.17f, 0.0f, 42.0f, 1900, 1100);
+    };
+    if (inScene) {  // no layers: everything in the eye buffers
+        r.setPanelCurve(0.0f);
+        files(true);
+        music(true, false);
+        settle();
+        rig.readBack();
+        const double without = writeView(rig, "", -0.60f, 0.0f, 12.0f, 400, 400);
+        music(true, true);
+        settle();
+        rig.readBack();
+        const double with = writeView(rig, "", -0.60f, 0.0f, 12.0f, 400, 400);
+        view("in_scene");
+        check(rig.layers.empty() && with > without + 0.01, "without layers the panel is drawn beside the hub too");
+        return;
+    }
+
+    for (const float curve : {0.0f, 1.0f}) {
+        const std::string tag = curve > 0.0f ? " (wrap)" : " (flat)";
+        r.setPanelCurve(curve);
+        MusicAppTest::textScale(r, 1.05f);
+        files(false);
+        music(false, true);
+        settle();
+        // The surface, and the panel's place on it beside the hub and beside the dock.
+        files(true);
+        music(true, true);
+        settle();
+        const CompositionLayer* ui = layerOf(MusicAppTest::uiChain(r));
+        check(ui != nullptr && panelLayer() != nullptr && ui->cylinder == (curve > 0.0f), "the hub and the panel have their layers" + tag);
+        if (!ui || !panelLayer()) continue;
+        const MenuSurface surface{*ui, hs::hubOutline(true).cy};
+        const float m = dl::kMusicPanelMargin;
+        const auto isAt = [&](const dl::Rect& at) {  // its left edge and height are the place's, however far it is out
+            const CompositionLayer* cl = panelLayer();
+            if (!cl) return false;
+            const V3 a = layerCorner(*cl, -1, -1) - surface.at(at.left() - m, at.bottom() - m);
+            const V3 b = layerCorner(*cl, -1, 1) - surface.at(at.left() - m, at.top() + m);
+            return std::sqrt(a.x * a.x + a.y * a.y + a.z * a.z) < 0.003f && std::sqrt(b.x * b.x + b.y * b.y + b.z * b.z) < 0.003f;
+        };
+        const auto atHub = [&] { return isAt(hs::panelRect()); };
+        const auto atDock = [&] { return isAt(dl::musicPanelRect(false)); };
+        const auto allOut = [&] { return MusicAppTest::drawer(r) == 1.0f && MusicAppTest::alpha(r) == 1.0f; };
+        const auto draws = [&] { return chainOf(MusicAppTest::panelChain(r))->acquired; };
+        check(atHub() && allOut(), "the panel is right of the hub, also with the UI hidden by hand" + tag);
+        // Nothing changes: not redrawn. Every page of the hub: the same place, not redrawn either.
+        int before = draws();
+        step(10);
+        check(draws() == before, "the hub open and nothing new: the panel is not redrawn" + tag);
+        bool stays = true;
+        for (int page : {1, 2, 3, 0}) {
+            MusicAppTest::hubPage(r, page);
+            for (int i = 0; i < 4; ++i) step(), stays = stays && atHub() && allOut();
+        }
+        check(stays && draws() == before, "it stays as it is on every page of the hub" + tag);
+
+        // The laser: from the head to a point of the menu's surface.
+        const auto aim = [&](float x, float y) {
+            const V3 d = surface.at(x, y);
+            VR::ControllerVis c;
+            c.active = true;
+            const XrQuaternionf q = yawPitch(std::atan2(-d.x, -d.z), std::atan2(d.y, std::hypot(d.x, d.z)));
+            c.orientation[0] = q.x, c.orientation[1] = q.y, c.orientation[2] = q.z, c.orientation[3] = q.w;
+            r.setControllers(VR::ControllerVis{}, c);
+        };
+        const auto lift = [&] { r.setControllers(VR::ControllerVis{}, VR::ControllerVis{}); };
+        const auto onPanel = [&] { int slot = -1; const int id = r.musicHover(slot); return slot == VR::kMusicPanelViewSlot ? id : -1; };
+        const auto onHub = [&] { return r.laserOnPanelTarget() || r.pointerButton() >= 0 || r.browserScrollbarHovered(); };
+        struct Btn { int id; float x; };
+        const Btn btns[] = {{hs::kStop, hs::kBtnX[0]}, {dl::kStripPrevious, hs::kBtnX[1]}, {dl::kStripPlayPause, hs::kBtnX[2]},
+                            {dl::kStripNext, hs::kBtnX[3]}, {dl::kStripArrow, hs::kPanelBtnX}};
+        const auto strip = [&] {
+            bool ok = true;
+            for (const Btn& b : btns) {
+                for (const float dx : {-0.03f, 0.0f, 0.03f}) {
+                    aim(b.x + dx, hs::kCy + dx);
+                    ok = ok && r.pointerButton() == b.id && !r.musicPanelFocused();
+                }
+            }
+            aim(0.5f * (hs::kBtnX[0] + hs::kBtnX[1]), hs::kCy);
+            return ok && r.pointerButton() == -1;
+        };
+        check(strip(), "the laser finds each button of the strip, nothing between Stop and Previous" + tag);
+        const dl::Rect pr = hs::panelRect();
+        const auto sweep = [&](bool out) {  // the panel, the gap, the hub's right edge
+            bool ok = true;
+            for (float y = pr.bottom() + 0.01f; y < pr.top(); y += 0.02f) {
+                for (float x = pr.left() + 0.01f; x < pr.right(); x += 0.02f) {
+                    aim(x, y);
+                    ok = ok && r.musicPanelFocused() == out && !onHub();
+                }
+                aim(hs::kHubHalfW + 0.25f * dl::kMusicPanelGap, y);  // (the panel's half of the gap is the panel's)
+                ok = ok && !r.musicPanelFocused() && !onHub();
+                aim(hs::kHubHalfW - 0.005f, y);
+                ok = ok && !r.musicPanelFocused();
+            }
+            return ok;
+        };
+        check(sweep(true), "the laser on the panel is on nothing of the hub, on the hub on nothing of the panel" + tag);
+        const MusicPanelLayout& pl = r.musicPanelLayout();
+        bool tabs = false;
+        for (float x = -pl.hw; x < pl.hw; x += 0.01f) {
+            aim(pr.cx + x, pr.top() - 0.5f * dl::kVrMinTargetH - 0.01f);
+            tabs = tabs || onPanel() == kMusicHitPanelTabLyrics || onPanel() == kMusicHitPanelMaximize || onPanel() == kMusicHitPanelPin;
+        }
+        bool row = false;
+        for (float y = pr.bottom(); y < pr.top(); y += 0.01f) aim(pr.cx, y), row = row || (onPanel() >= 0 && onPanel() < VR::kMusicList);
+        check(tabs && row, "its header buttons and queue rows are found beside the hub" + tag);
+
+        // A dialog, then the keyboard, over the hub: the panel stays put, dark, and takes no laser.
+        for (const bool keyboard : {false, true}) {
+            const std::string what = keyboard ? "the keyboard" : "a dialog";
+            lift();
+            step(3);
+            before = draws();
+            const auto set = [&](bool on) {
+                if (keyboard) {
+                    r.setKeyboardModal(on, "Save as new playlist", "Evening");
+                } else {
+                    VR::ActionMenuData d;
+                    d.visible = on;
+                    d.page = menupage::Main;
+                    d.title = "Sample Song Number 5.flac";
+                    d.options = {"Play", "Play Next", "Add to Queue", "Delete"};
+                    d.selectedOption = 0;
+                    r.setActionMenu(on ? d : VR::ActionMenuData{});
+                }
+            };
+            bool put = true;
+            set(true);
+            for (int i = 0; i < 12; ++i) step(), put = put && atHub() && allOut();
+            bool taken = false;
+            for (float y = pr.bottom() + 0.01f; y < pr.top(); y += 0.05f) aim(pr.cx, y), taken = taken || r.musicPanelFocused();
+            lift();
+            const int opened = draws() - before;
+            if (curve == 0.0f) view(keyboard ? "keyboard" : "dialog");
+            set(false);
+            for (int i = 0; i < 12; ++i) step(), put = put && atHub() && allOut();
+            check(put && !taken, what + " opens and closes: the panel stays in place and is not clickable" + tag);
+            check(opened == 1 && draws() - before == 2, what + ": the panel is drawn once darker and once back" + tag);
+        }
+
+        // The strip's button: the same drawer, the hub stays.
+        music(true, false);
+        int onWay = 0;
+        bool place = true;
+        for (int i = 0; i < 60 && MusicAppTest::drawer(r) > 0.0f; ++i) {
+            step();
+            onWay += MusicAppTest::drawer(r) > 0.0f && MusicAppTest::drawer(r) < 1.0f;
+            place = place && (atHub() || MusicAppTest::drawer(r) < 0.01f);
+        }
+        check(onWay > 0 && place && MusicAppTest::drawer(r) == 0.0f && !panelLayer(), "the panel slides in beside the hub" + tag);
+        check(sweep(false) && strip(), "pushed in it takes no laser, the strip's buttons still do" + tag);
+        lift();
+        music(true, true);
+        onWay = 0;
+        for (int i = 0; i < 60 && MusicAppTest::drawer(r) < 1.0f; ++i) step(), onWay += MusicAppTest::drawer(r) < 1.0f, place = place && atHub();
+        check(onWay > 0 && place && allOut(), "and out again" + tag);
+
+        // Music that ends, and music that starts while the hub is open.
+        music(false, true);
+        step();
+        const bool gone = !panelLayer();
+        step(3);
+        music(true, true);
+        onWay = 0;
+        place = true;
+        for (int i = 0; i < 60 && MusicAppTest::drawer(r) < 1.0f; ++i) {
+            step();
+            onWay += MusicAppTest::drawer(r) < 1.0f;
+            place = place && (atHub() || MusicAppTest::drawer(r) < 0.01f);
+        }
+        check(gone && onWay > 0 && place && allOut(), "without music it is gone; music that starts in the hub slides it out" + tag);
+
+        // The hub closes and opens: every frame with the panel has it at the one place or the other.
+        r.setMusicPanel([&] { p.visible = true; return p; }());
+        int ghosts = 0, dockFrames = 0;
+        bool fades = true, right = true, solid = true, hubLaser = false;
+        for (int n = 0; n < 4 && (ghosts == 0 || dockFrames == 0); ++n) {
+            files(true);
+            settle();
+            files(false);
+            float last = 2.0f;
+            for (int i = 0; i < 80; ++i) {
+                step();
+                if (MusicAppTest::hubClosing(r) || r.musicPanelBesideHub()) {
+                    ++ghosts;
+                    right = right && (atHub() || (!panelLayer() && MusicAppTest::alpha(r) < 0.05f));
+                    fades = fades && MusicAppTest::alpha(r) <= last && MusicAppTest::drawer(r) == 1.0f;
+                    last = MusicAppTest::alpha(r);
+                    aim(pr.cx, pr.cy);
+                    hubLaser = hubLaser || (r.musicPanelFocused() && r.musicPanelBesideHub());
+                    lift();
+                } else if (panelLayer()) {
+                    right = right && atDock();
+                    dockFrames += MusicAppTest::drawer(r) < 1.0f;
+                    solid = solid && MusicAppTest::alpha(r) == 1.0f;
+                    if (MusicAppTest::drawer(r) == 1.0f) break;
+                }
+            }
+        }
+        check(ghosts > 0 && fades && !hubLaser, "the hub closing: the panel fades with it, in place, without the laser" + tag);
+        check(right && dockFrames > 0 && solid && atDock() && allOut(), "then it slides out beside the dock; no frame elsewhere" + tag);
+        files(true);
+        aim(0.1f, 0.0f);
+        const bool firstLaser = r.musicPanelFocused();
+        lift();
+        step();
+        check(atHub() && allOut() && !firstLaser, "the hub opening: beside it, all out, from the first frame" + tag);
+        files(false);
+        step();
+        files(true);
+        step();
+        check(atHub() && allOut(), "opened again while it closes: still beside it" + tag);
+        // The hub closes together with a dialog over it (a file was opened from one): no flash of light.
+        VR::ActionMenuData d;
+        d.visible = true;
+        d.title = "Sample";
+        d.options = {"Play"};
+        int dark = 0;
+        bool lit = false;
+        for (int n = 0; n < 4 && dark == 0; ++n) {
+            files(true);
+            r.setActionMenu(d);
+            settle();
+            files(false);
+            r.setActionMenu({});
+            for (int i = 0; i < 40; ++i) {
+                step();
+                if (!r.musicPanelBesideHub()) break;
+                ++dark;
+                lit = lit || !MusicAppTest::panelDark(r);
+            }
+        }
+        step(30);
+        check(dark > 0 && !lit && !MusicAppTest::panelDark(r) && atDock(), "closed together with a dialog it stays dark until it is gone" + tag);
+
+        // Pictures to look at.
+        files(true);
+        for (const float ts : {1.05f, 1.75f}) {
+            const std::string n = (ts > 1.5f ? "175" : "105") + std::string(curve > 0.0f ? "_wrap" : "");
+            MusicAppTest::textScale(r, ts);
+            music(true, true);
+            settle();
+            view("open_" + n);
+            music(true, false);
+            settle();
+            MusicAppTest::hover(r, VR::kMusicStripArrow);
+            step();
+            view("closed_" + n);
+            MusicAppTest::hover(r, -1);
+        }
+        MusicAppTest::textScale(r, 1.05f);
+        MusicAppTest::setDrawer(r, 0.5f);
+        MusicAppTest::hover(r, hs::kStop);
+        step();
+        view(std::string("half_105") + (curve > 0.0f ? "_wrap" : ""));
+        MusicAppTest::hover(r, -1);
+        files(false);
+        music(false, false);
+        step(30);
+    }
+}
+
 // The music controls' headers: the side panel's tabs, the maximized player's, the hub's strip.
 void headerPictures(Rig& rig, const std::string& dir) {
     VulkanRenderer& r = rig.r;
@@ -2102,7 +2468,7 @@ void headerPictures(Rig& rig, const std::string& dir) {
     };
     const char* const kLong = "A Song With an Unusually Long Name, Live at the Old Harbour Hall";
     const H hubs[] = {{"120", 1.2f, 1, -1, false, "Sample Title Number Five"},
-                      {"120_hover", 1.2f, 1, VulkanRenderer::kMiniPlayerRestore, false, kLong},
+                      {"120_hover", 1.2f, 1, VulkanRenderer::kMusicStripArrow, false, kLong},
                       {"120_paused", 1.2f, 1, -1, true, kLong},
                       {"085", 0.85f, 1, -1, false, kLong},
                       {"175", 1.75f, 1, -1, false, kLong},
@@ -2435,7 +2801,7 @@ void lookAroundPictures(Rig& rig, const std::string& dir) {
 }
 
 int main(int argc, char** argv) {
-    std::string outDir, dockDir, pictureDir, statsDir, libraryDir, barDir, headerDir, lookDir;
+    std::string outDir, dockDir, pictureDir, statsDir, libraryDir, barDir, headerDir, lookDir, hubDir;
     Still given;
     bool checks = false, inScene = false;
     for (int i = 1; i < argc; ++i) {
@@ -2445,6 +2811,7 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--library") == 0 && i + 1 < argc) libraryDir = argv[++i];
         else if (std::strcmp(argv[i], "--bar") == 0 && i + 1 < argc) barDir = argv[++i];
         else if (std::strcmp(argv[i], "--headers") == 0 && i + 1 < argc) headerDir = argv[++i];
+        else if (std::strcmp(argv[i], "--hub") == 0 && i + 1 < argc) hubDir = argv[++i];
         else if (std::strcmp(argv[i], "--lookaround") == 0 && i + 1 < argc) lookDir = argv[++i];
         else if (std::strcmp(argv[i], "--pictures") == 0 && i + 1 < argc) {
             pictureDir = argv[++i];
@@ -2501,6 +2868,13 @@ int main(int argc, char** argv) {
     }
     if (!libraryDir.empty()) {
         libraryPictures(rig, libraryDir);
+        std::printf("%d checks, %d failed\n", g_checks, g_failures);
+        std::fflush(stdout);
+        rig.r.waitIdle();
+        std::_Exit(g_failures ? 1 : 0);
+    }
+    if (!hubDir.empty()) {
+        hubPanel(rig, hubDir, inScene);
         std::printf("%d checks, %d failed\n", g_checks, g_failures);
         std::fflush(stdout);
         rig.r.waitIdle();

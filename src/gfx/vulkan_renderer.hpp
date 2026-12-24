@@ -486,7 +486,9 @@ public:
     // The side panel's state (the App owns it; the text and the queue come with setMusicView above).
     struct MusicPanel {
         bool open = false;     // popped out (the strip's panel button is lit)
-        bool visible = false;  // the App lets it show now (background music, no hub / dialog / move)
+        // The App lets it show beside the dock now (no UI hidden by hand, dialog, move). Beside the hub it
+        // shows whenever music plays.
+        bool visible = false;
         bool pinned = false;   // stays while the dock fades
         int tab = 0;           // MusicPanelTab
         bool paused = false;
@@ -499,13 +501,15 @@ public:
         std::string cover;     // the track's path (the cover thumbnail's key)
         std::string status;    // a network pause's message (replaces the times)
         // A refusal / result for a click on the panel (e.g. why Maximize did nothing) as a pill under the
-        // header: the hub's toast is not on screen while the panel is (the hub is closed then).
+        // header (the hub's toast is not on screen beside the dock).
         std::string notice;
         bool noticeWarn = false;
     };
     void setMusicPanel(const MusicPanel& p);
     // True while the panel is on screen (its layer or the eye-pass fallback draws it).
     bool musicPanelShown() const { return musicPanelDrawn_; }
+    // It stands beside the hub (else beside the dock), as last drawn.
+    bool musicPanelBesideHub() const { return musicPanelAtHub_; }
     // The laser is on the panel (it takes the ray); x across it in panel-local metres for a bar drag.
     bool musicPanelFocused() const { return musicHoverSlot_ == kMusicPanelViewSlot; }
     float musicPanelPointerX() const { return musicPanelPointerX_; }
@@ -590,8 +594,8 @@ public:
     // What the laser is on there (musiclib::Hit; -1 = nothing). Its header row and path are reported by
     // browserPageBtnHovered() / browserCrumbHovered(), its scrollbar by browserScrollbarHovered().
     int musicLibraryHovered() const { return musicLibHovered_; }
-    // An album cover (square RGBA) for a cover slot (the Music tab's and the side panel's Library, which are
-    // never on view together), and whether it is there already.
+    // An album cover (square RGBA) for a cover slot (musiclib::Element::coverSlot: the Music tab's, then the side
+    // panel's Library's, which can be on view together), and whether it is there already.
     void updateLibraryCover(int slot, const std::string& key, const uint8_t* rgba, int size);
     bool libraryCoverShown(int slot, const std::string& key) const;
     // Web browser screens: a slot marked as web shows its pvr-browser page
@@ -654,7 +658,7 @@ public:
         std::string seekFwdTip;
     };
     void setMusicDock(const MusicDock& d);
-    // Background music: the hub's mini-player and the dock's Now Playing strip (its bottom row,
+    // Background music: the hub's and the dock's Now Playing strip (their bottom rows, gfx/hub_strip.hpp and
     // gfx/dock_layout.hpp).
     struct MiniPlayer {
         bool active = false;
@@ -672,9 +676,9 @@ public:
     static constexpr int kMiniPlayerPrevious = 100;
     static constexpr int kMiniPlayerPlayPause = 101;
     static constexpr int kMiniPlayerNext = 102;
-    static constexpr int kMiniPlayerRestore = 103;
-    static constexpr int kMiniPlayerClose = 104;
-    // The dock strip's panel button (and its cover / title zone): pops the side panel out / in. 100..102 are the strip's |< || >| as well.
+    static constexpr int kMiniPlayerClose = 104;  // Stop (the hub's strip only)
+    // The strips' panel button (the dock's cover / title zone too): pops the side panel out / in. 100..102 are
+    // both strips' |< || >|.
     static constexpr int kMusicStripArrow = 105;
     // The strip's seek bar (gfx/dock_layout.hpp kStripSeek): a click seeks there, a drag on release.
     static constexpr int kMusicStripSeek = 106;
@@ -1949,7 +1953,7 @@ private:
     // the screen layers (see renderLayersBefore).
     CompositionLayer uiLayer_{};
     bool uiLayerPending_ = false;
-    // The music side panel's own layer (stage S2): right of the dock, recorded in renderLayersBefore
+    // The music side panel's own layer (stage S2): right of the dock or the hub, recorded in renderLayersBefore
     // and submitted right after uiLayer_. Redrawn only when its content changes (musicPanelKey_);
     // otherwise the last released image is shown again. Without it (no layers, or its swapchain
     // failed) the eye passes draw the panel.
@@ -1965,9 +1969,12 @@ private:
     MusicPanel musicPanel_;
     musiclib::Frame musicPanelLib_;
     MusicPanelLayout musicPanelLayout_ = computeMusicPanelLayout(1.9f, 1.2f);
-    float musicPanelAnim_ = 0.0f;     // 0 = pushed in, 1 = popped out (the drawer slides from the dock)
+    float musicPanelAnim_ = 0.0f;     // 0 = pushed in, 1 = popped out (the drawer slides from the dock / the hub)
     float musicPanelEase_ = 0.0f;     // ... eased: how far the drawer is out (the strip button's icon follows it)
-    bool musicPanelSlideIn_ = true;   // the next time it may show it slides out (after the hub / a dialog / no music)
+    bool musicPanelSlideIn_ = true;   // the next time it may show beside the dock it slides out (after the hub / a dialog / no music)
+    bool musicPanelAtHub_ = false;    // it stands beside the hub (also while that closes), else beside the dock
+    bool musicPanelBehind_ = false;   // a dialog / the keyboard is up over the hub: drawn behind a scrim, no laser
+    bool musicPanelMusic_ = false;    // there was music in the last frame
     float musicPanelAlpha_ = 0.0f;    // fades with the dock (pinned: stays)
     bool musicPanelDrawn_ = false;    // on screen this frame (hit tests)
     bool musicPanelOnEye_ = false;    // the eye passes draw it this frame (no layer)
@@ -2291,7 +2298,12 @@ private:
     static constexpr int kMiniPlayerThumbSlot = kSubPicThumbSlot + kMaxVideoSlots;
     static constexpr int kMusicPanelCoverSlot = kMiniPlayerThumbSlot + 1;  // the side panel's big cover
     static constexpr int kMusicScreenCoverSlot = kMusicPanelCoverSlot + 1;  // + screen: a music screen's cover
-    CardThumbnail cardThumbs_[kMusicScreenCoverSlot + kMaxVideoSlots];
+    static constexpr int kPanelLibraryThumbSlot = kMusicScreenCoverSlot + kMaxVideoSlots;  // + the side panel's Library's covers
+    CardThumbnail cardThumbs_[kPanelLibraryThumbSlot + kCardThumbSlots];
+    static constexpr int libraryThumbSlot(int coverSlot) {
+        if (coverSlot < 0 || coverSlot >= 2 * kCardThumbSlots) return -1;
+        return coverSlot < kCardThumbSlots ? coverSlot : kPanelLibraryThumbSlot + coverSlot - kCardThumbSlots;
+    }
     int musicCoverThumbSlot(int viewSlot) const {
         if (viewSlot == kMusicPanelViewSlot) return kMusicPanelCoverSlot;
         return viewSlot >= 0 && viewSlot < kMaxVideoSlots ? kMusicScreenCoverSlot + viewSlot : -1;
@@ -2439,6 +2451,7 @@ private:
     bool closingHub_ = false;   // hub / dialog (else the dock)
     PanelFlags currentPanelFlags() const;
     void applyPanelFlags(const PanelFlags& f);
+    bool hubGhostStarts(const PanelFlags& now) const;  // the hub / dialog went away: its closing animation starts
     std::chrono::steady_clock::time_point animLastT_{};
     VkPipeline thumbPipeline_ = VK_NULL_HANDLE;
     VkDescriptorPool thumbPool_ = VK_NULL_HANDLE;

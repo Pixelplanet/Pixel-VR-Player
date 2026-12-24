@@ -280,6 +280,7 @@ private:
     uint64_t laserFocusPageKey_ = 0;  // which page / dialog / folder was up last frame (a new one holds the focus)
     std::string laserFocusLocation_;
     void updateLaserFocus(const XrInputState& in);
+    StickOwner hubStick_;  // the hub's or the music panel's beside it
 
     // Button navigation feedback (app/hub_nav.cpp), the same on every menu screen without each
     // screen doing anything: a light tick when a D-pad / stick step moved the focus, a short double
@@ -594,7 +595,7 @@ private:
 
     // Controller actions (buttons are assigned in SteamVR, see XrContext).
     void closeHub();                // hub, its menus, dialogs and the keyboard
-    void musicPanelFromHub();
+    bool hubIsOpen() const;         // any of its pages
     void cycleHubTab(int dir);      // Previous / Next: the rail's main tabs, wrapping
     void selectNextScreen(int dir); // Next / Previous Screen (multi-screen)
     void musicPrevious(int slot);   // previous track / restart track (< 3 s vs > 3 s)

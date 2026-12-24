@@ -3863,6 +3863,7 @@ void App::updateMusicPanel() {
     }
     updateMusicView(kBackgroundMusicSlot);
     p.open = musicPanelOpen_;
+    // Beside the hub it always shows (the renderer's business). Else:
     // Shown with the dock (the renderer fades it with the dock, or keeps it when pinned); never while
     // the UI is hidden by hand, a screen is moved / arranged, or a dialog / the keyboard is up.
     p.visible = !hudDismissed_ && !look_.active() && movingScreen_ < 0 && !screensUnlocked_ && !textEntry_.active &&
@@ -3928,12 +3929,19 @@ bool App::handleMusicPanelClick(int hitId, const XrInputState& in) {
             // With every screen in use the music stays in the panel, playing; no screen is touched.
             // (Owner 2026-12-21: the refusal went to the hub's toast, which is not drawn while the hub is
             // closed, so with 3 screens open nothing showed. maximizeBackgroundMusic shows it on the panel.)
-            if (maximizeBackgroundMusic()) musicPanelOpen_ = false;
+            if (maximizeBackgroundMusic()) {
+                musicPanelOpen_ = false;
+                if (hubIsOpen()) {  // (from beside the hub: the screen is behind it)
+                    closeHub();
+                    hudDismissed_ = false;
+                    lastControllerActivity_ = std::chrono::steady_clock::now();
+                }
+            }
             break;
         case kMusicHitPanelClose:
             stopBackgroundMusic();
 #ifdef PIXELVR_HAVE_FREETYPE
-            if (openScreenCount() == 0) browser_.open();  // (as the dock's Stop does)
+            if (!hubIsOpen() && openScreenCount() == 0) browser_.open();  // (as the dock's Stop does)
 #endif
             break;
         case kMusicHitPanelRepeat:
@@ -5945,14 +5953,11 @@ void App::dismissHud(const XrInputState& in, std::chrono::steady_clock::time_poi
     PIXELVR_LOG_INFO("Player HUD dismissed");
 }
 
-// The hub's Music button: the hub steps aside, whatever page it is on, and the side panel pops out next to
-// the dock (B); its Maximize puts the music on a screen.
-void App::musicPanelFromHub() {
-    closeHub();
-    musicPanelOpen_ = true;
-    hudDismissed_ = false;
-    lastControllerActivity_ = std::chrono::steady_clock::now();
-    updateMusicPanel();
+bool App::hubIsOpen() const {
+#ifdef PIXELVR_HAVE_FREETYPE
+    if (browser_.isOpen()) return true;
+#endif
+    return settings_.isOpen() || downloadsWindow_;
 }
 
 void App::closeHub() {
@@ -9315,7 +9320,7 @@ bool pathIsUnder(const std::string& p, const std::string& dir) {
 }  // namespace
 
 void App::showNotice(const std::string& text, bool warn, bool priv, double seconds) {
-    if (libraryInPanel_ && !priv) {  // (the hub, which shows notices, is closed: the panel says it)
+    if (libraryInPanel_ && !priv) {  // (what was clicked is on the panel: it says it, not the hub)
         musicPanelNotice_ = text;
         musicPanelNoticeWarn_ = warn;
         musicPanelNoticeUntil_ = std::chrono::steady_clock::now() + std::chrono::seconds(warn ? 5 : 3);
@@ -10730,10 +10735,7 @@ int App::run() {
                     textEntry_.cursor = utf16ToByteOffset(fieldValue, fieldCursor);
                 }
             }
-            bool hubShown = settings_.isOpen() || downloadsWindow_;
-#ifdef PIXELVR_HAVE_FREETYPE
-            hubShown = hubShown || browser_.isOpen();
-#endif
+            const bool hubShown = hubIsOpen();
             // In menus the D-pad steps like the stick: a full stick push while
             // held, so navStep / navStepX give it the same first step and repeat.
             if ((hubShown || actionMenu_.visible) && !textEntry_.active &&
@@ -10831,9 +10833,21 @@ int App::run() {
 #ifdef PIXELVR_HAVE_MEDIA
             // Music view on a screen: queue rows are clickable, and the stick scrolls
             // the queue while pointing at it (transport controls live on the dock).
-            if (!hubShown && !actionMenu_.visible && !textEntry_.active && !screensUnlocked_ && movingScreen_ < 0) {
+            // With the hub open only the side panel beside it.
+            const bool dialogUp = actionMenu_.visible || textEntry_.active;
+            // (The place the laser hit it at: not on the frame the hub opens or closes.)
+            const bool laserOnMusicPanel = renderer_.musicPanelFocused() && renderer_.musicPanelBesideHub() == hubShown;
+            const bool panelHasStick =
+                hubStick_.update(in.thumbstickX, in.thumbstickY, hubShown && !dialogUp && laserOnMusicPanel,
+                                 in.dpadUpHeld || in.dpadDownHeld || in.dpadLeftHeld || in.dpadRightHeld);
+            if (dialogUp) {  // a dialog over the panel ends what was being dragged there (nothing lands)
+                musicPanelSeeking_ = musicPanelSeekLyrics_ = musicPanelVolumeDrag_ = false;
+                if (musicDragSlot_ == VulkanRenderer::kMusicPanelViewSlot) endMusicDrag();
+            }
+            if (!dialogUp && (hubShown || (!screensUnlocked_ && movingScreen_ < 0))) {
                 int ms = -1;
                 const int mh = renderer_.musicHover(ms);
+                if (hubShown && ms != VulkanRenderer::kMusicPanelViewSlot) ms = -1;
                 // The side panel's bars follow the laser while the trigger is held (a seek lands on release).
                 if (musicPanelSeeking_ || musicPanelVolumeDrag_) {
                     ScreenState& bgd = screens_[kBackgroundMusicSlot];
@@ -10931,7 +10945,17 @@ int App::run() {
                 }
                 // The music side panel (stage S2): the background music's queue / lyrics, its own controls.
                 const bool panelHere = ms == VulkanRenderer::kMusicPanelViewSlot && backgroundRestoreSlot_ >= 0 &&
-                                       !screens_[kBackgroundMusicSlot].queue.empty() && renderer_.musicPanelShown();
+                                       !screens_[kBackgroundMusicSlot].queue.empty() && renderer_.musicPanelShown() &&
+                                       laserOnMusicPanel;
+                if (hubShown && panelHere) {
+                    // A is OK in the hub: on the panel it clicks what the laser is on, unless the buttons own
+                    // the focus (then it is the hub's focused item's). A trigger pull here is the laser's too.
+                    if (in.togglePlay && !in.select && laserFocus_.laserOwns()) in.select = true;
+                    if (in.select) {
+                        in.togglePlay = false;
+                        laserFocus_.take();
+                    }
+                }
                 if (panelHere && in.select && handleMusicPanelClick(mh, in)) {
                     in.select = false;
                     in.togglePlay = false;
@@ -11037,9 +11061,10 @@ int App::run() {
                     const bool overLibrary = panelHere && !panelMusicStopped &&
                                              musicPanelTab_ == static_cast<int>(MusicPanelTab::Library) &&
                                              (mh == kMusicHitPanelBody || decodeMusicLibraryHit(mh, hoverLib));
-                    const bool hoveringQueue = overLibrary || mh == VR::kMusicList || (mh >= 0 && mh < VR::kMusicList) ||
-                                               mh == VR::kMusicPlayedBar || decodeMusicQueueGripHit(mh, hoverRow) ||
-                                               decodeMusicQueueEditHit(mh, hoverRow, hoverAction);
+                    const bool hoveringQueue = (!hubShown || panelHasStick) &&
+                                               (overLibrary || mh == VR::kMusicList || (mh >= 0 && mh < VR::kMusicList) ||
+                                                mh == VR::kMusicPlayedBar || decodeMusicQueueGripHit(mh, hoverRow) ||
+                                                decodeMusicQueueEditHit(mh, hoverRow, hoverAction));
                     if (in.previousHeld || in.nextHeld || panShiftLatched_) {
                         musicScrollAccum_ = 0.0f;
                     }
@@ -11085,6 +11110,11 @@ int App::run() {
                     } else {
                         musicPanelScrollHeld_ = 0.0f;
                     }
+                }
+                // The panel's stick, and any stick while something is dragged on it, never reaches the hub.
+                if (hubShown && (panelHasStick || musicPanelSeeking_ || musicPanelVolumeDrag_ ||
+                                 musicDragSlot_ == VulkanRenderer::kMusicPanelViewSlot)) {
+                    in.thumbstickX = in.thumbstickY = 0.0f;
                 }
             }
 #endif
@@ -12628,9 +12658,11 @@ int App::run() {
                     (actionMenu_.page == menupage::SettingPicker ? !settings_.isOpen() :
                      actionMenu_.page == menupage::DownloadJob ? !dlWin :
                      actionMenu_.page == menupage::Library ? !musicTabShown() :
+                     // (Asked after a save from the music panel, which stands beside every page.)
+                     actionMenu_.page == menupage::PlaylistSaveFailed ? false :
                     ((!browser_.isOpen() && actionMenu_.page != menupage::Format && actionMenu_.page != menupage::Arrange && actionMenu_.page != menupage::Chromium &&
                       actionMenu_.page != menupage::Tracks && actionMenu_.page != menupage::FolderPlay &&
-                      actionMenu_.page != menupage::PlaylistPicker && actionMenu_.page != menupage::PlaylistSaveFailed &&
+                      actionMenu_.page != menupage::PlaylistPicker &&
                       actionMenu_.page != menupage::VrQuestion) ||
                      downloadsWindow_ || settings_.isOpen()))) {
                     // (The VR question also comes from a playlist step while a video plays: no browser.)
@@ -13841,11 +13873,10 @@ int App::run() {
                         xr_.triggerHaptic(renderer_.pointerHand() == 0 ? 0 : 1, 0.015f, 0.0f, 0.4f);
                     }
                 } else if (miniButton == VulkanRenderer::kMusicStripArrow) {
-                    // The dock strip's panel button / cover / title: pops the music side panel out or back in.
+                    // The strip's panel button (the dock's cover / title too): pops the music side panel out or
+                    // back in, beside the dock or the hub (which stays).
                     applyMusicUiEvent(MusicUiEvent::ArrowTab);
                     updateMusicPanel();
-                } else if (miniButton == VulkanRenderer::kMiniPlayerRestore) {
-                    musicPanelFromHub();
                 } else if (miniButton == VulkanRenderer::kMiniPlayerClose) {
                     stopBackgroundMusic();
                 } else if (miniButton == VulkanRenderer::kMiniPlayerPlayPause) {

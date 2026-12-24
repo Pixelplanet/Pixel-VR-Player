@@ -14,6 +14,7 @@
 #include "app/music_queue.hpp"
 #include "app/music_row_covers.hpp"
 #include "gfx/dock_layout.hpp"
+#include "gfx/hub_strip.hpp"
 #include "app/playlist_store.hpp"
 #include "media/cover_art.hpp"
 #include "media/folder_cover.hpp"
@@ -25,6 +26,7 @@
 #include "net/remote_fs.hpp"
 #include "ui/browser.hpp"
 #include "ui/button_labels.hpp"
+#include "ui/laser_focus.hpp"
 #include "ui/settings_menu.hpp"
 #include "util/media_files.hpp"
 
@@ -866,7 +868,6 @@ static void testMusicUiTransitions() {
             for (int i = 0; i < 4; ++i) {
                 const MusicUiTransition t = planMusicUiTransition(states[i], r.event, pin != 0);
                 bool visible = t.state == S::Panel;
-                if (r.event == E::HubOpened) visible = false;
                 if (r.event == E::DockFaded) visible = visible && pin != 0;
                 // (After the hub a panel that is out slides out again.)
                 const bool animate = (r.event == E::HubClosed && t.state == S::Panel) ||
@@ -2156,14 +2157,32 @@ struct MusicAppTest {
             const bool streams = made && app.openMusicRouted(hls) && read();
             check(streams && movedOn(m) && settle(0) && !app.isMusicScreen(0) && app.screens_[0].path == hls && movedOn(m),
                   "an HLS .m3u8 takes the music's screen like any video: the music plays on in the side panel");
-            // The hub's Music button, from the Settings page.
+            // The hub strip's panel button, on the Settings page: one state for both places, the hub stays.
             app.musicPanelOpen_ = false;
             app.settings_.open();
-            const bool inSettings = app.settings_.isOpen();  // (the panel never shows beside an open hub)
-            app.musicPanelFromHub();
-            check(inSettings && !app.settings_.isOpen() && app.musicPanelOpen_ && app.renderer_.musicPanel_.open &&
-                      app.renderer_.musicPanel_.visible,
-                  "the hub's Music button closes Settings too and shows the side panel");
+            app.applyMusicUiEvent(MusicUiEvent::ArrowTab);
+            app.updateMusicPanel();
+            check(app.settings_.isOpen() && app.hubIsOpen() && app.musicPanelOpen_ && app.renderer_.musicPanel_.open,
+                  "the hub's panel button slides the side panel out and the hub stays");
+            XrInputState in;
+            app.handleMusicPanelClick(kMusicHitPanelTabQueue, in);
+            check(app.hubIsOpen() && app.musicPanelTab_ == static_cast<int>(MusicPanelTab::Queue),
+                  "the panel's tabs work beside the hub");
+            // Maximize from beside the hub: onto a screen, the hub closes.
+            app.closeMedia(0);
+            app.handleMusicPanelClick(kMusicHitPanelMaximize, in);
+            check(!app.hubIsOpen() && app.backgroundRestoreSlot_ < 0 && !app.musicPanelOpen_ && !app.hudDismissed_ &&
+                      app.isMusicScreen(app.selectedScreen_),
+                  "Maximize beside the hub puts the music on a screen and closes the hub");
+            closeAll();
+            musicOn(0);
+            app.minimizeMusic();
+            app.settings_.open();
+            const bool beside = app.backgroundRestoreSlot_ >= 0 && app.hubIsOpen();
+            app.handleMusicPanelClick(kMusicHitPanelClose, in);
+            check(beside && app.backgroundRestoreSlot_ < 0 && app.settings_.isOpen() && !app.browser_.isOpen(),
+                  "the panel's Close beside the hub ends the music and leaves the hub's page");
+            app.closeHub();
             closeAll();
         }
         app.settings_.benchSetMultiScreen(true);
@@ -2427,7 +2446,7 @@ struct MusicAppTest {
         check(app.musicOnlyDockTrack(-1) && panel.queue.current() == at, "a bumper tap is the music's (Previous on a single track)");
     }
 
-    // The drawer after the hub closes: it slides out at full strength, as for its button; a faded dock brings it
+    // The drawer beside the hub (there at once) and after it closes: it slides out at full strength, as for its button; a faded dock brings it
     // back by fading.
     static void drawerAfterHub(App& app) {
         VulkanRenderer& r = app.renderer_;
@@ -2441,9 +2460,11 @@ struct MusicAppTest {
         r.musicPanel_.pinned = false;
         r.controlBarVisible_ = true;
         const bool browser = r.browserVisible_;
+        r.browserVisible_ = false;
+        step();  // (the music plays before the hub opens)
         r.browserVisible_ = true;
         step();
-        const bool gone = r.musicPanelAlpha_ == 0.0f && r.musicPanelEase_ == 0.0f && !r.musicPanelDrawn_;
+        const bool beside = r.musicPanelAlpha_ == 1.0f && r.musicPanelEase_ == 1.0f && r.musicPanelAtHub_;
         r.browserVisible_ = false;
         step();
         const bool starts = r.musicPanelAlpha_ == 1.0f && r.musicPanelEase_ > 0.0f && r.musicPanelEase_ < 0.1f;
@@ -2454,7 +2475,8 @@ struct MusicAppTest {
             rises = rises && r.musicPanelEase_ >= last && r.musicPanelAlpha_ == 1.0f;
             last = r.musicPanelEase_;
         }
-        check(gone && starts && rises && last == 1.0f, "after the hub the panel slides out of the dock (no fade)");
+        check(beside && starts && !r.musicPanelAtHub_ && rises && last == 1.0f,
+              "beside the hub at once; after it the panel slides out of the dock (no fade)");
         r.controlBarVisible_ = false;
         for (int i = 0; i < 12; ++i) step();
         const bool faded = r.musicPanelAlpha_ == 0.0f && r.musicPanelEase_ == 1.0f;
@@ -4238,6 +4260,80 @@ static void testMusicPanelLayout(bool library) {
               std::string("panel rect: right of the dock, its bottom on the dock outline's") +
                   (row ? " (screen row on)" : " (no screen row)"));
     }
+    // Beside the hub: the same size and gap, clear of the hub, its bottom on the strip's.
+    {
+        namespace hs = hub_strip;
+        const dl::Rect r = hs::panelRect(), hub = hs::hubOutline(true);
+        check(r.left() > hub.right() && std::fabs(r.left() - hub.right() - (dl::musicPanelRect(false).left() - dl::kDockHalfW)) < 1e-5f &&
+                  std::fabs(r.bottom() - hub.bottom()) < 1e-5f && std::fabs(r.hw - kMusicPanelHalfW) < 1e-5f &&
+                  std::fabs(r.hh - kMusicPanelHalfH) < 1e-5f && r.top() <= hub.top(),
+              "panel rect: right of the hub, the dock's gap, its bottom on the strip's, no taller than the hub");
+    }
+}
+
+// The hub's Now Playing strip: [Stop]   [Previous] [Play] [Next] ... [panel button], hit where they are drawn.
+static void testHubStrip() {
+    std::printf("== The hub's Now Playing strip\n");
+    namespace hs = hub_strip;
+    namespace dl = dock;
+    struct Span {
+        int id;
+        float l = 9.0f, r = -9.0f, b = 9.0f, t = -9.0f;
+    };
+    std::vector<Span> spans;
+    bool onStrip = true;
+    for (float x = -hs::kHubHalfW + 0.0005f; x < hs::kHubHalfW; x += 0.0005f) {
+        for (float y = hs::kBottom + 0.0005f; y < -hs::kHubHalfH; y += 0.0005f) {
+            const dl::StripHit h = hs::hitTest(x, y);
+            onStrip = onStrip && h.onStrip;
+            if (h.id < 0) continue;
+            auto it = std::find_if(spans.begin(), spans.end(), [&](const Span& s) { return s.id == h.id; });
+            if (it == spans.end()) it = spans.insert(spans.end(), Span{h.id});
+            it->l = std::min(it->l, x), it->r = std::max(it->r, x), it->b = std::min(it->b, y), it->t = std::max(it->t, y);
+        }
+    }
+    const int order[] = {hs::kStop, dl::kStripPrevious, dl::kStripPlayPause, dl::kStripNext, dl::kStripArrow};
+    bool same = spans.size() == 5, apart = true, big = true;
+    for (std::size_t i = 0; same && i < 5; ++i) {
+        same = spans[i].id == order[i];
+        apart = apart && (i == 0 || spans[i].l > spans[i - 1].r);
+        big = big && spans[i].r - spans[i].l >= dl::kVrMinTargetH - 0.002f && spans[i].t - spans[i].b >= dl::kVrMinTargetH - 0.002f;
+    }
+    check(same && apart, "from the left: Stop, Previous, Play, Next, the panel button; none over another");
+    check(big && onStrip, "each at least the smallest VR target; the bare strip catches the laser");
+    check(same && spans[1].l - spans[0].r >= hs::kStopGap - 0.002f && spans[1].l - spans[0].r > 3.0f * (spans[2].l - spans[1].r),
+          "Stop stands apart from Previous");
+    check(same && spans[4].r > hs::kHubHalfW - 0.002f, "the panel button's target reaches the hub's right edge");
+    check(!hs::hitTest(0.0f, -hs::kHubHalfH + 0.002f).onStrip && !hs::hitTest(0.0f, hs::kBottom - 0.002f).onStrip &&
+              !hs::hitTest(hs::kHubHalfW + 0.002f, hs::kCy).onStrip,
+          "nothing outside it");
+    bool fits = true;
+    for (float ts : {0.85f, 1.05f, 1.2f, 1.5f, 1.75f}) {
+        const float t = hs::titleSize(ts), a = hs::artistSize(ts);
+        fits = fits && hs::kTitleDy + 0.5f * t <= 0.5f * hs::kH && hs::kArtistDy - 0.5f * a >= -0.5f * hs::kH &&
+               hs::kTitleDy - 0.35f * t >= hs::kArtistDy + 0.35f * a;
+    }
+    check(fits, "title and artist stay inside the strip at every Text Size, one under the other");
+    check(hs::tipX(hs::kPanelBtnX, 0.2f) + 0.2f <= hs::kHubHalfW && hs::tipX(hs::kBtnX[0], 0.15f) == hs::kBtnX[0],
+          "a tooltip is over its button, kept inside the hub");
+}
+
+// Whose stick it is beside the hub.
+static void testStickOwner() {
+    std::printf("== The stick between the hub and the music panel\n");
+    StickOwner s;
+    check(!s.update(0.0f, 0.0f, true, false) && s.update(0.0f, 0.9f, true, false) && s.update(0.0f, 0.9f, false, false),
+          "pushed with the laser on the panel: the panel's until let go");
+    check(!s.update(0.0f, 0.05f, false, false) && !s.update(0.0f, -0.9f, false, false) && !s.update(0.0f, -0.9f, true, false),
+          "pushed with the laser on the hub: the hub's, also when the laser moves over");
+    s.update(0.0f, 0.0f, true, false);
+    check(!s.update(0.0f, 1.0f, true, true) && !s.update(1.0f, 0.0f, true, true), "the D-pad is always the hub's");
+    s.update(0.0f, 0.0f, true, false);
+    check(s.update(0.9f, 0.0f, true, false), "a push to the side on the panel is the panel's too (no page change in the hub)");
+    LaserFocus f;
+    f.hold();
+    f.take();
+    check(f.laserOwns(), "a click on the panel gives the laser the focus");
 }
 
 
@@ -6071,6 +6167,8 @@ int main(int argc, char** argv) {
     testLrcParser();
     testSidecarLyrics();
     testMusicPanelLayout(false);
+    testHubStrip();
+    testStickOwner();
     testMusicPanelLayout(true);
     testMusicScreenLayout();
     testMoveTrackTo();

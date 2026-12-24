@@ -7,6 +7,7 @@
 #include "gfx/dock_layout.hpp"
 #include "gfx/frame_step_plate.hpp"
 #include "gfx/gltf_mesh.hpp"
+#include "gfx/hub_strip.hpp"
 #include "gfx/ui_text_measure.hpp"
 #include "gfx/ui_tokens.hpp"
 #include "media/depth3d.hpp"
@@ -416,6 +417,10 @@ static_assert(VulkanRenderer::kMiniPlayerPrevious == dock::kStripPrevious &&
                   VulkanRenderer::kMusicStripArrow == dock::kStripArrow &&
                   VulkanRenderer::kMusicStripSeek == dock::kStripSeek,
               "the Now Playing strip's ids differ between the renderer and dock_layout.hpp");
+static_assert(VulkanRenderer::kMiniPlayerClose == hub_strip::kStop, "the hub strip's Stop id differs from hub_strip.hpp");
+static_assert(kPanelW == hub_strip::kHubHalfW && kPanelTop == hub_strip::kHubHalfH, "the hub's size differs from hub_strip.hpp");
+// The tooltip of the strips' panel button. "Hide", not "Close": the panel's own X stops the music.
+constexpr const char* musicPanelButtonTip(bool open) { return open ? "Hide the music panel" : "Open the music panel"; }
 constexpr float kScreenPillCx = -0.325f;  // the "Screen N" pill, left of the row's buttons
 inline bool is_screen_row_button(int b) {
     using Btn = VulkanRenderer::CtrlButton;
@@ -581,28 +586,6 @@ constexpr float kListCaptionY = 0.371f;
 constexpr float kListDividerY = 0.3525f;
 // Close button of the hub: top right corner, above the header rows of every tab.
 inline UiRect closeButton() { return {0.853f, 0.522f, tok::kCtlS, tok::kCtlS}; }
-// The hub's Now Playing strip (background music): a row fused to the hub's BOTTOM edge, under every tab's
-// content and status line. (At the top, y 0.455, it was drawn over the file browser's two header rows:
-// its |< || >| and its X sat on Bookmark / + Folder, its X right under the hub's own X.)
-constexpr float kMiniStripH = 0.090f;
-constexpr float kMiniStripCy = -kPanelTop - 0.5f * kMiniStripH;
-constexpr float kMiniStripCoverX = -0.832f;
-constexpr float kMiniStripCoverHalf = 0.028f;
-constexpr float kMiniStripTextL = -0.790f;
-constexpr float kMiniStripTextR = 0.230f;
-// |<, || / >, >|, Music (opens the side panel: a wide pill with its word), Stop the music.
-constexpr float kMiniStripBtnX[5] = {0.300f, 0.394f, 0.488f, 0.652f, 0.840f};
-constexpr float kMiniStripBtnR = 0.031f;
-constexpr float kMiniStripBtnHitR = 0.040f;
-constexpr int kMiniStripMusic = 3;
-constexpr float kMiniStripMusicHw = 0.106f;
-inline constexpr float miniStripHitHw(int i) { return i == kMiniStripMusic ? kMiniStripMusicHw + 0.009f : kMiniStripBtnHitR; }
-static_assert(kMiniStripBtnX[2] + kMiniStripBtnHitR < kMiniStripBtnX[3] - miniStripHitHw(3) &&
-                  kMiniStripBtnX[3] + miniStripHitHw(3) < kMiniStripBtnX[4] - kMiniStripBtnHitR,
-              "the hub strip's Music pill reaches its neighbours");
-static_assert(kMiniStripTextR < kMiniStripBtnX[0] - kMiniStripBtnHitR, "the hub strip's title reaches its |<");
-static_assert(kMiniStripBtnX[4] + kMiniStripBtnHitR <= kPanelW - 0.01f, "the hub strip's X leaves the hub");
-static_assert(kMiniStripBtnHitR <= 0.5f * kMiniStripH, "the hub strip's buttons reach out of it");
 // Everything of the hub's own stays above the strip: its close X (top right), the rail's Lock Vault
 // (resting at -0.476, its floor -0.515) and the status / hints line (-0.490).
 static_assert(-kPanelTop < -0.515f - 0.030f, "the hub strip reaches the rail's lowest button");
@@ -1092,6 +1075,10 @@ inline UiRect arrangeButton(int k) {
     }
 }
 inline UiRect arrangePreview() { return {0.210f, 0.012f, 0.520f, 0.212f}; }
+// The music side panel right of the hub stays in place under a dialog and the keyboard: none is as wide as the hub.
+static_assert(std::max({kArrHalfW, kPickHalfW, kTracksHalfW, kSmbHalfW, kLoginHalfW, kConfirmHalfW, kKbSheetHalfW}) <=
+                  hub_strip::panelRect().left() - 0.05f,
+              "a dialog reaches the music panel beside the hub");
 inline void actionMenuHalfSize(int page, int optCount, float& hw, float& hh) {
     const float span = static_cast<float>(std::max(0, optCount - 1)) * kActionMenuStepY;
     hw = (page == menupage::ShareEditor) ? kSmbHalfW
@@ -2897,6 +2884,7 @@ void VulkanRenderer::clearCardThumbnail(int slot, const std::string& path) {
 void VulkanRenderer::clearCardThumbnails() {
     for (int i = 0; i < kCardThumbSlots; ++i) {
         releaseThumbSlot(i);
+        releaseThumbSlot(kPanelLibraryThumbSlot + i);
     }
     // The filmstrip's thumbnails too: a vault lock (and a moved/deleted folder) must leave no
     // picture of a private file behind.
@@ -3793,12 +3781,12 @@ void VulkanRenderer::setMusicLibrary(musiclib::Frame frame) {
 }
 
 void VulkanRenderer::updateLibraryCover(int slot, const std::string& key, const uint8_t* rgba, int size) {
-    if (slot < 0 || slot >= kCardThumbSlots) return;
-    uploadThumbTexture(cardThumbs_[slot], key, rgba, size, size, 1, /*mips=*/true);
+    if (const int ts = libraryThumbSlot(slot); ts >= 0) uploadThumbTexture(cardThumbs_[ts], key, rgba, size, size, 1, /*mips=*/true);
 }
 
 bool VulkanRenderer::libraryCoverShown(int slot, const std::string& key) const {
-    return slot >= 0 && slot < kCardThumbSlots && cardThumbs_[slot].ready && cardThumbs_[slot].path == key;
+    const int ts = libraryThumbSlot(slot);
+    return ts >= 0 && cardThumbs_[ts].ready && cardThumbs_[ts].path == key;
 }
 
 std::string VulkanRenderer::keyboardKeyText(int index, bool shift, bool symbols) {
@@ -4334,8 +4322,9 @@ void VulkanRenderer::updatePointer() {
     // (A single flat screen too: it can be dragged with the trigger.)
     const bool screensPointable = (multiScreenActive_ || anyWeb || projectionMode_ == ProjectionMode::Flat) && !hubOpen &&
                                   !actionMenuOpen && !kbOpen;
-    // The music side panel (stage S2) can show while the dock is faded (pinned).
-    const bool musicPanelPointable = musicPanelDrawn_ && !hubOpen && !actionMenuOpen && !kbOpen;
+    // The music side panel (stage S2): beside the dock (also while that is faded, pinned) or beside the hub.
+    // (Its place is the last drawn frame's: on the frame the hub opens or closes it takes no laser.)
+    const bool musicPanelPointable = musicPanelDrawn_ && musicPanelAtHub_ == hubOpen && !actionMenuOpen && !kbOpen;
     if (!kbOpen && !hubOpen && !controlBar && !actionMenuOpen &&
         !screensPointable && !musicPanelPointable) {
         return;  // No UI surface to point at.
@@ -4574,21 +4563,14 @@ void VulkanRenderer::updatePointer() {
             }
         }
 
-        // 1b. The hub's Now Playing strip under its bottom edge (background music): |< || >|, open the
-        // side panel, stop; the bare strip catches the laser.
-        if (hubOpen && panelHit && miniPlayer_.active && std::fabs(hx) <= kPanelW &&
-            std::fabs(hyy - hub::kMiniStripCy) <= 0.5f * hub::kMiniStripH) {
-            hitHere(world.x, world.y, world.z);
-            const int ids[5] = {kMiniPlayerPrevious, kMiniPlayerPlayPause, kMiniPlayerNext, kMiniPlayerRestore,
-                                kMiniPlayerClose};
-            for (int i = 0; i < 5; ++i) {
-                if (std::fabs(hx - hub::kMiniStripBtnX[i]) <= hub::miniStripHitHw(i) &&
-                    std::fabs(hyy - hub::kMiniStripCy) <= hub::kMiniStripBtnHitR) {
-                    pointerButton_ = ids[i];
-                    break;
-                }
+        // 1b. The hub's Now Playing strip under its bottom edge (background music): Stop, |< || >|, the side
+        // panel's button; the bare strip catches the laser.
+        if (hubOpen && panelHit && miniPlayer_.active) {
+            if (const dock::StripHit sh = hub_strip::hitTest(hx, hyy); sh.onStrip) {
+                hitHere(world.x, world.y, world.z);
+                pointerButton_ = sh.id;
+                break;
             }
-            break;
         }
 
         // 2. Unified Spatial Hub
@@ -4959,7 +4941,7 @@ void VulkanRenderer::updatePointer() {
             return true;
         };
 
-        // 4b. The music side panel right of the dock (its own layer, over the screens): it takes the ray
+        // 4b. The music side panel right of the dock or the hub (its own layer, over the screens): it takes the ray
         // anywhere on its shown part (the bare surface catches it).
         if (musicPanelPointable && panelHit) {
             const float px = hx - musicPanelCx_;
@@ -5360,10 +5342,10 @@ bool VulkanRenderer::initText() {
     dl.pBindings = &lb;
     PIXELVR_VK_CHECK(
         vkCreateDescriptorSetLayout(device_, &dl, nullptr, &textSetLayout_));
-    VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 224};  // (a picture in 3D needs three)
+    VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 238};  // (a picture in 3D needs three)
     VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     dp.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
-    dp.maxSets = 200;  // (text, cards, the music views' big covers and the filmstrip's kStripThumbSlots thumbnails, the queue's row covers)
+    dp.maxSets = 214;  // (text, cards, the music views' big covers and the filmstrip's kStripThumbSlots thumbnails, the queue's row covers, the panel's Library's covers)
     dp.poolSizeCount = 1;
     dp.pPoolSizes = &ps;
     PIXELVR_VK_CHECK(vkCreateDescriptorPool(device_, &dp, nullptr, &textPool_));
@@ -5580,10 +5562,7 @@ void VulkanRenderer::renderLayersBefore(XrContext& xr, const XrView* views, uint
     {
         // (Every page of the hub counts: one left out here plays the closing animation when it is opened.)
         auto panel = [](const PanelFlags& f) { return f.hubOrDialog(); };
-        // The downloads window and the keyboard get new content as
-        // they close, so they close without the animation.
-        const bool contentKept = !shownFlags_.downloads && !shownFlags_.keyboard;
-        if (panel(shownFlags_) && !panel(real) && contentKept && uiPipelineLayerFade_ != VK_NULL_HANDLE) {
+        if (hubGhostStarts(real)) {
             ghostFlags_ = shownFlags_;
             ghostFlags_.controlBar = false;
             closingHub_ = true;
@@ -5634,7 +5613,7 @@ void VulkanRenderer::renderLayersBefore(XrContext& xr, const XrView* views, uint
     UiLayerPass pass;
     if (hubOpen || overlayOpen) {
         // With background music the hub's Now Playing strip hangs under its bottom edge.
-        const float stripRoom = (hubOpen && miniPlayer_.active) ? hub::kMiniStripH : 0.0f;
+        const float stripRoom = (hubOpen && miniPlayer_.active) ? hub_strip::kH : 0.0f;
         pass.cx = 0.0f;
         pass.cy = -0.5f * stripRoom;
         pass.hw = kPanelW + kMargin;
@@ -5783,6 +5762,13 @@ math::Mat4 VulkanRenderer::musicPanelPose(const math::Mat4& base, float bendR, f
     return multiply(base, translation(Vec3{cx, cy, 0.0f}));
 }
 
+// The hub (or a dialog) went away since the last frame and plays its closing animation from this one on.
+// The downloads window and the keyboard get new content as they close, so they close without it.
+bool VulkanRenderer::hubGhostStarts(const PanelFlags& now) const {
+    return shownFlags_.hubOrDialog() && !now.hubOrDialog() && !shownFlags_.downloads && !shownFlags_.keyboard &&
+           uiPipelineLayerFade_ != VK_NULL_HANDLE;
+}
+
 // Once per frame (renderLayersBefore): the drawer / fade animation, where the panel is, its layout.
 void VulkanRenderer::updateMusicPanelState() {
     namespace dl = dock;
@@ -5792,38 +5778,62 @@ void VulkanRenderer::updateMusicPanelState() {
                    : std::chrono::duration<float>(now - musicPanelAnimT_).count();
     musicPanelAnimT_ = now;
     if (dt <= 0.0f || dt > 0.1f) dt = 0.016f;
-    const bool hubOpen = hubPanelVisible();
-    const bool overlay = actionMenu_.visible || keyboardModal_.visible;
+    const PanelFlags flags = currentPanelFlags();
+    const bool hubOpen = flags.hub();
+    const bool overlay = flags.actionMenu || flags.keyboard;
     const bool dockShown = controlBarVisible_ && !hubOpen && !overlay;
     const MusicPanel& p = musicPanel_;
-    // The hub / a dialog hides the panel at once (its open flag is kept: it comes back with the dock).
-    // It waits, pushed in, while the hub plays its closing animation (the dock waits for that as well), then
-    // slides out from the dock as it does for its button: one way to appear after the hub, a dialog, and for
-    // music that just started or left a screen. (A dock that faded brings it back by fading.)
-    const bool closing = uiLayerLive() && (shownFlags_.hubOrDialog() || (closingHub_ && closeAnim_ > 0.0f));
     const bool music = miniPlayer_.active && musicViews_[kMusicPanelViewSlot].active;
-    const bool gate = p.visible && music && !hubOpen && !overlay && !closing;
-    if (!music || hubOpen || overlay || closing) musicPanelSlideIn_ = true;
-    if (musicPanelSlideIn_ && gate && (dockShown || p.pinned)) {
-        musicPanelSlideIn_ = false;
-        musicPanelAnim_ = 0.0f;
-        musicPanelAlpha_ = 1.0f;
-    }
-    if (musicPanelSlideIn_) {
-        musicPanelAnim_ = 0.0f;
-        musicPanelAlpha_ = 0.0f;
-    } else if (!gate) {
-        musicPanelAnim_ = p.open ? 1.0f : 0.0f;
-        musicPanelAlpha_ = 0.0f;
-    } else {
-        // The drawer: out in 220 ms, back in 180 ms (behind the dock: only the part right of the gap shows).
+    const bool musicBefore = std::exchange(musicPanelMusic_, music);
+    // The hub's closing animation, from its first frame on (it starts further down, in renderLayersBefore).
+    const bool ghostRuns = closingHub_ && closeAnim_ > 0.0f;
+    const bool ghost = uiLayerLive() && !flags.hubOrDialog() && (ghostRuns || hubGhostStarts(flags));
+    const auto slide = [&] {  // the drawer: out in 220 ms, back in 180 ms (only the part right of the gap shows)
         const float target = p.open ? 1.0f : 0.0f;
         if (musicPanelAnim_ < target) musicPanelAnim_ = std::min(target, musicPanelAnim_ + dt / 0.22f);
         else musicPanelAnim_ = std::max(target, musicPanelAnim_ - dt / 0.18f);
-        // Fades with the dock (in ~200 ms, out ~150 ms as the dock's ghost); pinned, it stays.
-        const float aTarget = (dockShown || p.pinned) ? 1.0f : 0.0f;
-        if (musicPanelAlpha_ < aTarget) musicPanelAlpha_ = std::min(aTarget, musicPanelAlpha_ + dt / 0.20f);
-        else musicPanelAlpha_ = std::max(aTarget, musicPanelAlpha_ - dt / 0.15f);
+    };
+    const bool wasAtHub = musicPanelAtHub_;
+    musicPanelAtHub_ = hubOpen || (wasAtHub && ghost);
+    if (hubOpen || !musicPanelAtHub_) musicPanelBehind_ = hubOpen && overlay;  // (closing under a dialog: it stays dark)
+    bool gate = false;
+    if (musicPanelAtHub_) {
+        // Beside the hub on every page, whatever the dock, the pin and a UI hidden by hand say, and also under a
+        // dialog (none is as wide as the hub: see the static_asserts at the dialogs' sizes). The hub opening
+        // over music that plays: it is there at once; music that starts meanwhile slides it out.
+        gate = music;
+        if (!music || !musicBefore) musicPanelAnim_ = 0.0f;
+        else if (!wasAtHub) musicPanelAnim_ = p.open ? 1.0f : 0.0f;
+        if (music && hubOpen) slide();
+        // It fades with the closing hub (the UI layer's curve), then comes back at the dock.
+        musicPanelAlpha_ = !music ? 0.0f : ghostRuns && !hubOpen ? closeAnim_ * closeAnim_ : 1.0f;
+        musicPanelSlideIn_ = true;
+    } else {
+        // Beside the dock a dialog hides the panel at once (its open flag is kept: it comes back with the dock).
+        // After the hub it waits, pushed in, until the closing animation is over (the dock waits for that as
+        // well), then slides out from the dock as it does for its button: one way to appear after the hub, a
+        // dialog, and for music that just started or left a screen. (A dock that faded brings it back by fading.)
+        const bool closing = uiLayerLive() && (shownFlags_.hubOrDialog() || ghostRuns);
+        gate = p.visible && music && !overlay && !closing;
+        if (!music || overlay || closing) musicPanelSlideIn_ = true;
+        if (musicPanelSlideIn_ && gate && (dockShown || p.pinned)) {
+            musicPanelSlideIn_ = false;
+            musicPanelAnim_ = 0.0f;
+            musicPanelAlpha_ = 1.0f;
+        }
+        if (musicPanelSlideIn_) {
+            musicPanelAnim_ = 0.0f;
+            musicPanelAlpha_ = 0.0f;
+        } else if (!gate) {
+            musicPanelAnim_ = p.open ? 1.0f : 0.0f;
+            musicPanelAlpha_ = 0.0f;
+        } else {
+            slide();
+            // Fades with the dock (in ~200 ms, out ~150 ms as the dock's ghost); pinned, it stays.
+            const float aTarget = (dockShown || p.pinned) ? 1.0f : 0.0f;
+            if (musicPanelAlpha_ < aTarget) musicPanelAlpha_ = std::min(aTarget, musicPanelAlpha_ + dt / 0.20f);
+            else musicPanelAlpha_ = std::max(aTarget, musicPanelAlpha_ - dt / 0.15f);
+        }
     }
     const float t = std::clamp(musicPanelAnim_, 0.0f, 1.0f);
     // One symmetric curve for both directions (smoothstep): the drawer never jumps when it is turned
@@ -5833,11 +5843,10 @@ void VulkanRenderer::updateMusicPanelState() {
     musicPanelDrawn_ = gate && e > 0.002f && musicPanelAlpha_ > 0.002f;
     musicPanelOnEye_ = musicPanelDrawn_ && !(uiLayerLive() && musicPanelLayerReady_);
     if (musicPanelOnEye_ && e < 0.5f) musicPanelDrawn_ = musicPanelOnEye_ = false;  // (no drawer in the eye passes)
-    const bool rowOn = screenControlsVisible_;
-    const dl::Rect r = dl::musicPanelRect(rowOn);
+    const dl::Rect r = musicPanelAtHub_ ? hub_strip::panelRect() : dl::musicPanelRect(screenControlsVisible_);
     const float m = dl::kMusicPanelMargin;
     const float w = musicPanelOnEye_ ? dl::kMusicPanelW + 2.0f * m : dl::kMusicPanelW * e + 2.0f * m;
-    const float x0 = dl::kDockHalfW + dl::kMusicPanelGap - m;  // the drawer's left edge (panel space)
+    const float x0 = r.left() - m;  // the drawer's left edge (panel space)
     musicPanelCx_ = x0 - r.hw - m + w;
     musicPanelCy_ = r.cy;
     musicPanelVisL_ = r.hw + m - w;
@@ -6000,6 +6009,7 @@ std::string VulkanRenderer::musicPanelContentKey() const {
         num(std::lround(musicPanelPointerY_ * 1000.0f));
     }
     num(std::lround(musicPanelAlpha_ * 64.0f));
+    num(musicPanelBehind_);
     // The look: Text Size, theme, transparency, style, the layout (Menu Distance).
     num(std::lround(uiTextScale_ * 100.0f));
     num(std::lround(uiOpacity_ * 100.0f));
@@ -6064,7 +6074,7 @@ void VulkanRenderer::renderMusicPanelLayer(XrContext& xr, const XrView* views, u
         musicPanelImageValid_ = true;
     }
 
-    // The drawer: the image's right part, as wide as the panel is out, its left edge in the dock's gap.
+    // The drawer: the image's right part, as wide as the panel is out, its left edge in the gap to the dock / hub.
     const float fullW = 2.0f * pass.hw;
     const float w = std::clamp(pass.hw - musicPanelVisL_, 0.0f, fullW);
     const int32_t wPx = std::clamp(static_cast<int32_t>(std::lround(w / fullW * static_cast<float>(pass.pw))), 2, pass.pw);
@@ -6540,7 +6550,7 @@ void VulkanRenderer::renderLayersAfter(XrContext& xr, const XrView* views, uint3
     auto submitUiLayer = [&]() {
         if (uiLayerPending_) out.push_back(uiLayer_);
         uiLayerPending_ = false;
-        // The music side panel right over the UI layer (it sits beside the dock, never under it).
+        // The music side panel right over the UI layer (it sits beside the dock or the hub, never under them).
         if (musicPanelLayerPending_) out.push_back(musicPanelLayer_);
         musicPanelLayerPending_ = false;
     };
@@ -9196,6 +9206,45 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
         const auto fill = tinted(glassControlT.data(), fade);
         drawBox(vpPanel, cx, cy, hw, hh, fill.data(), radiusM, tok::kBorderRest, rim);
     };
+    // The backdrop of a dialog / the keyboard, shaped like the hub's glass: with the Now Playing strip under it.
+    auto drawHubScrim = [&] {
+        const dock::Rect o = hub_strip::hubOutline(hubOpen && miniPlayer_.active);
+        drawBox(vpPanel, o.cx, o.cy, o.hw, o.hh, tok::kScrim.data(), tok::kRadiusL);
+    };
+    // The side panel's button on a Now Playing strip (the dock's, the hub's), its centre at (px, sCy): a picture
+    // of a panel on the right whose leaf fills and whose chevron turns with the drawer itself (musicPanelEase_:
+    // the same slide, also reversed midway).
+    auto drawMusicPanelButton = [&](float px, float sCy) {
+        namespace dl = dock;
+        const bool hov = pointerButton_ == kMusicStripArrow;
+        const bool open = miniPlayer_.panelOpen;
+        const float dx = px - dl::kMusicStripPanelBtnX;  // (the icon's places are the dock's)
+        const float phw = dl::kMusicStripPanelBtnHw, phh = dl::kMusicStripPanelBtnHh;
+        const float e = std::clamp(musicPanelEase_, 0.0f, 1.0f);
+        const auto openFill = tok::accentTint(themeAccentCol, hov);
+        const float openRim[4] = {themeAccentCol[0], themeAccentCol[1], themeAccentCol[2], 0.70f};
+        const float hoverRim[4] = {themeAccentCol[0], themeAccentCol[1], themeAccentCol[2], 1.0f};
+        const float hoverGlow[4] = {themeAccentCol[0], themeAccentCol[1], themeAccentCol[2], tok::kGlowAlpha};
+        if (hov) drawGlow(vpPanel, px, sCy, phw, phh, tok::kGlowSpread, hoverGlow);
+        drawBox(vpPanel, px, sCy, phw, phh,
+                open ? openFill.data() : hov ? glassCardHoverT.data() : glassControlT.data(), tok::kRadiusPill,
+                hov ? tok::kBorderStrong : tok::kBorderRest, hov ? hoverRim : open ? openRim : kGlassRimFaint);
+        const float leafHw = 0.5f * dl::kPanelIconLeafW * e;
+        if (leafHw > 0.0004f) {
+            drawBox(vpPanel, dx + dl::kPanelIconFoldX + leafHw, sCy, leafHw, dl::kPanelIconLeafHh, themeAccentCol,
+                    dl::kPanelIconLeafRadius);
+        }
+        // (The frame's fill is the line's colour at alpha 0: a black one would darken its inner edge.)
+        const float frameFill[4] = {themeTextCol[0], themeTextCol[1], themeTextCol[2], 0.0f};
+        const float fhw = dl::kPanelIconFrameHw, fhh = dl::kPanelIconFrameHh;
+        drawUiElement(vpPanel, dx + dl::kPanelIconFrameX, sCy, fhw, fhh, UiShape::FlatBox, frameFill,
+                      relM(dl::kPanelIconFrameRadius, fhw, fhh), relM(dl::kPanelIconLine, fhw, fhh), themeTextCol);
+        drawUiElement(vpPanel, dx + dl::kPanelIconFoldX, sCy, 0.5f * dl::kPanelIconLine, fhh, UiShape::FlatBox,
+                      themeTextCol);
+        const float lean = hov ? (open ? -dl::kPanelIconChevronLean : dl::kPanelIconChevronLean) : 0.0f;
+        drawUiElement(vpPanel, dx + dl::kPanelIconChevronX + lean, sCy, dl::panelIconChevronHw(e),
+                      dl::kPanelIconChevronH, UiShape::Chevron, (hov || open) ? themeTextCol : textSecondaryCol);
+    };
     // Any interactive element in one of its states (tok::look): glow first, then the box.
     auto drawControl = [&](const Mat4& vp, const UiRect& r, tok::State st, float radiusM = tok::kRadiusPill,
                            const float* rest = nullptr, const float* hoverFill = nullptr) {
@@ -9357,7 +9406,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
         const UiRect pic = toUi(e.picture);
         const float radius = e.round ? pic.hw : (e.kind == musiclib::Element::Kind::Cover ? tok::kRadiusM : tok::kRadiusS);
         const bool have = !e.coverKey.empty() && libraryCoverShown(e.coverSlot, e.coverKey) &&
-                          cardThumbs_[e.coverSlot].set != VK_NULL_HANDLE && thumbPipeline_ != VK_NULL_HANDLE;
+                          cardThumbs_[libraryThumbSlot(e.coverSlot)].set != VK_NULL_HANDLE && thumbPipeline_ != VK_NULL_HANDLE;
         if (!have) {
             drawBox(vp, pic.cx, pic.cy, pic.hw, pic.hh, glassWellT.data(), radius, tok::kBorderRest, kGlassRimFaint);
             const float noteCol[4] = {accentTextCol[0], accentTextCol[1], accentTextCol[2], e.dimmed ? 0.25f : 0.55f};
@@ -9366,7 +9415,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
         }
         bindPipe(thumbPipeline_);
         vkCmdBindDescriptorSets(commandBuffer_, VK_PIPELINE_BIND_POINT_GRAPHICS, textPipelineLayout_, 0, 1,
-                                &cardThumbs_[e.coverSlot].set, 0, nullptr);
+                                &cardThumbs_[libraryThumbSlot(e.coverSlot)].set, 0, nullptr);
         TextPush push{};
         std::memcpy(push.mvp, vp.m, sizeof(push.mvp));
         const float col[4] = {1.0f, 1.0f, 1.0f, (e.dimmed ? 0.40f : 1.0f) * uiAlphaMul};
@@ -11298,6 +11347,10 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                 flushText();
             }
         }
+        if (musicPanelBehind_) {  // a dialog is up over the hub: behind the same scrim
+            bindPipe(uiPipeline_);
+            drawBox(vpL, 0.0f, 0.0f, pl.hw, pl.hh, tok::kScrim.data(), tok::kRadiusL);
+        }
         // The cursor while the laser is on the panel (the layer is over the dock's, which draws none here).
         if (hovHere && pointerActive_ && (inLayer || uiLayerLive())) {
             bindPipe(uiPipeline_);
@@ -12072,35 +12125,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                                   ctl[i].id == kMiniPlayerPlayPause ? accentTextCol : themeTextCol);
                 }
             }
-            // The side panel's button at the right end: a picture of a panel on the right whose leaf fills and
-            // whose chevron turns with the drawer itself (musicPanelEase_: the same slide, also reversed midway).
-            {
-                const bool hov = pointerButton_ == kMusicStripArrow;
-                const bool open = miniPlayer_.panelOpen;
-                const float px = dl::kMusicStripPanelBtnX, phw = dl::kMusicStripPanelBtnHw, phh = dl::kMusicStripPanelBtnHh;
-                const float e = std::clamp(musicPanelEase_, 0.0f, 1.0f);
-                const auto openFill = tok::accentTint(themeAccentCol, hov);
-                const float openRim[4] = {themeAccentCol[0], themeAccentCol[1], themeAccentCol[2], 0.70f};
-                if (hov) drawGlow(vpPanel, px, sCy, phw, phh, tok::kGlowSpread, stripHoverGlow);
-                drawBox(vpPanel, px, sCy, phw, phh,
-                        open ? openFill.data() : hov ? glassCardHoverT.data() : glassControlT.data(), tok::kRadiusPill,
-                        hov ? tok::kBorderStrong : tok::kBorderRest, hov ? stripHoverRim : open ? openRim : kGlassRimFaint);
-                const float leafHw = 0.5f * dl::kPanelIconLeafW * e;
-                if (leafHw > 0.0004f) {
-                    drawBox(vpPanel, dl::kPanelIconFoldX + leafHw, sCy, leafHw, dl::kPanelIconLeafHh, themeAccentCol,
-                            dl::kPanelIconLeafRadius);
-                }
-                // (The frame's fill is the line's colour at alpha 0: a black one would darken its inner edge.)
-                const float frameFill[4] = {themeTextCol[0], themeTextCol[1], themeTextCol[2], 0.0f};
-                const float fhw = dl::kPanelIconFrameHw, fhh = dl::kPanelIconFrameHh;
-                drawUiElement(vpPanel, dl::kPanelIconFrameX, sCy, fhw, fhh, UiShape::FlatBox, frameFill,
-                              relM(dl::kPanelIconFrameRadius, fhw, fhh), relM(dl::kPanelIconLine, fhw, fhh), themeTextCol);
-                drawUiElement(vpPanel, dl::kPanelIconFoldX, sCy, 0.5f * dl::kPanelIconLine, fhh, UiShape::FlatBox,
-                              themeTextCol);
-                const float lean = hov ? (open ? -dl::kPanelIconChevronLean : dl::kPanelIconChevronLean) : 0.0f;
-                drawUiElement(vpPanel, dl::kPanelIconChevronX + lean, sCy, dl::panelIconChevronHw(e),
-                              dl::kPanelIconChevronH, UiShape::Chevron, (hov || open) ? themeTextCol : textSecondaryCol);
-            }
+            drawMusicPanelButton(dl::kMusicStripPanelBtnX, sCy);
         }
 
         // Top scrubber groove
@@ -12548,9 +12573,9 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                 dockTipY = above ? dockOverlayY(stripOn, tuningOn) + 0.062f * rowsBelow : rT.cy + 0.075f;
             }
             // The Now Playing strip's panel button (no dock button either: it lights up for the cover / title
-            // zone as well). "Hide", not "Close": the panel's own X stops the music.
+            // zone as well).
             if (!timeTip && miniPlayer_.active && pointerButton_ == kMusicStripArrow) {
-                dockTip = miniPlayer_.panelOpen ? "Hide the music panel" : "Open the music panel";
+                dockTip = musicPanelButtonTip(miniPlayer_.panelOpen);
                 if (textReady_) dockTipHw = std::max(0.052f, 0.5f * measureString(scSecondary, dockTip) + 0.034f);
                 dockTipX = dock::musicStripTipX(dockTipHw);
                 dockTipY = dock::musicStripCentreY(screenControlsVisible_) + dock::kMusicStripTipAbove;
@@ -13103,8 +13128,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
         // Depth shadow + faint accent edge light behind the glass panel
         const float panelShadow[4] = {0.0f, 0.0f, 0.0f, 0.60f};
         // With background music the glass grows down by the Now Playing strip (one slab, as the dock's).
-        const float hubExtra = miniPlayer_.active ? hub::kMiniStripH : 0.0f;
-        const float hubCy = -0.5f * hubExtra, hubHh = kPanelTop + 0.5f * hubExtra;
+        const float hubCy = hub_strip::hubOutline(miniPlayer_.active).cy, hubHh = hub_strip::hubOutline(miniPlayer_.active).hh;
         const float panelR = relM(tok::kRadiusL, kPanelW, hubHh);
         drawGlow(vpPanel, 0.0f, hubCy - 0.015f, kPanelW, hubHh, 0.08f, panelShadow, panelR, true);
         const float edgeLight[4] = {
@@ -15387,13 +15411,13 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
         }
         if (miniPlayer_.active) {
             // The Now Playing strip fused to the hub's bottom edge (its glass is the hub's, grown down).
-            namespace hb = hub;
-            const float cy = hb::kMiniStripCy;
+            namespace hb = hub_strip;
+            const float cy = hb::kCy;
             const float coverBg[4] = {themeAccentCol[0] * 0.35f, themeAccentCol[1] * 0.35f,
                                        themeAccentCol[2] * 0.35f, 0.98f};
-            const float ch = hb::kMiniStripCoverHalf;
-            drawBox(vpPanel, hb::kMiniStripCoverX, cy, ch, ch, coverBg, tok::kRadiusS, tok::kBorderRest, kGlassRimFaint);
-            drawUiElement(vpPanel, hb::kMiniStripCoverX, cy, 0.017f, 0.017f, UiShape::Note, accentTextCol);
+            const float ch = hb::kCoverHalf;
+            drawBox(vpPanel, hb::kCoverX, cy, ch, ch, coverBg, tok::kRadiusS, tok::kBorderRest, kGlassRimFaint);
+            drawUiElement(vpPanel, hb::kCoverX, cy, 0.017f, 0.017f, UiShape::Note, accentTextCol);
             const CardThumbnail& miniArt = cardThumbs_[kMiniPlayerThumbSlot];
             if (miniArt.ready && miniArt.path == miniPlayer_.cover && miniArt.set != VK_NULL_HANDLE &&
                 thumbPipeline_ != VK_NULL_HANDLE) {
@@ -15404,7 +15428,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                 std::memcpy(push.mvp, vpPanel.m, sizeof(push.mvp));
                 const float white[4] = {1, 1, 1, 1};
                 std::memcpy(push.color, white, sizeof(push.color));
-                push.rect[0] = hb::kMiniStripCoverX - ch; push.rect[1] = cy - ch;
+                push.rect[0] = hb::kCoverX - ch; push.rect[1] = cy - ch;
                 push.rect[2] = 2.0f * ch; push.rect[3] = 2.0f * ch;
                 push.uv[2] = 0.40f; push.uv[3] = 1.0f;
                 push.bend[0] = bendR; push.bend[1] = static_cast<float>(kThumbBendSegments);
@@ -15414,58 +15438,38 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                 vkCmdDraw(commandBuffer_, bendR > 0.0f ? 6 * kThumbBendSegments : 6, 1, 0, 0);
                 bindPipe(uiPipeline_);
             }
-            const float textW = hb::kMiniStripTextR - hb::kMiniStripTextL;
-            drawFit(hb::kMiniStripTextL, cy + 0.014f, textW, scCaption, themeTextCol, miniPlayer_.title);
-            drawFit(hb::kMiniStripTextL, cy - 0.016f, textW, scCaption, textSecondaryCol,
+            const float textW = hb::kTextR - hb::kTextL;
+            drawFit(hb::kTextL, cy + 0.014f, textW, scCaption, themeTextCol, miniPlayer_.title);
+            drawFit(hb::kTextL, cy - 0.016f, textW, scCaption, textSecondaryCol,
                     miniPlayer_.status.empty() ? miniPlayer_.artist : miniPlayer_.status);
             flushText();
             bindPipe(uiPipeline_);
-            const struct { int id; UiShape shape; } controls[5] = {
-                {kMiniPlayerPrevious, UiShape::SkipBack},
-                {kMiniPlayerPlayPause, miniPlayer_.paused ? UiShape::Play : UiShape::Pause},
-                {kMiniPlayerNext, UiShape::SkipFwd},
-                {kMiniPlayerRestore, UiShape::Note},  // (Music: opens the side panel next to the dock)
-                {kMiniPlayerClose, UiShape::Stop}};       // (a square: not the hub's own X)
+            // Stop (a square: not the hub's own X), |< || >|, the side panel's button at the far right.
+            const UiShape icons[hb::kButtons] = {UiShape::Stop, UiShape::SkipBack,
+                                                 miniPlayer_.paused ? UiShape::Play : UiShape::Pause, UiShape::SkipFwd};
             const float hovRim[4] = {themeAccentCol[0], themeAccentCol[1], themeAccentCol[2], 1.0f};
             const float hovGlow[4] = {themeAccentCol[0], themeAccentCol[1], themeAccentCol[2], tok::kGlowAlpha};
-            for (int i = 0; i < 5; ++i) {
-                const float x = hb::kMiniStripBtnX[i], r = hb::kMiniStripBtnR;
-                const bool hov = pointerButton_ == controls[i].id;
-                if (i == hb::kMiniStripMusic) {
-                    // Note, "Music" and the bars of what sounds (still while paused): lit like an open tab.
-                    const float hw = hb::kMiniStripMusicHw;
-                    if (hov) drawGlow(vpPanel, x, cy, hw, r, tok::kGlowSpread, hovGlow);
-                    const float litRim[4] = {themeAccentCol[0], themeAccentCol[1], themeAccentCol[2], hov ? 1.0f : 0.75f};
-                    drawBox(vpPanel, x, cy, hw, r, tok::accentTint(themeAccentCol, hov).data(), tok::kRadiusPill,
-                            hov ? tok::kBorderStrong : tok::kBorderRest, litRim);
-                    const float noteX = x - hw + 0.018f + tok::kIconM, barsX = x + hw - 0.018f - 0.012f;
-                    drawUiElement(vpPanel, noteX, cy, tok::kIconM, tok::kIconM, UiShape::Note, accentTextCol);
-                    drawPlayingBars(vpPanel, barsX, cy, miniPlayer_.paused);
-                    const float tl = noteX + tok::kIconM + 0.007f, tr = barsX - 0.012f - 0.007f;
-                    withHeadingFont([&] {
-                        drawFitCentered(0.5f * (tl + tr), cy, tr - tl + 0.002f, fitScale(scCaption, tr - tl, "Music", 0.7f),
-                                        themeTextCol, "Music");
-                    });
-                    flushText();
-                    bindPipe(uiPipeline_);
-                    continue;
-                }
+            for (int i = 0; i < hb::kButtons; ++i) {
+                const float x = hb::kBtnX[i], r = hb::kBtnR;
+                const bool hov = pointerButton_ == hb::kBtnIds[i];
                 if (hov) drawGlow(vpPanel, x, cy, r, r, tok::kGlowSpread, hovGlow);
                 drawBox(vpPanel, x, cy, r, r, hov ? glassCardHoverT.data() : glassControlT.data(), tok::kRadiusPill,
                         hov ? tok::kBorderStrong : tok::kBorderRest, hov ? hovRim : kGlassRimFaint);
-                drawUiElement(vpPanel, x, cy, 0.016f, 0.016f, controls[i].shape,
-                              controls[i].id == kMiniPlayerPlayPause ? accentTextCol : themeTextCol);
+                drawUiElement(vpPanel, x, cy, 0.016f, 0.016f, icons[i],
+                              hb::kBtnIds[i] == kMiniPlayerPlayPause ? accentTextCol : themeTextCol);
             }
-            // What the two right buttons do (they are no player transport): a caption under the strip's
-            // title zone would crowd it, so the hovered one names itself left of the buttons.
-            if (pointerButton_ == kMiniPlayerRestore || pointerButton_ == kMiniPlayerClose) {
-                const char* tip = pointerButton_ == kMiniPlayerRestore ? "Open the music panel" : "Stop the music";
-                const float tw = measureString(scCaption, tip);
-                const float tipHw = 0.5f * tw + 0.016f, tipHh = 0.024f;
-                const float tipCx = hb::kMiniStripBtnX[0] - hb::kMiniStripBtnHitR - 0.012f - tipHw;
-                const auto tipBg = tok::modalSurface(1.0f);
-                drawBox(vpPanel, tipCx, cy, tipHw, tipHh, tipBg.data(), tok::kRadiusS, tok::kBorderStrong, hovRim);
-                drawFitCentered(tipCx, cy, 2.0f * tipHw - 0.012f, scCaption, themeTextCol, tip);
+            drawMusicPanelButton(hb::kPanelBtnX, cy);
+            // What Stop and the panel button do (the transport says it itself): a pill above, as on the dock.
+            const char* tip = pointerButton_ == kMusicStripArrow   ? musicPanelButtonTip(miniPlayer_.panelOpen)
+                              : pointerButton_ == kMiniPlayerClose ? "Stop the music"
+                                                                   : nullptr;
+            if (tip != nullptr) {
+                const float tipHw = std::max(0.052f, 0.5f * measureString(scSecondary, tip) + 0.034f);
+                const float tipCx = hb::tipX(pointerButton_ == kMusicStripArrow ? hb::kPanelBtnX : hb::kBtnX[0], tipHw);
+                const auto tipBg = tok::modalSurface(1.0f);  // (over the page's own text: not see-through)
+                drawBox(vpPanel, tipCx, hb::kTipY, tipHw, dock::kMusicStripTipHh, tipBg.data(), tok::kRadiusPill,
+                        tok::kBorderRest, kGlassRim);
+                drawFitCentered(tipCx, hb::kTipY, 2.0f * tipHw - 0.012f, scSecondary, themeTextCol, tip);
                 flushText();
             }
         }
@@ -15477,7 +15481,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
     if (drawPanelUi && actionMenu_.visible && textReady_ && uiPipeline_ != VK_NULL_HANDLE) {
         bindPipe(uiPipeline_);
         // One backdrop for every overlay (dialogs and the keyboard), shaped like the hub panel.
-        drawBox(vpPanel, 0.0f, 0.0f, kPanelW, kPanelTop, tok::kScrim.data(), tok::kRadiusL);
+        drawHubScrim();
 
         const int menuOptCount = static_cast<int>(actionMenu_.options.size());
         const float menuStepY = hub::kActionMenuStepY;
@@ -16733,7 +16737,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
     if (drawPanelUi && keyboardModal_.visible && textReady_ && uiPipeline_ != VK_NULL_HANDLE) {
         bindPipe(uiPipeline_);
         // The same backdrop as every dialog.
-        drawBox(vpPanel, 0.0f, 0.0f, kPanelW, kPanelTop, tok::kScrim.data(), tok::kRadiusL);
+        drawHubScrim();
 
         // The key sheet is a dialog surface; keys use the shared states (focus = accent rim + glow,
         // Shift / ?123 on = selected tint, the laser = lighter fill).

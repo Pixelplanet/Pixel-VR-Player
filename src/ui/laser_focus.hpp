@@ -39,6 +39,8 @@ public:
         ax_ = x_;
         ay_ = y_;
     }
+    // The laser owns it from now on: a trigger pull that was used up before update() could see it.
+    void take() { laserOwns_ = true; }
     // A hovered row / card may take the selection only while this is true.
     bool laserOwns() const { return laserOwns_; }
 
@@ -48,6 +50,26 @@ private:
     float x_ = 0.0f, y_ = 0.0f;
     bool anchored_ = false;
     float ax_ = 0.0f, ay_ = 0.0f;
+};
+
+// Whose stick it is while the music side panel stands beside the hub: whoever the laser was on when the stick
+// was pushed keeps it until it is let go, so a beam that slides across the gap never scrolls the other one.
+// The D-pad always moves the hub's focus.
+class StickOwner {
+public:
+    static constexpr float kPushed = 0.15f;  // (below the lists' own thresholds)
+
+    // Every frame while the hub is open. True: the stick is the panel's, the hub must not read it.
+    bool update(float x, float y, bool onPanel, bool dpad) {
+        const bool pushed = dpad || x * x + y * y > kPushed * kPushed;
+        if (!pushed || dpad) panel_ = false;
+        else if (!pushed_) panel_ = onPanel;
+        pushed_ = pushed;
+        return panel_;
+    }
+
+private:
+    bool pushed_ = false, panel_ = false;
 };
 
 }  // namespace pixelvr

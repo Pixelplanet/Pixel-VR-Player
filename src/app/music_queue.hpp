@@ -299,7 +299,7 @@ inline MusicUiTransition planMusicUiTransition(MusicUiState state, MusicUiEvent 
     using E = MusicUiEvent;
     MusicUiTransition t;
     t.state = state;
-    bool shown = true;  // (the hub / the dock fading hide a panel that is out)
+    bool shown = true;  // (the dock fading hides a panel that is out)
     switch (event) {
         case E::OpenMusic:
             // Music on a screen keeps its screen (the screen's queue is replaced); else the panel.
@@ -322,7 +322,7 @@ inline MusicUiTransition planMusicUiTransition(MusicUiState state, MusicUiEvent 
             }
             break;
         case E::Close: t.state = S::None; break;
-        case E::HubOpened: shown = false; break;
+        case E::HubOpened: break;  // (it stands beside the hub, at once)
         case E::HubClosed: t.animate = state == S::Panel; break;  // (it slides out again beside the dock)
         case E::DockShown:
         case E::VideoStarted:
