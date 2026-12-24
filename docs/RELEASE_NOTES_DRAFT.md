@@ -99,7 +99,16 @@
 - A faint dark line under the dock and hub (the compositor sampled a stale UI row just past the
   drawn area).
 - Slideshow: a short greenish flash at the bottom right when stepping to the next picture or clip
-  should be gone (the screen's old image is now kept until the new one is surely on show).
+  should be gone. A picture screen now keeps one screen image across slide changes (each slide draws
+  into a part of it), nothing is submitted before it is drawn, and nothing waits for the whole
+  graphics device on a slide change any more. With 2D to 3D on, the picture no longer flips flat for a
+  moment until the new depth arrives: both eyes stay side by side, flat, until it does.
+- Play Folder: opening something on one screen no longer ends the folder playlist of the other
+  screens - each screen's folder queue ends only when something else opens on that screen.
+- The "Free the Video Decoder?" question (when something else holds the hardware decoder) can no
+  longer go unseen: it shows over an open dialog, a press in the same instant does not answer it,
+  and Play asks again while the video is stopped for this reason. Its text now says the video cannot
+  play until the decoder is free.
 - The 3D panel's close button drew with the wrong pipeline bound, leaving ghost shapes on the
   dock.
 - Background music hand-offs: Next / Previous while paused keeps the track paused, and the

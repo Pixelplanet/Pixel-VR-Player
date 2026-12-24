@@ -1378,6 +1378,20 @@ VulkanRenderer::~VulkanRenderer() {
             }
         }
         retiredWeb_.clear();
+        for (const RetiredVideo& r : retiredVideo_) {  // (the device is idle: safe to free them all)
+            for (int i = 0; i < 2; ++i) {
+                if (r.depthView[i] != VK_NULL_HANDLE) vkDestroyImageView(device_, r.depthView[i], nullptr);
+                if (r.depthImage[i] != VK_NULL_HANDLE) vkDestroyImage(device_, r.depthImage[i], nullptr);
+                if (r.depthMemory[i] != VK_NULL_HANDLE) vkFreeMemory(device_, r.depthMemory[i], nullptr);
+            }
+            if (r.lumaView != VK_NULL_HANDLE) vkDestroyImageView(device_, r.lumaView, nullptr);
+            if (r.lumaImage != VK_NULL_HANDLE) vkDestroyImage(device_, r.lumaImage, nullptr);
+            if (r.lumaMemory != VK_NULL_HANDLE) vkFreeMemory(device_, r.lumaMemory, nullptr);
+            if (r.chromaView != VK_NULL_HANDLE) vkDestroyImageView(device_, r.chromaView, nullptr);
+            if (r.chromaImage != VK_NULL_HANDLE) vkDestroyImage(device_, r.chromaImage, nullptr);
+            if (r.chromaMemory != VK_NULL_HANDLE) vkFreeMemory(device_, r.chromaMemory, nullptr);
+        }
+        retiredVideo_.clear();  // (the sets go with the pool, destroyed below)
         for (const RetiredThumb& r : retiredThumbs_) {  // (the device is idle: safe to free them all)
             if (r.view != VK_NULL_HANDLE) vkDestroyImageView(device_, r.view, nullptr);
             if (r.image != VK_NULL_HANDLE) vkDestroyImage(device_, r.image, nullptr);
@@ -2375,6 +2389,29 @@ bool VulkanRenderer::recreateSwapchainTargets(
     return true;
 }
 
+// A replaced layer swapchain's targets go a frame before the handle itself (XrContext retires
+// handles for kKeepFrames frames, counted in layerFrameEnded, which runs after renderLayersAfter):
+// the views and framebuffers wrap the old swapchain's images and must not outlive them.
+void VulkanRenderer::retireLayerTargets(ViewTargets& t) {
+    if (t.framebuffers.empty() && t.framebuffers1x.empty() && t.imageViews.empty()) {
+        t = ViewTargets{};
+        return;
+    }
+    retiredLayerTargets_.push_back(RetiredLayerTargets{std::move(t), 1});
+    t = ViewTargets{};
+}
+
+void VulkanRenderer::sweepRetiredLayerTargets() {
+    if (device_ == VK_NULL_HANDLE || retiredLayerTargets_.empty()) return;
+    for (RetiredLayerTargets& r : retiredLayerTargets_) {
+        if (++r.frames >= RetiredSwapchains<XrSwapchain>::kKeepFrames) destroyLayerTargets(r.targets);
+    }
+    retiredLayerTargets_.erase(
+        std::remove_if(retiredLayerTargets_.begin(), retiredLayerTargets_.end(),
+                       [](const RetiredLayerTargets& r) { return r.targets.framebuffers.empty() && r.targets.imageViews.empty(); }),
+        retiredLayerTargets_.end());
+}
+
 void VulkanRenderer::destroyLayerTargets(ViewTargets& t) {
     for (auto fb : t.framebuffers) {
         if (fb != VK_NULL_HANDLE) vkDestroyFramebuffer(device_, fb, nullptr);
@@ -2451,6 +2488,7 @@ bool VulkanRenderer::createModelLayerTargets(const ViewSwapchain& sc, ViewTarget
 }
 
 bool VulkanRenderer::createLayerResources(XrContext& xr, int64_t colorFormat) {
+    xr_ = &xr;  // (retires layer swapchains outside the render callbacks, e.g. setPictureSlot)
     uiLayerReady_ = false;
     uiLayerCylinder_ = xr.cylinderLayerSupported();
     if (device_ == VK_NULL_HANDLE || !textReady_) {
@@ -3125,6 +3163,83 @@ void VulkanRenderer::destroyWebUpload(WebTexture& t) {
     t.uploadCmd = VK_NULL_HANDLE;
 }
 
+// A video slot's textures and the descriptor set that points at them may still be sampled by
+// submissions already queued: move them out of the slot (destroyed later by reapRetiredWeb(), once
+// every view submission has finished) instead of idling the device, and give the slot a fresh set -
+// a set in use is never rewritten.
+void VulkanRenderer::retireVideoTextures(VideoSlot& v) {
+    if (v.lumaImage == VK_NULL_HANDLE && v.chromaImage == VK_NULL_HANDLE && v.descriptorSet == VK_NULL_HANDLE) {
+        return;
+    }
+    RetiredVideo r;
+    r.set = v.descriptorSet;
+    r.lumaImage = v.lumaImage;
+    r.lumaMemory = v.lumaMemory;
+    r.lumaView = v.lumaView;
+    r.chromaImage = v.chromaImage;
+    r.chromaMemory = v.chromaMemory;
+    r.chromaView = v.chromaView;
+    retiredVideo_.push_back(r);
+    v.descriptorSet = VK_NULL_HANDLE;
+    v.lumaImage = v.chromaImage = VK_NULL_HANDLE;
+    v.lumaMemory = v.chromaMemory = VK_NULL_HANDLE;
+    v.lumaView = v.chromaView = VK_NULL_HANDLE;
+}
+
+void VulkanRenderer::retireVideoDepth(VideoSlot& v) {
+    bool any = v.descriptorSet != VK_NULL_HANDLE;
+    for (int i = 0; i < 2; ++i) any = any || v.depthImages[i] != VK_NULL_HANDLE;
+    if (!any) return;
+    RetiredVideo r;
+    r.set = v.descriptorSet;
+    for (int i = 0; i < 2; ++i) {
+        r.depthImage[i] = v.depthImages[i];
+        r.depthMemory[i] = v.depthMemories[i];
+        r.depthView[i] = v.depthViews[i];
+        v.depthImages[i] = VK_NULL_HANDLE;
+        v.depthMemories[i] = VK_NULL_HANDLE;
+        v.depthViews[i] = VK_NULL_HANDLE;
+        v.depthLayoutInit[i] = false;
+    }
+    retiredVideo_.push_back(r);
+    v.descriptorSet = VK_NULL_HANDLE;
+}
+
+bool VulkanRenderer::freshVideoDescriptorSet(VideoSlot& v) {
+    if (v.descriptorSet != VK_NULL_HANDLE) return true;
+    if (descriptorPool_ == VK_NULL_HANDLE || descriptorSetLayout_ == VK_NULL_HANDLE) return false;
+    VkDescriptorSetAllocateInfo allocInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    allocInfo.descriptorPool = descriptorPool_;
+    allocInfo.descriptorSetCount = 1;
+    allocInfo.pSetLayouts = &descriptorSetLayout_;
+    return vkAllocateDescriptorSets(device_, &allocInfo, &v.descriptorSet) == VK_SUCCESS;
+}
+
+// Bindings 0/1 (luma / chroma) into the slot's set. Only onto a fresh set: a set in use is never
+// rewritten (retireVideoTextures / retireVideoDepth move the old one out first).
+void VulkanRenderer::writeVideoTextureDescriptors(VideoSlot& v) {
+    if (v.descriptorSet == VK_NULL_HANDLE || v.lumaView == VK_NULL_HANDLE || v.chromaView == VK_NULL_HANDLE) {
+        return;
+    }
+    VkDescriptorImageInfo infos[2]{};
+    infos[0].sampler = sampler_;
+    infos[0].imageView = v.lumaView;
+    infos[0].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    infos[1].sampler = sampler_;
+    infos[1].imageView = v.chromaView;
+    infos[1].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    VkWriteDescriptorSet writes[2]{};
+    for (uint32_t i = 0; i < 2; ++i) {
+        writes[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        writes[i].dstSet = v.descriptorSet;
+        writes[i].dstBinding = i;
+        writes[i].descriptorCount = 1;
+        writes[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        writes[i].pImageInfo = &infos[i];
+    }
+    vkUpdateDescriptorSets(device_, 2, writes, 0, nullptr);
+}
+
 // Moves the image / view out of the slot: it may still be sampled by submissions already queued, so
 // it is destroyed later by reapRetiredWeb(), never under the GPU and never with a device-wide wait.
 void VulkanRenderer::retireWebImage(int slot) {
@@ -3153,13 +3268,30 @@ void VulkanRenderer::reapRetiredWeb() {
     if (device_ == VK_NULL_HANDLE) return;
     // A filmstrip cell's copy that finished: its staging / command buffer may be reused (no wait).
     for (CardThumbnail& t : stripThumbs_) reapStripUpload(t);
-    if (retiredWeb_.empty() && retiredThumbs_.empty()) return;
+    if (retiredWeb_.empty() && retiredThumbs_.empty() && retiredVideo_.empty()) return;
     // Safe only once every view submission has finished: the screen copy / eye pass sample the old
     // image from command buffers submitted on those fences.
     for (int i = 0; i < kRenderPasses; ++i) {
         const VkFence f = viewFences_[i];
         if (viewFenceInFlight_[i] && f != VK_NULL_HANDLE && vkGetFenceStatus(device_, f) != VK_SUCCESS) return;
     }
+    for (const RetiredVideo& r : retiredVideo_) {
+        for (int i = 0; i < 2; ++i) {
+            if (r.depthView[i] != VK_NULL_HANDLE) vkDestroyImageView(device_, r.depthView[i], nullptr);
+            if (r.depthImage[i] != VK_NULL_HANDLE) vkDestroyImage(device_, r.depthImage[i], nullptr);
+            if (r.depthMemory[i] != VK_NULL_HANDLE) vkFreeMemory(device_, r.depthMemory[i], nullptr);
+        }
+        if (r.lumaView != VK_NULL_HANDLE) vkDestroyImageView(device_, r.lumaView, nullptr);
+        if (r.lumaImage != VK_NULL_HANDLE) vkDestroyImage(device_, r.lumaImage, nullptr);
+        if (r.lumaMemory != VK_NULL_HANDLE) vkFreeMemory(device_, r.lumaMemory, nullptr);
+        if (r.chromaView != VK_NULL_HANDLE) vkDestroyImageView(device_, r.chromaView, nullptr);
+        if (r.chromaImage != VK_NULL_HANDLE) vkDestroyImage(device_, r.chromaImage, nullptr);
+        if (r.chromaMemory != VK_NULL_HANDLE) vkFreeMemory(device_, r.chromaMemory, nullptr);
+        if (r.set != VK_NULL_HANDLE && descriptorPool_ != VK_NULL_HANDLE) {
+            vkFreeDescriptorSets(device_, descriptorPool_, 1, &r.set);
+        }
+    }
+    retiredVideo_.clear();
     for (const RetiredWeb& r : retiredWeb_) {
         if (r.view != VK_NULL_HANDLE) vkDestroyImageView(device_, r.view, nullptr);
         if (r.image != VK_NULL_HANDLE) vkDestroyImage(device_, r.image, nullptr);
@@ -3514,6 +3646,17 @@ void VulkanRenderer::setPictureSlot(int slot, bool on) {
     if (!on && device_ != VK_NULL_HANDLE) {
         // A picture texture and its staging memory go back, without idling the device over a close.
         releaseWebTexture(slot);
+        // The screen stops being a picture screen: its capacity layer image goes too (the handle
+        // retires by frame count in XrContext, the targets a frame before it - never a device idle).
+        ScreenLayer& L = screenLayers_[slot];
+        if (L.sc.handle != XR_NULL_HANDLE && xr_ != nullptr) {
+            retireLayerTargets(L.targets);
+            xr_->destroyLayerSwapchain(L.sc);
+            L.contentW = L.contentH = L.shownW = L.shownH = 0;
+            L.hasImage = false;
+            L.drawnSerial = 0;
+            L.drawnBadge = L.drawnOverlay = -1;
+        }
     }
 }
 
@@ -6539,6 +6682,7 @@ bool VulkanRenderer::renderMusicScreenLayer(XrContext& xr, int slot, const XrVie
 // and the compositor only ever samples near 1:1.
 void VulkanRenderer::renderLayersAfter(XrContext& xr, const XrView* views, uint32_t viewCount,
                                        std::vector<CompositionLayer>& out) {
+    sweepRetiredLayerTargets();  // (before any early return: replaced layer targets go by frame count)
     // The performance overlay last, over everything, however this function is left.
     struct StatsLast {
         VulkanRenderer* r;
@@ -6571,6 +6715,13 @@ void VulkanRenderer::renderLayersAfter(XrContext& xr, const XrView* views, uint3
         int slot;
         uint32_t imageIndex;
         int badge;
+        int32_t rectW = 0, rectH = 0;  // the sub-rect this copy draws (0: the whole image)
+        // The layer state before this copy, restored when the command buffer could not be begun
+        // (nothing was drawn then: the copy must be retried, not marked done).
+        uint64_t oldSerial = 0;
+        int oldBadge = -1, oldOverlay = -1;
+        int32_t oldShownW = 0, oldShownH = 0;
+        bool oldHasImage = false;
     };
     std::vector<Pending> copies;
     struct BarPending {
@@ -6644,7 +6795,14 @@ void VulkanRenderer::renderLayersAfter(XrContext& xr, const XrView* views, uint3
         }
         const bool web = webSlots_[slot] && webTex_[slot].initialized;
         const bool picture3d = web && pictureStereo(slot);
-        const bool depth3d = picture3d || (!web && depth3dActive(slot));
+        // 2D-to-3D on but the new slide's depth map is not there yet (it comes ~40 ms after the
+        // slide): keep the side-by-side layout and draw both eyes flat until it is (recordScreenCopy),
+        // so the layer's size does not flip flat <-> 3D on every slide change. The old slide's map
+        // was dropped with the slide (clearVideoDepth), so no stale depth shows.
+        const bool depthPending = !web && !picture3d && !depth3dActive(slot) &&
+                                  videoSlots_[slot].depthState.enabled &&
+                                  !videoSlots_[slot].depthState.hasDepth();
+        const bool depth3d = picture3d || (!web && (depth3dActive(slot) || depthPending));
         const VideoSlot& v = videoSlots_[slot];
         const bool ycbcr = !web && v.usingDmabuf && v.resolveImage != VK_NULL_HANDLE;
         // Source frame size (the whole frame: both views of 3D content).
@@ -6708,17 +6866,20 @@ void VulkanRenderer::renderLayersAfter(XrContext& xr, const XrView* views, uint3
                 break;
             }
         }
-        // Hysteresis: a rebuild waits for the GPU, so keep the current size
-        // until the wanted size is clearly past a step (10% up, 15% under the
-        // step below), not every time the viewer sways across a boundary.
-        if (L.sc.handle != XR_NULL_HANDLE && L.sc.width <= std::max(srcW, kMinUiW)) {
-            const int cur = L.sc.width;
+        // Hysteresis: keep the current size until the wanted size is clearly past a step (10% up,
+        // 15% under the step below), not every time the viewer sways across a boundary. On a picture
+        // screen the "current size" is the content sub-rect, not the capacity image (which is kept).
+        const bool picCapacity = pictureSlots_[slot];
+        const int32_t curW = picCapacity && L.contentW > 0 ? L.contentW : L.sc.width;
+        const int32_t curH = picCapacity && L.contentH > 0 ? L.contentH : L.sc.height;
+        if (L.sc.handle != XR_NULL_HANDLE && curW > 0 && curW <= std::max(srcW, kMinUiW)) {
+            const int cur = curW;
             int lower = 0;
             for (int stp : kSteps) {
                 if (stp < cur) lower = stp;
             }
             const int curTh = std::max(2, static_cast<int>(std::lround(static_cast<double>(cur) * srcH / srcW)) & ~1);
-            if (curTh == L.sc.height && wantW <= cur + cur / 10 && wantW >= lower - lower * 3 / 20) tw = cur;
+            if (curTh == curH && wantW <= cur + cur / 10 && wantW >= lower - lower * 3 / 20) tw = cur;
         }
         // (A tall portrait source is capped at 4096 high: the upscale is for the UI, not more memory.)
         if (tw > srcW && static_cast<double>(tw) * srcH / srcW > 4096.0) {
@@ -6726,18 +6887,59 @@ void VulkanRenderer::renderLayersAfter(XrContext& xr, const XrView* views, uint3
         }
         tw &= ~1;
         const int th = std::max(2, static_cast<int>(std::lround(static_cast<double>(tw) * srcH / srcW)) & ~1);
-        if (L.sc.handle == XR_NULL_HANDLE || L.sc.width != tw || L.sc.height != th) {
-            vkDeviceWaitIdle(device_);
-            destroyLayerTargets(L.targets);
+        if (picCapacity) {
+            // One swapchain across slide changes: the content draws into a sub-rect of it. Grow only
+            // when the slide needs more than the capacity holds (width snapped up a step, height with
+            // an eighth of headroom, so ordinary shape changes fit); never shrinks here.
+            L.contentW = tw;
+            L.contentH = th;
+            if (L.sc.handle == XR_NULL_HANDLE || L.sc.width < tw || L.sc.height < th) {
+                int32_t cw = std::max<int32_t>(L.sc.width, tw);
+                int32_t ch = std::max<int32_t>(L.sc.height, th + th / 8);
+                for (int stp : kSteps) {
+                    if (stp >= cw) { cw = stp; break; }
+                }
+                cw &= ~1;
+                ch = std::max(2, ch & ~1);
+                ViewTargets oldTargets = std::move(L.targets);
+                L.targets = ViewTargets{};
+                if (!xr.createLayerSwapchain(static_cast<int64_t>(colorFormat_), static_cast<uint32_t>(cw),
+                                             static_cast<uint32_t>(ch), L.sc) ||
+                    !createLayerTargets(L.sc, L.targets)) {
+                    xr.destroyLayerSwapchain(L.sc);
+                    destroyLayerTargets(L.targets);
+                    retireLayerTargets(oldTargets);
+                    screenLayerLive_[slot] = false;
+                    continue;
+                }
+                // The old image goes by frame count, not by idling the device (retired_swapchains.hpp).
+                retireLayerTargets(oldTargets);
+                L.drawnSerial = 0;
+                L.drawnBadge = L.drawnOverlay = -1;
+                L.shownW = L.shownH = 0;
+                L.hasImage = false;
+                PIXELVR_LOG_INFO("Picture screen %d: layer capacity %dx%d (slide %dx%d)", slot + 1, cw, ch, tw, th);
+            }
+        } else if (L.sc.handle == XR_NULL_HANDLE || L.sc.width != tw || L.sc.height != th) {
+            // Not a picture screen: the image is exactly the wanted size, but the replaced one goes by
+            // frame count like a picture screen's capacity (retireLayerTargets), never by idling the
+            // device - a video screen growing as the viewer walks up must not stall every screen.
+            ViewTargets oldTargets = std::move(L.targets);
+            L.targets = ViewTargets{};
             if (!xr.createLayerSwapchain(static_cast<int64_t>(colorFormat_), static_cast<uint32_t>(tw),
                                          static_cast<uint32_t>(th), L.sc) ||
                 !createLayerTargets(L.sc, L.targets)) {
                 xr.destroyLayerSwapchain(L.sc);
                 destroyLayerTargets(L.targets);
+                retireLayerTargets(oldTargets);
                 screenLayerLive_[slot] = false;
                 continue;
             }
+            retireLayerTargets(oldTargets);
             L.drawnSerial = 0;
+            L.drawnBadge = L.drawnOverlay = -1;
+            L.shownW = L.shownH = 0;
+            L.hasImage = false;  // (a fresh image: not submitted until a copy has been recorded into it)
         }
         L.web = web;
         L.picture3d = picture3d;
@@ -6750,10 +6952,23 @@ void VulkanRenderer::renderLayersAfter(XrContext& xr, const XrView* views, uint3
                                         : badge | (static_cast<int>(st) << 8) |
                                               (themeAccentKey() << 12);
         const int overlayKey = screenOverlayKey(slot);
-        if (L.drawnSerial != frameSerial_[slot] || L.drawnBadge != badgeKey || L.drawnOverlay != overlayKey) {
+        // A picture screen also re-copies when its sub-rect changes (flat <-> 3D, another shape):
+        // the image is kept, but what is drawn into it changes.
+        const bool rectChanged = picCapacity && (L.shownW != L.contentW || L.shownH != L.contentH);
+        if (L.drawnSerial != frameSerial_[slot] || L.drawnBadge != badgeKey || L.drawnOverlay != overlayKey ||
+            rectChanged) {
             uint32_t idx = 0;
             if (xr.acquireLayerImage(L.sc, idx) && idx < L.targets.framebuffers.size()) {
-                copies.push_back({slot, idx, badge});
+                Pending p{slot, idx, badge};
+                p.rectW = picCapacity ? L.contentW : 0;
+                p.rectH = picCapacity ? L.contentH : 0;
+                p.oldSerial = L.drawnSerial;
+                p.oldBadge = L.drawnBadge;
+                p.oldOverlay = L.drawnOverlay;
+                p.oldShownW = L.shownW;
+                p.oldShownH = L.shownH;
+                p.oldHasImage = L.hasImage;
+                copies.push_back(p);
                 L.drawnSerial = frameSerial_[slot];
                 if (std::exchange(slideNoted_[slot], false)) {
                     PIXELVR_LOG_INFO("Slide on screen %d: its layer %dx%d %s", slot + 1, L.sc.width, L.sc.height,
@@ -6761,14 +6976,26 @@ void VulkanRenderer::renderLayersAfter(XrContext& xr, const XrView* views, uint3
                 }
                 L.drawnBadge = badgeKey;
                 L.drawnOverlay = overlayKey;
+                if (picCapacity) {
+                    L.shownW = L.contentW;
+                    L.shownH = L.contentH;
+                }
+                L.hasImage = true;
             }
         }
 
+        // Not before a copy has been recorded into this swapchain at all: a fresh swapchain's images
+        // are undefined until drawn, and submitting one is what showed garbage on a slide change.
+        if (!L.hasImage) continue;
         Mat4 frame;
         CompositionLayer cl = placeScreenLayer(sh, oi, frame);
         cl.swapchain = L.sc.handle;
+        cl.screenSlot = slot;  // (so a failed copy can leave this frame's layers out, see rollbackCopies)
         // One layer per eye for 3D content: each eye sees its half of the frame.
-        const int32_t fullW = L.sc.width, fullH = L.sc.height;
+        // The rect is what the last recorded copy drew (a picture screen's sub-rect in its capacity
+        // image; 0: the whole image) - never more, so the compositor never samples undrawn texels.
+        const int32_t fullW = L.shownW > 0 ? L.shownW : L.sc.width;
+        const int32_t fullH = L.shownH > 0 ? L.shownH : L.sc.height;
         // Letterbox: each eye's view loses the same share of rows at its top and bottom.
         const float lb = 0.0f;  // (letterbox: cropped in the copy, the image holds only the picture)
         auto cropRows = [&](XrRect2Di r) {
@@ -7033,6 +7260,30 @@ void VulkanRenderer::renderLayersAfter(XrContext& xr, const XrView* views, uint3
         }
     }
 
+    // A copy whose command buffer could not be begun or submitted drew nothing, yet its image was
+    // acquired and is released below: put the layer state back so the copy is retried next frame,
+    // and leave the slot's layers out of THIS frame - the released image was never drawn (a fresh
+    // swapchain's image would show undefined memory).
+    auto rollbackCopies = [&]() {
+        for (const Pending& p : copies) {
+            ScreenLayer& L = screenLayers_[p.slot];
+            L.drawnSerial = p.oldSerial;
+            L.drawnBadge = p.oldBadge;
+            L.drawnOverlay = p.oldOverlay;
+            L.shownW = p.oldShownW;
+            L.shownH = p.oldShownH;
+            L.hasImage = p.oldHasImage;
+        }
+        out.erase(std::remove_if(out.begin(), out.end(),
+                                 [&](const CompositionLayer& cl) {
+                                     for (const Pending& p : copies) {
+                                         if (cl.screenSlot == p.slot) return true;
+                                     }
+                                     return false;
+                                 }),
+                  out.end());
+    };
+
     // One command buffer for all the copies (pass slot 3).
     const uint32_t slotCb = 3;
     if (viewFenceInFlight_[slotCb]) {
@@ -7045,6 +7296,7 @@ void VulkanRenderer::renderLayersAfter(XrContext& xr, const XrView* views, uint3
     VkCommandBufferBeginInfo beginInfo{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     if (vkBeginCommandBuffer(commandBuffer_, &beginInfo) != VK_SUCCESS) {
+        rollbackCopies();
         for (const Pending& p : copies) xr.releaseLayerImage(screenLayers_[p.slot].sc);
         for (const BarPending& b : bars) {
             xr.releaseLayerImage(barLayers_[b.slot].sc);
@@ -7063,7 +7315,7 @@ void VulkanRenderer::renderLayersAfter(XrContext& xr, const XrView* views, uint3
     if (!copies.empty()) {
         const int tsCopy = gpuTimerBegin(commandBuffer_, kTsCopies);
         for (const Pending& p : copies) {
-            recordScreenCopy(p.slot, screenLayers_[p.slot], p.imageIndex, p.badge, glyphCursor);
+            recordScreenCopy(p.slot, screenLayers_[p.slot], p.imageIndex, p.badge, glyphCursor, p.rectW, p.rectH);
         }
         gpuTimerEnd(commandBuffer_, tsCopy);
     }
@@ -7148,7 +7400,7 @@ void VulkanRenderer::renderLayersAfter(XrContext& xr, const XrView* views, uint3
                            VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(UiPush), &push);
         vkCmdDraw(commandBuffer_, 6, 1, 0, 0);
         vkCmdEndRenderPass(commandBuffer_);
-        beamDrawn_ = true;
+        // (beamDrawn_ is set only once the submit succeeded, below: a failed submit drew nothing)
     }
     if (cursorPending) {
         // Glow + dot, like the in-scene cursor.
@@ -7248,11 +7500,13 @@ void VulkanRenderer::renderLayersAfter(XrContext& xr, const XrView* views, uint3
         viewFenceInFlight_[slotCb] = true;
     }
     for (const Pending& p : copies) xr.releaseLayerImage(screenLayers_[p.slot].sc);
+    if (!submitted) rollbackCopies();  // (nothing was drawn: retry the copies, leave the layers out)
     for (const BarPending& b : bars) {
         xr.releaseLayerImage(barLayers_[b.slot].sc);
         if (!submitted) barLayers_[b.slot].drawnKey = -1;  // (not drawn: draw it again next frame)
     }
     if (beamPending) xr.releaseLayerImage(beamSwapchain_);
+    if (beamPending && submitted) beamDrawn_ = true;  // (else drawn again next frame)
     if (modelPending) {
         for (uint32_t e = 0; e < 2; ++e) {
             if (modelEye[e].pending) xr.releaseLayerImage(modelSwapchains_[e]);
@@ -7294,7 +7548,9 @@ void VulkanRenderer::renderLayersAfter(XrContext& xr, const XrView* views, uint3
             }
         }
     }
+    // (A beam whose texture draw did not submit has no layer this frame: its image was never drawn.)
     for (const Beam& bm : beams) {
+        if (beamPending && !submitted) break;
         // Billboard strip: +Y along the beam, +Z toward the head.
         const Vec3 mid = (bm.a + bm.b) * 0.5f;
         const Vec3 axis = bm.b - bm.a;
@@ -7360,7 +7616,7 @@ void VulkanRenderer::renderLayersAfter(XrContext& xr, const XrView* views, uint3
         cl.pose.orientation = {q.x, q.y, q.z, q.w};
         cl.pose.position = {pos.x, pos.y, pos.z};
         cl.imageRect = {{0, 0}, {cursorTargets_.width, cursorTargets_.height}};
-        out.push_back(cl);
+        if (submitted) out.push_back(cl);  // (a failed submit drew nothing: no layer this frame)
     }
     // The app updates video / page textures right after this frame: the
     // copies must be done reading them.
@@ -7374,7 +7630,7 @@ void VulkanRenderer::renderLayersAfter(XrContext& xr, const XrView* views, uint3
 // Copies the current frame of a layer screen into its swapchain image: the
 // whole frame (both views of 3D content), flat, filling the image.
 void VulkanRenderer::recordScreenCopy(int slot, const ScreenLayer& L, uint32_t imageIndex, int badge,
-                                      uint32_t& glyphCursor) {
+                                      uint32_t& glyphCursor, int32_t rectW, int32_t rectH) {
     using namespace math;
     // The compositor draws layer outlines without anti-aliasing, so the frame
     // is drawn one texel inside a transparent border: its bilinear sampling
@@ -7388,7 +7644,12 @@ void VulkanRenderer::recordScreenCopy(int slot, const ScreenLayer& L, uint32_t i
     rp.clearValueCount = 1;
     rp.pClearValues = &clear;
     vkCmdBeginRenderPass(commandBuffer_, &rp, VK_SUBPASS_CONTENTS_INLINE);
-    VkViewport vp{1.0f, 1.0f, static_cast<float>(L.targets.width - 2), static_cast<float>(L.targets.height - 2),
+    // A picture screen draws into a sub-rect of its capacity image (rectW/rectH, anchored at the
+    // image's top left); the render pass above still clears the whole image, so everything outside
+    // the rect is defined too.
+    const int32_t rw = rectW > 0 ? rectW : L.targets.width;
+    const int32_t rh = rectH > 0 ? rectH : L.targets.height;
+    VkViewport vp{1.0f, 1.0f, static_cast<float>(std::max(rw - 2, 1)), static_cast<float>(std::max(rh - 2, 1)),
                   0.0f, 1.0f};
     vkCmdSetViewport(commandBuffer_, 0, 1, &vp);
     VkRect2D sc = rp.renderArea;
@@ -7398,12 +7659,12 @@ void VulkanRenderer::recordScreenCopy(int slot, const ScreenLayer& L, uint32_t i
     if (L.web && L.picture3d) {
         // A picture in 3D: a view per eye, each inside its own transparent border. Flat in both until the
         // depth map is there.
-        const int halfW = L.targets.width / 2;
+        const int halfW = rw / 2;
         const bool deep = pictureDepth_[slot].state.isActive();
         for (int eye = 0; eye < 2; ++eye) {
             const int vx = eye * halfW + 1;
             const int vw = std::max(halfW - 2, 1);
-            const int vh = std::max(L.targets.height - 2, 1);
+            const int vh = std::max(rh - 2, 1);
             const VkViewport eyeVp{static_cast<float>(vx), 1.0f, static_cast<float>(vw), static_cast<float>(vh), 0.0f, 1.0f};
             const VkRect2D eyeSc{{vx, 1}, {static_cast<uint32_t>(vw), static_cast<uint32_t>(vh)}};
             vkCmdSetViewport(commandBuffer_, 0, 1, &eyeVp);
@@ -7468,8 +7729,8 @@ void VulkanRenderer::recordScreenCopy(int slot, const ScreenLayer& L, uint32_t i
                 // The picture is taller than the image now: keep it out of the transparent border rows
                 // (the black bars drawn there showed as a black line along the top and bottom edge).
                 const VkRect2D inner{{1, 1},
-                                     {static_cast<uint32_t>(std::max(L.targets.width - 2, 1)),
-                                      static_cast<uint32_t>(std::max(L.targets.height - 2, 1))}};
+                                     {static_cast<uint32_t>(std::max(rw - 2, 1)),
+                                      static_cast<uint32_t>(std::max(rh - 2, 1))}};
                 vkCmdSetScissor(commandBuffer_, 0, 1, &inner);
             }
             std::memcpy(push.mvp, videoOrtho.m, sizeof(push.mvp));
@@ -7481,13 +7742,18 @@ void VulkanRenderer::recordScreenCopy(int slot, const ScreenLayer& L, uint32_t i
             }
             push.stereo[0] = 0.0f;  // whole frame; the layers pick each eye's half
             push.stereo[3] = 0.0f;  // flat: the compositor bends the layer
-            if (depth3dActive(slot)) {
+            // 2D-to-3D on but the new frame's depth map is not there yet: the layer is already
+            // submitted side by side (renderLayersAfter), so draw both eyes flat into their halves
+            // until it is (fillDepthPush zeroes the parallax push while depth3dActive is false).
+            const bool depthActive = depth3dActive(slot);
+            const bool depthPending = !depthActive && v.depthState.enabled && !v.depthState.hasDepth();
+            if (depthActive || depthPending) {
                 fillDepthPush(slot, push.extra, push.range[3]);
-                const int halfW = L.targets.width / 2;
-                const int innerH = std::max(L.targets.height - 2, 1);
+                const int halfW = rw / 2;
+                const int innerH = std::max(rh - 2, 1);
                 for (int eye = 0; eye < 2; ++eye) {
                     const int vx = (eye == 0) ? 1 : halfW;
-                    const int vw = (eye == 0) ? std::max(halfW - 1, 1) : std::max(L.targets.width - halfW - 1, 1);
+                    const int vw = (eye == 0) ? std::max(halfW - 1, 1) : std::max(rw - halfW - 1, 1);
                     VkViewport eyeVp{static_cast<float>(vx), 1.0f, static_cast<float>(vw),
                                      static_cast<float>(innerH), 0.0f, 1.0f};
                     VkRect2D eyeSc{{vx, 1}, {static_cast<uint32_t>(vw), static_cast<uint32_t>(innerH)}};
@@ -7519,8 +7785,8 @@ void VulkanRenderer::recordScreenCopy(int slot, const ScreenLayer& L, uint32_t i
                                     : (depth3dActive(slot) ? StereoMode::SideBySide
                                                            : ((slot == 0) ? stereoMode_ : screenPlacements_[slot].stereo));
         const int views = (st == StereoMode::Mono) ? 1 : 2;
-        const float w = static_cast<float>(L.targets.width);
-        const float h = static_cast<float>(L.targets.height);
+        const float w = static_cast<float>(rw);
+        const float h = static_cast<float>(rh);
         const float* ac = themeAccentColor();
         const bool bold = fontAtlasBold_.ok;
         const FontAtlas& font = bold ? fontAtlasBold_ : fontAtlas_;
@@ -7597,8 +7863,8 @@ void VulkanRenderer::recordScreenCopy(int slot, const ScreenLayer& L, uint32_t i
                                     : (depth3dActive(slot) ? StereoMode::SideBySide
                                                            : ((slot == 0) ? stereoMode_ : screenPlacements_[slot].stereo));
         const int views = (st == StereoMode::Mono) ? 1 : 2;
-        const float w = static_cast<float>(L.targets.width);
-        const float h = static_cast<float>(L.targets.height);
+        const float w = static_cast<float>(rw);
+        const float h = static_cast<float>(rh);
         for (int e = 0; e < views; ++e) {
             VkViewport hv{1.0f, 1.0f, w - 2.0f, h - 2.0f, 0.0f, 1.0f};
             if (st == StereoMode::SideBySide) {
@@ -18250,10 +18516,14 @@ bool VulkanRenderer::createSamplerAndDescriptors() {
 
     VkDescriptorPoolSize poolSize{};
     poolSize.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    poolSize.descriptorCount = 4 * kMaxVideoSlots;
+    // Headroom for retired sets: a slot's set is replaced (never rewritten in use) on a video or
+    // depth size change, and the old one is freed only once every view submission has finished.
+    const uint32_t kMaxVideoSets = kMaxVideoSlots * 8;
+    poolSize.descriptorCount = 4 * kMaxVideoSets;
 
     VkDescriptorPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    poolInfo.maxSets = kMaxVideoSlots;
+    poolInfo.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;  // (retired sets are freed)
+    poolInfo.maxSets = kMaxVideoSets;
     poolInfo.poolSizeCount = 1;
     poolInfo.pPoolSizes = &poolSize;
     PIXELVR_VK_CHECK(
@@ -18285,8 +18555,15 @@ uint32_t VulkanRenderer::findMemoryType(uint32_t typeBits,
 }
 
 bool VulkanRenderer::createVideoResources(VideoSlot& v, int width, int height) {
-    vkDeviceWaitIdle(device_);
+    // The old textures and their set may still be sampled by submissions already queued: retire them
+    // (reapRetiredWeb destroys them once every view submission has finished) instead of idling the
+    // device - a slide change must not stall every screen and the UI with it.
+    retireVideoTextures(v);
     destroyVideoResources(v);
+    if (!freshVideoDescriptorSet(v)) {
+        PIXELVR_LOG_ERROR("Failed to allocate a video descriptor set");
+        return false;
+    }
 
     auto make_image = [&](int w, int h, VkFormat format, uint32_t mipLevels,
                           VkImage& image, VkDeviceMemory& memory,
@@ -18365,24 +18642,8 @@ bool VulkanRenderer::createVideoResources(VideoSlot& v, int width, int height) {
     PIXELVR_VK_CHECK(
         vkMapMemory(device_, v.stagingMemory, 0, v.stagingSize, 0, &v.stagingMapped));
 
-    // Bind luma to binding 0 and chroma to binding 1.
-    VkDescriptorImageInfo infos[2]{};
-    infos[0].sampler = sampler_;
-    infos[0].imageView = v.lumaView;
-    infos[0].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    infos[1].sampler = sampler_;
-    infos[1].imageView = v.chromaView;
-    infos[1].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    VkWriteDescriptorSet writes[2]{};
-    for (uint32_t i = 0; i < 2; ++i) {
-        writes[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-        writes[i].dstSet = v.descriptorSet;
-        writes[i].dstBinding = i;
-        writes[i].descriptorCount = 1;
-        writes[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-        writes[i].pImageInfo = &infos[i];
-    }
-    vkUpdateDescriptorSets(device_, 2, writes, 0, nullptr);
+    // Bind luma to binding 0 and chroma to binding 1 (into the fresh set), the depth maps to 2/3.
+    writeVideoTextureDescriptors(v);
     writeDepthDescriptors(v);
 
     v.videoWidth = width;
@@ -20818,8 +21079,15 @@ void VulkanRenderer::writeDepthDescriptors(VideoSlot& v) {
 }
 
 bool VulkanRenderer::createDepthResources(VideoSlot& v, int width, int height) {
-    vkDeviceWaitIdle(device_);
+    // The old depth maps and the set that points at them may still be sampled by submissions already
+    // queued (the map arrives ~40 ms after a slide, while frames are in flight): retire them instead
+    // of idling the device, and write a fresh set (a set in use is never rewritten).
+    retireVideoDepth(v);
     destroyDepthResources(v);
+    if (!freshVideoDescriptorSet(v)) {
+        PIXELVR_LOG_ERROR("Failed to allocate a video descriptor set");
+        return false;
+    }
 
     for (int i = 0; i < 2; ++i) {
         VkImageCreateInfo ii{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
@@ -20896,6 +21164,7 @@ bool VulkanRenderer::createDepthResources(VideoSlot& v, int width, int height) {
     v.depthW = width;
     v.depthH = height;
     v.depthState.clear();
+    writeVideoTextureDescriptors(v);  // (the fresh set needs the luma / chroma bindings too)
     writeDepthDescriptors(v);
     PIXELVR_LOG_INFO("2D3D: GPU depth textures ready (%dx%d, %s)", width, height,
                      depthTexFormat_ == VK_FORMAT_R16_UNORM ? "R16" : "R8");

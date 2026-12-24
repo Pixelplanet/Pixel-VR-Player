@@ -258,19 +258,28 @@ frames; web clips are routinely longer than 240 frames (12 s at 25 fps is 300), 
 would be truncated or huge, while the video path streams it with one frame of memory and the hardware
 decoder the player already uses.
 
-**The change from slide to slide (2026-12-23).** A slide of another shape gets a new screen image (an OpenXR
-swapchain), and with 2D to 3D on a clip gets a second one when its depth arrives. The replaced image used to be
-destroyed at once, while the compositor (another process) could still be showing it; it is now kept for
-8 more submitted frames (`xr/retired_swapchains.hpp`, for every layer swapchain). This is the most likely cause
-of a short green flash in the bottom right corner on Prev / Next; it was seen on the headset only and could not
-be reproduced with a software renderer, so it is a probable fix, not a proven one. Should it come back, two log
-lines help: `Slide on screen N: its layer WxH is new` (or `is the last slide's`: then a replaced image cannot be
-the cause), and
-`Slide clip on screen N: first frame WxH, bottom right decoded` (or `EMPTY (shows green)`) says whether the
-decoder's frame was already wrong. `tools/slide_change_test <scratch dir>` steps through clips and pictures of
-many sizes, flat and in 3D, and checks every image the compositor gets, and that none goes too early (with the
-player's own code for letting go of them, `xr/layer_swapchains.cpp`; only the runtime is a stand-in; needs any
-Vulkan device, e.g. lavapipe, and the `ffmpeg` CLI).
+**The change from slide to slide (2026-12-24).** A picture / slideshow screen keeps ONE screen image (an
+OpenXR swapchain) across slide changes, flat <-> 3D and across shapes: a capacity image that holds the usual
+sizes, grown (width snapped up a step, height with an eighth of headroom) only when a slide really needs more,
+and freed only when the screen closes or stops being a picture screen. Each slide draws into a sub-rect of it
+and is submitted as that `imageRect`; the whole image is cleared on every copy, so whatever lies outside the
+rect (also where a larger slide was before) is defined. With 2D to 3D on, the layout no longer flips flat for
+the ~40 ms until the new depth map arrives: both eyes are drawn flat in the side-by-side layout instead
+(`recordScreenCopy`). No `vkDeviceWaitIdle` runs in a slide change any more: replaced layer images, video
+textures and depth maps are retired and destroyed once every view submission has finished (frame count for
+swapchain handles, `xr/retired_swapchains.hpp`; the all-fences check in `reapRetiredWeb` for textures and
+descriptor sets, which are replaced, never rewritten in use). A layer is never submitted before a copy has
+been recorded into its image, and a copy whose command buffer could not be begun or submitted is retried
+instead of marked done. Cost: the capacity image is kept while the screen is open - about 12-25 MB per image
+(the runtime's image count, usually 3, multiplies that) for the usual slide sizes, more after an unusually
+large slide; three picture screens can be open. `tools/slide_change_test <scratch dir>` steps through clips
+and pictures of many sizes, flat and in 3D, poisoned memory, and checks every image the compositor gets
+(including the texels outside the submitted rect), that a slide change once the capacity is warm makes no new
+swapchain and no device-wide wait, and that no replaced image goes too early (with the player's own code for
+letting go of them, `xr/layer_swapchains.cpp`; only the runtime is a stand-in; needs any Vulkan device, e.g.
+lavapipe, and the `ffmpeg` CLI). The log line `Slide on screen N: its layer WxH is the last slide's` now says
+the capacity image was kept; `is new` means it grew. `Slide clip on screen N: first frame WxH, bottom right
+decoded` (or `EMPTY (shows green)`) still says whether the decoder's frame was already wrong.
 
 **Software decode (2026-12-13).** Stepping back and forth through a slideshow with hardware-decoded VP9
 clips crashed the headset's kernel: `BUG: Bad page map` on a `qcom-iris-decoder` (`/dev/video22`)

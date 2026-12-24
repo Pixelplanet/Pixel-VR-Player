@@ -44,6 +44,7 @@ struct CompositionLayer {
     float centralAngle = 1.0f;
     float aspectRatio = 1.0f;
     XrRect2Di imageRect{{0, 0}, {0, 0}};
+    int screenSlot = -1;  // the screen slot this layer shows (renderLayersAfter), -1: not a screen layer
 };
 
 // The player's OpenXR actions that SteamVR shows and binds (one set, "Player

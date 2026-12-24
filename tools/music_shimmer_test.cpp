@@ -814,7 +814,16 @@ void pictures3d(Rig& rig, const std::string& dir, const Still* given) {
     r.updateVideoTexture(1280, 720, y.data(), uv.data(), 1, false, 0);
     r.releasePictureTexture(0);
     settle(2);
-    check(rig.layers.size() == 1, "a clip: flat until its own map");
+    rig.readBack();
+    // 2D-to-3D is on but the clip's own map is not there yet: the layer stays side by side (its size
+    // does not flip flat <-> 3D on every slide) and both eyes are drawn flat until the map comes.
+    const CompositionLayer* flatL = layerFor(rig, XR_EYE_VISIBILITY_LEFT);
+    const CompositionLayer* flatR = layerFor(rig, XR_EYE_VISIBILITY_RIGHT);
+    // (At 64x36 the one-texel asymmetry between the two eye viewports - pre-existing, invisible on real
+    // content - washes out; on the checkerboard it alone would read as a difference at full size.)
+    check(rig.layers.size() == 2 && flatL && flatR &&
+              meanDiff(eyeImage(rig, *flatL, 64, 36), eyeImage(rig, *flatR, 64, 36)) < 0.3,
+          "a clip: both eyes flat in the side-by-side layout until its own map");
     r.setVideoDepthConfig(0, true, p);
     r.updateVideoDepth(0, kDepth3DWidth, kDepth3DHeight, ramp.data(), true);
     settle(10);

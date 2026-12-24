@@ -1764,6 +1764,20 @@ private:
         bool picture3d = false;     // a still picture with a view per eye, side by side
         int wantW = 0;              // texels wanted across ONE view (angular size), for the resolve size
         bool halfResolve = false;   // the video is converted at half size for this layer
+        // A picture screen (setPictureSlot) keeps ONE swapchain across slide changes, flat <-> 3D and
+        // across shapes: a capacity that holds the sizes its slides have needed so far. Each slide
+        // draws into the sub-rect contentW x contentH at the image's top-left and submits exactly
+        // that rect as imageRect; the copy clears the whole image first, so everything outside the
+        // rect is defined too (also after a larger slide was in the same image). Grown only when a
+        // slide really needs more; freed when the screen closes or stops being a picture screen.
+        // 0 x 0: not a picture screen (the whole image is the rect, as before).
+        int32_t contentW = 0, contentH = 0;
+        // The rect the last recorded copy drew - submitted as imageRect, so the compositor never
+        // samples outside what was drawn (0 x 0: the whole image). hasImage: any copy has been
+        // recorded into this swapchain at all; until then the layer is not submitted (a fresh
+        // swapchain's images are undefined until drawn).
+        int32_t shownW = 0, shownH = 0;
+        bool hasImage = false;
         // A maximized music player's image: what it shows (musicScreenContentKey), the part of the image
         // it fills. The compositor filters without mips, so the image follows the screen's angular size
         // (a UI drawn straight into the eye buffers, or minified far, shimmers).
@@ -1923,7 +1937,10 @@ private:
     float labelTextWidth(const FontAtlas& font, float scale, const std::string& s) const;
     // badge: 0 = none, else the screen number (+10 when it is the selected one);
     // glyphCursor: next free glyph instance in pass slot 3 (shared by the copies).
-    void recordScreenCopy(int slot, const ScreenLayer& L, uint32_t imageIndex, int badge, uint32_t& glyphCursor);
+    // `rectW/rectH`: the sub-rect of the image this copy draws into (a picture screen's content rect
+    // in its capacity image; 0: the whole image). The whole image is cleared either way.
+    void recordScreenCopy(int slot, const ScreenLayer& L, uint32_t imageIndex, int badge, uint32_t& glyphCursor,
+                          int32_t rectW = 0, int32_t rectH = 0);
     VkPipeline uiPipelineLayer_ = VK_NULL_HANDLE;
     // Writes alpha only (no blend): stamps alpha = coverage over a glass panel
     // so the layer is opaque there. SteamVR shows the layers underneath only
@@ -2356,6 +2373,36 @@ private:
         VkDescriptorSet set = VK_NULL_HANDLE;  // the old descriptor set (freed with its view)
     };
     std::vector<RetiredWeb> retiredWeb_;
+    // A video slot's NV12 textures / depth maps and the descriptor set that points at them, replaced
+    // on a size change: kept until every view submission has finished (reapRetiredWeb), so a slide
+    // change never idles the device. A set in use is never rewritten: the slot gets a fresh one, and
+    // the old set goes with the textures it pointed at.
+    struct RetiredVideo {
+        VkDescriptorSet set = VK_NULL_HANDLE;
+        VkImage lumaImage = VK_NULL_HANDLE, chromaImage = VK_NULL_HANDLE;
+        VkDeviceMemory lumaMemory = VK_NULL_HANDLE, chromaMemory = VK_NULL_HANDLE;
+        VkImageView lumaView = VK_NULL_HANDLE, chromaView = VK_NULL_HANDLE;
+        VkImage depthImage[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+        VkDeviceMemory depthMemory[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+        VkImageView depthView[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+    };
+    std::vector<RetiredVideo> retiredVideo_;
+    void retireVideoTextures(VideoSlot& v);  // moves the NV12 textures + set out of the slot
+    void retireVideoDepth(VideoSlot& v);     // moves the depth maps + set out of the slot
+    bool freshVideoDescriptorSet(VideoSlot& v);  // allocates v.descriptorSet when it is null
+    void writeVideoTextureDescriptors(VideoSlot& v);  // bindings 0/1 (luma / chroma) into the set
+    // A replaced picture-screen layer swapchain's targets (framebuffers + image views over the old
+    // swapchain's images): destroyed a frame before the swapchain handle itself goes (XrContext
+    // retires handles for RetiredSwapchains<XrSwapchain>::kKeepFrames frames), swept in
+    // renderLayersAfter. Counted from 1 so the targets always go first.
+    struct RetiredLayerTargets {
+        ViewTargets targets;
+        int frames = 1;
+    };
+    std::vector<RetiredLayerTargets> retiredLayerTargets_;
+    void retireLayerTargets(ViewTargets& t);
+    void sweepRetiredLayerTargets();
+    XrContext* xr_ = nullptr;  // set by createLayerResources; retires layer swapchains outside the render callbacks
     // A filmstrip cell's image whose upload was still on the GPU when the cell was released: the image
     // and the staging buffer it is copied from are freed once that upload's fence signals (and no view
     // submission is still drawing it), never by waiting on the frame thread.

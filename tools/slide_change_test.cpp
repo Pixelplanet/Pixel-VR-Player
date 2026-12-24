@@ -4,7 +4,10 @@
 // read back. The slides hold no green, so whatever is green, or belongs to neither slide, was never drawn:
 // all device memory starts out poisoned (it is not black by chance as on a fresh boot). The compositor shows a
 // frame a little after it was submitted, so no swapchain may go while one of the last frames still used it.
-// Needs any Vulkan device (mesa's lavapipe will do) and the ffmpeg CLI. Development tool, never released.
+// A picture screen keeps ONE layer swapchain across slide changes (a capacity image the slide draws into as a
+// sub-rect): once it is warm, a slide change makes no new swapchain and never idles the device, and the pixels
+// outside the submitted rect are defined (cleared) too. Needs any Vulkan device (mesa's lavapipe will do) and
+// the ffmpeg CLI. Development tool, never released.
 //
 //   slide_change_test <scratch dir> [--rounds <n>] [--keep]
 
@@ -64,6 +67,9 @@ struct Chain {
 };
 long long g_frame = 0;         // frames submitted so far
 int g_tooEarly = 0, g_destroyed = 0;
+int g_made = 0;   // layer swapchains created (makeChain)
+int g_waits = 0;  // vkDeviceWaitIdle calls (the renderer's; the test's own waits are not counted)
+long long g_outsideTexels = 0;  // texels the outside-the-rect scan looked at
 constexpr int kCompositorBehind = 3;  // frames it may still show after a newer one was submitted
 std::map<uint64_t, Chain> g_chains;
 uint64_t g_nextHandle = 1;
@@ -119,6 +125,7 @@ bool makeChain(int64_t format, uint32_t w, uint32_t h, int count, ViewSwapchain&
     out.height = c.h;
     out.format = format;
     g_chains[handle] = std::move(c);
+    ++g_made;
     return true;
 }
 
@@ -154,6 +161,19 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkAllocateMemory(VkDevice dev, const V
         ++g_poisoned;
     }
     return r;
+}
+
+// A slide change must never idle the whole device (it would stall every screen and the UI with it):
+// count every call. The test's own waits - it idles before reading pixels back - bypass the count.
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkDeviceWaitIdle(VkDevice dev) {
+    static const auto real = reinterpret_cast<PFN_vkDeviceWaitIdle>(dlsym(RTLD_NEXT, "vkDeviceWaitIdle"));
+    ++g_waits;
+    return real(dev);
+}
+
+void realDeviceWaitIdle() {
+    static const auto real = reinterpret_cast<PFN_vkDeviceWaitIdle>(dlsym(RTLD_NEXT, "vkDeviceWaitIdle"));
+    real(g.dev);
 }
 
 // ---- The stand-in XrContext: Vulkan straight from the loader, swapchains of plain images ----
@@ -345,6 +365,8 @@ struct Show {
     VideoFrame frame;
     const Slide* before = nullptr;
     int frames = 0, bad = 0, planes = 0, changes = 0;
+    long long madeSum = 0, waitsSum = 0;  // swapchains made / device waits over the measured changes
+    int measured = 0;
     bool looking = false;
     int said = 0;
 
@@ -357,9 +379,10 @@ struct Show {
     void render(const Slide& now, const char* when) {
         VulkanRenderer& r = rig.r;
         rig.frame();
-        r.waitIdle();
+        realDeviceWaitIdle();  // (the test's own wait: not counted as the renderer's)
         ++frames;
-        const auto look = [&](const Pixels& p, XrRect2Di rect, const std::string& what, bool screen) {
+        const auto look = [&](const Pixels& p, XrRect2Di rect, const std::string& what, bool screen,
+                              bool checkOutside = false) {
             int x0 = p.w, y0 = p.h, x1 = -1, y1 = -1;
             long long n = 0;
             int lo[3] = {255, 255, 255}, hi[3] = {0, 0, 0}, at[3] = {0, 0, 0};
@@ -390,6 +413,34 @@ struct Show {
                      std::to_string(lo[1]) + ".." + std::to_string(hi[1]) + " b " + std::to_string(lo[2]) + ".." +
                      std::to_string(hi[2]));
             }
+            // Outside the submitted rect the image must be defined too: a picture screen's capacity image
+            // is larger than the slide's rect, and whatever lies outside it (also where a larger slide was
+            // in the same image before) was never drawn unless every copy clears the whole image.
+            if (checkOutside) {
+                long long out = 0;
+                int ox0 = p.w, oy0 = p.h, ox1 = -1, oy1 = -1;
+                g_outsideTexels += static_cast<long long>(p.w) * p.h - static_cast<long long>(rect.extent.width) * rect.extent.height;
+                for (int y = 0; y < p.h; ++y) {
+                    for (int x = 0; x < p.w; ++x) {
+                        if (x >= rect.offset.x && x < rect.offset.x + static_cast<int>(rect.extent.width) &&
+                            y >= rect.offset.y && y < rect.offset.y + static_cast<int>(rect.extent.height)) {
+                            continue;
+                        }
+                        const uint8_t* q = &p.px[(static_cast<std::size_t>(y) * p.w + x) * 4];
+                        if (isGreen(q[0], q[1], q[2])) {
+                            if (out++ == 0) { ox0 = x; ox1 = x; oy0 = y; oy1 = y; }
+                            ox0 = std::min(ox0, x); ox1 = std::max(ox1, x);
+                            oy0 = std::min(oy0, y); oy1 = std::max(oy1, y);
+                        }
+                    }
+                }
+                if (out > 0) {
+                    note((before ? before->name : "nothing") + " -> " + now.name + ", " + when + ", " + what +
+                         " " + std::to_string(p.w) + "x" + std::to_string(p.h) + ": " + std::to_string(out) +
+                         " green pixels OUTSIDE the submitted rect, in x " + std::to_string(ox0) + ".." +
+                         std::to_string(ox1) + ", y " + std::to_string(oy0) + ".." + std::to_string(oy1));
+                }
+            }
         };
         if (rig.layers.empty() != looking) note(std::string(when) + (looking ? ": a layer over the room" : ": no screen at all"));
         for (const CompositionLayer& cl : rig.layers) {
@@ -398,7 +449,7 @@ struct Show {
                 note(now.name + ", " + when + ": a layer without an image");
                 continue;
             }
-            look(readImage(*c, c->shown), cl.imageRect, "layer", true);
+            look(readImage(*c, c->shown), cl.imageRect, "layer", true, cl.screenSlot >= 0);
         }
         for (int e = 0; e < 2; ++e) look(readImage(*chainOf(rig.eyes[e].handle), 0), {{0, 0}, {640, 640}}, "eye buffer", false);
     }
@@ -499,6 +550,16 @@ struct Show {
         if (r.slideNoted(slot)) note(now.name + ": the log line about its layer is missing");
         before = &now;
     }
+
+    // A slide change once the capacity image is warm: it must not make a new layer swapchain and must
+    // not idle the device (replaced textures and images go by fence / frame count, not by a wait).
+    void showMeasured(const Slide& now) {
+        const int madeBefore = g_made, waitsBefore = g_waits;
+        show(now);
+        madeSum += g_made - madeBefore;
+        waitsSum += g_waits - waitsBefore;
+        ++measured;
+    }
 };
 }  // namespace
 
@@ -582,14 +643,21 @@ int main(int argc, char** argv) {
         r.setPictureDepthConfig(slot, deep, p);
         r.updateWebFrame(slot, card.data(), 64, 36);
         rig.frame();
-        for (int round = 0; round < rounds; ++round) {
-            for (const Slide* c : order) s.show(*c);
+        for (int round = 0; round <= rounds; ++round) {  // round 0 warms the capacity image up
+            for (const Slide* c : order) {
+                if (round == 0) s.show(*c);
+                else s.showMeasured(*c);
+            }
         }
+        check(s.madeSum == 0 && s.waitsSum == 0,
+              std::string(deep ? "in 3D" : "flat") + (room ? ", with the real room on and off: " : ": ") +
+                  std::to_string(s.measured) + " slide changes once the capacity was warm: no new layer swapchain (" +
+                  std::to_string(s.madeSum) + "), no device-wide wait (" + std::to_string(s.waitsSum) + ")");
         if (s.engine) s.engine->close();
         s.engine.reset();
         r.clearVideo(slot);
         r.releasePictureTexture(slot);
-        check(s.bad == 0, std::string(deep ? "in 3D" : "flat") + (room ? ", with the real room on and off: " : ": ") + std::to_string(order.size() * rounds) +
+        check(s.bad == 0, std::string(deep ? "in 3D" : "flat") + (room ? ", with the real room on and off: " : ": ") + std::to_string(order.size() * (rounds + 1)) +
                               " slide changes, " + std::to_string(s.frames) + " frames, " + std::to_string(s.planes) +
                               " decoded frames: nothing green, nothing of neither slide (" + std::to_string(s.bad) + " bad)");
     }
@@ -637,8 +705,9 @@ int main(int argc, char** argv) {
         r.releasePictureTexture(1);
     }
     for (int i = 0; i < RetiredSwapchains<XrSwapchain>::kKeepFrames; ++i) rig.frame();
-    check(g_destroyed > 40 && rig.xr.retiredSwapchains_.size() == 0,
-          "every replaced screen image was let go in the end (" + std::to_string(g_destroyed) + ")");
+    check(g_destroyed > 0 && rig.xr.retiredSwapchains_.size() == 0,
+          "every replaced screen image was let go in the end (" + std::to_string(g_destroyed) + " replaced, " +
+              std::to_string(rig.xr.retiredSwapchains_.size()) + " still held)");
     check(g_tooEarly == 0, "none while the compositor could still show it (" + std::to_string(g_tooEarly) + " too early)");
     VideoFrame half;
     half.width = 64, half.height = 64;
@@ -648,10 +717,11 @@ int main(int argc, char** argv) {
     std::fill(half.uv.end() - 64 * 8, half.uv.end(), static_cast<uint8_t>(0));
     check(!grey && nv12CornerEmpty(half), "the log's check: a frame without colour at its end is found, a grey one is fine");
     check(g_poisoned > 0, "the memory was poisoned (" + std::to_string(g_poisoned) + " allocations)");
+    check(g_outsideTexels > 0, "the scan looked outside the submitted rect (" + std::to_string(g_outsideTexels) + " texels)");
     clipEngineReaper().drain();
     if (!keep) for (const Slide& c : clips) fs::remove(c.clip, ec);
     std::printf("%d checks, %d failed\n", g_checks, g_failures);
     std::fflush(stdout);
-    r.waitIdle();
+    realDeviceWaitIdle();
     std::_Exit(g_failures ? 1 : 0);  // (no teardown: the stand-in's swapchains have no runtime behind them)
 }
