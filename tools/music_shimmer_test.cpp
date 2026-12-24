@@ -2240,6 +2240,22 @@ void hubPanel(Rig& rig, const std::string& dir, bool inScene) {
         for (float y = pr.bottom(); y < pr.top(); y += 0.01f) aim(pr.cx, y), row = row || (onPanel() >= 0 && onPanel() < VR::kMusicList);
         check(tabs && row, "its header buttons and queue rows are found beside the hub" + tag);
 
+        // A suppressed pointer (a grip squeeze) clears the music hover: the panel's input code reads it
+        // before the combo gate clears the trigger, so a stale hover would click what the laser left.
+        {
+            aim(pr.cx, pr.cy);  // the laser on the panel: a hover to clear
+            int slot = -2;
+            const int idBefore = r.musicHover(slot);
+            const bool wasOnPanel = slot == VR::kMusicPanelViewSlot && idBefore >= 0;
+            r.setPointerSuppressed(true);
+            r.setControllers(VR::ControllerVis{}, VR::ControllerVis{});
+            const int idAfter = r.musicHover(slot);
+            r.setPointerSuppressed(false);
+            check(wasOnPanel && idAfter == VR::kMusicNone && slot == -1,
+                  "a suppressed pointer clears the music hover" + tag);
+            lift();
+        }
+
         // A dialog, then the keyboard, over the hub: the panel stays put, dark, and takes no laser.
         for (const bool keyboard : {false, true}) {
             const std::string what = keyboard ? "the keyboard" : "a dialog";

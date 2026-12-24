@@ -4289,6 +4289,11 @@ void VulkanRenderer::updatePointer() {
     keyboardRevealHovered_ = false;
     pointerScreen_ = -1;
     webPointerSlot_ = -1;
+    // The music hover resets even while the pointer is suppressed: the panel's input code reads it
+    // before the combo gate clears the trigger, so a stale hover would click what the laser left.
+    musicHoverSlot_ = -1;
+    musicHoverId_ = kMusicNone;
+    musicDragInside_ = false;
 
     if (pointerSuppressed_) {
         return;
@@ -4302,9 +4307,7 @@ void VulkanRenderer::updatePointer() {
     for (int i = 0; i < kMaxVideoSlots; ++i) anyWeb = anyWeb || (webSlots_[i] && !pictureSlots_[i]);
     for (int i = 0; i < kMaxVideoSlots; ++i) anyWeb = anyWeb || musicViews_[i].active;  // laser targets too
     for (const ScreenOverlay& so : screenOverlay_) anyWeb = anyWeb || so.nav || so.rotate;  // arrows, turn buttons
-    musicHoverSlot_ = -1;
-    musicHoverId_ = kMusicNone;
-    musicDragInside_ = false;  // (set again below while the laser is on the dragged row's list)
+    // (musicDragInside_ is set again below while the laser is on the dragged row's list)
     screenNavSlot_ = -1;
     screenNavHover_ = -1;
     screenRotateHover_ = -1;
@@ -15439,8 +15442,10 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                 bindPipe(uiPipeline_);
             }
             const float textW = hb::kTextR - hb::kTextL;
-            drawFit(hb::kTextL, cy + 0.014f, textW, scCaption, themeTextCol, miniPlayer_.title);
-            drawFit(hb::kTextL, cy - 0.016f, textW, scCaption, textSecondaryCol,
+            const float titleSc = hb::titleSize(tScale) / lineH;
+            const float artistSc = hb::artistSize(tScale) / lineH;
+            drawFit(hb::kTextL, cy + hb::kTitleDy, textW, titleSc, themeTextCol, miniPlayer_.title);
+            drawFit(hb::kTextL, cy + hb::kArtistDy, textW, artistSc, textSecondaryCol,
                     miniPlayer_.status.empty() ? miniPlayer_.artist : miniPlayer_.status);
             flushText();
             bindPipe(uiPipeline_);
