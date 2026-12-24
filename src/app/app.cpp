@@ -930,7 +930,7 @@ void App::cancelPendingOpen(int slot, bool wait) {
     sc.openMusicList.clear();
 }
 
-void App::loadMedia(const std::string& path, int slot, bool fromQueue, bool playlistStep) {
+void App::loadMedia(const std::string& path, int slot, bool fromQueue, bool playlistStep, bool reload) {
     lastLoadFailed_ = false;
     // Every play comes through here: a file a download still writes, or a plain copy in the vault's
     // download folder, is never opened (a partial file, or vault content outside its encryption).
@@ -1005,9 +1005,10 @@ void App::loadMedia(const std::string& path, int slot, bool fromQueue, bool play
     // first time it is not "the same file" yet (the resume position must still apply).
     const bool sameFile = (path == sc.path) && (sc.open || (sc.opening && sc.openSameFile));
     // A screen's "Play Folder" playlist ends only when something else opens on THAT screen; a step
-    // within the folder, a reload of the same file and the Play Folder start itself keep it
-    // (folder_media.hpp). Other screens keep theirs.
-    if (folderPlaylistEnds(sameFile, playlistStep, path == pendingPlayFolderPath_)) sc.videoPlaylist = false;
+    // within the folder, a reload of the file playing and the Play Folder start itself keep it
+    // (folder_media.hpp). The same file opened again from the browser is not a reload: it ends it.
+    // Other screens keep theirs.
+    if (folderPlaylistEnds(sameFile && reload, playlistStep, path == pendingPlayFolderPath_)) sc.videoPlaylist = false;
     // Started from the hub's Music tab: the hub stays open.
     const bool keepHub = !pendingMusicSourcePath_.empty() && path == pendingMusicSourcePath_ && musicTabShown();
     cancelPendingOpen(slot);
@@ -1033,7 +1034,8 @@ void App::loadMedia(const std::string& path, int slot, bool fromQueue, bool play
                 joinArrangement(slot);
             }
         }
-        if (!fromQueue) {  // what a normal load does to the UI, now and not when the engine frees up
+        if (!fromQueue && !playlistStep) {  // what a normal load does to the UI, now and not when the
+            // engine frees up (a folder playlist step leaves the UI alone, like a queue track change)
             hudDismissed_ = false;
             lastControllerActivity_ = std::chrono::steady_clock::now();
             if (textEntry_.active) cancelKeyboard();
@@ -1176,7 +1178,9 @@ void App::loadMedia(const std::string& path, int slot, bool fromQueue, bool play
         if (proj == VulkanRenderer::ProjectionMode::Flat) joinArrangement(slot);
     }
 
-    if (!fromQueue && !startingDeferredLoad_) {  // a track change of the queue leaves the UI alone
+    if (!fromQueue && !playlistStep && !startingDeferredLoad_) {  // a track change of the queue and a
+        // step of the screen's folder playlist leave the UI alone: nobody asked for this open, so it
+        // must not close the hub, the keyboard or a dialog, and not take the selection either
         hudDismissed_ = false;
         lastControllerActivity_ = std::chrono::steady_clock::now();
         if (textEntry_.active) cancelKeyboard();
@@ -1202,6 +1206,7 @@ void App::loadMedia(const std::string& path, int slot, bool fromQueue, bool play
 
     sc.openFromQueue = fromQueue;
     sc.openSameFile = sameFile;
+    sc.openPlaylistStep = playlistStep;
     sc.gapless = {};  // (engine.open() drops a next track it was preparing)
     sc.openStartedAt = std::chrono::steady_clock::now();
     sc.opening = true;
@@ -1611,15 +1616,21 @@ void App::finishLoadMedia(int slot, const std::string& playlistError) {
             const std::string text = "Can't play " + std::filesystem::path(path).filename().string() + ": " + why;
             if (libraryStart && musicTabShown()) showNotice(text, true, VaultManager::isPrivatePath(path));
             else browser_.setStatus(text);
-            if (!fromQueue) browser_.setOpen(true);
-            // The share's login is missing or was refused (a password changed on the server, say):
-            // ask for it right here, and play the video once it works.
-            const bool loginWhy = why.find("(open the share in Files to sign in)") != std::string::npos;
-            const std::size_t cut = path.find_last_of('/');
-            if (loginWhy && isRemotePath(path) && cut != std::string::npos && !shareLogin_.active &&
-                !actionMenu_.visible && !textEntry_.active) {
-                openShareLogin(path.substr(0, cut), why.find("not accepted") != std::string::npos);
-                if (shareLogin_.active) shareLogin_.playAfter = path;
+            if (sc.openPlaylistStep) {
+                // A step of the screen's folder playlist nobody asked for: the reason shows on the
+                // screen itself; it opens no browser, login dialog or selection.
+                renderer_.setScreenTitle(slot, text, 8.0f, true);
+            } else {
+                if (!fromQueue) browser_.setOpen(true);
+                // The share's login is missing or was refused (a password changed on the server, say):
+                // ask for it right here, and play the video once it works.
+                const bool loginWhy = why.find("(open the share in Files to sign in)") != std::string::npos;
+                const std::size_t cut = path.find_last_of('/');
+                if (loginWhy && isRemotePath(path) && cut != std::string::npos && !shareLogin_.active &&
+                    !actionMenu_.visible && !textEntry_.active) {
+                    openShareLogin(path.substr(0, cut), why.find("not accepted") != std::string::npos);
+                    if (shareLogin_.active) shareLogin_.playAfter = path;
+                }
             }
         }
 #endif
@@ -1875,8 +1886,9 @@ void App::finishLoadMedia(int slot, const std::string& playlistError) {
         if (!sc.queue.empty()) sc.queue.clear();
     }
     // The loaded screen becomes the selected one (publishes its track lists and
-    // format to the settings / HUD). The queue moving on keeps the selection.
-    if (!fromQueue || slot == selectedScreen_) selectScreen(slot);
+    // format to the settings / HUD). The queue moving on keeps the selection, and so does a folder
+    // playlist step on another screen: it must not take over the UI at a video's end.
+    if ((!fromQueue && !sc.openPlaylistStep) || slot == selectedScreen_) selectScreen(slot);
     sc.seenDecoderChanges = sc.engine.decoderChanges();  // (open() itself is reported below)
     sc.earlyEndShown = false;
     static const char* const kProj[] = {"flat", "360", "180"};
@@ -1981,7 +1993,7 @@ void App::switchTracks(bool byLanguage) {
         cur().engine.setPreferredAudioStream(settings_.selectedAudioStream());
     }
     cur().engine.setPreferredVideoStream(settings_.selectedVideoStream());
-    loadMedia(cur().path);  // same file: keeps the preferences set above
+    loadMedia(cur().path, -1, false, false, true);  // a reload of the playing file: keeps the preferences set above
     cur().openSeekPos = pos;
     cur().openStartPaused = paused;
 }
@@ -7550,7 +7562,7 @@ bool App::applyFormat(int projection, int stereo) {
         sc.projection = projection;
         sc.stereo = stereo;
         sc.engine.setFrameSequentialMode(stereo == 3 ? 1 : 0);
-        loadMedia(sc.path, selectedScreen_);
+        loadMedia(sc.path, selectedScreen_, false, false, true);  // a reload: re-open where it was
         sc.openSeekPos = pos;
         sc.openStartPaused = paused;
         return true;
@@ -8306,6 +8318,12 @@ void App::askFreeDecoder(int slot, bool refused) {
                "Free Decoder",
                [this, slot, path] {
                    PIXELVR_LOG_INFO("Decoder question on screen %d answered: free the decoder", slot + 1);
+                   if (decoderFree_) {
+                       // (One free at a time: a question restored from under another one can be
+                       // answered while the first free is still running.)
+                       PIXELVR_LOG_INFO("Decoder question on screen %d: a free is already running", slot + 1);
+                       return;
+                   }
                    auto state = std::make_shared<std::atomic<int>>(0);
                    decoderFree_ = DecoderFree{state, slot, path};
                    std::thread([state] { state->store(MediaEngine::freeDecoderFromSteam() ? 1 : 2); }).detach();
@@ -8344,7 +8362,7 @@ void App::pollDecoderFree() {
     const bool paused = sc.engine.paused();
     decoderFreeAskedAt_ = std::chrono::steady_clock::now();  // a refusal again right away: no second dialog
     PIXELVR_LOG_INFO("Video decoder freed, reopening screen %d", job.slot + 1);
-    loadMedia(job.path, job.slot);
+    loadMedia(job.path, job.slot, false, false, true);  // a reload of the playing file, not a new open
     screens_[job.slot].openSeekPos = pos;
     screens_[job.slot].openStartPaused = paused;
     showNotice("Video decoder freed: playing with the hardware decoder");
@@ -8353,6 +8371,9 @@ void App::pollDecoderFree() {
 
 void App::askConfirm(const std::string& title, const std::string& text, const std::string& yesLabel,
                      std::function<void()> onYes, const std::string& noLabel, std::function<void()> onNo) {
+    // Stacking over an open question saves that question's whole state with the parent (pushMenuParent),
+    // so going back restores it; a question that replaces a dialog has nothing to save.
+    const bool overConfirm = actionMenu_.visible && actionMenu_.page == menupage::Confirm;
     if (actionMenu_.visible) pushMenuParent(menupage::Confirm);  // Cancel / B go back to that dialog
     else menuStack_.clear();
     confirmYes_ = std::move(onYes);
@@ -8360,7 +8381,9 @@ void App::askConfirm(const std::string& title, const std::string& text, const st
     confirmShownSerial_ = inputFrameSerial_;  // (not answered by a press this same frame still delivers)
     confirmFolderDl_ = false;
 #ifdef PIXELVR_HAVE_FREETYPE
-    if (confirmNetDelete_) browser_.cancelDeleteCheck();  // (another question replaces it)
+    // Stacked over a network delete question, its folder check keeps running under this one (the flag
+    // travels with the saved parent); a question that replaces it stops the check.
+    if (confirmNetDelete_ && !overConfirm) browser_.cancelDeleteCheck();
 #endif
     confirmNetDelete_ = false;
     confirmShareDelete_ = false;
@@ -8430,7 +8453,17 @@ void App::askShortcutDelete(int idx) {
 void App::pushMenuParent(int childPage) {
     if (!actionMenu_.visible) return;
     if (menuStack_.size() >= 4) menuStack_.erase(menuStack_.begin());  // (never this deep)
-    menuStack_.push_back({actionMenu_, childPage, pendingActionPath_});
+    MenuParent parent{actionMenu_, childPage, pendingActionPath_};
+    if (actionMenu_.page == menupage::Confirm) {  // a question stacked over this one must not lose it
+        parent.confirmYes = confirmYes_;
+        parent.confirmNo = confirmNo_;
+        parent.confirmShownSerial = confirmShownSerial_;
+        parent.confirmFolderDl = confirmFolderDl_;
+        parent.confirmNetDelete = confirmNetDelete_;
+        parent.confirmShareDelete = confirmShareDelete_;
+        parent.confirmEditorDelete = confirmEditorDelete_;
+    }
+    menuStack_.push_back(std::move(parent));
 }
 
 bool App::restoreMenuParent(int childPage) {
@@ -8440,6 +8473,15 @@ bool App::restoreMenuParent(int childPage) {
     actionMenu_ = std::move(parent.data);  // with the row that was highlighted
     actionMenu_.visible = true;
     pendingActionPath_ = parent.actionPath;
+    if (actionMenu_.page == menupage::Confirm) {  // the question this one stacked over, whole again
+        confirmYes_ = std::move(parent.confirmYes);
+        confirmNo_ = std::move(parent.confirmNo);
+        confirmShownSerial_ = parent.confirmShownSerial;
+        confirmFolderDl_ = parent.confirmFolderDl;
+        confirmNetDelete_ = parent.confirmNetDelete;
+        confirmShareDelete_ = parent.confirmShareDelete;
+        confirmEditorDelete_ = parent.confirmEditorDelete;
+    }
 #ifdef PIXELVR_HAVE_FREETYPE
     if (actionMenu_.page == menupage::ShareEditor) updateSmbModalMenu();  // its fields as they are now
 #endif
@@ -13341,9 +13383,17 @@ int App::run() {
                                 std::function<void()> yes = std::move(confirmYes_);
                                 confirmYes_ = nullptr;
                                 confirmNo_ = nullptr;  // (answered yes: the no callback is dropped)
-                                actionMenu_.visible = false;
-                                if (!menuStack_.empty() && menuStack_.back().childPage == menupage::Confirm) {
-                                    menuStack_.pop_back();  // answered: not back to where it was asked
+                                if (!menuStack_.empty() && menuStack_.back().childPage == menupage::Confirm &&
+                                    menuStack_.back().data.page == menupage::Confirm) {
+                                    // A question stacked over another question (the decoder question
+                                    // over an open dialog): answering it goes back to the one under
+                                    // it, with that one's own answer callbacks restored.
+                                    restoreMenuParent(menupage::Confirm);
+                                } else {
+                                    actionMenu_.visible = false;
+                                    if (!menuStack_.empty() && menuStack_.back().childPage == menupage::Confirm) {
+                                        menuStack_.pop_back();  // answered: not back to where it was asked
+                                    }
                                 }
                                 if (chosen == 0) {
                                     yes();

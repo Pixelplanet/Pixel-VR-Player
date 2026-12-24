@@ -2193,9 +2193,12 @@ static void testMovieFolders() {
     // screens are not asked, so their playlists survive an open on this one).
     check(!folderPlaylistEnds(false, true, false) && !folderPlaylistEnds(true, false, false) &&
               !folderPlaylistEnds(true, true, false) && !folderPlaylistEnds(false, false, true),
-          "a step within the folder, a reload of the same file and the Play Folder start keep the screen's playlist");
+          "a step within the folder, a reload of the file playing and the Play Folder start keep the screen's playlist");
     check(folderPlaylistEnds(false, false, false),
           "anything else opened on the screen ends its playlist: a file opened on its own inherits none");
+    // (App::loadMedia passes `sameFile && reload` as the first argument: the same file opened again
+    // from the browser is not a reload, so it ends the playlist like any other deliberate open - only
+    // a track / format change or the decoder-free reopen keeps it. The truth table above covers both.)
 
     // --- the fake share --------------------------------------------------------------------------------
     std::map<std::string, std::vector<FolderMediaEntry>> tree;

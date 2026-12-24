@@ -557,6 +557,17 @@ private:
         VulkanRenderer::ActionMenuData data;
         int childPage = -1;      // the page it was left for
         std::string actionPath;  // pendingActionPath_ of that page
+        // A Confirm page parent keeps its whole question state too: a question can stack over it
+        // (the decoder question, asked while another dialog is open), and going back must restore
+        // the question it interrupted - its answer callbacks above all, or the restored dialog's
+        // "yes" would fall through to whatever the Confirm page's default branch does.
+        std::function<void()> confirmYes;
+        std::function<void()> confirmNo;
+        uint64_t confirmShownSerial = 0;
+        bool confirmFolderDl = false;
+        bool confirmNetDelete = false;
+        bool confirmShareDelete = false;
+        bool confirmEditorDelete = false;
     };
     std::vector<MenuParent> menuStack_;
     void pushMenuParent(int childPage);   // before actionMenu_ turns into childPage
@@ -817,6 +828,7 @@ private:
         std::chrono::steady_clock::time_point openStartedAt{};
         bool openFromQueue = false;
         bool openSameFile = false;
+        bool openPlaylistStep = false;  // a step within the screen's folder playlist: leaves the UI alone
         bool openImmersive = false;  // what was known before opening says 180 / 360 (looksImmersive)
         bool openPlex = false;
         BrowserHost::PlexPlay openPlexPlay{};
@@ -1455,7 +1467,10 @@ private:
     // keeps the queue, and leaves open menus alone).
     // `playlistStep`: a step within the screen's "Play Folder" playlist (bumper, filmstrip, the end of
     // a video: App::playPlaylistItem) - it keeps that screen's playlist (folder_media.hpp).
-    void loadMedia(const std::string& path, int slot = -1, bool fromQueue = false, bool playlistStep = false);
+    // `reload`: the file playing is re-opened where it was (a track / format change, the decoder-free
+    // reopen) - not the same file opened again from the browser, which ends its folder playlist.
+    void loadMedia(const std::string& path, int slot = -1, bool fromQueue = false, bool playlistStep = false,
+                   bool reload = false);
     void cancelPendingOpen(int slot, bool wait = false);  // wait: join even a stuck open (exit only)
     bool startingDeferredLoad_ = false;  // the UI part of loadMedia already ran when it was requested
     // Tap-vs-hold gates for the bumpers: counted on release, and only when the bumper was not
