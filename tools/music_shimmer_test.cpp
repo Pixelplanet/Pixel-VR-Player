@@ -2865,6 +2865,9 @@ void lookAroundPictures(Rig& rig, const std::string& dir) {
 }
 
 int main(int argc, char** argv) {
+    // (browser_host.cpp re-runs /proc/self/exe with "--pvr-browser" to be the browser helper; a test
+    // binary is not one: exit at once instead of running the suite again with that as the scratch dir.)
+    if (argc > 1 && std::string(argv[1]) == "--pvr-browser") return 0;
     std::string outDir, dockDir, pictureDir, statsDir, libraryDir, barDir, headerDir, lookDir, hubDir;
     Still given;
     bool checks = false, inScene = false;

@@ -6134,6 +6134,9 @@ static void testOnlineLyricsReal(const std::string& home) {
 }
 
 int main(int argc, char** argv) {
+    // (browser_host.cpp re-runs /proc/self/exe with "--pvr-browser" to be the browser helper; a test
+    // binary is not one: exit at once instead of running the suite again with that as the scratch dir.)
+    if (argc > 1 && std::string(argv[1]) == "--pvr-browser") return 0;
     if (argc < 2) {
         std::printf("usage: music_test <scratch dir> [--online]\n");
         return 2;
@@ -6151,6 +6154,8 @@ int main(int argc, char** argv) {
     setenv("XDG_CACHE_HOME", (home + "/.cache").c_str(), 1);
     setenv("XDG_DATA_HOME", (home + "/.local/share").c_str(), 1);
 
+    bool online = false;
+    for (int i = 2; i < argc; ++i) online = online || std::string(argv[i]) == "--online";
     testPlayFolderMusic();
     testQueueOrderAndProbing();
     testTagProbing();
@@ -6203,8 +6208,6 @@ int main(int argc, char** argv) {
 #ifdef PIXELVR_HAVE_PULSE
     testHeardClock();
 #endif
-    bool online = false;
-    for (int i = 2; i < argc; ++i) online = online || std::string(argv[i]) == "--online";
     if (online) testOnlineLyricsReal(home);
 
     std::printf("\n%d checks, %d failed, %d skipped\n", checks, failures, skips);
