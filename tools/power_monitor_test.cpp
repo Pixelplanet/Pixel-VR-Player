@@ -16,9 +16,10 @@
 namespace fs = std::filesystem;
 using pixelvr::PowerMonitor;
 
-static int failures = 0;
+static int failures = 0, checks = 0;
 #define CHECK(c)                                                         \
     do {                                                                 \
+        ++checks;                                                        \
         if (!(c)) {                                                      \
             std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c);     \
             ++failures;                                                  \
@@ -195,6 +196,7 @@ int main(int argc, char** argv) {
     }
 
     fs::remove_all(root, ec);
+    std::printf("%d checks, %d failed\n", checks, failures);
     std::printf(failures ? "%d FAILED\n" : "all passed\n", failures);
     return failures ? 1 : 0;
 }
