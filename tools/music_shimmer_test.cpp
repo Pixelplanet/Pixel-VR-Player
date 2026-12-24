@@ -2443,6 +2443,8 @@ void hubPanel(Rig& rig, const std::string& dir, bool inScene) {
             view("waits_" + n);
         }
         MusicAppTest::textScale(r, 1.05f);
+        music(true, true);
+        settle();
         MusicAppTest::hover(r, VR::kMusicStripSeek);
         step();
         view(std::string("seek_105") + (curve > 0.0f ? "_wrap" : ""));
