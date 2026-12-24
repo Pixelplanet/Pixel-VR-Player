@@ -609,6 +609,9 @@ public:
     // picture's own aspect at the usual height), drawn edge to edge without the page card's rounded
     // corners, and never takes the laser as a web page would. Turning it off frees the texture.
     void setPictureSlot(int slot, bool on);
+    // 2D-to-3D can be switched on (its model is there): screens it can run on get an image with room for both
+    // views from the start, so switching it does not replace the image.
+    void setDepth3dAvailable(bool on) { depth3dAvailable_ = on; }
     // Frees a picture slot's still texture while the screen goes on showing a clip from the video path
     // (a .webm slide): the video is drawn once no web texture covers it. The flags stay; the next still
     // makes the texture again.
@@ -682,7 +685,9 @@ public:
     static constexpr int kMusicStripArrow = 105;
     // The strip's seek bar (gfx/dock_layout.hpp kStripSeek): a click seeks there, a drag on release.
     static constexpr int kMusicStripSeek = 106;
-    // Where the laser is along the strip's seek bar (0..1, clamped), while it is anywhere on the dock's
+    // The strip the laser can reach is the hub's (the hub is open), not the dock's.
+    bool musicStripAtHub() const { return hubPanelVisible(); }
+    // Where the laser is along that strip's seek bar (0..1, clamped), while it is anywhere on the panel's
     // plane (a drag may leave the bar). False: the laser is not on the panel plane.
     bool musicStripSeekFracAtPointer(float& frac) const;
     void setMiniPlayer(const MiniPlayer& player) { miniPlayer_ = player; }
@@ -1690,6 +1695,7 @@ private:
     bool createDepthGrabResources(VideoSlot& v);
     void destroyDepthGrabResources(VideoSlot& v);
     void writeDepthDescriptors(VideoSlot& v);
+    bool depth3dAvailable_ = false;           // setDepth3dAvailable()
     bool depth3dEligibleSlot(int slot) const;  // flat, mono, no still / page / music player
     bool depth3dActive(int slot) const;
     bool depth3dPending(int slot) const;    // asked for, the map / fade-in not there yet
@@ -1767,19 +1773,21 @@ private:
         bool picture3d = false;     // a still picture with a view per eye, side by side
         int wantW = 0;              // texels wanted across ONE view (angular size), for the resolve size
         bool halfResolve = false;   // the video is converted at half size for this layer
-        // A picture screen (setPictureSlot) keeps ONE swapchain across slide changes, flat <-> 3D and
-        // across shapes: a capacity that holds the sizes its slides have needed so far. Each slide
-        // draws into the sub-rect contentW x contentH at the image's top-left and submits exactly
+        // A screen keeps ONE swapchain across slide changes, flat <-> 3D and across shapes: a capacity
+        // that holds the sizes it has needed so far (with room for the two views of 2D-to-3D where that can
+        // be switched on). The content draws into the sub-rect contentW x contentH at the image's top-left and submits exactly
         // that rect as imageRect; the copy clears the whole image first, so everything outside the
-        // rect is defined too (also after a larger slide was in the same image). Grown only when a
-        // slide really needs more; freed when the screen closes or stops being a picture screen.
-        // 0 x 0: not a picture screen (the whole image is the rect, as before).
+        // rect is defined too (also after a larger slide was in the same image). Grown only when the
+        // content really needs more; a picture screen's is freed when it stops being one.
         int32_t contentW = 0, contentH = 0;
+        bool content3d = false;     // contentW is two views side by side made by 2D-to-3D
         // The rect the last recorded copy drew - submitted as imageRect, so the compositor never
-        // samples outside what was drawn (0 x 0: the whole image). hasImage: any copy has been
+        // samples outside what was drawn - and how it is cut into views. hasImage: any copy has been
         // recorded into this swapchain at all; until then the layer is not submitted (a fresh
         // swapchain's images are undefined until drawn).
         int32_t shownW = 0, shownH = 0;
+        StereoMode shownStereo = StereoMode::Mono;
+        bool shown3d = false;       // (the views were made by 2D-to-3D: never swapped)
         bool hasImage = false;
         // A maximized music player's image: what it shows (musicScreenContentKey), the part of the image
         // it fills. The compositor filters without mips, so the image follows the screen's angular size

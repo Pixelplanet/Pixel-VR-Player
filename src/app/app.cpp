@@ -10173,6 +10173,7 @@ int App::run() {
             const auto feedT0 = std::chrono::steady_clock::now();
 #ifdef PIXELVR_ENABLE_DEPTH3D
             releaseIneligibleDepth3DOwner();
+            renderer_.setDepth3dAvailable(depth3dModelUsable());
             const Depth3DParams depth3dParams = depth3dEffectiveParams();
 #endif
             for (int slot = 0; slot < VulkanRenderer::kMaxVideoSlots; ++slot) {
@@ -13960,12 +13961,13 @@ int App::run() {
                     }
                 }
             }
-            // The dock strip's seek bar follows the laser while the trigger is held; the seek lands on
+            // The music strip's seek bar (the dock's or the hub's) follows the laser while the trigger is held; the seek lands on
             // release (one seek per drag, as on the dock's timeline).
             if (stripSeeking_) {
                 ScreenState& bgs = screens_[kBackgroundMusicSlot];
                 const bool live = backgroundRestoreSlot_ >= 0 && bgs.open && !bgs.opening && !bgs.musicNetworkPaused;
-                if (live && in.selectHeld) {
+                // (The hub opened or closed meanwhile: that bar is gone, the last place counts.)
+                if (live && in.selectHeld && renderer_.musicStripAtHub() == stripSeekAtHub_) {
                     float f = 0.0f;
                     if (renderer_.musicStripSeekFracAtPointer(f)) stripSeekFrac_ = f;
                     lastControllerActivity_ = std::chrono::steady_clock::now();  // (the dock stays while dragged)
@@ -13986,6 +13988,7 @@ int App::run() {
                     if (bgs.open && !bgs.opening && !bgs.musicNetworkPaused && bgs.engine.duration() > 0.0 &&
                         renderer_.musicStripSeekFracAtPointer(f)) {
                         stripSeeking_ = true;
+                        stripSeekAtHub_ = renderer_.musicStripAtHub();
                         stripSeekFrac_ = f;
                         xr_.triggerHaptic(renderer_.pointerHand() == 0 ? 0 : 1, 0.015f, 0.0f, 0.4f);
                     }

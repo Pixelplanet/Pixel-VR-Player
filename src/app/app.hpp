@@ -1100,6 +1100,7 @@ private:
     bool musicPanelVolumeDrag_ = false;  // trigger held on its volume bar
     // The dock strip's seek bar (background music): trigger held on it, the seek lands on release.
     bool stripSeeking_ = false;
+    bool stripSeekAtHub_ = false;  // (dragged on the hub's strip, not the dock's)
     float stripSeekFrac_ = 0.0f;
     // A playlist file opened for the side panel, read on a worker (pollPanelPlaylistOpen takes it).
     struct PanelPlaylistOpen {

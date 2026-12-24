@@ -52,6 +52,8 @@
     of the main menu while music plays, on every page, so songs you add in Files appear there at
     once. The button at the right end of the menu's music strip slides the panel out or in, as on
     the dock. **Stop** is now left of the playback buttons, a little apart.
+  - **A timeline in the main menu's music strip:** the strip at the bottom of the main menu now has
+    the same layout as the one on the dock, with a seek bar and the time. Click or drag to seek.
   - **Clearer buttons:** the tabs of the side panel have an icon and a word each.
 - **2D-to-3D (experimental).** Off until you turn it on; the depth model is included (the
   download is about 12 MB larger). Turns eligible flat mono videos and flat pictures into
@@ -108,6 +110,8 @@
   (each eye saw both views while the depth state of the previous video was still set), and the screen
   number and the title pill are drawn in each eye's half while the depth map is on its way instead of
   once across the seam between the eyes.
+- The same flash when 2D to 3D was switched on or off, or moved to another screen, should be gone too:
+  a video screen now keeps its image as well, with room for both eyes from the start.
 - Play Folder: opening something on one screen no longer ends the folder playlist of the other
   screens - each screen's folder queue ends only when something else opens on that screen. A step of
   a screen's folder playlist (the next video at a video's end, a bumper tap) no longer takes over the

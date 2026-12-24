@@ -4271,7 +4271,8 @@ static void testMusicPanelLayout(bool library) {
     }
 }
 
-// The hub's Now Playing strip: [Stop]   [Previous] [Play] [Next] ... [panel button], hit where they are drawn.
+// The hub's Now Playing strip: [cover, title] [seek bar] time [Stop]   [Previous] [Play] [Next] [panel button], hit
+// where they are drawn.
 static void testHubStrip() {
     std::printf("== The hub's Now Playing strip\n");
     namespace hs = hub_strip;
@@ -4287,23 +4288,39 @@ static void testHubStrip() {
             const dl::StripHit h = hs::hitTest(x, y);
             onStrip = onStrip && h.onStrip;
             if (h.id < 0) continue;
-            auto it = std::find_if(spans.begin(), spans.end(), [&](const Span& s) { return s.id == h.id; });
+            // (The panel button's action has two targets: the cover / title and the button itself.)
+            auto it = std::find_if(spans.begin(), spans.end(), [&](const Span& s) { return s.id == h.id && x - s.r < 0.002f; });
             if (it == spans.end()) it = spans.insert(spans.end(), Span{h.id});
             it->l = std::min(it->l, x), it->r = std::max(it->r, x), it->b = std::min(it->b, y), it->t = std::max(it->t, y);
         }
     }
-    const int order[] = {hs::kStop, dl::kStripPrevious, dl::kStripPlayPause, dl::kStripNext, dl::kStripArrow};
-    bool same = spans.size() == 5, apart = true, big = true;
-    for (std::size_t i = 0; same && i < 5; ++i) {
+    const int order[] = {dl::kStripArrow, dl::kStripSeek, hs::kStop, dl::kStripPrevious, dl::kStripPlayPause, dl::kStripNext, dl::kStripArrow};
+    bool same = spans.size() == 7, apart = true, big = true;
+    for (std::size_t i = 0; same && i < 7; ++i) {
         same = spans[i].id == order[i];
         apart = apart && (i == 0 || spans[i].l > spans[i - 1].r);
         big = big && spans[i].r - spans[i].l >= dl::kVrMinTargetH - 0.002f && spans[i].t - spans[i].b >= dl::kVrMinTargetH - 0.002f;
     }
-    check(same && apart, "from the left: Stop, Previous, Play, Next, the panel button; none over another");
+    check(same && apart, "from the left: the cover and title, the seek bar, Stop, Previous, Play, Next, the panel button; none over another");
     check(big && onStrip, "each at least the smallest VR target; the bare strip catches the laser");
-    check(same && spans[1].l - spans[0].r >= hs::kStopGap - 0.002f && spans[1].l - spans[0].r > 3.0f * (spans[2].l - spans[1].r),
+    check(same && spans[3].l - spans[2].r >= hs::kStopGap - 0.002f && spans[3].l - spans[2].r > 3.0f * (spans[4].l - spans[3].r),
           "Stop stands apart from Previous");
-    check(same && spans[4].r > hs::kHubHalfW - 0.002f, "the panel button's target reaches the hub's right edge");
+    check(same && spans[6].r > hs::kHubHalfW - 0.002f, "the panel button's target reaches the hub's right edge");
+    {
+        const float mid = 0.5f * (hs::kTrackL + hs::kTrackR);
+        const dl::StripHit h = hs::hitTest(mid, hs::kCy);
+        check(h.id == dl::kStripSeek && std::fabs(h.seekFrac - 0.5f) < 1e-4f && hs::seekFrac(hs::kTrackL) == 0.0f &&
+                  std::fabs(hs::seekFrac(hs::kTrackR) - 1.0f) < 1e-5f && hs::seekFrac(-5.0f) == 0.0f && hs::seekFrac(5.0f) == 1.0f,
+              "the seek bar says where on it the laser is, a drag past an end holds the end");
+        const dl::StripHit none = hs::hitTest(mid, hs::kCy, false);
+        check(none.onStrip && none.id == -1, "without a known length there is no seek bar to hit");
+        // The dock's strip with a screen open, shifted to the hub's edges: the same places.
+        check(std::fabs((hs::kHubHalfW - hs::kPanelBtnX) - (dl::kDockHalfW - dl::kMusicStripPanelBtnX)) < 1e-5f &&
+                  std::fabs((hs::kHubHalfW + hs::kCoverX) - (dl::kDockHalfW + dl::kMusicStripCoverX)) < 1e-5f &&
+                  std::fabs((hs::kBtnX[3] - hs::kBtnX[1]) - (dl::kMusicStripBtnX[2] - dl::kMusicStripBtnX[0])) < 1e-5f &&
+                  hs::kH == dl::kMusicStripH,
+              "cover, buttons and height are the dock strip's");
+    }
     check(!hs::hitTest(0.0f, -hs::kHubHalfH + 0.002f).onStrip && !hs::hitTest(0.0f, hs::kBottom - 0.002f).onStrip &&
               !hs::hitTest(hs::kHubHalfW + 0.002f, hs::kCy).onStrip,
           "nothing outside it");

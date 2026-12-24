@@ -2223,6 +2223,33 @@ void hubPanel(Rig& rig, const std::string& dir, bool inScene) {
             return ok && r.pointerButton() == -1;
         };
         check(strip(), "the laser finds each button of the strip, nothing between Stop and Previous" + tag);
+        // The strip's seek bar: hit along its length, the place follows the laser also off the strip (a drag),
+        // gone while the track's length is not known.
+        {
+            bool found = true, follows = true;
+            for (const float at : {0.02f, 0.25f, 0.5f, 0.75f, 0.98f}) {
+                const float x = hs::kTrackL + at * (hs::kTrackR - hs::kTrackL);
+                for (const float dy : {-0.03f, 0.0f, 0.03f}) {
+                    float f = -1.0f;
+                    aim(x, hs::kCy + dy);
+                    found = found && r.pointerButton() == VR::kMusicStripSeek && r.musicStripAtHub() &&
+                            r.musicStripSeekFracAtPointer(f) && std::fabs(f - at) < 0.01f;
+                }
+                float f = -1.0f;
+                aim(x, 0.1f);
+                follows = follows && r.pointerButton() != VR::kMusicStripSeek && r.musicStripSeekFracAtPointer(f) && std::fabs(f - at) < 0.01f;
+            }
+            check(found, "the laser finds the strip's seek bar and the place on it" + tag);
+            check(follows, "a drag that leaves the strip still follows the laser" + tag);
+            aim(0.5f * (hs::kTextL + hs::kTextR), hs::kCy);
+            check(r.pointerButton() == VR::kMusicStripArrow, "the cover and title act as the panel button, as on the dock" + tag);
+            VR::MiniPlayer unknown = mini;
+            unknown.duration = unknown.elapsed = 0.0;
+            r.setMiniPlayer(unknown);
+            aim(0.5f * (hs::kTrackL + hs::kTrackR), hs::kCy);
+            check(r.pointerButton() == -1, "no seek bar while the track's length is not known" + tag);
+            r.setMiniPlayer(mini);
+        }
         const dl::Rect pr = hs::panelRect();
         const auto sweep = [&](bool out) {  // the panel, the gap, the hub's right edge
             bool ok = true;
@@ -2409,6 +2436,9 @@ void hubPanel(Rig& rig, const std::string& dir, bool inScene) {
             MusicAppTest::hover(r, -1);
         }
         MusicAppTest::textScale(r, 1.05f);
+        MusicAppTest::hover(r, VR::kMusicStripSeek);
+        step();
+        view(std::string("seek_105") + (curve > 0.0f ? "_wrap" : ""));
         MusicAppTest::setDrawer(r, 0.5f);
         MusicAppTest::hover(r, hs::kStop);
         step();

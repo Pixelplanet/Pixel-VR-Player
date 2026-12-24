@@ -3653,6 +3653,7 @@ void VulkanRenderer::setPictureSlot(int slot, bool on) {
             retireLayerTargets(L.targets);
             xr_->destroyLayerSwapchain(L.sc);
             L.contentW = L.contentH = L.shownW = L.shownH = 0;
+            L.content3d = false;
             L.hasImage = false;
             L.drawnSerial = 0;
             L.drawnBadge = L.drawnOverlay = -1;
@@ -4709,10 +4710,11 @@ void VulkanRenderer::updatePointer() {
             }
         }
 
-        // 1b. The hub's Now Playing strip under its bottom edge (background music): Stop, |< || >|, the side
-        // panel's button; the bare strip catches the laser.
+        // 1b. The hub's Now Playing strip under its bottom edge (background music): the seek bar, Stop,
+        // |< || >|, the side panel's button (the cover / title zone too); the bare strip catches the laser.
         if (hubOpen && panelHit && miniPlayer_.active) {
-            if (const dock::StripHit sh = hub_strip::hitTest(hx, hyy); sh.onStrip) {
+            if (const dock::StripHit sh = hub_strip::hitTest(hx, hyy, miniPlayer_.duration > 0.0);
+                sh.onStrip) {
                 hitHere(world.x, world.y, world.z);
                 pointerButton_ = sh.id;
                 break;
@@ -6648,7 +6650,8 @@ bool VulkanRenderer::renderMusicScreenLayer(XrContext& xr, int slot, const XrVie
     }
     L.musicW = newW;
     L.musicH = newH;
-    L.drawnSerial = 0;  // (a video or page in this slot later copies its frame again)
+    L.drawnSerial = 0;  // (a video or page in this slot later copies its frame again, and shows only then)
+    L.hasImage = false;
     L.web = false;
     touchMusicRowCovers(slot);
 
@@ -6724,6 +6727,8 @@ void VulkanRenderer::renderLayersAfter(XrContext& xr, const XrView* views, uint3
         uint64_t oldSerial = 0;
         int oldBadge = -1, oldOverlay = -1;
         int32_t oldShownW = 0, oldShownH = 0;
+        StereoMode oldStereo = StereoMode::Mono;
+        bool old3d = false;
         bool oldHasImage = false;
     };
     std::vector<Pending> copies;
@@ -6867,11 +6872,14 @@ void VulkanRenderer::renderLayersAfter(XrContext& xr, const XrView* views, uint3
             }
         }
         // Hysteresis: keep the current size until the wanted size is clearly past a step (10% up,
-        // 15% under the step below), not every time the viewer sways across a boundary. On a picture
-        // screen the "current size" is the content sub-rect, not the capacity image (which is kept).
-        const bool picCapacity = pictureSlots_[slot];
-        const int32_t curW = picCapacity && L.contentW > 0 ? L.contentW : L.sc.width;
-        const int32_t curH = picCapacity && L.contentH > 0 ? L.contentH : L.sc.height;
+        // 15% under the step below), not every time the viewer sways across a boundary. The "current
+        // size" is the content sub-rect, not the capacity image (which is kept).
+        const bool pictureScreen = pictureSlots_[slot];
+        // (2D-to-3D switched since: the same size per view, in one view or two. So a switch never lands on
+        // another step just because the wanted size lies near one.)
+        int32_t curW = L.contentW;
+        const int32_t curH = L.contentH;
+        if (L.content3d != depth3d) curW = depth3d ? curW * 2 : curW / 2;
         if (L.sc.handle != XR_NULL_HANDLE && curW > 0 && curW <= std::max(srcW, kMinUiW)) {
             const int cur = curW;
             int lower = 0;
@@ -6887,59 +6895,53 @@ void VulkanRenderer::renderLayersAfter(XrContext& xr, const XrView* views, uint3
         }
         tw &= ~1;
         const int th = std::max(2, static_cast<int>(std::lround(static_cast<double>(tw) * srcH / srcW)) & ~1);
-        if (picCapacity) {
-            // One swapchain across slide changes: the content draws into a sub-rect of it. Grow only
-            // when the slide needs more than the capacity holds (width snapped up a step, height with
-            // an eighth of headroom, so ordinary shape changes fit); never shrinks here.
-            L.contentW = tw;
-            L.contentH = th;
-            if (L.sc.handle == XR_NULL_HANDLE || L.sc.width < tw || L.sc.height < th) {
-                int32_t cw = std::max<int32_t>(L.sc.width, tw);
-                int32_t ch = std::max<int32_t>(L.sc.height, th + th / 8);
+        // One swapchain for all this screen shows: the content draws into a sub-rect of it, and only that
+        // rect is submitted. A new swapchain is what could show as a green flash in the picture's lower
+        // right (slide changes, 2D-to-3D switched on or off: every one of them made one), so none is made
+        // while the old one is large enough - and where 2D-to-3D can be switched on, there is room for its
+        // two views from the start (up to kMaxReserve texels: past that the first switch grows it).
+        constexpr int64_t kMaxReserve = 20LL * 1024 * 1024;  // (8192 x 2304 fits)
+        L.contentW = tw;
+        L.contentH = th;
+        L.content3d = depth3d;
+        int32_t needW = tw;
+        if (!depth3d && depth3dAvailable_ && (web ? pictureScreen : depth3dEligibleSlot(slot)) && 2 * tw <= 8192 &&
+            2LL * tw * th <= kMaxReserve) {
+            needW = 2 * tw;
+        }
+        const bool tooSmall = L.sc.handle == XR_NULL_HANDLE || L.sc.width < needW || L.sc.height < th;
+        // (A screen made far smaller gives the memory back; a picture screen when it closes, setPictureSlot.)
+        const bool tooLarge = !tooSmall && !pictureScreen &&
+                              static_cast<int64_t>(L.sc.width) * L.sc.height > 4LL * needW * th + 1024LL * 1024;
+        if (tooSmall || tooLarge) {
+            int32_t cw = tooLarge ? needW : std::max<int32_t>(L.sc.width, needW);
+            int32_t ch = tooLarge ? th : std::max<int32_t>(L.sc.height, th);
+            if (pictureScreen) {  // (slides of many shapes: the width up a step, an eighth more height)
                 for (int stp : kSteps) {
                     if (stp >= cw) { cw = stp; break; }
                 }
-                cw &= ~1;
-                ch = std::max(2, ch & ~1);
-                ViewTargets oldTargets = std::move(L.targets);
-                L.targets = ViewTargets{};
-                if (!xr.createLayerSwapchain(static_cast<int64_t>(colorFormat_), static_cast<uint32_t>(cw),
-                                             static_cast<uint32_t>(ch), L.sc) ||
-                    !createLayerTargets(L.sc, L.targets)) {
-                    xr.destroyLayerSwapchain(L.sc);
-                    destroyLayerTargets(L.targets);
-                    retireLayerTargets(oldTargets);
-                    screenLayerLive_[slot] = false;
-                    continue;
-                }
-                // The old image goes by frame count, not by idling the device (retired_swapchains.hpp).
-                retireLayerTargets(oldTargets);
-                L.drawnSerial = 0;
-                L.drawnBadge = L.drawnOverlay = -1;
-                L.shownW = L.shownH = 0;
-                L.hasImage = false;
-                PIXELVR_LOG_INFO("Picture screen %d: layer capacity %dx%d (slide %dx%d)", slot + 1, cw, ch, tw, th);
+                ch = std::max<int32_t>(ch, th + th / 8);
             }
-        } else if (L.sc.handle == XR_NULL_HANDLE || L.sc.width != tw || L.sc.height != th) {
-            // Not a picture screen: the image is exactly the wanted size, but the replaced one goes by
-            // frame count like a picture screen's capacity (retireLayerTargets), never by idling the
-            // device - a video screen growing as the viewer walks up must not stall every screen.
+            cw = (cw + 1) & ~1;
+            ch = (ch + 1) & ~1;
             ViewTargets oldTargets = std::move(L.targets);
             L.targets = ViewTargets{};
-            if (!xr.createLayerSwapchain(static_cast<int64_t>(colorFormat_), static_cast<uint32_t>(tw),
-                                         static_cast<uint32_t>(th), L.sc) ||
-                !createLayerTargets(L.sc, L.targets)) {
-                xr.destroyLayerSwapchain(L.sc);
-                destroyLayerTargets(L.targets);
-                retireLayerTargets(oldTargets);
-                screenLayerLive_[slot] = false;
-                continue;
-            }
+            const bool made = xr.createLayerSwapchain(static_cast<int64_t>(colorFormat_), static_cast<uint32_t>(cw),
+                                                      static_cast<uint32_t>(ch), L.sc) &&
+                              createLayerTargets(L.sc, L.targets);
+            // The old image goes by frame count, not by idling the device (retired_swapchains.hpp).
             retireLayerTargets(oldTargets);
             L.drawnSerial = 0;
             L.drawnBadge = L.drawnOverlay = -1;
             L.shownW = L.shownH = 0;
             L.hasImage = false;  // (a fresh image: not submitted until a copy has been recorded into it)
+            if (!made) {
+                xr.destroyLayerSwapchain(L.sc);
+                destroyLayerTargets(L.targets);
+                screenLayerLive_[slot] = false;
+                continue;
+            }
+            PIXELVR_LOG_INFO("Screen %d: layer capacity %dx%d (shows %dx%d)", slot + 1, cw, ch, tw, th);
         }
         L.web = web;
         L.picture3d = picture3d;
@@ -6952,21 +6954,24 @@ void VulkanRenderer::renderLayersAfter(XrContext& xr, const XrView* views, uint3
                                         : badge | (static_cast<int>(st) << 8) |
                                               (themeAccentKey() << 12);
         const int overlayKey = screenOverlayKey(slot);
-        // A picture screen also re-copies when its sub-rect changes (flat <-> 3D, another shape):
-        // the image is kept, but what is drawn into it changes.
-        const bool rectChanged = picCapacity && (L.shownW != L.contentW || L.shownH != L.contentH);
+        // Also when the sub-rect or its layout changes (flat <-> 3D, another shape): the image is kept,
+        // but what is drawn into it changes.
+        const bool rectChanged = L.shownW != L.contentW || L.shownH != L.contentH || L.shownStereo != st ||
+                                 L.shown3d != depth3d;
         if (L.drawnSerial != frameSerial_[slot] || L.drawnBadge != badgeKey || L.drawnOverlay != overlayKey ||
             rectChanged) {
             uint32_t idx = 0;
             if (xr.acquireLayerImage(L.sc, idx) && idx < L.targets.framebuffers.size()) {
                 Pending p{slot, idx, badge};
-                p.rectW = picCapacity ? L.contentW : 0;
-                p.rectH = picCapacity ? L.contentH : 0;
+                p.rectW = L.contentW;
+                p.rectH = L.contentH;
                 p.oldSerial = L.drawnSerial;
                 p.oldBadge = L.drawnBadge;
                 p.oldOverlay = L.drawnOverlay;
                 p.oldShownW = L.shownW;
                 p.oldShownH = L.shownH;
+                p.oldStereo = L.shownStereo;
+                p.old3d = L.shown3d;
                 p.oldHasImage = L.hasImage;
                 copies.push_back(p);
                 L.drawnSerial = frameSerial_[slot];
@@ -6976,10 +6981,10 @@ void VulkanRenderer::renderLayersAfter(XrContext& xr, const XrView* views, uint3
                 }
                 L.drawnBadge = badgeKey;
                 L.drawnOverlay = overlayKey;
-                if (picCapacity) {
-                    L.shownW = L.contentW;
-                    L.shownH = L.contentH;
-                }
+                L.shownW = L.contentW;
+                L.shownH = L.contentH;
+                L.shownStereo = st;
+                L.shown3d = depth3d;
                 L.hasImage = true;
             }
         }
@@ -6992,10 +6997,12 @@ void VulkanRenderer::renderLayersAfter(XrContext& xr, const XrView* views, uint3
         cl.swapchain = L.sc.handle;
         cl.screenSlot = slot;  // (so a failed copy can leave this frame's layers out, see rollbackCopies)
         // One layer per eye for 3D content: each eye sees its half of the frame.
-        // The rect is what the last recorded copy drew (a picture screen's sub-rect in its capacity
-        // image; 0: the whole image) - never more, so the compositor never samples undrawn texels.
-        const int32_t fullW = L.shownW > 0 ? L.shownW : L.sc.width;
-        const int32_t fullH = L.shownH > 0 ? L.shownH : L.sc.height;
+        // The rect and its layout are what the last recorded copy drew into the capacity image (also when
+        // no image could be had for a new copy this frame) - never more, so the compositor never samples
+        // undrawn texels or halves of another layout.
+        const int32_t fullW = L.shownW;
+        const int32_t fullH = L.shownH;
+        const StereoMode shownSt = L.shownStereo;
         // Letterbox: each eye's view loses the same share of rows at its top and bottom.
         const float lb = 0.0f;  // (letterbox: cropped in the copy, the image holds only the picture)
         auto cropRows = [&](XrRect2Di r) {
@@ -7058,25 +7065,25 @@ void VulkanRenderer::renderLayersAfter(XrContext& xr, const XrView* views, uint3
                 }
             }
         };
-        if (st == StereoMode::Mono) {
+        if (shownSt == StereoMode::Mono) {
             cl.imageRect = cropRows({{0, 0}, {fullW, fullH}});
             out.push_back(cl);
             addProgressBar();
         } else {
             for (int eye = 0; eye < 2; ++eye) {
                 // (Swap Left/Right Eye is for files with their views stored swapped, not for views made here.)
-                const int half = depth3dEyeHalf(eye, swapEyes_, depth3d);
+                const int half = depth3dEyeHalf(eye, swapEyes_, L.shown3d);
                 CompositionLayer e = cl;
                 e.eye = (eye == 0) ? XR_EYE_VISIBILITY_LEFT : XR_EYE_VISIBILITY_RIGHT;
                 // A little is left out along the seam between the two views, and the same at the view's
                 // other side (both eyes keep the same shape): the compositor's filtering mixes in the
                 // other view's first column there, and many 3D encodes have a black column or two at
                 // the seam - both showed as a dark line down one side of the screen.
-                if (picture3d) {
+                if (web && L.shown3d) {
                     // (Its copy has a transparent border round each view: nothing to leave out, and the
                     // picture keeps its size and its soft edges when 3D is switched.)
                     e.imageRect = {{half * (fullW / 2), 0}, {fullW / 2, fullH}};
-                } else if (st == StereoMode::SideBySide) {
+                } else if (shownSt == StereoMode::SideBySide) {
                     const int32_t in = std::clamp<int32_t>(static_cast<int32_t>(std::lround(fullW * 0.0015f)), 2, 12);
                     e.imageRect = cropRows({{half * (fullW / 2) + in, 0}, {fullW / 2 - 2 * in, fullH}});
                 } else {
@@ -7272,6 +7279,8 @@ void VulkanRenderer::renderLayersAfter(XrContext& xr, const XrView* views, uint3
             L.drawnOverlay = p.oldOverlay;
             L.shownW = p.oldShownW;
             L.shownH = p.oldShownH;
+            L.shownStereo = p.oldStereo;
+            L.shown3d = p.old3d;
             L.hasImage = p.oldHasImage;
         }
         out.erase(std::remove_if(out.begin(), out.end(),
@@ -7644,7 +7653,7 @@ void VulkanRenderer::recordScreenCopy(int slot, const ScreenLayer& L, uint32_t i
     rp.clearValueCount = 1;
     rp.pClearValues = &clear;
     vkCmdBeginRenderPass(commandBuffer_, &rp, VK_SUBPASS_CONTENTS_INLINE);
-    // A picture screen draws into a sub-rect of its capacity image (rectW/rectH, anchored at the
+    // The content goes into a sub-rect of the screen's capacity image (rectW/rectH, anchored at the
     // image's top left); the render pass above still clears the whole image, so everything outside
     // the rect is defined too.
     const int32_t rw = rectW > 0 ? rectW : L.targets.width;
@@ -9509,6 +9518,40 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
         const float lean = hov ? (open ? -dl::kPanelIconChevronLean : dl::kPanelIconChevronLean) : 0.0f;
         drawUiElement(vpPanel, dx + dl::kPanelIconChevronX + lean, sCy, dl::panelIconChevronHw(e),
                       dl::kPanelIconChevronH, UiShape::Chevron, (hov || open) ? themeTextCol : textSecondaryCol);
+    };
+    // A Now Playing strip's seek bar (the dock's, the hub's) from tl to tr: a timeline, a click seeks there, a
+    // drag lands on release. Under the laser or while dragged it thickens, shows a knob at the play position and
+    // a faint mark where a click would seek. Nothing while the track's length is not known.
+    auto drawMusicSeekBar = [&](float tl, float tr, float sCy) {
+        namespace dl = dock;
+        if (miniPlayer_.duration <= 0.0) return;
+        const bool seekHov = pointerButton_ == kMusicStripSeek;
+        const bool seekLit = seekHov || miniPlayer_.seeking;
+        const float th = seekLit ? dl::kMusicStripTrackHoverHh : dl::kMusicStripTrackHh;
+        drawUiElement(vpPanel, 0.5f * (tl + tr), sCy, 0.5f * (tr - tl), th, UiShape::RoundedBox, tok::kTrack.data(),
+                      1.0f);
+        const float f = static_cast<float>(std::clamp(miniPlayer_.elapsed / miniPlayer_.duration, 0.0, 1.0));
+        if (f > 0.002f) {
+            const float fw = 0.5f * (tr - tl) * f;
+            drawUiElement(vpPanel, tl + fw, sCy, fw, th, UiShape::RoundedBox, themeAccentCol, 1.0f);
+        }
+        float hf = 0.0f;
+        if (seekHov && !miniPlayer_.seeking && musicStripSeekFracAtPointer(hf)) {
+            const float mark[4] = {1.0f, 1.0f, 1.0f, 0.55f};
+            drawUiElement(vpPanel, tl + (tr - tl) * hf, sCy, 0.0020f, 2.4f * th, UiShape::RoundedBox, mark, 1.0f);
+        }
+        if (seekLit) {
+            const float kx = tl + (tr - tl) * f, kr = dl::kMusicStripKnobR;
+            const float glow[4] = {themeAccentCol[0], themeAccentCol[1], themeAccentCol[2], tok::kGlowAlpha};
+            drawGlow(vpPanel, kx, sCy, kr, kr, tok::kGlowSpread, glow);
+            const float knobRim[4] = {1.0f, 1.0f, 1.0f, 0.90f};
+            drawUiElement(vpPanel, kx, sCy, kr, kr, UiShape::RoundedBox, themeAccentCol, 1.0f, 0.18f, knobRim);
+        }
+    };
+    // The time beside it ("1:48 / 4:12").
+    auto musicStripTime = [&] {
+        return format_time(std::clamp(miniPlayer_.elapsed, 0.0, miniPlayer_.duration)) + " / " +
+               format_time(miniPlayer_.duration);
     };
     // Any interactive element in one of its states (tok::look): glow first, then the box.
     auto drawControl = [&](const Mat4& vp, const UiRect& r, tok::State st, float radiusM = tok::kRadiusPill,
@@ -12343,36 +12386,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                 vkCmdDraw(commandBuffer_, bendR > 0.0f ? 6 * kThumbBendSegments : 6, 1, 0, 0);
                 bindPipe(uiPipeline_);
             }
-            // The seek bar (a timeline: a click seeks there, a drag lands on release). Under the laser or
-            // while dragged it thickens, shows a knob at the play position and a faint mark where a click
-            // would seek.
-            if (miniPlayer_.duration > 0.0) {
-                const float tl = dl::kMusicStripTrackL, tr = dl::musicStripTrackR(miniPlayer_.showTransport);
-                const bool seekHov = pointerButton_ == kMusicStripSeek;
-                const bool seekLit = seekHov || miniPlayer_.seeking;
-                const float th = seekLit ? dl::kMusicStripTrackHoverHh : dl::kMusicStripTrackHh;
-                drawUiElement(vpPanel, 0.5f * (tl + tr), sCy, 0.5f * (tr - tl), th, UiShape::RoundedBox,
-                              tok::kTrack.data(), 1.0f);
-                const float f = static_cast<float>(std::clamp(miniPlayer_.elapsed / miniPlayer_.duration, 0.0, 1.0));
-                if (f > 0.002f) {
-                    const float fw = 0.5f * (tr - tl) * f;
-                    drawUiElement(vpPanel, tl + fw, sCy, fw, th, UiShape::RoundedBox, themeAccentCol, 1.0f);
-                }
-                if (seekHov && !miniPlayer_.seeking) {
-                    float hf = 0.0f;
-                    if (musicStripSeekFracAtPointer(hf)) {
-                        const float mark[4] = {1.0f, 1.0f, 1.0f, 0.55f};
-                        drawUiElement(vpPanel, tl + (tr - tl) * hf, sCy, 0.0020f, 2.4f * th, UiShape::RoundedBox, mark,
-                                      1.0f);
-                    }
-                }
-                if (seekLit) {
-                    const float kx = tl + (tr - tl) * f, kr = dl::kMusicStripKnobR;
-                    drawGlow(vpPanel, kx, sCy, kr, kr, tok::kGlowSpread, stripHoverGlow);
-                    const float knobRim[4] = {1.0f, 1.0f, 1.0f, 0.90f};
-                    drawUiElement(vpPanel, kx, sCy, kr, kr, UiShape::RoundedBox, themeAccentCol, 1.0f, 0.18f, knobRim);
-                }
-            }
+            drawMusicSeekBar(dl::kMusicStripTrackL, dl::musicStripTrackR(miniPlayer_.showTransport), sCy);
             // |< || >| while a screen is open (the dock above is that screen's).
             if (miniPlayer_.showTransport) {
                 const struct { int id; UiShape shape; } ctl[3] = {
@@ -13140,8 +13154,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                 drawFit(dl::kMusicStripTextL, sCy + dl::kMusicStripArtistDy, textW, artistSc,
                         showStatus ? themeTextCol : textSecondaryCol, showStatus ? miniPlayer_.status : miniPlayer_.artist);
                 if (miniPlayer_.duration > 0.0) {
-                    const std::string t = format_time(std::clamp(miniPlayer_.elapsed, 0.0, miniPlayer_.duration)) +
-                                          " / " + format_time(miniPlayer_.duration);
+                    const std::string t = musicStripTime();
                     const float tSc = scCaption * dl::musicStripTimeScale(measureString(scCaption, t));
                     drawFit(dl::musicStripTrackR(miniPlayer_.showTransport) + dl::kMusicStripTimeGap, sCy,
                             dl::kMusicStripTimeMaxW + 0.002f, tSc, textSecondaryCol, t);
@@ -15703,12 +15716,18 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                 vkCmdDraw(commandBuffer_, bendR > 0.0f ? 6 * kThumbBendSegments : 6, 1, 0, 0);
                 bindPipe(uiPipeline_);
             }
+            drawMusicSeekBar(hb::kTrackL, hb::kTrackR, cy);
             const float textW = hb::kTextR - hb::kTextL;
             const float titleSc = hb::titleSize(tScale) / lineH;
             const float artistSc = hb::artistSize(tScale) / lineH;
             drawFit(hb::kTextL, cy + hb::kTitleDy, textW, titleSc, themeTextCol, miniPlayer_.title);
             drawFit(hb::kTextL, cy + hb::kArtistDy, textW, artistSc, textSecondaryCol,
                     miniPlayer_.status.empty() ? miniPlayer_.artist : miniPlayer_.status);
+            if (miniPlayer_.duration > 0.0) {
+                const std::string t = musicStripTime();
+                drawFit(hb::kTrackR + dock::kMusicStripTimeGap, cy, dock::kMusicStripTimeMaxW + 0.002f,
+                        scCaption * dock::musicStripTimeScale(measureString(scCaption, t)), textSecondaryCol, t);
+            }
             flushText();
             bindPipe(uiPipeline_);
             // Stop (a square: not the hub's own X), |< || >|, the side panel's button at the far right.
@@ -15722,7 +15741,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                 if (hov) drawGlow(vpPanel, x, cy, r, r, tok::kGlowSpread, hovGlow);
                 drawBox(vpPanel, x, cy, r, r, hov ? glassCardHoverT.data() : glassControlT.data(), tok::kRadiusPill,
                         hov ? tok::kBorderStrong : tok::kBorderRest, hov ? hovRim : kGlassRimFaint);
-                drawUiElement(vpPanel, x, cy, 0.016f, 0.016f, icons[i],
+                drawUiElement(vpPanel, x, cy, tok::kIconM, tok::kIconM, icons[i],
                               hb::kBtnIds[i] == kMiniPlayerPlayPause ? accentTextCol : themeTextCol);
             }
             drawMusicPanelButton(hb::kPanelBtnX, cy);
@@ -21166,6 +21185,9 @@ bool VulkanRenderer::createDepthResources(VideoSlot& v, int width, int height) {
     v.depthH = height;
     v.depthState.clear();
     writeVideoTextureDescriptors(v);  // (the fresh set needs the luma / chroma bindings too)
+    // (Hardware decoded video has one set of its own for the converted frame, rewritten in place: not while a
+    // frame that uses it is still being drawn. Rare: a screen's first depth map.)
+    if (v.usingDmabuf && v.resolveSet != VK_NULL_HANDLE) vkDeviceWaitIdle(device_);
     writeDepthDescriptors(v);
     PIXELVR_LOG_INFO("2D3D: GPU depth textures ready (%dx%d, %s)", width, height,
                      depthTexFormat_ == VK_FORMAT_R16_UNORM ? "R16" : "R8");
@@ -21771,7 +21793,8 @@ bool VulkanRenderer::takeDepthGrab(int slot, std::vector<uint8_t>& rgbaOut, uint
 
 bool VulkanRenderer::musicStripSeekFracAtPointer(float& frac) const {
     if (!pointerActive_ || !pointerOnPanel_ || !miniPlayer_.active) return false;
-    frac = dock::musicStripSeekFrac(pointerPanel_[0], miniPlayer_.showTransport);
+    frac = musicStripAtHub() ? hub_strip::seekFrac(pointerPanel_[0])
+                             : dock::musicStripSeekFrac(pointerPanel_[0], miniPlayer_.showTransport);
     return true;
 }
 

@@ -3,10 +3,11 @@
 // The main menu's (the "hub's") Now Playing strip and the music side panel's place beside the hub, in panel
 // metres (origin = the hub's centre, y up). Pure: the renderer draws and hit-tests with it, music_test checks it.
 //
-// The strip is a 9 cm row fused to the hub's BOTTOM edge while background music plays, under every tab's content
-// and status line (at the top it would cover the file browser's two header rows). Its controls from the left:
-// Stop, a gap, |< || >|, and at the far right end the side panel's button, the same one as on the dock's strip
-// (gfx/dock_layout.hpp has its size, icon and tooltip). The panel itself stands right of the hub, on the same
+// The strip is a 10 cm row fused to the hub's BOTTOM edge while background music plays, under every tab's content
+// and status line (at the top it would cover the file browser's two header rows). It is the dock's strip
+// (gfx/dock_layout.hpp: the same sizes, icons, targets and tooltip) on a wider plate: cover, title / artist, the
+// seek bar with its time, then Stop (only here: the dock has its own), a gap, |< || >|, and at the far right end
+// the side panel's button. The panel itself stands right of the hub, on the same
 // surface, with the dock's seam between them.
 
 #include "gfx/dock_layout.hpp"
@@ -21,7 +22,7 @@ constexpr float kHubHalfW = 0.90f;  // 1.80 m
 constexpr float kHubHalfH = 0.56f;  // 1.12 m
 
 // ---- The strip ----
-constexpr float kH = 0.090f;
+constexpr float kH = dock::kMusicStripH;
 constexpr float kCy = -kHubHalfH - 0.5f * kH;
 constexpr float kBottom = -kHubHalfH - kH;
 // The hub's glass with the strip under it (one slab).
@@ -29,33 +30,45 @@ constexpr dock::Rect hubOutline(bool stripOn) {
     const float extra = stripOn ? kH : 0.0f;
     return dock::Rect{0.0f, -0.5f * extra, kHubHalfW, kHubHalfH + 0.5f * extra};
 }
-constexpr float kCoverX = -0.832f;
-constexpr float kCoverHalf = 0.028f;
-constexpr float kTextL = -0.790f;
-constexpr float kTextR = 0.235f;
-constexpr float kTitleDy = 0.017f;    // title centre above the strip's centre
-constexpr float kArtistDy = -0.019f;  // artist centre
+// The dock's places, as far from the hub's edges as they are from the dock's.
+constexpr float kEdge = kHubHalfW - dock::kDockHalfW;
+constexpr float kCoverX = dock::kMusicStripCoverX - kEdge;
+constexpr float kCoverHalf = dock::kMusicStripCoverHalf;
+constexpr float kTextL = dock::kMusicStripTextL - kEdge;
+constexpr float kTextR = dock::kMusicStripTextR - kEdge;
+constexpr float kTitleDy = dock::kMusicStripTitleDy;    // title centre above the strip's centre
+constexpr float kArtistDy = dock::kMusicStripArtistDy;  // artist centre
+// The cover and the title are a second, bigger target for the panel button's action, as on the dock.
+constexpr float kInfoL = dock::kMusicStripInfoL - kEdge;
+// The seek bar and the time right of it.
+constexpr float kTrackL = dock::kMusicStripTrackL - kEdge;
+constexpr float kTrackR = 0.088f;
 // Stop, |<, || / >, >|. Stop ends the music: it stands apart, so that it is not hit by accident on the way to |<.
 constexpr int kButtons = 4;
-constexpr float kBtnX[kButtons] = {0.300f, 0.437f, 0.531f, 0.625f};
-constexpr float kBtnR = 0.031f;
-constexpr float kBtnHitR = 0.040f;
+constexpr float kBtnX[kButtons] = {0.322f, dock::kMusicStripBtnX[0] + kEdge, dock::kMusicStripBtnX[1] + kEdge,
+                                   dock::kMusicStripBtnX[2] + kEdge};
+constexpr float kBtnR = dock::kMusicStripBtnR;
+constexpr float kBtnHitR = dock::kMusicStripBtnHitR;
 constexpr float kStopGap = 0.050f;  // at least this between Stop's target and Previous's
 // The side panel's button: as far from the hub's edge as the dock's is from the dock's (its target is the
 // strip's whole right corner there too).
-constexpr float kPanelBtnX = kHubHalfW - (dock::kDockHalfW - dock::kMusicStripPanelBtnX);
-constexpr float kPanelBtnHitL = kHubHalfW - (dock::kDockHalfW - dock::kMusicStripPanelBtnHitL);
+constexpr float kPanelBtnX = dock::kMusicStripPanelBtnX + kEdge;
+constexpr float kPanelBtnHitL = dock::kMusicStripPanelBtnHitL + kEdge;
 
 // Hit ids, those of the dock's strip where it has the same control.
 constexpr int kStop = 104;
 constexpr int kBtnIds[kButtons] = {kStop, dock::kStripPrevious, dock::kStripPlayPause, dock::kStripNext};
 
 // Line heights (metres) of the two lines at a Text Size: capped so that both stay inside the row at 175 %.
-inline float titleSize(float textScale) { return std::min(dock::musicStripTitleSize(textScale), 0.036f); }
-inline float artistSize(float textScale) { return std::min(dock::musicStripArtistSize(textScale), 0.030f); }
+inline float titleSize(float textScale) { return dock::musicStripTitleSize(textScale); }
+inline float artistSize(float textScale) { return dock::musicStripArtistSize(textScale); }
 
-// What the laser at panel point (hx, hy) is on (id -1: the bare strip, which catches the laser).
-inline dock::StripHit hitTest(float hx, float hy) {
+// Where along the seek bar panel x `hx` is (0..1, clamped: a drag past an end holds that end).
+inline float seekFrac(float hx) { return std::clamp((hx - kTrackL) / (kTrackR - kTrackL), 0.0f, 1.0f); }
+
+// What the laser at panel point (hx, hy) is on (id -1: the bare strip, which catches the laser). `seekable`:
+// the track's length is known (the seek bar shows and takes the laser).
+inline dock::StripHit hitTest(float hx, float hy, bool seekable = true) {
     dock::StripHit h;
     const float dy = std::fabs(hy - kCy);
     if (std::fabs(hx) > kHubHalfW || dy > 0.5f * kH) return h;
@@ -65,8 +78,18 @@ inline dock::StripHit hitTest(float hx, float hy) {
         return h;
     }
     for (int i = 0; i < kButtons; ++i) {
-        if (std::fabs(hx - kBtnX[i]) <= kBtnHitR && dy <= kBtnHitR) h.id = kBtnIds[i];
+        if (std::fabs(hx - kBtnX[i]) <= kBtnHitR && dy <= kBtnHitR) {
+            h.id = kBtnIds[i];
+            return h;
+        }
     }
+    if (seekable && dy <= dock::kMusicStripSeekHitHh && hx >= kTrackL - dock::kMusicStripSeekPadX &&
+        hx <= kTrackR + dock::kMusicStripSeekPadX) {
+        h.id = dock::kStripSeek;
+        h.seekFrac = seekFrac(hx);
+        return h;
+    }
+    if (hx >= kInfoL && hx <= kTextR) h.id = dock::kStripArrow;
     return h;
 }
 
@@ -86,7 +109,12 @@ constexpr dock::Rect panelRect() {
 }
 
 // ---- Invariants ----
-static_assert(kTextR < kBtnX[0] - kBtnHitR, "the hub strip's title reaches its Stop button");
+static_assert(kTextR < kTrackL - dock::kMusicStripSeekPadX, "the hub strip's title runs into its seek bar");
+static_assert(kTrackR + dock::kMusicStripTimeGap + dock::kMusicStripTimeMaxW < kBtnX[0] - kBtnHitR,
+              "the hub strip's time reaches its Stop button");
+static_assert(kTrackR - kTrackL >= dock::kMusicStripTrackRTransport - dock::kMusicStripTrackL,
+              "the hub strip's seek bar is shorter than the dock's");
+static_assert(kCoverX - kCoverHalf > -kHubHalfW + 0.03f && kInfoL > -kHubHalfW, "the hub strip's cover reaches the hub's edge");
 static_assert(kBtnX[0] + kBtnHitR + kStopGap <= kBtnX[1] - kBtnHitR, "the hub strip's Stop is too close to |<");
 static_assert(kBtnX[1] + kBtnHitR < kBtnX[2] - kBtnHitR && kBtnX[2] + kBtnHitR < kBtnX[3] - kBtnHitR,
               "the hub strip's buttons overlap");

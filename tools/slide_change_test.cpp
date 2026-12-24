@@ -68,6 +68,7 @@ struct Chain {
 };
 long long g_frame = 0;         // frames submitted so far
 int g_tooEarly = 0, g_destroyed = 0;
+bool g_noImage = false;  // the runtime has no image to give (xrAcquireSwapchainImage fails)
 int g_made = 0;   // layer swapchains created (makeChain)
 int g_waits = 0;  // vkDeviceWaitIdle calls (the renderer's; the test's own waits are not counted)
 long long g_outsideTexels = 0;  // texels the outside-the-rect scan looked at
@@ -202,7 +203,7 @@ bool XrContext::createLayerSwapchain(int64_t format, uint32_t w, uint32_t h, Vie
 }
 bool XrContext::acquireLayerImage(const ViewSwapchain& sc, uint32_t& index) {
     Chain* c = chainOf(sc.handle);
-    if (!c) return false;
+    if (!c || g_noImage) return false;
     index = c->next;
     c->next = (c->next + 1) % static_cast<uint32_t>(c->images.size());
     return true;
@@ -640,6 +641,7 @@ int main(int argc, char** argv) {
             r.setPictureSlot(k, k == slot);
         }
         Show s{rig, deep, room, slot, std::vector<uint16_t>(static_cast<std::size_t>(kDepth3DWidth) * kDepth3DHeight)};
+        r.setDepth3dAvailable(room);  // (also with the room for a switch to 3D, as with the depth model there)
         for (std::size_t i = 0; i < s.depth.size(); ++i) s.depth[i] = static_cast<uint16_t>((i % kDepth3DWidth) * 120);
         Depth3DParams p;
         r.setVideoDepthConfig(slot, deep, p);
@@ -761,6 +763,23 @@ int main(int argc, char** argv) {
                 if (cl.screenSlot == slot) return &cl;
             return nullptr;
         };
+        // The part of the image the content was drawn into (the two eyes' rects leave the same rim out on both sides).
+        const auto drawnPart = [&](Pixels img) {
+            int l = img.w, t = img.h, rgt = 0, b = 0;
+            for (const CompositionLayer& cl : rig.layers) {
+                if (cl.screenSlot != slot) continue;
+                l = std::min(l, cl.imageRect.offset.x), t = std::min(t, cl.imageRect.offset.y);
+                rgt = std::max(rgt, cl.imageRect.offset.x + cl.imageRect.extent.width);
+                b = std::max(b, cl.imageRect.offset.y + cl.imageRect.extent.height);
+            }
+            Pixels part;
+            part.w = std::min(rgt + l, img.w), part.h = std::min(b + t, img.h);
+            for (int y = 0; y < part.h; ++y) {
+                const auto row = img.px.begin() + static_cast<std::ptrdiff_t>(y) * img.w * 4;
+                part.px.insert(part.px.end(), row, row + static_cast<std::ptrdiff_t>(part.w) * 4);
+            }
+            return part;
+        };
         const auto classify = [](const uint8_t* q) {  // 0 = red, 1 = blue, -1 = neither
             if (q[0] > q[2] + 40 && q[0] > q[1] + 40) return 0;
             if (q[2] > q[0] + 40 && q[2] > q[1] + 40) return 1;
@@ -802,7 +821,7 @@ int main(int argc, char** argv) {
             const Chain* cS = clS ? chainOf(clS->swapchain) : nullptr;
             int pattern[4] = {-1, -1, -1, -1};
             if (cS != nullptr && cS->shown >= 0) {
-                const Pixels img = readImage(*cS, cS->shown);
+                const Pixels img = drawnPart(readImage(*cS, cS->shown));
                 for (int i = 0; i < 4; ++i) {
                     const int x = static_cast<int>((2 * i + 1) * (img.w / 8.0));
                     pattern[i] = classify(&img.px[(static_cast<std::size_t>(img.h / 2) * img.w + x) * 4]);
@@ -828,7 +847,7 @@ int main(int argc, char** argv) {
             double meanDiff = 1e9, bigFrac = 1.0;
             long long uiPixels = 0;
             if (cU != nullptr && cU->shown >= 0) {
-                const Pixels img = readImage(*cU, cU->shown);
+                const Pixels img = drawnPart(readImage(*cU, cU->shown));
                 const int w = img.w, h = img.h, half = w / 2;
                 const uint8_t* plain = &img.px[(static_cast<std::size_t>(h / 2) * w + half / 8) * 4];
                 double sum = 0;
@@ -870,6 +889,182 @@ int main(int argc, char** argv) {
             place.active = false;
             r.setScreenPlacement(k, place);
         }
+    }
+    // --- 2D-to-3D switched on and off quickly, on one screen, on two in turn and on a slideshow's picture ---
+    // The owner saw the green flash there as well (2026-12-24): every switch made a new layer swapchain. The content
+    // is red in its left half and blue in its right, so every layer the compositor gets must be too: flat the one
+    // layer, in 3D each eye's. Playing (a new frame every other one) and paused.
+    {
+        r.setDepth3dAvailable(true);
+        r.setMultiScreen(true, 0);
+        for (int k = 0; k < 2; ++k) {
+            place = VulkanRenderer::ScreenPlacement{};
+            place.active = true;
+            place.center[0] = k == 0 ? -1.2f : 1.2f;
+            r.setScreenPlacement(k, place);
+            r.setPictureSlot(k, false);
+            r.setVideoDepthConfig(k, false, Depth3DParams{});
+        }
+        const std::vector<uint16_t> depth(static_cast<std::size_t>(kDepth3DWidth) * kDepth3DHeight, 30000);
+        const auto twoColours = [](int w, int h) {
+            VideoFrame f;
+            f.width = w, f.height = h, f.colorspace = 1, f.fullRange = false;
+            f.y.resize(static_cast<std::size_t>(w) * h);
+            f.uv.resize(static_cast<std::size_t>(w) * (h / 2));
+            for (int y = 0; y < h; ++y) for (int x = 0; x < w; ++x) f.y[static_cast<std::size_t>(y) * w + x] = x < w / 2 ? 81 : 41;
+            for (int y = 0; y < h / 2; ++y) {
+                for (int x = 0; x < w; x += 2) {
+                    f.uv[static_cast<std::size_t>(y) * w + x] = x < w / 2 ? 90 : 240;
+                    f.uv[static_cast<std::size_t>(y) * w + x + 1] = x < w / 2 ? 240 : 110;
+                }
+            }
+            return f;
+        };
+        const VideoFrame films[2] = {twoColours(1280, 536), twoColours(1280, 720)};
+        const auto upload = [&](int k) {
+            const VideoFrame& f = films[k];
+            r.updateVideoTexture(f.width, f.height, f.y.data(), f.uv.data(), f.colorspace, f.fullRange, k);
+        };
+        int bad = 0, flat = 0, deep = 0;
+        std::string firstBad;
+        // Every layer of the screens this frame, and the image outside of it (drawn or cleared, never what was there).
+        const auto look = [&](const std::string& when) {
+            rig.frame();
+            realDeviceWaitIdle();
+            int seen[2] = {0, 0};
+            const auto say = [&](const std::string& what) {
+                if (bad++ == 0) firstBad = when + ": " + what;
+            };
+            for (const CompositionLayer& cl : rig.layers) {
+                if (cl.screenSlot < 0 || cl.screenSlot > 1) continue;
+                ++seen[cl.screenSlot];
+                const Chain* c = chainOf(cl.swapchain);
+                if (!c || c->shown < 0) { say("a layer without an image"); continue; }
+                const Pixels p = readImage(*c, c->shown);
+                const XrRect2Di q = cl.imageRect;
+                if (q.offset.x < 0 || q.offset.y < 0 || q.offset.x + q.extent.width > p.w || q.offset.y + q.extent.height > p.h) {
+                    say("a rect outside the image");
+                    continue;
+                }
+                const auto at = [&](double fx, double fy) {
+                    return &p.px[(static_cast<std::size_t>(q.offset.y + fy * (q.extent.height - 1)) * p.w +
+                                  static_cast<std::size_t>(q.offset.x + fx * (q.extent.width - 1))) * 4];
+                };
+                for (const double fy : {0.05, 0.5, 0.95}) {
+                    for (const double fx : {0.05, 0.25, 0.42}) {
+                        const uint8_t* a = at(fx, fy);
+                        const uint8_t* b = at(1.0 - fx, fy);
+                        if (!(a[0] > a[2] + 60 && b[2] > b[0] + 60)) say("another layout than the one submitted (screen " + std::to_string(cl.screenSlot + 1) + ")");
+                    }
+                }
+                long long green = 0;
+                for (std::size_t i = 0; i < p.px.size(); i += 4) green += isGreen(p.px[i], p.px[i + 1], p.px[i + 2]);
+                if (green > 0) say(std::to_string(green) + " green pixels");
+            }
+            for (int k = 0; k < 2; ++k) {
+                if (seen[k] == 0 || seen[k] > 2) say("screen " + std::to_string(k + 1) + " has " + std::to_string(seen[k]) + " layers");
+                (seen[k] == 2 ? deep : flat) += seen[k] > 0;
+            }
+        };
+        const auto set3d = [&](int k, bool on) { r.setVideoDepthConfig(k, on, Depth3DParams{}); };
+        upload(0), upload(1);
+        for (int i = 0; i < 4; ++i) look("opened");
+        int made = g_made, waits = g_waits;
+        for (const bool playing : {true, false}) {
+            for (int i = 0; i < 12; ++i) {  // one screen: held for 1, 2, .. frames, with and without the map there in time
+                const bool on = i % 2 == 0;
+                set3d(0, on);
+                for (int f = 0; f <= i % 5 + (on ? 0 : 1); ++f) {
+                    if (playing && f % 2 == 0) upload(0), upload(1);
+                    if (on && f == 1) r.updateVideoDepth(0, kDepth3DWidth, kDepth3DHeight, depth.data(), true);
+                    look(std::string(playing ? "playing" : "paused") + ", switch " + std::to_string(i + 1) + ", frame " + std::to_string(f + 1));
+                }
+            }
+            for (int i = 0; i < 6; ++i) {  // from one screen to the other
+                set3d(i % 2, true), set3d(1 - i % 2, false);
+                for (int f = 0; f < 3; ++f) {
+                    if (playing) upload(f % 2);
+                    if (f == 1) r.updateVideoDepth(i % 2, kDepth3DWidth, kDepth3DHeight, depth.data(), true);
+                    look("3D to the other screen, frame " + std::to_string(f + 1));
+                }
+            }
+            set3d(0, false), set3d(1, false);
+            for (int f = 0; f < 30; ++f) look("off again");
+        }
+        check(g_made == made && g_waits == waits, "2D-to-3D switched on two video screens: no new layer swapchain (" +
+                                                      std::to_string(g_made - made) + "), no device-wide wait (" + std::to_string(g_waits - waits) + ")");
+        check(bad == 0 && flat > 20 && deep > 20, "every frame of it is whole, in the layout it was submitted with (" + std::to_string(flat) + " flat, " +
+                                                      std::to_string(deep) + " in 3D, " + std::to_string(bad) + " bad" + (bad ? "; " + firstBad : "") + ")");
+        // No image to be had in the very frame of the switch: the last one stays, in ITS layout.
+        bad = 0, made = g_made;
+        for (int i = 0; i < 4; ++i) {
+            g_noImage = true;
+            set3d(0, i % 2 == 0);
+            look("no image to draw into");
+            g_noImage = false;
+            for (int f = 0; f < 25; ++f) look("and then one");
+        }
+        check(bad == 0 && g_made == made, "a switch while the runtime has no image keeps the old picture whole (" + std::to_string(bad) + " bad" +
+                                              (bad ? "; " + firstBad : "") + ")");
+        // The viewer near the border between two sizes: the switch keeps the size per eye.
+        bad = 0;
+        made = g_made;
+        for (int i = 0; i < 40; ++i) {
+            rig.headZ = -0.012f * static_cast<float>(i);
+            look("walking");
+            const int before = g_made;
+            set3d(0, true), look("3D near a border");
+            set3d(0, false);
+            for (int f = 0; f < 2; ++f) look("flat near a border");
+            made += g_made - before == 0 ? 0 : 1000;
+        }
+        check(bad == 0 && made < 1000, "nor does a switch make one anywhere on a walk towards the screens (" + std::to_string(bad) + " bad)");
+        rig.headZ = 0.0f;
+        // A screen made far smaller gives its memory back.
+        for (const float scale : {1.0f, 0.12f}) {
+            place = r.screenPlacement(0);
+            place.scale = scale;
+            r.setScreenPlacement(0, place);
+            for (int i = 0; i < 3; ++i) look("another size");
+        }
+        check(bad == 0, "a screen made far smaller is whole as well (" + std::to_string(bad) + " bad" + (bad ? "; " + firstBad : "") + ")");
+        for (int k = 0; k < 2; ++k) r.clearVideoDepth(k), r.clearVideo(k);
+        // A slideshow's picture, its own switch.
+        for (int k = 0; k < 2; ++k) {
+            place = VulkanRenderer::ScreenPlacement{};
+            place.active = k == 1;
+            r.setScreenPlacement(k, place);
+            r.setPictureSlot(k, k == 1);
+        }
+        r.setMultiScreen(false, 0);
+        r.setPictureDepthConfig(1, false, Depth3DParams{});
+        std::vector<uint8_t> px(1600 * 900 * 4, 255);
+        for (std::size_t i = 0; i < px.size(); i += 4) px[i] = 200, px[i + 1] = 40, px[i + 2] = 60;
+        r.updateWebFrame(1, px.data(), 1600, 900);
+        for (int i = 0; i < 3; ++i) rig.frame();
+        made = g_made, waits = g_waits, bad = 0;
+        for (int i = 0; i < 12; ++i) {
+            r.setPictureDepthConfig(1, i % 2 == 0, Depth3DParams{});
+            for (int f = 0; f < 3; ++f) {
+                if (i == 2 && f == 1) r.updatePictureDepth(1, kDepth3DWidth, kDepth3DHeight, depth.data(), false);
+                rig.frame();
+                realDeviceWaitIdle();
+                int layers = 0;
+                for (const CompositionLayer& cl : rig.layers) {
+                    if (cl.screenSlot != 1) continue;
+                    ++layers;
+                    const Chain* c = chainOf(cl.swapchain);
+                    const Pixels p = readImage(*c, c->shown);
+                    for (std::size_t q = 0; q < p.px.size(); q += 4) bad += isGreen(p.px[q], p.px[q + 1], p.px[q + 2]);
+                }
+                bad += layers == 0;
+            }
+        }
+        check(g_made == made && g_waits == waits && bad == 0, "nor does the switch of a slideshow's picture (" + std::to_string(g_made - made) +
+                                                                  " new, " + std::to_string(g_waits - waits) + " waits, " + std::to_string(bad) + " bad)");
+        r.setPictureDepthConfig(1, false, Depth3DParams{});
+        r.releasePictureTexture(1);
+        r.setDepth3dAvailable(false);
     }
     for (int i = 0; i < RetiredSwapchains<XrSwapchain>::kKeepFrames; ++i) rig.frame();
     check(g_destroyed > 0 && rig.xr.retiredSwapchains_.size() == 0,
