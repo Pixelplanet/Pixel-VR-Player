@@ -1893,8 +1893,10 @@ void App::finishLoadMedia(int slot, const std::string& playlistError) {
         bool steamHolds = false;
         for (const MediaEngine::DecoderHolder& hd : MediaEngine::decoderHolderList()) steamHolds |= hd.steamHelper;
         PIXELVR_LOG_WARN("Playback: screen %d stopped: %s", slot + 1, log::shown(sc.engine.lastError()).c_str());
-        if (steamHolds && !actionMenu_.visible && !decoderFree_) {
-            askFreeDecoder(slot);
+        // (Asked even with a dialog open - askConfirm stacks over it - so the question cannot fail to
+        // appear; a dialog already up is not a reason to stay silent.)
+        if (steamHolds && !decoderFree_) {
+            askFreeDecoder(slot, true);
         } else {
             renderer_.setScreenTitle(slot, "Cannot play: " + sc.engine.lastError(), 15.0f, true);
         }
@@ -1903,10 +1905,10 @@ void App::finishLoadMedia(int slot, const std::string& playlistError) {
         for (const MediaEngine::DecoderHolder& hd : MediaEngine::decoderHolderList()) steamHolds |= hd.steamHelper;
         const bool askedJustNow = decoderFreeAskedPath_ == path &&
                                   std::chrono::steady_clock::now() - decoderFreeAskedAt_ < std::chrono::seconds(60);
-        if (steamHolds && !askedJustNow && !actionMenu_.visible && !decoderFree_) {
+        if (steamHolds && !askedJustNow && !decoderFree_) {
             // Steam's web helper keeps a session for a video in its menus (even a paused or
             // hidden one): offer to end that helper process, Steam starts it again.
-            askFreeDecoder(slot);
+            askFreeDecoder(slot, false);
         } else {
             // (Short enough for the two lines of the title pill.)
             const std::string msg = "Software decoding: hardware decoder busy (" + blockedBy +
@@ -4728,8 +4730,8 @@ void App::updateStalls(std::chrono::steady_clock::time_point now) {
                                           now - decoderFreeAskedAt_ < std::chrono::seconds(60);
                 if (sc.engine.decoderFailed()) {
                     PIXELVR_LOG_WARN("Playback: screen %d stopped: %s", slot + 1, log::shown(sc.engine.lastError()).c_str());
-                    if (steamHolds && !askedJustNow && !actionMenu_.visible && !decoderFree_) {
-                        askFreeDecoder(slot);
+                    if (steamHolds && !askedJustNow && !decoderFree_) {
+                        askFreeDecoder(slot, true);
                     } else {
                         renderer_.setScreenTitle(slot, "Cannot play: " + sc.engine.lastError(), 15.0f, true);
                     }
@@ -7200,6 +7202,16 @@ void App::curTogglePause() {
         return;
     }
 #ifdef PIXELVR_HAVE_MEDIA
+    // Stopped because Steam's web helper holds the decoder: Play asks again, without the 60 s silence
+    // the automatic ask keeps. Without a Steam holder it behaves as before.
+    if (cur().engine.decoderFailed() && !decoderFree_) {
+        bool steamHolds = false;
+        for (const MediaEngine::DecoderHolder& hd : MediaEngine::decoderHolderList()) steamHolds |= hd.steamHelper;
+        if (steamHolds) {
+            askFreeDecoder(selectedScreen_, true);
+            return;
+        }
+    }
     frameStepRepeat_.cancel();  // Play ends a held frame step (and the buttons seek again)
     std::lock_guard<std::mutex> lock(screenPlaybackMutex_);
     if (cur().musicScreen) {
@@ -8278,24 +8290,35 @@ void App::computeArrangement(const Arrangement& a,
     }
 }
 
-void App::askFreeDecoder(int slot) {
+void App::askFreeDecoder(int slot, bool refused) {
 #ifdef PIXELVR_HAVE_MEDIA
     const std::string path = screens_[slot].path;
     decoderFreeAskedPath_ = path;
     decoderFreeAskedAt_ = std::chrono::steady_clock::now();
+    PIXELVR_LOG_INFO("Decoder question on screen %d: %s", slot + 1,
+                     refused ? "the video cannot play until the decoder is free" : "the video would stutter");
     askConfirm("Free the Video Decoder?",
-               "A video in Steam's menu holds the headset's video decoder, so this one would stutter. "
-               "Freeing it restarts Steam's web helper (Steam redraws its window).",
+               refused
+                   ? "A video in Steam's menu holds the headset's video decoder, so this one cannot play "
+                     "until the decoder is free. Freeing it restarts Steam's web helper (Steam redraws its window)."
+                   : "A video in Steam's menu holds the headset's video decoder, so this one would stutter. "
+                     "Freeing it restarts Steam's web helper (Steam redraws its window).",
                "Free Decoder",
                [this, slot, path] {
+                   PIXELVR_LOG_INFO("Decoder question on screen %d answered: free the decoder", slot + 1);
                    auto state = std::make_shared<std::atomic<int>>(0);
                    decoderFree_ = DecoderFree{state, slot, path};
                    std::thread([state] { state->store(MediaEngine::freeDecoderFromSteam() ? 1 : 2); }).detach();
                    showNotice("Freeing the video decoder...");
                },
-               "Play Anyway");
+               refused ? "Not Now" : "Play Anyway",
+               [slot] {
+                   // (Also when the dialog goes away unseen: never end the helper without the yes.)
+                   PIXELVR_LOG_INFO("Decoder question on screen %d answered: not now", slot + 1);
+               });
 #else
     (void)slot;
+    (void)refused;
 #endif
 }
 
@@ -8308,6 +8331,7 @@ void App::pollDecoderFree() {
     const DecoderFree job = *decoderFree_;
     decoderFree_.reset();
     if (st != 1) {
+        PIXELVR_LOG_WARN("Video decoder could not be freed (screen %d)", job.slot + 1);
         showNotice("The video decoder couldn't be freed. Restart SteamVR to free it", true);
         return;
     }
@@ -8319,6 +8343,7 @@ void App::pollDecoderFree() {
     const double pos = sc.engine.position();
     const bool paused = sc.engine.paused();
     decoderFreeAskedAt_ = std::chrono::steady_clock::now();  // a refusal again right away: no second dialog
+    PIXELVR_LOG_INFO("Video decoder freed, reopening screen %d", job.slot + 1);
     loadMedia(job.path, job.slot);
     screens_[job.slot].openSeekPos = pos;
     screens_[job.slot].openStartPaused = paused;
@@ -8327,10 +8352,12 @@ void App::pollDecoderFree() {
 }
 
 void App::askConfirm(const std::string& title, const std::string& text, const std::string& yesLabel,
-                     std::function<void()> onYes, const std::string& noLabel) {
+                     std::function<void()> onYes, const std::string& noLabel, std::function<void()> onNo) {
     if (actionMenu_.visible) pushMenuParent(menupage::Confirm);  // Cancel / B go back to that dialog
     else menuStack_.clear();
     confirmYes_ = std::move(onYes);
+    confirmNo_ = std::move(onNo);
+    confirmShownSerial_ = inputFrameSerial_;  // (not answered by a press this same frame still delivers)
     confirmFolderDl_ = false;
 #ifdef PIXELVR_HAVE_FREETYPE
     if (confirmNetDelete_) browser_.cancelDeleteCheck();  // (another question replaces it)
@@ -8466,6 +8493,11 @@ bool App::menuBack() {
 
 void App::cancelConfirm() {
     confirmYes_ = nullptr;
+    if (confirmNo_) {
+        std::function<void()> no = std::move(confirmNo_);
+        confirmNo_ = nullptr;
+        no();  // (cancelled: B, the second button, or the dialog going away)
+    }
     confirmFolderDl_ = false;
 #ifdef PIXELVR_HAVE_FREETYPE
     if (confirmNetDelete_) browser_.cancelDeleteCheck();  // Cancel while checking: the walk stops
@@ -10059,6 +10091,7 @@ int App::run() {
 
         if (xr_.sessionRunning()) {
             const auto now = std::chrono::steady_clock::now();
+            ++inputFrameSerial_;  // (a dialog shown before the input phase must not be answered by this frame's press)
 #ifdef PIXELVR_ENABLE_DEPTH3D
             refreshDepth3dModelStatus(now, false);
 #endif
@@ -11936,7 +11969,16 @@ int App::run() {
 
             // Folder-download confirmation (the shared confirm dialog): its text shows the size so far.
             if (confirmFolderDl_ && !(actionMenu_.visible && actionMenu_.page == menupage::Confirm)) confirmFolderDl_ = false;
-            if (confirmYes_ && !(actionMenu_.visible && actionMenu_.page == menupage::Confirm)) confirmYes_ = nullptr;
+            if (confirmYes_ && !(actionMenu_.visible && actionMenu_.page == menupage::Confirm)) {
+                // The dialog went away unseen (the hub closed over it, another page replaced it): it
+                // counts as answered "no" - never as a yes.
+                confirmYes_ = nullptr;
+                if (confirmNo_) {
+                    std::function<void()> no = std::move(confirmNo_);
+                    confirmNo_ = nullptr;
+                    no();
+                }
+            }
             if (confirmNetDelete_ && !(actionMenu_.visible && actionMenu_.page == menupage::Confirm)) {
                 confirmNetDelete_ = false;  // closed some other way: the check stops (no-op once the delete took it)
                 browser_.cancelDeleteCheck();
@@ -13281,7 +13323,12 @@ int App::run() {
                         }
                         const bool clickedOutside = in.select && hov < 0;  // the X, beside the dialog, or into the room
 
-                        if (in.select || in.togglePlay) {
+                        if ((in.select || in.togglePlay) && confirmShownSerial_ == inputFrameSerial_) {
+                            // The question appeared earlier in this very frame loop iteration (a decoder
+                            // gave up in updateStalls, before the input phase): the press this frame still
+                            // delivers must not answer it unseen. It is swallowed, not answered.
+                            in.select = in.togglePlay = false;
+                        } else if (in.select || in.togglePlay) {
                             int chosen = (hov >= 0 && in.select) ? hov : (clickedOutside ? 1 : actionMenu_.selectedOption);
                             const Browser::Entry* del = browser_.focused();
                             if (chosen != 0) {
@@ -13293,6 +13340,7 @@ int App::run() {
                             } else if (confirmYes_) {
                                 std::function<void()> yes = std::move(confirmYes_);
                                 confirmYes_ = nullptr;
+                                confirmNo_ = nullptr;  // (answered yes: the no callback is dropped)
                                 actionMenu_.visible = false;
                                 if (!menuStack_.empty() && menuStack_.back().childPage == menupage::Confirm) {
                                     menuStack_.pop_back();  // answered: not back to where it was asked

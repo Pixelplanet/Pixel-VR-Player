@@ -139,11 +139,19 @@ private:
     // startDeleteCheck); the text follows the check each frame, Yes waits for it, closing cancels it.
     bool confirmNetDelete_ = false;
     std::string netDeleteLabel_;
-    // The shared two-button dialog with any question: `onYes` runs when the first button is chosen.
+    // The shared two-button dialog with any question: `onYes` runs when the first button is chosen,
+    // `onNo` when it is cancelled (B, the second button, or the dialog going away unseen).
     // Asked from another dialog, its Cancel (and B) goes back to that dialog.
     void askConfirm(const std::string& title, const std::string& text, const std::string& yesLabel,
-                    std::function<void()> onYes, const std::string& noLabel = "Cancel");
+                    std::function<void()> onYes, const std::string& noLabel = "Cancel",
+                    std::function<void()> onNo = nullptr);
     std::function<void()> confirmYes_;
+    std::function<void()> confirmNo_;
+    // Frame serials against a question answering itself unseen: a dialog shown earlier in the same
+    // frame loop iteration (a decoder gave up in updateStalls, before the input phase) must not be
+    // answered by the press that this frame still delivers.
+    uint64_t inputFrameSerial_ = 0;
+    uint64_t confirmShownSerial_ = 0;
     void askShortcutDelete(int idx);  // Settings > Shortcuts: asks, then deletes
     // Settings: a choice whose options do not fit its card opens this dialog (menupage::SettingPicker);
     // the pick is applied like a click on that option (settingsPickedAct_, the settings input block).
@@ -185,7 +193,9 @@ private:
     std::optional<DecoderFree> decoderFree_;
     std::string decoderFreeAskedPath_;   // asked / freed for this file: not again right after
     std::chrono::steady_clock::time_point decoderFreeAskedAt_{};
-    void askFreeDecoder(int slot);
+    // `refused`: nothing can be shown (the decoder gave up) - the text says the video cannot play
+    // until the decoder is free; otherwise it would only stutter (software decoding).
+    void askFreeDecoder(int slot, bool refused);
     void pollDecoderFree();
     // Focus: the user's own shift of the two eye pictures (grip + stick up / down in a 3D 180 / 360
     // video; degrees, + = the picture farther). Reset per video. The stick Y read while the grip
