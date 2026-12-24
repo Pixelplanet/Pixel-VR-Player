@@ -48,8 +48,11 @@
   - **Music on a screen makes room:** open a video, a picture or a web page on the screen the
     music is on, and the music moves to the side panel and plays on. "Play on which screen?" shows
     the player with its cover and title there and says what will happen.
-  - **Clearer buttons:** the tabs of the side panel have an icon and a word each, and the hub's
-    strip has a **Music** button with bars that move while music plays.
+  - **The music panel next to the main menu:** Now Playing, Queue and Lyrics also show to the right
+    of the main menu while music plays, on every page, so songs you add in Files appear there at
+    once. The button at the right end of the menu's music strip slides the panel out or in, as on
+    the dock. **Stop** is now left of the playback buttons, a little apart.
+  - **Clearer buttons:** the tabs of the side panel have an icon and a word each.
 - **2D-to-3D (experimental).** Off until you turn it on; the depth model is included (the
   download is about 12 MB larger). Turns eligible flat mono videos and flat pictures into
   stereo 3D: the dock's **3D: Off / On** pill toggles it, its gear opens six live comfort
