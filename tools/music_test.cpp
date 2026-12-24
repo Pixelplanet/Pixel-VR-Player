@@ -6138,7 +6138,7 @@ int main(int argc, char** argv) {
     // binary is not one: exit at once instead of running the suite again with that as the scratch dir.)
     if (argc > 1 && std::string(argv[1]) == "--pvr-browser") return 0;
     if (argc < 2) {
-        std::printf("usage: music_test <scratch dir> [--online]\n");
+        std::printf("usage: music_test <scratch dir> [--online] [--quick]\n");
         return 2;
     }
     g_dir = argv[1];
@@ -6154,8 +6154,11 @@ int main(int argc, char** argv) {
     setenv("XDG_CACHE_HOME", (home + "/.cache").c_str(), 1);
     setenv("XDG_DATA_HOME", (home + "/.local/share").c_str(), 1);
 
-    bool online = false;
-    for (int i = 2; i < argc; ++i) online = online || std::string(argv[i]) == "--online";
+    bool online = false, quick = false;
+    for (int i = 2; i < argc; ++i) {
+        online = online || std::string(argv[i]) == "--online";
+        quick = quick || std::string(argv[i]) == "--quick";
+    }
     testPlayFolderMusic();
     testQueueOrderAndProbing();
     testTagProbing();
@@ -6182,7 +6185,9 @@ int main(int argc, char** argv) {
     MusicAppTest::background(home);
     testGaplessPlan();
 #ifdef PIXELVR_HAVE_PULSE
-    testGaplessSplice();
+    // (--quick leaves out the real-time splice: ~50 s of playing tones into the capture sink. --full runs it.)
+    if (quick) skip("gapless splice (real time): only in --full");
+    else testGaplessSplice();
 #endif
     testFormatLine();
     testFolderCover();
