@@ -567,6 +567,20 @@ struct Show {
 };
 }  // namespace
 
+
+// (Coverage builds: std::_Exit skips gcov's .gcda write, so dump it first. PIXELVR_COVERAGE_BUILD is
+// set by the coverage build command in tools/pool/README.md; without it there is no reference and
+// nothing changes.)
+#ifdef PIXELVR_COVERAGE_BUILD
+extern "C" void __gcov_dump();
+#endif
+static void quitNow(int rc) {
+#ifdef PIXELVR_COVERAGE_BUILD
+    __gcov_dump();
+#endif
+    std::_Exit(rc);
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) {
         std::printf("usage: slide_change_test <scratch dir> [--rounds <n>] [--keep]\n");
@@ -1104,5 +1118,5 @@ int main(int argc, char** argv) {
     std::printf("%d checks, %d failed\n", g_checks, g_failures);
     std::fflush(stdout);
     realDeviceWaitIdle();
-    std::_Exit(g_failures ? 1 : 0);  // (no teardown: the stand-in's swapchains have no runtime behind them)
+    quitNow(g_failures ? 1 : 0);  // (no teardown: the stand-in's swapchains have no runtime behind them)
 }
