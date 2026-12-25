@@ -97,7 +97,7 @@ vault    | pool | 1 | 3   | 300  | 1 | 100 | 16 | 0 | command -v ffmpeg >/dev/nu
 subsrc   | pool | 1 | 2   | 300  | 1 | 150 | 8 | 0 | command -v ffmpeg >/dev/null || exit 77; tools/pool/subtitle_check.sh
 music    | solo | 1 | 66  | 900  | 1 | 150 | 1 | $MUSIC_SKIPS | $MUSIC_CMD
 library  | pool | 1 | 12  | 600  | 1 | 100 | 1 | 0 | $BIN/music_library_test {W}
-picture  | solo | 0 | 29  | 900  | 1 | 400 | 1 | 0 | $BIN/picture_test {W}
+picture  | solo | 1 | 29  | 900  | 1 | 400 | 1 | 0 | $BIN/picture_test {W}
 shimpics | pool | 1 | 14  | 900  | 2 | 1200 | 1 | 0 | $BIN/music_shimmer_test --pictures {W}
 shimstats| pool | 0 | 18  | 900  | 2 | 650 | 27 | 0 | $BIN/music_shimmer_test --stats {W}
 shimcheck| pool | 0 | 50  | 900  | 2 | 950 | 1 | 0 | $BIN/music_shimmer_test --check

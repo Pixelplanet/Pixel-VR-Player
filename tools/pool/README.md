@@ -33,16 +33,17 @@ old hand-run script's wave did.
 
 | | --quick | --full (default) |
 |---|---|---|
-| what | the fast programs + `music_test --quick` + `music_shimmer_test --pictures` | everything (27 programs) |
-| wall time here (6 cores, no build) | ~40 s | ~6 min |
+| what | the fast programs + `music_test --quick` + `picture_test` + `music_shimmer_test --pictures` | everything (27 programs) |
+| wall time here (6 cores, no build) | ~50 s | ~6 min |
 | use it | after every small change, before committing | before pushing, after changes to rendering, audio, the vault or file handling |
 
 Only in --full (all of it still runs in --full; nothing is deleted):
 - `music_test`'s real-time gapless splice (~50 s of playing tones into a capture sink; `--quick` passes
   `--quick` to music_test, which skips that one section - the pure-logic gapless plan checks still run).
   A track change without a gap is only proven by hearing it, in real time.
-- `picture_test` (507 checks, ~31 s alone): its wall-clock checks must not run next to software Vulkan,
-  and keeping it out of --quick keeps that loop well under its ~60 s budget even on smaller machines.
+- `picture_test` runs in the solo lane in both modes: its wall-clock checks must not run next to
+  software Vulkan, and in --quick it overlaps `music_test --quick` (as the old hand-run script's wave
+  did) rather than the rendering programs, which the lane keeps away.
 - the `music_shimmer_test` modes `--check`, `--bar`, `--dock`, `--hub`, `--library`, `--stats`, `--headers`,
   `--lookaround` (software Vulkan at 2160 px per eye) and `slide_change_test` (use-after-free and images
   submitted before they were drawn).
