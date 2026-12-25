@@ -54,7 +54,8 @@ With the feature compiled in and the model present:
 ## In-VR controls
 
 No environment variable is needed once built with `-DPIXELVR_ENABLE_DEPTH3D=ON`
-(default is **Off**, remembered in `~/.config/pixelvr/settings.conf`).
+(default is **On** for a new install since 2026-12-25, Off for a settings file from before the switch;
+remembered in `~/.config/pixelvr/settings.conf`).
 
 ### Dock toggle (`3D: Off` / `3D: On`)
 
@@ -212,7 +213,7 @@ eyes' images; how it feels in the headset still has to be tried.
 
 | Variable | Default | Effect |
 | --- | --- | --- |
-| `PIXELVR_2D3D` | unset (uses `settings.conf`, default Off) | Set `1` to force 2D-to-3D on at launch for this session |
+| `PIXELVR_2D3D` | unset (uses `settings.conf`, default On) | Set `1` to force 2D-to-3D on at launch for this session |
 | `PIXELVR_2D3D_STRENGTH` | unset (uses `settings.conf`, default `0.30`) | Session override for parallax strength (`0.0` .. `2.0`) until changed in Settings or the dock panel |
 | `PIXELVR_2D3D_GPU` | `0` on `aarch64`, `1` elsewhere | Set `1` to try ncnn Vulkan compute; `0` forces ncnn CPU. Without `-DPIXELVR_DEPTH3D_VULKAN=ON` (releases) it is always the CPU |
 | `PIXELVR_2D3D_MODEL` | unset (see [Which model is used](#which-model-is-used)) | ncnn model `.param` path |

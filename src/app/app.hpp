@@ -1196,6 +1196,10 @@ private:
     void computeArrangement(const Arrangement& a,
                             VulkanRenderer::ScreenPlacement out[VulkanRenderer::kMaxVideoSlots]) const;
     void applyArrangement(const Arrangement& a);
+    // A slideshow's picture screen: a layout keeps room for its progress bar (also on a clip or while paused, so
+    // the screens under it never move).
+    bool wantsProgressBarRoom(int slot) const;
+    bool progressBarRoom_[VulkanRenderer::kMaxVideoSlots] = {};  // as the main loop saw it last
     bool inArrangement(int slot) const;
     bool groupedScreen(int slot) const { return arrangementActive_ && arrangement_.snap && inArrangement(slot); }
     // A new / closed screen joins / leaves the arrangement in use.

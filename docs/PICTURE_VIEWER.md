@@ -155,7 +155,7 @@ Details, numbers and limits: [2D_TO_3D_PROTOTYPE.md, "Pictures"](2D_TO_3D_PROTOT
 
 | Section | Setting ID | Row Label | Control Type & Options | Default | Note Text | `settings.conf` Key & Values |
 |---|---|---|---|---|---|---|
-| `Files & Web` | `slideshow_interval` | `Slideshow Interval` | Segmented: `3 s` \| `5 s` \| `10 s` \| `20 s` | `5 s` (index `1`) | `"Time each picture stays on screen while a slideshow is playing."` | `slideshow_interval=5` (`3`, `5`, `10`, `20`) |
+| `Files & Web` | `slideshow_interval` | `Slideshow Interval` | Segmented: `3 s` \| `5 s` \| `10 s` \| `20 s` | `10 s` (index `2`; `5 s` until 2026-12-25) | `"Time each picture stays on screen while a slideshow is playing."` | `slideshow_interval=5` (`3`, `5`, `10`, `20`) |
 | `Files & Web` | `slideshow_gif_loop` | `GIFs & Clips` | Segmented: `Play Once` \| `Loop` | `Play Once` (`false`) | `"In a running slideshow: advance after one full GIF or .webm play, or loop until the slideshow interval has passed. A paused slideshow keeps both playing (a clip silently) but never advances."` | `slideshow_gif_loop=0` (`0` = Play Once, `1` = Loop) |
 | `Files & Web` | `slideshow_progress` | `Slideshow Progress Bar` | Toggle | On | `"A thin bar under a picture of a running slideshow fills up until the next picture. Not for clips and videos: they move on when they end."` | `slideshow_progress=1` (`0` = off) |
 
@@ -852,6 +852,11 @@ reaches down only to the dock's screen row.
   gets relatively thicker, up to the 11 mm it had, to stay a little over one display pixel high. Its layer uses
   8 rows, not 16: about one per display pixel, or it would flicker while the head moves
   (`music_shimmer_test --bar <dir>` measures that).
+
+- **Directly under the picture (2026-12-25):** the bar touches the picture's bottom edge (it hung 3.5 cm lower, in
+  front of or behind the screens below). In a screen layout with a row below, that row starts under the bar:
+  `computeArrangement` keeps `VulkanRenderer::kProgressBarRoom` (11 mm on a 1.8 m high screen, the bar's greatest
+  height) free under every slideshow, also on a clip or while paused, so the other screens never move.
 
 ### 10.4 Making it measurable: the `PERF:` lines
 

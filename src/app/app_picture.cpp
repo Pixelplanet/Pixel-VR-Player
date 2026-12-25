@@ -82,6 +82,7 @@ void App::openPicture(const std::string& path, int slot, bool startPlaying,
     yieldMusicScreen(slot);  // (music there plays on in the side panel)
     ScreenState& sc = screens_[slot];
     // Whatever was on this screen (a video, a web page, another picture) goes; its place in the layout stays.
+    const bool wasPicture = sc.picture;
     if (sc.picture) {
         closePicture(slot);  // (a turn waiting for its write is written now)
     } else if (slotActive(slot)) {
@@ -174,6 +175,7 @@ void App::openPicture(const std::string& path, int slot, bool startPlaying,
     }
     pictureApplySettings(slot);
     if (slot == 0) {
+        if (!wasPicture && settings_.screenSizeIdx() == 3) applyScreenSize(false);  // (not the last video's Original Pixels)
         renderer_.setProjectionMode(VulkanRenderer::ProjectionMode::Flat);
         renderer_.setStereoMode(VulkanRenderer::StereoMode::Mono);
     } else {

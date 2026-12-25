@@ -3581,6 +3581,7 @@ bool App::restoreBackgroundMusic() {
         renderer_.setScreenPlacement(slot, placement);
         joinArrangement(slot);
     }
+    if (slot == 0 && settings_.screenSizeIdx() == 3) applyScreenSize(false);  // (not the last video's Original Pixels)
     renderer_.setMusicDock({});
     renderer_.setMiniPlayer({});
     updateMusicView(slot);
@@ -5270,6 +5271,7 @@ void App::updateMusicView(int slot) {
         v.lyricsAvailable = sc.musicLyrics.available;
         v.lyricsSynced = sc.musicLyrics.synced;
         v.lyricsFromOnline = sc.musicLyrics.available && sc.musicLyricsFromOnline;
+        v.lyricsLookupOn = settings_.lyricsOnline();
         v.lyricsOnline = sc.musicOnlineState == 7 ? 1
                          : (sc.musicOnlineState == 6 || sc.musicOnlineState == 10) ? 0
                                                                                     : sc.musicOnlineState;
@@ -5775,6 +5777,7 @@ bool App::returnFromPlex(int slot) {
     sc.projection = 0;
     sc.stereo = 0;
     if (slot == 0) {
+        if (settings_.screenSizeIdx() == 3) applyScreenSize(false);  // (not the last video's Original Pixels)
         renderer_.setProjectionMode(VulkanRenderer::ProjectionMode::Flat);
         renderer_.setStereoMode(VulkanRenderer::StereoMode::Mono);
     } else {
@@ -8206,6 +8209,15 @@ void App::computeArrangement(const Arrangement& a,
             ext[i].hy *= hFactor[i];
         }
     }
+    // A slideshow's progress bar is right under its picture: the row below starts under the bar.
+    std::vector<float> below(static_cast<std::size_t>(n), 0.0f);
+    for (std::size_t r = 0; r + 1 < rows.size(); ++r) {
+        for (int i : rows[r]) {
+            if (!wantsProgressBarRoom(a.order[static_cast<std::size_t>(i)])) continue;
+            below[i] = VulkanRenderer::kProgressBarRoom * scale[i] * a.scale;
+            ext[i].hy += 0.5f * below[i];
+        }
+    }
     std::vector<float> rowHalf(rows.size(), 0.0f);
     for (std::size_t r = 0; r < rows.size(); ++r) {
         for (int i : rows[r]) rowHalf[r] = std::max(rowHalf[r], ext[i].hy);
@@ -8223,7 +8235,7 @@ void App::computeArrangement(const Arrangement& a,
     auto rowShift = [&](std::size_t r, int i) {
         if (rows.size() < 2) return 0.0f;
         const float slack = rowHalf[r] - ext[i].hy;
-        return r == 0 ? -slack : slack;
+        return (r == 0 ? -slack : slack) + 0.5f * below[i];  // (the picture is above its bar)
     };
     const float* pivot = renderer_.screenPivot();
     auto put = [&](int pos, const float c[3], float yaw, float pitch, float roll = 0.0f) {
@@ -9005,6 +9017,16 @@ void App::applyArrangement(const Arrangement& a) {
     arrangementActive_ = !a.order.empty();
 }
 
+bool App::wantsProgressBarRoom(int slot) const {
+#ifdef PIXELVR_HAVE_MEDIA
+    const ScreenState& sc = screens_[slot];
+    return sc.open && sc.picture && sc.show.count() > 1 && settings_.slideshowProgressBar();
+#else
+    (void)slot;
+    return false;
+#endif
+}
+
 bool App::inArrangement(int slot) const {
     return std::find(arrangement_.order.begin(), arrangement_.order.end(), slot) != arrangement_.order.end();
 }
@@ -9176,6 +9198,7 @@ void App::loadWeb(int slot, const std::string& url, bool kiosk, bool forceIncogn
     sc.stereo = 0;
     sc.muted = false;
     if (slot == 0) {
+        if (settings_.screenSizeIdx() == 3) applyScreenSize(false);  // (not the last video's Original Pixels)
         renderer_.setProjectionMode(VulkanRenderer::ProjectionMode::Flat);
         renderer_.setStereoMode(VulkanRenderer::StereoMode::Mono);
     } else {
@@ -10337,6 +10360,11 @@ int App::run() {
                     prog = static_cast<float>(es.show.timedProgress());
                 }
                 renderer_.setScreenProgress(s, prog);
+                if (const bool room = wantsProgressBarRoom(s); room != progressBarRoom_[s]) {
+                    progressBarRoom_[s] = room;  // (a slideshow started or ended here, or the setting changed)
+                    // (Screens that are not joined have a gap for it, and may have been sized by hand.)
+                    if (groupedScreen(s)) applyArrangement(arrangement_);
+                }
                 renderer_.setScreenSkip(s, skipPillLabel(s));
                 // (A flat screen carries its subtitle in its picture; 360 / 180 floats it below the view centre.)
                 std::string subs;

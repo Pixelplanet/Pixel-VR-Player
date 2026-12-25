@@ -1646,6 +1646,40 @@ static void testPlaylistLinks(const std::string& home) {
 
 namespace pixelvr {
 struct MusicAppTest {
+    // A layout with a slideshow above other screens: its progress bar has room of its own.
+    static void progressBarRoom() {
+        std::printf("== Room for the slideshow's progress bar in a layout\n");
+        App app;
+        using Preset = App::ArrangePreset;
+        App::Arrangement a;
+        a.order = {0, 1, 2};
+        a.dist = 3.0f;
+        for (int s = 0; s < 3; ++s) app.screens_[s].open = true;
+        app.screens_[0].picture = true;
+        for (const bool flat : {false, true}) {
+            for (const float curve : {0.0f, 0.5f}) {
+                for (const Preset p : {Preset::TwoBelowOneAbove, Preset::Stacked, Preset::SideBySide}) {
+                    a.preset = p, a.flat = flat, a.curvature = curve;
+                    VulkanRenderer::ScreenPlacement was[VulkanRenderer::kMaxVideoSlots], now[VulkanRenderer::kMaxVideoSlots];
+                    app.screens_[0].show.setFolder({"/a.png"}, 0);  // one picture: no bar
+                    app.computeArrangement(a, was);
+                    app.screens_[0].show.setFolder({"/a.png", "/b.png"}, 0);
+                    app.computeArrangement(a, now);
+                    const auto space = [](const VulkanRenderer::ScreenPlacement* pl) {
+                        return (pl[0].center[1] - 0.9f * pl[0].scale) - (pl[1].center[1] + 0.9f * pl[1].scale);
+                    };
+                    const float room = p == Preset::SideBySide ? 0.0f : VulkanRenderer::kProgressBarRoom * now[0].scale;
+                    const std::string what = std::string(flat ? "flat" : "round") + (curve > 0.0f ? ", curved screens" : "") +
+                                             ", layout " + std::to_string(static_cast<int>(p));
+                    check(std::fabs(space(now) - space(was) - room) < 1e-4f && (p == Preset::SideBySide || std::fabs(space(was)) < 1e-4f),
+                          "bar room: " + what + ": the next row starts right under the bar");
+                    check(std::fabs(now[1].center[1] - now[2].center[1] - (was[1].center[1] - was[2].center[1])) < 1e-4f,
+                          "bar room: " + what + ": the other screens stay together");
+                }
+            }
+        }
+    }
+
     // The thumbnail slots shared by the filmstrip and the queue rows' covers: only covers on view hold theirs.
     static void rowCoverSlots() {
         std::printf("== Row cover slots in the renderer\n");
@@ -6267,6 +6301,7 @@ int main(int argc, char** argv) {
     testPlaylistStage3(home);
     testPlaylistLinks(home);
     MusicAppTest::rowCoverSlots();
+    MusicAppTest::progressBarRoom();
     MusicAppTest::run(home);
     MusicAppTest::background(home);
     testGaplessPlan();

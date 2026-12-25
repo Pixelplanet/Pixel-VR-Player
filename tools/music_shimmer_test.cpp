@@ -1942,6 +1942,10 @@ void slideshowBar(Rig& rig, const std::string& dir) {
     r.setControlBar(false);
     r.setPictureSlot(0, true);
     Still s = makeStill(1920, 1080, 0);
+    // (The bar touches the picture: black where the measuring reaches into it.)
+    for (std::size_t i = static_cast<std::size_t>(s.w) * static_cast<std::size_t>(s.h * 19 / 20) * 4; i + 3 < s.rgba.size(); i += 4) {
+        s.rgba[i] = s.rgba[i + 1] = s.rgba[i + 2] = 0;
+    }
     r.updateWebFrame(0, s.rgba.data(), s.w, s.h);
     r.setScreenProgress(0, 0.6f);
     const float pxPerTan = kDisplayPxPerDeg * 180.0f / kPi;
@@ -1987,7 +1991,7 @@ void slideshowBar(Rig& rig, const std::string& dir) {
             double all = 0.0;
             for (int n = 0; n < 9; ++n) {
                 const V3 m = place(along + 0.004f * n);
-                const float reach = 0.5f * c.h * (0.028f / 0.9f) / m.z;  // (not up to the picture)
+                const float reach = 0.5f * c.h * (0.028f / 0.9f) / m.z;  // (over the picture's black edge)
                 const double dark = 0.5 * (lum(m.x, m.y - reach) + lum(m.x, m.y + reach));
                 constexpr int kSteps = 400;
                 for (int k = 0; k < kSteps; ++k) all += (lum(m.x, m.y + reach * (2.0f * (k + 0.5f) / kSteps - 1.0f)) - dark) * 2.0 * reach / kSteps * pxPerTan / 9.0;
@@ -2631,7 +2635,8 @@ void headerPictures(Rig& rig, const std::string& dir) {
                         {"lyrics_120", 2, 1.2f, 1, -1}, {"queue_120_hover", 1, 1.2f, 1, kMusicHitPanelTabLyrics},
                         {"now_085", 0, 0.85f, 1, -1},   {"queue_085", 1, 0.85f, 1, -1},
                         {"now_175", 0, 1.75f, 1, -1},   {"queue_175", 1, 1.75f, 1, -1},
-                        {"lyrics_175", 2, 1.75f, 1, -1}, {"queue_120_solid", 1, 1.2f, 0, -1},
+                        {"lyrics_175", 2, 1.75f, 1, -1}, {"lyrics_none_085", 2, 0.85f, 1, -1},
+                        {"lyrics_none_120", 2, 1.2f, 1, -1}, {"lyrics_none_175", 2, 1.75f, 1, -1}, {"queue_120_solid", 1, 1.2f, 0, -1},
                         {"queue_120_row", 1, 1.2f, 1, 107}, {"queue_120_grip", 1, 1.2f, 1, musicQueueGripHit(107)},
                         {"queue_175_grip", 1, 1.75f, 1, musicQueueGripHit(106)}, {"queue_120_glass", 1, 1.2f, 2, -1}, {"library_120", 3, 1.2f, 1, -1},
                         {"library_175", 3, 1.75f, 1, -1}};
@@ -2650,6 +2655,13 @@ void headerPictures(Rig& rig, const std::string& dir) {
             for (std::size_t i = 0; i < view.rows.size(); ++i) {
                 view.rows[i].title = "A Song With an Unusually Long Name, No. " + std::to_string(101 + i);
             }
+        }
+        if (std::strstr(s.name, "lyrics_none")) {  // (the Search online button, and where the setting is)
+            view.lyricsAvailable = view.lyricsSynced = false;
+            view.lyricRows.clear();
+            view.lyricEmph.clear();
+            view.lyricCount = 0;
+            view.lyricsOnline = 1;
         }
         r.setMusicView(VulkanRenderer::kMusicPanelViewSlot, view);
         r.updateMusicCover(VulkanRenderer::kMusicPanelViewSlot, "big", cover.data(), 1000, 1000, 1);

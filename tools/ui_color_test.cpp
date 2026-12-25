@@ -561,6 +561,41 @@ int main(int argc, char** argv) {
               "cyan, purple and grey accents collide with none");
     }
 
+    // --- Settings: a new install, and an update from a version that knew none of these keys ---
+    {
+        const auto look = [](const SettingsMenu& m) {
+            return std::to_string(m.screenDistance()).substr(0, 3) + " " + std::to_string(m.curvatureIdx()) + " " +
+                   std::to_string(m.screenSizeIdx()) + " " + uicolor::toHex(m.uiAccentRgb()) + " " +
+                   std::to_string(m.slideshowIntervalSec()) + " " + std::to_string(m.silentScrub()) +
+                   std::to_string(m.silentZoom()) + std::to_string(m.silentRecenter()) + std::to_string(m.moveShowsUi()) +
+                   std::to_string(m.lyricsOnline());  // (2D to 3D: depth3d_test)
+        };
+        const std::string played = std::string(home) + "/.config/pixelvr/playback_state.tsv";
+        std::filesystem::remove(conf);
+        SettingsMenu fresh;
+        check(look(fresh) == "3.0 2 3 F5475C 10 11100", ("a new install starts with the chosen defaults: " + look(fresh)).c_str());
+        { std::ofstream f(played); }
+        check(look(SettingsMenu()) == look(fresh), "... and keeps them at the next start, with nothing changed");
+        std::filesystem::remove(conf);
+        const std::string untouched = look(SettingsMenu());
+        std::filesystem::remove(played);
+        const std::string manifest = std::string(home) + "/.config/pixelvr/pixelvr.vrmanifest";
+        std::filesystem::remove(conf);
+        { std::ofstream f(manifest); }
+        const std::string onlyStarted = look(SettingsMenu());
+        std::filesystem::remove(manifest);
+        { std::ofstream f(conf); f << "stereo=0\n"; }
+        SettingsMenu old;
+        check(look(old) == "4.0 0 0 40C7FF 5 00010", ("an old settings file keeps what it was used to: " + look(old)).c_str());
+        check(onlyStarted == look(old), "... nor one who only looked at pictures or the web (the SteamVR manifest is there)");
+        check(untouched == look(old), "... and so does one who never changed a setting (no file, but something played)");
+        check(old.glowReach() > fresh.glowReach(), "... and its wide glow");
+        old.saveConfig();
+        check(look(SettingsMenu()) == look(old), "... also once it is saved again");
+        fresh.saveConfig();
+        check(look(SettingsMenu()) == look(fresh), "the new defaults are saved and read back");
+    }
+
     // --- Settings: a file from before the picker ---
     {
         std::ofstream f(conf);
@@ -591,7 +626,10 @@ int main(int argc, char** argv) {
         m.pickerSetSatVal(1.0f, 0.05f);  // nearly black
         check(m.pickerAdjusted() && lum(m.uiAccentRgb()) >= uicolor::kMinAccentLuminance - 0.006f && m.pickerVal() == 0.05f,
               "a nearly black accent is brightened, the marker stays where it was put");
+        m.pickerReset();
+        check(m.uiAccentRgb() == 0xF5475C, "Reset gives the default accent");
         m.pickerSetSatVal(0.5f, 0.9f);
+        m.pickerSetHue(1.0f / 3.0f);
         const uint32_t picked = m.uiAccentRgb();
         check(m.navigateBack() && m.section() == 1 && m.selected() == 2, "Back returns to the row");
         check(slurp(conf).find("ui_accent_rgb=" + uicolor::toHex(picked)) != std::string::npos, "Back keeps (saves) the colour");

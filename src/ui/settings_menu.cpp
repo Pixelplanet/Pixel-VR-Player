@@ -153,6 +153,7 @@ const std::vector<PluginHost::Plugin>& pluginList(const PluginHost* host) {
 SettingsMenu::SettingsMenu() {
     loadConfig();
     ensureShortcuts();
+    if (firstStart_) saveConfig();  // (so the next start does not take a new install for an old one)
     refresh();
 }
 
@@ -1204,7 +1205,7 @@ void SettingsMenu::refresh() {
                  ? "Changes apply live while playing. Click a step, use Left / Right, or press Y to reset a row."
                  : depth3dNoModelNote());
         toggle("2D to 3D", depth3dEnabled(), Action::ToggleDepth3D);
-        rows_.back().note = depth3dModelPresent_ ? "Turn 2D-to-3D on or off for flat videos (default Off; also on the dock)."
+        rows_.back().note = depth3dModelPresent_ ? "Turn 2D-to-3D on or off for flat videos (default On; also on the dock)."
                                                  : depth3dNoModelNote();
         toggle("2D to 3D for Pictures", depth3dPicturesEnabled(), Action::ToggleDepth3DPictures);
         rows_.back().note =
@@ -2261,7 +2262,7 @@ void SettingsMenu::pickerPickSwatch(int i) {
     pickerCommit();
 }
 
-void SettingsMenu::pickerReset() { pickerPickSwatch(0); }
+void SettingsMenu::pickerReset() { pickerPickSwatch(colorPickerTarget() == 1 ? 4 : 0); }  // Crimson Red / Pure White
 
 void SettingsMenu::close() {
     open_ = false;
@@ -2546,12 +2547,39 @@ const float* SettingsMenu::roomColor() const {
 }
 
 
+// The defaults up to v1.24.0, for whoever comes from there: an update changes nothing for anyone.
+void SettingsMenu::keepOldDefaults() {
+    screenDistance_ = 4.0f;
+    curvatureIdx_ = 0;
+    uiAccentRgb_ = 0x40C7FF;
+    silentScrub_ = silentZoom_ = silentRecenter_ = false;
+    moveShowsUi_ = true;
+    screenSizeIdx_ = 0;
+    glowReachIdx_ = 3;
+    slideshowIntervalIdx_ = 1;
+#ifdef PIXELVR_ENABLE_DEPTH3D
+    depth3dEnabled_ = false;
+#endif
+}
+
 void SettingsMenu::loadConfig() {
     const std::string path = getConfigPath();
     std::ifstream file(path);
     if (!file.is_open()) {
+        // (An earlier version wrote the file only once a setting was changed. What it left otherwise: the
+        // SteamVR manifest of every start from Steam, written after this on a first start, and what was played.)
+        const std::filesystem::path dir = std::filesystem::path(path).parent_path();
+        for (const char* left : {"pixelvr.vrmanifest", "playback_state.tsv", "picture_orientation.tsv", "vault.conf",
+                                 "smb_shares.json", "bookmarks.json"}) {
+            std::error_code ec;
+            if (!std::filesystem::exists(dir / left, ec)) continue;
+            keepOldDefaults();
+            break;
+        }
+        firstStart_ = true;
         return;
     }
+    keepOldDefaults();  // (for the keys the file does not have)
     std::string line;
     // Before the colour picker the two UI colours were saved as an index into five fixed colours.
     int oldTextColorIdx = -1, oldAccentColorIdx = -1;

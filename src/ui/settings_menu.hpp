@@ -667,7 +667,11 @@ private:
     bool powerLog_ = false;
     bool detailedLogs_ = false;      // Detailed Logs (log::set_detailed)
     bool benchNoSave_ = false;  // see benchNoSave()
-    float screenDistance_ = 4.0f;  // room for several screens without crowding
+    // The defaults of a new install (owner's choice 2026-12-25). Where they differ from the ones before, whoever
+    // updates keeps the old ones: keepOldDefaults().
+    void keepOldDefaults();
+    bool firstStart_ = false;  // there was no settings.conf
+    float screenDistance_ = 3.0f;
 
     static constexpr int kPluginsSection = 15;  // Controls & Input > Plugins (list)
     static constexpr int kPluginSection = 16;   // one plugin's page
@@ -697,10 +701,10 @@ private:
     std::thread measureThread_;
     int railShortcutMask_ = (1 << 0) | (1 << 5);  // kRailShortcuts bits: YouTube + Browser
     int shortcutDefaultsSeen_ = 8;  // how many built-in shortcuts this list was offered (8 = before the key existed)
-    int curvatureIdx_ = 0;     // 0=Flat (0%), 1=Gentle (25%), 2=Cinema (50%), 3=Deep (75%), 4=IMAX (100%)
+    int curvatureIdx_ = 2;     // 0=Flat (0%), 1=Gentle (25%), 2=Cinema (50%, default), 3=Deep (75%), 4=IMAX (100%)
     int uiTextScaleIdx_ = 2;   // 0=90%, 1=105%, 2=120% (default), 3=140%, 4=160%
     uint32_t uiTextRgb_ = 0xF7FAFF;    // ui_text_rgb (default: Pure White)
-    uint32_t uiAccentRgb_ = 0x40C7FF;  // ui_accent_rgb (default: Cyber Cyan)
+    uint32_t uiAccentRgb_ = 0xF5475C;  // ui_accent_rgb (default: Crimson Red)
     float pickH_ = 0.0f, pickS_ = 0.0f, pickV_ = 1.0f;  // the picker's markers
     bool pickAdjusted_ = false;
     bool pickDirty_ = false;  // changed by a drag, not saved yet
@@ -722,10 +726,10 @@ private:
     int uiOpacityIdx_ = 1;     // panel style: 0=Solid, 1=Frosted (default), 2=Glass
     bool multiScreen_ = true; // off = classic single-screen player
     bool pauseOnRemoval_ = true;
-    bool silentScrub_ = false;
-    bool silentZoom_ = false;
-    bool silentRecenter_ = false;
-    bool moveShowsUi_ = true;
+    bool silentScrub_ = true;
+    bool silentZoom_ = true;
+    bool silentRecenter_ = true;
+    bool moveShowsUi_ = false;
     int keyboardLayout_ = 0;
     int laserSmoothing_ = 2;
     int roomIdx_ = 0;
@@ -766,8 +770,8 @@ private:
     int hoverHapticsStrengthIdx_ = 1;
     int ambilightIdx_ = 2;     // 0=Off, 1=Subtle, 2=Medium (default), 3=Strong
     bool ambilightAllScreens_ = true;  // multi-screen: glow around every screen
-    int screenSizeIdx_ = 0;
-    int glowReachIdx_ = 3;     // 0=Close, 1=Short, 2=Medium, 3=Wide (default, the look before the setting)
+    int screenSizeIdx_ = 3;    // Original Pixels
+    int glowReachIdx_ = 2;     // 0=Tight, 1=Short, 2=Medium (default), 3=Wide
 
     int section_ = 0;   // 0=Display, 1=UI, 2=Playback & Tracks, 3=Controls, 4=Vault, 5=Files & Web; 8, 9, 10..12, 13, 17, 21, 22, 23..=sub-pages (14 unused); 15/16=plugins
     std::vector<std::pair<int, std::string>> videoStreams_;  // (index, label)
@@ -776,13 +780,13 @@ private:
     int audioSel_ = 0;      // position within audioStreams_
     int audioLangIdx_ = 0;  // index into the preferred-language table
     int subtitleMode_ = 0;  // 0 = Off, 1 = Foreign parts only, 2 = Always
-    int slideshowIntervalIdx_ = 1;  // 3 / 5 / 10 / 20 s
+    int slideshowIntervalIdx_ = 2;  // 3 / 5 / 10 / 20 s
     bool slideshowGifLoop_ = false;
     bool slideshowProgress_ = true;
     int subLangIdx_ = 0;    // index into kSubtitleLanguages (0 = same as audio)
     bool subLangList_ = false;  // the language list page (12) shows the subtitle languages
 #ifdef PIXELVR_ENABLE_DEPTH3D
-    bool depth3dEnabled_ = false;
+    bool depth3dEnabled_ = true;
     bool depth3dPicturesEnabled_ = false;
     bool depth3dSessionForceOn_ = false;
     float depth3dSessionStrength_ = -1.0f;

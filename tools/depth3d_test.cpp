@@ -650,11 +650,15 @@ static bool selfTestSettingsRoundTrip() {
         return false;
     }
 
+    // On for a new install; off for a settings file from before the switch (used from here on).
+    const bool freshOn = SettingsMenu().depth3dEnabled();
+    fs::create_directories(scratch / ".config/pixelvr", ec);
+    { std::ofstream f(scratch / ".config/pixelvr/settings.conf"); f << "projection=0\n"; }
     {
         SettingsMenu m;
-        // Default Off + comfort defaults.
-        if (m.depth3dEnabled()) {
-            std::fprintf(stderr, "self-test FAILED: depth3d default should be Off\n");
+        // Comfort defaults.
+        if (!freshOn || m.depth3dEnabled()) {
+            std::fprintf(stderr, "self-test FAILED: depth3d should be on by default, off for an old settings file\n");
             ok = false;
         }
         const Depth3DParams d0 = m.depth3dParams();
@@ -1809,6 +1813,8 @@ static bool selfTestTuningPanel() {
     };
 
     bool ok = true;
+    fs::create_directories(scratch / ".config/pixelvr", ec);
+    { std::ofstream f(scratch / ".config/pixelvr/settings.conf"); f << "projection=0\n"; }
     {
         SettingsMenu m;
         m.setDepth3dEnabled(true);  // persist initial defaults + On state

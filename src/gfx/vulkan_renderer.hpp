@@ -382,6 +382,7 @@ public:
         // found online, 4 instrumental, 5 the lookup failed (the button again). `lyricsFromOnline`: the shown
         // lyrics came from LRCLIB (the "Lyrics from LRCLIB" source line).
         int lyricsOnline = 0;
+        bool lyricsLookupOn = false;  // Settings > Look Up Lyrics Online (off: the empty tab says where it is)
         bool lyricsFromOnline = false;
         // Smooth synced lyrics (lyrics plan 2026-12-21): the fractional absolute line held at the eye position
         // (it glides between lines), each sent row's emphasis (0..1, parallel to lyricRows: size, face, glow
@@ -1430,6 +1431,8 @@ public:
     // A running slideshow's progress towards the next picture (0..1) as a thin bar under the picture;
     // < 0 hides it. Drawn in the eye pass every frame, never baked into the screen's layer (a moving
     // bar would re-copy the whole layer image each frame).
+    // kProgressBarRoom: its greatest height, in metres on a screen of scale 1 (1.8 m high).
+    static constexpr float kProgressBarRoom = 0.011f;
     void setScreenProgress(int slot, float progress) {
         if (slot >= 0 && slot < kMaxVideoSlots) screenProgress_[slot] = progress;
     }

@@ -383,14 +383,15 @@ constexpr float kTurnBtnR = 0.085f;
 constexpr float kTurnBtnY = -0.73f;     // lower corners, below the arrows' band (v 0.15 .. 0.85)
 constexpr float kTurnBtnInset = 0.19f;  // from the side edge, as the arrows
 // The slideshow progress bar under a picture (same model units; the screen's scale applies).
+// It touches the picture's bottom edge; a layout keeps VulkanRenderer::kProgressBarRoom free for it.
 constexpr float kProgressBarHalfH = 0.0036f;
-constexpr float kProgressBarGap = 0.035f;  // picture bottom edge -> bar
 constexpr float kProgressTrackA = 0.12f, kProgressFillA = 0.75f;  // (calm: it is seen in the corner of the eye)
 // The bar's half height on a screen of this half height (metres) seen from `dist`: on a small or far screen it
 // stays a little over one display pixel high (thinner it would flicker), as thick as it once was at most.
 // `held`: the one it has now, kept while the head moves only a little (else it would never stand still).
 inline float progressBarHalfH(float screenHalfH, float dist, float& held) {
-    const float want = std::clamp(0.9f * 0.0005f * dist / std::max(screenHalfH, 0.05f), kProgressBarHalfH, 0.0055f);
+    const float want = std::clamp(0.9f * 0.0005f * dist / std::max(screenHalfH, 0.05f), kProgressBarHalfH,
+                                  0.5f * VulkanRenderer::kProgressBarRoom);
     if (std::fabs(want - held) > 0.1f * held) held = want;
     return held;
 }
@@ -6029,6 +6030,7 @@ void VulkanRenderer::appendMusicBodyKey(std::string& k, const MusicView& mv) con
     num(mv.lyricsAvailable);
     num(mv.lyricsSynced);
     num(mv.lyricsOnline);
+    num(mv.lyricsLookupOn);
     num(mv.lyricsFromOnline);
     num(static_cast<long long>(mv.lyricSerial));
     num(mv.lyricCount);
@@ -7093,7 +7095,7 @@ void VulkanRenderer::renderLayersAfter(XrContext& xr, const XrView* views, uint3
                 const float barH = 2.0f * hhW / kBarFill;              // the whole layer's height
                 const float marginW = hhW * (1.0f - kBarFill) / kBarFill;
                 const float layerHalfW = sh.halfW + marginW;
-                const float down = sh.halfH * (1.0f + (kProgressBarGap + hhM) / 0.9f);
+                const float down = sh.halfH * (1.0f + hhM / 0.9f);
                 const float aspect = 2.0f * layerHalfW / barH;
                 const long long key = std::llround(std::clamp(prog, 0.0f, 1.0f) * kBarLayerW) +
                                       (kBarLayerW + 1LL) * (std::llround(aspect * 8.0f) +
@@ -10165,7 +10167,10 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                 "Lyrics show when the file has them, or with a .lrc file of the same name in the track's folder.";
             switch (mv.lyricsOnline) {
                 case 1:
-                    hintText = "Sends the artist, title, album and length to lrclib.net.";
+                    hintText = mv.lyricsLookupOn
+                                   ? "Sends the artist, title, album and length to lrclib.net."
+                                   : "Sends the track's details to lrclib.net. "  // (three lines at the largest text)
+                                     "Automatic lookup: Settings > Playback & Tracks.";
                     break;
                 case 2:
                     title = "Searching online...";
@@ -12210,7 +12215,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                     const ScreenHitInfo& hit = screenHit_[slot];  // (this frame's: the first eye set it)
                     const Vec3 toBar{hit.center[0] - headPos_[0], hit.center[1] - headPos_[1], hit.center[2] - headPos_[2]};
                     const float hh = progressBarHalfH(hit.halfH, headPosValid_ ? length(toBar) : 0.0f, barHalfH_[slot]);
-                    const float cy = -0.9f - kProgressBarGap - hh;
+                    const float cy = -0.9f - hh;
                     const float track[4] = {1.0f, 1.0f, 1.0f, kProgressTrackA};
                     const float fill[4] = {themeAccentCol[0], themeAccentCol[1], themeAccentCol[2], kProgressFillA};
                     drawUiElement(mvpBar, 0.0f, cy, halfW, hh, UiShape::RoundedBox, track, 1.0f);

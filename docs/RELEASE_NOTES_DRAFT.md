@@ -55,16 +55,19 @@
   - **A timeline in the main menu's music strip:** the strip at the bottom of the main menu now has
     the same layout as the one on the dock, with a seek bar and the time. Click or drag to seek.
   - **Clearer buttons:** the tabs of the side panel have an icon and a word each.
-- **2D-to-3D (experimental).** Off until you turn it on; the depth model is included (the
+- **2D-to-3D (experimental).** On for videos on a new install, off after an update; the depth model is included (the
   download is about 12 MB larger). Turns eligible flat mono videos and flat pictures into
   stereo 3D: the dock's **3D: Off / On** pill toggles it, its gear opens six live comfort
   sliders, and the same values are in Settings › Display & Cinema › 2D to 3D.
   - **Videos:** on any video screen, one screen at a time; a paused video keeps its own depth
     map.
-  - **Pictures** have their own switch, also off by default (**2D to 3D for Pictures**, or the
+  - **Pictures** have their own switch, off by default (**2D to 3D for Pictures**, or the
     pill while a picture is shown). A picture shows flat at once and turns 3D a moment later;
     a running slideshow prepares the next one ahead. Animated, 180° / 360° and already stereo
     pictures stay as they are.
+- **New defaults for a new install.** The screen is 3 m away and curved, with a
+  red accent colour; pictures in a slideshow change every 10 s; scrubbing, zooming, recentering and moving a
+  controller do not bring up the controls. After an update your settings stay as they were.
 - **Network discovery.** Files › **Network** finds SMB servers on the local network
   automatically (mDNS, with NetBIOS browsing and avahi as additional sources), including
   servers that vanished from the list after the headset's Wi-Fi slept.
