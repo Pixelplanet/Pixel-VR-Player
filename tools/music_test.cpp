@@ -1680,6 +1680,96 @@ struct MusicAppTest {
         }
     }
 
+    // Settings > Default Screen Size with Multiple Screens on: for a screen on its own, never in a layout of several.
+    static void screenSize(const std::string& home) {
+        std::printf("== Default Screen Size in the layouts\n");
+        const std::string conf = home + "/.config/pixelvr/settings.conf";
+        fs::create_directories(home + "/.config/pixelvr");
+        float two[2] = {}, three[3] = {}, far2 = 0.0f;
+        const float want[] = {1.0f, 1.5f, 3.2f};
+        for (int idx = 0; idx < 3; ++idx) {
+            const std::string n = "size " + std::to_string(idx) + ": ";
+            { std::ofstream f(conf); f << "screen_size=" << idx << "\n"; }
+            App app;
+            const SettingsMenu& set = app.settings_;
+            const auto scale = [&](int s) { return app.renderer_.screenPlacement(s).scale; };
+            const auto dist = [&](int s) {
+                const auto& pl = app.renderer_.screenPlacement(s);
+                const float* pv = app.renderer_.screenPivot();
+                return std::hypot(pl.center[0] - pv[0], pl.center[1] - pv[1], pl.center[2] - pv[2]);
+            };
+            check(set.multiScreen() && set.screenSizeIdx() == idx, n + "set, with Multiple Screens on");
+            app.applyScreenSize(true);
+            app.screens_[0].open = true;
+            app.joinArrangement(0);
+            check(std::fabs(scale(0) - want[idx]) < 1e-4f && std::fabs(dist(0) - (idx == 2 ? 8.0f : set.screenDistance())) < 1e-3f,
+                  n + "one screen has it");
+            app.screens_[1].open = true;
+            app.joinArrangement(1);
+            if (idx == 0) two[0] = scale(0), two[1] = scale(1), far2 = dist(0);
+            check(std::fabs(scale(0) - two[0]) < 1e-4f && std::fabs(scale(1) - two[1]) < 1e-4f && std::fabs(dist(0) - far2) < 1e-3f &&
+                      two[0] == 0.9f, n + "two screens are those of the layout");
+            app.screens_[2].open = true;
+            app.joinArrangement(2);
+            if (idx == 0) for (int s = 0; s < 3; ++s) three[s] = scale(s);
+            check(scale(0) == three[0] && scale(1) == three[1] && scale(2) == three[2] && std::fabs(app.arrangement_.dist - set.screenDistance()) < 1e-3f,
+                  n + "... and so are three");
+            app.screens_[2].open = app.screens_[0].open = false;
+            app.leaveArrangement(2);
+            app.leaveArrangement(0);
+            check(std::fabs(scale(1) - want[idx]) < 1e-4f && std::fabs(dist(1) - (idx == 2 ? 8.0f : set.screenDistance())) < 1e-3f,
+                  n + "the one left has it again, also as screen 2");
+            app.screens_[1].open = false;
+            app.leaveArrangement(1);
+            check(!app.arrangementActive_, n + "all closed");
+            // Replacing what one of two screens shows, with the layout moved away: nothing moves.
+            app.screens_[0].open = app.screens_[1].open = true;
+            app.joinArrangement(0);
+            app.joinArrangement(1);
+            app.arrangement_.dist = 5.0f;
+            app.applyArrangement(app.arrangement_);
+            const auto order = app.arrangement_.order;
+            app.clearSlotKeepLayout(1);
+            check(app.arrangement_.order == order && std::fabs(app.arrangement_.dist - 5.0f) < 1e-4f && std::fabs(scale(0) - two[0]) < 1e-4f,
+                  n + "replacing one of two leaves the layout as it is");
+            app.leaveArrangement(1);
+            check(std::fabs(dist(0) - (idx == 2 ? 8.0f : 5.0f)) < 1e-3f, n + "... one leaves");
+            app.screens_[1].open = true;
+            app.joinArrangement(1);
+            check(std::fabs(app.arrangement_.dist - 5.0f) < 1e-4f, n + "... and comes back: the distance of before");
+            app.leaveArrangement(1);
+            for (int i = 0; i < 50; ++i) app.scaleLayout(1.1f, 3.0f);
+            app.applyArrangement(app.arrangement_);
+            const float big = scale(0);
+            app.scaleLayout(0.9f, 3.0f);
+            app.applyArrangement(app.arrangement_);
+            const float less = scale(0);
+            if (idx > 0) {
+                app.joinArrangement(1);
+                check(std::fabs(scale(0) - two[0]) < 1e-4f, n + "... which a second screen does not take over");
+            }
+            check(big <= 4.0001f && std::fabs(less - 0.9f * big) < 1e-3f, n + "by hand up to the limit, and back at once");
+        }
+        {
+            // Original Pixels: the size of the last video stays while the next one opens (nothing known yet).
+            { std::ofstream f(conf); f << "screen_size=3\n"; }
+            App app;
+            app.applyScreenSize(true);
+            app.screens_[0].open = true;
+            app.joinArrangement(0);
+            app.arrangement_.aloneScale = 2.5f;  // (as a video's rows gave it)
+            app.screens_[0].open = false;
+            app.joinArrangement(0);
+            check(app.renderer_.screenPlacement(0).scale == 2.5f, "original pixels: the size stays while the next video opens");
+            app.screens_[0].open = true;
+            app.applyArrangement(app.arrangement_);
+            check(app.renderer_.screenPlacement(0).scale == 2.5f, "original pixels: ... and while it is only moved");
+            app.joinArrangement(0);
+            check(app.renderer_.screenPlacement(0).scale == 1.0f, "original pixels: then it is worked out again");
+        }
+        fs::remove(conf);
+    }
+
     // The thumbnail slots shared by the filmstrip and the queue rows' covers: only covers on view hold theirs.
     static void rowCoverSlots() {
         std::printf("== Row cover slots in the renderer\n");
@@ -6302,6 +6392,7 @@ int main(int argc, char** argv) {
     testPlaylistLinks(home);
     MusicAppTest::rowCoverSlots();
     MusicAppTest::progressBarRoom();
+    MusicAppTest::screenSize(home);
     MusicAppTest::run(home);
     MusicAppTest::background(home);
     testGaplessPlan();

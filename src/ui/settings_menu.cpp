@@ -457,6 +457,7 @@ void SettingsMenu::refresh() {
         rows_.back().options = distNames;
         choice("Default Screen Size", kScreenSizeNames[screenSizeIdx_ % kScreenSizeCount], kScreenSizeCount,
                screenSizeIdx_ % kScreenSizeCount, Action::CycleScreenSize, flat, kScreenSizeNames);
+        rows_.back().note = "For a screen on its own. Two or three screens have the sizes of their layout.";
         offBecause("Flat screens only");
         toggle("Swap Left/Right Eye", swapEyes_, Action::ToggleSwapEyes);
         toggle("Multiple Screens", multiScreen_, Action::ToggleMultiScreen);
@@ -2554,7 +2555,6 @@ void SettingsMenu::keepOldDefaults() {
     uiAccentRgb_ = 0x40C7FF;
     silentScrub_ = silentZoom_ = silentRecenter_ = false;
     moveShowsUi_ = true;
-    screenSizeIdx_ = 0;
     glowReachIdx_ = 3;
     slideshowIntervalIdx_ = 1;
 #ifdef PIXELVR_ENABLE_DEPTH3D

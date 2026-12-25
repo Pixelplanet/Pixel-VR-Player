@@ -3581,7 +3581,10 @@ bool App::restoreBackgroundMusic() {
         renderer_.setScreenPlacement(slot, placement);
         joinArrangement(slot);
     }
-    if (slot == 0 && settings_.screenSizeIdx() == 3) applyScreenSize(false);  // (not the last video's Original Pixels)
+    if (settings_.screenSizeIdx() == screen_join::kSizeOriginalPixels) {  // (not the last video's)
+        if (slot == 0) applyScreenSize(false);
+        joinArrangement(slot);
+    }
     renderer_.setMusicDock({});
     renderer_.setMiniPlayer({});
     updateMusicView(slot);
@@ -5550,17 +5553,15 @@ void App::rememberPlaybackPosition(int slot) {
 }
 
 void App::clearSlotKeepLayout(int slot) {
-    const auto it = std::find(arrangement_.order.begin(), arrangement_.order.end(), slot);
-    const int pos = (it != arrangement_.order.end()) ? static_cast<int>(it - arrangement_.order.begin()) : -1;
+    const bool inLayout = inArrangement(slot);
     const bool wasArranged = arrangementActive_;
     const bool wasBroken = arrangementBroken_;
+    const Arrangement kept = arrangement_;
     closeMedia(slot);  // takes it out of the layout
-    if (pos >= 0 && wasArranged) {
-        std::vector<int>& o = arrangement_.order;
-        o.insert(o.begin() + std::min<int>(pos, static_cast<int>(o.size())), slot);
+    if (inLayout && wasArranged) {
         arrangementActive_ = true;
         arrangementBroken_ = wasBroken;
-        applyArrangement(arrangement_);
+        applyArrangement(kept);
     }
 }
 
@@ -5787,6 +5788,7 @@ bool App::returnFromPlex(int slot) {
     }
     renderer_.setWebSlot(slot, true);
     if (arrangementActive_ && inArrangement(slot)) applyArrangement(arrangement_);
+    refitLoneScreen();  // (the page's size, not its video's)
     selectScreen(slot);
     webMouseDown_ = false;
     webHoverValid_ = false;
@@ -7655,7 +7657,7 @@ VulkanRenderer::ScreenPlacement App::newScreenPlacement(int slot) const {
     const float* pivot = renderer_.screenPivot();
     const float baseYaw = renderer_.screenYaw();
     const float pitch = renderer_.recenterPitch();
-    const float dist = renderer_.screenDistance();
+    const float dist = layoutDistance(false);
     const float curv = renderer_.screenCurvature();
     constexpr float kScale = 0.9f;
     const bool left = (slot == 1);
@@ -8122,6 +8124,7 @@ void App::applyLetterbox(int slot) {
     if (lb > 0.0f) PIXELVR_LOG_INFO("Letterbox: screen %d leaves out %.1f %% top and bottom", slot + 1, lb * 100.0f);
     if (slot == 0 && settings_.screenSizeIdx() == 3) applyScreenSize(false);  // Original Pixels: fewer rows now
     if (arrangementActive_ && inArrangement(slot)) applyArrangement(arrangement_);
+    refitLoneScreen();  // (likewise)
 }
 
 float App::screenEyeAspect(int slot) const {
@@ -8181,6 +8184,11 @@ void App::computeArrangement(const Arrangement& a,
             scale[0] = 1.0f;
             anchorPos = 0;
             break;
+    }
+
+    if (n == 1) {
+        // A screen on its own has the size chosen in Settings.
+        scale[0] = std::min(a.aloneScale, 4.0f / a.scale);  // (made bigger by hand too: as big as a single screen gets)
     }
 
     const float gap = a.snap ? 0.0f : kArrangeGap;
@@ -8980,41 +8988,87 @@ void App::updateNoticeToast(std::chrono::steady_clock::time_point now) {
     renderer_.setPanelToast(hubNotice_, hubNoticeWarn_, std::clamp(std::min(shown, left) / 0.2f, 0.0f, 1.0f));
 }
 
-void App::applyScreenSize(bool resetDistance) {
-    const int idx = settings_.screenSizeIdx();
-    float scale = 1.0f;
-    float dist = settings_.screenDistance();
-    if (idx == 1) {
-        scale = 1.5f;
-    } else if (idx == 2) {  // Cinema: about 10 m wide from 8 m
-        scale = 3.2f;
-        dist = 8.0f;
-    } else if (idx == 3) {
+float App::loneScreenScale(int slot, float dist) const {
+    float rows = 0.0f;
 #ifdef PIXELVR_HAVE_MEDIA
-        // One video pixel per display pixel: the screen is as tall as the picture's rows are at this distance.
-        const ScreenState& sc = screens_[0];
-        const float f = renderer_.eyePixelsPerRadian();
-        if (sc.open && !sc.web && !sc.picture && sc.engine.height() > 0 && f > 1.0f) {
-            float rows = static_cast<float>(sc.engine.height());
-            const float aspect = sc.engine.pixelAspect() * static_cast<float>(sc.engine.width()) / rows;
-            if (sc.stereo == 2 && aspect <= 1.2f) rows *= 0.5f;  // full top-bottom: one view's rows
-            // With the black bars left out the screen shows only the picture's rows over its height.
-            rows *= std::max(0.4f, 1.0f - 2.0f * renderer_.letterboxFor(0));
-            const float d = resetDistance ? dist : renderer_.screenDistance();
-            scale = rows * d / (f * 1.8f);
-        }
-#endif
+    const ScreenState& sc = screens_[slot];
+    if (sc.open && !sc.web && !sc.picture && sc.engine.height() > 0) {
+        rows = static_cast<float>(sc.engine.height());
+        const float aspect = sc.engine.pixelAspect() * static_cast<float>(sc.engine.width()) / rows;
+        if (sc.stereo == 2 && aspect <= 1.2f) rows *= 0.5f;  // full top-bottom: one view's rows
+        // With the black bars left out the screen shows only the picture's rows over its height.
+        rows *= std::max(0.4f, 1.0f - 2.0f * renderer_.letterboxFor(slot));
     }
-    renderer_.setMainScreenScale(scale);
-    if (resetDistance) renderer_.setScreenDistance(dist);
+#else
+    (void)slot;
+#endif
+    return screen_join::loneScreenScale(settings_.screenSizeIdx(), rows, dist, renderer_.eyePixelsPerRadian());
 }
 
-void App::applyArrangement(const Arrangement& a) {
+void App::applyScreenSize(bool resetDistance) {
+    if (resetDistance) {
+        renderer_.setScreenDistance(settings_.screenSizeIdx() == screen_join::kSizeCinema ? screen_join::kCinemaDistance
+                                                                                          : settings_.screenDistance());
+    }
+    renderer_.setMainScreenScale(loneScreenScale(0, renderer_.screenDistance()));
+}
+
+float App::layoutDistance(bool alone) const {
+    // (Several screens at Cinema's distance would only be small.)
+    return !alone && settings_.screenSizeIdx() == screen_join::kSizeCinema ? settings_.screenDistance()
+                                                                           : renderer_.screenDistance();
+}
+
+void App::fitLoneScreen(Arrangement& a, bool newContent) const {
+    if (a.order.empty()) return;
+    const bool alone = a.order.size() == 1;
+    const int size = settings_.screenSizeIdx();
+    if (a.alone != alone) {
+        if (size == screen_join::kSizeCinema) {
+            const float shared = a.dist;
+            a.dist = alone ? layoutDistance(true) : (a.sharedDist > 0.0f ? a.sharedDist : layoutDistance(false));
+            a.sharedDist = alone ? shared : 0.0f;
+        } else {
+            a.sharedDist = 0.0f;
+        }
+        if (size != 0) {  // (a big screen made smaller by hand does not make the layout small)
+            const float shared = a.scale;
+            a.scale = alone ? 1.0f : a.sharedScale;
+            a.sharedScale = alone ? shared : 1.0f;
+        } else {
+            a.sharedScale = 1.0f;
+        }
+        a.alone = alone;
+        newContent = true;
+    }
+    if (!alone) return;
+    // (Original Pixels: nothing is known while a video opens, the screen keeps the size it had.)
+    const int slot = a.order[0];
+    if (size != screen_join::kSizeOriginalPixels || (newContent && screens_[slot].open)) {
+        a.aloneScale = loneScreenScale(slot, a.dist);
+    }
+}
+
+void App::refitLoneScreen() {
+    if (!arrangementActive_ || arrangement_.order.size() != 1) return;
+    fitLoneScreen(arrangement_, true);
+    applyArrangement(arrangement_);
+}
+
+void App::scaleLayout(float k, float most) {
+    // (No further than the screen really grows: the stick would seem stuck on the way back.)
+    if (arrangement_.order.size() == 1) most = std::min(most, 4.0f / std::max(arrangement_.aloneScale, 0.1f));
+    arrangement_.scale = std::clamp(arrangement_.scale * k, 0.4f, most);
+}
+
+void App::applyArrangement(const Arrangement& wanted) {
+    Arrangement a = wanted;
+    fitLoneScreen(a, false);
     VulkanRenderer::ScreenPlacement pls[VulkanRenderer::kMaxVideoSlots];
     computeArrangement(a, pls);
     for (int slot : a.order) renderer_.setScreenPlacement(slot, pls[slot]);
-    arrangement_ = a;
     arrangementActive_ = !a.order.empty();
+    arrangement_ = std::move(a);
 }
 
 bool App::wantsProgressBarRoom(int slot) const {
@@ -9053,12 +9107,15 @@ App::Arrangement App::plannedArrangement(const screen_join::JoinPlan& plan) cons
         // A new layout starts in front of the view (as joinArrangement does).
         a.yaw = renderer_.screenYaw();
         a.pitch = renderer_.recenterPitch();
-        a.dist = renderer_.screenDistance();
-        a.scale = 1.0f;
+        a.alone = plan.order.size() == 1;
+        a.sharedDist = 0.0f;
+        a.dist = layoutDistance(a.alone);
+        a.scale = a.sharedScale = 1.0f;
         a.curvature = renderer_.screenCurvature();
     }
     a.order = plan.order;
     a.preset = static_cast<ArrangePreset>(plan.preset);
+    fitLoneScreen(a, true);
     return a;
 }
 
@@ -9235,8 +9292,10 @@ void App::openArrangeMenu() {
     arrangeDraft_ = arrangement_;
     arrangeDraft_.yaw = renderer_.screenYaw();
     arrangeDraft_.pitch = renderer_.recenterPitch();
-    arrangeDraft_.dist = renderer_.screenDistance();
-    arrangeDraft_.scale = 1.0f;
+    arrangeDraft_.alone = false;  // (offered from two screens on)
+    arrangeDraft_.sharedDist = 0.0f;
+    arrangeDraft_.dist = layoutDistance(false);
+    arrangeDraft_.scale = arrangeDraft_.sharedScale = 1.0f;
     {
         // All screens of a layout share one curvature: the selected screen's.
         const VulkanRenderer::ScreenPlacement& sel = renderer_.screenPlacement(selectedScreen_);
@@ -10685,7 +10744,7 @@ int App::run() {
                         }
                         if (std::fabs(in.thumbstickX) > 0.2f) {
                             const float k = 1.0f + in.thumbstickX * dt * 0.8f;
-                            if (group) arrangement_.scale = std::clamp(arrangement_.scale * k, 0.4f, 2.2f);
+                            if (group) scaleLayout(k, 2.2f);
                             else pl.scale = std::clamp(pl.scale * k, 0.35f, 4.0f);
                         }
                         const float fwdLocal[3] = {0.0f, 0.0f, -1.0f};
@@ -11681,6 +11740,11 @@ int App::run() {
                 applyScreenSize(true);
                 renderer_.recenterScreen(in.headPos, in.headForward);  // initial
                 renderer_.setScreenCurvature(settings_.screenCurvature());
+                if (settings_.screenSizeIdx() >= screen_join::kSizeCinema && arrangementActive_ && arrangement_.order.size() == 1) {
+                    // (A file given at the start is placed before this, and before the display's pixels are known.)
+                    if (settings_.screenSizeIdx() == screen_join::kSizeCinema) arrangement_.dist = renderer_.screenDistance();
+                    refitLoneScreen();
+                }
                 didInitialRecenter_ = true;
             }
 
@@ -13945,6 +14009,12 @@ int App::run() {
                             askPluginDelete(settings_.pluginIndex());
                         } else if (act == SettingsMenu::Action::CycleScreenSize) {
                             applyScreenSize(true);
+                            if (arrangementActive_ && arrangement_.order.size() == 1) {
+                                arrangement_.dist = renderer_.screenDistance();
+                                arrangement_.sharedDist = 0.0f;
+                                arrangement_.scale = arrangement_.sharedScale = 1.0f;  // (instead of a size set by hand)
+                                refitLoneScreen();
+                            }
                         } else if (act == SettingsMenu::Action::CycleDistance) {
                             renderer_.setScreenDistance(settings_.screenDistance());
                             // (The chosen distance stands, also with the Cinema size; pixel for pixel
@@ -13952,7 +14022,9 @@ int App::run() {
                             if (settings_.screenSizeIdx() == 3) applyScreenSize(false);
                             if (arrangementActive_) {
                                 arrangement_.dist = renderer_.screenDistance();
+                                arrangement_.sharedDist = 0.0f;
                                 applyArrangement(arrangement_);
+                                refitLoneScreen();
                             }
                         } else if (act == SettingsMenu::Action::CycleCurvature) {
                             renderer_.setScreenCurvature(settings_.screenCurvature());
@@ -14436,7 +14508,7 @@ int App::run() {
                         // sizes stay), a free screen or the single one on its own.
                         const float k = 1.0f + in.thumbstickY * dt * 0.8f;
                         if (groupedScreen(selectedScreen_)) {
-                            arrangement_.scale = std::clamp(arrangement_.scale * k, 0.4f, 3.0f);
+                            scaleLayout(k, 3.0f);
                             applyArrangement(arrangement_);
                         } else if (selectedScreen_ > 0 || renderer_.screenPlacement(selectedScreen_).active) {
                             VulkanRenderer::ScreenPlacement pl = renderer_.screenPlacement(selectedScreen_);

@@ -573,7 +573,7 @@ int main(int argc, char** argv) {
         const std::string played = std::string(home) + "/.config/pixelvr/playback_state.tsv";
         std::filesystem::remove(conf);
         SettingsMenu fresh;
-        check(look(fresh) == "3.0 2 3 F5475C 10 11100", ("a new install starts with the chosen defaults: " + look(fresh)).c_str());
+        check(look(fresh) == "3.0 2 0 F5475C 10 11100", ("a new install starts with the chosen defaults: " + look(fresh)).c_str());
         { std::ofstream f(played); }
         check(look(SettingsMenu()) == look(fresh), "... and keeps them at the next start, with nothing changed");
         std::filesystem::remove(conf);
@@ -1094,6 +1094,13 @@ int main(int argc, char** argv) {
     // "Play on which screen?": the new screen shows where it will be opened (owner 2026-12-21).
     {
         namespace sj = pixelvr::screen_join;
+        const auto size = [](int s, float rows) { return sj::loneScreenScale(s, rows, 3.0f, 1200.0f); };
+        check(size(0, 1080) == 1.0f && size(0, 2160) == 1.0f && size(1, 1080) == size(1, 2160) && size(1, 1080) == 1.5f &&
+                  size(2, 1080) == size(2, 2160) && size(2, 1080) == 3.2f,
+              "screen size: Standard, Large and Cinema are the same for every video");
+        check(std::fabs(size(3, 1080) - 1.5f) < 1e-4f && std::fabs(size(3, 2160) - 3.0f) < 1e-4f && size(3, 0) == 1.0f &&
+                  size(3, 8000) == 4.0f && sj::loneScreenScale(3, 1080, 3.0f, 0.0f) == 1.0f,
+              "screen size: Original Pixels goes by the rows, within limits, and is Standard without any");
         namespace spl = pixelvr::screen_picker;
         auto plan = [](std::vector<int> order, int preset, bool active, bool broken, bool row3, std::vector<int> busy,
                        int slot) {

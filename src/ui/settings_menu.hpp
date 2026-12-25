@@ -770,7 +770,7 @@ private:
     int hoverHapticsStrengthIdx_ = 1;
     int ambilightIdx_ = 2;     // 0=Off, 1=Subtle, 2=Medium (default), 3=Strong
     bool ambilightAllScreens_ = true;  // multi-screen: glow around every screen
-    int screenSizeIdx_ = 3;    // Original Pixels
+    int screenSizeIdx_ = 0;    // Standard
     int glowReachIdx_ = 2;     // 0=Tight, 1=Short, 2=Medium (default), 3=Wide
 
     int section_ = 0;   // 0=Display, 1=UI, 2=Playback & Tracks, 3=Controls, 4=Vault, 5=Files & Web; 8, 9, 10..12, 13, 17, 21, 22, 23..=sub-pages (14 unused); 15/16=plugins
