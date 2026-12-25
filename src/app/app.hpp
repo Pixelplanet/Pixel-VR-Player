@@ -488,6 +488,7 @@ private:
         std::string message;        // the header line (which share, and why it asks)
         std::string playAfter;      // asked by a video that could not open: played once signed in
         bool resumeBackgroundMusic = false;  // asked by the side panel's music: retried once signed in
+        bool keepHub = false;                // ... started from the open main menu: that stays
         int resumeMusicScreen = -1;  // ... by the music screen the library started music on
         bool fromMusic = false;     // asked on the Music tab: Files goes back to `filesWere` afterwards
         std::string filesWere;

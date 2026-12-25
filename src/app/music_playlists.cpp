@@ -87,7 +87,7 @@ MusicPlaylists::MusicPlaylists(Options options) : shared_(std::make_shared<Share
     shared_->opt = std::move(options);
     if (!shared_->opt.mustWait) {
         shared_->opt.mustWait = [](const std::string& uri) {
-            return netplay::backgroundShareLookupShouldWait(uri, netplay::busy(), netplay::openStreams());
+            return netplay::backgroundShareLookupShouldWait(uri);
         };
     }
 }
@@ -180,7 +180,7 @@ void MusicPlaylists::Shared::look(uint64_t gen, const std::vector<std::string>& 
     };
     // The rows the player would queue, as App::readMusicPlaylist filters them.
     const auto read = [&](const std::string& path, std::vector<PlaylistSong>& songs, bool& hls) {
-        const ParsedPlaylist parsed = readPlaylistFile(path, stop);
+        const ParsedPlaylist parsed = readPlaylistFile(path, stop, nullptr, /*userWaits=*/false);
         hls = parsed.hls;
         if (hls) return true;
         if (!parsed.ok) return false;

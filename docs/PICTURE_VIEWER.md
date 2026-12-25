@@ -567,7 +567,7 @@ Design for the next step: `shaders/video_sphere.frag` takes one `combinedImageSa
 - **`src/ui/thumbnail_cache.*`**:
   - Routes `isPictureFile` items in `extractThumbnailAndMeta` through `decodePicture` (`thumbWidth/Height`; for a network file the bytes are read through `readPictureBytes`, capped at 48 MiB) (`384 × 216` card RGBA, center-cropped `cover` fill with EXIF / `irot` / `imir` orientation applied so portrait phone photos are right-side-up on cards!).
   - Sets `MetaInfo`: `width`, `height`, `durationSec = 0.0`, `stereoHint = 0` (never 3D SBS!), and `projectionHint` (`1 = 360°`, `2 = 180°` when GPano XMP / spherical metadata is present).
-  - Preserves all existing concurrency, network, and vault invariants: 2 local worker threads, 1 network worker serialized via `netDecodeBegin()` / `netDecodeEnd()`, paused whenever `netplay::busy()` or an SMB media stream is active, encrypted `.pvrt` disk cache for vault thumbnails, and `log::shown(...)` redaction everywhere.
+  - Preserves all existing concurrency, network, and vault invariants: 2 local worker threads, 1 network worker serialized via `netDecodeBegin()` / `netDecodeEnd()`, paused while an open network stream lacks its cushion (`netplay::backgroundMayRead`; thumbnails made before still come from the disk), encrypted `.pvrt` disk cache for vault thumbnails, and `log::shown(...)` redaction everywhere.
 - **Browser cards & folder subtitles (`src/ui/browser.cpp`, `src/app/app.cpp`)**:
   - Folder subtitles are unchanged (not done: counting photos).
   - Picture cards omit the `"--"` video duration pill, display dimensions (`"4032×3024"`) once metadata is cached, and carry clear format badges (`PHOTO`, `GIF`, `VR360`, or `VR180`).
@@ -801,7 +801,7 @@ reaches down only to the dock's screen row.
   takes the press before the screen grab / dock underneath it.
 - **Thumbnails (`ThumbnailCache`, same rules)**: local and vault items are requested normally; a
   network item only with the size and date from the browser's listing (never an unkeyed network read),
-  one network read at a time, nothing while a network video plays or buffers, visible cells first. A
+  one network read at a time, nothing while a network video lacks its cushion, visible cells first. A
   folder played from its own card inside a share has no browser listing of *that* folder (the browser
   shows its parent), so the strip takes the size and date from the Play Folder listing the slideshow
   was started with (`PlayFolderPlan::keys`, kept per path in `folderPlayThumbKeys_` for the strip, a vault

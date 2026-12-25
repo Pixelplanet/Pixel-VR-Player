@@ -53,15 +53,15 @@ public:
     // The same for a video on a network share (smb:// sftp:// dav(s)://), with the size and modification
     // time from the listing: they key the thumbnail (a share can't be stat'd cheaply), so a changed file
     // gets a new one. Network thumbnails are made one at a time on a thread of their own, after visible
-    // local cards (never decoding at the same time as a local one), with small reads, never while a
-    // network video plays or buffers (netplay::busy; SMB ones not while one is open at all), and for a
-    // vault share only while the vault is unlocked (stored encrypted, like vault files). Ask again each
+    // local cards (never decoding at the same time as a local one), with small reads, only while
+    // a playing network video has its cushion (netplay::backgroundMayRead; those made before come from the
+    // disk also without it), and for a vault share only while the vault is unlocked (stored encrypted, like vault files). Ask again each
     // frame while the file is listed: a queued file not asked for in a while is dropped (folder left).
     void requestRemote(const std::string& uri, long long size, long long mtime, bool highPriority = false);
     // A network folder's card (`mtime`: the folder's date from the listing): a mosaic of up to 4 pictures
     // / videos directly in it, found with one listing of the folder (remembered on disk until the
     // folder's date changes). Each member's thumbnail is made by the network worker under the usual
-    // rules (one read at a time, nothing while a network video plays, per-key failure memory, vault
+    // rules (one read at a time, nothing while a network video lacks its cushion, per-key failure memory, vault
     // shares only while unlocked); the mosaic composes what exists and fills in as members arrive.
     // get() / getMeta() with the folder's address. Members are asked for only while the card is visible.
     void requestRemoteFolder(const std::string& uri, long long mtime, bool highPriority = false);
@@ -132,8 +132,8 @@ private:
     void netLoop();
     void requestNet(const std::string& uri, long long size, long long mtime, bool highPriority, bool folder);
     void handleRemote(const std::string& key, long long keySize, long long keyMtime, const std::string& uri,
-                      long long size, long long mtime);
-    void handleRemoteFolder(const std::string& uri, long long mtime);
+                      long long size, long long mtime, bool diskOnly);  // (diskOnly: only if it was made before)
+    void handleRemoteFolder(const std::string& uri, long long mtime, bool diskOnly);
     void handlePrivate(const std::string& path);  // vault items: encrypted thumbnails, internal folder
     // Folder mosaics (all with mutex_ held, except the composition itself):
     void handleLocalFolder(const std::string& dir);       // worker: list if needed, load from disk, compose
@@ -240,6 +240,7 @@ private:
         bool folder = false;  // a folder's card (requestRemoteFolder)
         bool vault = false;   // on a vault share (isVaultShareUri when it was first asked for)
         bool folderDone = false;  // the folder's one listing (or its disk note) has been used
+        bool diskTried = false;   // looked for on the disk while the network had no room
         int slowMisses = 0;   // times it ran past the deadline at this size and date
         // A folder's mosaic: how many cells the kept one holds (a composition never replaces it with
         // fewer), and whether it came from the disk (only replaced once every member is in memory).

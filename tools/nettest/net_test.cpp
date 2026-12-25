@@ -2088,7 +2088,9 @@ void thumbFolderTests(const Target& t) {
           metaText(g3) + ", " + std::to_string(cells) + " cells, " + std::to_string(again.netStats().listed) + " listings");
 }
 
-// While a network video plays (or buffers) nothing is fetched; paused (full buffer) or closed they come.
+// While a network video plays with its cushion the thumbnails come (SMB ones too, from the same server) and the
+// video plays on; without a cushion (opening, a seek, a slow link) nothing is read, but what was made before still
+// comes from the disk.
 void thumbPlaybackTests() {
     const std::string tag = "thumbs/playback: ";
     const Target& src = target(gTargets.front().id);
@@ -2101,72 +2103,82 @@ void thumbPlaybackTests() {
             if (e.label == "plain.mp4" || e.label == "Tom & Jerry.mkv") files.push_back(e);
         }
     }
-    check(!netplay::busy(), tag + "netplay::busy() is false with no network video open");
+    const int all = static_cast<int>(files.size());
+    const auto smb = std::count_if(files.begin(), files.end(), [](const Browser::Entry& x) { return x.path.rfind("smb://", 0) == 0; });
+    const auto shown = [&](ThumbnailCache& tc) {
+        int n = 0;
+        for (const Browser::Entry& x : files) {
+            std::vector<uint8_t> px;
+            n += tc.get(x.path, px) ? 1 : 0;
+        }
+        return n;
+    };
+    check(!netplay::busy() && netplay::backgroundMayRead(), tag + "no network video open: not busy, thumbnails may read");
     MediaEngine e;
     e.setMuted(true);
     if (!check(e.open(src.base + "/Long Clips/long h264.mp4"), tag + "a 40 s network video opens (" + src.id + ")", e.lastError())) return;
     e.setPaused(false);
     VideoFrame f;
     auto watch = [&] { e.latestFrame(f); };
-    ThumbnailCache tc;
-    const auto t0 = Clock::now();
-    bool busyAll = true;
-    while (since(t0) < 5) {
-        fetchThumbs(tc, files, 0.2, true, watch);
-        busyAll = busyAll && netplay::busy();
-    }
-    int pics = 0;
-    for (const Browser::Entry& x : files) {
-        std::vector<uint8_t> px;
-        pics += tc.get(x.path, px) ? 1 : 0;
-    }
-    check(busyAll, tag + "netplay::busy() holds while it plays");
-    check(tc.netStats().opened == 0 && pics == 0, tag + "nothing is fetched while a network video plays (5 s, " + std::to_string(files.size()) + " files asked for)",
-          std::to_string(tc.netStats().opened) + " opened, " + std::to_string(pics) + " pictures");
-    // Paused: once its buffer is full and nothing reads for 3 s, the network is free, except for SMB
-    // thumbnails: their connect would make the paused video's next seek wait for the SMB lock.
-    e.setPaused(true);
-    std::vector<Browser::Entry> nonSmb, smbFiles;
-    for (const Browser::Entry& x : files) (x.path.rfind("smb://", 0) == 0 ? smbFiles : nonSmb).push_back(x);
-    auto g = fetchThumbs(tc, nonSmb, 30, true, [&] {
-        watch();
-        for (const Browser::Entry& x : smbFiles) tc.requestRemote(x.path, x.size, x.mtime, true);
-    });
-    int paused = 0;
-    for (auto& kv : g) paused += kv.second.pic ? 1 : 0;
-    check(paused == static_cast<int>(nonSmb.size()), tag + "paused (buffer full): the SFTP / WebDAV thumbnails come",
-          std::to_string(paused) + " of " + std::to_string(nonSmb.size()));
+    const auto tp = Clock::now();
+    while ((e.position() < 0.3 || !netplay::backgroundMayRead()) && since(tp) < 10) watch(), nap(5);
+    check(netplay::busy() && netplay::backgroundMayRead(), tag + "it plays with its cushion: busy, and thumbnails may read");
     {
-        const auto tw = Clock::now();
-        while (since(tw) < 2) {
-            for (const Browser::Entry& x : smbFiles) tc.requestRemote(x.path, x.size, x.mtime, true);
+        ThumbnailCache tc;
+        const auto t0 = Clock::now();
+        const double p0 = e.position();
+        double worst = 0.0, last = p0;  // the longest the picture stood still
+        auto moved = Clock::now();
+        auto g = fetchThumbs(tc, files, 30, true, [&] {
             watch();
-            nap(20);
-        }
-        int smbPics = 0;
-        for (const Browser::Entry& x : smbFiles) {
-            std::vector<uint8_t> px;
-            smbPics += tc.get(x.path, px) ? 1 : 0;
-        }
-        check(!smbFiles.empty() && smbPics == 0 && tc.netStats().opened == static_cast<int>(nonSmb.size()),
-              tag + "paused: no SMB thumbnail is opened while the network video is open",
-              std::to_string(smbPics) + " SMB pictures, " + std::to_string(tc.netStats().opened) + " opened");
+            const double p = e.position();
+            if (p != last) last = p, moved = Clock::now();
+            worst = std::max(worst, since(moved));
+        });
+        const double took = since(t0), played = e.position() - p0;
+        check(shown(tc) == all && smb > 0, tag + "the thumbnails come while it plays, SMB ones too (" + std::to_string(smb) + ")",
+              std::to_string(shown(tc)) + " of " + std::to_string(all) + " in " + std::to_string(took) + " s");
+        check(std::fabs(played - took) < 0.4 && worst < 0.4, tag + "and the video plays on meanwhile",
+              std::to_string(played) + " s played in " + std::to_string(took) + " s, longest still " + std::to_string(worst) + " s");
+        // A seek: no cushion until it is read ahead again, then thumbnails again.
+        e.seek(20.0);
+        const auto ts = Clock::now();
+        while (since(ts) < 5 && (!netplay::backgroundMayRead() || std::fabs(e.position() - 20.0) > 3.0)) watch(), nap(5);
+        check(netplay::backgroundMayRead(), tag + "after a seek the cushion is back");
     }
-    // Playing again: new requests wait again.
+    // Paused: the same.
+    e.setPaused(true);
     clearThumbDir();
-    ThumbnailCache tc2;
-    e.setPaused(false);
-    const auto t1 = Clock::now();
-    while (since(t1) < 1.0) watch();
-    const auto t2 = Clock::now();
-    while (since(t2) < 4) fetchThumbs(tc2, files, 0.2, true, watch);
-    check(tc2.netStats().opened == 0, tag + "playing again: nothing fetched (4 s)", std::to_string(tc2.netStats().opened) + " opened");
+    {
+        ThumbnailCache tc;
+        fetchThumbs(tc, files, 30, true, watch);
+        check(shown(tc) == all, tag + "paused: the thumbnails come", std::to_string(shown(tc)) + " of " + std::to_string(all));
+    }
     e.close();
-    check(!netplay::busy(), tag + "netplay::busy() is false once the video is closed");
-    auto g2 = fetchThumbs(tc2, files, 40);
-    int after = 0;
-    for (auto& kv : g2) after += kv.second.pic ? 1 : 0;
-    check(after == static_cast<int>(files.size()), tag + "closed: the thumbnails come", std::to_string(after) + " of " + std::to_string(files.size()));
+    check(!netplay::busy() && netplay::backgroundMayRead() && netplay::openStreams() == 0, tag + "closed: nothing counted any more");
+    // A stream without a cushion: those made before come from the disk, nothing is read from a share.
+    netplay::streamOpened();
+    check(!netplay::backgroundMayRead(), tag + "a stream that has just opened has no cushion");
+    {
+        ThumbnailCache tc;
+        const auto t0 = Clock::now();
+        while (since(t0) < 5 && shown(tc) < all) fetchThumbs(tc, files, 0.2, true);
+        check(shown(tc) == all && tc.netStats().opened == 0, tag + "no cushion: thumbnails made before come from the disk",
+              std::to_string(shown(tc)) + " of " + std::to_string(all) + ", " + std::to_string(tc.netStats().opened) + " opened");
+    }
+    clearThumbDir();
+    {
+        ThumbnailCache tc;
+        const auto t0 = Clock::now();
+        while (since(t0) < 3) fetchThumbs(tc, files, 0.2, true);
+        const int before = tc.netStats().opened;
+        check(before == 0 && shown(tc) == 0, tag + "no cushion: nothing is read from a share (3 s)", std::to_string(before) + " opened");
+        netplay::cushionOn();
+        fetchThumbs(tc, files, 30, true);
+        check(shown(tc) == all, tag + "once it has one they come", std::to_string(shown(tc)) + " of " + std::to_string(all));
+        netplay::cushionOff();
+    }
+    netplay::streamClosed();
     // A network video starting while a thumbnail is being made: it stops at its next read (not counted
     // as a failure) and is made once the video is gone. (Caught by watching for the worker to open the
     // file; a thumbnail that finishes before is simply tried again with another cache.)
@@ -2479,7 +2491,7 @@ void thumbStallTests() {
     bool busyAll = true;
     while (since(t0) < 12) {
         fetchThumbs(tc, files, 0.2, true, watch);
-        busyAll = busyAll && netplay::busy();
+        busyAll = busyAll && netplay::busy() && !netplay::backgroundMayRead();
     }
     check(busyAll && tc.netStats().opened == 0, tag + "the server stops sending (a stalled read, then an empty buffer): busy, nothing fetched in 12 s",
           std::string(busyAll ? "busy" : "went idle") + ", " + std::to_string(tc.netStats().opened) + " opened");
@@ -3145,6 +3157,38 @@ void thumbHungServerTests() {
         const double listing = since(t2);
         check(tc.netStats().listed == 1 && tc.remoteFolderVideo(share + "/folder").empty() && listing < 12,
               tag + "a folder card's listing gives up within the short timeout", std::to_string(listing) + " s");
+    }
+    // Beside a playing stream (with its cushion) the SMB lock is gone for a moment only, and once: the server is then
+    // left alone, whatever else is asked of it, until nothing plays any more.
+    {
+        netplay::smbServerAnswered(share);
+        netplay::streamOpened();
+        netplay::cushionOn();
+        ThumbnailCache tc;
+        const int before = srv.conns.load();
+        const auto t0 = Clock::now();
+        double longest = 0;
+        while (since(t0) < 8) {
+            for (const char* n : {"/d1.mp4", "/d2.mp4", "/d3.mp4"}) tc.requestRemote(share + n, 1000, 1, true);
+            tc.requestRemoteFolder(share + "/folder2", 1, true);
+            const auto t1 = Clock::now();
+            { std::lock_guard<std::mutex> smb(smbGlobalLock()); }
+            longest = std::max(longest, since(t1));
+            nap(20);
+        }
+        const auto st = tc.netStats();
+        check(srv.conns.load() > before && st.opened + st.listed == 1 && longest < 2.5,
+              tag + "beside a playing stream one short try, then the server is left alone",
+              std::to_string(st.opened + st.listed) + " tries, the lock waited for " + std::to_string(longest) + " s at most");
+        netplay::cushionOff();
+        netplay::streamClosed();
+        const auto t2 = Clock::now();
+        while (tc.netStats().opened + tc.netStats().listed < 2 && since(t2) < 10) {
+            for (const char* n : {"/d1.mp4", "/d2.mp4", "/d3.mp4"}) tc.requestRemote(share + n, 1000, 1, true);
+            nap(20);
+        }
+        check(tc.netStats().opened + tc.netStats().listed >= 2, tag + "nothing plays any more: asked again");
+        netplay::smbServerAnswered(share);
     }
     // The player quits while a thumbnail waits for the server: it does not wait 20 s per try.
     {

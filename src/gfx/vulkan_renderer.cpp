@@ -6213,6 +6213,9 @@ std::string VulkanRenderer::musicPanelBackdropKey(const math::Mat4& base, float 
         }
         if (!behind) continue;
         k += "|" + std::to_string(slot) + ":" + std::to_string(frameSerial_[slot]) + ",";
+        // (The blur shows the left view only: a new 3D layout on a still picture changes it too.)
+        const StereoMode st = web ? StereoMode::Mono : (slot == 0 ? stereoMode_ : screenPlacements_[slot].stereo);
+        k += std::to_string(static_cast<int>(st)) + ",";
         for (float v : {sh.center[0], sh.center[1], sh.center[2], sh.halfW, sh.halfH}) num(v, 0.004f);
         for (float v : {sh.yaw, sh.pitch, sh.roll, sh.bendR}) num(v, 0.002f);
     }
@@ -10829,9 +10832,10 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
             const float textL = now ? L.nowTextL : L.textL;
             if (!editShown) {  // (under the laser: the drag handle)
                 const std::string place = std::to_string(p.index + 1);
-                const float room = L.gripR - L.gripL - 0.2f * L.captionH;
+                const float x0 = L.gripL + (now ? 0.45f : 0.1f) * L.captionH;  // (clear of the playing row's accent bar)
+                const float room = L.gripR - 0.1f * L.captionH - x0;
                 const float w = measureString(capSc, place);
-                drawFitCentered(0.5f * (L.gripL + L.gripR), p.cy, room + 0.002f, w > room ? capSc * room / w : capSc,
+                drawFitCentered(x0 + 0.5f * room, p.cy, room + 0.002f, w > room ? capSc * room / w : capSc,
                                 now ? accentTextCol : dim, place);
             }
             // The time at the right (hidden while the edit buttons show), the NEXT badge before it.

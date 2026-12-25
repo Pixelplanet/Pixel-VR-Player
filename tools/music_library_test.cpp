@@ -1849,7 +1849,7 @@ struct MusicAppTest {
         app.settings_.setMusicShuffle(false);
         check(app.openMusicRouted(music + "/Two/2.flac") && pump([&] { return bg().open && !bg().opening; }) && bg().path == music + "/Two/2.flac" && bg().queue.size() == 1,
               "a song from Files plays in the background, itself only", bg().path);
-        check(!app.browser_.isOpen() && app.musicPanelOpen_, "as before: the hub closes, the side panel opens");
+        check(app.browser_.isOpen() && app.musicPanelOpen_, "the hub stays open, the side panel comes out beside it");
         const XrInputState none{};
         app.handleMusicPanelClick(kMusicHitPanelTabLyrics, none);
         app.handleMusicPanelClick(kMusicHitPanelTabLibrary, none);

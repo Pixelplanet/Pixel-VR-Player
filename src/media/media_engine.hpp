@@ -23,9 +23,10 @@ namespace pixelvr {
 
 class RemoteFile;
 // Opens a file on a network share (smb://, sftp://, dav(s)://) for reading: its own connection, as
-// playback uses. Null on failure (`err` says why). `smallReads`: see remoteOpen (thumbnails).
+// playback uses. Null on failure (`err` says why). `smallReads`: see remoteOpen (thumbnails);
+// beside a playing network stream an SMB server then gets only 1.5 s to answer, unless the user waits for the file.
 std::unique_ptr<RemoteFile> openRemoteMedia(const std::string& path, std::string& err, bool smallReads = false,
-                                            std::function<bool()> cancelled = {});
+                                            std::function<bool()> cancelled = {}, bool userWaits = false);
 class EditFs;
 // A file system for writing on an SMB share (app/picture_orientation_writer.cpp): its own libsmbclient
 // context, the SMB lock taken per call. Null without SMB support, or when the share's login is missing /

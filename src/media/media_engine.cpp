@@ -509,6 +509,17 @@ namespace {
 // libsmbclient's wait for a connection or an answer, for background work (thumbnail opens and listings)
 // that holds the SMB lock; playback keeps libsmbclient's own 20 s.
 constexpr int kBackgroundSmbTimeoutMs = 5000;
+// ... and while something plays from the network: less than its cushion lasts.
+constexpr int kBesidePlaybackSmbTimeoutMs = 1500;
+int backgroundSmbTimeoutMs() { return netplay::openStreams() > 0 ? kBesidePlaybackSmbTimeoutMs : kBackgroundSmbTimeoutMs; }
+#ifdef PIXELVR_HAVE_SMB
+// Whether a failed background open / listing says that the server does not answer (then it is left alone for a while
+// beside a playing stream): the error, or the time it took.
+bool smbNoAnswer(int e, std::chrono::steady_clock::time_point since) {
+    return e == ETIMEDOUT || e == ECONNREFUSED || e == EHOSTUNREACH || e == ENETUNREACH || e == EHOSTDOWN ||
+           e == ECONNRESET || e == ECONNABORTED || std::chrono::steady_clock::now() - since >= std::chrono::seconds(1);
+}
+#endif
 // What a playback (or letterbox / subtitle open) failure says when the share wants a login: the
 // sign-in dialog is in the file browser, where the share is opened.
 std::string loginErrorText(const std::string& path) {
@@ -521,7 +532,7 @@ const char* const kNoPermissionText = "no permission to open this file on the sh
 }  // namespace
 
 std::unique_ptr<RemoteFile> openRemoteMedia(const std::string& path, std::string& err, bool smallReads,
-                                            std::function<bool()> cancelled) {
+                                            std::function<bool()> cancelled, bool userWaits) {
     if (path.rfind("smb://", 0) != 0) {
         std::unique_ptr<RemoteFile> f = remoteOpen(path, err, smallReads, std::move(cancelled));
         if (!f && isRemoteLoginError(err)) err = loginErrorText(path);
@@ -536,13 +547,15 @@ std::unique_ptr<RemoteFile> openRemoteMedia(const std::string& path, std::string
     }
     // libsmbclient is not thread-safe; serialize context setup against the
     // browser's scans/downloads, which share Samba's global state.
+    (void)userWaits;
     std::lock_guard<std::mutex> smb(smbGlobalLock());
+    const auto t0 = std::chrono::steady_clock::now();
     SMBCCTX* ctx = smbc_new_context();
     if (ctx != nullptr) {
         smbc_setFunctionAuthDataWithContext(ctx, &smb_auth);
         // Background work (thumbnails): a server that stops answering must not hold the SMB lock (and
         // with it playback and the browser) for libsmbclient's 20 s per wait.
-        if (smallReads) smbc_setTimeout(ctx, kBackgroundSmbTimeoutMs);
+        if (smallReads) smbc_setTimeout(ctx, userWaits ? kBackgroundSmbTimeoutMs : backgroundSmbTimeoutMs());
         if (smbc_init_context(ctx) == nullptr) {
             smbc_free_context(ctx, 1);
             ctx = nullptr;
@@ -563,12 +576,14 @@ std::unique_ptr<RemoteFile> openRemoteMedia(const std::string& path, std::string
             err = kRemoteNotFoundError;
         } else {
             err = "the file on the share could not be opened";
+            if (smallReads && smbNoAnswer(e, t0)) netplay::smbServerSilent(path);
             // (No address here: a vault share's would be hidden with the rest of the line.)
             PIXELVR_LOG_WARN("MediaEngine: SMB open failed: %s (errno %d)", std::strerror(e), e);
         }
         return nullptr;
     }
     SmbCredentialsManager::instance().noteLoginWorked(path);
+    netplay::smbServerAnswered(path);
     return std::make_unique<SmbFile>(ctx, file);
 #else
     err = "SMB support not built";
@@ -813,11 +828,13 @@ bool listRemoteFolderWith(const std::string& uri, std::vector<RemoteEntry>& out,
     smbc_closedir_fn closeFn = nullptr;
     {
         std::lock_guard<std::mutex> smb(smbGlobalLock());
+        const auto t0 = std::chrono::steady_clock::now();
         if (ctx == nullptr) {
             ctx = smbc_new_context();
             if (ctx != nullptr) {
                 smbc_setFunctionAuthDataWithContext(ctx, &smb_auth);
-                smbc_setTimeout(ctx, kBackgroundSmbTimeoutMs);
+                // (A run of folders is the user's own Play Folder: that one waits longer.)
+                smbc_setTimeout(ctx, shared != nullptr ? kBackgroundSmbTimeoutMs : backgroundSmbTimeoutMs());
                 if (smbc_init_context(ctx) == nullptr) {
                     smbc_free_context(ctx, 1);
                     ctx = nullptr;
@@ -838,11 +855,13 @@ bool listRemoteFolderWith(const std::string& uri, std::vector<RemoteEntry>& out,
                 err = creds.noteLoginRefused(uri) ? loginErrorText(uri) : std::string(kNoPermissionText);
             } else {
                 err = "the folder on the share could not be read";
+                if (smbNoAnswer(e, t0)) netplay::smbServerSilent(uri);
             }
             return false;
         }
     }
     creds.noteLoginWorked(uri);
+    netplay::smbServerAnswered(uri);
     // One pass: names with their size, date and kind (no round trip per file).
     bool stopped = false;
     for (;;) {
@@ -951,6 +970,21 @@ struct ReadAhead {
     bool eof = false;
     bool stop = false;
     bool reported = false;  // counted in netplay (start .. shutdown)
+    bool atFileEnd = false;  // eof because the whole rest is in the ring (not: reading failed for good)
+    bool cushioned = false;  // told netplay that this stream can spare the network for a moment
+    bool failing = false;    // the last network read failed (nothing more on that server's plate)
+
+    // (mutex held) Whether there is a cushion: 40 MiB read ahead, or the rest of the file; kept down to 24 MiB (the
+    // SMB lock may be gone for kBesidePlaybackSmbTimeoutMs). None while a seek is on its way or reading fails.
+    void updateCushion() {
+        const bool rest = eof && atFileEnd;
+        const bool on = reported && !stop && !pendingSeek && !failing &&
+                        (rest || fill >= (cushioned ? kCapacity * 3 / 8 : kCapacity * 5 / 8));
+        if (on == cushioned) return;
+        cushioned = on;
+        if (on) netplay::cushionOn();
+        else netplay::cushionOff();
+    }
 
     // `alreadyCounted`: the caller reported the stream to netplay before opening it (it is closed there
     // by shutdown()).
@@ -960,8 +994,9 @@ struct ReadAhead {
         fileSize = source->size();
         head = fill = 0;
         consumePos = prefetchPos = 0;
-        pendingSeek = eof = stop = false;
+        pendingSeek = eof = stop = atFileEnd = failing = false;
         ring.assign(kCapacity, 0);
+        updateCushion();
         if (reported && alreadyCounted) netplay::streamClosed();  // (never counted twice)
         if (!reported) {
             reported = true;
@@ -1016,6 +1051,8 @@ struct ReadAhead {
                 const bool midFile = fileSize < 0 ? n < 0 : pos < fileSize;
                 if (midFile && readErrors < 5) {
                     ++readErrors;
+                    failing = true;
+                    updateCushion();
                     spaceCv.wait_for(lk, std::chrono::milliseconds(100 << readErrors),
                                      [this] { return stop || pendingSeek; });
                     if (stop || pendingSeek) continue;
@@ -1025,10 +1062,13 @@ struct ReadAhead {
                     continue;
                 }
                 eof = true;
+                atFileEnd = !midFile;
+                updateCushion();
                 dataCv.notify_all();
                 continue;
             }
             readErrors = 0;
+            failing = false;
             const std::size_t w = (head + fill) % ring.size();
             const std::size_t first = std::min(static_cast<std::size_t>(n), ring.size() - w);
             std::memcpy(ring.data() + w, chunk.data(), first);
@@ -1039,6 +1079,7 @@ struct ReadAhead {
             fill += static_cast<std::size_t>(n);
             pos += n;
             prefetchPos = pos;
+            updateCushion();
             dataCv.notify_all();
         }
     }
@@ -1062,6 +1103,7 @@ struct ReadAhead {
         head = (head + n) % ring.size();
         fill -= n;
         consumePos += static_cast<int64_t>(n);
+        updateCushion();
         spaceCv.notify_all();
         return static_cast<int>(n);
     }
@@ -1078,8 +1120,9 @@ struct ReadAhead {
         if (target < 0) return -1;
         consumePos = prefetchPos = target;
         head = fill = 0;  // discard data buffered from the old position
-        eof = false;
+        eof = atFileEnd = false;
         pendingSeek = true;
+        updateCushion();
         spaceCv.notify_all();
         dataCv.notify_all();
         return target;
@@ -1091,8 +1134,9 @@ struct ReadAhead {
         std::lock_guard<std::mutex> lk(mutex);
         if (!eof || fill > 0 || stop || source == nullptr) return;
         prefetchPos = consumePos;
-        eof = false;
+        eof = atFileEnd = false;
         pendingSeek = true;
+        updateCushion();
         spaceCv.notify_all();
     }
 
@@ -1101,6 +1145,7 @@ struct ReadAhead {
     void abort() {
         std::lock_guard<std::mutex> lk(mutex);
         stop = true;
+        updateCushion();
         dataCv.notify_all();
         spaceCv.notify_all();
     }
@@ -1109,6 +1154,7 @@ struct ReadAhead {
         {
             std::lock_guard<std::mutex> lk(mutex);
             stop = true;
+            updateCushion();
             dataCv.notify_all();
             spaceCv.notify_all();
         }
@@ -1237,9 +1283,10 @@ struct AudioExtras {
 // (musicRemoteProbeShouldWait): never while a network read is in progress or just ended, and on
 // smb:// never while any stream is open (the current track's own included). Each step of a lookup
 // on SMB makes a fresh context whose connect and open run inside one hold of the SMB lock, so the
-// playing stream's reads and seeks, a skip and a gapless prepare would wait behind it.
+// playing stream's reads and seeks, a skip and a gapless prepare would wait behind it - except while every
+// open stream has its cushion (netplay::backgroundMayRead).
 static bool lateExtrasShouldWait(const std::string& uri) {
-    return netplay::backgroundShareLookupShouldWait(uri, netplay::busy(), netplay::openStreams());
+    return netplay::backgroundShareLookupShouldWait(uri);
 }
 
 struct LateExtrasWorker {
@@ -1289,8 +1336,17 @@ struct LateExtrasWorker {
             }
             return !stale();
         };
-        auto cancelled = [&]() { return stale(); };
-        if (job.needCover && waitIdle()) {
+        // Inside a step: a stream that loses its cushion (a seek, a slow link) cuts it short, and it is done again
+        // later. (Remembered: the cushion may be back before the step has ended.)
+        const bool onShare = isRemotePath(job.path);
+        bool cut = false;
+        auto cancelled = [&]() {
+            if (onShare && !netplay::backgroundMayRead()) cut = true;
+            return cut || stale();
+        };
+        do {
+            cut = false;
+            if (!job.needCover || !waitIdle()) break;
             const std::string coverPath = folderCoverPath(job.path, cancelled);
             if (!coverPath.empty() && waitIdle()) {
                 std::vector<uint8_t> rgba;
@@ -1309,8 +1365,10 @@ struct LateExtrasWorker {
                     }
                 }
             }
-        }
-        if (job.needLyrics && waitIdle()) {
+        } while (cut && !stale());
+        do {
+            cut = false;
+            if (!job.needLyrics || !waitIdle()) break;
             const std::string lrc = sidecarLrcPath(job.path, cancelled);
             if (!lrc.empty() && waitIdle()) {
                 std::string body;
@@ -1324,7 +1382,7 @@ struct LateExtrasWorker {
                     }
                 }
             }
-        }
+        } while (cut && !stale());
     }
 };
 

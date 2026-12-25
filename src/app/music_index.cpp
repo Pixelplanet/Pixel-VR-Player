@@ -1112,7 +1112,7 @@ void MusicIndex::Shared::run(Request& r) {
     Reply& reply = *r.reply;
     bool stopped = false;
     const std::function<bool()> cancelled = [&] {
-        const bool now = reply.stop || quitting || (options.mustWait ? options.mustWait(r.uri) : musicRemoteProbeShouldWait(r.uri));
+        const bool now = reply.stop || quitting || (options.mustWait ? options.mustWait(r.uri) : musicRemoteProbeShouldWait(r.uri, netplay::busy(), netplay::openStreams()));
         stopped = stopped || now;
         return now;
     };
@@ -1333,7 +1333,7 @@ private:
         return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
     }
     bool mustWait(const std::string& uri) const {
-        return opt_.mustWait ? opt_.mustWait(uri) : musicRemoteProbeShouldWait(uri);
+        return opt_.mustWait ? opt_.mustWait(uri) : musicRemoteProbeShouldWait(uri, netplay::busy(), netplay::openStreams());
     }
     std::string mountOf(const std::string& real, const sdcard_detail::Mounts& mounts) const {
         return opt_.mountOf ? opt_.mountOf(real) : mountPointIn(mounts, real);

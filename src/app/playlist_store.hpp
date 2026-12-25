@@ -46,7 +46,7 @@ struct ParsedPlaylist {
 // directory path or URI). HLS manifests are identified by #EXT-X- tags.
 ParsedPlaylist parsePlaylist(const std::string& text, const std::string& base);
 ParsedPlaylist readPlaylistFile(const std::string& path, const std::function<bool()>& cancelled = {},
-                                std::string* error = nullptr);
+                                std::string* error = nullptr, bool userWaits = true);
 std::string safePlaylistName(const std::string& name);
 bool playlistContainsVaultPath(const std::vector<std::string>& tracks);
 // A lexical key for comparing playlist source paths on the frame thread.

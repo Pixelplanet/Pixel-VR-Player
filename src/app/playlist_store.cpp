@@ -503,13 +503,13 @@ ParsedPlaylist parsePlaylist(const std::string& content, const std::string& base
 }
 
 ParsedPlaylist readPlaylistFile(const std::string& path, const std::function<bool()>& cancelled,
-                                std::string* error) {
+                                std::string* error, bool userWaits) {
     constexpr size_t kBlockBytes = 16 * 1024;
     std::string text;
     if (path.find("://") != std::string::npos) {
 #ifdef PIXELVR_HAVE_MEDIA
         std::string why;
-        auto file = openRemoteMedia(path, why, true, cancelled);
+        auto file = openRemoteMedia(path, why, true, cancelled, userWaits);
         if (!file) {
             if (error) *error = why.empty() ? "could not read playlist" : why;
             return {};

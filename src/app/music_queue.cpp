@@ -45,7 +45,7 @@ bool musicRemoteProbeShouldWait(const std::string& uri, bool busy, int openStrea
 }
 
 bool musicRemoteProbeShouldWait(const std::string& uri) {
-    return musicRemoteProbeShouldWait(uri, netplay::busy(), netplay::openStreams());
+    return netplay::backgroundShareLookupShouldWait(uri);
 }
 
 MusicOpenFailure classifyMusicOpenFailure(const std::string& path, const std::string& error) {

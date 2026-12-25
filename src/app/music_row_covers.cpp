@@ -81,7 +81,7 @@ void squareCoverThumb(const uint8_t* rgba, int width, int height, int size, floa
 
 namespace {
 bool shareLookupShouldWait(const std::string& uri) {
-    return netplay::backgroundShareLookupShouldWait(uri, netplay::busy(), netplay::openStreams());
+    return netplay::backgroundShareLookupShouldWait(uri);
 }
 }  // namespace
 
@@ -460,20 +460,25 @@ void MusicRowCovers::Shared::run(const std::shared_ptr<Shared>& self) {
         for (std::size_t n = 0; n < parts.size() && !gaveUp && !interrupted; ++n) {
             const std::string& file = parts[n].cover;
             const bool onShare = isRemotePath(file);
-            const bool smb = file.rfind("smb://", 0) == 0;
             gaveUp = onShare && SmbCredentialsManager::instance().loginBlocked(file);
             if (gaveUp) break;
             // Asked from inside the lookup's own reads: never the wait rule there (those reads count as
-            // network activity themselves, so the lookup would cancel itself forever). Only an SMB stream
-            // opening meanwhile (playback needs the SMB lock) cuts it short.
-            auto cancelled = [&]() { return stale() || (smb && netplay::openStreams() > 0); };
+            // network activity themselves, so the lookup would cancel itself forever). Only a stream
+            // that opens, seeks or runs low meanwhile cuts it short. (Remembered: its cushion may be back before the
+            // loader asks again why it ended, and a cut lookup must never count as "no picture".)
+            bool cut = false;
+            auto cancelled = [&]() {
+                if (onShare && !netplay::backgroundMayRead()) cut = true;
+                return cut || stale();
+            };
             // Between the steps: the full wait rule.
-            auto mayUseNetwork = [&]() { return !stale() && !(onShare && wait && wait(file)); };
+            auto mayUseNetwork = [&]() { return !cut && !stale() && !(onShare && wait && wait(file)); };
             std::vector<uint8_t> rgba;
             int w = 0, h = 0;
             const Source from = mosaic ? (parts[n].coverIsTrack ? Source::Embedded : Source::Picture) : source;
             if (!(loader && loader(file, from, rgba, w, h, cancelled, mayUseNetwork, &interrupted) && w > 0 && h > 0 &&
                   rgba.size() >= static_cast<std::size_t>(w) * h * 4)) {
+                interrupted = interrupted || cut;
                 continue;
             }
             ok = true;

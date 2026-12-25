@@ -488,6 +488,11 @@ void App::openFinishedDownload(int job, XrInputState& in) {
         downloadsWindow_ = false;
         browser_.setOpen(true);
         playFromBrowser(j.localPath);
+#ifdef PIXELVR_HAVE_MEDIA
+        // A song goes to the side panel and asks nothing: the page stays where it was.
+        const ScreenState& bg = screens_[kBackgroundMusicSlot];
+        if (backgroundRestoreSlot_ >= 0 && bg.opening && bg.path == j.localPath && hubIsOpen()) downloadsWindow_ = true;
+#endif
         // The picker it may open must not take this press too.
         in.select = false;
         in.togglePlay = false;

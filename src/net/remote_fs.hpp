@@ -120,7 +120,8 @@ OrientationWriteResult writeDavJpegOrientation(const std::string& uri, int targe
 void remoteDropIdleConns();
 
 // Network playback activity, so background network work (thumbnails) never takes bandwidth or the SMB
-// lock from a playing video. MediaEngine reports it: a stream opened / closed, and each read (its
+// lock from a video that needs them now: it runs only while every open stream has enough read ahead
+// (backgroundMayRead). MediaEngine reports it: a stream opened / closed, and each read (its
 // decoder reads packets while playing, its read-ahead while buffering). Busy = a network stream is open
 // and either a read is in progress (waitBegin .. waitEnd: a network read, or the decoder waiting for data
 // that has not arrived) or one ended within the last 3 s; a paused video with a full buffer, or one at its
@@ -135,6 +136,22 @@ bool busy();
 // Network streams open now (playing, paused or still opening). A paused one is not busy(), but an SMB
 // connect for a thumbnail would make its next seek wait for the SMB lock: those wait while one is open.
 int openStreams();
+// Whether background work (thumbnails, queue covers, tags, lyrics) may read from a share now: nothing plays from
+// the network, or every open stream has its cushion (cushionOn .. cushionOff: its read-ahead is well filled, or holds
+// the rest of the file; none while its server fails). The work then takes short turns with it: libsmbclient takes one call at a time in
+// the whole process (util/smb_lock.hpp; its thread switch smbc_thread_posix is declared but not in the library), and
+// a thumbnail costs about 0.1 s and 150 KB on a home network against 64 MiB of cushion. A stream that opens, seeks
+// or runs low has none: background reads stop at their next step.
+// Until 2026-12-25 they waited for as long as a network stream was open.
+void cushionOn();
+void cushionOff();
+bool backgroundMayRead();
+// An SMB server that did not answer background work (a NAS asleep or switched off): each further try would hold the
+// SMB lock for the whole timeout again, and with it the playing stream's reads. While a network stream is open such
+// a server is left alone for a minute (smbServerQuiet: true); by its host name, in memory only.
+void smbServerSilent(const std::string& uri);
+void smbServerAnswered(const std::string& uri);
+bool smbServerQuiet(const std::string& uri);
 // waitBegin .. waitEnd for one scope.
 struct Waiting {
     Waiting() { waitBegin(); }
@@ -152,6 +169,12 @@ struct Waiting {
 // headless.
 inline bool backgroundShareLookupShouldWait(const std::string& uri, bool isBusy, int openStreamCount) {
     return isBusy || (uri.rfind("smb://", 0) == 0 && openStreamCount > 0);
+}
+// What the player's lookups ask: that rule, except that a stream with its cushion does not hold them up (a server
+// that did not answer just now does).
+inline bool backgroundShareLookupShouldWait(const std::string& uri) {
+    if (smbServerQuiet(uri)) return true;
+    return !backgroundMayRead() && backgroundShareLookupShouldWait(uri, busy(), openStreams());
 }
 }  // namespace netplay
 

@@ -358,7 +358,7 @@ void ThumbnailCache::dropCachedLocked(const std::string& path) {
     cache_.erase(path);
     revisions_.erase(path);
     if (const auto f = localFolders_.find(path); f != localFolders_.end()) f->second.state = 0;
-    if (const auto n = netInfo_.find(path); n != netInfo_.end() && n->second.folder) n->second.folderDone = false;
+    if (const auto n = netInfo_.find(path); n != netInfo_.end()) n->second.folderDone = n->second.diskTried = false;
 }
 
 void ThumbnailCache::remember(const std::string& path, std::vector<uint8_t>&& rgba) {
@@ -539,7 +539,7 @@ struct ThumbnailCache::NetRead {
     std::chrono::steady_clock::time_point deadline;
     int64_t pos = 0;
     int seeks = 0;
-    // Why it ended early: 1 a network video plays, 2 stopped / vault locked, 3 too slow, 4 read error.
+    // Why it ended early: 1 a network video needs the link (no cushion), 2 stopped / vault locked, 3 too slow, 4 read error.
     int why = 0;
     // The decode slot (shared with the local worker) is held by this thumbnail now. Never while waiting
     // for the server: a read or seek gives it back and takes it again afterwards.
@@ -560,7 +560,7 @@ struct ThumbnailCache::NetRead {
     bool cancelled(bool deadlineCounts = true) {
         if (why == 0) {
             if (stop->load() || (vault && !vaultcrypto::hasKey())) why = 2;
-            else if (netplay::busy()) why = 1;
+            else if (!netplay::backgroundMayRead()) why = 1;
             else if (deadlineCounts && std::chrono::steady_clock::now() > deadline) why = 3;
         }
         return why != 0;
@@ -1679,7 +1679,7 @@ void ThumbnailCache::pruneNetFoldersLocked(int64_t now) {
             if (r != netMemberFolder_.end() && r->second == it->first) netMemberFolder_.erase(r);
         }
         netFolderVideo_.erase(it->first);
-        if (info != netInfo_.end() && info->second.folder) info->second.folderDone = false;
+        if (info != netInfo_.end() && info->second.folder) info->second.folderDone = info->second.diskTried = false;
         it = netFolderMembers_.erase(it);
     }
 }
@@ -1987,7 +1987,7 @@ void ThumbnailCache::askNetMemberLocked(const std::string& uri, long long size, 
     if (info.askedMs != 0 && (info.size != size || info.mtime != mtime)) {
         forgetNetChangeLocked(uri, info.size, info.mtime, /*folder=*/false, vault);
     }
-    if (info.size != size || info.mtime != mtime) info.slowMisses = 0;
+    if (info.size != size || info.mtime != mtime) info.slowMisses = 0, info.diskTried = false;
     info.size = size;
     info.mtime = mtime;
     info.askedMs = now;
@@ -2030,7 +2030,7 @@ void ThumbnailCache::requestNet(const std::string& uri, long long size, long lon
         info.mosaicFilled = 0;
         info.mosaicFromDisk = false;
     }
-    if (info.size != size || info.mtime != mtime) info.slowMisses = 0;
+    if (info.size != size || info.mtime != mtime) info.slowMisses = 0, info.diskTried = false;
     info.size = size;
     info.mtime = mtime;
     info.askedMs = now;
@@ -2103,7 +2103,7 @@ void ThumbnailCache::netLoop() {
     while (!stop_.load()) {
         std::string uri;
         long long size = 0, mtime = 0;
-        bool folder = false;
+        bool folder = false, diskOnly = false;
         {
             std::unique_lock<std::mutex> lk(mutex_);
             auto ready = [this] { return stop_.load() || !netQueue_.empty(); };
@@ -2117,15 +2117,15 @@ void ThumbnailCache::netLoop() {
             }
             netCv_.wait(lk, ready);
             if (stop_.load()) break;
-            // After visible local cards, and never while a network video plays or buffers.
-            if (localUrgentLocked() || netplay::busy()) {
+            // After visible local cards.
+            if (localUrgentLocked()) {
                 netCv_.wait_for(lk, std::chrono::milliseconds(250), [this] { return stop_.load(); });
                 continue;
             }
-            // The first queued one that may start now. Not one on SMB while a network video is open
-            // (paused): its connect and close would make that video's next seek wait for the SMB lock.
-            // Ones not asked for in a while are dropped on the way.
-            const bool streamOpen = netplay::openStreams() > 0;
+            // The first queued one that may start now. Without room for a read (a network video opens, seeks or
+            // runs low): one that was made before, from the disk - each is looked for there once, and stays in
+            // the queue. The same for a server that did not answer just now. Ones not asked for in a while are dropped on the way.
+            const bool noRoom = !netplay::backgroundMayRead();
             const int64_t now = steadyMs();
             // (Found or not is a flag: erasing from a deque invalidates every iterator, end() taken
             // before the loop included, so "pick == end()" afterwards compared a stale iterator and
@@ -2139,7 +2139,8 @@ void ThumbnailCache::netLoop() {
                     it = netQueue_.erase(it);
                     continue;
                 }
-                if (streamOpen && hasPrefix(*it, "smb://")) {
+                diskOnly = noRoom || netplay::smbServerQuiet(*it);
+                if (diskOnly && (info->second.diskTried || cache_.count(*it) != 0)) {
                     ++it;
                     continue;
                 }
@@ -2152,29 +2153,35 @@ void ThumbnailCache::netLoop() {
                 continue;
             }
             uri = *pick;
-            netQueue_.erase(pick);
-            netQueued_.erase(uri);
+            if (!diskOnly) {
+                netQueue_.erase(pick);
+                netQueued_.erase(uri);
+            }
             const auto info = netInfo_.find(uri);
             if (info == netInfo_.end()) continue;  // (checked in the loop above; never read a missing one)
             size = info->second.size;
             mtime = info->second.mtime;
             folder = info->second.folder;
+            if (diskOnly) info->second.diskTried = true;
             const auto f = netFailed_.find(uri);
             if (cache_.count(uri) || (f != netFailed_.end() && f->second.size == size && f->second.mtime == mtime)) continue;
             netCurrent_ = uri;
         }
-        if (folder) handleRemoteFolder(uri, mtime);
-        else handleRemote(uri, size, mtime, uri, size, mtime);
-        pooled = true;
+        if (folder) handleRemoteFolder(uri, mtime, diskOnly);
+        else handleRemote(uri, size, mtime, uri, size, mtime, diskOnly);
+        if (!diskOnly) pooled = true;
         std::lock_guard<std::mutex> lk(mutex_);
         netCurrent_.clear();
+        if (diskOnly && cache_.count(uri) != 0 && netQueued_.erase(uri) != 0) {  // (it came: nothing left to do)
+            netQueue_.erase(std::remove(netQueue_.begin(), netQueue_.end(), uri), netQueue_.end());
+        }
     }
 }
 
 // `key` (with the size and date it was asked for) is what the result is kept under: the video itself, or
 // the folder whose card shows it.
 void ThumbnailCache::handleRemote(const std::string& key, long long keySize, long long keyMtime, const std::string& uri,
-                                  long long size, long long mtime) {
+                                  long long size, long long mtime, bool diskOnly) {
 #ifdef PIXELVR_HAVE_MEDIA
     const bool vault = SmbCredentialsManager::isVaultShareUri(uri);
     if (vault && !vaultcrypto::hasKey()) return;
@@ -2240,6 +2247,7 @@ void ThumbnailCache::handleRemote(const std::string& key, long long keySize, lon
             return;
         }
     }
+    if (diskOnly) return;  // (not made before: once there is room for a read)
 
     NetRead net;
     net.uri = uri;
@@ -2282,7 +2290,7 @@ void ThumbnailCache::handleRemote(const std::string& key, long long keySize, lon
     net.file.reset();  // (the connection closes now, before anything is written)
     if (net.why == 1 || net.why == 2) {
         // A network video started (or the player stops / the vault locked): not a failure. Asked for
-        // again while it is still listed, and made once the video is paused or closed.
+        // again while it is still listed, and made once the video has its cushion again.
         std::lock_guard<std::mutex> lk(mutex_);
         ++netStats_.interrupted;
         netStats_.bytes += item.bytes;
@@ -2347,7 +2355,7 @@ void ThumbnailCache::handleRemote(const std::string& key, long long keySize, lon
 #endif
 }
 
-void ThumbnailCache::handleRemoteFolder(const std::string& uri, long long mtime) {
+void ThumbnailCache::handleRemoteFolder(const std::string& uri, long long mtime, bool diskOnly) {
 #ifdef PIXELVR_HAVE_MEDIA
     const bool vault = SmbCredentialsManager::isVaultShareUri(uri);
     if (vault && !vaultcrypto::hasKey()) return;
@@ -2459,6 +2467,7 @@ void ThumbnailCache::handleRemoteFolder(const std::string& uri, long long mtime)
             fs::remove(mosaic + ".meta", ec);
         }
     }
+    if (!known && diskOnly) return;  // (listed once there is room for a read)
     if (!known) {
         // One listing of the folder (one level, as cheap as a file's header): its largest video.
         std::vector<RemoteEntry> list;
@@ -2476,7 +2485,7 @@ void ThumbnailCache::handleRemoteFolder(const std::string& uri, long long mtime)
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(deadlineMs);
         bool interrupted = false, late = false;
         auto cancelled = [&] {
-            if (stop_.load() || (vault && !vaultcrypto::hasKey()) || netplay::busy()) interrupted = true;
+            if (stop_.load() || (vault && !vaultcrypto::hasKey()) || !netplay::backgroundMayRead()) interrupted = true;
             if (!interrupted && std::chrono::steady_clock::now() > deadline) late = true;
             return interrupted || late;
         };

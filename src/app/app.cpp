@@ -3749,7 +3749,7 @@ void App::updateBackgroundMusicPolicy() {
                                                    : "None of the remaining tracks can be played: " + why,
                                true);
 #ifdef PIXELVR_HAVE_FREETYPE
-                    if (firstOpen && openScreenCount() == 0) browser_.open();  // (back where it was chosen)
+                    if (firstOpen && !hubIsOpen() && openScreenCount() == 0) browser_.open();  // (back where it was chosen)
 #endif
                     return;
                 }
@@ -3766,9 +3766,13 @@ void App::updateBackgroundMusicPolicy() {
                 const std::size_t cut = bg->path.find_last_of('/');
                 if (firstOpen && failure == MusicOpenFailure::PauseLogin && isRemotePath(bg->path) &&
                     cut != std::string::npos && !shareLogin_.active && !actionMenu_.visible && !textEntry_.active) {
+                    const bool hubWasOpen = hubIsOpen();
                     browser_.setOpen(true);
                     openShareLogin(bg->path.substr(0, cut), why.find("not accepted") != std::string::npos);
-                    if (shareLogin_.active) shareLogin_.resumeBackgroundMusic = true;
+                    if (shareLogin_.active) {
+                        shareLogin_.resumeBackgroundMusic = true;
+                        shareLogin_.keepHub = hubWasOpen;
+                    }
                 }
 #endif
             }
@@ -6911,6 +6915,7 @@ void App::pollShareLogin() {
             const bool priv = VaultManager::isPrivatePath(shareLogin_.uri);
             const std::string playAfter = shareLogin_.playAfter;
             const bool resumeBackground = shareLogin_.resumeBackgroundMusic;
+            const bool keepHub = shareLogin_.keepHub;
             const int resumeScreen = shareLogin_.resumeMusicScreen;
             closeShareLogin(false);
             showNotice(kept ? "Signed in to " + label : "Signed in to " + label + ", but the password could not be saved",
@@ -6924,7 +6929,7 @@ void App::pollShareLogin() {
             // The side panel's music that asked for it: its track again (the queue stays as it was).
             if (resumeBackground && backgroundRestoreSlot_ >= 0 && screens_[kBackgroundMusicSlot].musicNetworkPaused) {
                 toggleBackgroundMusicPause();
-                if (!musicTabShown()) browser_.setOpen(false);  // (started from the Music tab: that stays)
+                if (!keepHub && !musicTabShown()) browser_.setOpen(false);  // (open only for the sign-in)
             }
             if (resumeScreen >= 0 && isMusicScreen(resumeScreen) && screens_[resumeScreen].musicNetworkPaused) {
                 screens_[resumeScreen].musicLibraryStart = true;

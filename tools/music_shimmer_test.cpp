@@ -2517,7 +2517,7 @@ void frostedPanel(Rig& rig, const std::string& dir) {
             r.setPanelCurve(curve);
             r.setPictureSlot(0, true);
             r.setControlBar(true);
-            placeScreen(r, 0, {"frosted", 0, 2.4f, 3.0f, 0.0f, 0.0f});  // (wide enough to reach behind the panel)
+            placeScreen(r, 0, {"frosted", 0, 3.4f, 3.0f, 0.0f, 0.0f});  // (wide enough to reach behind the panel)
             MusicAppTest::hub(r, hub);
             r.setMusicView(VR::kMusicPanelViewSlot, musicView(1));
             VR::MusicPanel p;

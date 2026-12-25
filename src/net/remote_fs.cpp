@@ -1719,6 +1719,7 @@ void remoteDropIdleConns() {
 namespace netplay {
 namespace {
 std::atomic<int> gOpenStreams{0};
+std::atomic<int> gCushioned{0};  // open streams whose read-ahead is well filled
 std::atomic<int> gWaiting{0};  // reads (or a reader waiting for data) in progress right now
 std::atomic<int64_t> gLastReadMs{0};
 int64_t nowMs() {
@@ -1744,6 +1745,41 @@ void waitEnd() {
     gWaiting.fetch_sub(1);
 }
 int openStreams() { return std::max(0, gOpenStreams.load()); }
+void cushionOn() { gCushioned.fetch_add(1); }
+void cushionOff() { gCushioned.fetch_sub(1); }
+bool backgroundMayRead() {
+    const int open = gOpenStreams.load();
+    return open <= 0 || gCushioned.load() >= open;
+}
+namespace {
+constexpr int64_t kSilentServerMs = 60000;
+std::mutex gSilentMutex;
+std::map<std::string, int64_t> gSilentServers;  // host (lower case) -> when it did not answer
+std::string smbHostOf(const std::string& uri) {
+    if (uri.rfind("smb://", 0) != 0) return {};
+    std::string host = uri.substr(6, uri.find('/', 6) == std::string::npos ? std::string::npos : uri.find('/', 6) - 6);
+    if (const auto at = host.rfind('@'); at != std::string::npos) host.erase(0, at + 1);
+    for (char& c : host) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return host;
+}
+}  // namespace
+void smbServerSilent(const std::string& uri) {
+    const std::string host = smbHostOf(uri);
+    if (host.empty()) return;
+    std::lock_guard<std::mutex> lk(gSilentMutex);
+    gSilentServers[host] = nowMs();
+}
+void smbServerAnswered(const std::string& uri) {
+    std::lock_guard<std::mutex> lk(gSilentMutex);
+    if (!gSilentServers.empty()) gSilentServers.erase(smbHostOf(uri));
+}
+bool smbServerQuiet(const std::string& uri) {
+    if (gOpenStreams.load() <= 0) return false;
+    std::lock_guard<std::mutex> lk(gSilentMutex);
+    if (gSilentServers.empty()) return false;
+    const auto it = gSilentServers.find(smbHostOf(uri));
+    return it != gSilentServers.end() && nowMs() - it->second < kSilentServerMs;
+}
 bool busy() {
     if (gOpenStreams.load() <= 0) return false;
     // A read that has not come back (a slow or stalled link, a busy server) is buffering, however long ago

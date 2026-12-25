@@ -391,6 +391,35 @@ static void testQueueOrderAndProbing() {
               musicRemoteProbeShouldWait("dav://nas/a/1.mp3", true, 1),
           "musicRemoteProbeShouldWait yields all share protocols when busy");
 
+    // The rule the player asks: a stream that has its cushion does not hold a lookup up, one without does.
+    {
+        const std::string uri = "smb://nas/a/1.mp3";
+        const bool idle = !netplay::backgroundShareLookupShouldWait(uri) && !musicRemoteProbeShouldWait(uri);
+        netplay::streamOpened();
+        const bool opening = netplay::backgroundShareLookupShouldWait(uri) && musicRemoteProbeShouldWait(uri);
+        netplay::cushionOn();
+        const bool cushioned = !netplay::backgroundShareLookupShouldWait(uri) && !musicRemoteProbeShouldWait(uri) && netplay::busy();
+        netplay::streamOpened();  // (a second one opens)
+        const bool second = netplay::backgroundShareLookupShouldWait(uri);
+        netplay::streamClosed();
+        netplay::cushionOff();
+        const bool low = netplay::backgroundShareLookupShouldWait(uri);
+        netplay::streamClosed();
+        check(idle && opening && cushioned && second && low && !netplay::backgroundShareLookupShouldWait(uri),
+              "share lookups wait while any stream lacks its cushion, not while all have one");
+        // A server that did not answer is left alone beside a playing stream, and only then.
+        netplay::smbServerSilent("smb://user@NAS:445/a/1.mp3");
+        const bool alone = !netplay::backgroundShareLookupShouldWait("smb://nas:445/b/2.mp3");
+        netplay::streamOpened();
+        netplay::cushionOn();
+        const bool quiet = netplay::backgroundShareLookupShouldWait("smb://nas:445/b/2.mp3") && musicRemoteProbeShouldWait("smb://nas:445/b/2.mp3");
+        const bool others = !netplay::backgroundShareLookupShouldWait("smb://other/b/2.mp3") && !netplay::backgroundShareLookupShouldWait("sftp://nas:445/b/2.mp3");
+        netplay::smbServerAnswered("smb://nas:445/c");
+        const bool back = !netplay::backgroundShareLookupShouldWait("smb://nas:445/b/2.mp3");
+        netplay::cushionOff();
+        netplay::streamClosed();
+        check(alone && quiet && others && back, "a silent SMB server is left alone beside a playing stream, others are not");
+    }
     // netplay::backgroundShareLookupShouldWait (the late folder-cover / sidecar-.lrc lookup):
     // the same rule as the tag probe: busy yields everywhere; on smb:// any open stream yields,
     // the lookup's own track's included (an SMB lookup connects under the SMB lock).
@@ -4999,6 +5028,32 @@ static void testMusicRowCovers() {
         }
         check(c2.state(c2.keyFor(sftp)) == 1 && !sawCancel.load(),
               "a share cover still arrives when the wait rule turns true during its own reads");
+    }
+    // A lookup cut short by a stream that lost its cushion is no answer, also when the cushion is back before the
+    // loader has ended (a seek in a short track) and the loader does not say why it ended.
+    {
+        std::atomic<int> tries{0};
+        MusicRowCovers c4(
+            [&](const std::string&, MusicRowCovers::Source, std::vector<uint8_t>& rgba, int& w, int& h,
+                const std::function<bool()>& cancelled, const std::function<bool()>&, bool*) {
+                if (++tries == 1) {
+                    netplay::streamOpened();
+                    const bool cut = cancelled();
+                    netplay::streamClosed();
+                    return !cut;  // (w = h = 0: no picture)
+                }
+                w = h = 4;
+                rgba.assign(4 * 4 * 4, 120);
+                return true;
+            },
+            [](const std::string&) { return false; });
+        const std::string smb = "smb://nas/music/album/1.flac";
+        const auto end = std::chrono::steady_clock::now() + 5000ms;
+        while (std::chrono::steady_clock::now() < end && c4.state(c4.keyFor(smb)) == 0) {
+            c4.request(c4.keyFor(smb), smb);
+            std::this_thread::sleep_for(20ms);
+        }
+        check(c4.state(c4.keyFor(smb)) == 1 && tries.load() == 2, "a share cover cut short by playback is asked for again (" + std::to_string(tries.load()) + " tries)");
     }
     // One share request that must wait never holds up the others (a local cover is made meanwhile), and a
     // share folder without a cover file gives its tracks their own keys (no one track's picture on every row).
