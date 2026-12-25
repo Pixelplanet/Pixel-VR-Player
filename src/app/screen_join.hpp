@@ -71,19 +71,23 @@ inline JoinPlan planJoin(const JoinInput& in) {
     return p;
 }
 
-// Settings > Default Screen Size, for a screen on its own (two or three have the sizes of their layout):
-// 0 Standard, 1 Large, 2 Cinema (about 10 m wide, from kCinemaDistance), 3 Original Pixels: one video pixel per
-// display pixel, so as tall as the picture's `rows` are at `dist` (0 rows: nothing to go by, Standard).
-constexpr int kSizeCinema = 2;
-constexpr int kSizeOriginalPixels = 3;
-constexpr float kCinemaDistance = 8.0f;
-inline float loneScreenScale(int size, float rows, float dist, float pixelsPerRadian) {
-    if (size == 1) return 1.5f;
-    if (size == kSizeCinema) return 3.2f;
-    if (size == kSizeOriginalPixels && rows > 0.0f && pixelsPerRadian > 1.0f) {
-        return std::clamp(rows * dist / (pixelsPerRadian * 1.8f), 0.35f, 4.0f);
-    }
-    return 1.0f;
+// How big a screen is in its layout, whatever the video's resolution: as wide as fits `w`, but no higher than
+// `h` (metres at the usual 3 m; measured from screens the owner sized by hand, 2026-12-25). Wide films and 16:9
+// videos fill the same width, and two or three of them stay in view.
+struct ScreenFit {
+    float w = 3.2f, h = 1.8f;
+};
+constexpr ScreenFit kFitAlone{4.4f, 2.475f};  // about 80 degrees
+constexpr ScreenFit kFitTwoBeside{2.9f, 1.62f};
+constexpr ScreenFit kFitThreeBeside{2.32f, 1.296f};
+constexpr ScreenFit kFitTwoStacked{3.3f, 1.35f};
+constexpr ScreenFit kFitThreeStacked{2.5f, 1.044f};
+constexpr ScreenFit kFitTwoBelowOneAbove{2.9f, 1.25f};
+constexpr ScreenFit kFitCinemaMain{3.6f, 1.8f};
+constexpr ScreenFit kFitCinemaSide{2.0f, 1.116f};
+// The scale of a screen (1 = 1.8 m high, as wide as its picture's shape makes it).
+inline float fitScale(const ScreenFit& f, float aspect) {
+    return std::min(f.w / (1.8f * std::max(aspect, 0.1f)), f.h / 1.8f);
 }
 
 // Rows of layout positions (top row first, each left to right) for `n` screens, as

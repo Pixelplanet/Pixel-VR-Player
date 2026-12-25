@@ -82,7 +82,6 @@ void App::openPicture(const std::string& path, int slot, bool startPlaying,
     yieldMusicScreen(slot);  // (music there plays on in the side panel)
     ScreenState& sc = screens_[slot];
     // Whatever was on this screen (a video, a web page, another picture) goes; its place in the layout stays.
-    const bool wasPicture = sc.picture;
     if (sc.picture) {
         closePicture(slot);  // (a turn waiting for its write is written now)
     } else if (slotActive(slot)) {
@@ -175,7 +174,7 @@ void App::openPicture(const std::string& path, int slot, bool startPlaying,
     }
     pictureApplySettings(slot);
     if (slot == 0) {
-        if (!wasPicture && settings_.screenSizeIdx() == 3) applyScreenSize(false);  // (not the last video's Original Pixels)
+        applyScreenSize(false);  // (for its shape)
         renderer_.setProjectionMode(VulkanRenderer::ProjectionMode::Flat);
         renderer_.setStereoMode(VulkanRenderer::StereoMode::Mono);
     } else {
@@ -327,7 +326,7 @@ void App::pictureShowLoaded(int slot) {
     const float aspect = static_cast<float>(p.width) / static_cast<float>(std::max(1, p.height));
     if (std::fabs(aspect - sc.picAspect) > 0.002f) {
         sc.picAspect = aspect;
-        if (arrangementActive_ && inArrangement(slot)) applyArrangement(arrangement_);
+        fitScreenToPicture(slot);
     }
     if (p.framesTruncated) renderer_.setScreenTitle(slot, "Long GIF: the first part is shown", 3.0f);
     if (p.projectionHint != PictureProjectionHint::Flat) {
@@ -883,7 +882,7 @@ void App::updatePictures(float dt) {
                                             : sc.picAspect;
                 if (std::fabs(aspect - sc.picAspect) > 0.002f) {
                     sc.picAspect = aspect;
-                    if (arrangementActive_ && inArrangement(slot)) applyArrangement(arrangement_);
+                    fitScreenToPicture(slot);
                 }
             } else {
                 pumpFrame();

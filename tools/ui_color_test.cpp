@@ -565,7 +565,7 @@ int main(int argc, char** argv) {
     {
         const auto look = [](const SettingsMenu& m) {
             return std::to_string(m.screenDistance()).substr(0, 3) + " " + std::to_string(m.curvatureIdx()) + " " +
-                   std::to_string(m.screenSizeIdx()) + " " + uicolor::toHex(m.uiAccentRgb()) + " " +
+                   uicolor::toHex(m.uiAccentRgb()) + " " +
                    std::to_string(m.slideshowIntervalSec()) + " " + std::to_string(m.silentScrub()) +
                    std::to_string(m.silentZoom()) + std::to_string(m.silentRecenter()) + std::to_string(m.moveShowsUi()) +
                    std::to_string(m.lyricsOnline());  // (2D to 3D: depth3d_test)
@@ -573,7 +573,7 @@ int main(int argc, char** argv) {
         const std::string played = std::string(home) + "/.config/pixelvr/playback_state.tsv";
         std::filesystem::remove(conf);
         SettingsMenu fresh;
-        check(look(fresh) == "3.0 2 0 F5475C 10 11100", ("a new install starts with the chosen defaults: " + look(fresh)).c_str());
+        check(look(fresh) == "3.0 2 F5475C 10 11100", ("a new install starts with the chosen defaults: " + look(fresh)).c_str());
         { std::ofstream f(played); }
         check(look(SettingsMenu()) == look(fresh), "... and keeps them at the next start, with nothing changed");
         std::filesystem::remove(conf);
@@ -586,7 +586,7 @@ int main(int argc, char** argv) {
         std::filesystem::remove(manifest);
         { std::ofstream f(conf); f << "stereo=0\n"; }
         SettingsMenu old;
-        check(look(old) == "4.0 0 0 40C7FF 5 00010", ("an old settings file keeps what it was used to: " + look(old)).c_str());
+        check(look(old) == "4.0 0 40C7FF 5 00010", ("an old settings file keeps what it was used to: " + look(old)).c_str());
         check(onlyStarted == look(old), "... nor one who only looked at pictures or the web (the SteamVR manifest is there)");
         check(untouched == look(old), "... and so does one who never changed a setting (no file, but something played)");
         check(old.glowReach() > fresh.glowReach(), "... and its wide glow");
@@ -1094,13 +1094,16 @@ int main(int argc, char** argv) {
     // "Play on which screen?": the new screen shows where it will be opened (owner 2026-12-21).
     {
         namespace sj = pixelvr::screen_join;
-        const auto size = [](int s, float rows) { return sj::loneScreenScale(s, rows, 3.0f, 1200.0f); };
-        check(size(0, 1080) == 1.0f && size(0, 2160) == 1.0f && size(1, 1080) == size(1, 2160) && size(1, 1080) == 1.5f &&
-                  size(2, 1080) == size(2, 2160) && size(2, 1080) == 3.2f,
-              "screen size: Standard, Large and Cinema are the same for every video");
-        check(std::fabs(size(3, 1080) - 1.5f) < 1e-4f && std::fabs(size(3, 2160) - 3.0f) < 1e-4f && size(3, 0) == 1.0f &&
-                  size(3, 8000) == 4.0f && sj::loneScreenScale(3, 1080, 3.0f, 0.0f) == 1.0f,
-              "screen size: Original Pixels goes by the rows, within limits, and is Standard without any");
+        const auto wide = [](const sj::ScreenFit& f, float aspect) { return 1.8f * aspect * sj::fitScale(f, aspect); };
+        constexpr float kTv = 16.0f / 9.0f, kFilm = 2.4f, kPhone = 9.0f / 16.0f;
+        check(std::fabs(wide(sj::kFitAlone, kTv) - 4.4f) < 1e-3f && std::fabs(wide(sj::kFitAlone, kFilm) - 4.4f) < 1e-3f,
+              "screen size: a film and a 16:9 video are as wide");
+        check(std::fabs(sj::fitScale(sj::kFitAlone, kPhone) - sj::fitScale(sj::kFitAlone, kTv)) < 1e-3f,
+              "screen size: an upright one is as high as a 16:9 one, no higher");
+        const auto tv = [](const sj::ScreenFit& f, float was) { return std::fabs(sj::fitScale(f, 16.0f / 9.0f) - was) < 1e-3f; };
+        check(tv(sj::kFitTwoBeside, 0.90f) && tv(sj::kFitThreeBeside, 0.72f) && tv(sj::kFitTwoStacked, 0.75f) && tv(sj::kFitThreeStacked, 0.58f) &&
+                  tv(sj::kFitCinemaMain, 1.0f) && tv(sj::kFitCinemaSide, 0.62f) && sj::fitScale(sj::kFitTwoBelowOneAbove, kTv) > 0.66f,
+              "screen size: 16:9 videos in the layouts are as big as before, or bigger");
         namespace spl = pixelvr::screen_picker;
         auto plan = [](std::vector<int> order, int preset, bool active, bool broken, bool row3, std::vector<int> busy,
                        int slot) {

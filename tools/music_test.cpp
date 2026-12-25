@@ -1680,92 +1680,89 @@ struct MusicAppTest {
         }
     }
 
-    // Settings > Default Screen Size with Multiple Screens on: for a screen on its own, never in a layout of several.
+    // One screen is big, two or three have the sizes of their layout: by the shape of what they show, never by its
+    // resolution, and a screen moved or resized by hand does not carry that over to the others.
     static void screenSize(const std::string& home) {
-        std::printf("== Default Screen Size in the layouts\n");
+        std::printf("== Screen sizes: alone and in the layouts\n");
         const std::string conf = home + "/.config/pixelvr/settings.conf";
         fs::create_directories(home + "/.config/pixelvr");
-        float two[2] = {}, three[3] = {}, far2 = 0.0f;
-        const float want[] = {1.0f, 1.5f, 3.2f};
-        for (int idx = 0; idx < 3; ++idx) {
-            const std::string n = "size " + std::to_string(idx) + ": ";
-            { std::ofstream f(conf); f << "screen_size=" << idx << "\n"; }
+        { std::ofstream f(conf); f << "distance=3\nscreen_size=3\n"; }  // (the size setting of earlier versions: ignored)
+        const auto near = [](float a, float b) { return std::fabs(a - b) < 2e-3f; };
+        {
             App app;
-            const SettingsMenu& set = app.settings_;
             const auto scale = [&](int s) { return app.renderer_.screenPlacement(s).scale; };
-            const auto dist = [&](int s) {
-                const auto& pl = app.renderer_.screenPlacement(s);
-                const float* pv = app.renderer_.screenPivot();
-                return std::hypot(pl.center[0] - pv[0], pl.center[1] - pv[1], pl.center[2] - pv[2]);
-            };
-            check(set.multiScreen() && set.screenSizeIdx() == idx, n + "set, with Multiple Screens on");
+            const auto dist = [&] { return app.arrangement_.dist; };
+            const auto open = [&](int s) { app.screens_[s].open = true; app.joinArrangement(s); };
+            const auto close = [&](int s) { app.screens_[s].open = false; app.leaveArrangement(s); };
             app.applyScreenSize(true);
-            app.screens_[0].open = true;
-            app.joinArrangement(0);
-            check(std::fabs(scale(0) - want[idx]) < 1e-4f && std::fabs(dist(0) - (idx == 2 ? 8.0f : set.screenDistance())) < 1e-3f,
-                  n + "one screen has it");
-            app.screens_[1].open = true;
-            app.joinArrangement(1);
-            if (idx == 0) two[0] = scale(0), two[1] = scale(1), far2 = dist(0);
-            check(std::fabs(scale(0) - two[0]) < 1e-4f && std::fabs(scale(1) - two[1]) < 1e-4f && std::fabs(dist(0) - far2) < 1e-3f &&
-                      two[0] == 0.9f, n + "two screens are those of the layout");
-            app.screens_[2].open = true;
-            app.joinArrangement(2);
-            if (idx == 0) for (int s = 0; s < 3; ++s) three[s] = scale(s);
-            check(scale(0) == three[0] && scale(1) == three[1] && scale(2) == three[2] && std::fabs(app.arrangement_.dist - set.screenDistance()) < 1e-3f,
-                  n + "... and so are three");
-            app.screens_[2].open = app.screens_[0].open = false;
-            app.leaveArrangement(2);
-            app.leaveArrangement(0);
-            check(std::fabs(scale(1) - want[idx]) < 1e-4f && std::fabs(dist(1) - (idx == 2 ? 8.0f : set.screenDistance())) < 1e-3f,
-                  n + "the one left has it again, also as screen 2");
-            app.screens_[1].open = false;
-            app.leaveArrangement(1);
-            check(!app.arrangementActive_, n + "all closed");
-            // Replacing what one of two screens shows, with the layout moved away: nothing moves.
-            app.screens_[0].open = app.screens_[1].open = true;
-            app.joinArrangement(0);
-            app.joinArrangement(1);
+            open(0);
+            check(near(scale(0), 1.375f) && near(dist(), 3.0f), "size: one 16:9 screen is 4.4 m wide at 3 m");
+            app.arrangement_.dist = 9.0f;  // pushed away with the stick
+            app.scaleLayout(0.5f, 3.0f);
+            app.applyArrangement(app.arrangement_);
+            check(near(scale(0), 0.6875f), "size: made smaller by hand");
+            open(1);
+            check(near(scale(0), 0.9f) && near(scale(1), 0.9f) && near(dist(), 3.0f),
+                  "size: a second screen: both at the usual size and distance, not where the first was pushed to");
             app.arrangement_.dist = 5.0f;
             app.applyArrangement(app.arrangement_);
             const auto order = app.arrangement_.order;
             app.clearSlotKeepLayout(1);
-            check(app.arrangement_.order == order && std::fabs(app.arrangement_.dist - 5.0f) < 1e-4f && std::fabs(scale(0) - two[0]) < 1e-4f,
-                  n + "replacing one of two leaves the layout as it is");
-            app.leaveArrangement(1);
-            check(std::fabs(dist(0) - (idx == 2 ? 8.0f : 5.0f)) < 1e-3f, n + "... one leaves");
+            check(app.arrangement_.order == order && near(dist(), 5.0f) && near(scale(0), 0.9f), "size: replacing one of two moves nothing");
             app.screens_[1].open = true;
+            open(2);
+            check(near(scale(0), 1.25f / 1.8f) && scale(0) == scale(1) && scale(1) == scale(2) && near(dist(), 5.0f),
+                  "size: a third one: two below, one above, where the two were");
+            close(2);
+            check(near(scale(0), 0.9f), "size: two again");
+            close(0);
+            check(near(scale(1), 1.375f) && near(dist(), 3.0f), "size: the one left is big again, also as screen 2");
+            app.screens_[1].open = false;
+            app.arrangement_.aloneScale = 1.0f;  // (as after a wide film)
             app.joinArrangement(1);
-            check(std::fabs(app.arrangement_.dist - 5.0f) < 1e-4f, n + "... and comes back: the distance of before");
-            app.leaveArrangement(1);
+            check(near(scale(1), 1.0f), "size: it stays while the next video opens");
+            app.screens_[1].open = true;
+            app.applyArrangement(app.arrangement_);
+            check(near(scale(1), 1.0f), "size: ... and while the screen is only moved");
+            app.joinArrangement(1);
+            check(near(scale(1), 1.375f), "size: then it takes the new video's");
             for (int i = 0; i < 50; ++i) app.scaleLayout(1.1f, 3.0f);
             app.applyArrangement(app.arrangement_);
-            const float big = scale(0);
+            const float big = scale(1);
             app.scaleLayout(0.9f, 3.0f);
             app.applyArrangement(app.arrangement_);
-            const float less = scale(0);
-            if (idx > 0) {
-                app.joinArrangement(1);
-                check(std::fabs(scale(0) - two[0]) < 1e-4f, n + "... which a second screen does not take over");
-            }
-            check(big <= 4.0001f && std::fabs(less - 0.9f * big) < 1e-3f, n + "by hand up to the limit, and back at once");
+            check(big > 3.9f && big <= 4.0001f && near(scale(1), 0.9f * big), "size: by hand up to the limit, and back at once");
+            app.screens_[1].web = true;
+            app.arrangement_.scale = 1.0f;
+            app.refitLoneScreen();
+            check(near(scale(1), 1.0f), "size: a web page keeps the size it was made for");
         }
-        {
-            // Original Pixels: the size of the last video stays while the next one opens (nothing known yet).
-            { std::ofstream f(conf); f << "screen_size=3\n"; }
+        {  // Multiple Screens off: the same size, and what was changed by hand stays for the next video.
             App app;
+            app.screens_[0].open = true;
             app.applyScreenSize(true);
-            app.screens_[0].open = true;
-            app.joinArrangement(0);
-            app.arrangement_.aloneScale = 2.5f;  // (as a video's rows gave it)
-            app.screens_[0].open = false;
-            app.joinArrangement(0);
-            check(app.renderer_.screenPlacement(0).scale == 2.5f, "original pixels: the size stays while the next video opens");
-            app.screens_[0].open = true;
-            app.applyArrangement(app.arrangement_);
-            check(app.renderer_.screenPlacement(0).scale == 2.5f, "original pixels: ... and while it is only moved");
-            app.joinArrangement(0);
-            check(app.renderer_.screenPlacement(0).scale == 1.0f, "original pixels: then it is worked out again");
+            check(near(app.renderer_.mainScreenScale(), 1.375f) && near(app.renderer_.screenDistance(), 3.0f), "size: single-screen mode: the same");
+            app.renderer_.setMainScreenScale(1.375f * 1.2f);
+            app.applyScreenSize(false);
+            check(near(app.renderer_.mainScreenScale(), 1.375f * 1.2f), "size: single-screen mode: by hand stays");
+            app.screens_[0].web = true;
+            app.applyScreenSize(false);
+            check(near(app.renderer_.mainScreenScale(), 1.2f), "size: single-screen mode: ... on top of the page's size");
+            app.applyScreenSize(true);
+            check(near(app.renderer_.mainScreenScale(), 1.0f), "size: single-screen mode: reset");
+            app.screens_[0].web = false;
+            app.screens_[0].picture = true;
+            app.renderer_.setPictureSlot(0, true);
+            app.renderer_.videoSlots_[0].hasVideo = true;
+            app.renderer_.videoSlots_[0].videoAspect = 10.0f;  // a long panorama: the smallest size there is
+            app.applyScreenSize(false);
+            app.renderer_.videoSlots_[0].videoAspect = 16.0f / 9.0f;
+            app.applyScreenSize(false);
+            check(near(app.renderer_.mainScreenScale(), 1.375f), "size: single-screen mode: a panorama leaves nothing behind for the next picture");
+            app.renderer_.setScreenDistance(9.0f);  // pushed away, then Multiple Screens and a second one
+            app.screens_[1].open = true;
+            app.joinArrangement(1);
+            check(app.arrangement_.order.size() == 2 && near(app.arrangement_.dist, 3.0f), "size: two screens start at the usual distance");
         }
         fs::remove(conf);
     }

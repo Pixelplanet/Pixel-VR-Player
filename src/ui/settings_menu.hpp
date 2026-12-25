@@ -45,7 +45,6 @@ public:
         ToggleDetailedLogs,   // run.log names files, folders, addresses and titles
         TogglePowerLog,       // logs/power-*.csv once a second (watts + what the player does)
         CycleDistance,
-        CycleScreenSize,
         RemovePlugin,         // "Delete Plugin" on a plugin's page: the app asks first
         CycleCurvature,
         CycleUiTextScale,
@@ -374,7 +373,6 @@ public:
     bool pluginRemoveArmed(int i);  // true: confirmed, the app removes it now
     void tickPlugins();
     float screenDistance() const { return screenDistance_; }
-    int screenSizeIdx() const { return screenSizeIdx_; }  // 0 Standard, 1 Large, 2 Cinema, 3 Original Pixels
     void setScreenDistance(float d) { screenDistance_ = d; refresh(); }
     float screenCurvature() const;
     void setCurvatureIdx(int idx);
@@ -770,7 +768,6 @@ private:
     int hoverHapticsStrengthIdx_ = 1;
     int ambilightIdx_ = 2;     // 0=Off, 1=Subtle, 2=Medium (default), 3=Strong
     bool ambilightAllScreens_ = true;  // multi-screen: glow around every screen
-    int screenSizeIdx_ = 0;    // Standard
     int glowReachIdx_ = 2;     // 0=Tight, 1=Short, 2=Medium (default), 3=Wide
 
     int section_ = 0;   // 0=Display, 1=UI, 2=Playback & Tracks, 3=Controls, 4=Vault, 5=Files & Web; 8, 9, 10..12, 13, 17, 21, 22, 23..=sub-pages (14 unused); 15/16=plugins

@@ -68,9 +68,10 @@
 - **New defaults for a new install.** The screen is 3 m away and curved, with a
   red accent colour; pictures in a slideshow change every 10 s; scrubbing, zooming, recentering and moving a
   controller do not bring up the controls. After an update your settings stay as they were.
-- **Default Screen Size works with Multiple Screens on.** Large, Cinema and Original Pixels now apply to a screen
-  on its own; before, it was always Standard. Two or three screens have the sizes of their layout, as before
-  (with Cinema chosen they are at the default distance now, no longer at Cinema's 8 m).
+- **Screen sizes.** One video on its own is bigger (4.4 m wide at 3 m, about 80° of your view), whatever its
+  resolution; wide films in a layout are no longer wider than 16:9 videos, so two or three stay in view. When a
+  second screen opens, or only one is left, the screens go to their usual distance and size. **Default Screen
+  Size** is gone from the settings: bumper + stick changes a screen's size.
 - **Network discovery.** Files › **Network** finds SMB servers on the local network
   automatically (mDNS, with NetBIOS browsing and avahi as additional sources), including
   servers that vanished from the list after the headset's Wi-Fi slept.

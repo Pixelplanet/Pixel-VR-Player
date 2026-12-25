@@ -1185,11 +1185,8 @@ private:
     struct Arrangement {
         ArrangePreset preset = ArrangePreset::SideBySide;
         std::vector<int> order;  // position -> screen slot
-        // A layout of one screen has the size chosen in Settings (a second screen: the layout's own sizes).
-        bool alone = false;
-        float aloneScale = 1.0f;   // worked out per video, not per frame (Original Pixels; kept while the next one loads)
-        float sharedDist = 0.0f;   // Cinema has its own distance: the one the layout had with more screens (0: none)
-        float sharedScale = 1.0f;  // ... and, with any size but Standard, its size set by hand
+        bool alone = false;       // one screen only, which is bigger than two or three
+        float aloneScale = 1.0f;  // its size, for the shape of what it shows (kept while the next video loads)
         bool snap = true;        // edge on edge (no gap)
         bool flat = false;       // one flat wall instead of curving around the viewer
         float yaw = 0.0f;        // view the layout is built around
@@ -1209,14 +1206,16 @@ private:
     bool groupedScreen(int slot) const { return arrangementActive_ && arrangement_.snap && inArrangement(slot); }
     // A new / closed screen joins / leaves the arrangement in use.
     void joinArrangement(int slot);
-    // Settings > Default Screen Size: for the main screen in single-screen mode and for a layout of one screen
-    // (`resetDistance`: also its distance). Two or three screens have the sizes of their layout.
-    void applyScreenSize(bool resetDistance);
-    float loneScreenScale(int slot, float dist) const;
-    float layoutDistance(bool alone) const;  // where a new layout starts
-    // Sets alone / aloneScale / dist for the screens in `a`. `newContent`: the one screen shows something else now.
+    // The size of a screen on its own, for what it shows (screen_join::kFitAlone; web pages and the music player: 1).
+    float loneScreenScale(int slot) const;
+    // Single-screen mode: the main screen gets that size, with what was changed by hand on top (`reset`: without,
+    // and at the distance from Settings).
+    void applyScreenSize(bool reset);
+    float mainFitScale_ = 1.0f;  // ... as last applied
+    // A layout of one screen. `newContent`: it shows something else now.
     void fitLoneScreen(Arrangement& a, bool newContent) const;
-    void refitLoneScreen();  // the setting, the picture's format or its black bars changed
+    void refitLoneScreen();
+    void fitScreenToPicture(int slot);  // its shape changed: format, black bars, the next slide
     void scaleLayout(float k, float most);  // by hand
     // How `slot` would join the screens on show (app/screen_join.hpp: a third screen makes the standard
     // "two below, one above", the new one on top, unless the user chose three in a row), and that plan
