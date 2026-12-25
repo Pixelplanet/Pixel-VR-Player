@@ -148,6 +148,9 @@ public:
     // Clear or trigger an open() abort flag so a background open() can be cancelled.
     void resetAbort();
     void abortOpen();
+    // Drops a running open() (begun with resetAbort()) as long as it has not reached the hardware decoder, else false
+    // and it goes on: see decoder_policy::OpenClaim. Then as after abortOpen().
+    bool withdrawOpen();
     void close();
 
     int width() const;

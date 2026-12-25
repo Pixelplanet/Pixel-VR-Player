@@ -1525,6 +1525,7 @@ struct MediaEngine::Impl {
     std::thread thread;
     std::atomic<bool> running{false};
     std::atomic<bool> openAborted{false};
+    decoder_policy::OpenClaim openClaim;
     std::atomic<bool> eof{false};
     std::atomic<bool> paused{false};
     std::atomic<bool> muted{false};  // audio keeps its clock but plays silence
@@ -6244,7 +6245,15 @@ uint32_t MediaEngine::decoderChanges() const {
 }
 
 void MediaEngine::resetAbort() {
-    if (impl_) impl_->openAborted.store(false, std::memory_order_release);
+    if (!impl_) return;
+    impl_->openAborted.store(false, std::memory_order_release);
+    impl_->openClaim.begin();
+}
+
+bool MediaEngine::withdrawOpen() {
+    if (!impl_ || !impl_->openClaim.withdraw()) return false;
+    abortOpen();
+    return true;
 }
 
 void MediaEngine::abortOpen() {
@@ -6990,19 +6999,20 @@ bool MediaEngine::open(const std::string& path, bool startPaused) {
         if (hardware) {
             // A minimum time between two hardware sessions (the driver has crashed the kernel when they
             // were opened and closed in quick succession). open() runs on a worker thread.
-            const int64_t wait = hwOpenGate().reserve(steadyNowMs());  // (checks and notes in one step)
-            if (wait > 0) {
+            // (Checked and noted in one step, once the time is up: an open cancelled while it waits books nothing.)
+            if (const int64_t wait = hwOpenGate().waitMs(steadyNowMs()); wait > 0) {
                 PIXELVR_LOG_INFO("MediaEngine: waiting %lld ms since the last hardware decoder session", static_cast<long long>(wait));
-                const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(wait);
-                while (std::chrono::steady_clock::now() < until && !impl_->openAborted.load(std::memory_order_acquire)) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(20));
-                }
-                if (impl_->openAborted.load(std::memory_order_acquire)) {
-                    // Cancelled while waiting: no hardware session is opened just to be closed again.
-                    close();
-                    impl_->setLastError("cancelled");
-                    return false;
-                }
+            }
+            const int64_t overdueAt = steadyNowMs() + 2 * decoder_policy::kMinHardwareOpenGapMs;
+            while (!impl_->openAborted.load(std::memory_order_acquire) &&
+                   !hwOpenGate().tryReserve(steadyNowMs(), steadyNowMs() >= overdueAt)) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+            if (impl_->openAborted.load(std::memory_order_acquire) || !impl_->openClaim.claimDecoder()) {
+                // Cancelled while waiting: no hardware session is opened just to be closed again.
+                close();
+                impl_->setLastError("cancelled");
+                return false;
             }
         }
         bool opened = open_with(decoder);

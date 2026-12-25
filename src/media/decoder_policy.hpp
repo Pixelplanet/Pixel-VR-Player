@@ -3,6 +3,7 @@
 // (tools/decoder_policy_test) can drive them.
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -157,22 +158,15 @@ public:
         const int64_t left = last_ + gapMs - nowMs;
         return left > 0 ? left : 0;
     }
-    // Check and note in one step (two openers cannot both see 0): returns the wait, and records the
-    // open as happening after it, so the next opener's gap starts from there.
-    int64_t reserve(int64_t nowMs, int64_t gapMs = kMinHardwareOpenGapMs) {
+    // Check and note in one step (two openers cannot both go ahead), once the gap has elapsed: a cancelled
+    // request never books a future open. overdue: it has waited long enough for another screen's reopens at its
+    // seeks (which do not wait here: a short looping clip notes one every second); only reserved opens still count.
+    bool tryReserve(int64_t nowMs, bool overdue = false) {
         std::lock_guard<std::mutex> lock(mutex_);
-        int64_t wait = 0;
-        if (any_ && last_ + gapMs > nowMs) wait = last_ + gapMs - nowMs;
-        any_ = true;
-        last_ = nowMs + wait;
-        return wait;
-    }
-    // Reserve only when the gap has elapsed. A cancelled request never books a future open.
-    bool tryReserve(int64_t nowMs) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (any_ && last_ + kMinHardwareOpenGapMs > nowMs) return false;
-        any_ = true;
-        last_ = nowMs;
+        const bool any = overdue ? anyReserved_ : any_;
+        if (any && (overdue ? reserved_ : last_) + kMinHardwareOpenGapMs > nowMs) return false;
+        any_ = anyReserved_ = true;
+        last_ = reserved_ = nowMs;
         return true;
     }
     void noteOpen(int64_t nowMs) {
@@ -183,8 +177,28 @@ public:
 
 private:
     mutable std::mutex mutex_;
-    bool any_ = false;
-    int64_t last_ = 0;
+    bool any_ = false, anyReserved_ = false;
+    int64_t last_ = 0, reserved_ = 0;
+};
+
+// Whether an open that is still running may be dropped for another file. Up to the moment it is about to open a
+// hardware session it only reads the file: dropped then, no session was opened, so the next file's is no quick
+// reopen. From claimDecoder() on it has to finish. Exactly one of claimDecoder() and withdraw() wins.
+class OpenClaim {
+public:
+    void begin() { state_.store(kReading); }  // (before the open starts)
+    bool claimDecoder() {
+        int s = kReading;
+        return state_.compare_exchange_strong(s, kDecoder) || s == kDecoder;
+    }
+    bool withdraw() {
+        int s = kReading;
+        return state_.compare_exchange_strong(s, kWithdrawn) || s == kWithdrawn;
+    }
+
+private:
+    static constexpr int kReading = 0, kDecoder = 1, kWithdrawn = 2;
+    std::atomic<int> state_{kDecoder};  // (an open nobody announced with begin() is never dropped)
 };
 
 // ---- 5. Live scrub previews on the screen's own hardware session ------------------------------------

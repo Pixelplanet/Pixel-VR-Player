@@ -970,6 +970,7 @@ private:
         std::vector<std::string> openMusicList;
         std::string fingerprint;     // file identity for the playback memory
         bool formatPending = false;  // 3D layout still to come from the picture check
+        std::chrono::steady_clock::time_point formatAskedAt{};  // a share's video: its thumbnail was last asked for
         float letterbox = 0.0f;      // black bars left out (share of the height, top and bottom each)
         bool letterboxPending = false;  // the measurement is still running
         bool formatByHand = false;   // the viewer's remembered choice applies

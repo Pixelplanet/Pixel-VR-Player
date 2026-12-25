@@ -2270,6 +2270,50 @@ void thumbResumeTests() {
     }
 }
 
+// A video that is still opening is dropped for another one (quick taps on the filmstrip), at any moment of its open:
+// the engine is free again soon, nothing stays counted, and the next video opens and plays.
+void dropOpenTests(const Target& t) {
+    const std::string tag = "play/" + t.id + ": ";
+    const std::string first = t.base + "/Long Clips/long 4k.mp4", second = t.base + "/Long Clips/long h264.mp4";
+    MediaEngine e;
+    e.setMuted(true);
+    int dropped = 0, rounds = 0, cancelled = 0;
+    bool plays = true, counted = true;
+    double slowest = 0.0;
+    std::string why;
+    for (const int ms : {0, 3, 8, 15, 25, 40, 70, 120}) {
+        e.resetAbort();
+        bool ok = false;
+        std::thread opener([&] { ok = e.open(first); });
+        nap(ms);
+        const auto t0 = Clock::now();
+        const bool drop = e.withdrawOpen();
+        opener.join();
+        ++rounds;
+        dropped += drop ? 1 : 0;
+        cancelled += drop && !ok ? 1 : 0;
+        slowest = std::max(slowest, since(t0));
+        e.close();
+        counted = counted && netplay::openStreams() == 0;
+        e.resetAbort();
+        if (!e.open(second)) {
+            plays = false;
+            why = e.lastError();
+            continue;
+        }
+        e.setPaused(false);
+        VideoFrame f;
+        const auto t1 = Clock::now();
+        while (e.position() < 0.2 && since(t1) < 8) e.latestFrame(f), nap(5);
+        plays = plays && e.position() >= 0.2 && e.width() > 0;
+        e.close();
+    }
+    check(dropped > 0 && cancelled > 0 && slowest < 2.0, tag + "a video that is still opening is dropped at once",
+          std::to_string(dropped) + " of " + std::to_string(rounds) + " dropped, " + std::to_string(cancelled) + " while reading, slowest " +
+              std::to_string(slowest) + " s");
+    check(plays && counted, tag + "and the next one opens and plays", why);
+}
+
 // The worker's queue: a queued file nobody asks for any more (the folder was left) is dropped after 10 s;
 // an unreadable file is not read again until it changes; the SSH connection kept for the next SFTP
 // thumbnail is closed after 20 s without work.
@@ -5119,7 +5163,10 @@ int main(int argc, char** argv) {
         if (have("smb-dots")) hiddenAttrTests();
     });
     section("sort", "sorting", [&] { for (const char* id : four) sortTests(target(id)); });
-    section("play", "playback", [&] { for (const char* id : five) playTests(target(id)); });
+    section("play", "playback", [&] {
+        for (const char* id : five) playTests(target(id));
+        for (const char* id : four) dropOpenTests(target(id));
+    });
     section("download", "downloads", [&] {
         for (const char* id : five) downloadTests(target(id));
         if (have("smb-guest")) hostileNameTests();

@@ -1700,8 +1700,6 @@ void App::finishLoadMedia(int slot, const std::string& playlistError) {
 
     // No layout in the name: the file's own 3D / VR metadata, else what the
     // picture check found (now, or once the thumbnail worker has looked).
-    // Skip opening additional SMB/SFTP/WebDAV connections for thumbnail/letterbox
-    // probes while streaming a remote file so playback doesn't contend on smbGlobalLock().
     const bool remoteStream = isRemotePath(path);
     sc.formatPending = false;
     if (!stereoFromName && !sc.engine.audioOnly()) {
@@ -1716,9 +1714,11 @@ void App::finishLoadMedia(int slot, const std::string& playlistError) {
             ThumbnailCache::MediaMeta tm;
             if (thumbnailCache_.getMeta(path, tm) && tm.stereoHint >= 0) {
                 hintStereo = tm.stereoHint;
-            } else if (!sc.webSuspended && !remoteStream) {
+            } else if (!sc.webSuspended) {
+                // (A share's thumbnail is asked for in the main loop: it needs the size and date from a listing.)
                 sc.formatPending = true;
-                thumbnailCache_.request(path, true);
+                sc.formatAskedAt = {};
+                if (!remoteStream) thumbnailCache_.request(path, true);
             }
         }
         if (hintStereo >= 0) {
@@ -1727,6 +1727,7 @@ void App::finishLoadMedia(int slot, const std::string& playlistError) {
         }
     }
     // A format the viewer picked by hand for this file wins over detection.
+    const bool byHandBefore = sc.formatByHand;
     sc.formatByHand = false;
     if (remembered != nullptr && remembered->projection >= 0 && remembered->stereo >= 0) {
         proj = static_cast<VulkanRenderer::ProjectionMode>(remembered->projection);
@@ -1736,6 +1737,9 @@ void App::finishLoadMedia(int slot, const std::string& playlistError) {
     } else if (sameFile) {
         proj = static_cast<VulkanRenderer::ProjectionMode>(sc.projection);
         stereo = rendererStereo(sc.stereo);
+        // (One picked for a vault file is only kept while it plays.)
+        sc.formatByHand = byHandBefore;
+        if (byHandBefore) sc.formatPending = false;
     }
     // Dimension-based detection can turn a file immersive only after opening:
     // move it to the main screen in that case.
@@ -4585,11 +4589,24 @@ void App::playPlaylistItem(int slot, const std::string& target) {
     // The Iris decoder does not survive hardware sessions opened and closed in quick succession (an 8K
     // one least of all: see the slideshow clips), so a step waits until the video playing now has been
     // open a moment. updateStalls() plays it then; further taps step on from it.
-    // The same while one is still opening (a tap on the filmstrip, which stays on show meanwhile).
-    // (Not one that waits for a cancelled open to let go: that one is simply replaced.)
-    if ((sc.opening && !sc.hasDeferredLoad) || (sc.open && std::chrono::steady_clock::now() - sc.openedAt < kPlaylistStepGap)) {
+    // (One decoded in software needs no such wait.)
+    if (sc.opening && !sc.hasDeferredLoad) {
+        // A tap on the filmstrip while a video opens: that one is dropped as long as it has only been read, and the
+        // new one opens instead. Once it has reached the hardware decoder it finishes first, then this one plays.
+        // (Also when the new one has to ask or moves to the main screen, and while the video that was playing is only
+        // opened again, for another audio track say: its place is kept once it is back. One that waits for a dropped
+        // open to let go is simply replaced.)
+        if (refuseUnfinishedDownload(target)) return;  // (says so; nothing is dropped for it)
+        const bool moves = looksImmersive(target) && (slot != 0 || otherScreensOpen(slot));
+        if (moves || sc.openSameFile || !sc.engine.withdrawOpen()) {
+            sc.stepPath = target;
+            return;
+        }
+        PIXELVR_LOG_INFO("Filmstrip: the video still opening on screen %d is dropped for the next one", slot + 1);
+    } else if (sc.open && std::chrono::steady_clock::now() - sc.openedAt < kPlaylistStepGap &&
+               sc.engine.codecName().find("(hw)") != std::string::npos) {
         sc.stepPath = target;
-        if (!sc.opening) renderer_.setScreenTitle(slot, "Loading...", 2.0f);
+        renderer_.setScreenTitle(slot, "Loading...", 2.0f);
         return;
     }
     sc.stepPath.clear();
@@ -5556,6 +5573,7 @@ void App::closeMedia(int slot) {
     renderer_.setScreenTitle(slot, std::string(), 0.0f);
     sc.letterbox = 0.0f;
     sc.letterboxPending = false;
+    sc.formatPending = false;
     renderer_.setLetterbox(slot, 0.0f);
     renderer_.setPixelAspect(slot, 1.0f);
     if (sc.webSuspended) {
@@ -11538,8 +11556,17 @@ int App::run() {
                     }
                 }
                 ThumbnailCache::MediaMeta tm;
-                if (sc.formatPending && sc.open && thumbnailCache_.getMeta(sc.path, tm)) {
-                    // The picture check finished after the file opened.
+                if (sc.formatPending && sc.open && isRemotePath(sc.path) &&
+                    std::chrono::steady_clock::now() - sc.formatAskedAt >= std::chrono::seconds(1)) {
+                    // (Again every second: the worker drops what nobody asks for any more.)
+                    sc.formatAskedAt = std::chrono::steady_clock::now();
+                    long long size = -1, mtime = -1;
+                    if (pictureListedStamp(sc.path, size, mtime)) thumbnailCache_.requestRemote(sc.path, size, mtime, true);
+                }
+                if (sc.formatPending && sc.open && thumbnailCache_.getMeta(sc.path, tm) &&
+                    (tm.stereoHint >= 0 || !isRemotePath(sc.path))) {
+                    // The picture check finished after the file opened. (A share's thumbnail that failed halfway leaves
+                    // no answer yet: it is made again later.)
                     sc.formatPending = false;
                     if (tm.stereoHint > 0 && sc.stereo == 0 && sc.projection == 0 && !sc.formatByHand) {
                         PIXELVR_LOG_INFO("Format from the picture: stereo %d for %s", tm.stereoHint,
@@ -11554,7 +11581,7 @@ int App::run() {
                             renderer_.setScreenPlacement(slot, pl);
                         }
                         if (slot == selectedScreen_) settings_.setStereoMode(sc.stereo);
-                        if (arrangementActive_ && inArrangement(slot)) applyArrangement(arrangement_);
+                        applyLetterbox(slot);  // (top-bottom 3D: no crop; also the arrangement)
                     }
                 }
             }
@@ -13319,11 +13346,12 @@ int App::run() {
                                         chooseFormat(1, 1);
                                     }
 #ifdef PIXELVR_HAVE_MEDIA
-                                    if (opt != "Close" && opt != "Cancel" && !formatStoredOnly_ && (cur().open || cur().opening) &&
-                                        !VaultManager::isPrivatePath(cur().path)) {
-                                        playbackMemory_.setFormat(cur().path, cur().projection, cur().stereo,
-                                                                  cur().fingerprint);
-                                        playbackMemory_.save();
+                                    if (opt != "Close" && opt != "Cancel" && !formatStoredOnly_ && (cur().open || cur().opening)) {
+                                        if (!VaultManager::isPrivatePath(cur().path)) {
+                                            playbackMemory_.setFormat(cur().path, cur().projection, cur().stereo,
+                                                                      cur().fingerprint);
+                                            playbackMemory_.save();
+                                        }
                                         cur().formatByHand = true;
                                         cur().formatPending = false;
                                     }

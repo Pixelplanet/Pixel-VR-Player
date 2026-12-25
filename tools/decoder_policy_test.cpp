@@ -19,11 +19,11 @@
 #ifdef PIXELVR_HAVE_MEDIA
 #include "media/media_engine.hpp"
 #include <chrono>
-#include <thread>
 #endif
 
 #include <cstdio>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace pixelvr;
@@ -162,13 +162,45 @@ int main(int argc, char** argv) {
         expectInt("the new open counts", g.waitMs(60100), kMinHardwareOpenGapMs - 100);
     }
     {
-        // Two openers at the same moment: only the first goes ahead at once.
+        // Two openers at the same moment: only the first goes ahead at once; one that gives up leaves no trace.
         HwOpenGate g;
-        expectInt("reserve: first goes at once", g.reserve(1000), 0);
-        expectInt("reserve: second waits the gap", g.reserve(1000), kMinHardwareOpenGapMs);
-        expectInt("reserve: third waits two gaps", g.reserve(1000), 2 * kMinHardwareOpenGapMs);
-        expectInt("reserve: after both", g.reserve(1000 + 3 * kMinHardwareOpenGapMs), 0);
-        expectInt("reserve counts as an open", g.waitMs(1000 + 3 * kMinHardwareOpenGapMs + 100), kMinHardwareOpenGapMs - 100);
+        expect("gate: the first goes at once", g.tryReserve(1000), true);
+        expect("gate: the second does not", g.tryReserve(1000), false);
+        expectInt("gate: nothing booked for it", g.waitMs(1000), kMinHardwareOpenGapMs);
+        // Another screen's short loop notes an open every second: a waiting open goes ahead once it is overdue, two
+        // of them still one after the other.
+        bool early = false;
+        for (int64_t t = 2000; t <= 9000; t += 1000) g.noteOpen(t), early = early || g.tryReserve(t + 900);
+        expect("gate: held up by a short loop", early, false);
+        expect("gate: until it is overdue", g.tryReserve(9900, true), true);
+        expect("gate: a second overdue one waits for the first", g.tryReserve(9950, true), false);
+        expect("gate: then it goes too", g.tryReserve(9900 + kMinHardwareOpenGapMs, true), true);
+    }
+    // ---- dropping an open for another file ---------------------------------------------------------
+    {
+        OpenClaim c;
+        expect("claim: an open nobody announced is not dropped", c.withdraw(), false);
+        expect("claim: it gets its decoder", c.claimDecoder(), true);
+        c.begin();
+        expect("claim: dropped while it reads", c.withdraw(), true);
+        expect("claim: then no decoder is opened", c.claimDecoder(), false);
+        expect("claim: dropped stays dropped", c.withdraw(), true);
+        c.begin();
+        expect("claim: the next open gets its decoder", c.claimDecoder(), true);
+        expect("claim: from there on it is not dropped", c.withdraw(), false);
+        expect("claim: a retry of its decoder goes on", c.claimDecoder(), true);
+        int both = 0, none = 0;
+        for (int i = 0; i < 2000; ++i) {
+            c.begin();
+            bool dropped = false;
+            std::thread t([&] { dropped = c.withdraw(); });
+            const bool decoder = c.claimDecoder();
+            t.join();
+            both += dropped && decoder ? 1 : 0;
+            none += !dropped && !decoder ? 1 : 0;
+        }
+        expectInt("claim: never both at once", both, 0);
+        expectInt("claim: always one of them", none, 0);
     }
     {
         HwOpenGate g;
