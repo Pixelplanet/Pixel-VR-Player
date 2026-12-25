@@ -81,6 +81,12 @@ shimdock | pool | 0 | 40  | 900  | 2 | 1 | 0 | $BIN/music_shimmer_test --dock {W
 shimhub  | pool | 0 | 30  | 900  | 2 | 1 | 0 | $BIN/music_shimmer_test --hub {W}
 slide    | pool | 0 | 95  | 1500 | 2 | 1 | 0 | $BIN/slide_change_test {W}
 shimlib  | pool | 0 | 70  | 900  | 2 | 1 | 0 | $BIN/music_shimmer_test --library {W}
+fileops  | pool | 1 | 2   | 120  | 1 | 39 | 0 | $BIN/fileops_test {W}
+vault    | pool | 1 | 3   | 300  | 1 | 16 | 0 | command -v ffmpeg >/dev/null || exit 77; ffmpeg -loglevel error -y -f lavfi -i testsrc=size=320x180:rate=24:duration=5 -f lavfi -i sine=duration=5 -c:v libx264 -c:a aac {W}/clip.mp4 && $BIN/vault_crypto_test {W}/clip.mp4 {W}
+subsrc   | pool | 1 | 2   | 300  | 1 | 8 | 0 | command -v ffmpeg >/dev/null || exit 77; tools/pool/subtitle_check.sh
+shimstats| pool | 0 | 18  | 900  | 2 | 27 | 0 | $BIN/music_shimmer_test --stats {W}
+shimhead | pool | 0 | 62  | 900  | 2 | 18 | 0 | $BIN/music_shimmer_test --headers {W}
+shimlook | pool | 0 | 48  | 900  | 2 | 73 | 0 | $BIN/music_shimmer_test --lookaround {W}
 EOF
 )
 

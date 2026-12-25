@@ -3,7 +3,7 @@
 # .srt (LF, CRLF, UTF-8 BOM, BOM+CRLF, non-ASCII text), .vtt, .ass. Needs the ffmpeg CLI. Exit 0 = all pass.
 set -u
 cd "$(dirname "$0")/../.."
-BIN=build-pool/bin/subtitle_sources_test
+BIN=${PIXELVR_TEST_BIN:-build-pool/bin}/subtitle_sources_test
 [ -x "$BIN" ] || { echo "build first: tools/pool/setup.sh && tools/pool/build.sh" >&2; exit 2; }
 command -v ffmpeg >/dev/null || { echo "needs ffmpeg: sudo apt-get install -y ffmpeg" >&2; exit 2; }
 T=$(mktemp -d)
