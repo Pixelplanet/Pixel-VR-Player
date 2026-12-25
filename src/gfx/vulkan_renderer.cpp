@@ -3142,6 +3142,7 @@ void VulkanRenderer::updateCardThumbnail(int slot, const std::string& path,
 
 void VulkanRenderer::updateMiniPlayerCover(const std::string& path, const uint8_t* rgba, int width,
                                            int height, uint64_t version) {
+    miniCoverHalfU_ = width > 0 ? std::min(0.5f, 0.5f * kAudioCardBoxH * static_cast<float>(height) / static_cast<float>(width)) : 0.5f;
     updateCardThumbnail(kMiniPlayerThumbSlot, path, rgba, width, height, version);
 }
 
@@ -6172,6 +6173,59 @@ std::string VulkanRenderer::musicPanelContentKey() const {
     return k;
 }
 
+// Frosted: the blurred screens behind the panel are part of its image, so a new video frame, a moved screen or a
+// moved head draws it again. Empty while no screen is behind it (it then sits still, as in the other styles).
+std::string VulkanRenderer::musicPanelBackdropKey(const math::Mat4& base, float bendR, const float headPos[3]) const {
+    std::string k;
+    if (panelStyle_ != 1 || projectionMode_ != ProjectionMode::Flat || !glassPushOk_) return k;
+    using namespace math;
+    const Vec3 headW{headPos[0], headPos[1], headPos[2]};
+    auto num = [&](float v, float step) {
+        k += std::to_string(std::lround(v / step));
+        k += ',';
+    };
+    for (int slot = 0; slot < kMaxVideoSlots; ++slot) {
+        if (slot > 0 && !screenPlacements_[slot].active) continue;
+        if (musicViews_[slot].active) continue;
+        const ScreenHitInfo& sh = screenHit_[slot];
+        const bool web = webSlots_[slot] && webTex_[slot].initialized;
+        if (!sh.valid || sh.halfW <= 0.0f || sh.halfH <= 0.0f || (!web && !videoSlots_[slot].hasVideo)) continue;
+        // Is any of it behind the panel, seen from the head? Points over the panel, on the screen's flat plane; a
+        // wide margin stands for a curved screen and the blur that reaches past the outline.
+        const Mat4 frame = multiply(translation(Vec3{sh.center[0], sh.center[1], sh.center[2]}),
+                                    orientFromYawPitchRoll(sh.yaw, sh.pitch, sh.roll));
+        const Mat4 toScreen = multiply(rigidInverse(frame), base);
+        const Vec3 e = transformPoint(rigidInverse(frame), headW);
+        bool behind = sh.bendR > 0.0f;  // (a curved screen reaches round the viewer: no plane to test against)
+        for (int iy = 0; iy <= 4 && !behind; ++iy) {
+            for (int ix = 0; ix <= 4 && !behind; ++ix) {
+                const float x = musicPanelCx_ + musicPanelLayout_.hw * (0.5f * static_cast<float>(ix) - 1.0f);
+                const float y = musicPanelCy_ + musicPanelLayout_.hh * (0.5f * static_cast<float>(iy) - 1.0f);
+                const Vec3 p = bendR > 0.0f ? Vec3{bendR * std::sin(x / bendR), y, bendR * (1.0f - std::cos(x / bendR))}
+                                            : Vec3{x, y, 0.0f};
+                const Vec3 s = transformPoint(toScreen, p);
+                const float dz = s.z - e.z;
+                if (std::fabs(dz) < 1e-5f) continue;
+                const float t = -e.z / dz;
+                if (t <= 0.0f) continue;
+                behind = std::fabs(e.x + t * (s.x - e.x)) <= sh.halfW + 0.5f && std::fabs(e.y + t * (s.y - e.y)) <= sh.halfH + 0.5f;
+            }
+        }
+        if (!behind) continue;
+        k += "|" + std::to_string(slot) + ":" + std::to_string(frameSerial_[slot]) + ",";
+        for (float v : {sh.center[0], sh.center[1], sh.center[2], sh.halfW, sh.halfH}) num(v, 0.004f);
+        for (float v : {sh.yaw, sh.pitch, sh.roll, sh.bendR}) num(v, 0.002f);
+    }
+    if (k.empty()) return k;
+    for (int i = 0; i < 3; ++i) num(headPos[i], 0.004f);
+    for (float v : base.m) num(v, 0.002f);
+    num(musicPanelCx_, 0.002f);
+    num(musicPanelCy_, 0.002f);
+    num(bendR, 0.01f);
+    for (int slot : screenDrawOrder_) k += std::to_string(slot);
+    return k;
+}
+
 // The panel's own layer: drawn when its content changed, else the last image is shown again (no GPU
 // work while it sits still). The drawer animation only moves the layer's sub-rect and pose.
 void VulkanRenderer::renderMusicPanelLayer(XrContext& xr, const XrView* views, uint32_t viewCount) {
@@ -6208,6 +6262,7 @@ void VulkanRenderer::renderMusicPanelLayer(XrContext& xr, const XrView* views, u
     pass.headPos[2] = 0.5f * (v0.pose.position.z + v1.pose.position.z);
 
     std::string key = musicPanelContentKey();
+    key += musicPanelBackdropKey(placement.base, panelBendRadius(placement.dist), pass.headPos);
     key += std::to_string(pass.pw) + "x" + std::to_string(pass.ph);
     if (!musicPanelImageValid_ || key != musicPanelKey_) {
         uint32_t imageIndex = 0;
@@ -7261,7 +7316,8 @@ void VulkanRenderer::renderLayersAfter(XrContext& xr, const XrView* views, uint3
     }
     bool beamPending = false;
     uint32_t beamImage = 0;
-    if (!beams.empty() && !beamDrawn_ && xr.acquireLayerImage(beamSwapchain_, beamImage) &&
+    const bool beamStale = !beamDrawn_ || !std::equal(beamRgb_, beamRgb_ + 3, themeAccentRgb_);  // (a new accent colour)
+    if (!beams.empty() && beamStale && xr.acquireLayerImage(beamSwapchain_, beamImage) &&
         beamImage < beamTargets_.framebuffers.size()) {
         beamPending = true;
     }
@@ -7522,7 +7578,10 @@ void VulkanRenderer::renderLayersAfter(XrContext& xr, const XrView* views, uint3
         if (!submitted) barLayers_[b.slot].drawnKey = -1;  // (not drawn: draw it again next frame)
     }
     if (beamPending) xr.releaseLayerImage(beamSwapchain_);
-    if (beamPending && submitted) beamDrawn_ = true;  // (else drawn again next frame)
+    if (beamPending && submitted) {  // (else drawn again next frame)
+        beamDrawn_ = true;
+        std::copy(themeAccentRgb_, themeAccentRgb_ + 3, beamRgb_);
+    }
     if (modelPending) {
         for (uint32_t e = 0; e < 2; ++e) {
             if (modelEye[e].pending) xr.releaseLayerImage(modelSwapchains_[e]);
@@ -8967,11 +9026,14 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
     // to its outline and opaque inside it, so a nearer screen covers a farther
     // one); returns whether anything was drawn. Between screens the panel
     // stays translucent and SteamVR blends it over the room.
-    auto drawGlassBackdrop = [&](float cx, float cy, float hw, float hh, float radius) -> bool {
+    // (vp: the pass's own; (ox, oy): where its origin is on the main panel's surface - the music side panel's
+    // layer draws around its own centre.)
+    auto drawGlassBackdrop = [&](const Mat4& vp, float cx, float cy, float hw, float hh, float radius, float ox = 0.0f,
+                                 float oy = 0.0f) -> bool {
         if (!layerPass || projectionMode_ != ProjectionMode::Flat || !glassPushOk_) return false;
         // Panel element rect in clip space (follows the open / close animation).
-        const Vec3 c0 = transformPoint(vpPanel, Vec3{cx - hw, cy - hh, 0.0f});
-        const Vec3 c1 = transformPoint(vpPanel, Vec3{cx + hw, cy + hh, 0.0f});
+        const Vec3 c0 = transformPoint(vp, Vec3{cx - hw, cy - hh, 0.0f});
+        const Vec3 c1 = transformPoint(vp, Vec3{cx + hw, cy + hh, 0.0f});
         // Layer pixel -> panel metres where SteamVR shows it (at rest).
         const float mppX = 2.0f * layer->hw / static_cast<float>(std::max(layer->pw, 1));
         const float mppY = 2.0f * layer->hh / static_cast<float>(std::max(layer->ph, 1));
@@ -9036,8 +9098,8 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
             push.ndc[1] = 0.5f * (c1.y - c0.y);
             push.ndc[2] = 0.5f * (c1.x + c0.x);
             push.ndc[3] = 0.5f * (c1.y + c0.y);
-            push.win[0] = layer->cx - layer->hw - static_cast<float>(layer->px) * mppX;
-            push.win[1] = layer->cy + layer->hh + static_cast<float>(layer->py) * mppY;
+            push.win[0] = ox + layer->cx - layer->hw - static_cast<float>(layer->px) * mppX;
+            push.win[1] = oy + layer->cy + layer->hh + static_cast<float>(layer->py) * mppY;
             push.win[2] = mppX;
             push.win[3] = -mppY;
             float texW;
@@ -9069,8 +9131,10 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                 const float dPanel = std::max(placement.dist, 0.3f);
                 push.scr[3] = std::clamp(0.034f * std::max(dScreen - dPanel, 0.0f) / dPanel, 0.004f, 0.40f);
             }
-            // Blur to roughly 48 texels across the frame; left view of 3D content.
-            const float lod = std::clamp(std::log2(std::max(texW, 48.0f) / 48.0f), 0.0f, 9.0f);
+            // Blur to roughly this many texels across the frame; left view of 3D content. (48 until 2026-12-25:
+            // the owner wanted to see a little more through it.)
+            constexpr float kFrostTexels = 80.0f;
+            const float lod = std::clamp(std::log2(std::max(texW, kFrostTexels) / kFrostTexels), 0.0f, 9.0f);
             const StereoMode st = web ? StereoMode::Mono
                                       : ((slot == 0) ? stereoMode_ : screenPlacements_[slot].stereo);
             push.misc[0] = lod + 10.0f * static_cast<float>(static_cast<int>(st));
@@ -9099,7 +9163,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
         }
         // Frosted: the screens behind, blurred. Glass: nothing; SteamVR blends
         // the translucent slab over the screen layers and the room.
-        if (panelStyle_ == 1 && drawGlassBackdrop(cx, cy, hw, hh, radius)) {
+        if (panelStyle_ == 1 && drawGlassBackdrop(vpPanel, cx, cy, hw, hh, radius)) {
             bindPipe(uiPipeline_);
         }
         const float rim[4] = {rimCol[0], rimCol[1], rimCol[2], glassPhase};
@@ -9525,6 +9589,37 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
         const float lean = hov ? (open ? -dl::kPanelIconChevronLean : dl::kPanelIconChevronLean) : 0.0f;
         drawUiElement(vpPanel, dx + dl::kPanelIconChevronX + lean, sCy, dl::panelIconChevronHw(e),
                       dl::kPanelIconChevronH, UiShape::Chevron, (hov || open) ? themeTextCol : textSecondaryCol);
+    };
+    // The cover on a Now Playing strip (the dock's, the hub's). The picture is the track's thumbnail card with the
+    // cover in its middle (composeAudioCard): only the square of the cover is shown, not the card around it.
+    auto drawStripCover = [&](float cx, float cy, float half) {
+        const CardThumbnail& art = cardThumbs_[kMiniPlayerThumbSlot];
+        if (!art.ready || art.path != miniPlayer_.cover || art.set == VK_NULL_HANDLE || thumbPipeline_ == VK_NULL_HANDLE) {
+            return;
+        }
+        bindPipe(thumbPipeline_);
+        vkCmdBindDescriptorSets(commandBuffer_, VK_PIPELINE_BIND_POINT_GRAPHICS, textPipelineLayout_, 0, 1, &art.set, 0,
+                                nullptr);
+        TextPush push{};
+        std::memcpy(push.mvp, vpPanel.m, sizeof(push.mvp));
+        const float white[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+        std::memcpy(push.color, white, sizeof(push.color));
+        push.rect[0] = cx - half;
+        push.rect[1] = cy - half;
+        push.rect[2] = 2.0f * half;
+        push.rect[3] = 2.0f * half;
+        push.uv[0] = 0.5f - miniCoverHalfU_;
+        push.uv[1] = 0.5f - 0.5f * kAudioCardBoxH;
+        push.uv[2] = 0.5f + miniCoverHalfU_;
+        push.uv[3] = 0.5f + 0.5f * kAudioCardBoxH;
+        push.bend[0] = bendR;
+        push.bend[1] = static_cast<float>(kThumbBendSegments);
+        push.bend[2] = 2.0f;  // rounded, no scrims (thumb.frag)
+        push.bend[3] = tok::kRadiusS;
+        vkCmdPushConstants(commandBuffer_, textPipelineLayout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
+                           sizeof(TextPush), &push);
+        vkCmdDraw(commandBuffer_, bendR > 0.0f ? 6 * kThumbBendSegments : 6, 1, 0, 0);
+        bindPipe(uiPipeline_);
     };
     // A Now Playing strip's seek bar (the dock's, the hub's) from tl to tr: a timeline, a click seeks there, a
     // drag lands on release. Under the laser or while dragged it thickens, shows a knob at the play position and
@@ -10427,7 +10522,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                                                : "NEXT UP" + dot + std::to_string(std::max(0, mv.count - mv.current - 1));
                 float lw = 0.0f;
                 withHeadingFont([&] { lw = measureString(capSc, label); });
-                const float x0 = L.left + 0.5f * (L.gripR - L.gripL) + lw + 0.5f * L.captionH;
+                const float x0 = L.coverCx - L.coverHalf + lw + 0.5f * L.captionH;
                 if (x0 < L.right) {
                     drawUiElement(vp, 0.5f * (x0 + L.right), p.cy, 0.5f * (L.right - x0), 0.5f * hair,
                                   UiShape::RoundedBox, kGlassDivider, 1.0f);
@@ -10457,18 +10552,19 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
             } else if (h) {
                 drawBox(vp, rowCx, p.cy, rowHw, p.hh, kGlassVeil, radius, hair, kGlassRimFaint);
             }
-            // Grip: dim at rest, bright on the hovered row (brighter on the grip itself).
+            // The left column: the row's place in the queue (the text pass); on the row under the laser the drag
+            // handle instead, as tall as the row (lit on the handle itself).
             {
                 int gr = -1;
                 const bool onGrip = hovHere && decodeMusicQueueGripHit(hov, gr) && gr == p.index && !dragging;
-                const float gs = 0.20f * (L.gripR - L.gripL);
                 const float gx = 0.5f * (L.gripL + L.gripR);
-                if (onGrip) {
-                    drawBox(vp, gx, p.cy, 0.42f * (L.gripR - L.gripL), std::min(p.hh, 0.42f * (L.gripR - L.gripL)) ,
-                            glassCardHoverT.data(), 0.3f * (L.gripR - L.gripL), hair, accentRim);
+                if (h) {
+                    const float ghw = L.gripBoxHw();
+                    drawBox(vp, gx, p.cy, ghw, L.gripBoxHh(p.hh), onGrip ? glassCardHoverT.data() : glassControlT.data(),
+                            0.25f * L.editHalf, hair, onGrip ? accentRim : kGlassRimFaint);
+                    const float gs = L.gripDotsHw();
+                    drawUiElement(vp, gx, p.cy, gs, gs * 1.5f, UiShape::Grip, onGrip ? accentTextCol : themeTextCol);
                 }
-                drawUiElement(vp, gx, p.cy, gs, gs * 1.5f, UiShape::Grip,
-                              onGrip ? accentTextCol : h ? themeTextCol : textDisabledCol);
             }
             const float cx = now ? L.nowCoverCx : L.coverCx;
             const float ch = now ? L.nowCoverHalf : L.coverHalf;
@@ -10631,7 +10727,8 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
             push.uv[3] = 1.0f;
             push.bend[0] = bend;
             push.bend[1] = static_cast<float>(kThumbBendSegments);
-            push.bend[2] = 1.0f;  // as it is (its corners are rounded in the picture)
+            push.bend[2] = 2.0f;  // its corners are rounded in the picture (0.10 of its size): the same here, with
+            push.bend[3] = 0.20f * half;  // smooth edges (a cover with a light border had a dashed line)
             vkCmdPushConstants(commandBuffer_, textPipelineLayout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                                0, sizeof(TextPush), &push);
             vkCmdDraw(commandBuffer_, bend > 0.0f ? 6 * kThumbBendSegments : 6, 1, 0, 0);
@@ -10695,7 +10792,8 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                 const std::string action = mv.playedFolded ? "Show" : "Hide";
                 const float aw = measureString(capSc, action);
                 withHeadingFont([&] {
-                    drawFit(L.textL, p.cy, std::max(0.0f, L.timeR - aw - 0.03f - L.textL), capSc, dim, label);
+                    const float x = L.coverCx - L.coverHalf;  // (by its chevron, over the covers)
+                    drawFit(x, p.cy, std::max(0.0f, L.timeR - aw - 0.03f - x), capSc, dim, label);
                 });
                 drawFit(L.timeR - aw, p.cy, aw + 0.001f, capSc, dim, action);
                 continue;
@@ -10704,7 +10802,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                 const std::string label = mv.shuffle ? "NEXT UP" + dot + "SHUFFLED"
                                                      : "NEXT UP" + dot + std::to_string(std::max(0, mv.count - mv.current - 1));
                 withHeadingFont([&] {
-                    drawFit(L.left + 0.5f * (L.gripR - L.gripL), p.cy, L.right - L.left, capSc, dim, label);
+                    drawFit(L.coverCx - L.coverHalf, p.cy, L.right - L.left, capSc, dim, label);
                 });
                 continue;
             }
@@ -10729,6 +10827,13 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
             const bool played = p.kind == MusicQueueItemKind::PlayedRow;
             const bool editShown = rowHovered(p.index);
             const float textL = now ? L.nowTextL : L.textL;
+            if (!editShown) {  // (under the laser: the drag handle)
+                const std::string place = std::to_string(p.index + 1);
+                const float room = L.gripR - L.gripL - 0.2f * L.captionH;
+                const float w = measureString(capSc, place);
+                drawFitCentered(0.5f * (L.gripL + L.gripR), p.cy, room + 0.002f, w > room ? capSc * room / w : capSc,
+                                now ? accentTextCol : dim, place);
+            }
             // The time at the right (hidden while the edit buttons show), the NEXT badge before it.
             const std::string& time = now ? mv.nowTimes : r->duration;
             const float timeW = (!editShown && !time.empty()) ? measureString(capSc, time) : 0.0f;
@@ -10800,7 +10905,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
             const float shadow[4] = {0.0f, 0.0f, 0.0f, 0.45f};
             drawGlow(vp, rowCx, cy - 0.25f * hh, rowHw, hh, 0.35f * hh, shadow, std::min(1.0f, relM(radius, rowHw, hh)));
             drawBox(vp, rowCx, cy, rowHw, hh, glassCardHoverT.data(), radius, 1.5f * hair, accentRim);
-            const float gs = 0.20f * (L.gripR - L.gripL);
+            const float gs = L.gripDotsHw();
             drawUiElement(vp, 0.5f * (L.gripL + L.gripR), cy, gs, gs * 1.5f, UiShape::Grip, accentTextCol);
             const bool coverReady = !r.coverKey.empty() && musicRowCoverReady(r.coverKey);
             if (!coverReady) coverTile(L.coverCx, cy, L.coverHalf, 1.0f);
@@ -11425,6 +11530,10 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
             if (const float back = passthrough::menuBacking(panelStyle_, glassPanelT[3], clearColor_[3]); back > 0.0f) {
                 const float sheet[4] = {0.0f, 0.0f, 0.0f, back};  // (as drawGlass)
                 drawUiElement(vpL, 0.0f, 0.0f, pl.hw, pl.hh, UiShape::RoundedBox, sheet, rad);
+            }
+            if (inLayer && panelStyle_ == 1 &&
+                drawGlassBackdrop(vpL, 0.0f, 0.0f, pl.hw, pl.hh, rad, musicPanelCx_, musicPanelCy_)) {
+                bindPipe(uiPipeline_);
             }
             drawUiElement(vpL, 0.0f, 0.0f, pl.hw, pl.hh, UiShape::GlassPanel, glassPanelT.data(), rad,
                           relM(tok::kBorderStrong, pl.hw, pl.hh), rim);
@@ -12370,29 +12479,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
             drawBox(vpPanel, dl::kMusicStripCoverX, sCy, ch, ch, coverBg, tok::kRadiusS, tok::kBorderRest,
                     kGlassRimFaint);
             drawUiElement(vpPanel, dl::kMusicStripCoverX, sCy, 0.018f, 0.018f, UiShape::Play, accentTextCol);
-            const CardThumbnail& stripArt = cardThumbs_[kMiniPlayerThumbSlot];
-            if (stripArt.ready && stripArt.path == miniPlayer_.cover && stripArt.set != VK_NULL_HANDLE &&
-                thumbPipeline_ != VK_NULL_HANDLE) {
-                bindPipe(thumbPipeline_);
-                vkCmdBindDescriptorSets(commandBuffer_, VK_PIPELINE_BIND_POINT_GRAPHICS, textPipelineLayout_, 0, 1,
-                                        &stripArt.set, 0, nullptr);
-                TextPush push{};
-                std::memcpy(push.mvp, vpPanel.m, sizeof(push.mvp));
-                const float white[4] = {1, 1, 1, 1};
-                std::memcpy(push.color, white, sizeof(push.color));
-                push.rect[0] = dl::kMusicStripCoverX - ch;
-                push.rect[1] = sCy - ch;
-                push.rect[2] = 2.0f * ch;
-                push.rect[3] = 2.0f * ch;
-                push.uv[2] = 0.40f;  // (the thumbnail's cover part, as the hub's mini-player)
-                push.uv[3] = 1.0f;
-                push.bend[0] = bendR;
-                push.bend[1] = static_cast<float>(kThumbBendSegments);
-                vkCmdPushConstants(commandBuffer_, textPipelineLayout_,
-                                   VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(TextPush), &push);
-                vkCmdDraw(commandBuffer_, bendR > 0.0f ? 6 * kThumbBendSegments : 6, 1, 0, 0);
-                bindPipe(uiPipeline_);
-            }
+            drawStripCover(dl::kMusicStripCoverX, sCy, ch);
             drawMusicSeekBar(dl::kMusicStripTrackL, dl::musicStripTrackR(miniPlayer_.showTransport), sCy);
             // |< || >| while a screen is open (the dock above is that screen's).
             if (miniPlayer_.showTransport) {
@@ -13541,7 +13628,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                 drawControl(vpPanel, {-0.695f, sy, 0.172f, sH}, st, tok::kRadiusM, kGlassVeil);
             }
             if (activeMainTab == 0) {
-                const UiShape qIcons[8] = {UiShape::Home, UiShape::CurvedDisplay, UiShape::Speaker,
+                const UiShape qIcons[8] = {UiShape::Home, UiShape::FrameFwd, UiShape::Speaker,
                                            UiShape::List, UiShape::Globe, UiShape::Download, UiShape::Star,
                                            UiShape::Lock};
                 drawUiElement(vpPanel, -0.825f, sy, tok::kIconM, tok::kIconM,
@@ -15703,26 +15790,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
             const float ch = hb::kCoverHalf;
             drawBox(vpPanel, hb::kCoverX, cy, ch, ch, coverBg, tok::kRadiusS, tok::kBorderRest, kGlassRimFaint);
             drawUiElement(vpPanel, hb::kCoverX, cy, 0.017f, 0.017f, UiShape::Note, accentTextCol);
-            const CardThumbnail& miniArt = cardThumbs_[kMiniPlayerThumbSlot];
-            if (miniArt.ready && miniArt.path == miniPlayer_.cover && miniArt.set != VK_NULL_HANDLE &&
-                thumbPipeline_ != VK_NULL_HANDLE) {
-                bindPipe(thumbPipeline_);
-                vkCmdBindDescriptorSets(commandBuffer_, VK_PIPELINE_BIND_POINT_GRAPHICS, textPipelineLayout_,
-                                        0, 1, &miniArt.set, 0, nullptr);
-                TextPush push{};
-                std::memcpy(push.mvp, vpPanel.m, sizeof(push.mvp));
-                const float white[4] = {1, 1, 1, 1};
-                std::memcpy(push.color, white, sizeof(push.color));
-                push.rect[0] = hb::kCoverX - ch; push.rect[1] = cy - ch;
-                push.rect[2] = 2.0f * ch; push.rect[3] = 2.0f * ch;
-                push.uv[2] = 0.40f; push.uv[3] = 1.0f;
-                push.bend[0] = bendR; push.bend[1] = static_cast<float>(kThumbBendSegments);
-                vkCmdPushConstants(commandBuffer_, textPipelineLayout_,
-                                   VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-                                   0, sizeof(TextPush), &push);
-                vkCmdDraw(commandBuffer_, bendR > 0.0f ? 6 * kThumbBendSegments : 6, 1, 0, 0);
-                bindPipe(uiPipeline_);
-            }
+            drawStripCover(hb::kCoverX, cy, ch);
             drawMusicSeekBar(hb::kTrackL, hb::kTrackR, cy);
             const float textW = hb::kTextR - hb::kTextL;
             const float titleSc = hb::titleSize(tScale) / lineH;

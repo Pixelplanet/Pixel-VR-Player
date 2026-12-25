@@ -97,6 +97,11 @@ int findVideoStream(AVFormatContext* fmt);
 // Decodes the file's embedded cover art to RGBA; false if there is none.
 bool decodeCoverArt(AVFormatContext* fmt, std::vector<uint8_t>& rgba, int& width, int& height);
 
+// The box the cover fits into on a (thumbnail) card, in its middle: shares of the card's width and height. A
+// square cover fills the height: the Now Playing strips cut that square out of the card.
+constexpr float kAudioCardBoxW = 0.86f;
+constexpr float kAudioCardBoxH = 0.80f;
+
 // Renders the card: the cover over a blurred, darkened copy of itself, or a
 // music-note placeholder when `cover` is empty. RGBA, w x h. `musicLayout`
 // (a music screen's backdrop, R5): only the blurred, darkened cover (or a plain

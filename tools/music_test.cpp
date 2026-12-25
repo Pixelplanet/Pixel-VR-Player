@@ -2670,6 +2670,23 @@ struct MusicAppTest {
         app.musicPanelTab_ = 2;
         pump(update, opened);
         app.stopBackgroundMusic();
+        // From the main menu: it stays open with the panel beside it; a menu over it goes (2026-12-25).
+        for (const bool folder : {false, true}) {
+            const std::string how = folder ? " (Play Folder)" : " (one song)";
+            panel = &app.screens_[App::kBackgroundMusicSlot];
+            panel->engine.setAudioSinkForTest(silent);
+            app.browser_.setOpen(true);
+            app.actionMenu_.visible = true;
+            if (folder) app.startFolderMusic({first, last}, first);
+            else app.playFromBrowser(first);
+            check(app.backgroundRestoreSlot_ >= 0 && app.browser_.isOpen() && app.hubIsOpen() && app.musicPanelOpen_ &&
+                      !app.actionMenu_.visible && panel->queue.size() == (folder ? 2 : 1),
+                  "music started from the main menu leaves it open, the side panel comes out beside it" + how);
+            pump(update, opened);
+            app.stopBackgroundMusic();
+            check(app.browser_.isOpen(), "and it is still open when that music ends" + how);
+            app.browser_.setOpen(false);
+        }
         // A playlist file: read on a worker, then the panel plays it.
         panel = &app.screens_[App::kBackgroundMusicSlot];
         panel->engine.setAudioSinkForTest(silent);
@@ -2685,6 +2702,16 @@ struct MusicAppTest {
                   !app.slotActive(0),
               "a playlist file opens in the side panel (its queue, linked for saving), no screen");
         check(app.musicPanelTab_ == kMusicOpenTab, "a playlist starts on the Queue (Lyrics was open before)");
+        pump(update, opened);
+        app.stopBackgroundMusic();
+        panel = &app.screens_[App::kBackgroundMusicSlot];
+        panel->engine.setAudioSinkForTest(silent);
+        app.browser_.setOpen(true);
+        app.playFromBrowser(m3u);
+        const bool fromMenu = pump([&] { app.pollPanelPlaylistOpen(); },
+                                   [&] { return !app.panelPlaylistOpen_ && app.backgroundRestoreSlot_ >= 0; });
+        check(fromMenu && app.browser_.isOpen() && app.musicPanelOpen_, "a playlist from the main menu leaves it open too");
+        app.browser_.setOpen(false);
         pump(update, opened);
         app.stopBackgroundMusic();
         app.settings_.setMusicPanelPin(false);
@@ -4762,6 +4789,10 @@ static void testMusicQueueList() {
         check(L.rowH - L.itemGap >= minT && L.playedH - L.itemGap >= minT && 2.0f * L.editHalf >= minT &&
                   L.gripR - L.gripL >= minT && 2.0f * L.footerHh >= minT && L.saveNewR - L.saveNewL >= minT,
               "queue targets keep 1.6 degrees (rows, bar, grip, edit buttons, Save)" + tag);
+        check(L.gripBoxHw() <= 0.5f * (L.gripR - L.gripL) && L.gripBoxHw() >= 0.42f * (L.gripR - L.gripL) &&
+                  L.gripBoxHh(0.5f * (L.rowH - L.itemGap)) >= 0.4f * (L.rowH - L.itemGap) && L.gripDotsHw() < L.gripBoxHw() &&
+                  1.5f * L.gripDotsHw() < L.gripBoxHh(0.5f * (L.rowH - L.itemGap)),
+              "the drag handle fills its column and the row, its dots inside it" + tag);
         check(L.compact ? L.titleH <= L.rowH - L.itemGap : L.titleH + L.artistH <= L.rowH - L.itemGap + eps,
               "row text fits its row" + tag);
         check(L.gripR <= L.coverCx - L.coverHalf + eps && L.coverCx + L.coverHalf <= L.textL + eps &&

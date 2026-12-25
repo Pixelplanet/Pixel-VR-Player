@@ -1826,6 +1826,7 @@ private:
     ViewSwapchain beamSwapchain_;
     ViewTargets beamTargets_;
     bool beamDrawn_ = false;
+    float beamRgb_[3] = {0.0f, 0.0f, 0.0f};  // the accent colour it was drawn in
     // The controller models (and button labels) as two world-space quad
     // layers, one per eye (eye visibility left / right), submitted after the
     // screen and UI layers (under the beam and cursor): in the eye buffers
@@ -2016,6 +2017,8 @@ private:
     float musicPanelVisL_ = 0.0f;  // left edge of the revealed part, panel-local
     void updateMusicPanelState();
     std::string musicPanelContentKey() const;
+    std::string musicPanelBackdropKey(const math::Mat4& base, float bendR, const float headPos[3]) const;
+    float miniCoverHalfU_ = 0.5f;  // the strips' cover: half its share of the thumbnail card's width
     void appendMusicBodyKey(std::string& k, const MusicView& mv) const;
     std::string musicScreenContentKey(int slot) const;
     // The maximized player of a music screen into its own layer image (redrawn only when it changed); false:

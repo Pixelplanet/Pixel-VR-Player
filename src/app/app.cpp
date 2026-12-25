@@ -4329,6 +4329,13 @@ bool App::openMusicRouted(const std::string& path) {
     }
     const MusicOpenRoute route = musicOpenRoute(isAudioFile(name), isPlaylistFile(name),
                                                 VaultManager::isPrivatePath(path), isHttpUrl(path), musicSlot);
+    // Opened from the main menu, it stays (owner 2026-12-25): the panel comes out beside it. Only a menu or dialog
+    // over it goes.
+    const bool keepHub = hubIsOpen();
+    if (keepHub && settings_.musicOn() &&
+        (route.kind == MusicOpenRoute::Kind::Panel || route.kind == MusicOpenRoute::Kind::PanelPlaylist)) {
+        actionMenu_.visible = false;
+    }
     switch (route.kind) {
         case MusicOpenRoute::Kind::Normal: return false;
         case MusicOpenRoute::Kind::Panel:
@@ -4357,14 +4364,14 @@ bool App::openMusicRouted(const std::string& path) {
             const bool playFolder = path == pendingPlayFolderPath_;
             const std::vector<std::string> list = playFolder ? pendingPlayFolderList_ : std::vector<std::string>{};
             if (playFolder) clearPendingPlayFolder();
-            lastLoadFailed_ = !openMusicInPanel(path, list, playFolder);
+            lastLoadFailed_ = !openMusicInPanel(path, list, playFolder, keepHub);
             if (lastLoadFailed_) showNotice("Can't play " + std::filesystem::path(name).filename().string(), true);
             return true;
         }
         case MusicOpenRoute::Kind::PanelPlaylist: {
             lastLoadFailed_ = false;
             showNotice("Opening the playlist...", false, false, 4.0);
-            readPlaylistForPanel(path, {}, false);
+            readPlaylistForPanel(path, {}, keepHub);
             return true;
         }
     }
@@ -5340,7 +5347,9 @@ void App::updateMusicView(int slot) {
     v.paused = audioHere ? sc.engine.paused() : (sc.musicNetworkPaused ? true : sc.musicHeldPaused);
     v.canMinimize = slot != kBackgroundMusicSlot && canMinimizeMusic(slot);  // the screen's "Minimize" button
     const double total = q.totalDuration();
-    v.queueInfo = std::to_string(count) + (count == 1 ? " track" : " tracks");
+    v.queueInfo = count > 1 && current >= 0 && current < count
+                      ? "Track " + std::to_string(current + 1) + " of " + std::to_string(count)
+                      : std::to_string(count) + (count == 1 ? " track" : " tracks");
     if (total > 0.0) v.queueInfo += "  \xB7  " + formatClock(total);
     // R2: the queue list scrolls by items (the Played bar / rows, Now Playing, "Next up", rows); the rows
     // sent are a window around the items in view (the renderer places them with the same layout).
@@ -11879,9 +11888,13 @@ int App::run() {
                 if (browser_.poll(donePath) == Browser::Result::Play &&
                     !donePath.empty()) {
 #ifdef PIXELVR_HAVE_MEDIA
-                    if (!openMusicRouted(donePath)) loadMedia(donePath);  // (music: the side panel)
-#endif
+                    if (!openMusicRouted(donePath)) {  // (music: the side panel, beside the main menu)
+                        loadMedia(donePath);
+                        browser_.setOpen(false);
+                    }
+#else
                     browser_.setOpen(false);
+#endif
                 }
             }
             {
@@ -12141,6 +12154,12 @@ int App::run() {
                     };
                     auto classifyMediaBadge = [&](const std::string& pathOrName, int w, int h) -> std::string {
                         const std::string lower = to_lower(pathOrName);
+                        if (isAudioFile(pathOrName)) {  // music: its format ("2D" says nothing about it)
+                            std::string ext = std::filesystem::path(lower).extension().string();
+                            if (!ext.empty()) ext.erase(0, 1);
+                            for (char& c : ext) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+                            return ext.empty() ? "MUSIC" : ext;
+                        }
                         const PlaybackMemory::Entry* byHand =
                             VaultManager::isPrivatePath(pathOrName) ? nullptr : playbackMemory_.find(pathOrName);
                         const bool manual = byHand != nullptr && byHand->projection >= 0 && byHand->stereo >= 0;

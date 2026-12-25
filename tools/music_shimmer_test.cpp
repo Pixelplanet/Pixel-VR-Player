@@ -64,6 +64,7 @@
 #include "gfx/dock_layout.hpp"
 #include "gfx/hub_strip.hpp"
 #include "gfx/vulkan_renderer.hpp"
+#include "media/cover_art.hpp"
 
 // (The renderer's friend for tests: the button under the laser, set by hand.)
 namespace pixelvr {
@@ -90,6 +91,13 @@ struct MusicAppTest {
     static void setDrawer(VulkanRenderer& r, float t) { r.musicPanelAnim_ = t; }
     static XrSwapchain panelChain(const VulkanRenderer& r) { return r.musicPanelSwapchain_.handle; }
     static XrSwapchain uiChain(const VulkanRenderer& r) { return r.uiSwapchain_.handle; }
+    static XrSwapchain beamChain(const VulkanRenderer& r) { return r.beamSwapchain_.handle; }
+    static void accent(VulkanRenderer& r, float* get, const float* set) {
+        for (int i = 0; i < 3; ++i) {
+            if (get) get[i] = r.themeAccentRgb_[i];
+            if (set) r.themeAccentRgb_[i] = set[i];
+        }
+    }
     static bool atPanelPoint(const VulkanRenderer& r, float& x, float& y) { return r.pointerOnPanel(x, y); }
     static bool panelDark(const VulkanRenderer& r) { return r.musicPanelBehind_; }
 };
@@ -527,6 +535,13 @@ std::vector<uint8_t> coverPicture(int size, int seed) {
     return px;
 }
 
+// The strips' cover as the app hands it over: the track's thumbnail card, the cover in its middle.
+void updateStripCover(VulkanRenderer& r) {
+    std::vector<uint8_t> card;
+    composeAudioCard(coverPicture(256, 1), 256, 256, 384, 216, card);
+    r.updateMiniPlayerCover("small", card.data(), 384, 216, 1);
+}
+
 VulkanRenderer::MusicView musicView(int tab) {
     VulkanRenderer::MusicView v;
     v.active = true;
@@ -534,7 +549,7 @@ VulkanRenderer::MusicView musicView(int tab) {
     v.artist = "Example Artist";
     v.album = "Synthetic Album";
     v.formatLine = "FLAC \xC2\xB7 24-bit / 96 kHz \xC2\xB7 Stereo";
-    v.queueInfo = "24 tracks  \xC2\xB7  1 h 32 min";
+    v.queueInfo = "Track 5 of 24  \xC2\xB7  1:32:16";
     v.count = 24;
     v.current = 4;
     v.nextIndex = 5;
@@ -2114,7 +2129,7 @@ void hubPanel(Rig& rig, const std::string& dir, bool inScene) {
         r.setMusicView(VR::kMusicPanelViewSlot, on ? musicView(1) : VR::MusicView{});
         r.setMusicPanel(p);
         if (!on) return;
-        r.updateMiniPlayerCover("small", coverPicture(256, 1).data(), 256, 256, 1);
+        updateStripCover(r);
         r.updateMusicCover(VR::kMusicPanelViewSlot, "big", cover.data(), 1000, 1000, 1);
         for (int i = 0; i < 4; ++i) r.updateMusicRowCover("cover" + std::to_string(i), coverPicture(160, 2 + i).data(), 160, 160);
     };
@@ -2459,6 +2474,130 @@ void hubPanel(Rig& rig, const std::string& dir, bool inScene) {
     }
 }
 
+// Frosted: the side panel shows the blurred screen behind it, follows it, and rests when nothing changes. The
+// strip's cover is the whole cover. The laser takes a new accent colour.
+void frostedPanel(Rig& rig, const std::string& dir) {
+    using VR = VulkanRenderer;
+    VR& r = rig.r;
+    r.setMusicView(0, {});
+    const auto step = [&](int n, V3 head = {}) {
+        for (int i = 0; i < n; ++i) {
+            rig.frame(-0.45f, -0.25f, head);
+            std::this_thread::sleep_for(std::chrono::milliseconds(8));
+        }
+    };
+    const auto chain = [&] { return chainOf(MusicAppTest::panelChain(r)); };
+    // The mean colour of the panel's image, and how much it changes across it (a blurred picture: some).
+    const auto mean = [&](float out[3]) {
+        rig.readBack();
+        const auto it = rig.cache.find(reinterpret_cast<uint64_t>(MusicAppTest::panelChain(r)));
+        for (int k = 0; k < 3; ++k) out[k] = 0.0f;
+        if (it == rig.cache.end() || !it->second.second) return false;
+        const Image& im = *it->second.second;
+        int n = 0;
+        for (int y = im.h / 4; y < im.h * 3 / 4; y += 7) {
+            for (int x = im.w / 4; x < im.w * 3 / 4; x += 7) {
+                float c[4];
+                im.sample(static_cast<float>(x), static_cast<float>(y), c);
+                for (int k = 0; k < 3; ++k) out[k] += c[k];
+                ++n;
+            }
+        }
+        for (int k = 0; k < 3; ++k) out[k] /= static_cast<float>(std::max(n, 1));
+        return true;
+    };
+    const auto paint = [&](uint8_t red, uint8_t green, uint8_t blue) {
+        std::vector<uint8_t> px(640 * 360 * 4);
+        for (std::size_t i = 0; i < px.size(); i += 4) px[i] = red, px[i + 1] = green, px[i + 2] = blue, px[i + 3] = 255;
+        r.updateWebFrame(0, px.data(), 640, 360);
+    };
+    for (const float curve : {0.0f, 1.0f}) {
+        for (const bool hub : {false, true}) {
+            const std::string tag = std::string(hub ? " beside the hub" : " beside the dock") + (curve > 0.0f ? " (wrap)" : " (flat)");
+            r.setPanelCurve(curve);
+            r.setPictureSlot(0, true);
+            r.setControlBar(true);
+            placeScreen(r, 0, {"frosted", 0, 2.4f, 3.0f, 0.0f, 0.0f});  // (wide enough to reach behind the panel)
+            MusicAppTest::hub(r, hub);
+            r.setMusicView(VR::kMusicPanelViewSlot, musicView(1));
+            VR::MusicPanel p;
+            p.visible = p.open = p.pinned = true;
+            p.tab = 1;
+            p.duration = 252.0;
+            p.elapsed = 108.0;
+            r.setMusicPanel(p);
+            VR::MiniPlayer mini;  // (the panel shows only with music in it)
+            mini.active = mini.panelOpen = true;
+            mini.title = "Sample Title Number Five";
+            mini.cover = "small";
+            mini.elapsed = 108.0;
+            mini.duration = 252.0;
+            r.setMiniPlayer(mini);
+            updateStripCover(r);
+            float seen[3][2][3] = {};
+            bool read = true;
+            for (int style = 0; style < 3; ++style) {
+                r.setPanelStyle(style);
+                paint(235, 30, 30);
+                step(40);
+                read = read && mean(seen[style][0]);
+                paint(30, 30, 235);
+                step(3);
+                read = read && mean(seen[style][1]);
+            }
+            const auto redder = [&](int style) { return (seen[style][0][0] - seen[style][0][2]) - (seen[style][1][0] - seen[style][1][2]); };
+            check(read && redder(1) > 0.02f, "Frosted: the side panel shows the screen behind it and follows it" + tag);
+            check(read && std::fabs(redder(0)) < 0.004f && std::fabs(redder(2)) < 0.004f,
+                  "Solid and Glass: the screen is not in the panel's image" + tag);
+            r.setPanelStyle(1);
+            step(5);
+            const int rest = chain()->acquired;
+            check(rest > 0, "the side panel shows" + tag);
+            step(10);
+            check(chain()->acquired == rest, "Frosted, nothing new: the panel is not redrawn" + tag);
+            paint(30, 235, 30);
+            step(1);
+            const int frame = chain()->acquired;
+            step(1, {0.05f, 0.0f, 0.0f});
+            check(frame == rest + 1 && chain()->acquired == frame + 1, "a new frame, a moved head: drawn once each" + tag);
+            if (hub) {
+                const auto photo = coverPicture(1024, 3);
+                r.updateWebFrame(0, photo.data(), 1024, 1024);
+                step(20);
+                rig.readBack();
+                writeView(rig, dir + "/frosted_hub" + (curve > 0.0f ? "_wrap" : "") + ".ppm", -0.17f, 0.0f, 42.0f, 1900, 1100);
+            }
+        }
+    }
+    MusicAppTest::hub(r, false);
+    // The laser's image: drawn again in a new accent colour, once.
+    VR::ControllerVis c;
+    c.active = true;
+    c.orientation[3] = 1.0f;
+    r.setControllers(VR::ControllerVis{}, c);
+    step(3);
+    FakeSwapchain* beam = chainOf(MusicAppTest::beamChain(r));
+    const int drawn = beam ? beam->acquired : -1;
+    float was[3];
+    MusicAppTest::accent(r, was, nullptr);
+    const float red[3] = {1.0f, 0.2f, 0.2f};
+    step(3);
+    const bool same = beam && beam->acquired == drawn;
+    MusicAppTest::accent(r, nullptr, red);
+    step(4);
+    check(drawn > 0 && same && beam->acquired == drawn + 1, "the laser is drawn again in a new accent colour, once");
+    MusicAppTest::accent(r, nullptr, was);
+    step(2);
+    r.setControllers(VR::ControllerVis{}, VR::ControllerVis{});
+    r.setMusicView(VR::kMusicPanelViewSlot, {});
+    r.setMusicPanel({});
+    r.setMiniPlayer({});
+    r.setPictureSlot(0, false);
+    r.setPanelStyle(1);
+    r.setPanelCurve(0.0f);
+    step(30);
+}
+
 // The music controls' headers: the side panel's tabs, the maximized player's, the hub's strip.
 void headerPictures(Rig& rig, const std::string& dir) {
     VulkanRenderer& r = rig.r;
@@ -2480,7 +2619,7 @@ void headerPictures(Rig& rig, const std::string& dir) {
     mini.elapsed = 108.0;
     mini.duration = 252.0;
     r.setMiniPlayer(mini);
-    r.updateMiniPlayerCover("small", coverPicture(256, 1).data(), 256, 256, 1);
+    updateStripCover(r);
     // The side panel: every tab open, the Text Sizes, the styles, the laser on a tab.
     struct P {
         const char* name;
@@ -2493,14 +2632,26 @@ void headerPictures(Rig& rig, const std::string& dir) {
                         {"now_085", 0, 0.85f, 1, -1},   {"queue_085", 1, 0.85f, 1, -1},
                         {"now_175", 0, 1.75f, 1, -1},   {"queue_175", 1, 1.75f, 1, -1},
                         {"lyrics_175", 2, 1.75f, 1, -1}, {"queue_120_solid", 1, 1.2f, 0, -1},
-                        {"queue_120_glass", 1, 1.2f, 2, -1}, {"library_120", 3, 1.2f, 1, -1},
+                        {"queue_120_row", 1, 1.2f, 1, 107}, {"queue_120_grip", 1, 1.2f, 1, musicQueueGripHit(107)},
+                        {"queue_175_grip", 1, 1.75f, 1, musicQueueGripHit(106)}, {"queue_120_glass", 1, 1.2f, 2, -1}, {"library_120", 3, 1.2f, 1, -1},
                         {"library_175", 3, 1.75f, 1, -1}};
     r.setControlBar(true);
     for (const P& s : panels) {
         musicLibrarySwitchForTest = s.tab == static_cast<int>(MusicPanelTab::Library);  // (parked: four tabs only there)
         MusicAppTest::textScale(r, s.textScale);
         r.setPanelStyle(s.style);
-        r.setMusicView(VulkanRenderer::kMusicPanelViewSlot, musicView(std::min(s.tab, 2)));
+        VulkanRenderer::MusicView view = musicView(std::min(s.tab, 2));
+        if (s.hover >= 100 && s.tab == 1 && s.hover != kMusicHitPanelTabLyrics) {  // (a long queue: three digits)
+            view.first = 100;
+            view.count = 240;
+            view.current = 104;
+            view.nextIndex = 105;
+            view.queueInfo = "Track 105 of 240  \xC2\xB7  22:40:16";
+            for (std::size_t i = 0; i < view.rows.size(); ++i) {
+                view.rows[i].title = "A Song With an Unusually Long Name, No. " + std::to_string(101 + i);
+            }
+        }
+        r.setMusicView(VulkanRenderer::kMusicPanelViewSlot, view);
         r.updateMusicCover(VulkanRenderer::kMusicPanelViewSlot, "big", cover.data(), 1000, 1000, 1);
         for (int i = 0; i < 4; ++i) r.updateMusicRowCover("cover" + std::to_string(i), coverPicture(160, 2 + i).data(), 160, 160);
         VulkanRenderer::MusicPanel p;
@@ -2939,6 +3090,7 @@ int main(int argc, char** argv) {
     }
     if (!hubDir.empty()) {
         hubPanel(rig, hubDir, inScene);
+        if (!inScene) frostedPanel(rig, hubDir);
         std::printf("%d checks, %d failed\n", g_checks, g_failures);
         std::fflush(stdout);
         rig.r.waitIdle();

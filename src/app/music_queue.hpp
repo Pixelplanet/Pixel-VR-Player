@@ -658,6 +658,11 @@ struct MusicQueueLayout {
         }
     }
     float viewH() const { return viewTop - viewBottom; }
+    // The drag handle on the row under the laser: a box that fills its column and the row (half height `rowHh`),
+    // and the dots in it (half width; 1.5 times as tall).
+    float gripBoxHw() const { return 0.46f * (gripR - gripL); }
+    float gripBoxHh(float rowHh) const { return 0.90f * rowHh; }
+    float gripDotsHw() const { return 0.28f * (gripR - gripL); }
     float editLeft() const { return editX[0] - editHalf; }
 };
 
@@ -2100,8 +2105,9 @@ inline MusicQueueLayout computeMusicQueuePanelLayout(float uiTextScale) {
     L.valid = true;
     const float ts = std::clamp(uiTextScale, 0.85f, 1.75f);
     L.minTarget = 0.053f;
-    L.titleH = uitok::kTextBody * ts;
-    L.artistH = uitok::kTextSecondary * ts;
+    // (The rows a step under the panel's other text: the column is narrow, long titles were cut off early.)
+    L.titleH = uitok::kTextSecondary * ts;
+    L.artistH = uitok::kTextCaption * ts;
     L.captionH = uitok::kTextCaption * ts;
     L.nameH = uitok::kTextBody * ts;
     L.infoH = uitok::kTextCaption * ts;

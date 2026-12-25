@@ -594,8 +594,8 @@ void composeAudioCard(const std::vector<uint8_t>& cover, int coverW, int coverH,
     // Music view: a square box in the left column (screen model units -> px).
     const float boxCx = musicLayout ? (music::kCoverCx + 1.6f) / 3.2f * w : 0.5f * w;
     const float boxCy = musicLayout ? (0.9f - music::kCoverCy) / 1.8f * h : 0.5f * h;
-    const float boxW = musicLayout ? 2.0f * music::kCoverHalf / 3.2f * w : 0.86f * w;
-    const float boxH = musicLayout ? 2.0f * music::kCoverHalf / 1.8f * h : 0.80f * h;
+    const float boxW = musicLayout ? 2.0f * music::kCoverHalf / 3.2f * w : kAudioCardBoxW * w;
+    const float boxH = musicLayout ? 2.0f * music::kCoverHalf / 1.8f * h : kAudioCardBoxH * h;
     if (!cover.empty() && coverW > 0 && coverH > 0) {
         // Background: the cover blurred (tiny, then scaled back up) and darkened.
         std::vector<uint8_t> tiny, bg;
