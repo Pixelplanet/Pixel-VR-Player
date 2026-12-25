@@ -9,30 +9,53 @@
 #   tools/pool/test.sh --keep         # keep the scratch dirs even when everything passed
 #
 # Every program gets its own empty scratch HOME / XDG_CONFIG_HOME / XDG_CACHE_HOME / XDG_DATA_HOME
-# under the run dir (never the real ones) and PULSE_SERVER=unix:/nonexistent. Independent programs
-# run in parallel, never more than the cores allow: a program costs 1 core, a program that renders
-# with software Vulkan (music_shimmer_test, slide_change_test) costs 2, and music_test runs in its
-# own lane with a core of headroom because its timing checks ("... are cheap", under 1 ms) must not
-# see a loaded machine.
+# under a fresh run dir (never the real ones) and PULSE_SERVER=unix:/nonexistent. Independent programs
+# run in parallel, never more than the cores and memory allow: a program costs 1 core, a program that
+# renders with software Vulkan (music_shimmer_test, slide_change_test) costs 2, and each program also
+# carries its measured peak memory, which may not exceed three quarters of the machine's RAM in total.
+#
+# Lanes: "solo" programs (music_test, picture_test) contain wall-clock checks ("... are cheap", under
+# 1 ms; "returns at once", under 50 ms) that must not see a loaded machine. A solo program never runs
+# next to a rendering (cost 2) program - while any solo job runs, the pool starts no rendering program
+# and keeps one core of headroom. Solo jobs may share the lane with each other when they fit with that
+# headroom (the old hand-run script ran music_test and picture_test in the same wave); light pool
+# programs may join them within the headroom. Everything else is "pool".
+#
+# Ctrl-C / SIGTERM also stops the running programs (each is killed with its whole process tree) and
+# keeps the run dir for inspection; the exit code is 130 then.
 #
 # The exit code is not 0 if any program failed, crashed, timed out, ran 0 checks, or skipped
 # something it does not skip in this sandbox today (the "skips" column below).
 #
-# What runs only in --full (not in --quick): the music_shimmer_test modes except --pictures,
-# slide_change_test, and music_test's real-time gapless splice (music_test --quick skips that one
-# section; the pure-logic gapless plan checks still run). See tools/pool/README.md for when to use
-# which.
+# What runs only in --full (not in --quick): picture_test, the music_shimmer_test modes except
+# --pictures, slide_change_test, and music_test's real-time gapless splice (music_test --quick skips
+# that one section; the pure-logic gapless plan checks still run). See tools/pool/README.md for when
+# to use which.
 set -u
 cd "$(dirname "$0")/../.."
 REPO=$PWD
 BIN=${PIXELVR_TEST_BIN:-$REPO/build-pool/bin}
+export PIXELVR_TEST_BIN="$BIN"
 
-QUICK=0; ONLY=(); JOBS=$(nproc); DO_BUILD=0; KEEP=0
+# Started as a background job, a shell inherits SIGINT/SIGQUIT ignored, and POSIX forbids trapping
+# a signal that was ignored at shell entry - the trap below could then never fire. Re-exec once
+# with the default dispositions restored, so both a terminal Ctrl-C and "kill -INT <pid>" work.
+if [[ ${PIXELVR_TEST_REEXEC:-0} == 0 ]] && env --default-signal=INT true 2>/dev/null; then
+  sigign=$(awk '/^SigIgn/{print $2}' /proc/self/status)
+  if (( (16#$sigign & 0x6) != 0 )); then
+    PIXELVR_TEST_REEXEC=1 exec env --default-signal=INT --default-signal=QUIT "$0" "$@"
+  fi
+fi
+
+QUICK=0; ONLY=(); JOBS=$(nproc); DO_BUILD=0; KEEP=0; BAD=0
 while [[ $# -gt 0 ]]; do
   case $1 in
     --quick) QUICK=1;;
     --full) QUICK=0;;
-    --only) shift; while [[ $# -gt 0 && $1 != --* ]]; do ONLY+=("$1"); shift; done; continue;;
+    --only) shift; n0=${#ONLY[@]}
+            while [[ $# -gt 0 && $1 != --* ]]; do ONLY+=("$1"); shift; done
+            [[ ${#ONLY[@]} -gt $n0 ]] || { echo "test.sh: --only needs at least one program name" >&2; exit 2; }
+            continue;;
     --jobs) JOBS=$2; shift;;
     --build) DO_BUILD=1;;
     --keep) KEEP=1;;
@@ -46,68 +69,93 @@ if [[ $DO_BUILD == 1 ]]; then
 fi
 [[ -d $BIN ]] || { echo "test.sh: no $BIN - run tools/pool/build.sh -DPIXELVR_ENABLE_DEPTH3D=ON first" >&2; exit 2; }
 
-RUN=$(mktemp -d "${TMPDIR:-/tmp}/pixelvr-tests.XXXXXX")
-cleanup() { [[ $KEEP == 0 && $BAD == 0 ]] && rm -rf "$RUN"; }
-trap cleanup EXIT
-
 trim() { local s=$1; s="${s#"${s%%[![:space:]]*}"}"; s="${s%"${s##*[![:space:]]}"}"; echo "$s"; }
 
-# name | lane | quick | hint s | timeout s | cost in cores | min checks | skips expected here | command ({W} = its scratch work dir)
-# lane: pool = runs with the others; solo = never two solo jobs at once, and the pool keeps a core
-#       of headroom while one runs (its timing checks must not see a loaded machine).
-# hint: expected seconds, only used to start the long jobs first.
+# name | lane | quick | hint s | timeout s | cost in cores | peak mem MB | min checks | skips expected here | command ({W} = its scratch work dir)
+# lane: pool = runs with the others; solo = wall-clock checks inside, see the header: never two solo
+#       jobs at once, never next to a cost-2 program, one core of headroom kept while one runs.
+# hint: expected seconds, only used to start the long jobs first (solo jobs always go first).
+# mem: measured peak RSS in this sandbox, rounded up; the sum over running programs may not exceed
+#      three quarters of the RAM (see MEM_BUDGET below).
 MUSIC_CMD="$BIN/music_test {W}"
 MUSIC_SKIPS=1
 [[ $QUICK == 1 ]] && MUSIC_CMD="$BIN/music_test {W} --quick" && MUSIC_SKIPS=2
 JOBS_TABLE=$(cat <<EOF
-index    | pool | 1 | 7   | 300  | 1 | 1 | 1 | $BIN/music_index_test {W}
-policy   | pool | 1 | 1   | 120  | 1 | 1 | 0 | $BIN/decoder_policy_test
-repeat   | pool | 1 | 1   | 120  | 1 | 1 | 0 | $BIN/frame_step_repeat_test
-color    | pool | 1 | 2   | 120  | 1 | 1 | 0 | $BIN/ui_color_test
-pass     | pool | 1 | 1   | 120  | 1 | 1 | 0 | $BIN/passthrough_test
-redact   | pool | 1 | 1   | 120  | 1 | 1 | 0 | $BIN/log_redact_test
-depth    | pool | 1 | 3   | 300  | 1 | 1 | 0 | $BIN/depth3d_test --self-test
-subs     | pool | 1 | 1   | 120  | 1 | 1 | 0 | $BIN/subtitle_pick_test
-login    | pool | 1 | 1   | 120  | 1 | 1 | 0 | $BIN/smb_login_test {W} write && $BIN/smb_login_test {W} read
-mdns     | pool | 1 | 1   | 120  | 1 | 1 | 0 | $BIN/mdns_test
-power    | pool | 1 | 6   | 120  | 1 | 1 | 0 | $BIN/power_monitor_test
-music    | solo | 1 | 66  | 900  | 1 | 1 | $MUSIC_SKIPS | $MUSIC_CMD
-library  | pool | 1 | 12  | 600  | 1 | 1 | 0 | $BIN/music_library_test {W}
-picture  | pool | 1 | 29  | 900  | 1 | 1 | 0 | $BIN/picture_test {W}
-shimpics | pool | 1 | 14  | 900  | 2 | 1 | 0 | $BIN/music_shimmer_test --pictures {W}
-shimcheck| pool | 0 | 50  | 900  | 2 | 1 | 0 | $BIN/music_shimmer_test --check
-shimbar  | pool | 0 | 40  | 900  | 2 | 1 | 0 | $BIN/music_shimmer_test --bar {W}
-shimdock | pool | 0 | 40  | 900  | 2 | 1 | 0 | $BIN/music_shimmer_test --dock {W}
-shimhub  | pool | 0 | 30  | 900  | 2 | 1 | 0 | $BIN/music_shimmer_test --hub {W}
-slide    | pool | 0 | 95  | 1500 | 2 | 1 | 0 | $BIN/slide_change_test {W}
-shimlib  | pool | 0 | 70  | 900  | 2 | 1 | 0 | $BIN/music_shimmer_test --library {W}
-fileops  | pool | 1 | 2   | 120  | 1 | 39 | 0 | $BIN/fileops_test {W}
-vault    | pool | 1 | 3   | 300  | 1 | 16 | 0 | command -v ffmpeg >/dev/null || exit 77; ffmpeg -loglevel error -y -f lavfi -i testsrc=size=320x180:rate=24:duration=5 -f lavfi -i sine=duration=5 -c:v libx264 -c:a aac {W}/clip.mp4 && $BIN/vault_crypto_test {W}/clip.mp4 {W}
-subsrc   | pool | 1 | 2   | 300  | 1 | 8 | 0 | command -v ffmpeg >/dev/null || exit 77; tools/pool/subtitle_check.sh
-shimstats| pool | 0 | 18  | 900  | 2 | 27 | 0 | $BIN/music_shimmer_test --stats {W}
-shimhead | pool | 0 | 62  | 900  | 2 | 18 | 0 | $BIN/music_shimmer_test --headers {W}
-shimlook | pool | 0 | 48  | 900  | 2 | 73 | 0 | $BIN/music_shimmer_test --lookaround {W}
+index    | pool | 1 | 7   | 300  | 1 | 100 | 1 | 1 | $BIN/music_index_test {W}
+policy   | pool | 1 | 1   | 120  | 1 | 50 | 1 | 0 | $BIN/decoder_policy_test
+repeat   | pool | 1 | 1   | 120  | 1 | 50 | 1 | 0 | $BIN/frame_step_repeat_test
+color    | pool | 1 | 2   | 120  | 1 | 100 | 1 | 0 | $BIN/ui_color_test
+pass     | pool | 1 | 1   | 120  | 1 | 50 | 1 | 0 | $BIN/passthrough_test
+redact   | pool | 1 | 1   | 120  | 1 | 50 | 1 | 0 | $BIN/log_redact_test
+depth    | pool | 1 | 3   | 300  | 1 | 100 | 1 | 0 | $BIN/depth3d_test --self-test
+subs     | pool | 1 | 1   | 120  | 1 | 50 | 1 | 0 | $BIN/subtitle_pick_test
+login    | pool | 1 | 1   | 120  | 1 | 50 | 1 | 0 | $BIN/smb_login_test {W} write && $BIN/smb_login_test {W} read
+mdns     | pool | 1 | 1   | 120  | 1 | 50 | 1 | 0 | $BIN/mdns_test
+power    | pool | 1 | 6   | 120  | 1 | 50 | 1 | 0 | $BIN/power_monitor_test
+fileops  | pool | 1 | 2   | 120  | 1 | 100 | 39 | 0 | $BIN/fileops_test {W}
+vault    | pool | 1 | 3   | 300  | 1 | 100 | 16 | 0 | command -v ffmpeg >/dev/null || exit 77; ffmpeg -loglevel error -y -f lavfi -i testsrc=size=320x180:rate=24:duration=5 -f lavfi -i sine=duration=5 -c:v libx264 -c:a aac {W}/clip.mp4 && $BIN/vault_crypto_test {W}/clip.mp4 {W}
+subsrc   | pool | 1 | 2   | 300  | 1 | 150 | 8 | 0 | command -v ffmpeg >/dev/null || exit 77; tools/pool/subtitle_check.sh
+music    | solo | 1 | 66  | 900  | 1 | 150 | 1 | $MUSIC_SKIPS | $MUSIC_CMD
+library  | pool | 1 | 12  | 600  | 1 | 100 | 1 | 0 | $BIN/music_library_test {W}
+picture  | solo | 0 | 29  | 900  | 1 | 400 | 1 | 0 | $BIN/picture_test {W}
+shimpics | pool | 1 | 14  | 900  | 2 | 1200 | 1 | 0 | $BIN/music_shimmer_test --pictures {W}
+shimstats| pool | 0 | 18  | 900  | 2 | 650 | 27 | 0 | $BIN/music_shimmer_test --stats {W}
+shimcheck| pool | 0 | 50  | 900  | 2 | 950 | 1 | 0 | $BIN/music_shimmer_test --check
+shimbar  | pool | 0 | 40  | 900  | 2 | 550 | 1 | 0 | $BIN/music_shimmer_test --bar {W}
+shimdock | pool | 0 | 40  | 900  | 2 | 900 | 1 | 0 | $BIN/music_shimmer_test --dock {W}
+shimhub  | pool | 0 | 30  | 900  | 2 | 650 | 1 | 0 | $BIN/music_shimmer_test --hub {W}
+shimhead | pool | 0 | 62  | 900  | 2 | 850 | 18 | 0 | $BIN/music_shimmer_test --headers {W}
+shimlook | pool | 0 | 48  | 900  | 2 | 1300 | 73 | 0 | $BIN/music_shimmer_test --lookaround {W}
+slide    | pool | 0 | 95  | 1500 | 2 | 800 | 1 | 0 | $BIN/slide_change_test {W}
+shimlib  | pool | 0 | 70  | 900  | 2 | 650 | 1 | 0 | $BIN/music_shimmer_test --library {W}
 EOF
 )
 
 # ---- select jobs -------------------------------------------------------------------
 SELECT=()
-while IFS='|' read -r name lane quick hint timeout cost minchecks skips cmd; do
+while IFS='|' read -r name lane quick hint timeout cost mem minchecks skips cmd; do
   name=$(trim "$name"); [[ -z $name ]] && continue
   lane=$(trim "$lane"); quick=$(trim "$quick"); hint=$(trim "$hint"); timeout=$(trim "$timeout")
-  cost=$(trim "$cost"); minchecks=$(trim "$minchecks"); skips=$(trim "$skips"); cmd=$(trim "$cmd")
+  cost=$(trim "$cost"); mem=$(trim "$mem"); minchecks=$(trim "$minchecks"); skips=$(trim "$skips"); cmd=$(trim "$cmd")
   [[ $QUICK == 1 && $quick == 0 ]] && continue
   if [[ ${#ONLY[@]} -gt 0 ]]; then
     found=0
     for o in "${ONLY[@]}"; do [[ $o == "$name" ]] && found=1; done
     [[ $found == 0 ]] && continue
   fi
-  SELECT+=("$name|$lane|$hint|$timeout|$cost|$minchecks|$skips|$cmd")
+  SELECT+=("$name|$lane|$hint|$timeout|$cost|$mem|$minchecks|$skips|$cmd")
 done <<< "$JOBS_TABLE"
-[[ ${#SELECT[@]} -gt 0 ]] || { echo "test.sh: no programs selected" >&2; exit 2; }
 for o in ${ONLY[@]+"${ONLY[@]}"}; do
   grep -qE "^$o *\|" <<< "$JOBS_TABLE" || { echo "test.sh: no such program: $o" >&2; exit 2; }
 done
+[[ ${#SELECT[@]} -gt 0 ]] || { echo "test.sh: no programs selected" >&2; exit 2; }
+
+# ---- run dir, traps ------------------------------------------------------------------
+RUN=$(mktemp -d "${TMPDIR:-/tmp}/pixelvr-tests.XXXXXX")
+cleanup() { [[ $KEEP == 0 && $BAD == 0 ]] && rm -rf "$RUN"; }
+trap cleanup EXIT
+
+CHILD_PIDS=()
+descendants() { # pid: echo all descendant pids, deepest first
+  local p=$1 c
+  for c in $(ps -o pid= --ppid "$p" 2>/dev/null); do
+    descendants "$c"
+    echo "$c"
+  done
+}
+interrupt() {
+  trap - INT TERM EXIT
+  echo "test.sh: interrupted; killing the running test programs (scratch kept in $RUN)" >&2
+  local pids="" p
+  # snapshot first: once a parent dies its children are reparented and a later tree walk
+  # would not find them any more
+  for p in ${CHILD_PIDS[@]+"${CHILD_PIDS[@]}"}; do pids="$pids $(descendants "$p") $p"; done
+  [[ -n ${pids// /} ]] && kill -TERM $pids 2>/dev/null
+  sleep 2
+  kill -KILL $pids 2>/dev/null
+  exit 130
+}
+trap interrupt INT TERM
 
 # ---- run one job --------------------------------------------------------------------
 run_job() { # name timeout cmd
@@ -124,10 +172,9 @@ run_job() { # name timeout cmd
   echo "$((SECONDS - t0))" > "$d/seconds"
 }
 
-# ---- schedule: work-conserving pool with core costs; solo jobs never overlap each other ----
-declare -A RUNNING=() LANE=() COST=()
+# ---- schedule: work-conserving, core + memory costs, solo lane kept away from load ----
+declare -A RUNNING=() LANE=() COST=() MEM=()
 solo_running=0
-BAD=0
 reap() {
   local n
   for n in "${!RUNNING[@]}"; do
@@ -139,31 +186,57 @@ reap() {
 }
 pool_used() { local s=0 n; for n in "${!RUNNING[@]}"; do [[ ${LANE[$n]} == pool ]] && s=$((s + COST[$n])); done; echo $s; }
 solo_used() { local s=0 n; for n in "${!RUNNING[@]}"; do [[ ${LANE[$n]} == solo ]] && s=$((s + COST[$n])); done; echo $s; }
+mem_used()  { local s=0 n; for n in "${!RUNNING[@]}"; do s=$((s + MEM[$n])); done; echo $s; }
 
-for e in "${SELECT[@]}"; do
-  IFS='|' read -r name lane hint timeout cost minchecks skips cmd <<< "$e"
-  LANE[$name]=$lane; COST[$name]=$cost
-done
+MEM_TOTAL_MB=$(( $(grep MemTotal /proc/meminfo | awk '{print $2}') / 1024 ))
+MEM_BUDGET=$(( MEM_TOTAL_MB * 3 / 4 ))   # leave a quarter of the RAM to the OS and this script
 
-# longest hint first, so the long rendering jobs start early and the short ones fill the gaps
-mapfile -t ORDER < <(printf '%s\n' "${SELECT[@]}" | sort -t'|' -k3,3nr -k1,1)
-for e in "${ORDER[@]}"; do
-  IFS='|' read -r name lane hint timeout cost minchecks skips cmd <<< "$e"
-  while :; do
-    reap
-    if [[ $lane == solo ]]; then
-      [[ $solo_running == 0 ]] && break
-    else
-      # while a solo job runs the pool keeps one core of headroom for its timing checks
-      budget=$((JOBS - $(solo_used) - (solo_running > 0 ? 1 : 0)))
-      [[ $(pool_used) -le $((budget - cost)) ]] && break
-    fi
-    [[ ${#RUNNING[@]} -eq 0 ]] && break
-    wait -n 2>/dev/null
-  done
+can_start() { # lane cost mem
+  local lane=$1 cost=$2 mem=$3 n heavy=0 budget used
+  [[ $(( $(mem_used) + mem )) -le $MEM_BUDGET ]] || return 1
+  used=$(( $(pool_used) + $(solo_used) ))
+  if [[ $lane == solo ]]; then
+    for n in "${!RUNNING[@]}"; do [[ ${LANE[$n]} == pool && ${COST[$n]} -ge 2 ]] && heavy=1; done
+    [[ $heavy == 0 ]] || return 1                       # never next to a rendering program
+    [[ $used -le $((JOBS - cost - 1)) ]] || return 1     # fits with one core of headroom
+  else
+    [[ $solo_running == 0 || $cost -lt 2 ]] || return 1  # no rendering program next to a solo one
+    budget=$((JOBS - $(solo_used) - (solo_running > 0 ? 1 : 0)))
+    [[ $(pool_used) -le $((budget - cost)) ]] || return 1
+  fi
+  return 0
+}
+
+start_job() { # entry
+  local e=$1 name lane hint timeout cost mem minchecks skips cmd
+  IFS='|' read -r name lane hint timeout cost mem minchecks skips cmd <<< "$e"
+  LANE[$name]=$lane; COST[$name]=$cost; MEM[$name]=$mem
   run_job "$name" "$timeout" "$cmd" &
+  CHILD_PIDS+=($!)
   RUNNING[$name]=$cost
   [[ $lane == solo ]] && solo_running=$((solo_running + 1))
+}
+
+# solo jobs first, then longest hint first, so the long rendering jobs start early and the
+# short ones fill the gaps
+mapfile -t ORDER < <(printf '%s\n' "${SELECT[@]}" | sort -t'|' -k2,2r -k3,3nr -k1,1)
+PENDING=("${ORDER[@]}")
+while [[ ${#PENDING[@]} -gt 0 ]]; do
+  reap
+  started=0; LEFT=()
+  for e in "${PENDING[@]}"; do
+    IFS='|' read -r name lane hint timeout cost mem minchecks skips cmd <<< "$e"
+    if can_start "$lane" "$cost" "$mem"; then start_job "$e"; started=1; else LEFT+=("$e"); fi
+  done
+  PENDING=("${LEFT[@]}")
+  [[ ${#PENDING[@]} -eq 0 ]] && break
+  if [[ $started == 0 && ${#RUNNING[@]} -eq 0 ]]; then
+    # nothing fits (a program costs more than --jobs gives): run the first one alone, not a deadlock
+    start_job "${PENDING[0]}"
+    PENDING=("${PENDING[@]:1}")
+    continue
+  fi
+  wait -n 2>/dev/null
 done
 wait
 
@@ -182,15 +255,16 @@ parse_log() { # log
     fi
     echo "$checks $failed $skipped"; return
   fi
-  # no summary line: count the ok-lines of the program's own format
+  # no summary line: count the ok-lines of the program's own format (its own final
+  # "ALL PASSED (n failures)" line is not a check)
   checks=$(grep -acE '^ok |^  \[ok\]|^PASS |^SELFTEST .*OK' "$log")
-  failed=$(grep -acE '(^|[^A-Za-z])FAIL(ED|URES)?([^A-Za-z]|$)' "$log")
+  failed=$(grep -avE '^(ALL PASSED|FAILED) \(' "$log" | grep -acE '(^|[^A-Za-z])FAIL(ED|URES)?([^A-Za-z]|$)')
   echo "$checks $failed 0"
 }
 
 printf '%-10s %4s %8s %8s %7s %8s\n' program exit seconds checks failed skipped
 for e in "${SELECT[@]}"; do
-  IFS='|' read -r name lane hint timeout cost minchecks skips cmd <<< "$e"
+  IFS='|' read -r name lane hint timeout cost mem minchecks skips cmd <<< "$e"
   d=$RUN/$name
   rc=$(cat "$d/rc" 2>/dev/null || echo 127)
   secs=$(cat "$d/seconds" 2>/dev/null || echo 0)
