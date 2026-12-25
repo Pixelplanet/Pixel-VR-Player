@@ -33,7 +33,7 @@ old hand-run script's wave did.
 
 | | --quick | --full (default) |
 |---|---|---|
-| what | the fast programs + `music_test --quick` + `picture_test` + `music_shimmer_test --pictures` | everything (27 programs) |
+| what | the fast programs + `music_test --quick` + `picture_test` + `music_shimmer_test --pictures` | everything (28 programs) |
 | wall time here (6 cores, no build) | ~50 s | ~6 min |
 | use it | after every small change, before committing | before pushing, after changes to rendering, audio, the vault or file handling |
 

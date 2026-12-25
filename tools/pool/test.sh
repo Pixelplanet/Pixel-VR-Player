@@ -91,6 +91,7 @@ subs     | pool | 1 | 1   | 120  | 1 | 50 | 1 | 0 | $BIN/subtitle_pick_test
 login    | pool | 1 | 1   | 120  | 1 | 50 | 1 | 0 | $BIN/smb_login_test {W} write && $BIN/smb_login_test {W} read
 mdns     | pool | 1 | 1   | 120  | 1 | 50 | 1 | 0 | $BIN/mdns_test
 power    | pool | 1 | 6   | 120  | 1 | 50 | 1 | 0 | $BIN/power_monitor_test
+readahead| pool | 1 | 35  | 300  | 1 | 600 | 40 | 0 | $BIN/read_ahead_test
 fileops  | pool | 1 | 2   | 120  | 1 | 100 | 39 | 0 | $BIN/fileops_test {W}
 vault    | pool | 1 | 3   | 300  | 1 | 100 | 16 | 0 | command -v ffmpeg >/dev/null || exit 77; ffmpeg -loglevel error -y -f lavfi -i testsrc=size=320x180:rate=24:duration=5 -f lavfi -i sine=duration=5 -c:v libx264 -c:a aac {W}/clip.mp4 && $BIN/vault_crypto_test {W}/clip.mp4 {W}
 subsrc   | pool | 1 | 2   | 300  | 1 | 150 | 8 | 0 | command -v ffmpeg >/dev/null || exit 77; tools/pool/subtitle_check.sh

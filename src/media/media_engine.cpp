@@ -9,6 +9,7 @@
 #include "media/frame_step.hpp"
 #include "media/keyframe_feed.hpp"
 #include "media/lyrics.hpp"
+#include "media/read_ahead.hpp"
 #include "media/side_media_source.hpp"
 #include "media/step_stock.hpp"
 #include "media/step_window.hpp"
@@ -16,6 +17,7 @@
 
 #include "util/edit_fs.hpp"
 #include "util/logging.hpp"
+#include "util/media_files.hpp"
 #include "util/smb_lock.hpp"
 
 #include <algorithm>
@@ -944,230 +946,6 @@ static bool composeCardFrame(const std::vector<uint8_t>& cover, int cw, int ch, 
                              CoverPic* pic = nullptr);
 
 namespace {
-
-// Streams a network file (SMB, SFTP, WebDAV) behind a FFmpeg AVIOContext. A
-// background thread prefetches the file into a ring buffer so the demux read
-// callback serves from memory; network jitter then no longer stalls decoding.
-// Only the prefetch thread touches the remote file (read/seek); the AVIO
-// callbacks only touch the ring and request seeks.
-struct ReadAhead {
-    static constexpr std::size_t kCapacity = 64u << 20;  // 64 MiB cushion
-    static constexpr std::size_t kChunk = 256u << 10;    // 256 KiB network reads
-
-    std::unique_ptr<RemoteFile> source;
-    int64_t fileSize = -1;
-
-    std::mutex mutex;
-    std::condition_variable dataCv;   // data available / eof / stop
-    std::condition_variable spaceCv;  // space available / seek / stop
-    std::thread thread;
-    std::vector<uint8_t> ring;
-    std::size_t head = 0;      // ring index of the next byte to read out
-    std::size_t fill = 0;      // bytes currently buffered
-    int64_t consumePos = 0;    // absolute offset of the next consumer byte
-    int64_t prefetchPos = 0;   // absolute offset the prefetch thread reads from
-    bool pendingSeek = false;
-    bool eof = false;
-    bool stop = false;
-    bool reported = false;  // counted in netplay (start .. shutdown)
-    bool atFileEnd = false;  // eof because the whole rest is in the ring (not: reading failed for good)
-    bool cushioned = false;  // told netplay that this stream can spare the network for a moment
-    bool failing = false;    // the last network read failed (nothing more on that server's plate)
-
-    // (mutex held) Whether there is a cushion: 40 MiB read ahead, or the rest of the file; kept down to 24 MiB (the
-    // SMB lock may be gone for kBesidePlaybackSmbTimeoutMs). None while a seek is on its way or reading fails.
-    void updateCushion() {
-        const bool rest = eof && atFileEnd;
-        const bool on = reported && !stop && !pendingSeek && !failing &&
-                        (rest || fill >= (cushioned ? kCapacity * 3 / 8 : kCapacity * 5 / 8));
-        if (on == cushioned) return;
-        cushioned = on;
-        if (on) netplay::cushionOn();
-        else netplay::cushionOff();
-    }
-
-    // `alreadyCounted`: the caller reported the stream to netplay before opening it (it is closed there
-    // by shutdown()).
-    bool start(std::unique_ptr<RemoteFile> src, bool alreadyCounted = false) {
-        std::lock_guard<std::mutex> lk(mutex);
-        source = std::move(src);
-        fileSize = source->size();
-        head = fill = 0;
-        consumePos = prefetchPos = 0;
-        pendingSeek = eof = stop = atFileEnd = failing = false;
-        ring.assign(kCapacity, 0);
-        updateCushion();
-        if (reported && alreadyCounted) netplay::streamClosed();  // (never counted twice)
-        if (!reported) {
-            reported = true;
-            if (!alreadyCounted) netplay::streamOpened();  // (thumbnails wait while this stream reads)
-        }
-        thread = std::thread([this] { run(); });
-        return true;
-    }
-
-    void run() {
-        int64_t pos = 0;
-        int readErrors = 0;  // failed reads in a row at `pos`
-        std::vector<uint8_t> chunk(kChunk);
-        for (;;) {
-            std::size_t want;
-            bool doSeek = false;
-            int64_t seekPos = 0;
-            {
-                std::unique_lock<std::mutex> lk(mutex);
-                spaceCv.wait(lk, [this] {
-                    return stop || pendingSeek || (!eof && fill < ring.size());
-                });
-                if (stop) return;
-                if (pendingSeek) {
-                    pendingSeek = false;
-                    head = fill = 0;
-                    eof = false;
-                    pos = prefetchPos;
-                    doSeek = true;
-                    seekPos = pos;
-                }
-                if (eof) continue;
-                want = std::min(ring.size() - fill, chunk.size());
-            }
-            if (doSeek) {
-                netplay::Waiting w;  // (a WebDAV / SFTP seek may go to the server)
-                source->seek(seekPos);
-                readErrors = 0;
-            }
-            if (want == 0) continue;
-            int n;
-            {
-                netplay::Waiting w;  // busy until it is back, however long it takes (or waits on the SMB lock)
-                n = source->read(chunk.data(), static_cast<int>(want));
-            }
-            std::unique_lock<std::mutex> lk(mutex);
-            if (stop || pendingSeek) continue;  // a seek/stop superseded this read
-            if (n <= 0) {
-                // A failed or short read before the file's known end (a dropped connection, a busy
-                // server) is not its end: wait and read the same place again a few times (about 6 s
-                // in all) before the reader is told the file ends here.
-                const bool midFile = fileSize < 0 ? n < 0 : pos < fileSize;
-                if (midFile && readErrors < 5) {
-                    ++readErrors;
-                    failing = true;
-                    updateCushion();
-                    spaceCv.wait_for(lk, std::chrono::milliseconds(100 << readErrors),
-                                     [this] { return stop || pendingSeek; });
-                    if (stop || pendingSeek) continue;
-                    lk.unlock();
-                    netplay::Waiting w;
-                    source->seek(pos);  // (the failed read left the file's position unknown)
-                    continue;
-                }
-                eof = true;
-                atFileEnd = !midFile;
-                updateCushion();
-                dataCv.notify_all();
-                continue;
-            }
-            readErrors = 0;
-            failing = false;
-            const std::size_t w = (head + fill) % ring.size();
-            const std::size_t first = std::min(static_cast<std::size_t>(n), ring.size() - w);
-            std::memcpy(ring.data() + w, chunk.data(), first);
-            if (static_cast<std::size_t>(n) > first) {
-                std::memcpy(ring.data(), chunk.data() + first,
-                            static_cast<std::size_t>(n) - first);
-            }
-            fill += static_cast<std::size_t>(n);
-            pos += n;
-            prefetchPos = pos;
-            updateCushion();
-            dataCv.notify_all();
-        }
-    }
-
-    int read(uint8_t* buf, int size) {
-        if (size <= 0) return 0;
-        std::unique_lock<std::mutex> lk(mutex);
-        if (!stop && fill == 0 && !eof) {
-            // An underrun: the video waits for the network (between read-ahead reads too, while a failed
-            // read is retried), so it is buffering until data comes.
-            netplay::Waiting w;
-            dataCv.wait(lk, [this] { return stop || fill > 0 || eof; });
-        }
-        if (stop) return AVERROR_EXIT;
-        if (fill == 0) return AVERROR_EOF;
-        netplay::noteRead();
-        const std::size_t n = std::min(static_cast<std::size_t>(size), fill);
-        const std::size_t first = std::min(n, ring.size() - head);
-        std::memcpy(buf, ring.data() + head, first);
-        if (n > first) std::memcpy(buf + first, ring.data(), n - first);
-        head = (head + n) % ring.size();
-        fill -= n;
-        consumePos += static_cast<int64_t>(n);
-        updateCushion();
-        spaceCv.notify_all();
-        return static_cast<int>(n);
-    }
-
-    int64_t seek(int64_t offset, int whence) {
-        if ((whence & ~AVSEEK_FORCE) == AVSEEK_SIZE) return fileSize;
-        std::lock_guard<std::mutex> lk(mutex);
-        const int w = whence & ~AVSEEK_FORCE;
-        int64_t target;
-        if (w == SEEK_SET) target = offset;
-        else if (w == SEEK_CUR) target = consumePos + offset;
-        else if (w == SEEK_END) target = (fileSize >= 0) ? fileSize + offset : -1;
-        else return -1;
-        if (target < 0) return -1;
-        consumePos = prefetchPos = target;
-        head = fill = 0;  // discard data buffered from the old position
-        eof = atFileEnd = false;
-        pendingSeek = true;
-        updateCushion();
-        spaceCv.notify_all();
-        dataCv.notify_all();
-        return target;
-    }
-
-    // After the read-ahead gave up on a failing read (its end is sticky until a seek): reads again
-    // from where the consumer stands.
-    void retry() {
-        std::lock_guard<std::mutex> lk(mutex);
-        if (!eof || fill > 0 || stop || source == nullptr) return;
-        prefetchPos = consumePos;
-        eof = atFileEnd = false;
-        pendingSeek = true;
-        updateCushion();
-        spaceCv.notify_all();
-    }
-
-    // Unblocks a consumer stalled in read() so the decode thread can exit; the
-    // prefetch thread is joined later in shutdown().
-    void abort() {
-        std::lock_guard<std::mutex> lk(mutex);
-        stop = true;
-        updateCushion();
-        dataCv.notify_all();
-        spaceCv.notify_all();
-    }
-
-    void shutdown() {
-        {
-            std::lock_guard<std::mutex> lk(mutex);
-            stop = true;
-            updateCushion();
-            dataCv.notify_all();
-            spaceCv.notify_all();
-        }
-        if (thread.joinable()) thread.join();
-        source.reset();
-        ring.clear();
-        ring.shrink_to_fit();
-        if (reported) {
-            reported = false;
-            netplay::streamClosed();
-        }
-    }
-};
 
 int remote_read(void* opaque, uint8_t* buf, int size) {
     return static_cast<ReadAhead*>(opaque)->read(buf, size);
@@ -6727,7 +6505,7 @@ bool MediaEngine::open(const std::string& path, bool startPaused) {
             impl_->setLastError("cancelled");
             return false;
         }
-        impl_->remoteReader->start(std::move(remote), /*alreadyCounted=*/true);
+        impl_->remoteReader->start(std::move(remote), /*alreadyCounted=*/true, /*video=*/!isAudioFile(path));
         impl_->networkSource.store(true);
         if (impl_->openAborted.load(std::memory_order_acquire)) {
             impl_->abortReader();
