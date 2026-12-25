@@ -423,6 +423,8 @@ void ThumbnailCache::forgetIf(Pred pred) {
     // (Turned pictures' counters: a vault address must not stay. A worker that read one sees it change.)
     for (auto it = invalidations_.begin(); it != invalidations_.end();) it = pred(it->first) ? invalidations_.erase(it) : std::next(it);
     netQueue_.erase(std::remove_if(netQueue_.begin(), netQueue_.end(), pred), netQueue_.end());
+    netPartials_.erase(std::remove_if(netPartials_.begin(), netPartials_.end(), [&](const NetPartial& p) { return pred(p.uri); }),
+                       netPartials_.end());
     // Folder mosaics: a folder that moved / was deleted goes entirely; a member that went is dropped
     // from its folder's roster, whose mosaic is composed again from what is left.
     for (auto it = localFolders_.begin(); it != localFolders_.end();) {
@@ -537,8 +539,11 @@ struct ThumbnailCache::NetRead {
     bool vault = false;
     const std::atomic<bool>* stop = nullptr;
     std::chrono::steady_clock::time_point deadline;
-    int64_t pos = 0;
-    int seeks = 0;
+    int64_t pos = 0;      // where FFmpeg reads
+    int64_t filePos = 0;  // where the remote file stands
+    int64_t run = 0;      // read there in one go so far
+    NetPartial kept;
+    int seeks = 0;        // jumps in the remote file
     // Why it ended early: 1 a network video needs the link (no cushion), 2 stopped / vault locked, 3 too slow, 4 read error.
     int why = 0;
     // The decode slot (shared with the local worker) is held by this thumbnail now. Never while waiting
@@ -581,8 +586,56 @@ struct ThumbnailCache::NetRead {
     static int readCb(void* opaque, uint8_t* buf, int size) {
         auto* n = static_cast<NetRead*>(opaque);
         if (n->cancelled()) return AVERROR_EXIT;
+        if (size <= 0) return 0;
+        int64_t next = -1;                   // the first kept piece beyond pos
+        NetPartial::Piece* onto = nullptr;  // the piece that ends at pos
+        for (NetPartial::Piece& p : n->kept.pieces) {
+            if (n->pos >= p.at && n->pos < p.end()) {
+                const int have = static_cast<int>(std::min<int64_t>(size, p.end() - n->pos));
+                std::memcpy(buf, p.data.data() + (n->pos - p.at), static_cast<std::size_t>(have));
+                n->pos += have;
+                return have;
+            }
+            if (p.end() == n->pos) onto = &p;
+            if (p.at > n->pos && (next < 0 || p.at < next)) next = p.at;
+        }
+        const int64_t fileSize = n->file->size();
+        if (fileSize >= 0 && n->pos >= fileSize) return AVERROR_EOF;
+        // A small read at a new place; larger ones once it goes on there (an index of several MB: far fewer trips
+        // to the server).
+        const bool goesOn = n->filePos == n->pos;
+        if (!goesOn) n->run = onto ? static_cast<int64_t>(onto->data.size()) : 0;  // (taken up again: at full size)
+        int64_t want = n->run >= (1 << 20) ? 512 << 10 : n->run >= (256 << 10) ? 256 << 10 : 0;
+        want = std::max<int64_t>(want, size);
+        if (next >= 0) want = std::min(want, next - n->pos);
+        const bool keep = n->kept.bytes + static_cast<std::size_t>(want) <= NetPartial::kMaxBytes;
+        uint8_t* to = buf;
+        std::size_t before = 0;
+        if (keep) {
+            if (!onto) {
+                n->kept.pieces.push_back({n->pos, {}});
+                onto = &n->kept.pieces.back();
+            }
+            before = onto->data.size();
+            onto->data.resize(before + static_cast<std::size_t>(want));
+            to = onto->data.data() + before;
+        } else {
+            want = std::min<int64_t>(want, size);
+        }
         const bool hadSlot = n->ioBegin();
-        const int got = n->file->read(buf, size);
+        int got = -1;
+        if (goesOn || n->file->seek(n->pos)) {
+            if (!goesOn) ++n->seeks;
+            got = n->file->read(to, static_cast<int>(want));
+        }
+        n->filePos = got >= 0 ? n->pos + got : -1;
+        n->run += std::max(0, got);
+        if (keep) {
+            onto->data.resize(before + static_cast<std::size_t>(std::max(0, got)));
+            n->kept.bytes += static_cast<std::size_t>(std::max(0, got));
+            got = std::min(got, size);
+            if (got > 0) std::memcpy(buf, onto->data.data() + before, static_cast<std::size_t>(got));
+        }
         if (!n->ioEnd(hadSlot)) return AVERROR_EXIT;  // (ended while waiting for the slot)
         if (got < 0) {
             // (A read that failed after the player stopped, a video started or the vault locked meanwhile
@@ -602,12 +655,7 @@ struct ThumbnailCache::NetRead {
         const int64_t target = w == SEEK_SET ? offset : w == SEEK_CUR ? n->pos + offset
                                                       : (w == SEEK_END && size >= 0 ? size + offset : -1);
         if (target < 0 || n->cancelled()) return -1;
-        if (target == n->pos) return target;
-        const bool hadSlot = n->ioBegin();
-        const bool moved = n->file->seek(target);
-        if (!n->ioEnd(hadSlot) || !moved) return -1;
-        ++n->seeks;
-        n->pos = target;
+        n->pos = target;  // (the remote file follows at the next read that is not in memory)
         return target;
     }
     static int interruptCb(void* opaque) { return static_cast<NetRead*>(opaque)->cancelled() ? 1 : 0; }
@@ -2107,9 +2155,12 @@ void ThumbnailCache::netLoop() {
         {
             std::unique_lock<std::mutex> lk(mutex_);
             auto ready = [this] { return stop_.load() || !netQueue_.empty(); };
-            if (pooled && !netCv_.wait_for(lk, std::chrono::milliseconds(kPoolIdleMs), ready)) {
+            if ((pooled || !netPartials_.empty()) && !netCv_.wait_for(lk, std::chrono::milliseconds(kPoolIdleMs), ready)) {
                 // Nothing to do for a while: the kept connection is closed (no idle SSH session on the
                 // server, nor one on a login changed or removed meanwhile).
+                // (Nor what was read for a thumbnail nobody asks for any more.)
+                netPartials_.clear();
+                if (!pooled) continue;
                 pooled = false;
                 lk.unlock();
                 remoteDropIdleConns();
@@ -2132,7 +2183,17 @@ void ThumbnailCache::netLoop() {
             // could read a freed string: the crash after leaving a folder or stopping a network video.)
             auto pick = netQueue_.begin();
             bool picked = false;
-            for (auto it = netQueue_.begin(); it != netQueue_.end();) {
+            // Cards and strip items in view that were made before come first, all of them: a look on the disk each,
+            // instead of waiting behind one that has to be read. (They stand at the front of the queue.)
+            for (auto it = netQueue_.begin(); it != netQueue_.end(); ++it) {
+                const auto info = netInfo_.find(*it);
+                if (info == netInfo_.end() || info->second.highMs == 0 || now - info->second.highMs >= kLocalVisibleMs) break;
+                if (info->second.diskTried || cache_.count(*it) != 0) continue;
+                pick = it;
+                picked = diskOnly = true;
+                break;
+            }
+            for (auto it = netQueue_.begin(); !picked && it != netQueue_.end();) {
                 const auto info = netInfo_.find(*it);
                 if (info == netInfo_.end() || now - info->second.askedMs > kNetForgetMs) {
                     netQueued_.erase(*it);
@@ -2255,9 +2316,23 @@ void ThumbnailCache::handleRemote(const std::string& key, long long keySize, lon
     net.vault = vault;
     net.stop = &stop_;
     net.owner = this;
+    net.kept.uri = uri;
+    net.kept.size = size;
+    net.kept.mtime = mtime;
     const auto t0 = std::chrono::steady_clock::now();
+    const auto keepPart = [&] {  // (with mutex_ held) cut short: what was read stays for the next try
+        if (net.why != 1 || net.kept.bytes == 0 || (vault && !vaultcrypto::hasKey())) return;
+        netPartials_.push_back(std::move(net.kept));
+        while (netPartials_.size() > NetPartial::kMaxFiles) netPartials_.pop_front();
+    };
     {
         std::lock_guard<std::mutex> lk(mutex_);
+        for (auto it = netPartials_.begin(); it != netPartials_.end(); ++it) {
+            if (it->uri != uri) continue;
+            if (it->size == size && it->mtime == mtime) net.kept = std::move(*it);
+            netPartials_.erase(it);
+            break;
+        }
         ++netStats_.opened;
         net.deadline = t0 + std::chrono::milliseconds(netDeadlineMs_);
     }
@@ -2267,6 +2342,7 @@ void ThumbnailCache::handleRemote(const std::string& key, long long keySize, lon
     net.file = openRemoteMedia(uri, err, /*smallReads=*/true, [&net] { return net.cancelled(); });
     if (!net.file && (net.why == 1 || net.why == 2)) {
         std::lock_guard<std::mutex> lk(mutex_);  // (stopped while opening: as below, not a failure)
+        keepPart();
         ++netStats_.interrupted;
         if (!(vault && !vaultcrypto::hasKey())) netItems_[key].result = 4;
         return;
@@ -2292,6 +2368,7 @@ void ThumbnailCache::handleRemote(const std::string& key, long long keySize, lon
         // A network video started (or the player stops / the vault locked): not a failure. Asked for
         // again while it is still listed, and made once the video has its cushion again.
         std::lock_guard<std::mutex> lk(mutex_);
+        keepPart();
         ++netStats_.interrupted;
         netStats_.bytes += item.bytes;
         if (!(vault && !vaultcrypto::hasKey())) {

@@ -34,6 +34,9 @@ public:
     virtual int64_t size() const = 0;
     virtual int read(uint8_t* buf, int n) = 0;  // <0 error, 0 eof
     virtual bool seek(int64_t pos) = 0;
+    // The most to ask the server for in one go from the next read on (a WebDAV read returns nothing before all of it
+    // is there; the others read piece by piece).
+    virtual void limitRequest(int64_t) {}
     // File name the server suggests (Content-Disposition; http(s) only), else "".
     virtual std::string fileName() const { return {}; }
     // Bytes that came over the network so far, read-ahead included (-1: not counted).
@@ -140,7 +143,7 @@ int openStreams();
 // the network, or every open stream has its cushion (cushionOn .. cushionOff: its read-ahead is well filled, or holds
 // the rest of the file; none while its server fails). The work then takes short turns with it: libsmbclient takes one call at a time in
 // the whole process (util/smb_lock.hpp; its thread switch smbc_thread_posix is declared but not in the library), and
-// a thumbnail costs about 0.1 s and 150 KB on a home network against 64 MiB of cushion. A stream that opens, seeks
+// a thumbnail costs about 0.1 to 1 s on a home network against 4 s of cushion (ReadAhead). A stream that opens, seeks
 // or runs low has none: background reads stop at their next step.
 // Until 2026-12-25 they waited for as long as a network stream was open.
 void cushionOn();

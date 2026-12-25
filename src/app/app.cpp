@@ -1608,8 +1608,19 @@ void App::finishLoadMedia(int slot, const std::string& playlistError) {
             }
             return;
         }
+        // Another video of the playlist was tapped on the filmstrip while this one was opening: that one plays then.
+        std::string step = sc.videoPlaylist && why != "cancelled" && !actionMenu_.visible ? sc.stepPath : std::string();
+        if (!step.empty() && looksImmersive(step) && otherScreensOpen(slot)) step.clear();  // (it would have to ask)
+        std::vector<std::string> stepList = step.empty() ? std::vector<std::string>{} : sc.folderVideos;
         closeMedia(slot);
         PIXELVR_LOG_WARN("Failed to open (%s): %s", log::shown(why).c_str(), log::shown(VaultManager::forLog(path)).c_str());
+        if (!step.empty()) {
+            pendingPlayFolderPath_ = step;
+            pendingPlayFolderList_ = std::move(stepList);
+            loadMedia(step, slot);
+            if (lastLoadFailed_) clearPendingPlayFolder();
+            return;
+        }
 #ifdef PIXELVR_HAVE_FREETYPE
         if (why != "cancelled") {
             // Say so in the file browser instead of silently doing nothing.
@@ -1729,7 +1740,9 @@ void App::finishLoadMedia(int slot, const std::string& playlistError) {
     // Dimension-based detection can turn a file immersive only after opening:
     // move it to the main screen in that case.
     if (slot > 0 && proj != VulkanRenderer::ProjectionMode::Flat) {
-        // A Play Folder playlist goes along (the main screen takes it up as a Play Folder start).
+        // A Play Folder playlist goes along (the main screen takes it up as a Play Folder start), and the video
+        // tapped on the filmstrip meanwhile.
+        const std::string step = sc.videoPlaylist ? sc.stepPath : std::string();
         if (sc.videoPlaylist && !sc.folderVideos.empty()) {
             pendingPlayFolderPath_ = path;
             pendingPlayFolderList_ = std::move(sc.folderVideos);
@@ -1748,6 +1761,7 @@ void App::finishLoadMedia(int slot, const std::string& playlistError) {
         renderer_.setScreenPlacement(slot, freed);
         leaveArrangement(slot);
         loadMedia(path, 0);
+        if (!step.empty() && screens_[0].opening && screens_[0].videoPlaylist) screens_[0].stepPath = step;
         return;
     }
     if (sameFile && sc.stereo == 3 && !sc.engine.frameSequential()) {
@@ -4571,9 +4585,11 @@ void App::playPlaylistItem(int slot, const std::string& target) {
     // The Iris decoder does not survive hardware sessions opened and closed in quick succession (an 8K
     // one least of all: see the slideshow clips), so a step waits until the video playing now has been
     // open a moment. updateStalls() plays it then; further taps step on from it.
-    if (sc.open && std::chrono::steady_clock::now() - sc.openedAt < kPlaylistStepGap) {
+    // The same while one is still opening (a tap on the filmstrip, which stays on show meanwhile).
+    // (Not one that waits for a cancelled open to let go: that one is simply replaced.)
+    if ((sc.opening && !sc.hasDeferredLoad) || (sc.open && std::chrono::steady_clock::now() - sc.openedAt < kPlaylistStepGap)) {
         sc.stepPath = target;
-        renderer_.setScreenTitle(slot, "Loading...", 2.0f);
+        if (!sc.opening) renderer_.setScreenTitle(slot, "Loading...", 2.0f);
         return;
     }
     sc.stepPath.clear();
@@ -12077,20 +12093,23 @@ int App::run() {
                 // Prioritize visible cards on current page so their thumbnails decode immediately
                 const int visFirst = renderer_.browserFirst();
                 const int visibleSlots = (renderer_.browserViewMode() == VulkanRenderer::BrowserViewMode::BigCards) ? 6 : 12;
-                for (int s = 0; s < visibleSlots; ++s) {
+                // A local folder's card: its mosaic (the members are asked for here, only for cards on screen).
+                // (Also when the scan found no media: the folder's cached mosaic may be from when it had some —
+                // asking with the empty roster drops it.) First to last: these queue up one behind the other.
+                for (int idx = std::max(0, visFirst); idx < visFirst + visibleSlots && idx < static_cast<int>(browser_.entries().size()); ++idx) {
+                    const auto& e = browser_.entries()[idx];
+                    if (e.isDir && !e.inShare && !isRemotePath(e.path) && !e.path.empty()) {
+                        thumbnailCache_.requestLocalFolder(e.path, e.previewMembers, e.mtime, /*highPriority=*/true);
+                    }
+                }
+                // Last to first: each one asked for here goes to the front of the queue, so they come in reading order.
+                for (int s = visibleSlots - 1; s >= 0; --s) {
                     const int idx = visFirst + s;
                     if (idx >= 0 && idx < static_cast<int>(browser_.entries().size())) {
                         const auto& e = browser_.entries()[idx];
                         const std::string thumbTarget = !e.previewPath.empty()
                             ? e.previewPath
                             : (e.isVideo ? e.path : "");
-                        // A local folder's card: its mosaic (the members are asked for here, only for
-                        // cards on screen). No media found by the scan: nothing to compose.
-                        // (Also when the scan found no media: the folder's cached mosaic may be from when
-                        // it had some — asking with the empty roster drops it.)
-                        if (e.isDir && !e.inShare && !isRemotePath(e.path) && !e.path.empty()) {
-                            thumbnailCache_.requestLocalFolder(e.path, e.previewMembers, e.mtime, /*highPriority=*/true);
-                        }
                         if (!thumbTarget.empty() && !isRemotePath(thumbTarget)) {
                             thumbnailCache_.request(thumbTarget, /*highPriority=*/true);
                         } else if (thumbTarget == e.path && isRemotePath(thumbTarget)) {

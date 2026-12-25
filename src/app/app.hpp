@@ -1391,6 +1391,7 @@ private:
     float filmstripLastX_ = 0.0f;
     int filmstripStickDir_ = 0;  // the stick's strip-scroll latch (one slide per push)
     std::chrono::steady_clock::time_point filmstripTickAt_{};  // the strip's last frame (its glide's time step)
+    std::chrono::steady_clock::time_point filmstripAheadAt_{};  // when the items beyond the edges are asked for again
     void pictureToggleSlideshow(int slot);
     void pictureTurn(int slot, int quarterTurnsCw);
     void pictureShowLoaded(int slot);             // hands the decoded picture to the renderer

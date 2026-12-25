@@ -39,7 +39,9 @@ struct ReadAhead {
     static constexpr std::size_t kChunk = 256u << 10;      // network reads
     static constexpr std::size_t kKeepBehind = 32u << 20;  // played part kept (at most an eighth of the ring)
     static constexpr std::size_t kFastFill = 64u << 20;    // read as fast as it comes; beyond that with short breaks
-    static constexpr std::size_t kCushion = 64u << 20;     // (netplay) from here a stream can spare the link; half: no more
+    static constexpr std::size_t kCushion = 64u << 20;     // (netplay) from here a stream can spare the link; three quarters: no more
+    static constexpr int kCushionSec = 4;                  // ... or this much playing time, once its data rate is known
+    static constexpr std::size_t kMinCushion = 12u << 20;  // (at least)
     static constexpr std::size_t kStayBytes = 1u << 20;    // read at the new place: a jump, no index lookup
     static constexpr int kStayMs = 500;
 
@@ -96,6 +98,7 @@ struct ReadAhead {
         side_.cap = sideBytes > 0 && cap >= 4 * sideBytes ? sideBytes : 0;
         side_.reset(0);
         act_ = &main_;
+        rate_ = 0.0;
         chunk_ = std::min(kChunk, std::max<std::size_t>(1, (side_.cap ? side_.cap : cap) / 4));
         consumePos_ = 0;
         ++gen_;
@@ -174,6 +177,14 @@ struct ReadAhead {
         needSeek_ = true;
         updateCushion();
         spaceCv_.notify_all();
+    }
+
+    // How long the file plays, once that is known (0: it is not): with its size, its data rate. A cushion is then a
+    // playing time instead of a fixed size, so a stream spares the link soon after a jump.
+    void setLength(double seconds) {
+        std::lock_guard<std::mutex> lk(mutex_);
+        rate_ = seconds > 0.0 && fileSize_ > 0 ? std::min(static_cast<double>(fileSize_) / seconds, 1e9) : 0.0;
+        updateCushion();
     }
 
     // Unblocks a consumer stalled in read() so the decode thread can exit; the read-ahead thread is joined later in
@@ -260,12 +271,18 @@ private:
         needSeek_ = true;
     }
 
+    // (mutex held) What a full cushion is for this stream.
+    std::size_t enough() const {
+        std::size_t n = std::min(kCushion, main_.cap / 8 * 5);
+        if (rate_ > 0.0) n = std::min(n, std::max(kMinCushion, static_cast<std::size_t>(rate_ * kCushionSec)));
+        return n;
+    }
     // (mutex held) Tells netplay whether this stream can spare the network for a moment: enough read ahead, or the
-    // rest of the file; kept until half of that is gone. Never at a place it may only be looking something up.
+    // rest of the file; kept until a quarter of that is gone. Never at a place it may only be looking something up.
     void updateCushion() {
-        const std::size_t enough = std::min(kCushion, main_.cap / 8 * 5);
+        const std::size_t full = enough();
         const bool on = reported_ && !stop_ && !failing_ && act_ == &main_ &&
-                        ((act_->eof && act_->atEnd) || (!act_->eof && fill() >= (cushioned_ ? enough / 2 : enough)));
+                        ((act_->eof && act_->atEnd) || (!act_->eof && fill() >= (cushioned_ ? full / 4 * 3 : full)));
         setCushion(on);
     }
     void setCushion(bool on) {
@@ -310,8 +327,9 @@ private:
                 spaceCv_.wait(lk);
                 continue;
             }
-            if (act_ == &main_ && fill() >= kFastFill && !paced_) {
-                // Enough for the moment: the rest comes with short breaks, for the link, the server and the SMB lock.
+            if (act_ == &main_ && fill() >= std::min(kFastFill, enough()) && !paced_) {
+                // Enough for the moment: the rest comes with short breaks, for the link, the server and the SMB lock (a
+                // thumbnail waiting for it gets no turn from a reader that takes it again at once).
                 paced_ = true;
                 spaceCv_.wait_for(lk, std::chrono::milliseconds(4));
                 continue;
@@ -321,6 +339,7 @@ private:
             const uint64_t gen = gen_;
             const int64_t pos = w->high;
             const bool doSeek = needSeek_;
+            const int64_t most = static_cast<int64_t>(enough() / 4);  // (one request never takes long next to the cushion)
             needSeek_ = false;
             if (errorGen != gen) readErrors = 0;
             lk.unlock();
@@ -328,6 +347,7 @@ private:
             {
                 netplay::Waiting busy;  // until it is back, however long it takes (or waits for the SMB lock)
                 if (doSeek) source_->seek(pos);  // (a WebDAV / SFTP seek may go to the server)
+                source_->limitRequest(most);
                 n = source_->read(chunk.get(), static_cast<int>(chunk_));
             }
             lk.lock();
@@ -388,6 +408,7 @@ private:
     bool reported_ = false;      // counted in netplay (start .. shutdown)
     bool cushioned_ = false;     // told netplay so
     bool failing_ = false;       // the last network read failed
+    double rate_ = 0.0;          // bytes a second it plays at (0: not known)
     std::size_t chunk_ = kChunk;
     std::size_t counted_ = 0;    // of ringsInUse()
     int64_t jumpedTo_ = 0;

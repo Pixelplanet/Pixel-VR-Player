@@ -1503,6 +1503,7 @@ public:
     int64_t bytesFetched() const override { return fetched_; }
     std::string fileName() const override { return uri_.url.empty() ? std::string() : dispositionFileName(disposition_); }
 
+    void limitRequest(int64_t bytes) override { rangeMax_ = std::clamp(bytes, kDavRange, kDavRangeMax); }
     int read(uint8_t* out, int n) override {
         if (n <= 0) return 0;
         if (pos_ >= size_) return 0;
@@ -1512,7 +1513,7 @@ public:
             // After a jump (seeking in playback) start small again for a quick answer.
             // Small reads (thumbnails): 256 KiB after a jump, at most 4 MB.
             const bool sequential = !chunk_.empty() && pos_ == chunkOff_ + static_cast<int64_t>(chunk_.size());
-            rangeLen_ = sequential ? std::min<int64_t>(rangeLen_ * 2, small_ ? kDavSmallRangeMax : kDavRangeMax)
+            rangeLen_ = sequential ? std::min<int64_t>(rangeLen_ * 2, small_ ? kDavSmallRangeMax : rangeMax_)
                                    : (small_ ? kDavSmallRange : kDavRange);
             const int64_t want = std::min<int64_t>(rangeLen_, size_ - pos_);
             std::string e;
@@ -1599,6 +1600,7 @@ private:
     int64_t chunkOff_ = 0;
     std::string chunk_;
     int64_t rangeLen_ = kDavRange;  // grows while reading sequentially
+    int64_t rangeMax_ = kDavRangeMax;
     bool small_ = false;
     int64_t fetched_ = 0;
 };

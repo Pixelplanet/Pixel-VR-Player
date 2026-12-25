@@ -2222,6 +2222,54 @@ void thumbPlaybackTests() {
     }
 }
 
+// A thumbnail that is cut short by a jump in the playing video goes on from what it had read.
+void thumbResumeTests() {
+    const std::string tag = "thumbs/resume: ";
+    for (const char* id : {"smb-secure", "sftp", "dav"}) {
+        const auto t = std::find_if(gTargets.begin(), gTargets.end(), [&](const Target& x) { return x.id == id; });
+        if (t == gTargets.end()) continue;
+        Browser lb;
+        const std::vector<Browser::Entry> longs = videoRows(lb, t->base + "/Long Clips");
+        const Browser::Entry* k4 = findRow(longs, "long 4k.mp4");
+        if (!k4) {
+            skip(tag + id, "Long Clips not listed");
+            continue;
+        }
+        int64_t whole = 0;
+        std::vector<uint8_t> want;
+        {
+            clearThumbDir();
+            ThumbnailCache tc;
+            fetchThumbs(tc, {*k4}, 30);
+            ThumbnailCache::NetItem it;
+            if (tc.netItem(k4->path, it)) whole = it.bytes;
+            tc.get(k4->path, want);
+        }
+        int64_t first = 0, rest = 0;
+        bool same = false;
+        for (int attempt = 0; attempt < 40 && first == 0; ++attempt) {
+            clearThumbDir();
+            ThumbnailCache tc;
+            tc.requestRemote(k4->path, k4->size, k4->mtime, true);
+            const auto t0 = Clock::now();
+            while (tc.netStats().opened == 0 && since(t0) < 5) std::this_thread::yield();
+            std::this_thread::sleep_for(std::chrono::milliseconds(1 + attempt));
+            netplay::streamOpened();
+            ThumbnailCache::NetItem it;
+            for (const auto t1 = Clock::now(); !tc.netItem(k4->path, it) && since(t1) < 10;) nap(1);
+            netplay::streamClosed();
+            if (it.result != 4 || it.bytes <= 0) continue;
+            first = it.bytes;
+            fetchThumbs(tc, {*k4}, 30);
+            std::vector<uint8_t> px;
+            same = tc.get(k4->path, px) && px == want;
+            if (tc.netItem(k4->path, it)) rest = it.bytes;
+        }
+        check(first > 0 && same && whole > 0 && first + rest <= whole + (64 << 10), tag + id + ": cut short, it goes on where it was",
+              std::to_string(first / 1024) + " KiB, then " + std::to_string(rest / 1024) + "; in one go " + std::to_string(whole / 1024));
+    }
+}
+
 // The worker's queue: a queued file nobody asks for any more (the folder was left) is dropped after 10 s;
 // an unreadable file is not read again until it changes; the SSH connection kept for the next SFTP
 // thumbnail is closed after 20 s without work.
@@ -5091,6 +5139,7 @@ int main(int argc, char** argv) {
             if (have(id)) thumbLoginTests(target(id));
         }
         thumbPlaybackTests();
+        thumbResumeTests();
         if (have("dav")) thumbStallTests();
         if (have("dav")) thumbOpeningTests();
         if (have("dav")) thumbLocalTests();

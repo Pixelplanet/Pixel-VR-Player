@@ -128,6 +128,21 @@ public:
 
 private:
     struct NetRead;
+    // The parts of a share's file read for its thumbnail, kept while it is made and, when that is cut short, for the
+    // next try (a large film's index alone is several MB).
+    struct NetPartial {
+        static constexpr std::size_t kMaxBytes = 24u << 20;  // per file; what is read beyond it is not kept
+        static constexpr std::size_t kMaxFiles = 3;
+        struct Piece {
+            int64_t at = 0;
+            std::vector<uint8_t> data;
+            int64_t end() const { return at + static_cast<int64_t>(data.size()); }
+        };
+        std::string uri;
+        long long size = 0, mtime = 0;
+        std::vector<Piece> pieces;
+        std::size_t bytes = 0;
+    };
     void workerLoop();
     void netLoop();
     void requestNet(const std::string& uri, long long size, long long mtime, bool highPriority, bool folder);
@@ -268,6 +283,9 @@ private:
     std::unordered_map<std::string, std::string> netMemberFolder_;
     std::string netCurrent_;  // being made now (not queued again meanwhile)
     NetStats netStats_;
+    // What was read for thumbnails that were cut short (a jump in the playing video): the next try goes on from
+    // it instead of from the start. A few, in memory only, gone after a while; a vault share's when it locks.
+    std::deque<NetPartial> netPartials_;
     int netDeadlineMs_ = 30'000;     // a thumbnail that takes longer is given up (stalled or very slow server)
     int64_t netRetryMs_ = 5 * 60'000;  // a network failure is tried again after this long
     std::condition_variable netCv_;

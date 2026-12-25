@@ -1111,7 +1111,8 @@ void App::updateFilmstrip(int slot) {
     VR::Filmstrip f;
     // (One item is no row to choose from: a folder holding a single movie, a picture opened alone.)
     const bool pic = sc.picture && sc.open && sc.show.count() > 1;
-    const bool vids = !sc.picture && sc.open && sc.videoPlaylist && sc.folderVideos.size() > 1;
+    // (While the next video of the playlist opens too: the strip stays where it is, as the dock does.)
+    const bool vids = !sc.picture && (sc.open || sc.opening) && sc.videoPlaylist && sc.folderVideos.size() > 1;
     if (!pic && !vids) {
         if (filmstripSlot_ != -1 || filmstrip_.count() != 0) {
             filmstrip_.reset(0, VR::kFilmstripStripW, VR::kFilmstripGap, VR::kFilmstripCellW);
@@ -1126,7 +1127,8 @@ void App::updateFilmstrip(int slot) {
     if (pic) {
         current = sc.show.index();
     } else {
-        const auto it = std::find(items.begin(), items.end(), sc.path);
+        // (A step that waits for its turn is the current one already.)
+        const auto it = std::find(items.begin(), items.end(), sc.stepPath.empty() ? sc.path : sc.stepPath);
         if (it != items.end()) current = static_cast<int>(it - items.begin());
     }
     if (current < 0) {
@@ -1209,6 +1211,10 @@ void App::updateFilmstrip(int slot) {
         it.index = idx;
         it.x = filmstrip_.itemX(idx);
         shapeOf(idx, it.hw, it.hh);
+        f.items.push_back(it);
+    }
+    // Asks for an item's thumbnail; false: it cannot be asked for now, and there is none yet.
+    const auto ask = [&](const std::string& path, bool inView) {
         bool have = true;
         if (isRemotePath(path)) {
             // A share's thumbnail is keyed by size + date from the listing (an extra network read is
@@ -1221,31 +1227,44 @@ void App::updateFilmstrip(int slot) {
                 }
             }
             if (entry != nullptr) {
-                thumbnailCache_.requestRemote(path, entry->size, entry->mtime, /*highPriority=*/true);
+                thumbnailCache_.requestRemote(path, entry->size, entry->mtime, inView);
             } else if (const auto key = folderPlayThumbKeys_.find(path); key != folderPlayThumbKeys_.end()) {
                 // A folder played from its own card inside a share: the browser lists the parent, so
                 // the listing from Play Folder is the size / date this item's thumbnail is keyed by.
-                thumbnailCache_.requestRemote(path, key->second.first, key->second.second, /*highPriority=*/true);
+                thumbnailCache_.requestRemote(path, key->second.first, key->second.second, inView);
             } else {
                 // No listing data: never start an unkeyed network read, but keep a thumbnail this cell
                 // already has (e.g. the browser was closed meanwhile).
                 have = renderer_.filmstripThumbnailReady(path);
             }
         } else {
-            thumbnailCache_.request(path, /*highPriority=*/true);  // local or vault
+            thumbnailCache_.request(path, inView);  // local or vault
         }
-        it.hasThumb = have;
-        f.items.push_back(it);
-    }
-    // The items first, then the uploads: the renderer keeps the textures of the items handed over and
-    // reuses another one's, and a texture belongs to its item (a slide or a drag re-uploads nothing).
-    renderer_.setFilmstrip(f);
-    // Nearest the strip's centre first (what is in view before what is about to come in).
+        return have;
+    };
+    // Nearest the strip's centre first: what is in view before what is about to come in.
     std::vector<int> order(f.items.size());
     for (std::size_t i = 0; i < order.size(); ++i) order[i] = static_cast<int>(i);
     std::sort(order.begin(), order.end(), [&](int a, int b) {
         return std::fabs(f.items[static_cast<std::size_t>(a)].x) < std::fabs(f.items[static_cast<std::size_t>(b)].x);
     });
+    // (Each one asked for goes to the front of the queue, so the nearest is asked for last.)
+    for (auto oi = order.rbegin(); oi != order.rend(); ++oi) {
+        VR::FilmstripItem& it = f.items[static_cast<std::size_t>(*oi)];
+        it.hasThumb = ask(it.key, true);
+    }
+    // Then, behind everything in view, the ones a scroll brings in next.
+    if (now >= filmstripAheadAt_ && !f.items.empty()) {
+        filmstripAheadAt_ = now + std::chrono::seconds(1);
+        constexpr int kAhead = 16;
+        for (int i = 1; i <= kAhead; ++i) {
+            if (last + i < n) ask(items[static_cast<std::size_t>(last + i)], false);
+            if (first - i >= 0) ask(items[static_cast<std::size_t>(first - i)], false);
+        }
+    }
+    // The items first, then the uploads: the renderer keeps the textures of the items handed over and
+    // reuses another one's, and a texture belongs to its item (a slide or a drag re-uploads nothing).
+    renderer_.setFilmstrip(f);
     int uploads = 0;  // (a few new thumbnails a frame at most: the strip never stalls the view)
     for (const int oi : order) {
         if (uploads >= 2) break;

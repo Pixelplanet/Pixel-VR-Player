@@ -229,6 +229,43 @@ int main() {
         check(ok, "a seek to the same place tries again too");
         r.shutdown();
     }
+    // The cushion as a playing time: soon there for a film, later for a larger data rate, gone at half of it.
+    {
+        Server s;
+        const int64_t size = 900 * kMb;
+        const auto cushionAt = [&](double seconds) {  // MB read when background work may first read
+            ReadAhead r;
+            s.usPerRead = 1000;
+            const int64_t f0 = s.fetched.load();
+            r.start(std::make_unique<FakeFile>(s, size), false, true);
+            if (seconds > 0) r.setLength(seconds);
+            for (const auto t = Clock::now(); since(t) < 20 && !netplay::backgroundMayRead();) std::this_thread::yield();
+            const int64_t got = s.fetched.load() - f0;
+            s.usPerRead = 0;
+            r.shutdown();
+            return static_cast<double>(got) / kMb;
+        };
+        const double film = cushionAt(900), vr = cushionAt(90), unknown = cushionAt(0), huge = cushionAt(9);
+        check(film >= 11.9 && film < 20 && vr >= 39.9 && vr < 52 && unknown >= 63.9 && huge >= 63.9 && huge < 80,
+              "the cushion is 4 s of playing time, 12 to 64 MB", std::to_string(film) + ", " + std::to_string(vr) + ", " +
+                  std::to_string(unknown) + ", " + std::to_string(huge) + " MB");
+        ReadAhead r;
+        r.start(std::make_unique<FakeFile>(s, size), false, false, 32u * kMb);  // (4 MB of it behind the reader)
+        r.setLength(900);
+        int64_t at = 0;
+        bool ok = readOk(r, at, kMb, size);
+        quiet(s);
+        s.usPerRead = 3000000;  // (nothing more comes for now)
+        const int64_t high = s.fetched.load();
+        nap(20);
+        const int64_t left = 31 * kMb;  // what is ahead of the reader
+        ok = readOk(r, at, left - 11 * kMb, size) && ok;
+        const bool still = netplay::backgroundMayRead();
+        ok = readOk(r, at, 5 * kMb, size) && ok;
+        check(ok && still && !netplay::backgroundMayRead(), "it is kept until a quarter of it is gone", mb(high));
+        s.usPerRead = 0;
+        r.shutdown();
+    }
     // A file that is still being written: a skip back asks again where it ended.
     {
         Server s;

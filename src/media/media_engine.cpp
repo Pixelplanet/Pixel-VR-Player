@@ -511,7 +511,7 @@ namespace {
 // libsmbclient's wait for a connection or an answer, for background work (thumbnail opens and listings)
 // that holds the SMB lock; playback keeps libsmbclient's own 20 s.
 constexpr int kBackgroundSmbTimeoutMs = 5000;
-// ... and while something plays from the network: less than its cushion lasts.
+// ... and while something plays from the network: less than its cushion lasts (3 s of it at least: ReadAhead).
 constexpr int kBesidePlaybackSmbTimeoutMs = 1500;
 int backgroundSmbTimeoutMs() { return netplay::openStreams() > 0 ? kBesidePlaybackSmbTimeoutMs : kBackgroundSmbTimeoutMs; }
 #ifdef PIXELVR_HAVE_SMB
@@ -6410,6 +6410,7 @@ static void prepareAudioSource(AudioSource& s, const NextTrackOptions& opts) {
     if (s.codec->sample_rate <= 0 || s.codec->ch_layout.nb_channels <= 0) return finish(NS::Failed, "no format");
     s.tb = as->time_base;
     s.duration = s.format->duration > 0 ? s.format->duration / static_cast<double>(AV_TIME_BASE) : 0.0;
+    if (s.network) s.reader->setLength(s.duration);
     s.formatStart = s.format->start_time != AV_NOPTS_VALUE ? static_cast<double>(s.format->start_time) / AV_TIME_BASE : 0.0;
     if (opts.maxDurationSec > 0.0 && (s.duration <= 0.0 || s.duration >= opts.maxDurationSec)) {
         return finish(NS::Declined, "long or of unknown length");
@@ -6783,6 +6784,7 @@ bool MediaEngine::open(const std::string& path, bool startPaused) {
         impl_->duration = (impl_->format->duration > 0)
                               ? impl_->format->duration / static_cast<double>(AV_TIME_BASE)
                               : 0.0;
+        if (impl_->networkSource.load()) impl_->remoteReader->setLength(impl_->duration);
         impl_->decodedCount.store(0);
         PIXELVR_LOG_INFO("MediaEngine: %s  audio only  %.1fs  cover=%s", shown, impl_->duration,
                          hasCover ? "yes" : "none");
@@ -7069,6 +7071,7 @@ bool MediaEngine::open(const std::string& path, bool startPaused) {
         impl_->duration = (impl_->format->duration > 0)
                               ? impl_->format->duration / static_cast<double>(AV_TIME_BASE)
                               : 0.0;
+        if (impl_->networkSource.load()) impl_->remoteReader->setLength(impl_->duration);
 
         PIXELVR_LOG_INFO("MediaEngine: %s  %dx%d  %.1fs  codec=%s (%s)", shown,
                          impl_->width, impl_->height, impl_->duration, decoder->name,
