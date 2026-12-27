@@ -6325,6 +6325,13 @@ bool App::formatMenuPlaying() const {
     return formatMenuPath_.empty() || ((sc.open || sc.opening) && sc.path == formatMenuPath_);
 }
 
+bool App::formatMenuFisheyeLive() const {
+    // Extra screens stay flat (applyFormat refuses an immersive format there), so the Fisheye row
+    // cannot act at once on a file playing on the selected extra screen: it reads and stores the
+    // remembered entry there, as for a file that is not playing.
+    return formatMenuPlaying() && selectedScreen_ == 0;
+}
+
 int App::formatMenuSwap() {
     if (formatMenuPlaying()) {
         const ScreenState& sc = cur();
@@ -6337,7 +6344,7 @@ int App::formatMenuSwap() {
 }
 
 int App::formatMenuFisheye() {
-    if (formatMenuPlaying()) {
+    if (formatMenuFisheyeLive()) {
         const ScreenState& sc = cur();
         const bool video = (sc.open || sc.opening) && !sc.openAbandoned && !sc.web && !sc.picture;
         if (!video) return -1;
@@ -6379,11 +6386,11 @@ void App::chooseFormatRow(const std::string& opt) {
         const int was = formatMenuFisheye();
         if (was < 0) return;
         const int next = nextFisheyeAngle(was);
-        const bool playing = formatMenuPlaying();
+        const bool playing = formatMenuFisheyeLive();
         const std::string path = playing ? cur().path : formatMenuPath_;
         // The format the new state means: Off is VR180 equirect, an angle a fisheye of it. Turning
         // it on keeps the layout of a VR format or of 3D SBS / TB; from 2D the frame's shape
-        // decides (not playing: the name's layout, else side by side).
+        // decides (not playing: what is remembered, then the name's layout, else side by side).
         LensShape lens;
         if (next > 0) {
             lens.fisheye = true;
@@ -6401,6 +6408,15 @@ void App::chooseFormatRow(const std::string& opt) {
                 stereo = ar >= 1.6f ? 1 : ar <= 0.7f ? 2 : 0;  // the 180 rule: the frame's shape
             }
 #endif
+        }
+        if (stereo < 0 && !VaultManager::isPrivatePath(path)) {
+            // Not playing (or playing on an extra screen): a format remembered for the file keeps
+            // its layout (a VR format or a 3D SBS / TB choice; frame-sequential has no half to keep).
+            const PlaybackMemory::Entry* rem = playbackMemory_.find(path);
+            if (rem != nullptr && rem->projection >= 0 && rem->stereo >= 0 && rem->stereo != 3 &&
+                (rem->projection != 0 || rem->stereo != 0)) {
+                stereo = rem->stereo;
+            }
         }
         if (stereo < 0) {
             VulkanRenderer::ProjectionMode p = VulkanRenderer::ProjectionMode::Flat;
@@ -6424,7 +6440,8 @@ void App::chooseFormatRow(const std::string& opt) {
                 playbackMemory_.save();
             }
         } else if (!formatMenuPath_.empty()) {
-            // A file picked in the browser that is not on the selected screen: remembered for its next play.
+            // A file picked in the browser that is not on the selected screen (or playing on an
+            // extra screen, which stays flat): remembered for its next play.
             formatStoredOnly_ = true;
             if (!VaultManager::isPrivatePath(formatMenuPath_)) {
                 playbackMemory_.setFormat(formatMenuPath_, 2, stereo, lens,

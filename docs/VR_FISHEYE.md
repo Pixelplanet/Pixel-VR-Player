@@ -297,6 +297,10 @@ Seen on the way, separate fixes, not part of this:
 - Right-left files (Matroska, `vexu`): the invert flag is ignored, so the eyes are swapped. A fix must not swap
   again for people who already set Swap by hand.
 - `_3DV` (top-bottom) is read as side by side, because it contains `3d`.
+- Squeezed eyes (half-SBS / half-TB files, non-square pixels): the sphere path measures the circle across the
+  eye's coded width (section 10, `eyeW` / `eyeH` in texels), so the 960x1920 half of a 1920x1920 pair draws
+  stretched. The half-layout meaning is dropped in the flat path too; a fix needs the eye's display aspect
+  plumbed to the shader.
 
 ## 15. Only real files in the headset can judge
 

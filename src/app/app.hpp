@@ -437,6 +437,9 @@ private:
     bool formatStoredOnly_ = false;
     void chooseFormat(int projection, int stereo, const LensShape& lens = LensShape{});
     bool formatMenuPlaying() const;     // that file is on the selected screen
+    // ... and the Fisheye row can act on it at once: only on the main screen (extra screens stay
+    // flat, applyFormat refuses them), so there the row reads and stores the remembered entry.
+    bool formatMenuFisheyeLive() const;
     int formatMenuSwap();               // its eyes swapped: 0 / 1, -1 = not 3D (no such row)
     // The Fisheye row's state: the angle it shows (0 = Off), -1 = no such row (a vault file from Files).
     int formatMenuFisheye();
