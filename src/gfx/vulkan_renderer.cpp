@@ -7138,8 +7138,8 @@ void VulkanRenderer::renderLayersAfter(XrContext& xr, const XrView* views, uint3
             addProgressBar();
         } else {
             for (int eye = 0; eye < 2; ++eye) {
-                // (Swap Left/Right Eye is for files with their views stored swapped, not for views made here.)
-                const int half = depth3dEyeHalf(eye, swapEyes_, L.shown3d);
+                // (The swap is for files with their views stored the wrong way round, not for views made here.)
+                const int half = depth3dEyeHalf(eye, swapEyes_[slot], L.shown3d);
                 CompositionLayer e = cl;
                 e.eye = (eye == 0) ? XR_EYE_VISIBILITY_LEFT : XR_EYE_VISIBILITY_RIGHT;
                 // A little is left out along the seam between the two views, and the same at the view's
@@ -12087,7 +12087,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                         }
                         ambPush.stereo[0] = webHere ? 0.0f : static_cast<float>(static_cast<int>(stereo));
                         ambPush.stereo[1] = static_cast<float>(viewIndex);
-                        ambPush.stereo[2] = swapEyes_ ? 1.0f : 0.0f;
+                        ambPush.stereo[2] = swapEyes_[slot] ? 1.0f : 0.0f;
                         ambPush.stereo[3] = curvature;
                         ambPush.extra[0] = ambilightReach_;
                         ambPush.extra[1] = webHere ? 0.0f : letterboxFor(slot);  // glow from the picture, not its bars
@@ -12168,7 +12168,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                     fillCommon(push.conversion, push.range);
                     push.stereo[0] = static_cast<float>(static_cast<int>(stereo));
                     push.stereo[1] = static_cast<float>(viewIndex);
-                    push.stereo[2] = (swapEyes_ && !depth3dActive(slot) ? 1.0f : 0.0f) +  // (as renderLayersAfter)
+                    push.stereo[2] = (swapEyes_[slot] && !depth3dActive(slot) ? 1.0f : 0.0f) +  // (as renderLayersAfter)
                                      std::min(letterboxFor(slot), 0.45f);  // (quad.vert: the bars are left out)
                     push.stereo[3] = curvature;
                     fillDepthPush(slot, push.extra, push.range[3]);
@@ -12328,7 +12328,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                                : (stereo == StereoMode::SideBySide)  ? 1.0f
                                                                      : 0.0f;
                 push.mode[2] = static_cast<float>(viewIndex);
-                push.mode[3] = swapEyes_ ? 1.0f : 0.0f;
+                push.mode[3] = swapEyes_[slot] ? 1.0f : 0.0f;
                 fillCommon(push.conversion, push.range);
                 if (direct) {  // crop the decoder's padding, as for the resolve
                     push.conversion[0] = v.drmUvScaleX;

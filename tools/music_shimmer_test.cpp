@@ -764,13 +764,13 @@ void pictures3d(Rig& rig, const std::string& dir, const Still* given) {
         std::printf("      eyes against the CPU warp: %.2f / %.2f (swapped %.2f / %.2f), against each other %.2f\n", ll, rr, lr, rl,
                     meanDiff(left, right));
         check(ll < 0.5 * lr && rr < 0.5 * rl, n + "each eye gets its own view");
-        r.setSwapEyes(true);  // (for files with swapped views: not for these)
+        r.setSwapEyes(0, true);  // (for files with swapped views: not for these)
         settle(1);
         rig.readBack();
         check(meanDiff(eyeImage(rig, *layerFor(rig, XR_EYE_VISIBILITY_LEFT), w, h), left) < 0.3 &&
                   meanDiff(eyeImage(rig, *layerFor(rig, XR_EYE_VISIBILITY_RIGHT), w, h), right) < 0.3,
-              n + "Swap Left/Right Eye leaves it alone");
-        r.setSwapEyes(false);
+              n + "swapping the eyes leaves it alone");
+        r.setSwapEyes(0, false);
         writePicture(dir + "/" + k.name + "_flat.ppm", flat, w, h);
         writePicture(dir + "/" + k.name + "_left.ppm", left, w, h);
         writePicture(dir + "/" + k.name + "_right.ppm", right, w, h);
@@ -793,13 +793,13 @@ void pictures3d(Rig& rig, const std::string& dir, const Still* given) {
         r.waitIdle();
         const Image a = readImage(*chainOf(rig.eyes[0].handle), 0), b = readImage(*chainOf(rig.eyes[1].handle), 0);
         check(rig.layers.empty() && meanDiff(a.px, b.px) > 1e-4, n + "no layers: 3D in the eye buffers");
-        r.setSwapEyes(true);
+        r.setSwapEyes(0, true);
         settle(3);
         r.waitIdle();
         const Image sa = readImage(*chainOf(rig.eyes[0].handle), 0), sb = readImage(*chainOf(rig.eyes[1].handle), 0);
         check(meanDiff(sa.px, a.px) < 0.1 * meanDiff(a.px, b.px) && meanDiff(sb.px, b.px) < 0.1 * meanDiff(a.px, b.px),
               n + "... not swapped there either");
-        r.setSwapEyes(false);
+        r.setSwapEyes(0, false);
         r.setUiLayerEnabled(true);
         r.setPictureDepthConfig(0, false, p);
         settle(12);
@@ -848,13 +848,13 @@ void pictures3d(Rig& rig, const std::string& dir, const Still* given) {
     check(cl && cr && meanDiff(eyeImage(rig, *cl, 640, 360), eyeImage(rig, *cr, 640, 360)) > 1.0, "a clip in 3D on a picture screen");
     if (cl && cr) {
         const auto clipL = eyeImage(rig, *cl, 640, 360), clipR = eyeImage(rig, *cr, 640, 360);
-        r.setSwapEyes(true);
+        r.setSwapEyes(0, true);
         settle(1);
         rig.readBack();
         check(meanDiff(eyeImage(rig, *layerFor(rig, XR_EYE_VISIBILITY_LEFT), 640, 360), clipL) < 0.3 &&
                   meanDiff(eyeImage(rig, *layerFor(rig, XR_EYE_VISIBILITY_RIGHT), 640, 360), clipR) < 0.3,
-              "Swap Left/Right Eye leaves a converted clip alone");
-        r.setSwapEyes(false);
+              "swapping the eyes leaves a converted clip alone");
+        r.setSwapEyes(0, false);
     }
     r.clearVideoDepth(0);
     r.clearVideo(0);
@@ -2795,6 +2795,137 @@ void headerPictures(Rig& rig, const std::string& dir) {
 }
 }  // namespace
 
+// ---- A video's left and right eye swapped (3D / VR Format menu) ----
+// Its left view is red, the right one blue: which eye sees which, per screen.
+namespace {
+void eyeColours(VulkanRenderer& r, int slot, bool topBottom) {
+    const int w = 1280, h = 720;
+    std::vector<uint8_t> y(static_cast<std::size_t>(w) * h), uv(static_cast<std::size_t>(w) * h / 2);
+    for (int j = 0; j < h; ++j) {
+        for (int i = 0; i < w; ++i) y[static_cast<std::size_t>(j) * w + i] = (topBottom ? j < h / 2 : i < w / 2) ? 90 : 70;
+    }
+    for (int j = 0; j < h / 2; ++j) {
+        for (int i = 0; i < w / 2; ++i) {
+            const bool left = topBottom ? j < h / 4 : i < w / 4;
+            uint8_t* p = &uv[(static_cast<std::size_t>(j) * (w / 2) + i) * 2];
+            p[0] = left ? 90 : 220, p[1] = left ? 220 : 100;
+        }
+    }
+    r.updateVideoTexture(w, h, y.data(), uv.data(), 1, false, slot);
+}
+
+void swappedEyes(Rig& rig, const std::string& dir) {
+    VulkanRenderer& r = rig.r;
+    using Stereo = VulkanRenderer::StereoMode;
+    using Projection = VulkanRenderer::ProjectionMode;
+    r.setControlBar(false);
+    r.setMultiScreen(true, 0);
+    // What the two eyes see along a direction: 'R' red, 'B' blue, '-' neither.
+    Image eyes[2];
+    const auto see = [&](float x, float y) {
+        std::string out;
+        for (int e = 0; e < 2; ++e) {
+            float c[3];
+            rig.eyeLook(e, &eyes[e], {x, y, -1.0f}, [](const CompositionLayer&) { return true; }, c);
+            out += c[0] > 1.5f * c[2] && c[0] > 0.003f ? 'R' : (c[2] > 1.5f * c[0] && c[2] > 0.003f ? 'B' : '-');
+        }
+        return out;
+    };
+    const auto settle = [&] {
+        for (int i = 0; i < 4; ++i) rig.frame(0, 0);
+        rig.readBack();
+        for (int e = 0; e < 2; ++e) eyes[e] = readImage(*chainOf(rig.eyes[e].handle), 0);
+    };
+    const auto expect = [&](const std::string& got, const char* want, const std::string& what) {
+        check(got == want, "swapped eyes: " + what + " (" + got + ")");
+    };
+    const auto swap = [&](bool a, bool b) { r.setSwapEyes(0, a), r.setSwapEyes(1, b), settle(); };
+    for (const Stereo st : {Stereo::SideBySide, Stereo::TopBottom}) {
+        const std::string name = st == Stereo::SideBySide ? "side by side" : "top-bottom";
+        for (int s = 0; s < 2; ++s) {
+            r.setMusicView(s, {});
+            eyeColours(r, s, st == Stereo::TopBottom);
+            VulkanRenderer::ScreenPlacement p;
+            p.active = true;
+            p.center[0] = s == 0 ? -1.2f : 1.2f, p.center[2] = -3.0f;
+            p.scale = 0.6f;
+            p.stereo = st;
+            r.setScreenPlacement(s, p);
+        }
+        r.setStereoMode(st);
+        for (const bool layers : {true, false}) {
+            r.setUiLayerEnabled(layers);
+            const std::string how = name + (layers ? ", layers" : ", in the scene");
+            swap(false, false);
+            check(rig.layers.empty() != layers, "swapped eyes: " + how + ": drawn that way");
+            expect(see(-0.4f, 0) + see(0.4f, 0), "RBRB", how + ": off");
+            swap(false, true);
+            expect(see(-0.4f, 0) + see(0.4f, 0), "RBBR", how + ": the second screen only");
+            swap(true, false);
+            expect(see(-0.4f, 0) + see(0.4f, 0), "BRRB", how + ": the first screen only");
+            // The glow round a screen goes with its picture.
+            r.setAmbilightIntensity(1.0f);
+            settle();
+            expect(see(-0.4f, 0.205f) + see(0.4f, 0.205f), "BRRB", how + ": the glow above them too");
+            r.setAmbilightIntensity(0.0f);
+        }
+        r.setUiLayerEnabled(true);
+        r.setStereoMode(Stereo::Mono);
+        swap(false, false);
+        const std::string plain = see(-0.5f, 0.05f);
+        swap(true, false);
+        check(plain == see(-0.5f, 0.05f) && plain[0] == plain[1], "swapped eyes: a 2D format shows the same with it (" + plain + ")");
+        // 180 / 360: all around, the main screen alone.
+        r.setScreenPlacement(1, {});
+        r.setStereoMode(st);
+        for (const Projection pr : {Projection::Equirect180, Projection::Equirect360}) {
+            r.setProjectionMode(pr);
+            const std::string how = std::string(pr == Projection::Equirect180 ? "180" : "360") + " " + name;
+            swap(false, true);
+            expect(see(0.1f, 0.1f), "RB", how + ": off (on for another screen)");
+            swap(true, false);
+            expect(see(0.1f, 0.1f), "BR", how + ": on");
+        }
+        r.setProjectionMode(Projection::Flat);
+    }
+    swap(false, false);
+    r.setStereoMode(Stereo::Mono);
+    r.clearVideo(1);
+    r.setMultiScreen(false, 0);
+    if (dir.empty()) return;
+
+    // The menu itself, with and without its row.
+    r.setScreenPlacement(0, {});
+    r.clearVideo(0);
+    VulkanRenderer::ActionMenuData m;
+    m.visible = true;
+    m.page = menupage::Format;
+    m.title = "3D / VR Format";
+    m.subtitle = "Sample Video.mkv";
+    for (const float text : {0.9f, 1.0f, 1.6f}) {
+        MusicAppTest::textScale(r, text);
+        for (int row = 0; row < 3; ++row) {
+            m.options = {"2D|Flat, standard video", "3D SBS|Side-by-side 3D", "3D TB|Top-bottom 3D (over-under)",
+                         "3D FS|Frame-sequential 3D (FS3D)", "VR180|180° 2D (mono)", "VR180 3D|180° side-by-side 3D",
+                         "VR360|360° 2D (mono)", "VR360 3D|360° top-bottom 3D", "VR360 SBS|360° side-by-side 3D"};
+            if (row > 0) m.options.push_back(row == 1 ? "Swap Left and Right Eye: Off" : "Swap Left and Right Eye: On");
+            m.options.push_back("Close");
+            m.selectedOption = row == 0 ? 0 : 9;
+            r.setActionMenu(m);
+            for (int i = 0; i < 30; ++i) {
+                rig.frame(0, 0);
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            rig.readBack();
+            writeView(rig, dir + "/format_" + std::to_string(static_cast<int>(text * 100)) + "_" + std::to_string(row) + ".ppm", 0.0f, 0.0f,
+                      20.0f, 1000, 1000);
+        }
+    }
+    MusicAppTest::textScale(r, 1.0f);
+    r.setActionMenu({});
+}
+}  // namespace
+
 // ---- Looking around (the Passthrough Button) ----
 // A made-up living room behind everything, linear light, by where the eye looks.
 void roomAt(float tx, float ty, float out[3]) {
@@ -3045,11 +3176,12 @@ int main(int argc, char** argv) {
     // (browser_host.cpp re-runs /proc/self/exe with "--pvr-browser" to be the browser helper; a test
     // binary is not one: exit at once instead of running the suite again with that as the scratch dir.)
     if (argc > 1 && std::string(argv[1]) == "--pvr-browser") return 0;
-    std::string outDir, dockDir, pictureDir, statsDir, libraryDir, barDir, headerDir, lookDir, hubDir;
+    std::string swapDir, outDir, dockDir, pictureDir, statsDir, libraryDir, barDir, headerDir, lookDir, hubDir;
     Still given;
     bool checks = false, inScene = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--out") == 0 && i + 1 < argc) outDir = argv[++i];
+        else if (std::strcmp(argv[i], "--swap") == 0 && i + 1 < argc) swapDir = argv[++i];
         else if (std::strcmp(argv[i], "--dock") == 0 && i + 1 < argc) dockDir = argv[++i];
         else if (std::strcmp(argv[i], "--stats") == 0 && i + 1 < argc) statsDir = argv[++i];
         else if (std::strcmp(argv[i], "--library") == 0 && i + 1 < argc) libraryDir = argv[++i];
@@ -3098,6 +3230,13 @@ int main(int argc, char** argv) {
 
     if (!pictureDir.empty()) {
         pictures3d(rig, pictureDir, given.w > 0 ? &given : nullptr);
+        std::printf("%d checks, %d failed\n", g_checks, g_failures);
+        std::fflush(stdout);
+        rig.r.waitIdle();
+        quitNow(g_failures ? 1 : 0);
+    }
+    if (!swapDir.empty()) {
+        swappedEyes(rig, swapDir);
         std::printf("%d checks, %d failed\n", g_checks, g_failures);
         std::fflush(stdout);
         rig.r.waitIdle();
@@ -3160,6 +3299,7 @@ int main(int argc, char** argv) {
         r.setPictureSlot(0, false);
         r.releasePictureTexture(0);
         functionalChecks(rig);
+        swappedEyes(rig, "");
     }
     const Case cases[] = {
         {"queue_3.2m_at_2m", 1, 1.0f, 2.0f, 0.0f, 0.0f},      {"queue_3.2m_at_3m", 1, 1.0f, 3.0f, 0.0f, 0.0f},

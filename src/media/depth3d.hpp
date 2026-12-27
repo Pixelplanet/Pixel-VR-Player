@@ -303,7 +303,7 @@ struct Depth3DSlotState {
     }
 };
 
-// Which half of a side-by-side (or top / bottom) image an eye sees. "Swap Left/Right Eye" is for files that hold
+// Which half of a side-by-side (or top / bottom) image an eye sees. The swap (3D / VR Format menu) is for files that hold
 // their views the wrong way round; views generated from a depth map are always in order.
 inline int depth3dEyeHalf(int eye, bool swapEyes, bool generated) {
     return ((eye == 0) != (swapEyes && !generated)) ? 0 : 1;

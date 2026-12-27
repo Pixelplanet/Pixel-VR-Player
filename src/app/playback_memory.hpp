@@ -20,6 +20,7 @@ public:
         long long touched = 0;  // unix seconds of the last update (for pruning)
         std::string fingerprint;  // file identity, so renamed / moved files are found again
         int subtitle = kNoSubtitleChoice;  // the subtitle track picked by hand: a track index, -1 = off by hand
+        bool swapEyes = false;  // its two views are stored the wrong way round (whatever the format is)
     };
 
     // Size plus a hash of the start and end of a local file (empty for
@@ -36,6 +37,7 @@ public:
     // cleared so a finished file starts over next time.
     void setPosition(const std::string& path, double position, double duration, const std::string& fingerprint = {});
     void setFormat(const std::string& path, int projection, int stereo, const std::string& fingerprint = {});
+    void setSwapEyes(const std::string& path, bool on, const std::string& fingerprint = {});
     // The subtitle track picked by hand in the track list (-1 = switched off by hand).
     void setSubtitle(const std::string& path, int track, const std::string& fingerprint = {});
     // Drops what is known about `path` and everything under it (e.g. moved into the vault).

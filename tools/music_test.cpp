@@ -16,6 +16,7 @@
 #include "gfx/dock_layout.hpp"
 #include "gfx/hub_strip.hpp"
 #include "app/playlist_store.hpp"
+#include "app/vault_manager.hpp"
 #include "media/cover_art.hpp"
 #include "media/folder_cover.hpp"
 #include "media/folder_scan.hpp"
@@ -1678,6 +1679,168 @@ struct MusicAppTest {
                 }
             }
         }
+    }
+
+    // Left and right eye swapped: a row of the 3D / VR Format menu, kept per file and per screen.
+    static void swapEyes(const std::string& home) {
+        std::printf("== Swap Left and Right Eye in the 3D / VR Format menu\n");
+        const std::string state = home + "/.config/pixelvr/playback_state.tsv";
+        fs::create_directories(home + "/.config/pixelvr");
+        const auto text = [&] {
+            std::ifstream in(state);
+            return std::string(std::istreambuf_iterator<char>(in), {});
+        };
+        const auto has = [&](const std::string& part) { return text().find(part) != std::string::npos; };
+        {  // The file: 5 to 8 fields; only a line with a swap gets the 8th.
+            const std::string old = "/v/four.mkv\t40\t0\t1\t400\tf4\n/v/three.mkv\t30\t-1\t-1\t300\tf3\t2\n/v/two.mkv\t20\t2\t1\t200\t\n";
+            { std::ofstream f(state); f << old << "/v/one.mkv\t10\t0\t2\t100\n/v/nine.mkv\t1\t0\t1\t50\tf\t2\t1\t9\n"; }
+            PlaybackMemory m;
+            m.load();
+            const auto* one = m.find("/v/one.mkv");
+            check(one && one->position == 10.0 && one->stereo == 2 && !one->swapEyes && !m.find("/v/nine.mkv"), "swap: a line with 5 fields reads as before, 9 fields do not");
+            m.setSwapEyes("/v/one.mkv", true);
+            m.setSwapEyes("/v/three.mkv", true);
+            m.save();
+            check(has("\t-1\t-1\t") && has("f3\t2\t1\n") && has("/v/one.mkv\t10\t0\t2\t") && has("\t\t-2\t1\n") &&
+                      has("/v/four.mkv\t40\t0\t1\t400\tf4\n") && has("/v/two.mkv\t20\t2\t1\t200\t\n"),
+                  "swap: the 8th field (and then the 7th) only where it is on, the other lines unchanged");
+            PlaybackMemory again;
+            again.load();
+            const auto *a = again.find("/v/one.mkv"), *b = again.find("/v/three.mkv"), *c = again.find("/v/four.mkv");
+            check(a && a->swapEyes && a->subtitle == PlaybackMemory::kNoSubtitleChoice && a->stereo == 2 && b && b->swapEyes && b->subtitle == 2 &&
+                      b->projection == -1 && b->stereo == -1 && c && !c->swapEyes,
+                  "swap: read back, without making a found format a chosen one");
+            again.setSwapEyes("/v/three.mkv", false);
+            again.setSwapEyes("/v/one.mkv", false);
+            again.save();
+            check(!has("\t2\t1\n") && !has("\t-2") && has("f3\t2\n"), "swap: off again: the lines are as they were");
+            fs::remove(state);
+        }
+        App app;
+        app.playbackMemory_.load();
+        const std::string row = "Swap Left and Right Eye: ";
+        const auto shows = [&](const std::string& want) {  // the row's state, "" = no such row; always right above Close
+            const auto& o = app.actionMenu_.options;
+            std::string got;
+            for (std::size_t i = 0; i < o.size(); ++i) {
+                if (o[i].rfind(row, 0) == 0) got = i + 2 == o.size() ? o[i].substr(row.size()) : "(wrong place)";
+            }
+            return got == want && !o.empty() && o.back() == "Close";
+        };
+        const auto playing = [&](int slot, const std::string& path, int stereo) {
+            auto& sc = app.screens_[slot];
+            sc.open = true;
+            sc.path = path;
+            sc.stereo = stereo;
+        };
+        const std::string f1 = home + "/swap_one.mkv", f2 = home + "/swap_two.mkv";
+        playing(0, f1, 0);
+        playing(1, f2, 1);
+        app.selectScreen(0);
+        app.openFormatMenu();
+        check(shows("") && app.actionMenu_.options.size() == 10, "swap: no row for a 2D video");
+        for (int stereo = 1; stereo <= 3; ++stereo) {
+            app.screens_[0].stereo = stereo;
+            app.openFormatMenu();
+            check(shows("Off") && app.actionMenu_.options.size() == 11, "swap: a row for 3D format " + std::to_string(stereo));
+        }
+        app.actionMenu_.selectedOption = 9;
+        app.chooseFormatRow(app.actionMenu_.options[9]);
+        check(app.actionMenu_.visible && app.actionMenu_.page == menupage::Format && app.actionMenu_.selectedOption == 9 && shows("On") &&
+                  app.screens_[0].swapEyes && !app.screens_[1].swapEyes,
+              "swap: on at once for this screen only, the menu stays with the row selected");
+        check(has(f1 + "\t0\t-1\t-1\t") && has("\t-2\t1\n") && !app.screens_[0].formatByHand, "swap: kept for the file; its format stays a found one");
+        app.actionMenu_.selectedOption = 10;
+        app.screens_[0].stereo = 0;  // (the next video of a playlist, say)
+        app.refreshFormatMenu();
+        check(shows("") && app.actionMenu_.selectedOption == 9, "swap: the row goes when the format turns 2D, Close stays selected");
+        app.screens_[0].stereo = 2;
+        app.refreshFormatMenu();
+        check(shows("On") && app.actionMenu_.selectedOption == 10, "swap: and comes back");
+        app.chooseFormatRow("3D SBS|Side-by-side 3D");
+        check(!app.actionMenu_.visible && app.screens_[0].stereo == 1 && app.screens_[0].swapEyes && has("\t0\t1\t"), "swap: another format closes the menu as before and leaves the swap");
+        app.openFormatMenu();
+        app.chooseFormatRow("Close");
+        check(!app.actionMenu_.visible && app.screens_[0].swapEyes, "swap: Close closes");
+        app.selectScreen(1);
+        app.openFormatMenu();
+        check(shows("Off") && app.actionMenu_.options.size() == 6, "swap: the other screen has its own");
+
+        // From the file browser: a file that is not on the selected screen.
+        app.formatMenuPath_ = f1;
+        app.refreshFormatMenu();
+        check(shows("On"), "swap: from Files: the remembered state");
+        app.chooseFormatRow(row + "On");
+        check(app.actionMenu_.visible && shows("Off") && !has("\t-2\t1\n") && !app.screens_[1].swapEyes, "swap: from Files: stored, nothing playing changes");
+        app.formatMenuPath_ = home + "/never_seen.mkv";
+        app.refreshFormatMenu();
+        check(shows("") && app.actionMenu_.options.size() == 10, "swap: from Files: no row without a remembered 3D format");
+        app.formatMenuPath_ = f2;  // (the one on this screen)
+        app.refreshFormatMenu();
+        app.chooseFormatRow(row + "Off");
+        check(shows("On") && app.screens_[1].swapEyes, "swap: from Files: the playing file changes at once");
+
+        // Vault files: while they play, never on disk.
+        const std::string secret = home + "/secret.pvrv";
+        check(VaultManager::isPrivatePath(secret), "swap: (a vault file)");
+        app.formatMenuPath_ = secret;
+        app.refreshFormatMenu();
+        check(shows(""), "swap: from Files: no row for a vault file");
+        app.formatMenuPath_.clear();
+        playing(1, secret, 1);
+        app.screens_[1].swapEyes = false;
+        const std::string before = text();
+        app.openFormatMenu();
+        app.chooseFormatRow(row + "Off");
+        check(shows("On") && app.screens_[1].swapEyes && text() == before && !app.playbackMemory_.find(secret), "swap: a vault file: works, nothing is stored");
+        for (int s = 0; s < 2; ++s) app.screens_[s].open = false;
+
+        // Really opened: each file starts from its own value, a reload of the same one keeps it.
+        if (std::system("command -v ffmpeg >/dev/null 2>&1") != 0) {
+            check(false, "swap: ffmpeg is needed for the open checks");
+            return;
+        }
+        const std::string a = home + "/clip_a.mp4", b = home + "/clip_b.mp4";
+        for (const std::string& p : {a, b}) {
+            check(std::system(("ffmpeg -v error -y -f lavfi -i testsrc=s=640x160:r=25:d=" + std::string(p == a ? "2" : "3") + " -pix_fmt yuv420p '" + p + "'").c_str()) == 0, "swap: a test clip");
+        }
+        const auto open = [&](const std::string& p, int slot, bool reload = false) {
+            app.loadMedia(p, slot, false, false, reload);
+            const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+            while (app.screens_[slot].opening && std::chrono::steady_clock::now() < until) {
+                app.pollMediaOpens(std::chrono::steady_clock::now());
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            return app.screens_[slot].open;
+        };
+        check(open(a, 0) && app.screens_[0].stereo == 1 && !app.screens_[0].swapEyes, "swap: a new 3D file starts as it is");
+        app.selectScreen(0);
+        app.openFormatMenu();
+        app.chooseFormatRow(row + "Off");
+        check(app.screens_[0].swapEyes && open(a, 0, true) && app.screens_[0].swapEyes, "swap: a reload of the same file (a track change) keeps it");
+        check(open(b, 0) && app.screens_[0].stereo == 1 && !app.screens_[0].swapEyes, "swap: the next file starts from its own: off");
+        check(open(a, 1) && app.screens_[1].swapEyes && app.screens_[1].stereo == 1 && !app.screens_[1].formatByHand && !app.screens_[0].swapEyes,
+              "swap: the first file again, on another screen: still swapped");
+        app.closeMedia(1);
+        app.closeMedia(0);
+        check(!app.screens_[1].swapEyes, "swap: gone with the closed screen");
+
+        // Renamed since its last play, then the menu from Files: found again by its content, and a format chosen there
+        // does not lose the rest.
+        app.playbackMemory_.setFormat(a, 0, 1, PlaybackMemory::fingerprintOf(a));
+        app.playbackMemory_.setPosition(a, 90.0, 1000.0);
+        const std::string renamed = home + "/clip_renamed.mp4";
+        fs::rename(a, renamed);
+        app.actionMenu_.visible = true;
+        app.openFormatMenuFor(renamed, "clip_renamed.mp4");
+        check(shows("On") && !app.playbackMemory_.find(a), "swap: from Files: a renamed file still has its row and state");
+        app.chooseFormatRow("3D TB|Top-bottom 3D (over-under)");
+        const auto* kept = app.playbackMemory_.find(renamed);
+        check(kept && kept->swapEyes && kept->stereo == 2 && kept->position == 90.0 && has(renamed + "\t90\t0\t2\t"),
+              "swap: from Files: a format chosen for it keeps the swap and the position");
+        check(open(renamed, 0) && app.screens_[0].stereo == 2 && app.screens_[0].swapEyes, "swap: and it plays that way");
+        app.closeMedia(0);
+        fs::remove(state);
     }
 
     // One screen is big, two or three have the sizes of their layout: by the shape of what they show, never by its
@@ -6390,6 +6553,7 @@ int main(int argc, char** argv) {
     MusicAppTest::rowCoverSlots();
     MusicAppTest::progressBarRoom();
     MusicAppTest::screenSize(home);
+    MusicAppTest::swapEyes(home);
     MusicAppTest::run(home);
     MusicAppTest::background(home);
     testGaplessPlan();

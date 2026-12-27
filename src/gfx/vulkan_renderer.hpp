@@ -197,7 +197,10 @@ public:
     float sphereZoom() const { return sphereZoom_; }
     float spherePitch() const { return spherePitch_; }
     float sphereYawOffset() const { return sphereYawOffset_; }
-    void setSwapEyes(bool on) { swapEyes_ = on; }
+    // This screen's video has its two views stored the wrong way round (never for views made by 2D to 3D).
+    void setSwapEyes(int slot, bool on) {
+        if (slot >= 0 && slot < kMaxVideoSlots) swapEyes_[slot] = on;
+    }
 
     // Focus (grip + stick): per-eye longitude shift, left eye +radians/2, right
     // -radians/2 (positive = picture farther); applied only to stereo 180/360 spheres.
@@ -2105,7 +2108,7 @@ private:
 
     ProjectionMode projectionMode_ = ProjectionMode::Flat;
     StereoMode stereoMode_ = StereoMode::Mono;
-    bool swapEyes_ = false;
+    bool swapEyes_[kMaxVideoSlots] = {};
     bool drawModels_ = false;
 
     bool statsVisible_ = false;

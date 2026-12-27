@@ -72,6 +72,8 @@
   resolution; wide films in a layout are no longer wider than 16:9 videos, so two or three stay in view. When a
   second screen opens, or only one is left, the screens go to their usual distance and size. **Default Screen
   Size** is gone from the settings: bumper + stick changes a screen's size.
+- **Swap Left and Right Eye** is now in the **3D / VR Format** menu instead of the settings: for a 3D video whose
+  two pictures are the wrong way round. It applies at once to that video only and is remembered for it.
 - **Network discovery.** Files › **Network** finds SMB servers on the local network
   automatically (mDNS, with NetBIOS browsing and avahi as additional sources), including
   servers that vanished from the list after the headset's Wi-Fi slept.

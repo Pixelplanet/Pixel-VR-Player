@@ -1216,7 +1216,7 @@ static bool selfTestScreenOwnership() {
     ok &= check(!Depth3DScreenOwnership::eligible(false, false, false, false, 0, 0, true), "closed screen ineligible");
     ok &= check(depth3dEyeHalf(0, false, false) == 0 && depth3dEyeHalf(1, false, false) == 1 &&
                     depth3dEyeHalf(0, true, false) == 1 && depth3dEyeHalf(1, true, false) == 0,
-                "Swap Left/Right Eye swaps a file's own views");
+                "swapping the eyes swaps a file's own views");
     ok &= check(depth3dEyeHalf(0, true, true) == 0 && depth3dEyeHalf(1, true, true) == 1 &&
                     depth3dEyeHalf(0, false, true) == 0 && depth3dEyeHalf(1, false, true) == 1,
                 "but never generated views");

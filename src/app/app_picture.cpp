@@ -128,6 +128,7 @@ void App::openPicture(const std::string& path, int slot, bool startPlaying,
     sc.videoPlaylist = false;  // a picture opens on this screen: its folder playlist ends (folder_media.hpp)
     sc.projection = 0;
     sc.stereo = 0;
+    sc.swapEyes = false;
     sc.muted = false;  // (a slideshow clip is muteable like a video's audio; it is silent while paused)
     sc.picLoaded = false;
     sc.pic.reset();

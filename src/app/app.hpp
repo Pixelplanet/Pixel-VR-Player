@@ -436,6 +436,10 @@ private:
     std::string formatMenuPath_;
     bool formatStoredOnly_ = false;
     void chooseFormat(int projection, int stereo);
+    bool formatMenuPlaying() const;     // that file is on the selected screen
+    int formatMenuSwap();               // its eyes swapped: 0 / 1, -1 = not 3D (no such row)
+    void refreshFormatMenu();           // the menu's rows
+    void chooseFormatRow(const std::string& opt);
     // Real names of encrypted files shown as a folder's preview (read once, dropped on lock): the
     // random file name must never be searched for format hints ("3d" is two hex digits).
     std::unordered_map<std::string, std::string> badgeNameCache_;
@@ -674,6 +678,7 @@ private:
     bool handleMusicScreenClick(int slot, int hitId);
     void cycleAudioTrack();         // the dock's Audio button
     void openFormatMenu();          // the dock's Format button (page 5)
+    void openFormatMenuFor(const std::string& path, const std::string& label);  // Files: that file's
     // The dock's Audio button: a list of the file's audio tracks (and video tracks when it has
     // several) to pick from directly (page 11). The bound "Audio Track" action still cycles.
     void openTracksMenu();
@@ -844,6 +849,7 @@ private:
         bool muted = false;  // user mute (the audio mode may mute it as well)
         int projection = 0;  // 0 flat, 1 360, 2 180 (extra screens: always 0)
         int stereo = 0;      // 0 mono, 1 SBS, 2 TB
+        bool swapEyes = false;  // this file's two views are stored the wrong way round
         bool web = false;    // shows the web browser instead of a video
         bool webSuspended = false;  // its BrowserHost is alive, paused behind a natively playing (Plex) video
         std::chrono::steady_clock::time_point plexReportAt{};

@@ -83,8 +83,9 @@ remembered in `~/.config/pixelvr/settings.conf`).
 - **Held frame:** the last software frame given to the depth worker is kept while it is on
   show, so switching 3D off and on (or to another screen and back) over a paused video or
   clip makes its map again.
-- **Swap Left/Right Eye** is for files with their two views stored the wrong way round. It
-  does not touch views the player generates (converted videos and pictures).
+- **Swap Left and Right Eye** (in the **3D / VR Format** menu, per file) is for files with
+  their two views stored the wrong way round. It does not touch views the player generates
+  (converted videos and pictures).
 - Because a side-by-side or VR file misdetected as flat 2D must still be
   fixable, the **Tracks** pill menu adds a **`Video Format...`** row on every
   video screen (even single-track videos with no subtitles) that opens the

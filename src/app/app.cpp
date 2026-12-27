@@ -1158,6 +1158,7 @@ void App::loadMedia(const std::string& path, int slot, bool fromQueue, bool play
     if (!sameFile) {
         sc.projection = static_cast<int>(proj);
         sc.stereo = static_cast<int>(stereo);
+        sc.swapEyes = remembered != nullptr && remembered->swapEyes;
 #ifdef PIXELVR_ENABLE_DEPTH3D
         renderer_.clearVideoDepth(slot);
         refreshDepth3dModelStatus(std::chrono::steady_clock::now(), true);
@@ -5649,6 +5650,7 @@ void App::closeMedia(int slot) {
     sc.muted = false;  // the next clip on this screen starts audible
     sc.projection = 0;
     sc.stereo = 0;
+    sc.swapEyes = false;
     renderer_.clearVideo(slot);
     if (slot == 0) {
         renderer_.setProjectionMode(VulkanRenderer::ProjectionMode::Flat);
@@ -5775,6 +5777,7 @@ bool App::returnFromPlex(int slot) {
     sc.path = kWebPath;
     sc.projection = 0;
     sc.stereo = 0;
+    sc.swapEyes = false;
     if (slot == 0) {
         applyScreenSize(false);  // (not the last video's)
         renderer_.setProjectionMode(VulkanRenderer::ProjectionMode::Flat);
@@ -6238,11 +6241,13 @@ void App::openTracksMenu() {
 #endif
 }
 
+// The 3D / VR Format menu's row for files with their two views stored the wrong way round, and its state.
+constexpr const char* kSwapEyesRow = "Swap Left and Right Eye: ";
+
 void App::chooseFormat(int projection, int stereo) {
     formatStoredOnly_ = false;
 #ifdef PIXELVR_HAVE_MEDIA
-    const bool playing = formatMenuPath_.empty() || ((cur().open || cur().opening) && cur().path == formatMenuPath_);
-    if (playing && applyFormat(projection, stereo)) return;
+    if (formatMenuPlaying() && applyFormat(projection, stereo)) return;
     if (formatMenuPath_.empty()) return;  // from the dock: nothing to store for
     // A file picked in the browser that is not on the selected screen: remembered for its next play.
     formatStoredOnly_ = true;
@@ -6256,6 +6261,97 @@ void App::chooseFormat(int projection, int stereo) {
 #endif
 }
 
+bool App::formatMenuPlaying() const {
+    const ScreenState& sc = screens_[selectedScreen_];
+    return formatMenuPath_.empty() || ((sc.open || sc.opening) && sc.path == formatMenuPath_);
+}
+
+int App::formatMenuSwap() {
+    if (formatMenuPlaying()) {
+        const ScreenState& sc = cur();
+        const bool video = (sc.open || sc.opening) && !sc.openAbandoned && !sc.web && !sc.picture;
+        return video && sc.stereo != 0 ? static_cast<int>(sc.swapEyes) : -1;
+    }
+    if (VaultManager::isPrivatePath(formatMenuPath_)) return -1;
+    const PlaybackMemory::Entry* rem = playbackMemory_.find(formatMenuPath_);
+    return rem != nullptr && rem->stereo > 0 ? static_cast<int>(rem->swapEyes) : -1;
+}
+
+void App::refreshFormatMenu() {
+    std::vector<std::string>& rows = actionMenu_.options;
+    const bool onClose = !rows.empty() && actionMenu_.selectedOption == static_cast<int>(rows.size()) - 1;
+    // "short|full": the menu shows the short name and, beside it, what it stands for.
+    rows = {"2D|Flat, standard video", "3D SBS|Side-by-side 3D", "3D TB|Top-bottom 3D (over-under)",
+            "3D FS|Frame-sequential 3D (FS3D)"};
+    if (!formatMenuPath_.empty() || selectedScreen_ == 0) {  // immersive only on the main screen
+        for (const char* row : {"VR180|180° 2D (mono)", "VR180 3D|180° side-by-side 3D", "VR360|360° 2D (mono)",
+                                "VR360 3D|360° top-bottom 3D", "VR360 SBS|360° side-by-side 3D"}) {
+            rows.push_back(row);
+        }
+    }
+    const int swap = formatMenuSwap();
+    if (swap >= 0) rows.push_back(kSwapEyesRow + std::string(swap == 1 ? "On" : "Off"));
+    rows.push_back("Close");
+    const int last = static_cast<int>(rows.size()) - 1;
+    if (onClose || actionMenu_.selectedOption > last) actionMenu_.selectedOption = last;
+}
+
+void App::chooseFormatRow(const std::string& opt) {
+    if (opt.rfind(kSwapEyesRow, 0) == 0) {  // at once, and the menu stays: the result can be judged
+        const int was = formatMenuSwap();
+        if (was < 0) return;
+        const bool playing = formatMenuPlaying(), on = was == 0;
+        if (playing) cur().swapEyes = on;
+        const std::string path = playing ? cur().path : formatMenuPath_;
+        // Kept for this file; never for vault files or a Plex / Jellyfin play.
+        if (!VaultManager::isPrivatePath(path) && !(playing && cur().webSuspended)) {
+            playbackMemory_.setSwapEyes(path, on, playing ? cur().fingerprint : PlaybackMemory::fingerprintOf(path));
+            playbackMemory_.save();
+        }
+        if (!playing) showNotice("Saved: used the next time this file plays");
+        refreshFormatMenu();
+        xr_.triggerHaptic(renderer_.pointerHand() == 0 ? 0 : 1, 0.02f, 0.0f, 0.5f);
+        return;
+    }
+    if (opt == "2D|Flat, standard video") {
+        chooseFormat(0, 0);
+    } else if (opt == "3D SBS|Side-by-side 3D") {
+        chooseFormat(0, 1);
+    } else if (opt == "3D TB|Top-bottom 3D (over-under)") {
+        chooseFormat(0, 2);
+    } else if (opt == "3D FS|Frame-sequential 3D (FS3D)") {
+        chooseFormat(0, 3);
+    } else if (opt == "VR180|180° 2D (mono)") {
+        chooseFormat(2, 0);
+    } else if (opt == "VR180 3D|180° side-by-side 3D") {
+        chooseFormat(2, 1);
+    } else if (opt == "VR360|360° 2D (mono)") {
+        chooseFormat(1, 0);
+    } else if (opt == "VR360 3D|360° top-bottom 3D") {
+        chooseFormat(1, 2);
+    } else if (opt == "VR360 SBS|360° side-by-side 3D") {
+        chooseFormat(1, 1);
+    }
+#ifdef PIXELVR_HAVE_MEDIA
+    if (opt != "Close" && opt != "Cancel" && !formatStoredOnly_ && (cur().open || cur().opening)) {
+        if (!VaultManager::isPrivatePath(cur().path)) {
+            playbackMemory_.setFormat(cur().path, cur().projection, cur().stereo,
+                                      cur().fingerprint);
+            playbackMemory_.save();
+        }
+        cur().formatByHand = true;
+        cur().formatPending = false;
+    }
+#endif
+    if (opt == "Close") {
+        menuBack();  // nothing chosen: one step back, as B
+    } else {
+        xr_.triggerHaptic(0, 0.040f, 0.0f, 0.6f);
+        xr_.triggerHaptic(1, 0.040f, 0.0f, 0.6f);
+        actionMenu_.visible = false;
+    }
+}
+
 void App::openFormatMenu() {
     formatMenuPath_.clear();  // from the dock: the playing screen
     actionMenu_.visible = true;
@@ -6267,22 +6363,23 @@ void App::openFormatMenu() {
                                ? std::string()
                                : std::filesystem::path(cur().path).filename().string();
     actionMenu_.options.clear();
-    // "short|full": the menu shows the short name and, beside it, what it stands for.
-    actionMenu_.options.push_back("2D|Flat, standard video");
-    actionMenu_.options.push_back("3D SBS|Side-by-side 3D");
-    actionMenu_.options.push_back("3D TB|Top-bottom 3D (over-under)");
-    actionMenu_.options.push_back("3D FS|Frame-sequential 3D (FS3D)");
-    if (selectedScreen_ == 0) {  // immersive only on the main screen
-        actionMenu_.options.push_back("VR180|180° 2D (mono)");
-        actionMenu_.options.push_back("VR180 3D|180° side-by-side 3D");
-        actionMenu_.options.push_back("VR360|360° 2D (mono)");
-        actionMenu_.options.push_back("VR360 3D|360° top-bottom 3D");
-        actionMenu_.options.push_back("VR360 SBS|360° side-by-side 3D");
-    }
-    actionMenu_.options.push_back("Close");
+    refreshFormatMenu();
     actionMenu_.selectedOption = 0;
     xr_.triggerHaptic(0, 0.020f, 0.0f, 0.4f);
     xr_.triggerHaptic(1, 0.020f, 0.0f, 0.4f);
+}
+
+void App::openFormatMenuFor(const std::string& path, const std::string& label) {
+    formatMenuPath_ = path;  // this file, not the playing one
+    // A file renamed or moved since its last play: what is known about it goes to its new path now. (By path alone
+    // the menu would not find it, and a format chosen here would start a new entry that hides the old one.)
+    if (!VaultManager::isPrivatePath(path)) playbackMemory_.find(path, PlaybackMemory::fingerprintOf(path));
+    actionMenu_.page = menupage::Format;
+    actionMenu_.title = "3D / VR Format";
+    actionMenu_.subtitle = label;
+    actionMenu_.options.clear();
+    refreshFormatMenu();
+    actionMenu_.selectedOption = 0;
 }
 
 void App::downloadFocusedEntry() {
@@ -9233,6 +9330,7 @@ void App::loadWeb(int slot, const std::string& url, bool kiosk, bool forceIncogn
     sc.path = kWebPath;
     sc.projection = 0;
     sc.stereo = 0;
+    sc.swapEyes = false;
     sc.muted = false;
     if (slot == 0) {
         applyScreenSize(false);  // (not the last video's)
@@ -11482,7 +11580,7 @@ int App::run() {
             }
 
             // Live settings + place the screen in front on first head tracking.
-            renderer_.setSwapEyes(settings_.swapEyes());
+            for (int s = 0; s < VulkanRenderer::kMaxVideoSlots; ++s) renderer_.setSwapEyes(s, screens_[s].swapEyes);
             {
                 // The dock's Loop pill: for the selected screen while it shows a video (not a web page or
                 // music; nothing read from an engine whose open is still running), and on a picture screen
@@ -12506,6 +12604,8 @@ int App::run() {
                 renderer_.setBrowserItems(false, "", {}, 0, "");
                 browserOpen = musicTabShown();
             }
+            // (The format can change under the open menu: the picture check, the playlist's next video.)
+            if (actionMenu_.visible && actionMenu_.page == menupage::Format) refreshFormatMenu();
             renderer_.setActionMenu(actionMenu_);
 #endif
 
@@ -13154,22 +13254,7 @@ int App::run() {
                                         }
                                     } else if (opt == "3D / VR Format" || opt == "Change 3D / VR Format") {
                                         pushMenuParent(menupage::Format);  // B / Close come back to this menu
-                                        formatMenuPath_ = pendingActionPath_;  // this file, not the playing one
-                                        actionMenu_.page = menupage::Format;
-                                        actionMenu_.title = "3D / VR Format";
-                                        actionMenu_.subtitle = fe ? fe->label : "";
-                                        actionMenu_.options.clear();
-                                        actionMenu_.options.push_back("2D|Flat, standard video");
-                                        actionMenu_.options.push_back("3D SBS|Side-by-side 3D");
-                                        actionMenu_.options.push_back("3D TB|Top-bottom 3D (over-under)");
-                                        actionMenu_.options.push_back("3D FS|Frame-sequential 3D (FS3D)");
-                                        actionMenu_.options.push_back("VR180|180° 2D (mono)");
-                                        actionMenu_.options.push_back("VR180 3D|180° side-by-side 3D");
-                                        actionMenu_.options.push_back("VR360|360° 2D (mono)");
-                                        actionMenu_.options.push_back("VR360 3D|360° top-bottom 3D");
-                                        actionMenu_.options.push_back("VR360 SBS|360° side-by-side 3D");
-                                        actionMenu_.options.push_back("Close");
-                                        actionMenu_.selectedOption = 0;
+                                        openFormatMenuFor(pendingActionPath_, fe ? fe->label : "");
                                     } else if (opt == "Move" || opt == "Copy") {
                                         actionMenu_.visible = false;
                                         if (fe && fe->path != pendingActionPath_) {
@@ -13396,43 +13481,7 @@ int App::run() {
                                     }
 #endif
                                 } else if (actionMenu_.page == menupage::Format) {
-                                    if (opt == "2D|Flat, standard video") {
-                                        chooseFormat(0, 0);
-                                    } else if (opt == "3D SBS|Side-by-side 3D") {
-                                        chooseFormat(0, 1);
-                                    } else if (opt == "3D TB|Top-bottom 3D (over-under)") {
-                                        chooseFormat(0, 2);
-                                    } else if (opt == "3D FS|Frame-sequential 3D (FS3D)") {
-                                        chooseFormat(0, 3);
-                                    } else if (opt == "VR180|180° 2D (mono)") {
-                                        chooseFormat(2, 0);
-                                    } else if (opt == "VR180 3D|180° side-by-side 3D") {
-                                        chooseFormat(2, 1);
-                                    } else if (opt == "VR360|360° 2D (mono)") {
-                                        chooseFormat(1, 0);
-                                    } else if (opt == "VR360 3D|360° top-bottom 3D") {
-                                        chooseFormat(1, 2);
-                                    } else if (opt == "VR360 SBS|360° side-by-side 3D") {
-                                        chooseFormat(1, 1);
-                                    }
-#ifdef PIXELVR_HAVE_MEDIA
-                                    if (opt != "Close" && opt != "Cancel" && !formatStoredOnly_ && (cur().open || cur().opening)) {
-                                        if (!VaultManager::isPrivatePath(cur().path)) {
-                                            playbackMemory_.setFormat(cur().path, cur().projection, cur().stereo,
-                                                                      cur().fingerprint);
-                                            playbackMemory_.save();
-                                        }
-                                        cur().formatByHand = true;
-                                        cur().formatPending = false;
-                                    }
-#endif
-                                    if (opt == "Close") {
-                                        menuBack();  // nothing chosen: one step back, as B
-                                    } else {
-                                        xr_.triggerHaptic(0, 0.040f, 0.0f, 0.6f);
-                                        xr_.triggerHaptic(1, 0.040f, 0.0f, 0.6f);
-                                        actionMenu_.visible = false;
-                                    }
+                                    chooseFormatRow(opt);
                                 } else if (actionMenu_.page == menupage::Arrange) {
                                     // 0..P-1 = presets, then Snap, Style, Apply, Cancel.
                                     const int presetCount = static_cast<int>(arrangePresets_.size());

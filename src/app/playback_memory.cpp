@@ -44,8 +44,8 @@ void PlaybackMemory::load() {
         std::stringstream ss(line);
         std::string part;
         while (std::getline(ss, part, '\t')) f.push_back(part);
-        // (a 7th field, only on lines that have one: the subtitle track picked by hand)
-        if (f.size() < 5 || f.size() > 7 || f[0].empty()) continue;
+        // (a 7th field, only on lines that have one: the subtitle track picked by hand; an 8th: eyes swapped)
+        if (f.size() < 5 || f.size() > 8 || f[0].empty()) continue;
         try {
             Entry e;
             e.position = std::stod(f[1]);
@@ -53,7 +53,8 @@ void PlaybackMemory::load() {
             e.stereo = std::clamp(std::stoi(f[3]), -1, 3);  // 3 = frame-sequential
             e.touched = std::stoll(f[4]);
             if (f.size() >= 6) e.fingerprint = f[5];
-            if (f.size() == 7) e.subtitle = std::max(std::stoi(f[6]), kNoSubtitleChoice);
+            if (f.size() >= 7) e.subtitle = std::max(std::stoi(f[6]), kNoSubtitleChoice);
+            if (f.size() == 8) e.swapEyes = f[7] == "1";
             entries_[f[0]] = e;
         } catch (const std::exception&) {
             continue;  // skip malformed lines
@@ -78,8 +79,9 @@ void PlaybackMemory::save() {
                 if (file.find('\t') != std::string::npos || file.find('\n') != std::string::npos) continue;
                 out << file << '\t' << e.position << '\t' << e.projection << '\t' << e.stereo
                     << '\t' << e.touched << '\t' << e.fingerprint;
-                // (only for files with a subtitle choice: the other lines stay readable for older versions)
-                if (e.subtitle != kNoSubtitleChoice) out << '\t' << e.subtitle;
+                // (only for files with a subtitle choice or a swap: the other lines stay readable for older versions)
+                if (e.subtitle != kNoSubtitleChoice || e.swapEyes) out << '\t' << e.subtitle;
+                if (e.swapEyes) out << "\t1";
                 out << '\n';
             }
         }
@@ -184,6 +186,13 @@ void PlaybackMemory::setFormat(const std::string& path, int projection, int ster
     Entry& e = touch(path);
     e.projection = projection;
     e.stereo = stereo;
+    if (!fingerprint.empty()) e.fingerprint = fingerprint;
+}
+
+void PlaybackMemory::setSwapEyes(const std::string& path, bool on, const std::string& fingerprint) {
+    if (path.empty()) return;
+    Entry& e = touch(path);
+    e.swapEyes = on;
     if (!fingerprint.empty()) e.fingerprint = fingerprint;
 }
 
