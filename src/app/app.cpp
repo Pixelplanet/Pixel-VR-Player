@@ -1722,21 +1722,24 @@ void App::finishLoadMedia(int slot, const std::string& playlistError) {
     // picture check found (now, or once the thumbnail worker has looked).
     const bool remoteStream = isRemotePath(path);
     sc.formatPending = false;
+    const FormatHint meta = sc.engine.audioOnly() ? FormatHint{} : sc.engine.formatHint();
     if (!stereoFromName && !sc.engine.audioOnly()) {
-        const FormatHint meta = sc.engine.formatHint();
         int hintStereo = meta.stereo;
         if (meta.projection > 0 && proj == VulkanRenderer::ProjectionMode::Flat) {
             proj = static_cast<VulkanRenderer::ProjectionMode>(meta.projection);
-            if (meta.projection == 2 && meta.hAngle > 0) {  // its bounds say the real span
-                lens.hAngle = meta.hAngle;
-                lens.vAngle = meta.vAngle;
+            if (meta.stereo < 0) {
+                // No layout in the file either. A plain 180 keeps the old rule (VR180 is usually
+                // SBS); any other span the bounds gave decides by the frame's shape, as the name
+                // and the size guess do above (a mono wide-angle picture must not be split
+                // between the eyes).
+                const bool spanSaid = meta.hAngle > 0 && (meta.hAngle != 180 || meta.vAngle != 180);
+                if (spanSaid && h > 0) {
+                    const float ar = static_cast<float>(w) / static_cast<float>(h);
+                    hintStereo = ar >= 1.6f ? 1 : ar <= 0.7f ? 2 : 0;
+                } else {
+                    hintStereo = (meta.projection == 2) ? 1 : 0;
+                }
             }
-            if (meta.stereo < 0) hintStereo = (meta.projection == 2) ? 1 : 0;  // VR180 is usually SBS
-        } else if (proj == VulkanRenderer::ProjectionMode::Equirect180 && nameSaidFlat && !lens.fisheye &&
-                   meta.projection == 2 && meta.hAngle > 0) {
-            // Immersive by the size guess, name silent about the angle: the bounds give the span.
-            lens.hAngle = meta.hAngle;
-            lens.vAngle = meta.vAngle;
         }
         if (hintStereo < 0 && proj == VulkanRenderer::ProjectionMode::Flat &&
             stereo == VulkanRenderer::StereoMode::Mono) {
@@ -1754,6 +1757,13 @@ void App::finishLoadMedia(int slot, const std::string& playlistError) {
             stereo = static_cast<VulkanRenderer::StereoMode>(hintStereo);
             if (hintStereo > 0) PIXELVR_LOG_INFO("Format from the file: stereo %d", hintStereo);
         }
+    }
+    // The equirect bounds give the span of a file the steps above made immersive whose name says
+    // no angle (docs/VR_FISHEYE.md section 8, step 5) — whatever layout word the name carries.
+    if (proj == VulkanRenderer::ProjectionMode::Equirect180 && nameSaidFlat && !lens.fisheye &&
+        meta.projection == 2 && meta.hAngle > 0) {
+        lens.hAngle = meta.hAngle;
+        lens.vAngle = meta.vAngle;
     }
     // A format the viewer picked by hand for this file wins over detection.
     const bool byHandBefore = sc.formatByHand;
