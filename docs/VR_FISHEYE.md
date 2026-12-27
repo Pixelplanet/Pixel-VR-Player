@@ -45,6 +45,7 @@ formulas only.
 |---|---|---|
 | `fisheye` | 180 | [S] (8, 11, 17) |
 | `fisheye190`, `fisheye200`, `fisheye220`, also `fisheye_190`, `190fisheye` | as written | [S] (8, 9, 10, 16, 17) |
+| `fisheye` with the angle as the word right before or after it (`fisheye 200`, `220-fisheye`), and `200fisheye`, `220fisheye` | as written | as built: whole words, so `fisheye2000` and `defisheye` do not count |
 | `f180`, `180f` | 180 | [S] (8, 10, 11, 16) |
 | `rf52` | 190 | [S] (8, 10, 11, 17) |
 | `mkx200` | 200 | [S] (8, 10, 11, 17) |
@@ -156,8 +157,12 @@ A still picture named like this is only left out of 2D-to-3D, as any VR name.
 2. Name. A lens word: fisheye with its angle. Else the 180 / 360 rules as today.
 3. Size guess: VR180 **equirect** only, never fisheye.
 4. Metadata, as today (only when the name states no layout).
-5. Equirect bounds set `hAngle` / `vAngle` of a file that 2 to 4 made immersive, if its name has no lens
-   word, `180` or `360`. A still-flat file with such bounds is immersive by step 4.
+5. Equirect bounds set `hAngle` / `vAngle` of a file the size guess (3) made immersive, when the name
+   detect gave Flat (no VR word at all) and the metadata says projection 2 with bounds. A name that
+   already says VR180 / VR360 keeps its angle: the bounds do not override it. (As built: stricter than
+   first written here — "no lens word, 180 or 360" became "the name detect gave Flat", so a name with
+   some other VR word but no angle also keeps the plain 180.) A still-flat file with such bounds is
+   immersive by step 4.
 
 **Do not move metadata above the size guess.** A normal 5760x2880 VR180 file wrongly marked "360" (section 5)
 opens correctly today only because the guess comes first, and the frame shape cannot expose the lie: 2:1 is
@@ -193,6 +198,8 @@ fisheye:  len   = length(d.xy)
           black if theta > angle / 2, or p outside [0, 1]
 
 equirect: p = (lon / hAngle + 0.5,  0.5 - lat / vAngle);  black outside [0, 1];  wrap u only for 360
+         (the vertical bound is tested only when vAngle is not 180: for the plain 180 and 360 it is
+         inert, and skipping it keeps those two bit for bit identical to before)
 
 texture = eyeOrigin + p * eyeSize         // eyeW, eyeH: this eye's size in texels
 ```
@@ -241,7 +248,9 @@ One new row in **3D / VR Format**, after the VR rows (shown where they are) and 
 - Choosing any `VR180` / `VR360` row turns it off; a flat row too.
 - So a top-bottom fisheye is chosen as `3D TB`, then `Fisheye`.
 - At most 12 rows (today 11): a panel of about 1.00 m inside the hub's 1.12 m (`actionMenuHalfSize`, row pitch
-  6.8 cm, not scaled by Text Size). Check the rendered menu at Text Size 90 and 140 %.
+  6.8 cm, not scaled by Text Size). As built and measured with the laser hit-test at Text Size 90, 105, 120
+  and 140 %: the glass is 0.88 m wide and 0.998 m tall (half-height 0.499 m), centred, all twelve rows
+  hittable in order inside it, and the row pitch identical at every Text Size.
 
 ## 13. Tests
 
@@ -256,15 +265,26 @@ Pure functions (`tools/picture_test.cpp`, `music_test.cpp`):
 - Thumbnail crop shares.
 
 Rendered pictures (real renderer, software Vulkan, as `music_shimmer_test --swap`; test frames drawn by the
-test or made with FFmpeg):
-- A fisheye pair with coloured rings every 10° and spokes: check colours along known view directions, also at
-  95° and 100° (yawed view), and black just past the edge.
-- The same pattern through FFmpeg `v360=output=fisheye` as an independent check of the mapping (it fills the
-  corners, so mask them).
-- Left eye red, right eye blue, corners green: no green and no other eye anywhere, also minified; swap.
-- Top-bottom and mono fisheye; Focus shift direction; 8x minified without sparkle.
-- 180 and 360 equirect before and after. Wide and narrow equirect spans.
-- Format menu at Text Size 90 and 140 %.
+test or made with FFmpeg). As built (`music_shimmer_test --fisheye`, job j-20261227-200027-1e26):
+- A synthetic frame whose luma encodes the direction (smooth in lon / lat, a different function per eye,
+  neutral chroma), rendered twice: as the case's mapping and as the 360 equirectangular reference. Every
+  sampled pixel must show the same colour in both (within a few 1/255 bytes), which checks the mapping
+  direction by direction without re-deriving the colour chain. Sampled as whole pixels at 7 directions
+  around the view centre over 9 head poses (view centres at 0, 60, 85, 90, 95, 135, 180 degrees off axis
+  and +/-45 up) plus two poses at the mapping's own edge: over 60 directions per eye per case, including
+  85-95 degrees off axis.
+- Fisheye 180 / 190 / 200 / 220, mono / side by side / top-bottom; the soft edge over the last degree
+  (the reference darkened by the factor, a loose bound within ~2 texels of the circle where the shader
+  pulls its taps inside); black outside the circle and outside the picture; the left eye never shows the
+  right eye's picture (where the two eyes' colours differ clearly); swap, Focus both ways, zoom 0.55 and
+  1.8, tilt + pan, a recenter, and non-square eye pictures (wide: the circle cut top and bottom; tall:
+  black bands).
+- Equirectangular spans 220x180, 200x140 and 144x144 against the same reference, black outside the span.
+- The 3D / VR Format dialog with all twelve rows at Text Size 90 / 105 / 120 / 140 %: the renderer's own
+  laser hit-test for where the glass and every row are, a render for that it is drawn, pictures (.ppm).
+- Not done from this list: the FFmpeg `v360=output=fisheye` cross-check (the differential against the
+  360 reference covers the mapping; FFmpeg's own fisheye convention was not verified), coloured rings and
+  spokes (the smooth direction encoding replaces them), and the 8x minified sparkle check.
 
 ## 14. Left out
 

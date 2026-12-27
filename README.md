@@ -16,7 +16,9 @@ pictures and slideshows, music, YouTube and a full web browser on floating scree
 > Status: **Feature-complete player.** OpenXR + Vulkan per-eye rendering with a
 > shared depth buffer; hardware video decode (`h264_v4l2m2m` / `hevc_v4l2m2m` →
 > NV12) with zero-copy dma-buf import; flat / 180° / 360° projection and mono /
-> SBS (including half-SBS) / TB stereo, auto-detected from the filename; spatial
+> SBS (including half-SBS) / TB stereo, auto-detected from the filename; fisheye and
+> wide-angle VR video (180–220° circles, or the equirectangular span the file's
+> metadata gives) with a per-file Fisheye row in the 3D / VR Format menu; spatial
 > audio with a master clock. In-headset UI: file browser (with file type and
 > size), transport bar, settings menu, downloads manager, bookmarks overview,
 > protected network share manager (SMB, SFTP, WebDAV) with a built-in keyboard
