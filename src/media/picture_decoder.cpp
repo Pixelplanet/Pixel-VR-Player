@@ -666,10 +666,21 @@ bool thumbnailShouldFit(int w, int h, int tw, int th) {
     return ratio < 1.0 / 1.15 || ratio > 1.15;
 }
 
-bool vrThumbnailCrop(int projection, double& widthShare, double& heightShare) {
+bool vrThumbnailCrop(int projection, const LensShape& lens, double eyeAspect, double& widthShare, double& heightShare) {
     if (projection != 1 && projection != 2) return false;
-    widthShare = projection == 1 ? 90.0 / 360.0 : 90.0 / 180.0;
-    heightShare = (90.0 * 9.0 / 16.0) / 180.0;
+    if (projection == 1) {  // 360: no lens
+        widthShare = 90.0 / 360.0;
+        heightShare = (90.0 * 9.0 / 16.0) / 180.0;
+        return true;
+    }
+    const double hAngle = lens.hAngleOr180();
+    widthShare = 90.0 / hAngle;
+    if (lens.fisheye) {
+        // The circle is round across the eye's width: the card's height is that share of the width too.
+        heightShare = (90.0 * 9.0 / 16.0) / hAngle * (eyeAspect > 0.0 ? eyeAspect : 1.0);
+    } else {
+        heightShare = (90.0 * 9.0 / 16.0) / lens.vAngleOr180();
+    }
     return true;
 }
 

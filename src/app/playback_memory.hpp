@@ -4,6 +4,8 @@
 #include <string>
 #include <unordered_map>
 
+#include "util/lens_shape.hpp"
+
 namespace pixelvr {
 
 // Remembers, per media file, where playback stopped and any projection/stereo
@@ -17,6 +19,11 @@ public:
         double position = 0.0;  // seconds; 0 = start from the beginning
         int projection = -1;    // -1 = auto-detect, else ProjectionMode index
         int stereo = -1;        // -1 = auto-detect, else StereoMode index
+        // The lens of a hand-picked immersive format (projection 2): a fisheye and its angle.
+        // Stored inside the projection field ("2f190"), never as its own field; a plain equirect
+        // choice stores "2" and reads back with the default lens. Wide equirect spans come from
+        // the file's metadata only and are not stored.
+        LensShape lens;
         long long touched = 0;  // unix seconds of the last update (for pruning)
         std::string fingerprint;  // file identity, so renamed / moved files are found again
         int subtitle = kNoSubtitleChoice;  // the subtitle track picked by hand: a track index, -1 = off by hand
@@ -36,7 +43,8 @@ public:
     // Records the playback position; positions near the start or the end are
     // cleared so a finished file starts over next time.
     void setPosition(const std::string& path, double position, double duration, const std::string& fingerprint = {});
-    void setFormat(const std::string& path, int projection, int stereo, const std::string& fingerprint = {});
+    void setFormat(const std::string& path, int projection, int stereo, const LensShape& lens = LensShape{},
+                   const std::string& fingerprint = {});
     void setSwapEyes(const std::string& path, bool on, const std::string& fingerprint = {});
     // The subtitle track picked by hand in the track list (-1 = switched off by hand).
     void setSubtitle(const std::string& path, int track, const std::string& fingerprint = {});

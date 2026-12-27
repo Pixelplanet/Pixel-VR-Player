@@ -2131,9 +2131,11 @@ static void testVrPlaylists() {
     check(plan.ok && plan.groups.videos.size() == 3 && plan.groups.videoVr.size() == 3 && plan.start == onFile.file,
           "Play Folder on a flat file: the VR videos are in its playlist too");
     double w = 0, h = 0;
-    check(vrThumbnailCrop(1, w, h) && std::fabs(w - 0.25) < 1e-9 && std::fabs(h - 0.28125) < 1e-9,
+    const LensShape noLens;
+    check(vrThumbnailCrop(1, noLens, 1.0, w, h) && std::fabs(w - 0.25) < 1e-9 && std::fabs(h - 0.28125) < 1e-9,
           "a 360 video's card: 90 degrees of the eye's 360 wide, a 16:9 card's height");
-    check(vrThumbnailCrop(2, w, h) && std::fabs(w - 0.5) < 1e-9 && !vrThumbnailCrop(0, w, h),
+    check(vrThumbnailCrop(2, noLens, 1.0, w, h) && std::fabs(w - 0.5) < 1e-9 &&
+              !vrThumbnailCrop(0, noLens, 1.0, w, h),
           "a 180 video's card: 90 of its 180 degrees; a flat video is not cropped");
 }
 

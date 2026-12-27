@@ -25,6 +25,10 @@ public:
         // projection 0 flat / 1 360 / 2 180, stereo 0 mono / 1 SBS / 2 TB, -1 unknown.
         int projectionHint = -1;
         int stereoHint = -1;
+        // The equirect span the file's bounds say (degrees, 0 = nothing said / 180). In memory only:
+        // the .meta file's hint pair is unchanged, so a card read back from disk crops as 180.
+        int hAngle = 0;
+        int vAngle = 0;
     };
 
     // Thumbnail size: about 1:1 with a big card on the UI layer (256x144 was

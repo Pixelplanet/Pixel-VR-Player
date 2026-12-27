@@ -14,6 +14,8 @@
 #include <string>
 #include <vector>
 
+#include "util/lens_shape.hpp"
+
 struct AVStream;
 struct AVFrame;
 
@@ -101,10 +103,12 @@ int composeExifOrientation(int first, int second);
 // more than 15 %: portrait, square, ultra-wide). It is then fitted whole, centred on a transparent canvas
 // (the card's own background shows at the sides), instead of stretched or cropped.
 bool thumbnailShouldFit(int w, int h, int tw, int th);
-// A 180 / 360 video's card (`projection` 1 = 360, 2 = 180; one eye of an equirect frame): the view
-// straight ahead, 90 degrees wide and a 16:9 card high (about 51 of the eye's 180 degrees), not the whole
-// eye squeezed. The share of the eye's width / height to keep, centred; false for anything else.
-bool vrThumbnailCrop(int projection, double& widthShare, double& heightShare);
+// A 180 / 360 video's card (`projection` 1 = 360, 2 = the 180 family; one eye of the frame): the view
+// straight ahead, 90 degrees wide and a 16:9 card high (about 51 degrees), not the whole eye squeezed.
+// `lens` gives the span (a fisheye angle, or an equirect span other than 180 from the file's bounds;
+// the default lens is 180 x 180), `eyeAspect` the eye's width / height (a fisheye circle is round
+// across the width). The share of the eye's width / height to keep, centred; false for anything else.
+bool vrThumbnailCrop(int projection, const LensShape& lens, double eyeAspect, double& widthShare, double& heightShare);
 // px (w x h, already scaled to fit) centred on a transparent tw x th canvas; w / h become tw / th.
 void padCentreRgba(std::vector<uint8_t>& px, int& w, int& h, int tw, int th);
 // The EXIF-style orientation (1..8) a video stream / frame asks for through FFmpeg's display matrix

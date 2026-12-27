@@ -4,7 +4,9 @@
 // thumbnail metadata. Header-only so tools/picture_test can exercise the same rules.
 
 #include <cctype>
+#include <cstdlib>
 #include <string>
+#include <vector>
 
 namespace pixelvr {
 
@@ -34,8 +36,59 @@ inline bool contains_num(const std::string& s, const char* needle) {
     return false;
 }
 
+// The fisheye / lens words of docs/VR_FISHEYE.md section 3, matched on whole words of the file name
+// only (the last path part, no query string; words are maximal runs of letters and digits, lower-cased),
+// so "defisheye" or "rf520" do not count and a folder of that name says nothing about the file.
+// Returns the angle in degrees across the eye's picture (180, 190, 200, 220), 0 when the name has no
+// lens word. A lens word wins over "180" / "VR180" in the same name (one library server appends
+// "_180_180x180_3dh_LR" to its fisheye files). "alpha" marks a passthrough mask in the corners; it says
+// nothing about the angle and is deliberately not a lens word here (the fisheye mapping already draws
+// only inside the circle).
+inline int lensFromName(const std::string& fileName) {
+    std::string name = fileName;
+    const std::size_t q = name.find('?');
+    if (q != std::string::npos) name.resize(q);
+    const std::size_t slash = name.find_last_of("/\\");
+    if (slash != std::string::npos) name = name.substr(slash + 1);
+    std::vector<std::string> words;
+    std::string cur;
+    for (char c : name) {
+        const unsigned char u = static_cast<unsigned char>(c);
+        if ((u >= 'a' && u <= 'z') || (u >= 'A' && u <= 'Z') || (u >= '0' && u <= '9')) {
+            cur += static_cast<char>(std::tolower(u));
+        } else if (!cur.empty()) {
+            words.push_back(cur);
+            cur.clear();
+        }
+    }
+    if (!cur.empty()) words.push_back(cur);
+    const auto angleOf = [](const std::string& w) -> int {
+        if (w == "190" || w == "200" || w == "220") return std::atoi(w.c_str());
+        return 0;
+    };
+    for (std::size_t i = 0; i < words.size(); ++i) {
+        const std::string& w = words[i];
+        if (w == "fisheye") {
+            // "fisheye_190" / "190_fisheye": the angle word right next to it.
+            if (i + 1 < words.size() && angleOf(words[i + 1]) > 0) return angleOf(words[i + 1]);
+            if (i > 0 && angleOf(words[i - 1]) > 0) return angleOf(words[i - 1]);
+            return 180;
+        }
+        if (w == "fisheye190" || w == "190fisheye") return 190;
+        if (w == "fisheye200" || w == "200fisheye") return 200;
+        if (w == "fisheye220" || w == "220fisheye") return 220;
+        if (w == "f180" || w == "180f") return 180;
+        if (w == "rf52") return 190;
+        if (w == "mkx200") return 200;
+        if (w == "mkx220" || w == "mkx22") return 220;
+        if (w == "vrca220") return 220;
+    }
+    return 0;
+}
+
 // Returns true if filename or path patterns indicate VR180 projection
 inline bool is_vr180_text(const std::string& lower) {
+    if (lensFromName(lower) > 0) return true;  // a lens word: immersive, and not a 360
     if (contains(lower, "vr180") || contains(lower, "180vr") ||
         contains(lower, "180x180") || contains(lower, "fisheye") ||
         contains_num(lower, "180")) {
@@ -86,6 +139,7 @@ inline bool is_vr180_text(const std::string& lower) {
 }
 
 inline bool is_vr360_text(const std::string& lower) {
+    if (lensFromName(lower) > 0) return false;  // a lens word wins over a 360 word in the same name
     if (contains(lower, "vr180") || contains(lower, "180vr") ||
         contains(lower, "180x180") || contains(lower, "fisheye") ||
         contains_num(lower, "180")) {

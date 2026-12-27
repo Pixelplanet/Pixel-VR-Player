@@ -1736,27 +1736,38 @@ struct MusicAppTest {
         const std::string f1 = home + "/swap_one.mkv", f2 = home + "/swap_two.mkv";
         playing(0, f1, 0);
         playing(1, f2, 1);
+        // The Fisheye row sits between the VR rows and Swap, so every count is one more than before
+        // it existed; the Swap row is found by name, not by number.
+        const auto rowIndex = [&](const std::string& prefix) {
+            const auto& o = app.actionMenu_.options;
+            for (std::size_t i = 0; i < o.size(); ++i) {
+                if (o[i].rfind(prefix, 0) == 0) return static_cast<int>(i);
+            }
+            return -1;
+        };
         app.selectScreen(0);
         app.openFormatMenu();
-        check(shows("") && app.actionMenu_.options.size() == 10, "swap: no row for a 2D video");
+        check(shows("") && app.actionMenu_.options.size() == 11, "swap: no row for a 2D video");
         for (int stereo = 1; stereo <= 3; ++stereo) {
             app.screens_[0].stereo = stereo;
             app.openFormatMenu();
-            check(shows("Off") && app.actionMenu_.options.size() == 11, "swap: a row for 3D format " + std::to_string(stereo));
+            check(shows("Off") && app.actionMenu_.options.size() == 12, "swap: a row for 3D format " + std::to_string(stereo));
         }
-        app.actionMenu_.selectedOption = 9;
-        app.chooseFormatRow(app.actionMenu_.options[9]);
-        check(app.actionMenu_.visible && app.actionMenu_.page == menupage::Format && app.actionMenu_.selectedOption == 9 && shows("On") &&
+        const int swapRow = rowIndex(row);
+        app.actionMenu_.selectedOption = swapRow;
+        app.chooseFormatRow(app.actionMenu_.options[swapRow]);
+        check(app.actionMenu_.visible && app.actionMenu_.page == menupage::Format && app.actionMenu_.selectedOption == swapRow && shows("On") &&
                   app.screens_[0].swapEyes && !app.screens_[1].swapEyes,
               "swap: on at once for this screen only, the menu stays with the row selected");
         check(has(f1 + "\t0\t-1\t-1\t") && has("\t-2\t1\n") && !app.screens_[0].formatByHand, "swap: kept for the file; its format stays a found one");
-        app.actionMenu_.selectedOption = 10;
+        app.actionMenu_.selectedOption = static_cast<int>(app.actionMenu_.options.size()) - 1;  // Close
         app.screens_[0].stereo = 0;  // (the next video of a playlist, say)
         app.refreshFormatMenu();
-        check(shows("") && app.actionMenu_.selectedOption == 9, "swap: the row goes when the format turns 2D, Close stays selected");
+        check(shows("") && app.actionMenu_.selectedOption == static_cast<int>(app.actionMenu_.options.size()) - 1,
+              "swap: the row goes when the format turns 2D, Close stays selected");
         app.screens_[0].stereo = 2;
         app.refreshFormatMenu();
-        check(shows("On") && app.actionMenu_.selectedOption == 10, "swap: and comes back");
+        check(shows("On") && app.actionMenu_.selectedOption == static_cast<int>(app.actionMenu_.options.size()) - 1, "swap: and comes back");
         app.chooseFormatRow("3D SBS|Side-by-side 3D");
         check(!app.actionMenu_.visible && app.screens_[0].stereo == 1 && app.screens_[0].swapEyes && has("\t0\t1\t"), "swap: another format closes the menu as before and leaves the swap");
         app.openFormatMenu();
@@ -1774,7 +1785,7 @@ struct MusicAppTest {
         check(app.actionMenu_.visible && shows("Off") && !has("\t-2\t1\n") && !app.screens_[1].swapEyes, "swap: from Files: stored, nothing playing changes");
         app.formatMenuPath_ = home + "/never_seen.mkv";
         app.refreshFormatMenu();
-        check(shows("") && app.actionMenu_.options.size() == 10, "swap: from Files: no row without a remembered 3D format");
+        check(shows("") && app.actionMenu_.options.size() == 11, "swap: from Files: no row without a remembered 3D format");
         app.formatMenuPath_ = f2;  // (the one on this screen)
         app.refreshFormatMenu();
         app.chooseFormatRow(row + "Off");
@@ -1827,7 +1838,7 @@ struct MusicAppTest {
 
         // Renamed since its last play, then the menu from Files: found again by its content, and a format chosen there
         // does not lose the rest.
-        app.playbackMemory_.setFormat(a, 0, 1, PlaybackMemory::fingerprintOf(a));
+        app.playbackMemory_.setFormat(a, 0, 1, LensShape{}, PlaybackMemory::fingerprintOf(a));
         app.playbackMemory_.setPosition(a, 90.0, 1000.0);
         const std::string renamed = home + "/clip_renamed.mp4";
         fs::rename(a, renamed);

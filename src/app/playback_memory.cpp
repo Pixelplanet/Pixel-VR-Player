@@ -49,7 +49,22 @@ void PlaybackMemory::load() {
         try {
             Entry e;
             e.position = std::stod(f[1]);
-            e.projection = std::clamp(std::stoi(f[2]), -1, 2);
+            // The projection field carries the lens: "2" as before, or "2f<angle>" for a fisheye.
+            // (An older version reads "2f190" as 2 and keeps position, layout, subtitle and swap.)
+            const std::size_t fpos = f[2].find('f');
+            if (fpos != std::string::npos) {
+                e.projection = std::clamp(std::stoi(f[2].substr(0, fpos)), -1, 2);
+                if (e.projection == 2) {
+                    e.lens.fisheye = true;
+                    try {
+                        e.lens.hAngle = std::clamp(std::stoi(f[2].substr(fpos + 1)), 90, 360);
+                    } catch (const std::exception&) {
+                        e.lens.hAngle = 180;  // "2f" with no number: the default angle
+                    }
+                }
+            } else {
+                e.projection = std::clamp(std::stoi(f[2]), -1, 2);
+            }
             e.stereo = std::clamp(std::stoi(f[3]), -1, 3);  // 3 = frame-sequential
             e.touched = std::stoll(f[4]);
             if (f.size() >= 6) e.fingerprint = f[5];
@@ -77,7 +92,12 @@ void PlaybackMemory::save() {
             std::ofstream out(tmp, std::ios::trunc);
             for (const auto& [file, e] : rows) {
                 if (file.find('\t') != std::string::npos || file.find('\n') != std::string::npos) continue;
-                out << file << '\t' << e.position << '\t' << e.projection << '\t' << e.stereo
+                out << file << '\t' << e.position << '\t';
+                // The lens rides in the projection field (no new field: a line with more than 8
+                // fields is dropped by the reader): "2f190" for a fisheye, "2" as before otherwise.
+                if (e.projection == 2 && e.lens.fisheye) out << "2f" << e.lens.hAngleOr180();
+                else out << e.projection;
+                out << '\t' << e.stereo
                     << '\t' << e.touched << '\t' << e.fingerprint;
                 // (only for files with a subtitle choice or a swap: the other lines stay readable for older versions)
                 if (e.subtitle != kNoSubtitleChoice || e.swapEyes) out << '\t' << e.subtitle;
@@ -181,11 +201,13 @@ void PlaybackMemory::forgetIf(const std::function<bool(const std::string&)>& mat
     }
 }
 
-void PlaybackMemory::setFormat(const std::string& path, int projection, int stereo, const std::string& fingerprint) {
+void PlaybackMemory::setFormat(const std::string& path, int projection, int stereo, const LensShape& lens,
+                               const std::string& fingerprint) {
     if (path.empty()) return;
     Entry& e = touch(path);
     e.projection = projection;
     e.stereo = stereo;
+    e.lens = (projection == 2) ? lens : LensShape{};
     if (!fingerprint.empty()) e.fingerprint = fingerprint;
 }
 

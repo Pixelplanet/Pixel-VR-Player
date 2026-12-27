@@ -2,6 +2,7 @@
 
 #include "app/music_library_switch.hpp"
 #include "media/depth3d.hpp"
+#include "util/lens_shape.hpp"
 #include "xr/passthrough_blend.hpp"
 
 #include <atomic>
@@ -259,6 +260,11 @@ public:
     int stereoMode() const { return stereoMode_; }         // 0=Mono, 1=SBS, 2=TB, 3=FS3D
     bool removeBlackBars() const { return removeBlackBars_; }  // leave letterbox bars out of screens
     void setStereoMode(int s) { stereoMode_ = s; refresh(); }
+    // The lens of the immersive format (projection 2): equirectangular, or a fisheye and its angle.
+    // Part of the mirror of the selected screen only; never saved to settings.conf (the per-file
+    // choice lives in the playback memory).
+    const LensShape& lensShape() const { return lensShape_; }
+    void setLensShape(const LensShape& l) { lensShape_ = l; refresh(); }
     bool drawModels() const { return drawModels_; }
     // Floating labels next to the controller buttons (Show Controls toggles them too; saved).
     bool buttonLabels() const { return buttonLabels_; }
@@ -646,6 +652,7 @@ private:
 
     int projectionMode_ = 0;
     int stereoMode_ = 0;
+    LensShape lensShape_;
     bool removeBlackBars_ = true;
     bool drawModels_ = true;   // our models (off: SteamVR draws its own controllers); laser stays
     bool buttonLabels_ = true; // floating button labels (on for new installs: shows what the buttons do)

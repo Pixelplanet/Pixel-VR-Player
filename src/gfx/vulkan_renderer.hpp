@@ -12,6 +12,7 @@
 #include "ui/settings_picker.hpp"
 #include "ui/ui_colors.hpp"
 #include "util/chapter.hpp"
+#include "util/lens_shape.hpp"
 #include "util/math.hpp"
 #include "xr/openxr_headers.hpp"
 #include "xr/xr_context.hpp"
@@ -175,6 +176,10 @@ public:
     enum class StereoMode { Mono, SideBySide, TopBottom };
     void setProjectionMode(ProjectionMode mode) { projectionMode_ = mode; }
     ProjectionMode projectionMode() const { return projectionMode_; }
+    // The lens of an immersive (180 family) video: equirectangular by default, or a fisheye circle of
+    // hAngle degrees across the eye's width. Meaningful only with Equirect180; the other modes ignore it.
+    void setLensShape(const LensShape& lens) { lensShape_ = lens; }
+    const LensShape& lensShape() const { return lensShape_; }
     void setStereoMode(StereoMode mode) { stereoMode_ = mode; }
     // 360/180 viewpoint: zoom (>1 = content farther) and vertical tilt (radians).
     void adjustSphereZoom(float delta) {
@@ -2109,6 +2114,7 @@ private:
     void colorPickerHitTest(float hx, float hy);
 
     ProjectionMode projectionMode_ = ProjectionMode::Flat;
+    LensShape lensShape_;
     StereoMode stereoMode_ = StereoMode::Mono;
     bool swapEyes_[kMaxVideoSlots] = {};
     bool drawModels_ = false;

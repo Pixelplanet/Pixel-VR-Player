@@ -885,6 +885,8 @@ bool ThumbnailCache::extractThumbnailAndMeta(const std::string& videoPath,
     const FormatHint hint = formatFromMetadata(st);
     outMeta.projectionHint = hint.projection;
     outMeta.stereoHint = hint.stereo;
+    outMeta.hAngle = hint.hAngle;
+    outMeta.vAngle = hint.vAngle;
     if (st->avg_frame_rate.den > 0 && st->avg_frame_rate.num > 0) {
         outMeta.fps = av_q2d(st->avg_frame_rate);
     } else if (st->r_frame_rate.den > 0 && st->r_frame_rate.num > 0) {
@@ -1028,8 +1030,19 @@ bool ThumbnailCache::extractThumbnailAndMeta(const std::string& videoPath,
     const int fromPicture = (gotFrame && fromMetadata < 0) ? stereoFromPicture(frame) : -1;
     if (gotFrame && outMeta.stereoHint < 0) outMeta.stereoHint = std::max(0, fromPicture);
     const int fromName = stereoFromName(lowerName);
-    // A 180 / 360 video (its metadata, else its name): its card is the view straight ahead of one eye.
-    const int vrProj = outMeta.projectionHint > 0 ? outMeta.projectionHint
+    // A 180 / 360 / fisheye video: its card is the view straight ahead of one eye. A lens word in the
+    // name wins over the file's metadata here too, as it does when the file plays.
+    const int nameLens = lensFromName(lowerName);
+    LensShape cardLens;
+    if (nameLens > 0) {
+        cardLens.fisheye = true;
+        cardLens.hAngle = nameLens;
+    } else if (outMeta.projectionHint == 2 && outMeta.hAngle > 0) {
+        cardLens.hAngle = outMeta.hAngle;
+        cardLens.vAngle = outMeta.vAngle;
+    }
+    const int vrProj = nameLens > 0 ? 2
+                       : outMeta.projectionHint > 0 ? outMeta.projectionHint
                        : is_vr360_text(lowerName) ? 1 : is_vr180_text(lowerName) ? 2 : 0;
     int layout = fromMetadata >= 0 ? fromMetadata : fromName >= 0 ? fromName : fromPicture;
     if (vrProj > 0 && layout <= 0 && gotFrame && frame->height > 0) {
@@ -1066,7 +1079,8 @@ bool ThumbnailCache::extractThumbnailAndMeta(const std::string& videoPath,
         const bool mono = layout <= 0;
         // (Scaled so that the centred card-sized part is the view straight ahead: cropped below.)
         double vrW = 1.0, vrH = 1.0;
-        const bool vrCrop = orient == 1 && vrThumbnailCrop(vrProj, vrW, vrH);
+        const bool vrCrop = orient == 1 &&
+                            vrThumbnailCrop(vrProj, cardLens, static_cast<double>(srcW) / std::max(srcH, 1), vrW, vrH);
         const bool fit = !vrCrop && mono && (orient != 1 || thumbnailShouldFit(upW, upH, kThumbW, kThumbH));
         int outW = kThumbW, outH = kThumbH;  // the scaled size, before turning upright
         if (vrCrop) {
