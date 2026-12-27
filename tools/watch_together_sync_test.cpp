@@ -1,0 +1,644 @@
+// Pure tests for the Watch Together sync decision (docs/WATCH_TOGETHER.md
+// section 6): every row of the table, both sides of each limit, the cooldown,
+// the give-up, the rate limit, report() and the user-action detection.
+// No I/O, no network. Build: g++ -std=c++20 -Wall -Wextra -o /tmp/sync_test
+// tools/watch_together_sync_test.cpp && /tmp/sync_test
+
+#include "../plugins/watch-together/sync.hpp"
+
+#include <cstdio>
+#include <cmath>
+#include <string>
+
+using namespace watchtogether;
+
+static int failures = 0;
+static int checks = 0;
+
+#define CHECK(cond)                                                       \
+    do {                                                                  \
+        ++checks;                                                         \
+        if (!(cond)) {                                                    \
+            ++failures;                                                   \
+            std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);   \
+        }                                                                 \
+    } while (0)
+
+static RoomView room(double pos, bool paused, bool setByMe = false, bool alone = false) {
+    RoomView r;
+    r.known = true;
+    r.position = pos;
+    r.paused = paused;
+    r.setByMe = setByMe;
+    r.alone = alone;
+    return r;
+}
+
+static PlayerView player(double pos, bool playing, double duration = 600) {
+    PlayerView p;
+    p.open = true;
+    p.position = pos;
+    p.playing = playing;
+    p.duration = duration;
+    return p;
+}
+
+static Memory syncedMemory() {
+    Memory m;
+    m.phase = Phase::Synced;
+    m.roomKnown = true;
+    m.roomPos = 100;
+    m.roomAt = 0;
+    m.roomPaused = false;
+    m.fileSet = true;
+    return m;
+}
+
+// ---------------------------------------------------------------- the table
+
+static void row1() {
+    Memory m = syncedMemory();
+    RoomView r = room(100, false);
+    r.known = false;
+    CHECK(step(m, r, player(100, true), 1000).kind == Action::Kind::None);
+    for (Phase p : {Phase::Idle, Phase::Settle, Phase::Hold, Phase::Away, Phase::Ended}) {
+        Memory m2 = syncedMemory();
+        m2.phase = p;
+        CHECK(step(m2, room(100, false), player(100, true), 1000).kind == Action::Kind::None);
+    }
+    // no followed video: Idle, and a Wait is left with a play
+    Memory m3 = syncedMemory();
+    PlayerView none;
+    CHECK(step(m3, room(100, false), none, 1000).kind == Action::Kind::None);
+    CHECK(m3.phase == Phase::Idle);
+    Memory m4 = syncedMemory();
+    m4.phase = Phase::Wait;
+    m4.waitStart = 0;
+    m4.waitD = 5;
+    Action a = step(m4, room(100, false), none, 1000);
+    CHECK(a.kind == Action::Kind::Play);
+}
+
+static void row2() {
+    Memory m = syncedMemory();
+    PlayerView p = player(100, true);
+    p.scrubbing = true;
+    CHECK(step(m, room(100, false), p, 1000).kind == Action::Kind::None);
+    Memory m2 = syncedMemory();
+    m2.blockUntilSeen = true;
+    CHECK(step(m2, room(100, false), player(100, true), 1000).kind == Action::Kind::None);
+}
+
+static void row3() {
+    // room paused, player playing -> pause
+    Memory m = syncedMemory();
+    m.roomPaused = true;
+    Action a = step(m, room(100, true), player(100, true), 1000);
+    CHECK(a.kind == Action::Kind::Pause);
+    CHECK(m.cmdKind == 2);
+    // room playing, player paused -> play
+    Memory m2 = syncedMemory();
+    Action b = step(m2, room(100, false), player(100, false), 1000);
+    CHECK(b.kind == Action::Kind::Play);
+    CHECK(m2.cmdKind == 1);
+    // agreeing -> none
+    Memory m3 = syncedMemory();
+    CHECK(step(m3, room(100, false), player(100, true), 1000).kind == Action::Kind::None);
+    // room pause within 2 s of our end: the other side reached the end, play on
+    Memory m4 = syncedMemory();
+    m4.roomPaused = true;
+    CHECK(step(m4, room(598, true), player(598.5, true), 1000).kind == Action::Kind::None);
+    // in Wait row 3 does not fire
+    Memory m5 = syncedMemory();
+    m5.phase = Phase::Wait;
+    m5.waitStart = 1000;
+    m5.waitD = 100;
+    m5.roomPaused = true;
+    CHECK(step(m5, room(100, true), player(100, true), 1000).kind == Action::Kind::None);
+}
+
+static void row3a4() {
+    // Row 3 comes first (first matching row wins): a play/pause difference is
+    // answered even while a seek runs.
+    Memory m0 = syncedMemory();
+    m0.roomPaused = true;
+    PlayerView p0 = player(100, true);
+    p0.seeking = true;
+    CHECK(step(m0, room(100, true), p0, 1000).kind == Action::Kind::Pause);
+
+    // Row 3a: a seek running, or waiting for data, blocks the position rows.
+    // (Play/pause agrees here, so row 3 does not fire; row 5 would seek.)
+    Memory m = syncedMemory();
+    m.roomPaused = true;
+    PlayerView p = player(110, false);
+    p.seeking = true;
+    CHECK(step(m, room(100, true), p, 1000).kind == Action::Kind::None);
+    Memory m2 = syncedMemory();
+    m2.roomPaused = true;
+    PlayerView p2 = player(110, false);
+    p2.stalled = true;
+    CHECK(step(m2, room(100, true), p2, 1000).kind == Action::Kind::None);
+    // without seeking/stalled the same situation seeks (row 5)
+    Memory m2b = syncedMemory();
+    m2b.roomPaused = true;
+    CHECK(step(m2b, room(100, true), player(110, false), 1000).kind == Action::Kind::Seek);
+
+    // Row 4: room or our position within 5 s of the end -> none, both sides of
+    // the limit. (Play/pause agrees, so row 3 does not fire.)
+    Memory m3 = syncedMemory();
+    m3.roomPaused = true;
+    CHECK(step(m3, room(596, true), player(100, false), 1000).kind == Action::Kind::None);   // room near end
+    Memory m3b = syncedMemory();
+    m3b.roomPaused = true;
+    CHECK(step(m3b, room(594.9, true), player(100, false), 1000).kind == Action::Kind::Seek);  // 5.1 s: row 5
+    Memory m4 = syncedMemory();
+    m4.phase = Phase::CatchUp;
+    m4.lastSeekFinishedAt = 0;
+    CHECK(step(m4, room(100, false), player(596, true), 5000).kind == Action::Kind::None);   // we near end
+    Memory m4b = syncedMemory();
+    m4b.phase = Phase::CatchUp;
+    m4b.lastSeekFinishedAt = 0;
+    CHECK(step(m4b, room(100, false), player(594.9, true), 5000).kind == Action::Kind::Seek);  // 5.1 s: row 7
+
+    // Row 3 exception: a room pause while we are within 2 s of our own end is
+    // the other side reaching the end -> play on, both sides of the limit.
+    Memory m5 = syncedMemory();
+    m5.roomPaused = true;
+    CHECK(step(m5, room(598, true), player(598.1, true), 1000).kind == Action::Kind::None);   // 1.9 s: play on
+    Memory m6 = syncedMemory();
+    m6.roomPaused = true;
+    CHECK(step(m6, room(598, true), player(597.9, true), 1000).kind == Action::Kind::Pause);  // 2.1 s: pause
+    // not near our end: the room pause is answered with a pause
+    Memory m7 = syncedMemory();
+    m7.roomPaused = true;
+    CHECK(step(m7, room(598, true), player(100, true), 1000).kind == Action::Kind::Pause);
+}
+
+static void row5() {
+    // room paused, |d| > 0.5: seek once, then Synced and quiet
+    Memory m = syncedMemory();
+    m.roomPaused = true;
+    m.phase = Phase::CatchUp;
+    Action a = step(m, room(100, true), player(103, false), 1000);
+    CHECK(a.kind == Action::Kind::Seek);
+    CHECK(std::fabs(a.target - 100) < 1e-9);
+    CHECK(m.pauseSeekDone);
+    CHECK(m.phase == Phase::Synced);
+    // the answering state consumes the command; next step is quiet
+    m.cmdKind = 0;
+    m.blockUntilSeen = false;
+    CHECK(step(m, room(100, true), player(100, false), 2000).kind == Action::Kind::None);
+    // |d| <= 0.5: Synced, no seek
+    Memory m2 = syncedMemory();
+    m2.roomPaused = true;
+    m2.phase = Phase::CatchUp;
+    CHECK(step(m2, room(100, true), player(100.4, false), 1000).kind == Action::Kind::None);
+    CHECK(m2.phase == Phase::Synced);
+    CHECK(!m2.pauseSeekDone);
+}
+
+static void row6() {
+    Memory m = syncedMemory();
+    m.phase = Phase::CatchUp;
+    CHECK(step(m, room(100, false), player(100.4, true), 1000).kind == Action::Kind::None);
+    CHECK(m.phase == Phase::Synced);
+    Memory m2 = syncedMemory();
+    m2.phase = Phase::CatchUp;
+    RoomView r = room(100, false, false, true);  // alone
+    CHECK(step(m2, r, player(150, true), 1000).kind == Action::Kind::None);
+    CHECK(m2.phase == Phase::Synced);
+}
+
+static void row7() {
+    // CatchUp, behind: seek to room + seek time + 0.3, 1 s after the last seek
+    Memory m = syncedMemory();
+    m.phase = Phase::CatchUp;
+    m.seekTime = 2.0;
+    m.lastSeekFinishedAt = 0;
+    Action a = step(m, room(100, false), player(90, true), 2000);
+    CHECK(a.kind == Action::Kind::Seek);
+    CHECK(std::fabs(a.target - 102.3) < 1e-9);
+    CHECK(m.catchUpSeeks == 1);
+    // too soon after the last seek: none
+    m.cmdKind = 0;
+    m.blockUntilSeen = false;
+    m.lastSeekFinishedAt = 2000;
+    CHECK(step(m, room(100, false), player(90, true), 2500).kind == Action::Kind::None);
+    // a fresh skip seeks at once: no wait for the 1 s after the last seek finished
+    Memory m4 = syncedMemory();
+    m4.phase = Phase::CatchUp;
+    m4.lastSeekFinishedAt = 2500;  // recent, but a fresh skip ignores it
+    m4.lastSeekActionAt = 0;       // the rate limit is long past
+    RoomView r4 = room(100, false);
+    r4.fresh = true;
+    r4.news = true;
+    r4.newsSeek = true;
+    CHECK(step(m4, r4, player(90, true), 2600).kind == Action::Kind::Seek);
+    // ...but never faster than the rate limit (1 seek/s, design 1.5): a
+    // flooding server must not cause an endless seek loop
+    Memory m5 = syncedMemory();
+    m5.phase = Phase::CatchUp;
+    m5.lastSeekActionAt = 2000;
+    m5.lastSeekFinishedAt = 0;
+    RoomView r5 = room(100, false);
+    r5.fresh = true;
+    r5.news = true;
+    r5.newsSeek = true;
+    CHECK(step(m5, r5, player(90, true), 2600).kind == Action::Kind::None);   // 600 ms: refused
+    CHECK(step(m5, r5, player(90, true), 3100).kind == Action::Kind::Seek);   // 1100 ms: allowed
+    // ahead by more than 4 in CatchUp also seeks
+    Memory m2 = syncedMemory();
+    m2.phase = Phase::CatchUp;
+    m2.lastSeekFinishedAt = 0;
+    Action c = step(m2, room(100, false), player(105, true), 5000);
+    CHECK(c.kind == Action::Kind::Seek);
+    // give up after 3 seeks in one catch-up
+    Memory m3 = syncedMemory();
+    m3.phase = Phase::CatchUp;
+    m3.catchUpSeeks = 3;
+    m3.lastSeekFinishedAt = 0;
+    Action d = step(m3, room(100, false), player(90, true), 9000);
+    CHECK(d.kind == Action::Kind::None);
+    CHECK(m3.phase == Phase::Synced);
+    CHECK(m3.giveUpUntil == 9000 + 30000);
+}
+
+static void row8() {
+    Memory m = syncedMemory();
+    m.phase = Phase::CatchUp;
+    Action a = step(m, room(100, false), player(102, true), 1000);
+    CHECK(a.kind == Action::Kind::Pause);
+    CHECK(m.phase == Phase::Wait);
+    CHECK(std::fabs(m.waitD - 2.0) < 1e-9);
+}
+
+static void rows910() {
+    // row 9: setByMe -> none, samples reset
+    Memory m = syncedMemory();
+    RoomView r = room(100, false, true);
+    r.fresh = true;
+    m.aheadSamples = 1;
+    CHECK(step(m, r, player(102, true), 1000).kind == Action::Kind::None);
+    CHECK(m.aheadSamples == 0);
+    // row 10: two fresh samples ahead -> pause (Wait)
+    Memory m2 = syncedMemory();
+    m2.lastCorrectionAt = 0;
+    RoomView r2 = room(100, false);
+    r2.fresh = true;
+    CHECK(step(m2, r2, player(102, true), 10000).kind == Action::Kind::None);  // sample 1
+    CHECK(m2.aheadSamples == 1);
+    Action a = step(m2, r2, player(102, true), 11000);  // sample 2
+    CHECK(a.kind == Action::Kind::Pause);
+    CHECK(m2.phase == Phase::Wait);
+    // cooldown: within 3 s of a correction -> no pause
+    Memory m3 = syncedMemory();
+    m3.lastCorrectionAt = 10000;
+    RoomView r3 = room(100, false);
+    r3.fresh = true;
+    step(m3, r3, player(102, true), 11000);
+    CHECK(step(m3, r3, player(102, true), 11500).kind == Action::Kind::None);
+    CHECK(m3.phase == Phase::Synced);
+    // own skip: no correction for 1 s
+    Memory m4 = syncedMemory();
+    m4.lastCorrectionAt = 0;
+    m4.ownSkipUntil = 12000;
+    RoomView r4 = room(100, false);
+    r4.fresh = true;
+    step(m4, r4, player(102, true), 11000);
+    CHECK(step(m4, r4, player(102, true), 11500).kind == Action::Kind::None);
+    // not fresh: samples are not counted
+    Memory m5 = syncedMemory();
+    m5.lastCorrectionAt = 0;
+    RoomView r5 = room(100, false);  // fresh = false
+    CHECK(step(m5, r5, player(102, true), 11000).kind == Action::Kind::None);
+    CHECK(m5.aheadSamples == 0);
+}
+
+static void row11() {
+    Memory m = syncedMemory();
+    m.lastCorrectionAt = 0;
+    RoomView r = room(100, false);
+    r.fresh = true;
+    CHECK(step(m, r, player(110, true), 10000).kind == Action::Kind::None);  // sample 1
+    CHECK(m.farSamples == 1);
+    CHECK(step(m, r, player(110, true), 11000).kind == Action::Kind::None);  // sample 2 -> CatchUp
+    CHECK(m.phase == Phase::CatchUp);
+    // giveUpUntil blocks row 11
+    Memory m2 = syncedMemory();
+    m2.lastCorrectionAt = 0;
+    m2.giveUpUntil = 20000;
+    RoomView r2 = room(100, false);
+    r2.fresh = true;
+    step(m2, r2, player(110, true), 10000);
+    CHECK(step(m2, r2, player(110, true), 11000).kind == Action::Kind::None);
+    CHECK(m2.phase == Phase::Synced);
+}
+
+static void waitPhase() {
+    // Wait lasts d seconds and then until d <= 0.2, at most 10 s
+    Memory m = syncedMemory();
+    m.phase = Phase::Wait;
+    m.waitStart = 1000;
+    m.waitD = 2.0;
+    m.roomPaused = false;
+    // d still large: wait
+    CHECK(step(m, room(100, false), player(103, false), 2000).kind == Action::Kind::None);
+    CHECK(m.phase == Phase::Wait);
+    // waited >= d and d <= 0.2 -> Synced, then row 3 resumes play
+    Action a = step(m, room(100, false), player(100.1, false), 3100);
+    CHECK(m.phase == Phase::Synced);
+    CHECK(a.kind == Action::Kind::Play);
+    // at most 10 s
+    Memory m2 = syncedMemory();
+    m2.phase = Phase::Wait;
+    m2.waitStart = 1000;
+    m2.waitD = 100;
+    m2.roomPaused = false;
+    Action b = step(m2, room(100, false), player(150, false), 11500);
+    CHECK(m2.phase == Phase::Synced);
+    CHECK(b.kind == Action::Kind::Play);
+    // a room pause ends the wait
+    Memory m3 = syncedMemory();
+    m3.phase = Phase::Wait;
+    m3.waitStart = 1000;
+    m3.waitD = 100;
+    RoomView r = room(100, true);
+    r.fresh = true;
+    r.news = true;
+    r.newsPause = true;
+    CHECK(step(m3, r, player(150, false), 2000).kind == Action::Kind::None);
+    CHECK(m3.phase == Phase::Synced);
+    // a room skip ends it into CatchUp
+    Memory m4 = syncedMemory();
+    m4.phase = Phase::Wait;
+    m4.waitStart = 1000;
+    m4.waitD = 100;
+    RoomView r4 = room(100, false);
+    r4.fresh = true;
+    r4.news = true;
+    r4.newsSeek = true;
+    step(m4, r4, player(150, true), 2000);
+    CHECK(m4.phase == Phase::CatchUp);
+}
+
+static void rateLimit() {
+    Memory m = syncedMemory();
+    m.roomPaused = true;
+    // two play/pause a second at most
+    Action a1 = step(m, room(100, true), player(100, true), 1000);
+    CHECK(a1.kind == Action::Kind::Pause);
+    m.cmdKind = 0;
+    m.blockUntilSeen = false;
+    Action a2 = step(m, room(100, true), player(100, true), 1100);
+    CHECK(a2.kind == Action::Kind::Pause);
+    m.cmdKind = 0;
+    m.blockUntilSeen = false;
+    CHECK(step(m, room(100, true), player(100, true), 1200).kind == Action::Kind::None);  // 3rd refused
+    // one seek a second
+    Memory m2 = syncedMemory();
+    m2.phase = Phase::CatchUp;
+    m2.roomPaused = true;
+    m2.lastSeekFinishedAt = 0;
+    Action s1 = step(m2, room(100, true), player(110, false), 1000);
+    CHECK(s1.kind == Action::Kind::Seek);
+    m2.cmdKind = 0;
+    m2.blockUntilSeen = false;
+    m2.pauseSeekDone = false;
+    m2.phase = Phase::CatchUp;
+    m2.lastSeekFinishedAt = 0;
+    CHECK(step(m2, room(100, true), player(110, false), 1500).kind == Action::Kind::None);  // refused
+}
+
+// ---------------------------------------------------------------- report
+
+static void reportRules() {
+    Memory m = syncedMemory();
+    RoomView r = room(100, false);
+    PlayerView p = player(105, true);
+    // Synced: our own position
+    Report rep = report(m, r, p, 1000);
+    CHECK(rep.includePlaystate);
+    CHECK(std::fabs(rep.position - 105) < 1e-9);
+    CHECK(!rep.paused);
+    // CatchUp: echo
+    m.phase = Phase::CatchUp;
+    rep = report(m, r, p, 1000);
+    CHECK(std::fabs(rep.position - 100) < 1e-9);
+    // Wait: our own position
+    m.phase = Phase::Wait;
+    rep = report(m, r, p, 1000);
+    CHECK(std::fabs(rep.position - 105) < 1e-9);
+    // no file set or no room state: no playstate (the joiner must not yank the room)
+    Memory m2 = syncedMemory();
+    m2.fileSet = false;
+    CHECK(!report(m2, r, p, 1000).includePlaystate);
+    Memory m3 = syncedMemory();
+    m3.roomKnown = false;
+    CHECK(!report(m3, r, p, 1000).includePlaystate);
+    // stalled under 10 s: the true position, so the others wait
+    Memory m4 = syncedMemory();
+    m4.phase = Phase::CatchUp;
+    m4.stalledSince = 500;
+    PlayerView p4 = player(105, true);
+    p4.stalled = true;
+    rep = report(m4, r, p4, 1000);
+    CHECK(std::fabs(rep.position - 105) < 1e-9);
+    // stalled over 10 s: echo again
+    rep = report(m4, r, p4, 20000);
+    CHECK(std::fabs(rep.position - 100) < 1e-9);
+    // paused is the room's value, never the player's
+    Memory m5 = syncedMemory();
+    m5.roomPaused = true;
+    rep = report(m5, r, player(105, true), 1000);
+    CHECK(rep.paused);
+}
+
+// ---------------------------------------------------------------- user actions
+
+static PlayerSample sample(double pos, bool playing, long long clock) {
+    PlayerSample s;
+    s.position = pos;
+    s.playing = playing;
+    s.clock = clock;
+    return s;
+}
+
+static void userActions() {
+    // our own command's answer is used up: no user action
+    Memory m = syncedMemory();
+    detail::recordOwnCommand(m, 2, 0, 1000);
+    CHECK(detectUserAction(m, sample(100, false, 1100), 1100, false, false) == UserAction::None);
+    CHECK(m.cmdKind == 0);
+    // a seek answer within 0.75 s of the target
+    Memory m2 = syncedMemory();
+    detail::recordOwnCommand(m2, 3, 300, 1000);
+    CHECK(detectUserAction(m2, sample(300.5, true, 1100), 1100, false, false) == UserAction::None);
+    CHECK(m2.cmdKind == 0);
+    // a state that does not match and is before the deadline: still ours, quiet
+    Memory m3 = syncedMemory();
+    detail::recordOwnCommand(m3, 1, 0, 1000);
+    CHECK(detectUserAction(m3, sample(100, false, 1100), 1100, false, false) == UserAction::None);
+    CHECK(m3.cmdKind == 1);
+    // deadline passed: forgotten, quiet, and play/pause backoff after two failures
+    Memory m4 = syncedMemory();
+    detail::recordOwnCommand(m4, 1, 0, 1000);
+    CHECK(detectUserAction(m4, sample(100, false, 4000), 4000, false, false) == UserAction::None);
+    CHECK(m4.cmdKind == 0);
+    CHECK(m4.playFailCount == 1);
+    detail::recordOwnCommand(m4, 1, 0, 5000);
+    CHECK(detectUserAction(m4, sample(100, false, 8000), 8000, false, false) == UserAction::None);
+    CHECK(m4.playBlockedUntil == 8000 + 15000);
+    // playing changed: user pause / play
+    Memory m5 = syncedMemory();
+    detectUserAction(m5, sample(100, true, 1000), 1000, false, false);
+    CHECK(detectUserAction(m5, sample(100, false, 1250), 1250, false, false) == UserAction::Pause);
+    CHECK(detectUserAction(m5, sample(100, true, 1500), 1500, false, false) == UserAction::Play);
+    // position jump: user seek (playing threshold 1 s, paused 0.5 s)
+    Memory m6 = syncedMemory();
+    detectUserAction(m6, sample(100, true, 1000), 1000, false, false);
+    CHECK(detectUserAction(m6, sample(100.5, true, 1250), 1250, false, false) == UserAction::None);
+    CHECK(detectUserAction(m6, sample(102.0, true, 1500), 1500, false, false) == UserAction::Seek);
+    Memory m7 = syncedMemory();
+    detectUserAction(m7, sample(100, false, 1000), 1000, false, false);
+    CHECK(detectUserAction(m7, sample(100.4, false, 1250), 1250, false, false) == UserAction::None);
+    CHECK(detectUserAction(m7, sample(101.0, false, 1500), 1500, false, false) == UserAction::Seek);
+    // a small jump while playing (within the 0.3 s extrapolation + 1 s) is no seek
+    Memory m8 = syncedMemory();
+    detectUserAction(m8, sample(100, true, 1000), 1000, false, false);
+    CHECK(detectUserAction(m8, sample(100.9, true, 1200), 1200, false, false) == UserAction::None);
+    // Settle and Away: nothing counts
+    Memory m9 = syncedMemory();
+    m9.phase = Phase::Settle;
+    detectUserAction(m9, sample(100, true, 1000), 1000, false, false);
+    CHECK(detectUserAction(m9, sample(100, false, 1250), 1250, false, false) == UserAction::None);
+    Memory m10 = syncedMemory();
+    m10.phase = Phase::Away;
+    detectUserAction(m10, sample(100, true, 1000), 1000, false, false);
+    CHECK(detectUserAction(m10, sample(100, false, 1250), 1250, false, false) == UserAction::None);
+    // 2 s after Away: still nothing
+    Memory m11 = syncedMemory();
+    m11.awayIgnoreUserUntil = 5000;
+    detectUserAction(m11, sample(100, true, 1000), 1000, false, false);
+    CHECK(detectUserAction(m11, sample(100, false, 4000), 4000, false, false) == UserAction::None);
+    CHECK(detectUserAction(m11, sample(100, true, 6000), 6000, false, false) == UserAction::Play);
+    // suppress (ended / loop): tracked but no action
+    Memory m12 = syncedMemory();
+    detectUserAction(m12, sample(100, true, 1000), 1000, false, false);
+    CHECK(detectUserAction(m12, sample(100, false, 1250), 1250, false, true) == UserAction::None);
+    CHECK(m12.lastPlaying == false);
+    // scrubbing: wait for the end, then one comparison
+    Memory m13 = syncedMemory();
+    detectUserAction(m13, sample(100, true, 1000), 1000, false, false);
+    PlayerSample scrub = sample(100, true, 1100);
+    scrub.scrubbing = true;
+    CHECK(detectUserAction(m13, scrub, 1100, false, false) == UserAction::None);
+    PlayerSample scrub2 = sample(120, true, 1350);
+    scrub2.scrubbing = true;
+    CHECK(detectUserAction(m13, scrub2, 1350, false, false) == UserAction::None);
+    CHECK(detectUserAction(m13, sample(120, true, 1600), 1600, false, false) == UserAction::Seek);
+    // scrub that ends where it started: no action
+    Memory m14 = syncedMemory();
+    detectUserAction(m14, sample(100, true, 1000), 1000, false, false);
+    PlayerSample s1 = sample(100, true, 1100);
+    s1.scrubbing = true;
+    detectUserAction(m14, s1, 1100, false, false);
+    PlayerSample s2 = sample(105, true, 1350);
+    s2.scrubbing = true;
+    detectUserAction(m14, s2, 1350, false, false);
+    CHECK(detectUserAction(m14, sample(100.2, true, 1600), 1600, false, false) == UserAction::None);
+}
+
+static void seekLoadingAndTime() {
+    // apiMinor 0: right after our seek the position stands still: loading, not stall;
+    // when it moves past the target the seek time is measured
+    Memory m = syncedMemory();
+    detail::recordOwnCommand(m, 3, 300, 1000);
+    CHECK(m.seekLoading);
+    // the answer (position at the target) is consumed
+    CHECK(detectUserAction(m, sample(300, true, 1100), 1100, false, false) == UserAction::None);
+    CHECK(m.cmdKind == 0);
+    CHECK(m.seekLoading);  // still loading: position has not moved past the target
+    // position moves past the target: seek finished, time measured
+    CHECK(detectUserAction(m, sample(300.5, true, 3100), 3100, false, false) == UserAction::None);
+    CHECK(!m.seekLoading);
+    CHECK(std::fabs(m.seekTime - 2.1) < 0.01);
+    CHECK(m.lastSeekFinishedAt == 3100);
+    // apiMinor 1: seeking:false ends the loading
+    Memory m2 = syncedMemory();
+    detail::recordOwnCommand(m2, 3, 300, 1000);
+    detectUserAction(m2, sample(300, true, 1100), 1100, true, false);
+    PlayerSample done = sample(300, true, 2100);
+    done.seeking = false;
+    detectUserAction(m2, done, 2100, true, false);
+    CHECK(!m2.seekLoading);
+    CHECK(std::fabs(m2.seekTime - 1.1) < 0.01);
+}
+
+static void newsAndFailures() {
+    // onRoomNews clears the pending block and restarts the once-per-pause seek
+    Memory m = syncedMemory();
+    m.blockUntilSeen = true;
+    m.pauseSeekDone = true;
+    m.catchUpSeeks = 2;
+    RoomView r = room(100, false);
+    r.news = true;
+    r.newsSeek = true;
+    onRoomNews(m, r);
+    CHECK(!m.blockUntilSeen);
+    CHECK(!m.pauseSeekDone);
+    CHECK(m.catchUpSeeks == 0);
+    CHECK(m.lastSeekFinishedAt == 0);
+    // commandFailed: forget + backoff
+    Memory m2 = syncedMemory();
+    detail::recordOwnCommand(m2, 2, 0, 1000);
+    commandFailed(m2, 1100);
+    CHECK(m2.cmdKind == 0);
+    CHECK(!m2.blockUntilSeen);
+    CHECK(m2.playFailCount == 1);
+    // leaveWait: a Wait is left with a play
+    Memory m3 = syncedMemory();
+    m3.phase = Phase::Wait;
+    Action a = leaveWait(m3, 1000);
+    CHECK(a.kind == Action::Kind::Play);
+    CHECK(m3.phase == Phase::Idle);
+    Memory m4 = syncedMemory();
+    CHECK(leaveWait(m4, 1000).kind == Action::Kind::None);
+}
+
+static void roomPosNowTest() {
+    Memory m = syncedMemory();
+    m.roomPos = 100;
+    m.roomAt = 1000;
+    m.roomPaused = false;
+    m.roomDelay = 0.1;
+    // playing: position + delay + time since it arrived
+    CHECK(std::fabs(roomPosNow(m, 3000) - 102.1) < 1e-9);
+    // paused: no movement
+    m.roomPaused = true;
+    CHECK(std::fabs(roomPosNow(m, 3000) - 100) < 1e-9);
+    // unknown room: 0
+    Memory m2;
+    CHECK(roomPosNow(m2, 3000) == 0);
+}
+
+int main() {
+    row1();
+    row2();
+    row3();
+    row3a4();
+    row5();
+    row6();
+    row7();
+    row8();
+    rows910();
+    row11();
+    waitPhase();
+    rateLimit();
+    reportRules();
+    userActions();
+    seekLoadingAndTime();
+    newsAndFailures();
+    roomPosNowTest();
+    std::printf("%s: %d checks, %d failures\n", failures ? "FAIL" : "PASS", checks, failures);
+    return failures ? 1 : 0;
+}

@@ -504,10 +504,11 @@ inline UserAction detectUserAction(Memory& m, const PlayerSample& cur, long long
         return none;
     }
     if (m.wasScrubbing) {
+        // The scrub ended: compare with the position from before it started.
+        // lastPos already follows the scrub samples, so it cannot be used here.
         m.wasScrubbing = false;
         const double threshold = cur.playing ? 1.0 : 0.5;
-        if (hadLast && std::fabs(cur.position - lastPos) > threshold &&
-            std::fabs(cur.position - m.scrubStartPos) > threshold) {
+        if (hadLast && std::fabs(cur.position - m.scrubStartPos) > threshold) {
             return UserAction::Seek;
         }
         return none;

@@ -281,7 +281,7 @@ ahead). First matching row wins.
 | 4 | room or our position within 5 s of the end | none |
 | 5 | room paused | `abs(d) > 0.5`: seek(room), once after each pause, skip or join; else Synced |
 | 6 | CatchUp, `abs(d) <= 0.5`, or alone | Synced |
-| 7 | CatchUp, `d < -0.5` or `d > 4`, 1 s after the last seek finished (a new skip: at once) | seek(room + seek time + 0.3) |
+| 7 | CatchUp, `d < -0.5` or `d > 4`, 1 s after the last seek finished (a new skip: at once, but never faster than the rate limit below) | seek(room + seek time + 0.3) |
 | 8 | CatchUp, `0.5 < d <= 4` | pause (Wait) |
 | 9 | Synced, `setByMe` (we are the slowest) | none |
 | 10 | Synced, `0.5 < d <= 4`, two samples in a row | pause (Wait) |
@@ -296,7 +296,8 @@ ahead). First matching row wins.
   1.0 s, keep 0..30 s. No averaging: with it, a side whose loads take 3 s gave up [M].
 - **Giving up:** after 3 seeks in one catch-up (each skip, return or reconnect starts the count again): `Synced` anyway, and row
   11 is off for 30 s. We report the truth, so the others wait for us.
-- **Somebody else skipped** (forced State, `doSeek`): `CatchUp`, seek at once. They paused: pause, then row 5. A room pause within
+- **Somebody else skipped** (forced State, `doSeek`): `CatchUp`, seek at once — but never faster than the rate limit (1.5), or a
+  flooding server could cause an endless seek loop. They paused: pause, then row 5. A room pause within
   2 s of our end is the other side reaching the end: play on (row 3).
 - **We skipped:** `Synced`, report our target (also while still loading), no correction for 1 s. The others come to us; we never
   load twice.
@@ -308,7 +309,7 @@ it up, **send nothing**. Otherwise:
 
 - `playing` changed: user pause / play.
 - position jumped more than 1 s (paused: 0.5 s) from the expected **and** from the last position (so a stall is no skip): user seek.
-  With `scrubbing`: wait for its end, then compare.
+  With `scrubbing`: wait for its end, then compare with the position from **before** the scrub (the last position already follows the scrub samples).
 - Not a user action: in Settle or Away, and for 2 s after Away (the player's own headset pause arrives just **after** `worn:true`
   [P]); the end of the file (`ended`; on `apiMinor` 0 a pause within 2 s of the end); after the end, or in the last 3 s, a jump to the
   start and the play that comes with it (Loop). `result ok:false` or deadline passed: forget the command and decide again.
