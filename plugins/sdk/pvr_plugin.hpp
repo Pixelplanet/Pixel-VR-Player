@@ -148,12 +148,16 @@ private:
 struct MediaClock {
     std::string media;  // "" = nothing open
     bool isPrivate = false;
+    bool vault = false;        // from the private vault (only with the user's permission): never pass its name on
+    std::string content;       // video | music | picture | clip (a slideshow clip); "" = a player before apiMinor 1
     std::string fileName, title, source, path;
     std::vector<std::string> sidecars;  // files next to it this plugin may read (files.read)
     int screen = -1;
     double duration = 0.0;
     bool playing = false;
     bool buffering = false;
+    bool seeking = false;    // a jump has not shown its picture yet (apiMinor 1)
+    bool ended = false;      // played to the end (apiMinor 1)
     bool scrubbing = false;  // the user is scrubbing: hold outputs still
     double position = 0.0;
     double rate = 1.0;
@@ -209,6 +213,9 @@ public:
             c.media = m.getString("media");
             const pvrjson::Value* pv = m.get("private");
             c.isPrivate = pv && pv->boolean;
+            const pvrjson::Value* va = m.get("vault");
+            c.vault = va && va->boolean;
+            c.content = m.getString("content");
             c.fileName = m.getString("fileName");
             c.title = m.getString("title");
             c.source = m.getString("source");
@@ -222,6 +229,10 @@ public:
             const pvrjson::Value* bu = m.get("buffering");
             c.playing = pl && pl->boolean;
             c.buffering = bu && bu->boolean;
+            const pvrjson::Value* se = m.get("seeking");
+            const pvrjson::Value* en = m.get("ended");
+            c.seeking = se && se->boolean;
+            c.ended = en && en->boolean;
             const pvrjson::Value* sb = m.get("scrubbing");
             c.scrubbing = sb && sb->boolean;
             c.position = m.getNumber("position");

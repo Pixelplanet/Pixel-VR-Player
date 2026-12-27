@@ -7619,6 +7619,13 @@ void App::updatePlugins() {
         s.playing = !e.paused() && !e.eof();
         s.ended = e.eof();
         s.scrubbing = (slot == selectedScreen_) && pluginScrubbing_;
+        s.content = sc.picture ? (sc.clip.engine() != nullptr ? "clip" : "picture") : e.audioOnly() ? "music" : "video";
+        if (!sc.picture) {
+            s.seeking = e.seekPending();
+            // Sooner than the "Buffering..." text (sc.stalled): devices must not run on beside a still picture.
+            s.buffering = s.playing && !s.scrubbing && !sc.opening &&
+                          std::chrono::steady_clock::now() - sc.stallSince > pluginStallAfter(e.frameRate());
+        }
         s.projection = sc.projection;
         s.stereo = sc.stereo;
 #endif

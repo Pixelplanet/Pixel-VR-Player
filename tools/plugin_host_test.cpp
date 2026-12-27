@@ -71,6 +71,17 @@ int main(int argc, char** argv) {
     const fs::path plugins = PluginHost::pluginsDir();
     fs::create_directories(plugins);
     fs::copy(exampleSrc, plugins / "example", fs::copy_options::recursive);
+    // The same program twice more, both allowed to use vault videos; one manifest declines them for good.
+    for (const char* name : {"granted", "never"}) {
+        fs::copy(exampleSrc, plugins / name, fs::copy_options::recursive);
+        std::string m = readFile(exampleSrc / "plugin.json");
+        const std::string id = "\"org.pixelvr.example\"";
+        const size_t at = m.find(id);
+        check(at != std::string::npos, "the example manifest has its id");
+        if (at == std::string::npos) return 1;
+        m.replace(at, id.size(), std::string("\"test.") + name + "\"" + (name[0] == 'n' ? ",\"neverVault\":true" : ""));
+        writeFile(plugins / name / "plugin.json", m);
+    }
     writeFile(plugins / "crash/plugin.json",
               R"({"id":"test.crash","name":"Crash","api":1,"exec":["sh","run.sh"],"permissions":["playback"]})");
     writeFile(plugins / "crash/run.sh", "exit 3\n");
@@ -80,6 +91,8 @@ int main(int argc, char** argv) {
     writeFile(plugins / "future/plugin.json", R"({"id":"test.future","name":"Future","api":2,"exec":["x"]})");
     writeFile(fs::path(tmp) / ".config/pixelvr/plugins.json",
               R"({"plugins":{"org.pixelvr.example":{"enabled":true,"vault":false,"settings":{"verbose":"1"}},)"
+              R"("test.granted":{"enabled":true,"vault":true,"settings":{"verbose":"1"}},)"
+              R"("test.never":{"enabled":true,"vault":true,"settings":{"verbose":"1"}},)"
               R"("test.crash":{"enabled":true},"test.silent":{"enabled":true},"test.future":{"enabled":true}}})");
 
     check(PluginHost::sanitizePath("smb://u:p@nas/share/a.mkv") == "smb://nas/share/a.mkv", "sanitizePath drops credentials");
@@ -87,9 +100,13 @@ int main(int argc, char** argv) {
           "sanitizePath drops the query");
     check(PluginHost::sanitizePath("/home/a@b/c.mkv") == "/home/a@b/c.mkv", "sanitizePath keeps local paths");
 
+    check(pixelvr::pluginStallAfter(0.0).count() == 500 && pixelvr::pluginStallAfter(60.0).count() == 500 &&
+              pixelvr::pluginStallAfter(2.0).count() == 1500 && pixelvr::pluginStallAfter(0.01).count() == 5000,
+          "a stall is reported after half a second, later for very few frames per second");
+
     PluginHost host;
     host.init();
-    check(host.plugins().size() == 4, "found 4 plugins");
+    check(host.plugins().size() == 6, "found 6 plugins");
     const int ex = findPlugin(host, "org.pixelvr.example");
     const int fut = findPlugin(host, "test.future");
     check(ex >= 0, "example plugin found");
@@ -138,7 +155,15 @@ int main(int argc, char** argv) {
     playAt = 2.2;
     runUntil(3.2, [&](double t) { v.position = playFrom + (t - playAt); });
     check(std::abs(host.plugins()[ex].gaugeValue - (61.0 / 120.0)) < 0.02, "gauge follows the extrapolated clock (~61 s of 120)");
+    v.buffering = true;  // no new pictures: the position stands still
+    runUntil(3.3, nullptr);
+    v.buffering = false;
+    v.seeking = true;    // a jump too short to be seen in the position
+    runUntil(3.4, nullptr);
+    v.seeking = false;
+    runUntil(3.45, nullptr);
     v.playing = false;
+    v.ended = true;
     screens[1].kind = PluginScreenSnapshot::Kind::Video;  // a vault video on the second screen
     screens[1].path = "/tmp/vault/secret-file.mp4";
     screens[1].fileName = "secret-file.mp4";
@@ -221,6 +246,21 @@ int main(int argc, char** argv) {
     check(log.find("\"type\":\"screens\"") != std::string::npos, "screens received");
     check(log.find("\"fileName\":\"Test Movie.mkv\"") != std::string::npos, "media.open with the file name");
     check(log.find("secret") == std::string::npos, "no credentials and no vault file name reach the plugin");
+    check(log.find("\"content\":\"video\"") != std::string::npos && log.find("\"vault\":false") != std::string::npos,
+          "media.open says what it is");
+    check(log.find("\"apiMinor\":1") != std::string::npos, "plugin API 1.1");
+    check(log.find("\"buffering\":true") != std::string::npos && log.find("\"reason\":\"buffer\"") != std::string::npos,
+          "waiting for data is reported");
+    check(log.find("\"seeking\":true") != std::string::npos && log.find("\"reason\":\"ready\"") != std::string::npos,
+          "a running jump and its end are reported");
+    check(log.find("\"ended\":true") != std::string::npos, "the end of the file is reported");
+    const std::string granted = readFile(fs::path(tmp) / ".local/share/pixelvr/plugin-data/test.granted/events.log");
+    const std::string never = readFile(fs::path(tmp) / ".local/share/pixelvr/plugin-data/test.never/events.log");
+    check(granted.find("secret-file.mp4") != std::string::npos && granted.find("\"vault\":true") != std::string::npos,
+          "with the permission a vault video comes with its name, marked as from the vault");
+    check(!never.empty() && never.find("secret") == std::string::npos && never.find("\"vault\":true") == std::string::npos &&
+              never.find("\"private\":true") != std::string::npos,
+          "neverVault: no vault video, even with the permission");
     check(log.find("\"path\"") == std::string::npos, "no path without the playback.path permission");
     check(log.find("\"reason\":\"play\"") != std::string::npos, "play state");
     check(log.find("\"reason\":\"seek\"") != std::string::npos, "seek detected");

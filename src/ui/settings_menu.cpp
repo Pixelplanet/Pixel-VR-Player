@@ -984,7 +984,7 @@ void SettingsMenu::refresh() {
                 }
                 lines.push_back(r);  // a press cycles the value / runs the action / edits the text
             }
-            if (VaultManager::instance().isUnlocked() && p.hasPermission("playback")) {
+            if (VaultManager::instance().isUnlocked() && p.hasPermission("playback") && !p.neverVault) {
                 Row vg{"Use With Vault Videos", p.vaultGrant ? "On" : "Off", Action::PluginVaultGrant, p.enabled};
                 vg.options = {"switch"};
                 vg.stepIdx = p.vaultGrant ? 1 : 0;

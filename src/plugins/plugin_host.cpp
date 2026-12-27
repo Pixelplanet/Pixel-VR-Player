@@ -153,6 +153,8 @@ void loadManifest(const std::string& dir, PluginHost::Plugin& p) {
         }
     }
     p.sidecars = stringArray(m.get("sidecars"));
+    const pvrjson::Value* nv = m.get("neverVault");
+    p.neverVault = nv && nv->type == pvrjson::Value::Type::Bool && nv->boolean;
     p.settings = parseSettings(m.get("settings"));
     if (!validId(p.id)) {
         p.manifestError = "invalid plugin id";
@@ -835,7 +837,7 @@ void PluginHost::sendHello(Plugin& p) {
         granted += pvrjson::quote(p.permissions[i]);
     }
     granted += "]";
-    send(p, std::string("{\"type\":\"hello\",\"api\":1,\"apiMinor\":0,\"app\":") + pvrjson::quote(PIXELVR_VERSION_STRING) +
+    send(p, std::string("{\"type\":\"hello\",\"api\":1,\"apiMinor\":1,\"app\":") + pvrjson::quote(PIXELVR_VERSION_STRING) +
                 ",\"granted\":" + granted + ",\"settings\":" + settingsJson(p) + "}");
 }
 
@@ -863,7 +865,7 @@ void PluginHost::sendAppState(Plugin& p) {
 
 bool PluginHost::canSee(const Plugin& p, int screen) const {
     const PluginScreenSnapshot& s = tracks_[static_cast<size_t>(screen)].last;
-    return !s.isPrivate || (p.vaultGrant && app_.vaultUnlocked);
+    return !s.isPrivate || (p.vaultAllowed() && app_.vaultUnlocked);
 }
 
 void PluginHost::sendOpen(Plugin& p, int screen) {
@@ -875,7 +877,8 @@ void PluginHost::sendOpen(Plugin& p, int screen) {
         return;
     }
     const PluginScreenSnapshot& s = t.last;
-    out += ",\"private\":false,\"fileName\":" + pvrjson::quote(s.fileName) + ",\"title\":" + pvrjson::quote(s.title) +
+    out += std::string(",\"private\":false,\"vault\":") + jbool(s.isPrivate) + ",\"content\":\"" + s.content + "\"";
+    out += ",\"fileName\":" + pvrjson::quote(s.fileName) + ",\"title\":" + pvrjson::quote(s.title) +
            ",\"source\":" + pvrjson::quote(s.source) + ",\"duration\":" + num(s.duration) + ",\"projection\":\"" +
            projectionName(s.projection) + "\",\"stereo\":\"" + stereoName(s.stereo) + "\",\"sidecars\":[";
     bool firstSidecar = true;
@@ -897,6 +900,7 @@ void PluginHost::sendState(Plugin& p, int screen, const char* reason) {
     const PluginScreenSnapshot& s = t.last;
     send(p, "{\"type\":\"media.state\",\"screen\":" + std::to_string(screen) + ",\"media\":" + pvrjson::quote(t.mediaId) +
                 ",\"playing\":" + jbool(s.playing) + ",\"buffering\":" + jbool(s.buffering) +
+                ",\"seeking\":" + jbool(s.seeking) + ",\"ended\":" + jbool(s.ended) +
                 ",\"scrubbing\":" + jbool(s.scrubbing) + ",\"position\":" +
                 num(s.position) + ",\"rate\":" + num(s.rate) + ",\"clock\":" + std::to_string(monoMs()) +
                 ",\"reason\":\"" + reason + "\"}");
@@ -931,7 +935,7 @@ void PluginHost::update(const std::vector<PluginScreenSnapshot>& screens, const 
         for (int i = 0; i < static_cast<int>(tracks_.size()); ++i) {
             if (tracks_[i].mediaId.empty() || !tracks_[i].last.isPrivate) continue;
             for (Plugin& p : plugins_) {
-                if (p.vaultGrant) sendClose(p, i, tracks_[i].mediaId, "replaced");
+                if (p.vaultAllowed()) sendClose(p, i, tracks_[i].mediaId, "replaced");
             }
         }
     }
@@ -944,7 +948,7 @@ void PluginHost::update(const std::vector<PluginScreenSnapshot>& screens, const 
         for (int i = 0; i < static_cast<int>(tracks_.size()); ++i) {
             if (tracks_[i].mediaId.empty() || !tracks_[i].last.isPrivate) continue;
             for (Plugin& p : plugins_) {
-                if (!p.vaultGrant) continue;
+                if (!p.vaultAllowed()) continue;
                 sendOpen(p, i);
                 sendState(p, i, "sync");
             }
@@ -1012,6 +1016,8 @@ void PluginHost::update(const std::vector<PluginScreenSnapshot>& screens, const 
                 t.sentPosition + ((t.last.playing && !t.last.buffering) ? elapsed * t.last.rate : 0.0);
             if (std::fabs(s.position - expected) > 0.35) {
                 reason = "seek";
+            } else if (s.seeking != t.last.seeking) {
+                reason = s.seeking ? "seek" : "ready";  // (a short jump; the picture of the target is there)
             } else if (s.playing && now >= t.nextTick) {
                 reason = "tick";
             }

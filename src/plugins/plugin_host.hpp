@@ -29,16 +29,25 @@ struct PluginScreenSnapshot {
     std::string title;
     std::string source;        // local | smb | sftp | webdav | plex | http
     bool isPrivate = false;    // a vault item
+    const char* content = "video";  // video | music | picture | clip (a slideshow clip)
     double duration = 0.0;     // seconds, 0 = unknown
     double position = 0.0;     // seconds, presentation time of the shown frame
     double rate = 1.0;
     bool playing = false;
-    bool buffering = false;
+    bool buffering = false;    // playing, but no new picture comes (waiting for data)
+    bool seeking = false;      // a seek has not shown its picture yet; `position` is already the target
     bool scrubbing = false;    // the user drags the timeline / holds the scrub stick (devices pause)
     bool ended = false;        // reached the end of the file
     int projection = 0;        // 0 flat, 1 360, 2 180
     int stereo = 0;            // 0 mono, 1 SBS, 2 TB
 };
+
+// A playing video without a new picture for this long is reported as `buffering`: half a second, more only for
+// files with few frames per second (0 = unknown).
+inline std::chrono::milliseconds pluginStallAfter(double fps) {
+    const double three = fps > 0.0 ? 3000.0 / fps : 0.0;
+    return std::chrono::milliseconds(static_cast<long long>(three < 500.0 ? 500.0 : three > 5000.0 ? 5000.0 : three));
+}
 
 struct PluginAppSnapshot {
     bool focused = true;       // XR session focused (no dashboard / system overlay)
@@ -65,6 +74,8 @@ public:
         // User configuration (~/.config/pixelvr/plugins.json)
         bool enabled = false;
         bool vaultGrant = false;
+        bool neverVault = false;  // manifest: gets no vault items, whatever was granted
+        bool vaultAllowed() const { return vaultGrant && !neverVault; }
         std::map<std::string, std::string> values;
         // Runtime
         pid_t pid = -1;

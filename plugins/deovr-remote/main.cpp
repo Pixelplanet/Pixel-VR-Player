@@ -96,7 +96,8 @@ int main() {
         // Nothing, a private (vault) video, or no position from the player yet (it would read 0:00 and make
         // sync apps jump): ping only.
         if (!c || c->fileName.empty() || c->clock == 0) return std::string();
-        return "{\"path\":" + pvrjson::quote(c->fileName) + ",\"duration\":" + pvrplugin::num(c->duration) +
+        // A vault video's name stays on this device: everybody on the network can read these packets.
+        return "{\"path\":" + pvrjson::quote(c->vault ? std::string("Video") : c->fileName) + ",\"duration\":" + pvrplugin::num(c->duration) +
                ",\"currentTime\":" + pvrplugin::num(c->now()) + ",\"playbackSpeed\":" + pvrplugin::num(c->rate) +
                ",\"playerState\":" + (c->playing ? "0" : "1") + "}";
     };

@@ -120,6 +120,16 @@ def main():
     pump(1.5)
     check(packets[mark:] and all(p is None for _, p in packets[mark:]), "a private (vault) video is never reported")
 
+    send({"type": "media.open", "screen": 0, "media": "m3", "private": False, "vault": True, "content": "video",
+          "fileName": "Secret Clip.mp4", "title": "Secret Clip", "source": "local", "duration": 60.0, "sidecars": []})
+    send({"type": "media.state", "screen": 0, "media": "m3", "playing": True, "buffering": False, "position": 5.0,
+          "rate": 1.0, "clock": int(now_ms()), "reason": "play"})
+    mark = len(packets)
+    pump(1.5)
+    data = [p for _, p in packets[mark:] if p]
+    check(data and all(p["path"] == "Video" for p in data) and "Secret" not in json.dumps(data),
+          "an allowed vault video is followed without its name")
+
     send({"type": "shutdown"})
     try:
         proc.wait(timeout=3)

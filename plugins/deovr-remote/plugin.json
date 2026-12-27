@@ -1,7 +1,7 @@
 {
   "id": "org.pixelvr.deovr-remote",
   "name": "Sync with MultiFunPlayer / XBVR (DeoVR protocol)",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "api": 1,
   "description": "Only needed if you control your devices from MultiFunPlayer, ScriptPlayer, FunFlixDroid or XBVR on another device. They follow the video on the selected screen (name, position, pause) over your network, as they would follow DeoVR.",
   "author": "Pixel VR Player",
