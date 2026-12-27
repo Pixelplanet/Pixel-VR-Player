@@ -506,6 +506,30 @@ if(PIXELVR_BUILD_PLUGINS AND UNIX)
             RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/plugins/${plugin}")
         configure_file(plugins/${plugin}/plugin.json "${CMAKE_BINARY_DIR}/plugins/${plugin}/plugin.json" COPYONLY)
     endforeach()
+
+    # Watch Together speaks the Syncplay protocol over TLS and links Mbed TLS
+    # statically (docs/WATCH_TOGETHER.md section 2), so the plugin ships alone and
+    # needs no TLS library on the headset. Without Mbed TLS it is skipped.
+    find_path(MBEDTLS_INCLUDE_DIR mbedtls/ssl.h)
+    set(_wt_saved_suffixes ${CMAKE_FIND_LIBRARY_SUFFIXES})
+    set(CMAKE_FIND_LIBRARY_SUFFIXES .a)
+    find_library(MBEDTLS_STATIC_LIBRARY NAMES mbedtls)
+    find_library(MBEDX509_STATIC_LIBRARY NAMES mbedx509)
+    find_library(MBEDCRYPTO_STATIC_LIBRARY NAMES mbedcrypto)
+    set(CMAKE_FIND_LIBRARY_SUFFIXES ${_wt_saved_suffixes})
+    if(MBEDTLS_INCLUDE_DIR AND MBEDTLS_STATIC_LIBRARY AND MBEDX509_STATIC_LIBRARY AND MBEDCRYPTO_STATIC_LIBRARY)
+        add_executable(pvr-plugin-watch-together plugins/watch-together/main.cpp)
+        target_include_directories(pvr-plugin-watch-together PRIVATE ${MBEDTLS_INCLUDE_DIR})
+        target_link_libraries(pvr-plugin-watch-together PRIVATE
+            ${MBEDTLS_STATIC_LIBRARY} ${MBEDX509_STATIC_LIBRARY} ${MBEDCRYPTO_STATIC_LIBRARY})
+        set_target_properties(pvr-plugin-watch-together PROPERTIES
+            OUTPUT_NAME watch-together
+            RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/plugins/watch-together")
+        configure_file(plugins/watch-together/plugin.json
+            "${CMAKE_BINARY_DIR}/plugins/watch-together/plugin.json" COPYONLY)
+    else()
+        message(STATUS "Watch Together skipped: static Mbed TLS (libmbedtls-dev) not found")
+    endif()
 endif()
 
 # ---------------------------------------------------------------------------
