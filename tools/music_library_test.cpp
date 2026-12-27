@@ -1879,7 +1879,7 @@ struct MusicAppTest {
         for (int s = 0; s < 8 && note.empty(); ++s) {
             menu.setSection(s);
             for (const SettingsMenu::Row& r : menu.rows()) {
-                if (r.label == "Music") note = r.note;
+                if (r.label == "Background Music") note = r.note;
             }
         }
         check(note.find("background") != std::string::npos && note.find("tab") == std::string::npos && note.find("albums") == std::string::npos, "its description names no library", note);

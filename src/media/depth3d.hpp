@@ -346,7 +346,7 @@ struct Depth3DScreenOwnership {
 
 // ---------------------------------------------------------------------------
 // Shared 2D-to-3D tuning slider definitions (single source of truth for both
-// Settings > Display & Cinema > 2D to 3D and the dock settings panel).
+// Settings > Screens > 2D to 3D and the dock settings panel).
 // ---------------------------------------------------------------------------
 enum class Depth3DSliderId : int {
     Strength = 0,

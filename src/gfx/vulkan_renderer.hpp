@@ -8,6 +8,7 @@
 #include "gfx/text_atlas.hpp"
 #include "media/depth3d.hpp"
 #include "ui/button_labels.hpp"
+#include "ui/settings_layout.hpp"
 #include "ui/settings_picker.hpp"
 #include "ui/ui_colors.hpp"
 #include "util/chapter.hpp"
@@ -281,7 +282,7 @@ public:
         resolveHalf_ = on;
     }
     bool powerSavingRender() const { return flatSingleSample_ && resolveHalf_; }
-    // Settings > Playback & Tracks > Soften Highlights: a shoulder on the brightest values in the
+    // Settings > Screens > Soften Highlights: a shoulder on the brightest values in the
     // video shaders (range.z = 1 + 2 while on; every other shader only tests range.z > 0.5).
     void setSoftHighlights(bool on) {
         if (softHighlights_ == on) return;
@@ -855,7 +856,7 @@ public:
         return true;
     }
     void setSettingsSection(int s) { settingsSection_ = s; }
-    void setVaultUnlocked(bool u) { vaultUnlocked_ = u; }
+    void setVaultUnlocked(bool u);
     bool vaultUnlocked() const { return vaultUnlocked_; }
     void setPointerSuppressed(bool s) { pointerSuppressed_ = s; }
     bool pointerSuppressed() const { return pointerSuppressed_; }
@@ -873,7 +874,7 @@ public:
     // The theme's accent / text colour (RGBA, alpha 1): every place that draws in them reads these.
     const float* themeAccentColor() const { return themeAccentRgb_; }
     const float* themeTextColor() const { return themeTextRgb_; }
-    // Colour picker page (Settings > UI & Appearance > Text Color / Accent Color), drawn in place of
+    // Colour picker page (Settings > Menus > Text Color / Accent Color), drawn in place of
     // the settings rows. target: 0 = text, 1 = accent, -1 = not shown. h, s, v: where its markers
     // are. adjusted: that spot is too dark, the UI uses a brightened colour. dragZone: the square
     // or the hue strip is being dragged (-1 = neither).
@@ -1562,9 +1563,9 @@ public:
         downloadsFailed_ = failed;
     }
 
-    // One settings card. `kind` mirrors SettingsMenu::Kind: 0 choice (stepped
-    // slider), 1 toggle (switch), 2 action (chevron), 3 binding (key chip),
-    // 4 colour (swatches), 5 option (checkmark when active), 6 segmented
+    // One settings row or card. `kind` mirrors SettingsMenu::Kind: 0 choice (stepped
+    // slider), 1 toggle (switch), 2 action (chevron), 3 binding (the unlock combination: like an
+    // action), 4 colour (swatch), 5 option (checkmark when active), 6 segmented
     // (every option shown as a pill; `options` holds the labels).
     struct SettingsRowVis {
         std::string label;
@@ -1575,10 +1576,11 @@ public:
         bool enabled = true;
         std::vector<std::string> options;  // choice (slider): each step's name, shown while the laser aims at it
         std::string reason;                // a disabled row: why it is off, drawn instead of its value / control
+        std::string group;                 // its heading: the page is rows in groups (ui/settings_layout.hpp)
     };
     static constexpr int kSettingsKindSegmented = 6;
     static constexpr int kSettingsKindReadOnly = 11;  // a table line (the Buttons pages): no control, no hover
-    // Rail hover id of the 7th sub-tab (Vault when unlocked) shared by Files and Settings (3..8 are 0..5, 9 is Lock Vault).
+    // Rail hover id of the 7th section of Files / Settings, + 1 the 8th (3..8 are 0..5, 9 is Lock Vault).
     static constexpr int kSettingsRail7HoverId = 30;
     // Settings with buttons: the rail entry of the page shown, the one marked while the focus is on
     // the section list (-1: the focus is on the page, its selected row is drawn like a hovered one),
@@ -2621,10 +2623,11 @@ private:
     std::string settingsTitle_;
     std::string settingsStatus_;
     std::vector<SettingsRowVis> settingsRows_;
-    // Per settings row: where a stepped slider's track starts (metres from the well's left edge). The
-    // value text takes the room its longest step name needs at the Text Size in use; written where
-    // the slider is drawn, read by the laser hit test (the same track as drawn).
-    std::vector<float> settingsSliderLeft_;
+    settings_layout::Page settingsGroups_;  // the page's rows in groups (empty: cards, a list, the colour picker)
+    // Where the page's slider tracks start (metres from the well's left edge). The value texts take the
+    // room the longest step name needs at the Text Size in use; written where the sliders are drawn,
+    // read by the laser hit test (the same track as drawn).
+    float settingsSliderLeft_ = settings_layout::kSliderLeftX;
     bool settingsCompact_ = false;
     int settingsDragFrom_ = -1;
     int settingsDragTo_ = -1;

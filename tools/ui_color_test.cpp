@@ -16,6 +16,7 @@
 
 #include "app/music_queue.hpp"
 #include "app/screen_join.hpp"
+#include "app/vault_manager.hpp"
 #include "gfx/dock_layout.hpp"
 #include "gfx/frame_step_plate.hpp"
 #include "gfx/screen_picker_layout.hpp"
@@ -23,6 +24,8 @@
 #include "gfx/text_atlas.hpp"
 #include "gfx/ui_text_measure.hpp"
 #include "gfx/ui_tokens.hpp"
+#include "plugins/plugin_host.hpp"
+#include "ui/settings_layout.hpp"
 #include "ui/settings_menu.hpp"
 #include "ui/settings_picker.hpp"
 #include "ui/ui_colors.hpp"
@@ -36,6 +39,15 @@
 #include <sstream>
 #include <string>
 #include <vector>
+
+#include <atomic>
+#include <chrono>
+#include <mutex>
+#include <thread>
+// (A plugin list with made-up entries that is never loaded: the tests stay off the network.)
+#define private public
+#include "plugins/plugin_repo.hpp"
+#undef private
 
 using namespace pixelvr;
 
@@ -60,7 +72,7 @@ float lum(uint32_t rgb) {
     return uicolor::luminance(c);
 }
 
-// Opens the picker page from its row on UI & Appearance.
+// Opens the picker page from its row on the Menus page.
 bool openPicker(SettingsMenu& m, const char* rowLabel) {
     m.setSection(1);
     for (int i = 0; i < static_cast<int>(m.rows().size()); ++i) {
@@ -76,6 +88,265 @@ bool openPicker(SettingsMenu& m, const char* rowLabel) {
 }  // namespace
 
 namespace sp = settings_picker;
+
+// The settings pages: every setting once and in its place, the button navigation, the pages below them and the
+// Vault section, which is not there and not named while the vault is locked.
+void settingsPageChecks(const std::string& conf) {
+    using A = SettingsMenu::Action;
+    { std::ofstream(conf) << "swap_eyes=1\nmulti_screen=1\n"; }
+    struct Page {
+        const char* section;
+        std::vector<std::pair<const char*, std::vector<const char*>>> groups;
+    };
+#ifdef PIXELVR_ENABLE_DEPTH3D
+    const std::vector<const char*> picture = {"Remove Black Bars", "Soften Highlights", "2D to 3D"};
+#else
+    const std::vector<const char*> picture = {"Remove Black Bars", "Soften Highlights"};
+#endif
+    const std::vector<Page> pages = {
+        {"Screens",
+         {{"Size & Position", {"Default Screen Distance", "Screen Curve", "Multiple Screens"}},
+          {"Picture", picture},
+          {"Glow", {"Screen Glow", "Glow Reach", "Glow Around"}}}},
+        {"Room & Passthrough",
+         {{"See Your Room With Y", {"Passthrough Button (Y)", "Pause Playback", "Screens Stay Visible", "Dim Your Room"}},
+          {"Around the Screens", {"Room Color", "Always Show Real Room", "Real Room Dimming"}}}},
+        {"Playback",
+         {{"When You Take the Headset Off", {"Pause Playback", "Pause Livestreams Too"}},
+          {"Audio & Subtitles", {"Preferred Audio Language", "Subtitles", "Subtitle Language"}},
+          {"Slideshow", {"Time per Picture", "GIFs & Clips", "Progress Bar"}},
+          {"Music", {"Background Music", "Look Up Lyrics Online"}}}},
+        {"Files & Web", {{"Files", {"Download Folder", "List View Columns"}}, {"Web", {"Shortcuts", "Private Browsing"}}}},
+        {"Menus",
+         {{"Look", {"Text Size", "Text Color", "Accent Color", "Menu Transparency"}},
+          {"Position", {"Menu Distance", "Menu Curve", "Menu in 360 / 180"}},
+          {"Bring Back Hidden Controls", {"When Scrubbing", "When Zooming", "When Recentering", "When a Controller Moves"}}}},
+        {"Controllers",
+         {{"Buttons", {"Controller Buttons", "Button Labels", "Controller Models"}},
+          {"Laser & Rumble", {"Laser Smoothing", "Rumble in Menus", "Rumble Strength"}},
+          {"Keyboard", {"Keyboard Layout"}}}},
+        {"Plugins & Logs",
+         {{"Plugins", {"Sample Plugin", "Install Plugins"}}, {"For Troubleshooting", {"Debug Statistics", "Detailed Logs", "Power Log"}}}},
+        {"Vault",
+         {{"Opening", {"Unlock Combination", "Combo Feedback"}},
+          {"Locking", {"When You Take the Headset Off", "When Nothing Happens"}},
+          {"Privacy & Storage", {"Private Browsing While Open", "Vault Location"}}}},
+    };
+    const auto plugin = [](const std::string& id, const std::string& name) {
+        std::filesystem::create_directories(PluginHost::pluginsDir() + "/" + id);
+        std::ofstream(PluginHost::pluginsDir() + "/" + id + "/plugin.json")
+            << R"({"id":"test.)" << id << R"(","name":")" << name << R"(","version":"1.0","api":1,"exec":["x"]})";
+    };
+    const auto labels = [](const SettingsMenu& m) {
+        std::string s;
+        for (const SettingsMenu::Row& r : m.rows()) s += r.group + "/" + r.label + (r.note.empty() ? " (no note)" : "") + "\n";
+        return s;
+    };
+    plugin("one", "Sample Plugin");
+    PluginHost host;
+    host.rescan();
+    PluginRepo repo;  // (as if it is loading all the time: it never goes to the network)
+    repo.busy_ = true;
+    VaultManager& vm = VaultManager::instance();
+    for (const bool open : {false, true}) {
+        if (open) vm.unlock();
+        SettingsMenu m;
+        m.setPluginHost(&host);
+        m.setPluginRepo(&repo);
+        m.setPassthroughOffered(true, false);
+#ifdef PIXELVR_ENABLE_DEPTH3D
+        m.setDepth3dModelPresent(true, false);
+#endif
+        m.open();
+        const int sections = m.railSectionCount();
+        check(sections == (open ? 8 : 7), open ? "the vault open: eight sections" : "the vault locked: seven sections");
+        bool same = true, titles = true, moves = true, unnamed = true, leaves = true;
+        for (int pos = 0; pos < sections; ++pos) {
+            m.openRailSection(pos);
+            const Page& want = pages[static_cast<std::size_t>(pos)];
+            std::string expected;
+            for (const auto& [group, names] : want.groups) {
+                for (const char* n : names) expected += std::string(group) + "/" + n + "\n";
+            }
+            if (labels(m) != expected) {
+                same = false;
+                std::printf("      %s has:\n%s", want.section, labels(m).c_str());
+            }
+            titles = titles && m.title() == std::string("Settings > ") + want.section && m.railPos() == pos &&
+                     std::string(settings_layout::kSectionNames[pos]) == want.section && m.parentSection() < 0;
+            for (const SettingsMenu::Row& r : m.rows()) {
+                for (const std::string* t : {&r.label, &r.value, &r.note, &r.reason, &r.group}) {
+                    if (t->find("ault") != std::string::npos && t->find("efault") == std::string::npos) unnamed = false;
+                }
+            }
+            // Up and Down through all rows of all groups; Up from the first one: the section list.
+            m.setSelected(0);
+            const int n = static_cast<int>(m.rows().size());
+            for (int i = 1; i < n; ++i) {
+                m.navUpDown(1);
+                moves = moves && m.selected() == i && m.railFocusPos() < 0;
+            }
+            for (int i = n - 2; i >= 0; --i) {
+                m.navUpDown(-1);
+                moves = moves && m.selected() == i;
+            }
+            m.navUpDown(-1);
+            leaves = leaves && m.railFocusPos() == pos;
+            m.leaveRail();
+        }
+        check(same, open ? "... every row once and in its group, with a note; the Vault section too" : "every setting of the plan once, in its group, with a note");
+        check(titles, "the sections, their titles and their places on the rail agree");
+        check(moves, "Up / Down go through all rows, across the groups");
+        check(leaves, "Up from the first row goes to the section list");
+        if (!open) {
+            check(unnamed, "locked: no page names the vault");
+            m.openRailSection(7);
+            check(m.railPos() != 7, "... and its section can not be opened");
+        }
+    }
+    vm.lock();
+    // The pages below a section: their titles, and Back to the row they were opened from.
+    {
+        SettingsMenu m;
+        m.setPluginHost(&host);
+        m.setPluginRepo(&repo);
+#ifdef PIXELVR_ENABLE_DEPTH3D
+        m.setDepth3dModelPresent(true, false);
+#endif
+        m.open();
+        struct Sub { int pos; A open; const char* title; };
+        const Sub subs[] = {{2, A::EnterLangList, "Settings > Playback > "}, {2, A::EnterSubLangList, "Settings > Playback > "},
+                            {3, A::EnterDownloadFolder, "Settings > Files & Web > "}, {3, A::EnterListColsConfig, "Settings > Files & Web > "},
+                            {3, A::EnterRailShortcuts, "Settings > Files & Web > "}, {4, A::OpenUiTextColor, "Settings > Menus > Text Color"},
+                            {4, A::OpenUiAccentColor, "Settings > Menus > Accent Color"}, {5, A::EnterButtons, "Settings > Controllers > Buttons"},
+                            {6, A::OpenPlugin, "Settings > Plugins & Logs > Sample Plugin"}, {6, A::OpenStore, "Settings > Plugins & Logs > Install Plugins"},
+#ifdef PIXELVR_ENABLE_DEPTH3D
+                            {0, A::EnterDepth3D, "Settings > Screens > 2D to 3D"},
+#endif
+        };
+        for (const Sub& s : subs) {
+            m.openRailSection(s.pos);
+            const int home = m.section();
+            m.selectRowWithAction(s.open);
+            const int row = m.selected();
+            m.activate();
+            const bool there = m.section() != home && m.title().rfind(s.title, 0) == 0 && m.railPos() == s.pos;
+            std::size_t parts = 1;
+            for (std::size_t p = 0; (p = m.title().find(" > ", p)) != std::string::npos; p += 3) ++parts;
+            const bool crumbs = m.crumbTargets().size() == parts;
+            const bool back = m.navigateBack() && m.section() == home && m.selected() == row;
+            check(there && crumbs && back, (std::string(s.title) + ": opens from its section, Back returns to its row (" + m.title() + ")").c_str());
+        }
+#ifdef PIXELVR_ENABLE_DEPTH3D
+        m.setSection(SettingsMenu::kDepth3DSection);
+        check(labels(m) == "Turn On For/Videos\nTurn On For/Pictures\nDepth/Depth\nDepth/Screen distance\nDepth/Pop-out limit\n"
+                           "Depth/Background depth\nDepth/Smoothness\nDepth/Edge softness\nDepth/Reset Depth\n",
+              ("2D to 3D: the two switches, the depth sliders, Reset Depth: " + labels(m)).c_str());
+#endif
+    }
+    // Plugins: an update shows on the plugin's row; more than five: one row that opens their list.
+    {
+        SettingsMenu m;
+        m.setPluginHost(&host);
+        m.setPluginRepo(&repo);
+        PluginRepo::Entry e;
+        e.id = "test.one", e.name = "Sample Plugin", e.version = "1.1";
+        repo.entries_ = {e};
+        m.openPluginsPage();
+        const auto updateShown = [&] { return !m.rows()[0].options.empty() && m.rows()[0].options[0] == "update"; };
+        check(m.rows()[0].label == "Sample Plugin" && updateShown(), "a plugin's update shows on its row");
+        const auto says = [&](const char* value) {
+            const SettingsMenu::Row& r = m.rows()[0];
+            return r.value == value && r.note.rfind(value, 0) == 0 && r.note.find("update is available") != std::string::npos;
+        };
+        check(says("Off"), "... next to its state: switched off");
+        host.plugins()[0].enabled = true;
+        host.plugins()[0].status = "Stopped after repeated crashes (see its log)";
+        m.refresh();
+        check(says("Stopped after repeated crashes (see its log)") && updateShown(), "... or stopped");
+        host.plugins()[0].status.clear();
+        m.refresh();
+        check(says("On"), "a plugin that says nothing is On (a row without a value would look like a way back)");
+        host.plugins()[0].enabled = false;
+        m.refresh();
+        m.setSelected(0);
+        m.activate();
+        m.selectRowWithAction(A::OpenPluginUpdate);
+        m.activate();
+        check(m.title() == "Settings > Plugins & Logs > Sample Plugin > Update to 1.1",
+              ("... and its page leads to it: " + m.title()).c_str());
+        check(m.navigateBack() && m.title().rfind("Settings > Plugins & Logs > Sample Plugin", 0) == 0 && m.navigateBack() && m.railPos() == 6 && m.parentSection() < 0,
+              "... Back to the plugin's page, then to Plugins & Logs");
+        for (int i = 2; i <= 5; ++i) plugin("n" + std::to_string(i), "Sample " + std::to_string(i));
+        host.rescan();
+        m.openPluginsPage();
+        check(m.rows().size() == 9 && m.rows()[4].action == A::OpenPlugin, "five plugins: each has its row");
+        plugin("n6", "Sample 6");
+        host.rescan();
+        m.openPluginsPage();
+        check(m.title() == "Settings > Plugins & Logs > All Plugins" && m.rows().size() >= 6 && m.rows()[5].action == A::OpenPlugin,
+              "six, after installing or deleting one: their list, not the page with one row for all of them");
+        m.showPluginNotice("Deleted.");
+        check(m.status() == "Deleted.", "... with what happened");
+        m.openRailSection(6);
+        check(m.rows().size() == 5 && m.rows()[0].label == "All Plugins" && m.rows()[0].value.rfind("6 installed", 0) == 0 && updateShown(),
+              ("six: one row for all of them, with the update: " + m.rows()[0].value).c_str());
+        m.setSelected(0);
+        m.activate();
+        check(m.title() == "Settings > Plugins & Logs > All Plugins" && m.railPos() == 6 &&
+                  m.navigateBack() && m.rows()[static_cast<std::size_t>(m.selected())].label == "All Plugins",
+              "... it opens the list, Back returns to it");
+        std::filesystem::remove_all(PluginHost::pluginsDir());
+    }
+    // Messages: one to be read stays while the laser passes other rows; one with an end does end.
+    {
+        using namespace std::chrono_literals;
+        vm.unlock();
+        SettingsMenu m;
+        m.open();
+        m.openRailSection(7);
+        const auto noteShown = [&] { return m.status() == m.rows()[static_cast<std::size_t>(m.selected())].note; };
+        m.setSelected(0);
+        m.showStatus("A message.");
+        const bool shown = m.status() == "A message.";
+        m.setSelected(1);
+        check(shown && noteShown(), "a message gives way to the next row");
+        m.setSelected(0);
+        m.showStatus("The new combination.", 300ms);
+        bool stays = true;
+        for (const int row : {3, 1, 4, 0}) {
+            m.setSelected(row);
+            m.refresh();
+            stays = stays && m.status() == "The new combination.";
+        }
+        std::this_thread::sleep_for(320ms);
+        check(stays && noteShown(), "... one with a time stays that long, whatever the laser passes");
+        m.showStatus("The new combination.", 10s);
+        m.openRailSection(0);
+        const bool left = m.status() != "The new combination.";
+        m.openRailSection(7);
+        check(left && m.status() != "The new combination.", "... but not when the page is left");
+        m.showStatus("The new combination.", 10s);
+        m.close();
+        m.open();
+        check(m.status() != "The new combination.", "... nor when Settings is closed");
+        m.openRailSection(7);
+        m.setVaultMoveNotice("The move failed.", 200ms);
+        m.setSelected(2);
+        m.tickVaultMoveNotice();
+        const bool result = m.status() == "The move failed.";
+        std::this_thread::sleep_for(220ms);
+        m.tickVaultMoveNotice();
+        check(result && noteShown(), "a vault move's result comes before the rows' notes, and ends by itself");
+        vm.lock();
+    }
+    {
+        SettingsMenu m;
+        m.saveConfig();
+        check(slurp(conf).find("swap_eyes") == std::string::npos, "the old swap_eyes key is ignored and not written again");
+    }
+}
+
 
 // Wrapping keeps every word, in order.
 bool sameWords(const std::string& text, const std::vector<std::string>& lines) {
@@ -153,12 +424,12 @@ void passthroughChecks(const std::string& conf) {
         check(!m.passthrough() && m.passthroughDimming() == 30, "passthrough: off by default, dimming 30 %");
         const float rooms[4][3] = {{0.020f, 0.020f, 0.050f}, {0.0f, 0.0f, 0.0f}, {0.036f, 0.040f, 0.046f}, {0.052f, 0.033f, 0.022f}};
         bool colours = m.roomIdx() == 3;
-        m.setSection(0);
-        const std::size_t cards = m.rows().size();
-        const int pt = row(m, A::EnterPassthrough), room = row(m, A::CycleRoom);
-        check(pt >= 0 && room == pt + 1 && row(m, A::CyclePassthroughDimming) < 0 && row(m, A::TogglePassthrough) < 0 &&
-                  m.rows()[pt].value == "On a Button" && m.rows()[room].options.size() == 4 && cards <= 12,
-              "Display & Cinema: Passthrough leads to its page, then Room with its four colours; at most 12 cards");
+        m.setSection(SettingsMenu::kPassthroughSection);
+        const int always = row(m, A::TogglePassthrough), dim = row(m, A::CyclePassthroughDimming);
+        const int room = row(m, A::CycleRoom), button = row(m, A::TogglePassthroughButton);
+        check(m.parentSection() < 0 && m.rows().size() == 7 && button == 0 && always >= 0 && m.rows()[room].options.size() == 4 &&
+                  !m.rows()[dim].enabled && !m.rows()[dim].reason.empty(),
+              "Room & Passthrough: a section with seven rows, the four room colours; Real Room Dimming greyed out until the room is always shown");
         for (int i = 0; i < 4; ++i) {
             m.pickOption(A::CycleRoom, i);
             for (int k = 0; k < 3; ++k) colours = colours && m.roomIdx() == i && m.roomColor()[k] == rooms[i][k];
@@ -166,17 +437,11 @@ void passthroughChecks(const std::string& conf) {
         check(colours, "the four Room colours are the ones from before");
         check(m.passthroughButton() && m.passthroughPause() && m.passthroughScreens() == 20 && m.passthroughLookDimming() == 0,
               "the button: on by default, pausing, screens at 20 %, no dimming");
-        m.setSelected(pt);
-        m.activate();
-        const int always = row(m, A::TogglePassthrough), dim = row(m, A::CyclePassthroughDimming);
-        check(m.section() == SettingsMenu::kPassthroughSection && m.parentSection() == 0 && m.railPos() == 0 && m.rows().size() == 7 &&
-                  row(m, A::TogglePassthroughButton) == 0 && always >= 0 && !m.rows()[dim].enabled && !m.rows()[dim].reason.empty(),
-              "its page: seven rows, Room Dimming greyed out until the room is always shown");
         m.setSelected(always);
         m.press();
         check(m.passthrough() && m.selected() == always && m.rows()[dim].enabled && m.rows()[dim].steps == 10 &&
                   m.rows()[dim].value == "30%" && m.rows().size() == 7,
-              "Always Show Room on: Room Dimming can be set, nothing moves");
+              "Always Show Real Room on: its dimming can be set, nothing moves");
         bool screens = true;
         for (int i = 0; i < 5; ++i) {
             screens = screens && m.pickOption(A::CyclePassthroughScreens, i) == A::CyclePassthroughScreens &&
@@ -187,17 +452,11 @@ void passthroughChecks(const std::string& conf) {
         m.setSelected(row(m, A::TogglePassthroughPause));
         m.press();
         check(screens && m.passthroughLookDimming() == 40 && !m.passthroughPause(), "the button's own settings can be picked");
-        m.setSelected(row(m, A::TogglePassthroughButton));
+        m.setSelected(button);
         m.press();
         check(!m.passthroughButton() && !m.rows()[row(m, A::CyclePassthroughScreens)].enabled &&
                   !m.rows()[row(m, A::CyclePassthroughScreens)].reason.empty() && m.rows()[always].enabled,
-              "the button off: its settings are greyed out with the reason, Always Show Room is not");
-        m.setSelected(row(m, A::Back));
-        m.activate();
-        check(m.section() == 0 && m.selected() == pt && m.rows().size() == cards && m.rows()[pt].value == "Always On" &&
-                  row(m, A::CycleRoom) == room,
-              "Back: on the row it was opened from, Room still beside it");
-        m.activate();
+              "the button off: its settings are greyed out with the reason, Always Show Real Room is not");
         check(m.pickOption(A::CyclePassthroughDimming, 9) == A::CyclePassthroughDimming && m.passthroughDimming() == 90 &&
                   m.pickOption(A::CyclePassthroughDimming, 0) == A::CyclePassthroughDimming && m.passthroughDimming() == 0 &&
                   m.pickOption(A::CyclePassthroughDimming, 6) == A::CyclePassthroughDimming && m.passthroughDimming() == 60,
@@ -209,23 +468,18 @@ void passthroughChecks(const std::string& conf) {
                   !m.passthroughPause() && m.passthroughScreens() == 35 && m.passthroughLookDimming() == 40,
               "all of it is read back, and Room is kept");
         m.open();
-        m.setSection(0);
-        m.setPassthroughOffered(false, false);
-        const int pt = row(m, A::EnterPassthrough);
-        const std::string missing = m.rows()[pt].reason;
-        m.setSelected(pt);
-        m.press();
-        check(m.section() == 0 && !m.rows()[pt].enabled && !missing.empty() && row(m, A::CycleRoom) == pt + 1 && m.passthrough() &&
-                  m.status() == missing,
-              "not offered: greyed out with the reason, its page stays shut, the choice is kept");
-        m.setPassthroughOffered(false, true);
-        check(!m.rows()[pt].reason.empty() && m.rows()[pt].reason != missing, "refused by the runtime: another reason");
         m.setSection(SettingsMenu::kPassthroughSection);
+        m.setPassthroughOffered(false, false);
+        const int always = row(m, A::TogglePassthrough);
+        const std::string missing = m.rows()[always].reason;
         bool grey = true;
-        for (const SettingsMenu::Row& r : m.rows()) grey = grey && (r.action == A::Back ? r.enabled : !r.enabled && !r.reason.empty());
-        m.setSelected(row(m, A::TogglePassthrough));
+        for (const SettingsMenu::Row& r : m.rows()) grey = grey && (r.action == A::CycleRoom ? r.enabled : !r.enabled && !r.reason.empty());
+        m.setSelected(always);
         m.press();
-        check(grey && m.passthrough(), "... meanwhile on the page: all of it greyed out, nothing changes");
+        check(grey && !missing.empty() && m.passthrough() && m.status() == missing,
+              "not offered: all but the Room Color greyed out with the reason, the choice is kept");
+        m.setPassthroughOffered(false, true);
+        check(!m.rows()[always].reason.empty() && m.rows()[always].reason != missing, "refused by the runtime: another reason");
         m.setPassthroughOffered(true, false);
         check(m.rows()[row(m, A::TogglePassthrough)].value == "On", "offered again: as it was");
     }
@@ -649,7 +903,7 @@ int main(int argc, char** argv) {
         m.close();  // leaving Settings mid-change keeps the colour too
         check(slurp(conf).find("ui_text_rgb=" + uicolor::toHex(m.uiTextRgb())) != std::string::npos, "closing Settings saves the colour");
         m.open();
-        check(m.colorPickerTarget() < 0 && m.section() == 1, "Settings reopens on UI & Appearance");
+        check(m.colorPickerTarget() < 0 && m.section() == 1, "Settings reopens on Menus");
     }
     {
         SettingsMenu m;  // a new start reads the RGB values
@@ -668,11 +922,12 @@ int main(int argc, char** argv) {
         check(m.uiAccentRgb() == uicolor::kAccentSwatches[2].rgb, "a broken RGB value falls back to the old choice");
     }
 
-    // --- Passthrough and its dimming (Display & Cinema) ---
+    // --- Room & Passthrough ---
     passthroughChecks(conf);
 
-    // --- Settings choices that do not fit their card: the picker dialog ---
+    // --- Settings choices that do not fit their row: the picker dialog ---
     pickerLogicChecks();
+    settingsPageChecks(conf);
     {
         std::ofstream f(conf);
         f << "ui_text_scale=2\n";
@@ -720,10 +975,34 @@ int main(int argc, char** argv) {
         check(reg.ok && bold.ok, "the UI fonts load (assets/fonts)");
         if (reg.ok) {
             const char* const kSizes[] = {"90%", "105%", "120%", "140%", "160%"};
-            const int kSections[] = {0, 1, 5, 2, 3, 4, SettingsMenu::kPassthroughSection};
+            namespace sl = settings_layout;
+            VaultManager::instance().unlock();  // (the Vault section too)
             bool kbAlways = true, comboAlways = true, kbSeen = false, comboSeen = false, pillsFit = true, slidersFit = true, notesFit = true, hintsFit = true;
-            bool cardsFit = true, reasonsFit = true;
+            bool pagesFit = true, labelsFit = true, valuesFit = true;
             bool pickerWrap = true, pickerNoScroll = true, pickerValueFits = true;
+            // Plugins with long names: one with a long status and an update, and one waiting as a file with its update.
+            const std::string longName = "Sync with MultiFunPlayer / XBVR (DeoVR protocol)";
+            const std::string longStatus = "2 apps connected (their address: 192.168.178.100:23554, 192.168.178.100:23555), playback is "
+                                           "shared with all of them";
+            bool pluginValues = true, pluginNotes = true, pluginFile = true;
+            const auto manifest = [&](const std::string& in, const std::string& id, const char* version) {
+                std::filesystem::create_directories(in + "/" + id);
+                std::ofstream(in + "/" + id + "/plugin.json") << R"({"id":"test.)" << id << R"(","name":")" << longName << R"(","version":")"
+                                                              << version << R"(","api":1,"exec":["x"]})";
+            };
+            manifest(PluginHost::pluginsDir(), "online", "1.10.0");
+            manifest(PluginHost::pluginsDir(), "file", "1.10.0");
+            const std::string downloads = std::string(home) + "/Downloads";
+            manifest(downloads + "/pack", "file", "1.11.0");
+            const bool packed = std::system(("tar -czf '" + downloads + "/new.pvrplugin' -C '" + downloads + "/pack' file").c_str()) == 0;
+            PluginHost host;
+            host.rescan();
+            for (PluginHost::Plugin& p : host.plugins()) p.enabled = true, p.status = longStatus.substr(0, 120);
+            PluginRepo repo;  // (as if it is loading all the time: it never goes to the network)
+            repo.busy_ = true;
+            PluginRepo::Entry update;
+            update.id = "test.online", update.name = longName, update.version = "1.11.0";
+            repo.entries_ = {update};
             for (int ti = 0; ti < 5; ++ti) {
                 {
                     std::ofstream f(conf);
@@ -737,20 +1016,59 @@ int main(int argc, char** argv) {
                 const sp::Measure sec = [&](const std::string& s) { return uiTextWidth(reg, &bold, uitok::kTextSecondary, ts, s); };
                 const sp::Measure cap = [&](const std::string& s) { return uiTextWidth(reg, &bold, uitok::kTextCaption, ts, s); };
                 std::string list, smallStatus;
-                // Display & Cinema and the Passthrough page also with the room always on, and not offered.
-                for (int pass = 0; pass < static_cast<int>(std::size(kSections)) + 4; ++pass) {
-                    const int section = pass < 2 ? 0 : (pass < 4 ? SettingsMenu::kPassthroughSection : kSections[pass - 4]);
-                    m.setPassthroughOffered(pass != 1 && pass != 3, false);
-                    m.benchSetPassthrough(pass == 0 || pass == 2);
-                    m.setSection(section);
-                    if (section == 0 || section == SettingsMenu::kPassthroughSection) {
-                        cardsFit = cardsFit && m.rows().size() <= 12;
-                        for (const SettingsMenu::Row& r : m.rows()) {
-                            // (On the card the value text is Secondary size and cut at the well's width.)
-                            if (section == 0 && r.label.rfind("Passthrough", 0) != 0) continue;
-                            cardsFit = cardsFit && sec(r.label) <= 0.55f;
-                            reasonsFit = reasonsFit && (r.enabled || sec(r.reason) <= 0.51f);
+                // Every section and the 2D to 3D page; Room & Passthrough also with the room always on, and not offered.
+#ifdef PIXELVR_ENABLE_DEPTH3D
+                m.setDepth3dModelPresent(true, false);
+                const int kExtra = 3;
+#else
+                const int kExtra = 2;
+#endif
+                check(m.railSectionCount() == sl::kSectionCount, "with the vault open there are eight sections");
+                for (int pass = 0; pass < sl::kSectionCount + kExtra; ++pass) {
+                    const int extra = pass - sl::kSectionCount;
+                    m.setPassthroughOffered(extra != 1, false);
+                    m.benchSetPassthrough(extra == 0);
+                    if (extra < 0) m.openRailSection(pass);
+                    else if (extra < 2) m.setSection(SettingsMenu::kPassthroughSection);
+#ifdef PIXELVR_ENABLE_DEPTH3D
+                    else m.setSection(SettingsMenu::kDepth3DSection);
+#endif
+                    const int section = m.section();
+                    std::vector<std::string> groups;
+                    for (const SettingsMenu::Row& r : m.rows()) groups.push_back(r.group);
+                    const sl::Page page = sl::layout(groups);
+                    bool pageFits = page.rowY.size() == m.rows().size() && !page.groups.empty();
+                    if (pageFits) {  // no scrolling: headings, frames and rows below each other, above the status line
+                        float y = sl::kTop + 1e-4f;
+                        for (const sl::Group& g : page.groups) {
+                            pageFits = pageFits && g.count > 0 && g.headingY < y && g.top < g.headingY && g.bottom < g.top;
+                            y = g.bottom;
                         }
+                        pageFits = pageFits && y >= sl::kBottom - 1e-4f && 2.0f * page.rowHalfH > uitok::kTextSecondary * ts &&
+                                   page.rowHalfH > sl::kWellHalfH && sl::kHeadingH > 0.85f * uitok::kTextCaption * ts;
+                        for (std::size_t i = 1; i < page.rowY.size(); ++i) {
+                            pageFits = pageFits && page.rowY[i] <= page.rowY[i - 1] - 2.0f * page.rowHalfH + 1e-4f;
+                        }
+                    }
+                    if (!pageFits) std::printf("      page %d does not fit at %s\n", section, kSizes[ti]);
+                    pagesFit = pagesFit && pageFits;
+                    for (const SettingsMenu::Row& r : m.rows()) {
+                        const bool off = !r.enabled && !r.reason.empty();
+                        const bool well = !off && !r.picker && (r.kind == SettingsMenu::Kind::Segmented || r.kind == SettingsMenu::Kind::Choice);
+                        if (well) {
+                            if (sec(r.label) <= sl::labelRoomAtWell()) continue;
+                            labelsFit = false;
+                            std::printf("      \"%s\" is cut at %s\n", r.label.c_str(), kSizes[ti]);
+                            continue;
+                        }
+                        // (What the renderer keeps free for the switch, the swatch and the chevron.)
+                        const float ctrl = off ? 0.0f : r.kind == SettingsMenu::Kind::Toggle ? 2.0f * sl::kSwitchHalfW + 0.014f
+                                                    : r.kind == SettingsMenu::Kind::Color ? sl::kChevronRoom + 2.0f * sl::kSwitchHalfW + 0.012f
+                                                                                          : sl::kChevronRoom;
+                        const float room = sl::rowRight() - ctrl - sl::rowLeft() - sec(r.label) - sl::kTextGap;
+                        if (cap(off ? r.reason : r.value) <= room) continue;
+                        valuesFit = false;
+                        std::printf("      \"%s\": its value is cut at %s\n", r.label.c_str(), kSizes[ti]);
                     }
                     const sp::StatusFit hf = sp::fitStatus(m.status(), sec, cap);
                     if (!hf.fits) {
@@ -773,11 +1091,13 @@ int main(int argc, char** argv) {
                         }
                         if (r.picker) {
                             const bool seg = r.kind == SettingsMenu::Kind::Segmented;
-                            const sp::Reason why = seg ? sp::segmentedNeedsPicker(r.options, !r.optionNotes.empty(), sec)
-                                                       : sp::sliderNeedsPicker(r.options, cap);
+                            const sp::Reason why = seg ? sp::segmentedNeedsPicker(r.options, !r.optionNotes.empty(), sec, sl::kWellHalfW, ts)
+                                                       : sp::sliderNeedsPicker(r.options, cap, sl::kWellHalfW);
                             list += " " + r.label + " (" + sp::reasonName(why) + ");";
-                            // (The card's value text: the renderer's action-row room, 0.48 m.)
-                            for (const std::string& o : r.options) pickerValueFits = pickerValueFits && sec(o) <= 0.48f;
+                            for (const std::string& o : r.options) {
+                                pickerValueFits = pickerValueFits &&
+                                                  sec(o) <= sl::rowRight() - sl::kChevronRoom - sl::rowLeft() - sec(r.label) - sl::kTextGap;
+                            }
                             int scroll = 0;
                             const sp::PickerLayout L = sp::layoutPicker(r.options, r.optionNotes, r.note, r.stepIdx, scroll,
                                                                         uitok::kTextBody * ts, uitok::kTextSecondary * ts, sec);
@@ -796,29 +1116,62 @@ int main(int argc, char** argv) {
                             pickerWrap = pickerWrap && sameWords(r.note, L.introLines);
                         } else if (r.kind == SettingsMenu::Kind::Segmented) {
                             for (const std::string& o : r.options) {
-                                if (sec(o) > sp::segmentTextRoom(static_cast<int>(r.options.size())) + 1e-4f) pillsFit = false;
+                                if (sec(o) > sp::segmentTextRoom(static_cast<int>(r.options.size()), sl::kWellHalfW, ts) + 1e-4f) pillsFit = false;
                             }
                         } else if (r.kind == SettingsMenu::Kind::Choice && static_cast<int>(r.options.size()) == r.steps) {
                             for (const std::string& o : r.options) {
-                                if (cap(o) > sp::sliderValueRoom() + 1e-4f) slidersFit = false;
+                                if (cap(o) > sp::sliderValueRoom(sl::kWellHalfW) + 1e-4f) slidersFit = false;
                             }
                         }
                     }
                 }
+                m.setPluginHost(&host);
+                m.setPluginRepo(&repo);
+                m.openRailSection(6);
+                int files = 0, updates = 0;
+                for (const SettingsMenu::Row& r : m.rows()) {
+                    if (r.action != SettingsMenu::Action::OpenPlugin && r.action != SettingsMenu::Action::InstallPluginPackage) continue;
+                    const bool file = r.action == SettingsMenu::Action::InstallPluginPackage;
+                    const bool marked = !r.options.empty() && r.options[0] == "update";
+                    files += file, updates += marked;
+                    const float room = sl::rowRight() - sl::kChevronRoom - sl::rowLeft() - sec(r.label) - sl::kTextGap -
+                                       (marked ? 2.0f * sl::kUpdateR + sl::kUpdateGap : 0.0f);
+                    // (What a press installs is in the row; a status may be cut there, it is in the note.)
+                    pluginValues = pluginValues && (file ? cap(r.value) <= room : room > 0.25f && r.note.find(r.value) != std::string::npos);
+                    const sp::StatusFit nf = sp::fitStatus(r.note, sec, cap);
+                    pluginNotes = pluginNotes && nf.fits;
+                    if (file) {
+                        pluginFile = pluginFile && r.label == longName && r.value == "Update 1.10.0 to 1.11.0" &&
+                                     r.note == "Update " + longName + " 1.10.0 to 1.11.0 with a file in the folder \"Downloads\".";
+                    }
+                    std::printf("      Text Size %s, plugin row: %.2f m for \"%s\" (%.2f m), note: %d lines\n", kSizes[ti], room,
+                                r.value.c_str(), cap(r.value), static_cast<int>(nf.lines.size()));
+                }
+                pluginFile = pluginFile && files == 1 && updates == 1;
+                m.openButtons();
+                const sp::StatusFit bf = sp::fitStatus(m.status(), sec, cap);
+                if (!bf.fits || m.status().find("SteamVR > Controllers > Bindings") == std::string::npos) hintsFit = false;
                 std::printf("      Text Size %s pickers:%s\n", kSizes[ti], list.c_str());
                 if (!smallStatus.empty()) std::printf("      Text Size %s explanations at Caption:%s\n", kSizes[ti], smallStatus.c_str());
             }
-            check(cardsFit, "Display & Cinema, Passthrough: 12 cards at most, the passthrough labels fit their card at every Text Size");
-            check(reasonsFit, "... and so does the reason why passthrough is off");
+            VaultManager::instance().lock();
+            check(pagesFit, "every settings page shows all its rows at once at every Text Size, headings and rows apart");
+            check(labelsFit, "every row's name is shown in full beside its pills or slider");
+            check(valuesFit, "every other row shows its name and its value (or why it is off) in full");
             check(kbSeen && kbAlways, "Keyboard Layout is a picker at every Text Size");
             check(comboSeen && comboAlways, "Combo Feedback (vault rumble) is a picker at every Text Size");
             check(pillsFit, "every choice left as pills fits its pills");
-            check(slidersFit, "every slider left in its card fits its step names");
+            check(slidersFit, "every slider left in its row fits its step names");
+            std::filesystem::remove_all(PluginHost::pluginsDir());
+            std::filesystem::remove_all(downloads);
+            check(packed && pluginFile, "a plugin file with a newer version: one row with both versions, its folder in the note");
+            check(pluginValues, "plugins with long names: what a press installs is shown in full, a status in the note");
+            check(pluginNotes, "... and their notes fit the status line");
             check(notesFit, "every row explanation fits the status line in full (4 Caption lines at most)");
             check(hintsFit, "every page hint fits the status line in full");
             check(pickerWrap, "picker explanations wrap in full inside the row (no word lost)");
             check(pickerNoScroll, "every settings picker shows all its options without scrolling");
-            check(pickerValueFits, "a picker row shows the option in use in full on its card");
+            check(pickerValueFits, "a picker row shows the option in use in full");
 
             // The frame-step timecode plate (gfx/frame_step_plate.hpp), in the heading face as drawn:
             // the widest readout fits the plate at every Text Size, a usual one keeps its full size, and

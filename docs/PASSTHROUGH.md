@@ -33,20 +33,20 @@ nothing of this answers while a vault combo is entered or recorded.
 
 ## Settings
 
-**Settings > Display & Cinema > Passthrough**
+**Settings > Room & Passthrough**
 
 | Row | Values | Notes |
 |---|---|---|
-| Passthrough Button | On / Off | Default On. Off: Y does nothing special while watching |
-| Pause in Passthrough | On / Off | Default On |
-| Screens in Passthrough | 0, 10, 20, 35, 50 % | Default 20 %. What is left of the screens; 0 % hides them |
-| Dimming in Passthrough | 0 to 90 %, steps of 10 | Default 0 %. Only for the button |
-| Always Show Room | Off / On | Default Off. The switch that was called Passthrough: the room around flat screens all the time |
-| Room Dimming | 0 to 90 %, steps of 10 | Default 30 %. For Always Show Room (was Passthrough Dimming) |
+| Passthrough Button (Y) | On / Off | Default On. Off: Y does nothing special while watching |
+| Pause Playback | On / Off | Default On |
+| Screens Stay Visible | 0, 10, 20, 35, 50 % | Default 20 %. What is left of the screens; 0 % hides them |
+| Dim Your Room | 0 to 90 %, steps of 10 | Default 0 %. Only for the button |
+| Always Show Real Room | Off / On | Default Off. The switch that was called Passthrough: the room around flat screens all the time |
+| Real Room Dimming | 0 to 90 %, steps of 10 | Default 30 %. For Always Show Real Room (was Passthrough Dimming) |
 
-The **Room** color keeps its own place on Display & Cinema. It has no effect while Always Show Room is on, and says so.
+The **Room Color** is on the same page. It has no effect while Always Show Real Room is on, and says so.
 
-## Always Show Room
+## Always Show Real Room
 
 | What you see | With it on |
 |---|---|
@@ -70,7 +70,7 @@ With the room not shown, nothing changes: the same background color, the same mo
 - The built-in cameras are black and white and soft. You see furniture and people, not text on a phone.
 - The app never receives the camera picture. It cannot store or send it, and it cannot blur or sharpen it either.
 - Screens are always in front of the room. A very big or far screen looks like a window through your wall.
-- Glass menus are also darker in front of a video while Always Show Room is on: the app cannot tell what is behind which part.
+- Glass menus are also darker in front of a video while Always Show Real Room is on: the app cannot tell what is behind which part.
 - How much battery it uses is unknown until it is measured (below).
 
 ## How it works
@@ -89,7 +89,7 @@ With the room not shown, nothing changes: the same background color, the same mo
 - Meanwhile no screen has a layer of its own (SteamVR shows partly transparent layers badly). All of them are drawn into the eye
   picture, on a transparent background, and two draws over the whole picture finish it: everything times one opacity, then the
   background behind it. So nothing can stay solid, whatever is drawn before them. The hint comes after them.
-- Saved in `settings.conf`: `passthrough` and `passthrough_dimming` (Always Show Room and Room Dimming, the names from before),
+- Saved in `settings.conf`: `passthrough` and `passthrough_dimming` (Always Show Real Room and Real Room Dimming, the names from before),
   `passthrough_button`, `passthrough_pause`, `passthrough_screens` and `passthrough_look_dimming`. Damaged values are corrected.
 
 ## Tests without a headset
@@ -123,7 +123,7 @@ The button:
 5. Leave with Play and with Main Menu.
 6. Take the controllers out of view while the room shows: does the Y press still arrive when you pick them up again?
 
-Always Show Room:
+Always Show Real Room:
 
 1. Switch it on. Does the room show, dimmed evenly in both eyes? Does 0 % look like the room and 90 % almost black?
 2. Edges of the screens, the glow, the laser, the controllers and their labels: no dark or bright outline.

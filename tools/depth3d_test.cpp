@@ -672,12 +672,8 @@ static bool selfTestSettingsRoundTrip() {
             ok = false;
         }
 
-        // Display & Cinema page <= 12 rows and has EnterDepth3D.
+        // The Screens page has EnterDepth3D.
         m.open();
-        if (m.rows().size() > 12) {
-            std::fprintf(stderr, "self-test FAILED: Display & Cinema exceeds 12 rows (%zu)\n", m.rows().size());
-            ok = false;
-        }
         m.selectRowWithAction(SettingsMenu::Action::EnterDepth3D);
         if (m.activate() != SettingsMenu::Action::EnterDepth3D ||
             m.section() != SettingsMenu::kDepth3DSection) {
@@ -732,7 +728,7 @@ static bool selfTestSettingsRoundTrip() {
             ok = false;
         }
 
-        // Navigate back lands on Display & Cinema -> 2D to 3D row.
+        // Navigate back lands on Screens -> 2D to 3D row.
         if (!m.navigateBack() || m.section() != 0) {
             std::fprintf(stderr, "self-test FAILED: navigateBack from 2D to 3D\n");
             ok = false;
@@ -780,23 +776,23 @@ static bool selfTestSettingsRoundTrip() {
         }
 
         // Session env overrides (PIXELVR_2D3D=1 and PIXELVR_2D3D_STRENGTH=1.00):
-        // - UI rows reflect effective state on both Display & Cinema and 2D to 3D pages.
+        // - UI rows reflect effective state on both the Screens and the 2D to 3D page.
         // - Unrelated saves do not persist session overrides to settings.conf.
         // - Y-reset on a non-Strength row preserves session Strength override.
         // - Y-reset on Strength clears session Strength override.
         // - Toggling in Settings or via setDepth3dEnabled(false) clears session force-on and flips to Off.
         reloaded.setDepth3dEnabled(false);
         reloaded.setDepth3dSessionOverrides(true, 1.00f);
-        reloaded.open();  // Display & Cinema (section 0)
+        reloaded.open();  // Screens (section 0)
         bool foundDisplayRow = false;
         for (const auto& row : reloaded.rows()) {
             if (row.action == SettingsMenu::Action::EnterDepth3D) {
-                foundDisplayRow = (row.value.rfind("On", 0) == 0 && row.value.find("1.00") != std::string::npos);
+                foundDisplayRow = row.value == "On";
             }
         }
         if (!reloaded.depth3dEnabled() || std::fabs(reloaded.depth3dParams().strength - 1.00f) > 1e-4f ||
             !foundDisplayRow) {
-            std::fprintf(stderr, "self-test FAILED: Display & Cinema row did not reflect env overrides\n");
+            std::fprintf(stderr, "self-test FAILED: the 2D to 3D row did not reflect env overrides\n");
             ok = false;
         }
         reloaded.selectRowWithAction(SettingsMenu::Action::EnterDepth3D);

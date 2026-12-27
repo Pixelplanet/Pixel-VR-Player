@@ -152,13 +152,13 @@ private:
     // answered by the press that this frame still delivers.
     uint64_t inputFrameSerial_ = 0;
     uint64_t confirmShownSerial_ = 0;
-    void askShortcutDelete(int idx);  // Settings > Shortcuts: asks, then deletes
+    void askShortcutDelete(int idx);  // Settings > Files & Web > Shortcuts: asks, then deletes
     // Settings: a choice whose options do not fit its card opens this dialog (menupage::SettingPicker);
     // the pick is applied like a click on that option (settingsPickedAct_, the settings input block).
     void openSettingPicker();
     SettingsMenu::Action settingPickerRowAction_ = SettingsMenu::Action::None;
     SettingsMenu::Action settingsPickedAct_ = SettingsMenu::Action::None;
-    void askPluginDelete(int idx);    // Settings > Plugins: asks, then removes the plugin
+    void askPluginDelete(int idx);    // Settings > Plugins & Logs: asks, then removes the plugin
     std::string folderDlPath_;
     bool downloadsWindow_ = false;  // downloads list window toggled from the bar
     bool dlWasActive_ = false;      // edge detect: auto-open the window on start
@@ -303,7 +303,7 @@ private:
     std::chrono::steady_clock::time_point navEndTickAt_{};
     std::vector<int> navFocusSnapshot() const;
     int navHand() const;          // the hand the ticks go to: the laser hand (one controller: that one)
-    void navFocusTick();          // a focus move (hover strength, only with Hover / Focus Rumble on)
+    void navFocusTick();          // a focus move (hover strength, only with Rumble in Menus on)
     void navEndTick();            // a step at the end of a list (two short ticks)
     void navActivateTick();       // A / trigger acted on something
     // At the start of the menu input: the press ring (laser target or focused element) and tick.
@@ -402,7 +402,7 @@ private:
     void startPick(PickState::Kind kind, const Browser::Entry& e);
     void startDownloadDirPick();
     void startMusicFolderPick();  // Music > Folders > Add Folder
-    void startVaultMove(bool lockWhenDone = false);  // Settings > Vault location: to / from the SD card (FileOps relocation)
+    void startVaultMove(bool lockWhenDone = false);  // Settings > Vault > Vault Location: to / from the SD card (FileOps relocation)
     void cancelPick(bool backToSettings = true);
     void confirmPick();
     std::string pickReason() const;  // why the open folder can't take it ("" = it can)
@@ -692,7 +692,7 @@ private:
     };
     std::vector<TrackRow> trackRows_;
     void downloadFocusedEntry();    // network entry: download (a folder asks first)
-    void refreshControlsInfo();     // Settings > Controls > Buttons: live bindings
+    void refreshControlsInfo();     // Settings > Controllers > Buttons: live bindings
     bool buttonsPageShown_ = false;
     uint32_t bindingsGenSeen_ = 0;
     std::chrono::steady_clock::time_point lastControlsReadT_{};  // Buttons pages: ~1 Hz re-read
@@ -1556,7 +1556,7 @@ private:
     void updateMusicView(int slot);
     float musicScrollAccum_ = 0.0f;
     // The music library (docs/MUSIC_PLAYER.md stage 7; app_music_library.cpp). The index runs while Settings >
-    // Files & Web > Music is on, in a build that has the library (app/music_library_switch.hpp).
+    // Playback > Background Music is on, in a build that has the library (app/music_library_switch.hpp).
     MusicIndex musicIndex_;
     bool musicIndexStarted_ = false;
     bool musicLeftoversGone_ = false;  // without the library: an earlier build's files were looked for
@@ -1672,7 +1672,7 @@ private:
     std::chrono::steady_clock::time_point musicDragNextScroll_{};
     void endMusicDrag();
     void switchTracks(bool byLanguage);  // reload current media at its position
-    // Preferred subtitles (Settings > Audio & Video Tracks): the track the setting picks for what is open
+    // Preferred subtitles (Settings > Playback): the track the setting picks for what is open
     // on `slot` (-1: none), and the note shown on the screen when it switched one on.
     int preferredSubtitleTrack(int slot);
     void noteAutoSubtitle(int slot, int track);

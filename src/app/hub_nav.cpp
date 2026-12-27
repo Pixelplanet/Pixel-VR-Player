@@ -120,17 +120,12 @@ void App::navFeedbackEnd() {
 // Rail and header zones
 
 namespace {
-// The rail hover id of section entry `sub` (the same as the renderer's hub::subHoverId: the
-// 7th entry in Files / Settings has its own id, 9 is Lock Vault).
-int railSubId(bool settingsPage, int sub) {
-    if (settingsPage) return sub >= 6 ? VR::kSettingsRail7HoverId : 3 + sub;
-    return sub < 6 ? 3 + sub : VR::kSettingsRail7HoverId + sub - 6;
-}
+// The rail hover id of section entry `sub` (the same as the renderer's hub::subHoverId: the 7th and
+// 8th entry in Files / Settings have their own ids, 9 is Lock Vault).
+int railSubId(int sub) { return sub < 6 ? 3 + sub : VR::kSettingsRail7HoverId + sub - 6; }
 // The other way round: the section entry a rail id is (-1: not a section entry).
-int railSubOf(bool settingsPage, int id) {
-    if (settingsPage && id == VR::kSettingsRail7HoverId) return 6;
-    if (!settingsPage && id == VR::kSettingsRail7HoverId) return 6;
-    if (!settingsPage && id == VR::kSettingsRail7HoverId + 1) return 7;
+int railSubOf(int id) {
+    if (id == VR::kSettingsRail7HoverId || id == VR::kSettingsRail7HoverId + 1) return 6 + id - VR::kSettingsRail7HoverId;
     return (id >= 3 && id <= 8) ? id - 3 : -1;
 }
 }  // namespace
@@ -141,7 +136,7 @@ std::vector<int> App::railNavItems() const {
     std::vector<int> items;
     const hub_rail::Rail rail{settings_.musicLibraryOn(), renderer_.railShortcutCount()};
     for (int p = 0; p < rail.tabs(); ++p) items.push_back(rail.idAt(p));
-    for (int s = 0; s < renderer_.railSubCount(); ++s) items.push_back(railSubId(settings_.isOpen(), s));
+    for (int s = 0; s < renderer_.railSubCount(); ++s) items.push_back(railSubId(s));
     if (renderer_.vaultUnlocked()) items.push_back(9);
     return items;
 }
@@ -168,7 +163,7 @@ std::vector<int> App::headerNavItems() const {
 int App::railEntryId() const {
     // The place / filter / section in use, else the tab in use.
     const int sub = renderer_.railActiveSub();
-    if (sub >= 0) return railSubId(settings_.isOpen(), sub);
+    if (sub >= 0) return railSubId(sub);
     return settings_.isOpen() ? 2 : (downloadsWindow_ ? 1 : (musicTabShown() ? hub_rail::kMusicId : 0));
 }
 
@@ -207,7 +202,7 @@ void App::takeSettingsRailExit() {
     if (exit == SettingsMenu::kRailExitLeft) {
         id = 2;  // the Settings tab
     } else if (exit == SettingsMenu::kRailExitUp) {
-        const auto it = std::find(items.begin(), items.end(), railSubId(true, 0));
+        const auto it = std::find(items.begin(), items.end(), railSubId(0));
         id = (it != items.end() && it != items.begin()) ? *(it - 1) : 2;  // the tab / shortcut just above
     } else if (renderer_.vaultUnlocked()) {
         id = 9;  // Down from the last section: Lock Vault
@@ -308,7 +303,7 @@ int App::updateHubNav(XrInputState& in, std::chrono::steady_clock::time_point no
         // focus reaching a section entry (a step, the laser, a tab switch) hands over to it, so
         // there is only ever one rail focus.
         if (settings_.isOpen() && hubNavZone_ == VR::kNavRail) {
-            const int sub = railSubOf(true, hubNavId_);
+            const int sub = railSubOf(hubNavId_);
             if (sub >= 0) {
                 settings_.focusRail(sub);
                 hubNavZone_ = VR::kNavContent;

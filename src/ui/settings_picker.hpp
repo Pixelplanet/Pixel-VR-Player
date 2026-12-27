@@ -1,6 +1,6 @@
 #pragma once
 
-// Settings choices that do not fit their card: which ones open a picker dialog instead of showing
+// Settings choices that do not fit their card or row: which ones open a picker dialog instead of showing
 // their options in the card, the picker dialog's layout, and the status line's wrapping. Pure
 // functions (a text measure is passed in), shared by the menu, the renderer and the headless test
 // (tools/ui_color_test.cpp), so all three agree on what fits.
@@ -18,9 +18,9 @@ using Measure = std::function<float(const std::string&)>;
 
 // --- What fits a settings card (mirrors hub::settingsCard / settingsSegment / the slider
 // constants in gfx/vulkan_renderer.cpp: change them together) ---
-constexpr float kWellHalfW = 0.275f;       // the control well of a card (every non-list tier)
+constexpr float kWellHalfW = 0.275f;       // the control well of a card (grouped rows: settings_layout::kWellHalfW)
 constexpr float kSegInset = 0.006f;        // well edge to the first pill
-constexpr float kSegTextPad = 0.018f;      // a pill's width minus its text's room
+constexpr float kSegTextPad = 0.0145f;     // a pill's width minus its text's room, times the Text Size
 constexpr float kSliderRightPad = 0.022f;  // slider: track end to the well's right edge
 constexpr float kSliderMinTrack = 0.180f;  // ... the shortest track
 constexpr float kSliderValueInset = 0.020f;
@@ -29,12 +29,12 @@ constexpr float kSliderValueGap = 0.014f;
 constexpr int kMaxInlineOptions = 4;
 
 // The room one of `n` pills has for its label.
-inline float segmentTextRoom(int n) {
-    return n <= 0 ? 0.0f : (2.0f * kWellHalfW - 2.0f * kSegInset) / static_cast<float>(n) - kSegTextPad;
+inline float segmentTextRoom(int n, float wellHalfW = kWellHalfW, float textScale = 1.0f) {
+    return n <= 0 ? 0.0f : (2.0f * wellHalfW - 2.0f * kSegInset) / static_cast<float>(n) - kSegTextPad * textScale;
 }
 // The most room a slider's value text can get (the track at its shortest).
-inline float sliderValueRoom() {
-    return 2.0f * kWellHalfW - kSliderRightPad - kSliderMinTrack - kSliderValueInset - kSliderValueGap;
+inline float sliderValueRoom(float wellHalfW = kWellHalfW) {
+    return 2.0f * wellHalfW - kSliderRightPad - kSliderMinTrack - kSliderValueInset - kSliderValueGap;
 }
 
 enum class Reason { None, TooMany, TooWide, Explained };
@@ -49,11 +49,12 @@ inline const char* reasonName(Reason r) {
 
 // Pills in the card (`value`: the Secondary text measure), or a picker row?
 // Options that each have an explanation always get the picker: the explanations need its room.
-inline Reason segmentedNeedsPicker(const std::vector<std::string>& options, bool explained, const Measure& value) {
+inline Reason segmentedNeedsPicker(const std::vector<std::string>& options, bool explained, const Measure& value,
+                                   float wellHalfW = kWellHalfW, float textScale = 1.0f) {
     const int n = static_cast<int>(options.size());
     if (n > kMaxInlineOptions) return Reason::TooMany;
     if (explained) return Reason::Explained;
-    const float room = segmentTextRoom(n);
+    const float room = segmentTextRoom(n, wellHalfW, textScale);
     for (const std::string& o : options) {
         if (value && value(o) > room) return Reason::TooWide;
     }
@@ -61,8 +62,9 @@ inline Reason segmentedNeedsPicker(const std::vector<std::string>& options, bool
 }
 // A stepped slider shows one step name at a time; it only needs the picker when a step name does
 // not fit even at the Caption size (the floor the slider shrinks a name to).
-inline Reason sliderNeedsPicker(const std::vector<std::string>& stepNames, const Measure& caption) {
-    const float room = sliderValueRoom();
+inline Reason sliderNeedsPicker(const std::vector<std::string>& stepNames, const Measure& caption,
+                                float wellHalfW = kWellHalfW) {
+    const float room = sliderValueRoom(wellHalfW);
     for (const std::string& o : stepNames) {
         if (caption && caption(o) > room) return Reason::TooWide;
     }

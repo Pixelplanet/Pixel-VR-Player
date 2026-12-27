@@ -28,7 +28,7 @@ public:
         std::vector<std::string> sources;  // the item first, then its sidecars (same folder)
         std::string destDir;
         std::string label;                 // what the user sees (a vault file's real name)
-        // Moving the whole vault (Settings > Vault location): sources[0] = the current vault folder,
+        // Moving the whole vault (Settings > Vault > Vault Location): sources[0] = the current vault folder,
         // destDir = the new vault folder (created here), toSdCard / cardId for VaultManager.
         bool relocateVault = false;
         bool toSdCard = false;

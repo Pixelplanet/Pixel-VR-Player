@@ -38,8 +38,6 @@ public:
         ToggleShortcutRail,
         CycleShortcutKiosk,
         RemoveShortcut,
-        BackToShortcuts,
-        ToggleSwapEyes,
         ToggleModels,
         ToggleStats,
         ToggleDetailedLogs,   // run.log names files, folders, addresses and titles
@@ -52,11 +50,7 @@ public:
         OpenUiAccentColor,    // ... and for the accent colour
         CycleUiDistance,
         CycleUiFollowMode,
-        EnterVideoList,
-        EnterAudioList,
         EnterLangList,
-        PickVideoStream,
-        PickAudioStream,
         PickLanguage,
         CycleSubtitleMode,     // Subtitles: Off / Foreign parts only / Always
         EnterSubLangList,
@@ -84,54 +78,49 @@ public:
         CycleKeyboardLayout,
         TogglePauseLivestreams,
         ToggleSoftHighlights,  // a shoulder on the brightest values of the video
-        ToggleMusic,           // Files & Web: every music feature on / off
+        ToggleMusic,           // Background Music: every music feature on / off
         ToggleLyricsOnline,    // look up lyrics on lrclib.net for tracks without their own (opt-in)
         TogglePrivateBrowsing,
         ToggleVaultForceIncognito,
         StartVaultMoveLock,
         StartVaultMoveUnlock,
         CancelVaultMove,
-        BackToVault,
         CycleBrowserSort,
-        BackToUI,
         CycleAmbilightScope,
         CycleGlowReach,
         CycleLaserSmoothing,
         CycleRoom,
         TogglePassthrough,        // the real room around flat screens (headset cameras)
         CyclePassthroughDimming,  // 0..90 % in steps of 10
-        EnterPassthrough,         // its page: the button during playback, and the room all the time
         TogglePassthroughButton,
         TogglePassthroughPause,
         CyclePassthroughScreens,  // passthrough::kScreenSteps
         CyclePassthroughLookDimming,
-        EnterButtons,       // Controls & Input > Buttons (read-only binding pages)
-        ToggleButtonLabels, // Controls & Input > Button Labels (floating labels at the controllers)
-        // Plugins (Controls & Input > Plugins); row.data carries the setting index.
-        EnterPlugins,
+        EnterButtons,       // Controllers > Buttons (read-only binding pages)
+        ToggleButtonLabels, // Controllers > Button Labels (floating labels at the controllers)
+        // Plugins & Logs; row.data carries the plugin's / the setting's index.
+        EnterPlugins,       // the list of all plugins (more than Plugins & Logs has rows for)
         OpenPlugin,
+        OpenPluginUpdate,   // what is new in the plugin's update, and the button that installs it
         TogglePluginEnabled,
         PluginSetting,
         EditPluginText,  // the app opens the keyboard, then calls submitPluginText()
         PluginVaultGrant,
         PluginRestart,
-        BackToPlugins,
-        BackToControls,
         InstallPluginPackage,
         ToggleRemoveBlackBars,
         InstallRepoPlugin,  // from the plugin repository; the app downloads repoEntryToInstall()
         OpenStore,          // the Install plugins page
         OpenStorePlugin,    // one repository plugin's details
-        BackToFilesWeb,     // from Download Folder / List View Columns / Shortcuts
         ToggleMoveShowsUi,  // moving a controller brings faded player controls back
-        CycleSlideshowInterval,  // Files & Web: how long a picture stays in a slideshow
-        CycleSlideshowGif,       // Files & Web: a GIF in a slideshow plays once / loops
-        ToggleSlideshowProgress, // Files & Web: the thin bar under a picture until the next one
-        // A choice whose options do not fit its card (row.picker): the app opens the picker dialog
+        CycleSlideshowInterval,  // how long a picture stays in a slideshow
+        CycleSlideshowGif,       // a GIF in a slideshow plays once / loops
+        ToggleSlideshowProgress, // the thin bar under a picture until the next one
+        // A choice whose options do not fit its row (row.picker): the app opens the picker dialog
         // for the selected row; the user's pick comes back through pickOption().
         OpenSettingPicker,
 #ifdef PIXELVR_ENABLE_DEPTH3D
-        EnterDepth3D,            // Display & Cinema > 2D to 3D tuning page
+        EnterDepth3D,            // Screens > 2D to 3D
         ToggleDepth3D,           // 2D-to-3D on / off (also on the dock's Format pill)
         ToggleDepth3DPictures,   // the same for still pictures (own setting; on the picture dock's pill)
         CycleDepth3DStrength,    // overall disparity strength 0..2
@@ -165,11 +154,12 @@ public:
         std::vector<std::string> options;  // Segmented: short label per option; Choice: each step's name
         std::string reason;  // a disabled row: why it is off (shown instead of its value)
         std::string note;    // shown on the status line while the row is selected
-        // Segmented / Choice: the options do not fit the card (measured at the Text Size in use) or
-        // there are more than 4 or each one is explained. The card shows "Name / value >" and a
+        // Segmented / Choice: the options do not fit the row (measured at the Text Size in use) or
+        // there are more than 4 or each one is explained. The row shows "Name / value >" and a
         // press opens the picker dialog (Action::OpenSettingPicker); Left / Right still step it.
         bool picker = false;
         std::vector<std::string> optionNotes;  // per option: what it does (shown in the picker)
+        std::string group;  // the heading the row stands under (settings_layout.hpp); "" on the list and card pages
     };
     // Text width on the panel (metres) for the settings' value text (kMeasureSecondary) or the
     // Caption size (kMeasureCaption) at a Text Size (1.20 = 120%). Set by the app (the renderer's
@@ -191,7 +181,7 @@ public:
     bool isOpen() const { return open_; }
     void setOpen(bool o) { if (o) { open_ = true; refresh(); } else { close(); } }
     void refresh();
-    void selectRowWithAction(Action a);  // (after refresh: lands on that row, wherever it is)
+    void selectRowWithAction(Action a, int data = -1);  // (after refresh: lands on that row, wherever it is)
 
     const std::string& title() const { return title_; }
     // The footer line; on a sub-page the default hint says what B does there.
@@ -218,10 +208,9 @@ public:
 
     // Settings with the controller's buttons alone (stick / D-pad, A, B). The code is at the end of
     // settings_menu.cpp.
-    // Files & Web: download folder, list view columns, shortcuts, private browsing.
     static constexpr int kFilesWebSection = 5;
-    // The section list on the rail: Display, UI, Files & Web, Playback & Tracks, Controls, Plugins,
-    // Vault (only while it is unlocked).
+    static constexpr int kPluginsLogsSection = 7;
+    // The section list on the rail (settings_layout::kSectionNames; Vault only while it is unlocked).
     int railSectionCount() const;
     int railPosOf(int section) const;  // the rail entry a page belongs to (a sub-page: its section's)
     int railPos() const { return railPosOf(section_); }
@@ -270,8 +259,6 @@ public:
     int stereoMode() const { return stereoMode_; }         // 0=Mono, 1=SBS, 2=TB, 3=FS3D
     bool removeBlackBars() const { return removeBlackBars_; }  // leave letterbox bars out of screens
     void setStereoMode(int s) { stereoMode_ = s; refresh(); }
-    bool swapEyes() const { return swapEyes_; }
-    void setSwapEyes(bool s) { swapEyes_ = s; refresh(); }
     bool drawModels() const { return drawModels_; }
     // Floating labels next to the controller buttons (Show Controls toggles them too; saved).
     bool buttonLabels() const { return buttonLabels_; }
@@ -313,9 +300,9 @@ public:
     const std::string& customDownloadDir() const { return downloadCustom_; }
     // Vault page status while the vault moves (App; "" = none).
     // A result to show on the Vault page for a while (e.g. why moving the vault failed).
-    void setVaultMoveNotice(const std::string& text) {
+    void setVaultMoveNotice(const std::string& text, std::chrono::milliseconds shown = std::chrono::seconds(15)) {
         vaultMoveNotice_ = text;
-        vaultMoveNoticeUntil_ = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+        vaultMoveNoticeUntil_ = std::chrono::steady_clock::now() + shown;
         if (section_ == 4 || section_ == kVaultMoveSection) refresh();
     }
     void setVaultMoveStatus(const std::string& text) {
@@ -325,6 +312,7 @@ public:
     }
     void measureVault();      // starts the walk on a worker (a big vault on an SD card takes a while)
     void pollVaultMeasure();  // frame thread: refreshes the Move Vault page when the walk is done
+    void tickVaultMoveNotice();  // per frame: its time is up, the rows' notes come back
     ~SettingsMenu();
     // Web shortcuts shown as tabs on the hub's rail (in table order).
     // A web shortcut: name + address; on the hub's rail or not; a page only (kiosk) or the
@@ -361,7 +349,7 @@ public:
                section_ == kStoreItemSection || section_ == kVaultMoveSection;
     }
     // A plugin's page turns pages with the header pager when its lines do not fit.
-    // (Also the track / language lists, which page the same way when they are long.)
+    // (Also the language lists, which page the same way when they are long.)
     int pluginIndex() const { return pluginIdx_; }  // the plugin whose page is open
     int pluginPage() const { return section_ == kPluginSection ? pluginPage_ : (listPages_ > 1 ? listPage_ : -1); }
     int pluginPages() const { return section_ == kPluginSection ? pluginPages_ : (listPages_ > 1 ? listPages_ : 0); }
@@ -381,7 +369,7 @@ public:
     // The UI's text and accent colour as 0xRRGGBB (never too dark for the panels: ui/ui_colors.hpp).
     uint32_t uiTextRgb() const { return uiTextRgb_; }
     uint32_t uiAccentRgb() const { return uiAccentRgb_; }
-    // The colour picker pages (UI & Appearance > Text Color / Accent Color). They have no rows:
+    // The colour picker pages (Menus > Text Color / Accent Color). They have no rows:
     // the renderer draws the picker, the app routes the laser to the calls below.
     static constexpr int kTextColorSection = 8;
     static constexpr int kAccentColorSection = 9;
@@ -470,7 +458,7 @@ public:
     void setMusicShuffle(bool on) { musicShuffle_ = on; saveConfig(); }
     int musicRepeat() const { return musicRepeat_; }  // 0=Off, 1=All, 2=One
     void setMusicRepeat(int mode) { musicRepeat_ = std::clamp(mode, 0, 2); saveConfig(); }
-    // "Music", saved as music = 0|1. Off: no side panel or strip, no online lyrics (and none of the music
+    // "Background Music", saved as music = 0|1. Off: no side panel or strip, no online lyrics (and none of the music
     // library); music files still open from Files, on a screen. What the library kept on disk stays.
     bool musicOn() const { return musicOn_; }
     void setMusicOn(bool on) {
@@ -596,28 +584,26 @@ public:
     // OpenXR swapchain supersampling / render resolution scale.
 
 
-    // Plugins page. The host outlives the menu (both belong to App).
+    // Plugins. The host outlives the menu (both belong to App).
     void setPluginHost(PluginHost* host) { plugins_ = host; }
     void setPluginRepo(PluginRepo* repo) { repo_ = repo; }
     // The repository entry the last InstallRepoPlugin row points at (index into repo entries).
     int repoEntryToInstall() const { return repoEntryToInstall_; }
     bool onPluginPage() const {
-        return section_ == kPluginsSection || section_ == kPluginSection || section_ == kStoreSection || section_ == kStoreItemSection;
+        return section_ == kPluginsLogsSection || section_ == kPluginsSection || section_ == kPluginSection ||
+               section_ == kStoreSection || section_ == kStoreItemSection;
     }  // live status: refresh now and then
     // The package the last InstallPluginPackage row points at; a message for the page's status line.
     const std::string& pluginPackageToInstall() const { return pluginPackageToInstall_; }
     int heatStyle() const { return 1; }  // always the line graph
-    // The Plugins page header button ("Install plugins"); "" = none.
+    // The plugin list's header button ("Install plugins"); "" = none.
     std::string headerButton() const { return section_ == kPluginsSection && repo_ ? "Install Plugins" : std::string(); }
     void openPluginStore();               // the header button
     void openPluginUpdate(int pluginIdx);  // the green update icon on a plugin line
-    void showStatus(const std::string& s) { status_ = s; }
-    void openPluginsPage() {  // after installing a plugin
-        section_ = kPluginsSection;
-        selected_ = 0;
-        open_ = true;
-        refresh();
-    }
+    // A message on the status line. On a grouped page the next row takes it away; `atLeast`: not before that
+    // time is over (something to be read, whatever the laser passes meanwhile). It ends with the page.
+    void showStatus(const std::string& s, std::chrono::milliseconds atLeast = {});
+    void openPluginsPage();  // the page the plugins are listed on (after installing or deleting one)
     // After Action::EditPluginText: the text setting being edited and its value.
     int editingPluginSetting() const { return editingPluginSetting_; }
     std::string editingPluginText() const;
@@ -633,10 +619,14 @@ private:
     std::vector<int> repoRows_;  // row data -> repo entry
     int pluginIdx_ = 0;
     std::vector<std::string> pluginPackages_;  // .pvrplugin files found in the download folders
+    static constexpr int kMaxPluginRows = 5;   // Plugins & Logs lists up to this many itself
+    bool pluginListUsed_ = false;              // more: they are on the list page (kPluginsSection)
+    void addPluginRows(bool lines);  // the plugins and packages: list lines, or rows of Plugins & Logs
+    std::string pluginsTitle() const;  // the breadcrumb up to the plugins
     std::string pluginPackageToInstall_;
     int pluginRemoveArmed_ = -1;
     int pluginPage_ = 0, pluginPages_ = 1;
-    // Long lists (video / audio tracks, languages, the plugin list, the plugin store): pages of 12
+    // Long lists (languages, the plugin list, the plugin store): pages of 12
     // lines, a Back row / button staying on every page.
     void paginateList();
     int listPage_ = 0, listPages_ = 1;
@@ -644,13 +634,12 @@ private:
     int listPageSection_ = -1;  // the list the page belongs to (a new list opens at its active option)
     std::string storeId_;      // the repository plugin shown on the details page
     bool storeUpdate_ = false;  // details page in update mode (changelog)
-    bool pluginStatusShown_ = false;  // the plugin pages' status text is up (cleared on other pages)
     std::string pluginNotice_;
     std::chrono::steady_clock::time_point pluginNoticeUntil_{};
     std::chrono::steady_clock::time_point pluginRemoveUntil_{};              // plugin shown on the detail page (kPluginSection)
     int editingPluginSetting_ = -1;
     bool open_ = false;
-    std::string title_ = "Settings > Display & Cinema";
+    std::string title_ = "Settings > Screens";
     std::string status_ = "Up / Down: Select  |  Left / Right or A: Change  |  B: Close";  // = kDefaultStatus
     std::vector<Row> rows_;
     int selected_ = 0;
@@ -658,7 +647,6 @@ private:
     int projectionMode_ = 0;
     int stereoMode_ = 0;
     bool removeBlackBars_ = true;
-    bool swapEyes_ = false;
     bool drawModels_ = true;   // our models (off: SteamVR draws its own controllers); laser stays
     bool buttonLabels_ = true; // floating button labels (on for new installs: shows what the buttons do)
     bool showStats_ = false;
@@ -671,16 +659,22 @@ private:
     bool firstStart_ = false;  // there was no settings.conf
     float screenDistance_ = 3.0f;
 
-    static constexpr int kPluginsSection = 15;  // Controls & Input > Plugins (list)
+    static constexpr int kPluginsSection = 15;  // Plugins & Logs > All Plugins (list)
     static constexpr int kPluginSection = 16;   // one plugin's page
     static constexpr int kStoreSection = 18;    // Install plugins (from the repository)
     static constexpr int kStoreItemSection = 19;  // one repository plugin: about, how to use, install / update
-    static constexpr int kVaultMoveSection = 20;  // Vault & Privacy > Move Vault
+    static constexpr int kVaultMoveSection = 20;  // Vault > Move Vault
     static constexpr int kButtonsSection = 23;  // 23.. one section per Buttons page
     static constexpr int kButtonsPerPage = 10;  // all bindings; the header pager turns pages
     std::vector<std::pair<std::string, std::string>> controlsInfo_;  // (action label, bound buttons)
     std::string controlsNotice_;  // Buttons pages: replaces the hint (unbound essentials)
     std::string pageHint_;        // the page's own hint in status_ (reset on page change)
+    bool pageHintFirst_ = false;  // it is worth more than the selected row's note (a running move, a result)
+    std::string message_;         // showStatus() with a time: shown before everything else until then
+    std::chrono::steady_clock::time_point messageUntil_{};
+    int shownSection_ = -1;       // the page refresh() built last: a message belongs to its page
+    void dropMessage();           // ... and to the row it came up on (pages whose rows explain themselves)
+    std::pair<Action, int> openedBy(int section) const;  // the row that opens a sub-page (action, data)
     bool legacyBindingsSeen_ = false;
     bool legacyBindingsCustom_ = false;
     int downloadDirIdx_ = 1;   // index into the download-destination presets (default ~/Downloads)
@@ -770,7 +764,10 @@ private:
     bool ambilightAllScreens_ = true;  // multi-screen: glow around every screen
     int glowReachIdx_ = 2;     // 0=Tight, 1=Short, 2=Medium (default), 3=Wide
 
-    int section_ = 0;   // 0=Display, 1=UI, 2=Playback & Tracks, 3=Controls, 4=Vault, 5=Files & Web; 8, 9, 10..12, 13, 17, 21, 22, 23..=sub-pages (14 unused); 15/16=plugins
+    // 0 Screens, 1 Menus, 2 Playback, 3 Controllers, 4 Vault, 5 Files & Web, 6 Room & Passthrough, 7 Plugins &
+    // Logs; 8 / 9 colours, 12 languages, 13 Download Folder, 14 2D to 3D, 15..20 (above), 17 one shortcut,
+    // 21 List View Columns, 22 Shortcuts, 23.. Buttons.
+    int section_ = 0;
     std::vector<std::pair<int, std::string>> videoStreams_;  // (index, label)
     std::vector<std::pair<int, std::string>> audioStreams_;
     int videoSel_ = 0;      // position within videoStreams_

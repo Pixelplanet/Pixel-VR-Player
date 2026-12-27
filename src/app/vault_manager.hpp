@@ -112,7 +112,7 @@ public:
     int autoLockTimeoutSec() const { return autoLockTimeoutSec_; }
     void setAutoLockTimeoutSec(int sec);
 
-    // How a combo press is felt (Settings > Vault & Privacy > Combo Feedback). EveryPress: the same
+    // How a combo press is felt (Settings > Vault > Combo Feedback). EveryPress: the same
     // tick for every press, right or wrong (the default; tells nothing). CorrectSteps: a tick for a
     // right step only (lets someone who knows of the vault find the combo one step at a time).
     // UnlockOnly: only opening / locking rumbles. Off: nothing.

@@ -3,7 +3,7 @@
 // (panel metres, y up), used by the drawing, the laser test and the button navigation alike, so they can
 // not disagree. Checked headlessly by music_library_test.
 //
-// Tabs from the top: Files, Music (Settings > Files & Web > Music), Downloads, Settings, then the
+// Tabs from the top: Files, Music (Settings > Playback > Background Music), Downloads, Settings, then the
 // user's web shortcuts. A tab's position changes with the Music tab; its hover id never does.
 
 #include <algorithm>
@@ -35,6 +35,7 @@ constexpr int filesPosOf(int place, bool music) {
 struct Rail {
     bool music = true;  // the Music tab is there
     int shortcuts = 2;
+    int settingsSections = 7;  // Settings' sections: 8 while the vault is open
 
     int fixedTabs() const { return music ? 4 : 3; }
     int tabs() const { return fixedTabs() + shortcuts; }
@@ -74,6 +75,12 @@ struct Rail {
     float subHalfH(float resting) const { return resting * std::min(1.0f, subSqueeze() + 0.15f); }
     // The Music sections': as high as their (compressed) pitch allows, never into the next one.
     float musicSubHalfH() const { return std::min(kMusicSubHalfH, 0.5f * kMusicSubPitch * subSqueeze() - 0.001f); }
+    // Settings' sections: an eighth one and Lock Vault move them closer together.
+    float settingsSubPitch() const { return (settingsSections > 7 ? 0.0577f : 0.066f) * subSqueeze(); }
+    float settingsSubY(int sub) const { return subY(-0.01f) - settingsSubPitch() * static_cast<float>(sub); }
+    float settingsSubHalfH() const {
+        return std::min(settingsSections > 7 ? 0.0268f : 0.030f, 0.5f * settingsSubPitch() - 0.001f);
+    }
 };
 
 }  // namespace pixelvr::hub_rail

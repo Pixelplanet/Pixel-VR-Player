@@ -182,7 +182,7 @@ This document inventories the current music player in Pixel VR Player, outlines 
 
 #### C2 — ReplayGain / Loudness Normalization
 - **What the user gets:** Consistent volume across quiet classical tracks and loud modern masters.
-- **How it looks / works in VR:** Read `AV_PKT_DATA_REPLAYGAIN` stream side data and `REPLAYGAIN_TRACK_GAIN` / `REPLAYGAIN_ALBUM_GAIN` tags in `readAudioTags()`, applying clamped linear gain + peak limiter before writing PCM in `audioThreadLoop()`. Setting in *Playback & Tracks*: `Off | Track | Album`.
+- **How it looks / works in VR:** Read `AV_PKT_DATA_REPLAYGAIN` stream side data and `REPLAYGAIN_TRACK_GAIN` / `REPLAYGAIN_ALBUM_GAIN` tags in `readAudioTags()`, applying clamped linear gain + peak limiter before writing PCM in `audioThreadLoop()`. Setting in *Playback*: `Off | Track | Album`.
 - **Effort & code areas:** **S.** `src/media/cover_art.cpp`, `src/media/media_engine.cpp`, `src/ui/settings_menu.cpp`.
 - **Risks:** Must clamp gain (e.g. `[-18 dB, +12 dB]`) and prevent clipping via `replaygain_peak`.
 

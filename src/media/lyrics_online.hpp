@@ -1,7 +1,7 @@
 #pragma once
 // Online lyrics lookup through LRCLIB (https://lrclib.net, public, no key), owner request 2026-12-21.
 //
-// Opt-in only: the App asks for a lookup when Settings > Playback & Tracks > "Look Up Lyrics Online" is on
+// Opt-in only: the App asks for a lookup when Settings > Playback > "Look Up Lyrics Online" is on
 // (default off) or the user presses "Search online" in an empty Lyrics tab. A lookup sends the track's
 // artist, title, album and length to lrclib.net and nothing else (the User-Agent names the app, its version
 // and its project page, no personal data). It is never made for vault tracks or private paths

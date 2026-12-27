@@ -788,7 +788,7 @@ void App::watchdogLoop() {
                 // From here, not the frame loop: that may be stalled while the
                 // headset is off, and a page's audio would keep playing.
                 pauseMediaForAbsence();
-                // Only with "Auto-Lock on Headset Removal" on, and never while a vault relocation is running
+                // Only with Settings > Vault > "When You Take the Headset Off" on, and never while a vault relocation is running
                 // (an SD card vault transfer can take 30+ minutes while the headset sits on a desk).
                 if (VaultManager::instance().isUnlocked() && VaultManager::instance().autoLockHeadsetOff()) {
                     if (FileOps::instance().relocationPending()) lockDeferred = true;
@@ -5922,7 +5922,7 @@ void App::performVaultLock() {
 #endif
     vaultCardSeen_ = false;
 
-    if (settings_.section() == 4 || settings_.section() == 20) {  // Vault & Privacy is hidden once locked
+    if (settings_.section() == 4 || settings_.section() == 20) {  // the Vault section is hidden once locked
         settings_.setSection(0);
     }
     settings_.refresh();
@@ -5930,7 +5930,7 @@ void App::performVaultLock() {
     if (log::detailed()) PIXELVR_LOG_INFO("Vault locked and sanitized");
 }
 
-// The colour picker page (Settings > UI & Appearance): a click picks a suggested colour, Reset or
+// The colour picker page (Settings > Menus): a click picks a suggested colour, Reset or
 // Back; the square and the hue strip follow the laser for as long as the trigger stays held (read
 // every frame, also when the laser slides off them), the whole UI showing the colour at once.
 void App::updateColorPicker(XrInputState& in) {
@@ -7563,10 +7563,10 @@ void App::installPlugin(const std::string& file) {
     std::string message;
     const bool ok = plugins_.installPackage(file, message);
     PIXELVR_LOG_INFO("Plugin install: %s", log::shown(message).c_str());
-    // The result on the Plugins page (no floating text): the new plugin is listed there, still off.
+    // The result under Plugins & Logs (no floating text): the new plugin is listed there, still off.
     browser_.setOpen(false);
     settings_.openPluginsPage();
-    settings_.showStatus(message);
+    settings_.showPluginNotice(message);
     (void)ok;
 }
 
@@ -7652,10 +7652,10 @@ void App::updatePlugins() {
         std::string file, error;
         if (pluginRepo_.takeReady(file, error)) {
             if (error.empty()) {
-                installPlugin(file);  // verified download: installs, shows the result on the Plugins page
+                installPlugin(file);  // verified download: installs, shows the result under Plugins & Logs
             } else {
                 settings_.openPluginsPage();
-                settings_.showStatus(error);
+                settings_.showPluginNotice(error);
             }
         }
     }
@@ -8573,7 +8573,7 @@ void App::askPluginDelete(int idx) {
                        std::string message;
                        plugins_.uninstall(static_cast<int>(k), message);
                        settings_.openPluginsPage();
-                       settings_.showStatus(message);
+                       settings_.showPluginNotice(message);
                        break;
                    }
                });
@@ -9815,7 +9815,7 @@ void App::cancelPick(bool backToSettings) {
         settings_.setSection(SettingsMenu::kFilesWebSection);  // where the Download Folder row is
         // (Only here, on the page it is about: a Settings status line stays until replaced, and set
         // while Settings is closed it would hide the row reasons of every page opened later.)
-        settings_.showStatus("The download folder was not changed.");
+        settings_.showStatus("The download folder was not changed.", std::chrono::seconds(6));
     } else if (wasDownloadDir) {
         showNotice("The download folder was not changed", false, false, 3.0);
     }
@@ -10286,6 +10286,7 @@ void App::updateBrowserFooter(std::chrono::steady_clock::time_point now) {
                std::to_string(pct) + " %" + rate + (st.waiting > 0 ? "  +" + std::to_string(st.waiting) : std::string());
     }
     settings_.pollVaultMeasure();
+    settings_.tickVaultMoveNotice();
     settings_.setVaultMoveStatus(st.busy && st.relocating && FileOps::instance().relocationCancelling()
         ? std::string("Stopping the vault move...")
         : st.busy && st.relocating
@@ -11428,7 +11429,7 @@ int App::run() {
             }
 #endif
 
-            // Custom combo recording listener (active while recording new 6-button combo in Vault & Privacy)
+            // Custom combo recording listener (active while recording new 6-button combo in Settings > Vault)
             // The four face actions record the symbols (comboEdge is never cleared;
             // every other button was cleared at the combo gate above).
             if (recordingCombo) {
@@ -11442,6 +11443,8 @@ int App::run() {
                         xr_.triggerHaptic(1, 0.020f, 0.0f, 0.4f);
                     }
                     settings_.refresh();
+                    if (finished) settings_.showStatus("The new combination is " + VaultManager::instance().comboString() + ".",
+                                                           std::chrono::seconds(15));  // (it stands nowhere else on the page)
                 }
             }
 
@@ -11860,7 +11863,7 @@ int App::run() {
                     for (int k = 0; k < 4; ++k) activityAnchorOrient_[h][k] = c.orientation[k];
                 } else if (moveDist > 0.06f || rotDiff < 0.985f) {
                     // Normal threshold: filters micro-tremors from resting hands.
-                    // Settings > Controls & Input can keep a moved hand from bringing faded controls
+                    // Settings > Menus can keep a moved hand from bringing faded controls
                     // back while watching (rolling over in bed); shown ones stay up while it moves.
                     const bool engagedNow = (nowT - lastControllerActivity_) < std::chrono::milliseconds(3000);
                     if (settings_.moveShowsUi() || engagedNow || hubShown || actionMenu_.visible ||
@@ -11882,7 +11885,7 @@ int App::run() {
             const bool rawStickY = std::fabs(in.thumbstickY) > 0.25f || std::fabs(in.thumbstickLY) > 0.25f ||
                                    std::fabs(in.thumbstickRY) > 0.25f;
             const bool rawStickMoved = rawStickX || rawStickY;
-            // Settings > Controls & Input (off = any stick use brings the controls back, as always):
+            // Settings > Menus (off = any stick use brings the controls back, as always):
             // left / right is scrub and skip; up / down is distance and zoom; with a bumper held in
             // 360/180 both axes pan and tilt the view, which goes with zoom.
             // In 360/180 the view gestures (zoom, bumper + stick pan / tilt) never brought the
@@ -12023,7 +12026,7 @@ int App::run() {
                 }
             }
             // Show Controls: the floating button labels on / off, remembered like
-            // Settings > Controls & Input > Button Labels. (The keyboard and the
+            // Settings > Controllers > Button Labels. (The keyboard and the
             // combo gate consumed it.) The Buttons pages stay in Settings.
             if (in.showControls) {
                 in.showControls = false;
@@ -12638,8 +12641,9 @@ int App::run() {
                     v.stepIdx = r.stepIdx;
                     v.enabled = r.enabled;
                     v.options = r.options;
+                    v.group = r.group;
                     if (r.picker) {
-                        // Too many / too long options for the card: "Name / value >", a press opens the picker.
+                        // Too many / too long options for the row: "Name / value >", a press opens the picker.
                         v.kind = static_cast<int>(SettingsMenu::Kind::Action);
                         v.steps = 0;
                         v.stepIdx = 0;
@@ -12857,7 +12861,7 @@ int App::run() {
                 const int sbHover = railItem;  // the laser's rail item, or the focused one A pressed
                 if ((sbHover >= 10 && sbHover < 10 + static_cast<int>(settings_.railShortcuts().size())) ||
                     (sbHover >= 20 && sbHover < 20 + static_cast<int>(settings_.railShortcuts().size()))) {
-                    // A web shortcut tab (Settings > UI & Appearance): a streaming
+                    // A web shortcut tab (Settings > Files & Web > Shortcuts): a streaming
                     // service as a kiosk page, or the full browser (with optional Incog badge).
                     const bool forceIncog = (sbHover >= 20);
                     const int scIdx = forceIncog ? (sbHover - 20) : (sbHover - 10);
@@ -12906,11 +12910,11 @@ int App::run() {
                     settings_.open();
                 } else if ((sbHover >= 3 && sbHover <= 8) ||
                            (sbHover >= VulkanRenderer::kSettingsRail7HoverId && sbHover <= VulkanRenderer::kSettingsRail7HoverId + 1)) {
-                    // (Settings has seven entries with the vault unlocked: the 7th has its own id.)
+                    // (The 7th and 8th entry have ids of their own.)
                     const int sub = sbHover >= VulkanRenderer::kSettingsRail7HoverId
                                         ? 6 + sbHover - VulkanRenderer::kSettingsRail7HoverId : sbHover - 3;
                     if (settings_.isOpen()) {
-                        settings_.openRailSection(sub);  // Display, UI, Files & Web, Playback & Tracks, ...
+                        settings_.openRailSection(sub);
                     } else if (downloadsWindow_) {
                         if (sub <= 2) renderer_.setDownloadsFilter(sub);
                     } else if (musicTabShown()) {
@@ -14048,10 +14052,7 @@ int App::run() {
                             }
                         }
 #ifdef PIXELVR_HAVE_MEDIA
-                        else if (act == SettingsMenu::Action::PickVideoStream ||
-                                 act == SettingsMenu::Action::PickAudioStream) {
-                            switchTracks(false);
-                        } else if (act == SettingsMenu::Action::PickLanguage) {
+                        else if (act == SettingsMenu::Action::PickLanguage) {
                             switchTracks(true);
                         }
 #endif

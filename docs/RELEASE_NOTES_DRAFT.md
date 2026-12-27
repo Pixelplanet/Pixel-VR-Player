@@ -4,14 +4,19 @@
 
 ## New
 
-- **A switch for all music features:** Settings › Files & Web › **Music** (on by default). Off: no
+- **Clearer settings.** The pages have new names and every setting is where you would look for it:
+  Screens, Room & Passthrough, Playback, Files & Web, Menus, Controllers, Plugins & Logs. Each page
+  shows all its settings at once, one per line, in groups with a heading. Your settings stay as they
+  were. The two lists for the video and audio track are gone from the settings: use **Tracks** on the
+  control panel.
+- **A switch for all music features:** Settings › Playback › **Background Music** (on by default). Off: no
   music in the background, no side panel, no online lyrics. Music files still open from Files and
   play on a screen.
 - **Passthrough on a button.** Press **Y** while something plays to see your real room, for example
   to grab a drink: everything pauses and the screens turn nearly transparent, 180° and 360° videos
-  too. Press **Y** again and it all goes on where it was. Settings › Display & Cinema ›
-  **Passthrough** sets how much of the screens stays, the dimming, and whether playback pauses.
-  **Always Show Room** there (off by default) keeps the room around flat screens all the time.
+  too. Press **Y** again and it all goes on where it was. Settings › **Room & Passthrough**
+  sets how much of the screens stays, the dimming, and whether playback pauses.
+  **Always Show Real Room** there (off by default) keeps the room around flat screens all the time.
 - **Frame stepping.** While a video is paused, the two seek buttons beside Play step one frame back
   or forward; hold one to keep stepping. On by default; start the player with
   `PIXELVR_FRAME_STEP=0` to hide it.
@@ -43,8 +48,8 @@
     the **Queue**, with the current line highlighted and stick scrolling. Not for vault tracks.
   - **Background music:** **Minimize** on the music dock keeps the queue playing in a compact
     mini-player without using one of the three screen slots. It plays on when you open a video,
-    until you pause or stop it; with **Pause When Headset Is Removed**
-    enabled it stays paused after you put the headset back on.
+    until you pause or stop it; with **Pause Playback** (Settings › Playback)
+    on it stays paused after you put the headset back on.
   - **Music on a screen makes room:** open a video, a picture or a web page on the screen the
     music is on, and the music moves to the side panel and plays on. "Play on which screen?" shows
     the player with its cover and title there and says what will happen.
@@ -58,10 +63,10 @@
 - **2D-to-3D (experimental).** On for videos on a new install, off after an update; the depth model is included (the
   download is about 12 MB larger). Turns eligible flat mono videos and flat pictures into
   stereo 3D: the dock's **3D: Off / On** pill toggles it, its gear opens six live comfort
-  sliders, and the same values are in Settings › Display & Cinema › 2D to 3D.
+  sliders, and the same values are in Settings › Screens › 2D to 3D.
   - **Videos:** on any video screen, one screen at a time; a paused video keeps its own depth
     map.
-  - **Pictures** have their own switch, off by default (**2D to 3D for Pictures**, or the
+  - **Pictures** have their own switch, off by default (**Pictures** on that page, or the
     pill while a picture is shown). A picture shows flat at once and turns 3D a moment later;
     a running slideshow prepares the next one ahead. Animated, 180° / 360° and already stereo
     pictures stay as they are.
@@ -77,7 +82,7 @@
 - **Network discovery.** Files › **Network** finds SMB servers on the local network
   automatically (mDNS, with NetBIOS browsing and avahi as additional sources), including
   servers that vanished from the list after the headset's Wi-Fi slept.
-- **Settings picker dialog.** Settings rows whose choices do not fit their card — more than
+- **Settings picker dialog.** Settings whose choices do not fit their line — more than
   four options, options with their own explanations, or names too long for the current
   Text Size — open a dialog that lists every option with its full explanation.
 

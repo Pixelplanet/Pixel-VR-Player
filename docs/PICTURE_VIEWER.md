@@ -81,7 +81,7 @@ When the selected screen is a picture screen (`renderer_.setPictureDock(...)`), 
 
 **Where the dock is (and why).** The dock is drawn on the UI panel's own plane
 (`src/gfx/vulkan_renderer.cpp`), pitched `-0.22 rad`; `kBarY` is its centre below the panel's centre:
-**`-0.95 m`** (it was `-0.86 m`). At the default Menu Distance (*Settings › UI & Appearance › Menu
+**`-0.95 m`** (it was `-0.86 m`). At the default Menu Distance (*Settings › Menus › Menu
 Distance*, Comfort, 1.9 m — there is no separate dock-height setting, so a saved distance keeps
 working) that is
 
@@ -140,7 +140,7 @@ UI layer's window grows upward over the strip.
 
 Details, numbers and limits: [2D_TO_3D_PROTOTYPE.md, "Pictures"](2D_TO_3D_PROTOTYPE.md#pictures).
 
-- **Pictures are flat unless asked otherwise.** The pill on a still picture sets **2D to 3D for Pictures** (saved, default off). It is separate from the videos' switch: neither changes the other.
+- **Pictures are flat unless asked otherwise.** The pill on a still picture sets **2D to 3D** for pictures (saved, default off). It is separate from the videos' switch: neither changes the other.
 - **On a `.webm` clip** the pill is the videos' switch, and a clip is in 3D exactly like an opened video. Picture → clip → picture changes neither the choice nor the screen that has the 3D worker.
 - **Not eligible**: animated GIF / WebP / AVIF, 360° / 180° pictures, and stereo pictures by name (whole words `SBS`, `TB`, `OU`, `3D`, ..., `.mpo`, `.jps`).
 - The picture shows flat at once; the depth eases in when its map is ready (about 0.12 s later), or is there from the start when the slideshow prepared it. Turning, screen size, curve, portrait and big pictures work as in 2D.
@@ -151,13 +151,13 @@ Details, numbers and limits: [2D_TO_3D_PROTOTYPE.md, "Pictures"](2D_TO_3D_PROTOT
 
 ## 4. Slideshow Settings (`src/ui/settings_menu.*`)
 
-`VulkanRenderer` caps non-compact Settings pages at 12 visible cards (`hub::settingsMaxVisible`). Because `Playback & Tracks` already contains 11 cards, adding two rows there would exceed 12 and clip `Detailed Logs`. `Files & Web` currently has only 4 cards (`Download Folder`, `List View Columns`, `Shortcuts`, `Private Browsing`), so the picture slideshow settings are placed in **`Settings > Files & Web`** (bringing that page to 7 spacious cards):
+The slideshow has a group of its own on **`Settings > Playback`**:
 
 | Section | Setting ID | Row Label | Control Type & Options | Default | Note Text | `settings.conf` Key & Values |
 |---|---|---|---|---|---|---|
-| `Files & Web` | `slideshow_interval` | `Slideshow Interval` | Segmented: `3 s` \| `5 s` \| `10 s` \| `20 s` | `10 s` (index `2`; `5 s` until 2026-12-25) | `"Time each picture stays on screen while a slideshow is playing."` | `slideshow_interval=5` (`3`, `5`, `10`, `20`) |
-| `Files & Web` | `slideshow_gif_loop` | `GIFs & Clips` | Segmented: `Play Once` \| `Loop` | `Play Once` (`false`) | `"In a running slideshow: advance after one full GIF or .webm play, or loop until the slideshow interval has passed. A paused slideshow keeps both playing (a clip silently) but never advances."` | `slideshow_gif_loop=0` (`0` = Play Once, `1` = Loop) |
-| `Files & Web` | `slideshow_progress` | `Slideshow Progress Bar` | Toggle | On | `"A thin bar under a picture of a running slideshow fills up until the next picture. Not for clips and videos: they move on when they end."` | `slideshow_progress=1` (`0` = off) |
+| `Playback` | `slideshow_interval` | `Time per Picture` | Segmented: `3 s` \| `5 s` \| `10 s` \| `20 s` | `10 s` (index `2`; `5 s` until 2026-12-25) | `"Time each picture stays on screen while a slideshow is playing."` | `slideshow_interval=5` (`3`, `5`, `10`, `20`) |
+| `Playback` | `slideshow_gif_loop` | `GIFs & Clips` | Segmented: `Play Once` \| `Loop` | `Play Once` (`false`) | `"Play Once: the slideshow moves on after one full play. Loop: after the time per picture."` (a paused slideshow keeps both playing, a clip silently, but never advances) | `slideshow_gif_loop=0` (`0` = Play Once, `1` = Loop) |
+| `Playback` | `slideshow_progress` | `Progress Bar` | Toggle | On | `"A thin bar under a picture fills up until the next one."` (not for clips and videos: they move on when they end) | `slideshow_progress=1` (`0` = off) |
 
 **Interaction between settings and pause**:
 - **Slideshow paused** (the default when opening a single picture so the user isn't surprised by unexpected movement; pressing Play on the dock or `A` starts the slideshow): stills stay on screen indefinitely, animated GIFs loop continuously at their native frame delays, and a `.webm` clip loops too (silently — see 6.4) while the user steps manually.
@@ -412,7 +412,7 @@ silently, like the GIF it stands in for) or before a clip's first frame is on sc
 with a running slideshow, i.e. after the user pressed Play. The picture dock's volume pill (below
 Loop) sets the screen's volume and mute, as on a video; `Audio follow` applies too. A clip that is skipped or fails makes no sound.
 
-**Headset removed.** With *Settings › Display & Cinema › Pause When Headset Is Removed* on (the
+**Headset removed.** With *Settings › Playback › Pause Playback* on (the
 default), a playing clip pauses with its sound (the screen keeps the frame) and the slideshow's advance
 holds: a still's or a GIF's interval stands still too (it already did in practice, as the runtime stops the
 frame loop, but the first ~3 s used to count). When the headset is worn again the clip plays on, and the
@@ -818,7 +818,7 @@ reaches down only to the dock's screen row.
 
 - The dock's left pill on a picture screen is **Loop** ("Loop: On / Off", accent rim when on), the same
   place and look as a video's Loop. It is the GIFs & Clips setting (Play Once / Loop, also in Settings ›
-  Files & Web): with it on, a GIF or clip in a running slideshow repeats until the interval has passed;
+  Playback): with it on, a GIF or clip in a running slideshow repeats until the interval has passed;
   off, the slideshow moves on after one play. The pill below it is the screen's **volume** (a clip's
   sound), as on a video.
 - **Turn left / right** moved from those pills onto the picture itself: two round buttons in its lower
@@ -837,7 +837,7 @@ reaches down only to the dock's screen row.
 - Only where a timed switch is coming: a still, a one-frame GIF or a looping GIF. Not for a clip or a
   Play Once GIF (they move on at their own end, like videos), not for a single picture, not while paused
   (Play starts the interval at 0 again) or while the headset is off.
-- *Settings › Files & Web › Slideshow Progress Bar* (on by default).
+- *Settings › Playback › Progress Bar* (on by default).
 - Drawn in the eye pass every frame (`VulkanRenderer::setScreenProgress`), not into the screen's own
   layer image: a bar that moves every frame would re-copy that image each frame. It sits in the screen's
   own space without the width stretch, so its round ends stay round on a portrait or a panorama, and it

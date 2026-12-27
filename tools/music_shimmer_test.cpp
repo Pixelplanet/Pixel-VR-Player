@@ -14,6 +14,7 @@
 //   music_shimmer_test --headers <dir>
 //   music_shimmer_test --hub <dir>
 //   music_shimmer_test --lookaround <dir>
+//   music_shimmer_test --settings <dir>
 //   music_shimmer_test --pictures <dir> [<picture.ppm> <map.u16> <map width> <map height>]
 //
 // --pictures checks 2D to 3D on picture screens (the two eyes' images against the CPU reference warp, what is
@@ -31,6 +32,9 @@
 // --hub checks the side panel beside the hub: where it is in every frame while the hub opens and closes, under
 // dialogs and the keyboard, when it is redrawn, what the laser hits on it, on the strip and on the hub, flat and
 // on the tightest Menu Curve; and writes pictures of the hub with the panel out, in and half way (.ppm).
+// --settings checks the Settings pages at every Text Size, the vault locked and open: the laser finds every row,
+// slider step and pill where the layout says and where they are drawn, and the section list; and writes pictures
+// of the pages (.ppm). It works in a HOME of its own in <dir>.
 // --dock writes pictures of the dock's Now Playing strip and the side panel in their states (.ppm) and
 // checks that the panel button is drawn where the layout says, and the drawer after the hub's closing animation.
 // --bar <dir> measures the bar under a slideshow: its thickness and calm on screens of several sizes, the layer
@@ -42,15 +46,19 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -58,13 +66,19 @@
 // (The stand-in below fills in private members of XrContext.)
 #define private public
 #include "xr/xr_context.hpp"
+#include "plugins/plugin_repo.hpp"
 #undef private
 #include "app/music_library_view.hpp"
 #include "app/music_queue.hpp"
+#include "app/vault_manager.hpp"
 #include "gfx/dock_layout.hpp"
+#include "gfx/hub_rail.hpp"
 #include "gfx/hub_strip.hpp"
 #include "gfx/vulkan_renderer.hpp"
 #include "media/cover_art.hpp"
+#include "plugins/plugin_host.hpp"
+#include "ui/settings_layout.hpp"
+#include "ui/settings_menu.hpp"
 
 // (The renderer's friend for tests: the button under the laser, set by hand.)
 namespace pixelvr {
@@ -100,6 +114,7 @@ struct MusicAppTest {
     }
     static bool atPanelPoint(const VulkanRenderer& r, float& x, float& y) { return r.pointerOnPanel(x, y); }
     static bool panelDark(const VulkanRenderer& r) { return r.musicPanelBehind_; }
+    static float sliderLeft(const VulkanRenderer& r) { return r.settingsSliderLeft_; }
 };
 }  // namespace pixelvr
 using namespace pixelvr;
@@ -2793,6 +2808,266 @@ void headerPictures(Rig& rig, const std::string& dir) {
     r.setActionMenu({});
     MusicAppTest::hub(r, false);
 }
+// The Settings pages (ui/settings_menu.hpp, ui/settings_layout.hpp) as drawn, and what the laser hits on them.
+void settingsPages(Rig& rig, const std::string& dir) {
+    namespace fs = std::filesystem;
+    namespace sl = settings_layout;
+    using VR = VulkanRenderer;
+    using Kind = SettingsMenu::Kind;
+    VR& r = rig.r;
+    const std::string home = dir + "/home", conf = home + "/.config/pixelvr/settings.conf";
+    fs::remove_all(home);
+    fs::create_directories(home + "/.config/pixelvr");
+    setenv("HOME", home.c_str(), 1);
+    setenv("XDG_CONFIG_HOME", (home + "/.config").c_str(), 1);
+    const auto plugin = [&](const std::string& id, const std::string& name) {
+        fs::create_directories(PluginHost::pluginsDir() + "/" + id);
+        std::ofstream(PluginHost::pluginsDir() + "/" + id + "/plugin.json")
+            << R"({"id":"test.)" << id << R"(","name":")" << name << R"(","version":"1.0","api":1,"exec":["x"]})";
+    };
+    plugin("one", "Sample Plugin");
+    plugin("two", "Sync with Sample Players and Sample Services");
+    PluginHost host;
+    host.rescan();
+    for (PluginHost::Plugin& p : host.plugins()) p.enabled = true;
+    host.plugins()[1].status = "2 apps connected (their address: 192.168.0.10:23554)";
+    PluginRepo repo;  // (as if it is loading all the time: it never goes to the network)
+    repo.busy_ = true;
+    PluginRepo::Entry update;
+    update.id = "test.two", update.name = "Sync with Sample Players and Sample Services", update.version = "1.1";
+    repo.entries_ = {update};
+
+    r.setPanelCurve(0.0f);
+    r.setPanelStyle(1);
+    r.setMiniPlayer({});
+    r.setMusicPanel({});
+    r.setControlBar(false);
+    MusicAppTest::hub(r, false);
+    MusicAppTest::hover(r, -1);
+    const auto show = [&](const SettingsMenu& m) {  // (as the app does)
+        std::vector<VR::SettingsRowVis> rows;
+        for (const SettingsMenu::Row& w : m.rows()) {
+            VR::SettingsRowVis v;
+            v.label = w.label, v.value = w.value, v.kind = static_cast<int>(w.kind), v.steps = w.steps, v.stepIdx = w.stepIdx;
+            v.enabled = w.enabled, v.options = w.options, v.group = w.group;
+            if (w.picker) {
+                v.kind = static_cast<int>(Kind::Action);
+                v.steps = v.stepIdx = 0;
+                v.options.clear();
+            }
+            if (!w.enabled) v.reason = w.reason;
+            rows.push_back(v);
+        }
+        r.setUiAppearance(m.uiTextScale(), m.uiTextRgb(), m.uiAccentRgb(), m.uiDistance());
+        r.setVaultUnlocked(VaultManager::instance().isUnlocked());
+        r.setSettingsSection(m.section());
+        r.setSettingsCompact(m.compactPage());
+        r.setSettingsFocus(m.railPos(), m.railFocusPos(), m.pickerFocus());
+        r.setColorPicker(m.colorPickerTarget(), m.pickerHue(), m.pickerSat(), m.pickerVal(), m.pickerAdjusted(), m.pickerGrab());
+        r.setSettingsCrumbTargets(m.crumbTargets());
+        r.setSettings(true, m.title(), rows, m.selected(), m.status());
+    };
+    const auto settle = [&](int n) {
+        for (int i = 0; i < n; ++i) {
+            rig.frame(0.0f, 0.0f);
+            std::this_thread::sleep_for(std::chrono::milliseconds(8));
+        }
+    };
+    MenuSurface surface;
+    const auto direction = [&](float x, float y, float& yaw, float& pitch) {
+        const V3 d = surface.at(x, y);
+        yaw = std::atan2(-d.x, -d.z), pitch = std::atan2(d.y, std::hypot(d.x, d.z));
+    };
+    const auto aim = [&](float x, float y) {
+        VR::ControllerVis c;
+        c.active = true;
+        float yaw, pitch;
+        direction(x, y, yaw, pitch);
+        const XrQuaternionf q = yawPitch(yaw, pitch);
+        c.orientation[0] = q.x, c.orientation[1] = q.y, c.orientation[2] = q.z, c.orientation[3] = q.w;
+        r.setLaserOwnsFocus(true);
+        r.setControllers(VR::ControllerVis{}, c);
+    };
+    const auto lift = [&] {  // the buttons have the focus again
+        r.setControllers(VR::ControllerVis{}, VR::ControllerVis{});
+        r.setLaserOwnsFocus(false);
+    };
+    // The colour drawn at a panel point: the menu's own look() of the eye pictures and layers.
+    const auto brightness = [&](float x, float y) {
+        float yaw, pitch, sum = 0.0f;
+        for (const float dy : {-0.002f, 0.0f, 0.002f}) {
+            direction(x, y + dy, yaw, pitch);
+            float c[3];
+            rig.look(yawPitch(yaw, pitch), {}, {0.0f, 0.0f, -1.0f}, c);
+            sum += c[0] + c[1] + c[2];
+        }
+        return sum;
+    };
+    const auto view = [&](const std::string& name) {
+        rig.readBack();
+        writeView(rig, dir + "/settings_" + name + ".ppm", 0.0f, 0.0f, 26.0f, 1800, 1160);
+    };
+    const char* const kSizes[] = {"90", "105", "120", "140", "160"};
+    VaultManager& vm = VaultManager::instance();
+    for (const bool open : {false, true}) {
+        if (open) vm.unlock();
+        for (int size = 0; size < 5; ++size) {
+            { std::ofstream(conf) << "ui_text_scale=" << size << "\nui_accent_rgb=F5475C\nmulti_screen=1\n"; }
+            SettingsMenu m;
+            m.setPluginHost(&host);
+            m.setPluginRepo(&repo);
+            m.setTextMeasure([&](int role, float ts, const std::string& s) { return r.settingsTextWidth(role, ts, s); });
+            m.setPassthroughOffered(true, false);
+#ifdef PIXELVR_ENABLE_DEPTH3D
+            m.setDepth3dModelPresent(true, false);
+#endif
+            m.open();
+            m.leaveRail();
+            const std::string tag = std::string(open ? ", vault open, " : ", locked, ") + kSizes[size] + " %";
+            const int sections = m.railSectionCount();
+            hub_rail::Rail rail{true, size % 2 == 0 ? 5 : 2, sections};  // (also with a full rail)
+            r.setMusicTab(true);
+            r.setRailShortcuts(std::vector<VR::RailShortcut>(static_cast<std::size_t>(rail.shortcuts), {"Sample Page", false}));
+            check(sections == (open ? 8 : 7), "the number of sections" + tag);
+            bool rowsHit = true, stepsHit = true, pillsHit = true, drawn = true, railHit = true;
+            for (int pos = 0; pos <= sections; ++pos) {
+                if (pos < sections) {
+                    m.openRailSection(pos);
+                } else {  // the last one: the 2D to 3D page
+#ifdef PIXELVR_ENABLE_DEPTH3D
+                    m.setSection(SettingsMenu::kDepth3DSection);
+#else
+                    break;
+#endif
+                }
+                const std::string name = pos < sections ? sl::kSectionNames[pos] : "2D to 3D";
+                m.setSelected(1);
+                lift();
+                show(m);
+                settle(pos == 0 ? 40 : 3);
+                for (const CompositionLayer& cl : rig.layers) {
+                    if (cl.swapchain == MusicAppTest::uiChain(r)) surface = MenuSurface{cl, hub_strip::hubOutline(false).cy};
+                }
+                std::string file;
+                for (const char c : name) file += c == ' ' || c == '&' ? '_' : c;
+                view(std::string(kSizes[size]) + (open ? "_open_" : "_") + file);
+                std::vector<std::string> groups;
+                for (const SettingsMenu::Row& row : m.rows()) groups.push_back(row.group);
+                const sl::Page page = sl::layout(groups);
+                if (page.empty()) {
+                    check(false, name + " has its rows in groups" + tag);
+                    continue;
+                }
+                const float left = sl::kWellCx - sl::kWellHalfW, right = sl::kWellCx + sl::kWellHalfW;
+                for (std::size_t i = 0; i < m.rows().size(); ++i) {
+                    const SettingsMenu::Row& row = m.rows()[i];
+                    for (const float x : {sl::rowLeft(), sl::kCx, sl::rowRight()}) {
+                        for (const float dy : {-0.8f, 0.0f, 0.8f}) {
+                            aim(x, page.rowY[i] + dy * page.rowHalfH);
+                            rowsHit = rowsHit && r.settingsHovered() == static_cast<int>(i);
+                        }
+                    }
+                    if (row.picker || !row.enabled) continue;
+                    if (row.kind == Kind::Choice) {
+                        const float t0 = left + MusicAppTest::sliderLeft(r), w = right - settings_picker::kSliderRightPad - t0;
+                        const auto at = [&](int s) { return t0 + w * (static_cast<float>(s) + 0.5f) / static_cast<float>(row.steps); };
+                        for (int s = 0; s < row.steps; ++s) {
+                            aim(at(s), page.rowY[i]);
+                            stepsHit = stepsHit && r.settingsSegmentHovered() == s;
+                        }
+                        // (Blocks up to the value are lit; the thumb covers the last of them.)
+                        if (i != 1 && row.stepIdx > 0 && row.stepIdx + 1 < row.steps) {
+                            const bool ok = brightness(at(row.stepIdx - 1), page.rowY[i]) > 1.3f * brightness(at(row.stepIdx + 1), page.rowY[i]);
+                            if (!ok) std::printf("      %s: the blocks are not where the laser finds them\n", row.label.c_str());
+                            drawn = drawn && ok;
+                        }
+                    } else if (row.kind == Kind::Segmented) {
+                        const int n = static_cast<int>(row.options.size());
+                        for (int s = 0; s < n; ++s) {
+                            aim(left + (right - left) * (static_cast<float>(s) + 0.5f) / static_cast<float>(n), page.rowY[i]);
+                            pillsHit = pillsHit && r.settingsSegmentHovered() == s;
+                        }
+                        const auto edge = [&](int s) {  // inside the pill, left of its words
+                            return left + (right - left) * static_cast<float>(s) / static_cast<float>(n) + 0.016f;
+                        };
+                        int other = row.stepIdx == 0 ? 1 : 0;  // the shortest of the others: its words leave that spot free
+                        for (int s = 0; s < n; ++s) {
+                            if (s != row.stepIdx && row.options[static_cast<std::size_t>(s)].size() < row.options[static_cast<std::size_t>(other)].size()) other = s;
+                        }
+                        if (i != 1) drawn = drawn && brightness(edge(row.stepIdx), page.rowY[i]) > 1.1f * brightness(edge(other), page.rowY[i]);
+                    } else if (row.kind == Kind::Toggle && i != 1) {
+                        aim(sl::rowRight() - sl::kSwitchHalfW, page.rowY[i]);
+                        rowsHit = rowsHit && r.settingsHovered() == static_cast<int>(i);
+                    }
+                }
+                for (const sl::Group& g : page.groups) {
+                    aim(sl::kCx, g.headingY);
+                    rowsHit = rowsHit && r.settingsHovered() < 0;
+                }
+                for (int s = 0; s < sections; ++s) {
+                    for (const float dy : {-0.9f, 0.0f, 0.9f}) {
+                        aim(-0.70f, rail.settingsSubY(s) + dy * rail.settingsSubHalfH());
+                        railHit = railHit && r.browserSidebarHovered() == (s < 6 ? 3 + s : VR::kSettingsRail7HoverId + s - 6);
+                    }
+                }
+                aim(-0.70f, rail.subY(-0.480f));
+                railHit = railHit && (r.browserSidebarHovered() == 9) == open;
+                lift();
+            }
+            // Pictures only: the section list focused, a page switched off, and the pages below the sections.
+            if (open && (size == 1 || size == 4)) {
+                using A = SettingsMenu::Action;
+                const std::string at = std::string(kSizes[size]) + "_sub_";
+                const auto picture = [&](const char* name) {
+                    show(m);
+                    settle(3);
+                    view(at + name);
+                };
+                std::vector<std::pair<std::string, std::string>> bound;
+                for (int i = 0; i < 14; ++i) bound.emplace_back("Sample Action " + std::to_string(i + 1), i % 5 == 4 ? "Not bound" : "Right Bumper + A");
+                m.setControlsInfo(bound);
+                m.openRailSection(4);
+                m.setSelected(0);
+                m.navUpDown(-1);
+                picture("rail");
+                m.leaveRail();
+                m.setPassthroughOffered(false, false);
+                m.openRailSection(1);
+                m.setSelected(5);
+                picture("off");
+                m.setPassthroughOffered(true, false);
+                const std::pair<int, A> below[] = {{2, A::EnterLangList}, {3, A::EnterDownloadFolder}, {3, A::EnterListColsConfig},
+                                                   {3, A::EnterRailShortcuts}, {4, A::OpenUiAccentColor}, {5, A::EnterButtons},
+                                                   {6, A::OpenStore}, {6, A::OpenPlugin}, {6, A::OpenPluginUpdate}};
+                const char* const names[] = {"languages", "download", "columns", "shortcuts", "color", "buttons", "store", "plugin", "update"};
+                for (std::size_t k = 0; k < std::size(below); ++k) {
+                    m.openRailSection(below[k].first);
+                    if (below[k].second == A::OpenPlugin || below[k].second == A::OpenPluginUpdate) m.setSelected(1);
+                    else m.selectRowWithAction(below[k].second);
+                    m.activate();
+                    if (below[k].second == A::OpenPluginUpdate) m.selectRowWithAction(A::OpenPluginUpdate), m.activate();
+                    picture(names[k]);
+                }
+                for (int i = 0; i < 4; ++i) plugin("more" + std::to_string(i), "Another Sample " + std::to_string(i));
+                host.rescan();
+                m.openRailSection(6);
+                picture("many");
+                m.selectRowWithAction(A::EnterPlugins);
+                m.activate();
+                picture("all");
+                for (int i = 0; i < 4; ++i) fs::remove_all(PluginHost::pluginsDir() + "/more" + std::to_string(i));
+                host.rescan();
+            }
+            check(rowsHit, "the laser finds every row, and nothing on a heading" + tag);
+            check(stepsHit, "the laser finds every step of every slider" + tag);
+            check(pillsHit, "the laser finds every pill" + tag);
+            check(drawn, "blocks and pills are drawn where the laser finds them" + tag);
+            check(railHit, "the laser finds every section on the rail" + tag);
+        }
+    }
+    r.setSettings(false, "", {}, 0, "");
+}
+
 }  // namespace
 
 // ---- A video's left and right eye swapped (3D / VR Format menu) ----
@@ -3176,7 +3451,7 @@ int main(int argc, char** argv) {
     // (browser_host.cpp re-runs /proc/self/exe with "--pvr-browser" to be the browser helper; a test
     // binary is not one: exit at once instead of running the suite again with that as the scratch dir.)
     if (argc > 1 && std::string(argv[1]) == "--pvr-browser") return 0;
-    std::string swapDir, outDir, dockDir, pictureDir, statsDir, libraryDir, barDir, headerDir, lookDir, hubDir;
+    std::string swapDir, outDir, dockDir, pictureDir, statsDir, libraryDir, barDir, headerDir, lookDir, hubDir, settingsDir;
     Still given;
     bool checks = false, inScene = false;
     for (int i = 1; i < argc; ++i) {
@@ -3188,6 +3463,7 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--bar") == 0 && i + 1 < argc) barDir = argv[++i];
         else if (std::strcmp(argv[i], "--headers") == 0 && i + 1 < argc) headerDir = argv[++i];
         else if (std::strcmp(argv[i], "--hub") == 0 && i + 1 < argc) hubDir = argv[++i];
+        else if (std::strcmp(argv[i], "--settings") == 0 && i + 1 < argc) settingsDir = argv[++i];
         else if (std::strcmp(argv[i], "--lookaround") == 0 && i + 1 < argc) lookDir = argv[++i];
         else if (std::strcmp(argv[i], "--pictures") == 0 && i + 1 < argc) {
             pictureDir = argv[++i];
@@ -3259,6 +3535,13 @@ int main(int argc, char** argv) {
     if (!hubDir.empty()) {
         hubPanel(rig, hubDir, inScene);
         if (!inScene) frostedPanel(rig, hubDir);
+        std::printf("%d checks, %d failed\n", g_checks, g_failures);
+        std::fflush(stdout);
+        rig.r.waitIdle();
+        quitNow(g_failures ? 1 : 0);
+    }
+    if (!settingsDir.empty()) {
+        settingsPages(rig, settingsDir);
         std::printf("%d checks, %d failed\n", g_checks, g_failures);
         std::fflush(stdout);
         rig.r.waitIdle();

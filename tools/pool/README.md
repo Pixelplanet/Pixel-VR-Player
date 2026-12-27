@@ -33,7 +33,7 @@ old hand-run script's wave did.
 
 | | --quick | --full (default) |
 |---|---|---|
-| what | the fast programs + `music_test --quick` + `picture_test` + `music_shimmer_test --pictures` | everything (28 programs) |
+| what | the fast programs + `music_test --quick` + `picture_test` + `music_shimmer_test --pictures` | everything (29 programs) |
 | wall time here (6 cores, no build) | ~50 s | ~6 min |
 | use it | after every small change, before committing | before pushing, after changes to rendering, audio, the vault or file handling |
 
@@ -45,7 +45,7 @@ Only in --full (all of it still runs in --full; nothing is deleted):
   software Vulkan, and in --quick it overlaps `music_test --quick` (as the old hand-run script's wave
   did) rather than the rendering programs, which the lane keeps away.
 - the `music_shimmer_test` modes `--check`, `--bar`, `--dock`, `--hub`, `--library`, `--stats`, `--headers`,
-  `--lookaround` (software Vulkan at 2160 px per eye) and `slide_change_test` (use-after-free and images
+  `--lookaround`, `--settings` (software Vulkan at 2160 px per eye) and `slide_change_test` (use-after-free and images
   submitted before they were drawn).
 
 Note: the old hand-run script started `music_shimmer_test --bar` / `--dock` *without* a directory, which

@@ -232,7 +232,7 @@ rm -rf ~/.config/pixelvr ~/.cache/pixelvr ~/.pixelvr_vault
 The controls are SteamOS controller bindings: open **SteamVR Settings › Controllers ›
 Show Binding On Controllers in VR** to see what every button does in the player, and
 **Manage Controller Bindings** to change them (chords, long-press and double-press work
-too). **Settings › Controls & Input › Controller Buttons** in the player lists the buttons
+too). **Settings › Controllers › Controller Buttons** in the player lists the buttons
 as they are currently bound. Settings rows whose choices do not fit their card — more than
 four options, options with their own explanations, or names too long for the current
 Text Size — open a picker dialog that lists every option with its full explanation.
@@ -246,13 +246,13 @@ Default buttons on the Steam Frame controllers:
 | **B** | Back | One step back: close a dialog, go up a folder, close the menu, hide the controls |
 | **Menu** | Main Menu | Open or close the file browser and menus |
 | **View** | Show / Hide UI | Show or hide the player controls |
-| **Y** | Options | In menus: file actions for the highlighted entry, including Download. While watching or listening: shows your real room through the headset's cameras and pauses; press again to go on (Settings › Display & Cinema › Passthrough) |
+| **Y** | Options | In menus: file actions for the highlighted entry, including Download. While watching or listening: shows your real room through the headset's cameras and pauses; press again to go on (Settings › Room & Passthrough) |
 | **X** | Recenter | Bring the screens and menus back in front of you |
 | **Bumpers** | Previous / Next | Switch tabs in the menu; tap for previous / next track in music (hold + stick resizes the screen) |
 | **D-pad** | Up / Vol +, Down / Vol −, Left / −10 s, Right / +10 s | Move the highlight in menus; volume and seeking while watching |
 | **Right stick** | Scrub / Distance | Left/right scrubs through the video, up/down moves the screen nearer or farther. In 360° / 180°: up/down tilts the view, left/right zooms. In 3D 360° / 180°, holding a grip while pushing a stick up/down changes the Focus (up pushes the picture farther, for close-ups that are hard to look at; it starts at 0 with every video). Zoom and Focus show their value while they change |
 | **Left stick** | Skip / Distance | Left/right skips 30 s, up/down moves the screen. In 360° / 180°: left/right scrubs |
-| **Stick click** | Show Controls | Shows or hides the labels next to the controller buttons (also in Settings › Controls & Input › Button Labels) |
+| **Stick click** | Show Controls | Shows or hides the labels next to the controller buttons (also in Settings › Controllers › Button Labels) |
 | **Grip** | Laser Hand | Moves the laser to that hand |
 
 More actions have no default button, so you can put them on chords in SteamVR: Mute,
@@ -264,8 +264,8 @@ experimental; releases include the depth model it needs (details in
 [docs/2D_TO_3D_PROTOTYPE.md](docs/2D_TO_3D_PROTOTYPE.md)). Videos and pictures have a
 switch each, and both are off until you turn them on. The dock's **3D: Off / On** pill
 toggles the effect for what is on the screen, a video or a picture; point at its gear to
-open the six live comfort sliders. The same controls are in **Settings > Display &
-Cinema > 2D to 3D**. The gear panel and Settings share saved values, for videos and
+open the six live comfort sliders. The same controls are in **Settings > Screens >
+2D to 3D**. The gear panel and Settings share saved values, for videos and
 pictures alike; lower **Depth** or **Pop-out limit** if your eyes feel strained.
 Only one screen at a time plays a video in 3D; turning it on for another screen moves
 the effect there. Any number of screens can show pictures in 3D.
@@ -321,7 +321,7 @@ the old file with an `(imported N)` suffix. Use **Add to Playlists** in Files to
 or WebDAV playlist. **Playlists** in Files shows linked files alongside player playlists and marks
 missing or offline links as **unavailable**.
 
-Don't want any of this? **Settings > Files & Web > Music** turns the music features off: no music in
+Don't want any of this? **Settings > Playback > Background Music** turns the music features off: no music in
 the background, no side panel and no online lyrics. Music files still open from Files and play on a
 screen, and turning it on again brings everything back.
 
@@ -336,14 +336,14 @@ Select **Minimize** on the music dock to keep a public queue playing without usi
 screen slots. A strip under the dock or Hub shows the cover, the track and its controls; the Hub's **Music**
 button opens the side panel. Music keeps playing next to videos, pictures and slideshows until you pause or
 stop it. A video, picture or web page opened on the screen the music is on takes that screen, and the music
-moves to the side panel by itself. With **Pause When Headset Is Removed** enabled (Settings > Playback & Tracks), music stays paused after you put the
+moves to the side panel by itself. With **Pause Playback** on (Settings > Playback > When You Take the Headset Off), music stays paused after you put the
 headset back on. Vault queues cannot be minimized.
 
 ## Pictures and Play Folder
 
 Pictures (JPEG, PNG, GIF, WebP, AVIF, HEIC / HEIF) open on a screen like a video, from local
 folders, the vault and network shares. The whole folder comes along: step with the dock, the
-bumpers or the thumbsticks, or press **A** for a slideshow (Settings > Files & Web).
+bumpers or the thumbsticks, or press **A** for a slideshow (Settings > Playback).
 
 - **Turning a picture is kept:** a JPEG gets the standard orientation tag written into the
   file (the picture itself is not re-encoded); other formats, read-only files and vault
@@ -389,12 +389,12 @@ Hold **Full Grip Click** and press:
 </details>
 
 - **Instant Auto-Lock:** Re-locks automatically and immediately purges in-memory textures when the headset proximity sensor detects removal, or when clicking **[ 🔒 Lock Vault ]** in the sidebar.
-- **Custom Combinations:** You can record your own custom button sequence anytime in **Settings ▸ Vault & Privacy**.
+- **Custom Combinations:** You can record your own custom button sequence anytime in **Settings ▸ Vault**.
 - **Encrypted:** vault files are encrypted (AES-256) under random names; thumbnails of vault files are encrypted too.
 - **Move / Copy:** while unlocked, **Move**, **Copy** and **Move to Vault** in the browser's File Actions put files into
   any vault folder (encrypted on the way in) and take them out again (decrypted). Matching scripts and subtitles
   travel with a video.
-- **On the SD card:** Settings ▸ Vault & Privacy ▸ Vault Location moves the vault to the SD card and back (the key
+- **On the SD card:** Settings ▸ Vault ▸ Vault Location moves the vault to the SD card and back (the key
   and the combination stay on the headset). Without the card the vault shows "Insert the SD card with your vault";
   pulling the card while it is unlocked locks it.
 - **Safe Persistence:** Media inside the vault is never deleted when updating or uninstalling the app.
@@ -561,7 +561,7 @@ Requirements and tips:
   and that file stays in software until the player restarts (log: `reopening the video in software`).
 - `PIXELVR_LOG=debug` raises log verbosity.
 - The log names no files, folders, addresses or titles, and says nothing about the vault. To include
-  names for debugging, turn on Settings > Playback & Tracks > Detailed Logs, or set
+  names for debugging, turn on Settings > Plugins & Logs > Detailed Logs, or set
   `PIXELVR_LOG_DETAILED=1`. Turn it off again before sharing a log.
 - `PIXELVR_FLAT_MSAA=1` brings back edge smoothing in flat mode, and `PIXELVR_RESOLVE_HALF=0` always
   converts videos at full size. Power Saving (both off) is the default.

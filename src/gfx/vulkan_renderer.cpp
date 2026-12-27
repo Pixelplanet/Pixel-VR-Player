@@ -537,14 +537,8 @@ inline int mainTabHoverId(int s) { return gRail.idAt(s); }
 // The hub's pages: 0 = Files, 1 = Downloads, 2 = Settings, 3 = Music.
 constexpr int kMusicPage = 3;
 inline int pageTabId(int page) { return page == kMusicPage ? hub_rail::kMusicId : page; }
-// Display, UI, Files & Web, Playback & Tracks, Controls, Plugins, Vault (when unlocked).
-constexpr float kSettingsSubY[7] = {-0.01f, -0.076f, -0.142f, -0.208f, -0.274f, -0.340f, -0.406f};
-// Rail hover id of a sub-navigation entry (the 7th entry in Files/Settings has its own: 9 is Lock Vault).
-inline int subHoverId(int page, int sub) {
-    if (page == 2) return sub >= 6 ? VulkanRenderer::kSettingsRail7HoverId : 3 + sub;
-    if (page == kMusicPage) return 3 + sub;
-    return sub < 6 ? 3 + sub : VulkanRenderer::kSettingsRail7HoverId + sub - 6;
-}
+// Rail hover id of a sub-navigation entry (the 7th and 8th have their own: 9 is Lock Vault).
+inline int subHoverId(int sub) { return sub < 6 ? 3 + sub : VulkanRenderer::kSettingsRail7HoverId + sub - 6; }
 constexpr float kDownloadsSubY[3] = {-0.05f, -0.14f, -0.23f};
 // Home, Videos, Music, Network, Download folder, Bookmarks, Vault (when unlocked).
 // Starts below the "PLACES" header (railDividerY() - 0.015f) with clearance for Vault + Lock Vault.
@@ -557,13 +551,13 @@ inline UiRect subTab(int page, int sub) {
     if (page == kMusicPage) {
         return {kRailCx, subY(hub_rail::musicSubResting(sub)), kRailItemHalfW, gRail.musicSubHalfH()};
     }
-    if (page == 2) return {kRailCx, subY(kSettingsSubY[sub]), kRailItemHalfW, subHalfH(0.030f)};
+    if (page == 2) return {kRailCx, gRail.settingsSubY(sub), kRailItemHalfW, gRail.settingsSubHalfH()};
     if (page == 1) return {kRailCx, subY(kDownloadsSubY[sub]), kRailItemHalfW, subHalfH(0.032f)};
     return {kRailCx, subY(kFilesSubY[sub]), kRailItemHalfW, subHalfH(0.025f)};
 }
 inline UiRect lockVaultButton(int page) {
-    const float y = (page == 0) ? -0.476f : ((page == 2) ? -0.478f : -0.47f);
-    return {kRailCx, subY(y), kRailItemHalfW, subHalfH(0.030f)};
+    if (page == 2) return {kRailCx, subY(-0.480f), kRailItemHalfW, gRail.settingsSubHalfH()};
+    return {kRailCx, subY((page == 0) ? -0.476f : -0.47f), kRailItemHalfW, subHalfH(0.030f)};
 }
 
 constexpr float kHeaderY = 0.455f;
@@ -699,9 +693,10 @@ constexpr float kDownloadsFooterY = -0.44f;
 
 // List pages (the shortcut list): line slots from the top.
 constexpr float kListTop = 0.360f, kListPitch = 0.066f;
-// Settings cards (2-column grid; denser when there are more rows).
+// Where a settings row is and where its control is: a card of the 2-column grid (denser when there are
+// more rows), a line of a list page, or a full-width row of a page in groups.
 struct SettingsCard {
-    float cx, cy, halfW, halfH, labelY, ctrlY, ctrlHalfW, ctrlHalfH;  // (text: tok::kTextSecondary on every tier)
+    float cx, cy, halfW, halfH, labelY, ctrlCx, ctrlY, ctrlHalfW, ctrlHalfH;  // (text: tok::kTextSecondary on every tier)
 };
 inline SettingsCard settingsCard(int i, int total, bool compact = false) {
     SettingsCard L{};
@@ -744,9 +739,19 @@ inline SettingsCard settingsCard(int i, int total, bool compact = false) {
         L.ctrlY = L.cy;
         L.ctrlHalfH = 0.022f;
     }
+    L.ctrlCx = L.cx;
     return L;
 }
-inline int settingsMaxVisible(int total, bool compact = false) {
+// ... on the page as it is shown (drawing, laser and focus all ask here).
+inline SettingsCard settingsCard(const settings_layout::Page& page, int i, int total, bool compact) {
+    if (page.empty()) return settingsCard(i, total, compact);
+    namespace sl = settings_layout;
+    const float y = page.rowY[static_cast<std::size_t>(i)];
+    return {sl::kCx, y, sl::kHalfW - sl::kFramePad, page.rowHalfH, y,
+            sl::kWellCx, y, sl::kWellHalfW, std::min(sl::kWellHalfH, page.rowHalfH - 0.006f)};
+}
+inline int settingsMaxVisible(const settings_layout::Page& page, int total, bool compact) {
+    if (!page.empty()) return static_cast<int>(page.rowY.size());
     return compact ? 18 : (total > 10 ? 12 : (total > 8 ? 10 : 8));
 }
 // Segment `s` of `n` inside a settings control well (segmented choices).
@@ -768,26 +773,23 @@ constexpr float kShortcutNameX = 0.160f;  // from the line's left edge
 constexpr float kPluginNameX = 0.112f;
 constexpr float kPluginStatusX = 0.520f;  // plugin lines: the status, after a 0.40 wide name
 constexpr float kShortcutUrlX = 0.480f;
-// Stepped slider (a choice card): step `s` of `n`. The track takes the right part of the control well,
-// the value text the left part (at least 0.24, more when its longest step name needs it at a large Text
+// Stepped slider: step `s` of `n`. The track takes the right part of the control well, the value text the
+// left part (`leftX`: at least settings_layout::kSliderLeftX, more when a step name needs it at a large Text
 // Size, never leaving the track less than kSliderMinTrack); each step's hit area is its share of the
 // track at the well's full height.
-constexpr float kSliderLeftX = 0.240f;      // from the well's left edge (the least room for the value)
-constexpr float kSliderRightPad = 0.022f;   // track end to the well's right edge
-constexpr float kSliderMinTrack = 0.180f;   // the track never gets shorter than this
-constexpr float kSliderValueInset = 0.020f; // value text from the well's left edge
-constexpr float kSliderValueGap = 0.014f;   // value text end to the track
 constexpr float kSliderGap = 0.006f;
-inline float settingsSliderMaxLeft(const SettingsCard& L) { return 2.0f * L.ctrlHalfW - kSliderRightPad - kSliderMinTrack; }
-inline UiRect settingsSliderStep(const SettingsCard& L, int s, int n, float leftX = kSliderLeftX) {
-    const float left = L.cx - L.ctrlHalfW + std::clamp(leftX, kSliderLeftX, std::max(kSliderLeftX, settingsSliderMaxLeft(L)));
-    const float right = L.cx + L.ctrlHalfW - kSliderRightPad;
+inline float settingsSliderMaxLeft() {
+    return 2.0f * settings_layout::kWellHalfW - settings_picker::kSliderRightPad - settings_picker::kSliderMinTrack;
+}
+inline UiRect settingsSliderStep(const SettingsCard& L, int s, int n, float leftX) {
+    const float left = L.ctrlCx - L.ctrlHalfW + leftX;
+    const float right = L.ctrlCx + L.ctrlHalfW - settings_picker::kSliderRightPad;
     const float w = (right - left - kSliderGap * static_cast<float>(n - 1)) / static_cast<float>(n);
     return {left + w * 0.5f + static_cast<float>(s) * (w + kSliderGap), L.ctrlY, w * 0.5f, L.ctrlHalfH};
 }
 inline UiRect settingsSegment(const SettingsCard& L, int s, int n) {
-    const float left = L.cx - L.ctrlHalfW + 0.006f;
-    const float right = L.cx + L.ctrlHalfW - 0.006f;
+    const float left = L.ctrlCx - L.ctrlHalfW + settings_picker::kSegInset;
+    const float right = L.ctrlCx + L.ctrlHalfW - settings_picker::kSegInset;
     const float w = (right - left) / static_cast<float>(n);
     return {left + w * (static_cast<float>(s) + 0.5f), L.ctrlY, w * 0.5f - 0.003f, L.ctrlHalfH - 0.005f};
 }
@@ -4111,10 +4113,10 @@ bool railItemRect(int page, int id, UiRect& r) {
         if (pos < 0) return false;
         r = hub::mainTab(pos);
     } else if (id == VulkanRenderer::kSettingsRail7HoverId) {
-        if (page != 0 && page != 2) return false;  // 7th entry (Vault) in Files/Settings has its own id: 9 is Lock Vault
+        if (page != 0 && page != 2) return false;  // (the 7th and 8th entry of Files / Settings)
         r = hub::subTab(page, 6);
     } else if (id == VulkanRenderer::kSettingsRail7HoverId + 1) {
-        if (page != 0) return false;
+        if (page != 0 && page != 2) return false;
         r = hub::subTab(page, 7);
     } else if (id >= hub::kShortcutIncogHoverBase && id - hub::kShortcutIncogHoverBase < hub::gRail.shortcuts) {
         r = hub::mainTabIncogBtn(hub::fixedTabCount() + id - hub::kShortcutIncogHoverBase);
@@ -4133,13 +4135,17 @@ bool railItemRect(int page, int id, UiRect& r) {
 }
 }  // namespace
 
+void VulkanRenderer::setVaultUnlocked(bool u) {
+    vaultUnlocked_ = u;
+    hub::gRail.settingsSections = settings_layout::kSectionCount - (u ? 0 : 1);  // (Vault is the last one)
+}
+
 int VulkanRenderer::railSubCount() const {
     // (The same counts the rail draws and the laser tests.) Files: Home, Videos, Music, Network,
-    // Downloads, Bookmarks, and Vault. Settings: Display, UI, Files & Web, Playback & Tracks, Controls,
-    // Plugins, and Vault.
+    // Downloads, Bookmarks, and Vault. Settings: settings_layout::kSectionNames.
     if (musicLibVisible_) return musiclib::kSectionCount;
     if (downloadsVisible_) return 3;
-    if (settingsVisible_) return vaultUnlocked_ ? 7 : 6;
+    if (settingsVisible_) return hub::gRail.settingsSections;
     return (vaultUnlocked_ ? 8 : 7) - (hub::gRail.music ? 1 : 0);  // (Playlists are on the Music tab, if there is one)
 }
 
@@ -4309,7 +4315,7 @@ bool VulkanRenderer::focusedElementCentre(float& x, float& y) const {
         const int layoutN = settingsLayoutRows();
         const int sel = settingsSelected_;
         if (sel < 0 || sel >= static_cast<int>(settingsRows_.size()) ||
-            sel >= hub::settingsMaxVisible(layoutN, settingsCompact_)) {
+            sel >= hub::settingsMaxVisible(settingsGroups_, layoutN, settingsCompact_)) {
             return false;
         }
         float cx = 0.0f, cy = 0.0f, hw = 0.0f, hh = 0.0f;
@@ -4318,7 +4324,7 @@ bool VulkanRenderer::focusedElementCentre(float& x, float& y) const {
             y = cy;
             return true;
         }
-        const hub::SettingsCard c = hub::settingsCard(sel, layoutN, settingsCompact_);
+        const hub::SettingsCard c = hub::settingsCard(settingsGroups_, sel, layoutN, settingsCompact_);
         x = c.cx;
         y = settingsCompact_ ? listLineY(sel, layoutN) : c.cy;
         return true;
@@ -4380,6 +4386,9 @@ void VulkanRenderer::setSettings(bool visible, const std::string& title,
     if (!visible) return;  // keep the last rows for the closing animation
     settingsTitle_ = title;
     settingsRows_ = rows;
+    std::vector<std::string> groups;
+    for (const SettingsRowVis& r : rows) groups.push_back(r.group);
+    settingsGroups_ = settings_layout::layout(groups);
     settingsSelected_ = selected;
     settingsStatus_ = status;
 }
@@ -4752,9 +4761,12 @@ void VulkanRenderer::updatePointer() {
                 }
                 if (browserSidebarHovered_ < 0) {
                     const int numSub = railSubCount();
+                    // (Settings' sections stand close together: never into the next one.)
+                    const float pad = page != 2 ? hub::kHitPad
+                                                : std::min(hub::kHitPad, 0.5f * hub::gRail.settingsSubPitch() - hub::gRail.settingsSubHalfH());
                     for (int sub = 0; sub < numSub; ++sub) {
-                        if (hub::subTab(page, sub).contains(hx, hyy, hub::kHitPad)) {
-                            browserSidebarHovered_ = hub::subHoverId(page, sub);
+                        if (hub::subTab(page, sub).contains(hx, hyy, pad)) {
+                            browserSidebarHovered_ = hub::subHoverId(sub);
                             break;
                         }
                     }
@@ -4899,10 +4911,10 @@ void VulkanRenderer::updatePointer() {
                 }
                 const int total = static_cast<int>(settingsRows_.size());
                 const int layoutN = settingsLayoutRows();
-                const int maxVis = hub::settingsMaxVisible(layoutN, settingsCompact_);
+                const int maxVis = hub::settingsMaxVisible(settingsGroups_, layoutN, settingsCompact_);
                 listPointerY_ = hyy;  // a dragged list line follows it
                 for (int i = 0; i < total && i < maxVis; ++i) {
-                    const hub::SettingsCard L = hub::settingsCard(i, layoutN, settingsCompact_);
+                    const hub::SettingsCard L = hub::settingsCard(settingsGroups_, i, layoutN, settingsCompact_);
                     const int rk = settingsRows_[static_cast<std::size_t>(i)].kind;
                     if (settingsCompact_ && rk == kSettingsKindParagraph) continue;
                     if (rk == kSettingsKindReadOnly) continue;  // a table line: nothing to point at
@@ -4927,22 +4939,10 @@ void VulkanRenderer::updatePointer() {
                                 }
                             }
                         }
-                        // Stepped sliders and colour dots: the step / dot under the laser (same
-                        // geometry as the drawing code), so one click picks it.
-                        if (row.enabled && !settingsCompact_ && row.kind == 4 /* Color */ && row.steps > 1) {
-                            const int n = std::min(row.steps, 5);
-                            const float dotR = L.ctrlHalfH * 0.42f, pitch = dotR * 3.0f;
-                            for (int p = 0; p < n; ++p) {
-                                const float dotX = (L.cx + L.ctrlHalfW) - 0.020f - dotR - static_cast<float>(n - 1 - p) * pitch;
-                                if (UiRect{dotX, L.ctrlY, pitch * 0.5f, L.ctrlHalfH}.contains(hx, hyy)) settingsSegmentHovered_ = p;
-                            }
-                        } else if (row.enabled && !settingsCompact_ && row.kind == 0 /* Choice */ && row.steps > 1 && row.steps <= 10) {
-                            // (The track starts where the drawing put it: the value text's room.)
-                            const float leftX = i < static_cast<int>(settingsSliderLeft_.size())
-                                                    ? settingsSliderLeft_[static_cast<std::size_t>(i)]
-                                                    : hub::kSliderLeftX;
+                        // Stepped sliders: the step under the laser (the track as drawn), so one click picks it.
+                        if (row.enabled && row.kind == 0 /* Choice */ && row.steps > 1 && row.steps <= 10) {
                             for (int s = 0; s < row.steps; ++s) {
-                                UiRect st = hub::settingsSliderStep(L, s, row.steps, leftX);
+                                UiRect st = hub::settingsSliderStep(L, s, row.steps, settingsSliderLeft_);
                                 st.hw += hub::kSliderGap * 0.5f;  // (the gaps belong to their neighbours)
                                 if (st.contains(hx, hyy)) settingsSegmentHovered_ = s;
                             }
@@ -9495,7 +9495,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
     if (hubOpen || actionMenu_.visible || keyboardModal_.visible) vpPanel = vpPanelHub;
     else if (controlBarVisible_) vpPanel = vpPanelDock;
 
-    // Dynamic UI Typography Scale & Color Themes (configured in Settings > UI & Appearance)
+    // Dynamic UI Typography Scale & Color Themes (configured in Settings > Menus)
     const float tScale = std::clamp(uiTextScale_, 0.85f, 1.75f);
 
     // Glass palette scaled by the Panel Transparency setting. Large surfaces take
@@ -10170,7 +10170,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                     hintText = mv.lyricsLookupOn
                                    ? "Sends the artist, title, album and length to lrclib.net."
                                    : "Sends the track's details to lrclib.net. "  // (three lines at the largest text)
-                                     "Automatic lookup: Settings > Playback & Tracks.";
+                                     "Automatic lookup: Settings > Playback.";
                     break;
                 case 2:
                     title = "Searching online...";
@@ -13606,7 +13606,6 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                       UiShape::RoundedBox, kGlassDivider, 1.0f);
 
         // Sub-navigation items in rail (contextual to Files / Downloads / Settings)
-        const float* setSubY = hub::kSettingsSubY;
         const float* fileSubY = hub::kFilesSubY;
         const bool isSet = (activeMainTab == 2);
         const int subCount = railSubCount();
@@ -13623,7 +13622,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
             const UiRect sr = hub::subTab(activeMainTab, sub);
             const float sy = sr.cy;
             const float sH = sr.hh;
-            const bool hov = (browserSidebarHovered_ == hub::subHoverId(activeMainTab, sub));
+            const bool hov = (browserSidebarHovered_ == hub::subHoverId(sub));
             const bool subAct = (sub == activeSubTab);
             // Settings: the section marked with the buttons (Up from a page's first row), in the accent.
             // The shared states: the section in use = selected, the laser = hover, the section the
@@ -13653,12 +13652,12 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
         }
 
         if (vaultUnlocked_) {
-            // Locking is safe: a plain glass pill with the vault's gold lock and words (not a red one).
+            // Gray like the tabs above (nothing is selected or wrong here), a lock in front of its words.
             const UiRect lr = hub::lockVaultButton(activeMainTab);
             tok::State st;
             st.hover = (browserSidebarHovered_ == 9);
-            drawControl(vpPanel, {-0.695f, lr.cy, 0.172f, lr.hh}, st, tok::kRadiusM);
-            drawUiElement(vpPanel, -0.825f, lr.cy, tok::kIconM, tok::kIconM, UiShape::Lock, tok::kVault.text.data());
+            drawControl(vpPanel, {-0.695f, lr.cy, 0.172f, lr.hh}, st, tok::kRadiusM, kGlassVeil);
+            drawUiElement(vpPanel, -0.825f, lr.cy, tok::kIconM, tok::kIconM, UiShape::Lock, themeTextCol);
         }
 
         // Button focus outside the page's own selection (setHubNavFocus): a glow and a full accent
@@ -13702,7 +13701,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
             drawFit(-0.795f + pixelW, 0.455f, 0.10f, brandSc, accentTextCol, "VR");
             if (vaultUnlocked_) {
                 const UiRect lockR = hub::lockVaultButton(activeMainTab);
-                drawFitCentered(lockR.cx + 0.012f, lockR.cy, 0.26f, scSub, tok::kVault.text.data(), "Lock Vault");
+                withHeadingFont([&] { drawFit(-0.800f, lockR.cy, 0.26f, scSub, themeTextCol, "Lock Vault"); });
             }
             // Compressed pitch (more than 5 tabs): slightly smaller labels.
             const float tabSc = (mainTabCount > 5) ? scSub : scStd;
@@ -15035,51 +15034,59 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
         else if (settingsVisible_) {
             const int total = static_cast<int>(settingsRows_.size());
             const int layoutN = settingsLayoutRows();  // card size: the same on every page
-            const int maxVis = hub::settingsMaxVisible(layoutN, settingsCompact_);
+            const int maxVis = hub::settingsMaxVisible(settingsGroups_, layoutN, settingsCompact_);
+            const bool grouped = !settingsGroups_.empty();  // full-width rows under headings (ui/settings_layout.hpp)
             const bool pager = settingsPages_ > 1;
-            constexpr float kSetCardHalfW = 0.315f;
-            constexpr float kSetCtrlHalfW = 0.275f;
+            constexpr float kSetCtrlHalfW = settings_picker::kWellHalfW;
             enum : int { kChoice = 0, kToggle = 1, kAction = 2, kBinding = 3, kColor = 4, kOption = 5,
                          kSegmented = kSettingsKindSegmented };
 
-            // Card geometry comes from the shared hub layout (also used by the
-            // pointer hit-test).
-            struct SetCard {
-                float cx, cy, halfH, labelY, ctrlY, ctrlHalfH, textSc;
-            };
-            auto setCard = [&](int i) -> SetCard {
-                const hub::SettingsCard c = hub::settingsCard(i, layoutN, settingsCompact_);
-                // (Every card tier keeps the Secondary size; the dense tiers have less padding instead.)
-                return {c.cx, c.cy, c.halfH, c.labelY, c.ctrlY, c.ctrlHalfH, scSub};
-            };
-            auto isListening = [](const std::string& v) {
-                return v.rfind("Press a button", 0) == 0 || v.rfind("Recording", 0) == 0;
-            };
-            // A stepped slider's track start: the value text gets the room its longest step name needs
-            // (at the row's text size, or one step down at Caption when that is too wide), and the
-            // track shrinks for it, down to hub::kSliderMinTrack. Remembered for the laser hit test.
-            if (settingsSliderLeft_.size() != static_cast<std::size_t>(total)) {
-                settingsSliderLeft_.assign(static_cast<std::size_t>(total), hub::kSliderLeftX);
-            }
-            auto sliderLeft = [&](int i, const SettingsRowVis& row, float valSc) {
-                const hub::SettingsCard hc = hub::settingsCard(i, layoutN, settingsCompact_);
-                float w = measureString(valSc, row.value);
-                for (const std::string& o : row.options) w = std::max(w, measureString(valSc, o));
-                const float maxLeft = std::max(hub::kSliderLeftX, hub::settingsSliderMaxLeft(hc));
-                const float pad = hub::kSliderValueInset + hub::kSliderValueGap;
-                if (pad + w > maxLeft && valSc > scCaption) w *= scCaption / valSc;  // Caption: the floor
-                const float left = std::clamp(pad + w, hub::kSliderLeftX, maxLeft);
-                if (i >= 0 && i < static_cast<int>(settingsSliderLeft_.size())) {
-                    settingsSliderLeft_[static_cast<std::size_t>(i)] = left;
+            // Row and card geometry comes from the shared hub layout (also used by the
+            // pointer hit-test). Their text keeps the Secondary size on every tier.
+            auto setCard = [&](int i) { return hub::settingsCard(settingsGroups_, i, layoutN, settingsCompact_); };
+            auto isListening = [](const std::string& v) { return v.rfind("Recording", 0) == 0; };
+            // The slider tracks of a page start together, right of the longest step name (at the row's text
+            // size, or one step down at Caption when that is too wide): they shrink for it, down to
+            // settings_picker::kSliderMinTrack. Remembered for the laser hit test.
+            {
+                float w = 0.0f;
+                for (const SettingsRowVis& row : settingsRows_) {
+                    if (row.kind != kChoice) continue;
+                    w = std::max(w, measureString(scSub, row.value));
+                    for (const std::string& o : row.options) w = std::max(w, measureString(scSub, o));
                 }
-                return left;
+                const float maxLeft = hub::settingsSliderMaxLeft();
+                const float pad = settings_picker::kSliderValueInset + settings_picker::kSliderValueGap;
+                if (pad + w > maxLeft) w *= scCaption / scSub;  // Caption: the floor
+                settingsSliderLeft_ = std::clamp(pad + w, settings_layout::kSliderLeftX, maxLeft);
+            }
+            auto hasUpdate = [](const SettingsRowVis& row) { return !row.options.empty() && row.options[0] == "update"; };
+            // The value of a row in a group: right-aligned in front of its switch, swatch or chevron, in the
+            // room its name (and the update's circle) leaves.
+            struct RowValue {
+                float right, w, sc;
             };
-            // A row with no value that is not a toggle/option is a plain navigation
-            // row ("Back to ..."), drawn as a single-line card with a back chevron.
+            auto rowValue = [&](const SettingsRowVis& row) -> RowValue {
+                namespace sl = settings_layout;
+                RowValue v{sl::rowRight() - sl::kChevronRoom, 0.0f, scSub};
+                if (row.kind == kToggle) v.right = sl::rowRight() - 2.0f * sl::kSwitchHalfW - 0.014f;
+                if (row.kind == kColor) v.right -= 2.0f * sl::kSwitchHalfW + 0.012f;
+                if (!row.enabled && !row.reason.empty()) v.right = sl::rowRight();
+                float labelW = 0.0f;
+                withHeadingFont([&] { labelW = measureString(scSub, row.label); });
+                const std::string& text = !row.enabled && !row.reason.empty() ? row.reason : row.value;
+                const float mark = hasUpdate(row) ? 2.0f * sl::kUpdateR + sl::kUpdateGap : 0.0f;
+                const float room = v.right - (sl::rowLeft() + labelW + sl::kTextGap + mark);
+                v.sc = fitStep(scSub, room, text);
+                v.w = std::min(room, measureString(v.sc, text));
+                return v;
+            };
+            // A card with no value that is not a toggle/option is a plain navigation
+            // row ("Back to ..."), drawn as a single line with a back chevron.
             // Destructive rows and buttons (Delete): the same red on every page (drawSemantic, tok::kDanger).
             auto isDanger = [](const SettingsRowVis& row) { return !row.options.empty() && row.options[0] == "danger"; };
             auto isNavRow = [&](const SettingsRowVis& row) {
-                return row.kind == kAction && row.value.empty();
+                return !grouped && row.kind == kAction && row.value.empty();
             };
 
             if (pager) {
@@ -15118,8 +15125,6 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                 themeAccentCol[0], themeAccentCol[1], themeAccentCol[2], 0.70f};
             const float hovGlow[4] = {
                 themeAccentCol[0], themeAccentCol[1], themeAccentCol[2], tok::kGlowAlpha};
-            const auto chipListenBgC = tok::accentTint(themeAccentCol, true);
-            const float* chipListenBg = chipListenBgC.data();
             // The row the buttons select (the focus on the page; the laser on no row, or the buttons own
             // the focus): drawn like a hovered one, so it can be found at 2 m; a disabled one gets the
             // full accent rim.
@@ -15130,13 +15135,29 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                        colorPickerTarget_ < 0;
             };
 
+            if (grouped) {
+                namespace sl = settings_layout;
+                auto marked = [&](int r) { return beamRow(r) || focusRow(r) || r == settingsSelected_; };
+                for (const sl::Group& g : settingsGroups_.groups) {
+                    drawBox(vpPanel, sl::kCx, 0.5f * (g.top + g.bottom), sl::kHalfW, 0.5f * (g.top - g.bottom),
+                            glassCardT.data(), tok::kRadiusM, tok::kBorderRest, kGlassRimFaint);
+                    for (int r = g.first; r + 1 < g.first + g.count; ++r) {  // a thin line between two rows
+                        if (marked(r) || marked(r + 1)) continue;  // (their rim is there)
+                        const float y = 0.5f * (settingsGroups_.rowY[static_cast<std::size_t>(r)] +
+                                                settingsGroups_.rowY[static_cast<std::size_t>(r + 1)]);
+                        drawUiElement(vpPanel, 0.5f * (sl::rowLeft() + sl::rowRight()), y,
+                                      0.5f * (sl::rowRight() - sl::rowLeft()), 0.0010f, UiShape::RoundedBox, kGlassDivider, 1.0f);
+                    }
+                }
+            }
+
             for (int i = 0; i < total && i < maxVis; ++i) {
                 const SettingsRowVis& row = settingsRows_[static_cast<std::size_t>(i)];
-                const SetCard L = setCard(i);
+                const hub::SettingsCard L = setCard(i);
                 const bool en = row.enabled;
                 if (row.kind == kSettingsKindReadOnly && !settingsCompact_) {
                     // A table line (the Buttons pages): a quiet strip, no well, no hover, no selection.
-                    drawBox(vpPanel, L.cx, L.cy, kSetCardHalfW, L.halfH * 0.62f, kGlassVeil, tok::kRadiusS);
+                    drawBox(vpPanel, L.cx, L.cy, L.halfW, L.halfH * 0.62f, kGlassVeil, tok::kRadiusS);
                     const bool bound = !row.value.empty() && row.value != "Not bound" && row.value.find(" off") == std::string::npos;
                     if (bound) {  // the button as a chip on the right (like the floating button labels)
                         const float chipSc = scCaption;
@@ -15223,7 +15244,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                                 drawUiElement(vpPanel, sx + (on ? 0.0155f : -0.0155f), hc.cy, 0.0115f, 0.0115f, UiShape::RoundedBox,
                                               knob, 1.0f);
                             } else if ((ctl == "pill" || ctl == "button") && !lr.value.empty()) {
-                                const float ts = setCard(r).textSc;
+                                const float ts = scSub;
                                 const float tw = std::min(measureString(ts, lr.value), 0.46f);
                                 const float bw = tw * 0.5f + 0.018f, bh = hc.halfH - 0.008f;
                                 const float bx = hc.cx - hc.halfW + hub::kShortcutUrlX + tw * 0.5f;
@@ -15281,29 +15302,31 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                     continue;
                 }
 
-                // The shared states: the card A acts on = focus (a disabled one still shows the rim),
+                // The shared states: the row A acts on = focus (a disabled one still shows the rim),
                 // the option in use = selected, the row left for the rail = a selected rim only.
+                // (A row in a group has no box of its own while it is at rest.)
                 const bool dangerRow = isDanger(row);
-                const UiRect cardR{L.cx, L.cy, kSetCardHalfW, L.halfH};
+                const UiRect cardR{L.cx, L.cy, L.halfW, L.halfH};
                 if (dangerRow) {
                     drawSemantic(vpPanel, cardR, tok::kDanger, hov, hov, accentLikeDanger, tok::kRadiusM);
-                } else {
+                } else if (!grouped || hov || focusSel || sel) {
                     tok::State st;
                     st.focus = hov || focusSel;
-                    st.selected = optActive;
+                    st.selected = optActive || (grouped && st.focus && en);
                     st.disabled = !en;
                     tok::Look lk = tok::look(st, {glassCardT[0], glassCardT[1], glassCardT[2], glassCardT[3]},
                                              {glassCardHoverT[0], glassCardHoverT[1], glassCardHoverT[2], glassCardHoverT[3]},
                                              themeAccentCol);
                     if (focusSel && !en) lk.rim = {selFull[0], selFull[1], selFull[2], selFull[3]};
                     if (sel && !st.focus && !optActive) lk.rim = {selBord[0], selBord[1], selBord[2], selBord[3]};
-                    if (lk.glow) drawGlow(vpPanel, L.cx, L.cy, kSetCardHalfW, L.halfH, tok::kGlowSpread, lk.glowCol.data(),
-                                          std::min(1.0f, relM(tok::kRadiusM, kSetCardHalfW, L.halfH)));
-                    drawBox(vpPanel, L.cx, L.cy, kSetCardHalfW, L.halfH, lk.fill.data(), tok::kRadiusM, lk.border,
-                            lk.rim.data());
+                    const float radius = grouped ? tok::kRadiusS : tok::kRadiusM;
+                    if (grouped && !en) lk.glow = false;  // (it would shine through: only the rim)
+                    if (lk.glow) drawGlow(vpPanel, L.cx, L.cy, L.halfW, L.halfH, tok::kGlowSpread, lk.glowCol.data(),
+                                          std::min(1.0f, relM(radius, L.halfW, L.halfH)));
+                    drawBox(vpPanel, L.cx, L.cy, L.halfW, L.halfH, lk.fill.data(), radius, lk.border, lk.rim.data());
                 }
 
-                const float ctrlRight = L.cx + kSetCtrlHalfW;
+                const float ctrlRight = L.ctrlCx + L.ctrlHalfW;
                 if (row.kind == kOption) {
                     if (optActive) {
                         drawUiElement(vpPanel, ctrlRight - 0.020f, L.cy, 0.016f, 0.016f,
@@ -15313,21 +15336,23 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                 }
                 if (dangerRow) continue;  // just the red card and its text
                 if (isNavRow(row)) {
-                    drawUiElement(vpPanel, L.cx - kSetCtrlHalfW + 0.010f, L.cy, -0.011f, 0.011f,
+                    drawUiElement(vpPanel, L.ctrlCx - L.ctrlHalfW + 0.010f, L.cy, -0.011f, 0.011f,
                                   UiShape::Chevron, en ? themeTextCol : dimCol);
                     continue;
                 }
 
-                // Recessed control well under the label
-                drawBox(vpPanel, L.cx, L.ctrlY, kSetCtrlHalfW, L.ctrlHalfH, glassWellT.data(), tok::kRadiusPill,
-                        tok::kBorderRest, kGlassRimFaint);
+                if (grouped && !en && !row.reason.empty()) continue;  // why it is off, in place of the control (text pass)
+                // Recessed control well: under a card's label, in a group only around pills and sliders.
+                if (!grouped || row.kind == kSegmented || row.kind == kChoice) {
+                    drawBox(vpPanel, L.ctrlCx, L.ctrlY, L.ctrlHalfW, L.ctrlHalfH, glassWellT.data(), tok::kRadiusPill,
+                            tok::kBorderRest, kGlassRimFaint);
+                }
                 if (!en && !row.reason.empty()) continue;  // the well holds why it is off (text pass)
 
                 if (row.kind == kSegmented && !row.options.empty()) {
-                    const hub::SettingsCard hc = hub::settingsCard(i, layoutN, settingsCompact_);
                     const int n = static_cast<int>(row.options.size());
                     for (int sg = 0; sg < n; ++sg) {
-                        const UiRect r = hub::settingsSegment(hc, sg, n);
+                        const UiRect r = hub::settingsSegment(L, sg, n);
                         tok::State st;
                         st.selected = sg == row.stepIdx && en;
                         st.hover = hov && sg == settingsSegmentHovered_;
@@ -15335,9 +15360,9 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                     }
                 } else if (row.kind == kToggle) {
                     const bool on = row.stepIdx != 0;
-                    const float swHalfW = L.ctrlHalfH * 1.45f;
-                    const float swHalfH = L.ctrlHalfH * 0.62f;
-                    const float swCx = ctrlRight - 0.018f - swHalfW;
+                    const float swHalfW = grouped ? settings_layout::kSwitchHalfW : L.ctrlHalfH * 1.45f;
+                    const float swHalfH = grouped ? settings_layout::kSwitchHalfH : L.ctrlHalfH * 0.62f;
+                    const float swCx = ctrlRight - (grouped ? 0.0f : 0.018f) - swHalfW;
                     const float knobR = swHalfH * 0.78f;
                     const float knobX = on ? (swCx + swHalfW - swHalfH) : (swCx - swHalfW + swHalfH);
                     if (on && en) {
@@ -15350,22 +15375,19 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                 } else if (row.kind == kColor) {
                     // A swatch of the colour in use and a chevron: the row opens the colour picker.
                     const bool isAccent = (row.label.find("Accent") != std::string::npos);
-                    const float swHalfW = L.ctrlHalfH * 1.45f;
-                    const float swHalfH = L.ctrlHalfH * 0.62f;
-                    drawUiElement(vpPanel, ctrlRight - 0.052f - swHalfW, L.ctrlY, swHalfW, swHalfH, UiShape::FlatBox,
-                                  isAccent ? themeAccentCol : themeTextCol, 1.0f, relM(tok::kBorderRest, swHalfW, swHalfH),
-                                  kGlassRim);
-                    drawUiElement(vpPanel, ctrlRight - 0.026f, L.ctrlY, 0.010f, 0.010f,
+                    const float swHalfW = settings_layout::kSwitchHalfW, swHalfH = settings_layout::kSwitchHalfH;
+                    drawUiElement(vpPanel, ctrlRight - settings_layout::kChevronRoom - swHalfW, L.ctrlY, swHalfW, swHalfH,
+                                  UiShape::FlatBox, isAccent ? themeAccentCol : themeTextCol, 1.0f,
+                                  relM(tok::kBorderRest, swHalfW, swHalfH), kGlassRim);
+                    drawUiElement(vpPanel, ctrlRight - 0.010f, L.ctrlY, 0.010f, 0.010f,
                                   UiShape::Chevron, en ? accentTextCol : dimCol);
                 } else if (row.kind == kChoice && row.steps > 1 && row.steps <= 10) {
                     // Stepped slider: one segment per option, filled up to the active one (the same
                     // geometry as the laser's hit-test: hub::settingsSliderStep).
-                    const hub::SettingsCard hc = hub::settingsCard(i, layoutN, settingsCompact_);
                     constexpr float segHalfH = 0.006f;  // the same on every card size: visible at 2 m
                     constexpr float knobR = 0.012f;
-                    const float leftX = sliderLeft(i, row, L.textSc);  // (the value text's room)
                     for (int s = 0; s < row.steps; ++s) {
-                        const UiRect st = hub::settingsSliderStep(hc, s, row.steps, leftX);
+                        const UiRect st = hub::settingsSliderStep(L, s, row.steps, settingsSliderLeft_);
                         const bool filled = (s <= row.stepIdx);
                         const bool aimed = en && i == settingsHovered_ && s == settingsSegmentHovered_;  // click picks it
                         drawUiElement(vpPanel, st.cx, L.ctrlY, st.hw, aimed ? segHalfH * 1.6f : segHalfH, UiShape::RoundedBox,
@@ -15373,24 +15395,22 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                     }
                     if (en) {
                         const float kx =
-                            hub::settingsSliderStep(hc, std::clamp(row.stepIdx, 0, row.steps - 1), row.steps, leftX).cx;
+                            hub::settingsSliderStep(L, std::clamp(row.stepIdx, 0, row.steps - 1), row.steps, settingsSliderLeft_).cx;
                         drawGlow(vpPanel, kx, L.ctrlY, knobR, knobR, 0.008f, hovGlow);
                         drawUiElement(vpPanel, kx, L.ctrlY, knobR, knobR, UiShape::RoundedBox, knobOn, 1.0f);
                     }
-                } else if (row.kind == kBinding) {
-                    // (Dense pages: the chip text one step down so it stays inside the chip.)
-                    const float chipSc = L.ctrlHalfH < 0.025f ? scCaption : L.textSc;
-                    const float chipHalfH = L.ctrlHalfH * 0.92f;
-                    const float chipHalfW = std::min(kSetCtrlHalfW - 0.02f,
-                                                     0.5f * measureString(chipSc, row.value) + 0.022f);
-                    const float chipCx = L.cx - kSetCtrlHalfW + 0.010f + chipHalfW;
-                    const bool listening = isListening(row.value);
-                    drawBox(vpPanel, chipCx, L.ctrlY, chipHalfW, chipHalfH,
-                            listening ? chipListenBg : glassControlT.data(), tok::kRadiusS,
-                            listening ? tok::kBorderStrong : tok::kBorderRest, listening ? tabActiveBord : kGlassRim);
-                } else if (row.kind == kAction) {
-                    drawUiElement(vpPanel, ctrlRight - 0.026f, L.ctrlY, 0.010f, 0.010f,
+                } else if (row.kind == kAction || row.kind == kBinding) {
+                    drawUiElement(vpPanel, ctrlRight - (grouped ? 0.010f : 0.026f), L.ctrlY, 0.010f, 0.010f,
                                   UiShape::Chevron, en ? accentTextCol : dimCol);
+                    if (grouped && hasUpdate(row)) {
+                        // A plugin's update is there: the green circle with an arrow up, in front of the value.
+                        const RowValue v = rowValue(row);
+                        const float* green = tok::kSuccess.fill.data();
+                        constexpr float r = settings_layout::kUpdateR;
+                        const float ux = v.right - v.w - settings_layout::kUpdateGap - r;
+                        drawUiElement(vpPanel, ux, L.ctrlY, r, r, UiShape::RoundedBox, green, 1.0f);
+                        drawUiElement(vpPanel, ux, L.ctrlY, r * 0.62f, r * 0.62f, UiShape::UpArrow, tok::labelOn(green).data());
+                    }
                 }
             }
 
@@ -15479,13 +15499,13 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                                     textPipelineLayout_, 0, 1, &textSet_, 0, nullptr);
 
             drawRailText();
-            const char* setSubLabels[7] = {"Display & Cinema", "UI & Appearance", "Files & Web", "Playback & Tracks",
-                                           "Controls & Input", "Plugins", "Vault & Privacy"};
-            const int effSec = settingsRailPos_;
-            const int sCount = vaultUnlocked_ ? 7 : 6;
-            for (int sub = 0; sub < sCount; ++sub) {
-                drawFit(-0.84f, hub::subY(setSubY[sub]), 0.30f, fitStep(scSub, 0.30f, setSubLabels[sub]),
-                        (effSec == sub || settingsRailFocus_ == sub) ? themeTextCol : slateCol, setSubLabels[sub]);
+            // (All of them one step down when the longest name is too wide, or when many shortcuts squeeze the rail.)
+            float secSc = tok::kTextSecondary * tScale > hub::gRail.settingsSubPitch() ? scCaption : scSub;
+            for (const char* name : settings_layout::kSectionNames) secSc = std::min(secSc, fitStep(secSc, 0.31f, name));
+            for (int sub = 0; sub < railSubCount(); ++sub) {
+                const std::string name = settings_layout::kSectionNames[sub];
+                drawFit(-0.84f, hub::gRail.settingsSubY(sub), 0.31f, secSc,
+                        (settingsRailPos_ == sub || settingsRailFocus_ == sub) ? themeTextCol : slateCol, name);
             }
 
             drawCrumbText(setCrumbs, 0.455f, scLarge, 0.40f);
@@ -15511,35 +15531,53 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                 drawFitCentered(0.64f, 0.455f, 0.41f, scDetail, slateCol,
                                 std::string("PixelVR ") + PIXELVR_VERSION_STRING + " \xB7 Steam Frame");
             }
-            if (settingsSection_ >= 23 && settingsSection_ < 30) {  // the Buttons pages: a table, changed elsewhere
-                drawFit(-0.45f, 0.392f, 1.30f, scSub, slateCol, "Buttons are assigned in SteamVR > Controllers > Bindings.");
+
+            for (const settings_layout::Group& g : settingsGroups_.groups) {
+                withHeadingFont([&] {
+                    drawFit(settings_layout::kCx - settings_layout::kHalfW + 0.006f, g.headingY, 1.20f, scCaption, accentTextCol, g.name);
+                });
             }
 
             for (int i = 0; i < total && i < maxVis; ++i) {
                 const SettingsRowVis& row = settingsRows_[static_cast<std::size_t>(i)];
-                const SetCard L = setCard(i);
+                const hub::SettingsCard L = setCard(i);
                 const bool en = row.enabled;
                 const float* labelCol = en ? themeTextCol : dimCol;
                 // Unbound (or controller off) values recede so bound rows stand out.
                 const bool unbound = row.value == "Not bound" || row.value == "Left controller off" ||
                                      row.value == "Right controller off" || row.value == "Controllers off";
                 const float* valueCol = (en && !unbound) ? themeTextCol : dimCol;
-                const float ctrlLeft = L.cx - kSetCtrlHalfW;
+                const float ctrlLeft = L.ctrlCx - L.ctrlHalfW;
                 if (row.kind == kSettingsKindReadOnly && !settingsCompact_) {
                     // A table line: the action on the left, its button(s) on the right (in the chip when bound).
                     const float chipSc = scCaption;
                     const float chipHalfW = std::min(0.20f, 0.5f * measureString(chipSc, row.value) + 0.018f);
-                    drawFit(ctrlLeft, L.cy, kSetCtrlHalfW * 2.0f - chipHalfW * 2.0f - 0.02f, L.textSc, themeTextCol, row.label);
+                    drawFit(ctrlLeft, L.cy, kSetCtrlHalfW * 2.0f - chipHalfW * 2.0f - 0.02f, scSub, themeTextCol, row.label);
                     const bool bound = !row.value.empty() && !unbound && row.value.find(" off") == std::string::npos;
                     drawFitCentered(L.cx + kSetCtrlHalfW - chipHalfW, L.cy, chipHalfW * 2.0f - 0.02f, chipSc,
                                     bound ? themeTextCol : dimCol, row.value);
                     continue;
                 }
-                if (!settingsCompact_ && !en && !row.reason.empty() && row.kind != kOption && !isNavRow(row) && !isDanger(row)) {
+                if (grouped) {
+                    // The name on the left (up to the well, or to the value), pills / slider value in the well.
+                    namespace sl = settings_layout;
+                    const bool off = !en && !row.reason.empty();
+                    const bool well = !off && (row.kind == kSegmented || row.kind == kChoice);
+                    const RowValue v = well ? RowValue{} : rowValue(row);
+                    withHeadingFont([&] {
+                        drawFit(sl::rowLeft(), L.cy, well ? sl::labelRoomAtWell() : 1.0f, scSub, labelCol, row.label);
+                    });
+                    if (!well) {
+                        // (Why a row is off is meant to be read: the secondary role, not the disabled one.)
+                        drawFit(v.right - v.w, L.cy, v.w + 1e-4f, v.sc,
+                                off ? slateCol : isListening(row.value) ? accentTextCol : valueCol,
+                                off ? row.reason : row.value);
+                        continue;
+                    }
+                } else if (!settingsCompact_ && !en && !row.reason.empty() && row.kind != kOption && !isNavRow(row) && !isDanger(row)) {
                     // A disabled row: its name, and in the well why it is off (instead of value and control).
-                    withHeadingFont([&] { drawFit(ctrlLeft, L.labelY, 0.55f, L.textSc, labelCol, row.label); });
-                    // (Why it is off is meant to be read: the secondary role, not the disabled one.)
-                    drawFit(ctrlLeft + 0.020f, L.ctrlY, kSetCtrlHalfW * 2.0f - 0.04f, L.textSc, slateCol, row.reason);
+                    withHeadingFont([&] { drawFit(ctrlLeft, L.labelY, 0.55f, scSub, labelCol, row.label); });
+                    drawFit(ctrlLeft + 0.020f, L.ctrlY, kSetCtrlHalfW * 2.0f - 0.04f, scSub, slateCol, row.reason);
                     continue;
                 }
 
@@ -15548,7 +15586,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                         const SettingsRowVis& lr = settingsRows_[static_cast<std::size_t>(r)];
                         hub::SettingsCard hc = hub::settingsCard(r, layoutN, true);
                         hc.cy = listLineY(r, layoutN);
-                        const float sc = setCard(r).textSc;
+                        const float sc = scSub;
                         const float* lc = lr.enabled ? themeTextCol : dimCol;
                         const float left = hc.cx - hc.halfW;
                         if (lr.kind == kSettingsKindParagraph) {
@@ -15648,61 +15686,44 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                 }
 
                 if (row.kind == kOption) {
-                    drawFit(ctrlLeft, L.cy, 0.50f, L.textSc,
+                    drawFit(ctrlLeft, L.cy, 0.50f, scSub,
                             row.stepIdx != 0 ? themeTextCol : slateCol, row.label);
                     continue;
                 }
                 if (isDanger(row)) {
-                    withHeadingFont([&] { drawFit(ctrlLeft, L.cy, 0.55f, L.textSc, tok::kLabelLight.data(), row.label); });
+                    withHeadingFont([&] { drawFit(ctrlLeft, L.cy, 0.55f, scSub, tok::kLabelLight.data(), row.label); });
                     continue;
                 }
                 if (isNavRow(row)) {
-                    drawFit(ctrlLeft + 0.030f, L.cy, 0.50f, L.textSc, labelCol, row.label);
+                    drawFit(ctrlLeft + 0.030f, L.cy, 0.50f, scSub, labelCol, row.label);
                     continue;
                 }
 
-                withHeadingFont([&] { drawFit(ctrlLeft, L.labelY, 0.55f, L.textSc, labelCol, row.label); });
-                const float valSc = L.textSc;  // (values: the same Secondary step as the labels)
+                if (!grouped) withHeadingFont([&] { drawFit(ctrlLeft, L.labelY, 0.55f, scSub, labelCol, row.label); });
+                const float valSc = scSub;  // (values: the same Secondary step as the labels)
                 if (row.kind == kSegmented && !row.options.empty()) {
-                    const hub::SettingsCard hc = hub::settingsCard(i, layoutN, settingsCompact_);
                     const int n = static_cast<int>(row.options.size());
                     for (int sg = 0; sg < n; ++sg) {
-                        const UiRect r = hub::settingsSegment(hc, sg, n);
-                        drawFitCentered(r.cx, r.cy, r.hw * 2.0f - 0.012f, valSc,
+                        const UiRect r = hub::settingsSegment(L, sg, n);
+                        drawFitCentered(r.cx, r.cy, settings_picker::segmentTextRoom(n, L.ctrlHalfW, tScale) + 1e-4f, valSc,
                                         (sg == row.stepIdx && en) ? themeTextCol : (en ? slateCol : dimCol),
                                         row.options[static_cast<std::size_t>(sg)]);
                     }
-                } else if (row.kind == kBinding) {
-                    // (The chip's size as drawn in the box pass.)
-                    const float chipSc = L.ctrlHalfH < 0.025f ? scCaption : L.textSc;
-                    const float chipHalfW = std::min(kSetCtrlHalfW - 0.02f,
-                                                     0.5f * measureString(chipSc, row.value) + 0.022f);
-                    const float chipCx = ctrlLeft + 0.010f + chipHalfW;
-                    drawFitCentered(chipCx, L.ctrlY, chipHalfW * 2.0f - 0.02f, chipSc, valueCol, row.value);
-                    if ((beamRow(i) || focusRow(i)) && en && !isListening(row.value) &&
-                        row.label.rfind("Vault Location", 0) != 0) {
-                        // (the vault's unlock combination: the one row that records buttons)
-                        drawFit(chipCx + chipHalfW + 0.020f, L.ctrlY, L.cx + kSetCtrlHalfW - (chipCx + chipHalfW + 0.030f),
-                                valSc, slateCol, "A / Trigger: Record a new one");
-                    }
                 } else if (row.kind == kChoice && row.steps > 1 && row.steps <= 10) {
                     // A slider: its value left of the track; while the laser aims at a step, that step's
-                    // name (what a click sets). The value has the room its longest step name needs (the
-                    // track gives it up, sliderLeft); only past that a name shrinks to Caption, then is cut.
+                    // name (what a click sets). The value has the room the page's longest step name needs (the
+                    // tracks give it up); only past that a name shrinks to Caption, then is cut.
                     const bool aiming = en && i == settingsHovered_ && settingsSegmentHovered_ >= 0 &&
                                         settingsSegmentHovered_ < static_cast<int>(row.options.size());
                     const std::string& shown = aiming ? row.options[static_cast<std::size_t>(settingsSegmentHovered_)] : row.value;
-                    const float maxW = sliderLeft(i, row, valSc) - hub::kSliderValueInset - hub::kSliderValueGap;
+                    const float maxW = settingsSliderLeft_ - settings_picker::kSliderValueInset - settings_picker::kSliderValueGap;
                     const float w = measureString(valSc, shown);
                     // (A long name is cut, not shrunk below the scale: Caption is the floor.)
                     const float sc = w > maxW ? std::max(scCaption, valSc * maxW / w) : valSc;
                     drawFit(ctrlLeft + 0.020f, L.ctrlY, maxW, sc, aiming ? accentTextCol : valueCol, shown);
                 } else {
                     // Value text on the left of the well; controls occupy the right side.
-                    float maxW = 0.48f;
-                    if (row.kind == kToggle) maxW = 0.36f;
-                    else if (row.kind == kColor) maxW = 0.36f;
-                    drawFit(ctrlLeft + 0.020f, L.ctrlY, maxW, valSc, valueCol, row.value);
+                    drawFit(ctrlLeft + 0.020f, L.ctrlY, row.kind == kToggle ? 0.36f : 0.48f, valSc, valueCol, row.value);
                 }
             }
 

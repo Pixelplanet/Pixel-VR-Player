@@ -1,4 +1,5 @@
 #include "ui/settings_menu.hpp"
+#include "ui/settings_layout.hpp"
 #include "ui/settings_picker.hpp"
 #include "ui/ui_colors.hpp"
 #include "util/sdcard.hpp"
@@ -24,12 +25,20 @@ namespace pixelvr {
 
 namespace {
 
+// The sections in rail order (settings_layout::kSectionNames); the last one only while the vault is open.
+constexpr int kRailSections[] = {0, SettingsMenu::kPassthroughSection, 2, SettingsMenu::kFilesWebSection, 1, 3,
+                                 SettingsMenu::kPluginsLogsSection, 4};
+static_assert(std::size(kRailSections) == settings_layout::kSectionCount);
+
 // (The same text is status_'s first value in settings_menu.hpp.)
 const char* const kDefaultStatus = "Up / Down: Select  |  Left / Right or A: Change  |  B: Close";
 // Buttons are assigned in SteamVR only (OpenXR can't open that page for us); the Buttons pages say
 // so above their table.
-const char* const kButtonsStatus = "Hold a bumper: the buttons act as the other hand's.";
-const char* const kButtonsPagesStatus = "Bumpers or < >: Page";
+const char* const kButtonsStatus =
+    "Buttons are assigned in SteamVR > Controllers > Bindings.  |  Hold a bumper: the buttons act as the other hand's.";
+const char* const kButtonsPagesStatus =
+    "Buttons are assigned in SteamVR > Controllers > Bindings.  |  Hold a bumper: the buttons act as the other hand's.  |  "
+    "Bumpers or < >: Page";
 #ifdef PIXELVR_ENABLE_DEPTH3D
 // (The model comes with the player; the one in the user's folder is for own builds and own models.)
 const char* const kDepth3DNoModel =
@@ -84,10 +93,10 @@ const char* kUiTextScaleNames[] = {"Compact (90%)", "Standard (105%)",
 const float kUiTextScaleValues[] = {0.90f, 1.05f, 1.20f, 1.40f, 1.60f};
 constexpr int kUiTextScaleCount = 5;
 
-// A colour row's value: the hex value, then the swatch's name or "Custom".
+// A colour row's value: the swatch's name, or the hex value of a colour of one's own.
 std::string colorRowValue(bool accent, uint32_t rgb) {
     const int i = uicolor::swatchIndex(accent, rgb);
-    return "#" + uicolor::toHex(rgb) + "  " + (i >= 0 ? uicolor::swatches(accent)[i].name : "Custom");
+    return i >= 0 ? std::string(uicolor::swatches(accent)[i].name) : "#" + uicolor::toHex(rgb);
 }
 
 const char* kUiDistanceNames[] = {"Near (1.5 m)", "Comfort (1.9 m)",
@@ -144,6 +153,14 @@ const std::vector<PluginHost::Plugin>& pluginList(const PluginHost* host) {
     return host ? host->plugins() : none;
 }
 
+bool updateOffered(const PluginRepo* repo, const PluginHost::Plugin& p) {
+    if (!repo) return false;
+    for (const auto& e : repo->entries()) {
+        if (e.id == p.id && PluginHost::compareVersions(e.version, p.version) > 0) return true;
+    }
+    return false;
+}
+
 } // namespace
 
 SettingsMenu::SettingsMenu() {
@@ -194,24 +211,38 @@ void SettingsMenu::pollVaultMeasure() {
     if (vaultMeasureDone_.exchange(false) && section_ == kVaultMoveSection) refresh();
 }
 
+void SettingsMenu::tickVaultMoveNotice() {
+    if (vaultMoveNotice_.empty() || std::chrono::steady_clock::now() < vaultMoveNoticeUntil_) return;
+    vaultMoveNotice_.clear();
+    if (section_ == 4 || section_ == kVaultMoveSection) refresh();
+}
+
+void SettingsMenu::showStatus(const std::string& s, std::chrono::milliseconds atLeast) {
+    status_ = s;
+    message_ = atLeast.count() > 0 ? s : std::string();
+    messageUntil_ = std::chrono::steady_clock::now() + atLeast;
+}
+
+void SettingsMenu::openPluginsPage() {
+    section_ = kPluginsLogsSection;
+    selected_ = 0;
+    open_ = true;
+    refresh();
+    if (pluginListUsed_) {  // (there is only the "All Plugins" row: the list itself)
+        section_ = kPluginsSection;
+        refresh();
+    }
+}
+
 void SettingsMenu::open() {
     open_ = true;
-    // Sub-pages (track lists, list columns) reopen at their parent section; the
-    // Vault section is only reachable while the vault is unlocked.
-    if (section_ == kPluginSection) section_ = kPluginsSection;  // a plugin's page reopens at the plugin list
-    if (section_ == kVaultMoveSection) section_ = 4;
-    if (section_ == kPassthroughSection) section_ = 0;
-#ifdef PIXELVR_ENABLE_DEPTH3D
-    if (section_ == kDepth3DSection) section_ = 0;
-#endif
-    if (colorPickerTarget() >= 0) section_ = 1;
-    if (section_ == kPluginsSection && plugins_) plugins_->rescan();
+    // Sub-pages reopen at their section; the Vault section is only reachable while the vault is unlocked.
+    while (parentOf(section_) >= 0) section_ = parentOf(section_);
+    if (section_ == kPluginsLogsSection && plugins_) plugins_->rescan();
     railFocus_ = false;
     pickGrab_ = -1;
-    if (section_ < 0 || (section_ > 4 && section_ != kPluginsSection && section_ != kFilesWebSection) ||
-        (section_ == 4 && !VaultManager::instance().isUnlocked())) {
-        section_ = 0;
-    }
+    if (section_ == 4 && !VaultManager::instance().isUnlocked()) section_ = 0;
+    shownSection_ = -1;  // (an old message does not come back with the page)
     refresh();
 }
 
@@ -232,7 +263,14 @@ void SettingsMenu::submitPluginText(const std::string& text) {
 
 void SettingsMenu::setSelected(int s) {
     const int n = static_cast<int>(rows_.size());
-    selected_ = (n <= 0) ? 0 : (s < 0 ? 0 : (s >= n ? n - 1 : s));
+    const int to = (n <= 0) ? 0 : (s < 0 ? 0 : (s >= n ? n - 1 : s));
+    if (to != selected_) dropMessage();
+    selected_ = to;
+}
+
+void SettingsMenu::dropMessage() {
+    if (rows_.empty() || rows_[0].group.empty()) return;
+    status_ = pageHint_.empty() ? kDefaultStatus : pageHint_;
 }
 
 void SettingsMenu::move(int delta) {
@@ -253,15 +291,15 @@ void SettingsMenu::move(int delta) {
 }
 
 int SettingsMenu::parentOf(int s) const {
-    if (s >= kButtonsSection && s < kButtonsSection + buttonsPages()) return 3;  // Controller Buttons -> Controls & Input
-    if (s == 10 || s == 11 || s == 12) return 2;  // track lists -> Playback & Tracks
+    if (s >= kButtonsSection) return 3;           // Controller Buttons -> Controllers
+    if (s == 12) return 2;                        // language lists -> Playback
     if (s == 13 || s == 21 || s == 22) return kFilesWebSection;  // Download Folder, List View Columns, Shortcuts
-    if (s == kTextColorSection || s == kAccentColorSection) return 1;  // colour pickers -> UI & Appearance
+    if (s == kTextColorSection || s == kAccentColorSection) return 1;  // colour pickers -> Menus
     if (s == 17) return 22;                       // one shortcut -> Shortcuts
-    if (s == kPluginSection || s == kStoreSection) return kPluginsSection;
-    if (s == kStoreItemSection) return storeUpdate_ ? kPluginsSection : kStoreSection;
+    if (s == kPluginsSection || s == kStoreSection) return kPluginsLogsSection;
+    if (s == kPluginSection) return pluginListUsed_ ? kPluginsSection : kPluginsLogsSection;
+    if (s == kStoreItemSection) return storeUpdate_ ? kPluginSection : kStoreSection;
     if (s == kVaultMoveSection) return 4;
-    if (s == kPassthroughSection) return 0;
 #ifdef PIXELVR_ENABLE_DEPTH3D
     if (s == kDepth3DSection) return 0;
 #endif
@@ -276,8 +314,7 @@ std::vector<int> SettingsMenu::crumbTargets() const {
     for (int p = parentOf(section_); p >= 0 && up.size() < 4; p = parentOf(p)) up.push_back(p);
     std::vector<int> out{-1};
     out.insert(out.end(), up.rbegin(), up.rend());
-    if (!up.empty()) out.push_back(-1);  // a top-level page is the second (last) part itself
-    else out.push_back(-1);
+    out.push_back(-1);  // the page itself
     return out;
 }
 
@@ -296,35 +333,42 @@ bool SettingsMenu::navigateBack() {
     railFocus_ = false;
     const int p = parentSection();
     if (p < 0) return false;
-    const int from = section_;
+    const auto [action, data] = openedBy(section_);
     pickerCommit();  // Back on a colour picker page keeps the colour
-    if (p == kPluginsSection && plugins_) plugins_->rescan();
-    if (p == kStoreSection) {  // the list as it is (the header button refreshes it)
-        section_ = kStoreSection;
-        selected_ = 0;
-        refresh();
-        return true;
-    }
+    if ((p == kPluginsSection || p == kPluginsLogsSection) && plugins_) plugins_->rescan();
     section_ = p;
-    selected_ = from == 17 ? shortcutIdx_ : 0;
-    if (from == kTextColorSection) selected_ = 1;  // back on the row the picker was opened from
-    if (from == kAccentColorSection) selected_ = 2;
-    if (from == 21) selected_ = 1;  // Files & Web: List View Columns, Shortcuts
-    if (from == 22) selected_ = 2;
+    selected_ = 0;
     deleteArmedIdx_ = -1;
     vaultMoveArmed_ = false;
     refresh();
-    if (from == kVaultMoveSection) selectRowWithAction(Action::MoveVault);
-    if (from == kPassthroughSection) selectRowWithAction(Action::EnterPassthrough);
-#ifdef PIXELVR_ENABLE_DEPTH3D
-    if (from == kDepth3DSection) selectRowWithAction(Action::EnterDepth3D);
-#endif
+    selectRowWithAction(action, data);  // back on the row the page was opened from
     return true;
 }
 
-void SettingsMenu::selectRowWithAction(Action a) {
+std::pair<SettingsMenu::Action, int> SettingsMenu::openedBy(int s) const {
+    switch (s) {
+        case kTextColorSection: return {Action::OpenUiTextColor, -1};
+        case kAccentColorSection: return {Action::OpenUiAccentColor, -1};
+        case 12: return {subLangList_ ? Action::EnterSubLangList : Action::EnterLangList, -1};
+        case 13: return {Action::EnterDownloadFolder, -1};
+#ifdef PIXELVR_ENABLE_DEPTH3D
+        case kDepth3DSection: return {Action::EnterDepth3D, -1};
+#endif
+        case kPluginsSection: return {Action::EnterPlugins, -1};
+        case kPluginSection: return {Action::OpenPlugin, pluginIdx_};
+        case 17: return {Action::OpenShortcut, shortcutIdx_};
+        case kStoreSection: return {Action::OpenStore, -1};
+        case kStoreItemSection: return {storeUpdate_ ? Action::OpenPluginUpdate : Action::OpenStorePlugin, -1};
+        case kVaultMoveSection: return {Action::MoveVault, -1};
+        case 21: return {Action::EnterListColsConfig, -1};
+        case 22: return {Action::EnterRailShortcuts, -1};
+        default: return {Action::EnterButtons, -1};
+    }
+}
+
+void SettingsMenu::selectRowWithAction(Action a, int data) {
     for (std::size_t i = 0; i < rows_.size(); ++i) {
-        if (rows_[i].action == a) {
+        if (rows_[i].action == a && (data < 0 || rows_[i].data == data)) {
             selected_ = static_cast<int>(i);
             return;
         }
@@ -336,6 +380,8 @@ const std::string& SettingsMenu::status() const {
     static const std::string kRailStatus = "Up / Down: Section  |  A or Right: Open  |  Left: Tabs  |  B: Close";
     static const std::string kGrabStatus = "Stick: Move the marker  |  A or B: Done";
     if (pickGrab_ >= 0) return kGrabStatus;
+    if (!message_.empty() && std::chrono::steady_clock::now() < messageUntil_) return message_;
+    if (pageHintFirst_ && status_ == pageHint_) return status_;
     // The page's own hint gives way to what the selected row has to say (why it is off, what it does).
     const bool pageText = status_ == kDefaultStatus || (!pageHint_.empty() && status_ == pageHint_);
     if (railFocus_ && pageText) return kRailStatus;
@@ -350,16 +396,25 @@ const std::string& SettingsMenu::status() const {
 void SettingsMenu::refresh() {
     rows_.clear();
     if (section_ >= kButtonsSection && !showingButtons()) section_ = kButtonsSection;
-    // The plugin pages' texts belong to them.
-    if (pluginStatusShown_ && !onPluginPage()) status_ = kDefaultStatus;
-    pluginStatusShown_ = onPluginPage();
+    if (section_ != shownSection_) {  // a message belongs to the page it came up on
+        shownSection_ = section_;
+        status_ = kDefaultStatus;
+        message_.clear();
+    }
     // Page hints belong to their page; transient messages stay.
     if (!pageHint_.empty() && status_ == pageHint_) status_ = kDefaultStatus;
     pageHint_.clear();
-    auto hint = [&](const std::string& s) {
+    pageHintFirst_ = false;
+    // (first: shown whatever row is selected, else its note comes first)
+    auto hint = [&](const std::string& s, bool first = false) {
         status_ = s;
         pageHint_ = s;
+        pageHintFirst_ = first;
     };
+    // The rows from here on stand under this heading (settings_layout.hpp).
+    std::vector<std::pair<std::size_t, const char*>> groups;
+    auto group = [&](const char* name) { groups.emplace_back(rows_.size(), name); };
+    auto note = [&](const std::string& s) { rows_.back().note = s; };
 
     // (names: each step's name, shown while the laser is on that step of the slider)
     auto choice = [&](const std::string& label, const std::string& value, int steps,
@@ -371,7 +426,7 @@ void SettingsMenu::refresh() {
         for (int s = 0; names && s < steps; ++s) r.options.push_back(names[s]);
         rows_.push_back(r);
     };
-    // A disabled row says why it is off: on the card instead of its value, and on the status line.
+    // A disabled row says why it is off: instead of its value, and on the status line.
     auto offBecause = [&](const std::string& why) {
         if (!rows_.empty() && !rows_.back().enabled) rows_.back().reason = why;
     };
@@ -413,83 +468,132 @@ void SettingsMenu::refresh() {
     };
 
     if (section_ == 0) {
-        // (At most 12 cards fit a page: the two pause switches are on Playback & Tracks.)
-        title_ = "Settings > Display & Cinema";
+        title_ = "Settings > Screens";
         const bool flat = projectionMode_ == 0;
         const bool glowOn = ambilightIdx_ % kAmbilightCount > 0;
-        choice("Screen Curve", kCurvatureNames[curvatureIdx_ % kCurvatureCount],
-               kCurvatureCount, curvatureIdx_ % kCurvatureCount, Action::CycleCurvature, true, kCurvatureNames);
-        choice("Screen Glow", kAmbilightNames[ambilightIdx_ % kAmbilightCount],
-               kAmbilightCount, ambilightIdx_ % kAmbilightCount, Action::CycleAmbilight,
-               flat, kAmbilightNames);
-        offBecause("Flat screens only");
-        choice("Glow Reach", kGlowReachNames[glowReachIdx_ % kGlowReachCount], kGlowReachCount,
-               glowReachIdx_ % kGlowReachCount, Action::CycleGlowReach, flat && glowOn, kGlowReachNames);
-        offBecause(!flat ? "Flat screens only" : "Turn on Screen Glow");
-        segmented("Glow Around", {"Selected Screen", "All Screens"}, ambilightAllScreens_ ? 1 : 0,
-                  Action::CycleAmbilightScope, flat && multiScreen_ && glowOn);
-        offBecause(!flat ? "Flat screens only" : (!glowOn ? "Turn on Screen Glow" : "Needs Multiple Screens"));
-        rows_.push_back({"Passthrough", passthrough_ ? "Always On" : (passthroughButton_ ? "On a Button" : "Off"),
-                         Action::EnterPassthrough, passthroughOffered_});
-        offBecause(passthroughRefused_ ? "Refused by the headset" : "Not offered by the headset");
-        rows_.back().note = "See your real room through the headset's cameras: with a button while something plays, or all the time.";
-        segmented("Room", {"Midnight", "Black", "Slate", "Warm"}, roomIdx_ % 4, Action::CycleRoom);
-        if (passthrough_ && passthroughOffered_) rows_.back().note = "Not in use: Passthrough > Always Show Room is on.";
-        std::ostringstream distStream;
-        distStream << std::fixed;
-        distStream.precision(1);
-        distStream << screenDistance_ << " m";
-        const int distIdx = std::clamp(
-            static_cast<int>(std::lround((screenDistance_ - kDistanceMin) / kDistanceStep)),
-            0, kDistanceSteps - 1);
+        group("Size & Position");
         std::vector<std::string> distNames;
         for (int s = 0; s < kDistanceSteps; ++s) {
             char buf[16];
             std::snprintf(buf, sizeof(buf), "%.1f m", static_cast<double>(kDistanceMin + kDistanceStep * static_cast<float>(s)));
             distNames.push_back(buf);
         }
-        choice("Default Screen Distance", distStream.str(), kDistanceSteps, distIdx,
+        char dist[16];
+        std::snprintf(dist, sizeof(dist), "%.1f m", static_cast<double>(screenDistance_));
+        choice("Default Screen Distance", dist, kDistanceSteps,
+               std::clamp(static_cast<int>(std::lround((screenDistance_ - kDistanceMin) / kDistanceStep)), 0, kDistanceSteps - 1),
                Action::CycleDistance);
         rows_.back().options = distNames;
-        toggle("Swap Left/Right Eye", swapEyes_, Action::ToggleSwapEyes);
+        note("How far away a screen opens.");
+        choice("Screen Curve", kCurvatureNames[curvatureIdx_ % kCurvatureCount],
+               kCurvatureCount, curvatureIdx_ % kCurvatureCount, Action::CycleCurvature, true, kCurvatureNames);
+        note("Bends flat screens around you.");
         toggle("Multiple Screens", multiScreen_, Action::ToggleMultiScreen);
+        note("Up to three screens at the same time.");
+        group("Picture");
         toggle("Remove Black Bars", removeBlackBars_, Action::ToggleRemoveBlackBars);
+        note("Leaves the black bars of a film out of the screen.");
+        toggle("Soften Highlights", softHighlights_, Action::ToggleSoftHighlights);
+        note("Very bright spots end a little below white with a soft edge.");
 #ifdef PIXELVR_ENABLE_DEPTH3D
-        {
-            char d3dVal[64];
-            if (!depth3dModelPresent_) {
-                std::snprintf(d3dVal, sizeof(d3dVal), "Model unavailable");
-            } else if (depth3dEnabled()) {
-                std::snprintf(d3dVal, sizeof(d3dVal), "On  \xC2\xB7  Strength %.2f",
-                              static_cast<double>(depth3dParams().strength));
-            } else {
-                std::snprintf(d3dVal, sizeof(d3dVal), "Off  \xC2\xB7  Tune settings");
-            }
-            rows_.push_back({"2D to 3D", d3dVal, Action::EnterDepth3D});
-            rows_.back().note = depth3dModelPresent_ ? "Show flat 2D videos and pictures in 3D and tune the depth live."
-                                                     : depth3dNoModelNote();
-        }
+        rows_.push_back({"2D to 3D", !depth3dModelPresent_ ? "Model unavailable" : (depth3dEnabled() ? "On" : "Off"),
+                         Action::EnterDepth3D});
+        note(depth3dModelPresent_ ? "Show flat videos and pictures in 3D and tune the depth live." : depth3dNoModelNote());
 #endif
+        group("Glow");
+        choice("Screen Glow", kAmbilightNames[ambilightIdx_ % kAmbilightCount],
+               kAmbilightCount, ambilightIdx_ % kAmbilightCount, Action::CycleAmbilight,
+               flat, kAmbilightNames);
+        offBecause("Flat screens only");
+        note("The picture's colors light up the room around the screen.");
+        choice("Glow Reach", kGlowReachNames[glowReachIdx_ % kGlowReachCount], kGlowReachCount,
+               glowReachIdx_ % kGlowReachCount, Action::CycleGlowReach, flat && glowOn, kGlowReachNames);
+        offBecause(!flat ? "Flat screens only" : "Turn on Screen Glow");
+        note("How far the glow spreads.");
+        segmented("Glow Around", {"Selected Screen", "All Screens"}, ambilightAllScreens_ ? 1 : 0,
+                  Action::CycleAmbilightScope, flat && multiScreen_ && glowOn);
+        offBecause(!flat ? "Flat screens only" : (!glowOn ? "Turn on Screen Glow" : "Needs Multiple Screens"));
+        note("Which screens glow when several are open.");
+    } else if (section_ == kPassthroughSection) {
+        title_ = "Settings > Room & Passthrough";
+        const bool have = passthroughOffered_;
+        const char* const why = passthroughRefused_ ? "Refused by the headset" : "Not offered by the headset";
+        static const char* const kDimNames[passthrough::kDimSteps] = {"0%",  "10%", "20%", "30%", "40%",
+                                                                      "50%", "60%", "70%", "80%", "90%"};
+        static const char* const kScreenNames[] = {"0%", "10%", "20%", "35%", "50%"};
+        static_assert(std::size(kScreenNames) == std::size(passthrough::kScreenSteps));
+        const bool button = have && passthroughButton_, always = have && passthrough_;
+        group("See Your Room With Y");
+        toggle("Passthrough Button (Y)", button, Action::TogglePassthroughButton, have);
+        offBecause(why);
+        note("Y while something plays shows your real room. Y again brings everything back.");
+        toggle("Pause Playback", passthroughPause_, Action::TogglePassthroughPause, button);
+        offBecause(have ? "Turn on the button" : why);
+        note("Everything that plays pauses while you see your room, and goes on afterwards.");
+        int step = 0;
+        while (passthrough::kScreenSteps[step] != passthrough::correctedScreens(passthroughScreens_)) ++step;
+        choice("Screens Stay Visible", kScreenNames[step], static_cast<int>(std::size(kScreenNames)), step,
+               Action::CyclePassthroughScreens, button, kScreenNames);
+        offBecause(have ? "Turn on the button" : why);
+        note("How much of the screens is left over your room. 0% hides them.");
+        step = passthrough::correctedDim(passthroughLookDim_) / passthrough::kDimStep;
+        choice("Dim Your Room", kDimNames[step], passthrough::kDimSteps, step, Action::CyclePassthroughLookDimming,
+               button, kDimNames);
+        offBecause(have ? "Turn on the button" : why);
+        note("How much darker your room looks while the button shows it.");
+        group("Around the Screens");
+        segmented("Room Color", {"Midnight", "Black", "Slate", "Warm"}, roomIdx_ % 4, Action::CycleRoom);
+        note(always ? "Not in use while Always Show Real Room is on." : "The color around the screens.");
+        toggle("Always Show Real Room", always, Action::TogglePassthrough, have);
+        offBecause(why);
+        note("Your real room around flat screens all the time, in place of the color. 180 and 360 videos stay black.");
+        step = passthrough::correctedDim(passthroughDim_) / passthrough::kDimStep;
+        choice("Real Room Dimming", kDimNames[step], passthrough::kDimSteps, step, Action::CyclePassthroughDimming, always,
+               kDimNames);
+        offBecause(have ? "Room is not shown" : why);
+        note("How much darker your room looks all the time.");
     } else if (section_ == 1) {
-        title_ = "Settings > UI & Appearance";
+        title_ = "Settings > Menus";
+        group("Look");
         choice("Text Size", kUiTextScaleNames[uiTextScaleIdx_ % kUiTextScaleCount],
                kUiTextScaleCount, uiTextScaleIdx_ % kUiTextScaleCount, Action::CycleUiTextScale, true, kUiTextScaleNames);
+        note("The size of all text in menus.");
         // (The renderer draws a swatch of the colour in these two rows, telling them apart by the word
         // "Accent" in the label; a click opens the picker.)
         color("Text Color", colorRowValue(false, uiTextRgb_), 0, 0, Action::OpenUiTextColor);
+        note("The color of the text.");
         color("Accent Color", colorRowValue(true, uiAccentRgb_), 0, 0, Action::OpenUiAccentColor);
+        note("The color of everything selected.");
+        segmented("Menu Transparency", {kUiOpacityNames[0], kUiOpacityNames[1], kUiOpacityNames[2]},
+                  uiOpacityIdx_ % kUiOpacityCount, Action::CycleUiOpacity);
+        note("How much of the video shows through the menus.");
+        group("Position");
         choice("Menu Distance", kUiDistanceNames[uiDistanceIdx_ % kUiDistanceCount],
                kUiDistanceCount, uiDistanceIdx_ % kUiDistanceCount, Action::CycleUiDistance, true, kUiDistanceNames);
+        note("How far away the menus are.");
         segmented("Menu Curve",
                   {kPanelCurveNames[0], kPanelCurveNames[1], kPanelCurveNames[2]},
                   panelCurveIdx_ % kPanelCurveCount, Action::CyclePanelCurve);
-        segmented("Menu Transparency", {kUiOpacityNames[0], kUiOpacityNames[1], kUiOpacityNames[2]},
-                  uiOpacityIdx_ % kUiOpacityCount, Action::CycleUiOpacity);
+        note("Bends the menus around you.");
         segmented("Menu in 360 / 180", {"Fixed", "Follow Gaze"}, uiFollowMode_ % 2,
                   Action::CycleUiFollowMode);
+        note("Whether the menu stays in place or follows where you look.");
+        // With the controls hidden, do these bring them back? Shown as "on" = they do; saved as the
+        // old "keeps them hidden" values (silent = !shown), so a saved file keeps its meaning.
+        group("Bring Back Hidden Controls");
+        const char* const kShowNote = "Off: the controls stay hidden; only Show / Hide UI brings them back.";
+        toggle("When Scrubbing", !silentScrub_, Action::ToggleSilentScrub);
+        note(kShowNote);
+        toggle("When Zooming", !silentZoom_, Action::ToggleSilentZoom);
+        note(kShowNote);
+        toggle("When Recentering", !silentRecenter_, Action::ToggleSilentRecenter);
+        note(kShowNote);
+        // Off: a hand that moves does not bring faded controls back.
+        toggle("When a Controller Moves", moveShowsUi_, Action::ToggleMoveShowsUi);
+        note("Off: rolling over in bed does not bring the controls back.");
     } else if (section_ == kFilesWebSection) {
-        // Where downloads go, how file lists look, the web shortcuts on the rail, private browsing.
         title_ = "Settings > Files & Web";
+        group("Files");
         {
             // The SD card is offered while one is inserted; the label shows the free space where files go.
             const bool card = !sdCardMount().empty();
@@ -519,6 +623,7 @@ void SettingsMenu::refresh() {
             }
             rows_.push_back({"Download Folder", value, Action::EnterDownloadFolder});
         }
+        note("Where downloads are saved.");
         {
             // What the list view shows besides the name (like the Shortcuts row lists the rail's shortcuts).
             std::string cols;
@@ -531,190 +636,103 @@ void SettingsMenu::refresh() {
             add(listShowDuration_, "Duration");
             rows_.push_back({"List View Columns", cols.empty() ? "Name only" : cols, Action::EnterListColsConfig});
         }
+        note("What the list view shows besides the name.");
+        group("Web");
         {
             std::string on;
             for (const RailShortcut& r : railShortcuts()) on += (on.empty() ? "" : ", ") + r.name;
             rows_.push_back({"Shortcuts", on.empty() ? "None on the rail" : on, Action::EnterRailShortcuts});
         }
-        toggle("Music", musicOn_, Action::ToggleMusic);
-        rows_.back().note = musicLibraryAvailable()
-                                ? "On: the Music tab with your albums, artists and playlists, and the side panel and strip "
-                                  "for music in the background. Off: none of these, no scanning, no list of what you played "
-                                  "and no online lyrics. Music files still open from Files and play on a screen."
-                                : "On: music plays in the background, with a side panel and a strip under the controls. "
-                                  "Off: none of these and no online lyrics. Music files still open from Files and play on "
-                                  "a screen.";
+        note("Web pages in the menu on the left.");
         toggle("Private Browsing", privateBrowsing_, Action::TogglePrivateBrowsing);
-        rows_.back().note = "Private Browsing: the full browser opens incognito (page-only shortcuts are not affected).";
-        segmented("Slideshow Interval", {"3 s", "5 s", "10 s", "20 s"}, slideshowIntervalIdx_ % 4,
-                  Action::CycleSlideshowInterval);
-        rows_.back().note = "Time each picture stays on screen while a slideshow is playing.";
-        segmented("GIFs & Clips", {"Play Once", "Loop"}, slideshowGifLoop_ ? 1 : 0, Action::CycleSlideshowGif);
-        rows_.back().note = "What a running slideshow does with a GIF or a .webm clip (also the dock's Loop pill). "
-                            "A paused slideshow never moves on: a GIF keeps playing, a clip pauses with it.";
-        rows_.back().optionNotes = {"The slideshow moves on after one full play of the GIF or clip.",
-                                    "The GIF or clip loops until the slideshow interval has passed."};
-        toggle("Slideshow Progress Bar", slideshowProgress_, Action::ToggleSlideshowProgress);
-        rows_.back().note = "A thin bar under a picture fills up until the slideshow's next one (not under clips and videos: they move on when they end).";
+        note("The full browser opens incognito.");
     } else if (section_ == 2) {
-        title_ = "Settings > Playback & Tracks";
-        Row v{"Video Track",
-              videoStreams_.empty()
-                  ? "(none)"
-                  : videoStreams_[std::min<std::size_t>(
-                                      videoSel_, videoStreams_.size() - 1)].second,
-              Action::EnterVideoList};
-        v.enabled = videoStreams_.size() > 1;  // nothing to pick with 0/1 track
-        if (!v.enabled) v.action = Action::None;
-        if (!v.enabled) v.reason = videoStreams_.empty() ? "Nothing is playing" : "Only one track";
-        rows_.push_back(v);
-        Row a{"Audio Track",
-              audioStreams_.empty()
-                  ? "(none)"
-                  : audioStreams_[std::min<std::size_t>(
-                                      audioSel_, audioStreams_.size() - 1)].second,
-              Action::EnterAudioList};
-        a.enabled = audioStreams_.size() > 1;
-        if (!a.enabled) a.action = Action::None;
-        if (!a.enabled) a.reason = audioStreams_.empty() ? "Nothing is playing" : "Only one track";
-        rows_.push_back(a);
+        title_ = "Settings > Playback";
+        group("When You Take the Headset Off");
+        toggle("Pause Playback", pauseOnRemoval_, Action::TogglePauseOnRemoval);
+        note("Videos and music pause when you take the headset off.");
+        toggle("Pause Livestreams Too", pauseLivestreams_, Action::TogglePauseLivestreams, pauseOnRemoval_);
+        offBecause("Needs Pause Playback");
+        note("Off: a livestream keeps running, so you do not fall behind.");
+        group("Audio & Subtitles");
         rows_.push_back({"Preferred Audio Language",
                          kLangNames[audioLangIdx_ % kLangCount],
                          Action::EnterLangList});
-        // What a file starts with when no subtitle track was picked for it by hand.
+        note("The audio track a video starts with. For one video: Tracks on the control panel.");
         segmented("Subtitles", {"Off", "Foreign Parts Only", "Always"}, subtitleMode_ % 3, Action::CycleSubtitleMode);
-        rows_.back().note = "What a file starts with when no subtitle track was picked for it (the dock's Tracks button changes it for one file).";
-        rows_.back().optionNotes = {"No subtitles.",
-                                    "Only a \"forced\" track: the lines for the parts spoken in another language.",
-                                    "A full subtitle track in the Subtitle Language."};
+        note("What a video starts with. For one video: Tracks on the control panel.");
         rows_.push_back({"Subtitle Language", kSubtitleLanguages[subLangIdx_ % kSubtitleLanguageCount].name,
                          Action::EnterSubLangList});
+        note("The subtitle track a video starts with.");
+        group("Slideshow");
+        segmented("Time per Picture", {"3 s", "5 s", "10 s", "20 s"}, slideshowIntervalIdx_ % 4,
+                  Action::CycleSlideshowInterval);
+        note("Time each picture stays on screen while a slideshow is playing.");
+        segmented("GIFs & Clips", {"Play Once", "Loop"}, slideshowGifLoop_ ? 1 : 0, Action::CycleSlideshowGif);
+        note("Play Once: the slideshow moves on after one full play. Loop: after the time per picture.");
+        toggle("Progress Bar", slideshowProgress_, Action::ToggleSlideshowProgress);
+        note("A thin bar under a picture fills up until the next one.");
+        group("Music");
+        toggle("Background Music", musicOn_, Action::ToggleMusic);
+        note(musicLibraryAvailable()
+                 ? "Music plays on in the background, with a side panel and a strip under the controls. Also the Music tab."
+                 : "Music plays on in the background, with a side panel and a strip under the controls.");
         // Online lyrics (owner request 2026-12-21): opt-in, nothing is sent while it is off.
         toggle("Look Up Lyrics Online", lyricsOnline_, Action::ToggleLyricsOnline, musicOn_);
-        offBecause("Needs Music");
-        rows_.back().note = "On: a track without lyrics of its own (in the file or a .lrc next to it) is looked up "
-                            "on lrclib.net automatically, which sends its artist, title, album and length there. "
-                            "Never for vault or private files. Off: nothing is sent unless you press Search "
-                            "online in an empty Lyrics tab.";
-        toggle("Pause When Headset Is Removed", pauseOnRemoval_, Action::TogglePauseOnRemoval);
-        toggle("Pause Livestreams Too", pauseLivestreams_, Action::TogglePauseLivestreams, pauseOnRemoval_);
-        offBecause("Needs Pause When Headset Is Removed");
-        toggle("Soften Highlights", softHighlights_, Action::ToggleSoftHighlights);
-        rows_.back().note = "Very bright spots end a little below white with a soft edge: for videos whose highlights are clipped to pure white.";
-        // Diagnostics.
-        toggle("Debug Statistics", showStats_, Action::ToggleStats);
-        toggle("Power Log", powerLog_, Action::TogglePowerLog);
-        rows_.back().note = "On: writes the watts and what the player is doing to logs/power-*.csv once a second.";
-        toggle("Detailed Logs", detailedLogs_, Action::ToggleDetailedLogs);
-        rows_.back().note = "On: logs/run.log also names files, folders, addresses and titles. Turn it off before sharing a log.";
+        offBecause("Needs Background Music");
+        note(std::string("Sends artist, title, album and length to lrclib.net. Never for ") +
+             (VaultManager::instance().isUnlocked() ? "vault or private files." : "private files."));
     } else if (section_ == 3) {
-        title_ = "Settings > Controls & Input";
-        hint(kButtonsStatus);
+        title_ = "Settings > Controllers";
+        group("Buttons");
         rows_.push_back({"Controller Buttons", "Assigned in SteamVR", Action::EnterButtons});
+        note("Shows what every button does. You change it in SteamVR.");
         toggle("Button Labels", buttonLabels_, Action::ToggleButtonLabels);
+        note("Floating labels next to the buttons.");
+        toggle("Controller Models", drawModels_, Action::ToggleModels);
+        note("Shows your controllers.");
+        group("Laser & Rumble");
+        segmented("Laser Smoothing", {"Off", "Low", "Medium", "High"}, laserSmoothing_ % 4,
+                  Action::CycleLaserSmoothing);
+        note("Takes the shake out of the laser.");
+        // (Also the tick of a D-pad / stick step in the menus.)
+        toggle("Rumble in Menus", hoverHapticsEnabled_, Action::ToggleHoverHaptics);
+        note("A short tick when you move onto a button.");
+        choice("Rumble Strength", hoverHapticsStrengthStr(), kHoverHapticsStrengthCount,
+               hoverHapticsStrengthIdx_ % kHoverHapticsStrengthCount,
+               Action::CycleHoverHapticsStrength, hoverHapticsEnabled_, kHoverHapticsStrengthNames);
+        offBecause("Turn on Rumble in Menus");
+        note("How strong the tick is.");
+        group("Keyboard");
         segmented("Keyboard Layout", {"English (US)", "Deutsch", "English (UK)", "Fran\xC3\xA7" "ais", "Nordic"},
                   keyboardLayout_ % 5, Action::CycleKeyboardLayout);
-        rows_.back().note = "The keys of the in-app keyboard (names, addresses, search). The symbols page is the same on every layout.";
+        note("The keys of the in-app keyboard.");
         rows_.back().optionNotes = {"QWERTY, US English.",
                                     "QWERTZ with \xC3\xA4 \xC3\xB6 \xC3\xBC \xC3\x9F.",
                                     "QWERTY with \xC2\xA3 on Shift+3 and # next to Enter.",
                                     "AZERTY with \xC3\xA9 \xC3\xA8 \xC3\xA7 \xC3\xA0 \xC3\xB9 on the keys.",
                                     "Swedish / Finnish QWERTY with \xC3\xA5 \xC3\xA4 \xC3\xB6 (\xC3\xA6 \xC3\xB8 on the symbols page)."};
-        segmented("Laser Smoothing", {"Off", "Low", "Medium", "High"}, laserSmoothing_ % 4,
-                  Action::CycleLaserSmoothing);
-        toggle("Controller Models", drawModels_, Action::ToggleModels);
-        // (Also the tick of a D-pad / stick step in the menus.)
-        toggle("Hover / Focus Rumble", hoverHapticsEnabled_, Action::ToggleHoverHaptics);
-        choice("Rumble Strength", hoverHapticsStrengthStr(), kHoverHapticsStrengthCount,
-               hoverHapticsStrengthIdx_ % kHoverHapticsStrengthCount,
-               Action::CycleHoverHapticsStrength, hoverHapticsEnabled_, kHoverHapticsStrengthNames);
-        offBecause("Turn on Hover / Focus Rumble");
-        // With the controls hidden, do these bring them back? Shown as "on" = they do; saved as the
-        // old "keeps them hidden" values (silent = !shown), so a saved file keeps its meaning.
-        const char* const kShowNote = "Off: the controls stay hidden; only Show / Hide UI brings them back.";
-        toggle("Show Controls When Scrubbing", !silentScrub_, Action::ToggleSilentScrub);
-        rows_.back().note = kShowNote;
-        toggle("Show Controls When Zooming", !silentZoom_, Action::ToggleSilentZoom);
-        rows_.back().note = kShowNote;
-        toggle("Show Controls When Recentering", !silentRecenter_, Action::ToggleSilentRecenter);
-        rows_.back().note = kShowNote;
-        // Off: a hand that moves (rolling over in bed) does not bring faded controls back.
-        toggle("Moving a Controller Shows the UI", moveShowsUi_, Action::ToggleMoveShowsUi);
+    } else if (section_ == kPluginsLogsSection) {
+        title_ = "Settings > Plugins & Logs";
+        group("Plugins");
+        addPluginRows(false);
+        if (repo_) {
+            rows_.push_back({"Install Plugins", "From the plugin repository", Action::OpenStore});
+            note("Everything the repository offers.");
+        }
+        group("For Troubleshooting");
+        toggle("Debug Statistics", showStats_, Action::ToggleStats);
+        note("Shows frame times and decoder details.");
+        toggle("Detailed Logs", detailedLogs_, Action::ToggleDetailedLogs);
+        note("The log also names files, folders, addresses and titles. Turn it off before sharing a log.");
+        toggle("Power Log", powerLog_, Action::TogglePowerLog);
+        note("Writes the watts and what the player is doing to a file once a second.");
     } else if (section_ == kPluginsSection) {
-        title_ = "Settings > Plugins";
-        const auto& list = pluginList(plugins_);
-        for (size_t i = 0; i < list.size(); ++i) {
-            // (The name only: the version is in the plugin page's title.)
-            Row r{list[i].name,
-                  list[i].enabled || !list[i].manifestError.empty() ? list[i].status : std::string("Off"), Action::OpenPlugin};
-            r.kind = Kind::PluginLine;
-            r.data = static_cast<int>(i);
-            if (repo_) {
-                for (const auto& e : repo_->entries()) {
-                    if (e.id == list[i].id && PluginHost::compareVersions(e.version, list[i].version) > 0) r.options = {"update"};
-                }
-            }
-            r.stepIdx = list[i].enabled ? 1 : 0;
-            r.steps = pluginRemoveArmed_ == static_cast<int>(i) ? 1 : 0;
-            rows_.push_back(r);
-        }
-        std::vector<std::string> offeredIds;  // id@version offered from Downloads
-        // Plugin packages waiting in the download folders (and their subfolders): one press installs.
-        pluginPackages_.clear();
-        {
-            std::vector<std::string> roots{downloadDir()};
-            if (const char* home = std::getenv("HOME")) roots.push_back(std::string(home) + "/Downloads");
-            auto isPkg = [](const std::filesystem::path& f) {
-                std::string e = f.extension().string();
-                for (char& c : e) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-                return e == ".pvrplugin";
-            };
-            for (size_t r = 0; r < roots.size(); ++r) {
-                if (std::find(roots.begin(), roots.begin() + static_cast<long>(r), roots[r]) != roots.begin() + static_cast<long>(r)) continue;
-                std::error_code ec;
-                for (const auto& e : std::filesystem::directory_iterator(roots[r], ec)) {
-                    std::error_code ec2;
-                    if (e.is_regular_file(ec2) && isPkg(e.path())) pluginPackages_.push_back(e.path().string());
-                    if (e.is_directory(ec2)) {
-                        for (const auto& f : std::filesystem::directory_iterator(e.path(), ec2)) {
-                            std::error_code ec3;
-                            if (f.is_regular_file(ec3) && isPkg(f.path())) pluginPackages_.push_back(f.path().string());
-                        }
-                    }
-                }
-            }
-            std::sort(pluginPackages_.begin(), pluginPackages_.end());
-            if (pluginPackages_.size() > 8) pluginPackages_.resize(8);
-        }
-        {
-            std::vector<std::string> offered;
-            offeredIds.clear();
-            for (const std::string& file : pluginPackages_) {
-                PluginHost::PackageInfo info;
-                if (!plugins_ || !plugins_->probePackage(file, info)) continue;  // not a readable package
-                const PluginHost::Plugin* have = nullptr;
-                for (const auto& pl : list) {
-                    if (pl.id == info.id) have = &pl;
-                }
-                if (have && PluginHost::compareVersions(info.version, have->version) <= 0) continue;  // installed
-                const std::filesystem::path f(file);
-                Row r{have ? "Update " + info.name + " " + have->version + " to " + info.version
-                           : "Install " + info.name + " " + info.version,
-                      "From " + f.parent_path().filename().string(), Action::InstallPluginPackage};
-                r.data = static_cast<int>(offered.size());
-                offered.push_back(file);
-                offeredIds.push_back(info.id + "@" + info.version);
-                rows_.push_back(r);
-            }
-            pluginPackages_ = std::move(offered);
-        }
-        if (repo_) repo_->refresh();  // for the update icons and the Install plugins page
+        title_ = pluginsTitle();
+        addPluginRows(true);
         // The header button as a line too, so the buttons alone reach it.
         if (repo_) rows_.push_back({"Install Plugins...", "From the plugin repository", Action::OpenStore});
-        status_ = list.empty() && pluginPackages_.empty()
-                      ? "No plugins yet: press Install Plugins (top right) to add some."
-                  : list.empty() ? "Plugin files found in Downloads: install one below, or press Install Plugins."
-                                 : "Switch plugins on and off here. Install Plugins (top right) adds more.";
+        status_ = "Switch plugins on and off here. Install Plugins (top right) adds more.";
     } else if (section_ == kStoreSection || section_ == kStoreItemSection || section_ == kVaultMoveSection) {
         // Install plugins, a plugin's details and its update share one dialog layout: a text panel
         // (paragraph rows) and buttons below it (the main one in the accent colour).
@@ -773,14 +791,14 @@ void SettingsMenu::refresh() {
         const auto& list = pluginList(plugins_);
         const std::vector<PluginRepo::Entry> entries = repo_ ? repo_->entries() : std::vector<PluginRepo::Entry>{};
         if (section_ == kStoreSection) {
-            title_ = "Settings > Plugins > Install Plugins";
+            title_ = "Settings > Plugins & Logs > Install Plugins";
             int shown = 0;
             if (repo_) repo_->refresh();
             for (size_t ei = 0; ei < entries.size(); ++ei) {
                 const PluginRepo::Entry& e = entries[ei];
                 bool have = false;
                 for (const auto& pl : list) have = have || pl.id == e.id;
-                if (have) continue;  // installed ones are on the Plugins page (updates: the green arrow)
+                if (have) continue;  // installed ones are under Plugins & Logs (updates: the green arrow)
                 Row r{e.name, repo_->downloading(e.id) ? std::string("Downloading...") : (e.summary.empty() ? e.description : e.summary),
                       Action::OpenStorePlugin};
                 r.data = static_cast<int>(ei);
@@ -795,13 +813,13 @@ void SettingsMenu::refresh() {
                 } else {
                     para("You have every available plugin installed", true);
                     para("New plugins show up here as soon as they are published. Updates for your plugins");
-                    para("appear as a **green arrow** on the Plugins page.");
+                    para("appear as a **green arrow** on their row under Plugins & Logs.");
                     para("");
                     para("Missing a plugin? Request it at **github.com/Pixelplanet/Pixel-VR-Player-Plugins**");
                 }
             }
             status_ = shown ? "Pick a plugin to see what it does. New plugins start switched off." : "";
-            button("Back to Plugins", Action::BackToPlugins, false);
+            button("Back to Plugins & Logs", Action::Back, false);
         } else if (section_ == kStoreItemSection) {
             const PluginRepo::Entry* e = nullptr;
             int ei = -1;
@@ -809,7 +827,7 @@ void SettingsMenu::refresh() {
                 if (entries[i].id == storeId_) e = &entries[i], ei = static_cast<int>(i);
             }
             if (!e) {
-                section_ = kPluginsSection;
+                section_ = kPluginsLogsSection;
                 refresh();
                 return;
             }
@@ -817,7 +835,8 @@ void SettingsMenu::refresh() {
             for (const auto& pl : list) {
                 if (pl.id == e->id) have = &pl;
             }
-            const bool update = storeUpdate_ && have;
+            storeUpdate_ = storeUpdate_ && have != nullptr;
+            const bool update = storeUpdate_;
             std::vector<std::pair<std::string, bool>> text;  // line, heading
             auto add = [&](const std::string& t, bool heading) {
                 std::vector<std::string> ls;
@@ -825,7 +844,7 @@ void SettingsMenu::refresh() {
                 for (const auto& l : ls) text.push_back({l, heading});
             };
             if (update) {
-                title_ = "Settings > Plugins > Update " + e->name;
+                title_ = pluginsTitle() + " > " + have->name + " > Update to " + e->version;
                 status_ = "Installed: " + have->version + "   |   Available: " + e->version;
                 for (const auto& ch : e->changelog) {
                     if (PluginHost::compareVersions(ch.first, have->version) <= 0) continue;
@@ -835,7 +854,7 @@ void SettingsMenu::refresh() {
                 }
                 if (text.empty()) add("No change notes were published for this update.", false);
             } else {
-                title_ = "Settings > Plugins > Install Plugins > " + e->name;
+                title_ = "Settings > Plugins & Logs > Install Plugins > " + e->name;
                 status_ = e->name + " " + e->version;
                 add("What it does", true);
                 for (const std::string& l : e->about) add(l, false);
@@ -850,7 +869,7 @@ void SettingsMenu::refresh() {
             for (size_t i = 0; i < text.size() && i < 15; ++i) para(text[i].first, text[i].second);
             const bool busy = repo_->downloading(e->id);
             button(busy ? "Downloading..." : (update ? "Update to " + e->version : "Install"), Action::InstallRepoPlugin, true, ei, !busy);
-            button("Back", update ? Action::BackToPlugins : Action::OpenStore, false);
+            button("Back", Action::Back, false);
         } else if (section_ == kVaultMoveSection) {
             VaultManager& vm = VaultManager::instance();
             const bool onCard = vm.location() == VaultManager::Location::SdCard;
@@ -873,7 +892,7 @@ void SettingsMenu::refresh() {
             const uint64_t neededBytes = vaultBytes + (64ull << 20);
             const bool enoughSpace = destFree == 0 || destFree >= neededBytes;
             const bool canMove = !moving && !measuring && vm.available() && (onCard || !card.empty()) && !vm.migrating() && enoughSpace;
-            title_ = "Settings > Vault & Privacy > Move Vault";
+            title_ = "Settings > Vault > Move Vault";
             std::vector<std::pair<std::string, bool>> text;
             auto add = [&](const std::string& t, bool heading) {
                 std::vector<std::string> ls;
@@ -914,22 +933,22 @@ void SettingsMenu::refresh() {
             for (size_t i = 0; i < text.size() && i < 15; ++i) para(text[i].first, text[i].second);
             if (moving) {
                 button("Cancel Move", Action::CancelVaultMove, true, 0, true);
-                button("Back", Action::BackToVault, false, 0, true);
+                button("Back", Action::Back, false, 0, true);
             } else {
                 button("Move & Lock When Done", Action::StartVaultMoveLock, true, 0, canMove);
                 button("Move & Stay Unlocked", Action::StartVaultMoveUnlock, false, 0, canMove);
-                button("Back", Action::BackToVault, false, 0, true);
+                button("Back", Action::Back, false, 0, true);
             }
         }
     } else if (section_ == kPluginSection) {
         const auto& list = pluginList(plugins_);
         if (pluginIdx_ < 0 || pluginIdx_ >= static_cast<int>(list.size())) {
-            section_ = kPluginsSection;
+            section_ = kPluginsLogsSection;
             refresh();
             return;
         }
         const PluginHost::Plugin& p = list[static_cast<size_t>(pluginIdx_)];
-        title_ = "Settings > Plugins > " + p.name + (p.version.empty() ? "" : " " + p.version);
+        title_ = pluginsTitle() + " > " + p.name + (p.version.empty() ? "" : " " + p.version);
         status_ = p.status + (p.description.empty() ? "" : "  |  " + p.description);
         std::vector<Row> lines;
         if (!p.manifestError.empty()) {
@@ -941,6 +960,11 @@ void SettingsMenu::refresh() {
             en.options = {"switch"};
             en.stepIdx = p.enabled ? 1 : 0;
             lines.push_back(en);
+            if (updateOffered(repo_, p)) {
+                Row up{"Update Available", "See What Is New", Action::OpenPluginUpdate};
+                up.options = {"button"};
+                lines.push_back(up);
+            }
             for (size_t si = 0; si < p.settings.size(); ++si) {
                 const PluginHost::Setting& st = p.settings[si];
                 std::string value = plugins_->settingValueLabel(pluginIdx_, static_cast<int>(si));
@@ -979,77 +1003,77 @@ void SettingsMenu::refresh() {
             del.options = {"danger"};  // drawn in red: the one destructive row of the page
             lines.push_back(del);
         }
-        constexpr int kPerPage = 11;  // + "Back to Plugins" = the 12 compact lines
+        constexpr int kPerPage = 11;  // + the way back = the 12 compact lines
         pluginPages_ = std::max(1, (static_cast<int>(lines.size()) + kPerPage - 1) / kPerPage);
         pluginPage_ = std::clamp(pluginPage_, 0, pluginPages_ - 1);
         for (int i = pluginPage_ * kPerPage; i < std::min(static_cast<int>(lines.size()), (pluginPage_ + 1) * kPerPage); ++i) {
             rows_.push_back(lines[static_cast<size_t>(i)]);
         }
-        rows_.push_back({"Back to Plugins", "", Action::BackToPlugins});
-        if (!pluginNotice_.empty() && std::chrono::steady_clock::now() < pluginNoticeUntil_) status_ = pluginNotice_;
+        rows_.push_back({pluginListUsed_ ? "Back to All Plugins" : "Back to Plugins & Logs", "", Action::Back});
         // (Which page is shown: the header pager says it.)
     } else if (section_ == 4) {
-        title_ = "Settings > Vault & Privacy";
-        toggle("Auto-Lock on Headset Removal", VaultManager::instance().autoLockHeadsetOff(),
-               Action::CycleVaultAutoLockHeadset);
-        toggle("Private Browsing While Vault Is Open", vaultForceIncognito_, Action::ToggleVaultForceIncognito);
-
-        const int toSec = VaultManager::instance().autoLockTimeoutSec();
-        const int toIdx = (toSec == 120) ? 1 : (toSec == 300) ? 2 : (toSec == 600) ? 3 : 0;
-        const char* toNames[4] = {"Off", "2 Minutes", "5 Minutes", "10 Minutes"};
-        choice("Inactivity Auto-Lock", toNames[toIdx], 4, toIdx, Action::CycleVaultTimeout, true, toNames);
-
-        std::string comboLabel;
-        if (VaultManager::instance().isRecordingCombo()) {
-            comboLabel = "Recording " + std::to_string(VaultManager::instance().recordedCount()) + " / 6";
-        } else {
-            comboLabel = VaultManager::instance().comboString();
+        title_ = "Settings > Vault";
+        VaultManager& vm = VaultManager::instance();
+        const std::string sep = "  \xC2\xB7  ";
+        group("Opening");
+        binding("Unlock Combination",
+                vm.isRecordingCombo() ? "Recording " + std::to_string(vm.recordedCount()) + " / 6"
+                                      : "Set" + sep + "press to record",
+                Action::RecordVaultCombo);
+        std::string rec = vm.recoveryFile();
+        if (const char* home = std::getenv("HOME"); home != nullptr && *home && rec.rfind(home, 0) == 0) {
+            rec = "~" + rec.substr(std::strlen(home));
         }
-        binding("Unlock Combination", comboLabel, Action::RecordVaultCombo);
+        note("The buttons that open the vault. Forgot them? They are written down in " + rec + ".");
         segmented("Combo Feedback", {"Every Press", "Correct Steps", "Unlock Only", "Off"},
-                  static_cast<int>(VaultManager::instance().comboFeedback()) % 4, Action::CycleVaultComboFeedback);
-        rows_.back().note = "How entering the unlock combination feels in the controllers.";
+                  static_cast<int>(vm.comboFeedback()) % 4, Action::CycleVaultComboFeedback);
+        note("How entering the combination feels in the controllers.");
         rows_.back().optionNotes = {
             "The same tick for every button, right or wrong: nobody can tell from it how far you got.",
             "A tick for right buttons only. Easier to enter, but someone could find the combination by trying.",
             "No tick while you enter it: only opening and locking the vault rumble.",
             "No rumble at all."};
-
-        VaultManager& vm = VaultManager::instance();
+        group("Locking");
+        toggle("When You Take the Headset Off", vm.autoLockHeadsetOff(), Action::CycleVaultAutoLockHeadset);
+        note("Locks the vault when the headset comes off.");
+        const int toSec = vm.autoLockTimeoutSec();
+        const int toIdx = (toSec == 120) ? 1 : (toSec == 300) ? 2 : (toSec == 600) ? 3 : 0;
+        const char* toNames[4] = {"Off", "2 Minutes", "5 Minutes", "10 Minutes"};
+        choice("When Nothing Happens", toNames[toIdx], 4, toIdx, Action::CycleVaultTimeout, true, toNames);
+        note("Locks the vault after this time without input.");
+        group("Privacy & Storage");
+        toggle("Private Browsing While Open", vaultForceIncognito_, Action::ToggleVaultForceIncognito);
+        note("The browser opens incognito while the vault is open.");
         {
             // SD2: the vault on the SD card (key, combination and thumbnails stay on the headset).
             const bool onCard = vm.location() == VaultManager::Location::SdCard;
             const std::string card = sdCardMount();
             const bool moving = !vaultMoveStatus_.empty();
             const bool canOpenMove = moving || (onCard ? vm.available() : !card.empty());
-            // Like every other row: the name as the label, where it is (and what a press does) as the value.
-            const std::string sep = "  \xC2\xB7  ";
+            // Where it is, and what a press does.
             const std::string value = moving ? "Moving... (Options / Cancel)"
                 : (onCard ? "SD Card" + sep + (vm.available() ? "Move to Headset..." : "SD card not inserted")
                           : "Headset" + sep + (!card.empty() ? "Move to SD Card..." : "No SD card inserted"));
-            rows_.push_back({"Vault Location", value, Action::MoveVault, canOpenMove});        }
-        // One status line: the most important thing wins.
-        std::string rec = vm.recoveryFile();
-        if (const char* home = std::getenv("HOME"); home != nullptr && *home && rec.rfind(home, 0) == 0) {
-            rec = "~" + rec.substr(std::strlen(home));
+            rows_.push_back({"Vault Location", value, Action::MoveVault, canOpenMove});
+            note(onCard && !vm.available() ? "The vault is on the SD card: insert it to see your files."
+                                           : "Where the encrypted files are.");
         }
-        if (!vaultMoveStatus_.empty()) {
-            hint(vaultMoveStatus_);
+        // What goes on right now comes before the rows' notes.
+        if (vm.isRecordingCombo()) {
+            hint("Press 6 buttons (A, B, X, Y). Pull the trigger on this row to cancel.", true);
+        } else if (!vaultMoveStatus_.empty()) {
+            hint(vaultMoveStatus_, true);
         } else if (!vaultMoveNotice_.empty() && std::chrono::steady_clock::now() < vaultMoveNoticeUntil_) {
-            hint(vaultMoveNotice_);
-        } else if (vm.location() == VaultManager::Location::SdCard && !vm.available()) {
-            hint("The vault is on the SD card: insert it to see your files.");
+            hint(vaultMoveNotice_, true);
         } else if (vm.migrating() && vm.migrationTotal() > 0) {
             hint("Encrypting vault files in the background: " + std::to_string(vm.migrationDone()) + " / " +
-                 std::to_string(vm.migrationTotal()) + ". The vault stays usable meanwhile.");
-        } else {
-            hint("Files are encrypted (AES-256). Forgot the combination? It is written down in " + rec + ".");
+                 std::to_string(vm.migrationTotal()) + ". The vault stays usable meanwhile.", true);
         }
     } else if (showingButtons()) {
-        // Read-only: one row per action with the buttons SteamVR binds to it, drawn as a table (the
-        // renderer says above it where buttons are changed); the header pager (< n / m >) turns pages.
+        // Read-only: one row per action with the buttons SteamVR binds to it, drawn as a table (the status
+        // line says where buttons are changed); the header pager (< n / m >) turns pages.
         const int page = section_ - kButtonsSection;
-        title_ = "Settings > Controls & Input > Buttons";
+        title_ = "Settings > Controllers > Buttons";
         hint(!controlsNotice_.empty() ? controlsNotice_ : (buttonsPages() > 1 ? std::string(kButtonsPagesStatus) : std::string(kButtonsStatus)));
         const int n = static_cast<int>(controlsInfo_.size());
         for (int i = page * kButtonsPerPage; i < std::min(n, (page + 1) * kButtonsPerPage); ++i) {
@@ -1082,7 +1106,7 @@ void SettingsMenu::refresh() {
             add.enabled = !full;
             rows_.push_back(add);
         }
-        rows_.push_back({"Back to Files & Web", "", Action::BackToFilesWeb});
+        rows_.push_back({"Back to Files & Web", "", Action::Back});
     } else if (section_ == 17) {
         if (shortcutIdx_ < 0 || shortcutIdx_ >= static_cast<int>(shortcuts_.size())) shortcutIdx_ = 0;
         const Shortcut& sc = shortcuts_.empty() ? Shortcut{} : shortcuts_[static_cast<size_t>(shortcutIdx_)];
@@ -1099,11 +1123,11 @@ void SettingsMenu::refresh() {
             del.options = {"danger"};  // drawn in red: the one destructive row of the page
             rows_.push_back(del);
         }
-        rows_.push_back({"Back to Shortcuts", "", Action::BackToShortcuts});
+        rows_.push_back({"Back to Shortcuts", "", Action::Back});
     } else if (colorPickerTarget() >= 0) {
         // No rows: the renderer draws the picker (suggested colours, square, hue strip, Reset, Back).
-        title_ = section_ == kTextColorSection ? "Settings > UI & Appearance > Text Color"
-                                               : "Settings > UI & Appearance > Accent Color";
+        title_ = section_ == kTextColorSection ? "Settings > Menus > Text Color"
+                                               : "Settings > Menus > Accent Color";
         hint("Stick: Choose  |  A or Trigger: Pick (square / strip: then move it with the stick, or drag)  |  "
              "B: Back (the color is kept)");
     } else if (section_ == 21) {
@@ -1112,7 +1136,7 @@ void SettingsMenu::refresh() {
         toggle("Resolution & FPS", listShowRes_, Action::ToggleListColRes);
         toggle("File Size", listShowSize_, Action::ToggleListColSize);
         toggle("Video Duration", listShowDuration_, Action::ToggleListColDuration);
-        rows_.push_back({"Back to Files & Web", "", Action::BackToFilesWeb});
+        rows_.push_back({"Back to Files & Web", "", Action::Back});
     } else if (section_ == 13) {
         // Download Folder: one full-width line per choice (a list page), each with the free space
         // of the drive it is on.
@@ -1152,60 +1176,18 @@ void SettingsMenu::refresh() {
                  Action::PickDownloadFolder, 0);
         }
         rows_.push_back({"Other Folder...", "Choose in the file browser", Action::PickDownloadFolder});
-        rows_.push_back({"Back to Files & Web", "", Action::BackToFilesWeb});
+        rows_.push_back({"Back to Files & Web", "", Action::Back});
         hint("Downloads are saved to the checked folder.");
-    } else if (section_ == kPassthroughSection) {
-        title_ = "Settings > Display & Cinema > Passthrough";
-        const bool have = passthroughOffered_;
-        const char* const why = passthroughRefused_ ? "Refused by the headset" : "Not offered by the headset";
-        static const char* const kDimNames[passthrough::kDimSteps] = {"0%",  "10%", "20%", "30%", "40%",
-                                                                      "50%", "60%", "70%", "80%", "90%"};
-        static const char* const kScreenNames[] = {"0%", "10%", "20%", "35%", "50%"};
-        static_assert(std::size(kScreenNames) == std::size(passthrough::kScreenSteps));
-        const bool button = have && passthroughButton_, always = have && passthrough_;
-        toggle("Passthrough Button", button, Action::TogglePassthroughButton, have);
-        offBecause(why);
-        rows_.back().note = "Y while something plays shows your real room, with 180 and 360 videos too. Y again brings everything back.";
-        toggle("Pause in Passthrough", passthroughPause_, Action::TogglePassthroughPause, button);
-        offBecause(have ? "Turn on the button" : why);
-        rows_.back().note = "Everything that plays pauses while the button shows your room, and goes on afterwards.";
-        int step = 0;
-        while (passthrough::kScreenSteps[step] != passthrough::correctedScreens(passthroughScreens_)) ++step;
-        choice("Screens in Passthrough", kScreenNames[step], static_cast<int>(std::size(kScreenNames)), step,
-               Action::CyclePassthroughScreens, button, kScreenNames);
-        offBecause(have ? "Turn on the button" : why);
-        rows_.back().note = "How much of the screens is left over your room while the button shows it. 0% hides them.";
-        step = passthrough::correctedDim(passthroughLookDim_) / passthrough::kDimStep;
-        choice("Dimming in Passthrough", kDimNames[step], passthrough::kDimSteps, step, Action::CyclePassthroughLookDimming,
-               button, kDimNames);
-        offBecause(have ? "Turn on the button" : why);
-        rows_.back().note = "How much darker your room looks while the button shows it.";
-        toggle("Always Show Room", always, Action::TogglePassthrough, have);
-        offBecause(why);
-        rows_.back().note = "Your real room around flat screens all the time, in place of the Room color. "
-                            "180 and 360 videos stay black.";
-        step = passthrough::correctedDim(passthroughDim_) / passthrough::kDimStep;
-        choice("Room Dimming", kDimNames[step], passthrough::kDimSteps, step, Action::CyclePassthroughDimming, always,
-               kDimNames);
-        offBecause(have ? "Room is not shown" : why);
-        rows_.back().note = "How much darker your room looks with Always Show Room.";
-        rows_.push_back({"Back to Display & Cinema", "", Action::Back});
 #ifdef PIXELVR_ENABLE_DEPTH3D
     } else if (section_ == kDepth3DSection) {
         const Depth3DParams curP = depth3dParams();
-        title_ = "Settings > Display & Cinema > 2D to 3D";
-        hint(depth3dModelPresent_
-                 ? "Changes apply live while playing. Click a step, use Left / Right, or press Y to reset a row."
-                 : depth3dNoModelNote());
-        toggle("2D to 3D", depth3dEnabled(), Action::ToggleDepth3D);
-        rows_.back().note = depth3dModelPresent_ ? "Turn 2D-to-3D on or off for flat videos (default On; also on the dock)."
-                                                 : depth3dNoModelNote();
-        toggle("2D to 3D for Pictures", depth3dPicturesEnabled(), Action::ToggleDepth3DPictures);
-        rows_.back().note =
-            depth3dModelPresent_
-                ? "The same for flat pictures, remembered on its own (default Off; also on the picture dock). Uses the tuning below."
-                : depth3dNoModelNote();
-
+        title_ = "Settings > Screens > 2D to 3D";
+        group("Turn On For");
+        toggle("Videos", depth3dEnabled(), Action::ToggleDepth3D);
+        note(depth3dModelPresent_ ? "Also on the control panel." : depth3dNoModelNote());
+        toggle("Pictures", depth3dPicturesEnabled(), Action::ToggleDepth3DPictures);
+        note(depth3dModelPresent_ ? "Also on the control panel of a picture." : depth3dNoModelNote());
+        group("Depth");
         static constexpr Action kSliderActions[kDepth3DSliderCount] = {
             Action::CycleDepth3DStrength,
             Action::CycleDepth3DPlane,
@@ -1219,61 +1201,150 @@ void SettingsMenu::refresh() {
             const int stepIdx = depth3dSliderStepForParams(curP, i);
             choice(spec.label, depth3dSliderFormatValue(curP, i), spec.count, stepIdx, kSliderActions[i], true,
                    spec.names);
-            rows_.back().note = spec.explanation;
+            note(spec.explanation);
         }
-
-        rows_.push_back({"Reset 3D settings", "Restore default tuning", Action::ResetDepth3DDefaults});
-        rows_.back().note = "Reset all 2D-to-3D tuning sliders to defaults (keeps 2D to 3D On/Off as set).";
-        rows_.push_back({"Back to Display & Cinema", "", Action::Back});
+        rows_.push_back({"Reset Depth", "Restore defaults", Action::ResetDepth3DDefaults});
+        note("Sets the sliders above back. Videos and Pictures stay as they are.");
 #endif
-    } else if (section_ == 10) {
-        title_ = "Settings > Playback & Tracks > Video Track";
-        for (std::size_t i = 0; i < videoStreams_.size(); ++i) {
-            option(videoStreams_[i].second, static_cast<int>(i) == videoSel_,
-                   Action::PickVideoStream, static_cast<int>(i));
-        }
-        rows_.push_back({"Back to Playback & Tracks", "", Action::Back});
-    } else if (section_ == 11) {
-        title_ = "Settings > Playback & Tracks > Audio Track";
-        for (std::size_t i = 0; i < audioStreams_.size(); ++i) {
-            option(audioStreams_[i].second, static_cast<int>(i) == audioSel_,
-                   Action::PickAudioStream, static_cast<int>(i));
-        }
-        rows_.push_back({"Back to Playback & Tracks", "", Action::Back});
     } else if (subLangList_) {  // section_ == 12, opened from Subtitle Language
-        title_ = "Settings > Playback & Tracks > Subtitle Language";
+        title_ = "Settings > Playback > Subtitle Language";
         for (int i = 0; i < kSubtitleLanguageCount; ++i) {
             option(kSubtitleLanguages[i].name, i == subLangIdx_, Action::PickSubtitleLanguage, i);
         }
-        rows_.push_back({"Back to Playback & Tracks", "", Action::Back});
+        rows_.push_back({"Back to Playback", "", Action::Back});
     } else {  // section_ == 12: preferred-language list
-        title_ = "Settings > Playback & Tracks > Preferred Audio Language";
+        title_ = "Settings > Playback > Preferred Audio Language";
         for (int i = 0; i < kLangCount; ++i) {
             option(kLangNames[i], i == audioLangIdx_, Action::PickLanguage, i);
         }
-        rows_.push_back({"Back to Playback & Tracks", "", Action::Back});
+        rows_.push_back({"Back to Playback", "", Action::Back});
+    }
+    if (onPluginPage() && !pluginNotice_.empty() && std::chrono::steady_clock::now() < pluginNoticeUntil_) {
+        hint(pluginNotice_, true);
     }
     paginateList();  // (every branch above falls through to here)
+    for (std::size_t g = 0; g < groups.size(); ++g) {
+        const std::size_t end = g + 1 < groups.size() ? groups[g + 1].first : rows_.size();
+        for (std::size_t i = groups[g].first; i < end; ++i) rows_[i].group = groups[g].second;
+    }
     applyPickers();
     // A card page shows at most 12 cards (6 rows of 2; a 7th row would sit on the status line):
     // more rows than that would be invisible and still selectable. Pages longer than that must be
     // shortened or paged.
-    if (!compactPage() && static_cast<int>(rows_.size()) > 12) {
+    if (!compactPage() && groups.empty() && static_cast<int>(rows_.size()) > 12) {
         static int warned = -1;
         if (warned != section_) PIXELVR_LOG_WARN("Settings page %d has %d rows: only 12 are shown", section_, static_cast<int>(rows_.size()));
         warned = section_;
     }
+    if (!groups.empty()) selected_ = std::clamp(selected_, 0, static_cast<int>(rows_.size()) - 1);
     fixListSelection();
 }
 
+// One row per installed plugin, then one per package waiting in the download folders. As lines of the plugin
+// list, or as rows of Plugins & Logs: more than it has room for become one row that opens the list.
+void SettingsMenu::addPluginRows(bool lines) {
+    const auto& list = pluginList(plugins_);
+    int updates = 0;
+    for (size_t i = 0; i < list.size(); ++i) {
+        // (The name only: the version is in the plugin page's title.)
+        Row r{list[i].name,
+              list[i].enabled || !list[i].manifestError.empty() ? list[i].status : std::string("Off"), Action::OpenPlugin};
+        r.data = static_cast<int>(i);
+        const bool update = updateOffered(repo_, list[i]);
+        if (update) {
+            ++updates;
+            r.options = {"update"};  // (the green arrow)
+        }
+        if (!lines) {
+            // The note has the status again: beside a long name the row has no room for all of it.
+            if (r.value.empty()) r.value = "On";
+            r.note = r.value + (std::strchr(".!?", r.value.back()) ? " " : ". ") +
+                     (update ? "An update is available on the plugin's own page." : "Opens the plugin's own page.");
+        }
+        if (lines) {
+            r.kind = Kind::PluginLine;
+            r.stepIdx = list[i].enabled ? 1 : 0;
+            r.steps = pluginRemoveArmed_ == static_cast<int>(i) ? 1 : 0;
+        }
+        rows_.push_back(r);
+    }
+    // Plugin packages waiting in the download folders (and their subfolders): one press installs.
+    pluginPackages_.clear();
+    {
+        std::vector<std::string> roots{downloadDir()};
+        if (const char* home = std::getenv("HOME")) roots.push_back(std::string(home) + "/Downloads");
+        auto isPkg = [](const std::filesystem::path& f) {
+            std::string e = f.extension().string();
+            for (char& c : e) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            return e == ".pvrplugin";
+        };
+        for (size_t r = 0; r < roots.size(); ++r) {
+            if (std::find(roots.begin(), roots.begin() + static_cast<long>(r), roots[r]) != roots.begin() + static_cast<long>(r)) continue;
+            std::error_code ec;
+            for (const auto& e : std::filesystem::directory_iterator(roots[r], ec)) {
+                std::error_code ec2;
+                if (e.is_regular_file(ec2) && isPkg(e.path())) pluginPackages_.push_back(e.path().string());
+                if (e.is_directory(ec2)) {
+                    for (const auto& f : std::filesystem::directory_iterator(e.path(), ec2)) {
+                        std::error_code ec3;
+                        if (f.is_regular_file(ec3) && isPkg(f.path())) pluginPackages_.push_back(f.path().string());
+                    }
+                }
+            }
+        }
+        std::sort(pluginPackages_.begin(), pluginPackages_.end());
+        if (pluginPackages_.size() > 8) pluginPackages_.resize(8);
+    }
+    {
+        std::vector<std::string> offered;
+        for (const std::string& file : pluginPackages_) {
+            PluginHost::PackageInfo info;
+            if (!plugins_ || !plugins_->probePackage(file, info)) continue;  // not a readable package
+            const PluginHost::Plugin* have = nullptr;
+            for (const auto& pl : list) {
+                if (pl.id == info.id) have = &pl;
+            }
+            if (have && PluginHost::compareVersions(info.version, have->version) <= 0) continue;  // installed
+            const std::filesystem::path f(file);
+            Row r{have ? "Update " + info.name + " " + have->version + " to " + info.version
+                       : "Install " + info.name + " " + info.version,
+                  "From " + f.parent_path().filename().string(), Action::InstallPluginPackage};
+            r.data = static_cast<int>(offered.size());
+            if (!lines) {  // (a row: the name left, what a press does right; the note says the rest)
+                r.note = r.label + " " + (have ? "with" : "from") + " a file in the folder \"" + f.parent_path().filename().string() + "\".";
+                r.label = info.name;
+                r.value = have ? "Update " + have->version + " to " + info.version : "Install " + info.version;
+            }
+            offered.push_back(file);
+            rows_.push_back(r);
+        }
+        pluginPackages_ = std::move(offered);
+    }
+    if (repo_) repo_->refresh();  // for the updates and the Install Plugins page
+    pluginListUsed_ = static_cast<int>(rows_.size()) > kMaxPluginRows;
+    if (lines || !pluginListUsed_) return;
+    const std::string sep = "  \xC2\xB7  ";
+    std::string value = std::to_string(list.size()) + " installed";
+    if (updates > 0) value += sep + std::to_string(updates) + (updates == 1 ? " update" : " updates");
+    if (!pluginPackages_.empty()) value += sep + std::to_string(pluginPackages_.size()) + " to install";
+    Row all{"All Plugins", value, Action::EnterPlugins};
+    if (updates > 0) all.options = {"update"};
+    all.note = "Switch plugins on and off, and open their pages.";
+    rows_ = {all};
+}
+
+std::string SettingsMenu::pluginsTitle() const {
+    return std::string("Settings > Plugins & Logs") + (pluginListUsed_ || section_ == kPluginsSection ? " > All Plugins" : "");
+}
+
 void SettingsMenu::paginateList() {
-    const bool list = section_ == 10 || section_ == 11 || section_ == 12 || section_ == kPluginsSection ||
+    const bool list = section_ == 12 || section_ == kPluginsSection ||
                       section_ == kStoreSection;
     // The last row stays on every page when it is the way back (the plugin list has none: header button).
     const int tail = (list && section_ != kPluginsSection && !rows_.empty()) ? 1 : 0;
     const int kPerPage = 12 - tail;  // the 12 cards / lines a page shows
     const int n = static_cast<int>(rows_.size()) - tail;
-    const bool optionList = section_ == 10 || section_ == 11 || section_ == 12;
+    const bool optionList = section_ == 12;
     if (!list || n <= kPerPage) {
         listPages_ = 1;
         listPage_ = 0;
@@ -1322,21 +1393,11 @@ SettingsMenu::Action SettingsMenu::activate() {
     }
     const Action act = rows_[selected_].action;
     switch (act) {
-        case Action::EnterVideoList: section_ = 10; selected_ = 0; refresh(); break;
-        case Action::EnterAudioList: section_ = 11; selected_ = 0; refresh(); break;
         case Action::EnterLangList:  subLangList_ = false; section_ = 12; selected_ = 0; refresh(); break;
         case Action::EnterSubLangList: subLangList_ = true; section_ = 12; selected_ = 0; refresh(); break;
-        case Action::Back: {
-            const int from = section_;
-            section_ = (section_ >= 10 && section_ <= 12) ? 2 : 0;  // list -> Tracks; else -> Display
-            selected_ = 0;
-            refresh();
-            if (from == kPassthroughSection) selectRowWithAction(Action::EnterPassthrough);
-#ifdef PIXELVR_ENABLE_DEPTH3D
-            if (from == kDepth3DSection) selectRowWithAction(Action::EnterDepth3D);
-#endif
+        case Action::Back:
+            navigateBack();
             break;
-        }
 #ifdef PIXELVR_ENABLE_DEPTH3D
         case Action::EnterDepth3D:
             section_ = kDepth3DSection;
@@ -1436,11 +1497,6 @@ SettingsMenu::Action SettingsMenu::activate() {
             refresh();
             break;
         }
-        case Action::BackToShortcuts:
-            section_ = 22;
-            selected_ = shortcutIdx_;
-            refresh();
-            break;
         case Action::EnterDownloadFolder:
             section_ = 13;
             selected_ = 0;
@@ -1453,16 +1509,7 @@ SettingsMenu::Action SettingsMenu::activate() {
                 downloadCustom_.clear();
                 saveConfig();
             }
-            section_ = kFilesWebSection;
-            selected_ = 0;
-            refresh();
-            break;
-        }
-        case Action::BackToFilesWeb: {
-            const int from = section_;
-            section_ = kFilesWebSection;
-            selected_ = from == 21 ? 1 : (from == 22 ? 2 : 0);  // on the row the page was opened from
-            refresh();
+            navigateBack();
             break;
         }
         case Action::CycleDownloadDir:
@@ -1481,17 +1528,6 @@ SettingsMenu::Action SettingsMenu::activate() {
             measureVault();
             section_ = kVaultMoveSection;
             selected_ = 0;
-            refresh();
-            break;
-        case Action::BackToVault:
-            section_ = 4;
-            selected_ = 0;
-            refresh();
-            selectRowWithAction(Action::MoveVault);
-            break;
-        case Action::ToggleSwapEyes:
-            swapEyes_ = !swapEyes_;
-            saveConfig();
             refresh();
             break;
         case Action::ToggleModels:
@@ -1606,11 +1642,6 @@ SettingsMenu::Action SettingsMenu::activate() {
             saveConfig();
             refresh();
             break;
-        case Action::EnterPassthrough:
-            section_ = kPassthroughSection;
-            selected_ = 0;
-            refresh();
-            break;
         case Action::TogglePassthroughButton:
             passthroughButton_ = !passthroughButton_;
             saveConfig();
@@ -1636,24 +1667,10 @@ SettingsMenu::Action SettingsMenu::activate() {
             saveConfig();
             refresh();
             break;
-        case Action::PickVideoStream:
-            videoSel_ = rows_[selected_].data;
-            section_ = 2;
-            selected_ = 0;
-            refresh();
-            break;
-        case Action::PickAudioStream:
-            audioSel_ = rows_[selected_].data;
-            section_ = 2;
-            selected_ = 0;
-            refresh();
-            break;
         case Action::PickLanguage:
             audioLangIdx_ = rows_[selected_].data;
             saveConfig();
-            section_ = 2;
-            selected_ = 0;
-            refresh();
+            navigateBack();
             break;
         case Action::CycleSubtitleMode:
             subtitleMode_ = (subtitleMode_ + 1) % 3;
@@ -1678,9 +1695,7 @@ SettingsMenu::Action SettingsMenu::activate() {
         case Action::PickSubtitleLanguage:
             subLangIdx_ = std::clamp(rows_[selected_].data, 0, kSubtitleLanguageCount - 1);
             saveConfig();
-            section_ = 2;
-            selected_ = 0;
-            refresh();
+            navigateBack();
             break;
         case Action::CycleVaultComboFeedback:
             VaultManager::instance().setComboFeedback(static_cast<VaultManager::ComboFeedback>(
@@ -1702,12 +1717,12 @@ SettingsMenu::Action SettingsMenu::activate() {
             break;
         }
         case Action::RecordVaultCombo:
+            message_.clear();  // (the combination from before)
             if (VaultManager::instance().isRecordingCombo()) {
                 VaultManager::instance().cancelRecordingCombo();
                 status_ = "Recording cancelled: the combination stays as it was.";
             } else {
                 VaultManager::instance().startRecordingCombo();
-                status_ = "Press 6 buttons (A, B, X, Y). Pull the trigger on this row to cancel.";
             }
             refresh();
             break;
@@ -1816,20 +1831,9 @@ SettingsMenu::Action SettingsMenu::activate() {
             saveConfig();
             refresh();
             break;
-        case Action::BackToUI:
-            section_ = 1;
-            selected_ = 0;
-            refresh();
-            break;
         case Action::EnterPlugins:
-        case Action::BackToPlugins:
             if (plugins_) plugins_->rescan();
             section_ = kPluginsSection;
-            selected_ = 0;
-            refresh();
-            break;
-        case Action::BackToControls:
-            section_ = 3;
             selected_ = 0;
             refresh();
             break;
@@ -1839,6 +1843,9 @@ SettingsMenu::Action SettingsMenu::activate() {
             section_ = kPluginSection;
             selected_ = 0;
             refresh();
+            break;
+        case Action::OpenPluginUpdate:
+            openPluginUpdate(pluginIdx_);
             break;
         case Action::TogglePluginEnabled:
             if (plugins_ && pluginIdx_ < static_cast<int>(plugins_->plugins().size())) {
@@ -1911,6 +1918,7 @@ SettingsMenu::Action SettingsMenu::activateSegment(int segment) {
 // step name wider than the value's room even at Caption). The list pages have their own layout.
 void SettingsMenu::applyPickers() {
     if (compactPage()) return;
+    const float well = !rows_.empty() && !rows_[0].group.empty() ? settings_layout::kWellHalfW : settings_picker::kWellHalfW;
     const float ts = uiTextScale();
     settings_picker::Measure value, caption;
     if (measure_) {
@@ -1919,10 +1927,10 @@ void SettingsMenu::applyPickers() {
     }
     for (Row& r : rows_) {
         if (r.kind == Kind::Segmented && !r.options.empty()) {
-            r.picker = settings_picker::segmentedNeedsPicker(r.options, !r.optionNotes.empty(), value) !=
+            r.picker = settings_picker::segmentedNeedsPicker(r.options, !r.optionNotes.empty(), value, well, ts) !=
                        settings_picker::Reason::None;
         } else if (r.kind == Kind::Choice && r.steps > 1 && static_cast<int>(r.options.size()) == r.steps) {
-            r.picker = settings_picker::sliderNeedsPicker(r.options, caption) != settings_picker::Reason::None;
+            r.picker = settings_picker::sliderNeedsPicker(r.options, caption, well) != settings_picker::Reason::None;
         }
     }
 }
@@ -2254,6 +2262,7 @@ void SettingsMenu::pickerReset() { pickerPickSwatch(colorPickerTarget() == 1 ? 4
 
 void SettingsMenu::close() {
     open_ = false;
+    message_.clear();
     pickerCommit();
     // A combo recording only makes sense on the Vault page: leaving Settings by
     // any route (Main Menu, a rail tab, a web shortcut) cancels it, so later face
@@ -2390,7 +2399,7 @@ void SettingsMenu::shortcutEdit(int idx) {
 void SettingsMenu::showPluginNotice(const std::string& n) {
     pluginNotice_ = n;
     pluginNoticeUntil_ = std::chrono::steady_clock::now() + std::chrono::seconds(6);
-    if (open_ && (section_ == kPluginsSection || section_ == kPluginSection)) refresh();
+    if (open_ && onPluginPage()) refresh();
 }
 
 void SettingsMenu::openPluginStore() {
@@ -2402,6 +2411,7 @@ void SettingsMenu::openPluginStore() {
 
 void SettingsMenu::openPluginUpdate(int i) {
     if (!plugins_ || i < 0 || i >= static_cast<int>(plugins_->plugins().size())) return;
+    pluginIdx_ = i;  // (Back leads to its page)
     storeId_ = plugins_->plugins()[static_cast<size_t>(i)].id;
     storeUpdate_ = true;
     section_ = kStoreItemSection;
@@ -2595,7 +2605,6 @@ void SettingsMenu::loadConfig() {
             if (key == "projection") projectionMode_ = std::clamp(std::stoi(val), 0, 2);
             else if (key == "stereo") stereoMode_ = std::clamp(std::stoi(val), 0, 3);
             else if (key == "remove_bars") removeBlackBars_ = val != "0";
-            else if (key == "swap_eyes") swapEyes_ = (val == "1");
             else if (key == "draw_models") drawModels_ = (val == "1");
             else if (key == "button_labels") buttonLabels_ = (val == "1");
             else if (key == "show_stats") showStats_ = (val == "1");
@@ -2734,7 +2743,6 @@ void SettingsMenu::saveConfig() const {
             file << "projection=" << projectionMode_ << "\n";
             file << "stereo=" << stereoMode_ << "\n";
             file << "remove_bars=" << (removeBlackBars_ ? 1 : 0) << "\n";
-            file << "swap_eyes=" << (swapEyes_ ? 1 : 0) << "\n";
             file << "draw_models=" << (drawModels_ ? 1 : 0) << "\n";
             file << "button_labels=" << (buttonLabels_ ? 1 : 0) << "\n";
             file << "show_stats=" << (showStats_ ? 1 : 0) << "\n";
@@ -2828,34 +2836,23 @@ void SettingsMenu::saveConfig() const {
 // Settings with the controller's buttons alone: Up / Down walk the rows and onto the section list
 // on the rail, Left / Right change the selected value, A presses, B goes back one level.
 
-int SettingsMenu::railSectionCount() const { return VaultManager::instance().isUnlocked() ? 7 : 6; }
+int SettingsMenu::railSectionCount() const {
+    return settings_layout::kSectionCount - (VaultManager::instance().isUnlocked() ? 0 : 1);
+}
 
 int SettingsMenu::railPosOf(int s) const {
-    if (s == 1 || s == kTextColorSection || s == kAccentColorSection) return 1;
-    if (s == kFilesWebSection || s == 13 || s == 17 || s == 21 || s == 22) return 2;
-    if (s == 2 || s == 10 || s == 11 || s == 12) return 3;
-    if (s == 3 || s >= kButtonsSection) return 4;
-    if (s == kPluginsSection || s == kPluginSection || s == kStoreSection || s == kStoreItemSection) return 5;
-    if (s == 4 || s == kVaultMoveSection) return 6;
-    return 0;  // Display & Cinema
+    while (parentOf(s) >= 0) s = parentOf(s);
+    const auto it = std::find(std::begin(kRailSections), std::end(kRailSections), s);
+    return it == std::end(kRailSections) ? 0 : static_cast<int>(it - std::begin(kRailSections));
 }
 
 void SettingsMenu::openRailSection(int pos) {
     railFocus_ = false;
     pickerRelease();
     pickerCommit();  // (leaving a colour picker keeps the colour)
-    switch (pos) {
-        case 0: setSection(0); break;
-        case 1: setSection(1); break;
-        case 2: setSection(kFilesWebSection); break;
-        case 3: setSection(2); break;
-        case 4: setSection(3); break;
-        case 5: openPluginsPage(); break;
-        case 6:
-            if (VaultManager::instance().isUnlocked()) setSection(4);
-            break;
-        default: break;
-    }
+    if (pos < 0 || pos >= railSectionCount()) return;
+    if (kRailSections[pos] == kPluginsLogsSection && plugins_) plugins_->rescan();
+    setSection(kRailSections[pos]);
 }
 
 void SettingsMenu::enterRail() {
@@ -2910,7 +2907,7 @@ void SettingsMenu::navUpDown(int d) {
         enterRail();
         return;
     }
-    setSelected(selected_ + d);  // reading order: left card, right card, next row
+    setSelected(selected_ + d);  // reading order, across the groups
 }
 
 SettingsMenu::Action SettingsMenu::navLeftRight(int d, bool& changed) {

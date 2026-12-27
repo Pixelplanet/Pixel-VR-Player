@@ -98,9 +98,9 @@ Point at the gear at the right end of the dock's **3D: Off / On** pill to open
 or close the live settings panel. The pill body still toggles 3D. A close button
 on the panel also dismisses it. The panel closes when the dock hides or the
 current video stops being eligible. Settings are saved to `settings.conf` and
-shared with **Settings > Display & Cinema > 2D to 3D**. Click or drag a slider;
+shared with **Settings > Screens > 2D to 3D**. Click or drag a slider;
 press **Y (Options)** on a Settings row to reset that slider, or choose **Reset
-3D settings** to restore all six defaults.
+Depth** to restore all six defaults.
 
 | Slider | Range | Default | Explanation |
 | --- | --- | --- | --- |
@@ -129,7 +129,7 @@ more slowly after cuts.
 Still pictures are flat by default. On a picture the dock's Format pill (right row 1,
 the same place as on a video) reads **`3D: Off`** / **`3D: On`**, with the same gear. It
 switches 3D for **pictures only**: `depth3d_pictures_enabled` in `settings.conf`, default
-off, also **Settings > Display & Cinema > 2D to 3D > 2D to 3D for Pictures**. The six
+off, also **Settings > Screens > 2D to 3D > Pictures**. The six
 sliders are shared with video (Smoothness has no effect on a still).
 
 | Slide | Pill | Switch |
@@ -333,7 +333,7 @@ release installed:
    normal format pill, Settings says **Model unavailable** and to install the player again,
    videos play and pictures show. Move it back.
 6. Damaged model: `truncate -s 5M ~/PixelVRPlayer/depth3d/*.bin`, restart, turn 3D on. No
-   crash, 3D becomes unavailable. The same with a picture and **2D to 3D for Pictures** on.
+   crash, 3D becomes unavailable. The same with a picture and **2D to 3D** for pictures on.
    Run `install.sh` again to repair it.
 7. Own model: move the folder of step 1 back, restart. The `using the shipped` line is gone;
    if 3D is unavailable now, that model does not fit this build: Settings says to delete the
@@ -364,9 +364,9 @@ release installed:
    3D SBS and verify the Format pill reverts to **`3D SBS`**, then switch back
    to 2D Flat and verify **`3D: Off / On`** returns.
 4. **Live tuning (dock gear & Settings):**
-   - Open **Settings › Display & Cinema › 2D to 3D** while a video plays and
+   - Open **Settings › Screens › 2D to 3D** while a video plays and
      adjust all six sliders live, test **Y** on a slider to reset that row, and
-     test **Reset 3D settings**. Also open the panel from the 3D pill gear and
+     test **Reset Depth**. Also open the panel from the 3D pill gear and
      verify its close button, slider drag, and reset button.
 5. **Persistence:** close and reopen the player to confirm `3D: On / Off` and
    slider values persist in `~/.config/pixelvr/settings.conf`.
