@@ -17,6 +17,7 @@
 //   music_shimmer_test --settings <dir>
 //   music_shimmer_test --pictures <dir> [<picture.ppm> <map.u16> <map width> <map height>]
 //   music_shimmer_test --golden <dir>
+//   music_shimmer_test --fisheye <dir>
 //
 // --pictures checks 2D to 3D on picture screens (the two eyes' images against the CPU reference warp, what is
 // drawn when, portrait and big pictures, a clip in between) and writes both eyes of each case (.ppm); with a
@@ -48,6 +49,15 @@
 // side, top-bottom, swap, Focus, zoom, several head poses) with a fixed synthetic frame, so a run before
 // and after a change can be diffed pixel for pixel. It uses only long-stable entry points and builds
 // against older sources too.
+// --fisheye checks the wide-angle formats (docs/VR_FISHEYE.md): fisheye circles of 180 / 190 / 200 / 220
+// degrees and equirectangular front spans, mono / side by side / top-bottom, with swap, Focus, zoom,
+// tilt, pan and a recenter. A synthetic frame whose luma encodes the direction (per eye, so the halves
+// cannot mix) is rendered through the real sphere shader and compared, direction by direction, with the
+// same frame rendered as the 360 equirectangular reference: inside the circle the two must agree within
+// a few bytes, at the edge the soft edge must darken the last degree, outside it must be black, and the
+// left eye must never show the right eye's picture. It also checks the 3D / VR Format dialog with all
+// twelve rows at every Text Size (the laser hit-test for where the glass and the rows are, a render for
+// that it is drawn) and writes pictures of the menu and of a few fisheye views (.ppm).
 
 #include <algorithm>
 #include <array>
@@ -84,6 +94,7 @@
 #include "plugins/plugin_host.hpp"
 #include "ui/settings_layout.hpp"
 #include "ui/settings_menu.hpp"
+#include "util/sphere_map.hpp"
 
 // (The renderer's friend for tests: the button under the laser, set by hand.)
 namespace pixelvr {
@@ -120,6 +131,12 @@ struct MusicAppTest {
     static bool atPanelPoint(const VulkanRenderer& r, float& x, float& y) { return r.pointerOnPanel(x, y); }
     static bool panelDark(const VulkanRenderer& r) { return r.musicPanelBehind_; }
     static float sliderLeft(const VulkanRenderer& r) { return r.settingsSliderLeft_; }
+    // (The 360/180 viewpoint as the sphere draw folds it: pitch = tilt - the recenter's pitch,
+    // yaw = the recenter's yaw + the pan offset (vulkan_renderer.cpp, the sphere push).)
+    static void sphereAdjust(const VulkanRenderer& r, float& pitchTotal, float& yawTotal) {
+        pitchTotal = r.spherePitch_ - r.recenterPitch_;
+        yawTotal = r.sphereYaw_ + r.sphereYawOffset_;
+    }
 };
 }  // namespace pixelvr
 using namespace pixelvr;
@@ -3339,6 +3356,644 @@ void goldenCapture(Rig& rig, const std::string& dir) {
 }
 }  // namespace
 
+// ---- The wide-angle formats (docs/VR_FISHEYE.md): fisheye circles of 180 / 190 / 200 / 220
+// degrees and equirectangular front spans, rendered with the real renderer and checked against
+// the 360 equirectangular reference ----
+namespace {
+
+constexpr double kPiD = 3.14159265358979;
+
+// The colour of a world direction, per source eye, as a limited-range luma byte (the chroma stays
+// neutral). Smooth in lon / lat, so a bilinear tap or one mip step moves it by a byte or two, and
+// clearly different between the eyes, so a half mixed up shows. The reference frame and the
+// fisheye frame are both built from it: a direction shows the same colour in every correct
+// mapping, so the two renders can be compared direction by direction.
+float directionLuma(const double d[3], int eye) {
+    const double lon = std::atan2(d[0], -d[2]);
+    const double lat = std::asin(std::clamp(d[1], -1.0, 1.0));
+    const double v = eye == 0
+                         ? 0.5 + 0.30 * std::sin(3.0 * lon + 0.7) * std::cos(2.0 * lat) +
+                               0.12 * std::sin(5.0 * lat + 1.3)
+                         : 0.5 + 0.30 * std::sin(2.0 * lon - 1.1) * std::cos(3.0 * lat + 0.4) +
+                               0.12 * std::sin(4.0 * lat - 0.8);
+    return static_cast<float>(16.0 + 219.0 * std::clamp(v, 0.03, 0.97));
+}
+
+// One frame of a layout, every texel showing the colour of the direction its mapping gives it:
+// the 360 equirectangular reference (fisheye false, hAngle 360 / vAngle 180) or the case's own
+// mapping - the equidistant circle of `hAngleDeg` across the eye's width, black outside the
+// circle (a tap that reads there shows as wrong), or the equirectangular span hAngleDeg x vAngleDeg.
+void directionFrame(int w, int h, VulkanRenderer::StereoMode st, bool fisheye, double hAngleDeg,
+                    double vAngleDeg, std::vector<uint8_t>& y, std::vector<uint8_t>& uv) {
+    y.assign(static_cast<std::size_t>(w) * h, 16);
+    uv.assign(static_cast<std::size_t>(w) * h / 2, 128);
+    const double hAngle = hAngleDeg * kPiD / 180.0;
+    const double vAngle = vAngleDeg * kPiD / 180.0;
+    for (int j = 0; j < h; ++j) {
+        for (int i = 0; i < w; ++i) {
+            int eye = 0;
+            double px = (i + 0.5) / w, py = (j + 0.5) / h;
+            double eyeW = w, eyeH = h;
+            if (st == VulkanRenderer::StereoMode::SideBySide) {
+                eye = i < w / 2 ? 0 : 1;
+                px = ((i % (w / 2)) + 0.5) / (w / 2);
+                eyeW = w / 2.0;
+            } else if (st == VulkanRenderer::StereoMode::TopBottom) {
+                eye = j < h / 2 ? 0 : 1;
+                py = ((j % (h / 2)) + 0.5) / (h / 2);
+                eyeH = h / 2.0;
+            }
+            double d[3];
+            if (fisheye) {
+                if (std::hypot(px - 0.5, (py - 0.5) / (eyeW / eyeH)) > 0.5) continue;  // outside: black
+                fisheyeDir(px, py, hAngle, eyeW / eyeH, d);
+            } else {
+                equirectDir(px, py, hAngle, vAngle, d);
+            }
+            y[static_cast<std::size_t>(j) * w + i] = static_cast<uint8_t>(directionLuma(d, eye) + 0.5f);
+        }
+    }
+}
+
+// One case: a frame shape, a mapping, and the viewpoint state around it.
+struct FishCase {
+    std::string name;
+    int w = 1024, h = 1024;                                   // the whole frame
+    VulkanRenderer::StereoMode st = VulkanRenderer::StereoMode::Mono;
+    bool fisheye = true;                                      // false: an equirectangular front span
+    int hAngle = 200, vAngle = 180;                           // degrees (fisheye: hAngle across the circle)
+    bool swap = false;
+    float focus = 0.0f, zoom = 1.0f, tilt = 0.0f, pan = 0.0f;
+    int recenterYaw = -1;                                     // degrees; < 0: leave the recenter alone
+    int basePoses = 9;                                        // how many of kFishPoses to run
+};
+
+// Head poses every case turns through: the view centres reach 0, 85, 90, 95, 135 and 180 degrees
+// off the lens axis and +/-45 up, so the circle, its edge and the black outside are all seen from
+// near the middle of the view (small footprints, no grazing blur). Cases add two poses around
+// their own mapping's edge.
+const float kFishPoses[][2] = {{0, 0}, {90, 0}, {180, 0}, {0, 45}, {60, 0}, {135, 0}, {0, -45}, {85, 0}, {95, 0}};
+// Sample directions in one eye's view, in units of the view's span: the centre, the cross and two
+// diagonals, all well inside the 55 degree half-FOV.
+const float kFishGrid[][2] = {{0, 0}, {0.5f, 0}, {-0.5f, 0}, {0, 0.5f}, {0, -0.5f}, {0.35f, 0.35f}, {-0.35f, -0.35f}};
+
+int linearToByte(float l) {
+    const float c = std::clamp(l, 0.0f, 1.0f);
+    const float s = c <= 0.0031308f ? 12.92f * c : 1.055f * std::pow(c, 1.0f / 2.4f) - 0.055f;
+    return static_cast<int>(s * 255.0f + 0.5f);
+}
+
+void fisheyeFormats(Rig& rig, const std::string& dir) {
+    VulkanRenderer& r = rig.r;
+    using Stereo = VulkanRenderer::StereoMode;
+    using Projection = VulkanRenderer::ProjectionMode;
+    r.setControlBar(false);
+    r.setUiLayerEnabled(false);
+    r.setDrawModels(false);
+    r.setMultiScreen(true, 0);
+    r.setMusicView(0, {});
+    r.setMusicView(1, {});
+    VulkanRenderer::ScreenPlacement p;
+    p.active = true;
+    p.center[2] = -3.0f;
+    p.scale = 0.6f;
+    r.setScreenPlacement(0, p);
+    r.setScreenPlacement(1, {});
+
+    const auto resetState = [&] {
+        const float origin[3] = {0, 0, 0}, ahead[3] = {0, 0, -1};
+        r.recenterScreen(origin, ahead);
+        r.setProjectionMode(Projection::Flat);
+        r.setStereoMode(Stereo::Mono);
+        r.setLensShape(LensShape{});
+        r.setSwapEyes(0, false);
+        r.setStereoFocusOffset(0.0f);
+        r.setSphereZoom(1.0f);
+        r.setSpherePitch(0.0f);
+        r.setSphereYawOffset(0.0f);
+    };
+    // `reference` true: the 360 equirectangular reference (the lens is ignored there), else the
+    // case's own mapping. Both renders of a case share every other part of the state.
+    const auto applyState = [&](const FishCase& c, bool reference) {
+        if (c.recenterYaw >= 0) {
+            const float a = c.recenterYaw * kPi / 180.0f;
+            const float origin[3] = {0, 0, 0}, ahead[3] = {std::sin(a), 0.0f, -std::cos(a)};
+            r.recenterScreen(origin, ahead);  // (this also clears the pan offset, so it comes first)
+        }
+        r.setProjectionMode(reference ? Projection::Equirect360 : Projection::Equirect180);
+        LensShape lens;
+        if (!reference) {
+            lens.fisheye = c.fisheye;
+            lens.hAngle = c.hAngle;
+            lens.vAngle = c.vAngle;
+        }
+        r.setLensShape(lens);
+        r.setStereoMode(c.st);
+        r.setSwapEyes(0, c.swap);
+        r.setStereoFocusOffset(c.focus);
+        r.setSphereZoom(c.zoom);
+        r.setSpherePitch(c.tilt);
+        r.setSphereYawOffset(c.pan);
+    };
+    const auto renderPose = [&](float yawDeg, float pitchDeg, Image eyes[2]) {
+        const float yaw = yawDeg * kPi / 180.0f, pitch = pitchDeg * kPi / 180.0f;
+        for (int i = 0; i < 2; ++i) rig.frame(yaw, pitch);
+        r.waitIdle();
+        for (int e = 0; e < 2; ++e) eyes[e] = readImage(*chainOf(rig.eyes[e].handle), 0);
+    };
+    // The pixel nearest a direction of the eye's own space (eyeLook's projection, at the zoom's
+    // span), that pixel's own colour, and that pixel's own direction back. Reading one whole pixel
+    // (not a bilinear mix of two) keeps the expectation exact even where the picture changes fast,
+    // at the circle's edge; judging the pixel's own direction keeps it honest after the snap.
+    const auto samplePixel = [](const Image& img, V3 dirEye, float spanEff, float out[3], V3& dirOut) {
+        const float fx = (dirEye.x / -dirEye.z / spanEff * 0.5f + 0.5f) * img.w;
+        const float fy = (0.5f - dirEye.y / -dirEye.z / spanEff * 0.5f) * img.h;
+        const int i = std::clamp(static_cast<int>(fx), 0, img.w - 1);
+        const int j = std::clamp(static_cast<int>(fy), 0, img.h - 1);
+        float c[4] = {0, 0, 0, 0};
+        img.sample(i + 0.5f, j + 0.5f, c);  // the texel centre: exactly this pixel
+        for (int k = 0; k < 3; ++k) out[k] = c[k];
+        const float u = (i + 0.5f) / img.w, v = (j + 0.5f) / img.h;
+        dirOut = V3{(u - 0.5f) * 2.0f * spanEff, (0.5f - v) * 2.0f * spanEff, -1.0f};
+    };
+    // The world direction a sample shows: the head turn, then the viewpoint (recenter, tilt, pan)
+    // folded the way the sphere push folds them.
+    const auto worldDir = [&](float yawDeg, float pitchDeg, V3 dirEye) {
+        float pitchTotal = 0.0f, yawTotal = 0.0f;
+        MusicAppTest::sphereAdjust(r, pitchTotal, yawTotal);
+        const XrQuaternionf qx{std::sin(0.5f * pitchTotal), 0.0f, 0.0f, std::cos(0.5f * pitchTotal)};
+        const XrQuaternionf qy{0.0f, std::sin(0.5f * yawTotal), 0.0f, std::cos(0.5f * yawTotal)};
+        const XrQuaternionf q = mulQ(mulQ(qx, qy), yawPitch(yawDeg * kPi / 180.0f, pitchDeg * kPi / 180.0f));
+        const float n = std::sqrt(dot3(dirEye, dirEye));
+        return rot(q, dirEye * (1.0f / n));
+    };
+    // The Focus shift's turn of the ray around the vertical axis, as both shaders apply it (for
+    // the equirect path it is the same as sliding lon by s: a turn about the vertical axis).
+    const auto focusTurn = [](V3 d, float s) {
+        const float cs = std::cos(s), ss = std::sin(s);
+        return V3{d.x * cs - d.z * ss, d.y, d.x * ss + d.z * cs};
+    };
+
+    const auto runCase = [&](const FishCase& c) {
+        // The variant state first: the edge poses below are found against it.
+        applyState(c, false);
+        std::vector<std::pair<float, float>> poses;
+        for (int i = 0; i < c.basePoses; ++i) poses.push_back({kFishPoses[i][0], kFishPoses[i][1]});
+        // Two poses whose view centre lands `edge` degrees inside / outside the mapping's own edge,
+        // whatever tilt, pan, recenter or Focus the case has: the head yaw is bisected against the
+        // same world direction the samples are judged with (eye 0's Focus half included). For the
+        // fisheye the edge coordinate is theta, for an equirect span the horizontal angle.
+        const double half = 0.5 * c.hAngle;
+        const double edge = c.fisheye ? 0.5 : 2.0;
+        const float sEye0 = c.st == Stereo::Mono ? 0.0f : 0.5f * c.focus;
+        const auto edgeCoord = [&](float yawDeg) {
+            const V3 dW = worldDir(yawDeg, 0.0f, V3{0.0f, 0.0f, -1.0f});
+            const V3 dF = focusTurn(dW, sEye0);
+            if (c.fisheye) return std::atan2(std::hypot(dF.x, dF.y), -dF.z) * 180.0 / kPiD;
+            return std::fabs(std::atan2(dF.x, -dF.z)) * 180.0 / kPiD;
+        };
+        const auto yawForEdge = [&](double target) {
+            float lo = 0.0f, hi = 180.0f;
+            for (int it = 0; it < 40; ++it) {
+                const float mid = 0.5f * (lo + hi);
+                if (edgeCoord(mid) < target) lo = mid; else hi = mid;
+            }
+            return 0.5f * (lo + hi);
+        };
+        poses.push_back({yawForEdge(half - edge), 0.0f});
+        poses.push_back({yawForEdge(half + edge), 0.0f});
+        const int nPoses = static_cast<int>(poses.size());
+        const double eyeW = c.st == Stereo::SideBySide ? c.w / 2.0 : c.w;
+        const double eyeH = c.st == Stereo::TopBottom ? c.h / 2.0 : c.h;
+        const double eyeAspect = eyeW / eyeH;
+        const double angleRad = c.hAngle * kPiD / 180.0;
+        const double vAngleRad = c.vAngle * kPiD / 180.0;
+        const float spanEff = std::tan(kEyeHalfFovDeg * kPi / 180.0f) * c.zoom;
+
+        // The 360 reference with this case's state: what every direction should look like.
+        std::vector<uint8_t> y, uv;
+        std::vector<float> ref(static_cast<std::size_t>(nPoses) * 2 * 7 * 3);
+        directionFrame(c.w, c.h, c.st, false, 360.0, 180.0, y, uv);  // the 360 reference
+        r.updateVideoTexture(c.w, c.h, y.data(), uv.data(), 1, false, 0);
+        applyState(c, true);
+        for (int pi = 0; pi < nPoses; ++pi) {
+            Image eyes[2];
+            renderPose(poses[pi].first, poses[pi].second, eyes);
+            for (int e = 0; e < 2; ++e) {
+                for (int gi = 0; gi < 7; ++gi) {
+                    const V3 dirEye{kFishGrid[gi][0] * spanEff, kFishGrid[gi][1] * spanEff, -1.0f};
+                    float s[3];
+                    V3 dirPix;
+                    samplePixel(eyes[e], dirEye, spanEff, s, dirPix);
+                    for (int k = 0; k < 3; ++k) ref[(static_cast<std::size_t>((pi * 2 + e) * 7 + gi) * 3) + k] = s[k];
+                }
+            }
+        }
+
+        // The case's own frame and mapping.
+        directionFrame(c.w, c.h, c.st, c.fisheye, c.hAngle, c.vAngle, y, uv);
+        r.updateVideoTexture(c.w, c.h, y.data(), uv.data(), 1, false, 0);
+        applyState(c, false);
+        int strictN = 0, strictBad = 0, strictWorst = 0;
+        int edgeN = 0, edgeBad = 0, edgeWorst = 0;
+        int outN = 0, outBad = 0, outWorst = 0;
+        int crossN = 0, crossBad = 0, skipped = 0;
+        bool layersChecked = false;
+        for (int pi = 0; pi < nPoses; ++pi) {
+            Image eyes[2];
+            renderPose(poses[pi].first, poses[pi].second, eyes);
+            if (!layersChecked) {
+                layersChecked = true;
+                check(rig.layers.empty(), c.name + ": no composition layer over the sphere");
+            }
+            for (int e = 0; e < 2; ++e) {
+                // The Focus shift's signed half for this displayed eye (mono: none).
+                const float sEye = c.st == Stereo::Mono ? 0.0f : (e == 0 ? 0.5f : -0.5f) * c.focus;
+                for (int gi = 0; gi < 7; ++gi) {
+                    const V3 dirEye{kFishGrid[gi][0] * spanEff, kFishGrid[gi][1] * spanEff, -1.0f};
+                    float fish[3];
+                    V3 dirPix;
+                    samplePixel(eyes[e], dirEye, spanEff, fish, dirPix);
+                    // Judge the direction of the pixel actually read, not the grid direction.
+                    const V3 dWorld = worldDir(poses[pi].first, poses[pi].second, dirPix);
+                    const V3 dF = focusTurn(dWorld, sEye);
+                    const double dd[3] = {dF.x, dF.y, dF.z};
+                    double p[2] = {0.0, 0.0}, theta = 0.0;
+                    bool inside = false;
+                    if (c.fisheye) {
+                        inside = fisheyeP(dd, angleRad, eyeAspect, p, &theta);
+                    } else {
+                        inside = equirectP(dd, angleRad, vAngleRad, p);
+                    }
+                    const double latDeg = std::asin(std::clamp(dd[1], -1.0, 1.0)) * 180.0 / kPiD;
+                    const double thetaDeg = theta * 180.0 / kPiD;
+                    const double halfDeg = 0.5 * c.hAngle;
+                    // The soft edge over the last degree inside the fisheye circle (the shader's).
+                    const double soft = c.fisheye
+                                            ? std::clamp((halfDeg - thetaDeg) / 1.0, 0.0, 1.0)
+                                            : 1.0;
+                    const float* refS = &ref[(static_cast<std::size_t>((pi * 2 + e) * 7 + gi) * 3)];
+                    const float* refO = &ref[(static_cast<std::size_t>((pi * 2 + (1 - e)) * 7 + gi) * 3)];
+                    int worst = 0;
+                    const auto delta = [&](const float* want) {
+                        int w = 0;
+                        for (int k = 0; k < 3; ++k) w = std::max(w, std::abs(linearToByte(fish[k]) - linearToByte(want[k])));
+                        return w;
+                    };
+                    const auto blackDelta = [&] {
+                        int w = 0;
+                        for (int k = 0; k < 3; ++k) w = std::max(w, linearToByte(fish[k]));
+                        return w;
+                    };
+                    // Zones: well inside (compare with the reference), the edge band (the soft edge;
+                    // within ~2 texels of the circle the shader pulls its taps inside, so only a
+                    // loose bound is judged there), well outside (black). A pixel within a hair of
+                    // the p boundary can fall on either side in float, so those are skipped.
+                    const double m = 0.002;  // in picture units, over one pixel
+                    int zone = 0;           // 1 = well inside, 2 = the edge band, 3 = well outside
+                    if (c.fisheye) {
+                        if (thetaDeg > halfDeg) {
+                            worst = blackDelta();
+                            ++outN;
+                            outWorst = std::max(outWorst, worst);
+                            if (worst > 3) ++outBad;
+                            zone = 3;
+                        } else if (thetaDeg < halfDeg - 1.0) {
+                            const bool pOut = p[0] < -m || p[0] > 1.0 + m || p[1] < -m || p[1] > 1.0 + m;
+                            const bool pEdge = !pOut && (p[0] < m || p[0] > 1.0 - m || p[1] < m || p[1] > 1.0 - m);
+                            if (pOut) {
+                                worst = blackDelta();
+                                ++outN;
+                                outWorst = std::max(outWorst, worst);
+                                if (worst > 3) ++outBad;
+                                zone = 3;
+                            } else if (!pEdge) {
+                                if (std::fabs(latDeg) > 65.0) {  // the reference blurs at its poles
+                                    ++skipped;
+                                } else {
+                                    worst = delta(refS);
+                                    ++strictN;
+                                    strictWorst = std::max(strictWorst, worst);
+                                    if (worst > 4) ++strictBad;
+                                    zone = 1;
+                                }
+                            } else {
+                                ++skipped;
+                            }
+                        } else {
+                            // The last degree inside the circle: the reference darkened by the soft
+                            // edge. Near the very edge the shader's tap clamp moves the read inward,
+                            // so only a loose bound is judged there.
+                            if (inside && std::fabs(latDeg) > 65.0) {
+                                ++skipped;
+                            } else {
+                                float want[3] = {0.0f, 0.0f, 0.0f};
+                                if (inside) {
+                                    for (int k = 0; k < 3; ++k) want[k] = refS[k] * static_cast<float>(soft);
+                                }
+                                worst = delta(want);
+                                ++edgeN;
+                                edgeWorst = std::max(edgeWorst, worst);
+                                const int tol = inside && soft < 0.35 ? 45 : 8;
+                                if (worst > tol) ++edgeBad;
+                                zone = 2;
+                                if (worst > tol) {
+                                    std::printf("      edge detail: pose %d grid %d eye %d theta %.2f soft %.2f want %d %d %d got %d %d %d\n",
+                                                pi, gi, e, thetaDeg, soft, linearToByte(want[0]),
+                                                linearToByte(want[1]), linearToByte(want[2]), linearToByte(fish[0]),
+                                                linearToByte(fish[1]), linearToByte(fish[2]));
+                                }
+                            }
+                        }
+                    } else {
+                        const bool pOut = p[0] < -m || p[0] > 1.0 + m || p[1] < -m || p[1] > 1.0 + m;
+                        const bool pEdge = !pOut && (p[0] < m || p[0] > 1.0 - m || p[1] < m || p[1] > 1.0 - m);
+                        if (pOut) {
+                            worst = blackDelta();
+                            ++outN;
+                            outWorst = std::max(outWorst, worst);
+                            if (worst > 3) ++outBad;
+                            zone = 3;
+                        } else if (pEdge) {
+                            ++skipped;
+                        } else if (std::fabs(latDeg) > 65.0) {
+                            ++skipped;
+                        } else {
+                            worst = delta(refS);
+                            ++strictN;
+                            strictWorst = std::max(strictWorst, worst);
+                            if (worst > 4) ++strictBad;
+                            zone = 1;
+                        }
+                    }
+                    // The other eye's picture must never show: where the two eyes' colours differ
+                    // clearly, a full-brightness sample has to match its own eye's reference, not
+                    // the other's. (In the edge band both are darkened towards black and can meet.)
+                    if (zone == 1 && c.st != Stereo::Mono) {
+                        int apart = 0;
+                        for (int k = 0; k < 3; ++k) apart = std::max(apart, std::abs(linearToByte(refS[k]) - linearToByte(refO[k])));
+                        if (apart > 20) {
+                            ++crossN;
+                            int near = 0;
+                            for (int k = 0; k < 3; ++k) near = std::max(near, std::abs(linearToByte(fish[k]) - linearToByte(refO[k])));
+                            if (near <= 10) ++crossBad;
+                        }
+                    }
+                }
+            }
+        }
+        char num[128];
+        std::snprintf(num, sizeof num, "%d directions match the 360 reference (worst %d/255 bytes, %d over)", strictN,
+                      strictWorst, strictBad);
+        check(strictN >= 20 && strictBad == 0, c.name + ": " + num);
+        if (c.fisheye) {
+            std::snprintf(num, sizeof num, "the soft edge over the last degree (%d samples, worst %d/255, %d over)", edgeN,
+                          edgeWorst, edgeBad);
+            check(edgeN >= 1 && edgeBad == 0, c.name + ": " + num);
+        }
+        std::snprintf(num, sizeof num, "black outside (%d samples, worst %d/255, %d over)", outN, outWorst, outBad);
+        check(outN >= 5 && outBad == 0, c.name + ": " + num);
+        if (c.st != Stereo::Mono) {
+            std::snprintf(num, sizeof num, "the left eye never shows the right eye's picture (%d distinguishing directions, %d wrong)",
+                          crossN, crossBad);
+            check(crossN >= 10 && crossBad == 0, c.name + ": " + num);
+        }
+        if (skipped > 0) {
+            std::printf("      (%s: %d samples near a boundary or a pole skipped)\n", c.name.c_str(), skipped);
+        }
+        resetState();
+    };
+
+    // The base matrix: every layout at every angle, and the equirectangular spans the metadata
+    // can give (wide, narrow, and narrower vertically too).
+    const Stereo kStereos[3] = {Stereo::Mono, Stereo::SideBySide, Stereo::TopBottom};
+    const char* kLayoutName[3] = {"mono", "sbs", "tb"};
+    const int kLayoutW[3] = {1024, 2048, 1024};
+    const int kLayoutH[3] = {1024, 1024, 2048};
+    const int kAngles[4] = {180, 190, 200, 220};
+    for (int li = 0; li < 3; ++li) {
+        for (const int a : kAngles) {
+            FishCase c;
+            c.name = "fisheye " + std::to_string(a) + " " + kLayoutName[li];
+            c.w = kLayoutW[li];
+            c.h = kLayoutH[li];
+            c.st = kStereos[li];
+            c.hAngle = a;
+            runCase(c);
+        }
+    }
+    {
+        const struct {
+            const char* name;
+            int h, v;
+        } kSpans[] = {{"220x180", 220, 180}, {"200x140", 200, 140}, {"144x144", 144, 144}};
+        for (const auto& s : kSpans) {
+            FishCase c;
+            c.name = std::string("equirect ") + s.name + " mono";
+            c.fisheye = false;
+            c.hAngle = s.h;
+            c.vAngle = s.v;
+            runCase(c);
+        }
+    }
+    // The viewpoint controls around a fisheye: swap, Focus both ways, zoom in and out, tilt and
+    // pan, a recenter, and eye pictures that are not square (the circle is round across the width,
+    // so a wide picture cuts it top and bottom and a tall one leaves black bands).
+    {
+        const struct {
+            const char* name;
+            bool swap;
+            float focus, zoom, tilt, pan;
+            int recenter;
+            int w, h;
+            Stereo st;
+            int angle;
+        } kVariants[] = {
+            {"fisheye 200 sbs swap", true, 0.0f, 1.0f, 0.0f, 0.0f, -1, 2048, 1024, Stereo::SideBySide, 200},
+            {"fisheye 200 sbs focus+", false, 0.35f, 1.0f, 0.0f, 0.0f, -1, 2048, 1024, Stereo::SideBySide, 200},
+            {"fisheye 200 sbs focus-", false, -0.35f, 1.0f, 0.0f, 0.0f, -1, 2048, 1024, Stereo::SideBySide, 200},
+            {"fisheye 200 sbs zoom 0.55", false, 0.0f, 0.55f, 0.0f, 0.0f, -1, 2048, 1024, Stereo::SideBySide, 200},
+            {"fisheye 200 sbs zoom 1.8", false, 0.0f, 1.8f, 0.0f, 0.0f, -1, 2048, 1024, Stereo::SideBySide, 200},
+            {"fisheye 200 sbs tilt+pan", false, 0.0f, 1.0f, 0.3f, 0.5f, -1, 2048, 1024, Stereo::SideBySide, 200},
+            {"fisheye 200 sbs recenter 30", false, 0.0f, 1.0f, 0.0f, 0.0f, 30, 2048, 1024, Stereo::SideBySide, 200},
+            {"fisheye 200 mono wide", false, 0.0f, 1.0f, 0.0f, 0.0f, -1, 1024, 768, Stereo::Mono, 200},
+            {"fisheye 200 mono tall", false, 0.0f, 1.0f, 0.0f, 0.0f, -1, 768, 1024, Stereo::Mono, 200},
+        };
+        for (const auto& v : kVariants) {
+            FishCase c;
+            c.name = v.name;
+            c.w = v.w;
+            c.h = v.h;
+            c.st = v.st;
+            c.hAngle = v.angle;
+            c.swap = v.swap;
+            c.focus = v.focus;
+            c.zoom = v.zoom;
+            c.tilt = v.tilt;
+            c.pan = v.pan;
+            c.recenterYaw = v.recenter;
+            c.basePoses = 4;
+            runCase(c);
+        }
+    }
+
+    // The 3D / VR Format dialog with all twelve rows, at every Text Size: the renderer's own laser
+    // hit-test says where the dialog and its rows are, and a render says the dialog is drawn.
+    {
+        resetState();
+        r.setScreenPlacement(0, {});
+        r.clearVideo(0);
+        VulkanRenderer::ActionMenuData m;
+        m.visible = true;
+        m.page = menupage::Format;
+        m.title = "3D / VR Format";
+        m.subtitle = "Sample Video.mkv";
+        m.options = {"2D|Flat, standard video", "3D SBS|Side-by-side 3D", "3D TB|Top-bottom 3D (over-under)",
+                     "3D FS|Frame-sequential 3D (FS3D)", "VR180|180° 2D (mono)", "VR180 3D|180° side-by-side 3D",
+                     "VR360|360° 2D (mono)", "VR360 3D|360° top-bottom 3D", "VR360 SBS|360° side-by-side 3D",
+                     "Fisheye: 200°", "Swap Left and Right Eye: Off", "Close"};
+        m.selectedOption = 9;
+        r.setActionMenu(m);
+        r.setLaserOn(1, true);
+        float lastHalfH = -1.0f;
+        for (const float text : {0.9f, 1.05f, 1.2f, 1.4f}) {
+            MusicAppTest::textScale(r, text);
+            // Aim the right hand's laser at a grid of panel points and read where it actually lands.
+            int insideN = 0, rowN[12] = {};
+            float maxAbsX = 0.0f, maxAbsY = 0.0f, minY = 0.0f, maxY = 0.0f;
+            float rowSumY[12] = {};
+            std::vector<std::pair<float, float>> rowHits;
+            VulkanRenderer::ControllerVis off, aim;
+            aim.active = true;
+            for (float ay = -0.60f; ay <= 0.601f; ay += 0.01f) {
+                for (float ax = -0.96f; ax <= 0.961f; ax += 0.02f) {
+                    aim.position[0] = ax;
+                    aim.position[1] = ay;
+                    aim.position[2] = 0.0f;
+                    r.setControllers(off, aim);
+                    float hx = 0.0f, hyy = 0.0f;
+                    if (!r.pointerOnPanel(hx, hyy)) continue;
+                    const bool inside = r.actionMenuInside();
+                    const int row = r.actionMenuBtnHovered();
+                    if (inside) {
+                        ++insideN;
+                        maxAbsX = std::max(maxAbsX, std::fabs(hx));
+                        maxAbsY = std::max(maxAbsY, std::fabs(hyy));
+                        minY = std::min(minY, hyy);
+                        maxY = std::max(maxY, hyy);
+                    }
+                    if (row >= 0 && row < 12) {
+                        ++rowN[row];
+                        rowSumY[row] += hyy;
+                        rowHits.push_back({hx, hyy});
+                    }
+                }
+            }
+            r.setControllers(off, off);  // no hover in the renders below
+            bool rowOutside = false;
+            for (const auto& h : rowHits) {
+                if (std::fabs(h.first) > maxAbsX + 0.03f || std::fabs(h.second) > maxAbsY + 0.03f) rowOutside = true;
+            }
+            char num[160];
+            std::snprintf(num, sizeof num, "text %d%%: the dialog glass is %.2f m half-wide, %.2f m half-tall, centred (%d aims inside)",
+                          static_cast<int>(text * 100.0f + 0.5f), maxAbsX, maxAbsY, insideN);
+            const bool glassOk = insideN > 50 && std::fabs(maxAbsX - 0.44f) < 0.03f && maxAbsY > 0.46f && maxAbsY < 0.54f &&
+                                 std::fabs(minY + maxY) < 0.03f;
+            check(glassOk, num);
+            // Twelve rows, in order top to bottom, every one inside the glass and the hub panel.
+            bool rowsOk = true;
+            float prevY = 1e9f;
+            for (int i = 0; i < 12; ++i) {
+                if (rowN[i] == 0) rowsOk = false;
+                const float cy = rowN[i] > 0 ? rowSumY[i] / rowN[i] : 0.0f;
+                if (cy >= prevY) rowsOk = false;
+                prevY = cy;
+            }
+            std::snprintf(num, sizeof num, "text %d%%: all twelve rows hittable, in order, inside the glass%s",
+                          static_cast<int>(text * 100.0f + 0.5f), rowOutside ? " (a row reaches outside!)" : "");
+            check(rowsOk && !rowOutside && maxAbsY < 0.56f, num);
+            if (lastHalfH >= 0.0f) {
+                std::snprintf(num, sizeof num, "text %d%%: the row pitch is not scaled by Text Size (half-height %.3f vs %.3f)",
+                              static_cast<int>(text * 100.0f + 0.5f), maxAbsY, lastHalfH);
+                check(std::fabs(maxAbsY - lastHalfH) < 0.02f, num);
+            }
+            lastHalfH = maxAbsY;
+            // Rendered: the dialog is really drawn at this Text Size, and a picture to look at.
+            for (int i = 0; i < 2; ++i) rig.frame(0, 0);
+            rig.readBack();
+            const Image withMenu = rig.eye;
+            r.setActionMenu({});
+            for (int i = 0; i < 2; ++i) rig.frame(0, 0);
+            rig.readBack();
+            double diff = 0.0, maxDiff = 0.0;
+            for (std::size_t i = 0; i < withMenu.px.size(); i += 4) {
+                for (int k = 0; k < 3; ++k) {
+                    const double d = std::fabs(withMenu.px[i + k] - rig.eye.px[i + k]);
+                    diff += d;
+                    maxDiff = std::max(maxDiff, d);
+                }
+            }
+            diff /= static_cast<double>(withMenu.px.size() / 4) * 3.0;
+            std::snprintf(num, sizeof num, "text %d%%: the dialog is drawn (mean change %.4f, worst pixel %.3f over the eye)",
+                          static_cast<int>(text * 100.0f + 0.5f), diff, maxDiff);
+            check(diff > 0.001 && maxDiff > 0.02, num);
+            r.setActionMenu(m);
+            for (int i = 0; i < 2; ++i) rig.frame(0, 0);
+            rig.readBack();
+            if (!dir.empty()) {
+                std::filesystem::create_directories(dir);
+                writeView(rig, dir + "/format_menu_" + std::to_string(static_cast<int>(text * 100.0f + 0.5f)) + ".ppm",
+                          0.0f, 0.0f, 32.0f, 1000, 800);
+            }
+        }
+        MusicAppTest::textScale(r, 1.0f);
+        r.setActionMenu({});
+        VulkanRenderer::ControllerVis off;
+        r.setControllers(off, off);
+        r.setLaserOn(1, false);
+    }
+
+    // Pictures to look at (not committed): the circle at two angles, a look at its edge, and a
+    // wide equirectangular span.
+    if (!dir.empty()) {
+        std::filesystem::create_directories(dir);
+        const struct {
+            const char* file;
+            int w, h;
+            Stereo st;
+            bool fisheye;
+            int angle, vAngle;
+            float yawDeg;
+        } kShots[] = {
+            {"fisheye_200_sbs_yaw0", 2048, 1024, Stereo::SideBySide, true, 200, 180, 0.0f},
+            {"fisheye_200_sbs_yaw60", 2048, 1024, Stereo::SideBySide, true, 200, 180, 60.0f},
+            {"fisheye_190_mono_yaw0", 1024, 1024, Stereo::Mono, true, 190, 180, 0.0f},
+            {"fisheye_220_mono_yaw90", 1024, 1024, Stereo::Mono, true, 220, 180, 90.0f},
+            {"equirect_220x180_mono_yaw0", 1024, 1024, Stereo::Mono, false, 220, 180, 0.0f},
+        };
+        for (const auto& s : kShots) {
+            FishCase c;
+            c.w = s.w;
+            c.h = s.h;
+            c.st = s.st;
+            c.fisheye = s.fisheye;
+            c.hAngle = s.angle;
+            c.vAngle = s.vAngle;
+            std::vector<uint8_t> y, uv;
+            directionFrame(c.w, c.h, c.st, c.fisheye, c.hAngle, c.vAngle, y, uv);
+            r.updateVideoTexture(c.w, c.h, y.data(), uv.data(), 1, false, 0);
+            applyState(c, false);
+            const float yaw = s.yawDeg * kPi / 180.0f;
+            for (int i = 0; i < 2; ++i) rig.frame(yaw, 0.0f);
+            rig.readBack();
+            writeView(rig, dir + "/" + s.file + ".ppm", yaw, 0.0f, 55.0f, 1000, 1000);
+            resetState();
+        }
+    }
+    resetState();
+}
+}  // namespace
+
 // ---- Looking around (the Passthrough Button) ----
 // A made-up living room behind everything, linear light, by where the eye looks.
 void roomAt(float tx, float ty, float out[3]) {
@@ -3589,13 +4244,14 @@ int main(int argc, char** argv) {
     // (browser_host.cpp re-runs /proc/self/exe with "--pvr-browser" to be the browser helper; a test
     // binary is not one: exit at once instead of running the suite again with that as the scratch dir.)
     if (argc > 1 && std::string(argv[1]) == "--pvr-browser") return 0;
-    std::string swapDir, goldenDir, outDir, dockDir, pictureDir, statsDir, libraryDir, barDir, headerDir, lookDir, hubDir, settingsDir;
+    std::string swapDir, goldenDir, fishDir, outDir, dockDir, pictureDir, statsDir, libraryDir, barDir, headerDir, lookDir, hubDir, settingsDir;
     Still given;
     bool checks = false, inScene = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--out") == 0 && i + 1 < argc) outDir = argv[++i];
         else if (std::strcmp(argv[i], "--swap") == 0 && i + 1 < argc) swapDir = argv[++i];
         else if (std::strcmp(argv[i], "--golden") == 0 && i + 1 < argc) goldenDir = argv[++i];
+        else if (std::strcmp(argv[i], "--fisheye") == 0 && i + 1 < argc) fishDir = argv[++i];
         else if (std::strcmp(argv[i], "--dock") == 0 && i + 1 < argc) dockDir = argv[++i];
         else if (std::strcmp(argv[i], "--stats") == 0 && i + 1 < argc) statsDir = argv[++i];
         else if (std::strcmp(argv[i], "--library") == 0 && i + 1 < argc) libraryDir = argv[++i];
@@ -3661,6 +4317,13 @@ int main(int argc, char** argv) {
         goldenCapture(rig, goldenDir);
         rig.r.waitIdle();
         quitNow(0);
+    }
+    if (!fishDir.empty()) {
+        fisheyeFormats(rig, fishDir);
+        std::printf("%d checks, %d failed\n", g_checks, g_failures);
+        std::fflush(stdout);
+        rig.r.waitIdle();
+        quitNow(g_failures ? 1 : 0);
     }
     if (!statsDir.empty()) {
         statsOverlay(rig, statsDir);
