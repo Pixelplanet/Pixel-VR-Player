@@ -1,0 +1,403 @@
+# Watch Together: design
+
+A plugin that keeps the same **video** in step on several devices over the public **Syncplay** protocol. Friends on a PC
+can join with the official Syncplay client and VLC or mpv. No server or protocol of our own.
+
+Marks: **[W]** seen on the wire (official server 1.7.7, commit 49e2a1b, on 127.0.0.1; official client with mpv),
+**[S]** read in the Syncplay source, **[M]** checked with a throwaway model of section 6 against that server,
+**[A]** assumed.
+
+## 1. Protocol
+
+TCP, one JSON object per line, ended by `\r\n` [W]. One object may hold several commands [W]. Ignore unknown keys and
+commands. The server disconnects on an unknown command or bad JSON [W], so send only what is listed here.
+
+### 1.1 Connecting
+
+    > {"TLS":{"startTLS":"send"}}
+    < {"TLS":{"startTLS":"true"}}                    then the TLS handshake ("false": no TLS) [W]
+    > {"Hello":{"username":"Guest-481","room":{"name":"mint-frog-lamp-road-sun"},"password":"<md5 hex, only if set>",
+         "version":"1.2.255","realversion":"1.7.5","features":{"sharedPlaylists":false,"chat":false,
+         "featureList":true,"readiness":true,"managedRooms":false,"persistentRooms":false,"uiMode":"CLI"}}}
+    < {"Set":{"ready":{...}}}  {"Set":{"playlistChange":{...}}}  {"Set":{"playlistIndex":{...}}}              [W]
+    < {"Hello":{"username":"Guest-481","room":{"name":"..."},"version":"1.7.5","realversion":"1.7.7",
+         "features":{"isolateRooms":false,"readiness":true,"maxUsernameLength":16,"maxRoomNameLength":35,...},
+         "motd":"..."}}                                                                                      [W]
+
+- `"version":"1.2.255"` is what the official client sends, for old servers [S].
+- Use the name and room **from the reply**: names are cut to 16 characters and a taken one gets `_` (also if taken in
+  another room); rooms are cut to 35 [W]. "Is `setBy` me?" compares with this name. Never show `motd`.
+- After Hello: ready `false`, then `Set file` (if a video is followed), then `{"List":null}`.
+- If more bytes are already waiting after the `"true"` line, close: they were not protected.
+
+### 1.2 Sent after Hello
+
+    {"Set":{"file":{"name":"**Hidden filename**","duration":5025.4,"size":0}}}
+    {"Set":{"ready":{"isReady":true,"manuallyInitiated":false}}}
+    {"List":null}
+    {"State":{...}}                                                                                       (1.4)
+
+The name is always Syncplay's hidden-name marker, which others accept as "same name" [S]. Nothing else is ever sent: no
+playlist, chat, room change or controller message.
+
+Ready is `true` while a video is followed and can play. An official client that is not ready, in a room where someone
+is not ready, only becomes ready on its first press of play [S]. We never wait for others' ready.
+
+### 1.3 Read
+
+| Message | Use |
+|---|---|
+| `TLS`, `Hello`, `State` | as above and below |
+| `{"List":{ROOM:{USER:{"file":{..} or {},"isReady":..}}}}` | who is in **our** room, their durations |
+| `{"Set":{"user":{U:{"room":{"name":R},"event":{"joined":true,..}}}}}` | U joined, if R is our room [W] |
+| `{"Set":{"user":{U:{"room":..,"file":{"name":..,"duration":600,"size":..}}}}}` | U opened a file [W] |
+| `{"Set":{"user":{U:{"room":..,"event":{"left":true}}}}}` | U left [W] |
+| `{"Set":{"user":{U:{"room":{"name":other}}}}}`, no event | U moved away: as "left" [W] |
+| `{"Error":{"message":"..."}}` | below |
+| `Chat`; `Set` ready, playlist..., features, controllerAuth, newControlledRoom, room | ignored |
+
+Without `isolateRooms` the server also reports other rooms [W]: drop them. An official client by default sends its
+**file name and size** [W]: read only `duration`; never log or show the rest.
+
+Errors [W]: `"Password required"`, `"Wrong password supplied"`, `"Not enough Hello arguments"`, `"Unknown command 1"`,
+`"Not a json encoded string ..."`; the server then closes. The text follows the server's language [S]. Before Hello:
+show it and leave the room, no retry. After Hello: reconnect. An Error naming `startTLS` is an old server without TLS
+[S] (section 2). Old servers [S] may lack `features`, ready and `realversion`: all optional, use limits 16 / 35.
+
+### 1.4 State: the heart
+
+The server sends one to each client every second, and at once after somebody's action [W]:
+
+    < {"State":{"ping":{"latencyCalculation":1798403941.969,"serverRtt":0.0004,"clientLatencyCalculation":5012.31},
+                "playstate":{"position":102.0,"paused":true,"doSeek":null,"setBy":"Anna"}}}
+
+The client answers **every** State with one State, and sends one unasked only for a user action:
+
+    > {"State":{"playstate":{"position":102.0,"paused":true,"doSeek":true},
+                "ping":{"latencyCalculation":1798403941.969,"clientLatencyCalculation":5012.40,"clientRtt":0.05},
+                "ignoringOnTheFly":{"client":1}}}
+
+**Ping.** Echo `latencyCalculation` unchanged (6 decimals). `clientLatencyCalculation` is our monotonic clock in
+seconds; the server returns it (plus its handling time), so `rtt = now - it` (keep 0..5 s; average 0.85 old + 0.15 new;
+delay = average / 2) [S]. While playing, the room position **now** is `position + delay + time since it arrived`. The
+server adds its own delay estimate to what we send [S], so we add none.
+
+**The room position is that of the slowest watcher with a file** (the server takes the minimum about every second;
+`setBy` names that watcher) [W]. So:
+
+- Our position may only be reported as ours while we are in step. Otherwise we report **the room's own position, moved
+  forward in time** ("echo").
+- Once a file is set, do not just leave out `playstate`: the server takes us as standing still and pulls everyone
+  back [W].
+- The `paused` we send is the **room's last accepted value or the user's new choice**, never read from our player. A
+  client that answers new state with its old one makes a pause/play loop [W].
+
+**ignoringOnTheFly.** Two counters stop old news from undoing new news: `S` (server's number, to confirm) and `C` (our
+unconfirmed actions), both 0 at connect.
+
+| When | Do |
+|---|---|
+| State arrives with `ignoringOnTheFly.server = n` | `S = n`, `C = 0` |
+| else it has `client = C` | `C = 0` |
+| then, only if `C == 0` | accept its `playstate` |
+| we answer | add `playstate` if `C == 0` or `S != 0` |
+| we send a user action | first `C += 1`; **always** add `playstate`; `doSeek:true` for a seek |
+| every message we send | add `"server":S` if `S != 0`, then `S = 0`; add `"client":C` if `C != 0` |
+
+The server raises its number each time it forces news on us, and until we return that exact number it **ignores our
+playstate** and sends no regular State [S] [W]. The message that returns it is already read [W], so it must hold the
+state we just accepted. A user action that crosses a forced State is lost and the room wins [W]: fine, we follow. (The
+official client would leave `playstate` out of a second action while `C != 0` [S]; we do not.)
+
+Server rules [S] [W]: a changed `paused`, or `doSeek`, is forced on everybody, the sender too (then `setBy` = sender:
+not news for the sender). A new room is paused at 0. A joiner's first answer counts like any other: a joiner answering
+"paused, 0" stops the room [W].
+
+**Strict reading.** `paused` is a boolean **or the number 0 / 1** (the official client with mpv sends `0.0` [W]).
+`doSeek` counts only as boolean true. `position`, `duration`: finite numbers, 0..1e6. Anything else: ignore it.
+
+### 1.5 Time-outs and limits
+
+- The server drops a client that sends no State for 12.5 s [W]. We reconnect after 12.5 s without one.
+- Connect, TLS handshake, Hello reply: 10 s each.
+- A line over 64 KiB (official limit 16 KiB [S]) or over 200 lines in a second: disconnect. Keep at most 32 users.
+  Handle at most 50 lines per loop turn, so the player is always read.
+- Server text (names, errors): remove control and direction characters, cut to 16 / 80 characters.
+- Remote news makes at most one seek and two play/pause per second (keep the newest).
+- Network input can only cause play, pause or seek on the followed video, at a position within 0..duration.
+
+## 2. Encryption
+
+**Home** address: the *typed* host is a private IP literal, `localhost`, a name without a dot, or ends in `.local`,
+`.lan`, `.home.arpa`; **and** the connected address is private (127/8, 10/8, 172.16/12, 192.168/16, 169.254/16, ::1,
+fc00::/7, fe80::/10). All else is **public**, also a public name pointing at a private address, and 100.64/10
+(Tailscale).
+
+| Server offers | Public | Home |
+|---|---|---|
+| TLS, certificate and name good | use it | use it |
+| TLS, certificate or name bad | refuse | use it, say "certificate not checked (home network)" |
+| no TLS | refuse: "This server has no encryption" | connect, say "Not encrypted (home network)" |
+
+Public: nothing (no Hello, no password) before the checked handshake. TLS 1.2 or newer. An IP literal is checked
+against the certificate's IP names. An old server that answers `startTLS` with an Error: public refuses, home
+reconnects without asking.
+
+### Library
+
+| Option | Size added | Effort | Verdict |
+|---|---|---|---|
+| **Mbed TLS 3.6 LTS, static** (`libmbedtls-dev`) | ~0.8 MB (measured x86_64 probe) | medium | **chosen** |
+| OpenSSL 3, static (`libssl-dev`) | ~7 MB (measured, with zlib and zstd) | medium | too big |
+| The system's `libssl.so.3` | 0 | low | needs SteamOS's library version: ruled out |
+
+Mbed TLS: Apache-2.0 (our pick of its two licences), works non-blocking, checks host and IP names. A static probe did
+TLS 1.3 with the official server and rejected a wrong name and an unknown CA [W]. The arm64 package has the same static
+files [A]. Call `psa_crypto_init()` first.
+
+**CA certificates:** the first file that loads: `$SSL_CERT_FILE`, `/etc/ssl/certs/ca-certificates.crt` (Debian; SteamOS
+/ Arch too [A]), `/etc/ssl/cert.pem`, `/etc/pki/tls/certs/ca-bundle.crt`. A few unreadable entries are fine. None
+loads: refuse public servers and say so.
+
+Build: an own CMake block; without Mbed TLS the plugin is skipped with a message. Add `libmbedtls-dev` to
+`tools/pool/setup.sh` and CI; licence into `third_party/licenses/`, `THIRD_PARTY_LICENSES.md` and **the plugin folder**
+(it ships alone).
+
+## 3. What the user sees
+
+`plugin.json`: id `org.pixelvr.watch-together`, name "Watch Together", permissions `playback`, `control`, `network`,
+`ui`; `"neverVault": true`.
+
+| key | type | label | default |
+|---|---|---|---|
+| `join` / `leave` (swapped with `ui.settings`) | action | Join room / Leave room | |
+| `room` | text | Room (tell your friends) | empty |
+| `newroom` | action | Make a new room name | |
+| `name` | text | Your name (16 letters) | empty: `Guest-NNN`, saved at first join |
+| `server` | text | Server | `syncplay.pl:8999` |
+| `password` | text | Server password (own server only) | empty; shown and stored as plain text |
+
+The default server is one of the official client's public ones [S]. Friends need the same server **and port**. No port
+typed: 8999; `[v6]:port` allowed.
+
+**Never join by itself** after a restart: "joined" is not saved. A forgotten room could tell others what you watch (its
+length) and move your video unasked. Changing server, room, password or name while joined leaves ("Press Join room").
+
+**Room names:** five words with `-` from our own list of 1024 short words (3 to 5 letters, easy to say, none rude or
+alike): 50 bits from `getrandom`, at most 29 characters. Join with an empty room makes one. Typed text made only of list
+words is tidied (lower case, spaces become `-`), so it can be typed as heard. Other text is used as typed; under 12
+characters: notice "This room name is easy to guess".
+
+### Status line (`{with}` = "With Anna, Ben", cut to fit)
+
+| State | Text |
+|---|---|
+| not joined | Not connected. Press Join room. Nothing is sent before that. |
+| connecting / retrying | Connecting... / Connection lost. Trying again in 8 s. |
+| no video / alone | In the room. Open a video. {with} / Waiting for friends. Room: mint-frog-lamp-road-sun |
+| not shareable | Not shared: music, pictures, web pages, private items. Open a video. |
+| loading / catching up / waiting | Getting your video ready... / Catching up... / Waiting for the others... |
+| playing / paused | Watching together. {with} / Paused for everyone. {with} |
+| other video | Anna opened another video. Open it too, or Leave and Join again. |
+| away / ended | Headset off: paused for everyone. / End of the video. |
+
+At home add " Not encrypted (home network)." or " Certificate not checked (home network)."
+
+Errors (level `error`): "This server has no encryption. Not connected." · "Cannot check that the server is real
+(certificate). Not connected." · "Server not found. Check the address." · "The server does not answer. Check address and
+internet." · "The server says: {text}" · "This server address is not valid." A room starting with `+` may have a leader
+[S]: warn "Only the room leader may be able to play and pause here."
+
+### Notices
+
+"Anna joined" · "Anna left" · "Anna paused" · "Anna pressed play" · "Anna skipped to 1:02:03" · "Anna's video has
+another length. It may be another version." · "Anna opened another video" · "Paused for everyone. Press play to start."
+· "This is not a video: nothing is shared" (once) · "Connection lost. Trying again." · "Connected again" · "Your device
+cannot keep up. The others will wait."
+
+The player drops notices closer than 3 s: keep one waiting, send it after 3.1 s, newest wins (but join and skip do not
+replace errors or "another video"). No notice for our own actions.
+
+## 4. Which video
+
+- **A video:** `media.open` with `private:false`, and on `apiMinor` 1 `content:"video"` and not `vault`. On `apiMinor`
+  0: the `fileName` extension is not audio or picture, and the duration is 30 s or more.
+- On Join: the **selected** screen's video. Otherwise the next video opened (selected screen first). It stays followed
+  until it closes, whatever gets selected.
+- Music, picture, slideshow, web page, private or vault item where a video was expected: one notice; nothing about it
+  is sent.
+- **Settle:** for 2 s after `media.open` nothing from that video counts as a user action (the player may jump to the
+  remembered position). Echo meanwhile.
+
+When the video is ready:
+
+1. First video since Join: another user has a file → follow the room. Nobody has → **lead**: send our position and
+   play/pause as a user seek.
+2. Same file name as our video before (compared on the device only) → follow.
+3. Another user with a file has since (our previous video started) changed to a file of this length → follow: they
+   moved first.
+4. Else it is new → **lead paused**: pause, send our position with `paused` and `doSeek`; notice "Paused for everyone.
+   Press play to start." Send `Set file` **before** that State.
+
+**Another user opens another video** (had a file, new duration differs from ours by more than 2.5 s): **hold**. Stop
+following the room, leave our video as it is (the old episode plays on), echo, ready `false`, our play / pause / skip
+stay local. Hold ends when we open a video of their length, or they return to ours: then follow. Leave and Join again
+always syncs. So the first to open the next episode waits at its start (or presses play); the other finishes, opens it,
+and joins where the first one is.
+
+## 5. Same video?
+
+Durations within 2.5 s (the official limit, on rounded values [S]) are the same. On join, or on another user's first
+file: warn once if not. **Never block**: sync anyway. Only a *change* of video in a running session holds (section 4).
+
+## 6. Staying in step
+
+A pure function, no I/O, tested on its own:
+
+    Action step(Memory&, const Room&, const Player&, long long nowMs);
+    // Room:   known, position (moved to now), paused, setByMe, sample number, alone
+    // Player: position, duration, playing, seeking, stalled, scrubbing
+    // Action: none | play | pause | seek(target)
+
+Phases: `Idle`, `Settle`, `CatchUp`, `Synced`, `Wait`, `Hold`, `Away`, `Ended`. We report the player's position only in
+`Synced` and `Wait`; in all others we echo. `d = ours - room` (positive: we are ahead). First matching row wins.
+
+| # | Case | Action |
+|---|---|---|
+| 1 | room unknown, or Idle, Settle, Hold, Away, Ended | none |
+| 2 | user scrubbing, a seek running, waiting for data, our command not yet seen | none |
+| 3 | player's play / pause differs from the room's (not in Wait) | play / pause |
+| 4 | room or our position within 5 s of the end | none |
+| 5 | room paused, `abs(d) > 0.5` | seek(room), once per room position |
+| 6 | CatchUp, `d < -0.5` or `d > 4`, 1 s after the last seek finished | seek(room + seek time) |
+| 7 | CatchUp, `0.5 < d <= 4` | pause for `d` s (Wait) |
+| 8 | CatchUp, else, or alone | Synced |
+| 9 | Synced, `setByMe` (we are the slowest) | none |
+| 10 | Synced, `0.5 < d <= 4`, two samples in a row | pause for `d` s (Wait) |
+| 11 | Synced, `abs(d) > 4`, two samples | CatchUp (row 6 seeks) |
+| 12 | else | none |
+
+- `Wait` ends when its time is up, `d <= 0`, or the room pauses or skips; then `Synced`.
+- **Cooldown:** 3 s after a correction in `Synced`. Real news (skip, pause, play) is never delayed.
+- **Seek time:** starts at 1.0 s. After each seek while playing, measure command → position moving (`seeking:false` on
+  `apiMinor` 1) and average half old, half new; keep 0..10 s.
+- **Giving up:** after 3 catch-up seeks without success: `Synced` anyway, and no catch-up for 30 s. We report the truth,
+  so the others wait for us.
+- **Somebody else skipped** (forced State, `doSeek`): `CatchUp`, seek at once. They paused: pause, then row 5. A room
+  pause within 2 s of our end is the other side reaching the end: ignore it.
+- **We skipped:** `Synced`, report our target (also while still loading), no correction for 1 s. The others come to us;
+  we never load twice.
+
+### What is a user action
+
+Remember what our own commands should lead to (kind, target, deadline: 2 s, seek 10 s). A `media.state` that matches is
+ours: use it up, **send nothing**. Otherwise:
+
+- `playing` changed: user pause / play.
+- position jumped more than 1 s (paused: 0.5 s) from the expected **and** from the last position (so a stall is no
+  skip): user seek. With `scrubbing`: wait for its end, then compare.
+- Not a user action: in Settle or Away; the end of the file (`ended`; on `apiMinor` 0 a pause within 2 s of the end);
+  a jump to the start while playing in the last 3 s (repeat). `result ok:false` or deadline passed: forget the command
+  and decide again.
+
+Play / pause is sent with our position in `Synced`, else the echo; a seek with the player's target. In `Wait` the
+picture is paused, so the button means play: it only ends the wait and sends nothing.
+
+### Why two sides do not chase each other
+
+The room is the slowest one's position. So of two sides only the one **ahead** sees a difference; the slowest sees
+itself (`setByMe`) and does nothing. A side catching up echoes and is invisible to the others. Who skipped never corrects
+their own skip. Own commands are never sent back.
+
+**A. Drift.** A at 101.5, B at 100 (room = B). A, two samples later: `d = 1.5`, pauses 1.5 s. B does nothing. A resumes,
+about 0.1 s late: inside 0.5. Done. [M]
+
+**B. 200 ms delay each way.** A skips to 600. B learns it 0.2 s later as `600 + delay`, answers "playing, 600.2" (echo)
+and seeks to 601.2. A sees only its own position. B lands; if early it waits, if late it catches up. A pause reaches B
+0.2 s late: `d = 0.2`, nothing. [M]
+
+**C. B needs 3 s for every seek.** t=0 A skips to 600; B seeks to 601 (guess 1 s). t=3: B at 601, room 603, `d = -2`;
+seek time now 2 s. t=4: seek to 606; t=7: room 607, `d = -1`, time 2.5 s. t=8: seek to 610.5; t=11: room 611,
+`d = -0.5`: in step. A was never touched. If A is the slow one, B waits for it. Both slow: the same. If B never gets
+there, the third try ends it and A pauses or seeks back once. [M: all end within 0.5 s, then 20 s without a command]
+
+**D. Official client on the other side.** Its rules [S]: ahead of the room by 1.5 s: speed 0.95 until within 0.1; by 4 s:
+rewind; no fast-forward in a normal room by default; all only when `setBy` is someone else. Our 0.5 s lies inside its
+1.5 s. When it is ahead, we are the slowest and do nothing while it slows down (2 s takes 40 s) or rewinds [W]. When we
+are ahead, it is the slowest and does nothing while we pause. Its own corrections are not sent as seeks [S].
+
+## 7. Ready, waiting, away
+
+| What | Behaviour |
+|---|---|
+| Loading, Settle | echo, ready false |
+| Waiting for data (`buffering`; `apiMinor` 0: playing, same position for 0.5 s) | report the true position: the others wait (ours pause, official rewinds past 4 s). After 10 s: CatchUp, the others go on |
+| A seek of ours running (`seeking`, or position not yet moving) | echo (the user's own seek: report the target) |
+| Scrubbing | echo, no correction; one user seek at the end |
+| End of the video | Ended: echo, send no pause. A later skip or play, from anyone, starts again |
+| Followed video closed | Idle, echo, ready false |
+| Headset off (`worn:false`), or playing and no tick for 1.5 s | Away at once: echo, no commands. After 3 s: **pause for everyone**, once |
+| Headset on again | follow the room (CatchUp). No play of our own |
+| Connection lost | video plays on. Retry after 1, 2, 4, 8, 16, then 30 s, while joined; reset after 30 s connected. Back: follow the room (lead only if nobody has a file) |
+
+**Why headset off pauses the others:** the player pauses itself then, pause is shared, and friends watching together
+wait for each other. Anyone can press play to go on; the one who was away catches up.
+
+## 8. Threads and structure
+
+One thread, one `poll` through `Io::pump` (player's stdin, socket, DNS pipe), 50 ms tick.
+
+- DNS: `getaddrinfo` in a short-lived detached thread that answers through a pipe; drop stale answers. Leave with
+  `_exit`, so a hanging lookup cannot delay shutdown.
+- Connect non-blocking, try each address in turn. TLS `WANT_READ` / `WANT_WRITE` set the poll events. Sending goes
+  through a buffer (64 KiB cap) flushed on `POLLOUT`. Nothing blocks on the network.
+- Files: `main.cpp` (loop, player messages, settings, texts), `sync.hpp` (section 6, pure), `syncplay.hpp` (messages,
+  counters, ping), `net.hpp` (DNS, socket, TLS), `words.hpp`, `plugin.json`. Read `apiMinor`, `content`, `vault`,
+  `seeking`, `ended` from the raw messages; the SDK header does not change.
+- **Log:** events and counts only. Never names, titles, paths, addresses, rooms, users, passwords or received lines.
+
+## 9. Tests
+
+`tools/watch_together_test.py <build>/plugins/watch-together` plays the player (`apiMinor` 0 and 1, settable seek time)
+against the official server from `~/syncplay` on 127.0.0.1 (plain; TLS with a throwaway CA that has `keyUsage`;
+password). Pure logic: `tools/watch_together_sync_test.cpp`. Scratch HOME, no outside network; a missing server fails.
+
+1. No socket before Join; not joined after a restart; Leave closes.
+2. Through a logging proxy every sent line is as in 1.1 / 1.2; hidden name, `size` 0; no name, title or path in any
+   line, in stderr or in `log`.
+3. Music, picture, slideshow clip, web, private, vault, under 30 s: nothing about it is sent.
+4. TLS: good; wrong name, unknown CA, expired, none: refused when public (test hook `WATCH_TOGETHER_STRICT=1` treats
+   all as public; it can only tighten); the home column; bytes after `startTLS true`; password right and wrong.
+5. Two plugins: play, pause, seek both ways; join a playing room; lead in an empty one; one user action = one `client`
+   action; 20 quiet seconds send none (no loop). Both with the same name.
+6. Counters as in 1.4; an action crossing a forced State; `paused` as 0.0 / 1.0.
+7. Pure table: every row of section 6, both sides of each limit, cooldown, give-up.
+8. Examples A to C (proxy with 200 ms each way, 3 s seeks) end in step in time, then stay silent; the skipper seeks
+   once. A scripted peer with the official client's rules (D).
+9. Own echoes, stall, scrub, resume jump, repeat, end of file: nothing sent as a user action.
+10. Away by `worn:false` and by silence; return. Reconnect with growing pauses; server restart.
+11. Next episode: both orders, same and other length, both at once.
+12. Bad server: huge line, flood, NaN, 1e999, negative, wrong types, deep JSON, control characters in names, hanging
+    DNS and handshake: the player is still answered; only allowed commands for the followed video.
+13. By hand, optional: official client with `mpv --vo=null --ao=null` against the local server.
+14. Show once that key checks can fail (break the echo rule or a limit; see red).
+
+## 10. Left out, and open
+
+Left out: speed changes, chat, shared playlists, controlled-room passwords, ready buttons, matching by file name, more
+than one followed screen, a user list beyond the status line, own server, Quest.
+
+Known limits:
+
+- With player v1.30.0, "waiting for data" and seek time are guesses, and a Plex / Jellyfin music title without an
+  extension could count as a video.
+- With v1.30.0, if the user turns on "Use With Vault Videos" for this plugin, a vault video looks like any other: its
+  length and position (never its name) would be shared. The plugin cannot tell.
+- The *other* side cannot tell a new episode of the same length from a restart: it goes to the start of its own episode
+  until it opens the new one.
+- Other cuts of a film stay offset; there is no manual offset.
+- An official client that opens a next episode moves everyone by Syncplay's own rules.
+
+Only two real devices can judge: whether 0.5 s feels in step while talking; how the short waits sound; real seek and
+load times of large VR files and network shares; headset off and on; Plex / Jellyfin durations (transcode against file);
+the public server over the internet (certificate, limits, `isolateRooms`); Tailscale and home routers.
