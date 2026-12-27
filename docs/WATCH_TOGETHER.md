@@ -152,7 +152,8 @@ answers `startTLS` with an Error: public refuses, home reconnects without asking
 | The system's `libssl.so.3` | 0 | low | needs SteamOS's library version: ruled out |
 
 Mbed TLS: Apache-2.0 (our pick of its two licences), works non-blocking, checks host and IP names. A static probe (3.6.6, Debian
-trixie) did STARTTLS and TLS 1.3 with the official server and rejected a wrong name and an unknown CA [W]. The arm64 package has the same static files [A]. Call `psa_crypto_init()` first.
+trixie) did STARTTLS and TLS 1.3 with the official server and rejected a wrong name and an unknown CA [W]. The arm64 package has the same static files
+[A]. Call `psa_crypto_init()` first.
 
 **CA certificates:** the first file that loads: `$SSL_CERT_FILE`, `/etc/ssl/certs/ca-certificates.crt` (Debian; SteamOS / Arch too
 [A]), `/etc/ssl/cert.pem`, `/etc/pki/tls/certs/ca-bundle.crt`. A few unreadable entries are fine. None loads: refuse public
@@ -289,6 +290,7 @@ ahead). First matching row wins.
 
 - **Wait** lasts `d` seconds and then until `d <= 0.2`, at most 10 s; a room pause or skip ends it. Then `Synced`. So a side whose
   room stands still (the other one is waiting for data) stays paused; resuming after `d` seconds led to seeking back [M].
+- **Our own wait never stays behind:** if we stop following while in `Wait` (Hold, Leave, connection lost), play again.
 - **Cooldown:** 3 s after a correction in `Synced`. Real news (skip, pause, play) is never delayed.
 - **Seek time:** what the last seek while playing took, from command to position moving (`seeking:false` on `apiMinor` 1); start
   1.0 s, keep 0..30 s. No averaging: with it, a side whose loads take 3 s gave up [M].
@@ -389,7 +391,8 @@ official server from `~/syncplay` on 127.0.0.1 (plain; TLS with a throwaway CA t
 7. Pure table: every row of section 6, both sides of each limit, cooldown, give-up.
 8. Examples A to C (proxy with 200 ms each way, 3, 7 and 12 s seeks) end in step in time, then stay silent; the skipper seeks
    once. A scripted peer with the official client's rules (D). Optional by hand: official client with `mpv --vo=null`.
-9. Own echoes, stall, scrub, resume jump, repeat, end of file: nothing sent as a user action. A stall of 8 s makes the other side
+9. Own echoes, stall, scrub, resume jump, repeat, end of file: nothing sent as a user action. Hold, Leave and a lost connection
+   during `Wait` leave the video playing. A stall of 8 s makes the other side
    pause once and never seek back; frame steps while paused are not undone.
 10. Away by `worn:false` and by silence; return with the player's pause arriving after `worn:true`; "Pause Playback" off; headset
     off in Hold. Reconnect with growing pauses; server restart. Next episode: both orders, same and other length, both at once.
