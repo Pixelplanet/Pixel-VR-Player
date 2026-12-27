@@ -22,7 +22,8 @@ constexpr float kWellHalfW = 0.275f;       // the control well of a card (groupe
 constexpr float kSegInset = 0.006f;        // well edge to the first pill
 constexpr float kSegTextPad = 0.0145f;     // a pill's width minus its text's room, times the Text Size
 constexpr float kSliderRightPad = 0.022f;  // slider: track end to the well's right edge
-constexpr float kSliderMinTrack = 0.180f;  // ... the shortest track
+constexpr float kSliderLeftX = 0.312f;     // ... the well's left edge to the track: the same on every page and at
+                                           // every Text Size, so a slider never moves under the laser
 constexpr float kSliderValueInset = 0.020f;
 constexpr float kSliderValueGap = 0.014f;
 // More options than this never sit side by side in a card, whatever their length.
@@ -32,10 +33,8 @@ constexpr int kMaxInlineOptions = 4;
 inline float segmentTextRoom(int n, float wellHalfW = kWellHalfW, float textScale = 1.0f) {
     return n <= 0 ? 0.0f : (2.0f * wellHalfW - 2.0f * kSegInset) / static_cast<float>(n) - kSegTextPad * textScale;
 }
-// The most room a slider's value text can get (the track at its shortest).
-inline float sliderValueRoom(float wellHalfW = kWellHalfW) {
-    return 2.0f * wellHalfW - kSliderRightPad - kSliderMinTrack - kSliderValueInset - kSliderValueGap;
-}
+// The room a slider's value text has, left of the track.
+constexpr float sliderValueRoom() { return kSliderLeftX - kSliderValueInset - kSliderValueGap; }
 
 enum class Reason { None, TooMany, TooWide, Explained };
 inline const char* reasonName(Reason r) {
@@ -62,9 +61,8 @@ inline Reason segmentedNeedsPicker(const std::vector<std::string>& options, bool
 }
 // A stepped slider shows one step name at a time; it only needs the picker when a step name does
 // not fit even at the Caption size (the floor the slider shrinks a name to).
-inline Reason sliderNeedsPicker(const std::vector<std::string>& stepNames, const Measure& caption,
-                                float wellHalfW = kWellHalfW) {
-    const float room = sliderValueRoom(wellHalfW);
+inline Reason sliderNeedsPicker(const std::vector<std::string>& stepNames, const Measure& caption) {
+    const float room = sliderValueRoom();
     for (const std::string& o : stepNames) {
         if (caption && caption(o) > room) return Reason::TooWide;
     }

@@ -2624,10 +2624,6 @@ private:
     std::string settingsStatus_;
     std::vector<SettingsRowVis> settingsRows_;
     settings_layout::Page settingsGroups_;  // the page's rows in groups (empty: cards, a list, the colour picker)
-    // Where the page's slider tracks start (metres from the well's left edge). The value texts take the
-    // room the longest step name needs at the Text Size in use; written where the sliders are drawn,
-    // read by the laser hit test (the same track as drawn).
-    float settingsSliderLeft_ = settings_layout::kSliderLeftX;
     bool settingsCompact_ = false;
     int settingsDragFrom_ = -1;
     int settingsDragTo_ = -1;

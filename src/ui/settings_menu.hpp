@@ -694,7 +694,7 @@ private:
     int railShortcutMask_ = (1 << 0) | (1 << 5);  // kRailShortcuts bits: YouTube + Browser
     int shortcutDefaultsSeen_ = 8;  // how many built-in shortcuts this list was offered (8 = before the key existed)
     int curvatureIdx_ = 2;     // 0=Flat (0%), 1=Gentle (25%), 2=Cinema (50%, default), 3=Deep (75%), 4=IMAX (100%)
-    int uiTextScaleIdx_ = 2;   // 0=90%, 1=105%, 2=120% (default), 3=140%, 4=160%
+    int uiTextScaleIdx_ = 2;   // 0=90%, 1=105%, 2=120% (default), 3=140%
     uint32_t uiTextRgb_ = 0xF7FAFF;    // ui_text_rgb (default: Pure White)
     uint32_t uiAccentRgb_ = 0xF5475C;  // ui_accent_rgb (default: Crimson Red)
     float pickH_ = 0.0f, pickS_ = 0.0f, pickV_ = 1.0f;  // the picker's markers

@@ -114,7 +114,6 @@ struct MusicAppTest {
     }
     static bool atPanelPoint(const VulkanRenderer& r, float& x, float& y) { return r.pointerOnPanel(x, y); }
     static bool panelDark(const VulkanRenderer& r) { return r.musicPanelBehind_; }
-    static float sliderLeft(const VulkanRenderer& r) { return r.settingsSliderLeft_; }
 };
 }  // namespace pixelvr
 using namespace pixelvr;
@@ -2907,11 +2906,11 @@ void settingsPages(Rig& rig, const std::string& dir) {
         rig.readBack();
         writeView(rig, dir + "/settings_" + name + ".ppm", 0.0f, 0.0f, 26.0f, 1800, 1160);
     };
-    const char* const kSizes[] = {"90", "105", "120", "140", "160"};
+    const char* const kSizes[] = {"90", "105", "120", "140"};
     VaultManager& vm = VaultManager::instance();
     for (const bool open : {false, true}) {
         if (open) vm.unlock();
-        for (int size = 0; size < 5; ++size) {
+        for (int size = 0; size < 4; ++size) {
             { std::ofstream(conf) << "ui_text_scale=" << size << "\nui_accent_rgb=F5475C\nmulti_screen=1\n"; }
             SettingsMenu m;
             m.setPluginHost(&host);
@@ -2969,7 +2968,7 @@ void settingsPages(Rig& rig, const std::string& dir) {
                     }
                     if (row.picker || !row.enabled) continue;
                     if (row.kind == Kind::Choice) {
-                        const float t0 = left + MusicAppTest::sliderLeft(r), w = right - settings_picker::kSliderRightPad - t0;
+                        const float t0 = left + settings_picker::kSliderLeftX, w = right - settings_picker::kSliderRightPad - t0;
                         const auto at = [&](int s) { return t0 + w * (static_cast<float>(s) + 0.5f) / static_cast<float>(row.steps); };
                         for (int s = 0; s < row.steps; ++s) {
                             aim(at(s), page.rowY[i]);
@@ -3015,7 +3014,7 @@ void settingsPages(Rig& rig, const std::string& dir) {
                 lift();
             }
             // Pictures only: the section list focused, a page switched off, and the pages below the sections.
-            if (open && (size == 1 || size == 4)) {
+            if (open && (size == 1 || size == 3)) {
                 using A = SettingsMenu::Action;
                 const std::string at = std::string(kSizes[size]) + "_sub_";
                 const auto picture = [&](const char* name) {

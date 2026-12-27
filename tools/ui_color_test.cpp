@@ -974,7 +974,7 @@ int main(int argc, char** argv) {
         const FontAtlas bold = buildFontAtlas((dir + "/Inter-SemiBold.ttf").c_str(), 96);
         check(reg.ok && bold.ok, "the UI fonts load (assets/fonts)");
         if (reg.ok) {
-            const char* const kSizes[] = {"90%", "105%", "120%", "140%", "160%"};
+            const char* const kSizes[] = {"90%", "105%", "120%", "140%"};
             namespace sl = settings_layout;
             VaultManager::instance().unlock();  // (the Vault section too)
             bool kbAlways = true, comboAlways = true, kbSeen = false, comboSeen = false, pillsFit = true, slidersFit = true, notesFit = true, hintsFit = true;
@@ -1003,7 +1003,7 @@ int main(int argc, char** argv) {
             PluginRepo::Entry update;
             update.id = "test.online", update.name = longName, update.version = "1.11.0";
             repo.entries_ = {update};
-            for (int ti = 0; ti < 5; ++ti) {
+            for (int ti = 0; ti < 4; ++ti) {
                 {
                     std::ofstream f(conf);
                     f << "ui_text_scale=" << ti << "\n";
@@ -1092,7 +1092,7 @@ int main(int argc, char** argv) {
                         if (r.picker) {
                             const bool seg = r.kind == SettingsMenu::Kind::Segmented;
                             const sp::Reason why = seg ? sp::segmentedNeedsPicker(r.options, !r.optionNotes.empty(), sec, sl::kWellHalfW, ts)
-                                                       : sp::sliderNeedsPicker(r.options, cap, sl::kWellHalfW);
+                                                       : sp::sliderNeedsPicker(r.options, cap);
                             list += " " + r.label + " (" + sp::reasonName(why) + ");";
                             for (const std::string& o : r.options) {
                                 pickerValueFits = pickerValueFits &&
@@ -1120,7 +1120,7 @@ int main(int argc, char** argv) {
                             }
                         } else if (r.kind == SettingsMenu::Kind::Choice && static_cast<int>(r.options.size()) == r.steps) {
                             for (const std::string& o : r.options) {
-                                if (cap(o) > sp::sliderValueRoom(sl::kWellHalfW) + 1e-4f) slidersFit = false;
+                                if (sec(o) > sp::sliderValueRoom() + 1e-4f) slidersFit = false;  // (at its full size)
                             }
                         }
                     }
@@ -1161,7 +1161,12 @@ int main(int argc, char** argv) {
             check(kbSeen && kbAlways, "Keyboard Layout is a picker at every Text Size");
             check(comboSeen && comboAlways, "Combo Feedback (vault rumble) is a picker at every Text Size");
             check(pillsFit, "every choice left as pills fits its pills");
-            check(slidersFit, "every slider left in its row fits its step names");
+            check(slidersFit, "every slider fits its step names at full size, left of a track that never moves");
+            {
+                { std::ofstream(conf) << "ui_text_scale=4\n"; }
+                SettingsMenu m;
+                check(m.uiTextScale() == 1.40f, "a saved Huge text size loads as Extra Large");
+            }
             std::filesystem::remove_all(PluginHost::pluginsDir());
             std::filesystem::remove_all(downloads);
             check(packed && pluginFile, "a plugin file with a newer version: one row with both versions, its folder in the note");
@@ -1198,7 +1203,7 @@ int main(int argc, char** argv) {
             bool widestFits = true, usualFull = true, digitsInside = true, plateInDock = true;
             const std::string widest = "88:88:88.888  \xC2\xB7  F 888888";
             const std::string usual = "1:23:45.678  \xC2\xB7  F 150000";
-            for (int ti = 0; ti < 5; ++ti) {
+            for (int ti = 0; ti < 4; ++ti) {
                 {
                     std::ofstream f(conf);
                     f << "ui_text_scale=" << ti << "\n";
@@ -1227,7 +1232,7 @@ int main(int argc, char** argv) {
             // shrinks a little, never below 70 %), and a usual title shows in full.
             namespace dl = pixelvr::dock;
             bool linesFit = true, timeFits = true, titleFull = true, pickerCaptionClear = true;
-            for (int ti = 0; ti < 5; ++ti) {
+            for (int ti = 0; ti < 4; ++ti) {
                 {
                     std::ofstream f(conf);
                     f << "ui_text_scale=" << ti << "\n";
@@ -1296,9 +1301,9 @@ int main(int argc, char** argv) {
                     {"Curve: 55 %", pillHw * 1.88f}, {"Audio: English", pillHw * 1.88f}, {"Every 20 s", pillHw * 1.88f},
                     {"3D: Off", (2.0f * pillHw - 0.080f) * 0.9f}};
                 // Every preset, and the renderer's clamp (175 %).
-                for (int ti = 0; ti < 6; ++ti) {
+                for (int ti = 0; ti < 5; ++ti) {
                     float ts = 1.75f;
-                    if (ti < 5) {
+                    if (ti < 4) {
                         {
                             std::ofstream f(conf);
                             f << "ui_text_scale=" << ti << "\n";
@@ -1320,7 +1325,7 @@ int main(int argc, char** argv) {
                     const float kr = wr <= dl::kTimelineTimeMaxW ? 1.0f : 0.92f * dl::kTimelineTimeMaxW / wr;
                     timesFit = timesFit && kl >= 0.80f && kr >= 0.80f && wl <= dl::kTimelineTimeMaxW + 1e-4f;
                     std::printf("      Text Size %s dock: smallest pill label x%.2f, times %.3f / %.3f m of %.3f\n",
-                                ti < 5 ? kSizes[ti] : "175% (clamp)", worst, wl, wr, dl::kTimelineTimeMaxW);
+                                ti < 4 ? kSizes[ti] : "175% (clamp)", worst, wl, wr, dl::kTimelineTimeMaxW);
                 }
             }
             check(pillsLabelFit, "dock: every flank pill label fits its 35 cm pill (shrunk at most to 85 %) at every Text Size");
@@ -1333,7 +1338,7 @@ int main(int argc, char** argv) {
             // The music side panel's header tabs: every word fits under its icon, with and without Library, shrunk
             // at most to 85 %.
             bool tabsFit = true;
-            for (int ti = 0; ti < 5; ++ti) {
+            for (int ti = 0; ti < 4; ++ti) {
                 {
                     std::ofstream f(conf);
                     f << "ui_text_scale=" << ti << "\n";
@@ -1368,9 +1373,9 @@ int main(int argc, char** argv) {
                 float tinyWorst = 1.0f;
                 const float lh = reg.lineHeight > 0.0f ? reg.lineHeight : 1.0f;
                 (void)lh;
-                for (int ti = 0; ti < 6; ++ti) {
+                for (int ti = 0; ti < 5; ++ti) {
                     float ts = 1.75f;
-                    if (ti < 5) {
+                    if (ti < 4) {
                         {
                             std::ofstream f(conf);
                             f << "ui_text_scale=" << ti << "\n";
@@ -1428,7 +1433,7 @@ int main(int argc, char** argv) {
                     }
                     labelsFit = labelsFit && worst >= 0.85f;
                     std::printf("      Text Size %s maximized music screen: smallest label scale x%.2f%s%s\n",
-                                ti < 5 ? kSizes[ti] : "175% (clamp)", worst, worstWhat.empty() ? "" : " - ",
+                                ti < 4 ? kSizes[ti] : "175% (clamp)", worst, worstWhat.empty() ? "" : " - ",
                                 worstWhat.c_str());
                 }
                 check(labelsFit, "music screen: tabs, Minimize, Save / Save as new... fit as drawn (>= 85 %) on every "

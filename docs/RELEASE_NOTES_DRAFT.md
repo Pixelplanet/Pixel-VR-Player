@@ -8,7 +8,7 @@
   Screens, Room & Passthrough, Playback, Files & Web, Menus, Controllers, Plugins & Logs. Each page
   shows all its settings at once, one per line, in groups with a heading. Your settings stay as they
   were. The two lists for the video and audio track are gone from the settings: use **Tracks** on the
-  control panel.
+  control panel. The text size **Huge** is gone too: who used it now gets **Extra Large**.
 - **A switch for all music features:** Settings › Playback › **Background Music** (on by default). Off: no
   music in the background, no side panel, no online lyrics. Music files still open from Files and
   play on a screen.

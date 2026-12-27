@@ -31,7 +31,6 @@ constexpr float kTextGap = 0.020f;               // a name to the control or val
 // --- The well of pills and sliders, at the row's right end ---
 constexpr float kWellHalfW = 0.330f, kWellHalfH = 0.0205f;
 constexpr float kWellCx = kCx + kHalfW - kPadR - kWellHalfW;
-constexpr float kSliderLeftX = 0.288f;  // a slider's track from the well's left edge (a long value moves it)
 // A value left of its switch / chevron / swatch.
 constexpr float kSwitchHalfW = 0.031f, kSwitchHalfH = 0.0150f;
 constexpr float kChevronRoom = 0.034f;

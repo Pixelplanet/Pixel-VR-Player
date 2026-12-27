@@ -774,15 +774,11 @@ constexpr float kPluginNameX = 0.112f;
 constexpr float kPluginStatusX = 0.520f;  // plugin lines: the status, after a 0.40 wide name
 constexpr float kShortcutUrlX = 0.480f;
 // Stepped slider: step `s` of `n`. The track takes the right part of the control well, the value text the
-// left part (`leftX`: at least settings_layout::kSliderLeftX, more when a step name needs it at a large Text
-// Size, never leaving the track less than kSliderMinTrack); each step's hit area is its share of the
+// left part (settings_picker::kSliderLeftX, at every Text Size); each step's hit area is its share of the
 // track at the well's full height.
 constexpr float kSliderGap = 0.006f;
-inline float settingsSliderMaxLeft() {
-    return 2.0f * settings_layout::kWellHalfW - settings_picker::kSliderRightPad - settings_picker::kSliderMinTrack;
-}
-inline UiRect settingsSliderStep(const SettingsCard& L, int s, int n, float leftX) {
-    const float left = L.ctrlCx - L.ctrlHalfW + leftX;
+inline UiRect settingsSliderStep(const SettingsCard& L, int s, int n) {
+    const float left = L.ctrlCx - L.ctrlHalfW + settings_picker::kSliderLeftX;
     const float right = L.ctrlCx + L.ctrlHalfW - settings_picker::kSliderRightPad;
     const float w = (right - left - kSliderGap * static_cast<float>(n - 1)) / static_cast<float>(n);
     return {left + w * 0.5f + static_cast<float>(s) * (w + kSliderGap), L.ctrlY, w * 0.5f, L.ctrlHalfH};
@@ -4942,7 +4938,7 @@ void VulkanRenderer::updatePointer() {
                         // Stepped sliders: the step under the laser (the track as drawn), so one click picks it.
                         if (row.enabled && row.kind == 0 /* Choice */ && row.steps > 1 && row.steps <= 10) {
                             for (int s = 0; s < row.steps; ++s) {
-                                UiRect st = hub::settingsSliderStep(L, s, row.steps, settingsSliderLeft_);
+                                UiRect st = hub::settingsSliderStep(L, s, row.steps);
                                 st.hw += hub::kSliderGap * 0.5f;  // (the gaps belong to their neighbours)
                                 if (st.contains(hx, hyy)) settingsSegmentHovered_ = s;
                             }
@@ -15045,21 +15041,6 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
             // pointer hit-test). Their text keeps the Secondary size on every tier.
             auto setCard = [&](int i) { return hub::settingsCard(settingsGroups_, i, layoutN, settingsCompact_); };
             auto isListening = [](const std::string& v) { return v.rfind("Recording", 0) == 0; };
-            // The slider tracks of a page start together, right of the longest step name (at the row's text
-            // size, or one step down at Caption when that is too wide): they shrink for it, down to
-            // settings_picker::kSliderMinTrack. Remembered for the laser hit test.
-            {
-                float w = 0.0f;
-                for (const SettingsRowVis& row : settingsRows_) {
-                    if (row.kind != kChoice) continue;
-                    w = std::max(w, measureString(scSub, row.value));
-                    for (const std::string& o : row.options) w = std::max(w, measureString(scSub, o));
-                }
-                const float maxLeft = hub::settingsSliderMaxLeft();
-                const float pad = settings_picker::kSliderValueInset + settings_picker::kSliderValueGap;
-                if (pad + w > maxLeft) w *= scCaption / scSub;  // Caption: the floor
-                settingsSliderLeft_ = std::clamp(pad + w, settings_layout::kSliderLeftX, maxLeft);
-            }
             auto hasUpdate = [](const SettingsRowVis& row) { return !row.options.empty() && row.options[0] == "update"; };
             // The value of a row in a group: right-aligned in front of its switch, swatch or chevron, in the
             // room its name (and the update's circle) leaves.
@@ -15387,7 +15368,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                     constexpr float segHalfH = 0.006f;  // the same on every card size: visible at 2 m
                     constexpr float knobR = 0.012f;
                     for (int s = 0; s < row.steps; ++s) {
-                        const UiRect st = hub::settingsSliderStep(L, s, row.steps, settingsSliderLeft_);
+                        const UiRect st = hub::settingsSliderStep(L, s, row.steps);
                         const bool filled = (s <= row.stepIdx);
                         const bool aimed = en && i == settingsHovered_ && s == settingsSegmentHovered_;  // click picks it
                         drawUiElement(vpPanel, st.cx, L.ctrlY, st.hw, aimed ? segHalfH * 1.6f : segHalfH, UiShape::RoundedBox,
@@ -15395,7 +15376,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                     }
                     if (en) {
                         const float kx =
-                            hub::settingsSliderStep(L, std::clamp(row.stepIdx, 0, row.steps - 1), row.steps, settingsSliderLeft_).cx;
+                            hub::settingsSliderStep(L, std::clamp(row.stepIdx, 0, row.steps - 1), row.steps).cx;
                         drawGlow(vpPanel, kx, L.ctrlY, knobR, knobR, 0.008f, hovGlow);
                         drawUiElement(vpPanel, kx, L.ctrlY, knobR, knobR, UiShape::RoundedBox, knobOn, 1.0f);
                     }
@@ -15711,12 +15692,12 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                     }
                 } else if (row.kind == kChoice && row.steps > 1 && row.steps <= 10) {
                     // A slider: its value left of the track; while the laser aims at a step, that step's
-                    // name (what a click sets). The value has the room the page's longest step name needs (the
-                    // tracks give it up); only past that a name shrinks to Caption, then is cut.
+                    // name (what a click sets). A name too long for the room left of the track shrinks to
+                    // Caption (the player's own ones never need it), then is cut.
                     const bool aiming = en && i == settingsHovered_ && settingsSegmentHovered_ >= 0 &&
                                         settingsSegmentHovered_ < static_cast<int>(row.options.size());
                     const std::string& shown = aiming ? row.options[static_cast<std::size_t>(settingsSegmentHovered_)] : row.value;
-                    const float maxW = settingsSliderLeft_ - settings_picker::kSliderValueInset - settings_picker::kSliderValueGap;
+                    const float maxW = settings_picker::sliderValueRoom();
                     const float w = measureString(valSc, shown);
                     // (A long name is cut, not shrunk below the scale: Caption is the floor.)
                     const float sc = w > maxW ? std::max(scCaption, valSc * maxW / w) : valSc;

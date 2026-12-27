@@ -88,10 +88,9 @@ const float kCurvatureValues[] = {0.0f, 0.25f, 0.50f, 0.75f, 1.00f};
 constexpr int kCurvatureCount = 5;
 
 const char* kUiTextScaleNames[] = {"Compact (90%)", "Standard (105%)",
-                                   "Large (120%)", "Extra Large (140%)",
-                                   "Huge (160%)"};
-const float kUiTextScaleValues[] = {0.90f, 1.05f, 1.20f, 1.40f, 1.60f};
-constexpr int kUiTextScaleCount = 5;
+                                   "Large (120%)", "Extra Large (140%)"};
+const float kUiTextScaleValues[] = {0.90f, 1.05f, 1.20f, 1.40f};
+constexpr int kUiTextScaleCount = 4;  // (a saved 4, the former Huge, loads as Extra Large)
 
 // A colour row's value: the swatch's name, or the hex value of a colour of one's own.
 std::string colorRowValue(bool accent, uint32_t rgb) {
@@ -1930,7 +1929,7 @@ void SettingsMenu::applyPickers() {
             r.picker = settings_picker::segmentedNeedsPicker(r.options, !r.optionNotes.empty(), value, well, ts) !=
                        settings_picker::Reason::None;
         } else if (r.kind == Kind::Choice && r.steps > 1 && static_cast<int>(r.options.size()) == r.steps) {
-            r.picker = settings_picker::sliderNeedsPicker(r.options, caption, well) != settings_picker::Reason::None;
+            r.picker = settings_picker::sliderNeedsPicker(r.options, caption) != settings_picker::Reason::None;
         }
     }
 }
