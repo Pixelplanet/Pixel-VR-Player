@@ -23,6 +23,7 @@
 #include "media/lyrics.hpp"
 #include "media/lyrics_online.hpp"
 #include "media/media_engine.hpp"
+#include "media/stereo_detect.hpp"
 #include "util/logging.hpp"
 #include "net/remote_fs.hpp"
 #include "ui/browser.hpp"
@@ -30,11 +31,14 @@
 #include "ui/laser_focus.hpp"
 #include "ui/settings_menu.hpp"
 #include "util/media_files.hpp"
+#include "util/vr_names.hpp"
 
 #ifdef PIXELVR_HAVE_MEDIA
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
+#include <libavutil/spherical.h>
+#include <libavutil/stereo3d.h>
 }
 #endif
 
@@ -1850,6 +1854,161 @@ struct MusicAppTest {
         check(kept && kept->swapEyes && kept->stereo == 2 && kept->position == 90.0 && has(renamed + "\t90\t0\t2\t"),
               "swap: from Files: a format chosen for it keeps the swap and the position");
         check(open(renamed, 0) && app.screens_[0].stereo == 2 && app.screens_[0].swapEyes, "swap: and it plays that way");
+        app.closeMedia(0);
+        fs::remove(state);
+    }
+
+    // The Fisheye row of the 3D / VR Format menu (docs/VR_FISHEYE.md section 12): Off, then the
+    // angles, cycling back to Off; at once, the menu stays, kept per file, never for vault files.
+    static void fisheyeRow(const std::string& home) {
+        std::printf("== The Fisheye row in the 3D / VR Format menu\n");
+        const std::string state = home + "/.config/pixelvr/playback_state.tsv";
+        fs::create_directories(home + "/.config/pixelvr");
+        const auto text = [&] {
+            std::ifstream in(state);
+            return std::string(std::istreambuf_iterator<char>(in), {});
+        };
+        const auto has = [&](const std::string& part) { return text().find(part) != std::string::npos; };
+        App app;
+        app.playbackMemory_.load();
+        const std::string row = "Fisheye: ";
+        const std::string deg = "\xC2\xB0";
+        const auto shows = [&](const std::string& want) {  // the row's state, "" = no such row
+            const auto& o = app.actionMenu_.options;
+            std::string got;
+            for (std::size_t i = 0; i < o.size(); ++i) {
+                if (o[i].rfind(row, 0) == 0) got = o[i].substr(row.size());
+            }
+            return got == want;
+        };
+        const auto rowIndex = [&]() {
+            const auto& o = app.actionMenu_.options;
+            for (std::size_t i = 0; i < o.size(); ++i) {
+                if (o[i].rfind(row, 0) == 0) return static_cast<int>(i);
+            }
+            return -1;
+        };
+        const auto playing = [&](int slot, const std::string& path, int projection, int stereo) {
+            auto& sc = app.screens_[slot];
+            sc.open = true;
+            sc.path = path;
+            sc.projection = projection;
+            sc.stereo = stereo;
+        };
+        const std::string f1 = home + "/fish_one.mkv", f2 = home + "/fish_two.mkv";
+        app.selectScreen(0);
+        playing(0, f1, 2, 1);  // a VR180 side-by-side file
+        app.openFormatMenu();
+        check(shows("Off") && app.actionMenu_.options.size() == 12, "fisheye: a VR file offers the row, Off");
+        // Off -> 180 -> 190 -> 200 -> 220 -> Off, at once, the menu stays on the row.
+        const int angles[] = {180, 190, 200, 220};
+        for (int i = 0; i < 4; ++i) {
+            const int idx = rowIndex();
+            app.actionMenu_.selectedOption = idx;
+            app.chooseFormatRow(app.actionMenu_.options[idx]);
+            check(app.screens_[0].lens.fisheye && app.screens_[0].lens.hAngleOr180() == angles[i] &&
+                      app.screens_[0].projection == 2 && app.screens_[0].stereo == 1 && app.actionMenu_.visible &&
+                      app.actionMenu_.page == menupage::Format && app.actionMenu_.selectedOption == idx &&
+                      shows(std::to_string(angles[i]) + deg),
+                  "fisheye: steps to " + std::to_string(angles[i]) + " at once, the menu stays");
+            check(has(f1 + "\t0\t2f" + std::to_string(angles[i]) + "\t1\t"),
+                  "fisheye: " + std::to_string(angles[i]) + " kept for the file in the projection field");
+        }
+        {
+            const int idx = rowIndex();
+            app.actionMenu_.selectedOption = idx;
+            app.chooseFormatRow(app.actionMenu_.options[idx]);
+            check(!app.screens_[0].lens.fisheye && app.screens_[0].projection == 2 && shows("Off") &&
+                      has(f1 + "\t0\t2\t1\t"),
+                  "fisheye: past 220 back to Off, a plain VR180 again");
+        }
+        // A 2D video offers the row too (Off); a picture does not.
+        playing(0, f2, 0, 0);
+        app.openFormatMenu();
+        check(shows("Off") && app.actionMenu_.options.size() == 11, "fisheye: a 2D video offers the row, Off");
+        app.screens_[0].picture = true;
+        app.openFormatMenu();
+        check(shows("") && app.actionMenu_.options.size() == 10, "fisheye: no row for a picture");
+        app.screens_[0].picture = false;
+        // From Files: a file that is not playing shows what is remembered, else what its name says.
+        for (int s = 0; s < 2; ++s) app.screens_[s].open = false;
+        app.playbackMemory_.setFormat(f2, 2, 1, LensShape{true, 190, 0});
+        app.playbackMemory_.save();
+        app.formatMenuPath_ = f2;
+        app.refreshFormatMenu();
+        check(shows("190" + deg), "fisheye: from Files: the remembered angle");
+        {
+            const int idx = rowIndex();
+            app.actionMenu_.selectedOption = idx;
+            app.chooseFormatRow(app.actionMenu_.options[idx]);
+            check(shows("200" + deg) && has(f2 + "\t0\t2f200\t1\t") && !app.screens_[0].open,
+                  "fisheye: from Files: the next angle is stored for the next play, nothing playing changes");
+        }
+        const std::string named = home + "/mkx220_clip.mkv";
+        app.formatMenuPath_ = named;
+        app.refreshFormatMenu();
+        check(shows("220" + deg), "fisheye: from Files: a lens word in the name shows its angle");
+        app.formatMenuPath_ = home + "/never_seen.mkv";
+        app.refreshFormatMenu();
+        check(shows("Off"), "fisheye: from Files: a name without a lens word shows Off");
+        // Vault files: no row from Files, and while they play nothing is stored.
+        const std::string secret = home + "/secret.pvrv";
+        check(VaultManager::isPrivatePath(secret), "fisheye: (a vault file)");
+        app.formatMenuPath_ = secret;
+        app.refreshFormatMenu();
+        check(shows(""), "fisheye: from Files: no row for a vault file");
+        app.formatMenuPath_.clear();
+        playing(0, secret, 2, 1);
+        app.screens_[0].lens = LensShape{};
+        const std::string before = text();
+        app.openFormatMenu();
+        {
+            const int idx = rowIndex();
+            app.actionMenu_.selectedOption = idx;
+            app.chooseFormatRow(app.actionMenu_.options[idx]);
+            check(app.screens_[0].lens.fisheye && app.screens_[0].lens.hAngleOr180() == 180 && text() == before &&
+                      !app.playbackMemory_.find(secret),
+                  "fisheye: a vault file: works at once, nothing is stored");
+        }
+        for (int s = 0; s < 2; ++s) app.screens_[s].open = false;
+        app.formatMenuPath_.clear();
+        fs::remove(state);
+
+        // The order of trust on a real open (docs/VR_FISHEYE.md section 8): a lens word in the name
+        // wins over the size guess, and a format picked by hand wins over the name.
+        if (std::system("command -v ffmpeg >/dev/null 2>&1") != 0) {
+            check(false, "fisheye: ffmpeg is needed for the open checks");
+            return;
+        }
+        const std::string lensClip = home + "/mkx200_vr.mp4", plainClip = home + "/myvr_clip.mp4";
+        for (const std::string& p : {lensClip, plainClip}) {
+            check(std::system(("ffmpeg -v error -y -f lavfi -i testsrc=s=640x320:r=25:d=2 -pix_fmt yuv420p '" + p + "'").c_str()) == 0,
+                  "fisheye: a test clip");
+        }
+        const auto open = [&](const std::string& p, int slot, bool reload = false) {
+            app.loadMedia(p, slot, false, false, reload);
+            const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+            while (app.screens_[slot].opening && std::chrono::steady_clock::now() < until) {
+                app.pollMediaOpens(std::chrono::steady_clock::now());
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            return app.screens_[slot].open;
+        };
+        // The same 2:1 size guesses VR180 for a plain name; the lens word makes it a fisheye of 200.
+        check(open(plainClip, 0) && app.screens_[0].projection == 2 && !app.screens_[0].lens.fisheye &&
+                  app.screens_[0].stereo == 1,
+              "fisheye: a 2:1 clip with a vr name plays VR180 equirect side by side");
+        app.closeMedia(0);
+        check(open(lensClip, 0) && app.screens_[0].projection == 2 && app.screens_[0].lens.fisheye &&
+                  app.screens_[0].lens.hAngleOr180() == 200 && app.screens_[0].stereo == 1,
+              "fisheye: the lens word in the name wins over the same size guess: fisheye 200");
+        app.closeMedia(0);
+        // A hand-picked format, remembered, wins over the name.
+        app.playbackMemory_.setFormat(lensClip, 2, 1, LensShape{true, 190, 0}, PlaybackMemory::fingerprintOf(lensClip));
+        app.playbackMemory_.save();
+        check(open(lensClip, 0) && app.screens_[0].lens.fisheye && app.screens_[0].lens.hAngleOr180() == 190 &&
+                  app.screens_[0].formatByHand,
+              "fisheye: a remembered hand choice wins over the name");
         app.closeMedia(0);
         fs::remove(state);
     }
@@ -3999,6 +4158,180 @@ static void testFormatLine() {
           "format line from codecpar: DTS shows its bitrate, not a bit depth");
     avcodec_parameters_free(&par);
 #endif
+}
+
+// The wide-angle metadata rules (docs/VR_FISHEYE.md section 8): the container's spherical bounds
+// give the real span of a centred crop, and everything else reads exactly as before.
+#ifdef PIXELVR_HAVE_MEDIA
+static void testFisheyeMetadata() {
+    std::printf("== Fisheye / wide-angle metadata\n");
+    // A stream as the demuxer leaves it: codec parameters with side data.
+    struct FakeStream {
+        AVStream stream{};
+        AVCodecParameters par{};
+        FakeStream() { stream.codecpar = &par; }
+        ~FakeStream() { av_packet_side_data_free(&par.coded_side_data, &par.nb_coded_side_data); }
+        void spherical(AVSphericalProjection projection, double l, double t, double r, double b) {
+            AVPacketSideData* sd = av_packet_side_data_new(&par.coded_side_data, &par.nb_coded_side_data,
+                                                           AV_PKT_DATA_SPHERICAL, sizeof(AVSphericalMapping), 0);
+            auto* m = reinterpret_cast<AVSphericalMapping*>(sd->data);
+            m->projection = projection;
+            m->bound_left = static_cast<uint32_t>(l * 4294967296.0);  // 0.32 fixed point
+            m->bound_top = static_cast<uint32_t>(t * 4294967296.0);
+            m->bound_right = static_cast<uint32_t>(r * 4294967296.0);
+            m->bound_bottom = static_cast<uint32_t>(b * 4294967296.0);
+        }
+        void stereo3d(AVStereo3DType type) {
+            AVPacketSideData* sd = av_packet_side_data_new(&par.coded_side_data, &par.nb_coded_side_data,
+                                                           AV_PKT_DATA_STEREO3D, sizeof(AVStereo3D), 0);
+            reinterpret_cast<AVStereo3D*>(sd->data)->type = type;
+        }
+    };
+    {
+        FakeStream s;
+        const FormatHint h = formatFromMetadata(&s.stream);
+        check(h.projection == -1 && h.stereo == -1 && h.hAngle == 0 && h.vAngle == 0,
+              "metadata: no side data says nothing");
+        check(formatFromMetadata(nullptr).projection == -1, "metadata: a null stream says nothing");
+    }
+    {
+        FakeStream s;
+        s.spherical(AV_SPHERICAL_EQUIRECTANGULAR, 0.0, 0.0, 0.0, 0.0);
+        s.stereo3d(AV_STEREO3D_SIDEBYSIDE);
+        const FormatHint h = formatFromMetadata(&s.stream);
+        check(h.projection == 1 && h.stereo == 1 && h.hAngle == 0,
+              "metadata: an uncropped sphere is a 360 as before, with its stereo layout");
+    }
+    {
+        // Centred bounds: half the width cropped on each side = 180 across.
+        FakeStream s;
+        s.spherical(AV_SPHERICAL_EQUIRECTANGULAR, 0.25, 0.0, 0.25, 0.0);
+        const FormatHint h = formatFromMetadata(&s.stream);
+        check(h.projection == 2 && h.hAngle == 180 && h.vAngle == 180,
+              "metadata: centred bounds for 180 keep the span");
+    }
+    {
+        FakeStream s;
+        const double side = (1.0 - 144.0 / 360.0) / 2.0;
+        s.spherical(AV_SPHERICAL_EQUIRECTANGULAR, side, 0.0, side, 0.0);
+        const FormatHint h = formatFromMetadata(&s.stream);
+        check(h.projection == 2 && h.hAngle == 144 && h.vAngle == 180,
+              "metadata: centred bounds for 144 give 144 across");
+    }
+    {
+        // 220 across: the old rule (cropped over 0.4 = 180, else 360) saw 360 here.
+        FakeStream s;
+        const double side = (1.0 - 220.0 / 360.0) / 2.0;
+        s.spherical(AV_SPHERICAL_EQUIRECTANGULAR, side, 0.0, side, 0.0);
+        const FormatHint h = formatFromMetadata(&s.stream);
+        check(h.projection == 2 && h.hAngle == 220,
+              "metadata: centred bounds for 220 give 220, not a 360");
+    }
+    {
+        // 320 across is over the 300 limit: the old rule decides (barely cropped = 360).
+        FakeStream s;
+        const double side = (1.0 - 320.0 / 360.0) / 2.0;
+        s.spherical(AV_SPHERICAL_EQUIRECTANGULAR, side, 0.0, side, 0.0);
+        const FormatHint h = formatFromMetadata(&s.stream);
+        check(h.projection == 1 && h.hAngle == 0, "metadata: a span over 300 falls back to the old rule");
+    }
+    {
+        // Off-centre bounds are not a span: the old cropped-over-0.4 rule decides.
+        FakeStream s;
+        s.spherical(AV_SPHERICAL_EQUIRECTANGULAR, 0.5, 0.0, 0.0, 0.0);
+        const FormatHint h = formatFromMetadata(&s.stream);
+        check(h.projection == 2 && h.hAngle == 0 && h.vAngle == 0,
+              "metadata: off-centre bounds keep the old 180 reading, no span");
+        FakeStream s2;
+        s2.spherical(AV_SPHERICAL_EQUIRECTANGULAR, 0.3, 0.0, 0.05, 0.0);
+        check(formatFromMetadata(&s2.stream).projection == 1,
+              "metadata: off-centre and barely cropped stays a 360");
+    }
+    {
+        // A centred vertical crop gives the vertical span next to the horizontal one.
+        FakeStream s;
+        s.spherical(AV_SPHERICAL_EQUIRECTANGULAR, 0.25, 0.1, 0.25, 0.1);
+        const FormatHint h = formatFromMetadata(&s.stream);
+        check(h.projection == 2 && h.hAngle == 180 && h.vAngle == 144,
+              "metadata: a centred vertical crop gives the vertical span");
+        FakeStream s2;
+        s2.spherical(AV_SPHERICAL_EQUIRECTANGULAR, 0.25, 0.2, 0.25, 0.0);
+        const FormatHint h2 = formatFromMetadata(&s2.stream);
+        check(h2.projection == 2 && h2.hAngle == 0 && h2.vAngle == 0,
+              "metadata: an off-centre vertical crop keeps the old reading");
+    }
+    {
+        FakeStream s;
+        s.spherical(AV_SPHERICAL_EQUIRECTANGULAR_TILE, 0.25, 0.0, 0.25, 0.0);
+        s.stereo3d(AV_STEREO3D_TOPBOTTOM);
+        const FormatHint h = formatFromMetadata(&s.stream);
+        check(h.projection == 2 && h.hAngle == 180 && h.stereo == 2,
+              "metadata: the tiled equirect projection reads the same, with top-bottom");
+        FakeStream s2;
+        s2.spherical(AV_SPHERICAL_CUBEMAP, 0.25, 0.0, 0.25, 0.0);
+        s2.stereo3d(AV_STEREO3D_2D);
+        const FormatHint h2 = formatFromMetadata(&s2.stream);
+        check(h2.projection == -1 && h2.stereo == 0,
+              "metadata: a non-equirect projection is ignored, 2D reads mono");
+    }
+}
+#endif
+
+// The fisheye of a hand-picked format in the playback memory (docs/VR_FISHEYE.md section 9): it
+// rides in the projection field ("2f190"), so old files load unchanged and old readers see a 2.
+static void testFisheyeMemory(const std::string& home) {
+    std::printf("== Fisheye in the playback memory\n");
+    const std::string state = home + "/.config/pixelvr/playback_state.tsv";
+    fs::create_directories(home + "/.config/pixelvr");
+    const auto text = [&] {
+        std::ifstream in(state);
+        return std::string(std::istreambuf_iterator<char>(in), {});
+    };
+    const auto has = [&](const std::string& part) { return text().find(part) != std::string::npos; };
+    {
+        const std::string old = "/v/a.mkv\t40\t2\t1\t400\tfa\n/v/b.mkv\t30\t2f190\t1\t300\tfb\n/v/c.mkv\t20\t2f\t2\t200\tfc\n"
+                                "/v/d.mkv\t10\t2f500\t0\t100\tfd\n/v/e.mkv\t5\t2f45\t0\t50\tfe\n"
+                                "/v/f.mkv\t1\t0\t1\t9\tf\t2\t1\t9\n";
+        { std::ofstream f(state); f << old; }
+        PlaybackMemory m;
+        m.load();
+        const auto* a = m.find("/v/a.mkv");
+        const auto* b = m.find("/v/b.mkv");
+        const auto* c = m.find("/v/c.mkv");
+        const auto* d = m.find("/v/d.mkv");
+        const auto* e = m.find("/v/e.mkv");
+        check(a && a->projection == 2 && !a->lens.fisheye && a->lens.hAngleOr180() == 180,
+              "memory: a plain 2 keeps the default equirect lens");
+        check(b && b->projection == 2 && b->lens.fisheye && b->lens.hAngle == 190 && b->stereo == 1 && b->position == 30.0,
+              "memory: 2f190 reads as a fisheye of 190 with its layout and position");
+        check(c && c->lens.fisheye && c->lens.hAngle == 180, "memory: 2f with no number is the default 180");
+        check(d && d->lens.hAngle == 360 && e && e->lens.hAngle == 90, "memory: the stored angle is clamped to 90..360");
+        check(!m.find("/v/f.mkv"), "memory: a line with 9 fields is dropped as before");
+        // An older reader reads the projection field with stoi: "2f190" -> 2, the rest of the line intact.
+        check(std::stoi("2f190") == 2 && std::stoi("2f") == 2, "memory: an old reader sees 2f190 as a plain 2");
+        m.setFormat("/v/a.mkv", 2, 1, LensShape{true, 200, 0});
+        m.setFormat("/v/g.mkv", 2, 1, LensShape{});
+        m.setFormat("/v/h.mkv", 1, 0, LensShape{true, 220, 0});
+        m.save();
+        check(has("/v/a.mkv\t40\t2f200\t1\t") && has("/v/b.mkv\t30\t2f190\t1\t300\tfb\n") &&
+                  has("/v/g.mkv\t0\t2\t1\t") && has("/v/h.mkv\t0\t1\t0\t"),
+              "memory: the lens rides in the projection field, the other lines unchanged");
+        PlaybackMemory again;
+        again.load();
+        const auto* ra = again.find("/v/a.mkv");
+        const auto* rg = again.find("/v/g.mkv");
+        const auto* rh = again.find("/v/h.mkv");
+        check(ra && ra->projection == 2 && ra->lens.fisheye && ra->lens.hAngle == 200 && ra->stereo == 1 &&
+                  ra->position == 40.0,
+              "memory: a fisheye choice reads back with its angle, layout and position");
+        check(rg && rg->projection == 2 && !rg->lens.fisheye, "memory: an equirect choice reads back without a lens");
+        check(rh && rh->projection == 1 && !rh->lens.fisheye, "memory: a non-180 choice drops the lens");
+        // A wide equirect span is not stored (it comes from the file's metadata on every open).
+        again.setFormat("/v/i.mkv", 2, 1, LensShape{false, 220, 144});
+        again.save();
+        check(has("/v/i.mkv\t0\t2\t1\t") && !has("2f220"), "memory: a wide equirect span is not stored");
+        fs::remove(state);
+    }
 }
 
 static void testFolderCover() {
@@ -6565,6 +6898,7 @@ int main(int argc, char** argv) {
     MusicAppTest::progressBarRoom();
     MusicAppTest::screenSize(home);
     MusicAppTest::swapEyes(home);
+    MusicAppTest::fisheyeRow(home);
     MusicAppTest::run(home);
     MusicAppTest::background(home);
     testGaplessPlan();
@@ -6574,6 +6908,10 @@ int main(int argc, char** argv) {
     else testGaplessSplice();
 #endif
     testFormatLine();
+#ifdef PIXELVR_HAVE_MEDIA
+    testFisheyeMetadata();
+#endif
+    testFisheyeMemory(home);
     testFolderCover();
     testLrcParser();
     testSidecarLyrics();
