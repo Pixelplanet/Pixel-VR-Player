@@ -109,6 +109,14 @@ bool thumbnailShouldFit(int w, int h, int tw, int th);
 // the default lens is 180 x 180), `eyeAspect` the eye's width / height (a fisheye circle is round
 // across the width). The share of the eye's width / height to keep, centred; false for anything else.
 bool vrThumbnailCrop(int projection, const LensShape& lens, double eyeAspect, double& widthShare, double& heightShare);
+// The lens a VR video's card is cropped with (vrThumbnailCrop): a lens word in the name wins over
+// the file's metadata, as when the file plays; the metadata's equirect bounds give the span only
+// where the name says no VR word at all (a name that says VR180 / VR360 keeps its own angle, as
+// when the file plays). `lowerName` is the lower-cased file name (the last path part) for the VR
+// words, `nameLens` the lens word read from the name (0 = none; a network entry's is read from its
+// URI, which cuts the query and percent-decodes), the rest the file's metadata hint (projection 2
+// with hAngle > 0: centred bounds gave a span).
+LensShape vrCardLens(const std::string& lowerName, int nameLens, int projectionHint, int hAngle, int vAngle);
 // px (w x h, already scaled to fit) centred on a transparent tw x th canvas; w / h become tw / th.
 void padCentreRgba(std::vector<uint8_t>& px, int& w, int& h, int tw, int th);
 // The EXIF-style orientation (1..8) a video stream / frame asks for through FFmpeg's display matrix

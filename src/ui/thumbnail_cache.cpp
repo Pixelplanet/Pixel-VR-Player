@@ -1031,16 +1031,12 @@ bool ThumbnailCache::extractThumbnailAndMeta(const std::string& videoPath,
     if (gotFrame && outMeta.stereoHint < 0) outMeta.stereoHint = std::max(0, fromPicture);
     const int fromName = stereoFromName(lowerName);
     // A 180 / 360 / fisheye video: its card is the view straight ahead of one eye. A lens word in the
-    // name wins over the file's metadata here too, as it does when the file plays.
-    const int nameLens = lensFromName(lowerName);
-    LensShape cardLens;
-    if (nameLens > 0) {
-        cardLens.fisheye = true;
-        cardLens.hAngle = nameLens;
-    } else if (outMeta.projectionHint == 2 && outMeta.hAngle > 0) {
-        cardLens.hAngle = outMeta.hAngle;
-        cardLens.vAngle = outMeta.vAngle;
-    }
+    // name wins over the file's metadata here too, as it does when the file plays. A network entry's
+    // name is its URI's last part, still percent-encoded and with its query: the lens word is read
+    // from the URI itself (lensFromName takes the last part, cuts an http query and decodes it).
+    const int nameLens = lensFromName(to_lower(net ? net->uri : lowerName));
+    const LensShape cardLens =
+        vrCardLens(lowerName, nameLens, outMeta.projectionHint, outMeta.hAngle, outMeta.vAngle);
     const int vrProj = nameLens > 0 ? 2
                        : outMeta.projectionHint > 0 ? outMeta.projectionHint
                        : is_vr360_text(lowerName) ? 1 : is_vr180_text(lowerName) ? 2 : 0;

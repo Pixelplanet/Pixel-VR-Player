@@ -36,6 +36,23 @@ inline bool contains_num(const std::string& s, const char* needle) {
     return false;
 }
 
+// Percent-decoded (%XX), for an http address's path: the name arrives encoded there. A local
+// file's name keeps its percent signs (they are ordinary name characters there).
+inline std::string percentDecode(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (std::size_t i = 0; i < s.size(); ++i) {
+        if (s[i] == '%' && i + 2 < s.size() && std::isxdigit(static_cast<unsigned char>(s[i + 1])) &&
+            std::isxdigit(static_cast<unsigned char>(s[i + 2]))) {
+            out += static_cast<char>(std::stoi(s.substr(i + 1, 2), nullptr, 16));
+            i += 2;
+        } else {
+            out += s[i];
+        }
+    }
+    return out;
+}
+
 // The fisheye / lens words of docs/VR_FISHEYE.md section 3, matched on whole words of the file name
 // only (the last path part, no query string; words are maximal runs of letters and digits, lower-cased),
 // so "defisheye" or "rf520" do not count and a folder of that name says nothing about the file.
@@ -43,13 +60,20 @@ inline bool contains_num(const std::string& s, const char* needle) {
 // lens word. A lens word wins over "180" / "VR180" in the same name (one library server appends
 // "_180_180x180_3dh_LR" to its fisheye files). "alpha" marks a passthrough mask in the corners; it says
 // nothing about the angle and is deliberately not a lens word here (the fisheye mapping already draws
-// only inside the circle).
+// only inside the circle). An http(s) address loses its query string and is percent-decoded first; a
+// local path keeps both ('?' and '%' are ordinary characters in a file name), so a '?' in a folder or
+// file name hides nothing.
 inline int lensFromName(const std::string& fileName) {
     std::string name = fileName;
-    const std::size_t q = name.find('?');
-    if (q != std::string::npos) name.resize(q);
+    const std::string lower = to_lower(name);
+    const bool http = lower.rfind("http://", 0) == 0 || lower.rfind("https://", 0) == 0;
+    if (http) {  // the query string is not part of the name (cut before the last path part: a
+        const std::size_t q = name.find('?');  // query can hold slashes)
+        if (q != std::string::npos) name.resize(q);
+    }
     const std::size_t slash = name.find_last_of("/\\");
     if (slash != std::string::npos) name = name.substr(slash + 1);
+    if (http) name = percentDecode(name);
     std::vector<std::string> words;
     std::string cur;
     for (char c : name) {

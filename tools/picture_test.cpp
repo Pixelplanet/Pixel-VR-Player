@@ -447,12 +447,25 @@ static void testFisheye() {
     check(lens("clip_alpha.mp4") == 0 && lens("alpha.mp4") == 0, "alpha marks a mask, not a lens");
     // (defisheye still reads as VR180 equirect through the old substring rule, as before.)
     check(is_vr180_text(to_lower("defisheye.mp4")), "defisheye keeps its old VR180 reading");
-    // A folder of that name says nothing; a query string is not part of the name.
+    // A folder of that name says nothing; an http query string is not part of the name.
     check(lens("/MKX200/clip.mp4") == 0 && lens("/media/fisheye190/clip.mp4") == 0 &&
               lens("C:\\MKX200\\clip.mp4") == 0,
           "a folder called MKX200 does not tag the file");
-    check(lens("clip_fisheye190.mp4?token=abc") == 190 && lens("clip.mp4?tag=fisheye190") == 0,
-          "the query string is stripped");
+    check(lens("https://media.example/clip_fisheye190.mp4?token=abc") == 190 &&
+              lens("https://media.example/clip.mp4?tag=fisheye190") == 0 &&
+              lens("https://media.example/clip.mp4?redirect=/a/fisheye200.mp4") == 0,
+          "an http query string is stripped (slashes in it included)");
+    // A local path keeps its '?': it is an ordinary character in a file name, so it hides nothing.
+    check(lens("/v/why?/clip_mkx200.mp4") == 200 && lens("what? clip mkx200.mp4") == 200 &&
+              lens("/v/who? fisheye 200.mp4") == 200 && lens("C:\\why?\\clip_rf52.mp4") == 190,
+          "a ? in a local folder or file name hides no lens word");
+    // An http path arrives percent-encoded; a local name keeps its percent signs.
+    check(lens("https://media.example/Clip%20MKX200.mp4") == 200 &&
+              lens("https://media.example/clip%20fisheye%20190.mp4") == 190 &&
+              lens("https://media.example/clip_fisheye%20200.mp4?token=abc") == 200,
+          "a percent-encoded http name reads its lens word");
+    check(lens("Clip%20MKX200.mp4") == 0 && lens("clip%20fisheye%20190.mp4") == 0,
+          "a local name is not percent-decoded");
     // Plain names are as before.
     check(lens("lake_VR180.mp4") == 0 && lens("beach_360.mp4") == 0 && lens("Tour.jpg") == 0 &&
               is_vr180_text(to_lower("lake_VR180.mp4")) && !is_vr360_text(to_lower("lake_VR180.mp4")) &&
@@ -580,6 +593,27 @@ static void testFisheye() {
           "a 220 x 144 equirect card");
     check(vrThumbnailCrop(1, lens190, 1.0, w, h) && std::fabs(w - 0.25) < 1e-12 && std::fabs(h - 0.28125) < 1e-12,
           "a 360 card ignores the lens, as before");
+
+    // The card's lens (vrCardLens): the same order of trust as when the file plays.
+    {
+        const LensShape a = vrCardLens("clip_mkx200.mp4", 200, 2, 220, 180);
+        check(a.fisheye && a.hAngleOr180() == 200, "the card: a lens word wins over the bounds");
+        const LensShape b = vrCardLens("clip.mp4", 0, 2, 220, 180);
+        check(!b.fisheye && b.hAngleOr180() == 220 && b.vAngleOr180() == 180,
+              "the card: bounds give the span where the name says no VR word");
+        const LensShape c = vrCardLens("trip_vr180.mp4", 0, 2, 220, 180);
+        check(!c.fisheye && c.hAngleOr180() == 180 && c.vAngleOr180() == 180,
+              "the card: a VR180 name keeps its own angle, as when the file plays");
+        const LensShape d = vrCardLens("trip_vr360.mp4", 0, 2, 220, 180);
+        check(!d.fisheye && d.hAngleOr180() == 180, "the card: a VR360 name keeps its own angle too");
+        const LensShape e = vrCardLens("clip.mp4", 0, 2, 0, 0);
+        check(!e.fisheye && e.hAngleOr180() == 180, "the card: no bounds, the default 180");
+        const LensShape f = vrCardLens("clip.mp4", 0, 1, 0, 0);
+        check(!f.fisheye && f.hAngleOr180() == 180, "the card: a 360 hint takes no span");
+        const LensShape g = vrCardLens("clip_5760x2880.mp4", 0, 2, 220, 180);
+        check(!g.fisheye && g.hAngleOr180() == 180,
+              "the card: a VR resolution token in the name keeps the plain 180, as when it plays");
+    }
 }
 
 static void testFormats() {

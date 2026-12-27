@@ -2,6 +2,7 @@
 
 #include "app/vault_crypto.hpp"
 #include "util/logging.hpp"
+#include "util/vr_names.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -682,6 +683,20 @@ bool vrThumbnailCrop(int projection, const LensShape& lens, double eyeAspect, do
         heightShare = (90.0 * 9.0 / 16.0) / lens.vAngleOr180();
     }
     return true;
+}
+
+LensShape vrCardLens(const std::string& lowerName, int nameLens, int projectionHint, int hAngle, int vAngle) {
+    LensShape lens;
+    if (nameLens > 0) {  // a lens word wins over the metadata, as when the file plays
+        lens.fisheye = true;
+        lens.hAngle = nameLens;
+    } else if (projectionHint == 2 && hAngle > 0 && !is_vr180_text(lowerName) && !is_vr360_text(lowerName)) {
+        // The bounds give the card's span only where they give the playback's: a name that says
+        // VR180 / VR360 keeps its own angle (docs/VR_FISHEYE.md section 8, step 5).
+        lens.hAngle = hAngle;
+        lens.vAngle = vAngle;
+    }
+    return lens;
 }
 
 void padCentreRgba(std::vector<uint8_t>& px, int& w, int& h, int tw, int th) {
