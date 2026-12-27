@@ -12331,20 +12331,26 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                 const int stereoInt = stereo == StereoMode::TopBottom ? 2 : (stereo == StereoMode::SideBySide ? 1 : 0);
                 const int sourceEye = static_cast<int>(viewIndex) ^ (swapEyes_[slot] ? 1 : 0);
                 push.mode[1] = static_cast<float>(2 * stereoInt + sourceEye);
-                constexpr float kDegToRad = 3.14159265358979f / 180.0f;
+                // Radians across / up. The existing 180 / 360 keep the shaders' own PI / TWO_PI
+                // values bit for bit (their equirect path is unchanged); other spans are deg * pi/180.
+                constexpr float kPiF = 3.14159265359f;
+                constexpr float kTwoPiF = 6.28318530718f;
+                const auto radians = [](float deg) {
+                    return deg >= 360.0f ? kTwoPiF : deg == 180.0f ? kPiF : deg * (kPiF / 180.0f);
+                };
                 const float hAngleDeg = projectionMode_ == ProjectionMode::Equirect360 ? 360.0f
                                             : static_cast<float>(lensShape_.hAngleOr180());
                 const float vAngleDeg = projectionMode_ == ProjectionMode::Equirect360 ? 180.0f
                                             : static_cast<float>(lensShape_.vAngleOr180());
-                push.mode[2] = hAngleDeg * kDegToRad;
-                push.mode[3] = vAngleDeg * kDegToRad;
+                push.mode[2] = radians(hAngleDeg);
+                push.mode[3] = radians(vAngleDeg);
                 fillCommon(push.conversion, push.range);
                 if (direct) {  // crop the decoder's padding, as for the resolve
                     push.conversion[0] = v.drmUvScaleX;
                     push.conversion[1] = v.drmUvScaleY;
                 }
                 // Focus (grip + stick): this view's signed half of the shift (stereo only; mono stays
-                // as it is). The shader turns the view ray by it, the same as today's lon += s.
+                // as it is). Equirectangular slides lon by it, fisheye turns the view ray.
                 push.range[3] = (stereo != StereoMode::Mono)
                                     ? (viewIndex == 0 ? 0.5f : -0.5f) * stereoFocusOffset_
                                     : 0.0f;

@@ -24,6 +24,7 @@
 #include "media/picture_decoder.hpp"
 #include "ui/thumbnail_cache.hpp"
 #include "util/media_files.hpp"
+#include "util/sphere_map.hpp"
 #include "util/stall_watchdog.hpp"
 #include "util/vr_names.hpp"
 
@@ -407,6 +408,178 @@ static void testNameRules() {
     check(pictureProjectionFromName("lake_180.jpg", 4000, 3000) == P::Flat, "_180 at 4:3 stays flat");
     check(pictureProjectionFromName("holiday 1800.jpg", 4000, 2000) == P::Flat, "1800 is not 180");
     check(pictureProjectionFromName("Tour.jpg", 4000, 2000) == P::Flat, "plain names stay flat");
+}
+
+// The fisheye / wide-angle rules (docs/VR_FISHEYE.md): the lens words of a name, the sphere mapping
+// there and back, and the VR card crop.
+static void testFisheye() {
+    std::printf("== fisheye names, mapping, card crop\n");
+    const auto lens = [](const std::string& name) { return lensFromName(to_lower(name)); };
+    // Every tag of the plan's section 3, in the middle and at the end of the name.
+    check(lens("my_fisheye_clip.mp4") == 180 && lens("clip_fisheye.mp4") == 180, "fisheye = 180");
+    check(lens("my_fisheye190_clip.mp4") == 190 && lens("clip_fisheye190.mp4") == 190, "fisheye190 = 190");
+    check(lens("my_fisheye200_clip.mp4") == 200 && lens("clip_fisheye200.mp4") == 200, "fisheye200 = 200");
+    check(lens("my_fisheye220_clip.mp4") == 220 && lens("clip_fisheye220.mp4") == 220, "fisheye220 = 220");
+    check(lens("clip_fisheye_190.mp4") == 190 && lens("clip_190_fisheye.mp4") == 190, "fisheye_190 / 190_fisheye");
+    check(lens("clip_190fisheye.mp4") == 190 && lens("clip_200fisheye.mp4") == 200 && lens("clip_220fisheye.mp4") == 220,
+          "190fisheye / 200fisheye / 220fisheye");
+    check(lens("clip_f180.mp4") == 180 && lens("clip_180f.mp4") == 180, "f180 / 180f = 180");
+    check(lens("clip_rf52.mp4") == 190, "rf52 = 190");
+    check(lens("clip_mkx200.mp4") == 200, "mkx200 = 200");
+    check(lens("clip_mkx220.mp4") == 220 && lens("clip_mkx22.mp4") == 220, "mkx220 / mkx22 = 220");
+    check(lens("clip_vrca220.mp4") == 220, "vrca220 = 220");
+    // Case does not matter.
+    check(lens("CLIP_FISHEYE190.MP4") == 190 && lens("MkX200.mkv") == 200 && lens("RF52.mp4") == 190 &&
+              lens("CLIP_F180.MP4") == 180,
+          "the tags are case-insensitive");
+    // A lens word wins over 180 / VR180 / 360 in the same name.
+    check(lens("mkx200_180_180x180_3dh_LR.mp4") == 200, "a lens word wins over _180_180x180_3dh_LR");
+    check(lens("clip_LR_180_FISHEYE_F180_alpha.mp4") == 180, "..._LR_180_FISHEYE_F180_alpha = fisheye 180");
+    check(is_vr180_text(to_lower("fisheye190_360.mp4")) && !is_vr360_text(to_lower("fisheye190_360.mp4")),
+          "a lens word wins over 360: immersive, not a 360");
+    check(is_vr180_text(to_lower("mkx200_clip.mp4")) && !is_vr360_text(to_lower("mkx200_360.mp4")),
+          "a lens name is immersive even where the old rules saw nothing");
+    // Look-alikes are not lens words (whole words only).
+    check(lens("holiday_1800.mp4") == 0 && lens("rf520.mp4") == 0 && lens("defisheye.mp4") == 0 &&
+              lens("IMG_3600.jpg") == 0 && lens("mkx2000.mp4") == 0 && lens("fisheye2000.mp4") == 0 &&
+              lens("vrca2200.mp4") == 0 && lens("clip_190.mp4") == 0,
+          "1800, rf520, defisheye, IMG_3600, mkx2000, fisheye2000, vrca2200, a bare 190: no lens");
+    check(lens("clip_alpha.mp4") == 0 && lens("alpha.mp4") == 0, "alpha marks a mask, not a lens");
+    // (defisheye still reads as VR180 equirect through the old substring rule, as before.)
+    check(is_vr180_text(to_lower("defisheye.mp4")), "defisheye keeps its old VR180 reading");
+    // A folder of that name says nothing; a query string is not part of the name.
+    check(lens("/MKX200/clip.mp4") == 0 && lens("/media/fisheye190/clip.mp4") == 0 &&
+              lens("C:\\MKX200\\clip.mp4") == 0,
+          "a folder called MKX200 does not tag the file");
+    check(lens("clip_fisheye190.mp4?token=abc") == 190 && lens("clip.mp4?tag=fisheye190") == 0,
+          "the query string is stripped");
+    // Plain names are as before.
+    check(lens("lake_VR180.mp4") == 0 && lens("beach_360.mp4") == 0 && lens("Tour.jpg") == 0 &&
+              is_vr180_text(to_lower("lake_VR180.mp4")) && !is_vr360_text(to_lower("lake_VR180.mp4")) &&
+              is_vr360_text(to_lower("beach_360.mp4")) && !is_vr180_text(to_lower("beach_360.mp4")),
+          "plain 180 / 360 names are unchanged");
+
+    // The mapping (src/util/sphere_map.hpp, the same formula as the shaders): the plan's check
+    // table, a ray to the right of a square eye, p.x at 0 / 45 / 90 / 95 degrees off axis.
+    const double kPi = 3.14159265358979323846;
+    const auto rayRight = [&](double deg, double d[3]) {
+        const double a = deg * kPi / 180.0;
+        d[0] = std::sin(a), d[1] = 0.0, d[2] = -std::cos(a);
+    };
+    const double want[4][4] = {{0.5, 0.75, 1.0, -1},          // 180: 95 is outside
+                               {0.5, 0.7368, 0.9737, 1.0},     // 190
+                               {0.5, 0.725, 0.95, 0.975},      // 200
+                               {0.5, 0.7045, 0.9091, 0.9318}};  // 220
+    const int angles[4] = {180, 190, 200, 220};
+    const double offs[4] = {0, 45, 90, 95};
+    bool tableOk = true;
+    for (int a = 0; a < 4; ++a) {
+        for (int o = 0; o < 4; ++o) {
+            double d[3], p[2];
+            rayRight(offs[o], d);
+            const bool inside = fisheyeP(d, angles[a] * kPi / 180.0, 1.0, p);
+            if (want[a][o] < 0) {
+                tableOk = tableOk && !inside;
+            } else {
+                tableOk = tableOk && inside && std::fabs(p[0] - want[a][o]) < 5e-5 && std::fabs(p[1] - 0.5) < 1e-12;
+            }
+        }
+    }
+    check(tableOk, "the plan's check table: p.x at 0 / 45 / 90 / 95 degrees for 180 / 190 / 200 / 220");
+
+    // There and back: directions 0..100 degrees off axis, all round the axis, for every angle.
+    bool roundTrip = true, outsideOk = true;
+    for (const int angle : angles) {
+        for (int off = 0; off <= 100; off += 5) {
+            for (int az = 0; az < 360; az += 45) {
+                const double th = off * kPi / 180.0, azr = az * kPi / 180.0;
+                double d[3] = {std::sin(th) * std::cos(azr), std::sin(th) * std::sin(azr), -std::cos(th)};
+                double p[2], theta = 0;
+                const bool inside = fisheyeP(d, angle * kPi / 180.0, 1.0, p, &theta);
+                if (off * 2 > angle) {
+                    outsideOk = outsideOk && !inside;  // past the circle: black
+                    continue;
+                }
+                if (!inside) { roundTrip = false; continue; }
+                double back[3];
+                fisheyeDir(p[0], p[1], angle * kPi / 180.0, 1.0, back);
+                for (int k = 0; k < 3; ++k) roundTrip = roundTrip && std::fabs(back[k] - d[k]) < 1e-9;
+                roundTrip = roundTrip && std::fabs(theta - th) < 1e-12;
+            }
+        }
+    }
+    check(roundTrip, "fisheye direction -> p -> direction, 0..100 degrees off axis, every angle");
+    check(outsideOk, "past half the angle the circle is black (also 95 and 100 degrees for 190)");
+    {  // The centre, the edge, straight behind, and a wide eye cutting the circle.
+        double d[3] = {0, 0, -1}, p[2], theta = 0;
+        const bool centre = fisheyeP(d, 200 * kPi / 180.0, 1.0, p, &theta) && std::fabs(p[0] - 0.5) < 1e-12 &&
+                            std::fabs(p[1] - 0.5) < 1e-12 && theta == 0.0;
+        double back[3];
+        fisheyeDir(0.5, 0.5, 200 * kPi / 180.0, 1.0, back);
+        d[0] = 0, d[1] = 0, d[2] = 1;  // straight behind
+        const bool behind = !fisheyeP(d, 220 * kPi / 180.0, 1.0, p, &theta) && std::fabs(theta - kPi) < 1e-12;
+        d[0] = 0, d[1] = 1, d[2] = 0;  // straight up, at the edge of a 180 circle
+        const bool edge = fisheyeP(d, kPi, 1.0, p) && std::fabs(p[1]) < 1e-12;
+        const bool wideEye = !fisheyeP(d, kPi, 2.0, p);  // a 2:1 eye is too short for the whole circle
+        check(centre && std::fabs(back[2] + 1.0) < 1e-12 && behind && edge && wideEye,
+              "the centre, straight behind (theta, not p), the edge, a wide eye");
+    }
+    {  // Equirectangular: there and back for the spans the metadata can give, and the same p.x as
+        // the fisheye of the same span at 0 degrees latitude (the plan's table note).
+        const double spans[][2] = {{2 * kPi, kPi}, {kPi, kPi}, {144 * kPi / 180, kPi}, {220 * kPi / 180, kPi},
+                                   {kPi, 144 * kPi / 180}};
+        bool eq = true, sameX = true;
+        for (const auto& s : spans) {
+            for (int lon = -170; lon <= 170; lon += 10) {
+                for (int lat = -80; lat <= 80; lat += 20) {
+                    const double lo = lon * kPi / 180.0, la = lat * kPi / 180.0;
+                    double d[3] = {std::sin(lo) * std::cos(la), std::sin(la), -std::cos(lo) * std::cos(la)};
+                    double p[2];
+                    const bool inside = equirectP(d, s[0], s[1], p);
+                    const bool want2 = std::fabs(lo) <= s[0] / 2 + 1e-12 && std::fabs(la) <= s[1] / 2 + 1e-12;
+                    if (inside != want2) { eq = false; continue; }
+                    if (!inside) continue;
+                    double back[3];
+                    equirectDir(p[0], p[1], s[0], s[1], back);
+                    for (int k = 0; k < 3; ++k) eq = eq && std::fabs(back[k] - d[k]) < 1e-9;
+                }
+            }
+        }
+        for (const int angle : angles) {
+            for (const double off : {0.0, 30.0, 60.0, 90.0}) {
+                double d[3], pf[2], pe[2];
+                rayRight(off, d);
+                fisheyeP(d, angle * kPi / 180.0, 1.0, pf);
+                equirectP(d, angle * kPi / 180.0, kPi, pe);
+                sameX = sameX && std::fabs(pf[0] - pe[0]) < 1e-12;
+            }
+        }
+        check(eq, "equirect direction -> p -> direction for 360, 180, 144, 220 across and 144 up");
+        check(sameX, "equirect and fisheye of the same span agree at 0 degrees latitude");
+    }
+
+    // The VR card crop (vrThumbnailCrop): 90 degrees across, a 16:9 card's height.
+    double w = 0, h = 0;
+    LensShape lens190;
+    lens190.fisheye = true, lens190.hAngle = 190;
+    check(vrThumbnailCrop(2, lens190, 1.0, w, h) && std::fabs(w - 90.0 / 190) < 1e-12 &&
+              std::fabs(h - (90.0 * 9 / 16) / 190) < 1e-12,
+          "a fisheye 190 card: 90 of its 190 degrees, the height that share of the eye's width");
+    check(vrThumbnailCrop(2, lens190, 2.0, w, h) && std::fabs(w - 90.0 / 190) < 1e-12 &&
+              std::fabs(h - (90.0 * 9 / 16) / 190 * 2) < 1e-12,
+          "the same circle in a 2:1 eye: the height share doubles");
+    LensShape wide;
+    wide.hAngle = 144;
+    check(vrThumbnailCrop(2, wide, 1.0, w, h) && std::fabs(w - 90.0 / 144) < 1e-12 &&
+              std::fabs(h - (90.0 * 9 / 16) / 180) < 1e-12,
+          "a wide equirect 144 card: 90 of 144 across, 180 up as before");
+    LensShape wide220;
+    wide220.hAngle = 220, wide220.vAngle = 144;
+    check(vrThumbnailCrop(2, wide220, 1.0, w, h) && std::fabs(w - 90.0 / 220) < 1e-12 &&
+              std::fabs(h - (90.0 * 9 / 16) / 144) < 1e-12,
+          "a 220 x 144 equirect card");
+    check(vrThumbnailCrop(1, lens190, 1.0, w, h) && std::fabs(w - 0.25) < 1e-12 && std::fabs(h - 0.28125) < 1e-12,
+          "a 360 card ignores the lens, as before");
 }
 
 static void testFormats() {
@@ -3901,6 +4074,7 @@ int main(int argc, char** argv) {
     testOrientationMath();
     testHeaderParser();
     testNameRules();
+    testFisheye();
     testFormats();
     testOrientationFiles();
     testGif();

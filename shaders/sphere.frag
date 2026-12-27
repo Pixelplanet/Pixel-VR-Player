@@ -6,8 +6,8 @@
 //
 // Minification (a screen pixel covering more than one video texel: zoomed out,
 // 8K at zoom 1, near the poles) is filtered over the pixel's footprint, which
-// comes from the screen derivatives of the picture position p (taken before the
-// early-out that blacks the outside):
+// comes from the screen derivatives of lon / lat (wrap-free, unlike those of the
+// wrapped u, and taken before the early-out that blacks the outside):
 // - with a mip chain (the CPU upload builds one): one textureGrad tap with those
 //   derivatives, so the hardware's trilinear / anisotropic filter does it;
 // - without mips (as video_sphere.frag): one bilinear tap up to 1 texel, above
@@ -15,6 +15,12 @@
 //   averaged in the output's linear light. Every tap stays inside this eye's
 //   half (and the picture), a texel off its edge; a fisheye tap stays inside the
 //   circle, 2 luma texels off its edge.
+//
+// The equirectangular path below the fisheye branch is the pre-fisheye code,
+// statement for statement: the existing 360 / 180 formats keep their pixels bit
+// for bit. Only the angle divisors and the Focus shift come from the push
+// constants now (the same values the constants had), and the vertical early-out
+// bound is added for spans the bounds narrowed.
 
 layout(binding = 0) uniform sampler2D luma;
 layout(binding = 1) uniform sampler2D chroma;
@@ -56,37 +62,41 @@ const vec2 kGrid8[8] = vec2[](vec2(0.0625, -0.1875), vec2(-0.0625, 0.1875),
                               vec2(-0.3125, 0.3125), vec2(-0.4375, -0.0625),
                               vec2(0.1875, 0.4375), vec2(0.4375, -0.4375));
 
-// How one eye's picture (p in [0,1]^2) sits in the texture.
-float gProjection;   // 1 = 360, 2 = equirect front, 3 = fisheye
-vec2 gLo;            // the eye's half
-vec2 gSize;          // its size (0.5 along the stereo split)
-vec2 gMargin;        // 1 luma texel = half a chroma texel: a tap stays inside the half
-vec2 gTexSize;       // the coded size (luma plane)
-vec2 gEyeTexels;     // this eye's size in texels (fisheye: the circle is round across its width)
-float gCircleMargin; // texels inside the circle's edge every fisheye tap is clamped to
+// How one eye's picture (p in [0,1]^2 = its lon / lat range) sits in the texture.
+bool gIs180;
+vec2 gLo;      // the eye's half
+vec2 gSize;    // its size (0.5 along the stereo split)
+vec2 gMargin;  // 1 luma texel = half a chroma texel: a tap stays inside the half
+// Fisheye only: the coded size, this eye's size in texels, and the inset every
+// fisheye tap keeps from the circle's edge.
+vec2 gTexSize;
+vec2 gEyeTexels;
+float gCircleMargin;
 
-// The 360 wrap / the front span's edges, the poles, the fisheye circle and the stereo half. The
-// margin keeps every tap off the other eye's half; the circle clamp keeps a fisheye tap off the
-// black outside and the passthrough masks in the corners.
+// The 360 wrap / 180 side edge, the poles and the stereo half. The margin keeps
+// every tap off the other eye's half.
 vec2 toTexture(vec2 p) {
-    if (gProjection > 1.5 && gProjection < 2.5) {
-        p = clamp(p, vec2(0.0), vec2(1.0));  // a tap past the span's edge reads the edge
-    } else if (gProjection < 1.5) {
-        if (p.x < 0.0 || p.x > 1.0) {
-            p.x = fract(p.x);  // shifted past the back: wrap
-        }
-        p.y = clamp(p.y, 0.0, 1.0);  // a tap past a pole
+    if (gIs180) {
+        p.x = clamp(p.x, 0.0, 1.0);  // a tap past the side edge reads the edge
+    } else if (p.x < 0.0 || p.x > 1.0) {
+        p.x = fract(p.x);  // shifted past the back: wrap
     }
+    p.y = clamp(p.y, 0.0, 1.0);  // a tap past a pole
+    vec2 st = gLo + p * gSize;
+    return clamp(st, gLo + gMargin, gLo + gSize - gMargin);
+}
+
+// Fisheye taps: the same half / margin clamp, then pulled inside the circle, so
+// a tap never reads the black outside or the passthrough masks in the corners.
+vec2 toTextureCircle(vec2 p) {
     vec2 st = gLo + p * gSize;
     st = clamp(st, gLo + gMargin, gLo + gSize - gMargin);
-    if (gProjection > 2.5) {
-        vec2 centre = gLo + 0.5 * gSize;
-        vec2 off = (st - centre) * gTexSize;  // texels from the eye's centre
-        float len = length(off);
-        float r = max(0.5 * gEyeTexels.x - gCircleMargin, 0.0);
-        if (len > r) {
-            st = centre + (len > 0.0 ? off * (r / len) : vec2(0.0)) / gTexSize;
-        }
+    vec2 centre = gLo + 0.5 * gSize;
+    vec2 off = (st - centre) * gTexSize;  // texels from the eye's centre
+    float len = length(off);
+    float r = max(0.5 * gEyeTexels.x - gCircleMargin, 0.0);
+    if (len > r) {
+        st = centre + (len > 0.0 ? off * (r / len) : vec2(0.0)) / gTexSize;
     }
     return st;
 }
@@ -115,6 +125,11 @@ vec3 sampleRgb(vec2 p) {
     return outSpace(toRgb(textureLod(luma, st, 0.0).r, textureLod(chroma, st, 0.0).rg));
 }
 
+vec3 sampleRgbCircle(vec2 p) {
+    vec2 st = toTextureCircle(p);
+    return outSpace(toRgb(textureLod(luma, st, 0.0).r, textureLod(chroma, st, 0.0).rg));
+}
+
 void main() {
     vec3 d = normalize(vDir);
     float projection = pc.mode.x;
@@ -123,8 +138,114 @@ void main() {
     float hAngle = pc.mode.z;              // radians across
     float vAngle = pc.mode.w;              // radians up (equirect)
 
-    // Where this eye's picture sits in the texture (the mapping below needs its shape).
-    gProjection = projection;
+    if (projection > 2.5) {
+        // Fisheye: plain equidistant, the angle measured across the eye's width.
+        // theta is the angle from the lens axis (0 .. pi, fine behind the viewer);
+        // the Focus shift turns the ray around the vertical axis.
+        float s = pc.range.w;
+        float cs = cos(s), ss = sin(s);
+        d = vec3(d.x * cs - d.z * ss, d.y, d.x * ss + d.z * cs);
+
+        gLo = vec2(0.0);
+        gSize = vec2(1.0);
+        if (stereo > 1.5) {
+            gLo.y = eye * 0.5;  // over-under: left eye = top half
+            gSize.y = 0.5;
+        } else if (stereo > 0.5) {
+            gLo.x = eye * 0.5;  // side-by-side: left eye = left half
+            gSize.x = 0.5;
+        }
+        gTexSize = max(vec2(textureSize(luma, 0)), vec2(64.0));
+        gMargin = 1.0 / gTexSize;
+        gEyeTexels = gTexSize * gSize;
+        gCircleMargin = 2.0;  // luma texels: a bilinear chroma tap reaches 2 past its position
+
+        float len = length(d.xy);
+        float theta = atan(len, -d.z);
+        vec2 dir = len > 0.0 ? d.xy / len : vec2(0.0);
+        float eyeAspect = gEyeTexels.x / gEyeTexels.y;
+        vec2 p = vec2(0.5 + dir.x * theta / hAngle, 0.5 - dir.y * theta / hAngle * eyeAspect);
+        // The pixel's footprint in picture space, while the whole 2x2 quad is
+        // still running (before the early-out).
+        vec2 dx = vec2(dFdx(p.x), dFdx(p.y));
+        vec2 dy = vec2(dFdy(p.x), dFdy(p.y));
+
+        // Outside the circle: black. The test is theta, not the distance in p
+        // (straight behind, dir is 0 and p would be the centre); rays past 90°
+        // off axis are valid for angles over 180.
+        if (theta > hAngle * 0.5 || p.x < 0.0 || p.x > 1.0 || p.y < 0.0 || p.y > 1.0) {
+            outColor = vec4(0.0, 0.0, 0.0, 1.0);
+            return;
+        }
+
+        vec2 texels = gEyeTexels;
+        float lx = length(dx * texels);
+        float ly = length(dy * texels);
+        float f = max(lx, ly);
+
+        vec3 rgb;
+        if (textureQueryLevels(luma) > 1) {
+            // Mipmapped: the hardware filter, fed the footprint derivatives. It
+            // reaches about half the footprint past the tap, so the circle
+            // margin widens to that.
+            gCircleMargin = max(2.0, 0.5 * f);
+            vec2 st = toTextureCircle(p);
+            vec2 gx = dx * gSize;
+            vec2 gy = dy * gSize;
+            rgb = outSpace(toRgb(textureGrad(luma, st, gx, gy).r, textureGrad(chroma, st, gx, gy).rg));
+        } else {
+            if (!(f > 1.0)) {  // (also NaN at the exact centre)
+                rgb = sampleRgbCircle(p);
+            } else {
+                // Spread the taps over the part of the footprint the bilinear
+                // tap does not already cover, as in the equirect path below.
+                vec2 ax = dx * sqrt(1.0 - 1.0 / max(lx * lx, 1.0));
+                vec2 ay = dy * sqrt(1.0 - 1.0 / max(ly * ly, 1.0));
+                rgb = vec3(0.0);
+                if (f <= 2.5) {
+                    for (int i = 0; i < 4; ++i) rgb += sampleRgbCircle(p + ax * kGrid4[i].x + ay * kGrid4[i].y);
+                    rgb *= 0.25;
+                } else {
+                    for (int i = 0; i < 8; ++i) rgb += sampleRgbCircle(p + ax * kGrid8[i].x + ay * kGrid8[i].y);
+                    rgb *= 0.125;
+                }
+            }
+        }
+        // A soft edge over the last degree inside the circle.
+        rgb *= clamp((hAngle * 0.5 - theta) / (PI / 180.0), 0.0, 1.0);
+        outColor = vec4(rgb, 1.0);
+        return;
+    }
+
+    // ---- Equirectangular 360 / front spans: the pre-fisheye code ----
+    float lon = atan(d.x, -d.z);              // 0 = forward (-z)
+    float lat = asin(clamp(d.y, -1.0, 1.0));
+
+    // The pixel's angular footprint, while the whole 2x2 quad is still running
+    // (before the early-out). lon jumps by 2 pi behind the viewer: a quad
+    // across it takes the short way round.
+    vec2 dLon = vec2(dFdx(lon), dFdy(lon));
+    dLon -= TWO_PI * round(dLon * (1.0 / TWO_PI));
+    vec2 dLat = vec2(dFdx(lat), dFdy(lat));
+
+    // Focus (grip + stick): the two eye images slide against each other, each by
+    // half of the shift (radians; positive = the picture farther), by the
+    // displayed eye (before the swap) — the signed half is packed in range.w.
+    lon += pc.range.w;
+
+    gIs180 = projection > 1.5;
+    float span = hAngle;  // PI / TWO_PI for the existing 180 / 360, bit for bit
+    vec2 p = vec2(lon / span + 0.5, 0.5 - lat / vAngle);
+    // Front span (180 and the wider / narrower spans the bounds give): outside
+    // is black — behind the viewer |lon| is past the span, so the range check
+    // covers it, and the shifted edge too. The vertical bound only bites when
+    // the bounds narrowed the span below the full pi up; the plain 180 / 360
+    // keep the old horizontal check alone.
+    if (gIs180 && (p.x < 0.0 || p.x > 1.0 || (vAngle != PI && (p.y < 0.0 || p.y > 1.0)))) {
+        outColor = vec4(0.0, 0.0, 0.0, 1.0);
+        return;
+    }
+
     gLo = vec2(0.0);
     gSize = vec2(1.0);
     if (stereo > 1.5) {
@@ -134,75 +255,25 @@ void main() {
         gLo.x = eye * 0.5;  // side-by-side: left eye = left half
         gSize.x = 0.5;
     }
-    gTexSize = max(vec2(textureSize(luma, 0)), vec2(64.0));
-    gMargin = 1.0 / gTexSize;
-    gEyeTexels = gTexSize * gSize;
-    gCircleMargin = 2.0;  // luma texels: a bilinear chroma tap reaches 2 past its position
+    vec2 texSize = max(vec2(textureSize(luma, 0)), vec2(64.0));
+    gMargin = 1.0 / texSize;
 
-    // Focus (grip + stick): this view's signed half of the shift (range.w), a turn of the ray
-    // around the vertical axis — for equirectangular the same as today's lon += s.
-    float s = pc.range.w;
-    float cs = cos(s), ss = sin(s);
-    d = vec3(d.x * cs - d.z * ss, d.y, d.x * ss + d.z * cs);
-
-    // The picture position of this ray. Fisheye: plain equidistant, the angle measured across the
-    // eye's width; theta is the angle from the lens axis (0 .. pi, fine behind the viewer).
-    vec2 p;
-    float theta = 0.0;
-    if (projection > 2.5) {
-        float len = length(d.xy);
-        theta = atan(len, -d.z);
-        vec2 dir = len > 0.0 ? d.xy / len : vec2(0.0);
-        float eyeAspect = gEyeTexels.x / gEyeTexels.y;
-        p = vec2(0.5 + dir.x * theta / hAngle, 0.5 - dir.y * theta / hAngle * eyeAspect);
-    } else {
-        float lon = atan(d.x, -d.z);              // 0 = forward (-z)
-        float lat = asin(clamp(d.y, -1.0, 1.0));
-        p = vec2(lon / hAngle + 0.5, 0.5 - lat / vAngle);
-    }
-
-    // The pixel's footprint in picture space, while the whole 2x2 quad is still running (before
-    // the early-out). p is continuous wherever something is drawn; only the 360 seam jumps, by
-    // exactly 1.0 in p.x — the wrap, not a footprint.
-    vec2 dx = vec2(dFdx(p.x), dFdx(p.y));
-    vec2 dy = vec2(dFdy(p.x), dFdy(p.y));
-    if (projection < 2.5) {
-        dx.x -= round(dx.x);
-        dy.x -= round(dy.x);
-    }
-
-    // Outside the picture: black. Fisheye tests theta, not the distance in p (straight behind,
-    // dir is 0 and p would be the centre); rays past 90° off axis are valid for angles over 180.
-    if (projection > 2.5) {
-        if (theta > hAngle * 0.5 || p.x < 0.0 || p.x > 1.0 || p.y < 0.0 || p.y > 1.0) {
-            outColor = vec4(0.0, 0.0, 0.0, 1.0);
-            return;
-        }
-    } else if (projection > 1.5) {
-        // Equirect front span (180 and the wider / narrower spans): the range check covers the
-        // back and the shifted edge too.
-        if (p.x < 0.0 || p.x > 1.0 || p.y < 0.0 || p.y > 1.0) {
-            outColor = vec4(0.0, 0.0, 0.0, 1.0);
-            return;
-        }
-    }
-
-    // One screen pixel step right / down, in texels.
-    vec2 texels = gEyeTexels;
-    float lx = length(dx * texels);
-    float ly = length(dy * texels);
-    float f = max(lx, ly);
+    // One screen pixel step right / down, in picture space.
+    vec2 px = vec2(dLon.x / span, -dLat.x / vAngle);
+    vec2 py = vec2(dLon.y / span, -dLat.y / vAngle);
 
     vec3 rgb;
     if (textureQueryLevels(luma) > 1) {
-        // Mipmapped: the hardware filter, fed the wrap-free derivatives. It reaches about half the
-        // footprint past the tap, so the fisheye circle margin widens to that.
-        if (projection > 2.5) gCircleMargin = max(2.0, 0.5 * f);
+        // Mipmapped: the hardware filter, fed the wrap-free derivatives.
         vec2 st = toTexture(p);
-        vec2 gx = dx * gSize;
-        vec2 gy = dy * gSize;
+        vec2 gx = px * gSize;
+        vec2 gy = py * gSize;
         rgb = outSpace(toRgb(textureGrad(luma, st, gx, gy).r, textureGrad(chroma, st, gx, gy).rg));
     } else {
+        vec2 texels = texSize * gSize;
+        float lx = length(px * texels);
+        float ly = length(py * texels);
+        float f = max(lx, ly);
         if (!(f > 1.0)) {  // (also NaN at the exact pole)
             rgb = sampleRgb(p);
         } else {
@@ -210,8 +281,8 @@ void main() {
             // does not already cover (a footprint F wide needs sqrt(F^2 - 1)
             // more), per axis: a footprint long in u only (near a pole) spreads
             // in u only.
-            vec2 ax = dx * sqrt(1.0 - 1.0 / max(lx * lx, 1.0));
-            vec2 ay = dy * sqrt(1.0 - 1.0 / max(ly * ly, 1.0));
+            vec2 ax = px * sqrt(1.0 - 1.0 / max(lx * lx, 1.0));
+            vec2 ay = py * sqrt(1.0 - 1.0 / max(ly * ly, 1.0));
             rgb = vec3(0.0);
             if (f <= 2.5) {
                 for (int i = 0; i < 4; ++i) rgb += sampleRgb(p + ax * kGrid4[i].x + ay * kGrid4[i].y);
@@ -221,10 +292,6 @@ void main() {
                 rgb *= 0.125;
             }
         }
-    }
-    // Fisheye: a soft edge over the last degree inside the circle.
-    if (projection > 2.5) {
-        rgb *= clamp((hAngle * 0.5 - theta) / (PI / 180.0), 0.0, 1.0);
     }
     outColor = vec4(rgb, 1.0);
 }

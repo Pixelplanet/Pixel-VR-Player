@@ -16,6 +16,7 @@
 //   music_shimmer_test --lookaround <dir>
 //   music_shimmer_test --settings <dir>
 //   music_shimmer_test --pictures <dir> [<picture.ppm> <map.u16> <map width> <map height>]
+//   music_shimmer_test --golden <dir>
 //
 // --pictures checks 2D to 3D on picture screens (the two eyes' images against the CPU reference warp, what is
 // drawn when, portrait and big pictures, a clip in between) and writes both eyes of each case (.ppm); with a
@@ -43,6 +44,10 @@
 // --out writes a crop of each case (.ppm). --check also tests how the player gets to the eyes (its own
 // layer, redrawn only when something changed, one per screen, the in-scene fallback); without it the tool
 // only measures, so the same file also builds against older sources for a comparison.
+// --golden writes a hash and sample pixels of both eyes for the existing 360 / 180 formats (mono, side by
+// side, top-bottom, swap, Focus, zoom, several head poses) with a fixed synthetic frame, so a run before
+// and after a change can be diffed pixel for pixel. It uses only long-stable entry points and builds
+// against older sources too.
 
 #include <algorithm>
 #include <array>
@@ -3199,6 +3204,139 @@ void swappedEyes(Rig& rig, const std::string& dir) {
     MusicAppTest::textScale(r, 1.0f);
     r.setActionMenu({});
 }
+
+// The existing immersive formats (360 / 180 equirectangular, mono / side-by-side / top-bottom,
+// swap, Focus, zoom) rendered with a fixed synthetic frame: per case a hash of both eyes' whole
+// images plus a fixed grid of sample pixels. A run before and after a change diffs pixel for
+// pixel (the hashes), and the grid places a difference. Uses only long-stable entry points, so
+// the same binary source builds against the old and the new renderer.
+void goldenCapture(Rig& rig, const std::string& dir) {
+    VulkanRenderer& r = rig.r;
+    using Stereo = VulkanRenderer::StereoMode;
+    using Projection = VulkanRenderer::ProjectionMode;
+    r.setControlBar(false);
+    r.setUiLayerEnabled(false);
+    r.setDrawModels(false);
+    r.setMultiScreen(true, 0);
+    r.setMusicView(0, {});
+    r.setMusicView(1, {});
+    VulkanRenderer::ScreenPlacement p;
+    p.active = true;
+    p.center[2] = -3.0f;
+    p.scale = 0.6f;
+    r.setScreenPlacement(0, p);
+    r.setScreenPlacement(1, {});
+
+    // A fixed synthetic frame: smooth ramps (a mapping shift moves them) and a checker (the
+    // footprint filter averages it), in luma and in chroma.
+    const int w = 1024, h = 512;
+    std::vector<uint8_t> y(static_cast<std::size_t>(w) * h), uv(static_cast<std::size_t>(w) * h / 2);
+    for (int j = 0; j < h; ++j) {
+        for (int i = 0; i < w; ++i) {
+            const bool check = ((i / 8) + (j / 8)) % 2 == 0;
+            const int v = (check ? 205 : 55) + (i * 40) / w - 20 + (j * 30) / h - 15;
+            y[static_cast<std::size_t>(j) * w + i] = static_cast<uint8_t>(std::clamp(v, 0, 255));
+        }
+    }
+    for (int j = 0; j < h / 2; ++j) {
+        for (int i = 0; i < w / 2; ++i) {
+            uint8_t* q = &uv[(static_cast<std::size_t>(j) * (w / 2) + i) * 2];
+            const bool block = ((i / 16) + (j / 16)) % 2 == 0;
+            q[0] = static_cast<uint8_t>(block ? 40 + (i * 180) / (w / 2) : 220 - (i * 180) / (w / 2));
+            q[1] = static_cast<uint8_t>(block ? 200 - (j * 160) / (h / 2) : 60 + (j * 160) / (h / 2));
+        }
+    }
+    r.updateVideoTexture(w, h, y.data(), uv.data(), 1, false, 0);
+
+    std::string out;
+    const auto hashImage = [](const Image& img) {
+        uint64_t hsh = 1469598103934665603ull;
+        for (const float f : img.px) {
+            uint32_t b;
+            std::memcpy(&b, &f, 4);
+            hsh = (hsh ^ b) * 1099511628211ull;
+        }
+        return hsh;
+    };
+    int cases = 0;
+    const auto runCase = [&](const std::string& name, Projection pr, Stereo st, bool swap, float focus, float zoom,
+                             float yawDeg, float pitchDeg) {
+        r.setProjectionMode(pr);
+        r.setStereoMode(st);
+        r.setSwapEyes(0, swap);
+        r.setStereoFocusOffset(focus);
+        r.setSphereZoom(zoom);
+        const float yaw = yawDeg * kPi / 180.0f, pitch = pitchDeg * kPi / 180.0f;
+        for (int i = 0; i < 3; ++i) rig.frame(yaw, pitch);
+        rig.readBack();
+        char line[64];
+        for (int e = 0; e < 2; ++e) {
+            const Image img = readImage(*chainOf(rig.eyes[e].handle), 0);
+            std::string samples;
+            for (int gy = 0; gy < 8; ++gy) {
+                for (int gx = 0; gx < 8; ++gx) {
+                    float c[4];
+                    img.sample((gx + 0.5f) * img.w / 8.0f, (gy + 0.5f) * img.h / 8.0f, c);
+                    char b[32];
+                    for (int k = 0; k < 3; ++k) {
+                        uint32_t bits;
+                        std::memcpy(&bits, &c[k], 4);
+                        std::snprintf(b, sizeof b, "%08x", bits);
+                        samples += b;
+                    }
+                }
+            }
+            std::snprintf(line, sizeof line, "%s eye%d %016llx\n", name.c_str(), e,
+                          static_cast<unsigned long long>(hashImage(img)));
+            out += line;
+            out += samples;
+            out += '\n';
+        }
+        ++cases;
+    };
+    const float poses[][2] = {{0, 0}, {35, 15}, {-140, -60}, {179.5f, 0}, {0, 88}};
+    const Projection prs[] = {Projection::Equirect360, Projection::Equirect180};
+    const Stereo sts[] = {Stereo::Mono, Stereo::SideBySide, Stereo::TopBottom};
+    const char* prName[] = {"360", "180"};
+    const char* stName[] = {"mono", "sbs", "tb"};
+    for (int pi = 0; pi < 2; ++pi) {
+        for (int si = 0; si < 3; ++si) {
+            for (int po = 0; po < 5; ++po) {
+                runCase(std::string(prName[pi]) + "_" + stName[si] + "_p" + std::to_string(po), prs[pi], sts[si],
+                        false, 0.0f, 1.0f, poses[po][0], poses[po][1]);
+            }
+        }
+    }
+    for (int pi = 0; pi < 2; ++pi) {
+        for (const Stereo st : {Stereo::SideBySide, Stereo::TopBottom}) {
+            const char* sn = st == Stereo::SideBySide ? "sbs" : "tb";
+            for (int po = 0; po < 2; ++po) {
+                runCase(std::string(prName[pi]) + "_" + sn + "_swap_p" + std::to_string(po), prs[pi], st, true, 0.0f,
+                        1.0f, poses[po][0], poses[po][1]);
+                runCase(std::string(prName[pi]) + "_" + sn + "_focus_p" + std::to_string(po), prs[pi], st, false, 0.35f,
+                        1.0f, poses[po][0], poses[po][1]);
+            }
+        }
+        for (int si = 0; si < 3; ++si) {
+            runCase(std::string(prName[pi]) + "_" + stName[si] + "_zoom55_a", prs[pi], sts[si], false, 0.0f, 0.55f, 0, 0);
+            runCase(std::string(prName[pi]) + "_" + stName[si] + "_zoom55_b", prs[pi], sts[si], false, 0.0f, 0.55f,
+                    -140, -60);
+            runCase(std::string(prName[pi]) + "_" + stName[si] + "_zoom30", prs[pi], sts[si], false, 0.0f, 0.3f, 0, 0);
+        }
+    }
+    r.setProjectionMode(Projection::Flat);
+    r.setStereoMode(Stereo::Mono);
+    r.setSwapEyes(0, false);
+    r.setStereoFocusOffset(0.0f);
+    r.setSphereZoom(1.0f);
+
+    std::filesystem::create_directories(dir);
+    const std::string path = dir + "/golden.txt";
+    std::ofstream f(path, std::ios::trunc);
+    f << out;
+    f.close();
+    std::printf("golden: %d cases written to %s\n", cases, path.c_str());
+}
 }  // namespace
 
 // ---- Looking around (the Passthrough Button) ----
@@ -3451,12 +3589,13 @@ int main(int argc, char** argv) {
     // (browser_host.cpp re-runs /proc/self/exe with "--pvr-browser" to be the browser helper; a test
     // binary is not one: exit at once instead of running the suite again with that as the scratch dir.)
     if (argc > 1 && std::string(argv[1]) == "--pvr-browser") return 0;
-    std::string swapDir, outDir, dockDir, pictureDir, statsDir, libraryDir, barDir, headerDir, lookDir, hubDir, settingsDir;
+    std::string swapDir, goldenDir, outDir, dockDir, pictureDir, statsDir, libraryDir, barDir, headerDir, lookDir, hubDir, settingsDir;
     Still given;
     bool checks = false, inScene = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--out") == 0 && i + 1 < argc) outDir = argv[++i];
         else if (std::strcmp(argv[i], "--swap") == 0 && i + 1 < argc) swapDir = argv[++i];
+        else if (std::strcmp(argv[i], "--golden") == 0 && i + 1 < argc) goldenDir = argv[++i];
         else if (std::strcmp(argv[i], "--dock") == 0 && i + 1 < argc) dockDir = argv[++i];
         else if (std::strcmp(argv[i], "--stats") == 0 && i + 1 < argc) statsDir = argv[++i];
         else if (std::strcmp(argv[i], "--library") == 0 && i + 1 < argc) libraryDir = argv[++i];
@@ -3517,6 +3656,11 @@ int main(int argc, char** argv) {
         std::fflush(stdout);
         rig.r.waitIdle();
         quitNow(g_failures ? 1 : 0);
+    }
+    if (!goldenDir.empty()) {
+        goldenCapture(rig, goldenDir);
+        rig.r.waitIdle();
+        quitNow(0);
     }
     if (!statsDir.empty()) {
         statsOverlay(rig, statsDir);
