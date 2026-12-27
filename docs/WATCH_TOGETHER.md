@@ -392,8 +392,8 @@ official server from `~/syncplay` on 127.0.0.1 (plain; TLS with a throwaway CA t
 8. Examples A to C (proxy with 200 ms each way, 3, 7 and 12 s seeks) end in step in time, then stay silent; the skipper seeks
    once. A scripted peer with the official client's rules (D). Optional by hand: official client with `mpv --vo=null`.
 9. Own echoes, stall, scrub, resume jump, repeat, end of file: nothing sent as a user action. Hold, Leave and a lost connection
-   during `Wait` leave the video playing. A stall of 8 s makes the other side
-   pause once and never seek back; frame steps while paused are not undone.
+   during `Wait` leave the video playing. A stall of 8 s makes the other side pause once and never seek back; frame steps while
+   paused are not undone.
 10. Away by `worn:false` and by silence; return with the player's pause arriving after `worn:true`; "Pause Playback" off; headset
     off in Hold. Reconnect with growing pauses; server restart. Next episode: both orders, same and other length, both at once.
 11. Bad server: huge line, flood, NaN, 1e999, negative, wrong types, deep JSON, control characters, hanging DNS and
