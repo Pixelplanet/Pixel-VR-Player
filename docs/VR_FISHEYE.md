@@ -81,11 +81,12 @@ followed another ideal curve with the same circle edge (computed here, degrees, 
 | equisolid, 200 | +5.3 | +3.9 | +2.3 | +1.2 | 0 |
 | equisolid, 220 | +7.1 | +6.3 | +5.0 | +4.0 | +2.9 |
 | stereographic, 200 | -11.6 | -9.6 | -6.1 | -3.4 | 0 |
-| **wrong angle only:** 190 shown as 180 | -3.2 | -4.2 | -4.7 | -5.0 | -5.3 |
+| **wrong angle only:** 190 shown as 180 | -3.2 | -4.2 | -4.7 | -5.0 | outside |
 | 200 shown as 180 | -6.0 | -8.0 | -9.0 | -9.5 | -10.0 |
 
 These are illustrations, not measurements. Today's behaviour (fisheye read as equirect) is far worse: one
-project measured 7° mean and 27° maximum for a 190 file [1] (9). The right angle matters most [C].
+project measured 7° mean and 27° maximum for a 190 file [1] (9). Fisheye with the right angle removes the
+large errors; the lens curve is a second step [C].
 
 ## 5. Metadata: when can the angle come from the file?
 
