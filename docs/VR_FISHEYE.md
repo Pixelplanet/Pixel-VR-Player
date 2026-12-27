@@ -1,79 +1,72 @@
 # Fisheye and wide-angle VR video: research and build plan
 
-Status: plan only, no product code yet. Written 2026-12-27. Meant for the release after the next one.
+Status: plan only, no product code yet. Written and checked 2026-12-27. Meant for the release after the next one.
 
-**Certainty marks:** **[O]** official document or source code, read directly. **[O~]** official page, but seen
-only through a web search summary (the site was not reachable from the build machine). **[S]** several
-independent projects or players agree. **[1]** a single claim. **[C]** our own conclusion. Numbers like (7)
-point to the sources at the end. No code was copied; facts and formulas only.
+**Certainty marks:** **[O]** official document or source code, read directly (for other players: their code or
+README says so, not that it is true of every file). **[O~]** seen only as a web search summary; the site was
+not reachable from the build machine. **[S]** several independent projects agree. **[1]** a single claim.
+**[C]** our own conclusion. Numbers like (7) point to the sources at the end. No code was copied; facts and
+formulas only.
 
 ## 1. Formats in real use
 
 | Format | Comes from | Certainty |
 |---|---|---|
-| Fisheye 180 | converted files; `F180` names; passthrough tools | [S] (5, 8, 11) |
-| Fisheye 190 | Canon RF 5.2 mm dual fisheye (EOS R5 / R5C) | lens angle [O~] (12), use [S] |
-| Fisheye 200 | iZugar MKX200 3.8 mm (Micro Four Thirds, e.g. Z CAM); Insta360 EVO | [S] (13, 14); EVO [1] (10) |
-| Fisheye 220 | iZugar MKX220 / "MKX22" 3.25 mm; "VRCA220" adapter lens (Z CAM K1 Pro) | [S] (7, 14); K1 Pro [1] |
-| Equirect narrower than 180 | Canon RF-S 3.9 mm (144°, equidistant lens) | [O~] (15) |
+| Fisheye 180 | converted files; `F180` names | [S] (8, 9, 10) |
+| Fisheye 190 | Canon RF 5.2 mm dual fisheye | lens angle [O~] (12) |
+| Fisheye 200 | files named `MKX200` | name means 200 [S] (8, 10, 11, 17); lens data not found |
+| Fisheye 220 | iZugar "MKX22" 3.25 mm; names `MKX220`, `VRCA220` | lens [O~] (14); names [S] (8, 10, 11, 17) |
+| Equirect narrower than 180 | Canon RF-S 3.9 mm (144°, equidistant says Canon) | [O~] (15) |
 | Equirect wider than 180 | nothing found in common use; container metadata can express it | [C] |
-| Apple Immersive / wide-FOV (about 210°) | parametric projection in MV-HEVC; a different system | [O] (1), out of scope |
+| Apple wide-FOV | parametric projection in MV-HEVC; a different system | [O~] (1), out of scope |
 
-- Sizes: usually a 2:1 frame with two square eyes: 8192x4096, 7680x3840, 5760x2880, 5800x2900, 4096x2048
-  [S] (9, 13, 16). These are the same sizes as VR180 equirect, so **the size never tells fisheye from
-  equirect** [C].
-- Camera originals differ: Canon records the pair in a 8192x4320 frame, with the eyes the wrong way round
-  until converted [O~] (12), [1] (10). Canon's own tool exports equirect 180, not fisheye [O~] (12).
+- Sizes: usually a 2:1 frame with two square eyes, e.g. 4080x2040 and 5800x2900 (11), 5760x2880 and
+  7680x3840 (9, 16). VR180 equirect uses the same sizes, so **the size never tells fisheye from equirect** [C].
 - Picture in the eye: a centred round picture inscribed in a square, black outside (or passthrough masks,
   section 7) [S] (9, 16).
-- The angle is the lens angle across the circle's diameter: with a square eye, across the full width of the
-  eye's half [S] (9, 10).
-- Cropped circles (flat at top and bottom) exist in camera originals [1] (14). For eyes that are not square
-  it is unclear which side carries the angle: shorter side ([1], one search summary of 18, not confirmed by a
-  second search) or longer side ([1], 10).
+- **The angle is measured across the circle.** With a square eye: across the eye's full width, as FFmpeg's
+  `v360` fisheye [O] (24) and the players do [S] (8, 10, 17).
+- For eyes that are not square the evidence is thin: circles cut flat at top and bottom exist in camera
+  originals, and DeoVR is said to measure across the longer side [1] (10). We take the eye's **width** [C].
+- Google VR180 camera files hold fisheye pictures with a lens mesh per eye [O] (23).
 
 ## 2. 3D or 2D
 
-- Fisheye files are nearly always 3D side by side, left eye first; lens names imply it [S] (6, 8).
-- Top-bottom and mono exist (player tags `TB_180_FISHEYE`, `2D_190_FISHEYE` [O~] (19)); they are rare [C].
-- Right eye first: raw Canon footage; files tagged `_RL` [S] (12, 16); containers can say so (section 5).
-- Other packings (MV-HEVC second view, mesh per eye) need more than a new shader and are not planned [C].
+- Fisheye files are nearly always 3D side by side, left eye first [S] (8, 10, 11, 17). Lens names imply it in
+  those players; a plain `fisheye190` does not in all of them (10).
+- Top-bottom and mono exist and are rare [C].
+- Right eye first: raw Canon footage in one player's preset [1] (10); files tagged `_RL` (9, 17).
+- So the frame's shape should decide when the name has no layout word. The player already does this for
+  180 names: side by side from 1.6:1, top-bottom up to 0.7:1, else mono.
 
 ## 3. File name tags
 
-Tags are not case sensitive. HereSphere wants `_`, `-` or a space before a tag [O~] (7).
+| Word | Angle | Read by |
+|---|---|---|
+| `fisheye` | 180 | [S] (8, 11, 17) |
+| `fisheye190`, `fisheye200`, `fisheye220`, also `fisheye_190`, `190fisheye` | as written | [S] (8, 9, 10, 16, 17) |
+| `f180`, `180f` | 180 | [S] (8, 10, 11, 16) |
+| `rf52` | 190 | [S] (8, 10, 11, 17) |
+| `mkx200` | 200 | [S] (8, 10, 11, 17) |
+| `mkx220`, `mkx22` | 220 | [S] (8, 10, 11, 17); `mkx22` (10), HereSphere [O~] (7) |
+| `vrca220` | 220 | [S] (8, 10, 11, 17) |
+| `alpha` | none | passthrough mask in the corners (section 7); says nothing about the angle |
 
-| Tag | Angle | More than a plain fisheye? | Who reads it |
-|---|---|---|---|
-| `FISHEYE` alone | 180 | no | DeoVR `_fisheye` [O~] (5); several [S] |
-| `FISHEYE180/190/200/220`, `Fisheye_200`, `200_FISHEYE` | as written | no | DeoVR (190), Skybox [O~] (5, 19); others [S] (8, 16) |
-| `F180`, `180F` | 180 | no | HereSphere [O~] (6, 7); [S] (8, 11) |
-| `RF52` | 190 | DeoVR has an own mesh for it; a correction is unconfirmed [1] | DeoVR, HereSphere [O~] (5, 7) |
-| `MKX200` | 200 | yes, DeoVR says "MKX lens correction" [O~] | DeoVR, HereSphere, SLR names [S] |
-| `MKX220`, `MKX22` | 220 | yes [C, as MKX200] | HereSphere [O~] (6, 7); DeoVR tutorial [O~] (13) |
-| `VRCA220` | 220 | yes, "VRCA lens correction" [O~] | DeoVR, HereSphere [O~] (5, 7) |
-| `ALPHA` | none | passthrough mask in the corners (section 7) | DeoVR [O~] (5); [S] |
-
-- A fisheye or lens tag **wins over** `180`, `180x180` or `VR180` in the same name; names such as
-  `..._LR_180_FISHEYE_F180_alpha` are normal [S] (8, 9, 10).
-- A lens tag implies side by side unless the name says otherwise [S] (6, 8).
-- Layout words: `SBS`, `LR`, `3DH`; `TB`, `OverUnder`, `3DV` [O~] (5).
+- A fisheye or lens word **wins over** `180`, `180x180` or `VR180` in the same name. One library server adds
+  `_180_180x180_3dh_LR` to its fisheye files' names [O] (11), and `..._LR_180_FISHEYE_F180_alpha` is in use (9).
+- DeoVR and HereSphere have their own lens corrections for some of these names (5, 7) [O~].
 
 ## 4. Lens curves
 
 Plain equidistant: image radius `r = f * theta` (theta = angle from the lens axis).
 
-**No usable measured curve was found for RF 5.2 mm, MKX200, MKX220 or VRCA220.** No coefficients are
-proposed here.
-- RF 5.2 mm: one careful write-up calls it close to linear and applies no correction [1] (20). An MIT preset
-  uses all-zero coefficients, i.e. equidistant [1] (10).
-- MKX / VRCA: DeoVR and HereSphere have built-in corrections, not published [C]. DeoVR also takes four user
-  coefficients from a Gyroflow calibration [O~] (18).
-- The public Gyroflow profile database is CC0-1.0, so usable, but no file name in it (about 9 800 entries) is
-  one of these lenses [O] (21).
+**No usable measured curve was found for RF 5.2 mm, MKX200, MKX220 or VRCA220.** We use plain equidistant.
+- One MIT preset for the RF 5.2 mm has all-zero distortion coefficients [1] (10).
+- The public Gyroflow profile database is CC0-1.0, but no file name in it (9 821 files) is one of these
+  lenses [O] (21).
 
-So the error of using equidistant on the real lenses is **unknown**. For scale, this is the error if a lens
-followed another ideal curve with the same circle edge (computed here, degrees, + = drawn too far out):
+The error of equidistant on the real lenses is **unknown**. For scale, the error if a lens followed another
+ideal curve with the same circle edge (computed, degrees, + = drawn too far out):
 
 | Real curve, lens angle | 60° | 80° | 90° | 95° | 100° |
 |---|---|---|---|---|---|
@@ -84,57 +77,46 @@ followed another ideal curve with the same circle edge (computed here, degrees, 
 | **wrong angle only:** 190 shown as 180 | -3.2 | -4.2 | -4.7 | -5.0 | outside |
 | 200 shown as 180 | -6.0 | -8.0 | -9.0 | -9.5 | -10.0 |
 
-These are illustrations, not measurements. Today's behaviour (fisheye read as equirect) is far worse: one
-project measured 7° mean and 27° maximum for a 190 file [1] (9). Fisheye with the right angle removes the
-large errors; the lens curve is a second step [C].
+Today's behaviour (fisheye read as equirect) is far worse: one project computed 7.4° mean and 27° maximum on
+a synthetic 190 grid [1] (9). Fisheye with the right angle removes the large errors [C].
 
 ## 5. Metadata: when can the angle come from the file?
 
-| Carrier | What it can say | What FFmpeg 8.0 exports (2, 3) |
+| Carrier | What it can say | What FFmpeg 8.0 exports on the stream (2, 3) |
 |---|---|---|
 | MP4 `sv3d`/`equi` bounds (22) | equirect span, horizontal and vertical | `AV_SPHERICAL_EQUIRECTANGULAR[_TILE]` + `bound_*` |
 | MP4 `sv3d`/`mshp` mesh (22, 23): Google VR180 cameras | the real lens shape per eye | **nothing** ("Unknown projection type") |
 | MP4 `st3d` | 0 mono, 1 TB, 2 SBS; 3 custom, 4 right-left | only 0, 1, 2; 3 and 4 are dropped |
-| `camm` track (23) | camera motion only, no projection | not relevant |
-| Apple `vexu`/`proj` | `rect`, `equi`, `hequ`, `fish`, `prim` (parametric) | the matching `AVSphericalProjection` value |
+| Apple `vexu` | `proj`: `rect`, `equi`, `hequ`, `fish`, `prim`; `eyes`; `pack` | projection value; layout and invert flag |
 | Apple `hfov` | horizontal field of view | `AVStereo3D.horizontal_field_of_view` (1/1000°) |
 | Matroska `Projection` (4) | rectangular, equirect + bounds, cubemap, mesh | equirect and cubemap; **mesh is dropped** |
 | Matroska `StereoMode` (4) | layout and eye order | `AVStereo3D.type` + `AV_STEREO3D_FLAG_INVERT` |
 | old V1 XML `uuid` box | equirect, stereo left-right / top-bottom | equirectangular |
 
-All [O]. `AVSphericalProjection` in 8.0: equirectangular, cubemap, tile, half equirectangular, rectilinear,
-fisheye, parametric immersive. The sandbox's 7.1 has the same list up to fisheye; 7.1 lacks parametric [O].
+All [O]. The player ships FFmpeg 8.0 with patches to the V4L2 decoders only, so the demuxers are stock.
 
-- **The angle comes from the file only** with equirect bounds, or Apple `fish` / `hequ` / `equi` plus `hfov`.
-  None of the lens names in section 3 has a metadata form [C].
-- Real files mostly carry nothing, and what they carry is often wrong: one survey found 180 SBS files
-  marked "equirectangular" without bounds (= 360), and one marked 2D [1] (16).
+- None of the names in section 3 has a metadata form. **Only equirect bounds matter for this feature** [C].
+- Real files mostly carry nothing, and what they carry is often wrong: one survey found every file with
+  spherical metadata saying "equirectangular" without bounds (= 360) while all were 180 side-by-side pairs,
+  and one pair marked 2D [1] (16).
 
-**Gaps in our code today** (`formatFromMetadata`, `stereo_detect.cpp`):
-1. Cropped equirect wider than about 216° counts as 360 (220°: cropped share 0.389, the limit is 0.4).
-2. `AV_SPHERICAL_HALF_EQUIRECTANGULAR` and `AV_SPHERICAL_FISHEYE` are ignored.
-3. The invert flag is ignored: a right-left Matroska file plays with swapped eyes.
-4. Not metadata, but related: the size guess runs **before** metadata, and `_3DV` (top-bottom) is read as
-   side by side because it contains `3d`.
+**Gaps in our code** (`formatFromMetadata`, `stereo_detect.cpp`) that this feature closes:
+1. Cropped equirect wider than 216° counts as 360 (220°: cropped share 0.389, the limit is 0.4).
+2. Every other cropped span is dropped: 144° or 200° is stretched to 180.
 
-## 6. Detecting fisheye from the picture (assessment only)
+## 6. Detecting fisheye from the picture
 
-Two round pictures with black corners are easy to see in a bright scene, but **not reliable enough to switch
-the format by itself** [C]:
-- 180 equirect files with a rounded or soft mask pass the same "disc" test. One project reports every such
-  disagreement it checked by eye was one of these [1] (16).
-- Dark scenes, fades and logos between the circles give false answers either way; passthrough masks fill the
-  corners; cropped circles are not discs.
-- The picture cannot tell 180 from 190 or 200. That project reads a burned-in watermark for it (16).
+Not done. Two discs with black corners are easy to see in a bright scene, but 180 equirect files with a
+rounded mask pass the same test [1] (16), dark scenes and passthrough masks confuse it, and it cannot tell
+180 from 200 [C].
 
-## 7. Passthrough with a mask in the corners (assessment only)
+## 7. Passthrough with a mask in the corners
 
-- Fisheye SBS, usually 190°, name often ends `_alpha`. The mask of each eye is **red** shapes in the corners
-  outside the circles, in several pieces [S] (9, 16, 17).
-- Geometry from one project [1] (17): the mask is the eye's picture at 40 %; the left eye's mask is centred on
-  the frame's top middle, the right eye's on its corner, wrapping round the edges.
-- Today such a file shows bent, with red blobs. With a fisheye mapping that draws only inside the circle and
-  never samples outside it, **it shows correctly, without passthrough**. That is all we need now [C].
+- Fisheye side by side; name often has `alpha`. Each eye's mask is **red** shapes in the corners outside the
+  circles [S] (16, 17). Geometry: the eye's picture at 40 %, the left eye's mask centred on the frame's top
+  middle, the right eye's on its corner, wrapping round the edges [1] (17).
+- Today such a file shows bent, with red blobs. A fisheye mapping that draws only inside the circle and never
+  samples outside it **shows it correctly, without passthrough**. That is all we do now [C].
 
 ---
 
@@ -142,164 +124,189 @@ the format by itself** [C]:
 
 ## 8. Model
 
-`ProjectionMode` and the numbers 0 flat, 1 = 360, 2 = 180 stay as they are. Three values are added next to
-them:
+`ProjectionMode` and the numbers 0 flat, 1 = 360, 2 = 180 stay. Beside them one small struct, meaningful
+only with projection 2:
 
-| Value | Meaning |
+| `LensShape` field | Meaning |
 |---|---|
-| `lens` | 0 equirect, 1 fisheye (only with projection 2) |
-| `hAngle` | degrees; 0 = the projection's own (360 or 180) |
+| `fisheye` | false = equirect |
+| `hAngle` | degrees; 0 = 180 |
 | `vAngle` | degrees, equirect only; 0 = 180 |
 
-So every `projection != 0` and `== 2` check keeps working. A 220° equirect is projection 2 with `hAngle` 220.
-Keep them in one small struct (say `LensShape`) with pure functions in a header, as `vr_names.hpp`.
+So every `projection != 0` and `== 2` check keeps working. Set it wherever the projection is set (including
+the resets to 0).
 
 | Where | Change |
 |---|---|
-| `util/vr_names.hpp` | `lensFromName()`: the table in section 3, matched on whole words (split at anything not a letter or digit). `is_vr180_text` also says yes for lens words, so `x_MKX200.mp4` no longer opens flat. `rf52`, `mkx200` alone imply SBS in `stereoFromName`; `3dv` means TB |
-| `media/stereo_detect.cpp` | `FormatHint` gets `lens`, `hAngle`, `vAngle`: bounds give the spans; `HALF_EQUIRECTANGULAR` = 180; `FISHEYE` = lens 1; `hfov` only with those two or equirect; invert flag = swap. `hfov` alone must not count as "mono" |
-| `app.cpp` detection | `detect_format`, `loadMedia`, `finishLoad`, `looksImmersive` carry the struct; `ScreenState` gets it; applied with `applyFormat` |
+| `util/vr_names.hpp` | `lensFromName(fileName)`: section 3, on **whole words** of the file name only (last path part, no query; split at anything not a letter or digit), so `defisheye` or `rf520` do not count. A lens found makes `is_vr180_text` true and `is_vr360_text` false. `stereoFromName` stays as it is |
+| `media/stereo_detect.cpp` | `FormatHint` gets `hAngle`, `vAngle`. Only when bounds are centred (left = right and top = bottom, within 1°) and the horizontal span is under 300°: projection 2, `hAngle = round(360 (1-l-r))`, `vAngle = round(180 (1-t-b))`. Otherwise exactly today's result |
+| `app.cpp` | `detect_format`, `loadMedia`, `finishLoadMedia` carry the struct; `ScreenState` keeps it; `applyFormat` and `chooseFormat` take it (the bench call passes the current one); the menu (`refreshFormatMenu`, `chooseFormatRow`) as in section 12 |
 | renderer | `setLensShape()` next to `setProjectionMode()`; `SpherePush` as in section 10 |
 | `playback_memory` | section 11 |
-| thumbnails | card / filmstrip crop for fisheye: width share `90 / hAngle`, height share `50.6 / hAngle` (the centre 90° x 50.6°). Wide equirect: divide by the real spans. No change to the cache file format; cards already cached keep the old crop |
-| badges, dock pill | `F190 3D`, `F200` ... for fisheye; `VR180` / `VR360` unchanged |
-| passthrough, look-around, zoom | no change (projection is still 2) |
+| `thumbnail_cache`, `vrThumbnailCrop` | centre 90° x 50.6°. Fisheye: `90 / angle` of the eye's width, `50.6 / angle` of the same width upwards. Wide equirect: `90 / hAngle`, `50.6 / vAngle`. A lens in the name wins over metadata here too. Cache format unchanged; old cards stay (filmstrip cards are the same cards) |
+| dock pill | `F190 3D` / `F190` for fisheye. Card badges stay `VR180 ...` |
 
-**Order of trust**, per value (a higher source that says nothing does not block a lower one):
+No change: passthrough, look-around, zoom, recenter, Focus, subtitles, scrub preview (shows the whole frame),
+glow (flat only), Play Folder (it uses `is_vr180_text`), plugins and the bench log (they keep saying `180`).
+A still picture named like this is only left out of 2D-to-3D, as any VR name.
+
+**Order of trust** (today's order, with the angle added):
 
 1. Chosen by hand and remembered.
-2. Name. A lens or fisheye tag beats `180`. **A plain `180` name stays VR180 equirect**, whatever metadata says.
-3. Metadata, only if it fits the frame: the eye left by the stereo split must have about the shape the claim
-   needs (a "360 mono" claim on a 2:1 frame of two square eyes is rejected). Metadata may fill in the angle of
-   a name that only says `fisheye`.
-4. Size guess: VR180 **equirect** only, never fisheye.
+2. Name. A lens word: fisheye with its angle. Else the 180 / 360 rules as today.
+3. Size guess: VR180 **equirect** only, never fisheye.
+4. Metadata, as today (only when the name states no layout).
+5. Equirect bounds set `hAngle` / `vAngle` of a file that 2 to 4 made immersive, if its name has no lens
+   word, `180` or `360`. A still-flat file with such bounds is immersive by step 4.
 
-Step 3 before 4 changes today's order, so it needs the fit rule and tests with wrongly tagged files.
+**Do not move metadata above the size guess.** A normal 5760x2880 VR180 file wrongly marked "360" (section 5)
+opens correctly today only because the guess comes first, and the frame shape cannot expose the lie: 2:1 is
+right for 360 mono too.
 
-## 9. What changes for users (behaviour)
+**Plex / Jellyfin** plays have no file name in their address, so no name tag works there today. The Fisheye row
+(section 12) does. Matching the server's file name is a later change, for all tags.
 
-- Names with `fisheye`, `F180` or a lens word now open as fisheye. Today `fisheye` opens as VR180 equirect.
-- A file whose format was once chosen by hand keeps that choice.
+## 9. What changes for users
+
+- Names with `fisheye`, `F180` or a lens word open as fisheye. Today `fisheye` and `F180` open as VR180
+  equirect, and `MKX200` or `RF52` alone usually open flat.
+- Equirect files with centred bounds other than 180 show at their real size.
+- A format once chosen by hand stays. Plain 180 / 360 names, size guesses, files without bounds and flat 3D
+  do not change.
 
 ## 10. Shaders (`video_sphere.frag` and `sphere.frag`, same maths)
 
-**Push constants** are 128 bytes, the size every Vulkan device must support, so do not grow them. Repack
-`mode`: `x` = 1 (360), 2 (equirect front), 3 (fisheye); `y` = stereo + 4 * swap + 8 * eye; `z`, `w` = the
-horizontal and vertical angle in radians.
+**Push constants** are 128 bytes, the size every Vulkan device must support; do not grow them. `mode.x` =
+1 (360), 2 (equirect front), 3 (fisheye); `mode.y` = `2 * stereo + sourceEye`; `mode.z`, `mode.w` = the
+horizontal and vertical angle in radians (fisheye: `z` only). The CPU applies swap (`sourceEye = view ^ swap`)
+and puts this view's signed half Focus shift in `range.w` (`+` left view, `-` right).
 
 ```
-d = normalize(vDir)                      // forward = -z, up = +y
-d = rotate d about y by +-shift/2        // Focus, by the displayed eye; same as today's lon += shift/2
-fisheye:  theta = atan(length(d.xy), -d.z)          // 0 .. pi, fine behind the viewer
-          dir   = d.xy / length(d.xy)               // (0,0) if the length is 0
-          q     = dir * theta / (angle / 2)         // |q| = 1 is the circle's edge
-          p     = (0.5 + q.x/2, 0.5 - q.y/2)        // square eye; else shrink along the longer side
-equirect: p = (lon / hAngle + 0.5, 0.5 - lat / vAngle); outside [0,1] = black; wrap u only for 360
-texture  = eyeOrigin + p * eyeSize                  // eye = source eye after swap
+d = normalize(vDir)                       // forward = -z, up = +y
+s = range.w                               // same as today's lon += s
+d = (d.x cos s - d.z sin s,  d.y,  d.x sin s + d.z cos s)
+
+fisheye:  len   = length(d.xy)
+          theta = atan(len, -d.z)         // 0 .. pi, fine behind the viewer
+          dir   = len > 0 ? d.xy / len : (0, 0)
+          p     = (0.5 + dir.x theta / angle,  0.5 - dir.y theta / angle * eyeW / eyeH)
+          black if theta > angle / 2, or p outside [0, 1]
+
+equirect: p = (lon / hAngle + 0.5,  0.5 - lat / vAngle);  black outside [0, 1];  wrap u only for 360
+
+texture = eyeOrigin + p * eyeSize         // eyeW, eyeH: this eye's size in texels
 ```
 
-- The circle is inscribed in the eye's shorter side, centred. For square eyes this is the whole eye [C].
-- A ray more than 90° off axis is still valid for `angle > 180`: no hemisphere test.
-- Outside the circle: black. Soft edge over the last 1° inside it, plus one screen pixel of anti-aliasing.
-- **Margins:** clamp every tap radially to `|q| <= 1 - m`, `m` = at least 2 luma texels (4:2:0 chroma), and
-  also inside the eye's rectangle by 1 texel. This keeps taps off the other eye and off the red masks.
-- **Supersampling:** take `dFdx(p)`, `dFdy(p)` before any early return. `p` is continuous everywhere that is
-  drawn, so no wrap fix is needed (unlike `lon`). Same 1 / 4 / 8 tap rule. With mips (CPU upload path),
-  widen the radial margin to half the footprint.
-- Equirect with `hAngle = vAngle = 180` or 360 must give the same pixels as today.
-- Room for later: a radius polynomial `q = g(theta)` for one lens, if a licensed or self-made calibration
-  appears.
+- Test `theta` for the outside, not the distance in `p`: straight behind, `dir` is 0 and `p` is the centre.
+- Rays more than 90° off axis are valid for `angle > 180`: no hemisphere test.
+- Soft edge over the last 1° inside the circle.
+- **Margins:** clamp every tap to a circle 2 luma texels inside the edge (4:2:0 chroma), and keep today's
+  1-texel clamp to the eye's rectangle. This keeps taps off the other eye and off the red masks.
+- **Supersampling:** take `dFdx(p)`, `dFdy(p)` before any early return. `p` is continuous wherever something
+  is drawn, so it needs no wrap fix. Same 1 / 4 / 8 tap rule. With mips (CPU upload path), widen the margin
+  to half the footprint.
+- Equirect 180 x 180 and 360 x 180 must give today's pixels (test within 1/255).
+
+Check values, `p.x` for a ray to the right (square eye; `p.y` for a ray up is `1 - p.x`):
+
+| Angle | 0° | 45° | 90° | 95° |
+|---|---|---|---|---|
+| 180 | 0.5 | 0.7500 | 1.0000 | outside |
+| 190 | 0.5 | 0.7368 | 0.9737 | 1.0000 |
+| 200 | 0.5 | 0.7250 | 0.9500 | 0.9750 |
+| 220 | 0.5 | 0.7045 | 0.9091 | 0.9318 |
+
+Equirect has the same `p.x` for the same horizontal span (at 0° latitude).
 
 ## 11. Playback memory
 
 The present reader drops a whole line with more than 8 fields (and its next save erases it), so **no new
-field**. Put the lens into the projection field:
+field**. The lens goes into the projection field: `2` (as now) or `2f190` (fisheye 190).
 
-`2` (as now), `2f190` (fisheye 190), `2e220x180` (equirect span, only if ever chosen by hand).
-
-The present version reads `2f190` as 2 (`stoi` stops at the letter; checked here with today's
-`playback_memory.cpp`), so it keeps position, layout, subtitle and swap. If it then saves, the lens is lost
-and nothing else. Old files load unchanged. Picking a `VR180` row stores `2`, which beats a fisheye name.
+The present version reads `2f190` as 2 (`std::stoi` stops at the letter), so it keeps position, layout,
+subtitle and swap. If it then saves, the lens is lost and nothing else. Old files load unchanged. A `VR180` row
+stores `2`, which beats a fisheye name. Wide equirect comes from metadata only and is not stored.
 
 ## 12. User interface
 
-One new row in **3D / VR Format**, shown where the VR rows are shown:
+One new row in **3D / VR Format**, after the VR rows (shown where they are) and before Swap:
 
 `Fisheye: Off` -> `180°` -> `190°` -> `200°` -> `220°` -> `Off`
 
-- It applies at once and the menu stays, like "Swap Left and Right Eye", so the result can be judged.
-- Turning it on from a flat format gives 180 with the layout guessed from the frame; from a VR format it keeps
-  the layout. Coming from a file with a known angle, the first press shows that angle.
-- Choosing any `VR180` / `VR360` row turns it off.
-- At most 12 rows (today 11). Row height does not depend on Text Size; 12 rows make a panel about 1.00 m high
-  inside the hub's 1.12 m [C, from `actionMenuHalfSize`]. Check the pictures at 90 and 140 %.
-- A separate `Angle` row (shown only for fisheye) is the alternative: fewer presses, but 13 rows and only
-  about 5 cm of room. Not recommended.
-- Pill: `F190 3D` / `F190`. No UI for wide equirect: it comes from metadata only.
+- It shows what the file plays as (not playing: what is remembered, else what its name says).
+- It applies at once and the menu stays, like Swap. Stored like Swap: never for vault files or a
+  Plex / Jellyfin play.
+- `Off` is VR180 equirect. Turning it on keeps the layout of a VR format or of 3D SBS / TB; from 2D the frame's
+  shape decides (not playing: the name's layout, else side by side).
+- Choosing any `VR180` / `VR360` row turns it off; a flat row too.
+- So a top-bottom fisheye is chosen as `3D TB`, then `Fisheye`.
+- At most 12 rows (today 11): a panel of about 1.00 m inside the hub's 1.12 m (`actionMenuHalfSize`, row pitch
+  6.8 cm, not scaled by Text Size). Check the rendered menu at Text Size 90 and 140 %.
 
 ## 13. Tests
 
 Pure functions (`tools/picture_test.cpp`, `music_test.cpp`):
-- Names: every row of section 3, in the middle and at the end; `..._180_FISHEYE`; plain `180` unchanged;
-  look-alikes (`1800`, `rf520`, `IMG_3600.jpg`); `3dh`, `3dv`.
+- Names: every row of section 3, in the middle and at the end; `..._180_180x180_3dh_LR` added to a lens name;
+  plain `180` unchanged; look-alikes (`1800`, `rf520`, `defisheye`, `IMG_3600.jpg`); a folder called `MKX200`.
 - Mapping there and back (the same formula in a header): direction -> `p` -> direction, angles 180 to 220,
-  including 100° off axis, the centre and the edge.
-- Metadata: bounds for 144, 180, 220, 360; half equirect; fisheye + `hfov`; `hfov` alone; invert flag; a
-  claim that does not fit the frame.
-- Order of trust: each pair of sources in conflict.
-- Memory: `2f190` round trip; old lines unchanged; a swap-only line; a broken suffix.
+  including 100° off axis, the centre, the edge and straight behind; the table above.
+- Metadata: centred bounds for 144, 180, 220; off-centre bounds and no bounds give today's result.
+- Order of trust: 5760x2880 marked "360" without bounds stays VR180; a lens name with bounds.
+- Memory: `2f190` round trip; old lines unchanged; a swap-only line.
 - Thumbnail crop shares.
 
 Rendered pictures (real renderer, software Vulkan, as `music_shimmer_test --swap`; test frames drawn by the
 test or made with FFmpeg):
 - A fisheye pair with coloured rings every 10° and spokes: check colours along known view directions, also at
   95° and 100° (yawed view), and black just past the edge.
+- The same pattern through FFmpeg `v360=output=fisheye` as an independent check of the mapping (it fills the
+  corners, so mask them).
 - Left eye red, right eye blue, corners green: no green and no other eye anywhere, also minified; swap.
 - Top-bottom and mono fisheye; Focus shift direction; 8x minified without sparkle.
-- 180 and 360 equirect before and after: identical pixels. Wide and narrow equirect spans.
+- 180 and 360 equirect before and after. Wide and narrow equirect spans.
 - Format menu at Text Size 90 and 140 %.
 
 ## 14. Left out
 
-Lens correction curves; Apple parametric and MV-HEVC second view; VR180 mesh (`mshp`) parsing; passthrough
-from the packed mask; guessing fisheye from the picture; cropped or off-centre circles and per-lens centre
-adjustment; EAC and cubemaps; photos.
+Lens correction curves; Apple projected media (`hequ`, `fish`, `prim`, `hfov`; MV-HEVC's second view is not
+decoded); VR180 mesh (`mshp`); passthrough from the packed mask; guessing fisheye from the picture; cropped
+circles with black sides or an off-centre circle; names that only say `190` / `200` / `220`; EAC and cubemaps;
+photos.
+
+Seen on the way, separate fixes, not part of this:
+- Right-left files (Matroska, `vexu`): the invert flag is ignored, so the eyes are swapped. A fix must not swap
+  again for people who already set Swap by hand.
+- `_3DV` (top-bottom) is read as side by side, because it contains `3d`.
 
 ## 15. Only real files in the headset can judge
 
 - Whether plain equidistant looks right for `MKX200`, `MKX220`, `VRCA220`, `RF52` (straight lines, depth
   near the edge).
-- Whether the circle really is inscribed, and whether any files people have are cropped.
-- The soft edge, and how the depth looks beyond 90° (two side by side lenses give almost none there).
+- Whether the circle really fills the eye's width, and whether people's files are cropped.
+- The soft edge, and how depth looks beyond 90° (two side by side lenses give almost none there).
 - Frame rate at 8K with the new shader on the device.
 
 ## Sources
 
-1. https://developer.apple.com/videos/play/wwdc2025/297/ (Apple projected media; search summary)
+1. https://developer.apple.com/videos/play/wwdc2025/297/ (search summary)
 2. https://github.com/FFmpeg/FFmpeg/blob/n8.0/libavutil/spherical.h and `stereo3d.h`
-3. https://github.com/FFmpeg/FFmpeg/blob/n8.0/libavformat/mov.c and `matroskadec.c`
+3. https://github.com/FFmpeg/FFmpeg/blob/n8.0/libavformat/mov.c , `matroskadec.c`, `matroska.h`
 4. https://github.com/ietf-wg-cellar/matroska-specification/blob/master/ebml_matroska.xml
-5. https://deovr.com/app/doc , copies https://old.deovr.com/app/doc and
-   https://note.com/deovr_japan/n/n656d19999f74 (search summaries)
-6. https://heresphere.itch.io/heresphere-vr-video-player-quest-2/devlog/397826/update-v07-released
-   (search summary)
+5. https://deovr.com/app/doc (search summary)
 7. https://heresphere.com/faq/ (search summary)
 8. https://github.com/fetzu/iina-plugin-vr2d (MIT)
 9. https://github.com/zerochocobo/Thru3D-Media-Server (licence unclear; notes and names only)
 10. https://github.com/silverqsy/VR180-Silver-Bullet (MIT), https://github.com/TheWiseWolfHolo/viewarc-ios (MIT)
-11. https://github.com/xbapps/xbvr (no licence file detected; names only)
-12. https://www.usa.canon.com/support/p/rf5-2mm-f2-8-l-dual-fisheye ,
-    https://www.usa.canon.com/cameras/eos-vr-system/eos-vr-system-info (search summaries)
-13. https://deovr.com/blog/12-workshop-zcam-k2-pro-camera-6k-200-fov-fish-eye-stitching-in-mistika-boutique
+11. https://github.com/xbapps/xbvr (no licence file detected; names and behaviour only; issue 1660)
+12. https://asia.canon/en/consumer/rf5-2mm-f-2-8l-dual-fisheye/specification (search summary)
+14. https://photorumors.com/2017/09/23/new-izugar-3-25mm-220-degree-fisheye-lens-for-mft-systems/amp/
     (search summary)
-14. https://www.thefisheyelist.com/lens/izugar-3-8mm-f2-8-mkx200-fisheye-lens/ ,
-    https://www.thefisheyelist.com/lens/izugar-3-25mm-mkx22-fisheye-mft/ (search summaries)
-15. https://www.canon-europe.com/lenses/rf-s-3-9mm-f3-5-stm-dual-fisheye-lens/specifications/ (search summary)
+15. https://www.usa.canon.com/newsroom/2024/20240610-vr-lens (search summary)
 16. https://github.com/skeel-x/vrQualityTags (AGPL-3.0; read its README only)
 17. https://github.com/remotesojourner/frameplayerx (Apache-2.0)
-18. https://deovr.com/blog/260- (search summary)
-19. https://skybox.xyz/support/How-to-Adjust-2D&3D&VR-Video-Formats (search summary)
-20. https://paulbourke.net/stereoscopy/canondualfisheye/ (search summary)
 21. https://github.com/gyroflow/lens_profiles (CC0-1.0)
 22. https://github.com/google/spatial-media/blob/master/docs/spherical-video-v2-rfc.md
 23. https://github.com/google/spatial-media/blob/master/docs/vr180.md
+24. https://github.com/FFmpeg/FFmpeg/blob/n8.0/libavfilter/vf_v360.c
+
+(Numbers 6, 13 and 18 to 20 of the first version are no longer used.)
