@@ -410,6 +410,9 @@ class SimPlayer:
         self.screens = {}           # screen -> dict(state)
         self.ticking = True
         self.worn = True
+        # The player's saved text settings; the real host answers every
+        # settings.set with ALL of them (plugin_host.cpp sendSettings).
+        self.settings = {"room": room, "name": name, "server": server, "password": password}
         self.stop_flag = threading.Event()
         self.alive = True
         self._reader = threading.Thread(target=self._read_stdout, daemon=True)
@@ -454,6 +457,7 @@ class SimPlayer:
             if b == b"\n":
                 line = buf[:-1]
                 buf = b""
+                settings_set = None
                 with self.lock:
                     self.raw += line + b"\n"
                     try:
@@ -463,8 +467,29 @@ class SimPlayer:
                     self.lines.append(m)
                     if isinstance(m, dict) and m.get("type") == "control":
                         self.control_q.append(m)
+                    if isinstance(m, dict) and m.get("type") == "settings.set":
+                        settings_set = m
+                if settings_set is not None:
+                    self._apply_settings_set(settings_set)
         with self.lock:
             self.alive = False
+
+    def _apply_settings_set(self, m):
+        """The real host saves the value and answers with ALL text settings
+        (plugin_host.cpp: settings.set -> saveConfig() + sendSettings())."""
+        key = m.get("key")
+        with self.lock:
+            if key in self.settings:
+                self.settings[key] = m.get("value", "")
+            snapshot = dict(self.settings)
+        self.send({"type": "settings", "settings": snapshot})
+
+    def edit_setting(self, key, value):
+        """The user typed a new value in the player's keyboard (setTextSetting)."""
+        with self.lock:
+            self.settings[key] = value
+            snapshot = dict(self.settings)
+        self.send({"type": "settings", "settings": snapshot})
 
     def _read_stderr(self):
         while True:
@@ -547,7 +572,11 @@ class SimPlayer:
         st["seeking"] = loading
         st["buffering"] = stalled
         msg = {"type": "media.state", "screen": screen, "media": st["media"],
-               "playing": st["playing"], "buffering": stalled, "scrubbing": st["scrubbing"],
+               "playing": st["playing"],
+               # v1.30.0 (apiMinor 0) cannot say it stalls: the real host never
+               # sends buffering:true there (app.cpp leaves it false).
+               "buffering": stalled if self.api_minor >= 1 else False,
+               "scrubbing": st["scrubbing"],
                "position": round(self._pos_now(st, now), 3), "rate": 1, "clock": now, "reason": reason}
         if self.api_minor >= 1:
             msg["seeking"] = loading
@@ -579,7 +608,10 @@ class SimPlayer:
                         st["pos_at"] = now_ms
             if ticking:
                 for screen, st in screens:
-                    if st["open"]:
+                    # The real host ticks only while playing (plugin_host.cpp
+                    # update(): "else if (s.playing && now >= t.nextTick)"); a
+                    # paused or ended screen gets states only on change.
+                    if st["open"] and st["playing"] and not st["scrubbing"]:
                         self.state(reason="tick", screen=screen)
             self.apply_controls()
             last_ms = now_ms
@@ -595,28 +627,44 @@ class SimPlayer:
                 st = self.screens.get(screen)
                 do = m.get("do")
                 ok = True
+                changed = False
                 matched = bool(st and st["open"] and st["media"] == m.get("media"))
                 if matched:
                     if do == "play":
-                        st["playing"] = True
-                        st["ended"] = False
+                        # The real player ignores play at its end: setPaused(false)
+                        # is a no-op there (app.cpp: playing = !paused && !eof), so
+                        # nothing moves until a seek.
+                        if not st["ended"] and not st["playing"]:
+                            st["playing"] = True
+                            changed = True
                     elif do == "pause":
-                        st["playing"] = False
+                        if st["playing"]:
+                            st["playing"] = False
+                            changed = True
                     elif do == "seek":
                         target = float(m.get("position", 0) or 0)
                         if target != target or target < 0 or target > 1e6:  # NaN/inf/huge: ignore
                             ok = False
                         else:
+                            was_ended = st["ended"]
                             st["pos"] = target
                             st["pos_at"] = mono_ms()
                             st["seek_target"] = target
                             st["loading_from"] = mono_ms()
                             st["loading_until"] = mono_ms() + int(self.seek_time * 1000)
                             st["ended"] = False
-            # answer and report the new state at once, like the real player
+                            # A seek from the end starts the player again: the real
+                            # engine clears eof, and paused was false there.
+                            if was_ended:
+                                st["playing"] = True
+                            changed = True
+            # Answer at once, like the real player; a media.state only when the
+            # snapshot changed (plugin_host.cpp update() sends on change or tick,
+            # not after every command).
             if matched:
                 self.send({"type": "result", "id": m.get("id"), "ok": ok, "data": {}})
-                self.state(reason=do or "tick", screen=screen)
+                if changed:
+                    self.state(reason=do or "tick", screen=screen)
             else:
                 self.send({"type": "result", "id": m.get("id"), "ok": False, "data": {}})
 
@@ -627,8 +675,9 @@ class SimPlayer:
     def user_play(self, screen=0):
         with self.lock:
             st = self.screens[screen]
+            if st["ended"]:
+                return  # the real player ignores play at its end (see apply_controls)
             st["playing"] = True
-            st["ended"] = False
             st["pos_at"] = mono_ms()
         self.state(reason="play", screen=screen)
 
@@ -642,12 +691,17 @@ class SimPlayer:
     def user_seek(self, pos, screen=0):
         with self.lock:
             st = self.screens[screen]
+            was_ended = st["ended"]
             st["pos"] = pos
             st["pos_at"] = mono_ms()
             st["loading_from"] = mono_ms()
             st["loading_until"] = mono_ms() + int(self.seek_time * 1000)
             st["seek_target"] = pos
             st["ended"] = False
+            if was_ended:
+                # a seek from the end starts the player again (the real engine
+                # clears eof; paused was false there)
+                st["playing"] = True
         self.state(reason="seek", screen=screen)
 
     def user_scrub(self, path, screen=0, step=0.25):
@@ -690,6 +744,15 @@ class SimPlayer:
                         self.screens[screen]["pos_at"] = mono_ms()
                 self.state(reason="pause", screen=screen)
             threading.Thread(target=later, daemon=True).start()
+
+    def frame_loop_stop(self):
+        """The frame loop stops without any app.state: no worn:false, no ticks.
+        (Whether the real Frame sends worn:false first needs the headset; the
+        plugin must behave correctly either way.)"""
+        self.ticking = False
+        with self.lock:
+            for st in self.screens.values():
+                st["pos_at"] = mono_ms()  # the position freezes here
 
     def headset_on(self, screen=0):
         self.worn = True
@@ -2218,6 +2281,325 @@ def measure_drift_peer(a, peer, seconds, step=0.25):
     return max(diffs), sum(diffs) / len(diffs), len(diffs)
 
 
+# --------------------------------------------------------------------------- findings
+
+def _mkplayer(ctx, name, room, addr, api_minor=1, seek_time=0.2):
+    p = SimPlayer(ctx.binary, name, room, addr, api_minor=api_minor, seek_time=seek_time)
+    ctx.cleanup(lambda: p.close())
+    threading.Thread(target=p.tick_loop, daemon=True).start()
+    return p
+
+
+def _join(p, timeout=15.0):
+    p.send({"type": "action", "action": "join"})
+    return wait_for(lambda: has_log(p, "hello done"), timeout)
+
+
+def _seeks_since(p, t, lo=None, hi=None):
+    out = []
+    for ts, m in p.controls:
+        if ts < t or m.get("do") != "seek":
+            continue
+        pos = m.get("position", 0)
+        if lo is not None and pos < lo:
+            continue
+        if hi is not None and pos > hi:
+            continue
+        out.append(pos)
+    return out
+
+
+def part_findings(ctx):
+    """End-to-end scenarios for the review findings: joining a paused room,
+    closing a buffering video, skipping back from the end, auto-advance, away
+    by silence, hold return, first join, newroom, UTF-8 names, a second screen,
+    a lost connection. Each runs against the official local server."""
+    notes = []
+    ok = True
+    server = ctx.start_server()
+    proxy = Proxy(ctx.port(), server.port)
+    ctx.cleanup(proxy.close)
+    addr = "127.0.0.1:%d" % proxy.local_port
+
+    def scenario(name, fn):
+        nonlocal ok
+        try:
+            sok, sn = fn()
+        except Exception:
+            sok, sn = False, ["exception:\n" + traceback.format_exc()[-1200:]]
+        log("  findings/%s: %s" % (name, "PASS" if sok else "FAIL"))
+        for n in sn:
+            notes.append("%s: %s" % (name, n))
+        if not sok:
+            ok = False
+
+    def sc_joinpaused(api):
+        """Finding 1: joining a paused room must not yank the leader back."""
+        room = "f-jp%d-%d" % (api, server.port)
+        a = _mkplayer(ctx, "Alice", room, addr, api_minor=api)
+        a.open_video(pos=304.0, playing=False, duration=600.0)
+        time.sleep(0.3)
+        if not _join(a):
+            return False, ["A did not join"]
+        time.sleep(4)  # A leads alone, paused at 304
+        b = _mkplayer(ctx, "Bob", room, addr, api_minor=api)
+        b.open_video(pos=0.0, playing=True, duration=600.0)
+        time.sleep(0.3)
+        t = MONO()
+        if not _join(b):
+            return False, ["B did not join"]
+        got = wait_for(lambda: b.control_count(t, "seek") > 0, 15)
+        time.sleep(6)
+        aseeks = _seeks_since(a, t)
+        apos, bpos = a.pos(), b.pos()
+        sn = ["api%d: B seek=%s targets=%s; A seeks=%s A pos=%.1f B pos=%.1f"
+              % (api, bool(got), [round(x, 1) for x in _seeks_since(b, t)][-2:],
+                 [round(x, 1) for x in aseeks], apos, bpos)]
+        sok = bool(got) and not aseeks and apos > 290 and bpos > 290
+        if not got:
+            sn.append("FAIL: B did not seek to the paused room")
+        if aseeks:
+            sn.append("FAIL: the leader was yanked back (seeks %s)" % [round(x, 1) for x in aseeks])
+        if apos <= 290:
+            sn.append("FAIL: A moved from 304 to %.1f" % apos)
+        if bpos <= 290:
+            sn.append("FAIL: B did not arrive (%.1f)" % bpos)
+        return sok, sn
+
+    def sc_stallclose(api):
+        """Finding 2: closing a buffering video must not send position 0."""
+        room = "f-sc%d-%d" % (api, server.port)
+        a = _mkplayer(ctx, "Alice", room, addr, api_minor=api)
+        b = _mkplayer(ctx, "Bob", room, addr, api_minor=api)
+        for p in (a, b):
+            p.open_video(pos=300.0, playing=True, duration=600.0)
+        time.sleep(0.3)
+        _join(a)
+        _join(b)
+        time.sleep(6)
+        t = MONO()
+        b.stall(30)
+        time.sleep(3)
+        b.close_video()
+        time.sleep(14)
+        bad = _seeks_since(a, t, hi=200)
+        apos = a.pos()
+        sn = ["api%d: A seeks below 200: %s; A pos=%.1f" % (api, [round(x, 1) for x in bad], apos)]
+        sok = not bad and apos > 250
+        if bad:
+            sn.append("FAIL: A was yanked towards 0 (seeks %s)" % [round(x, 1) for x in bad])
+        if apos <= 250:
+            sn.append("FAIL: A went back to %.1f" % apos)
+        return sok, sn
+
+    def sc_skipfromend(api):
+        """Finding 5: skipping back from the end brings the others."""
+        room = "f-se%d-%d" % (api, server.port)
+        a = _mkplayer(ctx, "Alice", room, addr, api_minor=api)
+        b = _mkplayer(ctx, "Bob", room, addr, api_minor=api)
+        for p in (a, b):
+            p.open_video(pos=36.0, playing=True, duration=40.0)
+        time.sleep(0.3)
+        _join(a)
+        _join(b)
+        if not wait_for(lambda: not a.playing() and not b.playing(), 12):
+            return False, ["api%d: both did not reach the end" % api]
+        time.sleep(2)
+        t = MONO()
+        a.user_seek(10.0)  # skip back from the end; the player plays again
+        got = wait_for(lambda: b.control_count(t, "seek") > 0, 10)
+        time.sleep(4)
+        bpos = b.pos()
+        sn = ["api%d: B seek=%s targets=%s B pos=%.1f"
+              % (api, bool(got), [round(x, 1) for x in _seeks_since(b, t)], bpos)]
+        sok = bool(got) and bpos < 25
+        if not got:
+            sn.append("FAIL: B was not brought back (no seek)")
+        if bpos >= 25:
+            sn.append("FAIL: B stayed at the end (%.1f)" % bpos)
+        return sok, sn
+
+    def sc_autoadvance():
+        """Finding 4: both auto-advance together: exactly one leads."""
+        room = "f-aa-%d" % server.port
+        a = _mkplayer(ctx, "Alice", room, addr, api_minor=1)
+        b = _mkplayer(ctx, "Bob", room, addr, api_minor=1)
+        for p in (a, b):
+            p.open_video(pos=96.0, playing=True, duration=100.0, fileName="ep1.mp4")
+        time.sleep(0.3)
+        _join(a)
+        _join(b)
+        if not wait_for(lambda: not a.playing() and not b.playing(), 12):
+            return False, ["both did not reach the end of ep1"]
+        time.sleep(1)
+        t = MONO()
+        a.open_video(pos=0.0, playing=True, duration=120.0, fileName="ep2.mp4", media="ep2a")
+        time.sleep(0.3)
+        b.open_video(pos=0.0, playing=True, duration=120.0, fileName="ep2.mp4", media="ep2b")
+        time.sleep(9)
+        la, lb = has_log(a, "lead"), has_log(b, "lead")
+        big = _seeks_since(a, t, lo=50) + _seeks_since(b, t, lo=50)
+        sn = ["A lead=%s follow=%s; B lead=%s follow=%s; seeks>50: %s"
+              % (la, has_log(a, "follow"), lb, has_log(b, "follow"), [round(x, 1) for x in big])]
+        sok = (la != lb) and not big
+        if la == lb:
+            sn.append("FAIL: both lead or both follow (nobody leads)")
+        if big:
+            sn.append("FAIL: somebody was sent to the old episode's end (%s)" % [round(x, 1) for x in big])
+        return sok, sn
+
+    def sc_awaysilent():
+        """Finding 6: the frame loop stops with no worn:false: one Away, room paused."""
+        room = "f-aw-%d" % server.port
+        a = _mkplayer(ctx, "Alice", room, addr, api_minor=1)
+        b = _mkplayer(ctx, "Bob", room, addr, api_minor=1)
+        for p in (a, b):
+            p.open_video(pos=100.0, playing=True, duration=600.0)
+        time.sleep(0.3)
+        _join(a)
+        _join(b)
+        time.sleep(6)
+        t = MONO()
+        b.frame_loop_stop()
+        got = wait_for(lambda: a.control_count(t, "pause") > 0, 12)
+        time.sleep(2)
+        aways = sum(1 for m in b.log_lines() if m.get("text") == "away")
+        ends = sum(1 for m in b.log_lines() if m.get("text") == "away end")
+        sn = ["A pause=%s; B away logs=%d away-end logs=%d" % (bool(got), aways, ends)]
+        sok = bool(got) and aways == 1 and ends == 0
+        if not got:
+            sn.append("FAIL: the room was never paused")
+        if aways != 1 or ends != 0:
+            sn.append("FAIL: Away flapped (%d away, %d away end)" % (aways, ends))
+        return sok, sn
+
+    def sc_holdreturn():
+        """Finding 8: Hold ends when the other returns to our video."""
+        room = "f-hr-%d" % server.port
+        a = _mkplayer(ctx, "Alice", room, addr, api_minor=1)
+        b = _mkplayer(ctx, "Bob", room, addr, api_minor=1)
+        for p in (a, b):
+            p.open_video(pos=100.0, playing=True, duration=600.0, fileName="film.mp4")
+        time.sleep(0.3)
+        _join(a)
+        _join(b)
+        time.sleep(6)
+        b.open_video(pos=0.0, playing=True, duration=300.0, fileName="other.mp4", media="wrong1")
+        got_hold = wait_for(lambda: has_log(a, "hold: other video"), 6)
+        time.sleep(1)
+        b.open_video(pos=50.0, playing=True, duration=600.0, fileName="film.mp4", media="right2")
+        got_end = wait_for(lambda: has_log(a, "hold end"), 6)
+        sn = ["hold=%s hold-end=%s" % (bool(got_hold), bool(got_end))]
+        sok = bool(got_hold) and bool(got_end)
+        if not got_hold:
+            sn.append("FAIL: the hold did not start")
+        if not got_end:
+            sn.append("FAIL: the hold never ended when B returned to our video")
+        return sok, sn
+
+    def sc_firstjoin():
+        """Safety 1: a first Join with empty room and name stays joined."""
+        a = SimPlayer(ctx.binary, "", "", addr, api_minor=1)
+        ctx.cleanup(lambda: a.close())
+        threading.Thread(target=a.tick_loop, daemon=True).start()
+        a.open_video(pos=10.0, playing=True, duration=600.0)
+        time.sleep(0.3)
+        if not _join(a):
+            return False, ["did not reach Hello; status %r" % a.last_status()]
+        time.sleep(3)
+        left = has_log(a, "settings changed while joined")
+        st = a.last_status()
+        sn = ["left=%s status=%r" % (left, st)]
+        sok = not left and "Not connected" not in st
+        if left:
+            sn.append("FAIL: the first Join left by itself (settings echo read as a change)")
+        return sok, sn
+
+    def sc_newroomleave():
+        """Findings 12/4: 'Make a new room name' while joined leaves."""
+        room = "f-nr-%d" % server.port
+        a = _mkplayer(ctx, "Alice", room, addr, api_minor=1)
+        a.open_video(pos=10.0, playing=True, duration=600.0)
+        time.sleep(0.3)
+        if not _join(a):
+            return False, ["did not join"]
+        time.sleep(4)
+        a.send({"type": "action", "action": "newroom"})
+        got = wait_for(lambda: has_log(a, "leave"), 5)
+        st = a.last_status()
+        sn = ["leave=%s status=%r" % (bool(got), st)]
+        sok = bool(got) and "Not connected" in st
+        if not sok:
+            sn.append("FAIL: stayed in the old room after 'Make a new room name'")
+        return sok, sn
+
+    def sc_utf8name():
+        """Safety 5: names and rooms with é survive the length cut."""
+        name = "a" * 15 + "é"       # 16 characters, 17 bytes
+        room = "é" * 20             # 20 characters, 40 bytes
+        a = SimPlayer(ctx.binary, name, room, addr, api_minor=1)
+        ctx.cleanup(lambda: a.close())
+        threading.Thread(target=a.tick_loop, daemon=True).start()
+        a.open_video(pos=10.0, playing=True, duration=600.0)
+        time.sleep(0.3)
+        got = _join(a)
+        time.sleep(1)
+        st = a.last_status()
+        sn = ["hello=%s status=%r" % (bool(got), st)]
+        sok = bool(got) and "Not connected" not in st
+        if not sok:
+            sn.append("FAIL: the UTF-8 name/room was cut mid-character and refused")
+        return sok, sn
+
+    def sc_secondscreen():
+        """Findings 15/7: a video on a not-yet-selected screen is followed."""
+        room = "f-2s-%d" % server.port
+        a = _mkplayer(ctx, "Alice", room, addr, api_minor=1)
+        time.sleep(0.3)
+        if not _join(a):
+            return False, ["did not join"]
+        time.sleep(4)  # joined with nothing open
+        a.open_video(screen=1, pos=0.0, playing=True, duration=600.0)  # screen 0 stays selected
+        got = wait_for(lambda: ("Watching together" in a.last_status()
+                                or "Getting your video" in a.last_status()), 8)
+        sn = ["followed=%s status=%r" % (bool(got), a.last_status())]
+        if not got:
+            sn.append("FAIL: the video on screen 1 was never followed")
+        return bool(got), sn
+
+    def sc_connlost():
+        """Safety 3: a lost connection is noticed at once, not after 12 s."""
+        server2 = ctx.start_server()
+        room = "f-cl-%d" % server2.port
+        addr2 = "127.0.0.1:%d" % server2.port  # direct: the close propagates
+        a = _mkplayer(ctx, "Alice", room, addr2, api_minor=1)
+        a.open_video(pos=10.0, playing=True, duration=600.0)
+        time.sleep(0.3)
+        if not _join(a):
+            return False, ["did not join"]
+        time.sleep(4)
+        server2.stop()
+        got = wait_for(lambda: has_log(a, "connection lost"), 5)
+        sn = ["noticed within 5 s: %s" % bool(got)]
+        if not got:
+            sn.append("FAIL: the lost connection was noticed only at the 12.5 s timeout")
+        return bool(got), sn
+
+    for api in (0, 1):
+        scenario("joinpaused-api%d" % api, lambda api=api: sc_joinpaused(api))
+        scenario("stallclose-api%d" % api, lambda api=api: sc_stallclose(api))
+        scenario("skipfromend-api%d" % api, lambda api=api: sc_skipfromend(api))
+    scenario("autoadvance", sc_autoadvance)
+    scenario("awaysilent", sc_awaysilent)
+    scenario("holdreturn", sc_holdreturn)
+    scenario("firstjoin", sc_firstjoin)
+    scenario("newroomleave", sc_newroomleave)
+    scenario("utf8name", sc_utf8name)
+    scenario("secondscreen", sc_secondscreen)
+    scenario("connlost", sc_connlost)
+    return ok, notes
+
+
 # --------------------------------------------------------------------------- main
 
 PARTS = {
@@ -2227,6 +2609,7 @@ PARTS = {
     "network": part_network,
     "joinmid": part_joinmid,
     "restart": part_restart,
+    "findings": part_findings,
     "auth": part_auth,
     "fake": part_fake,
     "privacy": part_privacy,
