@@ -346,10 +346,10 @@ them.
 - Switch off / on / brightness: verified on the next presented frame (section 6); a held paused picture keeps its old
   conversion until then.
 - **SDR unchanged:** existing `.spv` files byte-identical (checked after every step); an SDR frame reads back the same
-  with the switch on and off, on both paths; an SDR thumbnail is byte-identical (`picture_test`).
-  `music_shimmer_test --golden` before / after: not run for this change.
-- Settings rows are found by the laser at every Text Size (`music_shimmer_test --settings`): not run for this change;
-  `ui_color_test` covers the new rows' labels and config keys.
+  with the switch on and off, on both paths; an SDR thumbnail is byte-identical (`picture_test`). All `music_shimmer_test`
+  modes pass in the full suite (they render SDR pictures; there is no HDR-specific golden mode).
+- Settings rows are found by the laser at every Text Size: `music_shimmer_test --settings` passes in the full suite
+  (48 checks); `ui_color_test` covers the new rows' labels and config keys.
 
 Build order: 1) `hdr_tone` + tags + their tests; 2) resolve and software pass; 3) direct sphere; 4) small pictures,
 settings, Dolby Vision message.
