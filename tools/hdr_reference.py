@@ -8,6 +8,7 @@ compare the two. Standard library only.
     tools/hdr_reference.py --curves   error of the design's 1D curve tables against the formulas
     tools/hdr_reference.py --lut      error of 3D tables (rejected, for the record)
     tools/hdr_reference.py --steps    output steps per input code (banding)
+    tools/hdr_reference.py --taps     averaging before the conversion (half-size resolve, 180 / 360)
 """
 import math
 import random
@@ -215,6 +216,22 @@ def steps():
             print(f"{bits:6} PQ at {nits:4} cd/m2: one input code = {d * 255:.2f} output codes")
 
 
+def taps():
+    """Sections 3 and 4: what averaging before the conversion does, black against a grey of `white` cd/m2."""
+    def code(e):
+        return round(convert([e] * 3)[0] * 255)
+
+    for white in (203, 1000):
+        for lit, n in ((1, 2), (1, 4)):
+            v = [pq_inv(white)] * lit + [0.0] * (n - lit)
+            exact = sum(srgb(convert([e] * 3)[0]) for e in v) / n
+            limited = [min(e, pq_inv(400)) for e in v]
+            print(f"{lit} of {n} at {white:4}: exact {round(srgb_inv(exact) * 255):3}  signal {code(sum(v) / n):3}  "
+                  f"4th power {code((sum(e**4 for e in v) / n) ** 0.25):3}  "
+                  f"limited to 400: {code((sum(e**4 for e in limited) / n) ** 0.25):3}  "
+                  f"SDR code average {round(sum(convert([e] * 3)[0] for e in v) / n * 255):3}")
+
+
 def worked():
     def row(name, rgb, transfer="pq", **kw):
         out = convert(rgb, transfer, **kw)
@@ -246,6 +263,8 @@ if __name__ == "__main__":
         curve_error()
     elif "--lut" in sys.argv:
         lut_error()
+    elif "--taps" in sys.argv:
+        taps()
     elif "--steps" in sys.argv:
         steps()
     else:

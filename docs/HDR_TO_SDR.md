@@ -9,7 +9,7 @@ HDR10 (PQ) and HLG films look pale and flat because their signal is shown as if 
 - BT.2390 curve on the **largest channel**; 203 cd/m² (HDR reference white) becomes code 229, peaks reach 255.
 - 180 / 360 direct path: average the taps, then convert once per eye pixel. Software path: keep the 8-bit upload, add a resolve pass.
 - SDR uses the same shaders (same SPIR-V) and pipelines as today. A file without a PQ or HLG tag is never converted.
-- Settings: "HDR Videos" (on) and "HDR Brightness" (Darker / Normal / Brighter).
+- Settings: "Fix HDR Colors" (on) and "HDR Brightness" (Darker / Normal / Brighter).
 
 **Sources.** `www.itu.int` was blocked while this was written, so **no ITU PDF was opened**. Constants and formulas are
 from BT.2100-3 (02/2025, table 4 = SMPTE ST 2084, table 5 = HLG), BT.2408 (203 cd/m²; latest seen in a web search:
@@ -17,7 +17,10 @@ from BT.2100-3 (02/2025, table 4 = SMPTE ST 2084, table 5 = HLG), BT.2408 (203 c
 BT.2407-0 (matrices). The PQ and HLG curves and the matrix agree exactly with the BSD library `colour-science` 0.4.7.
 The EETF is written from memory (search results confirm only the knee start): **check it against the PDF**.
 
-`tools/hdr_reference.py` (standard library only) computes every number in this document.
+A second script, written separately from the constants of the standards (the matrix derived from the primaries), gave
+the same matrix and worked numbers. It shares the EETF from memory, so it says nothing about that.
+
+`tools/hdr_reference.py` (standard library only) computes the worked, table-error, banding and averaging numbers.
 
 ## 1. Every path from video pixels to a picture
 
@@ -26,7 +29,7 @@ The EETF is written from memory (search results confirm only the knee start): **
 | Hardware, full-size resolve | `updateVideoDmabuf` -> `resolveFrame`, `resolve.frag` | **here** |
 | Hardware, half-size resolve, and "held frame back to full size" | same; `renderLayersAfter` | **here** (same pipeline) |
 | Flat screen, screen layer copy | `recordView`, `recordScreenCopy`, `video_quad.frag` | none: reads the resolve |
-| Screen picker live preview, maximized music player's background | `recordView`, `video_quad.frag` | none: reads the resolve |
+| Screen picker and music tile live preview, maximized music player's background | `recordView`, `video_quad.frag` | none: reads the resolve |
 | Frosted glass, screen glow | `glass_rgba.frag`, `ambilight.frag` | none: read the resolve's mips |
 | 180 / 360 direct from the decoder | `sphereVideoPath`, `video_sphere.frag` | **in the shader** (section 4) |
 | Direct clip while seeking | `releaseVideoFrame(keepPicture)` | **here** (it runs the resolve) |
@@ -34,14 +37,14 @@ The EETF is written from memory (search results confirm only the knee start): **
 | Frame stepping and live scrubbing | `frame_step.cpp`, `serveHwStep`, `DmabufCopier` | none of their own: frames go through the paths above. They must carry the tags |
 | Slideshow video clips | `app_picture.cpp`, same two upload calls | as above |
 | 2D to 3D input, hardware | depth grab in `resolveFrame` | none: copied from the converted resolve |
-| 2D to 3D input, software | `App::depth3dNextInput` -> `nv12ToModelInput` | **CPU**, per model pixel (512x288) |
+| 2D to 3D input, software | `App::depth3dNextInput` -> `nv12ToModelInput` | **CPU**, per model pixel (512x288). `Nv12Frame` (`depth3d.hpp`) is a third frame struct that must carry the tags |
 | Video thumbnails (also network, vault; folder mosaics are made from them) | `ThumbnailCache::extractThumbnailAndMeta` | **CPU**, on the small picture |
 | Timeline hover preview | `ScrubPreview`, `Decoder::decodeAt` | **CPU**, on the small picture |
 | Music cards, cover art, pictures, web pages | `composeCardFrame`, `cover_art.cpp`, `picture_decoder.cpp`, `updateWebFrame` | none: SDR. HDR still pictures are out of scope |
 | Black-bar and stereo detection | `letterbox.cpp`, `stereo_detect.cpp` | none: analysis only |
 
-The CPU pictures use `sws_scale` to **RGB48** (matrix set to BT.2020 by `sws_setColorspaceDetails`, HDR only), then the
-curves. SDR frames take today's `sws_scale` call, unchanged.
+The CPU pictures use `sws_scale` to **RGB48** (HDR only: matrix BT.2020 **and the frame's range**, both set by
+`sws_setColorspaceDetails`), then the curves. SDR frames take today's `sws_scale` call, unchanged.
 
 ## 2. The conversion
 
@@ -91,7 +94,9 @@ the same in both eyes and never moves. Black and white stay exact. The direct pa
 pixels would differ between the eyes.
 
 **What "normal film brightness" becomes:** 26 cd/m² (an 18 % grey card) -> code 100, as in an SDR film; 100 -> 186;
-203 (white paper) -> 229; 1000 -> 255. Below about 88 cd/m² the conversion is exactly linear.
+203 (white paper) -> 229; 1000 -> 255. The tone curve leaves light unchanged up to a knee that depends on the peak
+(input light, Normal): 143 cd/m² for P = 400, 88 for P = 1000, 40 for P = 4000. So films with a high peak are
+compressed from much darker levels on (row 15). "Brighter" moves the knee down too (47 cd/m² at P = 1000).
 
 ### Worked numbers (PQ signal unless said; BT.2020; P = 1000; Normal; before dithering)
 
@@ -153,13 +158,26 @@ in the signal the table is indexed by.
 
 Because `g` is inside the curves, the shader needs only two flags (HLG, BT.2020). The code lives in
 `shaders/tone_map.glsl` (include it; add it to the `DEPENDS` in `CompileShaders.cmake`) and, line for line, in
-`src/media/hdr_tone.{hpp,cpp}`, which also builds the curves and has the exact formulas for tests. Building is about
-3000 values: done on the render thread when a screen's tags or the brightness change.
+`src/media/hdr_tone.{hpp,cpp}`, which also builds the curves and has the exact formulas for tests. Building is 3000 to
+4000 values: done on the render thread when a screen's tags or the brightness change.
 
-**Pipelines** (built when the first HDR frame needs them): `resolve.frag` with `-DHDR` (set 1 = curves; flags as a
-push constant); the same with `-DHDR -DNV12`; `video_sphere.frag` with `-DHDR` (flags in the unused `conversion.z`; it
-needs a single-sample twin in `createYcbcrSingleSample` and `eyePipeline`). `destroyYcbcr` frees them with the rest.
-Use `VARIANTS`, as for `picture_quad`, so the SDR SPIR-V does not change.
+**Pipelines** (built when the first HDR frame needs them): `resolve.frag` with `HDR` (set 1 = curves; flags as a
+push constant); the same with `HDR_NV12`; `video_sphere.frag` with `HDR`. Each needs its **own pipeline layout** (the
+extra set), and the direct draw must bind set 1. The direct flags go in `conversion.z`, which must be **written on every
+such draw**: `fillCommon` copies `v.conversion`, which can still hold a YCbCr coefficient from a software frame. The
+direct pipeline also needs a single-sample twin (`createYcbcrSingleSample`, `wantSingleSampleEye`, `eyePipeline`), and
+`sphereVideoPath` picks SDR or HDR.
+
+Build them with `VARIANTS`, as for `picture_quad`, so the SDR SPIR-V does not change. `CompileShaders.cmake` takes
+**one macro per variant**, hence `HDR_NV12` (it implies `HDR`), not two macros. Put the include and its `#extension`
+line inside `#ifdef HDR`.
+
+**Lifetime:** `destroyYcbcr` frees the hardware pipelines. It also runs when a slot goes from software to hardware
+frames, so it must not leave the software path with freed curves, resolve image or pipelines. The curve texture lives
+in `VideoSlot`.
+
+**Per converted pixel:** 7 curve fetches (HLG 8), the decoder fetch as today, no `pow` / `exp` / `log`; 8 `sqrt` on
+scalars (HLG 10) for `x4`, a few divisions in the soft limit.
 
 **Cost per second** (curve fetches; the decoder fetch stays as it is):
 
@@ -169,25 +187,46 @@ Use `VARIANTS`, as for `picture_quad`, so the SDR SPIR-V does not change.
 | 4K60 flat, half size (small screen) | 124 M | 0.9 G |
 | 8K30 flat, full size (7680x4320) | 995 M | 7.0 G |
 | 180 / 360 direct (2 x 2160² eye pixels at 72 Hz) | 670 M | 4.7 G |
+| the same at 144 Hz | 1.34 G | 9.4 G |
+| software resolve, 4K30 (plus luma and chroma fetch) | 249 M | 1.7 G |
 
 The curves fit in the texture cache, but **nothing here is measured on an Adreno**. If the headset misses frames, the
 fallback is a 65³ table (1 fetch) for the direct path only, accepting its error.
 
-**Mips:** only level 0 is converted; the chain is blitted from SDR pixels as today. The half-size resolve averages
-2x2 PQ values before converting, which dims detail of one or two pixels a little; accepted.
+**Mips:** only level 0 is converted; the chain is blitted from SDR pixels as today.
+
+**Half-size resolve** (the usual case for a 4K film on a normal screen): its one bilinear fetch averages 2x2 PQ values
+before converting. Mid-contrast texture hardly changes, but sharp high-contrast edges and dots get darker than in an SDR
+film: a pixel half black, half white paper (203) comes out as 59 (an SDR film today: 114); half black, half 1000 cd/m²
+as 98 (SDR: 127). One dot in four: 14 and 25. Accepted to keep the saving; look for thin or dim stars, text and sparks
+on the headset. If it shows, turn the half size off for HDR (4x the pixels, 3.5 instead of 0.9 G fetches/s at 4K60).
 
 ## 4. 180 / 360 (direct path)
 
 | Choice | Extra per eye pixel | Picture |
 |---|---|---|
 | convert every tap (up to 8) | 7 fetches **per tap**, up to 56 | exact |
-| average the signal, then convert | 7 fetches | fine bright detail goes dim (black/white edge: 59 instead of 168) |
-| **average the 4th power of the signal, then convert** | 7 fetches + 2 multiplies per tap | close (170); a 1-pixel light in 4 comes out brighter (203, not 138) |
-| resolve the whole frame instead | 33 M pixels + 134 MB written per 8K frame | exact, throws away what the direct path saves |
+| average the signal, then convert | 7 fetches | fine bright detail goes dim |
+| **average the 4th power of the signal, then convert** | 7 fetches + 2 multiplies per tap | close up to 203; brighter bright detail comes out too bright |
+| resolve the whole frame instead | 33 M pixels + 133 MB written per 8K frame | exact, throws away what the direct path saves |
 
-Chosen: the third. The 4th power of a PQ signal is roughly proportional to light. Per tap: `q = s*s; sum += q*q`
-(no `soften`, no `toLinear`, so HDR saves 3 `pow` per tap). Then `s = sqrt(sqrt(sum/n))`, `toneMap(s)`, `soften`, and
-`toLinear` if the flag says so. With one tap this equals converting the tap. SDR runs today's shader.
+Results (P = 1000, 8-bit code; "exact" = convert each tap, then average the light):
+
+| Taps | exact | signal average | 4th power |
+|---|---|---|---|
+| half black, half 203 | 168 | 59 | 170 |
+| one 203 in four | 122 | 14 | 117 |
+| half black, half 1000 | 188 | 98 | 246 |
+| one 1000 in four | 137 | 25 | 202 |
+
+Chosen: the third. Above 203 it behaves like filtering the light first and converting afterwards, so small bright
+lights look bolder than on the flat screen path, and they visibly dim when a seek switches to the resolved picture.
+If the owner dislikes that: before squaring, limit each tap to the signal that converts to grey code 250 (about 400
+cd/m² at P = 1000; computed on the CPU, one `min` per tap). Then the last two rows give 213 and 150.
+
+Per tap: `q = s*s; sum += q*q` (no `soften`, no `toLinear`, so HDR saves 3 `pow` per tap). Then
+`s = sqrt(sqrt(sum/n))`, `toneMap(s)`, `soften`, and `toLinear` if the flag says so (3 `pow` per eye pixel, as SDR with
+one tap today). With one tap this equals converting the tap. SDR runs today's shader.
 
 ## 5. Software path
 
@@ -198,33 +237,48 @@ up to 3.4 output codes around 100 cd/m² (10-bit: under 1), so the dither shows 
 shows a problem.
 
 **Add a resolve pass** for HDR software frames rather than converting in four shaders: run it at the end of
-`updateVideoTexture` (luma + chroma -> `resolveImage`, mips for flat screens, full size). The RGBA reader pipelines
-must then exist without a dma-buf: split their creation out of `createYcbcrPipeline`. Replace every inline
-`usingDmabuf && resolveImage != VK_NULL_HANDLE` test with `videoResolved(v)`, meaning "the resolve image holds the
-current picture"; `drmUvScale` is 1 here.
+`updateVideoTexture` (luma + chroma, level 0 -> `resolveImage`, mips for flat screens, full size). `resolveFrame` is
+written for an imported image, so this is its own small recording (the upload command buffer will do).
+
+- The RGBA reader pipelines and `resolveSet` (with its depth bindings, `writeDepthDescriptors`) must then exist without a
+  dma-buf: split their creation out of `createYcbcrPipeline`.
+- Replace every inline `usingDmabuf && resolveImage != VK_NULL_HANDLE` test with `videoResolved(v)`, meaning "the resolve
+  image holds the current picture" (today: screen layers, the live previews, glass, and the `vkDeviceWaitIdle` in
+  `createDepthResources`; `sphereVideoPath` tests `usingDmabuf` too). An SDR software frame must make it false again.
+- Set `drmUvScaleX/Y` to 1 here: readers of a resolved picture get them as the crop in `conversion.xy`.
 
 ## 6. Tags and changes
 
 `VideoFrame` and `DrmVideoFrame` get `HdrInfo { transfer (none / PQ / HLG); bool bt2020; int peak }`, default none.
-One function fills it, used by `process_video` and `FrameStep`'s `Decoder::convert`.
+One function fills it (and picks the matrix), used by `process_video` and `FrameStep`'s `Decoder::convert`.
+`Nv12Frame` gets it too. `DmabufCopier` copies the whole struct, so stepping copies keep it.
 
 - **Transfer and primaries.** PQ = `smpte2084`, HLG = `arib-std-b67`; anything else is SDR. Software decoder: the
   frame's tag, else the stream's. Hardware decoder: **the stream's first**, else the frame's (the V4L2 wrapper copies
   the driver's values, and V4L2 has no HLG value at all).
+- **SEI 147 wins over the header.** An HLG file may say "BT.2020 10-bit" in the header and "really HLG" in SEI 147
+  (alternative transfer). Checked with FFmpeg 7.1 and an x265 clip: the stream says `bt2020-10`, software frames say
+  `arib-std-b67`. So on hardware the stream tag alone would leave it pale.
 - Primaries untagged with PQ / HLG: BT.2020. PQ tagged BT.709: skip step 3. Other tags: treat as BT.709.
 - Matrix untagged with PQ / HLG: BT.2020, whatever the size (today's guess needs 10-bit UHD).
 - **Peak**, first found: stream side data (`MASTERING_DISPLAY_METADATA`, `CONTENT_LIGHT_LEVEL`: MKV / MP4 boxes);
   the first frame's side data (software decoders only); for HEVC on hardware, SEI 137 / 144 in the first packets
-  (extend the `fpsei` scan; its payload 147 also reveals HLG marked "BT.2020 10-bit" in the header). Else 1000.
+  (extend the `fpsei` scan, which today reads only payload 45, only at 40 fps and more; also read 147). Else 1000.
+  Scan only seekable HEVC whose header says PQ, HLG, BT.2020 10 / 12-bit or nothing on a 10-bit stream, in the same
+  pass as the 3D scan: SDR files tagged BT.709 open as fast as today.
   An x265 clip made here has the values **only** in frame side data, so the scan is worth having. AV1 on hardware
   without container values: 1000.
-- **Mid-file:** a change of transfer or primaries in the frames rebuilds the curves and switches pipeline. The peak is
-  fixed at open (no pumping).
+- **Mid-file:** a change of transfer or primaries in the frames rebuilds the curves and switches pipeline (on
+  hardware the stream's tag stays, where it has one). The peak is fixed at
+  open (no pumping).
 - **Playlists, gapless:** every frame carries its own tags and the default is none, so SDR files and cards after an
   HDR film are untouched. **Three screens:** each has its own tags and curve texture.
 - **Switch or brightness changed** (also while paused): wait idle, rebuild curves, then for every HDR screen run the
-  resolve again from what it holds (`drmImage`, as the "held frame back" code does; or the NV12 textures), and
-  `++frameSerial_`. Off = today's pipelines. The direct path picks it up on the next draw.
+  resolve again from what it holds (`drmImage` at the same size, as the "held frame back" code does; or the NV12
+  textures), and `++frameSerial_`. Off = today's pipelines. A direct screen (`directMode`) has nothing to resolve: it
+  picks it up on the next draw. A screen with neither (`releaseVideoFrame` gave the frame back: a seek in progress, a
+  closed clip's last picture) keeps its picture until the next frame. The switch must also remake the 2D-to-3D input
+  and the hover preview the next time they are asked for.
 - **BT.2020 without a PQ / HLG tag** is SDR: today its wide colours are shown as BT.709 (a bit less colourful). Leave it.
 - Chroma position stays "midpoint" as today (HDR10 is usually top-left: half a pixel of colour; not this change).
 - Log one line without names: transfer, primaries, peak, and where the peak came from.
@@ -232,17 +286,21 @@ One function fills it, used by `process_video` and `FrameStep`'s `Decoder::conve
 ## 7. Dolby Vision without a base layer
 
 Recognise: stream side data `AV_PKT_DATA_DOVI_CONF` with `dv_bl_signal_compatibility_id == 0` and `dv_profile` 5 or 10.
-Do not convert. Other profiles play through their base layer by its tags (7 and 8.1: PQ; 8.4: HLG; 8.2: SDR).
+Do not convert, whatever the other tags say (check this first). Other profiles play through their base layer by its
+tags (7 and 8.1: PQ; 8.4: HLG; 8.2: SDR).
 Today such a file is decoded as ordinary YCbCr, so the colours are expected to be badly wrong (often green and
-purple; no sample was available). It is cheap to say so, once, in the screen's title pill (`setScreenTitle`):
+purple; no sample was available). It is cheap to say so, once, in the screen's title pill (`setScreenTitle`,
+after the open has cleared its "Loading" text):
 **"This Dolby Vision video can't be shown with the right colors."**
 
 ## 8. Settings (Screens page, group "Picture")
 
 | Row | Values | Line below |
 |---|---|---|
-| **HDR Videos** | On (default) / Off | Shows HDR films with natural colors and brightness. |
-| **HDR Brightness** (greyed when off) | Darker / **Normal** / Brighter | How bright HDR films look. |
+| **Fix HDR Colors** | On (default) / Off | Stops HDR films from looking pale and flat. |
+| **HDR Brightness** (greyed when off: "Turn on Fix HDR Colors") | Darker / **Normal** / Brighter | How bright HDR films look. |
+
+Not "HDR Videos: Off": that reads as if HDR videos would not play.
 
 Keys `hdr_videos`, `hdr_brightness` (-1, 0, 1). A brightness row is worth it: films differ a lot in how dark they are
 graded, and only the headset shows whether 203 is right. It is cheap (it only rebuilds the curves).
@@ -251,9 +309,10 @@ graded, and only the headset shows whether 203 is right. It is cheap (it only re
 highlights are eased twice (white paper 229 -> 222, peak 255 -> 234); that is what the user asked for.
 
 **Small pictures:** thumbnails are always converted, at Normal (they are cached). The hover preview follows both
-settings. Thumbnails cached before this change stay pale: add an `hdr` mark to `MediaMeta` (bit 8 of the stored
-stereo hint, masked off on reading), and when an HDR file is opened whose cached entry lacks it, call
-`ThumbnailCache::invalidate` once.
+settings. Thumbnails cached before this change stay pale: add an `hdr` mark to the `.meta` file as a new field **after**
+the two hints (older versions ignore extra bytes; a bit inside the stereo hint would confuse them), and when an HDR file
+is opened whose cached entry lacks it, call `ThumbnailCache::invalidate` once. Folder mosaics follow when they are next
+made.
 
 ## 9. Tests (`tools/hdr_test.cpp`, added to `tools/pool/test.sh`)
 
@@ -266,9 +325,10 @@ stereo hint, masked off on reading), and when an HDR file is opened whose cached
   master-display / max-cll (checks the SEI scan), and an SDR BT.2020 clip that must stay "none". Dolby Vision: the
   detection function with made-up records (no clip can be made).
 - Rendering in lavapipe, pixels within 2 codes of the value computed from the **quantised** input:
-  software path (flat, 180, glass, glow) is fully drawable. Lavapipe has no DRM modifiers, so for the hardware paths
-  split `updateVideoDmabuf` into "import" and "present an image", and let a test hand in an uploaded P010 image
-  (lavapipe samples it with YCbCr conversion): full and half resolve, direct sphere with 1, 4 and 8 taps.
+  software path (flat, 180, glass, glow) should be fully drawable. Lavapipe has no DRM modifiers, so for the
+  hardware paths split `updateVideoDmabuf` into "import" and "present an image", and let a test hand in an uploaded P010 image
+  (lavapipe should sample it with YCbCr
+  conversion; not tried): full and half resolve, direct sphere with 1, 4 and 8 taps.
 - Switch off / on / brightness while paused changes the picture and changes it back.
 - **SDR unchanged:** existing `.spv` files byte-identical; `music_shimmer_test --golden` equal before and after; an SDR
   frame reads back the same with the switch on and off; an SDR thumbnail is byte-identical.
@@ -283,7 +343,8 @@ settings, Dolby Vision message.
 2. Bright lights, fire, neon: natural colour, or too strong / too flat?
 3. Smooth skies and dark gradients: any stripes or grain? Also in a VP9 HDR file (software).
 4. 4K60 HDR, 8K HDR and 8K HDR 180 / 360: still smooth? Check the GPU time in the performance overlay.
-5. 180 / 360 HDR: tiny lights steady when you move your head? Does the picture change visibly on a seek?
+5. 180 / 360 HDR: tiny lights steady when you move your head, and not too bold? Does the picture change visibly on a
+   seek? Flat 4K: are thin bright details (stars, sparks, text) still there?
 6. A Dolby Vision profile 5 file, if you have one: does the message appear?
 
 Left out: HDR10+ and Dolby Vision dynamic data, profile 5 conversion, scene-by-scene peak detection, HDR still
