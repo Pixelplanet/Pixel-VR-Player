@@ -219,7 +219,7 @@ before it goes out.
 | not joined | Not connected. Press Join room. Nothing is sent before that. |
 | connecting / retrying | Connecting... / Connection lost. Trying again in 8 s. |
 | no video / alone | In the room. Open a video. {with} / Waiting for friends. Room: mint-frog-lamp-road-sun |
-| not shareable | Not shared: music, pictures, web pages, private items. Open a video. |
+| not shareable | Not shared: music, pictures and web pages. Open a video. |
 | loading / catching up / waiting | Getting your video ready... / Catching up... / Waiting for the others... |
 | playing / paused | Watching together. {with} / Paused for everyone. {with} |
 | other video | Anna opened another video. Open the same one, or leave and join again. |

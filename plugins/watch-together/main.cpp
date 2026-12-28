@@ -1697,7 +1697,7 @@ private:
                                     screens_[followScreen_].open && screens_[followScreen_].media == followMedia_;
             const bool videoOpen = followShareable_ && screenOpen;
             if (screenOpen && !followShareable_) {
-                text = "Not shared: music, pictures, web pages, private items. Open a video.";
+                text = "Not shared: music, pictures and web pages. Open a video.";
             } else if (!videoOpen) {
                 text = noOtherWithFile() ? "Waiting for friends. Room: " + ourRoom_
                                          : "In the room. Open a video. " + with;
