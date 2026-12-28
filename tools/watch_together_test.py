@@ -4,8 +4,10 @@
 Usage: python3 tools/watch_together_test.py <plugin folder> [options]
 
 Options:
-  --syncplay PATH     Syncplay checkout (default ~/syncplay); the server is started
-                      from there on 127.0.0.1. Without it, server checks are SKIPPED.
+  --syncplay PATH     Syncplay checkout or syncplayServer.py (default ~/syncplay);
+                      the server is started from there on 127.0.0.1. An explicit
+                      path is authoritative. Without a server, the server parts are
+                      reported SKIPPED and the exit code is 2 (1 = a check failed).
   --binary PATH       Use this plugin binary instead of building one from the folder.
   --sanitize          Build with -fsanitize=address,undefined.
   --only a,b,c        Run only these parts.
@@ -125,11 +127,10 @@ class Server:
 
 
 def find_syncplay(arg):
-    """Return (python, server script) or None."""
-    cands = []
-    if arg:
-        cands.append(arg)
-    cands.append(os.path.expanduser("~/syncplay"))
+    """Return (python, server script) or None. An explicit argument is
+    authoritative: a wrong one gives None (the parts then report SKIPPED)
+    instead of silently falling back to ~/syncplay."""
+    cands = [arg] if arg else [os.path.expanduser("~/syncplay")]
     for c in cands:
         if os.path.isfile(c) and c.endswith(".py"):
             d = os.path.dirname(os.path.abspath(c))
@@ -2221,7 +2222,12 @@ def main():
             elif status == "SKIP":
                 nskip += 1
         log("total: %d parts, %d failed, %d skipped" % (len(names), nfail, nskip))
-        return 1 if nfail else 0
+        if nskip:
+            log("SKIPPED: %d part(s) did not run (no local Syncplay server; pass --syncplay PATH)." % nskip)
+            log("A skipped check is not a passed check.")
+        if nfail:
+            return 1
+        return 2 if nskip else 0
     finally:
         if args.keep:
             log("kept %s" % tmp)
