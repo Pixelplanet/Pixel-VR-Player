@@ -44,7 +44,9 @@ the same matrix and worked numbers. It shares the EETF from memory, so it says n
 | Black-bar and stereo detection | `letterbox.cpp`, `stereo_detect.cpp` | none: analysis only |
 
 The CPU pictures use `sws_scale` to **RGB48** (HDR only: matrix BT.2020 **and the frame's range**, both set by
-`sws_setColorspaceDetails`), then the curves. SDR frames take today's `sws_scale` call, unchanged.
+`sws_setColorspaceDetails`), then the curves. SDR frames take today's `sws_scale` call, unchanged. (FFmpeg 8.0 here: its
+10-bit limited-range expansion has a ~0.37 % slope quirk — Y=940 maps to 65283, not 65535 — worth up to ~1.3 output
+codes; accepted.)
 
 ## 2. The conversion
 
@@ -163,8 +165,9 @@ Because `g` is inside the curves, the shader needs only two flags (HLG, BT.2020)
 
 **Pipelines** (built when the first HDR frame needs them): `resolve.frag` with `HDR` (set 1 = curves; flags as a
 push constant); the same with `HDR_NV12`; `video_sphere.frag` with `HDR`. Each needs its **own pipeline layout** (the
-extra set), and the direct draw must bind set 1. The direct flags go in `conversion.z`, which must be **written on every
-such draw**: `fillCommon` copies `v.conversion`, which can still hold a YCbCr coefficient from a software frame. The
+extra set), and the direct draw must bind set 1. The direct flags go in `conversion.zw` (z = HLG, w = BT.2020), which
+must be **written on every such draw**: `fillCommon` copies `v.conversion`, which can still hold a YCbCr coefficient
+from a software frame. The
 direct pipeline also needs a single-sample twin (`createYcbcrSingleSample`, `wantSingleSampleEye`, `eyePipeline`), and
 `sphereVideoPath` picks SDR or HDR.
 
@@ -273,12 +276,14 @@ One function fills it (and picks the matrix), used by `process_video` and `Frame
   open (no pumping).
 - **Playlists, gapless:** every frame carries its own tags and the default is none, so SDR files and cards after an
   HDR film are untouched. **Three screens:** each has its own tags and curve texture.
-- **Switch or brightness changed** (also while paused): wait idle, rebuild curves, then for every HDR screen run the
-  resolve again from what it holds (`drmImage` at the same size, as the "held frame back" code does; or the NV12
-  textures), and `++frameSerial_`. Off = today's pipelines. A direct screen (`directMode`) has nothing to resolve: it
-  picks it up on the next draw. A screen with neither (`releaseVideoFrame` gave the frame back: a seek in progress, a
-  closed clip's last picture) keeps its picture until the next frame. The switch must also remake the 2D-to-3D input
-  and the hover preview the next time they are asked for.
+- **Switch or brightness changed**: `setHdrConversion` marks every slot's curves dirty and bumps `frameSerial_`; the
+  curves are rebuilt and the resolve re-run **on the next frame that screen is given** (a playing film: its next frame;
+  a paused one: when it is next presented, e.g. unpaused or after a seek). A held picture keeps its old conversion until
+  then — re-resolving held frames inside the setting call would mean recording the upload command buffer outside the
+  frame loop, which the code does not do (the design asked for an instant re-resolve while paused; this is the one
+  place the build chose not to). Off = today's pipelines on that next frame. A direct screen (`directMode`) has nothing
+  to resolve: it picks the change up on its next draw. The 2D-to-3D input and the hover preview read both settings the
+  next time they are asked for, so they follow at once.
 - **BT.2020 without a PQ / HLG tag** is SDR: today its wide colours are shown as BT.709 (a bit less colourful). Leave it.
 - Chroma position stays "midpoint" as today (HDR10 is usually top-left: half a pixel of colour; not this change).
 - Log one line without names: transfer, primaries, peak, and where the peak came from.
@@ -309,12 +314,16 @@ graded, and only the headset shows whether 203 is right. It is cheap (it only re
 highlights are eased twice (white paper 229 -> 222, peak 255 -> 234); that is what the user asked for.
 
 **Small pictures:** thumbnails are always converted, at Normal (they are cached). The hover preview follows both
-settings. Thumbnails cached before this change stay pale: add an `hdr` mark to the `.meta` file as a new field **after**
-the two hints (older versions ignore extra bytes; a bit inside the stereo hint would confuse them), and when an HDR file
-is opened whose cached entry lacks it, call `ThumbnailCache::invalidate` once. Folder mosaics follow when they are next
-made.
+settings. Thumbnails cached before this change stay pale, so a made thumbnail carries an `hdr` mark. It is **not** extra
+bytes after the hints as first planned: the path is stored as trailing bytes, and an old reader would read the mark as
+part of the path. Instead the `.meta` magic becomes `PVR3` (was `PVR2`) with the mark in the header; a reader that does
+not know `PVR3` refuses the file and the thumbnail is made again, which is safe. The mark is written for every newly
+made video thumbnail (not only HDR-sourced ones), so a re-made entry is never invalidated in a loop. When an HDR file is
+opened whose cached entry lacks the mark, `noteHdrVideoOpened` invalidates it once; folder mosaics follow when they are
+next made. Remote and share listings key their thumbnails by the listing, not the path, so that note does not cover
+them.
 
-## 9. Tests (`tools/hdr_test.cpp`, added to `tools/pool/test.sh`)
+## 9. Tests (`tools/hdr_test.cpp` and `tools/hdr_render_test.cpp`, added to `tools/pool/test.sh`)
 
 - Exact C++ function against the worked table (0.0002). Curves against the exact function (0.5 code), PQ and HLG, P =
   400 / 1000 / 4000, all brightness steps.
@@ -324,15 +333,23 @@ made.
 - Tags from generated clips: HDR10 and HLG in MKV / MP4 (`setparams=...` then libx265), with and without
   master-display / max-cll (checks the SEI scan), and an SDR BT.2020 clip that must stay "none". Dolby Vision: the
   detection function with made-up records (no clip can be made).
-- Rendering in lavapipe, pixels within 2 codes of the value computed from the **quantised** input:
-  software path (flat, 180, glass, glow) should be fully drawable. Lavapipe has no DRM modifiers, so for the
-  hardware paths split `updateVideoDmabuf` into "import" and "present an image", and let a test hand in an uploaded P010 image
-  (lavapipe should sample it with YCbCr
-  conversion; not tried): full and half resolve, direct sphere with 1, 4 and 8 taps.
-- Switch off / on / brightness while paused changes the picture and changes it back.
-- **SDR unchanged:** existing `.spv` files byte-identical; `music_shimmer_test --golden` equal before and after; an SDR
-  frame reads back the same with the switch on and off; an SDR thumbnail is byte-identical.
-- Settings rows are found by the laser at every Text Size (`music_shimmer_test --settings`).
+- Rendering, as built in `tools/hdr_render_test.cpp` (runs on any Vulkan device): the real renderer, every picture the
+  compositor would get read back and compared with the CPU conversion. Covered: the software path (PQ grey, HLG grey,
+  colour bars, the three brightness steps, the setting off, an SDR frame bit for bit identical with the setting on and
+  off); the hardware path through the P010 hook below (PQ grey, colour bars, the setting off, a tag-less P010 frame bit
+  for bit identical); the direct 360 sphere (PQ grey, the setting off). Lavapipe has no DRM modifiers, so
+  `updateVideoDmabuf` is split into "import" and `presentVideoImage`, and the test hands in an uploaded P010 image
+  through `updateVideoP010Test` (`PIXELVR_P010_TEST=1` enables the YCbCr conversion without the dma-buf extensions) —
+  lavapipe samples it fine. Not covered: the half-size resolve, the 1 / 4 / 8-tap footprints as such, glass / glow /
+  180 software drawables. Note: lavapipe's sampler conversion sits about 2 codes below the ideal decode, so the
+  hardware-path tolerances allow that (a missing conversion is ~80 codes off).
+- Switch off / on / brightness: verified on the next presented frame (section 6); a held paused picture keeps its old
+  conversion until then.
+- **SDR unchanged:** existing `.spv` files byte-identical (checked after every step); an SDR frame reads back the same
+  with the switch on and off, on both paths; an SDR thumbnail is byte-identical (`picture_test`).
+  `music_shimmer_test --golden` before / after: not run for this change.
+- Settings rows are found by the laser at every Text Size (`music_shimmer_test --settings`): not run for this change;
+  `ui_color_test` covers the new rows' labels and config keys.
 
 Build order: 1) `hdr_tone` + tags + their tests; 2) resolve and software pass; 3) direct sphere; 4) small pictures,
 settings, Dolby Vision message.
