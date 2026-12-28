@@ -288,6 +288,7 @@ private:
 
     static bool shareable(const ScreenState& s, int apiMinor) {
         if (s.isPrivate || s.vault) return false;
+        if (s.source == "http") return false;  // a web page, not a video file (design 3)
         if (apiMinor >= 1 && !s.content.empty()) return s.content == "video";
         if (extensionIsAudioOrPicture(s.fileName)) return false;
         return s.duration >= 30.0;
@@ -621,7 +622,7 @@ private:
         }
         joined_ = true;
         sessionEstablished_ = false;
-        home_ = net::hostLooksHome(host);
+        home_ = net::hostLooksHome(host) && !strict_;  // the test hook only tightens
         homePlain_ = homeUnverified_ = false;
         users_.clear();
         ourName_.clear();
@@ -1114,6 +1115,7 @@ private:
         if (proto_ == Proto::None && conn_.state() == net::Conn::State::Idle) return;
         const bool wasReady = proto_ == Proto::Ready;
         proto_ = Proto::None;
+        const std::string connErr = conn_.error();  // close() clears it; keep it for the text
         conn_.close();
         if (!joined_) {
             updateStatus(now);
@@ -1141,13 +1143,13 @@ private:
             updateReady(now);
         } else {
             // The join attempt itself failed: show it and leave, no retry.
-            failJoinNow(now);
+            failJoinNow(now, connErr);
         }
     }
 
     // Maps a transport failure to the user text (design 3) and leaves.
-    void failJoinNow(long long now) {
-        const std::string err = conn_.error();
+    void failJoinNow(long long now, const std::string& connErr = "") {
+        const std::string err = connErr.empty() ? conn_.error() : connErr;
         std::string text;
         if (err == "dns") text = "Server not found. Check the address.";
         else if (err == "tls" && !home_) text = "Cannot check that the server is real (certificate). Not connected.";
@@ -1211,7 +1213,7 @@ private:
             std::string host, port;
             if (net::splitHostPort(setServer_, host, port)) {
                 proto_ = Proto::Connecting;
-                home_ = net::hostLooksHome(host);
+                home_ = net::hostLooksHome(host) && !strict_;
                 homePlain_ = homeUnverified_ = false;
                 conn_.start(host, port, home_, strict_, now);
                 out_.log("reconnecting");

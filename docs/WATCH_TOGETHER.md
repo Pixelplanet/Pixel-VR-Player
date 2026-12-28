@@ -230,8 +230,9 @@ errors or "another video"). No notice for our own actions.
 
 ## 4. Which video
 
-- **A video:** `media.open` with `private:false`, and on `apiMinor` 1 `content:"video"` and not `vault`. On `apiMinor` 0: the
-  `fileName` extension is not audio or picture, and the duration is 30 s or more.
+- **A video:** `media.open` with `private:false`, `source` not `http` (a web page is never shared), and on `apiMinor` 1
+  `content:"video"` and not `vault`. On `apiMinor` 0: the `fileName` extension is not audio or picture, and the duration is
+  30 s or more. (`source` is `local`, `smb`, `sftp`, `webdav`, `plex`, `jellyfin` or `http`; only `http` is excluded.)
 - On Join: the **selected** screen's video. Otherwise the next video opened (selected screen first). It stays followed until it
   closes, whatever gets selected.
 - Music, picture, slideshow, web page, private or vault item where a video was expected: one notice; nothing about it is sent.
