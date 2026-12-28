@@ -1097,6 +1097,260 @@ int main(int argc, char** argv) {
         r.setProjectionMode(VulkanRenderer::ProjectionMode::Flat);
     }
 
+    // --- Reading helpers for the held-picture cases below ----------------------------------------
+    // The red channel at the centre of the screen's layer image (the last one released), or -1.
+    const auto layerCenterRed = [&]() -> int {
+        for (const CompositionLayer& cl : rig.layers) {
+            if (cl.screenSlot != kSlot) continue;
+            const Chain* c = chainOf(cl.swapchain);
+            if (!c || c->shown < 0) continue;
+            const Pixels img = readImage(*c, c->shown);
+            const int cx = cl.imageRect.offset.x + cl.imageRect.extent.width / 2;
+            const int cy = cl.imageRect.offset.y + cl.imageRect.extent.height / 2;
+            return img.px[(static_cast<std::size_t>(cy) * img.w + cx) * 4];
+        }
+        return -1;
+    };
+    // The red channel at the centre of the left eye's image, or -1.
+    const auto eyeCenterRed = [&]() -> int {
+        const Chain* c = chainOf(rig.eyes[0].handle);
+        if (!c) return -1;
+        const Pixels img = readImage(*c, 0);
+        return img.px[(static_cast<std::size_t>(320) * img.w + 320) * 4];
+    };
+    const auto renderQuiet = [&]() {
+        for (int i = 0; i < 3; ++i) rig.frame();
+        r.waitIdle();
+    };
+
+    // --- A held hardware frame takes a setting change with no new frame (flat) --------------------
+    // (setHdrConversion re-resolves the held frame in the call itself; without that the paused
+    // picture kept the old conversion until its next frame, which may never come. Every case
+    // below renders without handing in a new frame.)
+    {
+        constexpr int W = 320, H = 180;
+        std::vector<uint16_t> y16(static_cast<std::size_t>(W) * H, p010(573));
+        std::vector<uint16_t> uv16(static_cast<std::size_t>(W) * (H / 2), p010(512));
+        const HdrInfo hdr{HdrInfo::Transfer::Pq, true, 1000};
+        r.setProjectionMode(VulkanRenderer::ProjectionMode::Flat);
+        r.setHdrConversion(true, 1.0f);
+        if (!r.updateVideoP010Test(W, H, y16.data(), uv16.data(), 9, false, kSlot, hdr)) {
+            std::printf("SKIP  no P010 sampling on this device\n");
+            ++g_skipped;
+        } else {
+            renderQuiet();
+            float want[3];
+            expectedP010(573, 512, 512, 9, false, hdr, 1.0f, want);
+            const int base = layerCenterRed();
+            check(base >= 0 && std::fabs(base - want[0]) <= 4.0,
+                  "held flat frame, baseline shows the conversion (" + std::to_string(base) + " want " +
+                      std::to_string(want[0]) + ")");
+            bool okGain = true;
+            std::string seen;
+            for (float gain : {0.75f, 1.5f}) {
+                r.setHdrConversion(true, gain);
+                renderQuiet();  // no new frame
+                float w[3];
+                expectedP010(573, 512, 512, 9, false, hdr, gain, w);
+                const int got = layerCenterRed();
+                seen += " " + std::to_string(got) + " (want " + std::to_string(w[0]) + ")";
+                if (got < 0 || std::fabs(got - w[0]) > 4.0) okGain = false;
+            }
+            check(okGain, "held flat frame follows HDR Brightness with no new frame (seen" + seen + ")");
+            r.setHdrConversion(false, 1.0f);
+            renderQuiet();  // no new frame
+            const int off = layerCenterRed();
+            check(off >= 0 && std::fabs(off - 148.0) <= 6.0 && std::fabs(off - want[0]) > 40.0,
+                  "held flat frame follows Fix HDR Colors off with no new frame (" + std::to_string(off) +
+                      " want the pale 148)");
+            r.setHdrConversion(true, 1.0f);
+            renderQuiet();  // no new frame
+            const int back = layerCenterRed();
+            check(back >= 0 && std::fabs(back - want[0]) <= 4.0,
+                  "held flat frame follows the setting back on with no new frame (" + std::to_string(back) +
+                      " want " + std::to_string(want[0]) + ")");
+        }
+    }
+
+    // --- A held direct (180/360) frame takes a setting change with no new frame -------------------
+    {
+        constexpr int W = 320, H = 180;
+        std::vector<uint16_t> y16(static_cast<std::size_t>(W) * H, p010(573));
+        std::vector<uint16_t> uv16(static_cast<std::size_t>(W) * (H / 2), p010(512));
+        const HdrInfo hdr{HdrInfo::Transfer::Pq, true, 1000};
+        r.setProjectionMode(VulkanRenderer::ProjectionMode::Equirect360);
+        r.setHdrConversion(true, 1.0f);
+        if (!r.updateVideoP010Test(W, H, y16.data(), uv16.data(), 9, false, kSlot, hdr)) {
+            std::printf("SKIP  no P010 sampling on this device\n");
+            ++g_skipped;
+        } else {
+            renderQuiet();
+            float want[3];
+            expectedP010(573, 512, 512, 9, false, hdr, 1.0f, want);
+            const int base = eyeCenterRed();
+            check(base >= 0 && std::fabs(base - want[0]) <= 5.0,
+                  "held direct frame, baseline shows the conversion (" + std::to_string(base) + " want " +
+                      std::to_string(want[0]) + ")");
+            r.setHdrConversion(true, 0.75f);
+            renderQuiet();  // no new frame
+            float w[3];
+            expectedP010(573, 512, 512, 9, false, hdr, 0.75f, w);
+            const int dark = eyeCenterRed();
+            check(dark >= 0 && std::fabs(dark - w[0]) <= 5.0 && dark < base,
+                  "held direct frame follows HDR Brightness with no new frame (" + std::to_string(dark) +
+                      " want " + std::to_string(w[0]) + ")");
+            r.setHdrConversion(false, 1.0f);
+            renderQuiet();  // no new frame
+            const int off = eyeCenterRed();
+            check(off >= 0 && std::fabs(off - 148.0) <= 6.0,
+                  "held direct frame follows Fix HDR Colors off with no new frame (" + std::to_string(off) +
+                      " want the pale 148)");
+            r.setHdrConversion(true, 1.0f);
+            renderQuiet();  // no new frame
+            const int back = eyeCenterRed();
+            check(back >= 0 && std::fabs(back - want[0]) <= 5.0,
+                  "held direct frame follows the setting back on with no new frame (" + std::to_string(back) +
+                      " want " + std::to_string(want[0]) + ")");
+            r.setProjectionMode(VulkanRenderer::ProjectionMode::Flat);
+        }
+    }
+
+    // --- Flat -> 360 -> flat with no new frame: the held direct frame is resolved for the screen --
+    // (Before, the flat screen bound the slot's NV12 descriptor set, which the hardware path never
+    // wrote - a validation error and a crash on some drivers. renderLayersBefore now resolves the
+    // held frame first, as releaseVideoFrame does for a seek.)
+    {
+        constexpr int W = 320, H = 180;
+        // Two different greys, so the picture after the switch back identifies its frame:
+        // A (flat) converts to about 229, B (360, held) to about 51.
+        std::vector<uint16_t> yA(static_cast<std::size_t>(W) * H, p010(573));
+        std::vector<uint16_t> yB(static_cast<std::size_t>(W) * H, p010(300));
+        std::vector<uint16_t> uv16(static_cast<std::size_t>(W) * (H / 2), p010(512));
+        const HdrInfo hdr{HdrInfo::Transfer::Pq, true, 1000};
+        r.setProjectionMode(VulkanRenderer::ProjectionMode::Flat);
+        r.setHdrConversion(true, 1.0f);
+        if (!r.updateVideoP010Test(W, H, yA.data(), uv16.data(), 9, false, kSlot, hdr)) {
+            std::printf("SKIP  no P010 sampling on this device\n");
+            ++g_skipped;
+        } else {
+            renderQuiet();
+            float wantA[3], wantB[3];
+            expectedP010(573, 512, 512, 9, false, hdr, 1.0f, wantA);
+            expectedP010(300, 512, 512, 9, false, hdr, 1.0f, wantB);
+            const int flatA = layerCenterRed();
+            check(flatA >= 0 && std::fabs(flatA - wantA[0]) <= 4.0,
+                  "flat before the switch shows frame A (" + std::to_string(flatA) + " want " +
+                      std::to_string(wantA[0]) + ")");
+
+            r.setProjectionMode(VulkanRenderer::ProjectionMode::Equirect360);
+            if (!r.updateVideoP010Test(W, H, yB.data(), uv16.data(), 9, false, kSlot, hdr)) {
+                check(false, "the 360 frame B uploaded");
+            } else {
+                renderQuiet();
+                const int sphereB = eyeCenterRed();
+                check(sphereB >= 0 && std::fabs(sphereB - wantB[0]) <= 5.0,
+                      "360 shows frame B straight from the decoder (" + std::to_string(sphereB) + " want " +
+                          std::to_string(wantB[0]) + ")");
+
+                // Back to flat with NO new frame: the held frame B must reach the flat screen.
+                r.setProjectionMode(VulkanRenderer::ProjectionMode::Flat);
+                renderQuiet();  // no new frame
+                const int flatB = layerCenterRed();
+                check(flatB >= 0 && std::fabs(flatB - wantB[0]) <= 4.0 &&
+                          std::fabs(flatB - wantA[0]) > 40.0,
+                      "flat after 360 with no new frame shows the held frame B (" + std::to_string(flatB) +
+                          " want " + std::to_string(wantB[0]) + ", not A's " + std::to_string(wantA[0]) + ")");
+
+                // A setting change on that held picture, still with no new frame.
+                r.setHdrConversion(true, 0.75f);
+                renderQuiet();  // no new frame
+                float wantB75[3];
+                expectedP010(300, 512, 512, 9, false, hdr, 0.75f, wantB75);
+                const int flatB75 = layerCenterRed();
+                check(flatB75 >= 0 && std::fabs(flatB75 - wantB75[0]) <= 4.0,
+                      "the held picture after the switch back follows HDR Brightness with no new frame (" +
+                          std::to_string(flatB75) + " want " + std::to_string(wantB75[0]) + ")");
+                r.setHdrConversion(false, 1.0f);
+                renderQuiet();  // no new frame
+                const int flatBOff = layerCenterRed();
+                check(flatBOff >= 0 && std::fabs(flatBOff - 68.7) <= 6.0,
+                      "the held picture after the switch back follows Fix HDR Colors off (" +
+                          std::to_string(flatBOff) + " want the pale 69)");
+                r.setHdrConversion(true, 1.0f);
+                renderQuiet();
+            }
+        }
+    }
+
+    // --- The same switch back over a format change: no resolve target exists yet ------------------
+    // (A film opened directly in 180/360 has never had a resolve target; a mid-stream format change
+    // rebuilds the YCbCr pipelines and drops it. The switch back must create it and resolve.)
+    {
+        constexpr int W = 320, H = 180;
+        std::vector<uint16_t> yA(static_cast<std::size_t>(W) * H, p010(573));
+        std::vector<uint16_t> yB(static_cast<std::size_t>(W) * H, p010(300));
+        std::vector<uint16_t> uv16(static_cast<std::size_t>(W) * (H / 2), p010(512));
+        const HdrInfo hdr{HdrInfo::Transfer::Pq, true, 1000};
+        r.setProjectionMode(VulkanRenderer::ProjectionMode::Flat);
+        r.setHdrConversion(true, 1.0f);
+        if (!r.updateVideoP010Test(W, H, yA.data(), uv16.data(), 9, false, kSlot, hdr)) {
+            std::printf("SKIP  no P010 sampling on this device\n");
+            ++g_skipped;
+        } else {
+            renderQuiet();
+            // 360, and a frame whose colorspace rebuilds the pipelines (BT.601 for BT.2020): the
+            // rebuild drops the resolve target, so the held direct frame has none.
+            r.setProjectionMode(VulkanRenderer::ProjectionMode::Equirect360);
+            if (!r.updateVideoP010Test(W, H, yB.data(), uv16.data(), 5, false, kSlot, hdr)) {
+                check(false, "the 360 frame B (other colorspace) uploaded");
+            } else {
+                renderQuiet();
+                float wantB[3];
+                expectedP010(300, 512, 512, 5, false, hdr, 1.0f, wantB);
+                const int sphereB = eyeCenterRed();
+                check(sphereB >= 0 && std::fabs(sphereB - wantB[0]) <= 5.0,
+                      "360 after a format change shows frame B (" + std::to_string(sphereB) + " want " +
+                          std::to_string(wantB[0]) + ")");
+                r.setProjectionMode(VulkanRenderer::ProjectionMode::Flat);
+                renderQuiet();  // no new frame
+                const int flatB = layerCenterRed();
+                check(flatB >= 0 && std::fabs(flatB - wantB[0]) <= 4.0,
+                      "flat after 360 with no resolve target yet shows the held frame B (" +
+                          std::to_string(flatB) + " want " + std::to_string(wantB[0]) + ")");
+            }
+        }
+    }
+
+    // --- The same switch back with an SDR frame (no HDR tags): the bind was never HDR-specific ---
+    {
+        constexpr int W = 320, H = 180;
+        std::vector<uint16_t> yA(static_cast<std::size_t>(W) * H, p010(573));
+        std::vector<uint16_t> yB(static_cast<std::size_t>(W) * H, p010(300));
+        std::vector<uint16_t> uv16(static_cast<std::size_t>(W) * (H / 2), p010(512));
+        const HdrInfo noHdr{};  // no tags: SDR, whatever the setting
+        r.setProjectionMode(VulkanRenderer::ProjectionMode::Flat);
+        r.setHdrConversion(true, 1.0f);
+        if (!r.updateVideoP010Test(W, H, yA.data(), uv16.data(), 9, false, kSlot, noHdr)) {
+            std::printf("SKIP  no P010 sampling on this device\n");
+            ++g_skipped;
+        } else {
+            renderQuiet();
+            r.setProjectionMode(VulkanRenderer::ProjectionMode::Equirect360);
+            if (!r.updateVideoP010Test(W, H, yB.data(), uv16.data(), 9, false, kSlot, noHdr)) {
+                check(false, "the SDR 360 frame uploaded");
+            } else {
+                renderQuiet();
+                r.setProjectionMode(VulkanRenderer::ProjectionMode::Flat);
+                renderQuiet();  // no new frame
+                // SDR: the pale decode of luma 300, (300 - 64) / 876 * 255 = 68.7, setting or not.
+                const int flatB = layerCenterRed();
+                check(flatB >= 0 && std::fabs(flatB - 68.7) <= 6.0,
+                      "flat after 360 with no new frame shows the held SDR frame (" +
+                          std::to_string(flatB) + " want the pale 69)");
+            }
+        }
+    }
+
     std::printf("%d checks, %d failed", g_checks, g_failures);
     if (g_skipped > 0) std::printf(", %d skipped", g_skipped);
     std::printf("\n");
