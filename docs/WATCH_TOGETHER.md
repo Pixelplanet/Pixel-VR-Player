@@ -279,7 +279,8 @@ the room, leave our video as it is (the old episode plays on), echo, ready `fals
 when we open a video of their length, when they return to ours (then follow), or when they leave — judged by **their file as it
 is now**: their changes and their leaving while our video was closed or in the settle are only watched in phase Hold, so the
 decision at settle end reads the user list, not a remembered length. After a reconnect the same list decides: if others have
-files and **none** is within 2.5 s of our length (everyone is on another video), we hold instead of following — following the
+files and **none** is within 2.5 s of our length or has a length we took for another version of our video when we joined or when
+they came with their first one (everyone is on another video), we hold instead of following — following the
 fresh room would seek us to its start (0:00 after a server restart), and leading would yank them; if somebody is on our length
 again, or nobody has a file, a hold from before the disconnect ends. Leave and Join again always syncs. So the first to open
 the next episode waits at its start (or presses play); the other finishes, opens it, and joins where the first one is.

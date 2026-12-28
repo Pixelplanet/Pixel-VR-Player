@@ -232,7 +232,9 @@ field**. The lens goes into the projection field: `2` (as now) or `2f190` (fishe
 
 The present version reads `2f190` as 2 (`std::stoi` stops at the letter), so it keeps position, layout,
 subtitle and swap. If it then saves, the lens is lost and nothing else. Old files load unchanged. A `VR180` row
-stores `2`, which beats a fisheye name. Wide equirect comes from metadata only and is not stored.
+stores `2`, which beats a fisheye name. Wide equirect comes from metadata only and is not stored: a remembered
+`2` plays with the span the file states (when the name says no VR word), so a `VR180` row or Fisheye back to Off changes
+only the layout.
 
 ## 12. User interface
 

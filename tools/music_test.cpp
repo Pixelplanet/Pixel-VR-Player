@@ -2005,6 +2005,14 @@ struct MusicAppTest {
                   "fisheye: on an extra screen: step " + std::to_string(i + 1) + " shows " + want +
                       ", stores " + stored + ", the flat screen untouched");
         }
+        // Nothing remembered yet: the layout it plays in on that screen is kept.
+        const std::string f7 = home + "/fish_extra_two.mkv";
+        playing(1, f7, 0, 2);
+        app.formatMenuPath_ = f7;
+        app.refreshFormatMenu();
+        pressRow();
+        check(shows("180" + deg) && has(f7 + "\t0\t2f180\t2\t"),
+              "fisheye: on an extra screen: a file playing top-bottom keeps that layout");
         app.screens_[1].open = false;
         app.selectScreen(0);
         app.formatMenuPath_.clear();
@@ -4506,8 +4514,47 @@ void MusicAppTest::fisheyeBoundsOpens(const std::string& home) {
                   sc.stereo == c.stereo && app.renderer_.lensShape() == sc.lens,
               std::string("bounds: ") + c.name + " opens as projection " + std::to_string(c.proj) + ", span " +
                   std::to_string(c.lensH) + ", stereo " + std::to_string(c.stereo) + " (the renderer agrees)");
+        if (std::string(c.name) == "wide_b.mp4") {
+            // A VR180 row and Fisheye back to Off keep the file's own span, at once and at the next play.
+            app.openFormatMenu();
+            app.chooseFormatRow("VR180|180\u00B0 2D (mono)");
+            check(sc.projection == 2 && sc.stereo == 0 && sc.lens.hAngleOr180() == 220 &&
+                      app.renderer_.lensShape() == sc.lens,
+                  "bounds: a VR180 row keeps the file's own span");
+            app.openFormatMenu();
+            app.chooseFormatRow("Fisheye: Off");
+            const bool fish = sc.lens.fisheye;
+            for (int i = 0; i < 4; ++i) app.chooseFormatRow("Fisheye: ");
+            check(fish && !sc.lens.fisheye && sc.lens.hAngleOr180() == 220 && app.renderer_.lensShape() == sc.lens,
+                  "bounds: Fisheye back to Off returns to the file's own span");
+            app.closeMedia(0);
+            check(open(dst, 0) && sc.formatByHand && sc.stereo == 0 && !sc.lens.fisheye && sc.lens.hAngleOr180() == 220,
+                  "bounds: the next play has the chosen layout and the file's own span");
+        }
         app.closeMedia(0);
         fs::remove(dst);
+    }
+    // Never played: the Fisheye row in Files takes the layout from what the thumbnail knows of the frame.
+    const struct { const char* name; const char* size; int stereo; } shapes[] = {
+        {"clip_one.mp4", "360x360", 0}, {"clip_two.mp4", "360x720", 2}, {"clip_three.mp4", "720x360", 1}};
+    for (const auto& s : shapes) {
+        const std::string p = home + "/" + s.name;
+        bool known = runCmd("ffmpeg -v error -y -f lavfi -i testsrc=s=" + std::string(s.size) +
+                            ":r=25:d=1 -pix_fmt yuv420p '" + p + "'");
+        ThumbnailCache::MediaMeta tm;
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        if (known) app.thumbnailCache_.request(p, true);
+        while (known && !app.thumbnailCache_.getMeta(p, tm) && std::chrono::steady_clock::now() < until) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        known = known && app.thumbnailCache_.getMeta(p, tm);
+        app.formatMenuPath_ = p;
+        app.chooseFormatRow("Fisheye: Off");
+        const PlaybackMemory::Entry* e = app.playbackMemory_.find(p);
+        check(known && e != nullptr && e->projection == 2 && e->lens.fisheye && e->stereo == s.stereo,
+              std::string("bounds: from Files: ") + s.size + " never played gets layout " + std::to_string(s.stereo));
+        app.formatMenuPath_.clear();
+        fs::remove(p);
     }
     fs::remove(state);
 }

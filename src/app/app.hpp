@@ -440,6 +440,7 @@ private:
     // ... and the Fisheye row can act on it at once: only on the main screen (extra screens stay
     // flat, applyFormat refuses them), so there the row reads and stores the remembered entry.
     bool formatMenuFisheyeLive() const;
+    int fisheyeLayoutFor(const std::string& path);  // the 3D layout of a file the Fisheye row cannot act on at once
     int formatMenuSwap();               // its eyes swapped: 0 / 1, -1 = not 3D (no such row)
     // The Fisheye row's state: the angle it shows (0 = Off), -1 = no such row (a vault file from Files).
     int formatMenuFisheye();
@@ -855,6 +856,7 @@ private:
         int projection = 0;  // 0 flat, 1 360, 2 180 (extra screens: always 0)
         int stereo = 0;      // 0 mono, 1 SBS, 2 TB
         LensShape lens;      // the lens of an immersive format (projection 2): equirect or a fisheye angle
+        LensShape fileSpan;  // the span the file itself states for an equirect picture (plain 180 when it says nothing)
         bool swapEyes = false;  // this file's two views are stored the wrong way round
         bool web = false;    // shows the web browser instead of a video
         bool webSuspended = false;  // its BrowserHost is alive, paused behind a natively playing (Plex) video

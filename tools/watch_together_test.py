@@ -2873,6 +2873,36 @@ def part_hold(ctx):
             sn.append("FAIL: A never led the new episode (no pause control, no lead log)")
         return sok, sn
 
+    def sc_othercut():
+        """Two versions of the same film (600 s and 607 s) watched together: after a
+        server restart both go on together, nobody holds."""
+        server2 = ctx.start_server()
+        addr2 = "127.0.0.1:%d" % server2.port
+        room = "f-cut-%d" % server2.port
+        a = _mkplayer(ctx, "Alice", room, addr2, api_minor=1)
+        b = _mkplayer(ctx, "Bob", room, addr2, api_minor=1)
+        a.open_video(pos=100.0, playing=True, duration=600.0, fileName="film.mp4")
+        b.open_video(pos=100.0, playing=True, duration=607.0, fileName="film2.mp4")
+        time.sleep(0.3)
+        _join(a)
+        _join(b)
+        time.sleep(7)
+        if any("opened another video" in p.last_status() for p in (a, b)):
+            return False, ["they did not start together: %r %r" % (a.last_status(), b.last_status())]
+        server2.restart()
+        if not all(wait_for(lambda p=p: count_log(p, "hello done") >= 2, 30) for p in (a, b)):
+            return False, ["no reconnect after the restart"]
+        time.sleep(9)
+        held = [p.last_status() for p in (a, b) if "opened another video" in p.last_status()]
+        t = MONO()
+        b.user_seek(300.0)
+        got = wait_for(lambda: a.control_count(t, "seek") > 0, 10)
+        spaces = [p.last_status() for p in (a, b) if "  " in p.last_status()]
+        return not held and bool(got) and not spaces, [
+            "held=%r; A seek after B's skip=%s; pos a=%.1f b=%.1f; double spaces=%r"
+            % (held, bool(got), a.pos(), b.pos(), spaces)]
+
+    scenario("othercut", sc_othercut)
     scenario("holdrestart", sc_holdrestart)
     scenario("holdrestart1", sc_holdrestart1)
     scenario("holdclose", sc_holdclose)

@@ -23,6 +23,7 @@
 #include <cstring>
 #include <deque>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -691,6 +692,9 @@ private:
         followShareable_ = false;
         havePrevFollow_ = false;
         firstVideoSinceJoin_ = true;
+        versionMedia_.clear();
+        versions_.clear();
+        seenUsers_.clear();
         if (selectedScreen_ >= 0 && selectedScreen_ < static_cast<int>(screens_.size())) {
             ScreenState& s = screens_[selectedScreen_];
             if (s.open && s.shareable) {
@@ -1002,6 +1006,10 @@ private:
                 if (ev.hasFile && !info.hadFile) {
                     // Another user's first file: warn once when the length differs.
                     warnMismatch(ev.user, newDur, now);
+                    // (Not one who only comes back after a lost connection.)
+                    if (followShareable_ && m_.phase != Phase::Hold && seenUsers_.count(ev.user) == 0) {
+                        acceptVersion(ev.user, newDur);
+                    }
                 }
                 info.hasFile = ev.hasFile;
                 info.duration = newDur;
@@ -1401,6 +1409,30 @@ private:
         updateReady(now);
     }
 
+    // Another version of our video (design 5): a length somebody had when we joined them, or when they
+    // came with their first video. After a reconnect it is not taken for another video; a length
+    // somebody changed to later is one.
+    void acceptVersion(const std::string& user, double duration) {
+        if (versionMedia_ != followMedia_) versions_.clear();
+        versionMedia_ = followMedia_;
+        if (versions_.size() < 64) versions_.push_back(duration);
+        if (seenUsers_.size() < 256) seenUsers_.insert(user);
+    }
+
+    void acceptVersions() {
+        for (const auto& kv : users_) {
+            if (kv.second.hasFile) acceptVersion(kv.first, kv.second.duration);
+        }
+    }
+
+    bool otherVersion(double duration) const {
+        if (versionMedia_.empty() || versionMedia_ != followMedia_) return false;
+        for (double d : versions_) {
+            if (std::fabs(d - duration) <= 0.5) return true;
+        }
+        return false;
+    }
+
     void endSettle(long long now) {
         const SettleReason reason = settleReason_;
         settleReason_ = SettleReason::None;
@@ -1419,7 +1451,8 @@ private:
                 // them: hold instead, for whoever is there (design 4).
                 bool anySame = false;
                 for (const auto& kv : users_) {
-                    if (kv.second.hasFile && std::fabs(kv.second.duration - followDuration_) <= 2.5) {
+                    if (kv.second.hasFile && (std::fabs(kv.second.duration - followDuration_) <= 2.5 ||
+                                              otherVersion(kv.second.duration))) {
                         anySame = true;
                         break;
                     }
@@ -1457,6 +1490,7 @@ private:
                 holdUser_.clear();
             }
             // Lead only if nobody had a file when our List arrived (design 4/7).
+            if (reason == SettleReason::Join) acceptVersions();
             if (!leadAtJoin_) {
                 followRoom(now);
                 for (auto& kv : users_) {
@@ -1500,6 +1534,7 @@ private:
             }
         }
         if (firstVideoSinceJoin_) {
+            acceptVersions();
             if (othersHaveFiles) followRoom(now);
             else leadActive(now);
         } else if (havePrevFollow_ && !followFileName_.empty() && followFileName_ == prevFileName_) {
@@ -1720,6 +1755,7 @@ private:
                     default: text = "In the room. " + with; break;
                 }
             }
+            while (!text.empty() && text.back() == ' ') text.pop_back();  // (nobody else is there yet)
             if (homePlain_) text += " Not encrypted (home network).";
             else if (homeUnverified_) text += " Server not verified (home network).";
         }
@@ -1795,6 +1831,9 @@ private:
 
     // Followed video.
     int followScreen_ = -1;
+    std::string versionMedia_;           // for this video of ours ...
+    std::vector<double> versions_;       // ... the others' lengths taken as versions of it (acceptVersion)
+    std::set<std::string> seenUsers_;    // who has had a video since we joined
     int reopenScreen_ = -1;  // followed screen that closed "replaced": follow its next open
     std::string followMedia_, followFileName_;
     bool followShareable_ = false;

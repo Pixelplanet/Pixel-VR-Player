@@ -1170,6 +1170,7 @@ void App::loadMedia(const std::string& path, int slot, bool fromQueue, bool play
         sc.projection = static_cast<int>(proj);
         sc.stereo = static_cast<int>(stereo);
         sc.lens = lens;
+        sc.fileSpan = LensShape{};  // (known once it is open)
         sc.swapEyes = remembered != nullptr && remembered->swapEyes;
 #ifdef PIXELVR_ENABLE_DEPTH3D
         renderer_.clearVideoDepth(slot);
@@ -1760,10 +1761,14 @@ void App::finishLoadMedia(int slot, const std::string& playlistError) {
     }
     // The equirect bounds give the span of a file the steps above made immersive whose name says
     // no angle (docs/VR_FISHEYE.md section 8, step 5) — whatever layout word the name carries.
-    if (proj == VulkanRenderer::ProjectionMode::Equirect180 && nameSaidFlat && !lens.fisheye &&
-        meta.projection == 2 && meta.hAngle > 0) {
-        lens.hAngle = meta.hAngle;
-        lens.vAngle = meta.vAngle;
+    // Kept, so that picking a VR180 row or Fisheye: Off comes back to it.
+    sc.fileSpan = LensShape{};
+    if (nameSaidFlat && meta.projection == 2 && meta.hAngle > 0) {
+        sc.fileSpan.hAngle = meta.hAngle;
+        sc.fileSpan.vAngle = meta.vAngle;
+    }
+    if (proj == VulkanRenderer::ProjectionMode::Equirect180 && !lens.fisheye && sc.fileSpan != LensShape{}) {
+        lens = sc.fileSpan;
     }
     // A format the viewer picked by hand for this file wins over detection.
     const bool byHandBefore = sc.formatByHand;
@@ -1772,6 +1777,8 @@ void App::finishLoadMedia(int slot, const std::string& playlistError) {
         proj = static_cast<VulkanRenderer::ProjectionMode>(remembered->projection);
         stereo = rendererStereo(remembered->stereo);
         lens = remembered->lens;
+        // (An equirect choice is remembered without a span: the file's own applies.)
+        if (proj == VulkanRenderer::ProjectionMode::Equirect180 && lens == LensShape{}) lens = sc.fileSpan;
         sc.formatByHand = true;
         sc.formatPending = false;
     } else if (sameFile) {
@@ -6303,10 +6310,19 @@ int nextFisheyeAngle(int angle) {
     return 0;
 }
 
+// The layout of a 180 picture by the shape of its frame: two views side by side, one above the other, or one.
+int layoutByShape(int w, int h) {
+    const float ar = static_cast<float>(w) / static_cast<float>(h);
+    return ar >= 1.6f ? 1 : ar <= 0.7f ? 2 : 0;
+}
+
 void App::chooseFormat(int projection, int stereo, const LensShape& lens) {
     formatStoredOnly_ = false;
 #ifdef PIXELVR_HAVE_MEDIA
-    if (formatMenuPlaying() && applyFormat(projection, stereo, lens)) return;
+    if (formatMenuPlaying() &&
+        applyFormat(projection, stereo, projection == 2 && lens == LensShape{} ? cur().fileSpan : lens)) {
+        return;
+    }
     if (formatMenuPath_.empty()) return;  // from the dock: nothing to store for
     // A file picked in the browser that is not on the selected screen: remembered for its next play.
     formatStoredOnly_ = true;
@@ -6330,6 +6346,38 @@ bool App::formatMenuFisheyeLive() const {
     // cannot act at once on a file playing on the selected extra screen: it reads and stores the
     // remembered entry there, as for a file that is not playing.
     return formatMenuPlaying() && selectedScreen_ == 0;
+}
+
+int App::fisheyeLayoutFor(const std::string& path) {
+    if (!VaultManager::isPrivatePath(path)) {
+        // A format remembered for the file keeps its layout (a VR format or a 3D SBS / TB choice;
+        // frame-sequential has no half to keep).
+        const PlaybackMemory::Entry* rem = playbackMemory_.find(path);
+        if (rem != nullptr && rem->projection >= 0 && rem->stereo >= 0 && rem->stereo != 3 &&
+            (rem->projection != 0 || rem->stereo != 0)) {
+            return rem->stereo;
+        }
+    }
+#ifdef PIXELVR_HAVE_MEDIA
+    for (const ScreenState& sc : screens_) {  // it plays (on an extra screen): the layout it plays in
+        if (sc.open && !sc.web && !sc.picture && sc.path == path && (sc.stereo == 1 || sc.stereo == 2)) return sc.stereo;
+    }
+#endif
+    VulkanRenderer::ProjectionMode p = VulkanRenderer::ProjectionMode::Flat;
+    VulkanRenderer::StereoMode st = VulkanRenderer::StereoMode::Mono;
+    bool fromName = false;
+    LensShape nameLens;
+    detect_format(formatName(path), p, st, fromName, nameLens);
+    if (fromName) return static_cast<int>(st);
+#ifdef PIXELVR_HAVE_MEDIA
+    // What its thumbnail found: a layout, else the frame's shape.
+    ThumbnailCache::MediaMeta tm;
+    if (thumbnailCache_.getMeta(path, tm)) {
+        if (tm.stereoHint == 1 || tm.stereoHint == 2) return tm.stereoHint;
+        if (tm.width > 0 && tm.height > 0) return layoutByShape(tm.width, tm.height);
+    }
+#endif
+    return 1;  // nothing known: side by side, as most are
 }
 
 int App::formatMenuSwap() {
@@ -6390,11 +6438,13 @@ void App::chooseFormatRow(const std::string& opt) {
         const std::string path = playing ? cur().path : formatMenuPath_;
         // The format the new state means: Off is VR180 equirect, an angle a fisheye of it. Turning
         // it on keeps the layout of a VR format or of 3D SBS / TB; from 2D the frame's shape
-        // decides (not playing: what is remembered, then the name's layout, else side by side).
+        // decides. A file it cannot act on at once: see fisheyeLayoutFor.
         LensShape lens;
         if (next > 0) {
             lens.fisheye = true;
             lens.hAngle = next;
+        } else if (playing) {
+            lens = cur().fileSpan;
         }
         int stereo = -1;
         if (playing) {
@@ -6404,28 +6454,11 @@ void App::chooseFormatRow(const std::string& opt) {
             }
 #ifdef PIXELVR_HAVE_MEDIA
             else if (sc.engine.width() > 0 && sc.engine.height() > 0) {
-                const float ar = static_cast<float>(sc.engine.width()) / static_cast<float>(sc.engine.height());
-                stereo = ar >= 1.6f ? 1 : ar <= 0.7f ? 2 : 0;  // the 180 rule: the frame's shape
+                stereo = layoutByShape(sc.engine.width(), sc.engine.height());
             }
 #endif
         }
-        if (stereo < 0 && !VaultManager::isPrivatePath(path)) {
-            // Not playing (or playing on an extra screen): a format remembered for the file keeps
-            // its layout (a VR format or a 3D SBS / TB choice; frame-sequential has no half to keep).
-            const PlaybackMemory::Entry* rem = playbackMemory_.find(path);
-            if (rem != nullptr && rem->projection >= 0 && rem->stereo >= 0 && rem->stereo != 3 &&
-                (rem->projection != 0 || rem->stereo != 0)) {
-                stereo = rem->stereo;
-            }
-        }
-        if (stereo < 0) {
-            VulkanRenderer::ProjectionMode p = VulkanRenderer::ProjectionMode::Flat;
-            VulkanRenderer::StereoMode st = VulkanRenderer::StereoMode::Mono;
-            bool fromName = false;
-            LensShape nameLens;
-            detect_format(formatName(path), p, st, fromName, nameLens);
-            stereo = fromName ? static_cast<int>(st) : 1;  // the name's layout, else side by side
-        }
+        if (stereo < 0) stereo = fisheyeLayoutFor(path);
         formatStoredOnly_ = false;
         bool applied = false;
 #ifdef PIXELVR_HAVE_MEDIA
