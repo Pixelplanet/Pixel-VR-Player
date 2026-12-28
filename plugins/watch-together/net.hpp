@@ -141,8 +141,12 @@ inline bool splitHostPort(const std::string& text, std::string& host, std::strin
 // getaddrinfo in a short-lived detached thread; the answer arrives through a
 // pipe, so the loop never waits on it. Answers carry a generation; stale ones
 // are dropped. The writer never blocks (non-blocking pipe): a full pipe drops
-// the answer rather than hanging a thread forever.
+// the answer rather than hanging a thread forever. Each answer is written in
+// one write() of at most PIPE_BUF bytes, so it is atomic and the reader never
+// sees half an answer.
 class Dns {
+    static_assert(9 + 16 * sizeof(Address) <= 4096,  // PIPE_BUF: atomic writes
+                  "a DNS answer must fit in one atomic pipe write");
 public:
     Dns() {
         int p[2];
@@ -185,18 +189,29 @@ public:
                 freeaddrinfo(res);
             }
             std::lock_guard<std::mutex> lock(writeMutex_);  // answers never interleave
-            const uint64_t count = out.size();
-            const unsigned char header[9] = {'D', 'N', 'S', static_cast<unsigned char>(gen & 0xFF),
-                                             static_cast<unsigned char>((gen >> 8) & 0xFF),
-                                             static_cast<unsigned char>((gen >> 16) & 0xFF),
-                                             static_cast<unsigned char>((gen >> 24) & 0xFF),
-                                             static_cast<unsigned char>(rc == 0 ? 1 : 0),
-                                             static_cast<unsigned char>(count & 0xFF)};
-            if (::write(wd, header, sizeof(header)) == (ssize_t)sizeof(header)) {
-                for (const Address& ad : out) {
-                    if (::write(wd, &ad, sizeof(Address)) != (ssize_t)sizeof(Address)) break;
-                }
+            // One single write for the whole answer: at most 9 + 16 * sizeof(Address)
+            // bytes, under PIPE_BUF, so it is atomic on the non-blocking pipe. The
+            // reader then always sees complete answers, never half of one (half an
+            // answer read as EAGAIN looked like corruption and failed the lookup).
+            unsigned char msg[9 + 16 * sizeof(Address)];
+            const size_t count = out.size();
+            msg[0] = 'D';
+            msg[1] = 'N';
+            msg[2] = 'S';
+            msg[3] = static_cast<unsigned char>(gen & 0xFF);
+            msg[4] = static_cast<unsigned char>((gen >> 8) & 0xFF);
+            msg[5] = static_cast<unsigned char>((gen >> 16) & 0xFF);
+            msg[6] = static_cast<unsigned char>((gen >> 24) & 0xFF);
+            msg[7] = static_cast<unsigned char>(rc == 0 ? 1 : 0);
+            msg[8] = static_cast<unsigned char>(count & 0xFF);
+            size_t len = 9;
+            for (const Address& ad : out) {
+                std::memcpy(msg + len, &ad, sizeof(Address));
+                len += sizeof(Address);
             }
+            // atomic: all of it or none; a full pipe drops the answer (it is stale anyway)
+            const ssize_t put = ::write(wd, msg, len);
+            (void)put;
             close(wd);
         }).detach();
     }
