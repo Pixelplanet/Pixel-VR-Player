@@ -500,6 +500,9 @@ inline UserAction detectUserAction(Memory& m, const PlayerSample& cur, long long
     // The seek's own fields are used: a play/pause command issued meanwhile must
     // not finish the load early or falsify the measured time.
     if (m.seekLoading) {
+        // A pause during the load pollutes the measured time (the wait is the
+        // pause, not the seek): this seek measures nothing (design 6).
+        if (!cur.playing) m.seekWhilePlaying = false;
         bool done = false;
         if (apiMinor1) {
             done = !cur.seeking;
