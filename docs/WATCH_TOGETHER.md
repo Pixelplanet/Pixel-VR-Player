@@ -369,8 +369,9 @@ or without a video, taking the headset off changes nothing for others.
 
 One thread, one `poll` through `Io::pump` (player's stdin, socket, DNS pipe), 50 ms tick.
 
-- DNS: `getaddrinfo` in a short-lived detached thread that answers through a pipe; drop stale answers. Leave with `_exit`, so a
-  hanging lookup cannot delay shutdown.
+- DNS: `getaddrinfo` in a short-lived detached thread that answers through a pipe; drop stale answers. Each answer is
+  written in **one atomic write** (at most `PIPE_BUF` bytes), or the reader can see half an answer on the non-blocking
+  pipe and mistake it for corruption. Leave with `_exit`, so a hanging lookup cannot delay shutdown.
 - Connect non-blocking, try each address in turn. TLS `WANT_READ` / `WANT_WRITE` set the poll events. Sending goes through a
   buffer (64 KiB cap) flushed on `POLLOUT`. Nothing blocks on the network.
 - Write status and other lines to the player only when they change: with the headset off the player may stop reading, and a full
