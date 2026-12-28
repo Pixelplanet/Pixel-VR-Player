@@ -80,16 +80,12 @@ inline bool isPrivateIp(const sockaddr* sa) {
 }
 
 // The typed host looks like a home address: a private IP literal, localhost, a
-// name without a dot, or a name ending in .local / .lan / .home.arpa.
+// name without a dot, or a name ending in .local / .lan / .home.arpa. IP literals
+// are parsed BEFORE the "no dot" rule: an IPv6 literal has no dot and would
+// otherwise look like a home name whatever its address.
 inline bool hostLooksHome(std::string host) {
     for (char& c : host) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     if (host == "localhost" || host == "localhost.") return true;
-    if (host.find('.') == std::string::npos) return true;  // a name without a dot
-    const char* suffixes[] = {".local", ".lan", ".home.arpa"};
-    for (const char* s : suffixes) {
-        const size_t n = std::strlen(s);
-        if (host.size() > n && host.compare(host.size() - n, n, s) == 0) return true;
-    }
     in_addr a4{};
     in6_addr a6{};
     if (inet_pton(AF_INET, host.c_str(), &a4) == 1) return isPrivateIpv4(a4.s_addr);
@@ -98,6 +94,12 @@ inline bool hostLooksHome(std::string host) {
         sa.sin6_family = AF_INET6;
         sa.sin6_addr = a6;
         return isPrivateIp(reinterpret_cast<sockaddr*>(&sa));
+    }
+    if (host.find('.') == std::string::npos) return true;  // a name without a dot
+    const char* suffixes[] = {".local", ".lan", ".home.arpa"};
+    for (const char* s : suffixes) {
+        const size_t n = std::strlen(s);
+        if (host.size() > n && host.compare(host.size() - n, n, s) == 0) return true;
     }
     return false;
 }
@@ -217,8 +219,9 @@ public:
     }
 
     // Call when the pipe is readable, repeatedly until it returns 0.
-    // Returns 1 = answer (fills out and answerGen), 0 = nothing (complete) read, -1 = corrupt.
-    int poll(std::vector<Address>& out, uint64_t& answerGen) {
+    // Returns 1 = complete answer (fills out, answerGen and ok), 0 = nothing
+    // (complete) read, -1 = corrupt.
+    int poll(std::vector<Address>& out, uint64_t& answerGen, bool& ok) {
         unsigned char header[9];
         const ssize_t n = ::read(readFd_, header, sizeof(header));
         if (n == 0) return 0;
@@ -226,7 +229,7 @@ public:
         if (n != (ssize_t)sizeof(header) || header[0] != 'D' || header[1] != 'N' || header[2] != 'S') return -1;
         const uint64_t gen = header[3] | ((uint64_t)header[4] << 8) | ((uint64_t)header[5] << 16) |
                              ((uint64_t)header[6] << 24);
-        const bool ok = header[7] != 0;
+        ok = header[7] != 0;
         const size_t count = header[8];
         out.clear();
         for (size_t i = 0; i < count; ++i) {
@@ -244,7 +247,7 @@ public:
             out.push_back(ad);
         }
         answerGen = gen;
-        return ok ? 1 : -1;
+        return 1;
     }
 
 private:
@@ -398,14 +401,18 @@ public:
                 for (int i = 0; i < 64; ++i) {
                     std::vector<Address> out;
                     uint64_t gen = 0;
-                    const int r = dns_.poll(out, gen);
+                    bool ok = false;
+                    const int r = dns_.poll(out, gen, ok);
                     if (r == 0) break;
                     if (r < 0) {
-                        fail("dns");
+                        fail("dns");  // a corrupt pipe
                         return;
                     }
+                    // The generation is compared BEFORE ok: a failed answer of a
+                    // stale lookup (a previous Join that was left or timed out)
+                    // must not fail this one.
                     if (gen != dnsGen_) continue;  // stale answer
-                    if (out.empty()) {
+                    if (!ok || out.empty()) {
                         fail("dns");
                         return;
                     }

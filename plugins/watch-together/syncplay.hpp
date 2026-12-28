@@ -407,6 +407,23 @@ struct PingService {
 
 // ---------------------------------------------------------------- text cleaning
 
+// Cuts to at most maxCodepoints UTF-8 codepoints. The server's name limits count
+// characters, and a byte cut can split a character ("Not a utf-8 string").
+inline std::string utf8Cut(const std::string& in, size_t maxCodepoints) {
+    size_t i = 0, n = 0;
+    while (i < in.size() && n < maxCodepoints) {
+        const unsigned char c = static_cast<unsigned char>(in[i]);
+        size_t len = 1;
+        if (c >= 0xF0) len = 4;
+        else if (c >= 0xE0) len = 3;
+        else if (c >= 0xC0) len = 2;
+        if (i + len > in.size()) break;
+        i += len;
+        ++n;
+    }
+    return in.substr(0, i);
+}
+
 // Strips control characters and bidi/direction marks and cuts to maxBytes on a
 // UTF-8 codepoint boundary. For text from the network that is shown to the user.
 inline std::string cleanText(const std::string& in, size_t maxBytes) {

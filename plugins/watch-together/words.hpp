@@ -2,7 +2,8 @@
 // Room names for Watch Together: five words with '-' from this list of 1024
 // short words (3 to 5 letters, easy to say, none rude or alike). 50 random bits
 // pick the five words (10 bits each), so a name is at most 29 characters.
-// Generated from a hand-curated list; keep it sorted and at exactly 1024 entries.
+// Generated from a hand-curated list; keep it sorted, at exactly 1024 entries,
+// and without homophones (a room name is read aloud and typed as heard).
 
 #include <cstdint>
 #include <ctime>
@@ -18,7 +19,7 @@ inline constexpr const char* kWords[1024] = {
     "ally", "aloe", "alpha", "altar", "amber", "angle", "anise", "ant",
     "anvil", "ape", "apex", "apple", "apron", "arbor", "arc", "arch",
     "area", "arena", "arm", "army", "aroma", "art", "ash", "aside",
-    "ask", "asp", "aspen", "aster", "atlas", "atom", "attic", "aunt",
+    "ask", "asp", "aspen", "aster", "atlas", "atom", "attic", "audio",
     "avail", "avoid", "awake", "award", "aware", "axe", "axis", "azure",
     "bacon", "badge", "bag", "bagel", "bait", "baker", "ball", "balsa",
     "band", "banjo", "bank", "bar", "bark", "barn", "base", "basil",
@@ -68,7 +69,7 @@ inline constexpr const char* kWords[1024] = {
     "jug", "juice", "kale", "kebab", "keg", "kelp", "key", "kilt",
     "kit", "kiwi", "knee", "knob", "knoll", "knot", "koala", "label",
     "lace", "lake", "lamb", "lamp", "land", "lark", "latch", "lava",
-    "lawn", "lea", "leaf", "lean", "lee", "leek", "leg", "lemon",
+    "lawn", "lazy", "leaf", "lean", "lee", "leek", "leg", "lemon",
     "lemur", "lens", "levee", "lever", "lid", "light", "lilac", "lily",
     "lime", "link", "lint", "lion", "lip", "list", "liver", "llama",
     "load", "loaf", "lock", "log", "loop", "lot", "lotus", "lunar",

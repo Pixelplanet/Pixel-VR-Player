@@ -152,8 +152,9 @@ bool extensionIsAudioOrPicture(const std::string& fileName) {
     if (dot == std::string::npos) return false;
     std::string ext = fileName.substr(dot + 1);
     for (char& c : ext) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
-    static const char* const kAudio[] = {"mp3", "flac", "ogg", "opus", "wav", "m4a", "aac", "wma", "aiff", "aif",
-                                         "ape", "mpc", "wv", "mka", "weba", "amr", "au", "mid", "midi"};
+    static const char* const kAudio[] = {"mp3", "flac", "ogg", "oga", "opus", "wav", "m4a", "aac", "wma", "alac",
+                                         "aiff", "aif", "ape", "mpc", "wv", "mka", "weba", "amr", "au", "mid",
+                                         "midi", "dsf", "dff", "mp2"};
     static const char* const kPicture[] = {"jpg", "jpeg", "png", "gif", "bmp", "webp", "tif", "tiff", "svg",
                                            "avif", "heic", "heif", "jxl", "ico", "psd", "raw"};
     for (const char* e : kAudio) {
@@ -191,6 +192,10 @@ public:
             const short sockRev = sockIdx >= 0 ? extra[sockIdx].revents : 0;
             const short dnsRev = dnsIdx >= 0 ? extra[dnsIdx].revents : 0;
             conn_.poll(sockRev, dnsRev, now);
+            // Home is decided by the CONNECTED address too (design 2), not only
+            // by the typed text: the connection tightens home_ at the DNS answer
+            // and on connect, and every accept/refuse decision must see that.
+            home_ = conn_.home();
             readServerLines(now);
             Value m;
             while (io_.next(m)) handlePlayerMessage(m, now);
@@ -224,7 +229,10 @@ private:
                     if (e.str == "ui") grantedUi_ = true;
                 }
             }
-            if (const Value* s = m.get("settings")) readSettings(*s);
+            if (const Value* s = m.get("settings")) {
+                readSettings(*s);
+                rememberPlayerSettings(*s);
+            }
             helloDone_ = true;
             sendSettingsList();
             if (!grantedNetwork_ || !grantedControl_ || !grantedPlayback_) {
@@ -234,11 +242,27 @@ private:
             updateStatus(now);
         } else if (type == "settings") {
             if (const Value* s = m.get("settings")) {
-                const std::string oldRoom = setRoom_, oldName = setName_, oldServer = setServer_,
-                                  oldPassword = setPassword_;
-                readSettings(*s);
-                if (joined_ && (setRoom_ != oldRoom || setName_ != oldName || setServer_ != oldServer ||
-                                setPassword_ != oldPassword)) {
+                // A field counts as a user change only when the player's value
+                // changed against the last one it told us AND differs from the
+                // value in use. An answer to our own settings.set echoes ALL text
+                // settings (plugin_host.cpp sendSettings), so without this an
+                // echo of a value we just chose — or one not saved yet — looks
+                // like a user change and leaves the room (design 3).
+                std::string v;
+                bool changed = false;
+                auto field = [&](const char* key, std::string& inUse, std::string& lastPlayer) {
+                    if (!settingText(*s, key, v)) return;
+                    if (v != lastPlayer && v != inUse) {
+                        inUse = v;
+                        changed = true;
+                    }
+                    lastPlayer = v;
+                };
+                field("room", setRoom_, lastPlayerRoom_);
+                field("name", setName_, lastPlayerName_);
+                field("server", setServer_, lastPlayerServer_);
+                field("password", setPassword_, lastPlayerPassword_);
+                if (changed && joined_) {
                     out_.log("settings changed while joined: leaving");
                     doLeave(now);
                 }
@@ -284,6 +308,23 @@ private:
         if (const Value* v = s.get("name"); v && v->type == Value::Type::String) setName_ = v->str;
         if (const Value* v = s.get("server"); v && v->type == Value::Type::String) setServer_ = v->str;
         if (const Value* v = s.get("password"); v && v->type == Value::Type::String) setPassword_ = v->str;
+    }
+
+    static bool settingText(const Value& s, const char* key, std::string& out) {
+        if (s.type != Value::Type::Object) return false;
+        const Value* v = s.get(key);
+        if (!v || v->type != Value::Type::String) return false;
+        out = v->str;
+        return true;
+    }
+
+    // Remembers the values the player last told us (see the settings handler).
+    void rememberPlayerSettings(const Value& s) {
+        std::string v;
+        if (settingText(s, "room", v)) lastPlayerRoom_ = v;
+        if (settingText(s, "name", v)) lastPlayerName_ = v;
+        if (settingText(s, "server", v)) lastPlayerServer_ = v;
+        if (settingText(s, "password", v)) lastPlayerPassword_ = v;
     }
 
     static bool shareable(const ScreenState& s, int apiMinor) {
@@ -336,16 +377,20 @@ private:
         // Which video do we follow? (design 4)
         if (followScreen_ == screen && followMedia_ != media) {
             startFollowing(screen, media, now);  // our followed screen opened a new video
-        } else if (followScreen_ < 0 && s.shareable && (screen == selectedScreen_ || noShareableOpen())) {
+        } else if (followScreen_ < 0 && s.shareable && (screen == selectedScreen_ || noShareableOpen(screen))) {
             startFollowing(screen, media, now);  // the next video opened (selected screen first)
         } else if (!s.shareable && (screen == selectedScreen_ || followScreen_ < 0)) {
             pushNotice("This is not a video: nothing is shared", false);
         }
     }
 
-    bool noShareableOpen() const {
-        for (const auto& s : screens_) {
-            if (s.open && s.shareable) return false;
+    // No other screen has a shareable video open. The screen that just opened is
+    // excluded: it counts itself otherwise and a video on a not-yet-selected
+    // screen would never be followed (the host sends `screens` after media.open).
+    bool noShareableOpen(int exceptScreen) const {
+        for (size_t i = 0; i < screens_.size(); ++i) {
+            if (static_cast<int>(i) == exceptScreen) continue;
+            if (screens_[i].open && screens_[i].shareable) return false;
         }
         return true;
     }
@@ -384,11 +429,18 @@ private:
         s.media.clear();
         s.playing = false;
         if (screen != followScreen_) return;
-        // The followed video closed (design 7): Idle, echo, ready false.
+        // The followed video closed (design 7): Idle, echo, ready false. A closed
+        // player is not stalled and has no command pending: clear the tracking so
+        // a stale stall cannot report the closed player's position 0 (which would
+        // yank the room to 0).
         rememberPreviousFollow();
         followScreen_ = -1;
         followMedia_.clear();
         followShareable_ = false;
+        m_.stalledSince = 0;
+        m_.seekLoading = false;
+        m_.cmdKind = 0;
+        m_.blockUntilSeen = false;
         if (m_.phase == Phase::Wait) applyAction(leaveWait(m_, now), now);
         m_.phase = Phase::Idle;
         m_.haveLast = false;
@@ -520,14 +572,19 @@ private:
                 m_.lastCorrectionAt = now;
                 return;
             }
-            // Our copy of the room changes at once, or row 5 would undo it.
+            // Our copy of the room changes at once, or row 5 would undo it. The
+            // echo must be computed BEFORE the copy is overwritten: outside
+            // Synced/Wait we send the room's own position moved forward, not our
+            // own (a catching-up side reports our position and pulls the room
+            // back to it). Outside Synced/Wait the copy keeps the echo too.
+            const bool inStep = m_.phase == Phase::Synced || m_.phase == Phase::Wait;
+            const double echo = roomPosNow(m_, now);
             m_.roomKnown = true;
-            m_.roomPos = pos;
+            m_.roomPos = inStep ? pos : echo;
             m_.roomAt = now;
             m_.roomPaused = paused;
             m_.roomSetByMe = true;
-            const double rep = (m_.phase == Phase::Synced || m_.phase == Phase::Wait) ? pos : roomPosNow(m_, now);
-            sendUserState(rep, paused, false, now);
+            sendUserState(inStep ? pos : echo, paused, false, now);
             out_.log(paused ? "user pause" : "user play");
         } else if (ua == UserAction::Seek) {
             // We skipped: Synced, report our target (also while loading), no
@@ -548,6 +605,11 @@ private:
 
     void doNewRoom(long long now) {
         const std::string room = newRoomName();
+        // A new room name while joined leaves first (design 3: changing the room
+        // while joined leaves). Setting setRoom_ before the player's answer would
+        // otherwise make the answer show no change, and we would stay in the old
+        // room while the notice names the new one.
+        if (joined_) doLeave(now);
         setRoom_ = room;
         out_.setSetting("room", room);
         pushNotice("Room name: " + room, false);
@@ -802,10 +864,10 @@ private:
     }
 
     void sendHello(long long now) {
-        std::string name = setName_;
-        if (name.size() > 16) name = name.substr(0, 16);
-        std::string room = ourRoom_;
-        if (room.size() > 35) room = room.substr(0, 35);
+        // The server's limits count characters: cut on a codepoint boundary, or
+        // a name with ü/é and the like can be split and refused as not UTF-8.
+        const std::string name = sp::utf8Cut(setName_, 16);
+        const std::string room = sp::utf8Cut(ourRoom_, 35);
         const std::string md5 = setPassword_.empty() ? "" : net::md5Hex(setPassword_);
         conn_.sendLine(sp::hello(name, room, md5));
         proto_ = Proto::WaitHello;
@@ -813,8 +875,10 @@ private:
     }
 
     void onHelloReply(const sp::HelloReply& hello, long long now) {
-        ourName_ = hello.username;
-        ourRoom_ = hello.room;
+        // Cut on a codepoint boundary: a malicious Hello must not store huge
+        // names (design 1.5). Real servers cut to 16 / 35 characters anyway.
+        ourName_ = sp::utf8Cut(hello.username, 64);
+        ourRoom_ = sp::utf8Cut(hello.room, 64);
         proto_ = Proto::Ready;
         sessionEstablished_ = true;
         connectedSince_ = now;
@@ -878,15 +942,22 @@ private:
 
     void onUserEvent(const sp::UserEvent& ev, long long now) {
         if (ev.user.empty() || ev.user == ourName_) return;
+        // A name over 64 bytes is ignored: a server sending new long names must
+        // not grow the users map without bound (design 1.5).
+        if (ev.user.size() > 64) return;
         // Without isolateRooms the server reports other rooms too (design 1.3):
         // ignore users who are not in our room and not known to us.
         const bool known = users_.find(ev.user) != users_.end();
         const bool otherRoom = !ev.room.empty() && ev.room != ourRoom_;
         if (otherRoom && !known) return;
+        // At most 32 users (design 1.5): refuse NEW entries at the cap; known
+        // users are still updated and removed.
+        if (!known && users_.size() >= net::kMaxUsers) return;
         if (ev.kind == sp::UserEvent::Kind::Joined && otherRoom) {
             if (known) {  // a known user joined another room: as "left"
                 pushNotice(sp::cleanText(ev.user, 16) + " left", false);
                 users_.erase(ev.user);
+                endHoldIfGone(ev.user, now);
                 m_.roomAlone = noOtherWithFile();
                 updateStatus(now);
             }
@@ -901,6 +972,7 @@ private:
             case sp::UserEvent::Kind::MovedAway:
                 pushNotice(sp::cleanText(ev.user, 16) + " left", false);
                 users_.erase(ev.user);
+                endHoldIfGone(ev.user, now);
                 break;
             case sp::UserEvent::Kind::File: {
                 const double newDur = ev.duration;
@@ -942,9 +1014,24 @@ private:
         (void)now;
     }
 
-    // Another user opened another video (design 4): hold.
+    // Another user opened another video (design 4): hold. In Hold their return to
+    // our video ends the hold (then follow), and a further change of theirs moves
+    // the length we wait for.
     void onOtherUserChangedFile(const std::string& user, double newDur, long long now) {
-        if (!followShareable_ || m_.phase == Phase::Hold || m_.phase == Phase::Settle) return;
+        if (!followShareable_ || m_.phase == Phase::Settle) return;
+        if (m_.phase == Phase::Hold) {
+            if (std::fabs(newDur - followDuration_) <= 0.5) {
+                m_.holdReason = 0;
+                holdUser_.clear();
+                followRoom(now);
+                out_.log("hold end: back on our video");
+            } else if (std::fabs(newDur - m_.holdTheirDuration) > 0.5) {
+                m_.holdTheirDuration = newDur;
+                holdUser_ = user;
+            }
+            updateStatus(now);
+            return;
+        }
         if (std::fabs(newDur - followDuration_) <= 0.5) return;  // they moved to our video
         const bool wasWait = m_.phase == Phase::Wait;
         m_.phase = Phase::Hold;
@@ -956,6 +1043,16 @@ private:
         out_.log("hold: other video");
         updateReady(now);
         updateStatus(now);
+    }
+
+    // The user we hold for left our room: the hold is over (design 4).
+    void endHoldIfGone(const std::string& user, long long now) {
+        if (m_.phase == Phase::Hold && user == holdUser_) {
+            m_.holdReason = 0;
+            holdUser_.clear();
+            followRoom(now);
+            out_.log("hold end: they left");
+        }
     }
 
     bool noOtherWithFile() const {
@@ -986,9 +1083,15 @@ private:
             p.position = playerPosNow(s, now);
             p.duration = followDuration_;
             p.playing = s.playing;
-            p.seeking = s.seeking;
+            // apiMinor 0 cannot say "seeking": our own seek still loading counts
+            // as seeking while playing, or the load would look arrived (row 6
+            // would send the target as if we were there) and restart (row 7).
+            p.seeking = s.seeking || (apiMinor_ < 1 && m_.seekLoading && s.playing);
             p.scrubbing = s.scrubbing;
-            p.ended = s.ended;
+            // apiMinor 0 cannot say "ended" either: a pause within 2 s of the end
+            // looks like the end (the same reading as onFollowedState).
+            p.ended = apiMinor_ >= 1 ? s.ended
+                                     : (!s.playing && s.duration > 0 && s.duration - s.position <= 2.0);
         }
         p.stalled = m_.stalledSince != 0;
         p.away = m_.phase == Phase::Away;
@@ -1186,6 +1289,15 @@ private:
     // ------------------------------------------------------------ periodic work
 
     void periodic(long long now) {
+        // A command the player never answered: forget it here too (design 6:
+        // "deadline passed: forget the command and decide again"), not only on
+        // the next media.state — a pending command would otherwise swallow the
+        // user's next action. The late answer re-baselines (haveLast=false); it
+        // is ambiguous, so it is not read as an action.
+        if (m_.cmdKind != 0 && now > m_.cmdDeadline) {
+            commandFailed(m_, now);
+            m_.haveLast = false;
+        }
         // TLS handshake finished?
         if (proto_ == Proto::Connecting && conn_.state() == net::Conn::State::Open) {
             if (conn_.tlsActive() && !conn_.certVerified()) {
@@ -1202,8 +1314,12 @@ private:
         if (proto_ == Proto::Connecting && conn_.state() == net::Conn::State::WaitTlsAnswer) {
             proto_ = Proto::WaitTls;
         }
-        if ((proto_ == Proto::Connecting || proto_ == Proto::WaitTls || proto_ == Proto::WaitHello) &&
-            conn_.state() == net::Conn::State::Failed) {
+        // A failed connection is noticed at once, also when Ready: fail("closed")
+        // empties the input buffer, so nextLine returns 0 and the loss would
+        // otherwise only show at the 12.5 s State timeout.
+        if (conn_.state() == net::Conn::State::Failed &&
+            (proto_ == Proto::Connecting || proto_ == Proto::WaitTls || proto_ == Proto::WaitHello ||
+             proto_ == Proto::Ready)) {
             onConnectionLost(now);
         }
         // Hello reply timeout: 10 s (design 1.5).
@@ -1276,6 +1392,31 @@ private:
         }
         const bool othersHaveFiles = !noOtherWithFile();
         if (reason == SettleReason::Join || reason == SettleReason::Reconnect) {
+            if (reason == SettleReason::Reconnect && m_.holdReason == 1) {
+                // We were holding when the connection dropped (design 4): keep
+                // the hold while another user still has a different video,
+                // or we would lead with our old episode and yank them back.
+                std::string who;
+                double theirDur = 0;
+                for (const auto& kv : users_) {
+                    if (kv.second.hasFile && std::fabs(kv.second.duration - followDuration_) > 0.5) {
+                        who = kv.first;
+                        theirDur = kv.second.duration;
+                        break;
+                    }
+                }
+                if (!who.empty()) {
+                    m_.phase = Phase::Hold;
+                    m_.holdTheirDuration = theirDur;
+                    holdUser_ = who;
+                    firstVideoSinceJoin_ = false;
+                    updateStatus(now);
+                    updateReady(now);
+                    return;
+                }
+                m_.holdReason = 0;  // nobody differs any more: the hold is over
+                holdUser_.clear();
+            }
             // Lead only if nobody had a file when our List arrived (design 4/7).
             if (!leadAtJoin_) {
                 followRoom(now);
@@ -1320,11 +1461,18 @@ private:
         updateReady(now);
     }
 
+    // Design 4 case 3: since our previous video started, another user changed to
+    // one of this length -> follow: they moved first. "They moved first" means
+    // their change reached us BEFORE we opened this video: when both devices
+    // auto-advance to the next episode together, each would otherwise see the
+    // other's change and both would follow (nobody leads, and the room still
+    // holds the old episode's end position). Whoever opened first leads.
     bool anotherUserChangedToThisLength() const {
         for (const auto& kv : users_) {
             const UserInfo& info = kv.second;
             if (!info.hadFile || info.changedAt == 0) continue;
-            if (info.changedAt <= prevFollowOpenedAt_) continue;
+            if (info.changedAt <= prevFollowOpenedAt_) continue;  // not since our previous video
+            if (info.changedAt >= followOpenedAt_) continue;      // we opened first: we lead
             if (std::fabs(info.newDuration - followDuration_) <= 2.5) return true;
         }
         return false;
@@ -1367,7 +1515,13 @@ private:
         m_.roomAt = now;
         m_.roomPaused = true;
         m_.roomSetByMe = true;
-        if (detail::rateOk(m_, Action::Kind::Pause, now)) {
+        // Only command (and record) a pause when the player is actually playing:
+        // a pause command on an already-paused player gets no answering state,
+        // stays pending until its deadline and would swallow the user's next
+        // play (design 6: a command is matched against the answering state).
+        const bool playing = followScreen_ >= 0 && followScreen_ < static_cast<int>(screens_.size()) &&
+                             screens_[followScreen_].open && screens_[followScreen_].playing;
+        if (playing && detail::rateOk(m_, Action::Kind::Pause, now)) {
             detail::recordOwnCommand(m_, 2, 0, now);
             Action a;
             a.kind = Action::Kind::Pause;
@@ -1403,9 +1557,12 @@ private:
             return;
         }
         if (m_.phase != Phase::Away) return;
-        // Headset on again (worn:true): follow the room (CatchUp), no play of our
-        // own, and nothing is a user action for 2 s (design 7).
-        if (appWorn_) {
+        // Headset on again (worn:true AND ticking again): follow the room
+        // (CatchUp), no play of our own, and nothing is a user action for 2 s
+        // (design 7). While the player is still silent the frame loop has simply
+        // stopped (no worn:false came): stay Away, or Away would flap and the
+        // room would never be paused.
+        if (appWorn_ && !silent) {
             m_.phase = Phase::CatchUp;
             m_.catchUpSeeks = 0;
             m_.awayIgnoreUserUntil = now + 2000;
@@ -1496,7 +1653,7 @@ private:
                     case Phase::Wait: text = "Waiting for the others..."; break;
                     case Phase::Hold:
                         text = sp::cleanText(holdUser_, 16) +
-                               " opened another video. Open the same one, or press Leave room, then Join room.";
+                               " opened another video. Open the same one, or leave and join again.";
                         break;
                     case Phase::Away:
                         text = m_.awayPausedRoom ? "Headset off: paused for everyone." : "Headset off.";
@@ -1511,7 +1668,9 @@ private:
             if (homePlain_) text += " Not encrypted (home network).";
             else if (homeUnverified_) text += " Server not verified (home network).";
         }
-        if (text.size() > 120) text = text.substr(0, 120);
+        // The host clips status text to 120 bytes; cut earlier on a codepoint
+        // boundary (cleanText) so a name with ü/é is never split mid-character.
+        if (text.size() > 120) text = sp::cleanText(text, 120);
         out_.status(text, level);
         (void)now;
     }
@@ -1568,6 +1727,9 @@ private:
 
     // Settings (text settings the player saves for us).
     std::string setRoom_, setName_, setServer_ = "syncplay.pl:8999", setPassword_;
+    // The values the player last told us (an answer to our settings.set echoes
+    // all text settings; only a change against these is a user change).
+    std::string lastPlayerRoom_, lastPlayerName_, lastPlayerServer_, lastPlayerPassword_;
 
     bool joined_ = false;
     bool sessionEstablished_ = false;
