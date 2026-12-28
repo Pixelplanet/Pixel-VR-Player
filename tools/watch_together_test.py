@@ -29,6 +29,9 @@ Parts:
              scrubbing, headset off and back
   joinmid    a join in the middle of the film
   restart    the server is restarted mid-session
+  findings   end-to-end scenarios of the first review's findings
+  hold       end-to-end scenarios of the second review's findings (hold over a
+             restart, holds that must end, next episode on a not-selected screen)
   auth       wrong password, no encryption, wrong/expired/foreign certificates
   fake       a fake server sends garbage, huge lines, wrong types, NaN, floods
   privacy    vault/private/music/clip/picture/web/short: nothing is sent;
@@ -41,6 +44,7 @@ import argparse
 import json
 import os
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -408,6 +412,7 @@ class SimPlayer:
         self.control_q = []         # control messages waiting to be applied
         self.controls = []         # (t, msg) all controls ever received
         self.screens = {}           # screen -> dict(state)
+        self.media_serial = 0       # the host numbers every opened video (mediaSerial_)
         self.ticking = True
         self.worn = True
         # The player's saved text settings; the real host answers every
@@ -506,15 +511,25 @@ class SimPlayer:
     def open_video(self, screen=0, media=None, pos=0.0, playing=True, duration=600.0,
                    fileName="film.mp4", title="Film", source="local", private=False,
                    content=None, vault=False, projection="flat", stereo="mono"):
-        media = media or ("m%d" % (len(self.screens) + 1 + screen * 10))
         st = {"media": media, "open": True, "pos": pos, "playing": playing, "duration": duration,
               "fileName": fileName, "title": title, "loading_until": 0.0, "seek_target": 0.0,
               "stall_until": 0.0, "scrubbing": False, "seeking": False, "ended": False,
               "buffering": False, "last_clock": mono_ms(), "pos_at": mono_ms(),
               "loading_from": 0.0, "stall_from": 0.0}
         with self.lock:
+            self.media_serial += 1
+            if not media:
+                media = "m%d" % self.media_serial
+            st["media"] = media
+            old = self.screens.get(screen)
+            # plugin_host.cpp update(): a new video on a screen closes the old one
+            # first (reason "replaced"), then media.open follows in the same pass.
+            replaced = bool(old and old.get("open") and old.get("media") != media)
+            old_media = old.get("media") if replaced else None
             self.screens[screen] = st
         self.secrets += [fileName, title]
+        if replaced:
+            self.send({"type": "media.close", "screen": screen, "media": old_media, "reason": "replaced"})
         msg = {"type": "media.open", "screen": screen, "media": media, "private": private,
                "fileName": fileName, "title": title, "source": source, "duration": duration,
                "projection": projection, "stereo": stereo, "sidecars": []}
@@ -2644,6 +2659,229 @@ def part_findings(ctx):
     return ok, notes
 
 
+# --------------------------------------------------------------------------- second review
+
+def part_hold(ctx):
+    """Scenarios of the second review: a hold over a server restart must not move
+    the other side (both reconnect orders), a hold must end when our video was
+    closed or in the settle while the other changed or left, and the next episode
+    on a not-selected screen must keep sharing. Each runs against the official
+    local server."""
+    notes = []
+    ok = True
+    server = ctx.start_server()
+    proxy = Proxy(ctx.port(), server.port)
+    ctx.cleanup(proxy.close)
+    addr = "127.0.0.1:%d" % proxy.local_port
+
+    def scenario(name, fn):
+        nonlocal ok
+        try:
+            sok, sn = fn()
+        except Exception:
+            sok, sn = False, ["exception:\n" + traceback.format_exc()[-1200:]]
+        log("  hold/%s: %s" % (name, "PASS" if sok else "FAIL"))
+        for n in sn:
+            notes.append("%s: %s" % (name, n))
+        if not sok:
+            ok = False
+
+    def _pair(room, pos=100.0, playing=False, duration=600.0, fileName="film.mp4", addr_=None):
+        a = _mkplayer(ctx, "Alice", room, addr_ or addr, api_minor=1)
+        b = _mkplayer(ctx, "Bob", room, addr_ or addr, api_minor=1)
+        for p in (a, b):
+            p.open_video(pos=pos, playing=playing, duration=duration, fileName=fileName)
+        time.sleep(0.3)
+        _join(a)
+        _join(b)
+        time.sleep(6)
+        return a, b
+
+    def _start_hold(a, b):
+        """B opens another video (longer than the film, B far into it); A must
+        hold. Returns False when it did not."""
+        b.open_video(pos=542.0, playing=False, duration=900.0, fileName="other.mp4", media="other1")
+        return bool(wait_for(lambda: has_log(a, "hold: other video"), 6))
+
+    def sc_holdrestart():
+        """Finding 1: the server restarts while A holds for B's other video.
+        Neither side may be sought afterwards (to 0:00 or to the old episode)."""
+        server2 = ctx.start_server()
+        addr2 = "127.0.0.1:%d" % server2.port
+        a, b = _pair("f-hrst-%d" % server2.port, addr_=addr2)
+        if not _start_hold(a, b):
+            return False, ["the hold did not start"]
+        time.sleep(2)
+        t = MONO()
+        server2.restart()
+        ra = wait_for(lambda: count_log(a, "hello done") >= 2, 30)
+        rb = wait_for(lambda: count_log(b, "hello done") >= 2, 30)
+        if not ra or not rb:
+            return False, ["no reconnect after the restart: a=%s b=%s" % (bool(ra), bool(rb))]
+        time.sleep(8)  # both settles end and the sync decision runs
+        aseeks = _seeks_since(a, t)
+        bseeks = _seeks_since(b, t)
+        apos, bpos = a.pos(), b.pos()
+        sn = ["seeks after restart: a=%s b=%s; pos a=%.1f b=%.1f"
+              % ([round(x, 1) for x in aseeks], [round(x, 1) for x in bseeks], apos, bpos)]
+        sok = True
+        if any(x < 60 for x in aseeks) or apos < 60:
+            sok = False
+            sn.append("FAIL: A was moved from 100 after the restart")
+        if any(x < 400 for x in bseeks) or bpos < 400:
+            sok = False
+            sn.append("FAIL: B was yanked from 542 after the restart (seeks %s, pos %.1f)"
+                      % ([round(x, 1) for x in bseeks], bpos))
+        return sok, sn
+
+    def sc_holdrestart1():
+        """Finding 1, deterministic order: B's plugin is stopped during the
+        restart, so A reconnects alone and leads; B must still not be sought."""
+        server2 = ctx.start_server()
+        addr2 = "127.0.0.1:%d" % server2.port
+        a, b = _pair("f-hrs1-%d" % server2.port, addr_=addr2)
+        if not _start_hold(a, b):
+            return False, ["the hold did not start"]
+        time.sleep(2)
+        t = MONO()
+        os.kill(b.p.pid, signal.SIGSTOP)  # B's reconnect comes only after A led
+        try:
+            server2.restart()
+            ra = wait_for(lambda: count_log(a, "hello done") >= 2, 30)
+            if not ra:
+                return False, ["A did not reconnect"]
+            time.sleep(5)  # A's settle ends: A leads alone
+        finally:
+            os.kill(b.p.pid, signal.SIGCONT)
+        rb = wait_for(lambda: count_log(b, "hello done") >= 2, 30)
+        if not rb:
+            return False, ["B did not reconnect"]
+        time.sleep(8)
+        aseeks = _seeks_since(a, t)
+        bseeks = _seeks_since(b, t)
+        apos, bpos = a.pos(), b.pos()
+        sn = ["A seeks=%s; B seeks=%s; pos a=%.1f b=%.1f; status b=%r"
+              % ([round(x, 1) for x in aseeks], [round(x, 1) for x in bseeks], apos, bpos,
+                 b.last_status())]
+        sok = True
+        if any(x < 60 for x in aseeks) or apos < 60:
+            sok = False
+            sn.append("FAIL: A was moved from 100 after the restart")
+        if any(x < 400 for x in bseeks) or bpos < 400:
+            sok = False
+            sn.append("FAIL: B was yanked from 542 to the room (seeks %s, pos %.1f)"
+                      % ([round(x, 1) for x in bseeks], bpos))
+        return sok, sn
+
+    def sc_holdclose():
+        """Finding 2, repro 1: A holds, A closes the video, B returns to the
+        film, A reopens the film — the hold must end (not stick for good)."""
+        a, b = _pair("f-hc-%d" % server.port, playing=True)
+        if not _start_hold(a, b):
+            return False, ["the hold did not start"]
+        time.sleep(1)
+        a.close_video()  # A closes its video while holding
+        time.sleep(1)
+        b.open_video(pos=50.0, playing=True, duration=600.0, fileName="film.mp4", media="film2")
+        time.sleep(1)
+        a.open_video(pos=0.0, playing=True, duration=600.0, fileName="film.mp4", media="film3")
+        time.sleep(7)  # A's settle ends
+        stuck = "opened another video" in a.last_status()
+        t = MONO()
+        b.user_seek(200.0)
+        got = wait_for(lambda: a.control_count(t, "seek") > 0, 10)
+        sn = ["stuck=%s status=%r; A seek after B's skip=%s" % (stuck, a.last_status(), bool(got))]
+        sok = (not stuck) and bool(got)
+        if stuck:
+            sn.append("FAIL: the hold stuck after A reopened the film B returned to")
+        if not got:
+            sn.append("FAIL: B's skip did not reach A (A still holds)")
+        return sok, sn
+
+    def sc_holdgone():
+        """Finding 2, repro 2: A holds, A closes the video, B leaves, A opens any
+        video — A must not hold for someone who is gone."""
+        a, b = _pair("f-hg-%d" % server.port, playing=True)
+        if not _start_hold(a, b):
+            return False, ["the hold did not start"]
+        time.sleep(1)
+        a.close_video()
+        time.sleep(1)
+        b.send({"type": "action", "action": "leave"})
+        time.sleep(2)  # A sees B leave while Idle (endHoldIfGone only acts in Hold)
+        t = MONO()
+        leads = count_log(a, "lead")
+        a.open_video(pos=0.0, playing=True, duration=450.0, fileName="third.mp4", media="third1")
+        time.sleep(6)  # A's settle ends
+        stuck = "opened another video" in a.last_status()
+        led = count_log(a, "lead") > leads
+        sn = ["stuck=%s led=%s status=%r" % (stuck, led, a.last_status())]
+        sok = (not stuck) and led
+        if stuck:
+            sn.append("FAIL: A holds for a user who has left")
+        if not led:
+            sn.append("FAIL: A did not lead its new video alone")
+        return sok, sn
+
+    def sc_holdsettle():
+        """Finding 2, repro 3: B returns to the film during A's settle; A must
+        judge the hold by B's current video, not by the stale held length."""
+        a, b = _pair("f-hs-%d" % server.port, playing=True)
+        if not _start_hold(a, b):
+            return False, ["the hold did not start"]
+        time.sleep(1)
+        a.open_video(pos=0.0, playing=True, duration=450.0, fileName="third.mp4", media="third1")
+        time.sleep(4)  # A's settle ends: A still holds for B's other video
+        a.open_video(pos=0.0, playing=True, duration=600.0, fileName="film.mp4", media="film3")
+        time.sleep(1)
+        b.open_video(pos=50.0, playing=True, duration=600.0, fileName="film.mp4", media="film2")
+        time.sleep(6)  # A's settle ends (B returned during it)
+        stuck = "opened another video" in a.last_status()
+        t = MONO()
+        b.user_seek(200.0)
+        got = wait_for(lambda: a.control_count(t, "seek") > 0, 10)
+        sn = ["stuck=%s status=%r; A seek after B's skip=%s" % (stuck, a.last_status(), bool(got))]
+        sok = (not stuck) and bool(got)
+        if stuck:
+            sn.append("FAIL: the hold stuck although B returned to the film during A's settle")
+        if not got:
+            sn.append("FAIL: B's skip did not reach A (A still holds)")
+        return sok, sn
+
+    def sc_nextscreen():
+        """Finding 5: the followed screen moves to the next episode while another
+        screen is selected — A must keep following (the host sends close+open)."""
+        a, b = _pair("f-ns-%d" % server.port, playing=True)
+        # a second video on screen 1, and screen 1 becomes the selected one
+        a.open_video(screen=1, pos=0.0, playing=False, duration=600.0, fileName="other.mp4", media="scr1")
+        a.send({"type": "screens", "screens": [{"screen": 0, "selected": False},
+                                               {"screen": 1, "selected": True}]})
+        time.sleep(1)
+        t = MONO()
+        leads = count_log(a, "lead")
+        # screen 0 moves to the next episode (close "replaced" + open, like the host)
+        a.open_video(screen=0, pos=0.0, playing=True, duration=620.0, fileName="ep2.mp4", media="ep2")
+        time.sleep(7)
+        st = a.last_status()
+        pauses = a.control_count(t, "pause")
+        led = count_log(a, "lead") > leads
+        sn = ["status=%r; A pause controls=%d led=%s" % (st, pauses, led)]
+        sok = ("Open a video" not in st) and pauses > 0 and led
+        if "Open a video" in st:
+            sn.append("FAIL: A stopped following the next episode on the not-selected screen")
+        if pauses == 0 or not led:
+            sn.append("FAIL: A never led the new episode (no pause control, no lead log)")
+        return sok, sn
+
+    scenario("holdrestart", sc_holdrestart)
+    scenario("holdrestart1", sc_holdrestart1)
+    scenario("holdclose", sc_holdclose)
+    scenario("holdgone", sc_holdgone)
+    scenario("holdsettle", sc_holdsettle)
+    scenario("nextscreen", sc_nextscreen)
+    return ok, notes
+
+
 # --------------------------------------------------------------------------- main
 
 PARTS = {
@@ -2654,6 +2892,7 @@ PARTS = {
     "joinmid": part_joinmid,
     "restart": part_restart,
     "findings": part_findings,
+    "hold": part_hold,
     "auth": part_auth,
     "fake": part_fake,
     "privacy": part_privacy,

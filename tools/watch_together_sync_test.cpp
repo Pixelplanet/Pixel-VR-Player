@@ -1,10 +1,12 @@
 // Pure tests for the Watch Together sync decision (docs/WATCH_TOGETHER.md
 // section 6): every row of the table, both sides of each limit, the cooldown,
-// the give-up, the rate limit, report() and the user-action detection.
+// the give-up, the rate limit, report() and the user-action detection. Also the
+// room-name word list (words.hpp): size, order and no homophone pairs.
 // No I/O, no network. Build: g++ -std=c++20 -Wall -Wextra -o /tmp/sync_test
 // tools/watch_together_sync_test.cpp && /tmp/sync_test
 
 #include "../plugins/watch-together/sync.hpp"
+#include "../plugins/watch-together/words.hpp"
 
 #include <cstdio>
 #include <cmath>
@@ -679,6 +681,39 @@ static void seekLoadingAndTime() {
     commandFailed(m5, 1600);
     CHECK(m5.seekLoading);
     CHECK(m5.seekTarget == 300);
+    // a pause during the load must not be measured as seek time (the wait is
+    // the pause, not the seek; review finding): the room pauses while the seek
+    // is still loading, a paused screen sends no samples, play resumes 20 s later
+    Memory m6 = syncedMemory();
+    m6.seekTime = 1.0;
+    detail::recordOwnCommand(m6, 3, 300, 1000, true);
+    detectUserAction(m6, sample(300, true, 1100), 1100, false, false);  // seek seen
+    CHECK(m6.seekLoading);
+    detectUserAction(m6, sample(300, true, 2000), 2000, false, false);  // still loading
+    detectUserAction(m6, sample(300, false, 3000), 3000, false, false);  // paused mid-load
+    CHECK(m6.seekLoading);
+    CHECK(!m6.seekWhilePlaying);  // this seek measures nothing now
+    // no samples while paused; play resumes and the position moves past the target
+    detectUserAction(m6, sample(300, true, 23000), 23000, false, false);
+    detectUserAction(m6, sample(300.5, true, 23200), 23200, false, false);
+    CHECK(!m6.seekLoading);
+    CHECK(std::fabs(m6.seekTime - 1.0) < 1e-9);  // the ~22 s were not measured
+    // the same with a short pause, the load ending by the position moving past
+    Memory m7 = syncedMemory();
+    m7.seekTime = 1.0;
+    detail::recordOwnCommand(m7, 3, 300, 1000, true);
+    detectUserAction(m7, sample(300, true, 1100), 1100, false, false);
+    detectUserAction(m7, sample(300, false, 2000), 2000, false, false);  // paused mid-load
+    detectUserAction(m7, sample(300, true, 5000), 5000, false, false);   // play again
+    detectUserAction(m7, sample(300.5, true, 5200), 5200, false, false);  // load ends
+    CHECK(!m7.seekLoading);
+    CHECK(std::fabs(m7.seekTime - 1.0) < 1e-9);  // 4.2 s incl. the pause: not measured
+    // a seek that is never paused still measures (control)
+    Memory m8 = syncedMemory();
+    detail::recordOwnCommand(m8, 3, 300, 1000, true);
+    detectUserAction(m8, sample(300, true, 1100), 1100, false, false);
+    detectUserAction(m8, sample(300.5, true, 3100), 3100, false, false);
+    CHECK(std::fabs(m8.seekTime - 2.1) < 0.01);
 }
 
 static void newsAndFailures() {
@@ -766,6 +801,44 @@ static void roomPosNowTest() {
     CHECK(roomPosNow(m2, 3000) == 0);
 }
 
+static void wordList() {
+    // The room-name list (words.hpp): 1024 short lower-case words, sorted and
+    // unique, and no two that sound the same — a name is read aloud and typed
+    // as heard (review finding). The pairs below were checked against the CMU
+    // pronouncing dictionary; one member of each is in the list, the other must
+    // never be added while it is there.
+    CHECK(sizeof(kWords) / sizeof(kWords[0]) == 1024);
+    for (size_t i = 0; i < sizeof(kWords) / sizeof(kWords[0]); ++i) {
+        const std::string w = kWords[i];
+        CHECK(w.size() >= 3 && w.size() <= 5);
+        bool lower = true;
+        for (char c : w) {
+            if (c < 'a' || c > 'z') lower = false;
+        }
+        CHECK(lower);
+        if (i) CHECK(std::string(kWords[i - 1]) < w);  // sorted, no duplicates
+    }
+    static const char* const kHomophonePairs[][2] = {
+        {"beat", "beet"},   {"break", "brake"}, {"cash", "cache"}, {"doe", "dough"},
+        {"maze", "maize"},  {"mat", "matte"},   {"altar", "alter"}, {"ant", "aunt"},
+        {"arc", "ark"},     {"ball", "bawl"},   {"base", "bass"},   {"beach", "beech"},
+        {"birth", "berth"}, {"board", "bored"},  {"cord", "chord"},  {"creek", "creak"},
+        {"eye", "aye"},     {"gate", "gait"},    {"heel", "heal"},   {"ink", "inc"},
+        {"isle", "aisle"},  {"jam", "jamb"},     {"jeans", "genes"}, {"levee", "levy"},
+        {"light", "lite"},  {"load", "lode"},    {"mold", "mould"},  {"pail", "pale"},
+        {"plain", "plane"}, {"plum", "plumb"},   {"rest", "wrest"},  {"seed", "cede"},
+        {"scene", "seen"},  {"skull", "scull"},  {"stake", "steak"}, {"style", "stile"},
+        {"sum", "some"},    {"sun", "son"},      {"surge", "serge"}, {"tail", "tale"},
+        {"tea", "tee"},     {"team", "teem"},    {"tide", "tied"},   {"tough", "tuff"},
+        {"waist", "waste"}, {"wave", "waive"},   {"wet", "whet"},    {"wood", "would"},
+    };
+    for (const auto& pair : kHomophonePairs) {
+        const bool first = allListWords(pair[0]);
+        const bool second = allListWords(pair[1]);
+        CHECK(!(first && second));  // both in the list: a name could be typed wrong
+    }
+}
+
 int main() {
     row1();
     row2();
@@ -785,6 +858,7 @@ int main() {
     newsAndFailures();
     endedCatchUp();
     roomPosNowTest();
+    wordList();
     std::printf("%s: %d checks, %d failures\n", failures ? "FAIL" : "PASS", checks, failures);
     return failures ? 1 : 0;
 }
