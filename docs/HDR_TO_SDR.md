@@ -43,7 +43,8 @@ the same matrix and worked numbers. It shares the EETF from memory, so it says n
 | Music cards, cover art, pictures, web pages | `composeCardFrame`, `cover_art.cpp`, `picture_decoder.cpp`, `updateWebFrame` | none: SDR. HDR still pictures are out of scope |
 | Black-bar and stereo detection | `letterbox.cpp`, `stereo_detect.cpp` | none: analysis only |
 
-The CPU pictures use `sws_scale` to **RGB48** (HDR only: matrix BT.2020 **and the frame's range**, both set by
+The CPU pictures use `sws_scale` to **RGB48** (HDR only: the matrix the screen decodes with — the frame's tag, else
+the stream's, else BT.2020 for an HDR picture, `hdrMatrixColorspace` — **and the frame's range**, both set by
 `sws_setColorspaceDetails`), then the curves. SDR frames take today's `sws_scale` call, unchanged. (FFmpeg 8.0 here: its
 10-bit limited-range expansion has a ~0.37 % slope quirk — Y=940 maps to 65283, not 65535 — worth up to ~1.3 output
 codes; accepted.)
@@ -177,7 +178,8 @@ line inside `#ifdef HDR`.
 
 **Lifetime:** `destroyYcbcr` frees the hardware pipelines. It also runs when a slot goes from software to hardware
 frames, so it must not leave the software path with freed curves, resolve image or pipelines. The curve texture lives
-in `VideoSlot`.
+in `VideoSlot` and is destroyed only at slot teardown, after `destroyYcbcr` — never with the video resources: the HDR
+pipelines built on the curve set layout and its immutable sampler live on across a software detour.
 
 **Per converted pixel:** 7 curve fetches (HLG 8), the decoder fetch as today, no `pow` / `exp` / `log`; 8 `sqrt` on
 scalars (HLG 10) for `x4`, a few divisions in the soft limit.
@@ -253,7 +255,8 @@ written for an imported image, so this is its own small recording (the upload co
 ## 6. Tags and changes
 
 `VideoFrame` and `DrmVideoFrame` get `HdrInfo { transfer (none / PQ / HLG); bool bt2020; int peak }`, default none.
-One function fills it (and picks the matrix), used by `process_video` and `FrameStep`'s `Decoder::convert`.
+One function fills it, and `hdrMatrixColorspace` picks the matrix, used by `process_video`, `FrameStep`'s
+`Decoder::convert` and the CPU pictures (`scaleVideoToRgba`).
 `Nv12Frame` gets it too. `DmabufCopier` copies the whole struct, so stepping copies keep it.
 
 - **Transfer and primaries.** PQ = `smpte2084`, HLG = `arib-std-b67`; anything else is SDR. Software decoder: the
@@ -261,9 +264,12 @@ One function fills it (and picks the matrix), used by `process_video` and `Frame
   the driver's values, and V4L2 has no HLG value at all).
 - **SEI 147 wins over the header.** An HLG file may say "BT.2020 10-bit" in the header and "really HLG" in SEI 147
   (alternative transfer). Checked with FFmpeg 7.1 and an x265 clip: the stream says `bt2020-10`, software frames say
-  `arib-std-b67`. So on hardware the stream tag alone would leave it pale.
+  `arib-std-b67`. So on hardware the stream tag alone would leave it pale. The override (`hdrApplyHlgSei`) also
+  re-evaluates the primaries with HLG: untagged primaries become BT.2020 (before, `bt2020` was computed while the
+  transfer was still "none" and stayed false).
 - Primaries untagged with PQ / HLG: BT.2020. PQ tagged BT.709: skip step 3. Other tags: treat as BT.709.
-- Matrix untagged with PQ / HLG: BT.2020, whatever the size (today's guess needs 10-bit UHD).
+- Matrix untagged with PQ / HLG: BT.2020, whatever its size; untagged SDR keeps today's guess (10-bit UHD: BT.2020,
+  else BT.709). The CPU pictures use the same rule, not the primaries', so thumbnails and the screen agree.
 - **Peak**, first found: stream side data (`MASTERING_DISPLAY_METADATA`, `CONTENT_LIGHT_LEVEL`: MKV / MP4 boxes);
   the first frame's side data (software decoders only); for HEVC on hardware, SEI 137 / 144 in the first packets
   (extend the `fpsei` scan, which today reads only payload 45, only at 40 fps and more; also read 147). Else 1000.
@@ -277,13 +283,14 @@ One function fills it (and picks the matrix), used by `process_video` and `Frame
 - **Playlists, gapless:** every frame carries its own tags and the default is none, so SDR files and cards after an
   HDR film are untouched. **Three screens:** each has its own tags and curve texture.
 - **Switch or brightness changed**: `setHdrConversion` marks every slot's curves dirty and bumps `frameSerial_`; the
-  curves are rebuilt and the resolve re-run **on the next frame that screen is given** (a playing film: its next frame;
-  a paused one: when it is next presented, e.g. unpaused or after a seek). A held picture keeps its old conversion until
-  then — re-resolving held frames inside the setting call would mean recording the upload command buffer outside the
-  frame loop, which the code does not do (the design asked for an instant re-resolve while paused; this is the one
-  place the build chose not to). Off = today's pipelines on that next frame. A direct screen (`directMode`) has nothing
-  to resolve: it picks the change up on its next draw. The 2D-to-3D input and the hover preview read both settings the
-  next time they are asked for, so they follow at once.
+  curves are rebuilt and the resolve re-run **on the next frame that screen is given** (a playing film: its next frame).
+  A **held hardware picture** (a paused film, its decoder image still imported) is re-resolved **in the setting call
+  itself** — App::run calls it on the frame thread, the same thread that presents and renders, so the change shows at
+  once, which is the natural way to compare brightness steps. A **direct screen** (`directMode`) has nothing to
+  resolve: the call updates `hdrConvert` and the curves, and it picks the change up on its next draw. A held
+  **software** picture, or one released for a seek, keeps its old conversion until its next frame (its decoder image
+  is not kept around to re-resolve from). Off = today's pipelines from then on. The 2D-to-3D input and the hover
+  preview read both settings the next time they are asked for, so they follow at once.
 - **BT.2020 without a PQ / HLG tag** is SDR: today its wide colours are shown as BT.709 (a bit less colourful). Leave it.
 - Chroma position stays "midpoint" as today (HDR10 is usually top-left: half a pixel of colour; not this change).
 - Log one line without names: transfer, primaries, peak, and where the peak came from.
@@ -331,20 +338,25 @@ them.
   grey (equal channels).
 - Peak rules: missing, 0, 50, 10000, 65535, MaxCLL above the mastering maximum.
 - Tags from generated clips: HDR10 and HLG in MKV / MP4 (`setparams=...` then libx265), with and without
-  master-display / max-cll (checks the SEI scan), and an SDR BT.2020 clip that must stay "none". Dolby Vision: the
-  detection function with made-up records (no clip can be made).
+  master-display / max-cll (checks the SEI scan), a PQ clip with **no matrix tag** (decoded as BT.2020 whatever its
+  size), an SEI 147 clip whose header has **no primaries tag** (the stream's primaries become BT.2020 with HLG), and
+  an SDR BT.2020 clip that must stay "none". Dolby Vision: the detection function with made-up records (no clip can be
+  made). The matrix rule and the SEI 147 override are also unit-tested with made-up frames and parameters.
 - Rendering, as built in `tools/hdr_render_test.cpp` (runs on any Vulkan device): the real renderer, every picture the
   compositor would get read back and compared with the CPU conversion. Covered: the software path (PQ grey, HLG grey,
   colour bars, the three brightness steps, the setting off, an SDR frame bit for bit identical with the setting on and
-  off); the hardware path through the P010 hook below (PQ grey, colour bars, the setting off, a tag-less P010 frame bit
-  for bit identical); the direct 360 sphere (PQ grey, the setting off). Lavapipe has no DRM modifiers, so
-  `updateVideoDmabuf` is split into "import" and `presentVideoImage`, and the test hands in an uploaded P010 image
-  through `updateVideoP010Test` (`PIXELVR_P010_TEST=1` enables the YCbCr conversion without the dma-buf extensions) —
-  lavapipe samples it fine. Not covered: the half-size resolve, the 1 / 4 / 8-tap footprints as such, glass / glow /
-  180 software drawables. Note: lavapipe's sampler conversion sits about 2 codes below the ideal decode, so the
-  hardware-path tolerances allow that (a missing conversion is ~80 codes off).
-- Switch off / on / brightness: verified on the next presented frame (section 6); a held paused picture keeps its old
-  conversion until then.
+  off); the hardware path through the P010 hook below (PQ grey, colour bars, the three brightness steps, the setting
+  off, a tag-less P010 frame bit for bit identical, hardware -> software -> hardware on one screen with the curve
+  objects checked to survive the detour); a paused frame re-resolved at full size when the screen grows (HDR and SDR);
+  the direct 360 sphere (PQ grey, HLG grey, PQ red through the BT.2020 matrix, the setting off). Lavapipe has no DRM
+  modifiers, so `updateVideoDmabuf` is split into "import" and `presentVideoImage`, and the test hands in an uploaded
+  P010 image through `updateVideoP010Test` (`PIXELVR_P010_TEST=1` enables the YCbCr conversion without the dma-buf
+  extensions) — lavapipe samples it fine. `PIXELVR_TEST_VALIDATION=1` adds the Khronos validation layer when it is
+  installed. Not covered: the 1 / 4 / 8-tap footprints as such, glass / glow / 180 software drawables. Note: lavapipe's
+  sampler conversion sits about 2 codes below the ideal decode, so the hardware-path tolerances allow that (a missing
+  conversion is ~80 codes off).
+- Switch off / on / brightness: verified on the next presented frame and, for a held hardware picture, in the setting
+  call itself (section 6); a held software picture keeps its old conversion until its next frame.
 - **SDR unchanged:** existing `.spv` files byte-identical (checked after every step); an SDR frame reads back the same
   with the switch on and off, on both paths; an SDR thumbnail is byte-identical (`picture_test`). All `music_shimmer_test`
   modes pass in the full suite (they render SDR pictures; there is no HDR-specific golden mode).

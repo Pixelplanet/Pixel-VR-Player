@@ -128,6 +128,27 @@ namespace pixelvr {
 XrContext::~XrContext() = default;
 bool XrContext::vulkanGraphicsRequirements(XrGraphicsRequirementsVulkan2KHR&) { return true; }
 bool XrContext::createVulkanInstance(const VkInstanceCreateInfo& ci, VkInstance& out, VkResult& r) {
+    // PIXELVR_TEST_VALIDATION=1 adds the Khronos validation layer when it is installed, so the
+    // descriptor / layout mistakes the picture checks cannot see (a set bound to a layout built
+    // on a destroyed set layout, a draw reading a set never written) fail loudly instead of
+    // drawing garbage that happens to look right on lavapipe.
+    if (std::getenv("PIXELVR_TEST_VALIDATION")) {
+        uint32_t n = 0;
+        vkEnumerateInstanceLayerProperties(&n, nullptr);
+        std::vector<VkLayerProperties> props(n);
+        vkEnumerateInstanceLayerProperties(&n, props.data());
+        std::vector<const char*> layers;
+        for (const VkLayerProperties& p : props) {
+            if (std::strcmp(p.layerName, "VK_LAYER_KHRONOS_validation") == 0) layers.push_back(p.layerName);
+        }
+        if (!layers.empty()) {
+            VkInstanceCreateInfo ci2 = ci;
+            ci2.enabledLayerCount = static_cast<uint32_t>(layers.size());
+            ci2.ppEnabledLayerNames = layers.data();
+            r = vkCreateInstance(&ci2, nullptr, &out);
+            return r == VK_SUCCESS;
+        }
+    }
     r = vkCreateInstance(&ci, nullptr, &out);
     return r == VK_SUCCESS;
 }
@@ -804,6 +825,175 @@ int main(int argc, char** argv) {
         }
     }
 
+    // --- Hardware path, the brightness setting: every converted frame rebuilds the curves ------
+    // (setHdrConversion only marks them dirty; before, nothing on this path read the mark, so
+    // Darker / Brighter did nothing for a hardware-decoded film.)
+    {
+        constexpr int W = 320, H = 180;
+        std::vector<uint16_t> y16(static_cast<std::size_t>(W) * H, p010(573));
+        std::vector<uint16_t> uv16(static_cast<std::size_t>(W) * (H / 2), p010(512));
+        const HdrInfo hdr{HdrInfo::Transfer::Pq, true, 1000};
+        float seen[3] = {0, 0, 0}, want[3] = {0, 0, 0};
+        bool ok = true, ran = false;
+        for (int i = 0; i < 3 && ok; ++i) {
+            const float gain = i == 0 ? 0.75f : (i == 1 ? 1.0f : 1.5f);
+            Shot s;
+            if (!shootP010(W, H, y16, uv16, 9, false, hdr, gain, s)) {
+                if (!ran) {
+                    std::printf("SKIP  no P010 sampling on this device\n");
+                    ++g_skipped;
+                }
+                ok = false;
+                break;
+            }
+            ran = true;
+            float w[3];
+            expectedP010(573, 512, 512, 9, false, hdr, gain, w);
+            const uint8_t* q = centerOf(s);
+            seen[i] = q[0];
+            want[i] = w[0];
+            if (std::fabs(static_cast<double>(q[0]) - w[0]) > 4.0) ok = false;
+        }
+        if (ran) {
+            check(ok, "hardware path, HDR Brightness Darker / Normal / Brighter each match the CPU (seen " +
+                          std::to_string(seen[0]) + " / " + std::to_string(seen[1]) + " / " + std::to_string(seen[2]) +
+                          ", want " + std::to_string(want[0]) + " / " + std::to_string(want[1]) + " / " +
+                          std::to_string(want[2]) + ")");
+            check(ok && seen[0] < seen[1] && seen[1] < seen[2],
+                  "hardware path, Darker is darker than Normal, Normal than Brighter (seen " +
+                      std::to_string(seen[0]) + " / " + std::to_string(seen[1]) + " / " + std::to_string(seen[2]) + ")");
+        }
+    }
+
+    // --- Hardware -> software -> hardware on one screen: the curves outlive the detour ---------
+    // (destroyVideoResources used to free them while the HDR pipelines built on their set layout
+    // and immutable sampler lived on; the next hardware frame bound a new curve set to the stale
+    // layout — a validation-layer crash, and unknown behaviour on a real driver.)
+    {
+        constexpr int W = 320, H = 180;
+        std::vector<uint16_t> y16(static_cast<std::size_t>(W) * H, p010(573));
+        std::vector<uint16_t> uv16(static_cast<std::size_t>(W) * (H / 2), p010(512));
+        const HdrInfo hdr{HdrInfo::Transfer::Pq, true, 1000};
+        Shot a, b;
+        if (!shootP010(W, H, y16, uv16, 9, false, hdr, 1.0f, a)) {
+            std::printf("SKIP  no P010 sampling on this device\n");
+            ++g_skipped;
+        } else {
+            const VkImage curvesBefore = r.hdrCurveImageForTest(kSlot);
+            const VkDescriptorSetLayout layoutBefore = r.hdrCurveSetLayoutForTest(kSlot);
+            // A software SDR picture on the same screen (a music card, a software-decoded clip),
+            // at another size, so the slot's video resources are recreated.
+            Frame sw;
+            sw.w = 160;
+            sw.h = 90;
+            sw.y.assign(static_cast<std::size_t>(sw.w) * sw.h, 100);
+            sw.uv.assign(static_cast<std::size_t>(sw.w) * (sw.h / 2), 128);
+            sw.hdr = HdrInfo{};
+            r.updateVideoTexture(sw.w, sw.h, sw.y.data(), sw.uv.data(), sw.colorspace, sw.fullRange, kSlot, sw.hdr);
+            for (int i = 0; i < 3; ++i) rig.frame();
+            check(curvesBefore != VK_NULL_HANDLE && r.hdrCurveImageForTest(kSlot) == curvesBefore &&
+                      r.hdrCurveSetLayoutForTest(kSlot) == layoutBefore,
+                  "the HDR curves survive a software detour on the same screen (image and set layout unchanged)");
+            // Back to the hardware frame, the same format and tags as before the detour.
+            const bool okB = shootP010(W, H, y16, uv16, 9, false, hdr, 1.0f, b);
+            float want[3];
+            expectedP010(573, 512, 512, 9, false, hdr, 1.0f, want);
+            const uint8_t* q = okB ? centerOf(b) : nullptr;
+            check(okB && q && std::fabs(static_cast<double>(q[0]) - want[0]) <= 4.0,
+                  "hardware -> software -> hardware on one screen keeps the conversion (" +
+                      (q ? std::to_string(q[0]) : std::string("no picture")) + " want " + std::to_string(want[0]) +
+                      ")");
+        }
+    }
+
+    // --- A paused frame, then the screen grows: the held frame is re-resolved at full size -----
+    // (createResolveTarget clears resolveHolds; this path must set it again — otherwise the
+    // screen is drawn from a descriptor set a hardware-only slot never wrote — and it must run
+    // only for a hardware frame, whose imported image is what it re-resolves from.)
+    {
+        constexpr int W = 2048, H = 1024;
+        const HdrInfo hdr{HdrInfo::Transfer::Pq, true, 1000};
+        const VulkanRenderer::ScreenPlacement saved = r.screenPlacement(kSlot);
+        VulkanRenderer::ScreenPlacement place = saved;
+        place.scale = 0.5f;
+        r.setScreenPlacement(kSlot, place);
+        for (int i = 0; i < 2; ++i) rig.frame();  // the layer's wantW settles at the small size
+        // A 1-pixel checkerboard of PQ black and PQ 203 cd/m2 grey: at half resolve every output
+        // pixel averages a 2x2 block (flat mid grey); re-resolved at full size it is sharp again.
+        std::vector<uint16_t> y16(static_cast<std::size_t>(W) * H);
+        for (int y = 0; y < H; ++y)
+            for (int x = 0; x < W; ++x) y16[static_cast<std::size_t>(y) * W + x] = p010((x & 1) ? 573 : 64);
+        std::vector<uint16_t> uv16(static_cast<std::size_t>(W) * (H / 2), p010(512));
+        r.setHdrConversion(true, 1.0f);
+        if (!r.updateVideoP010Test(W, H, y16.data(), uv16.data(), 9, false, kSlot, hdr)) {
+            std::printf("SKIP  no P010 sampling on this device\n");
+            ++g_skipped;
+        } else {
+            for (int i = 0; i < 3; ++i) rig.frame();
+            r.waitIdle();
+            const auto contrast = [&]() {
+                // max - min of the red channel over a patch at the layer rect's centre; -1: no layer
+                for (const CompositionLayer& cl : rig.layers) {
+                    if (cl.screenSlot != kSlot) continue;
+                    const Chain* c = chainOf(cl.swapchain);
+                    if (!c || c->shown < 0) continue;
+                    const Pixels img = readImage(*c, c->shown);
+                    const int cx = cl.imageRect.offset.x + cl.imageRect.extent.width / 2;
+                    const int cy = cl.imageRect.offset.y + cl.imageRect.extent.height / 2;
+                    int lo = 255, hi = 0;
+                    for (int y = cy - 8; y <= cy + 8; ++y) {
+                        for (int x = cx - 8; x <= cx + 8; ++x) {
+                            const int v = img.px[(static_cast<std::size_t>(y) * img.w + x) * 4];
+                            lo = std::min(lo, v);
+                            hi = std::max(hi, v);
+                        }
+                    }
+                    return hi - lo;
+                }
+                return -1;
+            };
+            const int before = contrast();
+            place.scale = 3.0f;
+            r.setScreenPlacement(kSlot, place);
+            for (int i = 0; i < 3; ++i) rig.frame();  // no new frame: the held one is re-resolved
+            r.waitIdle();
+            const int after = contrast();
+            check(before >= 0 && after > 20 && after > before * 3,
+                  "a paused HDR frame is re-resolved at full size when the screen grows (patch contrast " +
+                      std::to_string(before) + " at half size -> " + std::to_string(after) + " at full size)");
+
+            // SDR too: the same growth with a tag-less frame must keep its (pale) picture.
+            place.scale = 0.5f;
+            r.setScreenPlacement(kSlot, place);
+            for (int i = 0; i < 2; ++i) rig.frame();
+            std::vector<uint16_t> ySdr(static_cast<std::size_t>(W) * H, p010(573));
+            const HdrInfo noHdr{};
+            if (!r.updateVideoP010Test(W, H, ySdr.data(), uv16.data(), 9, false, kSlot, noHdr)) {
+                check(false, "SDR pause-and-enlarge: the P010 hook failed");
+            } else {
+                for (int i = 0; i < 3; ++i) rig.frame();
+                place.scale = 3.0f;
+                r.setScreenPlacement(kSlot, place);
+                for (int i = 0; i < 3; ++i) rig.frame();
+                r.waitIdle();
+                int seen = -1;
+                for (const CompositionLayer& cl : rig.layers) {
+                    if (cl.screenSlot != kSlot) continue;
+                    const Chain* c = chainOf(cl.swapchain);
+                    if (!c || c->shown < 0) continue;
+                    const Pixels img = readImage(*c, c->shown);
+                    const int cx = cl.imageRect.offset.x + cl.imageRect.extent.width / 2;
+                    const int cy = cl.imageRect.offset.y + cl.imageRect.extent.height / 2;
+                    seen = img.px[(static_cast<std::size_t>(cy) * img.w + cx) * 4];
+                }
+                check(seen >= 0 && std::fabs(seen - 148.0) <= 6.0,
+                      "a paused SDR frame keeps its picture when the screen grows (" + std::to_string(seen) +
+                          ", want the pale 148)");
+            }
+        }
+        r.setScreenPlacement(kSlot, saved);
+    }
+
     // --- The direct 180/360 sphere: drawn straight from the frame, converted in the shader -----------
     {
         constexpr int W = 320, H = 180;
@@ -855,6 +1045,54 @@ int main(int argc, char** argv) {
             check(std::fabs(static_cast<double>(q[0]) - 148.0) <= 4.0,
                   "direct 360 sphere with Fix HDR Colors off stays pale (" + std::to_string(q[0]) + ")");
             r.setHdrConversion(true, 1.0f);
+
+            // HLG on the direct path: the shader's HLG flag must run (a uniform frame makes the
+            // tap average exact, so the centre pixel is the conversion of the one signal).
+            {
+                const HdrInfo hlgHdr{HdrInfo::Transfer::Hlg, true, 1000};
+                std::vector<uint16_t> yH(static_cast<std::size_t>(W) * H, p010(502));  // HLG signal 0.5
+                if (r.updateVideoP010Test(W, H, yH.data(), uv16.data(), 9, false, kSlot, hlgHdr)) {
+                    for (int i = 0; i < 3; ++i) rig.frame();
+                    r.waitIdle();
+                    const Pixels eyeH = readImage(*c, 0);
+                    float wantH[3];
+                    expectedP010(502, 512, 512, 9, false, hlgHdr, 1.0f, wantH);
+                    const uint8_t* qh = &eyeH.px[(static_cast<std::size_t>(320) * eyeH.w + 320) * 4];
+                    check(std::fabs(static_cast<double>(qh[0]) - wantH[0]) <= 4.0 && wantH[0] > 100.0f && wantH[0] < 170.0f,
+                          "direct 360 sphere, HLG grey converted in the shader (" + std::to_string(qh[0]) +
+                              " want " + std::to_string(wantH[0]) + ")");
+                } else {
+                    check(false, "direct 360 sphere, the HLG frame uploaded");
+                }
+            }
+            // A saturated colour on the direct path: the BT.2020 flag must run the 2020 -> 709
+            // matrix (PQ red 203 cd/m2, R' 0.5807, in BT.2020 limited: Y 198, U 439, V 772).
+            {
+                const HdrInfo pqHdr{HdrInfo::Transfer::Pq, true, 1000};
+                std::vector<uint16_t> yR(static_cast<std::size_t>(W) * H, p010(198));
+                std::vector<uint16_t> uvR(static_cast<std::size_t>(W) * (H / 2));
+                for (std::size_t i = 0; i + 1 < uvR.size(); i += 2) {
+                    uvR[i] = p010(439);
+                    uvR[i + 1] = p010(772);
+                }
+                if (r.updateVideoP010Test(W, H, yR.data(), uvR.data(), 9, false, kSlot, pqHdr)) {
+                    for (int i = 0; i < 3; ++i) rig.frame();
+                    r.waitIdle();
+                    const Pixels eyeR = readImage(*c, 0);
+                    float wantR[3];
+                    expectedP010(198, 439, 772, 9, false, pqHdr, 1.0f, wantR);
+                    const uint8_t* qr = &eyeR.px[(static_cast<std::size_t>(320) * eyeR.w + 320) * 4];
+                    check(std::fabs(static_cast<double>(qr[0]) - wantR[0]) <= 5.0 &&
+                              std::fabs(static_cast<double>(qr[1]) - wantR[1]) <= 5.0 &&
+                              std::fabs(static_cast<double>(qr[2]) - wantR[2]) <= 5.0 && wantR[0] > 200.0f,
+                          "direct 360 sphere, PQ red through the BT.2020 matrix (" + std::to_string(qr[0]) + "," +
+                              std::to_string(qr[1]) + "," + std::to_string(qr[2]) + " want " +
+                              std::to_string(wantR[0]) + "," + std::to_string(wantR[1]) + "," + std::to_string(wantR[2]) +
+                              ")");
+                } else {
+                    check(false, "direct 360 sphere, the PQ red frame uploaded");
+                }
+            }
         }
         r.setProjectionMode(VulkanRenderer::ProjectionMode::Flat);
     }

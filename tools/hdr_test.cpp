@@ -459,6 +459,64 @@ void dolbyUnitTests() {
 
 // ---- The CPU picture paths (docs/HDR_TO_SDR.md section 1) -------------------------------------
 
+// ---- The matrix rule and the SEI 147 primaries (docs/HDR_TO_SDR.md section 6) ------------------
+
+void matrixUnitTests() {
+    AVCodecParameters* par = avcodec_parameters_alloc();
+    AVFrame* f = av_frame_alloc();
+    f->width = 320;
+    f->height = 180;
+    HdrInfo stream;  // no tags
+    const int bt709 = static_cast<int>(AVCOL_SPC_BT709);
+    const int bt2020 = static_cast<int>(AVCOL_SPC_BT2020_NCL);
+
+    // Tagged: the frame's own matrix tag wins, then the stream's.
+    par->color_space = AVCOL_SPC_BT2020_NCL;
+    f->colorspace = AVCOL_SPC_BT709;
+    expectInt("matrix: the frame's tag wins", hdrMatrixColorspace(*f, par, stream, bt709), bt709);
+    f->colorspace = AVCOL_SPC_UNSPECIFIED;
+    expectInt("matrix: the stream's tag when the frame has none", hdrMatrixColorspace(*f, par, stream, bt709),
+              bt2020);
+    par->color_space = AVCOL_SPC_UNSPECIFIED;
+
+    // Untagged: an HDR picture is BT.2020 whatever its size (design section 6) — at 320x180 the
+    // old size-based guess said BT.709.
+    stream.transfer = HdrInfo::Transfer::Pq;
+    expectInt("matrix: untagged PQ at 320x180 is BT.2020", hdrMatrixColorspace(*f, par, stream, bt709), bt2020);
+    stream.transfer = HdrInfo::Transfer::Hlg;
+    expectInt("matrix: untagged HLG at 320x180 is BT.2020", hdrMatrixColorspace(*f, par, stream, bt709), bt2020);
+    // The frame's own transfer counts when the stream's does not say HDR.
+    stream.transfer = HdrInfo::Transfer::None;
+    f->color_trc = AVCOL_TRC_SMPTE2084;
+    expectInt("matrix: untagged, the frame says PQ", hdrMatrixColorspace(*f, par, stream, bt709), bt2020);
+    f->color_trc = AVCOL_TRC_UNSPECIFIED;
+    // An SDR picture keeps the caller's guess (today: 10-bit UHD is BT.2020, else BT.709).
+    expectInt("matrix: untagged SDR keeps the guess (BT.709)", hdrMatrixColorspace(*f, par, stream, bt709), bt709);
+    expectInt("matrix: untagged SDR keeps the guess (BT.2020)", hdrMatrixColorspace(*f, par, stream, bt2020), bt2020);
+
+    // SEI 147 says HLG: the transfer changes and the primaries are re-evaluated with it (before,
+    // bt2020 was computed while the transfer was still "none", so untagged primaries stayed 709).
+    par->color_primaries = AVCOL_PRI_UNSPECIFIED;
+    HdrInfo h;
+    hdrApplyHlgSei(h, par);
+    expectTransfer("SEI 147: the transfer becomes HLG", h, HdrInfo::Transfer::Hlg);
+    expectTrue("SEI 147: untagged primaries become BT.2020", h.bt2020);
+    par->color_primaries = AVCOL_PRI_BT709;
+    h = HdrInfo{};
+    hdrApplyHlgSei(h, par);
+    expectTrue("SEI 147: tagged BT.709 primaries stay BT.709", !h.bt2020);
+    par->color_primaries = AVCOL_PRI_BT2020;
+    h = HdrInfo{};
+    hdrApplyHlgSei(h, par);
+    expectTrue("SEI 147: tagged BT.2020 primaries stay BT.2020", h.bt2020);
+    h = HdrInfo{};
+    hdrApplyHlgSei(h, nullptr);
+    expectTrue("SEI 147: no par means untagged primaries, so BT.2020", h.bt2020);
+
+    av_frame_free(&f);
+    avcodec_parameters_free(&par);
+}
+
 void pictureTagUnitTests() {
     AVFormatContext* fmt = avformat_alloc_context();
     AVStream* st = avformat_new_stream(fmt, nullptr);
@@ -512,6 +570,12 @@ void pictureTagUnitTests() {
     par->color_trc = AVCOL_TRC_BT2020_10;
     h = hdrPictureTags(*st, *f, scan);
     expectTransfer("picture tags: SEI 147 says HLG", h, HdrInfo::Transfer::Hlg);
+    // ...and the primaries are re-evaluated with HLG: untagged primaries become BT.2020.
+    par->color_primaries = AVCOL_PRI_UNSPECIFIED;
+    h = hdrPictureTags(*st, *f, scan);
+    expectTransfer("picture tags: SEI 147 with untagged primaries says HLG", h, HdrInfo::Transfer::Hlg);
+    expectTrue("picture tags: SEI 147 with untagged primaries is BT.2020", h.bt2020);
+    par->color_primaries = AVCOL_PRI_BT2020;
     scan.hlg = false;
 
     scan.maxCll = 1500;
@@ -605,7 +669,7 @@ void scaleTests() {
                         f->data[p][y * f->linesize[p] + x] =
                             static_cast<uint8_t>(64 + ((x * 5 + y * 11 + p * 40) % 160));
             std::vector<uint8_t> got;
-            expectTrue("SDR scale runs", scaleVideoToRgba(*f, w, h, w, h, HdrInfo{}, 1.0f, got));
+            expectTrue("SDR scale runs", scaleVideoToRgba(*f, nullptr, w, h, w, h, HdrInfo{}, 1.0f, got));
             SwsContext* sws = sws_getContext(w, h, AV_PIX_FMT_YUV420P, w, h, AV_PIX_FMT_RGBA,
                                              SWS_BILINEAR, nullptr, nullptr, nullptr);
             std::vector<uint8_t> want(static_cast<size_t>(w) * h * 4, 0);
@@ -625,7 +689,7 @@ void scaleTests() {
         expectTrue("the ramp frame was made", f != nullptr);
         if (!f) continue;
         std::vector<uint8_t> got;
-        expectTrue("HDR scale runs", scaleVideoToRgba(*f, w, h, w, h, pq, 1.0f, got));
+        expectTrue("HDR scale runs", scaleVideoToRgba(*f, nullptr, w, h, w, h, pq, 1.0f, got));
         SwsContext* sws = sws_getContext(w, h, AV_PIX_FMT_YUV420P10LE, w, h, AV_PIX_FMT_RGB48LE,
                                          SWS_BILINEAR, nullptr, nullptr, nullptr);
         sws_setColorspaceDetails(sws, sws_getCoefficients(SWS_CS_BT2020), full ? 1 : 0,
@@ -709,9 +773,9 @@ bool run(const std::string& cmd) {
 
 // The SEI 147 clip: an HEVC stream whose header says BT.2020 10-bit, with an injected
 // alternative-transfer SEI saying HLG (x265 here writes no SEI 147). Annex B in, NAL inserted
-// before the first slice, MP4 out.
-bool makeHlg147(const std::string& dir, const std::string& base) {
-    const std::string raw = dir + "/base.h265", out = dir + "/hlg147.h265";
+// before the first slice, MP4 out (dir / outName .mp4).
+bool makeHlg147(const std::string& dir, const std::string& base, const std::string& outName) {
+    const std::string raw = dir + "/" + outName + ".src.h265", out = dir + "/" + outName + ".h265";
     if (!run("ffmpeg -hide_banner -loglevel error -y -i " + base + " -c copy -bsf:v hevc_mp4toannexb -f hevc " + raw))
         return false;
     FILE* f = std::fopen(raw.c_str(), "rb");
@@ -742,16 +806,18 @@ bool makeHlg147(const std::string& dir, const std::string& base) {
     std::fclose(f);
     return writeOk &&
            run("ffmpeg -hide_banner -loglevel error -y -fflags +genpts -f hevc -r 24 -i " + out +
-               " -c copy " + dir + "/hlg147.mp4");
+               " -c copy " + dir + "/" + outName + ".mp4");
 }
 
 struct ClipExpect {
     const char* file;
     HdrInfo::Transfer streamTransfer;  // the stream's tags at open (after the SEI scan)
     int streamPeak;
+    int streamBt2020 = -1;             // the stream's primaries (-1: not checked)
     HdrInfo::Transfer frameTransfer;   // the first decoded frame's tags
     int framePeak;
     bool frameBt2020;                  // BT.2020 primaries (the matrix), whatever the transfer
+    int frameColorspace = -1;          // the matrix the frame is decoded with (-1: not checked)
 };
 
 void clipTests(const std::string& dir) {
@@ -769,20 +835,37 @@ void clipTests(const std::string& dir) {
                    " -vf format=yuv420p10le,setparams=color_primaries=bt2020:color_trc=bt2020-10:colorspace=bt2020nc"
                    " -c:v libx265 -x265-params hdr10=1 -pix_fmt yuv420p10le " + dir + "/sdr2020.mkv");
     ok = ok && run("ffmpeg -hide_banner -loglevel error -y" + src + " -c:v libx264 -pix_fmt yuv420p " + dir + "/sdr709.mkv");
-    ok = ok && makeHlg147(dir, dir + "/sdr2020.mkv");
+    // A PQ clip with no matrix tag at all: untagged + PQ means BT.2020 whatever the size
+    // (design section 6) — the old size-based guess said BT.709 at this size.
+    ok = ok && run("ffmpeg -hide_banner -loglevel error -y" + src +
+                   " -vf format=yuv420p10le,setparams=color_primaries=bt2020:color_trc=smpte2084"
+                   " -c:v libx265 -pix_fmt yuv420p10le " + dir + "/hdr10nomatrix.mkv");
+    // A "BT.2020 10-bit" clip with no primaries tag either, for the SEI 147 variant below.
+    ok = ok && run("ffmpeg -hide_banner -loglevel error -y" + src +
+                   " -vf format=yuv420p10le,setparams=color_trc=bt2020-10"
+                   " -c:v libx265 -pix_fmt yuv420p10le " + dir + "/bt2020_10_nopri.mkv");
+    ok = ok && makeHlg147(dir, dir + "/sdr2020.mkv", "hlg147");
+    // SEI 147 on a header with no primaries tag: HLG wins, and the untagged primaries become
+    // BT.2020 with it (before, bt2020 was computed while the transfer was still "none").
+    ok = ok && makeHlg147(dir, dir + "/bt2020_10_nopri.mkv", "hlg147nopri");
     expectTrue("the clips were made", ok);
     if (!ok) return;
 
     // What each clip must say. The peak metadata of these x265 clips sits in the frames' side
     // data only, so the open-time SEI scan is what finds it (peak 1000 for the HDR10 clips).
     const ClipExpect kClips[] = {
-        {"hdr10.mkv", HdrInfo::Transfer::Pq, 1000, HdrInfo::Transfer::Pq, 1000, true},
-        {"hdr10.mp4", HdrInfo::Transfer::Pq, 1000, HdrInfo::Transfer::Pq, 1000, true},
-        {"hlg.mkv", HdrInfo::Transfer::Hlg, 0, HdrInfo::Transfer::Hlg, 0, true},
-        {"hlg147.mp4", HdrInfo::Transfer::Hlg, 0, HdrInfo::Transfer::Hlg, 0, true},  // SEI 147 wins over the header
+        {"hdr10.mkv", HdrInfo::Transfer::Pq, 1000, -1, HdrInfo::Transfer::Pq, 1000, true, -1},
+        {"hdr10.mp4", HdrInfo::Transfer::Pq, 1000, -1, HdrInfo::Transfer::Pq, 1000, true, -1},
+        {"hlg.mkv", HdrInfo::Transfer::Hlg, 0, -1, HdrInfo::Transfer::Hlg, 0, true, -1},
+        {"hlg147.mp4", HdrInfo::Transfer::Hlg, 0, 1, HdrInfo::Transfer::Hlg, 0, true, -1},  // SEI 147 wins over the header
+        // Untagged matrix + PQ: BT.2020 whatever the size (AVCOL_SPC_BT2020_NCL = 9).
+        {"hdr10nomatrix.mkv", HdrInfo::Transfer::Pq, 0, -1, HdrInfo::Transfer::Pq, 0, true,
+         static_cast<int>(AVCOL_SPC_BT2020_NCL)},
+        // SEI 147 with untagged primaries: the stream's primaries become BT.2020 with HLG.
+        {"hlg147nopri.mp4", HdrInfo::Transfer::Hlg, 0, 1, HdrInfo::Transfer::Hlg, 0, true, -1},
         // BT.2020 10-bit SDR: BT.2020 primaries, but no HDR transfer, so never converted.
-        {"sdr2020.mkv", HdrInfo::Transfer::None, 0, HdrInfo::Transfer::None, 0, true},
-        {"sdr709.mkv", HdrInfo::Transfer::None, 0, HdrInfo::Transfer::None, 0, false},
+        {"sdr2020.mkv", HdrInfo::Transfer::None, 0, -1, HdrInfo::Transfer::None, 0, true, -1},
+        {"sdr709.mkv", HdrInfo::Transfer::None, 0, -1, HdrInfo::Transfer::None, 0, false, -1},
     };
     for (const ClipExpect& c : kClips) {
         const std::string path = dir + "/" + c.file;
@@ -798,6 +881,10 @@ void clipTests(const std::string& dir) {
         expectTransfer(what, e.hdrTags(), c.streamTransfer);
         std::snprintf(what, sizeof(what), "%s: stream peak", c.file);
         expectInt(what, e.hdrTags().peak, c.streamPeak);
+        if (c.streamBt2020 >= 0) {
+            std::snprintf(what, sizeof(what), "%s: stream primaries", c.file);
+            expectTrue(what, e.hdrTags().bt2020 == (c.streamBt2020 == 1));
+        }
         expectTrue("no Dolby Vision in these clips", !e.dolbyVisionNoBaseLayer());
         // The first decoded frame (software decode here): its own tags.
         e.setMuted(true);
@@ -816,6 +903,10 @@ void clipTests(const std::string& dir) {
             expectInt(what, f.hdr.peak, c.framePeak);
             std::snprintf(what, sizeof(what), "%s: frame primaries", c.file);
             expectTrue(what, f.hdr.bt2020 == c.frameBt2020);
+            if (c.frameColorspace >= 0) {
+                std::snprintf(what, sizeof(what), "%s: frame matrix", c.file);
+                expectInt(what, f.colorspace, c.frameColorspace);
+            }
         }
         e.close();
     }
@@ -836,6 +927,7 @@ int main(int argc, char** argv) {
     scanUnitTests();
     frameTagUnitTests();
     dolbyUnitTests();
+    matrixUnitTests();
     pictureTagUnitTests();
     scaleTests();
     if (!workDir.empty()) {
