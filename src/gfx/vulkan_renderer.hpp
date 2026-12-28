@@ -135,6 +135,13 @@ public:
     // through a VkSamplerYcbcrConversion, replacing the CPU NV12 upload. Resolves
     // ownership of frame.fd (imports it into Vulkan or closes it) and clears it.
     void updateVideoDmabuf(DrmVideoFrame& frame, int slot = 0);
+    // Test hook (tools/hdr_render_test.cpp), never called by the player: a P010 frame
+    // uploaded from CPU memory stands in for the decoder's dma-buf, so the hardware path
+    // (the YCbCr sampler resolve and the direct 180/360 sphere) runs on any Vulkan device
+    // with sampler YCbCr conversion (PIXELVR_P010_TEST=1 before createDevice). `y` and
+    // `uv` hold P010 words, the 10 bits in the high bits of each uint16, uv interleaved.
+    bool updateVideoP010Test(int width, int height, const uint16_t* y, const uint16_t* uv,
+                             int colorspace, bool fullRange, int slot, const HdrInfo& hdr);
     // Releases the imported dma-buf frame and the decoder's capture-buffer ref
     // while keeping the resolved image on screen; call before the decoder seeks
     // or a new clip opens so the hardware decoder can reclaim its buffers.
@@ -1733,6 +1740,15 @@ private:
     void fillDepthPush(int slot, float extra[4], float& rangeW) const;
     bool createYcbcrPipeline(VideoSlot& v, uint32_t fourcc, int colorspace, bool fullRange);
     void destroyYcbcr(VideoSlot& v);
+    // (Re)builds the conversion + pipelines when the format or colour metadata changed.
+    bool ensureYcbcrPipeline(VideoSlot& v, uint32_t fourcc, int colorspace, bool fullRange);
+    // The tail of updateVideoDmabuf once the frame's image, memory and view exist (the P010
+    // test hook reaches the same code with an uploaded image): the HDR tags, the crop, the
+    // direct 180/360 draw or the resolve, the retirement of the previous frame. `acquired`:
+    // the image is already shader-readable (the hook's upload; a decoder frame is not).
+    void presentVideoImage(VideoSlot& v, int slot, int width, int height, const int crop[4],
+                           VkImage image, VkDeviceMemory memory, VkImageView view,
+                           std::shared_ptr<void> keepAlive, const HdrInfo& hdr, bool acquired);
     // HDR to SDR (docs/HDR_TO_SDR.md sections 3-4): the four 1D curves as one 1024x1
     // R16G16B16A16_SFLOAT texture in the slot (set 1 of the HDR pipelines), rebuilt when the
     // frame's tags or the brightness change; and the HDR pipelines (built when the first HDR

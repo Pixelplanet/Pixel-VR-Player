@@ -1559,10 +1559,14 @@ bool VulkanRenderer::createDevice(XrContext& xr) {
     // Opt-in zero-copy video: enable the extensions needed to import the decoder's
     // dma-buf output and sample it via a YCbCr conversion. Gated by the same env
     // flag as the decoder so default runs create the device exactly as before.
+    // PIXELVR_P010_TEST additionally enables the YCbCr conversion alone, for the
+    // P010 test hook (tools/hdr_render_test.cpp) on a device without dma-buf.
     std::vector<const char*> deviceExts;
     VkPhysicalDeviceSamplerYcbcrConversionFeatures ycbcrFeat{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_YCBCR_CONVERSION_FEATURES};
-    if (std::getenv("PIXELVR_DRM_PRIME") != nullptr) {
+    const bool wantDmabuf = std::getenv("PIXELVR_DRM_PRIME") != nullptr;
+    const bool wantP010Test = std::getenv("PIXELVR_P010_TEST") != nullptr;
+    if (wantDmabuf || wantP010Test) {
         uint32_t extCount = 0;
         vkEnumerateDeviceExtensionProperties(physicalDevice_, nullptr, &extCount,
                                              nullptr);
@@ -1575,32 +1579,47 @@ bool VulkanRenderer::createDevice(XrContext& xr) {
             }
             return false;
         };
-        const char* required[] = {
-            VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME,
-            VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME,
-            VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME,
-        };
-        dmabufCapable_ = true;
-        for (const char* name : required) {
-            if (hasExt(name)) {
-                deviceExts.push_back(name);
-            } else {
-                dmabufCapable_ = false;
+        if (wantDmabuf) {
+            const char* required[] = {
+                VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME,
+                VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME,
+                VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME,
+            };
+            dmabufCapable_ = true;
+            for (const char* name : required) {
+                if (hasExt(name)) {
+                    deviceExts.push_back(name);
+                } else {
+                    dmabufCapable_ = false;
+                }
+            }
+            if (dmabufCapable_ && hasExt(VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME)) {
+                deviceExts.push_back(VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME);
+                queueFamilyForeign_ = true;
             }
         }
-        if (dmabufCapable_ && hasExt(VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME)) {
-            deviceExts.push_back(VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME);
-            queueFamilyForeign_ = true;
+        // The YCbCr sampler conversion: the dma-buf path has it with its extensions; the
+        // test hook asks the device for it directly (core since Vulkan 1.1).
+        bool ycbcrOk = dmabufCapable_;
+        if (!ycbcrOk && wantP010Test) {
+            VkPhysicalDeviceSamplerYcbcrConversionFeatures support{
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_YCBCR_CONVERSION_FEATURES};
+            VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+            features.pNext = &support;
+            vkGetPhysicalDeviceFeatures2(physicalDevice_, &features);
+            ycbcrOk = support.samplerYcbcrConversion == VK_TRUE;
         }
-        if (dmabufCapable_) {
+        if (ycbcrOk) {
             ycbcrFeat.samplerYcbcrConversion = VK_TRUE;
             deviceInfo.enabledExtensionCount =
                 static_cast<uint32_t>(deviceExts.size());
             deviceInfo.ppEnabledExtensionNames = deviceExts.data();
             deviceInfo.pNext = &ycbcrFeat;
-            PIXELVR_LOG_INFO("dma-buf video import enabled (%zu device exts)",
-                             deviceExts.size());
-        } else {
+            if (dmabufCapable_) {
+                PIXELVR_LOG_INFO("dma-buf video import enabled (%zu device exts)",
+                                 deviceExts.size());
+            }
+        } else if (wantDmabuf) {
             PIXELVR_LOG_WARN("dma-buf import requested but device lacks extensions");
         }
     }
@@ -21116,42 +21135,37 @@ void VulkanRenderer::resolveFrame(VideoSlot& v, VkImage importedImage, bool acqu
     }
 }
 
-void VulkanRenderer::updateVideoDmabuf(DrmVideoFrame& frame, int slot) {
-    if (slot < 0 || slot >= kMaxVideoSlots) slot = 0;
-    VideoSlot& v = videoSlots_[slot];
-    if (!dmabufCapable_ || frame.fd < 0) {
-        if (frame.fd >= 0) ::close(frame.fd);
-        frame.fd = -1;
-        return;
-    }
-
+bool VulkanRenderer::ensureYcbcrPipeline(VideoSlot& v, uint32_t fourcc, int colorspace, bool fullRange) {
     // (Re)build the conversion + pipelines when the format or colour metadata
     // changes (rare: once per video, or on a mid-stream format switch).
-    if (v.ycbcrConversion == VK_NULL_HANDLE || frame.fourcc != v.ycbcrKeyFourcc ||
-        frame.colorspace != v.ycbcrKeyColorspace ||
-        frame.fullRange != v.ycbcrKeyFullRange) {
-        PIXELVR_LOG_INFO("YCbCr pipeline rebuild #%llu: fourcc=%u colorspace=%d fullRange=%d (prev: fourcc=%u colorspace=%d fullRange=%d)",
-                         static_cast<unsigned long long>(ycbcrRebuildCount_ + 1),
-                         frame.fourcc, frame.colorspace, static_cast<int>(frame.fullRange),
-                         v.ycbcrKeyFourcc, v.ycbcrKeyColorspace, static_cast<int>(v.ycbcrKeyFullRange));
-        ++ycbcrRebuildCount_;
-        vkDeviceWaitIdle(device_);
-        destroyYcbcr(v);
-        if (!createYcbcrPipeline(v, frame.fourcc, frame.colorspace, frame.fullRange)) {
-            destroyYcbcr(v);
-            ::close(frame.fd);
-            frame.fd = -1;
-            return;
-        }
+    if (v.ycbcrConversion != VK_NULL_HANDLE && fourcc == v.ycbcrKeyFourcc &&
+        colorspace == v.ycbcrKeyColorspace && fullRange == v.ycbcrKeyFullRange) {
+        return true;
     }
+    PIXELVR_LOG_INFO("YCbCr pipeline rebuild #%llu: fourcc=%u colorspace=%d fullRange=%d (prev: fourcc=%u colorspace=%d fullRange=%d)",
+                     static_cast<unsigned long long>(ycbcrRebuildCount_ + 1),
+                     fourcc, colorspace, static_cast<int>(fullRange),
+                     v.ycbcrKeyFourcc, v.ycbcrKeyColorspace, static_cast<int>(v.ycbcrKeyFullRange));
+    ++ycbcrRebuildCount_;
+    vkDeviceWaitIdle(device_);
+    destroyYcbcr(v);
+    if (!createYcbcrPipeline(v, fourcc, colorspace, fullRange)) {
+        destroyYcbcr(v);
+        return false;
+    }
+    return true;
+}
 
+void VulkanRenderer::presentVideoImage(VideoSlot& v, int slot, int width, int height, const int crop[4],
+                                       VkImage image, VkDeviceMemory memory, VkImageView view,
+                                       std::shared_ptr<void> keepAlive, const HdrInfo& hdr, bool acquired) {
     // HDR to SDR (docs/HDR_TO_SDR.md sections 3, 6): the frame's tags decide whether this
     // frame is converted (PQ / HLG, and the setting on). A change of tags rebuilds the
     // curves; the first converted frame builds the HDR pipelines. SDR frames keep today's
     // pipelines and pixels, and cost nothing here (the tags compare equal).
-    const bool wantHdr = frame.hdr.active() && hdrEnabled_;
-    if (frame.hdr != v.hdr || wantHdr != v.hdrConvert) {
-        v.hdr = frame.hdr;
+    const bool wantHdr = hdr.active() && hdrEnabled_;
+    if (hdr != v.hdr || wantHdr != v.hdrConvert) {
+        v.hdr = hdr;
         v.hdrConvert = wantHdr;
         if (wantHdr && (!ensureHdrCurves(v) || !ensureHdrPipelines(v))) {
             PIXELVR_LOG_WARN("HDR conversion unavailable; showing the frame as it is");
@@ -21159,28 +21173,15 @@ void VulkanRenderer::updateVideoDmabuf(DrmVideoFrame& frame, int slot) {
         }
     }
 
-    VkImage image = VK_NULL_HANDLE;
-    VkDeviceMemory memory = VK_NULL_HANDLE;
-    VkImageView view = VK_NULL_HANDLE;
-    bool fdConsumed = false;
-    const bool imported =
-        importDmabufImage(v, frame, image, memory, view, fdConsumed);
-    // Resolve fd ownership exactly once: Vulkan keeps it on success, else close.
-    if (!fdConsumed && frame.fd >= 0) ::close(frame.fd);
-    frame.fd = -1;
-    if (!imported) {
-        return;  // keep the previous frame's image + descriptor valid
-    }
-
     // Compute visible crop ratios up front so resolveFrame() can crop any
     // optional 512x288 depth grab accurately.
-    int visibleW = frame.width - frame.crop[0] - frame.crop[2];
-    int visibleH = frame.height - frame.crop[1] - frame.crop[3];
-    if (visibleW <= 0) visibleW = frame.width;
-    if (visibleH <= 0) visibleH = frame.height;
+    int visibleW = width - crop[0] - crop[2];
+    int visibleH = height - crop[1] - crop[3];
+    if (visibleW <= 0) visibleW = width;
+    if (visibleH <= 0) visibleH = height;
     v.videoAspect = v.pixelAspect * static_cast<float>(visibleW) / static_cast<float>(visibleH);
-    v.drmUvScaleX = static_cast<float>(visibleW) / static_cast<float>(frame.width);
-    v.drmUvScaleY = static_cast<float>(visibleH) / static_cast<float>(frame.height);
+    v.drmUvScaleX = static_cast<float>(visibleW) / static_cast<float>(width);
+    v.drmUvScaleY = static_cast<float>(visibleH) / static_cast<float>(height);
 
     // 180/360 on the main screen: draw straight from this frame (the sampler
     // converts YCbCr on fetch). No 8K RGBA copy per frame, far less GPU work.
@@ -21190,8 +21191,8 @@ void VulkanRenderer::updateVideoDmabuf(DrmVideoFrame& frame, int slot) {
     const bool direct = slot == 0 && projectionMode_ != ProjectionMode::Flat &&
                         directPipe != VK_NULL_HANDLE;
     if (direct) {
-        resolveFrame(v, image, true);  // hand it from the decoder to the GPU
-        v.resolveHolds = false;        // the resolve image does not hold this frame
+        resolveFrame(v, image, true, acquired);  // hand it from the decoder to the GPU
+        v.resolveHolds = false;                  // the resolve image does not hold this frame
         v.directIdx = (v.directIdx + 1) % VideoSlot::kDirectRing;
         VkDescriptorImageInfo di{};
         di.imageView = view;
@@ -21205,8 +21206,8 @@ void VulkanRenderer::updateVideoDmabuf(DrmVideoFrame& frame, int slot) {
         vkUpdateDescriptorSets(device_, 1, &dw, 0, nullptr);
         v.directActive = true;
         v.directMode = true;
-        v.directW = frame.width;
-        v.directH = frame.height;
+        v.directW = width;
+        v.directH = height;
         // Rendering in flight may still sample the previous frames: keep them
         // (and their decoder buffers) as long as their descriptor sets live.
         if (v.drmImage != VK_NULL_HANDLE) {
@@ -21216,7 +21217,7 @@ void VulkanRenderer::updateVideoDmabuf(DrmVideoFrame& frame, int slot) {
         v.drmImage = image;
         v.drmMemory = memory;
         v.drmView = view;
-        v.drmKeepAlive = std::move(frame.keepAlive);
+        v.drmKeepAlive = std::move(keepAlive);
     } else {
         if (v.directActive || !v.retired.empty()) {  // back from 180/360 (rare)
             vkDeviceWaitIdle(device_);
@@ -21249,23 +21250,23 @@ void VulkanRenderer::updateVideoDmabuf(DrmVideoFrame& frame, int slot) {
         // back to full above 115%, since a switch waits for the GPU.
         ScreenLayer& SL = screenLayers_[slot];
         bool half = false;
-        if (resolveHalf_ && wantMips && SL.wantW > 0 && frame.width >= 2048) {
+        if (resolveHalf_ && wantMips && SL.wantW > 0 && width >= 2048) {
             const StereoMode st = (slot == 0) ? stereoMode_ : screenPlacements_[slot].stereo;
             const int want = SL.wantW * (st == StereoMode::SideBySide ? 2 : 1);  // the whole frame
-            const int halfW = frame.width / 2;
+            const int halfW = width / 2;
             half = SL.halfResolve ? want <= halfW + halfW * 3 / 20 : want <= halfW;
         }
         SL.halfResolve = half;
-        const int rw = half ? std::max(2, frame.width / 2) : frame.width;
-        const int rh = half ? std::max(2, frame.height / 2) : frame.height;
+        const int rw = half ? std::max(2, width / 2) : width;
+        const int rh = half ? std::max(2, height / 2) : height;
         if (v.resolveImage == VK_NULL_HANDLE || v.resolveW != rw ||
             v.resolveH != rh || (v.resolveMips > 1) != wantMips) {
             // Rare (new video, projection change): frames in flight may still
             // sample the old target and its descriptor.
             vkDeviceWaitIdle(device_);
             {
-                PIXELVR_LOG_INFO("Video resolve slot %d: %dx%d -> %dx%d (layer wants %d per view)", slot, frame.width,
-                                 frame.height, rw, rh, SL.wantW);
+                PIXELVR_LOG_INFO("Video resolve slot %d: %dx%d -> %dx%d (layer wants %d per view)", slot, width,
+                                 height, rw, rh, SL.wantW);
             }
             if (!createResolveTarget(v, rw, rh, wantMips)) {
                 vkDestroyImageView(device_, view, nullptr);
@@ -21276,7 +21277,7 @@ void VulkanRenderer::updateVideoDmabuf(DrmVideoFrame& frame, int slot) {
         }
 
         // Acquire the imported frame, convert YCbCr -> RGBA, and build its mip chain.
-        resolveFrame(v, image);
+        resolveFrame(v, image, false, acquired);
         v.resolveHolds = true;  // the resolve image holds this frame
 
         // Retire the previous frame's imported image (its resolve has completed).
@@ -21288,17 +21289,182 @@ void VulkanRenderer::updateVideoDmabuf(DrmVideoFrame& frame, int slot) {
         v.drmImage = image;
         v.drmMemory = memory;
         v.drmView = view;
-        v.importW = frame.width;
-        v.importH = frame.height;
+        v.importW = width;
+        v.importH = height;
         // Hold the decoder's frame ref for this image's lifetime; this assignment
         // also releases the previous frame, whose image was just retired.
-        v.drmKeepAlive = std::move(frame.keepAlive);
+        v.drmKeepAlive = std::move(keepAlive);
     }
 
     v.range[2] = rangeFlag();  // re-encode to sRGB in the shader (matches the CPU path)
     v.usingDmabuf = true;
     v.hasVideo = true;
     ++frameSerial_[slot];  // the screen's layer copies the new frame
+}
+
+void VulkanRenderer::updateVideoDmabuf(DrmVideoFrame& frame, int slot) {
+    if (slot < 0 || slot >= kMaxVideoSlots) slot = 0;
+    VideoSlot& v = videoSlots_[slot];
+    if (!dmabufCapable_ || frame.fd < 0) {
+        if (frame.fd >= 0) ::close(frame.fd);
+        frame.fd = -1;
+        return;
+    }
+    if (!ensureYcbcrPipeline(v, frame.fourcc, frame.colorspace, frame.fullRange)) {
+        ::close(frame.fd);
+        frame.fd = -1;
+        return;
+    }
+
+    VkImage image = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    VkImageView view = VK_NULL_HANDLE;
+    bool fdConsumed = false;
+    const bool imported =
+        importDmabufImage(v, frame, image, memory, view, fdConsumed);
+    // Resolve fd ownership exactly once: Vulkan keeps it on success, else close.
+    if (!fdConsumed && frame.fd >= 0) ::close(frame.fd);
+    frame.fd = -1;
+    if (!imported) {
+        return;  // keep the previous frame's image + descriptor valid
+    }
+    presentVideoImage(v, slot, frame.width, frame.height, frame.crop, image, memory, view,
+                      std::move(frame.keepAlive), frame.hdr, false);
+}
+
+bool VulkanRenderer::updateVideoP010Test(int width, int height, const uint16_t* y, const uint16_t* uv,
+                                         int colorspace, bool fullRange, int slot, const HdrInfo& hdr) {
+    // Test hook (tools/hdr_render_test.cpp), never called by the player: a P010 frame uploaded
+    // from CPU memory stands in for the decoder's dma-buf, so the hardware path - the YCbCr
+    // sampler resolve and the direct 180/360 sphere - runs on any Vulkan device with sampler
+    // YCbCr conversion (PIXELVR_P010_TEST=1 before createDevice). `y` and `uv` hold P010
+    // words, the 10 bits in the high bits of each uint16, uv interleaved U,V.
+    if (slot < 0 || slot >= kMaxVideoSlots) slot = 0;
+    VideoSlot& v = videoSlots_[slot];
+    if (device_ == VK_NULL_HANDLE || width <= 0 || height <= 0 || (width & 1) != 0 || (height & 1) != 0 ||
+        y == nullptr || uv == nullptr) {
+        return false;
+    }
+    constexpr uint32_t kDrmP010 = 0x30313050;  // fourcc 'P','0','1','0'
+    if (!ensureYcbcrPipeline(v, kDrmP010, colorspace, fullRange)) return false;
+
+    VkImageCreateInfo ii{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    ii.imageType = VK_IMAGE_TYPE_2D;
+    ii.format = v.ycbcrFormat;
+    ii.extent = {static_cast<uint32_t>(width), static_cast<uint32_t>(height), 1};
+    ii.mipLevels = 1;
+    ii.arrayLayers = 1;
+    ii.samples = VK_SAMPLE_COUNT_1_BIT;
+    ii.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ii.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    VkImage image = VK_NULL_HANDLE;
+    if (vkCreateImage(device_, &ii, nullptr, &image) != VK_SUCCESS) return false;
+    VkMemoryRequirements req{};
+    vkGetImageMemoryRequirements(device_, image, &req);
+    VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    ai.allocationSize = req.size;
+    ai.memoryTypeIndex = findMemoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    VkImageView view = VK_NULL_HANDLE;
+    const auto fail = [&] {
+        if (view != VK_NULL_HANDLE) vkDestroyImageView(device_, view, nullptr);
+        if (memory != VK_NULL_HANDLE) vkFreeMemory(device_, memory, nullptr);
+        vkDestroyImage(device_, image, nullptr);
+        return false;
+    };
+    if (vkAllocateMemory(device_, &ai, nullptr, &memory) != VK_SUCCESS ||
+        vkBindImageMemory(device_, image, memory, 0) != VK_SUCCESS) {
+        return fail();
+    }
+    VkSamplerYcbcrConversionInfo convInfo{VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_INFO};
+    convInfo.conversion = v.ycbcrConversion;
+    VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    vi.pNext = &convInfo;
+    vi.image = image;
+    vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    vi.format = v.ycbcrFormat;
+    vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    if (vkCreateImageView(device_, &vi, nullptr, &view) != VK_SUCCESS) return fail();
+
+    // Both planes through one staging buffer, then shader-readable. presentVideoImage takes
+    // the image as already acquired, so its own acquire barrier cannot discard the pixels.
+    const VkDeviceSize yBytes = static_cast<VkDeviceSize>(width) * height * 2;
+    const VkDeviceSize uvBytes = static_cast<VkDeviceSize>(width / 2) * (height / 2) * 4;
+    VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    bi.size = yBytes + uvBytes;
+    bi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    VkBuffer staging = VK_NULL_HANDLE;
+    VkDeviceMemory stagingMem = VK_NULL_HANDLE;
+    {
+        VkMemoryRequirements sreq{};
+        if (vkCreateBuffer(device_, &bi, nullptr, &staging) != VK_SUCCESS) return fail();
+        vkGetBufferMemoryRequirements(device_, staging, &sreq);
+        VkMemoryAllocateInfo sai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        sai.allocationSize = sreq.size;
+        sai.memoryTypeIndex = findMemoryType(sreq.memoryTypeBits,
+                                             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        if (vkAllocateMemory(device_, &sai, nullptr, &stagingMem) != VK_SUCCESS ||
+            vkBindBufferMemory(device_, staging, stagingMem, 0) != VK_SUCCESS) {
+            vkDestroyBuffer(device_, staging, nullptr);
+            if (stagingMem != VK_NULL_HANDLE) vkFreeMemory(device_, stagingMem, nullptr);
+            return fail();
+        }
+        void* p = nullptr;
+        if (vkMapMemory(device_, stagingMem, 0, bi.size, 0, &p) != VK_SUCCESS) {
+            vkDestroyBuffer(device_, staging, nullptr);
+            vkFreeMemory(device_, stagingMem, nullptr);
+            return fail();
+        }
+        std::memcpy(p, y, static_cast<std::size_t>(yBytes));
+        std::memcpy(static_cast<uint8_t*>(p) + yBytes, uv, static_cast<std::size_t>(uvBytes));
+        vkUnmapMemory(device_, stagingMem);
+    }
+
+    vkResetCommandBuffer(uploadCmd_, 0);
+    VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vkBeginCommandBuffer(uploadCmd_, &begin);
+    VkImageMemoryBarrier toDst{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    toDst.srcQueueFamilyIndex = toDst.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    toDst.image = image;
+    toDst.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};  // all planes
+    toDst.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    toDst.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    toDst.srcAccessMask = 0;
+    toDst.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    vkCmdPipelineBarrier(uploadCmd_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0,
+                         nullptr, 0, nullptr, 1, &toDst);
+    VkBufferImageCopy regions[2]{};
+    regions[0].imageSubresource = {VK_IMAGE_ASPECT_PLANE_0_BIT, 0, 0, 1};
+    regions[0].imageExtent = {static_cast<uint32_t>(width), static_cast<uint32_t>(height), 1};
+    regions[1].bufferOffset = yBytes;
+    regions[1].imageSubresource = {VK_IMAGE_ASPECT_PLANE_1_BIT, 0, 0, 1};
+    regions[1].imageExtent = {static_cast<uint32_t>(width / 2), static_cast<uint32_t>(height / 2), 1};
+    vkCmdCopyBufferToImage(uploadCmd_, staging, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 2, regions);
+    VkImageMemoryBarrier toRead{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    toRead.srcQueueFamilyIndex = toRead.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    toRead.image = image;
+    toRead.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    toRead.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    toRead.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    toRead.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    toRead.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    vkCmdPipelineBarrier(uploadCmd_, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0,
+                         nullptr, 0, nullptr, 1, &toRead);
+    vkEndCommandBuffer(uploadCmd_);
+    VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    submit.commandBufferCount = 1;
+    submit.pCommandBuffers = &uploadCmd_;
+    vkQueueSubmit(queue_, 1, &submit, uploadFence_);
+    vkWaitForFences(device_, 1, &uploadFence_, VK_TRUE, UINT64_MAX);
+    vkResetFences(device_, 1, &uploadFence_);
+    vkDestroyBuffer(device_, staging, nullptr);
+    vkFreeMemory(device_, stagingMem, nullptr);
+
+    static const int kNoCrop[4] = {0, 0, 0, 0};
+    presentVideoImage(v, slot, width, height, kNoCrop, image, memory, view, nullptr, hdr, true);
+    return true;
 }
 
 void VulkanRenderer::releaseVideoFrame(int slot, bool keepPicture) {

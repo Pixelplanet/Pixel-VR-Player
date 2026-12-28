@@ -29,7 +29,7 @@ using namespace pixelvr;
 namespace fs = std::filesystem;
 
 namespace {
-int g_checks = 0, g_failures = 0;
+int g_checks = 0, g_failures = 0, g_skipped = 0;
 void check(bool ok, const std::string& what) {
     ++g_checks;
     if (!ok) ++g_failures;
@@ -331,6 +331,40 @@ void expectedByte(const Frame& f, int x, int yPos, float gain, float rgbOut[3]) 
     }
     for (int k = 0; k < 3; ++k) rgbOut[k] = rgb[k] * 255.0f;
 }
+
+// The same for a P010 word triple: the YCbCr sampler conversion's decode (the matrix and range
+// in 10 bits), then the curves. Mirrored on the CPU so the expected picture is computed from
+// the very words uploaded.
+void expectedP010(int y10, int u10, int v10, int colorspace, bool fullRange, const HdrInfo& hdr, float gain,
+                  float rgbOut[3]) {
+    float kr = 0.2126f, kb = 0.0722f;
+    if (colorspace == 5 || colorspace == 6) {
+        kr = 0.299f;
+        kb = 0.114f;
+    } else if (colorspace == 9) {
+        kr = 0.2627f;
+        kb = 0.0593f;
+    }
+    const float kg = 1.0f - kr - kb;
+    float y, u, v;
+    if (fullRange) {
+        y = y10 / 1023.0f;
+        u = (u10 / 1023.0f - 0.5f) * 2.0f;
+        v = (v10 / 1023.0f - 0.5f) * 2.0f;
+    } else {
+        y = (y10 - 64) / 876.0f;
+        u = (u10 - 512) / 896.0f;
+        v = (v10 - 512) / 896.0f;
+    }
+    float rgb[3] = {std::clamp(y + 2.0f * (1.0f - kr) * v, 0.0f, 1.0f),
+                    std::clamp(y - 2.0f * kb * (1.0f - kb) / kg * u - 2.0f * kr * (1.0f - kr) / kg * v, 0.0f, 1.0f),
+                    std::clamp(y + 2.0f * (1.0f - kb) * u, 0.0f, 1.0f)};
+    if (hdr.active()) {
+        const float* curves = hdrCurvesCached(hdr, gain);
+        hdrToSdrCurves(rgb, curves, hdr);
+    }
+    for (int k = 0; k < 3; ++k) rgbOut[k] = rgb[k] * 255.0f;
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -341,6 +375,7 @@ int main(int argc, char** argv) {
     const std::string dir = argv[1];
     std::error_code ec;
     fs::create_directories(dir, ec);
+    setenv("PIXELVR_P010_TEST", "1", 1);  // the P010 hook's YCbCr conversion, before createDevice
     static Rig rig;
     if (!rig.init()) {
         std::printf("SKIP  no usable Vulkan device\n");
@@ -617,7 +652,216 @@ int main(int argc, char** argv) {
         check(seen[0] < seen[1] && seen[1] < seen[2], "Darker is darker than Normal, Normal than Brighter");
     }
 
-    std::printf("%d checks, %d failed\n", g_checks, g_failures);
+    // --- The hardware path, through the P010 test hook (the dma-buf import's stand-in) ---------------
+    // P010 words: the 10 bits in the high bits of each uint16.
+    const auto p010 = [](int code10) { return static_cast<uint16_t>(code10 << 6); };
+    const auto shootP010 = [&](int w, int h, const std::vector<uint16_t>& y16, const std::vector<uint16_t>& uv16,
+                               int colorspace, bool fullRange, const HdrInfo& hdr, float gain, Shot& s) {
+        r.setHdrConversion(true, gain);
+        if (!r.updateVideoP010Test(w, h, y16.data(), uv16.data(), colorspace, fullRange, kSlot, hdr)) return false;
+        for (int i = 0; i < 3; ++i) rig.frame();
+        r.waitIdle();
+        for (const CompositionLayer& cl : rig.layers) {
+            if (cl.screenSlot != kSlot) continue;
+            const Chain* c = chainOf(cl.swapchain);
+            if (!c || c->shown < 0) continue;
+            s.img = readImage(*c, c->shown);
+            s.rect = cl.imageRect;
+            s.ok = true;
+        }
+        return s.ok;
+    };
+    const auto centerOf = [](const Shot& s) {
+        return &s.img.px[(static_cast<std::size_t>(s.rect.offset.y + s.rect.extent.height / 2) * s.img.w +
+                          s.rect.offset.x + s.rect.extent.width / 2) *
+                             4];
+    };
+    {
+        constexpr int W = 320, H = 180;
+        // PQ grey 203 cd/m2: 10-bit limited luma 573 (64 + 876 * 0.580689), neutral chroma 512.
+        std::vector<uint16_t> y16(static_cast<std::size_t>(W) * H, p010(573));
+        std::vector<uint16_t> uv16(static_cast<std::size_t>(W) * (H / 2), p010(512));
+        const HdrInfo hdr{HdrInfo::Transfer::Pq, true, 1000};
+        Shot s;
+        if (!shootP010(W, H, y16, uv16, 9, false, hdr, 1.0f, s)) {
+            std::printf("SKIP  no P010 sampling on this device (the hardware path is not tested here)\n");
+            ++g_skipped;
+        } else {
+            float want[3];
+            expectedP010(573, 512, 512, 9, false, hdr, 1.0f, want);
+            const uint8_t* q = centerOf(s);
+            check(std::fabs(static_cast<double>(q[0]) - want[0]) <= 3.0 && want[0] > 200.0f,
+                  "hardware path (P010 hook), PQ grey 203 cd/m2 resolved through the YCbCr sampler: " +
+                      std::to_string(q[0]) + " want " + std::to_string(want[0]));
+
+            // The setting off: the SDR interpretation of the same frame, clearly other pixels.
+            r.setHdrConversion(false, 1.0f);
+            Shot off;
+            const bool okOff = r.updateVideoP010Test(W, H, y16.data(), uv16.data(), 9, false, kSlot, hdr);
+            for (int i = 0; i < 3 && okOff; ++i) rig.frame();
+            r.waitIdle();
+            for (const CompositionLayer& cl : rig.layers) {
+                if (cl.screenSlot != kSlot) continue;
+                const Chain* c = chainOf(cl.swapchain);
+                if (c && c->shown >= 0) {
+                    off.img = readImage(*c, c->shown);
+                    off.rect = cl.imageRect;
+                    off.ok = true;
+                }
+            }
+            const uint8_t* q2 = off.ok ? centerOf(off) : q;
+            check(okOff && off.ok && std::fabs(static_cast<double>(q2[0]) - 148.0) <= 4.0 &&
+                      std::fabs(static_cast<double>(q2[0]) - q[0]) > 40.0,
+                  "hardware path, the same frame with Fix HDR Colors off stays pale (" + std::to_string(q2[0]) +
+                      " vs " + std::to_string(q[0]) + " converted)");
+
+            // A P010 frame without HDR tags: not one byte changes with the setting.
+            const HdrInfo noHdr{};
+            Shot a, b;
+            const bool okA = shootP010(W, H, y16, uv16, 9, false, noHdr, 1.0f, a);
+            r.setHdrConversion(false, 1.0f);
+            const bool okB = r.updateVideoP010Test(W, H, y16.data(), uv16.data(), 9, false, kSlot, noHdr);
+            for (int i = 0; i < 3 && okB; ++i) rig.frame();
+            r.waitIdle();
+            for (const CompositionLayer& cl : rig.layers) {
+                if (cl.screenSlot != kSlot) continue;
+                const Chain* c = chainOf(cl.swapchain);
+                if (c && c->shown >= 0) {
+                    b.img = readImage(*c, c->shown);
+                    b.rect = cl.imageRect;
+                    b.ok = true;
+                }
+            }
+            bool same = okA && okB && a.ok && b.ok && a.img.px.size() == b.img.px.size();
+            if (same) {
+                for (int y = a.rect.offset.y; y < a.rect.offset.y + a.rect.extent.height && same; ++y) {
+                    for (int x = a.rect.offset.x; x < a.rect.offset.x + a.rect.extent.width; ++x) {
+                        const std::size_t ia = (static_cast<std::size_t>(y) * a.img.w + x) * 4;
+                        const std::size_t ib = (static_cast<std::size_t>(y) * b.img.w + x) * 4;
+                        for (int k = 0; k < 4; ++k) {
+                            if (a.img.px[ia + k] != b.img.px[ib + k]) {
+                                same = false;
+                                break;
+                            }
+                        }
+                        if (!same) break;
+                    }
+                }
+            }
+            check(same, "hardware path, a P010 frame without HDR tags keeps its pixels bit for bit");
+            r.setHdrConversion(true, 1.0f);
+        }
+    }
+
+    // --- Hardware path, colour bars: the sampler's matrix and the gamut limit against the CPU --------
+    {
+        constexpr int W = 320, H = 180;
+        std::vector<uint16_t> y16(static_cast<std::size_t>(W) * H);
+        std::vector<uint16_t> uv16(static_cast<std::size_t>(W) * (H / 2));
+        const HdrInfo hdr{HdrInfo::Transfer::Pq, true, 1000};
+        const float bars[4][3] = {{0.58f, 0.58f, 0.58f}, {0.58f, 0.30f, 0.30f}, {0.30f, 0.58f, 0.30f},
+                                  {0.30f, 0.30f, 0.58f}};
+        constexpr float kr = 0.2627f, kb = 0.0593f, kg = 1.0f - kr - kb;
+        int words[4][3];
+        for (int bar = 0; bar < 4; ++bar) {
+            const float R = bars[bar][0], G = bars[bar][1], B = bars[bar][2];
+            const float Y = kr * R + kg * G + kb * B;
+            const float U = (B - Y) / (2.0f * (1.0f - kb));
+            const float V = (R - Y) / (2.0f * (1.0f - kr));
+            words[bar][0] = std::clamp(static_cast<int>(std::lround(64.0f + 876.0f * Y)), 64, 940);
+            words[bar][1] = std::clamp(static_cast<int>(std::lround(512.0f + 896.0f * U)), 64, 960);
+            words[bar][2] = std::clamp(static_cast<int>(std::lround(512.0f + 896.0f * V)), 64, 960);
+            for (int y = 0; y < H; ++y)
+                for (int x = bar * (W / 4); x < (bar + 1) * (W / 4); ++x)
+                    y16[static_cast<std::size_t>(y) * W + x] = p010(words[bar][0]);
+            for (int row = 0; row < H / 2; ++row)
+                for (int c = bar * (W / 8); c < (bar + 1) * (W / 8); ++c) {
+                    uv16[(static_cast<std::size_t>(row) * (W / 2) + c) * 2] = p010(words[bar][1]);
+                    uv16[(static_cast<std::size_t>(row) * (W / 2) + c) * 2 + 1] = p010(words[bar][2]);
+                }
+        }
+        Shot s;
+        if (!shootP010(W, H, y16, uv16, 9, false, hdr, 1.0f, s)) {
+            std::printf("SKIP  no P010 sampling on this device\n");
+            ++g_skipped;
+        } else {
+            bool barsOk = true;
+            std::string detail;
+            for (int bar = 0; bar < 4; ++bar) {
+                const int cx = s.rect.offset.x + static_cast<int>((bar + 0.5) * s.rect.extent.width / 4.0);
+                const int cy = s.rect.offset.y + s.rect.extent.height / 2;
+                float want[3];
+                expectedP010(words[bar][0], words[bar][1], words[bar][2], 9, false, hdr, 1.0f, want);
+                const uint8_t* q = &s.img.px[(static_cast<std::size_t>(cy) * s.img.w + cx) * 4];
+                for (int k = 0; k < 3; ++k) {
+                    if (std::fabs(static_cast<double>(q[k]) - want[k]) > 4.0) barsOk = false;
+                }
+                detail += " bar" + std::to_string(bar) + " " + std::to_string(q[0]) + "," + std::to_string(q[1]) +
+                          "," + std::to_string(q[2]) + " want " + std::to_string(static_cast<int>(want[0])) + "," +
+                          std::to_string(static_cast<int>(want[1])) + "," + std::to_string(static_cast<int>(want[2]));
+            }
+            check(barsOk, "hardware path, PQ colour bars match the CPU (" + detail + ")");
+        }
+    }
+
+    // --- The direct 180/360 sphere: drawn straight from the frame, converted in the shader -----------
+    {
+        constexpr int W = 320, H = 180;
+        std::vector<uint16_t> y16(static_cast<std::size_t>(W) * H, p010(573));
+        std::vector<uint16_t> uv16(static_cast<std::size_t>(W) * (H / 2), p010(512));
+        const HdrInfo hdr{HdrInfo::Transfer::Pq, true, 1000};
+        r.setProjectionMode(VulkanRenderer::ProjectionMode::Equirect360);
+        r.setHdrConversion(true, 1.0f);
+        if (!r.updateVideoP010Test(W, H, y16.data(), uv16.data(), 9, false, kSlot, hdr)) {
+            std::printf("SKIP  no P010 sampling on this device\n");
+            ++g_skipped;
+        } else {
+            for (int i = 0; i < 3; ++i) rig.frame();
+            r.waitIdle();
+            const Chain* c = chainOf(rig.eyes[0].handle);
+            const Pixels eye = readImage(*c, 0);
+            float want[3];
+            expectedP010(573, 512, 512, 9, false, hdr, 1.0f, want);
+            // The middle of the view looks at the middle of the frame; a uniform frame is one
+            // colour everywhere on the sphere.
+            double mean = 0.0, worst = 0.0;
+            long long n = 0;
+            for (int y = 320 - 8; y <= 320 + 8; ++y) {
+                for (int x = 320 - 8; x <= 320 + 8; ++x) {
+                    const uint8_t* q = &eye.px[(static_cast<std::size_t>(y) * eye.w + x) * 4];
+                    for (int k = 0; k < 3; ++k) {
+                        const double d = std::fabs(static_cast<double>(q[k]) - want[k]);
+                        mean += d;
+                        worst = std::max(worst, d);
+                    }
+                    ++n;
+                }
+            }
+            mean /= static_cast<double>(n * 3);
+            const uint8_t* qc = &eye.px[(static_cast<std::size_t>(320) * eye.w + 320) * 4];
+            // (Lavapipe's sampler conversion sits about two codes below the ideal decode mirrored
+            // above; the tolerance allows for that, not for a missing conversion, which is ~80 off.)
+            check(mean < 2.5 && worst <= 4.0 && want[0] > 200.0f,
+                  "direct 360 sphere, PQ grey converted in the shader: center " + std::to_string(qc[0]) + ", mean error " +
+                      std::to_string(mean) + ", worst " + std::to_string(worst) + " (want " + std::to_string(want[0]) + ")");
+
+            // The setting off: the SDR direct pipeline, pale again.
+            r.setHdrConversion(false, 1.0f);
+            r.updateVideoP010Test(W, H, y16.data(), uv16.data(), 9, false, kSlot, hdr);
+            for (int i = 0; i < 3; ++i) rig.frame();
+            r.waitIdle();
+            const Pixels eye2 = readImage(*c, 0);
+            const uint8_t* q = &eye2.px[(static_cast<std::size_t>(320) * eye2.w + 320) * 4];
+            check(std::fabs(static_cast<double>(q[0]) - 148.0) <= 4.0,
+                  "direct 360 sphere with Fix HDR Colors off stays pale (" + std::to_string(q[0]) + ")");
+            r.setHdrConversion(true, 1.0f);
+        }
+        r.setProjectionMode(VulkanRenderer::ProjectionMode::Flat);
+    }
+
+    std::printf("%d checks, %d failed", g_checks, g_failures);
+    if (g_skipped > 0) std::printf(", %d skipped", g_skipped);
+    std::printf("\n");
     std::fflush(stdout);
     r.waitIdle();
     std::_Exit(g_failures ? 1 : 0);  // (no teardown: the stand-in's swapchains have no runtime behind them)
