@@ -385,7 +385,9 @@ One thread, one `poll` through `Io::pump` (player's stdin, socket, DNS pipe), 50
 
 `tools/watch_together_test.py <build>/plugins/watch-together` plays the player (`apiMinor` 0 and 1, settable seek time) against the
 official server from `~/syncplay` on 127.0.0.1 (plain; TLS with a throwaway CA that has `keyUsage`; password). Pure logic:
-`tools/watch_together_sync_test.cpp`. Scratch HOME, no outside network; a missing server fails.
+`tools/watch_together_sync_test.cpp`. Scratch HOME, no outside network; a missing server fails. The simulated player samples position
+and clock together and applies commands within milliseconds, like the real player; measuring a stale position against a fresh clock
+showed phantom offsets of exactly one tick.
 
 1. No socket before Join; not joined after a restart; Leave closes.
 2. Through a logging proxy every line is as in 1.1 / 1.2 / 1.4; no name, title or path in any line, stderr or `log`.
