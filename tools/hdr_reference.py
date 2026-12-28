@@ -130,11 +130,11 @@ def curves(transfer, peak=1000.0, gain=1.0, n=1024):
     def half(v):
         return struct.unpack("e", struct.pack("e", v))[0]
     g = [i / (n - 1) for i in range(n)]
-    light = [half(pq_eotf(v) / WHITE if transfer == "pq" else to_scene(v)) for v in g]
+    light = [half(gain * pq_eotf(v) / WHITE if transfer == "pq" else to_scene(v)) for v in g]
     scale = [0.0] + [eetf((u**4 * MMAX) * WHITE, peak * gain) / (u**4 * MMAX * WHITE) for u in g[1:]]
     scale[0] = scale[1]
     return [light, [half(v) for v in scale], [half(srgb_inv(u**4)) for u in g],
-            [half(1000 / WHITE * (u**4) ** 0.2) for u in g]]
+            [half(gain * 1000 / WHITE * (u**4) ** 0.2) for u in g]]
 
 
 def tap(curve, u):
@@ -145,7 +145,7 @@ def tap(curve, u):
     return curve[i] * (1 - f) + curve[i + 1] * f
 
 
-def convert_curves(t, rgb, transfer="pq", gain=1.0):
+def convert_curves(t, rgb, transfer="pq"):
     light, scale, encode, ootf = t
     c = [tap(light, v) for v in rgb]
     if transfer == "hlg":
@@ -153,19 +153,22 @@ def convert_curves(t, rgb, transfer="pq", gain=1.0):
         k = tap(ootf, ys ** 0.25)
         c = [v * k for v in c]
     c = [sum(TO709[i][j] * c[j] for j in range(3)) for i in range(3)]
-    c = [max(v * gain, 0.0) for v in soft_gamut(c)]
+    c = [max(v, 0.0) for v in soft_gamut(c)]
     k = tap(scale, (max(c) / MMAX) ** 0.25)
     return [tap(encode, min(max(v * k, 0), 1) ** 0.25) for v in c]
 
 
 def curve_error():
     rnd = random.Random(1)
-    points = [[i / 4000] * 3 for i in range(4001)] + [[rnd.random() for _ in range(3)] for _ in range(20000)]
-    for transfer in ("pq", "hlg"):
-        t = curves(transfer)
-        err = sorted(max(abs(a - b) * 255 for a, b in zip(convert_curves(t, p, transfer), convert(p, transfer)))
-                     for p in points)
-        print(f"{transfer:3} 1D curves: mean {sum(err)/len(err):.3f}  max {err[-1]:.3f}  (8-bit output codes)")
+    points = [[i / 2000] * 3 for i in range(2001)] + [[rnd.random() for _ in range(3)] for _ in range(6000)]
+    for transfer, peak in (("pq", 400), ("pq", 1000), ("pq", 4000), ("hlg", 1000)):
+        for gain in (0.75, 1.0, 1.5):
+            t = curves(transfer, peak, gain)
+            err = sorted(max(abs(a - b) * 255 for a, b in zip(convert_curves(t, p, transfer),
+                                                               convert(p, transfer, True, peak, gain)))
+                         for p in points)
+            print(f"{transfer:3} 1D curves, P {peak:4}, g {gain:4}: mean {sum(err)/len(err):.3f}  "
+                  f"max {err[-1]:.3f}  (8-bit output codes)")
 
 
 def lookup_tetra(table, n, rgb):

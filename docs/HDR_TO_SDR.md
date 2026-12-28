@@ -54,8 +54,8 @@ HLG (`a = 0.17883277`, `b = 1 - 4a`, `c = 0.5 - a ln(4a)`): scene light `E = E'^
 `L = 1000 * Ys^0.2 * E`, `Ys = 0.2627 R + 0.6780 G + 0.0593 B`.
 
 **2. Source peak `P`** (cd/m²). HLG: 1000. PQ: MaxCLL and the mastering display's maximum, each believed only in
-100..10000; both: the smaller; one: that one; none: 1000. Then clamp to 400..4000. (MaxCLL 0 or a few nits is common;
-below 400 the curve degenerates; above 4000 the picture gets dim for the sake of a few pixels, which now clip.)
+100..10000; both: the smaller; one: that one; none: 1000. Then clamp to 400..4000. (At 203 or below the curve has no
+meaning, and 400 keeps a safe distance; above 4000 the picture gets dim for the sake of a few pixels, which now clip.)
 
 **3. Primaries** BT.2020 -> BT.709, in light (skipped for a BT.709-tagged file):
 
@@ -81,7 +81,7 @@ and changes only the offending channel.
 Why the largest channel: the ratios of R, G, B stay, so **no hue shift**, and no channel can exceed white, so nothing
 clips afterwards. Per channel would turn bright orange yellow and wash highlights out. On luminance, a bright blue
 (luminance 0.07 of its channel) would stay far above white and clip. The price: bright saturated colours come out a bit
-darker, and highlights keep their colour instead of fading toward white. It is monotonic for every `P` in range.
+darker, and highlights keep their colour instead of fading toward white. It is monotonic for every `P` and `g` used here.
 
 **7. Output curve:** `C/203`, clamped to 0..1, through the **inverse sRGB curve** (`12.92 v`, else
 `1.055 v^(1/2.4) - 0.055`). The video shaders decode with sRGB next, so the light on the headset is exactly what step 6 gave.
@@ -157,8 +157,9 @@ Because `g` is inside the curves, the shader needs only two flags (HLG, BT.2020)
 3000 values: done on the render thread when a screen's tags or the brightness change.
 
 **Pipelines** (built when the first HDR frame needs them): `resolve.frag` with `-DHDR` (set 1 = curves; flags as a
-push constant); the same with `-DHDR -DNV12`; `video_sphere.frag` with `-DHDR` (and its single-sample twin; flags in
-the unused `conversion.z`). Use `VARIANTS`, as for `picture_quad`, so the SDR SPIR-V does not change.
+push constant); the same with `-DHDR -DNV12`; `video_sphere.frag` with `-DHDR` (flags in the unused `conversion.z`; it
+needs a single-sample twin in `createYcbcrSingleSample` and `eyePipeline`). `destroyYcbcr` frees them with the rest.
+Use `VARIANTS`, as for `picture_quad`, so the SDR SPIR-V does not change.
 
 **Cost per second** (curve fetches; the decoder fetch stays as it is):
 
@@ -191,7 +192,7 @@ Chosen: the third. The 4th power of a PQ signal is roughly proportional to light
 ## 5. Software path
 
 It serves VP9 10-bit, stepping in software, a busy or refused hardware decoder, and frame-sequential 3D.
-`copyVideoToNv12` cuts 10 bits to 8, and `swscale` dithers while doing it (seen: ordered 2x2). One 8-bit PQ step is
+`copyVideoToNv12` cuts 10 bits to 8, and `swscale` dithers while doing it (seen with FFmpeg 7.1: ordered 2x2). One 8-bit PQ step is
 up to 3.4 output codes around 100 cd/m² (10-bit: under 1), so the dither shows as a very fine grain, not as bands.
 **Keep the 8-bit upload.** A 16-bit upload would double the staging and stepping buffers; do it only if the headset
 shows a problem.
