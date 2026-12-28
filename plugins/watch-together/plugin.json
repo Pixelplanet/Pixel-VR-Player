@@ -1,0 +1,21 @@
+{
+  "id": "org.pixelvr.watch-together",
+  "name": "Watch Together",
+  "version": "0.1.0",
+  "api": 1,
+  "description": "Watch the same video in step with friends over a Syncplay server: the server and the others see your name, the room and the video's length and position, never its name.",
+  "author": "Pixel VR Player",
+  "homepage": "https://github.com/Pixelplanet/Pixel-VR-Player",
+  "license": "MIT",
+  "exec": ["watch-together"],
+  "permissions": ["playback", "control", "network", "ui"],
+  "neverVault": true,
+  "settings": [
+    { "key": "join", "type": "action", "label": "Join room" },
+    { "key": "room", "type": "text", "label": "Room (tell your friends)" },
+    { "key": "newroom", "type": "action", "label": "Make a new room name" },
+    { "key": "name", "type": "text", "label": "Your name (up to 16 letters)" },
+    { "key": "server", "type": "text", "label": "Server (the same for all friends)", "default": "syncplay.pl:8999" },
+    { "key": "password", "type": "text", "label": "Server password (own server only)" }
+  ]
+}

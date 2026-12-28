@@ -13,6 +13,8 @@ pkgs=(
   libpulse-dev libfreetype-dev libsmbclient-dev libturbojpeg0-dev libass-dev
   libssh-dev libcurl4-openssl-dev libssl-dev
   libdav1d-dev libgnutls28-dev zlib1g-dev curl xz-utils patch
+  # Mbed TLS: static TLS for the Watch Together plugin (plugins/watch-together)
+  libmbedtls-dev
   libx11-dev libxrandr-dev libxxf86vm-dev libgl-dev
   # heif-enc (libheif-examples) writes the HEIC / AVIF test pictures, but since libheif 1.19
   # Debian ships the encoders as separate plugins: x265 for HEIC, rav1e for AVIF.
