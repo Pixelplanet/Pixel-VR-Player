@@ -31,6 +31,7 @@ jobs:
             libpulse-dev libfreetype-dev libsmbclient-dev libturbojpeg0-dev libass-dev \
             libssh-dev libcurl4-openssl-dev libssl-dev \
             libdav1d-dev libgnutls28-dev zlib1g-dev curl xz-utils patch \
+            libmbedtls-dev \
             libx11-dev libxrandr-dev libxxf86vm-dev libgl-dev \
             python3 python3-venv
 
@@ -121,7 +122,7 @@ jobs:
         run: |
           set -eux
           mkdir -p plugin-assets
-          for p in funscript deovr-remote; do
+          for p in funscript deovr-remote watch-together; do
             f=$(sh tools/package-plugin.sh "build/plugins/$p" plugin-assets)
             tar -tzf "$f" | grep -q "^$p/plugin.json$"
             file "build/plugins/$p/$p" | grep -q 'ARM aarch64'
