@@ -375,6 +375,17 @@ private:
 
         if (!joined_) return;
         // Which video do we follow? (design 4)
+        if (reopenScreen_ == screen) {
+            // The followed screen moved to the next video: the host sends
+            // media.close "replaced" immediately before every new media.open on
+            // the same screen (plugin_host.cpp update()), so the branch below
+            // never sees it. Follow the new video whatever is selected now.
+            reopenScreen_ = -1;
+            if (s.shareable) {
+                startFollowing(screen, media, now);
+                return;
+            }
+        }
         if (followScreen_ == screen && followMedia_ != media) {
             startFollowing(screen, media, now);  // our followed screen opened a new video
         } else if (followScreen_ < 0 && s.shareable && (screen == selectedScreen_ || noShareableOpen(screen))) {
@@ -429,6 +440,11 @@ private:
         s.media.clear();
         s.playing = false;
         if (screen != followScreen_) return;
+        // The host sends close "replaced" immediately before the next
+        // media.open on this screen (a new video replaces the old one):
+        // remember the screen so that open is followed (design 4). "eof" and
+        // "stop" mean the screen went to something that is not a video.
+        if (m.getString("reason") == "replaced") reopenScreen_ = screen;
         // The followed video closed (design 7): Idle, echo, ready false. A closed
         // player is not stalled and has no command pending: clear the tracking so
         // a stale stall cannot report the closed player's position 0 (which would
@@ -670,6 +686,7 @@ private:
         }
         // On Join: the selected screen's video (design 4).
         followScreen_ = -1;
+        reopenScreen_ = -1;
         followMedia_.clear();
         followShareable_ = false;
         havePrevFollow_ = false;
@@ -717,6 +734,7 @@ private:
         ourName_.clear();
         m_ = Memory{};
         followScreen_ = -1;
+        reopenScreen_ = -1;
         followMedia_.clear();
         followShareable_ = false;
         holdUser_.clear();
@@ -1277,6 +1295,7 @@ private:
         users_.clear();
         m_ = Memory{};
         followScreen_ = -1;
+        reopenScreen_ = -1;
         followMedia_.clear();
         followShareable_ = false;
         reconnectAt_ = 0;
@@ -1392,29 +1411,49 @@ private:
         }
         const bool othersHaveFiles = !noOtherWithFile();
         if (reason == SettleReason::Join || reason == SettleReason::Reconnect) {
-            if (reason == SettleReason::Reconnect && m_.holdReason == 1) {
-                // We were holding when the connection dropped (design 4): keep
-                // the hold while another user still has a different video,
-                // or we would lead with our old episode and yank them back.
-                std::string who;
-                double theirDur = 0;
+            if (reason == SettleReason::Reconnect && othersHaveFiles) {
+                // After a reconnect, follow only a room that has our video
+                // (design 5: within 2.5 s is the same video). With everyone else
+                // on another video, following the fresh room would seek us to its
+                // start (0:00 after a server restart) and leading would yank
+                // them: hold instead, for whoever is there (design 4).
+                bool anySame = false;
                 for (const auto& kv : users_) {
-                    if (kv.second.hasFile && std::fabs(kv.second.duration - followDuration_) > 0.5) {
-                        who = kv.first;
-                        theirDur = kv.second.duration;
+                    if (kv.second.hasFile && std::fabs(kv.second.duration - followDuration_) <= 2.5) {
+                        anySame = true;
                         break;
                     }
                 }
-                if (!who.empty()) {
-                    m_.phase = Phase::Hold;
-                    m_.holdTheirDuration = theirDur;
-                    holdUser_ = who;
-                    firstVideoSinceJoin_ = false;
-                    updateStatus(now);
-                    updateReady(now);
-                    return;
+                if (!anySame) {
+                    // Prefer the one we held for, else the first user with a
+                    // file; othersHaveFiles guarantees one exists.
+                    auto it = users_.find(holdUser_);
+                    if (holdUser_.empty() || it == users_.end() || !it->second.hasFile) {
+                        it = users_.end();
+                        for (auto kv = users_.begin(); kv != users_.end(); ++kv) {
+                            if (kv->second.hasFile) {
+                                it = kv;
+                                break;
+                            }
+                        }
+                    }
+                    if (it != users_.end()) {
+                        m_.phase = Phase::Hold;
+                        m_.holdReason = 1;
+                        m_.holdTheirDuration = it->second.duration;
+                        holdUser_ = it->first;
+                        firstVideoSinceJoin_ = false;
+                        updateStatus(now);
+                        updateReady(now);
+                        return;
+                    }
                 }
-                m_.holdReason = 0;  // nobody differs any more: the hold is over
+            }
+            if (reason == SettleReason::Reconnect && m_.holdReason == 1) {
+                // We were holding when the connection dropped (design 4). The
+                // rule above did not fire: nobody has a file, or somebody is on
+                // our video again — the hold is over.
+                m_.holdReason = 0;
                 holdUser_.clear();
             }
             // Lead only if nobody had a file when our List arrived (design 4/7).
@@ -1432,17 +1471,33 @@ private:
         }
         // A new video opened while connected (design 4, cases 1-4).
         if (m_.holdReason == 1) {
-            // We were holding: follow when our new video has their length.
-            if (std::fabs(followDuration_ - m_.holdTheirDuration) <= 2.5) {
+            // We were holding. Judge by the user we hold for AS THEY ARE NOW:
+            // their changes and their leaving while our video was closed or in
+            // the settle are only handled in phase Hold, so holdTheirDuration
+            // alone can be stale.
+            auto it = users_.find(holdUser_);
+            if (it == users_.end() || !it->second.hasFile) {
+                // They are gone or closed their video: the hold is over; decide
+                // like any new video below.
+                m_.holdReason = 0;
+                holdUser_.clear();
+            } else if (std::fabs(it->second.duration - followDuration_) <= 2.5) {
+                // Our new video has their length: they returned to ours, or we
+                // opened theirs. Follow.
                 m_.holdReason = 0;
                 holdUser_.clear();
                 followRoom(now);
+                firstVideoSinceJoin_ = false;
+                updateStatus(now);
+                return;
             } else {
+                // Still another video: keep holding, for their current one.
                 m_.phase = Phase::Hold;
+                m_.holdTheirDuration = it->second.duration;
+                firstVideoSinceJoin_ = false;
+                updateStatus(now);
+                return;
             }
-            firstVideoSinceJoin_ = false;
-            updateStatus(now);
-            return;
         }
         if (firstVideoSinceJoin_) {
             if (othersHaveFiles) followRoom(now);
@@ -1740,6 +1795,7 @@ private:
 
     // Followed video.
     int followScreen_ = -1;
+    int reopenScreen_ = -1;  // followed screen that closed "replaced": follow its next open
     std::string followMedia_, followFileName_;
     bool followShareable_ = false;
     double followDuration_ = 0;
