@@ -7,6 +7,7 @@
 #include "gfx/stats_layer.hpp"
 #include "gfx/text_atlas.hpp"
 #include "media/depth3d.hpp"
+#include "media/hdr_tone.hpp"
 #include "ui/button_labels.hpp"
 #include "ui/settings_layout.hpp"
 #include "ui/settings_picker.hpp"
@@ -1716,6 +1717,14 @@ private:
     void fillDepthPush(int slot, float extra[4], float& rangeW) const;
     bool createYcbcrPipeline(VideoSlot& v, uint32_t fourcc, int colorspace, bool fullRange);
     void destroyYcbcr(VideoSlot& v);
+    // HDR to SDR (docs/HDR_TO_SDR.md sections 3-4): the four 1D curves as one 1024x1
+    // R16G16B16A16_SFLOAT texture in the slot (set 1 of the HDR pipelines), rebuilt when the
+    // frame's tags or the brightness change; and the HDR pipelines (built when the first HDR
+    // frame needs them, destroyed with destroyYcbcr). The curves outlive destroyYcbcr: the
+    // software path resolves through them too.
+    bool ensureHdrCurves(VideoSlot& v);
+    bool ensureHdrPipelines(VideoSlot& v);
+    void destroyHdrCurves(VideoSlot& v);
     // `mips`: a full mip chain (flat screens shown small); 180/360 needs none.
     bool createResolveTarget(VideoSlot& v, int width, int height, bool mips = true);
     void destroyRetiredFrames(VideoSlot& v, std::size_t keep);  // oldest first, down to `keep`
@@ -2176,6 +2185,7 @@ private:
         bool draw = false;      // false: the sphere shows nothing this frame
         bool direct = false;    // straight from the decoder's frame (Y'CbCr sampler)
         bool resolved = false;  // the resolved RGBA copy (else the CPU luma / chroma textures)
+        bool hdr = false;       // direct, converted to SDR in the shader (set 1 = the curves)
         VkPipeline pipe = VK_NULL_HANDLE;
         VkPipelineLayout layout = VK_NULL_HANDLE;
         VkDescriptorSet set = VK_NULL_HANDLE;
@@ -2806,6 +2816,26 @@ private:
         int directW = 0, directH = 0;  // its frame size
         VkPipelineLayout ycbcrSphereDirectLayout = VK_NULL_HANDLE;
         VkPipeline ycbcrSphereDirectPipeline = VK_NULL_HANDLE;
+
+        // HDR to SDR (docs/HDR_TO_SDR.md): the held frame's tags and whether this frame is
+        // converted (its tags say PQ / HLG and the setting allows it). The curves and the HDR
+        // pipelines below are built on the first converted frame.
+        HdrInfo hdr;
+        bool hdrConvert = false;
+        HdrInfo hdrCurvesKey;      // what the curve texture holds
+        float hdrCurvesGain = -1.0f;
+        VkImage hdrCurveImage = VK_NULL_HANDLE;
+        VkDeviceMemory hdrCurveMemory = VK_NULL_HANDLE;
+        VkImageView hdrCurveView = VK_NULL_HANDLE;
+        VkSampler hdrCurveSampler = VK_NULL_HANDLE;
+        VkDescriptorSetLayout hdrCurveSetLayout = VK_NULL_HANDLE;
+        VkDescriptorPool hdrCurvePool = VK_NULL_HANDLE;
+        VkDescriptorSet hdrCurveSet = VK_NULL_HANDLE;
+        VkPipelineLayout resolveHdrLayout = VK_NULL_HANDLE;
+        VkPipeline resolveHdrPipeline = VK_NULL_HANDLE;
+        VkPipelineLayout sphereDirectHdrLayout = VK_NULL_HANDLE;
+        VkPipeline sphereDirectHdrPipeline = VK_NULL_HANDLE;
+        VkPipeline sphereDirectHdrPipeline1x = VK_NULL_HANDLE;
         // Single-sampled eye pass (renderPass1x_) variants, built when 360/180
         // needs them; ycbcr1xTried: built (or failed) for the current set.
         VkPipeline ycbcrQuadPipeline1x = VK_NULL_HANDLE;
@@ -2945,6 +2975,11 @@ private:
     bool flatSingleSample_ = true;      // no MSAA in flat mode either (PIXELVR_FLAT_MSAA=1: MSAA)
     bool resolveHalf_ = true;           // video converted at the screen's size (PIXELVR_RESOLVE_HALF=0: full)
     bool softHighlights_ = false;       // Soften Highlights (see setSoftHighlights)
+    // HDR to SDR (docs/HDR_TO_SDR.md section 8): "Fix HDR Colors" and the brightness gain
+    // (0.75 / 1 / 1.5). The setting itself is wired in step 6; frames convert when their tags
+    // say PQ / HLG and hdrEnabled_ is on.
+    bool hdrEnabled_ = true;
+    float hdrGain_ = 1.0f;
     bool renderModeForced_ = false;     // one of those env vars is set: the bench `render` command is ignored
     bool eyeSingleSample_ = false;      // the eye pass being recorded is single-sampled
     bool singleSampleLogged_ = false;

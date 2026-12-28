@@ -43,13 +43,15 @@ function(pixelvr_compile_shaders TARGET_NAME)
         endif()
         set(_out "${ARG_OUTPUT_DIR}/${_name}.spv")
         set(_abs "${CMAKE_CURRENT_SOURCE_DIR}/${_src}")
+        # Every .glsl include next to the sources: an include change rebuilds the shaders that use it.
+        file(GLOB _glsl_includes "${CMAKE_CURRENT_SOURCE_DIR}/shaders/*.glsl")
 
         if(PIXELVR_GLSLC)
             add_custom_command(
                 OUTPUT "${_out}"
                 COMMAND "${PIXELVR_GLSLC}" -O --target-env=vulkan1.1 ${_define}
                         "${_abs}" -o "${_out}"
-                DEPENDS "${_abs}"
+                DEPENDS "${_abs}" ${_glsl_includes}
                 COMMENT "glslc ${_name}"
                 VERBATIM)
         else()
@@ -57,7 +59,7 @@ function(pixelvr_compile_shaders TARGET_NAME)
                 OUTPUT "${_out}"
                 COMMAND "${PIXELVR_GLSLANG}" -V --target-env vulkan1.1 ${_define}
                         "${_abs}" -o "${_out}"
-                DEPENDS "${_abs}"
+                DEPENDS "${_abs}" ${_glsl_includes}
                 COMMENT "glslangValidator ${_name}"
                 VERBATIM)
         endif()

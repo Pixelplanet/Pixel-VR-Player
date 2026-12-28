@@ -2144,6 +2144,11 @@ bool VulkanRenderer::createYcbcrSingleSample(VideoSlot& v) {
                            v.ycbcrSphereDirectPipeline1x, false, renderPass1x_, one, nullptr, kWriteRgba, false,
                            kMaskTest);
     }
+    if (ok && v.sphereDirectHdrPipeline != VK_NULL_HANDLE && v.sphereDirectHdrPipeline1x == VK_NULL_HANDLE) {
+        ok = buildPipeline("sphere.vert.spv", "video_sphere_hdr.frag.spv", v.sphereDirectHdrLayout,
+                           v.sphereDirectHdrPipeline1x, false, renderPass1x_, one, nullptr, kWriteRgba, false,
+                           kMaskTest);
+    }
     // The screen glow's variant too (else built in the middle of the first frame that draws it).
     if (ok && v.ycbcrAmbilightPipeline != VK_NULL_HANDLE && v.ycbcrAmbilightPipeline1x == VK_NULL_HANDLE &&
         !v.ycbcrAmbilight1xTried) {
@@ -2180,7 +2185,9 @@ bool VulkanRenderer::wantSingleSampleEye() {
         const bool missing = (v.ycbcrQuadPipeline != VK_NULL_HANDLE && v.ycbcrQuadPipeline1x == VK_NULL_HANDLE) ||
                              (v.ycbcrSpherePipeline != VK_NULL_HANDLE && v.ycbcrSpherePipeline1x == VK_NULL_HANDLE) ||
                              (v.ycbcrSphereDirectPipeline != VK_NULL_HANDLE &&
-                              v.ycbcrSphereDirectPipeline1x == VK_NULL_HANDLE);
+                              v.ycbcrSphereDirectPipeline1x == VK_NULL_HANDLE) ||
+                             (v.sphereDirectHdrPipeline != VK_NULL_HANDLE &&
+                              v.sphereDirectHdrPipeline1x == VK_NULL_HANDLE);
         if (!missing) continue;
         // Built the first time 360/180 needs them (a clip opened in 360/180
         // already has them, see createYcbcrPipeline).
@@ -2206,6 +2213,7 @@ VkPipeline VulkanRenderer::eyePipeline(VkPipeline p) const {
         if (p == v.ycbcrQuadPipeline) return v.ycbcrQuadPipeline1x;
         if (p == v.ycbcrSpherePipeline) return v.ycbcrSpherePipeline1x;
         if (p == v.ycbcrSphereDirectPipeline) return v.ycbcrSphereDirectPipeline1x;
+        if (p == v.sphereDirectHdrPipeline) return v.sphereDirectHdrPipeline1x;
     }
     // Flat-mode-only pipelines (screen glows, in-scene browser screens): never
     // bound while the eye pass is single-sampled.
@@ -2223,8 +2231,11 @@ VulkanRenderer::SphereVideoPath VulkanRenderer::sphereVideoPath(const VideoSlot&
     SphereVideoPath p;
     const bool resolved = videoResolved(v);
     // Straight from the decoder's frame (see updateVideoDmabuf), else the
-    // resolved RGBA copy / the CPU-uploaded texture.
-    const bool direct = v.usingDmabuf && v.directActive && v.ycbcrSphereDirectPipeline != VK_NULL_HANDLE;
+    // resolved RGBA copy / the CPU-uploaded texture. An HDR frame drawn straight
+    // from the decoder uses the HDR direct pipeline (converted in the shader).
+    const VkPipeline directPipe =
+        v.hdrConvert ? v.sphereDirectHdrPipeline : v.ycbcrSphereDirectPipeline;
+    const bool direct = v.usingDmabuf && v.directActive && directPipe != VK_NULL_HANDLE;
     // Between frames after a seek. A clip shown straight from the decoder
     // never fills the resolved copy, which still holds an older clip's
     // picture: show nothing rather than that.
@@ -2233,8 +2244,9 @@ VulkanRenderer::SphereVideoPath VulkanRenderer::sphereVideoPath(const VideoSlot&
     p.direct = direct;
     p.resolved = !direct && resolved;
     if (direct) {
-        p.pipe = v.ycbcrSphereDirectPipeline;
-        p.layout = v.ycbcrSphereDirectLayout;
+        p.hdr = v.hdrConvert;
+        p.pipe = directPipe;
+        p.layout = v.hdrConvert ? v.sphereDirectHdrLayout : v.ycbcrSphereDirectLayout;
         p.set = v.directSets[v.directIdx];
     } else if (resolved) {
         p.pipe = v.ycbcrSpherePipeline;
@@ -12295,8 +12307,14 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                 const VkPipelineLayout layout = path.layout;
                 const VkDescriptorSet set = path.set;
                 vkCmdBindPipeline(commandBuffer_, VK_PIPELINE_BIND_POINT_GRAPHICS, eyePipeline(pipe));
-                vkCmdBindDescriptorSets(commandBuffer_, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                                        layout, 0, 1, &set, 0, nullptr);
+                if (path.hdr) {  // set 1: the HDR curves (docs/HDR_TO_SDR.md section 4)
+                    VkDescriptorSet sets[2] = {set, v.hdrCurveSet};
+                    vkCmdBindDescriptorSets(commandBuffer_, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 2,
+                                            sets, 0, nullptr);
+                } else {
+                    vkCmdBindDescriptorSets(commandBuffer_, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                            layout, 0, 1, &set, 0, nullptr);
+                }
                 // Fold the recenter yaw + viewpoint tilt into the camera orientation
                 // and scale the FOV by the zoom so 360/180 content can be re-angled and
                 // pushed nearer/farther.
@@ -12344,6 +12362,12 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                 if (direct) {  // crop the decoder's padding, as for the resolve
                     push.conversion[0] = v.drmUvScaleX;
                     push.conversion[1] = v.drmUvScaleY;
+                    // The HDR flags, written on EVERY direct draw: fillCommon copied
+                    // v.conversion, which can still hold a YCbCr coefficient from a
+                    // software frame (docs/HDR_TO_SDR.md section 3).
+                    push.conversion[2] =
+                        v.hdrConvert && v.hdr.transfer == HdrInfo::Transfer::Hlg ? 1.0f : 0.0f;
+                    push.conversion[3] = v.hdrConvert && v.hdr.bt2020 ? 1.0f : 0.0f;
                 }
                 // Focus (grip + stick): this view's signed half of the shift (stereo only; mono stays
                 // as it is). Equirectangular slides lon by it, fisheye turns the view ray.
@@ -18834,6 +18858,254 @@ void VulkanRenderer::destroyVideoResources(VideoSlot& v) {
     v.videoWidth = 0;
     v.videoHeight = 0;
     v.videoLayoutInitialized = false;
+    destroyHdrCurves(v);  // the slot's HDR curves go with its video resources
+}
+
+// --- HDR to SDR (docs/HDR_TO_SDR.md sections 3-4) ------------------------------------------
+
+// The four 1D curves as one 1024x1 R16G16B16A16_SFLOAT texture (8 KB), rebuilt when the frame's
+// tags or the brightness gain change. Rare (once per video / setting change): uploaded
+// synchronously through the shared upload command buffer.
+bool VulkanRenderer::ensureHdrCurves(VideoSlot& v) {
+    if (v.hdrCurveImage == VK_NULL_HANDLE) {
+        VkImageCreateInfo ii{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+        ii.imageType = VK_IMAGE_TYPE_2D;
+        ii.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+        ii.extent = {static_cast<uint32_t>(kHdrCurveSize), 1, 1};
+        ii.mipLevels = 1;
+        ii.arrayLayers = 1;
+        ii.samples = VK_SAMPLE_COUNT_1_BIT;
+        ii.tiling = VK_IMAGE_TILING_OPTIMAL;
+        ii.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+        ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        if (vkCreateImage(device_, &ii, nullptr, &v.hdrCurveImage) != VK_SUCCESS) return false;
+        VkMemoryRequirements req{};
+        vkGetImageMemoryRequirements(device_, v.hdrCurveImage, &req);
+        VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        alloc.allocationSize = req.size;
+        alloc.memoryTypeIndex = findMemoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        if (vkAllocateMemory(device_, &alloc, nullptr, &v.hdrCurveMemory) != VK_SUCCESS ||
+            vkBindImageMemory(device_, v.hdrCurveImage, v.hdrCurveMemory, 0) != VK_SUCCESS) {
+            return false;
+        }
+        VkImageViewCreateInfo iv{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        iv.image = v.hdrCurveImage;
+        iv.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        iv.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+        iv.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        if (vkCreateImageView(device_, &iv, nullptr, &v.hdrCurveView) != VK_SUCCESS) return false;
+
+        VkSamplerCreateInfo si{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+        si.magFilter = VK_FILTER_LINEAR;
+        si.minFilter = VK_FILTER_LINEAR;
+        si.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+        si.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        si.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        si.maxLod = 0.0f;
+        if (vkCreateSampler(device_, &si, nullptr, &v.hdrCurveSampler) != VK_SUCCESS) return false;
+
+        VkDescriptorSetLayoutBinding b{};
+        b.binding = 0;
+        b.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        b.descriptorCount = 1;
+        b.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+        b.pImmutableSamplers = &v.hdrCurveSampler;
+        VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+        li.bindingCount = 1;
+        li.pBindings = &b;
+        if (vkCreateDescriptorSetLayout(device_, &li, nullptr, &v.hdrCurveSetLayout) != VK_SUCCESS) {
+            return false;
+        }
+        VkDescriptorPoolSize ps{};
+        ps.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        ps.descriptorCount = 1;
+        VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+        pi.maxSets = 1;
+        pi.poolSizeCount = 1;
+        pi.pPoolSizes = &ps;
+        if (vkCreateDescriptorPool(device_, &pi, nullptr, &v.hdrCurvePool) != VK_SUCCESS) return false;
+        VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        ai.descriptorPool = v.hdrCurvePool;
+        ai.descriptorSetCount = 1;
+        ai.pSetLayouts = &v.hdrCurveSetLayout;
+        if (vkAllocateDescriptorSets(device_, &ai, &v.hdrCurveSet) != VK_SUCCESS) return false;
+        VkDescriptorImageInfo di{};
+        di.imageView = v.hdrCurveView;
+        di.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        VkWriteDescriptorSet dw{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        dw.dstSet = v.hdrCurveSet;
+        dw.dstBinding = 0;
+        dw.descriptorCount = 1;
+        dw.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        dw.pImageInfo = &di;
+        vkUpdateDescriptorSets(device_, 1, &dw, 0, nullptr);
+        v.hdrCurvesGain = -1.0f;  // built below
+    }
+    if (v.hdrCurvesKey == v.hdr && v.hdrCurvesGain == hdrGain_) return true;
+
+    // The values hdrBuildCurves made, rounded to the texture's half precision.
+    float curves[kHdrCurveSize * 4];
+    hdrBuildCurves(curves, v.hdr, hdrGain_);
+    std::vector<uint16_t> half(kHdrCurveSize * 4);
+    for (int i = 0; i < kHdrCurveSize * 4; ++i) half[i] = hdrFloatToHalf(curves[i]);
+
+    const VkDeviceSize bytes = static_cast<VkDeviceSize>(half.size() * sizeof(uint16_t));
+    VkBuffer staging = VK_NULL_HANDLE;
+    VkDeviceMemory stagingMem = VK_NULL_HANDLE;
+    {
+        VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        bi.size = bytes;
+        bi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+        bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        if (vkCreateBuffer(device_, &bi, nullptr, &staging) != VK_SUCCESS) return false;
+        VkMemoryRequirements req{};
+        vkGetBufferMemoryRequirements(device_, staging, &req);
+        VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        alloc.allocationSize = req.size;
+        alloc.memoryTypeIndex =
+            findMemoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                                   VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        if (vkAllocateMemory(device_, &alloc, nullptr, &stagingMem) != VK_SUCCESS ||
+            vkBindBufferMemory(device_, staging, stagingMem, 0) != VK_SUCCESS) {
+            vkDestroyBuffer(device_, staging, nullptr);
+            return false;
+        }
+        void* mapped = nullptr;
+        if (vkMapMemory(device_, stagingMem, 0, bytes, 0, &mapped) != VK_SUCCESS) {
+            vkDestroyBuffer(device_, staging, nullptr);
+            vkFreeMemory(device_, stagingMem, nullptr);
+            return false;
+        }
+        std::memcpy(mapped, half.data(), bytes);
+        vkUnmapMemory(device_, stagingMem);
+    }
+
+    const bool firstUpload = v.hdrCurvesGain < 0.0f;
+    vkResetCommandBuffer(uploadCmd_, 0);
+    VkCommandBufferBeginInfo cb{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    cb.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vkBeginCommandBuffer(uploadCmd_, &cb);
+    VkImageMemoryBarrier toDst{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    toDst.oldLayout = firstUpload ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    toDst.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    toDst.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    toDst.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    toDst.image = v.hdrCurveImage;
+    toDst.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    toDst.srcAccessMask = firstUpload ? 0 : VK_ACCESS_SHADER_READ_BIT;
+    toDst.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    vkCmdPipelineBarrier(uploadCmd_,
+                         firstUpload ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT
+                                     : VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &toDst);
+    VkBufferImageCopy region{};
+    region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    region.imageExtent = {static_cast<uint32_t>(kHdrCurveSize), 1, 1};
+    vkCmdCopyBufferToImage(uploadCmd_, staging, v.hdrCurveImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
+                           &region);
+    VkImageMemoryBarrier toSrc{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    toSrc.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    toSrc.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    toSrc.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    toSrc.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    toSrc.image = v.hdrCurveImage;
+    toSrc.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    toSrc.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    toSrc.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    vkCmdPipelineBarrier(uploadCmd_, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &toSrc);
+    vkEndCommandBuffer(uploadCmd_);
+    VkSubmitInfo su{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    su.commandBufferCount = 1;
+    su.pCommandBuffers = &uploadCmd_;
+    vkQueueSubmit(queue_, 1, &su, uploadFence_);
+    vkWaitForFences(device_, 1, &uploadFence_, VK_TRUE, UINT64_MAX);
+    vkResetFences(device_, 1, &uploadFence_);
+    vkDestroyBuffer(device_, staging, nullptr);
+    vkFreeMemory(device_, stagingMem, nullptr);
+
+    v.hdrCurvesKey = v.hdr;
+    v.hdrCurvesGain = hdrGain_;
+    return true;
+}
+
+// The pipelines that sample the curves: the HDR resolve (set 0 = the imported frame, set 1 =
+// the curves, flags as a push constant) and the HDR direct sphere (the same two sets). Built
+// when the first HDR frame needs them; destroyYcbcr frees them (they bind the ycbcr set
+// layout), the curves stay.
+bool VulkanRenderer::ensureHdrPipelines(VideoSlot& v) {
+    if (v.ycbcrSetLayout == VK_NULL_HANDLE || v.hdrCurveSetLayout == VK_NULL_HANDLE) return false;
+    if (v.resolveHdrPipeline != VK_NULL_HANDLE && v.sphereDirectHdrPipeline != VK_NULL_HANDLE) return true;
+    VkDescriptorSetLayout sets[2] = {v.ycbcrSetLayout, v.hdrCurveSetLayout};
+    if (v.resolveHdrPipeline == VK_NULL_HANDLE) {
+        VkPushConstantRange push{};
+        push.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+        push.size = 16;  // the flags: x = HLG, y = BT.2020
+        VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        pl.setLayoutCount = 2;
+        pl.pSetLayouts = sets;
+        pl.pushConstantRangeCount = 1;
+        pl.pPushConstantRanges = &push;
+        if (vkCreatePipelineLayout(device_, &pl, nullptr, &v.resolveHdrLayout) != VK_SUCCESS) return false;
+        if (!buildPipeline("resolve.vert.spv", "resolve_hdr.frag.spv", v.resolveHdrLayout,
+                           v.resolveHdrPipeline, false, v.resolvePass, VK_SAMPLE_COUNT_1_BIT)) {
+            return false;
+        }
+    }
+    if (v.sphereDirectHdrPipeline == VK_NULL_HANDLE) {
+        VkPushConstantRange spherePush{};
+        spherePush.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+        spherePush.size = sizeof(SpherePush);
+        VkPipelineLayoutCreateInfo dl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        dl.setLayoutCount = 2;
+        dl.pSetLayouts = sets;
+        dl.pushConstantRangeCount = 1;
+        dl.pPushConstantRanges = &spherePush;
+        if (vkCreatePipelineLayout(device_, &dl, nullptr, &v.sphereDirectHdrLayout) != VK_SUCCESS) {
+            return false;
+        }
+        const VkSampleCountFlagBits dflt = VK_SAMPLE_COUNT_FLAG_BITS_MAX_ENUM;
+        if (!buildPipeline("sphere.vert.spv", "video_sphere_hdr.frag.spv", v.sphereDirectHdrLayout,
+                           v.sphereDirectHdrPipeline, false, VK_NULL_HANDLE, dflt, nullptr, kWriteRgba,
+                           false, kMaskTest)) {
+            return false;
+        }
+        v.ycbcr1xTried = false;  // the 1x twin is built with the others (createYcbcrSingleSample)
+    }
+    return true;
+}
+
+void VulkanRenderer::destroyHdrCurves(VideoSlot& v) {
+    if (device_ == VK_NULL_HANDLE) return;
+    if (v.hdrCurvePool != VK_NULL_HANDLE) {  // the sets first: they hold the immutable sampler
+        vkDestroyDescriptorPool(device_, v.hdrCurvePool, nullptr);
+        v.hdrCurvePool = VK_NULL_HANDLE;
+        v.hdrCurveSet = VK_NULL_HANDLE;
+    }
+    if (v.hdrCurveSetLayout != VK_NULL_HANDLE) {
+        vkDestroyDescriptorSetLayout(device_, v.hdrCurveSetLayout, nullptr);
+        v.hdrCurveSetLayout = VK_NULL_HANDLE;
+    }
+    if (v.hdrCurveSampler != VK_NULL_HANDLE) {
+        vkDestroySampler(device_, v.hdrCurveSampler, nullptr);
+        v.hdrCurveSampler = VK_NULL_HANDLE;
+    }
+    if (v.hdrCurveView != VK_NULL_HANDLE) {
+        vkDestroyImageView(device_, v.hdrCurveView, nullptr);
+        v.hdrCurveView = VK_NULL_HANDLE;
+    }
+    if (v.hdrCurveImage != VK_NULL_HANDLE) {
+        vkDestroyImage(device_, v.hdrCurveImage, nullptr);
+        v.hdrCurveImage = VK_NULL_HANDLE;
+    }
+    if (v.hdrCurveMemory != VK_NULL_HANDLE) {
+        vkFreeMemory(device_, v.hdrCurveMemory, nullptr);
+        v.hdrCurveMemory = VK_NULL_HANDLE;
+    }
+    v.hdrCurvesKey = HdrInfo{};
+    v.hdrCurvesGain = -1.0f;
 }
 
 bool VulkanRenderer::createYcbcrPipeline(VideoSlot& v, uint32_t fourcc, int colorspace,
@@ -19116,11 +19388,29 @@ void VulkanRenderer::destroyRetiredFrames(VideoSlot& v, std::size_t keep) {
 void VulkanRenderer::destroyYcbcr(VideoSlot& v) {
     destroyRetiredFrames(v, 0);  // callers have waited for the GPU
     v.directActive = false;
-    for (VkPipeline* p : {&v.ycbcrQuadPipeline1x, &v.ycbcrSpherePipeline1x, &v.ycbcrSphereDirectPipeline1x}) {
+    v.hdrConvert = false;  // the HDR pipelines go away with the ycbcr set layout; the curves stay
+    for (VkPipeline* p : {&v.ycbcrQuadPipeline1x, &v.ycbcrSpherePipeline1x, &v.ycbcrSphereDirectPipeline1x,
+                          &v.sphereDirectHdrPipeline1x}) {
         if (*p != VK_NULL_HANDLE && device_ != VK_NULL_HANDLE) vkDestroyPipeline(device_, *p, nullptr);
         *p = VK_NULL_HANDLE;
     }
     v.ycbcr1xTried = false;
+    if (v.sphereDirectHdrPipeline != VK_NULL_HANDLE) {
+        vkDestroyPipeline(device_, v.sphereDirectHdrPipeline, nullptr);
+        v.sphereDirectHdrPipeline = VK_NULL_HANDLE;
+    }
+    if (v.sphereDirectHdrLayout != VK_NULL_HANDLE) {
+        vkDestroyPipelineLayout(device_, v.sphereDirectHdrLayout, nullptr);
+        v.sphereDirectHdrLayout = VK_NULL_HANDLE;
+    }
+    if (v.resolveHdrPipeline != VK_NULL_HANDLE) {
+        vkDestroyPipeline(device_, v.resolveHdrPipeline, nullptr);
+        v.resolveHdrPipeline = VK_NULL_HANDLE;
+    }
+    if (v.resolveHdrLayout != VK_NULL_HANDLE) {
+        vkDestroyPipelineLayout(device_, v.resolveHdrLayout, nullptr);
+        v.resolveHdrLayout = VK_NULL_HANDLE;
+    }
     if (v.ycbcrSphereDirectPipeline != VK_NULL_HANDLE) {
         vkDestroyPipeline(device_, v.ycbcrSphereDirectPipeline, nullptr);
         v.ycbcrSphereDirectPipeline = VK_NULL_HANDLE;
@@ -20499,7 +20789,11 @@ void VulkanRenderer::resolveFrame(VideoSlot& v, VkImage importedImage, bool acqu
         return;
     }
 
-    // 2. Convert YCbCr -> RGBA into mip 0 of the resolve image.
+    // 2. Convert YCbCr -> RGBA into mip 0 of the resolve image. An HDR frame is
+    // converted to SDR here (once per video frame), through the curves; every
+    // reader of the resolved picture then gets SDR (docs/HDR_TO_SDR.md section 3).
+    const bool hdr = v.hdrConvert && v.resolveHdrPipeline != VK_NULL_HANDLE &&
+                     v.hdrCurveSet != VK_NULL_HANDLE;
     VkRenderPassBeginInfo rp{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
     rp.renderPass = v.resolvePass;
     rp.framebuffer = v.resolveFbo;
@@ -20513,9 +20807,19 @@ void VulkanRenderer::resolveFrame(VideoSlot& v, VkImage importedImage, bool acqu
                      {static_cast<uint32_t>(v.resolveW),
                       static_cast<uint32_t>(v.resolveH)}};
     vkCmdSetScissor(cmd, 0, 1, &scissor);
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v.resolvePipeline);
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                            v.resolveLayout, 0, 1, &v.ycbcrSet, 0, nullptr);
+    if (hdr) {
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v.resolveHdrPipeline);
+        VkDescriptorSet sets[2] = {v.ycbcrSet, v.hdrCurveSet};
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v.resolveHdrLayout, 0, 2, sets, 0,
+                                nullptr);
+        const float flags[4] = {v.hdr.transfer == HdrInfo::Transfer::Hlg ? 1.0f : 0.0f,
+                                v.hdr.bt2020 ? 1.0f : 0.0f, 0.0f, 0.0f};
+        vkCmdPushConstants(cmd, v.resolveHdrLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(flags), flags);
+    } else {
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v.resolvePipeline);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v.resolveLayout, 0, 1, &v.ycbcrSet,
+                                0, nullptr);
+    }
     vkCmdDraw(cmd, 3, 1, 0, 0);
     vkCmdEndRenderPass(cmd);  // mip 0 now in TRANSFER_SRC_OPTIMAL
 
@@ -20687,6 +20991,20 @@ void VulkanRenderer::updateVideoDmabuf(DrmVideoFrame& frame, int slot) {
         }
     }
 
+    // HDR to SDR (docs/HDR_TO_SDR.md sections 3, 6): the frame's tags decide whether this
+    // frame is converted (PQ / HLG, and the setting on). A change of tags rebuilds the
+    // curves; the first converted frame builds the HDR pipelines. SDR frames keep today's
+    // pipelines and pixels, and cost nothing here (the tags compare equal).
+    const bool wantHdr = frame.hdr.active() && hdrEnabled_;
+    if (frame.hdr != v.hdr || wantHdr != v.hdrConvert) {
+        v.hdr = frame.hdr;
+        v.hdrConvert = wantHdr;
+        if (wantHdr && (!ensureHdrCurves(v) || !ensureHdrPipelines(v))) {
+            PIXELVR_LOG_WARN("HDR conversion unavailable; showing the frame as it is");
+            v.hdrConvert = false;
+        }
+    }
+
     VkImage image = VK_NULL_HANDLE;
     VkDeviceMemory memory = VK_NULL_HANDLE;
     VkImageView view = VK_NULL_HANDLE;
@@ -20712,8 +21030,11 @@ void VulkanRenderer::updateVideoDmabuf(DrmVideoFrame& frame, int slot) {
 
     // 180/360 on the main screen: draw straight from this frame (the sampler
     // converts YCbCr on fetch). No 8K RGBA copy per frame, far less GPU work.
+    // An HDR frame is converted in the shader instead (the HDR direct pipeline).
+    const VkPipeline directPipe =
+        v.hdrConvert ? v.sphereDirectHdrPipeline : v.ycbcrSphereDirectPipeline;
     const bool direct = slot == 0 && projectionMode_ != ProjectionMode::Flat &&
-                        v.ycbcrSphereDirectPipeline != VK_NULL_HANDLE;
+                        directPipe != VK_NULL_HANDLE;
     if (direct) {
         resolveFrame(v, image, true);  // hand it from the decoder to the GPU
         v.directIdx = (v.directIdx + 1) % VideoSlot::kDirectRing;

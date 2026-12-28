@@ -126,7 +126,9 @@ set(PIXELVR_SHADERS
 pixelvr_compile_shaders(pixelvr_shaders
     OUTPUT_DIR "${CMAKE_BINARY_DIR}/shaders"
     SOURCES ${PIXELVR_SHADERS}
-    VARIANTS "shaders/video_quad.frag|picture_quad.frag|PICTURE")
+    VARIANTS "shaders/video_quad.frag|picture_quad.frag|PICTURE"
+             "shaders/resolve.frag|resolve_hdr.frag|HDR"
+             "shaders/video_sphere.frag|video_sphere_hdr.frag|HDR")
 
 # ---------------------------------------------------------------------------
 # Core library
