@@ -250,7 +250,9 @@ errors or "another video"). No notice for our own actions.
 - On Join: the **selected** screen's video. Otherwise the next video opened (selected screen first) — including one opened on a
   screen that is not selected yet, when no other screen has a shareable video open (the host sends `screens` after `media.open`
   [P], so the new screen is not yet marked selected; the check excludes the screen that just opened, which would otherwise count
-  itself). It stays followed until it closes, whatever gets selected.
+  itself). It stays followed until it closes, whatever gets selected — and when it closes because a new video replaces it (the
+  host sends `media.close` with reason `replaced` immediately before every new `media.open` on the same screen [P]), the next
+  video on that screen is followed too, whatever is selected then.
 - Music, picture, slideshow, web page, private or vault item where a video was expected: one notice; nothing about it is sent.
 - **Settle:** for 2 s after `media.open`, and after every (re)connect until the `List` reply is in, nothing counts as a user action
   (the player may jump to the remembered position) and the player gets no command. Echo meanwhile. A play or pause pressed in these
@@ -274,10 +276,13 @@ When the video is ready:
 **Another user opens another video** (had a file; the new duration differs by more than 0.5 s from their last one **and** from
 ours): **hold**. (With 2.5 s here, the next episode of a series, often about as long, would send us to its start.) Stop following
 the room, leave our video as it is (the old episode plays on), echo, ready `false`, our play / pause / skip stay local. Hold ends
-when we open a video of their length, when they return to ours (then follow), or when they leave. A reconnect keeps the hold
-while someone still has a different length (leading with the old episode would yank them back). Leave and Join again always
-syncs. So the first to open the next episode waits at its start (or presses play); the other finishes, opens it, and joins where
-the first one is.
+when we open a video of their length, when they return to ours (then follow), or when they leave — judged by **their file as it
+is now**: their changes and their leaving while our video was closed or in the settle are only watched in phase Hold, so the
+decision at settle end reads the user list, not a remembered length. After a reconnect the same list decides: if others have
+files and **none** is within 2.5 s of our length (everyone is on another video), we hold instead of following — following the
+fresh room would seek us to its start (0:00 after a server restart), and leading would yank them; if somebody is on our length
+again, or nobody has a file, a hold from before the disconnect ends. Leave and Join again always syncs. So the first to open
+the next episode waits at its start (or presses play); the other finishes, opens it, and joins where the first one is.
 
 ## 5. Same video?
 
@@ -322,7 +327,9 @@ ahead). First matching row wins.
   ignores `play` at its end [P] and our own near-end position must not block the seek. Row 5's once-per-pause seek is also marked
   done when we are already in step, so small drifts (frame steps while paused) are not sought back.
 - **Seek time:** what the last seek **issued while playing** took, from command to position moving (`seeking:false` on
-  `apiMinor` 1); start 1.0 s, keep 0..30 s. A paused seek's wait is the pause, not the seek. The seek's own tracking (target,
+  `apiMinor` 1); start 1.0 s, keep 0..30 s. A paused seek's wait is the pause, not the seek — and a pause **during** the load
+  stops the measurement too (any sample with `playing:false` while the seek loads), or the pause would be measured as seek
+  time. The seek's own tracking (target,
   sent-at, deadline) is kept apart from play/pause commands: a play/pause issued while a seek is still loading must not finish
   the load early or falsify the measured time. No averaging: with it, a side whose loads take 3 s gave up [M].
 - **Giving up:** after 3 seeks in one catch-up (each skip, return or reconnect starts the count again): `Synced` anyway, and row
@@ -450,6 +457,10 @@ showed phantom offsets of exactly one tick.
    one leads), Away by silence with the frame loop stopped, Hold ending when the other returns, the first Join with empty
    settings, "Make a new room name" while joined, a UTF-8 name, a video on a not-selected screen, a lost connection noticed at
    once.
+14. Part `hold`: the second-review scenarios — a hold over a server restart (both reconnect orders; neither side may be sought
+   afterwards), a hold that must end when our video was closed or in the settle while the other returned or left (three
+   variants), and the next episode on a not-selected screen keeping the follow. The simulated player sends `media.close`
+   (`replaced`) before every `media.open` that replaces a video, like the host [P].
 
 ## 10. Left out, and open
 
