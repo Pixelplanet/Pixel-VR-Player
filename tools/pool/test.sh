@@ -85,6 +85,7 @@ policy   | pool | 1 | 1   | 120  | 1 | 50 | 1 | 0 | $BIN/decoder_policy_test
 repeat   | pool | 1 | 1   | 120  | 1 | 50 | 1 | 0 | $BIN/frame_step_repeat_test
 color    | pool | 1 | 2   | 120  | 1 | 100 | 1 | 0 | $BIN/ui_color_test
 hdr      | pool | 1 | 4   | 120  | 1 | 200 | 300 | 0 | $BIN/hdr_test {W}
+hdrrender| pool | 0 | 10  | 600  | 2 | 400 | 9 | 0 | $BIN/hdr_render_test {W}
 pass     | pool | 1 | 1   | 120  | 1 | 50 | 1 | 0 | $BIN/passthrough_test
 redact   | pool | 1 | 1   | 120  | 1 | 50 | 1 | 0 | $BIN/log_redact_test
 depth    | pool | 1 | 3   | 300  | 1 | 100 | 1 | 0 | $BIN/depth3d_test --self-test

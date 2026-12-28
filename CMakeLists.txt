@@ -456,9 +456,12 @@ if(PIXELVR_BUILD_TOOLS)
     target_link_libraries(fileops_test PRIVATE pixelvr_core)
     add_executable(subtitle_pick_test tools/subtitle_pick_test.cpp)
     target_link_libraries(subtitle_pick_test PRIVATE pixelvr_core)
-    # The HDR to SDR conversion: value checks, and with --render a headless render (any Vulkan device).
+    # The HDR to SDR conversion: value checks (hdr_test) and a headless render of the real
+    # renderer, every picture read back (hdr_render_test, any Vulkan device).
     add_executable(hdr_test tools/hdr_test.cpp)
     target_link_libraries(hdr_test PRIVATE pixelvr_core)
+    add_executable(hdr_render_test tools/hdr_render_test.cpp)
+    target_link_libraries(hdr_render_test PRIVATE pixelvr_core ${CMAKE_DL_LIBS})
     add_executable(ui_color_test tools/ui_color_test.cpp)
     target_link_libraries(ui_color_test PRIVATE pixelvr_core)
     target_compile_definitions(ui_color_test PRIVATE PVR_TEST_FONT_DIR="${CMAKE_SOURCE_DIR}/assets/fonts")
