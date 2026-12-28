@@ -401,6 +401,7 @@ class SimPlayer:
         self.p = subprocess.Popen([binary], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                   stderr=subprocess.PIPE, bufsize=0, env=env)
         self.lock = threading.Lock()
+        self.send_lock = threading.Lock()
         self.raw = bytearray()      # all stdout bytes
         self.err = bytearray()      # all stderr bytes
         self.lines = []             # all parsed stdout lines
@@ -415,6 +416,11 @@ class SimPlayer:
         self._reader.start()
         self._errreader = threading.Thread(target=self._read_stderr, daemon=True)
         self._errreader.start()
+        # The real player applies a plugin's control command at once (its main
+        # loop reads the plugin's output continuously), not on its next 250 ms
+        # state tick — or every seek would land up to a tick late.
+        self._controller = threading.Thread(target=self._control_loop, daemon=True)
+        self._controller.start()
         self.send({"type": "hello", "api": 1, "apiMinor": api_minor, "app": "1.30.0",
                    "granted": list(granted),
                    "settings": {"room": room, "name": name, "server": server, "password": password}})
@@ -424,10 +430,16 @@ class SimPlayer:
     # ---- io
     def send(self, obj):
         try:
-            self.p.stdin.write((json.dumps(obj) + "\n").encode())
-            self.p.stdin.flush()
+            with self.send_lock:
+                self.p.stdin.write((json.dumps(obj) + "\n").encode())
+                self.p.stdin.flush()
         except (BrokenPipeError, OSError, ValueError):
             pass
+
+    def _control_loop(self):
+        while not self.stop_flag.is_set():
+            self.apply_controls()
+            time.sleep(0.01)
 
     def _read_stdout(self):
         buf = b""
@@ -473,8 +485,10 @@ class SimPlayer:
         st = {"media": media, "open": True, "pos": pos, "playing": playing, "duration": duration,
               "fileName": fileName, "title": title, "loading_until": 0.0, "seek_target": 0.0,
               "stall_until": 0.0, "scrubbing": False, "seeking": False, "ended": False,
-              "buffering": False, "last_clock": mono_ms()}
-        self.screens[screen] = st
+              "buffering": False, "last_clock": mono_ms(), "pos_at": mono_ms(),
+              "loading_from": 0.0, "stall_from": 0.0}
+        with self.lock:
+            self.screens[screen] = st
         self.secrets += [fileName, title]
         msg = {"type": "media.open", "screen": screen, "media": media, "private": private,
                "fileName": fileName, "title": title, "source": source, "duration": duration,
@@ -489,11 +503,39 @@ class SimPlayer:
         return media
 
     def close_video(self, screen=0, reason="stop"):
-        st = self.screens.get(screen)
-        if not st:
-            return
-        self.send({"type": "media.close", "screen": screen, "media": st["media"], "reason": reason})
-        st["open"] = False
+        with self.lock:
+            st = self.screens.get(screen)
+            if not st:
+                return
+            st["open"] = False
+            media = st["media"]
+        self.send({"type": "media.close", "screen": screen, "media": media, "reason": reason})
+
+    def _advance_ms(self, st, t0, t1):
+        """Milliseconds of [t0, t1] in which the position advances: the interval
+        minus any seek load or stall inside it (those freeze the position). A
+        load or stall that starts mid-interval must not eat the part before it,
+        and a screen opened mid-interval must not gain the part before it."""
+        total = t1 - t0
+        for frm, until in ((st["loading_from"], st["loading_until"]),
+                           (st["stall_from"], st["stall_until"])):
+            overlap = min(t1, until) - max(t0, frm)
+            if overlap > 0:
+                total -= overlap
+        return max(0, total)
+
+    def _pos_now(self, st, now):
+        """The position at `now` (ms): the last reported position moved forward
+        while playing. The real player samples position and clock together, so
+        the sim must too — otherwise every reader (the plugin and the test's
+        own measurements) sees up to one tick (250 ms) of staleness."""
+        p = st["pos"]
+        frm = st["pos_at"]
+        if self.ticking and st["playing"] and not st["scrubbing"] and now > frm:
+            p += self._advance_ms(st, frm, now) / 1000.0
+            if st["duration"] > 0:
+                p = min(p, st["duration"])
+        return p
 
     def state(self, reason="tick", screen=0):
         st = self.screens.get(screen)
@@ -506,39 +548,41 @@ class SimPlayer:
         st["buffering"] = stalled
         msg = {"type": "media.state", "screen": screen, "media": st["media"],
                "playing": st["playing"], "buffering": stalled, "scrubbing": st["scrubbing"],
-               "position": round(st["pos"], 3), "rate": 1, "clock": now, "reason": reason}
+               "position": round(self._pos_now(st, now), 3), "rate": 1, "clock": now, "reason": reason}
         if self.api_minor >= 1:
             msg["seeking"] = loading
             msg["ended"] = st["ended"]
         self.send(msg)
 
     def tick_loop(self):
-        last = MONO()
+        last_ms = mono_ms()
         while not self.stop_flag.is_set():
             time.sleep(0.25)
-            now = MONO()
-            dt = now - last
-            last = now
+            now_ms = mono_ms()
             with self.lock:
-                screens = list(self.screens.items())
                 ticking = self.ticking
+                screens = list(self.screens.items())
+                if ticking:
+                    for screen, st in screens:
+                        if not st["open"]:
+                            continue
+                        # advance only the part of the interval in which the
+                        # position was current and not frozen (see _advance_ms)
+                        frm = max(last_ms, st["pos_at"])
+                        if st["playing"] and not st["scrubbing"] and now_ms > frm:
+                            st["pos"] += self._advance_ms(st, frm, now_ms) / 1000.0
+                        if st["pos"] >= st["duration"] and st["duration"] > 0:
+                            st["pos"] = st["duration"]
+                            if st["playing"]:
+                                st["playing"] = False
+                                st["ended"] = True
+                        st["pos_at"] = now_ms
             if ticking:
-                for screen, st in screens:
-                    if not st["open"]:
-                        continue
-                    loading = mono_ms() < st["loading_until"]
-                    stalled = mono_ms() < st["stall_until"]
-                    if st["playing"] and not loading and not stalled and not st["scrubbing"]:
-                        st["pos"] += dt
-                    if st["pos"] >= st["duration"] and st["duration"] > 0:
-                        st["pos"] = st["duration"]
-                        if st["playing"]:
-                            st["playing"] = False
-                            st["ended"] = True
                 for screen, st in screens:
                     if st["open"]:
                         self.state(reason="tick", screen=screen)
             self.apply_controls()
+            last_ms = now_ms
 
     def apply_controls(self):
         while True:
@@ -546,27 +590,31 @@ class SimPlayer:
                 if not self.control_q:
                     return
                 m = self.control_q.pop(0)
-            with self.lock:
                 self.controls.append((MONO(), m))
-            screen = m.get("screen", 0)
-            st = self.screens.get(screen)
-            do = m.get("do")
-            ok = True
-            if st and st["open"] and st["media"] == m.get("media"):
-                if do == "play":
-                    st["playing"] = True
-                    st["ended"] = False
-                elif do == "pause":
-                    st["playing"] = False
-                elif do == "seek":
-                    target = float(m.get("position", 0) or 0)
-                    if target != target or target < 0 or target > 1e6:  # NaN/inf/huge: ignore
-                        ok = False
-                    else:
-                        st["pos"] = target
-                        st["seek_target"] = target
-                        st["loading_until"] = mono_ms() + int(self.seek_time * 1000)
+                screen = m.get("screen", 0)
+                st = self.screens.get(screen)
+                do = m.get("do")
+                ok = True
+                matched = bool(st and st["open"] and st["media"] == m.get("media"))
+                if matched:
+                    if do == "play":
+                        st["playing"] = True
                         st["ended"] = False
+                    elif do == "pause":
+                        st["playing"] = False
+                    elif do == "seek":
+                        target = float(m.get("position", 0) or 0)
+                        if target != target or target < 0 or target > 1e6:  # NaN/inf/huge: ignore
+                            ok = False
+                        else:
+                            st["pos"] = target
+                            st["pos_at"] = mono_ms()
+                            st["seek_target"] = target
+                            st["loading_from"] = mono_ms()
+                            st["loading_until"] = mono_ms() + int(self.seek_time * 1000)
+                            st["ended"] = False
+            # answer and report the new state at once, like the real player
+            if matched:
                 self.send({"type": "result", "id": m.get("id"), "ok": ok, "data": {}})
                 self.state(reason=do or "tick", screen=screen)
             else:
@@ -577,62 +625,86 @@ class SimPlayer:
 
     # ---- user actions
     def user_play(self, screen=0):
-        st = self.screens[screen]
-        st["playing"] = True
-        st["ended"] = False
+        with self.lock:
+            st = self.screens[screen]
+            st["playing"] = True
+            st["ended"] = False
+            st["pos_at"] = mono_ms()
         self.state(reason="play", screen=screen)
 
     def user_pause(self, screen=0):
-        st = self.screens[screen]
-        st["playing"] = False
+        with self.lock:
+            st = self.screens[screen]
+            st["playing"] = False
+            st["pos_at"] = mono_ms()
         self.state(reason="pause", screen=screen)
 
     def user_seek(self, pos, screen=0):
-        st = self.screens[screen]
-        st["pos"] = pos
-        st["loading_until"] = mono_ms() + int(self.seek_time * 1000)
-        st["seek_target"] = pos
-        st["ended"] = False
+        with self.lock:
+            st = self.screens[screen]
+            st["pos"] = pos
+            st["pos_at"] = mono_ms()
+            st["loading_from"] = mono_ms()
+            st["loading_until"] = mono_ms() + int(self.seek_time * 1000)
+            st["seek_target"] = pos
+            st["ended"] = False
         self.state(reason="seek", screen=screen)
 
     def user_scrub(self, path, screen=0, step=0.25):
         """Drag the seek bar along path (list of positions), then release."""
-        st = self.screens[screen]
-        st["scrubbing"] = True
+        with self.lock:
+            st = self.screens[screen]
+            st["scrubbing"] = True
         for p in path:
-            st["pos"] = p
+            with self.lock:
+                st["pos"] = p
+                st["pos_at"] = mono_ms()
             self.state(reason="tick", screen=screen)
             time.sleep(step)
-        st["scrubbing"] = False
+        with self.lock:
+            st["scrubbing"] = False
+            st["pos_at"] = mono_ms()
         self.state(reason="tick", screen=screen)
 
     def stall(self, seconds, screen=0):
-        st = self.screens[screen]
-        st["stall_until"] = mono_ms() + int(seconds * 1000)
+        with self.lock:
+            st = self.screens[screen]
+            st["stall_from"] = mono_ms()
+            st["stall_until"] = mono_ms() + int(seconds * 1000)
+            st["pos_at"] = mono_ms()
 
     def headset_off(self, silent=True, pause_after=3.0, screen=0):
         self.worn = False
         self.send({"type": "app.state", "focused": True, "worn": False, "exiting": False})
         if silent:
             self.ticking = False  # the frame loop stops: no ticks at all
+            with self.lock:
+                for st in self.screens.values():
+                    st["pos_at"] = mono_ms()  # the position freezes here
         else:
             def later():
                 time.sleep(pause_after)
-                if not self.worn and screen in self.screens:
-                    self.screens[screen]["playing"] = False
-                    self.state(reason="pause", screen=screen)
+                with self.lock:
+                    if not self.worn and screen in self.screens:
+                        self.screens[screen]["playing"] = False
+                        self.screens[screen]["pos_at"] = mono_ms()
+                self.state(reason="pause", screen=screen)
             threading.Thread(target=later, daemon=True).start()
 
     def headset_on(self, screen=0):
         self.worn = True
         self.ticking = True
+        with self.lock:
+            for st in self.screens.values():
+                st["pos_at"] = mono_ms()  # it did not move while the loop was stopped
         self.send({"type": "app.state", "focused": True, "worn": True, "exiting": False})
         if screen in self.screens:
             self.state(reason="tick", screen=screen)
 
     def pos(self, screen=0):
-        st = self.screens.get(screen)
-        return st["pos"] if st else 0.0
+        with self.lock:
+            st = self.screens.get(screen)
+            return self._pos_now(st, mono_ms()) if st else 0.0
 
     def playing(self, screen=0):
         st = self.screens.get(screen)
@@ -797,6 +869,7 @@ class OfficialPeer:
         self.file_name = file_name
         self.duration = duration
         self.pos = 0.0
+        self.pos_at = MONO()
         self.playing = False
         self.speed = 1.0
         self.global_pos = 0.0
@@ -910,11 +983,24 @@ class OfficialPeer:
         while not self.stop_flag.is_set():
             time.sleep(0.25)
             now = MONO()
-            dt = now - last
-            last = now
             with self.lock:
-                if self.playing:
-                    self.pos += dt * self.speed
+                # advance only from when the position was last made current
+                # (a jump or seek mid-interval must not gain the part before it)
+                frm = max(last, self.pos_at)
+                if self.playing and now > frm:
+                    self.pos += (now - frm) * self.speed
+                self.pos_at = now
+            last = now
+
+    def pos_now(self):
+        """The position right now: the real client samples position and clock
+        together, so reports and measurements must move the last tick's
+        position forward (or everything sees up to 250 ms of staleness)."""
+        with self.lock:
+            p = self.pos
+            if self.playing:
+                p += (MONO() - self.pos_at) * self.speed
+            return p
 
     # ---- the official client logic
     def _handle_state(self, st):
@@ -951,19 +1037,22 @@ class OfficialPeer:
     def _update_global(self, position, paused, doSeek):
         # client.py _changePlayerStateAccordingToGlobalState (messageAge ~ 0 here)
         with self.lock:
-            diff = self.pos - position
+            diff = self.pos_now() - position
             if not self.have_global:
                 # _initPlayerState: the first State jumps the player to the room
                 self.pos = position
+                self.pos_at = MONO()
                 self.playing = not paused
                 self.have_global = True
             self.global_pos = position
             self.global_paused = paused
             if doSeek:
                 self.pos = position          # _serverSeeked
+                self.pos_at = MONO()
                 self.speed = 1.0
             elif diff > 4.0:
                 self.pos = position          # rewind (rewindThreshold = 4)
+                self.pos_at = MONO()
                 self.speed = 1.0
             if self.playing and not doSeek and not paused:
                 self.speed = 0.95 if diff > 1.5 else 1.0   # slowdownThreshold = 1.5
@@ -978,14 +1067,14 @@ class OfficialPeer:
         # client.py getLocalState + _determinePlayerStateChange (SEEK_THRESHOLD = 1)
         with self.lock:
             paused = not self.playing
-            position = self.pos
+            position = self.pos_now()
             pause_change = (self.last_reported_paused is not None
                             and paused != self.last_reported_paused
                             and paused != self.global_paused)
-            player_diff = abs(self.pos - self.last_player_pos)
-            global_diff = abs(self.pos - self.global_pos)
+            player_diff = abs(position - self.last_player_pos)
+            global_diff = abs(position - self.global_pos)
             seeked = player_diff > 1.0 and global_diff > 1.0
-            self.last_player_pos = self.pos
+            self.last_player_pos = position
             return position, paused, seeked, (pause_change or seeked)
 
     def _send_state(self, position, paused, doSeek, latency_echo, state_change):
@@ -1027,6 +1116,7 @@ class OfficialPeer:
     def user_seek(self, pos):
         with self.lock:
             self.pos = pos
+            self.pos_at = MONO()
         self._user_action(do_seek=True)
 
     def _user_action(self, do_seek=False):
@@ -1034,7 +1124,7 @@ class OfficialPeer:
         with self.lock:
             paused = not self.playing
             self.last_reported_paused = paused
-            pos = self.pos
+            pos = self.pos_now()
         self._send_state(pos, paused, do_seek, None, True)
 
     def close(self):
@@ -2059,15 +2149,15 @@ def part_official(ctx):
         return False, ["peer handshake failed: %s" % peer.errors]
     time.sleep(2)
     # the peer's first State jumps it to the room position (official _initPlayerState)
-    jumped = wait_for(lambda: abs(peer.pos - a.pos()) < 3.0, 8)
+    jumped = wait_for(lambda: abs(peer.pos_now() - a.pos()) < 3.0, 8)
     if not jumped:
         ok = False
         notes.append("FAIL: official peer did not jump to the room (peer %.1f plugin %.1f)"
-                     % (peer.pos, a.pos()))
+                     % (peer.pos_now(), a.pos()))
     time.sleep(6)
     mx, mean, n = measure_drift_peer(a, peer, 10.0)
     notes.append("official peer joined mid-film: jump %s; 10 s diff max %.3f s mean %.3f s (peer %.1f plugin %.1f)"
-                 % (bool(jumped), mx, mean, peer.pos, a.pos()))
+                 % (bool(jumped), mx, mean, peer.pos_now(), a.pos()))
     log("  official: peer jump=%s diff max %.3f" % (bool(jumped), mx))
     if mx >= 0.6:
         ok = False
@@ -2089,9 +2179,9 @@ def part_official(ctx):
     # seek carries both ways
     t = MONO()
     a.user_seek(300.0)
-    if not wait_for(lambda: abs(peer.pos - 300.0) < 6.0, 8):
+    if not wait_for(lambda: abs(peer.pos_now() - 300.0) < 6.0, 8):
         ok = False
-        notes.append("FAIL: plugin seek did not reach the official peer (peer %.1f)" % peer.pos)
+        notes.append("FAIL: plugin seek did not reach the official peer (peer %.1f)" % peer.pos_now())
     time.sleep(4)
     t = MONO()
     peer.user_seek(420.0)
@@ -2100,7 +2190,7 @@ def part_official(ctx):
         notes.append("FAIL: official peer seek did not reach the plugin")
     time.sleep(8)
     mx, mean, n = measure_drift_peer(a, peer, 5.0)
-    notes.append("after seeks both ways: diff max %.3f s (peer %.1f plugin %.1f)" % (mx, peer.pos, a.pos()))
+    notes.append("after seeks both ways: diff max %.3f s (peer %.1f plugin %.1f)" % (mx, peer.pos_now(), a.pos()))
     log("  official: after seeks diff %.3f" % mx)
     if mx >= 0.8:
         ok = False
@@ -2122,7 +2212,7 @@ def measure_drift_peer(a, peer, seconds, step=0.25):
     diffs = []
     while MONO() - t0 < seconds:
         time.sleep(step)
-        diffs.append(abs(a.pos() - peer.pos))
+        diffs.append(abs(a.pos() - peer.pos_now()))
     if not diffs:
         return 0.0, 0.0, 0
     return max(diffs), sum(diffs) / len(diffs), len(diffs)
