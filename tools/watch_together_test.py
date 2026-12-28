@@ -1128,6 +1128,16 @@ def has_log(p, text):
     return any(text in str(m.get("text", "")) for m in p.log_lines())
 
 
+def log_tail(p, n=8):
+    """The last n log lines of a simulated player, for failure notes."""
+    return [str(m.get("text", "")) for m in p.log_lines()][-n:]
+
+
+def status_tail(p, n=3):
+    """The last n status lines of a simulated player, for failure notes."""
+    return [str(m.get("text", "")) for m in p.status_lines()][-n:]
+
+
 def count_log(p, text):
     return sum(1 for m in p.log_lines() if text in str(m.get("text", "")))
 
@@ -1874,7 +1884,8 @@ def part_privacy(ctx):
         if not wait_for(lambda: has_log(p, "hello done"), 15):
             p.close()
             proxy.close()
-            return name, False, ["no Hello"]
+            return name, False, ["no Hello; plugin log tail: %s; status tail: %s"
+                                 % (log_tail(p), status_tail(p))]
         time.sleep(6)  # settle, lead
         t = MONO()
         media = p.open_video(media="m-%s" % name, pos=50.0, playing=True, duration=kw.get("duration", 600.0),
