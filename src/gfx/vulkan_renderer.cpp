@@ -1309,6 +1309,7 @@ VulkanRenderer::~VulkanRenderer() {
             destroyDepthGrabResources(v);
             destroyVideoResources(v);
             destroyYcbcr(v);
+            destroyHdrCurves(v);  // after destroyYcbcr: the HDR pipelines bind the curve set layout
         }
         destroyDepthDummy();
         if (depthSampler_ != VK_NULL_HANDLE) vkDestroySampler(device_, depthSampler_, nullptr);
@@ -6933,12 +6934,15 @@ void VulkanRenderer::renderLayersAfter(XrContext& xr, const XrView* views, uint3
         const int srcWantW = depth3d ? L.wantW : wantW;
         // A held (paused) frame converted at half size for a screen that has since grown: convert it
         // again at full size now, as no new frame would do it. (Growing past 115%, as at import.)
-        if (ycbcr && L.halfResolve && !v.directMode && v.drmImage != VK_NULL_HANDLE && v.importW > 0 &&
-            (!resolveHalf_ || srcWantW > v.importW / 2 + v.importW * 3 / 40)) {
+        // Only a hardware frame has an imported image to re-resolve from: a software frame's
+        // picture must not be replaced by an older hardware frame this slot still holds.
+        if (ycbcr && v.usingDmabuf && L.halfResolve && !v.directMode && v.drmImage != VK_NULL_HANDLE &&
+            v.importW > 0 && (!resolveHalf_ || srcWantW > v.importW / 2 + v.importW * 3 / 40)) {
             VideoSlot& vm = videoSlots_[slot];
             vkDeviceWaitIdle(device_);
             if (createResolveTarget(vm, vm.importW, vm.importH, true)) {
                 resolveFrame(vm, vm.drmImage, false, true);
+                vm.resolveHolds = true;  // createResolveTarget cleared it; the image holds the frame again
                 L.halfResolve = false;
                 PIXELVR_LOG_INFO("Video resolve slot %d: held frame back to %dx%d (layer wants %d)", slot,
                                  vm.importW, vm.importH, srcWantW);
@@ -18877,7 +18881,9 @@ void VulkanRenderer::destroyVideoResources(VideoSlot& v) {
     v.videoWidth = 0;
     v.videoHeight = 0;
     v.videoLayoutInitialized = false;
-    destroyHdrCurves(v);  // the slot's HDR curves go with its video resources
+    // The HDR curves stay: the HDR pipelines built on their set layout and immutable sampler
+    // live on across a software detour (destroyYcbcr frees those pipelines, not the curves).
+    // destroyHdrCurves runs at slot teardown, after destroyYcbcr.
 }
 
 // --- HDR to SDR (docs/HDR_TO_SDR.md sections 3-4) ------------------------------------------
@@ -18961,6 +18967,7 @@ bool VulkanRenderer::ensureHdrCurves(VideoSlot& v) {
         dw.pImageInfo = &di;
         vkUpdateDescriptorSets(device_, 1, &dw, 0, nullptr);
         v.hdrCurvesGain = -1.0f;  // built below
+        v.hdrCurvesUploaded = false;
     }
     if (v.hdrCurvesKey == v.hdr && v.hdrCurvesGain == hdrGain_) return true;
 
@@ -19001,7 +19008,10 @@ bool VulkanRenderer::ensureHdrCurves(VideoSlot& v) {
         vkUnmapMemory(device_, stagingMem);
     }
 
-    const bool firstUpload = v.hdrCurvesGain < 0.0f;
+    // "Never uploaded" is its own flag, not hdrCurvesGain < 0: a setting change marks the gain
+    // dirty, and the rebuild must still wait for frames in flight that sample the curves (an
+    // UNDEFINED / TOP_OF_PIPE barrier would not).
+    const bool firstUpload = !v.hdrCurvesUploaded;
     vkResetCommandBuffer(uploadCmd_, 0);
     VkCommandBufferBeginInfo cb{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     cb.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
@@ -19042,6 +19052,7 @@ bool VulkanRenderer::ensureHdrCurves(VideoSlot& v) {
     vkQueueSubmit(queue_, 1, &su, uploadFence_);
     vkWaitForFences(device_, 1, &uploadFence_, VK_TRUE, UINT64_MAX);
     vkResetFences(device_, 1, &uploadFence_);
+    v.hdrCurvesUploaded = true;
     vkDestroyBuffer(device_, staging, nullptr);
     vkFreeMemory(device_, stagingMem, nullptr);
 
@@ -19249,6 +19260,7 @@ void VulkanRenderer::destroyHdrCurves(VideoSlot& v) {
     }
     v.hdrCurvesKey = HdrInfo{};
     v.hdrCurvesGain = -1.0f;
+    v.hdrCurvesUploaded = false;
 }
 
 // The readers of the resolved RGBA picture: the minification sampler, the resolve set (with
@@ -21156,6 +21168,52 @@ bool VulkanRenderer::ensureYcbcrPipeline(VideoSlot& v, uint32_t fourcc, int colo
     return true;
 }
 
+void VulkanRenderer::setHdrConversion(bool on, float gain) {
+    if (hdrEnabled_ == on && hdrGain_ == gain) return;
+    hdrEnabled_ = on;
+    hdrGain_ = gain;
+    for (int s = 0; s < kMaxVideoSlots; ++s) {
+        VideoSlot& v = videoSlots_[s];
+        v.hdrCurvesGain = -1.0f;  // rebuilt on the next converted frame
+        ++frameSerial_[s];        // a paused screen's layer is copied again
+        // A held picture (a paused film) would keep the old conversion until its next frame,
+        // which may never come: apply the change to it now (docs/HDR_TO_SDR.md section 6).
+        if (device_ == VK_NULL_HANDLE || !v.hdr.active()) continue;
+        if (v.usingDmabuf && v.directActive) {
+            // Drawn straight from the decoder: nothing to re-resolve; the next draw reads
+            // hdrConvert, the curves and the pipelines.
+            v.hdrConvert = on;
+            if (on && (!ensureHdrCurves(v) || !ensureHdrPipelines(v))) {
+                PIXELVR_LOG_WARN("HDR conversion unavailable; showing the frame as it is");
+                v.hdrConvert = false;
+            }
+        } else if (v.usingDmabuf && v.drmImage != VK_NULL_HANDLE && v.resolveImage != VK_NULL_HANDLE &&
+                   v.resolvePass != VK_NULL_HANDLE && v.ycbcrSet != VK_NULL_HANDLE) {
+            // A held hardware frame: rebuild the curves and run the resolve again from it, as
+            // releaseVideoFrame does for a seek.
+            v.hdrConvert = on;
+            if (on && (!ensureHdrCurves(v) || !ensureHdrPipelines(v))) {
+                PIXELVR_LOG_WARN("HDR conversion unavailable; showing the frame as it is");
+                v.hdrConvert = false;
+            }
+            VkDescriptorImageInfo info{};
+            info.imageView = v.drmView;
+            info.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+            write.dstSet = v.ycbcrSet;
+            write.dstBinding = 0;
+            write.descriptorCount = 1;
+            write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            write.pImageInfo = &info;
+            vkUpdateDescriptorSets(device_, 1, &write, 0, nullptr);
+            resolveFrame(v, v.drmImage, false, true);
+            v.resolveHolds = true;
+        }
+        // A held software frame (or one released for a seek) keeps its old conversion until its
+        // next frame: its decoder image is not kept around to re-resolve from.
+    }
+}
+
 void VulkanRenderer::presentVideoImage(VideoSlot& v, int slot, int width, int height, const int crop[4],
                                        VkImage image, VkDeviceMemory memory, VkImageView view,
                                        std::shared_ptr<void> keepAlive, const HdrInfo& hdr, bool acquired) {
@@ -21167,10 +21225,14 @@ void VulkanRenderer::presentVideoImage(VideoSlot& v, int slot, int width, int he
     if (hdr != v.hdr || wantHdr != v.hdrConvert) {
         v.hdr = hdr;
         v.hdrConvert = wantHdr;
-        if (wantHdr && (!ensureHdrCurves(v) || !ensureHdrPipelines(v))) {
-            PIXELVR_LOG_WARN("HDR conversion unavailable; showing the frame as it is");
-            v.hdrConvert = false;
-        }
+    }
+    // The curves and the HDR pipelines are ensured on every converted frame, not only when the
+    // tags or the on/off state change: setHdrConversion marks the curves dirty (a brightness
+    // change) without touching the tags, and a software frame may have set hdrConvert before
+    // these pipelines existed. Both return at once when they are up to date.
+    if (v.hdrConvert && (!ensureHdrCurves(v) || !ensureHdrPipelines(v))) {
+        PIXELVR_LOG_WARN("HDR conversion unavailable; showing the frame as it is");
+        v.hdrConvert = false;
     }
 
     // Compute visible crop ratios up front so resolveFrame() can crop any

@@ -142,6 +142,11 @@ public:
     // `uv` hold P010 words, the 10 bits in the high bits of each uint16, uv interleaved.
     bool updateVideoP010Test(int width, int height, const uint16_t* y, const uint16_t* uv,
                              int colorspace, bool fullRange, int slot, const HdrInfo& hdr);
+    // Test hooks (tools/hdr_render_test.cpp), never called by the player: the slot's HDR curve
+    // objects, to check they survive a software detour on the same screen (they must: the HDR
+    // pipelines built on their set layout and immutable sampler live on).
+    VkImage hdrCurveImageForTest(int slot) const { return videoSlots_[slot].hdrCurveImage; }
+    VkDescriptorSetLayout hdrCurveSetLayoutForTest(int slot) const { return videoSlots_[slot].hdrCurveSetLayout; }
     // Releases the imported dma-buf frame and the decoder's capture-buffer ref
     // while keeping the resolved image on screen; call before the decoder seeks
     // or a new clip opens so the hardware decoder can reclaim its buffers.
@@ -312,16 +317,9 @@ public:
     // Settings > Screens > Fix HDR Colors / HDR Brightness (docs/HDR_TO_SDR.md): whether HDR frames
     // are converted, and the gain the curves are built with. The conversion runs once per video
     // frame in the resolve, so a change applies to the next frame presented (while playing, within
-    // one frame); the curves are rebuilt then, not here.
-    void setHdrConversion(bool on, float gain) {
-        if (hdrEnabled_ == on && hdrGain_ == gain) return;
-        hdrEnabled_ = on;
-        hdrGain_ = gain;
-        for (int s = 0; s < kMaxVideoSlots; ++s) {
-            videoSlots_[s].hdrCurvesGain = -1.0f;  // rebuilt on the next frame
-            ++frameSerial_[s];  // a paused screen's layer is copied again
-        }
-    }
+    // one frame); a held picture (a paused film) is re-resolved here at once. Called from the
+    // frame loop (App::run), the same thread that presents and renders.
+    void setHdrConversion(bool on, float gain);
     void setMainScreenScale(float s) { mainScreenScale_ = std::clamp(s, 0.35f, 4.0f); }
     // Render-target pixels per radian at the centre of the view (for a screen shown pixel for pixel).
     float eyePixelsPerRadian() const { return eyePxPerRad_; }
@@ -2869,7 +2867,8 @@ private:
         HdrInfo hdr;
         bool hdrConvert = false;
         HdrInfo hdrCurvesKey;      // what the curve texture holds
-        float hdrCurvesGain = -1.0f;
+        float hdrCurvesGain = -1.0f;  // -1: dirty (rebuild on the next converted frame)
+        bool hdrCurvesUploaded = false;  // the curve image has held curves once (barrier old layout)
         VkImage hdrCurveImage = VK_NULL_HANDLE;
         VkDeviceMemory hdrCurveMemory = VK_NULL_HANDLE;
         VkImageView hdrCurveView = VK_NULL_HANDLE;
