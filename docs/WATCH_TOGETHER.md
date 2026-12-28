@@ -90,6 +90,8 @@ that watcher) [W]. So:
   time** ("echo"). Echoes did not drift in 150 s with 50 ms delay and 40 ms jitter [M].
 - "Our position" is the last `media.state` moved forward by its `clock` while playing, at most 0.3 s (v1.30.0 cannot say it stalls).
 - Once a file is set, do not just leave out `playstate`: the server takes us as standing still and pulls everyone back [W].
+  **Exception:** before our first accepted room State we send none — our own position would yank the room (a joiner answering
+  "paused, 0" stops it [W]); a watcher without a position sorts last.
 - The `paused` we send is the **room's last accepted value or the user's new choice**, never read from our player. A client that
   answers new state with its old one makes a pause/play loop [W].
 
@@ -223,7 +225,7 @@ be able to play and pause here."
 "Anna joined" · "Anna left" · "Anna paused" · "Anna pressed play" · "Anna skipped to 1:02:03" · "Anna's video has another length.
 It may be another version." · "Anna opened another video" · "Paused for everyone. Press play to start." · "This is not a video:
 nothing is shared" (once) · "Connection lost. Trying again." · "Connected again" · "Your device cannot keep up. The others will
-wait."
+wait." · "Room name: mint-frog-lamp-road-sun" (a new name was made, or the room was empty at Join)
 
 The player drops notices closer than 3 s: keep one waiting, send it after 3.1 s, newest wins (but join and skip do not replace
 errors or "another video"). No notice for our own actions.
@@ -238,7 +240,8 @@ errors or "another video"). No notice for our own actions.
 - Music, picture, slideshow, web page, private or vault item where a video was expected: one notice; nothing about it is sent.
 - **Settle:** for 2 s after `media.open`, and after every (re)connect until the `List` reply is in, nothing counts as a user action
   (the player may jump to the remembered position) and the player gets no command. Echo meanwhile. A play or pause pressed in these
-  2 s is overruled by the room.
+  2 s is overruled by the room. The lead / follow decision after a (re)connect uses the **first `List`** that arrives, not the state
+  at settle end: a friend who joined meanwhile would otherwise make us both follow a fresh room that is paused at 0 — nobody leads.
 
 When the video is ready:
 
@@ -246,8 +249,9 @@ When the video is ready:
    user seek.
 2. Same file name as our video before (compared on the device only) → follow.
 3. Since our previous video started, another user changed from one file to one of this length → follow: they moved first.
-4. Else it is new → **lead paused**: pause, send our position with `paused` and `doSeek`; notice "Paused for everyone. Press play to
-   start." Send `Set file` **before** that State.
+4. Else it is new → others have a file: **lead paused**: pause, send our position with `paused` and `doSeek`; notice "Paused for
+   everyone. Press play to start." Send `Set file` **before** that State. Alone: **lead** as in 1 — play on, do not pause our own
+   video.
 
 **Another user opens another video** (had a file; the new duration differs by more than 0.5 s from their last one **and** from
 ours): **hold**. (With 2.5 s here, the next episode of a series, often about as long, would send us to its start.) Stop following
@@ -355,7 +359,7 @@ and does nothing while we pause. Its own corrections are not sent as seeks [S].
 | Followed video closed | Idle, echo, ready false |
 | Headset off (`worn:false`), or playing and no tick for 1.5 s | Away at once: echo, no commands. After 5 s, if we were following a playing room and our player has paused or gone silent: **pause for everyone**, once. Still playing and ticking (the player's "Pause Playback" setting is off): leave Away and carry on |
 | Headset on again (`worn:true`, or ticks again) | follow the room (CatchUp). No play of our own; nothing is a user action for 2 s |
-| Connection lost | video plays on. Retry after 1, 2, 4, 8, 16, then 30 s, while joined; reset after 30 s connected. Back: follow the room (lead only if nobody has a file) |
+| Connection lost | video plays on. Retry after 1, 2, 4, 8, 16, then 30 s, while joined; reset after 30 s connected. Back: follow the room (lead only if nobody has a file). A join attempt that fails **before Hello** (address, certificate, no answer, server Error): show the error and leave — no retry |
 
 **Why headset off pauses the others:** the player pauses itself about 3 s later (unless that setting is off [P]), pause is shared,
 and friends watching together wait for each other. Anyone can press play to go on; the one who was away catches up. In Hold, Ended
