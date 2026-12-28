@@ -1037,10 +1037,12 @@ bool ThumbnailCache::extractThumbnailAndMeta(const std::string& videoPath,
     const int nameLens = lensFromName(to_lower(net ? net->uri : lowerName));
     const LensShape cardLens =
         vrCardLens(lowerName, nameLens, outMeta.projectionHint, outMeta.hAngle, outMeta.vAngle);
+    int layout = fromMetadata >= 0 ? fromMetadata : fromName >= 0 ? fromName : fromPicture;
     const int vrProj = nameLens > 0 ? 2
                        : outMeta.projectionHint > 0 ? outMeta.projectionHint
-                       : is_vr360_text(lowerName) ? 1 : is_vr180_text(lowerName) ? 2 : 0;
-    int layout = fromMetadata >= 0 ? fromMetadata : fromName >= 0 ? fromName : fromPicture;
+                       : is_vr360_text(lowerName) ? 1
+                       : is_vr180_text(lowerName) || (gotFrame && vr180PairShape(frame->width, frame->height, layout)) ? 2
+                                                                                                                       : 0;
     if (vrProj > 0 && layout <= 0 && gotFrame && frame->height > 0) {
         // (Its eyes by the frame's shape when nothing else said: a 180 eye is square, a 360 one 2:1.)
         const double ar = static_cast<double>(frame->width) / frame->height;
@@ -1369,13 +1371,13 @@ static void dropWideThumbnailsOnce(const std::string& dir) {
 // Once: 180 / 360 videos' thumbnails made before they showed the view straight ahead (the whole eye was
 // squeezed into the card). Dropped and made again on the next visit: the plain cache by the source's name
 // or format hint (its .meta says both), the vault's all at once (its files say nothing without the key;
-// they are made again from the disk).
+// they are made again from the disk). (-2 / vault -3: VR180 known by its shape only, and fisheye cards.)
 // The stamps live in the plain cache's folder (always made here): a folder that does not exist yet has
 // nothing old in it, and must not lose the thumbnails made from now on at the next start.
 static void dropVrThumbnailsOnce(const std::string& dir, bool vault, const std::string& stampDir) {
     std::error_code ec;
     if (dir.empty() || stampDir.empty()) return;
-    const std::string stamp = stampDir + (vault ? "/.vr-ahead-2" : "/.vr-ahead-1");
+    const std::string stamp = stampDir + (vault ? "/.vr-ahead-3" : "/.vr-ahead-2");
     if (fs::exists(stamp, ec)) return;
     fs::create_directories(stampDir, ec);
     if (!fs::is_directory(dir, ec)) {
@@ -1397,7 +1399,7 @@ static void dropVrThumbnailsOnce(const std::string& dir, bool vault, const std::
             if (hdr.magic == kMetaMagicV2 && !in.read(reinterpret_cast<char*>(&hints), sizeof(hints))) continue;
             std::string source((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
             if (const std::size_t slash = source.find_last_of('/'); slash != std::string::npos) source = source.substr(slash + 1);
-            drop = hints.projection > 0 || vrNameIsImmersive(source);
+            drop = hints.projection > 0 || vrNameIsImmersive(source) || vr180PairShape(hdr.width, hdr.height, hints.stereo);
         }
         if (!drop) continue;
         std::error_code te;

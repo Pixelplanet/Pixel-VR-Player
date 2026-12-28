@@ -4534,6 +4534,39 @@ void MusicAppTest::fisheyeBoundsOpens(const std::string& home) {
         app.closeMedia(0);
         fs::remove(dst);
     }
+    // VR180 with nothing in its name or its data: two nearly square views side by side in a very high frame. A
+    // 16:9 frame of that kind is a flat 3D film. The white middle of each eye fills the card of a VR180 video.
+    const struct { const char* name; int w, h; int proj; } pairs[] = {
+        {"clip_pair_a.mp4", 6016, 3200, 2}, {"clip_pair_b.mp4", 5120, 2880, 0}, {"clip_pair_c.mp4", 6144, 3344, 2}};
+    for (const auto& s : pairs) {
+        const std::string p = home + "/" + s.name, half = std::to_string(s.w / 2), hh = std::to_string(s.h);
+        bool made = runCmd("ffmpeg -v error -y -f lavfi -i color=black:s=" + half + "x" + hh +
+                           ":r=1:d=1 -vf 'drawbox=x=iw/6:y=ih/4:w=iw*2/3:h=ih/2:color=white:t=fill,split[a][b];[a][b]hstack' "
+                           "-c:v libx264 -preset ultrafast -pix_fmt yuv420p '" + p + "'");
+        // Opened before the picture check has an answer: then the answer corrects it.
+        const bool early = made && open(p, 0);
+        const int before = app.screens_[0].projection;
+        ThumbnailCache::MediaMeta tm;
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+        app.thumbnailCache_.request(p, true);
+        while (made && !app.thumbnailCache_.getMeta(p, tm) && std::chrono::steady_clock::now() < until) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        app.applyPictureLayout(0, tm.stereoHint);
+        check(early && before == (s.w == 6144 ? 2 : 0) && tm.stereoHint == 1 && app.screens_[0].projection == s.proj &&
+                  app.screens_[0].stereo == 1,
+              std::string("pair: ") + s.name + " gets its format when the picture check answers");
+        app.closeMedia(0);
+        check(open(p, 0) && app.screens_[0].projection == s.proj && app.screens_[0].stereo == 1 &&
+                  app.looksImmersive(p) == (s.proj == 2),
+              std::string("pair: ") + s.name + " opens as projection " + std::to_string(s.proj) + ", side by side");
+        std::vector<uint8_t> card;
+        const bool have = app.thumbnailCache_.get(p, card) && !card.empty();
+        check(have && (card[(5 * ThumbnailCache::kWidth + 5) * 4] > 200) == (s.proj == 2),
+              std::string("pair: ") + s.name + (s.proj == 2 ? ": the card is the view straight ahead" : ": the card is one whole eye"));
+        app.closeMedia(0);
+        fs::remove(p);
+    }
     // Never played: the Fisheye row in Files takes the layout from what the thumbnail knows of the frame.
     const struct { const char* name; const char* size; int stereo; } shapes[] = {
         {"clip_one.mp4", "360x360", 0}, {"clip_two.mp4", "360x720", 2}, {"clip_three.mp4", "720x360", 1}};

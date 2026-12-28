@@ -155,7 +155,7 @@ A still picture named like this is only left out of 2D-to-3D, as any VR name.
 
 1. Chosen by hand and remembered.
 2. Name. A lens word: fisheye with its angle. Else the 180 / 360 rules as today.
-3. Size guess: VR180 **equirect** only, never fisheye.
+3. Size guess: VR180 **equirect** only, never fisheye. Also by shape: two views side by side (tag or picture check), 2600 or more high, 1.80 to 2.20 wide (`vr180PairShape`).
 4. Metadata, as today (only when the name states no layout).
 5. Equirect bounds set `hAngle` / `vAngle` of a file the size guess (3) made immersive, when the name
    detect gave Flat (no VR word at all) and the metadata says projection 2 with bounds. A name that

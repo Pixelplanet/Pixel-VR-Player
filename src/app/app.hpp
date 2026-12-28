@@ -1359,6 +1359,7 @@ private:
     PluginRepo pluginRepo_;
     LetterboxDetector letterboxDetector_;
     void applyLetterbox(int slot);
+    void applyPictureLayout(int slot, int stereo);  // the picture check's answer, come after the file opened
     std::string plexTitles_[VulkanRenderer::kMaxVideoSlots];
     std::string plexFiles_[VulkanRenderer::kMaxVideoSlots];  // server file names (plugins match scripts by them)
     void updatePlugins();

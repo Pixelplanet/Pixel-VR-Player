@@ -98,7 +98,8 @@ std::string formatName(const std::string& path) {
     return path;
 }
 
-bool is_vr180_media(const std::string& pathOrName, int w, int h) {
+// (`stereo`: the 3D layout found in the file or its picture, when known.)
+bool is_vr180_media(const std::string& pathOrName, int w, int h, int stereo = -1) {
     const std::string lower = to_lower(pathOrName);
     if (is_vr180_text(lower)) return true;
 
@@ -110,9 +111,10 @@ bool is_vr180_media(const std::string& pathOrName, int w, int h) {
             // Exact signature VR180 dual fisheye resolutions
             if ((w == 7200 && h == 3600) || (w == 5760 && h == 2880) ||
                 (w == 5400 && h == 2700) || (w == 6000 && h == 3000) ||
-                (w == 4800 && h == 2400) || (w == 7680 && h == 3840 && (contains(lower, "vr") || contains(lower, "180")))) {
+                (w == 4800 && h == 2400) || (w == 6144 && h == 3344) || (w == 7680 && h == 3840 && (contains(lower, "vr") || contains(lower, "180")))) {
                 return true;
             }
+            if (vr180PairShape(w, h, stereo)) return true;
             // General 2:1 dual fisheye with vertical resolution >= 2600 (not standard flat)
             if (h >= 2600 && ar >= 1.90f && ar <= 2.10f) {
                 return true;
@@ -1758,6 +1760,11 @@ void App::finishLoadMedia(int slot, const std::string& playlistError) {
             stereo = static_cast<VulkanRenderer::StereoMode>(hintStereo);
             if (hintStereo > 0) PIXELVR_LOG_INFO("Format from the file: stereo %d", hintStereo);
         }
+    }
+    // Side by side with nearly square eyes in a very high frame: VR180, not a flat 3D film.
+    if (proj == VulkanRenderer::ProjectionMode::Flat && h > 0 &&
+        is_vr180_media(formatName(path), w, h, static_cast<int>(stereo))) {
+        proj = VulkanRenderer::ProjectionMode::Equirect180;
     }
     // The equirect bounds give the span of a file the steps above made immersive whose name says
     // no angle (docs/VR_FISHEYE.md section 8, step 5) — whatever layout word the name carries.
@@ -7898,6 +7905,34 @@ void App::selectScreen(int slot) {
 #endif
 }
 
+void App::applyPictureLayout(int slot, int stereo) {
+#ifdef PIXELVR_HAVE_MEDIA
+    ScreenState& sc = screens_[slot];
+    if (stereo <= 0 || sc.stereo != 0 || sc.projection != 0 || sc.formatByHand) return;
+    PIXELVR_LOG_INFO("Format from the picture: stereo %d for %s", stereo,
+                     log::shown(VaultManager::forLog(sc.path)).c_str());
+    if (slot == 0 && is_vr180_media(formatName(sc.path), sc.engine.width(), sc.engine.height(), stereo)) {
+        selectScreen(0);  // (immersive plays alone; an extra screen stays flat)
+        applyFormat(2, stereo);
+        return;
+    }
+    sc.stereo = stereo;
+    const auto st = static_cast<VulkanRenderer::StereoMode>(stereo);
+    if (slot == 0) {
+        renderer_.setStereoMode(st);  // the main screen uses the global mode
+    } else {
+        VulkanRenderer::ScreenPlacement pl = renderer_.screenPlacement(slot);
+        pl.stereo = st;
+        renderer_.setScreenPlacement(slot, pl);
+    }
+    if (slot == selectedScreen_) settings_.setStereoMode(sc.stereo);
+    applyLetterbox(slot);  // (top-bottom 3D: no crop; also the arrangement)
+#else
+    (void)slot;
+    (void)stereo;
+#endif
+}
+
 bool App::applyFormat(int projection, int stereo, const LensShape& lens) {
     if (selectedScreen_ > 0 && projection != 0) return false;  // extra screens are flat
     ScreenState& sc = cur();
@@ -8297,7 +8332,7 @@ bool App::looksImmersive(const std::string& path) {
     ThumbnailCache::MediaMeta tm;
     if (thumbnailCache_.getMeta(path, tm)) {
         if (tm.projectionHint > 0) return true;
-        if (tm.height > 0 && is_vr180_media(name, tm.width, tm.height)) return true;
+        if (tm.height > 0 && is_vr180_media(name, tm.width, tm.height, tm.stereoHint)) return true;
     }
 #endif
     return false;
@@ -11938,21 +11973,7 @@ int App::run() {
                     // The picture check finished after the file opened. (A share's thumbnail that failed halfway leaves
                     // no answer yet: it is made again later.)
                     sc.formatPending = false;
-                    if (tm.stereoHint > 0 && sc.stereo == 0 && sc.projection == 0 && !sc.formatByHand) {
-                        PIXELVR_LOG_INFO("Format from the picture: stereo %d for %s", tm.stereoHint,
-                                         log::shown(VaultManager::forLog(sc.path)).c_str());
-                        sc.stereo = tm.stereoHint;
-                        const auto st = static_cast<VulkanRenderer::StereoMode>(tm.stereoHint);
-                        if (slot == 0) {
-                            renderer_.setStereoMode(st);  // the main screen uses the global mode
-                        } else {
-                            VulkanRenderer::ScreenPlacement pl = renderer_.screenPlacement(slot);
-                            pl.stereo = st;
-                            renderer_.setScreenPlacement(slot, pl);
-                        }
-                        if (slot == selectedScreen_) settings_.setStereoMode(sc.stereo);
-                        applyLetterbox(slot);  // (top-bottom 3D: no crop; also the arrangement)
-                    }
+                    applyPictureLayout(slot, tm.stereoHint);
                 }
             }
             renderer_.setVolumeDisplay(dockState().volume, dockState().muted);
@@ -12602,7 +12623,7 @@ int App::run() {
                             return "2D";
                         };
                         if (manual) return flatBadge();
-                        const bool is180 = is_vr180_media(pathOrName, w, h);
+                        const bool is180 = is_vr180_media(pathOrName, w, h, hasMeta ? meta.stereoHint : -1);
                         const bool is360 = !is180 && is_vr360_media(pathOrName, w, h);
                         const bool isTb  = contains(lower, "_tb") || contains(lower, "-tb") ||
                                            contains(lower, "_ou") || contains(lower, "overunder") ||

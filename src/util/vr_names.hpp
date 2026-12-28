@@ -177,6 +177,15 @@ inline bool is_vr360_text(const std::string& lower) {
     return false;
 }
 
+// Two views side by side (`stereo` 1: the file or its picture says so), each nearly square, in a frame at least
+// 2600 high: VR180, whatever the name says (6144x3344 for one). A flat 3D film has eyes of 4:3 or wider, or
+// squeezed ones in a 16:9 (1.78) or wider frame, which is not made that high.
+inline bool vr180PairShape(int w, int h, int stereo) {
+    if (stereo != 1 || h < 2600) return false;
+    const float ar = static_cast<float>(w) / static_cast<float>(h);
+    return ar >= 1.80f && ar <= 2.20f;
+}
+
 // The name-only part of "this is a 180 / 360 video" (Play Folder's "Only Flat / VR Videos", the VR card crop).
 inline bool vrNameIsImmersive(const std::string& fileName) {
     const std::string lower = to_lower(fileName);
