@@ -5707,6 +5707,45 @@ void VulkanRenderer::renderView(uint32_t viewIndex, uint32_t imageIndex,
 void VulkanRenderer::renderLayersBefore(XrContext& xr, const XrView* views, uint32_t viewCount,
                                         std::vector<CompositionLayer>& out) {
     (void)out;  // the UI layer is submitted by renderLayersAfter, over the screens
+    // A hardware frame held from 180/360 - drawn straight from the decoder, so the resolve image
+    // does not hold it - shown on the flat screen before its next frame arrives (paused, or an XR
+    // frame between two film frames): resolve it once into the resolve image now, as
+    // releaseVideoFrame does for a seek, so every reader binds the resolve set. Without this the
+    // flat screen binds the slot's NV12 descriptor set, which the hardware path never wrote (a
+    // validation error, and a crash on some drivers). docs/HDR_TO_SDR.md section 4.
+    if (device_ != VK_NULL_HANDLE && projectionMode_ == ProjectionMode::Flat) {
+        VideoSlot& v = videoSlots_[0];
+        if (v.usingDmabuf && v.directMode && v.drmImage != VK_NULL_HANDLE && v.directW > 0 && v.directH > 0) {
+            vkDeviceWaitIdle(device_);  // frames in flight may still sample the old resolve target
+            bool ok = true;
+            if (v.resolveImage == VK_NULL_HANDLE || v.resolveW != v.directW || v.resolveH != v.directH ||
+                v.resolveMips <= 1) {  // flat wants the minification mip chain, as at import
+                ok = createResolveTarget(v, v.directW, v.directH, true);
+            }
+            if (ok) {
+                // Point the resolve pass at the held frame and convert it. The frame was acquired
+                // when it arrived (a direct frame's own acquire), as releaseVideoFrame assumes too.
+                VkDescriptorImageInfo info{};
+                info.imageView = v.drmView;
+                info.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+                write.dstSet = v.ycbcrSet;
+                write.dstBinding = 0;
+                write.descriptorCount = 1;
+                write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                write.pImageInfo = &info;
+                vkUpdateDescriptorSets(device_, 1, &write, 0, nullptr);
+                resolveFrame(v, v.drmImage, false, true);
+                v.resolveHolds = true;   // createResolveTarget cleared it; the image holds the frame
+                v.directMode = false;    // the resolve image holds the current picture now
+                v.directActive = false;  // the screens read the resolve image, not the direct ring
+                v.importW = v.directW;   // the held decoder frame, for a later re-conversion
+                v.importH = v.directH;
+                screenLayers_[0].halfResolve = false;  // resolved at full size
+                ++frameSerial_[0];       // the screen's layer copies the resolved picture
+            }
+        }
+    }
     reapRetiredWeb();  // old picture textures whose GPU work has finished (no device-wide wait)
     gpuTimerNewFrame();  // this frame's timestamp slot (reads the one 4 frames old)
     if (viewCount > 0) {
@@ -7831,7 +7870,10 @@ void VulkanRenderer::recordScreenCopy(int slot, const ScreenLayer& L, uint32_t i
         const VkPipeline pipe = ycbcr ? v.ycbcrQuadPipelineLayer : pipelineLayer_;
         const VkPipelineLayout layout = ycbcr ? v.ycbcrQuadLayout : pipelineLayout_;
         const VkDescriptorSet set = ycbcr ? v.resolveSet : v.descriptorSet;
-        if (pipe != VK_NULL_HANDLE && set != VK_NULL_HANDLE) {
+        // The NV12 set is written only by the software path: a hardware frame with nothing
+        // resolved (renderLayersBefore resolves a held 180/360 frame first) draws no picture
+        // rather than binding a set that was never written.
+        if ((!v.usingDmabuf || ycbcr) && pipe != VK_NULL_HANDLE && set != VK_NULL_HANDLE) {
             vkCmdBindPipeline(commandBuffer_, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
             vkCmdBindDescriptorSets(commandBuffer_, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &set, 0, nullptr);
             PushConstants push{};
@@ -9111,7 +9153,10 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
             const VkPipeline pipe = web ? glassPipelineWebLayer_ : (ycbcr ? v.glassPipelineLayer : glassPipelineLayer_);
             const VkPipelineLayout pl = web ? glassWebLayout_ : (ycbcr ? v.glassLayout : glassPipelineLayout_);
             const VkDescriptorSet set = web ? webTex_[slot].set : (ycbcr ? v.resolveSet : v.descriptorSet);
-            if (pipe == VK_NULL_HANDLE || pl == VK_NULL_HANDLE || set == VK_NULL_HANDLE) continue;
+            // (The NV12 set is written only by the software path: a hardware frame with nothing
+            // resolved gets no backdrop rather than a bind of a set that was never written.)
+            if (pipe == VK_NULL_HANDLE || pl == VK_NULL_HANDLE || set == VK_NULL_HANDLE ||
+                (!web && v.usingDmabuf && !ycbcr)) continue;
 
             // Panel point (x, y, z) -> screen-local S; the shader follows the
             // line of sight from the head through S to the screen surface
@@ -11881,7 +11926,9 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
         const VkPipeline pipe = ycbcr ? v.ycbcrQuadPipelineLayer : pipelineLayer_;
         const VkPipelineLayout layout = ycbcr ? v.ycbcrQuadLayout : pipelineLayout_;
         const VkDescriptorSet set = ycbcr ? v.resolveSet : v.descriptorSet;
-        if (v.hasVideo && pipe != VK_NULL_HANDLE && set != VK_NULL_HANDLE) {
+        // (The NV12 set is written only by the software path: a hardware frame with nothing
+        // resolved draws no picture rather than binding a set that was never written.)
+        if (v.hasVideo && (!v.usingDmabuf || ycbcr) && pipe != VK_NULL_HANDLE && set != VK_NULL_HANDLE) {
             vkCmdBindPipeline(commandBuffer_, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
             vkCmdBindDescriptorSets(commandBuffer_, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &set, 0, nullptr);
             PushConstants push{};
@@ -12004,6 +12051,10 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
             };
 
             if (!sphere) {
+                // A hardware frame with nothing resolved (a held 180/360 frame shown flat before
+                // its next frame arrives - renderLayersBefore resolves it first): the slot's NV12
+                // set was never written, so this screen draws nothing rather than binding it.
+                if (!webHere && v.usingDmabuf && !ycbcr) continue;
                 VkPipeline pipe = ycbcr ? v.ycbcrQuadPipeline : pipeline_;
                 VkPipelineLayout layout = ycbcr ? v.ycbcrQuadLayout : pipelineLayout_;
                 Vec3 center{0.0f, 0.0f, 0.0f};
@@ -16019,6 +16070,9 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
             }
             VideoSlot& v = videoSlots_[slot];
             const bool ycbcr = videoResolved(v);
+            // A hardware frame with nothing resolved (renderLayersBefore resolves a held 180/360
+            // frame first): the NV12 set was never written, so no preview rather than binding it.
+            if (v.usingDmabuf && !ycbcr) return;
             VkPipeline pipe = ycbcr ? v.ycbcrQuadPipeline : pipeline_;
             VkPipelineLayout layout = ycbcr ? v.ycbcrQuadLayout : pipelineLayout_;
             VkDescriptorSet set = ycbcr ? v.resolveSet : v.descriptorSet;
