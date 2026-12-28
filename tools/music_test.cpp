@@ -43,6 +43,7 @@ extern "C" {
 #endif
 
 #include <algorithm>
+#include <array>
 #include <arpa/inet.h>
 #include <atomic>
 #include <cctype>
@@ -1682,6 +1683,67 @@ struct MusicAppTest {
                           "bar room: " + what + ": the other screens stay together");
                 }
             }
+        }
+    }
+
+    // A slideshow beside, above or below other screens: its pictures have all shapes, and the others stay put.
+    static void steadyLayout() {
+        std::printf("== A screen that changes its shape does not move the others\n");
+        App app;
+        using Preset = App::ArrangePreset;
+        const auto shape = [&](int s, float aspect) {
+            app.screens_[s].open = app.screens_[s].picture = true;
+            app.renderer_.setPictureSlot(s, true);
+            app.renderer_.videoSlots_[s].hasVideo = true;
+            app.renderer_.videoSlots_[s].videoAspect = aspect;
+        };
+        struct Case { Preset preset; std::vector<int> order; std::vector<int> changing; const char* name; };
+        const Case cases[] = {
+            {Preset::SideBySide, {0, 1}, {0, 1}, "side by side"},
+            {Preset::SideBySide, {0, 1, 2}, {0, 2}, "three in a row, an outer one"},
+            {Preset::Stacked, {0, 1}, {0, 1}, "stacked"},
+            {Preset::Stacked, {0, 1, 2}, {0, 2}, "three stacked, an outer one"},
+            {Preset::TwoBelowOneAbove, {0, 1, 2}, {0, 1, 2}, "two below, one above"},
+            {Preset::Cinema, {0, 1, 2}, {1, 2}, "main + sides, a side"},
+        };
+        for (const Case& c : cases) {
+            bool still = true, centred = true;
+            for (const bool flat : {false, true}) for (const float curve : {0.0f, 0.5f}) for (const bool snap : {true, false})
+            for (const int slot : c.changing) {
+                App::Arrangement a;
+                a.preset = c.preset, a.order = c.order, a.flat = flat, a.curvature = curve, a.snap = snap;
+                a.dist = 3.0f, a.yaw = 0.4f, a.pitch = 0.1f, a.scale = 1.2f;
+                for (int s = 0; s < 3; ++s) shape(s, 16.0f / 9.0f);
+                VulkanRenderer::ScreenPlacement was[VulkanRenderer::kMaxVideoSlots], now[VulkanRenderer::kMaxVideoSlots];
+                app.computeArrangement(a, was);
+                if (c.order.size() == 2) {  // two alike: the middle between them is where the view is
+                    const float* pv = app.renderer_.screenPivot();
+                    const float x = 0.5f * (was[0].center[0] + was[1].center[0]) - pv[0], z = 0.5f * (was[0].center[2] + was[1].center[2]) - pv[2];
+                    if (std::fabs(std::atan2(-x, -z) - a.yaw) > 1e-3f) centred = false;
+                }
+                for (const float aspect : {0.5f, 0.75f, 1.0f, 1.5f, 2.39f, 4.0f}) {
+                    shape(slot, aspect);
+                    app.computeArrangement(a, now);
+                    for (int o : c.order) {
+                        if (o == slot) continue;
+                        // (A lower one beside it in a second row still hangs from the same top edge.)
+                        for (int k = 0; k < 3; ++k) still = still && std::fabs(now[o].center[k] - was[o].center[k]) < 1e-4f;
+                        still = still && std::fabs(now[o].yaw - was[o].yaw) < 1e-4f && std::fabs(now[o].scale - was[o].scale) < 1e-5f &&
+                                std::fabs(now[o].pitch - was[o].pitch) < 1e-4f && std::fabs(now[o].roll - was[o].roll) < 1e-4f;
+                    }
+                    if (c.preset == Preset::SideBySide && c.order.size() == 2 && snap && curve == 0.0f) {
+                        // The two side edges still meet: the changing screen's inner edge is where the other one's is.
+                        const auto edge = [&](int s, float side) {
+                            const float hx = 0.9f * (s == slot ? aspect : 16.0f / 9.0f) * now[s].scale;
+                            return std::array<float, 2>{now[s].center[0] + side * hx * std::cos(now[s].yaw), now[s].center[2] - side * hx * std::sin(now[s].yaw)};
+                        };
+                        const auto l = edge(0, 1.0f), r = edge(1, -1.0f);
+                        if (std::hypot(l[0] - r[0], l[1] - r[1]) > 0.02f) centred = false;
+                    }
+                }
+            }
+            check(still, std::string("steady: ") + c.name + ": the other screens stay where they are");
+            if (c.order.size() == 2) check(centred, std::string("steady: ") + c.name + ": they meet in the middle of the view");
         }
     }
 
@@ -7213,6 +7275,7 @@ int main(int argc, char** argv) {
     testPlaylistLinks(home);
     MusicAppTest::rowCoverSlots();
     MusicAppTest::progressBarRoom();
+    MusicAppTest::steadyLayout();
     MusicAppTest::screenSize(home);
     MusicAppTest::swapEyes(home);
     MusicAppTest::fisheyeRow(home);

@@ -8562,13 +8562,23 @@ void App::computeArrangement(const Arrangement& a,
     for (std::size_t r = 0; r < rows.size(); ++r) {
         for (int i : rows[r]) rowHalf[r] = std::max(rowHalf[r], ext[i].hy);
     }
-    auto biggest = [&](const std::vector<int>& row) {
-        int big = row[0];
+    // What a screen shows may change its shape at any time (a slideshow), and that must not move the others:
+    // two screens beside each other meet at the middle of the view and grow outward from there, and how near
+    // the edges of a row are comes from the row's usual 16:9 size, not from what its screens show just now.
+    auto rowEdge = [&](const std::vector<int>& row) {
+        if (row.size() == 1) return ext[row[0]];
+        ScreenExtent widest;
         for (int i : row) {
-            if (ext[i].hx > ext[big].hx) big = i;
+            const float usual = screen_join::fitScale(fit[i], 16.0f / 9.0f) * a.scale;
+            const ScreenExtent e = screenExtent(16.0f / 9.0f, usual, a.curvature);
+            if (e.hx > widest.hx) widest = e;
         }
-        return big;
+        return widest;
     };
+    // The same up and down: two rows meet at eye level, of three the middle one stays there.
+    const float top = rows.size() == 1   ? rowHalf[0]
+                      : rows.size() == 2 ? 2.0f * rowHalf[0] + 0.5f * gap
+                                         : 2.0f * rowHalf[0] + gap + rowHalf[1];
     // A screen lower than its row (a kiosk page beside a browser with its toolbar) sits against the
     // neighbouring row instead of in the middle of its own, so no gap opens between the rows: rows
     // below the first one line up at their top edge, the first row (when more follow) at its bottom.
@@ -8602,19 +8612,17 @@ void App::computeArrangement(const Arrangement& a,
         const float cp = 1.0f;
         const float tsp = std::sin(a.pitch);
         const float tcp = std::cos(a.pitch);
-        float total = gap * static_cast<float>(rows.size() - 1);
-        for (float hh : rowHalf) total += 2.0f * hh;
-        float y = 0.5f * total;
+        float y = top;
         for (std::size_t r = 0; r < rows.size(); ++r) {
             const float rowY = y - rowHalf[r];
             y -= 2.0f * rowHalf[r] + gap;
             const std::vector<int>& row = rows[r];
-            // Horizontal distance of the side-edge midpoints from the viewer: the
-            // row's largest screen sits at a.dist, smaller ones move back so
-            // their edges are as far out as its edges and meet them.
-            const int big = biggest(row);
-            const float bz = std::max((a.dist - ext[big].ez) * cp - rowY * sp, 0.3f);
-            const float edgeR2 = bz * bz + ext[big].hx * ext[big].hx;
+            // Horizontal distance of the side-edge midpoints from the viewer: a
+            // 16:9 screen sits at a.dist, narrower ones move back (wider ones come
+            // forward) so all edges are equally far out and meet.
+            const ScreenExtent edge = rowEdge(row);
+            const float bz = std::max((a.dist - edge.ez) * cp - rowY * sp, 0.3f);
+            const float edgeR2 = bz * bz + edge.hx * edge.hx;
             std::vector<float> di(row.size()), yawRel(row.size());
             const float gapY = wallCurve ? gap / a.dist : gap / bz;
             float yaw = 0.0f;
@@ -8633,9 +8641,9 @@ void App::computeArrangement(const Arrangement& a,
                 }
                 yawRel[k] = yaw - half;  // positive yaw = left, so walk toward negative
                 yaw -= 2.0f * half + gapY;
-                if (row[k] == anchorPos) ref = yawRel[k];
+                if (row[k] == anchorPos || row.size() == 1) ref = yawRel[k];
+                else if (row.size() == 2 && k == 0 && row[1] != anchorPos) ref = yaw + 0.5f * gapY;  // where the two meet
             }
-            if (std::find(row.begin(), row.end(), anchorPos) == row.end()) ref = 0.5f * (yaw + gapY);
             for (std::size_t k = 0; k < row.size(); ++k) {
                 // Pose = Ry(a.yaw) * Rx(a.pitch) * Ry(phi): turned phi around the
                 // level wall, then the whole wall tilted and turned.
@@ -8671,27 +8679,24 @@ void App::computeArrangement(const Arrangement& a,
         const float rt[3] = {cy, 0.0f, -sy};
         const float up[3] = {rt[1] * f[2] - rt[2] * f[1], rt[2] * f[0] - rt[0] * f[2],
                              rt[0] * f[1] - rt[1] * f[0]};
-        float total = gap * static_cast<float>(rows.size() - 1);
-        for (float hh : rowHalf) total += 2.0f * hh;
-        float y = 0.5f * total;
+        float y = top;
         for (std::size_t r = 0; r < rows.size(); ++r) {
             const float rowY = y - rowHalf[r];
             y -= 2.0f * rowHalf[r] + gap;
             const std::vector<int>& row = rows[r];
-            const int big = biggest(row);
+            const ScreenExtent edge = rowEdge(row);
             std::vector<float> xs(row.size());
             float x = 0.0f;
             float ref = 0.0f;
             for (std::size_t k = 0; k < row.size(); ++k) {
                 xs[k] = x + ext[row[k]].hx;
                 x += 2.0f * ext[row[k]].hx + gap;
-                if (row[k] == anchorPos) ref = xs[k];
+                if (row[k] == anchorPos || row.size() == 1) ref = xs[k];
+                else if (row.size() == 2 && k == 0 && row[1] != anchorPos) ref = x - 0.5f * gap;  // where the two meet
             }
-            if (std::find(row.begin(), row.end(), anchorPos) == row.end()) ref = 0.5f * (x - gap);
             for (std::size_t k = 0; k < row.size(); ++k) {
-                // Curved screens: bring smaller ones forward so the side edges
-                // of neighbours are equally near the viewer.
-                const float toward = ext[big].ez - ext[row[k]].ez;
+                // Curved screens: the side edges of neighbours are equally near the viewer.
+                const float toward = edge.ez - ext[row[k]].ez;
                 const float lx = xs[k] - ref;
                 float c[3];
                 for (int j = 0; j < 3; ++j) {
