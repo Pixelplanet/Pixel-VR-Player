@@ -1018,12 +1018,16 @@ private:
             room = makeRoomView(now);
             room.fresh = true;
             const bool forced = st.hasIgServer;
-            room.news = forced;
-            room.newsSeek = forced && st.playstate.doSeek;
-            room.newsPause = forced && st.playstate.paused && !wasPaused;
-            room.newsPlay = forced && !st.playstate.paused && wasPaused;
+            // Our own forced State (setBy = us) is not news (design 1.4):
+            // reacting to it would drop a fresh own skip back into CatchUp and
+            // echo while it loads, instead of reporting our target.
+            const bool news = forced && !m_.roomSetByMe;
+            room.news = news;
+            room.newsSeek = news && st.playstate.doSeek;
+            room.newsPause = news && st.playstate.paused && !wasPaused;
+            room.newsPlay = news && !st.playstate.paused && wasPaused;
             // First act on the news (room, phase), then write the answer.
-            onRoomNews(m_, room);
+            if (room.news) onRoomNews(m_, room);
             if (room.newsSeek || room.newsPlay) {
                 if (m_.phase == Phase::Ended) {
                     m_.phase = Phase::CatchUp;  // a later skip or play goes to CatchUp
