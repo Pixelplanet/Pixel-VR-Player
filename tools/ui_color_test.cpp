@@ -99,9 +99,11 @@ void settingsPageChecks(const std::string& conf) {
         std::vector<std::pair<const char*, std::vector<const char*>>> groups;
     };
 #ifdef PIXELVR_ENABLE_DEPTH3D
-    const std::vector<const char*> picture = {"Remove Black Bars", "Soften Highlights", "2D to 3D"};
+    const std::vector<const char*> picture = {"Remove Black Bars", "Soften Highlights", "Fix HDR Colors",
+                                               "HDR Brightness", "2D to 3D"};
 #else
-    const std::vector<const char*> picture = {"Remove Black Bars", "Soften Highlights"};
+    const std::vector<const char*> picture = {"Remove Black Bars", "Soften Highlights", "Fix HDR Colors",
+                                               "HDR Brightness"};
 #endif
     const std::vector<Page> pages = {
         {"Screens",
@@ -920,6 +922,28 @@ int main(int argc, char** argv) {
         SettingsMenu m;
         check(lum(m.uiTextRgb()) >= uicolor::kMinTextLuminance - 0.006f, "black text from the file is brightened");
         check(m.uiAccentRgb() == uicolor::kAccentSwatches[2].rgb, "a broken RGB value falls back to the old choice");
+    }
+
+    // --- Settings: the HDR conversion (docs/HDR_TO_SDR.md) ---
+    {
+        std::ofstream f(conf);
+        f << "hdr_videos=0\nhdr_brightness=1\n";
+    }
+    {
+        SettingsMenu m;
+        check(!m.hdrVideos() && m.hdrBrightness() == 1 && m.hdrBrightnessGain() == 1.5f,
+              "the HDR settings are read: Fix HDR Colors off, Brighter");
+        m.saveConfig();
+        const std::string s = slurp(conf);
+        check(s.find("hdr_videos=0") != std::string::npos && s.find("hdr_brightness=1") != std::string::npos,
+              "they are saved back");
+    }
+    {
+        std::filesystem::remove(conf);
+        SettingsMenu m;  // no file: the defaults
+        check(m.hdrVideos() && m.hdrBrightness() == 0 && m.hdrBrightnessGain() == 1.0f,
+              "without a file: Fix HDR Colors on, Normal");
+        check(m.hdrBrightnessGain() == 1.0f, "Normal is a gain of 1");
     }
 
     // --- Room & Passthrough ---

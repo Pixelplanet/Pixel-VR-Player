@@ -79,6 +79,8 @@ public:
         CycleKeyboardLayout,
         TogglePauseLivestreams,
         ToggleSoftHighlights,  // a shoulder on the brightest values of the video
+        ToggleHdrVideos,       // Fix HDR Colors: convert HDR videos to SDR (docs/HDR_TO_SDR.md)
+        CycleHdrBrightness,    // HDR Brightness: Darker / Normal / Brighter
         ToggleMusic,           // Background Music: every music feature on / off
         ToggleLyricsOnline,    // look up lyrics on lrclib.net for tracks without their own (opt-in)
         TogglePrivateBrowsing,
@@ -417,6 +419,14 @@ public:
     // ...including livestreams on browser screens (off: they keep running).
     bool pauseLivestreams() const { return pauseLivestreams_; }
     bool softHighlights() const { return softHighlights_; }
+    // Fix HDR Colors (default on): HDR videos are converted so they do not look pale and flat
+    // (docs/HDR_TO_SDR.md). HDR Brightness: -1 Darker, 0 Normal, 1 Brighter; the gain scales the
+    // conversion's peak (0.75 / 1 / 1.5).
+    bool hdrVideos() const { return hdrVideos_; }
+    int hdrBrightness() const { return hdrBrightness_; }
+    float hdrBrightnessGain() const {
+        return hdrBrightness_ < 0 ? 0.75f : hdrBrightness_ > 0 ? 1.5f : 1.0f;
+    }
     // Look Up Lyrics Online (default off): a track without lyrics of its own asks lrclib.net (artist,
     // title, album, length). Saved as lyrics_online=0|1.
     bool lyricsOnline() const { return lyricsOnline_; }
@@ -740,6 +750,8 @@ private:
     bool passthroughOffered_ = true, passthroughRefused_ = false;
     bool pauseLivestreams_ = false;
     bool softHighlights_ = false;   // Soften Highlights
+    bool hdrVideos_ = true;         // Fix HDR Colors (docs/HDR_TO_SDR.md)
+    int hdrBrightness_ = 0;         // HDR Brightness: -1 Darker, 0 Normal, 1 Brighter
     bool lyricsOnline_ = false;     // Look Up Lyrics Online (opt-in: sends track details to lrclib.net)
     bool privateBrowsing_ = false;
     bool vaultForceIncognito_ = true;

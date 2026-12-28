@@ -494,6 +494,13 @@ void SettingsMenu::refresh() {
         note("Leaves the black bars of a film out of the screen.");
         toggle("Soften Highlights", softHighlights_, Action::ToggleSoftHighlights);
         note("Very bright spots end a little below white with a soft edge.");
+        toggle("Fix HDR Colors", hdrVideos_, Action::ToggleHdrVideos);
+        note("Stops HDR films from looking pale and flat.");
+        static const char* const kHdrBrightnessNames[] = {"Darker", "Normal", "Brighter"};
+        choice("HDR Brightness", kHdrBrightnessNames[hdrBrightness_ + 1], 3, hdrBrightness_ + 1,
+               Action::CycleHdrBrightness, hdrVideos_, kHdrBrightnessNames);
+        offBecause("Turn on Fix HDR Colors");
+        note("How bright HDR films look.");
 #ifdef PIXELVR_ENABLE_DEPTH3D
         rows_.push_back({"2D to 3D", !depth3dModelPresent_ ? "Model unavailable" : (depth3dEnabled() ? "On" : "Off"),
                          Action::EnterDepth3D});
@@ -1795,6 +1802,16 @@ SettingsMenu::Action SettingsMenu::activate() {
             saveConfig();
             refresh();
             break;
+        case Action::ToggleHdrVideos:
+            hdrVideos_ = !hdrVideos_;
+            saveConfig();
+            refresh();
+            break;
+        case Action::CycleHdrBrightness:
+            hdrBrightness_ = (hdrBrightness_ + 2) % 3 - 1;  // Darker -> Normal -> Brighter -> Darker
+            saveConfig();
+            refresh();
+            break;
         case Action::ToggleMusic:
             musicOn_ = !musicOn_;
             saveConfig();
@@ -2682,6 +2699,8 @@ void SettingsMenu::loadConfig() {
             else if (key == "keyboard_layout") keyboardLayout_ = std::clamp(std::stoi(val), 0, 4);
             else if (key == "pause_livestreams") pauseLivestreams_ = (val == "1" || val == "true");
             else if (key == "soften_highlights") softHighlights_ = (val == "1");
+            else if (key == "hdr_videos") hdrVideos_ = (val == "1");
+            else if (key == "hdr_brightness") hdrBrightness_ = std::clamp(std::stoi(val), -1, 1);
             else if (key == "lyrics_online") lyricsOnline_ = (val == "1");
             else if (key == "private_browsing") privateBrowsing_ = (val == "1" || val == "true");
             else if (key == "vault_force_incognito") vaultForceIncognito_ = (val == "1" || val == "true");
@@ -2796,6 +2815,8 @@ void SettingsMenu::saveConfig() const {
             file << "keyboard_layout=" << keyboardLayout_ << "\n";
             file << "pause_livestreams=" << (pauseLivestreams_ ? 1 : 0) << "\n";
             file << "soften_highlights=" << (softHighlights_ ? 1 : 0) << "\n";
+            file << "hdr_videos=" << (hdrVideos_ ? 1 : 0) << "\n";
+            file << "hdr_brightness=" << hdrBrightness_ << "\n";
             file << "lyrics_online=" << (lyricsOnline_ ? 1 : 0) << "\n";
             file << "private_browsing=" << (privateBrowsing_ ? 1 : 0) << "\n";
             file << "vault_force_incognito=" << (vaultForceIncognito_ ? 1 : 0) << "\n";

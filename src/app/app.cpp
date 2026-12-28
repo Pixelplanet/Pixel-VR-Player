@@ -449,7 +449,9 @@ std::shared_ptr<const Nv12Frame> App::depth3dNextInput(int slot) {
         f.uv.clear();
         input->colorspace = f.colorspace;
         input->fullRange = f.fullRange;
-        input->hdr = f.hdr;
+        // The depth model sees the picture the screen shows: the conversion follows the setting.
+        input->hdr = settings_.hdrVideos() ? f.hdr : HdrInfo{};
+        input->hdrGain = settings_.hdrBrightnessGain();
         input->pts = f.pts;
         input->serial = f.serial;
         sc.depth3dHeldFrame = std::move(input);
@@ -1398,6 +1400,11 @@ void App::pollMediaOpens(std::chrono::steady_clock::time_point now) {
         }
         renderer_.setScreenTitle(slot, std::string(), 0.0f);
         finishLoadMedia(slot, playlist ? playlist->error : std::string());
+        if (sc.open && sc.engine.dolbyVisionNoBaseLayer()) {
+            // Dolby Vision without a compatible base layer: not converted (docs/HDR_TO_SDR.md).
+            // No file name: the message says what the viewer sees.
+            renderer_.setScreenTitle(slot, "This Dolby Vision video can't be shown with the right colors.", 8.0f);
+        }
     }
 }
 
@@ -11771,6 +11778,8 @@ int App::run() {
             }
             updateMusicDock();
             renderer_.setSoftHighlights(settings_.softHighlights());
+            renderer_.setHdrConversion(settings_.hdrVideos(), settings_.hdrBrightnessGain());
+            scrubPreview_.setHdrConversion(settings_.hdrVideos(), settings_.hdrBrightnessGain());
             updateStereoShift();
             pollDecoderFree();
             renderer_.setDrawModels(settings_.drawModels());

@@ -302,6 +302,19 @@ public:
         }
     }
     float rangeFlag() const { return softHighlights_ ? 3.0f : 1.0f; }
+    // Settings > Screens > Fix HDR Colors / HDR Brightness (docs/HDR_TO_SDR.md): whether HDR frames
+    // are converted, and the gain the curves are built with. The conversion runs once per video
+    // frame in the resolve, so a change applies to the next frame presented (while playing, within
+    // one frame); the curves are rebuilt then, not here.
+    void setHdrConversion(bool on, float gain) {
+        if (hdrEnabled_ == on && hdrGain_ == gain) return;
+        hdrEnabled_ = on;
+        hdrGain_ = gain;
+        for (int s = 0; s < kMaxVideoSlots; ++s) {
+            videoSlots_[s].hdrCurvesGain = -1.0f;  // rebuilt on the next frame
+            ++frameSerial_[s];  // a paused screen's layer is copied again
+        }
+    }
     void setMainScreenScale(float s) { mainScreenScale_ = std::clamp(s, 0.35f, 4.0f); }
     // Render-target pixels per radian at the centre of the view (for a screen shown pixel for pixel).
     float eyePixelsPerRadian() const { return eyePxPerRad_; }
