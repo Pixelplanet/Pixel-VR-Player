@@ -13,6 +13,10 @@ namespace pixelvr {
 struct FormatHint {
     int projection = -1;  // 0 flat, 1 360, 2 180
     int stereo = -1;      // 0 mono, 1 side-by-side, 2 top-bottom
+    // The equirect span the container's bounds say, in degrees (0 = nothing said / 180):
+    // set only for centred bounds under 300° across, with projection 2.
+    int hAngle = 0;
+    int vAngle = 0;
 };
 
 // MKV StereoMode / MP4 st3d+sv3d, as FFmpeg exports them.

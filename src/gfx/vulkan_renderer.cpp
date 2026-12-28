@@ -52,6 +52,7 @@ struct SpherePush {
     float conversion[4];
     float range[4];
 };
+static_assert(sizeof(SpherePush) <= 128, "SpherePush exceeds the guaranteed push-constant size");
 
 struct UiPush {
     float mvp[16];          // panel (or world) space -> clip
@@ -12318,20 +12319,37 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                 push.fov[1] = std::tan(view.fov.angleRight) * sphereZoom_;
                 push.fov[2] = std::tan(view.fov.angleUp) * sphereZoom_;
                 push.fov[3] = std::tan(view.fov.angleDown) * sphereZoom_;
-                push.mode[0] =
-                    (projectionMode_ == ProjectionMode::Equirect180) ? 2.0f : 1.0f;
-                push.mode[1] = (stereo == StereoMode::TopBottom)     ? 2.0f
-                               : (stereo == StereoMode::SideBySide)  ? 1.0f
-                                                                     : 0.0f;
-                push.mode[2] = static_cast<float>(viewIndex);
-                push.mode[3] = swapEyes_[slot] ? 1.0f : 0.0f;
+                // mode.x: 1 = 360, 2 = equirectangular front, 3 = fisheye.
+                // mode.y: 2 * stereo + the source eye (the swap is applied here, on the CPU).
+                // mode.z / mode.w: the horizontal / vertical angle in radians (fisheye: z only).
+                const bool fisheye = projectionMode_ == ProjectionMode::Equirect180 && lensShape_.fisheye;
+                push.mode[0] = projectionMode_ == ProjectionMode::Equirect180 ? (fisheye ? 3.0f : 2.0f) : 1.0f;
+                const int stereoInt = stereo == StereoMode::TopBottom ? 2 : (stereo == StereoMode::SideBySide ? 1 : 0);
+                const int sourceEye = static_cast<int>(viewIndex) ^ (swapEyes_[slot] ? 1 : 0);
+                push.mode[1] = static_cast<float>(2 * stereoInt + sourceEye);
+                // Radians across / up. The existing 180 / 360 keep the shaders' own PI / TWO_PI
+                // values bit for bit (their equirect path is unchanged); other spans are deg * pi/180.
+                constexpr float kPiF = 3.14159265359f;
+                constexpr float kTwoPiF = 6.28318530718f;
+                const auto radians = [](float deg) {
+                    return deg >= 360.0f ? kTwoPiF : deg == 180.0f ? kPiF : deg * (kPiF / 180.0f);
+                };
+                const float hAngleDeg = projectionMode_ == ProjectionMode::Equirect360 ? 360.0f
+                                            : static_cast<float>(lensShape_.hAngleOr180());
+                const float vAngleDeg = projectionMode_ == ProjectionMode::Equirect360 ? 180.0f
+                                            : static_cast<float>(lensShape_.vAngleOr180());
+                push.mode[2] = radians(hAngleDeg);
+                push.mode[3] = radians(vAngleDeg);
                 fillCommon(push.conversion, push.range);
                 if (direct) {  // crop the decoder's padding, as for the resolve
                     push.conversion[0] = v.drmUvScaleX;
                     push.conversion[1] = v.drmUvScaleY;
                 }
-                // Focus (grip + stick): the per-eye shift (stereo only; mono stays as it is).
-                push.range[3] = (stereo != StereoMode::Mono) ? stereoFocusOffset_ : 0.0f;
+                // Focus (grip + stick): this view's signed half of the shift (stereo only; mono stays
+                // as it is). Equirectangular slides lon by it, fisheye turns the view ray.
+                push.range[3] = (stereo != StereoMode::Mono)
+                                    ? (viewIndex == 0 ? 0.5f : -0.5f) * stereoFocusOffset_
+                                    : 0.0f;
                 vkCmdPushConstants(
                     commandBuffer_, layout,
                     VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,

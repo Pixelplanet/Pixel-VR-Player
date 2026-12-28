@@ -36,8 +36,21 @@ FormatHint formatFromMetadata(const AVStream* stream) {
         const auto* sph = reinterpret_cast<const AVSphericalMapping*>(sd->data);
         if (sph->projection == AV_SPHERICAL_EQUIRECTANGULAR || sph->projection == AV_SPHERICAL_EQUIRECTANGULAR_TILE) {
             // Bounds crop the sphere (0.32 fixed point): half the width = 180.
-            const double cropped = (static_cast<double>(sph->bound_left) + sph->bound_right) / 4294967296.0;
-            hint.projection = cropped > 0.4 ? 2 : 1;
+            const double l = static_cast<double>(sph->bound_left) / 4294967296.0;
+            const double r = static_cast<double>(sph->bound_right) / 4294967296.0;
+            const double t = static_cast<double>(sph->bound_top) / 4294967296.0;
+            const double b = static_cast<double>(sph->bound_bottom) / 4294967296.0;
+            // Centred bounds (left = right, top = bottom, within a degree) under 300° across say the
+            // real span: keep it instead of stretching everything to 180 (or counting 220° as 360).
+            const double hSpan = 1.0 - l - r;
+            if (std::abs(l - r) <= 1.0 / 360.0 && std::abs(t - b) <= 1.0 / 180.0 && hSpan * 360.0 < 300.0) {
+                hint.projection = 2;
+                hint.hAngle = static_cast<int>(std::lround(hSpan * 360.0));
+                hint.vAngle = static_cast<int>(std::lround((1.0 - t - b) * 180.0));
+            } else {
+                // Otherwise exactly what the player did before: cropped over 0.4 = a 180, else 360.
+                hint.projection = (l + r) > 0.4 ? 2 : 1;
+            }
         }
     }
     return hint;

@@ -1,13 +1,14 @@
 #version 450
 
-// Full-screen triangle for 360/180 rendering. Reconstructs a per-pixel world-space
+// Full-screen triangle for immersive rendering. Reconstructs a per-pixel world-space
 // view ray from the eye FOV tangents and camera orientation; the fragment shader
-// maps that ray onto the equirectangular video.
+// maps that ray onto the video (equirectangular 360 / front spans, fisheye circles).
 
 layout(push_constant) uniform Push {
     mat4 viewRotation;  // world-from-view rotation (camera orientation)
     vec4 fov;           // tanLeft, tanRight, tanUp, tanDown
-    vec4 mode;          // projection, stereo, eyeIndex, unused
+    vec4 mode;          // x: projection (1=360, 2=equirect front, 3=fisheye),
+                        // y: 2*stereo + source eye, z/w: horizontal / vertical angle (radians)
     vec4 conversion;
     vec4 range;
 } pc;

@@ -435,9 +435,14 @@ private:
     // next play), not to whatever is playing. Empty = opened from the dock: the playing screen.
     std::string formatMenuPath_;
     bool formatStoredOnly_ = false;
-    void chooseFormat(int projection, int stereo);
+    void chooseFormat(int projection, int stereo, const LensShape& lens = LensShape{});
     bool formatMenuPlaying() const;     // that file is on the selected screen
+    // ... and the Fisheye row can act on it at once: only on the main screen (extra screens stay
+    // flat, applyFormat refuses them), so there the row reads and stores the remembered entry.
+    bool formatMenuFisheyeLive() const;
     int formatMenuSwap();               // its eyes swapped: 0 / 1, -1 = not 3D (no such row)
+    // The Fisheye row's state: the angle it shows (0 = Off), -1 = no such row (a vault file from Files).
+    int formatMenuFisheye();
     void refreshFormatMenu();           // the menu's rows
     void chooseFormatRow(const std::string& opt);
     // Real names of encrypted files shown as a folder's preview (read once, dropped on lock): the
@@ -849,6 +854,7 @@ private:
         bool muted = false;  // user mute (the audio mode may mute it as well)
         int projection = 0;  // 0 flat, 1 360, 2 180 (extra screens: always 0)
         int stereo = 0;      // 0 mono, 1 SBS, 2 TB
+        LensShape lens;      // the lens of an immersive format (projection 2): equirect or a fisheye angle
         bool swapEyes = false;  // this file's two views are stored the wrong way round
         bool web = false;    // shows the web browser instead of a video
         bool webSuspended = false;  // its BrowserHost is alive, paused behind a natively playing (Plex) video
@@ -1150,7 +1156,7 @@ private:
     void selectScreen(int slot);
     // Applies a projection/stereo format to the selected screen (renderer +
     // settings mirror). Extra screens accept flat formats only.
-    bool applyFormat(int projection, int stereo);
+    bool applyFormat(int projection, int stereo, const LensShape& lens = LensShape{});
     // Default placement for a new extra screen: beside the open ones (left for
     // screen 2, right for screen 3) so it never lands behind another screen.
     void placeNewScreen(int slot);
