@@ -321,7 +321,15 @@ private:
         s.seeking = false;
         s.buffering = false;
         s.scrubbing = false;
-        if (wasOpen) return;  // a re-announce (vault grant): not a new video
+        if (wasOpen) {
+            // A re-announce (vault grant): not a new video. If the followed video
+            // became private or vault (or the reverse), follow it anew: nothing
+            // about a non-shareable item is ever sent (privacy, design 8).
+            if (screen == followScreen_ && media == followMedia_ && s.shareable != followShareable_) {
+                startFollowing(screen, media, now);
+            }
+            return;  // a re-announce (vault grant): not a new video
+        }
 
         if (!joined_) return;
         // Which video do we follow? (design 4)
@@ -450,6 +458,10 @@ private:
 
     // One media.state of the followed video: stall tracking, user actions, ended.
     void onFollowedState(ScreenState& s, long long now) {
+        // Nothing about a non-shareable item is sent (privacy, design 8): no stall
+        // tracking, no user actions, no ended. The room echo keeps us from
+        // anchoring the room at a stale position.
+        if (!followShareable_) return;
         // Stall tracking (design 7). apiMinor 1 says buffering; apiMinor 0 cannot,
         // so: playing with an unchanged position for 0.5 s (not right after our own
         // seek: that is the seek loading).
@@ -495,6 +507,7 @@ private:
     }
 
     void applyUserAction(UserAction ua, const ScreenState& s, long long now) {
+        if (!followShareable_) return;  // privacy: nothing about a non-shareable item
         if (m_.phase == Phase::Hold) return;  // in Hold our actions stay local (design 4)
         const double pos = playerPosNow(s, now);
         if (ua == UserAction::Play || ua == UserAction::Pause) {
