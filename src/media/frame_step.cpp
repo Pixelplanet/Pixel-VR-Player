@@ -759,24 +759,29 @@ struct Decoder {
     VideoFrame convert(const AVFrame& src) {
         VideoFrame out;
         if (!copyVideoToNv12(src, sws, uvPad, out)) return {};
-        const auto tagged = [](AVColorSpace cs) { return cs != AVCOL_SPC_UNSPECIFIED && cs != AVCOL_SPC_RESERVED; };
         const AVCodecParameters& par = *input.fmt->streams[source.stream]->codecpar;
         const AVPixFmtDescriptor* desc = av_pix_fmt_desc_get(static_cast<AVPixelFormat>(src.format));
-        out.colorspace = tagged(src.colorspace) ? src.colorspace : tagged(par.color_space) ? par.color_space
-            : desc && desc->comp[0].depth > 8 && (src.width >= 3840 || src.height >= 2160) ? AVCOL_SPC_BT2020_NCL
-                                                                                         : AVCOL_SPC_BT709;
-        out.fullRange = (src.color_range != AVCOL_RANGE_UNSPECIFIED ? src.color_range : par.color_range) == AVCOL_RANGE_JPEG;
         // HDR tags (docs/HDR_TO_SDR.md section 6): software decode, so the frame's own tag wins.
         AVStream* stream = input.fmt->streams[source.stream];
+        const bool dvNoBase = hdrDolbyVisionNoBase(stream);
         if (!hdrTagsReady) {
             hdrTagsReady = true;
             streamHdr = hdrStreamTags(stream->codecpar, stream);
+            if (dvNoBase) streamHdr = HdrInfo{};  // not converted, whatever the other tags say
         }
         if (!hdrPeakFixed) {
             hdrPeakFixed = true;
             if (streamHdr.peak == 0) streamHdr.peak = hdrFramePeak(src);
         }
         out.hdr = hdrFrameTags(src, stream->codecpar, streamHdr, false);
+        if (dvNoBase) out.hdr = HdrInfo{};  // Dolby Vision without a base layer: never converted
+        // The matrix: the frame's tag, else the stream's; untagged, an HDR picture is BT.2020
+        // whatever its size (design section 6), else today's guess (10-bit UHD: BT.2020).
+        const int guess = desc && desc->comp[0].depth > 8 && (src.width >= 3840 || src.height >= 2160)
+            ? static_cast<int>(AVCOL_SPC_BT2020_NCL)
+            : static_cast<int>(AVCOL_SPC_BT709);
+        out.colorspace = hdrMatrixColorspace(src, &par, streamHdr, guess);
+        out.fullRange = (src.color_range != AVCOL_RANGE_UNSPECIFIED ? src.color_range : par.color_range) == AVCOL_RANGE_JPEG;
         out.ptsTicks = videoTimestamp(src);
         out.pts = out.ptsTicks * av_q2d(source.timeBase);
         return out;

@@ -2968,14 +2968,17 @@ void MediaEngine::Impl::decodeLoop() {
                 if (frame->colorspace != AVCOL_SPC_UNSPECIFIED && frame->colorspace != AVCOL_SPC_RESERVED) {
                     resolvedColorspace = static_cast<int>(frame->colorspace);
                 } else {
-                    // Untagged: BT.2020 only for 10-bit UHD (HDR-era masters); 8-bit UHD, e.g. most
-                    // camera / stitcher VR180 output, is BT.709.
+                    // Untagged: an HDR (PQ / HLG) picture is BT.2020 whatever its size (design
+                    // section 6); anything else keeps today's guess (10-bit UHD: BT.2020; 8-bit
+                    // UHD, e.g. most camera / stitcher VR180 output, is BT.709).
                     const AVPixFmtDescriptor* d = av_pix_fmt_desc_get(
                         static_cast<AVPixelFormat>(vStream && vStream->codecpar ? vStream->codecpar->format : -1));
                     const bool tenBit = d != nullptr && d->comp[0].depth > 8;
-                    resolvedColorspace = (tenBit && (frame->width >= 3840 || frame->height >= 2160))
+                    const int guess = (tenBit && (frame->width >= 3840 || frame->height >= 2160))
                         ? static_cast<int>(AVCOL_SPC_BT2020_NCL)
                         : static_cast<int>(AVCOL_SPC_BT709);
+                    resolvedColorspace = hdrMatrixColorspace(*frame, vStream ? vStream->codecpar : nullptr,
+                                                              streamHdr, guess);
                 }
             }
             if (resolvedFullRange < 0) {
@@ -6935,7 +6938,7 @@ bool MediaEngine::open(const std::string& path, bool startPaused) {
                 av_packet_free(&pk);
                 const int64_t back = stream->start_time != AV_NOPTS_VALUE ? stream->start_time : 0;
                 av_seek_frame(impl_->format, impl_->videoStream, back, AVSEEK_FLAG_BACKWARD);
-                if (scan.hlg) impl_->streamHdr.transfer = HdrInfo::Transfer::Hlg;  // SEI 147 wins
+                if (scan.hlg) hdrApplyHlgSei(impl_->streamHdr, hp);  // SEI 147 wins over the header
                 if (impl_->streamHdr.peak == 0 && scan.peak() > 0) {
                     impl_->streamHdr.peak = scan.peak();
                     impl_->hdrPeakSource = 2;

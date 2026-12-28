@@ -37,6 +37,10 @@ bool priTagged(AVColorPrimaries p) {
     return p != AVCOL_PRI_UNSPECIFIED && p != AVCOL_PRI_RESERVED && p != AVCOL_PRI_RESERVED0;
 }
 
+bool spcTagged(AVColorSpace cs) {
+    return cs != AVCOL_SPC_UNSPECIFIED && cs != AVCOL_SPC_RESERVED;
+}
+
 // Primaries: BT.2020 runs the matrix; untagged with PQ / HLG is BT.2020; anything else is BT.709.
 bool bt2020Of(AVColorPrimaries p, HdrInfo::Transfer transfer) {
     return p == AVCOL_PRI_BT2020 || (!priTagged(p) && transfer != HdrInfo::Transfer::None);
@@ -172,6 +176,25 @@ int hdrFramePeak(const AVFrame& frame) {
     return hdrCombinePeak(maxCll, mastering);
 }
 
+int hdrMatrixColorspace(const AVFrame& frame, const AVCodecParameters* par, const HdrInfo& streamHdr,
+                        int sdrGuess) {
+    if (spcTagged(frame.colorspace)) return static_cast<int>(frame.colorspace);
+    if (par && spcTagged(par->color_space)) return static_cast<int>(par->color_space);
+    // Untagged: an HDR (PQ / HLG) picture is BT.2020 whatever its size (design section 6). The
+    // transfer is the stream's (SEI 147-corrected at open), else the frame's own tag.
+    if (streamHdr.active() || transferOf(frame.color_trc) != HdrInfo::Transfer::None) {
+        return static_cast<int>(AVCOL_SPC_BT2020_NCL);
+    }
+    return sdrGuess;
+}
+
+void hdrApplyHlgSei(HdrInfo& hdr, const AVCodecParameters* par) {
+    hdr.transfer = HdrInfo::Transfer::Hlg;
+    // The primaries were evaluated with the header's transfer (often "none" for a "BT.2020
+    // 10-bit" header): re-evaluate them with HLG, so untagged primaries become BT.2020.
+    hdr.bt2020 = bt2020Of(par ? par->color_primaries : AVCOL_PRI_UNSPECIFIED, hdr.transfer);
+}
+
 bool hdrDolbyVisionNoBaseRecord(const uint8_t* record, size_t size) {
     // The side data holds an AVDOVIDecoderConfigurationRecord (libavcodec/packet.h).
     if (!record || size < sizeof(AVDOVIDecoderConfigurationRecord)) return false;
@@ -237,7 +260,7 @@ int hdrSeiLenSize(const AVCodecParameters* par) {
 
 HdrInfo hdrPictureTags(const AVStream& stream, const AVFrame& frame, const HdrSeiScan& scan) {
     HdrInfo streamHdr = hdrStreamTags(stream.codecpar, &stream);
-    if (scan.hlg) streamHdr.transfer = HdrInfo::Transfer::Hlg;  // SEI 147 wins over the header
+    if (scan.hlg) hdrApplyHlgSei(streamHdr, stream.codecpar);  // SEI 147 wins over the header
     if (streamHdr.peak == 0 && scan.peak() > 0) streamHdr.peak = scan.peak();
     HdrInfo hdr = hdrFrameTags(frame, stream.codecpar, streamHdr, false);
     if (hdr.active() && hdr.peak == 0) hdr.peak = hdrFramePeak(frame);
@@ -245,7 +268,7 @@ HdrInfo hdrPictureTags(const AVStream& stream, const AVFrame& frame, const HdrSe
     return hdr;
 }
 
-bool scaleVideoToRgba(const AVFrame& frame, int srcW, int srcH, int dstW, int dstH,
+bool scaleVideoToRgba(const AVFrame& frame, const AVCodecParameters* par, int srcW, int srcH, int dstW, int dstH,
                       const HdrInfo& hdr, float gain, std::vector<uint8_t>& outRgba) {
     if (srcW <= 0 || srcH <= 0 || dstW <= 0 || dstH <= 0) return false;
     const AVPixelFormat fmt = static_cast<AVPixelFormat>(frame.format);
@@ -266,7 +289,12 @@ bool scaleVideoToRgba(const AVFrame& frame, int srcW, int srcH, int dstW, int ds
                                      SWS_BILINEAR, nullptr, nullptr, nullptr);
     if (!sws) return false;
     const int srcRange = frame.color_range == AVCOL_RANGE_JPEG ? 1 : 0;
-    sws_setColorspaceDetails(sws, sws_getCoefficients(hdr.bt2020 ? SWS_CS_BT2020 : SWS_CS_ITU709),
+    // The source matrix: the frame's tag, else the stream's; untagged with PQ / HLG, BT.2020
+    // (design section 6) — the same rule the screen's decode uses, not the primaries'.
+    const int matrix = hdrMatrixColorspace(frame, par, hdr, static_cast<int>(AVCOL_SPC_BT709));
+    const bool bt2020Matrix = matrix == static_cast<int>(AVCOL_SPC_BT2020_NCL) ||
+                              matrix == static_cast<int>(AVCOL_SPC_BT2020_CL);
+    sws_setColorspaceDetails(sws, sws_getCoefficients(bt2020Matrix ? SWS_CS_BT2020 : SWS_CS_ITU709),
                              srcRange, sws_getCoefficients(SWS_CS_DEFAULT), 1, 0, 1 << 16, 1 << 16);
     std::vector<uint8_t> rgb48(static_cast<size_t>(dstW) * static_cast<size_t>(dstH) * 6);
     uint8_t* dst[4] = {rgb48.data(), nullptr, nullptr, nullptr};

@@ -30,6 +30,19 @@ HdrInfo hdrFrameTags(const AVFrame& frame, const AVCodecParameters* par, const H
 // light level, combined (hdrCombinePeak). 0 = none.
 int hdrFramePeak(const AVFrame& frame);
 
+// The YCbCr matrix a frame is decoded with (docs/HDR_TO_SDR.md section 6): the frame's own
+// colorspace tag, else the stream's; when neither is tagged, BT.2020 for an HDR (PQ / HLG)
+// picture whatever its size, else `sdrGuess` (the caller's SDR rule: today 10-bit UHD is
+// BT.2020, anything else BT.709). The transfer behind the HDR rule is the stream's (SEI
+// 147-corrected at open), else the frame's own tag. Returns an AVCOL_SPC_* value.
+int hdrMatrixColorspace(const AVFrame& frame, const AVCodecParameters* par, const HdrInfo& streamHdr,
+                        int sdrGuess);
+
+// SEI 147 (alternative transfer) says HLG, which wins over the header (design section 6): the
+// transfer becomes HLG and the primaries are re-evaluated with it (untagged primaries with PQ /
+// HLG are BT.2020). `par` may be nullptr (the primaries are then untagged).
+void hdrApplyHlgSei(HdrInfo& hdr, const AVCodecParameters* par);
+
 // Dolby Vision without a compatible base layer (profile 5 / 10, base-layer compatibility 0):
 // not converted, whatever the other tags say. Reads the stream's DOVI configuration side data.
 bool hdrDolbyVisionNoBase(const AVStream* stream);
@@ -65,10 +78,12 @@ HdrInfo hdrPictureTags(const AVStream& stream, const AVFrame& frame, const HdrSe
 // Scales one decoded frame to dstW x dstH RGBA, as the CPU picture paths do. SDR frames (no PQ /
 // HLG tag) take the plain sws_scale call, unchanged, bit for bit. HDR frames go to RGB48 with the
 // source matrix and range set (sws_setColorspaceDetails), then through the curves, so the 10-bit
-// signal is not cut to 8 bits before the conversion (docs/HDR_TO_SDR.md section 1). `srcW` /
-// `srcH` are the source rectangle (a stereo frame's eye may be half of it). `gain` is the
-// brightness (1 = normal). False when the scale failed; outRgba is then left untouched.
-bool scaleVideoToRgba(const AVFrame& frame, int srcW, int srcH, int dstW, int dstH,
+// signal is not cut to 8 bits before the conversion (docs/HDR_TO_SDR.md section 1). The matrix is
+// the one the screen decodes with (hdrMatrixColorspace: the frame's tag, else the stream's —
+// `par`, may be nullptr — else BT.2020 for HDR), not the primaries'. `srcW` / `srcH` are the
+// source rectangle (a stereo frame's eye may be half of it). `gain` is the brightness (1 = normal).
+// False when the scale failed; outRgba is then left untouched.
+bool scaleVideoToRgba(const AVFrame& frame, const AVCodecParameters* par, int srcW, int srcH, int dstW, int dstH,
                       const HdrInfo& hdr, float gain, std::vector<uint8_t>& outRgba);
 
 }  // namespace pixelvr

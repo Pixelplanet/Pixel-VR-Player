@@ -1150,7 +1150,7 @@ bool ThumbnailCache::extractThumbnailAndMeta(const std::string& videoPath,
         // The HDR tags of this frame (thumbnails are always converted, at Normal: they are cached).
         const HdrInfo hdr = hdrPictureTags(*st, *frame, hdrSei);
         std::vector<uint8_t> scaled;
-        if (scaleVideoToRgba(*frame, srcW, srcH, outW, outH, hdr, 1.0f, scaled)) {
+        if (scaleVideoToRgba(*frame, st->codecpar, srcW, srcH, outW, outH, hdr, 1.0f, scaled)) {
             int w = outW, h = outH;
             if (orient != 1) {
                 std::vector<uint8_t> up;

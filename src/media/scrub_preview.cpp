@@ -98,7 +98,7 @@ struct Decoder {
         else if (stereo == 2) srcH /= 2;  // top eye of top-bottom
         // SDR frames take the plain sws_scale call, unchanged; HDR frames go through the curves.
         const HdrInfo hdr = hdrOn ? hdrPictureTags(*st, *frame, hdrSei) : HdrInfo{};
-        return scaleVideoToRgba(*frame, srcW, srcH, ScrubPreview::kWidth, ScrubPreview::kHeight,
+        return scaleVideoToRgba(*frame, st->codecpar, srcW, srcH, ScrubPreview::kWidth, ScrubPreview::kHeight,
                                 hdr, hdrGain, out);
     }
 };
