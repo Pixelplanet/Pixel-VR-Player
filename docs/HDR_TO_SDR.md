@@ -233,6 +233,18 @@ Per tap: `q = s*s; sum += q*q` (no `soften`, no `toLinear`, so HDR saves 3 `pow`
 `s = sqrt(sqrt(sum/n))`, `toneMap(s)`, `soften`, and `toLinear` if the flag says so (3 `pow` per eye pixel, as SDR with
 one tap today). With one tap this equals converting the tap. SDR runs today's shader.
 
+**Switching back to flat.** A direct frame is never resolved, so the resolve image does not hold it. When the
+projection returns to Flat before the next frame arrives (paused, or an XR frame between two film frames),
+`renderLayersBefore` resolves the held frame once into the resolve image first, as `releaseVideoFrame` does for a
+seek (full size with the flat mip chain, `importW/H` set for a later re-conversion, `frameSerial_` bumped so the
+screen's layer copies it). Without that the flat screen would bind the slot's NV12 descriptor set, which the
+hardware path never wrote — a validation error, and a crash on some drivers. Every reader also refuses that bind on
+its own: a hardware frame with nothing resolved draws no picture rather than the never-written set (screen copy,
+in-scene screens and their glow, the glass backdrop, the live preview, the music screen). A film opened directly in
+180/360 has no resolve target yet; the switch creates it. After the switch the slot reads as a held hardware
+picture again (`directActive` off), so a setting change re-resolves it in the call (section 6), and a return to
+180/360 before the next frame draws the resolved copy on the sphere.
+
 ## 5. Software path
 
 It serves VP9 10-bit, stepping in software, a busy or refused hardware decoder, and frame-sequential 3D.
@@ -287,7 +299,9 @@ One function fills it, and `hdrMatrixColorspace` picks the matrix, used by `proc
   A **held hardware picture** (a paused film, its decoder image still imported) is re-resolved **in the setting call
   itself** — App::run calls it on the frame thread, the same thread that presents and renders, so the change shows at
   once, which is the natural way to compare brightness steps. A **direct screen** (`directMode`) has nothing to
-  resolve: the call updates `hdrConvert` and the curves, and it picks the change up on its next draw. A held
+  resolve: the call updates `hdrConvert` and the curves, and it picks the change up on its next draw. Once switched
+  back to flat it is resolved at the switch (section 4) and counts as a held hardware picture again, so the call
+  re-resolves it. A held
   **software** picture, or one released for a seek, keeps its old conversion until its next frame (its decoder image
   is not kept around to re-resolve from). Off = today's pipelines from then on. The 2D-to-3D input and the hover
   preview read both settings the next time they are asked for, so they follow at once.
@@ -348,7 +362,10 @@ them.
   off); the hardware path through the P010 hook below (PQ grey, colour bars, the three brightness steps, the setting
   off, a tag-less P010 frame bit for bit identical, hardware -> software -> hardware on one screen with the curve
   objects checked to survive the detour); a paused frame re-resolved at full size when the screen grows (HDR and SDR);
-  the direct 360 sphere (PQ grey, HLG grey, PQ red through the BT.2020 matrix, the setting off). Lavapipe has no DRM
+  the direct 360 sphere (PQ grey, HLG grey, PQ red through the BT.2020 matrix, the setting off); a held hardware
+  frame, flat and direct, follows brightness and on/off rendered with no new frame; flat -> 360 -> flat with no new
+  frame shows the held frame resolved on the flat screen (also over a mid-stream format change that dropped the
+  resolve target) and follows the setting from there. Lavapipe has no DRM
   modifiers, so `updateVideoDmabuf` is split into "import" and `presentVideoImage`, and the test hands in an uploaded
   P010 image through `updateVideoP010Test` (`PIXELVR_P010_TEST=1` enables the YCbCr conversion without the dma-buf
   extensions) — lavapipe samples it fine. `PIXELVR_TEST_VALIDATION=1` adds the Khronos validation layer when it is
@@ -356,7 +373,8 @@ them.
   sampler conversion sits about 2 codes below the ideal decode, so the hardware-path tolerances allow that (a missing
   conversion is ~80 codes off).
 - Switch off / on / brightness: verified on the next presented frame and, for a held hardware picture, in the setting
-  call itself (section 6); a held software picture keeps its old conversion until its next frame.
+  call itself (section 6) — the render test renders those cases with no new frame; a held software picture keeps its
+  old conversion until its next frame.
 - **SDR unchanged:** existing `.spv` files byte-identical (checked after every step); an SDR frame reads back the same
   with the switch on and off, on both paths; an SDR thumbnail is byte-identical (`picture_test`). All `music_shimmer_test`
   modes pass in the full suite (they render SDR pictures; there is no HDR-specific golden mode).
