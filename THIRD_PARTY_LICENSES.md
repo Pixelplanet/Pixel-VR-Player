@@ -212,3 +212,15 @@ Permission is hereby granted, free of charge, to any person obtaining a copy of 
 The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
 
 THE SOFTWARE IS PROVIDED “AS IS”, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+---
+
+## 13. Mbed TLS (plugin "Watch Together")
+- **Copyright:** The Mbed TLS Contributors
+- **License:** Apache License, Version 2.0
+- **Version:** 3.6.x (Debian `libmbedtls-dev`)
+- **Website:** https://github.com/Mbed-TLS/mbedtls
+
+Statically linked into `plugins/watch-together` for the TLS connection to a Syncplay server. Upstream offers
+Mbed TLS under Apache-2.0 or GPL-2.0+; this project uses it under **Apache-2.0**. The full license text is in
+`third_party/licenses/mbedtls-LICENSE.txt`.
