@@ -2223,7 +2223,10 @@ VkPipeline VulkanRenderer::eyePipeline(VkPipeline p) const {
 // --- Sphere video path --------------------------------------------------------
 
 bool VulkanRenderer::videoResolved(const VideoSlot& v) {
-    return v.usingDmabuf && v.resolveImage != VK_NULL_HANDLE && v.ycbcrQuadPipeline != VK_NULL_HANDLE &&
+    // The resolve image holds the current picture: a hardware frame converted into it, or a
+    // software HDR frame resolved there (docs/HDR_TO_SDR.md section 5). Readers then bind the
+    // resolve set; an SDR software frame clears resolveHolds and reads its NV12 textures.
+    return v.resolveHolds && v.resolveImage != VK_NULL_HANDLE && v.ycbcrQuadPipeline != VK_NULL_HANDLE &&
            v.ycbcrSpherePipeline != VK_NULL_HANDLE;
 }
 
@@ -6881,7 +6884,7 @@ void VulkanRenderer::renderLayersAfter(XrContext& xr, const XrView* views, uint3
         // slide's map was dropped with the slide (clearVideoDepth), so no stale depth shows.
         const bool depth3d = picture3d || (!web && depth3dSideBySide(slot));
         const VideoSlot& v = videoSlots_[slot];
-        const bool ycbcr = !web && v.usingDmabuf && v.resolveImage != VK_NULL_HANDLE;
+        const bool ycbcr = !web && videoResolved(v);
         // Source frame size (the whole frame: both views of 3D content).
         int srcW = web ? webTex_[slot].width : (ycbcr ? v.resolveW : v.videoWidth);
         int srcH = web ? webTex_[slot].height : (ycbcr ? v.resolveH : v.videoHeight);
@@ -7801,8 +7804,7 @@ void VulkanRenderer::recordScreenCopy(int slot, const ScreenLayer& L, uint32_t i
         vkCmdDraw(commandBuffer_, 6, 1, 0, 0);
     } else {
         const VideoSlot& v = videoSlots_[slot];
-        const bool ycbcr = v.usingDmabuf && v.resolveImage != VK_NULL_HANDLE &&
-                           v.ycbcrQuadPipelineLayer != VK_NULL_HANDLE;
+        const bool ycbcr = videoResolved(v) && v.ycbcrQuadPipelineLayer != VK_NULL_HANDLE;
         const VkPipeline pipe = ycbcr ? v.ycbcrQuadPipelineLayer : pipelineLayer_;
         const VkPipelineLayout layout = ycbcr ? v.ycbcrQuadLayout : pipelineLayout_;
         const VkDescriptorSet set = ycbcr ? v.resolveSet : v.descriptorSet;
@@ -9082,8 +9084,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                     glassPipelineWebLayer_ = VK_NULL_HANDLE;
                 }
             }
-            const bool ycbcr = !web && v.usingDmabuf && v.resolveImage != VK_NULL_HANDLE &&
-                               v.glassPipelineLayer != VK_NULL_HANDLE;
+            const bool ycbcr = !web && videoResolved(v) && v.glassPipelineLayer != VK_NULL_HANDLE;
             const VkPipeline pipe = web ? glassPipelineWebLayer_ : (ycbcr ? v.glassPipelineLayer : glassPipelineLayer_);
             const VkPipelineLayout pl = web ? glassWebLayout_ : (ycbcr ? v.glassLayout : glassPipelineLayout_);
             const VkDescriptorSet set = web ? webTex_[slot].set : (ycbcr ? v.resolveSet : v.descriptorSet);
@@ -15994,8 +15995,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                 return;
             }
             VideoSlot& v = videoSlots_[slot];
-            const bool ycbcr = v.usingDmabuf && v.resolveImage != VK_NULL_HANDLE &&
-                               v.ycbcrQuadPipeline != VK_NULL_HANDLE;
+            const bool ycbcr = videoResolved(v);
             VkPipeline pipe = ycbcr ? v.ycbcrQuadPipeline : pipeline_;
             VkPipelineLayout layout = ycbcr ? v.ycbcrQuadLayout : pipelineLayout_;
             VkDescriptorSet set = ycbcr ? v.resolveSet : v.descriptorSet;
@@ -19077,8 +19077,132 @@ bool VulkanRenderer::ensureHdrPipelines(VideoSlot& v) {
     return true;
 }
 
+// Everything the software HDR resolve needs (docs/HDR_TO_SDR.md section 5): the readers of
+// the resolved picture, the curves, the NV12 resolve pipeline (the slot's own luma / chroma
+// set + the curves) and the resolve target at the frame's full size.
+bool VulkanRenderer::ensureSwHdrResolve(VideoSlot& v, int width, int height, bool wantMips) {
+    if (!ensureResolveReaders(v) || !ensureHdrCurves(v)) return false;
+    if (v.resolveHdrNv12Pipeline == VK_NULL_HANDLE) {
+        if (descriptorSetLayout_ == VK_NULL_HANDLE || v.hdrCurveSetLayout == VK_NULL_HANDLE) return false;
+        VkDescriptorSetLayout sets[2] = {descriptorSetLayout_, v.hdrCurveSetLayout};
+        VkPushConstantRange push{};
+        push.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+        push.size = 48;  // the flags, the YCbCr coefficients, the luma offset / scale
+        VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        pl.setLayoutCount = 2;
+        pl.pSetLayouts = sets;
+        pl.pushConstantRangeCount = 1;
+        pl.pPushConstantRanges = &push;
+        if (vkCreatePipelineLayout(device_, &pl, nullptr, &v.resolveHdrNv12Layout) != VK_SUCCESS) {
+            return false;
+        }
+        if (!buildPipeline("resolve.vert.spv", "resolve_hdr_nv12.frag.spv", v.resolveHdrNv12Layout,
+                           v.resolveHdrNv12Pipeline, false, v.resolvePass, VK_SAMPLE_COUNT_1_BIT)) {
+            return false;
+        }
+    }
+    if (v.resolveImage == VK_NULL_HANDLE || v.resolveW != width || v.resolveH != height ||
+        (v.resolveMips > 1) != wantMips) {
+        // Rare (new video, projection change): frames in flight may still sample the old target.
+        if (v.resolveImage != VK_NULL_HANDLE) vkDeviceWaitIdle(device_);
+        if (!createResolveTarget(v, width, height, wantMips)) return false;
+    }
+    return true;
+}
+
+// Records the software HDR resolve into `cmd` (the upload command buffer, after the plane
+// uploads): the fresh NV12 textures -> mip 0 of the resolve image, converted to SDR through
+// the curves, then the mip chain; all mips are left shader-readable. resolveFrame is written
+// for an imported image, so this is its own small recording.
+void VulkanRenderer::recordSwHdrResolve(VkCommandBuffer cmd, VideoSlot& v) {
+    // Earlier frames may still be sampling the resolve image: wait for their fragment
+    // shaders before writing it again.
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                         VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                         0, nullptr, 0, nullptr, 0, nullptr);
+    VkRenderPassBeginInfo rp{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+    rp.renderPass = v.resolvePass;
+    rp.framebuffer = v.resolveFbo;
+    rp.renderArea.extent = {static_cast<uint32_t>(v.resolveW), static_cast<uint32_t>(v.resolveH)};
+    vkCmdBeginRenderPass(cmd, &rp, VK_SUBPASS_CONTENTS_INLINE);
+    VkViewport vp{0.0f, 0.0f, static_cast<float>(v.resolveW), static_cast<float>(v.resolveH), 0.0f, 1.0f};
+    vkCmdSetViewport(cmd, 0, 1, &vp);
+    VkRect2D scissor{{0, 0}, {static_cast<uint32_t>(v.resolveW), static_cast<uint32_t>(v.resolveH)}};
+    vkCmdSetScissor(cmd, 0, 1, &scissor);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v.resolveHdrNv12Pipeline);
+    VkDescriptorSet sets[2] = {v.descriptorSet, v.hdrCurveSet};
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v.resolveHdrNv12Layout, 0, 2, sets, 0,
+                            nullptr);
+    const float push[12] = {v.hdr.transfer == HdrInfo::Transfer::Hlg ? 1.0f : 0.0f,
+                            v.hdr.bt2020 ? 1.0f : 0.0f, 0.0f, 0.0f,
+                            v.conversion[0], v.conversion[1], v.conversion[2], v.conversion[3],
+                            v.range[0], v.range[1], 0.0f, 0.0f};
+    vkCmdPushConstants(cmd, v.resolveHdrNv12Layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(push), push);
+    vkCmdDraw(cmd, 3, 1, 0, 0);
+    vkCmdEndRenderPass(cmd);  // mip 0 now in TRANSFER_SRC_OPTIMAL
+
+    // The mip chain, blitted from SDR pixels as in resolveFrame.
+    int32_t mw = v.resolveW, mh = v.resolveH;
+    for (uint32_t level = 1; level < v.resolveMips; ++level) {
+        VkImageMemoryBarrier td{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+        td.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        td.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        td.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        td.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        td.image = v.resolveImage;
+        td.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, level, 1, 0, 1};
+        td.srcAccessMask = 0;
+        td.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0,
+                             nullptr, 0, nullptr, 1, &td);
+        const int32_t nw = mw > 1 ? mw / 2 : 1;
+        const int32_t nh = mh > 1 ? mh / 2 : 1;
+        VkImageBlit blit{};
+        blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level - 1, 0, 1};
+        blit.srcOffsets[1] = {mw, mh, 1};
+        blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, 0, 1};
+        blit.dstOffsets[1] = {nw, nh, 1};
+        vkCmdBlitImage(cmd, v.resolveImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, v.resolveImage,
+                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
+        VkImageMemoryBarrier ts{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+        ts.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        ts.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        ts.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        ts.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        ts.image = v.resolveImage;
+        ts.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, level, 1, 0, 1};
+        ts.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        ts.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0,
+                             nullptr, 0, nullptr, 1, &ts);
+        mw = nw;
+        mh = nh;
+    }
+    // All mips (currently TRANSFER_SRC) -> shader read for the video pass.
+    VkImageMemoryBarrier sr{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    sr.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    sr.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    sr.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    sr.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    sr.image = v.resolveImage;
+    sr.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, v.resolveMips, 0, 1};
+    sr.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    sr.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0,
+                         nullptr, 0, nullptr, 1, &sr);
+}
+
 void VulkanRenderer::destroyHdrCurves(VideoSlot& v) {
     if (device_ == VK_NULL_HANDLE) return;
+    // The NV12 resolve pipeline binds the curve set layout: it goes with the curves.
+    if (v.resolveHdrNv12Pipeline != VK_NULL_HANDLE) {
+        vkDestroyPipeline(device_, v.resolveHdrNv12Pipeline, nullptr);
+        v.resolveHdrNv12Pipeline = VK_NULL_HANDLE;
+    }
+    if (v.resolveHdrNv12Layout != VK_NULL_HANDLE) {
+        vkDestroyPipelineLayout(device_, v.resolveHdrNv12Layout, nullptr);
+        v.resolveHdrNv12Layout = VK_NULL_HANDLE;
+    }
     if (v.hdrCurvePool != VK_NULL_HANDLE) {  // the sets first: they hold the immutable sampler
         vkDestroyDescriptorPool(device_, v.hdrCurvePool, nullptr);
         v.hdrCurvePool = VK_NULL_HANDLE;
@@ -19106,6 +19230,155 @@ void VulkanRenderer::destroyHdrCurves(VideoSlot& v) {
     }
     v.hdrCurvesKey = HdrInfo{};
     v.hdrCurvesGain = -1.0f;
+}
+
+// The readers of the resolved RGBA picture: the minification sampler, the resolve set (with
+// its depth bindings), the resolve render pass, and the quad / sphere / glow / glass pipelines
+// that sample the resolve set. Created without a dma-buf too: a software HDR frame is resolved
+// into the same target and read by the same pipelines (docs/HDR_TO_SDR.md section 5). Every
+// object is guarded, so calling this again is cheap; destroyYcbcr frees them all.
+bool VulkanRenderer::ensureResolveReaders(VideoSlot& v) {
+    // A plain (non-ycbcr) sampler with a full mip chain. The video pipelines sample the
+    // resolved RGBA frame through it with trilinear filtering so 4K content minified onto a
+    // small screen does not shimmer.
+    if (v.resolveSampler == VK_NULL_HANDLE) {
+        VkSamplerCreateInfo rs{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+        rs.magFilter = VK_FILTER_LINEAR;
+        rs.minFilter = VK_FILTER_LINEAR;
+        rs.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+        rs.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        rs.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        rs.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        rs.maxLod = 16.0f;
+        rs.borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK;
+        VkPhysicalDeviceFeatures df{};
+        vkGetPhysicalDeviceFeatures(physicalDevice_, &df);
+        if (df.samplerAnisotropy) {
+            VkPhysicalDeviceProperties dp{};
+            vkGetPhysicalDeviceProperties(physicalDevice_, &dp);
+            rs.anisotropyEnable = VK_TRUE;
+            rs.maxAnisotropy = std::min(8.0f, dp.limits.maxSamplerAnisotropy);
+        }
+        PIXELVR_VK_CHECK(vkCreateSampler(device_, &rs, nullptr, &v.resolveSampler));
+    }
+    if (v.resolveSet == VK_NULL_HANDLE) {
+        // Binding 0: resolved RGBA video; bindings 1..2: ping-pong 2D-to-3D depth maps.
+        VkDescriptorSetLayoutBinding b[3]{};
+        for (uint32_t i = 0; i < 3; ++i) {
+            b[i].binding = i;
+            b[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            b[i].descriptorCount = 1;
+            b[i].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+        }
+        VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+        li.bindingCount = 3;
+        li.pBindings = b;
+        PIXELVR_VK_CHECK(
+            vkCreateDescriptorSetLayout(device_, &li, nullptr, &v.resolveSetLayout));
+        VkDescriptorPoolSize ps{};
+        ps.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        ps.descriptorCount = 3;
+        VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+        pi.maxSets = 1;
+        pi.poolSizeCount = 1;
+        pi.pPoolSizes = &ps;
+        PIXELVR_VK_CHECK(vkCreateDescriptorPool(device_, &pi, nullptr, &v.resolvePool));
+        VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        ai.descriptorPool = v.resolvePool;
+        ai.descriptorSetCount = 1;
+        ai.pSetLayouts = &v.resolveSetLayout;
+        PIXELVR_VK_CHECK(vkAllocateDescriptorSets(device_, &ai, &v.resolveSet));
+        writeDepthDescriptors(v);
+    }
+    if (v.resolvePass == VK_NULL_HANDLE) {
+        VkAttachmentDescription at{};
+        at.format = VK_FORMAT_R8G8B8A8_UNORM;
+        at.samples = VK_SAMPLE_COUNT_1_BIT;
+        at.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        at.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        at.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        at.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        at.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        at.finalLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        VkAttachmentReference ref{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+        VkSubpassDescription sp{};
+        sp.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+        sp.colorAttachmentCount = 1;
+        sp.pColorAttachments = &ref;
+        VkRenderPassCreateInfo rp{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
+        rp.attachmentCount = 1;
+        rp.pAttachments = &at;
+        rp.subpassCount = 1;
+        rp.pSubpasses = &sp;
+        PIXELVR_VK_CHECK(vkCreateRenderPass(device_, &rp, nullptr, &v.resolvePass));
+    }
+    // The video pipelines sample the resolved RGBA (mipmapped) image, not the ycbcr image
+    // directly, so they bind the plain resolve descriptor set layout.
+    if (v.ycbcrQuadLayout == VK_NULL_HANDLE) {
+        VkPushConstantRange quadPush{};
+        quadPush.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+        quadPush.size = sizeof(PushConstants);
+        VkPipelineLayoutCreateInfo ql{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        ql.setLayoutCount = 1;
+        ql.pSetLayouts = &v.resolveSetLayout;
+        ql.pushConstantRangeCount = 1;
+        ql.pPushConstantRanges = &quadPush;
+        PIXELVR_VK_CHECK(vkCreatePipelineLayout(device_, &ql, nullptr, &v.ycbcrQuadLayout));
+    }
+    if (v.ycbcrSphereLayout == VK_NULL_HANDLE) {
+        VkPushConstantRange spherePush{};
+        spherePush.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+        spherePush.size = sizeof(SpherePush);
+        VkPipelineLayoutCreateInfo sl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        sl.setLayoutCount = 1;
+        sl.pSetLayouts = &v.resolveSetLayout;
+        sl.pushConstantRangeCount = 1;
+        sl.pPushConstantRanges = &spherePush;
+        PIXELVR_VK_CHECK(vkCreatePipelineLayout(device_, &sl, nullptr, &v.ycbcrSphereLayout));
+    }
+    // Eye-pass video pipelines test the visibility mask (kMaskTest).
+    const VkSampleCountFlagBits dflt = VK_SAMPLE_COUNT_FLAG_BITS_MAX_ENUM;
+    if (v.ycbcrQuadPipeline == VK_NULL_HANDLE &&
+        !buildPipeline("quad.vert.spv", "video_quad.frag.spv", v.ycbcrQuadLayout,
+                       v.ycbcrQuadPipeline, false, VK_NULL_HANDLE, dflt, nullptr, kWriteRgba, false,
+                       kMaskTest)) {
+        return false;
+    }
+    if (v.ycbcrAmbilightPipeline == VK_NULL_HANDLE &&
+        !buildPipeline("quad.vert.spv", "ambilight.frag.spv", v.ycbcrQuadLayout,
+                       v.ycbcrAmbilightPipeline, true, VK_NULL_HANDLE, dflt, nullptr, kWriteRgba, false,
+                       kMaskTest)) {
+        return false;
+    }
+    if (v.ycbcrSpherePipeline == VK_NULL_HANDLE &&
+        !buildPipeline("sphere.vert.spv", "video_sphere.frag.spv", v.ycbcrSphereLayout,
+                       v.ycbcrSpherePipeline, false, VK_NULL_HANDLE, dflt, nullptr, kWriteRgba, false,
+                       kMaskTest)) {
+        return false;
+    }
+    // The screen picker previews live video on the panel: needs a variant for the UI layer's
+    // render pass.
+    if (uiLayerPass_ != VK_NULL_HANDLE && v.ycbcrQuadPipelineLayer == VK_NULL_HANDLE) {
+        if (!buildPipeline("quad.vert.spv", "video_quad.frag.spv", v.ycbcrQuadLayout,
+                           v.ycbcrQuadPipelineLayer, false, uiLayerPass_, VK_SAMPLE_COUNT_1_BIT)) {
+            return false;
+        }
+        // Frosted-glass backdrop over the resolved RGBA video (best effort).
+        VkPushConstantRange glassPush{};
+        glassPush.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+        glassPush.size = sizeof(GlassPush);
+        VkPipelineLayoutCreateInfo gl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        gl.setLayoutCount = 1;
+        gl.pSetLayouts = &v.resolveSetLayout;
+        gl.pushConstantRangeCount = 1;
+        gl.pPushConstantRanges = &glassPush;
+        if (!glassPushOk_ || vkCreatePipelineLayout(device_, &gl, nullptr, &v.glassLayout) != VK_SUCCESS ||
+            !buildPipeline("glass.vert.spv", "glass_rgba.frag.spv", v.glassLayout,
+                           v.glassPipelineLayer, true, uiLayerPass_, VK_SAMPLE_COUNT_1_BIT)) {
+            v.glassPipelineLayer = VK_NULL_HANDLE;
+        }
+    }
+    return true;
 }
 
 bool VulkanRenderer::createYcbcrPipeline(VideoSlot& v, uint32_t fourcc, int colorspace,
@@ -19198,82 +19471,13 @@ bool VulkanRenderer::createYcbcrPipeline(VideoSlot& v, uint32_t fourcc, int colo
         PIXELVR_VK_CHECK(vkAllocateDescriptorSets(device_, &ai, &set));
     }
 
-    // --- Minification resolve target --------------------------------------
-    // A plain (non-ycbcr) sampler with a full mip chain. The video pipelines
-    // sample the resolved RGBA frame through it with trilinear filtering so 4K
-    // content minified onto a small screen does not shimmer.
-    {
-        VkSamplerCreateInfo rs{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
-        rs.magFilter = VK_FILTER_LINEAR;
-        rs.minFilter = VK_FILTER_LINEAR;
-        rs.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
-        rs.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-        rs.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-        rs.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-        rs.maxLod = 16.0f;
-        rs.borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK;
-        VkPhysicalDeviceFeatures df{};
-        vkGetPhysicalDeviceFeatures(physicalDevice_, &df);
-        if (df.samplerAnisotropy) {
-            VkPhysicalDeviceProperties dp{};
-            vkGetPhysicalDeviceProperties(physicalDevice_, &dp);
-            rs.anisotropyEnable = VK_TRUE;
-            rs.maxAnisotropy = std::min(8.0f, dp.limits.maxSamplerAnisotropy);
-        }
-        PIXELVR_VK_CHECK(vkCreateSampler(device_, &rs, nullptr, &v.resolveSampler));
-    }
-    {
-        // Binding 0: resolved RGBA video; bindings 1..2: ping-pong 2D-to-3D depth maps.
-        VkDescriptorSetLayoutBinding b[3]{};
-        for (uint32_t i = 0; i < 3; ++i) {
-            b[i].binding = i;
-            b[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-            b[i].descriptorCount = 1;
-            b[i].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
-        }
-        VkDescriptorSetLayoutCreateInfo li{
-            VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-        li.bindingCount = 3;
-        li.pBindings = b;
-        PIXELVR_VK_CHECK(vkCreateDescriptorSetLayout(device_, &li, nullptr,
-                                                     &v.resolveSetLayout));
-        VkDescriptorPoolSize ps{};
-        ps.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-        ps.descriptorCount = 3;
-        VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-        pi.maxSets = 1;
-        pi.poolSizeCount = 1;
-        pi.pPoolSizes = &ps;
-        PIXELVR_VK_CHECK(vkCreateDescriptorPool(device_, &pi, nullptr, &v.resolvePool));
-        VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-        ai.descriptorPool = v.resolvePool;
-        ai.descriptorSetCount = 1;
-        ai.pSetLayouts = &v.resolveSetLayout;
-        PIXELVR_VK_CHECK(vkAllocateDescriptorSets(device_, &ai, &v.resolveSet));
-        writeDepthDescriptors(v);
-    }
-    {
-        VkAttachmentDescription at{};
-        at.format = VK_FORMAT_R8G8B8A8_UNORM;
-        at.samples = VK_SAMPLE_COUNT_1_BIT;
-        at.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-        at.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-        at.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-        at.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-        at.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-        at.finalLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-        VkAttachmentReference ref{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
-        VkSubpassDescription sp{};
-        sp.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
-        sp.colorAttachmentCount = 1;
-        sp.pColorAttachments = &ref;
-        VkRenderPassCreateInfo rp{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
-        rp.attachmentCount = 1;
-        rp.pAttachments = &at;
-        rp.subpassCount = 1;
-        rp.pSubpasses = &sp;
-        PIXELVR_VK_CHECK(vkCreateRenderPass(device_, &rp, nullptr, &v.resolvePass));
+    // The readers of the resolved picture, the resolve set / sampler and the resolve render
+    // pass (also created without a dma-buf: the software HDR path resolves into the same
+    // target, docs/HDR_TO_SDR.md section 5).
+    if (!ensureResolveReaders(v)) return false;
 
+    // The SDR resolve: samples the imported frame through the ycbcr set.
+    {
         VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
         pl.setLayoutCount = 1;
         pl.pSetLayouts = &v.ycbcrSetLayout;  // resolve samples the imported frame
@@ -19286,30 +19490,10 @@ bool VulkanRenderer::createYcbcrPipeline(VideoSlot& v, uint32_t fourcc, int colo
         }
     }
 
-    // Video pipelines sample the resolved RGBA (mipmapped) image, not the ycbcr
-    // image directly, so they bind the plain resolve descriptor set layout.
-    VkPushConstantRange quadPush{};
-    quadPush.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
-    quadPush.size = sizeof(PushConstants);
-    VkPipelineLayoutCreateInfo ql{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-    ql.setLayoutCount = 1;
-    ql.pSetLayouts = &v.resolveSetLayout;
-    ql.pushConstantRangeCount = 1;
-    ql.pPushConstantRanges = &quadPush;
-    PIXELVR_VK_CHECK(
-        vkCreatePipelineLayout(device_, &ql, nullptr, &v.ycbcrQuadLayout));
-
     VkPushConstantRange spherePush{};
     spherePush.stageFlags =
         VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
     spherePush.size = sizeof(SpherePush);
-    VkPipelineLayoutCreateInfo sl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-    sl.setLayoutCount = 1;
-    sl.pSetLayouts = &v.resolveSetLayout;
-    sl.pushConstantRangeCount = 1;
-    sl.pPushConstantRanges = &spherePush;
-    PIXELVR_VK_CHECK(
-        vkCreatePipelineLayout(device_, &sl, nullptr, &v.ycbcrSphereLayout));
 
     // 180/360 straight from the decoder's frame: the ycbcr set layout (its
     // immutable sampler converts to R'G'B' on fetch), the same sphere shader.
@@ -19327,44 +19511,12 @@ bool VulkanRenderer::createYcbcrPipeline(VideoSlot& v, uint32_t fourcc, int colo
         return false;
     }
 
-    if (!buildPipeline("quad.vert.spv", "video_quad.frag.spv", v.ycbcrQuadLayout,
-                       v.ycbcrQuadPipeline, false, VK_NULL_HANDLE, dflt, nullptr, kWriteRgba, false, kMaskTest) ||
-        !buildPipeline("quad.vert.spv", "ambilight.frag.spv", v.ycbcrQuadLayout,
-                       v.ycbcrAmbilightPipeline, true, VK_NULL_HANDLE, dflt, nullptr, kWriteRgba, false,
-                       kMaskTest) ||
-        !buildPipeline("sphere.vert.spv", "video_sphere.frag.spv",
-                       v.ycbcrSphereLayout, v.ycbcrSpherePipeline, false, VK_NULL_HANDLE, dflt, nullptr,
-                       kWriteRgba, false, kMaskTest)) {
-        return false;
-    }
     // Its single-sampled eye-pass variants now, while the clip opens (else in the middle of its
     // first frame, wantSingleSampleEye): 360/180, and flat too since that is single-sampled by default.
     v.ycbcr1xTried = false;
     if (renderPass1x_ != VK_NULL_HANDLE &&
         (projectionMode_ != ProjectionMode::Flat ? !singleSampleEyeOff_ : flatSingleSample_)) {
         createYcbcrSingleSample(v);
-    }
-    // The screen picker previews live video on the panel: needs a variant for
-    // the UI layer's render pass.
-    if (uiLayerPass_ != VK_NULL_HANDLE) {
-        if (!buildPipeline("quad.vert.spv", "video_quad.frag.spv", v.ycbcrQuadLayout,
-                           v.ycbcrQuadPipelineLayer, false, uiLayerPass_, VK_SAMPLE_COUNT_1_BIT)) {
-            return false;
-        }
-        // Frosted-glass backdrop over the resolved RGBA video (best effort).
-        VkPushConstantRange glassPush{};
-        glassPush.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
-        glassPush.size = sizeof(GlassPush);
-        VkPipelineLayoutCreateInfo gl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-        gl.setLayoutCount = 1;
-        gl.pSetLayouts = &v.resolveSetLayout;
-        gl.pushConstantRangeCount = 1;
-        gl.pPushConstantRanges = &glassPush;
-        if (!glassPushOk_ || vkCreatePipelineLayout(device_, &gl, nullptr, &v.glassLayout) != VK_SUCCESS ||
-            !buildPipeline("glass.vert.spv", "glass_rgba.frag.spv", v.glassLayout,
-                           v.glassPipelineLayer, true, uiLayerPass_, VK_SAMPLE_COUNT_1_BIT)) {
-            v.glassPipelineLayer = VK_NULL_HANDLE;
-        }
     }
 
     v.ycbcrKeyFourcc = fourcc;
@@ -19519,6 +19671,7 @@ void VulkanRenderer::destroyYcbcr(VideoSlot& v) {
     v.ycbcrKeyColorspace = -1;
     v.drmKeepAlive.reset();  // release the decoder frame the image was holding
     v.usingDmabuf = false;
+    v.resolveHolds = false;
 }
 
 bool VulkanRenderer::createResolveTarget(VideoSlot& v, int width, int height, bool withMips) {
@@ -19622,6 +19775,7 @@ void VulkanRenderer::destroyResolveTarget(VideoSlot& v) {
     v.resolveW = 0;
     v.resolveH = 0;
     v.resolveMips = 1;
+    v.resolveHolds = false;
 }
 
 void VulkanRenderer::downloadsButtonLayout(std::vector<float>& cx,
@@ -21037,6 +21191,7 @@ void VulkanRenderer::updateVideoDmabuf(DrmVideoFrame& frame, int slot) {
                         directPipe != VK_NULL_HANDLE;
     if (direct) {
         resolveFrame(v, image, true);  // hand it from the decoder to the GPU
+        v.resolveHolds = false;        // the resolve image does not hold this frame
         v.directIdx = (v.directIdx + 1) % VideoSlot::kDirectRing;
         VkDescriptorImageInfo di{};
         di.imageView = view;
@@ -21122,6 +21277,7 @@ void VulkanRenderer::updateVideoDmabuf(DrmVideoFrame& frame, int slot) {
 
         // Acquire the imported frame, convert YCbCr -> RGBA, and build its mip chain.
         resolveFrame(v, image);
+        v.resolveHolds = true;  // the resolve image holds this frame
 
         // Retire the previous frame's imported image (its resolve has completed).
         if (v.drmImage != VK_NULL_HANDLE) {
@@ -21180,6 +21336,7 @@ void VulkanRenderer::releaseVideoFrame(int slot, bool keepPicture) {
                 v.resolvePending = false;
             }
             v.directMode = false;  // the resolve image holds the current picture
+            v.resolveHolds = true;
         }
     }
     destroyRetiredFrames(v, 0);
@@ -21198,7 +21355,7 @@ void VulkanRenderer::releaseVideoFrame(int slot, bool keepPicture) {
 
 void VulkanRenderer::updateVideoTexture(int width, int height, const uint8_t* y,
                                         const uint8_t* uv, int colorspace,
-                                        bool fullRange, int slot) {
+                                        bool fullRange, int slot, const HdrInfo& hdr) {
     if (slot < 0 || slot >= kMaxVideoSlots) slot = 0;
     VideoSlot& v = videoSlots_[slot];
     if (width <= 0 || height <= 0 || y == nullptr || uv == nullptr || device_ == VK_NULL_HANDLE) {
@@ -21215,6 +21372,56 @@ void VulkanRenderer::updateVideoTexture(int width, int height, const uint8_t* y,
     // same size as the last software one - a music card after a film - kept the film's shape, and the
     // screen overlapped its neighbours in an arrangement.)
     v.videoAspect = v.pixelAspect * static_cast<float>(width) / static_cast<float>(height);
+    // Readers of a resolved picture get the crop as 1: a software frame has no decoder padding.
+    v.drmUvScaleX = 1.0f;
+    v.drmUvScaleY = 1.0f;
+
+    // HDR to SDR (docs/HDR_TO_SDR.md section 5): an HDR software frame is resolved to SDR
+    // into the resolve image at the end of this upload, and its readers then sample that.
+    // SDR frames keep today's path and clear resolveHolds, so they read their NV12 textures
+    // again. The tags compare equal on every frame of a clip: no per-frame cost.
+    const bool wantHdr = hdr.active() && hdrEnabled_;
+    if (hdr != v.hdr || wantHdr != v.hdrConvert) {
+        v.hdr = hdr;
+        v.hdrConvert = wantHdr;
+        if (wantHdr && !ensureHdrCurves(v)) {
+            PIXELVR_LOG_WARN("HDR conversion unavailable; showing the frame as it is");
+            v.hdrConvert = false;
+        }
+    }
+    bool swResolve = false;
+    if (v.hdrConvert) {
+        const bool wantMips = !(slot == 0 && projectionMode_ != ProjectionMode::Flat);
+        swResolve = ensureSwHdrResolve(v, width, height, wantMips);
+        if (!swResolve) {
+            PIXELVR_LOG_WARN("HDR resolve unavailable; showing the frame as it is");
+            v.hdrConvert = false;
+        }
+    }
+    if (!v.hdrConvert) v.resolveHolds = false;
+
+    // Recompute YUV->RGB coefficients from the frame's colorspace and range
+    // (BT.601 / BT.709 / BT.2020, limited or full range). (Before the upload recording:
+    // the HDR resolve pass pushes them.)
+    float kr = 0.2126f;
+    float kb = 0.0722f;
+    if (colorspace == 5 || colorspace == 6) {
+        kr = 0.299f;
+        kb = 0.114f;
+    } else if (colorspace == 9) {
+        kr = 0.2627f;
+        kb = 0.0593f;
+    }
+    const float kg = 1.0f - kr - kb;
+    const float cscale = fullRange ? 1.0f : 255.0f / 224.0f;
+    v.conversion[0] = 2.0f * (1.0f - kr) * cscale;
+    v.conversion[1] = -2.0f * kb * (1.0f - kb) / kg * cscale;
+    v.conversion[2] = -2.0f * kr * (1.0f - kr) / kg * cscale;
+    v.conversion[3] = 2.0f * (1.0f - kb) * cscale;
+    v.range[0] = fullRange ? 0.0f : 16.0f / 255.0f;
+    v.range[1] = fullRange ? 1.0f : 255.0f / 219.0f;
+    v.range[2] = rangeFlag();  // sRGB swapchain: linearize in the shader
+    v.range[3] = 0.0f;
 
     const std::size_t lumaBytes = static_cast<std::size_t>(width) * height;
     const std::size_t chromaBytes = static_cast<std::size_t>(width) * (height / 2);
@@ -21353,6 +21560,11 @@ void VulkanRenderer::updateVideoTexture(int width, int height, const uint8_t* y,
                  static_cast<VkDeviceSize>(chromaOff));
     gpuTimerEnd(uploadCmd_, tsUpload);
 
+    if (swResolve) {  // HDR to SDR: the fresh NV12 textures -> the resolve image, converted
+        recordSwHdrResolve(uploadCmd_, v);
+        v.resolveHolds = true;
+    }
+
     vkEndCommandBuffer(uploadCmd_);
 
     VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
@@ -21361,28 +21573,6 @@ void VulkanRenderer::updateVideoTexture(int width, int height, const uint8_t* y,
     vkQueueSubmit(queue_, 1, &submit, uploadFence_);
     vkWaitForFences(device_, 1, &uploadFence_, VK_TRUE, UINT64_MAX);
     vkResetFences(device_, 1, &uploadFence_);
-
-    // Recompute YUV->RGB coefficients from the frame's colorspace and range
-    // (BT.601 / BT.709 / BT.2020, limited or full range).
-    float kr = 0.2126f;
-    float kb = 0.0722f;
-    if (colorspace == 5 || colorspace == 6) {
-        kr = 0.299f;
-        kb = 0.114f;
-    } else if (colorspace == 9) {
-        kr = 0.2627f;
-        kb = 0.0593f;
-    }
-    const float kg = 1.0f - kr - kb;
-    const float cscale = fullRange ? 1.0f : 255.0f / 224.0f;
-    v.conversion[0] = 2.0f * (1.0f - kr) * cscale;
-    v.conversion[1] = -2.0f * kb * (1.0f - kb) / kg * cscale;
-    v.conversion[2] = -2.0f * kr * (1.0f - kr) / kg * cscale;
-    v.conversion[3] = 2.0f * (1.0f - kb) * cscale;
-    v.range[0] = fullRange ? 0.0f : 16.0f / 255.0f;
-    v.range[1] = fullRange ? 1.0f : 255.0f / 219.0f;
-    v.range[2] = rangeFlag();  // sRGB swapchain: linearize in the shader
-    v.range[3] = 0.0f;
 
     v.videoLayoutInitialized = true;
     v.hasVideo = true;
@@ -21613,9 +21803,9 @@ bool VulkanRenderer::createDepthResources(VideoSlot& v, int width, int height) {
     v.depthH = height;
     v.depthState.clear();
     writeVideoTextureDescriptors(v);  // (the fresh set needs the luma / chroma bindings too)
-    // (Hardware decoded video has one set of its own for the converted frame, rewritten in place: not while a
-    // frame that uses it is still being drawn. Rare: a screen's first depth map.)
-    if (v.usingDmabuf && v.resolveSet != VK_NULL_HANDLE) vkDeviceWaitIdle(device_);
+    // (A resolved picture has one set of its own for the converted frame, rewritten in place:
+    // not while a frame that uses it is still being drawn. Rare: a screen's first depth map.)
+    if (v.resolveSet != VK_NULL_HANDLE) vkDeviceWaitIdle(device_);
     writeDepthDescriptors(v);
     PIXELVR_LOG_INFO("2D3D: GPU depth textures ready (%dx%d, %s)", width, height,
                      depthTexFormat_ == VK_FORMAT_R16_UNORM ? "R16" : "R8");

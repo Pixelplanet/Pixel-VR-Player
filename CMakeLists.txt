@@ -128,6 +128,7 @@ pixelvr_compile_shaders(pixelvr_shaders
     SOURCES ${PIXELVR_SHADERS}
     VARIANTS "shaders/video_quad.frag|picture_quad.frag|PICTURE"
              "shaders/resolve.frag|resolve_hdr.frag|HDR"
+             "shaders/resolve.frag|resolve_hdr_nv12.frag|HDR_NV12"
              "shaders/video_sphere.frag|video_sphere_hdr.frag|HDR")
 
 # ---------------------------------------------------------------------------

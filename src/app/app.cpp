@@ -10603,7 +10603,7 @@ int App::run() {
                 } else if (sc.engine.latestFrame(sc.frame)) {
                     renderer_.updateVideoTexture(sc.frame.width, sc.frame.height,
                                                  sc.frame.y.data(), sc.frame.uv.data(),
-                                                 sc.frame.colorspace, sc.frame.fullRange, slot);
+                                                 sc.frame.colorspace, sc.frame.fullRange, slot, sc.frame.hdr);
                     if (slot == selectedScreen_) ++perf5sPresented_;
 #ifdef PIXELVR_ENABLE_DEPTH3D
                     if (depth3dEligible) depth3dSubmitFrame(slot, now);

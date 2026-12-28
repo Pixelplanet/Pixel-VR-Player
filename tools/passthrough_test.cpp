@@ -711,7 +711,8 @@ void shaderChecks(const std::string& root) {
     const std::set<std::string> opaque = {"\"quad.frag.spv\"", "\"video_quad.frag.spv\"", "\"sphere.frag.spv\"",
                                           "\"video_sphere.frag.spv\"", "\"resolve.frag.spv\"",
                                           // The HDR to SDR twins (docs/HDR_TO_SDR.md): opaque like the above.
-                                          "\"resolve_hdr.frag.spv\"", "\"video_sphere_hdr.frag.spv\""};
+                                          "\"resolve_hdr.frag.spv\"", "\"resolve_hdr_nv12.frag.spv\"",
+                                          "\"video_sphere_hdr.frag.spv\""};
     int blended = 0, plain = 0;
     bool right = true;
     std::set<std::string> blendedShaders;

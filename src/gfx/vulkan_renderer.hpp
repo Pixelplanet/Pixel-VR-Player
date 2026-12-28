@@ -124,9 +124,12 @@ public:
 
     // Uploads a decoded NV12 frame (luma + interleaved chroma) into the video
     // textures, creating or resizing them as needed. Safe to call once per frame.
+    // `hdr`: the frame's HDR tags (docs/HDR_TO_SDR.md); an HDR frame is resolved to SDR
+    // into the resolve image at the end of the upload, and its readers then sample that.
+    // Default none: never converted (every SDR caller keeps today's path).
     void updateVideoTexture(int width, int height, const uint8_t* y,
                             const uint8_t* uv, int colorspace, bool fullRange,
-                            int slot = 0);
+                            int slot = 0, const HdrInfo& hdr = HdrInfo{});
 
     // Imports a decoded DMA-BUF frame (drm_prime) as a YCbCr image sampled
     // through a VkSamplerYcbcrConversion, replacing the CPU NV12 upload. Resolves
@@ -1725,6 +1728,16 @@ private:
     bool ensureHdrCurves(VideoSlot& v);
     bool ensureHdrPipelines(VideoSlot& v);
     void destroyHdrCurves(VideoSlot& v);
+    // The software HDR resolve (docs/HDR_TO_SDR.md section 5): everything the pass needs,
+    // and the recording of the pass itself (into the upload command buffer, after the
+    // plane uploads).
+    bool ensureSwHdrResolve(VideoSlot& v, int width, int height, bool wantMips);
+    void recordSwHdrResolve(VkCommandBuffer cmd, VideoSlot& v);
+    // The readers of the resolved RGBA picture (resolve set + sampler, the quad / sphere /
+    // glow / glass pipelines) and the resolve render pass, without a dma-buf: the software
+    // HDR path resolves into the same target (docs/HDR_TO_SDR.md section 5). Called by
+    // createYcbcrPipeline and by the software HDR resolve.
+    bool ensureResolveReaders(VideoSlot& v);
     // `mips`: a full mip chain (flat screens shown small); 180/360 needs none.
     bool createResolveTarget(VideoSlot& v, int width, int height, bool mips = true);
     void destroyRetiredFrames(VideoSlot& v, std::size_t keep);  // oldest first, down to `keep`
@@ -2795,6 +2808,10 @@ private:
         VkImageView resolveView = VK_NULL_HANDLE;        // all mips (sampled)
         VkImageView resolveTargetView = VK_NULL_HANDLE;  // mip 0 (render target)
         VkFramebuffer resolveFbo = VK_NULL_HANDLE;
+        // The resolve image holds the current picture (a hardware frame converted into it,
+        // or a software HDR frame resolved there): readers bind the resolve set. An SDR
+        // software frame clears it again (docs/HDR_TO_SDR.md section 5).
+        bool resolveHolds = false;
         int resolveW = 0;
         int resolveH = 0;
         uint32_t resolveMips = 1;
@@ -2833,6 +2850,10 @@ private:
         VkDescriptorSet hdrCurveSet = VK_NULL_HANDLE;
         VkPipelineLayout resolveHdrLayout = VK_NULL_HANDLE;
         VkPipeline resolveHdrPipeline = VK_NULL_HANDLE;
+        // The software path's HDR resolve: luma + chroma (the slot's own set) -> the resolve
+        // image, converted through the curves (docs/HDR_TO_SDR.md section 5).
+        VkPipelineLayout resolveHdrNv12Layout = VK_NULL_HANDLE;
+        VkPipeline resolveHdrNv12Pipeline = VK_NULL_HANDLE;
         VkPipelineLayout sphereDirectHdrLayout = VK_NULL_HANDLE;
         VkPipeline sphereDirectHdrPipeline = VK_NULL_HANDLE;
         VkPipeline sphereDirectHdrPipeline1x = VK_NULL_HANDLE;

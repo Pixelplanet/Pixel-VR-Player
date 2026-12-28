@@ -819,7 +819,7 @@ void App::updatePictures(float dt) {
                     }
                 } else if (eng->latestFrame(sc.frame)) {
                     renderer_.updateVideoTexture(sc.frame.width, sc.frame.height, sc.frame.y.data(), sc.frame.uv.data(),
-                                                 sc.frame.colorspace, sc.frame.fullRange, slot);
+                                                 sc.frame.colorspace, sc.frame.fullRange, slot, sc.frame.hdr);
                     // (For a report of a green corner: the decoder's, or something after it.)
                     const bool empty = nv12CornerEmpty(sc.frame);
                     if (!sc.picClipReady || (empty && sc.picClipEmptySerial != sc.picClipSerial)) {
