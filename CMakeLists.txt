@@ -245,6 +245,7 @@ if(PIXELVR_ENABLE_MEDIA)
         libavcodec libavformat libavutil libswscale libswresample)
     target_sources(pixelvr_core PRIVATE src/media/media_engine.cpp src/media/scrub_preview.cpp
                                         src/media/frame_step.cpp src/media/dmabuf_copy.cpp
+                                        src/media/hdr_tags.cpp
                                         src/media/cover_art.cpp src/media/stereo_detect.cpp src/media/letterbox.cpp
                                         src/media/subtitle_sources.cpp
                                         src/media/folder_scan.cpp src/media/folder_cover.cpp src/media/lyrics.cpp

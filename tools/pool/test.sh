@@ -84,7 +84,7 @@ index    | pool | 1 | 7   | 300  | 1 | 100 | 1 | 1 | $BIN/music_index_test {W}
 policy   | pool | 1 | 1   | 120  | 1 | 50 | 1 | 0 | $BIN/decoder_policy_test
 repeat   | pool | 1 | 1   | 120  | 1 | 50 | 1 | 0 | $BIN/frame_step_repeat_test
 color    | pool | 1 | 2   | 120  | 1 | 100 | 1 | 0 | $BIN/ui_color_test
-hdr      | pool | 1 | 2   | 120  | 1 | 50 | 1 | 0 | $BIN/hdr_test {W}
+hdr      | pool | 1 | 4   | 120  | 1 | 200 | 300 | 0 | $BIN/hdr_test {W}
 pass     | pool | 1 | 1   | 120  | 1 | 50 | 1 | 0 | $BIN/passthrough_test
 redact   | pool | 1 | 1   | 120  | 1 | 50 | 1 | 0 | $BIN/log_redact_test
 depth    | pool | 1 | 3   | 300  | 1 | 100 | 1 | 0 | $BIN/depth3d_test --self-test

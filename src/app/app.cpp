@@ -449,6 +449,7 @@ std::shared_ptr<const Nv12Frame> App::depth3dNextInput(int slot) {
         f.uv.clear();
         input->colorspace = f.colorspace;
         input->fullRange = f.fullRange;
+        input->hdr = f.hdr;
         input->pts = f.pts;
         input->serial = f.serial;
         sc.depth3dHeldFrame = std::move(input);

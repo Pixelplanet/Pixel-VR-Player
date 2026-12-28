@@ -1,20 +1,40 @@
 // Checks the HDR to SDR conversion (src/media/hdr_tone, docs/HDR_TO_SDR.md): the exact function
-// against the design's worked numbers, the GPU curves against it, monotonicity, the peak rules.
+// against the design's worked numbers, the GPU curves against it, monotonicity, the peak rules,
+// and the tags from generated clips (HDR10 / HLG in MKV / MP4, SEI 147, SDR controls).
 // Development tool, never released. Exit code 0 = all checks passed, 77 = a mode needs something
 // this sandbox does not have.
 //
-//   hdr_test             the value checks
+//   hdr_test [work dir]  the value checks; with a work dir, also the tag checks (needs ffmpeg)
 //   hdr_test --render    also render the conversion with software Vulkan (needs a Vulkan device)
 
 #include "media/hdr_tone.hpp"
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 #include <string>
+#include <thread>
+#include <utility>
 #include <vector>
+
+#ifdef PIXELVR_HAVE_MEDIA
+#include "media/hdr_tags.hpp"
+#include "media/media_engine.hpp"
+
+extern "C" {
+#include <libavcodec/avcodec.h>
+#include <libavformat/avformat.h>
+#include <libavutil/dovi_meta.h>
+#include <libavutil/frame.h>
+#include <libavutil/mastering_display_metadata.h>
+#include <libavutil/rational.h>
+}
+#endif
 
 using namespace pixelvr;
 
@@ -261,14 +281,325 @@ void valueTests() {
     }
 }
 
+#ifdef PIXELVR_HAVE_MEDIA
+// ---- The tags (docs/HDR_TO_SDR.md section 6) ------------------------------------------------
+
+void expectTransfer(const char* what, const HdrInfo& h, HdrInfo::Transfer want) {
+    ++checks;
+    if (h.transfer == want) return;
+    ++failures;
+    std::printf("FAIL %s: got transfer %d, want %d\n", what, static_cast<int>(h.transfer),
+                static_cast<int>(want));
+}
+
+// One HEVC Annex B packet with the given SEI payloads (type, bytes), for hdrScanPacket.
+std::vector<uint8_t> seiPacket(std::initializer_list<std::pair<int, std::vector<uint8_t>>> payloads) {
+    std::vector<uint8_t> p = {0, 0, 0, 1, 0x4E, 0x01};  // start code, prefix SEI NAL header
+    for (const auto& [type, bytes] : payloads) {
+        p.push_back(static_cast<uint8_t>(type));
+        p.push_back(static_cast<uint8_t>(bytes.size()));
+        p.insert(p.end(), bytes.begin(), bytes.end());
+    }
+    p.push_back(0x80);  // rbsp trailing bits
+    return p;
+}
+
+void scanUnitTests() {
+    // Payload 137: mastering display, max luminance u(32) at byte 16 in units of 0.0001 cd/m2.
+    std::vector<uint8_t> m137(24, 0);
+    const uint32_t maxLum = 10000000u;  // 1000 cd/m2
+    m137[16] = static_cast<uint8_t>(maxLum >> 24);
+    m137[17] = static_cast<uint8_t>(maxLum >> 16);
+    m137[18] = static_cast<uint8_t>(maxLum >> 8);
+    m137[19] = static_cast<uint8_t>(maxLum);
+    // Payload 144: MaxCLL u(16) in cd/m2.
+    std::vector<uint8_t> m144 = {0x05, 0xDC};  // 1500
+    HdrSeiScan s;
+    auto pkt = seiPacket({{137, m137}, {144, m144}});
+    hdrScanPacket(pkt.data(), pkt.size(), 0, s);
+    expectInt("SEI 137+144: mastering max", s.masteringMax, 1000);
+    expectInt("SEI 137+144: MaxCLL", s.maxCll, 1500);
+    expectInt("SEI 137+144: combined peak (the smaller)", s.peak(), 1000);
+    expectTrue("SEI 137+144: not HLG", !s.hlg);
+
+    // Payload 147: alternative transfer; 18 = HLG wins over the header, anything else does not.
+    HdrSeiScan h;
+    auto pktH = seiPacket({{147, {18}}});
+    hdrScanPacket(pktH.data(), pktH.size(), 0, h);
+    expectTrue("SEI 147 = 18: HLG", h.hlg);
+    HdrSeiScan n;
+    auto pktN = seiPacket({{147, {16}}});
+    hdrScanPacket(pktN.data(), pktN.size(), 0, n);
+    expectTrue("SEI 147 = 16: not HLG", !n.hlg);
+
+    // Length-prefixed NALs (hvcC).
+    std::vector<uint8_t> lp = {0, 0, 0, static_cast<uint8_t>(pktH.size() - 4)};
+    lp.insert(lp.end(), pktH.begin() + 4, pktH.end());
+    HdrSeiScan l;
+    hdrScanPacket(lp.data(), lp.size(), 4, l);
+    expectTrue("length-prefixed packet: HLG found", l.hlg);
+
+    // Emulation prevention: the payload holds 00 00 01, written as 00 00 03 01 in the NAL.
+    // The payload size counts the bytes after the 03 is removed (the RBSP), as in a real stream.
+    // Payload 137: the escaped bytes sit in the primaries (skipped); max luminance is at
+    // payload bytes 16..19, u(32) in units of 0.0001 cd/m2.
+    const uint8_t pktE[] = {0, 0, 0, 1, 0x4E, 0x01, 137, 24,
+                            0x00, 0x00, 0x03, 0x01,                    // -> 00 00 01
+                            0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11,  // payload bytes 3..15
+                            0x11, 0x11, 0x11, 0x11, 0x11, 0x11,
+                            0x00, 0x98, 0x96, 0x80,                    // 10,000,000 -> 1000 cd/m2
+                            0x01, 0x01, 0x01, 0x01, 0x80};             // min luminance, trailing bits
+    HdrSeiScan e;
+    hdrScanPacket(pktE, sizeof(pktE), 0, e);
+    expectInt("emulation prevention: payload read after rbsp", e.masteringMax, 1000);
+
+    // A packet without SEI changes nothing.
+    HdrSeiScan z;
+    const uint8_t slice[] = {0, 0, 0, 1, 0x26, 0x01, 0xAF};
+    hdrScanPacket(slice, sizeof(slice), 0, z);
+    expectTrue("no SEI: nothing found", !z.hlg && z.peak() == 0);
+}
+
+void frameTagUnitTests() {
+    AVCodecParameters* par = avcodec_parameters_alloc();
+    AVFrame* f = av_frame_alloc();
+    HdrInfo stream;
+    stream.transfer = HdrInfo::Transfer::Pq;
+    stream.bt2020 = true;
+    stream.peak = 1000;
+
+    // Software: the frame's own tag wins (the decoder applies SEI 147).
+    par->color_trc = AVCOL_TRC_BT2020_10;
+    par->color_primaries = AVCOL_PRI_BT2020;
+    f->color_trc = AVCOL_TRC_ARIB_STD_B67;
+    f->color_primaries = AVCOL_PRI_BT2020;
+    HdrInfo h = hdrFrameTags(*f, par, stream, false);
+    expectTransfer("software: frame HLG wins over stream bt2020-10", h, HdrInfo::Transfer::Hlg);
+    expectTrue("software: bt2020 kept", h.bt2020);
+    expectInt("software: peak from the stream", h.peak, 1000);
+
+    // Hardware: the stream's tag first, else the frame's.
+    par->color_trc = AVCOL_TRC_SMPTE2084;
+    f->color_trc = AVCOL_TRC_UNSPECIFIED;
+    h = hdrFrameTags(*f, par, stream, true);
+    expectTransfer("hardware: stream PQ wins", h, HdrInfo::Transfer::Pq);
+    par->color_trc = AVCOL_TRC_UNSPECIFIED;
+    stream.transfer = HdrInfo::Transfer::None;
+    f->color_trc = AVCOL_TRC_ARIB_STD_B67;
+    h = hdrFrameTags(*f, par, stream, true);
+    expectTransfer("hardware: untagged stream -> the frame's HLG", h, HdrInfo::Transfer::Hlg);
+    // A tagged stream that is not HDR still wins on hardware (the driver's values are weaker).
+    par->color_trc = AVCOL_TRC_BT2020_10;
+    f->color_trc = AVCOL_TRC_SMPTE2084;
+    h = hdrFrameTags(*f, par, stream, true);
+    expectTransfer("hardware: tagged bt2020-10 stream beats the frame's PQ", h, HdrInfo::Transfer::None);
+
+    // Primaries: untagged with PQ / HLG is BT.2020; tagged BT.709 skips the matrix. On hardware
+    // the stream's tags are returned as they are, so recompute them from `par` like the engine
+    // does at open.
+    par->color_trc = AVCOL_TRC_SMPTE2084;
+    par->color_primaries = AVCOL_PRI_UNSPECIFIED;
+    f->color_trc = AVCOL_TRC_UNSPECIFIED;
+    f->color_primaries = AVCOL_PRI_UNSPECIFIED;
+    stream = hdrStreamTags(par, nullptr);
+    h = hdrFrameTags(*f, par, stream, true);
+    expectTrue("untagged primaries with PQ: BT.2020", h.bt2020);
+    par->color_primaries = AVCOL_PRI_BT709;
+    stream = hdrStreamTags(par, nullptr);
+    h = hdrFrameTags(*f, par, stream, true);
+    expectTrue("PQ tagged BT.709: no matrix", !h.bt2020);
+    par->color_primaries = AVCOL_PRI_BT2020;
+    stream = hdrStreamTags(par, nullptr);
+    h = hdrFrameTags(*f, par, stream, true);
+    expectTrue("PQ tagged BT.2020: matrix", h.bt2020);
+
+    // The peak in a frame's side data (the first software frame).
+    av_frame_unref(f);
+    AVFrameSideData* clmSd =
+        av_frame_new_side_data(f, AV_FRAME_DATA_CONTENT_LIGHT_LEVEL, sizeof(AVContentLightMetadata));
+    auto* clm = reinterpret_cast<AVContentLightMetadata*>(clmSd->data);
+    clm->MaxCLL = 1500;
+    clm->MaxFALL = 400;
+    AVFrameSideData* mdmSd = av_frame_new_side_data(f, AV_FRAME_DATA_MASTERING_DISPLAY_METADATA,
+                                                    sizeof(AVMasteringDisplayMetadata));
+    auto* mdm = reinterpret_cast<AVMasteringDisplayMetadata*>(mdmSd->data);
+    std::memset(mdm, 0, sizeof(*mdm));
+    mdm->has_luminance = 1;
+    mdm->max_luminance = av_make_q(10000000, 10000);  // 1000 cd/m2
+    expectInt("frame side data: the smaller peak", hdrFramePeak(*f), 1000);
+
+    av_frame_free(&f);
+    avcodec_parameters_free(&par);
+}
+
+void dolbyUnitTests() {
+    AVDOVIDecoderConfigurationRecord r{};
+    r.dv_profile = 5;
+    r.dv_bl_signal_compatibility_id = 0;
+    expectTrue("DV profile 5, no base layer: blocked", hdrDolbyVisionNoBaseRecord(
+                   reinterpret_cast<const uint8_t*>(&r), sizeof(r)));
+    r.dv_profile = 10;
+    expectTrue("DV profile 10, no base layer: blocked", hdrDolbyVisionNoBaseRecord(
+                   reinterpret_cast<const uint8_t*>(&r), sizeof(r)));
+    r.dv_profile = 5;
+    r.dv_bl_signal_compatibility_id = 1;
+    expectTrue("DV profile 5 with a compatible base layer: not blocked",
+               !hdrDolbyVisionNoBaseRecord(reinterpret_cast<const uint8_t*>(&r), sizeof(r)));
+    r.dv_profile = 8;
+    r.dv_bl_signal_compatibility_id = 1;
+    expectTrue("DV profile 8.1: plays through its base layer",
+               !hdrDolbyVisionNoBaseRecord(reinterpret_cast<const uint8_t*>(&r), sizeof(r)));
+    r.dv_profile = 7;
+    r.dv_bl_signal_compatibility_id = 0;
+    expectTrue("DV profile 7 with bl id 0: not the blocked shape",
+               !hdrDolbyVisionNoBaseRecord(reinterpret_cast<const uint8_t*>(&r), sizeof(r)));
+    expectTrue("no record: not blocked", !hdrDolbyVisionNoBaseRecord(nullptr, 0));
+}
+
+// ---- Generated clips -------------------------------------------------------------------------
+
+bool run(const std::string& cmd) {
+    const int rc = std::system(cmd.c_str());
+    return rc == 0;
+}
+
+// The SEI 147 clip: an HEVC stream whose header says BT.2020 10-bit, with an injected
+// alternative-transfer SEI saying HLG (x265 here writes no SEI 147). Annex B in, NAL inserted
+// before the first slice, MP4 out.
+bool makeHlg147(const std::string& dir, const std::string& base) {
+    const std::string raw = dir + "/base.h265", out = dir + "/hlg147.h265";
+    if (!run("ffmpeg -hide_banner -loglevel error -y -i " + base + " -c copy -bsf:v hevc_mp4toannexb -f hevc " + raw))
+        return false;
+    FILE* f = std::fopen(raw.c_str(), "rb");
+    if (!f) return false;
+    std::fseek(f, 0, SEEK_END);
+    const long n = std::ftell(f);
+    std::fseek(f, 0, SEEK_SET);
+    std::vector<uint8_t> data(n);
+    const bool readOk = std::fread(data.data(), 1, data.size(), f) == data.size();
+    std::fclose(f);
+    if (!readOk) return false;
+    size_t ins = std::string::npos;
+    for (size_t i = 0; i + 4 < data.size(); ++i) {
+        if (data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1) {
+            const int type = (data[i + 3] >> 1) & 0x3f;
+            if (type < 32) { ins = i; break; }  // the first VCL NAL
+        }
+    }
+    if (ins == std::string::npos) return false;
+    const uint8_t sei[] = {0, 0, 0, 1, 0x4E, 0x01, 147, 1, 18, 0x80};
+    std::vector<uint8_t> injected;
+    injected.insert(injected.end(), data.begin(), data.begin() + static_cast<long>(ins));
+    injected.insert(injected.end(), std::begin(sei), std::end(sei));
+    injected.insert(injected.end(), data.begin() + static_cast<long>(ins), data.end());
+    f = std::fopen(out.c_str(), "wb");
+    if (!f) return false;
+    const bool writeOk = std::fwrite(injected.data(), 1, injected.size(), f) == injected.size();
+    std::fclose(f);
+    return writeOk &&
+           run("ffmpeg -hide_banner -loglevel error -y -fflags +genpts -f hevc -r 24 -i " + out +
+               " -c copy " + dir + "/hlg147.mp4");
+}
+
+struct ClipExpect {
+    const char* file;
+    HdrInfo::Transfer streamTransfer;  // the stream's tags at open (after the SEI scan)
+    int streamPeak;
+    HdrInfo::Transfer frameTransfer;   // the first decoded frame's tags
+    int framePeak;
+    bool frameBt2020;                  // BT.2020 primaries (the matrix), whatever the transfer
+};
+
+void clipTests(const std::string& dir) {
+    const std::string src = " -f lavfi -i testsrc2=size=320x180:rate=24:duration=2";
+    const std::string pq = " -vf format=yuv420p10le,setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc"
+                           " -c:v libx265 -x265-params 'hdr10=1:master-display=G(13250,34500)B(7500,3000)R(34000,16000)"
+                           "WP(15635,16450)L(10000000,1):max-cll=1000,400' -pix_fmt yuv420p10le";
+    bool ok = true;
+    ok = ok && run("ffmpeg -hide_banner -loglevel error -y" + src + pq + " " + dir + "/hdr10.mkv");
+    ok = ok && run("ffmpeg -hide_banner -loglevel error -y" + src + pq + " " + dir + "/hdr10.mp4");
+    ok = ok && run("ffmpeg -hide_banner -loglevel error -y" + src +
+                   " -vf format=yuv420p10le,setparams=color_primaries=bt2020:color_trc=arib-std-b67:colorspace=bt2020nc"
+                   " -c:v libx265 -x265-params hdr10=1 -pix_fmt yuv420p10le " + dir + "/hlg.mkv");
+    ok = ok && run("ffmpeg -hide_banner -loglevel error -y" + src +
+                   " -vf format=yuv420p10le,setparams=color_primaries=bt2020:color_trc=bt2020-10:colorspace=bt2020nc"
+                   " -c:v libx265 -x265-params hdr10=1 -pix_fmt yuv420p10le " + dir + "/sdr2020.mkv");
+    ok = ok && run("ffmpeg -hide_banner -loglevel error -y" + src + " -c:v libx264 -pix_fmt yuv420p " + dir + "/sdr709.mkv");
+    ok = ok && makeHlg147(dir, dir + "/sdr2020.mkv");
+    expectTrue("the clips were made", ok);
+    if (!ok) return;
+
+    // What each clip must say. The peak metadata of these x265 clips sits in the frames' side
+    // data only, so the open-time SEI scan is what finds it (peak 1000 for the HDR10 clips).
+    const ClipExpect kClips[] = {
+        {"hdr10.mkv", HdrInfo::Transfer::Pq, 1000, HdrInfo::Transfer::Pq, 1000, true},
+        {"hdr10.mp4", HdrInfo::Transfer::Pq, 1000, HdrInfo::Transfer::Pq, 1000, true},
+        {"hlg.mkv", HdrInfo::Transfer::Hlg, 0, HdrInfo::Transfer::Hlg, 0, true},
+        {"hlg147.mp4", HdrInfo::Transfer::Hlg, 0, HdrInfo::Transfer::Hlg, 0, true},  // SEI 147 wins over the header
+        // BT.2020 10-bit SDR: BT.2020 primaries, but no HDR transfer, so never converted.
+        {"sdr2020.mkv", HdrInfo::Transfer::None, 0, HdrInfo::Transfer::None, 0, true},
+        {"sdr709.mkv", HdrInfo::Transfer::None, 0, HdrInfo::Transfer::None, 0, false},
+    };
+    for (const ClipExpect& c : kClips) {
+        const std::string path = dir + "/" + c.file;
+        MediaEngine e;
+        if (!e.open(path)) {
+            ++checks;
+            ++failures;
+            std::printf("FAIL %s: open: %s\n", c.file, e.lastError().c_str());
+            continue;
+        }
+        char what[128];
+        std::snprintf(what, sizeof(what), "%s: stream transfer", c.file);
+        expectTransfer(what, e.hdrTags(), c.streamTransfer);
+        std::snprintf(what, sizeof(what), "%s: stream peak", c.file);
+        expectInt(what, e.hdrTags().peak, c.streamPeak);
+        expectTrue("no Dolby Vision in these clips", !e.dolbyVisionNoBaseLayer());
+        // The first decoded frame (software decode here): its own tags.
+        e.setMuted(true);
+        VideoFrame f;
+        const auto t0 = std::chrono::steady_clock::now();
+        while (f.serial == 0 && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(4)) {
+            e.latestFrame(f);
+            std::this_thread::sleep_for(std::chrono::milliseconds(4));
+        }
+        std::snprintf(what, sizeof(what), "%s: a frame arrived", c.file);
+        expectTrue(what, f.serial != 0);
+        if (f.serial != 0) {
+            std::snprintf(what, sizeof(what), "%s: frame transfer", c.file);
+            expectTransfer(what, f.hdr, c.frameTransfer);
+            std::snprintf(what, sizeof(what), "%s: frame peak", c.file);
+            expectInt(what, f.hdr.peak, c.framePeak);
+            std::snprintf(what, sizeof(what), "%s: frame primaries", c.file);
+            expectTrue(what, f.hdr.bt2020 == c.frameBt2020);
+        }
+        e.close();
+    }
+}
+#endif  // PIXELVR_HAVE_MEDIA
+
 }  // namespace
 
 int main(int argc, char** argv) {
     bool render = false;
+    std::string workDir;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--render") == 0) render = true;
+        else if (argv[i][0] != '-') workDir = argv[i];
     }
     valueTests();
+#ifdef PIXELVR_HAVE_MEDIA
+    scanUnitTests();
+    frameTagUnitTests();
+    dolbyUnitTests();
+    if (!workDir.empty()) {
+        if (std::system("command -v ffmpeg >/dev/null 2>&1") != 0) {
+            std::printf("SKIP no ffmpeg, cannot make the clips\n");
+            return 77;
+        }
+        clipTests(workDir);
+    }
+#endif
     if (render) {
         std::printf("SKIP --render not built yet\n");
         return 77;

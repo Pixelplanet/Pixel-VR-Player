@@ -1,6 +1,7 @@
 #include "media/frame_step.hpp"
 
 #include "media/keyframe_feed.hpp"
+#include "media/hdr_tags.hpp"
 #include "media/side_media_source.hpp"
 #include "media/step_stock.hpp"
 #include "media/step_window.hpp"
@@ -207,6 +208,11 @@ struct Decoder {
     // Live scrub: the index entry (byte position) of the GOP the decoder is in, and its newest picture.
     int64_t previewKeyPos = -1;
     int64_t previewLast = AV_NOPTS_VALUE;
+    // HDR tags (docs/HDR_TO_SDR.md section 6), filled on the first convert: the stream's, and the
+    // peak from the first frame's side data when the container has none.
+    HdrInfo streamHdr;
+    bool hdrTagsReady = false;
+    bool hdrPeakFixed = false;
     static constexpr auto kPreviewBudget = std::chrono::milliseconds(120);
     // A moving request on a cheap clip (its keyframe came within kCheapKey) creeps too, for kMovingBudget:
     // 1080p H.264 with long GOPs then still follows the position (19 previews per 2 s before, 6 keyframes
@@ -760,6 +766,17 @@ struct Decoder {
             : desc && desc->comp[0].depth > 8 && (src.width >= 3840 || src.height >= 2160) ? AVCOL_SPC_BT2020_NCL
                                                                                          : AVCOL_SPC_BT709;
         out.fullRange = (src.color_range != AVCOL_RANGE_UNSPECIFIED ? src.color_range : par.color_range) == AVCOL_RANGE_JPEG;
+        // HDR tags (docs/HDR_TO_SDR.md section 6): software decode, so the frame's own tag wins.
+        AVStream* stream = input.fmt->streams[source.stream];
+        if (!hdrTagsReady) {
+            hdrTagsReady = true;
+            streamHdr = hdrStreamTags(stream->codecpar, stream);
+        }
+        if (!hdrPeakFixed) {
+            hdrPeakFixed = true;
+            if (streamHdr.peak == 0) streamHdr.peak = hdrFramePeak(src);
+        }
+        out.hdr = hdrFrameTags(src, stream->codecpar, streamHdr, false);
         out.ptsTicks = videoTimestamp(src);
         out.pts = out.ptsTicks * av_q2d(source.timeBase);
         return out;

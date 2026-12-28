@@ -1,5 +1,7 @@
 #pragma once
 
+#include "media/hdr_tone.hpp"
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -701,6 +703,7 @@ struct Nv12Frame {
     std::vector<uint8_t> uv;
     int colorspace = 1;
     bool fullRange = false;
+    HdrInfo hdr;  // HDR tags (docs/HDR_TO_SDR.md); default none: never converted
     double pts = 0.0;
     uint64_t serial = 0;
 };
