@@ -563,6 +563,9 @@ class SimPlayer:
         return p
 
     def state(self, reason="tick", screen=0):
+        """The one place a media.state is built and sent. It also records what
+        was sent (st["last_sent"]), like the host's ScreenTrack (t.last,
+        t.sentPosition, t.sentAt, t.nextTick): update() compares against it."""
         st = self.screens.get(screen)
         if not st or not st["open"]:
             return
@@ -571,17 +574,63 @@ class SimPlayer:
         stalled = now < st["stall_until"]
         st["seeking"] = loading
         st["buffering"] = stalled
+        pos = round(self._pos_now(st, now), 3)
+        # v1.30.0 (apiMinor 0) cannot say it stalls or seeks: the real host never
+        # sends buffering:true, seeking or ended there (nothing sets them).
+        sent_buffering = stalled if self.api_minor >= 1 else False
         msg = {"type": "media.state", "screen": screen, "media": st["media"],
-               "playing": st["playing"],
-               # v1.30.0 (apiMinor 0) cannot say it stalls: the real host never
-               # sends buffering:true there (app.cpp leaves it false).
-               "buffering": stalled if self.api_minor >= 1 else False,
+               "playing": st["playing"], "buffering": sent_buffering,
                "scrubbing": st["scrubbing"],
-               "position": round(self._pos_now(st, now), 3), "rate": 1, "clock": now, "reason": reason}
+               "position": pos, "rate": 1, "clock": now, "reason": reason}
+        sent_seeking = sent_ended = None
         if self.api_minor >= 1:
             msg["seeking"] = loading
             msg["ended"] = st["ended"]
+            sent_seeking, sent_ended = loading, st["ended"]
+        st["last_sent"] = {"playing": st["playing"], "buffering": sent_buffering,
+                           "scrubbing": st["scrubbing"], "rate": 1.0, "position": pos,
+                           "sentAt": now, "nextTick": now + 250,
+                           "seeking": sent_seeking, "ended": sent_ended}
         self.send(msg)
+
+    def _host_update(self, screen):
+        """plugin_host.cpp update(): a media.state goes out when the snapshot
+        changed (playing, buffering, scrubbing, rate), when the position is more
+        than 0.35 s off the expected one, or on the 250 ms tick while playing.
+        On apiMinor >= 1 also when seeking/ended changed (assumed for those
+        future fields; v1.30.0 never sends them). In particular the end of the
+        video (playing -> false) IS sent, and a paused screen then goes quiet."""
+        st = self.screens.get(screen)
+        if not st or not st["open"]:
+            return
+        ls = st.get("last_sent")
+        if ls is None:
+            self.state(reason="open", screen=screen)
+            return
+        now = mono_ms()
+        loading = now < st["loading_until"]
+        stalled = now < st["stall_until"]
+        cur_playing = st["playing"]
+        cur_buffering = stalled if self.api_minor >= 1 else False
+        pos = self._pos_now(st, now)
+        reason = None
+        if cur_playing != ls["playing"]:
+            reason = "play" if cur_playing else "pause"
+        elif cur_buffering != ls["buffering"]:
+            reason = "buffer"
+        elif st["scrubbing"] != ls["scrubbing"]:
+            reason = "scrub"
+        else:
+            elapsed = (now - ls["sentAt"]) / 1000.0
+            expected = ls["position"] + (elapsed * ls["rate"] if ls["playing"] and not ls["buffering"] else 0.0)
+            if abs(pos - expected) > 0.35:
+                reason = "seek"
+            elif cur_playing and now >= ls["nextTick"]:
+                reason = "tick"
+            elif self.api_minor >= 1 and (loading != ls["seeking"] or st["ended"] != ls["ended"]):
+                reason = "tick"
+        if reason:
+            self.state(reason=reason, screen=screen)
 
     def tick_loop(self):
         last_ms = mono_ms()
@@ -608,11 +657,10 @@ class SimPlayer:
                         st["pos_at"] = now_ms
             if ticking:
                 for screen, st in screens:
-                    # The real host ticks only while playing (plugin_host.cpp
-                    # update(): "else if (s.playing && now >= t.nextTick)"); a
-                    # paused or ended screen gets states only on change.
-                    if st["open"] and st["playing"] and not st["scrubbing"]:
-                        self.state(reason="tick", screen=screen)
+                    # plugin_host.cpp update() runs on every frame and sends on
+                    # change or on the tick while playing (see _host_update).
+                    if st["open"]:
+                        self._host_update(screen)
             self.apply_controls()
             last_ms = now_ms
 
@@ -627,7 +675,6 @@ class SimPlayer:
                 st = self.screens.get(screen)
                 do = m.get("do")
                 ok = True
-                changed = False
                 matched = bool(st and st["open"] and st["media"] == m.get("media"))
                 if matched:
                     if do == "play":
@@ -636,11 +683,9 @@ class SimPlayer:
                         # nothing moves until a seek.
                         if not st["ended"] and not st["playing"]:
                             st["playing"] = True
-                            changed = True
                     elif do == "pause":
                         if st["playing"]:
                             st["playing"] = False
-                            changed = True
                     elif do == "seek":
                         target = float(m.get("position", 0) or 0)
                         if target != target or target < 0 or target > 1e6:  # NaN/inf/huge: ignore
@@ -657,14 +702,13 @@ class SimPlayer:
                             # engine clears eof, and paused was false there.
                             if was_ended:
                                 st["playing"] = True
-                            changed = True
-            # Answer at once, like the real player; a media.state only when the
-            # snapshot changed (plugin_host.cpp update() sends on change or tick,
-            # not after every command).
+            # Answer at once, like the real player (the host replies when the
+            # command is queued); the media.state that shows the applied command
+            # follows the host's update() rules (plugin_host.cpp), not one per
+            # command.
             if matched:
                 self.send({"type": "result", "id": m.get("id"), "ok": ok, "data": {}})
-                if changed:
-                    self.state(reason=do or "tick", screen=screen)
+                self._host_update(screen)
             else:
                 self.send({"type": "result", "id": m.get("id"), "ok": False, "data": {}})
 
