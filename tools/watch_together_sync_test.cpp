@@ -188,12 +188,23 @@ static void row5() {
     m.cmdKind = 0;
     m.blockUntilSeen = false;
     CHECK(step(m, room(100, true), player(100, false), 2000).kind == Action::Kind::None);
-    // |d| <= 0.5: Synced, no seek
+    // |d| <= 0.5: Synced, no seek; the once-per-pause seek counts as done, so a
+    // later small drift (frame steps while paused) is not sought back
     Memory m2 = syncedMemory();
     m2.roomPaused = true;
     m2.phase = Phase::CatchUp;
     CHECK(step(m2, room(100, true), player(100.4, false), 1000).kind == Action::Kind::None);
     CHECK(m2.phase == Phase::Synced);
+    CHECK(m2.pauseSeekDone);
+    // 45 frame steps forward (d grows past 0.5): still no seek back
+    CHECK(step(m2, room(100, true), player(101.8, false), 2000).kind == Action::Kind::None);
+    CHECK(m2.phase == Phase::Synced);
+    // but real news (a skip by the other side) re-arms the once-per-pause seek
+    RoomView rNews = room(60, true);
+    rNews.fresh = true;
+    rNews.news = true;
+    rNews.newsSeek = true;
+    onRoomNews(m2, rNews);
     CHECK(!m2.pauseSeekDone);
 }
 
@@ -435,17 +446,56 @@ static void reportRules() {
     Memory m3 = syncedMemory();
     m3.roomKnown = false;
     CHECK(!report(m3, r, p, 1000).includePlaystate);
-    // stalled under 10 s: the true position, so the others wait
+    // stalled under 10 s, in step with a video open: the true position, so the
+    // others wait (design 7)
     Memory m4 = syncedMemory();
-    m4.phase = Phase::CatchUp;
     m4.stalledSince = 500;
     PlayerView p4 = player(105, true);
     p4.stalled = true;
     rep = report(m4, r, p4, 1000);
     CHECK(std::fabs(rep.position - 105) < 1e-9);
-    // stalled over 10 s: echo again
-    rep = report(m4, r, p4, 20000);
+    // stalled over 10 s: echo again (main moves Synced to CatchUp at 10 s, and a
+    // catching-up side echoes)
+    Memory m4s = syncedMemory();
+    m4s.phase = Phase::CatchUp;
+    m4s.stalledSince = 500;
+    rep = report(m4s, r, p4, 20000);
     CHECK(std::fabs(rep.position - 100) < 1e-9);
+    // stalled outside Synced/Wait (CatchUp, Hold): echo, never the true position
+    // (a catching-up or holding side must not yank the room to its own position)
+    Memory m4b = syncedMemory();
+    m4b.phase = Phase::CatchUp;
+    m4b.stalledSince = 500;
+    rep = report(m4b, r, p4, 1000);
+    CHECK(std::fabs(rep.position - 100) < 1e-9);
+    Memory m4c = syncedMemory();
+    m4c.phase = Phase::Hold;
+    m4c.stalledSince = 500;
+    rep = report(m4c, r, p4, 1000);
+    CHECK(std::fabs(rep.position - 100) < 1e-9);
+    // stalled with no video open (a closed player reports position 0): echo
+    Memory m4d = syncedMemory();
+    m4d.stalledSince = 500;
+    PlayerView p4d = player(0, false);
+    p4d.open = false;
+    p4d.stalled = true;
+    rep = report(m4d, r, p4d, 1000);
+    CHECK(std::fabs(rep.position - 100) < 1e-9);
+    // our own seek still unanswered or loading: echo, not the pre-seek position
+    // (the same-turn answer after a row-5 seek must not pull the room back)
+    Memory m4e = syncedMemory();
+    detail::recordOwnCommand(m4e, 3, 100, 900);
+    rep = report(m4e, r, player(20, false), 1000);
+    CHECK(std::fabs(rep.position - 100) < 1e-9);
+    Memory m4f = syncedMemory();
+    m4f.seekLoading = true;
+    rep = report(m4f, r, player(20, false), 1000);
+    CHECK(std::fabs(rep.position - 100) < 1e-9);
+    // the user's own skip is not our command: the player shows the target at
+    // once and it is reported as our position (design 6)
+    Memory m4g = syncedMemory();
+    rep = report(m4g, r, player(300, false), 1000);
+    CHECK(std::fabs(rep.position - 300) < 1e-9);
     // paused is the room's value, never the player's
     Memory m5 = syncedMemory();
     m5.roomPaused = true;
@@ -546,13 +596,35 @@ static void userActions() {
     s2.scrubbing = true;
     detectUserAction(m14, s2, 1350, false, false);
     CHECK(detectUserAction(m14, sample(100.2, true, 1600), 1600, false, false) == UserAction::None);
+
+    // a seek from the end: the player goes not-playing -> playing AND the position
+    // jumps. It is a seek, not a plain play (the skip must reach the room).
+    Memory m15 = syncedMemory();
+    m15.phase = Phase::Ended;
+    detectUserAction(m15, sample(40, false, 1000), 1000, false, false);  // at the end
+    CHECK(detectUserAction(m15, sample(10, true, 1500), 1500, false, false) == UserAction::Seek);
+    // a plain play press (position continuous) is still a play
+    Memory m16 = syncedMemory();
+    detectUserAction(m16, sample(100, false, 1000), 1000, false, false);
+    CHECK(detectUserAction(m16, sample(100, true, 1500), 1500, false, false) == UserAction::Play);
+    // a pause whose sample arrives a little late (position past the 0.3 s
+    // projection) is still a pause, not a seek
+    Memory m17 = syncedMemory();
+    detectUserAction(m17, sample(100, true, 1000), 1000, false, false);
+    CHECK(detectUserAction(m17, sample(100.6, false, 1900), 1900, false, false) == UserAction::Pause);
+    // a real seek while paused (both sides paused) keeps the 0.5 s threshold
+    Memory m18 = syncedMemory();
+    detectUserAction(m18, sample(100, false, 1000), 1000, false, false);
+    CHECK(detectUserAction(m18, sample(100.4, false, 1500), 1500, false, false) == UserAction::None);
+    CHECK(detectUserAction(m18, sample(101.0, false, 1600), 1600, false, false) == UserAction::Seek);
 }
 
 static void seekLoadingAndTime() {
     // apiMinor 0: right after our seek the position stands still: loading, not stall;
-    // when it moves past the target the seek time is measured
+    // when it moves past the target the seek time is measured (a seek issued while
+    // playing: whilePlaying=true)
     Memory m = syncedMemory();
-    detail::recordOwnCommand(m, 3, 300, 1000);
+    detail::recordOwnCommand(m, 3, 300, 1000, true);
     CHECK(m.seekLoading);
     // the answer (position at the target) is consumed
     CHECK(detectUserAction(m, sample(300, true, 1100), 1100, false, false) == UserAction::None);
@@ -565,13 +637,48 @@ static void seekLoadingAndTime() {
     CHECK(m.lastSeekFinishedAt == 3100);
     // apiMinor 1: seeking:false ends the loading
     Memory m2 = syncedMemory();
-    detail::recordOwnCommand(m2, 3, 300, 1000);
+    detail::recordOwnCommand(m2, 3, 300, 1000, true);
     detectUserAction(m2, sample(300, true, 1100), 1100, true, false);
     PlayerSample done = sample(300, true, 2100);
     done.seeking = false;
     detectUserAction(m2, done, 2100, true, false);
     CHECK(!m2.seekLoading);
     CHECK(std::fabs(m2.seekTime - 1.1) < 0.01);
+    // a seek issued while paused measures no seek time (its wait is the pause)
+    Memory m3 = syncedMemory();
+    m3.seekTime = 1.0;
+    detail::recordOwnCommand(m3, 3, 300, 1000, false);
+    detectUserAction(m3, sample(300, false, 1100), 1100, false, false);
+    CHECK(m3.seekLoading);
+    // the deadline ends the loading, still without measuring
+    detectUserAction(m3, sample(300, false, 12000), 12000, false, false);
+    CHECK(!m3.seekLoading);
+    CHECK(std::fabs(m3.seekTime - 1.0) < 1e-9);
+    // a play/pause command issued while the seek loads must not finish the load
+    // early or falsify the measured time (the seek keeps its own fields)
+    Memory m4 = syncedMemory();
+    detail::recordOwnCommand(m4, 3, 300, 1000, true);
+    detectUserAction(m4, sample(300, true, 1100), 1100, false, false);  // seek seen
+    CHECK(m4.cmdKind == 0);
+    detail::recordOwnCommand(m4, 1, 0, 1500);  // a play command meanwhile
+    CHECK(m4.cmdTarget == 0 && m4.cmdSentAt == 1500);
+    CHECK(m4.seekTarget == 300 && m4.seekSentAt == 1000);  // the seek is intact
+    CHECK(m4.seekLoading);
+    // the position standing still is still the seek loading, not a stall
+    CHECK(detectUserAction(m4, sample(300, true, 2000), 2000, false, false) == UserAction::None);
+    CHECK(m4.seekLoading);
+    // position moves past the seek target: done, measured from the SEEK's start
+    CHECK(detectUserAction(m4, sample(300.5, true, 3500), 3500, false, false) == UserAction::None);
+    CHECK(!m4.seekLoading);
+    CHECK(std::fabs(m4.seekTime - 2.5) < 0.01);
+    // a failed play/pause does not kill the seek tracking either
+    Memory m5 = syncedMemory();
+    detail::recordOwnCommand(m5, 3, 300, 1000, true);
+    detectUserAction(m5, sample(300, true, 1100), 1100, false, false);
+    detail::recordOwnCommand(m5, 2, 0, 1500);
+    commandFailed(m5, 1600);
+    CHECK(m5.seekLoading);
+    CHECK(m5.seekTarget == 300);
 }
 
 static void newsAndFailures() {
@@ -603,6 +710,44 @@ static void newsAndFailures() {
     CHECK(m3.phase == Phase::Idle);
     Memory m4 = syncedMemory();
     CHECK(leaveWait(m4, 1000).kind == Action::Kind::None);
+}
+
+// Catching up from our own end: the player ignores play there and our near-end
+// position must not block the seek back (design 7), so rows 3 and 4 are skipped.
+static void endedCatchUp() {
+    // room playing, we ended at 40 of a 40 s video, the room skipped back to 20:
+    // no play command (ignored at the end), no near-end block: row 7 seeks
+    Memory m = syncedMemory();
+    m.phase = Phase::CatchUp;
+    m.roomPaused = false;
+    PlayerView p = player(40, false, 40);
+    p.ended = true;
+    Action a = step(m, room(20, false), p, 1000);
+    CHECK(a.kind == Action::Kind::Seek);
+    CHECK(std::fabs(a.target - (20 + m.seekTime + 0.3)) < 1e-9);
+    // room paused at 20: row 5 seeks back once
+    Memory m2 = syncedMemory();
+    m2.phase = Phase::CatchUp;
+    m2.roomPaused = true;
+    PlayerView p2 = player(40, false, 40);
+    p2.ended = true;
+    Action a2 = step(m2, room(20, true), p2, 1000);
+    CHECK(a2.kind == Action::Kind::Seek);
+    CHECK(std::fabs(a2.target - 20) < 1e-9);
+    // not ended: the near-end block still applies (row 4; row 3 is quiet because
+    // player and room both play)
+    Memory m3 = syncedMemory();
+    m3.phase = Phase::CatchUp;
+    m3.roomPaused = false;
+    PlayerView p3 = player(40, true, 40);
+    CHECK(step(m3, room(20, false), p3, 1000).kind == Action::Kind::None);
+    // ended but not catching up (Synced): rows still apply as before (row 3 plays)
+    Memory m4 = syncedMemory();
+    m4.phase = Phase::Synced;
+    m4.roomPaused = false;
+    PlayerView p4 = player(40, false, 40);
+    p4.ended = true;
+    CHECK(step(m4, room(20, false), p4, 1000).kind == Action::Kind::Play);
 }
 
 static void roomPosNowTest() {
@@ -638,6 +783,7 @@ int main() {
     userActions();
     seekLoadingAndTime();
     newsAndFailures();
+    endedCatchUp();
     roomPosNowTest();
     std::printf("%s: %d checks, %d failures\n", failures ? "FAIL" : "PASS", checks, failures);
     return failures ? 1 : 0;

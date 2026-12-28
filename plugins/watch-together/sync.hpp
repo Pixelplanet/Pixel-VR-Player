@@ -111,6 +111,14 @@ struct Memory {
     long long cmdSentAt = 0;
     long long cmdDeadline = 0;
     bool blockUntilSeen = false;  // row 2: our command not yet seen (cleared by news)
+
+    // Seek tracking, kept apart from cmdKind/cmdTarget/cmdSentAt: a play/pause
+    // command issued while a seek is still loading must not overwrite the seek
+    // being measured (design 6). Written only by recordOwnCommand kind 3.
+    double seekTarget = 0;
+    long long seekSentAt = 0;
+    long long seekDeadline = 0;
+    bool seekWhilePlaying = false;  // only a seek issued while playing measures a seek time
     int playFailCount = 0;
     long long playBlockedUntil = 0;
 
@@ -171,15 +179,25 @@ inline Report report(const Memory& m, const RoomView& room, const PlayerView& pl
     r.includePlaystate = m.fileSet && m.roomKnown;
     if (!r.includePlaystate) return r;
     r.paused = m.roomPaused;  // the room's last accepted value or the user's new choice
-    if (player.stalled && m.stalledSince != 0 && nowMs - m.stalledSince < 10000) {
+    // We report the player's position only in Synced and Wait (design 6); in all
+    // other phases we echo.
+    const bool inStep = m.phase == Phase::Synced || m.phase == Phase::Wait;
+    if (inStep && player.open && player.stalled && m.stalledSince != 0 && nowMs - m.stalledSince < 10000) {
         // Waiting for data: report the true position so the others wait (design 7).
+        // Only in step and with a video open: a closed player (position 0) or a
+        // holding one must echo, or it would yank the room to its own position.
         r.position = player.position;
         return r;
     }
-    if (m.phase == Phase::Synced || m.phase == Phase::Wait) {
+    if (inStep && player.open && m.cmdKind != 3 && !m.seekLoading) {
         r.position = player.position;  // our own position (moved to now)
     } else {
-        r.position = room.known ? room.position : player.position;  // echo
+        // Echo. Also while our own seek command is still unanswered or loading:
+        // the player has not moved yet, and our old position would pull the room
+        // back to it (the server takes the smallest). The user's own skip is not
+        // a command of ours: the player shows its target at once, so it is
+        // reported as our position, as design 6 wants.
+        r.position = room.known ? room.position : player.position;
     }
     return r;
 }
@@ -205,21 +223,32 @@ inline bool rateOk(Memory& m, Action::Kind kind, long long nowMs) {
 }
 
 // Records our own command so the answering media.state is not read as a user
-// action. kind: 1 play, 2 pause, 3 seek.
-inline void recordOwnCommand(Memory& m, int kind, double target, long long nowMs) {
+// action. kind: 1 play, 2 pause, 3 seek. whilePlaying only matters for a seek:
+// the seek time is measured only on a seek issued while playing (design 6).
+inline void recordOwnCommand(Memory& m, int kind, double target, long long nowMs, bool whilePlaying = false) {
     m.cmdKind = kind;
     m.cmdTarget = target;
     m.cmdSentAt = nowMs;
     m.cmdDeadline = nowMs + (kind == 3 ? 10000 : 2000);
     m.blockUntilSeen = true;
-    if (kind == 3) m.seekLoading = true;
+    if (kind == 3) {
+        // The seek's own tracking: a later play/pause command overwrites cmdKind,
+        // cmdTarget, cmdSentAt and cmdDeadline, and must not disturb the seek
+        // still being loaded and measured.
+        m.seekTarget = target;
+        m.seekSentAt = nowMs;
+        m.seekDeadline = nowMs + 10000;
+        m.seekWhilePlaying = whilePlaying;
+        m.seekLoading = true;
+    }
 }
 
-inline Action makeAction(Memory& m, Action::Kind kind, double target, long long nowMs) {
+inline Action makeAction(Memory& m, Action::Kind kind, double target, long long nowMs, bool whilePlaying = false) {
     Action a;
     a.kind = kind;
     a.target = target;
-    recordOwnCommand(m, kind == Action::Kind::Play ? 1 : kind == Action::Kind::Pause ? 2 : 3, target, nowMs);
+    recordOwnCommand(m, kind == Action::Kind::Play ? 1 : kind == Action::Kind::Pause ? 2 : 3, target, nowMs,
+                     whilePlaying);
     return a;
 }
 
@@ -287,9 +316,14 @@ inline Action step(Memory& m, const RoomView& room, const PlayerView& player, lo
     // Row 2: user scrubbing, or our command not yet seen.
     if (player.scrubbing || m.blockUntilSeen) return Action{};
 
+    // At our end the player ignores play, and our own near-end position must not
+    // block the seek back (design 7: only a seek starts the player again): when
+    // catching up from the end, rows 3 and 4 are skipped so row 5/7 can seek.
+    const bool endedCatchUp = player.ended && m.phase == Phase::CatchUp;
+
     // Row 3: player's play/pause differs from the room's (not in Wait; not for a
     // room pause within 2 s of our end: the other side reached the end, play on).
-    if (m.phase != Phase::Wait && player.playing == room.paused && nowMs >= m.playBlockedUntil) {
+    if (!endedCatchUp && m.phase != Phase::Wait && player.playing == room.paused && nowMs >= m.playBlockedUntil) {
         const bool roomPauseNearOurEnd = room.paused && player.duration > 0 && player.duration - player.position <= 2.0;
         if (!roomPauseNearOurEnd) {
             if (!detail::rateOk(m, room.paused ? Action::Kind::Pause : Action::Kind::Play, nowMs)) return Action{};
@@ -301,7 +335,8 @@ inline Action step(Memory& m, const RoomView& room, const PlayerView& player, lo
     if (player.seeking || player.stalled) return Action{};
 
     // Row 4: room or our position within 5 s of the end.
-    if (detail::nearEnd(room.position, player.duration) || detail::nearEnd(player.position, player.duration)) {
+    if (!endedCatchUp &&
+        (detail::nearEnd(room.position, player.duration) || detail::nearEnd(player.position, player.duration))) {
         return Action{};
     }
 
@@ -311,8 +346,12 @@ inline Action step(Memory& m, const RoomView& room, const PlayerView& player, lo
             if (!detail::rateOk(m, Action::Kind::Seek, nowMs)) return Action{};
             m.pauseSeekDone = true;
             m.phase = Phase::Synced;
-            return detail::makeAction(m, Action::Kind::Seek, detail::clampTarget(room.position, player.duration), nowMs);
+            return detail::makeAction(m, Action::Kind::Seek, detail::clampTarget(room.position, player.duration),
+                                      nowMs, player.playing);
         }
+        // Already in step with the paused room: the once-per-pause seek is done,
+        // so a small drift (frame steps while paused) is not sought back.
+        m.pauseSeekDone = true;
         m.phase = Phase::Synced;
         m.aheadSamples = m.farSamples = 0;
         return Action{};
@@ -342,7 +381,7 @@ inline Action step(Memory& m, const RoomView& room, const PlayerView& player, lo
             if (!detail::rateOk(m, Action::Kind::Seek, nowMs)) return Action{};
             ++m.catchUpSeeks;
             const double target = detail::clampTarget(room.position + m.seekTime + 0.3, player.duration);
-            return detail::makeAction(m, Action::Kind::Seek, target, nowMs);
+            return detail::makeAction(m, Action::Kind::Seek, target, nowMs, player.playing);
         }
         return Action{};
     }
@@ -439,13 +478,13 @@ inline UserAction detectUserAction(Memory& m, const PlayerSample& cur, long long
             if (m.cmdKind == 3) {
                 ++m.catchUpSeeks;
                 m.lastSeekFinishedAt = nowMs;
+                m.seekLoading = false;
             } else if (++m.playFailCount >= 2) {
                 m.playBlockedUntil = nowMs + 15000;
                 m.playFailCount = 0;
             }
             m.cmdKind = 0;
             m.blockUntilSeen = false;
-            m.seekLoading = false;
             m.haveLast = true;
             m.lastPos = cur.position;
             m.lastClock = cur.clock;
@@ -458,19 +497,23 @@ inline UserAction detectUserAction(Memory& m, const PlayerSample& cur, long long
     // Seek loading (apiMinor 0 cannot say "seeking"): right after our own seek the
     // position stands still at the target; that is the seek loading, not a stall.
     // When the position moves past the target, the seek is finished: measure it.
+    // The seek's own fields are used: a play/pause command issued meanwhile must
+    // not finish the load early or falsify the measured time.
     if (m.seekLoading) {
         bool done = false;
         if (apiMinor1) {
             done = !cur.seeking;
-        } else if (cur.playing && cur.position > m.cmdTarget + 0.05) {
+        } else if (cur.playing && cur.position > m.seekTarget + 0.05) {
             done = true;
         }
-        if (nowMs > m.cmdDeadline) done = true;
+        if (nowMs > m.seekDeadline) done = true;
         if (done) {
             m.seekLoading = false;
             m.lastSeekFinishedAt = nowMs;
-            const double took = static_cast<double>(nowMs - m.cmdSentAt) / 1000.0;
-            if (took >= 0.0 && took <= 30.0) m.seekTime = took;
+            const double took = static_cast<double>(nowMs - m.seekSentAt) / 1000.0;
+            // Only a seek issued while playing measures a seek time (design 6):
+            // a paused seek's wait is the pause, not the seek.
+            if (m.seekWhilePlaying && took >= 0.0 && took <= 30.0) m.seekTime = took;
         }
     }
 
@@ -516,14 +559,11 @@ inline UserAction detectUserAction(Memory& m, const PlayerSample& cur, long long
 
     if (!hadLast) return none;
 
-    // playing changed: user pause / play.
-    if (cur.playing != lastPlaying) {
-        return cur.playing ? UserAction::Play : UserAction::Pause;
-    }
-
-    // Position jumped more than 1 s (paused: 0.5 s) from the expected and from the
-    // last position (so a stall is no skip): user seek. The expected position is
-    // the last one moved forward by its clock while playing, at most 0.3 s.
+    // A position jump is a seek even when playing changed with it: a seek from
+    // the end starts the player again (not-playing -> playing), and reading that
+    // as a plain "play" would lose the skip (design 6, 7). The threshold is the
+    // playing one when either side plays, so a late pause sample (position a
+    // little past the projection) is still a pause, not a seek.
     double expected = lastPos;
     if (lastPlaying && m.stalledSince == 0) {
         double ahead = static_cast<double>(cur.clock - lastClock) / 1000.0;
@@ -531,19 +571,27 @@ inline UserAction detectUserAction(Memory& m, const PlayerSample& cur, long long
         if (ahead > 0.3) ahead = 0.3;
         expected += ahead;
     }
-    const double threshold = cur.playing ? 1.0 : 0.5;
+    const double threshold = (cur.playing || lastPlaying) ? 1.0 : 0.5;
     if (std::fabs(cur.position - expected) > threshold && std::fabs(cur.position - lastPos) > threshold) {
         return UserAction::Seek;
     }
+
+    // playing changed: user pause / play.
+    if (cur.playing != lastPlaying) {
+        return cur.playing ? UserAction::Play : UserAction::Pause;
+    }
+
     return none;
 }
 
 // Called by main when a control result arrives: ok:false forgets the command.
 inline void commandFailed(Memory& m, long long nowMs) {
-    if (m.cmdKind == 3) {
+    const int kind = m.cmdKind;
+    if (kind == 3) {
         ++m.catchUpSeeks;
         m.lastSeekFinishedAt = nowMs;
-    } else if (m.cmdKind != 0) {
+        m.seekLoading = false;  // the refused seek is not loading
+    } else if (kind != 0) {
         if (++m.playFailCount >= 2) {
             m.playBlockedUntil = nowMs + 15000;
             m.playFailCount = 0;
@@ -551,7 +599,6 @@ inline void commandFailed(Memory& m, long long nowMs) {
     }
     m.cmdKind = 0;
     m.blockUntilSeen = false;
-    m.seekLoading = false;
 }
 
 // Called by main when real news arrives: the pending block is cleared (real news
