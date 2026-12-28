@@ -25,6 +25,9 @@ public:
         // projection 0 flat / 1 360 / 2 180, stereo 0 mono / 1 SBS / 2 TB, -1 unknown.
         int projectionHint = -1;
         int stereoHint = -1;
+        // 1 when the picture was made by a build with the HDR conversion (docs/HDR_TO_SDR.md): an
+        // HDR video opened whose cached entry lacks the mark gets it made again, converted.
+        int hdrMark = 0;
         // The equirect span the file's bounds say (degrees, 0 = nothing said / 180). In memory only:
         // the .meta file's hint pair is unchanged, so a card read back from disk crops as 180.
         int hAngle = 0;
@@ -125,6 +128,12 @@ public:
     // listed (its thumbnail is keyed by them); -1 for a local or vault picture. Nothing blocks.
     void invalidate(const std::string& path, long long size = -1, long long mtime = -1);
 
+    // A video that plays turned out to be HDR (the engine's tags). A thumbnail cached before the HDR
+    // conversion carries no mark in its .meta and would stay pale: such an entry is dropped once and
+    // made again, converted (the check runs on the worker; nothing blocks). Local and vault paths
+    // only: a share's entry is keyed by its listing, and one made now is converted anyway.
+    void noteHdrVideoOpened(const std::string& path);
+
     // Forgets (in memory) every vault item: vault paths and any encrypted file. On lock.
     void clearPrivateThumbs();
     // Forgets (in memory) a path and everything under it (a file / folder that was moved or deleted).
@@ -154,6 +163,9 @@ private:
                       long long size, long long mtime, bool diskOnly);  // (diskOnly: only if it was made before)
     void handleRemoteFolder(const std::string& uri, long long mtime, bool diskOnly);
     void handlePrivate(const std::string& path);  // vault items: encrypted thumbnails, internal folder
+    // The worker: an opened HDR video's cached entry is checked for the HDR mark and invalidated
+    // once when it lacks it (noteHdrVideoOpened).
+    void checkHdrMarkOnDisk(const std::string& path);
     // Folder mosaics (all with mutex_ held, except the composition itself):
     void handleLocalFolder(const std::string& dir);       // worker: list if needed, load from disk, compose
     void composeLocalFolder(const std::string& dir);      // worker: compose from the members in memory
@@ -218,6 +230,7 @@ private:
     std::unordered_map<std::string, LocalFolder> localFolders_;
     std::unordered_map<std::string, std::string> localMemberFolder_;
     std::deque<std::string> localMosaicQueue_;
+    std::deque<std::string> hdrCheckQueue_;  // opened HDR videos whose cached .meta mark is checked
     std::deque<std::string> localRemoveQueue_;  // old mosaic / thumbnail files (their names without extension) for the worker to delete
     OrientationLookup orientationLookup_;
     int64_t netFoldersPrunedMs_ = 0;

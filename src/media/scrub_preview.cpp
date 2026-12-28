@@ -1,5 +1,6 @@
 #include "media/scrub_preview.hpp"
 
+#include "media/hdr_tags.hpp"
 #include "media/media_engine.hpp"
 #include "media/vault_avio.hpp"
 #include "util/logging.hpp"
@@ -11,7 +12,6 @@
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
-#include <libswscale/swscale.h>
 }
 
 namespace pixelvr {
@@ -67,7 +67,7 @@ struct Decoder {
     }
 
     // Decodes the keyframe at or before `seconds` into a kWidth x kHeight RGBA image.
-    bool decodeAt(double seconds, int stereo, std::vector<uint8_t>& out) {
+    bool decodeAt(double seconds, int stereo, bool hdrOn, float hdrGain, std::vector<uint8_t>& out) {
         if (!fmt || !ctx) return false;
         const AVStream* st = fmt->streams[stream];
         const int64_t ts = (st->time_base.num > 0)
@@ -75,10 +75,15 @@ struct Decoder {
             : static_cast<int64_t>(seconds * AV_TIME_BASE);
         if (av_seek_frame(fmt, stream, ts, AVSEEK_FLAG_BACKWARD) < 0) return false;
         avcodec_flush_buffers(ctx);
+        // The HDR SEI messages (the peak, HLG) ride in the packets read on the way to the keyframe.
+        const bool scanHdrSei = hdrMayCarrySei(st->codecpar);
+        const int hdrLenSize = scanHdrSei ? hdrSeiLenSize(st->codecpar) : 0;
+        HdrSeiScan hdrSei;
         bool got = false;
         for (int packets = 0; packets < 240 && !got && av_read_frame(fmt, pkt) >= 0; ) {
             if (pkt->stream_index == stream) {
                 ++packets;
+                if (scanHdrSei) hdrScanPacket(pkt->data, static_cast<size_t>(pkt->size), hdrLenSize, hdrSei);
                 if (avcodec_send_packet(ctx, pkt) == 0 && avcodec_receive_frame(ctx, frame) == 0) {
                     got = true;
                 }
@@ -91,16 +96,10 @@ struct Decoder {
         int srcH = frame->height;
         if (stereo == 1) srcW /= 2;       // left eye of side-by-side
         else if (stereo == 2) srcH /= 2;  // top eye of top-bottom
-        SwsContext* sws = sws_getContext(srcW, srcH, static_cast<AVPixelFormat>(frame->format),
-                                         ScrubPreview::kWidth, ScrubPreview::kHeight,
-                                         AV_PIX_FMT_RGBA, SWS_BILINEAR, nullptr, nullptr, nullptr);
-        if (!sws) return false;
-        out.resize(static_cast<std::size_t>(ScrubPreview::kWidth) * ScrubPreview::kHeight * 4);
-        uint8_t* dst[4] = {out.data(), nullptr, nullptr, nullptr};
-        int dstStride[4] = {ScrubPreview::kWidth * 4, 0, 0, 0};
-        sws_scale(sws, frame->data, frame->linesize, 0, srcH, dst, dstStride);
-        sws_freeContext(sws);
-        return true;
+        // SDR frames take the plain sws_scale call, unchanged; HDR frames go through the curves.
+        const HdrInfo hdr = hdrOn ? hdrPictureTags(*st, *frame, hdrSei) : HdrInfo{};
+        return scaleVideoToRgba(*frame, srcW, srcH, ScrubPreview::kWidth, ScrubPreview::kHeight,
+                                hdr, hdrGain, out);
     }
 };
 
@@ -129,6 +128,17 @@ void ScrubPreview::setSource(const std::string& path, int stereoMode) {
     result_.clear();
     resultSec_ = -1.0;
     cv_.notify_all();
+}
+
+void ScrubPreview::setHdrConversion(bool on, float gain) {
+    std::lock_guard<std::mutex> lk(mutex_);
+    if (hdrOn_ == on && hdrGain_ == gain) return;
+    hdrOn_ = on;
+    hdrGain_ = gain;
+    // The picture on show was made with the old conversion: the next request decodes the slot again.
+    result_.clear();
+    resultSec_ = -1.0;
+    resultNew_ = false;
 }
 
 void ScrubPreview::request(double seconds) {
@@ -173,12 +183,14 @@ void ScrubPreview::workerLoop() {
         }
         const double sec = requestSec_;
         const int stereo = stereo_;
+        const bool hdrOn = hdrOn_;
+        const float hdrGain = hdrGain_;
         const uint64_t gen = sourceGen_;
         hasRequest_ = false;
         lk.unlock();
 
         std::vector<uint8_t> img;
-        if (!dec.decodeAt(sec, stereo, img)) continue;
+        if (!dec.decodeAt(sec, stereo, hdrOn, hdrGain, img)) continue;
         lk.lock();
         if (sourceGen_ != gen) continue;  // clip changed while decoding
         result_ = std::move(img);

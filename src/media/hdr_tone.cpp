@@ -234,6 +234,21 @@ uint16_t hdrFloatToHalf(float value) {
     return static_cast<uint16_t>(sign | (exp << 10) | rounded);
 }
 
+const float* hdrCurvesCached(const HdrInfo& hdr, float gain) {
+    struct Cache {
+        HdrInfo key;
+        float gain = -1.0f;
+        float values[kHdrCurveSize * 4] = {};
+    };
+    static thread_local Cache cache;
+    if (cache.gain != gain || !(cache.key == hdr)) {
+        hdrBuildCurves(cache.values, hdr, gain);
+        cache.key = hdr;
+        cache.gain = gain;
+    }
+    return cache.values;
+}
+
 float hdrHalfToFloat(uint16_t half) {
     const uint32_t sign = (static_cast<uint32_t>(half) & 0x8000u) << 16;
     const uint32_t exp = (half >> 10) & 0x1fu;

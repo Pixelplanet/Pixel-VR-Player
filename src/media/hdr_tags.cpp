@@ -1,6 +1,7 @@
 #include "media/hdr_tags.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <vector>
 
@@ -11,7 +12,9 @@ extern "C" {
 #include <libavutil/dovi_meta.h>
 #include <libavutil/frame.h>
 #include <libavutil/mastering_display_metadata.h>
+#include <libavutil/pixdesc.h>
 #include <libavutil/pixfmt.h>
+#include <libswscale/swscale.h>
 }
 
 namespace pixelvr {
@@ -212,6 +215,81 @@ void hdrScanPacket(const uint8_t* data, size_t size, int lenSize, HdrSeiScan& ou
         nal(data + b, end - b);
         i = e;
     }
+}
+
+bool hdrMayCarrySei(const AVCodecParameters* par) {
+    if (!par || par->codec_id != AV_CODEC_ID_HEVC) return false;
+    const AVColorTransferCharacteristic trc = par->color_trc;
+    if (trc == AVCOL_TRC_SMPTE2084 || trc == AVCOL_TRC_ARIB_STD_B67 ||
+        trc == AVCOL_TRC_BT2020_10 || trc == AVCOL_TRC_BT2020_12) return true;
+    if (trcTagged(trc)) return false;
+    const AVPixFmtDescriptor* d = av_pix_fmt_desc_get(static_cast<AVPixelFormat>(par->format));
+    return d && d->comp[0].depth > 8;  // untagged 10-bit
+}
+
+int hdrSeiLenSize(const AVCodecParameters* par) {
+    if (!par) return 0;
+    const uint8_t* ex = par->extradata;
+    const int exn = par->extradata_size;
+    if (ex && exn > 22 && ex[0] == 1) return (ex[21] & 3) + 1;  // hvcC: length-prefixed NALs
+    return 0;  // Annex B start codes
+}
+
+HdrInfo hdrPictureTags(const AVStream& stream, const AVFrame& frame, const HdrSeiScan& scan) {
+    HdrInfo streamHdr = hdrStreamTags(stream.codecpar, &stream);
+    if (scan.hlg) streamHdr.transfer = HdrInfo::Transfer::Hlg;  // SEI 147 wins over the header
+    if (streamHdr.peak == 0 && scan.peak() > 0) streamHdr.peak = scan.peak();
+    HdrInfo hdr = hdrFrameTags(frame, stream.codecpar, streamHdr, false);
+    if (hdr.active() && hdr.peak == 0) hdr.peak = hdrFramePeak(frame);
+    if (hdrDolbyVisionNoBase(&stream)) hdr = HdrInfo{};  // not converted, whatever the tags say
+    return hdr;
+}
+
+bool scaleVideoToRgba(const AVFrame& frame, int srcW, int srcH, int dstW, int dstH,
+                      const HdrInfo& hdr, float gain, std::vector<uint8_t>& outRgba) {
+    if (srcW <= 0 || srcH <= 0 || dstW <= 0 || dstH <= 0) return false;
+    const AVPixelFormat fmt = static_cast<AVPixelFormat>(frame.format);
+    if (!hdr.active()) {
+        // SDR: the plain call, unchanged (bit for bit what the picture paths did before).
+        SwsContext* sws = sws_getContext(srcW, srcH, fmt, dstW, dstH, AV_PIX_FMT_RGBA,
+                                         SWS_BILINEAR, nullptr, nullptr, nullptr);
+        if (!sws) return false;
+        outRgba.assign(static_cast<size_t>(dstW) * static_cast<size_t>(dstH) * 4, 0);
+        uint8_t* dst[4] = {outRgba.data(), nullptr, nullptr, nullptr};
+        int stride[4] = {dstW * 4, 0, 0, 0};
+        sws_scale(sws, frame.data, frame.linesize, 0, srcH, dst, stride);
+        sws_freeContext(sws);
+        return true;
+    }
+    // HDR: to RGB48 with the source's matrix and range, then the curves (no 8-bit cut before them).
+    SwsContext* sws = sws_getContext(srcW, srcH, fmt, dstW, dstH, AV_PIX_FMT_RGB48LE,
+                                     SWS_BILINEAR, nullptr, nullptr, nullptr);
+    if (!sws) return false;
+    const int srcRange = frame.color_range == AVCOL_RANGE_JPEG ? 1 : 0;
+    sws_setColorspaceDetails(sws, sws_getCoefficients(hdr.bt2020 ? SWS_CS_BT2020 : SWS_CS_ITU709),
+                             srcRange, sws_getCoefficients(SWS_CS_DEFAULT), 1, 0, 1 << 16, 1 << 16);
+    std::vector<uint8_t> rgb48(static_cast<size_t>(dstW) * static_cast<size_t>(dstH) * 6);
+    uint8_t* dst[4] = {rgb48.data(), nullptr, nullptr, nullptr};
+    int stride[4] = {dstW * 6, 0, 0, 0};
+    sws_scale(sws, frame.data, frame.linesize, 0, srcH, dst, stride);
+    sws_freeContext(sws);
+    const float* curves = hdrCurvesCached(hdr, gain);
+    const size_t pixels = static_cast<size_t>(dstW) * static_cast<size_t>(dstH);
+    outRgba.resize(pixels * 4);
+    for (size_t i = 0; i < pixels; ++i) {
+        float rgb[3] = {
+            static_cast<float>(rgb48[i * 6] | (rgb48[i * 6 + 1] << 8)) * (1.0f / 65535.0f),
+            static_cast<float>(rgb48[i * 6 + 2] | (rgb48[i * 6 + 3] << 8)) * (1.0f / 65535.0f),
+            static_cast<float>(rgb48[i * 6 + 4] | (rgb48[i * 6 + 5] << 8)) * (1.0f / 65535.0f),
+        };
+        hdrToSdrCurves(rgb, curves, hdr);
+        for (int c = 0; c < 3; ++c) {
+            outRgba[i * 4 + static_cast<size_t>(c)] =
+                static_cast<uint8_t>(std::lround(std::clamp(rgb[c], 0.0f, 1.0f) * 255.0f));
+        }
+        outRgba[i * 4 + 3] = 255;
+    }
+    return true;
 }
 
 }  // namespace pixelvr

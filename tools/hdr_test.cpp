@@ -33,6 +33,7 @@ extern "C" {
 #include <libavutil/frame.h>
 #include <libavutil/mastering_display_metadata.h>
 #include <libavutil/rational.h>
+#include <libswscale/swscale.h>
 }
 #endif
 
@@ -456,6 +457,249 @@ void dolbyUnitTests() {
     expectTrue("no record: not blocked", !hdrDolbyVisionNoBaseRecord(nullptr, 0));
 }
 
+// ---- The CPU picture paths (docs/HDR_TO_SDR.md section 1) -------------------------------------
+
+void pictureTagUnitTests() {
+    AVFormatContext* fmt = avformat_alloc_context();
+    AVStream* st = avformat_new_stream(fmt, nullptr);
+    AVFrame* f = av_frame_alloc();
+    AVCodecParameters* par = st->codecpar;
+
+    // hdrMayCarrySei: only HEVC that looks HDR-ish scans; SDR BT.709 never does.
+    par->codec_id = AV_CODEC_ID_HEVC;
+    par->color_trc = AVCOL_TRC_SMPTE2084;
+    expectTrue("HEVC PQ scans", hdrMayCarrySei(par));
+    par->color_trc = AVCOL_TRC_BT2020_10;
+    expectTrue("HEVC bt2020-10 scans", hdrMayCarrySei(par));
+    par->color_trc = AVCOL_TRC_BT709;
+    expectTrue("HEVC BT.709 never scans", !hdrMayCarrySei(par));
+    par->color_trc = AVCOL_TRC_UNSPECIFIED;
+    par->format = AV_PIX_FMT_YUV420P;
+    expectTrue("HEVC untagged 8-bit never scans", !hdrMayCarrySei(par));
+    par->format = AV_PIX_FMT_YUV420P10LE;
+    expectTrue("HEVC untagged 10-bit scans", hdrMayCarrySei(par));
+    par->codec_id = AV_CODEC_ID_H264;
+    par->color_trc = AVCOL_TRC_SMPTE2084;
+    expectTrue("H.264 never scans", !hdrMayCarrySei(par));
+
+    // hdrSeiLenSize: hvcC extradata byte 21 holds the NAL length size minus one.
+    par->codec_id = AV_CODEC_ID_HEVC;
+    uint8_t ex[23] = {};
+    ex[0] = 1;
+    ex[21] = 3;
+    par->extradata = ex;
+    par->extradata_size = static_cast<int>(sizeof(ex));
+    expectInt("hvcC length size 4", hdrSeiLenSize(par), 4);
+    ex[21] = 0;
+    expectInt("hvcC length size 1", hdrSeiLenSize(par), 1);
+    par->extradata = nullptr;
+    par->extradata_size = 0;
+    expectInt("Annex B: length size 0", hdrSeiLenSize(par), 0);
+
+    // hdrPictureTags: the stream's tags, the SEI scan's findings, the frame's own, the peak.
+    par->color_trc = AVCOL_TRC_SMPTE2084;
+    par->color_primaries = AVCOL_PRI_BT2020;
+    par->format = AV_PIX_FMT_YUV420P10LE;
+    f->color_trc = AVCOL_TRC_UNSPECIFIED;
+    f->color_primaries = AVCOL_PRI_UNSPECIFIED;
+    HdrSeiScan scan;
+    HdrInfo h = hdrPictureTags(*st, *f, scan);
+    expectTransfer("picture tags: stream PQ", h, HdrInfo::Transfer::Pq);
+    expectTrue("picture tags: BT.2020", h.bt2020);
+    expectInt("picture tags: no peak anywhere", h.peak, 0);
+
+    scan.hlg = true;  // SEI 147 wins over the header
+    par->color_trc = AVCOL_TRC_BT2020_10;
+    h = hdrPictureTags(*st, *f, scan);
+    expectTransfer("picture tags: SEI 147 says HLG", h, HdrInfo::Transfer::Hlg);
+    scan.hlg = false;
+
+    scan.maxCll = 1500;
+    scan.masteringMax = 1000;
+    h = hdrPictureTags(*st, *f, scan);
+    expectInt("picture tags: the SEI peak (the smaller)", h.peak, 1000);
+    scan = HdrSeiScan{};
+
+    // The peak in the frame's side data when the stream had none (the stream says PQ again).
+    par->color_trc = AVCOL_TRC_SMPTE2084;
+    AVFrameSideData* sd =
+        av_frame_new_side_data(f, AV_FRAME_DATA_CONTENT_LIGHT_LEVEL, sizeof(AVContentLightMetadata));
+    auto* clm = reinterpret_cast<AVContentLightMetadata*>(sd->data);
+    clm->MaxCLL = 800;
+    clm->MaxFALL = 400;
+    h = hdrPictureTags(*st, *f, scan);
+    expectInt("picture tags: the frame's side-data peak", h.peak, 800);
+    av_frame_unref(f);
+
+    // Dolby Vision without a base layer: not converted, whatever the other tags say.
+    AVDOVIDecoderConfigurationRecord r{};
+    r.dv_profile = 5;
+    r.dv_bl_signal_compatibility_id = 0;
+    AVPacketSideData* psd = av_packet_side_data_new(&par->coded_side_data, &par->nb_coded_side_data,
+                                                    AV_PKT_DATA_DOVI_CONF, sizeof(r), 0);
+    std::memcpy(psd->data, &r, sizeof(r));
+    h = hdrPictureTags(*st, *f, scan);
+    expectTransfer("picture tags: DV without a base layer is not converted", h, HdrInfo::Transfer::None);
+
+    av_frame_free(&f);
+    avformat_free_context(fmt);
+}
+
+// A 10-bit grey ramp: column x holds the signal E' = x / (w - 1) as luma (limited range 64..940,
+// or full range 0..1023 when `full`), neutral chroma. Vertically uniform.
+AVFrame* greyRamp10(int w, int h, bool full) {
+    AVFrame* f = av_frame_alloc();
+    f->format = AV_PIX_FMT_YUV420P10LE;
+    f->width = w;
+    f->height = h;
+    f->color_range = full ? AVCOL_RANGE_JPEG : AVCOL_RANGE_MPEG;
+    if (av_frame_get_buffer(f, 32) < 0) {
+        av_frame_free(&f);
+        return nullptr;
+    }
+    const int lo = full ? 0 : 64, hi = full ? 1023 : 940;
+    for (int y = 0; y < h; ++y) {
+        uint8_t* row = f->data[0] + y * f->linesize[0];
+        for (int x = 0; x < w; ++x) {
+            const uint16_t v = static_cast<uint16_t>(
+                std::lround(lo + (hi - lo) * (static_cast<double>(x) / (w - 1))));
+            row[2 * x] = static_cast<uint8_t>(v & 0xFF);
+            row[2 * x + 1] = static_cast<uint8_t>(v >> 8);
+        }
+    }
+    for (int p = 1; p < 3; ++p) {
+        for (int y = 0; y < h / 2; ++y) {
+            uint8_t* row = f->data[p] + y * f->linesize[p];
+            for (int x = 0; x < w / 2; ++x) {
+                row[2 * x] = 0;      // 512, neutral
+                row[2 * x + 1] = 2;
+            }
+        }
+    }
+    return f;
+}
+
+void scaleTests() {
+    const int w = 64, h = 64;
+    HdrInfo pq;
+    pq.transfer = HdrInfo::Transfer::Pq;
+    pq.bt2020 = true;
+    pq.peak = 1000;
+
+    // SDR: the helper's output is bit for bit the plain sws_scale call.
+    {
+        AVFrame* f = av_frame_alloc();
+        f->format = AV_PIX_FMT_YUV420P;
+        f->width = w;
+        f->height = h;
+        if (av_frame_get_buffer(f, 32) < 0) {
+            expectTrue("the SDR frame was made", false);
+            av_frame_free(&f);
+        } else {
+            for (int y = 0; y < h; ++y)
+                for (int x = 0; x < w; ++x)
+                    f->data[0][y * f->linesize[0] + x] = static_cast<uint8_t>(16 + ((x * 7 + y * 3) % 210));
+            for (int p = 1; p < 3; ++p)
+                for (int y = 0; y < h / 2; ++y)
+                    for (int x = 0; x < w / 2; ++x)
+                        f->data[p][y * f->linesize[p] + x] =
+                            static_cast<uint8_t>(64 + ((x * 5 + y * 11 + p * 40) % 160));
+            std::vector<uint8_t> got;
+            expectTrue("SDR scale runs", scaleVideoToRgba(*f, w, h, w, h, HdrInfo{}, 1.0f, got));
+            SwsContext* sws = sws_getContext(w, h, AV_PIX_FMT_YUV420P, w, h, AV_PIX_FMT_RGBA,
+                                             SWS_BILINEAR, nullptr, nullptr, nullptr);
+            std::vector<uint8_t> want(static_cast<size_t>(w) * h * 4, 0);
+            uint8_t* dst[4] = {want.data(), nullptr, nullptr, nullptr};
+            int stride[4] = {w * 4, 0, 0, 0};
+            sws_scale(sws, f->data, f->linesize, 0, h, dst, stride);
+            sws_freeContext(sws);
+            expectTrue("SDR scale is bit for bit the plain call", got == want);
+            av_frame_free(&f);
+        }
+    }
+
+    // HDR, limited and full range: byte for byte the design's steps (RGB48 with the source's
+    // matrix and range, then the curves), and within 2 codes of the exact conversion.
+    for (const bool full : {false, true}) {
+        AVFrame* f = greyRamp10(w, h, full);
+        expectTrue("the ramp frame was made", f != nullptr);
+        if (!f) continue;
+        std::vector<uint8_t> got;
+        expectTrue("HDR scale runs", scaleVideoToRgba(*f, w, h, w, h, pq, 1.0f, got));
+        SwsContext* sws = sws_getContext(w, h, AV_PIX_FMT_YUV420P10LE, w, h, AV_PIX_FMT_RGB48LE,
+                                         SWS_BILINEAR, nullptr, nullptr, nullptr);
+        sws_setColorspaceDetails(sws, sws_getCoefficients(SWS_CS_BT2020), full ? 1 : 0,
+                                 sws_getCoefficients(SWS_CS_DEFAULT), 1, 0, 1 << 16, 1 << 16);
+        std::vector<uint8_t> rgb48(static_cast<size_t>(w) * h * 6);
+        uint8_t* dst[4] = {rgb48.data(), nullptr, nullptr, nullptr};
+        int stride[4] = {w * 6, 0, 0, 0};
+        sws_scale(sws, f->data, f->linesize, 0, h, dst, stride);
+        sws_freeContext(sws);
+        std::vector<float> curves(kHdrCurveSize * 4);
+        hdrBuildCurves(curves.data(), pq, 1.0f);
+        bool same = got.size() == static_cast<size_t>(w) * h * 4;
+        bool grey = true, monotonic = true, near = true, rangeOk = true;
+        int prev = -1;
+        for (int i = 0; i < w * h; ++i) {
+            float signal[3] = {
+                static_cast<float>(rgb48[i * 6] | (rgb48[i * 6 + 1] << 8)) * (1.0f / 65535.0f),
+                static_cast<float>(rgb48[i * 6 + 2] | (rgb48[i * 6 + 3] << 8)) * (1.0f / 65535.0f),
+                static_cast<float>(rgb48[i * 6 + 4] | (rgb48[i * 6 + 5] << 8)) * (1.0f / 65535.0f),
+            };
+            // The range expansion itself, absolutely: column x holds the signal x / (w - 1) (both
+            // ranges), and the RGB48 intermediate must carry it (sws's rounding stays under 0.01).
+            const double trueSignal = static_cast<double>(i % w) / (w - 1);
+            for (int c = 0; c < 3; ++c)
+                if (std::fabs(signal[c] - trueSignal) > 0.01) rangeOk = false;
+            float viaCurves[3] = {signal[0], signal[1], signal[2]};
+            hdrToSdrCurves(viaCurves, curves.data(), pq);
+            float exact[3] = {signal[0], signal[1], signal[2]};
+            hdrToSdr(exact, pq, 1.0f);
+            for (int c = 0; c < 3; ++c) {
+                const int wantCurve = static_cast<int>(std::lround(std::clamp(viaCurves[c], 0.0f, 1.0f) * 255.0f));
+                if (got[i * 4 + c] != wantCurve) same = false;
+                const int wantExact = static_cast<int>(std::lround(std::clamp(exact[c], 0.0f, 1.0f) * 255.0f));
+                if (std::abs(static_cast<int>(got[i * 4 + c]) - wantExact) > 2) near = false;
+            }
+            if (got[i * 4 + 3] != 255) same = false;
+            if (std::abs(static_cast<int>(got[i * 4]) - static_cast<int>(got[i * 4 + 1])) > 1 ||
+                std::abs(static_cast<int>(got[i * 4 + 1]) - static_cast<int>(got[i * 4 + 2])) > 1) grey = false;
+            if (i < w) {  // the first row: the ramp never goes down
+                if (prev >= 0 && got[i * 4] < prev) monotonic = false;
+                prev = got[i * 4];
+            }
+        }
+        char what[64];
+        std::snprintf(what, sizeof(what), "HDR scale %s range: the design's steps byte for byte",
+                      full ? "full" : "limited");
+        expectTrue(what, same);
+        std::snprintf(what, sizeof(what), "HDR scale %s range: within 2 codes of the exact conversion",
+                      full ? "full" : "limited");
+        expectTrue(what, near);
+        std::snprintf(what, sizeof(what), "HDR scale %s range: grey stays grey", full ? "full" : "limited");
+        expectTrue(what, grey);
+        std::snprintf(what, sizeof(what), "HDR scale %s range: the ramp never goes down",
+                      full ? "full" : "limited");
+        expectTrue(what, monotonic);
+        std::snprintf(what, sizeof(what), "HDR scale %s range: the signal reaches the curves unchanged",
+                      full ? "full" : "limited");
+        expectTrue(what, rangeOk);
+        av_frame_free(&f);
+    }
+
+    // The curve cache: same key, same curves; another gain rebuilds them; deterministic.
+    const float* c1 = hdrCurvesCached(pq, 1.0f);
+    const float* c2 = hdrCurvesCached(pq, 1.0f);
+    expectTrue("the curves are kept per key", c1 == c2);
+    const std::vector<float> v1(c1, c1 + kHdrCurveSize * 4);
+    const float* c3 = hdrCurvesCached(pq, 1.5f);
+    const std::vector<float> v3(c3, c3 + kHdrCurveSize * 4);
+    expectTrue("another gain changes the curves", v1 != v3);
+    const float* c4 = hdrCurvesCached(pq, 1.0f);
+    const std::vector<float> v4(c4, c4 + kHdrCurveSize * 4);
+    expectTrue("rebuilding is deterministic", v1 == v4);
+}
+
 // ---- Generated clips -------------------------------------------------------------------------
 
 bool run(const std::string& cmd) {
@@ -592,6 +836,8 @@ int main(int argc, char** argv) {
     scanUnitTests();
     frameTagUnitTests();
     dolbyUnitTests();
+    pictureTagUnitTests();
+    scaleTests();
     if (!workDir.empty()) {
         if (std::system("command -v ffmpeg >/dev/null 2>&1") != 0) {
             std::printf("SKIP no ffmpeg, cannot make the clips\n");

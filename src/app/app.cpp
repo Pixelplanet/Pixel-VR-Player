@@ -1369,6 +1369,10 @@ void App::pollMediaOpens(std::chrono::steady_clock::time_point now) {
         sc.opening = false;
         sc.openState.store(MediaOpenResult::Pending, std::memory_order_relaxed);
         sc.open = result == MediaOpenResult::Opened;
+        if (sc.open && sc.engine.hdrTags().active()) {
+            // A thumbnail cached before the HDR conversion would stay pale: it is made again once.
+            thumbnailCache_.noteHdrVideoOpened(sc.path);
+        }
         const auto playlist = std::move(sc.playlistOpen);
         if (result == MediaOpenResult::PlaylistReady) {
             // Start the queue before attempting its first track. All track opens then share

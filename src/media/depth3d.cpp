@@ -76,6 +76,8 @@ inline float sampleDepthBilinear(const uint16_t* depth, int w, int h, float u, f
            (d01 * (1.0f - ax) + d11 * ax) * ay;
 }
 
+}  // namespace
+
 #ifdef PIXELVR_HAVE_NCNN_DEPTH
 
 // Single-pass direct downscale from NV12 to 512x288 planar RGB float [0, 1]
@@ -111,6 +113,10 @@ bool nv12ToModelInput(const Nv12Frame& frame, ncnn::Mat& in, std::vector<float>&
 
     const float scaleX = static_cast<float>(frame.width) / static_cast<float>(kDepth3DWidth);
     const float scaleY = static_cast<float>(frame.height) / static_cast<float>(kDepth3DHeight);
+    // HDR frames go through the conversion curves per model pixel, so the depth model sees the
+    // picture the screen shows (docs/HDR_TO_SDR.md). SDR frames are untouched.
+    const bool hdrOn = frame.hdr.active();
+    const float* hdrCurves = hdrOn ? hdrCurvesCached(frame.hdr, frame.hdrGain) : nullptr;
     const int srcW = frame.width;
     const int srcH = frame.height;
     const int uvH = srcH / 2;
@@ -153,9 +159,16 @@ bool nv12ToModelInput(const Nv12Frame& frame, ncnn::Mat& in, std::vector<float>&
             const float cb = fullRange ? (cb0 * (1.0f / 255.0f) - 0.5f) : ((cb0 - 128.0f) * (1.0f / 224.0f));
             const float cr = fullRange ? (cr0 * (1.0f / 255.0f) - 0.5f) : ((cr0 - 128.0f) * (1.0f / 224.0f));
 
-            const float r = std::clamp(yy + c0 * cr, 0.0f, 1.0f);
-            const float g = std::clamp(yy + c1 * cb + c2 * cr, 0.0f, 1.0f);
-            const float b = std::clamp(yy + c3 * cb, 0.0f, 1.0f);
+            float r = std::clamp(yy + c0 * cr, 0.0f, 1.0f);
+            float g = std::clamp(yy + c1 * cb + c2 * cr, 0.0f, 1.0f);
+            float b = std::clamp(yy + c3 * cb, 0.0f, 1.0f);
+            if (hdrOn) {
+                float px[3] = {r, g, b};
+                hdrToSdrCurves(px, hdrCurves, frame.hdr);
+                r = px[0];
+                g = px[1];
+                b = px[2];
+            }
 
             const size_t idx = dstRow + static_cast<size_t>(dx);
             chR[idx] = r;
@@ -166,6 +179,8 @@ bool nv12ToModelInput(const Nv12Frame& frame, ncnn::Mat& in, std::vector<float>&
     }
     return true;
 }
+
+namespace {
 
 bool rgba512ToModelInput(const std::vector<uint8_t>& rgba, ncnn::Mat& in, std::vector<float>& luma) {
     const size_t pixels = static_cast<size_t>(kDepth3DWidth) * kDepth3DHeight;

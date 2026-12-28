@@ -39,6 +39,7 @@ extern "C" {
 #include <libswscale/swscale.h>
 }
 #include "media/cover_art.hpp"
+#include "media/hdr_tags.hpp"
 #include "media/media_engine.hpp"
 #include "media/stereo_detect.hpp"
 #endif
@@ -149,20 +150,70 @@ struct DiskMetaHeader {
     double durationSec = 0.0;
 };
 
-// .meta files: the header ('PVR2': followed by the format hints), then the
-// source file's path. Older files: 'PVRM' header, then the path or nothing.
+// .meta files: the header, then the format hints, then (from 'PVR3') the HDR mark, then the
+// source file's path. Older files: 'PVR2' (no mark), 'PVRM' (the header, then the path or
+// nothing). A reader that does not know 'PVR3' refuses the file, so the thumbnail is made again,
+// never misread (the path is read as the bytes after the hints, so extra bytes in front of it
+// would corrupt it).
 constexpr uint32_t kMetaMagicV1 = 0x5056524D;  // 'PVRM'
 constexpr uint32_t kMetaMagicV2 = 0x32525650;  // 'PVR2'
+constexpr uint32_t kMetaMagicV3 = 0x33525650;  // 'PVR3': the HDR mark after the hints
 struct DiskMetaHints {
     int32_t projection = -1;
     int32_t stereo = -1;
 };
+// Written after the hints in a 'PVR3' file: 1 = made by a build with the HDR conversion.
+struct DiskMetaHdrMark {
+    int32_t hdr = 0;
+};
+
+// The bytes a reader skips before the source path, by magic (unknown magic: as 'PVRM' today).
+static std::streamoff metaPathOffset(uint32_t magic) {
+    if (magic == kMetaMagicV3) return sizeof(DiskMetaHeader) + sizeof(DiskMetaHints) + sizeof(DiskMetaHdrMark);
+    if (magic == kMetaMagicV2) return sizeof(DiskMetaHeader) + sizeof(DiskMetaHints);
+    return sizeof(DiskMetaHeader);
+}
+
+// Reads the header, the hints and (from 'PVR3') the HDR mark from a .meta stream at its start.
+// False when the magic is unknown or a read fails; `mark` stays 0 for 'PVR2' files.
+static bool readMetaStream(std::istream& in, DiskMetaHeader& hdr, DiskMetaHints& hints, int& mark) {
+    mark = 0;
+    if (!in.read(reinterpret_cast<char*>(&hdr), sizeof(hdr))) return false;
+    if (hdr.magic != kMetaMagicV2 && hdr.magic != kMetaMagicV3) return false;
+    if (!in.read(reinterpret_cast<char*>(&hints), sizeof(hints))) return false;
+    if (hdr.magic == kMetaMagicV3) {
+        DiskMetaHdrMark m{};
+        if (!in.read(reinterpret_cast<char*>(&m), sizeof(m))) return false;
+        mark = m.hdr;
+    }
+    return true;
+}
+
+// The same from a .meta file's bytes in memory (vault entries are decrypted first).
+static bool readMetaFields(const char* data, size_t size, DiskMetaHeader& hdr, DiskMetaHints& hints, int& mark) {
+    if (size < sizeof(DiskMetaHeader) + sizeof(DiskMetaHints)) return false;
+    std::memcpy(&hdr, data, sizeof(hdr));
+    if (hdr.magic != kMetaMagicV2 && hdr.magic != kMetaMagicV3) return false;
+    std::memcpy(&hints, data + sizeof(hdr), sizeof(hints));
+    mark = 0;
+    if (hdr.magic == kMetaMagicV3) {
+        if (size < sizeof(DiskMetaHeader) + sizeof(DiskMetaHints) + sizeof(DiskMetaHdrMark)) return false;
+        DiskMetaHdrMark m{};
+        std::memcpy(&m, data + sizeof(hdr) + sizeof(hints), sizeof(m));
+        mark = m.hdr;
+    }
+    return true;
+}
+
 static void writeMeta(const std::string& metaFile, const ThumbnailCache::MediaMeta& meta, const std::string& sourcePath) {
-    const DiskMetaHeader hdr{kMetaMagicV2, meta.width, meta.height, meta.fps, meta.durationSec};
+    const uint32_t magic = meta.hdrMark ? kMetaMagicV3 : kMetaMagicV2;
+    const DiskMetaHeader hdr{magic, meta.width, meta.height, meta.fps, meta.durationSec};
     const DiskMetaHints hints{meta.projectionHint, meta.stereoHint};
+    const DiskMetaHdrMark mark{meta.hdrMark};
     std::ofstream out(metaFile, std::ios::binary | std::ios::trunc);
     out.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
     out.write(reinterpret_cast<const char*>(&hints), sizeof(hints));
+    if (magic == kMetaMagicV3) out.write(reinterpret_cast<const char*>(&mark), sizeof(mark));
     out.write(sourcePath.data(), static_cast<std::streamsize>(sourcePath.size()));
 }
 
@@ -228,7 +279,7 @@ static void pruneThumbnails(const std::string& dir) {
             std::ifstream in(meta, std::ios::binary);
             uint32_t magic = 0;
             in.read(reinterpret_cast<char*>(&magic), sizeof(magic));
-            in.seekg(sizeof(DiskMetaHeader) + (magic == kMetaMagicV2 ? sizeof(DiskMetaHints) : 0));
+            in.seekg(metaPathOffset(magic));
             source.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
         }
         bool drop;
@@ -973,10 +1024,16 @@ bool ThumbnailCache::extractThumbnailAndMeta(const std::string& videoPath,
     // it takes the next I picture when the stream uses one reference frame, else none comes out, as before
     // the keyframe-only decoder), and when none came out at all, once more from the start like that.
     const bool h264 = st->codecpar->codec_id == AV_CODEC_ID_H264;
+    // The HDR SEI messages (the peak, HLG) ride in the packets: the ones read on the way to the
+    // keyframe are scanned, as the engine does at open. SDR BT.709 never scans.
+    const bool scanHdrSei = hdrMayCarrySei(st->codecpar);
+    const int hdrLenSize = scanHdrSei ? hdrSeiLenSize(st->codecpar) : 0;
+    HdrSeiScan hdrSei;
     auto decodeAttempt = [&]() {
         int packetsRead = 0;
         while (packetsRead < 300 && av_read_frame(fmt, pkt) >= 0) {
             if (pkt->stream_index == vIdx) {
+                if (scanHdrSei) hdrScanPacket(pkt->data, static_cast<size_t>(pkt->size), hdrLenSize, hdrSei);
                 if (++packetsRead > 50 && h264) ctx->skip_frame = AVDISCARD_DEFAULT;
                 if (!slot.take()) {
                     av_packet_unref(pkt);
@@ -1090,16 +1147,10 @@ bool ThumbnailCache::extractThumbnailAndMeta(const std::string& videoPath,
             outW = turned ? fh : fw;
             outH = turned ? fw : fh;
         }
-        SwsContext* sws = sws_getContext(
-            srcW, srcH, static_cast<AVPixelFormat>(frame->format),
-            outW, outH, AV_PIX_FMT_RGBA,
-            SWS_BILINEAR, nullptr, nullptr, nullptr);
-        if (sws) {
-            std::vector<uint8_t> scaled(static_cast<std::size_t>(outW) * outH * 4);
-            uint8_t* dstData[4] = {scaled.data(), nullptr, nullptr, nullptr};
-            int dstLinesize[4] = {outW * 4, 0, 0, 0};
-            sws_scale(sws, frame->data, frame->linesize, 0, srcH, dstData, dstLinesize);
-            sws_freeContext(sws);
+        // The HDR tags of this frame (thumbnails are always converted, at Normal: they are cached).
+        const HdrInfo hdr = hdrPictureTags(*st, *frame, hdrSei);
+        std::vector<uint8_t> scaled;
+        if (scaleVideoToRgba(*frame, srcW, srcH, outW, outH, hdr, 1.0f, scaled)) {
             int w = outW, h = outH;
             if (orient != 1) {
                 std::vector<uint8_t> up;
@@ -1124,6 +1175,7 @@ bool ThumbnailCache::extractThumbnailAndMeta(const std::string& videoPath,
             }
             outRgba = std::move(scaled);
             ok = static_cast<int>(outRgba.size()) == kThumbW * kThumbH * 4;
+            if (ok) outMeta.hdrMark = 1;  // made by a build with the HDR conversion
         }
     }
 
@@ -1201,18 +1253,17 @@ static bool loadMosaicFile(const std::string& base, bool vault, std::vector<uint
         metaBytes.swap(plainMeta);
     }
     if (pixels.size() != kThumbBytes) return false;
-    if (metaBytes.size() < sizeof(DiskMetaHeader) + sizeof(DiskMetaHints)) return false;
     DiskMetaHeader hdr{};
     DiskMetaHints hints{};
-    std::memcpy(&hdr, metaBytes.data(), sizeof(hdr));
-    std::memcpy(&hints, metaBytes.data() + sizeof(hdr), sizeof(hints));
-    if (hdr.magic != kMetaMagicV2) return false;
+    int mark = 0;
+    if (!readMetaFields(reinterpret_cast<const char*>(metaBytes.data()), metaBytes.size(), hdr, hints, mark)) return false;
     meta.width = hdr.width;
     meta.height = hdr.height;
     meta.fps = hdr.fps;
     meta.durationSec = hdr.durationSec;
     meta.projectionHint = hints.projection;
     meta.stereoHint = hints.stereo;
+    meta.hdrMark = mark;
     // (A mosaic whose largest video's thumbnail was not known yet was saved with no size: its info is
     // not ready, though the picture is.)
     meta.ready = hdr.width > 0 && hdr.height > 0;
@@ -1275,25 +1326,27 @@ void ThumbnailCache::handlePrivate(const std::string& path) {
     const std::string base = dir + "/" + std::to_string(fnv1a64(key));
     MediaMeta meta{};
     auto parseMeta = [&](const std::string& plain) {
-        if (plain.size() < sizeof(DiskMetaHeader) + sizeof(DiskMetaHints)) return;
         DiskMetaHeader hdr{};
         DiskMetaHints hints{};
-        std::memcpy(&hdr, plain.data(), sizeof(hdr));
-        std::memcpy(&hints, plain.data() + sizeof(hdr), sizeof(hints));
-        if (hdr.magic != kMetaMagicV2) return;
+        int mark = 0;
+        if (!readMetaFields(plain.data(), plain.size(), hdr, hints, mark)) return;
         meta.width = hdr.width;
         meta.height = hdr.height;
         meta.fps = hdr.fps;
         meta.durationSec = hdr.durationSec;
         meta.projectionHint = hints.projection;
         meta.stereoHint = hints.stereo;
+        meta.hdrMark = mark;
         meta.ready = true;
     };
     auto saveMeta = [&] {
-        const DiskMetaHeader hdr{kMetaMagicV2, meta.width, meta.height, meta.fps, meta.durationSec};
+        const uint32_t magic = meta.hdrMark ? kMetaMagicV3 : kMetaMagicV2;
+        const DiskMetaHeader hdr{magic, meta.width, meta.height, meta.fps, meta.durationSec};
         const DiskMetaHints hints{meta.projectionHint, meta.stereoHint};
+        const DiskMetaHdrMark mark{meta.hdrMark};
         std::string plain(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
         plain.append(reinterpret_cast<const char*>(&hints), sizeof(hints));
+        if (magic == kMetaMagicV3) plain.append(reinterpret_cast<const char*>(&mark), sizeof(mark));
         std::string blob;
         if (vaultcrypto::encryptBlob(plain, blob)) writeBytes(base + ".meta", blob);
     };
@@ -1394,7 +1447,12 @@ static void dropVrThumbnailsOnce(const std::string& dir, bool vault, const std::
             DiskMetaHeader hdr{};
             if (!in.read(reinterpret_cast<char*>(&hdr), sizeof(hdr))) continue;
             DiskMetaHints hints{};
-            if (hdr.magic == kMetaMagicV2 && !in.read(reinterpret_cast<char*>(&hints), sizeof(hints))) continue;
+            if ((hdr.magic == kMetaMagicV2 || hdr.magic == kMetaMagicV3) &&
+                !in.read(reinterpret_cast<char*>(&hints), sizeof(hints))) continue;
+            if (hdr.magic == kMetaMagicV3) {  // the HDR mark sits between the hints and the path
+                DiskMetaHdrMark mark{};
+                if (!in.read(reinterpret_cast<char*>(&mark), sizeof(mark))) continue;
+            }
             std::string source((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
             if (const std::size_t slash = source.find_last_of('/'); slash != std::string::npos) source = source.substr(slash + 1);
             drop = hints.projection > 0 || vrNameIsImmersive(source);
@@ -1449,9 +1507,18 @@ void ThumbnailCache::workerLoop() {
         {
             std::unique_lock<std::mutex> lk(mutex_);
             cv_.wait(lk, [this] {
-                return stop_.load() || !localRemoveQueue_.empty() || !localMosaicQueue_.empty() || !queue_.empty();
+                return stop_.load() || !localRemoveQueue_.empty() || !localMosaicQueue_.empty() ||
+                       !hdrCheckQueue_.empty() || !queue_.empty();
             });
             if (stop_.load()) break;
+            if (!hdrCheckQueue_.empty()) {
+                // An opened HDR video: its cached entry may predate the conversion (quick disk read).
+                const std::string p = hdrCheckQueue_.front();
+                hdrCheckQueue_.pop_front();
+                lk.unlock();
+                checkHdrMarkOnDisk(p);
+                continue;
+            }
             if (!localRemoveQueue_.empty()) {
                 // A folder that changed: its old mosaic on the disk is unused (deleted here, off the
                 // frame thread and without mutex_).
@@ -1477,10 +1544,11 @@ void ThumbnailCache::workerLoop() {
         {
             std::unique_lock<std::mutex> lk(mutex_);
             cv_.wait(lk, [this] {
-                return stop_.load() || !localRemoveQueue_.empty() || !localMosaicQueue_.empty() || !queue_.empty();
+                return stop_.load() || !localRemoveQueue_.empty() || !localMosaicQueue_.empty() ||
+                       !hdrCheckQueue_.empty() || !queue_.empty();
             });
             if (stop_.load()) break;
-            if (!localRemoveQueue_.empty() || !localMosaicQueue_.empty()) continue;  // (one arrived while this lock was taken)
+            if (!localRemoveQueue_.empty() || !localMosaicQueue_.empty() || !hdrCheckQueue_.empty()) continue;  // (one arrived while this lock was taken)
             path = queue_.front();
             queue_.pop_front();
             LocalAsk ask;
@@ -1543,14 +1611,15 @@ void ThumbnailCache::workerLoop() {
                     std::ifstream min(metaFile, std::ios::binary);
                     DiskMetaHeader hdr{};
                     DiskMetaHints hints{};
-                    if (min.read(reinterpret_cast<char*>(&hdr), sizeof(hdr)) && hdr.magic == kMetaMagicV2 &&
-                        min.read(reinterpret_cast<char*>(&hints), sizeof(hints))) {
+                    int mark = 0;
+                    if (readMetaStream(min, hdr, hints, mark)) {
                         meta.width = hdr.width;
                         meta.height = hdr.height;
                         meta.fps = hdr.fps;
                         meta.durationSec = hdr.durationSec;
                         meta.projectionHint = hints.projection;
                         meta.stereoHint = hints.stereo;
+                        meta.hdrMark = mark;
                         meta.ready = true;
                     }
                 }
@@ -1671,18 +1740,17 @@ std::string remoteBase(const std::string& cacheDir, const std::string& uri, long
     return slash == std::string::npos ? uri : uri.substr(slash + 1);
 }
 [[maybe_unused]] bool parseMetaBytes(const std::string& data, ThumbnailCache::MediaMeta& meta) {
-    if (data.size() < sizeof(DiskMetaHeader) + sizeof(DiskMetaHints)) return false;
     DiskMetaHeader hdr{};
     DiskMetaHints hints{};
-    std::memcpy(&hdr, data.data(), sizeof(hdr));
-    std::memcpy(&hints, data.data() + sizeof(hdr), sizeof(hints));
-    if (hdr.magic != kMetaMagicV2) return false;
+    int mark = 0;
+    if (!readMetaFields(data.data(), data.size(), hdr, hints, mark)) return false;
     meta.width = hdr.width;
     meta.height = hdr.height;
     meta.fps = hdr.fps;
     meta.durationSec = hdr.durationSec;
     meta.projectionHint = hints.projection;
     meta.stereoHint = hints.stereo;
+    meta.hdrMark = mark;
     meta.ready = true;
     return true;
 }
@@ -2778,6 +2846,53 @@ void ThumbnailCache::netMemberMade(const std::string& memberUri) {
         folder = it->second;
     }
     composeNetFolder(folder);
+}
+
+void ThumbnailCache::noteHdrVideoOpened(const std::string& path) {
+    if (path.empty() || isRemotePath(path)) return;  // (a share's entry is keyed by its listing)
+    {
+        std::lock_guard<std::mutex> lk(mutex_);
+        const auto m = metaCache_.find(path);
+        if (m != metaCache_.end() && m->second.hdrMark) return;  // made with the conversion
+        if (std::find(hdrCheckQueue_.begin(), hdrCheckQueue_.end(), path) != hdrCheckQueue_.end()) return;
+        hdrCheckQueue_.push_back(path);
+    }
+    cv_.notify_all();
+}
+
+// The worker: the disk entry of an opened HDR video is checked for the HDR mark. One that has
+// pixels but no mark predates the conversion and would stay pale: invalidated once, so it is made
+// again, converted (invalidate re-asks it and recomposes the folder card that shows it).
+void ThumbnailCache::checkHdrMarkOnDisk(const std::string& path) {
+    const bool vault = VaultManager::isPrivatePath(path);
+    if (vault && !vaultcrypto::hasKey()) return;
+    if (!vault && (path.empty() || path[0] != '/')) return;
+    std::string base;
+    if (vault) {
+        const std::string key = vaultcrypto::hasExtension(path) ? fs::path(path).filename().string() : path;
+        base = VaultManager::instance().thumbsDir() + "/" + std::to_string(fnv1a64(orientedKey(key, orientationFor(path))));
+    } else {
+        base = cacheDir_ + "/" + std::to_string(fnv1a64(orientedKey(path, orientationFor(path))));
+    }
+    std::error_code ec;
+    if (!fs::exists(base + ".rgba", ec)) return;  // nothing cached: the next request makes it converted
+    int mark = 0;
+    bool have = false;
+    if (vault) {
+        std::string blob, plain;
+        DiskMetaHeader hdr{};
+        DiskMetaHints hints{};
+        if (readBytes(base + ".meta", blob) && vaultcrypto::decryptBlob(blob, plain)) {
+            have = readMetaFields(plain.data(), plain.size(), hdr, hints, mark);
+        }
+    } else {
+        std::ifstream in(base + ".meta", std::ios::binary);
+        DiskMetaHeader hdr{};
+        DiskMetaHints hints{};
+        have = in && readMetaStream(in, hdr, hints, mark);
+    }
+    if (have && mark) return;  // made with the conversion
+    invalidate(path);
 }
 
 void ThumbnailCache::invalidate(const std::string& path, long long size, long long mtime) {

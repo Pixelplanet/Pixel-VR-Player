@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 struct AVFrame;
 struct AVStream;
@@ -48,5 +49,26 @@ struct HdrSeiScan {
 // scan in media_engine.cpp. Reads payloads 137 / 144 / 147; later payloads add to what earlier
 // ones found (both peak messages may appear).
 void hdrScanPacket(const uint8_t* data, size_t size, int lenSize, HdrSeiScan& out);
+
+// True when the stream may carry the HDR SEI messages and its packets are worth scanning (HEVC,
+// tagged PQ / HLG / "BT.2020 10-bit", or untagged 10-bit). SDR BT.709 never scans.
+bool hdrMayCarrySei(const AVCodecParameters* par);
+// The NAL length size of the stream's packets (hvcC extradata: 1..4); 0 = Annex B start codes.
+int hdrSeiLenSize(const AVCodecParameters* par);
+
+// The tags for a CPU picture of one decoded frame (thumbnail, hover preview): the stream's tags
+// with the SEI scan's findings (147 says HLG, the peak messages fill a missing peak), the frame's
+// own tags, and the peak from the frame's side data when the stream had none. Dolby Vision
+// without a base layer: none (not converted).
+HdrInfo hdrPictureTags(const AVStream& stream, const AVFrame& frame, const HdrSeiScan& scan);
+
+// Scales one decoded frame to dstW x dstH RGBA, as the CPU picture paths do. SDR frames (no PQ /
+// HLG tag) take the plain sws_scale call, unchanged, bit for bit. HDR frames go to RGB48 with the
+// source matrix and range set (sws_setColorspaceDetails), then through the curves, so the 10-bit
+// signal is not cut to 8 bits before the conversion (docs/HDR_TO_SDR.md section 1). `srcW` /
+// `srcH` are the source rectangle (a stereo frame's eye may be half of it). `gain` is the
+// brightness (1 = normal). False when the scale failed; outRgba is then left untouched.
+bool scaleVideoToRgba(const AVFrame& frame, int srcW, int srcH, int dstW, int dstH,
+                      const HdrInfo& hdr, float gain, std::vector<uint8_t>& outRgba);
 
 }  // namespace pixelvr

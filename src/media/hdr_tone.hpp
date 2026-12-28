@@ -37,6 +37,11 @@ void hdrToSdr(float rgb[3], const HdrInfo& hdr, float gain);
 inline constexpr int kHdrCurveSize = 1024;
 void hdrBuildCurves(float* out, const HdrInfo& hdr, float gain);
 
+// The curves for `hdr` at `gain` (kHdrCurveSize * 4 floats, as hdrBuildCurves makes them), built on
+// first use on this thread and kept until the key changes. The CPU picture paths run per frame or
+// per model pixel; rebuilding the curves every time would cost thousands of pow calls.
+const float* hdrCurvesCached(const HdrInfo& hdr, float gain);
+
 // The same conversion evaluated through the curves, as the GPU shaders do it (linear filtering
 // between entries). Used by the CPU picture paths so a thumbnail matches the screen, and by the
 // tests to compare the curves against the exact function. `curves`: what hdrBuildCurves made.

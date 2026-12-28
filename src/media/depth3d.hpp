@@ -16,6 +16,8 @@
 #include <thread>
 #include <vector>
 
+namespace ncnn { class Mat; }
+
 namespace pixelvr {
 
 inline constexpr int kDepth3DWidth = 512;
@@ -704,9 +706,16 @@ struct Nv12Frame {
     int colorspace = 1;
     bool fullRange = false;
     HdrInfo hdr;  // HDR tags (docs/HDR_TO_SDR.md); default none: never converted
+    float hdrGain = 1.0f;  // the brightness setting (1 = normal); stamped by the app
     double pts = 0.0;
     uint64_t serial = 0;
 };
+
+// The software 2D-to-3D input: one pass from NV12 to the model's 512x288 planar RGB float [0, 1]
+// plus the luma buffer for scene-cut detection. HDR frames (hdr.active()) go through the conversion
+// curves per model pixel at hdrGain, so the model sees the picture the screen shows
+// (docs/HDR_TO_SDR.md); SDR frames are untouched. Defined only with PIXELVR_HAVE_NCNN_DEPTH.
+bool nv12ToModelInput(const Nv12Frame& frame, ncnn::Mat& in, std::vector<float>& luma);
 
 // Output of Depth3DWorker: a normalized, comfort-shaped depth map ready for direct
 // R16_UNORM / R8_UNORM GPU upload (0 = far, 65535 = near). 512x288 for video; about
