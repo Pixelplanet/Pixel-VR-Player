@@ -911,6 +911,55 @@ void clipTests(const std::string& dir) {
         e.close();
     }
 }
+
+// A transport stream with B-frames: the scan of the first packets at open must go back to the very first
+// keyframe (a .ts is searched by decoding time, so the start time alone lands after it). A still picture:
+// the first one shown is the same as from the .mkv, and it is there at once, not at the next keyframe.
+void transportStreamTests(const std::string& dir) {
+    struct Clip { const char* name; const char* rate; const char* format; };
+    const Clip clips[] = {
+        {"ts24hdr", "24", "format=yuv420p10le,setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc"},
+        {"ts50sdr", "50", "format=yuv420p"},  // (the scan for frame-sequential 3D, from 40 fps on)
+        {"ts50hdr", "50", "format=yuv420p10le,setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc"},
+    };
+    for (const Clip& c : clips) {
+        const std::string base = dir + "/" + c.name;
+        const bool made =
+            run(std::string("ffmpeg -hide_banner -loglevel error -y -f lavfi -i testsrc2=size=320x180:rate=1:duration=1 -vf "
+                            "loop=loop=-1:size=1,fps=") + c.rate + "," + c.format +
+                " -t 5 -c:v libx265 -x265-params 'keyint=100:min-keyint=100:scenecut=0:bframes=4:log-level=error' " + base + ".mkv") &&
+            run("ffmpeg -hide_banner -loglevel error -y -i " + base + ".mkv -c copy " + base + ".ts") &&
+            run("ffmpeg -hide_banner -loglevel error -y -i " + base + ".mkv -c copy " + base + ".m2ts");
+        expectTrue((std::string(c.name) + ": the clips were made").c_str(), made);
+        if (!made) continue;
+        std::vector<uint8_t> want;
+        for (const char* ext : {".mkv", ".ts", ".m2ts"}) {
+            MediaEngine e;
+            VideoFrame f;
+            const bool open = e.open(base + ext);
+            e.setMuted(true);
+            const auto t0 = std::chrono::steady_clock::now();
+            while (open && f.serial == 0 && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(6)) {
+                e.latestFrame(f);
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+            const std::string what = std::string(c.name) + ext;
+            expectTrue((what + ": a frame arrived").c_str(), f.serial != 0 && !f.y.empty());
+            if (want.empty()) want.assign(f.y.begin(), f.y.end());
+            double diff = 255.0;
+            if (f.y.size() == want.size() && !want.empty()) {
+                diff = 0.0;
+                for (std::size_t i = 0; i < want.size(); ++i) diff += std::abs(static_cast<int>(f.y[i]) - want[i]);
+                diff /= static_cast<double>(want.size());
+            }
+            expectNear((what + ": the first picture is whole").c_str(), diff, 0.0, 1.5);
+            // (A .ts starts at about 1.4 s, a .m2ts too; the second keyframe is 2 s or more after the first.)
+            const double start = std::string(ext) == ".mkv" ? 0.0 : 1.4;
+            expectTrue((what + ": from the first keyframe on").c_str(), f.pts < start + 0.5);
+            e.close();
+        }
+    }
+}
 #endif  // PIXELVR_HAVE_MEDIA
 
 }  // namespace
@@ -936,6 +985,7 @@ int main(int argc, char** argv) {
             return 77;
         }
         clipTests(workDir);
+        transportStreamTests(workDir);
     }
 #endif
     if (render) {

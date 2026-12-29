@@ -341,8 +341,8 @@ part of the path. Instead the `.meta` magic becomes `PVR3` (was `PVR2`) with the
 not know `PVR3` refuses the file and the thumbnail is made again, which is safe. The mark is written for every newly
 made video thumbnail (not only HDR-sourced ones), so a re-made entry is never invalidated in a loop. When an HDR file is
 opened whose cached entry lacks the mark, `noteHdrVideoOpened` invalidates it once; folder mosaics follow when they are
-next made. Remote and share listings key their thumbnails by the listing, not the path, so that note does not cover
-them.
+next made. On a share the entry is keyed by its listing: it is checked in memory, so only when the file browser has read
+it since the start.
 
 ## 9. Tests (`tools/hdr_test.cpp` and `tools/hdr_render_test.cpp`, added to `tools/pool/test.sh`)
 

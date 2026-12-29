@@ -6831,6 +6831,18 @@ bool MediaEngine::open(const std::string& path, bool startPaused) {
         impl_->frameRate = av_q2d(av_guess_frame_rate(impl_->format, stream, nullptr));
         impl_->videoStartTime = stream->start_time != AV_NOPTS_VALUE ? stream->start_time * av_q2d(stream->time_base) : 0.0;
         PIXELVR_LOG_INFO("MediaEngine: source frame rate %.3f fps", impl_->frameRate);
+        // The scans below read the first packets, then go back to the start. A transport stream (.ts, .m2ts)
+        // is searched by decoding time, which lies before the first picture's time when there are B-frames:
+        // going back to the start time alone would land after the first keyframe, and the picture would be
+        // broken until the next one.
+        const auto noteDts = [](const AVPacket& pk, int64_t& first) {
+            if (pk.dts != AV_NOPTS_VALUE && (first == AV_NOPTS_VALUE || pk.dts < first)) first = pk.dts;
+        };
+        const auto backToStart = [&](int64_t firstDts) {
+            int64_t back = stream->start_time != AV_NOPTS_VALUE ? stream->start_time : 0;
+            if (firstDts != AV_NOPTS_VALUE) back = std::min(back, firstDts);
+            av_seek_frame(impl_->format, impl_->videoStream, back, AVSEEK_FLAG_BACKWARD);
+        };
         {
             // FS3D: the Matroska StereoMode (block_lr / block_rl), FFmpeg's stereo side data, or the name.
             bool fs = false, rightFirst = false;
@@ -6869,18 +6881,19 @@ bool MediaEngine::open(const std::string& path, bool startPaused) {
                 else if (ex && exn > 5 && !hevc && ex[0] == 1) lenSize = (ex[4] & 3) + 1;
                 AVPacket* pk = av_packet_alloc();
                 int videoPackets = 0, found = -1;
+                int64_t firstDts = AV_NOPTS_VALUE;
                 bool rf = false;
                 for (int k = 0; k < 120 && videoPackets < 12 && found < 0 && pk; ++k) {
                     if (av_read_frame(impl_->format, pk) < 0) break;
                     if (pk->stream_index == impl_->videoStream) {
                         ++videoPackets;
+                        noteDts(*pk, firstDts);
                         found = fpsei::scanPacket(pk->data, static_cast<size_t>(pk->size), lenSize, hevc, rf);
                     }
                     av_packet_unref(pk);
                 }
                 av_packet_free(&pk);
-                const int64_t back = stream->start_time != AV_NOPTS_VALUE ? stream->start_time : 0;
-                av_seek_frame(impl_->format, impl_->videoStream, back, AVSEEK_FLAG_BACKWARD);
+                backToStart(firstDts);
                 if (found == 1) {
                     fs = true;
                     rightFirst = rf;
@@ -6927,17 +6940,18 @@ bool MediaEngine::open(const std::string& path, bool startPaused) {
                 AVPacket* pk = av_packet_alloc();
                 HdrSeiScan scan;
                 int videoPackets = 0;
+                int64_t firstDts = AV_NOPTS_VALUE;
                 for (int k = 0; k < 120 && videoPackets < 12 && pk; ++k) {
                     if (av_read_frame(impl_->format, pk) < 0) break;
                     if (pk->stream_index == impl_->videoStream) {
                         ++videoPackets;
+                        noteDts(*pk, firstDts);
                         hdrScanPacket(pk->data, static_cast<size_t>(pk->size), lenSize, scan);
                     }
                     av_packet_unref(pk);
                 }
                 av_packet_free(&pk);
-                const int64_t back = stream->start_time != AV_NOPTS_VALUE ? stream->start_time : 0;
-                av_seek_frame(impl_->format, impl_->videoStream, back, AVSEEK_FLAG_BACKWARD);
+                backToStart(firstDts);
                 if (scan.hlg) hdrApplyHlgSei(impl_->streamHdr, hp);  // SEI 147 wins over the header
                 if (impl_->streamHdr.peak == 0 && scan.peak() > 0) {
                     impl_->streamHdr.peak = scan.peak();

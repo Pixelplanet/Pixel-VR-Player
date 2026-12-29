@@ -2851,7 +2851,18 @@ void ThumbnailCache::netMemberMade(const std::string& memberUri) {
 }
 
 void ThumbnailCache::noteHdrVideoOpened(const std::string& path) {
-    if (path.empty() || isRemotePath(path)) return;  // (a share's entry is keyed by its listing)
+    if (path.empty()) return;
+    if (isRemotePath(path)) {
+        // A share's entry is keyed by its listing: what the browser read of it says whether it has the mark.
+        // (Not read yet: left alone, or a good one would be fetched over the network again.)
+        {
+            std::lock_guard<std::mutex> lk(mutex_);
+            const auto m = metaCache_.find(path);
+            if (m == metaCache_.end() || m->second.hdrMark || !netHdrRemade_.insert(path).second) return;
+        }
+        invalidate(path);
+        return;
+    }
     {
         std::lock_guard<std::mutex> lk(mutex_);
         const auto m = metaCache_.find(path);

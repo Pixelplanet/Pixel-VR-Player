@@ -9,6 +9,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace pixelvr {
@@ -130,8 +131,8 @@ public:
 
     // A video that plays turned out to be HDR (the engine's tags). A thumbnail cached before the HDR
     // conversion carries no mark in its .meta and would stay pale: such an entry is dropped once and
-    // made again, converted (the check runs on the worker; nothing blocks). Local and vault paths
-    // only: a share's entry is keyed by its listing, and one made now is converted anyway.
+    // made again, converted (the check runs on the worker; nothing blocks). On a share only when
+    // the browser has read the entry (it is keyed by the listing).
     void noteHdrVideoOpened(const std::string& path);
 
     // Forgets (in memory) every vault item: vault paths and any encrypted file. On lock.
@@ -231,6 +232,7 @@ private:
     std::unordered_map<std::string, std::string> localMemberFolder_;
     std::deque<std::string> localMosaicQueue_;
     std::deque<std::string> hdrCheckQueue_;  // opened HDR videos whose cached .meta mark is checked
+    std::unordered_set<std::string> netHdrRemade_;  // on a share: made again for it, once per start
     std::deque<std::string> localRemoveQueue_;  // old mosaic / thumbnail files (their names without extension) for the worker to delete
     OrientationLookup orientationLookup_;
     int64_t netFoldersPrunedMs_ = 0;
