@@ -1,6 +1,7 @@
 #pragma once
 
 #include "media/cover_art.hpp"
+#include "media/hdr_tone.hpp"
 #include "media/lyrics.hpp"
 #include "media/stereo_detect.hpp"
 #include "util/chapter.hpp"
@@ -79,6 +80,7 @@ struct VideoFrame {
     std::vector<uint8_t> uv;  // interleaved CbCr, width * (height / 2)
     int colorspace = 1;       // AVColorSpace (1 = BT.709)
     bool fullRange = false;   // JPEG/full-range luma
+    HdrInfo hdr;              // HDR tags (docs/HDR_TO_SDR.md); default none: never converted
     double pts = 0.0;         // presentation time in seconds
     uint64_t serial = 0;      // 0 = no frame yet
     int64_t ptsTicks = std::numeric_limits<int64_t>::min();  // native video-stream timestamp, when known
@@ -99,6 +101,7 @@ struct DrmVideoFrame {
     int crop[4] = {0, 0, 0, 0};  // left, top, right, bottom padding
     int colorspace = 1;
     bool fullRange = false;
+    HdrInfo hdr;             // HDR tags (docs/HDR_TO_SDR.md); default none: never converted
     double pts = 0.0;
     uint64_t serial = 0;
     int64_t ptsTicks = std::numeric_limits<int64_t>::min();
@@ -335,6 +338,12 @@ public:
     bool audioOnly() const;
     // 3D / VR layout from the container's metadata (unknown = -1).
     FormatHint formatHint() const;
+    // Dolby Vision without a compatible base layer (profile 5 / 10): the picture is not converted
+    // and its colours are wrong; the app says so once (docs/HDR_TO_SDR.md section 7).
+    bool dolbyVisionNoBaseLayer() const;
+    // The stream's HDR tags at open (docs/HDR_TO_SDR.md section 6; the SEI scan may have corrected
+    // the transfer). The frames carry their own (hdrFrameTags); this is for the file as a whole.
+    HdrInfo hdrTags() const;
     // The file's chapters (MKV / MP4), sorted by start; empty when it has none.
     const ChapterList& chapters() const;
     const AudioTags& audioTags() const;  // title / artist / album (audio files)

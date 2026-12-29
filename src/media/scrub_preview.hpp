@@ -27,6 +27,9 @@ public:
     // Sets the clip to preview (empty path closes it). stereoMode: 0 mono,
     // 1 side-by-side, 2 top-bottom; stereo frames show the left/top eye only.
     void setSource(const std::string& path, int stereoMode);
+    // The HDR conversion for the previews (docs/HDR_TO_SDR.md): on/off and the brightness gain
+    // (1 = normal). A change re-decodes the slot on show at the next request. Default: on, normal.
+    void setHdrConversion(bool on, float gain);
     // Asks for a preview at `seconds`; cheap to call every frame.
     void request(double seconds);
     // Returns true once per new result and copies the kWidth x kHeight RGBA
@@ -42,6 +45,8 @@ private:
 
     std::string path_;
     int stereo_ = 0;
+    bool hdrOn_ = true;
+    float hdrGain_ = 1.0f;
     uint64_t sourceGen_ = 0;  // bumped by setSource so the worker reopens
     bool hasRequest_ = false;
     double requestSec_ = 0.0;

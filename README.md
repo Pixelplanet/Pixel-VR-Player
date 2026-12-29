@@ -28,7 +28,10 @@ pictures and slideshows, music, YouTube and a full web browser on floating scree
 > playback and background play, and an encrypted hidden vault. Native Valve
 > Steam Frame controller support (`XR_VALVE_frame_controller_interaction`) using
 > the runtime's own render model, with per-button animation on the model and
-> press-to-bind remapping.
+> press-to-bind remapping. HDR films (HDR10, HLG) are converted to proper SDR
+> colors while they play, so they no longer look pale and flat:
+> **Settings › Screens › Picture › Fix HDR Colors** turns it off, **HDR Brightness**
+> makes HDR films darker or brighter.
 
 ## Screenshots
 

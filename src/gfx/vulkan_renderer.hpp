@@ -7,6 +7,7 @@
 #include "gfx/stats_layer.hpp"
 #include "gfx/text_atlas.hpp"
 #include "media/depth3d.hpp"
+#include "media/hdr_tone.hpp"
 #include "ui/button_labels.hpp"
 #include "ui/settings_layout.hpp"
 #include "ui/settings_picker.hpp"
@@ -123,14 +124,29 @@ public:
 
     // Uploads a decoded NV12 frame (luma + interleaved chroma) into the video
     // textures, creating or resizing them as needed. Safe to call once per frame.
+    // `hdr`: the frame's HDR tags (docs/HDR_TO_SDR.md); an HDR frame is resolved to SDR
+    // into the resolve image at the end of the upload, and its readers then sample that.
+    // Default none: never converted (every SDR caller keeps today's path).
     void updateVideoTexture(int width, int height, const uint8_t* y,
                             const uint8_t* uv, int colorspace, bool fullRange,
-                            int slot = 0);
+                            int slot = 0, const HdrInfo& hdr = HdrInfo{});
 
     // Imports a decoded DMA-BUF frame (drm_prime) as a YCbCr image sampled
     // through a VkSamplerYcbcrConversion, replacing the CPU NV12 upload. Resolves
     // ownership of frame.fd (imports it into Vulkan or closes it) and clears it.
     void updateVideoDmabuf(DrmVideoFrame& frame, int slot = 0);
+    // Test hook (tools/hdr_render_test.cpp), never called by the player: a P010 frame
+    // uploaded from CPU memory stands in for the decoder's dma-buf, so the hardware path
+    // (the YCbCr sampler resolve and the direct 180/360 sphere) runs on any Vulkan device
+    // with sampler YCbCr conversion (PIXELVR_P010_TEST=1 before createDevice). `y` and
+    // `uv` hold P010 words, the 10 bits in the high bits of each uint16, uv interleaved.
+    bool updateVideoP010Test(int width, int height, const uint16_t* y, const uint16_t* uv,
+                             int colorspace, bool fullRange, int slot, const HdrInfo& hdr);
+    // Test hooks (tools/hdr_render_test.cpp), never called by the player: the slot's HDR curve
+    // objects, to check they survive a software detour on the same screen (they must: the HDR
+    // pipelines built on their set layout and immutable sampler live on).
+    VkImage hdrCurveImageForTest(int slot) const { return videoSlots_[slot].hdrCurveImage; }
+    VkDescriptorSetLayout hdrCurveSetLayoutForTest(int slot) const { return videoSlots_[slot].hdrCurveSetLayout; }
     // Releases the imported dma-buf frame and the decoder's capture-buffer ref
     // while keeping the resolved image on screen; call before the decoder seeks
     // or a new clip opens so the hardware decoder can reclaim its buffers.
@@ -298,6 +314,12 @@ public:
         }
     }
     float rangeFlag() const { return softHighlights_ ? 3.0f : 1.0f; }
+    // Settings > Screens > Fix HDR Colors / HDR Brightness (docs/HDR_TO_SDR.md): whether HDR frames
+    // are converted, and the gain the curves are built with. The conversion runs once per video
+    // frame in the resolve, so a change applies to the next frame presented (while playing, within
+    // one frame); a held picture (a paused film) is re-resolved here at once. Called from the
+    // frame loop (App::run), the same thread that presents and renders.
+    void setHdrConversion(bool on, float gain);
     void setMainScreenScale(float s) { mainScreenScale_ = std::clamp(s, 0.35f, 4.0f); }
     // Render-target pixels per radian at the centre of the view (for a screen shown pixel for pixel).
     float eyePixelsPerRadian() const { return eyePxPerRad_; }
@@ -1716,6 +1738,33 @@ private:
     void fillDepthPush(int slot, float extra[4], float& rangeW) const;
     bool createYcbcrPipeline(VideoSlot& v, uint32_t fourcc, int colorspace, bool fullRange);
     void destroyYcbcr(VideoSlot& v);
+    // (Re)builds the conversion + pipelines when the format or colour metadata changed.
+    bool ensureYcbcrPipeline(VideoSlot& v, uint32_t fourcc, int colorspace, bool fullRange);
+    // The tail of updateVideoDmabuf once the frame's image, memory and view exist (the P010
+    // test hook reaches the same code with an uploaded image): the HDR tags, the crop, the
+    // direct 180/360 draw or the resolve, the retirement of the previous frame. `acquired`:
+    // the image is already shader-readable (the hook's upload; a decoder frame is not).
+    void presentVideoImage(VideoSlot& v, int slot, int width, int height, const int crop[4],
+                           VkImage image, VkDeviceMemory memory, VkImageView view,
+                           std::shared_ptr<void> keepAlive, const HdrInfo& hdr, bool acquired);
+    // HDR to SDR (docs/HDR_TO_SDR.md sections 3-4): the four 1D curves as one 1024x1
+    // R16G16B16A16_SFLOAT texture in the slot (set 1 of the HDR pipelines), rebuilt when the
+    // frame's tags or the brightness change; and the HDR pipelines (built when the first HDR
+    // frame needs them, destroyed with destroyYcbcr). The curves outlive destroyYcbcr: the
+    // software path resolves through them too.
+    bool ensureHdrCurves(VideoSlot& v);
+    bool ensureHdrPipelines(VideoSlot& v);
+    void destroyHdrCurves(VideoSlot& v);
+    // The software HDR resolve (docs/HDR_TO_SDR.md section 5): everything the pass needs,
+    // and the recording of the pass itself (into the upload command buffer, after the
+    // plane uploads).
+    bool ensureSwHdrResolve(VideoSlot& v, int width, int height, bool wantMips);
+    void recordSwHdrResolve(VkCommandBuffer cmd, VideoSlot& v);
+    // The readers of the resolved RGBA picture (resolve set + sampler, the quad / sphere /
+    // glow / glass pipelines) and the resolve render pass, without a dma-buf: the software
+    // HDR path resolves into the same target (docs/HDR_TO_SDR.md section 5). Called by
+    // createYcbcrPipeline and by the software HDR resolve.
+    bool ensureResolveReaders(VideoSlot& v);
     // `mips`: a full mip chain (flat screens shown small); 180/360 needs none.
     bool createResolveTarget(VideoSlot& v, int width, int height, bool mips = true);
     void destroyRetiredFrames(VideoSlot& v, std::size_t keep);  // oldest first, down to `keep`
@@ -2176,6 +2225,7 @@ private:
         bool draw = false;      // false: the sphere shows nothing this frame
         bool direct = false;    // straight from the decoder's frame (Y'CbCr sampler)
         bool resolved = false;  // the resolved RGBA copy (else the CPU luma / chroma textures)
+        bool hdr = false;       // direct, converted to SDR in the shader (set 1 = the curves)
         VkPipeline pipe = VK_NULL_HANDLE;
         VkPipelineLayout layout = VK_NULL_HANDLE;
         VkDescriptorSet set = VK_NULL_HANDLE;
@@ -2785,6 +2835,10 @@ private:
         VkImageView resolveView = VK_NULL_HANDLE;        // all mips (sampled)
         VkImageView resolveTargetView = VK_NULL_HANDLE;  // mip 0 (render target)
         VkFramebuffer resolveFbo = VK_NULL_HANDLE;
+        // The resolve image holds the current picture (a hardware frame converted into it,
+        // or a software HDR frame resolved there): readers bind the resolve set. An SDR
+        // software frame clears it again (docs/HDR_TO_SDR.md section 5).
+        bool resolveHolds = false;
         int resolveW = 0;
         int resolveH = 0;
         uint32_t resolveMips = 1;
@@ -2806,6 +2860,31 @@ private:
         int directW = 0, directH = 0;  // its frame size
         VkPipelineLayout ycbcrSphereDirectLayout = VK_NULL_HANDLE;
         VkPipeline ycbcrSphereDirectPipeline = VK_NULL_HANDLE;
+
+        // HDR to SDR (docs/HDR_TO_SDR.md): the held frame's tags and whether this frame is
+        // converted (its tags say PQ / HLG and the setting allows it). The curves and the HDR
+        // pipelines below are built on the first converted frame.
+        HdrInfo hdr;
+        bool hdrConvert = false;
+        HdrInfo hdrCurvesKey;      // what the curve texture holds
+        float hdrCurvesGain = -1.0f;  // -1: dirty (rebuild on the next converted frame)
+        bool hdrCurvesUploaded = false;  // the curve image has held curves once (barrier old layout)
+        VkImage hdrCurveImage = VK_NULL_HANDLE;
+        VkDeviceMemory hdrCurveMemory = VK_NULL_HANDLE;
+        VkImageView hdrCurveView = VK_NULL_HANDLE;
+        VkSampler hdrCurveSampler = VK_NULL_HANDLE;
+        VkDescriptorSetLayout hdrCurveSetLayout = VK_NULL_HANDLE;
+        VkDescriptorPool hdrCurvePool = VK_NULL_HANDLE;
+        VkDescriptorSet hdrCurveSet = VK_NULL_HANDLE;
+        VkPipelineLayout resolveHdrLayout = VK_NULL_HANDLE;
+        VkPipeline resolveHdrPipeline = VK_NULL_HANDLE;
+        // The software path's HDR resolve: luma + chroma (the slot's own set) -> the resolve
+        // image, converted through the curves (docs/HDR_TO_SDR.md section 5).
+        VkPipelineLayout resolveHdrNv12Layout = VK_NULL_HANDLE;
+        VkPipeline resolveHdrNv12Pipeline = VK_NULL_HANDLE;
+        VkPipelineLayout sphereDirectHdrLayout = VK_NULL_HANDLE;
+        VkPipeline sphereDirectHdrPipeline = VK_NULL_HANDLE;
+        VkPipeline sphereDirectHdrPipeline1x = VK_NULL_HANDLE;
         // Single-sampled eye pass (renderPass1x_) variants, built when 360/180
         // needs them; ycbcr1xTried: built (or failed) for the current set.
         VkPipeline ycbcrQuadPipeline1x = VK_NULL_HANDLE;
@@ -2945,6 +3024,11 @@ private:
     bool flatSingleSample_ = true;      // no MSAA in flat mode either (PIXELVR_FLAT_MSAA=1: MSAA)
     bool resolveHalf_ = true;           // video converted at the screen's size (PIXELVR_RESOLVE_HALF=0: full)
     bool softHighlights_ = false;       // Soften Highlights (see setSoftHighlights)
+    // HDR to SDR (docs/HDR_TO_SDR.md section 8): "Fix HDR Colors" and the brightness gain
+    // (0.75 / 1 / 1.5). The setting itself is wired in step 6; frames convert when their tags
+    // say PQ / HLG and hdrEnabled_ is on.
+    bool hdrEnabled_ = true;
+    float hdrGain_ = 1.0f;
     bool renderModeForced_ = false;     // one of those env vars is set: the bench `render` command is ignored
     bool eyeSingleSample_ = false;      // the eye pass being recorded is single-sampled
     bool singleSampleLogged_ = false;

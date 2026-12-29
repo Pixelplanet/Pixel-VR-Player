@@ -451,6 +451,9 @@ std::shared_ptr<const Nv12Frame> App::depth3dNextInput(int slot) {
         f.uv.clear();
         input->colorspace = f.colorspace;
         input->fullRange = f.fullRange;
+        // The depth model sees the picture the screen shows: the conversion follows the setting.
+        input->hdr = settings_.hdrVideos() ? f.hdr : HdrInfo{};
+        input->hdrGain = settings_.hdrBrightnessGain();
         input->pts = f.pts;
         input->serial = f.serial;
         sc.depth3dHeldFrame = std::move(input);
@@ -1371,6 +1374,10 @@ void App::pollMediaOpens(std::chrono::steady_clock::time_point now) {
         sc.opening = false;
         sc.openState.store(MediaOpenResult::Pending, std::memory_order_relaxed);
         sc.open = result == MediaOpenResult::Opened;
+        if (sc.open && sc.engine.hdrTags().active()) {
+            // A thumbnail cached before the HDR conversion would stay pale: it is made again once.
+            thumbnailCache_.noteHdrVideoOpened(sc.path);
+        }
         const auto playlist = std::move(sc.playlistOpen);
         if (result == MediaOpenResult::PlaylistReady) {
             // Start the queue before attempting its first track. All track opens then share
@@ -1396,6 +1403,11 @@ void App::pollMediaOpens(std::chrono::steady_clock::time_point now) {
         }
         renderer_.setScreenTitle(slot, std::string(), 0.0f);
         finishLoadMedia(slot, playlist ? playlist->error : std::string());
+        if (sc.open && sc.engine.dolbyVisionNoBaseLayer()) {
+            // Dolby Vision without a compatible base layer: not converted (docs/HDR_TO_SDR.md).
+            // No file name: the message says what the viewer sees.
+            renderer_.setScreenTitle(slot, "This Dolby Vision video can't be shown with the right colors.", 8.0f);
+        }
     }
 }
 
@@ -10675,7 +10687,7 @@ int App::run() {
                 } else if (sc.engine.latestFrame(sc.frame)) {
                     renderer_.updateVideoTexture(sc.frame.width, sc.frame.height,
                                                  sc.frame.y.data(), sc.frame.uv.data(),
-                                                 sc.frame.colorspace, sc.frame.fullRange, slot);
+                                                 sc.frame.colorspace, sc.frame.fullRange, slot, sc.frame.hdr);
                     if (slot == selectedScreen_) ++perf5sPresented_;
 #ifdef PIXELVR_ENABLE_DEPTH3D
                     if (depth3dEligible) depth3dSubmitFrame(slot, now);
@@ -11839,6 +11851,8 @@ int App::run() {
             }
             updateMusicDock();
             renderer_.setSoftHighlights(settings_.softHighlights());
+            renderer_.setHdrConversion(settings_.hdrVideos(), settings_.hdrBrightnessGain());
+            scrubPreview_.setHdrConversion(settings_.hdrVideos(), settings_.hdrBrightnessGain());
             updateStereoShift();
             pollDecoderFree();
             renderer_.setDrawModels(settings_.drawModels());

@@ -7,6 +7,7 @@
 #include "media/folder_scan.hpp"
 #include "media/dmabuf_copy.hpp"
 #include "media/frame_step.hpp"
+#include "media/hdr_tags.hpp"
 #include "media/keyframe_feed.hpp"
 #include "media/lyrics.hpp"
 #include "media/read_ahead.hpp"
@@ -1387,6 +1388,13 @@ struct MediaEngine::Impl {
     long long softwareUpTo = 0;       // setSoftwareDecodeUpTo: software for a video of at most this many pixels
     double frameSeqFps = 0.0;         // the file's frame rate (both views)
     double frameSeqStart = 0.0;       // stream start: frame parity is counted from here
+    // HDR to SDR (docs/HDR_TO_SDR.md section 6): the stream's tags at open (the SEI scan may
+    // correct the transfer), the peak fixed at open or at the first software frame, and Dolby
+    // Vision without a base layer (not converted, whatever the other tags say).
+    HdrInfo streamHdr;
+    bool hdrPeakFixed = false;  // the first software frame had its chance to give the peak
+    int hdrPeakSource = 0;      // 0 = default 1000, 1 = container, 2 = SEI scan, 3 = first frame
+    bool dvNoBase = false;
     int captureBuffers = 0;                 // num_capture_buffers for reopen
     std::atomic<uint64_t> decodedCount{0};
 
@@ -2960,14 +2968,17 @@ void MediaEngine::Impl::decodeLoop() {
                 if (frame->colorspace != AVCOL_SPC_UNSPECIFIED && frame->colorspace != AVCOL_SPC_RESERVED) {
                     resolvedColorspace = static_cast<int>(frame->colorspace);
                 } else {
-                    // Untagged: BT.2020 only for 10-bit UHD (HDR-era masters); 8-bit UHD, e.g. most
-                    // camera / stitcher VR180 output, is BT.709.
+                    // Untagged: an HDR (PQ / HLG) picture is BT.2020 whatever its size (design
+                    // section 6); anything else keeps today's guess (10-bit UHD: BT.2020; 8-bit
+                    // UHD, e.g. most camera / stitcher VR180 output, is BT.709).
                     const AVPixFmtDescriptor* d = av_pix_fmt_desc_get(
                         static_cast<AVPixelFormat>(vStream && vStream->codecpar ? vStream->codecpar->format : -1));
                     const bool tenBit = d != nullptr && d->comp[0].depth > 8;
-                    resolvedColorspace = (tenBit && (frame->width >= 3840 || frame->height >= 2160))
+                    const int guess = (tenBit && (frame->width >= 3840 || frame->height >= 2160))
                         ? static_cast<int>(AVCOL_SPC_BT2020_NCL)
                         : static_cast<int>(AVCOL_SPC_BT709);
+                    resolvedColorspace = hdrMatrixColorspace(*frame, vStream ? vStream->codecpar : nullptr,
+                                                              streamHdr, guess);
                 }
             }
             if (resolvedFullRange < 0) {
@@ -3024,6 +3035,18 @@ void MediaEngine::Impl::decodeLoop() {
 
         const bool isDrm =
             srcFmt == AV_PIX_FMT_DRM_PRIME && frame->data[0] != nullptr;
+        // HDR tags (docs/HDR_TO_SDR.md section 6): per frame, so a mid-file change of transfer or
+        // primaries reaches the renderer; the peak stays the one fixed at open. The first software
+        // frame may still give the peak (its side data), which the hardware decoder does not deliver.
+        if (!isDrm && !hdrPeakFixed) {
+            hdrPeakFixed = true;
+            if (streamHdr.peak == 0) {
+                streamHdr.peak = hdrFramePeak(*frame);
+                if (streamHdr.peak > 0) hdrPeakSource = 3;
+            }
+        }
+        HdrInfo hdr = hdrFrameTags(*frame, vStream ? vStream->codecpar : nullptr, streamHdr, isDrm);
+        if (dvNoBase) hdr = HdrInfo{};  // Dolby Vision without a base layer: never converted
         DrmVideoFrame drm;
         VideoFrame cpu;
 
@@ -3050,6 +3073,7 @@ void MediaEngine::Impl::decodeLoop() {
             drm.crop[3] = frame->crop_bottom;
             drm.colorspace = colorspace;
             drm.fullRange = fullRange;
+            drm.hdr = hdr;
             drm.pts = pts;
             drm.ptsTicks = ts;
             // Keep the decoder's frame referenced until the GPU is done with
@@ -3082,6 +3106,7 @@ void MediaEngine::Impl::decodeLoop() {
             }
             cpu.colorspace = colorspace;
             cpu.fullRange = fullRange;
+            cpu.hdr = hdr;
             cpu.pts = pts;
             cpu.ptsTicks = ts;
             if (frameSeq) {
@@ -6874,6 +6899,66 @@ bool MediaEngine::open(const std::string& path, bool startPaused) {
                                  rightFirst ? "right" : "left", impl_->frameRate, impl_->frameRate / 2.0);
             }
         }
+        // HDR to SDR (docs/HDR_TO_SDR.md section 6): the stream's tags at open. The peak metadata
+        // of an x265 file sits in the frames' side data only, which the hardware decoder does not
+        // deliver, so seekable HEVC that looks HDR-ish is scanned for the SEI messages (137 / 144:
+        // the peak; 147: alternative transfer = HLG, which wins over a "BT.2020 10-bit" header).
+        // SDR files tagged BT.709 never scan: they open as fast as today.
+        impl_->streamHdr = hdrStreamTags(stream->codecpar, stream);
+        impl_->hdrPeakFixed = false;
+        impl_->hdrPeakSource = impl_->streamHdr.peak > 0 ? 1 : 0;
+        impl_->dvNoBase = hdrDolbyVisionNoBase(stream);
+        {
+            const AVCodecParameters* hp = stream->codecpar;
+            const AVPixFmtDescriptor* hd = av_pix_fmt_desc_get(static_cast<AVPixelFormat>(hp->format));
+            const bool tenBit = hd != nullptr && hd->comp[0].depth > 8;
+            const AVColorTransferCharacteristic htrc = hp->color_trc;
+            const bool untagged = htrc == AVCOL_TRC_UNSPECIFIED || htrc == AVCOL_TRC_RESERVED ||
+                                  htrc == AVCOL_TRC_RESERVED0;
+            const bool hdrish = htrc == AVCOL_TRC_SMPTE2084 || htrc == AVCOL_TRC_ARIB_STD_B67 ||
+                                htrc == AVCOL_TRC_BT2020_10 || htrc == AVCOL_TRC_BT2020_12 ||
+                                (untagged && tenBit);
+            if (hp->codec_id == AV_CODEC_ID_HEVC && hdrish && impl_->format->pb &&
+                (impl_->format->pb->seekable & AVIO_SEEKABLE_NORMAL)) {
+                const uint8_t* ex = hp->extradata;
+                const int exn = hp->extradata_size;
+                int lenSize = 0;  // hvcC: length-prefixed NALs; else Annex B
+                if (ex && exn > 22 && ex[0] == 1) lenSize = (ex[21] & 3) + 1;
+                AVPacket* pk = av_packet_alloc();
+                HdrSeiScan scan;
+                int videoPackets = 0;
+                for (int k = 0; k < 120 && videoPackets < 12 && pk; ++k) {
+                    if (av_read_frame(impl_->format, pk) < 0) break;
+                    if (pk->stream_index == impl_->videoStream) {
+                        ++videoPackets;
+                        hdrScanPacket(pk->data, static_cast<size_t>(pk->size), lenSize, scan);
+                    }
+                    av_packet_unref(pk);
+                }
+                av_packet_free(&pk);
+                const int64_t back = stream->start_time != AV_NOPTS_VALUE ? stream->start_time : 0;
+                av_seek_frame(impl_->format, impl_->videoStream, back, AVSEEK_FLAG_BACKWARD);
+                if (scan.hlg) hdrApplyHlgSei(impl_->streamHdr, hp);  // SEI 147 wins over the header
+                if (impl_->streamHdr.peak == 0 && scan.peak() > 0) {
+                    impl_->streamHdr.peak = scan.peak();
+                    impl_->hdrPeakSource = 2;
+                }
+            }
+        }
+        if (impl_->dvNoBase) {
+            impl_->streamHdr = HdrInfo{};  // not converted, whatever the other tags say
+            impl_->hdrPeakSource = 0;
+        }
+        if (impl_->streamHdr.active() || impl_->dvNoBase) {
+            // No names: for checking a file that looks wrong.
+            PIXELVR_LOG_INFO("MediaEngine: video HDR: transfer %s, primaries %s, peak %d cd/m2 (%s)%s",
+                             impl_->streamHdr.transfer == HdrInfo::Transfer::Pq ? "PQ"
+                             : impl_->streamHdr.transfer == HdrInfo::Transfer::Hlg ? "HLG" : "none",
+                             impl_->streamHdr.bt2020 ? "BT.2020" : "BT.709", impl_->streamHdr.peak,
+                             impl_->hdrPeakSource == 1 ? "container"
+                             : impl_->hdrPeakSource == 2 ? "SEI" : "default 1000",
+                             impl_->dvNoBase ? ", Dolby Vision without a base layer: not converted" : "");
+        }
         const AVCodecID codecId = stream->codecpar->codec_id;
 
         // The Iris V4L2-M2M hardware decoder takes H.264, HEVC, VP9 and AV1 in 4:2:0, 96..8192 pixels
@@ -7265,6 +7350,10 @@ void MediaEngine::close() {
     impl_->formatHint = {};
     impl_->chapters.clear();
     impl_->tags = {};
+    impl_->streamHdr = {};
+    impl_->hdrPeakFixed = false;
+    impl_->hdrPeakSource = 0;
+    impl_->dvNoBase = false;
     impl_->bumpExtrasGeneration();  // (a late share lookup in flight discards its result)
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);
@@ -7803,6 +7892,8 @@ void MediaEngine::setVolume(float volume) {
 
 bool MediaEngine::audioOnly() const { return impl_ && impl_->audioOnly; }
 FormatHint MediaEngine::formatHint() const { return impl_->formatHint; }
+bool MediaEngine::dolbyVisionNoBaseLayer() const { return impl_->dvNoBase; }
+HdrInfo MediaEngine::hdrTags() const { return impl_->streamHdr; }
 const ChapterList& MediaEngine::chapters() const { return impl_->chapters; }
 const AudioTags& MediaEngine::audioTags() const { return impl_->tags; }
 

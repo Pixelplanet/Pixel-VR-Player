@@ -20,6 +20,7 @@
 #include "app/vault_manager.hpp"
 #include "gfx/dock_layout.hpp"
 #include "media/jpeg_orientation.hpp"
+#include "media/hdr_tone.hpp"
 #include "media/media_engine.hpp"
 #include "media/picture_decoder.hpp"
 #include "ui/thumbnail_cache.hpp"
@@ -2141,6 +2142,133 @@ static void testThumbnails() {
     check(recovered, "a changed file gets a thumbnail after a failed decode without explicit invalidation");
 }
 
+// HDR video thumbnails (docs/HDR_TO_SDR.md): converted on the CPU, marked in the .meta, and an
+// entry cached before the conversion is made again once when the HDR video opens.
+static void testHdrThumbnails() {
+    std::printf("== HDR video thumbnails\n");
+    const std::string d = g_dir + "/hdrthumb";
+    fs::create_directories(d);
+    if (!haveTool("ffmpeg")) { skip("HDR thumbnails (no ffmpeg CLI)"); return; }
+
+    // A uniform PQ grey at 203 cd/m2 (BT.2408's reference white): the PQ signal of 203/10000 is
+    // 0.5807, as 10-bit limited luma 64 + 876 * 0.5807 = 573 (limited spans 64..940), neutral
+    // chroma. Lossless x265 keeps the value exact; the peak metadata says 1000 cd/m2.
+    const int W = 320, H = 180, FRAMES = 8;
+    const int Y10 = 573;
+    {
+        std::ofstream raw(d + "/grey10.yuv", std::ios::binary);
+        for (int f = 0; f < FRAMES; ++f) {
+            for (int i = 0; i < W * H; ++i) {
+                const char b[2] = {static_cast<char>(Y10 & 0xFF), static_cast<char>(Y10 >> 8)};
+                raw.write(b, 2);
+            }
+            for (int p = 0; p < 2; ++p)
+                for (int i = 0; i < W * H / 4; ++i) {
+                    const char b[2] = {0, 2};  // 512, neutral
+                    raw.write(b, 2);
+                }
+        }
+    }
+    // The SDR control: the same mid grey as 8-bit (luma 126, neutral chroma), lossless FFV1, no tags.
+    {
+        std::ofstream raw(d + "/grey8.yuv", std::ios::binary);
+        for (int f = 0; f < FRAMES; ++f) {
+            for (int i = 0; i < W * H; ++i) raw.put(static_cast<char>(126));
+            for (int p = 0; p < 2; ++p)
+                for (int i = 0; i < W * H / 4; ++i) raw.put(static_cast<char>(128));
+        }
+    }
+    const std::string hdr = d + "/hdr.mkv", sdr = d + "/sdr.mkv";
+    bool ok = run("ffmpeg -y -v error -f rawvideo -pix_fmt yuv420p10le -s 320x180 -r 24 -i " + d +
+                  "/grey10.yuv -vf setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc"
+                  " -c:v libx265 -x265-params 'lossless=1:hdr10=1:master-display=G(13250,34500)B(7500,3000)"
+                  "R(34000,16000)WP(15635,16450)L(10000000,1):max-cll=1000,400' -pix_fmt yuv420p10le " + hdr);
+    ok = ok && run("ffmpeg -y -v error -f rawvideo -pix_fmt yuv420p -s 320x180 -r 24 -i " + d +
+                   "/grey8.yuv -c:v ffv1 -pix_fmt yuv420p " + sdr);
+    check(ok, "the HDR and SDR clips were made");
+    if (!ok) return;
+
+    // What the conversion must make of the grey (the exact function, peak 1000, Normal).
+    HdrInfo pq;
+    pq.transfer = HdrInfo::Transfer::Pq;
+    pq.bt2020 = true;
+    pq.peak = 1000;
+    const float signal = static_cast<float>((Y10 - 64) / 876.0);  // 10-bit limited: 64..940
+    float rgb[3] = {signal, signal, signal};
+    hdrToSdr(rgb, pq, 1.0f);
+    const int wantHdr = static_cast<int>(std::lround(std::clamp(rgb[0], 0.0f, 1.0f) * 255.0f));
+    const int wantSdr = static_cast<int>(std::lround((126 - 16) * 255.0 / 219.0));
+    const std::string cacheDir = std::string(std::getenv("HOME")) + "/.cache/pixelvr/thumbs";
+
+    std::vector<uint8_t> pixels;
+    {
+        ThumbnailCache cache;
+        cache.request(hdr, true);
+        cache.request(sdr, true);
+        std::vector<uint8_t> sdrPixels;
+        const bool okHdr = waitThumb(cache, hdr, pixels, 20000);
+        const bool okSdr = waitThumb(cache, sdr, sdrPixels, 20000);
+        check(okHdr && okSdr, "the HDR and SDR thumbnails were made");
+        if (okHdr) {
+            const int centre = pixels[(static_cast<std::size_t>(108) * 384 + 192) * 4];
+            check(std::abs(centre - wantHdr) <= 4,
+                  "the HDR thumbnail is converted: 203 cd/m2 grey -> code " + std::to_string(wantHdr) +
+                      " (got " + std::to_string(centre) + ", pale would be ~148)");
+            check(centre > 200, "the HDR thumbnail is not the pale picture");
+        }
+        if (okSdr) {
+            const int centre = sdrPixels[(static_cast<std::size_t>(108) * 384 + 192) * 4];
+            check(std::abs(centre - wantSdr) <= 3,
+                  "the SDR thumbnail is untouched: mid grey -> code " + std::to_string(wantSdr) +
+                      " (got " + std::to_string(centre) + ")");
+        }
+        ThumbnailCache::MediaMeta m;
+        check(cache.getMeta(hdr, m) && m.hdrMark == 1, "the HDR thumbnail carries the HDR mark");
+        check(cache.getMeta(sdr, m) && m.hdrMark == 1, "the SDR thumbnail is marked too (made by this build)");
+    }
+
+    // The .meta files on disk: 'PVR3' with the mark for these two clips.
+    auto metaOf = [&](const std::string& name) {
+        for (const auto& e : fs::directory_iterator(cacheDir)) {
+            if (e.path().extension() != ".meta") continue;
+            const std::vector<uint8_t> b = readAll(e.path().string());
+            if (std::search(b.begin(), b.end(), name.begin(), name.end()) != b.end()) return e.path().string();
+        }
+        return std::string();
+    };
+    const std::string hdrMeta = metaOf("hdrthumb/hdr.mkv");
+    check(!hdrMeta.empty(), "the HDR thumbnail's .meta was found on disk");
+    if (!hdrMeta.empty()) {
+        const std::vector<uint8_t> b = readAll(hdrMeta);
+        const uint32_t magic = static_cast<uint32_t>(b[0]) | (static_cast<uint32_t>(b[1]) << 8) |
+                               (static_cast<uint32_t>(b[2]) << 16) | (static_cast<uint32_t>(b[3]) << 24);
+        check(magic == 0x33525650u, "the .meta is 'PVR3' (header + hints + HDR mark + path)");
+        check(b.size() > 44 && b[40] == 1 && b[41] == 0 && b[42] == 0 && b[43] == 0,
+              "the HDR mark sits after the hints (offset 40)");
+    }
+
+    // An entry cached before the conversion (a 'PVR2' .meta, no mark) is made again once when the
+    // HDR video opens: rewrite the mark away, restart the cache (empty memory), open the video.
+    if (!hdrMeta.empty()) {
+        std::vector<uint8_t> b = readAll(hdrMeta);
+        b[0] = 'P'; b[1] = 'V'; b[2] = 'R'; b[3] = '2';  // 'PVR2'
+        b.erase(b.begin() + 40, b.begin() + 44);          // the mark bytes
+        writeAll(hdrMeta, b);
+        ThumbnailCache cache2;  // a fresh start: the disk holds the old entry, the memory is empty
+        cache2.noteHdrVideoOpened(hdr);
+        std::vector<uint8_t> again;
+        check(waitThumb(cache2, hdr, again, 20000), "the old entry was made again when the HDR video opened");
+        ThumbnailCache::MediaMeta m2;
+        check(cache2.getMeta(hdr, m2) && m2.hdrMark == 1, "the made-again thumbnail carries the mark");
+        check(again == pixels, "the made-again thumbnail is the converted picture");
+        // And with the mark present, an open leaves the entry alone.
+        cache2.noteHdrVideoOpened(hdr);
+        std::vector<uint8_t> still;
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        check(cache2.get(hdr, still) && still == pixels, "a marked entry is not made again");
+    }
+}
+
 // ---- folder card mosaics (local) ----------------------------------------------------------------------
 static void writeSolidPpm(const std::string& path, int w, int h, int r, int g, int b) {
     std::ofstream f(path, std::ios::binary);
@@ -4125,6 +4253,7 @@ int main(int argc, char** argv) {
     testFolderList();
     testDecodeRequestReturns();
     testThumbnails();
+    testHdrThumbnails();
     testFolderPlayGroups();
     testMovieFolders();
     testVrPlaylists();

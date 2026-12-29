@@ -23,6 +23,10 @@
 #include <unistd.h>
 #include <vector>
 
+#ifdef PIXELVR_HAVE_NCNN_DEPTH
+#include <mat.h>
+#endif
+
 using namespace pixelvr;
 
 static bool ppmToken(std::istream& f, std::string& token) {
@@ -1379,6 +1383,72 @@ static int runStills(int argc, char** argv) {
     return video.width == kDepth3DWidth ? 0 : 6;
 }
 
+#ifdef PIXELVR_HAVE_NCNN_DEPTH
+// docs/HDR_TO_SDR.md: the software 2D-to-3D input runs the conversion curves per model pixel, so
+// the depth model sees the picture the screen shows. SDR frames are untouched.
+static bool selfTestHdrModelInput() {
+    auto grey = [](uint8_t y, bool hdr, float gain) {
+        Nv12Frame f;
+        f.width = 64;
+        f.height = 64;
+        f.colorspace = 9;  // BT.2020
+        f.fullRange = false;
+        f.y.assign(static_cast<size_t>(64) * 64, y);
+        f.uv.assign(static_cast<size_t>(64) * 64 / 2, 128);  // neutral chroma
+        if (hdr) {
+            f.hdr.transfer = HdrInfo::Transfer::Pq;
+            f.hdr.bt2020 = true;
+            f.hdr.peak = 1000;
+            f.hdrGain = gain;
+        }
+        return f;
+    };
+    ncnn::Mat in;
+    std::vector<float> luma;
+    const float plain = (126 - 16) / 219.0f;  // the limited-range luma of Y=126
+
+    // SDR: the model input is the plain picture, unchanged.
+    if (!nv12ToModelInput(grey(126, false, 1.0f), in, luma)) {
+        std::printf("FAIL hdr model input: the SDR frame was refused\n");
+        return false;
+    }
+    const float sdrR = in.channel(0)[0], sdrG = in.channel(1)[0], sdrB = in.channel(2)[0];
+    if (std::fabs(sdrR - plain) > 0.01f || std::fabs(sdrG - plain) > 0.01f || std::fabs(sdrB - plain) > 0.01f) {
+        std::printf("FAIL hdr model input: SDR changed (%f %f %f, want %f)\n", sdrR, sdrG, sdrB, plain);
+        return false;
+    }
+
+    // HDR: the curves run per model pixel.
+    const Nv12Frame hdrFrame = grey(126, true, 1.0f);
+    if (!nv12ToModelInput(hdrFrame, in, luma)) {
+        std::printf("FAIL hdr model input: the HDR frame was refused\n");
+        return false;
+    }
+    float want[3] = {plain, plain, plain};
+    hdrToSdrCurves(want, hdrCurvesCached(hdrFrame.hdr, 1.0f), hdrFrame.hdr);
+    const float hdrR = in.channel(0)[0], hdrG = in.channel(1)[0], hdrB = in.channel(2)[0];
+    if (std::fabs(hdrR - want[0]) > 0.01f || std::fabs(hdrG - want[1]) > 0.01f ||
+        std::fabs(hdrB - want[2]) > 0.01f) {
+        std::printf("FAIL hdr model input: HDR %f %f %f, want %f %f %f\n", hdrR, hdrG, hdrB,
+                    want[0], want[1], want[2]);
+        return false;
+    }
+    if (std::fabs(hdrR - plain) < 0.05f) {
+        std::printf("FAIL hdr model input: the conversion did not change the picture (%f)\n", hdrR);
+        return false;
+    }
+
+    // The brightness gain reaches the model input too.
+    if (!nv12ToModelInput(grey(126, true, 1.5f), in, luma)) return false;
+    if (in.channel(0)[0] <= hdrR) {
+        std::printf("FAIL hdr model input: a brighter gain did not brighten the input\n");
+        return false;
+    }
+    std::printf("PASS hdr model input: curves per model pixel, SDR untouched, gain follows\n");
+    return true;
+}
+#endif
+
 static bool selfTestWorkerResetEpoch() {
     Depth3DTemporalState temporal;
     constexpr uint64_t oldEpoch = 0;
@@ -2027,6 +2097,9 @@ int main(int argc, char** argv) {
         if (!selfTestRendererSlotState()) return 6;
         if (!selfTestScreenOwnership()) return 6;
         if (!selfTestWorkerResetEpoch()) return 6;
+#ifdef PIXELVR_HAVE_NCNN_DEPTH
+        if (!selfTestHdrModelInput()) return 6;
+#endif
         if (!selfTestModelSearch()) return 6;
         if (!testBrokenModels("")) return 6;
         if (!selfTestStills()) return 6;

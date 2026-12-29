@@ -126,7 +126,10 @@ set(PIXELVR_SHADERS
 pixelvr_compile_shaders(pixelvr_shaders
     OUTPUT_DIR "${CMAKE_BINARY_DIR}/shaders"
     SOURCES ${PIXELVR_SHADERS}
-    VARIANTS "shaders/video_quad.frag|picture_quad.frag|PICTURE")
+    VARIANTS "shaders/video_quad.frag|picture_quad.frag|PICTURE"
+             "shaders/resolve.frag|resolve_hdr.frag|HDR"
+             "shaders/resolve.frag|resolve_hdr_nv12.frag|HDR_NV12"
+             "shaders/video_sphere.frag|video_sphere_hdr.frag|HDR")
 
 # ---------------------------------------------------------------------------
 # Core library
@@ -165,6 +168,7 @@ add_library(pixelvr_core STATIC
     src/app/folder_media.cpp
     src/app/clip_engine.cpp
     src/media/picture_decoder.cpp
+    src/media/hdr_tone.cpp
     src/media/jpeg_orientation.cpp
     src/app/picture_job.cpp
     src/app/app_picture.cpp
@@ -244,6 +248,7 @@ if(PIXELVR_ENABLE_MEDIA)
         libavcodec libavformat libavutil libswscale libswresample)
     target_sources(pixelvr_core PRIVATE src/media/media_engine.cpp src/media/scrub_preview.cpp
                                         src/media/frame_step.cpp src/media/dmabuf_copy.cpp
+                                        src/media/hdr_tags.cpp
                                         src/media/cover_art.cpp src/media/stereo_detect.cpp src/media/letterbox.cpp
                                         src/media/subtitle_sources.cpp
                                         src/media/folder_scan.cpp src/media/folder_cover.cpp src/media/lyrics.cpp
@@ -451,6 +456,12 @@ if(PIXELVR_BUILD_TOOLS)
     target_link_libraries(fileops_test PRIVATE pixelvr_core)
     add_executable(subtitle_pick_test tools/subtitle_pick_test.cpp)
     target_link_libraries(subtitle_pick_test PRIVATE pixelvr_core)
+    # The HDR to SDR conversion: value checks (hdr_test) and a headless render of the real
+    # renderer, every picture read back (hdr_render_test, any Vulkan device).
+    add_executable(hdr_test tools/hdr_test.cpp)
+    target_link_libraries(hdr_test PRIVATE pixelvr_core)
+    add_executable(hdr_render_test tools/hdr_render_test.cpp)
+    target_link_libraries(hdr_render_test PRIVATE pixelvr_core ${CMAKE_DL_LIBS})
     add_executable(ui_color_test tools/ui_color_test.cpp)
     target_link_libraries(ui_color_test PRIVATE pixelvr_core)
     target_compile_definitions(ui_color_test PRIVATE PVR_TEST_FONT_DIR="${CMAKE_SOURCE_DIR}/assets/fonts")

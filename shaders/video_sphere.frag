@@ -5,6 +5,11 @@
 // so a single texture fetch already returns R'G'B'. (The resolved RGBA copy is drawn with this shader
 // too; for immersive video neither has mip levels.)
 //
+// HDR variant (HDR, docs/HDR_TO_SDR.md section 4): drawn straight from the decoder's HDR frame, the
+// taps are averaged as the 4th power of the signal and converted once per eye pixel through the
+// curves (set 1, tone_map.glsl), then Soften Highlights and the sRGB decode as below. The flags are
+// pc.conversion.zw, written on every direct draw: z = HLG (else PQ), w = BT.2020 primaries.
+//
 // Footprint supersampling: with no mips, one bilinear tap aliases once a screen pixel covers more
 // than about one video texel (zoomed out, 8K at zoom 1, near the poles): small bright highlights
 // sparkle. The pixel's footprint in texels comes from the screen derivatives of lon / lat (fisheye:
@@ -15,6 +20,11 @@
 // As in sphere.frag, the equirectangular path below the fisheye branch is the pre-fisheye code,
 // statement for statement: the existing 360 / 180 formats keep their pixels bit for bit.
 
+#ifdef HDR
+#extension GL_GOOGLE_include_directive : enable
+#include "tone_map.glsl"
+#endif
+
 layout(binding = 0) uniform sampler2D video;
 
 layout(push_constant) uniform Push {
@@ -23,6 +33,7 @@ layout(push_constant) uniform Push {
     vec4 mode;  // x: projection (1=360, 2=equirect front, 3=fisheye), y: 2*stereo + source eye
                 // z / w: the horizontal / vertical angle in radians (fisheye: z only)
     vec4 conversion;  // xy: crop UV scale (visible / coded); conversion by the sampler
+                      // HDR only: z = HLG (else PQ), w = BT.2020 primaries (every direct draw)
     vec4 range;       // z: sRGB encode flag, w: this view's signed half Focus shift (grip + stick)
 } pc;
 
@@ -100,6 +111,31 @@ vec3 toLinear(vec3 c) {
                step(vec3(0.04045), c));
 }
 
+#ifdef HDR
+// HDR direct (design section 4): a tap gives the 4th power of its signal; the taps are averaged
+// and converted ONCE per pixel (finishHdr), not per tap. No soften / toLinear here: that saves
+// 3 pow per tap. With one tap this equals converting the tap.
+vec3 sampleRgb(vec2 p) {
+    vec3 s = clamp(textureLod(video, toTexture(p), 0.0).rgb, 0.0, 1.0);
+    vec3 q = s * s;
+    return q * q;
+}
+
+vec3 sampleRgbCircle(vec2 p) {
+    vec3 s = clamp(textureLod(video, toTextureCircle(p), 0.0).rgb, 0.0, 1.0);
+    vec3 q = s * s;
+    return q * q;
+}
+
+// The averaged 4th powers -> the signal -> one conversion through the curves, then Soften
+// Highlights and the sRGB decode, as the SDR path does per tap.
+vec3 finishHdr(vec3 avg4) {
+    vec3 s = sqrt(sqrt(max(avg4, vec3(0.0))));
+    vec3 c = hdrToneMap(s, pc.conversion.z > 0.5, pc.conversion.w > 0.5);
+    c = soften(c);
+    return encodeFlag() ? toLinear(c) : c;
+}
+#else
 vec3 sampleRgb(vec2 p) {
     // Clamped like the flat path (stored to UNORM) and the CPU path: the YCbCr conversion may return
     // super-whites above 1.0, which would push the averaged taps around a highlight over the top too.
@@ -113,6 +149,7 @@ vec3 sampleRgbCircle(vec2 p) {
     rgb = soften(rgb);
     return encodeFlag() ? toLinear(rgb) : rgb;
 }
+#endif
 
 void main() {
     vec3 d = normalize(vDir);
@@ -185,6 +222,9 @@ void main() {
                 rgb *= 0.125;
             }
         }
+#ifdef HDR
+        rgb = finishHdr(rgb);
+#endif
         // A soft edge over the last degree inside the circle.
         rgb *= clamp((hAngle * 0.5 - theta) / (PI / 180.0), 0.0, 1.0);
         outColor = vec4(rgb, 1.0);
@@ -258,5 +298,8 @@ void main() {
             rgb *= 0.125;
         }
     }
+#ifdef HDR
+    rgb = finishHdr(rgb);
+#endif
     outColor = vec4(rgb, 1.0);
 }
