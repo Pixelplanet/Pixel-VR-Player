@@ -781,7 +781,7 @@ void App::askStopDownload() {
     }
     if (job < 0) return;  // nothing running any more
     const Browser::DownloadJob j = jobs[static_cast<std::size_t>(job)];  // (a copy: the list may change)
-    const std::string uri = j.uri;
+    const uint64_t jobId = j.id;  // (two rows may share the uri: the id says which transfer is meant)
     // The name as the row shows it: the question must fit at every text size (a long name would cut
     // off the end of the text — the part that says what happens to the files).
     const std::string nm = dlmodel::fitName(j.name);
@@ -798,14 +798,14 @@ void App::askStopDownload() {
         const std::string what = j.intoVault ? " Kept files are stored in the vault." : "";
         askChoice("Stop Download?", "Stop \"" + nm + "\"? The half-loaded file always goes." + what,
                   {"Keep Files", "Delete Files", "Cancel"}, 2,
-                  [this, uri](int pick) {
+                  [this, jobId](int pick) {
                       if (pick < 0 || pick == 2) return;  // Cancel: the download goes on
                       const int mode = pick == 0 ? 1 : 2;  // Keep Files / Delete Files
                       if (mode == 2) {
                             // Never a file the user has open now (as Delete in the browser refuses):
                             // a video on a screen, or the song playing as background music.
                             for (const auto& jn : browser_.downloadJobs()) {
-                                if (jn.uri != uri) continue;
+                                if (jn.id != jobId) continue;
                                 for (int i = 0; i < VulkanRenderer::kMaxVideoSlots; ++i) {
                                     if (slotActive(i) && !screens_[i].path.empty() &&
                                         dlPathUnder(screens_[i].path, jn.localPath)) {
@@ -825,7 +825,7 @@ void App::askStopDownload() {
                             }
                       }
                       for (const auto& jn : browser_.downloadJobs()) {  // still the same transfer?
-                          if (jn.state == 0 && jn.uri == uri) {
+                          if (jn.state == 0 && jn.id == jobId) {
                               browser_.stopDownload(mode);
                               break;
                           }
@@ -838,9 +838,9 @@ void App::askStopDownload() {
     askConfirm("Stop Download?",
                "Stop \"" + nm + "\"? " + (keeps ? "Files that are already finished stay." : "What is already downloaded is deleted."),
                "Yes, Stop",
-               [this, uri, keeps] {
+               [this, jobId, keeps] {
                    for (const auto& jn : browser_.downloadJobs()) {  // still the same transfer?
-                       if (jn.state != 0 || jn.uri != uri) continue;
+                       if (jn.state != 0 || jn.id != jobId) continue;
                        // Files may have finished while the question was open — and the text said what
                        // is downloaded is deleted. Ask what happens to them now, before stopping.
                        int finishedNow = 0;
