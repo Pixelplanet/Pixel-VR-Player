@@ -1307,6 +1307,13 @@ int PluginHost::compareVersions(const std::string& a, const std::string& b) {
     return 0;
 }
 
+bool PluginHost::appNewEnough(const std::string& minApp, std::string app) {
+    if (app.empty()) app = PIXELVR_VERSION_STRING;
+    if (!app.empty() && app[0] == 'v') app.erase(0, 1);
+    if (minApp.empty() || app.empty() || !std::isdigit(static_cast<unsigned char>(app[0]))) return true;
+    return compareVersions(app, minApp) >= 0;
+}
+
 void PluginHost::uninstall(int idx) {
     if (idx < 0 || idx >= static_cast<int>(plugins_.size())) return;
     Plugin& p = plugins_[static_cast<size_t>(idx)];

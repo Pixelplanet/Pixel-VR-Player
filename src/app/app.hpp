@@ -858,6 +858,7 @@ private:
         LensShape lens;      // the lens of an immersive format (projection 2): equirect or a fisheye angle
         LensShape fileSpan;  // the span the file itself states for an equirect picture (plain 180 when it says nothing)
         bool swapEyes = false;  // this file's two views are stored the wrong way round
+        bool fileSwapped = false;  // ... as the file itself says (its metadata)
         bool web = false;    // shows the web browser instead of a video
         bool webSuspended = false;  // its BrowserHost is alive, paused behind a natively playing (Plex) video
         std::chrono::steady_clock::time_point plexReportAt{};

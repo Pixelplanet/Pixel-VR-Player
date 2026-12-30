@@ -132,6 +132,8 @@ public:
     bool probePackage(const std::string& file, PackageInfo& out);
     // Dotted version compare: <0 a older, 0 same, >0 a newer.
     static int compareVersions(const std::string& a, const std::string& b);
+    // Whether this player is new enough for a plugin that asks for `minApp` ("" = any; "dev" builds: always).
+    static bool appNewEnough(const std::string& minApp, std::string app = {});
 
     std::vector<Plugin>& plugins() { return plugins_; }
     const std::vector<Plugin>& plugins() const { return plugins_; }

@@ -17,6 +17,7 @@ struct FormatHint {
     // set only for centred bounds under 300° across, with projection 2.
     int hAngle = 0;
     int vAngle = 0;
+    bool rightFirst = false;  // stereo 1 / 2: the right eye's picture is the left / upper one
 };
 
 // MKV StereoMode / MP4 st3d+sv3d, as FFmpeg exports them.
@@ -30,5 +31,7 @@ int stereoFromPicture(const AVFrame* frame, float* scores = nullptr);
 // The layout a file name says (lower-case name, no folders): the same rules as the player's own guess
 // when it opens a file. 1 side-by-side (also "3d" and VR180 names), 2 top-bottom, -1 the name says nothing.
 int stereoFromName(const std::string& lowerName);
+// "_3dv" as a word of its own: the views one above the other ("_3dh": side by side). Not "3dvideo".
+bool nameSays3dVertical(const std::string& lowerName);
 
 }  // namespace pixelvr

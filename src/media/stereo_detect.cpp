@@ -1,6 +1,7 @@
 #include "media/stereo_detect.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <climits>
 #include <cmath>
 #include <cstdint>
@@ -30,6 +31,7 @@ FormatHint formatFromMetadata(const AVStream* stream) {
             case AV_STEREO3D_TOPBOTTOM: hint.stereo = 2; break;
             default: break;  // frame / line / column interleaving: not supported
         }
+        hint.rightFirst = hint.stereo > 0 && (s3d->flags & AV_STEREO3D_FLAG_INVERT) != 0;
     }
     if (const AVPacketSideData* sd =
             av_packet_side_data_get(cp->coded_side_data, cp->nb_coded_side_data, AV_PKT_DATA_SPHERICAL)) {
@@ -114,11 +116,19 @@ int stereoFromPicture(const AVFrame* frame, float* scores) {
     return 0;
 }
 
+bool nameSays3dVertical(const std::string& n) {
+    const auto word = [](char c) { return std::isalnum(static_cast<unsigned char>(c)) != 0; };
+    for (size_t at = n.find("3dv"); at != std::string::npos; at = n.find("3dv", at + 1)) {
+        if ((at == 0 || !word(n[at - 1])) && (at + 3 == n.size() || !word(n[at + 3]))) return true;
+    }
+    return false;
+}
+
 int stereoFromName(const std::string& n) {
     auto has = [&n](const char* t) { return n.find(t) != std::string::npos; };
     // (Bare "tb" / "ou" would match "youtube" or "tour": only with a separator, as the player does.)
     if (has("_tb") || has("-tb") || has("_ou") || has("overunder") ||
-        has("over-under") || has("htab") || has("h-tab")) {
+        has("over-under") || has("htab") || has("h-tab") || nameSays3dVertical(n)) {
         return 2;
     }
     if (has("sbs") || has("_lr") || has("sidebyside") || has("side-by-side") || has("3d")) return 1;

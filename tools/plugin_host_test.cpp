@@ -105,6 +105,11 @@ int main(int argc, char** argv) {
               pixelvr::pluginStallAfter(2.0).count() == 1500 && pixelvr::pluginStallAfter(0.01).count() == 5000,
           "a stall is reported after half a second, later for very few frames per second");
 
+    check(PluginHost::appNewEnough("", "v1.30.0") && PluginHost::appNewEnough("1.30.0", "v1.30.0") &&
+              PluginHost::appNewEnough("1.9.2", "v1.30.0") && PluginHost::appNewEnough("9.0", "dev") &&
+              !PluginHost::appNewEnough("1.31.0", "v1.30.0") && !PluginHost::appNewEnough("2.0", "1.30.5"),
+          "a plugin can ask for a newer player");
+
     PluginHost host;
     host.init();
     check(host.plugins().size() == 6, "found 6 plugins");

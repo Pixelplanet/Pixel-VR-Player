@@ -63,7 +63,7 @@ Portions of this software are copyright (c) 2024 The FreeType Project (www.freet
 ---
 
 ## 6. FFmpeg
-- **Copyright:** (c) 2000-2024 the FFmpeg developers
+- **Copyright:** (c) 2000-2025 the FFmpeg developers
 - **License:** GNU Lesser General Public License (LGPL), version 2.1 or later
 - **Website:** https://ffmpeg.org
 
@@ -74,7 +74,7 @@ In accordance with the LGPL:
 - The source code for FFmpeg and our specific V4L2 zero-copy DMA-BUF patch set is provided in the repository under `third_party/ffmpeg/`.
 - Full FFmpeg source code is available at https://ffmpeg.org.
 
-**Modified FFmpeg in release builds.** Release builds carry a modified FFmpeg 7.0
+**Modified FFmpeg in release builds.** Release builds carry a modified FFmpeg 8.0
 `libavcodec`, `libavutil` and `libswresample` (the patches in `third_party/ffmpeg/`,
 built with `third_party/ffmpeg/build.sh`, with dav1d for AV1) inside the `pixelvr`
 executable. At start they are written as separate shared libraries to

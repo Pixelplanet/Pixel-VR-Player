@@ -66,6 +66,7 @@ extern "C" {
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <thread>
+#include <tuple>
 #include <unistd.h>
 #include <vector>
 
@@ -1780,6 +1781,15 @@ struct MusicAppTest {
             again.setSwapEyes("/v/one.mkv", false);
             again.save();
             check(!has("\t2\t1\n") && !has("\t-2") && has("f3\t2\n"), "swap: off again: the lines are as they were");
+            // A file that says itself that its eyes are swapped: off is a choice, and kept.
+            again.setSwapEyes("/v/one.mkv", false, {}, true);
+            again.save();
+            PlaybackMemory third;
+            third.load();
+            const auto* k = third.find("/v/one.mkv");
+            check(k && k->keepEyes && !k->swapEyes && has("\t-2\t0\n") && !third.find("/v/three.mkv")->keepEyes, "swap: switched off against the file: kept");
+            third.setSwapEyes("/v/one.mkv", true, {}, true);
+            check(third.find("/v/one.mkv")->swapEyes && !third.find("/v/one.mkv")->keepEyes, "swap: and on again");
             fs::remove(state);
         }
         App app;
@@ -4309,10 +4319,11 @@ static void testFisheyeMetadata() {
             m->bound_right = static_cast<uint32_t>(r * 4294967296.0);
             m->bound_bottom = static_cast<uint32_t>(b * 4294967296.0);
         }
-        void stereo3d(AVStereo3DType type) {
+        void stereo3d(AVStereo3DType type, int flags = 0) {
             AVPacketSideData* sd = av_packet_side_data_new(&par.coded_side_data, &par.nb_coded_side_data,
                                                            AV_PKT_DATA_STEREO3D, sizeof(AVStereo3D), 0);
             reinterpret_cast<AVStereo3D*>(sd->data)->type = type;
+            reinterpret_cast<AVStereo3D*>(sd->data)->flags = flags;
         }
     };
     {
@@ -4322,6 +4333,18 @@ static void testFisheyeMetadata() {
               "metadata: no side data says nothing");
         check(formatFromMetadata(nullptr).projection == -1, "metadata: a null stream says nothing");
     }
+    for (const auto& [type, flags, stereo, right] : {std::tuple{AV_STEREO3D_SIDEBYSIDE, AV_STEREO3D_FLAG_INVERT, 1, true},
+                                                     std::tuple{AV_STEREO3D_TOPBOTTOM, AV_STEREO3D_FLAG_INVERT, 2, true},
+                                                     std::tuple{AV_STEREO3D_TOPBOTTOM, 0, 2, false},
+                                                     std::tuple{AV_STEREO3D_2D, AV_STEREO3D_FLAG_INVERT, 0, false}}) {
+        FakeStream s;
+        s.stereo3d(type, flags);
+        const FormatHint h = formatFromMetadata(&s.stream);
+        check(h.stereo == stereo && h.rightFirst == right, "metadata: right eye first, type " + std::to_string(type) + " flags " + std::to_string(flags));
+    }
+    check(stereoFromName("film_3dv.mp4") == 2 && stereoFromName("film 3dv 180.mkv") == 2 && stereoFromName("film_3dh.mp4") == 1 &&
+              stereoFromName("my_3dvideo.mp4") == 1 && stereoFromName("x3dv.mp4") == 1 && stereoFromName("film_3d.mkv") == 1,
+          "names: _3dv is one above the other, _3dh and plain 3d side by side");
     {
         FakeStream s;
         s.spherical(AV_SPHERICAL_EQUIRECTANGULAR, 0.0, 0.0, 0.0, 0.0);
@@ -4595,6 +4618,37 @@ void MusicAppTest::fisheyeBoundsOpens(const std::string& home) {
         }
         app.closeMedia(0);
         fs::remove(dst);
+    }
+    {  // "Right eye first" in a Matroska file: shown swapped, until the viewer switches it off for this file.
+        const std::string p = home + "/right_first.mkv", q = home + "/left_first.mkv";
+        for (const auto& [file, mode] : {std::pair{p, "right_left"}, std::pair{q, "left_right"}}) {
+            check(runCmd("ffmpeg -v error -y -f lavfi -i testsrc=s=640x360:r=25:d=1 -pix_fmt yuv420p -metadata:s:v:0 stereo_mode=" +
+                         std::string(mode) + " '" + file + "'"),
+                  std::string("right eye first: a test clip, ") + mode);
+        }
+        const auto& sc = app.screens_[0];
+        check(open(q, 0) && sc.stereo == 1 && !sc.swapEyes && !sc.fileSwapped, "right eye first: a left-first file is not swapped");
+        app.closeMedia(0);
+        check(open(p, 0) && sc.stereo == 1 && sc.swapEyes && sc.fileSwapped, "right eye first: the file says so: swapped");
+        const auto swapRow = [&] {
+            app.openFormatMenu();
+            for (const std::string& o : app.actionMenu_.options) {
+                if (o.rfind("Swap Left and Right Eye: ", 0) == 0) return o;
+            }
+            return std::string();
+        };
+        const std::string on = swapRow();
+        if (!on.empty()) app.chooseFormatRow(on);
+        check(on.find("On") != std::string::npos && !sc.swapEyes, "right eye first: the menu shows it, and switches it off");
+        app.closeMedia(0);
+        check(open(p, 0) && !sc.swapEyes, "right eye first: off stays off at the next play");
+        const std::string off = swapRow();
+        if (!off.empty()) app.chooseFormatRow(off);
+        app.closeMedia(0);
+        check(open(p, 0) && sc.swapEyes, "right eye first: and on again");
+        app.closeMedia(0);
+        fs::remove(p);
+        fs::remove(q);
     }
     // VR180 with nothing in its name or its data: two nearly square views side by side in a very high frame. A
     // 16:9 frame of that kind is a flat 3D film. The white middle of each eye fills the card of a VR180 video.

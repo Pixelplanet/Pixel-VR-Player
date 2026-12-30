@@ -797,7 +797,10 @@ void SettingsMenu::refresh() {
                 bool have = false;
                 for (const auto& pl : list) have = have || pl.id == e.id;
                 if (have) continue;  // installed ones are under Plugins & Logs (updates: their Update button)
-                Row r{e.name, repo_->downloading(e.id) ? std::string("Downloading...") : (e.summary.empty() ? e.description : e.summary),
+                Row r{e.name, repo_->downloading(e.id)               ? std::string("Downloading...")
+                              : !PluginHost::appNewEnough(e.minApp) ? "Needs Pixel VR Player " + e.minApp + " or newer"
+                              : e.summary.empty()                   ? e.description
+                                                                    : e.summary,
                       Action::OpenStorePlugin};
                 r.data = static_cast<int>(ei);
                 rows_.push_back(r);
@@ -866,7 +869,9 @@ void SettingsMenu::refresh() {
             }
             for (size_t i = 0; i < text.size() && i < 15; ++i) para(text[i].first, text[i].second);
             const bool busy = repo_->downloading(e->id);
-            button(busy ? "Downloading..." : (update ? "Update to " + e->version : "Install"), Action::InstallRepoPlugin, true, ei, !busy);
+            const bool fits = PluginHost::appNewEnough(e->minApp);
+            if (!fits) status_ = "Needs Pixel VR Player " + e->minApp + " or newer. Update the player first.";
+            button(busy ? "Downloading..." : (update ? "Update to " + e->version : "Install"), Action::InstallRepoPlugin, true, ei, !busy && fits);
             button("Back", Action::Back, false);
         } else if (section_ == kVaultMoveSection) {
             VaultManager& vm = VaultManager::instance();
@@ -1294,7 +1299,7 @@ SettingsMenu::PluginUpdate SettingsMenu::pluginUpdate(int pluginIdx) const {
     }
     if (repo_) {
         for (const auto& e : repo_->entries()) {
-            if (e.id == p.id && PluginHost::compareVersions(e.version, u.version.empty() ? p.version : u.version) > 0) u = {e.version, -1};
+            if (e.id == p.id && PluginHost::appNewEnough(e.minApp) && PluginHost::compareVersions(e.version, u.version.empty() ? p.version : u.version) > 0) u = {e.version, -1};
         }
     }
     return u;

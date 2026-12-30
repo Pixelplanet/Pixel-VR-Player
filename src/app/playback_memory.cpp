@@ -69,7 +69,7 @@ void PlaybackMemory::load() {
             e.touched = std::stoll(f[4]);
             if (f.size() >= 6) e.fingerprint = f[5];
             if (f.size() >= 7) e.subtitle = std::max(std::stoi(f[6]), kNoSubtitleChoice);
-            if (f.size() == 8) e.swapEyes = f[7] == "1";
+            if (f.size() == 8) e.swapEyes = f[7] == "1", e.keepEyes = f[7] == "0";
             entries_[f[0]] = e;
         } catch (const std::exception&) {
             continue;  // skip malformed lines
@@ -100,8 +100,8 @@ void PlaybackMemory::save() {
                 out << '\t' << e.stereo
                     << '\t' << e.touched << '\t' << e.fingerprint;
                 // (only for files with a subtitle choice or a swap: the other lines stay readable for older versions)
-                if (e.subtitle != kNoSubtitleChoice || e.swapEyes) out << '\t' << e.subtitle;
-                if (e.swapEyes) out << "\t1";
+                if (e.subtitle != kNoSubtitleChoice || e.swapEyes || e.keepEyes) out << '\t' << e.subtitle;
+                if (e.swapEyes || e.keepEyes) out << (e.swapEyes ? "\t1" : "\t0");
                 out << '\n';
             }
         }
@@ -211,10 +211,11 @@ void PlaybackMemory::setFormat(const std::string& path, int projection, int ster
     if (!fingerprint.empty()) e.fingerprint = fingerprint;
 }
 
-void PlaybackMemory::setSwapEyes(const std::string& path, bool on, const std::string& fingerprint) {
+void PlaybackMemory::setSwapEyes(const std::string& path, bool on, const std::string& fingerprint, bool fileSays) {
     if (path.empty()) return;
     Entry& e = touch(path);
     e.swapEyes = on;
+    e.keepEyes = !on && fileSays;
     if (!fingerprint.empty()) e.fingerprint = fingerprint;
 }
 

@@ -161,7 +161,7 @@ void detect_format(const std::string& path, VulkanRenderer::ProjectionMode& proj
     stereoFromName = true;
     if (contains(p, "_tb") || contains(p, "-tb") || contains(p, "_ou") ||
         contains(p, "overunder") || contains(p, "over-under") ||
-        contains(p, "htab") || contains(p, "h-tab")) {
+        contains(p, "htab") || contains(p, "h-tab") || nameSays3dVertical(p)) {
         stereo = VulkanRenderer::StereoMode::TopBottom;
     } else if (contains(p, "sbs") || contains(p, "_lr") ||
                contains(p, "sidebyside") || contains(p, "side-by-side") ||
@@ -1841,6 +1841,9 @@ void App::finishLoadMedia(int slot, const std::string& playlistError) {
     }
     sc.projection = static_cast<int>(proj);
     sc.stereo = sc.engine.frameSequential() ? 3 : static_cast<int>(stereo);  // FS3D shows as its own format
+    // "Right eye first" in the file (Matroska), in the layout it is shown in: swapped, unless switched off by hand.
+    sc.fileSwapped = meta.rightFirst && meta.stereo == sc.stereo;
+    if (!sameFile && sc.fileSwapped && (remembered == nullptr || !remembered->keepEyes)) sc.swapEyes = true;
     sc.lens = lens;
 #ifdef PIXELVR_ENABLE_DEPTH3D
     releaseIneligibleDepth3DOwner();
@@ -6514,7 +6517,8 @@ void App::chooseFormatRow(const std::string& opt) {
         const std::string path = playing ? cur().path : formatMenuPath_;
         // Kept for this file; never for vault files or a Plex / Jellyfin play.
         if (!VaultManager::isPrivatePath(path) && !(playing && cur().webSuspended)) {
-            playbackMemory_.setSwapEyes(path, on, playing ? cur().fingerprint : PlaybackMemory::fingerprintOf(path));
+            playbackMemory_.setSwapEyes(path, on, playing ? cur().fingerprint : PlaybackMemory::fingerprintOf(path),
+                                        playing && cur().fileSwapped);
             playbackMemory_.save();
         }
         if (!playing) showNotice("Saved: used the next time this file plays");
@@ -12651,7 +12655,7 @@ int App::run() {
                         const bool is360 = !is180 && is_vr360_media(pathOrName, w, h);
                         const bool isTb  = contains(lower, "_tb") || contains(lower, "-tb") ||
                                            contains(lower, "_ou") || contains(lower, "overunder") ||
-                                           contains(lower, "htab");
+                                           contains(lower, "htab") || nameSays3dVertical(lower);
                         const bool isSbs = contains(lower, "sbs") || contains(lower, "_lr") ||
                                            contains(lower, "sidebyside") || contains(lower, "3d");
 
