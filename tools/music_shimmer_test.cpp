@@ -15,6 +15,7 @@
 //   music_shimmer_test --hub <dir>
 //   music_shimmer_test --lookaround <dir>
 //   music_shimmer_test --settings <dir>
+//   music_shimmer_test --downloads <dir>
 //   music_shimmer_test --pictures <dir> [<picture.ppm> <map.u16> <map width> <map height>]
 //   music_shimmer_test --golden <dir>
 //   music_shimmer_test --fisheye <dir>
@@ -37,6 +38,9 @@
 // --settings checks the Settings pages at every Text Size, the vault locked and open: the laser finds every row,
 // slider step and pill where the layout says and where they are drawn, and the section list; and writes pictures
 // of the pages (.ppm). It works in a HOME of its own in <dir>.
+// --downloads writes pictures of the Downloads list (a folder closed and open, its files in every state, at
+// 90/105/140 % text), the Stop and Close Player questions, the pending-close note and the rail's power button
+// (.ppm). It works in a HOME of its own in <dir>.
 // --dock writes pictures of the dock's Now Playing strip and the side panel in their states (.ppm) and
 // checks that the panel button is drawn where the layout says, and the drawer after the hub's closing animation.
 // --bar <dir> measures the bar under a slideshow: its thickness and calm on screens of several sizes, the layer
@@ -92,6 +96,7 @@
 #include "gfx/vulkan_renderer.hpp"
 #include "media/cover_art.hpp"
 #include "plugins/plugin_host.hpp"
+#include "ui/downloads_model.hpp"
 #include "ui/settings_layout.hpp"
 #include "ui/settings_menu.hpp"
 #include "util/sphere_map.hpp"
@@ -101,6 +106,8 @@ namespace pixelvr {
 struct MusicAppTest {
     static void hover(VulkanRenderer& r, int id) { r.pointerButton_ = id; }
     static void textScale(VulkanRenderer& r, float s) { r.uiTextScale_ = s; }
+    // The rail's power button x, as drawRailText measured it (to aim the laser at it).
+    static float powerCx(const VulkanRenderer& r) { return r.powerCx_; }
     static void screenRow(VulkanRenderer& r, bool on) { r.screenControlsVisible_ = on; }
     static void hub(VulkanRenderer& r, bool on) { r.browserVisible_ = on; }
     // One page of the hub: 0 Files, 1 Music, 2 Settings, 3 Downloads (-1: the hub is closed).
@@ -4246,11 +4253,260 @@ static void quitNow(int rc) {
     std::_Exit(rc);
 }
 
+// The Downloads list and its questions, drawn by the real renderer: a folder row closed and open
+// (its files in every state, a long name, a path inside the folder), at 90 and 140 % text, the Stop
+// question with finished files, the Close Player questions, the pending-close note, and the rail's
+// power button (quiet, hovered, and with the stick's focus ring). The rows are built as app.cpp's
+// Downloads block builds them, with the model's own text (ui/downloads_model.hpp).
+void downloadsPages(Rig& rig, const std::string& dir) {
+    namespace fs = std::filesystem;
+    using VR = VulkanRenderer;
+    VR& r = rig.r;
+    const std::string home = dir + "/home";
+    fs::remove_all(home);
+    fs::create_directories(home + "/.config/pixelvr");
+    setenv("HOME", home.c_str(), 1);
+    setenv("XDG_CONFIG_HOME", (home + "/.config").c_str(), 1);
+
+    r.setPanelCurve(0.0f);
+    r.setPanelStyle(1);
+    r.setMiniPlayer({});
+    r.setMusicPanel({});
+    r.setControlBar(false);
+    MusicAppTest::hover(r, -1);
+    const auto settle = [&](int n) {
+        for (int i = 0; i < n; ++i) {
+            rig.frame(0.0f, 0.0f);
+            std::this_thread::sleep_for(std::chrono::milliseconds(8));
+        }
+    };
+    const auto view = [&](const std::string& name, float yaw, float pitch, float span, int w, int h) {
+        rig.readBack();
+        writeView(rig, dir + "/dl_" + name + ".ppm", yaw, pitch, span, w, h);
+    };
+    const auto viewFull = [&](const std::string& name) { view(name, 0.0f, 0.0f, 26.0f, 1800, 1160); };
+
+    // A folder job mid-run, its files in every state, and a finished single file.
+    Browser::DownloadJob folder;
+    folder.name = "Holiday Videos";
+    folder.localPath = home + "/Downloads/Holiday Videos";
+    folder.uri = "smb://server/share/Holiday Videos";
+    folder.state = 0;  // downloading
+    folder.isDir = true;
+    const struct {
+        const char* rel;
+        long long mb;
+        int state;
+        int pct;  // live bytes, in % of the size (an active row)
+    } kFiles[] = {
+        {"beach morning.mp4", 180, Browser::kFileDone, 100},
+        {"beach evening.mp4", 240, Browser::kFileActive, 45},
+        {"dinner with a very long name indeed.mp4", 320, Browser::kFileWaiting, 0},
+        {"day two/sunrise.mp4", 150, Browser::kFilePaused, 30},
+        {"day two/sunset.mp4", 150, Browser::kFileStopped, 0},
+        {"old clip.mp4", 90, Browser::kFileFailed, 0},
+    };
+    long long liveBytes = 0;
+    for (const auto& kf : kFiles) {
+        Browser::DownloadFile f;
+        f.rel = kf.rel;
+        const std::size_t slash = f.rel.find_last_of('/');
+        f.name = slash == std::string::npos ? f.rel : f.rel.substr(slash + 1);
+        f.size = kf.mb * 1048576;
+        f.state = kf.state;
+        f.bytes = f.size * kf.pct / 100;
+        if (f.state != Browser::kFileStopped) folder.total += f.size;
+        if (f.state == Browser::kFileDone) folder.bytes += f.size;
+        if (f.state == Browser::kFileActive) liveBytes = f.bytes;
+        folder.files.push_back(f);
+    }
+    folder.bytes += liveBytes;
+    Browser::DownloadJob single;
+    single.name = "Fireworks.mp4";
+    single.localPath = home + "/Downloads/Fireworks.mp4";
+    single.uri = "smb://server/share/Fireworks.mp4";
+    single.state = 1;  // done
+    single.total = single.bytes = 48 * 1048576;
+    const std::vector<Browser::DownloadJob> jobs = {folder, single};
+
+    // The rows as app.cpp builds them (a size as the rows show it, the model's state text).
+    const auto sizeText = [](long long bytes) {
+        char b[32];
+        if (bytes >= 1048576) std::snprintf(b, sizeof(b), "%.1f MB", bytes / 1048576.0);
+        else if (bytes >= 1024) std::snprintf(b, sizeof(b), "%.0f KB", bytes / 1024.0);
+        else std::snprintf(b, sizeof(b), "%lld B", bytes);
+        return std::string(b);
+    };
+    const auto buildItems = [&](const std::vector<Browser::DownloadJob>& js, bool expanded) {
+        std::vector<VR::DownloadItem> out;
+        std::vector<std::string> rows;
+        for (std::size_t i = 0; i < js.size(); ++i) {
+            const Browser::DownloadJob& j = js[i];
+            VR::DownloadItem di;
+            di.label = j.name;
+            di.state = j.state;
+            di.job = static_cast<int>(i);
+            di.jobState = j.state;
+            di.progress = j.total > 0 ? static_cast<float>(static_cast<double>(j.bytes) / static_cast<double>(j.total))
+                                      : (j.state == 1 ? 1.0f : 0.0f);
+            char det[192];
+            if (j.state == 0) {
+                const int pct = j.total > 0 ? static_cast<int>(j.bytes * 100 / j.total) : 0;
+                std::snprintf(det, sizeof(det), "Downloading \xB7 %.1f / %.1f MB (%d%%) \xB7 12.3 MB/s",
+                              j.bytes / 1048576.0, j.total / 1048576.0, pct);
+                di.expandable = j.isDir && !j.files.empty();
+                di.expanded = di.expandable && expanded;
+            } else {
+                std::snprintf(det, sizeof(det), "Completed \xB7 %s \xB7 Stored in ~/Downloads", sizeText(j.total).c_str());
+            }
+            di.detail = det;
+            out.push_back(di);
+            rows.push_back(j.name + "  " + det);
+            if (!di.expanded) continue;
+            for (std::size_t f = 0; f < j.files.size(); ++f) {
+                const Browser::DownloadFile& ff = j.files[f];
+                VR::DownloadItem fi;
+                fi.label = dlmodel::fileDisplayName(ff);
+                fi.state = j.state;
+                fi.jobState = j.state;
+                fi.job = static_cast<int>(i);
+                fi.file = static_cast<int>(f);
+                fi.fileState = ff.state;
+                fi.fileButtons = (j.state == 0);
+                std::string d = sizeText(ff.size);
+                const std::string st = dlmodel::fileStateText(ff, ff.bytes);
+                if (!st.empty()) d += " \xB7 " + st;
+                fi.detail = d;
+                out.push_back(std::move(fi));
+                rows.push_back(fi.label + "  " + d);
+            }
+        }
+        return std::pair<std::vector<VR::DownloadItem>, std::vector<std::string>>(std::move(out), std::move(rows));
+    };
+    // The status line as Browser::downloadText builds it (the name, the bytes, the speed, the ETA).
+    const auto statusText = [&]() {
+        char b[160];
+        const int pct = folder.total > 0 ? static_cast<int>(folder.bytes * 100 / folder.total) : 0;
+        const double mb = folder.bytes / 1048576.0, mt = folder.total / 1048576.0;
+        const int secs = folder.total > folder.bytes ? static_cast<int>((folder.total - folder.bytes) / (12.3 * 1048576.0)) : 0;
+        std::snprintf(b, sizeof(b), "Holiday Videos  %d%%  %.0f/%.0f MB  12.3 MB/s  ETA %d:%02d", pct, mb, mt, secs / 60, secs % 60);
+        return std::string(b);
+    };
+    const auto showList = [&](const std::vector<Browser::DownloadJob>& js, bool expanded, bool active, bool closePending = false) {
+        auto [items, rows] = buildItems(js, expanded);
+        std::vector<std::string> buttons;
+        if (active) {
+            buttons.push_back("Pause All");
+            buttons.push_back("Cancel Active");
+        }
+        buttons.push_back("Clear Completed");
+        if (closePending) buttons.push_back("Cancel Close");
+        r.setActiveDownloadCount(active ? 1 : 0);
+        r.setDownloadsBadge(active, false, false);
+        r.setDownloads(true, "Downloads", rows,
+                       active ? statusText()
+                              : "D-pad: Select  |  Right: Open  |  A: Play / Pause  |  Y: Options  |  B: Back",
+                       buttons, items);
+    };
+    const auto showDialog = [&](int page, const std::string& title, const std::string& text,
+                                std::vector<std::string> options, int focused) {
+        VR::ActionMenuData d;
+        d.visible = true;
+        d.page = page;
+        d.title = title;
+        d.subtitle = text;
+        d.options = std::move(options);
+        d.selectedOption = focused;
+        d.footer = "B: Cancel";
+        r.setActionMenu(d);
+    };
+
+    MusicAppTest::hubPage(r, 3);  // the Downloads page
+    settle(4);
+    // 1. The list closed: the folder stays one row with its arrow.
+    MusicAppTest::textScale(r, 1.05f);
+    showList(jobs, false, true);
+    settle(6);
+    viewFull("closed");
+    // 2. Open: the files under it, indented, each with name, size, progress and state.
+    showList(jobs, true, true);
+    settle(6);
+    viewFull("open");
+    // 3./4. The same list at 90 and 140 % text.
+    MusicAppTest::textScale(r, 0.90f);
+    settle(6);
+    viewFull("open_90");
+    MusicAppTest::textScale(r, 1.40f);
+    settle(6);
+    viewFull("open_140");
+    MusicAppTest::textScale(r, 1.05f);
+    // 5. Stop on a folder that has finished files: Keep Files / Delete Files / Cancel (focused).
+    showDialog(menupage::Choice, "Stop Download?",
+               "Stop \"Holiday Videos\"? The half-loaded file always goes.",
+               {"Keep Files", "Delete Files", "Cancel"}, 2);
+    settle(6);
+    viewFull("stop_question");
+    // 6. Close Player while downloads run: Close Now / Finish Downloads, Then Close / Cancel.
+    showDialog(menupage::Choice, "Close Player?", "Downloads are still running. Finished files stay.",
+               {"Close Now", "Finish Downloads, Then Close", "Cancel"}, 2);
+    settle(6);
+    viewFull("close_question");
+    // 7. Close Player with nothing running: the plain question (Cancel focused).
+    showList({single}, false, false);  // (nothing running: the finished jobs only)
+    showDialog(menupage::Confirm, "Close Player?", "Close the player now?", {"Close Player", "Cancel"}, 1);
+    settle(6);
+    viewFull("close_plain");
+    // 8. A close pending: the note on the Downloads page and the power button's accent mark.
+    r.setActionMenu(VR::ActionMenuData{});
+    r.setClosePending(true);
+    showList(jobs, true, true, true);
+    settle(6);
+    viewFull("close_pending");
+    r.setClosePending(false);
+    // 9. The rail's power button: quiet, under the laser, and with the stick's focus ring.
+    MusicAppTest::hubPage(r, 0);
+    r.setDownloads(false, "Downloads", {}, "", {}, {});
+    settle(6);
+    // The view onto the rail's top row, from the hub's own layer (a cylinder: panel metres are not
+    // angles, so the direction comes from the surface point, as the laser aim does).
+    MenuSurface surface;
+    for (const CompositionLayer& cl : rig.layers) {
+        if (cl.swapchain == MusicAppTest::uiChain(r)) surface = MenuSurface{cl, hub_strip::hubOutline(false).cy};
+    }
+    const float powerX = MusicAppTest::powerCx(r), headerY = 0.455f;  // (kHeaderY: the rail's top row)
+    const auto lookAt = [&](float x, float y, float& yaw, float& pitch) {
+        const V3 d = surface.at(x, y);
+        yaw = std::atan2(-d.x, -d.z), pitch = std::atan2(d.y, std::hypot(d.x, d.z));
+    };
+    float railYaw = 0.0f, railPitch = 0.0f;
+    lookAt(-0.66f, headerY, railYaw, railPitch);  // (between the PIXEL VR name and the button)
+    view("rail_quiet", railYaw, railPitch, 16.0f, 1200, 400);
+    // (Aim the laser at the button: the hit test then lights its own glow.)
+    {
+        float yaw = 0.0f, pitch = 0.0f;
+        lookAt(powerX, headerY, yaw, pitch);
+        VR::ControllerVis c;
+        c.active = true;
+        const XrQuaternionf q = yawPitch(yaw, pitch);
+        c.orientation[0] = q.x, c.orientation[1] = q.y, c.orientation[2] = q.z, c.orientation[3] = q.w;
+        r.setLaserOwnsFocus(true);
+        r.setControllers(VR::ControllerVis{}, c);
+        settle(6);
+        view("rail_hover", railYaw, railPitch, 16.0f, 1200, 400);
+        r.setControllers(VR::ControllerVis{}, VR::ControllerVis{});
+        r.setLaserOwnsFocus(false);
+    }
+    r.setHubNavFocus(VR::kNavRail, hub_rail::kPowerId);
+    settle(6);
+    view("rail_focus", railYaw, railPitch, 16.0f, 1200, 400);
+    r.setHubNavFocus(VR::kNavContent, -1);
+}
+
 int main(int argc, char** argv) {
     // (browser_host.cpp re-runs /proc/self/exe with "--pvr-browser" to be the browser helper; a test
     // binary is not one: exit at once instead of running the suite again with that as the scratch dir.)
     if (argc > 1 && std::string(argv[1]) == "--pvr-browser") return 0;
-    std::string swapDir, goldenDir, fishDir, outDir, dockDir, pictureDir, statsDir, libraryDir, barDir, headerDir, lookDir, hubDir, settingsDir;
+    std::string swapDir, goldenDir, fishDir, outDir, dockDir, pictureDir, statsDir, libraryDir, barDir, headerDir, lookDir, hubDir, settingsDir, downloadsDir;
     Still given;
     bool checks = false, inScene = false;
     for (int i = 1; i < argc; ++i) {
@@ -4265,6 +4521,7 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--headers") == 0 && i + 1 < argc) headerDir = argv[++i];
         else if (std::strcmp(argv[i], "--hub") == 0 && i + 1 < argc) hubDir = argv[++i];
         else if (std::strcmp(argv[i], "--settings") == 0 && i + 1 < argc) settingsDir = argv[++i];
+        else if (std::strcmp(argv[i], "--downloads") == 0 && i + 1 < argc) downloadsDir = argv[++i];
         else if (std::strcmp(argv[i], "--lookaround") == 0 && i + 1 < argc) lookDir = argv[++i];
         else if (std::strcmp(argv[i], "--pictures") == 0 && i + 1 < argc) {
             pictureDir = argv[++i];
@@ -4355,6 +4612,13 @@ int main(int argc, char** argv) {
     }
     if (!settingsDir.empty()) {
         settingsPages(rig, settingsDir);
+        std::printf("%d checks, %d failed\n", g_checks, g_failures);
+        std::fflush(stdout);
+        rig.r.waitIdle();
+        quitNow(g_failures ? 1 : 0);
+    }
+    if (!downloadsDir.empty()) {
+        downloadsPages(rig, downloadsDir);
         std::printf("%d checks, %d failed\n", g_checks, g_failures);
         std::fflush(stdout);
         rig.r.waitIdle();
