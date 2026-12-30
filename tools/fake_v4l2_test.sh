@@ -43,6 +43,20 @@ env -u LD_LIBRARY_PATH ffmpeg -nostdin -v error -y -f lavfi -i testsrc2=size=640
 env -u LD_LIBRARY_PATH ffmpeg -nostdin -v error -y -f lavfi -i testsrc2=size=640x352:rate=30 -t 24 -pix_fmt yuv420p \
     -c:v libx264 -preset ultrafast -crf 28 -g 330 -bf 3 -sc_threshold 0 -threads 2 "$work/long.mp4" || exit 1
 
+# Interlaced H.264 in both field orders, the same picture progressive, and one interlaced file above
+# 1920x1088: the decoder choice over the fake device, checked with decoder_policy_test at the end.
+env -u LD_LIBRARY_PATH ffmpeg -nostdin -v error -y -f lavfi -i testsrc2=size=640x352:rate=25 -t 4 \
+    -vf tinterlace=interleave_top,format=yuv420p -c:v libx264 -preset ultrafast -crf 23 -g 25 \
+    -x264-params tff=1 "$work/interlaced_tff.mp4" || exit 1
+env -u LD_LIBRARY_PATH ffmpeg -nostdin -v error -y -f lavfi -i testsrc2=size=640x352:rate=25 -t 4 \
+    -vf tinterlace=interleave_bottom,format=yuv420p -c:v libx264 -preset ultrafast -crf 23 -g 25 \
+    -x264-params bff=1 "$work/interlaced_bff.mp4" || exit 1
+env -u LD_LIBRARY_PATH ffmpeg -nostdin -v error -y -f lavfi -i testsrc2=size=640x352:rate=25 -t 4 \
+    -pix_fmt yuv420p -c:v libx264 -preset ultrafast -crf 23 -g 25 "$work/progressive.mp4" || exit 1
+env -u LD_LIBRARY_PATH ffmpeg -nostdin -v error -y -f lavfi -i testsrc2=size=2560x1440:rate=25 -t 3 \
+    -vf tinterlace=interleave_top,format=yuv420p -c:v libx264 -preset ultrafast -crf 23 -g 25 \
+    -x264-params tff=1 "$work/interlaced_big.mp4" || exit 1
+
 # name, expected exit code, faults, environment, arguments
 run() {
     local name="$1" want="$2" faults="$3" env="$4"
@@ -144,6 +158,37 @@ start onekey 0 "%3:silent" "A=1" "$work/onekey.mp4" 0 10 --cancel 13
 start onekey_once 0 "%3:once" "A=1" "$work/onekey.mp4" 0 10 --cancel 14
 start no_audio 0 "%3:silent" "A=1" "$work/silent.mp4" 0 10 --cancel 15
 finish
+
+# The decoder choice over the fake device (decoder_policy.hpp section 8): interlaced H.264 up to
+# 1920x1088 goes to the software decoder, decided from the sequence parameters when the file is opened,
+# so the hardware decoder is never opened for it - not even once to find out. decoder_policy_test prints
+# the decoder that took the file and how often the hardware was opened. The progressive control and the
+# interlaced file above 1920x1088 do open the fake device, which proves it was there to be opened.
+policy_bin="$build/bin/decoder_policy_test"
+if [[ -x "$policy_bin" ]]; then
+    policy() {  # name, file, wanted decoder text, wanted hardware opens ("0" or "many")
+        local name="$1" file="$2" want_codec="$3" want_opens="$4" rc=0 out="" opens="" ok=0
+        out=$(env FAKE_V4L2_LOG=1 LD_PRELOAD="$fake" timeout 90 "$policy_bin" "$file" "$want_codec" 2>&1) || rc=$?
+        opens=$(printf '%s\n' "$out" | sed -n 's/.*hardware opens \([0-9][0-9]*\).*/\1/p')
+        if [[ $rc -eq 0 && -n "$opens" ]]; then
+            [[ "$want_opens" == "0" && "$opens" == "0" ]] && ok=1
+            [[ "$want_opens" == "many" && "$opens" -gt 0 ]] && ok=1
+        fi
+        if [[ $ok -eq 1 ]]; then
+            echo "ok    $name (hardware opens $opens)"
+        else
+            echo "FAIL  $name: exit $rc, hardware opens ${opens:-none}, wanted $want_opens"
+            printf '%s\n' "$out" | tail -n 25 | sed 's/^/      /'
+            fails=$((fails + 1))
+        fi
+    }
+    policy interlaced_tff "$work/interlaced_tff.mp4" "(sw)" 0
+    policy interlaced_bff "$work/interlaced_bff.mp4" "(sw)" 0
+    policy progressive_hw "$work/progressive.mp4" "v4l2m2m" many
+    policy interlaced_big_hw "$work/interlaced_big.mp4" "v4l2m2m" many
+else
+    echo "skip  $policy_bin not built: the decoder choice over the fake device is not checked"
+fi
 
 # A guard's own reopen keeps the 1.5 s between two hardware opens, and each recovery is one line, no names.
 if grep -hE "h264|onekey|silent\.mp4" "$work"/*.log | grep -q "gives no picture"; then
