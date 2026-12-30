@@ -52,12 +52,14 @@ enum : int {
     PlaylistSaveFailed = 14,
     Library = 16,      // Options in the Music tab
     SettingPicker = 15,  // a Settings choice whose options do not fit its card: one row per option + its explanation
+    Choice = 17,       // a question with three or more answers (Keep / Delete / Cancel): a plain list
 };
 // The pages drawn and pointed at as a plain list of rows (every new list page belongs here, or it
 // opens as an empty box).
 inline bool isPlainList(int page) {
     return page == Main || page == MoveTo || page == Format || page == Tracks || page == Chromium ||
-           page == VrQuestion || page == FolderPlay || page == PlaylistPicker || page == PlaylistSaveFailed || page == Library;
+           page == VrQuestion || page == FolderPlay || page == PlaylistPicker || page == PlaylistSaveFailed ||
+           page == Library || page == Choice;
 }
 }  // namespace menupage
 
@@ -600,6 +602,20 @@ public:
         float progress = 0.0f;  // 0.0 to 1.0
         std::string detail;
         bool paused = false;    // active job is paused
+        // The list is flat rows: a job's own row (file = -1), then its files' rows while the folder
+        // is open. `job` is the job's index in the app's list, `file` the file's index in the job.
+        int job = -1;
+        int file = -1;
+        int jobState = -1;      // the job's state (a file row follows its job under the filter)
+        bool expandable = false;  // a folder whose file list is known: the arrow opens it
+        bool expanded = false;
+        int fileState = -1;     // -1: a job row; else a kDlFile... value below
+        bool fileButtons = false;  // a file row's small Pause / Resume and Stop buttons
+    };
+    // A file row's state (Browser::kFile...): what its row says and which buttons it shows.
+    enum : int {
+        kDlFileWaiting = 0, kDlFileActive = 1, kDlFilePaused = 2,
+        kDlFileDone = 3, kDlFileStopped = 4, kDlFileFailed = 5,
     };
 
     // File browser overlay: rich spatial card grid + sidebar navigation
@@ -824,12 +840,8 @@ public:
         downloadsFilter_ = f;
         downloadsFirst_ = 0;
     }
-    // Downloads list: 4 cards are shown; the stick scrolls through the rest.
-    void scrollDownloads(int delta) {
-        int shown = 0;
-        for (const auto& j : downloadJobs_) shown += downloadJobVisible(j.state) ? 1 : 0;
-        downloadsFirst_ = std::clamp(downloadsFirst_ + delta, 0, std::max(0, shown - 4));
-    }
+    // Downloads list: the rows that fit are shown; the stick scrolls through the rest.
+    void scrollDownloads(int delta);
     int downloadsFilter() const { return downloadsFilter_; }
     void setActiveDownloadCount(int c) { activeDownloadCount_ = c; }
 
@@ -861,10 +873,17 @@ public:
         for (const CrumbHit& c : browserCrumbHits_) out.push_back(c.index);
         return out;
     }
-    // Downloads: the jobs the filter lets through, in card order (indexes into the jobs). The focused
-    // one (-1 = none) gets the selection look and is scrolled into view when it changes.
+    // Downloads: the rows the filter lets through, in list order (indexes into the rows given with
+    // setDownloads). The focused one (-1 = none) gets the selection look and is scrolled into view
+    // when it changes.
     std::vector<int> downloadsShownJobs() const;
     void setDownloadsFocus(int job);
+    // The expand arrow of the hovered folder row (its row index), or -1.
+    int downloadsArrowHovered() const { return downloadsArrowHovered_; }
+    // "The player closes when the downloads are finished": the note on the Downloads page and the
+    // mark on the rail's power button.
+    void setClosePending(bool pending) { closePending_ = pending; }
+    bool closePending() const { return closePending_; }
     // The laser is on something on the panel that a press acts on (a card, row, button, rail item...).
     bool laserOnPanelTarget() const;
     // Centre (panel metres) of what a button press acts on now: the dialog's highlighted option, the
@@ -1322,6 +1341,7 @@ public:
         PlayQueue = 70,     // a list whose first line plays (the music's Queue tab)
         Microphone = 71,    // a hand microphone (the Lyrics tab)
         Books = 72,         // books on a shelf (the Library tab)
+        Power = 73,         // a power symbol (the hub rail's Close Player button)
         GlassPanel = 25, // rounded box with bevel + eye-dependent reflection sheen
     };
 
@@ -2183,6 +2203,24 @@ private:
     std::vector<DownloadItem> downloadJobs_;
     int downloadsBtnHovered_ = -1;
     int downloadsHovered_ = -1;
+    int downloadsArrowHovered_ = -1;  // the expand arrow of this row (an index into downloadJobs_)
+    bool closePending_ = false;       // the player closes when the downloads are finished
+    // Whether the row `i` of downloadJobs_ is listed under the current downloads filter (a file row
+    // follows its job's state).
+    bool downloadRowVisible(int i) const {
+        const DownloadItem& it = downloadJobs_[static_cast<std::size_t>(i)];
+        return downloadJobVisible(it.jobState >= 0 ? it.jobState : it.state);
+    }
+    // One visible row of the Downloads list (downloadRowsShown): its item index and its card.
+    struct DownloadRowVis {
+        int row = -1;
+        float cx = 0.0f, cy = 0.0f, hw = 0.0f, hh = 0.0f;
+    };
+    // The rows the filter lets through, from downloadsFirst_, that fit on the panel, with their
+    // rects. Shared by the drawing and the laser's hit-test, so they cannot disagree.
+    void downloadRowsShown(std::vector<DownloadRowVis>& out) const;
+    int downloadsShownCount() const;
+    int downloadMaxFirst() const;  // the last first-row that still fills the list
     int downloadsJobBtnHovered_ = -1;
     // Whether a job with `state` is listed under the current downloads filter
     // (0 = all, 1 = active/paused/queued, 2 = completed).
@@ -2662,6 +2700,7 @@ private:
     std::vector<int> settingsCrumbTargets_;
     int settingsCrumbHovered_ = -1;
     bool hubCloseHovered_ = false;
+    float powerCx_ = -0.530f;  // the rail's power button x (measured from the brand name each frame)
     int browserQuickFilter_ = 0;  // 0=Local, 1=Videos, 2=Music, 3=SMB, 4=Downloads, 5=Bookmarks, 6=Vault
     int downloadsFilter_ = 0;  // 0=All, 1=Active, 2=Completed
     int downloadsFirst_ = 0;   // first shown job among those the filter lets through

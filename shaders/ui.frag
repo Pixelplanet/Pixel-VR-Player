@@ -481,6 +481,12 @@ void main() {
         vec2 q = p - vec2(0.48, -0.03);
         q = vec2(0.9703 * q.x + 0.2419 * q.y, -0.2419 * q.x + 0.9703 * q.y);  // (14 degrees)
         d = min(d, abs(sdRoundedBox(q, vec2(0.17, 0.72), 0.05)) - kStroke);
+    } else if (shape == 73) {
+        // Shape 73: Power (a ring open at the top, a vertical stroke through the gap).
+        float ring = abs(length(p) - 0.48) - kStroke;
+        float cut = sdRoundedBox(p - vec2(0.0, 0.66), vec2(0.16, 0.32), 0.03);
+        float stroke = sdSegment(p, vec2(0.0, 0.02), vec2(0.0, 0.78)) - kStroke;
+        d = min(max(ring, -cut), stroke);
     } else if (shape == 42) {
         // Shape 42: Update available (an arrow pointing up)
         float shaft = sdRoundedBox(p - vec2(0.0, -0.16), vec2(0.10, 0.40), 0.05);

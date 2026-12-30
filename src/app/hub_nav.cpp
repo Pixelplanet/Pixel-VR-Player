@@ -16,6 +16,10 @@ namespace pixelvr {
 
 namespace {
 using VR = VulkanRenderer;
+// A path inside a folder (the same check app.cpp's Move / Delete use).
+bool dlPathUnder(const std::string& p, const std::string& dir) {
+    return p == dir || (p.size() > dir.size() && p.compare(0, dir.size(), dir) == 0 && p[dir.size()] == '/');
+}
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -133,9 +137,11 @@ int railSubOf(int id) {
 }  // namespace
 
 std::vector<int> App::railNavItems() const {
-    // Top to bottom as drawn: Files, (Music,) Downloads, Settings, the web shortcuts, the page's sections
-    // (the same count the rail draws), Lock Vault.
+    // Top to bottom as drawn: the power button (the top row, right of the PIXEL VR name), Files,
+    // (Music,) Downloads, Settings, the web shortcuts, the page's sections (the same count the rail
+    // draws), Lock Vault.
     std::vector<int> items;
+    items.push_back(hub_rail::kPowerId);
     const hub_rail::Rail rail{settings_.musicLibraryOn(), renderer_.railShortcutCount()};
     for (int p = 0; p < rail.tabs(); ++p) items.push_back(rail.idAt(p));
     for (int s = 0; s < renderer_.railSubCount(); ++s) items.push_back(railSubId(s));
@@ -268,10 +274,14 @@ int App::updateHubNav(XrInputState& in, std::chrono::steady_clock::time_point no
 
     if (hubNavZone_ == VR::kNavContent) {
         // The pages decide where their edge is and hand the focus over themselves: Files in
-        // moveBrowserFocus, Settings on its section list (takeSettingsRailExit). The Downloads cards
-        // only step up / down: a fresh Left there goes onto the rail (a held one does nothing).
+        // moveBrowserFocus, Settings on its section list (takeSettingsRailExit). The Downloads rows
+        // step up / down, Right opens a folder's files and Left closes them; a fresh Left that
+        // closes nothing goes onto the rail (a held one does nothing).
         if (downloadsWindow_ && !settings_.isOpen()) {
-            if (navStepX(in.thumbstickX, now) < 0 && navLastFresh_) {
+            const int dx = navStepX(in.thumbstickX, now);
+            if (dx != 0 && downloadsNavHorizontal(dx)) {
+                consumeStick();
+            } else if (dx < 0 && navLastFresh_) {
                 hubNavLeaveContent(kNavEdgeLeft);
                 consumeStick();
             }
@@ -396,27 +406,122 @@ bool App::hubNavBack(XrInputState& in) {
 // ---------------------------------------------------------------------------
 // Downloads
 
+void App::toggleDownloadExpanded(const std::string& uri) {
+    if (uri.empty()) return;
+    const auto it = dlExpanded_.find(uri);
+    if (it != dlExpanded_.end()) dlExpanded_.erase(it);
+    else dlExpanded_.insert(uri);
+    xr_.triggerHaptic(navHand(), 0.020f, 0.0f, 0.4f);
+}
+
+// The focused row's identity (its job's uri and file's rel), so a rebuild of the rows cannot move
+// the focus onto another row.
+void App::setDlFocusRow(int row) {
+    dlFocus_ = row;
+    dlFocusUri_.clear();
+    dlFocusRel_.clear();
+    const auto& jobs = browser_.downloadJobs();
+    if (row < 0 || row >= static_cast<int>(dlRows_.size())) return;
+    const dlmodel::Row r = dlRows_[static_cast<std::size_t>(row)];
+    if (r.job < 0 || r.job >= static_cast<int>(jobs.size())) return;
+    const auto& j = jobs[static_cast<std::size_t>(r.job)];
+    dlFocusUri_ = j.uri;
+    if (r.file >= 0 && r.file < static_cast<int>(j.files.size())) {
+        dlFocusRel_ = j.files[static_cast<std::size_t>(r.file)].rel;
+    }
+}
+
+// Right / Left on the Downloads rows: Right opens a folder's files (or steps into them), Left
+// closes them. True when the step was used (the focus stays in the list; else Left leaves it).
+bool App::downloadsNavHorizontal(int dx) {
+#ifdef PIXELVR_HAVE_FREETYPE
+    const auto& jobs = browser_.downloadJobs();
+    if (dlFocus_ < 0 || dlFocus_ >= static_cast<int>(dlRows_.size())) return false;
+    const dlmodel::Row r = dlRows_[static_cast<std::size_t>(dlFocus_)];
+    if (r.job < 0 || r.job >= static_cast<int>(jobs.size())) return false;
+    const auto& j = jobs[static_cast<std::size_t>(r.job)];
+    const bool expandable = j.isDir && !j.listFailed && (!j.files.empty() || j.listing);
+    const bool open = dlExpanded_.find(j.uri) != dlExpanded_.end();
+    if (dx > 0) {
+        if (r.file < 0 && expandable && !open) {
+            toggleDownloadExpanded(j.uri);
+            return true;
+        }
+        if (r.file < 0 && expandable && open) {
+            // Already open: step into its first file row.
+            for (int k = dlFocus_ + 1; k < static_cast<int>(dlRows_.size()); ++k) {
+                const dlmodel::Row n = dlRows_[static_cast<std::size_t>(k)];
+                if (n.job != r.job) break;
+                if (n.file == 0) {
+                    setDlFocusRow(k);
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+    if (r.file >= 0) {
+        // On a file row: close the folder and go back to its own row.
+        dlExpanded_.erase(j.uri);
+        for (int k = dlFocus_ - 1; k >= 0; --k) {
+            const dlmodel::Row n = dlRows_[static_cast<std::size_t>(k)];
+            if (n.job == r.job && n.file < 0) {
+                setDlFocusRow(k);
+                break;
+            }
+        }
+        xr_.triggerHaptic(navHand(), 0.020f, 0.0f, 0.4f);
+        return true;
+    }
+    if (expandable && open) {
+        toggleDownloadExpanded(j.uri);
+        return true;
+    }
+    return false;  // nothing to close: Left leaves the list, as before
+#else
+    (void)dx;
+    return false;
+#endif
+}
+
 void App::updateDownloadsNav(XrInputState& in, std::chrono::steady_clock::time_point now, int sbHover) {
 #ifdef PIXELVR_HAVE_FREETYPE
     const auto& jobs = browser_.downloadJobs();
-    const int n = static_cast<int>(jobs.size());
-    const std::vector<int> shown = renderer_.downloadsShownJobs();  // (same order as the jobs)
-    auto shownPos = [&](int job) {
-        const auto it = std::find(shown.begin(), shown.end(), job);
+    const std::vector<int> shown = renderer_.downloadsShownJobs();  // row indexes, in list order
+    auto shownPos = [&](int row) {
+        const auto it = std::find(shown.begin(), shown.end(), row);
         return it == shown.end() ? -1 : static_cast<int>(it - shown.begin());
     };
-    // The focused job by index, checked against its address (indexes move when jobs go).
-    if (dlFocus_ >= 0 && (dlFocus_ >= n || jobs[static_cast<std::size_t>(dlFocus_)].uri != dlFocusUri_)) {
+    // The focused row by index, checked against its job and file (indexes move when rows go).
+    auto rowMatches = [&](int row) {
+        if (row < 0 || row >= static_cast<int>(dlRows_.size())) return false;
+        const dlmodel::Row r = dlRows_[static_cast<std::size_t>(row)];
+        if (r.job < 0 || r.job >= static_cast<int>(jobs.size())) return false;
+        const auto& j = jobs[static_cast<std::size_t>(r.job)];
+        if (j.uri != dlFocusUri_) return false;
+        if (r.file < 0) return dlFocusRel_.empty();
+        return r.file < static_cast<int>(j.files.size()) &&
+               j.files[static_cast<std::size_t>(r.file)].rel == dlFocusRel_;
+    };
+    if (!rowMatches(dlFocus_)) {
         int found = -1;
-        for (int k = 0; k < n && found < 0; ++k) {
-            if (jobs[static_cast<std::size_t>(k)].uri == dlFocusUri_) found = k;
+        for (int k = 0; k < static_cast<int>(dlRows_.size()) && found < 0; ++k) {
+            const dlmodel::Row r = dlRows_[static_cast<std::size_t>(k)];
+            if (r.job < 0 || r.job >= static_cast<int>(jobs.size())) continue;
+            const auto& j = jobs[static_cast<std::size_t>(r.job)];
+            if (j.uri != dlFocusUri_) continue;
+            if (r.file < 0 && dlFocusRel_.empty()) { found = k; break; }
+            if (r.file >= 0 && r.file < static_cast<int>(j.files.size()) &&
+                j.files[static_cast<std::size_t>(r.file)].rel == dlFocusRel_) {
+                found = k;
+            }
         }
         dlFocus_ = found;
     }
-    if (shownPos(dlFocus_) < 0) {  // gone or filtered out: the card now in its place
+    if (shownPos(dlFocus_) < 0) {  // gone or filtered out: the row now in its place
         dlFocus_ = shown.empty() ? -1 : shown[static_cast<std::size_t>(std::clamp(dlFocusPos_, 0, static_cast<int>(shown.size()) - 1))];
     }
-    // The card under the laser takes the focus while the laser owns it (LaserFocus: it moved since
+    // The row under the laser takes the focus while the laser owns it (LaserFocus: it moved since
     // the last D-pad step), so a laser resting on one does not undo D-pad steps.
     const int hov = renderer_.downloadsHovered();
     if (hov >= 0 && laserFocus_.laserOwns() && shownPos(hov) >= 0) dlFocus_ = hov;
@@ -429,11 +534,23 @@ void App::updateDownloadsNav(XrInputState& in, std::chrono::steady_clock::time_p
         }
     }
     dlFocusPos_ = pos;
-    dlFocusUri_ = (dlFocus_ >= 0 && dlFocus_ < n) ? jobs[static_cast<std::size_t>(dlFocus_)].uri : std::string();
+    // Keep the focus's identity with the row (Right / Left may have moved it earlier this frame).
+    if (dlFocus_ >= 0 && dlFocus_ < static_cast<int>(dlRows_.size())) {
+        const dlmodel::Row r = dlRows_[static_cast<std::size_t>(dlFocus_)];
+        if (r.job >= 0 && r.job < static_cast<int>(jobs.size())) {
+            dlFocusUri_ = jobs[static_cast<std::size_t>(r.job)].uri;
+            dlFocusRel_.clear();
+            if (r.file >= 0 && r.file < static_cast<int>(jobs[static_cast<std::size_t>(r.job)].files.size())) {
+                dlFocusRel_ = jobs[static_cast<std::size_t>(r.job)].files[static_cast<std::size_t>(r.file)].rel;
+            }
+        }
+    } else {
+        dlFocusUri_.clear();
+        dlFocusRel_.clear();
+    }
     renderer_.setDownloadsFocus(dlFocus_);
-    // A: the focused card's main action, unless the laser owns the focus and points at a card or
-    // button (then the laser's click path below acts on that one). A beam resting on another card's
-    // X does not take A away from the focused card.
+    // A: the focused row's main action, unless the laser owns the focus and points at a row or
+    // button (then the laser's click path below acts on that one).
     const bool laserOnCards = renderer_.downloadsHovered() >= 0 || renderer_.downloadsButtonHovered() >= 0;
     if (in.togglePlay && hubNavZone_ == VR::kNavContent && sbHover < 0 && dlFocus_ >= 0 &&
         (!laserFocus_.laserOwns() || !laserOnCards)) {
@@ -447,23 +564,38 @@ void App::updateDownloadsNav(XrInputState& in, std::chrono::steady_clock::time_p
 #endif
 }
 
-void App::downloadPrimaryAction(int job, XrInputState& in) {
+void App::downloadPrimaryAction(int row, XrInputState& in) {
 #ifdef PIXELVR_HAVE_FREETYPE
     const auto& jobs = browser_.downloadJobs();
-    if (job < 0 || job >= static_cast<int>(jobs.size())) return;
-    const int state = jobs[static_cast<std::size_t>(job)].state;
+    if (row < 0 || row >= static_cast<int>(dlRows_.size())) return;
+    const dlmodel::Row r = dlRows_[static_cast<std::size_t>(row)];
+    if (r.job < 0 || r.job >= static_cast<int>(jobs.size())) return;
+    const auto& j = jobs[static_cast<std::size_t>(r.job)];
+    if (r.file >= 0) {
+        // A file row: A pauses / resumes that file (no question: nothing whole is lost).
+        if (r.file >= static_cast<int>(j.files.size())) return;
+        const int fs = j.files[static_cast<std::size_t>(r.file)].state;
+        if (fs == Browser::kFilePaused || fs == Browser::kFileStopped) browser_.resumeFile(r.file);
+        else if (fs == Browser::kFileWaiting || fs == Browser::kFileActive) browser_.pauseFile(r.file);
+        else return;
+        xr_.triggerHaptic(navHand(), 0.020f, 0.0f, 0.4f);
+        return;
+    }
+    const int state = j.state;
     if (state == 1) {
-        openFinishedDownload(job, in);  // Play (a folder: open it)
+        openFinishedDownload(r.job, in);  // Play (a folder: open it)
     } else if (state == 0) {
-        browser_.togglePause();
+        // Paused files only: "Resume" resumes them; else the whole transfer, as before.
+        if (dlmodel::folderPausedOnly(j, browser_.downloadPaused())) browser_.resumePausedFiles();
+        else browser_.togglePause();
         xr_.triggerHaptic(navHand(), 0.020f, 0.0f, 0.4f);
     } else if (state == 2 || state == 3) {
-        browser_.retryJob(job);  // same place as before; refused while its SD card is out
+        browser_.retryJob(r.job);  // same place as before; refused while its SD card is out
         xr_.triggerHaptic(navHand(), 0.020f, 0.0f, 0.4f);
     }
     // (Queued: nothing to do until it starts; Y > Remove from Queue takes it out.)
 #else
-    (void)job;
+    (void)row;
     (void)in;
 #endif
 }
@@ -520,8 +652,8 @@ void App::openDownloadMenu() {
     const auto& jobs = browser_.downloadJobs();
     bool anyFinished = false;
     for (const auto& j : jobs) anyFinished = anyFinished || j.state == 1 || j.state == 2 || j.state == 3;
-    const bool haveJob = dlFocus_ >= 0 && dlFocus_ < static_cast<int>(jobs.size());
-    if (!haveJob && !anyFinished) return;  // nothing to offer
+    const bool haveRow = dlFocus_ >= 0 && dlFocus_ < static_cast<int>(dlRows_.size());
+    if (!haveRow && !anyFinished) return;  // nothing to offer
     actionMenu_.visible = true;
     actionMenu_.page = menupage::DownloadJob;
     actionMenu_.title = "Download Options";
@@ -531,21 +663,43 @@ void App::openDownloadMenu() {
     actionMenu_.editingRow = -1;
     actionMenu_.selectedOption = 0;
     dlMenuUri_.clear();
-    if (haveJob) {
-        const auto& j = jobs[static_cast<std::size_t>(dlFocus_)];
-        dlMenuUri_ = j.uri;
-        actionMenu_.subtitle = j.name;
-        if (j.state == 1) {
-            actionMenu_.options.push_back(j.isDir ? "Open Folder" : "Play");
-            actionMenu_.options.push_back("Remove from List");
-        } else if (j.state == 0) {
-            actionMenu_.options.push_back(browser_.downloadPaused() ? "Resume" : "Pause");
-            actionMenu_.options.push_back("Stop Download");  // asks first: its part is deleted
-        } else if (j.state == 2 || j.state == 3) {
-            actionMenu_.options.push_back("Retry");
-            actionMenu_.options.push_back("Remove from List");
-        } else {
-            actionMenu_.options.push_back("Remove from Queue");
+    dlMenuRel_.clear();
+    if (haveRow) {
+        const dlmodel::Row r = dlRows_[static_cast<std::size_t>(dlFocus_)];
+        if (r.job >= 0 && r.job < static_cast<int>(jobs.size())) {
+            const auto& j = jobs[static_cast<std::size_t>(r.job)];
+            dlMenuUri_ = j.uri;
+            if (r.file >= 0 && r.file < static_cast<int>(j.files.size())) {
+                // A file's own menu: pause / resume / stop it (no question: nothing whole is lost).
+                const auto& f = j.files[static_cast<std::size_t>(r.file)];
+                dlMenuRel_ = f.rel;
+                actionMenu_.subtitle = dlmodel::fileDisplayName(f);
+                if (j.state == 0) {
+                    const int fs = f.state;
+                    if (fs == Browser::kFilePaused || fs == Browser::kFileStopped) {
+                        actionMenu_.options.push_back("Resume File");
+                    } else if (fs == Browser::kFileWaiting || fs == Browser::kFileActive) {
+                        actionMenu_.options.push_back("Pause File");
+                    }
+                    if (fs == Browser::kFileWaiting || fs == Browser::kFileActive || fs == Browser::kFilePaused) {
+                        actionMenu_.options.push_back("Stop File");
+                    }
+                }
+            } else {
+                actionMenu_.subtitle = j.name;
+                if (j.state == 1) {
+                    actionMenu_.options.push_back(j.isDir ? "Open Folder" : "Play");
+                    actionMenu_.options.push_back("Remove from List");
+                } else if (j.state == 0) {
+                    actionMenu_.options.push_back(browser_.downloadPaused() ? "Resume" : "Pause");
+                    actionMenu_.options.push_back("Stop Download");  // asks first: its part is deleted
+                } else if (j.state == 2 || j.state == 3) {
+                    actionMenu_.options.push_back("Retry");
+                    actionMenu_.options.push_back("Remove from List");
+                } else {
+                    actionMenu_.options.push_back("Remove from Queue");
+                }
+            }
         }
     }
     if (anyFinished) actionMenu_.options.push_back("Clear Completed");
@@ -570,6 +724,22 @@ void App::chooseDownloadMenu(const std::string& opt, XrInputState& in) {
     }
     if (job < 0) return;  // gone meanwhile
     const int state = jobs[static_cast<std::size_t>(job)].state;
+    if (opt == "Pause File" || opt == "Resume File" || opt == "Stop File") {
+        // The file the menu was opened for (by its path inside the folder, so a rebuild cannot
+        // move it onto another file).
+        if (state == 0) {
+            const auto& j = jobs[static_cast<std::size_t>(job)];
+            for (int f = 0; f < static_cast<int>(j.files.size()); ++f) {
+                if (j.files[static_cast<std::size_t>(f)].rel != dlMenuRel_) continue;
+                if (opt == "Pause File") browser_.pauseFile(f);
+                else if (opt == "Resume File") browser_.resumeFile(f);
+                else browser_.stopFile(f);
+                break;
+            }
+        }
+        xr_.triggerHaptic(navHand(), 0.020f, 0.0f, 0.4f);
+        return;
+    }
     if (opt == "Play" || opt == "Open Folder") {
         openFinishedDownload(job, in);
         return;
@@ -594,27 +764,116 @@ void App::chooseDownloadMenu(const std::string& opt, XrInputState& in) {
 
 void App::askStopDownload() {
 #ifdef PIXELVR_HAVE_FREETYPE
-    std::string name, uri;
-    bool keeps = false;
-    for (const auto& j : browser_.downloadJobs()) {
-        if (j.state == 0) {
-            name = j.name;
-            uri = j.uri;
-            keeps = browser_.stopKeepsFinished(j.isDir);
+    const auto& jobs = browser_.downloadJobs();
+    int job = -1;
+    for (int k = 0; k < static_cast<int>(jobs.size()); ++k) {
+        if (jobs[static_cast<std::size_t>(k)].state == 0) {
+            job = k;
             break;
         }
     }
-    if (uri.empty()) return;  // nothing running any more
-    askConfirm("Stop Download?", "Stop \"" + name + "\"? " + (keeps ? "Files that are already finished stay." : "What is already downloaded is deleted."),
+    if (job < 0) return;  // nothing running any more
+    const Browser::DownloadJob j = jobs[static_cast<std::size_t>(job)];  // (a copy: the list may change)
+    const std::string uri = j.uri;
+    // A folder that already has finished files asks what happens to them (the half-loaded file
+    // always goes). Delete removes only what this run wrote, never a file that was there before.
+    int finishedWritten = 0;
+    if (j.isDir) {
+        for (const Browser::DownloadFile& f : j.files) {
+            if (f.state == Browser::kFileDone && !f.existed) ++finishedWritten;
+        }
+    }
+    if (j.isDir && finishedWritten > 0) {
+        askChoice("Stop Download?", "Stop \"" + j.name + "\"? The half-loaded file always goes.",
+                  {"Keep Files", "Delete Files", "Cancel"}, 2,
+                  [this, uri](int pick) {
+                      if (pick < 0 || pick == 2) return;  // Cancel: the download goes on
+                      const int mode = pick == 0 ? 1 : 2;  // Keep Files / Delete Files
+                      if (mode == 2) {
+                            // Never a file the user has open now (as Delete in the browser refuses).
+                            for (const auto& jn : browser_.downloadJobs()) {
+                                if (jn.uri != uri) continue;
+                                for (int i = 0; i < VulkanRenderer::kMaxVideoSlots; ++i) {
+                                    if (slotActive(i) && !screens_[i].path.empty() &&
+                                        dlPathUnder(screens_[i].path, jn.localPath)) {
+                                        showNotice("Stop the video first: it is playing", true);
+                                        return;  // (the download goes on, as with Cancel)
+                                    }
+                                }
+                                break;
+                            }
+                      }
+                      for (const auto& jn : browser_.downloadJobs()) {  // still the same transfer?
+                          if (jn.state == 0 && jn.uri == uri) {
+                              browser_.stopDownload(mode);
+                              break;
+                          }
+                      }
+                  });
+        return;
+    }
+    // No finished file yet, or a single file: the plain question as before.
+    const bool keeps = browser_.stopKeepsFinished(j.isDir);
+    askConfirm("Stop Download?",
+               "Stop \"" + j.name + "\"? " + (keeps ? "Files that are already finished stay." : "What is already downloaded is deleted."),
                "Yes, Stop",
                [this, uri] {
-                   for (const auto& j : browser_.downloadJobs()) {  // still the same transfer?
-                       if (j.state == 0 && j.uri == uri) {
-                           browser_.stopDownload();
+                   for (const auto& jn : browser_.downloadJobs()) {  // still the same transfer?
+                       if (jn.state == 0 && jn.uri == uri) {
+                           browser_.stopDownload(0);
                            break;
                        }
                    }
                });
+#endif
+}
+
+// ---------------------------------------------------------------------------
+// Close Player (the rail's power button)
+
+bool App::mediaPlayingNow() const {
+    for (int i = 0; i < VulkanRenderer::kMaxVideoSlots; ++i) {
+        if (slotActive(i)) return true;
+    }
+#ifdef PIXELVR_HAVE_MEDIA
+    const ScreenState& bg = screens_[kBackgroundMusicSlot];
+    if (bg.open || bg.opening) return true;
+#endif
+    return false;
+}
+
+void App::askClosePlayer() {
+#ifdef PIXELVR_HAVE_FREETYPE
+    if (closeWhenDone_) {
+        // A close is already pending: the button offers to close now or to cancel it.
+        askChoice("Close Player?", "The player closes when the downloads are finished.",
+                  {"Close Now", "Cancel Close", "Cancel"}, 2,
+                  [this](int pick) {
+                      if (pick == 0) {
+                          closeWhenDone_ = false;
+                          requestExit();
+                      } else if (pick == 1) {
+                          closeWhenDone_ = false;
+                      }
+                  });
+        return;
+    }
+    const bool busy = browser_.downloadActive() || browser_.hasQueuedDownloads();
+    if (!busy) {
+        askConfirm("Close Player?", "Close the player now?", "Close Player", [this] { requestExit(); });
+        return;
+    }
+    askChoice("Close Player?", "Downloads are still running. Finished files stay.",
+              {"Close Now", "Finish Downloads, Then Close", "Cancel"}, 2,
+              [this](int pick) {
+                  if (pick == 0) {
+                      requestExit();  // (the way out keeps the finished files, as always)
+                  } else if (pick == 1) {
+                      closeWhenDone_ = true;
+                      browser_.resumePausedFiles();  // "Finish" resumes paused transfers
+                      if (browser_.downloadPaused()) browser_.togglePause();
+                  }
+              });
 #endif
 }
 

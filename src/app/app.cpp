@@ -8819,6 +8819,38 @@ void App::askConfirm(const std::string& title, const std::string& text, const st
     actionMenu_.selectedOption = 1;  // a stray press cancels
 }
 
+void App::askChoice(const std::string& title, const std::string& text, std::vector<std::string> options,
+                    int focused, std::function<void(int)> onPicked) {
+    // Like askConfirm, but three or more answers as a plain list (Keep / Delete / Cancel). B, the X
+    // and the dialog going away all count as Cancel (-1); `focused` is highlighted at once.
+    if (actionMenu_.visible) pushMenuParent(menupage::Choice);  // Cancel / B go back to that dialog
+    else menuStack_.clear();
+    choicePicked_ = std::move(onPicked);
+    choiceShownSerial_ = inputFrameSerial_;  // (not answered by a press this same frame still delivers)
+    confirmYes_ = nullptr;
+    confirmNo_ = nullptr;
+    confirmFolderDl_ = false;
+    confirmNetDelete_ = false;
+    confirmShareDelete_ = false;
+    confirmEditorDelete_ = false;
+    actionMenu_.visible = true;
+    actionMenu_.page = menupage::Choice;
+    actionMenu_.title = title;
+    actionMenu_.subtitle = text;
+    actionMenu_.options = std::move(options);
+    actionMenu_.optionKinds.clear();
+    actionMenu_.editingRow = -1;
+    actionMenu_.selectedOption = std::clamp(focused, 0, static_cast<int>(actionMenu_.options.size()) - 1);
+    actionMenu_.footer = buttonName(InputAction::Back) + ": Cancel";
+}
+
+void App::cancelChoice() {
+    std::function<void(int)> picked = std::move(choicePicked_);
+    choicePicked_ = nullptr;
+    if (!restoreMenuParent(menupage::Choice)) actionMenu_.visible = false;
+    if (picked) picked(-1);  // (cancelled: B, the X, or the dialog going away)
+}
+
 void App::askPluginDelete(int idx) {
     const auto& plist = plugins_.plugins();
     if (idx < 0 || idx >= static_cast<int>(plist.size())) return;
@@ -8882,6 +8914,10 @@ void App::pushMenuParent(int childPage) {
         parent.confirmShareDelete = confirmShareDelete_;
         parent.confirmEditorDelete = confirmEditorDelete_;
     }
+    if (actionMenu_.page == menupage::Choice) {  // (the same for a Choice question)
+        parent.choicePicked = choicePicked_;
+        parent.confirmShownSerial = choiceShownSerial_;
+    }
     menuStack_.push_back(std::move(parent));
 }
 
@@ -8901,6 +8937,10 @@ bool App::restoreMenuParent(int childPage) {
         confirmShareDelete_ = parent.confirmShareDelete;
         confirmEditorDelete_ = parent.confirmEditorDelete;
     }
+    if (actionMenu_.page == menupage::Choice) {  // (the same for a Choice question)
+        choicePicked_ = std::move(parent.choicePicked);
+        choiceShownSerial_ = parent.confirmShownSerial;
+    }
 #ifdef PIXELVR_HAVE_FREETYPE
     if (actionMenu_.page == menupage::ShareEditor) updateSmbModalMenu();  // its fields as they are now
 #endif
@@ -8919,6 +8959,10 @@ bool App::menuBack() {
     }
     if (actionMenu_.page == menupage::Confirm) {
         cancelConfirm();
+        return true;
+    }
+    if (actionMenu_.page == menupage::Choice) {
+        cancelChoice();
         return true;
     }
     if (actionMenu_.page == menupage::Chromium) {
@@ -12378,6 +12422,21 @@ int App::run() {
             }
             pollShareLogin();  // a folder that asks for a login; the result of Sign In
             updatePlugins();
+            // "Finish Downloads, Then Close": once the transfers are done the player closes by
+            // itself. A failed one keeps it open and says so; something playing asks once more.
+            if (closeWhenDone_ && !browser_.downloadActive() && !browser_.hasQueuedDownloads()) {
+                closeWhenDone_ = false;
+                bool failed = false;
+                for (const auto& j : browser_.downloadJobs()) failed = failed || j.state == 2;
+                if (failed) {
+                    showNotice("A download failed: the player stays open", true);
+                } else if (mediaPlayingNow()) {
+                    askConfirm("Close Player?", "The downloads are finished. Close the player now?",
+                               "Close Player", [this] { requestExit(); });
+                } else {
+                    requestExit();
+                }
+            }
             if (browser_.downloadActive()) {
                 downloadToastText_ = browser_.downloadText();
                 downloadToast_ = nowT + std::chrono::seconds(10);
@@ -12405,7 +12464,8 @@ int App::run() {
                                         !dlAnyActive &&
                                             browser_.hasDownloads() && dlRecent,
                                         !dlAnyActive && dlFailed);
-            // Downloads window: job list plus action buttons at the bottom.
+            // Downloads window: job rows plus action buttons at the bottom; a folder's open files
+            // are rows of their own under it.
             std::vector<std::string> drows;
             std::vector<std::string> dbtns;
             if (browser_.downloadActive() || browser_.hasQueuedDownloads()) {
@@ -12413,10 +12473,33 @@ int App::run() {
                 dbtns.push_back("Cancel Active");
             }
             dbtns.push_back("Clear Completed");
+            if (closeWhenDone_) dbtns.push_back("Cancel Close");
+            dlFooterBtns_ = dbtns;
             std::vector<VulkanRenderer::DownloadItem> djList;
+            dlRows_.clear();
             int activeDlCount = 0;
             {
                 const auto& jobs = browser_.downloadJobs();
+                // A folder stays open only while its job is there (a vault lock takes its jobs away).
+                for (auto it = dlExpanded_.begin(); it != dlExpanded_.end();) {
+                    bool live = false;
+                    for (const auto& j : jobs) {
+                        if (j.uri == *it) {
+                            live = true;
+                            break;
+                        }
+                    }
+                    if (live) ++it;
+                    else it = dlExpanded_.erase(it);
+                }
+                // A size as the rows show it.
+                auto sizeText = [](long long bytes) {
+                    char b[32];
+                    if (bytes >= 1048576) std::snprintf(b, sizeof(b), "%.1f MB", bytes / 1048576.0);
+                    else if (bytes >= 1024) std::snprintf(b, sizeof(b), "%.0f KB", bytes / 1024.0);
+                    else std::snprintf(b, sizeof(b), "%lld B", bytes);
+                    return std::string(b);
+                };
                 for (std::size_t i = 0; i < jobs.size(); ++i) {
                     const auto& j = jobs[i];
                     if (j.state == 0 || j.state == 4) ++activeDlCount;
@@ -12484,17 +12567,55 @@ int App::run() {
                         std::snprintf(buf, sizeof(buf), "%s  failed", nm.c_str());
                         di.detail = j.error.empty() ? std::string("Transfer Failed") : "Failed \xB7 " + j.error;
                     }
+                    // A folder row: the arrow that opens its files, and what the run counts.
+                    const bool expandable = j.isDir && !j.listFailed && (!j.files.empty() || j.listing);
+                    const bool expanded = expandable && dlExpanded_.find(j.uri) != dlExpanded_.end();
+                    di.job = static_cast<int>(i);
+                    di.jobState = j.state;
+                    di.expandable = expandable;
+                    di.expanded = expanded;
+                    if (j.isDir && !j.files.empty()) {
+                        const dlmodel::FolderCount fc = dlmodel::countFolder(j);
+                        const bool wholePaused = (j.state == 0 && browser_.downloadPaused());
+                        const std::string fd = dlmodel::folderDetail(j, fc, wholePaused);
+                        if (!fd.empty()) {
+                            di.detail = fd;
+                            if (fd == "Paused") di.paused = true;  // its "Resume" resumes the files
+                            else if (j.intoVault) di.detail += " \xB7 Stored in the vault";
+                        }
+                    }
                     drows.push_back(buf);
                     djList.push_back(std::move(di));
+                    dlRows_.push_back({static_cast<int>(i), -1});
+                    if (!expanded) continue;
+                    // The open folder's files, each with its name, size, progress and state.
+                    for (std::size_t f = 0; f < j.files.size(); ++f) {
+                        const Browser::DownloadFile& ff = j.files[f];
+                        VulkanRenderer::DownloadItem fi;
+                        fi.label = dlmodel::fileDisplayName(ff);
+                        fi.state = j.state;
+                        fi.jobState = j.state;
+                        fi.job = static_cast<int>(i);
+                        fi.file = static_cast<int>(f);
+                        fi.fileState = ff.state;
+                        fi.fileButtons = (j.state == 0);  // per-file buttons only while the job runs
+                        std::string det = sizeText(ff.size);
+                        const std::string st = dlmodel::fileStateText(ff, ff.bytes);
+                        if (!st.empty()) det += " \xB7 " + st;
+                        fi.detail = det;
+                        djList.push_back(std::move(fi));
+                        dlRows_.push_back({static_cast<int>(i), static_cast<int>(f)});
+                    }
                 }
             }
             renderer_.setActiveDownloadCount(activeDlCount);
+            renderer_.setClosePending(closeWhenDone_);
             const bool dlWin = downloadsWindow_ && !settings_.isOpen();
             renderer_.setDownloads(
                 dlWin, "Downloads", drows,
                 browser_.downloadActive()
                     ? browser_.downloadText()
-                    : "D-pad: Select  |  A: Play / Pause  |  Y: Options  |  B: Back",
+                    : "D-pad: Select  |  Right: Open  |  A: Play / Pause  |  Y: Options  |  B: Back",
                 dbtns, djList);
 
             // Folder-download confirmation (the shared confirm dialog): its text shows the size so far.
@@ -12508,6 +12629,12 @@ int App::run() {
                     confirmNo_ = nullptr;
                     no();
                 }
+            }
+            if (choicePicked_ && !(actionMenu_.visible && actionMenu_.page == menupage::Choice)) {
+                // (The same for a Choice question: gone unseen counts as Cancel.)
+                std::function<void(int)> picked = std::move(choicePicked_);
+                choicePicked_ = nullptr;
+                picked(-1);
             }
             if (confirmNetDelete_ && !(actionMenu_.visible && actionMenu_.page == menupage::Confirm)) {
                 confirmNetDelete_ = false;  // closed some other way: the check stops (no-op once the delete took it)
@@ -13053,6 +13180,7 @@ int App::run() {
                 if (!target) target = id(5, renderer_.downloadsJobButtonHovered());
                 if (!target) target = id(6, renderer_.downloadsButtonHovered());
                 if (!target) target = id(7, renderer_.downloadsHovered());
+                if (!target) target = id(22, renderer_.downloadsArrowHovered());
                 if (!target) target = id(8, renderer_.browserCrumbHovered());
                 if (!target) target = id(9, renderer_.settingsCrumbHovered());
                 if (!target && renderer_.musicLibraryHovered() >= 0) target = 10000000 + renderer_.musicLibraryHovered();
@@ -13185,6 +13313,10 @@ int App::run() {
                         xr_.triggerHaptic(1, 0.050f, 0.0f, 0.7f);
                         performVaultLock();
                     }
+                } else if (sbHover == hub_rail::kPowerId) {
+                    // The power button: always asks first.
+                    askClosePlayer();
+                    xr_.triggerHaptic(renderer_.pointerHand() == 0 ? 0 : 1, 0.025f, 0.0f, 0.5f);
                 }
                 interacted = true;
                 // The rail took this click: a menu it just opened (screen
@@ -13194,54 +13326,76 @@ int App::run() {
             }
 
             // Downloads view interaction inside Unified Spatial Hub
-            // Buttons: the D-pad / stick moves a focused card (the list scrolls to keep it in view; the
-            // laser moving onto a card focuses it too), A runs its main action, Y opens its Options.
+            // Buttons: the D-pad / stick moves a focused row (the list scrolls to keep it in view; the
+            // laser moving onto a row focuses it too), A runs its main action, Y opens its Options.
             if (dlWin && !actionMenu_.visible) updateDownloadsNav(in, nowT, sbHover);
             if (dlWin && (in.select || in.togglePlay) && laserActs && sbHover < 0) {
                 const int bi = renderer_.downloadsButtonHovered();
                 if (bi >= 0) {
-                    if (browser_.downloadActive() || browser_.hasQueuedDownloads()) {
-                        if (bi == 0) browser_.togglePause();
-                        else if (bi == 1) askStopDownload();  // "Cancel Active": asks first
-                        else if (bi == 2) browser_.clearFinished();
-                    } else if (bi == 0) {
-                        browser_.clearFinished();
-                    }
+                    // The footer buttons, read by their label (their places shift with what is there).
+                    const std::string label =
+                        (bi < static_cast<int>(dlFooterBtns_.size())) ? dlFooterBtns_[static_cast<std::size_t>(bi)] : "";
+                    if (label == "Pause All" || label == "Resume All") browser_.togglePause();
+                    else if (label == "Cancel Active") askStopDownload();  // asks first
+                    else if (label == "Clear Completed") browser_.clearFinished();
+                    else if (label == "Cancel Close") closeWhenDone_ = false;
                     interacted = true;
                     in.select = in.togglePlay = false;  // (the question it may open must not take this press)
                 } else {
-                    const int hov = renderer_.downloadsHovered();
-                    const auto& jobs = browser_.downloadJobs();
+                    const int hov = renderer_.downloadsHovered();  // a row index into dlRows_
+                    const int arrow = renderer_.downloadsArrowHovered();
                     const int jobBtn = renderer_.downloadsJobButtonHovered();
-                    if (hov >= 0 && hov < static_cast<int>(jobs.size()) && jobBtn == 1) {
-                        // Per-job X: the active transfer is stopped after a question (its part is
-                        // deleted); other rows go at once (queued items leave the queue, a failed
-                        // row's part goes: a retry starts over anyway).
-                        if (jobs[static_cast<std::size_t>(hov)].state == 0) {
-                            askStopDownload();
-                            in.select = in.togglePlay = false;
-                        } else {
-                            browser_.removeJob(hov);
-                        }
-                        xr_.triggerHaptic(renderer_.pointerHand() == 0 ? 0 : 1, 0.020f, 0.0f, 0.4f);
-                        interacted = true;
-                    } else if (hov >= 0 && hov < static_cast<int>(jobs.size()) && jobBtn == 0 &&
-                               (jobs[static_cast<std::size_t>(hov)].state == 2 || jobs[static_cast<std::size_t>(hov)].state == 3)) {
-                        browser_.retryJob(hov);  // same place as before; refused while its SD card is out
-                        xr_.triggerHaptic(renderer_.pointerHand() == 0 ? 0 : 1, 0.020f, 0.0f, 0.4f);
-                        interacted = true;
-                    } else if (hov >= 0 && hov < static_cast<int>(jobs.size()) && jobBtn == 0 &&
-                               jobs[static_cast<std::size_t>(hov)].state == 0) {
-                        browser_.togglePause();  // per-job pause / resume
-                        xr_.triggerHaptic(renderer_.pointerHand() == 0 ? 0 : 1, 0.020f, 0.0f, 0.4f);
-                        interacted = true;
-                    } else if (hov >= 0 && hov < static_cast<int>(jobs.size())) {
-                        const auto& j = jobs[static_cast<std::size_t>(hov)];
-                        if (j.state == 1 && !j.localPath.empty()) {
-                            // Play / open it like the card's A button (never a plain copy in the
-                            // vault's download folder, nor a file a download still writes).
-                            openFinishedDownload(hov, in);
-                            interacted = true;
+                    const auto& jobs = browser_.downloadJobs();
+                    if (hov >= 0 && hov < static_cast<int>(dlRows_.size())) {
+                        const dlmodel::Row row = dlRows_[static_cast<std::size_t>(hov)];
+                        if (row.job >= 0 && row.job < static_cast<int>(jobs.size())) {
+                            const auto& j = jobs[static_cast<std::size_t>(row.job)];
+                            bool acted = true;
+                            if (arrow == hov && row.file < 0) {
+                                toggleDownloadExpanded(j.uri);  // the folder's arrow opens / closes it
+                            } else if (row.file >= 0) {
+                                // A file row: its small buttons (Pause / Resume, Stop), or the row
+                                // itself, which pauses / resumes that file. No question: nothing
+                                // whole is lost.
+                                if (row.file < static_cast<int>(j.files.size())) {
+                                    const int fs = j.files[static_cast<std::size_t>(row.file)].state;
+                                    if (jobBtn == 1) {
+                                        browser_.stopFile(row.file);
+                                    } else if (fs == Browser::kFilePaused || fs == Browser::kFileStopped) {
+                                        browser_.resumeFile(row.file);
+                                    } else if (fs == Browser::kFileWaiting || fs == Browser::kFileActive) {
+                                        browser_.pauseFile(row.file);
+                                    } else {
+                                        acted = false;  // done / failed: its row does nothing
+                                    }
+                                }
+                            } else if (jobBtn == 1) {
+                                // Per-job X: the active transfer is stopped after a question (its part
+                                // is deleted); other rows go at once (queued items leave the queue, a
+                                // failed row's part goes: a retry starts over anyway).
+                                if (j.state == 0) {
+                                    askStopDownload();
+                                    in.select = in.togglePlay = false;
+                                } else {
+                                    browser_.removeJob(row.job);
+                                }
+                            } else if (jobBtn == 0 && (j.state == 2 || j.state == 3)) {
+                                browser_.retryJob(row.job);  // same place as before; refused while its SD card is out
+                            } else if (jobBtn == 0 && j.state == 0) {
+                                // Paused files only: "Resume" resumes them; else the whole transfer.
+                                if (dlmodel::folderPausedOnly(j, browser_.downloadPaused())) browser_.resumePausedFiles();
+                                else browser_.togglePause();
+                            } else if (j.state == 1 && !j.localPath.empty()) {
+                                // Play / open it like the row's A button (never a plain copy in the
+                                // vault's download folder, nor a file a download still writes).
+                                openFinishedDownload(row.job, in);
+                            } else {
+                                acted = false;
+                            }
+                            if (acted) {
+                                xr_.triggerHaptic(renderer_.pointerHand() == 0 ? 0 : 1, 0.020f, 0.0f, 0.4f);
+                                interacted = true;
+                            }
                         }
                     }
                 }
@@ -13252,12 +13406,13 @@ int App::run() {
             if (actionMenu_.visible) {
                 // (A question asked with askConfirm() belongs to whatever page asked it, Settings included.)
                 // (A download's Options menu belongs to the Downloads tab: it stays while that is shown.)
-                if (!confirmYes_ &&
+                if (!confirmYes_ && !choicePicked_ &&
                     (actionMenu_.page == menupage::SettingPicker ? !settings_.isOpen() :
                      actionMenu_.page == menupage::DownloadJob ? !dlWin :
                      actionMenu_.page == menupage::Library ? !musicTabShown() :
                      // (Asked after a save from the music panel, which stands beside every page.)
                      actionMenu_.page == menupage::PlaylistSaveFailed ? false :
+                     actionMenu_.page == menupage::Choice ? false :  // a question: stays until answered
                     ((!browser_.isOpen() && actionMenu_.page != menupage::Format && actionMenu_.page != menupage::Arrange && actionMenu_.page != menupage::Chromium &&
                       actionMenu_.page != menupage::Tracks && actionMenu_.page != menupage::FolderPlay &&
                       actionMenu_.page != menupage::PlaylistPicker &&
@@ -13795,6 +13950,20 @@ int App::run() {
                                     chooseDownloadMenu(opt, in);  // a download's Options (Downloads tab)
                                 } else if (actionMenu_.page == menupage::Library) {
                                     chooseLibraryMenu(opt, in);
+                                } else if (actionMenu_.page == menupage::Choice) {
+                                    // A question with three or more answers: the row picked is the answer.
+                                    if (choiceShownSerial_ == inputFrameSerial_) {
+                                        // Shown earlier in this very frame loop iteration: the press this
+                                        // frame still delivers must not answer it unseen (swallowed).
+                                        in.select = in.togglePlay = false;
+                                    } else {
+                                        std::function<void(int)> picked = std::move(choicePicked_);
+                                        choicePicked_ = nullptr;
+                                        const int answer = chosen;
+                                        if (!restoreMenuParent(menupage::Choice)) actionMenu_.visible = false;
+                                        if (picked) picked(answer);
+                                        in.select = in.togglePlay = false;  // the page under must not get this press
+                                    }
                                 }
                             }
                             interacted = true;
