@@ -1,5 +1,6 @@
 #include "media/frame_step.hpp"
 
+#include "media/deinterlace.hpp"
 #include "media/keyframe_feed.hpp"
 #include "media/hdr_tags.hpp"
 #include "media/side_media_source.hpp"
@@ -182,6 +183,8 @@ struct Decoder {
     AVCodecContext* codec = nullptr;
     AVPacket* packet = av_packet_alloc();
     AVFrame* frame = av_frame_alloc();
+    AVFrame* deintWork = av_frame_alloc();  // the CPU deinterlacer's output picture (reused)
+    Deinterlacer deinterlacer;              // (this thread only)
     SwsContext* sws = nullptr;
     std::vector<uint8_t> uvPad;
     const FrameStepWorker::Source& source;
@@ -231,6 +234,7 @@ struct Decoder {
     ~Decoder() {
         av_packet_free(&packet);
         av_frame_free(&frame);
+        av_frame_free(&deintWork);
         avcodec_free_context(&codec);
         sws_freeContext(sws);
     }
@@ -306,6 +310,24 @@ struct Decoder {
                 const int64_t pts = videoTimestamp(*frame);
                 if (frame->decode_error_flags || (frame->flags & AV_FRAME_FLAG_CORRUPT) || pts == AV_NOPTS_VALUE ||
                     (lastDecoded != AV_NOPTS_VALUE && pts < lastDecoded)) return false;
+                // Interlaced pictures are deinterlaced on the CPU (src/media/deinterlace.hpp). The stock
+                // keeps pictures alive by reference and the work frame is reused, so a deinterlaced
+                // picture moves into a fresh frame of its own.
+                const AVFrame* use = deinterlacer.process(frame, deintWork);
+                if (use != frame) {
+                    AVFrame* keep = av_frame_alloc();
+                    if (keep != nullptr) {
+                        keep->format = use->format;
+                        keep->width = use->width;
+                        keep->height = use->height;
+                        if (av_frame_get_buffer(keep, 0) >= 0 && av_frame_copy(keep, use) >= 0) {
+                            av_frame_copy_props(keep, use);
+                            av_frame_unref(frame);
+                            av_frame_move_ref(frame, keep);
+                        }
+                        av_frame_free(&keep);
+                    }
+                }
                 lastDecoded = pts;
                 return true;
             }

@@ -248,6 +248,7 @@ if(PIXELVR_ENABLE_MEDIA)
         libavcodec libavformat libavutil libswscale libswresample)
     target_sources(pixelvr_core PRIVATE src/media/media_engine.cpp src/media/scrub_preview.cpp
                                         src/media/frame_step.cpp src/media/dmabuf_copy.cpp
+                                        src/media/deinterlace.cpp
                                         src/media/hdr_tags.cpp
                                         src/media/cover_art.cpp src/media/stereo_detect.cpp src/media/letterbox.cpp
                                         src/media/subtitle_sources.cpp
@@ -477,6 +478,8 @@ if(PIXELVR_BUILD_TOOLS)
     target_link_libraries(power_monitor_test PRIVATE pixelvr_core)
     add_executable(decoder_policy_test tools/decoder_policy_test.cpp)
     target_link_libraries(decoder_policy_test PRIVATE pixelvr_core)
+    add_executable(deinterlace_test tools/deinterlace_test.cpp)
+    target_link_libraries(deinterlace_test PRIVATE pixelvr_core)
     # The network read-ahead (window, skips, side window, errors) against a made-up file.
     add_executable(read_ahead_test tools/read_ahead_test.cpp)
     target_link_libraries(read_ahead_test PRIVATE pixelvr_core)

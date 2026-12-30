@@ -1,0 +1,1186 @@
+// Checks the CPU deinterlacer (src/media/deinterlace.hpp) and the interlaced-H.264 decoder choice
+// (src/media/h264_sps.hpp, src/media/decoder_policy.hpp section 8).
+//
+//   deinterlace_test                      pure logic + synthetic pictures (no files, no network)
+//   deinterlace_test <material dir> [dump dir]
+//                                         also: the real material in <material dir> (made by
+//                                         tools/pool/deinterlace_check.sh): comb lines before / after,
+//                                         still-part sharpness, progressive pictures bit for bit, the
+//                                         decoder choice and playback through the MediaEngine. With a
+//                                         dump dir, one before/after picture pair per file is written
+//                                         there as PPM (look at them).
+//   deinterlace_test --bench [w h]        the cost per picture, single-threaded (write the numbers down)
+//
+// Development tool, never released. Exit code 0 = all checks passed.
+
+#include "media/deinterlace.hpp"
+#include "media/decoder_policy.hpp"
+#include "media/h264_sps.hpp"
+
+#ifdef PIXELVR_HAVE_MEDIA
+#include "media/media_engine.hpp"
+extern "C" {
+#include <libavcodec/avcodec.h>
+#include <libavformat/avformat.h>
+#include <libavutil/pixdesc.h>
+}
+#endif
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <thread>
+#include <vector>
+
+using namespace pixelvr;
+
+namespace {
+
+int failures = 0;
+int checks = 0;
+
+void expect(const char* what, bool got, bool want) {
+    ++checks;
+    if (got == want) return;
+    ++failures;
+    std::printf("FAIL %s: got %d, want %d\n", what, got ? 1 : 0, want ? 1 : 0);
+}
+
+void expectInt(const char* what, long long got, long long want) {
+    ++checks;
+    if (got == want) return;
+    ++failures;
+    std::printf("FAIL %s: got %lld, want %lld\n", what, got, want);
+}
+
+void expectNear(const char* what, double got, double want, double tol) {
+    ++checks;
+    if (std::fabs(got - want) <= tol) return;
+    ++failures;
+    std::printf("FAIL %s: got %.4f, want %.4f +/- %.4f\n", what, got, want, tol);
+}
+
+// ---- A bit writer for hand-built SPS units (H.264 7.3.1, most significant bit first) ----------------
+
+struct BitWriter {
+    std::vector<uint8_t> bytes;
+    int pos = 0;  // bits used in the last byte
+    void bit(uint32_t b) {
+        if (pos == 0) bytes.push_back(0);
+        if (b & 1u) bytes.back() |= static_cast<uint8_t>(1u << (7 - pos));
+        pos = (pos + 1) & 7;
+    }
+    void bits(uint32_t v, int n) {
+        for (int i = n - 1; i >= 0; --i) bit((v >> i) & 1u);
+    }
+    void ue(uint32_t v) {
+        const uint32_t codeNum = v + 1;
+        int leadingZeros = 0;
+        for (uint32_t t = codeNum; t > 1; t >>= 1) ++leadingZeros;
+        for (int i = 0; i < leadingZeros; ++i) bit(0);
+        bits(codeNum, leadingZeros + 1);
+    }
+    void se(int32_t v) { ue(v <= 0 ? static_cast<uint32_t>(-2 * v) : static_cast<uint32_t>(2 * v - 1)); }
+};
+
+// Builds an SPS NAL unit (header 0x67) with the fields the parser reads. highProfile adds the
+// chroma_format_idc / bit depth / scaling matrix section; scaling adds a seq_scaling_matrix with one
+// list; pocType 1 adds the pic_order_cnt cycle. levelIdc 0 forces zero bytes, so the emulation
+// prevention insertion is exercised.
+std::vector<uint8_t> buildSps(uint32_t profileIdc, uint32_t levelIdc, bool highProfile, bool scaling,
+                              uint32_t pocType, uint32_t widthMbs, uint32_t heightMapUnits,
+                              bool frameMbsOnly, bool mbAdaptive) {
+    BitWriter w;
+    w.bits(profileIdc, 8);
+    w.bits(0, 8);  // constraint flags
+    w.bits(levelIdc, 8);
+    w.ue(0);       // seq_parameter_set_id
+    if (highProfile) {
+        w.ue(1);   // chroma_format_idc = 4:2:0
+        w.ue(0);   // bit_depth_luma_minus8
+        w.ue(0);   // bit_depth_chroma_minus8
+        w.bit(0);  // qpprime_y_zero_transform_bypass_flag
+        w.bit(scaling ? 1 : 0);
+        if (scaling) {
+            for (int i = 0; i < 8; ++i) {
+                w.bit(i == 0 ? 1 : 0);  // seq_scaling_list_present_flag[i]
+                if (i == 0) {
+                    for (int j = 0; j < 16; ++j) w.se(0);  // one 16-entry list, all deltas 0
+                }
+            }
+        }
+    }
+    w.ue(0);  // log2_max_frame_num_minus4
+    w.ue(pocType);
+    if (pocType == 0) {
+        w.ue(0);  // log2_max_pic_order_cnt_lsb_minus4
+    } else if (pocType == 1) {
+        w.bit(0);   // delta_pic_order_always_zero_flag
+        w.se(0);    // offset_for_non_ref_pic
+        w.se(0);    // offset_for_top_to_bottom_field
+        w.ue(2);    // num_ref_frames_in_pic_order_cnt_cycle
+        w.se(0);
+        w.se(0);
+    }
+    w.ue(1);  // max_num_ref_frames
+    w.bit(0);  // gaps_in_frame_num_value_allowed_flag
+    w.ue(widthMbs - 1);
+    w.ue(heightMapUnits - 1);
+    w.bit(frameMbsOnly ? 1 : 0);
+    if (!frameMbsOnly) w.bit(mbAdaptive ? 1 : 0);
+    w.bit(1);  // direct_8x8_inference_flag
+    w.bit(0);  // frame_cropping_flag
+    w.bit(0);  // vui_parameters_present_flag
+    // NAL header + RBSP with emulation prevention inserted (00 00 0x -> 00 00 03 0x).
+    std::vector<uint8_t> nal;
+    nal.push_back(0x67);
+    int zeros = 0;
+    for (uint8_t b : w.bytes) {
+        if (zeros >= 2 && b <= 3) {
+            nal.push_back(3);
+            zeros = 0;
+        }
+        nal.push_back(b);
+        zeros = b == 0 ? zeros + 1 : 0;
+    }
+    return nal;
+}
+
+#ifdef PIXELVR_HAVE_MEDIA
+
+// ---- Synthetic pictures ------------------------------------------------------------------------------
+
+AVFrame* makeFrame(int w, int h, AVPixelFormat fmt, bool interlaced, bool tff) {
+    AVFrame* f = av_frame_alloc();
+    f->format = fmt;
+    f->width = w;
+    f->height = h;
+    if (av_frame_get_buffer(f, 0) < 0) {
+        av_frame_free(&f);
+        return nullptr;
+    }
+    if (interlaced) f->flags |= AV_FRAME_FLAG_INTERLACED | (tff ? AV_FRAME_FLAG_TOP_FIELD_FIRST : 0);
+    return f;
+}
+
+// Fills the luma plane: the rows of one field from fieldA, the other field's rows from fieldB (TFF:
+// even rows are field A). Chroma stays flat mid-gray.
+template <class FA, class FB>
+void fillInterlaced(AVFrame* f, FA fieldA, FB fieldB, bool tff) {
+    const int w = f->width, h = f->height;
+    for (int y = 0; y < h; ++y) {
+        uint8_t* row = f->data[0] + static_cast<ptrdiff_t>(y) * f->linesize[0];
+        const bool firstField = (y % 2 == 0) == tff;
+        for (int x = 0; x < w; ++x) row[x] = static_cast<uint8_t>(firstField ? fieldA(x, y) : fieldB(x, y));
+    }
+    const AVPixFmtDescriptor* desc = av_pix_fmt_desc_get(static_cast<AVPixelFormat>(f->format));
+    for (int p = 1; p < 3; ++p) {
+        const int cw = (w + (1 << desc->log2_chroma_w) - 1) >> desc->log2_chroma_w;
+        const int ch = (h + (1 << desc->log2_chroma_h) - 1) >> desc->log2_chroma_h;
+        for (int y = 0; y < ch; ++y) {
+            std::memset(f->data[p] + static_cast<ptrdiff_t>(y) * f->linesize[p], 128,
+                        static_cast<size_t>(cw) * desc->comp[p].step);
+        }
+    }
+}
+
+// The mean comb score of a frame's luma over all rows (every second sample), normalized 0..1.
+// Independent of the implementation's own sampling.
+double combScoreOf(const AVFrame* f) {
+    const int w = f->width, h = f->height;
+    const AVPixFmtDescriptor* desc = av_pix_fmt_desc_get(static_cast<AVPixelFormat>(f->format));
+    const int depth = desc->comp[0].depth;
+    const double maxV = static_cast<double>((1u << depth) - 1u);
+    const bool wide = desc->comp[0].step > 1;
+    double sum = 0.0;
+    long n = 0;
+    for (int y = 2; y + 2 < h; ++y) {
+        const uint8_t* row = f->data[0] + static_cast<ptrdiff_t>(y) * f->linesize[0];
+        const uint8_t* up1 = f->data[0] + static_cast<ptrdiff_t>(y - 1) * f->linesize[0];
+        const uint8_t* dn1 = f->data[0] + static_cast<ptrdiff_t>(y + 1) * f->linesize[0];
+        const uint8_t* up2 = f->data[0] + static_cast<ptrdiff_t>(y - 2) * f->linesize[0];
+        const uint8_t* dn2 = f->data[0] + static_cast<ptrdiff_t>(y + 2) * f->linesize[0];
+        for (int x = 0; x < w; x += 2) {
+            int c, u1, d1, u2, d2;
+            if (!wide) {
+                c = row[x]; u1 = up1[x]; d1 = dn1[x]; u2 = up2[x]; d2 = dn2[x];
+            } else {
+                c = reinterpret_cast<const uint16_t*>(row)[x];
+                u1 = reinterpret_cast<const uint16_t*>(up1)[x];
+                d1 = reinterpret_cast<const uint16_t*>(dn1)[x];
+                u2 = reinterpret_cast<const uint16_t*>(up2)[x];
+                d2 = reinterpret_cast<const uint16_t*>(dn2)[x];
+            }
+            sum += deinterlace::combScore(c, u1, d1, u2, d2);
+            ++n;
+        }
+    }
+    return n > 0 ? sum / n / maxV : 0.0;
+}
+
+// The same for an NV12 VideoFrame's luma plane (the engine's output).
+double combScoreOfNv12(const VideoFrame& f) {
+    const int w = f.width, h = f.height;
+    if (w < 4 || h < 6 || f.y.size() < static_cast<size_t>(w) * h) return 0.0;
+    double sum = 0.0;
+    long n = 0;
+    for (int y = 2; y + 2 < h; ++y) {
+        const uint8_t* row = f.y.data() + static_cast<size_t>(y) * w;
+        const uint8_t* up1 = row - w;
+        const uint8_t* dn1 = row + w;
+        const uint8_t* up2 = row - 2 * w;
+        const uint8_t* dn2 = row + 2 * w;
+        for (int x = 0; x < w; x += 2) {
+            sum += deinterlace::combScore(row[x], up1[x], dn1[x], up2[x], dn2[x]);
+            ++n;
+        }
+    }
+    return n > 0 ? sum / n / 255.0 : 0.0;
+}
+
+// The mean absolute horizontal gradient of the luma (sharpness) in a window.
+double sharpnessOf(const AVFrame* f, int x0, int x1, int y0, int y1) {
+    double sum = 0.0;
+    long n = 0;
+    for (int y = y0; y < y1 && y < f->height; ++y) {
+        const uint8_t* row = f->data[0] + static_cast<ptrdiff_t>(y) * f->linesize[0];
+        for (int x = x0; x + 1 < x1 && x + 1 < f->width; ++x) {
+            sum += std::abs(static_cast<int>(row[x]) - static_cast<int>(row[x + 1]));
+            ++n;
+        }
+    }
+    return n > 0 ? sum / n : 0.0;
+}
+
+bool planesEqual(const AVFrame* a, const AVFrame* b) {
+    if (a->width != b->width || a->height != b->height || a->format != b->format) return false;
+    const AVPixFmtDescriptor* desc = av_pix_fmt_desc_get(static_cast<AVPixelFormat>(a->format));
+    for (int p = 0; p < 3; ++p) {
+        const int pw = p == 0 ? a->width : (a->width + (1 << desc->log2_chroma_w) - 1) >> desc->log2_chroma_w;
+        const int ph = p == 0 ? a->height : (a->height + (1 << desc->log2_chroma_h) - 1) >> desc->log2_chroma_h;
+        for (int y = 0; y < ph; ++y) {
+            if (std::memcmp(a->data[p] + static_cast<ptrdiff_t>(y) * a->linesize[p],
+                            b->data[p] + static_cast<ptrdiff_t>(y) * b->linesize[p],
+                            static_cast<size_t>(pw) * desc->comp[p].step) != 0) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool rowEqual(const AVFrame* a, const AVFrame* b, int y) {
+    return std::memcmp(a->data[0] + static_cast<ptrdiff_t>(y) * a->linesize[0],
+                       b->data[0] + static_cast<ptrdiff_t>(y) * b->linesize[0],
+                       static_cast<size_t>(a->width)) == 0;
+}
+
+void writePpm(const char* path, const AVFrame* f) {
+    FILE* fp = std::fopen(path, "wb");
+    if (fp == nullptr) return;
+    std::fprintf(fp, "P6\n%d %d\n255\n", f->width, f->height);
+    for (int y = 0; y < f->height; ++y) {
+        const uint8_t* row = f->data[0] + static_cast<ptrdiff_t>(y) * f->linesize[0];
+        for (int x = 0; x < f->width; ++x) {
+            const uint8_t v = row[x];
+            std::fwrite(&v, 1, 1, fp);
+            std::fwrite(&v, 1, 1, fp);
+            std::fwrite(&v, 1, 1, fp);
+        }
+    }
+    std::fclose(fp);
+}
+
+// ---- Real material ------------------------------------------------------------------------------------
+
+struct FileReport {
+    int frames = 0;
+    int marked = 0;
+    int deinterlaced = 0;
+    double sumIn = 0.0;   // comb score of the marked input pictures (this file's own metric)
+    double sumOut = 0.0;  // comb score of what was shown for them
+    double maxIn = 0.0;
+    double sumGate = 0.0;  // the Deinterlacer's own comb score (what the gate sees)
+    double maxGate = 0.0;
+    int firstDeint = -1;  // the first picture deinterlaced
+};
+
+// Decodes up to maxFrames pictures of the first video stream in software and runs each through the
+// Deinterlacer. `dumpDir` (optional): writes one before/after PPM pair of the first deinterlaced
+// picture, named after the file.
+FileReport runFile(const std::string& path, int maxFrames, const std::string& dumpDir) {
+    FileReport rep;
+    std::string base = path;
+    const size_t slash = base.find_last_of('/');
+    if (slash != std::string::npos) base = base.substr(slash + 1);
+    const size_t dot = base.find_last_of('.');
+    if (dot != std::string::npos) base = base.substr(0, dot);
+    AVFormatContext* fmt = nullptr;
+    if (avformat_open_input(&fmt, path.c_str(), nullptr, nullptr) < 0) return rep;
+    if (avformat_find_stream_info(fmt, nullptr) < 0) {
+        avformat_close_input(&fmt);
+        return rep;
+    }
+    const int vIdx = av_find_best_stream(fmt, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
+    if (vIdx < 0) {
+        avformat_close_input(&fmt);
+        return rep;
+    }
+    AVStream* st = fmt->streams[vIdx];
+    const AVCodec* dec = softwareDecoderFor(st->codecpar->codec_id);
+    AVCodecContext* ctx = dec ? avcodec_alloc_context3(dec) : nullptr;
+    if (ctx != nullptr) ctx->thread_count = 2;
+    if (ctx == nullptr || avcodec_parameters_to_context(ctx, st->codecpar) < 0 ||
+        avcodec_open2(ctx, dec, nullptr) < 0) {
+        avcodec_free_context(&ctx);
+        avformat_close_input(&fmt);
+        return rep;
+    }
+    AVPacket* pk = av_packet_alloc();
+    AVFrame* frame = av_frame_alloc();
+    AVFrame* work = av_frame_alloc();
+    Deinterlacer d;
+    bool dumped = false;
+    bool draining = false;
+    while (rep.frames < maxFrames) {
+        int rc = avcodec_receive_frame(ctx, frame);
+        if (rc == AVERROR(EAGAIN) && !draining) {
+            if (av_read_frame(fmt, pk) < 0) {
+                draining = true;
+                avcodec_send_packet(ctx, nullptr);
+                continue;
+            }
+            if (pk->stream_index == vIdx) avcodec_send_packet(ctx, pk);
+            av_packet_unref(pk);
+            continue;
+        }
+        if (rc != 0) break;
+        ++rep.frames;
+        const bool marked = (frame->flags & AV_FRAME_FLAG_INTERLACED) != 0;
+        const double in = combScoreOf(frame);
+        const AVFrame* out = d.process(frame, work);
+        if (marked) {
+            ++rep.marked;
+            rep.sumIn += in;
+            rep.maxIn = std::max(rep.maxIn, in);
+            rep.sumOut += combScoreOf(out);
+            const Deinterlacer::Stats st = d.stats();
+            rep.sumGate += st.lastScore;
+            rep.maxGate = std::max(rep.maxGate, st.lastScore);
+            if (out != frame) {
+                ++rep.deinterlaced;
+                if (rep.firstDeint < 0) rep.firstDeint = rep.frames;
+                if (!dumpDir.empty() && !dumped && rep.frames >= 10) {
+                    dumped = true;
+                    const std::string base2 = dumpDir + "/" + base;
+                    writePpm((base2 + ".before.ppm").c_str(), frame);
+                    writePpm((base2 + ".after.ppm").c_str(), out);
+                }
+            }
+        }
+        av_frame_unref(frame);
+    }
+    const Deinterlacer::Stats st2 = d.stats();
+    std::printf("      %s: %d pictures, %d marked, %d deinterlaced (first at %d), comb in %.4f (max %.4f) -> out %.4f"
+                ", gate score mean %.4f max %.4f\n",
+                path.c_str(), rep.frames, rep.marked, rep.deinterlaced, rep.firstDeint,
+                rep.marked > 0 ? rep.sumIn / rep.marked : 0.0, rep.maxIn,
+                rep.deinterlaced > 0 ? rep.sumOut / rep.marked : 0.0,
+                rep.marked > 0 ? rep.sumGate / rep.marked : 0.0, rep.maxGate);
+    (void)st2;
+    av_packet_free(&pk);
+    av_frame_free(&frame);
+    av_frame_free(&work);
+    avcodec_free_context(&ctx);
+    avformat_close_input(&fmt);
+    return rep;
+}
+
+// Opens the file through the MediaEngine as a screen does: the decoder it got, pictures played,
+// a seek, and the comb score of what the screen would show.
+void engineCheck(const std::string& path, bool expectSoftwareNoHwOpen) {
+    MediaEngine e;
+    if (!e.open(path)) {
+        std::printf("      engine: open failed: %s\n", e.lastError().c_str());
+        expect("engine: opens", false, true);
+        return;
+    }
+    const std::string codec = e.codecName();
+    const uint32_t hwOpens = e.decoderOpenCount();
+    std::printf("      engine: %dx%d %s, hardware opens %u\n", e.width(), e.height(), codec.c_str(), hwOpens);
+    if (expectSoftwareNoHwOpen) {
+        expect("engine: interlaced H.264 gets the software decoder", codec.find("(sw)") != std::string::npos, true);
+        expectInt("engine: no hardware session was opened to find out", hwOpens, 0);
+    }
+    e.setMuted(true);
+    e.setPaused(false);
+    VideoFrame f;
+    double sumComb = 0.0;
+    int shown = 0;
+    uint64_t lastSerial = 0;
+    const auto t0 = std::chrono::steady_clock::now();
+    while (std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(2500)) {
+        if (e.latestFrame(f) && f.serial != lastSerial) {
+            lastSerial = f.serial;
+            sumComb += combScoreOfNv12(f);
+            ++shown;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(4));
+    }
+    std::printf("      engine: %d pictures shown, mean comb %.4f, position %.2f s\n", shown,
+                shown > 0 ? sumComb / shown : 0.0, e.position());
+    expect("engine: it plays", shown > 10 && e.position() > 0.5, true);
+    // A seek: the picture at the target is clean too, and playback goes on from there.
+    e.seek(e.duration() > 4.0 ? e.duration() / 2 : 1.0);
+    double sumComb2 = 0.0;
+    int shown2 = 0;
+    lastSerial = 0;
+    const auto t1 = std::chrono::steady_clock::now();
+    while (std::chrono::steady_clock::now() - t1 < std::chrono::milliseconds(1500)) {
+        if (e.latestFrame(f) && f.serial != lastSerial) {
+            lastSerial = f.serial;
+            sumComb2 += combScoreOfNv12(f);
+            ++shown2;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(4));
+    }
+    std::printf("      engine: after the seek %d pictures, mean comb %.4f, position %.2f s\n", shown2,
+                shown2 > 0 ? sumComb2 / shown2 : 0.0, e.position());
+    expect("engine: plays on after the seek", shown2 > 5, true);
+    if (expectSoftwareNoHwOpen) {
+        expect("engine: shown pictures are clean", shown > 0 && sumComb / shown < 0.02, true);
+        expect("engine: clean after the seek too", shown2 > 0 && sumComb2 / shown2 < 0.02, true);
+    }
+    e.close();
+}
+
+// Prints the comb evidence of the first marked pictures of a file: the frame mean and the fraction of
+// sampled 16-sample blocks above several thresholds, with the same sampling the Deinterlacer uses
+// (every fourth filled row, every fourth block, four samples per block). For calibrating the gate.
+int blockProbe(const std::string& path, int maxFrames) {
+    AVFormatContext* fmt = nullptr;
+    if (avformat_open_input(&fmt, path.c_str(), nullptr, nullptr) < 0) return 2;
+    if (avformat_find_stream_info(fmt, nullptr) < 0) {
+        avformat_close_input(&fmt);
+        return 2;
+    }
+    const int vIdx = av_find_best_stream(fmt, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
+    if (vIdx < 0) {
+        avformat_close_input(&fmt);
+        return 2;
+    }
+    AVStream* st = fmt->streams[vIdx];
+    const AVCodec* dec = softwareDecoderFor(st->codecpar->codec_id);
+    AVCodecContext* ctx = dec ? avcodec_alloc_context3(dec) : nullptr;
+    if (ctx != nullptr) ctx->thread_count = 2;
+    if (ctx == nullptr || avcodec_parameters_to_context(ctx, st->codecpar) < 0 ||
+        avcodec_open2(ctx, dec, nullptr) < 0) {
+        avcodec_free_context(&ctx);
+        avformat_close_input(&fmt);
+        return 2;
+    }
+    constexpr int kThresholds[6] = {8, 16, 24, 32, 48, 64};
+    AVPacket* pk = av_packet_alloc();
+    AVFrame* frame = av_frame_alloc();
+    int shown = 0;
+    bool draining = false;
+    std::printf("-- block probe %s\n", path.c_str());
+    std::printf("   frame  mean   >8     >16    >24    >32    >48    >64\n");
+    while (shown < maxFrames) {
+        int rc = avcodec_receive_frame(ctx, frame);
+        if (rc == AVERROR(EAGAIN) && !draining) {
+            if (av_read_frame(fmt, pk) < 0) {
+                draining = true;
+                avcodec_send_packet(ctx, nullptr);
+                continue;
+            }
+            if (pk->stream_index == vIdx) avcodec_send_packet(ctx, pk);
+            av_packet_unref(pk);
+            continue;
+        }
+        if (rc != 0) break;
+        if ((frame->flags & AV_FRAME_FLAG_INTERLACED) == 0) {
+            av_frame_unref(frame);
+            continue;
+        }
+        const int w = frame->width, h = frame->height;
+        const AVPixFmtDescriptor* desc = av_pix_fmt_desc_get(static_cast<AVPixelFormat>(frame->format));
+        const bool wide = desc->comp[0].step > 1;
+        const int keepParity = (frame->flags & AV_FRAME_FLAG_TOP_FIELD_FIRST) != 0 ? 0 : 1;
+        const int fillParity = keepParity ^ 1;
+        double sum = 0.0;
+        long blocks = 0;
+        long above[6] = {0, 0, 0, 0, 0, 0};
+        for (int y = fillParity; y < h; y += 4) {
+            const uint8_t* row = frame->data[0] + static_cast<ptrdiff_t>(y) * frame->linesize[0];
+            const uint8_t* up1 = frame->data[0] + static_cast<ptrdiff_t>(y > 0 ? y - 1 : 1) * frame->linesize[0];
+            const uint8_t* dn1 = frame->data[0] + static_cast<ptrdiff_t>(y + 1 < h ? y + 1 : y - 1) * frame->linesize[0];
+            const uint8_t* up2 = frame->data[0] + static_cast<ptrdiff_t>(y >= 2 ? y - 2 : y) * frame->linesize[0];
+            const uint8_t* dn2 = frame->data[0] + static_cast<ptrdiff_t>(y + 2 < h ? y + 2 : y) * frame->linesize[0];
+            for (int x0 = 0; x0 < w; x0 += 64) {
+                const int bw = std::min(16, w - x0);
+                int bsum = 0;
+                for (int k = 0; k < 4; ++k) {
+                    const int x = x0 + (k * bw) / 4;
+                    if (!wide) {
+                        bsum += deinterlace::combScore(row[x], up1[x], dn1[x], up2[x], dn2[x]);
+                    } else {
+                        bsum += deinterlace::combScore(reinterpret_cast<const uint16_t*>(row)[x],
+                                                       reinterpret_cast<const uint16_t*>(up1)[x],
+                                                       reinterpret_cast<const uint16_t*>(dn1)[x],
+                                                       reinterpret_cast<const uint16_t*>(up2)[x],
+                                                       reinterpret_cast<const uint16_t*>(dn2)[x]) >>
+                                (desc->comp[0].depth - 8);
+                    }
+                }
+                const int bs = bsum / 4;
+                sum += bs;
+                ++blocks;
+                for (int t = 0; t < 6; ++t) {
+                    if (bs > kThresholds[t]) ++above[t];
+                }
+            }
+        }
+        std::printf("   %5d  %.4f", shown, blocks > 0 ? sum / blocks / 255.0 : 0.0);
+        for (int t = 0; t < 6; ++t) {
+            std::printf("  %.4f", blocks > 0 ? static_cast<double>(above[t]) / blocks : 0.0);
+        }
+        std::printf("\n");
+        ++shown;
+        av_frame_unref(frame);
+    }
+    av_packet_free(&pk);
+    av_frame_free(&frame);
+    avcodec_free_context(&ctx);
+    avformat_close_input(&fmt);
+    return 0;
+}
+
+// Times the Deinterlacer on the really decoded pictures of a file (software decoder, one thread):
+// mean / median / min / max ms per marked picture. The honest 1080i50 number.
+int benchFile(const std::string& path) {
+    AVFormatContext* fmt = nullptr;
+    if (avformat_open_input(&fmt, path.c_str(), nullptr, nullptr) < 0) return 2;
+    if (avformat_find_stream_info(fmt, nullptr) < 0) {
+        avformat_close_input(&fmt);
+        return 2;
+    }
+    const int vIdx = av_find_best_stream(fmt, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
+    if (vIdx < 0) {
+        avformat_close_input(&fmt);
+        return 2;
+    }
+    AVStream* st = fmt->streams[vIdx];
+    const AVCodec* dec = softwareDecoderFor(st->codecpar->codec_id);
+    AVCodecContext* ctx = dec ? avcodec_alloc_context3(dec) : nullptr;
+    if (ctx != nullptr) ctx->thread_count = 1;
+    if (ctx == nullptr || avcodec_parameters_to_context(ctx, st->codecpar) < 0 ||
+        avcodec_open2(ctx, dec, nullptr) < 0) {
+        avcodec_free_context(&ctx);
+        avformat_close_input(&fmt);
+        return 2;
+    }
+    AVPacket* pk = av_packet_alloc();
+    AVFrame* frame = av_frame_alloc();
+    AVFrame* work = av_frame_alloc();
+    Deinterlacer d;
+    std::vector<double> ms;
+    bool draining = false;
+    while (true) {
+        int rc = avcodec_receive_frame(ctx, frame);
+        if (rc == AVERROR(EAGAIN) && !draining) {
+            if (av_read_frame(fmt, pk) < 0) {
+                draining = true;
+                avcodec_send_packet(ctx, nullptr);
+                continue;
+            }
+            if (pk->stream_index == vIdx) avcodec_send_packet(ctx, pk);
+            av_packet_unref(pk);
+            continue;
+        }
+        if (rc != 0) break;
+        if ((frame->flags & AV_FRAME_FLAG_INTERLACED) != 0) {
+            const auto t0 = std::chrono::steady_clock::now();
+            d.process(frame, work);
+            const auto t1 = std::chrono::steady_clock::now();
+            ms.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
+        }
+        av_frame_unref(frame);
+    }
+    if (!ms.empty()) {
+        std::sort(ms.begin(), ms.end());
+        double sum = 0.0;
+        for (double v : ms) sum += v;
+        std::printf("benchfile %s: %d marked pictures, mean %.2f ms  median %.2f  min %.2f  max %.2f\n",
+                    path.c_str(), static_cast<int>(ms.size()), sum / ms.size(), ms[ms.size() / 2],
+                    ms.front(), ms.back());
+    } else {
+        std::printf("benchfile %s: no marked pictures\n", path.c_str());
+    }
+    av_packet_free(&pk);
+    av_frame_free(&frame);
+    av_frame_free(&work);
+    avcodec_free_context(&ctx);
+    avformat_close_input(&fmt);
+    return 0;
+}
+
+// ---- Bench ---------------------------------------------------------------------------------------------
+int bench(int w, int h) {
+    std::printf("bench %dx%d, one thread:\n", w, h);
+    AVFrame* f = makeFrame(w, h, AV_PIX_FMT_YUV420P, true, true);
+    AVFrame* work = av_frame_alloc();
+    if (f == nullptr || work == nullptr) {
+        std::printf("bench: out of memory\n");
+        return 1;
+    }
+    // Moving bars plus fine (realistic) detail: several edges across the picture.
+    const auto fieldA = [w, h](int x, int y) {
+        int v = ((x / 16) % 2) ? 190 : 70;
+        if ((x / 64) % 3 == 0) v = 255 - v;  // more edges
+        if (y > h / 2) v = 255 - v;
+        return v;
+    };
+    const auto fieldB = [w, h](int x, int y) {
+        int v = (((x + 7) / 16) % 2) ? 190 : 70;
+        if (((x + 7) / 64) % 3 == 0) v = 255 - v;
+        if (y > h / 2) v = 255 - v;
+        return v;
+    };
+    const auto run = [&](const char* what, bool marked, int n) {
+        Deinterlacer d;
+        std::vector<double> ms;
+        for (int i = 0; i < n + 5; ++i) {
+            fillInterlaced(f, fieldA, fieldB, true);
+            if (!marked) f->flags &= ~AV_FRAME_FLAG_INTERLACED;
+            else f->flags |= AV_FRAME_FLAG_INTERLACED | AV_FRAME_FLAG_TOP_FIELD_FIRST;
+            const auto t0 = std::chrono::steady_clock::now();
+            d.process(f, work);
+            const auto t1 = std::chrono::steady_clock::now();
+            if (i >= 5) ms.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
+        }
+        std::sort(ms.begin(), ms.end());
+        double sum = 0.0;
+        for (double v : ms) sum += v;
+        std::printf("  %-28s mean %.2f ms  median %.2f ms  min %.2f  max %.2f  (%d pictures)\n", what,
+                    sum / ms.size(), ms[ms.size() / 2], ms.front(), ms.back(), static_cast<int>(ms.size()));
+        return sum / ms.size();
+    };
+    const double moving = run("interlaced, moving (deinterlaced)", true, 200);
+    const double prog = run("progressive (not marked)", false, 200);
+    std::printf("  progressive cost: %.3f ms per picture\n", prog);
+    expect("bench: progressive costs nothing", prog < 0.5, true);
+    expect("bench: 1080i picture clearly under 6 ms here", w * h <= 1920 * 1088 ? moving < 6.0 : true, true);
+    av_frame_free(&f);
+    av_frame_free(&work);
+    return 0;
+}
+
+#endif  // PIXELVR_HAVE_MEDIA
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    // ---- combScore ----------------------------------------------------------------------------------
+    expect("comb: still content scores 0", deinterlace::combScore(100, 100, 100, 100, 100) == 0, true);
+    expect("comb: moving edge scores high", deinterlace::combScore(255, 0, 0, 255, 255) > 200, true);
+    expect("comb: progressive horizontal edge scores 0 (below)", deinterlace::combScore(255, 0, 255, 0, 255) == 0, true);
+    expect("comb: progressive horizontal edge scores 0 (above)", deinterlace::combScore(0, 0, 255, 0, 255) == 0, true);
+    expect("comb: progressive vertical edge scores 0", deinterlace::combScore(255, 255, 255, 255, 255) == 0, true);
+    expect("comb: diagonal edge scores 0", deinterlace::combScore(255, 255, 0, 255, 0) == 0, true);
+    expect("comb: own-field variation lowers the score", deinterlace::combScore(200, 0, 0, 100, 100) <
+                                                             deinterlace::combScore(200, 0, 0, 200, 200),
+           true);
+
+    // ---- CombGate ------------------------------------------------------------------------------------
+    {
+        deinterlace::CombGate g;
+        expect("gate: first picture above high: on at once", g.accept(0.5f), true);
+        expect("gate: stays on", g.accept(0.5f) && g.accept(0.5f), true);
+        for (int i = 0; i < deinterlace::kGateLowFrames - 1; ++i) g.accept(0.0f);
+        expect("gate: still on before the low run ends", g.active(), true);
+        g.accept(0.0f);
+        expect("gate: off after the low run", g.active(), false);
+        expect("gate: stays off on low scores", g.accept(0.0f) == false, true);
+        g.accept(0.5f);
+        g.accept(0.5f);
+        expect("gate: not on after two high pictures", g.active(), false);
+        g.accept(0.5f);
+        expect("gate: on after three high pictures", g.active(), true);
+        for (int i = 0; i < 20; ++i) g.accept(0.0016f);  // inside the band
+        expect("gate: the band between holds the state (on)", g.active(), true);
+        g.reset();
+        expect("gate: reset forgets", g.accept(0.0f) == false && g.active() == false, true);
+        deinterlace::CombGate h;
+        expect("gate: first picture below high: off at once", h.accept(0.001f), false);
+        for (int i = 0; i < 20; ++i) h.accept(0.0016f);
+        expect("gate: the band holds the state (off)", h.active(), false);
+        // Alternating extremes never flip it (no flip-flopping).
+        deinterlace::CombGate a;
+        a.accept(0.5f);
+        for (int i = 0; i < 30; ++i) {
+            a.accept(0.5f);
+            a.accept(0.0f);
+        }
+        expect("gate: alternating pictures do not flip it off", a.active(), true);
+    }
+
+    // ---- the SPS parser --------------------------------------------------------------------------------
+    {
+        h264sps::SpsInfo info;
+        auto sps = buildSps(66, 40, false, false, 0, 120, 68, true, false);
+        expect("sps: progressive parsed", h264sps::parseSps(sps.data(), sps.size(), info), true);
+        expect("sps: progressive flag", info.interlace == h264sps::Interlace::Progressive, true);
+        expectInt("sps: progressive coded width", info.codedWidth, 1920);
+        expectInt("sps: progressive coded height", info.codedHeight, 1088);
+        sps = buildSps(100, 40, true, false, 0, 120, 34, false, true);
+        expect("sps: interlaced parsed", h264sps::parseSps(sps.data(), sps.size(), info), true);
+        expect("sps: interlaced flag", info.interlace == h264sps::Interlace::Interlaced, true);
+        expect("sps: MBAFF flag", info.mbAdaptiveFrameField, true);
+        expectInt("sps: interlaced coded height", info.codedHeight, 1088);
+        sps = buildSps(100, 40, true, false, 0, 120, 34, false, false);
+        expect("sps: PAFF parsed", h264sps::parseSps(sps.data(), sps.size(), info) &&
+                                       info.interlace == h264sps::Interlace::Interlaced &&
+                                       !info.mbAdaptiveFrameField,
+               true);
+        sps = buildSps(100, 40, true, true, 1, 45, 17, false, true);
+        expect("sps: scaling matrix + poc type 1 parsed", h264sps::parseSps(sps.data(), sps.size(), info), true);
+        expect("sps: scaling matrix: interlaced", info.interlace == h264sps::Interlace::Interlaced, true);
+        expectInt("sps: scaling matrix: coded width", info.codedWidth, 720);
+        expectInt("sps: scaling matrix: coded height", info.codedHeight, 544);
+        sps = buildSps(100, 40, true, false, 0, 45, 18, false, true);
+        expect("sps: 576i parsed", h264sps::parseSps(sps.data(), sps.size(), info) &&
+                                       info.codedWidth == 720 && info.codedHeight == 576,
+               true);
+        const uint8_t notSps[] = {0x68, 0xee, 0x3c, 0x80};
+        expect("sps: a PPS is not an SPS", h264sps::parseSps(notSps, sizeof(notSps), info), false);
+        expect("sps: truncated is refused", h264sps::parseSps(sps.data(), 3, info), false);
+        const uint8_t garbage[] = {0x67, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
+        h264sps::SpsInfo g2;
+        expect("sps: garbage does not crash", h264sps::parseSps(garbage, sizeof(garbage), g2) || true, true);
+        // Emulation prevention: profileIdc 0 and levelIdc 0 make the RBSP start with 00 00 00, which the
+        // NAL must escape as 00 00 03 00.
+        sps = buildSps(0, 0, false, false, 0, 120, 68, true, false);
+        bool hasEpb = false;
+        for (size_t i = 2; i < sps.size(); ++i) {
+            if (sps[i - 2] == 0 && sps[i - 1] == 0 && sps[i] == 3) hasEpb = true;
+        }
+        expect("sps: the built unit carries emulation prevention bytes", hasEpb, true);
+        h264sps::SpsInfo info2;
+        expect("sps: with emulation prevention bytes parsed", h264sps::parseSps(sps.data(), sps.size(), info2) &&
+                                                                  info2.interlace == h264sps::Interlace::Progressive &&
+                                                                  info2.codedWidth == 1920,
+               true);
+    }
+
+    // ---- extradata and NAL iteration -------------------------------------------------------------------
+    {
+        h264sps::SpsInfo info;
+        const auto sps = buildSps(100, 40, true, false, 0, 120, 34, false, true);
+        std::vector<uint8_t> avcc = {1, 100, 0, 40, 0xff, 0xe1};
+        avcc.push_back(static_cast<uint8_t>(sps.size() >> 8));
+        avcc.push_back(static_cast<uint8_t>(sps.size() & 0xff));
+        avcc.insert(avcc.end(), sps.begin(), sps.end());
+        expect("extradata: avcC SPS found", h264sps::firstSpsInExtradata(avcc.data(), avcc.size(), info), true);
+        expect("extradata: avcC says interlaced", info.interlace == h264sps::Interlace::Interlaced, true);
+        std::vector<uint8_t> annexb = {0, 0, 0, 1};
+        annexb.insert(annexb.end(), sps.begin(), sps.end());
+        expect("extradata: Annex B SPS found", h264sps::firstSpsInExtradata(annexb.data(), annexb.size(), info), true);
+        expect("extradata: empty is none", h264sps::firstSpsInExtradata(nullptr, 0, info), false);
+        const uint8_t noSps[] = {1, 100, 0, 40, 0xff, 0xe0};
+        expect("extradata: avcC without SPS is none", h264sps::firstSpsInExtradata(noSps, sizeof(noSps), info), false);
+        const uint8_t idr[] = {0x65, 0x88, 0x84};
+        std::vector<uint8_t> packet = {0, 0, 0, static_cast<uint8_t>(sps.size())};
+        packet.insert(packet.end(), sps.begin(), sps.end());
+        packet.insert(packet.end(), {0, 0, 0, 3});
+        packet.insert(packet.end(), idr, idr + 3);
+        int units = 0;
+        bool firstIsSps = false;
+        expect("nals: length-prefixed iterates", h264sps::forEachNalUnit(4, packet.data(), packet.size(),
+                                                                         [&](const uint8_t* nal, size_t) {
+                                                                             if (units == 0) firstIsSps = (nal[0] & 0x1f) == 7;
+                                                                             ++units;
+                                                                         }),
+               true);
+        expectInt("nals: two units", units, 2);
+        expect("nals: the first is the SPS", firstIsSps, true);
+        std::vector<uint8_t> ab = {0, 0, 0, 1};
+        ab.insert(ab.end(), sps.begin(), sps.end());
+        ab.insert(ab.end(), {0, 0, 1, 0x65, 0x88});
+        units = 0;
+        expect("nals: Annex B iterates", h264sps::forEachNalUnit(0, ab.data(), ab.size(),
+                                                                [&](const uint8_t*, size_t) { ++units; }),
+               true);
+        expectInt("nals: Annex B two units", units, 2);
+        const uint8_t broken[] = {0, 0, 0, 9, 0x65};
+        expect("nals: malformed length-prefixed is false",
+               h264sps::forEachNalUnit(4, broken, sizeof(broken), [](const uint8_t*, size_t) {}), false);
+    }
+
+    // ---- the decoder choice policy ----------------------------------------------------------------------
+    expect("policy: 1080i goes software", decoder_policy::h264InterlacedInSoftware(true, 1920, 1080), true);
+    expect("policy: 1920x1088 goes software", decoder_policy::h264InterlacedInSoftware(true, 1920, 1088), true);
+    expect("policy: 576i goes software", decoder_policy::h264InterlacedInSoftware(true, 720, 576), true);
+    expect("policy: portrait 1080x1920 goes software", decoder_policy::h264InterlacedInSoftware(true, 1080, 1920), true);
+    expect("policy: one row over 1088 stays hardware", decoder_policy::h264InterlacedInSoftware(true, 1920, 1090), false);
+    expect("policy: 4K interlaced stays hardware", decoder_policy::h264InterlacedInSoftware(true, 3840, 2160), false);
+    expect("policy: progressive keeps its decoder", decoder_policy::h264InterlacedInSoftware(false, 1920, 1080), false);
+    expect("policy: unknown size keeps its decoder", decoder_policy::h264InterlacedInSoftware(true, 0, 0), false);
+
+#ifdef PIXELVR_HAVE_MEDIA
+    if (argc > 1 && std::strcmp(argv[1], "--bench") == 0) {
+        const int w = argc > 2 ? std::atoi(argv[2]) : 1920;
+        const int h = argc > 3 ? std::atoi(argv[3]) : 1088;
+        const int rc = bench(w, h);
+        std::printf("%d checks, %d failed\n", checks, failures);
+        std::printf(failures == 0 ? "ALL OK\n" : "FAILED\n");
+        return rc != 0 ? rc : (failures == 0 ? 0 : 1);
+    }
+
+    // ---- synthetic pictures through the Deinterlacer -----------------------------------------------------
+    {
+        const int W = 320, H = 240;
+        // A still, sharp picture with realistic vertical detail (nothing finer than 2-row periods):
+        // vertical stripes, a horizontal edge, 2x2 blocks.
+        const auto stillField = [](int x, int y) {
+            int v = ((x / 8) % 2) ? 200 : 60;
+            if (y > 120) v = 255 - v;
+            if (x > 200 && y > 160) v = ((x / 2 + y / 2) % 2) ? 255 : 0;
+            return v;
+        };
+        // Moving vertical bars: field A has them at x=100+k*64, field B shifted by `shift` (the comb).
+        const auto movingFields = [](int shift) {
+            return std::pair{[=](int x, int) {
+                                 for (int k = 0; k < 4; ++k) {
+                                     const int x0 = 40 + k * 64;
+                                     if (x >= x0 && x < x0 + 24) return 255;
+                                 }
+                                 return 30;
+                             },
+                             [=](int x, int) {
+                                 for (int k = 0; k < 4; ++k) {
+                                     const int x0 = 40 + k * 64 + shift;
+                                     if (x >= x0 && x < x0 + 24) return 255;
+                                 }
+                                 return 30;
+                             }};
+        };
+
+        // (a) An unmarked picture is returned unchanged, at no cost.
+        {
+            Deinterlacer d;
+            AVFrame* f = makeFrame(W, H, AV_PIX_FMT_YUV420P, false, true);
+            AVFrame* work = av_frame_alloc();
+            fillInterlaced(f, stillField, stillField, true);
+            f->flags &= ~AV_FRAME_FLAG_INTERLACED;
+            const AVFrame* out = d.process(f, work);
+            expect("synth: unmarked returned as-is", out == f, true);
+            expectInt("synth: unmarked not counted", static_cast<long long>(d.stats().marked), 0);
+            av_frame_free(&f);
+            av_frame_free(&work);
+        }
+        // (b) A still picture marked interlaced: no comb, so it passes through bit for bit.
+        {
+            Deinterlacer d;
+            AVFrame* f = makeFrame(W, H, AV_PIX_FMT_YUV420P, true, true);
+            AVFrame* work = av_frame_alloc();
+            for (int i = 0; i < 10; ++i) {
+                fillInterlaced(f, stillField, stillField, true);
+                expect("synth: still marked passes through", d.process(f, work) == f, true);
+            }
+            expectInt("synth: still marked never deinterlaced", static_cast<long long>(d.stats().deinterlaced), 0);
+            av_frame_free(&f);
+            av_frame_free(&work);
+        }
+        // (c) Moving bars, TFF: the gate opens, the comb goes, the kept rows stay verbatim, still
+        //     parts keep their full detail.
+        {
+            Deinterlacer d;
+            AVFrame* f = makeFrame(W, H, AV_PIX_FMT_YUV420P, true, true);
+            AVFrame* work = av_frame_alloc();
+            const auto fields = movingFields(6);
+            double before = 0.0, after = 0.0;
+            int deint = 0;
+            for (int i = 0; i < 12; ++i) {
+                fillInterlaced(f, fields.first, fields.second, true);
+                before += combScoreOf(f);
+                const AVFrame* out = d.process(f, work);
+                if (out != f) {
+                    ++deint;
+                    after += combScoreOf(out);
+                    expect("synth: TFF kept row 0 verbatim", rowEqual(f, out, 0), true);
+                    expect("synth: TFF kept row 2 verbatim", rowEqual(f, out, 2), true);
+                    expect("synth: TFF output is progressive", (out->flags & AV_FRAME_FLAG_INTERLACED) == 0, true);
+                    expectNear("synth: still sharpness kept", sharpnessOf(out, 0, 36, 40, 80),
+                               sharpnessOf(f, 0, 36, 40, 80), 0.01);
+                }
+            }
+            std::printf("      TFF moving bars: comb %.4f -> %.4f (%d of 12 pictures deinterlaced)\n", before / 12,
+                        deint > 0 ? after / deint : 0.0, deint);
+            expect("synth: TFF moving picture deinterlaced", deint >= 9, true);
+            expect("synth: TFF comb clearly reduced", deint > 0 && after / deint < before / 12 * 0.35, true);
+            av_frame_free(&f);
+            av_frame_free(&work);
+        }
+        // (d) The same, BFF: the odd rows are kept.
+        {
+            Deinterlacer d;
+            AVFrame* f = makeFrame(W, H, AV_PIX_FMT_YUV420P, true, false);
+            AVFrame* work = av_frame_alloc();
+            const auto fields = movingFields(6);
+            int deint = 0;
+            for (int i = 0; i < 12; ++i) {
+                fillInterlaced(f, fields.second, fields.first, false);  // BFF: odd rows are the first field
+                const AVFrame* out = d.process(f, work);
+                if (out != f) {
+                    ++deint;
+                    expect("synth: BFF kept row 1 verbatim", rowEqual(f, out, 1), true);
+                    expect("synth: BFF kept row 3 verbatim", rowEqual(f, out, 3), true);
+                }
+            }
+            expect("synth: BFF moving picture deinterlaced", deint >= 9, true);
+            av_frame_free(&f);
+            av_frame_free(&work);
+        }
+        // (e) Progressive content wrongly marked interlaced (moving!): never deinterlaced, bit for bit.
+        {
+            Deinterlacer d;
+            AVFrame* f = makeFrame(W, H, AV_PIX_FMT_YUV420P, true, true);
+            AVFrame* work = av_frame_alloc();
+            AVFrame* ref = makeFrame(W, H, AV_PIX_FMT_YUV420P, false, true);
+            for (int i = 0; i < 20; ++i) {
+                const int shift = i * 3;
+                const auto prog = [shift](int x, int y) {
+                    int v = (((x + shift) / 8) % 2) ? 200 : 60;
+                    if (y > 120) v = 255 - v;
+                    if (x > 200 && y > 160) v = ((x / 2 + y / 2) % 2) ? 255 : 0;
+                    return v;
+                };
+                fillInterlaced(f, prog, prog, true);
+                fillInterlaced(ref, prog, prog, true);
+                const AVFrame* out = d.process(f, work);
+                expect("synth: progressive marked passes through", out == f, true);
+                if (out != f) expect("synth: progressive marked bit for bit", planesEqual(out, ref), true);
+            }
+            expectInt("synth: progressive marked never deinterlaced", static_cast<long long>(d.stats().deinterlaced), 0);
+            av_frame_free(&f);
+            av_frame_free(&ref);
+            av_frame_free(&work);
+        }
+        // (f) Odd sizes.
+        {
+            Deinterlacer d;
+            AVFrame* f = makeFrame(321, 241, AV_PIX_FMT_YUV420P, true, true);
+            AVFrame* work = av_frame_alloc();
+            const auto fields = movingFields(5);
+            int deint = 0;
+            for (int i = 0; i < 12; ++i) {
+                fillInterlaced(f, fields.first, fields.second, true);
+                const AVFrame* out = d.process(f, work);
+                if (out != f) {
+                    ++deint;
+                    expectInt("synth: odd size kept (w)", out->width, 321);
+                    expectInt("synth: odd size kept (h)", out->height, 241);
+                }
+            }
+            expect("synth: odd size deinterlaced", deint >= 9, true);
+            av_frame_free(&f);
+            av_frame_free(&work);
+        }
+        // (g) 10-bit.
+        {
+            Deinterlacer d;
+            AVFrame* f = makeFrame(W, H, AV_PIX_FMT_YUV420P10LE, true, true);
+            AVFrame* work = av_frame_alloc();
+            int deint = 0;
+            double before = 0.0, after = 0.0;
+            for (int i = 0; i < 12; ++i) {
+                for (int y = 0; y < H; ++y) {
+                    uint16_t* row = reinterpret_cast<uint16_t*>(f->data[0] + static_cast<ptrdiff_t>(y) * f->linesize[0]);
+                    const bool top = (y % 2 == 0);
+                    for (int x = 0; x < W; ++x) {
+                        int bar = 0;
+                        for (int k = 0; k < 4; ++k) {
+                            const int x0 = 40 + k * 64 + (top ? 0 : 6);
+                            if (x >= x0 && x < x0 + 24) bar = 1;
+                        }
+                        row[x] = static_cast<uint16_t>(bar ? 1020 : 120);
+                    }
+                }
+                for (int p = 1; p < 3; ++p) {
+                    for (int y = 0; y < H / 2; ++y) {
+                        std::memset(f->data[p] + static_cast<ptrdiff_t>(y) * f->linesize[p], 0x80,
+                                    static_cast<size_t>(W / 2) * 2);
+                    }
+                }
+                before += combScoreOf(f);
+                const AVFrame* out = d.process(f, work);
+                if (out != f) {
+                    ++deint;
+                    after += combScoreOf(out);
+                }
+            }
+            std::printf("      10-bit moving bars: comb %.4f -> %.4f\n", before / 12, deint > 0 ? after / deint : 0.0);
+            expect("synth: 10-bit deinterlaced", deint >= 9, true);
+            expect("synth: 10-bit comb clearly reduced", deint > 0 && after / deint < before / 12 * 0.35, true);
+            av_frame_free(&f);
+            av_frame_free(&work);
+        }
+        // (h) Interlaced 4:2:0 chroma: a moving colour edge (with luma motion, as real pictures have)
+        //     is deinterlaced too.
+        {
+            Deinterlacer d;
+            AVFrame* f = makeFrame(W, H, AV_PIX_FMT_YUV420P, true, true);
+            AVFrame* work = av_frame_alloc();
+            const auto fields = movingFields(6);
+            int deint = 0;
+            for (int i = 0; i < 12; ++i) {
+                fillInterlaced(f, fields.first, fields.second, true);
+                for (int y = 0; y < H / 2; ++y) {
+                    uint8_t* row = f->data[1] + static_cast<ptrdiff_t>(y) * f->linesize[1];
+                    const bool top = (y % 2 == 0);
+                    for (int x = 0; x < W / 2; ++x) row[x] = (x >= (top ? 50 : 56)) ? 255 : 0;
+                }
+                const AVFrame* out = d.process(f, work);
+                if (out != f) {
+                    ++deint;
+                    int jumps = 0;
+                    for (int y = 2; y + 2 < H / 2; y += 2) {
+                        const uint8_t* a = out->data[1] + static_cast<ptrdiff_t>(y) * out->linesize[1];
+                        const uint8_t* b = out->data[1] + static_cast<ptrdiff_t>(y + 1) * out->linesize[1];
+                        for (int x = 0; x < W / 2; ++x) {
+                            jumps += std::abs(static_cast<int>(a[x]) - static_cast<int>(b[x])) > 100 ? 1 : 0;
+                        }
+                    }
+                    expect("synth: chroma comb removed", jumps == 0, true);
+                }
+            }
+            expect("synth: chroma picture deinterlaced", deint >= 9, true);
+            av_frame_free(&f);
+            av_frame_free(&work);
+        }
+        // (i) A semi-planar format (NV12) is not a supported planar YUV: returned unchanged.
+        {
+            Deinterlacer d;
+            AVFrame* f = makeFrame(W, H, AV_PIX_FMT_NV12, true, true);
+            AVFrame* work = av_frame_alloc();
+            expect("synth: NV12 returned as-is", d.process(f, work) == f, true);
+            av_frame_free(&f);
+            av_frame_free(&work);
+        }
+        // (j) A change in mid-file: interlaced moving, then progressive (unmarked), then marked still.
+        {
+            Deinterlacer d;
+            AVFrame* f = makeFrame(W, H, AV_PIX_FMT_YUV420P, true, true);
+            AVFrame* work = av_frame_alloc();
+            const auto fields = movingFields(6);
+            int deintFirst = 0;
+            for (int i = 0; i < 8; ++i) {
+                fillInterlaced(f, fields.first, fields.second, true);
+                if (d.process(f, work) != f) ++deintFirst;
+            }
+            expect("synth: mid-file: first stretch deinterlaced", deintFirst >= 6, true);
+            for (int i = 0; i < 4; ++i) {
+                fillInterlaced(f, stillField, stillField, true);
+                f->flags &= ~AV_FRAME_FLAG_INTERLACED;
+                expect("synth: mid-file: progressive part passes", d.process(f, work) == f, true);
+                f->flags |= AV_FRAME_FLAG_INTERLACED | AV_FRAME_FLAG_TOP_FIELD_FIRST;
+            }
+            int deintAfter = 0;
+            for (int i = 0; i < 8; ++i) {
+                fillInterlaced(f, stillField, stillField, true);
+                if (d.process(f, work) != f) ++deintAfter;
+            }
+            expectInt("synth: mid-file: still part not deinterlaced", deintAfter, 0);
+            av_frame_free(&f);
+            av_frame_free(&work);
+        }
+        // (k) The work frame is reused across calls of the same shape.
+        {
+            Deinterlacer d;
+            AVFrame* f = makeFrame(W, H, AV_PIX_FMT_YUV420P, true, true);
+            AVFrame* work = av_frame_alloc();
+            const auto fields = movingFields(6);
+            const AVFrame* first = nullptr;
+            for (int i = 0; i < 12; ++i) {
+                fillInterlaced(f, fields.first, fields.second, true);
+                const AVFrame* out = d.process(f, work);
+                if (out != f) {
+                    if (first == nullptr) first = out;
+                    expect("synth: work frame reused", out == first, true);
+                }
+            }
+            expect("synth: work frame was used", first != nullptr, true);
+            av_frame_free(&f);
+            av_frame_free(&work);
+        }
+    }
+
+    // ---- real material ----------------------------------------------------------------------------------
+    if (argc > 2 && std::strcmp(argv[1], "--blocks") == 0) {
+        return blockProbe(argv[2], argc > 3 ? std::atoi(argv[3]) : 6);
+    }
+    if (argc > 2 && std::strcmp(argv[1], "--benchfile") == 0) {
+        return benchFile(argv[2]);
+    }
+    if (argc > 1 && std::strcmp(argv[1], "--bench") != 0) {
+        const std::string dir = argv[1];
+        const std::string dump = argc > 2 ? argv[2] : "";
+        const auto file = [&](const char* name) { return dir + "/" + name; };
+        std::printf("-- real material in %s\n", dir.c_str());
+
+        // Real interlaced: combs before, clean after, kept rows verbatim.
+        for (const char* name : {"h264_1080i50_tff.mp4", "h264_1080i50_bff.mp4", "h264_1080i50_tff.ts",
+                                 "mpeg2_576i50_tff.mpg", "mpeg2_480i60_bff.mpg", "dv_pal_576i50.dv",
+                                 "dv_ntsc_480i60.dv"}) {
+            const FileReport rep = runFile(file(name), 40, dump);
+            char what[128];
+            std::snprintf(what, sizeof(what), "file: %s decodes", name);
+            expect(what, rep.frames > 10, true);
+            std::snprintf(what, sizeof(what), "file: %s is marked interlaced", name);
+            expect(what, rep.marked > 10, true);
+            std::snprintf(what, sizeof(what), "file: %s is deinterlaced", name);
+            expect(what, rep.deinterlaced > rep.marked / 2, true);
+            std::snprintf(what, sizeof(what), "file: %s comb clearly reduced", name);
+            expect(what, rep.deinterlaced > 0 && rep.sumOut / rep.marked < rep.sumIn / rep.marked * 0.5, true);
+        }
+        // Progressive film wrongly marked interlaced: passed through bit for bit.
+        for (const char* name : {"prog_marked_mpeg2.mpg", "h264_prog_marked.mp4"}) {
+            const FileReport rep = runFile(file(name), 40, dump);
+            char what[128];
+            std::snprintf(what, sizeof(what), "file: %s decodes", name);
+            expect(what, rep.frames > 10, true);
+            std::snprintf(what, sizeof(what), "file: %s is marked interlaced", name);
+            expect(what, rep.marked > 10, true);
+            std::snprintf(what, sizeof(what), "file: %s is never deinterlaced (no comb)", name);
+            expectInt(what, rep.deinterlaced, 0);
+        }
+        // Progressive control: nothing marked, nothing touched.
+        for (const char* name : {"prog_h264.mp4", "prog_1080p50.mp4"}) {
+            const FileReport rep = runFile(file(name), 40, dump);
+            char what[128];
+            std::snprintf(what, sizeof(what), "file: %s decodes", name);
+            expect(what, rep.frames > 10, true);
+            std::snprintf(what, sizeof(what), "file: %s has no marked pictures", name);
+            expectInt(what, rep.marked, 0);
+            std::snprintf(what, sizeof(what), "file: %s is never deinterlaced", name);
+            expectInt(what, rep.deinterlaced, 0);
+        }
+
+        // Through the MediaEngine, as a screen sees it.
+        std::printf("-- through the MediaEngine\n");
+        engineCheck(file("h264_1080i50_tff.mp4"), true);
+        engineCheck(file("h264_1080i50_tff.ts"), true);
+        engineCheck(file("mpeg2_576i50_tff.mpg"), false);
+        engineCheck(file("prog_h264.mp4"), false);
+    }
+#endif  // PIXELVR_HAVE_MEDIA
+
+    std::printf("%d checks, %d failed\n", checks, failures);
+    std::printf(failures == 0 ? "ALL OK\n" : "FAILED\n");
+    return failures == 0 ? 0 : 1;
+}
