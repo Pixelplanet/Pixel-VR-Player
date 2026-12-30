@@ -878,19 +878,32 @@ void App::askClosePlayer() {
 #ifdef PIXELVR_HAVE_FREETYPE
     const bool storing = VaultManager::instance().storingDownloads();
     if (closeWhenDone_ || closeWhenStored_) {
-        // A close is already pending: the button offers to close now or to cancel it.
-        askChoice("Close Player?",
-                  closeWhenStored_ ? "The player closes when the files are stored."
-                                   : "The player closes when the downloads are finished.",
-                  {"Close Now", "Cancel Close", "Cancel"}, 2,
-                  [this](int pick) {
-                      if (pick == 0) {
-                          requestCloseNow();
-                      } else if (pick == 1) {
-                          closeWhenDone_ = false;
-                          closeWhenStored_ = false;
-                      }
-                  });
+        // A close is already pending: the button offers to cancel it. While the close waits only for
+        // the vault's storing, "Close Now" cannot hurry it (closing now would lose the plain
+        // copies), so that state offers no close-now button at all.
+        if (closeWhenStored_) {
+            askChoice("Close Player?",
+                      "The player closes when the files are stored.",
+                      {"Cancel Close", "Cancel"}, 1,
+                      [this](int pick) {
+                          if (pick == 0) {
+                              closeWhenDone_ = false;
+                              closeWhenStored_ = false;
+                          }
+                      });
+        } else {
+            askChoice("Close Player?",
+                      "The player closes when the downloads are finished.",
+                      {"Close Now", "Cancel Close", "Cancel"}, 2,
+                      [this](int pick) {
+                          if (pick == 0) {
+                              requestCloseNow();
+                          } else if (pick == 1) {
+                              closeWhenDone_ = false;
+                              closeWhenStored_ = false;
+                          }
+                      });
+        }
         return;
     }
     const bool running = browser_.downloadActive() || browser_.hasQueuedDownloads();
@@ -898,9 +911,19 @@ void App::askClosePlayer() {
         askConfirm("Close Player?", "Close the player now?", "Close Player", [this] { requestExit(); });
         return;
     }
+    if (!running) {
+        // Only the storing is left: the player cannot close now (that would lose the plain copies),
+        // so the button says what actually happens.
+        askChoice("Close Player?",
+                  "The finished files are being stored. The player closes when they are.",
+                  {"Close When Stored", "Cancel"}, 1,
+                  [this](int pick) {
+                      if (pick == 0) requestCloseNow();
+                  });
+        return;
+    }
     askChoice("Close Player?",
-              running ? "Downloads are still running. Finished files stay."
-                      : "The finished files are being stored.",
+              "Downloads are still running. Finished files stay.",
               {"Close Now", "Finish Downloads, Then Close", "Cancel"}, 2,
               [this](int pick) {
                   if (pick == 0) {
@@ -918,17 +941,17 @@ void App::askClosePlayer() {
 
 // Close now. Finished files stay — but a vault download's finished files are plain copies in its
 // download folder until the vault has encrypted them, and closing now would stop that pass and lose
-// them (they go with the folder at the next unlock). So a running vault download is stopped as Keep
-// Files first, and the close waits until the storing is done (closeWhenStored_, the hub's note).
+// them (they go with the folder at the next unlock). So while a vault download runs or the vault is
+// storing, "Close Now" stops the running transfer as Keep Files and drops the queue (it never waits
+// for a download), and the close waits only until the storing is done (closeWhenStored_, the note).
 void App::requestCloseNow() {
     closeWhenDone_ = false;
     closeWhenStored_ = false;
     const bool vaultDl = browser_.downloadingIntoVault();
-    if (vaultDl) {
+    const bool storing = VaultManager::instance().storingDownloads();
+    if (vaultDl || storing) {
         if (browser_.downloadActive()) browser_.stopDownload(1);  // Keep Files: stored, not lost
         browser_.dropQueuedDownloads();  // (queued ones never started: nothing of theirs is on disk)
-    }
-    if (vaultDl || VaultManager::instance().storingDownloads()) {
         closeWhenStored_ = true;
         closeFailMark_ = browser_.failureSerial();
         return;  // (the frame loop closes once the storing is done)

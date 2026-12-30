@@ -460,9 +460,10 @@ bool VaultManager::storingDownloads() {
     // (Locked: the pass stops and the plain copies go with .incoming at the next unlock either way —
     // no key, nothing left to wait for.)
     if (!unlocked_.load()) return false;
-    if (settling_.load()) return true;
+    // The lock first, then both flags: the pass swaps the list and sets settling_ under the same
+    // lock, so no window looks idle while a batch is neither queued nor running.
     std::lock_guard<std::mutex> g(migMu_);
-    return !settle_.empty();
+    return settling_.load() || !settle_.empty();
 }
 
 void VaultManager::settleDownload(const std::string& path) {

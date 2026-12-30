@@ -12434,7 +12434,8 @@ int App::run() {
                     failedNew = failedNew || (j.state == 2 && j.failSerial > closeFailMark_);
                 }
                 const dlmodel::CloseStep step = dlmodel::closeStep(
-                    closeWhenDone_ || closeWhenStored_, browser_.downloadActive(), browser_.hasQueuedDownloads(),
+                    closeWhenDone_ || closeWhenStored_, closeWhenStored_,
+                    browser_.downloadActive(), browser_.hasQueuedDownloads(),
                     VaultManager::instance().storingDownloads(), jobOpen, failedNew, mediaPlayingNow());
                 if (step == dlmodel::CloseStep::kFailed) {
                     closeWhenDone_ = false;

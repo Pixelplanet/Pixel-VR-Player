@@ -118,21 +118,22 @@ struct Row {
     int file = -1;  // index into the job's files (-1: the job's own row)
 };
 
-// What a pending "close when the downloads are done" does in this frame.
+// What a pending close does in this frame.
 //   active/queued: a transfer runs / waits in the queue.
 //   storing: the vault is still encrypting a finished download (closing now would lose it).
 //   jobOpen: a job's row still says downloading or queued — its thread may have ended between two
 //            polls, so its result (done or failed) is not in the list yet.
 //   failedNew: a job failed since the close was asked (an older failed row does not count).
-//   playing: a video or music is on — the close asks once more first.
+//   playing: a video or music is on — a "Finish Downloads, Then Close" asks once more first; an
+//            explicit "Close Now" (closeNow: it waits only for the storing) already decided.
 enum class CloseStep { kWait, kClose, kFailed, kAskPlaying };
 
-inline CloseStep closeStep(bool pending, bool active, bool queued, bool storing, bool jobOpen,
+inline CloseStep closeStep(bool pending, bool closeNow, bool active, bool queued, bool storing, bool jobOpen,
                            bool failedNew, bool playing) {
     if (!pending) return CloseStep::kWait;
     if (active || queued || storing || jobOpen) return CloseStep::kWait;
     if (failedNew) return CloseStep::kFailed;
-    if (playing) return CloseStep::kAskPlaying;
+    if (playing && !closeNow) return CloseStep::kAskPlaying;
     return CloseStep::kClose;
 }
 

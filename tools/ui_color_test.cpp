@@ -830,23 +830,25 @@ void downloadsModelChecks() {
     // The pending close ("Finish Downloads, Then Close"): waits while a transfer runs, waits in the
     // queue, waits while the vault stores a finished download, and waits for a job whose thread ended
     // between two polls (its result is not in the list yet); an old failed row does not stop it, a
-    // new failure does; something playing asks once more.
+    // new failure does; something playing asks once more — unless the user chose "Close Now".
     using CS = dm::CloseStep;
-    check(dm::closeStep(false, false, false, false, false, false, false) == CS::kWait,
+    check(dm::closeStep(false, false, false, false, false, false, false, false) == CS::kWait,
           "downloads: no pending close: nothing happens");
-    check(dm::closeStep(true, true, false, false, false, false, false) == CS::kWait &&
-              dm::closeStep(true, false, true, false, false, false, false) == CS::kWait &&
-              dm::closeStep(true, false, false, true, false, false, false) == CS::kWait &&
-              dm::closeStep(true, false, false, false, true, false, false) == CS::kWait,
+    check(dm::closeStep(true, false, true, false, false, false, false, false) == CS::kWait &&
+              dm::closeStep(true, false, false, true, false, false, false, false) == CS::kWait &&
+              dm::closeStep(true, false, false, false, true, false, false, false) == CS::kWait &&
+              dm::closeStep(true, false, false, false, false, true, false, false) == CS::kWait,
           "downloads: the close waits for a running transfer, the queue, the vault storing, a job not polled yet");
-    check(dm::closeStep(true, false, false, false, false, false, false) == CS::kClose,
+    check(dm::closeStep(true, false, false, false, false, false, false, false) == CS::kClose,
           "downloads: all done: the player closes by itself");
-    check(dm::closeStep(true, false, false, false, false, true, false) == CS::kFailed,
+    check(dm::closeStep(true, false, false, false, false, false, true, false) == CS::kFailed,
           "downloads: a download failed since the close was asked: the player stays open");
-    check(dm::closeStep(true, false, false, false, false, false, true) == CS::kAskPlaying,
+    check(dm::closeStep(true, false, false, false, false, false, false, true) == CS::kAskPlaying,
           "downloads: something is playing: the close asks once more");
-    check(dm::closeStep(true, false, false, false, false, true, true) == CS::kFailed,
+    check(dm::closeStep(true, false, false, false, false, false, true, true) == CS::kFailed,
           "downloads: a new failure beats the playing question");
+    check(dm::closeStep(true, true, false, false, false, false, false, true) == CS::kClose,
+          "downloads: an explicit Close Now does not ask again while something plays");
 
     // The plain Stop question's answer: files that finished while it was open are asked about (the
     // text said they are deleted); a folder that was there before keeps them either way.
