@@ -2,7 +2,10 @@
 // the default, a change, a restart, subfolders, back-to-default forgetting, the 1000-folder
 // limit, a broken file, keys without logins, private (vault) folders, the upgrade from the old
 // global settings, and that the browser, the folder lists (next / previous, filmstrip, slideshow,
-// prefetch all step through them) and Play Folder follow the folder's own order.
+// prefetch all step through them) and Play Folder follow the folder's own order. Also: a '#' or
+// '?' in a server folder's name is part of the name, the use order survives a restart, a failed
+// save is not retried on a timer, a share that becomes a vault share takes its entries out of the
+// plain file, and the special pages remember their own pick.
 // Development tool, never released. Works in a scratch HOME, never the user's.
 //
 //   folder_prefs_test <scratch dir>          all in-process checks
@@ -16,6 +19,7 @@
 
 #include <sys/stat.h>
 #include <utime.h>
+#include <unistd.h>
 
 #include <chrono>
 #include <cstdio>
@@ -129,6 +133,40 @@ static bool prefIs(const FolderPrefs::Pref& p, int sort, bool rev, int view) {
     return p.sort == sort && p.rev == rev && p.view == view;
 }
 
+// ---- stderr capture (the save warnings go there), as tools/log_redact_test.cpp does --------------
+static int g_capSaved = -1, g_capRead = -1;
+static void capBegin() {
+    std::fflush(stderr);
+    int fds[2];
+    if (pipe(fds) != 0) return;
+    g_capSaved = dup(2);
+    dup2(fds[1], 2);
+    close(fds[1]);
+    g_capRead = fds[0];
+}
+static std::string capEnd() {
+    std::fflush(stderr);
+    if (g_capSaved >= 0) {
+        dup2(g_capSaved, 2);
+        close(g_capSaved);
+        g_capSaved = -1;
+    }
+    std::string out;
+    if (g_capRead >= 0) {
+        char buf[4096];
+        ssize_t n;
+        while ((n = read(g_capRead, buf, sizeof buf)) > 0) out.append(buf, static_cast<std::size_t>(n));
+        close(g_capRead);
+        g_capRead = -1;
+    }
+    return out;
+}
+static int countOccurrences(const std::string& hay, const std::string& needle) {
+    int n = 0;
+    for (std::size_t at = 0; (at = hay.find(needle, at)) != std::string::npos; at += needle.size()) ++n;
+    return n;
+}
+
 // ---- the key: stable, and no login, password or token in it ------------------------------------
 static void keyTests() {
     const std::string k = FolderPrefs::keyFor("sftp://alice@nas.example/x");
@@ -160,6 +198,12 @@ static void keyTests() {
           "key: local paths are tidied lexically (trailing slash, dot segments)");
     check(FolderPrefs::keyFor("smb://nas.example/share/x") != FolderPrefs::keyFor("smb://nas.example/share/y"),
           "key: different folders differ");
+    check(FolderPrefs::keyFor("smb://nas.example/share/Season #1") != FolderPrefs::keyFor("smb://nas.example/share/Season #2") &&
+              FolderPrefs::keyFor("smb://nas.example/share/Season #1") != FolderPrefs::keyFor("smb://nas.example/share/Season ") &&
+              FolderPrefs::keyFor("dav://nas.example/a?x") != FolderPrefs::keyFor("dav://nas.example/a") &&
+              FolderPrefs::keyFor("sftp://nas.example/a#b") != FolderPrefs::keyFor("sftp://nas.example/a") &&
+              FolderPrefs::keyFor("smb://nas.example/share/C#") != FolderPrefs::keyFor("smb://nas.example/share/C"),
+          "key: a '#' or '?' in a server folder's name is part of the name (those addresses carry no query)");
 }
 
 // ---- the store itself ---------------------------------------------------------------------------
@@ -249,6 +293,30 @@ static void storeTests() {
                   prefIs(p.prefFor("/f1099"), 1, false, -1) && prefIs(p.prefFor("/f51"), 0, false, -1),
               "store: the limit and the use order survive a restart");
     }
+    // The use order alone (no change after it) is written too: a folder used last is pruned last
+    // after a restart, not the one the file happened to hold last.
+    const std::string used = g_dir + "/store/used.tsv";
+    {
+        FolderPrefs p(used);
+        p.load();
+        p.setOrder("/a", 1, false);
+        p.setOrder("/b", 1, false);
+        check(p.saveNow(), "store: the use-order file is written");
+    }
+    {
+        FolderPrefs p(used);
+        p.load();
+        p.prefFor("/a");  // only a use, no change
+        check(p.saveNow(), "store: the use is written on the way out");
+    }
+    {
+        FolderPrefs p(used);
+        p.load();
+        for (int i = 0; i < 999; ++i) p.setOrder("/g" + std::to_string(i), 1, false);
+        check(p.size() == FolderPrefs::kMaxEntries && prefIs(p.prefFor("/a"), 1, false, -1) &&
+                  prefIs(p.prefFor("/b"), 0, false, -1),
+              "store: the folder used last survives the limit after a restart, the other goes first");
+    }
 }
 
 // ---- private (vault) folders: memory only --------------------------------------------------------
@@ -287,6 +355,89 @@ static void privateTests() {
         p.setOrder("/vault/secret", 1, false);
         check(!p.dirty(), "private: a private change does not dirty the file");
         check(p.saveNow() && !fs::exists(onlyPrivate), "private: a file with only private choices is never written");
+    }
+}
+
+// ---- a failed save waits for the next change, not a retry every 400 ms ---------------------------
+static void retryTests() {
+    // A path that can never be written: its parent is a plain file (true even for root).
+    const std::string blocker = g_dir + "/store/blocker";
+    writeFile(blocker, "not a directory");
+    const std::string path = blocker + "/prefs.tsv";
+
+    capBegin();
+    {
+        FolderPrefs p(path);
+        p.load();
+        p.setOrder("/fa", 1, false);  // one change: one write attempt, it fails
+        std::this_thread::sleep_for(std::chrono::milliseconds(2500));
+        p.setOrder("/fb", 1, false);  // a new change: exactly one more attempt
+        std::this_thread::sleep_for(std::chrono::milliseconds(2500));
+    }  // the way out retries once (saveNow in the destructor)
+    const std::string log = capEnd();
+    const int warnings = countOccurrences(log, "Could not save the folder choices");
+    check(warnings >= 2 && warnings <= 5,
+          "save: a failed write is not retried every 400 ms (" + std::to_string(warnings) +
+              " warnings in 5 s: one per change, plus the way out)");
+}
+
+// ---- a share that becomes a vault share: its folders' entries leave the plain file ---------------
+static void vaultShareTests() {
+    const std::string path = g_dir + "/store/vaultshare.tsv";
+    const std::string pubX = "smb://nas/public/x", othY = "smb://nas/other/y";
+    const std::string sftp22 = "sftp://nas:22/deep/z", sftp23 = "sftp://nas:23/other/w";
+    {
+        FolderPrefs p(path);
+        p.load();
+        p.setOrder(pubX, 1, false);
+        p.setOrder(othY, 2, true);
+        p.setOrder(sftp22, 1, false);
+        p.setOrder(sftp23, 1, false);
+        p.setOrder("/local/keep", 1, false);
+        check(p.saveNow(), "vault share: the file is written");
+        check(readFile(path).compare(0, 22, "pixelvr-folder-prefs\t2") == 0,
+              "vault share: the file carries the scope hashes (format 2)");
+    }
+    {
+        // A fresh store (the entries come from the file), then the whole server becomes a vault share.
+        FolderPrefs p(path);
+        p.load();
+        p.forgetVaultShare("smb", "nas", "", 0);
+        check(p.size() == 3 && prefIs(p.prefFor(pubX), 0, false, -1) && prefIs(p.prefFor(othY), 0, false, -1) &&
+                  prefIs(p.prefFor(sftp22), 1, false, -1) && prefIs(p.prefFor(sftp23), 1, false, -1) &&
+                  prefIs(p.prefFor("/local/keep"), 1, false, -1),
+              "vault share: a whole-server SMB vault share takes its folders' entries out (SFTP and local stay)");
+        check(p.saveNow(), "vault share: the file is written without them");
+    }
+    {
+        FolderPrefs p(path);
+        p.load();
+        check(p.size() == 3 && prefIs(p.prefFor(pubX), 0, false, -1) && prefIs(p.prefFor("/local/keep"), 1, false, -1) &&
+                  readFile(path).find(FolderPrefs::keyFor(pubX)) == std::string::npos &&
+                  readFile(path).find(FolderPrefs::keyFor(othY)) == std::string::npos,
+              "vault share: after a restart no hash of a vault share's folder is left in the file");
+    }
+    {
+        // One share of the server only (the host and share name are not case sensitive).
+        FolderPrefs p(path);
+        p.load();
+        p.setOrder(pubX, 1, false);
+        p.setOrder(othY, 1, false);
+        p.forgetVaultShare("smb", "NAS", "Public", 0);
+        check(p.size() == 4 && prefIs(p.prefFor(pubX), 0, false, -1) && prefIs(p.prefFor(othY), 1, false, -1),
+              "vault share: one share takes only its own folders' entries");
+        check(p.saveNow(), "vault share: the file is written again");
+    }
+    {
+        // SFTP / WebDAV are scoped by server and port.
+        FolderPrefs p(path);
+        p.load();
+        p.setOrder(sftp22, 1, false);
+        p.setOrder(sftp23, 1, false);
+        p.forgetVaultShare("sftp", "nas", "", 22);
+        check(prefIs(p.prefFor(sftp22), 0, false, -1) && prefIs(p.prefFor(sftp23), 1, false, -1),
+              "vault share: an SFTP vault share takes its server and port, not the server's other ports");
+        check(p.saveNow(), "vault share: the file is written once more");
     }
 }
 
@@ -335,14 +486,26 @@ static void browserTests() {
     check(b.viewMode() == 0 && prefIs(prefs.prefFor(A), 1, false, -1),
           "browser: the view back at the global one drops the own view (the order stays)");
 
-    // A special page keeps what it does today: no stored choice, the defaults.
+    // A special page keeps what it does today: a pick there is remembered (for the page, not for
+    // every folder), as it was when one global setting held the order and view.
     check(openBookmarks(b) && b.sortMode() == 0 && b.viewMode() == 0,
           "browser: the Bookmarks page starts at the defaults, not at A's order");
-    b.setSortMode(2, true);  // picked on the special page
-    check(b.sortMode() == 2 && b.sortReversed(), "browser: a pick on a special page applies for the visit");
-    check(openFolder(b, A) && b.sortMode() == 1 && !b.sortReversed(),
-          "browser: ... and is not stored (A keeps its own order)");
-    check(openBookmarks(b) && b.sortMode() == 0, "browser: the special page is back at the default on the next visit");
+    b.setSortMode(2, true);  // picked on the Bookmarks page
+    b.setViewMode(2);
+    check(b.sortMode() == 2 && b.sortReversed() && b.viewMode() == 2,
+          "browser: a pick on a special page applies at once");
+    check(prefIs(prefs.prefFor("bookmarks://"), 2, true, 2),
+          "browser: ... and is remembered for that page");
+    check(openFolder(b, A) && b.sortMode() == 1 && !b.sortReversed() && b.viewMode() == 0,
+          "browser: ... and does not touch a folder's own order and view");
+    check(openBookmarks(b) && b.sortMode() == 2 && b.sortReversed() && b.viewMode() == 2,
+          "browser: coming back to the page, its own pick is back");
+    b.setSortMode(0, false);  // back at the defaults on the page
+    b.setViewMode(0);
+    check(openFolder(b, A) && b.sortMode() == 1, "browser: A still has its own order");
+    check(openBookmarks(b) && b.sortMode() == 0 && b.viewMode() == 0 && prefs.size() == 1 &&
+              prefIs(prefs.prefFor("bookmarks://"), 0, false, -1),
+          "browser: back at the defaults the page's entry is forgotten (only A's is left)");
 
     // Back to Name A-Z with the normal view in A forgets its entry.
     check(openFolder(b, A), "browser: A opens");
@@ -490,6 +653,15 @@ static int writeMode() {
     b.setViewMode(2);         // List in A
     FolderPrefs::instance().saveNow();
     check(prefIs(FolderPrefs::instance().prefFor(A), 1, false, 2), "write: A's order and view are set");
+    if (!openBookmarks(b)) {
+        std::printf("FAIL  write: the Bookmarks page does not open\n");
+        return 1;
+    }
+    b.setSortMode(2, true);  // Largest, reversed, on the Bookmarks page
+    b.setViewMode(1);        // Grid on the Bookmarks page
+    FolderPrefs::instance().saveNow();
+    check(prefIs(FolderPrefs::instance().prefFor("bookmarks://"), 2, true, 1),
+          "write: the Bookmarks page's own pick is stored");
     std::printf("\n%d checks, %d failed, %d skipped\n", checks, failures, skips);
     return failures == 0 ? 0 : 1;
 }
@@ -505,6 +677,8 @@ static int readMode() {
     checkEq(rowLabels(b), "a.jpg c.jpg b.jpg ", "read: A's listing is in A's remembered order");
     check(openFolder(b, B) && b.sortMode() == 0 && b.viewMode() == 0,
           "read: a folder never touched still starts at Name A-Z with the global view");
+    check(openBookmarks(b) && b.sortMode() == 2 && b.sortReversed() && b.viewMode() == 1,
+          "read: a fresh process finds the Bookmarks page's own order and view again");
     std::printf("\n%d checks, %d failed, %d skipped\n", checks, failures, skips);
     return failures == 0 ? 0 : 1;
 }
@@ -528,6 +702,8 @@ int main(int argc, char** argv) {
     keyTests();
     storeTests();
     privateTests();
+    retryTests();
+    vaultShareTests();
     browserTests();
     folderListTests();
     playFolderTests();
