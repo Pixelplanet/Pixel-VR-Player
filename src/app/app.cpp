@@ -7020,8 +7020,10 @@ void App::scrubShareTraces(const SmbShare& s) {
     if (s.protocol == "smb" && !s.share.empty()) uri += "/" + s.share;
     if (!SmbCredentialsManager::isVaultShareUri(uri)) return;  // a normal share: nothing to hide
     // Remembered before it became a vault share: resume points and letterbox results (on disk),
-    // bookmarks (kept now, but in memory only), the SFTP host key in known_hosts.
+    // bookmarks (kept now, but in memory only), the SFTP host key in known_hosts, the order and
+    // view its folders had (folder_prefs.tsv, written while it was a normal share).
     auto priv = [](const std::string& p) { return isRemotePath(p) && SmbCredentialsManager::isVaultShareUri(p); };
+    FolderPrefs::instance().forgetVaultShare(s.protocol, s.host, s.share, s.port);
     playbackMemory_.forgetIf(priv);
     orientation_.forgetIf(priv);
     playbackMemory_.save();

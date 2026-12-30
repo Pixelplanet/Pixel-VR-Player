@@ -21,7 +21,8 @@ namespace pixelvr {
 // written: those choices live in memory only and go when the vault locks (forgetPrivate()).
 //
 // Thread-safe. A change marks the file dirty and a worker writes it off the frame loop; saveNow()
-// writes at once (tests, and the last write on the way out).
+// writes at once (tests, and the last write on the way out). After a failed write the worker waits
+// for the next change instead of retrying on a timer (saveNow() still retries).
 class FolderPrefs {
 public:
     // A folder's own choice. view -1: none picked there, the global view setting applies.
@@ -48,7 +49,8 @@ public:
     void load();
 
     // The folder's own choice, or the default (Name A-Z, no own view) when it has none.
-    // Notes the use, so the least recently used entries go first at the 1000-folder limit.
+    // Notes the use, so the least recently used entries go first at the 1000-folder limit; the use
+    // order is written too (the file is newest first), so it survives a restart.
     Pref prefFor(const std::string& folder);
 
     // The order the user picked in `folder` (its view choice stays as it was).
@@ -59,6 +61,15 @@ public:
 
     // The vault locked: every memory-only choice (private folders) goes.
     void forgetPrivate();
+
+    // A share became a vault share (App::scrubShareTraces): the entries of its folders, stored
+    // while it was a normal share, leave the plain file, which is then written without them.
+    // Matched by the scope hash every entry carries, the same way SmbCredentialsManager matches
+    // addresses (isVaultShareUri): a whole-server SMB share takes every share of that server, one
+    // SMB share takes that share, an SFTP / WebDAV share takes its server and port. Entries without
+    // a scope hash (local folders, special pages, files written before scope hashes existed) are
+    // never matched.
+    void forgetVaultShare(const std::string& protocol, const std::string& host, const std::string& share, int port);
 
     // Writes the file now (temporary file + rename, readable for the user only). False on failure.
     bool saveNow();
@@ -78,12 +89,15 @@ private:
         Pref pref;
         uint64_t seq = 0;  // the use order (1 = oldest): exact within a session, and the file is
                            // written newest first, so it survives a restart
+        uint64_t serverHash = 0;  // hash of the server scope key ("" -> 0: local, special page, old file)
+        uint64_t scopeHash = 0;    // hash of the share scope key (SMB: with the share; else the server's)
     };
     // The *_Locked methods want mutex_ held.
     void loadLocked();
     void ensureLoadedLocked();
     std::string serializeLocked();
     void pruneLocked();
+    void markChangedLocked();  // dirty_ + changed_ + wake the worker
     void scheduleSaveLocked();
     void workerMain();
     static bool writeFileContent(const std::string& path, const std::string& content);
@@ -94,7 +108,10 @@ private:
     std::unordered_map<std::string, Entry> entries_;         // keyed by keyFor(folder)
     std::unordered_map<std::string, Entry> privateEntries_;  // private folders: memory only
     bool loaded_ = false;
-    bool dirty_ = false;
+    bool dirty_ = false;    // there are unsaved changes
+    bool changed_ = false;  // a change since the worker last looked: what wakes it (not dirty_:
+                            // after a failed write it must wait for the next change)
+    std::string newestKey_;  // the entry with the highest seq in entries_ ("" after a load of none)
     uint64_t nextSeq_ = 1;
     // The save worker (started by load() at start-up, else on the first change): writes the dirty
     // file off the frame loop, a moment after the last change so a row of clicks becomes one write.
