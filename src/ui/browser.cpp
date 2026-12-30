@@ -459,14 +459,12 @@ void resort_entries(std::vector<Browser::Entry>& entries, int mode, bool rev) {
 } // namespace
 
 // A location with its own remembered order and view: a real folder (local, SD card / USB, a share
-// folder over SMB / SFTP / WebDAV). The special pages keep what they do today: no choice is stored
-// for them, they start at Name A-Z with the global view, and a change there lasts for the visit.
+// folder over SMB / SFTP / WebDAV) and the special pages with a fixed address (Bookmarks,
+// Playlists, the network list). Those pages keep what they do today: a pick there is remembered
+// and survives leaving the page and a restart (for the page, not for every folder). Only the
+// vault's missing page has none: nothing about the vault may land in a plain file.
 static bool prefsApplyTo(const std::string& loc) {
-    if (loc.empty() || loc == "bookmarks://" || loc == "playlists://" || loc == "smb://" ||
-        loc == Browser::kVaultMissing) {
-        return false;
-    }
-    return true;
+    return !loc.empty() && loc != Browser::kVaultMissing;
 }
 
 Browser::Browser() {
