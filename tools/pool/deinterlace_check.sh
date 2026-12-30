@@ -52,7 +52,9 @@ BFF480="$SRC480,tinterlace=interleave_bottom,format=yuv420p"
 
 gen() {  # name, then the ffmpeg arguments
     local name=$1; shift
-    if ffmpeg -loglevel error -y "$@" "$W/$name" 2>"$W/$name.err"; then
+    # -threads 2: this job costs one core in the pool runner (tools/pool/test.sh), so the encoders must
+    # not take all of them from the programs that run next to it.
+    if ffmpeg -loglevel error -y "$@" -threads 2 "$W/$name" 2>"$W/$name.err"; then
         echo "made  $name"
     else
         echo "FAIL  $name"; sed 's/^/        /' "$W/$name.err"; exit 2
