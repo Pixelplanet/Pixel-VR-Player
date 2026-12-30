@@ -1616,6 +1616,184 @@ void folderFileTests(const Target& t) {
         fs::remove_all(manySrc, ec);
         fs::remove_all(manyOut, ec);
     }
+
+    // 7. A .part an earlier run left (a power-off, a crash, a pulled card, another server's folder
+    //    of the same name) is not resumed: it may hold another file's bytes. The file is fetched
+    //    from the beginning.
+    {
+        makeTree();
+        fs::create_directories(dst, ec);
+        {
+            std::ofstream f(dst / "a.bin.part", std::ios::binary);
+            const std::vector<char> junk(1u << 20, '\x7E');  // (not a.bin's own beginning)
+            f.write(junk.data(), static_cast<std::streamsize>(junk.size()));
+        }
+        Browser b;
+        b.setDownloadDir(out.string());
+        b.startDownload(uri, "nt-files", true);
+        const bool ended = waitRunEnd(b, 240);
+        const Browser::DownloadJob* jf = jobOf(b, uri);
+        check(ended && jf != nullptr && jf->state == 1 && sameFile(dst / "a.bin", src / "a.bin") &&
+                  filesUnder(dst, true).empty(),
+              tag + "a .part an earlier run left is not resumed: the file is fetched whole",
+              ended ? "" : "timeout");
+    }
+
+    // 8. A file paused on its row and resumed (waiting again, its .part still on disk) loses that
+    //    part when the file is stopped on its row, and when the folder is stopped. (The whole
+    //    folder stays paused while the file waits, so the thread cannot pick it up again: the
+    //    row's state at the stop is exactly "waiting".)
+    for (int how = 0; how < 2; ++how) {  // 0: stop the file on its row, 1: stop the folder (Keep)
+        makeTree();
+        Browser b;
+        b.setDownloadDir(out.string());
+        b.startDownload(uri, "nt-files", true);
+        const std::string flying = commandInFlight(b, false, Browser::kFilePaused);
+        const int xi = fileIdx(curJob(b), flying);
+        std::string why;
+        bool ok = !flying.empty() && xi >= 0;
+        if (!ok) why = "no file caught in flight";
+        long long partSize = 0;
+        if (ok) {
+            std::error_code pe;
+            const auto sz = fs::file_size(dst / (flying + ".part"), pe);
+            if (!pe) partSize = static_cast<long long>(sz);
+            ok = partSize > 0;
+            if (!ok) why = "no part on disk";
+        }
+        int stateBeforeStop = -1;
+        if (ok) {
+            b.togglePause();   // (the whole folder paused: no waiting file is picked up)
+            b.resumeFile(xi);  // (waiting again: its part is still on disk)
+            ok = pumpUntil(b, [&] {
+                const Browser::DownloadJob* j = curJob(b);
+                const int i = fileIdx(j, flying);
+                return i >= 0 && j->files[static_cast<size_t>(i)].state == Browser::kFileWaiting;
+            }, 5);
+            if (!ok) why = "the row never showed waiting";
+            const Browser::DownloadJob* j = curJob(b);
+            const int i = fileIdx(j, flying);
+            stateBeforeStop = i >= 0 ? j->files[static_cast<size_t>(i)].state : -1;
+        }
+        std::error_code pe;
+        const bool partThere = ok && fs::exists(dst / (flying + ".part"), pe);
+        if (how == 0) {
+            b.stopFile(xi);  // (waiting: the row changes here, in the caller's own thread)
+            // (The list's copy of the rows is republished by poll(): wait for it to show the stop.)
+            ok = ok && pumpUntil(b, [&] {
+                const Browser::DownloadJob* j = curJob(b);
+                const int i = fileIdx(j, flying);
+                return i >= 0 && j->files[static_cast<size_t>(i)].state == Browser::kFileStopped;
+            }, 5);
+            if (!ok && why.empty()) why = "row " + std::to_string(stateBeforeStop) + " did not show stopped after stopFile";
+        } else {
+            b.stopDownload(1);  // (Keep Files)
+            const Browser::DownloadJob* jf = jobOf(b, uri);
+            ok = ok && waitRunEnd(b, 60) && jf != nullptr && jf->state == 3;
+            if (!ok && why.empty()) why = "the run did not end stopped";
+        }
+        const bool partGone = !fs::exists(dst / (flying + ".part"), pe);
+        const bool noParts = how == 0 || filesUnder(dst, true).empty();
+        check(ok && partThere && partGone && noParts,
+              tag + (how == 0 ? "a resumed file stopped on its row loses the part it left"
+                              : "a resumed file's part goes when the folder is stopped"),
+              why.empty() ? (partThere ? (partGone ? "" : "the part is still on disk") : "no part on disk") : why);
+    }
+
+    // 9. Empty folders on the server are downloaded too, and a Delete removes every folder the run
+    //    made, at any depth (not just the deepest one of a create_directories).
+    {
+        // A tree with an empty folder, a nested empty one, and a file three levels down.
+        fs::remove_all(src, ec);
+        fs::remove_all(out, ec);
+        fs::create_directories(src / "empty", ec);
+        fs::create_directories(src / "one/two/empty2", ec);
+        fs::create_directories(src / "one/two/three", ec);
+        { std::ofstream f(src / "one/two/three/deep.bin", std::ios::binary); f << "deep\n"; }
+        { std::ofstream f(src / "top.bin", std::ios::binary); f << "top\n"; }
+        Browser b;
+        b.setDownloadDir(out.string());
+        b.startDownload(uri, "nt-files", true);
+        const bool ended = waitRunEnd(b, 120);
+        const Browser::DownloadJob* jf = jobOf(b, uri);
+        const bool dirsThere = fs::is_directory(dst / "empty", ec) && fs::is_directory(dst / "one/two/empty2", ec) &&
+                               fs::is_directory(dst / "one/two/three", ec);
+        check(ended && jf != nullptr && jf->state == 1 && dirsThere && sameFile(dst / "top.bin", src / "top.bin") &&
+                  sameFile(dst / "one/two/three/deep.bin", src / "one/two/three/deep.bin"),
+              tag + "empty folders on the server are downloaded too", ended ? "" : "timeout");
+    }
+    {
+        // The same idea with big files, stopped with Delete while a file is in flight: every folder
+        // the run made goes, at any depth, and nothing of the run is left.
+        fs::remove_all(src, ec);
+        fs::remove_all(out, ec);
+        fs::create_directories(src / "one/two/three", ec);
+        {
+            const std::vector<char> block(1u << 20, '\x33');
+            for (const char* rel : {"one/two/three/deep.bin", "top.bin"}) {
+                std::ofstream f(src / rel, std::ios::binary);
+                for (size_t k = 0; k < kBig / block.size(); ++k) f.write(block.data(), static_cast<std::streamsize>(block.size()));
+            }
+        }
+        Browser b;
+        b.setDownloadDir(out.string());
+        b.startDownload(uri, "nt-files", true);
+        const bool flying = pumpUntil(b, [&] {
+            const Browser::DownloadJob* j = curJob(b);
+            if (j == nullptr) return false;
+            for (const Browser::DownloadFile& f : j->files) {
+                if (f.state != Browser::kFileActive) continue;
+                std::error_code pe;
+                const auto sz = fs::file_size(dst / (f.rel + ".part"), pe);
+                if (!pe && static_cast<long long>(sz) >= kCatch) return true;
+            }
+            return false;
+        }, 60);
+        b.stopDownload(2);  // (Delete Files)
+        const bool ended = waitRunEnd(b, 60);
+        int left = 0;
+        std::error_code le;
+        for (fs::recursive_directory_iterator it(out, le), end; !le && it != end; it.increment(le)) ++left;
+        check(flying && ended && left == 0 && !fs::exists(dst, ec),
+              tag + "Stop, Delete Files: every folder the run made goes, at any depth",
+              std::to_string(left) + " entries left under the download folder");
+    }
+
+    // 10. (SFTP: the copy runs in the player's own process.) With the whole folder paused, Stop on
+    //     the running file still lands. (Over SMB the child is signalled, so it works there anyway.)
+    if (t.proto == "sftp") {
+        makeTree();
+        Browser b;
+        b.setDownloadDir(out.string());
+        b.startDownload(uri, "nt-files", true);
+        bool landed = false, partGone = false;
+        for (int attempt = 0; attempt < 6 && !landed; ++attempt) {
+            const std::string flying = catchInFlight(b, 30);
+            if (flying.empty()) break;
+            const int xi = fileIdx(curJob(b), flying);
+            if (xi < 0) continue;
+            b.togglePause();  // (the whole folder paused: the copy waits)
+            nap(300);         // (let the copy settle into its wait)
+            b.stopFile(xi);   // (the running file: a command, not a state change)
+            const bool stopped = pumpUntil(b, [&] {
+                const Browser::DownloadJob* j = curJob(b);
+                const int i = fileIdx(j, flying);
+                if (i < 0) return false;
+                const int st = j->files[static_cast<size_t>(i)].state;
+                return st == Browser::kFileStopped || st == Browser::kFileDone;  // (Done: the stop lost the race)
+            }, 10);
+            const Browser::DownloadJob* j = curJob(b);
+            const int i = fileIdx(j, flying);
+            if (stopped && i >= 0 && j->files[static_cast<size_t>(i)].state == Browser::kFileStopped) {
+                std::error_code pe;
+                landed = true;
+                partGone = !fs::exists(dst / (flying + ".part"), pe);
+            }
+            b.togglePause();  // (unpause again: the next attempt, or a clean shutdown)
+        }
+        check(landed && partGone, tag + "with the whole folder paused, Stop on the running file still lands",
+              landed ? "" : "no stop landed");
+    }
     fs::remove_all(out, ec);
     fs::remove_all(src, ec);
 }
@@ -4365,6 +4543,14 @@ void vaultDownloadTests(const Target& t) {
               tag + (mode == 1 ? "Stop, Keep Files: the finished files are encrypted into the vault, no plain copy left"
                                : "Stop, Delete Files: nothing of the run is left, no plain copy anywhere"),
               std::to_string(plainFilesUnder(incoming)) + " plain files left in the vault's download folder");
+        // A vault download that ended is not retried: its finished files were encrypted into the
+        // vault (Keep) or removed (Delete), so a retry cannot tell what is missing and would fetch
+        // everything again, into the vault a second time.
+        int ji = -1;
+        for (int i = 0; i < static_cast<int>(b.downloadJobs().size()); ++i) {
+            if (b.downloadJobs()[static_cast<size_t>(i)].uri == uri) ji = i;
+        }
+        check(ji >= 0 && !b.retryJob(ji), tag + "a vault download that ended is not retried");
         // Locked: no row, no word, no file of the download is left.
         vm.lock();
         b.forgetPrivate();

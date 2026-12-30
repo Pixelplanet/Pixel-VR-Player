@@ -309,6 +309,9 @@ public:
         long long bytes = 0;   // live bytes while it transfers (its row's percentage; poll() fills it)
         int state = 0;         // a kFile... value below
         bool existed = false;  // a whole file was there before this run: it did not write it
+        // This run wrote its .part: a resume may continue it (a part left by an earlier run may hold
+        // another file's bytes), and a stop removes it whatever the row's state says now.
+        bool wrotePart = false;
     };
     enum : int {
         kFileWaiting = 0,   // not started (passed over while paused or stopped)
@@ -346,6 +349,13 @@ public:
         // before) and the folders it created (empty ones go too). Filled when the run ends.
         std::vector<std::string> written;
         std::vector<std::string> madeDirs;
+        // Its own number, given once when the job is added (two rows can share the uri: the Options
+        // menu and the open arrow go by this, never by the uri alone).
+        uint64_t id = 0;
+        // The serial of its last failure (Browser::failureSerial()): 0 while it never failed. The app
+        // compares it with the serial a pending close was asked at, so an old failed row does not
+        // stop the close forever.
+        uint64_t failSerial = 0;
     };
     struct DownloadQueueItem {
         std::string uri;
@@ -355,6 +365,9 @@ public:
         bool intoVault = false;
     };
     const std::vector<DownloadJob>& downloadJobs() const { return dlJobs_; }
+    // Every failure gets the next serial (a job's failSerial): the app tells a failure that happened
+    // after a pending close was asked from an older one.
+    uint64_t failureSerial() const { return dlFailSerial_; }
     // A failed or stopped job again, to the same place. False (reason in status) if that is not possible.
     bool retryJob(int index);
     // `path` is (inside) a running or queued download's target: not to be moved or deleted now.
@@ -362,6 +375,9 @@ public:
     bool hasDownloads() const { return !dlJobs_.empty(); }
     bool hasQueuedDownloads() const { return !dlQueue_.empty(); }
     void cancelQueued(const std::string& uri);
+    // Every queued download out (they never started: nothing of theirs is on disk). The running one
+    // is not touched. "Close Now" drops the queue so the close does not wait for it.
+    void dropQueuedDownloads();
     bool downloadPaused() const { return dlPaused_.load(); }
     void togglePause();   // SIGSTOP/SIGCONT the curl child
     // Stops the running download. `mode`: 0 = as before (a new folder goes whole), 1 = the finished
@@ -515,6 +531,14 @@ private:
     std::string downloadDir_;  // "" => default ~/Downloads
     std::vector<DownloadJob> dlJobs_;
     std::deque<DownloadQueueItem> dlQueue_;
+    uint64_t dlJobSerial_ = 0;    // the next job's id (never reused, so a row is never another one)
+    uint64_t dlFailSerial_ = 0;   // the next failure's serial (failJob)
+    // A job enters the failed state here (every site): state, reason, and the next failure serial.
+    void failJob(DownloadJob& j, const std::string& error) {
+        j.state = 2;
+        j.error = error;
+        j.failSerial = ++dlFailSerial_;
+    }
     int dlActiveJob_ = -1;             // index of the job in flight, or -1
     std::atomic<bool> dlPaused_{false};
     std::atomic<bool> dlAbort_{false};
