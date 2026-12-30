@@ -351,14 +351,14 @@ private:
     std::string dlFocusRel_;      // ... and which file (empty: the job's own row)
     int dlFocusPos_ = 0;          // its place in the shown list (kept when the row goes)
     int dlHoverSeen_ = -1;
-    std::set<std::string> dlExpanded_;  // the open folder jobs (by uri; pruned to the live jobs)
+    std::set<uint64_t> dlExpanded_;  // the open folder jobs (by job id; pruned to the live jobs)
     std::vector<dlmodel::Row> dlRows_;  // the rows passed to the renderer, in the same order
     std::vector<std::string> dlFooterBtns_;  // the footer buttons as built (a click reads them by label)
-    std::string dlMenuUri_;       // the job the Options menu was opened for
+    uint64_t dlMenuJobId_ = 0;       // the job the Options menu was opened for (0: none)
     std::string dlMenuRel_;       // ... and the file (empty: the job's own row)
     void updateDownloadsNav(XrInputState& in, std::chrono::steady_clock::time_point now, int sbHover);
     void downloadPrimaryAction(int row, XrInputState& in);  // Play / Pause / Retry / a file's pause
-    void toggleDownloadExpanded(const std::string& uri);   // a folder row's arrow / Right / Left
+    void toggleDownloadExpanded(uint64_t jobId);          // a folder row's arrow / Right / Left
     void setDlFocusRow(int row);  // the focused row, with its identity (job uri, file rel)
     bool downloadsNavHorizontal(int dx);  // Right opens a folder's files, Left closes them; true = used
     void openFinishedDownload(int job, XrInputState& in);
@@ -376,7 +376,12 @@ private:
     // The rail's power button: asks before closing; while downloads run it offers to close once
     // they are finished (closeWhenDone_, the hub's note, cancelled from the note or the button).
     void askClosePlayer();
+    void requestCloseNow();  // Close Now: finished files stay (a vault download's are stored first)
     bool closeWhenDone_ = false;  // close the player when the downloads are finished
+    // Close Now while a vault download's finished files are still being encrypted into the vault:
+    // the close waits for that (closeWhenDone_ then, with this note), so they are not lost.
+    bool closeWhenStored_ = false;
+    uint64_t closeFailMark_ = 0;  // the failure serial the pending close was asked at (only newer failures stop it)
     bool mediaPlayingNow() const;  // a video on a screen or music: the close asks once more first
     void performVaultLock();
     // Closes the current clip and returns the renderer to flat/mono so the hub

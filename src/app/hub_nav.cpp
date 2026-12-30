@@ -406,11 +406,11 @@ bool App::hubNavBack(XrInputState& in) {
 // ---------------------------------------------------------------------------
 // Downloads
 
-void App::toggleDownloadExpanded(const std::string& uri) {
-    if (uri.empty()) return;
-    const auto it = dlExpanded_.find(uri);
+void App::toggleDownloadExpanded(uint64_t jobId) {
+    if (jobId == 0) return;
+    const auto it = dlExpanded_.find(jobId);
     if (it != dlExpanded_.end()) dlExpanded_.erase(it);
-    else dlExpanded_.insert(uri);
+    else dlExpanded_.insert(jobId);
     xr_.triggerHaptic(navHand(), 0.020f, 0.0f, 0.4f);
 }
 
@@ -441,10 +441,10 @@ bool App::downloadsNavHorizontal(int dx) {
     if (r.job < 0 || r.job >= static_cast<int>(jobs.size())) return false;
     const auto& j = jobs[static_cast<std::size_t>(r.job)];
     const bool expandable = j.isDir && !j.listFailed && (!j.files.empty() || j.listing);
-    const bool open = dlExpanded_.find(j.uri) != dlExpanded_.end();
+    const bool open = dlExpanded_.find(j.id) != dlExpanded_.end();
     if (dx > 0) {
         if (r.file < 0 && expandable && !open) {
-            toggleDownloadExpanded(j.uri);
+            toggleDownloadExpanded(j.id);
             return true;
         }
         if (r.file < 0 && expandable && open) {
@@ -462,7 +462,7 @@ bool App::downloadsNavHorizontal(int dx) {
     }
     if (r.file >= 0) {
         // On a file row: close the folder and go back to its own row.
-        dlExpanded_.erase(j.uri);
+        dlExpanded_.erase(j.id);
         for (int k = dlFocus_ - 1; k >= 0; --k) {
             const dlmodel::Row n = dlRows_[static_cast<std::size_t>(k)];
             if (n.job == r.job && n.file < 0) {
@@ -474,7 +474,7 @@ bool App::downloadsNavHorizontal(int dx) {
         return true;
     }
     if (expandable && open) {
-        toggleDownloadExpanded(j.uri);
+        toggleDownloadExpanded(j.id);
         return true;
     }
     return false;  // nothing to close: Left leaves the list, as before
@@ -662,13 +662,13 @@ void App::openDownloadMenu() {
     actionMenu_.optionKinds.clear();
     actionMenu_.editingRow = -1;
     actionMenu_.selectedOption = 0;
-    dlMenuUri_.clear();
+    dlMenuJobId_ = 0;
     dlMenuRel_.clear();
     if (haveRow) {
         const dlmodel::Row r = dlRows_[static_cast<std::size_t>(dlFocus_)];
         if (r.job >= 0 && r.job < static_cast<int>(jobs.size())) {
             const auto& j = jobs[static_cast<std::size_t>(r.job)];
-            dlMenuUri_ = j.uri;
+            dlMenuJobId_ = j.id;
             if (r.file >= 0 && r.file < static_cast<int>(j.files.size())) {
                 // A file's own menu: pause / resume / stop it (no question: nothing whole is lost).
                 const auto& f = j.files[static_cast<std::size_t>(r.file)];
@@ -689,8 +689,10 @@ void App::openDownloadMenu() {
                 actionMenu_.subtitle = j.name;
                 if (j.state == 1) {
                     actionMenu_.options.push_back(j.isDir ? "Open Folder" : "Play");
-                    if (j.isDir && j.filesStopped > 0) {
+                    if (j.isDir && j.filesStopped > 0 && !j.intoVault) {
                         // A folder that finished with files passed over: fetch just what is missing.
+                        // (Not a vault job: its finished files are in the vault already, and a retry
+                        // cannot tell what is missing — it would fetch everything again.)
                         actionMenu_.options.push_back("Fetch Missing Files");
                     }
                     actionMenu_.options.push_back("Remove from List");
@@ -698,7 +700,8 @@ void App::openDownloadMenu() {
                     actionMenu_.options.push_back(browser_.downloadPaused() ? "Resume" : "Pause");
                     actionMenu_.options.push_back("Stop Download");  // asks first: its part is deleted
                 } else if (j.state == 2 || j.state == 3) {
-                    actionMenu_.options.push_back("Retry");
+                    // (A stopped vault job: its finished files were stored or removed — no retry.)
+                    if (j.state == 2 || !j.intoVault) actionMenu_.options.push_back("Retry");
                     actionMenu_.options.push_back("Remove from List");
                 } else {
                     actionMenu_.options.push_back("Remove from Queue");
@@ -724,7 +727,7 @@ void App::chooseDownloadMenu(const std::string& opt, XrInputState& in) {
     const auto& jobs = browser_.downloadJobs();
     int job = -1;
     for (int k = 0; k < static_cast<int>(jobs.size()) && job < 0; ++k) {
-        if (jobs[static_cast<std::size_t>(k)].uri == dlMenuUri_) job = k;
+        if (jobs[static_cast<std::size_t>(k)].id == dlMenuJobId_) job = k;  // (two rows may share the uri)
     }
     if (job < 0) return;  // gone meanwhile
     const int state = jobs[static_cast<std::size_t>(job)].state;
@@ -779,6 +782,9 @@ void App::askStopDownload() {
     if (job < 0) return;  // nothing running any more
     const Browser::DownloadJob j = jobs[static_cast<std::size_t>(job)];  // (a copy: the list may change)
     const std::string uri = j.uri;
+    // The name as the row shows it: the question must fit at every text size (a long name would cut
+    // off the end of the text — the part that says what happens to the files).
+    const std::string nm = dlmodel::fitName(j.name);
     // A folder that already has finished files asks what happens to them (the half-loaded file
     // always goes). Delete removes only what this run wrote, never a file that was there before.
     int finishedWritten = 0;
@@ -790,13 +796,14 @@ void App::askStopDownload() {
     if (j.isDir && finishedWritten > 0) {
         // Into the vault: kept files are encrypted into it, never left as plain copies.
         const std::string what = j.intoVault ? " Kept files are stored in the vault." : "";
-        askChoice("Stop Download?", "Stop \"" + j.name + "\"? The half-loaded file always goes." + what,
+        askChoice("Stop Download?", "Stop \"" + nm + "\"? The half-loaded file always goes." + what,
                   {"Keep Files", "Delete Files", "Cancel"}, 2,
                   [this, uri](int pick) {
                       if (pick < 0 || pick == 2) return;  // Cancel: the download goes on
                       const int mode = pick == 0 ? 1 : 2;  // Keep Files / Delete Files
                       if (mode == 2) {
-                            // Never a file the user has open now (as Delete in the browser refuses).
+                            // Never a file the user has open now (as Delete in the browser refuses):
+                            // a video on a screen, or the song playing as background music.
                             for (const auto& jn : browser_.downloadJobs()) {
                                 if (jn.uri != uri) continue;
                                 for (int i = 0; i < VulkanRenderer::kMaxVideoSlots; ++i) {
@@ -806,6 +813,14 @@ void App::askStopDownload() {
                                         return;  // (the download goes on, as with Cancel)
                                     }
                                 }
+#ifdef PIXELVR_HAVE_MEDIA
+                                const ScreenState& bg = screens_[kBackgroundMusicSlot];
+                                if ((bg.open || bg.opening) && !bg.path.empty() &&
+                                    dlPathUnder(bg.path, jn.localPath)) {
+                                    showNotice("Stop the music first: it is playing", true);
+                                    return;
+                                }
+#endif
                                 break;
                             }
                       }
@@ -821,14 +836,25 @@ void App::askStopDownload() {
     // No finished file yet, or a single file: the plain question as before.
     const bool keeps = browser_.stopKeepsFinished(j.isDir);
     askConfirm("Stop Download?",
-               "Stop \"" + j.name + "\"? " + (keeps ? "Files that are already finished stay." : "What is already downloaded is deleted."),
+               "Stop \"" + nm + "\"? " + (keeps ? "Files that are already finished stay." : "What is already downloaded is deleted."),
                "Yes, Stop",
-               [this, uri] {
+               [this, uri, keeps] {
                    for (const auto& jn : browser_.downloadJobs()) {  // still the same transfer?
-                       if (jn.state == 0 && jn.uri == uri) {
-                           browser_.stopDownload(0);
-                           break;
+                       if (jn.state != 0 || jn.uri != uri) continue;
+                       // Files may have finished while the question was open — and the text said what
+                       // is downloaded is deleted. Ask what happens to them now, before stopping.
+                       int finishedNow = 0;
+                       if (jn.isDir) {
+                           for (const Browser::DownloadFile& f : jn.files) {
+                               if (f.state == Browser::kFileDone && !f.existed) ++finishedNow;
+                           }
                        }
+                       if (dlmodel::stopPlainStep(keeps, jn.isDir, finishedNow) == dlmodel::StopPlainStep::kAskAgain) {
+                           askStopDownload();  // (now it offers Keep Files / Delete Files)
+                           return;
+                       }
+                       browser_.stopDownload(0);
+                       return;
                    }
                });
 #endif
@@ -850,37 +876,64 @@ bool App::mediaPlayingNow() const {
 
 void App::askClosePlayer() {
 #ifdef PIXELVR_HAVE_FREETYPE
-    if (closeWhenDone_) {
+    const bool storing = VaultManager::instance().storingDownloads();
+    if (closeWhenDone_ || closeWhenStored_) {
         // A close is already pending: the button offers to close now or to cancel it.
-        askChoice("Close Player?", "The player closes when the downloads are finished.",
+        askChoice("Close Player?",
+                  closeWhenStored_ ? "The player closes when the files are stored."
+                                   : "The player closes when the downloads are finished.",
                   {"Close Now", "Cancel Close", "Cancel"}, 2,
                   [this](int pick) {
                       if (pick == 0) {
-                          closeWhenDone_ = false;
-                          requestExit();
+                          requestCloseNow();
                       } else if (pick == 1) {
                           closeWhenDone_ = false;
+                          closeWhenStored_ = false;
                       }
                   });
         return;
     }
-    const bool busy = browser_.downloadActive() || browser_.hasQueuedDownloads();
-    if (!busy) {
+    const bool running = browser_.downloadActive() || browser_.hasQueuedDownloads();
+    if (!running && !storing) {
         askConfirm("Close Player?", "Close the player now?", "Close Player", [this] { requestExit(); });
         return;
     }
-    askChoice("Close Player?", "Downloads are still running. Finished files stay.",
+    askChoice("Close Player?",
+              running ? "Downloads are still running. Finished files stay."
+                      : "The finished files are being stored.",
               {"Close Now", "Finish Downloads, Then Close", "Cancel"}, 2,
               [this](int pick) {
                   if (pick == 0) {
-                      requestExit();  // (the way out keeps the finished files, as always)
+                      requestCloseNow();
                   } else if (pick == 1) {
                       closeWhenDone_ = true;
+                      closeWhenStored_ = false;
+                      closeFailMark_ = browser_.failureSerial();  // (only a NEW failure stops the close)
                       browser_.resumePausedFiles();  // "Finish" resumes paused transfers
                       if (browser_.downloadPaused()) browser_.togglePause();
                   }
               });
 #endif
+}
+
+// Close now. Finished files stay — but a vault download's finished files are plain copies in its
+// download folder until the vault has encrypted them, and closing now would stop that pass and lose
+// them (they go with the folder at the next unlock). So a running vault download is stopped as Keep
+// Files first, and the close waits until the storing is done (closeWhenStored_, the hub's note).
+void App::requestCloseNow() {
+    closeWhenDone_ = false;
+    closeWhenStored_ = false;
+    const bool vaultDl = browser_.downloadingIntoVault();
+    if (vaultDl) {
+        if (browser_.downloadActive()) browser_.stopDownload(1);  // Keep Files: stored, not lost
+        browser_.dropQueuedDownloads();  // (queued ones never started: nothing of theirs is on disk)
+    }
+    if (vaultDl || VaultManager::instance().storingDownloads()) {
+        closeWhenStored_ = true;
+        closeFailMark_ = browser_.failureSerial();
+        return;  // (the frame loop closes once the storing is done)
+    }
+    requestExit();
 }
 
 }  // namespace pixelvr

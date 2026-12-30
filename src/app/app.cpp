@@ -12424,16 +12424,30 @@ int App::run() {
             updatePlugins();
             // "Finish Downloads, Then Close": once the transfers are done the player closes by
             // itself. A failed one keeps it open and says so; something playing asks once more.
-            if (closeWhenDone_ && !browser_.downloadActive() && !browser_.hasQueuedDownloads()) {
-                closeWhenDone_ = false;
-                bool failed = false;
-                for (const auto& j : browser_.downloadJobs()) failed = failed || j.state == 2;
-                if (failed) {
+            // A vault download's finished files are encrypted in the background: the close waits for
+            // that (stopping it would lose them), and for a job whose thread ended between two polls
+            // (its result is not in the list yet).
+            {
+                bool jobOpen = false, failedNew = false;
+                for (const auto& j : browser_.downloadJobs()) {
+                    jobOpen = jobOpen || j.state == 0 || j.state == 4;
+                    failedNew = failedNew || (j.state == 2 && j.failSerial > closeFailMark_);
+                }
+                const dlmodel::CloseStep step = dlmodel::closeStep(
+                    closeWhenDone_ || closeWhenStored_, browser_.downloadActive(), browser_.hasQueuedDownloads(),
+                    VaultManager::instance().storingDownloads(), jobOpen, failedNew, mediaPlayingNow());
+                if (step == dlmodel::CloseStep::kFailed) {
+                    closeWhenDone_ = false;
+                    closeWhenStored_ = false;
                     showNotice("A download failed: the player stays open", true);
-                } else if (mediaPlayingNow()) {
+                } else if (step == dlmodel::CloseStep::kAskPlaying) {
+                    closeWhenDone_ = false;
+                    closeWhenStored_ = false;
                     askConfirm("Close Player?", "The downloads are finished. Close the player now?",
                                "Close Player", [this] { requestExit(); });
-                } else {
+                } else if (step == dlmodel::CloseStep::kClose) {
+                    closeWhenDone_ = false;
+                    closeWhenStored_ = false;
                     requestExit();
                 }
             }
@@ -12473,7 +12487,7 @@ int App::run() {
                 dbtns.push_back("Cancel Active");
             }
             dbtns.push_back("Clear Completed");
-            if (closeWhenDone_) dbtns.push_back("Cancel Close");
+            if (closeWhenDone_ || closeWhenStored_) dbtns.push_back("Cancel Close");
             dlFooterBtns_ = dbtns;
             std::vector<VulkanRenderer::DownloadItem> djList;
             dlRows_.clear();
@@ -12484,7 +12498,7 @@ int App::run() {
                 for (auto it = dlExpanded_.begin(); it != dlExpanded_.end();) {
                     bool live = false;
                     for (const auto& j : jobs) {
-                        if (j.uri == *it) {
+                        if (j.id == *it) {
                             live = true;
                             break;
                         }
@@ -12510,14 +12524,20 @@ int App::run() {
                     di.label = j.name;
                     di.state = j.state;
                     di.paused = (j.state == 0 && browser_.downloadPaused());
-                    di.progress = (j.total > 0.0) ? static_cast<float>(static_cast<double>(j.bytes) / static_cast<double>(j.total)) : (j.state == 1 ? 1.0f : 0.0f);
+                    // A folder row counts the files that were not stopped (a stopped file is passed
+                    // over): its total is theirs, so the bar reaches 100%.
+                    const long long rowTotal = dlmodel::folderRowTotal(j);
+                    dlmodel::FolderCount fc;
+                    if (j.isDir && !j.files.empty()) fc = dlmodel::countFolder(j);
+                    di.progress = (rowTotal > 0) ? static_cast<float>(static_cast<double>(j.bytes) / static_cast<double>(rowTotal))
+                                                : (j.state == 1 ? 1.0f : 0.0f);
                     if (j.state == 0) {
                         const int pct =
-                            j.total > 0 ? static_cast<int>(j.bytes * 100 / j.total) : 0;
+                            rowTotal > 0 ? static_cast<int>(j.bytes * 100 / rowTotal) : 0;
                         const double speedMb = browser_.downloadSpeed() / (1024.0 * 1024.0);
                         std::string etaStr = "";
-                        if (j.total > 0 && !browser_.downloadPaused() && browser_.downloadSpeed() >= 100.0 * 1024.0) {
-                            double eta = static_cast<double>(j.total - j.bytes) / browser_.downloadSpeed();
+                        if (rowTotal > 0 && !browser_.downloadPaused() && browser_.downloadSpeed() >= 100.0 * 1024.0) {
+                            double eta = static_cast<double>(rowTotal - j.bytes) / browser_.downloadSpeed();
                             if (eta < 0.0) eta = 0.0;
                             const int secs = static_cast<int>(eta);
                             char ebuf[32];
@@ -12529,10 +12549,10 @@ int App::run() {
                         char det[160];
                         if (speedMb > 0.05) {
                             std::snprintf(det, sizeof(det), "Downloading \xB7 %.1f / %.1f MB (%d%%) \xB7 %.1f MB/s%s",
-                                          j.bytes / 1048576.0, j.total / 1048576.0, pct, speedMb, etaStr.c_str());
+                                          j.bytes / 1048576.0, rowTotal / 1048576.0, pct, speedMb, etaStr.c_str());
                         } else {
                             std::snprintf(det, sizeof(det), "Downloading \xB7 %.1f / %.1f MB (%d%%)%s",
-                                          j.bytes / 1048576.0, j.total / 1048576.0, pct, etaStr.c_str());
+                                          j.bytes / 1048576.0, rowTotal / 1048576.0, pct, etaStr.c_str());
                         }
                         di.detail = det;
                         std::snprintf(buf, sizeof(buf), "%s  %s", nm.c_str(), det);
@@ -12541,9 +12561,9 @@ int App::run() {
                         if (j.intoVault) {
                             // (Never a path in the vault. Such rows leave the list when the vault locks.)
                             char mb[32];
-                            std::snprintf(mb, sizeof(mb), "%.1f MB \xB7 ", j.total / 1048576.0);
-                            di.detail = std::string("Completed \xB7 ") + (j.total > 0 ? mb : "") + "Stored in the vault";
-                        } else if (j.total > 0) {
+                            std::snprintf(mb, sizeof(mb), "%.1f MB \xB7 ", rowTotal / 1048576.0);
+                            di.detail = std::string("Completed \xB7 ") + (rowTotal > 0 ? mb : "") + "Stored in the vault";
+                        } else if (rowTotal > 0) {
                             // Where this job went (not the current setting), shortened like a path in the UI.
                             std::string where = std::filesystem::path(j.localPath).parent_path().string();
                             if (const char* home = std::getenv("HOME"); home && *home && where.rfind(home, 0) == 0) {
@@ -12552,7 +12572,7 @@ int App::run() {
                             const std::string card = sdCardMount();
                             if (!card.empty() && where.rfind(card, 0) == 0) where = "SD card" + where.substr(card.size());
                             char mb[32];
-                            std::snprintf(mb, sizeof(mb), "%.1f MB", j.total / 1048576.0);
+                            std::snprintf(mb, sizeof(mb), "%.1f MB", rowTotal / 1048576.0);
                             di.detail = std::string("Completed \xB7 ") + mb + " \xB7 Stored in " + where;
                         } else {
                             di.detail = "Completed \xB7 Stored locally";
@@ -12569,13 +12589,12 @@ int App::run() {
                     }
                     // A folder row: the arrow that opens its files, and what the run counts.
                     const bool expandable = j.isDir && !j.listFailed && (!j.files.empty() || j.listing);
-                    const bool expanded = expandable && dlExpanded_.find(j.uri) != dlExpanded_.end();
+                    const bool expanded = expandable && dlExpanded_.find(j.id) != dlExpanded_.end();
                     di.job = static_cast<int>(i);
                     di.jobState = j.state;
                     di.expandable = expandable;
                     di.expanded = expanded;
                     if (j.isDir && !j.files.empty()) {
-                        const dlmodel::FolderCount fc = dlmodel::countFolder(j);
                         const bool wholePaused = (j.state == 0 && browser_.downloadPaused());
                         const std::string fd = dlmodel::folderDetail(j, fc, wholePaused);
                         if (!fd.empty()) {
@@ -12609,7 +12628,10 @@ int App::run() {
                 }
             }
             renderer_.setActiveDownloadCount(activeDlCount);
-            renderer_.setClosePending(closeWhenDone_);
+            renderer_.setClosePending(closeWhenDone_ || closeWhenStored_);
+            renderer_.setCloseNote(closeWhenStored_ ? "The player closes when the files are stored"
+                                                    : (closeWhenDone_ ? "The player closes when the downloads are finished"
+                                                                      : ""));
             const bool dlWin = downloadsWindow_ && !settings_.isOpen();
             renderer_.setDownloads(
                 dlWin, "Downloads", drows,
@@ -13338,7 +13360,7 @@ int App::run() {
                     if (label == "Pause All" || label == "Resume All") browser_.togglePause();
                     else if (label == "Cancel Active") askStopDownload();  // asks first
                     else if (label == "Clear Completed") browser_.clearFinished();
-                    else if (label == "Cancel Close") closeWhenDone_ = false;
+                    else if (label == "Cancel Close") { closeWhenDone_ = false; closeWhenStored_ = false; }
                     interacted = true;
                     in.select = in.togglePlay = false;  // (the question it may open must not take this press)
                 } else {
@@ -13352,7 +13374,7 @@ int App::run() {
                             const auto& j = jobs[static_cast<std::size_t>(row.job)];
                             bool acted = true;
                             if (arrow == hov && row.file < 0) {
-                                toggleDownloadExpanded(j.uri);  // the folder's arrow opens / closes it
+                                toggleDownloadExpanded(j.id);  // the folder's arrow opens / closes it
                             } else if (row.file >= 0) {
                                 // A file row: its small buttons (Pause / Resume, Stop), or the row
                                 // itself, which pauses / resumes that file. No question: nothing
