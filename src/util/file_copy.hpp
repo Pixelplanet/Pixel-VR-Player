@@ -129,7 +129,9 @@ inline int waitForWriter(pid_t pid, const std::string& path, const std::function
         if (more) continue;
         if (child >= 0) {
             pollfd p{child, POLLIN, 0};
-            ::poll(&p, 1, 50);
+            // (10 ms, not 50: a pause or stop on the file's own row is read here, and 50 ms is a
+            // visible lag: at loopback speed a whole small file can finish inside it.)
+            ::poll(&p, 1, 10);
         } else {
             ::usleep(3000);
         }

@@ -689,6 +689,10 @@ void App::openDownloadMenu() {
                 actionMenu_.subtitle = j.name;
                 if (j.state == 1) {
                     actionMenu_.options.push_back(j.isDir ? "Open Folder" : "Play");
+                    if (j.isDir && j.filesStopped > 0) {
+                        // A folder that finished with files passed over: fetch just what is missing.
+                        actionMenu_.options.push_back("Fetch Missing Files");
+                    }
                     actionMenu_.options.push_back("Remove from List");
                 } else if (j.state == 0) {
                     actionMenu_.options.push_back(browser_.downloadPaused() ? "Resume" : "Pause");
@@ -750,7 +754,7 @@ void App::chooseDownloadMenu(const std::string& opt, XrInputState& in) {
     }
     if ((opt == "Pause" || opt == "Resume") && state == 0) {
         browser_.togglePause();
-    } else if (opt == "Retry") {
+    } else if (opt == "Retry" || opt == "Fetch Missing Files") {
         browser_.retryJob(job);
     } else if (opt == "Remove from List" || opt == "Remove from Queue") {
         browser_.removeJob(job);  // a finished file stays on disk; queued ones just leave the queue
@@ -784,7 +788,9 @@ void App::askStopDownload() {
         }
     }
     if (j.isDir && finishedWritten > 0) {
-        askChoice("Stop Download?", "Stop \"" + j.name + "\"? The half-loaded file always goes.",
+        // Into the vault: kept files are encrypted into it, never left as plain copies.
+        const std::string what = j.intoVault ? " Kept files are stored in the vault." : "";
+        askChoice("Stop Download?", "Stop \"" + j.name + "\"? The half-loaded file always goes." + what,
                   {"Keep Files", "Delete Files", "Cancel"}, 2,
                   [this, uri](int pick) {
                       if (pick < 0 || pick == 2) return;  // Cancel: the download goes on

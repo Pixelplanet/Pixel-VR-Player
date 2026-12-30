@@ -2351,6 +2351,15 @@ void Browser::startDownloadFile(const std::string& uri, const std::string& local
         bool loginFailed = creds.loginBlocked(uri);
         if (!loginFailed) {
             std::lock_guard<std::mutex> smb(smbGlobalLock());
+            // Initialise libsmbclient here too: this download can be the first SMB use in the process
+            // (an uninitialised libsmbclient crashes inside smbc_stat).
+            if (!ensure_smb()) {
+                PIXELVR_LOG_WARN("Download: SMB unavailable");
+                dlOk_.store(false);
+                dlDone_.store(true);
+                dlActive_.store(false);
+                return;
+            }
             errno = 0;
             if (smbc_stat(smbUrl(uri).c_str(), &st) == 0) {
                 total = static_cast<long long>(st.st_size);
@@ -2589,6 +2598,7 @@ void Browser::startDownloadFolder(const std::string& uri,
     if (dlThread_.joinable()) dlThread_.join();
     // (Its thread reads this: set while no download thread runs.)
     dlQuiet_.store(intoVault || VaultManager::isPrivatePath(uri) || VaultManager::isPrivatePath(destDir));
+    dlIntoVault_.store(intoVault);
     dlDone_.store(false);
     dlOk_.store(false);
     dlBytes_.store(0);
@@ -2630,10 +2640,6 @@ void Browser::startDownloadFolder(const std::string& uri,
     dlCurIndex_.store(-1);
     dlCurCmd_.store(0);
     dlCurCmdFile_.store(-1);
-    {
-        std::lock_guard<std::mutex> lk(dlCmdMutex_);
-        dlCmds_.clear();
-    }
     dlStopMode_.store(0);
     dlRunFilesDone_.store(0);
     dlWritten_.clear();
@@ -2687,6 +2693,19 @@ void Browser::startDownloadFolder(const std::string& uri,
         long long count = 0;
         bool ok = true;
         SmbCredentialsManager& creds = SmbCredentialsManager::instance();
+        {
+            // The thread lists and stats over libsmbclient itself: initialise it here, not left to an
+            // earlier browse (a download can be the first SMB use in the process, and an
+            // uninitialised libsmbclient crashes inside smbc_opendir).
+            std::lock_guard<std::mutex> smb(smbGlobalLock());
+            if (!ensure_smb()) {
+                PIXELVR_LOG_WARN("Download folder: SMB unavailable");
+                dlOk_.store(false);
+                dlDone_.store(true);
+                dlActive_.store(false);
+                return;
+            }
+        }
         if (creds.loginBlocked(uri)) {  // stop before any login is sent (not saved, or refused before)
             PIXELVR_LOG_WARN("Download folder: the share needs a login");
             dlLoginFailed_.store(true);
@@ -2839,6 +2858,12 @@ void Browser::startDownloadFolder(const std::string& uri,
                     }
                     // (mode 0 into a folder that was there: the finished files stay, as before)
                 }
+                // Into the vault: whatever whole files remain go into it encrypted (the background
+                // pass), never left as plain copies in its download folder.
+                if (dlIntoVault_.load()) {
+                    std::error_code vec;
+                    if (std::filesystem::exists(destDir, vec)) VaultManager::instance().settleDownload(destDir);
+                }
             }
             dlStopped_.store(true);
             dlOk_.store(false);
@@ -2884,6 +2909,7 @@ void Browser::startDownloadFolder(const std::string& uri,
                         std::lock_guard<std::mutex> lk(dlFilesMutex_);
                         f = dlFiles_[static_cast<std::size_t>(i)];
                         if (f.state != kFileWaiting) continue;  // paused / stopped meanwhile
+                        dlFiles_[static_cast<std::size_t>(i)].state = kFileActive;  // (the rows see it)
                         f.state = kFileActive;
                         dlCurIndex_.store(i);
                         dlCurCmd_.store(0);
@@ -2977,7 +3003,10 @@ void Browser::startDownloadFolder(const std::string& uri,
                         aborted = true;
                         break;  // (its part goes in the unwind)
                     }
-                    if (exited && whole) {
+                    // smbclient's reget can exit with an error closing the remote file although the
+                    // resumed transfer is complete (seen with Samba 4.23, the data verified whole):
+                    // a resume counts when the part reached the listed size, whatever the exit status.
+                    if (whole && (exited || resume)) {
                         filecopy::syncFile(part);
                         std::error_code mec;
                         std::filesystem::rename(part, dst, mec);
@@ -3115,6 +3144,7 @@ void Browser::startDownloadFolder(const std::string& uri,
                 }
                 // Written as <name>.part and renamed once it is whole (its size is the server's).
                 const std::string part = dst + ".part";
+                const bool existedBefore = std::filesystem::exists(dst, hec);
                 {
                     std::lock_guard<std::mutex> lk(dlCurMutex_);
                     dlCurFile_ = part;  // for live progress in poll()
@@ -3174,6 +3204,7 @@ void Browser::startDownloadFolder(const std::string& uri,
                     return;
                 }
                 filecopy::syncDir(std::filesystem::path(dst).parent_path().string());
+                if (!existedBefore) dlWritten_.push_back(dst);  // (Delete Files removes only these)
                 got += have;
                 dlBaseBytes_.store(got);
                 dlBytes_.store(got);
@@ -3306,7 +3337,7 @@ bool Browser::copyRemoteFile(const std::string& uri, const std::string& localIn,
         }
     }
     if (already > 0 && !src->seek(already)) already = 0;  // (a source that cannot seek: from the start)
-    FILE* out = std::fopen(part.c_str(), already > 0 ? "rbe" : "wbe");
+    FILE* out = std::fopen(part.c_str(), already > 0 ? "r+be" : "wbe");
     if (out == nullptr) {
         PIXELVR_LOG_WARN("Download: cannot write %s", log::shown(dlPrivate(uri) ? "(private)" : VaultManager::forLog(part)).c_str());
         return false;
@@ -3424,6 +3455,12 @@ void Browser::downloadRemoteFolder(const std::string& uri, const std::string& de
                     removeEmptyMadeDirs();
                 }
             }
+            // Into the vault: whatever whole files remain go into it encrypted (the background
+            // pass), never left as plain copies in its download folder.
+            if (dlIntoVault_.load()) {
+                std::error_code vec;
+                if (fs::exists(destDir, vec)) VaultManager::instance().settleDownload(destDir);
+            }
         }
         dlStopped_.store(true);
         dlOk_.store(false);
@@ -3510,6 +3547,7 @@ void Browser::downloadRemoteFolder(const std::string& uri, const std::string& de
                     std::lock_guard<std::mutex> lk(dlFilesMutex_);
                     f = dlFiles_[static_cast<std::size_t>(i)];
                     if (f.state != kFileWaiting) continue;
+                    dlFiles_[static_cast<std::size_t>(i)].state = kFileActive;  // (the rows see it)
                     f.state = kFileActive;
                     dlCurIndex_.store(i);
                     dlCurCmd_.store(0);
@@ -3576,11 +3614,9 @@ void Browser::downloadRemoteFolder(const std::string& uri, const std::string& de
                 const int cmd = dlCurCmd_.exchange(0);
                 dlCurCmdFile_.store(-1);
                 dlCurIndex_.store(-1);
-                if (dlAbort_.load()) {
-                    aborted = true;
-                    break;
-                }
                 if (fileOk) {
+                    // (Recorded before the stop check: the copy already renamed the file whole, so
+                    // a stop here must still know this run wrote it — Delete Files removes it.)
                     if (!existedBefore) dlWritten_.push_back(dst);
                     setFileState(i, kFileDone);
                     got += f.size;
@@ -3588,8 +3624,12 @@ void Browser::downloadRemoteFolder(const std::string& uri, const std::string& de
                     dlBytes_.store(got);
                     dlFilesDone_.fetch_add(1);
                     dlRunFilesDone_.fetch_add(1);
-                    continue;
                 }
+                if (dlAbort_.load()) {
+                    aborted = true;
+                    break;
+                }
+                if (fileOk) continue;
                 if (cmd == 1) {  // paused on its own row: the .part stays, the next file starts
                     setFileState(i, kFilePaused);
                     continue;
@@ -3703,6 +3743,7 @@ void Browser::downloadRemoteFolder(const std::string& uri, const std::string& de
                         dlCurFile_ = t + ".part";  // live progress in poll()
                     }
                     std::error_code hec;
+                    const bool existedBefore = fs::exists(t, hec);
                     if (e.size > 0 && fs::is_regular_file(t, hec) && fs::file_size(t, hec) == static_cast<uintmax_t>(e.size) && !hec) {
                         dlSkippedBytes_.fetch_add(static_cast<long long>(e.size));  // (copyRemoteFile keeps it: not download speed)
                     }
@@ -3716,6 +3757,7 @@ void Browser::downloadRemoteFolder(const std::string& uri, const std::string& de
                         markRow(s, kFileFailed);
                         ok = false;
                     } else {
+                        if (!existedBefore) dlWritten_.push_back(t);  // (Delete Files removes only these)
                         got += static_cast<long long>(e.size);
                         dlBaseBytes_.store(got);
                         dlBytes_.store(got);
@@ -3968,7 +4010,10 @@ bool Browser::isDownloadTarget(const std::string& path) const {
 bool Browser::retryJob(int index) {
     if (index < 0 || index >= static_cast<int>(dlJobs_.size())) return false;
     DownloadJob& j = dlJobs_[static_cast<std::size_t>(index)];
-    if (j.state != 2 && j.state != 3) return false;
+    // Failed / stopped as before; also a folder that finished with files passed over (stopped on
+    // their rows): the retry fetches only what is missing (whole files are not fetched again).
+    const bool retryable = j.state == 2 || j.state == 3 || (j.state == 1 && j.isDir && j.filesStopped > 0);
+    if (!retryable) return false;
     for (const DownloadJob& o : dlJobs_) {
         if (&o != &j && o.uri == j.uri && (o.state == 0 || o.state == 4)) {
             status_ = "Already downloading or in queue: " + j.name;

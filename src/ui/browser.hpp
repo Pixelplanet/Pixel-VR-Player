@@ -556,13 +556,13 @@ private:
     unsigned dlFilesShownSerial_ = 0;     // (frame thread) the serial poll() last copied into the job
     bool dlListing_ = false;   // (under dlFilesMutex_) the list is still being read
     bool dlListFailed_ = false;  // (under dlFilesMutex_) the listing failed: walk-copy as before
-    // Per-file commands from the frame thread: (file index, 1 pause / 2 resume / 3 stop). The
-    // download thread pops them between files and while a file transfers.
-    std::mutex dlCmdMutex_;
-    std::deque<std::pair<int, int>> dlCmds_;
     // What a stop does with the finished files (stopDownload's mode): 0 plain, 1 keep, 2 delete the
     // files this run wrote. Read by the download thread once it unwinds.
     std::atomic<int> dlStopMode_{0};
+    // The running folder download writes into the vault's download folder (set before its thread
+    // starts, read by it): finished files a stop keeps are encrypted into the vault, never left
+    // as plain copies.
+    std::atomic<bool> dlIntoVault_{false};
     // What the running folder run wrote itself (its thread; poll() moves them into the job once the
     // thread has ended): Delete Files removes exactly these, and the empty folders it made.
     std::vector<std::string> dlWritten_;
