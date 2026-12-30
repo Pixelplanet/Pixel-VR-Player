@@ -6,6 +6,8 @@
 //  - the Downloads tab's focused card, its main action on A and its Options menu on Y.
 
 #include "app/app.hpp"
+#include "app/vault_manager.hpp"
+#include "util/logging.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -501,8 +503,11 @@ void App::openFinishedDownload(int job, XrInputState& in) {
 bool App::refuseUnfinishedDownload(const std::string& path) {
 #ifdef PIXELVR_HAVE_FREETYPE
     if (!browser_.isUnfinishedDownload(path)) return false;
-    // (Private: the file may be one of a vault share; the notice goes when the vault locks.)
-    showNotice("This file isn't finished yet: it can be played once its download is complete", true, true);
+    if (!VaultManager::isPrivatePath(path)) PIXELVR_LOG_INFO("Not opened: its download is not finished");
+    // (Private only for a file on its way into the vault: a private notice goes at once while the vault
+    // is locked, so nobody saw this one.)
+    showNotice("This file isn't finished yet: it can be played once its download is complete", true,
+               VaultManager::isPrivatePath(path));
     return true;
 #else
     (void)path;
@@ -590,15 +595,18 @@ void App::chooseDownloadMenu(const std::string& opt, XrInputState& in) {
 void App::askStopDownload() {
 #ifdef PIXELVR_HAVE_FREETYPE
     std::string name, uri;
+    bool keeps = false;
     for (const auto& j : browser_.downloadJobs()) {
         if (j.state == 0) {
             name = j.name;
             uri = j.uri;
+            keeps = browser_.stopKeepsFinished(j.isDir);
             break;
         }
     }
     if (uri.empty()) return;  // nothing running any more
-    askConfirm("Stop Download?", "Stop \"" + name + "\"? What is already downloaded is deleted.", "Yes, Stop",
+    askConfirm("Stop Download?", "Stop \"" + name + "\"? " + (keeps ? "Files that are already finished stay." : "What is already downloaded is deleted."),
+               "Yes, Stop",
                [this, uri] {
                    for (const auto& j : browser_.downloadJobs()) {  // still the same transfer?
                        if (j.state == 0 && j.uri == uri) {

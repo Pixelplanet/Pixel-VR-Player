@@ -341,7 +341,11 @@ bool encryptStream(const std::function<long(uint64_t, uint8_t*, size_t)>& readCh
         done += static_cast<uint64_t>(r);
         // Flush as we go: a slow SD card would otherwise collect GBs of unwritten data, stall every
         // other write of the player (frozen frames -> SteamVR drops focus -> the vault locks).
-        if (ok && done % (32u << 20) < static_cast<uint64_t>(r)) ::fdatasync(out);
+        // (Dropped from the cache too, see filecopy::PageTrim.)
+        if (ok && done % (32u << 20) < static_cast<uint64_t>(r)) {
+            ::fdatasync(out);
+            ::posix_fadvise(out, 0, 0, POSIX_FADV_DONTNEED);
+        }
         if (progress) progress(done, total);
     }
     ok = ok && done == total && ::fsync(out) == 0;
@@ -371,7 +375,9 @@ bool encryptFile(const std::string& src, const std::string& dstDir, std::string&
     struct stat st {};
     ::fstat(in, &st);
     const uint64_t total = static_cast<uint64_t>(st.st_size);
-    auto readChunk = [in](uint64_t, uint8_t* b, size_t n) -> long {
+    auto readChunk = [in](uint64_t off, uint8_t* b, size_t n) -> long {
+        // (What was read leaves the cache again: the plain copy is deleted afterwards.)
+        if (off > 0 && off % (32u << 20) < n) ::posix_fadvise(in, 0, static_cast<off_t>(off), POSIX_FADV_DONTNEED);
         for (;;) {
             const ssize_t r = ::read(in, b, n);
             if (r < 0 && errno == EINTR) continue;
@@ -426,7 +432,10 @@ bool decryptFile(const std::string& src, const std::string& dstPath, std::string
         }
         ok = writeAll(out, buf.data(), static_cast<size_t>(n));
         off += static_cast<uint64_t>(n);
-        if (ok && off % (32u << 20) < static_cast<uint64_t>(n)) ::fdatasync(out);  // see encryptStream
+        if (ok && off % (32u << 20) < static_cast<uint64_t>(n)) {  // see encryptStream
+            ::fdatasync(out);
+            ::posix_fadvise(out, 0, 0, POSIX_FADV_DONTNEED);
+        }
         if (progress) progress(off, r.size());
     }
     ok = ok && off == r.size() && ::fsync(out) == 0;

@@ -1490,7 +1490,10 @@ static void dropThumbnailsForLayoutOnce(const std::string& dir) {
     if (!drop.empty()) PIXELVR_LOG_INFO("Thumbnails: made again once (%zu files: 3D layouts, portrait shapes)", drop.size());
 }
 
+static void lowerThreadPriority();
+
 void ThumbnailCache::workerLoop() {
+    lowerThreadPriority();
     // Once per start, before any thumbnails are made.
     pruneThumbnails(cacheDir_);
     dropWideThumbnailsOnce(cacheDir_);
@@ -2219,14 +2222,19 @@ bool ThumbnailCache::localUrgentLocked() const {
     return q != queuedPaths_.end() && q->second.highMs != 0 && steadyMs() - q->second.highMs < kLocalVisibleMs;
 }
 
-void ThumbnailCache::netLoop() {
+// Lowest priority: never competes with the headset's own threads or a video's decoding. (The decoder's
+// own threads inherit it.)
+static void lowerThreadPriority() {
 #ifdef __linux__
-    // Lowest priority: never competes with the headset's own threads or a video's decoding.
     setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)), 10);
     sched_param sp{};
     sp.sched_priority = 0;
     sched_setscheduler(0, SCHED_BATCH, &sp);
 #endif
+}
+
+void ThumbnailCache::netLoop() {
+    lowerThreadPriority();
     bool pooled = false;  // an SFTP connection may be kept for the next thumbnail (remoteOpen smallReads)
     while (!stop_.load()) {
         std::string uri;

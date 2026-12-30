@@ -3,10 +3,14 @@
 #pragma once
 
 #include <fcntl.h>
+#include <poll.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <cerrno>
+#include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
@@ -43,11 +47,88 @@ inline bool renameNoReplace(const std::string& from, const std::string& to) {
     return ::rename(from.c_str(), to.c_str()) == 0;
 }
 
+// On disk, and out of the memory again (see PageTrim).
 inline void syncFile(const std::string& path) {
     const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) return;
     ::fsync(fd);
+    ::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
     ::close(fd);
+}
+
+// Keeps a big file that is being written from filling the memory. The system keeps every written page
+// as cache until no memory is free; from then on every program has to clear pages itself whenever it
+// needs some, and SteamVR's real-time threads are killed after 0.1 s of work without a pause (30 Dec
+// 2026: vrserver ended with SIGXCPU while a folder of 4K films came in at full network speed). So the
+// data goes to the disk as it comes, and what is on the disk leaves the cache.
+class PageTrim {
+public:
+    static constexpr uint64_t kChunk = 8u << 20;
+    // `written`: how long the file is by now. One chunk per call; true = call again, there is more.
+    // May wait for the disk: never call it on the frame thread.
+    bool step(int fd, uint64_t written) {
+        if (started_ + kChunk > written) return false;
+        ::sync_file_range(fd, static_cast<off_t>(started_), kChunk, SYNC_FILE_RANGE_WRITE);
+        if (started_ >= kChunk) {  // the chunk before: wait for it, then drop it
+            const off_t old = static_cast<off_t>(started_ - kChunk);
+            ::sync_file_range(fd, old, kChunk,
+                              SYNC_FILE_RANGE_WAIT_BEFORE | SYNC_FILE_RANGE_WRITE | SYNC_FILE_RANGE_WAIT_AFTER);
+            ::posix_fadvise(fd, old, kChunk, POSIX_FADV_DONTNEED);
+        }
+        started_ += kChunk;
+        return started_ + kChunk <= written;
+    }
+    // What may still be in the memory only.
+    uint64_t behind(uint64_t written) const {
+        const uint64_t clean = started_ >= kChunk ? started_ - kChunk : 0;
+        return written > clean ? written - clean : 0;
+    }
+
+private:
+    uint64_t started_ = 0;
+};
+
+// Waits for a child process that writes `path` (a new file: remove an old one first) and trims the file
+// meanwhile; waitpid's status. A child faster than the disk is held (SIGSTOP) until the disk is close
+// again. userPaused(): it is paused on purpose and must not be let go here.
+inline int waitForWriter(pid_t pid, const std::string& path, const std::function<bool()>& userPaused = {}) {
+    constexpr uint64_t kHoldAbove = 128u << 20, kGoOnBelow = 32u << 20;
+    const int child = static_cast<int>(::syscall(SYS_pidfd_open, pid, 0));  // (wakes at its end)
+    int status = 0;
+    int fd = -1;
+    bool held = false;
+    PageTrim trim;
+    for (;;) {
+        const pid_t r = ::waitpid(pid, &status, WNOHANG);
+        if (r == pid || (r < 0 && errno != EINTR)) break;
+        if (fd < 0) fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+        struct stat st {};
+        bool more = false;
+        if (fd >= 0 && ::fstat(fd, &st) == 0) {
+            const uint64_t written = static_cast<uint64_t>(st.st_size);
+            more = trim.step(fd, written);
+            if (!held && trim.behind(written) > kHoldAbove) {
+                held = true;
+                ::kill(pid, SIGSTOP);
+            } else if (held && trim.behind(written) <= kGoOnBelow) {
+                held = false;
+                if (!userPaused || !userPaused()) {
+                    ::kill(pid, SIGCONT);
+                    if (userPaused && userPaused()) ::kill(pid, SIGSTOP);  // (paused in this very moment)
+                }
+            }
+        }
+        if (more) continue;
+        if (child >= 0) {
+            pollfd p{child, POLLIN, 0};
+            ::poll(&p, 1, 50);
+        } else {
+            ::usleep(3000);
+        }
+    }
+    if (fd >= 0) ::close(fd);
+    if (child >= 0) ::close(child);
+    return status;
 }
 
 inline void syncDir(const std::string& dir) {
@@ -80,6 +161,7 @@ inline bool copyFileSynced(const std::string& src, const std::string& dst, std::
     }
     std::vector<char> buf(4u << 20);
     uint64_t done = 0;
+    PageTrim trim;
     bool ok = true, stopped = false;
     for (;;) {
         if (cancelled && cancelled()) {
@@ -102,7 +184,10 @@ inline bool copyFileSynced(const std::string& src, const std::string& dst, std::
         }
         if (!ok) break;
         done += static_cast<uint64_t>(r);
-        if (done % (32u << 20) < static_cast<uint64_t>(r)) ::fdatasync(out);  // no GBs of unwritten data
+        trim.step(out, done);  // no GBs of unwritten data
+        if (done % (32u << 20) < static_cast<uint64_t>(r)) {
+            ::posix_fadvise(in, 0, static_cast<off_t>(done), POSIX_FADV_DONTNEED);
+        }
         if (progress) progress(done, total);
     }
     ok = ok && done == total && ::fsync(out) == 0;

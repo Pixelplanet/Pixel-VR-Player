@@ -10200,6 +10200,10 @@ void App::activateBrowserFocus() {
         xr_.triggerHaptic(hand, 0.015f, 0.0f, 0.3f);
         return;
     }
+    if (row && !row->isDir && !row->isBack && !row->isNetwork && row->path.size() > 5 &&
+        row->path.compare(row->path.size() - 5, 5, ".part") == 0 && refuseUnfinishedDownload(row->path)) {
+        return;  // (the file being written right now: says so instead of doing nothing)
+    }
     std::string playPath;
     const Browser::Result res = browser_.activate(playPath);
     if (res != Browser::Result::None) xr_.triggerHaptic(hand, 0.015f, 0.0f, 0.4f);

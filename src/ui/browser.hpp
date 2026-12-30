@@ -155,6 +155,7 @@ public:
     void shutdownDownloads();
     // `path` must not be played or opened now: a running or queued download writes it, or it is in
     // the vault's download folder (a plain copy waiting to be encrypted).
+    // (A finished file inside a folder that is still downloading is not one: it has its real name.)
     bool isUnfinishedDownload(const std::string& path) const;
     // Shown instead of the vault while it lives on an SD card that is not inserted.
     static constexpr const char* kVaultMissing = "vault://missing";
@@ -290,6 +291,8 @@ public:
     // Download state for a background status line shown even when the browser is
     // closed (downloads keep running while the panel is hidden).
     bool downloadActive() const { return dlActive_.load(); }
+    // A Stop leaves the finished files of the folder that downloads: it was there before.
+    bool stopKeepsFinished(bool isDir) const { return isDir && dlDestExisted_.load(); }
     std::string downloadText() const;
     long long downloadBytes() const { return dlBytes_.load(); }
     long long downloadTotal() const { return dlTotal_.load(); }
@@ -466,6 +469,12 @@ private:
     std::atomic<bool> dlAbort_{false};
     std::atomic<bool> dlStopped_{false};
     std::atomic<bool> dlCardGone_{false};  // the drive under the target was pulled (not a user stop)
+    std::atomic<bool> dlKeepFinished_{false};  // the player quits: a folder's finished files stay
+    std::atomic<long long> dlSkippedBytes_{0};  // of files a folder download found whole already
+    long long skippedSeen_ = 0;                 // (poll(): the part already taken out of the speed)
+    std::atomic<int> dlFilesDone_{0};           // files folder downloads finished, ever
+    int filesDoneShown_ = 0;
+    std::chrono::steady_clock::time_point nextDownloadRescan_{};
     std::atomic<bool> dlDestExisted_{false};  // a folder download merges into a folder that was there
     std::chrono::steady_clock::time_point dlNextDriveCheck_{};
     std::atomic<bool> browseOpen_{false};  // worker yields while the panel is open

@@ -30,6 +30,7 @@
 #include "net/smb_credentials.hpp"
 #include "ui/browser.hpp"
 #include "ui/thumbnail_cache.hpp"
+#include "util/file_copy.hpp"
 #include "util/logging.hpp"
 #include "util/smb_lock.hpp"
 
@@ -37,6 +38,7 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -911,6 +913,215 @@ bool download(Browser& b, const std::string& uri, const std::string& name, bool 
     }
     why = "state " + std::to_string(jobs.back().state) + " " + jobs.back().error + " " + b.status();
     return jobs.back().state == 1;
+}
+
+// How much of a file the system holds in memory (its page cache), in bytes.
+long long cachedBytes(const fs::path& p) {
+    const int fd = ::open(p.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    struct stat st {};
+    long long cached = 0;
+    if (::fstat(fd, &st) == 0 && st.st_size > 0) {
+        void* m = ::mmap(nullptr, static_cast<size_t>(st.st_size), PROT_READ, MAP_SHARED, fd, 0);
+        if (m != MAP_FAILED) {
+            const size_t page = static_cast<size_t>(::sysconf(_SC_PAGESIZE));
+            std::vector<unsigned char> in((static_cast<size_t>(st.st_size) + page - 1) / page);
+            if (::mincore(m, static_cast<size_t>(st.st_size), in.data()) == 0) {
+                for (unsigned char c : in) cached += (c & 1) ? static_cast<long long>(page) : 0;
+            }
+            ::munmap(m, static_cast<size_t>(st.st_size));
+        }
+    }
+    ::close(fd);
+    return cached;
+}
+
+// A child process writes a big file as fast as it can, as smbclient does on a fast network: how much of it
+// stays in the memory. (On a real file system: a container's overlay ignores sync_file_range. NT_DISK_DIR.)
+void bigFileMemoryTest() {
+    const std::string tag = "download/memory: ";
+    const char* env = std::getenv("NT_DISK_DIR");
+    const fs::path dir = fs::path(env != nullptr ? env : C.dir) / "nt-memory";
+    const fs::path p = dir / "big.bin";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir, ec);
+    constexpr long long kMb = 1 << 20, kBig = 1024 * kMb;
+    const auto writer = [&](long long size) {
+        const pid_t pid = ::fork();
+        if (pid == 0) {
+            static char block[1 << 20];
+            const int fd = ::open(p.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+            bool ok = fd >= 0;
+            for (long long k = 0; ok && k < size; k += kMb) ok = ::write(fd, block, sizeof block) == static_cast<ssize_t>(sizeof block);
+            ::_exit(ok ? 0 : 1);
+        }
+        return pid;
+    };
+    // Does this file system let go of written data at all?
+    int status = 0;
+    ::waitpid(writer(64 * kMb), &status, 0);
+    filecopy::syncFile(p.string());
+    if (cachedBytes(p) > 8 * kMb) {
+        skip(tag + "a big file does not fill the memory", "this file system keeps written data cached (set NT_DISK_DIR)");
+        fs::remove_all(dir, ec);
+        return;
+    }
+    const auto run = [&](bool trimmed, long long& most) {
+        fs::remove(p, ec);
+        most = 0;
+        const pid_t pid = writer(kBig);
+        std::atomic<bool> done{false};
+        std::thread watch([&] {
+            while (!done.load()) {
+                most = std::max(most, cachedBytes(p));
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+        });
+        int st = 0;
+        if (trimmed) st = filecopy::waitForWriter(pid, p.string());
+        else ::waitpid(pid, &st, 0);
+        done.store(true);
+        watch.join();
+        return WIFEXITED(st) && WEXITSTATUS(st) == 0 && fs::file_size(p, ec) == static_cast<uintmax_t>(kBig);
+    };
+    long long with = 0, without = 0;
+    const bool ok1 = run(false, without);
+    const bool ok2 = run(true, with);
+    check(ok1 && ok2, tag + "the writer is held and let go again, and the file is complete");
+    check(with <= 400 * kMb && with < without / 2, tag + "a big file does not fill the memory",
+          std::to_string(with / kMb) + " MB at most, " + std::to_string(without / kMb) + " MB without the trimming");
+    info(tag + "most of a 1024 MB file in the memory", std::to_string(with / kMb) + " MB, without the trimming " + std::to_string(without / kMb) + " MB");
+    // A stopped child still ends at once when it is killed.
+    fs::remove(p, ec);
+    const pid_t pid = writer(kBig);
+    std::thread killer([pid] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        ::kill(pid, SIGSTOP);
+        ::kill(pid, SIGKILL);
+    });
+    const auto t0 = std::chrono::steady_clock::now();
+    const int st = filecopy::waitForWriter(pid, p.string());
+    const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    killer.join();
+    check(sec < 3.0 && (WIFSIGNALED(st) || WIFEXITED(st)), tag + "a download that is stopped ends quickly", std::to_string(sec) + " s");
+    fs::remove_all(dir, ec);
+}
+
+// The report of 30 Dec 2026: a folder of films downloads, a finished one is opened, SteamVR ends.
+void folderWhileDownloadingTests(const Target& t) {
+    const std::string tag = "download/" + t.id + ": ";
+    const fs::path out = fs::path(C.dir) / "downloads" / (t.id + "-season");
+    // (The SFTP tree belongs to the server's user; that server also shows any other folder it may read.)
+    const bool ownTree = t.proto != "sftp";
+    const fs::path srcRoot = ownTree ? t.dir : fs::path(C.dir) / "nt-season-src";
+    const std::string base = ownTree ? t.base : "sftp://" + t.host + ":" + std::to_string(t.port) + srcRoot.string();
+    const fs::path src = srcRoot / "nt-season";
+    std::error_code ec;
+    fs::remove_all(out, ec);
+    fs::remove_all(src, ec);
+    fs::create_directories(src / "extra", ec);
+    constexpr int kFiles = 6;
+    constexpr size_t kSize = 48u << 20;
+    {
+        std::vector<char> block(1u << 20);
+        for (int i = 0; i < kFiles; ++i) {
+            const fs::path p = i < kFiles - 1 ? src / ("part " + std::to_string(i) + ".mp4") : src / "extra" / "last.mp4";
+            std::ofstream f(p, std::ios::binary);
+            for (size_t k = 0; k < kSize / block.size(); ++k) {
+                for (size_t b = 0; b < block.size(); b += 64) block[b] = static_cast<char>(k * 31 + b / 64 + static_cast<size_t>(i));
+                f.write(block.data(), static_cast<std::streamsize>(block.size()));
+            }
+        }
+    }
+    const fs::path dst = out / "nt-season";
+    const auto files = [&](bool parts) {
+        std::vector<fs::path> v;
+        std::error_code e;
+        for (fs::recursive_directory_iterator it(dst, e), end; !e && it != end; it.increment(e)) {
+            std::error_code te;
+            if (it->is_regular_file(te) && (it->path().extension() == ".part") == parts) v.push_back(it->path());
+        }
+        return v;
+    };
+    std::vector<std::pair<fs::path, ino_t>> kept;
+    {
+        Browser b;
+        b.setDownloadDir(out.string());
+        navigate(b, t.root);
+        b.startDownload(base + "/nt-season", "nt-season", true);
+        const bool some = pumpUntil(b, [&] { return !b.downloadActive() || files(false).size() >= 2; }, 60);
+        b.togglePause();
+        const bool running = b.downloadActive();
+        check(some && running, tag + "a folder download is paused with finished files in it", std::to_string(files(false).size()));
+        bool playable = true;
+        for (const fs::path& p : files(false)) playable = playable && !b.isUnfinishedDownload(p.string());
+        check(running && playable, tag + "a finished file can be opened while the rest of its folder downloads");
+        check(b.isUnfinishedDownload((dst / "part 0.mp4.part").string()) && b.isUnfinishedDownload(dst.string()),
+              tag + "the file being written, and the folder as a whole, still count as unfinished");
+        const std::vector<fs::path> before = files(false);
+        b.shutdownDownloads();  // (the player quits, or SteamVR ended)
+        const std::vector<fs::path> after = files(false);
+        bool whole = after.size() >= before.size() && !after.empty();
+        for (const fs::path& p : after) {
+            whole = whole && sameFile(p, src / fs::relative(p, dst));
+            struct stat st {};
+            ::stat(p.c_str(), &st);
+            kept.emplace_back(p, st.st_ino);
+        }
+        check(whole, tag + "the player quits: finished files of the folder stay", std::to_string(before.size()) + " before, " + std::to_string(after.size()) + " after");
+        check(files(true).empty(), tag + "the player quits: the unfinished file goes");
+    }
+    {
+        Browser b;
+        b.setDownloadDir(out.string());
+        std::string why;
+        const bool ok = download(b, base + "/nt-season", "nt-season", true, why);
+        std::vector<std::string> diffs;
+        if (ok) diffTrees(src, dst, "", diffs);
+        check(ok && diffs.empty(), tag + "downloaded again after that: the folder is complete", ok ? join(diffs) : why);
+        bool same = !kept.empty();
+        for (const auto& [p, ino] : kept) {
+            struct stat st {};
+            same = same && ::stat(p.c_str(), &st) == 0 && st.st_ino == ino;
+        }
+        check(same, tag + "the files that were there are not fetched again");
+    }
+    // The folder is open while it downloads: finished files appear in it by themselves.
+    {
+        fs::remove_all(out, ec);
+        Browser b;
+        b.setDownloadDir(out.string());
+        b.setOpen(true);
+        b.startDownload(base + "/nt-season", "nt-season", true);
+        pumpUntil(b, [&] { return !b.downloadActive() || !files(true).empty(); }, 60);
+        const unsigned serial = b.scanSerial();
+        b.openPath(dst.string());
+        pumpUntil(b, [&] { return b.scanSerial() != serial && !b.isScanning(); }, 20);
+        const std::size_t atFirst = rows(b).size();
+        pumpUntil(b, [&] { return !b.downloadActive(); }, 120);
+        const bool shown = pumpUntil(b, [&] {
+            int whole = 0;
+            for (const Browser::Entry& e : rows(b)) whole += e.path.size() > 4 && e.path.compare(e.path.size() - 4, 4, ".mp4") == 0;
+            return whole == kFiles - 1;
+        }, 10);
+        check(shown, tag + "finished files appear in the open folder by themselves",
+              std::to_string(atFirst) + " rows at first, " + std::to_string(rows(b).size()) + " at the end");
+    }
+    // Stop, chosen by the user, says the files are deleted: a new folder still goes.
+    {
+        fs::remove_all(out, ec);
+        Browser b;
+        b.setDownloadDir(out.string());
+        b.startDownload(base + "/nt-season", "nt-season", true);
+        const bool some = pumpUntil(b, [&] { return !b.downloadActive() || !files(false).empty(); }, 60) && b.downloadActive();
+        b.stopDownload();
+        pumpUntil(b, [&] { return !b.downloadActive(); }, 30);
+        b.shutdownDownloads();
+        check(some && !fs::exists(dst), tag + "Stop chosen by the user still removes the new folder");
+    }
+    fs::remove_all(out, ec);
+    fs::remove_all(src, ec);
 }
 
 void downloadTests(const Target& t) {
@@ -5169,6 +5380,10 @@ int main(int argc, char** argv) {
     });
     section("download", "downloads", [&] {
         for (const char* id : five) downloadTests(target(id));
+        bigFileMemoryTest();
+        for (const char* id : {"smb-guest", "sftp"}) {
+            if (have(id)) folderWhileDownloadingTests(target(id));
+        }
         if (have("smb-guest")) hostileNameTests();
     });
     section("robust", "reading, failures, everything at once", [&] {
