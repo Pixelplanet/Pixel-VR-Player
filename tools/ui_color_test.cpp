@@ -11,6 +11,8 @@
 // the controller's reading order and the new screen's dashed tile.
 //
 // Also: the performance overlay's layers (gfx/stats_layer.hpp): the window round its text, the layer budget.
+// Also: the Downloads list's pure state logic (ui/downloads_model.hpp): what a folder job's row
+// counts, what its files' rows say, and the flat row list of jobs and open folders.
 //
 //   ui_color_test [font dir]   (default: the source tree's assets/fonts)
 
@@ -25,6 +27,7 @@
 #include "gfx/ui_text_measure.hpp"
 #include "gfx/ui_tokens.hpp"
 #include "plugins/plugin_host.hpp"
+#include "ui/downloads_model.hpp"
 #include "ui/settings_layout.hpp"
 #include "ui/settings_menu.hpp"
 #include "ui/settings_picker.hpp"
@@ -695,8 +698,124 @@ void dockLayoutChecks() {
           "strip: its cover, title zone and buttons stay inside the narrow dock");
 }
 
+// The Downloads list's pure state logic (ui/downloads_model.hpp): a folder job's row counts every
+// file that was not stopped, says "Paused" when only paused files are left and "12 of 14 files"
+// when the run ended with files passed over; a file's row shows its name (the path inside the
+// folder when it sits in a subfolder) and its state; the flat row list holds a job's row and,
+// while the folder is open, its files' rows under it.
+void downloadsModelChecks() {
+    namespace dm = pixelvr::dlmodel;
+    using pixelvr::Browser;
+    auto file = [](const char* rel, long long size, int state) {
+        Browser::DownloadFile f;
+        f.rel = rel;
+        const std::string r(rel);
+        const std::size_t slash = r.find_last_of('/');
+        f.name = slash == std::string::npos ? r : r.substr(slash + 1);
+        f.size = size;
+        f.state = state;
+        return f;
+    };
+    // A folder job of 14 files: 12 done (100 bytes each), 2 stopped.
+    Browser::DownloadJob job;
+    job.isDir = true;
+    job.state = 1;
+    for (int i = 0; i < 12; ++i) job.files.push_back(file(("f" + std::to_string(i) + ".mp4").c_str(), 100, Browser::kFileDone));
+    job.files.push_back(file("sub/a.mp4", 100, Browser::kFileStopped));
+    job.files.push_back(file("sub/b.mp4", 100, Browser::kFileStopped));
+    const dm::FolderCount c = dm::countFolder(job);
+    check(c.listed && c.total == 14 && c.done == 12 && c.stopped == 2 && c.failed == 0 && c.paused == 0 && c.active == 0 && c.waiting == 0,
+          "downloads: a folder row counts every file, the stopped ones apart");
+    check(c.bytes == 1200 && c.totalBytes == 1200, "downloads: the stopped files leave the byte count too");
+    check(dm::folderDetail(job, c, false) == "12 of 14 files", "downloads: done with files passed over: \"12 of 14 files\"");
+    check(dm::folderRunState(job, c, false) == 1, "downloads: a finished folder keeps its own state");
+
+    // A single file job and a folder whose listing failed: no file counts, no detail line.
+    Browser::DownloadJob single;
+    single.isDir = false;
+    single.state = 1;
+    const dm::FolderCount cs = dm::countFolder(single);
+    check(!cs.listed && cs.total == 0 && dm::folderDetail(single, cs, false).empty(), "downloads: a single file has no folder counts");
+    Browser::DownloadJob unlisted = job;
+    unlisted.files.clear();
+    unlisted.listFailed = true;
+    const dm::FolderCount cu = dm::countFolder(unlisted);
+    check(!cu.listed && dm::folderDetail(unlisted, cu, false).empty(), "downloads: a failed listing falls back to the byte progress");
+
+    // While it runs: waiting files keep the folder downloading; only paused files left make it
+    // "Paused" (not done); the whole folder paused says so too.
+    Browser::DownloadJob run;
+    run.isDir = true;
+    run.state = 0;
+    run.files.push_back(file("a.mp4", 100, Browser::kFileDone));
+    run.files.push_back(file("b.mp4", 100, Browser::kFileWaiting));
+    run.files.push_back(file("c.mp4", 100, Browser::kFilePaused));
+    const dm::FolderCount cr = dm::countFolder(run);
+    check(dm::folderRunState(run, cr, false) == dm::kFolderDownloading && dm::folderDetail(run, cr, false).empty(),
+          "downloads: a waiting file keeps the folder downloading");
+    check(!dm::folderPausedOnly(run, false), "downloads: not paused while a file waits");
+    run.files[1].state = Browser::kFilePaused;
+    const dm::FolderCount cp = dm::countFolder(run);
+    check(cp.waiting == 0 && cp.paused == 2 && dm::folderRunState(run, cp, false) == dm::kFolderPausedOnly &&
+              dm::folderPausedOnly(run, false) && dm::folderDetail(run, cp, false) == "Paused",
+          "downloads: only paused files left: the folder is \"Paused\", not done");
+    check(dm::folderRunState(run, cp, true) == dm::kFolderPausedOnly, "downloads: the whole folder paused says so too");
+    run.files[1].state = Browser::kFileActive;
+    const dm::FolderCount ca = dm::countFolder(run);
+    check(dm::folderRunState(run, ca, false) == dm::kFolderDownloading && !dm::folderPausedOnly(run, false),
+          "downloads: a file transferring keeps the folder downloading");
+    run.state = 1;
+    check(dm::folderRunState(run, ca, true) == 1 && dm::folderDetail(run, ca, true).empty(),
+          "downloads: a finished folder is never \"Paused\"");
+
+    // A file row's name and state text.
+    check(dm::fileDisplayName(file("b.mp4", 1, 0)) == "b.mp4" && dm::fileDisplayName(file("sub/b.mp4", 1, 0)) == "sub/b.mp4",
+          "downloads: a file in a subfolder shows its path inside the folder");
+    check(dm::fileStateText(file("a", 0, Browser::kFileWaiting), 0) == "Waiting" &&
+              dm::fileStateText(file("a", 200, Browser::kFileActive), 50) == "25%" &&
+              dm::fileStateText(file("a", 200, Browser::kFileActive), 250) == "100%" &&
+              dm::fileStateText(file("a", 0, Browser::kFileActive), 0) == "Downloading" &&
+              dm::fileStateText(file("a", 1, Browser::kFilePaused), 0) == "Paused" &&
+              dm::fileStateText(file("a", 1, Browser::kFileDone), 0) == "Done" &&
+              dm::fileStateText(file("a", 1, Browser::kFileStopped), 0) == "Stopped" &&
+              dm::fileStateText(file("a", 1, Browser::kFileFailed), 0) == "Failed",
+          "downloads: a file row says Waiting, a percentage (held at 100), Paused, Done, Stopped, Failed");
+
+    // The flat row list: every job's row, then its files' rows while the folder is open. A failed
+    // listing and a single file never get file rows.
+    std::vector<Browser::DownloadJob> jobs;
+    jobs.push_back(job);       // 0: a folder of 14 files
+    jobs.push_back(single);    // 1: a single file
+    jobs.push_back(unlisted);  // 2: a folder whose listing failed
+    auto rows = dm::buildRows(jobs, [](int) { return false; });
+    check(rows.size() == 3 && rows[0].job == 0 && rows[0].file == -1 && rows[1].job == 1 && rows[2].job == 2,
+          "downloads: closed, the list is one row per job");
+    rows = dm::buildRows(jobs, [](int j) { return j == 0; });
+    bool order = rows.size() == 3 + 14;
+    for (int i = 0; order && i < 14; ++i) order = rows[static_cast<std::size_t>(1 + i)].job == 0 && rows[static_cast<std::size_t>(1 + i)].file == i;
+    check(order && rows[15].job == 1 && rows[15].file == -1 && rows[16].job == 2,
+          "downloads: an open folder's files sit under its row, then the next job");
+    rows = dm::buildRows(jobs, [](int j) { return j == 1 || j == 2; });
+    check(rows.size() == 3, "downloads: a single file and a failed listing never open file rows");
+    rows = dm::buildRows(jobs, [](int) { return true; });
+    check(rows.size() == 3 + 14, "downloads: only the listed folder opens");
+
+    // A large folder: building its rows stays cheap (the renderer draws only the visible ones).
+    {
+        std::vector<Browser::DownloadJob> many(1, job);
+        many[0].files.clear();
+        for (int i = 0; i < 1000; ++i) many[0].files.push_back(file(("f" + std::to_string(i) + ".mp4").c_str(), 100, Browser::kFileWaiting));
+        const auto t0 = std::chrono::steady_clock::now();
+        std::size_t n = 0;
+        for (int k = 0; k < 100; ++k) n += dm::buildRows(many, [](int) { return true; }).size();
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / 100.0;
+        check(n == 100 * 1001 && ms < 50.0, "downloads: 1000 file rows build in a fraction of a frame");
+    }
+}
+
 int main(int argc, char** argv) {
     dockLayoutChecks();
+    downloadsModelChecks();
     char tmpl[] = "/tmp/pvr-colour-test-XXXXXX";
     const char* home = mkdtemp(tmpl);
     if (!home) {
