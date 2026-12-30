@@ -892,6 +892,13 @@ void downloadsModelChecks() {
           "downloads: a short name is shown whole");
     check(dm::fitName(std::string(45, 'y')) == std::string(29, 'y') + "~" && dm::fitName(std::string(45, 'y'), 10) == std::string(9, 'y') + "~",
           "downloads: a long name is cut before the question is built");
+    // The cut never splits a UTF-8 character: it backs off to the character's first byte.
+    check(dm::fitName("Sommerurlaub an der Ostsee für alle") == "Sommerurlaub an der Ostsee f~",
+          "downloads: a name is cut before a multi-byte character (ü), not inside it");
+    check(dm::fitName(std::string(28, 'a') + "\xE2\x82\xAC" + "x") == std::string(28, 'a') + "~",
+          "downloads: a cut inside a three-byte character backs off to its start");
+    check(dm::fitName(std::string(29, 'a') + "\xC3\xBC" + "x") == std::string(29, 'a') + "~",
+          "downloads: a cut just before a multi-byte character keeps the whole prefix");
 }
 
 int main(int argc, char** argv) {

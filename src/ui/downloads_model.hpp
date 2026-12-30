@@ -161,9 +161,13 @@ inline bool jobRetryable(const Browser::DownloadJob& j) {
 
 // A name as a question shows it: cut to `max` bytes so the sentence after it still fits at every
 // text size (a long name would push the part that says what happens to the files off the panel).
+// Never mid-character: a cut landing on a UTF-8 continuation byte backs off to the character's
+// first byte (a half-cut ü would show as Ã).
 inline std::string fitName(const std::string& name, std::size_t max = 30) {
     if (name.size() <= max) return name;
-    return name.substr(0, max - 1) + "~";
+    std::size_t cut = max - 1;
+    while (cut > 0 && (static_cast<unsigned char>(name[cut]) & 0xC0) == 0x80) --cut;
+    return name.substr(0, cut) + "~";
 }
 
 // The rows as they are shown, in order: every job, then its files while it is open.

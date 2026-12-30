@@ -4575,7 +4575,12 @@ Browser::Result Browser::poll(std::string& playPath) {
 
 std::string Browser::downloadText() const {
     const long long b = dlBytes_.load();
-    const long long t = dlTotal_.load();
+    // The total as the folder's row counts it (dlmodel::folderRowTotal: the files that were not
+    // stopped) — the line says the same percentage and ETA as the row on the same page, not one
+    // that still counts the stopped files. A single file / an unlisted folder keeps its own total.
+    long long t = dlTotal_.load();
+    if (dlActiveJob_ >= 0 && dlActiveJob_ < static_cast<int>(dlJobs_.size()))
+        t = dlmodel::folderRowTotal(dlJobs_[static_cast<std::size_t>(dlActiveJob_)]);
     std::string n = dlName_;
     if (n.size() > 24) n = n.substr(0, 23) + "~";
     std::string s = n + "  ";

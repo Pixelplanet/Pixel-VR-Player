@@ -1484,6 +1484,19 @@ void folderFileTests(const Target& t) {
         std::error_code pe;
         const bool partGone = flying.empty() || !fs::exists(dst / (flying + ".part"), pe);
         check(stoppedOk && partGone, tag + "a file stopped on its row: only its unfinished part goes");
+        // The status line totals like the row: with a file stopped, the files that were not stopped
+        // (3 x 64 MB), not the whole folder (4 x 64 MB) — the same percentage the row shows.
+        bool lineTotal = false;
+        if (stoppedOk) {
+            lineTotal = pumpUntil(b, [&] {
+                const Browser::DownloadJob* j = curJob(b);
+                if (j == nullptr) return false;  // (the run ended before the line was read)
+                const dlmodel::FolderCount fc = dlmodel::countFolder(*j);
+                if (fc.stopped == 0) return false;
+                return b.status().find("/192 MB") != std::string::npos;
+            }, 10);
+        }
+        check(lineTotal, tag + "the status line totals the files that were not stopped, like the row");
         const bool ended = waitRunEnd(b, 180);
         const Browser::DownloadJob* jf = jobOf(b, uri);
         bool counts = ended && jf != nullptr && jf->state == 1 && jf->filesStopped == 1 && jf->filesDone == 3;
