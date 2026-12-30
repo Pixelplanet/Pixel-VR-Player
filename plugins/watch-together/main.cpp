@@ -173,7 +173,7 @@ class Plugin {
 public:
     Plugin() {
         strict_ = getenv("WATCH_TOGETHER_STRICT") != nullptr;  // test hook: only tightens
-        out_.line("{\"type\":\"hello\",\"api\":1,\"name\":\"Watch Together\",\"version\":\"0.1.1\"}");
+        out_.line("{\"type\":\"hello\",\"api\":1,\"name\":\"Watch Together\",\"version\":\"0.1.2\"}");
     }
 
     int run() {
@@ -283,6 +283,8 @@ private:
                     if (i >= 0 && i < 8 && static_cast<size_t>(i) >= screens_.size()) screens_.resize(i + 1);
                 }
             }
+        } else if (type == "shutdown") {
+            exiting_ = true;  // (switched off, updated, the player closes: it waits for us)
         } else if (type == "app.state") {
             const Value* w = m.get("worn");
             if (w && w->type == Value::Type::Bool) appWorn_ = w->boolean;

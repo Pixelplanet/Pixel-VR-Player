@@ -173,6 +173,10 @@ bool PluginHost::Plugin::hasPermission(const std::string& perm) const {
     return std::find(permissions.begin(), permissions.end(), perm) != permissions.end();
 }
 
+// A package being unpacked: a folder next to the plugins (the same disk), never listed as one.
+static constexpr const char* kStagingPrefix = ".install-";
+static bool isStaging(const fs::path& f) { return f.filename().string().rfind(kStagingPrefix, 0) == 0; }
+
 PluginHost::~PluginHost() {
     shutdownAll();
     stopWorker();
@@ -362,6 +366,12 @@ std::string PluginHost::sanitizePath(const std::string& path) {
 
 void PluginHost::init() {
     initialised_ = true;
+    std::error_code ec;
+    std::vector<fs::path> left;  // of an install the player did not survive
+    for (const auto& e : fs::directory_iterator(pluginsDir(), ec)) {
+        if (isStaging(e.path())) left.push_back(e.path());
+    }
+    for (const fs::path& f : left) fs::remove_all(f, ec);
     rescan();
     loadConfig();
 }
@@ -370,7 +380,7 @@ void PluginHost::rescan() {
     std::vector<Plugin> found;
     std::error_code ec;
     for (const auto& e : fs::directory_iterator(pluginsDir(), ec)) {
-        if (!e.is_directory(ec)) continue;
+        if (!e.is_directory(ec) || isStaging(e.path())) continue;
         Plugin p;
         loadManifest(e.path().string(), p);
         found.push_back(std::move(p));
@@ -1036,6 +1046,9 @@ void PluginHost::update(const std::vector<PluginScreenSnapshot>& screens, const 
     broadcastScreens();
     deliverFileResults();
 
+    stepRemovals();
+    stepInstall();
+
     // Processes.
     for (Plugin& p : plugins_) {
         if (p.pid <= 0) {
@@ -1061,15 +1074,21 @@ void PluginHost::update(const std::vector<PluginScreenSnapshot>& screens, const 
 
 void PluginHost::shutdownAll() {
     stopWorker();
+    installQueue_.clear();
+    if (install_) {  // (not finished: the old version stays)
+        if (install_->thread.joinable()) install_->thread.join();
+        std::error_code ec;
+        if (!install_->staging.empty()) fs::remove_all(install_->staging, ec);
+        install_.reset();
+    }
     bool any = false;
     for (Plugin& p : plugins_) {
         if (p.pid <= 0) continue;
         stop(p, false);
         any = true;
     }
-    if (!any) return;
     const auto start = Clock::now();
-    for (;;) {
+    while (any) {
         bool alive = false;
         const auto now = Clock::now();
         for (Plugin& p : plugins_) {
@@ -1088,25 +1107,21 @@ void PluginHost::shutdownAll() {
         if (!alive) break;
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
+    stepRemovals();
 }
 
-bool PluginHost::installPackage(const std::string& file, std::string& message) {
+void PluginHost::install(const std::string& file) { installQueue_.push_back(file); }
+
+// On the install's thread: into a folder of its own, checked, nothing of it run.
+void PluginHost::unpack(Install& in) {
     std::error_code ec;
+    auto fail = [&](const std::string& why) { in.why = why; };
     fs::create_directories(pluginsDir(), ec);
-    std::string tmpl = pluginsDir() + "/.install-XXXXXX";
-    if (!mkdtemp(tmpl.data())) {
-        message = "Cannot install: no room for a temporary folder";
-        return false;
-    }
-    const std::string staging = tmpl;
-    auto fail = [&](const std::string& why) {
-        fs::remove_all(staging, ec);
-        message = "Cannot install the plugin: " + why;
-        PIXELVR_LOG_WARN("Plugin install %s: %s", log::shown(file).c_str(), why.c_str());
-        return false;
-    };
+    std::string tmpl = pluginsDir() + "/" + kStagingPrefix + "XXXXXX";
+    if (!mkdtemp(tmpl.data())) return fail("no room for a temporary folder");
+    in.staging = tmpl;
     // GNU tar refuses absolute and ".." member names; links are rejected below.
-    std::vector<std::string> argStore = {"tar", "-xzf", file, "-C", staging, "--no-same-owner"};
+    std::vector<std::string> argStore = {"tar", "-xzf", in.file, "-C", in.staging, "--no-same-owner"};
     std::vector<char*> argv;
     for (std::string& a : argStore) argv.push_back(a.data());
     argv.push_back(nullptr);
@@ -1122,69 +1137,114 @@ bool PluginHost::installPackage(const std::string& file, std::string& message) {
     while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {
     }
     if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) return fail("not a valid .pvrplugin file");
-    std::string dir;
     int found = 0;
-    for (const auto& e : fs::directory_iterator(staging, ec)) {
+    for (const auto& e : fs::directory_iterator(in.staging, ec)) {
         if (e.is_directory(ec) && !e.is_symlink(ec) && fs::exists(e.path() / "plugin.json", ec)) {
-            dir = e.path().string();
+            in.dir = e.path().string();
             ++found;
         }
     }
     if (found != 1) return fail("the package must contain exactly one plugin folder");
     {
         int top = 0;  // ... and nothing else (e.g. stripped absolute paths)
-        for (const auto& e : fs::directory_iterator(staging, ec)) {
+        for (const auto& e : fs::directory_iterator(in.staging, ec)) {
             (void)e;
             ++top;
         }
         if (top != 1) return fail("the package must contain only the plugin folder");
     }
-    for (const auto& e : fs::recursive_directory_iterator(staging, ec)) {
+    for (const auto& e : fs::recursive_directory_iterator(in.staging, ec)) {
         if (e.is_symlink(ec)) return fail("the package contains links");
     }
-    Plugin probe;
-    loadManifest(dir, probe);
-    if (!probe.manifestError.empty()) return fail(probe.manifestError);
+    loadManifest(in.dir, in.probe);
+    if (!in.probe.manifestError.empty()) return fail(in.probe.manifestError);
+}
 
-    // Stop a running older version and wait for it (up to ~3 s).
-    for (Plugin& p : plugins_) {
-        if (p.id != probe.id || p.pid <= 0) continue;
-        stop(p, false);
-        const auto t0 = Clock::now();
-        while (p.pid > 0) {
-            flush(p);
-            readFrom(p);
-            const auto waited = Clock::now() - t0;
-            if (waited > std::chrono::seconds(2)) kill(-p.pid, SIGTERM);
-            if (waited > std::chrono::seconds(3)) {
-                kill(-p.pid, SIGKILL);
-                waitpid(p.pid, nullptr, 0);
-            }
-            reap(p);
-            std::this_thread::sleep_for(std::chrono::milliseconds(20));
-        }
+// Once per frame, before the processes: a plugin that is being replaced is not started again in between.
+void PluginHost::stepInstall() {
+    if (!install_) {
+        if (installQueue_.empty()) return;
+        install_ = std::make_unique<Install>();
+        install_->file = std::move(installQueue_.front());
+        installQueue_.pop_front();
+        Install* in = install_.get();
+        in->thread = std::thread([in] {
+            unpack(*in);
+            in->unpacked = true;
+        });
+        return;
     }
-    std::string target = pluginsDir() + "/" + probe.id;
+    Install& in = *install_;
+    if (!in.unpacked) return;
+    if (in.thread.joinable()) in.thread.join();
+    if (in.why.empty()) {
+        // The running older version stops first (update() ends it if it does not within 3 s).
+        bool running = false;
+        for (Plugin& p : plugins_) {
+            if (p.id != in.probe.id || p.pid <= 0) continue;
+            stop(p, false);
+            running = true;
+        }
+        if (running) return;
+    }
+    std::string message;
+    const bool ok = in.why.empty() && place(in, message);
+    if (!ok) {
+        message = "Cannot install the plugin: " + in.why;
+        PIXELVR_LOG_WARN("Plugin install %s: %s", log::shown(in.file).c_str(), in.why.c_str());
+    }
+    std::error_code ec;
+    if (!in.staging.empty()) fs::remove_all(in.staging, ec);
+    install_.reset();
+    done_.push_back({message, ok});
+}
+
+bool PluginHost::place(Install& in, std::string& message) {
+    std::error_code ec;
+    std::string target = pluginsDir() + "/" + in.probe.id;
+    bool had = false;
     for (const Plugin& p : plugins_) {
-        if (p.id == probe.id) target = p.dir;  // e.g. copied in by hand under another folder name
+        if (p.id != in.probe.id) continue;
+        target = p.dir;  // e.g. copied in by hand under another folder name
+        had = true;
     }
     fs::remove_all(target + ".old", ec);
     if (fs::exists(target, ec)) fs::rename(target, target + ".old", ec);
-    fs::rename(dir, target, ec);
+    fs::rename(in.dir, target, ec);
     if (ec) {
-        std::error_code ec2;
-        fs::rename(target + ".old", target, ec2);  // put the old version back
-        return fail(ec.message());
+        in.why = ec.message();
+        fs::rename(target + ".old", target, ec);  // put the old version back
+        return false;
     }
     fs::remove_all(target + ".old", ec);
-    fs::remove_all(staging, ec);
     rescan();
-    bool enabled = false;
-    for (const Plugin& p : plugins_) enabled = enabled || (p.id == probe.id && p.enabled);
-    message = "Installed " + probe.name + " " + probe.version +
-              (enabled ? ". It restarts with the new version." : ". Turn it on with its switch.");
-    PIXELVR_LOG_INFO("Plugin %s %s installed from %s", probe.id.c_str(), probe.version.c_str(), log::shown(file).c_str());
+    message = had ? "Updated " + in.probe.name + " to " + in.probe.version + "."
+                  : "Installed " + in.probe.name + " " + in.probe.version + ". Turn it on with its switch.";
+    PIXELVR_LOG_INFO("Plugin %s %s installed from %s", in.probe.id.c_str(), in.probe.version.c_str(), log::shown(in.file).c_str());
     return true;
+}
+
+bool PluginHost::takeResult(std::string& message, bool& ok) {
+    if (done_.empty()) return false;
+    message = std::move(done_.front().message);
+    ok = done_.front().ok;
+    done_.pop_front();
+    return true;
+}
+
+std::string PluginHost::busy(const std::string& id) const {
+    if (std::find(removing_.begin(), removing_.end(), id) != removing_.end()) return "Removing...";
+    auto packageId = [&](const std::string& file) {  // (known for the files the plugin pages list)
+        const auto it = packageCache_.find(file);
+        return it != packageCache_.end() ? it->second.id : std::string();
+    };
+    bool installing = install_ && (install_->unpacked ? install_->probe.id == id : packageId(install_->file) == id);
+    for (const std::string& f : installQueue_) installing = installing || packageId(f) == id;
+    if (!installing) return {};
+    for (const Plugin& p : plugins_) {
+        if (p.id == id) return "Updating...";
+    }
+    return "Installing...";
 }
 
 bool PluginHost::probePackage(const std::string& file, PackageInfo& out) {
@@ -1247,38 +1307,37 @@ int PluginHost::compareVersions(const std::string& a, const std::string& b) {
     return 0;
 }
 
-bool PluginHost::uninstall(int idx, std::string& message) {
-    if (idx < 0 || idx >= static_cast<int>(plugins_.size())) return false;
+void PluginHost::uninstall(int idx) {
+    if (idx < 0 || idx >= static_cast<int>(plugins_.size())) return;
     Plugin& p = plugins_[static_cast<size_t>(idx)];
-    const std::string name = p.name, dir = p.dir, id = p.id;
+    if (std::find(removing_.begin(), removing_.end(), p.id) != removing_.end()) return;
+    removing_.push_back(p.id);
     p.enabled = false;
-    if (p.pid > 0) {
-        stop(p, false);  // lets it stop its devices first
-        const auto t0 = Clock::now();
-        while (p.pid > 0) {
-            flush(p);
-            readFrom(p);
-            const auto waited = Clock::now() - t0;
-            if (waited > std::chrono::seconds(2)) kill(-p.pid, SIGTERM);
-            if (waited > std::chrono::seconds(3)) {
-                kill(-p.pid, SIGKILL);
-                waitpid(p.pid, nullptr, 0);
-            }
-            reap(p);
-            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    stop(p, false);  // lets it stop its devices first
+}
+
+void PluginHost::stepRemovals() {
+    for (size_t k = 0; k < removing_.size();) {
+        const std::string id = removing_[k];
+        const auto p = std::find_if(plugins_.begin(), plugins_.end(), [&](const Plugin& q) { return q.id == id; });
+        if (p != plugins_.end() && p->pid > 0) {
+            ++k;
+            continue;
         }
+        removing_.erase(removing_.begin() + static_cast<long>(k));
+        if (p == plugins_.end()) continue;
+        const std::string name = p->name, dir = p->dir;
+        std::error_code ec;
+        fs::remove_all(dir, ec);
+        rescan();
+        saveConfig();
+        if (ec) {
+            done_.push_back({"Could not remove " + name + ": " + ec.message(), false});
+            continue;
+        }
+        PIXELVR_LOG_INFO("Plugin %s removed (%s)", id.c_str(), log::shown(dir).c_str());
+        done_.push_back({"Removed " + name + ".", true});
     }
-    std::error_code ec;
-    fs::remove_all(dir, ec);
-    rescan();
-    saveConfig();
-    if (ec) {
-        message = "Could not remove " + name + ": " + ec.message();
-        return false;
-    }
-    message = "Removed " + name + ".";
-    PIXELVR_LOG_INFO("Plugin %s removed (%s)", id.c_str(), log::shown(dir).c_str());
-    return true;
 }
 
 void PluginHost::setEnabled(int idx, bool on) {

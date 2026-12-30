@@ -5,6 +5,8 @@
 // emits events to the plugins allowed to see them and never blocks on them.
 
 #include <array>
+#include <memory>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
@@ -114,9 +116,14 @@ public:
     // Unpacks a .pvrplugin (gzip tar with one plugin folder) into the plugins
     // folder, replacing an older version (stopped first; it restarts if it was
     // on). Never runs the plugin: a new one stays off until the user enables it.
-    bool installPackage(const std::string& file, std::string& message);
+    // Both only start the work: update() goes on with it (unpacking on a thread, no waiting for the old
+    // process), takeResult() has the outcome.
+    void install(const std::string& file);
     // Stops the plugin (as on install) and deletes its folder.
-    bool uninstall(int idx, std::string& message);
+    void uninstall(int idx);
+    bool takeResult(std::string& message, bool& ok);
+    // What is being done to this plugin: "Updating...", "Installing...", "Removing..."; "" = nothing.
+    std::string busy(const std::string& id) const;
     // Reads a package's plugin.json (id, name, version) without installing it; cached per file.
     struct PackageInfo {
         std::string id, name, version;
@@ -210,8 +217,27 @@ private:
     bool canSee(const Plugin& p, int screen) const;  // vault rule
     std::string settingsJson(const Plugin& p) const;
 
+    struct Install {
+        std::string file, staging, dir, why;  // why: it can not be installed
+        Plugin probe;                         // the package's manifest
+        std::thread thread;
+        std::atomic<bool> unpacked{false};    // the thread is done: the fields above may be read
+    };
+    static void unpack(Install& in);
+    void stepInstall();
+    void stepRemovals();
+    bool place(Install& in, std::string& message);  // puts the unpacked version into the plugins folder
+
     std::vector<Plugin> plugins_;
     std::map<std::string, PackageInfo> packageCache_;
+    std::unique_ptr<Install> install_;  // one at a time
+    std::deque<std::string> installQueue_;
+    std::vector<std::string> removing_;  // ids; their folder goes once the process is gone
+    struct Result {
+        std::string message;
+        bool ok;
+    };
+    std::deque<Result> done_;
     std::vector<ScreenTrack> tracks_;
     PluginAppSnapshot app_;
     bool appKnown_ = false;

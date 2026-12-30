@@ -7769,14 +7769,11 @@ int App::freeScreenSlot() const {
 }
 
 void App::installPlugin(const std::string& file) {
-    std::string message;
-    const bool ok = plugins_.installPackage(file, message);
-    PIXELVR_LOG_INFO("Plugin install: %s", log::shown(message).c_str());
-    // The result under Plugins & Logs (no floating text): the new plugin is listed there, still off.
+    plugins_.install(file);  // (goes on in the background: updatePlugins() has the result)
+    // Under Plugins & Logs (no floating text): a new plugin is listed there, still off.
     browser_.setOpen(false);
-    settings_.openPluginsPage();
-    settings_.showPluginNotice(message);
-    (void)ok;
+    if (!settings_.isOpen() || !settings_.onInstalledPluginPage()) settings_.openPluginsPage();
+    else settings_.refresh();
 }
 
 void App::updatePlugins() {
@@ -7874,6 +7871,12 @@ void App::updatePlugins() {
                 settings_.showPluginNotice(error);
             }
         }
+    }
+    bool ok = false;
+    while (plugins_.takeResult(n, ok)) {  // installed, updated, removed
+        PIXELVR_LOG_INFO("Plugins: %s", log::shown(n).c_str());
+        settings_.showPluginNotice(n);
+        if (!(settings_.isOpen() && settings_.onPluginPage())) renderer_.setDockHint(n, 5.0f);
     }
     while (plugins_.takeNotice(n)) {
         // On the plugin pages' status line, and above the control panel (no floating text).
@@ -8825,10 +8828,8 @@ void App::askPluginDelete(int idx) {
                    const auto& now = plugins_.plugins();  // (the list may have changed meanwhile)
                    for (size_t k = 0; k < now.size(); ++k) {
                        if (now[k].id != id) continue;
-                       std::string message;
-                       plugins_.uninstall(static_cast<int>(k), message);
+                       plugins_.uninstall(static_cast<int>(k));
                        settings_.openPluginsPage();
-                       settings_.showPluginNotice(message);
                        break;
                    }
                });
@@ -14199,7 +14200,11 @@ int App::run() {
                     const int idx = setRows[static_cast<size_t>(hovered)].data;
                     switch (renderer_.settingsSegmentHovered()) {
                         case 1: settings_.pluginToggle(idx); break;
-                        case 4: settings_.openPluginUpdate(idx); break;  // the green update icon
+                        case 4:  // the green Update button
+                            if (settings_.pressPluginUpdate(idx) == SettingsMenu::Action::InstallPluginPackage) {
+                                installPlugin(settings_.pluginPackageToInstall());
+                            }
+                            break;
                         case 3: askPluginDelete(idx); break;
                         default: settings_.pluginEdit(idx); break;  // Edit, or the name / status
                     }

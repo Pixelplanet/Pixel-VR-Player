@@ -152,14 +152,6 @@ const std::vector<PluginHost::Plugin>& pluginList(const PluginHost* host) {
     return host ? host->plugins() : none;
 }
 
-bool updateOffered(const PluginRepo* repo, const PluginHost::Plugin& p) {
-    if (!repo) return false;
-    for (const auto& e : repo->entries()) {
-        if (e.id == p.id && PluginHost::compareVersions(e.version, p.version) > 0) return true;
-    }
-    return false;
-}
-
 } // namespace
 
 SettingsMenu::SettingsMenu() {
@@ -804,7 +796,7 @@ void SettingsMenu::refresh() {
                 const PluginRepo::Entry& e = entries[ei];
                 bool have = false;
                 for (const auto& pl : list) have = have || pl.id == e.id;
-                if (have) continue;  // installed ones are under Plugins & Logs (updates: the green arrow)
+                if (have) continue;  // installed ones are under Plugins & Logs (updates: their Update button)
                 Row r{e.name, repo_->downloading(e.id) ? std::string("Downloading...") : (e.summary.empty() ? e.description : e.summary),
                       Action::OpenStorePlugin};
                 r.data = static_cast<int>(ei);
@@ -819,7 +811,7 @@ void SettingsMenu::refresh() {
                 } else {
                     para("You have every available plugin installed", true);
                     para("New plugins show up here as soon as they are published. Updates for your plugins");
-                    para("appear as a **green arrow** on their row under Plugins & Logs.");
+                    para("get a green **Update** button under Plugins & Logs.");
                     para("");
                     para("Missing a plugin? Request it at **github.com/Pixelplanet/Pixel-VR-Player-Plugins**");
                 }
@@ -955,7 +947,8 @@ void SettingsMenu::refresh() {
         }
         const PluginHost::Plugin& p = list[static_cast<size_t>(pluginIdx_)];
         title_ = pluginsTitle() + " > " + p.name + (p.version.empty() ? "" : " " + p.version);
-        status_ = p.status + (p.description.empty() ? "" : "  |  " + p.description);
+        const std::string busy = plugins_->busy(p.id);
+        status_ = (busy.empty() ? p.status : busy) + (p.description.empty() ? "" : "  |  " + p.description);
         std::vector<Row> lines;
         if (!p.manifestError.empty()) {
             lines.push_back({"Cannot run: " + p.manifestError, "", Action::None, false});
@@ -966,8 +959,11 @@ void SettingsMenu::refresh() {
             en.options = {"switch"};
             en.stepIdx = p.enabled ? 1 : 0;
             lines.push_back(en);
-            if (updateOffered(repo_, p)) {
-                Row up{"Update Available", "See What Is New", Action::OpenPluginUpdate};
+            findPluginPackages();
+            if (const PluginUpdate u = pluginUpdate(pluginIdx_); !u.version.empty()) {
+                Row up{"Version " + u.version + " Is Available", u.package < 0 ? "See What Is New" : "Update",
+                       u.package < 0 ? Action::OpenPluginUpdate : Action::InstallPluginPackage};
+                up.data = u.package;
                 up.options = {"button"};
                 lines.push_back(up);
             }
@@ -1246,26 +1242,99 @@ void SettingsMenu::refresh() {
     fixListSelection();
 }
 
-// One row per installed plugin, then one per package waiting in the download folders. As lines of the plugin
-// list, or as rows of Plugins & Logs: more than it has room for become one row that opens the list.
+void SettingsMenu::findPluginPackages() {
+    pluginPackages_.clear();
+    if (!plugins_) return;
+    std::vector<std::string> roots{downloadDir()}, files;
+    if (const char* home = std::getenv("HOME")) roots.push_back(std::string(home) + "/Downloads");
+    auto isPkg = [](const std::filesystem::path& f) {
+        std::string e = f.extension().string();
+        for (char& c : e) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        return e == ".pvrplugin";
+    };
+    for (size_t r = 0; r < roots.size(); ++r) {  // the folders and their subfolders
+        if (std::find(roots.begin(), roots.begin() + static_cast<long>(r), roots[r]) != roots.begin() + static_cast<long>(r)) continue;
+        std::error_code ec;
+        for (const auto& e : std::filesystem::directory_iterator(roots[r], ec)) {
+            std::error_code ec2;
+            if (e.is_regular_file(ec2) && isPkg(e.path())) files.push_back(e.path().string());
+            if (e.is_directory(ec2)) {
+                for (const auto& f : std::filesystem::directory_iterator(e.path(), ec2)) {
+                    std::error_code ec3;
+                    if (f.is_regular_file(ec3) && isPkg(f.path())) files.push_back(f.path().string());
+                }
+            }
+        }
+    }
+    std::sort(files.begin(), files.end());
+    for (const std::string& file : files) {
+        PluginHost::PackageInfo info;
+        if (!plugins_->probePackage(file, info)) continue;  // not a readable package
+        const auto& list = plugins_->plugins();
+        if (std::any_of(list.begin(), list.end(), [&](const PluginHost::Plugin& p) {
+                return p.id == info.id && PluginHost::compareVersions(info.version, p.version) <= 0;
+            })) {
+            continue;  // installed
+        }
+        const auto same = std::find_if(pluginPackages_.begin(), pluginPackages_.end(),
+                                       [&](const PluginPackage& k) { return k.id == info.id; });
+        if (same == pluginPackages_.end()) pluginPackages_.push_back({file, info.id, info.name, info.version});
+        else if (PluginHost::compareVersions(info.version, same->version) > 0) *same = {file, info.id, info.name, info.version};
+    }
+}
+
+SettingsMenu::PluginUpdate SettingsMenu::pluginUpdate(int pluginIdx) const {
+    PluginUpdate u;
+    const auto& list = pluginList(plugins_);
+    if (pluginIdx < 0 || pluginIdx >= static_cast<int>(list.size())) return u;
+    const PluginHost::Plugin& p = list[static_cast<size_t>(pluginIdx)];
+    if (!plugins_->busy(p.id).empty()) return u;  // (being updated or removed)
+    for (size_t i = 0; i < pluginPackages_.size(); ++i) {
+        if (pluginPackages_[i].id == p.id) u = {pluginPackages_[i].version, static_cast<int>(i)};
+    }
+    if (repo_) {
+        for (const auto& e : repo_->entries()) {
+            if (e.id == p.id && PluginHost::compareVersions(e.version, u.version.empty() ? p.version : u.version) > 0) u = {e.version, -1};
+        }
+    }
+    return u;
+}
+
+SettingsMenu::Action SettingsMenu::pressPluginUpdate(int i) {
+    const PluginUpdate u = pluginUpdate(i);
+    if (u.version.empty()) return Action::None;
+    if (u.package < 0) {
+        openPluginUpdate(i);  // what is new, and the button that downloads it
+        return Action::OpenPluginUpdate;
+    }
+    pluginPackageToInstall_ = pluginPackages_[static_cast<size_t>(u.package)].file;
+    return Action::InstallPluginPackage;
+}
+
+// One row per installed plugin (with its Update button), then one per new plugin waiting in the download
+// folders. As lines of the plugin list, or as rows of Plugins & Logs: more than it has room for become one
+// row that opens the list.
 void SettingsMenu::addPluginRows(bool lines) {
     const auto& list = pluginList(plugins_);
-    int updates = 0;
+    findPluginPackages();
+    int updates = 0, fresh = 0;
     for (size_t i = 0; i < list.size(); ++i) {
         // (The name only: the version is in the plugin page's title.)
         Row r{list[i].name,
               list[i].enabled || !list[i].manifestError.empty() ? list[i].status : std::string("Off"), Action::OpenPlugin};
         r.data = static_cast<int>(i);
-        const bool update = updateOffered(repo_, list[i]);
-        if (update) {
+        const std::string busy = plugins_->busy(list[i].id);
+        if (!busy.empty()) r.value = busy;
+        const PluginUpdate update = pluginUpdate(static_cast<int>(i));
+        if (!update.version.empty()) {
             ++updates;
-            r.options = {"update"};  // (the green arrow)
+            r.options = {"update"};  // (the green Update button)
         }
         if (!lines) {
             // The note has the status again: beside a long name the row has no room for all of it.
             if (r.value.empty()) r.value = "On";
             r.note = r.value + (std::strchr(".!?", r.value.back()) ? " " : ". ") +
-                     (update ? "An update is available on the plugin's own page." : "Opens the plugin's own page.");
+                     (!update.version.empty() ? "Version " + update.version + " is available." : "Opens the plugin's own page.");
         }
         if (lines) {
             r.kind = Kind::PluginLine;
@@ -1274,57 +1343,20 @@ void SettingsMenu::addPluginRows(bool lines) {
         }
         rows_.push_back(r);
     }
-    // Plugin packages waiting in the download folders (and their subfolders): one press installs.
-    pluginPackages_.clear();
-    {
-        std::vector<std::string> roots{downloadDir()};
-        if (const char* home = std::getenv("HOME")) roots.push_back(std::string(home) + "/Downloads");
-        auto isPkg = [](const std::filesystem::path& f) {
-            std::string e = f.extension().string();
-            for (char& c : e) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-            return e == ".pvrplugin";
-        };
-        for (size_t r = 0; r < roots.size(); ++r) {
-            if (std::find(roots.begin(), roots.begin() + static_cast<long>(r), roots[r]) != roots.begin() + static_cast<long>(r)) continue;
-            std::error_code ec;
-            for (const auto& e : std::filesystem::directory_iterator(roots[r], ec)) {
-                std::error_code ec2;
-                if (e.is_regular_file(ec2) && isPkg(e.path())) pluginPackages_.push_back(e.path().string());
-                if (e.is_directory(ec2)) {
-                    for (const auto& f : std::filesystem::directory_iterator(e.path(), ec2)) {
-                        std::error_code ec3;
-                        if (f.is_regular_file(ec3) && isPkg(f.path())) pluginPackages_.push_back(f.path().string());
-                    }
-                }
-            }
+    for (size_t k = 0; k < pluginPackages_.size() && fresh < 8; ++k) {  // one press installs
+        const PluginPackage& info = pluginPackages_[k];
+        if (std::any_of(list.begin(), list.end(), [&](const PluginHost::Plugin& p) { return p.id == info.id; })) continue;  // (an update: above)
+        ++fresh;
+        const std::string folder = std::filesystem::path(info.file).parent_path().filename().string();
+        const std::string busy = plugins_->busy(info.id);
+        Row r{"Install " + info.name + " " + info.version, busy.empty() ? "From " + folder : busy, Action::InstallPluginPackage};
+        r.data = static_cast<int>(k);
+        if (!lines) {  // (a row: the name left, what a press does right; the note says the rest)
+            r.note = r.label + " from a file in the folder \"" + folder + "\".";
+            r.label = info.name;
+            r.value = busy.empty() ? "Install " + info.version : busy;
         }
-        std::sort(pluginPackages_.begin(), pluginPackages_.end());
-        if (pluginPackages_.size() > 8) pluginPackages_.resize(8);
-    }
-    {
-        std::vector<std::string> offered;
-        for (const std::string& file : pluginPackages_) {
-            PluginHost::PackageInfo info;
-            if (!plugins_ || !plugins_->probePackage(file, info)) continue;  // not a readable package
-            const PluginHost::Plugin* have = nullptr;
-            for (const auto& pl : list) {
-                if (pl.id == info.id) have = &pl;
-            }
-            if (have && PluginHost::compareVersions(info.version, have->version) <= 0) continue;  // installed
-            const std::filesystem::path f(file);
-            Row r{have ? "Update " + info.name + " " + have->version + " to " + info.version
-                       : "Install " + info.name + " " + info.version,
-                  "From " + f.parent_path().filename().string(), Action::InstallPluginPackage};
-            r.data = static_cast<int>(offered.size());
-            if (!lines) {  // (a row: the name left, what a press does right; the note says the rest)
-                r.note = r.label + " " + (have ? "with" : "from") + " a file in the folder \"" + f.parent_path().filename().string() + "\".";
-                r.label = info.name;
-                r.value = have ? "Update " + have->version + " to " + info.version : "Install " + info.version;
-            }
-            offered.push_back(file);
-            rows_.push_back(r);
-        }
-        pluginPackages_ = std::move(offered);
+        rows_.push_back(r);
     }
     if (repo_) repo_->refresh();  // for the updates and the Install Plugins page
     pluginListUsed_ = static_cast<int>(rows_.size()) > kMaxPluginRows;
@@ -1332,9 +1364,9 @@ void SettingsMenu::addPluginRows(bool lines) {
     const std::string sep = "  \xC2\xB7  ";
     std::string value = std::to_string(list.size()) + " installed";
     if (updates > 0) value += sep + std::to_string(updates) + (updates == 1 ? " update" : " updates");
-    if (!pluginPackages_.empty()) value += sep + std::to_string(pluginPackages_.size()) + " to install";
+    if (fresh > 0) value += sep + std::to_string(fresh) + " to install";
     Row all{"All Plugins", value, Action::EnterPlugins};
-    if (updates > 0) all.options = {"update"};
+    if (updates > 0) all.options = {"updates"};  // (a green mark: the buttons are in the list)
     all.note = "Switch plugins on and off, and open their pages.";
     rows_ = {all};
 }
@@ -1467,7 +1499,7 @@ SettingsMenu::Action SettingsMenu::activate() {
         case Action::InstallPluginPackage: {
             const int i = rows_[static_cast<size_t>(selected_)].data;
             pluginPackageToInstall_ = (i >= 0 && i < static_cast<int>(pluginPackages_.size()))
-                                          ? pluginPackages_[static_cast<size_t>(i)]
+                                          ? pluginPackages_[static_cast<size_t>(i)].file
                                           : std::string();
             break;  // the app installs it, then reopens this page with the result
         }
@@ -1896,6 +1928,7 @@ SettingsMenu::Action SettingsMenu::activateSegment(int segment) {
     if (selected_ < 0 || selected_ >= static_cast<int>(rows_.size())) return Action::None;
     const Row& row = rows_[static_cast<std::size_t>(selected_)];
     if (!row.enabled) return Action::None;
+    if (segment == 0 && row.action == Action::OpenPlugin) return pressPluginUpdate(row.data);  // its Update button
     const bool direct = row.kind == Kind::Segmented || ((row.kind == Kind::Choice || row.kind == Kind::Color) && row.steps > 1);
     if (!direct || segment < 0 || segment >= row.steps) return activate();
     if (row.action == Action::CycleDownloadDir) {

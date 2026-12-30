@@ -1474,6 +1474,17 @@ def part_basic(ctx):
 
     # no commands once settled (counted over the whole run, printed)
     notes.append("controls total: a=%d b=%d" % (a.control_count(), b.control_count()))
+    # the player's stop message (switched off, updated): gone at once, not only when stdin closes
+    t = MONO()
+    a.send({"type": "shutdown"})
+    try:
+        a.p.wait(timeout=3)
+        notes.append("stopped %.2f s after shutdown" % (MONO() - t))
+    except subprocess.TimeoutExpired:
+        pass
+    if MONO() - t > 1.0:
+        ok = False
+        notes.append("FAIL: still there %.2f s after shutdown" % (MONO() - t))
     ra = a.close()
     rb = b.close()
     for tag, r in (("a", ra), ("b", rb)):

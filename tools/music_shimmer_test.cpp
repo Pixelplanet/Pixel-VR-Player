@@ -2950,7 +2950,7 @@ void settingsPages(Rig& rig, const std::string& dir) {
             r.setMusicTab(true);
             r.setRailShortcuts(std::vector<VR::RailShortcut>(static_cast<std::size_t>(rail.shortcuts), {"Sample Page", false}));
             check(sections == (open ? 8 : 7), "the number of sections" + tag);
-            bool rowsHit = true, stepsHit = true, pillsHit = true, drawn = true, railHit = true;
+            bool rowsHit = true, stepsHit = true, pillsHit = true, drawn = true, railHit = true, updateSeen = false;
             for (int pos = 0; pos <= sections; ++pos) {
                 if (pos < sections) {
                     m.openRailSection(pos);
@@ -3016,6 +3016,13 @@ void settingsPages(Rig& rig, const std::string& dir) {
                             if (s != row.stepIdx && row.options[static_cast<std::size_t>(s)].size() < row.options[static_cast<std::size_t>(other)].size()) other = s;
                         }
                         if (i != 1) drawn = drawn && brightness(edge(row.stepIdx), page.rowY[i]) > 1.1f * brightness(edge(other), page.rowY[i]);
+                    } else if (!row.options.empty() && row.options[0] == "update") {
+                        const float x = sl::rowRight() - sl::kChevronRoom - sl::kUpdateHalfW;
+                        aim(x, page.rowY[i]);
+                        pillsHit = pillsHit && r.settingsSegmentHovered() == 0 && r.settingsHovered() == static_cast<int>(i);
+                        aim(x - sl::kUpdateHalfW - 0.02f, page.rowY[i]);
+                        pillsHit = pillsHit && r.settingsSegmentHovered() < 0 && r.settingsHovered() == static_cast<int>(i);
+                        updateSeen = true;
                     } else if (row.kind == Kind::Toggle && i != 1) {
                         aim(sl::rowRight() - sl::kSwitchHalfW, page.rowY[i]);
                         rowsHit = rowsHit && r.settingsHovered() == static_cast<int>(i);
@@ -3081,7 +3088,7 @@ void settingsPages(Rig& rig, const std::string& dir) {
             }
             check(rowsHit, "the laser finds every row, and nothing on a heading" + tag);
             check(stepsHit, "the laser finds every step of every slider" + tag);
-            check(pillsHit, "the laser finds every pill" + tag);
+            check(pillsHit && updateSeen, "the laser finds every pill, and a plugin's Update button" + tag);
             check(drawn, "blocks and pills are drawn where the laser finds them" + tag);
             check(railHit, "the laser finds every section on the rail" + tag);
         }

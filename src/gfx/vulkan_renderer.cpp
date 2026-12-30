@@ -756,6 +756,11 @@ inline int settingsMaxVisible(const settings_layout::Page& page, int total, bool
     return compact ? 18 : (total > 10 ? 12 : (total > 8 ? 10 : 8));
 }
 // Segment `s` of `n` inside a settings control well (segmented choices).
+// A plugin's row (grouped pages): its Update button.
+inline UiRect settingsUpdateButton(const SettingsCard& L) {
+    namespace sl = settings_layout;
+    return {sl::rowRight() - sl::kChevronRoom - sl::kUpdateHalfW, L.cy, sl::kUpdateHalfW, std::min(sl::kUpdateHalfH, L.halfH - 0.005f)};
+}
 // A shortcut line (list pages): 0 = grab handle (drag to reorder), 1 = on / off switch,
 // 2 = Edit, 3 = Delete. Name and address sit between the switch and Edit.
 // Plugin lines (noHandle) have no grab handle: the switch moves to the left edge.
@@ -764,7 +769,7 @@ inline UiRect shortcutZone(const SettingsCard& L, int z, bool noHandle = false) 
     switch (z) {
         case 0: return {left + 0.032f, L.cy, noHandle ? 0.0f : 0.028f, noHandle ? 0.0f : L.halfH};
         case 1: return {left + (noHandle ? 0.056f : 0.104f), L.cy, 0.036f, L.halfH};
-        case 4: return {right - 0.315f, L.cy, 0.024f, 0.024f};  // plugin lines: the update icon
+        case 4: return {right - 0.350f, L.cy, 0.062f, L.halfH - 0.002f};  // plugin lines: Update, left of Edit
         // Edit and the red Delete: the line's full height, 4 cm apart (a shaky aim at Edit stays off Delete).
         case 2: return {right - 0.215f, L.cy, 0.060f, L.halfH - 0.002f};
         default: return {right - 0.062f, L.cy, 0.052f, L.halfH - 0.002f};
@@ -4962,6 +4967,10 @@ void VulkanRenderer::updatePointer() {
                             for (int z = noHandle ? 1 : 0; z < (upd ? 5 : 4); ++z) {
                                 if (hub::shortcutZone(L, z, noHandle).contains(hx, hyy, 0.002f)) settingsSegmentHovered_ = z;
                             }
+                        }
+                        if (!settingsGroups_.empty() && !row.options.empty() && row.options[0] == "update" &&
+                            hub::settingsUpdateButton(L).contains(hx, hyy, 0.003f)) {
+                            settingsSegmentHovered_ = 0;
                         }
                         if (row.enabled && row.kind == kSettingsKindSegmented && !row.options.empty()) {
                             const int n = static_cast<int>(row.options.size());
@@ -15158,7 +15167,8 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
             // pointer hit-test). Their text keeps the Secondary size on every tier.
             auto setCard = [&](int i) { return hub::settingsCard(settingsGroups_, i, layoutN, settingsCompact_); };
             auto isListening = [](const std::string& v) { return v.rfind("Recording", 0) == 0; };
-            auto hasUpdate = [](const SettingsRowVis& row) { return !row.options.empty() && row.options[0] == "update"; };
+            auto hasUpdate = [](const SettingsRowVis& row) { return !row.options.empty() && row.options[0] == "update"; };    // its button
+            auto hasUpdates = [](const SettingsRowVis& row) { return !row.options.empty() && row.options[0] == "updates"; };  // a mark
             // The value of a row in a group: right-aligned in front of its switch, swatch or chevron, in the
             // room its name (and the update's circle) leaves.
             struct RowValue {
@@ -15169,11 +15179,12 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                 RowValue v{sl::rowRight() - sl::kChevronRoom, 0.0f, scSub};
                 if (row.kind == kToggle) v.right = sl::rowRight() - 2.0f * sl::kSwitchHalfW - 0.014f;
                 if (row.kind == kColor) v.right -= 2.0f * sl::kSwitchHalfW + 0.012f;
+                if (hasUpdate(row)) v.right -= 2.0f * sl::kUpdateHalfW + sl::kUpdateGap;
                 if (!row.enabled && !row.reason.empty()) v.right = sl::rowRight();
                 float labelW = 0.0f;
                 withHeadingFont([&] { labelW = measureString(scSub, row.label); });
                 const std::string& text = !row.enabled && !row.reason.empty() ? row.reason : row.value;
-                const float mark = hasUpdate(row) ? 2.0f * sl::kUpdateR + sl::kUpdateGap : 0.0f;
+                const float mark = hasUpdates(row) ? 2.0f * sl::kUpdateR + sl::kUpdateGap : 0.0f;
                 const float room = v.right - (sl::rowLeft() + labelW + sl::kTextGap + mark);
                 v.sc = fitStep(scSub, room, text);
                 v.w = std::min(room, measureString(v.sc, text));
@@ -15374,13 +15385,8 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                         drawUiElement(vpPanel, t.cx + (on ? 0.0155f : -0.0155f), t.cy, 0.0115f, 0.0115f,
                                       UiShape::RoundedBox, on ? knobOn : switchOffKnob, 1.0f);
                         if (noHandle && !lr.options.empty() && lr.options[0] == "update") {
-                            // Update available: a green circle with an arrow up.
-                            const UiRect u = hub::shortcutZone(hc, 4, true);
-                            const float* green = seg == 4 ? tok::kSuccess.hover.data() : tok::kSuccess.fill.data();
-                            if (seg == 4) drawGlow(vpPanel, u.cx, u.cy, u.hw, u.hh, 0.010f, green, 1.0f);
-                            drawUiElement(vpPanel, u.cx, u.cy, u.hw, u.hh, UiShape::RoundedBox, green, 1.0f);
-                            drawUiElement(vpPanel, u.cx, u.cy, u.hw * 0.55f, u.hh * 0.55f, UiShape::UpArrow,
-                                          tok::labelOn(green).data());
+                            drawSemantic(vpPanel, hub::shortcutZone(hc, 4, true), tok::kSuccess, seg == 4, false, accentLikeSuccess,
+                                         tok::kRadiusS);
                         }
                         for (int z = 2; z <= 3; ++z) {  // Edit, Delete (red: the same on every list)
                             const UiRect bz = hub::shortcutZone(hc, z, noHandle);
@@ -15501,7 +15507,11 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                     drawUiElement(vpPanel, ctrlRight - (grouped ? 0.010f : 0.026f), L.ctrlY, 0.010f, 0.010f,
                                   UiShape::Chevron, en ? accentTextCol : dimCol);
                     if (grouped && hasUpdate(row)) {
-                        // A plugin's update is there: the green circle with an arrow up, in front of the value.
+                        const bool aimed = i == settingsHovered_ && settingsSegmentHovered_ == 0;
+                        drawSemantic(vpPanel, hub::settingsUpdateButton(L), tok::kSuccess, aimed, false, accentLikeSuccess, tok::kRadiusS);
+                    }
+                    if (grouped && hasUpdates(row)) {
+                        // Updates are there, in the list this opens: the green circle with an arrow up, in front of the value.
                         const RowValue v = rowValue(row);
                         const float* green = tok::kSuccess.fill.data();
                         constexpr float r = settings_layout::kUpdateR;
@@ -15670,6 +15680,10 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                         drawFit(v.right - v.w, L.cy, v.w + 1e-4f, v.sc,
                                 off ? slateCol : isListening(row.value) ? accentTextCol : valueCol,
                                 off ? row.reason : row.value);
+                        if (hasUpdate(row)) {
+                            const UiRect u = hub::settingsUpdateButton(L);
+                            drawFitCentered(u.cx, u.cy, u.hw * 2.0f - 0.012f, scSub, tok::labelOn(tok::kSuccess.fill.data()).data(), "Update");
+                        }
                         continue;
                     }
                 } else if (!settingsCompact_ && !en && !row.reason.empty() && row.kind != kOption && !isNavRow(row) && !isDanger(row)) {
@@ -15742,12 +15756,13 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                         }
                         if (lr.kind == kSettingsKindPluginLine) {
                             withHeadingFont([&] { drawFit(left + hub::kPluginNameX, hc.cy, hub::kPluginStatusX - hub::kPluginNameX - 0.012f, sc, lc, lr.label); });
-                            const bool updHov = !lr.options.empty() && lr.options[0] == "update" && r == settingsHovered_ &&
-                                                settingsSegmentHovered_ == 4;
-                            const float* greenText = tok::kSuccess.text.data();
-                            // (up to the update icon, left of Edit)
-                            drawFit(left + hub::kPluginStatusX, hc.cy, 0.40f, sc, updHov ? greenText : slateCol,
-                                    updHov ? std::string("Update available - press to see what's new") : lr.value);
+                            const bool upd = !lr.options.empty() && lr.options[0] == "update";
+                            // (up to the Update button, or to Edit)
+                            drawFit(left + hub::kPluginStatusX, hc.cy, upd ? 0.35f : 0.49f, sc, slateCol, lr.value);
+                            if (upd) {
+                                const UiRect u = hub::shortcutZone(hc, 4, true);
+                                drawFitCentered(u.cx, u.cy, u.hw * 2.0f - 0.012f, sc, tok::labelOn(tok::kSuccess.fill.data()).data(), "Update");
+                            }
                             const UiRect e = hub::shortcutZone(hc, 2, true);
                             drawFitCentered(e.cx, e.cy, e.hw * 2.0f - 0.012f, sc, themeTextCol, "Edit");
                             const UiRect d = hub::shortcutZone(hc, 3, true);

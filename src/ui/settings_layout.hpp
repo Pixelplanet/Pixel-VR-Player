@@ -34,7 +34,8 @@ constexpr float kWellCx = kCx + kHalfW - kPadR - kWellHalfW;
 // A value left of its switch / chevron / swatch.
 constexpr float kSwitchHalfW = 0.031f, kSwitchHalfH = 0.0150f;
 constexpr float kChevronRoom = 0.034f;
-constexpr float kUpdateR = 0.0145f, kUpdateGap = 0.012f;  // a plugin's update: a green circle left of the value
+constexpr float kUpdateR = 0.0145f, kUpdateGap = 0.012f;  // plugin updates in the list: a green circle left of the value
+constexpr float kUpdateHalfW = 0.062f, kUpdateHalfH = 0.0205f;  // a plugin's Update button, left of the chevron
 
 constexpr float rowLeft() { return kCx - kHalfW + kPadL; }
 constexpr float rowRight() { return kCx + kHalfW - kPadR; }

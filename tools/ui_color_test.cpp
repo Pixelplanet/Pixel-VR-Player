@@ -259,7 +259,7 @@ void settingsPageChecks(const std::string& conf) {
         check(m.rows()[0].label == "Sample Plugin" && updateShown(), "a plugin's update shows on its row");
         const auto says = [&](const char* value) {
             const SettingsMenu::Row& r = m.rows()[0];
-            return r.value == value && r.note.rfind(value, 0) == 0 && r.note.find("update is available") != std::string::npos;
+            return r.value == value && r.note.rfind(value, 0) == 0 && r.note.find("Version 1.1 is available.") != std::string::npos;
         };
         check(says("Off"), "... next to its state: switched off");
         host.plugins()[0].enabled = true;
@@ -291,7 +291,8 @@ void settingsPageChecks(const std::string& conf) {
         m.showPluginNotice("Deleted.");
         check(m.status() == "Deleted.", "... with what happened");
         m.openRailSection(6);
-        check(m.rows().size() == 5 && m.rows()[0].label == "All Plugins" && m.rows()[0].value.rfind("6 installed", 0) == 0 && updateShown(),
+        check(m.rows().size() == 5 && m.rows()[0].label == "All Plugins" && m.rows()[0].value.rfind("6 installed", 0) == 0 &&
+                  !m.rows()[0].options.empty() && m.rows()[0].options[0] == "updates",
               ("six: one row for all of them, with the update: " + m.rows()[0].value).c_str());
         m.setSelected(0);
         m.activate();
@@ -1159,19 +1160,25 @@ int main(int argc, char** argv) {
                     const bool marked = !r.options.empty() && r.options[0] == "update";
                     files += file, updates += marked;
                     const float room = sl::rowRight() - sl::kChevronRoom - sl::rowLeft() - sec(r.label) - sl::kTextGap -
-                                       (marked ? 2.0f * sl::kUpdateR + sl::kUpdateGap : 0.0f);
+                                       (marked ? 2.0f * sl::kUpdateHalfW + sl::kUpdateGap : 0.0f);
+                    pluginValues = pluginValues && sec("Update") <= 2.0f * sl::kUpdateHalfW - 0.012f;
                     // (What a press installs is in the row; a status may be cut there, it is in the note.)
                     pluginValues = pluginValues && (file ? cap(r.value) <= room : room > 0.25f && r.note.find(r.value) != std::string::npos);
                     const sp::StatusFit nf = sp::fitStatus(r.note, sec, cap);
                     pluginNotes = pluginNotes && nf.fits;
-                    if (file) {
-                        pluginFile = pluginFile && r.label == longName && r.value == "Update 1.10.0 to 1.11.0" &&
-                                     r.note == "Update " + longName + " 1.10.0 to 1.11.0 with a file in the folder \"Downloads\".";
-                    }
+                    pluginFile = pluginFile && marked && r.note.find("Version 1.11.0 is available.") != std::string::npos;
                     std::printf("      Text Size %s, plugin row: %.2f m for \"%s\" (%.2f m), note: %d lines\n", kSizes[ti], room,
                                 r.value.c_str(), cap(r.value), static_cast<int>(nf.lines.size()));
                 }
-                pluginFile = pluginFile && files == 1 && updates == 1;
+                pluginFile = pluginFile && files == 0 && updates == 2;
+                for (int i = 0; i < 2; ++i) {  // the button: a file is installed at once, the repository's shows what is new
+                    m.openRailSection(6);
+                    m.setSelected(i);
+                    const bool file = host.plugins()[static_cast<std::size_t>(m.rows()[static_cast<std::size_t>(i)].data)].id == "test.file";
+                    const SettingsMenu::Action act = m.activateSegment(0);
+                    pluginFile = pluginFile && (file ? act == SettingsMenu::Action::InstallPluginPackage && m.pluginPackageToInstall() == downloads + "/new.pvrplugin"
+                                                     : act != SettingsMenu::Action::InstallPluginPackage && m.title().find("Update to 1.11.0") != std::string::npos);
+                }
                 m.openButtons();
                 const sp::StatusFit bf = sp::fitStatus(m.status(), sec, cap);
                 if (!bf.fits || m.status().find("SteamVR > Controllers > Bindings") == std::string::npos) hintsFit = false;
@@ -1193,7 +1200,7 @@ int main(int argc, char** argv) {
             }
             std::filesystem::remove_all(PluginHost::pluginsDir());
             std::filesystem::remove_all(downloads);
-            check(packed && pluginFile, "a plugin file with a newer version: one row with both versions, its folder in the note");
+            check(packed && pluginFile, "a newer version, as a file or in the repository: the Update button on the plugin's own row, no second row");
             check(pluginValues, "plugins with long names: what a press installs is shown in full, a status in the note");
             check(pluginNotes, "... and their notes fit the status line");
             check(notesFit, "every row explanation fits the status line in full (4 Caption lines at most)");

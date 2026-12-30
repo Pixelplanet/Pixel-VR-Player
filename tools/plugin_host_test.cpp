@@ -8,6 +8,7 @@
 
 #include "plugins/plugin_host.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -209,8 +210,24 @@ int main(int argc, char** argv) {
                                exampleSrc.filename().string() + "'";
     check(std::system(tarCmd.c_str()) == 0, "package built with tar");
     std::string msg;
-    const bool installed = host.installPackage(pkg, msg);
-    check(installed && msg.find("restarts with the new version") != std::string::npos, "install replaces the running plugin: " + msg);
+    // Installing and removing go on inside update(), as in the player: until the result, and the longest update().
+    double longest = 0.0;
+    const auto result = [&](std::string& message) {
+        bool ok = false;
+        message.clear();
+        for (int k = 0; k < 800; ++k) {
+            const auto from = std::chrono::steady_clock::now();
+            host.update(screens, app);
+            longest = std::max(longest, std::chrono::duration<double>(std::chrono::steady_clock::now() - from).count());
+            if (host.takeResult(message, ok)) return ok;
+            std::this_thread::sleep_for(std::chrono::milliseconds(11));
+        }
+        message = "no result after 8 s";
+        return false;
+    };
+    host.install(pkg);
+    const bool installed = result(msg);
+    check(installed && msg.rfind("Updated ", 0) == 0, "install replaces the running plugin: " + msg);
     int copies = 0;
     for (const auto& p : host.plugins()) copies += p.id == "org.pixelvr.example" ? 1 : 0;
     check(copies == 1, "no duplicate after the install");
@@ -218,10 +235,57 @@ int main(int argc, char** argv) {
     writeFile(fs::path(tmp) / "bad/notaplugin/readme.txt", "x");
     const std::string badCmd = "tar -czf '" + std::string(tmp) + "/bad.pvrplugin' -C '" + tmp + "/bad' notaplugin";
     std::system(badCmd.c_str());
-    check(!host.installPackage(std::string(tmp) + "/bad.pvrplugin", msg) && msg.find("one plugin folder") != std::string::npos,
-          "a package without plugin.json is refused");
-    check(!host.installPackage(std::string(tmp) + "/media/Clip One.txt", msg), "a non-archive is refused");
+    host.install(std::string(tmp) + "/bad.pvrplugin");
+    host.install(std::string(tmp) + "/media/Clip One.txt");  // (waits its turn)
+    check(!result(msg) && msg.find("one plugin folder") != std::string::npos, "a package without plugin.json is refused");
+    check(!result(msg) && msg.find("not a valid") != std::string::npos, "a non-archive is refused");
     runUntil(8.5, nullptr);
+    {
+        // A plugin that ignores the stop message and SIGTERM: its update and its removal take the full 3 s until
+        // it is killed, and no frame waits for that.
+        const auto pack = [&](const std::string& version) {
+            writeFile(fs::path(tmp) / "deaf/deaf/plugin.json",
+                      R"({"id":"test.deaf","name":"Deaf","version":")" + version + R"(","api":1,"exec":["sh","run.sh"],"permissions":[]})");
+            writeFile(fs::path(tmp) / "deaf/deaf/run.sh",
+                      "trap '' TERM\necho '{\"type\":\"hello\",\"api\":1,\"name\":\"Deaf\",\"version\":\"1\"}'\nwhile :; do sleep 0.1; done\n");
+            const std::string file = std::string(tmp) + "/deaf-" + version + ".pvrplugin";
+            std::system(("tar -czf '" + file + "' -C '" + tmp + "/deaf' deaf").c_str());
+            PluginHost::PackageInfo info;  // (the plugin pages have read it before anything is pressed)
+            check(host.probePackage(file, info) && info.version == version, "the package says its version: " + info.version);
+            return file;
+        };
+        const std::string v1 = pack("1.0"), v2 = pack("1.1");
+        longest = 0.0;
+        host.install(v1);
+        check(host.busy("test.deaf") == "Installing...", "a new plugin: Installing...");
+        check(result(msg) && msg == "Installed Deaf 1.0. Turn it on with its switch." && host.busy("test.deaf").empty(), msg);
+        host.setEnabled(findPlugin(host, "test.deaf"), true);
+        const auto now = [&] { return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); };
+        runUntil(now() + 0.5, nullptr);
+        const int old = host.plugins()[findPlugin(host, "test.deaf")].pid;
+        check(old > 0, "it runs");
+        host.install(v2);
+        check(host.busy("test.deaf") == "Updating...", "its update: Updating...");
+        double from = now();
+        check(result(msg) && msg == "Updated Deaf to 1.1.", msg);
+        check(now() - from > 1.5, "... it had to be killed first");
+        runUntil(now() + 0.5, nullptr);
+        const PluginHost::Plugin& p = host.plugins()[findPlugin(host, "test.deaf")];
+        check(p.version == "1.1" && p.enabled && p.pid > 0 && p.pid != old, "the new version runs");
+        host.uninstall(findPlugin(host, "test.deaf"));
+        check(host.busy("test.deaf") == "Removing...", "Removing...");
+        check(result(msg) && msg == "Removed Deaf." && findPlugin(host, "test.deaf") < 0 && !fs::exists(plugins / "test.deaf"), msg);
+        check(longest < 0.1, "no update() took long: at most " + std::to_string(static_cast<int>(longest * 1000.0)) + " ms");
+        bool staging = false;
+        for (const auto& e : fs::directory_iterator(plugins)) staging = staging || e.path().filename().string()[0] == '.';
+        check(!staging, "nothing of an install is left");
+        // The player closes while a plugin is being removed: it goes all the same.
+        host.install(v1);
+        result(msg);
+        host.setEnabled(findPlugin(host, "test.deaf"), true);
+        runUntil(now() + 0.3, nullptr);
+        host.uninstall(findPlugin(host, "test.deaf"));
+    }
     const int ex2 = findPlugin(host, "org.pixelvr.example");
     check(ex2 >= 0 && host.plugins()[ex2].pid > 0 && host.plugins()[ex2].helloDone, "the plugin is running again after the update");
 
@@ -239,6 +303,7 @@ int main(int argc, char** argv) {
     check(helloNotice, "action reached the plugin (hello notice)");
 
     host.shutdownAll();
+    check(!fs::exists(plugins / "test.deaf"), "a removal the player's end cut short is finished");
     check(host.plugins()[ex].pid <= 0 && host.plugins()[silent].pid <= 0, "all plugins stopped on shutdown");
 
     const std::string log = readFile(fs::path(tmp) / ".local/share/pixelvr/plugin-data/org.pixelvr.example/events.log");

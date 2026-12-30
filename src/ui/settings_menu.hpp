@@ -609,13 +609,18 @@ public:
         return section_ == kPluginsLogsSection || section_ == kPluginsSection || section_ == kPluginSection ||
                section_ == kStoreSection || section_ == kStoreItemSection;
     }  // live status: refresh now and then
+    bool onInstalledPluginPage() const {
+        return section_ == kPluginsLogsSection || section_ == kPluginsSection || section_ == kPluginSection;
+    }
     // The package the last InstallPluginPackage row points at; a message for the page's status line.
     const std::string& pluginPackageToInstall() const { return pluginPackageToInstall_; }
     int heatStyle() const { return 1; }  // always the line graph
     // The plugin list's header button ("Install plugins"); "" = none.
     std::string headerButton() const { return section_ == kPluginsSection && repo_ ? "Install Plugins" : std::string(); }
     void openPluginStore();               // the header button
-    void openPluginUpdate(int pluginIdx);  // the green update icon on a plugin line
+    void openPluginUpdate(int pluginIdx);  // what is new in the repository's version, and the button for it
+    // The green Update button of a plugin: InstallPluginPackage = the app installs pluginPackageToInstall().
+    Action pressPluginUpdate(int pluginIdx);
     // A message on the status line. On a grouped page the next row takes it away; `atLeast`: not before that
     // time is over (something to be read, whatever the laser passes meanwhile). It ends with the page.
     void showStatus(const std::string& s, std::chrono::milliseconds atLeast = {});
@@ -634,7 +639,18 @@ private:
     int repoEntryToInstall_ = -1;
     std::vector<int> repoRows_;  // row data -> repo entry
     int pluginIdx_ = 0;
-    std::vector<std::string> pluginPackages_;  // .pvrplugin files found in the download folders
+    // .pvrplugin files in the download folders that are newer than what is installed: the newest of each plugin.
+    struct PluginPackage {
+        std::string file, id, name, version;
+    };
+    std::vector<PluginPackage> pluginPackages_;
+    void findPluginPackages();
+    // The update there is for a plugin: a file (`package`: index into pluginPackages_) or the repository's.
+    struct PluginUpdate {
+        std::string version;  // "" = none
+        int package = -1;
+    };
+    PluginUpdate pluginUpdate(int pluginIdx) const;
     static constexpr int kMaxPluginRows = 5;   // Plugins & Logs lists up to this many itself
     bool pluginListUsed_ = false;              // more: they are on the list page (kPluginsSection)
     void addPluginRows(bool lines);  // the plugins and packages: list lines, or rows of Plugins & Logs
