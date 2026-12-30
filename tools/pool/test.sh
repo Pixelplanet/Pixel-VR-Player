@@ -82,6 +82,7 @@ MUSIC_SKIPS=1
 JOBS_TABLE=$(cat <<EOF
 index    | pool | 1 | 7   | 300  | 1 | 100 | 1 | 1 | $BIN/music_index_test {W}
 policy   | pool | 1 | 1   | 120  | 1 | 50 | 1 | 0 | $BIN/decoder_policy_test
+deint    | pool | 0 | 100 | 420  | 1 | 1000 | 300 | 0 | command -v ffmpeg >/dev/null || exit 77; tools/pool/deinterlace_check.sh {W}
 repeat   | pool | 1 | 1   | 120  | 1 | 50 | 1 | 0 | $BIN/frame_step_repeat_test
 color    | pool | 1 | 2   | 120  | 1 | 100 | 1 | 0 | $BIN/ui_color_test
 hdr      | pool | 1 | 4   | 120  | 1 | 200 | 300 | 0 | $BIN/hdr_test {W}
