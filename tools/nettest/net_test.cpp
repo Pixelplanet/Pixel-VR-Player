@@ -4227,25 +4227,45 @@ void vaultDownloadTests(const Target& t) {
     SmbShare s = shareFor(t, C.pass, true);
     s.vault = true;
     if (!check(creds.addOrUpdateShare(s) && SmbCredentialsManager::isVaultShareUri(t.root), tag + "the server is a vault share")) return;
-    // A tree of its own (the SFTP server shows any folder its user may read).
+    // A tree of its own (the SFTP server shows any folder its user may read). The SMB trees belong
+    // to the server's user, so the folder is made as root and opened for writing, as elsewhere.
     const bool ownTree = t.proto != "sftp";
     const fs::path srcRoot = ownTree ? t.dir : fs::path(C.dir) / "nt-vault-src";
     const std::string base = ownTree ? t.base : "sftp://" + t.host + ":" + std::to_string(t.port) + srcRoot.string();
     const fs::path src = srcRoot / "nt-vault";
     const std::string uri = base + "/nt-vault";
     std::error_code ec;
-    fs::remove_all(src, ec);
-    fs::create_directories(src, ec);
     constexpr size_t kSize = 32u << 20;
-    {
+    auto removeSrc = [&]() {
+        if (ownTree) runAsRoot({"rm", "-rf", src.string()});
+        else fs::remove_all(src, ec);
+    };
+    removeSrc();
+    bool treeOk = true;
+    if (ownTree) {
+        treeOk = runAsRoot({"mkdir", "-p", src.string()}) && runAsRoot({"chmod", "777", src.string()});
+    } else {
+        fs::create_directories(src, ec);
+    }
+    if (treeOk) {
         std::vector<char> block(1u << 20, '\x5A');
         for (int i = 0; i < 3; ++i) {
             std::ofstream f(src / ("v" + std::to_string(i) + ".bin"), std::ios::binary);
             for (size_t k = 0; k < kSize / block.size(); ++k) f.write(block.data(), static_cast<std::streamsize>(block.size()));
         }
+        if (ownTree) treeOk = runAsRoot({"chown", "-R", C.user + ":" + C.user, src.string()});
+    }
+    for (int i = 0; i < 3 && treeOk; ++i) {  // (a tree that was not really written must not pass vacuously)
+        std::error_code sez;
+        const uintmax_t sz = fs::file_size(src / ("v" + std::to_string(i) + ".bin"), sez);
+        treeOk = !sez && sz == static_cast<uintmax_t>(kSize);
+    }
+    if (!check(treeOk, tag + "the served folder holds its three files")) {
+        removeSrc();
+        return;
     }
     if (!check(SmbCredentialsManager::isVaultShareUri(uri), tag + "the folder is inside the vault share")) {
-        fs::remove_all(src, ec);
+        removeSrc();
         return;
     }
     const fs::path plain = fs::path(C.dir) / "downloads" / "vault-plain";
@@ -4353,7 +4373,7 @@ void vaultDownloadTests(const Target& t) {
             check(plainFilesUnder(incoming) == 0, tag + "locked: the vault's download folder holds nothing plain");
         }
     }
-    fs::remove_all(src, ec);
+    removeSrc();
     fs::remove_all(plain, ec);
 }
 
