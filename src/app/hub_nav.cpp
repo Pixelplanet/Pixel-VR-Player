@@ -589,7 +589,7 @@ void App::downloadPrimaryAction(int row, XrInputState& in) {
         if (dlmodel::folderPausedOnly(j, browser_.downloadPaused())) browser_.resumePausedFiles();
         else browser_.togglePause();
         xr_.triggerHaptic(navHand(), 0.020f, 0.0f, 0.4f);
-    } else if (state == 2 || state == 3) {
+    } else if ((state == 2 || state == 3) && dlmodel::jobRetryable(j)) {
         browser_.retryJob(r.job);  // same place as before; refused while its SD card is out
         xr_.triggerHaptic(navHand(), 0.020f, 0.0f, 0.4f);
     }
@@ -689,10 +689,10 @@ void App::openDownloadMenu() {
                 actionMenu_.subtitle = j.name;
                 if (j.state == 1) {
                     actionMenu_.options.push_back(j.isDir ? "Open Folder" : "Play");
-                    if (j.isDir && j.filesStopped > 0 && !j.intoVault) {
+                    if (j.isDir && j.filesStopped > 0 && !j.vaultStored) {
                         // A folder that finished with files passed over: fetch just what is missing.
-                        // (Not a vault job: its finished files are in the vault already, and a retry
-                        // cannot tell what is missing — it would fetch everything again.)
+                        // (Not one whose files went into the vault: a retry cannot tell what is
+                        // missing there — it would fetch everything again.)
                         actionMenu_.options.push_back("Fetch Missing Files");
                     }
                     actionMenu_.options.push_back("Remove from List");
@@ -700,8 +700,9 @@ void App::openDownloadMenu() {
                     actionMenu_.options.push_back(browser_.downloadPaused() ? "Resume" : "Pause");
                     actionMenu_.options.push_back("Stop Download");  // asks first: its part is deleted
                 } else if (j.state == 2 || j.state == 3) {
-                    // (A stopped vault job: its finished files were stored or removed — no retry.)
-                    if (j.state == 2 || !j.intoVault) actionMenu_.options.push_back("Retry");
+                    // (No Retry when the job's files were stored in the vault: a retry cannot tell
+                    // what is missing there. A stopped job that never settled retries.)
+                    if (dlmodel::jobRetryable(j)) actionMenu_.options.push_back("Retry");
                     actionMenu_.options.push_back("Remove from List");
                 } else {
                     actionMenu_.options.push_back("Remove from Queue");

@@ -700,6 +700,14 @@ inline UiRect downloadJobButton(float cy, int which) {
 inline UiRect downloadFileButton(float cy, int which) {
     return {which == 0 ? 0.665f : 0.790f, cy, 0.032f, 0.030f};
 }
+// Whether a job row draws (and the laser hit-tests) its button `which`: the X always (Cancel /
+// Unqueue / Remove); the left one only for a state that has an action on it — Retry only when the
+// job can be retried (a stopped vault job whose files were stored has none: ui/downloads_model.hpp).
+inline bool downloadJobHasButton(const VulkanRenderer::DownloadItem& it, int which) {
+    if (which == 1) return true;
+    if (it.state == 2 || it.state == 3) return it.canRetry;
+    return it.state == 0 || it.state == 1;
+}
 // The expand arrow of a folder row: the icon well at its left end.
 inline UiRect downloadArrow(float cy) { return {-0.36f, cy, 0.060f, 0.048f}; }
 constexpr float kDownloadsFooterY = -0.44f;
@@ -5030,6 +5038,7 @@ void VulkanRenderer::updatePointer() {
                                 downloadsArrowHovered_ = i;
                             }
                             for (int b = 0; b < 2; ++b) {
+                                if (!hub::downloadJobHasButton(it, b)) continue;  // (as drawn)
                                 if (hub::downloadJobButton(rect.cy, b).contains(hx, hyy, 0.004f)) {
                                     downloadsJobBtnHovered_ = b;
                                 }
@@ -15132,9 +15141,10 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
             downloadRowsShown(visRows);
             drawScrollbar(vpPanel, 0.880f, -0.030f, 0.0035f, 0.345f, downloadsFirst_,
                           static_cast<int>(visRows.size()), downloadsShownCount());
-            // Which per-job buttons a job shows: 0 = pause/resume or Play, 1 = X.
-            auto jobHasButton = [](int state, int which) {
-                return which == 1 || state == 0 || state == 1 || state == 2 || state == 3;  // 2/3: Retry
+            // Which per-job buttons a job shows: 0 = pause/resume or Play (Retry only when the job
+            // can be retried), 1 = X. Shared with the laser's hit-test (hub::downloadJobHasButton).
+            auto jobHasButton = [](const DownloadItem& it, int which) {
+                return hub::downloadJobHasButton(it, which);
             };
             // A file row's small buttons: Pause / Resume and Stop (a stopped file: only Resume).
             auto fileHasButton = [](int fs, int which) {
@@ -15220,7 +15230,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
 
                 // Per-job buttons (shared layout with the hit-test)
                 for (int b = 0; b < 2; ++b) {
-                    if (!jobHasButton(state, b)) continue;
+                    if (!jobHasButton(it, b)) continue;
                     const UiRect r = hub::downloadJobButton(card.cy, b);
                     const bool bHov = laserHov && downloadsJobBtnHovered_ == b;
                     if (b == 0 && state == 1) {
@@ -15303,7 +15313,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                 drawFit(kBarRight + 0.015f, card.cy - 0.038f, 0.09f, scBadge, themeTextCol, pctBuf);
 
                 for (int b = 0; b < 2; ++b) {
-                    if (!jobHasButton(state, b)) continue;
+                    if (!jobHasButton(it, b)) continue;
                     const UiRect r = hub::downloadJobButton(card.cy, b);
                     if (b == 0 && state == 1) {
                         withHeadingFont([&] {

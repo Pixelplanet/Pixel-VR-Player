@@ -336,6 +336,11 @@ public:
         // download folder and is encrypted into the vault when done. Everything later (logging,
         // settling, the lock, retry, the list) goes by this, never by the share's state at that moment.
         bool intoVault = false;
+        // Set once files of this job were really stored in the vault (the settle pass was given
+        // them): a retry cannot tell what is missing there and would fetch everything again, into
+        // the vault a second time. A stopped job that never settled (a single file, a folder with
+        // nothing whole left) has not — its retry starts over where the share belongs now.
+        bool vaultStored = false;
         // A folder job: its files in download order, copied from the download thread in poll() (empty
         // until the listing lands, and empty for a single file). The rows of an open folder read these.
         std::vector<DownloadFile> files;
@@ -587,6 +592,9 @@ private:
     // starts, read by it): finished files a stop keeps are encrypted into the vault, never left
     // as plain copies.
     std::atomic<bool> dlIntoVault_{false};
+    // Set by the download thread when a stop handed the run's remaining whole files to the vault's
+    // settle pass (dlIntoVault_): poll() marks the job vaultStored once the thread has ended.
+    std::atomic<bool> dlVaultSettled_{false};
     // What the running folder run wrote itself (its thread; poll() moves them into the job once the
     // thread has ended): Delete Files removes exactly these, and the empty folders it made.
     std::vector<std::string> dlWritten_;

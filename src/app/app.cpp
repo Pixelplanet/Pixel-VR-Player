@@ -12524,6 +12524,7 @@ int App::run() {
                     VulkanRenderer::DownloadItem di;
                     di.label = j.name;
                     di.state = j.state;
+                    di.canRetry = dlmodel::jobRetryable(j);  // (its Retry button only when it can retry)
                     di.paused = (j.state == 0 && browser_.downloadPaused());
                     // A folder row counts the files that were not stopped (a stopped file is passed
                     // over): its total is theirs, so the bar reaches 100%.
@@ -13402,7 +13403,7 @@ int App::run() {
                                 } else {
                                     browser_.removeJob(row.job);
                                 }
-                            } else if (jobBtn == 0 && (j.state == 2 || j.state == 3)) {
+                            } else if (jobBtn == 0 && (j.state == 2 || j.state == 3) && dlmodel::jobRetryable(j)) {
                                 browser_.retryJob(row.job);  // same place as before; refused while its SD card is out
                             } else if (jobBtn == 0 && j.state == 0) {
                                 // Paused files only: "Resume" resumes them; else the whole transfer.

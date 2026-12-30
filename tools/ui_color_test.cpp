@@ -859,6 +859,34 @@ void downloadsModelChecks() {
     check(dm::stopPlainStep(false, true, 2) == dm::StopPlainStep::kAskAgain,
           "downloads: files finished while the plain Stop question was open: it asks again");
 
+    // Retry: a failed job always (it never settled); a stopped one, or a finished folder with files
+    // passed over, only when none of its files were stored in the vault.
+    {
+        Browser::DownloadJob r;
+        r.state = 2;
+        check(dm::jobRetryable(r), "downloads: a failed job retries (its whole files are still there)");
+        r.state = 3;
+        check(dm::jobRetryable(r), "downloads: a stopped job retries");
+        r.intoVault = true;  // (a vault job that never settled: a single file stopped mid-transfer)
+        check(dm::jobRetryable(r), "downloads: a stopped vault job that stored nothing retries");
+        r.vaultStored = true;  // (its stop handed whole files to the vault)
+        check(!dm::jobRetryable(r), "downloads: a stopped job whose files were stored does not retry");
+        r.state = 2;
+        check(dm::jobRetryable(r), "downloads: a failed job retries even marked stored (it never settles)");
+        r.state = 1;
+        r.isDir = true;
+        r.filesStopped = 2;
+        check(!dm::jobRetryable(r), "downloads: a finished vault folder does not fetch missing files");
+        r.vaultStored = false;
+        check(dm::jobRetryable(r), "downloads: a finished folder with files passed over fetches the missing");
+        r.filesStopped = 0;
+        check(!dm::jobRetryable(r), "downloads: a finished folder with nothing passed over has no retry");
+        r.state = 0;
+        check(!dm::jobRetryable(r), "downloads: a running job has no retry");
+        r.state = 4;
+        check(!dm::jobRetryable(r), "downloads: a queued job has no retry");
+    }
+
     // A name in a question: cut so the sentence after it still fits at every text size.
     check(dm::fitName("Holiday Videos") == "Holiday Videos" && dm::fitName(std::string(30, 'x')) == std::string(30, 'x'),
           "downloads: a short name is shown whole");

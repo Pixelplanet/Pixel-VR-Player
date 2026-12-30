@@ -147,6 +147,18 @@ inline StopPlainStep stopPlainStep(bool keeps, bool isDir, int finishedWrittenNo
     return StopPlainStep::kStop;
 }
 
+// Whether a job's row offers Retry. A failed one always (it never settled: its whole files are
+// still there, so the retry fetches only what is missing). A stopped one — or a finished folder
+// with files passed over — only when none of its files were stored in the vault: there a retry
+// cannot tell what is missing and would fetch everything again, into the vault a second time.
+// (A stopped job that never settled — a single file, a folder with nothing whole left, a share
+// that moved into the vault meanwhile — retries, to where the share belongs now.)
+inline bool jobRetryable(const Browser::DownloadJob& j) {
+    if (j.state == 2) return true;
+    if (j.vaultStored) return false;
+    return j.state == 3 || (j.state == 1 && j.isDir && j.filesStopped > 0);
+}
+
 // A name as a question shows it: cut to `max` bytes so the sentence after it still fits at every
 // text size (a long name would push the part that says what happens to the files off the panel).
 inline std::string fitName(const std::string& name, std::size_t max = 30) {

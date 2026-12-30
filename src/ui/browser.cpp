@@ -1,5 +1,6 @@
 #include "ui/browser.hpp"
 
+#include "ui/downloads_model.hpp"
 #include "util/file_copy.hpp"
 #include "util/sdcard.hpp"
 #include "app/file_ops.hpp"
@@ -2289,6 +2290,7 @@ void Browser::startDownloadFile(const std::string& uri, const std::string& local
     dlCurCmd_.store(0);
     dlCurCmdFile_.store(-1);
     dlStopMode_.store(0);
+    dlVaultSettled_.store(false);
     dlRunFilesDone_.store(0);
     dlWritten_.clear();
     dlMadeDirs_.clear();
@@ -2643,6 +2645,7 @@ void Browser::startDownloadFolder(const std::string& uri,
     dlCurCmd_.store(0);
     dlCurCmdFile_.store(-1);
     dlStopMode_.store(0);
+    dlVaultSettled_.store(false);
     dlRunFilesDone_.store(0);
     dlWritten_.clear();
     dlMadeDirs_.clear();
@@ -2870,7 +2873,10 @@ void Browser::startDownloadFolder(const std::string& uri,
                 // pass), never left as plain copies in its download folder.
                 if (dlIntoVault_.load()) {
                     std::error_code vec;
-                    if (std::filesystem::exists(destDir, vec)) VaultManager::instance().settleDownload(destDir);
+                    if (std::filesystem::exists(destDir, vec)) {
+                        VaultManager::instance().settleDownload(destDir);
+                        dlVaultSettled_.store(true);  // (poll() marks the job: its files went in)
+                    }
                 }
             }
             dlStopped_.store(true);
@@ -3498,7 +3504,10 @@ void Browser::downloadRemoteFolder(const std::string& uri, const std::string& de
             // pass), never left as plain copies in its download folder.
             if (dlIntoVault_.load()) {
                 std::error_code vec;
-                if (fs::exists(destDir, vec)) VaultManager::instance().settleDownload(destDir);
+                if (fs::exists(destDir, vec)) {
+                    VaultManager::instance().settleDownload(destDir);
+                    dlVaultSettled_.store(true);  // (poll() marks the job: its files went in)
+                }
             }
         }
         dlStopped_.store(true);
@@ -3939,6 +3948,7 @@ void Browser::settleIntoVault(DownloadJob& j) {
     // the vault where it is now.)
     if (!j.intoVault || fs::path(j.localPath).parent_path().filename() != ".incoming") return;
     vm.settleDownload(j.localPath);
+    j.vaultStored = true;  // (its files went into the vault: no retry can tell what is missing)
     // The list's "open" goes to the vault folder (the encrypted file is there under its real name).
     j.localPath = vm.vaultDir() + "/";
     j.isDir = true;
@@ -4080,13 +4090,12 @@ bool Browser::retryJob(int index) {
     DownloadJob& j = dlJobs_[static_cast<std::size_t>(index)];
     // Failed / stopped as before; also a folder that finished with files passed over (stopped on
     // their rows): the retry fetches only what is missing (whole files are not fetched again).
-    // Not a vault job that ended: its finished files were encrypted into the vault (Keep) or
-    // removed (Delete), so a retry cannot tell what is missing and would fetch everything again,
-    // into the vault a second time. A failed one never settled: its whole files are still there.
-    const bool retryable = j.state == 2 ||
-                           (!j.intoVault && (j.state == 3 || (j.state == 1 && j.isDir && j.filesStopped > 0)));
-    if (!retryable) {
-        if (j.intoVault && (j.state == 1 || j.state == 3)) status_ = "Start the download again from the share";
+    // Refused only when files of this job were really stored in the vault (vaultStored): there a
+    // retry cannot tell what is missing and would fetch everything again, into the vault a second
+    // time. A failed one never settled (its whole files are still there), and a stopped one that
+    // never settled starts over — where its share belongs now.
+    if (!dlmodel::jobRetryable(j)) {
+        if (j.vaultStored) status_ = "Start the download again from the share";
         return false;
     }
     for (const DownloadJob& o : dlJobs_) {
@@ -4457,6 +4466,7 @@ Browser::Result Browser::poll(std::string& playPath) {
             DownloadJob& j = dlJobs_[dlActiveJob_];
             j.bytes = dlBytes_.load();
             j.total = dlTotal_.load();
+            if (dlVaultSettled_.load()) j.vaultStored = true;  // (its stop settled files into the vault)
             const bool gone = dlCardGone_.load() || (!dlOk_.load() && !dlStopped_.load() && removableMissing(j.localPath, true));
             if (gone) {
                 failJob(j, "SD card removed");

@@ -4365,6 +4365,7 @@ void downloadsPages(Rig& rig, const std::string& dir) {
             VR::DownloadItem di;
             di.label = j.name;
             di.state = j.state;
+            di.canRetry = dlmodel::jobRetryable(j);  // (as app.cpp sets it: the Retry button follows)
             di.job = static_cast<int>(i);
             di.jobState = j.state;
             di.progress = j.total > 0 ? static_cast<float>(static_cast<double>(j.bytes) / static_cast<double>(j.total))
@@ -4590,6 +4591,30 @@ void downloadsPages(Rig& rig, const std::string& dir) {
         const bool noFileArrow = r.downloadsArrowHovered() == -1 && r.downloadsHovered() == 1;
         check(arrowHit && noFileArrow, "downloads: the expand arrow hits on the folder row, not on a file row");
         lift();
+        // A stopped job's Retry button: hit (as drawn) only when the job can be retried — not one
+        // whose files were stored in the vault.
+        {
+            std::vector<Browser::DownloadJob> stopped(2, single);
+            stopped[0].name = "Stopped plain.mp4";
+            stopped[0].state = 3;
+            stopped[1].name = "Stopped vault.mp4";
+            stopped[1].state = 3;
+            stopped[1].intoVault = true;
+            stopped[1].vaultStored = true;
+            showList(stopped, false, false);
+            settle(4);
+            MusicAppTest::downloadRows(r, rows);
+            bool retryHits = rows.size() == 2;
+            aim(0.665f, rows[0].cy);  // (the left job button's column)
+            retryHits = retryHits && r.downloadsJobButtonHovered() == 0;
+            aim(0.665f, rows[1].cy);
+            retryHits = retryHits && r.downloadsJobButtonHovered() == -1;
+            lift();
+            check(retryHits, "downloads: a stopped job's Retry hits only when the job can be retried");
+            showList(jobs, true, true);
+            settle(4);
+            MusicAppTest::downloadRows(r, rows);
+        }
         // The footer buttons.
         float footerY = 0.0f;
         std::vector<float> cx, halfW;

@@ -611,6 +611,9 @@ public:
         bool expanded = false;
         int fileState = -1;     // -1: a job row; else a kDlFile... value below
         bool fileButtons = false;  // a file row's small Pause / Resume and Stop buttons
+        bool canRetry = false;     // a stopped/failed job row draws its Retry button only when the
+                                   // job can be retried (dlmodel::jobRetryable: not one whose files
+                                   // were stored in the vault)
     };
     // A file row's state (Browser::kFile...): what its row says and which buttons it shows.
     enum : int {
