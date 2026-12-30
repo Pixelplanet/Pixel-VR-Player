@@ -155,11 +155,11 @@ struct MusicAppTest {
         for (const VulkanRenderer::DownloadRowVis& v : vis) out.push_back({v.row, v.cx, v.cy, v.hw, v.hh});
     }
     // The Downloads footer buttons in panel metres: their row's y and each button's centre x and
-    // half-width. (kContentCx and hub::downloadsFooterY live in vulkan_renderer.cpp; the
-    // pending-close note moves the row down, into the band the note takes.)
+    // half-width. (kContentCx and hub::kDownloadsFooterY live in vulkan_renderer.cpp; the row stays
+    // put while the pending-close note shows — the note keeps to the rail's bottom band.)
     static void downloadsFooter(const VulkanRenderer& r, float& y, std::vector<float>& cx, std::vector<float>& halfW) {
         r.downloadsButtonLayout(cx, halfW);
-        y = r.closeNoteShown() ? -0.505f : -0.44f;
+        y = -0.44f;
         for (float& x : cx) x += 0.205f;
     }
     static int downloadMaxFirst(const VulkanRenderer& r) { return r.downloadMaxFirst(); }
@@ -4487,11 +4487,11 @@ void downloadsPages(Rig& rig, const std::string& dir) {
     showDialog(menupage::Confirm, "Close Player?", "Close the player now?", {"Close Player", "Cancel"}, 1);
     settle(6);
     viewFull("close_plain");
-    // 8. A close pending: the note on the Downloads page (as app.cpp words it) and the power
+    // 8. A close pending: the note in the rail's bottom band (as app.cpp words it) and the power
     //    button's accent mark, at 90, 105 and 140 % text.
     r.setActionMenu(VR::ActionMenuData{});
     r.setClosePending(true);
-    r.setCloseNote("The player closes when the downloads are finished");
+    r.setCloseNote("Closes after downloads");
     showList(jobs, true, true, true);
     settle(6);
     viewFull("close_pending");
@@ -4502,10 +4502,20 @@ void downloadsPages(Rig& rig, const std::string& dir) {
     settle(6);
     viewFull("close_pending_140");
     MusicAppTest::textScale(r, 1.05f);
-    // 8b. The same note on the Files page: a pending close shows on every hub page.
+    // 8b. The same note on the Files page: a pending close shows on every hub page. Plus a close-up
+    //     of the rail's bottom band, where the note sits (below the rail's lowest button).
     MusicAppTest::hubPage(r, 0);
     settle(6);
     viewFull("close_pending_files");
+    {
+        MenuSurface surface;
+        for (const CompositionLayer& cl : rig.layers) {
+            if (cl.swapchain == MusicAppTest::uiChain(r)) surface = MenuSurface{cl, hub_strip::hubOutline(false).cy};
+        }
+        const V3 d = surface.at(-0.695f, -0.5375f);  // (the note's band: the rail's bottom)
+        const float yaw = std::atan2(-d.x, -d.z), pitch = std::atan2(d.y, std::hypot(d.x, d.z));
+        view("close_pending_rail", yaw, pitch, 10.0f, 1200, 500);
+    }
     MusicAppTest::hubPage(r, 3);
     r.setClosePending(false);
     r.setCloseNote("");
@@ -4548,9 +4558,10 @@ void downloadsPages(Rig& rig, const std::string& dir) {
     r.setHubNavFocus(VR::kNavContent, -1);
 
     // 10. The laser's hit-test on the list as it is drawn: each row under the ray, the folder's
-    //     expand arrow (a file row has none), the footer buttons — which move down while the
-    //     pending-close note shows, so a press at their old height hits nothing — and the scroll
-    //     that brings the last row up.
+    //     expand arrow (a file row has none), a stopped job's Retry button (only when the job can be
+    //     retried), the footer buttons (which stay put while the pending-close note shows — the note
+    //     keeps to the rail's free bottom band, where a press hits nothing), and the scroll that
+    //     brings the last row up.
     {
         MusicAppTest::hubPage(r, 3);
         MusicAppTest::textScale(r, 1.05f);
@@ -4634,21 +4645,22 @@ void downloadsPages(Rig& rig, const std::string& dir) {
         r.scrollDownloads(-1);
         MusicAppTest::downloadRows(r, rows);
         check(scrolled && !rows.empty() && rows[0].row == 0, "downloads: the list scrolls to the last row and back");
-        // The pending-close note takes the footer's old band: the buttons move down, and a press
-        // at the old height hits nothing.
+        // The pending-close note keeps to the rail's free bottom band: the footer buttons stay put
+        // (and keep hitting), and a press in the note's band hits no control.
         r.setClosePending(true);
-        r.setCloseNote("The player closes when the downloads are finished.");
+        r.setCloseNote("Closes after downloads");
         showList(jobs, true, true, true);
         settle(4);
         MusicAppTest::downloadsFooter(r, footerY, cx, halfW);
-        const bool movedDown = std::fabs(footerY - -0.505f) < 0.001f && !cx.empty();
-        aim(cx[0], -0.44f);  // (the buttons' old height)
-        const bool oldMisses = r.downloadsButtonHovered() == -1 && r.downloadsHovered() == -1;
+        const bool staysPut = std::fabs(footerY - -0.44f) < 0.001f && !cx.empty();
         aim(cx[0], footerY);
-        const bool newHits = r.downloadsButtonHovered() == 0;
+        const bool stillHits = r.downloadsButtonHovered() == 0;
+        aim(-0.695f, -0.5375f);  // (the note's band: the rail's bottom, below its lowest button)
+        const bool bandMisses = r.browserSidebarHovered() == -1 && r.downloadsHovered() == -1 &&
+                                r.downloadsButtonHovered() == -1;
         lift();
-        check(movedDown && oldMisses && newHits,
-              "downloads: the pending-close note moves the footer buttons down, out of their old band");
+        check(staysPut && stillHits && bandMisses,
+              "downloads: the pending-close note keeps to the rail's free band, the footer stays put");
         r.setClosePending(false);
         r.setCloseNote("");
     }

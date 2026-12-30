@@ -2211,8 +2211,11 @@ private:
     int downloadsArrowHovered_ = -1;  // the expand arrow of this row (an index into downloadJobs_)
     bool closePending_ = false;       // the player closes when the downloads are finished
     std::string closeNote_;           // the pending-close note's text (empty: no note)
-    // The pending-close note is drawn now (its band stays free: the Downloads footer row moves down).
-    bool closeNoteShown() const { return !closeNote_.empty() && panelToast_.empty() && !keyboardModal_.visible; }
+    // The pending-close note is drawn now: a compact pill in the rail's bottom band, which no page
+    // uses (below the rail's lowest button, above the panel's edge) — it covers no control, and a
+    // press in the band hits none. It stays up while a toast shows (a different band: the toast is
+    // the newer message, the note the standing one).
+    bool closeNoteShown() const { return !closeNote_.empty() && !keyboardModal_.visible; }
     // Whether the row `i` of downloadJobs_ is listed under the current downloads filter (a file row
     // follows its job's state).
     bool downloadRowVisible(int i) const {

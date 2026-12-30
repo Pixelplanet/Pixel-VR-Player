@@ -12631,8 +12631,10 @@ int App::run() {
             }
             renderer_.setActiveDownloadCount(activeDlCount);
             renderer_.setClosePending(closeWhenDone_ || closeWhenStored_);
-            renderer_.setCloseNote(closeWhenStored_ ? "The player closes when the files are stored"
-                                                    : (closeWhenDone_ ? "The player closes when the downloads are finished"
+            // The note is a compact pill in the rail's bottom band (vulkan_renderer.cpp): short
+            // wordings, the full sentence is in the Close Player question.
+            renderer_.setCloseNote(closeWhenStored_ ? "Closes when stored"
+                                                    : (closeWhenDone_ ? "Closes after downloads"
                                                                       : ""));
             const bool dlWin = downloadsWindow_ && !settings_.isOpen();
             renderer_.setDownloads(
