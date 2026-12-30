@@ -3,6 +3,7 @@
 #include <atomic>
 #include <chrono>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -299,6 +300,24 @@ public:
     double downloadSpeed() const { return dlSpeed_; }  // bytes/sec
     const std::string& downloadName() const { return dlName_; }
 
+    // One file of a folder download (DownloadJob::files): what its row in the Downloads list shows.
+    struct DownloadFile {
+        std::string rel;       // path inside the folder, '/' separated
+        std::string name;      // shown on its row (the leaf; the path inside when leaves repeat)
+        long long size = 0;    // bytes on the server (0: unknown)
+        long long mtime = 0;   // the server's modification time (a resume checks it has not changed)
+        long long bytes = 0;   // live bytes while it transfers (its row's percentage; poll() fills it)
+        int state = 0;         // a kFile... value below
+        bool existed = false;  // a whole file was there before this run: it did not write it
+    };
+    enum : int {
+        kFileWaiting = 0,   // not started (passed over while paused or stopped)
+        kFileActive = 1,    // being transferred (its row shows a percentage)
+        kFilePaused = 2,    // passed over until resumed; its .part stays
+        kFileDone = 3,      // whole, under its real name
+        kFileStopped = 4,   // passed over; its unfinished part went (Resume brings it back)
+        kFileFailed = 5,
+    };
     // Recent download jobs (for the downloads window), oldest first.
     struct DownloadJob {
         std::string name;
@@ -314,6 +333,19 @@ public:
         // download folder and is encrypted into the vault when done. Everything later (logging,
         // settling, the lock, retry, the list) goes by this, never by the share's state at that moment.
         bool intoVault = false;
+        // A folder job: its files in download order, copied from the download thread in poll() (empty
+        // until the listing lands, and empty for a single file). The rows of an open folder read these.
+        std::vector<DownloadFile> files;
+        bool listing = false;     // the file list is still being read (the rows fill in as it grows)
+        bool listFailed = false;  // the listing failed: it downloads as before; the rows are read-only
+        // Final counts of a folder run (its row's "12 of 14 files"); 0 while it runs.
+        int filesDone = 0;
+        int filesStopped = 0;
+        int filesTotal = 0;
+        // What this run wrote itself (Delete Files removes exactly these, never a file that was there
+        // before) and the folders it created (empty ones go too). Filled when the run ends.
+        std::vector<std::string> written;
+        std::vector<std::string> madeDirs;
     };
     struct DownloadQueueItem {
         std::string uri;
@@ -332,7 +364,22 @@ public:
     void cancelQueued(const std::string& uri);
     bool downloadPaused() const { return dlPaused_.load(); }
     void togglePause();   // SIGSTOP/SIGCONT the curl child
-    void stopDownload();  // SIGKILL the child and drop the partial file
+    // Stops the running download. `mode`: 0 = as before (a new folder goes whole), 1 = the finished
+    // files stay, 2 = delete what this run wrote (never a file that was there before). The
+    // half-loaded file always goes. A folder with finished files asks first (App::askStopDownload).
+    void stopDownload(int mode = 0);
+    // Per-file control of the running folder download (its open rows' small buttons; the file index
+    // is into the active job's files). Pause: a waiting file is passed over until resumed; the running
+    // file's transfer ends (its .part stays) and the next one starts. Stop: only its unfinished part
+    // goes and it is passed over; Resume brings it back. No-ops when no folder download runs.
+    void pauseFile(int file);
+    void resumeFile(int file);
+    void stopFile(int file);
+    // Resumes every paused file of the running folder download ("Finish Downloads, Then Close").
+    void resumePausedFiles();
+    // The running download's job index (-1: none), and how many files its run has finished.
+    int activeDownloadJob() const { return dlActive_.load() ? dlActiveJob_ : -1; }
+    int runFilesDone() const { return dlRunFilesDone_.load(); }
     // Removes finished/stopped/failed jobs (deleting any partial files).
     void clearFinished();
     // Removes one finished / failed / stopped job from the list (index into
@@ -410,7 +457,11 @@ private:
     bool dlPrivate(const std::string& uri) const;
     void startNextQueued();
     // SFTP / WebDAV downloads: copied in-process through remote_fs, via a .part file.
-    bool copyRemoteFile(const std::string& uri, const std::string& local, bool setTotal, std::string* usedLocal = nullptr);
+    // `interrupt` (folder downloads): asked between chunks; when it fires the copy stops and the .part
+    // STAYS (the caller removes it for a stop, keeps it for a pause). `resumeFrom` > 0: the source is
+    // seeked there and the .part appended to (the caller checked the source has not changed).
+    bool copyRemoteFile(const std::string& uri, const std::string& local, bool setTotal, std::string* usedLocal = nullptr,
+                        const std::function<bool()>& interrupt = {}, long long resumeFrom = 0);
     void applyPendingRename();  // main thread: the server named the file differently (Content-Disposition)
     void downloadRemoteFile(const std::string& uri, const std::string& local, const std::string& name);
     void downloadRemoteFolder(const std::string& uri, const std::string& destDir);
@@ -490,8 +541,35 @@ private:
     std::string pendingRenameLocal_;
     std::string dlCurFile_;
     bool pausedByBrowse_ = false;  // child SIGSTOPped because the panel is open
+    // The running folder download's file list: written by its thread under dlFilesMutex_ (poll()
+    // copies it into the job when dlFilesSerial_ moves, so the frame thread never reads it live).
+    // dlCurIndex_ is the file being transferred (-1: none); its .part is dlCurFile_ as above.
+    std::mutex dlFilesMutex_;
+    std::vector<DownloadFile> dlFiles_;
+    std::atomic<unsigned> dlFilesSerial_{0};
+    std::atomic<int> dlCurIndex_{-1};
+    // A per-file command for the RUNNING file (dlCurIndex_): 0 none, 1 pause, 3 stop, and the file
+    // it targets (set before the command, so a late command never hits the next file).
+    std::atomic<int> dlCurCmd_{0};
+    std::atomic<int> dlCurCmdFile_{-1};
+    std::atomic<int> dlRunFilesDone_{0};  // files this run finished (both folder paths)
+    unsigned dlFilesShownSerial_ = 0;     // (frame thread) the serial poll() last copied into the job
+    bool dlListing_ = false;   // (under dlFilesMutex_) the list is still being read
+    bool dlListFailed_ = false;  // (under dlFilesMutex_) the listing failed: walk-copy as before
+    // Per-file commands from the frame thread: (file index, 1 pause / 2 resume / 3 stop). The
+    // download thread pops them between files and while a file transfers.
+    std::mutex dlCmdMutex_;
+    std::deque<std::pair<int, int>> dlCmds_;
+    // What a stop does with the finished files (stopDownload's mode): 0 plain, 1 keep, 2 delete the
+    // files this run wrote. Read by the download thread once it unwinds.
+    std::atomic<int> dlStopMode_{0};
+    // What the running folder run wrote itself (its thread; poll() moves them into the job once the
+    // thread has ended): Delete Files removes exactly these, and the empty folders it made.
+    std::vector<std::string> dlWritten_;
+    std::vector<std::string> dlMadeDirs_;
     // -1: smbclient could not be started; -2: refused, the name cannot be passed to smbclient safely.
-    int spawnCurl(const std::string& uri, const std::string& local, bool quiet);
+    // `resume`: smbclient reget (appends to `local`; the caller checked size and mtime first).
+    int spawnCurl(const std::string& uri, const std::string& local, bool quiet, bool resume = false);
     // Folder size probe (background).
     std::thread measureThread_;
     std::atomic<bool> measuring_{false};
