@@ -1,5 +1,6 @@
 #include "app/folder_media.hpp"
 
+#include "app/folder_prefs.hpp"
 #include "app/vault_crypto.hpp"
 #include "app/vault_manager.hpp"
 #include "net/remote_fs.hpp"
@@ -401,6 +402,10 @@ void sortFolderRowsForLooking(std::vector<FolderMediaEntry>& dirs, int sortMode,
 PlayFolderPlan planPlayFolder(const PlayFolderRequest& req, const FolderLister& lister,
                               const std::function<bool()>& cancelled) {
     PlayFolderPlan plan;
+    // The order of the folder `dir` lies in: a movie folder card plays that folder's listing (the
+    // items are in it), while everything below `dir` keeps `dir`'s own order (sortMode).
+    const int rowMode = req.rowSortMode >= 0 ? req.rowSortMode : req.sortMode;
+    const bool rowRev = req.rowSortMode >= 0 ? req.rowSortRev : req.sortRev;
     const auto isCancelled = [&] { return cancelled && cancelled(); };
     const auto noteKey = [&plan](const std::string& path, long long size, long long mtime) {
         FolderMediaEntry k;
@@ -449,8 +454,8 @@ PlayFolderPlan planPlayFolder(const PlayFolderRequest& req, const FolderLister& 
                     keepRowsForPlaylist(listed, true, dirs);  // (dirs and videos, still mixed)
                     std::vector<FolderMediaEntry> onlyDirs;
                     for (FolderMediaEntry& r : dirs) (r.dir ? onlyDirs : files).push_back(std::move(r));
-                    sortFolderRowsForLooking(onlyDirs, req.sortMode, req.sortRev);  // (the final order comes below)
-                    sortFolderMediaEntries(files, req.sortMode, req.sortRev);
+                    sortFolderRowsForLooking(onlyDirs, rowMode, rowRev);  // (the final order comes below)
+                    sortFolderMediaEntries(files, rowMode, rowRev);
                     rows = std::move(onlyDirs);
                     rows.insert(rows.end(), files.begin(), files.end());
                 }
@@ -477,7 +482,7 @@ PlayFolderPlan planPlayFolder(const PlayFolderRequest& req, const FolderLister& 
                 plan.cancelled = true;
                 return plan;
             }
-            if (!req.haveRows) orderMovieItemsLikeBrowser(mp.items, req.sortMode, req.sortRev, dirSizes);
+            if (!req.haveRows) orderMovieItemsLikeBrowser(mp.items, rowMode, rowRev, dirSizes);
             takeResult(mp, plan.groups.videos, plan.groups.videoVr);
             plan.start = movie.path;
             return plan;
@@ -655,6 +660,15 @@ std::vector<std::string> collectFolderMedia(const std::string& targetPath,
 
     if (std::find(out.begin(), out.end(), targetPath) == out.end()) out.clear();
     return out;
+}
+
+std::vector<std::string> collectFolderMedia(const std::string& targetPath,
+                                            FolderMediaKind kind,
+                                            const Browser& browser) {
+    // The order of the folder the item is in (its own choice, else Name A-Z). The browser's listing,
+    // when it shows that folder, is already in that order; the disk fallback sorts with it.
+    const FolderPrefs::Pref pref = FolderPrefs::instance().prefFor(parentFolderOf(targetPath));
+    return collectFolderMedia(targetPath, kind, pref.sort, pref.rev, &browser.entries(), browser.currentLocation());
 }
 
 }  // namespace pixelvr

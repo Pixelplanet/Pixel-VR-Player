@@ -166,6 +166,7 @@ add_library(pixelvr_core STATIC
     src/app/chromium_installer.cpp
     src/app/hub_nav.cpp
     src/app/folder_media.cpp
+    src/app/folder_prefs.cpp
     src/app/clip_engine.cpp
     src/media/picture_decoder.cpp
     src/media/hdr_tone.cpp

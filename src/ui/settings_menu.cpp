@@ -2744,8 +2744,8 @@ void SettingsMenu::loadConfig() {
                 panelStyleSeen = true;
             } else if (key == "ui_opacity") oldOpacityIdx = std::stoi(val);  // before panel_style
             else if (key == "panel_curve") panelCurveIdx_ = std::clamp(std::stoi(val), 0, kPanelCurveCount - 1);
-            else if (key == "browser_sort") browserSort_ = std::clamp(std::stoi(val), 0, 2);
-            else if (key == "browser_sort_rev") browserSortRev_ = (val == "1");
+            // (browser_sort / browser_sort_rev are deliberately not read any more: the order is per
+            // folder now and every folder starts at Name A-Z; an old global choice is dropped.)
             else if (key == "music_shuffle") musicShuffle_ = (val == "1" || val == "true");
             else if (key == "music_repeat") musicRepeat_ = std::clamp(std::stoi(val), 0, 2);
             else if (key == "music") musicOn_ = !(val == "0" || val == "false");  // (damaged: on)
@@ -2855,8 +2855,7 @@ void SettingsMenu::saveConfig() const {
             file << "vault_force_incognito=" << (vaultForceIncognito_ ? 1 : 0) << "\n";
             file << "screen_numbers=" << (screenNumbers_ ? 1 : 0) << "\n";
             file << "audio_follow=" << (audioFollow_ ? 1 : 0) << "\n";
-            file << "browser_sort=" << browserSort_ << "\n";
-            file << "browser_sort_rev=" << (browserSortRev_ ? 1 : 0) << "\n";
+            // (browser_sort / browser_sort_rev are not written any more: the order is per folder.)
             file << "music_shuffle=" << (musicShuffle_ ? 1 : 0) << "\n";
             file << "music_repeat=" << musicRepeat_ << "\n";
             file << "music=" << (musicOn_ ? 1 : 0) << "\n";

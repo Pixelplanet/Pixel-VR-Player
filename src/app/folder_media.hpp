@@ -36,12 +36,12 @@ std::vector<std::string> collectFolderMedia(const std::string& targetPath,
                                             const std::vector<Browser::Entry>* browserEntries = nullptr,
                                             const std::string& browserLocation = std::string());
 
-inline std::vector<std::string> collectFolderMedia(const std::string& targetPath,
-                                                   FolderMediaKind kind,
-                                                   const Browser& browser) {
-    return collectFolderMedia(targetPath, kind, browser.sortMode(), browser.sortReversed(),
-                              &browser.entries(), browser.currentLocation());
-}
+// The same with the browser's listing as the fast path: the order of the folder the item is in
+// (its own remembered choice, else Name A-Z — src/app/folder_prefs.hpp). When the browser shows
+// that folder its listing is already in that order; the disk fallback sorts with it.
+std::vector<std::string> collectFolderMedia(const std::string& targetPath,
+                                            FolderMediaKind kind,
+                                            const Browser& browser);
 
 // ---- "Play Folder" on a folder card (docs/PICTURE_VIEWER.md 10.1) ----------------------------------
 // A folder's own listing, read off the frame thread (a worker or the browser), sorted like the browser
@@ -234,8 +234,10 @@ FolderLister makeFolderLister(RemoteFolderLister& remote, const std::function<bo
 struct PlayFolderRequest {
     std::string dir;   // Play Folder on this folder card (a movie folder or a parent folder), or
     std::string file;  // on this video file of the folder the browser shows
-    int sortMode = 0;
+    int sortMode = 0;   // the order of `dir`: Play Folder starts from it, all the way down
     bool sortRev = false;
+    int rowSortMode = -1;   // the order of the folder `dir` lies in: a movie folder card plays that
+    bool rowSortRev = false;  // folder's listing (-1: the same as sortMode)
     // The browser's rows of the folder the card / file lies in (as shown: folders, then files, with
     // FolderMediaEntry::dir), when it shows that folder; else not given and the folder is listed.
     bool haveRows = false;
