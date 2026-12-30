@@ -47,6 +47,14 @@ inline FolderCount countFolder(const Browser::DownloadJob& job) {
     return c;
 }
 
+// The byte total a folder row shows: the files that were not stopped (a stopped file is passed
+// over), so the bar reaches 100%; the job's own total while the file list is not known.
+inline long long folderRowTotal(const Browser::DownloadJob& job) {
+    if (!job.isDir || job.files.empty()) return job.total;
+    const FolderCount c = countFolder(job);
+    return c.listed ? c.totalBytes : job.total;
+}
+
 // The folder row's own state while its job runs: 0 downloading, 5 paused (only paused files are
 // left: the folder is paused, not done). Other states come from the job as before.
 constexpr int kFolderDownloading = 0;
@@ -109,6 +117,41 @@ struct Row {
     int job = -1;   // index into Browser::downloadJobs()
     int file = -1;  // index into the job's files (-1: the job's own row)
 };
+
+// What a pending "close when the downloads are done" does in this frame.
+//   active/queued: a transfer runs / waits in the queue.
+//   storing: the vault is still encrypting a finished download (closing now would lose it).
+//   jobOpen: a job's row still says downloading or queued — its thread may have ended between two
+//            polls, so its result (done or failed) is not in the list yet.
+//   failedNew: a job failed since the close was asked (an older failed row does not count).
+//   playing: a video or music is on — the close asks once more first.
+enum class CloseStep { kWait, kClose, kFailed, kAskPlaying };
+
+inline CloseStep closeStep(bool pending, bool active, bool queued, bool storing, bool jobOpen,
+                           bool failedNew, bool playing) {
+    if (!pending) return CloseStep::kWait;
+    if (active || queued || storing || jobOpen) return CloseStep::kWait;
+    if (failedNew) return CloseStep::kFailed;
+    if (playing) return CloseStep::kAskPlaying;
+    return CloseStep::kClose;
+}
+
+// The plain Stop question's answer ("Yes, Stop"): stop now, or ask again — files may have finished
+// while the question was open, and its text said what is downloaded is deleted. `keeps` is what the
+// question promised (the folder was there before: finished files stay either way).
+enum class StopPlainStep { kStop, kAskAgain };
+
+inline StopPlainStep stopPlainStep(bool keeps, bool isDir, int finishedWrittenNow) {
+    if (!keeps && isDir && finishedWrittenNow > 0) return StopPlainStep::kAskAgain;
+    return StopPlainStep::kStop;
+}
+
+// A name as a question shows it: cut to `max` bytes so the sentence after it still fits at every
+// text size (a long name would push the part that says what happens to the files off the panel).
+inline std::string fitName(const std::string& name, std::size_t max = 30) {
+    if (name.size() <= max) return name;
+    return name.substr(0, max - 1) + "~";
+}
 
 // The rows as they are shown, in order: every job, then its files while it is open.
 // `expanded(job)` says whether job `job`'s files are shown. File rows exist only for folder jobs

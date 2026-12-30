@@ -811,6 +811,57 @@ void downloadsModelChecks() {
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / 100.0;
         check(n == 100 * 1001 && ms < 50.0, "downloads: 1000 file rows build in a fraction of a frame");
     }
+
+    // The row's byte total: the files that were not stopped (the bar reaches 100%), the job's own
+    // total while the list is not known.
+    check(dm::folderRowTotal(job) == 1200, "downloads: a folder row totals the files that were not stopped");
+    {
+        Browser::DownloadJob one = single;
+        one.total = 4800;
+        Browser::DownloadJob unlistedTotal = unlisted;
+        unlistedTotal.total = 9600;
+        check(dm::folderRowTotal(one) == 4800 && dm::folderRowTotal(unlistedTotal) == 9600,
+              "downloads: a single file and an unlisted folder keep the job's own total");
+        Browser::DownloadJob allStopped = job;
+        for (auto& f : allStopped.files) f.state = Browser::kFileStopped;
+        check(dm::folderRowTotal(allStopped) == 0, "downloads: every file stopped: the row totals nothing");
+    }
+
+    // The pending close ("Finish Downloads, Then Close"): waits while a transfer runs, waits in the
+    // queue, waits while the vault stores a finished download, and waits for a job whose thread ended
+    // between two polls (its result is not in the list yet); an old failed row does not stop it, a
+    // new failure does; something playing asks once more.
+    using CS = dm::CloseStep;
+    check(dm::closeStep(false, false, false, false, false, false, false) == CS::kWait,
+          "downloads: no pending close: nothing happens");
+    check(dm::closeStep(true, true, false, false, false, false, false) == CS::kWait &&
+              dm::closeStep(true, false, true, false, false, false, false) == CS::kWait &&
+              dm::closeStep(true, false, false, true, false, false, false) == CS::kWait &&
+              dm::closeStep(true, false, false, false, true, false, false) == CS::kWait,
+          "downloads: the close waits for a running transfer, the queue, the vault storing, a job not polled yet");
+    check(dm::closeStep(true, false, false, false, false, false, false) == CS::kClose,
+          "downloads: all done: the player closes by itself");
+    check(dm::closeStep(true, false, false, false, false, true, false) == CS::kFailed,
+          "downloads: a download failed since the close was asked: the player stays open");
+    check(dm::closeStep(true, false, false, false, false, false, true) == CS::kAskPlaying,
+          "downloads: something is playing: the close asks once more");
+    check(dm::closeStep(true, false, false, false, false, true, true) == CS::kFailed,
+          "downloads: a new failure beats the playing question");
+
+    // The plain Stop question's answer: files that finished while it was open are asked about (the
+    // text said they are deleted); a folder that was there before keeps them either way.
+    check(dm::stopPlainStep(false, true, 0) == dm::StopPlainStep::kStop &&
+              dm::stopPlainStep(false, false, 3) == dm::StopPlainStep::kStop &&
+              dm::stopPlainStep(true, true, 3) == dm::StopPlainStep::kStop,
+          "downloads: the plain Stop question stops when nothing finished meanwhile (or it keeps anyway)");
+    check(dm::stopPlainStep(false, true, 2) == dm::StopPlainStep::kAskAgain,
+          "downloads: files finished while the plain Stop question was open: it asks again");
+
+    // A name in a question: cut so the sentence after it still fits at every text size.
+    check(dm::fitName("Holiday Videos") == "Holiday Videos" && dm::fitName(std::string(30, 'x')) == std::string(30, 'x'),
+          "downloads: a short name is shown whole");
+    check(dm::fitName(std::string(45, 'y')) == std::string(29, 'y') + "~" && dm::fitName(std::string(45, 'y'), 10) == std::string(9, 'y') + "~",
+          "downloads: a long name is cut before the question is built");
 }
 
 int main(int argc, char** argv) {
