@@ -143,6 +143,26 @@ struct MusicAppTest {
         pitchTotal = r.spherePitch_ - r.recenterPitch_;
         yawTotal = r.sphereYaw_ + r.sphereYawOffset_;
     }
+    // One row of the Downloads list as the renderer lays it out (panel metres), for the laser aim.
+    struct DlRow {
+        int row = -1;
+        float cx = 0.0f, cy = 0.0f, hw = 0.0f, hh = 0.0f;
+    };
+    static void downloadRows(const VulkanRenderer& r, std::vector<DlRow>& out) {
+        std::vector<VulkanRenderer::DownloadRowVis> vis;
+        r.downloadRowsShown(vis);
+        out.clear();
+        for (const VulkanRenderer::DownloadRowVis& v : vis) out.push_back({v.row, v.cx, v.cy, v.hw, v.hh});
+    }
+    // The Downloads footer buttons in panel metres: their row's y and each button's centre x and
+    // half-width. (kContentCx and hub::downloadsFooterY live in vulkan_renderer.cpp; the
+    // pending-close note moves the row down, into the band the note takes.)
+    static void downloadsFooter(const VulkanRenderer& r, float& y, std::vector<float>& cx, std::vector<float>& halfW) {
+        r.downloadsButtonLayout(cx, halfW);
+        y = r.closeNoteShown() ? -0.505f : -0.44f;
+        for (float& x : cx) x += 0.205f;
+    }
+    static int downloadMaxFirst(const VulkanRenderer& r) { return r.downloadMaxFirst(); }
 };
 }  // namespace pixelvr
 using namespace pixelvr;
@@ -4446,6 +4466,16 @@ void downloadsPages(Rig& rig, const std::string& dir) {
                {"Keep Files", "Delete Files", "Cancel"}, 2);
     settle(6);
     viewFull("stop_question");
+    // 5b. The same question with a long folder name, cut to fit (dlmodel::fitName, as the app builds
+    //     it) so the sentence about the files stays visible, at 140 % text.
+    showDialog(menupage::Choice, "Stop Download?",
+               "Stop \"" + dlmodel::fitName("A very long holiday folder name indeed") +
+                   "\"? The half-loaded file always goes. Kept files are stored in the vault.",
+               {"Keep Files", "Delete Files", "Cancel"}, 2);
+    MusicAppTest::textScale(r, 1.40f);
+    settle(6);
+    viewFull("stop_question_long_140");
+    MusicAppTest::textScale(r, 1.05f);
     // 6. Close Player while downloads run: Close Now / Finish Downloads, Then Close / Cancel.
     showDialog(menupage::Choice, "Close Player?", "Downloads are still running. Finished files stay.",
                {"Close Now", "Finish Downloads, Then Close", "Cancel"}, 2);
@@ -4456,13 +4486,28 @@ void downloadsPages(Rig& rig, const std::string& dir) {
     showDialog(menupage::Confirm, "Close Player?", "Close the player now?", {"Close Player", "Cancel"}, 1);
     settle(6);
     viewFull("close_plain");
-    // 8. A close pending: the note on the Downloads page and the power button's accent mark.
+    // 8. A close pending: the note on the Downloads page (as app.cpp words it) and the power
+    //    button's accent mark, at 90, 105 and 140 % text.
     r.setActionMenu(VR::ActionMenuData{});
     r.setClosePending(true);
+    r.setCloseNote("The player closes when the downloads are finished");
     showList(jobs, true, true, true);
     settle(6);
     viewFull("close_pending");
+    MusicAppTest::textScale(r, 0.90f);
+    settle(6);
+    viewFull("close_pending_90");
+    MusicAppTest::textScale(r, 1.40f);
+    settle(6);
+    viewFull("close_pending_140");
+    MusicAppTest::textScale(r, 1.05f);
+    // 8b. The same note on the Files page: a pending close shows on every hub page.
+    MusicAppTest::hubPage(r, 0);
+    settle(6);
+    viewFull("close_pending_files");
+    MusicAppTest::hubPage(r, 3);
     r.setClosePending(false);
+    r.setCloseNote("");
     // 9. The rail's power button: quiet, under the laser, and with the stick's focus ring.
     MusicAppTest::hubPage(r, 0);
     r.setDownloads(false, "Downloads", {}, "", {}, {});
@@ -4500,6 +4545,88 @@ void downloadsPages(Rig& rig, const std::string& dir) {
     settle(6);
     view("rail_focus", railYaw, railPitch, 16.0f, 1200, 400);
     r.setHubNavFocus(VR::kNavContent, -1);
+
+    // 10. The laser's hit-test on the list as it is drawn: each row under the ray, the folder's
+    //     expand arrow (a file row has none), the footer buttons — which move down while the
+    //     pending-close note shows, so a press at their old height hits nothing — and the scroll
+    //     that brings the last row up.
+    {
+        MusicAppTest::hubPage(r, 3);
+        MusicAppTest::textScale(r, 1.05f);
+        showList(jobs, true, true);
+        settle(4);
+        MenuSurface surface;
+        for (const CompositionLayer& cl : rig.layers) {
+            if (cl.swapchain == MusicAppTest::uiChain(r)) surface = MenuSurface{cl, hub_strip::hubOutline(false).cy};
+        }
+        const auto aim = [&](float x, float y) {
+            VR::ControllerVis c;
+            c.active = true;
+            const V3 d = surface.at(x, y);
+            const float yaw = std::atan2(-d.x, -d.z), pitch = std::atan2(d.y, std::hypot(d.x, d.z));
+            const XrQuaternionf q = yawPitch(yaw, pitch);
+            c.orientation[0] = q.x, c.orientation[1] = q.y, c.orientation[2] = q.z, c.orientation[3] = q.w;
+            r.setLaserOwnsFocus(true);
+            r.setControllers(VR::ControllerVis{}, c);
+        };
+        const auto lift = [&] {  // (the buttons have the focus again)
+            r.setControllers(VR::ControllerVis{}, VR::ControllerVis{});
+            r.setLaserOwnsFocus(false);
+        };
+        std::vector<MusicAppTest::DlRow> rows;
+        MusicAppTest::downloadRows(r, rows);
+        // (The folder and its six files fit; the finished single file is below the fold.)
+        check(rows.size() == 7 && rows[0].row == 0 && rows[6].row == 6, "downloads: the rows shown are the rows drawn");
+        bool rowHit = rows.size() == 7;
+        for (const MusicAppTest::DlRow& rw : rows) {
+            aim(rw.cx, rw.cy);
+            rowHit = rowHit && r.downloadsHovered() == rw.row;
+        }
+        check(rowHit, "downloads: the laser hits each row it is aimed at");
+        // The folder's expand arrow; a file row has none.
+        aim(-0.36f, rows[0].cy);
+        const bool arrowHit = r.downloadsArrowHovered() == 0 && r.downloadsHovered() == 0;
+        aim(-0.36f, rows[1].cy);
+        const bool noFileArrow = r.downloadsArrowHovered() == -1 && r.downloadsHovered() == 1;
+        check(arrowHit && noFileArrow, "downloads: the expand arrow hits on the folder row, not on a file row");
+        lift();
+        // The footer buttons.
+        float footerY = 0.0f;
+        std::vector<float> cx, halfW;
+        MusicAppTest::downloadsFooter(r, footerY, cx, halfW);
+        bool btnHit = cx.size() == 3;
+        for (std::size_t i = 0; i < cx.size(); ++i) {
+            aim(cx[i], footerY);
+            btnHit = btnHit && r.downloadsButtonHovered() == static_cast<int>(i);
+        }
+        check(btnHit, "downloads: the laser hits each footer button");
+        lift();
+        // The scroll that brings the last row up, and back.
+        check(MusicAppTest::downloadMaxFirst(r) == 1, "downloads: one scroll brings the last row up");
+        r.scrollDownloads(1);
+        MusicAppTest::downloadRows(r, rows);
+        const bool scrolled = rows.size() == 7 && rows[0].row == 1 && rows[6].row == 7;
+        r.scrollDownloads(-1);
+        MusicAppTest::downloadRows(r, rows);
+        check(scrolled && !rows.empty() && rows[0].row == 0, "downloads: the list scrolls to the last row and back");
+        // The pending-close note takes the footer's old band: the buttons move down, and a press
+        // at the old height hits nothing.
+        r.setClosePending(true);
+        r.setCloseNote("The player closes when the downloads are finished.");
+        showList(jobs, true, true, true);
+        settle(4);
+        MusicAppTest::downloadsFooter(r, footerY, cx, halfW);
+        const bool movedDown = std::fabs(footerY - -0.505f) < 0.001f && !cx.empty();
+        aim(cx[0], -0.44f);  // (the buttons' old height)
+        const bool oldMisses = r.downloadsButtonHovered() == -1 && r.downloadsHovered() == -1;
+        aim(cx[0], footerY);
+        const bool newHits = r.downloadsButtonHovered() == 0;
+        lift();
+        check(movedDown && oldMisses && newHits,
+              "downloads: the pending-close note moves the footer buttons down, out of their old band");
+        r.setClosePending(false);
+        r.setCloseNote("");
+    }
 }
 
 int main(int argc, char** argv) {

@@ -880,10 +880,12 @@ public:
     void setDownloadsFocus(int job);
     // The expand arrow of the hovered folder row (its row index), or -1.
     int downloadsArrowHovered() const { return downloadsArrowHovered_; }
-    // "The player closes when the downloads are finished": the note on the Downloads page and the
-    // mark on the rail's power button.
+    // "The player closes when the downloads are finished": the note (on every hub page) and the
+    // mark on the rail's power button. The note's text: empty = no note.
     void setClosePending(bool pending) { closePending_ = pending; }
     bool closePending() const { return closePending_; }
+    void setCloseNote(const std::string& text) { closeNote_ = text; }
+    const std::string& closeNote() const { return closeNote_; }
     // The laser is on something on the panel that a press acts on (a card, row, button, rail item...).
     bool laserOnPanelTarget() const;
     // Centre (panel metres) of what a button press acts on now: the dialog's highlighted option, the
@@ -2205,6 +2207,9 @@ private:
     int downloadsHovered_ = -1;
     int downloadsArrowHovered_ = -1;  // the expand arrow of this row (an index into downloadJobs_)
     bool closePending_ = false;       // the player closes when the downloads are finished
+    std::string closeNote_;           // the pending-close note's text (empty: no note)
+    // The pending-close note is drawn now (its band stays free: the Downloads footer row moves down).
+    bool closeNoteShown() const { return !closeNote_.empty() && panelToast_.empty() && !keyboardModal_.visible; }
     // Whether the row `i` of downloadJobs_ is listed under the current downloads filter (a file row
     // follows its job's state).
     bool downloadRowVisible(int i) const {

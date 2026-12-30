@@ -703,6 +703,8 @@ inline UiRect downloadFileButton(float cy, int which) {
 // The expand arrow of a folder row: the icon well at its left end.
 inline UiRect downloadArrow(float cy) { return {-0.36f, cy, 0.060f, 0.048f}; }
 constexpr float kDownloadsFooterY = -0.44f;
+// While the pending-close note shows, the footer row sits lower: the note takes its old band.
+inline float downloadsFooterY(bool noteShown) { return noteShown ? -0.505f : kDownloadsFooterY; }
 // The rail's Close Player button: the top row, right of the PIXEL VR name (its x is measured from
 // the name each frame, so the two never overlap).
 inline UiRect powerButton(float cx) { return {cx, kHeaderY, 0.026f, 0.026f}; }
@@ -4996,7 +4998,7 @@ void VulkanRenderer::updatePointer() {
                 }
             } else if (downloadsVisible_) {
                 if (!downloadsButtons_.empty() &&
-                    std::fabs(hyy - hub::kDownloadsFooterY) <= kDlBtnH * 0.5f + hub::kHitPad) {
+                    std::fabs(hyy - hub::downloadsFooterY(closeNoteShown())) <= kDlBtnH * 0.5f + hub::kHitPad) {
                     std::vector<float> cx, halfW;
                     downloadsButtonLayout(cx, halfW);
                     for (std::size_t i = 0; i < cx.size(); ++i) {
@@ -15243,7 +15245,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
             }
 
             // Bottom global action buttons centered in content area
-            const float dbtnCy = hub::kDownloadsFooterY;
+            const float dbtnCy = hub::downloadsFooterY(closeNoteShown());
             std::vector<float> btnCx, btnHalfW;
             downloadsButtonLayout(btnCx, btnHalfW);
             drawUiElement(vpPanel, kContentCx, dbtnCy + 0.060f, 0.64f, 0.0010f,
@@ -15273,11 +15275,6 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
             if (visRows.empty()) {
                 drawFitCentered(kContentCx, 0.02f, 0.80f, scStd, slateCol,
                                 "No transfers in this view");
-            }
-            // The note while the player waits for the downloads to finish before closing.
-            if (closePending_) {
-                drawFitCentered(kContentCx, -0.397f, 0.80f, scDetail, accentTextCol,
-                                "The player closes when the downloads are finished");
             }
             for (int v = 0; v < static_cast<int>(visRows.size()); ++v) {
                 const int i = visRows[static_cast<std::size_t>(v)].row;
@@ -17646,6 +17643,31 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
             withHeadingFont([&] { drawFitCentered(iconX, cy, 0.024f, scCaption, dark, "!"); });
         }
         drawFitCentered(0.018f, cy, 2.0f * hw - 0.09f, toastSc, textCol, panelToast_);
+    }
+
+    // =========================================================================
+    // The pending-close note: a pill in the toast's band, on every hub page (not over the keyboard
+    // or the share form). While a toast shows, the note waits — the toast is the newer message.
+    // (On the Downloads page the footer row has moved down; its band is this pill's.)
+    // =========================================================================
+    if (drawPanelUi && closeNoteShown() && textReady_ && uiPipeline_ != VK_NULL_HANDLE &&
+        (hubOpen || actionMenu_.visible) && !(actionMenu_.visible && actionMenu_.page == menupage::ShareEditor)) {
+        const float noteSc = scBody;
+        const float textW = std::min(measureString(noteSc, closeNote_), 1.08f);
+        const float hw = std::min(0.60f, 0.5f * textW + 0.075f);
+        const float hh = tok::kCtlM;
+        const float cy = -0.420f;
+        const float accent[4] = {themeAccentCol[0], themeAccentCol[1], themeAccentCol[2], 1.0f};
+        const float accentTxt[4] = {accentTextCol[0], accentTextCol[1], accentTextCol[2], 1.0f};
+        const float fill[4] = {glassControlT[0], glassControlT[1], glassControlT[2], 0.95f};
+        bindPipe(uiPipeline_);
+        drawBox(vpPanel, 0.0f, cy, hw, hh, fill, tok::kRadiusPill, tok::kBorderRest, accent);
+        const float iconX = -hw + 0.034f;
+        drawUiElement(vpPanel, iconX, cy, tok::kIconS, tok::kIconS, UiShape::Power, accentTxt);
+        bindPipe(textPipeline_);
+        vkCmdBindDescriptorSets(commandBuffer_, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                textPipelineLayout_, 0, 1, &textSet_, 0, nullptr);
+        drawFitCentered(0.018f, cy, 2.0f * hw - 0.09f, noteSc, themeTextCol, closeNote_);
     }
 
     // Tracked controller 3D models (lit capsule), drawn before the laser/cursor.
