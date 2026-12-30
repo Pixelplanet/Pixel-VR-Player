@@ -491,6 +491,8 @@ if(PIXELVR_BUILD_TOOLS)
     if(PIXELVR_ENABLE_MEDIA)
         add_executable(frame_step_test tools/frame_step_test.cpp)
         target_link_libraries(frame_step_test PRIVATE pixelvr_core)
+        add_executable(pause_clock_test tools/pause_clock_test.cpp)
+        target_link_libraries(pause_clock_test PRIVATE pixelvr_core)
         if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SIZEOF_VOID_P EQUAL 8)
             # LD_PRELOAD: a hardware video decoder without a headset, with faults to order
             # (tools/fake_v4l2_test.sh).

@@ -1,7 +1,7 @@
 {
   "id": "org.pixelvr.watch-together",
   "name": "Watch Together",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "api": 1,
   "description": "Watch the same video in step with friends over a Syncplay server: the server and the others see your name, the room and the video's length and position, never its name.",
   "author": "Pixel VR Player",

@@ -2317,6 +2317,33 @@ def part_official(ctx):
     if mx >= 0.8:
         ok = False
         notes.append("FAIL: drift after seeks with official peer %.3f s" % mx)
+
+    # The peer falls behind a little, as a slower player does after a skip: one short pause
+    # of ours, as long as needed (not up to the server's next State), and no second one.
+    waits = []
+    for _ in range(3):
+        t = MONO()
+        with peer.lock:
+            peer.pos = peer.pos_now() - 0.75
+            peer.pos_at = MONO()
+            peer.last_player_pos = peer.pos
+        if not wait_for(lambda: a.control_count(t, "pause") > 0, 8):
+            ok = False
+            notes.append("FAIL: no pause although the official peer is 0.75 s behind")
+            break
+        wait_for(lambda: a.control_count(t, "play") > 0, 6)
+        time.sleep(6)
+        with a.lock:
+            mine = [(tt, m.get("do")) for tt, m in a.controls if tt >= t]
+        if [d for _, d in mine] != ["pause", "play"]:
+            ok = False
+            notes.append("FAIL: one pause and one play expected, got %s" % [d for _, d in mine])
+            break
+        waits.append(mine[1][0] - mine[0][0])
+    notes.append("peer 0.75 s behind: paused for %s s" % ["%.2f" % w for w in waits])
+    if len(waits) == 3 and sum(waits) / 3 > 0.95:
+        ok = False
+        notes.append("FAIL: our pauses last too long")
     if peer.errors:
         ok = False
         notes.append("FAIL: peer errors %s" % peer.errors[:3])

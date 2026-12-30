@@ -322,6 +322,7 @@ ahead). First matching row wins.
 
 - **Wait** lasts `d` seconds and then until `d <= 0.2`, at most 10 s; a room pause or skip ends it. Then `Synced`. So a side whose
   room stands still (the other one is waiting for data) stays paused; resuming after `d` seconds led to seeking back [M].
+  Its end is looked for on every tick, not only when a State arrives (one a second): it lasted up to a second too long.
 - **Our own wait never stays behind:** if we stop following while in `Wait` (Hold, Leave, connection lost), play again.
 - **Cooldown:** 3 s after a correction in `Synced`. Real news (skip, pause, play) is never delayed.
 - **From the end:** when our player ended and we are catching up, rows 3 and 4 are skipped so row 5/7 can seek back — the player

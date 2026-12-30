@@ -173,7 +173,7 @@ class Plugin {
 public:
     Plugin() {
         strict_ = getenv("WATCH_TOGETHER_STRICT") != nullptr;  // test hook: only tightens
-        out_.line("{\"type\":\"hello\",\"api\":1,\"name\":\"Watch Together\",\"version\":\"0.1.0\"}");
+        out_.line("{\"type\":\"hello\",\"api\":1,\"name\":\"Watch Together\",\"version\":\"0.1.1\"}");
     }
 
     int run() {
@@ -1375,6 +1375,11 @@ private:
             out_.log("no state for 12.5s");
             conn_.fail("timeout");
             onConnectionLost(now);
+        }
+        // Our own wait ends when it is over, not with the server's next State (one a second): it lasted up to
+        // a second too long, and we were behind then.
+        if (proto_ == Proto::Ready && m_.phase == Phase::Wait) {
+            applyAction(step(m_, makeRoomView(now), makePlayerView(now), now), now);
         }
         // Heartbeat: never go quiet for long (the server drops silent clients).
         if (proto_ == Proto::Ready && now - lastStateSentAt_ > 4000) {

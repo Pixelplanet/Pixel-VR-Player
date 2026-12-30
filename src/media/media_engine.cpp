@@ -1993,6 +1993,12 @@ struct MediaEngine::Impl {
         clockHold.store(false);
         primed = false;
     }
+    // Pause and Play act on the clock at once, whoever presses them (setPaused). Not left to the decode thread:
+    // with the frame queue full it waits in pushFrame / pushDrm until a picture is taken, so for the whole
+    // pause, and the clock ran on: after a short pause as much video was skipped as the pause was long.
+    void resumeClockLocked() {
+        if (!paused.load() && !clockHold.load()) playClock.resume();  // (no-op while it runs)
+    }
     void releaseClockHoldLocked() {
         if (!clockHold.exchange(false)) return;
         playClock.start(clockHoldPts);
@@ -3148,7 +3154,7 @@ void MediaEngine::Impl::decodeLoop() {
                     queueCv.wait_until(lock, std::min(target, clock::now() + std::chrono::milliseconds(50)));
                 }
             }
-            masterClock.store(outPts);
+            // (masterClock, so position(), is the shown picture's: this one is still to come.)
         }
 
         if (!running.load()) {
@@ -5772,8 +5778,8 @@ void MediaEngine::Impl::decodeLoop() {
                 wasPaused = true;
             }
             haveClock = false;  // re-establish the wall clock on resume
-            playClock.freeze();  // hold the clock so video doesn't advance
             std::unique_lock<std::mutex> lock(mutex);
+            if (paused.load()) playClock.freeze();  // hold the clock so video doesn't advance (setPaused did already)
             const bool canDecode = !eofFlushed && !hwFallbackPending && !deferredDecoderTrip;
             if (!canDecode) {
                 if (!stepResumePending()) finishEmptySeekLocked();
@@ -5791,7 +5797,10 @@ void MediaEngine::Impl::decodeLoop() {
             audioCv.notify_all();
 #endif
         }
-        if (!pausedNow && !clockHold.load()) playClock.resume();  // no-op unless resuming from pause
+        if (!pausedNow && !playClock.running.load()) {
+            std::lock_guard<std::mutex> lock(mutex);
+            resumeClockLocked();
+        }
         if (eofFlushed) {
             // The end: the decoders are drained, so nothing more would be taken. Wait for a seek.
 #ifdef PIXELVR_HAVE_PULSE
@@ -7639,6 +7648,12 @@ void MediaEngine::setPaused(bool paused) {
             }
         }
         impl_->paused.store(paused);
+        if (paused) {
+            impl_->playClock.freeze();
+        } else if (resumeAt < 0.0 && !impl_->hwStepPlay.load() && impl_->seekTarget.load() < 0.0 &&
+                   impl_->displayPos.load() < 0.0 && (impl_->primed || impl_->audioOnly)) {
+            impl_->resumeClockLocked();  // (after a seek or a step its first picture starts the clock)
+        }
     }
     impl_->queueCv.notify_all();
     if (resumeAt >= 0.0) impl_->refreshSeekSubtitles(resumeAt);
