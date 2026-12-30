@@ -10,8 +10,12 @@
 #
 # The material (all made here, none downloaded):
 #   h264_1080i50_tff.mp4 / _bff.mp4   1080i H.264, both field orders, moving picture + sine audio
-#   h264_1080i50_tff.ts               the same in a transport stream (SPS in band, no extradata)
+#   h264_1080i50_tff.ts               the same in a transport stream
+#   h264_1080i50_tff.h264             the same as a raw elementary stream (no extradata)
 #   h264_1080i50_10bit.mp4            1080i H.264, 10 bit
+#   h264_midchange.ts                 4 s interlaced then 4 s progressive in one stream
+#   h264_256x144i.mp4                 small interlaced file at the scrub preview's exact size
+#   h264_384x216i.mp4                 small interlaced file at the thumbnail card's exact size
 #   mpeg2_576i50_tff.mpg              DVD-style MPEG-2, top field first
 #   mpeg2_480i60_bff.mpg              NTSC-style MPEG-2, bottom field first
 #   dv_pal_576i50.dv / dv_ntsc_480i60.dv   camcorder DV (4:2:0 and 4:1:1)
@@ -77,10 +81,36 @@ gen h264_prog_marked.mp4 -f lavfi -i "$SRC1080P,format=yuv420p" \
 gen prog_h264.mp4 -f lavfi -i "$SRC1080P,format=yuv420p" -f lavfi -i "sine=frequency=440:duration=8" \
     -c:v libx264 -preset veryfast -crf 18 -c:a aac -shortest
 gen prog_1080p50.mp4 -f lavfi -i "$SRC1080,format=yuv420p" -c:v libx264 -preset veryfast -crf 18
+# A raw Annex B elementary stream: no container, no extradata, so the engine must read the sequence
+# parameters from the first packets before it opens a decoder.
+gen h264_1080i50_tff.h264 -f lavfi -i "$TFF1080" \
+    -c:v libx264 -preset veryfast -crf 18 -x264-params tff=1 -f h264
+# Small interlaced files at exactly the scrub preview's size (256x144) and the thumbnail card's
+# size (384x216): panning vertical stripes, so edges (and comb lines) are everywhere in every frame
+# and no scaling blurs them away - the preview's and the card's pictures can be checked.
+gen h264_256x144i.mp4 -f lavfi -i "color=c=black:size=512x144:rate=50:duration=8,drawgrid=w=16:h=9999:t=8:c=white,crop=256:144:x='mod(t*600\,256)':y=0,tinterlace=interleave_top,format=yuv420p" \
+    -c:v libx264 -preset veryfast -crf 18 -g 25 -x264-params tff=1
+# The same at exactly the thumbnail card's size (384x216), so the card shows it without scaling.
+gen h264_384x216i.mp4 -f lavfi -i "color=c=black:size=768x216:rate=50:duration=8,drawgrid=w=16:h=9999:t=8:c=white,crop=384:216:x='mod(t*600\,384)':y=0,tinterlace=interleave_top,format=yuv420p" \
+    -c:v libx264 -preset veryfast -crf 18 -g 25 -x264-params tff=1
+# A change in mid-file: 4 s interlaced, then 4 s progressive, in one transport stream (the sequence
+# parameters change mid-file).
+gen _deint_a.ts -f lavfi -i "$TFF1080" -t 4 \
+    -c:v libx264 -preset veryfast -crf 18 -x264-params tff=1 -f mpegts
+gen _deint_b.ts -f lavfi -i "$SRC1080P,format=yuv420p" -t 4 \
+    -c:v libx264 -preset veryfast -crf 18 -f mpegts
+printf "file '%s'\nfile '%s'\n" "$W/_deint_a.ts" "$W/_deint_b.ts" > "$W/_deint_list.txt"
+if ffmpeg -loglevel error -y -f concat -safe 0 -i "$W/_deint_list.txt" -c copy "$W/h264_midchange.ts" \
+        2>"$W/h264_midchange.ts.err"; then
+    echo "made  h264_midchange.ts"
+else
+    echo "FAIL  h264_midchange.ts"; sed 's/^/        /' "$W/h264_midchange.ts.err"; exit 2
+fi
+rm -f "$W/_deint_a.ts" "$W/_deint_b.ts" "$W/_deint_list.txt"
 
 # What the decoder says about the first pictures (the test checks this itself; this is for the eye).
 echo "-- decoder marks (interlaced,top_field_first) of the first pictures:"
-for f in "$W"/*.mp4 "$W"/*.mpg "$W"/*.ts "$W"/*.dv; do
+for f in "$W"/*.mp4 "$W"/*.mpg "$W"/*.ts "$W"/*.dv "$W"/*.h264; do
     printf '  %-28s %s\n' "$(basename "$f")" \
         "$(ffprobe -v error -select_streams v:0 -show_entries frame=interlaced_frame,top_field_first \
            -of csv=p=0 -read_intervals '%+#3' "$f" 2>/dev/null | tr '\n' ' ')"

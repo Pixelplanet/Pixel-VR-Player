@@ -19,6 +19,8 @@
 
 #ifdef PIXELVR_HAVE_MEDIA
 #include "media/media_engine.hpp"
+#include "media/scrub_preview.hpp"
+#include "ui/thumbnail_cache.hpp"
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
@@ -28,6 +30,7 @@ extern "C" {
 
 #include <algorithm>
 #include <chrono>
+#include <filesystem>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -416,24 +419,43 @@ void engineCheck(const std::string& path, bool expectSoftwareNoHwOpen) {
         expect("engine: interlaced H.264 gets the software decoder", codec.find("(sw)") != std::string::npos, true);
         expectInt("engine: no hardware session was opened to find out", hwOpens, 0);
     }
+    // A raw elementary stream carries no timestamps: it plays, but there is no position to check.
+    const bool timed = e.duration() > 0.0;
     e.setMuted(true);
     e.setPaused(false);
     VideoFrame f;
     double sumComb = 0.0;
     int shown = 0;
     uint64_t lastSerial = 0;
+    double lastPts = 0.0;
     const auto t0 = std::chrono::steady_clock::now();
     while (std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(2500)) {
         if (e.latestFrame(f) && f.serial != lastSerial) {
             lastSerial = f.serial;
             sumComb += combScoreOfNv12(f);
+            lastPts = f.pts;
             ++shown;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(4));
     }
-    std::printf("      engine: %d pictures shown, mean comb %.4f, position %.2f s\n", shown,
-                shown > 0 ? sumComb / shown : 0.0, e.position());
-    expect("engine: it plays", shown > 10 && e.position() > 0.5, true);
+    std::printf("      engine: %d pictures shown, mean comb %.4f, position %.2f s, last picture pts %.2f s\n", shown,
+                shown > 0 ? sumComb / shown : 0.0, e.position(), lastPts);
+    // Audio sync: one picture out per picture in keeps the timestamps, so the picture's own pts must
+    // track the playback position (the audio plays to the same clock).
+    if (timed) {
+        expect("engine: it plays", shown > 10 && e.position() > 0.5, true);
+        expect("engine: picture pts tracks the position (audio sync)", shown > 10 && std::fabs(lastPts - e.position()) < 0.5,
+               true);
+    } else {
+        expect("engine: it plays (untimed stream)", shown > 10, true);
+    }
+    if (!timed) {
+        if (expectSoftwareNoHwOpen) {
+            expect("engine: shown pictures are clean", shown > 0 && sumComb / shown < 0.006, true);
+        }
+        e.close();
+        return;
+    }
     // A seek: the picture at the target is clean too, and playback goes on from there.
     e.seek(e.duration() > 4.0 ? e.duration() / 2 : 1.0);
     double sumComb2 = 0.0;
@@ -452,10 +474,133 @@ void engineCheck(const std::string& path, bool expectSoftwareNoHwOpen) {
                 shown2 > 0 ? sumComb2 / shown2 : 0.0, e.position());
     expect("engine: plays on after the seek", shown2 > 5, true);
     if (expectSoftwareNoHwOpen) {
-        expect("engine: shown pictures are clean", shown > 0 && sumComb / shown < 0.02, true);
-        expect("engine: clean after the seek too", shown2 > 0 && sumComb2 / shown2 < 0.02, true);
+        expect("engine: shown pictures are clean", shown > 0 && sumComb / shown < 0.006, true);
+        expect("engine: clean after the seek too", shown2 > 0 && sumComb2 / shown2 < 0.006, true);
+    }
+    // Frame stepping (docs/FRAME_STEP.md): paused, every stepped picture is clean too - forward steps
+    // come off the playback decoder, backward steps off the software step decoder; both are hooked.
+    if (timed && expectSoftwareNoHwOpen) {
+        e.setPaused(true);
+        std::this_thread::sleep_for(std::chrono::milliseconds(400));
+        int stepped = 0;
+        double stepComb = 0.0;
+        uint64_t serial = lastSerial;
+        for (int i = 0; i < 4; ++i) {
+            const bool forward = i < 2;
+            if (forward ? !e.stepForward() : !e.stepBackward()) break;
+            const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            bool got = false;
+            while (std::chrono::steady_clock::now() < until) {
+                if (e.latestFrame(f) && f.serial != serial) {
+                    serial = f.serial;
+                    stepComb += combScoreOfNv12(f);
+                    ++stepped;
+                    got = true;
+                    break;
+                }
+                if (e.frameStepState().status == MediaEngine::FrameStepStatus::Failed) break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+            if (!got) break;
+        }
+        std::printf("      engine: %d stepped pictures, mean comb %.4f\n", stepped,
+                    stepped > 0 ? stepComb / stepped : 0.0);
+        expect("engine: frame steps deliver clean pictures", stepped >= 3 && stepComb / stepped < 0.006, true);
+        e.setPaused(false);
     }
     e.close();
+}
+
+// The comb score of an RGBA picture (what the scrub preview and the thumbnail card show), on the
+// luma approximation. Same metric as combScoreOfNv12.
+double combScoreOfRgba(const std::vector<uint8_t>& rgba, int w, int h) {
+    if (w < 4 || h < 6 || rgba.size() < static_cast<size_t>(w) * h * 4) return 0.0;
+    std::vector<uint8_t> gray(static_cast<size_t>(w) * h);
+    for (size_t i = 0, n = static_cast<size_t>(w) * h; i < n; ++i) {
+        const uint8_t* p = rgba.data() + i * 4;
+        gray[i] = static_cast<uint8_t>((p[0] * 77 + p[1] * 150 + p[2] * 29) >> 8);
+    }
+    double sum = 0.0;
+    long n = 0;
+    for (int y = 2; y + 2 < h; ++y) {
+        const uint8_t* row = gray.data() + static_cast<size_t>(y) * w;
+        const uint8_t* up1 = row - w;
+        const uint8_t* dn1 = row + w;
+        const uint8_t* up2 = row - 2 * w;
+        const uint8_t* dn2 = row + 2 * w;
+        for (int x = 0; x < w; x += 2) {
+            sum += deinterlace::combScore(row[x], up1[x], dn1[x], up2[x], dn2[x]);
+            ++n;
+        }
+    }
+    return n > 0 ? sum / n / 255.0 : 0.0;
+}
+
+// The scrub preview (timeline hover) shows the clean picture: ask for a few timestamps of the small
+// interlaced file (its size is the preview's own, so no scaling blurs the comb lines away) and check
+// the pictures that come back.
+void scrubCheck(const std::string& path) {
+    ScrubPreview preview;
+    preview.setSource(path, 0);
+    preview.setHdrConversion(false, 1.0f);
+    int got = 0;
+    double sum = 0.0;
+    for (double t = 0.5; t <= 3.5 && got < 3; t += 1.0) {
+        preview.request(t);
+        std::vector<uint8_t> rgba;
+        double seconds = 0.0;
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+        while (std::chrono::steady_clock::now() < until) {
+            if (preview.fetch(rgba, seconds)) {
+                const double c = combScoreOfRgba(rgba, ScrubPreview::kWidth, ScrubPreview::kHeight);
+                std::printf("      scrub preview at %.2f s: comb %.4f\n", seconds, c);
+                sum += c;
+                ++got;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+    }
+    expect("scrub preview: pictures come", got >= 2, true);
+    expect("scrub preview: pictures are clean", got > 0 && sum / got < 0.02, true);
+}
+
+// The thumbnail card shows the clean picture too (the small file is the card's own size, so no
+// scaling blurs the comb lines away). The card cache lives in $HOME/.cache/pixelvr/thumbs, so the
+// check runs with a fresh HOME of its own: it must see this run's decode, not a picture an earlier
+// run cached.
+void thumbCheck(const std::string& path) {
+    char dirTemplate[] = "/tmp/deint-thumb.XXXXXX";
+    const char* dir = mkdtemp(dirTemplate);
+    const char* oldHome = std::getenv("HOME");
+    const std::string savedHome = oldHome != nullptr ? oldHome : "";
+    if (dir != nullptr) setenv("HOME", dir, 1);
+    bool got = false;
+    double c = 0.0;
+    {
+        ThumbnailCache cache;
+        cache.request(path, true, true);
+        std::vector<uint8_t> rgba;
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+        while (std::chrono::steady_clock::now() < until) {
+            if (cache.get(path, rgba)) {
+                got = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        if (got) c = combScoreOfRgba(rgba, ThumbnailCache::kWidth, ThumbnailCache::kHeight);
+    }
+    if (dir != nullptr) {
+        setenv("HOME", savedHome.c_str(), 1);
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
+    if (got) {
+        std::printf("      thumbnail card: comb %.4f\n", c);
+        expect("thumbnail card: picture is clean", c < 0.02, true);
+    }
+    expect("thumbnail card: a picture comes", got, true);
 }
 
 // Prints the comb evidence of the first marked pictures of a file: the frame mean and the fraction of
@@ -627,6 +772,57 @@ int benchFile(const std::string& path) {
     avcodec_free_context(&ctx);
     avformat_close_input(&fmt);
     return 0;
+}
+
+// Prints what the SPS parser finds in a real file (extradata first, then the first packets, like the
+// engine's open does), for cross-checking against ffmpeg's trace_headers bitstream filter.
+int spsProbe(const std::string& path) {
+    AVFormatContext* fmt = nullptr;
+    if (avformat_open_input(&fmt, path.c_str(), nullptr, nullptr) < 0) return 2;
+    if (avformat_find_stream_info(fmt, nullptr) < 0) {
+        avformat_close_input(&fmt);
+        return 2;
+    }
+    const int vIdx = av_find_best_stream(fmt, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
+    if (vIdx < 0) {
+        avformat_close_input(&fmt);
+        return 2;
+    }
+    AVStream* st = fmt->streams[vIdx];
+    AVCodecParameters* cp = st->codecpar;
+    h264sps::SpsInfo info;
+    bool found = false;
+    const char* where = "none";
+    if (cp->extradata != nullptr && cp->extradata_size > 0) {
+        found = h264sps::firstSpsInExtradata(cp->extradata, static_cast<size_t>(cp->extradata_size), info);
+        if (found) where = "extradata";
+    }
+    if (!found) {
+        AVPacket* pk = av_packet_alloc();
+        int packets = 0;
+        while (!found && packets < 32 && av_read_frame(fmt, pk) >= 0) {
+            if (pk->stream_index == vIdx) {
+                ++packets;
+                const int nalLen = 4;  // length-prefixed in MP4; Annex B in TS (0)
+                found = h264sps::forEachNalUnit(cp->codec_id == AV_CODEC_ID_H264 && cp->extradata_size > 0 ? nalLen : 0,
+                                                pk->data, static_cast<size_t>(pk->size),
+                                                [&](const uint8_t* nal, size_t n) {
+                                                    if (!found && (nal[0] & 0x1f) == 7) found = h264sps::parseSps(nal, n, info);
+                                                });
+                if (found) where = "first packets";
+            }
+            av_packet_unref(pk);
+        }
+        av_packet_free(&pk);
+    }
+    std::printf("sps %s: %s, %s, coded %dx%d, %s\n", path.c_str(), found ? where : "no SPS found",
+                info.interlace == h264sps::Interlace::Interlaced ? "interlaced"
+                : info.interlace == h264sps::Interlace::Progressive ? "progressive" : "unknown",
+                info.codedWidth, info.codedHeight,
+                info.interlace != h264sps::Interlace::Interlaced ? "frame-mbs-only"
+                : info.mbAdaptiveFrameField ? "MBAFF" : "PAFF");
+    avformat_close_input(&fmt);
+    return found ? 0 : 1;
 }
 
 // ---- Bench ---------------------------------------------------------------------------------------------
@@ -1127,6 +1323,9 @@ int main(int argc, char** argv) {
     if (argc > 2 && std::strcmp(argv[1], "--benchfile") == 0) {
         return benchFile(argv[2]);
     }
+    if (argc > 2 && std::strcmp(argv[1], "--sps") == 0) {
+        return spsProbe(argv[2]);
+    }
     if (argc > 1 && std::strcmp(argv[1], "--bench") != 0) {
         const std::string dir = argv[1];
         const std::string dump = argc > 2 ? argv[2] : "";
@@ -1135,6 +1334,7 @@ int main(int argc, char** argv) {
 
         // Real interlaced: combs before, clean after, kept rows verbatim.
         for (const char* name : {"h264_1080i50_tff.mp4", "h264_1080i50_bff.mp4", "h264_1080i50_tff.ts",
+                                 "h264_1080i50_tff.h264", "h264_1080i50_10bit.mp4", "h264_256x144i.mp4", "h264_384x216i.mp4",
                                  "mpeg2_576i50_tff.mpg", "mpeg2_480i60_bff.mpg", "dv_pal_576i50.dv",
                                  "dv_ntsc_480i60.dv"}) {
             const FileReport rep = runFile(file(name), 40, dump);
@@ -1171,12 +1371,31 @@ int main(int argc, char** argv) {
             expectInt(what, rep.deinterlaced, 0);
         }
 
+        // A change in mid-file: 4 s interlaced, then 4 s progressive in one transport stream (the sequence
+        // parameters change mid-file). The first part is deinterlaced, the second passes through.
+        {
+            const FileReport rep = runFile(file("h264_midchange.ts"), 220, dump);
+            expect("file: midchange decodes past the change", rep.frames > 150, true);
+            expect("file: midchange first part is marked", rep.marked >= 90, true);
+            expect("file: midchange second part is not marked", rep.marked < rep.frames, true);
+            expect("file: midchange first part is deinterlaced", rep.deinterlaced >= 80, true);
+            expect("file: midchange never deinterlaces an unmarked picture", rep.deinterlaced <= rep.marked, true);
+        }
+
         // Through the MediaEngine, as a screen sees it.
         std::printf("-- through the MediaEngine\n");
         engineCheck(file("h264_1080i50_tff.mp4"), true);
         engineCheck(file("h264_1080i50_tff.ts"), true);
+        engineCheck(file("h264_1080i50_tff.h264"), true);  // raw stream: the packet-scan path, no timestamps
+        engineCheck(file("h264_midchange.ts"), true);
         engineCheck(file("mpeg2_576i50_tff.mpg"), false);
         engineCheck(file("prog_h264.mp4"), false);
+
+        // The other screens that show such a video: the timeline hover preview and the thumbnail card
+        // (the small file is their own size, so no scaling blurs the comb lines away).
+        std::printf("-- the other screens\n");
+        scrubCheck(file("h264_256x144i.mp4"));
+        thumbCheck(file("h264_384x216i.mp4"));
     }
 #endif  // PIXELVR_HAVE_MEDIA
 

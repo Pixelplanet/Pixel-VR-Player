@@ -51,6 +51,21 @@ void expectInt(const char* what, long long got, long long want) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    // ---- interlaced H.264 goes to the software decoder (section 8) -----------------------------------
+    // Decided from the sequence parameters before a decoder is opened (src/media/h264_sps.hpp); the
+    // hardware decoder is never opened to find out. The SPS parsing itself is checked in
+    // tools/deinterlace_test.cpp.
+    expect("h264 interlaced 1080i sw", h264InterlacedInSoftware(true, 1920, 1080), true);
+    expect("h264 interlaced 1920x1088 sw", h264InterlacedInSoftware(true, 1920, 1088), true);
+    expect("h264 interlaced 576i sw", h264InterlacedInSoftware(true, 720, 576), true);
+    expect("h264 interlaced 480i sw", h264InterlacedInSoftware(true, 720, 480), true);
+    expect("h264 interlaced portrait sw", h264InterlacedInSoftware(true, 1080, 1920), true);
+    expect("h264 interlaced one row over 1088 keeps hw", h264InterlacedInSoftware(true, 1920, 1090), false);
+    expect("h264 interlaced 4K keeps hw", h264InterlacedInSoftware(true, 3840, 2160), false);
+    expect("h264 progressive keeps its decoder", h264InterlacedInSoftware(false, 1920, 1080), false);
+    expect("h264 progressive 4K keeps its decoder", h264InterlacedInSoftware(false, 3840, 2160), false);
+    expect("h264 unknown size keeps its decoder", h264InterlacedInSoftware(true, 0, 0), false);
+
     // ---- VP9 by size ------------------------------------------------------------------------------
     expect("vp9 1280x720 sw", vp9InSoftware(1280, 720), true);   // the owner's clip
     expect("vp9 782x720 sw", vp9InSoftware(782, 720), true);     // the owner's other clip
@@ -798,7 +813,8 @@ int main(int argc, char** argv) {
             e.setMuted(true);
             e.setPaused(false);
             const std::string codec = e.codecName();
-            std::printf("opened %dx%d with %s\n", e.width(), e.height(), codec.c_str());
+            std::printf("opened %dx%d with %s, hardware opens %u\n", e.width(), e.height(), codec.c_str(),
+                        e.decoderOpenCount());
             // Second argument: what the codec name must contain ("(sw)", "v4l2m2m", ...). Without it the
             // check only says it is one of the two.
             if (argc > 2) {
