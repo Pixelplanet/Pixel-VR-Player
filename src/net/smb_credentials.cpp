@@ -511,6 +511,29 @@ std::vector<SmbShare> SmbCredentialsManager::shares() const {
 
 namespace {
 
+// An authority (host[:port] or [IPv6][:port]) split the way an address reads it: the host without
+// the brackets and without the port (0 when there is none). A stored share's host field is read the
+// same way, so a host typed as "[fd00::10]" matches the address "smb://[fd00::10]/..." (the field is
+// stored as typed, brackets and all, because the addresses built from it need them).
+bool splitAuthority(const std::string& authority, std::string& host, int& port) {
+    host = authority;
+    port = 0;
+    if (host.empty()) return false;
+    if (host.front() == '[') {  // [IPv6]:port
+        const std::size_t close = host.find(']');
+        if (close == std::string::npos) return false;
+        if (close + 1 < host.size() && host[close + 1] == ':') port = std::atoi(host.c_str() + close + 2);
+        host = host.substr(1, close - 1);
+    } else {
+        const std::size_t colon = host.rfind(':');
+        if (colon != std::string::npos && host.find(':') == colon) {
+            port = std::atoi(host.c_str() + colon + 1);
+            host = host.substr(0, colon);
+        }
+    }
+    return !host.empty();
+}
+
 // The same login: SMB by host and share, SFTP / WebDAV by server (as findRemote matches).
 bool sameLogin(const SmbShare& s, const std::string& protocol, const std::string& host, const std::string& share,
                int port) {
@@ -519,10 +542,16 @@ bool sameLogin(const SmbShare& s, const std::string& protocol, const std::string
 }
 
 // Where a server checks a login: an SMB share ("smb://host:0/share"; the server itself for its
-// share list), an SFTP / WebDAV server ("sftp://host:22"). Lower case, port filled in.
+// share list), an SFTP / WebDAV server ("sftp://host:22"). Lower case, port filled in, an IPv6 host
+// bracketed again so the key parses back to the same server.
 std::string scopeKey(const std::string& protocol, const std::string& host, const std::string& share, int port) {
-    const int effPort = port ? port : defaultPortOf(protocol);
-    std::string k = protocol + "://" + lowered(host) + ":" + std::to_string(protocol == "smb" ? 0 : effPort);
+    std::string h;
+    int hostPort = 0;
+    if (!splitAuthority(host, h, hostPort)) h = host;
+    const int effPort = port ? port : (hostPort ? hostPort : defaultPortOf(protocol));
+    h = lowered(h);
+    if (h.find(':') != std::string::npos) h = "[" + h + "]";
+    std::string k = protocol + "://" + h + ":" + std::to_string(protocol == "smb" ? 0 : effPort);
     if (protocol == "smb" && !share.empty()) k += "/" + lowered(share);
     return k;
 }
@@ -552,22 +581,7 @@ bool parseAddress(const std::string& uri, Address& a) {
     std::string authority = rest.substr(0, slash);
     std::string path = slash == std::string::npos ? std::string() : rest.substr(slash);
     if (const std::size_t at = authority.rfind('@'); at != std::string::npos) authority = authority.substr(at + 1);
-    a.port = 0;
-    if (!authority.empty() && authority[0] == '[') {  // [IPv6]:port
-        const std::size_t close = authority.find(']');
-        if (close == std::string::npos) return false;
-        a.host = authority.substr(1, close - 1);
-        if (close + 1 < authority.size() && authority[close + 1] == ':') a.port = std::atoi(authority.c_str() + close + 2);
-    } else {
-        const std::size_t colon = authority.rfind(':');
-        if (colon != std::string::npos && authority.find(':') == colon) {
-            a.host = authority.substr(0, colon);
-            a.port = std::atoi(authority.c_str() + colon + 1);
-        } else {
-            a.host = authority;
-        }
-    }
-    if (a.host.empty()) return false;
+    if (!splitAuthority(authority, a.host, a.port)) return false;
     if (a.protocol == "smb") a.port = 0;
     a.share.clear();
     if (a.protocol == "smb") {
@@ -610,11 +624,16 @@ struct VaultScope {
 VaultScope scopeOf(const SmbShare& s) {
     VaultScope v;
     v.protocol = s.protocol;
-    v.host = lowered(s.host);
+    // The host as an address reads the same server: a bracketed IPv6 host loses its brackets, and a
+    // port typed into the host field is read from there (the field is stored as typed).
+    std::string host;
+    int hostPort = 0;
+    if (!splitAuthority(s.host, host, hostPort)) host = s.host;
+    v.host = lowered(host);
     if (s.protocol == "smb") {
         v.share = lowered(s.share);
     } else {
-        v.port = s.port ? s.port : defaultPortOf(s.protocol);
+        v.port = s.port ? s.port : (hostPort ? hostPort : defaultPortOf(s.protocol));
     }
     return v;
 }

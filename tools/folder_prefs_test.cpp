@@ -439,6 +439,48 @@ static void vaultShareTests() {
               "vault share: an SFTP vault share takes its server and port, not the server's other ports");
         check(p.saveNow(), "vault share: the file is written once more");
     }
+    {
+        // A host typed as a bracketed IPv6 address: the brackets are how the address is written,
+        // not part of the server's name, so its folders' entries are found all the same (the share
+        // form stores the host as typed; the folder's address loses the brackets in its key).
+        const std::string path6 = g_dir + "/store/vaultshare6.tsv";
+        const std::string v6a = "smb://[fd00::10]/media/x", v6b = "smb://[fd00::10]/other/y";
+        const std::string v6s = "sftp://[fd00::20]:2222/deep/z", v6s2 = "sftp://[fd00::20]:22/other/w";
+        {
+            FolderPrefs p(path6);
+            p.load();
+            p.setOrder(v6a, 1, false);
+            p.setOrder(v6b, 2, true);
+            p.setOrder(v6s, 1, false);
+            p.setOrder(v6s2, 1, false);
+            check(p.saveNow(), "IPv6 vault share: the file is written");
+        }
+        {
+            FolderPrefs p(path6);
+            p.load();
+            p.forgetVaultShare("smb", "[fd00::10]", "media", 0);  // the host as the share form stores it
+            check(p.size() == 3 && prefIs(p.prefFor(v6a), 0, false, -1) && prefIs(p.prefFor(v6b), 2, true, -1) &&
+                      prefIs(p.prefFor(v6s), 1, false, -1) && prefIs(p.prefFor(v6s2), 1, false, -1),
+                  "IPv6 vault share: one bracketed share takes only its own folders' entries");
+            p.forgetVaultShare("smb", "[FD00::10]", "", 0);  // the whole server, in any case
+            check(p.size() == 2 && prefIs(p.prefFor(v6b), 0, false, -1) && prefIs(p.prefFor(v6s), 1, false, -1) &&
+                      prefIs(p.prefFor(v6s2), 1, false, -1),
+                  "IPv6 vault share: the whole bracketed server takes the rest of its folders");
+            p.forgetVaultShare("sftp", "[fd00::20]", "", 2222);
+            check(p.size() == 1 && prefIs(p.prefFor(v6s), 0, false, -1) && prefIs(p.prefFor(v6s2), 1, false, -1),
+                  "IPv6 vault share: a bracketed SFTP server and port, not the server's other ports");
+            check(p.saveNow(), "IPv6 vault share: the file is written without them");
+        }
+        {
+            FolderPrefs p(path6);
+            p.load();
+            check(p.size() == 1 && prefIs(p.prefFor(v6s2), 1, false, -1) &&
+                      readFile(path6).find(FolderPrefs::keyFor(v6a)) == std::string::npos &&
+                      readFile(path6).find(FolderPrefs::keyFor(v6b)) == std::string::npos &&
+                      readFile(path6).find(FolderPrefs::keyFor(v6s)) == std::string::npos,
+                  "IPv6 vault share: after a restart no hash of its folders is left in the file");
+        }
+    }
 }
 
 // ---- the browser: the order and view belong to the folder shown ----------------------------------

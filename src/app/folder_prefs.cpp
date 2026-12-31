@@ -55,14 +55,31 @@ int scopeDefaultPort(const std::string& protocol) {
 // The scope keys of a share address, built as smb_credentials.cpp's scopeKey() builds them
 // (protocol://host:port, plus /share for SMB): what a vault share covers is matched on these, so a
 // share that becomes a vault share can take its folders' entries out of the plain file. Empty for
-// an address that is not a share address (a local path, a web URL, a special page).
+// an address that is not a share address (a local path, a web URL, a special page). The host is read
+// as an address reads it (parseAddress): no IPv6 brackets, no port typed into the host field — the
+// share form stores the host as typed, brackets and all.
 void scopeKeysOf(const std::string& protocol, const std::string& host, const std::string& share, int port,
                  std::string& server, std::string& scope) {
     server.clear();
     scope.clear();
     if (protocol != "smb" && protocol != "sftp" && protocol != "dav" && protocol != "davs") return;
-    server = protocol + "://" + lowered(host) + ":" +
-             std::to_string(protocol == "smb" ? 0 : (port > 0 ? port : scopeDefaultPort(protocol)));
+    std::string h = host;
+    int hostPort = 0;
+    if (!h.empty() && h.front() == '[') {
+        const std::size_t close = h.find(']');
+        if (close != std::string::npos) {
+            if (close + 1 < h.size() && h[close + 1] == ':') hostPort = std::atoi(h.c_str() + close + 2);
+            h = h.substr(1, close - 1);
+        }
+    } else {
+        const std::size_t colon = h.rfind(':');
+        if (colon != std::string::npos && h.find(':') == colon) {
+            hostPort = std::atoi(h.c_str() + colon + 1);
+            h = h.substr(0, colon);
+        }
+    }
+    const int effPort = port > 0 ? port : (hostPort > 0 ? hostPort : scopeDefaultPort(protocol));
+    server = protocol + "://" + lowered(h) + ":" + std::to_string(protocol == "smb" ? 0 : effPort);
     scope = server;
     if (protocol == "smb" && !share.empty()) scope += "/" + lowered(share);
 }
