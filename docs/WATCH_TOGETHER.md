@@ -419,7 +419,7 @@ One thread, one `poll` through `Io::pump` (player's stdin, socket, DNS pipe), 50
 - Write status and other lines to the player only when they change: with the headset off the player may stop reading, and a full
   pipe blocks the plugin (the server then drops it).
 - Files: `main.cpp` (loop, player messages, settings, texts), `sync.hpp` (section 6, pure), `syncplay.hpp` (messages, counters,
-  ping), `net.hpp` (DNS, socket, TLS), `words.hpp`, `plugin.json`. Read `apiMinor`, `content`, `vault`, `seeking`, `ended` from
+  ping), `net.hpp` (DNS, socket, TLS), `out.hpp` (lines to the player), `words.hpp`, `plugin.json`. Read `apiMinor`, `content`, `vault`, `seeking`, `ended` from
   the raw messages; the SDK header does not change.
 - **Log:** events and counts only. Never names, titles, paths, addresses, rooms, users, passwords or received lines.
 

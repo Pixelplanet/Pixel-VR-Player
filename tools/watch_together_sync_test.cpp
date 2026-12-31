@@ -1,10 +1,12 @@
 // Pure tests for the Watch Together sync decision (docs/WATCH_TOGETHER.md
 // section 6): every row of the table, both sides of each limit, the cooldown,
 // the give-up, the rate limit, report() and the user-action detection. Also the
-// room-name word list (words.hpp): size, order and no homophone pairs.
-// No I/O, no network. Build: g++ -std=c++20 -Wall -Wextra -o /tmp/sync_test
+// room-name word list (words.hpp): size, order and no homophone pairs, and the
+// lines to the player (out.hpp) while it does not read.
+// No network. Build: g++ -std=c++20 -Wall -Wextra -o /tmp/sync_test
 // tools/watch_together_sync_test.cpp && /tmp/sync_test
 
+#include "../plugins/watch-together/out.hpp"
 #include "../plugins/watch-together/sync.hpp"
 #include "../plugins/watch-together/words.hpp"
 
@@ -839,7 +841,47 @@ static void wordList() {
     }
 }
 
+// The player stops reading (headset off) while long lines come: every line it gets later is whole, the one it has
+// the beginning of too. (A pipe takes lines up to 4 KiB whole or not at all: only longer ones are cut.)
+static void linesWhileNobodyReads() {
+    int fds[2];
+    CHECK(pipe(fds) == 0);
+    fcntl(fds[1], F_SETPIPE_SZ, 4096);
+    fcntl(fds[0], F_SETFL, O_NONBLOCK);
+    Out out(fds[1]);
+    const auto text = [](int i) { return std::to_string(i) + ":" + std::string(10000, static_cast<char>('a' + i % 26)); };
+    std::string got;
+    const auto read = [&] {
+        char buf[3000];
+        const ssize_t n = ::read(fds[0], buf, sizeof(buf));
+        if (n > 0) got.append(buf, static_cast<size_t>(n));
+        return n > 0;
+    };
+    out.line(text(0));
+    CHECK(out.flush());  // the first 4 KiB of it are in the pipe
+    for (int i = 1; i < 30; ++i) out.line(text(i));
+    out.line(std::string(100000, 'x'));  // too long for the queue: left out, and nothing else goes for it
+    do {
+        CHECK(out.flush());
+    } while (read());
+    int lines = 0, last = -1;
+    size_t at = 0;
+    for (size_t nl; (nl = got.find('\n', at)) != std::string::npos; at = nl + 1, ++lines) {
+        const std::string line = got.substr(at, nl - at);
+        const int i = std::atoi(line.c_str());
+        CHECK(line == text(i));
+        CHECK(lines == 0 ? i == 0 : i > last);
+        last = i;
+    }
+    CHECK(at == got.size());
+    CHECK(last == 29);
+    CHECK(lines >= 6 && lines <= 8);
+    close(fds[0]);
+    close(fds[1]);
+}
+
 int main() {
+    linesWhileNobodyReads();
     row1();
     row2();
     row3();
