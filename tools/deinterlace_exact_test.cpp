@@ -47,8 +47,8 @@ void sum(uint32_t v) { checksum = (checksum ^ v) * 1099511628211ull; }
 // ---- The plain version ---------------------------------------------------------------------------
 
 template <typename T>
-void plainPlane(const T* src, ptrdiff_t sStride, T* dst, ptrdiff_t dStride, int w, int h, int keep,
-                int still) {
+void plainPlane(const T* src, ptrdiff_t sStride, const T* old, ptrdiff_t oStride, T* dst, ptrdiff_t dStride,
+                int w, int h, int keep, int still) {
     for (int y = 0; y < h; ++y) {
         for (int x = 0; x < w; ++x) {
             const int value = src[y * sStride + x];
@@ -59,6 +59,13 @@ void plainPlane(const T* src, ptrdiff_t sStride, T* dst, ptrdiff_t dStride, int 
             const T* up2 = src + (y >= 2 ? y - 2 : y) * sStride;
             const T* dn2 = src + (y + 2 < h ? y + 2 : y) * sStride;
             if (deinterlace::combScore(value, up1[x], dn1[x], up2[x], dn2[x]) <= still) continue;
+            if (old != nullptr) {  // unchanged since the picture before, here and above and below: still
+                bool changed = false;
+                for (const int row : {y > 0 ? y - 1 : 1, y, y + 1 < h ? y + 1 : y - 1}) {
+                    changed = changed || std::abs(src[row * sStride + x] - old[row * oStride + x]) > still;
+                }
+                if (!changed) continue;
+            }
             ++interpolated;
             int best = -1, result = 0;
             for (const int d : {0, 1, -1, 2, -2}) {
@@ -127,6 +134,14 @@ struct Canvas {
     ~Canvas() { av_frame_free(&frame); }
     Canvas(const Canvas&) = delete;
 
+    int get(int p, int x, int y) const {
+        const uint8_t* at = frame->data[p] + static_cast<ptrdiff_t>(y) * frame->linesize[p] + x * step;
+        if (step == 1) return *at;
+        uint16_t v = 0;
+        std::memcpy(&v, at, 2);
+        return v;
+    }
+
     void set(int p, int x, int y, int value) {
         uint8_t* at = frame->data[p] + static_cast<ptrdiff_t>(y) * frame->linesize[p] + x * step;
         if (step == 1) {
@@ -138,9 +153,10 @@ struct Canvas {
     }
 };
 
-// Deinterlaces `in` with the real code into `out` and with the plain version, and compares all of
-// both outputs' memory (so anything written outside the picture shows too), and the comb scores.
-void compare(const Canvas& in, Canvas& out, const std::string& what) {
+// Deinterlaces `in` with the real code into `out` and with the plain version (`old`: the picture
+// before, or nullptr), and compares all of both outputs' memory (so anything written outside the
+// picture shows too), and the comb scores.
+void compare(const Canvas& in, Canvas& out, const std::string& what, const Canvas* old = nullptr) {
     ++pictures;
     const AVPixFmtDescriptor* desc = av_pix_fmt_desc_get(static_cast<AVPixelFormat>(in.frame->format));
     const int depth = desc->comp[0].depth;
@@ -149,7 +165,7 @@ void compare(const Canvas& in, Canvas& out, const std::string& what) {
     const std::vector<uint8_t> before[3] = {in.memory[0], in.memory[1], in.memory[2]};
 
     Deinterlacer deinterlacer;
-    if (deinterlacer.deinterlaceNow(in.frame, out.frame) != out.frame) {
+    if (deinterlacer.deinterlaceNow(in.frame, out.frame, old != nullptr ? old->frame : nullptr) != out.frame) {
         fail(what + ": not deinterlaced");
         return;
     }
@@ -157,11 +173,14 @@ void compare(const Canvas& in, Canvas& out, const std::string& what) {
         std::vector<uint8_t> want(out.memory[p].size(), kCanary);
         uint8_t* first = want.data() + (out.frame->data[p] - out.memory[p].data());
         const int still = deinterlace::kStillBlockScore * scale;
+        const uint8_t* was = old != nullptr ? old->frame->data[p] : nullptr;
+        const int wasLine = old != nullptr ? old->frame->linesize[p] : 0;
         if (in.step == 1) {
-            plainPlane<uint8_t>(in.frame->data[p], in.frame->linesize[p], first, out.frame->linesize[p],
-                                in.width[p], in.height[p], keep, still);
+            plainPlane<uint8_t>(in.frame->data[p], in.frame->linesize[p], was, wasLine, first,
+                                out.frame->linesize[p], in.width[p], in.height[p], keep, still);
         } else {
             plainPlane<uint16_t>(reinterpret_cast<const uint16_t*>(in.frame->data[p]), in.frame->linesize[p] / 2,
+                                 reinterpret_cast<const uint16_t*>(was), wasLine / 2,
                                  reinterpret_cast<uint16_t*>(first), out.frame->linesize[p] / 2, in.width[p],
                                  in.height[p], keep, still);
         }
@@ -219,6 +238,25 @@ void fill(Canvas& canvas, int depth, int kind, std::mt19937& rng) {
     }
 }
 
+// A picture before `now`: blocks of it unchanged, changed by about the still threshold, or new.
+void fillBefore(Canvas& old, const Canvas& now, int depth, std::mt19937& rng) {
+    const int top = (1 << depth) - 1;
+    const int still = deinterlace::kStillBlockScore * (depth > 8 ? 1 << (depth - 8) : 1);
+    for (int p = 0; p < 3; ++p) {
+        std::vector<int> kind(static_cast<size_t>(now.width[p] / 5 + 1) * (now.height[p] / 3 + 1));
+        for (int& k : kind) k = static_cast<int>(rng() % 3);
+        for (int y = 0; y < now.height[p]; ++y) {
+            for (int x = 0; x < now.width[p]; ++x) {
+                const int k = kind[static_cast<size_t>(y / 3) * (now.width[p] / 5 + 1) + x / 5];
+                int v = now.get(p, x, y);
+                if (k == 1) v += (rng() % 2 ? 1 : -1) * (still - 2 + static_cast<int>(rng() % 5));
+                if (k == 2) v = static_cast<int>(rng() % (top + 1u));
+                old.set(p, x, y, std::clamp(v, 0, top));
+            }
+        }
+    }
+}
+
 void randomPictures() {
     std::mt19937 rng(20261231);
     const AVPixelFormat formats[] = {AV_PIX_FMT_YUV420P,     AV_PIX_FMT_YUV422P,     AV_PIX_FMT_YUV444P,
@@ -229,9 +267,14 @@ void randomPictures() {
         const int depth = av_pix_fmt_desc_get(format)->comp[0].depth;
         Canvas in(format, w, h, offset, pad, tff), out(format, w, h, outOffset, outPad, tff);
         fill(in, depth, kind, rng);
-        compare(in, out, std::string(av_get_pix_fmt_name(format)) + " " + std::to_string(w) + "x" +
-                             std::to_string(h) + (tff ? " tff" : " bff") + " kind " + std::to_string(kind) +
-                             " offset " + std::to_string(offset) + " pad " + std::to_string(pad));
+        const std::string what = std::string(av_get_pix_fmt_name(format)) + " " + std::to_string(w) + "x" +
+                                 std::to_string(h) + (tff ? " tff" : " bff") + " kind " + std::to_string(kind) +
+                                 " offset " + std::to_string(offset) + " pad " + std::to_string(pad);
+        compare(in, out, what);
+        // The same with a picture before, its rows starting elsewhere again.
+        Canvas old(format, w, h, outOffset, pad + 1, tff), out2(format, w, h, outOffset, outPad, tff);
+        fillBefore(old, in, depth, rng);
+        compare(in, out2, what + " with the picture before", &old);
     };
     // Sizes around the block, tile and vector widths, odd ones and the smallest ones.
     const int widths[] = {2, 3, 4, 5, 8, 15, 16, 17, 31, 33, 63, 64, 65, 129, 321};
@@ -268,13 +311,15 @@ bool rawPictures(const char* path, int w, int h, const char* formatName, bool tf
         if (file != nullptr) std::fclose(file);
         return false;
     }
-    Canvas in(format, w, h, 0, 0, tff), out(format, w, h, 0, 0, tff);
+    Canvas in(format, w, h, 0, 0, tff), out(format, w, h, 0, 0, tff), old(format, w, h, 0, 0, tff);
     int n = 0;
     for (;;) {
         bool whole = true;
         for (auto& plane : in.memory) whole = whole && std::fread(plane.data(), 1, plane.size(), file) == plane.size();
         if (!whole) break;
         compare(in, out, std::string(path) + " picture " + std::to_string(n));
+        if (n > 0) compare(in, out, std::string(path) + " picture " + std::to_string(n) + " with the one before", &old);
+        for (int p = 0; p < 3; ++p) std::memcpy(old.memory[p].data(), in.memory[p].data(), in.memory[p].size());
         ++n;
     }
     std::fclose(file);

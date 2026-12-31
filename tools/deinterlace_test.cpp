@@ -178,6 +178,7 @@ AVFrame* makeFrame(int w, int h, AVPixelFormat fmt, bool interlaced, bool tff) {
 // even rows are field A). Chroma stays flat mid-gray.
 template <class FA, class FB>
 void fillInterlaced(AVFrame* f, FA fieldA, FB fieldB, bool tff) {
+    if (av_frame_make_writable(f) < 0) return;  // (the deinterlacer holds the pictures before)
     const int w = f->width, h = f->height;
     for (int y = 0; y < h; ++y) {
         uint8_t* row = f->data[0] + static_cast<ptrdiff_t>(y) * f->linesize[0];
@@ -512,6 +513,78 @@ void engineCheck(const std::string& path, bool expectSoftwareNoHwOpen) {
         expect("engine: frame steps deliver clean pictures", stepped >= 3 && stepComb / stepped < 0.006, true);
         e.setPaused(false);
     }
+    e.close();
+}
+
+// The two thin still lines of the material are still there (luma rows 101 and 103 white, the row
+// between them not).
+bool thinLinesShown(const VideoFrame& f) {
+    if (f.width != 384 || f.y.size() < static_cast<size_t>(384) * 216) return false;
+    const auto mean = [&](int y) {
+        long sum = 0;
+        for (int x = 210; x < 290; ++x) sum += f.y[static_cast<size_t>(y) * 384 + x];
+        return sum / 80;
+    };
+    return mean(101) > 180 && mean(103) > 180 && mean(102) < 130;
+}
+
+// Thin still lines next to something moving: kept while playing, after a seek and on frame steps.
+void thinLinesCheck(const std::string& path) {
+    MediaEngine e;
+    if (!e.open(path)) {
+        expect("engine: thin lines: opens", false, true);
+        return;
+    }
+    e.setMuted(true);
+    VideoFrame f;
+    uint64_t serial = 0;
+    int shown = 0, kept = 0;
+    double comb = 0.0;
+    const auto watch = [&](int ms) {
+        shown = kept = 0;
+        comb = 0.0;
+        const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+        while (std::chrono::steady_clock::now() < until) {
+            if (e.latestFrame(f) && f.serial != serial) {
+                serial = f.serial;
+                if (++shown > 2) kept += thinLinesShown(f) ? 1 : 0;  // (the first has no picture before)
+                comb += combScoreOfNv12(f);
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(4));
+        }
+    };
+    watch(2000);
+    std::printf("      engine: thin lines kept on %d of %d pictures, mean comb %.4f\n", kept, shown - 2,
+                shown > 0 ? comb / shown : 0.0);
+    expect("engine: thin still lines stay while playing", shown > 10 && kept == shown - 2, true);
+    expect("engine: ...and the moving box is clean", shown > 0 && comb / shown < 0.006, true);
+    e.seek(4.5);
+    watch(1500);
+    std::printf("      engine: after the seek thin lines kept on %d of %d pictures\n", kept, shown - 2);
+    expect("engine: thin still lines stay after a seek", shown > 10 && kept == shown - 2, true);
+    e.setPaused(true);
+    std::this_thread::sleep_for(std::chrono::milliseconds(400));
+    int stepped = 0, stepKept = 0;
+    for (int i = 0; i < 4; ++i) {
+        const bool forward = i < 2;
+        if (forward ? !e.stepForward() : !e.stepBackward()) break;
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        bool got = false;
+        while (!got && std::chrono::steady_clock::now() < until) {
+            if (e.latestFrame(f) && f.serial != serial) {
+                serial = f.serial;
+                got = true;
+                ++stepped;
+                stepKept += thinLinesShown(f) ? 1 : 0;
+            } else {
+                if (e.frameStepState().status == MediaEngine::FrameStepStatus::Failed) break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+        }
+        if (!got) break;
+    }
+    std::printf("      engine: thin lines kept on %d of %d stepped pictures\n", stepKept, stepped);
+    expect("engine: thin still lines stay on frame steps", stepped >= 3 && stepKept == stepped, true);
     e.close();
 }
 
@@ -1390,6 +1463,7 @@ int main(int argc, char** argv) {
             int deint = 0;
             double before = 0.0, after = 0.0;
             for (int i = 0; i < 12; ++i) {
+                if (av_frame_make_writable(f) < 0) break;
                 for (int y = 0; y < H; ++y) {
                     uint16_t* row = reinterpret_cast<uint16_t*>(f->data[0] + static_cast<ptrdiff_t>(y) * f->linesize[0]);
                     const bool top = (y % 2 == 0);
@@ -1711,6 +1785,68 @@ int main(int argc, char** argv) {
             av_frame_free(&f);
             av_frame_free(&work);
         }
+        // (q) Thin still lines (the bars of "=" or "e" in a subtitle or a logo) look like a comb to a test
+        //     of one picture; since they did not change from the picture before, they stay. A frozen or
+        //     repeated picture (also with coding noise) keeps being deinterlaced.
+        {
+            Deinterlacer d;
+            AVFrame* f = makeFrame(W, H, AV_PIX_FMT_YUV420P, true, true);
+            AVFrame* work = av_frame_alloc();
+            // A bar moving 6 samples per field over the left part; two one-row lines on filled rows.
+            const auto field = [](int t, int noise) {
+                return [=](int x, int y) {
+                    const int n = noise != 0 ? (x * 7 + y * 13 + noise) % 5 - 2 : 0;
+                    if (x >= 200 && x < 300 && (y == 101 || y == 103)) return 220 + n;
+                    return (x >= 10 + 6 * t && x < 50 + 6 * t ? 200 : 60) + n;
+                };
+            };
+            const auto linesKept = [&](const AVFrame* out) {
+                for (const int y : {101, 103}) {
+                    const uint8_t* a = f->data[0] + static_cast<ptrdiff_t>(y) * f->linesize[0];
+                    const uint8_t* b = out->data[0] + static_cast<ptrdiff_t>(y) * out->linesize[0];
+                    if (std::memcmp(a + 200, b + 200, 100) != 0) return false;
+                }
+                return true;
+            };
+            int kept = 0, clean = 0;
+            for (int i = 0; i < 10; ++i) {
+                fillInterlaced(f, field(2 * i, 0), field(2 * i + 1, 0), true);
+                const AVFrame* out = d.process(f, work);
+                if (i > 0 && linesKept(out)) ++kept;
+                if (i > 0 && out != f && combScoreOf(out) < combScoreOf(f) * 0.35) ++clean;
+            }
+            expectInt("synth: still thin lines stay while something moves", kept, 9);
+            expectInt("synth: ...and the moving bar is clean", clean, 9);
+            for (const bool noisy : {false, true}) {
+                int frozen = 0;
+                for (int i = 0; i < 6; ++i) {
+                    const int noise = noisy ? i + 1 : 0;
+                    fillInterlaced(f, field(18, noise), field(19, noise), true);
+                    const AVFrame* out = d.process(f, work);
+                    if (out != f && combScoreOf(out) < combScoreOf(f) * 0.35) ++frozen;
+                }
+                expectInt(noisy ? "synth: a frozen picture with coding noise stays clean"
+                                : "synth: a repeated picture stays clean",
+                          frozen, 6);
+            }
+            // The same pictures, decoded ahead and shown later (frame steps): absorb() hands out the
+            // picture to compare with.
+            Deinterlacer later;
+            AVFrame* before = av_frame_alloc();
+            bool answer = false;
+            for (int i = 0; i < 5; ++i) {
+                fillInterlaced(f, field(2 * i, 0), field(2 * i + 1, 0), true);
+                answer = later.absorb(f, before);
+            }
+            expect("synth: absorb hands out the picture before", answer && before->data[0] != nullptr, true);
+            expect("synth: ...which keeps the thin lines", linesKept(later.deinterlaceNow(f, work, before)), true);
+            later.jump();
+            expect("synth: after a jump there is no picture before", later.absorb(f, before) && before->data[0] == nullptr,
+                   true);
+            av_frame_free(&before);
+            av_frame_free(&f);
+            av_frame_free(&work);
+        }
     }
 
     // ---- real material ----------------------------------------------------------------------------------
@@ -1856,6 +1992,7 @@ int main(int argc, char** argv) {
         engineCheck(file("mpeg2_576i50_tff.mpg"), false);
         engineCheck(file("prog_h264.mp4"), false);
         pausedSeekCheck(file("h264_still_then_moving.mp4"));
+        thinLinesCheck(file("h264_384x216i_lines.mp4"));
 
         // The other screens that show such a video: the timeline hover preview and the thumbnail card
         // (the small file is their own size, so no scaling blurs the comb lines away).

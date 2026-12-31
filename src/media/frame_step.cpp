@@ -150,6 +150,10 @@ struct Picture {
     FrameRef second{nullptr, freeFrame};
     bool deintFirst = false;   // absorb()'s decode-time answer: the picture is shown deinterlaced
     bool deintSecond = false;
+    // ...and then the picture it is compared with (usually the one before, which the stock holds too:
+    // not counted in bytes()).
+    FrameRef beforeFirst{nullptr, freeFrame};
+    FrameRef beforeSecond{nullptr, freeFrame};
 
     int64_t timestamp() const { return first ? videoTimestamp(*first) : AV_NOPTS_VALUE; }
     // The decoder's buffers it holds.
@@ -195,6 +199,7 @@ struct Decoder {
     uint64_t serving = 0;  // the request being worked on; 0: decoding ahead, for none
     int64_t lastDecoded = AV_NOPTS_VALUE;
     bool frameDeint = false;  // absorb()'s answer for the picture currently in `frame`
+    AVFrame* frameBefore = av_frame_alloc();  // ...and the picture it is compared with, or empty
     bool draining = false;
     // The stock: the pictures around the shown one (references to the decoder's own buffers).
     using Stock = StepWindow<PicturePtr>;
@@ -238,6 +243,7 @@ struct Decoder {
         av_packet_free(&packet);
         av_frame_free(&frame);
         av_frame_free(&deintWork);
+        av_frame_free(&frameBefore);
         avcodec_free_context(&codec);
         sws_freeContext(sws);
     }
@@ -316,9 +322,9 @@ struct Decoder {
                 // Interlaced pictures are deinterlaced on the CPU (src/media/deinterlace.hpp), but not
                 // here: the scans and the live scrub decode ahead and throw most pictures away, so this
                 // only feeds the comb memory (in decode order) and keeps the picture raw. absorb()'s
-                // answer travels with the picture; the one that is shown is deinterlaced in
-                // convertPicture, and only it pays the deinterlacing work.
-                frameDeint = deinterlacer.absorb(frame);
+                // answer (and the picture to compare with) travels with the picture; the one that is
+                // shown is deinterlaced in convertPicture, and only it pays the deinterlacing work.
+                frameDeint = deinterlacer.absorb(frame, frameBefore);
                 lastDecoded = pts;
                 return true;
             }
@@ -337,25 +343,34 @@ struct Decoder {
 
     Picture nextPicture() {
         const auto clone = [&] { return FrameRef{av_frame_clone(frame), freeFrame}; };
+        const auto before = [&] {
+            return FrameRef{frameBefore != nullptr && frameBefore->data[0] != nullptr ? av_frame_clone(frameBefore) : nullptr,
+                            freeFrame};
+        };
+        const auto none = [] { return FrameRef{nullptr, freeFrame}; };
         if (source.pairFps <= 0.0) {
             if (!receive()) return {};
-            return Picture{clone(), FrameRef{nullptr, freeFrame}, frameDeint, false};
+            return Picture{clone(), none(), frameDeint, false, before(), none()};
         }
         const auto index = [&](int64_t ts) {
             return frameSequentialIndex(ts * av_q2d(source.timeBase), source.pairStart, source.pairFps);
         };
         FrameRef first{nullptr, freeFrame};
         bool firstDeint = false;
+        FrameRef firstBefore = none();
         while (receive()) {
             const long long i = index(lastDecoded);
             if (i % 2 == 0) {
                 first = clone();
                 firstDeint = frameDeint;
+                firstBefore = before();
                 if (!first) break;
             } else if (first && index(videoTimestamp(*first)) == i - 1 &&
                        first->width == frame->width && first->height == frame->height) {
                 auto second = clone();
-                if (second) return {std::move(first), std::move(second), firstDeint, frameDeint};
+                if (second) {
+                    return {std::move(first), std::move(second), firstDeint, frameDeint, std::move(firstBefore), before()};
+                }
                 break;
             }
         }
@@ -690,15 +705,15 @@ struct Decoder {
     // The picture as it is shown: deinterlaced now when its decode-time answer (absorb() in
     // receive()) says so. The scans and the preview kept the raw pictures, so only the shown one
     // pays the deinterlacing work; the comb memory is not fed again (deinterlaceNow).
-    const AVFrame* shownFrame(const FrameRef& pic, bool deint) {
+    const AVFrame* shownFrame(const FrameRef& pic, bool deint, const FrameRef& before) {
         if (!deint) return pic.get();
-        return deinterlacer.deinterlaceNow(pic.get(), deintWork);
+        return deinterlacer.deinterlaceNow(pic.get(), deintWork, before.get());
     }
 
     VideoFrame convertPicture(const Picture& picture) {
-        VideoFrame out = convert(*shownFrame(picture.first, picture.deintFirst));
+        VideoFrame out = convert(*shownFrame(picture.first, picture.deintFirst, picture.beforeFirst));
         if (picture.second) {
-            VideoFrame second = convert(*shownFrame(picture.second, picture.deintSecond));
+            VideoFrame second = convert(*shownFrame(picture.second, picture.deintSecond, picture.beforeSecond));
             if (out.width == 0 || second.width == 0) return {};
             joinFrameSequentialPair(out, second, source.rightFirst);
             out = std::move(second);

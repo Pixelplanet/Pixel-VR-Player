@@ -13,6 +13,11 @@
 //    parts are woven (the actual other field's lines: full detail), moving parts are interpolated
 //    between the lines of the kept field, with a small direction search against stair steps.
 //    One picture out per picture in, so audio sync and seeking are untouched.
+//  - A sample counts as moving when it combs AND it changed since the picture before. Without the
+//    second test a thin still line (the bars of "=" or "e" in a subtitle or a station logo) looks
+//    like a comb and is wiped out. The picture before is the last one that differs, so a repeated
+//    or frozen picture stays clean. Where there is none (the first picture, after a seek, a single
+//    preview or thumbnail) the comb test decides alone.
 //  - Planes are processed generically (any planar YUV, 8 or 10/16 bit, any chroma subsampling, odd
 //    sizes): in every plane the rows alternate fields, and the same-field neighbours are two rows
 //    apart - for 4:2:0 interlaced chroma that is exactly how the chroma rows sit.
@@ -94,8 +99,13 @@ inline constexpr int kGateHighFrames = 3;    // consecutive pictures above kGate
 inline constexpr int kGateLowFrames = 8;     // consecutive pictures below kGateLow to switch off
 
 // A sample of a filled row keeps its woven value when its own comb score is at most this (8-bit
-// sample units, scaled by the bit depth); a sample above it is interpolated.
+// sample units, scaled by the bit depth), or when it and the samples above and below it are within
+// this of the picture before; else it is interpolated.
 inline constexpr int kStillBlockScore = 10;
+
+// A picture repeats the last one (a freeze frame, a frame rate conversion) when at most one sample
+// in this many of every third luma row is further than kStillBlockScore from it.
+inline constexpr int kRepeatShare = 256;
 
 // The comb check of one picture, exactly as the Deinterlacer's gate sees it (for tests and
 // calibration, e.g. tools/deinterlace_test.cpp --blocks): the hottest 64x64 tile's share of combed
@@ -179,6 +189,8 @@ public:
     // (same format and size, progressive flags, `in`'s timestamps and tags). `work` is the caller's:
     // its buffers are written during the call and may be reused on the next call only while nothing
     // retains the returned picture. Hardware (dma-buf) pictures are always returned unchanged.
+    // Marked pictures are compared with the ones before them: references to up to two of them are
+    // held (so write into `in`'s buffers again only when av_frame_is_writable says so).
     const AVFrame* process(const AVFrame* in, AVFrame* work);
 
     // Feeds the comb memory with a picture, without the deinterlacing work: the same comb check and
@@ -186,14 +198,17 @@ public:
     // this picture (true: it is shown deinterlaced). For pictures that are decoded ahead and mostly
     // thrown away (seek / resume preroll, frame steps, live scrub): they only feed the memory, and
     // the one that is shown is deinterlaced later with deinterlaceNow() and this answer. Hardware
-    // and unmarked pictures cost nothing and answer false.
-    bool absorb(const AVFrame* in);
+    // and unmarked pictures cost nothing and answer false. `before`, when given, is emptied and,
+    // for an answer of true, made a reference to the picture to compare with (if there is one):
+    // keep it with the raw picture and hand it to deinterlaceNow().
+    bool absorb(const AVFrame* in, AVFrame* before = nullptr);
 
     // Deinterlaces `in` into `work` and returns `work`; returns `in` unchanged when it is not a
     // supported interlaced picture. Does not touch the comb memory: for a picture that was fed with
     // absorb() at decode time and whose answer says it is shown deinterlaced (frame steps and live
-    // scrub keep the raw pictures and deinterlace only the one they show).
-    const AVFrame* deinterlaceNow(const AVFrame* in, AVFrame* work);
+    // scrub keep the raw pictures and deinterlace only the one they show). `before`: absorb()'s, or
+    // nullptr to let the comb test decide alone.
+    const AVFrame* deinterlaceNow(const AVFrame* in, AVFrame* work, const AVFrame* before = nullptr);
 
     // Forget the comb memory (a new stream).
     void reset();

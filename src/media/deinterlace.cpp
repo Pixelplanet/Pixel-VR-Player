@@ -58,16 +58,27 @@ inline T narrowCombScore(T center, T up1, T down1, T up2, T down2) {
     return static_cast<T>((nearest > own ? nearest : own) - own);
 }
 
-// One filled row. A sample whose own comb score is at most `still` keeps its woven value, bit for bit
-// (a still line that crosses a moving edge survives except at the crossing itself); the others are
-// interpolated. Every sample gets both values worked out and the score picks one, with no branches.
-// The two samples at each end of the row need clamping and are done one by one.
-template <typename T>
+// One filled row. A sample that does not comb (its score is at most `still`), or that has not
+// changed since the picture before (it and the samples above and below are within `still`), keeps its
+// woven value, bit for bit; the others are interpolated. Every sample gets both values worked out and
+// the tests pick one, with no branches. The two samples at each end of the row need clamping and are
+// done one by one. HasBefore: was / wasUp / wasDn are the same three rows of the picture before.
+template <bool HasBefore, typename T>
 void fillRow(const T* __restrict row, const T* __restrict up1, const T* __restrict dn1,
-             const T* __restrict up2, const T* __restrict dn2, T* __restrict out, int w, int still) {
+             const T* __restrict up2, const T* __restrict dn2, const T* __restrict was,
+             const T* __restrict wasUp, const T* __restrict wasDn, T* __restrict out, int w, int still) {
+    const auto changed = [&](int x) {
+        if constexpr (HasBefore) {
+            const T a = absDiff(row[x], was[x]), b = absDiff(up1[x], wasUp[x]), c = absDiff(dn1[x], wasDn[x]);
+            const T most = a > b ? a : b;
+            return static_cast<T>(most > c ? most : c);
+        } else {
+            return std::numeric_limits<T>::max();
+        }
+    };
     const auto atEnd = [&](int x) {
         const bool combed = deinterlace::combScore(row[x], up1[x], dn1[x], up2[x], dn2[x]) > still;
-        return combed ? interpolateSample(up1, dn1, x, w) : row[x];
+        return combed && changed(x) > still ? interpolateSample(up1, dn1, x, w) : row[x];
     };
     const T stillScore = static_cast<T>(still);
     int x = 0;
@@ -86,7 +97,9 @@ void fillRow(const T* __restrict row, const T* __restrict up1, const T* __restri
         consider(up1[x + 1], dn1[x - 1]);
         consider(up1[x - 2], dn1[x + 2]);
         consider(up1[x + 2], dn1[x - 2]);
-        out[x] = narrowCombScore(row[x], up1[x], dn1[x], up2[x], dn2[x]) > stillScore ? value : row[x];
+        const bool moving = (narrowCombScore(row[x], up1[x], dn1[x], up2[x], dn2[x]) > stillScore) &
+                            (changed(x) > stillScore);
+        out[x] = moving ? value : row[x];
     }
     for (; x < w; ++x) out[x] = atEnd(x);
 }
@@ -156,10 +169,10 @@ double planeScore(const T* src, ptrdiff_t stride, int w, int h, int keepParity, 
 
 // Deinterlaces one plane into dst (same geometry as src): the kept field's rows are copied verbatim,
 // so they keep their full detail; the other field's rows go through fillRow. A plane of one row has
-// nothing to interpolate from and is copied.
+// nothing to interpolate from and is copied. `old`: the same plane of the picture before, or nullptr.
 template <typename T>
-void deinterlacePlane(const T* src, ptrdiff_t sStride, T* dst, ptrdiff_t dStride, int w, int h,
-                      int keepParity, int stillThreshold) {
+void deinterlacePlane(const T* src, ptrdiff_t sStride, const T* old, ptrdiff_t oStride, T* dst,
+                      ptrdiff_t dStride, int w, int h, int keepParity, int stillThreshold) {
     for (int y = 0; y < h; ++y) {
         const T* row = src + static_cast<ptrdiff_t>(y) * sStride;
         T* out = dst + static_cast<ptrdiff_t>(y) * dStride;
@@ -167,11 +180,17 @@ void deinterlacePlane(const T* src, ptrdiff_t sStride, T* dst, ptrdiff_t dStride
             std::memcpy(out, row, static_cast<size_t>(w) * sizeof(T));
             continue;
         }
-        const T* up1 = src + static_cast<ptrdiff_t>(y > 0 ? y - 1 : 1) * sStride;
-        const T* dn1 = src + static_cast<ptrdiff_t>(y + 1 < h ? y + 1 : y - 1) * sStride;
+        const ptrdiff_t above = y > 0 ? y - 1 : 1, below = y + 1 < h ? y + 1 : y - 1;
+        const T* up1 = src + above * sStride;
+        const T* dn1 = src + below * sStride;
         const T* up2 = src + static_cast<ptrdiff_t>(y >= 2 ? y - 2 : y) * sStride;
         const T* dn2 = src + static_cast<ptrdiff_t>(y + 2 < h ? y + 2 : y) * sStride;
-        fillRow(row, up1, dn1, up2, dn2, out, w, stillThreshold);
+        if (old != nullptr) {
+            fillRow<true>(row, up1, dn1, up2, dn2, old + static_cast<ptrdiff_t>(y) * oStride,
+                          old + above * oStride, old + below * oStride, out, w, stillThreshold);
+        } else {
+            fillRow<false, T>(row, up1, dn1, up2, dn2, nullptr, nullptr, nullptr, out, w, stillThreshold);
+        }
     }
 }
 
@@ -229,6 +248,30 @@ bool picInfo(const AVFrame& in, PicInfo& info) {
     return true;
 }
 
+// Whether `before` can be compared with `in` sample for sample.
+bool sameShape(const AVFrame* before, const AVFrame& in) {
+    return before != nullptr && before->data[0] != nullptr && before->format == in.format &&
+           before->width == in.width && before->height == in.height;
+}
+
+// The picture is more than a repeat of `last` (deinterlace.hpp: kRepeatShare). Every third row, so both
+// fields are looked at; a moving picture is told apart within the first rows that move.
+template <typename T>
+bool differs(const AVFrame& in, const AVFrame& last, int w, int h, int still) {
+    const long long allowed = static_cast<long long>(w) * ((h + 2) / 3) / deinterlace::kRepeatShare;
+    const T bar = static_cast<T>(still);
+    long long count = 0;
+    for (int y = 0; y < h; y += 3) {
+        const T* a = reinterpret_cast<const T*>(in.data[0] + static_cast<ptrdiff_t>(y) * in.linesize[0]);
+        const T* b = reinterpret_cast<const T*>(last.data[0] + static_cast<ptrdiff_t>(y) * last.linesize[0]);
+        int inRow = 0;
+        for (int x = 0; x < w; ++x) inRow += absDiff(a[x], b[x]) > bar ? 1 : 0;
+        count += inRow;
+        if (count > allowed) return true;
+    }
+    return false;
+}
+
 }  // namespace
 
 struct Deinterlacer::Impl {
@@ -236,6 +279,34 @@ struct Deinterlacer::Impl {
     Stats stats;
     std::vector<int> tileCombed;  // the check's per-tile combed-block counts (reused across pictures)
     int tilesX = 0, tilesY = 0;
+    // References to the last picture that differed from the one before it, and to the one before
+    // that: after remember(), `before` is the last picture that differs from the current one.
+    AVFrame* last = av_frame_alloc();
+    AVFrame* before = av_frame_alloc();
+
+    ~Impl() {
+        av_frame_free(&last);
+        av_frame_free(&before);
+    }
+
+    void forget() {
+        if (last != nullptr) av_frame_unref(last);
+        if (before != nullptr) av_frame_unref(before);
+    }
+
+    void remember(const AVFrame& in, const PicInfo& info) {
+        if (last == nullptr || before == nullptr) return;
+        if (!sameShape(last, in)) forget();
+        const int still = deinterlace::kStillBlockScore * info.scale;
+        if (last->data[0] != nullptr &&
+            !(info.step == 1 ? differs<uint8_t>(in, *last, info.w, info.h, still)
+                             : differs<uint16_t>(in, *last, info.w, info.h, still))) {
+            return;  // a repeat: keep comparing with what came before the first of them
+        }
+        av_frame_unref(before);
+        av_frame_move_ref(before, last);
+        if (av_frame_ref(last, &in) < 0) av_frame_unref(last);
+    }
 
     // The comb check of one picture and the memory's decision, with process()'s guards in their
     // order: unmarked pictures reset the memory, hardware / unsupported / too-small pictures leave it
@@ -245,6 +316,7 @@ struct Deinterlacer::Impl {
         if (in.format == AV_PIX_FMT_DRM_PRIME) return false;
         if ((in.flags & AV_FRAME_FLAG_INTERLACED) == 0) {
             gate.reset();  // progressive: no cost, and the comb memory starts over
+            forget();
             return false;
         }
         ++stats.marked;
@@ -269,13 +341,15 @@ struct Deinterlacer::Impl {
         stats.lastScore = score;
         const bool active = gate.accept(static_cast<float>(score));
         stats.active = active;
+        remember(in, info);
         return active;
     }
 
     // The deinterlacing work itself, shared by process() and deinterlaceNow(): `in` is a supported
     // interlaced picture (picInfo filled as `info`) that is shown deinterlaced. Fills `work` and
     // returns it (or `in` when the work frame cannot be allocated).
-    const AVFrame* render(const AVFrame& in, AVFrame* work, const PicInfo& info) {
+    const AVFrame* render(const AVFrame& in, AVFrame* work, const PicInfo& info, const AVFrame* old) {
+        if (!sameShape(old, in)) old = nullptr;
         if (work->data[0] == nullptr || work->format != in.format || work->width != info.w ||
             work->height != info.h) {
             av_frame_unref(work);
@@ -298,11 +372,14 @@ struct Deinterlacer::Impl {
             const int pw = p == 0 ? info.w : ceilShift(info.w, info.desc->log2_chroma_w);
             const int ph = p == 0 ? info.h : ceilShift(info.h, info.desc->log2_chroma_h);
             if (pw < 1 || ph < 1) continue;
+            const uint8_t* oldPlane = old != nullptr ? old->data[p] : nullptr;
+            const int oldLine = old != nullptr ? old->linesize[p] : 0;
             if (info.step == 1) {
-                deinterlacePlane<uint8_t>(in.data[p], in.linesize[p], work->data[p], work->linesize[p], pw,
-                                          ph, info.keepParity, stillThreshold);
+                deinterlacePlane<uint8_t>(in.data[p], in.linesize[p], oldPlane, oldLine, work->data[p],
+                                          work->linesize[p], pw, ph, info.keepParity, stillThreshold);
             } else {
                 deinterlacePlane<uint16_t>(reinterpret_cast<const uint16_t*>(in.data[p]), in.linesize[p] / 2,
+                                           reinterpret_cast<const uint16_t*>(oldPlane), oldLine / 2,
                                            reinterpret_cast<uint16_t*>(work->data[p]), work->linesize[p] / 2,
                                            pw, ph, info.keepParity, stillThreshold);
             }
@@ -315,9 +392,15 @@ struct Deinterlacer::Impl {
 Deinterlacer::Deinterlacer() : impl_(new Impl) {}
 Deinterlacer::~Deinterlacer() { delete impl_; }
 
-void Deinterlacer::reset() { impl_->gate.reset(); }
+void Deinterlacer::reset() {
+    impl_->gate.reset();
+    impl_->forget();
+}
 
-void Deinterlacer::jump() { impl_->gate.jump(); }
+void Deinterlacer::jump() {
+    impl_->gate.jump();
+    impl_->forget();  // (the pictures before the jump are of another place)
+}
 
 Deinterlacer::Stats Deinterlacer::stats() const { return impl_->stats; }
 
@@ -327,24 +410,29 @@ const AVFrame* Deinterlacer::process(const AVFrame* in, AVFrame* work) {
     if (in == nullptr || work == nullptr) return in;
     PicInfo info;
     if (!im.decide(*in, info)) return in;  // not marked, not checkable, or really progressive
-    return im.render(*in, work, info);
+    return im.render(*in, work, info, im.before);
 }
 
-bool Deinterlacer::absorb(const AVFrame* in) {
+bool Deinterlacer::absorb(const AVFrame* in, AVFrame* before) {
     Impl& im = *impl_;
+    if (before != nullptr) av_frame_unref(before);
     if (in == nullptr) return false;
     ++im.stats.seen;
     PicInfo info;
-    return im.decide(*in, info);  // the comb memory is fed; no deinterlacing work
+    if (!im.decide(*in, info)) return false;  // the comb memory is fed; no deinterlacing work
+    if (before != nullptr && sameShape(im.before, *in) && av_frame_ref(before, im.before) < 0) {
+        av_frame_unref(before);
+    }
+    return true;
 }
 
-const AVFrame* Deinterlacer::deinterlaceNow(const AVFrame* in, AVFrame* work) {
+const AVFrame* Deinterlacer::deinterlaceNow(const AVFrame* in, AVFrame* work, const AVFrame* before) {
     Impl& im = *impl_;
     if (in == nullptr || work == nullptr) return in;
     if ((in->flags & AV_FRAME_FLAG_INTERLACED) == 0) return in;
     PicInfo info;
     if (!picInfo(*in, info)) return in;  // hardware / unsupported / too small: unchanged, memory untouched
-    return im.render(*in, work, info);
+    return im.render(*in, work, info, before);
 }
 
 namespace deinterlace {
