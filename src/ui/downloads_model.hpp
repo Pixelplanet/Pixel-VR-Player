@@ -6,6 +6,7 @@
 
 #include "ui/browser.hpp"
 
+#include <algorithm>
 #include <string>
 #include <vector>
 
@@ -92,6 +93,12 @@ inline std::string folderDetail(const Browser::DownloadJob& job, const FolderCou
 // (two files with the same leaf in different subfolders must not look equal).
 inline std::string fileDisplayName(const Browser::DownloadFile& f) {
     return f.rel.find('/') != std::string::npos ? f.rel : f.name;
+}
+
+// How far a file is (0 .. 1), for its row's progress bar; 0 while its size is unknown.
+inline float fileProgress(const Browser::DownloadFile& f) {
+    if (f.state == Browser::kFileDone) return 1.0f;
+    return f.size > 0 ? std::clamp(static_cast<float>(static_cast<double>(f.bytes) / static_cast<double>(f.size)), 0.0f, 1.0f) : 0.0f;
 }
 
 // A file row's state text: Waiting, a percentage, Paused, Done, Stopped, Failed.

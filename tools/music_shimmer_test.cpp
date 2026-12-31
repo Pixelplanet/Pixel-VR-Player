@@ -107,7 +107,6 @@ struct MusicAppTest {
     static void hover(VulkanRenderer& r, int id) { r.pointerButton_ = id; }
     static void textScale(VulkanRenderer& r, float s) { r.uiTextScale_ = s; }
     // The rail's power button x, as drawRailText measured it (to aim the laser at it).
-    static float powerCx(const VulkanRenderer& r) { return r.powerCx_; }
     static void screenRow(VulkanRenderer& r, bool on) { r.screenControlsVisible_ = on; }
     static void hub(VulkanRenderer& r, bool on) { r.browserVisible_ = on; }
     // One page of the hub: 0 Files, 1 Music, 2 Settings, 3 Downloads (-1: the hub is closed).
@@ -4393,6 +4392,7 @@ void downloadsPages(Rig& rig, const std::string& dir) {
                 fi.job = static_cast<int>(i);
                 fi.file = static_cast<int>(f);
                 fi.fileState = ff.state;
+                fi.progress = dlmodel::fileProgress(ff);
                 fi.fileButtons = (j.state == 0);
                 std::string d = sizeText(ff.size);
                 const std::string st = dlmodel::fileStateText(ff, ff.bytes);
@@ -4463,15 +4463,15 @@ void downloadsPages(Rig& rig, const std::string& dir) {
     MusicAppTest::textScale(r, 1.05f);
     // 5. Stop on a folder that has finished files: Keep Files / Delete Files / Cancel (focused).
     showDialog(menupage::Choice, "Stop Download?",
-               "Stop \"Holiday Videos\"? The unfinished file is deleted.",
+               "Keep the finished files of \"Holiday Videos\", or delete them?",
                {"Keep Files", "Delete Files", "Cancel"}, 2);
     settle(6);
     viewFull("stop_question");
     // 5b. The same question with a long folder name, cut to fit (dlmodel::fitName, as the app builds
     //     it) so the sentence about the files stays visible, at 140 % text.
     showDialog(menupage::Choice, "Stop Download?",
-               "Stop \"" + dlmodel::fitName("A very long holiday folder name indeed") +
-                   "\"? The unfinished file is deleted. Kept files are stored in the vault.",
+               "Keep the finished files of \"" + dlmodel::fitName("A very long holiday folder name indeed") +
+                   "\", or delete them? Kept files are stored in the vault.",
                {"Keep Files", "Delete Files", "Cancel"}, 2);
     MusicAppTest::textScale(r, 1.40f);
     settle(6);
@@ -4529,7 +4529,7 @@ void downloadsPages(Rig& rig, const std::string& dir) {
     for (const CompositionLayer& cl : rig.layers) {
         if (cl.swapchain == MusicAppTest::uiChain(r)) surface = MenuSurface{cl, hub_strip::hubOutline(false).cy};
     }
-    const float powerX = MusicAppTest::powerCx(r), headerY = 0.455f;  // (kHeaderY: the rail's top row)
+    const float powerX = -0.553f, headerY = 0.461f;  // (hub::kPowerButton, the rail's top row)
     const auto lookAt = [&](float x, float y, float& yaw, float& pitch) {
         const V3 d = surface.at(x, y);
         yaw = std::atan2(-d.x, -d.z), pitch = std::atan2(d.y, std::hypot(d.x, d.z));

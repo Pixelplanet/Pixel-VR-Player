@@ -797,7 +797,7 @@ void App::askStopDownload() {
     if (j.isDir && finishedWritten > 0) {
         // Into the vault: kept files are encrypted into it, never left as plain copies.
         const std::string what = j.intoVault ? " Kept files are stored in the vault." : "";
-        askChoice("Stop Download?", "Stop \"" + nm + "\"? The unfinished file is deleted." + what,
+        askChoice("Stop Download?", "Keep the finished files of \"" + nm + "\", or delete them?" + what,
                   {"Keep Files", "Delete Files", "Cancel"}, 2,
                   [this, jobId](int pick) {
                       if (pick < 0 || pick == 2) return;  // Cancel: the download goes on
@@ -837,13 +837,13 @@ void App::askStopDownload() {
     // No finished file yet, or a single file: the plain question as before.
     const bool keeps = browser_.stopKeepsFinished(j.isDir);
     askConfirm("Stop Download?",
-               "Stop \"" + nm + "\"? " + (keeps ? "Files that are already finished stay." : "What is already downloaded is deleted."),
+               "Stop \"" + nm + "\"? " + (keeps ? "Files that are already finished stay." : "The unfinished file is deleted."),
                "Yes, Stop",
                [this, jobId, keeps] {
                    for (const auto& jn : browser_.downloadJobs()) {  // still the same transfer?
                        if (jn.state != 0 || jn.id != jobId) continue;
                        // Files may have finished while the question was open — and the text said what
-                       // is downloaded is deleted. Ask what happens to them now, before stopping.
+                       // is unfinished is deleted. Ask what happens to them now, before stopping.
                        int finishedNow = 0;
                        if (jn.isDir) {
                            for (const Browser::DownloadFile& f : jn.files) {

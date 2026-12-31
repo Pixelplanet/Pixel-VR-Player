@@ -711,9 +711,11 @@ inline bool downloadJobHasButton(const VulkanRenderer::DownloadItem& it, int whi
 // The expand arrow of a folder row: the icon well at its left end.
 inline UiRect downloadArrow(float cy) { return {-0.36f, cy, 0.060f, 0.048f}; }
 constexpr float kDownloadsFooterY = -0.44f;
-// The rail's Close Player button: the top row, right of the PIXEL VR name (its x is measured from
-// the name each frame, so the two never overlap).
-inline UiRect powerButton(float cx) { return {cx, kHeaderY, 0.026f, 0.026f}; }
+// The rail's top row: the headset mark, the PIXEL VR name (it grows with the text size up to its room)
+// and the Close Player button, which ends where the tabs below end.
+constexpr float kBrandY = 0.461f, kBrandTextL = -0.800f;
+constexpr UiRect kPowerButton{-0.553f, kBrandY, 0.031f, 0.031f};
+constexpr float kBrandRoom = kPowerButton.cx - kPowerButton.hw - 0.010f - kBrandTextL;
 
 // List pages (the shortcut list): line slots from the top.
 constexpr float kListTop = 0.360f, kListPitch = 0.066f;
@@ -4167,9 +4169,9 @@ float VulkanRenderer::listLineY(int r, int layoutN) const {
 
 namespace {
 // A rail item's rectangle by its hover id (page: 0 Files, 1 Downloads, 2 Settings, 3 Music).
-bool railItemRect(int page, int id, UiRect& r, float powerCx) {
+bool railItemRect(int page, int id, UiRect& r) {
     if (id == hub_rail::kPowerId) {
-        r = hub::powerButton(powerCx);
+        r = hub::kPowerButton;
     } else if ((id >= 0 && id <= hub_rail::kSettingsId) || id == hub_rail::kMusicId) {
         const int pos = hub::gRail.posOf(id);
         if (pos < 0) return false;
@@ -4427,7 +4429,7 @@ bool VulkanRenderer::focusedElementCentre(float& x, float& y) const {
     if (!hubPanelVisible()) return false;
     if (hubNavZone_ == kNavRail) {
         UiRect r;
-        return railItemRect(page, hubNavId_, r, powerCx_) && at(r);
+        return railItemRect(page, hubNavId_, r) && at(r);
     }
     if (page == hub::kMusicPage && hubNavZone_ == kNavHeader) {
         if (!musicLib_.find(hubNavId_)) return false;
@@ -4896,7 +4898,7 @@ void VulkanRenderer::updatePointer() {
             // Left navigation rail
             if (hx <= kRailRight) {
                 // The Close Player power button: the top row, right of the PIXEL VR name.
-                if (hub::powerButton(powerCx_).contains(hx, hyy, hub::kHitPad)) {
+                if (hub::kPowerButton.contains(hx, hyy, hub::kHitPad)) {
                     browserSidebarHovered_ = hub_rail::kPowerId;
                     break;
                 }
@@ -13784,24 +13786,19 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                       UiShape::RoundedBox, kGlassDivider, 1.0f);
 
         // Brand emblem in top-left of rail
-        drawUiElement(vpPanel, -0.835f, 0.455f, 0.024f, 0.024f, UiShape::Headset, accentTextCol);
+        drawUiElement(vpPanel, -0.838f, hub::kBrandY, 0.028f, 0.028f, UiShape::Headset, accentTextCol);
 
-        // The Close Player power button: the top row, right of the PIXEL VR name (powerCx_ is
-        // measured from the name in drawRailText). Quiet at rest; its own glow under the laser or
-        // the button focus, and in the accent colour while a close is pending.
+        // The Close Player power button: the top row, right of the PIXEL VR name. A round button like
+        // the others; its icon is in the accent colour while a close is pending.
         {
-            const UiRect pb = hub::powerButton(powerCx_);
-            const bool pHov = (browserSidebarHovered_ == hub_rail::kPowerId);
-            const bool pFocus = (hubNavZone_ == kNavRail && hubNavId_ == hub_rail::kPowerId && !actionMenu_.visible &&
-                                 !keyboardModal_.visible);
-            if (pHov || pFocus) {
-                tok::State ps;
-                ps.hover = pHov;
-                ps.focus = pFocus;
-                drawControl(vpPanel, pb, ps, tok::kRadiusM);
-            }
-            drawUiElement(vpPanel, pb.cx, pb.cy, 0.017f, 0.017f, UiShape::Power,
-                          closePending_ ? accentTextCol : (pHov || pFocus) ? themeTextCol : textSecondaryCol);
+            const UiRect pb = hub::kPowerButton;
+            tok::State ps;
+            ps.hover = (browserSidebarHovered_ == hub_rail::kPowerId);
+            ps.focus = (hubNavZone_ == kNavRail && hubNavId_ == hub_rail::kPowerId && !actionMenu_.visible &&
+                        !keyboardModal_.visible);
+            drawControl(vpPanel, pb, ps);
+            drawUiElement(vpPanel, pb.cx, pb.cy, 0.019f, 0.019f, UiShape::Power,
+                          closePending_ ? accentTextCol : themeTextCol);
         }
 
         // Active primary section: 0=Files, 1=Downloads, 2=Settings, 3=Music
@@ -13935,7 +13932,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
         const bool navFocusShown = !actionMenu_.visible && !keyboardModal_.visible;
         if (navFocusShown && hubNavZone_ == kNavRail) {
             UiRect r;
-            if (railItemRect(activeMainTab, hubNavId_, r, powerCx_)) drawNavFocus(r);
+            if (railItemRect(activeMainTab, hubNavId_, r)) drawNavFocus(r);
         }
 
         // Standardized, generously readable font scales across the entire Unified Spatial Hub
@@ -13955,18 +13952,14 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
 
         // Shared rail text (brand + primary tabs); call with the text pipeline bound.
         auto drawRailText = [&]() {
-            const float brandSc = scHeader;
+            float brandSc = 1.2f * scHeader, pixelW = 0.0f, nameW = 0.0f;
             withHeadingFont([&] {
-                drawFit(-0.795f, 0.455f, 0.20f, brandSc, themeTextCol, "PIXEL");
+                nameW = measureString(brandSc, "PIXEL VR");
+                if (nameW > hub::kBrandRoom) brandSc *= hub::kBrandRoom / nameW;  // (big text: up to the button)
+                pixelW = measureString(brandSc, "PIXEL ");
+                drawFit(hub::kBrandTextL, hub::kBrandY, hub::kBrandRoom, brandSc, themeTextCol, "PIXEL");
+                drawFit(hub::kBrandTextL + pixelW, hub::kBrandY, hub::kBrandRoom, brandSc, accentTextCol, "VR");
             });
-            float pixelW = 0.0f;
-            withHeadingFont([&] { pixelW = measureString(brandSc, "PIXEL "); });
-            drawFit(-0.795f + pixelW, 0.455f, 0.10f, brandSc, accentTextCol, "VR");
-            // The rail's power button goes right of the name: never over it, never past the rail's
-            // edge (the hit-test and the focus ring read powerCx_, so all three agree).
-            float vrW = 0.0f;
-            withHeadingFont([&] { vrW = measureString(brandSc, "VR"); });
-            powerCx_ = std::clamp(-0.795f + pixelW + std::min(vrW, 0.10f) + 0.036f, -0.560f, -0.516f);
             if (vaultUnlocked_) {
                 const UiRect lockR = hub::lockVaultButton(activeMainTab);
                 withHeadingFont([&] { drawFit(-0.800f, lockR.cy, 0.26f, scSub, themeTextCol, "Lock Vault"); });
@@ -15128,6 +15121,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
             constexpr float kJobBtnR = 0.030f;     // round per-job buttons (circle radius)
             constexpr float kJobBtnLift = 0.014f;  // circle sits above its caption
             constexpr float kFileBtnR = 0.020f;    // a file row's small buttons
+            constexpr float kFileBarL = -0.36f, kFileBarR = 0.62f;  // a file row's bar: from its name to its state
 
             // The rows the filter lets through that fit on the panel (rows go away: clamp the scroll).
             downloadsFirst_ = std::clamp(downloadsFirst_, 0, downloadMaxFirst());
@@ -15172,7 +15166,16 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                 }
 
                 if (file) {
-                    // A file row: its small Pause / Resume and Stop buttons (shared layout with the hit-test).
+                    // A file that is on its way: a slim progress bar under its name (grey while paused).
+                    if (it.fileState == kDlFileActive || (it.fileState == kDlFilePaused && prog > 0.0f)) {
+                        const float barW = 0.5f * (kFileBarR - kFileBarL), barY = card.cy - 0.0195f;
+                        drawUiElement(vpPanel, kFileBarL + barW, barY, barW, 0.0045f, UiShape::RoundedBox, trackBg, 1.0f);
+                        if (prog > 0.005f) {
+                            drawUiElement(vpPanel, kFileBarL + barW * prog, barY, barW * prog, 0.0045f, UiShape::RoundedBox,
+                                          it.fileState == kDlFilePaused ? textSecondaryCol : themeAccentCol, 1.0f);
+                        }
+                    }
+                    // Its small Pause / Resume and Stop buttons (shared layout with the hit-test).
                     for (int b = 0; b < 2; ++b) {
                         if (!it.fileButtons || !fileHasButton(it.fileState, b)) continue;
                         const UiRect r = hub::downloadFileButton(card.cy, b);
@@ -15290,11 +15293,14 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                 const float prog = std::clamp(it.progress, 0.0f, 1.0f);
                 if (file) {
                     // A file row: its name indented, its size and state right-aligned before the buttons.
-                    drawFit(-0.36f, card.cy, 0.52f, scDetail, themeTextCol, it.label);
+                    // (With a progress bar both sit a little higher, above it.)
+                    const bool bar = it.fileState == kDlFileActive || (it.fileState == kDlFilePaused && prog > 0.0f);
+                    const float ty = card.cy + (bar ? 0.0065f : 0.0f);
+                    drawFit(-0.36f, ty, 0.52f, scDetail, themeTextCol, it.label);
                     const float* detCol = it.fileState == kDlFileDone ? emeraldCol
                                          : it.fileState == kDlFileFailed ? tok::kWarning.text.data() : slateCol;
                     const float w = std::min(measureString(scDetail, it.detail), 0.34f);
-                    drawFit(0.62f - w, card.cy, w + 0.01f, scDetail, detCol, it.detail);
+                    drawFit(0.62f - w, ty, w + 0.01f, scDetail, detCol, it.detail);
                     continue;
                 }
                 const float textMaxW = 0.86f;  // stops short of the per-job buttons

@@ -771,6 +771,14 @@ void downloadsModelChecks() {
     // A file row's name and state text.
     check(dm::fileDisplayName(file("b.mp4", 1, 0)) == "b.mp4" && dm::fileDisplayName(file("sub/b.mp4", 1, 0)) == "sub/b.mp4",
           "downloads: a file in a subfolder shows its path inside the folder");
+    {
+        Browser::DownloadFile half = file("a", 200, Browser::kFileActive), unknown = file("a", 0, Browser::kFileActive),
+                              over = file("a", 200, Browser::kFilePaused);
+        half.bytes = 100, unknown.bytes = 100, over.bytes = 300;
+        check(dm::fileProgress(half) == 0.5f && dm::fileProgress(unknown) == 0.0f && dm::fileProgress(over) == 1.0f &&
+                  dm::fileProgress(file("a", 0, Browser::kFileDone)) == 1.0f,
+              "downloads: a file row's progress bar");
+    }
     check(dm::fileStateText(file("a", 0, Browser::kFileWaiting), 0) == "Waiting" &&
               dm::fileStateText(file("a", 200, Browser::kFileActive), 50) == "25%" &&
               dm::fileStateText(file("a", 200, Browser::kFileActive), 250) == "100%" &&

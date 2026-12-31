@@ -12631,6 +12631,7 @@ int App::run() {
                         fi.job = static_cast<int>(i);
                         fi.file = static_cast<int>(f);
                         fi.fileState = ff.state;
+                        fi.progress = dlmodel::fileProgress(ff);
                         fi.fileButtons = (j.state == 0);  // per-file buttons only while the job runs
                         std::string det = sizeText(ff.size);
                         const std::string st = dlmodel::fileStateText(ff, ff.bytes);

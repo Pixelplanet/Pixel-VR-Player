@@ -2708,7 +2708,6 @@ private:
     std::vector<int> settingsCrumbTargets_;
     int settingsCrumbHovered_ = -1;
     bool hubCloseHovered_ = false;
-    float powerCx_ = -0.530f;  // the rail's power button x (measured from the brand name each frame)
     int browserQuickFilter_ = 0;  // 0=Local, 1=Videos, 2=Music, 3=SMB, 4=Downloads, 5=Bookmarks, 6=Vault
     int downloadsFilter_ = 0;  // 0=All, 1=Active, 2=Completed
     int downloadsFirst_ = 0;   // first shown job among those the filter lets through
