@@ -101,12 +101,12 @@ def main():
     check(not server.commands("LinearCmd"), "nothing moves while paused")
 
     # Play from 0 with 250 ms ticks, like the host.
-    clock = {"pos": 0.0, "at": now_ms(), "playing": True}
+    clock = {"media": "m1", "pos": 0.0, "at": now_ms(), "playing": True}
 
     def state(reason):
         t = now_ms()
         pos = clock["pos"] + ((t - clock["at"]) / 1000.0 if clock["playing"] else 0.0)
-        send({"type": "media.state", "screen": 0, "media": "m1", "playing": clock["playing"], "buffering": False,
+        send({"type": "media.state", "screen": 0, "media": clock["media"], "playing": clock["playing"], "buffering": False,
               "position": pos, "rate": 1.0, "clock": int(t), "reason": reason})
 
     def media_time(t_ms):
@@ -226,18 +226,78 @@ def main():
     ok, dt = stops_within(lambda: send({"type": "media.close", "screen": 0, "media": "m1", "reason": "stop"}), 300)
     check(ok, "closing the video stops all devices (%.0f ms)" % dt)
 
-    # Lost connection while playing, then shutdown.
-    send({"type": "media.open", "screen": 0, "media": "m2", "private": False, "fileName": "Test Clip.mp4", "title": "Test Clip",
-          "source": "local", "duration": 20.0, "projection": "flat", "stereo": "mono", "sidecars": ["Test Clip.funscript"]})
-    clock.update(pos=2.0, at=now_ms(), playing=True)
-    state("open")
+    # Stop lasts while the video plays on: until Resume, or another video.
+    def open_media(media, pos):
+        send({"type": "media.open", "screen": 0, "media": media, "private": False, "fileName": "Test Clip.mp4",
+              "title": "Test Clip", "source": "local", "duration": 20.0, "projection": "flat", "stereo": "mono",
+              "sidecars": ["Test Clip.funscript"]})
+        clock.update(media=media, pos=pos, at=now_ms(), playing=True)
+        state("open")
+
+    def moved(since):
+        """What the devices were told to do since then (commands on their way when it began do not count)."""
+        return [c[1] for c in server.commands() if c[0] > since + 100 and c[1] in ("LinearCmd", "ScalarCmd", "RotateCmd")]
+
+    def press(action):
+        send({"type": "action", "action": action})
+
+    open_media("m5", 1.0)
+    t = now_ms()
     play(1.0)
+    check(moved(t), "another video: the devices run")
+    ok, dt = stops_within(lambda: press("stop"), 300)
+    check(ok, "Stop stops all devices (%.0f ms)" % dt)
+    t = now_ms()
+    play(1.0)
+    check(not moved(t), "after Stop nothing moves while the video plays on")
+    check(messages("status")[-1][1]["text"].startswith("Stopped"), "the status says so")
+    pause()
+    time.sleep(0.2)
+    clock.update(at=now_ms(), playing=True)
+    state("play")
+    play(0.6)
+    clock.update(pos=9.0, at=now_ms(), playing=True)
+    state("seek")
+    play(0.8)
+    send({"type": "app.state", "focused": True, "worn": False, "exiting": False})
+    send({"type": "app.state", "focused": True, "worn": True, "exiting": False})
+    send({"type": "settings", "settings": dict(settings, invert=True)})
+    send({"type": "settings", "settings": settings})
+    play(0.5)
+    # The same video said again (the player does so when the vault locks or unlocks).
+    send({"type": "media.close", "screen": 0, "media": "m5", "reason": "replaced"})
+    open_media("m5", 11.0)
+    play(1.0)
+    check(not moved(t), "nor after pause and play, a seek, the headset off and on, a setting, the same video again")
+    asked = len(server.commands("RequestServerInfo"))
+    server.drop_clients()
+    check(wait_for(lambda: len(server.commands("RequestServerInfo")) > asked, 6), "Intiface connects again")
+    clock.update(pos=3.0, at=now_ms())
+    state("seek")
+    play(1.0)
+    check(not moved(t), "nor after a new connection to Intiface")
+    mark = len(server.commands())
+    press("resume")
+    play(1.0)
+    after = [c for c in server.commands()[mark:] if c[1] == "LinearCmd"]
+    check(after and after[0][2]["Vectors"][0]["Duration"] == 500, "Resume: they glide back in")
+    check(messages("status")[-1][1]["text"].startswith("Script:"), "and the status is the usual one")
+    press("stop")
+    time.sleep(0.3)
+    send({"type": "media.close", "screen": 0, "media": "m5", "reason": "replaced"})
+
+    # Lost connection while playing, then shutdown.
+    t = now_ms()
+    open_media("m2", 2.0)
+    play(1.0)
+    check(moved(t), "after Stop another video starts the devices again")
     dropped_at = now_ms()
+    asked = len(server.commands("RequestServerInfo"))
     server.drop_clients()
     play(0.5)
     check(wait_for(lambda: any("connection lost" in m.get("text", "") for t, m in messages("status") if t > dropped_at), 2),
           "status reports the lost Intiface connection")
-    check(wait_for(lambda: len(server.commands("RequestServerInfo")) >= 2, 6), "reconnects to Intiface by itself")
+    check(wait_for(lambda: len(server.commands("RequestServerInfo")) > asked, 6), "reconnects to Intiface by itself")
     play(1.0)
     mark = len(server.commands())
     send({"type": "shutdown"})

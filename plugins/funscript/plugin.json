@@ -1,7 +1,7 @@
 {
   "id": "org.pixelvr.funscript",
   "name": "Funscript devices",
-  "version": "0.2.7",
+  "version": "0.2.8",
   "api": 1,
   "description": "Plays the .funscript next to a video on devices connected to Intiface Central (Buttplug.io). Untested with real devices: please report results.",
   "author": "Pixel VR Player",
@@ -16,6 +16,7 @@
     { "key": "find", "type": "action", "label": "Find Intiface on the network" },
     { "key": "scan", "type": "action", "label": "Scan for devices" },
     { "key": "stop", "type": "action", "label": "Stop all devices" },
+    { "key": "resume", "type": "action", "label": "Resume after Stop" },
     { "key": "offset", "type": "choice", "label": "Sync offset",
       "options": ["-300 ms", "-250 ms", "-200 ms", "-150 ms", "-100 ms", "-50 ms", "0 ms", "+50 ms", "+100 ms", "+150 ms", "+200 ms", "+250 ms", "+300 ms"],
       "default": 6 },

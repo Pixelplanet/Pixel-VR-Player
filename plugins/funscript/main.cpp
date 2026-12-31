@@ -15,6 +15,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <set>
 
 namespace {
 
@@ -121,6 +122,7 @@ int main() {
     size_t sentFor = SIZE_MAX;
     double lastSentPos = -1.0, lastVibe = -1.0;
     bool focused = true, worn = true;
+    std::set<std::string> stopped;  // the videos that were open at Stop: the devices rest until Resume or another one
     long long nextConnect = 0, scanUntil = 0, nextGauge = 0, nextStatus = 0, lastRefusedNotice = -60000;
     bool gaugeShown = false;
     std::string connError, lastStatus;
@@ -267,7 +269,15 @@ int main() {
                 } else if (a == "stop") {
                     stopDevices();
                     bp.stopAll();
-                    io.notice("All devices stopped");
+                    for (const auto& kv : screens.all()) {
+                        if (kv.second.open()) stopped.insert(kv.second.media);
+                    }
+                    io.notice(stopped.empty() ? "All devices stopped" : "All devices stopped until you press Resume or open another video");
+                    nextStatus = 0;
+                } else if (a == "resume") {
+                    io.notice(stopped.empty() ? "The devices are not stopped" : "The devices follow the video again");
+                    stopped.clear();
+                    nextStatus = 0;
                 }
             } else if (type == "app.state") {
                 const pvrjson::Value* f = m.get("focused");
@@ -355,7 +365,8 @@ int main() {
         const pvrplugin::MediaClock* c = screens.focus();
         discover(c);
         const bool fresh = c && now - c->clock < 1500;  // the player ticks every 250 ms while playing
-        const bool run = c && script.ok() && c->playing && !c->buffering && fresh && focused && worn;
+        const bool rest = c && stopped.count(c->media) != 0;
+        const bool run = c && script.ok() && c->playing && !c->buffering && fresh && focused && worn && !rest;
         if (!run) {
             stopDevices();
         } else {
@@ -448,6 +459,7 @@ int main() {
                             : script.ok() ? "Script: " + scriptName + " (" + std::to_string(script.actions.size()) + " points)"
                             : pendingRead >= 0 ? "Reading " + pendingName
                             : "No funscript: put one next to the video or in PixelVRPlayer/Funscripts";
+            if (rest) s = "Stopped until Resume or another video  |  " + s;
             const size_t n = bp.devices().size();
             s += !cfg.useIntiface ? "  |  Intiface off"
                  : bp.connected() ? "  |  Intiface: " + std::to_string(n) + (n == 1 ? " device" : " devices")
@@ -455,7 +467,7 @@ int main() {
             if (scanUntil) s += "  |  Scanning for devices (" + std::to_string(std::max(0LL, (scanUntil - now + 999) / 1000)) + " s)";
             if (s != lastStatus) {
                 lastStatus = s;
-                io.status(s, script.ok() && (!bp.connected() || n == 0) ? "warn" : "ok");
+                io.status(s, rest || (script.ok() && (!bp.connected() || n == 0)) ? "warn" : "ok");
             }
         }
     }
