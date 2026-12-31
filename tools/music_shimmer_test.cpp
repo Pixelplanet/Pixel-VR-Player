@@ -2501,6 +2501,49 @@ void hubPanel(Rig& rig, const std::string& dir, bool inScene) {
         step(30);
         check(dark > 0 && !lit && !MusicAppTest::panelDark(r) && atDock(), "closed together with a dialog it stays dark until it is gone" + tag);
 
+        // A track without a cover (or whose picture is not there yet): the strip shows its note tile and the seek
+        // bar on every page of the hub, whatever that page drew last.
+        if (curve == 0.0f) {
+            files(true);
+            music(true, false);
+            VR::MiniPlayer bare = mini;
+            bare.cover = "not there yet";
+            r.setMiniPlayer(bare);
+            settle();
+            const float cy = -hs::kHubHalfH - 0.5f * hs::kH;
+            const char* const names[] = {"Files", "Music", "Settings", "Downloads"};
+            for (int page = 0; page < 4; ++page) {
+                MusicAppTest::hubPage(r, page);
+                step(2);
+                rig.readBack();
+                const CompositionLayer* cl = layerOf(MusicAppTest::uiChain(r));
+                if (!cl) { check(false, "the hub has its layer"); continue; }
+                const Image& img = *rig.cache.at(reinterpret_cast<uint64_t>(cl->swapchain)).second;
+                const auto at = [&](float x, float y, float c[4]) { sampleLayer(*cl, img, {}, surface.at(x, y), c); };
+                float glass[4] = {};
+                at(0.5f * (hs::kBtnX[0] + hs::kBtnX[1]), cy, glass);  // (nothing is drawn there)
+                const auto drawn = [&](float x, float y) {
+                    float c[4] = {};
+                    at(x, y, c);
+                    return std::fabs(c[0] - glass[0]) + std::fabs(c[1] - glass[1]) + std::fabs(c[2] - glass[2]);
+                };
+                float tile = 9.0f, note = 0.0f, bar = 9.0f;
+                for (const float d : {-0.7f, 0.7f}) {
+                    for (const float e : {-0.7f, 0.7f}) {
+                        tile = std::min(tile, drawn(hs::kCoverX + d * hs::kCoverHalf, cy + e * hs::kCoverHalf));
+                    }
+                }
+                for (float d = -0.015f; d <= 0.015f; d += 0.001f) note = std::max(note, drawn(hs::kCoverX + d, cy));
+                for (float x = hs::kTrackL + 0.01f; x < hs::kTrackR - 0.005f; x += 0.01f) bar = std::min(bar, drawn(x, cy));
+                std::printf("      no cover, %s: tile %.3f, note %.3f, seek bar %.3f\n", names[page], tile, note, bar);
+                check(tile > 0.01f && note > 0.1f && bar > 0.01f,
+                      std::string("without a cover the strip has its note tile and seek bar on ") + names[page]);
+                if (page == 0) view("no_cover");
+            }
+            MusicAppTest::hubPage(r, 0);
+            r.setMiniPlayer(mini);
+        }
+
         // Pictures to look at.
         files(true);
         for (const float ts : {1.05f, 1.75f}) {

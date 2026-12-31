@@ -16111,6 +16111,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
             }
         }
         if (miniPlayer_.active) {
+            bindPipe(uiPipeline_);  // (the page's last text left its own bound)
             // The Now Playing strip fused to the hub's bottom edge (its glass is the hub's, grown down).
             namespace hb = hub_strip;
             const float cy = hb::kCy;
