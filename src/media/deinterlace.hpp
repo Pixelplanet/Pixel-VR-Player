@@ -94,7 +94,7 @@ inline constexpr int kGateHighFrames = 3;    // consecutive pictures above kGate
 inline constexpr int kGateLowFrames = 8;     // consecutive pictures below kGateLow to switch off
 
 // A sample of a filled row keeps its woven value when its own comb score is at most this (8-bit
-// sample units, scaled by the bit depth); the runs of samples above it are interpolated.
+// sample units, scaled by the bit depth); a sample above it is interpolated.
 inline constexpr int kStillBlockScore = 10;
 
 // The comb check of one picture, exactly as the Deinterlacer's gate sees it (for tests and

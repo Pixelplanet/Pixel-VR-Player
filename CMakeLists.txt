@@ -259,6 +259,9 @@ if(PIXELVR_ENABLE_MEDIA)
                                         src/app/music_playlists.cpp)
     target_link_libraries(pixelvr_core PUBLIC PkgConfig::FFMPEG)
     target_compile_definitions(pixelvr_core PUBLIC PIXELVR_HAVE_MEDIA=1)
+    # The deinterlacer's row loops must be vectorised to keep up with 1080i; the release build's -O2
+    # (RelWithDebInfo) leaves most of them one sample at a time.
+    set_source_files_properties(src/media/deinterlace.cpp PROPERTIES COMPILE_OPTIONS "$<$<NOT:$<CONFIG:Debug>>:-O3>")
 
     # Audio output via the PulseAudio simple API (PipeWire provides this on
     # SteamOS). Optional: video-only playback if unavailable.
@@ -496,6 +499,9 @@ if(PIXELVR_BUILD_TOOLS)
         target_link_libraries(frame_step_test PRIVATE pixelvr_core)
         add_executable(pause_clock_test tools/pause_clock_test.cpp)
         target_link_libraries(pause_clock_test PRIVATE pixelvr_core)
+        # The deinterlacer's row loops against the plain version, bit for bit.
+        add_executable(deinterlace_exact_test tools/deinterlace_exact_test.cpp)
+        target_link_libraries(deinterlace_exact_test PRIVATE pixelvr_core)
         if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SIZEOF_VOID_P EQUAL 8)
             # LD_PRELOAD: a hardware video decoder without a headset, with faults to order
             # (tools/fake_v4l2_test.sh).

@@ -2,6 +2,7 @@
 # Generates interlaced and progressive test material with the ffmpeg CLI (no network, scratch dir only)
 # and runs build-pool/bin/deinterlace_test over it: comb lines before / after, still parts sharp,
 # progressive pictures untouched, the decoder choice, playback and seeking through the MediaEngine.
+# Then build-pool/bin/deinterlace_exact_test: the row loops against the plain version, bit for bit.
 #
 #   tools/pool/deinterlace_check.sh [work dir]   # default: a fresh temp dir, removed on exit
 #   PIXELVR_DEINT_KEEP=1 tools/pool/deinterlace_check.sh [work dir]
@@ -174,6 +175,27 @@ done
 
 "$BIN" "$W" "$D"
 rc=$?
+
+# The row loops against the plain version, bit for bit: random pictures, then pictures decoded from
+# the material (8 and 10 bit, 4:2:0 and 4:1:1, both field orders).
+EXACT=${PIXELVR_TEST_BIN:-build-pool/bin}/deinterlace_exact_test
+"$EXACT" || rc=1
+while read -r name fmt w h order; do
+    if ffmpeg -loglevel error -y -i "$W/$name" -frames:v 12 -pix_fmt "$fmt" -f rawvideo "$W/_raw.yuv"; then
+        echo "-- $name"
+        "$EXACT" "$W/_raw.yuv" "$w" "$h" "$fmt" "$order" || rc=1
+    else
+        echo "FAIL  raw pictures of $name"; rc=1
+    fi
+done <<'LIST'
+h264_1080i50_tff.mp4 yuv420p 1920 1080 tff
+h264_1080i50_bff.mp4 yuv420p 1920 1080 bff
+h264_1080i50_10bit.mp4 yuv420p10le 1920 1080 tff
+h264_box40_s600.mp4 yuv420p 1920 1080 tff
+mpeg2_480i60_bff.mpg yuv420p 720 480 bff
+dv_ntsc_480i60.dv yuv411p 720 480 bff
+LIST
+rm -f "$W/_raw.yuv"
 
 if [[ $KEEP != 0 || $# -gt 0 ]]; then
     for p in "$D"/*.ppm; do

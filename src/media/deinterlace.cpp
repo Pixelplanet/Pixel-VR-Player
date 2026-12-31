@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 extern "C" {
@@ -20,7 +21,7 @@ constexpr int kDirs[5] = {0, 1, -1, 2, -2};
 
 // One sample of a filled row, interpolated between the kept field's rows above and below, along the
 // direction in which those two rows agree most (against stair steps on moving edges). Clamped at the
-// row's ends.
+// row's ends; fillRow below does the same for the samples that need no clamping.
 template <typename T>
 inline T interpolateSample(const T* up1, const T* dn1, int x, int w) {
     int bestA = 0, bestB = 0, bestDiff = 0;
@@ -39,57 +40,55 @@ inline T interpolateSample(const T* up1, const T* dn1, int x, int w) {
     return static_cast<T>((bestA + bestB + 1) >> 1);
 }
 
-// The same for a run inside the row (no clamping needed there). The five candidates are written out
-// and the whole loop is branchless, so the compiler vectorises it across samples (NEON on the headset,
-// SSE/AVX here); the tie-break order is the same as interpolateSample's, so both give the same picture.
+// The row loops keep every value in the sample's own type, so one vector register holds 16 samples
+// of 8 bits (8 samples of 10 / 16 bits). These are the steps of deinterlace::combScore, written so
+// that no in-between value needs a wider type. The compiler vectorises the loops that use them (NEON
+// on the headset, SSE here); CMakeLists.txt builds this file with -O3 so that it does.
 template <typename T>
-void interpolateBlock(const T* up1, const T* dn1, T* out, int x0, int bw, int w) {
-    const int end = x0 + bw;
-    int x = x0;
-    for (; x < end && x < 2; ++x) out[x] = interpolateSample(up1, dn1, x, w);
-    const int midEnd = std::min(end, w - 2);
-    for (; x < midEnd; ++x) {
-        const int a0 = up1[x],     b0 = dn1[x];
-        const int a1 = up1[x - 1], b1 = dn1[x + 1];
-        const int a2 = up1[x + 1], b2 = dn1[x - 1];
-        const int a3 = up1[x - 2], b3 = dn1[x + 2];
-        const int a4 = up1[x + 2], b4 = dn1[x - 2];
-        const int d0 = a0 > b0 ? a0 - b0 : b0 - a0;
-        const int d1 = a1 > b1 ? a1 - b1 : b1 - a1;
-        const int d2 = a2 > b2 ? a2 - b2 : b2 - a2;
-        const int d3 = a3 > b3 ? a3 - b3 : b3 - a3;
-        const int d4 = a4 > b4 ? a4 - b4 : b4 - a4;
-        int bestA = a0, bestB = b0, bestD = d0;
-        if (d1 < bestD) { bestD = d1; bestA = a1; bestB = b1; }
-        if (d2 < bestD) { bestD = d2; bestA = a2; bestB = b2; }
-        if (d3 < bestD) { bestD = d3; bestA = a3; bestB = b3; }
-        if (d4 < bestD) { bestD = d4; bestA = a4; bestB = b4; }
-        out[x] = static_cast<T>((bestA + bestB + 1) >> 1);
-    }
-    for (; x < end; ++x) out[x] = interpolateSample(up1, dn1, x, w);
+inline T absDiff(T a, T b) {
+    return static_cast<T>((a > b ? a : b) - (a > b ? b : a));
 }
 
-// Each sample of a filled row decides for itself: a sample whose own comb score is at most the
-// threshold keeps its woven value (still detail stays bit for bit, even inside a moving block - a
-// still line that crosses a moving edge survives except at the crossing itself); the runs of samples
-// that really comb are interpolated with the vectorised block search. The scores go into a plain
-// array first: a counted loop over contiguous samples is what the compiler vectorises, the run walk
-// below is at most 16 steps.
 template <typename T>
-void interpolateBlockAdaptive(const T* row, const T* up1, const T* dn1, const T* up2, const T* dn2,
-                              T* out, int x0, int bw, int w, int stillThreshold) {
-    int score[16];
-    for (int i = 0; i < bw; ++i) {
-        const int x = x0 + i;
-        score[i] = deinterlace::combScore(row[x], up1[x], dn1[x], up2[x], dn2[x]);
+inline T narrowCombScore(T center, T up1, T down1, T up2, T down2) {
+    const T a = absDiff(center, up1), b = absDiff(center, down1);
+    const T c = absDiff(center, up2), d = absDiff(center, down2);
+    const T own = static_cast<T>((c & d) + ((c ^ d) >> 1));  // (c + d) / 2
+    const T nearest = a < b ? a : b;
+    return static_cast<T>((nearest > own ? nearest : own) - own);
+}
+
+// One filled row. A sample whose own comb score is at most `still` keeps its woven value, bit for bit
+// (a still line that crosses a moving edge survives except at the crossing itself); the others are
+// interpolated. Every sample gets both values worked out and the score picks one, with no branches.
+// The two samples at each end of the row need clamping and are done one by one.
+template <typename T>
+void fillRow(const T* __restrict row, const T* __restrict up1, const T* __restrict dn1,
+             const T* __restrict up2, const T* __restrict dn2, T* __restrict out, int w, int still) {
+    const auto atEnd = [&](int x) {
+        const bool combed = deinterlace::combScore(row[x], up1[x], dn1[x], up2[x], dn2[x]) > still;
+        return combed ? interpolateSample(up1, dn1, x, w) : row[x];
+    };
+    const T stillScore = static_cast<T>(still);
+    int x = 0;
+    for (; x < std::min(2, w); ++x) out[x] = atEnd(x);
+    for (; x < w - 2; ++x) {
+        T best = absDiff(up1[x], dn1[x]);
+        T value = static_cast<T>((up1[x] + dn1[x] + 1) >> 1);
+        // The other directions in kDirs' order; only a strictly smaller difference wins.
+        const auto consider = [&](T a, T b) {
+            const T diff = absDiff(a, b);
+            const T mean = static_cast<T>((a + b + 1) >> 1);
+            value = diff < best ? mean : value;
+            best = diff < best ? diff : best;
+        };
+        consider(up1[x - 1], dn1[x + 1]);
+        consider(up1[x + 1], dn1[x - 1]);
+        consider(up1[x - 2], dn1[x + 2]);
+        consider(up1[x + 2], dn1[x - 2]);
+        out[x] = narrowCombScore(row[x], up1[x], dn1[x], up2[x], dn2[x]) > stillScore ? value : row[x];
     }
-    int i = 0;
-    while (i < bw) {
-        while (i < bw && score[i] <= stillThreshold) ++i;
-        const int runStart = i;
-        while (i < bw && score[i] > stillThreshold) ++i;
-        if (i > runStart) interpolateBlock(up1, dn1, out, x0 + runStart, i - runStart, w);
-    }
+    for (; x < w; ++x) out[x] = atEnd(x);
 }
 
 // One sampled row of the comb check: every column, in 16-sample blocks; a block counts as combed
@@ -101,18 +100,31 @@ void interpolateBlockAdaptive(const T* row, const T* up1, const T* dn1, const T*
 template <typename T>
 void combedBlocksOfRow(const T* row, const T* up1, const T* dn1, const T* up2, const T* dn2, int w, int y,
                        int threshold, int lowThreshold, int lowCount, int* tileCombed, int tilesX) {
-    for (int x0 = 0; x0 < w; x0 += 16) {
-        const int bw = std::min(16, w - x0);
+    // (No score is above the type's maximum, so clamping the bar there changes no answer.)
+    const T lowBar = static_cast<T>(std::clamp(lowThreshold, 0, static_cast<int>(std::numeric_limits<T>::max())));
+    int* tiles = tileCombed + static_cast<ptrdiff_t>(y / 64) * tilesX;
+    const auto count = [&](int x0, int strongest, int low) {
+        if (strongest > threshold || (lowCount > 0 && low >= lowCount)) ++tiles[x0 / 64];
+    };
+    int x0 = 0;
+    for (; x0 + 16 <= w; x0 += 16) {  // a whole block: a fixed count, which the compiler vectorises
+        T strongest = 0, low = 0;
+        for (int i = 0; i < 16; ++i) {
+            const int x = x0 + i;
+            const T s = narrowCombScore(row[x], up1[x], dn1[x], up2[x], dn2[x]);
+            strongest = s > strongest ? s : strongest;
+            low = static_cast<T>(low + (s > lowBar ? 1 : 0));
+        }
+        count(x0, strongest, low);
+    }
+    if (x0 < w) {  // the narrower last block
         int strongest = 0, low = 0;
-        for (int i = 0; i < bw; ++i) {
-            const int s =
-                deinterlace::combScore(row[x0 + i], up1[x0 + i], dn1[x0 + i], up2[x0 + i], dn2[x0 + i]);
-            if (s > strongest) strongest = s;
-            if (s > lowThreshold) ++low;
+        for (int x = x0; x < w; ++x) {
+            const int s = deinterlace::combScore(row[x], up1[x], dn1[x], up2[x], dn2[x]);
+            strongest = std::max(strongest, s);
+            if (s > lowBar) ++low;
         }
-        if (strongest > threshold || (lowCount > 0 && low >= lowCount)) {
-            ++tileCombed[(y / 64) * tilesX + x0 / 64];
-        }
+        count(x0, strongest, low);
     }
 }
 
@@ -142,29 +154,24 @@ double planeScore(const T* src, ptrdiff_t stride, int w, int h, int keepParity, 
     return best;
 }
 
-// Deinterlaces one plane into dst (same geometry as src): the whole plane is copied first, so kept
-// rows and still samples stay verbatim (full detail); only the runs of filled-row samples that really
-// comb are overwritten with the directional interpolation. Every block is scored per sample - a
-// pre-filter on a few fixed samples would leave narrow combs between them woven.
+// Deinterlaces one plane into dst (same geometry as src): the kept field's rows are copied verbatim,
+// so they keep their full detail; the other field's rows go through fillRow. A plane of one row has
+// nothing to interpolate from and is copied.
 template <typename T>
 void deinterlacePlane(const T* src, ptrdiff_t sStride, T* dst, ptrdiff_t dStride, int w, int h,
                       int keepParity, int stillThreshold) {
     for (int y = 0; y < h; ++y) {
-        std::memcpy(dst + static_cast<ptrdiff_t>(y) * dStride, src + static_cast<ptrdiff_t>(y) * sStride,
-                    static_cast<size_t>(w) * sizeof(T));
-    }
-    const int fillParity = keepParity ^ 1;
-    for (int y = fillParity; y < h; y += 2) {
         const T* row = src + static_cast<ptrdiff_t>(y) * sStride;
+        T* out = dst + static_cast<ptrdiff_t>(y) * dStride;
+        if ((y & 1) == keepParity || h < 2) {
+            std::memcpy(out, row, static_cast<size_t>(w) * sizeof(T));
+            continue;
+        }
         const T* up1 = src + static_cast<ptrdiff_t>(y > 0 ? y - 1 : 1) * sStride;
         const T* dn1 = src + static_cast<ptrdiff_t>(y + 1 < h ? y + 1 : y - 1) * sStride;
         const T* up2 = src + static_cast<ptrdiff_t>(y >= 2 ? y - 2 : y) * sStride;
         const T* dn2 = src + static_cast<ptrdiff_t>(y + 2 < h ? y + 2 : y) * sStride;
-        T* out = dst + static_cast<ptrdiff_t>(y) * dStride;
-        for (int x0 = 0; x0 < w; x0 += 16) {
-            const int bw = std::min(16, w - x0);
-            interpolateBlockAdaptive(row, up1, dn1, up2, dn2, out, x0, bw, w, stillThreshold);
-        }
+        fillRow(row, up1, dn1, up2, dn2, out, w, stillThreshold);
     }
 }
 
