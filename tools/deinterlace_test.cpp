@@ -814,12 +814,11 @@ int bench(int w, int h) {
         if (y > h / 2) v = 255 - v;
         return v;
     };
-    const auto run = [&](const char* what, bool marked, int n, bool still = false) {
+    const auto runFields = [&](const char* what, bool marked, int n, const auto& fa, const auto& fb) {
         Deinterlacer d;
         std::vector<double> ms;
         for (int i = 0; i < n + 5; ++i) {
-            if (still) fillInterlaced(f, fieldA, fieldA, true);  // progressive content, marked: check only
-            else fillInterlaced(f, fieldA, fieldB, true);
+            fillInterlaced(f, fa, fb, true);
             if (!marked) f->flags &= ~AV_FRAME_FLAG_INTERLACED;
             else f->flags |= AV_FRAME_FLAG_INTERLACED | AV_FRAME_FLAG_TOP_FIELD_FIRST;
             const auto t0 = std::chrono::steady_clock::now();
@@ -830,16 +829,33 @@ int bench(int w, int h) {
         std::sort(ms.begin(), ms.end());
         double sum = 0.0;
         for (double v : ms) sum += v;
-        std::printf("  %-28s mean %.2f ms  median %.2f ms  min %.2f  max %.2f  (%d pictures)\n", what,
+        std::printf("  %-46s mean %.2f ms  median %.2f ms  min %.2f  max %.2f  (%d pictures)\n", what,
                     sum / ms.size(), ms[ms.size() / 2], ms.front(), ms.back(), static_cast<int>(ms.size()));
         return sum / ms.size();
     };
+    const auto run = [&](const char* what, bool marked, int n, bool still = false) {
+        // progressive content, marked: check only
+        return still ? runFields(what, marked, n, fieldA, fieldA) : runFields(what, marked, n, fieldA, fieldB);
+    };
+    // Fine textures, the expensive shapes for the interpolator: a 1px checker whose fields are
+    // shifted by 8 (an even shift - an odd one would cancel the fields' row parity and not comb at
+    // all; every sample combs), and stronger noise whose scores vary per sample (fragmented runs).
+    const auto checkerA = [](int x, int y) { return ((x + y) % 2) ? 200 : 60; };
+    const auto checkerB = [](int x, int y) { return ((x + 8 + y) % 2) ? 200 : 60; };
+    const auto noiseA = [](int x, int y) { return 60 + ((x * 73856093 ^ y * 19349663) >> 8) % 160; };
+    const auto noiseB = [&](int x, int y) { return noiseA(x + 7, y); };
     const double moving = run("interlaced, moving (deinterlaced)", true, 200);
     const double still = run("interlaced, still (check only)", true, 200, true);
+    const double checker = runFields("interlaced, fine checker (every sample combs)", true, 100, checkerA, checkerB);
+    const double noise = runFields("interlaced, low-contrast noise (fragmented)", true, 100, noiseA, noiseB);
     const double prog = run("progressive (not marked)", false, 200);
     std::printf("  progressive cost: %.3f ms per picture\n", prog);
     expect("bench: progressive costs nothing", prog < 0.5, true);
     expect("bench: 1080i picture clearly under 6 ms here", w * h <= 1920 * 1088 ? moving < 6.0 : true, true);
+    // The fine-texture worst cases sit near the bar on this machine (SSE2-only build); they are the
+    // shape a phone-class ARM core feels most, so they stay visible here instead of hidden in the mean.
+    expect("bench: 1080i fine texture under 6 ms here",
+           w * h <= 1920 * 1088 ? checker < 6.0 && noise < 6.0 : true, true);
     expect("bench: marked still (the check alone) clearly under 6 ms here",
            w * h <= 1920 * 1088 ? still < 6.0 : true, true);
     av_frame_free(&f);
