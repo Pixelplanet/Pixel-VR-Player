@@ -12,10 +12,6 @@ your home network, on big screens around you. It runs on the headset itself, nee
 <p align="center">
   <img src="docs/screenshots/cinema.jpg" width="100%" alt="A film on a large curved screen with a soft glow around it, and the control panel open below" />
 </p>
-<p align="center">
-  <img src="docs/screenshots/screens.jpg" width="49%" alt="Three screens arranged next to each other, each with a different video" />
-  <img src="docs/screenshots/files.jpg" width="49%" alt="The main menu with files as pictures, their size and length, and the power button next to the name" />
-</p>
 
 <sub>The pictures on this page are made with the player's own drawing code and made-up sample content.</sub>
 
@@ -47,10 +43,23 @@ Watch on a flat or curved screen and make it as large as you want. Up to three s
 video, web page, pictures or music. The player finds subtitles and audio tracks, cuts off black bars and remembers where you stopped.
 [More about screens](docs/GUIDE.md#screens)
 
+<p align="center">
+  <img src="docs/screenshots/screens.jpg" width="80%" alt="Three screens arranged together, two below and one above, each with a different video" />
+</p>
+
+### All your files in one menu
+
+The main menu shows what is in your folders, with a small picture and the length for every video. Sort by name, date or size, choose one of
+three views, and press **Y** on a file for more options. [More about files](docs/GUIDE.md#files)
+
+<p align="center">
+  <img src="docs/screenshots/files.jpg" width="80%" alt="The main menu with videos as small pictures, their resolution and length, and the power button next to the name" />
+</p>
+
 ### 180°, 360° and 3D videos
 
 VR and 3D videos open the right way in most cases, because the player looks at the name, the file and the picture. If one looks wrong, pick
-the right format once and it is remembered. Fisheye videos straight from VR cameras work too.
+the right format once and it is remembered. Fisheye videos (180° to 220°) straight from VR cameras work too.
 [More about VR videos](docs/GUIDE.md#180-360-and-3d-videos)
 
 <p align="center">
@@ -77,16 +86,17 @@ Older recordings often show comb lines on everything that moves. The player remo
 ### Normal videos in 3D
 
 The player can turn normal videos and pictures into 3D while you watch. It works on the headset itself, and nothing is uploaded. This is
-experimental: switch it with **3D: Off / On** on the control panel. [More about 2D to 3D](docs/GUIDE.md#2d-to-3d)
+experimental and works better in some scenes than in others. On a new install it is on for videos and off for pictures. To see a video flat,
+press **3D: On** on the control panel, and it changes to **3D: Off**. [More about 2D to 3D](docs/GUIDE.md#2d-to-3d)
 
 ### Your home network and downloads
 
 Play straight from a Windows PC, a NAS or a server. The player finds SMB servers by itself, and you can add SFTP and WebDAV. You can also
-download files and whole folders, see every file with its own bar, and already play the ones that are finished.
+download files and whole folders, see how far every file is, and already play the ones that are finished.
 [More about network shares](docs/GUIDE.md#network-shares) and [downloads](docs/GUIDE.md#downloads)
 
 <p align="center">
-  <img src="docs/screenshots/downloads.jpg" width="80%" alt="A folder download opened with its arrow: every file has its own bar and buttons to pause and stop it" />
+  <img src="docs/screenshots/downloads.jpg" width="80%" alt="A folder download opened with its arrow: it shows how far each file is, and files that are not finished have buttons to pause and stop them" />
 </p>
 
 ### Music while you watch or browse
@@ -138,14 +148,14 @@ headset off. [More about the vault](docs/GUIDE.md#the-hidden-vault)
 
 ## New in 1.31
 
-- **HDR films** in their real colors
-- **Fisheye VR videos**: 180°, 190°, 200° and 220°
-- **No more comb lines** in TV recordings, DVDs and camcorder videos
-- **Folder downloads** show every file, and you can pause, stop and play each one
-- **Close Player** button next to the name in the main menu
-- **Every folder remembers** its own order and view
-- **Watch Together** plugin, and an **Update** button for plugins
-- **New license:** the GNU GPL, version 3
+[HDR colors](#hdr-films-in-their-real-colors), [fisheye videos](#180-360-and-3d-videos),
+[clean TV recordings](#clean-tv-recordings-and-dvds), [folder downloads](#your-home-network-and-downloads) that show every file, and the
+[Watch Together](#watch-together-with-friends) plugin are all new in this version. There is also:
+
+- a **Close Player** button next to the name in the main menu
+- **folders that remember** their own order and view
+- an **Update** button for plugins
+- a **new license:** the GNU GPL, version 3
 
 All changes are on the [releases page](https://github.com/Pixelplanet/Pixel-VR-Player/releases).
 
@@ -178,7 +188,6 @@ see [Controllers](docs/GUIDE.md#controllers).
   [update it](docs/INSTALL.md#update).
 - **Videos in web pages** can stutter in very high resolutions, because the headset's video chip does not help there.
 - **A few Dolby Vision files** cannot be shown in the right colors. The player tells you when you open one.
-- **2D to 3D** is experimental and works better in some scenes than in others.
 - **The script device plugin** was made without a real device to test it on.
 
 **Need help or found a problem?** Look into the [guide](docs/GUIDE.md) and
