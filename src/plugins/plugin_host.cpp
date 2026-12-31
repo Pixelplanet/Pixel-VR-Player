@@ -19,6 +19,7 @@
 #include <fstream>
 #include <iterator>
 #include <spawn.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
@@ -427,6 +428,9 @@ void PluginHost::rescan() {
 }
 
 void PluginHost::loadConfig() {
+    // It holds what the user typed for the plugins, passwords too: a file from an older version is closed to others.
+    struct stat st{};
+    if (stat(configPath().c_str(), &st) == 0 && (st.st_mode & 077) != 0) chmod(configPath().c_str(), 0600);
     std::ifstream f(configPath());
     if (!f) return;
     const std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
@@ -487,10 +491,19 @@ void PluginHost::saveConfig() const {
     std::error_code ec;
     fs::create_directories(fs::path(configPath()).parent_path(), ec);
     const std::string tmp = configPath() + ".tmp";
-    {
-        std::ofstream f(tmp, std::ios::trunc);
-        if (!f) return;
-        f << out;
+    unlink(tmp.c_str());  // (one left behind may be open to others)
+    const int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (fd < 0) return;
+    size_t done = 0;
+    while (done < out.size()) {
+        const ssize_t n = write(fd, out.data() + done, out.size() - done);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        done += static_cast<size_t>(n);
+    }
+    if (close(fd) != 0 || done < out.size()) {  // e.g. the disk is full: the file from before stays
+        unlink(tmp.c_str());
+        return;
     }
     fs::rename(tmp, configPath(), ec);
 }

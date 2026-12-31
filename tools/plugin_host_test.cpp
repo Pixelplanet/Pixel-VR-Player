@@ -18,6 +18,7 @@
 #include <functional>
 #include <iterator>
 #include <string>
+#include <sys/stat.h>
 #include <thread>
 #include <vector>
 
@@ -195,8 +196,18 @@ int main(int argc, char** argv) {
               !PluginHost::appNewEnough("1.31.0", "v1.30.0") && !PluginHost::appNewEnough("2.0", "1.30.5"),
           "a plugin can ask for a newer player");
 
+    // An older version left the settings (a password can be among them) readable by everyone.
+    const fs::path cfgFile = fs::path(tmp) / ".config/pixelvr/plugins.json";
+    const auto mode = [&] { return fs::status(cfgFile).permissions() & fs::perms::mask; };
+    const auto open644 = fs::perms::owner_read | fs::perms::owner_write | fs::perms::group_read | fs::perms::others_read;
+    writeFile(cfgFile.string() + ".tmp", "left behind");
+    fs::permissions(cfgFile, open644);
+    fs::permissions(cfgFile.string() + ".tmp", open644);
+    const mode_t mask = umask(0);
+
     PluginHost host;
     host.init();
+    check(mode() == (fs::perms::owner_read | fs::perms::owner_write), "plugins.json from before is closed to others");
     check(host.plugins().size() == 6, "found 6 plugins");
     const int ex = findPlugin(host, "org.pixelvr.example");
     const int fut = findPlugin(host, "test.future");
@@ -268,6 +279,8 @@ int main(int argc, char** argv) {
     runUntil(4.6, nullptr);
     host.activateSetting(ex, 2);  // "Say hello"
     host.activateSetting(ex, 1);  // gauge: Seconds
+    check(mode() == (fs::perms::owner_read | fs::perms::owner_write), "plugins.json is written for the user only");
+    umask(mask);
     runUntil(5.0, nullptr);
     // A local file with a sidecar the example plugin asks for ("{base}.txt").
     const fs::path media = fs::path(tmp) / "media";
