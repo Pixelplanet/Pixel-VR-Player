@@ -1381,7 +1381,8 @@ def room(out, w=1000, spp=64):
 # A regatta for the interlaced recording: 1920 x 1080, 25 pictures a second, each made of two fields
 # ---------------------------------------------------------------------------------------------------------------
 def boat_layer(scale):
-    """A sailing boat, drawn large. Returns RGBA (straight) and its size in picture points."""
+    """A sailing boat, drawn large (no ropes and no sail number: thin and round things keep faint dots where they were a
+    field ago). Returns RGBA (straight)."""
     k = 3
     W, H = int(760 * scale), int(900 * scale)
     im = Image.new("RGBA", (W * k, H * k), (0, 0, 0, 0))
@@ -1413,13 +1414,8 @@ def boat_layer(scale):
         y = 48 + 664 * f
         x1 = mast + 5 + (0.60 * f + 0.38 * f * f) * 262
         dr.line(P([(mast + 6, y), (x1, y + 10)]), fill=(150, 158, 172), width=max(1, int(2.2 * s)))
-    font = ImageFont.truetype(os.path.join(FONTS, "Inter-SemiBold.ttf"), int(78 * s))
-    dr.text((mast * s + 36 * s, 396 * s), "27", font=font, fill=(36, 37, 40))
-    dr.ellipse([(mast + 40) * s, 300 * s, (mast + 104) * s, 364 * s], outline=(36, 37, 40), width=int(9 * s))
     dr.line(P([(mast, 30), (mast, 770)]), fill=(58, 60, 66), width=int(9 * s))
     dr.line(P([(mast, 722), (mast + 276, 724)]), fill=(70, 72, 78), width=int(9 * s))
-    for a, b in (((mast, 34), (92, 772)), ((mast, 34), (690, 768)), ((mast, 250), (mast + 58, 768)), ((mast, 250), (mast - 52, 768))):
-        dr.line(P([a, b]), fill=(44, 46, 52), width=max(1, int(2.4 * s)))
     hull = [(70, 768)] + curve((70, 768), (390, 790), (704, 762)) + [(676, 838)] + curve((676, 838), (380, 868), (150, 846))
     shaded(hull, (24, 46, 92), (44, 82, 148))
     dr.line(P([(74, 771)] + curve((74, 771), (390, 793), (703, 765))), fill=(240, 240, 236), width=int(8 * s))
@@ -1484,8 +1480,9 @@ def regatta(out, pictures=6):
     def field(t):
         """What the camera collects for a field: open for half of it, each line with a part of its neighbours."""
         f = sum(moment(t + q) for q in (0.0, 0.17, 0.33, 0.5)) / 4
-        f = np.pad(f, ((1, 1), (1, 1), (0, 0)), "edge")
-        f = (f[:, :-2] + 2 * f[:, 1:-1] + f[:, 2:]) / 4
+        f = np.pad(f, ((1, 1), (3, 3), (0, 0)), "edge")
+        for _ in range(3):
+            f = (f[:, :-2] + 2 * f[:, 1:-1] + f[:, 2:]) / 4
         return (f[:-2] + 2 * f[1:-1] + f[2:]) / 4
 
     noise = np.random.default_rng(8)

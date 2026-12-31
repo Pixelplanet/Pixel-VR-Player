@@ -216,7 +216,7 @@ void controlPanel(VR& r) {
 void filmDock(VR& r, float at, double length, const std::string& tracks, const std::string& curve) {
     controlPanel(r);
     r.setTransport(true, at, false, at * length, length);
-    r.setHudLabels("2D Flat", tracks, curve, true, true);
+    r.setHudLabels("3D: Off", tracks, curve, true, true, false, true);  // (releases have 2D to 3D)
     r.setLoopPill(true, false);
 }
 
@@ -280,7 +280,6 @@ void files(Rig& rig) {
         fileItem("The Last Lighthouse.mkv", "4K", "11.47 GB", "1:29:33", "3840x2160", 24),
         fileItem("Third Moon.mkv", "4K", "18.63 GB", "2:07:41", "3840x2160", 24)};
     const char* const art[] = {"alps", "balloons", "city", "aurora", "headland", "planet"};
-    r.setMusicTab(true);
     r.setBrowserViewMode(VR::BrowserViewMode::BigCards);
     r.setBrowserSort(0, false);
     r.setBrowserQuickFilter(1);  // (the place Videos)
@@ -555,7 +554,6 @@ void downloads(Rig& rig) {
     const int secs = static_cast<int>((job.total - job.bytes) / (42.6 * 1048576.0));
     std::snprintf(t, sizeof(t), "%s  %d%%  %.0f/%.0f MB  42.6 MB/s  ETA %d:%02d", job.name.c_str(), pct, job.bytes / 1048576.0, job.total / 1048576.0,
                   secs / 60, secs % 60);
-    r.setMusicTab(true);
     r.setActiveDownloadCount(1);
     r.setDownloadsBadge(true, false, false);
     MusicAppTest::hubPage(r, 3);
@@ -581,7 +579,7 @@ void musicPicture(Rig& rig) {
     pd.active = true;
     pd.name = "Northern Lights.jpg", pd.counter = "8 / 48", pd.info = "4032 x 2688";
     r.setPictureDock(pd);
-    r.setHudLabels("2D Flat", "Every 10 s", "Curve: 50 %", false, true);
+    r.setHudLabels("3D: Off", "Every 10 s", "Curve: 50 %", true, true, false, true);
     r.setLoopPill(true, false);
     r.setMainScreenScale(0.95f);
     constexpr int kNow = 2;
@@ -639,7 +637,7 @@ void pictures(Rig& rig) {
     pd.active = true;
     pd.name = std::string(names[kNow]) + ".jpg", pd.counter = "12 / 48", pd.info = "5472 x 3648";
     r.setPictureDock(pd);
-    r.setHudLabels("2D Flat", "Every 10 s", "Curve: 50 %", false, true);
+    r.setHudLabels("3D: Off", "Every 10 s", "Curve: 50 %", true, true, false, true);
     r.setLoopPill(true, false);
     r.setScreenProgress(0, 0.45f);
     std::vector<Pic> thumbs;
@@ -730,7 +728,6 @@ void settingsPicture(Rig& rig, const std::string& name, int section, bool plugin
         if (!w.enabled) v.reason = w.reason;
         rows.push_back(v);
     }
-    r.setMusicTab(true);
     MusicAppTest::hubPage(r, 2);
     r.setUiAppearance(m.uiTextScale(), m.uiTextRgb(), m.uiAccentRgb(), m.uiDistance());
     r.setSettingsSection(m.section());
