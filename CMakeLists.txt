@@ -553,10 +553,10 @@ if(PIXELVR_BUILD_PLUGINS AND UNIX)
         configure_file(plugins/watch-together/plugin.json
             "${CMAKE_BINARY_DIR}/plugins/watch-together/plugin.json" COPYONLY)
         # The plugin ships alone (.pvrplugin): Apache-2.0 asks for the licence
-        # text with the binary, and our own MIT licence goes along (design 2).
+        # text with the binary, and the plugins' own MIT licence goes along (design 2).
         configure_file(third_party/licenses/mbedtls-LICENSE.txt
             "${CMAKE_BINARY_DIR}/plugins/watch-together/mbedtls-LICENSE.txt" COPYONLY)
-        configure_file(LICENSE
+        configure_file(plugins/LICENSE
             "${CMAKE_BINARY_DIR}/plugins/watch-together/LICENSE" COPYONLY)
     else()
         message(STATUS "Watch Together skipped: static Mbed TLS (libmbedtls-dev) not found")

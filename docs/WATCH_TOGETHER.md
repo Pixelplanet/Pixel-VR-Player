@@ -167,7 +167,7 @@ servers and say so.
 
 Build: an own CMake block; without Mbed TLS the plugin is skipped with a message. Add `libmbedtls-dev` to `tools/pool/setup.sh`
 and CI; licence into `third_party/licenses/`, `THIRD_PARTY_LICENSES.md` and **the plugin folder** (it ships alone): the CMake
-block copies `third_party/licenses/mbedtls-LICENSE.txt` and the project's `LICENSE` next to the binary.
+block copies `third_party/licenses/mbedtls-LICENSE.txt` and `plugins/LICENSE` (MIT) next to the binary.
 
 ## 3. What the user sees
 

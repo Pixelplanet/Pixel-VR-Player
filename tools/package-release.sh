@@ -67,6 +67,7 @@ fi
 if [[ -f "LICENSE" ]]; then
     cp "LICENSE" "${stage}/PixelVRPlayer/LICENSE"
 fi
+cp "TRADEMARKS.md" "${stage}/PixelVRPlayer/TRADEMARKS.md"
 if [[ -f "THIRD_PARTY_LICENSES.md" ]]; then
     cp "THIRD_PARTY_LICENSES.md" "${stage}/PixelVRPlayer/THIRD_PARTY_LICENSES.md"
 fi

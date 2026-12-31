@@ -152,7 +152,8 @@ jobs:
           # 2D-to-3D is built in, its model and the licence texts ship.
           strings build/bin/pixelvr | grep -q 'zipdepth-512x288.ncnn.param'
           for f in depth3d/zipdepth-512x288.ncnn.param depth3d/zipdepth-512x288.ncnn.bin \
-                   depth3d/ZipDepth-LICENSE.txt THIRD_PARTY_LICENSES.md third_party/licenses/ncnn-LICENSE.txt; do
+                   depth3d/ZipDepth-LICENSE.txt LICENSE TRADEMARKS.md THIRD_PARTY_LICENSES.md \
+                   third_party/licenses/ncnn-LICENSE.txt; do
             tar -tzf pixelvr-linux-arm64.tar.gz | grep -qx "PixelVRPlayer/$f"
           done
           sha256sum -c pixelvr-linux-arm64.tar.gz.sha256

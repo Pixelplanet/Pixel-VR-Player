@@ -577,7 +577,13 @@ frame-step controls. See [docs/FRAME_STEP.md](docs/FRAME_STEP.md).
 
 ## License & Acknowledgements
 
-Pixel VR Player is free and open-source software licensed under the **[MIT License](LICENSE)**.
+Pixel VR Player is free and open-source software. Since version 1.31.0 it is licensed under the **[GNU General Public License, version 3](LICENSE)** (GPL-3.0-only): you may use, change, share and even sell it, but whoever passes it on, changed or not, must pass on the source code under the same license.
+
+- **Name and logo** are not part of that license. Versions that others change or sell need their own name and icon: **[TRADEMARKS.md](TRADEMARKS.md)**.
+- **Plugins** and the kit for writing them (`plugins/`, `browser/mini_json.hpp`) stay under the **[MIT License](plugins/LICENSE)**, so a plugin of yours can have any license you like.
+- **Version 1.30.0 and older** stay under the MIT License they were released with.
+
+Copyright (C) 2026 Pixelplanet. The player comes without any warranty, as far as the law allows.
 
 You are welcome to clone, build, inspect, and contribute to the source code on GitHub. To support ongoing development, maintenance, and headset optimizations, Pixel VR Player will also be available on **Steam** for a small fee, offering automatic updates and out-of-the-box convenience.
 

@@ -1,4 +1,5 @@
 #pragma once
+// SPDX-License-Identifier: MIT (part of the plugin kit, see plugins/LICENSE)
 // Minimal JSON reader for Chrome DevTools Protocol messages (objects, arrays,
 // strings with escapes, numbers, booleans, null). Not a general-purpose
 // library: no streaming, and small documents are copied into a value tree.

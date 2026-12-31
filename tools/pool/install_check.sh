@@ -29,12 +29,12 @@ echo one > "$T/build/depth3d/$model.param"; echo weights1 > "$T/build/depth3d/$m
 echo MIT > "$T/build/depth3d/ZipDepth-LICENSE.txt"
 pack new v2
 for f in "$model.param" "$model.bin" ZipDepth-LICENSE.txt; do [ -s "$T/new/PixelVRPlayer/depth3d/$f" ] || fail "package lacks $f"; done
-for f in THIRD_PARTY_LICENSES.md third_party/licenses/ncnn-LICENSE.txt; do [ -s "$T/new/PixelVRPlayer/$f" ] || fail "package lacks $f"; done
+for f in LICENSE TRADEMARKS.md THIRD_PARTY_LICENSES.md third_party/licenses/ncnn-LICENSE.txt; do [ -s "$T/new/PixelVRPlayer/$f" ] || fail "package lacks $f"; done
 ok "package with and without the model"
 
 install new
 cmp -s "$app/depth3d/$model.bin" "$T/build/depth3d/$model.bin" || fail "new install: model"
-[ -s "$app/third_party/licenses/ncnn-LICENSE.txt" ] && [ -s "$app/THIRD_PARTY_LICENSES.md" ] || fail "new install: licences"
+[ -s "$app/third_party/licenses/ncnn-LICENSE.txt" ] && [ -s "$app/THIRD_PARTY_LICENSES.md" ] && [ -s "$app/LICENSE" ] && [ -s "$app/TRADEMARKS.md" ] || fail "new install: licences"
 ok "new install"
 
 rm -rf "$app"

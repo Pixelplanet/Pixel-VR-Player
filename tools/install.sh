@@ -948,7 +948,7 @@ else
     rm -rf "$INSTALL_DIR/depth3d"
 fi
 # Licence texts of everything that is in the player.
-for doc in LICENSE THIRD_PARTY_LICENSES.md third_party/licenses; do
+for doc in LICENSE TRADEMARKS.md THIRD_PARTY_LICENSES.md third_party/licenses; do
     if [ -e "$srcdir/$doc" ]; then
         doc_dir=$(dirname "$INSTALL_DIR/$doc")
         { mkdir -p "$doc_dir" && cp -R "$srcdir/$doc" "$doc_dir/"; } || warn "could not copy $doc"
