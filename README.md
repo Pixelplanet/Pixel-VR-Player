@@ -183,7 +183,7 @@ see [Controllers](docs/GUIDE.md#controllers).
 
 ## Good to know
 
-- **Only for the Steam Frame.** The player is made for this headset.
+- **Only for the Steam Frame.**
 - **After the SteamOS update of November 2026** you need version 1.11.0 or newer. If an old version does not start any more,
   [update it](docs/INSTALL.md#update).
 - **Videos in web pages** can stutter in very high resolutions, because the headset's video chip does not help there.
