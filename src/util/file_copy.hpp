@@ -114,7 +114,7 @@ inline int waitForWriter(pid_t pid, const std::string& path, const std::function
         bool more = false;
         if (fd >= 0 && ::fstat(fd, &st) == 0) {
             const uint64_t written = static_cast<uint64_t>(st.st_size);
-            more = trim.step(fd, written);
+            // (Hold first, then trim: a step may wait for the disk, and the child writes on meanwhile.)
             if (!held && trim.behind(written) > kHoldAbove) {
                 held = true;
                 ::kill(pid, SIGSTOP);
@@ -125,6 +125,7 @@ inline int waitForWriter(pid_t pid, const std::string& path, const std::function
                     if (userPaused && userPaused()) ::kill(pid, SIGSTOP);  // (paused in this very moment)
                 }
             }
+            more = trim.step(fd, written);
         }
         if (more) continue;
         if (child >= 0) {
