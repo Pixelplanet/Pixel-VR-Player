@@ -60,6 +60,7 @@
 #include <random>
 #include <spawn.h>
 #include <string>
+#include <string_view>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -900,8 +901,8 @@ const char* const kIsLiveJs =
 // the page's data (ytd-app keeps it current across in-page navigation; the
 // first page's ytInitialData as a fallback), checked against the player's
 // video id.
-const char* const kChaptersJs =
-    "(()=>{if(!/(^|\.)youtube\.com$/.test(location.hostname))return '';"
+constexpr const char* kChaptersJs =
+    "(()=>{if(!/(^|\\.)youtube\\.com$/.test(location.hostname))return '';"
     "const p=document.getElementById('movie_player');"
     "const vid=p&&p.getVideoData?(p.getVideoData()||{}).video_id:'';if(!vid)return '';"
     "const app=document.querySelector('ytd-app');"
@@ -915,6 +916,8 @@ const char* const kChaptersJs =
     "(x.title.runs||[]).map(y=>y.text).join('')))||'']);"
     "return JSON.stringify({v:vid,c:c})}"
     "return JSON.stringify({v:vid,c:[]})})()";
+// (With a single backslash above, JavaScript gets a plain dot, and notyoutube.com would match.)
+static_assert(std::string_view(kChaptersJs).find("/(^|\\.)youtube\\.com$/") != std::string_view::npos);
 
 int runScreen(const ScreenOptions& opt) {
     const int W = opt.width;
