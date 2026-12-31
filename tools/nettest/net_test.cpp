@@ -986,8 +986,9 @@ long long cachedBytes(const fs::path& p) {
     return cached;
 }
 
-// A child process writes a big file as fast as it can, as smbclient does on a fast network: how much of it
-// stays in the memory. (On a real file system: a container's overlay ignores sync_file_range. NT_DISK_DIR.)
+// A child process writes a big file, as smbclient does: how much of it stays in the memory. At 600 MB/s,
+// several times what the headset's Wi-Fi can do; as fast as it can (gigabytes a second, where one wait for
+// the disk lets hundreds of MB through) only the holding and the finished file are checked. (On a real file system: a container's overlay ignores sync_file_range. NT_DISK_DIR.)
 void bigFileMemoryTest() {
     const std::string tag = "download/memory: ";
     const char* env = std::getenv("NT_DISK_DIR");
@@ -997,30 +998,39 @@ void bigFileMemoryTest() {
     fs::remove_all(dir, ec);
     fs::create_directories(dir, ec);
     constexpr long long kMb = 1 << 20, kBig = 1024 * kMb;
-    const auto writer = [&](long long size) {
+    const auto writer = [&](long long size, long long mbPerSec = 0) {
         const pid_t pid = ::fork();
         if (pid == 0) {
             static char block[1 << 20];
             const int fd = ::open(p.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
             bool ok = fd >= 0;
-            for (long long k = 0; ok && k < size; k += kMb) ok = ::write(fd, block, sizeof block) == static_cast<ssize_t>(sizeof block);
+            const auto start = std::chrono::steady_clock::now();
+            for (long long k = 0; ok && k < size; k += kMb) {
+                ok = ::write(fd, block, sizeof block) == static_cast<ssize_t>(sizeof block);
+                if (mbPerSec > 0) std::this_thread::sleep_until(start + std::chrono::microseconds(1000000 * (k / kMb + 1) / mbPerSec));
+            }
             ::_exit(ok ? 0 : 1);
         }
         return pid;
     };
-    // Does this file system let go of written data at all?
+    // Does this file system let go of written data at all, with the calls the trimming uses? (Not fsync:
+    // an overlay obeys that one, but not sync_file_range.)
     int status = 0;
     ::waitpid(writer(64 * kMb), &status, 0);
-    filecopy::syncFile(p.string());
+    if (const int fd = ::open(p.c_str(), O_RDONLY | O_CLOEXEC); fd >= 0) {
+        ::sync_file_range(fd, 0, 0, SYNC_FILE_RANGE_WAIT_BEFORE | SYNC_FILE_RANGE_WRITE | SYNC_FILE_RANGE_WAIT_AFTER);
+        ::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+        ::close(fd);
+    }
     if (cachedBytes(p) > 8 * kMb) {
         skip(tag + "a big file does not fill the memory", "this file system keeps written data cached (set NT_DISK_DIR)");
         fs::remove_all(dir, ec);
         return;
     }
-    const auto run = [&](bool trimmed, long long& most) {
+    const auto run = [&](bool trimmed, long long mbPerSec, long long& most) {
         fs::remove(p, ec);
         most = 0;
-        const pid_t pid = writer(kBig);
+        const pid_t pid = writer(kBig, mbPerSec);
         std::atomic<bool> done{false};
         std::thread watch([&] {
             while (!done.load()) {
@@ -1035,13 +1045,14 @@ void bigFileMemoryTest() {
         watch.join();
         return WIFEXITED(st) && WEXITSTATUS(st) == 0 && fs::file_size(p, ec) == static_cast<uintmax_t>(kBig);
     };
-    long long with = 0, without = 0;
-    const bool ok1 = run(false, without);
-    const bool ok2 = run(true, with);
-    check(ok1 && ok2, tag + "the writer is held and let go again, and the file is complete");
+    long long with = 0, without = 0, fastest = 0;
+    const bool ok1 = run(false, 600, without);
+    const bool ok2 = run(true, 600, with);
+    check(ok1 && ok2, tag + "a file at a fast network's speed is complete");
+    check(run(true, 0, fastest), tag + "the writer is held and let go again, and the file is complete");
     check(with <= 400 * kMb && with < without / 2, tag + "a big file does not fill the memory",
           std::to_string(with / kMb) + " MB at most, " + std::to_string(without / kMb) + " MB without the trimming");
-    info(tag + "most of a 1024 MB file in the memory", std::to_string(with / kMb) + " MB, without the trimming " + std::to_string(without / kMb) + " MB");
+    info(tag + "most of a 1024 MB file in the memory", std::to_string(with / kMb) + " MB, without the trimming " + std::to_string(without / kMb) + " MB, at full disk speed " + std::to_string(fastest / kMb) + " MB");
     // A stopped child still ends at once when it is killed.
     fs::remove(p, ec);
     const pid_t pid = writer(kBig);
