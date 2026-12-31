@@ -114,7 +114,7 @@ You can also open `~/PixelVRPlayer` in Dolphin and double-click `update.sh`.
 ### 2. From your PC over Wi-Fi
 
 - **Windows:** double-click [`tools/update-from-pc.bat`](../tools/update-from-pc.bat), enter your Steam Frame's IP address and press Enter.
-- **macOS / Linux:** run `./tools/update-from-pc.sh <headset-ip>`.
+- **macOS / Linux:** run `./tools/update-from-pc.sh` and enter your headset's IP address.
 
 ### 3. One command on the headset (Konsole or SSH)
 
