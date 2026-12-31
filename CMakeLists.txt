@@ -450,6 +450,9 @@ if(PIXELVR_BUILD_TOOLS)
     # Headless render of the maximized music player (any Vulkan device, e.g. mesa's lavapipe) and its shimmer.
     add_executable(music_shimmer_test tools/music_shimmer_test.cpp)
     target_link_libraries(music_shimmer_test PRIVATE pixelvr_core)
+    # The pictures of the GitHub page (tools/page_pictures.sh), drawn by the real renderer.
+    add_executable(page_pictures tools/page_pictures.cpp)
+    target_link_libraries(page_pictures PRIVATE pixelvr_core)
     # Slide changes of the slideshow, every rendered frame looked at (headless, any Vulkan device).
     add_executable(slide_change_test tools/slide_change_test.cpp)
     target_link_libraries(slide_change_test PRIVATE pixelvr_core ${CMAKE_DL_LIBS})
