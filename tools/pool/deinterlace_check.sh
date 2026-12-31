@@ -22,6 +22,14 @@
 #   prog_marked_mpeg2.mpg             progressive picture, coded as interlaced MPEG-2 (wrongly marked)
 #   h264_prog_marked.mp4              progressive picture, coded as interlaced H.264 (wrongly marked)
 #   prog_h264.mp4 / prog_1080p50.mp4  ordinary progressive H.264 (controls)
+#   h264_pan100_mandel.mp4            slow natural pan (100 px/s): the comb is only as wide as the
+#                                     motion between the fields - a coarse column sampling misses it
+#   h264_pan100_testsrc2.mp4          slow pan (100 px/s) of sharp content: clear comb before, clean
+#                                     after
+#   h264_bar60x300_s200.mp4           small bright bar moving over a still background: the comb covers
+#                                     a few tiles only - a frame mean dilutes it away
+#   mpeg2_grain16_marked.mpg         progressive picture with heavy grain, wrongly marked: diffuse
+#                                     noise must not read as comb lines
 set -u
 cd "$(dirname "$0")/../.."
 BIN=${PIXELVR_TEST_BIN:-build-pool/bin}/deinterlace_test
@@ -83,6 +91,28 @@ gen h264_prog_marked.mp4 -f lavfi -i "$SRC1080P,format=yuv420p" \
 gen prog_h264.mp4 -f lavfi -i "$SRC1080P,format=yuv420p" -f lavfi -i "sine=frequency=440:duration=8" \
     -c:v libx264 -preset veryfast -crf 18 -c:a aac -shortest
 gen prog_1080p50.mp4 -f lavfi -i "$SRC1080,format=yuv420p" -c:v libx264 -preset veryfast -crf 18
+# A slow natural pan (100 px/s, 2 px per field): the comb lines are only as wide as the motion
+# between the fields, so a check that samples every fourth column hits or misses them by position.
+# Every column must be sampled. (mandelbrot has no duration option: -t limits the output.)
+gen h264_pan100_mandel.mp4 -f lavfi -i "mandelbrot=size=3840x1080:rate=50,crop=1920:576:x='mod(t*100\,1920)':y=0,tinterlace=interleave_top,format=yuv420p" -t 4 \
+    -c:v libx264 -preset veryfast -crf 18 -x264-params tff=1
+# The same slow-motion case on sharp synthetic content (100 px/s): clear comb lines before, clean
+# after - the comb reduction is measurable here, where the natural pan's soft content keeps a subtle
+# remainder by design (still samples stay woven).
+gen h264_pan100_testsrc2.mp4 -f lavfi -i "testsrc2=size=3840x1080:rate=50:duration=8,crop=1920:1080:x='mod(t*100\,1920)':y=0,drawgrid=w=64:h=64:t=1:c=0x303030,tinterlace=interleave_top,format=yuv420p" \
+    -c:v libx264 -preset veryfast -crf 18 -x264-params tff=1
+# A small bright bar (60x300) moving over a still background at 200 px/s: the comb sits only at the
+# bar's edges, a few tiles of the whole picture, so a frame mean dilutes it away - the score is the
+# hottest tile's share, not the mean.
+gen h264_bar60x300_s200.mp4 \
+    -f lavfi -i "color=c=0x909090:size=1920x1080:rate=50:duration=8,drawgrid=w=64:h=64:t=1:c=0x707070" \
+    -f lavfi -i "color=c=white:size=60x300:rate=50:duration=8" \
+    -filter_complex "[0:v][1:v]overlay=x='mod(t*200\,1920)':y=390:eval=frame,tinterlace=interleave_top,format=yuv420p[out]" \
+    -map "[out]" -c:v libx264 -preset veryfast -crf 18 -x264-params tff=1
+# Progressive picture with heavy grain, coded as interlaced MPEG-2 (wrongly marked): the grain must
+# not read as comb lines - diffuse noise never concentrates in one tile.
+gen mpeg2_grain16_marked.mpg -f lavfi -i "testsrc2=size=1440x576:rate=25:duration=8,crop=720:576:x='mod(t*150\,720)':y=0,noise=alls=16:allf=t+u,format=yuv420p" \
+    -c:v mpeg2video -flags +ilme+ildct -field_order tt -b:v 8M -pix_fmt yuv420p
 # A raw Annex B elementary stream: no container, no extradata, so the engine must read the sequence
 # parameters from the first packets before it opens a decoder.
 gen h264_1080i50_tff.h264 -f lavfi -i "$TFF1080" \

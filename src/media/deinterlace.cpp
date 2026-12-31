@@ -2,8 +2,10 @@
 
 #include <algorithm>
 #include <cstring>
+#include <vector>
 
 extern "C" {
+#include <libavutil/dict.h>
 #include <libavutil/frame.h>
 #include <libavutil/pixdesc.h>
 }
@@ -11,17 +13,6 @@ extern "C" {
 namespace pixelvr {
 
 namespace {
-
-// The mean comb score of one 16-sample block of a filled row, from up to four samples (sample units).
-template <typename T>
-int blockScore(const T* row, const T* up1, const T* dn1, const T* up2, const T* dn2, int x0, int bw) {
-    int sum = 0;
-    for (int k = 0; k < 4; ++k) {
-        const int x = x0 + (k * bw) / 4;
-        sum += deinterlace::combScore(row[x], up1[x], dn1[x], up2[x], dn2[x]);
-    }
-    return sum / 4;
-}
 
 // The five direction candidates of the search, in tie-break order (straight first, then the near
 // diagonals): the first minimum wins.
@@ -78,12 +69,12 @@ void interpolateBlock(const T* up1, const T* dn1, T* out, int x0, int bw, int w)
     for (; x < end; ++x) out[x] = interpolateSample(up1, dn1, x, w);
 }
 
-// Within a block that scored above the still threshold, each sample decides for itself: a sample whose
-// own comb score is at most the threshold keeps its woven value (still detail stays bit for bit, even
-// inside a moving block - a still line that crosses a moving edge survives except at the crossing
-// itself); the runs of samples that really comb are interpolated with the vectorised block search.
-// The scores go into a plain array first: a counted loop over contiguous samples is what the compiler
-// vectorises, the run walk below is at most 16 steps.
+// Each sample of a filled row decides for itself: a sample whose own comb score is at most the
+// threshold keeps its woven value (still detail stays bit for bit, even inside a moving block - a
+// still line that crosses a moving edge survives except at the crossing itself); the runs of samples
+// that really comb are interpolated with the vectorised block search. The scores go into a plain
+// array first: a counted loop over contiguous samples is what the compiler vectorises, the run walk
+// below is at most 16 steps.
 template <typename T>
 void interpolateBlockAdaptive(const T* row, const T* up1, const T* dn1, const T* up2, const T* dn2,
                               T* out, int x0, int bw, int w, int stillThreshold) {
@@ -101,29 +92,54 @@ void interpolateBlockAdaptive(const T* row, const T* up1, const T* dn1, const T*
     }
 }
 
-// The comb score of a plane, sampled (every other filled row, every fourth block), in sample units.
+// One sampled row of the comb check: every column, in 16-sample blocks; a block counts as combed when
+// its strongest sample's comb score exceeds `threshold` (sample units). Combed blocks are counted per
+// 64x64-pixel tile into `tileCombed` (tilesX * tilesY entries, zeroed by the caller).
 template <typename T>
-double planeScore(const T* src, ptrdiff_t stride, int w, int h, int keepParity) {
-    const int fillParity = keepParity ^ 1;
-    double sum = 0.0;
-    long count = 0;
-    for (int y = fillParity; y < h; y += 4) {
-        const T* row = src + static_cast<ptrdiff_t>(y) * stride;
-        const T* up1 = src + static_cast<ptrdiff_t>(y > 0 ? y - 1 : 1) * stride;
-        const T* dn1 = src + static_cast<ptrdiff_t>(y + 1 < h ? y + 1 : y - 1) * stride;
-        const T* up2 = src + static_cast<ptrdiff_t>(y >= 2 ? y - 2 : y) * stride;
-        const T* dn2 = src + static_cast<ptrdiff_t>(y + 2 < h ? y + 2 : y) * stride;
-        for (int x0 = 0; x0 < w; x0 += 64) {
-            sum += blockScore(row, up1, dn1, up2, dn2, x0, std::min(16, w - x0));
-            ++count;
+void combedBlocksOfRow(const T* row, const T* up1, const T* dn1, const T* up2, const T* dn2, int w, int y,
+                       int threshold, int* tileCombed, int tilesX) {
+    for (int x0 = 0; x0 < w; x0 += 16) {
+        const int bw = std::min(16, w - x0);
+        int strongest = 0;
+        for (int i = 0; i < bw; ++i) {
+            const int s =
+                deinterlace::combScore(row[x0 + i], up1[x0 + i], dn1[x0 + i], up2[x0 + i], dn2[x0 + i]);
+            if (s > strongest) strongest = s;
         }
+        if (strongest > threshold) ++tileCombed[(y / 64) * tilesX + x0 / 64];
     }
-    return count > 0 ? sum / static_cast<double>(count) : 0.0;
+}
+
+// The comb check of one plane (deinterlace.hpp: the gate's score). Every second filled row - rows
+// without real two-apart neighbours are left out, their clamped neighbours would score on any
+// content - and every column, so a comb is hit wherever it sits. Returns the hottest 64x64 tile's
+// share of combed blocks (0..1): a full tile holds deinterlace::kTileBlocks sampled blocks, edge
+// tiles hold fewer and score proportionally lower.
+template <typename T>
+double planeScore(const T* src, ptrdiff_t stride, int w, int h, int keepParity, int threshold,
+                  int* tileCombed, int tilesX, int tilesY) {
+    const int fillParity = keepParity ^ 1;
+    std::fill(tileCombed, tileCombed + static_cast<size_t>(tilesX) * tilesY, 0);
+    for (int y = fillParity; y < h; y += 4) {
+        if (y < 2 || y + 2 >= h) continue;
+        combedBlocksOfRow(src + static_cast<ptrdiff_t>(y) * stride,
+                          src + static_cast<ptrdiff_t>(y - 1) * stride,
+                          src + static_cast<ptrdiff_t>(y + 1) * stride,
+                          src + static_cast<ptrdiff_t>(y - 2) * stride,
+                          src + static_cast<ptrdiff_t>(y + 2) * stride, w, y, threshold, tileCombed,
+                          tilesX);
+    }
+    double best = 0.0;
+    for (int t = 0; t < tilesX * tilesY; ++t) {
+        best = std::max(best, static_cast<double>(tileCombed[t]) / deinterlace::kTileBlocks);
+    }
+    return best;
 }
 
 // Deinterlaces one plane into dst (same geometry as src): the whole plane is copied first, so kept
-// rows and still blocks stay verbatim (full detail); only moving blocks of the filled rows are
-// overwritten with the directional interpolation.
+// rows and still samples stay verbatim (full detail); only the runs of filled-row samples that really
+// comb are overwritten with the directional interpolation. Every block is scored per sample - a
+// pre-filter on a few fixed samples would leave narrow combs between them woven.
 template <typename T>
 void deinterlacePlane(const T* src, ptrdiff_t sStride, T* dst, ptrdiff_t dStride, int w, int h,
                       int keepParity, int stillThreshold) {
@@ -141,9 +157,7 @@ void deinterlacePlane(const T* src, ptrdiff_t sStride, T* dst, ptrdiff_t dStride
         T* out = dst + static_cast<ptrdiff_t>(y) * dStride;
         for (int x0 = 0; x0 < w; x0 += 16) {
             const int bw = std::min(16, w - x0);
-            if (blockScore(row, up1, dn1, up2, dn2, x0, bw) > stillThreshold) {
-                interpolateBlockAdaptive(row, up1, dn1, up2, dn2, out, x0, bw, w, stillThreshold);
-            }
+            interpolateBlockAdaptive(row, up1, dn1, up2, dn2, out, x0, bw, w, stillThreshold);
         }
     }
 }
@@ -172,11 +186,76 @@ bool planarYuvOk(const AVPixFmtDescriptor* desc, const AVFrame* in) {
 
 inline int ceilShift(int v, int log2) { return log2 > 0 ? (v + (1 << log2) - 1) >> log2 : v; }
 
+// The format and geometry facts of one picture that the check and the deinterlacing need. Fills
+// `info` and returns true for a checkable picture; false for hardware, unsupported or too-small ones
+// (the caller passes those through untouched).
+struct PicInfo {
+    const AVPixFmtDescriptor* desc = nullptr;
+    int w = 0, h = 0;
+    int depth = 0, step = 0, scale = 1;
+    int keepParity = 0;
+    int tilesX = 0, tilesY = 0;
+};
+
+bool picInfo(const AVFrame& in, PicInfo& info) {
+    if (in.data[0] == nullptr) return false;
+    if (in.format == AV_PIX_FMT_DRM_PRIME) return false;  // hardware pictures are never touched
+    const int w = in.width, h = in.height;
+    if (w < 2 || h < 2) return false;
+    const AVPixFmtDescriptor* desc = av_pix_fmt_desc_get(static_cast<AVPixelFormat>(in.format));
+    if (!planarYuvOk(desc, &in)) return false;
+    info.desc = desc;
+    info.w = w;
+    info.h = h;
+    info.depth = desc->comp[0].depth;
+    info.step = desc->comp[0].step;
+    info.scale = info.depth > 8 ? 1 << (info.depth - 8) : 1;
+    info.keepParity = (in.flags & AV_FRAME_FLAG_TOP_FIELD_FIRST) != 0 ? 0 : 1;
+    info.tilesX = (w + 63) / 64;
+    info.tilesY = (h + 63) / 64;
+    return true;
+}
+
 }  // namespace
 
 struct Deinterlacer::Impl {
     deinterlace::CombGate gate;
     Stats stats;
+    std::vector<int> tileCombed;  // the check's per-tile combed-block counts (reused across pictures)
+    int tilesX = 0, tilesY = 0;
+
+    // The comb check of one picture and the memory's decision, with process()'s guards in their
+    // order: unmarked pictures reset the memory, hardware / unsupported / too-small pictures leave it
+    // untouched. Returns the gate's answer; `info` receives the picture's facts when it was checked.
+    bool decide(const AVFrame& in, PicInfo& info) {
+        if (in.data[0] == nullptr) return false;
+        if (in.format == AV_PIX_FMT_DRM_PRIME) return false;
+        if ((in.flags & AV_FRAME_FLAG_INTERLACED) == 0) {
+            gate.reset();  // progressive: no cost, and the comb memory starts over
+            return false;
+        }
+        ++stats.marked;
+        if (!picInfo(in, info)) return false;
+        if (tilesX != info.tilesX || tilesY != info.tilesY) {
+            tilesX = info.tilesX;
+            tilesY = info.tilesY;
+            tileCombed.assign(static_cast<size_t>(tilesX) * tilesY, 0);
+        }
+        const int threshold = deinterlace::kCombSampleScore * info.scale;
+        double score = 0.0;
+        if (info.step == 1) {
+            score = planeScore<uint8_t>(in.data[0], in.linesize[0], info.w, info.h, info.keepParity,
+                                        threshold, tileCombed.data(), tilesX, tilesY);
+        } else {
+            score = planeScore<uint16_t>(reinterpret_cast<const uint16_t*>(in.data[0]), in.linesize[0] / 2,
+                                         info.w, info.h, info.keepParity, threshold, tileCombed.data(),
+                                         tilesX, tilesY);
+        }
+        stats.lastScore = score;
+        const bool active = gate.accept(static_cast<float>(score));
+        stats.active = active;
+        return active;
+    }
 };
 
 Deinterlacer::Deinterlacer() : impl_(new Impl) {}
@@ -189,63 +268,69 @@ Deinterlacer::Stats Deinterlacer::stats() const { return impl_->stats; }
 const AVFrame* Deinterlacer::process(const AVFrame* in, AVFrame* work) {
     Impl& im = *impl_;
     ++im.stats.seen;
-    if (in == nullptr || work == nullptr || in->data[0] == nullptr) return in;
-    if (in->format == AV_PIX_FMT_DRM_PRIME) return in;  // hardware pictures are never touched
-    if ((in->flags & AV_FRAME_FLAG_INTERLACED) == 0) {
-        im.gate.reset();  // progressive: no cost, and the comb memory starts over
-        return in;
-    }
-    ++im.stats.marked;
-    const int w = in->width, h = in->height;
-    if (w < 2 || h < 2) return in;
-    const AVPixFmtDescriptor* desc = av_pix_fmt_desc_get(static_cast<AVPixelFormat>(in->format));
-    if (!planarYuvOk(desc, in)) return in;
-    const int depth = desc->comp[0].depth;
-    const int step = desc->comp[0].step;
-    const int scale = depth > 8 ? 1 << (depth - 8) : 1;
-    const double maxValue = static_cast<double>((1u << depth) - 1u);
-    const int keepParity = (in->flags & AV_FRAME_FLAG_TOP_FIELD_FIRST) != 0 ? 0 : 1;
+    if (in == nullptr || work == nullptr) return in;
+    PicInfo info;
+    if (!im.decide(*in, info)) return in;  // not marked, not checkable, or really progressive
 
-    // The comb check on the luma plane (sampled), then the memory's decision.
-    double score = 0.0;
-    if (step == 1) {
-        score = planeScore<uint8_t>(in->data[0], in->linesize[0], w, h, keepParity) / maxValue;
-    } else {
-        score = planeScore<uint16_t>(reinterpret_cast<const uint16_t*>(in->data[0]),
-                                     in->linesize[0] / 2, w, h, keepParity) /
-                maxValue;
-    }
-    im.stats.lastScore = score;
-    const bool active = im.gate.accept(static_cast<float>(score));
-    im.stats.active = active;
-    if (!active) return in;  // really progressive: bit for bit unchanged
-
-    if (work->data[0] == nullptr || work->format != in->format || work->width != w || work->height != h) {
+    if (work->data[0] == nullptr || work->format != in->format || work->width != info.w ||
+        work->height != info.h) {
         av_frame_unref(work);
         work->format = in->format;
-        work->width = w;
-        work->height = h;
+        work->width = info.w;
+        work->height = info.h;
         if (av_frame_get_buffer(work, 0) < 0) return in;
     }
+    // av_frame_copy_props APPENDS side data and keeps metadata keys the source lacks; the work frame
+    // is reused across pictures, so clear the previous picture's first - a decoder that attaches side
+    // data to every picture (MPEG-2 pan-scan, TV captions / timecode) would otherwise pile it up for
+    // the whole playback, and readers would get the first, stale entry.
+    while (work->nb_side_data > 0) av_frame_remove_side_data(work, work->side_data[0]->type);
+    av_dict_free(&work->metadata);
     av_frame_copy_props(work, in);
     work->flags &= ~(AV_FRAME_FLAG_INTERLACED | AV_FRAME_FLAG_TOP_FIELD_FIRST);
 
-    const int stillThreshold = deinterlace::kStillBlockScore * scale;
+    const int stillThreshold = deinterlace::kStillBlockScore * info.scale;
     for (int p = 0; p < 3; ++p) {
-        const int pw = p == 0 ? w : ceilShift(w, desc->log2_chroma_w);
-        const int ph = p == 0 ? h : ceilShift(h, desc->log2_chroma_h);
+        const int pw = p == 0 ? info.w : ceilShift(info.w, info.desc->log2_chroma_w);
+        const int ph = p == 0 ? info.h : ceilShift(info.h, info.desc->log2_chroma_h);
         if (pw < 1 || ph < 1) continue;
-        if (step == 1) {
-            deinterlacePlane<uint8_t>(in->data[p], in->linesize[p], work->data[p], work->linesize[p], pw, ph,
-                                      keepParity, stillThreshold);
+        if (info.step == 1) {
+            deinterlacePlane<uint8_t>(in->data[p], in->linesize[p], work->data[p], work->linesize[p], pw,
+                                     ph, info.keepParity, stillThreshold);
         } else {
             deinterlacePlane<uint16_t>(reinterpret_cast<const uint16_t*>(in->data[p]), in->linesize[p] / 2,
-                                       reinterpret_cast<uint16_t*>(work->data[p]), work->linesize[p] / 2, pw, ph,
-                                       keepParity, stillThreshold);
+                                       reinterpret_cast<uint16_t*>(work->data[p]), work->linesize[p] / 2,
+                                       pw, ph, info.keepParity, stillThreshold);
         }
     }
     ++im.stats.deinterlaced;
     return work;
 }
+
+void Deinterlacer::absorb(const AVFrame* in) {
+    Impl& im = *impl_;
+    if (in == nullptr) return;
+    ++im.stats.seen;
+    PicInfo info;
+    im.decide(*in, info);  // the comb memory is fed; no deinterlacing work
+}
+
+namespace deinterlace {
+
+double combShare(const AVFrame& frame, int sampleThreshold) {
+    PicInfo info;
+    if (!picInfo(frame, info)) return 0.0;
+    std::vector<int> tileCombed(static_cast<size_t>(info.tilesX) * info.tilesY, 0);
+    const int threshold = sampleThreshold * info.scale;
+    if (info.step == 1) {
+        return planeScore<uint8_t>(frame.data[0], frame.linesize[0], info.w, info.h, info.keepParity,
+                                   threshold, tileCombed.data(), info.tilesX, info.tilesY);
+    }
+    return planeScore<uint16_t>(reinterpret_cast<const uint16_t*>(frame.data[0]), frame.linesize[0] / 2,
+                                 info.w, info.h, info.keepParity, threshold, tileCombed.data(),
+                                 info.tilesX, info.tilesY);
+}
+
+}  // namespace deinterlace
 
 }  // namespace pixelvr

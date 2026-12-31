@@ -10,6 +10,9 @@
 //                                         dump dir, one before/after picture pair per file is written
 //                                         there as PPM (look at them).
 //   deinterlace_test --bench [w h]        the cost per picture, single-threaded (write the numbers down)
+//   deinterlace_test --blocks <file> [n]   the check's own score (hottest tile's combed-block share)
+//                                         of the first n marked pictures, at several thresholds
+//   deinterlace_test --benchfile <file>    the cost on the really decoded pictures of a file
 //
 // Development tool, never released. Exit code 0 = all checks passed.
 
@@ -603,9 +606,9 @@ void thumbCheck(const std::string& path) {
     expect("thumbnail card: a picture comes", got, true);
 }
 
-// Prints the comb evidence of the first marked pictures of a file: the frame mean and the fraction of
-// sampled 16-sample blocks above several thresholds, with the same sampling the Deinterlacer uses
-// (every fourth filled row, every fourth block, four samples per block). For calibrating the gate.
+// Prints the comb evidence of the first marked pictures of a file: the Deinterlacer's own score
+// (deinterlace::combShare - the hottest 64x64 tile's share of combed blocks) at several sample
+// thresholds, for calibrating the gate. Every column is sampled, as the check does.
 int blockProbe(const std::string& path, int maxFrames) {
     AVFormatContext* fmt = nullptr;
     if (avformat_open_input(&fmt, path.c_str(), nullptr, nullptr) < 0) return 2;
@@ -628,13 +631,13 @@ int blockProbe(const std::string& path, int maxFrames) {
         avformat_close_input(&fmt);
         return 2;
     }
-    constexpr int kThresholds[6] = {8, 16, 24, 32, 48, 64};
+    constexpr int kThresholds[6] = {16, 24, 32, 48, 64, 96};
     AVPacket* pk = av_packet_alloc();
     AVFrame* frame = av_frame_alloc();
     int shown = 0;
     bool draining = false;
-    std::printf("-- block probe %s\n", path.c_str());
-    std::printf("   frame  mean   >8     >16    >24    >32    >48    >64\n");
+    std::printf("-- block probe %s (tile share of combed blocks, hottest 64x64 tile)\n", path.c_str());
+    std::printf("   frame  >16    >24    >32    >48    >64    >96\n");
     while (shown < maxFrames) {
         int rc = avcodec_receive_frame(ctx, frame);
         if (rc == AVERROR(EAGAIN) && !draining) {
@@ -652,47 +655,9 @@ int blockProbe(const std::string& path, int maxFrames) {
             av_frame_unref(frame);
             continue;
         }
-        const int w = frame->width, h = frame->height;
-        const AVPixFmtDescriptor* desc = av_pix_fmt_desc_get(static_cast<AVPixelFormat>(frame->format));
-        const bool wide = desc->comp[0].step > 1;
-        const int keepParity = (frame->flags & AV_FRAME_FLAG_TOP_FIELD_FIRST) != 0 ? 0 : 1;
-        const int fillParity = keepParity ^ 1;
-        double sum = 0.0;
-        long blocks = 0;
-        long above[6] = {0, 0, 0, 0, 0, 0};
-        for (int y = fillParity; y < h; y += 4) {
-            const uint8_t* row = frame->data[0] + static_cast<ptrdiff_t>(y) * frame->linesize[0];
-            const uint8_t* up1 = frame->data[0] + static_cast<ptrdiff_t>(y > 0 ? y - 1 : 1) * frame->linesize[0];
-            const uint8_t* dn1 = frame->data[0] + static_cast<ptrdiff_t>(y + 1 < h ? y + 1 : y - 1) * frame->linesize[0];
-            const uint8_t* up2 = frame->data[0] + static_cast<ptrdiff_t>(y >= 2 ? y - 2 : y) * frame->linesize[0];
-            const uint8_t* dn2 = frame->data[0] + static_cast<ptrdiff_t>(y + 2 < h ? y + 2 : y) * frame->linesize[0];
-            for (int x0 = 0; x0 < w; x0 += 64) {
-                const int bw = std::min(16, w - x0);
-                int bsum = 0;
-                for (int k = 0; k < 4; ++k) {
-                    const int x = x0 + (k * bw) / 4;
-                    if (!wide) {
-                        bsum += deinterlace::combScore(row[x], up1[x], dn1[x], up2[x], dn2[x]);
-                    } else {
-                        bsum += deinterlace::combScore(reinterpret_cast<const uint16_t*>(row)[x],
-                                                       reinterpret_cast<const uint16_t*>(up1)[x],
-                                                       reinterpret_cast<const uint16_t*>(dn1)[x],
-                                                       reinterpret_cast<const uint16_t*>(up2)[x],
-                                                       reinterpret_cast<const uint16_t*>(dn2)[x]) >>
-                                (desc->comp[0].depth - 8);
-                    }
-                }
-                const int bs = bsum / 4;
-                sum += bs;
-                ++blocks;
-                for (int t = 0; t < 6; ++t) {
-                    if (bs > kThresholds[t]) ++above[t];
-                }
-            }
-        }
-        std::printf("   %5d  %.4f", shown, blocks > 0 ? sum / blocks / 255.0 : 0.0);
+        std::printf("   %5d ", shown);
         for (int t = 0; t < 6; ++t) {
-            std::printf("  %.4f", blocks > 0 ? static_cast<double>(above[t]) / blocks : 0.0);
+            std::printf("  %.4f", deinterlace::combShare(*frame, kThresholds[t]));
         }
         std::printf("\n");
         ++shown;
@@ -847,11 +812,12 @@ int bench(int w, int h) {
         if (y > h / 2) v = 255 - v;
         return v;
     };
-    const auto run = [&](const char* what, bool marked, int n) {
+    const auto run = [&](const char* what, bool marked, int n, bool still = false) {
         Deinterlacer d;
         std::vector<double> ms;
         for (int i = 0; i < n + 5; ++i) {
-            fillInterlaced(f, fieldA, fieldB, true);
+            if (still) fillInterlaced(f, fieldA, fieldA, true);  // progressive content, marked: check only
+            else fillInterlaced(f, fieldA, fieldB, true);
             if (!marked) f->flags &= ~AV_FRAME_FLAG_INTERLACED;
             else f->flags |= AV_FRAME_FLAG_INTERLACED | AV_FRAME_FLAG_TOP_FIELD_FIRST;
             const auto t0 = std::chrono::steady_clock::now();
@@ -867,10 +833,13 @@ int bench(int w, int h) {
         return sum / ms.size();
     };
     const double moving = run("interlaced, moving (deinterlaced)", true, 200);
+    const double still = run("interlaced, still (check only)", true, 200, true);
     const double prog = run("progressive (not marked)", false, 200);
     std::printf("  progressive cost: %.3f ms per picture\n", prog);
     expect("bench: progressive costs nothing", prog < 0.5, true);
     expect("bench: 1080i picture clearly under 6 ms here", w * h <= 1920 * 1088 ? moving < 6.0 : true, true);
+    expect("bench: marked still (the check alone) clearly under 6 ms here",
+           w * h <= 1920 * 1088 ? still < 6.0 : true, true);
     av_frame_free(&f);
     av_frame_free(&work);
     return 0;
@@ -907,13 +876,13 @@ int main(int argc, char** argv) {
         expect("gate: not on after two high pictures", g.active(), false);
         g.accept(0.5f);
         expect("gate: on after three high pictures", g.active(), true);
-        for (int i = 0; i < 20; ++i) g.accept(0.0016f);  // inside the band
+        for (int i = 0; i < 20; ++i) g.accept(0.07f);  // inside the band (kGateLow..kGateHigh)
         expect("gate: the band between holds the state (on)", g.active(), true);
         g.reset();
         expect("gate: reset forgets", g.accept(0.0f) == false && g.active() == false, true);
         deinterlace::CombGate h;
-        expect("gate: first picture below high: off at once", h.accept(0.001f), false);
-        for (int i = 0; i < 20; ++i) h.accept(0.0016f);
+        expect("gate: first picture below high: off at once", h.accept(0.01f), false);
+        for (int i = 0; i < 20; ++i) h.accept(0.07f);
         expect("gate: the band holds the state (off)", h.active(), false);
         // Alternating extremes never flip it (no flip-flopping).
         deinterlace::CombGate a;
@@ -1314,6 +1283,143 @@ int main(int argc, char** argv) {
             av_frame_free(&f);
             av_frame_free(&work);
         }
+        // (l) A comb that sits between the sample positions a coarse check reads: field A carries
+        //     dark samples only at x = 2 mod 4, field B is flat, so the woven picture combs exactly
+        //     at those columns - invisible to a check that samples x = 0 mod 4, and left woven by a
+        //     block pre-filter that reads only a few fixed samples. The check must sample every
+        //     column, and every sample of a block must be able to trigger the interpolation.
+        {
+            Deinterlacer d;
+            AVFrame* f = makeFrame(W, H, AV_PIX_FMT_YUV420P, true, true);
+            AVFrame* work = av_frame_alloc();
+            const auto fieldA = [](int x, int) { return (x % 4 == 2) ? 50 : 200; };
+            const auto fieldB = [](int, int) { return 200; };
+            double before = 0.0, after = 0.0;
+            int deint = 0;
+            for (int i = 0; i < 12; ++i) {
+                fillInterlaced(f, fieldA, fieldB, true);
+                before += combScoreOf(f);
+                const AVFrame* out = d.process(f, work);
+                if (out != f) {
+                    ++deint;
+                    after += combScoreOf(out);
+                }
+            }
+            std::printf("      narrow comb at x=2 mod 4: tile share %.3f, comb %.4f -> %.4f (%d of 12 deinterlaced)\n",
+                        deinterlace::combShare(*f), before / 12, deint > 0 ? after / deint : 0.0, deint);
+            expect("synth: narrow comb is seen (tile share high)", deinterlace::combShare(*f) > 0.5, true);
+            expect("synth: narrow comb deinterlaced", deint >= 9, true);
+            expect("synth: narrow comb clearly reduced", deint > 0 && after / deint < before / 12 * 0.35, true);
+            av_frame_free(&f);
+            av_frame_free(&work);
+        }
+        // (m) A small moving object on a still background: the comb covers a few tiles only, so a
+        //     frame mean dilutes it away - the score is the hottest tile's share, not the mean.
+        {
+            Deinterlacer d;
+            AVFrame* f = makeFrame(W, H, AV_PIX_FMT_YUV420P, true, true);
+            AVFrame* work = av_frame_alloc();
+            // One bright box on the still picture; the second field's box is shifted by 8.
+            const auto boxA = [&](int x, int y) {
+                int v = stillField(x, y);
+                if (x >= 128 && x < 192 && y >= 64 && y < 160) v = 255;
+                return v;
+            };
+            const auto boxB = [&](int x, int y) {
+                int v = stillField(x, y);
+                if (x >= 136 && x < 200 && y >= 64 && y < 160) v = 255;
+                return v;
+            };
+            double before = 0.0, after = 0.0;
+            int deint = 0;
+            for (int i = 0; i < 12; ++i) {
+                fillInterlaced(f, boxA, boxB, true);
+                before += combScoreOf(f);
+                const AVFrame* out = d.process(f, work);
+                if (out != f) {
+                    ++deint;
+                    after += combScoreOf(out);
+                }
+            }
+            std::printf("      small moving box on still background: tile share %.3f, comb %.4f -> %.4f (%d of 12 deinterlaced)\n",
+                        deinterlace::combShare(*f), before / 12, deint > 0 ? after / deint : 0.0, deint);
+            expect("synth: small moving object is seen (tile share above the gate)",
+                   deinterlace::combShare(*f) > deinterlace::kGateHigh, true);
+            expect("synth: small moving object deinterlaced", deint >= 9, true);
+            expect("synth: small moving object comb clearly reduced",
+                   deint > 0 && after / deint < before / 12 * 0.5, true);
+            av_frame_free(&f);
+            av_frame_free(&work);
+        }
+        // (n) The work frame is reused, and av_frame_copy_props APPENDS side data and keeps metadata
+        //     keys the source lacks: without clearing them first, a decoder that tags every picture
+        //     (MPEG-2 pan-scan, TV captions / timecode) piles the entries up for the whole playback,
+        //     and readers get the first, stale entry.
+        {
+            Deinterlacer d;
+            AVFrame* f = makeFrame(W, H, AV_PIX_FMT_YUV420P, true, true);
+            AVFrame* work = av_frame_alloc();
+            const auto fields = movingFields(6);
+            int deint = 0;
+            for (int i = 0; i < 12; ++i) {
+                // A freshly decoded picture: no leftovers, then this picture's own tags.
+                while (f->nb_side_data > 0) av_frame_remove_side_data(f, f->side_data[0]->type);
+                av_dict_free(&f->metadata);
+                AVFrameSideData* sd = av_frame_new_side_data(f, AV_FRAME_DATA_PANSCAN, 16);
+                if (sd != nullptr) std::memset(sd->data, 0x40 + i, 16);
+                if (i % 2 == 0) av_dict_set(&f->metadata, "take", std::to_string(i).c_str(), 0);
+                fillInterlaced(f, fields.first, fields.second, true);
+                const AVFrame* out = d.process(f, work);
+                if (out != f) {
+                    ++deint;
+                    expectInt("synth: side data count stays the input's", out->nb_side_data, f->nb_side_data);
+                    expectInt("synth: metadata count stays the input's", av_dict_count(out->metadata),
+                              av_dict_count(f->metadata));
+                    if (out->nb_side_data > 0 && f->nb_side_data > 0) {
+                        expect("synth: side data is this picture's, not a stale one",
+                               out->side_data[0]->size == f->side_data[0]->size &&
+                                   std::memcmp(out->side_data[0]->data, f->side_data[0]->data,
+                                               f->side_data[0]->size) == 0,
+                               true);
+                    }
+                    const AVDictionaryEntry* e = av_dict_get(out->metadata, "take", nullptr, 0);
+                    const AVDictionaryEntry* fe = av_dict_get(f->metadata, "take", nullptr, 0);
+                    expect("synth: metadata is this picture's",
+                           (e == nullptr) == (fe == nullptr) &&
+                               (e == nullptr || std::strcmp(e->value, fe->value) == 0),
+                           true);
+                }
+            }
+            expect("synth: side data picture deinterlaced", deint >= 9, true);
+            av_frame_free(&f);
+            av_frame_free(&work);
+        }
+        // (o) absorb() feeds the comb memory without the deinterlacing work (the seek / resume
+        //     preroll path): the gate decides on the absorbed pictures, absorb itself never
+        //     deinterlaces, and the first shown picture after them is already decided.
+        {
+            Deinterlacer d;
+            AVFrame* f = makeFrame(W, H, AV_PIX_FMT_YUV420P, true, true);
+            AVFrame* work = av_frame_alloc();
+            const auto fields = movingFields(6);
+            for (int i = 0; i < 5; ++i) {
+                fillInterlaced(f, fields.first, fields.second, true);
+                d.absorb(f);
+            }
+            expectInt("synth: absorb never deinterlaces", static_cast<long long>(d.stats().deinterlaced), 0);
+            expect("synth: absorb opens the gate", d.stats().active, true);
+            fillInterlaced(f, fields.first, fields.second, true);
+            expect("synth: first shown picture after absorb is deinterlaced at once", d.process(f, work) != f, true);
+            expectInt("synth: absorb counted the pictures", static_cast<long long>(d.stats().seen), 6);
+            for (int i = 0; i < deinterlace::kGateLowFrames; ++i) {
+                fillInterlaced(f, stillField, stillField, true);
+                d.absorb(f);
+            }
+            expect("synth: absorbed still pictures close the gate", !d.stats().active, true);
+            expectInt("synth: absorb still never deinterlaces", static_cast<long long>(d.stats().deinterlaced), 1);
+            av_frame_free(&f);
+            av_frame_free(&work);
+        }
     }
 
     // ---- real material ----------------------------------------------------------------------------------
@@ -1348,9 +1454,11 @@ int main(int argc, char** argv) {
             std::snprintf(what, sizeof(what), "file: %s comb clearly reduced", name);
             expect(what, rep.deinterlaced > 0 && rep.sumOut / rep.marked < rep.sumIn / rep.marked * 0.5, true);
         }
-        // Progressive film wrongly marked interlaced: passed through bit for bit.
+        // Progressive film wrongly marked interlaced: passed through bit for bit. Read 60 pictures -
+        // past the stretches where fast intra-frame motion makes the decoder's own field
+        // reconstruction alias (the check must stay under the gate's bar there too).
         for (const char* name : {"prog_marked_mpeg2.mpg", "h264_prog_marked.mp4"}) {
-            const FileReport rep = runFile(file(name), 40, dump);
+            const FileReport rep = runFile(file(name), 60, dump);
             char what[128];
             std::snprintf(what, sizeof(what), "file: %s decodes", name);
             expect(what, rep.frames > 10, true);
@@ -1369,6 +1477,43 @@ int main(int argc, char** argv) {
             expectInt(what, rep.marked, 0);
             std::snprintf(what, sizeof(what), "file: %s is never deinterlaced", name);
             expectInt(what, rep.deinterlaced, 0);
+        }
+        // The hard cases the check is calibrated on. A slow pan of sharp content (the comb is only as
+        // wide as the motion between the fields - a coarse column sampling misses it) and a small
+        // moving object on a still background (the comb covers a few tiles only - a frame mean
+        // dilutes it away): both deinterlaced, comb clearly reduced.
+        for (const char* name : {"h264_pan100_testsrc2.mp4", "h264_bar60x300_s200.mp4"}) {
+            const FileReport rep = runFile(file(name), 40, dump);
+            char what[128];
+            std::snprintf(what, sizeof(what), "file: %s decodes", name);
+            expect(what, rep.frames > 10, true);
+            std::snprintf(what, sizeof(what), "file: %s is marked interlaced", name);
+            expect(what, rep.marked > 10, true);
+            std::snprintf(what, sizeof(what), "file: %s is deinterlaced", name);
+            expect(what, rep.deinterlaced > rep.marked / 2, true);
+            std::snprintf(what, sizeof(what), "file: %s comb clearly reduced", name);
+            expect(what, rep.deinterlaced > 0 && rep.sumOut / rep.marked < rep.sumIn / rep.marked * 0.5, true);
+        }
+        // The same slow-motion case on soft natural content (100 px/s, 2 px per field): the check
+        // must see the comb (its own score above the gate's bar) and deinterlace - the comb
+        // reduction is only partial here by design, because still samples stay woven and on soft
+        // content at this speed most samples score below the still threshold.
+        {
+            const FileReport rep = runFile(file("h264_pan100_mandel.mp4"), 40, dump);
+            expect("file: slow natural pan decodes", rep.frames > 10, true);
+            expect("file: slow natural pan is marked interlaced", rep.marked > 10, true);
+            expect("file: slow natural pan is deinterlaced", rep.deinterlaced > rep.marked / 2, true);
+            expect("file: slow natural pan: the check sees the comb", rep.maxGate > deinterlace::kGateHigh, true);
+            expect("file: slow natural pan: comb reduced", rep.deinterlaced > 0 && rep.sumOut < rep.sumIn, true);
+        }
+        // Heavy grain on a progressive picture wrongly marked interlaced: diffuse noise must not read
+        // as comb lines. Read past the single-picture score spikes grain produces (they stay single:
+        // the gate wants a run of pictures, so playback never deinterlaces this file).
+        {
+            const FileReport rep = runFile(file("mpeg2_grain16_marked.mpg"), 60, dump);
+            expect("file: grain decodes", rep.frames > 10, true);
+            expect("file: grain is marked interlaced", rep.marked > 10, true);
+            expectInt("file: grain is never deinterlaced (no comb)", rep.deinterlaced, 0);
         }
 
         // A change in mid-file: 4 s interlaced, then 4 s progressive in one transport stream (the sequence
