@@ -36,6 +36,8 @@ def main():
     script_text = json.dumps({"version": "1.0", "inverted": False, "range": 100, "actions": actions})
     with open(os.path.join(tmp, "Test Clip.funscript"), "w") as f:
         f.write(script_text)
+    with open(os.path.join(tmp, "Other Clip.funscript"), "w") as f:
+        f.write(script_text)
 
     env = dict(os.environ, PIXELVR_PLUGIN_API="1", PIXELVR_PLUGIN_ID="org.pixelvr.funscript",
                PIXELVR_PLUGIN_DIR=plugin_dir, PIXELVR_PLUGIN_DATA=tmp)
@@ -227,10 +229,10 @@ def main():
     check(ok, "closing the video stops all devices (%.0f ms)" % dt)
 
     # Stop lasts while the video plays on: until Resume, or another video.
-    def open_media(media, pos):
-        send({"type": "media.open", "screen": 0, "media": media, "private": False, "fileName": "Test Clip.mp4",
-              "title": "Test Clip", "source": "local", "duration": 20.0, "projection": "flat", "stereo": "mono",
-              "sidecars": ["Test Clip.funscript"]})
+    def open_media(media, pos, name="Test Clip", **more):
+        send(dict({"type": "media.open", "screen": 0, "media": media, "private": False, "fileName": name + ".mp4",
+                   "title": name, "source": "local", "duration": 20.0, "projection": "flat", "stereo": "mono",
+                   "sidecars": [name + ".funscript"]}, **more))
         clock.update(media=media, pos=pos, at=now_ms(), playing=True)
         state("open")
 
@@ -269,6 +271,14 @@ def main():
     open_media("m5", 11.0)
     play(1.0)
     check(not moved(t), "nor after pause and play, a seek, the headset off and on, a setting, the same video again")
+    # The player opens the same file again by itself for another audio track or 3D mode: the id is a new one.
+    t = now_ms()
+    send({"type": "media.close", "screen": 0, "media": "m5", "reason": "stop"})
+    time.sleep(0.2)
+    open_media("m6", 11.0, duration=20.02)
+    play(1.2)
+    check(not moved(t), "nor when the player opens the same file again")
+    check(messages("status")[-1][1]["text"].startswith("Stopped"), "and the status still says so")
     asked = len(server.commands("RequestServerInfo"))
     server.drop_clients()
     check(wait_for(lambda: len(server.commands("RequestServerInfo")) > asked, 6), "Intiface connects again")
@@ -284,13 +294,35 @@ def main():
     check(messages("status")[-1][1]["text"].startswith("Script:"), "and the status is the usual one")
     press("stop")
     time.sleep(0.3)
-    send({"type": "media.close", "screen": 0, "media": "m5", "reason": "replaced"})
+    send({"type": "media.close", "screen": 0, "media": "m6", "reason": "replaced"})
 
     # Lost connection while playing, then shutdown.
     t = now_ms()
-    open_media("m2", 2.0)
+    open_media("m2", 2.0, "Other Clip")
     play(1.0)
     check(moved(t), "after Stop another video starts the devices again")
+    # A vault video: locked in between, it has no name; the file can be opened again meanwhile.
+    vault = {"vault": True}
+    send({"type": "media.close", "screen": 0, "media": "m2", "reason": "replaced"})
+    open_media("m7", 2.0, **vault)
+    play(0.6)
+    press("stop")
+    time.sleep(0.3)
+    t = now_ms()
+    for media, names in (("m7", False), ("m8", False), ("m8", True)):
+        send({"type": "media.close", "screen": 0, "media": clock["media"], "reason": "replaced"})
+        if names:
+            open_media(media, 3.0, **vault)
+        else:
+            send({"type": "media.open", "screen": 0, "media": media, "private": True})
+            clock.update(media=media)
+        play(0.6)
+    check(not moved(t), "a stopped vault video stays stopped when it is locked, opened again and unlocked")
+    t = now_ms()
+    send({"type": "media.close", "screen": 0, "media": "m8", "reason": "replaced"})
+    open_media("m9", 2.0, "Other Clip")
+    play(1.0)
+    check(moved(t), "until another video is open")
     dropped_at = now_ms()
     asked = len(server.commands("RequestServerInfo"))
     server.drop_clients()

@@ -15,7 +15,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
-#include <set>
+#include <map>
 
 namespace {
 
@@ -91,6 +91,24 @@ void readSettings(const pvrjson::Value* s, Settings& c) {
     }
 }
 
+// A video that was open at Stop. The player gives a new id to the same file when it opens it again by itself (another
+// audio track, another 3D mode), so the id alone does not tell.
+struct StoppedVideo {
+    std::string media, fileName, title, source;
+    double duration = 0.0;
+    bool vault = false;
+
+    explicit StoppedVideo(const pvrplugin::MediaClock& c)
+        : media(c.media), fileName(c.fileName), title(c.title), source(c.source), duration(c.duration), vault(c.vault || c.isPrivate) {}
+    bool same(const pvrplugin::MediaClock& c) const {
+        if (c.media == media) return true;
+        if ((c.vault || c.isPrivate) != vault) return false;
+        if (c.isPrivate || (vault && fileName.empty())) return true;  // (locked: no names to compare, so it stays stopped)
+        return c.fileName == fileName && c.title == title && c.source == source &&
+               (c.duration <= 0.0 || duration <= 0.0 || std::fabs(c.duration - duration) < 1.0);
+    }
+};
+
 std::string baseOf(const std::string& fileName) {
     const size_t dot = fileName.find_last_of('.');
     return dot == std::string::npos || dot == 0 ? fileName : fileName.substr(0, dot);
@@ -122,7 +140,7 @@ int main() {
     size_t sentFor = SIZE_MAX;
     double lastSentPos = -1.0, lastVibe = -1.0;
     bool focused = true, worn = true;
-    std::set<std::string> stopped;  // the videos that were open at Stop: the devices rest until Resume or another one
+    std::map<int, StoppedVideo> stopped;  // per screen: what was open at Stop. The devices rest until Resume or another video
     long long nextConnect = 0, scanUntil = 0, nextGauge = 0, nextStatus = 0, lastRefusedNotice = -60000;
     bool gaugeShown = false;
     std::string connError, lastStatus;
@@ -270,7 +288,7 @@ int main() {
                     stopDevices();
                     bp.stopAll();
                     for (const auto& kv : screens.all()) {
-                        if (kv.second.open()) stopped.insert(kv.second.media);
+                        if (kv.second.open()) stopped.insert_or_assign(kv.first, StoppedVideo(kv.second));
                     }
                     io.notice(stopped.empty() ? "All devices stopped" : "All devices stopped until you press Resume or open another video");
                     nextStatus = 0;
@@ -301,8 +319,12 @@ int main() {
                 bp.disconnect();
                 io.gauge("", -1.0);
                 return 0;
-            } else {
-                screens.handle(m);
+            } else if (screens.handle(m) && type == "media.open") {
+                const pvrplugin::MediaClock& c = screens.all().at(static_cast<int>(m.getNumber("screen", -1)));
+                const auto it = stopped.find(c.screen);
+                if (it == stopped.end()) continue;
+                if (!it->second.same(c)) stopped.erase(it);
+                else if (!c.isPrivate) it->second = StoppedVideo(c);
             }
         }
 
@@ -365,7 +387,7 @@ int main() {
         const pvrplugin::MediaClock* c = screens.focus();
         discover(c);
         const bool fresh = c && now - c->clock < 1500;  // the player ticks every 250 ms while playing
-        const bool rest = c && stopped.count(c->media) != 0;
+        const bool rest = c && stopped.count(c->screen) != 0;
         const bool run = c && script.ok() && c->playing && !c->buffering && fresh && focused && worn && !rest;
         if (!run) {
             stopDevices();
